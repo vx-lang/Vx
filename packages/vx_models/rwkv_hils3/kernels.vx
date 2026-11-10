@@ -1,0 +1,269 @@
+//===- kernels.vx - the operations rwkv-hils-3 shares across layers -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// The operations that more than one layer uses. Each one is a loop over device
+// memory inside `spawn on(Topology::Arc)`, so the compiler outlines it into a
+// SPIR-V kernel and the card runs it. The section named on each function is
+// the section of the model specification that gives its arithmetic, and the
+// arithmetic is done in the order the specification writes it.
+//
+// Every tensor argument is rank 2 (`loader.vx` explains the choice): a vector
+// is `[n, 1]`, a head block is `[heads, width]`, and a flat run of token heads
+// is `[heads, tokens*width]`.
+//
+// `f32::exp` and `f32::tanh` cannot be used here. They call libm, whose
+// constant tables become a `memref.global` in the device module, and the
+// SPIR-V argument flattening refuses one: the kernel silently falls back to
+// the host. The `math` dialect's `exp` and `tanh` lower to the device's own
+// extension instructions instead, so they are the ones used below.
+import std::io;
+import core::num;
+
+/// `e^x` on the card. See the note at the top of this file for why this is not
+/// `f32::exp`.
+fn device_exp(x : f32) on Topology::Arc -> f32 {
+  return mlir!( inputs : (%a = x : f32), returns : f32, dialects : ["math"]) {
+    %r = math.exp %a : f32
+    macro.yield %r : f32
+  };
+}
+
+/// `tanh(x)` on the card.
+fn device_tanh(x : f32) on Topology::Arc -> f32 {
+  return mlir!( inputs : (%a = x : f32), returns : f32, dialects : ["math"]) {
+    %r = math.tanh %a : f32
+    macro.yield %r : f32
+  };
+}
+
+/// `1 / (1 + e^-x)` on the card.
+fn device_sigmoid(x : f32) on Topology::Arc -> f32 {
+  return 1.0 / (1.0 + device_exp(0.0 - x));
+}
+
+/// Replaces every element by its sigmoid: `1 / (1 + e^-x)`.
+///
+/// Spec section 3 step 2 (`w` is `sigmoid(w_pre)`), step 4 and step 5 use the
+/// same sigmoid; and section 5's sampler is not this one.
+fn sigmoid_inplace(x : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>, n : i32) -> void {
+  spawn on(Topology::Arc) {
+    for i in 0..n {
+      x[i][0] = device_sigmoid(x[i][0]);
+    }
+  }
+}
+
+/// Replaces every element by its hyperbolic tangent.
+///
+/// Spec section 3 step 2: the `w` LoRA's activation between its two matrices is
+/// `tanh`, and nothing else in the model uses it.
+fn tanh_inplace(x : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>, n : i32) -> void {
+  spawn on(Topology::Arc) {
+    for i in 0..n {
+      x[i][0] = device_tanh(x[i][0]);
+    }
+  }
+}
+
+/// Replaces every element by `x * sigmoid(x)`, which is SiLU.
+///
+/// Spec section 3 step 9: the feed-forward block is
+/// `down(silu(up(x)))`, and section 2 gives both matrices' shapes.
+fn silu_inplace(x : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>, n : i32) -> void {
+  spawn on(Topology::Arc) {
+    for i in 0..n {
+      let v = x[i][0];
+      x[i][0] = v * device_sigmoid(v);
+    }
+  }
+}
+
+/// The token shift: `out = h + (h_prev - h) * gate`.
+///
+/// Spec section 3 step 1. `h` is this layer's normalised input at this
+/// position, `h_prev` the same thing one position back, and `gate` is one of
+/// `x_r`, `x_w`, `x_k`, `x_v`, `x_a`, `x_g`, each 512 wide. Using the raw
+/// residual instead of `h` is the model's largest silent error (spec 11.7).
+fn token_shift(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+h : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+h_prev : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+gate : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+n : i32) -> void {
+  spawn on(Topology::Arc) {
+    for i in 0..n {
+      let now = h[i][0];
+      out[i][0] = now + (h_prev[i][0] - now) * gate[i][0];
+    }
+  }
+}
+
+/// `out[h][d] = (k[h][d] * k_k[h][d]) / max(||k[h] * k_k[h]||, 1e-12)`.
+///
+/// Spec section 3 step 5: `kk = l2_normalize(k * k_k, dim=channel)`, with the
+/// norm over each head's 64 channels and `eps = 1e-12` because that is
+/// `F.normalize`'s default (spec section 8.2 says it is not 1e-8).
+fn l2_normalise_scaled(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+k : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+k_k : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+heads : i32, width : i32) -> void {
+  spawn on(Topology::Arc) {
+    for h in 0..heads {
+      let mut squares = 0.0;
+      for d in 0..width {
+        let v = k[h][d] * k_k[h][d];
+        squares += v * v;
+      }
+      let norm = squares.sqrt();
+      let denom = if norm < 0.000000000001 {
+        0.000000000001
+      } else {
+        norm
+      };
+      for d in 0..width {
+        out[h][d] = (k[h][d] * k_k[h][d]) / denom;
+      }
+    }
+  }
+}
+
+/// GroupNorm over `groups` blocks of `width` channels, then the affine pair.
+///
+/// Spec section 3 step 7: `nn.GroupNorm(8, 512, eps = 64*1e-5)`, each head's 64
+/// values normalised on their own with the biased variance, then `g_norm.weight`
+/// and `g_norm.bias` indexed by the channel within the head.
+fn group_norm(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+src : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+weight : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+bias : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+groups : i32, width : i32) -> void {
+  spawn on(Topology::Arc) {
+    for g in 0..groups {
+      let mut mean = 0.0;
+      for c in 0..width {
+        mean += src[g][c];
+      }
+      mean = mean / (width as f32);
+      let mut variance = 0.0;
+      for c in 0..width {
+        let d = src[g][c] - mean;
+        variance += d * d;
+      }
+      variance = variance / (width as f32);
+      let inv = 1.0 / (variance + 0.00064).sqrt();
+      for c in 0..width {
+        out[g][c] = (src[g][c] - mean) * inv * weight[c][0] + bias[c][0];
+      }
+    }
+  }
+}
+
+/// `logits[h][j] = scale * sum_d q[h][d] * k[h][j*width + d]`.
+///
+/// Spec section 4.6's first line, `s_j = 0.125 * (q_h,t . k_h,j)`. It is also
+/// how a chunk score's dot product is taken, with `q_cal` in place of `q` and
+/// the summaries in place of the keys: the entropy term is added by the caller
+/// because it belongs to the summary, not to this dot product.
+fn hils_logits(logits : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+q : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+k : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+heads : i32, width : i32, columns : i32, scale : f32) -> void {
+  spawn on(Topology::Arc) {
+    for h in 0..heads {
+      for j in 0..columns {
+        let mut acc = 0.0;
+        for d in 0..width {
+          acc += q[h][d] * k[h][j * width + d];
+        }
+        logits[h][j] = acc * scale;
+      }
+    }
+  }
+}
+
+/// The weight each attended value gets, with one shift shared by everything.
+///
+/// Spec section 4.6's second half and section 8.3. `logits` holds this query's
+/// token logits for the `chunks * chunk_len` gathered chunk tokens followed by
+/// the `window` gathered window tokens, grouped by chunk in order, so the chunk
+/// a chunk token belongs to is `j / chunk_len`. `chunk_score[h][c]` is
+/// `0.125 * q_cal . k_sum + b_sum` for candidate chunk `c`, already summed.
+///
+///     shift = max(max_j s_j, max_c score_c), 0 if there is nothing to take
+///     e_j   = exp(s_j - shift)                 z_c = exp(score_c - shift)
+///     Z_c   = sum of e_j over chunk c's tokens
+///     Z     = sum_c z_c + sum of e_j over the window tokens
+///     chunk token j of chunk c:  e_j / max(Z_c, 1e-12) * z_c / max(Z, 1e-12)
+///     window token j:            e_j / max(Z, 1e-12)
+///
+/// The two denominators are the part a second implementation gets wrong (spec
+/// 11.5): chunk tokens are normalised inside their chunk and then rescaled, so
+/// the chunks together own exactly `sum_c z_c / Z`.
+fn hils_weights(chunks : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+window : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+logits : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+chunk_score : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+heads : i32, chunk_len : i32, window_len : i32,
+candidates : i32) -> void {
+  spawn on(Topology::Arc) {
+    for h in 0..heads {
+      let chunk_tokens = chunks.extent(1);
+      let mut shift = 0.0;
+      let mut seen = 0;
+      for j in 0..chunk_tokens + window_len {
+        if seen == 0 || logits[h][j] > shift {
+          shift = logits[h][j];
+          seen = 1;
+        }
+      }
+      for c in 0..candidates {
+        if seen == 0 || chunk_score[h][c] > shift {
+          shift = chunk_score[h][c];
+          seen = 1;
+        }
+      }
+
+      let mut total = 0.0;
+      for c in 0..candidates {
+        total += device_exp(chunk_score[h][c] - shift);
+      }
+      for j in 0..window_len {
+        total += device_exp(logits[h][chunk_tokens + j] - shift);
+      }
+
+      for j in 0..chunk_tokens {
+        let c = j / chunk_len;
+        let z = device_exp(chunk_score[h][c] - shift);
+        let mut chunk_mass = 0.0;
+        for t in 0..chunk_len {
+          chunk_mass += device_exp(logits[h][c * chunk_len + t] - shift);
+        }
+        let e = device_exp(logits[h][j] - shift);
+        let denom = if chunk_mass < 0.000000000001 {
+          0.000000000001
+        } else {
+          chunk_mass
+        };
+        let whole = if total < 0.000000000001 {
+          0.000000000001
+        } else {
+          total
+        };
+        chunks[h][j] = e / denom * (z / whole);
+      }
+
+      let whole = if total < 0.000000000001 {
+        0.000000000001
+      } else {
+        total
+      };
+      for j in 0..window_len {
+        window[h][j] = device_exp(logits[h][chunk_tokens + j] - shift) / whole;
+      }
+    }
+  }
+}

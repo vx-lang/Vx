@@ -1,0 +1,263 @@
+//===- kernels_check.vx - the shared kernels against worked examples --*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// Every shared kernel gets a small input whose answer is worked out by hand in
+// the comment above it, and the program stops when a result differs from that
+// number by more than 1e-6. Nothing here calls a second implementation of the
+// same arithmetic, so a wrong kernel cannot pass by agreeing with itself.
+//
+//   vxc packages/vx_models/tests/kernels_check.vx \
+//       --package vx_models=packages/vx_models \
+//       --machine fleet/arc-a770.vx --host default --run
+import vx_models::rwkv_hils3::kernels;
+import std::vec;
+import std::string;
+import std::io;
+import core::num;
+
+Memory GPU_HBM {
+  within: Memory::CPU_DRAM, capacity: 12 GiB, bandwidth: 560 GB/s, managed: cached
+}
+Topology Arc {
+  arch: spirv64,
+  memory: Memory::GPU_HBM,
+  visible: [Memory::GPU_HBM],
+  transfer Memory::CPU_DRAM -> Memory::GPU_HBM : 31.5 GB/s,
+  transfer Memory::GPU_HBM -> Memory::CPU_DRAM : 31.5 GB/s
+}
+
+/// Whether `got` is the hand-computed `want` to six decimal places.
+fn expect(what : *const i8, got : f32, want : f32) -> void {
+  let diff = (got - want).abs();
+  if diff > 0.000001 {
+    print!("");
+    let n = unsafe { string_length(what) };
+    print_name(what, n);
+    print!(": got ");
+    print(got);
+    print!(" want ");
+    println!(want);
+    panic("a shared kernel did not compute the value the specification gives");
+  }
+}
+
+fn print_name(text : *const i8, len : i32) -> void {
+  let mut copy = Vec<u8>::with_capacity(len);
+  for i in 0..len {
+    copy.push(unsafe { text[i] } as u8);
+  }
+  let _n = unsafe { stdout_write(copy.as_mut_ptr(), len as u64) };
+}
+
+fn expect_at(what : *const i8, t : &Tensor<f32, [?, ?]>, row : i32, col : i32, want : f32) -> void {
+  expect(what, t[row][col], want);
+}
+
+fn main() -> i32 {
+  // Token shift: h = [1,2,3], h_prev = [3,2,1], gate = [0.25,0.5,0.75].
+  //   1 + (3-1)*0.25 = 1.5
+  //   2 + (2-2)*0.5  = 2.0
+  //   3 + (1-3)*0.75 = 1.5
+  let mut h = unsafe { Tensor<f32, [?, ?]>::uninit([3, 1]) };
+  let mut hp = unsafe { Tensor<f32, [?, ?]>::uninit([3, 1]) };
+  let mut gate = unsafe { Tensor<f32, [?, ?]>::uninit([3, 1]) };
+  h[0][0] = 1.0;
+  h[1][0] = 2.0;
+  h[2][0] = 3.0;
+  hp[0][0] = 3.0;
+  hp[1][0] = 2.0;
+  hp[2][0] = 1.0;
+  gate[0][0] = 0.25;
+  gate[1][0] = 0.5;
+  gate[2][0] = 0.75;
+  let gh = transfer(h, Memory::GPU_HBM);
+  let ghp = transfer(hp, Memory::GPU_HBM);
+  let ggate = transfer(gate, Memory::GPU_HBM);
+  let mut gout = unsafe {
+    Tensor<f32, [?, ?], Memory::GPU_HBM>::uninit([3, 1])
+  };
+  token_shift(&mut gout, &gh, &ghp, &ggate, 3);
+  let out = transfer(gout, Memory::CPU_DRAM);
+  expect_at("token_shift", &out, 0, 0, 1.5);
+  expect_at("token_shift", &out, 1, 0, 2.0);
+  expect_at("token_shift", &out, 2, 0, 1.5);
+
+  // L2 normalisation: k = [[1,2],[3,4]], k_k = [[2,1],[1,2]].
+  //   head 0: v = [2,2], |v| = sqrt(8) = 2.8284271, out = [0.70710678, 0.70710678]
+  //   head 1: v = [3,8], |v| = sqrt(73) = 8.5440037, out = [0.35112344, 0.93632918]
+  let mut k = unsafe { Tensor<f32, [?, ?]>::uninit([2, 2]) };
+  let mut kk = unsafe { Tensor<f32, [?, ?]>::uninit([2, 2]) };
+  k[0][0] = 1.0;
+  k[0][1] = 2.0;
+  k[1][0] = 3.0;
+  k[1][1] = 4.0;
+  kk[0][0] = 2.0;
+  kk[0][1] = 1.0;
+  kk[1][0] = 1.0;
+  kk[1][1] = 2.0;
+  let gk = transfer(k, Memory::GPU_HBM);
+  let gkk = transfer(kk, Memory::GPU_HBM);
+  let mut gnorm = unsafe {
+    Tensor<f32, [?, ?], Memory::GPU_HBM>::uninit([2, 2])
+  };
+  l2_normalise_scaled(&mut gnorm, &gk, &gkk, 2, 2);
+  let norm = transfer(gnorm, Memory::CPU_DRAM);
+  expect_at("l2_normalise", &norm, 0, 0, 0.70710678);
+  expect_at("l2_normalise", &norm, 0, 1, 0.70710678);
+  expect_at("l2_normalise", &norm, 1, 0, 0.35112344);
+  expect_at("l2_normalise", &norm, 1, 1, 0.93632918);
+
+  // GroupNorm: group 0 = [1,2,3,4], group 1 = [2,2,2,2].
+  //   mean 2.5, variance 1.25, sqrt(1.25 + 0.00064) = 1.1183202
+  //   group 0 gives (-1.5, -0.5, 0.5, 1.5)/1.1183202
+  //   with weight [1,2,1,1] and bias [0,0,0.5,0]
+  let mut x = unsafe { Tensor<f32, [?, ?]>::uninit([2, 4]) };
+  let mut w = unsafe { Tensor<f32, [?, ?]>::uninit([4, 1]) };
+  let mut b = unsafe { Tensor<f32, [?, ?]>::uninit([4, 1]) };
+  x[0][0] = 1.0;
+  x[0][1] = 2.0;
+  x[0][2] = 3.0;
+  x[0][3] = 4.0;
+  x[1][0] = 2.0;
+  x[1][1] = 2.0;
+  x[1][2] = 2.0;
+  x[1][3] = 2.0;
+  w[0][0] = 1.0;
+  w[1][0] = 2.0;
+  w[2][0] = 1.0;
+  w[3][0] = 1.0;
+  b[0][0] = 0.0;
+  b[1][0] = 0.0;
+  b[2][0] = 0.5;
+  b[3][0] = 0.0;
+  let gx = transfer(x, Memory::GPU_HBM);
+  let gw = transfer(w, Memory::GPU_HBM);
+  let gb = transfer(b, Memory::GPU_HBM);
+  let mut ggn = unsafe {
+    Tensor<f32, [?, ?], Memory::GPU_HBM>::uninit([2, 4])
+  };
+  group_norm(&mut ggn, &gx, &gw, &gb, 2, 4);
+  let gn = transfer(ggn, Memory::CPU_DRAM);
+  expect_at("group_norm", &gn, 0, 0, -1.3412975);
+  expect_at("group_norm", &gn, 0, 1, -0.89419831);
+  expect_at("group_norm", &gn, 0, 2, 0.94709915);
+  expect_at("group_norm", &gn, 0, 3, 1.3412975);
+  expect_at("group_norm", &gn, 1, 0, 0.0);
+  expect_at("group_norm", &gn, 1, 2, 0.5);
+
+  // sigmoid, tanh and SiLU on [0, 1, -1, 2]:
+  //   sigmoid 0.5, 0.73105858, 0.26894142, 0.88079708
+  //   tanh    0,   0.76159416, -0.76159416, 0.96402758
+  //   silu    0,   0.73105858, -0.26894142, 1.76159416
+  let mut sv = unsafe { Tensor<f32, [?, ?]>::uninit([4, 1]) };
+  let mut tv = unsafe { Tensor<f32, [?, ?]>::uninit([4, 1]) };
+  let mut uv = unsafe { Tensor<f32, [?, ?]>::uninit([4, 1]) };
+  for i in 0..4 {
+    sv[i][0] = 0.0;
+    tv[i][0] = 0.0;
+    uv[i][0] = 0.0;
+  }
+  sv[1][0] = 1.0;
+  sv[2][0] = -1.0;
+  sv[3][0] = 2.0;
+  for i in 0..4 {
+    tv[i][0] = sv[i][0];
+    uv[i][0] = sv[i][0];
+  }
+  let mut gs = transfer(sv, Memory::GPU_HBM);
+  let mut gt = transfer(tv, Memory::GPU_HBM);
+  let mut gu = transfer(uv, Memory::GPU_HBM);
+  sigmoid_inplace(&mut gs, 4);
+  let s_back = transfer(gs, Memory::CPU_DRAM);
+  expect_at("sigmoid", &s_back, 0, 0, 0.5);
+  expect_at("sigmoid", &s_back, 1, 0, 0.73105858);
+  expect_at("sigmoid", &s_back, 2, 0, 0.26894142);
+  expect_at("sigmoid", &s_back, 3, 0, 0.88079708);
+  tanh_inplace(&mut gt, 4);
+  let t_back = transfer(gt, Memory::CPU_DRAM);
+  expect_at("tanh", &t_back, 0, 0, 0.0);
+  expect_at("tanh", &t_back, 1, 0, 0.76159416);
+  expect_at("tanh", &t_back, 2, 0, -0.76159416);
+  expect_at("tanh", &t_back, 3, 0, 0.96402758);
+  silu_inplace(&mut gu, 4);
+  let u_back = transfer(gu, Memory::CPU_DRAM);
+  expect_at("silu", &u_back, 0, 0, 0.0);
+  expect_at("silu", &u_back, 1, 0, 0.73105858);
+  expect_at("silu", &u_back, 2, 0, -0.26894142);
+  expect_at("silu", &u_back, 3, 0, 1.76159416);
+
+  // HiLS logits: q = [[1,0],[-1,2]], two keys per head, scale 0.125.
+  //   head 0: 1*1 + 0*1 = 1 -> 0.125;  1*0 + 0*1 = 0 -> 0
+  //   head 1: -1*2 + 2*0 = -2 -> -0.25; -1*1 + 2*1 = 1 -> 0.125
+  let mut q = unsafe { Tensor<f32, [?, ?]>::uninit([2, 2]) };
+  let mut kk2 = unsafe { Tensor<f32, [?, ?]>::uninit([2, 4]) };
+  q[0][0] = 1.0;
+  q[0][1] = 0.0;
+  q[1][0] = -1.0;
+  q[1][1] = 2.0;
+  kk2[0][0] = 1.0;
+  kk2[0][1] = 1.0;
+  kk2[0][2] = 0.0;
+  kk2[0][3] = 1.0;
+  kk2[1][0] = 2.0;
+  kk2[1][1] = 0.0;
+  kk2[1][2] = 1.0;
+  kk2[1][3] = 1.0;
+  let gq = transfer(q, Memory::GPU_HBM);
+  let gk2 = transfer(kk2, Memory::GPU_HBM);
+  let mut gl = unsafe { Tensor<f32, [?, ?], Memory::GPU_HBM>::uninit([2, 2]) };
+  hils_logits(&mut gl, &gq, &gk2, 2, 2, 2, 0.125);
+  let l = transfer(gl, Memory::CPU_DRAM);
+  expect_at("hils_logits", &l, 0, 0, 0.125);
+  expect_at("hils_logits", &l, 0, 1, 0.0);
+  expect_at("hils_logits", &l, 1, 0, -0.25);
+  expect_at("hils_logits", &l, 1, 1, 0.125);
+
+  // HiLS weights: one head, two chunks of two tokens, two window tokens.
+  //   logits      [1.0, 2.0, 0.0, 0.0, 0.5, 0.25]
+  //   chunk_score [0.75, 0.5]
+  //   shift = max(2.0, 0.75) = 2.0
+  //   z = [e^-1.25, e^-1.5] = [0.2865048, 0.22313016]
+  //   Z = 0.2865048 + 0.22313016 + e^-1.5 + e^-1.75 = 0.90653906
+  //   chunk 0 mass 1.3678794, chunk 1 mass 0.27067057
+  //   chunk tokens: 0.084996897, 0.23104552, 0.12306704, 0.12306704
+  //   window tokens: 0.24613408, 0.19168942
+  //   and each chunk's tokens add up to z_c / Z: 0.31604242, 0.24613408
+  let mut lg = unsafe { Tensor<f32, [?, ?]>::uninit([1, 6]) };
+  let mut sc = unsafe { Tensor<f32, [?, ?]>::uninit([1, 2]) };
+  lg[0][0] = 1.0;
+  lg[0][1] = 2.0;
+  lg[0][2] = 0.0;
+  lg[0][3] = 0.0;
+  lg[0][4] = 0.5;
+  lg[0][5] = 0.25;
+  sc[0][0] = 0.75;
+  sc[0][1] = 0.5;
+  let glg = transfer(lg, Memory::GPU_HBM);
+  let gsc = transfer(sc, Memory::GPU_HBM);
+  let mut gwc = unsafe {
+    Tensor<f32, [?, ?], Memory::GPU_HBM>::uninit([1, 4])
+  };
+  let mut gww = unsafe {
+    Tensor<f32, [?, ?], Memory::GPU_HBM>::uninit([1, 2])
+  };
+  hils_weights(&mut gwc, &mut gww, &glg, &gsc, 1, 2, 2, 2);
+  let wc = transfer(gwc, Memory::CPU_DRAM);
+  let ww = transfer(gww, Memory::CPU_DRAM);
+  expect_at("hils_weights_chunk", &wc, 0, 0, 0.084996897);
+  expect_at("hils_weights_chunk", &wc, 0, 1, 0.23104552);
+  expect_at("hils_weights_chunk", &wc, 0, 2, 0.12306704);
+  expect_at("hils_weights_chunk", &wc, 0, 3, 0.12306704);
+  expect_at("hils_weights_window", &ww, 0, 0, 0.24613408);
+  expect_at("hils_weights_window", &ww, 0, 1, 0.19168942);
+  expect("hils_weights_chunk_mass_0", wc[0][0] + wc[0][1], 0.31604242);
+  expect("hils_weights_chunk_mass_1", wc[0][2] + wc[0][3], 0.24613408);
+
+  println!("all shared kernels match the worked examples");
+  return 0;
+}

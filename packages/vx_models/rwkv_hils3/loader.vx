@@ -1,0 +1,665 @@
+//===- loader.vx - rwkv-hils-3 weights ---------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// `model.safetensors` is 8 bytes giving the header length, that many bytes of
+// JSON naming every tensor with its shape and byte range, then the tensor bytes
+// (spec section 2). The file is 178 MB of fp32, 313 tensors, and the names and
+// shapes below are the spec's tables, not the file's.
+//
+// Every tensor is copied onto the card once, when the file is read, and the
+// loader hands out views of that copy. `weights_check_all` compares the file against
+// the spec: each name must exist with the shape the spec gives, and the totals
+// must be 313 tensors, 44,616,292 elements, 44,616,192 of them trainable.
+//
+// The loader reads bytes and never interprets a weight value on the host: the
+// bytes go to the card as they came out of the file, so no rounding or
+// endianness question arises here.
+import std::fs;
+import std::vec;
+import std::io;
+import std::string;
+import core::num;
+
+extern {
+  /// Allocate `bytes` of device memory and copy the host buffer into it.
+  ///
+  /// Hand-written FFI to the dispatch ABI (`include/vx_hardware_runtime.h`).
+  /// The pointer comes back in `Memory::GPU_HBM`, which is what lets a view of
+  /// it be read inside a region on the card.
+  fn vx_plugin_alloc_and_transfer(bytes : i64, host_ptr : *mut u8, topology_id : i32,
+  space_access : i32) -> *mut f32 in Memory::GPU_HBM;
+  /// Free a buffer this loader allocated on the card.
+  fn vx_plugin_free(device_ptr : *mut f32 in Memory::GPU_HBM, topology_id : i32) -> void;
+}
+
+/// The dispatch id of the card's memory: `Memory::GPU_HBM` is the GPU band's
+/// first device in both `topology_dispatch_id` and the runtime.
+const GPU_TOPOLOGY : i32 = 500;
+
+/// The tensors the spec lists, and the totals the file must agree with.
+const TENSOR_COUNT : i32 = 313;
+const ELEMENT_COUNT : i64 = 44616292;
+/// Elements that are trainable parameters: the four 25-value `hope.inv_freq`
+/// buffers are registered buffers, not parameters (spec section 2).
+const TRAINABLE_COUNT : i64 = 44616192;
+
+/// One tensor: its name as a slice of the header, its shape, and its address.
+struct WeightTensor {
+  name_at : i32,
+  name_len : i32,
+  rank : i32,
+  d0 : i32,
+  d1 : i32,
+  d2 : i32,
+  d3 : i32,
+  elements : i32,
+  bytes : i64,
+  // Byte offset of the tensor inside the file's data section.
+  offset : i64,
+  dev : *mut f32 in Memory::GPU_HBM,
+}
+
+impl Copy for WeightTensor {}
+
+/// The loaded file.
+struct Weights {
+  // The header bytes, kept because every name is a slice of them.
+  header : Vec<u8>,
+  entries : Vec<WeightTensor>,
+  // How many bytes the card is holding.
+  device_bytes : i64,
+}
+
+impl Weights {
+  /// How many tensors were read.
+  fn count(self : &Weights) -> i32 {
+    return self.entries.len();
+  }
+
+  /// How many bytes of weights this loader allocated on the card.
+  fn device_bytes(self : &Weights) -> i64 {
+    return self.device_bytes;
+  }
+}
+
+/// The byte at `at`, as a number so it can be compared with a character code.
+fn st_byte(buf : &Vec<u8>, at : i32) -> i32 {
+  return buf.get(at) as i32;
+}
+
+fn st_skip_ws(buf : &Vec<u8>, start : i32) -> i32 {
+  let mut at = start;
+  while at < buf.len() {
+    let c = st_byte(buf, at);
+    if c == 32 || c == 10 || c == 13 || c == 9 {
+      at = at + 1;
+    } else {
+      break;
+    }
+  }
+  return at;
+}
+
+/// Consume the byte `c`, or stop the program naming the offset.
+fn st_expect(buf : &Vec<u8>, at : i32, c : i32) -> i32 {
+  if st_byte(buf, at) != c {
+    print!("the safetensors header at byte ");
+    print(at);
+    println!(" is not the JSON this loader reads");
+    panic("unexpected byte in the safetensors header");
+  }
+  return at + 1;
+}
+
+/// Whether the name at `at` is the C string `want`, letter for letter.
+fn st_name_is(buf : &Vec<u8>, at : i32, len : i32, want : *const i8) -> bool {
+  let mut i = 0;
+  loop {
+    let w = unsafe { want[i] };
+    if w == 0 {
+      return i == len;
+    }
+    if i >= len {
+      return false;
+    }
+    if st_byte(buf, at + i) != (w as i32) {
+      return false;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+/// Read exactly `len` bytes at file offset `at`.
+///
+/// One call, because the runtime's read is one `read(2)` on a regular file and
+/// that delivers the whole request. A short read would mean the file changed
+/// underneath the loader, so it stops the program rather than looping.
+fn st_read_exactly(f : &mut File, at : i64, buf : *mut u8, len : i64) -> void {
+  let landed = f.seek(at, 0);
+  if landed != at {
+    panic("the weights file could not be positioned at a tensor");
+  }
+  let got = unsafe { f.read(buf, len as u64) };
+  if (got as i64) != len {
+    print!("wanted ");
+    print(len);
+    print!(" bytes at file offset ");
+    print(at);
+    print!(" but read ");
+    print(got);
+    println!("");
+    panic("the weights file is shorter than its header says");
+  }
+}
+
+/// The length of the JSON header that follows the first 8 bytes.
+fn st_header_length(f : &mut File) -> i64 {
+  let mut prefix = Vec<u8>::with_capacity(8);
+  for i in 0..8 {
+    prefix.push(0);
+  }
+  st_read_exactly(f, 0, prefix.as_mut_ptr(), 8);
+  let mut n : i64 = 0;
+  let mut scale : i64 = 1;
+  for i in 0..8 {
+    n = n + (prefix.get(i) as i64) * scale;
+    scale = scale * 256;
+  }
+  return n;
+}
+
+/// A decimal number: the header has no negative or fractional values.
+fn st_parse_int(buf : &Vec<u8>, start : i32) -> (i64, i32) {
+  let mut at = start;
+  let mut value : i64 = 0;
+  let mut digits = 0;
+  while at < buf.len() {
+    let c = st_byte(buf, at);
+    if c < 48 || c > 57 {
+      break;
+    }
+    value = value * 10 + ((c - 48) as i64);
+    digits = digits + 1;
+    at = at + 1;
+  }
+  if digits == 0 {
+    panic("a value in the safetensors header is not a number");
+  }
+  return (value, at);
+}
+
+/// A `[d0, d1, ...]` shape, which this model never writes deeper than four.
+fn st_parse_shape(buf : &Vec<u8>, start : i32, t : &mut WeightTensor) -> i32 {
+  let mut at = st_expect(buf, start, 91);
+  let mut dims : Tensor<i32, [4]> = [1, 1, 1, 1];
+  let mut rank = 0;
+  at = st_skip_ws(buf, at);
+  while st_byte(buf, at) != 93 {
+    let (value, next) = st_parse_int(buf, at);
+    if rank >= 4 {
+      panic("a tensor in the weights file has more than four dimensions");
+    }
+    dims[rank] = value as i32;
+    rank = rank + 1;
+    at = st_skip_ws(buf, next);
+    if st_byte(buf, at) == 44 {
+      at = st_skip_ws(buf, at + 1);
+    }
+  }
+  t.rank = rank;
+  t.d0 = dims[0];
+  t.d1 = dims[1];
+  t.d2 = dims[2];
+  t.d3 = dims[3];
+  return at + 1;
+}
+
+/// A `[start, end]` byte range inside the data section.
+fn st_parse_offsets(buf : &Vec<u8>, start : i32, t : &mut WeightTensor) -> i32 {
+  let mut at = st_expect(buf, start, 91);
+  at = st_skip_ws(buf, at);
+  let (first, next) = st_parse_int(buf, at);
+  at = st_skip_ws(buf, next);
+  at = st_expect(buf, at, 44);
+  at = st_skip_ws(buf, at);
+  let (second, next2) = st_parse_int(buf, at);
+  at = st_skip_ws(buf, next2);
+  t.offset = first;
+  t.bytes = second - first;
+  return st_expect(buf, at, 93);
+}
+
+/// Skip a value this loader does not read, such as `__metadata__`'s object.
+fn st_skip_object(buf : &Vec<u8>, start : i32) -> i32 {
+  let mut at = st_expect(buf, start, 123);
+  let mut depth = 1;
+  while depth > 0 {
+    let c = st_byte(buf, at);
+    if c == 123 {
+      depth = depth + 1;
+    }
+    if c == 125 {
+      depth = depth - 1;
+    }
+    at = at + 1;
+  }
+  return at;
+}
+
+/// One `{"dtype":..,"shape":..,"data_offsets":..}` entry.
+fn st_parse_tensor(buf : &Vec<u8>, start : i32, name_at : i32, name_len : i32,
+t : &mut WeightTensor) -> i32 {
+  let mut at = st_expect(buf, st_skip_ws(buf, start), 123);
+  at = st_skip_ws(buf, at);
+  let mut saw_dtype = 0;
+  let mut saw_shape = 0;
+  let mut saw_offsets = 0;
+  while st_byte(buf, at) != 125 {
+    at = st_expect(buf, at, 34);
+    let key_at = at;
+    while st_byte(buf, at) != 34 {
+      at = at + 1;
+    }
+    let key_len = at - key_at;
+    at = st_expect(buf, st_skip_ws(buf, at + 1), 58);
+    at = st_skip_ws(buf, at);
+    if st_name_is(buf, key_at, key_len, "dtype") {
+      at = st_expect(buf, at, 34);
+      let val_at = at;
+      while st_byte(buf, at) != 34 {
+        at = at + 1;
+      }
+      if !st_name_is(buf, val_at, at - val_at, "F32") {
+        panic("a tensor in the weights file is not F32");
+      }
+      at = at + 1;
+      saw_dtype = 1;
+    } else if st_name_is(buf, key_at, key_len, "shape") {
+      at = st_parse_shape(buf, at, t);
+      saw_shape = 1;
+    } else if st_name_is(buf, key_at, key_len, "data_offsets") {
+      at = st_parse_offsets(buf, at, t);
+      saw_offsets = 1;
+    } else {
+      panic("a tensor entry in the header has a key this loader does not read");
+    }
+    at = st_skip_ws(buf, at);
+    if st_byte(buf, at) == 44 {
+      at = st_skip_ws(buf, at + 1);
+    }
+  }
+  if saw_dtype == 0 || saw_shape == 0 || saw_offsets == 0 {
+    panic("a tensor entry in the header is missing dtype, shape or data_offsets");
+  }
+  t.name_at = name_at;
+  t.name_len = name_len;
+  t.elements = t.d0 * t.d1 * t.d2 * t.d3;
+  if t.bytes != (t.elements as i64) * 4 {
+    panic("a tensor's byte range does not match its shape at four bytes an element");
+  }
+  return at + 1;
+}
+
+/// Walk the header's top-level object and collect one entry per tensor.
+fn st_parse_header(buf : &Vec<u8>, entries : &mut Vec<WeightTensor>) -> void {
+  let mut at = st_expect(buf, st_skip_ws(buf, 0), 123);
+  at = st_skip_ws(buf, at);
+  while st_byte(buf, at) != 125 {
+    at = st_expect(buf, at, 34);
+    let name_at = at;
+    while st_byte(buf, at) != 34 {
+      if st_byte(buf, at) == 92 {
+        panic("a tensor name in the header carries an escape this loader does not read");
+      }
+      at = at + 1;
+    }
+    let name_len = at - name_at;
+    at = st_expect(buf, st_skip_ws(buf, at + 1), 58);
+    at = st_skip_ws(buf, at);
+    if st_byte(buf, at) != 123 {
+      panic("a value in the header is not an object");
+    }
+    if st_name_is(buf, name_at, name_len, "__metadata__") {
+      at = st_skip_object(buf, at);
+    } else {
+      let mut t = WeightTensor {
+        name_at : name_at, name_len : name_len, rank : 0,
+        d0 : 1, d1 : 1, d2 : 1, d3 : 1,
+        elements : 0, bytes : 0, offset : 0,
+        dev : unsafe { 0 as *mut f32 in Memory::GPU_HBM },
+      };
+      at = st_parse_tensor(buf, at, name_at, name_len, &mut t);
+      entries.push(t);
+    }
+    at = st_skip_ws(buf, at);
+    if st_byte(buf, at) == 44 {
+      at = st_skip_ws(buf, at + 1);
+    }
+  }
+}
+
+/// Read the file at `path` and put every tensor on the card.
+///
+/// The file is read one tensor at a time through a single scratch buffer, so
+/// the host holds at most the largest tensor (8 MiB) rather than the whole
+/// 178 MB, and the card ends up holding exactly the file's data.
+fn load_weights(path : *const i8) -> Weights {
+  let mut f = unsafe { File::open(path, OpenMode::Read()) };
+  let hlen = st_header_length(&mut f);
+  if hlen <= 0 || hlen > 268435456 {
+    print!("the header length is ");
+    println!(hlen);
+    panic("the safetensors header length is not a size this loader accepts");
+  }
+
+  let mut header = Vec<u8>::with_capacity(hlen as i32);
+  for i in 0..(hlen as i32) {
+    header.push(0);
+  }
+  st_read_exactly(&mut f, 8, header.as_mut_ptr(), hlen);
+
+  let mut entries = Vec<WeightTensor>::new();
+  st_parse_header(&header, &mut entries);
+  if entries.len() != TENSOR_COUNT {
+    print!("the file holds ");
+    print(entries.len());
+    print!(" tensors, the spec says ");
+    print(TENSOR_COUNT);
+    println!("");
+    panic("the weights file does not hold the tensors the spec lists");
+  }
+
+  let data_at = 8 + hlen;
+  let mut scratch_cap : i32 = 4096;
+  let mut scratch = Vec<u8>::with_capacity(scratch_cap);
+  let mut total : i64 = 0;
+  for i in 0..entries.len() {
+    let e = entries.get(i);
+    if e.bytes > (scratch_cap as i64) {
+      scratch_cap = e.bytes as i32;
+      scratch = Vec<u8>::with_capacity(scratch_cap);
+    }
+    st_read_exactly(&mut f, data_at + e.offset, scratch.as_mut_ptr(), e.bytes);
+    let dev = unsafe {
+      vx_plugin_alloc_and_transfer(e.bytes, scratch.as_mut_ptr(), GPU_TOPOLOGY, 0)
+    };
+    let t = WeightTensor {
+      name_at : e.name_at, name_len : e.name_len, rank : e.rank,
+      d0 : e.d0, d1 : e.d1, d2 : e.d2, d3 : e.d3,
+      elements : e.elements, bytes : e.bytes, offset : e.offset,
+      dev : dev,
+    };
+    entries.set(i, t);
+    total = total + e.bytes;
+  }
+  return Weights {
+    header : header, entries : entries, device_bytes : total
+  };
+}
+
+/// Give the card's memory back.
+fn weights_free(w : &Weights) -> void {
+  for i in 0..w.entries.len() {
+    let e = w.entries.get(i);
+    unsafe { vx_plugin_free(e.dev, GPU_TOPOLOGY) };
+  }
+}
+
+/// Whether the tensor at `at` is the byte string `want`.
+fn st_bytes_are(buf : &Vec<u8>, at : i32, len : i32, want : &Vec<u8>, want_len : i32) -> bool {
+  if len != want_len {
+    return false;
+  }
+  for i in 0..len {
+    if st_byte(buf, at + i) != st_byte(want, i) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// The index of the tensor called `name`, or -1.
+fn weights_find(w : &Weights, name : *const i8) -> i32 {
+  for i in 0..w.entries.len() {
+    let e = w.entries.get(i);
+    if st_name_is(&w.header, e.name_at, e.name_len, name) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/// The index of the tensor called `name`, which the spec says must be there.
+fn weights_require(w : &Weights, name : *const i8) -> i32 {
+  let idx = weights_find(w, name);
+  if idx < 0 {
+    print!("the weights file has no tensor ");
+    st_print_name_c(name, unsafe { string_length(name) });
+    println!("");
+    panic("a tensor the spec names is missing from the weights file");
+  }
+  return idx;
+}
+
+/// Print a C string whose length is already known.
+fn st_print_name_c(name : *const i8, len : i32) -> void {
+  let mut copy = Vec<u8>::with_capacity(len);
+  for i in 0..len {
+    copy.push(unsafe { name[i] } as u8);
+  }
+  let _n = unsafe { stdout_write(copy.as_mut_ptr(), len as u64) };
+}
+
+/// A `[rows, cols]` view of the tensor called `name`.
+///
+/// A safetensors tensor is a flat run of bytes. This model reads every one of
+/// them as rank 2: a vector is `[n, 1]`, a `(H, Dh)` head block is `[H, Dh]`,
+/// and the `(H, K, V)` recurrence state is `[H, K*V]`. That keeps one view
+/// function for the whole model.
+fn weights_view2(w : &Weights, name : *const i8) -> Tensor<f32, [?, ?], Memory::GPU_HBM> {
+  let idx = weights_require(w, name);
+  let e = w.entries.get(idx);
+  let rows = e.d0;
+  let cols = e.elements / e.d0;
+  return unsafe { tensor_view_2d(e.dev, rows, cols) };
+}
+
+/// Append a C string's bytes.
+fn st_push_ascii(out : &mut Vec<u8>, text : *const i8) -> void {
+  let mut i = 0;
+  loop {
+    let c = unsafe { text[i] };
+    if c == 0 {
+      break;
+    }
+    out.push(c as u8);
+    i = i + 1;
+  }
+}
+
+/// Build `layers.<layer>.<suffix>`, or just `suffix` for a tensor outside the stack.
+fn st_put_name(out : &mut Vec<u8>, layer : i32, suffix : *const i8) -> void {
+  if layer >= 0 {
+    st_push_ascii(out, "layers.");
+    if layer >= 10 {
+      out.push(48 + ((layer / 10) as u8));
+    }
+    out.push(48 + ((layer % 10) as u8));
+    out.push(46);
+  }
+  st_push_ascii(out, suffix);
+}
+
+/// Print a name that was built in a buffer.
+fn st_print_name_from_bytes(name : &Vec<u8>) -> void {
+  let _n = unsafe { stdout_write(name.as_mut_ptr(), name.len() as u64) };
+}
+
+/// Whether layer `i` is a HiLS layer. The order is computed, not read from
+/// `config.json` (spec section 1): three RWKV-7 layers, two HiLS, five more
+/// RWKV-7, two HiLS.
+fn st_is_hils_layer(i : i32) -> bool {
+  return i == 3 || i == 4 || i == 10 || i == 11;
+}
+
+/// Check one tensor the spec names: it exists, and its shape is this shape.
+fn weights_check(w : &Weights, layer : i32, suffix : *const i8, rank : i32,
+a : i32, b : i32, c : i32, d : i32) -> void {
+  let mut name = Vec<u8>::new();
+  st_put_name(&mut name, layer, suffix);
+  let mut idx = -1;
+  for i in 0..w.entries.len() {
+    let e = w.entries.get(i);
+    if st_bytes_are(&w.header, e.name_at, e.name_len, &name, name.len()) {
+      idx = i;
+    }
+  }
+  if idx < 0 {
+    print!("the weights file has no tensor named ");
+    st_print_name_from_bytes(&name);
+    println!("");
+    panic("a tensor the spec names is missing from the weights file");
+  }
+  let e = w.entries.get(idx);
+  if e.rank != rank || e.d0 != a || e.d1 != b || e.d2 != c || e.d3 != d {
+    print!("tensor ");
+    st_print_name_from_bytes(&name);
+    print!(" has shape (");
+    print(e.d0);
+    print!(", ");
+    print(e.d1);
+    print!(", ");
+    print(e.d2);
+    print!(", ");
+    print(e.d3);
+    print!(") at rank ");
+    println!(e.rank);
+    panic("a tensor's shape is not the shape the spec gives");
+  }
+}
+
+/// The tensors every layer has (spec section 2, "Every layer").
+fn weights_check_common_layer(w : &Weights, i : i32) -> void {
+  weights_check(w, i, "norm1.weight", 1, 512, 1, 1, 1);
+  weights_check(w, i, "norm1.bias", 1, 512, 1, 1, 1);
+  weights_check(w, i, "norm2.weight", 1, 512, 1, 1, 1);
+  weights_check(w, i, "norm2.bias", 1, 512, 1, 1, 1);
+  weights_check(w, i, "ffn.up.weight", 2, 2048, 512, 1, 1);
+  weights_check(w, i, "ffn.down.weight", 2, 512, 2048, 1, 1);
+}
+
+/// The tensors an RWKV-7 layer has (spec section 2.1).
+fn weights_check_rwkv_layer(w : &Weights, i : i32) -> void {
+  weights_check(w, i, "attn.x_r", 3, 1, 1, 512, 1);
+  weights_check(w, i, "attn.x_w", 3, 1, 1, 512, 1);
+  weights_check(w, i, "attn.x_k", 3, 1, 1, 512, 1);
+  weights_check(w, i, "attn.x_v", 3, 1, 1, 512, 1);
+  weights_check(w, i, "attn.x_a", 3, 1, 1, 512, 1);
+  weights_check(w, i, "attn.x_g", 3, 1, 1, 512, 1);
+  weights_check(w, i, "attn.r_proj.weight", 2, 512, 512, 1, 1);
+  weights_check(w, i, "attn.k_proj.weight", 2, 512, 512, 1, 1);
+  weights_check(w, i, "attn.v_proj.weight", 2, 512, 512, 1, 1);
+  weights_check(w, i, "attn.o_proj.weight", 2, 512, 512, 1, 1);
+  weights_check(w, i, "attn.w_lora.lora.0.weight", 2, 64, 512, 1, 1);
+  weights_check(w, i, "attn.w_lora.lora.2.weight", 2, 512, 64, 1, 1);
+  weights_check(w, i, "attn.w_lora.lora.2.bias", 1, 512, 1, 1, 1);
+  weights_check(w, i, "attn.a_lora.lora.0.weight", 2, 64, 512, 1, 1);
+  weights_check(w, i, "attn.a_lora.lora.2.weight", 2, 512, 64, 1, 1);
+  weights_check(w, i, "attn.a_lora.lora.2.bias", 1, 512, 1, 1, 1);
+  weights_check(w, i, "attn.g_lora.lora.0.weight", 2, 128, 512, 1, 1);
+  weights_check(w, i, "attn.g_lora.lora.2.weight", 2, 512, 128, 1, 1);
+  weights_check(w, i, "attn.k_k", 1, 512, 1, 1, 1);
+  weights_check(w, i, "attn.k_a", 1, 512, 1, 1, 1);
+  weights_check(w, i, "attn.r_k", 2, 8, 64, 1, 1);
+  weights_check(w, i, "attn.g_norm.weight", 1, 512, 1, 1, 1);
+  weights_check(w, i, "attn.g_norm.bias", 1, 512, 1, 1, 1);
+  // The value-residual gate is absent on layer 0, which is its source.
+  if i != 0 {
+    weights_check(w, i, "attn.v_lora.lora.0.weight", 2, 32, 512, 1, 1);
+    weights_check(w, i, "attn.v_lora.lora.2.weight", 2, 512, 32, 1, 1);
+    weights_check(w, i, "attn.v_lora.lora.2.bias", 1, 512, 1, 1, 1);
+  }
+}
+
+/// The tensors a HiLS layer has (spec section 2.2).
+fn weights_check_hils_layer(w : &Weights, i : i32) -> void {
+  weights_check(w, i, "attn.q_proj.weight", 2, 512, 512, 1, 1);
+  weights_check(w, i, "attn.k_proj.weight", 2, 512, 512, 1, 1);
+  weights_check(w, i, "attn.v_proj.weight", 2, 512, 512, 1, 1);
+  weights_check(w, i, "attn.o_proj.weight", 2, 512, 512, 1, 1);
+  weights_check(w, i, "attn.q_cal_down.weight", 2, 64, 512, 1, 1);
+  weights_check(w, i, "attn.q_cal_up.weight", 2, 512, 64, 1, 1);
+  weights_check(w, i, "attn.shared_query", 4, 1, 8, 1, 64);
+  weights_check(w, i, "attn.hope.inv_freq", 1, 25, 1, 1, 1);
+}
+
+/// Check the whole file against the spec's tables.
+///
+/// Every name the spec gives must be present with the spec's shape, and the
+/// totals must agree. 313 distinct names found in a file of 313 tensors means
+/// the file holds nothing else.
+fn weights_check_all(w : &Weights) -> void {
+  weights_check(w, -1, "emb.weight", 2, 4096, 512, 1, 1);
+  weights_check(w, -1, "norm.weight", 1, 512, 1, 1, 1);
+  weights_check(w, -1, "norm.bias", 1, 512, 1, 1, 1);
+  weights_check(w, -1, "lm_head.weight", 2, 4096, 512, 1, 1);
+
+  for i in 0..12 {
+    weights_check_common_layer(w, i);
+    if st_is_hils_layer(i) {
+      weights_check_hils_layer(w, i);
+    } else {
+      weights_check_rwkv_layer(w, i);
+    }
+  }
+
+  if w.entries.len() != TENSOR_COUNT {
+    print!("the file holds ");
+    print(w.entries.len());
+    print!(" tensors, the spec says ");
+    print(TENSOR_COUNT);
+    println!("");
+    panic("the weights file's tensor count is wrong");
+  }
+
+  let mut elements : i64 = 0;
+  let mut trainable : i64 = 0;
+  for i in 0..w.entries.len() {
+    let e = w.entries.get(i);
+    elements = elements + (e.elements as i64);
+    if !st_ends_with(&w.header, e.name_at, e.name_len, ".hope.inv_freq") {
+      trainable = trainable + (e.elements as i64);
+    }
+  }
+  if elements != ELEMENT_COUNT {
+    print!("the file holds ");
+    print(elements);
+    print!(" elements, the spec says ");
+    print(ELEMENT_COUNT);
+    println!("");
+    panic("the weights file's element count is wrong");
+  }
+  if trainable != TRAINABLE_COUNT {
+    print!("the file holds ");
+    print(trainable);
+    print!(" trainable elements, the spec says ");
+    print(TRAINABLE_COUNT);
+    println!("");
+    panic("the weights file's trainable element count is wrong");
+  }
+}
+
+/// Whether a name ends with `suffix`.
+fn st_ends_with(buf : &Vec<u8>, at : i32, len : i32, suffix : *const i8) -> bool {
+  let n = unsafe { string_length(suffix) };
+  if n > len {
+    return false;
+  }
+  return st_name_is(buf, at + len - n, n, suffix);
+}

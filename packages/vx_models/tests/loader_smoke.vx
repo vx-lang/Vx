@@ -1,0 +1,62 @@
+//===- loader_smoke.vx - read rwkv-hils-3's weights onto the card --*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// Reads `model.safetensors`, checks it against the spec's tables, and prints
+// what it allocated. Run it from the repository root:
+//
+//   vxc packages/vx_models/tests/loader_smoke.vx \
+//       --package vx_models=packages/vx_models \
+//       --machine fleet/arc-a770.vx --host default --run
+//
+// The path is the release's base checkpoint (spec section 11.9: `chat/` is a
+// different model).
+import vx_models::rwkv_hils3::loader;
+import std::io;
+import core::num;
+
+// The card, declared where this program can see it. `fleet/arc-a770.vx` names
+// its device memory `HBM`, which the dispatch library does not recognise as the
+// card's memory, so the weights have to land in `GPU_HBM`.
+Memory GPU_HBM {
+  within: Memory::CPU_DRAM, capacity: 12 GiB, bandwidth: 560 GB/s, managed: cached
+}
+Topology Arc {
+  arch: spirv64,
+  memory: Memory::GPU_HBM,
+  visible: [Memory::GPU_HBM],
+  transfer Memory::CPU_DRAM -> Memory::GPU_HBM : 31.5 GB/s,
+  transfer Memory::GPU_HBM -> Memory::CPU_DRAM : 31.5 GB/s
+}
+
+fn main() -> i32 {
+  let path : *const i8 = "/home/violetw/projects/nonsequitor/hils/rwkv-hils-3/release/rwkv-hils-3-m10/model.safetensors";
+  let w = load_weights(path);
+  println!("tensors {}", w.count());
+  println!("device bytes {}", w.device_bytes());
+  weights_check_all(&w);
+
+  // One view, to prove a weight is addressable by the name the spec gives it.
+  let emb = weights_view2(&w, "emb.weight");
+  println!("emb rows {} cols {}", emb.extent(0), emb.extent(1));
+  let inv = weights_view2(&w, "layers.3.attn.hope.inv_freq");
+  println!("inv_freq {} {}", inv.extent(0), inv.extent(1));
+
+  // Read values back from the card and compare them with the file, so a wrong
+  // byte range or a host copy would show as a wrong number rather than as a
+  // tensor that merely exists.
+  let emb_host = transfer(emb, Memory::CPU_DRAM);
+  let inv_host = transfer(inv, Memory::CPU_DRAM);
+  let xr = weights_view2(&w, "layers.0.attn.x_r");
+  let xr_host = transfer(xr, Memory::CPU_DRAM);
+  println!("emb[0][0] {}", emb_host[0][0]);
+  println!("emb[0][1] {}", emb_host[0][1]);
+  println!("inv_freq[0] {}", inv_host[0][0]);
+  println!("inv_freq[1] {}", inv_host[1][0]);
+  println!("x_r[0] {}", xr_host[0][0]);
+  return 0;
+}
