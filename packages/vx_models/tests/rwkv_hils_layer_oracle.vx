@@ -49,6 +49,7 @@
 //   weights    the shift and both branches' weights, recorded the same way
 //   attended   the mix before `o_proj`, i.e. the input of the `o_proj` module
 //   out        the layer's return value
+import vx_models::rwkv_hils3::graph_kernels;
 import vx_models::rwkv_hils3::hils;
 import vx_models::rwkv_hils3::kernels;
 import vx_models::rwkv_hils3::loader;
@@ -426,6 +427,16 @@ fn run_case(w : &Weights, case : *const i8, tokens : i32) -> void {
   let mut attended = device_buffer(8, 64);
   let mut out = device_buffer(512, 1);
 
+  // The same four steps as the graph runs them (`graph_kernels.vx`), against
+  // the same fixtures. The model calls these, not the calls above, so matching
+  // them is what the end-to-end run depends on.
+  let mut gk_places = device_buffer(8, COLUMNS);
+  let mut gk_logits = device_buffer(8, COLUMNS);
+  let mut gk_chunk_w = device_buffer(8, 16 * 64);
+  let mut gk_window_w = device_buffer(8, 575);
+  let mut gk_shift = device_buffer(8, 1);
+  let mut gk_attended = device_buffer(8, 64);
+
   // The rotation's angles, from the checkpoint's own `hope.inv_freq` (spec
   // section 2.2: 25 frequencies, so the first 50 of the 64 channels rotate).
   let mut cos_t = device_buffer(tokens, 25);
@@ -501,6 +512,18 @@ fn run_case(w : &Weights, case : *const i8, tokens : i32) -> void {
     hils_weights(&mut chunk_w, &mut window_w, &mut shift, &logits, &sel_score,
     8, 64, hils_window_length(t), slots);
 
+    // The graph's fixed-bound rewrite of the same four steps, on the same
+    // state. It reads the cache at the gathered positions instead of gathering
+    // it, so its `places` must select the same positions and its arithmetic
+    // must reach the same weights.
+    let window_len = hils_window_length(t);
+    gk_positions(&mut gk_places, &sel_index, t);
+    gk_logits(&mut gk_logits, &q, &k_slab, &gk_places);
+    gk_weights(&mut gk_chunk_w, &mut gk_window_w, &mut gk_shift, &gk_logits,
+    &sel_score, window_len);
+    gk_attend(&mut gk_attended, &gk_chunk_w, &gk_window_w, &v_slab, &gk_places,
+    window_len);
+
     // The sampled queries are the ones the fixture holds the whole gathered
     // logits and both branches' weights for.
     for row in 0..SAMPLE_ROWS {
@@ -512,6 +535,17 @@ fn run_case(w : &Weights, case : *const i8, tokens : i32) -> void {
         check_heads(&mut worst, 8, "window weight", &mut window_w, 575, 0,
         hils_window_length(t), &want_window_w, row * 575);
         check_heads(&mut worst, 8, "shift", &mut shift, 1, 0, 1, &want_shift, row);
+
+        check_logits(&mut worst, "graph logits", &mut gk_logits, &mut gk_places,
+        &want_logits, row);
+        check_heads(&mut worst, 8, "graph chunk weight", &mut gk_chunk_w, 1024,
+        0, slots * 64, &want_chunk_w, row * 1024);
+        check_heads(&mut worst, 8, "graph window weight", &mut gk_window_w, 575,
+        0, hils_window_length(t), &want_window_w, row * 575);
+        check_heads(&mut worst, 8, "graph shift", &mut gk_shift, 1, 0, 1,
+        &want_shift, row);
+        check_token_row(&mut worst, 9, "graph attended", &mut gk_attended, 512,
+        &want_attn, t);
       }
     }
 

@@ -1,0 +1,15 @@
+//===- shapes.vx - the widths every part of rwkv-hils-3 shares ---*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// Spec section 1's `d_model`, `num_heads` and `d_head`. They live in one place
+// because the RWKV-7 layer, the HiLS layer and the graph that runs both must
+// agree on them, and this compiler rejects the same constant declared in two
+// modules a program imports.
+const D : i32 = 512;
+const HEADS : i32 = 8;
+const HEAD_WIDTH : i32 = 64;

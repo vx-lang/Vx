@@ -1,0 +1,913 @@
+//===- graph.vx - the whole rwkv-hils-3 model for one token -------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// Spec sections 5 and 6.5: the embedding, the twelve layers in the order
+// `layer_pattern` gives them, the final LayerNorm, and the output projection.
+// One call is one token, so the decode loop in `decode.vx` can run prefill and
+// generation through the same function, and a difference between them cannot
+// come from two implementations of the model.
+//
+// What is carried between tokens, per spec section 6.1:
+//
+//   * each RWKV-7 layer's recurrence state `S` (8 heads of 64 by 64) and its
+//     `x_prev`, the `ln1(x)` of this layer at the previous position;
+//   * each HiLS layer's K/V cache at absolute positions and one summary per
+//     complete chunk, plus the integer the summaries stop at, which is
+//     `(position + 1) / CHUNK` and so not stored;
+//   * nothing else. `v_first` is layer 0's value at the position being
+//     computed, so it lives for one call and crosses layers within it.
+//
+// The twenty-eight state buffers and the scratch are held as device pointers in
+// one struct. They cannot be held as tensors: a struct field that is a tensor
+// crashes this compiler (`tests/backend/pass/small_tensor_kept_in_a_struct.vx`
+// describes the stack allocation behind it), while a pointer field works and a
+// view built from it at the call site reads and writes the buffer. So every
+// buffer is a pointer here and every call below builds the view it passes from
+// that pointer, which is also what keeps a kernel's write from being lost.
+//
+// Buffers are rank 2 like the rest of the port: a vector is `[n, 1]`, a head
+// block `[heads, width]`, a cache slab `[heads, positions * width]`.
+import vx_models::rwkv_hils3::graph_kernels;
+import vx_models::rwkv_hils3::hils;
+import vx_models::rwkv_hils3::kernels;
+import vx_models::rwkv_hils3::layer;
+import vx_models::rwkv_hils3::loader;
+import vx_models::rwkv_hils3::shapes;
+import std::io;
+import core::num;
+
+/// Spec sections 1 and 2: the feed-forward width, the vocabulary, the stack's
+/// depth. `D`, `HEADS` and `HEAD_WIDTH` come from `shapes.vx`, and `CHUNK` and
+/// `MAX_LOCAL` from `hils.vx`.
+const FFN_WIDTH : i32 = 2048;
+const VOCAB : i32 = 4096;
+const LAYERS : i32 = 12;
+
+/// Spec sections 4 and 4.7: the model's position limit, the number of chunks
+/// that limit makes, and the gathered columns per query.
+const MAX_SEQ : i32 = 8192;
+const MAX_CHUNKS : i32 = MAX_SEQ / CHUNK;
+const COLUMNS : i32 = 16 * CHUNK + MAX_LOCAL;
+
+/// The longest logits run the oracle's cases need: 8173 prompt positions plus
+/// sixteen decoded ones (spec section 6, the 8K case).
+const LOGIT_ROWS : i32 = 8189;
+
+/// Every buffer the model reads or writes.
+///
+/// Names are the layer's model index (`s5` is layer 5) rather than a dense
+/// slot, so a reader can match a field to `layers.5.` in the weights file.
+struct Model {
+  // RWKV-7 recurrence state, `[HEADS, HEADS*HEAD_WIDTH]` each (spec 3.1).
+  s0 : *mut f32 in Memory::GPU_HBM,
+  s1 : *mut f32 in Memory::GPU_HBM,
+  s2 : *mut f32 in Memory::GPU_HBM,
+  s5 : *mut f32 in Memory::GPU_HBM,
+  s6 : *mut f32 in Memory::GPU_HBM,
+  s7 : *mut f32 in Memory::GPU_HBM,
+  s8 : *mut f32 in Memory::GPU_HBM,
+  s9 : *mut f32 in Memory::GPU_HBM,
+  // The token-shift carry, `ln1(x)` at the previous position, `[D, 1]` each.
+  p0 : *mut f32 in Memory::GPU_HBM,
+  p1 : *mut f32 in Memory::GPU_HBM,
+  p2 : *mut f32 in Memory::GPU_HBM,
+  p5 : *mut f32 in Memory::GPU_HBM,
+  p6 : *mut f32 in Memory::GPU_HBM,
+  p7 : *mut f32 in Memory::GPU_HBM,
+  p8 : *mut f32 in Memory::GPU_HBM,
+  p9 : *mut f32 in Memory::GPU_HBM,
+  // HiLS caches (spec 4.7): keys, values, chunk summaries, chunk entropies.
+  k3 : *mut f32 in Memory::GPU_HBM,
+  v3 : *mut f32 in Memory::GPU_HBM,
+  ks3 : *mut f32 in Memory::GPU_HBM,
+  bs3 : *mut f32 in Memory::GPU_HBM,
+  k4 : *mut f32 in Memory::GPU_HBM,
+  v4 : *mut f32 in Memory::GPU_HBM,
+  ks4 : *mut f32 in Memory::GPU_HBM,
+  bs4 : *mut f32 in Memory::GPU_HBM,
+  k10 : *mut f32 in Memory::GPU_HBM,
+  v10 : *mut f32 in Memory::GPU_HBM,
+  ks10 : *mut f32 in Memory::GPU_HBM,
+  bs10 : *mut f32 in Memory::GPU_HBM,
+  k11 : *mut f32 in Memory::GPU_HBM,
+  v11 : *mut f32 in Memory::GPU_HBM,
+  ks11 : *mut f32 in Memory::GPU_HBM,
+  bs11 : *mut f32 in Memory::GPU_HBM,
+
+  // The residual stream, and the normalised copies of it.
+  x : *mut f32 in Memory::GPU_HBM,
+  h : *mut f32 in Memory::GPU_HBM,
+  // The RWKV-7 layer's temporary vectors (spec section 3).
+  h_r : *mut f32 in Memory::GPU_HBM,
+  h_w : *mut f32 in Memory::GPU_HBM,
+  h_k : *mut f32 in Memory::GPU_HBM,
+  h_v : *mut f32 in Memory::GPU_HBM,
+  h_a : *mut f32 in Memory::GPU_HBM,
+  h_g : *mut f32 in Memory::GPU_HBM,
+  r : *mut f32 in Memory::GPU_HBM,
+  k_pre : *mut f32 in Memory::GPU_HBM,
+  k : *mut f32 in Memory::GPU_HBM,
+  value_pre : *mut f32 in Memory::GPU_HBM,
+  w_inner : *mut f32 in Memory::GPU_HBM,
+  w_pre : *mut f32 in Memory::GPU_HBM,
+  w_out : *mut f32 in Memory::GPU_HBM,
+  a_inner : *mut f32 in Memory::GPU_HBM,
+  a_pre : *mut f32 in Memory::GPU_HBM,
+  a_act : *mut f32 in Memory::GPU_HBM,
+  g_inner : *mut f32 in Memory::GPU_HBM,
+  g_pre : *mut f32 in Memory::GPU_HBM,
+  g : *mut f32 in Memory::GPU_HBM,
+  v_inner : *mut f32 in Memory::GPU_HBM,
+  v_gate : *mut f32 in Memory::GPU_HBM,
+  value : *mut f32 in Memory::GPU_HBM,
+  kk : *mut f32 in Memory::GPU_HBM,
+  o : *mut f32 in Memory::GPU_HBM,
+  gn : *mut f32 in Memory::GPU_HBM,
+  y : *mut f32 in Memory::GPU_HBM,
+  attn_out : *mut f32 in Memory::GPU_HBM,
+  v_first : *mut f32 in Memory::GPU_HBM,
+  ffn_in : *mut f32 in Memory::GPU_HBM,
+  ffn_out : *mut f32 in Memory::GPU_HBM,
+  logit_row : *mut f32 in Memory::GPU_HBM,
+
+  // The HiLS layer's temporary buffers (spec section 4).
+  q_head : *mut f32 in Memory::GPU_HBM,
+  k_head : *mut f32 in Memory::GPU_HBM,
+  hv : *mut f32 in Memory::GPU_HBM,
+  hq : *mut f32 in Memory::GPU_HBM,
+  hk : *mut f32 in Memory::GPU_HBM,
+  q_cal : *mut f32 in Memory::GPU_HBM,
+  cal_inner : *mut f32 in Memory::GPU_HBM,
+  probs : *mut f32 in Memory::GPU_HBM,
+  scores : *mut f32 in Memory::GPU_HBM,
+  sel_score : *mut f32 in Memory::GPU_HBM,
+  sel_index : *mut f32 in Memory::GPU_HBM,
+  places : *mut f32 in Memory::GPU_HBM,
+  hlogits : *mut f32 in Memory::GPU_HBM,
+  chunk_w : *mut f32 in Memory::GPU_HBM,
+  window_w : *mut f32 in Memory::GPU_HBM,
+  hshift : *mut f32 in Memory::GPU_HBM,
+  attended : *mut f32 in Memory::GPU_HBM,
+  cos_t : *mut f32 in Memory::GPU_HBM,
+  sin_t : *mut f32 in Memory::GPU_HBM,
+
+  // Every position's logits, `[LOGIT_ROWS, VOCAB]`, for the comparison.
+  logits : *mut f32 in Memory::GPU_HBM,
+
+  // The last call's per-layer stages, one row per layer: `norm1`'s output, the
+  // attention output, and the residual after the layer. They are what the
+  // graph check against the reference reads; nothing in the model reads them.
+  trace_h : *mut f32 in Memory::GPU_HBM,
+  trace_a : *mut f32 in Memory::GPU_HBM,
+  trace_x : *mut f32 in Memory::GPU_HBM,
+}
+
+/// `n` zeroed elements on the card.
+fn zeros(n : i32) -> *mut f32 in Memory::GPU_HBM {
+  return device_alloc_zeroed(n);
+}
+
+//===----------------------------------------------------------------------===//
+// The operations the graph itself needs. The layers' arithmetic is in
+// `layer.vx` and `hils.vx`; these four are the parts of the model between them.
+//===----------------------------------------------------------------------===//
+
+/// `out = ln(src)` with `eps = 1e-5` and the affine pair applied (spec 5).
+///
+/// The variance is the biased one (`mean(x^2) - mean(x)^2`, here summed in two
+/// passes), which is LayerNorm's default and the reference's.
+fn layer_norm(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+src : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+weight : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+bias : &Tensor<f32, [?, ?], Memory::GPU_HBM>, n : i32) -> void {
+  spawn on(Topology::Arc) {
+    let mut mean = 0.0;
+    for i in 0..n {
+      mean += src[i][0];
+    }
+    mean = mean / (n as f32);
+    let mut variance = 0.0;
+    for i in 0..n {
+      let d = src[i][0] - mean;
+      variance += d * d;
+    }
+    variance = variance / (n as f32);
+    let inv = 1.0 / (variance + 0.00001).sqrt();
+    for i in 0..n {
+      out[i][0] = (src[i][0] - mean) * inv * weight[i][0] + bias[i][0];
+    }
+  }
+}
+
+/// `x[i] = x[i] + delta[i]`, one residual add (spec section 5's two adds).
+fn add_inplace(x : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+delta : &Tensor<f32, [?, ?], Memory::GPU_HBM>, n : i32) -> void {
+  spawn on(Topology::Arc) {
+    for i in 0..n {
+      x[i][0] = x[i][0] + delta[i][0];
+    }
+  }
+}
+
+/// `out = emb[id]`: the token embedding row, with no scale and no position
+/// added (spec section 5).
+fn embedding_row(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+emb : &Tensor<f32, [?, ?], Memory::GPU_HBM>, id : i32, n : i32) -> void {
+  spawn on(Topology::Arc) {
+    for i in 0..n {
+      out[i][0] = emb[id][i];
+    }
+  }
+}
+
+/// Copy `src` into `logits` at row `row`, so every position's distribution is
+/// kept for the comparison without a second output projection.
+fn store_row(dst : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+src : &Tensor<f32, [?, ?], Memory::GPU_HBM>, row : i32, n : i32) -> void {
+  spawn on(Topology::Arc) {
+    for i in 0..n {
+      dst[row * n + i][0] = src[i][0];
+    }
+  }
+}
+
+/// The index of the largest logit in row `row`, written to `out[0][0]`.
+///
+/// A tie keeps the lower index, which is what a descending scan that replaces
+/// only on a strict `>` gives. Greedy sampling reads this (spec section 5).
+fn argmax_row(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+logits : &Tensor<f32, [?, ?], Memory::GPU_HBM>, row : i32, n : i32) -> void {
+  spawn on(Topology::Arc) {
+    let mut best = logits[row * n][0];
+    let mut at = 0;
+    for i in 1..n {
+      let v = logits[row * n + i][0];
+      if v > best {
+        best = v;
+        at = i;
+      }
+    }
+    out[0][0] = at as f32;
+  }
+}
+
+//===----------------------------------------------------------------------===//
+// The two layer kinds, with the buffers and the views already built.
+//===----------------------------------------------------------------------===//
+
+/// One RWKV-7 layer's attention sub-layer, steps 1 to 8 of spec section 3.
+///
+/// `h` is this position's `ln1(x)` and `h_prev` the same value one position
+/// back; `state` is the carried `S`; `published` is written with layer 0's
+/// pre-lerp value, which every deeper layer lerps toward (spec step 4).
+fn rwkv_layer(w : &Weights, layer : i32,
+h : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+h_prev : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+state : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+v_first : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+h_r : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+h_w : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+h_k : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+h_v : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+h_a : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+h_g : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+r : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+k_pre : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+k : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+value_pre : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+w_inner : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+w_pre : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+w_out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+a_inner : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+a_pre : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+a_act : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+g_inner : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+g_pre : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+g : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+v_inner : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+v_gate : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+value : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+kk : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+o : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+gn : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+y : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
+  rwkv7_step_shift(w, layer, h, h_prev, h_r, h_w, h_k, h_v, h_a, h_g);
+  rwkv7_step_project(w, layer, h_r, h_w, h_k, h_v, h_a, h_g, r, k_pre,
+  value_pre, w_inner, w_pre, a_inner, a_pre, a_act, g_inner, g_pre, g, v_inner,
+  v_gate);
+  rwkv7_step_gates(w, layer, v_first, w_pre, w_out, value_pre, v_gate, value,
+  k_pre, kk, a_act, k);
+  rwkv7_step_recurrence(r, k, value, kk, a_act, w_out, o, state);
+  rwkv7_step_output(w, layer, o, gn, r, k, value, g, y, out);
+}
+
+/// One HiLS layer's attention sub-layer, spec section 4 for one position.
+///
+/// Order is spec section 6.5's: project and rotate, write this position's key
+/// and value into the cache, summarise the chunk this position completes, then
+/// score, select, gather and mix. `h_row` is the layer input as `[1, D]`
+/// because the reference's projection and calibration read `h[t]`.
+fn hils_layer(w : &Weights, layer : i32, pos : i32,
+h_row : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+k_slab : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+v_slab : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+k_sum : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+b_sum : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+cos_t : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+sin_t : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+q_head : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+k_head : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+hv : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+hq : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+hk : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+q_cal : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+cal_inner : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+probs : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+scores : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+sel_score : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+sel_index : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+places : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+hlogits : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+chunk_w : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+window_w : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+hshift : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+attended : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
+  // The projections, as `[D, 1]` views: a head block and a 512-wide vector are
+  // the same run of elements, and a fixed-shape product is ten times faster
+  // than a loop whose count is a parameter (`kernels.vx`).
+  let mut q_flat = unsafe { tensor_view_2d(q_head.as_mut_ptr(), D, 1) };
+  let mut k_flat = unsafe { tensor_view_2d(k_head.as_mut_ptr(), D, 1) };
+  let mut v_flat = unsafe { tensor_view_2d(hv.as_mut_ptr(), D, 1) };
+  let h_vec = unsafe { tensor_view_2d(h_row.as_mut_ptr(), D, 1) };
+  matvec_512_512(&mut q_flat, &unsafe {
+    tensor_view_2d(weights_ptr(w, layer, "attn.q_proj.weight"), D, D)
+  }, &h_vec);
+  matvec_512_512(&mut k_flat, &unsafe {
+    tensor_view_2d(weights_ptr(w, layer, "attn.k_proj.weight"), D, D)
+  }, &h_vec);
+  matvec_512_512(&mut v_flat, &unsafe {
+    tensor_view_2d(weights_ptr(w, layer, "attn.v_proj.weight"), D, D)
+  }, &h_vec);
+  hils_step_hope(hq, hk, q_head, k_head, cos_t, sin_t, pos);
+  matvec_64_512(cal_inner, &unsafe {
+    tensor_view_2d(weights_ptr(w, layer, "attn.q_cal_down.weight"), 64, D)
+  }, &h_vec);
+  matvec_512_64(q_cal, &unsafe {
+    tensor_view_2d(weights_ptr(w, layer, "attn.q_cal_up.weight"), D, 64)
+  }, cal_inner);
+  // `q_cal = q + up(down(h))` (spec section 4.3): the product above replaces
+  // `q_cal`, so the rotated query is added back in.
+  let mut q_added = unsafe { tensor_view_2d(q_cal.as_mut_ptr(), D, 1) };
+  let mut hq_flat = unsafe { tensor_view_2d(hq.as_mut_ptr(), D, 1) };
+  add_512(&mut q_added, &hq_flat);
+
+  // The cache, before anything scores: a query attends itself (spec 6.5).
+  hils_step_cache_put(k_slab, v_slab, hk, hv, pos);
+  let complete = (pos + 1) / CHUNK;
+  if (pos + 1) % CHUNK == 0 {
+    hils_step_summarise(k_sum, b_sum, probs, k_slab, &unsafe {
+      tensor_view_2d(weights_ptr(w, layer, "attn.shared_query"), HEADS, HEAD_WIDTH)
+    }, complete - 1, CHUNK);
+  }
+
+  // `topk` is given all sixteen slots, not `min(16, chunks)`: it also writes
+  // the "no chunk" marker into the slots it is given, and everything below
+  // reads all sixteen. A slot with no candidate keeps `-inf` and `-1`.
+  hils_step_scores(scores, q_cal, k_sum, b_sum, pos, complete);
+  hils_step_topk(sel_score, sel_index, scores, pos, 16);
+
+  // The positions, the dot product and the weighting always fill all sixteen
+  // chunk slots: an unused one is `-1` in `places`, which makes its logit
+  // `-inf` and its weight zero. Only `topk` above is given the smaller count.
+  // These four steps read the cache at the gathered positions instead of
+  // copying them out first, so there is no gather (spec section 4.6).
+  gk_positions(places, sel_index, pos);
+  gk_logits(hlogits, hq, k_slab, places);
+  gk_weights(chunk_w, window_w, hshift, hlogits, sel_score,
+  hils_window_length(pos));
+  gk_attend(attended, chunk_w, window_w, v_slab, places,
+  hils_window_length(pos));
+  let mut attended_flat = unsafe {
+    tensor_view_2d(attended.as_mut_ptr(), D, 1)
+  };
+  matvec_512_512(out, &unsafe {
+    tensor_view_2d(weights_ptr(w, layer, "attn.o_proj.weight"), D, D)
+  }, &attended_flat);
+}
+
+/// The feed-forward block every layer ends with: `down(silu(up(x)))` on
+/// `ln2(x)`, added to the residual (spec section 5).
+fn feed_forward(w : &Weights, layer : i32,
+x : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+h : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+ffn_in : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+ffn_out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
+  layer_norm(h, x, &unsafe {
+    tensor_view_2d(weights_ptr(w, layer, "norm2.weight"), D, 1)
+  }, &unsafe { tensor_view_2d(weights_ptr(w, layer, "norm2.bias"), D, 1) }, D);
+  matvec_2048_512(ffn_in, &unsafe {
+    tensor_view_2d(weights_ptr(w, layer, "ffn.up.weight"), FFN_WIDTH, D)
+  }, h);
+  silu_inplace(ffn_in, FFN_WIDTH);
+  matvec_512_2048(ffn_out, &unsafe {
+    tensor_view_2d(weights_ptr(w, layer, "ffn.down.weight"), D, FFN_WIDTH)
+  }, ffn_in);
+  add_inplace(x, ffn_out, D);
+}
+
+/// One whole token: spec section 6.5's order, with the twelve layers written
+/// out because each has its own carried buffers.
+///
+/// Layer indices are the model's: 0,1,2 and 5..9 are RWKV-7; 3,4,10,11 HiLS
+/// (spec section 1).
+///
+/// `logits` is the model's `[LOGIT_ROWS, VOCAB]` buffer, as a view the caller
+/// built from `m.logits`. It is a parameter for the same reason every scratch
+/// buffer is: a kernel reaches a buffer through a tensor its caller owns
+/// (`layer.vx`). The logits row is no exception.
+fn forward_token(w : &Weights, m : &Model, id : i32, pos : i32,
+logits : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
+  let emb = unsafe {
+    tensor_view_2d(weights_ptr(w, -1, "emb.weight"), VOCAB, D)
+  };
+  let mut x = unsafe { tensor_view_2d(m.x, D, 1) };
+  let mut h = unsafe { tensor_view_2d(m.h, D, 1) };
+  let mut h_row = unsafe { tensor_view_2d(m.h, 1, D) };
+  let mut h_r = unsafe { tensor_view_2d(m.h_r, D, 1) };
+  let mut h_w = unsafe { tensor_view_2d(m.h_w, D, 1) };
+  let mut h_k = unsafe { tensor_view_2d(m.h_k, D, 1) };
+  let mut h_v = unsafe { tensor_view_2d(m.h_v, D, 1) };
+  let mut h_a = unsafe { tensor_view_2d(m.h_a, D, 1) };
+  let mut h_g = unsafe { tensor_view_2d(m.h_g, D, 1) };
+  let mut r = unsafe { tensor_view_2d(m.r, D, 1) };
+  let mut k_pre = unsafe { tensor_view_2d(m.k_pre, D, 1) };
+  let mut k = unsafe { tensor_view_2d(m.k, D, 1) };
+  let mut value_pre = unsafe { tensor_view_2d(m.value_pre, D, 1) };
+  let mut w_inner = unsafe { tensor_view_2d(m.w_inner, 64, 1) };
+  let mut w_pre = unsafe { tensor_view_2d(m.w_pre, D, 1) };
+  let mut w_out = unsafe { tensor_view_2d(m.w_out, D, 1) };
+  let mut a_inner = unsafe { tensor_view_2d(m.a_inner, 64, 1) };
+  let mut a_pre = unsafe { tensor_view_2d(m.a_pre, D, 1) };
+  let mut a_act = unsafe { tensor_view_2d(m.a_act, D, 1) };
+  let mut g_inner = unsafe { tensor_view_2d(m.g_inner, 128, 1) };
+  let mut g_pre = unsafe { tensor_view_2d(m.g_pre, 128, 1) };
+  let mut g = unsafe { tensor_view_2d(m.g, D, 1) };
+  let mut v_inner = unsafe { tensor_view_2d(m.v_inner, 32, 1) };
+  let mut v_gate = unsafe { tensor_view_2d(m.v_gate, D, 1) };
+  let mut value = unsafe { tensor_view_2d(m.value, D, 1) };
+  let mut kk = unsafe { tensor_view_2d(m.kk, D, 1) };
+  let mut o = unsafe { tensor_view_2d(m.o, D, 1) };
+  let mut gn = unsafe { tensor_view_2d(m.gn, D, 1) };
+  let mut y = unsafe { tensor_view_2d(m.y, D, 1) };
+  let mut attn_out = unsafe { tensor_view_2d(m.attn_out, D, 1) };
+  let mut v_first = unsafe { tensor_view_2d(m.v_first, D, 1) };
+  let mut ffn_in = unsafe { tensor_view_2d(m.ffn_in, FFN_WIDTH, 1) };
+  let mut ffn_out = unsafe { tensor_view_2d(m.ffn_out, D, 1) };
+
+  // HiLS scratch and the two layers' caches.
+  let mut q_head = unsafe { tensor_view_2d(m.q_head, HEADS, HEAD_WIDTH) };
+  let mut k_head = unsafe { tensor_view_2d(m.k_head, HEADS, HEAD_WIDTH) };
+  let mut hv = unsafe { tensor_view_2d(m.hv, HEADS, HEAD_WIDTH) };
+  let mut hq = unsafe { tensor_view_2d(m.hq, HEADS, HEAD_WIDTH) };
+  let mut hk = unsafe { tensor_view_2d(m.hk, HEADS, HEAD_WIDTH) };
+  let mut q_cal = unsafe { tensor_view_2d(m.q_cal, HEADS, HEAD_WIDTH) };
+  let mut cal_inner = unsafe { tensor_view_2d(m.cal_inner, 64, 1) };
+  let mut probs = unsafe { tensor_view_2d(m.probs, HEADS, CHUNK) };
+  let mut scores = unsafe { tensor_view_2d(m.scores, HEADS, MAX_CHUNKS) };
+  let mut sel_score = unsafe { tensor_view_2d(m.sel_score, HEADS, 16) };
+  let mut sel_index = unsafe { tensor_view_2d(m.sel_index, HEADS, 16) };
+  let mut places = unsafe { tensor_view_2d(m.places, HEADS, COLUMNS) };
+  let mut hlogits = unsafe { tensor_view_2d(m.hlogits, HEADS, COLUMNS) };
+  let mut chunk_w = unsafe { tensor_view_2d(m.chunk_w, HEADS, 16 * CHUNK) };
+  let mut window_w = unsafe { tensor_view_2d(m.window_w, HEADS, MAX_LOCAL) };
+  let mut hshift = unsafe { tensor_view_2d(m.hshift, HEADS, 1) };
+  let mut attended = unsafe { tensor_view_2d(m.attended, HEADS, HEAD_WIDTH) };
+  let cos_t = unsafe { tensor_view_2d(m.cos_t, MAX_SEQ, 25) };
+  let sin_t = unsafe { tensor_view_2d(m.sin_t, MAX_SEQ, 25) };
+  let mut trace_h = unsafe { tensor_view_2d(m.trace_h, LAYERS * D, 1) };
+  let mut trace_a = unsafe { tensor_view_2d(m.trace_a, LAYERS * D, 1) };
+  let mut trace_x = unsafe { tensor_view_2d(m.trace_x, LAYERS * D, 1) };
+
+  embedding_row(&mut x, &emb, id, D);
+
+  // Layer 0: the value residual's source.
+  layer_norm(&mut h, &x, &unsafe {
+    tensor_view_2d(weights_ptr(w, 0, "norm1.weight"), D, 1)
+  }, &unsafe { tensor_view_2d(weights_ptr(w, 0, "norm1.bias"), D, 1) }, D);
+  store_row(&mut trace_h, &h, 0, D);
+  let mut s0v = unsafe {
+    tensor_view_2d(m.s0, HEADS, HEAD_WIDTH * HEAD_WIDTH)
+  };
+  let mut p0v = unsafe { tensor_view_2d(m.p0, D, 1) };
+  rwkv_layer(w, 0, &h, &p0v, &mut s0v, &v_first, &mut h_r, &mut h_w, &mut h_k, &mut h_v, &mut h_a, &mut h_g,
+  &mut r, &mut k_pre, &mut k, &mut value_pre, &mut w_inner, &mut w_pre,
+  &mut w_out, &mut a_inner, &mut a_pre, &mut a_act, &mut g_inner, &mut g_pre,
+  &mut g, &mut v_inner, &mut v_gate, &mut value, &mut kk, &mut o, &mut gn,
+  &mut y, &mut attn_out);
+  store_row(&mut trace_a, &attn_out, 0, D);
+  add_inplace(&mut x, &attn_out, D);
+  // Layer 0 is the value residual's source: its pre-lerp value is what every
+  // deeper layer lerps toward at this same position (spec section 3 step 4).
+  copy_inplace(&mut v_first, &value_pre, D);
+  copy_inplace(&mut p0v, &h, D);
+  feed_forward(w, 0, &mut x, &mut h, &mut ffn_in, &mut ffn_out);
+  store_row(&mut trace_x, &x, 0, D);
+
+  // Layer 1.
+  layer_norm(&mut h, &x, &unsafe {
+    tensor_view_2d(weights_ptr(w, 1, "norm1.weight"), D, 1)
+  }, &unsafe { tensor_view_2d(weights_ptr(w, 1, "norm1.bias"), D, 1) }, D);
+  store_row(&mut trace_h, &h, 1, D);
+  let mut s1v = unsafe {
+    tensor_view_2d(m.s1, HEADS, HEAD_WIDTH * HEAD_WIDTH)
+  };
+  rwkv_layer(w, 1, &h, &unsafe { tensor_view_2d(m.p1, D, 1) }, &mut s1v, &v_first, &mut h_r, &mut h_w, &mut h_k, &mut h_v, &mut h_a,
+  &mut h_g, &mut r, &mut k_pre, &mut k, &mut value_pre, &mut w_inner,
+  &mut w_pre, &mut w_out, &mut a_inner, &mut a_pre, &mut a_act, &mut g_inner,
+  &mut g_pre, &mut g, &mut v_inner, &mut v_gate, &mut value, &mut kk, &mut o,
+  &mut gn, &mut y, &mut attn_out);
+  store_row(&mut trace_a, &attn_out, 1, D);
+  add_inplace(&mut x, &attn_out, D);
+  let mut p1 = unsafe { tensor_view_2d(m.p1, D, 1) };
+  copy_inplace(&mut p1, &h, D);
+  feed_forward(w, 1, &mut x, &mut h, &mut ffn_in, &mut ffn_out);
+  store_row(&mut trace_x, &x, 1, D);
+
+  // Layer 2.
+  layer_norm(&mut h, &x, &unsafe {
+    tensor_view_2d(weights_ptr(w, 2, "norm1.weight"), D, 1)
+  }, &unsafe { tensor_view_2d(weights_ptr(w, 2, "norm1.bias"), D, 1) }, D);
+  store_row(&mut trace_h, &h, 2, D);
+  let mut s2v = unsafe {
+    tensor_view_2d(m.s2, HEADS, HEAD_WIDTH * HEAD_WIDTH)
+  };
+  rwkv_layer(w, 2, &h, &unsafe { tensor_view_2d(m.p2, D, 1) }, &mut s2v, &v_first, &mut h_r, &mut h_w, &mut h_k, &mut h_v, &mut h_a,
+  &mut h_g, &mut r, &mut k_pre, &mut k, &mut value_pre, &mut w_inner,
+  &mut w_pre, &mut w_out, &mut a_inner, &mut a_pre, &mut a_act, &mut g_inner,
+  &mut g_pre, &mut g, &mut v_inner, &mut v_gate, &mut value, &mut kk, &mut o,
+  &mut gn, &mut y, &mut attn_out);
+  store_row(&mut trace_a, &attn_out, 2, D);
+  add_inplace(&mut x, &attn_out, D);
+  let mut p2 = unsafe { tensor_view_2d(m.p2, D, 1) };
+  copy_inplace(&mut p2, &h, D);
+  feed_forward(w, 2, &mut x, &mut h, &mut ffn_in, &mut ffn_out);
+  store_row(&mut trace_x, &x, 2, D);
+
+  // Layer 3, the first HiLS layer.
+  layer_norm(&mut h, &x, &unsafe {
+    tensor_view_2d(weights_ptr(w, 3, "norm1.weight"), D, 1)
+  }, &unsafe { tensor_view_2d(weights_ptr(w, 3, "norm1.bias"), D, 1) }, D);
+  store_row(&mut trace_h, &h, 3, D);
+  let mut k3 = unsafe { tensor_view_2d(m.k3, HEADS, MAX_SEQ * HEAD_WIDTH) };
+  let mut v3 = unsafe { tensor_view_2d(m.v3, HEADS, MAX_SEQ * HEAD_WIDTH) };
+  let mut ks3 = unsafe {
+    tensor_view_2d(m.ks3, HEADS, MAX_CHUNKS * HEAD_WIDTH)
+  };
+  let mut bs3 = unsafe { tensor_view_2d(m.bs3, HEADS, MAX_CHUNKS) };
+  hils_layer(w, 3, pos, &mut h_row, &mut k3, &mut v3, &mut ks3, &mut bs3, &cos_t,
+  &sin_t, &mut q_head, &mut k_head, &mut hv, &mut hq, &mut hk, &mut q_cal,
+  &mut cal_inner, &mut probs, &mut scores, &mut sel_score, &mut sel_index,
+  &mut places, &mut hlogits, &mut chunk_w, &mut window_w,
+  &mut hshift, &mut attended, &mut attn_out);
+  store_row(&mut trace_a, &attn_out, 3, D);
+  add_inplace(&mut x, &attn_out, D);
+  feed_forward(w, 3, &mut x, &mut h, &mut ffn_in, &mut ffn_out);
+  store_row(&mut trace_x, &x, 3, D);
+
+  // Layer 4.
+  layer_norm(&mut h, &x, &unsafe {
+    tensor_view_2d(weights_ptr(w, 4, "norm1.weight"), D, 1)
+  }, &unsafe { tensor_view_2d(weights_ptr(w, 4, "norm1.bias"), D, 1) }, D);
+  store_row(&mut trace_h, &h, 4, D);
+  let mut k4 = unsafe { tensor_view_2d(m.k4, HEADS, MAX_SEQ * HEAD_WIDTH) };
+  let mut v4 = unsafe { tensor_view_2d(m.v4, HEADS, MAX_SEQ * HEAD_WIDTH) };
+  let mut ks4 = unsafe {
+    tensor_view_2d(m.ks4, HEADS, MAX_CHUNKS * HEAD_WIDTH)
+  };
+  let mut bs4 = unsafe { tensor_view_2d(m.bs4, HEADS, MAX_CHUNKS) };
+  hils_layer(w, 4, pos, &mut h_row, &mut k4, &mut v4, &mut ks4, &mut bs4, &cos_t,
+  &sin_t, &mut q_head, &mut k_head, &mut hv, &mut hq, &mut hk, &mut q_cal,
+  &mut cal_inner, &mut probs, &mut scores, &mut sel_score, &mut sel_index,
+  &mut places, &mut hlogits, &mut chunk_w, &mut window_w,
+  &mut hshift, &mut attended, &mut attn_out);
+  store_row(&mut trace_a, &attn_out, 4, D);
+  add_inplace(&mut x, &attn_out, D);
+  feed_forward(w, 4, &mut x, &mut h, &mut ffn_in, &mut ffn_out);
+  store_row(&mut trace_x, &x, 4, D);
+
+  // Layers 5 to 9, all RWKV-7.
+  layer_norm(&mut h, &x, &unsafe {
+    tensor_view_2d(weights_ptr(w, 5, "norm1.weight"), D, 1)
+  }, &unsafe { tensor_view_2d(weights_ptr(w, 5, "norm1.bias"), D, 1) }, D);
+  store_row(&mut trace_h, &h, 5, D);
+  let mut s5v = unsafe {
+    tensor_view_2d(m.s5, HEADS, HEAD_WIDTH * HEAD_WIDTH)
+  };
+  rwkv_layer(w, 5, &h, &unsafe { tensor_view_2d(m.p5, D, 1) }, &mut s5v, &v_first, &mut h_r, &mut h_w, &mut h_k, &mut h_v, &mut h_a,
+  &mut h_g, &mut r, &mut k_pre, &mut k, &mut value_pre, &mut w_inner,
+  &mut w_pre, &mut w_out, &mut a_inner, &mut a_pre, &mut a_act, &mut g_inner,
+  &mut g_pre, &mut g, &mut v_inner, &mut v_gate, &mut value, &mut kk, &mut o,
+  &mut gn, &mut y, &mut attn_out);
+  store_row(&mut trace_a, &attn_out, 5, D);
+  add_inplace(&mut x, &attn_out, D);
+  let mut p5 = unsafe { tensor_view_2d(m.p5, D, 1) };
+  copy_inplace(&mut p5, &h, D);
+  feed_forward(w, 5, &mut x, &mut h, &mut ffn_in, &mut ffn_out);
+  store_row(&mut trace_x, &x, 5, D);
+
+  layer_norm(&mut h, &x, &unsafe {
+    tensor_view_2d(weights_ptr(w, 6, "norm1.weight"), D, 1)
+  }, &unsafe { tensor_view_2d(weights_ptr(w, 6, "norm1.bias"), D, 1) }, D);
+  store_row(&mut trace_h, &h, 6, D);
+  let mut s6v = unsafe {
+    tensor_view_2d(m.s6, HEADS, HEAD_WIDTH * HEAD_WIDTH)
+  };
+  rwkv_layer(w, 6, &h, &unsafe { tensor_view_2d(m.p6, D, 1) }, &mut s6v, &v_first, &mut h_r, &mut h_w, &mut h_k, &mut h_v, &mut h_a,
+  &mut h_g, &mut r, &mut k_pre, &mut k, &mut value_pre, &mut w_inner,
+  &mut w_pre, &mut w_out, &mut a_inner, &mut a_pre, &mut a_act, &mut g_inner,
+  &mut g_pre, &mut g, &mut v_inner, &mut v_gate, &mut value, &mut kk, &mut o,
+  &mut gn, &mut y, &mut attn_out);
+  store_row(&mut trace_a, &attn_out, 6, D);
+  add_inplace(&mut x, &attn_out, D);
+  let mut p6 = unsafe { tensor_view_2d(m.p6, D, 1) };
+  copy_inplace(&mut p6, &h, D);
+  feed_forward(w, 6, &mut x, &mut h, &mut ffn_in, &mut ffn_out);
+  store_row(&mut trace_x, &x, 6, D);
+
+  layer_norm(&mut h, &x, &unsafe {
+    tensor_view_2d(weights_ptr(w, 7, "norm1.weight"), D, 1)
+  }, &unsafe { tensor_view_2d(weights_ptr(w, 7, "norm1.bias"), D, 1) }, D);
+  store_row(&mut trace_h, &h, 7, D);
+  let mut s7v = unsafe {
+    tensor_view_2d(m.s7, HEADS, HEAD_WIDTH * HEAD_WIDTH)
+  };
+  rwkv_layer(w, 7, &h, &unsafe { tensor_view_2d(m.p7, D, 1) }, &mut s7v, &v_first, &mut h_r, &mut h_w, &mut h_k, &mut h_v, &mut h_a,
+  &mut h_g, &mut r, &mut k_pre, &mut k, &mut value_pre, &mut w_inner,
+  &mut w_pre, &mut w_out, &mut a_inner, &mut a_pre, &mut a_act, &mut g_inner,
+  &mut g_pre, &mut g, &mut v_inner, &mut v_gate, &mut value, &mut kk, &mut o,
+  &mut gn, &mut y, &mut attn_out);
+  store_row(&mut trace_a, &attn_out, 7, D);
+  add_inplace(&mut x, &attn_out, D);
+  let mut p7 = unsafe { tensor_view_2d(m.p7, D, 1) };
+  copy_inplace(&mut p7, &h, D);
+  feed_forward(w, 7, &mut x, &mut h, &mut ffn_in, &mut ffn_out);
+  store_row(&mut trace_x, &x, 7, D);
+
+  layer_norm(&mut h, &x, &unsafe {
+    tensor_view_2d(weights_ptr(w, 8, "norm1.weight"), D, 1)
+  }, &unsafe { tensor_view_2d(weights_ptr(w, 8, "norm1.bias"), D, 1) }, D);
+  store_row(&mut trace_h, &h, 8, D);
+  let mut s8v = unsafe {
+    tensor_view_2d(m.s8, HEADS, HEAD_WIDTH * HEAD_WIDTH)
+  };
+  rwkv_layer(w, 8, &h, &unsafe { tensor_view_2d(m.p8, D, 1) }, &mut s8v, &v_first, &mut h_r, &mut h_w, &mut h_k, &mut h_v, &mut h_a,
+  &mut h_g, &mut r, &mut k_pre, &mut k, &mut value_pre, &mut w_inner,
+  &mut w_pre, &mut w_out, &mut a_inner, &mut a_pre, &mut a_act, &mut g_inner,
+  &mut g_pre, &mut g, &mut v_inner, &mut v_gate, &mut value, &mut kk, &mut o,
+  &mut gn, &mut y, &mut attn_out);
+  store_row(&mut trace_a, &attn_out, 8, D);
+  add_inplace(&mut x, &attn_out, D);
+  let mut p8 = unsafe { tensor_view_2d(m.p8, D, 1) };
+  copy_inplace(&mut p8, &h, D);
+  feed_forward(w, 8, &mut x, &mut h, &mut ffn_in, &mut ffn_out);
+  store_row(&mut trace_x, &x, 8, D);
+
+  layer_norm(&mut h, &x, &unsafe {
+    tensor_view_2d(weights_ptr(w, 9, "norm1.weight"), D, 1)
+  }, &unsafe { tensor_view_2d(weights_ptr(w, 9, "norm1.bias"), D, 1) }, D);
+  store_row(&mut trace_h, &h, 9, D);
+  let mut s9v = unsafe {
+    tensor_view_2d(m.s9, HEADS, HEAD_WIDTH * HEAD_WIDTH)
+  };
+  rwkv_layer(w, 9, &h, &unsafe { tensor_view_2d(m.p9, D, 1) }, &mut s9v, &v_first, &mut h_r, &mut h_w, &mut h_k, &mut h_v, &mut h_a,
+  &mut h_g, &mut r, &mut k_pre, &mut k, &mut value_pre, &mut w_inner,
+  &mut w_pre, &mut w_out, &mut a_inner, &mut a_pre, &mut a_act, &mut g_inner,
+  &mut g_pre, &mut g, &mut v_inner, &mut v_gate, &mut value, &mut kk, &mut o,
+  &mut gn, &mut y, &mut attn_out);
+  store_row(&mut trace_a, &attn_out, 9, D);
+  add_inplace(&mut x, &attn_out, D);
+  let mut p9 = unsafe { tensor_view_2d(m.p9, D, 1) };
+  copy_inplace(&mut p9, &h, D);
+  feed_forward(w, 9, &mut x, &mut h, &mut ffn_in, &mut ffn_out);
+  store_row(&mut trace_x, &x, 9, D);
+
+  // Layers 10 and 11, HiLS.
+  layer_norm(&mut h, &x, &unsafe {
+    tensor_view_2d(weights_ptr(w, 10, "norm1.weight"), D, 1)
+  }, &unsafe { tensor_view_2d(weights_ptr(w, 10, "norm1.bias"), D, 1) }, D);
+  store_row(&mut trace_h, &h, 10, D);
+  let mut k10 = unsafe { tensor_view_2d(m.k10, HEADS, MAX_SEQ * HEAD_WIDTH) };
+  let mut v10 = unsafe { tensor_view_2d(m.v10, HEADS, MAX_SEQ * HEAD_WIDTH) };
+  let mut ks10 = unsafe {
+    tensor_view_2d(m.ks10, HEADS, MAX_CHUNKS * HEAD_WIDTH)
+  };
+  let mut bs10 = unsafe { tensor_view_2d(m.bs10, HEADS, MAX_CHUNKS) };
+  hils_layer(w, 10, pos, &mut h_row, &mut k10, &mut v10, &mut ks10, &mut bs10, &cos_t,
+  &sin_t, &mut q_head, &mut k_head, &mut hv, &mut hq, &mut hk, &mut q_cal,
+  &mut cal_inner, &mut probs, &mut scores, &mut sel_score, &mut sel_index,
+  &mut places, &mut hlogits, &mut chunk_w, &mut window_w,
+  &mut hshift, &mut attended, &mut attn_out);
+  store_row(&mut trace_a, &attn_out, 10, D);
+  add_inplace(&mut x, &attn_out, D);
+  feed_forward(w, 10, &mut x, &mut h, &mut ffn_in, &mut ffn_out);
+  store_row(&mut trace_x, &x, 10, D);
+
+  layer_norm(&mut h, &x, &unsafe {
+    tensor_view_2d(weights_ptr(w, 11, "norm1.weight"), D, 1)
+  }, &unsafe { tensor_view_2d(weights_ptr(w, 11, "norm1.bias"), D, 1) }, D);
+  store_row(&mut trace_h, &h, 11, D);
+  let mut k11 = unsafe { tensor_view_2d(m.k11, HEADS, MAX_SEQ * HEAD_WIDTH) };
+  let mut v11 = unsafe { tensor_view_2d(m.v11, HEADS, MAX_SEQ * HEAD_WIDTH) };
+  let mut ks11 = unsafe {
+    tensor_view_2d(m.ks11, HEADS, MAX_CHUNKS * HEAD_WIDTH)
+  };
+  let mut bs11 = unsafe { tensor_view_2d(m.bs11, HEADS, MAX_CHUNKS) };
+  hils_layer(w, 11, pos, &mut h_row, &mut k11, &mut v11, &mut ks11, &mut bs11, &cos_t,
+  &sin_t, &mut q_head, &mut k_head, &mut hv, &mut hq, &mut hk, &mut q_cal,
+  &mut cal_inner, &mut probs, &mut scores, &mut sel_score, &mut sel_index,
+  &mut places, &mut hlogits, &mut chunk_w, &mut window_w,
+  &mut hshift, &mut attended, &mut attn_out);
+  store_row(&mut trace_a, &attn_out, 11, D);
+  add_inplace(&mut x, &attn_out, D);
+  feed_forward(w, 11, &mut x, &mut h, &mut ffn_in, &mut ffn_out);
+  store_row(&mut trace_x, &x, 11, D);
+
+  // The final LayerNorm and the untied output projection (spec section 5).
+  layer_norm(&mut h, &x, &unsafe {
+    tensor_view_2d(weights_ptr(w, -1, "norm.weight"), D, 1)
+  }, &unsafe { tensor_view_2d(weights_ptr(w, -1, "norm.bias"), D, 1) }, D);
+  let mut logit_row = unsafe { tensor_view_2d(m.logit_row, VOCAB, 1) };
+  matvec_4096_512(&mut logit_row, &unsafe {
+    tensor_view_2d(weights_ptr(w, -1, "lm_head.weight"), VOCAB, D)
+  }, &h);
+  // The caller's view is flat: `store_row` writes `dst[row * n + i]`, so it
+  // has one column, not `VOCAB`.
+  store_row(logits, &logit_row, pos, VOCAB);
+}
+
+/// All the model's buffers, zeroed. The state buffers must start at zero; the
+/// caches only ever hold what this sequence wrote below the current position.
+fn model_new() -> Model {
+  let mut m = Model {
+    s0: zeros(HEADS * HEAD_WIDTH * HEAD_WIDTH),
+    s1: zeros(HEADS * HEAD_WIDTH * HEAD_WIDTH),
+    s2: zeros(HEADS * HEAD_WIDTH * HEAD_WIDTH),
+    s5: zeros(HEADS * HEAD_WIDTH * HEAD_WIDTH),
+    s6: zeros(HEADS * HEAD_WIDTH * HEAD_WIDTH),
+    s7: zeros(HEADS * HEAD_WIDTH * HEAD_WIDTH),
+    s8: zeros(HEADS * HEAD_WIDTH * HEAD_WIDTH),
+    s9: zeros(HEADS * HEAD_WIDTH * HEAD_WIDTH),
+    p0: zeros(D), p1: zeros(D), p2: zeros(D), p5: zeros(D),
+    p6: zeros(D), p7: zeros(D), p8: zeros(D), p9: zeros(D),
+    k3: zeros(HEADS * MAX_SEQ * HEAD_WIDTH),
+    v3: zeros(HEADS * MAX_SEQ * HEAD_WIDTH),
+    ks3: zeros(HEADS * MAX_CHUNKS * HEAD_WIDTH),
+    bs3: zeros(HEADS * MAX_CHUNKS),
+    k4: zeros(HEADS * MAX_SEQ * HEAD_WIDTH),
+    v4: zeros(HEADS * MAX_SEQ * HEAD_WIDTH),
+    ks4: zeros(HEADS * MAX_CHUNKS * HEAD_WIDTH),
+    bs4: zeros(HEADS * MAX_CHUNKS),
+    k10: zeros(HEADS * MAX_SEQ * HEAD_WIDTH),
+    v10: zeros(HEADS * MAX_SEQ * HEAD_WIDTH),
+    ks10: zeros(HEADS * MAX_CHUNKS * HEAD_WIDTH),
+    bs10: zeros(HEADS * MAX_CHUNKS),
+    k11: zeros(HEADS * MAX_SEQ * HEAD_WIDTH),
+    v11: zeros(HEADS * MAX_SEQ * HEAD_WIDTH),
+    ks11: zeros(HEADS * MAX_CHUNKS * HEAD_WIDTH),
+    bs11: zeros(HEADS * MAX_CHUNKS),
+    x: zeros(D),
+    h: zeros(D),
+    h_r: zeros(D), h_w: zeros(D), h_k: zeros(D), h_v: zeros(D),
+    h_a: zeros(D), h_g: zeros(D),
+    r: zeros(D), k_pre: zeros(D), k: zeros(D), value_pre: zeros(D),
+    w_inner: zeros(64), w_pre: zeros(D), w_out: zeros(D),
+    a_inner: zeros(64), a_pre: zeros(D), a_act: zeros(D),
+    g_inner: zeros(128), g_pre: zeros(128), g: zeros(D),
+    v_inner: zeros(32), v_gate: zeros(D), value: zeros(D), kk: zeros(D),
+    o: zeros(D), gn: zeros(D), y: zeros(D), attn_out: zeros(D),
+    v_first: zeros(D), ffn_in: zeros(FFN_WIDTH), ffn_out: zeros(D),
+    logit_row: zeros(VOCAB),
+    q_head: zeros(HEADS * HEAD_WIDTH),
+    k_head: zeros(HEADS * HEAD_WIDTH),
+    hv: zeros(HEADS * HEAD_WIDTH),
+    hq: zeros(HEADS * HEAD_WIDTH),
+    hk: zeros(HEADS * HEAD_WIDTH),
+    q_cal: zeros(HEADS * HEAD_WIDTH),
+    cal_inner: zeros(64),
+    probs: zeros(HEADS * CHUNK),
+    scores: zeros(HEADS * MAX_CHUNKS),
+    sel_score: zeros(HEADS * 16),
+    sel_index: zeros(HEADS * 16),
+    places: zeros(HEADS * COLUMNS),
+    hlogits: zeros(HEADS * COLUMNS),
+    chunk_w: zeros(HEADS * 16 * CHUNK),
+    window_w: zeros(HEADS * MAX_LOCAL),
+    hshift: zeros(HEADS),
+    attended: zeros(HEADS * HEAD_WIDTH),
+    cos_t: zeros(MAX_SEQ * 25),
+    sin_t: zeros(MAX_SEQ * 25),
+    logits: zeros(LOGIT_ROWS * VOCAB),
+    trace_h: zeros(LAYERS * D),
+    trace_a: zeros(LAYERS * D),
+    trace_x: zeros(LAYERS * D),
+  };
+  return m;
+}
+
+/// Zero the two carries of every RWKV-7 layer, for a new sequence (spec 6.1).
+/// The HiLS caches are not cleared: nothing reads above the current position.
+fn model_reset(m : &Model) -> void {
+  let mut s = unsafe {
+    tensor_view_2d(m.s0, HEADS * HEAD_WIDTH * HEAD_WIDTH, 1)
+  };
+  fill_inplace(&mut s, HEADS * HEAD_WIDTH * HEAD_WIDTH, 0.0);
+  let mut s1 = unsafe {
+    tensor_view_2d(m.s1, HEADS * HEAD_WIDTH * HEAD_WIDTH, 1)
+  };
+  fill_inplace(&mut s1, HEADS * HEAD_WIDTH * HEAD_WIDTH, 0.0);
+  let mut s2 = unsafe {
+    tensor_view_2d(m.s2, HEADS * HEAD_WIDTH * HEAD_WIDTH, 1)
+  };
+  fill_inplace(&mut s2, HEADS * HEAD_WIDTH * HEAD_WIDTH, 0.0);
+  let mut s5 = unsafe {
+    tensor_view_2d(m.s5, HEADS * HEAD_WIDTH * HEAD_WIDTH, 1)
+  };
+  fill_inplace(&mut s5, HEADS * HEAD_WIDTH * HEAD_WIDTH, 0.0);
+  let mut s6 = unsafe {
+    tensor_view_2d(m.s6, HEADS * HEAD_WIDTH * HEAD_WIDTH, 1)
+  };
+  fill_inplace(&mut s6, HEADS * HEAD_WIDTH * HEAD_WIDTH, 0.0);
+  let mut s7 = unsafe {
+    tensor_view_2d(m.s7, HEADS * HEAD_WIDTH * HEAD_WIDTH, 1)
+  };
+  fill_inplace(&mut s7, HEADS * HEAD_WIDTH * HEAD_WIDTH, 0.0);
+  let mut s8 = unsafe {
+    tensor_view_2d(m.s8, HEADS * HEAD_WIDTH * HEAD_WIDTH, 1)
+  };
+  fill_inplace(&mut s8, HEADS * HEAD_WIDTH * HEAD_WIDTH, 0.0);
+  let mut s9 = unsafe {
+    tensor_view_2d(m.s9, HEADS * HEAD_WIDTH * HEAD_WIDTH, 1)
+  };
+  fill_inplace(&mut s9, HEADS * HEAD_WIDTH * HEAD_WIDTH, 0.0);
+  let mut p0 = unsafe { tensor_view_2d(m.p0, D, 1) };
+  fill_inplace(&mut p0, D, 0.0);
+  let mut p1 = unsafe { tensor_view_2d(m.p1, D, 1) };
+  fill_inplace(&mut p1, D, 0.0);
+  let mut p2 = unsafe { tensor_view_2d(m.p2, D, 1) };
+  fill_inplace(&mut p2, D, 0.0);
+  let mut p5 = unsafe { tensor_view_2d(m.p5, D, 1) };
+  fill_inplace(&mut p5, D, 0.0);
+  let mut p6 = unsafe { tensor_view_2d(m.p6, D, 1) };
+  fill_inplace(&mut p6, D, 0.0);
+  let mut p7 = unsafe { tensor_view_2d(m.p7, D, 1) };
+  fill_inplace(&mut p7, D, 0.0);
+  let mut p8 = unsafe { tensor_view_2d(m.p8, D, 1) };
+  fill_inplace(&mut p8, D, 0.0);
+  let mut p9 = unsafe { tensor_view_2d(m.p9, D, 1) };
+  fill_inplace(&mut p9, D, 0.0);
+}
+
+/// Fill in the HoPE cosine and sine tables for every position the model
+/// allows, from the checkpoint's own `hope.inv_freq` (spec section 4.1).
+fn model_hope_table(w : &Weights, m : &Model) -> void {
+  let mut cos_t = unsafe { tensor_view_2d(m.cos_t, MAX_SEQ, 25) };
+  let mut sin_t = unsafe { tensor_view_2d(m.sin_t, MAX_SEQ, 25) };
+  let inv = unsafe {
+    tensor_view_2d(weights_ptr(w, 3, "attn.hope.inv_freq"), 25, 1)
+  };
+  hils_hope_table(&mut cos_t, &mut sin_t, &inv, MAX_SEQ);
+}
+
+/// The greedy token of the logits row just computed, as a number.
+///
+/// The row is read back to the host, which is where the sampler lives (spec
+/// section 5); the argmax itself is taken on the card and comes back as one
+/// float. `logits` is the caller's view of the model's buffer, so the buffer
+/// has one owner and one view for the whole process.
+fn row_argmax(row : i32,
+logits : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> i32 {
+  let mut out = unsafe { Tensor<f32, [?, ?]>::uninit([1, 1]) };
+  out[0][0] = 0.0;
+  let mut dev = transfer(out, Memory::GPU_HBM);
+  argmax_row(&mut dev, logits, row, VOCAB);
+  let host = transfer(dev, Memory::CPU_DRAM);
+  return host[0][0] as i32;
+}
+
+/// Whether layer `i` is a HiLS layer, for a caller that reports which stage
+/// ran where (spec section 1).
+fn graph_is_hils_layer(i : i32) -> bool {
+  return i == 3 || i == 4 || i == 10 || i == 11;
+}
+
+/// The number of logit rows the model keeps, for a caller reading one row back.
+fn graph_logit_rows() -> i32 {
+  return LOGIT_ROWS;
+}

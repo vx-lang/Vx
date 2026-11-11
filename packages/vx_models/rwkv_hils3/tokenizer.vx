@@ -1,0 +1,795 @@
+//===- tokenizer.vx - the byte-level BPE of rwkv-hils-3 ------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// Spec section 7. `tokenizer.json` holds a byte-level BPE: a vocabulary of 4096
+// strings, 3582 merges, a `ByteLevel` pre-tokenizer with `add_prefix_space`
+// false and no normalizer. On top of that the release fixes a reserved block:
+//
+//   ids 0..255    the Dyck bracket glyphs (`(₀` .. `)₂₅₅`), one id each
+//   id 256        PAD, decodes to the empty string
+//   id 257        SEP, decodes to a newline
+//   ids 258..4095 byte-level BPE text
+//
+// Encoding never produces ids below 258: every one of the 256 byte values has
+// a single-byte token, so any text round-trips and there is no unknown token.
+//
+// The two directions:
+//
+//   decode  id -> bytes. Ids below 258 come from the table above; the rest are
+//           the vocabulary string run backwards through the byte-to-character
+//           map below (GPT-2's, so that no byte is lost to a text encoding).
+//   encode  text -> ids. The text is split by the pre-tokenizer's regular
+//           expression, each piece's bytes become single-byte ids, and the
+//           merges are applied by rank. Merging on ids rather than on strings
+//           is the reason the vocabulary is read twice: once to find each
+//           byte's id, and once to find the id a merge produces.
+//
+// The regular expression is ` ?\p{L}+ | ?\p{N}+ | ?[^\s\p{L}\p{N}]+ | \s+`,
+// preceded by the GPT-2 contractions (`'s`, `'t`, `'re`, `'ve`, `'m`, `'ll`,
+// `'d`). Character classes are decided by codepoint: ASCII letters and digits,
+// the subscript digits U+2080..U+2089, whitespace, and everything else. No text
+// this model was trained on uses a letter outside ASCII, and the bracket glyphs
+// are the only non-ASCII the vocabulary needs.
+import std::fs;
+import std::io;
+import std::vec;
+import core::num;
+
+/// A merge: two ids become a third, and the rank is the order to apply them.
+struct Merge {
+  a : i32,
+  b : i32,
+  out : i32,
+}
+
+impl Copy for Merge {}
+
+/// The vocabulary, the merges, and three lookup tables built from them.
+struct Tokenizer {
+  // Every token's bytes, concatenated, with one (offset, length) per id.
+  bytes : Vec<u8>,
+  off : Vec<i32>,
+  len : Vec<i32>,
+  // Open-addressed table from a token's bytes to its id. `slot_id[i]` is
+  // id + 1, so zero means empty.
+  slot_off : Vec<i32>,
+  slot_len : Vec<i32>,
+  slot_id : Vec<i32>,
+  // The merges by rank, and a table from (a, b) to the rank (which is -1 for
+  // an empty slot).
+  merges : Vec<Merge>,
+  m_slot : Vec<i32>,
+  // Byte value -> its single-byte token id, and the byte-to-character map
+  // (GPT-2's `bytes_to_unicode`).
+  byte_id : Vec<i32>,
+  byte_cp : Vec<i32>,
+}
+
+/// `n` zeroed ints.
+fn i32s(n : i32) -> Vec<i32> {
+  let mut out = Vec<i32>::new();
+  for i in 0..n {
+    out.push(0);
+  }
+  return out;
+}
+
+/// `len` bytes of `buf` starting at `at`, as a string for printing.
+fn print_bytes(buf : &Vec<u8>, at : i32, len : i32) -> void {
+  let mut copy = Vec<u8>::with_capacity(len);
+  for i in 0..len {
+    copy.push(buf.get(at + i));
+  }
+  let _n = unsafe { stdout_write(copy.as_mut_ptr(), len as u64) };
+}
+
+//===----------------------------------------------------------------------===//
+// Reading tokenizer.json
+//===----------------------------------------------------------------------===//
+
+/// Skip whitespace.
+fn js_skip_ws(buf : &Vec<u8>, start : i32) -> i32 {
+  let mut at = start;
+  while at < buf.len() {
+    let c = buf.get(at);
+    if c == 32 || c == 10 || c == 13 || c == 9 {
+      at = at + 1;
+    } else {
+      break;
+    }
+  }
+  return at;
+}
+
+/// Read one JSON string, writing its decoded bytes to `out` and answering
+/// where the closing quote was.
+///
+/// The escapes the vocabulary uses are the quote, the backslash, and `\uXXXX`;
+/// nothing here needs a surrogate pair, and a pair is refused rather than
+/// guessed at.
+fn js_string(buf : &Vec<u8>, start : i32, out : &mut Vec<u8>) -> i32 {
+  let mut at = start;
+  if buf.get(at) != 34 {
+    panic("expected a string in tokenizer.json");
+  }
+  at = at + 1;
+  loop {
+    let c = buf.get(at);
+    if c == 34 {
+      return at + 1;
+    }
+    if c == 92 {
+      let e = buf.get(at + 1);
+      let mut code = 0;
+      if e == 34 {
+        code = 34;
+        at = at + 2;
+      } else if e == 92 {
+        code = 92;
+        at = at + 2;
+      } else if e == 47 {
+        code = 47;
+        at = at + 2;
+      } else if e == 110 {
+        code = 10;
+        at = at + 2;
+      } else if e == 116 {
+        code = 9;
+        at = at + 2;
+      } else if e == 114 {
+        code = 13;
+        at = at + 2;
+      } else if e == 98 {
+        code = 8;
+        at = at + 2;
+      } else if e == 102 {
+        code = 12;
+        at = at + 2;
+      } else if e == 117 {
+        let mut v = 0;
+        for k in 0..4 {
+          let d = buf.get(at + 2 + k) as i32;
+          let mut digit = 0;
+          if d >= 48 && d <= 57 {
+            digit = d - 48;
+          } else if d >= 97 && d <= 102 {
+            digit = d - 87;
+          } else if d >= 65 && d <= 70 {
+            digit = d - 55;
+          } else {
+            panic("a \\u escape in tokenizer.json has a digit outside hex");
+          }
+          v = v * 16 + digit;
+        }
+        if v >= 55296 && v <= 57343 {
+          panic("tokenizer.json uses a surrogate pair this reader does not join");
+        }
+        code = v;
+        at = at + 6;
+      } else {
+        panic("tokenizer.json uses an escape this reader does not know");
+      }
+      // The codepoint, as UTF-8.
+      if code < 128 {
+        out.push(code as u8);
+      } else if code < 2048 {
+        out.push((192 + code / 64) as u8);
+        out.push((128 + code % 64) as u8);
+      } else {
+        out.push((224 + code / 4096) as u8);
+        out.push((128 + (code / 64) % 64) as u8);
+        out.push((128 + code % 64) as u8);
+      }
+    } else {
+      out.push(c);
+      at = at + 1;
+    }
+  }
+  return at;
+}
+
+/// A decimal number.
+fn js_number(buf : &Vec<u8>, start : i32) -> (i32, i32) {
+  let mut at = start;
+  let mut value = 0;
+  let mut digits = 0;
+  while at < buf.len() {
+    let c = buf.get(at) as i32;
+    if c < 48 || c > 57 {
+      break;
+    }
+    value = value * 10 + (c - 48);
+    digits = digits + 1;
+    at = at + 1;
+  }
+  if digits == 0 {
+    panic("expected a number in tokenizer.json");
+  }
+  return (value, at);
+}
+
+/// The byte at which the value of `"key"` starts, or -1.
+fn js_field(buf : &Vec<u8>, key : *const i8) -> i32 {
+  let mut at = 0;
+  while at < buf.len() {
+    if buf.get(at) == 34 {
+      let mut keylen = 0;
+      let mut k = 0;
+      loop {
+        let c = unsafe { key[k] };
+        if c == 0 {
+          break;
+        }
+        keylen = keylen + 1;
+        k = k + 1;
+      }
+      let mut same = true;
+      for i in 0..keylen {
+        if buf.get(at + 1 + i) != (unsafe { key[i] } as u8) {
+          same = false;
+        }
+      }
+      if same {
+        let mut after = js_skip_ws(buf, at + 1 + keylen);
+        if buf.get(after) == 34 {
+          after = js_skip_ws(buf, after + 1);
+          if buf.get(after) == 58 {
+            return after + 1;
+          }
+        }
+      }
+      // Skip the rest of this string so a key inside a string cannot match.
+      let mut skip = at + 1;
+      while skip < buf.len() && buf.get(skip) != 34 {
+        skip = skip + 1;
+      }
+      at = skip + 1;
+    } else {
+      at = at + 1;
+    }
+  }
+  return -1;
+}
+
+/// The 32-bit FNV-1a hash of `len` bytes at `at`.
+fn hash_bytes(buf : &Vec<u8>, at : i32, len : i32) -> i32 {
+  let mut h : i64 = 2166136261;
+  for i in 0..len {
+    h = ((h ^ (buf.get(at + i) as i64)) * 16777619) & 2147483647;
+  }
+  return h as i32;
+}
+
+/// `bytes` -> id, using the open-addressed table. Answers -1 for a run of
+/// bytes that is not a token.
+fn vocab_find(tk : &Tokenizer, buf : &Vec<u8>, at : i32, len : i32) -> i32 {
+  let size = tk.slot_id.len();
+  let h = hash_bytes(buf, at, len);
+  let mut slot = h % size;
+  for probe in 0..size {
+    let id = tk.slot_id.get(slot);
+    if id == 0 {
+      return -1;
+    }
+    let other_at = tk.slot_off.get(slot);
+    let other_len = tk.slot_len.get(slot);
+    if other_len == len {
+      let mut same = true;
+      for i in 0..len {
+        if tk.bytes.get(other_at + i) != buf.get(at + i) {
+          same = false;
+        }
+      }
+      if same {
+        return id - 1;
+      }
+    }
+    slot = (slot + 1) % size;
+  }
+  return -1;
+}
+
+/// Put the token whose bytes start at `off` in the vocabulary's own buffer
+/// into its lookup table. The hash is passed in because computing it needs the
+/// buffer the table belongs to, which cannot be borrowed at the same time.
+fn vocab_insert(tk : &mut Tokenizer, h : i32, off : i32, len : i32,
+id : i32) -> void {
+  let size = tk.slot_id.len();
+  let mut slot = h % size;
+  while tk.slot_id.get(slot) != 0 {
+    slot = (slot + 1) % size;
+  }
+  tk.slot_id.set(slot, id + 1);
+  tk.slot_off.set(slot, off);
+  tk.slot_len.set(slot, len);
+}
+
+/// The rank of the merge of ids `a` and `b`, or -1.
+fn merge_rank(tk : &Tokenizer, a : i32, b : i32) -> i32 {
+  let size = tk.m_slot.len();
+  let key : i64 = (a as i64) * 1000003 + (b as i64);
+  let mut slot = (key % (size as i64)) as i32;
+  for probe in 0..size {
+    let rank = tk.m_slot.get(slot);
+    if rank < 0 {
+      return -1;
+    }
+    let m = tk.merges.get(rank);
+    if m.a == a && m.b == b {
+      return rank;
+    }
+    slot = (slot + 1) % size;
+  }
+  return -1;
+}
+
+/// The merged id of merge `rank`.
+fn merge_out(tk : &Tokenizer, rank : i32) -> i32 {
+  return tk.merges.get(rank).out;
+}
+
+/// The GPT-2 byte-to-character map: byte `b` becomes codepoint `byte_cp[b]`.
+///
+/// The 256 characters are the printable ASCII range, then the upper Latin-1
+/// block, then the rest of the byte values in order starting at U+0100, so
+/// every byte has a character and no byte is lost to the text encoding (spec
+/// section 7).
+fn build_byte_map(tk : &mut Tokenizer) -> void {
+  let mut used = i32s(256);
+  let mut next = 256;
+  for b in 0..256 {
+    let mut keep = false;
+    if b >= 33 && b <= 126 {
+      keep = true;
+    }
+    if b >= 161 && b <= 172 {
+      keep = true;
+    }
+    if b >= 174 && b <= 255 {
+      keep = true;
+    }
+    if keep {
+      tk.byte_cp.set(b, b);
+      used.set(b, 1);
+    }
+  }
+  for b in 0..256 {
+    if used.get(b) == 0 {
+      tk.byte_cp.set(b, next);
+      next = next + 1;
+    }
+  }
+}
+
+/// The UTF-8 bytes of codepoint `cp`, appended to `out`.
+fn push_utf8(out : &mut Vec<u8>, cp : i32) -> void {
+  if cp < 128 {
+    out.push(cp as u8);
+  } else if cp < 2048 {
+    out.push((192 + cp / 64) as u8);
+    out.push((128 + cp % 64) as u8);
+  } else {
+    out.push((224 + cp / 4096) as u8);
+    out.push((128 + (cp / 64) % 64) as u8);
+    out.push((128 + cp % 64) as u8);
+  }
+}
+
+/// Read `tokenizer.json` and build every table the two directions need.
+fn tokenizer_load(path : *const i8) -> Tokenizer {
+  let mut f = unsafe { File::open(path, OpenMode::Read()) };
+  let size = 262144;
+  let mut buf = Vec<u8>::with_capacity(size);
+  for i in 0..size {
+    buf.push(0);
+  }
+  let got = unsafe { f.read(buf.as_mut_ptr(), size as u64) };
+  if got == 0 || (got as i32) == size {
+    panic("tokenizer.json is empty or larger than this reader expects");
+  }
+  let mut real = Vec<u8>::with_capacity(got as i32);
+  for i in 0..(got as i32) {
+    real.push(buf.get(i));
+  }
+
+  let mut tk = Tokenizer {
+    bytes: Vec<u8>::new(),
+    off: i32s(4096),
+    len: i32s(4096),
+    slot_off: i32s(8192),
+    slot_len: i32s(8192),
+    slot_id: i32s(8192),
+    merges: Vec<Merge>::new(),
+    m_slot: i32s(8192),
+    byte_id: i32s(256),
+    byte_cp: i32s(256),
+  };
+  for i in 0..8192 {
+    tk.m_slot.set(i, -1);
+  }
+
+  // The vocabulary: `"token": id` pairs.
+  let vocab_at = js_field(&real, "vocab");
+  if vocab_at < 0 {
+    panic("tokenizer.json has no vocab");
+  }
+  let mut at = js_skip_ws(&real, vocab_at);
+  if real.get(at) != 123 {
+    panic("the vocab is not an object");
+  }
+  at = js_skip_ws(&real, at + 1);
+  let mut seen = 0;
+  while real.get(at) != 125 {
+    let mut key = Vec<u8>::new();
+    at = js_string(&real, at, &mut key);
+    at = js_skip_ws(&real, at);
+    if real.get(at) != 58 {
+      panic("a vocab entry has no value");
+    }
+    let (id, next) = js_number(&real, js_skip_ws(&real, at + 1));
+    if id < 0 || id >= 4096 {
+      panic("a vocab id is outside the vocabulary");
+    }
+    let off = tk.bytes.len();
+    let h = hash_bytes(&key, 0, key.len());
+    for i in 0..key.len() {
+      tk.bytes.push(key.get(i));
+    }
+    tk.off.set(id, off);
+    tk.len.set(id, key.len());
+    vocab_insert(&mut tk, h, off, key.len(), id);
+    seen = seen + 1;
+    at = js_skip_ws(&real, next);
+    if real.get(at) == 44 {
+      at = js_skip_ws(&real, at + 1);
+    }
+  }
+  if seen != 4096 {
+    print!("the tokenizer holds ");
+    println!(seen);
+    panic("the vocabulary is not the size the release ships");
+  }
+
+  // The merges: `["a", "b"]` pairs, in rank order.
+  let merges_at = js_field(&real, "merges");
+  if merges_at < 0 {
+    panic("tokenizer.json has no merges");
+  }
+  at = js_skip_ws(&real, merges_at);
+  if real.get(at) != 91 {
+    panic("the merges are not an array");
+  }
+  at = js_skip_ws(&real, at + 1);
+  let mut rank = 0;
+  while real.get(at) != 93 {
+    if real.get(at) != 91 {
+      panic("a merge is not a pair");
+    }
+    let mut one = Vec<u8>::new();
+    let mut two = Vec<u8>::new();
+    at = js_string(&real, js_skip_ws(&real, at + 1), &mut one);
+    at = js_skip_ws(&real, at);
+    if real.get(at) != 44 {
+      panic("a merge pair has one element");
+    }
+    at = js_string(&real, js_skip_ws(&real, at + 1), &mut two);
+    at = js_skip_ws(&real, at);
+    if real.get(at) != 93 {
+      panic("a merge pair is not closed");
+    }
+    at = js_skip_ws(&real, at + 1);
+    let a = vocab_find(&tk, &one, 0, one.len());
+    let b = vocab_find(&tk, &two, 0, two.len());
+    let mut both = Vec<u8>::new();
+    for i in 0..one.len() {
+      both.push(one.get(i));
+    }
+    for i in 0..two.len() {
+      both.push(two.get(i));
+    }
+    let out = vocab_find(&tk, &both, 0, both.len());
+    if a < 0 || b < 0 || out < 0 {
+      print!("merge ");
+      print(rank);
+      print(" (");
+      print_bytes(&one, 0, one.len());
+      print!(", ");
+      print_bytes(&two, 0, two.len());
+      println!(") names a token the vocabulary does not hold");
+      panic("a merge does not resolve to vocabulary ids");
+    }
+    tk.merges.push(Merge {
+      a: a, b: b, out: out
+    });
+    // The (a, b) -> rank table.
+    let size = tk.m_slot.len();
+    let key : i64 = (a as i64) * 1000003 + (b as i64);
+    let mut slot = (key % (size as i64)) as i32;
+    while tk.m_slot.get(slot) >= 0 {
+      slot = (slot + 1) % size;
+    }
+    tk.m_slot.set(slot, rank);
+    rank = rank + 1;
+    if real.get(at) == 44 {
+      at = js_skip_ws(&real, at + 1);
+    }
+  }
+
+  // Byte value -> its single-byte token id.
+  build_byte_map(&mut tk);
+  for b in 0..256 {
+    let mut one = Vec<u8>::new();
+    push_utf8(&mut one, tk.byte_cp.get(b));
+    let id = vocab_find(&tk, &one, 0, one.len());
+    if id < 0 {
+      panic("a byte has no single-byte token in the vocabulary");
+    }
+    tk.byte_id.set(b, id);
+  }
+  return tk;
+}
+
+//===----------------------------------------------------------------------===//
+// Decoding
+//===----------------------------------------------------------------------===//
+
+/// The byte that character `cp` stands for, or -1.
+fn byte_of_cp(tk : &Tokenizer, cp : i32) -> i32 {
+  for b in 0..256 {
+    if tk.byte_cp.get(b) == cp {
+      return b;
+    }
+  }
+  return -1;
+}
+
+/// Append the bytes of `len` characters of a token string at `at`.
+fn decode_token_bytes(tk : &Tokenizer, out : &mut Vec<u8>, at : i32,
+len : i32) -> void {
+  let mut i = 0;
+  let mut pos = at;
+  while i < len {
+    let c0 = tk.bytes.get(pos);
+    let mut cp = 0;
+    let mut width = 0;
+    if c0 < 128 {
+      cp = c0 as i32;
+      width = 1;
+    } else if c0 < 224 {
+      cp = ((c0 as i32) - 192) * 64 + ((tk.bytes.get(pos + 1) as i32) - 128);
+      width = 2;
+    } else {
+      cp = ((c0 as i32) - 224) * 4096
+      + (((tk.bytes.get(pos + 1) as i32) - 128) * 64)
+      + ((tk.bytes.get(pos + 2) as i32) - 128);
+      width = 3;
+    }
+    let b = byte_of_cp(tk, cp);
+    if b < 0 {
+      panic("a token character is not in the byte-to-character map");
+    }
+    out.push(b as u8);
+    pos = pos + width;
+    i = i + width;
+  }
+}
+
+/// The text `n` ids stand for (spec section 7).
+fn tokenizer_decode(tk : &Tokenizer, ids : &Vec<i32>, n : i32) -> Vec<u8> {
+  let mut out = Vec<u8>::new();
+  for k in 0..n {
+    let id = ids.get(k);
+    if id < 0 || id >= 4096 {
+      panic("a token id is outside the vocabulary");
+    }
+    if id < 256 {
+      // The bracket glyph, as the file spells it.
+      let at = tk.off.get(id);
+      let len = tk.len.get(id);
+      for i in 0..len {
+        out.push(tk.bytes.get(at + i));
+      }
+    } else if id == 256 {
+      // PAD: nothing.
+    } else if id == 257 {
+      out.push(10);
+    } else {
+      decode_token_bytes(tk, &mut out, tk.off.get(id), tk.len.get(id));
+    }
+  }
+  return out;
+}
+
+//===----------------------------------------------------------------------===//
+// Encoding
+//===----------------------------------------------------------------------===//
+
+/// Whether `cp` is whitespace for the pre-tokenizer.
+fn is_space(cp : i32) -> bool {
+  return cp == 32 || cp == 9 || cp == 10 || cp == 13 || cp == 11 || cp == 12;
+}
+
+/// Whether `cp` is `\p{N}` for the pre-tokenizer: ASCII digits and the
+/// subscript digits the bracket glyphs are built from.
+fn is_number(cp : i32) -> bool {
+  if cp >= 48 && cp <= 57 {
+    return true;
+  }
+  return cp >= 8320 && cp <= 8329;
+}
+
+/// Whether `cp` is `\p{L}` for the pre-tokenizer. Letters outside ASCII are
+/// taken as letters; the release's text has none, and the bracket glyphs'
+/// subscripts are the only non-ASCII the model sees.
+fn is_letter(cp : i32) -> bool {
+  if is_space(cp) || is_number(cp) {
+    return false;
+  }
+  if cp >= 65 && cp <= 90 {
+    return true;
+  }
+  if cp >= 97 && cp <= 122 {
+    return true;
+  }
+  return cp >= 128;
+}
+
+/// Whether `cp` is `[^\s\p{L}\p{N}]`.
+fn is_other(cp : i32) -> bool {
+  return !is_space(cp) && !is_letter(cp) && !is_number(cp);
+}
+
+/// The codepoints of `text`, and the byte offset each one starts at.
+fn utf8_codepoints(text : &Vec<u8>) -> (Vec<i32>, Vec<i32>) {
+  let mut cps = Vec<i32>::new();
+  let mut starts = Vec<i32>::new();
+  let mut at = 0;
+  while at < text.len() {
+    let c0 = text.get(at);
+    starts.push(at);
+    if c0 < 128 {
+      cps.push(c0 as i32);
+      at = at + 1;
+    } else if c0 < 224 {
+      cps.push(((c0 as i32) - 192) * 64 + ((text.get(at + 1) as i32) - 128));
+      at = at + 2;
+    } else {
+      cps.push(((c0 as i32) - 224) * 4096
+      + (((text.get(at + 1) as i32) - 128) * 64)
+      + ((text.get(at + 2) as i32) - 128));
+      at = at + 3;
+    }
+  }
+  starts.push(text.len());
+  return (cps, starts);
+}
+
+/// The end of the pre-token that starts at codepoint `i`.
+fn pretoken_end(cps : &Vec<i32>, i : i32) -> i32 {
+  let n = cps.len();
+  let cp = cps.get(i);
+  if cp == 39 && i + 1 < n {
+    let c = cps.get(i + 1);
+    if c == 115 || c == 116 || c == 109 || c == 100 {
+      return i + 2;
+    }
+    if i + 2 < n {
+      let d = cps.get(i + 2);
+      if (c == 114 && d == 101) || (c == 118 && d == 101) || (c == 108 && d == 108) {
+        return i + 3;
+      }
+    }
+  }
+  // ` ?\p{L}+`
+  let mut j = i;
+  if is_space(cp) && i + 1 < n && is_letter(cps.get(i + 1)) {
+    j = i + 1;
+  }
+  if j < n && is_letter(cps.get(j)) {
+    while j < n && is_letter(cps.get(j)) {
+      j = j + 1;
+    }
+    return j;
+  }
+  // ` ?\p{N}+`
+  j = i;
+  if is_space(cp) && i + 1 < n && is_number(cps.get(i + 1)) {
+    j = i + 1;
+  }
+  if j < n && is_number(cps.get(j)) {
+    while j < n && is_number(cps.get(j)) {
+      j = j + 1;
+    }
+    return j;
+  }
+  // ` ?[^\s\p{L}\p{N}]+`
+  j = i;
+  if is_space(cp) && i + 1 < n && is_other(cps.get(i + 1)) {
+    j = i + 1;
+  }
+  if j < n && is_other(cps.get(j)) {
+    while j < n && is_other(cps.get(j)) {
+      j = j + 1;
+    }
+    return j;
+  }
+  // `\s+`, which also covers `\s+(?!\S)`.
+  j = i;
+  while j < n && is_space(cps.get(j)) {
+    j = j + 1;
+  }
+  if j > i {
+    return j;
+  }
+  return i + 1;
+}
+
+/// Apply the merges to one pre-token's bytes, appending the ids it becomes.
+///
+/// The run of symbols is a linked list of ids; each round finds the pair with
+/// the lowest rank and merges every occurrence of it, which is what the
+/// reference tokenizer does. Ties cannot arise: the rank of a pair is unique.
+fn bpe_piece(tk : &Tokenizer, text : &Vec<u8>, from : i32, to : i32,
+out : &mut Vec<i32>) -> void {
+  let n = to - from;
+  let mut ids = i32s(n);
+  let mut next = i32s(n);
+  let mut alive = i32s(n);
+  for i in 0..n {
+    ids.set(i, tk.byte_id.get(text.get(from + i) as i32));
+    next.set(i, i + 1);
+    alive.set(i, 1);
+  }
+  next.set(n - 1, -1);
+  loop {
+    let mut best = 1000000;
+    let mut at = 0;
+    while at >= 0 {
+      let nxt = next.get(at);
+      if nxt >= 0 {
+        let rank = merge_rank(tk, ids.get(at), ids.get(nxt));
+        if rank >= 0 && rank < best {
+          best = rank;
+        }
+      }
+      at = nxt;
+    }
+    if best == 1000000 {
+      break;
+    }
+    let m = tk.merges.get(best);
+    at = 0;
+    while at >= 0 {
+      let nxt = next.get(at);
+      if nxt >= 0 && ids.get(at) == m.a && ids.get(nxt) == m.b {
+        ids.set(at, m.out);
+        alive.set(nxt, 0);
+        next.set(at, next.get(nxt));
+      }
+      at = next.get(at);
+    }
+  }
+  for i in 0..n {
+    if alive.get(i) == 1 {
+      out.push(ids.get(i));
+    }
+  }
+}
+
+/// The ids `text` encodes to (spec section 7).
+fn tokenizer_encode(tk : &Tokenizer, text : &Vec<u8>) -> Vec<i32> {
+  let (cps, starts) = utf8_codepoints(text);
+  let mut out = Vec<i32>::new();
+  let mut i = 0;
+  while i < cps.len() {
+    let end = pretoken_end(&cps, i);
+    bpe_piece(tk, text, starts.get(i), starts.get(end), &mut out);
+    i = end;
+  }
+  return out;
+}

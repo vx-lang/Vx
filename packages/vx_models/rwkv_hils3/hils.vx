@@ -80,13 +80,11 @@
 //   attended [HEADS, HEAD_WIDTH]      the mix, before `o_proj`
 import vx_models::rwkv_hils3::kernels;
 import vx_models::rwkv_hils3::loader;
+import vx_models::rwkv_hils3::shapes;
 import std::io;
 import core::num;
 
-/// The model's widths and the HiLS layer's own, from spec sections 1 and 4.
-const D : i32 = 512;
-const HEADS : i32 = 8;
-const HEAD_WIDTH : i32 = 64;
+/// The HiLS layer's own widths, from spec sections 1 and 4.
 const CHUNK : i32 = 64;
 const LOCAL_WINDOW : i32 = 512;
 const TOP_K : i32 = 16;

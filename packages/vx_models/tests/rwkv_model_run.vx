@@ -1,0 +1,279 @@
+//===- rwkv_model_run.vx - all thirteen oracle prompts through the model --*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// The end-to-end run: prefill each prompt one token at a time, decode sixteen
+// tokens greedily, and write every position's logits as raw fp32 for the
+// comparison script.
+//
+// The prompts are `/tmp/rwkv_run/cases.bin`, the fixture the tokenizer check
+// also reads (its header comment gives the layout). One file is written per
+// case, `logits_<case>.f32`, holding `prompt_len + 16` rows of 4096 floats in
+// the same order as the oracle's `logits_<device>_<dtype>_<case>.npy`:
+// rows 0..L-1 from the prefill and rows L..L+15 from the decode.
+//
+// The greedy token of row r is the argmax of that row, taken on the card; the
+// program prints each case's sequence so a reader can compare it without the
+// Python script, and writes the case's elapsed time.
+//
+// Run from the repository root:
+//
+//   vxc packages/vx_models/tests/rwkv_model_run.vx \
+//       --package vx_models=packages/vx_models \
+//       --machine fleet/arc-a770.vx --host default --run
+import vx_models::rwkv_hils3::graph;
+import vx_models::rwkv_hils3::loader;
+import std::fs;
+import std::io;
+import std::string;
+import std::time;
+import std::vec;
+import core::num;
+
+Memory GPU_HBM {
+  within: Memory::CPU_DRAM, capacity: 12 GiB, bandwidth: 560 GB/s, managed: cached
+}
+Topology Arc {
+  arch: spirv64,
+  memory: Memory::GPU_HBM,
+  visible: [Memory::GPU_HBM],
+  transfer Memory::CPU_DRAM -> Memory::GPU_HBM : 31.5 GB/s,
+  transfer Memory::GPU_HBM -> Memory::CPU_DRAM : 31.5 GB/s
+}
+
+const VOCAB : i32 = 4096;
+const NEW_TOKENS : i32 = 16;
+
+fn checkpoint() -> *const i8 {
+  return "/home/violetw/projects/nonsequitor/hils/rwkv-hils-3/release/rwkv-hils-3-m10/model.safetensors";
+}
+
+fn read_all(path : *const i8) -> Vec<u8> {
+  let mut f = unsafe { File::open(path, OpenMode::Read()) };
+  let size = 524288;
+  let mut raw = Vec<u8>::with_capacity(size);
+  for i in 0..size {
+    raw.push(0);
+  }
+  let got = unsafe { f.read(raw.as_mut_ptr(), size as u64) };
+  if got == 0 {
+    panic("the case fixture is empty");
+  }
+  let mut out = Vec<u8>::with_capacity(got as i32);
+  for i in 0..(got as i32) {
+    out.push(raw.get(i));
+  }
+  return out;
+}
+
+fn i32_at(buf : &Vec<u8>, at : i32) -> i32 {
+  let b0 = buf.get(at) as i32;
+  let b1 = buf.get(at + 1) as i32;
+  let b2 = buf.get(at + 2) as i32;
+  let b3 = buf.get(at + 3) as i32;
+  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+fn ids_at(buf : &Vec<u8>, at : i32, n : i32) -> Vec<i32> {
+  let mut out = Vec<i32>::new();
+  for i in 0..n {
+    out.push(i32_at(buf, at + i * 4));
+  }
+  return out;
+}
+
+/// Where case `c`'s logits go. The names are written out because this
+/// compiler cannot build a path from a run of bytes: `String` only takes a C
+/// string, and the fixture's names are not NUL-terminated.
+fn out_path(c : i32) -> *const i8 {
+  if c == 0 {
+    return "/tmp/rwkv_run/logits_case0_niah.f32";
+  }
+  if c == 1 {
+    return "/tmp/rwkv_run/logits_case1_niah.f32";
+  }
+  if c == 2 {
+    return "/tmp/rwkv_run/logits_case2_niah.f32";
+  }
+  if c == 3 {
+    return "/tmp/rwkv_run/logits_case3_niah.f32";
+  }
+  if c == 4 {
+    return "/tmp/rwkv_run/logits_case4_dyck.f32";
+  }
+  if c == 5 {
+    return "/tmp/rwkv_run/logits_case5_dyck.f32";
+  }
+  if c == 6 {
+    return "/tmp/rwkv_run/logits_case6_dyck.f32";
+  }
+  if c == 7 {
+    return "/tmp/rwkv_run/logits_text_the_sea_was.f32";
+  }
+  if c == 8 {
+    return "/tmp/rwkv_run/logits_text_64_tokens.f32";
+  }
+  if c == 9 {
+    return "/tmp/rwkv_run/logits_text_128_tokens.f32";
+  }
+  if c == 10 {
+    return "/tmp/rwkv_run/logits_text_130_tokens.f32";
+  }
+  if c == 11 {
+    return "/tmp/rwkv_run/logits_brackets_24_synthetic.f32";
+  }
+  return "/tmp/rwkv_run/logits_chat_scaffold.f32";
+}
+
+/// How many rows one on-card copy takes: 256 rows is 1,048,576 floats, well
+/// under the size at which a `spawn` over a run-time bound loses the device
+/// (12,582,912 floats lost it, 8,388,608 did not; measured on the Arc). The
+/// logits dump is the only place in this program that copies a large run.
+const DUMP_BLOCK_ROWS : i32 = 256;
+
+/// `dst[i][0] = src[first * VOCAB + i][0]` over `rows * VOCAB` values.
+///
+/// A block of rows, so the on-card copy in `write_logits` never asks for a run
+/// large enough to fault the queue.
+fn copy_rows(dst : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+src : &Tensor<f32, [?, ?], Memory::GPU_HBM>, first : i32, rows : i32) -> void {
+  spawn on(Topology::Arc) {
+    for i in 0..rows * VOCAB {
+      dst[i][0] = src[first * VOCAB + i][0];
+    }
+  }
+}
+
+/// Write `rows` rows of `VOCAB` floats at the start of the logits buffer.
+///
+/// `src` is the caller's own view of `m.logits`, kept for the whole process.
+/// The buffer belongs to the model, so this function only borrows it.
+///
+/// The rows go out `DUMP_BLOCK_ROWS` at a time. A copy of them all at once
+/// kills the device for the 4K and 8K prompts, and the size it dies at is a
+/// property of this compiler's `spawn`, not of the model.
+fn write_logits(c : i32, src : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+rows : i32) -> void {
+  let mut path = String::new();
+  unsafe { path.push_c_str(out_path(c)); }
+  let mut f = unsafe { File::open(path.as_c_str(), OpenMode::Write()) };
+  let mut written = 0;
+  let mut first = 0;
+  while first < rows {
+    let mut take = DUMP_BLOCK_ROWS;
+    if rows - first < take {
+      take = rows - first;
+    }
+    let n = take * VOCAB;
+    // The copy is made on the card, because a transfer gives its source up and
+    // the buffer belongs to the model.
+    let mut host = unsafe { Tensor<f32, [?, ?]>::uninit([n, 1]) };
+    for i in 0..n {
+      host[i][0] = 0.0;
+    }
+    let mut copy = transfer(host, Memory::GPU_HBM);
+    copy_rows(&mut copy, src, first, take);
+    let back = transfer(copy, Memory::CPU_DRAM);
+    let mut bytes = Vec<u8>::with_capacity(n * 4);
+    for i in 0..(n * 4) {
+      bytes.push(0);
+    }
+    let mut at = 0;
+    for i in 0..n {
+      let bits = back[i][0].to_bits();
+      bytes.set(at, (bits & 255) as u8);
+      bytes.set(at + 1, ((bits >> 8) & 255) as u8);
+      bytes.set(at + 2, ((bits >> 16) & 255) as u8);
+      bytes.set(at + 3, ((bits >> 24) & 255) as u8);
+      at = at + 4;
+    }
+    let wrote = unsafe { f.write(bytes.as_mut_ptr(), (n * 4) as u64) };
+    if (wrote as i32) != n * 4 {
+      panic("a logits file was not written whole");
+    }
+    written = written + n * 4;
+    first = first + take;
+  }
+  print!("  wrote ");
+  print(written);
+  println!(" bytes");
+}
+
+fn main() -> i32 {
+  let w = load_weights(checkpoint());
+  let m = model_new();
+  model_hope_table(&w, &m);
+  // The one view of the model's logits, made here where the model is owned
+  // and kept for the whole process.
+  let mut logits = unsafe {
+    tensor_view_2d(m.logits, graph_logit_rows() * VOCAB, 1)
+  };
+  let buf = read_all("/tmp/rwkv_run/cases.bin");
+  let count = i32_at(&buf, 0);
+  print!("cases: ");
+  println!(count);
+  let mut at = 4;
+  for c in 0..count {
+    let name_len = i32_at(&buf, at);
+    at = at + 4;
+    let name_at = at;
+    at = at + name_len;
+    let prompt_len = i32_at(&buf, at);
+    at = at + 4;
+    let prompt = ids_at(&buf, at, prompt_len);
+    at = at + prompt_len * 4;
+    let greedy_len = i32_at(&buf, at);
+    at = at + 4;
+    at = at + greedy_len * 4;
+    let text_len = i32_at(&buf, at);
+    at = at + 4;
+    at = at + text_len;
+    let ref_len = i32_at(&buf, at);
+    at = at + 4;
+    at = at + ref_len * 4;
+
+    let mut name = Vec<u8>::new();
+    for i in 0..name_len {
+      name.push(buf.get(name_at + i));
+    }
+    print!("case ");
+    print(c);
+    print!(" ");
+    let _n = unsafe { stdout_write(name.as_mut_ptr(), name_len as u64) };
+    print!(" (");
+    print(prompt_len);
+    println!(" prompt tokens)");
+
+    let started = now();
+    model_reset(&m);
+    for t in 0..prompt_len {
+      forward_token(&w, &m, prompt.get(t), t, &mut logits);
+    }
+    let prefilled = now();
+    print!("  prefill ");
+    println!(prefilled - started);
+
+    // Row L-1 of the prompt picks the first greedy token, and each decode step
+    // writes the row that picks the next one (spec section 6.5).
+    let mut next = row_argmax(prompt_len - 1, &logits);
+    print!("  greedy");
+    for k in 0..NEW_TOKENS {
+      print!(" ");
+      print(next);
+      forward_token(&w, &m, next, prompt_len + k, &mut logits);
+      next = row_argmax(prompt_len + k, &logits);
+    }
+    println!("");
+    let done = now();
+    print!("  decode ");
+    println!(done - prefilled);
+    write_logits(c, &logits, prompt_len + NEW_TOKENS);
+    print!("  total ");
+    println!(done - started);
+  }
+  return 0;
+}

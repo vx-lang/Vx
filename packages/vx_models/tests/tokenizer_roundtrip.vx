@@ -1,0 +1,193 @@
+//===- tokenizer_roundtrip.vx - the tokenizer against the oracle's prompts --*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// Spec section 7's evidence: for every prompt the oracle ran, decode its saved
+// ids to text, compare that text with the text the oracle saved, encode that
+// text again, and compare the ids with the oracle's.
+//
+// The fixture is `/tmp/rwkv_run/cases.bin`, written by the comparison script
+// from `oracle_xpu_fp32.json`:
+//
+//   i32 count
+//   per case: i32 name length, name bytes,
+//             i32 prompt length, prompt ids,
+//             i32 greedy length, greedy ids,
+//             i32 text length, text bytes,
+//             i32 reference-encode length, that many ids
+//
+// The last field is the reference tokenizer's own `encode` of the case's text,
+// run at fixture-build time. For the nine text cases it equals the prompt ids;
+// the four bracket cases carry their prompt as reserved ids (`(₃₆` is id 36,
+// not its three byte-level pieces), so there the prompt ids and the encoding of
+// the prompt's text are different things and only the reference's own answer
+// can say what the second should be.
+//
+// Run from the repository root:
+//
+//   vxc packages/vx_models/tests/tokenizer_roundtrip.vx \
+//       --package vx_models=packages/vx_models --run
+import vx_models::rwkv_hils3::tokenizer;
+import std::fs;
+import std::io;
+import std::vec;
+import core::num;
+
+fn print_bytes(buf : &Vec<u8>, at : i32, len : i32) -> void {
+  let mut copy = Vec<u8>::with_capacity(len);
+  for i in 0..len {
+    copy.push(buf.get(at + i));
+  }
+  let _n = unsafe { stdout_write(copy.as_mut_ptr(), len as u64) };
+}
+
+/// The whole fixture, read into one buffer.
+fn read_all(path : *const i8) -> Vec<u8> {
+  let mut f = unsafe { File::open(path, OpenMode::Read()) };
+  let size = 4194304;
+  let mut raw = Vec<u8>::with_capacity(size);
+  for i in 0..size {
+    raw.push(0);
+  }
+  let got = unsafe { f.read(raw.as_mut_ptr(), size as u64) };
+  if got == 0 {
+    panic("the case fixture is empty");
+  }
+  let mut out = Vec<u8>::with_capacity(got as i32);
+  for i in 0..(got as i32) {
+    out.push(raw.get(i));
+  }
+  return out;
+}
+
+/// A little-endian i32 at `at`.
+fn i32_at(buf : &Vec<u8>, at : i32) -> i32 {
+  let b0 = buf.get(at) as i32;
+  let b1 = buf.get(at + 1) as i32;
+  let b2 = buf.get(at + 2) as i32;
+  let b3 = buf.get(at + 3) as i32;
+  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+/// Read `n` ids starting at `at` into a Vec.
+fn ids_at(buf : &Vec<u8>, at : i32, n : i32) -> Vec<i32> {
+  let mut out = Vec<i32>::new();
+  for i in 0..n {
+    out.push(i32_at(buf, at + i * 4));
+  }
+  return out;
+}
+
+fn main() -> i32 {
+  let tk = tokenizer_load("/home/violetw/projects/nonsequitor/hils/rwkv-hils-3/release/rwkv-hils-3-m10/tokenizer.json");
+  let buf = read_all("/tmp/rwkv_run/cases.bin");
+  let count = i32_at(&buf, 0);
+  let mut at = 4;
+  let mut text_matches = 0;
+  let mut id_matches = 0;
+  for c in 0..count {
+    let name_len = i32_at(&buf, at);
+    at = at + 4;
+    let name_at = at;
+    at = at + name_len;
+    let prompt_len = i32_at(&buf, at);
+    at = at + 4;
+    let prompt = ids_at(&buf, at, prompt_len);
+    at = at + prompt_len * 4;
+    let greedy_len = i32_at(&buf, at);
+    at = at + 4;
+    let greedy = ids_at(&buf, at, greedy_len);
+    at = at + greedy_len * 4;
+    let text_len = i32_at(&buf, at);
+    at = at + 4;
+    let text_at = at;
+    at = at + text_len;
+    let ref_len = i32_at(&buf, at);
+    at = at + 4;
+    let reference = ids_at(&buf, at, ref_len);
+    at = at + ref_len * 4;
+
+    // 1. decode(ids) == the text the oracle saved
+    let decoded = tokenizer_decode(&tk, &prompt, prompt_len);
+    let mut same = decoded.len() == text_len;
+    if same {
+      for i in 0..text_len {
+        if decoded.get(i) != buf.get(text_at + i) {
+          same = false;
+        }
+      }
+    }
+    if same {
+      text_matches = text_matches + 1;
+    } else {
+      print_bytes(&buf, name_at, name_len);
+      print!(": decoding the prompt ids gives ");
+      print(decoded.len());
+      print!(" bytes, the oracle's text has ");
+      println!(text_len);
+    }
+
+    // 2. encode(text) == the reference tokenizer's own encoding of it
+    let mut text = Vec<u8>::new();
+    for i in 0..text_len {
+      text.push(buf.get(text_at + i));
+    }
+    let encoded = tokenizer_encode(&tk, &text);
+    let mut ids_same = encoded.len() == ref_len;
+    let mut first_diff = -1;
+    if ids_same {
+      for i in 0..ref_len {
+        if encoded.get(i) != reference.get(i) {
+          ids_same = false;
+          if first_diff < 0 {
+            first_diff = i;
+          }
+        }
+      }
+    } else {
+      ids_same = false;
+    }
+    if ids_same {
+      id_matches = id_matches + 1;
+    } else {
+      print_bytes(&buf, name_at, name_len);
+      print!(": the text encodes to ");
+      print(encoded.len());
+      print!(" ids, the oracle's prompt has ");
+      print(prompt_len);
+      if first_diff >= 0 {
+        print!(", first difference at ");
+        print(first_diff);
+        print(" (");
+        print(encoded.get(first_diff));
+        print(" vs ");
+        print(reference.get(first_diff));
+        print(")");
+      }
+      println!("");
+    }
+
+    // 3. the generated ids decode to text without stopping
+    let generated = tokenizer_decode(&tk, &greedy, greedy_len);
+    if generated.len() == 0 {
+      print_bytes(&buf, name_at, name_len);
+      println!(": the greedy ids decode to nothing");
+    }
+  }
+  print!("decode round-trips: ");
+  print(text_matches);
+  print!(" of ");
+  println!(count);
+  print!("encode round-trips: ");
+  print(id_matches);
+  print!(" of ");
+  println!(count);
+  if text_matches != count || id_matches != count {
+    panic("the tokenizer does not round-trip the oracle's prompts");
+  }
+  return 0;
+}

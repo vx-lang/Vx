@@ -45,13 +45,9 @@
 // are looked up as views per use, and the buffers are the caller's tensors.
 import vx_models::rwkv_hils3::kernels;
 import vx_models::rwkv_hils3::loader;
+import vx_models::rwkv_hils3::shapes;
 import std::io;
 import core::num;
-
-/// The model's widths, from spec sections 1 and 2.
-const D : i32 = 512;
-const HEADS : i32 = 8;
-const HEAD_WIDTH : i32 = 64;
 
 /// The four LoRA ranks, from spec section 2.1.
 const W_RANK : i32 = 64;
@@ -61,18 +57,6 @@ const V_RANK : i32 = 32;
 
 /// `e^-0.5`, the scale spec section 3 step 3 puts on the decay's sigmoid.
 const DECAY_SCALE : f32 = 0.6065306597126334;
-
-/// A `[rows, cols]` view of one of layer `layer`'s weights.
-///
-/// The token-shift coefficients are stored as `[1, 1, 512]` and a `[512]` bias
-/// as `[512]`; both are read here as `[D, 1]`, which is the same run of
-/// elements. The lookup walks the file's name table, which is noise next to a
-/// 512-wide matvec, and it is what lets the caller keep only pointers for the
-/// weights.
-fn wview(w : &Weights, layer : i32, suffix : *const i8, rows : i32,
-cols : i32) -> Tensor<f32, [?, ?], Memory::GPU_HBM> {
-  return unsafe { tensor_view_2d(weights_ptr(w, layer, suffix), rows, cols) };
-}
 
 /// A zero state, for the first token of a sequence (spec section 3.1).
 ///
@@ -106,12 +90,24 @@ h_k : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
 h_v : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
 h_a : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
 h_g : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
-  token_shift(h_r, h, h_prev, &wview(w, layer, "attn.x_r", D, 1), D);
-  token_shift(h_w, h, h_prev, &wview(w, layer, "attn.x_w", D, 1), D);
-  token_shift(h_k, h, h_prev, &wview(w, layer, "attn.x_k", D, 1), D);
-  token_shift(h_v, h, h_prev, &wview(w, layer, "attn.x_v", D, 1), D);
-  token_shift(h_a, h, h_prev, &wview(w, layer, "attn.x_a", D, 1), D);
-  token_shift(h_g, h, h_prev, &wview(w, layer, "attn.x_g", D, 1), D);
+  token_shift(h_r, h, h_prev, &unsafe {
+    tensor_view_2d(weights_ptr(w, layer, "attn.x_r"), D, 1)
+  }, D);
+  token_shift(h_w, h, h_prev, &unsafe {
+    tensor_view_2d(weights_ptr(w, layer, "attn.x_w"), D, 1)
+  }, D);
+  token_shift(h_k, h, h_prev, &unsafe {
+    tensor_view_2d(weights_ptr(w, layer, "attn.x_k"), D, 1)
+  }, D);
+  token_shift(h_v, h, h_prev, &unsafe {
+    tensor_view_2d(weights_ptr(w, layer, "attn.x_v"), D, 1)
+  }, D);
+  token_shift(h_a, h, h_prev, &unsafe {
+    tensor_view_2d(weights_ptr(w, layer, "attn.x_a"), D, 1)
+  }, D);
+  token_shift(h_g, h, h_prev, &unsafe {
+    tensor_view_2d(weights_ptr(w, layer, "attn.x_g"), D, 1)
+  }, D);
 }
 
 /// Step 2: the projections, and the four LoRA paths.
@@ -139,33 +135,61 @@ g_pre : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
 g : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
 v_inner : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
 v_gate : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
-  matvec(r, &wview(w, layer, "attn.r_proj.weight", D, D), h_r, D, D);
-  matvec(k_pre, &wview(w, layer, "attn.k_proj.weight", D, D), h_k, D, D);
-  matvec(value_pre, &wview(w, layer, "attn.v_proj.weight", D, D), h_v, D, D);
+  matvec_512_512(r, &unsafe {
+    tensor_view_2d(weights_ptr(w, layer, "attn.r_proj.weight"), D, D)
+  }, h_r);
+  matvec_512_512(k_pre, &unsafe {
+    tensor_view_2d(weights_ptr(w, layer, "attn.k_proj.weight"), D, D)
+  }, h_k);
+  matvec_512_512(value_pre, &unsafe {
+    tensor_view_2d(weights_ptr(w, layer, "attn.v_proj.weight"), D, D)
+  }, h_v);
 
-  matvec(w_inner, &wview(w, layer, "attn.w_lora.lora.0.weight", W_RANK, D),
-  h_w, W_RANK, D);
+  matvec_64_512(w_inner, &unsafe {
+    tensor_view_2d(weights_ptr(w, layer, "attn.w_lora.lora.0.weight"), W_RANK, D)
+  },
+  h_w);
   tanh_inplace(w_inner, W_RANK);
-  matvec_bias(w_pre, &wview(w, layer, "attn.w_lora.lora.2.weight", D, W_RANK),
-  w_inner, &wview(w, layer, "attn.w_lora.lora.2.bias", D, 1), D, W_RANK);
+  matvec_bias_512_64(w_pre, &unsafe {
+    tensor_view_2d(weights_ptr(w, layer, "attn.w_lora.lora.2.weight"), D, W_RANK)
+  },
+  w_inner, &unsafe {
+    tensor_view_2d(weights_ptr(w, layer, "attn.w_lora.lora.2.bias"), D, 1)
+  });
 
-  matvec(a_inner, &wview(w, layer, "attn.a_lora.lora.0.weight", A_RANK, D),
-  h_a, A_RANK, D);
-  matvec_bias(a_pre, &wview(w, layer, "attn.a_lora.lora.2.weight", D, A_RANK),
-  a_inner, &wview(w, layer, "attn.a_lora.lora.2.bias", D, 1), D, A_RANK);
+  matvec_64_512(a_inner, &unsafe {
+    tensor_view_2d(weights_ptr(w, layer, "attn.a_lora.lora.0.weight"), A_RANK, D)
+  },
+  h_a);
+  matvec_bias_512_64(a_pre, &unsafe {
+    tensor_view_2d(weights_ptr(w, layer, "attn.a_lora.lora.2.weight"), D, A_RANK)
+  },
+  a_inner, &unsafe {
+    tensor_view_2d(weights_ptr(w, layer, "attn.a_lora.lora.2.bias"), D, 1)
+  });
   scale_sigmoid(a_act, a_pre, D, 1.0);
 
-  matvec(g_inner, &wview(w, layer, "attn.g_lora.lora.0.weight", G_RANK, D),
-  h_g, G_RANK, D);
+  matvec_128_512(g_inner, &unsafe {
+    tensor_view_2d(weights_ptr(w, layer, "attn.g_lora.lora.0.weight"), G_RANK, D)
+  },
+  h_g);
   scale_sigmoid(g_pre, g_inner, G_RANK, 1.0);
-  matvec(g, &wview(w, layer, "attn.g_lora.lora.2.weight", D, G_RANK),
-  g_pre, D, G_RANK);
+  matvec_512_128(g, &unsafe {
+    tensor_view_2d(weights_ptr(w, layer, "attn.g_lora.lora.2.weight"), D, G_RANK)
+  },
+  g_pre);
 
   if layer != 0 {
-    matvec(v_inner, &wview(w, layer, "attn.v_lora.lora.0.weight", V_RANK, D),
-    h_v, V_RANK, D);
-    matvec_bias(v_gate, &wview(w, layer, "attn.v_lora.lora.2.weight", D, V_RANK),
-    v_inner, &wview(w, layer, "attn.v_lora.lora.2.bias", D, 1), D, V_RANK);
+    matvec_32_512(v_inner, &unsafe {
+      tensor_view_2d(weights_ptr(w, layer, "attn.v_lora.lora.0.weight"), V_RANK, D)
+    },
+    h_v);
+    matvec_bias_512_32(v_gate, &unsafe {
+      tensor_view_2d(weights_ptr(w, layer, "attn.v_lora.lora.2.weight"), D, V_RANK)
+    },
+    v_inner, &unsafe {
+      tensor_view_2d(weights_ptr(w, layer, "attn.v_lora.lora.2.bias"), D, 1)
+    });
   }
 }
 
@@ -194,8 +218,12 @@ k : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
   }
 
   // Step 5: `kk` from the *pre*-update key, then the key update itself.
-  l2_normalise_scaled(kk, k_pre, &wview(w, layer, "attn.k_k", D, 1), HEADS, HEAD_WIDTH);
-  key_update(k, k_pre, &wview(w, layer, "attn.k_a", D, 1), a_act, D);
+  l2_normalise_scaled(kk, k_pre, &unsafe {
+    tensor_view_2d(weights_ptr(w, layer, "attn.k_k"), D, 1)
+  }, HEADS, HEAD_WIDTH);
+  key_update(k, k_pre, &unsafe {
+    tensor_view_2d(weights_ptr(w, layer, "attn.k_a"), D, 1)
+  }, a_act, D);
 }
 
 /// Step 6: one token of the recurrence, which writes the new state as it goes.
@@ -220,9 +248,13 @@ value : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
 g : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
 y : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
 out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
-  group_norm(gn, o, &wview(w, layer, "attn.g_norm.weight", D, 1),
-  &wview(w, layer, "attn.g_norm.bias", D, 1), HEADS, HEAD_WIDTH);
+  group_norm(gn, o, &unsafe {
+    tensor_view_2d(weights_ptr(w, layer, "attn.g_norm.weight"), D, 1)
+  },
+  &unsafe { tensor_view_2d(weights_ptr(w, layer, "attn.g_norm.bias"), D, 1) }, HEADS, HEAD_WIDTH);
   output_correction_gate(y, gn, r, k,
-  &wview(w, layer, "attn.r_k", D, 1), value, g, HEADS, HEAD_WIDTH);
-  matvec(out, &wview(w, layer, "attn.o_proj.weight", D, D), y, D, D);
+  &unsafe { tensor_view_2d(weights_ptr(w, layer, "attn.r_k"), D, 1) }, value, g, HEADS, HEAD_WIDTH);
+  matvec_512_512(out, &unsafe {
+    tensor_view_2d(weights_ptr(w, layer, "attn.o_proj.weight"), D, D)
+  }, y);
 }

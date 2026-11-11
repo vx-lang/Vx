@@ -1,0 +1,158 @@
+//===- rwkv_graph_check.vx - the whole model against a reference forward --*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// Runs the shortest oracle prompt ("The sea was", three positions) through the
+// graph one token at a time and writes every stage of every layer to disk:
+// `norm1`'s output, the attention output, the residual after the layer, and
+// that position's logits. `rwkv_hils3/graph_oracle.py` writes the same values
+// from the reference's own modules, and `rwkv_hils3/graph_compare.py` reports
+// the first stage that differs.
+//
+// Generate the reference first, with a Python that has torch and safetensors:
+//
+//   python3 packages/vx_models/rwkv_hils3/graph_oracle.py /tmp/rwkv_graph_oracle
+//
+// then run this program from the repository root:
+//
+//   vxc packages/vx_models/tests/rwkv_graph_check.vx \
+//       --package vx_models=packages/vx_models \
+//       --machine fleet/arc-a770.vx --host default --run
+//
+// and compare:
+//
+//   python3 packages/vx_models/rwkv_hils3/graph_compare.py /tmp/rwkv_graph_oracle /tmp/rwkv_graph_check
+import vx_models::rwkv_hils3::graph;
+import vx_models::rwkv_hils3::kernels;
+import vx_models::rwkv_hils3::loader;
+import std::fs;
+import std::io;
+import std::string;
+import std::vec;
+import core::num;
+
+Memory GPU_HBM {
+  within: Memory::CPU_DRAM, capacity: 12 GiB, bandwidth: 560 GB/s, managed: cached
+}
+Topology Arc {
+  arch: spirv64,
+  memory: Memory::GPU_HBM,
+  visible: [Memory::GPU_HBM],
+  transfer Memory::CPU_DRAM -> Memory::GPU_HBM : 31.5 GB/s,
+  transfer Memory::GPU_HBM -> Memory::CPU_DRAM : 31.5 GB/s
+}
+
+/// The three tokens of "The sea was", the shortest of the oracle's prompts.
+const T : i32 = 3;
+
+fn checkpoint() -> *const i8 {
+  return "/home/violetw/projects/nonsequitor/hils/rwkv-hils-3/release/rwkv-hils-3-m10/model.safetensors";
+}
+
+fn out_dir() -> *const i8 {
+  return "/tmp/rwkv_graph_check";
+}
+
+/// `dst[i][0] = src[row * n + i]`: one logits row out of the flat buffer.
+fn read_row(dst : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+src : &Tensor<f32, [?, ?], Memory::GPU_HBM>, row : i32, n : i32) -> void {
+  spawn on(Topology::Arc) {
+    for i in 0..n {
+      dst[i][0] = src[row * n + i][0];
+    }
+  }
+}
+
+/// Write `n` floats of a host tensor as raw little-endian fp32.
+fn write_f32(name : *const i8, host : &Tensor<f32, [?, ?]>, n : i32) -> void {
+  let mut path = String::new();
+  unsafe {
+    path.push_c_str(out_dir());
+    path.push_c_str("/");
+    path.push_c_str(name);
+    path.push_c_str(".f32");
+  }
+  let mut bytes = Vec<u8>::with_capacity(n * 4);
+  for i in 0..(n * 4) {
+    bytes.push(0);
+  }
+  let mut at = 0;
+  for i in 0..n {
+    let bits = host[i][0].to_bits();
+    bytes.set(at, (bits & 255) as u8);
+    bytes.set(at + 1, ((bits >> 8) & 255) as u8);
+    bytes.set(at + 2, ((bits >> 16) & 255) as u8);
+    bytes.set(at + 3, ((bits >> 24) & 255) as u8);
+    at = at + 4;
+  }
+  let mut f = unsafe { File::open(path.as_c_str(), OpenMode::Write()) };
+  let wrote = unsafe { f.write(bytes.as_mut_ptr(), (n * 4) as u64) };
+  if (wrote as i32) != n * 4 {
+    panic("a fixture file was not written whole");
+  }
+}
+
+/// A copy of `n` values of a device buffer, on the host.
+///
+/// The copy is made on the card first, because a transfer gives its source up
+/// and the buffer is the model's.
+fn read_out(src : *mut f32 in Memory::GPU_HBM, n : i32) -> Tensor<f32, [?, ?]> {
+  let mut host = unsafe { Tensor<f32, [?, ?]>::uninit([n, 1]) };
+  for i in 0..n {
+    host[i][0] = 0.0;
+  }
+  let mut copy = transfer(host, Memory::GPU_HBM);
+  let flat = unsafe { tensor_view_2d(src, n, 1) };
+  copy_inplace(&mut copy, &flat, n);
+  return transfer(copy, Memory::CPU_DRAM);
+}
+
+fn main() -> i32 {
+  let w = load_weights(checkpoint());
+  let m = model_new();
+  model_hope_table(&w, &m);
+  model_reset(&m);
+  let mut logits = unsafe {
+    tensor_view_2d(m.logits, graph_logit_rows() * VOCAB, 1)
+  };
+  let ids : Tensor<i32, [T]> = [697, 2351, 557];
+  for t in 0..T {
+    forward_token(&w, &m, ids[t], t, &mut logits);
+    if t == 0 {
+      let h = read_out(m.trace_h, LAYERS * D);
+      write_f32("t0_h", &h, LAYERS * D);
+      let a = read_out(m.trace_a, LAYERS * D);
+      write_f32("t0_a", &a, LAYERS * D);
+      let x = read_out(m.trace_x, LAYERS * D);
+      write_f32("t0_x", &x, LAYERS * D);
+    }
+    if t == 1 {
+      let h = read_out(m.trace_h, LAYERS * D);
+      write_f32("t1_h", &h, LAYERS * D);
+      let a = read_out(m.trace_a, LAYERS * D);
+      write_f32("t1_a", &a, LAYERS * D);
+      let x = read_out(m.trace_x, LAYERS * D);
+      write_f32("t1_x", &x, LAYERS * D);
+    }
+    if t == 2 {
+      let h = read_out(m.trace_h, LAYERS * D);
+      write_f32("t2_h", &h, LAYERS * D);
+      let a = read_out(m.trace_a, LAYERS * D);
+      write_f32("t2_a", &a, LAYERS * D);
+      let x = read_out(m.trace_x, LAYERS * D);
+      write_f32("t2_x", &x, LAYERS * D);
+      let mut row_dev = transfer(unsafe {
+        Tensor<f32, [?, ?]>::uninit([VOCAB, 1])
+      }, Memory::GPU_HBM);
+      read_row(&mut row_dev, &logits, t, VOCAB);
+      let row = transfer(row_dev, Memory::CPU_DRAM);
+      write_f32("t2_logits", &row, VOCAB);
+    }
+    println!("token {} written", t);
+  }
+  return 0;
+}

@@ -509,3 +509,186 @@ candidates : i32) -> void {
     }
   }
 }
+
+//===----------------------------------------------------------------------===//
+// `matvec` with the shape written in.
+//
+// `matvec` above takes its row and column counts as parameters, and in this
+// compiler a loop bound that is a runtime value costs about ten times what a
+// constant does: the same 512-by-512 product takes 26.8 ms with `rows`/`cols`
+// and 2.9 ms with 512 written in, measured on the Arc. A model runs dozens of
+// these per token, so the port calls the variant for its shape below.
+//
+// Each one is `out[i][0] = sum_j w[i][j] * x[j][0]`, the same arithmetic and
+// the same order as `matvec`, so the two agree bit for bit; only the bounds
+// differ.
+//===----------------------------------------------------------------------===//
+
+fn matvec_512_512(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+w : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+x : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
+  spawn on(Topology::Arc) {
+    for i in 0..512 {
+      let mut acc = 0.0;
+      for j in 0..512 {
+        acc += w[i][j] * x[j][0];
+      }
+      out[i][0] = acc;
+    }
+  }
+}
+
+fn matvec_2048_512(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+w : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+x : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
+  spawn on(Topology::Arc) {
+    for i in 0..2048 {
+      let mut acc = 0.0;
+      for j in 0..512 {
+        acc += w[i][j] * x[j][0];
+      }
+      out[i][0] = acc;
+    }
+  }
+}
+
+fn matvec_512_2048(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+w : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+x : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
+  spawn on(Topology::Arc) {
+    for i in 0..512 {
+      let mut acc = 0.0;
+      for j in 0..2048 {
+        acc += w[i][j] * x[j][0];
+      }
+      out[i][0] = acc;
+    }
+  }
+}
+
+fn matvec_4096_512(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+w : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+x : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
+  spawn on(Topology::Arc) {
+    for i in 0..4096 {
+      let mut acc = 0.0;
+      for j in 0..512 {
+        acc += w[i][j] * x[j][0];
+      }
+      out[i][0] = acc;
+    }
+  }
+}
+
+fn matvec_64_512(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+w : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+x : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
+  spawn on(Topology::Arc) {
+    for i in 0..64 {
+      let mut acc = 0.0;
+      for j in 0..512 {
+        acc += w[i][j] * x[j][0];
+      }
+      out[i][0] = acc;
+    }
+  }
+}
+
+fn matvec_128_512(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+w : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+x : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
+  spawn on(Topology::Arc) {
+    for i in 0..128 {
+      let mut acc = 0.0;
+      for j in 0..512 {
+        acc += w[i][j] * x[j][0];
+      }
+      out[i][0] = acc;
+    }
+  }
+}
+
+fn matvec_32_512(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+w : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+x : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
+  spawn on(Topology::Arc) {
+    for i in 0..32 {
+      let mut acc = 0.0;
+      for j in 0..512 {
+        acc += w[i][j] * x[j][0];
+      }
+      out[i][0] = acc;
+    }
+  }
+}
+
+fn matvec_512_64(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+w : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+x : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
+  spawn on(Topology::Arc) {
+    for i in 0..512 {
+      let mut acc = 0.0;
+      for j in 0..64 {
+        acc += w[i][j] * x[j][0];
+      }
+      out[i][0] = acc;
+    }
+  }
+}
+
+fn matvec_512_128(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+w : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+x : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
+  spawn on(Topology::Arc) {
+    for i in 0..512 {
+      let mut acc = 0.0;
+      for j in 0..128 {
+        acc += w[i][j] * x[j][0];
+      }
+      out[i][0] = acc;
+    }
+  }
+}
+
+fn matvec_bias_512_64(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+w : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+x : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+bias : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
+  spawn on(Topology::Arc) {
+    for i in 0..512 {
+      let mut acc = 0.0;
+      for j in 0..64 {
+        acc += w[i][j] * x[j][0];
+      }
+      out[i][0] = acc + bias[i][0];
+    }
+  }
+}
+
+fn matvec_bias_512_32(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+w : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+x : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+bias : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
+  spawn on(Topology::Arc) {
+    for i in 0..512 {
+      let mut acc = 0.0;
+      for j in 0..32 {
+        acc += w[i][j] * x[j][0];
+      }
+      out[i][0] = acc + bias[i][0];
+    }
+  }
+}
+
+/// `dst[i][0] = dst[i][0] + src[i][0]`, over 512 elements.
+///
+/// Spec section 4.3's calibration is `q_cal = q + up(down(h))`: the product is
+/// taken into a buffer of its own and the rotated query is added to it here.
+fn add_512(dst : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+src : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
+  spawn on(Topology::Arc) {
+    for i in 0..512 {
+      dst[i][0] = dst[i][0] + src[i][0];
+    }
+  }
+}

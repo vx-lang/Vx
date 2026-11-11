@@ -1,0 +1,192 @@
+//===- graph_kernels.vx - HiLS attention with fixed bounds --------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// The four HiLS steps of spec section 4.6 as the graph runs them, with the
+// column count a compile-time constant.
+//
+// `hils.vx` writes the same arithmetic for its own test, where the counts are
+// parameters. The difference that matters here is speed: a loop bound that is a
+// runtime value costs about ten times what a constant does in this compiler
+// (measured: 1599 gathered columns take 151 ms with the bound as a parameter
+// and 16 ms with it written in), and these four steps run once per HiLS layer
+// per token.
+//
+// Two steps are fused away rather than rewritten. The reference gathers the
+// selected chunks' keys and values into one run of columns and then dots them;
+// this file reads the cache at the gathered positions directly, so there is no
+// gather and no `kg`/`vg` buffer. A slot with no position behind it -- an empty
+// selection slot, or a window slot past the left edge -- gets no `exp` at all:
+// its logit is `-inf`, which is what `hils_step_mask` wrote after the fact.
+//
+// The layouts are `hils.vx`'s: `k_slab`/`v_slab` are `[HEADS, positions*width]`
+// at absolute positions, `places` is `[HEADS, columns]` with `-1` for a slot
+// that is not there, `chunk_w` holds the sixteen selected chunks' tokens and
+// `window_w` the window's.
+import vx_models::rwkv_hils3::hils;
+import vx_models::rwkv_hils3::kernels;
+import vx_models::rwkv_hils3::shapes;
+import std::io;
+import core::num;
+
+/// The gathered columns: sixteen selected chunks and the longest window
+/// (spec sections 4.4 to 4.6). Same value as `hils.vx`'s `COLUMNS`.
+const GK_COLUMNS : i32 = 16 * CHUNK + MAX_LOCAL;
+
+/// The gathered positions, as `hils_step_positions` writes them but with both
+/// counts written in.
+fn gk_positions(places : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+sel_index : &Tensor<f32, [?, ?], Memory::GPU_HBM>, t : i32) -> void {
+  let window_len = hils_window_length(t);
+  spawn on(Topology::Arc) {
+    for head in 0..HEADS {
+      for s in 0..16 {
+        let id = sel_index[head][s];
+        if id < 0.0 {
+          for i in 0..CHUNK {
+            places[head][s * CHUNK + i] = -1.0;
+          }
+        } else {
+          let base = (id as i32) * CHUNK;
+          for i in 0..CHUNK {
+            places[head][s * CHUNK + i] = (base + i) as f32;
+          }
+        }
+      }
+      for o in 0..MAX_LOCAL {
+        if o < window_len {
+          places[head][16 * CHUNK + o] = (t - o) as f32;
+        } else {
+          places[head][16 * CHUNK + o] = -1.0;
+        }
+      }
+    }
+  }
+}
+
+/// `logits[h][j] = 0.125 * q[h] . k_slab[h][places[h][j]]`, read straight out
+/// of the cache; `-inf` where the slot holds no position.
+fn gk_logits(logits : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+q : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+k_slab : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+places : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
+  spawn on(Topology::Arc) {
+    for head in 0..HEADS {
+      for j in 0..GK_COLUMNS {
+        let p = places[head][j];
+        if p < 0.0 {
+          logits[head][j] = 0.0 - f32::infinity();
+        } else {
+          let base = (p as i32) * HEAD_WIDTH;
+          let mut acc = 0.0;
+          for d in 0..HEAD_WIDTH {
+            acc += q[head][d] * k_slab[head][base + d];
+          }
+          logits[head][j] = acc * 0.125;
+        }
+      }
+    }
+  }
+}
+
+/// The two branches' weights, spec section 4.6, with the chunk count written
+/// in. `window_len` stays a parameter because it is a function of the position.
+fn gk_weights(chunk_w : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+window_w : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+shift_out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+logits : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+chunk_score : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+window_len : i32) -> void {
+  spawn on(Topology::Arc) {
+    for h in 0..HEADS {
+      let mut shift = 0.0 - f32::infinity();
+      for j in 0..GK_COLUMNS {
+        if logits[h][j] > shift {
+          shift = logits[h][j];
+        }
+      }
+      for c in 0..16 {
+        if chunk_score[h][c] > shift {
+          shift = chunk_score[h][c];
+        }
+      }
+      shift_out[h][0] = shift;
+
+      let mut total = 0.0;
+      for c in 0..16 {
+        total += device_exp(chunk_score[h][c] - shift);
+      }
+      for j in 0..MAX_LOCAL {
+        if j < window_len {
+          total += device_exp(logits[h][16 * CHUNK + j] - shift);
+        }
+      }
+      let whole = if total < 0.000000000001 {
+        0.000000000001
+      } else {
+        total
+      };
+
+      for c in 0..16 {
+        let z = device_exp(chunk_score[h][c] - shift);
+        let mut chunk_mass = 0.0;
+        for t in 0..CHUNK {
+          chunk_mass += device_exp(logits[h][c * CHUNK + t] - shift);
+        }
+        let denom = if chunk_mass < 0.000000000001 {
+          0.000000000001
+        } else {
+          chunk_mass
+        };
+        for t in 0..CHUNK {
+          let e = device_exp(logits[h][c * CHUNK + t] - shift);
+          chunk_w[h][c * CHUNK + t] = e / denom * (z / whole);
+        }
+      }
+
+      for j in 0..MAX_LOCAL {
+        if j < window_len {
+          window_w[h][j] =
+          device_exp(logits[h][16 * CHUNK + j] - shift) / whole;
+        } else {
+          window_w[h][j] = 0.0;
+        }
+      }
+    }
+  }
+}
+
+/// The mix before `o_proj`, reading each value out of the cache at its gathered
+/// position, chunk tokens first and then the window (spec section 4.6).
+fn gk_attend(attended : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+chunk_w : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+window_w : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+v_slab : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+places : &Tensor<f32, [?, ?], Memory::GPU_HBM>, window_len : i32) -> void {
+  spawn on(Topology::Arc) {
+    for h in 0..HEADS {
+      for d in 0..HEAD_WIDTH {
+        let mut acc = 0.0;
+        for j in 0..16 * CHUNK {
+          let p = places[h][j];
+          if p >= 0.0 {
+            acc += chunk_w[h][j] * v_slab[h][(p as i32) * HEAD_WIDTH + d];
+          }
+        }
+        for j in 0..MAX_LOCAL {
+          if j < window_len {
+            let p = places[h][16 * CHUNK + j];
+            if p >= 0.0 {
+              acc += window_w[h][j] * v_slab[h][(p as i32) * HEAD_WIDTH + d];
+            }
+          }
+        }
+        attended[h][d] = acc;
+      }
+    }
+  }
+}
