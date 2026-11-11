@@ -37,6 +37,7 @@ import core::num;
 /// (spec sections 4.4 to 4.6). Same value as `hils.vx`'s `COLUMNS`.
 const GK_COLUMNS : i32 = 16 * CHUNK + MAX_LOCAL;
 
+
 /// The gathered positions, as `hils_step_positions` writes them but with both
 /// counts written in.
 fn gk_positions(places : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
@@ -187,6 +188,47 @@ places : &Tensor<f32, [?, ?], Memory::GPU_HBM>, window_len : i32) -> void {
         }
         attended[h][d] = acc;
       }
+    }
+  }
+}
+
+/// `gk_attend` with one thread per (head, channel) pair.
+///
+/// `attended` is a `[D, 1]` view, so element `hd` is `attended[hd][0]`; `hd` is
+/// `h * HEAD_WIDTH + d`, the same element the 2-D form writes. One loop rather
+/// than two is what lets the compiler split it: the region's own loop is the
+/// one it strides, and a wrapped pair of loops is not.
+///
+/// The sum's order is the 2-D form's -- the chunk tokens then the window, each
+/// in index order -- so the two agree bit for bit. What changes is how many
+/// threads read the cache at once: the eight of the 2-D form wait on one
+/// scattered read each, while the sixty-four threads of a head read the same
+/// cache line together.
+fn gk_attend_512(attended : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+chunk_w : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+window_w : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+v_slab : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+places : &Tensor<f32, [?, ?], Memory::GPU_HBM>, window_len : i32) -> void {
+  spawn on(Topology::Arc) {
+    for hd in 0..D {
+      let h = hd / HEAD_WIDTH;
+      let d = hd % HEAD_WIDTH;
+      let mut acc = 0.0;
+      for j in 0..16 * CHUNK {
+        let p = places[h][j];
+        if p >= 0.0 {
+          acc += chunk_w[h][j] * v_slab[h][(p as i32) * HEAD_WIDTH + d];
+        }
+      }
+      for j in 0..MAX_LOCAL {
+        if j < window_len {
+          let p = places[h][16 * CHUNK + j];
+          if p >= 0.0 {
+            acc += window_w[h][j] * v_slab[h][(p as i32) * HEAD_WIDTH + d];
+          }
+        }
+      }
+      attended[hd][0] = acc;
     }
   }
 }

@@ -23,6 +23,7 @@
 // extension instructions instead, so they are the ones used below.
 import std::io;
 import core::num;
+import vx_models::rwkv_hils3::shapes;
 
 /// `e^x` on the card. See the note at the top of this file for why this is not
 /// `f32::exp`.
@@ -692,3 +693,224 @@ src : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
     }
   }
 }
+
+//===----------------------------------------------------------------------===//
+// The shapes the graph runs every token, written in.
+//
+// Same reason as the `matvec_*` family above: a loop bound that is a runtime
+// value stops the compiler from splitting the loop across threads (it cannot
+// prove each pass writes only its own elements), so the region gets a
+// one-thread launch and the card runs the whole loop serially. With the bound
+// written in the loop is split. Every function below computes exactly what its
+// generic namesake above computes, in the same order, so the two agree bit for
+// bit.
+//===----------------------------------------------------------------------===//
+
+/// `dst[i][0] = e^src[i][0]` over `D`.
+///
+/// Spec section 3 step 6 needs `exp(w[d])` once per key channel. The scan
+/// itself cannot call `device_exp` and still be split across threads, so the
+/// exponentials are taken here and the scan reads them.
+fn exp_into_512(dst : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+src : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
+  spawn on(Topology::Arc) {
+    for i in 0..D {
+      dst[i][0] = device_exp(src[i][0]);
+    }
+  }
+}
+
+/// `dplr_scan` with `HEADS` heads of `HEAD_WIDTH` squared, and the decay taken
+/// in advance.
+///
+/// One thread per value column: `heads` blocks of `width` threads. The thread a
+/// pass runs on decides which column it owns, never the order of the sums, so
+/// this agrees with `dplr_scan` bit for bit.
+fn dplr_scan_512(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+state : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+r : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+k : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+value : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+kk : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+a_act : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+decay : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
+  spawn on(Topology::Arc) {
+    for h in 0..HEADS {
+      for m in 0..HEAD_WIDTH {
+        let mut inner = 0.0;
+        for d in 0..HEAD_WIDTH {
+          inner -= kk[h * HEAD_WIDTH + d][0] * state[h][d * HEAD_WIDTH + m];
+        }
+        for d in 0..HEAD_WIDTH {
+          let b = kk[h * HEAD_WIDTH + d][0] * a_act[h * HEAD_WIDTH + d][0];
+          let kv = k[h * HEAD_WIDTH + d][0] * value[h * HEAD_WIDTH + m][0]
+          + b * inner;
+          let s = state[h][d * HEAD_WIDTH + m];
+          state[h][d * HEAD_WIDTH + m] = decay[h * HEAD_WIDTH + d][0] * s + kv;
+        }
+        let mut acc = 0.0;
+        for d in 0..HEAD_WIDTH {
+          acc += r[h * HEAD_WIDTH + d][0] * state[h][d * HEAD_WIDTH + m];
+        }
+        out[h * HEAD_WIDTH + m][0] = acc;
+      }
+    }
+  }
+}
+
+/// The token shift over `D`: spec section 3 step 1, `h + (h_prev - h) * gate`.
+fn token_shift_512(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+h : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+h_prev : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+gate : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
+  spawn on(Topology::Arc) {
+    for i in 0..D {
+      let now = h[i][0];
+      out[i][0] = now + (h_prev[i][0] - now) * gate[i][0];
+    }
+  }
+}
+
+/// `x[i][0] = x[i][0] + delta[i][0]` over `D`.
+fn add_inplace_512(x : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+delta : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
+  spawn on(Topology::Arc) {
+    for i in 0..D {
+      x[i][0] = x[i][0] + delta[i][0];
+    }
+  }
+}
+
+/// `dst[i][0] = src[i][0]` over `D`.
+fn copy_inplace_512(dst : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+src : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
+  spawn on(Topology::Arc) {
+    for i in 0..D {
+      dst[i][0] = src[i][0];
+    }
+  }
+}
+
+/// `out[i][0] = scale * sigmoid(src[i][0])` over `D`, and over `G_RANK`
+/// (`scale_sigmoid_128`): the two widths step 2 and step 3 use.
+fn scale_sigmoid_512(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+src : &Tensor<f32, [?, ?], Memory::GPU_HBM>, scale : f32) -> void {
+  spawn on(Topology::Arc) {
+    for i in 0..D {
+      out[i][0] = scale * device_sigmoid(src[i][0]);
+    }
+  }
+}
+
+fn scale_sigmoid_128(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+src : &Tensor<f32, [?, ?], Memory::GPU_HBM>, scale : f32) -> void {
+  spawn on(Topology::Arc) {
+    for i in 0..128 {
+      out[i][0] = scale * device_sigmoid(src[i][0]);
+    }
+  }
+}
+
+/// `value_lerp` over `D`: spec section 3 step 4.
+fn value_lerp_512(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+value : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+v_first : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+gate : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
+  spawn on(Topology::Arc) {
+    for i in 0..D {
+      let v = value[i][0];
+      let a = device_sigmoid(gate[i][0]);
+      out[i][0] = v + a * (v_first[i][0] - v);
+    }
+  }
+}
+
+/// `key_update` over `D`: spec section 3 step 5.
+fn key_update_512(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+k : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+k_a : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+a_act : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
+  spawn on(Topology::Arc) {
+    for i in 0..D {
+      out[i][0] = k[i][0] * ((1.0 - k_a[i][0]) + k_a[i][0] * a_act[i][0]);
+    }
+  }
+}
+
+/// `group_norm`, `l2_normalise_scaled` and `output_correction_gate` with
+/// `HEADS` groups of `HEAD_WIDTH`, one thread per head.
+///
+/// Each head's sums stay in one thread, so the sums are taken in the same
+/// order as the generic form's.
+fn l2_normalise_scaled_8_64(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+k : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+k_k : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
+  spawn on(Topology::Arc) {
+    for h in 0..HEADS {
+      let mut squares = 0.0;
+      for d in 0..HEAD_WIDTH {
+        let v = k[h * HEAD_WIDTH + d][0] * k_k[h * HEAD_WIDTH + d][0];
+        squares += v * v;
+      }
+      let norm = squares.sqrt();
+      let denom = if norm < 0.000000000001 {
+        0.000000000001
+      } else {
+        norm
+      };
+      for d in 0..HEAD_WIDTH {
+        out[h * HEAD_WIDTH + d][0] = (k[h * HEAD_WIDTH + d][0]
+        * k_k[h * HEAD_WIDTH + d][0]) / denom;
+      }
+    }
+  }
+}
+
+fn group_norm_8_64(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+src : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+weight : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+bias : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
+  spawn on(Topology::Arc) {
+    for g in 0..HEADS {
+      let mut mean = 0.0;
+      for c in 0..HEAD_WIDTH {
+        mean += src[g * HEAD_WIDTH + c][0];
+      }
+      mean = mean / (HEAD_WIDTH as f32);
+      let mut variance = 0.0;
+      for c in 0..HEAD_WIDTH {
+        let d = src[g * HEAD_WIDTH + c][0] - mean;
+        variance += d * d;
+      }
+      variance = variance / (HEAD_WIDTH as f32);
+      let inv = 1.0 / (variance + 0.00064).sqrt();
+      for c in 0..HEAD_WIDTH {
+        out[g * HEAD_WIDTH + c][0] = (src[g * HEAD_WIDTH + c][0] - mean) * inv
+        * weight[g * HEAD_WIDTH + c][0] + bias[g * HEAD_WIDTH + c][0];
+      }
+    }
+  }
+}
+
+fn output_correction_gate_8_64(y : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+gn : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+r : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+k : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+r_k : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+value : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+g : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
+  spawn on(Topology::Arc) {
+    for h in 0..HEADS {
+      let mut correction = 0.0;
+      for d in 0..HEAD_WIDTH {
+        correction += r[h * HEAD_WIDTH + d][0] * k[h * HEAD_WIDTH + d][0]
+        * r_k[h * HEAD_WIDTH + d][0];
+      }
+      for d in 0..HEAD_WIDTH {
+        y[h * HEAD_WIDTH + d][0] = (gn[h * HEAD_WIDTH + d][0] + correction
+        * value[h * HEAD_WIDTH + d][0]) * g[h * HEAD_WIDTH + d][0];
+      }
+    }
+  }
+}
+

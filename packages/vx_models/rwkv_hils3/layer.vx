@@ -81,6 +81,7 @@ fn rwkv7_publishes_v_first(layer_index : i32) -> bool {
 }
 
 /// Step 1: the token shift, six times, `h + (h_prev - h) * x_*`.
+///
 fn rwkv7_step_shift(w : &Weights, layer : i32,
 h : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
 h_prev : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
@@ -90,27 +91,25 @@ h_k : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
 h_v : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
 h_a : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
 h_g : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
-  token_shift(h_r, h, h_prev, &unsafe {
+  token_shift_512(h_r, h, h_prev, &unsafe {
     tensor_view_2d(weights_ptr(w, layer, "attn.x_r"), D, 1)
-  }, D);
-  token_shift(h_w, h, h_prev, &unsafe {
+  });
+  token_shift_512(h_w, h, h_prev, &unsafe {
     tensor_view_2d(weights_ptr(w, layer, "attn.x_w"), D, 1)
-  }, D);
-  token_shift(h_k, h, h_prev, &unsafe {
+  });
+  token_shift_512(h_k, h, h_prev, &unsafe {
     tensor_view_2d(weights_ptr(w, layer, "attn.x_k"), D, 1)
-  }, D);
-  token_shift(h_v, h, h_prev, &unsafe {
+  });
+  token_shift_512(h_v, h, h_prev, &unsafe {
     tensor_view_2d(weights_ptr(w, layer, "attn.x_v"), D, 1)
-  }, D);
-  token_shift(h_a, h, h_prev, &unsafe {
+  });
+  token_shift_512(h_a, h, h_prev, &unsafe {
     tensor_view_2d(weights_ptr(w, layer, "attn.x_a"), D, 1)
-  }, D);
-  token_shift(h_g, h, h_prev, &unsafe {
+  });
+  token_shift_512(h_g, h, h_prev, &unsafe {
     tensor_view_2d(weights_ptr(w, layer, "attn.x_g"), D, 1)
-  }, D);
-}
-
-/// Step 2: the projections, and the four LoRA paths.
+  });
+}/// Step 2: the projections, and the four LoRA paths.
 ///
 /// `tanh` between the `w` matrices, sigmoid between the `g` ones, identity for
 /// `a` and `v` (spec section 2.1). The `g` LoRA has no bias and the other three
@@ -167,13 +166,13 @@ v_gate : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
   a_inner, &unsafe {
     tensor_view_2d(weights_ptr(w, layer, "attn.a_lora.lora.2.bias"), D, 1)
   });
-  scale_sigmoid(a_act, a_pre, D, 1.0);
+  scale_sigmoid_512(a_act, a_pre, 1.0);
 
   matvec_128_512(g_inner, &unsafe {
     tensor_view_2d(weights_ptr(w, layer, "attn.g_lora.lora.0.weight"), G_RANK, D)
   },
   h_g);
-  scale_sigmoid(g_pre, g_inner, G_RANK, 1.0);
+  scale_sigmoid_128(g_pre, g_inner, 1.0);
   matvec_512_128(g, &unsafe {
     tensor_view_2d(weights_ptr(w, layer, "attn.g_lora.lora.2.weight"), D, G_RANK)
   },
@@ -206,36 +205,41 @@ kk : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
 a_act : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
 k : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
   // Step 3: `w` is used from here on as the log of the per-channel decay.
-  scale_sigmoid(w_out, w_pre, D, 0.0 - DECAY_SCALE);
+  scale_sigmoid_512(w_out, w_pre, 0.0 - DECAY_SCALE);
 
   // Step 4: the value residual, toward layer 0's value at this position. Layer
   // 0 has no `v_lora` and no lerp: its value *is* the residual (spec section 3
   // step 4), so it is copied through untouched.
   if layer != 0 {
-    value_lerp(value, value_pre, v_first, v_gate, D);
+    value_lerp_512(value, value_pre, v_first, v_gate);
   } else {
-    copy_inplace(value, value_pre, D);
+    copy_inplace_512(value, value_pre);
   }
 
   // Step 5: `kk` from the *pre*-update key, then the key update itself.
   l2_normalise_scaled(kk, k_pre, &unsafe {
     tensor_view_2d(weights_ptr(w, layer, "attn.k_k"), D, 1)
   }, HEADS, HEAD_WIDTH);
-  key_update(k, k_pre, &unsafe {
+  key_update_512(k, k_pre, &unsafe {
     tensor_view_2d(weights_ptr(w, layer, "attn.k_a"), D, 1)
-  }, a_act, D);
+  }, a_act);
 }
 
 /// Step 6: one token of the recurrence, which writes the new state as it goes.
+///
+/// `decay` is scratch of the caller's, `exp(w)` over `D`: the scan reads it
+/// instead of taking the exponential again for every (column, channel) pair.
 fn rwkv7_step_recurrence(r : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
 k : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
 value : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
 kk : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
 a_act : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
 w_out : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+decay : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
 o : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
 state : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
-  dplr_scan(o, state, r, k, value, kk, a_act, w_out, HEADS, HEAD_WIDTH, HEAD_WIDTH);
+  exp_into_512(decay, w_out);
+  dplr_scan_512(o, state, r, k, value, kk, a_act, decay);
 }
 
 /// Steps 7 and 8: the GroupNorm, the output correction, the gate, `o_proj`.

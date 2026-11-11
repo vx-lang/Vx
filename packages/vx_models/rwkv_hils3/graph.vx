@@ -134,6 +134,9 @@ struct Model {
   ffn_in : *mut f32 in Memory::GPU_HBM,
   ffn_out : *mut f32 in Memory::GPU_HBM,
   logit_row : *mut f32 in Memory::GPU_HBM,
+  // `exp(w)` for the recurrence, `[D, 1]`: the scan reads it instead of taking
+  // 32768 exponentials of the same 512 values.
+  decay : *mut f32 in Memory::GPU_HBM,
 
   // The HiLS layer's temporary buffers (spec section 4).
   q_head : *mut f32 in Memory::GPU_HBM,
@@ -256,6 +259,39 @@ logits : &Tensor<f32, [?, ?], Memory::GPU_HBM>, row : i32, n : i32) -> void {
   }
 }
 
+/// `store_row` over `D`, and over `VOCAB`.
+///
+/// The row width written in is what lets the compiler split the copy across
+/// threads: `dst[row * n + i]` is the loop's own element either way, but only a
+/// constant `n` makes the pass index provably the iteration's own.
+fn store_row_512(dst : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+src : &Tensor<f32, [?, ?], Memory::GPU_HBM>, row : i32) -> void {
+  spawn on(Topology::Arc) {
+    for i in 0..D {
+      dst[row * D + i][0] = src[i][0];
+    }
+  }
+}
+
+fn store_row_4096(dst : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+src : &Tensor<f32, [?, ?], Memory::GPU_HBM>, row : i32) -> void {
+  spawn on(Topology::Arc) {
+    for i in 0..VOCAB {
+      dst[row * VOCAB + i][0] = src[i][0];
+    }
+  }
+}
+
+/// `embedding_row` over `D`: spec section 5's token embedding.
+fn embedding_row_512(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+emb : &Tensor<f32, [?, ?], Memory::GPU_HBM>, id : i32) -> void {
+  spawn on(Topology::Arc) {
+    for i in 0..D {
+      out[i][0] = emb[id][i];
+    }
+  }
+}
+
 //===----------------------------------------------------------------------===//
 // The two layer kinds, with the buffers and the views already built.
 //===----------------------------------------------------------------------===//
@@ -296,14 +332,15 @@ kk : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
 o : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
 gn : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
 y : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
+out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+decay : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
   rwkv7_step_shift(w, layer, h, h_prev, h_r, h_w, h_k, h_v, h_a, h_g);
   rwkv7_step_project(w, layer, h_r, h_w, h_k, h_v, h_a, h_g, r, k_pre,
   value_pre, w_inner, w_pre, a_inner, a_pre, a_act, g_inner, g_pre, g, v_inner,
   v_gate);
   rwkv7_step_gates(w, layer, v_first, w_pre, w_out, value_pre, v_gate, value,
   k_pre, kk, a_act, k);
-  rwkv7_step_recurrence(r, k, value, kk, a_act, w_out, o, state);
+  rwkv7_step_recurrence(r, k, value, kk, a_act, w_out, decay, o, state);
   rwkv7_step_output(w, layer, o, gn, r, k, value, g, y, out);
 }
 
@@ -346,6 +383,11 @@ out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
   let mut k_flat = unsafe { tensor_view_2d(k_head.as_mut_ptr(), D, 1) };
   let mut v_flat = unsafe { tensor_view_2d(hv.as_mut_ptr(), D, 1) };
   let h_vec = unsafe { tensor_view_2d(h_row.as_mut_ptr(), D, 1) };
+  // `attended` as `[D, 1]`, the view both the gather and `o_proj` read: the
+  // gather writes it one (head, channel) pair per thread.
+  let mut attended_flat = unsafe {
+    tensor_view_2d(attended.as_mut_ptr(), D, 1)
+  };
   matvec_512_512(&mut q_flat, &unsafe {
     tensor_view_2d(weights_ptr(w, layer, "attn.q_proj.weight"), D, D)
   }, &h_vec);
@@ -397,11 +439,8 @@ out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
   gk_logits(hlogits, hq, k_slab, places);
   gk_weights(chunk_w, window_w, hshift, hlogits, sel_score,
   hils_window_length(pos));
-  gk_attend(attended, chunk_w, window_w, v_slab, places,
+  gk_attend_512(&mut attended_flat, chunk_w, window_w, v_slab, places,
   hils_window_length(pos));
-  let mut attended_flat = unsafe {
-    tensor_view_2d(attended.as_mut_ptr(), D, 1)
-  };
   matvec_512_512(out, &unsafe {
     tensor_view_2d(weights_ptr(w, layer, "attn.o_proj.weight"), D, D)
   }, &attended_flat);
@@ -424,7 +463,7 @@ ffn_out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
   matvec_512_2048(ffn_out, &unsafe {
     tensor_view_2d(weights_ptr(w, layer, "ffn.down.weight"), D, FFN_WIDTH)
   }, ffn_in);
-  add_inplace(x, ffn_out, D);
+  add_inplace_512(x, ffn_out);
 }
 
 /// One whole token: spec section 6.5's order, with the twelve layers written
@@ -475,6 +514,7 @@ logits : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
   let mut v_first = unsafe { tensor_view_2d(m.v_first, D, 1) };
   let mut ffn_in = unsafe { tensor_view_2d(m.ffn_in, FFN_WIDTH, 1) };
   let mut ffn_out = unsafe { tensor_view_2d(m.ffn_out, D, 1) };
+  let mut decay_view = unsafe { tensor_view_2d(m.decay, D, 1) };
 
   // HiLS scratch and the two layers' caches.
   let mut q_head = unsafe { tensor_view_2d(m.q_head, HEADS, HEAD_WIDTH) };
@@ -500,13 +540,13 @@ logits : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
   let mut trace_a = unsafe { tensor_view_2d(m.trace_a, LAYERS * D, 1) };
   let mut trace_x = unsafe { tensor_view_2d(m.trace_x, LAYERS * D, 1) };
 
-  embedding_row(&mut x, &emb, id, D);
+  embedding_row_512(&mut x, &emb, id);
 
   // Layer 0: the value residual's source.
   layer_norm(&mut h, &x, &unsafe {
     tensor_view_2d(weights_ptr(w, 0, "norm1.weight"), D, 1)
   }, &unsafe { tensor_view_2d(weights_ptr(w, 0, "norm1.bias"), D, 1) }, D);
-  store_row(&mut trace_h, &h, 0, D);
+  store_row_512(&mut trace_h, &h, 0);
   let mut s0v = unsafe {
     tensor_view_2d(m.s0, HEADS, HEAD_WIDTH * HEAD_WIDTH)
   };
@@ -515,21 +555,21 @@ logits : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
   &mut r, &mut k_pre, &mut k, &mut value_pre, &mut w_inner, &mut w_pre,
   &mut w_out, &mut a_inner, &mut a_pre, &mut a_act, &mut g_inner, &mut g_pre,
   &mut g, &mut v_inner, &mut v_gate, &mut value, &mut kk, &mut o, &mut gn,
-  &mut y, &mut attn_out);
-  store_row(&mut trace_a, &attn_out, 0, D);
-  add_inplace(&mut x, &attn_out, D);
+  &mut y, &mut attn_out, &mut decay_view);
+  store_row_512(&mut trace_a, &attn_out, 0);
+  add_inplace_512(&mut x, &attn_out);
   // Layer 0 is the value residual's source: its pre-lerp value is what every
   // deeper layer lerps toward at this same position (spec section 3 step 4).
-  copy_inplace(&mut v_first, &value_pre, D);
-  copy_inplace(&mut p0v, &h, D);
+  copy_inplace_512(&mut v_first, &value_pre);
+  copy_inplace_512(&mut p0v, &h);
   feed_forward(w, 0, &mut x, &mut h, &mut ffn_in, &mut ffn_out);
-  store_row(&mut trace_x, &x, 0, D);
+  store_row_512(&mut trace_x, &x, 0);
 
   // Layer 1.
   layer_norm(&mut h, &x, &unsafe {
     tensor_view_2d(weights_ptr(w, 1, "norm1.weight"), D, 1)
   }, &unsafe { tensor_view_2d(weights_ptr(w, 1, "norm1.bias"), D, 1) }, D);
-  store_row(&mut trace_h, &h, 1, D);
+  store_row_512(&mut trace_h, &h, 1);
   let mut s1v = unsafe {
     tensor_view_2d(m.s1, HEADS, HEAD_WIDTH * HEAD_WIDTH)
   };
@@ -537,19 +577,19 @@ logits : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
   &mut h_g, &mut r, &mut k_pre, &mut k, &mut value_pre, &mut w_inner,
   &mut w_pre, &mut w_out, &mut a_inner, &mut a_pre, &mut a_act, &mut g_inner,
   &mut g_pre, &mut g, &mut v_inner, &mut v_gate, &mut value, &mut kk, &mut o,
-  &mut gn, &mut y, &mut attn_out);
-  store_row(&mut trace_a, &attn_out, 1, D);
-  add_inplace(&mut x, &attn_out, D);
+  &mut gn, &mut y, &mut attn_out, &mut decay_view);
+  store_row_512(&mut trace_a, &attn_out, 1);
+  add_inplace_512(&mut x, &attn_out);
   let mut p1 = unsafe { tensor_view_2d(m.p1, D, 1) };
-  copy_inplace(&mut p1, &h, D);
+  copy_inplace_512(&mut p1, &h);
   feed_forward(w, 1, &mut x, &mut h, &mut ffn_in, &mut ffn_out);
-  store_row(&mut trace_x, &x, 1, D);
+  store_row_512(&mut trace_x, &x, 1);
 
   // Layer 2.
   layer_norm(&mut h, &x, &unsafe {
     tensor_view_2d(weights_ptr(w, 2, "norm1.weight"), D, 1)
   }, &unsafe { tensor_view_2d(weights_ptr(w, 2, "norm1.bias"), D, 1) }, D);
-  store_row(&mut trace_h, &h, 2, D);
+  store_row_512(&mut trace_h, &h, 2);
   let mut s2v = unsafe {
     tensor_view_2d(m.s2, HEADS, HEAD_WIDTH * HEAD_WIDTH)
   };
@@ -557,19 +597,19 @@ logits : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
   &mut h_g, &mut r, &mut k_pre, &mut k, &mut value_pre, &mut w_inner,
   &mut w_pre, &mut w_out, &mut a_inner, &mut a_pre, &mut a_act, &mut g_inner,
   &mut g_pre, &mut g, &mut v_inner, &mut v_gate, &mut value, &mut kk, &mut o,
-  &mut gn, &mut y, &mut attn_out);
-  store_row(&mut trace_a, &attn_out, 2, D);
-  add_inplace(&mut x, &attn_out, D);
+  &mut gn, &mut y, &mut attn_out, &mut decay_view);
+  store_row_512(&mut trace_a, &attn_out, 2);
+  add_inplace_512(&mut x, &attn_out);
   let mut p2 = unsafe { tensor_view_2d(m.p2, D, 1) };
-  copy_inplace(&mut p2, &h, D);
+  copy_inplace_512(&mut p2, &h);
   feed_forward(w, 2, &mut x, &mut h, &mut ffn_in, &mut ffn_out);
-  store_row(&mut trace_x, &x, 2, D);
+  store_row_512(&mut trace_x, &x, 2);
 
   // Layer 3, the first HiLS layer.
   layer_norm(&mut h, &x, &unsafe {
     tensor_view_2d(weights_ptr(w, 3, "norm1.weight"), D, 1)
   }, &unsafe { tensor_view_2d(weights_ptr(w, 3, "norm1.bias"), D, 1) }, D);
-  store_row(&mut trace_h, &h, 3, D);
+  store_row_512(&mut trace_h, &h, 3);
   let mut k3 = unsafe { tensor_view_2d(m.k3, HEADS, MAX_SEQ * HEAD_WIDTH) };
   let mut v3 = unsafe { tensor_view_2d(m.v3, HEADS, MAX_SEQ * HEAD_WIDTH) };
   let mut ks3 = unsafe {
@@ -581,16 +621,16 @@ logits : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
   &mut cal_inner, &mut probs, &mut scores, &mut sel_score, &mut sel_index,
   &mut places, &mut hlogits, &mut chunk_w, &mut window_w,
   &mut hshift, &mut attended, &mut attn_out);
-  store_row(&mut trace_a, &attn_out, 3, D);
-  add_inplace(&mut x, &attn_out, D);
+  store_row_512(&mut trace_a, &attn_out, 3);
+  add_inplace_512(&mut x, &attn_out);
   feed_forward(w, 3, &mut x, &mut h, &mut ffn_in, &mut ffn_out);
-  store_row(&mut trace_x, &x, 3, D);
+  store_row_512(&mut trace_x, &x, 3);
 
   // Layer 4.
   layer_norm(&mut h, &x, &unsafe {
     tensor_view_2d(weights_ptr(w, 4, "norm1.weight"), D, 1)
   }, &unsafe { tensor_view_2d(weights_ptr(w, 4, "norm1.bias"), D, 1) }, D);
-  store_row(&mut trace_h, &h, 4, D);
+  store_row_512(&mut trace_h, &h, 4);
   let mut k4 = unsafe { tensor_view_2d(m.k4, HEADS, MAX_SEQ * HEAD_WIDTH) };
   let mut v4 = unsafe { tensor_view_2d(m.v4, HEADS, MAX_SEQ * HEAD_WIDTH) };
   let mut ks4 = unsafe {
@@ -602,16 +642,16 @@ logits : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
   &mut cal_inner, &mut probs, &mut scores, &mut sel_score, &mut sel_index,
   &mut places, &mut hlogits, &mut chunk_w, &mut window_w,
   &mut hshift, &mut attended, &mut attn_out);
-  store_row(&mut trace_a, &attn_out, 4, D);
-  add_inplace(&mut x, &attn_out, D);
+  store_row_512(&mut trace_a, &attn_out, 4);
+  add_inplace_512(&mut x, &attn_out);
   feed_forward(w, 4, &mut x, &mut h, &mut ffn_in, &mut ffn_out);
-  store_row(&mut trace_x, &x, 4, D);
+  store_row_512(&mut trace_x, &x, 4);
 
   // Layers 5 to 9, all RWKV-7.
   layer_norm(&mut h, &x, &unsafe {
     tensor_view_2d(weights_ptr(w, 5, "norm1.weight"), D, 1)
   }, &unsafe { tensor_view_2d(weights_ptr(w, 5, "norm1.bias"), D, 1) }, D);
-  store_row(&mut trace_h, &h, 5, D);
+  store_row_512(&mut trace_h, &h, 5);
   let mut s5v = unsafe {
     tensor_view_2d(m.s5, HEADS, HEAD_WIDTH * HEAD_WIDTH)
   };
@@ -619,18 +659,18 @@ logits : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
   &mut h_g, &mut r, &mut k_pre, &mut k, &mut value_pre, &mut w_inner,
   &mut w_pre, &mut w_out, &mut a_inner, &mut a_pre, &mut a_act, &mut g_inner,
   &mut g_pre, &mut g, &mut v_inner, &mut v_gate, &mut value, &mut kk, &mut o,
-  &mut gn, &mut y, &mut attn_out);
-  store_row(&mut trace_a, &attn_out, 5, D);
-  add_inplace(&mut x, &attn_out, D);
+  &mut gn, &mut y, &mut attn_out, &mut decay_view);
+  store_row_512(&mut trace_a, &attn_out, 5);
+  add_inplace_512(&mut x, &attn_out);
   let mut p5 = unsafe { tensor_view_2d(m.p5, D, 1) };
-  copy_inplace(&mut p5, &h, D);
+  copy_inplace_512(&mut p5, &h);
   feed_forward(w, 5, &mut x, &mut h, &mut ffn_in, &mut ffn_out);
-  store_row(&mut trace_x, &x, 5, D);
+  store_row_512(&mut trace_x, &x, 5);
 
   layer_norm(&mut h, &x, &unsafe {
     tensor_view_2d(weights_ptr(w, 6, "norm1.weight"), D, 1)
   }, &unsafe { tensor_view_2d(weights_ptr(w, 6, "norm1.bias"), D, 1) }, D);
-  store_row(&mut trace_h, &h, 6, D);
+  store_row_512(&mut trace_h, &h, 6);
   let mut s6v = unsafe {
     tensor_view_2d(m.s6, HEADS, HEAD_WIDTH * HEAD_WIDTH)
   };
@@ -638,18 +678,18 @@ logits : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
   &mut h_g, &mut r, &mut k_pre, &mut k, &mut value_pre, &mut w_inner,
   &mut w_pre, &mut w_out, &mut a_inner, &mut a_pre, &mut a_act, &mut g_inner,
   &mut g_pre, &mut g, &mut v_inner, &mut v_gate, &mut value, &mut kk, &mut o,
-  &mut gn, &mut y, &mut attn_out);
-  store_row(&mut trace_a, &attn_out, 6, D);
-  add_inplace(&mut x, &attn_out, D);
+  &mut gn, &mut y, &mut attn_out, &mut decay_view);
+  store_row_512(&mut trace_a, &attn_out, 6);
+  add_inplace_512(&mut x, &attn_out);
   let mut p6 = unsafe { tensor_view_2d(m.p6, D, 1) };
-  copy_inplace(&mut p6, &h, D);
+  copy_inplace_512(&mut p6, &h);
   feed_forward(w, 6, &mut x, &mut h, &mut ffn_in, &mut ffn_out);
-  store_row(&mut trace_x, &x, 6, D);
+  store_row_512(&mut trace_x, &x, 6);
 
   layer_norm(&mut h, &x, &unsafe {
     tensor_view_2d(weights_ptr(w, 7, "norm1.weight"), D, 1)
   }, &unsafe { tensor_view_2d(weights_ptr(w, 7, "norm1.bias"), D, 1) }, D);
-  store_row(&mut trace_h, &h, 7, D);
+  store_row_512(&mut trace_h, &h, 7);
   let mut s7v = unsafe {
     tensor_view_2d(m.s7, HEADS, HEAD_WIDTH * HEAD_WIDTH)
   };
@@ -657,18 +697,18 @@ logits : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
   &mut h_g, &mut r, &mut k_pre, &mut k, &mut value_pre, &mut w_inner,
   &mut w_pre, &mut w_out, &mut a_inner, &mut a_pre, &mut a_act, &mut g_inner,
   &mut g_pre, &mut g, &mut v_inner, &mut v_gate, &mut value, &mut kk, &mut o,
-  &mut gn, &mut y, &mut attn_out);
-  store_row(&mut trace_a, &attn_out, 7, D);
-  add_inplace(&mut x, &attn_out, D);
+  &mut gn, &mut y, &mut attn_out, &mut decay_view);
+  store_row_512(&mut trace_a, &attn_out, 7);
+  add_inplace_512(&mut x, &attn_out);
   let mut p7 = unsafe { tensor_view_2d(m.p7, D, 1) };
-  copy_inplace(&mut p7, &h, D);
+  copy_inplace_512(&mut p7, &h);
   feed_forward(w, 7, &mut x, &mut h, &mut ffn_in, &mut ffn_out);
-  store_row(&mut trace_x, &x, 7, D);
+  store_row_512(&mut trace_x, &x, 7);
 
   layer_norm(&mut h, &x, &unsafe {
     tensor_view_2d(weights_ptr(w, 8, "norm1.weight"), D, 1)
   }, &unsafe { tensor_view_2d(weights_ptr(w, 8, "norm1.bias"), D, 1) }, D);
-  store_row(&mut trace_h, &h, 8, D);
+  store_row_512(&mut trace_h, &h, 8);
   let mut s8v = unsafe {
     tensor_view_2d(m.s8, HEADS, HEAD_WIDTH * HEAD_WIDTH)
   };
@@ -676,18 +716,18 @@ logits : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
   &mut h_g, &mut r, &mut k_pre, &mut k, &mut value_pre, &mut w_inner,
   &mut w_pre, &mut w_out, &mut a_inner, &mut a_pre, &mut a_act, &mut g_inner,
   &mut g_pre, &mut g, &mut v_inner, &mut v_gate, &mut value, &mut kk, &mut o,
-  &mut gn, &mut y, &mut attn_out);
-  store_row(&mut trace_a, &attn_out, 8, D);
-  add_inplace(&mut x, &attn_out, D);
+  &mut gn, &mut y, &mut attn_out, &mut decay_view);
+  store_row_512(&mut trace_a, &attn_out, 8);
+  add_inplace_512(&mut x, &attn_out);
   let mut p8 = unsafe { tensor_view_2d(m.p8, D, 1) };
-  copy_inplace(&mut p8, &h, D);
+  copy_inplace_512(&mut p8, &h);
   feed_forward(w, 8, &mut x, &mut h, &mut ffn_in, &mut ffn_out);
-  store_row(&mut trace_x, &x, 8, D);
+  store_row_512(&mut trace_x, &x, 8);
 
   layer_norm(&mut h, &x, &unsafe {
     tensor_view_2d(weights_ptr(w, 9, "norm1.weight"), D, 1)
   }, &unsafe { tensor_view_2d(weights_ptr(w, 9, "norm1.bias"), D, 1) }, D);
-  store_row(&mut trace_h, &h, 9, D);
+  store_row_512(&mut trace_h, &h, 9);
   let mut s9v = unsafe {
     tensor_view_2d(m.s9, HEADS, HEAD_WIDTH * HEAD_WIDTH)
   };
@@ -695,19 +735,19 @@ logits : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
   &mut h_g, &mut r, &mut k_pre, &mut k, &mut value_pre, &mut w_inner,
   &mut w_pre, &mut w_out, &mut a_inner, &mut a_pre, &mut a_act, &mut g_inner,
   &mut g_pre, &mut g, &mut v_inner, &mut v_gate, &mut value, &mut kk, &mut o,
-  &mut gn, &mut y, &mut attn_out);
-  store_row(&mut trace_a, &attn_out, 9, D);
-  add_inplace(&mut x, &attn_out, D);
+  &mut gn, &mut y, &mut attn_out, &mut decay_view);
+  store_row_512(&mut trace_a, &attn_out, 9);
+  add_inplace_512(&mut x, &attn_out);
   let mut p9 = unsafe { tensor_view_2d(m.p9, D, 1) };
-  copy_inplace(&mut p9, &h, D);
+  copy_inplace_512(&mut p9, &h);
   feed_forward(w, 9, &mut x, &mut h, &mut ffn_in, &mut ffn_out);
-  store_row(&mut trace_x, &x, 9, D);
+  store_row_512(&mut trace_x, &x, 9);
 
   // Layers 10 and 11, HiLS.
   layer_norm(&mut h, &x, &unsafe {
     tensor_view_2d(weights_ptr(w, 10, "norm1.weight"), D, 1)
   }, &unsafe { tensor_view_2d(weights_ptr(w, 10, "norm1.bias"), D, 1) }, D);
-  store_row(&mut trace_h, &h, 10, D);
+  store_row_512(&mut trace_h, &h, 10);
   let mut k10 = unsafe { tensor_view_2d(m.k10, HEADS, MAX_SEQ * HEAD_WIDTH) };
   let mut v10 = unsafe { tensor_view_2d(m.v10, HEADS, MAX_SEQ * HEAD_WIDTH) };
   let mut ks10 = unsafe {
@@ -719,15 +759,15 @@ logits : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
   &mut cal_inner, &mut probs, &mut scores, &mut sel_score, &mut sel_index,
   &mut places, &mut hlogits, &mut chunk_w, &mut window_w,
   &mut hshift, &mut attended, &mut attn_out);
-  store_row(&mut trace_a, &attn_out, 10, D);
-  add_inplace(&mut x, &attn_out, D);
+  store_row_512(&mut trace_a, &attn_out, 10);
+  add_inplace_512(&mut x, &attn_out);
   feed_forward(w, 10, &mut x, &mut h, &mut ffn_in, &mut ffn_out);
-  store_row(&mut trace_x, &x, 10, D);
+  store_row_512(&mut trace_x, &x, 10);
 
   layer_norm(&mut h, &x, &unsafe {
     tensor_view_2d(weights_ptr(w, 11, "norm1.weight"), D, 1)
   }, &unsafe { tensor_view_2d(weights_ptr(w, 11, "norm1.bias"), D, 1) }, D);
-  store_row(&mut trace_h, &h, 11, D);
+  store_row_512(&mut trace_h, &h, 11);
   let mut k11 = unsafe { tensor_view_2d(m.k11, HEADS, MAX_SEQ * HEAD_WIDTH) };
   let mut v11 = unsafe { tensor_view_2d(m.v11, HEADS, MAX_SEQ * HEAD_WIDTH) };
   let mut ks11 = unsafe {
@@ -739,10 +779,10 @@ logits : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
   &mut cal_inner, &mut probs, &mut scores, &mut sel_score, &mut sel_index,
   &mut places, &mut hlogits, &mut chunk_w, &mut window_w,
   &mut hshift, &mut attended, &mut attn_out);
-  store_row(&mut trace_a, &attn_out, 11, D);
-  add_inplace(&mut x, &attn_out, D);
+  store_row_512(&mut trace_a, &attn_out, 11);
+  add_inplace_512(&mut x, &attn_out);
   feed_forward(w, 11, &mut x, &mut h, &mut ffn_in, &mut ffn_out);
-  store_row(&mut trace_x, &x, 11, D);
+  store_row_512(&mut trace_x, &x, 11);
 
   // The final LayerNorm and the untied output projection (spec section 5).
   layer_norm(&mut h, &x, &unsafe {
@@ -754,7 +794,7 @@ logits : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
   }, &h);
   // The caller's view is flat: `store_row` writes `dst[row * n + i]`, so it
   // has one column, not `VOCAB`.
-  store_row(logits, &logit_row, pos, VOCAB);
+  store_row_4096(logits, &logit_row, pos);
 }
 
 /// All the model's buffers, zeroed. The state buffers must start at zero; the
@@ -799,6 +839,7 @@ fn model_new() -> Model {
     o: zeros(D), gn: zeros(D), y: zeros(D), attn_out: zeros(D),
     v_first: zeros(D), ffn_in: zeros(FFN_WIDTH), ffn_out: zeros(D),
     logit_row: zeros(VOCAB),
+    decay: zeros(D),
     q_head: zeros(HEADS * HEAD_WIDTH),
     k_head: zeros(HEADS * HEAD_WIDTH),
     hv: zeros(HEADS * HEAD_WIDTH),

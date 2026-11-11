@@ -197,6 +197,7 @@ state : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> f32 {
   let mut gn = scratch(D);
   let mut y = scratch(D);
   let mut out = scratch(D);
+  let mut decay = scratch(D);
 
   rwkv7_step_shift(w, layer_idx, &h, &h_prev, &mut h_r, &mut h_w,
   &mut h_k, &mut h_v, &mut h_a, &mut h_g);
@@ -279,7 +280,8 @@ state : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> f32 {
     worst = d;
   }
 
-  rwkv7_step_recurrence(&r, &k, &value, &kk, &a_act, &w_out, &mut o, state);
+  rwkv7_step_recurrence(&r, &k, &value, &kk, &a_act, &w_out, &mut decay,
+  &mut o, state);
   d = compare("step 6 o", &mut o, case, "o_pre_gn", D);
   if d > worst {
     worst = d;
