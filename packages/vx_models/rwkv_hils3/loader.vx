@@ -403,6 +403,25 @@ fn load_weights(path : *const i8) -> Weights {
   };
 }
 
+/// `n` floats of zeroed device memory, as a placed pointer.
+///
+/// The loader allocates one buffer per tensor, and so does the model's own
+/// scratch: a tensor value held in a struct is not usable here (a field of an
+/// aggregate loses what a `transfer` needs), so scratch is held as the pointers
+/// `tensor_view_2d` builds views from.
+fn device_alloc_zeroed(n : i32) -> *mut f32 in Memory::GPU_HBM {
+  if n <= 0 {
+    panic("a device allocation of no elements");
+  }
+  let mut host = Vec<u8>::with_capacity(n * 4);
+  for i in 0..(n * 4) {
+    host.push(0);
+  }
+  return unsafe {
+    vx_plugin_alloc_and_transfer((n as i64) * 4, host.as_mut_ptr(), GPU_TOPOLOGY, 0)
+  };
+}
+
 /// Give the card's memory back.
 fn weights_free(w : &Weights) -> void {
   for i in 0..w.entries.len() {
@@ -468,6 +487,37 @@ fn weights_view2(w : &Weights, name : *const i8) -> Tensor<f32, [?, ?], Memory::
   let rows = e.d0;
   let cols = e.elements / e.d0;
   return unsafe { tensor_view_2d(e.dev, rows, cols) };
+}
+
+/// The index of the entry whose name is the bytes in `name`, or -1.
+fn st_find_built(w : &Weights, name : &Vec<u8>) -> i32 {
+  for i in 0..w.entries.len() {
+    let e = w.entries.get(i);
+    if st_bytes_are(&w.header, e.name_at, e.name_len, name, name.len()) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/// Where `layers.<layer>.<suffix>` sits on the card, or `<suffix>` itself when
+/// `layer` is negative.
+///
+/// A tensor's shape is a property of how it is read, not of where it is, so one
+/// accessor serves a 512-wide vector, a `[512, 512]` matrix and a `[8, 64]`
+/// head block: the caller builds the view it needs with `tensor_view_2d`.
+fn weights_ptr(w : &Weights, layer : i32, suffix : *const i8)
+-> *mut f32 in Memory::GPU_HBM {
+  let mut name = Vec<u8>::new();
+  st_put_name(&mut name, layer, suffix);
+  let idx = st_find_built(w, &name);
+  if idx < 0 {
+    print!("the weights file has no tensor named ");
+    st_print_name_from_bytes(&name);
+    println!("");
+    panic("a tensor the layer asks for is missing from the weights file");
+  }
+  return w.entries.get(idx).dev;
 }
 
 /// Append a C string's bytes.

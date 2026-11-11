@@ -1,0 +1,228 @@
+//===- layer.vx - one RWKV-7 layer of rwkv-hils-3 -----------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// Spec section 3, steps 1 to 8, for one token. What this file does NOT do is
+// step 9 and the two LayerNorms: `h = ln1(x)`, `x = x + out` and
+// `x = x + ffn(ln2(x))` are the graph's, not the layer's. The reference's own
+// split is the same one -- `HybridLayer.forward` calls `norm1(x)` and then
+// `attn(...)`, and this file is the `attn` half. So the input here is the layer
+// input *after* `ln1`, and the output is what the residual adds.
+//
+// Two things travel between tokens and neither is the recurrence state:
+//
+//   * `state` is `S` (spec section 3.1), `HEADS` heads of `HEAD_WIDTH` by
+//     `HEAD_WIDTH`. It is updated in place; the value after this token is what
+//     the next token reads, and it starts at zero for a new sequence.
+//   * `h_prev` is the *previous token's `ln1(x)` for this same layer*, which
+//     the token shift interpolates against. Passing the raw residual instead is
+//     the model's largest silent error (spec section 11.7). The value the next
+//     token needs is the `h` this call was given, so the function does not
+//     return it: the caller already holds it.
+//
+// `v_first` is layer 0's pre-lerp value at the same position (spec section 3
+// step 4). Layer 0 passes its own value and reads the model's `v_first` back
+// out of `value_pre`; every deeper layer passes layer 0's.
+//
+// The five `rwkv7_step_*` functions are spec section 3's steps in order, and a
+// caller runs one token by calling all five. There is no single entry point
+// that does so: a kernel's write is lost through a second call hop (a caller
+// calling a function that calls a kernel sees no change in the buffer), so the
+// five calls have to be the caller's own. That also lets a check compare each
+// step against a reference value before trusting the next one, which
+// `tests/rwkv_layer_oracle.vx` does.
+//
+// Why every scratch buffer is a parameter: in this compiler a kernel's write
+// reaches the caller only when the buffer is a tensor value the caller owns.
+// A view built from a bare device pointer (`tensor_view_2d` over a
+// `*mut f32 in Memory::GPU_HBM`) reads correctly everywhere, but a kernel
+// writing through one loses the write as soon as the view is built in a called
+// function, and a tensor held in a struct cannot be read at all. So the weights
+// are looked up as views per use, and the buffers are the caller's tensors.
+import vx_models::rwkv_hils3::kernels;
+import vx_models::rwkv_hils3::loader;
+import std::io;
+import core::num;
+
+/// The model's widths, from spec sections 1 and 2.
+const D : i32 = 512;
+const HEADS : i32 = 8;
+const HEAD_WIDTH : i32 = 64;
+
+/// The four LoRA ranks, from spec section 2.1.
+const W_RANK : i32 = 64;
+const A_RANK : i32 = 64;
+const G_RANK : i32 = 128;
+const V_RANK : i32 = 32;
+
+/// `e^-0.5`, the scale spec section 3 step 3 puts on the decay's sigmoid.
+const DECAY_SCALE : f32 = 0.6065306597126334;
+
+/// A `[rows, cols]` view of one of layer `layer`'s weights.
+///
+/// The token-shift coefficients are stored as `[1, 1, 512]` and a `[512]` bias
+/// as `[512]`; both are read here as `[D, 1]`, which is the same run of
+/// elements. The lookup walks the file's name table, which is noise next to a
+/// 512-wide matvec, and it is what lets the caller keep only pointers for the
+/// weights.
+fn wview(w : &Weights, layer : i32, suffix : *const i8, rows : i32,
+cols : i32) -> Tensor<f32, [?, ?], Memory::GPU_HBM> {
+  return unsafe { tensor_view_2d(weights_ptr(w, layer, suffix), rows, cols) };
+}
+
+/// A zero state, for the first token of a sequence (spec section 3.1).
+///
+/// A tensor of the caller's, so the caller passes it to every token.
+fn rwkv7_state_new() -> Tensor<f32, [?, ?], Memory::GPU_HBM> {
+  let mut host = unsafe {
+    Tensor<f32, [?, ?]>::uninit([HEADS, HEAD_WIDTH * HEAD_WIDTH])
+  };
+  for h in 0..HEADS {
+    for i in 0..HEAD_WIDTH * HEAD_WIDTH {
+      host[h][i] = 0.0;
+    }
+  }
+  return transfer(host, Memory::GPU_HBM);
+}
+
+/// Whether the layer at `layer_index` publishes the model's `v_first`.
+///
+/// Exactly layer 0 does (spec section 3 step 4).
+fn rwkv7_publishes_v_first(layer_index : i32) -> bool {
+  return layer_index == 0;
+}
+
+/// Step 1: the token shift, six times, `h + (h_prev - h) * x_*`.
+fn rwkv7_step_shift(w : &Weights, layer : i32,
+h : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+h_prev : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+h_r : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+h_w : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+h_k : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+h_v : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+h_a : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+h_g : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
+  token_shift(h_r, h, h_prev, &wview(w, layer, "attn.x_r", D, 1), D);
+  token_shift(h_w, h, h_prev, &wview(w, layer, "attn.x_w", D, 1), D);
+  token_shift(h_k, h, h_prev, &wview(w, layer, "attn.x_k", D, 1), D);
+  token_shift(h_v, h, h_prev, &wview(w, layer, "attn.x_v", D, 1), D);
+  token_shift(h_a, h, h_prev, &wview(w, layer, "attn.x_a", D, 1), D);
+  token_shift(h_g, h, h_prev, &wview(w, layer, "attn.x_g", D, 1), D);
+}
+
+/// Step 2: the projections, and the four LoRA paths.
+///
+/// `tanh` between the `w` matrices, sigmoid between the `g` ones, identity for
+/// `a` and `v` (spec section 2.1). The `g` LoRA has no bias and the other three
+/// have one. Layer 0 has no `v_lora` at all, so `v_gate` is left alone there.
+fn rwkv7_step_project(w : &Weights, layer : i32,
+h_r : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+h_w : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+h_k : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+h_v : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+h_a : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+h_g : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+r : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+k_pre : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+value_pre : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+w_inner : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+w_pre : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+a_inner : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+a_pre : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+a_act : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+g_inner : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+g_pre : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+g : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+v_inner : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+v_gate : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
+  matvec(r, &wview(w, layer, "attn.r_proj.weight", D, D), h_r, D, D);
+  matvec(k_pre, &wview(w, layer, "attn.k_proj.weight", D, D), h_k, D, D);
+  matvec(value_pre, &wview(w, layer, "attn.v_proj.weight", D, D), h_v, D, D);
+
+  matvec(w_inner, &wview(w, layer, "attn.w_lora.lora.0.weight", W_RANK, D),
+  h_w, W_RANK, D);
+  tanh_inplace(w_inner, W_RANK);
+  matvec_bias(w_pre, &wview(w, layer, "attn.w_lora.lora.2.weight", D, W_RANK),
+  w_inner, &wview(w, layer, "attn.w_lora.lora.2.bias", D, 1), D, W_RANK);
+
+  matvec(a_inner, &wview(w, layer, "attn.a_lora.lora.0.weight", A_RANK, D),
+  h_a, A_RANK, D);
+  matvec_bias(a_pre, &wview(w, layer, "attn.a_lora.lora.2.weight", D, A_RANK),
+  a_inner, &wview(w, layer, "attn.a_lora.lora.2.bias", D, 1), D, A_RANK);
+  scale_sigmoid(a_act, a_pre, D, 1.0);
+
+  matvec(g_inner, &wview(w, layer, "attn.g_lora.lora.0.weight", G_RANK, D),
+  h_g, G_RANK, D);
+  scale_sigmoid(g_pre, g_inner, G_RANK, 1.0);
+  matvec(g, &wview(w, layer, "attn.g_lora.lora.2.weight", D, G_RANK),
+  g_pre, D, G_RANK);
+
+  if layer != 0 {
+    matvec(v_inner, &wview(w, layer, "attn.v_lora.lora.0.weight", V_RANK, D),
+    h_v, V_RANK, D);
+    matvec_bias(v_gate, &wview(w, layer, "attn.v_lora.lora.2.weight", D, V_RANK),
+    v_inner, &wview(w, layer, "attn.v_lora.lora.2.bias", D, 1), D, V_RANK);
+  }
+}
+
+/// Steps 3, 4 and 5: the decay, the value residual, and the delta-rule gates.
+fn rwkv7_step_gates(w : &Weights, layer : i32,
+v_first : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+w_pre : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+w_out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+value_pre : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+v_gate : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+value : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+k_pre : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+kk : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+a_act : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+k : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
+  // Step 3: `w` is used from here on as the log of the per-channel decay.
+  scale_sigmoid(w_out, w_pre, D, 0.0 - DECAY_SCALE);
+
+  // Step 4: the value residual, toward layer 0's value at this position. Layer
+  // 0 has no `v_lora` and no lerp: its value *is* the residual (spec section 3
+  // step 4), so it is copied through untouched.
+  if layer != 0 {
+    value_lerp(value, value_pre, v_first, v_gate, D);
+  } else {
+    copy_inplace(value, value_pre, D);
+  }
+
+  // Step 5: `kk` from the *pre*-update key, then the key update itself.
+  l2_normalise_scaled(kk, k_pre, &wview(w, layer, "attn.k_k", D, 1), HEADS, HEAD_WIDTH);
+  key_update(k, k_pre, &wview(w, layer, "attn.k_a", D, 1), a_act, D);
+}
+
+/// Step 6: one token of the recurrence, which writes the new state as it goes.
+fn rwkv7_step_recurrence(r : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+k : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+value : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+kk : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+a_act : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+w_out : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+o : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+state : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
+  dplr_scan(o, state, r, k, value, kk, a_act, w_out, HEADS, HEAD_WIDTH, HEAD_WIDTH);
+}
+
+/// Steps 7 and 8: the GroupNorm, the output correction, the gate, `o_proj`.
+fn rwkv7_step_output(w : &Weights, layer : i32,
+o : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+gn : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+r : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+k : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+value : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+g : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+y : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
+  group_norm(gn, o, &wview(w, layer, "attn.g_norm.weight", D, 1),
+  &wview(w, layer, "attn.g_norm.bias", D, 1), HEADS, HEAD_WIDTH);
+  output_correction_gate(y, gn, r, k,
+  &wview(w, layer, "attn.r_k", D, 1), value, g, HEADS, HEAD_WIDTH);
+  matvec(out, &wview(w, layer, "attn.o_proj.weight", D, D), y, D, D);
+}

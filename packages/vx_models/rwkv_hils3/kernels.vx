@@ -46,14 +46,46 @@ fn device_sigmoid(x : f32) on Topology::Arc -> f32 {
   return 1.0 / (1.0 + device_exp(0.0 - x));
 }
 
-/// Replaces every element by its sigmoid: `1 / (1 + e^-x)`.
+/// `x[i][0] = value`, on the card.
 ///
-/// Spec section 3 step 2 (`w` is `sigmoid(w_pre)`), step 4 and step 5 use the
-/// same sigmoid; and section 5's sampler is not this one.
-fn sigmoid_inplace(x : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>, n : i32) -> void {
+/// For a buffer that has to start at something other than zero.
+fn fill_inplace(x : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>, n : i32,
+value : f32) -> void {
   spawn on(Topology::Arc) {
     for i in 0..n {
-      x[i][0] = device_sigmoid(x[i][0]);
+      x[i][0] = value;
+    }
+  }
+}
+
+/// `dst[i][0] = src[i][0]`, on the card.
+///
+/// For a caller that has to read a buffer without giving it up: a check
+/// comparing the recurrence state after a token is the one caller today, since
+/// the state lives across tokens.
+fn copy_inplace(dst : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+src : &Tensor<f32, [?, ?], Memory::GPU_HBM>, n : i32) -> void {
+  spawn on(Topology::Arc) {
+    for i in 0..n {
+      dst[i][0] = src[i][0];
+    }
+  }
+}
+
+/// `out[i][0] = scale * sigmoid(src[i][0])`.
+///
+/// Spec section 3 step 2 is the one caller with a scale: `w` is
+/// `-0.6065306597126334 * sigmoid(w_pre)`. Steps 2 and 4 use the plain sigmoid,
+/// with `scale` 1. Section 5's sampler is not this one.
+///
+/// Out of place because the value before the sigmoid is one of the steps a
+/// port checks on its own (spec section 3 step 2), and a caller that does not
+/// need both can pass the same tensor twice.
+fn scale_sigmoid(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+src : &Tensor<f32, [?, ?], Memory::GPU_HBM>, n : i32, scale : f32) -> void {
+  spawn on(Topology::Arc) {
+    for i in 0..n {
+      out[i][0] = scale * device_sigmoid(src[i][0]);
     }
   }
 }
@@ -102,20 +134,107 @@ n : i32) -> void {
   }
 }
 
-/// `out[h][d] = (k[h][d] * k_k[h][d]) / max(||k[h] * k_k[h]||, 1e-12)`.
+/// `out[i][0] = sum_j w[i][j] * x[j][0]`.
+///
+/// Spec section 3 step 2: every projection is `h @ W^T`, and a row of that is
+/// this dot product. `w` is `[rows, cols]` exactly as the weights file stores
+/// it, `x` is `[cols, 1]` and `out` is `[rows, 1]`.
+///
+/// One row at a time, one thread per region: the port this belongs to is
+/// checked for its arithmetic first (spec section 12 lists the parallel axis of
+/// each operation for when that changes).
+fn matvec(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+w : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+x : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+rows : i32, cols : i32) -> void {
+  spawn on(Topology::Arc) {
+    for i in 0..rows {
+      let mut acc = 0.0;
+      for j in 0..cols {
+        acc += w[i][j] * x[j][0];
+      }
+      out[i][0] = acc;
+    }
+  }
+}
+
+/// `out[i][0] = sum_j w[i][j] * x[j][0] + bias[i][0]`.
+///
+/// Spec section 3 step 2: the `w`, `a` and `v` LoRAs end in a bias, and the `r`,
+/// `k`, `v`, `g` and `o` projections do not.
+fn matvec_bias(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+w : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+x : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+bias : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+rows : i32, cols : i32) -> void {
+  spawn on(Topology::Arc) {
+    for i in 0..rows {
+      let mut acc = 0.0;
+      for j in 0..cols {
+        acc += w[i][j] * x[j][0];
+      }
+      out[i][0] = acc + bias[i][0];
+    }
+  }
+}
+
+/// `out[i][0] = value[i][0] + sigmoid(gate[i][0]) * (v_first[i][0] - value[i][0])`.
+///
+/// Spec section 3 step 4: layers after the first pull their value part of the
+/// way toward layer 0's value at the same position. The gate is the `v` LoRA's
+/// output, sigmoided here; `v_first` is layer 0's value *before* this lerp.
+///
+/// Out of place because the caller keeps both: it publishes `value` and feeds
+/// `out` to the recurrence.
+fn value_lerp(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+value : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+v_first : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+gate : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+n : i32) -> void {
+  spawn on(Topology::Arc) {
+    for i in 0..n {
+      let v = value[i][0];
+      let a = device_sigmoid(gate[i][0]);
+      out[i][0] = v + a * (v_first[i][0] - v);
+    }
+  }
+}
+
+/// `out[i][0] = k[i][0] * ((1 - k_a[i][0]) + k_a[i][0] * a_act[i][0])`.
+///
+/// Spec section 3 step 5's second line. `k` is the pre-update key, which `kk`
+/// was also taken from, so the update is written beside it rather than over it.
+fn key_update(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+k : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+k_a : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+a_act : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+n : i32) -> void {
+  spawn on(Topology::Arc) {
+    for i in 0..n {
+      out[i][0] = k[i][0] * ((1.0 - k_a[i][0]) + k_a[i][0] * a_act[i][0]);
+    }
+  }
+}
+
+/// `out[h*width + d] = (k * k_k)[h*width + d] / max(||k * k_k||_head, 1e-12)`.
 ///
 /// Spec section 3 step 5: `kk = l2_normalize(k * k_k, dim=channel)`, with the
 /// norm over each head's 64 channels and `eps = 1e-12` because that is
 /// `F.normalize`'s default (spec section 8.2 says it is not 1e-8).
+///
+/// All three tensors are rank-2 column vectors `[heads*width, 1]`, the layout
+/// the rest of this file uses for a 512-wide vector; head `h` owns the
+/// `width` channels from `h*width`.
 fn l2_normalise_scaled(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
 k : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
 k_k : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
 heads : i32, width : i32) -> void {
   spawn on(Topology::Arc) {
     for h in 0..heads {
+      let base = h * width;
       let mut squares = 0.0;
       for d in 0..width {
-        let v = k[h][d] * k_k[h][d];
+        let v = k[base + d][0] * k_k[base + d][0];
         squares += v * v;
       }
       let norm = squares.sqrt();
@@ -125,7 +244,7 @@ heads : i32, width : i32) -> void {
         norm
       };
       for d in 0..width {
-        out[h][d] = (k[h][d] * k_k[h][d]) / denom;
+        out[base + d][0] = (k[base + d][0] * k_k[base + d][0]) / denom;
       }
     }
   }
@@ -136,6 +255,13 @@ heads : i32, width : i32) -> void {
 /// Spec section 3 step 7: `nn.GroupNorm(8, 512, eps = 64*1e-5)`, each head's 64
 /// values normalised on their own with the biased variance, then `g_norm.weight`
 /// and `g_norm.bias` indexed by the channel within the head.
+///
+/// `src` and `out` are `[groups*width, 1]` and the affine pair is the same
+/// width: `nn.GroupNorm` normalises within a group but scales by the channel's
+/// index in the whole vector, so channel `g*width + c` uses
+/// `weight[g*width + c]`. Scaling by `weight[c]` instead gives every group the
+/// same curve, which is wrong for the second group onward and silently right
+/// for the first.
 fn group_norm(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
 src : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
 weight : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
@@ -143,20 +269,107 @@ bias : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
 groups : i32, width : i32) -> void {
   spawn on(Topology::Arc) {
     for g in 0..groups {
+      let base = g * width;
       let mut mean = 0.0;
       for c in 0..width {
-        mean += src[g][c];
+        mean += src[base + c][0];
       }
       mean = mean / (width as f32);
       let mut variance = 0.0;
       for c in 0..width {
-        let d = src[g][c] - mean;
+        let d = src[base + c][0] - mean;
         variance += d * d;
       }
       variance = variance / (width as f32);
       let inv = 1.0 / (variance + 0.00064).sqrt();
       for c in 0..width {
-        out[g][c] = (src[g][c] - mean) * inv * weight[c][0] + bias[c][0];
+        out[base + c][0] = (src[base + c][0] - mean) * inv * weight[base + c][0]
+        + bias[base + c][0];
+      }
+    }
+  }
+}
+
+/// One token of the delta-rule recurrence, in place on the carried state.
+///
+/// Spec section 3 step 6, per head, with `S` of shape `(K, V)` = `(64, 64)`:
+///
+///     c  = a^T S                 # (V,), per value column m: sum_d a[d] S[d,m]
+///     S  = exp(w) * S + k (x) v + b (x) c        # row d scaled by exp(w[d])
+///     o  = r^T S                 # read AFTER the update
+///
+/// `a` is `-kk` and `b` is `kk * a_act`, so both are formed here from the two
+/// tensors step 5 leaves behind rather than materialised by the caller.
+/// `state` is `[heads, k_width*v_width]`, row `d` of head `h` at
+/// `state[h][d*v_width + m]`, and `out` is `[heads*v_width, 1]`.
+/// `r`, `k`, `w` and `a_act` are `[heads*k_width, 1]`; `value` is
+/// `[heads*v_width, 1]`.
+///
+/// One value column at a time, because a column's `c[m]` has to be taken from
+/// the state before any of it is written, and a region cannot hold a
+/// 64-element temporary. That cost is a recomputed `exp` per (column, key
+/// channel): 32768 of them per token per layer.
+fn dplr_scan(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+state : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+r : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+k : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+value : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+kk : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+a_act : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+w : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+heads : i32, k_width : i32, v_width : i32) -> void {
+  spawn on(Topology::Arc) {
+    for h in 0..heads {
+      let k_base = h * k_width;
+      let v_base = h * v_width;
+      for m in 0..v_width {
+        let column = v_base + m;
+        let mut inner = 0.0;
+        // `a` is `-kk` and `b` is `kk * a_act`, both formed from step 5's
+        // tensors: the same `kk` scales the state here and the new value below.
+        for d in 0..k_width {
+          inner -= kk[k_base + d][0] * state[h][d * v_width + m];
+        }
+        for d in 0..k_width {
+          let b = kk[k_base + d][0] * a_act[k_base + d][0];
+          let kv = k[k_base + d][0] * value[column][0] + b * inner;
+          let s = state[h][d * v_width + m];
+          state[h][d * v_width + m] = device_exp(w[k_base + d][0]) * s + kv;
+        }
+        let mut acc = 0.0;
+        for d in 0..k_width {
+          acc += r[k_base + d][0] * state[h][d * v_width + m];
+        }
+        out[column][0] = acc;
+      }
+    }
+  }
+}
+
+/// `y[i][0] = (gn[i][0] + corr_head) * g[i][0]`, the output correction and gate.
+///
+/// Spec section 3 step 8: `corr = (sum_d r[d] * k[d] * r_k[h,d]) * v` per head,
+/// then the whole head's 64 values are multiplied by `g`. Every tensor is a
+/// `[heads*width, 1]` vector, `r_k` included: the file stores it as
+/// `[heads, width]` and its elements are in the same order either way.
+fn output_correction_gate(y : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+gn : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+r : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+k : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+r_k : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+value : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+g : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+heads : i32, width : i32) -> void {
+  spawn on(Topology::Arc) {
+    for h in 0..heads {
+      let base = h * width;
+      let mut correction = 0.0;
+      for d in 0..width {
+        correction += r[base + d][0] * k[base + d][0] * r_k[base + d][0];
+      }
+      for d in 0..width {
+        y[base + d][0] = (gn[base + d][0] + correction * value[base + d][0])
+        * g[base + d][0];
       }
     }
   }

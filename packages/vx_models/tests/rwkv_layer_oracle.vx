@@ -1,0 +1,371 @@
+//===- rwkv_layer_oracle.vx - one RWKV-7 layer against the Python reference --*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// Runs one RWKV-7 layer of rwkv-hils-3 on the card for two tokens and compares
+// every value of every step against the reference implementation's own eager
+// path, which `rwkv_hils3/oracle.py` runs on the CPU and writes to disk as raw
+// little-endian fp32. Nothing here reimplements the arithmetic under test: the
+// expected numbers come from the Python, and a wrong step is reported by name,
+// before the next step runs.
+//
+// Generate the fixture first, with a Python that has torch and safetensors:
+//
+//   python3 packages/vx_models/rwkv_hils3/oracle.py /tmp/rwkv_layer_oracle
+//
+// then run this program from the repository root:
+//
+//   vxc packages/vx_models/tests/rwkv_layer_oracle.vx \
+//       --package vx_models=packages/vx_models \
+//       --machine fleet/arc-a770.vx --host default --run
+//
+// What the two cases are:
+//   layer2  an ordinary RWKV-7 layer (index 2): it has a `v_lora`, so it is the
+//           kind that lerps its value toward layer 0's.
+//   layer0  the value residual's source: it has no `v_lora`, and the value it
+//           publishes as `v_first` is its own value before the lerp.
+// Token 0 enters a zero state and a zero previous input; token 1 is carried on
+// token 0's state and on token 0's `ln1(x)` as its previous input, so the state
+// advance and the token-shift carry are both checked.
+import vx_models::rwkv_hils3::kernels;
+import vx_models::rwkv_hils3::layer;
+import vx_models::rwkv_hils3::loader;
+import std::fs;
+import std::io;
+import std::string;
+import std::vec;
+import core::convert;
+import core::num;
+
+Memory GPU_HBM {
+  within: Memory::CPU_DRAM, capacity: 12 GiB, bandwidth: 560 GB/s, managed: cached
+}
+Topology Arc {
+  arch: spirv64,
+  memory: Memory::GPU_HBM,
+  visible: [Memory::GPU_HBM],
+  transfer Memory::CPU_DRAM -> Memory::GPU_HBM : 31.5 GB/s,
+  transfer Memory::GPU_HBM -> Memory::CPU_DRAM : 31.5 GB/s
+}
+
+/// Where `oracle.py` wrote the fixture, and the release checkpoint.
+fn fixture_dir() -> *const i8 {
+  return "/tmp/rwkv_layer_oracle";
+}
+
+fn checkpoint() -> *const i8 {
+  return "/home/violetw/projects/nonsequitor/hils/rwkv-hils-3/release/rwkv-hils-3-m10/model.safetensors";
+}
+
+/// The largest difference this program accepts. The reference's own tests call
+/// 1e-4 relative "the same implementation" (spec section 8.4), and the deltas
+/// measured here are two to four orders of magnitude below it.
+const TOLERANCE : f32 = 0.0001;
+
+/// The recurrence state's size: 8 heads of 64 by 64.
+const STATE_VALUES : i32 = 32768;
+
+fn print_c(text : *const i8, len : i32) -> void {
+  let mut copy = Vec<u8>::with_capacity(len);
+  for i in 0..len {
+    copy.push(unsafe { text[i] } as u8);
+  }
+  let _n = unsafe { stdout_write(copy.as_mut_ptr(), len as u64) };
+}
+
+/// A `[n, 1]` device buffer of the caller's.
+fn scratch(n : i32) -> Tensor<f32, [?, ?], Memory::GPU_HBM> {
+  return unsafe { Tensor<f32, [?, ?], Memory::GPU_HBM>::uninit([n, 1]) };
+}
+
+/// The fixture's file for `case` and `name`, as a host tensor of `n` values.
+fn fixture(case : *const i8, name : *const i8, n : i32) -> Tensor<f32, [?, ?]> {
+  let mut path = String::new();
+  unsafe {
+    path.push_c_str(fixture_dir());
+    path.push_c_str("/");
+    path.push_c_str(case);
+    path.push_c_str("_");
+    path.push_c_str(name);
+    path.push_c_str(".f32");
+  }
+  let mut f = unsafe { File::open(path.as_c_str(), OpenMode::Read()) };
+  let mut bytes = Vec<u8>::with_capacity(n * 4);
+  for i in 0..(n * 4) {
+    bytes.push(0);
+  }
+  let want_bytes = u64::from(n as u32) * 4;
+  let got = unsafe { f.read(bytes.as_mut_ptr(), want_bytes) };
+  if got != want_bytes {
+    print!("the fixture for ");
+    print_c(name, unsafe { string_length(name) });
+    print!(" is ");
+    print(got);
+    print!(" bytes, wanted ");
+    println!(i64::from(n) * 4);
+    panic("the fixture is missing or short");
+  }
+  let mut t = unsafe { Tensor<f32, [?, ?]>::uninit([n, 1]) };
+  for i in 0..n {
+    let b0 = u32::from(bytes.get(i * 4));
+    let b1 = u32::from(bytes.get(i * 4 + 1));
+    let b2 = u32::from(bytes.get(i * 4 + 2));
+    let b3 = u32::from(bytes.get(i * 4 + 3));
+    t[i][0] = f32::from_bits(b0 | (b1 * 256) | (b2 * 65536) | (b3 * 16777216));
+  }
+  return t;
+}
+
+/// The largest difference between `got` and the fixture's `name`, printed with
+/// the step's name. Stops the program above `TOLERANCE`.
+///
+/// The buffer is copied on the card into a tensor this function owns, because a
+/// transfer gives its source up and the buffer is used by the next step. The
+/// copy is made from a `[n, 1]` view of the buffer, because the recurrence
+/// state is `[8, 4096]` and reading that as `[n, 1]` would index out of bounds.
+fn compare(what : *const i8, got : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+case : *const i8, name : *const i8, n : i32) -> f32 {
+  let flat = unsafe { tensor_view_2d(got.as_mut_ptr(), n, 1) };
+  let mut shadow = scratch(n);
+  copy_inplace(&mut shadow, &flat, n);
+  let have = transfer(shadow, Memory::CPU_DRAM);
+  let want = fixture(case, name, n);
+  let mut worst = 0.0;
+  let mut worst_at = 0;
+  for i in 0..n {
+    let diff = (have[i][0] - want[i][0]).abs();
+    if diff > worst {
+      worst = diff;
+      worst_at = i;
+    }
+  }
+  print_c(what, unsafe { string_length(what) });
+  print!(" ");
+  print(worst);
+  if worst > TOLERANCE {
+    print!(" at index ");
+    print(worst_at);
+    print!(": got ");
+    print(have[worst_at][0]);
+    print!(" want ");
+    print(want[worst_at][0]);
+    println!("");
+    panic("a step of the RWKV-7 layer does not match the reference");
+  }
+  println!("");
+  return worst;
+}
+
+/// One token: the fixture's inputs in, every step of the layer compared before
+/// the next one runs.
+fn check_token(w : &Weights, layer_idx : i32, case : *const i8,
+state : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> f32 {
+  let mut worst = 0.0;
+  let h = transfer(fixture(case, "h_in", D), Memory::GPU_HBM);
+  let h_prev = transfer(fixture(case, "h_prev", D), Memory::GPU_HBM);
+  let v_first = transfer(fixture(case, "v_first", D), Memory::GPU_HBM);
+
+  // Step 1's buffers, then every later one.
+  let mut h_r = scratch(D);
+  let mut h_w = scratch(D);
+  let mut h_k = scratch(D);
+  let mut h_v = scratch(D);
+  let mut h_a = scratch(D);
+  let mut h_g = scratch(D);
+  let mut r = scratch(D);
+  let mut k_pre = scratch(D);
+  let mut k = scratch(D);
+  let mut value_pre = scratch(D);
+  let mut w_inner = scratch(W_RANK);
+  let mut w_pre = scratch(D);
+  let mut w_out = scratch(D);
+  let mut a_inner = scratch(A_RANK);
+  let mut a_pre = scratch(D);
+  let mut a_act = scratch(D);
+  let mut g_inner = scratch(G_RANK);
+  let mut g_pre = scratch(G_RANK);
+  let mut g = scratch(D);
+  let mut v_inner = scratch(V_RANK);
+  let mut v_gate = scratch(D);
+  let mut value = scratch(D);
+  let mut kk = scratch(D);
+  let mut o = scratch(D);
+  let mut gn = scratch(D);
+  let mut y = scratch(D);
+  let mut out = scratch(D);
+
+  rwkv7_step_shift(w, layer_idx, &h, &h_prev, &mut h_r, &mut h_w,
+  &mut h_k, &mut h_v, &mut h_a, &mut h_g);
+  let mut d = compare("step 1 h_r", &mut h_r, case, "h_r", D);
+  if d > worst {
+    worst = d;
+  }
+  d = compare("step 1 h_w", &mut h_w, case, "h_w", D);
+  if d > worst {
+    worst = d;
+  }
+  d = compare("step 1 h_k", &mut h_k, case, "h_k", D);
+  if d > worst {
+    worst = d;
+  }
+  d = compare("step 1 h_v", &mut h_v, case, "h_v", D);
+  if d > worst {
+    worst = d;
+  }
+  d = compare("step 1 h_a", &mut h_a, case, "h_a", D);
+  if d > worst {
+    worst = d;
+  }
+  d = compare("step 1 h_g", &mut h_g, case, "h_g", D);
+  if d > worst {
+    worst = d;
+  }
+
+  rwkv7_step_project(w, layer_idx, &h_r, &h_w, &h_k, &h_v, &h_a, &h_g,
+  &mut r, &mut k_pre, &mut value_pre, &mut w_inner, &mut w_pre, &mut a_inner,
+  &mut a_pre, &mut a_act, &mut g_inner, &mut g_pre, &mut g, &mut v_inner,
+  &mut v_gate);
+  d = compare("step 2 r", &mut r, case, "r", D);
+  if d > worst {
+    worst = d;
+  }
+  d = compare("step 2 k_pre", &mut k_pre, case, "k_pre", D);
+  if d > worst {
+    worst = d;
+  }
+  d = compare("step 2 v_pre", &mut value_pre, case, "v_pre", D);
+  if d > worst {
+    worst = d;
+  }
+  d = compare("step 2 w_pre", &mut w_pre, case, "w_pre", D);
+  if d > worst {
+    worst = d;
+  }
+  d = compare("step 2 a_pre", &mut a_pre, case, "a_pre", D);
+  if d > worst {
+    worst = d;
+  }
+  d = compare("step 2 g", &mut g, case, "g", D);
+  if d > worst {
+    worst = d;
+  }
+  if layer_idx != 0 {
+    d = compare("step 2 v_gate", &mut v_gate, case, "v_gate_pre", D);
+    if d > worst {
+      worst = d;
+    }
+  }
+
+  rwkv7_step_gates(w, layer_idx, &v_first, &w_pre, &mut w_out, &value_pre,
+  &v_gate, &mut value, &k_pre, &mut kk, &a_act, &mut k);
+  d = compare("step 3 decay", &mut w_out, case, "w_decay", D);
+  if d > worst {
+    worst = d;
+  }
+  d = compare("step 4 value", &mut value, case, "v_lerp", D);
+  if d > worst {
+    worst = d;
+  }
+  d = compare("step 5 kk", &mut kk, case, "kk", D);
+  if d > worst {
+    worst = d;
+  }
+  d = compare("step 5 k_post", &mut k, case, "k_post", D);
+  if d > worst {
+    worst = d;
+  }
+
+  rwkv7_step_recurrence(&r, &k, &value, &kk, &a_act, &w_out, &mut o, state);
+  d = compare("step 6 o", &mut o, case, "o_pre_gn", D);
+  if d > worst {
+    worst = d;
+  }
+  d = compare("step 6 state", state, case, "state_out", STATE_VALUES);
+  if d > worst {
+    worst = d;
+  }
+
+  rwkv7_step_output(w, layer_idx, &o, &mut gn, &r, &k, &value, &g, &mut y,
+  &mut out);
+  d = compare("step 7 gn", &mut gn, case, "gn_out", D);
+  if d > worst {
+    worst = d;
+  }
+  d = compare("step 8 y", &mut y, case, "y_pre_op", D);
+  if d > worst {
+    worst = d;
+  }
+  d = compare("step 8 out", &mut out, case, "out", D);
+  if d > worst {
+    worst = d;
+  }
+  if rwkv7_publishes_v_first(layer_idx) {
+    d = compare("step 4 v_first out", &mut value_pre, case, "v_first_out", D);
+    if d > worst {
+      worst = d;
+    }
+  }
+  return worst;
+}
+
+/// The two carries the two-token check relies on, as the reference itself left
+/// them: token 1's entering state is token 0's leaving state, and token 1's
+/// previous input is token 0's `ln1(x)`.
+fn check_carry(case0 : *const i8, case1 : *const i8) -> void {
+  let a = fixture(case0, "state_out", STATE_VALUES);
+  let b = fixture(case1, "state_in", STATE_VALUES);
+  let mut worst = 0.0;
+  for i in 0..STATE_VALUES {
+    let diff = (a[i][0] - b[i][0]).abs();
+    if diff > worst {
+      worst = diff;
+    }
+  }
+  print!("reference carry, state ");
+  println!(worst);
+  let c = fixture(case0, "h_in", D);
+  let d = fixture(case1, "h_prev", D);
+  let mut worst_h = 0.0;
+  for i in 0..D {
+    let diff = (c[i][0] - d[i][0]).abs();
+    if diff > worst_h {
+      worst_h = diff;
+    }
+  }
+  print!("reference carry, previous input ");
+  println!(worst_h);
+}
+
+fn main() -> i32 {
+  let w = load_weights(checkpoint());
+  check_carry("layer2_t0", "layer2_t1");
+  let mut worst = 0.0;
+  // Token 1 continues on whatever token 0 left, so the two calls share a state.
+  let mut state = rwkv7_state_new();
+  let mut d = check_token(&w, 2, "layer2_t0", &mut state);
+  if d > worst {
+    worst = d;
+  }
+  d = check_token(&w, 2, "layer2_t1", &mut state);
+  if d > worst {
+    worst = d;
+  }
+
+  check_carry("layer0_t0", "layer0_t1");
+  state = rwkv7_state_new();
+  d = check_token(&w, 0, "layer0_t0", &mut state);
+  if d > worst {
+    worst = d;
+  }
+  d = check_token(&w, 0, "layer0_t1", &mut state);
+  if d > worst {
+    worst = d;
+  }
+  print!("worst difference over both layers and both tokens: ");
+  println!(worst);
+  return 0;
+}
