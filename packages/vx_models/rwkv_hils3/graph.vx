@@ -359,14 +359,19 @@ out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
   matvec_64_512(cal_inner, &unsafe {
     tensor_view_2d(weights_ptr(w, layer, "attn.q_cal_down.weight"), 64, D)
   }, &h_vec);
-  matvec_512_64(q_cal, &unsafe {
+  // The product's output is `[D, 1]`, not the head-split tensor: `matvec`
+  // writes `out[i][0]` for every `i` in `0..D`, which on a
+  // `[HEADS, HEAD_WIDTH]` tensor is row `i` of column 0 -- rows are
+  // `HEAD_WIDTH` elements apart, so all but the first `HEADS` stores land past
+  // the buffer's end and the buffer mostly keeps its old contents.
+  let mut q_cal_flat = unsafe { tensor_view_2d(q_cal.as_mut_ptr(), D, 1) };
+  matvec_512_64(&mut q_cal_flat, &unsafe {
     tensor_view_2d(weights_ptr(w, layer, "attn.q_cal_up.weight"), D, 64)
   }, cal_inner);
   // `q_cal = q + up(down(h))` (spec section 4.3): the product above replaces
   // `q_cal`, so the rotated query is added back in.
-  let mut q_added = unsafe { tensor_view_2d(q_cal.as_mut_ptr(), D, 1) };
   let mut hq_flat = unsafe { tensor_view_2d(hq.as_mut_ptr(), D, 1) };
-  add_512(&mut q_added, &hq_flat);
+  add_512(&mut q_cal_flat, &hq_flat);
 
   // The cache, before anything scores: a query attends itself (spec 6.5).
   hils_step_cache_put(k_slab, v_slab, hk, hv, pos);
