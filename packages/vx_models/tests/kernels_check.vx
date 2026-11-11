@@ -265,9 +265,14 @@ fn main() -> i32 {
   let mut gww = unsafe {
     Tensor<f32, [?, ?], Memory::GPU_HBM>::uninit([1, 2])
   };
-  hils_weights(&mut gwc, &mut gww, &glg, &gsc, 1, 2, 2, 2);
+  let mut gsh = unsafe {
+    Tensor<f32, [?, ?], Memory::GPU_HBM>::uninit([1, 1])
+  };
+  hils_weights(&mut gwc, &mut gww, &mut gsh, &glg, &gsc, 1, 2, 2, 2);
   let wc = transfer(gwc, Memory::CPU_DRAM);
   let ww = transfer(gww, Memory::CPU_DRAM);
+  let sh = transfer(gsh, Memory::CPU_DRAM);
+  expect("hils_weights_shift", sh[0][0], 2.0);
   expect_at("hils_weights_chunk", &wc, 0, 0, 0.084996897);
   expect_at("hils_weights_chunk", &wc, 0, 1, 0.23104552);
   expect_at("hils_weights_chunk", &wc, 0, 2, 0.12306704);

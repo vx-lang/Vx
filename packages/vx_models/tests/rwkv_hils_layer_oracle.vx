@@ -1,0 +1,551 @@
+//===- rwkv_hils_layer_oracle.vx - one HiLS layer against the Python ---*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+//
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// Runs one HiLS layer of rwkv-hils-3 (index 3, the first of the run) over a real
+// prompt one token at a time through its K/V cache, and compares every step
+// against the reference implementation's own eager path. `rwkv_hils3/hils_oracle.py`
+// runs the Python on the CPU and writes every value to disk as raw fp32, taking
+// each one from the reference's own modules and hooks, so nothing here
+// reimplements the arithmetic under test.
+//
+// Generate the fixture first, with a Python that has torch and safetensors:
+//
+//   python3 packages/vx_models/rwkv_hils3/hils_oracle.py /tmp/rwkv_hils_layer_oracle
+//
+// then run this program from the repository root:
+//
+//   vxc packages/vx_models/tests/rwkv_hils_layer_oracle.vx \
+//       --package vx_models=packages/vx_models \
+//       --machine fleet/arc-a770.vx --host default --run
+//
+// A full pass runs 3203 positions through the layer, every one of them compared,
+// and on this compiler each step runs on the host rather than from a device
+// image (see the note in `hils.vx`), so a run takes about eight minutes. That is
+// the price of checking every position instead of sampling.
+//
+// The two cases are the same prompt at two lengths: 1600 positions, which is 25
+// complete chunks, and 1603, which is the same 25 plus a 3-position tail. The
+// cache summarises a chunk only when it completes, so the tail chunk is never
+// summarised here while the reference's full-sequence path summarises it padded.
+// A partial chunk is never a candidate, so the two agree on every value a query
+// can read (spec section 10.4), and the check compares the complete chunks.
+//
+// What each step is, and where its expected numbers come from:
+//
+//   project    `q_proj`/`k_proj`/`v_proj`, from forward hooks on those modules
+//   hope       `q` and `k` after the rotation, from the `hope` module itself
+//   calibrate  `q + up(down(h))`, from a wrapper round `_calibrated`
+//   summaries  one chunk's `k_sum` and `b_sum`, from a wrapper round `_summaries`
+//   scores     every chunk's score, from the tensor `_select` hands `torch.topk`
+//   topk       the winners, from what `_select` returned
+//   logits     `0.125 * q . k` at each gathered position, recorded inside the
+//              reference's forward, compared only where it kept the slot
+//   weights    the shift and both branches' weights, recorded the same way
+//   attended   the mix before `o_proj`, i.e. the input of the `o_proj` module
+//   out        the layer's return value
+import vx_models::rwkv_hils3::hils;
+import vx_models::rwkv_hils3::kernels;
+import vx_models::rwkv_hils3::loader;
+import std::fs;
+import std::io;
+import std::string;
+import std::vec;
+import core::convert;
+import core::num;
+
+Memory GPU_HBM {
+  within: Memory::CPU_DRAM, capacity: 12 GiB, bandwidth: 560 GB/s, managed: cached
+}
+Topology Arc {
+  arch: spirv64,
+  memory: Memory::GPU_HBM,
+  visible: [Memory::GPU_HBM],
+  transfer Memory::CPU_DRAM -> Memory::GPU_HBM : 31.5 GB/s,
+  transfer Memory::GPU_HBM -> Memory::CPU_DRAM : 31.5 GB/s
+}
+
+/// Layer 3 is the first HiLS layer of the run (spec section 1).
+const LAYER : i32 = 3;
+
+/// The gathered positions per query: sixteen selected chunks and the longest
+/// possible window (spec section 4.6).
+const COLUMNS : i32 = 16 * 64 + 575;
+
+/// How many sampled queries each case's fixture holds, one row each.
+const SAMPLE_ROWS : i32 = 12;
+
+/// The largest difference this program accepts. The reference's own tests call
+/// 1e-5 on logits "the same implementation" and 1e-3 "structurally right"
+/// (spec section 8.4).
+const TOLERANCE : f32 = 0.0001;
+
+/// Below this a stored score is `-inf`: a slot with no chunk behind it.
+const NEG_INFINITY_LIMIT : f32 = 0.0 - 1000000000.0;
+
+fn fixture_dir() -> *const i8 {
+  return "/tmp/rwkv_hils_layer_oracle";
+}
+
+fn checkpoint() -> *const i8 {
+  return "/home/violetw/projects/nonsequitor/hils/rwkv-hils-3/release/rwkv-hils-3-m10/model.safetensors";
+}
+
+fn print_c(text : *const i8, len : i32) -> void {
+  let mut copy = Vec<u8>::with_capacity(len);
+  for i in 0..len {
+    copy.push(unsafe { text[i] } as u8);
+  }
+  let _n = unsafe { stdout_write(copy.as_mut_ptr(), len as u64) };
+}
+
+/// The fixture's file for `case` and `name`, as a host tensor of `n` values.
+fn fixture(case : *const i8, name : *const i8, n : i32) -> Tensor<f32, [?, ?]> {
+  let mut path = String::new();
+  unsafe {
+    path.push_c_str(fixture_dir());
+    path.push_c_str("/");
+    path.push_c_str(case);
+    path.push_c_str("_");
+    path.push_c_str(name);
+    path.push_c_str(".f32");
+  }
+  let mut f = unsafe { File::open(path.as_c_str(), OpenMode::Read()) };
+  let mut bytes = Vec<u8>::with_capacity(n * 4);
+  for i in 0..(n * 4) {
+    bytes.push(0);
+  }
+  let want_bytes = u64::from(n as u32) * 4;
+  let got = unsafe { f.read(bytes.as_mut_ptr(), want_bytes) };
+  if got != want_bytes {
+    print!("the fixture for ");
+    print_c(name, unsafe { string_length(name) });
+    print!(" is ");
+    print(got);
+    print!(" bytes, wanted ");
+    println!(i64::from(n) * 4);
+    panic("the fixture is missing or short");
+  }
+  let mut t = unsafe { Tensor<f32, [?, ?]>::uninit([n, 1]) };
+  for i in 0..n {
+    let b0 = u32::from(bytes.get(i * 4));
+    let b1 = u32::from(bytes.get(i * 4 + 1));
+    let b2 = u32::from(bytes.get(i * 4 + 2));
+    let b3 = u32::from(bytes.get(i * 4 + 3));
+    t[i][0] = f32::from_bits(b0 | (b1 * 256) | (b2 * 65536) | (b3 * 16777216));
+  }
+  return t;
+}
+
+/// The same file as a `[rows, cols]` host tensor: every fixture is one run of
+/// values whose meaning is its shape.
+fn fixture_2d(case : *const i8, name : *const i8, rows : i32,
+cols : i32) -> Tensor<f32, [?, ?]> {
+  let flat = fixture(case, name, rows * cols);
+  let mut t = unsafe { Tensor<f32, [?, ?]>::uninit([rows, cols]) };
+  for i in 0..rows {
+    for j in 0..cols {
+      t[i][j] = flat[i * cols + j][0];
+    }
+  }
+  return t;
+}
+
+fn device_buffer(rows : i32, cols : i32) -> Tensor<f32, [?, ?], Memory::GPU_HBM> {
+  return unsafe { Tensor<f32, [?, ?], Memory::GPU_HBM>::uninit([rows, cols]) };
+}
+
+/// `got`'s `n` values read back as a flat `[n, 1]` run.
+///
+/// The copy exists because a transfer gives its source up and these buffers are
+/// reused by the next step.
+fn read_flat(got : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+n : i32) -> Tensor<f32, [?, ?]> {
+  let flat = unsafe { tensor_view_2d(got.as_mut_ptr(), n, 1) };
+  let mut shadow = device_buffer(n, 1);
+  copy_inplace(&mut shadow, &flat, n);
+  return transfer(shadow, Memory::CPU_DRAM);
+}
+
+/// `got`'s `rows` by `cols` values read back with their shape, so a buffer
+/// wider than the part being compared still indexes correctly.
+fn read_rows(got : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>, rows : i32,
+cols : i32) -> Tensor<f32, [?, ?]> {
+  let flat = read_flat(got, rows * cols);
+  let mut t = unsafe { Tensor<f32, [?, ?]>::uninit([rows, cols]) };
+  for i in 0..rows {
+    for j in 0..cols {
+      t[i][j] = flat[i * cols + j][0];
+    }
+  }
+  return t;
+}
+
+/// Keep the running worst difference for one step, and stop the program when a
+/// difference is over the tolerance.
+fn note(worst : &mut Tensor<f32, [11]>, step : i32, what : *const i8,
+diff : f32, at : i32, got : f32, want : f32) -> void {
+  if diff > worst[step] {
+    worst[step] = diff;
+  }
+  if diff > TOLERANCE {
+    print_c(what, unsafe { string_length(what) });
+    print!(" differs by ");
+    print(diff);
+    print!(" at index ");
+    print(at);
+    print!(": got ");
+    print(got);
+    print(" want ");
+    println!(want);
+    panic("a step of the HiLS layer does not match the reference");
+  }
+}
+
+/// A per-token 512-wide vector: the buffer's flat order and the fixture row's
+/// are the same run, because a head split is not a reordering.
+fn check_token_row(worst : &mut Tensor<f32, [11]>, step : i32,
+what : *const i8, got : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>, n : i32,
+want : &Tensor<f32, [?, ?]>, row : i32) -> void {
+  let have = read_flat(got, n);
+  for i in 0..n {
+    let diff = (have[i][0] - want[row][i]).abs();
+    note(worst, step, what, diff, i, have[i][0], want[row][i]);
+  }
+}
+
+/// A `[heads, columns]` buffer against a `[heads, total]` fixture: `have[h][from + i]`
+/// against `want[h][base + i]`.
+///
+/// `from` is zero for a buffer that holds one token or one query and
+/// `chunk * HEAD_WIDTH` for one that holds every chunk, where the two sides move
+/// together. `columns` is the buffer's own row width, which can be wider than the
+/// part being compared.
+fn check_heads(worst : &mut Tensor<f32, [11]>, step : i32, what : *const i8,
+got : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>, columns : i32, from : i32,
+count : i32, want : &Tensor<f32, [?, ?]>, base : i32) -> void {
+  let have = read_rows(got, 8, columns);
+  for h in 0..8 {
+    for i in 0..count {
+      let diff = (have[h][from + i] - want[h][base + i]).abs();
+      note(worst, step, what, diff, h * count + i, have[h][from + i],
+      want[h][base + i]);
+    }
+  }
+}
+
+/// The same, for a fixture whose entries can be `-inf` because a slot holds no
+/// chunk. A slot the reference left empty must be `-inf` here too, and the
+/// difference of two infinities is not a number to compare.
+fn check_heads_with_inf(worst : &mut Tensor<f32, [11]>, step : i32,
+what : *const i8, got : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>, columns : i32,
+count : i32, want : &Tensor<f32, [?, ?]>, base : i32) -> void {
+  let have = read_rows(got, 8, columns);
+  for h in 0..8 {
+    for i in 0..count {
+      let expected = want[h][base + i];
+      if expected < NEG_INFINITY_LIMIT {
+        if have[h][i] > NEG_INFINITY_LIMIT {
+          print_c(what, unsafe { string_length(what) });
+          print!(" head ");
+          print(h);
+          print(" slot ");
+          print(i);
+          print(": the reference has no candidate and this has ");
+          println!(have[h][i]);
+          panic("a slot the reference left empty holds a score here");
+        }
+      } else {
+        let diff = (have[h][i] - expected).abs();
+        note(worst, step, what, diff, h * count + i, have[h][i], expected);
+      }
+    }
+  }
+}
+
+/// The chunk ids the selection picked. Only the slots with a chunk behind them
+/// are compared: the reference's `torch.topk` leaves an arbitrary id in an empty
+/// slot (spec section 10.2), while this layer leaves -1.
+fn check_indices(worst : &mut Tensor<f32, [11]>, what : *const i8,
+got : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>, slots : i32,
+want : &Tensor<f32, [?, ?]>, want_score : &Tensor<f32, [?, ?]>,
+base : i32) -> void {
+  let have = read_rows(got, 8, slots);
+  for h in 0..8 {
+    for s in 0..slots {
+      if want_score[h][base + s] > NEG_INFINITY_LIMIT {
+        if have[h][s] != want[h][base + s] {
+          print_c(what, unsafe { string_length(what) });
+          print!(" head ");
+          print(h);
+          print(" slot ");
+          print(s);
+          print(": this layer picked chunk ");
+          print(have[h][s]);
+          print(" and the reference picked ");
+          println!(want[h][base + s]);
+          panic("the selection does not match the reference's");
+        }
+      } else if have[h][s] >= 0.0 {
+        print_c(what, unsafe { string_length(what) });
+        print!(" head ");
+        print(h);
+        print(" slot ");
+        print(s);
+        print(": an empty slot holds chunk ");
+        println!(have[h][s]);
+        panic("an empty selection slot names a chunk");
+      }
+    }
+  }
+}
+
+/// The token logits, only where the gathered position is real: a masked slot
+/// holds `-inf` here and the reference's unused gather there, so the two are not
+/// comparable in that slot and are not compared.
+fn check_logits(worst : &mut Tensor<f32, [11]>, what : *const i8,
+logits : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+pos : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+want : &Tensor<f32, [?, ?]>, row : i32) -> void {
+  let have = read_rows(logits, 8, COLUMNS);
+  let places = read_rows(pos, 8, COLUMNS);
+  for h in 0..8 {
+    for j in 0..COLUMNS {
+      if places[h][j] < 0.0 {
+        if have[h][j] > NEG_INFINITY_LIMIT {
+          print!("a masked gathered position at head ");
+          print(h);
+          print(" column ");
+          print(j);
+          print(" holds ");
+          println!(have[h][j]);
+          panic("a masked gathered position has a logit");
+        }
+      } else {
+        let diff = (have[h][j] - want[h][row * COLUMNS + j]).abs();
+        note(worst, 7, what, diff, h * COLUMNS + j, have[h][j],
+        want[h][row * COLUMNS + j]);
+      }
+    }
+  }
+}
+
+/// The window's length at every position, against the reference's own mask.
+fn check_window_length(what : *const i8, t : i32,
+want : &Tensor<f32, [?, ?]>) -> void {
+  let mine = hils_window_length(t);
+  let theirs = want[t][0] as i32;
+  if mine != theirs {
+    print_c(what, unsafe { string_length(what) });
+    print!(" at position ");
+    print(t);
+    print(": this layer's window is ");
+    print(mine);
+    print(" long and the reference's is ");
+    println!(theirs);
+    panic("the local window's length does not match the reference");
+  }
+}
+
+fn print_step(label : *const i8, value : f32) -> void {
+  print_c(label, unsafe { string_length(label) });
+  println!(value);
+}
+
+/// One case: the whole prompt, one token at a time, every step compared before
+/// the next one runs.
+fn run_case(w : &Weights, case : *const i8, tokens : i32) -> void {
+  let chunks = hils_chunk_count(tokens);
+  let slots = hils_slots(chunks);
+  let complete = tokens / 64;
+  print_c(case, unsafe { string_length(case) });
+  print!(": ");
+  print(tokens);
+  print(" positions, ");
+  print(chunks);
+  print(" chunks (");
+  print(complete);
+  print(" complete), ");
+  print(slots);
+  println!(" selection slots");
+
+  let want_window_len = fixture_2d(case, "window_len", tokens, 1);
+  let samples = fixture_2d(case, "samples", SAMPLE_ROWS, 1);
+  let want_q_head = fixture_2d(case, "q_head", tokens, 512);
+  let want_k_head = fixture_2d(case, "k_head", tokens, 512);
+  let want_q = fixture_2d(case, "q", 8, tokens * 64);
+  let want_k = fixture_2d(case, "k", 8, tokens * 64);
+  let want_v = fixture_2d(case, "v", 8, tokens * 64);
+  let want_q_cal = fixture_2d(case, "q_cal", 8, tokens * 64);
+  let want_k_sum = fixture_2d(case, "k_sum", 8, complete * 64);
+  let want_b_sum = fixture_2d(case, "b_sum", 8, complete);
+  let want_scores = fixture_2d(case, "all_scores", 8, tokens * chunks);
+  let want_top = fixture_2d(case, "scores", 8, tokens * slots);
+  let want_index = fixture_2d(case, "indices", 8, tokens * slots);
+  let want_attn = fixture_2d(case, "attn_out", tokens, 512);
+  let want_out = fixture_2d(case, "out", tokens, 512);
+  let want_logits = fixture_2d(case, "logits_samples", 8,
+  SAMPLE_ROWS * COLUMNS);
+  let want_chunk_w = fixture_2d(case, "chunk_w_samples", 8, SAMPLE_ROWS * 1024);
+  let want_window_w = fixture_2d(case, "window_w_samples", 8, SAMPLE_ROWS * 575);
+  let want_shift = fixture_2d(case, "shift_samples", 8, SAMPLE_ROWS);
+
+  // The layer input, on the card: one row per position, `ln1(x)` of layer 3.
+  let mut h = transfer(fixture_2d(case, "h_in", tokens, 512), Memory::GPU_HBM);
+
+  // The cache (spec section 4.7): keys and values at every position up to the
+  // model's limit, and one summary per complete chunk.
+  let mut k_slab = device_buffer(8, 8192 * 64);
+  let mut v_slab = device_buffer(8, 8192 * 64);
+  let mut k_sum = device_buffer(8, chunks * 64);
+  let mut b_sum = device_buffer(8, chunks);
+  let mut probs = device_buffer(8, 64);
+
+  let mut q_head = device_buffer(8, 64);
+  let mut k_head = device_buffer(8, 64);
+  let mut v = device_buffer(8, 64);
+  let mut q = device_buffer(8, 64);
+  let mut k = device_buffer(8, 64);
+  let mut q_cal = device_buffer(8, 64);
+  let mut inner = device_buffer(64, 1);
+  let mut scores = device_buffer(8, chunks);
+  let mut sel_score = device_buffer(8, 16);
+  let mut sel_index = device_buffer(8, 16);
+  let mut pos = device_buffer(8, COLUMNS);
+  let mut kg = device_buffer(8, COLUMNS * 64);
+  let mut vg = device_buffer(8, COLUMNS * 64);
+  let mut logits = device_buffer(8, COLUMNS);
+  let mut chunk_w = device_buffer(8, 16 * 64);
+  let mut window_w = device_buffer(8, 575);
+  let mut shift = device_buffer(8, 1);
+  let mut attended = device_buffer(8, 64);
+  let mut out = device_buffer(512, 1);
+
+  // The rotation's angles, from the checkpoint's own `hope.inv_freq` (spec
+  // section 2.2: 25 frequencies, so the first 50 of the 64 channels rotate).
+  let mut cos_t = device_buffer(tokens, 25);
+  let mut sin_t = device_buffer(tokens, 25);
+  let inv_freq = unsafe {
+    tensor_view_2d(weights_ptr(w, LAYER, "attn.hope.inv_freq"), 25, 1)
+  };
+  hils_hope_table(&mut cos_t, &mut sin_t, &inv_freq, tokens);
+
+  let mut worst = Tensor<f32, [11]>::fill(0.0);
+  for t in 0..tokens {
+    hils_step_project(&mut q_head, &mut k_head, &mut v, &h, &unsafe {
+      tensor_view_2d(weights_ptr(w, LAYER, "attn.q_proj.weight"), 512, 512)
+    }, &unsafe {
+      tensor_view_2d(weights_ptr(w, LAYER, "attn.k_proj.weight"), 512, 512)
+    }, &unsafe {
+      tensor_view_2d(weights_ptr(w, LAYER, "attn.v_proj.weight"), 512, 512)
+    }, t);
+    check_token_row(&mut worst, 0, "project q", &mut q_head, 512, &want_q_head, t);
+    check_token_row(&mut worst, 0, "project k", &mut k_head, 512, &want_k_head, t);
+    check_heads(&mut worst, 2, "project v", &mut v, 64, 0, 64, &want_v, t * 64);
+
+    hils_step_hope(&mut q, &mut k, &q_head, &k_head, &cos_t, &sin_t, t);
+    check_heads(&mut worst, 1, "hope q", &mut q, 64, 0, 64, &want_q, t * 64);
+    check_heads(&mut worst, 1, "hope k", &mut k, 64, 0, 64, &want_k, t * 64);
+
+    hils_step_cal_down(&mut inner, &unsafe {
+      tensor_view_2d(weights_ptr(w, LAYER, "attn.q_cal_down.weight"), 64, 512)
+    }, &h, t);
+    hils_step_cal_up(&mut q_cal, &q, &unsafe {
+      tensor_view_2d(weights_ptr(w, LAYER, "attn.q_cal_up.weight"), 512, 64)
+    }, &inner);
+    check_heads(&mut worst, 3, "calibrate", &mut q_cal, 64, 0, 64, &want_q_cal,
+    t * 64);
+
+    // The cache: this position's key and value first, then the chunk it
+    // completes (spec section 6.5). A query never reads the summary of a chunk
+    // it is inside, because the summary only exists after that chunk's last
+    // position has been written.
+    hils_step_cache_put(&mut k_slab, &mut v_slab, &k, &v, t);
+    if (t + 1) % 64 == 0 {
+      let chunk = (t + 1) / 64 - 1;
+      hils_step_summarise(&mut k_sum, &mut b_sum, &mut probs, &k_slab,
+      &unsafe {
+        tensor_view_2d(weights_ptr(w, LAYER, "attn.shared_query"), 8, 64)
+      }, chunk, 64);
+      check_heads(&mut worst, 4, "summary", &mut k_sum, chunks * 64,
+      chunk * 64, 64, &want_k_sum, chunk * 64);
+      check_heads(&mut worst, 4, "summary entropy", &mut b_sum, chunks, chunk, 1,
+      &want_b_sum, chunk);
+    }
+
+    hils_step_scores(&mut scores, &q_cal, &k_sum, &b_sum, t, chunks);
+    check_heads_with_inf(&mut worst, 5, "scores", &mut scores, chunks, chunks,
+    &want_scores, t * chunks);
+
+    hils_step_topk(&mut sel_score, &mut sel_index, &scores, t, slots);
+    check_heads_with_inf(&mut worst, 6, "topk score", &mut sel_score, 16, slots,
+    &want_top, t * slots);
+    check_indices(&mut worst, "topk index", &mut sel_index, slots, &want_index,
+    &want_top, t * slots);
+
+    check_window_length("window length", t, &want_window_len);
+
+    // Gather, dot, mask. The dot product and the weighting are two of the
+    // kernels the whole model shares, so they are called by name from
+    // `kernels.vx`: a function here that called them would be a second call
+    // hop, and this compiler drops a kernel's write through one.
+    hils_step_positions(&mut pos, &sel_index, t, slots);
+    hils_step_gather(&mut kg, &mut vg, &k_slab, &v_slab, &pos, COLUMNS);
+    hils_logits(&mut logits, &q, &kg, 8, 64, COLUMNS, 0.125);
+    hils_step_mask(&mut logits, &pos, COLUMNS);
+    hils_weights(&mut chunk_w, &mut window_w, &mut shift, &logits, &sel_score,
+    8, 64, hils_window_length(t), slots);
+
+    // The sampled queries are the ones the fixture holds the whole gathered
+    // logits and both branches' weights for.
+    for row in 0..SAMPLE_ROWS {
+      if (samples[row][0] as i32) == t {
+        check_logits(&mut worst, "logits", &mut logits, &mut pos, &want_logits,
+        row);
+        check_heads(&mut worst, 8, "chunk weight", &mut chunk_w, 1024, 0,
+        slots * 64, &want_chunk_w, row * 1024);
+        check_heads(&mut worst, 8, "window weight", &mut window_w, 575, 0,
+        hils_window_length(t), &want_window_w, row * 575);
+        check_heads(&mut worst, 8, "shift", &mut shift, 1, 0, 1, &want_shift, row);
+      }
+    }
+
+    hils_step_attend(&mut attended, &chunk_w, &window_w, &vg, t, slots);
+    check_token_row(&mut worst, 9, "attended", &mut attended, 512, &want_attn, t);
+
+    hils_step_out_proj(&mut out, &unsafe {
+      tensor_view_2d(weights_ptr(w, LAYER, "attn.o_proj.weight"), 512, 512)
+    }, &attended);
+    check_token_row(&mut worst, 10, "out", &mut out, 512, &want_out, t);
+  }
+
+  print_step("  worst difference, projections ", worst[0]);
+  print_step("  worst difference, HoPE        ", worst[1]);
+  print_step("  worst difference, value       ", worst[2]);
+  print_step("  worst difference, calibration ", worst[3]);
+  print_step("  worst difference, summaries   ", worst[4]);
+  print_step("  worst difference, scores      ", worst[5]);
+  print_step("  worst difference, top-k       ", worst[6]);
+  print_step("  worst difference, logits      ", worst[7]);
+  print_step("  worst difference, weights     ", worst[8]);
+  print_step("  worst difference, attended    ", worst[9]);
+  print_step("  worst difference, layer out   ", worst[10]);
+}
+
+fn main() -> i32 {
+  let w = load_weights(checkpoint());
+  print!("weights on the card: ");
+  println!(w.device_bytes());
+  if !hils_is_hils_layer(LAYER) {
+    panic("layer 3 is not a HiLS layer in this checkpoint");
+  }
+  run_case(&w, "t1600", 1600);
+  run_case(&w, "t1603", 1603);
+  println!("every step of the HiLS layer matches the reference");
+  return 0;
+}

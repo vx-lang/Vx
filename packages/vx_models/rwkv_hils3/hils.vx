@@ -1,0 +1,559 @@
+//===- hils.vx - one HiLS layer of rwkv-hils-3 --------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// Spec section 4, for one token: the projections and HoPE (4.1), the chunk
+// summaries (4.2), the low-rank query calibration (4.3), the candidate chunks
+// and the Top-K (4.4), the chunk-aligned local window (4.5), and the two
+// denominators and single shared shift that combine them (4.6).
+//
+// A HiLS layer has no recurrence. What it keeps is a cache (spec section 4.7):
+//
+//   * `k_slab` and `v_slab`, `(HEADS, max_seq_len * HEAD_WIDTH)` fp32: the
+//     post-HoPE keys and the values at their absolute positions. 16 MiB each.
+//   * `k_sum` and `b_sum`: the summary and entropy of every *complete* chunk,
+//     indexed by chunk id. A chunk is summarised when its last position
+//     arrives, never before, and a partial chunk is never summarised at all --
+//     it cannot be selected (spec section 10.4), so summarising it would be
+//     work that no query can read.
+//   * `sum_len`, the caller's integer: `(position + 1) / CHUNK` complete
+//     chunks. It is the number of `k_sum` entries that are valid, and the only
+//     scalar the layer carries.
+//
+// Not carried: a Top-K record. The selection is per query and the next query
+// overwrites it, because the shipped model is `hils_share="full"` -- every HiLS
+// layer computes its own keys, values and selection, so no consumer follows
+// (spec section 4.7). A `reuse` or `reindex` consumer would have to keep the
+// producer's `sel_score` and `sel_index` for the whole sequence; nothing here
+// reads them, so nothing here keeps them.
+//
+// Crossing a chunk boundary changes nothing structurally: the candidate count
+// and the window's left edge are functions of the absolute position alone, so
+// the only discontinuity is at `t = W + CHUNK - 1`, where the first chunk
+// becomes selectable and retrieval begins.
+//
+// Order inside one step matters (spec section 6.5): this position's key and
+// value are written to the cache *before* anything scores, because a query
+// attends itself, and a chunk is summarised once it is complete, which happens
+// after the write. So a query never reads the summary of a chunk it is inside.
+//
+// Everything is one token wide, because that is what the cache is for: the
+// cross-chunk work is per-query and the per-query cost is
+// `k_sel * CHUNK + window` positions, not the position count.
+//
+// Why every step takes its weight views as parameters, and why the caller
+// writes `tensor_view_2d(weights_ptr(...))` out instead of calling a helper for
+// it: a function that returns a view, looked up three times for the same
+// `Weights` in one call, hands the kernel a pointer that reads as zeros -- the
+// weight matrix arrives as zeros and the projection silently comes back as
+// zeros too. `layer.vx` records the borrow facts behind a returned view. With the
+// views as arguments, a step is one call from the caller that owns the buffers,
+// which is the shape the whole port uses. It also lets a check compare each step
+// against a reference value before the next one runs, which
+// `tests/rwkv_hils_layer_oracle.vx` does.
+//
+// The buffer layouts, all rank 2 like the rest of the port:
+//
+//   h        [tokens, D]              the layer input, `ln1(x)`, one row each
+//   q_head   [HEADS, HEAD_WIDTH]      this token's query projection, head split
+//   k_head   [HEADS, HEAD_WIDTH]      the same for the key
+//   v        [HEADS, HEAD_WIDTH]      the value projection, no rotation
+//   q, k     [HEADS, HEAD_WIDTH]      after HoPE
+//   q_cal    [HEADS, HEAD_WIDTH]      the calibrated query, chunk scoring only
+//   k_slab   [HEADS, max_seq*HW]      the cache's keys, by absolute position
+//   v_slab   [HEADS, max_seq*HW]      the cache's values
+//   k_sum    [HEADS, chunks*HW]       one summary per complete chunk
+//   b_sum    [HEADS, chunks]          the summaries' entropies
+//   scores   [HEADS, chunks]          this query's score for every chunk
+//   sel_*    [HEADS, k_sel]           the Top-K: scores (-inf for an empty
+//                                     slot) and chunk ids (-1 for an empty one)
+//   pos      [HEADS, columns]         the gathered positions, -1 for a masked
+//                                     slot; `columns` = k_sel*CHUNK + MAX_LOCAL
+//   kg, vg   [HEADS, columns*HW]      the gathered keys and values
+//   logits   [HEADS, columns]         `0.125 * q . k` at each gathered position
+//   chunk_w  [HEADS, k_sel*CHUNK]     the weight of each gathered chunk token
+//   window_w [HEADS, MAX_LOCAL]       the weight of each window token
+//   attended [HEADS, HEAD_WIDTH]      the mix, before `o_proj`
+import vx_models::rwkv_hils3::kernels;
+import vx_models::rwkv_hils3::loader;
+import std::io;
+import core::num;
+
+/// The model's widths and the HiLS layer's own, from spec sections 1 and 4.
+const D : i32 = 512;
+const HEADS : i32 = 8;
+const HEAD_WIDTH : i32 = 64;
+const CHUNK : i32 = 64;
+const LOCAL_WINDOW : i32 = 512;
+const TOP_K : i32 = 16;
+const Q_CAL_RANK : i32 = 64;
+const MAX_SEQ_LEN : i32 = 8192;
+
+/// The window's longest possible length. Chunk aligned, so it can be up to
+/// `CHUNK - 1` longer than `LOCAL_WINDOW` (spec sections 4.5 and 11.6).
+const MAX_LOCAL : i32 = LOCAL_WINDOW + CHUNK - 1;
+
+/// `HEAD_WIDTH ** -0.5`, the scale on every logit and chunk score.
+const SCALE : f32 = 0.125;
+
+/// HoPE keeps the first `CUTOFF_DIM` channels rotary and leaves the rest
+/// alone. The 25 frequencies are in the checkpoint as `hope.inv_freq`; the
+/// cutoff is `2 * len(inv_freq)` (spec section 2.2).
+const FREQ_COUNT : i32 = 25;
+const CUTOFF_DIM : i32 = FREQ_COUNT * 2;
+
+/// Whether layer `i` is a HiLS layer. The order is computed from
+/// `layer_pattern`, not read from `config.json` (spec section 1).
+fn hils_is_hils_layer(i : i32) -> bool {
+  return i == 3 || i == 4 || i == 10 || i == 11;
+}
+
+/// How many chunks `tokens` positions make, i.e. `ceil(tokens / CHUNK)`.
+fn hils_chunk_count(tokens : i32) -> i32 {
+  return (tokens + CHUNK - 1) / CHUNK;
+}
+
+/// How many chunks a query has to choose from: those whose last position is at
+/// least `LOCAL_WINDOW` behind it, i.e. `c * CHUNK + CHUNK - 1 <= t - LOCAL_WINDOW`
+/// (spec section 4.4). The first retrieval is at `t = 575`.
+fn hils_candidates(t : i32) -> i32 {
+  let mut behind = t - LOCAL_WINDOW + 1;
+  if behind < 0 {
+    behind = 0;
+  }
+  return behind / CHUNK;
+}
+
+/// How many slots the selection fills, `min(TOP_K, chunks)` (spec section 4.4).
+fn hils_slots(chunks : i32) -> i32 {
+  if chunks < TOP_K {
+    return chunks;
+  }
+  return TOP_K;
+}
+
+/// The window's left edge at `t`: the largest multiple of `CHUNK` at or below
+/// `max(0, t - LOCAL_WINDOW + 1)` (spec section 4.5).
+fn hils_window_left(t : i32) -> i32 {
+  let mut behind = t - LOCAL_WINDOW + 1;
+  if behind < 0 {
+    behind = 0;
+  }
+  return (behind / CHUNK) * CHUNK;
+}
+
+/// The window's length at `t`. Not `LOCAL_WINDOW`: the left edge is rounded
+/// down to a chunk boundary, so the window is `t + 1` for the first positions
+/// and then between `LOCAL_WINDOW` and `LOCAL_WINDOW + CHUNK - 1`.
+fn hils_window_length(t : i32) -> i32 {
+  return t - hils_window_left(t) + 1;
+}
+
+/// `cos_t[i][j] = cos(i * inv_freq[j])` and the sine the same way, for
+/// positions `0 .. positions - 1`.
+///
+/// Spec section 4.1: the rotation's angles are `t * inv_freq[i]` in fp32, and
+/// the frequencies come from the checkpoint's `hope.inv_freq` buffer rather
+/// than from a formula, so this table is the reference's own numbers rather
+/// than a recomputation of them.
+fn hils_hope_table(cos_t : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+sin_t : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+inv_freq : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+positions : i32) -> void {
+  spawn on(Topology::Arc) {
+    for p in 0..positions {
+      let base = p as f32;
+      for i in 0..FREQ_COUNT {
+        let angle = base * inv_freq[i][0];
+        cos_t[p][i] = device_cos(angle);
+        sin_t[p][i] = device_sin(angle);
+      }
+    }
+  }
+}
+
+/// Step 4.1: `q_head = q_proj(h)`, `k_head = k_proj(h)`, `v = v_proj(h)`, one
+/// token, three matrices in one pass over `h`.
+///
+/// The head split is not a separate step: `(HEADS, HEAD_WIDTH)` and `(D,)` are
+/// the same run of elements. That is also why the split has to happen before the
+/// rotation (spec section 11.2) and why these buffers are already head-shaped.
+fn hils_step_project(q_head : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+k_head : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+v : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+h : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+wq : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+wk : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+wv : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+t : i32) -> void {
+  spawn on(Topology::Arc) {
+    for r in 0..D {
+      let mut qa = 0.0;
+      let mut ka = 0.0;
+      let mut va = 0.0;
+      for c in 0..D {
+        let hv = h[t][c];
+        qa += wq[r][c] * hv;
+        ka += wk[r][c] * hv;
+        va += wv[r][c] * hv;
+      }
+      q_head[r / HEAD_WIDTH][r % HEAD_WIDTH] = qa;
+      k_head[r / HEAD_WIDTH][r % HEAD_WIDTH] = ka;
+      v[r / HEAD_WIDTH][r % HEAD_WIDTH] = va;
+    }
+  }
+}
+
+/// HoPE: rotate the first `CUTOFF_DIM` channels of `q` and `k` in 25 pairs at
+/// this token's absolute position, and copy the other 14 through.
+///
+/// Spec section 4.1: the same table for every HiLS layer, applied to `q` and
+/// `k` only, never to `v`, and applied to the head-split tensor.
+fn hils_step_hope(q : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+k : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+q_head : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+k_head : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+cos_t : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+sin_t : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+t : i32) -> void {
+  spawn on(Topology::Arc) {
+    for head in 0..HEADS {
+      for i in 0..FREQ_COUNT {
+        let cs = cos_t[t][i];
+        let sn = sin_t[t][i];
+        let qr = q_head[head][2 * i];
+        let qi = q_head[head][2 * i + 1];
+        q[head][2 * i] = qr * cs - qi * sn;
+        q[head][2 * i + 1] = qr * sn + qi * cs;
+        let kr = k_head[head][2 * i];
+        let ki = k_head[head][2 * i + 1];
+        k[head][2 * i] = kr * cs - ki * sn;
+        k[head][2 * i + 1] = kr * sn + ki * cs;
+      }
+      for d in CUTOFF_DIM..HEAD_WIDTH {
+        q[head][d] = q_head[head][d];
+        k[head][d] = k_head[head][d];
+      }
+    }
+  }
+}
+
+/// Step 4.3's first half: `inner = q_cal_down(h)`, 512 -> 64, from the layer
+/// input rather than from the query (spec section 4.3's first asymmetry).
+fn hils_step_cal_down(inner : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+down : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+h : &Tensor<f32, [?, ?], Memory::GPU_HBM>, t : i32) -> void {
+  spawn on(Topology::Arc) {
+    for r in 0..Q_CAL_RANK {
+      let mut acc = 0.0;
+      for c in 0..D {
+        acc += down[r][c] * h[t][c];
+      }
+      inner[r][0] = acc;
+    }
+  }
+}
+
+/// Step 4.3's second half: `q_cal = q + up(inner)`.
+///
+/// The second asymmetry (spec sections 4.3 and 11.2): the low-rank term is added
+/// to the *already rotated* query and is not itself rotated. `q_cal` drives chunk
+/// scoring only; token-level attention uses the uncalibrated `q`.
+fn hils_step_cal_up(q_cal : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+q : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+up : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+inner : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
+  spawn on(Topology::Arc) {
+    for r in 0..D {
+      let mut acc = 0.0;
+      for i in 0..Q_CAL_RANK {
+        acc += up[r][i] * inner[i][0];
+      }
+      q_cal[r / HEAD_WIDTH][r % HEAD_WIDTH] =
+      q[r / HEAD_WIDTH][r % HEAD_WIDTH] + acc;
+    }
+  }
+}
+
+/// Write this token's key and value into the cache at their absolute position.
+///
+/// Spec section 6.5: before anything scores, because a query attends itself.
+fn hils_step_cache_put(k_slab : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+v_slab : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+k : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+v : &Tensor<f32, [?, ?], Memory::GPU_HBM>, t : i32) -> void {
+  spawn on(Topology::Arc) {
+    for head in 0..HEADS {
+      for d in 0..HEAD_WIDTH {
+        k_slab[head][t * HEAD_WIDTH + d] = k[head][d];
+        v_slab[head][t * HEAD_WIDTH + d] = v[head][d];
+      }
+    }
+  }
+}
+
+/// Summarise one complete chunk: the shared query's softmax over its 64 keys,
+/// the weighted mean of them, and the softmax's entropy.
+///
+/// Spec section 4.2, with `sq` the layer's learned `shared_query` and the keys
+/// read back out of the cache at the positions the chunk actually sits at, so
+/// the summary is position-dependent (spec section 11.3) and there is no shift
+/// trick. `probs` is scratch: the softmax's probabilities, which the weighted
+/// mean and the entropy both need.
+fn hils_step_summarise(k_sum : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+b_sum : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+probs : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+k_slab : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+sq : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+chunk : i32, valid : i32) -> void {
+  spawn on(Topology::Arc) {
+    for head in 0..HEADS {
+      let base = chunk * CHUNK;
+      let mut top = 0.0 - f32::infinity();
+      for s in 0..CHUNK {
+        if s < valid {
+          let mut acc = 0.0;
+          for d in 0..HEAD_WIDTH {
+            acc += sq[head][d] * k_slab[head][(base + s) * HEAD_WIDTH + d];
+          }
+          probs[head][s] = acc * SCALE;
+          if probs[head][s] > top {
+            top = probs[head][s];
+          }
+        } else {
+          probs[head][s] = 0.0 - f32::infinity();
+        }
+      }
+      let mut total = 0.0;
+      for s in 0..CHUNK {
+        total += device_exp(probs[head][s] - top);
+      }
+      for s in 0..CHUNK {
+        probs[head][s] = device_exp(probs[head][s] - top) / total;
+      }
+      for d in 0..HEAD_WIDTH {
+        let mut acc = 0.0;
+        for s in 0..CHUNK {
+          acc += probs[head][s] * k_slab[head][(base + s) * HEAD_WIDTH + d];
+        }
+        k_sum[head][chunk * HEAD_WIDTH + d] = acc;
+      }
+      // Entropy in nats, over the valid slots. A masked slot has probability
+      // zero and contributes `-0 * ln(1e-12)`, which is the reference's own
+      // arithmetic over the padded chunk (spec section 4.2).
+      let mut entropy = 0.0;
+      for s in 0..CHUNK {
+        entropy += (0.0 - probs[head][s])
+        * device_log(probs[head][s] + 0.000000000001);
+      }
+      b_sum[head][chunk] = entropy;
+    }
+  }
+}
+
+/// Score every chunk for this query: `0.125 * q_cal . k_sum + b_sum`.
+///
+/// Spec section 4.4. The entropy is *added* after the scaling (spec section
+/// 11.4), which is a bonus for a flat summary, not a penalty. A chunk that is
+/// not a candidate -- one not entirely `LOCAL_WINDOW` behind the query -- is
+/// `-inf`, which is how the selection and everything after it read "invalid".
+fn hils_step_scores(scores : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+q_cal : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+k_sum : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+b_sum : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+t : i32, chunks : i32) -> void {
+  let candidates = hils_candidates(t);
+  spawn on(Topology::Arc) {
+    for head in 0..HEADS {
+      for c in 0..chunks {
+        if c < candidates {
+          let mut acc = 0.0;
+          for d in 0..HEAD_WIDTH {
+            acc += q_cal[head][d] * k_sum[head][c * HEAD_WIDTH + d];
+          }
+          scores[head][c] = acc * SCALE + b_sum[head][c];
+        } else {
+          scores[head][c] = 0.0 - f32::infinity();
+        }
+      }
+    }
+  }
+}
+
+/// The Top-K of the chunk scores, by rank.
+///
+/// Spec section 4.4, and section 10.2 for the tie rule: the reference's
+/// `torch.topk` does not specify tie order, while its Triton decode kernel and
+/// the JS runtime both keep the lowest chunk id, which is the choice copied
+/// here. A candidate's rank is the number of candidates strictly above it plus
+/// the number of candidates with the same score and a lower id, so equal scores
+/// fill their slots in id order.
+///
+/// Empty slots keep `-inf` and the id `-1`. The reference's module path leaves
+/// an arbitrary index there (its scores are all `-inf`, so `topk` may order
+/// them any way) and its decode path leaves 0; `-1` says "no chunk" outright
+/// and no consumer can mistake it for chunk 0.
+fn hils_step_topk(sel_score : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+sel_index : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+scores : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+t : i32, slots : i32) -> void {
+  let candidates = hils_candidates(t);
+  spawn on(Topology::Arc) {
+    for head in 0..HEADS {
+      for s in 0..slots {
+        sel_score[head][s] = 0.0 - f32::infinity();
+        sel_index[head][s] = -1.0;
+      }
+      for c in 0..candidates {
+        let mine = scores[head][c];
+        let mut rank = 0;
+        for o in 0..candidates {
+          let other = scores[head][o];
+          if other > mine {
+            rank = rank + 1;
+          }
+          if o < c && other == mine {
+            rank = rank + 1;
+          }
+        }
+        if rank < slots {
+          sel_score[head][rank] = mine;
+          sel_index[head][rank] = c as f32;
+        }
+      }
+    }
+  }
+}
+
+/// The gathered positions: every token of every selected chunk, then the
+/// window in the order a descending scan visits it.
+///
+/// Spec section 4.5 and section 11.6: the window's left edge is a chunk
+/// boundary, so its length is `t + 1` early on and then between 512 and 575 --
+/// never exactly 512 in general, and a kernel that assumes 512 misses up to 63
+/// positions at the edge. A masked slot -- an empty Top-K slot, or a window
+/// position before the left edge -- is `-1`.
+fn hils_step_positions(pos : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+sel_index : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+t : i32, slots : i32) -> void {
+  let window_len = hils_window_length(t);
+  spawn on(Topology::Arc) {
+    for head in 0..HEADS {
+      for s in 0..slots {
+        let id = sel_index[head][s];
+        if id < 0.0 {
+          for i in 0..CHUNK {
+            pos[head][s * CHUNK + i] = -1.0;
+          }
+        } else {
+          let base = (id as i32) * CHUNK;
+          for i in 0..CHUNK {
+            pos[head][s * CHUNK + i] = (base + i) as f32;
+          }
+        }
+      }
+      for o in 0..MAX_LOCAL {
+        if o < window_len {
+          pos[head][slots * CHUNK + o] = (t - o) as f32;
+        } else {
+          pos[head][slots * CHUNK + o] = -1.0;
+        }
+      }
+    }
+  }
+}
+
+/// Step 4.6's gather: copy the keys and values at `pos` out of the cache.
+fn hils_step_gather(kg : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+vg : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+k_slab : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+v_slab : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+pos : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+columns : i32) -> void {
+  spawn on(Topology::Arc) {
+    for head in 0..HEADS {
+      for j in 0..columns {
+        let p = pos[head][j];
+        if p < 0.0 {
+          for d in 0..HEAD_WIDTH {
+            kg[head][j * HEAD_WIDTH + d] = 0.0;
+            vg[head][j * HEAD_WIDTH + d] = 0.0;
+          }
+        } else {
+          let at = ((p as i32) * HEAD_WIDTH);
+          for d in 0..HEAD_WIDTH {
+            kg[head][j * HEAD_WIDTH + d] = k_slab[head][at + d];
+            vg[head][j * HEAD_WIDTH + d] = v_slab[head][at + d];
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Step 4.6's masking: a slot whose gathered position is `-1` carries no `exp`
+/// at all, which `-inf` gives (`exp(-inf - shift) = 0`) and a copied zero would
+/// not.
+fn hils_step_mask(logits : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+pos : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+columns : i32) -> void {
+  spawn on(Topology::Arc) {
+    for head in 0..HEADS {
+      for j in 0..columns {
+        if pos[head][j] < 0.0 {
+          logits[head][j] = 0.0 - f32::infinity();
+        }
+      }
+    }
+  }
+}
+
+/// `attended[h][d] = sum_j chunk_w[h][j] * v_j + sum_j window_w[h][j] * v_j`.
+///
+/// The two sums are the two branches of spec section 4.6 with their weights
+/// already applied: a chunk token's weight carries its within-chunk
+/// denominator and its chunk's share, a window token's carries only the global
+/// one (spec section 11.5). Written as chunk tokens first, then window tokens,
+/// each ascending, which is the order the reference adds them in.
+fn hils_step_attend(attended : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+chunk_w : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+window_w : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+vg : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+t : i32, slots : i32) -> void {
+  let window_len = hils_window_length(t);
+  spawn on(Topology::Arc) {
+    for head in 0..HEADS {
+      for d in 0..HEAD_WIDTH {
+        let mut acc = 0.0;
+        for j in 0..slots * CHUNK {
+          acc += chunk_w[head][j] * vg[head][j * HEAD_WIDTH + d];
+        }
+        for j in 0..window_len {
+          acc += window_w[head][j] * vg[head][(slots * CHUNK + j) * HEAD_WIDTH + d];
+        }
+        attended[head][d] = acc;
+      }
+    }
+  }
+}
+
+/// Step 4.6's output projection, one token:
+/// `out[r][0] = sum_c o_proj[r][c] * attended[c / HEAD_WIDTH][c % HEAD_WIDTH]`.
+fn hils_step_out_proj(out_t : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+o_proj : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+attended : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
+  spawn on(Topology::Arc) {
+    for r in 0..D {
+      let mut acc = 0.0;
+      for c in 0..D {
+        acc += o_proj[r][c] * attended[c / HEAD_WIDTH][c % HEAD_WIDTH];
+      }
+      out_t[r][0] = acc;
+    }
+  }
+}
+

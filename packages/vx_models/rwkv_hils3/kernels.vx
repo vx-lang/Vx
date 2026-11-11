@@ -46,6 +46,31 @@ fn device_sigmoid(x : f32) on Topology::Arc -> f32 {
   return 1.0 / (1.0 + device_exp(0.0 - x));
 }
 
+/// `cos(x)`, `sin(x)` and `ln(x)` on the card, for the same reason as
+/// `device_exp`: `f32::cos` and friends call libm, whose constant tables are a
+/// `memref.global` the device module cannot take.
+fn device_cos(x : f32) on Topology::Arc -> f32 {
+  return mlir!( inputs : (%a = x : f32), returns : f32, dialects : ["math"]) {
+    %r = math.cos %a : f32
+    macro.yield %r : f32
+  };
+}
+
+fn device_sin(x : f32) on Topology::Arc -> f32 {
+  return mlir!( inputs : (%a = x : f32), returns : f32, dialects : ["math"]) {
+    %r = math.sin %a : f32
+    macro.yield %r : f32
+  };
+}
+
+/// `ln(x)`. Used by the chunk summary's entropy, `-sum p ln(p + 1e-12)`.
+fn device_log(x : f32) on Topology::Arc -> f32 {
+  return mlir!( inputs : (%a = x : f32), returns : f32, dialects : ["math"]) {
+    %r = math.log %a : f32
+    macro.yield %r : f32
+  };
+}
+
 /// `x[i][0] = value`, on the card.
 ///
 /// For a buffer that has to start at something other than zero.
@@ -416,8 +441,13 @@ heads : i32, width : i32, columns : i32, scale : f32) -> void {
 /// The two denominators are the part a second implementation gets wrong (spec
 /// 11.5): chunk tokens are normalised inside their chunk and then rescaled, so
 /// the chunks together own exactly `sum_c z_c / Z`.
+///
+/// `shift_out[h][0]` is the shift itself, written out because a softmax's
+/// stability constant is easy to share wrongly and impossible to see in the
+/// weights when both sides are well inside the exponent's range.
 fn hils_weights(chunks : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
 window : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+shift_out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
 logits : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
 chunk_score : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
 heads : i32, chunk_len : i32, window_len : i32,
@@ -439,6 +469,7 @@ candidates : i32) -> void {
           seen = 1;
         }
       }
+      shift_out[h][0] = shift;
 
       let mut total = 0.0;
       for c in 0..candidates {
@@ -447,33 +478,31 @@ candidates : i32) -> void {
       for j in 0..window_len {
         total += device_exp(logits[h][chunk_tokens + j] - shift);
       }
-
-      for j in 0..chunk_tokens {
-        let c = j / chunk_len;
-        let z = device_exp(chunk_score[h][c] - shift);
-        let mut chunk_mass = 0.0;
-        for t in 0..chunk_len {
-          chunk_mass += device_exp(logits[h][c * chunk_len + t] - shift);
-        }
-        let e = device_exp(logits[h][j] - shift);
-        let denom = if chunk_mass < 0.000000000001 {
-          0.000000000001
-        } else {
-          chunk_mass
-        };
-        let whole = if total < 0.000000000001 {
-          0.000000000001
-        } else {
-          total
-        };
-        chunks[h][j] = e / denom * (z / whole);
-      }
-
       let whole = if total < 0.000000000001 {
         0.000000000001
       } else {
         total
       };
+
+      // One chunk at a time: its within-chunk mass `Z_c` is the same for all of
+      // its tokens, so it is computed once and not sixty-four times.
+      for c in 0..chunk_tokens / chunk_len {
+        let z = device_exp(chunk_score[h][c] - shift);
+        let mut chunk_mass = 0.0;
+        for t in 0..chunk_len {
+          chunk_mass += device_exp(logits[h][c * chunk_len + t] - shift);
+        }
+        let denom = if chunk_mass < 0.000000000001 {
+          0.000000000001
+        } else {
+          chunk_mass
+        };
+        for t in 0..chunk_len {
+          let e = device_exp(logits[h][c * chunk_len + t] - shift);
+          chunks[h][c * chunk_len + t] = e / denom * (z / whole);
+        }
+      }
+
       for j in 0..window_len {
         window[h][j] = device_exp(logits[h][chunk_tokens + j] - shift) / whole;
       }
