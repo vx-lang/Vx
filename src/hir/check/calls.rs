@@ -837,6 +837,7 @@ impl<'a> TypeChecker<'a> {
         if self.speculating {
             return;
         }
+        self.prove_invariants_before_a_call(name, shown, args, span);
         let callee = self.env.syntax_functions.get(name).copied().or_else(|| {
             self.mono
                 .functions

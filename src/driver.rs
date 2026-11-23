@@ -2091,6 +2091,7 @@ impl CompilerDriver {
             let synth = crate::syntax::Function {
                 is_unsafe: false,
                 is_pub: false,
+                without_invariant: false,
                 name: body.name.clone(),
                 generics: vec![],
                 params: body

@@ -185,7 +185,10 @@ again at the `return`.
 
 Only code in the module can call such a function, so code outside the module never sees a broken
 value. Vx has no functions private to a module yet, because `pub fn` only exports a symbol. So
-the clause itself makes this rule: a call from another module gets an error.
+the clause itself makes this rule: a call from another module gets an error (`E8018`).
+
+A caller learns the invariant again from the `ensures` of the helper, once the prover gives a
+caller the `ensures` about a `&mut` argument (#3829).
 
 ## 5. Facts from an invariant
 

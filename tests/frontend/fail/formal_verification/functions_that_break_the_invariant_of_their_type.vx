@@ -15,7 +15,7 @@
 // - `break_held`: a field of a field of a `&mut` parameter.
 // The other functions check that facts end where they must:
 // - `broken_before_a_loop`: the invariant does not hold where the loop starts, so the loop does
-//   not keep it, and `needs_a_count` cannot get `c.n >= 0`.
+//   not keep it, and `needs_a_count` cannot get `c.n >= 0`. The call of `bump` also gets E8017.
 // - `a_write_behind_a_field` and `a_call_behind_a_field`: a write behind `b.data` ends the fact
 //   about `b.data[0]`.
 
@@ -110,6 +110,7 @@ fn main() -> i32 {
 // CHECK: Error[E8017] at {{.*}}.vx:57:3: {{.*}} of `Counter` for `d` at this `return`
 // CHECK: Error[E8017] at {{.*}}.vx:60:4: {{.*}} of `Counter` for `h.counter` at this `return`
 // CHECK: Error[E8006] at {{.*}}.vx:78:5: this call to 'needs_a_count' may not meet its precondition
+// CHECK: Error[E8017] at {{.*}}.vx:79:5: {{.*}} of `Counter` for `c` before this call to `bump`
 // CHECK: Error[E8017] at {{.*}}.vx:75:4: {{.*}} of `Counter` for `c` at this `return`
 // CHECK: Error[E8001] at {{.*}}.vx:92:3: Function 'a_write_behind_a_field' cannot prove postcondition
 // CHECK: Error[E8001] at {{.*}}.vx:100:3: Function 'a_call_behind_a_field' cannot prove postcondition

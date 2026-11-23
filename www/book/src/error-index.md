@@ -24,7 +24,7 @@ the test suite has one, a program that triggers it.
 - [Safety Errors](#safety-errors) — `E5001`–`E5003` (3 codes)
 - [Topology/Hardware Errors](#topologyhardware-errors) — `E6001`–`E6042` (42 codes)
 - [Tensor/Math Errors](#tensormath-errors) — `E7001`–`E7004` (4 codes)
-- [Contract/Verification Errors](#contractverification-errors) — `E8001`–`E8017` (17 codes)
+- [Contract/Verification Errors](#contractverification-errors) — `E8001`–`E8018` (18 codes)
 
 ## Warnings
 
@@ -285,7 +285,8 @@ Raised when a `requires`, `ensures` or `invariant` clause cannot be discharged, 
 | [`E8015`](/errors/E8015/) | A `safe` extern function that returns a value of a type with an invariant, or takes a `&mut` or a `*mut` to such a value. C code does not keep the invariant, and a call of a `safe` function needs no `unsafe`. So C code could return or change such a value with no mark in the program. Remove `safe`, so that each call is in an `unsafe` block. |
 | [`E8016`](/errors/E8016/) | An `mlir!` block outside `unsafe` that the compiler cannot verify as safe. The compiler verifies a block whose operations are on a list of `arith` and `math` operations that give a defined result for every input, with no `overflow` or `fastmath` flags, and that takes and gives only numbers. Any other block goes in `unsafe { }`, because the compiler does not verify what its operations do. |
 | [`E8017`](/errors/E8017/) | The compiler cannot prove the invariant of a type in the file that declares the type. A function of that file assumes the invariant for each value of the type that it gets. At each `return`, the invariant must hold again for the value that the function returns, and for each value behind a `&mut` parameter. Each struct literal of the type must also give a value for which the invariant holds. Add a check, such as an `if` that stops the program, so that the compiler knows the invariant holds. |
+| [`E8018`](/errors/E8018/) | A call of a function with `without invariant` from another file. Such a function gets and gives back values whose invariant may not hold, so only the file that declares it can call it. Code in another file calls a function of that file without the clause. |
 
 ______________________________________________________________________
 
-197 diagnostics.
+198 diagnostics.

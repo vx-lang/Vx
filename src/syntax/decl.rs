@@ -93,6 +93,9 @@ pub struct Function {
     /// unsafe context. The body is not itself one (Rust 2024): an unsafe operation inside still
     /// needs its own `unsafe` block.
     pub is_unsafe: bool,
+    /// `without invariant`: a helper of the file of a type with an invariant, which gets and gives
+    /// back values whose invariant may not hold. Only code in that file can call it.
+    pub without_invariant: bool,
     /// `pub fn`: the object file exports the function under its own name. Any other function
     /// the program defines is hidden (docs/lang/abi.md, section 4).
     pub is_pub: bool,
@@ -122,6 +125,7 @@ impl Function {
             where_transfers: self.where_transfers.clone(),
             is_unsafe: self.is_unsafe,
             is_pub: self.is_pub,
+            without_invariant: self.without_invariant,
             body: if preserve_body || !self.generics.is_empty() {
                 self.body.clone()
             } else {
