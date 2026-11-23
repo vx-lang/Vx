@@ -185,3 +185,153 @@ fn opting_out_compiles_but_says_so_every_time() {
         "the opt-out downgrades the error, it does not keep it:\n{text}"
     );
 }
+
+/// A function that breaks the invariant of its type: `n` can pass `cap`. `Token` has only
+/// `invariant true`, as a capability type has, which needs no proof and no warning.
+const BROKEN_INVARIANT: &str = r#"struct Counter {
+  n : i32,
+  cap : i32,
+
+  invariant 0i32 <= n && n <= cap,
+}
+
+struct Token {
+  uses : i32,
+
+  invariant true,
+}
+
+fn bad_bump(c : &mut Counter) -> i32 {
+  c.n = c.n + 1i32;
+  return c.n;
+}
+
+fn spend(t : &mut Token) -> i32 {
+  t.uses = t.uses + 1i32;
+  return t.uses;
+}
+
+fn main() -> i32 {
+  let mut c = Counter { n : 0i32, cap : 1i32 };
+  let mut t = Token { uses : 0i32 };
+  return bad_bump(&mut c) + spend(&mut t) - 2i32;
+}
+"#;
+
+/// Runs vxc on `BROKEN_INVARIANT` with `PATH`, the extra `args`, and z3 as the solver when
+/// `z3` is true. Without it, vxc uses the solver written in Vx.
+fn run_broken_invariant(tmp: &Path, path: &str, z3: bool, args: &[&str]) -> (bool, String) {
+    std::fs::create_dir_all(tmp).expect("tmp");
+    let prog = tmp.join("broken_invariant.vx");
+    std::fs::write(&prog, BROKEN_INVARIANT).expect("write program");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_vxc"));
+    cmd.args(args)
+        .arg(&prog)
+        .args(["--action", "emit-mlir"])
+        .env("PATH", path);
+    if z3 {
+        cmd.env("VX_SOLVER", "z3");
+    }
+    let out = cmd.output().expect("run vxc");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (out.status.success(), text)
+}
+
+/// With the solver written in Vx, the default, the compiler proves the invariant and refuses
+/// `bad_bump`, also with no z3 on `PATH`. This shows that the program needs a proof, so the test
+/// without a solver below tests something.
+#[test]
+fn with_a_solver_a_broken_invariant_is_an_error() {
+    let tmp = Path::new(env!("CARGO_TARGET_TMPDIR")).join("vx-invariant-with-a-solver");
+    let path = path_without_z3(&tmp.join("bin"));
+    let (ok, text) = run_broken_invariant(&tmp, &path, false, &[]);
+    assert!(!ok, "a broken invariant must not compile:\n{text}");
+    assert!(text.contains("E8018"), "the error must be E8018:\n{text}");
+}
+
+/// A program that uses `Vec` and has no type with an invariant of its own.
+const USES_VEC: &str = r#"import std::vec;
+
+fn main() -> i32 {
+  let mut v = Vec<i32>::new();
+  v.push(4i32);
+  return v.len() - 1i32;
+}
+"#;
+
+/// The compiler proves the invariant of `Vec`, a type of `std`, only with
+/// `--prove-library-invariants`. With no solver, the warning shows whether it tried: it names
+/// `Vec` only with the flag. A parallel compile (`-j`) does not take the flag yet.
+#[test]
+fn the_invariants_of_std_are_proved_only_with_prove_library_invariants() {
+    let tmp = Path::new(env!("CARGO_TARGET_TMPDIR")).join("vx-library-invariants");
+    std::fs::create_dir_all(&tmp).expect("tmp");
+    let prog = tmp.join("uses_vec.vx");
+    std::fs::write(&prog, USES_VEC).expect("write program");
+    let path = path_without_z3(&tmp.join("bin"));
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_vxc"))
+            .args(args)
+            .arg(&prog)
+            .args(["--action", "emit-mlir"])
+            .env("PATH", &path)
+            .env("VX_SOLVER", "z3")
+            .output()
+            .expect("run vxc");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.success(), text)
+    };
+    let not_proved = "the compiler did not prove the invariants of 1 type: `Vec`";
+    let (ok, text) = run(&[]);
+    assert!(ok, "without the flag the program compiles:\n{text}");
+    assert!(
+        !text.contains("did not prove the invariants"),
+        "without the flag the compiler does not try to prove the invariant of `Vec`:\n{text}"
+    );
+    let (ok, text) = run(&["--prove-library-invariants"]);
+    assert!(
+        ok,
+        "with the flag and no solver the program compiles:\n{text}"
+    );
+    assert!(
+        text.contains(not_proved),
+        "with the flag the compiler tries to prove the invariant of `Vec`:\n{text}"
+    );
+    let (ok, text) = run(&["-j", "4", "--prove-library-invariants"]);
+    assert!(
+        !ok && text.contains("-j does not support --prove-library-invariants"),
+        "-j refuses the flag:\n{text}"
+    );
+}
+
+/// When no solver can start, here z3 with no z3 on `PATH`, the compiler does not prove
+/// invariants. It compiles the program and gives one warning for the compile, which names the
+/// type. A normal compile and a parallel compile (`-j`) give the same warning.
+#[test]
+fn without_a_solver_one_warning_names_the_types_whose_invariants_were_not_proved() {
+    let tmp = Path::new(env!("CARGO_TARGET_TMPDIR")).join("vx-invariant-without-a-solver");
+    let path = path_without_z3(&tmp.join("bin"));
+    for args in [&[][..], &["-j", "4"][..]] {
+        let (ok, text) = run_broken_invariant(&tmp, &path, true, args);
+        assert!(
+            ok,
+            "without a solver the program compiles ({args:?}):\n{text}"
+        );
+        assert!(!text.contains("E8018"), "no proof ran ({args:?}):\n{text}");
+        let warning = "no solver could start, so the compiler did not prove the invariants of 1 \
+                       type: `Counter`";
+        assert_eq!(
+            text.matches(warning).count(),
+            1,
+            "one warning for the compile ({args:?}):\n{text}"
+        );
+    }
+}

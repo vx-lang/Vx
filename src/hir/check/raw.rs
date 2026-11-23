@@ -1376,6 +1376,36 @@ impl<'a> TypeChecker<'a> {
             });
     }
 
+    /// At the end of a scope, before its variables end. Each fact that the prover models about an
+    /// integer variable of the scope keeps the value under a new name, `$gone_N`, so that
+    /// `c.cap == n` still says what `c.cap` is. The caller ends the other facts.
+    pub(crate) fn rename_the_integers_of_a_scope<'v>(
+        &mut self,
+        vars: impl IntoIterator<Item = (&'v crate::symbol::Symbol, &'v Type)>,
+    ) {
+        for (name, ty) in vars {
+            let int = match ty {
+                Type::Scalar(e) if e.int_bits().is_some() && *e != ElementType::Bool => e,
+                _ => continue,
+            };
+            let x = name.as_ref();
+            let old_values = &mut self.old_values;
+            let mut names = None;
+            self.consteval.constraints.rewrite_naming(x, |c| {
+                if !c.mentions(x) || !crate::hir::prover::is_modelled(c) {
+                    return None;
+                }
+                let names = names.get_or_insert_with(|| {
+                    let place =
+                        Expr::Identifier(IdentifierExpr::new(name.clone(), Span::default()));
+                    let gone = old_values.new_gone_name(int, &place);
+                    std::collections::HashMap::from([(name.clone(), gone)])
+                });
+                Some(Fact::new(crate::hir::prover::substitute_names(c, names)))
+            });
+        }
+    }
+
     /// Before an assignment to the integer variable `place`: gives the old value a new name,
     /// `$old_N`, in each fact, so the facts about it stay true, such as `y == x` after
     /// `let y = x; x = 0;`. A fact that still names `x` after the rename ends. Returns the
@@ -1460,6 +1490,45 @@ impl<'a> TypeChecker<'a> {
         Some(fact)
     }
 
+    /// A write to the field `place` that is not a number, such as `self.data = p`, a write behind
+    /// the field, such as `self.data[i] = x`, or a `&mut` borrow of either. The facts that read
+    /// that field end, and the facts about the other fields stay. Returns `false` when the rule
+    /// does not apply: then each fact about the variable ends.
+    pub(crate) fn end_the_facts_of_a_field(&mut self, place: &Expr) -> bool {
+        let (field, behind) = match place {
+            Expr::IndexAccess(i) => (&*i.base, true),
+            Expr::Dereference(d) => (&*d.expr, true),
+            place => (place, false),
+        };
+        let Some((root, path)) = field_path(field).filter(|(_, path)| !path.is_empty()) else {
+            return false;
+        };
+        if !self.fact_change_frames.is_empty()
+            || matches!(self.lookup(root.as_ref()), Some((Type::Pointer(..), _)))
+        {
+            return false;
+        }
+        self.end_the_facts_that_read(&root, &path);
+        if !behind {
+            self.pointer_facts.forget(root.as_ref());
+        }
+        true
+    }
+
+    /// Ends each fact that reads the field `path` of `root`, or reads `root` in another way than
+    /// through its other fields.
+    fn end_the_facts_that_read(
+        &mut self,
+        root: &crate::symbol::Symbol,
+        path: &[crate::symbol::Symbol],
+    ) {
+        let mut ended = None;
+        self.consteval.constraints.rewrite_naming(root, |c| {
+            (c.mentions(root.as_ref()) && names_more_than_other_fields(c, root, path))
+                .then(|| ended.get_or_insert_with(|| Fact::new(no_fact())).clone())
+        });
+    }
+
     /// The fact `place == value` after `name_the_old_value` gave the old value its new name in
     /// `names`. In `x = x + 1`, the `x` on the right is the old value.
     pub(crate) fn fact_of_an_assignment(
@@ -1489,7 +1558,9 @@ impl<'a> TypeChecker<'a> {
             |this: &Self, name: &str| matches!(this.lookup(name), Some((Type::Pointer(..), _)));
         let mut changed = std::collections::HashSet::new();
         let mut behind = std::collections::HashSet::new();
+        let mut direct = std::collections::HashSet::new();
         for (name, through) in writes_in_a_body(body) {
+            direct.insert(name.clone());
             if through && is_pointer(self, &name) {
                 behind.insert(name);
             } else {
@@ -1497,6 +1568,18 @@ impl<'a> TypeChecker<'a> {
             }
         }
         let (calls_change, calls_write_behind) = self.names_calls_in_a_body_can_change(body);
+        // A variable that only calls change keeps its invariant at each pass, when the invariant
+        // holds where the loop starts: each call gives it back.
+        let only_calls: std::collections::BTreeSet<String> = calls_change
+            .iter()
+            .chain(&calls_write_behind)
+            .filter(|n| !direct.contains(*n))
+            .cloned()
+            .collect();
+        let keep: Vec<String> = only_calls
+            .into_iter()
+            .filter(|n| self.invariants_of_hold(n))
+            .collect();
         changed.extend(calls_change);
         behind.extend(calls_write_behind);
         for name in behind.difference(&changed) {
@@ -1505,6 +1588,11 @@ impl<'a> TypeChecker<'a> {
         for name in changed {
             self.neutralize_facts_mentioning(&name);
         }
+        for name in &keep {
+            self.assume_invariants_of(name);
+        }
+        // The loop gives the invariants back after it, too.
+        self.invariants_a_loop_keeps = keep;
     }
 
     /// The variables that a call in `body` can change, among those that a fact names: the root
@@ -1645,14 +1733,24 @@ impl<'a> TypeChecker<'a> {
                 Expr::IndirectCall(_) => this.call_param_types("", expr),
                 _ => None,
             };
-            let written = args
+            let (pointer_fields, written): (Vec<&Expr>, Vec<&Expr>) = args
                 .iter()
                 .enumerate()
                 .filter(|(i, arg)| {
                     this.callee_can_write_through(arg, params.as_ref().and_then(|p| p.get(*i)))
                 })
-                .filter_map(|(_, arg)| Self::arg_reborrow_base(arg).map(|(root, _)| (root, true)))
+                .map(|(_, arg)| arg)
+                .partition(|arg| this.is_a_pointer_field(arg));
+            let written = written
+                .into_iter()
+                .filter_map(|arg| Self::arg_reborrow_base(arg).map(|(root, _)| (root, true)))
                 .collect::<Vec<_>>();
+            // The callee writes behind the pointer that the field holds, not the other fields.
+            for field in pointer_fields {
+                if let Some((root, path)) = field_path(field) {
+                    this.end_the_facts_that_read(&root, &path);
+                }
+            }
             let mut changes = this.fact_change_frames.pop().unwrap_or_default();
             changes.extend(written);
             for (name, behind) in changes {
@@ -1661,9 +1759,21 @@ impl<'a> TypeChecker<'a> {
                 } else {
                     this.neutralize_facts_mentioning(&name);
                 }
+                // The callee gives the invariant back.
+                this.assume_invariants_of(&name);
             }
         });
         ty
+    }
+
+    /// Whether `arg` is a field, such as `v.data`, that holds a raw pointer, of a variable that
+    /// is not a raw pointer.
+    fn is_a_pointer_field(&self, arg: &Expr) -> bool {
+        field_path(arg).is_some_and(|(root, path)| {
+            !path.is_empty()
+                && !matches!(self.lookup(root.as_ref()), Some((Type::Pointer(..), _)))
+                && matches!(self.check_expr_type_probe(arg), Type::Pointer(..))
+        })
     }
 
     /// Can a callee write through the argument `arg` for the parameter `param`? A `&mut` borrow

@@ -103,6 +103,27 @@ pub fn prover_missing_message(reason: &str) -> String {
     )
 }
 
+/// Whether the solver that `VX_SOLVER` chooses can start: z3 for `z3` and `both`, which take the
+/// answers of z3, and else the library of the solver written in Vx. A caller asks once and keeps
+/// the answer.
+pub fn solver_found() -> bool {
+    use crate::hir::vx_solver::{choice, library_path, Choice};
+    match choice() {
+        Choice::Z3 | Choice::Both => z3_found(),
+        Choice::Vx => library_path().is_ok(),
+    }
+}
+
+/// Whether `z3` can start.
+fn z3_found() -> bool {
+    std::process::Command::new("z3")
+        .arg("-version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

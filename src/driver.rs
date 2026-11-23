@@ -124,6 +124,12 @@ pub struct DriverOptions {
     #[arg(long = "audit-library")]
     pub audit_library: bool,
 
+    /// Also prove the invariants of the types of `core` and `std`, such as
+    /// `0 <= len && len <= capacity` of `Vec`. Without it, the compiler proves only the
+    /// invariants of the types of the program and its packages.
+    #[arg(long = "prove-library-invariants")]
+    pub prove_library_invariants: bool,
+
     /// Link a precompiled `.vxlib` module interface: its function signatures resolve imported calls in
     /// the frontend (type + borrow check, incl. cross-module return provenance) and its portable
     /// flat-HIR bodies link in the flat codegen — all without parsing the library's source (#265 step
@@ -634,6 +640,10 @@ impl CompilerDriver {
             (self.options.verify_seams, "--verify-seams"),
             (self.options.emit_seam_certs, "--emit-seam-certs"),
             (self.options.print_borrow_clauses, "--print-borrow-clauses"),
+            (
+                self.options.prove_library_invariants,
+                "--prove-library-invariants",
+            ),
         ];
         if let Some((_, flag)) = unsupported.iter().find(|(given, _)| *given) {
             return Err(format!(
@@ -1329,6 +1339,7 @@ impl CompilerDriver {
         let mut worker = LocalWorkerState::new(global_session.clone());
         let mut checker = TypeChecker::new(&env, &mut worker);
         checker.seam.verify = self.options.verify_seams;
+        checker.prove_library_invariants = self.options.prove_library_invariants;
         if self.options.print_borrow_clauses {
             checker.print_borrow_clauses = ast.file.clone();
         }
@@ -1512,6 +1523,13 @@ impl CompilerDriver {
         // A program with a type error is unfinished, and the error is what it needs to hear.
         if !has_errors {
             checker.errors.inner.extend(unused_functions.inner);
+        }
+        let not_proved = std::mem::take(&mut checker.invariants_not_proved);
+        if let Some(warning) =
+            crate::hir::check::invariant_proofs::invariants_not_proved_warning(&not_proved)
+        {
+            checker.errors.file = None;
+            checker.errors.push_warning(warning);
         }
         checker.errors.drop_repeats();
 

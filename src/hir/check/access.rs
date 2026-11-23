@@ -2145,7 +2145,11 @@ impl<'a> TypeChecker<'a> {
                 }
                 if *is_mut {
                     self.record_change(inner);
-                    self.note_a_change_to(inner);
+                    // A borrow of a field, or of the memory behind a field, can change only that
+                    // field or that memory.
+                    if !self.end_the_facts_of_a_field(inner) {
+                        self.note_a_change_to(inner);
+                    }
                 }
                 let old_allow = self.allow_cross_topology;
                 self.allow_cross_topology |= borrows_placed;

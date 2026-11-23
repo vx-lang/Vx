@@ -369,6 +369,8 @@ pub(crate) struct CheckerSnapshot {
     changed_vars: std::collections::HashSet<String>,
     fact_change_frames: Vec<Vec<(String, bool)>>,
     old_values: crate::hir::check::old_values::OldValuesSnapshot,
+    invariant_goals: Vec<crate::hir::check::invariant_proofs::InvariantGoal>,
+    invariants_a_loop_keeps: Vec<String>,
     exit_values: ListSnapshot<ElementType>,
     end_values: ListSnapshot<ElementType>,
     pointer_facts: crate::hir::check::pointer_facts::PointerFacts,
@@ -463,6 +465,13 @@ impl<'a> TypeChecker<'a> {
             changed_vars,
             fact_change_frames,
             old_values,
+            invariant_goals,
+            // Whether a solver can start does not change, and the types whose invariants were not
+            // proved stay for the one warning of the compile.
+            solver_found: _,
+            invariants_not_proved: _,
+            prove_library_invariants: _,
+            invariants_a_loop_keeps,
             exit_values,
             end_values,
             pointer_facts,
@@ -537,6 +546,8 @@ impl<'a> TypeChecker<'a> {
             changed_vars: changed_vars.clone(),
             fact_change_frames: fact_change_frames.clone(),
             old_values: old_values.snapshot(before.map(|b| &b.old_values)),
+            invariant_goals: invariant_goals.clone(),
+            invariants_a_loop_keeps: invariants_a_loop_keeps.clone(),
             exit_values: ListSnapshot::capture(exit_values, before.map(|b| &b.exit_values)),
             end_values: ListSnapshot::capture(end_values, before.map(|b| &b.end_values)),
             pointer_facts: pointer_facts.clone(),
@@ -615,6 +626,8 @@ impl<'a> TypeChecker<'a> {
             changed_vars,
             fact_change_frames,
             old_values,
+            invariant_goals,
+            invariants_a_loop_keeps,
             exit_values,
             end_values,
             pointer_facts,
@@ -689,6 +702,8 @@ impl<'a> TypeChecker<'a> {
         self.changed_vars = changed_vars;
         self.fact_change_frames = fact_change_frames;
         self.old_values.restore(old_values);
+        self.invariant_goals = invariant_goals;
+        self.invariants_a_loop_keeps = invariants_a_loop_keeps;
         exit_values.restore(&mut self.exit_values);
         end_values.restore(&mut self.end_values);
         self.pointer_facts = pointer_facts;

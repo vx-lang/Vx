@@ -24,9 +24,12 @@ struct Pair {
   invariant a <= b,
 }
 
+// The `if` keeps `p.b + 1i64` from wrapping, so `a <= b` holds at the `return`.
 fn shift(p : &mut Pair) -> i32 {
-  p.a = p.a + 1i64;
-  p.b = p.b + 1i64;
+  if p.b < 1000000i64 {
+    p.a = p.a + 1i64;
+    p.b = p.b + 1i64;
+  }
   return 0;
 }
 

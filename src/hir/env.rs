@@ -181,6 +181,9 @@ pub struct GlobalAstEnv<'a> {
     pub macro_written_at: HashMap<crate::symbol::Symbol, Vec<Option<crate::syntax::Span>>>,
     /// The files in the folders of `core` and `std`, which declare the built-in types.
     pub library_files: std::collections::HashSet<crate::symbol::Symbol>,
+    /// The files that declare a struct with an invariant clause that the prover proves. Only a
+    /// function of such a file has an invariant to prove.
+    pub files_with_invariants: std::collections::HashSet<crate::symbol::Symbol>,
 }
 
 /// The functions that write only their own frame, by the name a call site uses, each with the
@@ -255,12 +258,18 @@ impl<'a> GlobalAstEnv<'a> {
             macro_homes: HashMap::new(),
             macro_written_at: HashMap::new(),
             library_files: Default::default(),
+            files_with_invariants: Default::default(),
         };
         let mut macro_call_sites = HashMap::new();
         for module in modules {
             if let Some(file) = &module.file {
                 if crate::hir::check::audit::is_library(module) {
                     env.library_files.insert(file.clone());
+                }
+                let has_invariants = (module.structs.iter())
+                    .any(crate::hir::check::invariant_proofs::has_a_clause_to_prove);
+                if has_invariants {
+                    env.files_with_invariants.insert(file.clone());
                 }
                 if module.macro_call_sites.iter().any(Option::is_some) {
                     macro_call_sites.insert(file.clone(), module.macro_call_sites.clone());
@@ -952,6 +961,16 @@ pub struct TypeChecker<'a> {
     pub(crate) fact_change_frames: Vec<Vec<(String, bool)>>,
     /// The type and place for each old value that the prover names, such as `$old_N`.
     pub(crate) old_values: crate::hir::check::old_values::OldValues,
+    /// The values that the function must give back with their invariant, at each `return`.
+    pub(crate) invariant_goals: Vec<crate::hir::check::invariant_proofs::InvariantGoal>,
+    /// Whether the solver can run, found at the first proof of an invariant.
+    pub(crate) solver_found: Option<bool>,
+    /// The types whose invariants the compiler did not prove, because no solver can run.
+    pub invariants_not_proved: std::collections::BTreeSet<String>,
+    /// The variables whose invariant the last loop that the checker started keeps.
+    pub(crate) invariants_a_loop_keeps: Vec<String>,
+    /// `--prove-library-invariants`: prove the invariants of the types of `core` and `std` too.
+    pub prove_library_invariants: bool,
     /// The integer type of each value of the variable of a `for` loop where the loop ends, as
     /// `$exit_N`. Each loop gets its own name, so the facts of two loops over `i` do not meet.
     pub(crate) exit_values: Vec<ElementType>,
@@ -1100,6 +1119,11 @@ impl<'a> TypeChecker<'a> {
             changed_vars: std::collections::HashSet::new(),
             fact_change_frames: Vec::new(),
             old_values: crate::hir::check::old_values::OldValues::default(),
+            invariant_goals: Vec::new(),
+            solver_found: None,
+            invariants_not_proved: std::collections::BTreeSet::new(),
+            invariants_a_loop_keeps: Vec::new(),
+            prove_library_invariants: false,
             exit_values: Vec::new(),
             end_values: Vec::new(),
             pointer_facts: Default::default(),
@@ -1180,9 +1204,11 @@ impl<'a> TypeChecker<'a> {
         let mut declared_here = std::collections::HashSet::new();
         if let Some(vars) = self.scopes.pop() {
             self.pointer_facts_end_scope(&vars);
-            // After the scope, the name is an outer variable, or no variable. One pass over the
-            // facts ends the facts about every variable of the scope.
+            // After the scope, the name is an outer variable, or no variable. The value of an
+            // integer variable keeps its facts under a new name. Then one pass over the facts
+            // ends the other facts about every variable of the scope.
             if !vars.is_empty() {
+                self.rename_the_integers_of_a_scope(vars.iter().map(|(n, (ty, _))| (n, ty)));
                 self.forget_value_facts_naming_any(|n| vars.contains_key(n));
             }
             declared_here = vars.into_keys().collect();
@@ -2628,6 +2654,7 @@ impl<'a> TypeChecker<'a> {
         {
             self.consteval.add_fact(req.clone());
         }
+        let outer_invariant_goals = self.start_invariant_proofs(func);
         self.start_pointer_facts(func);
         self.give_consts_their_values_in_the_contracts(&func.params);
 
@@ -2678,6 +2705,7 @@ impl<'a> TypeChecker<'a> {
         // without one is checked here, from what is known at the end.
         if !exits && !self.speculating {
             self.prove_pointer_ensures(None, func.span, "at the end of the body");
+            self.prove_invariants_at_return(None, &func.span);
             // The `ensures` as each `return` reads them.
             for ens in self.consteval.current_ensures.clone() {
                 if !self.prove_expr(&ens) {
@@ -2695,6 +2723,7 @@ impl<'a> TypeChecker<'a> {
         self.consteval.current_ensures = prev_ensures;
         // The end of the function's scope below must not put back its own `ensures`.
         self.consteval.hidden_parameters.clear();
+        self.end_invariant_proofs(outer_invariant_goals);
 
         // W1009: Unused function parameters. A parameter that only a contract names is used:
         // the contract is about it.

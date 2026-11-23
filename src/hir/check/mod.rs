@@ -35,6 +35,7 @@ pub mod escape;
 pub mod extent_names;
 pub mod host_waits;
 pub mod imported_errors;
+pub mod invariant_proofs;
 pub mod lanes;
 pub mod literals;
 pub mod loop_borrows;
