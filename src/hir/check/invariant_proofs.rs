@@ -62,13 +62,7 @@ impl<'a> TypeChecker<'a> {
         let names = std::collections::HashMap::from([("self".into(), place.clone())]);
         decl.invariants
             .iter()
-            .filter(|clause| {
-                let mut has_a_call = false;
-                crate::syntax::visit_expr(clause, &mut |e| {
-                    has_a_call |= matches!(e, Expr::FunctionCall(_) | Expr::MethodCall(_));
-                });
-                !has_a_call && crate::hir::prover::is_modelled(clause)
-            })
+            .filter(|clause| is_a_proved_clause(clause))
             .map(|clause| {
                 let declared = crate::hir::prover::to_source(clause).unwrap_or_default();
                 let declared = declared.replace("self.", "");
@@ -499,6 +493,16 @@ impl<'a> TypeChecker<'a> {
         let name = decl.name.to_string();
         self.prove_invariant_clauses(&name, "for this struct literal", &clauses, &si.span);
     }
+}
+
+/// Whether the compiler proves the invariant clause `clause`. A clause that calls a function,
+/// such as the pointer clause `valid(data, capacity)`, stays trusted, and `vxc --audit` lists it.
+pub(crate) fn is_a_proved_clause(clause: &Expr) -> bool {
+    let mut has_a_call = false;
+    crate::syntax::visit_expr(clause, &mut |e| {
+        has_a_call |= matches!(e, Expr::FunctionCall(_) | Expr::MethodCall(_));
+    });
+    !has_a_call && crate::hir::prover::is_modelled(clause)
 }
 
 /// The one warning of a compile without z3, which names the types whose invariants the compiler

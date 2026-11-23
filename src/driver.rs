@@ -1449,7 +1449,10 @@ impl CompilerDriver {
             let mut library = std::collections::BTreeMap::new();
             for p in std::iter::once(&*ast).chain(other_asts.values()) {
                 trusted.extend(audit::trusted_declarations(p));
-                for (kind, item) in audit::trusted_code(p) {
+                let clauses = audit::trusted_invariant_clauses(p)
+                    .into_iter()
+                    .map(|item| (audit::TrustedCode::InvariantClause, item));
+                for (kind, item) in audit::trusted_code(p).into_iter().chain(clauses) {
                     if audit::is_library(p) && !self.options.audit_library {
                         *library.entry(kind).or_insert(0) += 1;
                     } else {

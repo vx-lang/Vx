@@ -226,7 +226,7 @@ So `widen` needs its `if`. Without it, `r.hi + 1` wraps to a negative number whe
 largest `i64`, and the prover reports `E8017` at the `return` of `widen`.
 
 The prover checks the clauses that it can reason about, such as `lo <= hi`. It does not check a
-pointer clause, such as `valid(data, capacity)`. Without z3, the compiler does not check invariants.
+pointer clause, such as `valid(data, capacity)`, and `vxc --audit` lists each such clause. Without z3, the compiler does not check invariants.
 It gives one warning for the compile, which names each type whose invariant it did not check.
 
 Code outside the module does not get the invariant as a fact yet
