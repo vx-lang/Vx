@@ -702,18 +702,26 @@ impl crate::hir::TypeChecker<'_> {
                 ),
                 m.span,
             )),
-            Expr::FunctionCall(fc) if effects.for_callee(&fc.name).may_write_memory => bad.push((
-                format!(
-                    "`{shown}` says `writes_only()`, so it may call only a function that says \
-                     it too, but `{}` does not",
-                    self.mono
-                        .method_display_names
-                        .get(&fc.name)
-                        .map(String::as_str)
-                        .unwrap_or(&fc.name)
-                ),
-                fc.span,
-            )),
+            // A callee that says `writes_only()`, or one the checker proved writes only its own
+            // frame, writes no memory that another pass can see.
+            Expr::FunctionCall(fc)
+                if effects.for_callee(&fc.name).may_write_memory
+                    && !self.spawn_pure(&fc.name) =>
+            {
+                bad.push((
+                    format!(
+                        "`{shown}` says `writes_only()`, so it may call only a function that says \
+                         it too or that the compiler has shown writes only its own variables, \
+                         but `{}` is neither",
+                        self.mono
+                            .method_display_names
+                            .get(&fc.name)
+                            .map(String::as_str)
+                            .unwrap_or(&fc.name)
+                    ),
+                    fc.span,
+                ))
+            }
             Expr::MethodCall(mc) => bad.push((
                 format!(
                     "`{shown}` says `writes_only()`, but the checker cannot establish that \
