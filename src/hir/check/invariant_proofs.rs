@@ -86,11 +86,17 @@ impl<'a> TypeChecker<'a> {
         depth: usize,
         out: &mut Vec<(Expr, &'a StructDecl, bool)>,
     ) {
-        let (ty, changes) = match ty {
-            Type::Borrow { inner, is_mut, .. } => (&**inner, changes && *is_mut),
-            Type::Ref(inner, _) => (&**inner, false),
-            ty => (ty, changes),
-        };
+        // Through each reference, as `&&VecMap` for a method called through a reference.
+        let (mut ty, mut changes) = (ty, changes);
+        loop {
+            match ty {
+                Type::Borrow { inner, is_mut, .. } => {
+                    (ty, changes) = (&**inner, changes && *is_mut)
+                }
+                Type::Ref(inner, _) => (ty, changes) = (&**inner, false),
+                _ => break,
+            }
+        }
         let (name, args) = match ty {
             Type::Struct(name, _) => (name.clone(), Vec::new()),
             Type::GenericInstance(base, args) => match &**base {
@@ -122,7 +128,9 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// Whether the proofs of invariants can run. Without z3 they cannot, and the compiler
-    /// records the type, for one warning at the end of the compile.
+    /// records the type, for one warning at the end of the compile. The facts of an invariant
+    /// count also while the checker only speculates, because the body of a generic instance can
+    /// start in a probe and go on for real. Only an error waits for a real check.
     fn invariant_proofs_run(&mut self, decl: &StructDecl) -> bool {
         let found = *self
             .z3_found
@@ -130,7 +138,7 @@ impl<'a> TypeChecker<'a> {
         if !found {
             self.invariants_not_proved.insert(decl.name.to_string());
         }
-        found && !self.speculating
+        found
     }
 
     /// At the start of the body of `func`: the facts of the invariant for each value that a
@@ -377,6 +385,9 @@ impl<'a> TypeChecker<'a> {
         clauses: &[Clause],
         span: &Span,
     ) {
+        if self.speculating {
+            return;
+        }
         for (clause, text) in clauses {
             if self.prove_expr(clause) {
                 continue;
