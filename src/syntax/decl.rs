@@ -114,6 +114,9 @@ pub struct Function {
     /// unsafe context. The body is not itself one (Rust 2024): an unsafe operation inside still
     /// needs its own `unsafe` block.
     pub is_unsafe: bool,
+    /// `without invariant`: a helper of the file of a type with an invariant, which gets and gives
+    /// back values whose invariant may not hold. Only code in that file can call it.
+    pub without_invariant: bool,
     /// `pub fn` (any file can call the function), `pkg fn` (any file of its package) or
     /// neither (only its own file). docs/discussions/private_functions.md has the rules.
     pub visibility: crate::gid::Visibility,
@@ -159,6 +162,7 @@ impl Function {
             is_unsafe: self.is_unsafe,
             visibility: self.visibility,
             exported: self.exported,
+            without_invariant: self.without_invariant,
             body: if preserve_body || !self.generics.is_empty() {
                 self.body.clone()
             } else {

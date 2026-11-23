@@ -987,6 +987,10 @@ pub enum DiagnosticCode {
     /// value for which the invariant holds. Add a check, such as an `if` that stops the program,
     /// so that the compiler knows the invariant holds.
     E8018,
+    /// A call of a function with `without invariant` from another file. Such a function gets and
+    /// gives back values whose invariant may not hold, so only the file that declares it can call
+    /// it. Code in another file calls a function of that file without the clause.
+    E8019,
 }
 
 impl std::fmt::Display for DiagnosticCode {

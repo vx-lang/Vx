@@ -1,0 +1,27 @@
+//===- a_counter_with_a_helper.vx - Vx Compiler ------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Declares `Counter`, a struct with an invariant, and `set_count`, a helper with
+// `without invariant`. `set_count` is `pub`, but only this file can call it.
+
+struct Counter {
+  n : i32,
+  cap : i32,
+
+  invariant 0i32 <= n && n <= cap,
+}
+
+pub fn new_counter() -> Counter {
+  return Counter {
+    n : 0i32, cap : 4i32
+  };
+}
+
+pub fn set_count(c : &mut Counter, n : i32) -> void
+without invariant {
+  c.n = n;
+}
