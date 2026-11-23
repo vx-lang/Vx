@@ -164,9 +164,10 @@ Code in the module can break the invariant for a short time, for example to chan
 
 **Which clauses, and without a solver.** The prover proves the clauses that it models, such as
 `0 <= len && len <= capacity`. A pointer clause, such as `valid(data, capacity)`, stays trusted
-until step 3 of section 9 gives the prover facts about the pointer in a field. The proofs need a
-solver. When no solver can start, the compiler does not prove invariants, and it gives one warning
-for each compile. The warning names each type whose invariant it did not prove.
+until step 3 of section 9 gives the prover facts about the pointer in a field. `vxc --audit` lists
+each trusted clause, and counts the ones of `core` and `std`, as it does for their trusted code. The
+proofs need a solver. When no solver can start, the compiler does not prove invariants, and it gives
+one warning for each compile. The warning names each type whose invariant it did not prove.
 
 **The invariants of `core` and `std`.** The compiler proves them only with
 `vxc --prove-library-invariants`. A program checks each function of the library that it calls, so

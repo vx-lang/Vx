@@ -135,8 +135,38 @@ pub fn trusted_declarations(program: &Program, modules: &Modules) -> Vec<Trusted
     found
 }
 
+/// Each clause of a type invariant in `program` that the compiler does not prove, such as the
+/// pointer clause `valid(data, capacity)`. The audit counts the ones of `core` and `std`, as it
+/// counts their trusted code.
+pub fn trusted_invariant_clauses(program: &Program) -> Vec<Trusted> {
+    let file = file_name(program);
+    let mut found = Vec::new();
+    for s in &program.structs {
+        let trusted = s
+            .invariants
+            .iter()
+            .filter(|c| !crate::hir::check::invariant_proofs::is_a_proved_clause(c));
+        for clause in trusted {
+            let span = clause.span();
+            found.push(Trusted {
+                file: file.clone(),
+                line: span.line,
+                column: span.column,
+                what: format!(
+                    "the invariant `{}` of `{}`, which the compiler does not prove",
+                    clause_text(clause).replace("self.", ""),
+                    s.name
+                ),
+            });
+        }
+    }
+    found
+}
+
 /// A kind of trusted code: code that the compiler does not check, and that a review reads. Code
-/// with none of these cannot forge a capability.
+/// with none of these cannot forge a capability. `InvariantClause` is a clause of a type
+/// invariant that the compiler does not prove. The audit counts it, and `--no-trusted-code` does
+/// not refuse it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TrustedCode {
     UnsafeBlock,
@@ -145,6 +175,7 @@ pub enum TrustedCode {
     ExternFn,
     ExternImpl,
     UnsafeImpl,
+    InvariantClause,
 }
 
 impl TrustedCode {
@@ -157,6 +188,7 @@ impl TrustedCode {
             TrustedCode::ExternFn => ("`extern` function", "`extern` functions"),
             TrustedCode::ExternImpl => ("`extern impl`", "`extern impl`"),
             TrustedCode::UnsafeImpl => ("`unsafe impl`", "`unsafe impl`"),
+            TrustedCode::InvariantClause => ("`invariant` clause", "`invariant` clauses"),
         };
         format!("{n} {}", if n == 1 { one } else { many })
     }
