@@ -1576,8 +1576,10 @@ impl<'a> TypeChecker<'a> {
             .filter(|n| !direct.contains(*n))
             .cloned()
             .collect();
+        let keeps_none = self.file_has_a_function_without_invariant();
         let keep: Vec<String> = only_calls
             .into_iter()
+            .filter(|_| !keeps_none)
             .filter(|n| self.invariants_of_hold(n))
             .collect();
         changed.extend(calls_change);
@@ -1753,6 +1755,7 @@ impl<'a> TypeChecker<'a> {
             }
             let mut changes = this.fact_change_frames.pop().unwrap_or_default();
             changes.extend(written);
+            let gives_back = !this.calls_a_function_without_invariant(expr);
             for (name, behind) in changes {
                 if behind {
                     this.neutralize_facts_behind(&name);
@@ -1760,7 +1763,9 @@ impl<'a> TypeChecker<'a> {
                     this.neutralize_facts_mentioning(&name);
                 }
                 // The callee gives the invariant back.
-                this.assume_invariants_of(&name);
+                if gives_back {
+                    this.assume_invariants_of(&name);
+                }
             }
         });
         ty

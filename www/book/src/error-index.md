@@ -24,7 +24,7 @@ the test suite has one, a program that triggers it.
 - [Safety Errors](#safety-errors) — `E5001`–`E5005` (5 codes)
 - [Topology/Hardware Errors](#topologyhardware-errors) — `E6001`–`E6046` (46 codes)
 - [Tensor/Math Errors](#tensormath-errors) — `E7001`–`E7004` (4 codes)
-- [Contract/Verification Errors](#contractverification-errors) — `E8001`–`E8019` (19 codes)
+- [Contract/Verification Errors](#contractverification-errors) — `E8001`–`E8020` (20 codes)
 
 ## Warnings
 
@@ -306,7 +306,8 @@ Raised when a `requires`, `ensures` or `invariant` clause cannot be discharged, 
 | [`E8017`](/errors/E8017/) | A `comptime` block, or an assert that the compiler runs while compiling, that makes more than 200,000 calls in all, on every path that it tries. A function that calls itself two or more times at each level is the usual cause. |
 | [`E8018`](/errors/E8018/) | An `mlir!` block that uses a type name that starts with `!vx_fields`. The compiler gives these names to struct types in the MLIR that it generates. The names can change from one program to the next, so the block writes the struct type in full, such as `!llvm.struct<(i64, i64)>`. |
 | [`E8019`](/errors/E8019/) | The compiler cannot prove the invariant of a type in the file that declares the type. A function of that file assumes the invariant for each value of the type that it gets. At each `return`, the invariant must hold again for the value that the function returns, and for each value behind a `&mut` parameter. Each struct literal of the type must also give a value for which the invariant holds. Add a check, such as an `if` that stops the program, so that the compiler knows the invariant holds. |
+| [`E8020`](/errors/E8020/) | A call of a function with `without invariant` from another file. Such a function gets and gives back values whose invariant may not hold, so only the file that declares it can call it. Code in another file calls a function of that file without the clause. |
 
 ______________________________________________________________________
 
-218 diagnostics.
+219 diagnostics.

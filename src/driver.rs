@@ -2517,6 +2517,7 @@ impl CompilerDriver {
                 is_unsafe: false,
                 visibility: crate::gid::Visibility::Private,
                 exported: body.exported,
+                without_invariant: false,
                 name: body.name.clone(),
                 generics: vec![],
                 params: body
