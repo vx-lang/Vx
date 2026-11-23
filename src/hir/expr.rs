@@ -430,7 +430,11 @@ impl<'a> TypeChecker<'a> {
                 self.value_unused = value_unused;
                 self.check_task_block_expr(expr, consume)
             }
-            Expr::StructInit(..) => self.check_structinit_expr(expr, consume),
+            Expr::StructInit(..) => {
+                let ty = self.check_structinit_expr(expr, consume);
+                self.prove_invariant_of_a_struct_literal(expr, &ty);
+                ty
+            }
             Expr::Grad(..) => self.check_grad_expr(expr),
             Expr::Vjp(..) => self.check_vjp_expr(expr),
             Expr::Jvp(..) => self.check_jvp_expr(expr),

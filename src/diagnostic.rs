@@ -884,6 +884,13 @@ pub enum DiagnosticCode {
     /// and gives only numbers. Any other block goes in `unsafe { }`, because the compiler does not
     /// verify what its operations do.
     E8016,
+    /// The compiler cannot prove the invariant of a type in the file that declares the type. A
+    /// function of that file assumes the invariant for each value of the type that it gets. At
+    /// each `return`, the invariant must hold again for the value that the function returns, and
+    /// for each value behind a `&mut` parameter. Each struct literal of the type must also give a
+    /// value for which the invariant holds. Add a check, such as an `if` that stops the program,
+    /// so that the compiler knows the invariant holds.
+    E8017,
 }
 
 impl std::fmt::Display for DiagnosticCode {

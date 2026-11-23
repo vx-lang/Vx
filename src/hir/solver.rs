@@ -81,6 +81,16 @@ pub fn prover_missing_message(reason: &str) -> String {
     )
 }
 
+/// Whether `z3` can start. A caller asks once and keeps the answer.
+pub fn z3_found() -> bool {
+    std::process::Command::new("z3")
+        .arg("-version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -162,6 +162,12 @@ Code in the module can break the invariant for a short time, for example to chan
   callee assumes it when its body starts.
 - **At a struct literal** of the type, the invariant must hold for the new value.
 
+**Which clauses, and without z3.** The prover proves the clauses that it models, such as
+`0 <= len && len <= capacity`. A pointer clause, such as `valid(data, capacity)`, stays trusted
+until step 3 of section 9 gives the prover facts about the pointer in a field. The proofs need z3,
+and z3 is optional. Without z3, the compiler does not prove invariants, and it gives one warning
+for each compile. The warning names each type whose invariant it did not prove.
+
 A value behind a `&` parameter cannot change, so the function proves nothing for it at a `return`.
 A `SharedCell` field is the exception, and a type with such a field cannot have an invariant in v1.
 

@@ -107,7 +107,17 @@ Vec<T> {
   }
 
   /// An empty vector with room for `capacity` elements before it has to grow.
-  fn with_capacity(capacity : i32) -> Vec<T> {
+  ///
+  /// # Panics
+  ///
+  /// When `capacity` is negative.
+  fn with_capacity(capacity : i32) -> Vec<T>
+  ensures return.len == 0i32
+  ensures return.capacity == capacity
+  {
+    if capacity < 0 {
+      panic("Vec: with_capacity got a negative capacity");
+    }
     let ptr : *mut T = vec_alloc(sizeof<T>(), capacity as i64);
     return Vec<T> {
       data : ptr, len : 0, capacity : capacity
@@ -160,9 +170,16 @@ Vec<T> {
   ///
   /// Capacity doubles, from four upwards, so appending n values reallocates about log2(n)
   /// times. Any raw pointer or reference taken from this vector is invalidated by a growth.
+  ///
+  /// # Panics
+  ///
+  /// When the vector is full and twice its capacity does not fit in an `i32`.
   fn push(self : &mut Vec<T>, val : T) -> i32 {
     if self
     .len == self.capacity {
+      if self.capacity > 1073741823 {
+        panic("Vec: push needs a capacity that does not fit in an i32");
+      }
       let mut new_cap : i32 = 4;
       if self
       .capacity > 0 {
@@ -407,8 +424,7 @@ impl<T> Drop for VecIntoIter<T> {
         drop(element);
       }
     }
-    let vec : &mut Vec<T> = &mut self.vec;
-    vec.len = 0;
+    self.vec.len = 0;
   }
 }
 

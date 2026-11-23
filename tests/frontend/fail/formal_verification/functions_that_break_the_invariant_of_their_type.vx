@@ -1,0 +1,115 @@
+//===- functions_that_break_the_invariant_of_their_type.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// The file that declares a type with an invariant must give the invariant back. E8017 for:
+// - `bad_make`: a struct literal whose `cap` can be negative.
+// - `bad_bump`: a `return` after `n` can pass `cap`, for the value behind a `&mut` parameter.
+// - `bad_reset`: the end of a body that sets `n` below 0.
+// - `returned_local`: a returned variable whose `n` passes `cap`.
+// - `break_held`: a field of a field of a `&mut` parameter.
+// The other functions check that facts end where they must:
+// - `broken_before_a_loop`: the invariant does not hold where the loop starts, so the loop does
+//   not keep it, and `needs_a_count` cannot get `c.n >= 0`.
+// - `a_write_behind_a_field` and `a_call_behind_a_field`: a write behind `b.data` ends the fact
+//   about `b.data[0]`.
+
+struct Counter {
+  n : i32,
+  cap : i32,
+
+  invariant 0i32 <= n && n <= cap,
+}
+
+struct Holder {
+  counter : Counter,
+}
+
+struct Buffer {
+  data : *mut i32,
+}
+
+fn bad_make(cap : i32) -> Counter {
+  return Counter {
+    n : 0i32, cap : cap
+  };
+}
+
+fn bad_bump(c : &mut Counter) -> i32 {
+  c.n = c.n + 1i32;
+  return c.n;
+}
+
+fn bad_reset(c : &mut Counter) -> void {
+  c.n = -1i32;
+}
+
+fn returned_local() -> Counter {
+  let mut d = Counter {
+    n : 0i32, cap : 4i32
+  };
+  d.n = 9i32;
+  return d;
+}
+
+fn break_held(h : &mut Holder) -> void {
+  h.counter.n = -1i32;
+}
+
+fn bump(c : &mut Counter) -> void {
+  if c.n < c.cap {
+    c.n = c.n + 1i32;
+  }
+}
+
+fn needs_a_count(x : i32) -> i32
+requires x >= 0i32 {
+  return x;
+}
+
+fn broken_before_a_loop(c : &mut Counter) -> void {
+  c.n = -1i32;
+  for i in 0..3 {
+    needs_a_count(c.n);
+    bump(c);
+  }
+}
+
+fn write_zero(p : *mut i32) -> void {
+  unsafe { p[0] = 0i32; }
+}
+
+fn a_write_behind_a_field(b : &mut Buffer) -> i32
+requires b.data[0] == 1i32
+ensures return == 1i32 {
+  unsafe { b.data[0] = 2i32; }
+  let x = unsafe { b.data[0] };
+  return x;
+}
+
+fn a_call_behind_a_field(b : &mut Buffer) -> i32
+requires b.data[0] == 1i32
+ensures return == 1i32 {
+  write_zero(b.data);
+  let x = unsafe { b.data[0] };
+  return x;
+}
+
+fn main() -> i32 {
+  return 0;
+}
+
+// CHECK: Error[E8017] at {{.*}}.vx:38:10: the compiler cannot prove the invariant `(0 <= n) && (n <= cap)` of `Counter` for this struct literal
+// CHECK: Error[E8017] at {{.*}}.vx:45:3: the compiler cannot prove the invariant `(0 <= n) && (n <= cap)` of `Counter` for `c` at this `return`
+// CHECK: Error[E8017] at {{.*}}.vx:48:4: the compiler cannot prove the invariant `(0 <= n) && (n <= cap)` of `Counter` for `c` at this `return`
+// CHECK: Error[E8017] at {{.*}}.vx:57:3: {{.*}} of `Counter` for `d` at this `return`
+// CHECK: Error[E8017] at {{.*}}.vx:60:4: {{.*}} of `Counter` for `h.counter` at this `return`
+// CHECK: Error[E8006] at {{.*}}.vx:78:5: this call to 'needs_a_count' may not meet its precondition
+// CHECK: Error[E8017] at {{.*}}.vx:75:4: {{.*}} of `Counter` for `c` at this `return`
+// CHECK: Error[E8001] at {{.*}}.vx:92:3: Function 'a_write_behind_a_field' cannot prove postcondition
+// CHECK: Error[E8001] at {{.*}}.vx:100:3: Function 'a_call_behind_a_field' cannot prove postcondition

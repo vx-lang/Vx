@@ -1371,6 +1371,13 @@ impl CompilerDriver {
         if !has_errors {
             checker.errors.inner.extend(unused_functions.inner);
         }
+        let not_proved = std::mem::take(&mut checker.invariants_not_proved);
+        if let Some(warning) =
+            crate::hir::check::invariant_proofs::invariants_not_proved_warning(&not_proved)
+        {
+            checker.errors.file = None;
+            checker.errors.push_warning(warning);
+        }
         checker.errors.drop_repeats();
 
         // The machine-readable verdict, before the human-readable rendering below: one record on

@@ -1,0 +1,136 @@
+//===- functions_that_keep_the_invariant_of_their_type.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not='Warning' --implicit-check-not='Error'
+// CHECK: 4 0 3 8 2
+//
+// The file that declares a type with an invariant proves the invariant. Each function here gives
+// the invariant back: at its `return`, for each value behind a `&mut` parameter and for the value
+// that it returns, and at each struct literal. A function assumes the invariant when its body
+// starts, after a call, and after a loop that changes the value only through calls.
+
+struct Counter {
+  n : i32,
+  cap : i32,
+
+  invariant 0i32 <= n && n <= cap,
+}
+
+struct Holder {
+  counter : Counter,
+  k : i32,
+}
+
+// A buffer whose pointer is a field. A write to `data`, or behind it, keeps the facts about
+// `len` and `cap`.
+struct Buffer {
+  data : *mut i32,
+  len : i32,
+  cap : i32,
+
+  invariant 0i32 <= len && len <= cap,
+}
+
+fn make(cap : i32) -> Counter {
+  if cap < 0i32 {
+    panic("make: a negative capacity");
+  }
+  return Counter {
+    n : 0i32, cap : cap
+  };
+}
+
+// The `if` checks that `n` stays below `cap`.
+fn bump(c : &mut Counter) -> i32 {
+  if c.n < c.cap {
+    c.n = c.n + 1i32;
+  }
+  return c.n;
+}
+
+// Each call gives the invariant back.
+fn bump_twice(c : &mut Counter) -> i32 {
+  bump(c);
+  bump(c);
+  return c.n;
+}
+
+// The loop changes `c` only through calls, so the invariant holds after it.
+fn fill(c : &mut Counter) -> void {
+  for i in 0..10 {
+    bump(c);
+  }
+}
+
+// The end of the body gives the invariant back, as a `return` does.
+fn reset(c : &mut Counter) -> void {
+  c.n = 0i32;
+}
+
+// The value of a call has the invariant.
+fn copy_of(c : &Counter) -> Counter {
+  let d = make(c.cap);
+  return d;
+}
+
+// A value in a field of a `&mut` parameter comes back too.
+fn bump_held(h : &mut Holder) -> i32 {
+  h.k = h.k + 1i32;
+  bump(&mut h.counter);
+  return h.counter.n;
+}
+
+// `new_cap` ends with its block, and its facts stay under a new name. Without the `panic`, a
+// `cap` of 1000 or more would give a `new_cap` of 4, below `len`.
+fn grow(b : &mut Buffer, data : *mut i32) -> void {
+  if b.len == b.cap {
+    if b.cap >= 1000i32 {
+      panic("grow: the buffer is too large");
+    }
+    let mut new_cap : i32 = 4i32;
+    if b.cap > 0i32 {
+      new_cap = b.cap * 2i32;
+    }
+    b.data = data;
+    b.cap = new_cap;
+  }
+}
+
+fn store(b : &mut Buffer, x : i32) -> void {
+  if b.len < b.cap {
+    unsafe { b.data[b.len] = x; }
+    b.len = b.len + 1i32;
+  }
+}
+
+fn first_cell(cells : &mut Tensor<i32, [8]>) -> *mut i32 {
+  return &mut cells[0] as *mut i32;
+}
+
+fn main() -> i32 {
+  let mut c = make(4i32);
+  bump_twice(&mut c);
+  fill(&mut c);
+  let full = c.n;
+  reset(&mut c);
+  let mut h = Holder {
+    counter : copy_of(&c), k : 6i32
+  };
+  bump_held(&mut h);
+  bump_held(&mut h);
+  let mut cells : Tensor<i32, [8]> = Tensor<i32, [8]>::new();
+  let p = first_cell(&mut cells);
+  let mut b = Buffer {
+    data : p, len : 0i32, cap : 2i32
+  };
+  store(&mut b, 5i32);
+  store(&mut b, 6i32);
+  grow(&mut b, p);
+  store(&mut b, 7i32);
+  println!("{} {} {} {} {}", full, c.n, b.len, h.k, h.counter.n);
+  return 0;
+}

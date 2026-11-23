@@ -182,3 +182,78 @@ fn opting_out_compiles_but_says_so_every_time() {
         "the opt-out downgrades the error, it does not keep it:\n{text}"
     );
 }
+
+/// A function that breaks the invariant of its type: `n` can pass `cap`.
+const BROKEN_INVARIANT: &str = r#"struct Counter {
+  n : i32,
+  cap : i32,
+
+  invariant 0i32 <= n && n <= cap,
+}
+
+fn bad_bump(c : &mut Counter) -> i32 {
+  c.n = c.n + 1i32;
+  return c.n;
+}
+
+fn main() -> i32 {
+  let mut c = Counter { n : 0i32, cap : 1i32 };
+  return bad_bump(&mut c) - 1i32;
+}
+"#;
+
+/// Runs vxc on `BROKEN_INVARIANT` with `PATH` and the extra `args`.
+fn run_broken_invariant(tmp: &Path, path: &str, args: &[&str]) -> (bool, String) {
+    std::fs::create_dir_all(tmp).expect("tmp");
+    let prog = tmp.join("broken_invariant.vx");
+    std::fs::write(&prog, BROKEN_INVARIANT).expect("write program");
+    let out = Command::new(env!("CARGO_BIN_EXE_vxc"))
+        .args(args)
+        .arg(&prog)
+        .args(["--action", "emit-mlir"])
+        .env("PATH", path)
+        .output()
+        .expect("run vxc");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (out.status.success(), text)
+}
+
+/// With z3, the compiler proves the invariant and refuses `bad_bump`. This shows that the
+/// program needs a proof, so the test without z3 below tests something.
+#[test]
+fn with_a_solver_a_broken_invariant_is_an_error() {
+    if which("z3").is_err() {
+        eprintln!("skipping: no z3 on this machine");
+        return;
+    }
+    let tmp = Path::new(env!("CARGO_TARGET_TMPDIR")).join("vx-invariant-with-z3");
+    let path = std::env::var("PATH").unwrap_or_default();
+    let (ok, text) = run_broken_invariant(&tmp, &path, &[]);
+    assert!(!ok, "a broken invariant must not compile:\n{text}");
+    assert!(text.contains("E8017"), "the error must be E8017:\n{text}");
+}
+
+/// Without z3, the compiler does not prove invariants. It compiles the program and gives one
+/// warning for the compile, which names the type. A normal compile and a parallel compile
+/// (`-j`) give the same warning.
+#[test]
+fn without_a_solver_one_warning_names_the_types_whose_invariants_were_not_proved() {
+    let tmp = Path::new(env!("CARGO_TARGET_TMPDIR")).join("vx-invariant-without-z3");
+    let path = path_without_z3(&tmp.join("bin"));
+    for args in [&[][..], &["-j", "4"][..]] {
+        let (ok, text) = run_broken_invariant(&tmp, &path, args);
+        assert!(ok, "without z3 the program compiles ({args:?}):\n{text}");
+        assert!(!text.contains("E8017"), "no proof ran ({args:?}):\n{text}");
+        let warning = "z3 is not installed, so the compiler did not prove the invariants of 1 \
+                       type: `Counter`. Install z3 to prove them";
+        assert_eq!(
+            text.matches(warning).count(),
+            1,
+            "one warning for the compile ({args:?}):\n{text}"
+        );
+    }
+}

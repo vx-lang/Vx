@@ -762,6 +762,14 @@ pub struct TypeChecker<'a> {
     /// prover facts end after the call, because its `requires` is proved before it runs.
     /// `true` marks a variable whose pointer value stays: only the memory behind it changes.
     pub(crate) fact_change_frames: Vec<Vec<(String, bool)>>,
+    /// The values that the function must give back with their invariant, at each `return`.
+    pub(crate) invariant_goals: Vec<crate::hir::check::invariant_proofs::InvariantGoal>,
+    /// Whether z3 can run, found at the first proof of an invariant.
+    pub(crate) z3_found: Option<bool>,
+    /// The types whose invariants the compiler did not prove, because z3 cannot run.
+    pub invariants_not_proved: std::collections::BTreeSet<String>,
+    /// The variables whose invariant the last loop that the checker started keeps.
+    pub(crate) invariants_a_loop_keeps: Vec<String>,
     /// The integer type of each old value that the prover's facts named, as `$old_N` in
     /// `x = x + 1`. Each name is new, so the facts about two old values of `x` do not meet.
     pub(crate) old_values: Vec<ElementType>,
@@ -880,6 +888,10 @@ impl<'a> TypeChecker<'a> {
             string_literal_lets: std::collections::HashMap::new(),
             changed_vars: std::collections::HashSet::new(),
             fact_change_frames: Vec::new(),
+            invariant_goals: Vec::new(),
+            z3_found: None,
+            invariants_not_proved: std::collections::BTreeSet::new(),
+            invariants_a_loop_keeps: Vec::new(),
             old_values: Vec::new(),
             exit_values: Vec::new(),
             end_values: Vec::new(),
@@ -960,9 +972,10 @@ impl<'a> TypeChecker<'a> {
         let depth = self.scopes.len();
         if let Some(vars) = self.scopes.pop() {
             self.pointer_facts_end_scope(&vars);
-            // After the scope, the name is an outer variable, or no variable.
-            for name in vars.keys() {
-                self.forget_value_facts_about(name.as_ref());
+            // After the scope, the name is an outer variable, or no variable. The value of an
+            // integer variable keeps its facts under a new name.
+            for (name, (ty, _)) in &vars {
+                self.end_the_name_of_a_variable(name.as_ref(), ty);
             }
         }
         self.borrow.moved_vars.pop();
@@ -2259,6 +2272,7 @@ impl<'a> TypeChecker<'a> {
         {
             self.consteval.constraints.push(req.clone());
         }
+        let outer_invariant_goals = self.start_invariant_proofs(func);
         self.start_pointer_facts(func);
 
         // Pre-scan: gather the value contracts the consumer's asserts impose, so a
@@ -2307,6 +2321,7 @@ impl<'a> TypeChecker<'a> {
         // without one is checked here, from what is known at the end.
         if !exits && !self.speculating {
             self.prove_pointer_ensures(None, func.span, "at the end of the body");
+            self.prove_invariants_at_return(None, &func.span);
             for ens in func
                 .ensures
                 .iter()
@@ -2325,6 +2340,7 @@ impl<'a> TypeChecker<'a> {
             }
         }
         self.consteval.current_ensures = prev_ensures;
+        self.end_invariant_proofs(outer_invariant_goals);
 
         // W1009: Unused function parameters. A parameter that only a contract names is used:
         // the contract is about it.

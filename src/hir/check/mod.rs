@@ -32,6 +32,7 @@ pub mod drops;
 pub mod escape;
 pub mod host_waits;
 pub mod imported_errors;
+pub mod invariant_proofs;
 pub mod lanes;
 pub mod literals;
 pub mod mlir_dialects;

@@ -151,7 +151,9 @@ struct Interval {
 }
 
 fn widen(r : &mut Interval) -> i32 {
-    r.hi = r.hi + 1;
+    if r.hi < 1000000 {
+        r.hi = r.hi + 1;
+    }
     return 0;
 }
 
@@ -182,8 +184,24 @@ error outside `std::vec`. Code in another module can still assign a whole value,
 A `safe` extern function cannot return a value of such a type, or take a `&mut` or a `*mut` to such
 a value (`E8015`). C code does not keep the invariant. Without `safe`, each call is in an `unsafe` block.
 
-The prover does not check the invariant yet, so the module of the type must keep it true. Later,
-each use of the type will get the invariant as a fact
+In the module of the type, the prover checks the invariant (`E8017`):
+
+- A function of the module assumes the invariant when its body starts, for each value of the type
+  that it gets: a parameter, a field of a parameter, or a value behind a reference.
+- After a call, it assumes the invariant for the value that the call returns, and for each value
+  that the call can change.
+- At each `return`, the invariant must hold for the value that the function returns, and for each
+  value behind a `&mut` parameter.
+- Each struct literal of the type must make a value for which the invariant holds.
+
+So `widen` needs its `if`. Without it, `r.hi + 1` wraps to a negative number when `r.hi` is the
+largest `i64`, and the prover reports `E8017` at the `return` of `widen`.
+
+The prover checks the clauses that it can reason about, such as `lo <= hi`. It does not check a
+pointer clause, such as `valid(data, capacity)`. Without z3, the compiler does not check invariants.
+It gives one warning for the compile, which names each type whose invariant it did not check.
+
+Code outside the module does not get the invariant as a fact yet
 ([Vx#2832](https://github.com/vx-lang/Vx/issues/2832)).
 
 ## What checks these
