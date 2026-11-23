@@ -77,17 +77,10 @@ impl<'a> TypeChecker<'a> {
             .collect()
     }
 
-    /// Whether the prover proves `clause`: it models the clause, which calls no function and is
-    /// not `true`. A capability type has only `invariant true`, which needs no proof.
+    /// Whether the prover proves `clause`. A capability type has only `invariant true`, which
+    /// needs no proof.
     fn is_a_clause_to_prove(clause: &Expr) -> bool {
-        if matches!(clause, Expr::Identifier(id) if id.name.as_ref() == "true") {
-            return false;
-        }
-        let mut has_a_call = false;
-        crate::syntax::visit_expr(clause, &mut |e| {
-            has_a_call |= matches!(e, Expr::FunctionCall(_) | Expr::MethodCall(_));
-        });
-        !has_a_call && crate::hir::prover::is_modelled(clause)
+        !is_true(clause) && is_a_proved_clause(clause)
     }
 
     /// Whether the function that the checker checks can have an invariant to prove: its file
@@ -535,6 +528,21 @@ pub(crate) fn has_a_clause_to_prove(decl: &StructDecl) -> bool {
     decl.invariants
         .iter()
         .any(TypeChecker::is_a_clause_to_prove)
+}
+
+/// Whether the compiler proves the invariant clause `clause`. A clause that calls a function,
+/// such as the pointer clause `valid(data, capacity)`, stays trusted, and `vxc --audit` lists it.
+pub(crate) fn is_a_proved_clause(clause: &Expr) -> bool {
+    let mut has_a_call = false;
+    crate::syntax::visit_expr(clause, &mut |e| {
+        has_a_call |= matches!(e, Expr::FunctionCall(_) | Expr::MethodCall(_));
+    });
+    !has_a_call && crate::hir::prover::is_modelled(clause)
+}
+
+/// Whether `clause` is `true`.
+fn is_true(clause: &Expr) -> bool {
+    matches!(clause, Expr::Identifier(id) if id.name.as_ref() == "true")
 }
 
 /// The one warning of a compile where no solver could start, which names the types whose

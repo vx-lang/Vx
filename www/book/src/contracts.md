@@ -226,9 +226,9 @@ So `widen` needs its `if`. Without it, `r.hi + 1` wraps to a negative number whe
 largest `i64`, and the prover reports `E8018` at the `return` of `widen`.
 
 The prover checks the clauses that it can reason about, such as `lo <= hi`. It does not check a
-pointer clause, such as `valid(data, capacity)`. When no solver can start, the compiler does not
-check invariants. It gives one warning for the compile, which names each type whose invariant it
-did not check.
+pointer clause, such as `valid(data, capacity)`, and `vxc --audit` lists each such clause. When no
+solver can start, the compiler does not check invariants. It gives one warning for the compile,
+which names each type whose invariant it did not check.
 
 The compiler checks the invariants of the types of `core` and `std`, such as the invariant of
 `Vec`, only with `vxc --prove-library-invariants`. The library has its own tests for them, so a
