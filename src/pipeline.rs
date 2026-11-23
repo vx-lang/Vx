@@ -614,6 +614,8 @@ struct FunctionCheck {
     /// Capacity summaries this worker produced (the function, plus any generic it was first
     /// to instantiate) -- the cross-call fold's input, collected after the parallel phase.
     capacity_summaries: Vec<crate::hir::check::capacity_fold::FnCapacitySummary>,
+    /// The types whose invariants the check did not prove, because z3 cannot run.
+    invariants_not_proved: std::collections::BTreeSet<String>,
 }
 
 // ---- Phase 3: lowering AST types to the flat GID stream ------------------------------------
@@ -1352,6 +1354,7 @@ fn check_one_function(
         .collect();
     let gen_structs = checker.mono.generated_structs;
     let capacity_summaries = std::mem::take(&mut checker.traffic.capacity_summaries);
+    let invariants_not_proved = std::mem::take(&mut checker.invariants_not_proved);
 
     // Lower this function's type references to the flat GID stream (Phase 3).
     emit_function_type_gids(func, &mut worker);
@@ -1364,6 +1367,7 @@ fn check_one_function(
         module_idx,
         generated_structs: gen_structs,
         capacity_summaries,
+        invariants_not_proved,
     }
 }
 
@@ -1663,6 +1667,16 @@ fn type_check_phase(
             .filter(|d| d.level == DiagnosticLevel::Warning)
             .cloned(),
     );
+    // One warning for the whole compile when no solver can run.
+    let not_proved: std::collections::BTreeSet<String> = check_results
+        .iter()
+        .flat_map(|c| c.invariants_not_proved.iter().cloned())
+        .collect();
+    if let Some(warning) =
+        crate::hir::check::invariant_proofs::invariants_not_proved_warning(&not_proved)
+    {
+        warnings.push(crate::diagnostic::Diagnostic::warning(warning));
+    }
     let errors: Vec<&crate::diagnostic::Diagnostic> = found()
         .filter(|d| d.level == DiagnosticLevel::Error)
         .collect();
@@ -2202,6 +2216,7 @@ mod gid_stream_tests {
                 module_idx: 0,
                 generated_structs: Vec::new(),
                 capacity_summaries: Vec::new(),
+                invariants_not_proved: Default::default(),
             }];
             let (_s, arena, offsets, slow, gen) = deduplication_phase(&results, &session);
             let mut streams = extract_type_streams(&mut results);
