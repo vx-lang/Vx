@@ -2650,27 +2650,7 @@ fn cancel_on_err<'c>(
     val: Value<'c, 'c>,
 ) -> Result<melior::ir::BlockRef<'c, 'c>, LowerError> {
     // `Result` declares `Ok` first and `Err` second.
-    let tag = block.append_operation(
-        OperationBuilder::new("llvm.extractvalue", gen.loc())
-            .add_operands(&[val])
-            .add_results(&[gen.i32_ty])
-            .add_attributes(&[(
-                Identifier::new(gen.context, "position"),
-                melior::ir::attribute::DenseI64ArrayAttribute::new(gen.context, &[0]).into(),
-            )])
-            .build()?,
-    );
-    let err = constant_i32(gen, block, 1)?;
-    let cond = block.append_operation(
-        OperationBuilder::new("arith.cmpi", gen.loc())
-            .add_operands(&[tag.result(0)?.into(), err])
-            .add_attributes(&[(
-                Identifier::new(gen.context, "predicate"),
-                IntegerAttribute::new(gen.i64_ty, 0).into(),
-            )])
-            .add_results(&[gen.i1_ty])
-            .build()?,
-    );
+    let cond = super::emit_variant_test(gen, &block, val, val.r#type(), 1)?;
     let region = block
         .parent_region()
         .expect("a block being lowered into always sits in a region");
@@ -2678,7 +2658,7 @@ fn cancel_on_err<'c>(
     let next_b = region.append_block(melior::ir::Block::new(&[]));
     block.append_operation(
         OperationBuilder::new("cf.cond_br", gen.loc())
-            .add_operands(&[cond.result(0)?.into()])
+            .add_operands(&[cond])
             .add_successors(&[&failed_b, &next_b])
             .add_attributes(&[(
                 Identifier::new(gen.context, "operandSegmentSizes"),
@@ -5732,9 +5712,10 @@ pub(crate) fn is_narrower_int(slot: &str, want: &str) -> bool {
 }
 
 /// The payload slots of an enum's `{tag, slot, slot, ..}` struct type, one per payload
-/// position, split at the commas that are not inside a nested type.
+/// position, split at the commas that are not inside a nested type. An enum with no tag has
+/// one slot, which is never an `i32`.
 pub(crate) fn enum_payload_slot_texts(struct_ty_text: &str) -> Vec<String> {
-    let Some(start) = struct_ty_text.find("(i32, ").map(|i| i + 6) else {
+    let Some(start) = struct_ty_text.find("\", (").map(|i| i + 4) else {
         return Vec::new();
     };
     let Some(end) = struct_ty_text.rfind(')') else {
@@ -5743,7 +5724,11 @@ pub(crate) fn enum_payload_slot_texts(struct_ty_text: &str) -> Vec<String> {
     if end <= start {
         return Vec::new();
     }
-    split_top_level(&struct_ty_text[start..end])
+    let mut slots = split_top_level(&struct_ty_text[start..end]);
+    if slots.first().is_some_and(|tag| tag == "i32") {
+        slots.remove(0);
+    }
+    slots
 }
 
 /// Splits a list of types at the commas that are not inside a nested type.
@@ -5967,6 +5952,7 @@ impl<'c> LowerToMelior<'c> for EnumVariantExpr {
             }
         }
 
+        let variant_ordinal = tag_val;
         let i32_ty = gen.i32_ty;
         let tag_op = OperationBuilder::new("arith.constant", gen.loc())
             .add_results(&[i32_ty])
@@ -5985,25 +5971,33 @@ impl<'c> LowerToMelior<'c> for EnumVariantExpr {
         let struct_ty = Type::parse(gen.context, &enum_ty_str).ok_or_else(|| {
             crate::codegen::lower::LowerError::ParseType("Type::parse failed".to_string())
         })?;
-        let undef_op = OperationBuilder::new("llvm.mlir.undef", gen.loc())
+        // An enum with no tag is a null pointer for one variant, and its payload for the other.
+        let struct_text = struct_ty.to_string();
+        let null_variant = gen.tagless_null_variant(&struct_text);
+        let start = match null_variant {
+            Some(null) if null as i64 == variant_ordinal => "llvm.mlir.zero",
+            _ => "llvm.mlir.undef",
+        };
+        let start_op = OperationBuilder::new(start, gen.loc())
             .add_results(&[struct_ty])
             .build()?;
-        let undef_val = block.append_operation(undef_op).result(0)?.into();
-
-        let insert_tag_op = OperationBuilder::new("llvm.insertvalue", gen.loc())
-            .add_operands(&[undef_val, tag_val])
-            .add_results(&[struct_ty])
-            .add_attributes(&[(
-                Identifier::new(gen.context, "position"),
-                melior::ir::attribute::DenseI64ArrayAttribute::new(gen.context, &[0]).into(),
-            )])
-            .build()?;
-        let mut struct_val = block.append_operation(insert_tag_op).result(0)?.into();
+        let mut struct_val = block.append_operation(start_op).result(0)?.into();
+        if null_variant.is_none() {
+            let insert_tag_op = OperationBuilder::new("llvm.insertvalue", gen.loc())
+                .add_operands(&[struct_val, tag_val])
+                .add_results(&[struct_ty])
+                .add_attributes(&[(
+                    Identifier::new(gen.context, "position"),
+                    melior::ir::attribute::DenseI64ArrayAttribute::new(gen.context, &[0]).into(),
+                )])
+                .build()?;
+            struct_val = block.append_operation(insert_tag_op).result(0)?.into();
+        }
 
         let mut block = block;
         if let Some(payload_exprs) = payload {
             // Each element of the payload goes in the slot for its position.
-            let slots = enum_payload_slot_texts(&struct_ty.to_string());
+            let slots = enum_payload_slot_texts(&struct_text);
             for (i, payload_expr) in payload_exprs.iter().enumerate() {
                 let rank = match gen.infer_ast_type(payload_expr) {
                     Some(syntax::Type::Tensor(_, dims, _)) => Some(dims.len()),
@@ -6048,7 +6042,7 @@ impl<'c> LowerToMelior<'c> for EnumVariantExpr {
                         Identifier::new(gen.context, "position"),
                         melior::ir::attribute::DenseI64ArrayAttribute::new(
                             gen.context,
-                            &[i as i64 + 1],
+                            &[super::enum_payload_field(gen, &struct_text, i) as i64],
                         )
                         .into(),
                     )])
