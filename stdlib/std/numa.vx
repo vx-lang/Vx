@@ -1,0 +1,79 @@
+//===- numa.vx - Vx Standard Library ------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// NUMA nodes, and the copy and the fill of a large range on many threads.
+//
+// A NUMA node is a part of the memory of a machine, with the CPUs next to it. A CPU reads and
+// writes the memory of its own node faster than the memory of another node. A machine with one
+// socket usually has one node.
+//
+// `copy_parallel` and `fill_parallel` do what `copy_nonoverlapping` and `write_bytes` of
+// `core::ptr` do, for a large range. The runtime splits the range into parts and runs them on a
+// pool of threads, which starts at the first large call. On a machine with two or more nodes, a
+// thread on the node that holds a part runs it. A part that is not in memory yet goes to a node by
+// its place in the range: the first parts to the first node, and so on. Its first write puts its
+// pages on that node. A copy of less than 2 MiB, or a fill of less than 4 MiB, runs on the calling
+// thread.
+//
+// `VX_COPY_THREADS=n` sets the number of threads, the calling thread too. `VX_COPY_THREADS=1`
+// runs each call on the calling thread. The runtime code is
+// stdlib/rust_core/src/ffi/numa.rs.
+//===----------------------------------------------------------------------===//
+import core::option;
+
+extern {
+  /// The Rust core behind `node_count`.
+  pub fn vx_numa_node_count() -> i32;
+  /// The Rust core behind `node_of`: the node, or -1.
+  pub fn vx_numa_node_of(p : *const u8) -> i32;
+  /// The Rust core behind `copy_parallel`, in bytes.
+  pub fn vx_copy_parallel(dst : *mut u8, src : *const u8, count : i64) -> void;
+  /// The Rust core behind `fill_parallel`, in bytes.
+  pub fn vx_fill_parallel(dst : *mut u8, byte : u8, count : i64) -> void;
+}
+
+/// The number of NUMA nodes. 1 when the system does not say, as on macOS.
+pub fn node_count() -> i32 {
+  return unsafe { vx_numa_node_count() };
+}
+
+/// The node that holds the page at `p`. `None` when no write put the page in memory yet, or when
+/// the system does not say. The question does not put the page in memory.
+pub fn node_of<T>(p : *const T) -> Option<i32> {
+  let node = unsafe { vx_numa_node_of(numa_bytes(p)) };
+  if node < 0 {
+    return Option<i32>::None;
+  }
+  return Option<i32>::Some(node);
+}
+
+/// Copies `count` values from `src` to `dst` on many threads, as `copy_nonoverlapping` does. The
+/// two ranges must not overlap.
+pub unsafe fn copy_parallel<T>(src : *const T, dst : *mut T, count : usize) -> void {
+  let bytes = (count as i64) * sizeof<T>();
+  unsafe { vx_copy_parallel(numa_bytes_mut(dst), numa_bytes(src), bytes) };
+}
+
+/// Sets each byte of `count` values at `dst` to `byte` on many threads, as `write_bytes` does.
+pub unsafe fn fill_parallel<T>(dst : *mut T, byte : u8, count : usize) -> void {
+  let bytes = (count as i64) * sizeof<T>();
+  unsafe { vx_fill_parallel(numa_bytes_mut(dst), byte, bytes) };
+}
+
+/// The same address as a pointer to bytes. `as` cannot change the type that a pointer points to.
+fn numa_bytes<T>(p : *const T) -> *const u8 {
+  return unsafe { mlir!( inputs : (%p = p : !llvm.ptr), returns : *const u8, dialects : ["llvm"]) {
+      macro.yield %p : !llvm.ptr
+    } };
+}
+
+/// `numa_bytes` for a mutable pointer.
+fn numa_bytes_mut<T>(p : *mut T) -> *mut u8 {
+  return unsafe { mlir!( inputs : (%p = p : !llvm.ptr), returns : *mut u8, dialects : ["llvm"]) {
+      macro.yield %p : !llvm.ptr
+    } };
+}

@@ -16,6 +16,7 @@ pub(crate) mod crash_report;
 pub mod io;
 pub mod llama;
 pub mod macros;
+pub mod numa;
 pub mod rt;
 pub mod sched;
 pub mod stack;
