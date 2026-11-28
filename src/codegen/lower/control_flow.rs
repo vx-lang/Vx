@@ -944,45 +944,9 @@ fn lower_for_loop<'c>(
 
         let (opt_val, opt_ty, cond_block_end) = gen.generate_expr(&next_call, cond_block)?;
 
-        let extract_tag_op = OperationBuilder::new("llvm.extractvalue", gen.loc())
-            .add_operands(&[opt_val])
-            .add_results(&[i32_ty])
-            .add_attributes(&[(
-                Identifier::new(gen.context, "position"),
-                melior::ir::attribute::DenseI64ArrayAttribute::new(gen.context, &[0]).into(),
-            )])
-            .build()?;
-        let tag_val = cond_block_end
-            .append_operation(extract_tag_op)
-            .result(0)?
-            .into();
-
-        let c1_op = cond_block_end.append_operation(
-            OperationBuilder::new("arith.constant", gen.loc())
-                .add_results(&[i32_ty])
-                .add_attributes(&[(
-                    Identifier::new(gen.context, "value"),
-                    IntegerAttribute::new(i32_ty, 0).into(),
-                )])
-                .build()?,
-        );
-        let c1_val = c1_op.result(0)?.into();
-
-        let cmpi_op = cond_block_end.append_operation(
-            OperationBuilder::new("arith.cmpi", gen.loc())
-                .add_operands(&[tag_val, c1_val])
-                .add_results(&[gen.i1_ty])
-                .add_attributes(&[(
-                    Identifier::new(gen.context, "predicate"),
-                    IntegerAttribute::new(
-                        gen.i64_ty,
-                        melior::dialect::arith::CmpiPredicate::Eq as i64,
-                    )
-                    .into(),
-                )])
-                .build()?,
-        );
-        let cond_val = cmpi_op.result(0)?.into();
+        // `Option` declares `Some` first.
+        let cond_val =
+            crate::codegen::lower::emit_variant_test(gen, &cond_block_end, opt_val, opt_ty, 0)?;
 
         cond_block_end.append_operation(
             OperationBuilder::new("cf.cond_br", gen.loc())
@@ -997,13 +961,10 @@ fn lower_for_loop<'c>(
         );
 
         let opt_ty_str = opt_ty.to_string();
-        let mut payload_ty_str = if opt_ty_str.contains("(i32, ") {
-            let start = opt_ty_str.find("(i32, ").unwrap() + 6;
-            let end = opt_ty_str.rfind(')').unwrap();
-            opt_ty_str[start..end].to_string()
-        } else {
-            "i32".to_string()
-        };
+        let mut payload_ty_str = crate::codegen::lower::expr::enum_payload_slot_texts(&opt_ty_str)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| "i32".to_string());
         // A struct payload prints inside the option's type without its dialect prefix, and
         // parses only with it, as `match` lowering also finds.
         if ["struct", "ptr", "array"]
@@ -1021,7 +982,11 @@ fn lower_for_loop<'c>(
             .add_results(&[payload_ty])
             .add_attributes(&[(
                 Identifier::new(gen.context, "position"),
-                melior::ir::attribute::DenseI64ArrayAttribute::new(gen.context, &[1]).into(),
+                melior::ir::attribute::DenseI64ArrayAttribute::new(
+                    gen.context,
+                    &[crate::codegen::lower::enum_payload_field(gen, &opt_ty_str, 0) as i64],
+                )
+                .into(),
             )])
             .build()?;
         let payload_val = body_block

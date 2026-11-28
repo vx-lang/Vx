@@ -5,18 +5,16 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// A reference, a `Box` and a `NonNull` are never null. So the default code generator stores
-// `None` of such an `Option` as a null pointer, and the `Option` has no tag. The `sizes` line
-// checks this: 8 bytes, against 16 for an `Option` of a raw pointer or an `i64`. The AST code
-// generator keeps the tag, so its `sizes` line differs.
+// A reference, a `Box` and a `NonNull` are never null. So both code generators store `None` of
+// such an `Option` as a null pointer, and the `Option` has no tag. The `sizes` line checks this:
+// 8 bytes, against 16 for an `Option` of a raw pointer or an `i64`.
 //
 // The other lines check that each value reads back with both code generators. `Option` puts
 // its empty variant second. `Link` puts it first, so the program checks both orders.
 //
-// RUN: vxc %s --run 2>&1 | FileCheck %s --check-prefixes=CHECK,FLAT --implicit-check-not=Error
-// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --check-prefixes=CHECK,AST --implicit-check-not=Error
-// FLAT: {{^}}sizes 8 8 8 8 16 16{{$}}
-// AST: {{^}}sizes 16 16 16 16 16 16{{$}}
+// RUN: vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}sizes 8 8 8 8 16 16{{$}}
 // CHECK-NEXT: {{^}}tree 15 26{{$}}
 // CHECK-NEXT: {{^}}list 10 45{{$}}
 // CHECK-NEXT: {{^}}refs 60 20 -1{{$}}
