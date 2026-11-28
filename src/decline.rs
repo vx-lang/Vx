@@ -42,7 +42,11 @@ pub enum GapFunction {
 ///
 /// - a method of a type that takes no type arguments, `P$get`;
 /// - a function or type with one scalar argument, `sum$i64`;
-/// - a method of a type with one scalar argument, `Vec$i32$push`.
+/// - a method of a concrete impl of a type with one scalar argument, `Pair$i32$sum`.
+///
+/// A method of a *generic* impl carries the type argument on its own name as well — `v.push(1)`
+/// on a `Vec<i32>` is `Vec$i32$push$i32` — so it has one part more than the third shape and is
+/// not read.
 ///
 /// Every other name keeps the words the compiler made, because a name that reads right for
 /// some programs and wrong for others is worse than one that says it is made up.
@@ -66,7 +70,10 @@ fn source_spelling_of_instance(name: &str) -> Option<String> {
         }
         // Vx has no turbofish: `Vec::<i32>::new()` is `Vec<i32>::new()`.
         [base, arg] if plain(base) && scalar(arg) => Some(format!("{base}<{arg}>")),
-        [base, arg, method] if plain(base) && scalar(arg) && method_like(method) => {
+        // A method of a concrete impl of a type with one scalar argument, `Pair$i32$sum`. The
+        // base has to be a type: a generic function's two arguments make the same shape, and a
+        // struct name may be lower case (`pick$f32$topology_test`).
+        [base, arg, method] if type_like(base) && scalar(arg) && method_like(method) => {
             Some(format!("{base}<{arg}>::{method}"))
         }
         _ => None,
@@ -285,8 +292,8 @@ mod tests {
             // One scalar type argument, in Vx spelling: there is no turbofish.
             ("id$i32", "id<i32>"),
             ("Pair$f32", "Pair<f32>"),
-            // A method of a type with one scalar argument.
-            ("Vec$i32$push", "Vec<i32>::push"),
+            // A method of a concrete impl of a type with one scalar argument.
+            ("Pair$i32$sum", "Pair<i32>::sum"),
         ] {
             assert_eq!(
                 named(made),
@@ -294,15 +301,23 @@ mod tests {
                 "{made} should read as {source}"
             );
         }
-        // The shapes the name cannot settle keep the words the compiler made and say so: a type
-        // inside a type argument, more than one type argument, a pointer or a reference, a
-        // trait segment, and a topology key.
+        // The shapes the name cannot settle keep the words the compiler made and say so.
         for made in [
+            // A type inside a type argument, a pointer, a reference, a trait segment.
             "id$Vec$i32",
-            "pair$f32$i32",
             "id$ptr$mut$i32",
             "id$ref$const$Point",
             "i64$From$i32$from",
+            // A method of a generic impl carries its own type argument: one part too many.
+            "Vec$i32$push$i32",
+            // A generic function with two scalar arguments has the same three parts as a method
+            // of a type with one, so the base has to be a type.
+            "pick$f32$topology_test",
+            // A lower-case struct name is a type, but `id` is not, so neither is read: the
+            // two-part guard on the receiver.
+            "topology_test$run",
+            "id$Point",
+            // A topology key is an encoded identity.
             "exp_helper$topology$746f706f",
         ] {
             assert_eq!(
