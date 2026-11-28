@@ -630,6 +630,105 @@ macro_rules! instantiate_file_ffi {
             }
         }
 
+        /// The time when the file at `c_path` last changed, in seconds since 1970, in `*seconds`.
+        /// It follows symbolic links as `stat` does. A time before 1970 is negative. The status
+        /// is as for `vx_file_try_open`.
+        ///
+        /// # Safety
+        /// `c_path` is as for `vx_file_try_open`, and `seconds` and `native_code` must be
+        /// writable.
+        #[no_mangle]
+        pub unsafe extern "C" fn vx_file_try_modified_time(
+            c_path: *const std::ffi::c_char,
+            seconds: *mut i64,
+            native_code: *mut i32,
+        ) -> i32 {
+            unsafe {
+                *seconds = 0;
+                *native_code = 0;
+            }
+            let modified = |path: &std::path::Path| std::fs::metadata(path)?.modified();
+            match unsafe { vx_file_with_path(c_path, modified) } {
+                Ok(time) => {
+                    let found = match time.duration_since(std::time::UNIX_EPOCH) {
+                        Ok(after) => after.as_secs() as i64,
+                        Err(before) => -(before.duration().as_secs() as i64),
+                    };
+                    unsafe { *seconds = found };
+                    VX_FILE_STATUS_OK
+                }
+                Err(error) => {
+                    let mut has_native_code = false;
+                    unsafe { vx_file_store_error(&error, native_code, &mut has_native_code) }
+                }
+            }
+        }
+
+        /// Set the modified time and the access time of the file at `c_path` to `seconds` since
+        /// 1970. It follows symbolic links. The status is as for `vx_file_try_open`.
+        ///
+        /// # Safety
+        /// `c_path` is as for `vx_file_try_open`, and `native_code` must be writable.
+        #[no_mangle]
+        pub unsafe extern "C" fn vx_file_try_set_modified_time(
+            c_path: *const std::ffi::c_char,
+            seconds: i64,
+            native_code: *mut i32,
+        ) -> i32 {
+            unsafe { *native_code = 0 };
+            let offset = std::time::Duration::from_secs(seconds.unsigned_abs());
+            let time = if seconds >= 0 {
+                std::time::UNIX_EPOCH + offset
+            } else {
+                std::time::UNIX_EPOCH - offset
+            };
+            // Only the times change, so a file that the program cannot write still gets them
+            // when the program owns it, as with `touch`.
+            let set = |path: &std::path::Path| {
+                let times = std::fs::FileTimes::new()
+                    .set_accessed(time)
+                    .set_modified(time);
+                std::fs::File::open(path)?.set_times(times)
+            };
+            match unsafe { vx_file_with_path(c_path, set) } {
+                Ok(()) => VX_FILE_STATUS_OK,
+                Err(error) => {
+                    let mut has_native_code = false;
+                    unsafe { vx_file_store_error(&error, native_code, &mut has_native_code) }
+                }
+            }
+        }
+
+        /// Make one folder at `c_path`, with mode 0750 on Unix. The folders above it must exist.
+        /// A path that names a file or a folder gives the status of `AlreadyExists`. The status is
+        /// as for `vx_file_try_open`.
+        ///
+        /// # Safety
+        /// `c_path` is as for `vx_file_try_open`, and `native_code` must be writable.
+        #[no_mangle]
+        pub unsafe extern "C" fn vx_file_try_create_folder(
+            c_path: *const std::ffi::c_char,
+            native_code: *mut i32,
+        ) -> i32 {
+            unsafe { *native_code = 0 };
+            let create = |path: &std::path::Path| {
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o750);
+                }
+                builder.create(path)
+            };
+            match unsafe { vx_file_with_path(c_path, create) } {
+                Ok(()) => VX_FILE_STATUS_OK,
+                Err(error) => {
+                    let mut has_native_code = false;
+                    unsafe { vx_file_store_error(&error, native_code, &mut has_native_code) }
+                }
+            }
+        }
+
         #[no_mangle]
         pub extern "C" fn vx_file_open(
             c_path: *const std::ffi::c_char,
