@@ -13,6 +13,7 @@
 use crate::syntax::*;
 
 pub mod borrow_cx;
+pub mod bv_check;
 pub mod check;
 pub mod check_state;
 mod comptime_interpreter;
