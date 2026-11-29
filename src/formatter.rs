@@ -264,6 +264,43 @@ mod tests {
     }
 
     #[test]
+    fn a_file_with_a_hash_in_an_mlir_block_is_formatted() {
+        // MLIR names the first result of `%r:2` as `%r#0`. The lexer reads `#` as unknown.
+        let input = "fn double_and_carry(a : i32) -> i32 {\nreturn mlir!( inputs : (%a = a : i32), returns : i32, dialects : [\"arith\"]) {\n%r:2 = arith.addui_extended %a, %a : i32, i1\nmacro.yield %r#0 : i32\n};\n}\n\nfn main() -> i32 {\nlet x = double_and_carry(7);\nreturn x;\n}\n";
+        let expected = "fn double_and_carry(a: i32) -> i32 {\n  return mlir!( inputs : (%a = a : i32), returns : i32, dialects : [\"arith\"]) {\n%r:2 = arith.addui_extended %a, %a : i32, i1\nmacro.yield %r#0 : i32\n};\n}\n\nfn main() -> i32 {\n  let x = double_and_carry(7);\n  return x;\n}\n";
+        let result = format_file_with_report(input, &FormatConfig::default());
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+        assert_eq!(result.text, expected);
+    }
+
+    #[test]
+    fn a_hash_in_the_arguments_of_mlir_is_kept_with_the_call() {
+        // The formatter keeps the bytes of a macro call, so its arguments may hold a `#` too.
+        let input = "fn f() -> i32 {\nreturn mlir!(inputs : #) {\n%r = op\n};\n}\n";
+        let result = format_file_with_report(input, &FormatConfig::default());
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+        assert_eq!(
+            result.text,
+            "fn f() -> i32 {\n  return mlir!(inputs : #) {\n%r = op\n};\n}\n"
+        );
+    }
+
+    #[test]
+    fn a_hash_after_an_mlir_block_leaves_the_file_as_it_is() {
+        let input = "fn f() -> i32 {\nreturn mlir!(inputs : ()) {\n%r = op\n} # 1;\n}\n";
+        let result = format_file_with_report(input, &FormatConfig::default());
+        assert_eq!(result.text, input);
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|warning| warning.message.contains("line 4, column 3")),
+            "{:?}",
+            result.warnings
+        );
+    }
+
+    #[test]
     fn a_short_block_with_a_comment_stays_on_several_lines() {
         let input = "fn main() -> i32 {\n  let mut x = 1;\n  unsafe {\n    // set x\n    x = 2;\n  }\n  return x;\n}";
         assert_eq!(format_file(input, 2), input);

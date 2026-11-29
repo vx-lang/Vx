@@ -129,9 +129,10 @@ impl FnEmit<'_> {
         let agg = self.ctx.aggs.get(&gid).ok_or(crate::emitter_gap!())?;
         let payload_index = (ins.opcode == Opcode::EnumPayloadLoad)
             .then(|| crate::bytecode::EnumPayloadIndex::decode(ins.imm));
+        // A payload comes after the tag, in an enum that has one.
         let field_idx = match payload_index {
             Some(index) => (index.field as usize)
-                .checked_add(1)
+                .checked_add(usize::from(agg.null_variant.is_none()))
                 .ok_or(crate::emitter_gap!())?,
             None => agg.field_index(ins.imm)?,
         };
@@ -354,13 +355,19 @@ impl FnEmit<'_> {
         } else {
             return Err(crate::emitter_gap!());
         };
-        let imt = mlir_scalar(&self.elem_at(ins.operand2.0).ok_or(crate::emitter_gap!())?)
-            .ok_or(crate::emitter_gap!())?;
-        let iname = self
+        let ie = self.elem_at(ins.operand2.0).ok_or(crate::emitter_gap!())?;
+        let mut imt = mlir_scalar(&ie).ok_or(crate::emitter_gap!())?;
+        let mut iname = self
             .names
             .get(ins.operand2.0 as usize)
             .ok_or(crate::emitter_gap!())?
             .clone();
+        // `getelementptr` sign-extends a narrow index, so an unsigned one is widened first.
+        if ie.is_unsigned_int() && ie.bits().is_some_and(|b| b < 64) {
+            let wide = format!("%pgi{idx}");
+            self.body += &format!("  {wide} = arith.extui {iname} : {imt} to i64\n");
+            (iname, imt) = (wide, "i64");
+        }
         let p = format!("%pg{idx}");
         self.body += &format!(
             "  {p} = llvm.getelementptr {base}[{iname}] : (!llvm.ptr, {imt}) -> !llvm.ptr, {et}\n"

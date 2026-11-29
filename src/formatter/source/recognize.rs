@@ -21,14 +21,18 @@ impl<'source> SourceFileView<'source> {
             .collect();
         self.find_macros(&significant);
         self.find_exclusions();
-        if self.tokens.iter().enumerate().any(|(index, token)| {
-            matches!(token.token.kind, TokenType::Unknown(_))
+        if let Some(token) = self.tokens.iter().enumerate().find_map(|(index, token)| {
+            (matches!(token.token.kind, TokenType::Unknown(_))
                 && !self.is_excluded(&token.bytes)
-                && !self.is_opaque(TokenId(index))
+                && !self.is_opaque(TokenId(index)))
+            .then_some(&token.token)
         }) {
             self.warnings.push(CoverageWarning {
                 bytes: 0..self.text.len(),
-                message: "Unrecognized lexer token; preserve the file".into(),
+                message: format!(
+                    "Unrecognized lexer token at line {}, column {}; preserve the file",
+                    token.line, token.column
+                ),
             });
         }
         self.find_gaps(&significant);

@@ -173,6 +173,21 @@ macro_rules! instantiate_string_ffi {
             Box::into_raw(s) as *mut std::ffi::c_void
         }
 
+        /// Adds `n` NUL bytes to the end of the string, and gives the address of the first
+        /// of them, for the caller to overwrite with `n` ASCII bytes. The address holds until
+        /// the string changes again.
+        #[no_mangle]
+        pub extern "C" fn vx_string_extend_zeroed(ptr: *mut std::ffi::c_void, n: i64) -> *mut u8 {
+            assert!(!ptr.is_null(), "vx_string_extend_zeroed: null string");
+            assert!(n >= 0, "vx_string_extend_zeroed: negative length {n}");
+            let s = unsafe { &mut *(ptr as *mut String) };
+            // NUL bytes are valid UTF-8, so the string stays valid until the caller writes.
+            let bytes = unsafe { s.as_mut_vec() };
+            let at = bytes.len();
+            bytes.resize(at + n as usize, 0);
+            unsafe { bytes.as_mut_ptr().add(at) }
+        }
+
         /// The string's bytes, writable. Writing anything but ASCII breaks the UTF-8
         /// invariant, which is why no Vx caller outside `std::string` should see this.
         #[no_mangle]
@@ -292,6 +307,27 @@ macro_rules! instantiate_string_ffi {
             let s = unsafe { &mut *(ptr as *mut String) };
             let c_str = unsafe { std::ffi::CStr::from_ptr(c_str) };
             s.push_str(&c_str.to_string_lossy());
+        }
+
+        /// Append the bytes of `other` to `ptr`. The two may be the same string.
+        #[no_mangle]
+        pub extern "C" fn vx_string_push_str(
+            ptr: *mut std::ffi::c_void,
+            other: *mut std::ffi::c_void,
+        ) {
+            assert!(
+                !ptr.is_null() && !other.is_null(),
+                "vx_string_push_str: null string"
+            );
+            if ptr == other {
+                let s = unsafe { &mut *(ptr as *mut String) };
+                let copy = s.clone();
+                s.push_str(&copy);
+                return;
+            }
+            let s = unsafe { &mut *(ptr as *mut String) };
+            let other = unsafe { &*(other as *const String) };
+            s.push_str(other);
         }
 
         #[no_mangle]
@@ -512,6 +548,18 @@ macro_rules! instantiate_file_ffi {
             c_path: *const std::ffi::c_char,
             opts: &std::fs::OpenOptions,
         ) -> std::io::Result<std::fs::File> {
+            unsafe { vx_file_with_path(c_path, |path| opts.open(path)) }
+        }
+
+        /// Runs `call` with the path of the NUL-terminated `c_path`, as a fiber runs a file call.
+        /// A null path, or off Unix a path that is not UTF-8, gives `InvalidInput`.
+        ///
+        /// # Safety
+        /// A non-null `c_path` must point at a NUL-terminated string.
+        unsafe fn vx_file_with_path<T>(
+            c_path: *const std::ffi::c_char,
+            call: impl FnOnce(&std::path::Path) -> std::io::Result<T>,
+        ) -> std::io::Result<T> {
             let bad_path = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
             if c_path.is_null() {
                 return Err(bad_path());
@@ -524,7 +572,161 @@ macro_rules! instantiate_file_ffi {
             };
             #[cfg(not(unix))]
             let path = c_path.to_str().map_err(|_| bad_path())?;
-            $off_the_worker(|| opts.open(path))
+            $off_the_worker(|| call(std::path::Path::new(path)))
+        }
+
+        /// Remove the file at `c_path`, for `std::fs::remove_file`. The status is as for
+        /// `vx_file_try_open`.
+        ///
+        /// # Safety
+        /// `c_path` is as for `vx_file_try_open`, and `native_code` must be writable.
+        #[no_mangle]
+        pub unsafe extern "C" fn vx_file_try_remove(
+            c_path: *const std::ffi::c_char,
+            native_code: *mut i32,
+        ) -> i32 {
+            unsafe { *native_code = 0 };
+            match unsafe { vx_file_with_path(c_path, |path| std::fs::remove_file(path)) } {
+                Ok(()) => VX_FILE_STATUS_OK,
+                Err(error) => {
+                    let mut has_native_code = false;
+                    unsafe { vx_file_store_error(&error, native_code, &mut has_native_code) }
+                }
+            }
+        }
+
+        /// The kind of the file at `c_path`, following symbolic links as `stat` does: 1 for a
+        /// regular file, 2 for a folder and 3 for anything else, in `*kind`. The status is as
+        /// for `vx_file_try_open`.
+        ///
+        /// # Safety
+        /// `c_path` is as for `vx_file_try_open`, and `kind` and `native_code` must be writable.
+        #[no_mangle]
+        pub unsafe extern "C" fn vx_file_try_kind(
+            c_path: *const std::ffi::c_char,
+            kind: *mut i32,
+            native_code: *mut i32,
+        ) -> i32 {
+            unsafe {
+                *kind = 0;
+                *native_code = 0;
+            }
+            match unsafe { vx_file_with_path(c_path, |path| std::fs::metadata(path)) } {
+                Ok(meta) => {
+                    let found = if meta.is_file() {
+                        1
+                    } else if meta.is_dir() {
+                        2
+                    } else {
+                        3
+                    };
+                    unsafe { *kind = found };
+                    VX_FILE_STATUS_OK
+                }
+                Err(error) => {
+                    let mut has_native_code = false;
+                    unsafe { vx_file_store_error(&error, native_code, &mut has_native_code) }
+                }
+            }
+        }
+
+        /// The time when the file at `c_path` last changed, in seconds since 1970, in `*seconds`.
+        /// It follows symbolic links as `stat` does. A time before 1970 is negative. The status
+        /// is as for `vx_file_try_open`.
+        ///
+        /// # Safety
+        /// `c_path` is as for `vx_file_try_open`, and `seconds` and `native_code` must be
+        /// writable.
+        #[no_mangle]
+        pub unsafe extern "C" fn vx_file_try_modified_time(
+            c_path: *const std::ffi::c_char,
+            seconds: *mut i64,
+            native_code: *mut i32,
+        ) -> i32 {
+            unsafe {
+                *seconds = 0;
+                *native_code = 0;
+            }
+            let modified = |path: &std::path::Path| std::fs::metadata(path)?.modified();
+            match unsafe { vx_file_with_path(c_path, modified) } {
+                Ok(time) => {
+                    let found = match time.duration_since(std::time::UNIX_EPOCH) {
+                        Ok(after) => after.as_secs() as i64,
+                        Err(before) => -(before.duration().as_secs() as i64),
+                    };
+                    unsafe { *seconds = found };
+                    VX_FILE_STATUS_OK
+                }
+                Err(error) => {
+                    let mut has_native_code = false;
+                    unsafe { vx_file_store_error(&error, native_code, &mut has_native_code) }
+                }
+            }
+        }
+
+        /// Set the modified time and the access time of the file at `c_path` to `seconds` since
+        /// 1970. It follows symbolic links. The status is as for `vx_file_try_open`.
+        ///
+        /// # Safety
+        /// `c_path` is as for `vx_file_try_open`, and `native_code` must be writable.
+        #[no_mangle]
+        pub unsafe extern "C" fn vx_file_try_set_modified_time(
+            c_path: *const std::ffi::c_char,
+            seconds: i64,
+            native_code: *mut i32,
+        ) -> i32 {
+            unsafe { *native_code = 0 };
+            let offset = std::time::Duration::from_secs(seconds.unsigned_abs());
+            let time = if seconds >= 0 {
+                std::time::UNIX_EPOCH + offset
+            } else {
+                std::time::UNIX_EPOCH - offset
+            };
+            // Only the times change, so a file that the program cannot write still gets them
+            // when the program owns it, as with `touch`.
+            let set = |path: &std::path::Path| {
+                let times = std::fs::FileTimes::new()
+                    .set_accessed(time)
+                    .set_modified(time);
+                std::fs::File::open(path)?.set_times(times)
+            };
+            match unsafe { vx_file_with_path(c_path, set) } {
+                Ok(()) => VX_FILE_STATUS_OK,
+                Err(error) => {
+                    let mut has_native_code = false;
+                    unsafe { vx_file_store_error(&error, native_code, &mut has_native_code) }
+                }
+            }
+        }
+
+        /// Make one folder at `c_path`, with mode 0750 on Unix. The folders above it must exist.
+        /// A path that names a file or a folder gives the status of `AlreadyExists`. The status is
+        /// as for `vx_file_try_open`.
+        ///
+        /// # Safety
+        /// `c_path` is as for `vx_file_try_open`, and `native_code` must be writable.
+        #[no_mangle]
+        pub unsafe extern "C" fn vx_file_try_create_folder(
+            c_path: *const std::ffi::c_char,
+            native_code: *mut i32,
+        ) -> i32 {
+            unsafe { *native_code = 0 };
+            let create = |path: &std::path::Path| {
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o750);
+                }
+                builder.create(path)
+            };
+            match unsafe { vx_file_with_path(c_path, create) } {
+                Ok(()) => VX_FILE_STATUS_OK,
+                Err(error) => {
+                    let mut has_native_code = false;
+                    unsafe { vx_file_store_error(&error, native_code, &mut has_native_code) }
+                }
+            }
         }
 
         #[no_mangle]
@@ -727,16 +929,96 @@ macro_rules! instantiate_file_ffi {
 ///
 /// Each socket is non-blocking. A call that would block runs again through `$when_ready`, as
 /// `$when_ready(fd, write, call)`, which waits until the socket is ready (`ffi/io.rs`).
-/// `$connect(addr)` gives a connected non-blocking `std::net::TcpStream`.
+/// `$connect(addr)` gives a connected non-blocking `std::net::TcpStream`, and
+/// `$connect_from(addr, local)` gives one bound to `local`. `$bind_error(&error)` gives the error
+/// number of a failed bind.
 ///
 /// Each call gives a status: 0 when it worked, and else `$status(&error)`, which `std/net.vx`
 /// reads as a `NetError`. A call that worked writes its value through its last pointer. A null
 /// pointer or a length that is not a size is the system's `EINVAL`, 22 on Linux and on macOS.
 #[macro_export]
 macro_rules! instantiate_tcp_stream_ffi {
-    ($when_ready:path, $connect:path, $status:path) => {
+    ($when_ready:path, $connect:path, $connect_from:path, $bind_error:path, $status:path) => {
         use std::io::{Read, Write};
         use std::os::fd::AsRawFd;
+
+        /// Connects from `c_local` to `c_addr`. After a failed bind, it writes the error number
+        /// of the system to `bind_errno`.
+        #[no_mangle]
+        pub extern "C" fn vx_tcp_stream_connect_from(
+            c_addr: *const std::ffi::c_char,
+            c_local: *const std::ffi::c_char,
+            out: *mut *mut std::ffi::c_void,
+            bind_errno: *mut i32,
+        ) -> i32 {
+            if c_addr.is_null() || c_local.is_null() || out.is_null() || bind_errno.is_null() {
+                return 22;
+            }
+            let addr_str = unsafe { std::ffi::CStr::from_ptr(c_addr) }.to_string_lossy();
+            let local_str = unsafe { std::ffi::CStr::from_ptr(c_local) }.to_string_lossy();
+            match $connect_from(addr_str.as_ref(), local_str.as_ref()) {
+                Ok(stream) => {
+                    unsafe { *out = Box::into_raw(Box::new(stream)) as *mut std::ffi::c_void };
+                    0
+                }
+                Err(e) => {
+                    unsafe { *bind_errno = $bind_error(&e).unwrap_or(0) };
+                    $status(&e)
+                }
+            }
+        }
+
+        /// Writes `addr` as text, such as `127.0.0.1:80` or `[::1]:80`, into the `cap` bytes at
+        /// `out`, and its length to `len`.
+        fn vx_write_socket_address(
+            addr: std::io::Result<std::net::SocketAddr>,
+            out: *mut u8,
+            cap: u64,
+            len: *mut u64,
+        ) -> i32 {
+            if out.is_null() || len.is_null() {
+                return 22;
+            }
+            let text = match addr {
+                Ok(a) => a.to_string(),
+                Err(e) => return $status(&e),
+            };
+            assert!(
+                text.len() as u64 <= cap,
+                "a socket address longer than its buffer"
+            );
+            unsafe {
+                std::ptr::copy_nonoverlapping(text.as_ptr(), out, text.len());
+                *len = text.len() as u64;
+            }
+            0
+        }
+
+        /// The local address of the socket, as `getsockname` gives it.
+        #[no_mangle]
+        pub extern "C" fn vx_tcp_stream_local_addr(
+            ptr: *mut std::ffi::c_void,
+            out: *mut u8,
+            cap: u64,
+            len: *mut u64,
+        ) -> i32 {
+            assert!(!ptr.is_null(), "the address of a socket that is gone");
+            let stream = unsafe { &*(ptr as *const std::net::TcpStream) };
+            vx_write_socket_address(stream.local_addr(), out, cap, len)
+        }
+
+        /// The address of the peer of the socket, as `getpeername` gives it.
+        #[no_mangle]
+        pub extern "C" fn vx_tcp_stream_peer_addr(
+            ptr: *mut std::ffi::c_void,
+            out: *mut u8,
+            cap: u64,
+            len: *mut u64,
+        ) -> i32 {
+            assert!(!ptr.is_null(), "the address of a socket that is gone");
+            let stream = unsafe { &*(ptr as *const std::net::TcpStream) };
+            vx_write_socket_address(stream.peer_addr(), out, cap, len)
+        }
 
         #[no_mangle]
         pub extern "C" fn vx_tcp_stream_connect(

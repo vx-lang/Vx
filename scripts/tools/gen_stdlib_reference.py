@@ -36,7 +36,9 @@ OUTPUT = Path("www/book/src/stdlib-reference.md")
 # What each module is for. The sources carry implementation notes rather than a summary, and a
 # reference that only lists signatures makes the reader guess which module to open.
 MODULE_BLURB = {
+    "algo::sat": "`Solver`, a SAT solver: values for Boolean variables that make each clause true.",
     "alloc": "Raw allocation and deallocation.",
+    "bigint": "`BigInt` and `Rational`, integers and fractions of any size, with exact arithmetic.",
     "box": "`Box<T>`, a single-owner heap allocation. Required for recursive types.",
     "clone": "`Clone`, an explicit duplicate of a value.",
     "cmp": "Ordering and equality: `PartialEq`, `Ord`, `PartialOrd` and `Ordering`.",

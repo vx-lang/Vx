@@ -133,6 +133,11 @@ pub struct MeliorGenerator<'c> {
     pub(crate) enum_payloads: std::cell::RefCell<EnumPayloads>,
     /// The memref type of each tensor payload, by the same keys. The slot holds its descriptor.
     pub(crate) enum_tensor_payloads: std::cell::RefCell<EnumPayloads>,
+    /// The enums with no tag, by struct name, and the variant that a null pointer stands for.
+    /// Such an enum is its one slot, a pointer that its other variant never leaves null.
+    pub(crate) tagless_enums: std::cell::RefCell<HashMap<String, usize>>,
+    /// `Box` and `NonNull`, when they are the standard ones: their pointer is never null.
+    pub(crate) never_null_structs: std::collections::HashSet<crate::symbol::Symbol>,
     pub continue_blocks: Vec<*const melior::ir::Block<'c>>,
     pub allocs: std::collections::HashSet<String>,
     /// The struct slots whose lifetime a `let` started, by their `llvm.alloca` value. Only
@@ -179,6 +184,10 @@ pub struct MeliorGenerator<'c> {
     /// Host-proven facts (the conditions of `assert`s lowered so far in the current
     /// function) available for transport into a device kernel body. Reset per function.
     pub(crate) assert_facts: Vec<syntax::Expr>,
+    /// The multiple-of facts of the current function's parameters, in parameter order: the
+    /// `?n` of a parameter's type with the `n % N == 0` a `requires` of the function states
+    /// about it. The function's entry and each device region assume them. Reset per function.
+    pub(crate) extent_mults: Vec<(crate::symbol::Symbol, Vec<(usize, u64)>)>,
 }
 
 /// `memref<2x3xf32>` -> `memref<?x?xf32>`, keeping the rank and element type.
@@ -1125,6 +1134,8 @@ impl<'c> MeliorGenerator<'c> {
             task_bodies: Vec::new(),
             enum_payloads: Default::default(),
             enum_tensor_payloads: Default::default(),
+            tagless_enums: Default::default(),
+            never_null_structs: Default::default(),
             continue_blocks: Vec::new(),
             allocs: std::collections::HashSet::new(),
             started_slots: std::collections::HashSet::new(),
@@ -1158,6 +1169,7 @@ impl<'c> MeliorGenerator<'c> {
             describe_params: false,
             spawns: 0,
             assert_facts: Vec::new(),
+            extent_mults: Vec::new(),
         }
     }
 
@@ -1308,6 +1320,18 @@ impl<'c> MeliorGenerator<'c> {
                     ),
                     li.methods[0].clone(),
                 );
+            }
+        }
+        // This generator knows a struct by its name only. So `Box` counts as the standard one
+        // only when no other module declares a struct of that name.
+        for (module_path, name) in [("std::box", "Box"), ("core::ptr", "NonNull")] {
+            let declared: Vec<&str> = std::iter::once(program)
+                .chain(sorted_modules.iter().copied())
+                .filter(|m| m.structs.iter().any(|s| s.name.as_ref() == name))
+                .map(|m| m.module_path.as_ref())
+                .collect();
+            if declared == [module_path] {
+                self.never_null_structs.insert(name.into());
             }
         }
         for module in sorted_modules.iter().copied() {
@@ -1593,6 +1617,17 @@ impl<'c> MeliorGenerator<'c> {
         self.function_file = func.file.as_ref().map(|f| f.to_string());
         self.subspace_offsets.clear(); // per-function sub-space bump allocator (SS2)
         self.address_taken = syntax::locals_with_address_taken(&func.body);
+        // The multiple-of facts of the parameters, from the `?n` of their types and the
+        // `n % N == 0` of the function's `requires`. A kernel from a `.vxlib` has no
+        // `requires`, so it gets no facts and no assume.
+        self.extent_mults.clear();
+        for (p, axis, n) in crate::codegen::lower::extent_mult_facts(func) {
+            let name = &func.params[p].0;
+            match self.extent_mults.last_mut() {
+                Some((last, mults)) if last == name => mults.push((axis, n)),
+                _ => self.extent_mults.push((name.clone(), vec![(axis, n)])),
+            }
+        }
         let is_main = func.name.as_ref() == "main";
         let true_ret_ty = self.lower_type(&func.return_type)?;
         let ret_ty = if is_main { self.i32_ty } else { true_ret_ty };
@@ -1661,6 +1696,18 @@ impl<'c> MeliorGenerator<'c> {
                 self.env.insert(name.to_string().into(), (arg_val, arg_ty));
             }
             self.ast_env.insert(name.to_string().into(), ast_ty.clone());
+            // A `requires n % N == 0` of the function, for the `?n` of a parameter's type,
+            // reaches LLVM as an assume at the function's entry, so every access the body
+            // makes can fold on it.
+            if let Some((_, mults)) = self.extent_mults.iter().find(|(n, _)| n == name) {
+                crate::codegen::lower::assume_extents_are_multiples(
+                    self,
+                    arg_val,
+                    arg_ty,
+                    mults,
+                    current_block,
+                )?;
+            }
         }
         // The caller's buffer is block argument 0; `return` writes into it. Cleared with
         // `current_return_type` at the end of the function.
@@ -2339,14 +2386,15 @@ impl<'c> MeliorGenerator<'c> {
         }
     }
 
-    /// Byte size + alignment of a type for `sizeof<T>()`: a scalar by its element, any pointer/borrow
-    /// 8, a tensor by its memref descriptor, and a nominal struct (or a monomorphized generic
-    /// instance of one) as the aligned sum of its recursively-sized fields, as the layout pass does
+    /// Byte size + alignment of a type for `sizeof<T>()`: a scalar by its element, any other
+    /// pointer/borrow 8, a tensor and a borrow of one by its memref descriptor, and a nominal
+    /// struct (or a monomorphized generic instance of one) as the aligned sum of its
+    /// recursively-sized fields, as the layout pass does
     /// (`crate::layout::LayoutComputer::struct_layout`). An enum is sized from the type that it
     /// lowers to (`enum_size_align`), because this generator stores an enum as a tag and a slot
-    /// that the layout pass does not know. Only a tensor needs its own case: it lowers to a memref,
-    /// which is not an LLVM type. `None` for an unmodelled type (closure, generic scalar), and the
-    /// caller falls back to 8.
+    /// that the layout pass does not know. Only a tensor and a borrow of one need their own case:
+    /// they lower to a memref, which is not an LLVM type. `None` for an unmodelled type (closure,
+    /// generic scalar), and the caller falls back to 8.
     pub(crate) fn type_size_align(&self, ty: &syntax::Type, depth: u32) -> Option<(usize, usize)> {
         use crate::layout::scalar_size_align;
         if depth > 32 {
@@ -2357,6 +2405,10 @@ impl<'c> MeliorGenerator<'c> {
         }
         match ty {
             syntax::Type::Scalar(e) => scalar_size_align(e),
+            // `lower_type` gives a borrow of a tensor the tensor's own descriptor, not a pointer.
+            syntax::Type::Borrow { inner, .. } if tensor_field_rank(inner).is_some() => {
+                self.type_size_align(inner, depth + 1)
+            }
             syntax::Type::Pointer(..) | syntax::Type::Borrow { .. } | syntax::Type::Ref(..) => {
                 Some((8, 8))
             }
@@ -2626,6 +2678,65 @@ impl<'c> MeliorGenerator<'c> {
             .map(|t| t.to_string())
     }
 
+    /// The struct type of an enum with payloads: an `i32` tag and then the slots, or the one slot
+    /// of an enum with no tag.
+    fn enum_struct_text(&self, name: &str, slots: &str, null_variant: Option<usize>) -> String {
+        match null_variant {
+            Some(null) => {
+                self.tagless_enums
+                    .borrow_mut()
+                    .insert(name.to_string(), null);
+                format!("!llvm.struct<\"{name}\", ({slots})>")
+            }
+            None => format!("!llvm.struct<\"{name}\", (i32, {slots})>"),
+        }
+    }
+
+    /// The variant that a null pointer stands for, when an enum needs no tag. The enum has two
+    /// variants: one with no payload, and one whose single payload is never null.
+    fn null_variant(
+        &self,
+        enum_def: &[(crate::symbol::Symbol, Option<Vec<syntax::Type>>)],
+        mapping: Option<&std::collections::HashMap<crate::symbol::Symbol, syntax::Type>>,
+    ) -> Option<usize> {
+        let [(_, first), (_, second)] = enum_def else {
+            return None;
+        };
+        let (null, pointer) = match (first.as_deref(), second.as_deref()) {
+            (None | Some([]), Some([pointer])) => (0, pointer),
+            (Some([pointer]), None | Some([])) => (1, pointer),
+            _ => return None,
+        };
+        let pointer = match mapping {
+            Some(m) => pointer.substitute(m),
+            None => pointer.clone(),
+        };
+        self.is_never_null_pointer(&pointer).then_some(null)
+    }
+
+    /// Whether a value of this type is a pointer that is never null: a host reference, a `Box`
+    /// or a `NonNull`. A reference in GPU memory can be null, since its memory starts at address 0.
+    fn is_never_null_pointer(&self, ty: &syntax::Type) -> bool {
+        match ty {
+            syntax::Type::Borrow {
+                mem_space: None, ..
+            } => matches!(
+                crate::layout::structural_field_info(ty),
+                Some((8, 8, crate::layout::FieldTy::Opaque))
+            ),
+            syntax::Type::GenericInstance(base, args) if args.len() == 1 => {
+                matches!(&**base, syntax::Type::Struct(name, _) if self.never_null_structs.contains(name))
+            }
+            _ => false,
+        }
+    }
+
+    /// The variant that a null pointer stands for, when the enum of this struct type has no tag.
+    pub(crate) fn tagless_null_variant(&self, enum_ty_text: &str) -> Option<usize> {
+        let name = enum_ty_text.split('"').nth(1)?;
+        self.tagless_enums.borrow().get(name).copied()
+    }
+
     fn generic_enum_type(
         &self,
         name: &str,
@@ -2634,19 +2745,31 @@ impl<'c> MeliorGenerator<'c> {
         let payload_ty_str = self.enum_payload_slot_ty(name, enum_def, None)?;
         Type::parse(
             self.context,
-            &format!("!llvm.struct<\"{}\", (i32, {})>", name, payload_ty_str),
+            &self.enum_struct_text(name, &payload_ty_str, self.null_variant(enum_def, None)),
         )
         .ok_or_else(|| LowerError::from("failed to parse Option enum layout".to_string()))
     }
 
     /// The type arguments of a generic instance, joined into a name that is safe inside a
-    /// struct name: `[i32, f32]` becomes `i32_f32`.
+    /// struct name: `[i32, f32]` becomes `i32_f32`. A struct or an enum gives its own name. Its
+    /// layout can hold this instance, as `enum Value { Array(Vec<Value>) }` does, so lowering
+    /// it here would not end.
     fn type_args_name(&self, args: &[syntax::Type]) -> Result<String, LowerError> {
         let names = args
             .iter()
             .map(|a| {
-                let lowered = self.lower_type_str(a)?;
+                let lowered = match a {
+                    syntax::Type::Struct(name, _) | syntax::Type::Enum(name, _) => name.to_string(),
+                    syntax::Type::GenericInstance(base, inner) => match &**base {
+                        syntax::Type::Struct(name, _) | syntax::Type::Enum(name, _) => {
+                            format!("{name}_{}", self.type_args_name(inner)?)
+                        }
+                        _ => self.lower_type_str(a)?,
+                    },
+                    _ => self.lower_type_str(a)?,
+                };
                 Ok(lowered
+                    .replace("::", "_")
                     .replace("!", "")
                     .replace("<", "_")
                     .replace(">", "_")
@@ -2702,10 +2825,23 @@ impl<'c> MeliorGenerator<'c> {
                     syntax::Type::Pointer(..) => None,
                     _ => unreachable!(),
                 };
-                let inner_str = self.lower_type_str(inner)?;
                 // A raw pointer is a pointer, whatever it points at. Only a borrow of a tensor is
                 // the cell that holds the tensor's descriptor.
                 let is_pointer = matches!(ty, syntax::Type::Pointer(..));
+                // The pointee is lowered only to find a tensor. A struct or an enum is not one,
+                // and lowering it can come back here: `Vec<Value>` in `Value` holds a
+                // `*mut Value`.
+                let nominal = matches!(
+                    &**inner,
+                    syntax::Type::Struct(..)
+                        | syntax::Type::Enum(..)
+                        | syntax::Type::GenericInstance(..)
+                );
+                let inner_str = if is_pointer || nominal {
+                    String::new()
+                } else {
+                    self.lower_type_str(inner)?
+                };
                 if inner_str.starts_with("memref<") && !is_pointer {
                     // A borrowed tensor is the slot holding its descriptor, and every tensor
                     // this backend allocates is dynamically shaped. Naming the static shape
@@ -2824,16 +2960,16 @@ impl<'c> MeliorGenerator<'c> {
                             }
                         }
                         let args_str = self.type_args_name(args)?;
-                        let payload_ty_str = self.enum_payload_slot_ty(
-                            &format!("{name}_{args_str}"),
-                            &enum_def,
-                            Some(&mapping),
-                        )?;
-
-                        format!(
-                            "!llvm.struct<\"{}_{}\", (i32, {})>",
-                            name, args_str, payload_ty_str
-                        )
+                        // `&T` and `*mut T` have the same name here, but only an `Option` of
+                        // the first has no tag. So an enum with no tag gets a name of its own.
+                        let null_variant = self.null_variant(&enum_def, Some(&mapping));
+                        let struct_name = match null_variant {
+                            Some(_) => format!("{name}_{args_str}_nonnull"),
+                            None => format!("{name}_{args_str}"),
+                        };
+                        let payload_ty_str =
+                            self.enum_payload_slot_ty(&struct_name, &enum_def, Some(&mapping))?;
+                        self.enum_struct_text(&struct_name, &payload_ty_str, null_variant)
                     } else {
                         return Err(LowerError::from(format!(
                             "generic struct or enum `{}` not found during codegen",
@@ -3036,6 +3172,24 @@ impl<'c> MeliorGenerator<'c> {
                 syntax::Statement::ExprStmt(e) if !e.has_semi => self.infer_ast_type(&e.expr),
                 _ => None,
             },
+            // A `match` that gives a value has the type of an arm's last expression. That is often
+            // a name that the arm's pattern binds, as `x` in `Ok(x) => { x }`.
+            Expr::Match(m) => {
+                let scrutinee = self.infer_ast_type(&m.expr);
+                m.arms.iter().find_map(|arm| match arm.body.last()? {
+                    syntax::Statement::ExprStmt(e) if !e.has_semi => {
+                        crate::codegen::lower::expr::payload_binding_type(
+                            self,
+                            arm,
+                            &e.expr,
+                            scrutinee.as_ref(),
+                            m.binds_references,
+                        )
+                        .or_else(|| self.infer_ast_type(&e.expr))
+                    }
+                    _ => None,
+                })
+            }
             // A number has the type the checker gave it.
             Expr::Number(n) => n.ty.clone().map(syntax::Type::Scalar),
             // `let p = &mut x` binds a reference. Recording that is what tells a later read of
@@ -3290,6 +3444,14 @@ impl<'c> MeliorGenerator<'c> {
         Some((values, block))
     }
 
+    /// The operation that turns the integer value of `expr` into an `index`, from its Vx type.
+    pub fn index_cast_of(&self, expr: &Expr) -> &'static str {
+        match self.infer_ast_type(expr) {
+            Some(syntax::Type::Scalar(e)) => crate::mlir_ty::index_cast_op(&e),
+            _ => "arith.index_cast",
+        }
+    }
+
     fn index_value(
         &mut self,
         idx: &Expr,
@@ -3304,7 +3466,7 @@ impl<'c> MeliorGenerator<'c> {
         let idx_ty_str = idx_val.r#type().to_string();
         let actual_idx = if idx_ty_str != "index" {
             let cast_op =
-                melior::ir::operation::OperationBuilder::new("arith.index_cast", self.loc())
+                melior::ir::operation::OperationBuilder::new(self.index_cast_of(idx), self.loc())
                     .add_operands(&[idx_val])
                     .add_results(&[self.index_ty])
                     .build()

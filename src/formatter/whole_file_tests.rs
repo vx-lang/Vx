@@ -444,11 +444,9 @@ fn unknown_tokens_in_mlir_blocks_keep_their_bytes() {
 fn unknown_tokens_outside_macros_still_warn_and_preserve_the_file() {
     let input = "fn real(value: i32) -> i32 {\nreturn value;\n}\n#\n";
     let result = checked(input, 100);
-    assert!(result
-        .warnings
-        .iter()
-        .any(|warning| warning.message.contains("Unrecognized lexer token")));
-    assert_eq!(result.text, input);
+    assert!(result.warnings.iter().any(|warning| warning
+        .message
+        .contains("Unrecognized lexer token at line 4, column 1")));
     assert_eq!(result.text, input);
 }
 

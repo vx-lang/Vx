@@ -159,6 +159,7 @@ The `---` header names the original file, and the `+++` header names the formatt
 Numbered `@@` hunks show removed lines with `-`, added lines with `+`, and three surrounding context lines.
 Unchanged files produce no diff.
 Unsupported syntax produces a `WARN` message and preserves the affected source.
+If the lexer cannot read a token, the message gives its line and column, and vx-format leaves the whole file unchanged.
 A warning alone does not fail check mode.
 Supported differences elsewhere still return status `1`.
 CI uses this mode to check Vx files in `tests` and `stdlib`.
