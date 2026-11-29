@@ -21,6 +21,7 @@ pub mod env;
 pub mod expr;
 pub mod flatten;
 pub mod frees;
+pub mod lrat;
 pub mod memory;
 pub mod places;
 pub mod provenance;

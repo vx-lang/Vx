@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use vx_config::{default_format_config_toml, resolve_format_config, FormatConfig};
-use vxc::formatter::format_file;
+use vxc::formatter::{format_file, unformattable_position};
 
 use clap::{Parser, ValueEnum};
 use rayon::prelude::*;
@@ -29,7 +29,7 @@ enum PrintConfig {
 }
 
 #[derive(Parser)]
-#[command(author, version, about = "Vx Code Formatter")]
+#[command(name = "vx-format", author, version = vxc::driver::VERSION, about = "Vx Code Formatter")]
 struct Cli {
     /// Print built-in configuration as TOML without formatting files
     #[arg(long, value_enum, conflicts_with_all = ["indent", "config", "files", "check"])]
@@ -75,6 +75,11 @@ fn process_file(
                 .map_err(|error| anyhow::anyhow!("{}: {}", path.display(), error))?;
             println!("Formatted {}", file_path);
         }
+    } else if let Some((line, column)) = unformattable_position(content) {
+        eprintln!(
+            "warning: {file_path}:{line}:{column}: vx-format did not format this file. \
+             The lexer could not read the text at this position."
+        );
     } else if !check {
         println!("Unchanged {}", file_path);
     }

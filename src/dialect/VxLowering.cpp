@@ -737,8 +737,10 @@ static Value valueBeforeSpawn(Value v, Operation *spawn, OpBuilder &b,
 /// The trip count of a region's parallel loop whose bounds are known only at
 /// run time, computed before `spawn` as an `i32` launch value:
 /// `max(end - start, 0)`, and at most the largest `i32`. The loop is
-/// grid-strided, so a smaller launch still covers every pass. Null when the
-/// bounds cannot be computed before the region.
+/// grid-strided, so a smaller launch still covers every pass. A loop whose
+/// start carries `vx.parallel_unsigned` counts in an unsigned type, so the
+/// arithmetic is unsigned. Null when the bounds cannot be computed before the
+/// region.
 static Value runTimeTripBeforeSpawn(Operation *spawn, Region &body,
                                     PatternRewriter &rewriter) {
   SmallVector<Operation *> inits, bounds;
@@ -762,17 +764,28 @@ static Value runTimeTripBeforeSpawn(Operation *spawn, Region &body,
     return nullptr;
   Location loc = spawn->getLoc();
   Type type = start.getType();
+  bool isUnsigned = inits.front()->hasAttr("vx.parallel_unsigned");
+  Value zero = rewriter.create<arith::ConstantIntOp>(loc, type, 0);
   Value trip = rewriter.create<arith::SubIOp>(loc, end, start);
-  trip = rewriter.create<arith::MaxSIOp>(
-      loc, trip, rewriter.create<arith::ConstantIntOp>(loc, type, 0));
+  if (isUnsigned) {
+    Value runs = rewriter.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ugt,
+                                                end, start);
+    trip = rewriter.create<arith::SelectOp>(loc, runs, trip, zero);
+  } else {
+    trip = rewriter.create<arith::MaxSIOp>(loc, trip, zero);
+  }
   unsigned width = type.getIntOrFloatBitWidth();
   Type i32 = rewriter.getI32Type();
   if (width > 32) {
-    trip = rewriter.create<arith::MinSIOp>(
-        loc, trip, rewriter.create<arith::ConstantIntOp>(loc, type, INT32_MAX));
+    Value most = rewriter.create<arith::ConstantIntOp>(loc, type, INT32_MAX);
+    trip = isUnsigned
+               ? rewriter.create<arith::MinUIOp>(loc, trip, most).getResult()
+               : rewriter.create<arith::MinSIOp>(loc, trip, most).getResult();
     trip = rewriter.create<arith::TruncIOp>(loc, i32, trip);
   } else if (width < 32) {
-    trip = rewriter.create<arith::ExtSIOp>(loc, i32, trip);
+    trip = isUnsigned
+               ? rewriter.create<arith::ExtUIOp>(loc, i32, trip).getResult()
+               : rewriter.create<arith::ExtSIOp>(loc, i32, trip).getResult();
   }
   return trip;
 }
@@ -10296,37 +10309,69 @@ static void splitOuterLoopAcrossWorkers(func::FuncOp fn,
   OpBuilder::InsertionGuard guard(rewriter);
   rewriter.setInsertionPoint(initStore);
 
-  // Both queries answer in i64; narrow them to whatever the induction variable
-  // is. A worker count wider than the induction variable cannot arise -- it is
-  // bounded by the trip, which fits by construction.
-  auto toIv = [&](Value v) -> Value {
-    unsigned width = ivTy.getIntOrFloatBitWidth();
-    if (width == 64)
+  // The arithmetic is in i64, or in the type of the induction variable when it
+  // is wider, so `trip + workers - 1` cannot overflow a narrow type. The start
+  // of a loop over an unsigned type carries `vx.parallel_unsigned`, and its
+  // ends widen with zeros: the trip of `0u8..200u8` is 200, not -56.
+  bool isUnsigned = initStore->hasAttr("vx.parallel_unsigned");
+  unsigned width = ivTy.getIntOrFloatBitWidth();
+  Type calcTy = width < 64 ? i64Ty : ivTy;
+  auto widen = [&](Value v, bool fromIv) -> Value {
+    if (v.getType() == calcTy)
       return v;
-    if (width < 64)
-      return rewriter.create<arith::TruncIOp>(loc, ivTy, v);
-    return rewriter.create<arith::ExtSIOp>(loc, ivTy, v);
+    if (fromIv && isUnsigned)
+      return rewriter.create<arith::ExtUIOp>(loc, calcTy, v);
+    return rewriter.create<arith::ExtSIOp>(loc, calcTy, v);
   };
-  Value wid = toIv(rewriter.create<func::CallOp>(loc, idFn).getResult(0));
-  Value wcount = toIv(rewriter.create<func::CallOp>(loc, countFn).getResult(0));
+  auto narrow = [&](Value v) -> Value {
+    if (v.getType() == ivTy)
+      return v;
+    return rewriter.create<arith::TruncIOp>(loc, ivTy, v);
+  };
+  auto divide = [&](Value a, Value b) -> Value {
+    if (isUnsigned)
+      return rewriter.create<arith::DivUIOp>(loc, a, b);
+    return rewriter.create<arith::DivSIOp>(loc, a, b);
+  };
+  auto least = [&](Value a, Value b) -> Value {
+    if (isUnsigned)
+      return rewriter.create<arith::MinUIOp>(loc, a, b);
+    return rewriter.create<arith::MinSIOp>(loc, a, b);
+  };
+  Value wid =
+      widen(rewriter.create<func::CallOp>(loc, idFn).getResult(0), false);
+  Value wcount =
+      widen(rewriter.create<func::CallOp>(loc, countFn).getResult(0), false);
+  Value lbWide = widen(lb, true);
+  Value ubWide = widen(ub, true);
 
+  Value zero = rewriter.create<arith::ConstantOp>(
+      loc, calcTy, rewriter.getIntegerAttr(calcTy, 0));
   Value one = rewriter.create<arith::ConstantOp>(
-      loc, ivTy, rewriter.getIntegerAttr(ivTy, 1));
-  Value trip = rewriter.create<arith::SubIOp>(loc, ub, lb);
+      loc, calcTy, rewriter.getIntegerAttr(calcTy, 1));
+  // A loop whose end is not after its start has no passes to share.
+  Value trip = rewriter.create<arith::SubIOp>(loc, ubWide, lbWide);
+  if (isUnsigned) {
+    Value runs = rewriter.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ugt,
+                                                ubWide, lbWide);
+    trip = rewriter.create<arith::SelectOp>(loc, runs, trip, zero);
+  } else {
+    trip = rewriter.create<arith::MaxSIOp>(loc, trip, zero);
+  }
   // chunk = ceil(trip / workers), so the last worker takes the short slice and
   // no iteration is left unowned. Rounding down would drop up to workers-1
   // iterations off the end, which is the kind of wrong that still looks right.
   Value wminus1 = rewriter.create<arith::SubIOp>(loc, wcount, one);
   Value numer = rewriter.create<arith::AddIOp>(loc, trip, wminus1);
-  Value chunk = rewriter.create<arith::DivSIOp>(loc, numer, wcount);
+  Value chunk = divide(numer, wcount);
 
   // Clamping to the trip is what makes a worker past the end harmless: it gets
   // start == end and runs nothing, instead of a range beyond the data.
   Value startOff = rewriter.create<arith::MulIOp>(loc, wid, chunk);
   Value widPlus1 = rewriter.create<arith::AddIOp>(loc, wid, one);
   Value endOff = rewriter.create<arith::MulIOp>(loc, widPlus1, chunk);
-  Value startClamped = rewriter.create<arith::MinSIOp>(loc, startOff, trip);
-  Value endClamped = rewriter.create<arith::MinSIOp>(loc, endOff, trip);
+  Value startClamped = narrow(least(startOff, trip));
+  Value endClamped = narrow(least(endOff, trip));
 
   Value newLb = rewriter.create<arith::AddIOp>(loc, lb, startClamped);
   Value newUb = rewriter.create<arith::AddIOp>(loc, lb, endClamped);
@@ -13749,6 +13794,9 @@ struct PromoteBuffersToStackPass
 // global, or an argument that is `noalias` (a `&mut`) or `readonly` (a `&`: two
 // of these may alias, but nothing writes through them). A buffer that is
 // viewed, cast, turned into a pointer or stored into memory skips the function.
+//
+// Fusion also looks at one block at a time. So a buffer that a loop uses, and
+// that another block reads or writes, skips the function too.
 struct FuseAndTileLoopsPass
     : public PassWrapper<FuseAndTileLoopsPass, OperationPass<func::FuncOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(FuseAndTileLoopsPass)
@@ -13797,9 +13845,48 @@ struct FuseAndTileLoopsPass
       else if (auto store = dyn_cast<memref::StoreOp>(op);
                store && isMemRef(store.getValueToStore().getType()))
         reason = "a buffer is stored into memory";
+      else if (isa<memref::AllocOp, memref::AllocaOp>(op) &&
+               usedByLoopAndByAnotherBlock(op->getResult(0)))
+        reason = "a buffer that a loop uses has a user in another block";
       return reason ? WalkResult::interrupt() : WalkResult::advance();
     });
     return reason;
+  }
+
+  // True if an `affine.for` in one block uses `buffer`, and another block of
+  // the same region has a user of it too.
+  //
+  // Fusion works on one block at a time, and ignores each user of a buffer
+  // that is in another block of the region. It then takes the buffer to be
+  // private to the loops of its block: it gives the fused loop a copy of its
+  // own and deletes the loop that filled the real buffer.
+  static bool usedByLoopAndByAnotherBlock(Value buffer) {
+    Region *home = buffer.getParentRegion();
+    // For each region from a user out to the region that defines the buffer:
+    // the block that leads to the user, and if that block is not the only one.
+    llvm::SmallDenseMap<Region *, Block *> blockWithUser;
+    llvm::SmallPtrSet<Region *, 4> usedInTwoBlocks;
+    // The regions where an `affine.for` with a user is one of the ops of a
+    // block. Fusion looks for the other users in these regions only.
+    llvm::SmallPtrSet<Region *, 4> withLoop;
+    for (Operation *user : buffer.getUsers()) {
+      // A dealloc does not read the buffer, and fusion keeps the buffer.
+      if (isa<memref::DeallocOp>(user))
+        continue;
+      for (Operation *op = user; op; op = op->getParentOp()) {
+        Block *block = op->getBlock();
+        Region *region = block->getParent();
+        if (isa<affine::AffineForOp>(op))
+          withLoop.insert(region);
+        if (blockWithUser.try_emplace(region, block).first->second != block)
+          usedInTwoBlocks.insert(region);
+        if (region == home)
+          break;
+      }
+    }
+    return llvm::any_of(withLoop, [&](Region *region) {
+      return usedInTwoBlocks.contains(region);
+    });
   }
 
   void runOnOperation() override {
@@ -14890,6 +14977,14 @@ struct BoundedInlinerPass
     if (isa<func::FuncOp>(body->getParentOp()) && body->hasOneBlock() &&
         (body->front().empty() || !isa<func::ReturnOp>(body->front().back())))
       return false;
+    // A function that LLVM must not inline, such as one declared `-> !`,
+    // stays a call here too.
+    if (auto passthrough =
+            body->getParentOp()->getAttrOfType<ArrayAttr>("passthrough"))
+      for (Attribute a : passthrough)
+        if (auto name = dyn_cast<StringAttr>(a);
+            name && name.getValue() == "noinline")
+          return false;
     unsigned ops = 0;
     body->walk([&](Operation *) { ++ops; });
     return ops <= kMaxInlinedOps;

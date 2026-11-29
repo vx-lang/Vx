@@ -29,19 +29,145 @@ pub fn format_file(content: &str, indent_spaces: usize) -> String {
 
     // A file that does not lex, such as one that ends inside a string, is left as it is: an
     // unknown token is written back as one character, which would lose the rest of its text.
-    if tokens
-        .iter()
-        .any(|t| matches!(t.kind, TokenType::Unknown(_)))
-    {
+    if first_unknown_token(&tokens).is_some() {
         return content.to_string();
     }
 
-    let tokens = normalize_and_expand_blocks(tokens);
+    let tokens = normalize_and_expand_blocks(tokens, indent_spaces);
     let tokens = adjust_spacing(tokens);
     emit_formatted_string(tokens, indent_spaces, content.len())
 }
 
-fn normalize_and_expand_blocks(mut tokens: Vec<Token>) -> Vec<Token> {
+/// The line and column of the first unknown token that stops `format_file`, if there is one.
+pub fn unformattable_position(content: &str) -> Option<(usize, usize)> {
+    let tokens = Lexer::new_with_comments(content).tokenize();
+    first_unknown_token(&tokens).map(|t| (t.line, t.column))
+}
+
+/// The first unknown token outside the `{ .. }` block of an `mlir!` call. MLIR writes the first
+/// result of an operation as `%r#0`, and the lexer reads that `#` as unknown. An unknown token
+/// in that block is one character, and the formatter writes it back as it is.
+fn first_unknown_token<'t, 'a>(tokens: &'t [Token<'a>]) -> Option<&'t Token<'a>> {
+    let mut i = 0;
+    while i < tokens.len() {
+        match tokens[i].kind {
+            TokenType::Unknown(_) => return Some(&tokens[i]),
+            TokenType::Identifier("mlir") => {
+                if let Some((open, close)) = mlir_block(tokens, i) {
+                    if let Some(t) = first_unknown_token(&tokens[i + 1..open]) {
+                        return Some(t);
+                    }
+                    assert!(
+                        tokens[open..close].iter().all(|t| match t.kind {
+                            TokenType::Unknown(c) => t.length == c.len_utf8(),
+                            _ => true,
+                        }),
+                        "an unknown token in an mlir! block is longer than one character"
+                    );
+                    i = close;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// For an `mlir!(..) { .. }` call whose name is at `start`, the indexes of the `{` and the `}` of
+/// its block.
+fn mlir_block(tokens: &[Token], start: usize) -> Option<(usize, usize)> {
+    let next_code = |from: usize| {
+        (from..tokens.len()).find(|&j| {
+            !matches!(
+                tokens[j].kind,
+                TokenType::Whitespace(_) | TokenType::Comment(_) | TokenType::DocComment(_)
+            )
+        })
+    };
+    let closing = |open: usize, left: TokenType, right: TokenType| {
+        let mut depth = 0;
+        for (j, token) in tokens.iter().enumerate().skip(open) {
+            if token.kind == left {
+                depth += 1;
+            } else if token.kind == right {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(j);
+                }
+            }
+        }
+        None
+    };
+
+    if tokens.get(start + 1)?.kind != TokenType::Bang {
+        return None;
+    }
+    let arguments = next_code(start + 2)?;
+    if tokens[arguments].kind != TokenType::LeftParen {
+        return None;
+    }
+    let block = next_code(closing(arguments, TokenType::LeftParen, TokenType::RightParen)? + 1)?;
+    if tokens[block].kind != TokenType::LeftBrace {
+        return None;
+    }
+    Some((
+        block,
+        closing(block, TokenType::LeftBrace, TokenType::RightBrace)?,
+    ))
+}
+
+/// Counts the indentation level that `emit_formatted_string` gives a line, with the same rules:
+/// one level for each open `{`, and for each open `[` whose line ends after it.
+#[derive(Default)]
+struct IndentLevel {
+    scanned: usize,
+    level: usize,
+    brackets: Vec<bool>,
+}
+
+impl IndentLevel {
+    /// Counts the brackets in `tokens[self.scanned..end]`. The tokens before `end` must not change.
+    fn advance(&mut self, tokens: &[Token], end: usize) {
+        assert!(
+            self.scanned <= end,
+            "the indentation was counted past this token"
+        );
+        for k in self.scanned..end {
+            match tokens[k].kind {
+                TokenType::LeftBrace => self.level += 1,
+                TokenType::RightBrace => self.level = self.level.saturating_sub(1),
+                TokenType::LeftBracket => {
+                    let rows_below = matches!(
+                        tokens.get(k + 1).map(|t| &t.kind),
+                        Some(TokenType::Whitespace(ws)) if ws.contains('\n')
+                    );
+                    self.level += rows_below as usize;
+                    self.brackets.push(rows_below);
+                }
+                TokenType::RightBracket => {
+                    let rows_below = self.brackets.pop() == Some(true);
+                    self.level = self.level.saturating_sub(rows_below as usize);
+                }
+                _ => {}
+            }
+        }
+        self.scanned = end;
+    }
+
+    /// The level of a line that starts with `line`, after `advance` counted the lines above it.
+    /// A line that starts with a `}`, or with the `]` of a multi-line array, is one level out.
+    fn level_of_line(&self, line: &[Token]) -> usize {
+        let closes = match line.first().map(|t| &t.kind) {
+            Some(TokenType::RightBrace) => true,
+            Some(TokenType::RightBracket) => self.brackets.last() == Some(&true),
+            _ => false,
+        };
+        self.level.saturating_sub(closes as usize)
+    }
+}
+
+fn normalize_and_expand_blocks(mut tokens: Vec<Token>, indent_spaces: usize) -> Vec<Token> {
     // Pass 1a: Ensure spaces before `{`
     let mut spaced_tokens: Vec<Token> = Vec::with_capacity(tokens.len() + 10);
     for token in &tokens {
@@ -81,6 +207,7 @@ fn normalize_and_expand_blocks(mut tokens: Vec<Token>) -> Vec<Token> {
 
     // Pass 1c: Process blocks (collapsing `unsafe` or expanding others)
     let mut new_tokens: Vec<Token> = Vec::with_capacity(tokens.len() + 20);
+    let mut indent = IndentLevel::default();
     let mut i = 0;
     while i < tokens.len() {
         if let TokenType::LeftBrace = tokens[i].kind {
@@ -114,20 +241,23 @@ fn normalize_and_expand_blocks(mut tokens: Vec<Token>) -> Vec<Token> {
                     .iter()
                     .any(|t| matches!(t.kind, TokenType::Comment(_) | TokenType::DocComment(_)));
                 if is_unsafe_block && !holds_comment {
-                    // Try to measure the total length if we collapsed it to a single line
-                    let mut collapsed_len = 0;
-                    for j in (0..new_tokens.len()).rev() {
-                        if let TokenType::Whitespace(ws) = new_tokens[j].kind {
-                            if let Some(pos) = ws.rfind('\n') {
-                                collapsed_len += ws.len() - pos - 1;
-                                break;
-                            } else {
-                                collapsed_len += new_tokens[j].length;
-                            }
-                        } else {
-                            collapsed_len += new_tokens[j].length;
-                        }
-                    }
+                    // Measure the line as the emitter writes it: with the indentation it gives,
+                    // not the indentation of the input. Else the result depends on the input.
+                    let line_start = new_tokens
+                        .iter()
+                        .rposition(
+                            |t| matches!(t.kind, TokenType::Whitespace(ws) if ws.contains('\n')),
+                        )
+                        .map_or(0, |k| k + 1);
+                    indent.advance(&new_tokens, line_start);
+                    let line = &new_tokens[line_start..];
+                    // The emitter drops the spaces at the start of a line.
+                    let first = line
+                        .iter()
+                        .position(|t| !matches!(t.kind, TokenType::Whitespace(_)))
+                        .unwrap_or(line.len());
+                    let mut collapsed_len = indent.level_of_line(&line[first..]) * indent_spaces;
+                    collapsed_len += line[first..].iter().map(|t| t.length).sum::<usize>();
                     for t in &tokens[lb_idx..=rb_idx] {
                         if let TokenType::Whitespace(ws) = t.kind {
                             if ws.contains('\n') {
@@ -492,6 +622,26 @@ mod tests {
     }
 
     #[test]
+    fn a_file_with_a_hash_in_an_mlir_block_is_formatted() {
+        // MLIR names the first result of `%r:2` as `%r#0`. The lexer reads `#` as unknown.
+        let input = "fn double_and_carry(a : i32) -> i32 {\nreturn mlir!( inputs : (%a = a : i32), returns : i32, dialects : [\"arith\"]) {\n%r:2 = arith.addui_extended %a, %a : i32, i1\nmacro.yield %r#0 : i32\n};\n}\n\nfn main() -> i32 {\nlet x = double_and_carry(7);\nreturn x;\n}\n";
+        let expected = "fn double_and_carry(a : i32) -> i32 {\n  return mlir!( inputs : (%a = a : i32), returns : i32, dialects : [\"arith\"]) {\n    %r:2 = arith.addui_extended %a, %a : i32, i1\n    macro.yield %r#0 : i32\n  };\n}\n\nfn main() -> i32 {\n  let x = double_and_carry(7);\n  return x;\n}\n";
+        assert_eq!(format_file(input, 2), expected);
+        assert_eq!(unformattable_position(input), None);
+    }
+
+    #[test]
+    fn a_hash_outside_an_mlir_block_leaves_the_file_as_it_is() {
+        // The `#` after the block's `}` and the `#` in the arguments are not in the block.
+        let after_block = "fn f() -> i32 {\nreturn mlir!(inputs : ()) {\n%r = op\n} # 1;\n}\n";
+        assert_eq!(format_file(after_block, 2), after_block);
+        assert_eq!(unformattable_position(after_block), Some((4, 3)));
+        let in_arguments = "fn f() -> i32 {\nreturn mlir!(inputs : #) {\n%r = op\n};\n}\n";
+        assert_eq!(format_file(in_arguments, 2), in_arguments);
+        assert_eq!(unformattable_position(in_arguments), Some((2, 23)));
+    }
+
+    #[test]
     fn a_short_block_with_a_comment_stays_on_several_lines() {
         let input = "fn main() -> i32 {\n  let mut x = 1;\n  unsafe {\n    // set x\n    x = 2;\n  }\n  return x;\n}";
         assert_eq!(format_file(input, 2), input);
@@ -536,5 +686,35 @@ mod tests {
         let expected = "if a > 0 {\n  x = 1;\n} else {\n  x = 0;\n}";
         let formatted = format_file(input, 2);
         assert_eq!(formatted, expected);
+    }
+
+    #[test]
+    fn the_indentation_of_the_input_does_not_change_which_unsafe_blocks_go_on_one_line() {
+        // Each program is already formatted. A joined `unsafe` block makes a line of 79
+        // characters. A block on three lines would make a line of 80 or 81 characters if joined.
+        let programs = [
+            // Indented inside two `{`.
+            "fn decode(tokenizer_ptr : *mut i8, token : i32, next : i32) -> i32 {\n  if token > 0 {\n    let piece : *mut i8 = unsafe {\n      vx_decode_token(tokenizer_ptr, token, next)\n    };\n  }\n  return 0;\n}",
+            // Indented inside a `{` and a multi-line array.
+            "fn main() -> i32 {\n  let a : Tensor<i64, [2]> = [\n    unsafe { read_the_first_value_that_the_pointer_points_to_in_memory(p, q) },\n    2\n  ];\n  return 0;\n}",
+            "fn main() -> i32 {\n  let a : Tensor<i64, [2]> = [\n    unsafe {\n      read_the_second_value_that_the_pointer_points_to_in_memory(p, q)\n    },\n    2\n  ];\n  return 0;\n}",
+            // A line that starts with `}` is one level less indented than the line above it.
+            "fn pick(k : i32, p : *mut i8) -> i32 {\n  match k {\n    0 => {\n      return 1;\n    }, _ => unsafe { write_the_value_that_the_pointer_points_to_in_memory(p) },\n  }\n  return 0;\n}",
+        ];
+        for program in programs {
+            assert_eq!(format_file(program, 2), program);
+            for indentation in ["", "          "] {
+                let reindented: Vec<String> = program
+                    .lines()
+                    .map(|line| format!("{indentation}{}", line.trim_start()))
+                    .collect();
+                assert_eq!(
+                    format_file(&reindented.join("\n"), 2),
+                    program,
+                    "input indented with {} spaces",
+                    indentation.len()
+                );
+            }
+        }
     }
 }

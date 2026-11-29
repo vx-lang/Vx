@@ -327,3 +327,23 @@ fn a_program_that_uses_vec_needs_no_solver() {
         none.stdout
     );
 }
+
+/// A `while` loop that ends at a `break`, in a program with no contracts.
+const BREAK_IN_A_WHILE_LOOP: &str = "tests/frontend/pass/break_at_the_lowest_set_bit.vx";
+
+#[test]
+fn a_break_in_a_while_loop_needs_no_solver() {
+    // At a `break`, the checker proves whether the loop condition still fails. The program did
+    // not ask for that proof, so without z3 it must build with no warning about the solver.
+    let none = compile_file(BREAK_IN_A_WHILE_LOOP, &[], false, false);
+    assert!(
+        none.ok,
+        "without z3, a program with no contracts must build:\n{}",
+        none.stdout
+    );
+    assert!(
+        !none.stdout.contains("SMT solver"),
+        "the proof at a `break` must not warn about the solver:\n{}",
+        none.stdout
+    );
+}

@@ -29,6 +29,7 @@ mod integration_test {
     mod device_image_test;
     mod device_pool_test;
     mod differential_pairs_hold;
+    mod editor_modes_have_lexer_keywords;
     mod emit_obj_produces_objects;
     mod entry_block_allocas_test;
     mod flat_codegen_differential;
@@ -63,6 +64,7 @@ mod integration_test {
     mod remote_region_test;
     mod resolution_test;
     mod runtime_test_build;
+    mod sat_proofs_pass_the_lrat_checker;
     mod shipped_programs_compile;
     mod solver_policy_test;
     mod solver_questions_of_raw_pointer_writes;
