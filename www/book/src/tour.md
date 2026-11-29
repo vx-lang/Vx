@@ -332,8 +332,11 @@ directory. `--package` adds a library in another directory ([Tooling](tooling.md
 
 An import brings in everything the module declares, and everything it imports. A module's own
 declaration wins over an imported one with the same name, so declaring `struct Range` does not
-disturb the library code that uses `core::iter`'s. When two imports declare the same name, using
-it is an error, since nothing says which one is meant.
+disturb the library code that uses `core::iter`'s. Next, a declaration of a module that you import
+wins over a name that comes only through the imports of that module. So a new name in `core::ptr`,
+which `std::vec` imports, does not clash with a function of the same name in your own imported
+module. When two imports declare the same name, using it is an error, since nothing says which one
+is meant.
 
 ## Unsafe
 

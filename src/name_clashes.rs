@@ -10,11 +10,12 @@
 // global namespace, so each copy but one is renamed, in the module that declares it and in every
 // module that sees it.
 //
-// A module sees its own declaration of a name first. A module that declares none sees what its
-// direct imports see; if they see different declarations, the name is ambiguous there, and an
-// error if that module uses it. This is how a local item shadows a glob import in Rust. Through an
-// import, a module sees only a function that it can call: a `pub` one, or a `pkg` one of its own
-// package.
+// A module sees its own declaration of a name first. A module that declares none sees the
+// declarations of its direct imports next, and only when they declare none, what its direct
+// imports see. If it sees more than one declaration, the name is ambiguous there, and an error if
+// that module uses it. This is how a local item shadows a glob import in Rust, and how a glob
+// import does not bring in the imports of its module. Through an import, a module sees only a
+// function that it can call: a `pub` one, or a `pkg` one of its own package.
 //
 // A C function in an `extern` block cannot be renamed, so a Vx function with its name is renamed
 // in every module, and the modules that see only the C function call it. An `extern fn` with the
@@ -200,15 +201,26 @@ fn sees<'p>(
         // The C function, which keeps its name.
         BTreeSet::new()
     } else {
-        let mut out = BTreeSet::new();
+        // The declarations of the direct imports, and those that the imports see.
+        let mut declared = BTreeSet::new();
+        let mut through = BTreeSet::new();
         for import in &p.imports {
             let imported = module_name(&import.path);
             if let Some((key, _)) = by_name.get_key_value(&imported) {
                 let seen = sees(key, name, by_name, memo, visiting);
-                out.extend(seen.into_iter().filter(|d| may_use(by_name[d], name, p)));
+                let to = if seen.contains(key) {
+                    &mut declared
+                } else {
+                    &mut through
+                };
+                to.extend(seen.into_iter().filter(|d| may_use(by_name[d], name, p)));
             }
         }
-        out
+        if declared.is_empty() {
+            through
+        } else {
+            declared
+        }
     };
     visiting.remove(module);
     memo.insert(module, out.clone());
