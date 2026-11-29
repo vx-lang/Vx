@@ -64,6 +64,7 @@ mod integration_test {
     mod remote_region_test;
     mod resolution_test;
     mod runtime_test_build;
+    mod sat_proofs_pass_the_lrat_checker;
     mod shipped_programs_compile;
     mod solver_policy_test;
     mod solver_questions_of_raw_pointer_writes;

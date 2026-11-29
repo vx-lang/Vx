@@ -5,6 +5,15 @@ answer, the time to read the file, the time to solve it, and the counts of the s
 `sat`, it checks the values against each clause of the file. `run.sh` runs it, CaDiCaL and Kissat
 on a folder of `.cnf` files.
 
+When the environment variable `VX_SAT_LRAT` names a file, `solve.vx` writes an LRAT proof of
+each `unsat` answer to that file. `vx-lrat-check` checks it:
+
+```bash
+cargo build --release --bin vxc --bin vx-lrat-check
+VX_SAT_CNF=f.cnf VX_SAT_LRAT=f.lrat ./target/release/vxc -O2 benchmarks/sat_solver/solve.vx
+./target/release/vx-lrat-check f.cnf f.lrat
+```
+
 The results of 2026-11-29 on an Apple M4 are in
 [docs/benchmarks/2026-11-29-m4-sat-solver](../../docs/benchmarks/2026-11-29-m4-sat-solver/README.md).
 

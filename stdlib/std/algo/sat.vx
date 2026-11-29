@@ -15,6 +15,7 @@ import core::mem;
 import core::option;
 import core::panic;
 import core::result;
+import std::string;
 import std::vec;
 
 /// The answer of `Solver::solve`.
@@ -403,6 +404,27 @@ impl Solver {
       }
     }
     return out;
+  }
+
+  /// Appends proof step `k` to `out` as one line of the LRAT text format: the id, the literals
+  /// and 0, then the hints and 0.
+  pub fn write_lrat_step(self : &Solver, k : i32, out : &mut String) -> void {
+    (self.num_input_clauses() + k + 1).append_to(out);
+    let lits = self.proof_clause(k);
+    for i in 0..lits.len() {
+      out.push_ascii(32u8);
+      lits.get(i).append_to(out);
+    }
+    out.push_ascii(32u8);
+    out.push_ascii(48u8);
+    let hints = self.proof_hints(k);
+    for i in 0..hints.len() {
+      out.push_ascii(32u8);
+      hints.get(i).append_to(out);
+    }
+    out.push_ascii(32u8);
+    out.push_ascii(48u8);
+    out.push_ascii(10u8);
   }
 
   /// The most steps that one `solve` may take before it answers `Unknown`, or -1 for no limit.
