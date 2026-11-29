@@ -97,6 +97,24 @@ struct Solver {
   reductions : i64,
   collections : i64,
   step_limit : i64,
+  // Whether the solver records an LRAT proof. A proof is a list of steps. Each step is a clause
+  // and its hints: the ids of the clauses that unit propagation uses, in order, to check it.
+  proof_on : bool,
+  // The steps, one after another: the number of literals, the DIMACS literals, the number of
+  // hints and the hints. A hint is the id of an input clause, from 1, or -k for step k, from 1.
+  proof : Vec<i32>,
+  // Where each step starts in `proof`.
+  proof_starts : Vec<i32>,
+  // For each variable with a value at level 0: the id of a unit clause that gives the value.
+  unit_id : Vec<i32>,
+  // For each variable: its place on the trail, so that hints can go in the order of the trail.
+  trail_pos : Vec<i32>,
+  // For each variable: a mark for the hints of one step, so that each unit clause comes once.
+  var_stamp : Vec<i64>,
+  // The reasons that the last analysis resolved, newest first, and the reasons of the literals
+  // that it left out of the learned clause, oldest first.
+  chain : Vec<i32>,
+  minimized : Vec<i32>,
 }
 
 impl Solver {
@@ -132,7 +150,15 @@ impl Solver {
       propagations : 0i64,
       reductions : 0i64,
       collections : 0i64,
-      step_limit : -1i64
+      step_limit : -1i64,
+      proof_on : false,
+      proof : Vec<i32>::new(),
+      proof_starts : Vec<i32>::new(),
+      unit_id : Vec<i32>::new(),
+      trail_pos : Vec<i32>::new(),
+      var_stamp : Vec<i64>::new(),
+      chain : Vec<i32>::new(),
+      minimized : Vec<i32>::new()
     };
   }
 
@@ -157,6 +183,9 @@ impl Solver {
     self.lit_stamp.push(0i64);
     self.lit_stamp.push(0i64);
     self.level_stamp.push(0i64);
+    self.unit_id.push(0);
+    self.trail_pos.push(0);
+    self.var_stamp.push(0i64);
     let v = self.level.len() - 1;
     self.heap_insert(v);
     return v + 1;
@@ -176,6 +205,8 @@ impl Solver {
     self.stamp += 1i64;
     let mark = self.stamp;
     let mut clause = Vec<i32>::new();
+    // The literals left out because they are false at level 0. A proof cites their unit clauses.
+    let mut dropped = Vec<i32>::new();
     for i in 0..lits.len() {
       let x = lits.get(i);
       if x == 0 {
@@ -195,25 +226,94 @@ impl Solver {
         return;
       }
       // Leave out a false literal and a second copy of a literal.
-      if self.values.get(l) == FALSE || self.lit_stamp.get(l) == mark {
+      if self.values.get(l) == FALSE {
+        dropped.push(l);
+        continue;
+      }
+      if self.lit_stamp.get(l) == mark {
         continue;
       }
       self.lit_stamp.set(l, mark);
       clause.push(l);
+    }
+    // The clause that the solver keeps follows from the input clause and the unit clauses of the
+    // literals left out.
+    let mut kept_id = id;
+    if self.proof_on && (dropped.len() > 0 || clause.len() == 0) {
+      let mut hints = Vec<i32>::new();
+      self.stamp += 1i64;
+      let hint_mark = self.stamp;
+      for i in 0..dropped.len() {
+        self.add_unit_hint(var_of(dropped.get(i)), &mut hints, hint_mark);
+      }
+      hints.push(id);
+      kept_id = self.add_step(&clause, &hints);
     }
     if clause.len() == 0 {
       self.ok = false;
       return;
     }
     if clause.len() == 1 {
-      self.enqueue(clause.get(0), NONE);
-      if self.propagate() != NONE {
+      self.enqueue(clause.get(0), NONE, kept_id);
+      let conflict = self.propagate();
+      if conflict != NONE {
+        self.derive_empty(conflict);
         self.ok = false;
       }
       return;
     }
-    let c = self.alloc(&clause, false, 0, id);
+    let c = self.alloc(&clause, false, 0, kept_id);
     self.attach(c);
+  }
+
+  /// Makes the solver record an LRAT proof for each `Unsat` answer. Call it before the first
+  /// `add_clause`.
+  pub fn enable_proof(self : &mut Solver) -> void {
+    if self.next_id != 1 {
+      panic("Solver::enable_proof: called after add_clause");
+    }
+    self.proof_on = true;
+  }
+
+  /// The number of clauses that `add_clause` got. Clause `i` of them, from 1, has the LRAT id `i`.
+  pub fn num_input_clauses(self : &Solver) -> i32 {
+    return self.next_id - 1;
+  }
+
+  /// The number of steps of the proof. Step `k`, from 0, has the LRAT id
+  /// `num_input_clauses() + k + 1`. After `Unsat`, the last step is the empty clause.
+  pub fn proof_len(self : &Solver) -> i32 {
+    return self.proof_starts.len();
+  }
+
+  /// The DIMACS literals of proof step `k`.
+  pub fn proof_clause(self : &Solver, k : i32) -> Vec<i32> {
+    let start = self.proof_starts.get(k);
+    let n = self.proof.get(start);
+    let mut out = Vec<i32>::new();
+    for i in 0..n {
+      out.push(self.proof.get(start + 1 + i));
+    }
+    return out;
+  }
+
+  /// The hints of proof step `k`: the LRAT ids of the clauses that unit propagation uses, in
+  /// order, to check the step.
+  pub fn proof_hints(self : &Solver, k : i32) -> Vec<i32> {
+    let start = self.proof_starts.get(k);
+    let at = start + 1 + self.proof.get(start);
+    let count = self.proof.get(at);
+    let inputs = self.num_input_clauses();
+    let mut out = Vec<i32>::new();
+    for i in 0..count {
+      let h = self.proof.get(at + 1 + i);
+      if h > 0 {
+        out.push(h);
+      } else {
+        out.push(inputs - h);
+      }
+    }
+    return out;
   }
 
   /// The most steps that one `solve` may take before it answers `Unknown`, or -1 for no limit.
@@ -236,6 +336,7 @@ impl Solver {
       if conflict != NONE {
         self.conflicts += 1i64;
         if self.trail_lim.len() == 0 {
+          self.derive_empty(conflict);
           self.ok = false;
           return Answer::Unsat;
         }
@@ -270,7 +371,7 @@ impl Solver {
       let start = self.trail.len();
       self.trail_lim.push(start);
       self.decisions += 1i64;
-      self.enqueue(next, NONE);
+      self.enqueue(next, NONE, 0);
     }
   }
 
@@ -304,15 +405,136 @@ impl Solver {
   }
 
   // Gives literal `l` the value true, because of clause `from`, or as a decision when `from` is
-  // NONE.
-  fn enqueue(self : &mut Solver, l : i32, from : i32) -> void {
+  // NONE. At level 0 with no clause, `unit` is the id of the unit clause that gives the value.
+  fn enqueue(self : &mut Solver, l : i32, from : i32, unit : i32) -> void {
     let v = var_of(l);
     let current = self.trail_lim.len();
+    let place = self.trail.len();
     self.values.set(l, TRUE);
     self.values.set(negate(l), FALSE);
     self.level.set(v, current);
     self.reason.set(v, from);
+    self.trail_pos.set(v, place);
     self.trail.push(l);
+    if self.proof_on && current == 0 {
+      if from == NONE {
+        self.unit_id.set(v, unit);
+      } else {
+        // A value that a clause forces at level 0 gets a unit clause, which later steps cite.
+        let mut hints = Vec<i32>::new();
+        self.stamp += 1i64;
+        let mark = self.stamp;
+        self.var_stamp.set(v, mark);
+        self.add_unit_hints(from, &mut hints, mark);
+        hints.push(self.arena.get(from + 3));
+        let mut lits = Vec<i32>::new();
+        lits.push(l);
+        let id = self.add_step(&lits, &hints);
+        self.unit_id.set(v, id);
+      }
+    }
+  }
+
+  // Records a proof step: the clause `lits` with `hints`. Returns its id, -k for step k from 1.
+  fn add_step(self : &mut Solver, lits : &Vec<i32>, hints : &Vec<i32>) -> i32 {
+    let start = self.proof.len();
+    self.proof_starts.push(start);
+    self.proof.push(lits.len());
+    for i in 0..lits.len() {
+      self.proof.push(to_dimacs(lits.get(i)));
+    }
+    self.proof.push(hints.len());
+    for i in 0..hints.len() {
+      self.proof.push(hints.get(i));
+    }
+    return -self.proof_starts.len();
+  }
+
+  // Adds the unit clause of variable `v`, which has a value at level 0, to `hints` once.
+  fn add_unit_hint(self : &mut Solver, v : i32, hints : &mut Vec<i32>, mark : i64) -> void {
+    if self.var_stamp.get(v) != mark {
+      self.var_stamp.set(v, mark);
+      hints.push(self.unit_id.get(v));
+    }
+  }
+
+  // Adds the unit clause of each variable of clause `c` that has its value at level 0.
+  fn add_unit_hints(self : &mut Solver, c : i32, hints : &mut Vec<i32>, mark : i64) -> void {
+    let size = self.arena.get(c);
+    for k in 0..size {
+      let v = var_of(self.arena.get(c + HEADER + k));
+      if self.values.get(2 * v) != UNSET && self.level.get(v) == 0 {
+        self.add_unit_hint(v, hints, mark);
+      }
+    }
+  }
+
+  // Records the empty clause. Each literal of clause `c` is false at level 0.
+  fn derive_empty(self : &mut Solver, c : i32) -> void {
+    if !self.proof_on {
+      return;
+    }
+    let mut hints = Vec<i32>::new();
+    self.stamp += 1i64;
+    let mark = self.stamp;
+    self.add_unit_hints(c, &mut hints, mark);
+    hints.push(self.arena.get(c + 3));
+    let empty = Vec<i32>::new();
+    let _id = self.add_step(&empty, &hints);
+  }
+
+  // The hints of the clause that the last analysis learned from the conflict in `conflict`: the
+  // unit clauses of the level-0 literals, the reasons of the literals left out, the reasons
+  // that the analysis resolved in the order of the trail, and the conflict last.
+  fn learnt_hints(self : &mut Solver, conflict : i32) -> Vec<i32> {
+    let mut hints = Vec<i32>::new();
+    self.stamp += 1i64;
+    let mark = self.stamp;
+    for i in 0..self.minimized.len() {
+      let r = self.minimized.get(i);
+      self.add_unit_hints(r, &mut hints, mark);
+    }
+    for i in 0..self.chain.len() {
+      let r = self.chain.get(i);
+      self.add_unit_hints(r, &mut hints, mark);
+    }
+    self.add_unit_hints(conflict, &mut hints, mark);
+    for i in 0..self.minimized.len() {
+      hints.push(self.arena.get(self.minimized.get(i) + 3));
+    }
+    let mut i = self.chain.len() - 1;
+    while i >= 0 {
+      hints.push(self.arena.get(self.chain.get(i) + 3));
+      i -= 1;
+    }
+    hints.push(self.arena.get(conflict + 3));
+    return hints;
+  }
+
+  // The reasons of the literals `lits`, ordered by the place of each literal on the trail.
+  fn reasons_in_trail_order(self : &Solver, lits : &Vec<i32>) -> Vec<i32> {
+    let mut sorted = Vec<i32>::new();
+    for i in 0..lits.len() {
+      // Insertion sort: lits has a few literals.
+      let x = lits.get(i);
+      let key = self.trail_pos.get(var_of(x));
+      sorted.push(x);
+      let mut j = sorted.len() - 1;
+      while j > 0 {
+        let before = sorted.get(j - 1);
+        if self.trail_pos.get(var_of(before)) <= key {
+          break;
+        }
+        sorted.set(j, before);
+        j -= 1;
+      }
+      sorted.set(j, x);
+    }
+    let mut reasons = Vec<i32>::new();
+    for i in 0..sorted.len() {
+      reasons.push(self.reason.get(var_of(sorted.get(i))));
+    }
+    return reasons;
   }
 
   // Stores a clause in the arena and returns its offset.
@@ -413,7 +635,7 @@ impl Solver {
             i += 1;
           }
         } else {
-          self.enqueue(first, c);
+          self.enqueue(first, c, 0);
         }
       }
       while ws.len() > j {
@@ -432,19 +654,22 @@ impl Solver {
   fn learn(self : &mut Solver, conflict : i32) -> void {
     let learnt = self.analyze(conflict);
     let lbd = self.lbd(&learnt);
+    let mut id = 0;
+    if self.proof_on {
+      let hints = self.learnt_hints(conflict);
+      id = self.add_step(&learnt, &hints);
+    }
     let mut back = 0;
     if learnt.len() > 1 {
       back = self.level.get(var_of(learnt.get(1)));
     }
     self.cancel_until(back);
     if learnt.len() == 1 {
-      self.enqueue(learnt.get(0), NONE);
+      self.enqueue(learnt.get(0), NONE, id);
     } else {
-      let id = self.next_id;
-      self.next_id += 1;
       let c = self.alloc(&learnt, true, lbd, id);
       self.attach(c);
-      self.enqueue(learnt.get(0), c);
+      self.enqueue(learnt.get(0), c, 0);
     }
     self.var_inc = self.var_inc / 0.95;
   }
@@ -460,7 +685,13 @@ impl Solver {
     let mut p = NONE;
     let mut index = self.trail.len() - 1;
     let mut c = conflict;
+    if self.proof_on {
+      self.chain = Vec<i32>::new();
+    }
     loop {
+      if p != NONE && self.proof_on {
+        self.chain.push(c);
+      }
       let size = self.arena.get(c);
       // The first literal of a reason is the literal that it forced, which is `p`.
       let mut k = 0;
@@ -498,12 +729,18 @@ impl Solver {
     // other literals of the clause imply it.
     let mut kept = Vec<i32>::new();
     kept.push(negate(p));
+    let mut removed = Vec<i32>::new();
     for i in 1..learnt.len() {
       let q = learnt.get(i);
       let r = self.reason.get(var_of(q));
       if r == NONE || !self.reason_is_marked(r) {
         kept.push(q);
+      } else {
+        removed.push(q);
       }
+    }
+    if self.proof_on {
+      self.minimized = self.reasons_in_trail_order(&removed);
     }
     for i in 1..learnt.len() {
       self.seen.set(var_of(learnt.get(i)), false);
@@ -818,6 +1055,15 @@ fn watch_blocker(w : i64) -> i32 {
 // The parent of place `i` in the heap.
 fn parent(i : i32) -> i32 {
   return (i - 1) / 2;
+}
+
+// The DIMACS literal of literal `l`.
+fn to_dimacs(l : i32) -> i32 {
+  let v = var_of(l) + 1;
+  if (l & 1) == 1 {
+    return -v;
+  }
+  return v;
 }
 
 // The literal of DIMACS literal `x`.
