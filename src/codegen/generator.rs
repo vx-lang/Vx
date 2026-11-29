@@ -3444,6 +3444,14 @@ impl<'c> MeliorGenerator<'c> {
         Some((values, block))
     }
 
+    /// The operation that turns the integer value of `expr` into an `index`, from its Vx type.
+    pub fn index_cast_of(&self, expr: &Expr) -> &'static str {
+        match self.infer_ast_type(expr) {
+            Some(syntax::Type::Scalar(e)) => crate::mlir_ty::index_cast_op(&e),
+            _ => "arith.index_cast",
+        }
+    }
+
     fn index_value(
         &mut self,
         idx: &Expr,
@@ -3458,7 +3466,7 @@ impl<'c> MeliorGenerator<'c> {
         let idx_ty_str = idx_val.r#type().to_string();
         let actual_idx = if idx_ty_str != "index" {
             let cast_op =
-                melior::ir::operation::OperationBuilder::new("arith.index_cast", self.loc())
+                melior::ir::operation::OperationBuilder::new(self.index_cast_of(idx), self.loc())
                     .add_operands(&[idx_val])
                     .add_results(&[self.index_ty])
                     .build()
