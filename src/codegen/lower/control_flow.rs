@@ -617,7 +617,22 @@ fn lower_for_loop<'c>(
                     .build()?,
             );
 
-            gen.env.insert(iter.clone().into(), (current_idx, ty_index));
+            // The variable has the type of the range, as the checker gives it. A struct field,
+            // a tuple or a tensor literal that holds it then gets the type it expects.
+            let iter_binding =
+                if start_ty != ty_index && melior::ir::r#type::TypeLike::is_integer(&start_ty) {
+                    let cast = OperationBuilder::new("arith.index_cast", gen.loc())
+                        .add_operands(&[current_idx])
+                        .add_results(&[start_ty])
+                        .build()?;
+                    (
+                        body_block.append_operation(cast).result(0)?.into(),
+                        start_ty,
+                    )
+                } else {
+                    (current_idx, ty_index)
+                };
+            gen.env.insert(iter.clone().into(), iter_binding);
             // `continue` must still advance the loop index, so it targets a
             // dedicated latch block rather than branching to the condition
             // block directly (which would skip the increment and, since the
