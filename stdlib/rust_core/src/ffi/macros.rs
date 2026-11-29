@@ -929,16 +929,96 @@ macro_rules! instantiate_file_ffi {
 ///
 /// Each socket is non-blocking. A call that would block runs again through `$when_ready`, as
 /// `$when_ready(fd, write, call)`, which waits until the socket is ready (`ffi/io.rs`).
-/// `$connect(addr)` gives a connected non-blocking `std::net::TcpStream`.
+/// `$connect(addr)` gives a connected non-blocking `std::net::TcpStream`, and
+/// `$connect_from(addr, local)` gives one bound to `local`. `$bind_error(&error)` gives the error
+/// number of a failed bind.
 ///
 /// Each call gives a status: 0 when it worked, and else `$status(&error)`, which `std/net.vx`
 /// reads as a `NetError`. A call that worked writes its value through its last pointer. A null
 /// pointer or a length that is not a size is the system's `EINVAL`, 22 on Linux and on macOS.
 #[macro_export]
 macro_rules! instantiate_tcp_stream_ffi {
-    ($when_ready:path, $connect:path, $status:path) => {
+    ($when_ready:path, $connect:path, $connect_from:path, $bind_error:path, $status:path) => {
         use std::io::{Read, Write};
         use std::os::fd::AsRawFd;
+
+        /// Connects from `c_local` to `c_addr`. After a failed bind, it writes the error number
+        /// of the system to `bind_errno`.
+        #[no_mangle]
+        pub extern "C" fn vx_tcp_stream_connect_from(
+            c_addr: *const std::ffi::c_char,
+            c_local: *const std::ffi::c_char,
+            out: *mut *mut std::ffi::c_void,
+            bind_errno: *mut i32,
+        ) -> i32 {
+            if c_addr.is_null() || c_local.is_null() || out.is_null() || bind_errno.is_null() {
+                return 22;
+            }
+            let addr_str = unsafe { std::ffi::CStr::from_ptr(c_addr) }.to_string_lossy();
+            let local_str = unsafe { std::ffi::CStr::from_ptr(c_local) }.to_string_lossy();
+            match $connect_from(addr_str.as_ref(), local_str.as_ref()) {
+                Ok(stream) => {
+                    unsafe { *out = Box::into_raw(Box::new(stream)) as *mut std::ffi::c_void };
+                    0
+                }
+                Err(e) => {
+                    unsafe { *bind_errno = $bind_error(&e).unwrap_or(0) };
+                    $status(&e)
+                }
+            }
+        }
+
+        /// Writes `addr` as text, such as `127.0.0.1:80` or `[::1]:80`, into the `cap` bytes at
+        /// `out`, and its length to `len`.
+        fn vx_write_socket_address(
+            addr: std::io::Result<std::net::SocketAddr>,
+            out: *mut u8,
+            cap: u64,
+            len: *mut u64,
+        ) -> i32 {
+            if out.is_null() || len.is_null() {
+                return 22;
+            }
+            let text = match addr {
+                Ok(a) => a.to_string(),
+                Err(e) => return $status(&e),
+            };
+            assert!(
+                text.len() as u64 <= cap,
+                "a socket address longer than its buffer"
+            );
+            unsafe {
+                std::ptr::copy_nonoverlapping(text.as_ptr(), out, text.len());
+                *len = text.len() as u64;
+            }
+            0
+        }
+
+        /// The local address of the socket, as `getsockname` gives it.
+        #[no_mangle]
+        pub extern "C" fn vx_tcp_stream_local_addr(
+            ptr: *mut std::ffi::c_void,
+            out: *mut u8,
+            cap: u64,
+            len: *mut u64,
+        ) -> i32 {
+            assert!(!ptr.is_null(), "the address of a socket that is gone");
+            let stream = unsafe { &*(ptr as *const std::net::TcpStream) };
+            vx_write_socket_address(stream.local_addr(), out, cap, len)
+        }
+
+        /// The address of the peer of the socket, as `getpeername` gives it.
+        #[no_mangle]
+        pub extern "C" fn vx_tcp_stream_peer_addr(
+            ptr: *mut std::ffi::c_void,
+            out: *mut u8,
+            cap: u64,
+            len: *mut u64,
+        ) -> i32 {
+            assert!(!ptr.is_null(), "the address of a socket that is gone");
+            let stream = unsafe { &*(ptr as *const std::net::TcpStream) };
+            vx_write_socket_address(stream.peer_addr(), out, cap, len)
+        }
 
         #[no_mangle]
         pub extern "C" fn vx_tcp_stream_connect(

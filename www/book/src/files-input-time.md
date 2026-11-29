@@ -346,6 +346,11 @@ no other right.
 `IpAddress` holds 4 bytes for IPv4 or 16 bytes for IPv6, in network order. It takes the network
 right too, because the lookup can send the name to the network.
 
+`TcpStream::connect_from(&root.network, &addr, &local)` binds the socket to the local address
+`local` and then connects to `addr`. `local` is `ip:port`, and port 0 lets the system choose the
+port. `stream.local_addr()` and `stream.peer_addr()` give the two ends of a connection as text,
+for example `127.0.0.1:43210` or `[::1]:43210`.
+
 `UnixStream::connect(&root.network, &path)` connects to a Unix-domain socket, whose address is
 the path of a socket file. `UnixListener::bind` makes one and `accept` takes its connections. A
 `UnixStream` has the same `read`, `write`, `read_exact` and `write_all` as a `TcpStream`. They
@@ -369,6 +374,8 @@ failed:
 - `Reset`: the other end reset the connection, or closed it while a write waited.
 - `Closed`: the other end closed the connection before `read_exact` got all its bytes.
 - `InUse`: another socket uses the address.
+- `CannotBind(code)`: `connect_from` could not bind the socket to its local address, with the
+  error number of the system.
 - `Cancelled`: the program cancelled the `tasks` block of the task while the call waited.
 - `Os(code)`: another failure, with the error number of the system.
 
