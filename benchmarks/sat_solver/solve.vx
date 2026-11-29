@@ -1,7 +1,8 @@
 // Solves the DIMACS CNF file whose path is in the environment variable VX_SAT_CNF, with the solver
 // of std::algo::sat. It prints one line with the answer, the time to read the file, the time to
 // solve it and the counts of the search. After `sat`, it checks the values against each clause
-// of the file. The exit code is 10 for sat and 20 for unsat, as in the SAT Competition.
+// of the file. After `unsat`, it writes an LRAT proof to the file named in VX_SAT_LRAT, when that
+// variable is set. The exit code is 10 for sat and 20 for unsat, as in the SAT Competition.
 
 import core::convert;
 import core::result;
@@ -77,14 +78,60 @@ fn map_file(files : &Files, path : &String) -> Option<Mapping> {
   }
 }
 
+// Writes `text` to `file`. Returns false when the file takes fewer bytes.
+fn write_text(file : &mut File, text : &String) -> bool {
+  let bytes = text.to_bytes();
+  match file.write(&bytes) {
+    Result<u64, FileError>::Ok(count) => {
+      return count == u64::from(bytes.len() as u32);
+    },
+    Result<u64, FileError>::Err(_e) => {
+      return false;
+    }
+  }
+}
+
+// Writes the proof of `s` to `path` in the LRAT text format, about 1 MB at a time. Returns false
+// when the file cannot be written.
+fn write_proof(files : &Files, path : &String, s : &Solver) -> bool {
+  match File::open(files, path, OpenMode::Write) {
+    Result<File, FileError>::Ok(f) => {
+      let mut file = f;
+      let mut text = String::new();
+      for k in 0..s.proof_len() {
+        s.write_lrat_step(k, &mut text);
+        if text.len() > 1000000 {
+          if !write_text(&mut file, &text) {
+            return false;
+          }
+          text = String::new();
+        }
+      }
+      return write_text(&mut file, &text);
+    },
+    Result<File, FileError>::Err(_e) => {
+      return false;
+    }
+  }
+}
+
 fn main(root : Root) -> i32 {
   let name = unsafe { String::from_c_str("VX_SAT_CNF") };
+  let proof_name = unsafe { String::from_c_str("VX_SAT_LRAT") };
+  // The file for the proof, or an empty name for no proof.
+  let mut proof_path = String::new();
+  match root.env.var(&proof_name) {
+    Result<String, EnvError>::Ok(p) => {
+      proof_path = p;
+    },
+    Result<String, EnvError>::Err(_e) => {}
+  }
   let mut code = 1;
   match root.env.var(&name) {
     Result<String, EnvError>::Ok(path) => {
       match map_file(&root.files, &path) {
         Option<Mapping>::Some(m) => {
-          code = run(&m);
+          code = run(&m, &root.files, &proof_path);
         },
         Option<Mapping>::None() => {
           eprint!("cannot read the file in VX_SAT_CNF\n");
@@ -98,12 +145,16 @@ fn main(root : Root) -> i32 {
   return code;
 }
 
-// Solves the formula in `m`, prints the result line, and returns the exit code.
-fn run(m : &Mapping) -> i32 {
+// Solves the formula in `m`, prints the result line, and returns the exit code. After `unsat`,
+// it writes the proof to `proof_path` when that name is not empty.
+fn run(m : &Mapping, files : &Files, proof_path : &String) -> i32 {
   let text = m.as_ptr();
   let len = m.len();
   let start = Instant::now();
   let mut s = Solver::new();
+  if proof_path.len() > 0 {
+    s.enable_proof();
+  }
   match unsafe { s.add_dimacs_bytes(text, len) } {
     Result<i32, i64>::Ok(_clauses) => {},
     Result<i32, i64>::Err(at) => {
@@ -148,6 +199,17 @@ fn run(m : &Mapping) -> i32 {
       print!("ok");
     } else {
       print!("wrong");
+      code = 1;
+    }
+  }
+  if code == 20 && proof_path.len() > 0 {
+    let written = write_proof(files, proof_path, &s);
+    print!(" proof_steps=");
+    print(s.proof_len());
+    print!(" proof_s=");
+    print(Instant::now().duration_since(&solved).as_secs_f64());
+    if !written {
+      print!(" proof=not_written");
       code = 1;
     }
   }
