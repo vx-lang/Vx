@@ -28,8 +28,8 @@ for users with large SAT problems.
 
 ### 2.1 Where the code goes
 
-The SAT solver goes in `std::sat`. The arithmetic and bit-vector parts go in `std::smt`. Big
-integers and rationals go in `std::bigint`.
+The SAT solver goes in `std::algo::sat`. The arithmetic and bit-vector parts go in
+`std::algo::smt`. Big integers and rationals go in `std::bigint`.
 
 ### 2.2 How vxc calls the solver
 
@@ -162,7 +162,7 @@ the certificate of that clause.
 ## 4. Steps
 
 1. `std::bigint`: big integers and rationals.
-1. `std::sat`: the CDCL solver of section 3.1, with LRAT proofs.
+1. `std::algo::sat`: the CDCL solver of section 3.1, with LRAT proofs.
 1. The certificate checker in vxc, first for LRAT.
 1. Bit-blasting for `QF_BV`, with `push`, `pop` and `get-value`. After this step, `seam.rs` can use
    the Vx solver.

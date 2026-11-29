@@ -1,0 +1,423 @@
+//===- std_algo_sat.vx - Vx Compiler -------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The SAT solver of `std::algo::sat` on formulas with known answers: small edge cases, the
+// pigeonhole formulas (always unsatisfiable), eight queens (satisfiable), and random formulas.
+// For each `sat` answer, the test checks that the values make each clause true. For 200 random
+// formulas of 10 variables, it compares the answer with a check of all 1024 assignments. Python
+// counted the satisfiable ones with the same generator.
+//
+// EXPECT: empty: sat;
+// EXPECT: contradiction: unsat; empty_clause: unsat;
+// EXPECT: tautology: sat; duplicates: unsat;
+// EXPECT: late_unit: unsat;
+// EXPECT: chain: sat x2=true x3=true;
+// EXPECT: pigeons: 4=unsat 5=unsat 6=unsat;
+// EXPECT: queens: sat holds=true queens=8;
+// EXPECT: random_small: formulas=200 sat=125 agree=200 bad_models=0;
+// EXPECT: planted: formulas=4 sat=4 bad_models=0;
+// EXPECT: long_search: unsat reduced=true compacted=true;
+// EXPECT: long_sat: sat holds=true reduced=true compacted=true;
+// EXPECT: limit: unknown, then unsat;
+// EXPECT: models: 7;
+import core::option;
+import std::algo::sat;
+import std::vec;
+
+fn show(a : Answer) -> void {
+  match a {
+    Answer::Sat => {
+      print!("sat");
+    },
+    Answer::Unsat => {
+      print!("unsat");
+    },
+    Answer::Unknown => {
+      print!("unknown");
+    }
+  }
+}
+
+fn is_sat(a : Answer) -> bool {
+  match a {
+    Answer::Sat => {
+      return true;
+    },
+    _ => {
+      return false;
+    }
+  }
+}
+
+fn clause1(a : i32) -> Vec<i32> {
+  let mut c = Vec<i32>::new();
+  c.push(a);
+  return c;
+}
+
+fn clause2(a : i32, b : i32) -> Vec<i32> {
+  let mut c = clause1(a);
+  c.push(b);
+  return c;
+}
+
+fn clause3(a : i32, b : i32, c : i32) -> Vec<i32> {
+  let mut d = clause2(a, b);
+  d.push(c);
+  return d;
+}
+
+// A formula: its clauses, kept so that the test can check a model.
+struct Formula {
+  clauses : Vec<Vec<i32>>,
+}
+
+impl Formula {
+  fn new() -> Formula {
+    return Formula {
+      clauses : Vec<Vec<i32>>::new()
+    };
+  }
+
+  fn add(self : &mut Formula, c : Vec<i32>) -> void {
+    self.clauses.push(c);
+  }
+
+  fn solver(self : &Formula) -> Solver {
+    let mut s = Solver::new();
+    for i in 0..self.clauses.len() {
+      s.add_clause(&self.clauses[i]);
+    }
+    return s;
+  }
+
+  // Whether each clause has a literal that the model of `s` makes true.
+  fn holds(self : &Formula, s : &Solver) -> bool {
+    for i in 0..self.clauses.len() {
+      let mut any = false;
+      for k in 0..self.clauses[i].len() {
+        let x = self.clauses[i].get(k);
+        if x > 0 && s.value(x) {
+          any = true;
+        }
+        if x < 0 && !s.value(-x) {
+          any = true;
+        }
+      }
+      if !any {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Whether some assignment of variables 1 to `n` makes each clause true, by trying all of them.
+  fn brute_force(self : &Formula, n : i32) -> bool {
+    for mask in 0..(1 << n) {
+      let mut all = true;
+      let mut i = 0;
+      while all && i < self.clauses.len() {
+        let mut any = false;
+        for k in 0..self.clauses[i].len() {
+          let x = self.clauses[i].get(k);
+          let v = if x > 0 {
+            x
+          } else {
+            -x
+          };
+          let bit_set = ((mask >> (v - 1)) & 1) == 1;
+          if (x > 0) == bit_set {
+            any = true;
+          }
+        }
+        all = any;
+        i += 1;
+      }
+      if all {
+        return true;
+      }
+    }
+    return false;
+  }
+}
+
+// n + 1 pigeons in n holes, with at most one pigeon in each hole. It has no solution.
+// Variable i * n + j + 1 says that pigeon i is in hole j.
+fn pigeons(n : i32) -> Formula {
+  let mut f = Formula::new();
+  for i in 0..(n + 1) {
+    let mut c = Vec<i32>::new();
+    for j in 0..n {
+      c.push(i * n + j + 1);
+    }
+    f.add(c);
+  }
+  for j in 0..n {
+    for a in 0..(n + 1) {
+      for b in (a + 1)..(n + 1) {
+        f.add(clause2(-(a * n + j + 1), -(b * n + j + 1)));
+      }
+    }
+  }
+  return f;
+}
+
+// Eight queens on a chess board, so that no two attack each other. Variable 8 * r + c + 1 says
+// that a queen is on row r and column c.
+fn queens() -> Formula {
+  let mut f = Formula::new();
+  for r in 0..8 {
+    let mut c = Vec<i32>::new();
+    for col in 0..8 {
+      c.push(8 * r + col + 1);
+    }
+    f.add(c);
+  }
+  for a in 0..64 {
+    for b in (a + 1)..64 {
+      let (ra, ca) = (a / 8, a % 8);
+      let (rb, cb) = (b / 8, b % 8);
+      let same_diagonal = ra - rb == ca - cb || ra - rb == cb - ca;
+      if ra == rb || ca == cb || same_diagonal {
+        f.add(clause2(-(a + 1), -(b + 1)));
+      }
+    }
+  }
+  return f;
+}
+
+// The next number of a linear congruential generator.
+fn next_random(state : &mut u64) -> u64 {
+  *state = *state * 6364136223846793005u64 + 1442695040888963407u64;
+  return *state;
+}
+
+// A random literal of variables 1 to `n`.
+fn random_literal(state : &mut u64, n : i32) -> i32 {
+  let r = next_random(state);
+  let v = ((r >> 33u64) % (n as u64)) as i32 + 1;
+  if ((r >> 32u64) & 1u64) == 1u64 {
+    return -v;
+  }
+  return v;
+}
+
+// A formula of `m` random clauses of three literals of variables 1 to `n`.
+fn random_formula(state : &mut u64, n : i32, m : i32) -> Formula {
+  let mut f = Formula::new();
+  for _i in 0..m {
+    let a = random_literal(state, n);
+    let b = random_literal(state, n);
+    let c = random_literal(state, n);
+    f.add(clause3(a, b, c));
+  }
+  return f;
+}
+
+// A formula of `m` random clauses of three literals that one random assignment makes true. So it
+// has a solution.
+fn planted_formula(state : &mut u64, n : i32, m : i32) -> Formula {
+  let mut planted = Vec<bool>::new();
+  for _v in 0..n {
+    planted.push((next_random(state) >> 63u64) == 1u64);
+  }
+  let mut f = Formula::new();
+  while f.clauses.len() < m {
+    let c = clause3(random_literal(state, n), random_literal(state, n), random_literal(state, n));
+    let mut holds = false;
+    for k in 0..3 {
+      let x = c.get(k);
+      if x > 0 && planted.get(x - 1) {
+        holds = true;
+      }
+      if x < 0 && !planted.get(-x - 1) {
+        holds = true;
+      }
+    }
+    if holds {
+      f.add(c);
+    }
+  }
+  return f;
+}
+
+fn main() -> i32 {
+  let mut empty = Solver::new();
+  print!("empty: ");
+  show(empty.solve());
+  print!(";\n");
+
+  let mut f = Formula::new();
+  f.add(clause1(1));
+  f.add(clause1(-1));
+  print!("contradiction: ");
+  show(f.solver().solve());
+  let mut s = Solver::new();
+  s.add_clause(&Vec<i32>::new());
+  print!("; empty_clause: ");
+  show(s.solve());
+  print!(";\n");
+
+  let mut t = Formula::new();
+  t.add(clause2(1, -1));
+  print!("tautology: ");
+  show(t.solver().solve());
+  let mut d = Formula::new();
+  d.add(clause2(1, 1));
+  d.add(clause2(-1, -1));
+  print!("; duplicates: ");
+  show(d.solver().solve());
+  print!(";\n");
+
+  // The last clause forces x1, and then the first two clauses contradict each other.
+  let mut late = Formula::new();
+  late.add(clause2(-1, 2));
+  late.add(clause2(-1, -2));
+  late.add(clause1(1));
+  print!("late_unit: ");
+  show(late.solver().solve());
+  print!(";\n");
+
+  let mut chain = Formula::new();
+  chain.add(clause2(1, 2));
+  chain.add(clause2(-1, 2));
+  chain.add(clause2(-2, 3));
+  let mut cs = chain.solver();
+  print!("chain: ");
+  show(cs.solve());
+  print!(" x2=");
+  print(cs.value(2));
+  print!(" x3=");
+  print(cs.value(3));
+  print!(";\n");
+
+  print!("pigeons:");
+  for n in 4..7 {
+    print!(" ");
+    print(n);
+    print!("=");
+    show(pigeons(n).solver().solve());
+  }
+  print!(";\n");
+
+  let q = queens();
+  let mut qs = q.solver();
+  print!("queens: ");
+  show(qs.solve());
+  print!(" holds=");
+  print(q.holds(&qs));
+  let mut placed = 0;
+  for v in 1..65 {
+    if qs.value(v) {
+      placed += 1;
+    }
+  }
+  print!(" queens=");
+  print(placed);
+  print!(";\n");
+
+  let mut state : u64 = 2026u64;
+  let mut sat_count = 0;
+  let mut agree = 0;
+  let mut bad_models = 0;
+  for _i in 0..200 {
+    let rf = random_formula(&mut state, 10, 43);
+    let mut rs = rf.solver();
+    let answer = is_sat(rs.solve());
+    let expected = rf.brute_force(10);
+    if expected {
+      sat_count += 1;
+    }
+    if answer == expected {
+      agree += 1;
+    }
+    if answer && !rf.holds(&rs) {
+      bad_models += 1;
+    }
+  }
+  print!("random_small: formulas=200 sat=");
+  print(sat_count);
+  print!(" agree=");
+  print(agree);
+  print!(" bad_models=");
+  print(bad_models);
+  print!(";\n");
+
+  let mut planted_sat = 0;
+  let mut planted_bad = 0;
+  for _i in 0..4 {
+    let pf = planted_formula(&mut state, 150, 640);
+    let mut ps = pf.solver();
+    if is_sat(ps.solve()) {
+      planted_sat += 1;
+      if !pf.holds(&ps) {
+        planted_bad += 1;
+      }
+    }
+  }
+  print!("planted: formulas=4 sat=");
+  print(planted_sat);
+  print!(" bad_models=");
+  print(planted_bad);
+  print!(";\n");
+
+  let mut long = pigeons(7).solver();
+  print!("long_search: ");
+  show(long.solve());
+  print!(" reduced=");
+  print(long.num_reductions() > 0i64);
+  print!(" compacted=");
+  print(long.num_collections() > 0i64);
+  print!(";\n");
+
+  // A random formula with a solution, long enough that the solver removes learned clauses and
+  // compacts its clause store before it finds the solution.
+  let mut long_state : u64 = 1u64;
+  let lf = random_formula(&mut long_state, 200, 820);
+  let mut ls = lf.solver();
+  print!("long_sat: ");
+  let long_answer = ls.solve();
+  show(long_answer);
+  print!(" holds=");
+  print(is_sat(long_answer) && lf.holds(&ls));
+  print!(" reduced=");
+  print(ls.num_reductions() > 0i64);
+  print!(" compacted=");
+  print(ls.num_collections() > 0i64);
+  print!(";\n");
+
+  let mut limited = pigeons(6).solver();
+  limited.set_step_limit(50i64);
+  print!("limit: ");
+  show(limited.solve());
+  limited.set_step_limit(-1i64);
+  print!(", then ");
+  show(limited.solve());
+  print!(";\n");
+
+  // Count the models of one clause of three variables: add a clause that rules out each model
+  // found, until none is left. A wrong solver can find a model again, so the count stops at 16.
+  let mut m = Solver::new();
+  m.add_clause(&clause3(1, 2, 3));
+  let mut models = 0;
+  while models < 16 && is_sat(m.solve()) {
+    models += 1;
+    let mut block = Vec<i32>::new();
+    for v in 1..4 {
+      if m.value(v) {
+        block.push(-v);
+      } else {
+        block.push(v);
+      }
+    }
+    m.add_clause(&block);
+  }
+  print!("models: ");
+  print(models);
+  print!(";\n");
+  return 0;
+}
