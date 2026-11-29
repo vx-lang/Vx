@@ -14,6 +14,7 @@ import core::convert;
 import core::mem;
 import core::option;
 import core::panic;
+import core::result;
 import std::vec;
 
 /// The answer of `Solver::solve`.
@@ -266,6 +267,94 @@ impl Solver {
     self.attach(c);
   }
 
+  /// Adds the clauses of `text`, a formula in the DIMACS CNF format. A line that starts with `c`
+  /// is a comment. The line `p cnf <variables> <clauses>` adds the variables. A clause is a list
+  /// of literals that ends with 0, and it can span lines. A `%` ends the formula, as in the
+  /// SATLIB files. Returns the number of clauses, or the offset of the first byte that does not
+  /// fit the format.
+  pub fn add_dimacs(self : &mut Solver, text : &Vec<u8>) -> Result<i32, i64> {
+    let bytes = text.as_mut_ptr() as *const u8;
+    return unsafe { self.add_dimacs_bytes(bytes, i64::from(text.len())) };
+  }
+
+  /// `add_dimacs` for the `len` bytes at `bytes`, such as a file from `File::map`. Unsafe because
+  /// `bytes` must point to `len` bytes that the program can read.
+  pub unsafe fn add_dimacs_bytes(self : &mut Solver, bytes : *const u8, len : i64) -> Result<i32, i64> {
+    let mut i : i64 = 0;
+    let mut clause = Vec<i32>::new();
+    let mut added = 0;
+    while i < len {
+      let b = unsafe { bytes[i] };
+      // `c` starts a comment, and `p` starts the header. Each ends at the end of the line.
+      if b == 99u8 || b == 112u8 {
+        let end = unsafe { line_end(bytes, i, len) };
+        if b == 112u8 {
+          let variables = unsafe { header_variables(bytes, i, end) };
+          if variables < 0i64 || variables > 2147483647i64 {
+            return Result<i32, i64>::Err(i);
+          }
+          while i64::from(self.num_vars()) < variables {
+            let _added = self.new_var();
+          }
+        }
+        i = end;
+        continue;
+      }
+      if b == 37u8 {
+        break;
+      }
+      if is_space(b) {
+        i += 1i64;
+        continue;
+      }
+      // A literal: an optional `-`, digits, and then a space or the end of the text.
+      let start = i;
+      let mut negative = false;
+      if b == 45u8 {
+        negative = true;
+        i += 1i64;
+      }
+      let mut value : i64 = 0i64;
+      let mut digits = 0;
+      loop {
+        if i >= len {
+          break;
+        }
+        let d = unsafe { bytes[i] };
+        if !is_digit(d) {
+          break;
+        }
+        value = value * 10i64 + i64::from(d - 48u8);
+        if value > 2147483647i64 {
+          return Result<i32, i64>::Err(start);
+        }
+        digits += 1;
+        i += 1i64;
+      }
+      if digits == 0 {
+        return Result<i32, i64>::Err(start);
+      }
+      if i < len && !is_space(unsafe { bytes[i] }) {
+        return Result<i32, i64>::Err(i);
+      }
+      if value == 0i64 {
+        self.add_clause(&clause);
+        added += 1;
+        clause = Vec<i32>::new();
+      } else if negative {
+        clause.push(-(value as i32));
+      } else {
+        clause.push(value as i32);
+      }
+    }
+    // The last clause may have no 0 at its end.
+    if clause.len() > 0 {
+      self.add_clause(&clause);
+      added += 1;
+    }
+    return Result<i32, i64>::Ok(added);
+  }
+
   /// Makes the solver record an LRAT proof for each `Unsat` answer. Call it before the first
   /// `add_clause`.
   pub fn enable_proof(self : &mut Solver) -> void {
@@ -392,6 +481,11 @@ impl Solver {
   /// The number of decisions in all searches so far.
   pub fn num_decisions(self : &Solver) -> i64 {
     return self.decisions;
+  }
+
+  /// The number of literals that all searches so far propagated.
+  pub fn num_propagations(self : &Solver) -> i64 {
+    return self.propagations;
   }
 
   /// How many times the solver removed learned clauses.
@@ -1055,6 +1149,92 @@ fn watch_blocker(w : i64) -> i32 {
 // The parent of place `i` in the heap.
 fn parent(i : i32) -> i32 {
   return (i - 1) / 2;
+}
+
+// Whether byte `b` is a space, a tab, a carriage return or a newline.
+fn is_space(b : u8) -> bool {
+  return b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8;
+}
+
+fn is_digit(b : u8) -> bool {
+  return b >= 48u8 && b <= 57u8;
+}
+
+// The offset of the newline that ends the line at offset `i`, or `len` for the last line.
+unsafe fn line_end(bytes : *const u8, i : i64, len : i64) -> i64 {
+  let mut k = i;
+  loop {
+    if k >= len {
+      break;
+    }
+    if unsafe { bytes[k] } == 10u8 {
+      break;
+    }
+    k += 1i64;
+  }
+  return k;
+}
+
+// The number of variables in the header line from `start` to `end`, `p cnf <variables> <clauses>`,
+// or -1 when the line has another form.
+unsafe fn header_variables(bytes : *const u8, start : i64, end : i64) -> i64 {
+  let mut k = start + 1i64;
+  let mut words = 0;
+  let mut variables : i64 = -1i64;
+  loop {
+    while k < end && is_space(unsafe { bytes[k] }) {
+      k += 1i64;
+    }
+    if k >= end {
+      break;
+    }
+    let word = k;
+    while k < end && !is_space(unsafe { bytes[k] }) {
+      k += 1i64;
+    }
+    words += 1;
+    if words == 1 {
+      let cnf = k - word == 3i64 && unsafe { bytes[word] } == 99u8 && unsafe {
+        bytes[word + 1i64]
+      } == 110u8 && unsafe { bytes[word + 2i64] } == 102u8;
+      if !cnf {
+        return -1i64;
+      }
+    } else if words <= 3 {
+      let count = unsafe { decimal(bytes, word, k) };
+      if count < 0i64 {
+        return -1i64;
+      }
+      if words == 2 {
+        variables = count;
+      }
+    } else {
+      return -1i64;
+    }
+  }
+  if words != 3 {
+    return -1i64;
+  }
+  return variables;
+}
+
+// The number that the digits from `start` to `end` write, or -1 when one is not a digit or the
+// number is above 2^31 - 1.
+unsafe fn decimal(bytes : *const u8, start : i64, end : i64) -> i64 {
+  let mut value : i64 = 0i64;
+  let mut k = start;
+  while k < end {
+    let d = unsafe { bytes[k] };
+    if !is_digit(d) {
+      return -1i64;
+    }
+    value = value * 10i64 + i64::from(d - 48u8);
+    if value > 2147483647i64 {
+      return -1i64;
+    }
+    k += 1i64;
+  }
+  return value;
 }
 
 // The DIMACS literal of literal `l`.
