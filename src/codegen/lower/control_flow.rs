@@ -333,6 +333,31 @@ fn loop_marks(for_loop: &ForLoopStmt, gen: &mut MeliorGenerator<'_>) -> Option<L
     }
 }
 
+/// Whether the range of `for_loop` has an unsigned type. An MLIR integer has no sign, so the
+/// checker's type of a bound decides. Both bounds have the same type.
+fn range_is_unsigned(gen: &MeliorGenerator<'_>, for_loop: &ForLoopStmt) -> bool {
+    let Expr::Range(range) = &*for_loop.iterable else {
+        return false;
+    };
+    let ty = gen
+        .infer_ast_type(&range.start)
+        .or_else(|| gen.infer_ast_type(&range.end));
+    matches!(ty, Some(syntax::Type::Scalar(e)) if e.is_unsigned_int())
+}
+
+/// The compare that keeps a loop over the range of `for_loop` going: `ult` for an unsigned
+/// range, else `slt`.
+fn range_less_than(
+    gen: &MeliorGenerator<'_>,
+    for_loop: &ForLoopStmt,
+) -> melior::dialect::arith::CmpiPredicate {
+    if range_is_unsigned(gen, for_loop) {
+        melior::dialect::arith::CmpiPredicate::Ult
+    } else {
+        melior::dialect::arith::CmpiPredicate::Slt
+    }
+}
+
 /// A loop over `start..end` whose counter is an integer in a stack slot, as the flat code
 /// generator makes it. A later pass reads the marks, when there are any, on the two stores and
 /// the step. The SPIR-V conversion needs this form, because it cannot take a block argument of
@@ -421,11 +446,7 @@ pub(super) fn lower_marked_range_loop<'c>(
                 .add_results(&[gen.i1_ty])
                 .add_attributes(&[(
                     Identifier::new(gen.context, "predicate"),
-                    IntegerAttribute::new(
-                        gen.i64_ty,
-                        melior::dialect::arith::CmpiPredicate::Slt as i64,
-                    )
-                    .into(),
+                    IntegerAttribute::new(gen.i64_ty, range_less_than(gen, for_loop) as i64).into(),
                 )])
                 .build()?,
         )
@@ -537,11 +558,17 @@ fn lower_for_loop<'c>(
             }
 
             let ty_index = gen.index_ty;
+            // An unsigned bound widens with zeros, so 130u8 stays 130 and not -126.
+            let to_index = if range_is_unsigned(gen, for_loop) {
+                "arith.index_castui"
+            } else {
+                "arith.index_cast"
+            };
 
             let start_idx = if start_ty == ty_index {
                 start_val
             } else {
-                let cast_start_op = OperationBuilder::new("arith.index_cast", gen.loc())
+                let cast_start_op = OperationBuilder::new(to_index, gen.loc())
                     .add_operands(&[start_val])
                     .add_results(&[ty_index])
                     .build()?;
@@ -551,7 +578,7 @@ fn lower_for_loop<'c>(
             let end_idx = if end_ty == ty_index {
                 end_val
             } else {
-                let cast_end_op = OperationBuilder::new("arith.index_cast", gen.loc())
+                let cast_end_op = OperationBuilder::new(to_index, gen.loc())
                     .add_operands(&[end_val])
                     .add_results(&[ty_index])
                     .build()?;
@@ -595,11 +622,8 @@ fn lower_for_loop<'c>(
                     .add_results(&[gen.i1_ty])
                     .add_attributes(&[(
                         Identifier::new(gen.context, "predicate"),
-                        IntegerAttribute::new(
-                            gen.i64_ty,
-                            melior::dialect::arith::CmpiPredicate::Slt as i64,
-                        )
-                        .into(),
+                        IntegerAttribute::new(gen.i64_ty, range_less_than(gen, for_loop) as i64)
+                            .into(),
                     )])
                     .build()?,
             );
