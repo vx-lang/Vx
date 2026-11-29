@@ -37,7 +37,7 @@ OUTPUT = Path("www/book/src/stdlib-reference.md")
 # reference that only lists signatures makes the reader guess which module to open.
 MODULE_BLURB = {
     "alloc": "Raw allocation and deallocation.",
-    "bigint": "`BigInt`, an integer of any size, with exact arithmetic.",
+    "bigint": "`BigInt` and `Rational`, integers and fractions of any size, with exact arithmetic.",
     "box": "`Box<T>`, a single-owner heap allocation. Required for recursive types.",
     "clone": "`Clone`, an explicit duplicate of a value.",
     "cmp": "Ordering and equality: `PartialEq`, `Ord`, `PartialOrd` and `Ordering`.",
