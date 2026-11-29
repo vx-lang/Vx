@@ -6,7 +6,8 @@
 - **Builds on:** the standard library RFC in PR #3514
   (`docs/proposals/standard_library_tenets_and_layout.md`). Tenet names such as A3 and C3 refer
   to that RFC.
-- **Depends on:** slices (#534), a `Vec` with 64-bit lengths (#3271)
+- **Depends on:** slices (#534), a `Vec` with 64-bit lengths (#3271), and the byte conversions
+  in `core::num` (#4165)
 
 ## Summary
 
@@ -36,7 +37,7 @@ The `Reader` and `Writer` adapters connect these types to `std::io`. They live i
 
 - **Byte order:** the order of the bytes of a number in memory. Big-endian (`be`) puts the most
   significant byte first. Little-endian (`le`) puts it last. Native (`ne`) is the order of the
-  machine that runs the code.
+  machine that runs the code. Vx cannot ask for that order yet, so `ne` is `le` for now (#4165).
 - **Read cursor:** a value that holds a position in some bytes. Each read returns a value and
   moves the position forward. The trait for it is `Buf`.
 - **Write cursor:** a value that writes bytes at a position and moves the position forward. The
@@ -154,7 +155,7 @@ pointer, a length and a storage value. The storage value is one of three kinds:
 
 | Kind | Made by | Frees |
 |---|---|---|
-| Static | `Bytes::from_static` | Nothing. The bytes live as long as the program. |
+| Static | `unsafe Bytes::from_static` | Nothing. The caller promises that the bytes live as long as the program. |
 | Shared | `Bytes::from(Vec<u8>)`, `BytesMut::freeze`, `clone` | The allocation, after its last view drops |
 | Owner | `Bytes::from_owner(owner)` | The owner, after its last view drops |
 
@@ -169,11 +170,29 @@ question B-Q2).
 Tenet A8 applies. Each method states in its doc comment if it allocates or copies:
 
 - `Bytes::clone`, `slice`, `split_to` and `split_off` never allocate or copy.
-- `Buf::copy_to_bytes` copies, except on `Bytes`, where it returns a view.
+- `copy_to_bytes(buf, n)` always allocates and copies. To get a view of a `Bytes` without a copy,
+  call `split_to(n)` instead.
 - `BytesMut::reserve` allocates only when it cannot reuse the space of views that dropped.
 - `BytesMut::freeze` never copies.
 
-### B7. Two import paths, until re-exports exist
+### B7. Adapters own their cursor
+
+Vx refuses an impl on a reference type, so there is no `impl<B : Buf> Buf for &mut B`. Instead:
+
+- A generic function takes `buf : &mut B` where `B : Buf`, and calls the methods through it.
+- `take`, `chain` and `limit` take their cursor by value. `into_inner()` gives it back. A
+  `Slice<u8>` is a small view, so to pass it by value costs nothing.
+- `BufMut::put` takes `src : &mut B` where `B : Buf`, so the caller keeps its cursor.
+
+### B8. Bytes between tasks
+
+`Bytes` and `BytesMut` are `Send` and `Sync`. They hold only bytes, and the shared count is an
+atomic integer. The count uses the protocol of `std::sync::Arc`: a clone adds 1 with `Relaxed`. A
+drop takes 1 away with `Release`, and the drop that reaches 0 runs an `Acquire` fence before it
+frees the memory. The implementation reuses that code, or the proof for `Arc` covers it. The
+static kind has no count. The owner kind is `Send` and `Sync` only when the owner is both.
+
+### B9. Two import paths, until re-exports exist
 
 The traits are in `core::bytes` and the buffers are in `std::bytes`. Vx has no re-export (RFC
 Q7), so a program that uses both imports both. If Q7 adds re-exports, `std::bytes` re-exports the
@@ -186,14 +205,16 @@ meaning, apart from B1 and B3.
 
 ### `core::num` additions
 
-The RFC already lists these in Section 3.1. This module depends on them.
+The RFC already lists these in Section 3.1, and #4165 adds them. This module depends on them.
 
 | Item | Rust equivalent | Purpose |
 |---|---|---|
-| `T::to_be_bytes`, `to_le_bytes`, `to_ne_bytes` | Same, in Rust `core` | A number as a fixed-size byte array |
-| `T::from_be_bytes`, `from_le_bytes`, `from_ne_bytes` | Same, in Rust `core` | A number from a fixed-size byte array |
+| `T::to_be_bytes`, `to_le_bytes`, `to_ne_bytes` | Same, in Rust `core` | A number as a `Tensor<u8, [N]>` |
+| `T::from_be_bytes`, `from_le_bytes`, `from_ne_bytes` | Same, in Rust `core` | A number from a `Tensor<u8, [N]>` |
 
-`T` is each integer type from 8 to 128 bits, `f32` and `f64`.
+`T` is each integer type from 8 to 64 bits, `f32` and `f64`. `usize` has only the `to_*_bytes`
+forms. `core::num` has no 128-bit integer methods yet, so the 128-bit conversions come later,
+with the `get_*` and `put_*` methods for 128 bits.
 
 ### `core::slice` byte functions
 
@@ -221,17 +242,19 @@ A type implements three required methods. The trait gives the others.
 | `has_remaining()` | Same | `remaining() > 0` |
 | `copy_to_slice(dst)` | Same | Fill `dst` and move forward |
 | `get_u8()`, `get_i8()` | Same | One byte |
-| `get_u16_be()` … `get_i128_le()` | `get_u16` … `get_i128_le` | Every integer width, in all three byte orders |
+| `get_u16_be()` … `get_i64_le()` | `get_u16` … `get_i64_le` | Every integer width from 16 to 64 bits, in all three byte orders |
 | `get_uint_be(n)`, `get_int_le(n)` … | Same, with B1 suffixes | An integer of `n` bytes, 1 to 8, for odd widths such as 3 or 6 |
 | `get_f32_be()` … `get_f64_ne()` | `get_f32` … | Floats |
 | `try_get_*` for each `get_*` | Same | The checked form of B2 |
 | `chunks_vectored(dst)` | Same | Fill `dst` with several chunks, for a vectored write. It needs `std::io::IoSlice`, so the trait gives a version that fills core slices. |
-| `copy_to_bytes(n)` | Same | The next `n` bytes as a `Bytes`. Allocates, except on `Bytes`. This method is in `std::bytes` as an extension, because `Bytes` is not in `core`. |
-| `take(n)` | Same | A cursor that stops after `n` bytes |
-| `chain(next)` | Same | A cursor that reads `self`, then `next` |
+| `take(n)` | Same | A cursor that stops after `n` bytes. It owns `self` (B7). |
+| `chain(next)` | Same | A cursor that reads `self`, then `next`. It owns both (B7). |
 
-Impls: `Slice<u8>`, `Bytes`, `BytesMut`, `Take<B>`, `Chain<A, B>`, and `&mut B` for any
-`B : Buf`. `VecDeque<u8>` gets an impl when `VecDeque` exists.
+`copy_to_bytes` is not a `Buf` method, because `Bytes` is not in `core`. `std::bytes` gives the
+free function `copy_to_bytes(buf : &mut B, n)` where `B : Buf`. It always copies (B6).
+
+Impls: `Slice<u8>`, `Bytes`, `BytesMut`, `Take<B>` and `Chain<A, B>`. `VecDeque<u8>` gets an
+impl when `VecDeque` exists.
 
 ### `core::bytes::BufMut`, the write cursor
 
@@ -241,7 +264,7 @@ Impls: `Slice<u8>`, `Bytes`, `BytesMut`, `Take<B>`, `Chain<A, B>`, and `&mut B` 
 | `chunk_mut()` | Same | The next writable chunk. It may hold bytes that were never written. |
 | `advance_mut(n)` | Same | `unsafe`. Mark `n` bytes as written. Safety: the caller wrote them. |
 | `has_remaining_mut()` | Same | `remaining_mut() > 0` |
-| `put(src : B)` where `B : Buf` | Same | Copy all of another cursor |
+| `put(src : &mut B)` where `B : Buf` | Same | Copy all of another cursor |
 | `put_slice(src)` | Same | Copy a byte slice |
 | `put_bytes(value, count)` | Same | Write `value` `count` times |
 | `put_u8`, `put_i8`, `put_u16_be` … `put_f64_ne` | `put_u16` … | Every number type, in all three byte orders |
@@ -252,7 +275,7 @@ Impls: `Slice<u8>`, `Bytes`, `BytesMut`, `Take<B>`, `Chain<A, B>`, and `&mut B` 
 A `put_*` on a full buffer panics. A growable buffer, such as `Vec<u8>` or `BytesMut`, grows
 instead and never panics. `try_put_*` forms return `Err(BufError)` on a full fixed buffer.
 
-Impls: `SliceMut<u8>`, `Vec<u8>`, `BytesMut`, `Limit<B>`, `Chain<A, B>`, and `&mut B`.
+Impls: `SliceMut<u8>`, `Vec<u8>`, `BytesMut`, `Limit<B>` and `Chain<A, B>`.
 
 `chunk_mut` returns uninitialized memory. It needs `MaybeUninit` (RFC Section 3.1, `core::mem`)
 or an equivalent `UninitSlice` type.
@@ -262,7 +285,7 @@ or an equivalent `UninitSlice` type.
 | Method | Rust `bytes` | Purpose |
 |---|---|---|
 | `new()` | Same | An empty `Bytes`. Does not allocate. |
-| `from_static(s)` | Same | A view of bytes that live for the whole program |
+| `from_static(s)` | Same, but `unsafe` | A view of `s` with no count. Safety: the bytes of `s` live and do not change until the program ends. Vx has no lifetimes, so the compiler cannot check this. |
 | `from_owner(owner)` | Same | A view of bytes that `owner` keeps alive, such as a file mapping (B5) |
 | `copy_from_slice(s)` | Same | A new allocation with a copy of `s` |
 | `len()`, `is_empty()` | Same | |
@@ -275,8 +298,10 @@ or an equivalent `UninitSlice` type.
 | `try_into_mut()` | Same | A `BytesMut` without a copy, when the view is unique |
 | `clone()` | Same | A new view. Adds 1 to the shared count. Never copies. |
 
-Traits: `Buf`, `Clone`, `PartialEq`, `Eq`, `Ord` and `Hash` by content, and comparison with
-`Slice<u8>`, `Vec<u8>` and `str`. Conversions from `Vec<u8>`, `String`, `BytesMut` and a static
+Traits: `Buf`, `Clone`, `Send`, `Sync` (B8), and `PartialEq`, `Eq`, `Ord` and `Hash` by
+content. `PartialEq::eq` compares two values of the same type. So a comparison with another type
+is the named method `eq_slice(s : Slice<u8>)`. A `Vec<u8>` or a `str` is compared through its
+byte slice. Conversions from `Vec<u8>`, `String`, `BytesMut` and a static
 slice, and into `Vec<u8>` (without a copy when unique). Iteration over the bytes. Debug output
 prints printable ASCII as text and other bytes as `\xNN`.
 
@@ -296,7 +321,8 @@ prints printable ASCII as text and other bytes as `\xNN`.
 | `unsplit(other)` | Same | Join two parts that came from one split. Copies only when they are not next to each other. |
 | `freeze()` | Same | Turn into a `Bytes` with no copy |
 
-Traits: `Buf`, `BufMut`, `PartialEq`, `Eq`, `Ord`, `Hash` and Debug output, as for `Bytes`.
+Traits: `Buf`, `BufMut`, `Send`, `Sync`, `PartialEq`, `Eq`, `Ord`, `Hash`, `eq_slice` and Debug
+output, as for `Bytes`.
 
 The `split` and `freeze` pair is the main pattern for network code. A program reads from a
 socket into the spare capacity, cuts off one complete message with `split_to`, freezes it and
@@ -326,6 +352,11 @@ the RFC's Section 3.3.
 | `UninitSlice` | Yes, or `MaybeUninit` slices, after `core::mem` has them |
 | `IntoIter` | Yes, as an `Iterator` impl |
 | `Bytes::from_owner` | Yes, if B-Q2 finds a way to store the owner |
+| `Bytes::from_static` | Yes, as an `unsafe` function |
+| `Buf::copy_to_bytes` | As a free function that always copies (B6) |
+| `impl Buf for &mut B` | No. Adapters own their cursor (B7). |
+| Comparison of `Bytes` with `[u8]`, `Vec<u8>` and `str` | As the named method `eq_slice` |
+| 128-bit `get_*` and `put_*` | Later, with 128-bit methods in `core::num` |
 | `Buf for VecDeque<u8>` | Later, with `VecDeque` |
 | `Buf for std::io::Cursor` | No. A `Slice<u8>` is already a cursor. |
 | `serde` support | No. Vx has no serde. |
@@ -364,6 +395,7 @@ the RFC's Section 3.3.
 
 The syntax is a sketch. It assumes slices.
 
+<!-- vx-doctest: skip (core::bytes does not exist yet) -->
 ```vx
 import core::bytes;
 
@@ -379,7 +411,8 @@ fn read_message_header<B : Buf>(buf : &mut B) -> Result<MessageHeader, BufError>
   let flags = buf.try_get_u16_be()?;
   buf.try_advance(1)?;
   let length = buf.try_get_u32_be()?;
-  return Ok(MessageHeader { kind : kind, flags : flags, length : length });
+  let header = MessageHeader { kind : kind, flags : flags, length : length };
+  return Result<MessageHeader, BufError>::Ok(header);
 }
 ```
 
