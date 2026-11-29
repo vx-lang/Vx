@@ -304,6 +304,8 @@ pub fn enum_storage_layout(variants: &[Vec<(u64, u64)>]) -> Option<EnumStorageLa
 
 /// One physical field supplies both the slot's alignment and its padded capacity.
 /// Integer storage preserves bits during whole-enum copies.
+/// The rest of the slot is words of the slot's alignment, not bytes. LLVM splits a byte array
+/// into one value per byte, and a function that returns the enum then stores each byte.
 pub fn enum_slot_storage(slot: &EnumPayloadSlot) -> Option<String> {
     let anchor = match slot.align {
         1 => "i8",
@@ -324,7 +326,8 @@ pub fn enum_slot_storage(slot: &EnumPayloadSlot) -> Option<String> {
     }
     let tail = slot.size.checked_sub(slot.align)?;
     Some(format!(
-        "!llvm.struct<({anchor}, !llvm.array<{tail} x i8>)>"
+        "!llvm.struct<({anchor}, !llvm.array<{} x {anchor}>)>",
+        tail / slot.align
     ))
 }
 
