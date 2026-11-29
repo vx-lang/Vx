@@ -6,10 +6,8 @@
 //
 //===----------------------------------------------------------------------===//
 // A payload that is a `&mut Tensor` is the descriptor of the tensor it borrows, as a
-// struct field of one is, so the match arm reads its binding back as the tensor and a
-// write through the binding reaches the borrowed buffer. The payload used to be a bare
-// pointer that carried no shape: the arm read raw memory through it, and the pipeline
-// was left with an unrealized conversion cast no backend could translate (#3824).
+// struct field of one is. A match arm reads its binding back as the tensor, and a write
+// through the binding reaches the borrowed buffer. Both code generators run it.
 //
 // RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 // RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error

@@ -133,6 +133,13 @@ pub struct MeliorGenerator<'c> {
     pub(crate) enum_payloads: std::cell::RefCell<EnumPayloads>,
     /// The memref type of each tensor payload, by the same keys. The slot holds its descriptor.
     pub(crate) enum_tensor_payloads: std::cell::RefCell<EnumPayloads>,
+
+    /// The variant payload slots that name an address space (`ptr<1>`), by enum name and
+    /// `(variant, position)`. A descriptor built by hand in the variant expression matches
+    /// its slot, so one that names no space stays plain.
+    pub(crate) spaced_payload_variants: std::cell::RefCell<
+        std::collections::HashMap<String, std::collections::HashSet<(String, usize)>>,
+    >,
     pub continue_blocks: Vec<*const melior::ir::Block<'c>>,
     pub allocs: std::collections::HashSet<String>,
     /// The struct slots whose lifetime a `let` started, by their `llvm.alloca` value. Only
@@ -1129,6 +1136,7 @@ impl<'c> MeliorGenerator<'c> {
             task_bodies: Vec::new(),
             enum_payloads: Default::default(),
             enum_tensor_payloads: Default::default(),
+            spaced_payload_variants: Default::default(),
             continue_blocks: Vec::new(),
             allocs: std::collections::HashSet::new(),
             started_slots: std::collections::HashSet::new(),
@@ -2539,12 +2547,27 @@ impl<'c> MeliorGenerator<'c> {
                 {
                     let rank = tensor_field_rank(&ty).expect("a tensor payload has a rank");
                     let tensor_memref = erase_memref_extents(&self.lower_type_str(tensor_ty)?);
+                    let space: u32 = tensor_memref
+                        .clone()
+                        .rsplit_once(',')
+                        .and_then(|(_, rest)| {
+                            rest.trim().trim_end_matches('>').trim().parse::<u32>().ok()
+                        })
+                        .unwrap_or(0);
                     self.enum_tensor_payloads
                         .borrow_mut()
                         .entry(struct_name.to_string())
                         .or_default()
-                        .insert((v_name.to_string(), position), tensor_memref);
-                    lowered = tensor_descriptor_str(rank);
+                        .insert((v_name.to_string(), position), tensor_memref.clone());
+                    lowered = crate::codegen::lower::expr::spaced_descriptor_str(rank, space);
+                    let lowered_no_space = crate::codegen::generator::tensor_descriptor_str(rank);
+                    if lowered != lowered_no_space {
+                        self.spaced_payload_variants
+                            .borrow_mut()
+                            .entry(struct_name.to_string())
+                            .or_default()
+                            .insert((v_name.to_string(), position));
+                    }
                 } else if lowered.starts_with("memref<") {
                     lowered = "!llvm.ptr".to_string();
                 }
@@ -2592,7 +2615,18 @@ impl<'c> MeliorGenerator<'c> {
         ty: &syntax::Type,
     ) -> Result<String, crate::codegen::lower::LowerError> {
         if let Some(rank) = tensor_field_rank(ty) {
-            return Ok(tensor_descriptor_str(rank));
+            // The field holds the tensor's descriptor in the tensor's own address space, as
+            // the value that a write to the field builds.
+            let tensor_ty =
+                tensor_payload_of(ty).expect("a tensor field has a tensor under its wrappers");
+            let tensor_memref = erase_memref_extents(&self.lower_type_str(tensor_ty)?);
+            let space: u32 = tensor_memref
+                .rsplit_once(',')
+                .and_then(|(_, rest)| rest.trim().trim_end_matches('>').trim().parse::<u32>().ok())
+                .unwrap_or(0);
+            return Ok(crate::codegen::lower::expr::spaced_descriptor_str(
+                rank, space,
+            ));
         }
         let lowered = self.lower_type_str(ty)?;
         Ok(if lowered.starts_with("memref<") {
@@ -3444,7 +3478,7 @@ pub(crate) fn tensor_field_rank(ty: &syntax::Type) -> Option<usize> {
 /// The tensor a payload holds, through the wrappers a payload may name. A `&Tensor` is the
 /// descriptor of the tensor it borrows, as a struct field is, so a match arm reads its
 /// binding back as the tensor itself, not as the cell a borrow of it is.
-fn tensor_payload_of(ty: &syntax::Type) -> Option<&syntax::Type> {
+pub(crate) fn tensor_payload_of(ty: &syntax::Type) -> Option<&syntax::Type> {
     match ty {
         syntax::Type::Tensor(..) => Some(ty),
         syntax::Type::Pinned(inner, _)

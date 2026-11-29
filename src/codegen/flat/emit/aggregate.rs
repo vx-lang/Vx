@@ -209,12 +209,12 @@ impl FnEmit<'_> {
             }
             _ => None,
         };
-        let load_ty = if payload.is_some() && result_is_tensor {
-            fty.clone()
-        } else if pointer {
+        let load_ty = if pointer {
             "!llvm.ptr".to_string()
         } else if let Some(v) = &vector {
             v.to_string()
+        } else if payload.is_some() && result_is_tensor {
+            fty.clone()
         } else {
             match self
                 .types

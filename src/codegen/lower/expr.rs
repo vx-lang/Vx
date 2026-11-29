@@ -2129,7 +2129,8 @@ impl<'c> LowerToMelior<'c> for StructInitExpr {
             }
 
             if let Some(rank) = crate::codegen::generator::tensor_field_rank(&sub_ty) {
-                field_val = tensor_into_field(gen, &block, field_val, expr_ty, field_ty, rank)?;
+                let stored_ty = field_storage_ty(gen, &sub_ty, field_ty)?;
+                field_val = tensor_into_field(gen, &block, field_val, expr_ty, stored_ty, rank)?;
             }
 
             let pos_attr = melior::ir::attribute::DenseI64ArrayAttribute::new(
@@ -6032,22 +6033,33 @@ impl<'c> LowerToMelior<'c> for EnumVariantExpr {
             // Each element of the payload goes in the slot for its position.
             let slots = enum_payload_slot_texts(&struct_ty.to_string());
             for (i, payload_expr) in payload_exprs.iter().enumerate() {
-                let mut rank = match gen.infer_ast_type(payload_expr) {
+                let mut inferred_ty = gen.infer_ast_type(payload_expr);
+                while let Some(syntax::Type::Borrow { inner, .. }) = inferred_ty {
+                    inferred_ty = Some(*inner);
+                }
+                let mut rank = match inferred_ty {
                     Some(syntax::Type::Tensor(_, dims, _)) => Some(dims.len()),
                     _ => None,
                 };
                 let (mut payload_val, mut payload_val_ty, next) =
                     gen.generate_expr(payload_expr, block)?;
                 block = next;
+                // The slot holds the descriptor, so the payload goes in the slot's own address
+                // space. A generic enum's slot names a monomorphized type the lookup by source
+                // name cannot find, so read the space off the slot text instead.
+                let space: u32 = slots
+                    .get(i)
+                    .and_then(|s| s.split_once("(ptr<"))
+                    .and_then(|(_, rest)| rest.split_once('>'))
+                    .and_then(|(n, _)| n.trim().parse::<u32>().ok())
+                    .unwrap_or(0);
                 // A memref that goes in a slot for a descriptor is a tensor whose type the
                 // expression does not show, such as `unsafe { Distinct(t) }`.
                 if rank.is_none() {
                     if let Ok(memref) = melior::ir::r#type::MemRefType::try_from(payload_val_ty) {
                         let memref_rank = memref.rank();
                         if slots.get(i).map(|s| full_llvm_type_text(s))
-                            == Some(crate::codegen::generator::tensor_descriptor_str(
-                                memref_rank,
-                            ))
+                            == Some(spaced_descriptor_str(memref_rank, space))
                         {
                             rank = Some(memref_rank);
                         }
@@ -6055,9 +6067,9 @@ impl<'c> LowerToMelior<'c> for EnumVariantExpr {
                 }
 
                 if let Some(rank) = rank {
-                    let target_desc_ty_str = crate::codegen::generator::tensor_descriptor_str(rank);
+                    let target_desc_ty_str = spaced_descriptor_str(rank, space);
                     let target_desc_ty = Type::parse(gen.context, &target_desc_ty_str).ok_or(
-                        crate::codegen::lower::LowerError::ParseType(target_desc_ty_str),
+                        crate::codegen::lower::LowerError::ParseType(target_desc_ty_str.clone()),
                     )?;
 
                     use melior::ir::operation::{OperationLike, OperationResult};
@@ -6072,7 +6084,18 @@ impl<'c> LowerToMelior<'c> for EnumVariantExpr {
                         {
                             if let Ok(operand0) = defining_op.operand(0) {
                                 let op0_ty = operand0.r#type();
-                                if op0_ty.to_string().starts_with("!llvm.struct<") {
+                                // A slot that names no address space holds a plain
+                                // descriptor, so a payload that carries `ptr<space>` is
+                                // recast to it first.
+                                let spaced = gen
+                                    .spaced_payload_variants
+                                    .borrow()
+                                    .get(enum_name.split('<').next().unwrap_or(""))
+                                    .map(|m| m.contains(&(variant_name.to_string(), i)))
+                                    .unwrap_or(false);
+                                if op0_ty.to_string().starts_with("!llvm.struct<")
+                                    && (spaced || op0_ty.to_string() == target_desc_ty_str)
+                                {
                                     payload_val = operand0;
                                     payload_val_ty = op0_ty;
                                     already_desc = true;
@@ -7027,14 +7050,24 @@ fn lower_clone_call<'c>(
 }
 
 /// The type a struct field is stored as: a tensor's descriptor, or the field's own type.
-fn field_storage_ty<'c>(
+pub(crate) fn field_storage_ty<'c>(
     gen: &MeliorGenerator<'c>,
     ty: &syntax::Type,
     field_ty: Type<'c>,
 ) -> Result<Type<'c>, LowerError> {
     match crate::codegen::generator::tensor_field_rank(ty) {
         Some(rank) => {
-            let desc = crate::codegen::generator::tensor_descriptor_str(rank);
+            // The field holds the descriptor in the tensor's own address space, as the
+            // struct's layout names it.
+            let tensor_ty = crate::codegen::generator::tensor_payload_of(ty)
+                .expect("a tensor field has a tensor under its wrappers");
+            let tensor_memref =
+                crate::codegen::generator::erase_memref_extents(&gen.lower_type_str(tensor_ty)?);
+            let space: u32 = tensor_memref
+                .rsplit_once(',')
+                .and_then(|(_, rest)| rest.trim().trim_end_matches('>').trim().parse::<u32>().ok())
+                .unwrap_or(0);
+            let desc = spaced_descriptor_str(rank, space);
             Ok(Type::parse(gen.context, &desc).ok_or(LowerError::ParseType(desc))?)
         }
         None => Ok(field_ty),
@@ -7078,7 +7111,21 @@ pub(crate) fn tensor_into_field<'c>(
         };
         val_ty = val.r#type();
     }
-    descriptor_of(gen, block, val, val_ty, rank)
+    let own = descriptor_of(gen, block, val, val_ty, rank)?;
+    if own.r#type() != field_ty {
+        // The slot names the descriptor the field holds, address space included. A value
+        // that lost its space on the way here (a `transfer` result) builds its descriptor
+        // with plain pointers, so recast it to the slot's space.
+        let own_space = memref_space(&val_ty.to_string());
+        let field_space = field_ty
+            .to_string()
+            .split_once("(ptr<")
+            .and_then(|(_, rest)| rest.split_once('>'))
+            .and_then(|(n, _)| n.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        return recast_descriptor(gen, block, own, rank, own_space, field_space);
+    }
+    Ok(own)
 }
 
 /// The memory space number of a memref type, `1` in `memref<4xf32, 1>`. 0 when it has none.
@@ -7090,7 +7137,7 @@ fn memref_space(ty: &str) -> u32 {
 }
 
 /// The descriptor of a memref in memory space `space`, whose two pointers are in that space.
-fn spaced_descriptor_str(rank: usize, space: u32) -> String {
+pub(crate) fn spaced_descriptor_str(rank: usize, space: u32) -> String {
     let plain = crate::codegen::generator::tensor_descriptor_str(rank);
     if space == 0 {
         return plain;
@@ -7177,10 +7224,7 @@ pub(crate) fn descriptor_of<'c>(
         .add_results(&[own_ty])
         .build()?;
     let own_val: Value = block.append_operation(cast).result(0)?.into();
-    if space == 0 {
-        return Ok(own_val);
-    }
-    recast_descriptor(gen, block, own_val, rank, space, 0)
+    Ok(own_val)
 }
 
 /// The tensor of type `memref` that the descriptor `desc` of a slot holds.
@@ -7192,10 +7236,16 @@ pub(crate) fn memref_of<'c>(
 ) -> Result<Value<'c, 'c>, LowerError> {
     let text = memref.to_string();
     let space = memref_space(&text);
+    let desc_str = desc.r#type().to_string();
+    let from_space = desc_str
+        .split_once("(ptr<")
+        .and_then(|(_, rest)| rest.split_once('>'))
+        .and_then(|(n, _)| n.trim().parse::<u32>().ok())
+        .unwrap_or(0);
     let mut val = desc;
-    if space != 0 {
+    if from_space != space {
         let rank = buffer_rank(gen, memref).ok_or_else(|| LowerError::from(text.clone()))?;
-        val = recast_descriptor(gen, block, desc, rank, 0, space)?;
+        val = recast_descriptor(gen, block, desc, rank, from_space, space)?;
     }
     let cast = OperationBuilder::new("builtin.unrealized_conversion_cast", gen.loc())
         .add_operands(&[val])

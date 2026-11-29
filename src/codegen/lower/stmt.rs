@@ -1205,16 +1205,6 @@ impl<'c> LowerToMelior<'c> for AssignStmt {
                 let base_ty_str = base_ty.to_string();
                 if base_ty_str.starts_with("!llvm.ptr") {
                     // A buffer of tensors holds the descriptor of each one.
-                    let (rhs_val, rhs_ty) =
-                        match crate::codegen::lower::expr::buffer_rank(gen, rhs_ty) {
-                            Some(rank) => {
-                                let d = crate::codegen::lower::expr::tensor_into_field(
-                                    gen, &new_b, rhs_val, rhs_ty, rhs_ty, rank,
-                                )?;
-                                (d, d.r#type())
-                            }
-                            None => (rhs_val, rhs_ty),
-                        };
                     let (mut rhs_val, mut rhs_ty) =
                         match crate::codegen::lower::expr::buffer_rank(gen, rhs_ty) {
                             Some(rank) => {
@@ -1226,12 +1216,19 @@ impl<'c> LowerToMelior<'c> for AssignStmt {
                             None => (rhs_val, rhs_ty),
                         };
                     if rhs_val.r#type() == Type::index(gen.context) {
+                        // A loop index has no type an element can hold, so store it as the
+                        // element's own type. The element type is what the place would read
+                        // back; with no type from the place, an integer is the only choice.
+                        let elem_ty = match expected_ty {
+                            Some(t) if t != Type::index(gen.context) => t,
+                            _ => gen.i64_ty,
+                        };
                         let cast_op = OperationBuilder::new("arith.index_cast", gen.loc())
                             .add_operands(&[rhs_val])
-                            .add_results(&[gen.i64_ty])
+                            .add_results(&[elem_ty])
                             .build()?;
                         rhs_val = new_b.append_operation(cast_op).result(0)?.into();
-                        rhs_ty = gen.i64_ty;
+                        rhs_ty = elem_ty;
                     }
                     let i64_ty = gen.i64_ty;
                     let cast_op = OperationBuilder::new("arith.index_cast", gen.loc())
@@ -1451,8 +1448,13 @@ impl<'c> LowerToMelior<'c> for AssignStmt {
                             if let Some(rank) = crate::codegen::generator::tensor_field_rank(
                                 &struct_decl.fields[field_idx].1,
                             ) {
+                                let stored_ty = crate::codegen::lower::expr::field_storage_ty(
+                                    gen,
+                                    &struct_decl.fields[field_idx].1,
+                                    field_ty,
+                                )?;
                                 field_val = super::expr::tensor_into_field(
-                                    gen, &new_b, field_val, rhs_ty, field_ty, rank,
+                                    gen, &new_b, field_val, rhs_ty, stored_ty, rank,
                                 )?;
                             }
 
