@@ -1268,6 +1268,26 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    /// Refuse a second field of a struct, or a second variant of an enum, named `name`. `at` is
+    /// where it was written, and `what` is "field" or "variant".
+    fn refuse_second_name(
+        &self,
+        defined_at: &mut std::collections::HashMap<String, (usize, usize)>,
+        name: &str,
+        at: &Token<'a>,
+        what: &str,
+        owner: &str,
+    ) -> ParseResult<'a, ()> {
+        if let Some((line, column)) = defined_at.get(name) {
+            return Err(self.error_at(
+                at,
+                &format!("`{owner}` already has a {what} `{name}`, at {line}:{column}"),
+            ));
+        }
+        defined_at.insert(name.to_string(), (at.line, at.column));
+        Ok(())
+    }
+
     pub(crate) fn parse_struct_decl(&mut self) -> ParseResult<'a, StructDecl> {
         self.consume(&TokenType::Struct, "Expected 'struct'")?;
         let place_span = self.next_span();
@@ -1285,6 +1305,7 @@ impl<'a> Parser<'a> {
 
         self.consume(&TokenType::LeftBrace, "Expected '{'")?;
         let mut fields: Vec<(crate::symbol::Symbol, crate::syntax::types::Type)> = Vec::new();
+        let mut field_at = std::collections::HashMap::new();
         let mut invariants = Vec::new();
         while !self.check(&TokenType::RightBrace) && !self.check(&TokenType::Eof) {
             if self.match_token(&TokenType::Invariant) {
@@ -1298,7 +1319,9 @@ impl<'a> Parser<'a> {
                          before its first invariant."
                     )));
                 }
+                let at = self.peek().clone();
                 let f_name = self.expect_identifier("Expected field name")?;
+                self.refuse_second_name(&mut field_at, &f_name, &at, "field", &name)?;
                 self.consume(&TokenType::Colon, "Expected ':'")?;
                 let f_type = self.parse_type()?;
                 fields.push((f_name.into(), f_type));
@@ -1384,8 +1407,11 @@ impl<'a> Parser<'a> {
             crate::symbol::Symbol,
             Option<Vec<crate::syntax::types::Type>>,
         )> = Vec::new();
+        let mut variant_at = std::collections::HashMap::new();
         while !self.check(&TokenType::RightBrace) && !self.check(&TokenType::Eof) {
+            let at = self.peek().clone();
             let v_name = self.expect_identifier("Expected enum variant name")?;
+            self.refuse_second_name(&mut variant_at, &v_name, &at, "variant", &name)?;
 
             let mut payload = None;
             if self.match_token(&TokenType::LeftParen) {
