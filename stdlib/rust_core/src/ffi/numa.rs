@@ -36,6 +36,7 @@ const MIN_PART: usize = 256 << 10;
 
 /// The CPUs in a list such as `0-8,18-26`, as the files under `/sys/devices/system/node` give them.
 /// `None` for text that is not such a list.
+#[cfg(any(target_os = "linux", test))]
 fn parse_cpu_list(text: &str) -> Option<Vec<usize>> {
     let mut cpus = Vec::new();
     for item in text.trim().split(',').filter(|i| !i.is_empty()) {
