@@ -12,13 +12,14 @@
 //
 // `0u8..255u8` checks that the split cannot overflow: `trip + workers - 1` is above 255. The end
 // known only at run time takes another path, which computes the trip before the region.
-// VX_HOST_THREADS sets the number of workers. The legacy code generator compares the bounds of
-// an unsigned loop as signed numbers yet, so this file runs on the flat one only.
+// VX_HOST_THREADS sets the number of workers. The last two RUN lines use the legacy code
+// generator.
 //
-// REQUIRES: flat-codegen
 // RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 // RUN: env VX_HOST_THREADS=1 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 // RUN: env VX_HOST_THREADS=3 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: env VX_HOST_THREADS=3 vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
 // CHECK: {{^}}0u8..200u8 ran 200 steps{{$}}
 // CHECK-NEXT: {{^}}0u8..255u8 ran 255 steps{{$}}
 // CHECK-NEXT: {{^}}0u8..end with end 200 ran 200 steps{{$}}
