@@ -169,6 +169,11 @@ jobs:
       - name: Build
         run: cargo build --release --workspace --verbose
 
+      # The library of the solver written in Vx, which vxc loads when VX_SOLVER is `vx`. A build
+      # script of cargo runs before vxc exists, so this step builds it with the vxc above.
+      - name: Build the solver library
+        run: scripts/build_solver_library.sh target/release/vxc
+
       # Documentation drifts silently, because nothing executes it. An audit found the README's
       # own headline example did not parse, a tutorial teaching a topology syntax that was never
       # implemented, and a grammar production admitting two types the parser rejects -- each of
@@ -324,6 +329,9 @@ jobs:
       # someone's first clone.
       - name: Build
         run: cargo build --verbose
+
+      - name: Build the solver library
+        run: scripts/build_solver_library.sh target/debug/vxc
 
       # The C and C++ programs in tests/runtime/ get AddressSanitizer and UndefinedBehaviorSanitizer
       # here. Our LLVM has no sanitizer runtimes, so they use GCC.
