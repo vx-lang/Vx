@@ -9,14 +9,15 @@
 // pigeonhole formulas (always unsatisfiable), eight queens (satisfiable), and random formulas.
 // For each `sat` answer, the test checks that the values make each clause true. For 200 random
 // formulas of 10 variables, it compares the answer with a check of all 1024 assignments. Python
-// counted the satisfiable ones with the same generator.
+// counted the satisfiable ones with the same generator. For each `unsat` answer, a checker in this
+// file checks the LRAT proof of the solver.
 //
 // EXPECT: empty: sat;
 // EXPECT: contradiction: unsat; empty_clause: unsat;
 // EXPECT: tautology: sat; duplicates: unsat;
 // EXPECT: late_unit: unsat;
 // EXPECT: chain: sat x2=true x3=true;
-// EXPECT: pigeons: 4=unsat 5=unsat 6=unsat;
+// EXPECT: pigeons: 4=unsat 5=unsat 6=unsat no_proof_5=unsat;
 // EXPECT: queens: sat holds=true queens=8;
 // EXPECT: random_small: formulas=200 sat=125 agree=200 bad_models=0;
 // EXPECT: planted: formulas=4 sat=4 bad_models=0;
@@ -24,6 +25,7 @@
 // EXPECT: long_sat: sat holds=true reduced=true compacted=true;
 // EXPECT: limit: unknown, then unsat;
 // EXPECT: models: 7;
+// EXPECT: proofs: checked=85 valid=85;
 import core::option;
 import std::algo::sat;
 import std::vec;
@@ -45,6 +47,17 @@ fn show(a : Answer) -> void {
 fn is_sat(a : Answer) -> bool {
   match a {
     Answer::Sat => {
+      return true;
+    },
+    _ => {
+      return false;
+    }
+  }
+}
+
+fn is_unsat(a : Answer) -> bool {
+  match a {
+    Answer::Unsat => {
       return true;
     },
     _ => {
@@ -87,8 +100,10 @@ impl Formula {
     self.clauses.push(c);
   }
 
+  // A solver of the clauses that records a proof.
   fn solver(self : &Formula) -> Solver {
     let mut s = Solver::new();
+    s.enable_proof();
     for i in 0..self.clauses.len() {
       s.add_clause(&self.clauses[i]);
     }
@@ -142,6 +157,135 @@ impl Formula {
       }
     }
     return false;
+  }
+}
+
+fn copy_clause(c : &Vec<i32>) -> Vec<i32> {
+  let mut out = Vec<i32>::new();
+  for i in 0..c.len() {
+    out.push(c.get(i));
+  }
+  return out;
+}
+
+// Whether `value` makes literal `x` true (1), false (-1) or neither (0). `value` has one entry
+// for each variable, from 1.
+fn literal_value(value : &Vec<i8>, x : i32) -> i8 {
+  if x > 0 {
+    return value.get(x);
+  }
+  return -value.get(-x);
+}
+
+// Makes literal `x` true, and remembers its variable in `touched`.
+fn assign(value : &mut Vec<i8>, x : i32, touched : &mut Vec<i32>) -> void {
+  if x > 0 {
+    value.set(x, 1i8);
+    touched.push(x);
+  } else {
+    value.set(-x, -1i8);
+    touched.push(-x);
+  }
+}
+
+// Whether a proof step with the literals `lits` and the id `id` follows from the clauses `known`
+// by unit propagation. The check makes each literal of the step false. Then each hint must force
+// one literal, until a hint has only false literals. Each hint must be older than the step.
+fn step_holds(known : &Vec<Vec<i32>>, lits : &Vec<i32>, hints : &Vec<i32>, value : &mut Vec<i8>, id : i32) -> bool {
+  let mut touched = Vec<i32>::new();
+  let mut holds = false;
+  for i in 0..lits.len() {
+    let x = lits.get(i);
+    if literal_value(value, x) == 1i8 {
+      // The step has a literal and its negation, so it always holds.
+      holds = true;
+    } else {
+      assign(value, -x, &mut touched);
+    }
+  }
+  let mut i = 0;
+  while !holds && i < hints.len() {
+    let h = hints.get(i);
+    i += 1;
+    if h < 1 || h >= id {
+      break;
+    }
+    let mut open = 0;
+    let mut unit = 0;
+    let mut satisfied = false;
+    for k in 0..known[h - 1].len() {
+      let x = known[h - 1].get(k);
+      let v = literal_value(value, x);
+      if v == 1i8 {
+        satisfied = true;
+      }
+      if v == 0i8 && x != unit {
+        open += 1;
+        unit = x;
+      }
+    }
+    if satisfied || open > 1 {
+      break;
+    }
+    if open == 0 {
+      holds = true;
+    } else {
+      assign(value, unit, &mut touched);
+    }
+  }
+  for k in 0..touched.len() {
+    value.set(touched.get(k), 0i8);
+  }
+  return holds;
+}
+
+// Whether the proof of `s` shows that the clauses of `f` have no solution: each step follows from
+// older clauses, and the last step is the empty clause. This checker shares no code with the
+// solver.
+fn proof_is_valid(f : &Formula, s : &Solver) -> bool {
+  let m = s.num_input_clauses();
+  let steps = s.proof_len();
+  if m != f.clauses.len() || steps == 0 {
+    return false;
+  }
+  if s.proof_clause(steps - 1).len() != 0 {
+    return false;
+  }
+  let mut known = Vec<Vec<i32>>::new();
+  for i in 0..m {
+    known.push(copy_clause(&f.clauses[i]));
+  }
+  let mut value = Vec<i8>::new();
+  for _v in 0..(s.num_vars() + 1) {
+    value.push(0i8);
+  }
+  for k in 0..steps {
+    let lits = s.proof_clause(k);
+    let hints = s.proof_hints(k);
+    if !step_holds(&known, &lits, &hints, &mut value, m + k + 1) {
+      return false;
+    }
+    known.push(lits);
+  }
+  return true;
+}
+
+// How many proofs the test checked, and how many of them were valid.
+struct Proofs {
+  checked : i32,
+  valid : i32,
+}
+
+impl Proofs {
+  // Checks the proof of `s` when its answer `a` is `Unsat`.
+  fn check(self : &mut Proofs, a : Answer, f : &Formula, s : &Solver) -> void {
+    if !is_unsat(a) {
+      return;
+    }
+    self.checked += 1;
+    if proof_is_valid(f, s) {
+      self.valid += 1;
+    }
   }
 }
 
@@ -246,6 +390,9 @@ fn planted_formula(state : &mut u64, n : i32, m : i32) -> Formula {
 }
 
 fn main() -> i32 {
+  let mut proofs = Proofs {
+    checked : 0, valid : 0
+  };
   let mut empty = Solver::new();
   print!("empty: ");
   show(empty.solve());
@@ -255,11 +402,17 @@ fn main() -> i32 {
   f.add(clause1(1));
   f.add(clause1(-1));
   print!("contradiction: ");
-  show(f.solver().solve());
-  let mut s = Solver::new();
-  s.add_clause(&Vec<i32>::new());
+  let mut fs = f.solver();
+  let fa = fs.solve();
+  show(fa);
+  proofs.check(fa, &f, &fs);
+  let mut e = Formula::new();
+  e.add(Vec<i32>::new());
+  let mut es = e.solver();
+  let ea = es.solve();
   print!("; empty_clause: ");
-  show(s.solve());
+  show(ea);
+  proofs.check(ea, &e, &es);
   print!(";\n");
 
   let mut t = Formula::new();
@@ -270,7 +423,10 @@ fn main() -> i32 {
   d.add(clause2(1, 1));
   d.add(clause2(-1, -1));
   print!("; duplicates: ");
-  show(d.solver().solve());
+  let mut ds = d.solver();
+  let da = ds.solve();
+  show(da);
+  proofs.check(da, &d, &ds);
   print!(";\n");
 
   // The last clause forces x1, and then the first two clauses contradict each other.
@@ -279,7 +435,10 @@ fn main() -> i32 {
   late.add(clause2(-1, -2));
   late.add(clause1(1));
   print!("late_unit: ");
-  show(late.solver().solve());
+  let mut lus = late.solver();
+  let lua = lus.solve();
+  show(lua);
+  proofs.check(lua, &late, &lus);
   print!(";\n");
 
   let mut chain = Formula::new();
@@ -300,8 +459,20 @@ fn main() -> i32 {
     print!(" ");
     print(n);
     print!("=");
-    show(pigeons(n).solver().solve());
+    let pf = pigeons(n);
+    let mut ps = pf.solver();
+    let pa = ps.solve();
+    show(pa);
+    proofs.check(pa, &pf, &ps);
   }
+  // The same search with no proof.
+  let plain = pigeons(5);
+  let mut plain_solver = Solver::new();
+  for i in 0..plain.clauses.len() {
+    plain_solver.add_clause(&plain.clauses[i]);
+  }
+  print!(" no_proof_5=");
+  show(plain_solver.solve());
   print!(";\n");
 
   let q = queens();
@@ -327,7 +498,9 @@ fn main() -> i32 {
   for _i in 0..200 {
     let rf = random_formula(&mut state, 10, 43);
     let mut rs = rf.solver();
-    let answer = is_sat(rs.solve());
+    let ra = rs.solve();
+    proofs.check(ra, &rf, &rs);
+    let answer = is_sat(ra);
     let expected = rf.brute_force(10);
     if expected {
       sat_count += 1;
@@ -365,9 +538,12 @@ fn main() -> i32 {
   print(planted_bad);
   print!(";\n");
 
-  let mut long = pigeons(7).solver();
+  let lp = pigeons(7);
+  let mut long = lp.solver();
   print!("long_search: ");
-  show(long.solve());
+  let long_unsat = long.solve();
+  show(long_unsat);
+  proofs.check(long_unsat, &lp, &long);
   print!(" reduced=");
   print(long.num_reductions() > 0i64);
   print!(" compacted=");
@@ -390,21 +566,26 @@ fn main() -> i32 {
   print(ls.num_collections() > 0i64);
   print!(";\n");
 
-  let mut limited = pigeons(6).solver();
+  let lim = pigeons(6);
+  let mut limited = lim.solver();
   limited.set_step_limit(50i64);
   print!("limit: ");
   show(limited.solve());
   limited.set_step_limit(-1i64);
   print!(", then ");
-  show(limited.solve());
+  let then = limited.solve();
+  show(then);
+  proofs.check(then, &lim, &limited);
   print!(";\n");
 
   // Count the models of one clause of three variables: add a clause that rules out each model
   // found, until none is left. A wrong solver can find a model again, so the count stops at 16.
-  let mut m = Solver::new();
-  m.add_clause(&clause3(1, 2, 3));
+  let mut mf = Formula::new();
+  mf.add(clause3(1, 2, 3));
+  let mut m = mf.solver();
   let mut models = 0;
-  while models < 16 && is_sat(m.solve()) {
+  let mut last = m.solve();
+  while models < 16 && is_sat(last) {
     models += 1;
     let mut block = Vec<i32>::new();
     for v in 1..4 {
@@ -415,9 +596,17 @@ fn main() -> i32 {
       }
     }
     m.add_clause(&block);
+    mf.add(block);
+    last = m.solve();
   }
+  proofs.check(last, &mf, &m);
   print!("models: ");
   print(models);
+  print!(";\n");
+  print!("proofs: checked=");
+  print(proofs.checked);
+  print!(" valid=");
+  print(proofs.valid);
   print!(";\n");
   return 0;
 }
