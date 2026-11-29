@@ -10,7 +10,8 @@
 //
 // Each line prints the little-endian and big-endian bytes of three values. The EXPECT lines
 // are what Rust prints for the same values. The asserts check that each `from_*_bytes` gives
-// back the value that the matching `to_*_bytes` started from. For the floats the asserts
+// back the value that the matching `to_*_bytes` started from. One more assert checks that
+// `to_ne_bytes` gives the little-endian bytes. For the floats the asserts
 // compare bits, so a NaN must keep its payload and -0.0 must keep its sign.
 import core::convert;
 import core::num;
@@ -74,6 +75,7 @@ fn check_i8(x : i8) -> i32 {
   assert(i8::from_le_bytes(x.to_le_bytes()) == x, "i8 from_le_bytes");
   assert(i8::from_be_bytes(x.to_be_bytes()) == x, "i8 from_be_bytes");
   assert(i8::from_ne_bytes(x.to_ne_bytes()) == x, "i8 from_ne_bytes");
+  assert(i8::from_le_bytes(x.to_ne_bytes()) == x, "i8 to_ne_bytes is to_le_bytes");
   return 0;
 }
 
@@ -86,6 +88,7 @@ fn check_u8(x : u8) -> i32 {
   assert(u8::from_le_bytes(x.to_le_bytes()) == x, "u8 from_le_bytes");
   assert(u8::from_be_bytes(x.to_be_bytes()) == x, "u8 from_be_bytes");
   assert(u8::from_ne_bytes(x.to_ne_bytes()) == x, "u8 from_ne_bytes");
+  assert(u8::from_le_bytes(x.to_ne_bytes()) == x, "u8 to_ne_bytes is to_le_bytes");
   return 0;
 }
 
@@ -98,6 +101,7 @@ fn check_i16(x : i16) -> i32 {
   assert(i16::from_le_bytes(x.to_le_bytes()) == x, "i16 from_le_bytes");
   assert(i16::from_be_bytes(x.to_be_bytes()) == x, "i16 from_be_bytes");
   assert(i16::from_ne_bytes(x.to_ne_bytes()) == x, "i16 from_ne_bytes");
+  assert(i16::from_le_bytes(x.to_ne_bytes()) == x, "i16 to_ne_bytes is to_le_bytes");
   return 0;
 }
 
@@ -110,6 +114,7 @@ fn check_u16(x : u16) -> i32 {
   assert(u16::from_le_bytes(x.to_le_bytes()) == x, "u16 from_le_bytes");
   assert(u16::from_be_bytes(x.to_be_bytes()) == x, "u16 from_be_bytes");
   assert(u16::from_ne_bytes(x.to_ne_bytes()) == x, "u16 from_ne_bytes");
+  assert(u16::from_le_bytes(x.to_ne_bytes()) == x, "u16 to_ne_bytes is to_le_bytes");
   return 0;
 }
 
@@ -122,6 +127,7 @@ fn check_i32(x : i32) -> i32 {
   assert(i32::from_le_bytes(x.to_le_bytes()) == x, "i32 from_le_bytes");
   assert(i32::from_be_bytes(x.to_be_bytes()) == x, "i32 from_be_bytes");
   assert(i32::from_ne_bytes(x.to_ne_bytes()) == x, "i32 from_ne_bytes");
+  assert(i32::from_le_bytes(x.to_ne_bytes()) == x, "i32 to_ne_bytes is to_le_bytes");
   return 0;
 }
 
@@ -134,6 +140,7 @@ fn check_u32(x : u32) -> i32 {
   assert(u32::from_le_bytes(x.to_le_bytes()) == x, "u32 from_le_bytes");
   assert(u32::from_be_bytes(x.to_be_bytes()) == x, "u32 from_be_bytes");
   assert(u32::from_ne_bytes(x.to_ne_bytes()) == x, "u32 from_ne_bytes");
+  assert(u32::from_le_bytes(x.to_ne_bytes()) == x, "u32 to_ne_bytes is to_le_bytes");
   return 0;
 }
 
@@ -146,6 +153,7 @@ fn check_i64(x : i64) -> i32 {
   assert(i64::from_le_bytes(x.to_le_bytes()) == x, "i64 from_le_bytes");
   assert(i64::from_be_bytes(x.to_be_bytes()) == x, "i64 from_be_bytes");
   assert(i64::from_ne_bytes(x.to_ne_bytes()) == x, "i64 from_ne_bytes");
+  assert(i64::from_le_bytes(x.to_ne_bytes()) == x, "i64 to_ne_bytes is to_le_bytes");
   return 0;
 }
 
@@ -158,6 +166,7 @@ fn check_u64(x : u64) -> i32 {
   assert(u64::from_le_bytes(x.to_le_bytes()) == x, "u64 from_le_bytes");
   assert(u64::from_be_bytes(x.to_be_bytes()) == x, "u64 from_be_bytes");
   assert(u64::from_ne_bytes(x.to_ne_bytes()) == x, "u64 from_ne_bytes");
+  assert(u64::from_le_bytes(x.to_ne_bytes()) == x, "u64 to_ne_bytes is to_le_bytes");
   return 0;
 }
 
@@ -171,6 +180,7 @@ fn check_usize(x : usize) -> i32 {
   assert(u64::from_le_bytes(x.to_le_bytes()) == u64::from(x), "usize to_le_bytes");
   assert(u64::from_be_bytes(x.to_be_bytes()) == u64::from(x), "usize to_be_bytes");
   assert(u64::from_ne_bytes(x.to_ne_bytes()) == u64::from(x), "usize to_ne_bytes");
+  assert(u64::from_le_bytes(x.to_ne_bytes()) == u64::from(x), "usize to_ne_bytes is to_le_bytes");
   return 0;
 }
 
@@ -183,6 +193,7 @@ fn check_f32(x : f32) -> i32 {
   assert(f32::from_le_bytes(x.to_le_bytes()).to_bits() == x.to_bits(), "f32 from_le_bytes");
   assert(f32::from_be_bytes(x.to_be_bytes()).to_bits() == x.to_bits(), "f32 from_be_bytes");
   assert(f32::from_ne_bytes(x.to_ne_bytes()).to_bits() == x.to_bits(), "f32 from_ne_bytes");
+  assert(f32::from_le_bytes(x.to_ne_bytes()).to_bits() == x.to_bits(), "f32 to_ne_bytes is to_le_bytes");
   return 0;
 }
 
@@ -195,6 +206,7 @@ fn check_f64(x : f64) -> i32 {
   assert(f64::from_le_bytes(x.to_le_bytes()).to_bits() == x.to_bits(), "f64 from_le_bytes");
   assert(f64::from_be_bytes(x.to_be_bytes()).to_bits() == x.to_bits(), "f64 from_be_bytes");
   assert(f64::from_ne_bytes(x.to_ne_bytes()).to_bits() == x.to_bits(), "f64 from_ne_bytes");
+  assert(f64::from_le_bytes(x.to_ne_bytes()).to_bits() == x.to_bits(), "f64 to_ne_bytes is to_le_bytes");
   return 0;
 }
 
