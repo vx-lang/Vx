@@ -124,8 +124,6 @@ enum FileError {
   // The name does not name a file inside the folder: it is empty or absolute, it has a `..`
   // part, or a part of it is a symbolic link.
   NotInFolder,
-  // The file exists, and the options say to make a new file.
-  AlreadyExists,
   // The options do not go together, or a seek goes before the start of the file.
   InvalidInput,
   // Another failure, with the error number of the system, or 0 when it gave none.
