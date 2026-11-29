@@ -396,6 +396,7 @@ the RFC's Section 3.3.
 The syntax is a sketch. It assumes slices.
 
 <!-- vx-doctest: skip (core::bytes does not exist yet) -->
+
 ```vx
 import core::bytes;
 
