@@ -170,23 +170,30 @@ fn main() -> i32 {
 (declare-const b_eq Bool)
 (declare-const b_distinct Bool)
 (declare-const b_ite Bool)
+(declare-const b_or1 Bool)
+(declare-const b_and1 Bool)
 (assert (= b_implies (=> (= x #x0f) (= y #x00))))
 (assert (= b_implies3 (=> false true false)))
 (assert (= b_xor (xor true (= x #x0f) false)))
 (assert (= b_eq (= x #x0f (bvnot #xf0))))
 (assert (= b_distinct (distinct x y (bvnot x))))
 (assert (= b_ite (ite (= x y) false true)))
+(assert (= b_or1 (or (= x #x0f))))
+(assert (= b_and1 (and (= x y))))
 (check-sat)
-(get-value (b_implies b_implies3 b_xor b_eq b_distinct b_ite))
+(get-value (b_implies b_implies3 b_xor b_eq b_distinct b_ite b_or1 b_and1))
 ");
-  // `(=> a b c)` is `(=> a (=> b c))`, so it holds when `a` is false.
+  // `(=> a b c)` is `(=> a (=> b c))`, so it holds when `a` is false. With one argument, `or` and
+  // `and` give that argument, as in z3.
   // CHECK-NEXT: {{^}}sat{{$}}
   // CHECK-NEXT: {{^}}((b_implies false){{$}}
   // CHECK-NEXT: {{^}} (b_implies3 true){{$}}
   // CHECK-NEXT: {{^}} (b_xor false){{$}}
   // CHECK-NEXT: {{^}} (b_eq true){{$}}
   // CHECK-NEXT: {{^}} (b_distinct true){{$}}
-  // CHECK-NEXT: {{^}} (b_ite true)){{$}}
+  // CHECK-NEXT: {{^}} (b_ite true){{$}}
+  // CHECK-NEXT: {{^}} (b_or1 true){{$}}
+  // CHECK-NEXT: {{^}} (b_and1 false)){{$}}
 
   // 11 is the only value of `a` with 3 * a = 1 in 4 bits. No 8-bit `u` is below 0, and three
   // 1-bit values cannot all differ.

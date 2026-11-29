@@ -989,7 +989,8 @@ impl Session {
       return self.node1(T_NOT, 0, args.get(0));
     }
     if op == T_AND || op == T_OR || op == T_XOR {
-      if n < 2 {
+      // One argument is that argument, as in z3. seam.rs sends `(or a)` for one buffer.
+      if n < 1 {
         self.fail("wrong number of arguments");
         return -1;
       }
