@@ -153,7 +153,15 @@ impl FnEmit<'_> {
         // text as a discardable attribute -- the marker the device clone offsets by an id
         // (#251 flat grid-stride; Vx#379 block/thread), and the loop bound alongside it,
         // which the host clone moves to give each worker a contiguous range.
+        // `vx.parallel_unsigned` says that the loop counts in an unsigned type, so the trip and
+        // the split over the workers use unsigned arithmetic.
+        let unsigned = self
+            .elem_at(ins.operand2.0)
+            .is_some_and(|e| e.is_unsigned_int());
         let attr = match ins.imm {
+            crate::bytecode::IMM_PARALLEL_INIT if unsigned => {
+                " {vx.parallel_init, vx.parallel_unsigned}"
+            }
             crate::bytecode::IMM_PARALLEL_INIT => " {vx.parallel_init}",
             crate::bytecode::IMM_BLOCK_INIT => " {vx.parallel_binit}",
             crate::bytecode::IMM_THREAD_INIT => " {vx.parallel_tinit}",
