@@ -24,13 +24,19 @@ struct Box<T> {
 unsafe impl<T : Send> Send for Box<T> {}
 unsafe impl<T : Sync> Sync for Box<T> {}
 
+/// Stops the program. The message stays in this function, out of `Box::new`, so that LLVM can
+/// inline `Box::new`.
+fn box_out_of_memory() -> ! {
+  panic("Box: out of memory");
+}
+
 impl<T>
 Box<T> {
   /// Move a value to the heap. Stops the program when there is no memory.
   pub fn new (val : T)->Box<T> {
     let p : *mut T = alloc(sizeof<T>(), 16);
     if is_null_mut(p) {
-      panic("Box: out of memory");
+      box_out_of_memory();
     }
     unsafe { *p = val; }
     return Box<T> {
