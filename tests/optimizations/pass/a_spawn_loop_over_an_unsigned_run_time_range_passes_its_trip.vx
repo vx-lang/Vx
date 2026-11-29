@@ -6,6 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 // RUN: vxc %s --action emit-llvm 2>&1 | FileCheck %s
+// RUN: vxc %s --legacy-codegen --action emit-llvm 2>&1 | FileCheck %s
 // The bounds of this `spawn` loop are `u8` values known only at run time. The launch computes
 // the trip, and the payload's `launch=$0` names it. In `u8`, 3..200 has 197 passes, but
 // `200 - 3` is negative as a signed `i8`, and a signed `max(hi - lo, 0)` gave a trip of 0. So
