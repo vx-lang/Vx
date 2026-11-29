@@ -877,6 +877,8 @@ pub struct AggLayout {
     pub field_agg: Vec<Option<TypeId>>,
     /// Actual payload metadata for each variant, separate from shared storage fields.
     pub variant_payloads: Vec<Vec<crate::layout::GeneratedPayloadLayout>>,
+    /// The variant that a null pointer stands for in an enum with no tag.
+    pub null_variant: Option<u32>,
 }
 
 /// Build an LLVM struct type from the generated fields in declaration order.
@@ -905,6 +907,7 @@ impl AggLayout {
             field_pointee: layout.fields.iter().map(|f| f.pointer_target_id).collect(),
             field_agg: layout.fields.iter().map(|f| f.aggregate_id).collect(),
             variant_payloads: layout.variant_payloads.clone(),
+            null_variant: layout.null_variant,
         }
     }
 }
@@ -942,6 +945,7 @@ pub fn build_agg_map(registry: &ImmutableGlobalRegistry, sched: crate::config::S
                     field_pointee: Vec::new(),
                     field_agg: Vec::new(),
                     variant_payloads: Vec::new(),
+                    null_variant: None,
                 },
             ));
         }
@@ -1029,6 +1033,7 @@ pub fn build_agg_map(registry: &ImmutableGlobalRegistry, sched: crate::config::S
                 field_pointee,
                 field_agg,
                 variant_payloads: Vec::new(),
+                null_variant: None,
             },
         ))
     };
@@ -1232,20 +1237,20 @@ const RUNTIME_HELPERS: [(&str, &str); 28] = [
     ("printMemrefI32", "(memref<*xi32>)"),
     ("printMemrefI64", "(memref<*xi64>)"),
     ("printMemrefBF16", "(memref<*xbf16>)"),
-    ("print_f32", "(f32) -> i32"),
-    ("print_f64", "(f64) -> i32"),
-    ("print_i32", "(i32) -> i32"),
-    ("print_i64", "(i64) -> i32"),
-    ("print_u8", "(i8) -> i32"),
-    ("print_u16", "(i16) -> i32"),
-    ("print_u32", "(i32) -> i32"),
-    ("print_u64", "(i64) -> i32"),
-    ("print_i128", "(i64, i64) -> i32"),
-    ("print_u128", "(i64, i64) -> i32"),
-    ("print_str", "(!llvm.ptr) -> i32"),
+    ("vx_print_f32", "(f32) -> i32"),
+    ("vx_print_f64", "(f64) -> i32"),
+    ("vx_print_i32", "(i32) -> i32"),
+    ("vx_print_i64", "(i64) -> i32"),
+    ("vx_print_u8", "(i8) -> i32"),
+    ("vx_print_u16", "(i16) -> i32"),
+    ("vx_print_u32", "(i32) -> i32"),
+    ("vx_print_u64", "(i64) -> i32"),
+    ("vx_print_i128", "(i64, i64) -> i32"),
+    ("vx_print_u128", "(i64, i64) -> i32"),
+    ("vx_print_str", "(!llvm.ptr) -> i32"),
     ("vx_print_to_stderr", "(i32) -> i32"),
     ("vx_init_signals", "()"),
-    ("print_bool", "(i32) -> i32"),
+    ("vx_print_bool", "(i32) -> i32"),
     ("printMemrefU32", "(memref<*xi32>)"),
     ("printMemrefU64", "(memref<*xi64>)"),
     ("printMemrefI8", "(memref<*xi8>)"),
@@ -2728,7 +2733,7 @@ impl<'a> FnEmit<'a> {
             // into VMEM/TMEM, and they are dropped otherwise.
             Opcode::Transfer => self.op_transfer(idx, ins),
             // Print a value (no result). A tensor is `memref.cast`'d to an unranked memref and passed
-            // to the `printMemref*` runtime helper; a scalar goes to `print_*`. These are the same
+            // to the `printMemref*` runtime helper; a scalar goes to `vx_print_*`. These are the same
             // helpers the AST path calls; `emit_module_mlir` prepends their `private` declarations.
             Opcode::Print => self.op_print(idx, ins),
             // Open a `vx.spawn` region (generic form). The op is inline in the enclosing block, which
@@ -2784,7 +2789,7 @@ impl<'a> FnEmit<'a> {
                 Ok(())
             }
             // Print a string literal (no result): take the address of the module-level global emitted
-            // for this string (`@".str.<n>"`, `n = str_base + imm`) and call the `@print_str` runtime
+            // for this string (`@".str.<n>"`, `n = str_base + imm`) and call the `@vx_print_str` runtime
             // helper. `emit_module_mlir` emits the global's bytes and the helper's `private` decl.
             // Conditional abort -- `assert`, and `abort()` with a constant-false condition.
             // `cf.assert` rather than a hand-written branch onto a call, because MLIR lowers it
@@ -3605,6 +3610,7 @@ mod tests {
             field_pointee: vec![None; 5],
             field_agg: vec![None; 5],
             variant_payloads: vec![],
+            null_variant: None,
         }
     }
 
@@ -3930,6 +3936,7 @@ mod tests {
                 })
                 .collect(),
             variant_payloads: vec![],
+            null_variant: None,
         };
         (registry, layout)
     }
@@ -4371,6 +4378,7 @@ mod tests {
                 pointer_target_id: None,
             }],
             variant_payloads: vec![],
+            null_variant: None,
         };
         let mut ctx = EmitCtx::from_registry(&registry, crate::config::Schedule::Sequential);
         // Model a nominal layout that becomes complete only during function lowering.

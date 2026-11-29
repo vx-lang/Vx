@@ -58,6 +58,9 @@ fn report_error(call : *const i8, e : FileError) -> void {
     FileError::PermissionDenied => {
       println!("{}: PermissionDenied", call);
     }
+    FileError::AlreadyExists => {
+      println!("{}: AlreadyExists", call);
+    }
     FileError::NotInFolder => {
       println!("{}: NotInFolder", call);
     }

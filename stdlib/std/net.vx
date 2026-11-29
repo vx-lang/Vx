@@ -34,6 +34,14 @@ extern {
   pkg fn vx_net_lookup_host(host : *const i8, out : *mut u8, cap : u64, count : *mut u64) -> i32;
   /// The Rust core behind `TcpStream::connect_c_str`.
   pub fn vx_tcp_stream_connect(c_addr : *const i8, out : *mut *mut i8) -> i32;
+  /// The Rust core behind `TcpStream::connect_from`. After a failed bind, it gives -7 and
+  /// writes the error number of the system to `bind_errno`.
+  pkg fn vx_tcp_stream_connect_from(c_addr : *const i8, c_local : *const i8, out : *mut *mut i8,
+  bind_errno : *mut i32) -> i32;
+  /// The Rust core behind `TcpStream::local_addr` and `TcpStream::peer_addr`. Each writes the
+  /// address as text into `out` and its length to `len`.
+  pkg fn vx_tcp_stream_local_addr(ptr : *mut i8, out : *mut u8, cap : u64, len : *mut u64) -> i32;
+  pkg fn vx_tcp_stream_peer_addr(ptr : *mut i8, out : *mut u8, cap : u64, len : *mut u64) -> i32;
   /// The Rust core behind `TcpStream::read_raw`.
   pub fn vx_tcp_stream_read(ptr : *mut i8, buffer : *mut u8, len : u64, out : *mut u64) -> i32;
   /// The Rust core behind `TcpStream::write_raw`.
@@ -103,6 +111,10 @@ enum NetError {
   Closed,
   // Another socket uses the address already.
   InUse,
+  // `connect_from` could not bind the socket to its local address, with the error number of
+  // the system. For example, no interface of the machine has the address, or another socket
+  // uses the port.
+  CannotBind(i32),
   // Another failure, with the error number of the system, or 0 when it gave none.
   Os(i32),
 }
@@ -125,6 +137,9 @@ pub fn net_error(status : i32) -> NetError {
   }
   if status == -5 {
     return NetError::InUse;
+  }
+  if status == -7 {
+    return NetError::CannotBind(0);
   }
   if status < 0 {
     return NetError::Os(0);
@@ -214,6 +229,33 @@ pub fn lookup(_network : &Network, host : &String) -> Result<Vec<IpAddress>, Net
     at = at + 1 + len;
   }
   return Result<Vec<IpAddress>, NetError>::Ok(addresses);
+}
+
+/// The most bytes of a socket address as text, such as `[::1]:80`.
+const ADDRESS_LIMIT : i32 = 64;
+
+/// The local address of the socket at `ptr`, or the address of its peer when `peer` is set.
+fn socket_address(ptr : *mut i8, peer : bool) -> Result<String, NetError> {
+  let buffer = unsafe { Vec<u8>::zeroed(ADDRESS_LIMIT) };
+  let mut len : u64 = 0;
+  let mut status = 0;
+  if peer {
+    status = unsafe {
+      vx_tcp_stream_peer_addr(ptr, buffer.as_mut_ptr(), ADDRESS_LIMIT as u64, (&mut len) as *mut u64)
+    };
+  } else {
+    status = unsafe {
+      vx_tcp_stream_local_addr(ptr, buffer.as_mut_ptr(), ADDRESS_LIMIT as u64, (&mut len) as *mut u64)
+    };
+  }
+  if status != 0 {
+    return Result<String, NetError>::Err(net_error(status));
+  }
+  let mut text = Vec<u8>::new();
+  for i in 0..len as i32 {
+    text.push(buffer.get(i));
+  }
+  return Result<String, NetError>::Ok(String::from_utf8(&text).unwrap());
 }
 
 /// A connected TCP socket, held by the Rust core behind an opaque pointer.
@@ -319,6 +361,40 @@ impl TcpStream {
     return unsafe { TcpStream::connect_c_str(c_addr.ptr) };
   }
 
+  /// Connect to `addr` as `connect` does, from the local address `local`, written as `ip:port`.
+  /// Port 0 lets the system choose the port. A failed bind gives `CannotBind`, and so does an
+  /// `addr` with no address of the family of `local`, IPv4 or IPv6.
+  pub fn connect_from(_network : &Network, addr : &String, local : &String)
+  -> Result<TcpStream, NetError> {
+    let c_addr = CAddress::of(addr)?;
+    let c_local = CAddress::of(local)?;
+    let mut ptr : *mut i8 = unsafe { 0 as *mut i8 };
+    let mut bind_errno : i32 = 0;
+    let status = unsafe {
+      vx_tcp_stream_connect_from(c_addr.ptr, c_local.ptr, (&mut ptr) as *mut *mut i8,
+      (&mut bind_errno) as *mut i32)
+    };
+    if status == -7 {
+      return Result<TcpStream, NetError>::Err(NetError::CannotBind(bind_errno));
+    }
+    if status != 0 {
+      return Result<TcpStream, NetError>::Err(net_error(status));
+    }
+    return Result<TcpStream, NetError>::Ok(TcpStream {
+      ptr : ptr
+    });
+  }
+
+  /// The local address of the stream, such as `127.0.0.1:43210` or `[::1]:43210`.
+  pub fn local_addr(self : &TcpStream) -> Result<String, NetError> {
+    return socket_address(self.ptr, false);
+  }
+
+  /// The address of the peer of the stream, written as `local_addr` writes it.
+  pub fn peer_addr(self : &TcpStream) -> Result<String, NetError> {
+    return socket_address(self.ptr, true);
+  }
+
   /// Read up to `buffer.len()` bytes into `buffer` and give how many arrived. 0 means that the
   /// peer closed the connection. A short read is normal, as for `read_raw`.
   pub fn read(self : &mut TcpStream, buffer : &mut Vec<u8>) -> Result<u64, NetError> {
@@ -346,6 +422,12 @@ impl TcpStream {
     return unsafe {
       self.write_all_raw(buffer.as_mut_ptr() as *const u8, len)
     };
+  }
+
+  /// The file descriptor of the socket, for code that runs a protocol on it, such as TLS. The
+  /// number gives no right by itself: only trusted code can use it.
+  pub fn fd(self : &TcpStream) -> i32 {
+    return unsafe { vx_tcp_stream_fd(self.ptr) };
   }
 }
 

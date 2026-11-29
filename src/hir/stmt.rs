@@ -335,7 +335,7 @@ impl<'a> TypeChecker<'a> {
         if let Some(root) = carried_root {
             self.borrow.forget_carried(root);
         }
-        self.drops_exit_block(body, terminated_at, false);
+        self.drops_exit_block(body, None, terminated_at, false);
         self.speculating = saved_speculating;
         self.borrow.exit_block();
     }
@@ -805,6 +805,7 @@ impl<'a> TypeChecker<'a> {
         // The parser's `let` for the sum in `let r = (v + w)[1]` holds what was the base of an
         // index. Reading an index does not move its base, so `v` and `w` stay usable.
         let consume = consume && !name.starts_with(crate::syntax::expr::INDEXED_TEMPORARY);
+        let borrows_before = self.borrow.snapshot();
         let ty = self.check_whole_value(expr, |c, e| c.check_expr_type_flag(e, consume));
         self.traffic.tile_holder = prev_holder;
         self.let_closure = None;
@@ -836,6 +837,7 @@ impl<'a> TypeChecker<'a> {
             matches!(expr, Expr::Transfer(_)) || self.view_of(expr, &ty).is_some();
         let context = format!("variable '{}'", name);
         let binding_ty = if let Some(ann) = ty_ann {
+            let ty = self.closure_literal_as_value(expr, ann).unwrap_or(ty);
             // `Unknown` is the poison type of an already-reported failure (an unresolved call, a
             // type parameter nothing binds); a mismatch against it would report that twice.
             if ty != Type::Unknown && !self.is_assignable(ann, &ty) {
@@ -922,6 +924,10 @@ impl<'a> TypeChecker<'a> {
             }
             ty
         };
+        if matches!(binding_ty, Type::Scalar(_)) && !self.speculating {
+            self.borrow
+                .forget_new_borrows_of(name.as_ref(), &borrows_before);
+        }
         let depth = self.current_scope_depth();
         if let Some(len) = text_len {
             self.string_literal_lets
@@ -2417,6 +2423,22 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// `holder = h.r`, `holder.f = h.r` or `Holder { f : h.r }`: the value copies a reference
+    /// out of the variable `h`, so `holder` holds the borrows that `h` holds. `ty` is the type
+    /// of the value.
+    pub(crate) fn hold_borrows_of_a_field_read(&mut self, holder: &str, value: &Expr, ty: &Type) {
+        if self.speculating || !matches!(value, Expr::MemberAccess(_)) {
+            return;
+        }
+        let Some((root, _)) = Self::extract_base_and_path(value) else {
+            return;
+        };
+        if root != holder && self.type_can_hold_reference(ty) {
+            let depth = self.scope_depth_of(holder);
+            self.borrow.copy_borrows(&root, holder, depth);
+        }
+    }
+
     /// `name = &v` or `&mut v`: a use of `name` reaches what `v` borrows, so `name` holds
     /// those borrows too.
     fn reach_borrows_of(&mut self, name: &crate::symbol::Symbol, value: &Expr, depth: usize) {
@@ -2528,7 +2550,12 @@ impl<'a> TypeChecker<'a> {
         };
         self.checking_assign_lhs = false;
         self.check_field_change(lhs, "this assignment changes");
-        let temporary_place = matches!(lhs, Expr::Dereference(d)
+        // `(*v.index_mut(i)).n = x`, from `v[i].n = x`, writes through such a reference too.
+        let mut place = &*lhs;
+        while let Expr::MemberAccess(m) = place {
+            place = &m.base;
+        }
+        let temporary_place = matches!(place, Expr::Dereference(d)
             if matches!(*d.expr, Expr::FunctionCall(_) | Expr::MethodCall(_)));
         // The place runs before the value, so its mutable borrow is only reserved while the
         // right-hand side is checked: `v[i] = v[i] + 1` reads `v` there.
@@ -2561,8 +2588,13 @@ impl<'a> TypeChecker<'a> {
         // Determine target name for NLL
         if let Expr::Identifier(id) = lhs {
             self.current_assignment_target = Some(id.name.to_string());
-        } else if let Expr::MemberAccess(ma) = lhs {
-            if let Expr::Identifier(id) = &*ma.base {
+        } else if let Expr::MemberAccess(_) = lhs {
+            // `o.inner.r = &b`: the variable `o` holds the borrow, at any depth of field.
+            let mut base: &Expr = lhs;
+            while let Expr::MemberAccess(ma) = base {
+                base = &ma.base;
+            }
+            if let Expr::Identifier(id) = base {
                 self.current_assignment_target = Some(id.name.to_string());
             }
         } else if let Some(var) = self.store_target_var_of(lhs) {
@@ -2615,6 +2647,13 @@ impl<'a> TypeChecker<'a> {
             c.check_expr_expecting(e, Some(lhs_ty.clone()), consume && !copies_into_tensor)
         });
         rhs_ty = crate::hir::check::operators::round_narrow_arithmetic(rhs, rhs_ty, Some(&lhs_ty));
+        // `x = q[0].a` with `x : i64`: a number holds no borrow.
+        if let (Expr::Identifier(id), Type::Scalar(_)) = (&*lhs, &lhs_ty) {
+            if !self.speculating {
+                self.borrow
+                    .forget_new_borrows_of(id.name.as_ref(), &before_rhs);
+            }
+        }
         // What the value left in the target is stored there, not borrowed only for a call.
         if let Some(target) = self.current_assignment_target.take() {
             let stored: Vec<_> = self
@@ -2662,11 +2701,20 @@ impl<'a> TypeChecker<'a> {
                             .copy_borrows(from.name.as_ref(), id.name.as_ref(), depth);
                     }
                 }
+                self.hold_borrows_of_a_field_read(id.name.as_ref(), rhs, &lhs_ty);
                 let depth = self.scope_depth_of(&id.name);
                 self.reach_borrows_of(&id.name, rhs, depth);
             } else {
                 if let Some((root, path)) = Self::extract_base_and_path(lhs) {
                     self.unconsume_field(&root, &path);
+                    // `p.r = rb` stores what `rb` holds in `p`, so `p` holds its borrows too.
+                    if let (Expr::Identifier(from), false) = (&*rhs, self.speculating) {
+                        if self.type_can_hold_reference(&lhs_ty) {
+                            let depth = self.scope_depth_of(&root);
+                            self.borrow.copy_borrows(from.name.as_ref(), &root, depth);
+                        }
+                    }
+                    self.hold_borrows_of_a_field_read(&root, rhs, &lhs_ty);
                 }
                 self.drops_note_place_assign(
                     lhs,
@@ -3101,6 +3149,7 @@ impl<'a> TypeChecker<'a> {
         let ty = crate::hir::check::operators::round_narrow_arithmetic(expr, ty, Some(return_type));
         self.expected_type = prev_expected;
         self.prove_pointer_ensures(Some(expr), *span, "at this `return`");
+        self.check_frame_escape_of_a_return(expr);
         self.drops_exit("return", span, crate::hir::check::drops::ExitTo::Function);
 
         let mut expected_ty = return_type.clone();

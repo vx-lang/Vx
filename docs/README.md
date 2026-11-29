@@ -37,6 +37,7 @@ What the language *is*. These are normative.
 | [`DEVELOPER_GUIDE.md`](DEVELOPER_GUIDE.md) | Working on the compiler itself |
 | [`adding_a_topology.md`](adding_a_topology.md) | Adding support for new hardware |
 | [`git_cheatsheet.md`](git_cheatsheet.md) | Repository conventions |
+| [`releasing.md`](releasing.md) | The steps of a release |
 
 ## Architecture and design
 
