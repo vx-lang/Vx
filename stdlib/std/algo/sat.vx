@@ -45,6 +45,19 @@ const NONE : i32 = -1;
 const KEEP_LBD : i32 = 2;
 const MAX_LBD : i32 = 64;
 
+// Appends the decimal digits of `v` to `out`, after a `-` when `v` is negative.
+fn push_decimal(out : &mut Vec<u8>, v : i64) -> void {
+  let mut n = v;
+  if n < 0i64 {
+    out.push(45u8);
+    n = -n;
+  }
+  if n >= 10i64 {
+    push_decimal(out, n / 10i64);
+  }
+  out.push((48i64 + n % 10i64) as u8);
+}
+
 /// A SAT solver. A variable is a number from 1, and a literal is `v` for variable `v` or `-v`
 /// for its negation, as in the DIMACS format.
 struct Solver {
@@ -408,23 +421,72 @@ impl Solver {
 
   /// Appends proof step `k` to `out` as one line of the LRAT text format: the id, the literals
   /// and 0, then the hints and 0.
-  pub fn write_lrat_step(self : &Solver, k : i32, out : &mut String) -> void {
-    (self.num_input_clauses() + k + 1).append_to(out);
-    let lits = self.proof_clause(k);
-    for i in 0..lits.len() {
-      out.push_ascii(32u8);
-      lits.get(i).append_to(out);
+  pub fn write_lrat_step(self : &Solver, k : i32, out : &mut Vec<u8>) -> void {
+    let inputs = self.num_input_clauses();
+    push_decimal(out, i64::from(inputs + k + 1));
+    let start = self.proof_starts.get(k);
+    let n = self.proof.get(start);
+    for i in 0..n {
+      out.push(32u8);
+      push_decimal(out, i64::from(self.proof.get(start + 1 + i)));
     }
-    out.push_ascii(32u8);
-    out.push_ascii(48u8);
-    let hints = self.proof_hints(k);
-    for i in 0..hints.len() {
-      out.push_ascii(32u8);
-      hints.get(i).append_to(out);
+    out.push(32u8);
+    out.push(48u8);
+    let at = start + 1 + n;
+    for i in 0..self.proof.get(at) {
+      let h = self.proof.get(at + 1 + i);
+      out.push(32u8);
+      push_decimal(out, i64::from(if h > 0 {
+        h
+      } else {
+        inputs - h
+      }));
     }
-    out.push_ascii(32u8);
-    out.push_ascii(48u8);
-    out.push_ascii(10u8);
+    out.push(32u8);
+    out.push(48u8);
+    out.push(10u8);
+  }
+
+  /// Makes the solver as `Solver::new` makes one: no variables, no clauses, no proof and no step
+  /// limit. Its tables keep their memory, so the next problem needs fewer allocations.
+  pub fn reset(self : &mut Solver) -> void {
+    self.ok = true;
+    self.values.clear();
+    self.level.clear();
+    self.reason.clear();
+    self.activity.clear();
+    self.phase.clear();
+    self.seen.clear();
+    self.trail.clear();
+    self.trail_lim.clear();
+    self.qhead = 0;
+    self.arena.clear();
+    self.wasted = 0;
+    self.learnts.clear();
+    self.watches.clear();
+    self.heap.clear();
+    self.heap_index.clear();
+    self.var_inc = 1.0;
+    self.model.clear();
+    self.next_id = 1;
+    self.stamp = 0i64;
+    self.level_stamp.clear();
+    self.level_stamp.push(0i64);
+    self.lit_stamp.clear();
+    self.conflicts = 0i64;
+    self.decisions = 0i64;
+    self.propagations = 0i64;
+    self.reductions = 0i64;
+    self.collections = 0i64;
+    self.step_limit = -1i64;
+    self.proof_on = false;
+    self.proof.clear();
+    self.proof_starts.clear();
+    self.unit_id.clear();
+    self.trail_pos.clear();
+    self.var_stamp.clear();
+    self.chain.clear();
+    self.minimized.clear();
   }
 
   /// The most steps that one `solve` may take before it answers `Unknown`, or -1 for no limit.

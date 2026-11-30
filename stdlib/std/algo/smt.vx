@@ -37,7 +37,6 @@
 import core::option;
 import core::panic;
 import std::algo::sat;
-import std::hash_map;
 import std::string;
 import std::vec;
 
@@ -118,18 +117,28 @@ struct Session {
   tok_end : i32,
   // True after an error in the command being read. `error` says what was wrong.
   failed : bool,
-  error : String,
+  error : Vec<u8>,
   // The terms, NODE words each, and the bits of the bit-vector constants.
   nodes : Vec<i32>,
   const_bits : Vec<i8>,
-  // The declared names, and the term of each.
-  names : Vec<String>,
+  // The declared names: the symbol of each, and its term.
+  name_sym : Vec<i32>,
   name_term : Vec<i32>,
-  // The term of each symbol in scope, and the symbols in the order they got one.
-  symbols : HashMap<String, i32>,
-  bound : Vec<String>,
+  // The symbols in scope, oldest first. Symbol `e` has the bytes `sym_text[sym_from[e]..]`, of
+  // length `sym_len[e]`, the term `sym_term[e]`, and the hash `sym_hash[e]`. The symbols with the
+  // same hash modulo the size of `sym_head` form a chain, newest first: `sym_head` gives the
+  // newest, or -1, and `sym_next` the next one. A newer symbol hides an older one of the same
+  // bytes, as a `let` needs.
+  sym_text : Vec<u8>,
+  sym_from : Vec<i32>,
+  sym_len : Vec<i32>,
+  sym_term : Vec<i32>,
+  sym_hash : Vec<i32>,
+  sym_next : Vec<i32>,
+  sym_head : Vec<i32>,
   assertions : Vec<i32>,
-  // For each `push`: the lengths of `bound`, `assertions`, `nodes`, `names` and `const_bits`.
+  // For each `push`: the numbers of symbols, assertions, words of `nodes`, names and
+  // `const_bits`.
   scopes : Vec<i32>,
   produce_proofs : bool,
   step_limit : i64,
@@ -138,12 +147,17 @@ struct Session {
   // and the bits of each term that the bit-blaster met. `memo` gives where the bits of a term
   // start in `bits`, or -1.
   sat : Solver,
-  ands : HashMap<i64, i32>,
-  xors : HashMap<i64, i32>,
+  ands : GateTable,
+  xors : GateTable,
   bits : Vec<i32>,
   memo : Vec<i32>,
   // For each name: the term of the constant that fixes it, FIXED_TRUE, FIXED_FALSE, or -1.
   fixed : Vec<i32>,
+  // The conjuncts of the last `check-sat`, whether each fixes a name, and the literals of the
+  // clause being made. Each `check-sat` reuses them.
+  conjuncts : Vec<i32>,
+  fixes : Vec<bool>,
+  lits : Vec<i32>,
   // True while the last `check-sat` answered `sat`, or `unsat` with a proof, and no command
   // changed the assertions since.
   model_ok : bool,
@@ -159,16 +173,133 @@ fn ends_atom(b : u8) -> bool {
   return is_space(b) || b == 40u8 || b == 41u8 || b == 59u8 || b == 34u8 || b == 124u8;
 }
 
-// Appends the C string `s`.
-fn put(out : &mut String, s : *const i8) -> void {
+// Appends the bytes of the C string `s`.
+fn put(out : &mut Vec<u8>, s : *const i8) -> void {
   let mut i = 0;
   loop {
     let b = unsafe { s[i] };
     if b == 0i8 {
       break;
     }
-    out.push_ascii(b as u8);
+    out.push(b as u8);
     i += 1;
+  }
+}
+
+// Appends the decimal digits of `v`, which is not negative.
+fn put_decimal(out : &mut Vec<u8>, v : i32) -> void {
+  if v >= 10 {
+    put_decimal(out, v / 10);
+  }
+  out.push((48 + v % 10) as u8);
+}
+
+// The FNV-1a hash of `bytes[from..to]`, below 2^31.
+fn hash_bytes(bytes : &Vec<u8>, from : i32, to : i32) -> i32 {
+  let mut h : u32 = 2166136261u32;
+  for i in from..to {
+    h = (h ^ u32::from(bytes.get(i))).wrapping_mul(16777619u32);
+  }
+  return (h >> 1u32) as i32;
+}
+
+// A table from the two inputs of a gate to its variable, for one `check-sat`, with open
+// addressing. Each slot has the number of the `check-sat` that filled it, so `reset` empties the
+// table with no work on the slots.
+struct GateTable {
+  keys : Vec<i64>,
+  vals : Vec<i32>,
+  stamps : Vec<i32>,
+  stamp : i32,
+  count : i32,
+}
+
+impl GateTable {
+  fn new() -> GateTable {
+    let mut t = GateTable {
+      keys : Vec<i64>::new(),
+      vals : Vec<i32>::new(),
+      stamps : Vec<i32>::new(),
+      stamp : 1,
+      count : 0,
+    };
+    for _i in 0..64 {
+      t.keys.push(0i64);
+      t.vals.push(0);
+      t.stamps.push(0);
+    }
+    return t;
+  }
+
+  // Empties the table.
+  fn reset(self : &mut GateTable) -> void {
+    self.count = 0;
+    if self.stamp == 2147483647 {
+      for i in 0..self.stamps.len() {
+        self.stamps.set(i, 0);
+      }
+      self.stamp = 0;
+    }
+    self.stamp += 1;
+  }
+
+  // The first slot to try for `key`.
+  fn slot(self : &GateTable, key : i64) -> i32 {
+    let h = key.wrapping_mul(-7046029254386353131i64) >> 33i64;
+    return (h as i32) & (self.keys.len() - 1);
+  }
+
+  // The variable of the gate with the inputs of `key`, or -1.
+  fn get(self : &GateTable, key : i64) -> i32 {
+    let mask = self.keys.len() - 1;
+    let mut i = self.slot(key);
+    while self.stamps.get(i) == self.stamp {
+      if self.keys.get(i) == key {
+        return self.vals.get(i);
+      }
+      i = (i + 1) & mask;
+    }
+    return -1;
+  }
+
+  fn insert(self : &mut GateTable, key : i64, v : i32) -> void {
+    if 2 * (self.count + 1) > self.keys.len() {
+      self.grow();
+    }
+    let mask = self.keys.len() - 1;
+    let mut i = self.slot(key);
+    while self.stamps.get(i) == self.stamp {
+      i = (i + 1) & mask;
+    }
+    self.keys.set(i, key);
+    self.vals.set(i, v);
+    self.stamps.set(i, self.stamp);
+    self.count += 1;
+  }
+
+  // Doubles the number of slots, and puts each entry of this `check-sat` back.
+  fn grow(self : &mut GateTable) -> void {
+    let mut keys = Vec<i64>::new();
+    let mut vals = Vec<i32>::new();
+    for i in 0..self.keys.len() {
+      if self.stamps.get(i) == self.stamp {
+        keys.push(self.keys.get(i));
+        vals.push(self.vals.get(i));
+      }
+    }
+    let n = 2 * self.keys.len();
+    for _i in 0..self.keys.len() {
+      self.keys.push(0i64);
+      self.vals.push(0);
+      self.stamps.push(0);
+    }
+    for i in 0..n {
+      self.stamps.set(i, 0);
+    }
+    self.count = 0;
+    for i in 0..keys.len() {
+      self.insert(keys.get(i), vals.get(i));
+    }
   }
 }
 
@@ -201,24 +332,32 @@ impl Session {
       tok_start : 0,
       tok_end : 0,
       failed : false,
-      error : String::new(),
+      error : Vec<u8>::new(),
       nodes : Vec<i32>::new(),
       const_bits : Vec<i8>::new(),
-      names : Vec<String>::new(),
+      name_sym : Vec<i32>::new(),
       name_term : Vec<i32>::new(),
-      symbols : HashMap<String, i32>::new(),
-      bound : Vec<String>::new(),
+      sym_text : Vec<u8>::new(),
+      sym_from : Vec<i32>::new(),
+      sym_len : Vec<i32>::new(),
+      sym_term : Vec<i32>::new(),
+      sym_hash : Vec<i32>::new(),
+      sym_next : Vec<i32>::new(),
+      sym_head : Vec<i32>::new(),
       assertions : Vec<i32>::new(),
       scopes : Vec<i32>::new(),
       produce_proofs : false,
       step_limit : -1i64,
       exited : false,
       sat : Solver::new(),
-      ands : HashMap<i64, i32>::new(),
-      xors : HashMap<i64, i32>::new(),
+      ands : GateTable::new(),
+      xors : GateTable::new(),
       bits : Vec<i32>::new(),
       memo : Vec<i32>::new(),
       fixed : Vec<i32>::new(),
+      conjuncts : Vec<i32>::new(),
+      fixes : Vec<bool>::new(),
+      lits : Vec<i32>::new(),
       model_ok : false,
       proof_ok : false,
     };
@@ -227,10 +366,32 @@ impl Session {
   /// Runs the commands of `text`, and appends the answers to `out`. A command with an error adds
   /// `(error "...")`, and the next command runs. A command must end in the same `text`.
   pub fn run(self : &mut Session, text : &Vec<u8>, out : &mut String) -> void {
-    self.text = Vec<u8>::new();
-    for i in 0..text.len() {
-      self.text.push(text.get(i));
+    let mut bytes = Vec<u8>::new();
+    self.run_bytes(text, &mut bytes);
+    for i in 0..bytes.len() {
+      out.push_ascii(bytes.get(i));
     }
+  }
+
+  /// `run`, with the answers appended to the bytes `out`.
+  pub fn run_bytes(self : &mut Session, text : &Vec<u8>, out : &mut Vec<u8>) -> void {
+    self.text.clear();
+    if text.len() > 0 {
+      let _copied = unsafe {
+        self.text.extend_from_raw(text.as_mut_ptr() as *const u8, text.len())
+      };
+    }
+    self.run_input(out);
+  }
+
+  /// The buffer that `run_input` reads its commands from. A caller can fill it, so that the
+  /// commands are copied once.
+  pub fn input(self : &mut Session) -> &mut Vec<u8> {
+    return &mut self.text;
+  }
+
+  /// Runs the commands in `input()`, and appends the answers to `out`.
+  pub fn run_input(self : &mut Session, out : &mut Vec<u8>) -> void {
     self.pos = 0;
     self.line = 1;
     loop {
@@ -242,7 +403,7 @@ impl Session {
         return;
       }
       self.failed = false;
-      self.error = String::new();
+      self.error.clear();
       let start = self.pos;
       let line = self.line;
       if self.text.get(self.pos) != 40u8 {
@@ -252,9 +413,11 @@ impl Session {
       }
       if self.failed {
         put(out, "(error \"line ");
-        line.append_to(out);
+        put_decimal(out, line);
         put(out, ": ");
-        out.push_str(&self.error);
+        for i in 0..self.error.len() {
+          out.push(self.error.get(i));
+        }
         put(out, "\")\n");
         self.pos = self.end_of_command(start);
       }
@@ -289,7 +452,7 @@ impl Session {
         let b = self.text.get(i);
         // A quote would end the error text early.
         if b != 34u8 {
-          self.error.push_ascii(b);
+          self.error.push(b);
         }
       }
     }
@@ -460,13 +623,84 @@ impl Session {
     return unsafe { s[n] } == 0i8;
   }
 
-  // The last atom as a String.
-  fn atom_string(self : &Session) -> String {
-    let mut s = String::new();
-    for i in self.tok_start..self.tok_end {
-      s.push_ascii(self.text.get(i));
+  // The newest symbol in scope with the bytes `text[from..to]`, or -1.
+  fn find_symbol(self : &Session, from : i32, to : i32) -> i32 {
+    if self.sym_head.len() == 0 {
+      return -1;
     }
-    return s;
+    let h = hash_bytes(&self.text, from, to);
+    let n = to - from;
+    let mut e = self.sym_head.get(h & (self.sym_head.len() - 1));
+    while e >= 0 {
+      if self.sym_hash.get(e) == h && self.sym_len.get(e) == n {
+        let at = self.sym_from.get(e);
+        let mut same = true;
+        for i in 0..n {
+          if self.sym_text.get(at + i) != self.text.get(from + i) {
+            same = false;
+            break;
+          }
+        }
+        if same {
+          return e;
+        }
+      }
+      e = self.sym_next.get(e);
+    }
+    return -1;
+  }
+
+  // Puts the symbol `text[from..to]` with the term `t` in scope. It hides an older symbol of the
+  // same bytes until `pop_symbol` removes it.
+  fn push_symbol(self : &mut Session, from : i32, to : i32, t : i32) -> void {
+    let e = self.sym_term.len();
+    let h = hash_bytes(&self.text, from, to);
+    let at = self.sym_text.len();
+    self.sym_from.push(at);
+    for i in from..to {
+      let b = self.text.get(i);
+      self.sym_text.push(b);
+    }
+    self.sym_len.push(to - from);
+    self.sym_term.push(t);
+    self.sym_hash.push(h);
+    self.sym_next.push(-1);
+    if self.sym_head.len() < 2 * (e + 1) {
+      // Twice as many chains, made again from the oldest symbol to the newest.
+      let mut n = 2 * self.sym_head.len();
+      if n < 16 {
+        n = 16;
+      }
+      self.sym_head.clear();
+      for _i in 0..n {
+        self.sym_head.push(-1);
+      }
+      for k in 0..(e + 1) {
+        let b = self.sym_hash.get(k) & (n - 1);
+        self.sym_next.set(k, self.sym_head.get(b));
+        self.sym_head.set(b, k);
+      }
+    } else {
+      let b = h & (self.sym_head.len() - 1);
+      self.sym_next.set(e, self.sym_head.get(b));
+      self.sym_head.set(b, e);
+    }
+  }
+
+  // Removes the newest symbol.
+  fn pop_symbol(self : &mut Session) -> void {
+    let e = self.sym_term.len() - 1;
+    let b = self.sym_hash.get(e) & (self.sym_head.len() - 1);
+    if self.sym_head.get(b) != e {
+      panic("Session::pop_symbol: the newest symbol is not first in its chain. This is a bug in std::algo::smt.");
+    }
+    self.sym_head.set(b, self.sym_next.get(e));
+    self.sym_text.truncate(self.sym_from.get(e));
+    self.sym_from.truncate(e);
+    self.sym_len.truncate(e);
+    self.sym_term.truncate(e);
+    self.sym_hash.truncate(e);
+    self.sym_next.truncate(e);
   }
 
   // The last atom as a number, or -1 when it is not a decimal numeral below 2^31.
@@ -603,12 +837,9 @@ impl Session {
     if self.is("false") {
       return self.node(T_BOOL, 0, -1, -1, -1, 0, 0);
     }
-    let name = self.atom_string();
-    match self.symbols.get(&name) {
-      Option<&i32>::Some(t) => {
-        return *t;
-      },
-      Option<&i32>::None() => {}
+    let e = self.find_symbol(self.tok_start, self.tok_end);
+    if e >= 0 {
+      return self.sym_term.get(e);
     }
     self.fail_at_atom("unknown name");
     return -1;
@@ -923,35 +1154,14 @@ impl Session {
     if !self.close() {
       return -1;
     }
-    let mut old = Vec<i32>::new();
     for i in 0..values.len() {
-      self.tok_start = starts.get(i);
-      self.tok_end = ends.get(i);
-      let key = self.atom_string();
-      match self.symbols.insert(key, values.get(i)) {
-        Option<i32>::Some(t) => {
-          old.push(t);
-        },
-        Option<i32>::None() => {
-          old.push(-1);
-        }
-      }
+      self.push_symbol(starts.get(i), ends.get(i), values.get(i));
     }
     let body = self.term();
     let closed = body >= 0 && self.close();
-    // Put back what the names meant before, newest first.
-    let mut i = values.len() - 1;
-    while i >= 0 {
-      self.tok_start = starts.get(i);
-      self.tok_end = ends.get(i);
-      if old.get(i) >= 0 {
-        let key = self.atom_string();
-        let _replaced = self.symbols.insert(key, old.get(i));
-      } else {
-        let key = self.atom_string();
-        let _removed = self.symbols.remove(&key);
-      }
-      i -= 1;
+    // The names of the `let` leave the scope, and the names they hid come back.
+    for _i in 0..values.len() {
+      self.pop_symbol();
     }
     if !closed {
       return -1;
@@ -1190,19 +1400,18 @@ impl Session {
 
   // Gives the symbol of the last atom the term `t`, in the current scope.
   fn bind(self : &mut Session, t : i32) -> bool {
-    let name = self.atom_string();
-    if self.symbols.contains_key(&name) {
+    let from = self.tok_start;
+    let to = self.tok_end;
+    if self.find_symbol(from, to) >= 0 {
       self.fail_at_atom("already declared:");
       return false;
     }
-    let _old = self.symbols.insert(name, t);
-    let again = self.atom_string();
-    self.bound.push(again);
+    self.push_symbol(from, to, t);
     return true;
   }
 
   // Reads one command, from its `(`.
-  fn command(self : &mut Session, out : &mut String) -> void {
+  fn command(self : &mut Session, out : &mut Vec<u8>) -> void {
     self.pos += 1;
     if !self.atom() {
       return;
@@ -1243,14 +1452,14 @@ impl Session {
       if w < 0 || !self.close() {
         return;
       }
-      let t = self.node(T_NAME, w, -1, -1, -1, self.names.len(), 0);
+      let t = self.node(T_NAME, w, -1, -1, -1, self.name_term.len(), 0);
       self.tok_start = name_start;
       self.tok_end = name_end;
       if !self.bind(t) {
         return;
       }
-      let name = self.atom_string();
-      self.names.push(name);
+      let sym = self.sym_term.len() - 1;
+      self.name_sym.push(sym);
       self.name_term.push(t);
       self.model_ok = false;
       self.proof_ok = false;
@@ -1302,7 +1511,7 @@ impl Session {
       }
       if push {
         for _k in 0..n {
-          let sizes = [self.bound.len(), self.assertions.len(), self.nodes.len(), self.names.len(), self.const_bits.len()];
+          let sizes = [self.sym_term.len(), self.assertions.len(), self.nodes.len(), self.name_term.len(), self.const_bits.len()];
           for s in 0..SCOPE {
             self.scopes.push(sizes[s]);
           }
@@ -1397,12 +1606,12 @@ impl Session {
       if !self.close() {
         return;
       }
-      out.push_ascii(34u8);
+      out.push(34u8);
       for i in from..to {
-        out.push_ascii(self.text.get(i));
+        out.push(self.text.get(i));
       }
-      out.push_ascii(34u8);
-      out.push_ascii(10u8);
+      out.push(34u8);
+      out.push(10u8);
     } else if self.is("exit") {
       if !self.close() {
         return;
@@ -1416,75 +1625,61 @@ impl Session {
   // Undoes the newest `push`.
   fn pop_scope(self : &mut Session) -> void {
     let at = self.scopes.len() - SCOPE;
-    let bound = self.scopes.get(at);
+    let symbols = self.scopes.get(at);
     let assertions = self.scopes.get(at + 1);
     let nodes = self.scopes.get(at + 2);
     let names = self.scopes.get(at + 3);
     let const_bits = self.scopes.get(at + 4);
-    while self.bound.len() > bound {
-      match self.bound.pop() {
-        Option<String>::Some(s) => {
-          let _removed = self.symbols.remove(&s);
-        },
-        Option<String>::None() => {}
-      }
+    while self.sym_term.len() > symbols {
+      self.pop_symbol();
     }
-    while self.assertions.len() > assertions {
-      let _a = self.assertions.pop();
-    }
-    while self.nodes.len() > nodes {
-      let _w = self.nodes.pop();
-    }
-    while self.names.len() > names {
-      let _n = self.names.pop();
-      let _t = self.name_term.pop();
-    }
-    while self.const_bits.len() > const_bits {
-      let _b = self.const_bits.pop();
-    }
-    for _k in 0..SCOPE {
-      let _s = self.scopes.pop();
-    }
+    self.assertions.truncate(assertions);
+    self.nodes.truncate(nodes);
+    self.name_sym.truncate(names);
+    self.name_term.truncate(names);
+    self.const_bits.truncate(const_bits);
+    self.scopes.truncate(at);
   }
 
   // Bit-blasts the assertions in scope, solves the clauses, and writes the answer.
-  fn check_sat(self : &mut Session, out : &mut String) -> void {
-    self.sat = Solver::new();
+  fn check_sat(self : &mut Session, out : &mut Vec<u8>) -> void {
+    self.sat.reset();
     if self.produce_proofs {
       self.sat.enable_proof();
     }
     self.sat.set_step_limit(self.step_limit);
-    self.ands = HashMap<i64, i32>::new();
-    self.xors = HashMap<i64, i32>::new();
-    self.bits = Vec<i32>::new();
-    self.memo = Vec<i32>::new();
+    self.ands.reset();
+    self.xors.reset();
+    self.bits.clear();
+    self.memo.clear();
     for _t in 0..(self.nodes.len() / NODE) {
       self.memo.push(-1);
     }
-    let mut conjuncts = Vec<i32>::new();
+    self.conjuncts.clear();
     for i in 0..self.assertions.len() {
       let assertion = self.assertions.get(i);
-      self.conjuncts(assertion, &mut conjuncts);
+      self.add_conjuncts(assertion);
     }
-    self.fixed = Vec<i32>::new();
-    for _n in 0..self.names.len() {
+    self.fixed.clear();
+    for _n in 0..self.name_term.len() {
       self.fixed.push(-1);
     }
-    let mut fixes = Vec<bool>::new();
-    for i in 0..conjuncts.len() {
-      let c = conjuncts.get(i);
-      fixes.push(self.try_fix(c));
+    self.fixes.clear();
+    for i in 0..self.conjuncts.len() {
+      let c = self.conjuncts.get(i);
+      let f = self.try_fix(c);
+      self.fixes.push(f);
     }
     let _true_var = self.sat.new_var();
     self.clause1(TRUE_LIT);
-    for i in 0..conjuncts.len() {
-      if fixes.get(i) {
+    for i in 0..self.conjuncts.len() {
+      if self.fixes.get(i) {
         continue;
       }
-      let c = conjuncts.get(i);
-      let mut lits = Vec<i32>::new();
-      self.disjuncts(c, false, &mut lits);
-      self.sat.add_clause(&lits);
+      let c = self.conjuncts.get(i);
+      self.lits.clear();
+      self.disjuncts(c, false);
+      self.sat.add_clause(&self.lits);
     }
     match self.sat.solve() {
       Answer::Sat => {
@@ -1505,39 +1700,42 @@ impl Session {
     }
   }
 
-  // Adds the conjuncts of `t` to `out`: its two sides when it is an `and`, left first, else `t`.
-  fn conjuncts(self : &Session, t : i32, out : &mut Vec<i32>) -> void {
+  // Adds the conjuncts of `t` to `conjuncts`: its two sides when it is an `and`, left first, else
+  // `t`.
+  fn add_conjuncts(self : &mut Session, t : i32) -> void {
     if self.kind(t) == T_AND {
-      self.conjuncts(self.arg(t, 0), out);
-      self.conjuncts(self.arg(t, 1), out);
+      let a = self.arg(t, 0);
+      let b = self.arg(t, 1);
+      self.add_conjuncts(a);
+      self.add_conjuncts(b);
     } else {
-      out.push(t);
+      self.conjuncts.push(t);
     }
   }
 
   // Adds the literals of the disjuncts of `t` to `lits`, or of `(not t)` when `neg` is true, by the
   // rules at the top of this file.
-  fn disjuncts(self : &mut Session, t : i32, neg : bool, lits : &mut Vec<i32>) -> void {
+  fn disjuncts(self : &mut Session, t : i32, neg : bool) -> void {
     let k = self.kind(t);
     let a = self.arg(t, 0);
     let b = self.arg(t, 1);
     if k == T_NOT {
-      self.disjuncts(a, !neg, lits);
+      self.disjuncts(a, !neg);
       return;
     }
     if !neg && k == T_OR {
-      self.disjuncts(a, false, lits);
-      self.disjuncts(b, false, lits);
+      self.disjuncts(a, false);
+      self.disjuncts(b, false);
       return;
     }
     if !neg && k == T_IMPLIES {
-      self.disjuncts(a, true, lits);
-      self.disjuncts(b, false, lits);
+      self.disjuncts(a, true);
+      self.disjuncts(b, false);
       return;
     }
     if neg && k == T_AND {
-      self.disjuncts(a, true, lits);
-      self.disjuncts(b, true, lits);
+      self.disjuncts(a, true);
+      self.disjuncts(b, true);
       return;
     }
     if neg && k == T_EQ && self.width(a) > 0 {
@@ -1546,13 +1744,14 @@ impl Session {
       for i in 0..self.width(a) {
         let x = self.bits.get(sa + i);
         let y = self.bits.get(sb + i);
-        lits.push(self.xor_gate(x, y));
+        let l = self.xor_gate(x, y);
+        self.lits.push(l);
       }
       return;
     }
     let at = self.blast(t);
     let l = self.bits.get(at);
-    lits.push(if neg {
+    self.lits.push(if neg {
       -l
     } else {
       l
@@ -1610,29 +1809,33 @@ impl Session {
   }
 
   // Writes `((name value) ...)` for the names `terms`, with the values of the last `sat`.
-  fn write_values(self : &Session, terms : &Vec<i32>, out : &mut String) -> void {
-    out.push_ascii(40u8);
+  fn write_values(self : &Session, terms : &Vec<i32>, out : &mut Vec<u8>) -> void {
+    out.push(40u8);
     for i in 0..terms.len() {
       let t = terms.get(i);
       if i > 0 {
         put(out, "\n ");
       }
-      out.push_ascii(40u8);
-      let name = self.names.get_ref(self.param(t, 0));
-      let mut plain = name.len() > 0;
-      for k in 0..name.len() {
-        if ends_atom(name.byte(k)) {
+      out.push(40u8);
+      let sym = self.name_sym.get(self.param(t, 0));
+      let from = self.sym_from.get(sym);
+      let n = self.sym_len.get(sym);
+      let mut plain = n > 0;
+      for k in 0..n {
+        if ends_atom(self.sym_text.get(from + k)) {
           plain = false;
         }
       }
       if !plain {
-        out.push_ascii(124u8);
+        out.push(124u8);
       }
-      out.push_str(name);
+      for k in 0..n {
+        out.push(self.sym_text.get(from + k));
+      }
       if !plain {
-        out.push_ascii(124u8);
+        out.push(124u8);
       }
-      out.push_ascii(32u8);
+      out.push(32u8);
       let w = self.width(t);
       if w == 0 {
         if self.name_bit(t, 0) {
@@ -1651,9 +1854,9 @@ impl Session {
             }
           }
           if digit < 10 {
-            out.push_ascii((48 + digit) as u8);
+            out.push((48 + digit) as u8);
           } else {
-            out.push_ascii((87 + digit) as u8);
+            out.push((87 + digit) as u8);
           }
           d -= 1;
         }
@@ -1662,17 +1865,17 @@ impl Session {
         let mut k = w - 1;
         while k >= 0 {
           if self.name_bit(t, k) {
-            out.push_ascii(49u8);
+            out.push(49u8);
           } else {
-            out.push_ascii(48u8);
+            out.push(48u8);
           }
           k -= 1;
         }
       }
-      out.push_ascii(41u8);
+      out.push(41u8);
     }
-    out.push_ascii(41u8);
-    out.push_ascii(10u8);
+    out.push(41u8);
+    out.push(10u8);
   }
 
   // Bit `i` of name `t` in the last `sat` answer: the bit of its constant when a conjunct fixed it,
@@ -1739,17 +1942,15 @@ impl Session {
     let x = min(a, b);
     let y = max(a, b);
     let key = pair_key(x, y);
-    match self.ands.get(&key) {
-      Option<&i32>::Some(v) => {
-        return *v;
-      },
-      Option<&i32>::None() => {}
+    let found = self.ands.get(key);
+    if found >= 0 {
+      return found;
     }
     let v = self.sat.new_var();
     self.clause2(-v, x);
     self.clause2(-v, y);
     self.clause3(v, -x, -y);
-    let _old = self.ands.insert(key, v);
+    self.ands.insert(key, v);
     return v;
   }
 
@@ -1793,20 +1994,14 @@ impl Session {
     let x = min(va, vb);
     let y = max(va, vb);
     let key = pair_key(x, y);
-    let mut v = 0;
-    match self.xors.get(&key) {
-      Option<&i32>::Some(g) => {
-        v = *g;
-      },
-      Option<&i32>::None() => {}
-    }
-    if v == 0 {
+    let mut v = self.xors.get(key);
+    if v < 0 {
       v = self.sat.new_var();
       self.clause3(-v, x, y);
       self.clause3(-v, -x, -y);
       self.clause3(v, -x, y);
       self.clause3(v, x, -y);
-      let _old = self.xors.insert(key, v);
+      self.xors.insert(key, v);
     }
     if negated {
       return -v;
