@@ -37,6 +37,7 @@ OUTPUT = Path("www/book/src/stdlib-reference.md")
 # reference that only lists signatures makes the reader guess which module to open.
 MODULE_BLURB = {
     "algo::sat": "`Solver`, a SAT solver: values for Boolean variables that make each clause true.",
+    "algo::smt": "`Session`, an SMT solver for bit-vector formulas, which reads SMT-LIB commands.",
     "alloc": "Raw allocation and deallocation.",
     "bigint": "`BigInt` and `Rational`, integers and fractions of any size, with exact arithmetic.",
     "box": "`Box<T>`, a single-owner heap allocation. Required for recursive types.",
