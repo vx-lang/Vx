@@ -131,20 +131,20 @@ fn certificate_holds(s : &Simplex, p : &Problem, used : &Vec<bool>) -> bool {
   }
   let mut constant = q(0i64);
   let mut strict = false;
-  if s.cert_len() == 0 {
+  if s.cert_len(0) == 0 {
     return false;
   }
-  for k in 0..s.cert_len() {
-    let c = s.cert_reason(k);
+  for k in 0..s.cert_len(0) {
+    let c = s.cert_reason(0, k);
     if c < 0 || c >= p.kinds.len() || !used.get(c) {
       return false;
     }
-    let w = s.cert_weight(k);
+    let w = s.cert_weight(0, k);
     if w.signum() <= 0 {
       return false;
     }
     let kind = p.kinds.get(c);
-    let upper = s.cert_is_upper(k);
+    let upper = s.cert_is_upper(0, k);
     // An upper bound is `sum - b <= 0`, and a lower bound is `b - sum <= 0`.
     let sign = if upper {
       if kind != LE && kind != LT && kind != EQ {

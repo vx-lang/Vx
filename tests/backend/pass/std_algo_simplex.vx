@@ -57,14 +57,14 @@ fn show(name : *const i8, s : &Simplex, a : Answer) -> void {
     },
     Answer::Unsat => {
       print!("unsat");
-      for k in 0..s.cert_len() {
-        let side : *const i8 = if s.cert_is_upper(k) {
+      for k in 0..s.cert_len(0) {
+        let side : *const i8 = if s.cert_is_upper(0, k) {
           "upper"
         } else {
           "lower"
         };
         let side_name : String = unsafe { String::from_c_str(side) };
-        print!(" {}:{}:{}", s.cert_reason(k), side_name, s.cert_weight(k).to_string());
+        print!(" {}:{}:{}", s.cert_reason(0, k), side_name, s.cert_weight(0, k).to_string());
       }
       print!(";");
     },

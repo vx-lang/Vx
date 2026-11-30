@@ -12,6 +12,9 @@
 // A caller adds variables, names each linear sum with `add_row`, and puts bounds on variables.
 // `check` finds values inside each bound, or a Farkas certificate: a weight for each of some
 // bounds, so that the weighted sum of those bounds says `0 <= c` for a `c` below zero.
+//
+// Some variables can be integers. Then `check` searches with branch-and-bound, and its certificate
+// is a tree of Farkas certificates. Section 3.4 of the design gives the plan.
 //===----------------------------------------------------------------------===//
 
 import core::clone;
@@ -79,7 +82,36 @@ impl Clone for Delta {
   }
 }
 
-/// A set of linear bounds over the rationals.
+// What `explore` found at a node of the search.
+const FOUND_SAT : i32 = 0;
+const FOUND_LEAF : i32 = 1;
+const FOUND_SPLIT : i32 = 2;
+const FOUND_UNKNOWN : i32 = 3;
+
+// The reason of a bound that a branch of the search added, at split node `n`. The reasons of the
+// caller are 0 or more, and -1 means no bound, so these are -2 and below.
+fn branch_reason(n : i32) -> i32 {
+  return -2 - n;
+}
+
+fn exact(b : &Rational) -> Delta {
+  return Delta {
+    c : b.clone(), k : Rational::zero()
+  };
+}
+
+// The answer of `check` when `explore` found `found`, which is not a split.
+fn found_answer(found : i32) -> Answer {
+  if found == FOUND_SAT {
+    return Answer::Sat;
+  }
+  if found == FOUND_LEAF {
+    return Answer::Unsat;
+  }
+  return Answer::Unknown;
+}
+
+/// A set of linear bounds over the rationals, with some variables that can be integers.
 ///
 /// A variable is a number from 0. Each variable is *basic* or not. A basic variable has a row,
 /// which gives it as a sum of the variables that are not basic. The value of a variable that is
@@ -113,15 +145,32 @@ struct Simplex {
   // The number of scopes when an assertion contradicted a bound, or -1. Until a `pop` removes
   // that scope, `check` answers `Unsat`.
   failed_depth : i32,
-  // The certificate of the last `Unsat`: for each bound in it, the reason, the side and the
-  // weight.
-  cert_reason : Vec<i32>,
-  cert_upper : Vec<bool>,
-  cert_weight : Vec<Rational>,
+  // The Farkas certificate of the last conflict: for each bound in it, the reason, the side and
+  // the weight.
+  conflict_reason : Vec<i32>,
+  conflict_upper : Vec<bool>,
+  conflict_weight : Vec<Rational>,
+  // For each variable: whether it came from `new_int_var`, and whether it takes only integer
+  // values. A row with integer coefficients over such variables also takes only integer values.
+  int_var : Vec<bool>,
+  int_valued : Vec<bool>,
+  // The tree of the last `Unsat`. A split node has a variable `x` and a number `k`, and its
+  // children add `x <= k` and `x >= k + 1`. A leaf has the variable -1, and its Farkas
+  // certificate is entries `node_first` to `node_first + node_count - 1` of the `leaf_` lists.
+  node_var : Vec<i32>,
+  node_bound : Vec<Rational>,
+  node_below : Vec<i32>,
+  node_above : Vec<i32>,
+  node_first : Vec<i32>,
+  node_count : Vec<i32>,
+  leaf_reason : Vec<i32>,
+  leaf_upper : Vec<bool>,
+  leaf_weight : Vec<Rational>,
   // The values of the last `Sat`, with a number in place of `d`.
   model : Vec<Rational>,
   pivots : i64,
-  // The most pivots that one `check` may make, or -1 for no limit.
+  branches : i64,
+  // The most steps that one `check` may make, or -1 for no limit.
   step_limit : i64,
 }
 
@@ -146,11 +195,23 @@ impl Simplex {
       trail_reason : Vec<i32>::new(),
       scopes : Vec<i32>::new(),
       failed_depth : -1,
-      cert_reason : Vec<i32>::new(),
-      cert_upper : Vec<bool>::new(),
-      cert_weight : Vec<Rational>::new(),
+      conflict_reason : Vec<i32>::new(),
+      conflict_upper : Vec<bool>::new(),
+      conflict_weight : Vec<Rational>::new(),
+      int_var : Vec<bool>::new(),
+      int_valued : Vec<bool>::new(),
+      node_var : Vec<i32>::new(),
+      node_bound : Vec<Rational>::new(),
+      node_below : Vec<i32>::new(),
+      node_above : Vec<i32>::new(),
+      node_first : Vec<i32>::new(),
+      node_count : Vec<i32>::new(),
+      leaf_reason : Vec<i32>::new(),
+      leaf_upper : Vec<bool>::new(),
+      leaf_weight : Vec<Rational>::new(),
       model : Vec<Rational>::new(),
       pivots : 0i64,
+      branches : 0i64,
       step_limit : -1i64,
     };
   }
@@ -170,10 +231,27 @@ impl Simplex {
     self.lower_reason.push(-1);
     self.upper_reason.push(-1);
     self.row_of.push(-1);
+    self.int_var.push(false);
+    self.int_valued.push(false);
     for r in 0..self.rows.len() {
       self.rows[r].push(Rational::zero());
     }
     return self.value.len() - 1;
+  }
+
+  /// Adds a variable that takes only integer values, with no bounds, and returns its number.
+  pub fn new_int_var(self : &mut Simplex) -> i32 {
+    let v = self.new_var();
+    self.int_var.set(v, true);
+    self.int_valued.set(v, true);
+    return v;
+  }
+
+  /// Whether variable `v` takes only integer values: it came from `new_int_var`, or it is a row
+  /// with integer coefficients over such variables. A bound on such a variable is rounded to an
+  /// integer: `v < 3` is `v <= 2`, and `v >= 1/2` is `v >= 1`.
+  pub fn is_integer(self : &Simplex, v : i32) -> bool {
+    return self.int_valued.get(v);
   }
 
   /// Adds a variable that is the sum of `coeffs[t] * vars[t]`, and returns its number. Bounds on
@@ -187,12 +265,16 @@ impl Simplex {
     for _j in 0..self.num_vars() {
       row.push(Rational::zero());
     }
+    let mut integer = true;
     for t in 0..vars.len() {
       let x = vars.get(t);
       if x < 0 || x >= s {
         panic("Simplex::add_row: no such variable");
       }
       let a = coeffs.get_ref(t);
+      if !self.int_valued.get(x) || !a.is_integer() {
+        integer = false;
+      }
       let r = self.row_of.get(x);
       if r < 0 {
         let sum = row.get_ref(x).add(a);
@@ -215,13 +297,26 @@ impl Simplex {
     self.row_of.set(s, self.rows.len());
     self.basic.push(s);
     self.rows.push(row);
+    self.int_valued.set(s, integer);
     return s;
   }
 
-  /// Adds the bound `v <= bound`, or `v < bound` when `strict`. Returns false when the bound
-  /// contradicts the lower bound of `v`. Then `check` answers `Unsat` until a `pop` removes the
-  /// scope of this call.
+  /// Adds the bound `v <= bound`, or `v < bound` when `strict`. `reason` is a number of 0 or more
+  /// that names the bound in a certificate. Returns false when the bound contradicts the lower
+  /// bound of `v`. Then `check` answers `Unsat` until a `pop` removes the scope of this call.
   pub fn assert_upper(self : &mut Simplex, v : i32, bound : &Rational, strict : bool, reason : i32) -> bool {
+    if reason < 0 {
+      panic("Simplex::assert_upper: a reason must be 0 or more");
+    }
+    if v >= 0 && v < self.num_vars() && self.int_valued.get(v) {
+      // An integer at most `bound`, or below it, is at most this integer.
+      let most = if strict {
+        bound.ceil().sub(&BigInt::from_i64(1i64))
+      } else {
+        bound.floor()
+      };
+      return self.set_bound(v, exact(&Rational::from_bigint(&most)), true, reason);
+    }
     let b = Delta {
       c : bound.clone(), k : Rational::from_i64(if strict {
         -1i64
@@ -232,9 +327,20 @@ impl Simplex {
     return self.set_bound(v, b, true, reason);
   }
 
-  /// Adds the bound `v >= bound`, or `v > bound` when `strict`. Returns false as `assert_upper`
-  /// does.
+  /// Adds the bound `v >= bound`, or `v > bound` when `strict`. The rest is as for `assert_upper`.
   pub fn assert_lower(self : &mut Simplex, v : i32, bound : &Rational, strict : bool, reason : i32) -> bool {
+    if reason < 0 {
+      panic("Simplex::assert_lower: a reason must be 0 or more");
+    }
+    if v >= 0 && v < self.num_vars() && self.int_valued.get(v) {
+      // An integer at least `bound`, or above it, is at least this integer.
+      let least = if strict {
+        bound.floor().add(&BigInt::from_i64(1i64))
+      } else {
+        bound.ceil()
+      };
+      return self.set_bound(v, exact(&Rational::from_bigint(&least)), false, reason);
+    }
     let b = Delta {
       c : bound.clone(), k : Rational::from_i64(if strict {
         1i64
@@ -285,8 +391,8 @@ impl Simplex {
     }
   }
 
-  /// The most pivots that one `check` may make before it answers `Unknown`, or -1 for no limit.
-  /// A pivot is the step that makes one variable basic in place of another.
+  /// The most steps that one `check` may make before it answers `Unknown`, or -1 for no limit. A
+  /// step is a pivot, which makes one variable basic in place of another, or a branch.
   pub fn set_step_limit(self : &mut Simplex, limit : i64) -> void {
     self.step_limit = limit;
   }
@@ -296,13 +402,238 @@ impl Simplex {
     return self.pivots;
   }
 
-  /// Searches for values inside each bound. After `Sat`, `value` reads them. After `Unsat`, the
-  /// certificate tells why none exist.
+  /// The number of branches in all checks so far.
+  pub fn num_branches(self : &Simplex) -> i64 {
+    return self.branches;
+  }
+
+  /// Searches for values inside each bound, with an integer value for each integer variable.
+  /// After `Sat`, `value` reads them. After `Unsat`, the certificate tells why none exist.
+  ///
+  /// When an integer variable `x` gets a value `v` that is not an integer, the search branches.
+  /// It searches again with `x <= floor(v)`, and then with `x >= floor(v) + 1`. Without bounds,
+  /// this can continue forever, so set a step limit.
   pub fn check(self : &mut Simplex) -> Answer {
+    self.node_var.clear();
+    self.node_bound.clear();
+    self.node_below.clear();
+    self.node_above.clear();
+    self.node_first.clear();
+    self.node_count.clear();
+    self.leaf_reason.clear();
+    self.leaf_upper.clear();
+    self.leaf_weight.clear();
+    let start = self.pivots + self.branches;
+    let root = self.new_node();
+    let first = self.explore(start, root);
+    if first != FOUND_SPLIT {
+      return found_answer(first);
+    }
+    // Depth-first over the split nodes. Each node on `path` but the root has a scope open, with
+    // the bound of the branch that leads to it. `below_done` tells whether the first child of the
+    // node is done.
+    let mut path = Vec<i32>::new();
+    let mut below_done = Vec<bool>::new();
+    path.push(root);
+    below_done.push(false);
+    while path.len() > 0 {
+      let top = path.len() - 1;
+      let n = path.get(top);
+      if below_done.get(top) && self.node_above.get(n) >= 0 {
+        // Neither child of `n` has a solution.
+        path.truncate(top);
+        below_done.truncate(top);
+        if top > 0 {
+          self.pop();
+        }
+        continue;
+      }
+      self.push();
+      let child = self.new_node();
+      let x = self.node_var.get(n);
+      let k = self.node_bound.get_ref(n).clone();
+      if !below_done.get(top) {
+        below_done.set(top, true);
+        self.node_below.set(n, child);
+        let _kept = self.set_bound(x, exact(&k), true, branch_reason(n));
+      } else {
+        self.node_above.set(n, child);
+        let next = k.add(&Rational::from_i64(1i64));
+        let _kept = self.set_bound(x, exact(&next), false, branch_reason(n));
+      }
+      let found = self.explore(start, child);
+      if found == FOUND_SPLIT {
+        path.push(child);
+        below_done.push(false);
+      } else {
+        self.pop();
+        if found != FOUND_LEAF {
+          // Close the scope of each node on the path but the root.
+          for _i in 1..path.len() {
+            self.pop();
+          }
+          return found_answer(found);
+        }
+      }
+    }
+    return Answer::Unsat;
+  }
+
+  /// The value of variable `v` after the last `Sat`.
+  pub fn value(self : &Simplex, v : i32) -> Rational {
+    if v < 0 || v >= self.model.len() {
+      panic("Simplex::value: no value for this variable");
+    }
+    return self.model.get_ref(v).clone();
+  }
+
+  // ---- The certificate of the last `Unsat` ----
+
+  /// The number of nodes in the tree of the last `Unsat`. Node 0 is the root. Without a branch,
+  /// the tree is one leaf.
+  pub fn cert_nodes(self : &Simplex) -> i32 {
+    return self.node_var.len();
+  }
+
+  /// Whether node `n` is a leaf. A leaf has a Farkas certificate, and any other node is a split.
+  pub fn cert_is_leaf(self : &Simplex, n : i32) -> bool {
+    return self.node_var.get(n) < 0;
+  }
+
+  /// The integer variable `x` of split node `n`. The node splits at the integer `k` of
+  /// `cert_bound`: its child `cert_below` adds `x <= k`, and its child `cert_above` adds
+  /// `x >= k + 1`.
+  pub fn cert_var(self : &Simplex, n : i32) -> i32 {
+    if self.cert_is_leaf(n) {
+      panic("Simplex::cert_var: the node is a leaf");
+    }
+    return self.node_var.get(n);
+  }
+
+  /// The integer `k` of split node `n`.
+  pub fn cert_bound(self : &Simplex, n : i32) -> Rational {
+    if self.cert_is_leaf(n) {
+      panic("Simplex::cert_bound: the node is a leaf");
+    }
+    return self.node_bound.get_ref(n).clone();
+  }
+
+  /// The child of split node `n` with the bound `x <= k`.
+  pub fn cert_below(self : &Simplex, n : i32) -> i32 {
+    if self.cert_is_leaf(n) {
+      panic("Simplex::cert_below: the node is a leaf");
+    }
+    return self.node_below.get(n);
+  }
+
+  /// The child of split node `n` with the bound `x >= k + 1`.
+  pub fn cert_above(self : &Simplex, n : i32) -> i32 {
+    if self.cert_is_leaf(n) {
+      panic("Simplex::cert_above: the node is a leaf");
+    }
+    return self.node_above.get(n);
+  }
+
+  /// The number of bounds in the Farkas certificate of leaf `n`.
+  pub fn cert_len(self : &Simplex, n : i32) -> i32 {
+    if !self.cert_is_leaf(n) {
+      panic("Simplex::cert_len: the node is a split");
+    }
+    return self.node_count.get(n);
+  }
+
+  /// Whether bound `i` of leaf `n` is the bound of a split above the leaf. Else it is a bound of
+  /// the caller.
+  pub fn cert_is_branch(self : &Simplex, n : i32, i : i32) -> bool {
+    return self.leaf_reason.get(self.leaf_entry(n, i)) < -1;
+  }
+
+  /// The reason of bound `i` of leaf `n`. For the bound of a split, it is the number of the split
+  /// node.
+  pub fn cert_reason(self : &Simplex, n : i32, i : i32) -> i32 {
+    let reason = self.leaf_reason.get(self.leaf_entry(n, i));
+    if reason < -1 {
+      return -2 - reason;
+    }
+    return reason;
+  }
+
+  /// Whether bound `i` of leaf `n` is an upper bound (`<=` or `<`), else a lower bound.
+  pub fn cert_is_upper(self : &Simplex, n : i32, i : i32) -> bool {
+    return self.leaf_upper.get(self.leaf_entry(n, i));
+  }
+
+  /// The weight of bound `i` of leaf `n`, a positive number. Write each upper bound as
+  /// `sum - bound <= 0` and each lower bound as `bound - sum <= 0`. Then the weighted sum of these
+  /// has no variables, and its number is above zero, or zero with a strict bound in it. A bound
+  /// on an integer variable counts as rounded, as `is_integer` says.
+  pub fn cert_weight(self : &Simplex, n : i32, i : i32) -> Rational {
+    return self.leaf_weight.get_ref(self.leaf_entry(n, i)).clone();
+  }
+
+  // ---- The search ----
+
+  fn leaf_entry(self : &Simplex, n : i32, i : i32) -> i32 {
+    if i < 0 || i >= self.cert_len(n) {
+      panic("Simplex: no such bound in the certificate");
+    }
+    return self.node_first.get(n) + i;
+  }
+
+  fn new_node(self : &mut Simplex) -> i32 {
+    self.node_var.push(-1);
+    self.node_bound.push(Rational::zero());
+    self.node_below.push(-1);
+    self.node_above.push(-1);
+    self.node_first.push(self.leaf_reason.len());
+    self.node_count.push(0);
+    return self.node_var.len() - 1;
+  }
+
+  // Searches at node `n` of the tree, with the bounds of the branches that lead to it. Makes `n`
+  // a leaf when no values exist, or a split when an integer variable has a value that is not an
+  // integer.
+  fn explore(self : &mut Simplex, start : i64, n : i32) -> i32 {
+    match self.check_rationals(start) {
+      Answer::Sat => {},
+      Answer::Unsat => {
+        self.node_count.set(n, self.conflict_reason.len());
+        for i in 0..self.conflict_reason.len() {
+          self.leaf_reason.push(self.conflict_reason.get(i));
+          self.leaf_upper.push(self.conflict_upper.get(i));
+          self.leaf_weight.push(self.conflict_weight.get_ref(i).clone());
+        }
+        return FOUND_LEAF;
+      },
+      Answer::Unknown => {
+        return FOUND_UNKNOWN;
+      }
+    }
+    // The integer variable with the smallest number whose value is not an integer.
+    let mut x = -1;
+    for v in 0..self.num_vars() {
+      if x < 0 && self.int_var.get(v) && !self.model.get_ref(v).is_integer() {
+        x = v;
+      }
+    }
+    if x < 0 {
+      return FOUND_SAT;
+    }
+    if self.step_limit >= 0i64 && self.pivots + self.branches - start >= self.step_limit {
+      return FOUND_UNKNOWN;
+    }
+    self.branches += 1i64;
+    let k = Rational::from_bigint(&self.model.get_ref(x).floor());
+    self.node_var.set(n, x);
+    self.node_bound.set(n, k);
+    return FOUND_SPLIT;
+  }
+
+  // Searches for values inside each bound, over the rationals.
+  fn check_rationals(self : &mut Simplex, start : i64) -> Answer {
     if self.failed_depth >= 0 {
       return Answer::Unsat;
     }
-    let start = self.pivots;
     loop {
       // Bland's rule: the lowest numbers, so that the search always ends.
       let mut out = -1;
@@ -321,7 +652,7 @@ impl Simplex {
         self.save_model();
         return Answer::Sat;
       }
-      if self.step_limit >= 0i64 && self.pivots - start >= self.step_limit {
+      if self.step_limit >= 0i64 && self.pivots + self.branches - start >= self.step_limit {
         return Answer::Unknown;
       }
       let r = self.row_of.get(out);
@@ -354,38 +685,6 @@ impl Simplex {
       self.pivot_and_update(r, enter, &target);
     }
   }
-
-  /// The value of variable `v` after the last `Sat`.
-  pub fn value(self : &Simplex, v : i32) -> Rational {
-    if v < 0 || v >= self.model.len() {
-      panic("Simplex::value: no value for this variable");
-    }
-    return self.model.get_ref(v).clone();
-  }
-
-  /// The number of bounds in the certificate of the last `Unsat`.
-  pub fn cert_len(self : &Simplex) -> i32 {
-    return self.cert_reason.len();
-  }
-
-  /// The reason of bound `k` of the certificate.
-  pub fn cert_reason(self : &Simplex, k : i32) -> i32 {
-    return self.cert_reason.get(k);
-  }
-
-  /// Whether bound `k` of the certificate is an upper bound (`<=` or `<`), else a lower bound.
-  pub fn cert_is_upper(self : &Simplex, k : i32) -> bool {
-    return self.cert_upper.get(k);
-  }
-
-  /// The weight of bound `k` of the certificate, a positive number. Write each upper bound as
-  /// `sum - bound <= 0` and each lower bound as `bound - sum <= 0`. Then the weighted sum of these
-  /// has no variables, and its number is above zero, or zero with a strict bound in it.
-  pub fn cert_weight(self : &Simplex, k : i32) -> Rational {
-    return self.cert_weight.get_ref(k).clone();
-  }
-
-  // ---- The search ----
 
   fn set_bound(self : &mut Simplex, v : i32, b : Delta, upper : bool, reason : i32) -> bool {
     if v < 0 || v >= self.num_vars() {
@@ -448,20 +747,20 @@ impl Simplex {
 
   // An upper bound with reason `up` is below a lower bound with reason `low`, on one variable.
   fn fail(self : &mut Simplex, up : i32, low : i32) -> void {
-    self.clear_cert();
-    self.cert_reason.push(up);
-    self.cert_upper.push(true);
-    self.cert_weight.push(Rational::from_i64(1i64));
-    self.cert_reason.push(low);
-    self.cert_upper.push(false);
-    self.cert_weight.push(Rational::from_i64(1i64));
+    self.clear_conflict();
+    self.conflict_reason.push(up);
+    self.conflict_upper.push(true);
+    self.conflict_weight.push(Rational::from_i64(1i64));
+    self.conflict_reason.push(low);
+    self.conflict_upper.push(false);
+    self.conflict_weight.push(Rational::from_i64(1i64));
     self.failed_depth = self.scopes.len();
   }
 
-  fn clear_cert(self : &mut Simplex) -> void {
-    self.cert_reason.clear();
-    self.cert_upper.clear();
-    self.cert_weight.clear();
+  fn clear_conflict(self : &mut Simplex) -> void {
+    self.conflict_reason.clear();
+    self.conflict_upper.clear();
+    self.conflict_weight.clear();
   }
 
   fn can_increase(self : &Simplex, j : i32) -> bool {
@@ -551,27 +850,27 @@ impl Simplex {
   // variable of the row is at the bound that blocks it. Those bounds, weighted by the size of
   // their coefficients, and the bound of the basic variable, are the certificate.
   fn explain_row(self : &mut Simplex, r : i32, below : bool) -> void {
-    self.clear_cert();
+    self.clear_conflict();
     let i = self.basic.get(r);
     if below {
-      self.cert_reason.push(self.lower_reason.get(i));
+      self.conflict_reason.push(self.lower_reason.get(i));
     } else {
-      self.cert_reason.push(self.upper_reason.get(i));
+      self.conflict_reason.push(self.upper_reason.get(i));
     }
-    self.cert_upper.push(!below);
-    self.cert_weight.push(Rational::from_i64(1i64));
+    self.conflict_upper.push(!below);
+    self.conflict_weight.push(Rational::from_i64(1i64));
     for j in 0..self.num_vars() {
       let a = self.rows.get_ref(r).get_ref(j).clone();
       if !a.is_zero() {
         // The bound that keeps `j` from moving `i` toward its bound.
         let up = (a.signum() > 0) == below;
         if up {
-          self.cert_reason.push(self.upper_reason.get(j));
+          self.conflict_reason.push(self.upper_reason.get(j));
         } else {
-          self.cert_reason.push(self.lower_reason.get(j));
+          self.conflict_reason.push(self.lower_reason.get(j));
         }
-        self.cert_upper.push(up);
-        self.cert_weight.push(a.abs());
+        self.conflict_upper.push(up);
+        self.conflict_weight.push(a.abs());
       }
     }
   }
