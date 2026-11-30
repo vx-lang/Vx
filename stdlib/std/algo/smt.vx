@@ -158,6 +158,9 @@ struct Session {
   conjuncts : Vec<i32>,
   fixes : Vec<bool>,
   lits : Vec<i32>,
+  // The arguments of the applications being read, innermost last. An application reads its
+  // arguments onto the end, and removes them when it has its term.
+  argstack : Vec<i32>,
   // True while the last `check-sat` answered `sat`, or `unsat` with a proof, and no command
   // changed the assertions since.
   model_ok : bool,
@@ -358,6 +361,7 @@ impl Session {
       conjuncts : Vec<i32>::new(),
       fixes : Vec<bool>::new(),
       lits : Vec<i32>::new(),
+      argstack : Vec<i32>::new(),
       model_ok : false,
       proof_ok : false,
     };
@@ -846,19 +850,21 @@ impl Session {
   }
 
   // The literal `#b...` or `#x...` in the last atom.
+  // Its bits go straight into `const_bits`, lowest first.
   fn literal(self : &mut Session) -> i32 {
-    let mut bits = Vec<i8>::new();
+    let from = self.const_bits.len();
     let kind = self.text.get(self.tok_start + 1);
     let mut i = self.tok_end - 1;
     while i >= self.tok_start + 2 {
       let b = self.text.get(i);
       if kind == 98u8 {
         if b == 48u8 {
-          bits.push(0i8);
+          self.const_bits.push(0i8);
         } else if b == 49u8 {
-          bits.push(1i8);
+          self.const_bits.push(1i8);
         } else {
           self.fail_at_atom("not a binary literal:");
+          self.const_bits.truncate(from);
           return -1;
         }
       } else if kind == 120u8 {
@@ -872,18 +878,20 @@ impl Session {
         }
         if d < 0 {
           self.fail_at_atom("not a hex literal:");
+          self.const_bits.truncate(from);
           return -1;
         }
         for k in 0..4 {
-          bits.push(((d >> k) & 1) as i8);
+          self.const_bits.push(((d >> k) & 1) as i8);
         }
       } else {
         self.fail_at_atom("unknown literal");
+        self.const_bits.truncate(from);
         return -1;
       }
       i -= 1;
     }
-    return self.constant(&bits);
+    return self.node(T_BITS, self.const_bits.len() - from, -1, -1, -1, from, 0);
   }
 
   // Reads `(_ bvN w)` after its `_`: the number N in w bits.
@@ -1045,8 +1053,8 @@ impl Session {
     return -1;
   }
 
-  // Reads the arguments of an application up to its `)`.
-  fn arguments(self : &mut Session, args : &mut Vec<i32>) -> bool {
+  // Reads the arguments of an application up to its `)`, onto the end of `argstack`.
+  fn arguments(self : &mut Session) -> bool {
     loop {
       let b = self.peek();
       if b == 41u8 {
@@ -1061,7 +1069,7 @@ impl Session {
       if t < 0 {
         return false;
       }
-      args.push(t);
+      self.argstack.push(t);
     }
   }
 
@@ -1100,11 +1108,14 @@ impl Session {
       if !self.close() {
         return -1;
       }
-      let mut args = Vec<i32>::new();
-      if !self.arguments(&mut args) {
+      let base = self.argstack.len();
+      if !self.arguments() {
+        self.argstack.truncate(base);
         return -1;
       }
-      return self.apply(op, &args, p, q);
+      let t = self.apply(op, base, self.argstack.len() - base, p, q);
+      self.argstack.truncate(base);
+      return t;
     }
     if !self.atom() {
       return -1;
@@ -1120,11 +1131,14 @@ impl Session {
       self.fail_at_atom("unknown operator");
       return -1;
     }
-    let mut args = Vec<i32>::new();
-    if !self.arguments(&mut args) {
+    let base = self.argstack.len();
+    if !self.arguments() {
+      self.argstack.truncate(base);
       return -1;
     }
-    return self.apply(op, &args, 0, 0);
+    let t = self.apply(op, base, self.argstack.len() - base, 0, 0);
+    self.argstack.truncate(base);
+    return t;
   }
 
   // Reads `(let ((x t) ...) body)` after its `let`. Each `t` is read before any `x` is in scope.
@@ -1169,10 +1183,10 @@ impl Session {
     return body;
   }
 
-  // Checks that each argument has the sort `w`.
-  fn all_have_sort(self : &mut Session, args : &Vec<i32>, w : i32) -> bool {
-    for i in 0..args.len() {
-      if self.width(args.get(i)) != w {
+  // Checks that each of the `n` arguments at `base` in `argstack` has the sort `w`.
+  fn all_have_sort(self : &mut Session, base : i32, n : i32, w : i32) -> bool {
+    for i in 0..n {
+      if self.width(self.argstack.get(base + i)) != w {
         self.fail("an argument has the wrong sort");
         return false;
       }
@@ -1180,39 +1194,38 @@ impl Session {
     return true;
   }
 
-  // Checks that there are `n` arguments.
-  fn count_is(self : &mut Session, args : &Vec<i32>, n : i32) -> bool {
-    if args.len() != n {
+  // Checks that the count `n` of arguments is `want`.
+  fn count_is(self : &mut Session, n : i32, want : i32) -> bool {
+    if n != want {
       self.fail("wrong number of arguments");
       return false;
     }
     return true;
   }
 
-  // Checks that there are at least `n` arguments, and that each is a bit-vector of the width
-  // of the first.
-  fn bit_vectors(self : &mut Session, args : &Vec<i32>, n : i32) -> bool {
-    if args.len() < n {
+  // Checks that there are at least `least` of the `n` arguments at `base`, and that each is a
+  // bit-vector of the width of the first.
+  fn bit_vectors(self : &mut Session, base : i32, n : i32, least : i32) -> bool {
+    if n < least {
       self.fail("wrong number of arguments");
       return false;
     }
-    let w = self.width(args.get(0));
+    let w = self.width(self.argstack.get(base));
     if w == 0 {
       self.fail("an argument is a Bool, not a bit-vector");
       return false;
     }
-    return self.all_have_sort(args, w);
+    return self.all_have_sort(base, n, w);
   }
 
-  // The term `op` of `args`, written with the core operators. `p` and `q` are the numbers of
-  // an indexed operator.
-  fn apply(self : &mut Session, op : i32, args : &Vec<i32>, p : i32, q : i32) -> i32 {
-    let n = args.len();
+  // The term `op` of the `n` arguments at `base` in `argstack`, written with the core operators.
+  // `p` and `q` are the numbers of an indexed operator.
+  fn apply(self : &mut Session, op : i32, base : i32, n : i32, p : i32, q : i32) -> i32 {
     if op == T_NOT {
-      if !self.count_is(args, 1) || !self.all_have_sort(args, 0) {
+      if !self.count_is(n, 1) || !self.all_have_sort(base, n, 0) {
         return -1;
       }
-      return self.node1(T_NOT, 0, args.get(0));
+      return self.node1(T_NOT, 0, self.argstack.get(base));
     }
     if op == T_AND || op == T_OR || op == T_XOR {
       // One argument is that argument, as in z3. seam.rs sends `(or a)` for one buffer.
@@ -1220,12 +1233,12 @@ impl Session {
         self.fail("wrong number of arguments");
         return -1;
       }
-      if !self.all_have_sort(args, 0) {
+      if !self.all_have_sort(base, n, 0) {
         return -1;
       }
-      let mut r = args.get(0);
+      let mut r = self.argstack.get(base);
       for i in 1..n {
-        r = self.node2(op, 0, r, args.get(i));
+        r = self.node2(op, 0, r, self.argstack.get(base + i));
       }
       return r;
     }
@@ -1234,14 +1247,14 @@ impl Session {
         self.fail("wrong number of arguments");
         return -1;
       }
-      if !self.all_have_sort(args, 0) {
+      if !self.all_have_sort(base, n, 0) {
         return -1;
       }
       // `=>` groups to the right.
-      let mut r = args.get(n - 1);
+      let mut r = self.argstack.get(base + n - 1);
       let mut i = n - 2;
       while i >= 0 {
-        r = self.node2(T_IMPLIES, 0, args.get(i), r);
+        r = self.node2(T_IMPLIES, 0, self.argstack.get(base + i), r);
         i -= 1;
       }
       return r;
@@ -1251,15 +1264,15 @@ impl Session {
         self.fail("wrong number of arguments");
         return -1;
       }
-      let w = self.width(args.get(0));
-      if !self.all_have_sort(args, w) {
+      let w = self.width(self.argstack.get(base));
+      if !self.all_have_sort(base, n, w) {
         return -1;
       }
       if op == T_EQ {
         // `(= a b c)` is `(and (= a b) (= b c))`.
-        let mut r = self.node2(T_EQ, 0, args.get(0), args.get(1));
+        let mut r = self.node2(T_EQ, 0, self.argstack.get(base), self.argstack.get(base + 1));
         for i in 2..n {
-          let e = self.node2(T_EQ, 0, args.get(i - 1), args.get(i));
+          let e = self.node2(T_EQ, 0, self.argstack.get(base + i - 1), self.argstack.get(base + i));
           r = self.node2(T_AND, 0, r, e);
         }
         return r;
@@ -1268,7 +1281,7 @@ impl Session {
       let mut r = -1;
       for i in 0..n {
         for j in (i + 1)..n {
-          let e = self.node2(T_EQ, 0, args.get(i), args.get(j));
+          let e = self.node2(T_EQ, 0, self.argstack.get(base + i), self.argstack.get(base + j));
           let d = self.node1(T_NOT, 0, e);
           if r < 0 {
             r = d;
@@ -1280,58 +1293,58 @@ impl Session {
       return r;
     }
     if op == T_ITE {
-      if !self.count_is(args, 3) {
+      if !self.count_is(n, 3) {
         return -1;
       }
-      if self.width(args.get(0)) != 0 || self.width(args.get(1)) != self.width(args.get(2)) {
+      if self.width(self.argstack.get(base)) != 0 || self.width(self.argstack.get(base + 1)) != self.width(self.argstack.get(base + 2)) {
         self.fail("an argument has the wrong sort");
         return -1;
       }
-      return self.node(T_ITE, self.width(args.get(1)), args.get(0), args.get(1), args.get(2), 0, 0);
+      return self.node(T_ITE, self.width(self.argstack.get(base + 1)), self.argstack.get(base), self.argstack.get(base + 1), self.argstack.get(base + 2), 0, 0);
     }
     if op == T_BVNOT || op == T_BVNEG {
-      if !self.count_is(args, 1) || !self.bit_vectors(args, 1) {
+      if !self.count_is(n, 1) || !self.bit_vectors(base, n, 1) {
         return -1;
       }
-      return self.node1(op, self.width(args.get(0)), args.get(0));
+      return self.node1(op, self.width(self.argstack.get(base)), self.argstack.get(base));
     }
     if op == T_BVAND || op == T_BVOR || op == T_BVXOR || op == T_BVADD || op == T_BVSUB || op == T_BVMUL {
-      if !self.bit_vectors(args, 2) {
+      if !self.bit_vectors(base, n, 2) {
         return -1;
       }
-      let w = self.width(args.get(0));
-      let mut r = args.get(0);
+      let w = self.width(self.argstack.get(base));
+      let mut r = self.argstack.get(base);
       for i in 1..n {
-        r = self.node2(op, w, r, args.get(i));
+        r = self.node2(op, w, r, self.argstack.get(base + i));
       }
       return r;
     }
     if op == O_BVNAND || op == O_BVNOR || op == O_BVXNOR {
-      if !self.count_is(args, 2) || !self.bit_vectors(args, 2) {
+      if !self.count_is(n, 2) || !self.bit_vectors(base, n, 2) {
         return -1;
       }
-      let w = self.width(args.get(0));
-      let mut base = T_BVXOR;
+      let w = self.width(self.argstack.get(base));
+      let mut core_op = T_BVXOR;
       if op == O_BVNAND {
-        base = T_BVAND;
+        core_op = T_BVAND;
       } else if op == O_BVNOR {
-        base = T_BVOR;
+        core_op = T_BVOR;
       }
-      let r = self.node2(base, w, args.get(0), args.get(1));
+      let r = self.node2(core_op, w, self.argstack.get(base), self.argstack.get(base + 1));
       return self.node1(T_BVNOT, w, r);
     }
     if op == T_BVCOMP {
-      if !self.count_is(args, 2) || !self.bit_vectors(args, 2) {
+      if !self.count_is(n, 2) || !self.bit_vectors(base, n, 2) {
         return -1;
       }
-      return self.node2(T_BVCOMP, 1, args.get(0), args.get(1));
+      return self.node2(T_BVCOMP, 1, self.argstack.get(base), self.argstack.get(base + 1));
     }
     if op == T_BVULT || op == T_BVSLT || (op >= O_BVULE && op <= O_BVSGE) {
-      if !self.count_is(args, 2) || !self.bit_vectors(args, 2) {
+      if !self.count_is(n, 2) || !self.bit_vectors(base, n, 2) {
         return -1;
       }
-      let a = args.get(0);
-      let b = args.get(1);
+      let a = self.argstack.get(base);
+      let b = self.argstack.get(base + 1);
       let mut less = T_BVULT;
       if op == T_BVSLT || op >= O_BVSLE {
         less = T_BVSLT;
@@ -1355,13 +1368,13 @@ impl Session {
         self.fail("wrong number of arguments");
         return -1;
       }
-      let mut r = args.get(0);
+      let mut r = self.argstack.get(base);
       if self.width(r) == 0 {
         self.fail("an argument is a Bool, not a bit-vector");
         return -1;
       }
       for i in 1..n {
-        let b = args.get(i);
+        let b = self.argstack.get(base + i);
         if self.width(b) == 0 {
           self.fail("an argument is a Bool, not a bit-vector");
           return -1;
@@ -1371,10 +1384,10 @@ impl Session {
       return r;
     }
     // The indexed operators.
-    if !self.count_is(args, 1) || !self.bit_vectors(args, 1) {
+    if !self.count_is(n, 1) || !self.bit_vectors(base, n, 1) {
       return -1;
     }
-    let a = args.get(0);
+    let a = self.argstack.get(base);
     let w = self.width(a);
     if op == T_EXTRACT {
       if p >= w || q > p {
@@ -1536,8 +1549,14 @@ impl Session {
       if !self.open() {
         return;
       }
+      let base = self.argstack.len();
+      let read = self.arguments() && self.close();
       let mut terms = Vec<i32>::new();
-      if !self.arguments(&mut terms) || !self.close() {
+      for i in base..self.argstack.len() {
+        terms.push(self.argstack.get(i));
+      }
+      self.argstack.truncate(base);
+      if !read {
         return;
       }
       if !self.model_ok {
