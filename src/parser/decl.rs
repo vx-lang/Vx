@@ -1667,7 +1667,15 @@ impl<'a> Parser<'a> {
         let place_span = self.next_span();
         self.consume(&TokenType::Impl, "Expected 'impl'")?;
 
-        let generics = self.parse_generic_params()?;
+        // `impl <4 x f64> { .. }`: a number after the `<` starts a vector type, not the list of
+        // generic parameters.
+        let vector_target = self.check(&TokenType::LeftAngle)
+            && matches!(self.peek_n(1).kind, TokenType::Number(_));
+        let generics = if vector_target {
+            Vec::new()
+        } else {
+            self.parse_generic_params()?
+        };
 
         // `impl<T> Transfer ...` reaches here (the dispatch only looks one token past `impl`, so
         // a generic list hides the trait name). Without this check, `parse_type` consumes

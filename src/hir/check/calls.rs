@@ -105,6 +105,11 @@ fn top_level_path_sep(name: &str) -> Option<usize> {
     None
 }
 
+/// A call `splat(x)` that has no vector type yet, so it takes one from where its value goes.
+fn is_bare_splat(e: &Expr) -> bool {
+    matches!(e, Expr::FunctionCall(fc) if fc.name.as_ref() == "splat" && fc.type_args.is_none())
+}
+
 impl<'a> TypeChecker<'a> {
     pub(crate) fn check_indirectcall_expr(&mut self, expr: &mut Expr, consume: bool) -> Type {
         let (callee, args, call_span) = match expr {
@@ -1238,8 +1243,17 @@ impl<'a> TypeChecker<'a> {
                         base_name.as_ref(),
                         "Distinct" | "DisjointRanges" | "Verified"
                     );
-                for arg in args.iter_mut() {
-                    let ty = if declared {
+                for (i, arg) in args.iter_mut().enumerate() {
+                    // A `splat(x)` takes the vector type of its parameter.
+                    let splat_ty = reborrow_plan
+                        .callee_sig
+                        .as_ref()
+                        .and_then(|(params, _)| params.get(i))
+                        .filter(|t| matches!(t, Type::Simd(..)) && is_bare_splat(arg))
+                        .cloned();
+                    let ty = if let Some(t) = splat_ty {
+                        self.check_expr_expecting(arg, Some(t), arg_consume)
+                    } else if declared {
                         self.check_whole_value(arg, |c, e| c.check_expr_type_flag(e, arg_consume))
                     } else {
                         self.check_expr_type_flag(arg, arg_consume)
@@ -3616,16 +3630,20 @@ impl<'a> TypeChecker<'a> {
             match (target, arg_types) {
                 (Some(Type::Simd(e, n)), [Type::Scalar(a)]) if *a == e => Some(Type::Simd(e, n)),
                 (Some(Type::Simd(e, n)), [other]) => {
-                    self.errors.error_with_code(
-                        crate::diagnostic::DiagnosticCode::E3004,
-                        format!(
-                            "Type mismatch in splat: {} has lanes of {e}, and the value is {other}",
-                            Type::Simd(e.clone(), n)
-                        ),
-                        Some(crate::diagnostic::SourceSpan::from_ast_span(&call_span)),
-                    );
+                    if !self.speculating {
+                        self.errors.error_with_code(
+                            crate::diagnostic::DiagnosticCode::E3004,
+                            format!(
+                                "Type mismatch in splat: {} has lanes of {e}, and the value is \
+                                 {other}",
+                                Type::Simd(e.clone(), n)
+                            ),
+                            Some(crate::diagnostic::SourceSpan::from_ast_span(&call_span)),
+                        );
+                    }
                     Some(Type::Simd(e, n))
                 }
+                _ if self.speculating => Some(Type::Unknown),
                 _ => {
                     self.errors.error_with_code(
                         crate::diagnostic::DiagnosticCode::E3004,
@@ -4355,9 +4373,13 @@ impl<'a> TypeChecker<'a> {
                 let of_a_struct = matches!(receiver, Type::Struct(..) | Type::GenericInstance(..));
                 let mut checked_arg_types: Vec<Type> = Vec::with_capacity(args.len());
                 for (i, arg) in args.iter_mut().enumerate() {
-                    // Only `reduce`'s start value gets an expected type here; every other
+                    // `reduce`'s start value gets an expected type here, and so does a
+                    // `splat(x)` given to a method of a vector: the vector's type. Every other
                     // argument keeps the one it inherits.
-                    let Some(init_ty) = reduce_init_ty.clone().filter(|_| i == 0) else {
+                    let splat_ty = (is_bare_splat(arg) && matches!(receiver, Type::Simd(..)))
+                        .then(|| receiver.clone());
+                    let Some(init_ty) = reduce_init_ty.clone().filter(|_| i == 0).or(splat_ty)
+                    else {
                         // A method of a struct is written in Vx, as a function is.
                         let ty = if of_a_struct {
                             self.check_whole_value(arg, |c, e| c.check_expr_type(e))
