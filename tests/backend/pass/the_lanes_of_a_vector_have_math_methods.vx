@@ -6,7 +6,8 @@
 //
 //===----------------------------------------------------------------------===//
 // `core::simd` gives the vector types methods: `abs`, `sqrt`, `min`, `max`, `mul_add` and
-// `sum` for lanes of `f32` and `f64`, and `any` and `all` for lanes of `bool`. A `splat(x)` given
+// `sum` for lanes of `f32` and `f64`, and `any`, `all` and `to_bitmask` for lanes of `bool`.
+// `to_bitmask` sets bit `k` of a number when lane `k` is true. A `splat(x)` given
 // to a method, to a function, or beside a comparison, takes the vector type from there.
 //
 // RUN: vxc %s 2>&1 | FileCheck %s
@@ -16,6 +17,7 @@
 // CHECK: f64 3 4 3.5 4 13
 // CHECK-NEXT: f32 40 2.5
 // CHECK-NEXT: masks true false false true
+// CHECK-NEXT: bits 2 32770
 // CHECK-NEXT: twice 6 8
 
 import core::simd;
@@ -38,6 +40,10 @@ fn main() -> i32 {
   let big = r > splat(3.5f64);
   let all_set : <4 x bool> = splat(true);
   println!("masks {} {} {} {}", big.any(), big.all(), (r > splat(9.0f64)).any(), all_set.all());
+  let mut wide : <16 x f32> = splat(0.0f32);
+  wide[1] = 2.0f32;
+  wide[15] = 2.0f32;
+  println!("bits {} {}", big.to_bitmask(), (wide > splat(1.0f32)).to_bitmask());
   let twice = scale(r, splat(2.0f64));
   println!("twice {} {}", twice[0], twice[1]);
   return 0;
