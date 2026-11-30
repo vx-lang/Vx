@@ -1782,57 +1782,79 @@ impl Session {
 
   // ---- Bit-blasting ----
 
-  // The `n` bits that start at `at` in `bits`.
-  fn bits_at(self : &Session, at : i32, n : i32) -> Vec<i32> {
-    let mut v = Vec<i32>::new();
-    for i in 0..n {
-      v.push(self.bits.get(at + i));
+  // Bit `i` of an operand: the literal at `at + i` in `bits`, negated when `neg` is true. An
+  // operand at -1 is false in each bit.
+  fn operand(self : &Session, at : i32, neg : bool, i : i32) -> i32 {
+    if at < 0 {
+      return FALSE_LIT;
     }
-    return v;
+    let l = self.bits.get(at + i);
+    if neg {
+      return -l;
+    }
+    return l;
   }
 
-  // `x + y + carry`, lowest bit first. Bit i adds `t = x_i xor y_i`, the sum `t xor carry`,
-  // and below the top bit the carry `(x_i and y_i) or (t and carry)`.
-  fn add_bits(self : &mut Session, x : &Vec<i32>, y : &Vec<i32>, carry_in : i32) -> Vec<i32> {
-    let w = x.len();
-    let mut out = Vec<i32>::new();
+  // Pushes `x + y + carry` in `w` bits, lowest first, onto `bits`, and returns where it starts.
+  // `x` and `y` are operands. Bit i adds `t = x_i xor y_i`, the sum `t xor carry`, and below the
+  // top bit the carry `(x_i and y_i) or (t and carry)`.
+  fn add_bits(self : &mut Session, xa : i32, xneg : bool, ya : i32, yneg : bool, carry_in : i32, w : i32) -> i32 {
+    let start = self.bits.len();
     let mut carry = carry_in;
     for i in 0..w {
-      let t = self.xor_gate(x.get(i), y.get(i));
-      out.push(self.xor_gate(t, carry));
+      let x = self.operand(xa, xneg, i);
+      let y = self.operand(ya, yneg, i);
+      let t = self.xor_gate(x, y);
+      let sum = self.xor_gate(t, carry);
+      self.bits.push(sum);
       if i + 1 < w {
-        let g = self.and_gate(x.get(i), y.get(i));
+        let g = self.and_gate(x, y);
         let p = self.and_gate(t, carry);
         carry = self.or_gate(g, p);
       }
     }
-    return out;
+    return start;
   }
 
-  // `x < y` as unsigned numbers. From the lowest bit up:
-  // `less = (-x_i and y_i) or (-(x_i xor y_i) and less)`.
-  fn less_bits(self : &mut Session, x : &Vec<i32>, y : &Vec<i32>) -> i32 {
+  // `x < y` for the `w` bits at `xa` and `ya`, as unsigned numbers, from the lowest bit up:
+  // `less = (-x_i and y_i) or (-(x_i xor y_i) and less)`. When `signed` is true, the top bits are
+  // negated first, so the top bit counts below zero.
+  fn less_bits(self : &mut Session, xa : i32, ya : i32, w : i32, signed : bool) -> i32 {
     let mut less = FALSE_LIT;
-    for i in 0..x.len() {
-      let d = self.xor_gate(x.get(i), y.get(i));
-      let l = self.and_gate(-x.get(i), y.get(i));
+    for i in 0..w {
+      let flip = signed && i == w - 1;
+      let x = self.operand(xa, flip, i);
+      let y = self.operand(ya, flip, i);
+      let d = self.xor_gate(x, y);
+      let l = self.and_gate(-x, y);
       let m = self.and_gate(-d, less);
       less = self.or_gate(l, m);
     }
     return less;
   }
 
-  // `x == y`: the AND of `-(x_i xor y_i)`, from the lowest bit up.
-  fn equal_bits(self : &mut Session, x : &Vec<i32>, y : &Vec<i32>) -> i32 {
+  // `x == y` for the `w` bits at `xa` and `ya`: the AND of `-(x_i xor y_i)`, from the lowest bit up.
+  fn equal_bits(self : &mut Session, xa : i32, ya : i32, w : i32) -> i32 {
     let mut r = TRUE_LIT;
-    for i in 0..x.len() {
-      let d = self.xor_gate(x.get(i), y.get(i));
+    for i in 0..w {
+      let x = self.bits.get(xa + i);
+      let y = self.bits.get(ya + i);
+      let d = self.xor_gate(x, y);
       r = self.and_gate(r, -d);
     }
     return r;
   }
 
-  // Bit-blasts term `t`, and returns where its bits start in `bits`. A Bool has one bit.
+  // Pushes the `n` bits at `at` onto `bits` again.
+  fn copy_bits(self : &mut Session, at : i32, n : i32) -> void {
+    for i in 0..n {
+      let l = self.bits.get(at + i);
+      self.bits.push(l);
+    }
+  }
+
+  // Bit-blasts term `t`, and returns where its bits start in `bits`. A Bool has one bit. The bits
+  // of the arguments are read where they are, and the bits of `t` are pushed after them.
   fn blast(self : &mut Session, t : i32) -> i32 {
     let done = self.memo.get(t);
     if done >= 0 {
@@ -1841,35 +1863,32 @@ impl Session {
     let k = self.kind(t);
     let w = self.width(t);
     // The arguments first, left to right.
-    let mut at = Vec<i32>::new();
-    let mut size = Vec<i32>::new();
-    for i in 0..3 {
-      let a = self.arg(t, i);
-      if a >= 0 {
-        at.push(self.blast(a));
-        let aw = self.width(a);
-        size.push(if aw == 0 {
-          1
-        } else {
-          aw
-        });
-      }
-    }
-    let mut x = Vec<i32>::new();
-    let mut y = Vec<i32>::new();
-    let mut z = Vec<i32>::new();
-    if at.len() > 0 {
-      x = self.bits_at(at.get(0), size.get(0));
-    }
-    if at.len() > 1 {
-      y = self.bits_at(at.get(1), size.get(1));
-    }
-    if at.len() > 2 {
-      z = self.bits_at(at.get(2), size.get(2));
-    }
+    let a0 = self.arg(t, 0);
+    let a1 = self.arg(t, 1);
+    let a2 = self.arg(t, 2);
+    let sa = if a0 >= 0 {
+      self.blast(a0)
+    } else {
+      -1
+    };
+    let sb = if a1 >= 0 {
+      self.blast(a1)
+    } else {
+      -1
+    };
+    let sc = if a2 >= 0 {
+      self.blast(a2)
+    } else {
+      -1
+    };
+    let wa = if a0 >= 0 {
+      self.width(a0)
+    } else {
+      0
+    };
     let p = self.param(t, 0);
     let q = self.param(t, 1);
-    let mut out = Vec<i32>::new();
+    let mut start = self.bits.len();
     if k == T_NAME {
       let n = if w == 0 {
         1
@@ -1879,158 +1898,159 @@ impl Session {
       let f = self.fixed.get(p);
       for i in 0..n {
         if f == -1 {
-          out.push(self.sat.new_var());
+          let v = self.sat.new_var();
+          self.bits.push(v);
         } else if self.fixed_bit(f, i) {
-          out.push(TRUE_LIT);
+          self.bits.push(TRUE_LIT);
         } else {
-          out.push(FALSE_LIT);
+          self.bits.push(FALSE_LIT);
         }
       }
     } else if k == T_BOOL {
-      out.push(if p == 1 {
+      self.bits.push(if p == 1 {
         TRUE_LIT
       } else {
         FALSE_LIT
       });
     } else if k == T_BITS {
       for i in 0..w {
-        out.push(if self.const_bits.get(p + i) == 1i8 {
+        self.bits.push(if self.const_bits.get(p + i) == 1i8 {
           TRUE_LIT
         } else {
           FALSE_LIT
         });
       }
     } else if k == T_NOT {
-      out.push(-x.get(0));
-    } else if k == T_AND {
-      out.push(self.and_gate(x.get(0), y.get(0)));
-    } else if k == T_OR {
-      out.push(self.or_gate(x.get(0), y.get(0)));
-    } else if k == T_XOR {
-      out.push(self.xor_gate(x.get(0), y.get(0)));
-    } else if k == T_IMPLIES {
-      out.push(self.or_gate(-x.get(0), y.get(0)));
-    } else if k == T_EQ {
-      if self.width(self.arg(t, 0)) == 0 {
-        out.push(-self.xor_gate(x.get(0), y.get(0)));
+      let x = self.bits.get(sa);
+      self.bits.push(-x);
+    } else if k == T_AND || k == T_OR || k == T_XOR || k == T_IMPLIES {
+      let x = self.bits.get(sa);
+      let y = self.bits.get(sb);
+      let mut r = 0;
+      if k == T_AND {
+        r = self.and_gate(x, y);
+      } else if k == T_OR {
+        r = self.or_gate(x, y);
+      } else if k == T_XOR {
+        r = self.xor_gate(x, y);
       } else {
-        out.push(self.equal_bits(&x, &y));
+        r = self.or_gate(-x, y);
       }
+      self.bits.push(r);
+    } else if k == T_EQ {
+      let mut r = 0;
+      if wa == 0 {
+        let x = self.bits.get(sa);
+        let y = self.bits.get(sb);
+        r = -self.xor_gate(x, y);
+      } else {
+        r = self.equal_bits(sa, sb, wa);
+      }
+      self.bits.push(r);
     } else if k == T_ITE {
-      for i in 0..y.len() {
-        out.push(self.ite_gate(x.get(0), y.get(i), z.get(i)));
+      let n = if w == 0 {
+        1
+      } else {
+        w
+      };
+      let c = self.bits.get(sa);
+      for i in 0..n {
+        let x = self.bits.get(sb + i);
+        let y = self.bits.get(sc + i);
+        let r = self.ite_gate(c, x, y);
+        self.bits.push(r);
       }
     } else if k == T_BVNOT {
       for i in 0..w {
-        out.push(-x.get(i));
+        let x = self.bits.get(sa + i);
+        self.bits.push(-x);
       }
-    } else if k == T_BVAND {
+    } else if k == T_BVAND || k == T_BVOR || k == T_BVXOR {
       for i in 0..w {
-        out.push(self.and_gate(x.get(i), y.get(i)));
-      }
-    } else if k == T_BVOR {
-      for i in 0..w {
-        out.push(self.or_gate(x.get(i), y.get(i)));
-      }
-    } else if k == T_BVXOR {
-      for i in 0..w {
-        out.push(self.xor_gate(x.get(i), y.get(i)));
+        let x = self.bits.get(sa + i);
+        let y = self.bits.get(sb + i);
+        let mut r = 0;
+        if k == T_BVAND {
+          r = self.and_gate(x, y);
+        } else if k == T_BVOR {
+          r = self.or_gate(x, y);
+        } else {
+          r = self.xor_gate(x, y);
+        }
+        self.bits.push(r);
       }
     } else if k == T_BVNEG {
       // `-x` is `0 + not x + 1`.
-      let mut zero = Vec<i32>::new();
-      let mut inverse = Vec<i32>::new();
-      for i in 0..w {
-        zero.push(FALSE_LIT);
-        inverse.push(-x.get(i));
-      }
-      out = self.add_bits(&zero, &inverse, TRUE_LIT);
+      start = self.add_bits(-1, false, sa, true, TRUE_LIT, w);
     } else if k == T_BVADD {
-      out = self.add_bits(&x, &y, FALSE_LIT);
+      start = self.add_bits(sa, false, sb, false, FALSE_LIT, w);
     } else if k == T_BVSUB {
       // `x - y` is `x + not y + 1`.
-      let mut inverse = Vec<i32>::new();
-      for i in 0..w {
-        inverse.push(-y.get(i));
-      }
-      out = self.add_bits(&x, &inverse, TRUE_LIT);
+      start = self.add_bits(sa, false, sb, true, TRUE_LIT, w);
     } else if k == T_BVMUL {
       // For each bit i of y that is not false, add `x << i` with each bit ANDed with y_i.
+      let mut acc = self.bits.len();
       for _i in 0..w {
-        out.push(FALSE_LIT);
+        self.bits.push(FALSE_LIT);
       }
       for i in 0..w {
-        let b = y.get(i);
+        let b = self.bits.get(sb + i);
         if b == FALSE_LIT {
           continue;
         }
-        let mut row = Vec<i32>::new();
+        let row = self.bits.len();
         for j in 0..w {
           if j < i {
-            row.push(FALSE_LIT);
+            self.bits.push(FALSE_LIT);
           } else {
-            row.push(self.and_gate(b, x.get(j - i)));
+            let x = self.bits.get(sa + j - i);
+            let r = self.and_gate(b, x);
+            self.bits.push(r);
           }
         }
-        out = self.add_bits(&out, &row, FALSE_LIT);
+        acc = self.add_bits(acc, false, row, false, FALSE_LIT, w);
       }
-    } else if k == T_BVULT {
-      out.push(self.less_bits(&x, &y));
-    } else if k == T_BVSLT {
-      // As signed numbers, the top bit counts below zero: flip it and compare unsigned.
-      let n = x.len();
-      let top_x = -x.get(n - 1);
-      let top_y = -y.get(n - 1);
-      x.set(n - 1, top_x);
-      y.set(n - 1, top_y);
-      out.push(self.less_bits(&x, &y));
+      start = acc;
+    } else if k == T_BVULT || k == T_BVSLT {
+      let r = self.less_bits(sa, sb, wa, k == T_BVSLT);
+      self.bits.push(r);
     } else if k == T_CONCAT {
-      for i in 0..y.len() {
-        out.push(y.get(i));
-      }
-      for i in 0..x.len() {
-        out.push(x.get(i));
-      }
+      let wb = self.width(a1);
+      self.copy_bits(sb, wb);
+      self.copy_bits(sa, wa);
     } else if k == T_EXTRACT {
-      for i in q..(p + 1) {
-        out.push(x.get(i));
-      }
+      // Bits q to p of the argument are already in `bits`, one after another.
+      start = sa + q;
     } else if k == T_ZERO_EXTEND || k == T_SIGN_EXTEND {
-      let n = x.len();
-      for i in 0..n {
-        out.push(x.get(i));
-      }
+      self.copy_bits(sa, wa);
       let fill = if k == T_ZERO_EXTEND {
         FALSE_LIT
       } else {
-        x.get(n - 1)
+        self.bits.get(sa + wa - 1)
       };
       for _i in 0..p {
-        out.push(fill);
+        self.bits.push(fill);
       }
     } else if k == T_REPEAT {
       for _r in 0..p {
-        for i in 0..x.len() {
-          out.push(x.get(i));
-        }
+        self.copy_bits(sa, wa);
       }
-    } else if k == T_ROTATE_LEFT {
-      // Bit i of the result is bit i - p of x.
+    } else if k == T_ROTATE_LEFT || k == T_ROTATE_RIGHT {
+      // Bit i of a rotation to the left by p is bit i - p of x.
       for i in 0..w {
-        out.push(x.get((i - p + w) % w));
-      }
-    } else if k == T_ROTATE_RIGHT {
-      for i in 0..w {
-        out.push(x.get((i + p) % w));
+        let from = if k == T_ROTATE_LEFT {
+          (i - p + w) % w
+        } else {
+          (i + p) % w
+        };
+        let x = self.bits.get(sa + from);
+        self.bits.push(x);
       }
     } else if k == T_BVCOMP {
-      out.push(self.equal_bits(&x, &y));
+      let r = self.equal_bits(sa, sb, wa);
+      self.bits.push(r);
     } else {
       panic("Session::blast: unknown term. This is a bug in std::algo::smt.");
-    }
-    let start = self.bits.len();
-    for i in 0..out.len() {
-      self.bits.push(out.get(i));
     }
     self.memo.set(t, start);
     return start;
