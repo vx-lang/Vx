@@ -261,6 +261,54 @@ Vec<T> {
     return self.len;
   }
 
+  /// How many elements the buffer has room for before it has to grow.
+  pub fn capacity(self : &Vec<T>) -> i32
+  ensures !frees(self)
+  {
+    return self.capacity;
+  }
+
+  /// Makes room for at least `extra` more elements, so that the next `extra` pushes do not grow
+  /// the buffer. When the buffer grows, its capacity at least doubles. Any raw pointer or
+  /// reference taken from this vector is invalidated by a growth.
+  ///
+  /// # Panics
+  ///
+  /// When `extra` is negative, or when the length would not fit in an `i32`.
+  pub fn reserve(self : &mut Vec<T>, extra : i32) -> void {
+    let needed = (self.len as i64) + (extra as i64);
+    if extra < 0 || needed > 2147483647i64 {
+      panic("Vec: reserve got a negative count, or a length that does not fit in an i32");
+    }
+    if needed > self.capacity as i64 {
+      let doubled = (self.capacity as i64) * 2;
+      let mut new_cap = needed;
+      if doubled > needed && doubled <= 2147483647i64 {
+        new_cap = doubled;
+      }
+      let ptr : *mut i8 = self.data;
+      self.data = vec_grow(ptr, self.capacity as i64, new_cap, sizeof<T>());
+      self.capacity = new_cap as i32;
+    }
+  }
+
+  /// Sets the length to `len`, after the caller wrote the elements up to `len` into the buffer
+  /// through `as_mut_ptr`.
+  ///
+  /// Unsafe because each element below `len` must hold a value. A shorter length does not drop
+  /// the elements it leaves out.
+  ///
+  /// # Panics
+  ///
+  /// When `len` is negative or more than the capacity.
+  pub unsafe fn set_len(self : &mut Vec<T>, len : i32) -> void {
+    if len < 0 || len > self.capacity {
+      panic("Vec: set_len got a length below 0 or above the capacity");
+    }
+    unsafe { assume initialized(self.data, len as i64); }
+    self.len = len;
+  }
+
   /// Whether the vector has no elements.
   pub fn is_empty(self : &Vec<T>) -> bool
   ensures !frees(self)
