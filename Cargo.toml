@@ -120,6 +120,14 @@ path = "src/bin/parallel_demo.rs"
 test = false
 bench = false
 
+# Checks an LRAT proof that a formula has no solution. The tests of the checker are in
+# src/hir/lrat.rs.
+[[bin]]
+name = "vx-lrat-check"
+path = "src/bin/vx-lrat-check.rs"
+test = false
+bench = false
+
 [profile.release]
 strip = "debuginfo"      # Strip debuginfo but keep symbols for dynamic linking
 lto = "thin"      # Thin LTO drops dead LLVM code without taking 10 minutes to link

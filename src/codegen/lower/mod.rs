@@ -613,6 +613,93 @@ fn variant_tag(
     }
 }
 
+/// An `i1` that is true when `value`, an enum of type `ty`, holds the variant `ordinal`. An enum
+/// with no tag holds the variant that its null pointer stands for when its pointer is null.
+pub(crate) fn emit_variant_test<'c>(
+    gen: &MeliorGenerator<'c>,
+    block: &melior::ir::Block<'c>,
+    value: Value<'c, 'c>,
+    ty: melior::ir::Type<'c>,
+    ordinal: i64,
+) -> Result<Value<'c, 'c>, LowerError> {
+    let text = ty.to_string();
+    let extract = |position: &[i64],
+                   result: melior::ir::Type<'c>|
+     -> Result<Value<'c, 'c>, LowerError> {
+        let op = OperationBuilder::new("llvm.extractvalue", gen.loc())
+            .add_operands(&[value])
+            .add_results(&[result])
+            .add_attributes(&[(
+                Identifier::new(gen.context, "position"),
+                melior::ir::attribute::DenseI64ArrayAttribute::new(gen.context, position).into(),
+            )])
+            .build()?;
+        Ok(block.append_operation(op).result(0)?.into())
+    };
+    let (stored, expected, predicate) = match gen.tagless_null_variant(&text) {
+        Some(null) => {
+            // The slot is the pointer, or a `Box` or a `NonNull` that holds it.
+            let slots = crate::codegen::lower::expr::enum_payload_slot_texts(&text);
+            let position: &[i64] = match slots.first().map(String::as_str) {
+                Some("ptr" | "!llvm.ptr") => &[0],
+                _ => &[0, 0],
+            };
+            let pointer = extract(position, gen.ptr_ty)?;
+            let zero = block
+                .append_operation(
+                    OperationBuilder::new("llvm.mlir.zero", gen.loc())
+                        .add_results(&[gen.ptr_ty])
+                        .build()?,
+                )
+                .result(0)?
+                .into();
+            // `eq` is 0 and `ne` is 1, for `llvm.icmp` as for `arith.cmpi`.
+            let predicate = if ordinal == null as i64 { 0 } else { 1 };
+            let cmp = OperationBuilder::new("llvm.icmp", gen.loc())
+                .add_operands(&[pointer, zero])
+                .add_results(&[gen.i1_ty])
+                .add_attributes(&[(
+                    Identifier::new(gen.context, "predicate"),
+                    IntegerAttribute::new(gen.i64_ty, predicate).into(),
+                )])
+                .build()?;
+            return Ok(block.append_operation(cmp).result(0)?.into());
+        }
+        None if text == "i32" => (value, ordinal, 0),
+        None => (extract(&[0], gen.i32_ty)?, ordinal, 0),
+    };
+    let expected = block
+        .append_operation(
+            OperationBuilder::new("arith.constant", gen.loc())
+                .add_results(&[gen.i32_ty])
+                .add_attributes(&[(
+                    Identifier::new(gen.context, "value"),
+                    IntegerAttribute::new(gen.i32_ty, expected).into(),
+                )])
+                .build()?,
+        )
+        .result(0)?
+        .into();
+    let cmp = OperationBuilder::new("arith.cmpi", gen.loc())
+        .add_operands(&[stored, expected])
+        .add_results(&[gen.i1_ty])
+        .add_attributes(&[(
+            Identifier::new(gen.context, "predicate"),
+            IntegerAttribute::new(gen.i64_ty, predicate).into(),
+        )])
+        .build()?;
+    Ok(block.append_operation(cmp).result(0)?.into())
+}
+
+/// The field of an enum's payload at `position`: after the tag, in an enum that has one.
+pub(crate) fn enum_payload_field(
+    gen: &MeliorGenerator<'_>,
+    enum_ty_text: &str,
+    position: usize,
+) -> usize {
+    position + usize::from(gen.tagless_null_variant(enum_ty_text).is_none())
+}
+
 /// A scalar type spelled plainly, so a mangled name can be split on `_` without guessing.
 fn is_plain_scalar(text: &str) -> bool {
     parse_scalar_type(text).is_some()
@@ -851,6 +938,7 @@ pub fn generate_match_chain<'c>(
     match_val: melior::ir::Value<'c, 'c>,
     _match_ty: melior::ir::Type<'c>,
     matched_reference: Option<&MatchedReference<'c>>,
+    scrutinee_ty: Option<&syntax::Type>,
     block: melior::ir::BlockRef<'c, 'c>,
     merge_block: melior::ir::BlockRef<'c, 'c>,
     value_ty: Option<melior::ir::Type<'c>>,
@@ -904,52 +992,8 @@ pub fn generate_match_chain<'c>(
 
     let cond_val = match &arm.pattern {
         Pattern::EnumVariant(enum_name, variant_name, _) => {
-            let i32_ty = melior::ir::r#type::IntegerType::new(gen.context, 32).into();
             let tag_val = variant_tag(gen, enum_name, variant_name)?;
-
-            let tag_op = block.append_operation(
-                OperationBuilder::new("arith.constant", gen.loc())
-                    .add_results(&[i32_ty])
-                    .add_attributes(&[(
-                        Identifier::new(gen.context, "value"),
-                        IntegerAttribute::new(i32_ty, tag_val).into(),
-                    )])
-                    .build()?,
-            );
-            let tag = tag_op.result(0)?.into();
-
-            let actual_tag = if _match_ty.to_string() == "i32" {
-                match_val
-            } else {
-                let extract_tag_op = block.append_operation(
-                    OperationBuilder::new("llvm.extractvalue", gen.loc())
-                        .add_operands(&[match_val])
-                        .add_results(&[i32_ty])
-                        .add_attributes(&[(
-                            Identifier::new(gen.context, "position"),
-                            melior::ir::attribute::DenseI64ArrayAttribute::new(gen.context, &[0])
-                                .into(),
-                        )])
-                        .build()?,
-                );
-                extract_tag_op.result(0)?.into()
-            };
-
-            let cmp_op = block.append_operation(
-                OperationBuilder::new("arith.cmpi", gen.loc())
-                    .add_operands(&[actual_tag, tag])
-                    .add_results(&[melior::ir::r#type::IntegerType::new(gen.context, 1).into()])
-                    .add_attributes(&[(
-                        Identifier::new(gen.context, "predicate"),
-                        IntegerAttribute::new(
-                            melior::ir::r#type::IntegerType::new(gen.context, 64).into(),
-                            0, // eq
-                        )
-                        .into(),
-                    )])
-                    .build()?,
-            );
-            cmp_op.result(0)?.into()
+            emit_variant_test(gen, &block, match_val, _match_ty, tag_val)?
         }
         // A scalar literal arm (`0 => …`, `1 => …`) over a number scrutinee: compare the
         // scrutinee against the literal with the same `arith.cmpi eq` shape as the enum-tag path,
@@ -1055,7 +1099,7 @@ pub fn generate_match_chain<'c>(
                             Identifier::new(gen.context, "rawConstantIndices"),
                             melior::ir::attribute::DenseI32ArrayAttribute::new(
                                 gen.context,
-                                &[0, position as i32 + 1],
+                                &[0, enum_payload_field(gen, &opt_ty_str, position) as i32],
                             )
                             .into(),
                         ),
@@ -1081,8 +1125,16 @@ pub fn generate_match_chain<'c>(
                 gen.env.insert(name.to_string().into(), (slot, gen.ptr_ty));
                 continue;
             }
-            // The Vx type of the name, so a later `transfer` of it knows where its data is.
-            match crate::codegen::lower::expr::variant_payload_type(gen, en, vn, position, None) {
+            // The Vx type of the name, so a later `transfer` of it knows where its data is, and a
+            // call of a closure knows its signature. `Option::Some(g)` names no type arguments,
+            // so they come from the scrutinee.
+            let matched_ty = match scrutinee_ty {
+                Some(syntax::Type::Borrow { inner, .. }) => Some(inner.as_ref()),
+                other => other,
+            };
+            match crate::codegen::lower::expr::variant_payload_type(
+                gen, en, vn, position, matched_ty,
+            ) {
                 Some(ty) => gen.ast_env.insert(name.to_string().into(), ty),
                 None => gen.ast_env.remove(name.as_ref()),
             };
@@ -1101,7 +1153,7 @@ pub fn generate_match_chain<'c>(
                     Identifier::new(gen.context, "position"),
                     melior::ir::attribute::DenseI64ArrayAttribute::new(
                         gen.context,
-                        &[position as i64 + 1],
+                        &[enum_payload_field(gen, &opt_ty_str, position) as i64],
                     )
                     .into(),
                 )])
@@ -1243,6 +1295,7 @@ pub fn generate_match_chain<'c>(
         match_val,
         _match_ty,
         matched_reference,
+        scrutinee_ty,
         else_block,
         merge_block,
         value_ty,

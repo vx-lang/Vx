@@ -1,0 +1,109 @@
+//===- arena.vx - Vx Standard Library ------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `Arena<T>` holds many values of one type that go away together, as the arenas of Rust's
+// `la-arena` and `id-arena` crates do. `alloc` puts a value in the arena and gives its
+// `ArenaRef<T>`, a small index that is `Copy`. A value can hold the `ArenaRef`s of other values,
+// so a tree or a graph lives in one buffer, with no allocation for each value. `clear` drops
+// every value at once and keeps the memory for the next ones.
+import core::option;
+import std::vec;
+
+/// The place of a value in an `Arena<T>`. Each `alloc` gives the next one.
+///
+/// An `ArenaRef` is an index, so it holds no borrow of its arena. With another arena, or after
+/// `clear`, it gives the value at the same index, or it stops the program when there is none. It
+/// never reads memory outside an arena.
+struct ArenaRef<T> {
+  index : i32,
+}
+
+impl<T> Copy for ArenaRef<T> {}
+
+impl<T> ArenaRef<T> {
+  /// The index of the value: 0 for the first `alloc` after `new` or `clear`.
+  pub fn index(self : ArenaRef<T>) -> i32 {
+    return self.index;
+  }
+}
+
+/// Stops the program for an `ArenaRef` with no value. The message stays in this function, out of
+/// `get` and `get_mut`, so that LLVM can inline them.
+fn arena_has_no_value(index : i32, len : i32) -> ! {
+  eprintln!("Arena: no value at index {}: the arena holds {} values", index, len);
+  panic("Arena: no value at this ArenaRef");
+}
+
+/// Values of type `T`, in one buffer that grows as it needs.
+struct Arena<T> {
+  values : Vec<T>,
+}
+
+impl<T> Arena<T> {
+  /// An empty arena.
+  pub fn new() -> Arena<T> {
+    return Arena<T> {
+      values : Vec<T>::new()
+    };
+  }
+
+  /// An empty arena with room for `capacity` values before it has to grow.
+  pub fn with_capacity(capacity : i32) -> Arena<T> {
+    return Arena<T> {
+      values : Vec<T>::with_capacity(capacity)
+    };
+  }
+
+  /// Puts `value` in the arena and gives its place.
+  pub fn alloc(self : &mut Arena<T>, value : T) -> ArenaRef<T> {
+    let index = self.values.len();
+    self.values.push(value);
+    return ArenaRef<T> {
+      index : index
+    };
+  }
+
+  /// The value at `r`.
+  ///
+  /// # Panics
+  ///
+  /// When the arena has no value at `r`.
+  pub fn get(self : &Arena<T>, r : ArenaRef<T>) -> &T {
+    if r.index >= self.values.len() {
+      arena_has_no_value(r.index, self.values.len());
+    }
+    return self.values.get_ref(r.index);
+  }
+
+  /// The value at `r`, to change it.
+  ///
+  /// # Panics
+  ///
+  /// When the arena has no value at `r`.
+  pub fn get_mut(self : &mut Arena<T>, r : ArenaRef<T>) -> &mut T {
+    if r.index >= self.values.len() {
+      arena_has_no_value(r.index, self.values.len());
+    }
+    return &mut self.values[r.index];
+  }
+
+  /// How many values the arena holds.
+  pub fn len(self : &Arena<T>) -> i32 {
+    return self.values.len();
+  }
+
+  /// Whether the arena holds no value.
+  pub fn is_empty(self : &Arena<T>) -> bool {
+    return self.values.is_empty();
+  }
+
+  /// Drops every value. The memory stays, so the next values need no allocation until there
+  /// are more of them than before.
+  pub fn clear(self : &mut Arena<T>) -> void {
+    self.values.clear();
+  }
+}

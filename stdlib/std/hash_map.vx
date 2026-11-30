@@ -5,6 +5,18 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
+// `HashMap<K, V>`, a map from keys to values written in Vx, and the older maps from `i32` keys
+// that the Rust core owns.
+import core::cmp;
+import core::hash;
+import core::hash::traits;
+import core::marker;
+import core::mem;
+import core::option;
+import core::panic;
+import std::alloc;
+import std::vec;
+
 extern {
   /// An empty map from `i32` to `i32`, owned by the Rust core.
   pub fn vx_hash_map_new_i32_i32() -> *mut i8;
@@ -37,4 +49,394 @@ extern {
   pub fn vx_hash_map_len_i32_f32(ptr : *mut i8) -> i32;
   /// Release the map.
   pub fn vx_hash_map_drop_i32_f32(ptr : *mut i8) -> i32;
+
+  /// A random number for a seed of one `HashMap`. Two calls give different numbers.
+  pkg fn vx_hash_map_seed() -> u64;
+}
+
+// Each slot has a control byte. A slot that never held a key has `MAP_EMPTY`, and a search stops
+// at a group that has one. A slot whose key was removed has `MAP_DELETED`, and a search goes on
+// past it. A slot with a key has the top 7 bits of the hash of the key, so its top bit is 0.
+const MAP_EMPTY : u8 = 255u8;
+const MAP_DELETED : u8 = 128u8;
+// The control bytes of 8 slots that never held a key.
+const MAP_EMPTY_GROUP : u64 = 18446744073709551615u64;
+// The bit 0 and the bit 7 of each of the 8 bytes of a group.
+const MAP_LOW_BITS : u64 = 72340172838076673u64;
+const MAP_HIGH_BITS : u64 = 9259542123273814144u64;
+
+// A key and its value, in one slot of the table.
+struct MapEntry<K, V> {
+  key : K,
+  value : V,
+}
+
+/// A map from keys to values, as Rust's `HashMap`. A key type needs `Hash` and `Eq`.
+///
+/// The table has a power-of-2 number of groups of 8 slots. One `u64` holds the 8 control bytes of
+/// a group. A control byte tells if its slot has a key. For a slot with a key, it also holds the
+/// top 7 bits of the hash of the key. So a search compares the 7 bits with all 8 bytes of a group
+/// in a few instructions, and compares a key only where its 7 bits match. A search starts at the
+/// group that the low bits of the hash give. It stops at the key, or at a group with a slot that
+/// never held a key. When 7 of each 8 slots hold a key or held one, the table grows to twice as
+/// many slots. When removes left it at most half full, it is rebuilt at the same size instead.
+///
+/// The hash is `FoldHasher`, with two random seeds for each map. So a program cannot know in
+/// advance which keys get the same hash, and keys from a source it does not trust cannot make
+/// the map slow. The order of `keys` and `values` differs from one map to the next.
+struct HashMap<K, V> {
+  // The control bytes, 8 to a `u64`, lowest slot in the lowest byte.
+  ctrl : *mut u64,
+  // `groups * 8` slots. Only a slot whose control byte has a top bit of 0 holds a value.
+  entries : *mut MapEntry<K, V>,
+  groups : i32,
+  len : i32,
+  // How many keys can go in slots that never held one, before the table grows.
+  growth_left : i32,
+  seed0 : u64,
+  seed1 : u64,
+}
+
+// A `HashMap` owns its keys and values, so it crosses tasks as they do.
+unsafe impl<K : Send, V : Send> Send for HashMap<K, V> {}
+unsafe impl<K : Sync, V : Sync> Sync for HashMap<K, V> {}
+
+// The top 7 bits of a hash, which the control byte of a slot with a key holds.
+fn map_tag(h : u64) -> u64 {
+  return h >> 57u64;
+}
+
+// A bit 7 for each byte of `group` that is `tag`. A byte just above a match can also show as a
+// match, so a match is a slot to check, not a slot that holds the key.
+fn map_match_tag(group : u64, tag : u64) -> u64 {
+  let x = group ^ (tag * MAP_LOW_BITS);
+  return (x - MAP_LOW_BITS) & (x ^ MAP_EMPTY_GROUP) & MAP_HIGH_BITS;
+}
+
+// A bit 7 for each byte of `group` that is `MAP_EMPTY`: only that byte has its bits 7 and 6 set.
+fn map_match_empty(group : u64) -> u64 {
+  return group & (group << 1u64) & MAP_HIGH_BITS;
+}
+
+// A bit 7 for each byte of `group` that is `MAP_EMPTY` or `MAP_DELETED`.
+fn map_match_free(group : u64) -> u64 {
+  return group & MAP_HIGH_BITS;
+}
+
+// The hash of `key` with the seeds of a map.
+fn map_hash<K : Hash>(key : &K, seed0 : u64, seed1 : u64) -> u64 {
+  let mut h = FoldHasher::with_seeds(seed0, seed1);
+  let _hashed = key.hash(&mut h);
+  return h.finish();
+}
+
+// The slot in its group of the lowest bit 7 that is set in `bits`.
+fn map_lowest(bits : u64) -> i32 {
+  return (bits.trailing_zeros() >> 3u64) as i32;
+}
+
+impl<K : Hash + Eq, V> HashMap<K, V> {
+  /// An empty map.
+  pub fn new() -> HashMap<K, V> {
+    return HashMap<K, V>::with_capacity(0);
+  }
+
+  /// An empty map that holds `n` keys before it grows.
+  pub fn with_capacity(n : i32) -> HashMap<K, V> {
+    let seed0 = unsafe { vx_hash_map_seed() };
+    let seed1 = unsafe { vx_hash_map_seed() };
+    return HashMap<K, V>::with_seeds(n, seed0, seed1);
+  }
+
+  // An empty map with given seeds. A map that grows keeps its seeds, so a hash stays valid.
+  fn with_seeds(n : i32, seed0 : u64, seed1 : u64) -> HashMap<K, V> {
+    let mut groups = 1;
+    while groups * 7 < n {
+      groups = groups * 2;
+    }
+    let ctrl : *mut u64 = vec_alloc(8, groups as i64);
+    for g in 0..groups {
+      unsafe { ctrl[g] = MAP_EMPTY_GROUP; }
+    }
+    let entries : *mut MapEntry<K, V> = vec_alloc(sizeof<MapEntry<K, V>>(), (groups as i64) * 8);
+    return HashMap<K, V> {
+      ctrl : ctrl,
+      entries : entries,
+      groups : groups,
+      len : 0,
+      growth_left : groups * 7,
+      seed0 : seed0,
+      seed1 : seed1,
+    };
+  }
+
+  /// How many keys the map holds.
+  pub fn len(self : &HashMap<K, V>) -> i32 {
+    return self.len;
+  }
+
+  /// True when the map holds no key.
+  pub fn is_empty(self : &HashMap<K, V>) -> bool {
+    return self.len == 0;
+  }
+
+  // The control byte of slot `i`.
+  fn ctrl_byte(self : &HashMap<K, V>, i : i32) -> u8 {
+    let group = unsafe { self.ctrl[i >> 3] };
+    return (group >> (((i & 7) * 8) as u64)) as u8;
+  }
+
+  fn set_ctrl_byte(self : &mut HashMap<K, V>, i : i32, byte : u8) -> void {
+    let shift = ((i & 7) * 8) as u64;
+    unsafe {
+      let group = self.ctrl[i >> 3];
+      self.ctrl[i >> 3] = (group & ((255u64 << shift) ^ MAP_EMPTY_GROUP)) | ((byte as u64) << shift);
+    }
+  }
+
+  // The slot that holds `key`. When no slot does, -1 minus the first slot on the search path of
+  // `h` that holds no key, where `key` can go.
+  fn find(self : &HashMap<K, V>, key : &K, h : u64) -> i32 {
+    let mask = self.groups - 1;
+    let tag = map_tag(h);
+    let mut g = (h as i32) & mask;
+    let mut stride = 0;
+    let mut free = -1;
+    loop {
+      let group = unsafe { self.ctrl[g] };
+      let mut m = map_match_tag(group, tag);
+      while m != 0u64 {
+        let i = g * 8 + map_lowest(m);
+        if unsafe { self.entries[i].key.eq(key) } {
+          return i;
+        }
+        m = m & (m - 1u64);
+      }
+      let f = map_match_free(group);
+      if free < 0 && f != 0u64 {
+        free = g * 8 + map_lowest(f);
+      }
+      if map_match_empty(group) != 0u64 {
+        return -1 - free;
+      }
+      // Groups 1, 2, 3, .. apart. With a power-of-2 number of groups, this visits each group.
+      stride = stride + 1;
+      g = (g + stride) & mask;
+    }
+  }
+
+  // The first slot on the search path of `h` that holds no key.
+  fn free_slot(self : &HashMap<K, V>, h : u64) -> i32 {
+    let mask = self.groups - 1;
+    let mut g = (h as i32) & mask;
+    let mut stride = 0;
+    let mut f = map_match_free(unsafe { self.ctrl[g] });
+    while f == 0u64 {
+      stride = stride + 1;
+      g = (g + stride) & mask;
+      f = map_match_free(unsafe { self.ctrl[g] });
+    }
+    return g * 8 + map_lowest(f);
+  }
+
+  // A new table for the keys, with twice as many slots when more than half of them hold a key,
+  // and as many when not, which clears the slots of removed keys. Each key moves to its place in
+  // the new table.
+  fn grow(self : &mut HashMap<K, V>) -> void {
+    let mut groups = self.groups;
+    if self.len >= groups * 4 {
+      groups = groups * 2;
+    }
+    let mut bigger = HashMap<K, V>::with_seeds(groups * 7, self.seed0, self.seed1);
+    for g in 0..self.groups {
+      let mut full = map_match_free(unsafe { self.ctrl[g] }) ^ MAP_HIGH_BITS;
+      while full != 0u64 {
+        let entry : MapEntry<K, V> = unsafe {
+          vec_take(self.entries, g * 8 + map_lowest(full))
+        };
+        let h = map_hash(&entry.key, self.seed0, self.seed1);
+        let i = bigger.free_slot(h);
+        bigger.set_ctrl_byte(i, map_tag(h) as u8);
+        unsafe { bigger.entries[i] = entry; }
+        full = full & (full - 1u64);
+      }
+      // The keys of this group moved, so the old table must not drop them.
+      unsafe { self.ctrl[g] = MAP_EMPTY_GROUP; }
+    }
+    bigger.len = self.len;
+    bigger.growth_left = bigger.growth_left - self.len;
+    // The old table holds no key now, so dropping it only releases its memory.
+    let _old = replace(self, bigger);
+  }
+
+  // Puts a key that the map does not hold in slot `i`, which `find` gave, and gives its slot.
+  fn put_new(self : &mut HashMap<K, V>, i0 : i32, key : K, value : V, h : u64) -> i32 {
+    let mut i = i0;
+    if self.ctrl_byte(i) == MAP_EMPTY {
+      if self.growth_left == 0 {
+        self.grow();
+        i = self.free_slot(h);
+      }
+      self.growth_left = self.growth_left - 1;
+    }
+    self.set_ctrl_byte(i, map_tag(h) as u8);
+    unsafe { self.entries[i] = MapEntry<K, V> { key : key, value : value }; }
+    self.len = self.len + 1;
+    return i;
+  }
+
+  /// A reference to the value of `key`, or `None`.
+  pub fn get(self : &HashMap<K, V>, key : &K) -> Option<&V> {
+    let i = self.find(key, map_hash(key, self.seed0, self.seed1));
+    if i < 0 {
+      return Option<&V>::None();
+    }
+    return Option<&V>::Some(unsafe { &self.entries[i].value });
+  }
+
+  /// A mutable reference to the value of `key`, or `None`.
+  pub fn get_mut(self : &mut HashMap<K, V>, key : &K) -> Option<&mut V> {
+    let i = self.find(key, map_hash(key, self.seed0, self.seed1));
+    if i < 0 {
+      return Option<&mut V>::None();
+    }
+    return Option<&mut V>::Some(unsafe { &mut self.entries[i].value });
+  }
+
+  /// True when the map holds `key`.
+  pub fn contains_key(self : &HashMap<K, V>, key : &K) -> bool {
+    return self.find(key, map_hash(key, self.seed0, self.seed1)) >= 0;
+  }
+
+  /// Puts `value` under `key`, and gives the value that was there, or `None`. A key that the
+  /// map holds already keeps its first copy, as in Rust.
+  pub fn insert(self : &mut HashMap<K, V>, key : K, value : V) -> Option<V> {
+    let h = map_hash(&key, self.seed0, self.seed1);
+    // Through a shared borrow, since `find` stores nothing.
+    let i = (&*self).find(&key, h);
+    if i < 0 {
+      let _slot = self.put_new(-1 - i, key, value, h);
+      return Option<V>::None();
+    }
+    return Option<V>::Some(replace(unsafe { &mut self.entries[i].value }, value));
+  }
+
+  /// A mutable reference to the value of `key`. When the map does not hold `key`, it puts
+  /// `value` under it first. `*m.get_or_insert(k, 0) += 1` counts `k`.
+  pub fn get_or_insert(self : &mut HashMap<K, V>, key : K, value : V) -> &mut V {
+    let h = map_hash(&key, self.seed0, self.seed1);
+    let mut i = (&*self).find(&key, h);
+    if i < 0 {
+      i = self.put_new(-1 - i, key, value, h);
+    }
+    return unsafe { &mut self.entries[i].value };
+  }
+
+  /// Takes `key` and its value out of the map, and gives the value, or `None`.
+  pub fn remove(self : &mut HashMap<K, V>, key : &K) -> Option<V> {
+    let i = self.find(key, map_hash(key, self.seed0, self.seed1));
+    if i < 0 {
+      return Option<V>::None();
+    }
+    // A search stops at the first group with a slot that never held a key, so no search goes
+    // past a group that has one. In such a group, the slot can be one that never held a key.
+    // In a full group, a search for a key after it must go on, so the slot is marked.
+    if map_match_empty(unsafe { self.ctrl[i >> 3] }) != 0u64 {
+      self.set_ctrl_byte(i, MAP_EMPTY);
+      self.growth_left = self.growth_left + 1;
+    } else {
+      self.set_ctrl_byte(i, MAP_DELETED);
+    }
+    self.len = self.len - 1;
+    let entry : MapEntry<K, V> = unsafe { vec_take(self.entries, i) };
+    return Option<V>::Some(entry.value);
+  }
+
+  /// An iterator over references to the keys, in no particular order.
+  pub fn keys(self : &HashMap<K, V>) -> MapKeys<K, V> {
+    return MapKeys<K, V> {
+      map : self, at : 0
+    };
+  }
+
+  /// An iterator over references to the values, in the order of `keys`.
+  pub fn values(self : &HashMap<K, V>) -> MapValues<K, V> {
+    return MapValues<K, V> {
+      map : self, at : 0
+    };
+  }
+}
+
+impl<K, V> Drop for HashMap<K, V> {
+  /// Drop each key and value, then release the table.
+  fn drop(self : &mut HashMap<K, V>) -> void {
+    if needs_drop<MapEntry<K, V>>() {
+      for g in 0..self.groups {
+        let mut full = map_match_free(unsafe { self.ctrl[g] }) ^ MAP_HIGH_BITS;
+        while full != 0u64 {
+          let entry : MapEntry<K, V> = unsafe {
+            vec_take(self.entries, g * 8 + map_lowest(full))
+          };
+          drop(entry);
+          full = full & (full - 1u64);
+        }
+      }
+    }
+    let ctrl : *mut i8 = self.ctrl;
+    unsafe { dealloc(ctrl, vec_align()) };
+    if sizeof<MapEntry<K, V>>() > 0 {
+      let entries : *mut i8 = self.entries;
+      unsafe { dealloc(entries, vec_align()) };
+    }
+  }
+}
+
+// The first slot from `at` on that holds a key, or `groups * 8`.
+fn map_next_full<K, V>(map : &HashMap<K, V>, at : i32) -> i32 {
+  let n = map.groups * 8;
+  let mut i = at;
+  while i < n && ((unsafe { map.ctrl[i >> 3] } >> (((i & 7) * 8) as u64)) & 128u64) != 0u64 {
+    i = i + 1;
+  }
+  return i;
+}
+
+/// An iterator over the keys of a map. `HashMap::keys` makes one.
+struct MapKeys<K, V> {
+  map : &HashMap<K, V>,
+  at : i32,
+}
+
+impl<K, V> Iterator for MapKeys<K, V> {
+  type Item = &K;
+
+  fn next(self : &mut MapKeys<K, V>) -> Option<&K> {
+    let i = map_next_full(self.map, self.at);
+    if i >= self.map.groups * 8 {
+      self.at = i;
+      return Option<&K>::None();
+    }
+    self.at = i + 1;
+    return Option<&K>::Some(unsafe { &self.map.entries[i].key });
+  }
+}
+
+/// An iterator over the values of a map. `HashMap::values` makes one.
+struct MapValues<K, V> {
+  map : &HashMap<K, V>,
+  at : i32,
+}
+
+impl<K, V> Iterator for MapValues<K, V> {
+  type Item = &V;
+
+  fn next(self : &mut MapValues<K, V>) -> Option<&V> {
+    let i = map_next_full(self.map, self.at);
+    if i >= self.map.groups * 8 {
+      self.at = i;
+      return Option<&V>::None();
+    }
+    self.at = i + 1;
+    return Option<&V>::Some(unsafe { &self.map.entries[i].value });
+  }
 }

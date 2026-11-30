@@ -47,6 +47,11 @@ struct Cancelled;
 #[derive(Debug)]
 struct BadAddress;
 
+/// The error of a bind to a chosen local address before a connect, with the error number of
+/// the system.
+#[derive(Debug)]
+pub struct CannotBind(pub i32);
+
 impl std::fmt::Display for Cancelled {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("the wait was cancelled")
@@ -59,8 +64,26 @@ impl std::fmt::Display for BadAddress {
     }
 }
 
+impl std::fmt::Display for CannotBind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the bind to the local address failed with error {}",
+            self.0
+        )
+    }
+}
+
 impl std::error::Error for Cancelled {}
 impl std::error::Error for BadAddress {}
+impl std::error::Error for CannotBind {}
+
+/// The error number of a failed bind, when `e` is a `CannotBind`.
+pub fn bind_error(e: &std::io::Error) -> Option<i32> {
+    e.get_ref()
+        .and_then(|x| x.downcast_ref::<CannotBind>())
+        .map(|b| b.0)
+}
 
 /// The status that a network call of `std/net.vx` gives for `e`: a number below 0 for each
 /// error that `NetError` names, or the error number of the system. `std/net.vx` reads the same
@@ -73,6 +96,9 @@ pub fn net_status(e: &std::io::Error) -> i32 {
     }
     if inner.is_some_and(|x| x.is::<BadAddress>()) {
         return -2;
+    }
+    if inner.is_some_and(|x| x.is::<CannotBind>()) {
+        return -7;
     }
     match e.kind() {
         K::ConnectionRefused => -3,
@@ -194,7 +220,7 @@ pub unsafe extern "C" fn vx_net_lookup_host(
 pub fn connect(addr: &str) -> std::io::Result<std::net::TcpStream> {
     let mut last = std::io::Error::other(BadAddress);
     for a in lookup(addr)? {
-        match connect_to(a) {
+        match connect_to(a, None) {
             Ok(stream) => return Ok(stream),
             Err(e) => last = e,
         }
@@ -202,7 +228,28 @@ pub fn connect(addr: &str) -> std::io::Result<std::net::TcpStream> {
     Err(last)
 }
 
-fn connect_to(addr: std::net::SocketAddr) -> std::io::Result<std::net::TcpStream> {
+/// Connects to `addr` as `connect` does, from the local address `local`, written as `ip:port`.
+/// Port 0 lets the system choose the port. It tries each address of `addr` with each address of
+/// `local` of the same family. A failed bind gives a `CannotBind`, and so does an `addr` with no
+/// address of the family of `local`.
+pub fn connect_from(addr: &str, local: &str) -> std::io::Result<std::net::TcpStream> {
+    let locals = lookup(local)?;
+    let mut last = std::io::Error::other(CannotBind(libc::EAFNOSUPPORT));
+    for a in lookup(addr)? {
+        for l in locals.iter().filter(|l| l.is_ipv4() == a.is_ipv4()) {
+            match connect_to(a, Some(*l)) {
+                Ok(stream) => return Ok(stream),
+                Err(e) => last = e,
+            }
+        }
+    }
+    Err(last)
+}
+
+fn connect_to(
+    addr: std::net::SocketAddr,
+    local: Option<std::net::SocketAddr>,
+) -> std::io::Result<std::net::TcpStream> {
     let (family, storage, len) = socket_address(addr);
     let fd = unsafe { libc::socket(family, libc::SOCK_STREAM, 0) };
     if fd < 0 {
@@ -212,6 +259,15 @@ fn connect_to(addr: std::net::SocketAddr) -> std::io::Result<std::net::TcpStream
     let stream = unsafe { <std::net::TcpStream as std::os::fd::FromRawFd>::from_raw_fd(fd) };
     unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
     stream.set_nonblocking(true)?;
+    if let Some(local) = local {
+        let (_, local_storage, local_len) = socket_address(local);
+        if unsafe { libc::bind(fd, (&raw const local_storage).cast(), local_len) } != 0 {
+            let e = std::io::Error::last_os_error();
+            return Err(std::io::Error::other(CannotBind(
+                e.raw_os_error().unwrap_or(0),
+            )));
+        }
+    }
     let started = unsafe { libc::connect(fd, (&raw const storage).cast(), len) };
     if started == 0 {
         return Ok(stream);

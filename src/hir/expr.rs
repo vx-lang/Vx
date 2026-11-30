@@ -480,7 +480,8 @@ impl<'a> TypeChecker<'a> {
             // A printed place (a variable, a field, `*r` or `v[i]`) is only read, so it can be
             // printed again. Any other argument is checked as before, so `b.take()` still moves `b`.
             Expr::Print(p) => {
-                for arg in &mut p.args {
+                let precisions = p.precisions.clone();
+                for (i, arg) in p.args.iter_mut().enumerate() {
                     let read = matches!(
                         arg,
                         Expr::Identifier(_)
@@ -489,12 +490,16 @@ impl<'a> TypeChecker<'a> {
                             | Expr::IndexAccess(_)
                     );
                     let ty = self.check_expr_type_flag(arg, consume && !read);
+                    if precisions.get(i).copied().flatten().is_some() {
+                        self.check_print_precision_operand(arg, &ty);
+                    }
                     Self::prepare_print_operand(arg, &ty);
                 }
                 Type::Scalar(ElementType::I32) // Assuming print returns 0 as i32 for C compatibility
             }
             Expr::Println(p) => {
-                for arg in &mut p.args {
+                let precisions = p.precisions.clone();
+                for (i, arg) in p.args.iter_mut().enumerate() {
                     let read = matches!(
                         arg,
                         Expr::Identifier(_)
@@ -503,6 +508,9 @@ impl<'a> TypeChecker<'a> {
                             | Expr::IndexAccess(_)
                     );
                     let ty = self.check_expr_type_flag(arg, consume && !read);
+                    if precisions.get(i).copied().flatten().is_some() {
+                        self.check_print_precision_operand(arg, &ty);
+                    }
                     Self::prepare_print_operand(arg, &ty);
                 }
                 Type::Scalar(ElementType::I32)

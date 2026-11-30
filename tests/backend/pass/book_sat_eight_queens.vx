@@ -1,0 +1,124 @@
+//===- book_sat_eight_queens.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A program of the book chapter on SAT (www/book/src/sat-solving.md): eight queens on a chess
+// board, with no two in one row, column or diagonal. It prints the first solution, then blocks
+// each solution with a clause and counts them all. There are 92.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}. . . . . . . Q{{$}}
+// CHECK-NEXT: {{^}}. Q . . . . . .{{$}}
+// CHECK-NEXT: {{^}}. . . . Q . . .{{$}}
+// CHECK-NEXT: {{^}}. . Q . . . . .{{$}}
+// CHECK-NEXT: {{^}}Q . . . . . . .{{$}}
+// CHECK-NEXT: {{^}}. . . . . . Q .{{$}}
+// CHECK-NEXT: {{^}}. . . Q . . . .{{$}}
+// CHECK-NEXT: {{^}}. . . . . Q . .{{$}}
+// CHECK-NEXT: {{^}}92 solutions{{$}}
+
+// ANCHOR: program
+import std::algo::sat;
+import std::vec;
+
+const N : i32 = 8;
+
+// The variable that is true when a queen stands on row `r` and column `c`.
+fn square(r : i32, c : i32) -> i32 {
+  return r * N + c + 1;
+}
+
+// Adds "at most one of `lits` is true": a clause "not x or not y" for each pair.
+fn at_most_one(s : &mut Solver, lits : &Vec<i32>) -> void {
+  for i in 0..lits.len() {
+    for j in (i + 1)..lits.len() {
+      let mut pair = Vec<i32>::new();
+      pair.push(-lits.get(i));
+      pair.push(-lits.get(j));
+      s.add_clause(&pair);
+    }
+  }
+}
+
+fn print_board(s : &Solver) -> void {
+  for r in 0..N {
+    for c in 0..N {
+      if c > 0 {
+        print!(" ");
+      }
+      if s.value(square(r, c)) {
+        print!("Q");
+      } else {
+        print!(".");
+      }
+    }
+    println!("");
+  }
+}
+
+fn main() -> i32 {
+  let mut s = Solver::new();
+  for r in 0..N {
+    // Each row has a queen, and at most one.
+    let mut row = Vec<i32>::new();
+    for c in 0..N {
+      row.push(square(r, c));
+    }
+    s.add_clause(&row);
+    at_most_one(&mut s, &row);
+  }
+  for c in 0..N {
+    let mut column = Vec<i32>::new();
+    for r in 0..N {
+      column.push(square(r, c));
+    }
+    at_most_one(&mut s, &column);
+  }
+  // Along one diagonal, r - c is the same. Along one antidiagonal, r + c is the same.
+  for d in (1 - N)..N {
+    let mut diagonal = Vec<i32>::new();
+    for r in 0..N {
+      if r - d >= 0 && r - d < N {
+        diagonal.push(square(r, r - d));
+      }
+    }
+    at_most_one(&mut s, &diagonal);
+  }
+  for e in 0..(2 * N - 1) {
+    let mut antidiagonal = Vec<i32>::new();
+    for r in 0..N {
+      if e - r >= 0 && e - r < N {
+        antidiagonal.push(square(r, e - r));
+      }
+    }
+    at_most_one(&mut s, &antidiagonal);
+  }
+  let mut count = 0;
+  loop {
+    match s.solve() {
+      Answer::Sat => {},
+      _ => {
+        break;
+      }
+    }
+    count += 1;
+    if count == 1 {
+      print_board(&s);
+    }
+    // Block this solution: at least one of its queens must stand somewhere else.
+    let mut block = Vec<i32>::new();
+    for v in 1..(N * N + 1) {
+      if s.value(v) {
+        block.push(-v);
+      }
+    }
+    s.add_clause(&block);
+  }
+  println!("{} solutions", count);
+  return 0;
+}
+// ANCHOR_END: program

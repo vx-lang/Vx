@@ -41,6 +41,17 @@ pub fn mlir_scalar(elem: &ElementType) -> Option<&'static str> {
     })
 }
 
+/// The operation that turns an integer of type `elem` into an `index`. An unsigned integer needs
+/// `arith.index_castui`, because `arith.index_cast` copies the top bit into the new bits, so
+/// `200u8` became -56.
+pub fn index_cast_op(elem: &ElementType) -> &'static str {
+    if elem.is_unsigned_int() {
+        "arith.index_castui"
+    } else {
+        "arith.index_cast"
+    }
+}
+
 /// The MLIR spelling of `<N x T>`: `vector<NxT>`. `None` when the element has no MLIR spelling
 /// (a generic), which is the same condition that makes a scalar of it decline.
 pub fn mlir_vector(elem: &ElementType, lanes: usize) -> Option<String> {
