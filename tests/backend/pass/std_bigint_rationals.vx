@@ -1,0 +1,203 @@
+//===- std_bigint_rationals.vx - Vx Compiler -----------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `Rational` of `std::bigint` against fractions that Python computed: lowest terms with a
+// positive denominator, arithmetic, `floor` and `ceil`, comparison, and a fraction of numbers
+// above 2^64. The last line checks arithmetic rules on random fractions.
+//
+// EXPECT: lowest=-3/2; zero=0;
+// EXPECT: sum=5/6; difference=0;
+// EXPECT: product=-1/2; quotient=-2;
+// EXPECT: 7/2: floor=3 ceil=4;
+// EXPECT: -7/2: floor=-4 ceil=-3;
+// EXPECT: 3: floor=3 ceil=3;
+// EXPECT: compare=less equal less greater;
+// EXPECT: eq=true false is_zero=true false is_negative=true false;
+// EXPECT: is_integer=true true false;
+// EXPECT: big=9223372036854775809/9223372036854775808;
+// EXPECT: parts=-3 2 abs=3/2; negate=3/2; signum=-1;
+// EXPECT: random: pairs=200 wrong=0;
+import core::cmp;
+import std::bigint;
+import std::string;
+
+fn fraction(n : i64, d : i64) -> Rational {
+  return Rational::new(&BigInt::from_i64(n), &BigInt::from_i64(d));
+}
+
+fn show(label : *const i8, x : &Rational) -> void {
+  print!(label);
+  print!("=");
+  print!(x.to_string().as_c_str());
+  print!(";");
+}
+
+fn show_rounding(x : &Rational) -> void {
+  print!(x.to_string().as_c_str());
+  print!(": floor=");
+  print!(x.floor().to_string().as_c_str());
+  print!(" ceil=");
+  print!(x.ceil().to_string().as_c_str());
+  print!(";\n");
+}
+
+fn show_order(o : Ordering) -> void {
+  match o {
+    Ordering::Less => {
+      print!("less");
+    },
+    Ordering::Equal => {
+      print!("equal");
+    },
+    Ordering::Greater => {
+      print!("greater");
+    }
+  }
+}
+
+// The next number of a linear congruential generator.
+fn next_random(state : &mut u64) -> u64 {
+  *state = *state * 6364136223846793005u64 + 1442695040888963407u64;
+  return *state;
+}
+
+// A number of one or two limbs with a random sign.
+fn random_bigint(state : &mut u64) -> BigInt {
+  let base = BigInt::from_u64(4294967296u64);
+  let mut n = BigInt::from_u64(next_random(state) >> 32u64);
+  if (next_random(state) >> 63u64) == 1u64 {
+    n = n.mul(&base).add(&BigInt::from_u64(next_random(state) >> 40u64));
+  }
+  if (next_random(state) >> 63u64) == 1u64 {
+    n = n.negate();
+  }
+  return n;
+}
+
+fn random_fraction(state : &mut u64) -> Rational {
+  let n = random_bigint(state);
+  let mut d = random_bigint(state);
+  if d.is_zero() {
+    d = BigInt::from_i64(3i64);
+  }
+  return Rational::new(&n, &d);
+}
+
+// Whether `x` is in lowest terms with a positive denominator.
+fn is_lowest(x : &Rational) -> bool {
+  let one = BigInt::from_i64(1i64);
+  return x.numerator().gcd(&x.denominator()).eq(&one) || (x.is_zero() && x.denominator().eq(&one));
+}
+
+// The number of rules that fail on `pairs` random pairs of fractions.
+fn check_random_pairs(pairs : i32) -> i32 {
+  let mut state : u64 = 777u64;
+  let mut wrong = 0;
+  let one = Rational::from_i64(1i64);
+  for _i in 0..pairs {
+    let a = random_fraction(&mut state);
+    let b = random_fraction(&mut state);
+    let sum = a.add(&b);
+    if !sum.sub(&b).eq(&a) || !is_lowest(&sum) || sum.denominator().is_negative() {
+      wrong += 1;
+    }
+    if !b.is_zero() && !a.mul(&b).div(&b).eq(&a) {
+      wrong += 1;
+    }
+    // floor(a) <= a < floor(a) + 1, and ceil(a) is floor(a) + 1 unless a is an integer.
+    let floor = Rational::from_bigint(&a.floor());
+    let ceil = Rational::from_bigint(&a.ceil());
+    if floor.cmp(&a) == Ordering::Greater || floor.add(&one).cmp(&a) != Ordering::Greater {
+      wrong += 1;
+    }
+    if a.is_integer() != ceil.eq(&floor) || (!a.is_integer() && !ceil.eq(&floor.add(&one))) {
+      wrong += 1;
+    }
+    // The order of a and b is the sign of a - b.
+    let sign = a.sub(&b).signum();
+    let order = a.cmp(&b);
+    if (sign < 0) != (order == Ordering::Less) || (sign == 0) != (order == Ordering::Equal) {
+      wrong += 1;
+    }
+  }
+  return wrong;
+}
+
+fn main() -> i32 {
+  let lowest = fraction(6i64, -4i64);
+  show("lowest", &lowest);
+  print!(" ");
+  show("zero", &fraction(0i64, -5i64));
+  print!("\n");
+  let half = fraction(1i64, 2i64);
+  show("sum", &half.add(&fraction(1i64, 3i64)));
+  print!(" ");
+  show("difference", &half.sub(&half));
+  print!("\n");
+  show("product", &fraction(-3i64, 4i64).mul(&fraction(2i64, 3i64)));
+  print!(" ");
+  show("quotient", &half.div(&fraction(-1i64, 4i64)));
+  print!("\n");
+  show_rounding(&fraction(7i64, 2i64));
+  show_rounding(&fraction(-7i64, 2i64));
+  show_rounding(&Rational::from_i64(3i64));
+
+  print!("compare=");
+  show_order(fraction(-1i64, 2i64).cmp(&fraction(1i64, 3i64)));
+  print!(" ");
+  show_order(fraction(2i64, 4i64).cmp(&half));
+  print!(" ");
+  show_order(fraction(1i64, 3i64).cmp(&half));
+  print!(" ");
+  show_order(fraction(-1i64, 3i64).cmp(&fraction(-1i64, 2i64)));
+  print!(";\n");
+
+  print!("eq=");
+  print(fraction(2i64, 4i64).eq(&half));
+  print!(" ");
+  print(half.eq(&fraction(1i64, 3i64)));
+  print!(" is_zero=");
+  print(half.sub(&half).is_zero());
+  print!(" ");
+  print(half.is_zero());
+  print!(" is_negative=");
+  print(lowest.is_negative());
+  print!(" ");
+  print(half.is_negative());
+  print!(";\n");
+
+  print!("is_integer=");
+  print(fraction(4i64, 2i64).is_integer());
+  print!(" ");
+  print(fraction(0i64, -5i64).is_integer());
+  print!(" ");
+  print(half.is_integer());
+  print!(";\n");
+
+  let pow64 = BigInt::from_u64(18446744073709551615u64).add(&BigInt::from_i64(1i64));
+  let above = Rational::new(&pow64.add(&BigInt::from_i64(1i64)), &pow64);
+  show("big", &above.add(&Rational::new(&BigInt::from_i64(1i64), &pow64)));
+  print!("\n");
+
+  print!("parts=");
+  print!(lowest.numerator().to_string().as_c_str());
+  print!(" ");
+  print!(lowest.denominator().to_string().as_c_str());
+  print!(" ");
+  show("abs", &lowest.abs());
+  print!(" ");
+  show("negate", &lowest.negate());
+  print!(" signum=");
+  print(lowest.signum());
+  print!(";\n");
+
+  let wrong = check_random_pairs(200);
+  print!("random: pairs=200 wrong=");
+  print(wrong);
+  print!(";\n");
+  return 0;
+}

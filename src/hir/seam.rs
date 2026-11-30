@@ -299,13 +299,20 @@ pub fn check_seam_buffers(
     }
 }
 
-/// A persistent z3 process, reused across every seam in a compilation. The spawn and
-/// preamble are paid **once** (`new`); each obligation is one `(push)`/`(check-sat)`/
-/// `(pop)` round-trip (`check`/`check_buffers`), so the per-seam cost the compiler
-/// reports is solving time, not process-startup time. If z3 is absent the solver is
-/// `unavailable` and every obligation fails open (Accept), matching `prover.rs`.
+/// A persistent solver, reused across every seam in a compilation: a z3 process, or a session of
+/// the solver written in Vx when `VX_SOLVER=vx`. The start and the preamble are paid **once**
+/// (`new`); each obligation is one `(push)`/`(check-sat)`/`(pop)` round-trip
+/// (`check`/`check_buffers`), so the per-seam cost the compiler reports is solving time, not
+/// startup time. If the solver cannot start, each obligation reports that it was not verified.
 pub struct Solver {
-    pipe: Option<Pipe>,
+    backend: Backend,
+}
+
+enum Backend {
+    /// A z3 process, or none when z3 could not start.
+    Z3(Option<Pipe>),
+    /// A session of the solver written in Vx, or why it could not start.
+    Vx(Result<crate::hir::vx_solver::Session, String>),
 }
 
 struct Pipe {
@@ -317,13 +324,51 @@ struct Pipe {
 /// Echoed after each obligation so the reader knows the solver's reply is complete.
 const SENTINEL: &str = "<<SEAM-DONE>>";
 
+/// The solver written in Vx gives an LRAT proof of each `unsat` answer, which vxc checks.
+const VX_PREAMBLE: &str = "(set-option :produce-proofs true)\n";
+
 impl Solver {
-    /// Spawn the persistent solver and install the one-time preamble. Never fails here:
-    /// if z3 cannot be started the solver is unavailable, and `query` reports each obligation
-    /// as undischarged rather than certifying it (Vx#374).
+    /// The solver that `VX_SOLVER` chooses: the one written in Vx for `vx`, else z3. Never fails
+    /// here: if the solver cannot be started, `query` reports each obligation as undischarged
+    /// rather than certifying it (Vx#374).
     pub fn new() -> Self {
+        if crate::hir::vx_solver::chosen() {
+            Self::vx()
+        } else {
+            Self::z3()
+        }
+    }
+
+    /// A z3 process, whatever `VX_SOLVER` says.
+    pub fn z3() -> Self {
         Solver {
-            pipe: Self::start().ok(),
+            backend: Backend::Z3(Self::start().ok()),
+        }
+    }
+
+    /// A session of the solver written in Vx, whatever `VX_SOLVER` says. vxc checks each of its
+    /// answers with `bv_check`.
+    pub fn vx() -> Self {
+        match crate::hir::vx_solver::library_path() {
+            Ok(path) => Self::vx_at(&path),
+            Err(e) => Solver {
+                backend: Backend::Vx(Err(e)),
+            },
+        }
+    }
+
+    /// A session of the solver written in Vx, from the library at `path`.
+    pub fn vx_at(path: &std::path::Path) -> Self {
+        let session = crate::hir::vx_solver::Session::open_at(path).and_then(|mut s| {
+            let reply = s.run(&format!("{PREAMBLE}{VX_PREAMBLE}"));
+            if reply.is_empty() {
+                Ok(s)
+            } else {
+                Err(format!("the solver did not take the preamble: {reply}"))
+            }
+        });
+        Solver {
+            backend: Backend::Vx(session),
         }
     }
 
@@ -350,8 +395,16 @@ impl Solver {
     /// Run one obligation body (state + goal) inside a fresh assertion scope. Returns
     /// `(violable, model)`; an unavailable solver is an error, not a verdict (Vx#374).
     fn query(&mut self, body: &str) -> Result<(bool, String), String> {
+        match &mut self.backend {
+            Backend::Z3(pipe) => Self::query_z3(pipe, body),
+            Backend::Vx(Ok(session)) => Self::query_vx(session, body),
+            Backend::Vx(Err(e)) => Err(crate::hir::solver::vx_missing_message(e)),
+        }
+    }
+
+    fn query_z3(pipe: &mut Option<Pipe>, body: &str) -> Result<(bool, String), String> {
         use std::io::{BufRead, Write};
-        let pipe = match &mut self.pipe {
+        let pipe = match pipe {
             Some(p) => p,
             None => {
                 // `(false, _)` here means "not violable", i.e. the seam is safe -- so an
@@ -397,6 +450,67 @@ impl Solver {
             Some(v) => Ok((v, model)),
             None => Err("no sat/unsat from z3".into()),
         }
+    }
+
+    /// The solver written in Vx answers the commands of `body` before its `check-sat`. vxc then
+    /// checks the answer: for `sat`, the values of every name in scope, and for `unsat`, the LRAT
+    /// proof against the clauses of its own bit-blaster. An answer that does not pass is an
+    /// error, so the obligation is reported as not verified.
+    fn query_vx(
+        session: &mut crate::hir::vx_solver::Session,
+        body: &str,
+    ) -> Result<(bool, String), String> {
+        use crate::hir::bv_check;
+        let Some((commands, _)) = body.split_once("(check-sat)") else {
+            return Err("a seam obligation has no check-sat".into());
+        };
+        // The commands in the session, as the checker reads them.
+        let in_scope = format!("{PREAMBLE}{VX_PREAMBLE}(push 1)\n{commands}");
+        let answer = session.run(&format!("(push 1)\n{commands}(check-sat)\n"));
+        let result = match answer.trim() {
+            "sat" => bv_check::Query::parse(&in_scope)
+                .map_err(|e| format!("vxc could not read its own query: {e}"))
+                .and_then(|q| {
+                    let names: Vec<&str> = q.names().collect();
+                    let values = session.run(&format!("(get-value ({}))\n", names.join(" ")));
+                    bv_check::check_sat(&in_scope, &values)
+                        .map_err(|e| {
+                            format!(
+                                "the solver written in Vx answered sat, and its values do not \
+                                 pass the check of vxc: {e:?}"
+                            )
+                        })
+                        .map(|()| {
+                            let model: Vec<&str> = values.lines().map(str::trim).collect();
+                            (true, model.join(" "))
+                        })
+                }),
+            "unsat" => {
+                let proof = session.run("(get-proof)\n");
+                match proof
+                    .strip_prefix("(proof\n")
+                    .and_then(|p| p.strip_suffix(")\n"))
+                {
+                    None => Err(format!(
+                        "the solver written in Vx answered unsat, with no proof: {proof}"
+                    )),
+                    Some(steps) => bv_check::check_unsat(&in_scope, steps)
+                        .map_err(|e| {
+                            format!(
+                                "the solver written in Vx answered unsat, and its proof does \
+                                 not pass the check of vxc: {e:?}"
+                            )
+                        })
+                        .map(|()| (false, String::new())),
+                }
+            }
+            other => Err(format!("the solver written in Vx answered {other}")),
+        };
+        let popped = session.run("(pop 1)\n");
+        if !popped.is_empty() {
+            return Err(format!("the solver written in Vx did not pop: {popped}"));
+        }
+        result
     }
 
     /// Persistent-solver counterpart of [`check_seam`].
@@ -477,7 +591,7 @@ impl Default for Solver {
 
 impl Drop for Solver {
     fn drop(&mut self) {
-        if let Some(pipe) = &mut self.pipe {
+        if let Backend::Z3(Some(pipe)) = &mut self.backend {
             use std::io::Write;
             // Best-effort clean shutdown; ignore errors (process may already be gone).
             let _ = pipe.stdin.write_all(b"(exit)\n");
@@ -650,6 +764,191 @@ mod tests {
             "[bench] marginal per-seam over {n} obligations (warm, persistent solver): \
              min={min:.1}us median={median:.1}us mean={mean:.1}us p99={p99:.1}us"
         );
+    }
+
+    /// The seven obligations of tests/integration_test/seam_uses_the_vx_solver.rs, as (name, state,
+    /// transfer, goal).
+    fn bench_obligations() -> Vec<(&'static str, AbsState, Transfer, String)> {
+        let mp = || AbsState {
+            cells: vec![
+                ("data".into(), Cell::constant(42)),
+                ("flag".into(), Cell::constant(1)),
+            ],
+        };
+        let c = Contract {
+            premise: ("flag".into(), 1),
+            conclusion: ("data".into(), 42),
+        };
+        let buf = || AbsState {
+            cells: vec![("buf".into(), Cell::constant(7))],
+        };
+        let big = |v: u64| AbsState {
+            cells: vec![("x".into(), Cell::constant(v))],
+        };
+        let relaxed = |n: &str| Transfer::Relaxed {
+            published: vec![n.into()],
+        };
+        let consumed = ["buf".to_string()];
+        vec![
+            ("contract_sync", mp(), Transfer::Sync, value_goal_smt(&c)),
+            (
+                "contract_relaxed",
+                mp(),
+                relaxed("data"),
+                value_goal_smt(&c),
+            ),
+            (
+                "buffer_sync",
+                buf(),
+                Transfer::Sync,
+                buffers_goal_smt(&consumed),
+            ),
+            (
+                "buffer_relaxed",
+                buf(),
+                relaxed("buf"),
+                buffers_goal_smt(&consumed),
+            ),
+            (
+                "value70000_sync",
+                big(70_000),
+                Transfer::Sync,
+                value1_goal_smt("x", 70_000),
+            ),
+            (
+                "value70000_relaxed",
+                big(70_000),
+                relaxed("x"),
+                value1_goal_smt("x", 70_000),
+            ),
+            (
+                "valuemax_sync",
+                big(u64::MAX),
+                Transfer::Sync,
+                value1_goal_smt("x", u64::MAX),
+            ),
+        ]
+    }
+
+    fn stats(us: &mut [f64]) -> (f64, f64, f64, f64) {
+        us.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let n = us.len();
+        (us[0], us[n / 2], us[(n as f64 * 0.99) as usize], us[n - 1])
+    }
+
+    #[test]
+    #[ignore = "timing of z3 and the solver written in Vx; benchmarks/smt_solver/run.py runs it"]
+    fn bench_vx_against_z3() {
+        // Prints one `csv,` line for each measurement: kind, solver, what, runs, then the fastest
+        // run, the median, the 99th percentile and the slowest run, in microseconds.
+        // VX_BENCH_ORDER gives the order of the solvers, so that a runner can swap it.
+        let lib = crate::hir::vx_solver::library_path().expect("build the library first");
+        let order = std::env::var("VX_BENCH_ORDER").unwrap_or("z3,vx".into());
+        let n = 1000;
+        for which in order.split(',') {
+            let make = || {
+                if which == "z3" {
+                    Solver::z3()
+                } else {
+                    Solver::vx_at(&lib)
+                }
+            };
+            // The start: a new solver and its first answer.
+            let mut start = Vec::new();
+            for _ in 0..20 {
+                let (name, st, t, goal) = &bench_obligations()[2];
+                let t0 = std::time::Instant::now();
+                let mut s = make();
+                let body = format!("{}{goal}", state_smt(&apply_transfer(st, t)));
+                let _ = s.query(&body).unwrap_or_else(|e| panic!("{name}: {e}"));
+                start.push(t0.elapsed().as_secs_f64() * 1e6);
+                drop(s);
+            }
+            let (min, med, p99, max) = stats(&mut start);
+            println!("csv,start,{which},first_answer,20,{min:.1},{med:.1},{p99:.1},{max:.1}");
+            // Each obligation, warm, in one session.
+            let mut s = make();
+            for (name, st, t, goal) in bench_obligations() {
+                let body = format!("{}{goal}", state_smt(&apply_transfer(&st, &t)));
+                for _ in 0..100 {
+                    let _ = s.query(&body).unwrap_or_else(|e| panic!("{name}: {e}"));
+                }
+                let mut us = Vec::with_capacity(n);
+                let mut violable = false;
+                for _ in 0..n {
+                    let t0 = std::time::Instant::now();
+                    let (v, _) = s.query(&body).unwrap();
+                    us.push(t0.elapsed().as_secs_f64() * 1e6);
+                    violable = v;
+                }
+                let (min, med, p99, max) = stats(&mut us);
+                let answer = if violable { "sat" } else { "unsat" };
+                println!(
+                    "csv,obligation,{which},{name}:{answer},{n},{min:.1},{med:.1},{p99:.1},{max:.1}"
+                );
+            }
+        }
+        // Where the time of the solver written in Vx goes: solving, the text of the values or the
+        // proof (the reply), and the check of vxc.
+        let mut session = crate::hir::vx_solver::Session::open_at(&lib).unwrap();
+        assert!(session.run(&format!("{PREAMBLE}{VX_PREAMBLE}")).is_empty());
+        for (name, st, t, goal) in bench_obligations() {
+            let body = format!("{}{goal}", state_smt(&apply_transfer(&st, &t)));
+            let (commands, _) = body.split_once("(check-sat)").unwrap();
+            let in_scope = format!("{PREAMBLE}{VX_PREAMBLE}(push 1)\n{commands}");
+            let names: Vec<String> = crate::hir::bv_check::Query::parse(&in_scope)
+                .unwrap()
+                .names()
+                .map(str::to_string)
+                .collect();
+            let (mut solve, mut fetch, mut check) = (Vec::new(), Vec::new(), Vec::new());
+            let mut proof_lines = 0;
+            for i in 0..(n + 100) {
+                let t0 = std::time::Instant::now();
+                let answer = session.run(&format!("(push 1)\n{commands}(check-sat)\n"));
+                let t1 = std::time::Instant::now();
+                let (reply, sat) = if answer.trim() == "sat" {
+                    (
+                        session.run(&format!("(get-value ({}))\n", names.join(" "))),
+                        true,
+                    )
+                } else {
+                    (session.run("(get-proof)\n"), false)
+                };
+                let t2 = std::time::Instant::now();
+                if sat {
+                    crate::hir::bv_check::check_sat(&in_scope, &reply).unwrap();
+                } else {
+                    let steps = reply
+                        .strip_prefix("(proof\n")
+                        .and_then(|p| p.strip_suffix(")\n"))
+                        .unwrap();
+                    proof_lines = steps.lines().count();
+                    crate::hir::bv_check::check_unsat(&in_scope, steps).unwrap();
+                }
+                let t3 = std::time::Instant::now();
+                assert!(session.run("(pop 1)\n").is_empty());
+                if i >= 100 {
+                    solve.push((t1 - t0).as_secs_f64() * 1e6);
+                    fetch.push((t2 - t1).as_secs_f64() * 1e6);
+                    check.push((t3 - t2).as_secs_f64() * 1e6);
+                }
+            }
+            let q = crate::hir::bv_check::Query::parse(&in_scope).unwrap();
+            let clauses = q.clauses();
+            let vars = clauses.iter().flatten().map(|l| l.abs()).max().unwrap_or(0);
+            for (part, us) in [
+                ("solve", &mut solve),
+                ("reply", &mut fetch),
+                ("check", &mut check),
+            ] {
+                let (min, med, p99, max) = stats(us);
+                println!(
+                    "csv,split,vx,{name}:{part}:vars={vars}:clauses={}:proof_steps={proof_lines},{n},{min:.1},{med:.1},{p99:.1},{max:.1}",
+                    clauses.len()
+                );
+            }
+        }
     }
 
     #[test]

@@ -176,6 +176,8 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "optimizations/pass/register_tensor_loops_are_unrolled.vx",           // needs --machine
         "optimizations/pass/gpu_kernel_stack_slots_keep_their_order.vx",      // needs --machine
         "optimizations/pass/across_loops_run_in_order_on_the_cpu.vx",         // needs --machine
+        "optimizations/pass/a_multiple_of_fact_on_a_dimension_writes_the_values_it_states.vx", // needs --machine
+        "optimizations/pass/both_code_generators_assume_the_multiple_of_fact_of_a_kernel.vx", // needs --machine
         "optimizations/pass/atomic_adds_in_across_loops.vx",                  // needs --machine
         "optimizations/pass/functions_generic_over_memory.vx",                // needs --machine
         "optimizations/pass/whole_tensor_assignments_write_into_the_destination.vx", // needs --machine
@@ -185,6 +187,7 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "optimizations/pass/float_atomics_in_across_loops.vx",                // needs --machine
         "optimizations/pass/scoped_fences_in_across_loops.vx",                // needs --machine
         "optimizations/pass/reads_only_calls_in_across_loops.vx",             // needs --machine
+        "optimizations/pass/lane_own_tensors_borrowed_as_mut_in_across_loops.vx", // needs --machine
         "optimizations/pass/code_after_the_blocks_runs_in_the_last_pass.vx",  // needs --machine
         "optimizations/pass/gpu_image_keeps_only_the_kernels.vx",             // needs --machine
         "optimizations/pass/across_kernels_that_pass_the_checks.vx",          // needs --machine
@@ -197,8 +200,10 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "optimizations/pass/across_loops_run_in_parallel_on_both_code_generators.vx", // needs --machine
         "optimizations/pass/lane_routines_run_in_parallel_on_both_code_generators.vx", // needs --machine
         "optimizations/pass/lane_sorts_on_the_cpu.vx",                        // needs --machine
+        "optimizations/pass/lane_prefetch_into_the_l2_cache.vx",              // needs --machine
         "optimizations/pass/lane_sorts_on_the_gpu.vx",                        // needs --machine
         "optimizations/pass/values_at_the_start_of_block_code_reach_every_lane.vx", // needs --machine
+        "optimizations/pass/across_loop_calls_the_math_methods_of_f16_and_bf16.vx", // needs --machine
         "optimizations/pass/lane_matmuls_on_the_cpu.vx",                      // needs --machine
         "optimizations/pass/lane_matmuls_on_the_gpu.vx",                      // needs --machine
         "optimizations/pass/matmul_tiles_in_shared_memory_avoid_bank_conflicts.vx", // needs --machine
@@ -214,6 +219,11 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "optimizations/pass/lane_scale_rows_keeps_the_sums_in_registers.vx",  // needs --machine
         "optimizations/pass/lane_matmul_scaled_on_the_cpu.vx",                // needs --machine
         "optimizations/pass/lane_matmul_scaled_on_the_gpu.vx",                // needs --machine
+        "optimizations/pass/lane_matmul_scaled_mxfp4_on_the_cpu.vx",          // needs --machine
+        "optimizations/pass/lane_matmul_scaled_on_tensor_cores.vx",           // needs --machine
+        "optimizations/pass/lane_matmul_scaled_on_tcgen05.vx",                // needs --machine
+        "optimizations/pass/lane_matmul_scaled_in_block_code_on_the_cpu.vx",  // needs --machine
+        "optimizations/pass/lane_matmul_scaled_mxfp4_in_block_code_on_the_cpu.vx", // needs --machine
         "optimizations/pass/a_gpu_kernel_reads_a_borrowed_host_tensor_with_no_copy.vx", // needs --machine
         "optimizations/pass/weights_in_a_struct_reach_the_gpu_with_no_copy.vx", // needs --machine
         "optimizations/pass/lane_copies_check_the_whole_tile_once.vx", // needs --machine
@@ -249,6 +259,8 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         // needs --machine
         "optimizations/pass/apple_gpu_sums_vectors_across_a_simd_group.vx",
         // needs --machine
+        "optimizations/pass/apple_gpu_kernels_for_n_positions_match_one_position.vx",
+        // needs --machine
         "optimizations/pass/nvidia_gpu_short_loops_of_constant_bounds_are_unrolled.vx",
         // split-file
         "optimizations/pass/gpu_only_code_on_the_cpu_with_the_programs_own_write.vx",
@@ -261,6 +273,11 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "optimizations/pass/a_transfer_async_to_a_gpu_copies_in_the_background.vx",
         "optimizations/pass/across_loops_with_auto_schedule_levels_carry_their_level.vx", // needs -f
         "frontend/pass/packages/import_from_a_package.vx", // needs --package
+        // needs --package traits=..
+        "frontend/pass/packages/a_package_that_gets_a_default_method_with_unsafe_has_no_trusted_code.vx",
+        "frontend/pass/jobs_keeps_an_imported_library_flaw_quiet.vx", // needs --std-path
+        // needs --std-path
+        "frontend/pass/unused_functions_with_type_errors_in_the_standard_library.vx",
         // needs --machine
         "optimizations/pass/across_loops_get_a_launch_check_only_when_an_index_may_wrap.vx",
         // needs --machine
@@ -287,7 +304,7 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         // needs --machine
         "optimizations/pass/a_library_for_the_apple_gpu_waits_before_it_returns.vx",
         // needs --machine
-        "optimizations/pass/pub_fns_in_a_program_for_the_apple_gpu_return_without_a_wait.vx",
+        "optimizations/pass/extern_fns_in_a_program_for_the_apple_gpu_return_without_a_wait.vx",
         "optimizations/pass/book_gpu_blocks_and_lanes.vx", // needs --machine
         "optimizations/pass/book_gpu_histogram_with_atomics.vx", // needs --machine
         "optimizations/pass/book_gpu_row_sums_in_shared_memory.vx", // needs --machine
@@ -296,6 +313,9 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "optimizations/pass/std_nn_fp8_kernels_match_loops_on_the_cpu.vx", // needs --machine
         "optimizations/pass/std_nn_moe_kernels_match_loops_on_the_cpu.vx", // needs --machine
         "optimizations/pass/std_nn_q4_kernels_match_loops_on_the_cpu.vx", // needs --machine
+        "optimizations/pass/std_nn_top_k_long_matches_a_loop_on_the_cpu.vx", // needs --machine
+        // needs --machine
+        "optimizations/pass/a_lane_loop_in_a_loop_of_the_block_can_change_its_own_variable.vx",
         // needs --machine
         "optimizations/pass/methods_that_return_a_reference_to_a_tensor_field.vx",
         // needs --machine
@@ -312,6 +332,30 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "optimizations/pass/a_lane_variable_with_the_name_of_a_parameter_for_emit_ptx.vx",
         // needs --machine
         "optimizations/pass/a_kernel_reads_a_parameter_that_the_host_borrows_for_emit_ptx.vx",
+        // needs --machine
+        "optimizations/pass/blocks_write_the_rows_of_disjoint_ranges.vx",
+        // needs --machine
+        "optimizations/pass/disjoint_ranges_check_makes_ranges_for_a_kernel.vx",
+        // needs --machine
+        "optimizations/pass/lanes_write_rows_from_nested_parts_of_the_lane_index.vx",
+        // needs --machine
+        "optimizations/pass/lanes_write_rows_in_two_loops_one_after_another.vx",
+        // needs --machine
+        "optimizations/pass/across_loops_over_usize_and_i64_ranges.vx",
+        // needs --machine
+        "optimizations/pass/lane_matmuls_of_a_tile_in_hbm_give_the_sums.vx",
+        // needs --machine
+        "optimizations/pass/lane_matmuls_load_16_bytes_of_a_row_at_once.vx",
+        // needs --machine
+        "optimizations/pass/lane_matmul_sums_in_memory_reg_stay_in_registers.vx",
+        // needs --machine
+        "optimizations/pass/lane_matmul_sums_that_stay_in_shared_memory.vx",
+        // needs --machine
+        "optimizations/pass/a_gpu_kernel_the_cpu_cannot_run_names_its_function_and_line.vx",
+        // needs --machine
+        "optimizations/pass/a_parallel_loop_that_reads_the_extent_of_a_tensor_that_it_writes_runs_in_parallel.vx",
+        // needs --machine
+        "optimizations/pass/a_tensor_parameter_names_its_run_time_extents.vx",
     ];
     // Each program is its own run of vxc, so the programs run in parallel. `collect` keeps the
     // order of the corpus, so the messages below do not change from run to run.

@@ -688,6 +688,8 @@ pub enum ElementType {
     /// OCP fp4 (E2M1). Blackwell-class tensor cores have it; Hopper does not,
     /// which is the boundary a machine file needs to be able to state.
     F4E2M1,
+    /// OCP E8M0: a power of two from 2^-127 to 2^127, or NaN. It holds the block scales of MXFP4.
+    F8E8M0,
     I4,
     U4,
     I8,
@@ -714,13 +716,26 @@ pub enum ElementType {
 /// `Static` is the common case and `Dyn` the exception, so boxing the expression would cost
 /// an allocation per dimension of every tensor type to shrink the rare `?`.
 #[allow(clippy::large_enum_variant)]
-#[derive(Debug, PartialEq, Clone)]
+#[derive(Debug, Clone)]
 pub enum Dim {
     /// `[2, 3]`, `[N, M]`, `[BATCH * CTX]`: a literal, a const-generic name, or an expression
     /// the checker folds. Everything a dimension could be before `?` existed.
     Static(Expr),
-    /// `?`: the extent is a run-time value. Carries nothing; the rank is the list's length.
-    Dyn,
+    /// `?`: the extent is a run-time value; the rank is the list's length. `?n` also gives the
+    /// extent a name that the function's body and contracts read (`docs/lang/types.md`).
+    Dyn(Option<Symbol>),
+}
+
+/// The name of a run-time extent is not part of its type: `Tensor<f32, [?n]>` is the type
+/// `Tensor<f32, [?]>`, so a tensor of either type fits where the other is asked.
+impl PartialEq for Dim {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Dim::Static(a), Dim::Static(b)) => a == b,
+            (Dim::Dyn(_), Dim::Dyn(_)) => true,
+            _ => false,
+        }
+    }
 }
 
 impl Dim {
@@ -728,7 +743,15 @@ impl Dim {
     pub fn as_static(&self) -> Option<&Expr> {
         match self {
             Dim::Static(e) => Some(e),
-            Dim::Dyn => None,
+            Dim::Dyn(_) => None,
+        }
+    }
+
+    /// The name that `?n` gives a run-time extent.
+    pub fn extent_name(&self) -> Option<&Symbol> {
+        match self {
+            Dim::Dyn(name) => name.as_ref(),
+            Dim::Static(_) => None,
         }
     }
 
@@ -743,9 +766,26 @@ impl Dim {
     pub fn substitute(&self, mapping: &std::collections::HashMap<Symbol, Type>) -> Dim {
         match self {
             Dim::Static(e) => Dim::Static(e.substitute(mapping)),
-            Dim::Dyn => Dim::Dyn,
+            Dim::Dyn(name) => Dim::Dyn(name.clone()),
         }
     }
+}
+
+/// Each `?n` in the tensor types of `params`, in order: the name, the index of the parameter,
+/// and the axis. A parameter's tensor can be behind `&` or `&mut`; the parser refuses a name
+/// anywhere else.
+pub fn extent_names(params: &[(Symbol, Type)]) -> Vec<(Symbol, usize, usize)> {
+    let mut out = Vec::new();
+    for (p, (_, ty)) in params.iter().enumerate() {
+        if let Type::Tensor(_, dims, _) = ty.behind_refs() {
+            for (axis, d) in dims.iter().enumerate() {
+                if let Some(name) = d.extent_name() {
+                    out.push((name.clone(), p, axis));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Split a type-argument list on the commas that separate ARGUMENTS, ignoring those inside a
@@ -875,6 +915,9 @@ pub enum Type {
     /// A tensor whose elements are all different. It is read only, so the claim holds while it
     /// lives.
     Distinct(Box<Type>),
+    /// A table of `[start, end)` ranges, one in each row, that do not overlap. It is read only, so
+    /// the claim holds while it lives.
+    DisjointRanges(Box<Type>),
     Pinned(Box<Type>, Topology),
     Generic(Symbol, Option<crate::gid::TypeId>), // e.g. T
     GenericInstance(Box<Type>, Vec<Type>),       // e.g. Config<f32>
@@ -954,12 +997,53 @@ pub fn mangle_method(
 }
 
 impl Type {
+    /// Each name that `?n` gives an extent anywhere in this type, also in a type inside it.
+    pub fn all_extent_names(&self, out: &mut Vec<Symbol>) {
+        match self {
+            Type::Tensor(_, dims, _) => {
+                out.extend(dims.iter().filter_map(Dim::extent_name).cloned())
+            }
+            Type::Ref(inner, _)
+            | Type::Borrow { inner, .. }
+            | Type::Pointer(inner, ..)
+            | Type::Verified(inner)
+            | Type::Distinct(inner)
+            | Type::DisjointRanges(inner)
+            | Type::Pinned(inner, _) => inner.all_extent_names(out),
+            Type::GenericInstance(base, args) => {
+                base.all_extent_names(out);
+                args.iter().for_each(|a| a.all_extent_names(out));
+            }
+            Type::Function(params, ret, _) | Type::Closure(params, ret) => {
+                params.iter().for_each(|p| p.all_extent_names(out));
+                ret.all_extent_names(out);
+            }
+            Type::Module(_, symbols) => symbols.values().for_each(|t| t.all_extent_names(out)),
+            Type::Scalar(_)
+            | Type::Struct(..)
+            | Type::Enum(..)
+            | Type::Generic(..)
+            | Type::Simd(..)
+            | Type::Const(_)
+            | Type::Unknown => {}
+        }
+    }
+
+    /// The type that `&` and `&mut` layers refer to.
+    pub fn behind_refs(&self) -> &Type {
+        match self {
+            Type::Ref(inner, _) | Type::Borrow { inner, .. } => inner.behind_refs(),
+            other => other,
+        }
+    }
+
     pub fn is_linear(&self) -> bool {
         match self {
             Type::Ref(_, _)
             | Type::Tensor(_, _, _)
             | Type::Verified(_)
             | Type::Distinct(_)
+            | Type::DisjointRanges(_)
             | Type::Pinned(_, _)
             | Type::Enum(_, _) => true,
             // `void` is spelled as a struct, but there is nothing in it to move.
@@ -1021,6 +1105,9 @@ impl Type {
             Type::Ref(inner, mem) => Type::Ref(Box::new(inner.substitute(mapping)), mem.clone()),
             Type::Verified(inner) => Type::Verified(Box::new(inner.substitute(mapping))),
             Type::Distinct(inner) => Type::Distinct(Box::new(inner.substitute(mapping))),
+            Type::DisjointRanges(inner) => {
+                Type::DisjointRanges(Box::new(inner.substitute(mapping)))
+            }
             Type::Pinned(inner, top) => {
                 Type::Pinned(Box::new(inner.substitute(mapping)), top.clone())
             }
@@ -1062,7 +1149,7 @@ impl Type {
         match self {
             Type::Tensor(_, _, p) => p.as_ref(),
             // A `Distinct` tensor is the tensor, with a claim about its values.
-            Type::Distinct(inner) => inner.placement(),
+            Type::Distinct(inner) | Type::DisjointRanges(inner) => inner.placement(),
             _ => None,
         }
     }
@@ -1085,6 +1172,7 @@ impl Type {
             | Type::Pointer(inner, ..)
             | Type::Verified(inner)
             | Type::Distinct(inner)
+            | Type::DisjointRanges(inner)
             | Type::Pinned(inner, _) => inner.has_generic_params(),
             Type::Function(params, ret, _) | Type::Closure(params, ret) => {
                 params.iter().any(Type::has_generic_params) || ret.has_generic_params()
@@ -1101,6 +1189,7 @@ impl Type {
             | Type::Pointer(inner, _, _)
             | Type::Verified(inner)
             | Type::Distinct(inner)
+            | Type::DisjointRanges(inner)
             | Type::Pinned(inner, _) => inner.mentions_tensor(),
             Type::GenericInstance(base, args) => {
                 base.mentions_tensor() || args.iter().any(Type::mentions_tensor)
@@ -1130,6 +1219,7 @@ impl Type {
             | Type::Borrow { inner, .. }
             | Type::Verified(inner)
             | Type::Distinct(inner)
+            | Type::DisjointRanges(inner)
             | Type::Pinned(inner, _) => inner.states_a_location(),
             Type::GenericInstance(base, args) => {
                 base.states_a_location() || args.iter().any(Type::states_a_location)
@@ -1182,6 +1272,7 @@ impl Type {
             | Type::Borrow { inner, .. }
             | Type::Verified(inner)
             | Type::Distinct(inner)
+            | Type::DisjointRanges(inner)
             | Type::Pinned(inner, _) => inner.for_each_placement(f),
             Type::GenericInstance(base, args) => {
                 base.for_each_placement(f);
@@ -1288,6 +1379,12 @@ impl ElementType {
         matches!(self, U4 | U8 | U16 | U32 | U64 | U128 | USize)
     }
 
+    /// Whether this and `other` are integers with the same number of bits, as `i8` and `u8`.
+    pub fn is_int_of_the_same_width(&self, other: &ElementType) -> bool {
+        let int = |e: &ElementType| e.is_signed_int() || e.is_unsigned_int();
+        int(self) && int(other) && self.bits() == other.bits()
+    }
+
     /// Whether this is a floating-point element type (`f16`/`f32`/`f64`/`bf16`/`f8e4m3`/`f8e5m2`).
     pub fn is_float(&self) -> bool {
         matches!(
@@ -1299,6 +1396,7 @@ impl ElementType {
                 | ElementType::F8E4M3
                 | ElementType::F8E5M2
                 | ElementType::F4E2M1
+                | ElementType::F8E8M0
         )
     }
 
@@ -1317,7 +1415,7 @@ impl ElementType {
     pub fn is_narrow_float(&self) -> bool {
         matches!(
             self,
-            ElementType::F8E4M3 | ElementType::F8E5M2 | ElementType::F4E2M1
+            ElementType::F8E4M3 | ElementType::F8E5M2 | ElementType::F4E2M1 | ElementType::F8E8M0
         )
     }
 
@@ -1326,6 +1424,9 @@ impl ElementType {
     /// of the `vx-expand-narrow-floats` pass, for a constant that never reaches it: MLIR would
     /// fold a literal too large for `f8e4m3` to NaN. `None` for any other type.
     pub fn nearest_narrow_value(&self, x: f64) -> Option<f64> {
+        if *self == ElementType::F8E8M0 {
+            return Some(power_of_two_below(x));
+        }
         let (mant_bits, bias, max_finite): (i32, i32, u32) = match self {
             ElementType::F8E4M3 => (3, 7, 0x7E),
             ElementType::F8E5M2 => (2, 15, 0x7B),
@@ -1361,7 +1462,11 @@ impl ElementType {
         Some(match self {
             ElementType::Bool => 1,
             ElementType::I4 | ElementType::U4 | ElementType::F4E2M1 => 4,
-            ElementType::I8 | ElementType::U8 | ElementType::F8E4M3 | ElementType::F8E5M2 => 8,
+            ElementType::I8
+            | ElementType::U8
+            | ElementType::F8E4M3
+            | ElementType::F8E5M2
+            | ElementType::F8E8M0 => 8,
             ElementType::F16 | ElementType::BF16 | ElementType::I16 | ElementType::U16 => 16,
             ElementType::F32 | ElementType::I32 | ElementType::U32 => 32,
             ElementType::F64 | ElementType::I64 | ElementType::U64 | ElementType::USize => 64,
@@ -1415,6 +1520,27 @@ impl ElementType {
     }
 }
 
+/// `x as f8e8m0`: the largest power of two that is at most `x`. A value below 2^-127, 0 included,
+/// gives 2^-127, and a value above 2^127 gives 2^127. A value below 0 gives NaN. These are the
+/// rules of the `vx-expand-narrow-floats` pass.
+fn power_of_two_below(x: f64) -> f64 {
+    if x < 0.0 || x.is_nan() {
+        return f64::NAN;
+    }
+    if x >= 2f64.powi(127) {
+        return 2f64.powi(127);
+    }
+    if x <= 2f64.powi(-127) {
+        return 2f64.powi(-127);
+    }
+    let mut p = 2f64.powi(x.log2().floor() as i32);
+    // `log2` can round up to the next whole number for a value just below a power of two.
+    if p > x {
+        p /= 2.0;
+    }
+    p
+}
+
 impl std::fmt::Display for ElementType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -1425,6 +1551,7 @@ impl std::fmt::Display for ElementType {
             ElementType::F8E4M3 => write!(f, "f8e4m3"),
             ElementType::F8E5M2 => write!(f, "f8e5m2"),
             ElementType::F4E2M1 => write!(f, "f4e2m1"),
+            ElementType::F8E8M0 => write!(f, "f8e8m0"),
             ElementType::I4 => write!(f, "i4"),
             ElementType::U4 => write!(f, "u4"),
             ElementType::I8 => write!(f, "i8"),
@@ -1464,6 +1591,7 @@ impl std::str::FromStr for ElementType {
             "f8e4m3" => Ok(ElementType::F8E4M3),
             "f8e5m2" => Ok(ElementType::F8E5M2),
             "f4e2m1" => Ok(ElementType::F4E2M1),
+            "f8e8m0" => Ok(ElementType::F8E8M0),
             "i4" => Ok(ElementType::I4),
             "u4" => Ok(ElementType::U4),
             "i8" => Ok(ElementType::I8),
@@ -1540,7 +1668,8 @@ impl std::fmt::Display for Type {
                             write!(f, "{}", id.name)?
                         }
                         Dim::Static(_) => write!(f, "{{..}}")?,
-                        Dim::Dyn => write!(f, "?")?,
+                        Dim::Dyn(None) => write!(f, "?")?,
+                        Dim::Dyn(Some(name)) => write!(f, "?{name}")?,
                     }
                 }
                 write!(f, "]")?;
@@ -1580,6 +1709,7 @@ impl std::fmt::Display for Type {
             }
             Type::Verified(inner) => write!(f, "Verified<{inner}>"),
             Type::Distinct(inner) => write!(f, "Distinct<{inner}>"),
+            Type::DisjointRanges(inner) => write!(f, "DisjointRanges<{inner}>"),
             Type::Ref(inner, space) => write!(f, "Ref<{inner}, Memory::{}>", space.name()),
             Type::Pinned(inner, topo) => write!(f, "Pinned<{inner}, {topo}>"),
             Type::Module(path, _) => write!(f, "module {path}"),
@@ -1629,7 +1759,7 @@ impl Mangle for Type {
                         Dim::Static(Expr::Number(n)) => write!(w, "{}", n.value)?,
                         Dim::Static(Expr::Identifier(id)) => write!(w, "{}", id.name)?,
                         Dim::Static(_) => write!(w, "d")?,
-                        Dim::Dyn => write!(w, "_")?,
+                        Dim::Dyn(_) => write!(w, "_")?,
                     }
                 }
                 Ok(())
@@ -1645,14 +1775,32 @@ impl Mangle for Type {
                 }
                 Ok(())
             }
-            Type::Function(..) => write!(w, "fn"),
-            Type::Closure(_, _) => write!(w, "closure"),
+            // The signature is part of the identity: a generic called with `fn(i64) -> i64` and
+            // with `fn(i64) -> f64` needs two symbols. The count keeps the parameters apart from
+            // the return type.
+            Type::Function(params, ret, _) | Type::Closure(params, ret) => {
+                let kind = if matches!(self, Type::Function(..)) {
+                    "fn"
+                } else {
+                    "closure"
+                };
+                write!(w, "{kind}{}", params.len())?;
+                for p in params.iter().chain(std::iter::once(&**ret)) {
+                    write!(w, "$")?;
+                    p.mangle_to(w)?;
+                }
+                Ok(())
+            }
             Type::Verified(inner) => {
                 write!(w, "Verified$")?;
                 inner.mangle_to(w)
             }
             Type::Distinct(inner) => {
                 write!(w, "Distinct$")?;
+                inner.mangle_to(w)
+            }
+            Type::DisjointRanges(inner) => {
+                write!(w, "DisjointRanges$")?;
                 inner.mangle_to(w)
             }
             Type::Pinned(inner, _) => {
@@ -1735,6 +1883,7 @@ mod tests {
             Type::Tensor(
                 ElementType::F32,
                 vec![Dim::Static(Expr::Number(NumberExpr {
+                    written: None,
                     value: "4".into(),
                     ty: None,
                     span: Span::default(),

@@ -1,0 +1,1928 @@
+//===- smt.vx - Vx Compiler ------------------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// An SMT solver for bit-vector formulas, the SMT-LIB logic QF_BV. It reads SMT-LIB commands,
+// changes each term into one Boolean variable for each bit (bit-blasting), and solves the
+// clauses with `std::algo::sat`. Section 3.2 of
+// docs/discussions/a_solver_written_in_vx_that_replaces_z3.md gives the design.
+//
+// vxc checks an `unsat` answer with its own bit-blaster, against the LRAT proof of
+// `(get-proof)`. So both must make the same clauses, with the same numbers, by these rules:
+//
+// - Each `check-sat` makes a new set of clauses. Variable 1 is true, and clause 1 is `1`.
+// - The assertions in scope are bit-blasted oldest first. After the gates of an assertion
+//   comes its unit clause.
+// - The reader writes each operator with more than two arguments, and each derived operator,
+//   as the core operators of `apply`. The arguments of a term are bit-blasted left to right
+//   before the term.
+// - A name gets one new variable for each bit, lowest bit first, when the bit-blaster first
+//   meets it.
+// - Each gate is an AND or an XOR, made by `and_gate` or `xor_gate`. Two gates with the same
+//   inputs are one gate, so the clauses do not depend on how often a term occurs.
+//===----------------------------------------------------------------------===//
+
+import core::option;
+import core::panic;
+import std::algo::sat;
+import std::hash_map;
+import std::string;
+import std::vec;
+
+// The literals of variable 1, which is always true.
+const TRUE_LIT : i32 = 1;
+const FALSE_LIT : i32 = -1;
+
+// The core operators, which the bit-blaster knows. A node of the term store has NODE words: the
+// operator, the width (0 for a Bool), three arguments (-1 for none) and two numbers `p` and `q`.
+const NODE : i32 = 7;
+// A declared name. `p` is its place in `names`.
+const T_NAME : i32 = 0;
+// `true` when `p` is 1, else `false`.
+const T_BOOL : i32 = 1;
+// A bit-vector constant. Its bits, lowest first, start at `p` in `const_bits`.
+const T_BITS : i32 = 2;
+const T_NOT : i32 = 3;
+const T_AND : i32 = 4;
+const T_OR : i32 = 5;
+const T_XOR : i32 = 6;
+const T_IMPLIES : i32 = 7;
+// Equal Bools, or equal bit-vectors.
+const T_EQ : i32 = 8;
+const T_ITE : i32 = 9;
+const T_BVNOT : i32 = 10;
+const T_BVAND : i32 = 11;
+const T_BVOR : i32 = 12;
+const T_BVXOR : i32 = 13;
+const T_BVNEG : i32 = 14;
+const T_BVADD : i32 = 15;
+const T_BVSUB : i32 = 16;
+const T_BVMUL : i32 = 17;
+const T_BVULT : i32 = 18;
+const T_BVSLT : i32 = 19;
+// The first argument gives the high bits.
+const T_CONCAT : i32 = 20;
+// Bits `q` to `p` of the argument.
+const T_EXTRACT : i32 = 21;
+// `p` more bits: zeros, copies of the top bit, `p` copies of the argument, or a rotation by `p`.
+const T_ZERO_EXTEND : i32 = 22;
+const T_SIGN_EXTEND : i32 = 23;
+const T_REPEAT : i32 = 24;
+const T_ROTATE_LEFT : i32 = 25;
+const T_ROTATE_RIGHT : i32 = 26;
+// One bit: 1 when the arguments are equal.
+const T_BVCOMP : i32 = 27;
+// Operators that the reader writes with the core ones.
+const O_DISTINCT : i32 = 100;
+const O_BVNAND : i32 = 101;
+const O_BVNOR : i32 = 102;
+const O_BVXNOR : i32 = 103;
+const O_BVULE : i32 = 104;
+const O_BVUGT : i32 = 105;
+const O_BVUGE : i32 = 106;
+const O_BVSLE : i32 = 107;
+const O_BVSGT : i32 = 108;
+const O_BVSGE : i32 = 109;
+
+// The words of a scope in `scopes`.
+const SCOPE : i32 = 5;
+
+/// Reads SMT-LIB commands and answers them, as `z3 -in` does. It knows the commands
+/// `declare-const`, `declare-fun` with no parameters, `define-fun` with no parameters,
+/// `assert`, `push`, `pop`, `check-sat`, `get-value` of names, `get-proof`, `set-logic`,
+/// `set-option`, `set-info`, `echo` and `exit`. The terms are those of QF_BV, without division,
+/// remainder and shifts.
+struct Session {
+  // The text of the commands, the next byte to read, and its line.
+  text : Vec<u8>,
+  pos : i32,
+  line : i32,
+  // The last atom that `atom` read.
+  tok_start : i32,
+  tok_end : i32,
+  // True after an error in the command being read. `error` says what was wrong.
+  failed : bool,
+  error : String,
+  // The terms, NODE words each, and the bits of the bit-vector constants.
+  nodes : Vec<i32>,
+  const_bits : Vec<i8>,
+  // The declared names, and the term of each.
+  names : Vec<String>,
+  name_term : Vec<i32>,
+  // The term of each symbol in scope, and the symbols in the order they got one.
+  symbols : HashMap<String, i32>,
+  bound : Vec<String>,
+  assertions : Vec<i32>,
+  // For each `push`: the lengths of `bound`, `assertions`, `nodes`, `names` and `const_bits`.
+  scopes : Vec<i32>,
+  produce_proofs : bool,
+  step_limit : i64,
+  exited : bool,
+  // The clauses of the last `check-sat`: the SAT solver, the AND and XOR gates by their inputs,
+  // and the bits of each term that the bit-blaster met. `memo` gives where the bits of a term
+  // start in `bits`, or -1.
+  sat : Solver,
+  ands : HashMap<i64, i32>,
+  xors : HashMap<i64, i32>,
+  bits : Vec<i32>,
+  memo : Vec<i32>,
+  // True while the last `check-sat` answered `sat`, or `unsat` with a proof, and no command
+  // changed the assertions since.
+  model_ok : bool,
+  proof_ok : bool,
+}
+
+fn is_space(b : u8) -> bool {
+  return b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8;
+}
+
+// A byte that ends an atom.
+fn ends_atom(b : u8) -> bool {
+  return is_space(b) || b == 40u8 || b == 41u8 || b == 59u8 || b == 34u8 || b == 124u8;
+}
+
+// Appends the C string `s`.
+fn put(out : &mut String, s : *const i8) -> void {
+  let mut i = 0;
+  loop {
+    let b = unsafe { s[i] };
+    if b == 0i8 {
+      break;
+    }
+    out.push_ascii(b as u8);
+    i += 1;
+  }
+}
+
+// One key for the inputs `x` and `y` of a gate.
+fn pair_key(x : i32, y : i32) -> i64 {
+  return (x as i64) * 4294967296i64 + ((y as i64) & 4294967295i64);
+}
+
+fn min(a : i32, b : i32) -> i32 {
+  if a < b {
+    return a;
+  }
+  return b;
+}
+
+fn max(a : i32, b : i32) -> i32 {
+  if a < b {
+    return b;
+  }
+  return a;
+}
+
+impl Session {
+  /// A session with no names and no assertions.
+  pub fn new() -> Session {
+    return Session {
+      text : Vec<u8>::new(),
+      pos : 0,
+      line : 1,
+      tok_start : 0,
+      tok_end : 0,
+      failed : false,
+      error : String::new(),
+      nodes : Vec<i32>::new(),
+      const_bits : Vec<i8>::new(),
+      names : Vec<String>::new(),
+      name_term : Vec<i32>::new(),
+      symbols : HashMap<String, i32>::new(),
+      bound : Vec<String>::new(),
+      assertions : Vec<i32>::new(),
+      scopes : Vec<i32>::new(),
+      produce_proofs : false,
+      step_limit : -1i64,
+      exited : false,
+      sat : Solver::new(),
+      ands : HashMap<i64, i32>::new(),
+      xors : HashMap<i64, i32>::new(),
+      bits : Vec<i32>::new(),
+      memo : Vec<i32>::new(),
+      model_ok : false,
+      proof_ok : false,
+    };
+  }
+
+  /// Runs the commands of `text`, and appends the answers to `out`. A command with an error adds
+  /// `(error "...")`, and the next command runs. A command must end in the same `text`.
+  pub fn run(self : &mut Session, text : &Vec<u8>, out : &mut String) -> void {
+    self.text = Vec<u8>::new();
+    for i in 0..text.len() {
+      self.text.push(text.get(i));
+    }
+    self.pos = 0;
+    self.line = 1;
+    loop {
+      if self.exited {
+        return;
+      }
+      self.skip_space();
+      if self.pos >= self.text.len() {
+        return;
+      }
+      self.failed = false;
+      self.error = String::new();
+      let start = self.pos;
+      let line = self.line;
+      if self.text.get(self.pos) != 40u8 {
+        self.fail("a command must start with (");
+      } else {
+        self.command(out);
+      }
+      if self.failed {
+        put(out, "(error \"line ");
+        line.append_to(out);
+        put(out, ": ");
+        out.push_str(&self.error);
+        put(out, "\")\n");
+        self.pos = self.end_of_command(start);
+      }
+      if self.pos <= start {
+        panic("Session::run: a command did not move past its text. This is a bug in std::algo::smt.");
+      }
+    }
+  }
+
+  /// True after `(exit)`.
+  pub fn exited(self : &Session) -> bool {
+    return self.exited;
+  }
+
+  // ---- Reading ----
+
+  // Records the first error of a command.
+  fn fail(self : &mut Session, why : *const i8) -> void {
+    if !self.failed {
+      self.failed = true;
+      put(&mut self.error, why);
+    }
+  }
+
+  // Records an error that names the last atom.
+  fn fail_at_atom(self : &mut Session, why : *const i8) -> void {
+    if !self.failed {
+      self.failed = true;
+      put(&mut self.error, why);
+      put(&mut self.error, " ");
+      for i in self.tok_start..self.tok_end {
+        let b = self.text.get(i);
+        // A quote would end the error text early.
+        if b != 34u8 {
+          self.error.push_ascii(b);
+        }
+      }
+    }
+  }
+
+  // The byte after the command that starts at `start`: after its closing `)`, or the end of the
+  // text.
+  fn end_of_command(self : &mut Session, start : i32) -> i32 {
+    let mut depth = 0;
+    let mut i = start;
+    let n = self.text.len();
+    while i < n {
+      let b = self.text.get(i);
+      if b == 10u8 {
+        self.line += 1;
+      }
+      if b == 34u8 || b == 124u8 {
+        // A string or a quoted symbol: skip to its end.
+        i += 1;
+        while i < n && self.text.get(i) != b {
+          if self.text.get(i) == 10u8 {
+            self.line += 1;
+          }
+          i += 1;
+        }
+      } else if b == 59u8 {
+        while i < n && self.text.get(i) != 10u8 {
+          i += 1;
+        }
+        continue;
+      } else if b == 40u8 {
+        depth += 1;
+      } else if b == 41u8 {
+        depth -= 1;
+        if depth <= 0 {
+          return i + 1;
+        }
+      }
+      i += 1;
+    }
+    return n;
+  }
+
+  // Moves past spaces and comments.
+  fn skip_space(self : &mut Session) -> void {
+    let n = self.text.len();
+    while self.pos < n {
+      let b = self.text.get(self.pos);
+      if b == 10u8 {
+        self.line += 1;
+        self.pos += 1;
+      } else if is_space(b) {
+        self.pos += 1;
+      } else if b == 59u8 {
+        while self.pos < n && self.text.get(self.pos) != 10u8 {
+          self.pos += 1;
+        }
+      } else {
+        return;
+      }
+    }
+  }
+
+  // The next byte that is not a space, or 0 at the end of the text.
+  fn peek(self : &mut Session) -> u8 {
+    self.skip_space();
+    if self.pos >= self.text.len() {
+      return 0u8;
+    }
+    return self.text.get(self.pos);
+  }
+
+  fn open(self : &mut Session) -> bool {
+    if self.peek() != 40u8 {
+      self.fail("expected (");
+      return false;
+    }
+    self.pos += 1;
+    return true;
+  }
+
+  fn close(self : &mut Session) -> bool {
+    if self.peek() != 41u8 {
+      self.fail("expected )");
+      return false;
+    }
+    self.pos += 1;
+    return true;
+  }
+
+  // Reads a symbol, a keyword, a numeral or a literal such as #b01 into `tok_start` and
+  // `tok_end`. A quoted symbol `|x|` gives the bytes between the bars.
+  fn atom(self : &mut Session) -> bool {
+    let b = self.peek();
+    if b == 0u8 || b == 40u8 || b == 41u8 || b == 34u8 {
+      self.fail("expected a symbol or a number");
+      return false;
+    }
+    let n = self.text.len();
+    if b == 124u8 {
+      self.pos += 1;
+      let start = self.pos;
+      while self.pos < n && self.text.get(self.pos) != 124u8 {
+        if self.text.get(self.pos) == 10u8 {
+          self.line += 1;
+        }
+        self.pos += 1;
+      }
+      if self.pos >= n {
+        self.fail("a quoted symbol has no closing |");
+        return false;
+      }
+      self.tok_start = start;
+      self.tok_end = self.pos;
+      self.pos += 1;
+      return true;
+    }
+    self.tok_start = self.pos;
+    while self.pos < n && !ends_atom(self.text.get(self.pos)) {
+      self.pos += 1;
+    }
+    self.tok_end = self.pos;
+    return true;
+  }
+
+  // Reads a string literal into `tok_start` and `tok_end`, without its quotes.
+  fn string_literal(self : &mut Session) -> bool {
+    if self.peek() != 34u8 {
+      self.fail("expected a string");
+      return false;
+    }
+    self.pos += 1;
+    self.tok_start = self.pos;
+    let n = self.text.len();
+    loop {
+      if self.pos >= n {
+        self.fail("a string has no closing quote");
+        return false;
+      }
+      let b = self.text.get(self.pos);
+      if b == 34u8 {
+        // `""` is a quote inside the string.
+        if self.pos + 1 < n && self.text.get(self.pos + 1) == 34u8 {
+          self.pos += 2;
+          continue;
+        }
+        break;
+      }
+      if b == 10u8 {
+        self.line += 1;
+      }
+      self.pos += 1;
+    }
+    self.tok_end = self.pos;
+    self.pos += 1;
+    return true;
+  }
+
+  // True when the last atom is the C string `s`.
+  fn is(self : &Session, s : *const i8) -> bool {
+    let n = self.tok_end - self.tok_start;
+    for i in 0..n {
+      let c = unsafe { s[i] };
+      if c == 0i8 || (c as u8) != self.text.get(self.tok_start + i) {
+        return false;
+      }
+    }
+    return unsafe { s[n] } == 0i8;
+  }
+
+  // The last atom as a String.
+  fn atom_string(self : &Session) -> String {
+    let mut s = String::new();
+    for i in self.tok_start..self.tok_end {
+      s.push_ascii(self.text.get(i));
+    }
+    return s;
+  }
+
+  // The last atom as a number, or -1 when it is not a decimal numeral below 2^31.
+  fn atom_number(self : &Session) -> i32 {
+    if self.tok_end == self.tok_start || self.tok_end - self.tok_start > 9 {
+      return -1;
+    }
+    let mut v = 0;
+    for i in self.tok_start..self.tok_end {
+      let b = self.text.get(i);
+      if b < 48u8 || b > 57u8 {
+        return -1;
+      }
+      v = v * 10 + ((b - 48u8) as i32);
+    }
+    return v;
+  }
+
+  // Reads a numeral.
+  fn number(self : &mut Session) -> i32 {
+    if !self.atom() {
+      return -1;
+    }
+    let v = self.atom_number();
+    if v < 0 {
+      self.fail_at_atom("expected a number, not");
+    }
+    return v;
+  }
+
+  // Reads a sort: 0 for `Bool`, or the width of `(_ BitVec n)`. -1 after an error.
+  fn sort(self : &mut Session) -> i32 {
+    if self.peek() == 40u8 {
+      self.pos += 1;
+      if !self.atom() {
+        return -1;
+      }
+      if !self.is("_") {
+        self.fail_at_atom("unknown sort");
+        return -1;
+      }
+      if !self.atom() {
+        return -1;
+      }
+      if !self.is("BitVec") {
+        self.fail_at_atom("unknown sort");
+        return -1;
+      }
+      let w = self.number();
+      if w < 0 {
+        return -1;
+      }
+      if w == 0 {
+        self.fail("a bit-vector needs at least one bit");
+        return -1;
+      }
+      if !self.close() {
+        return -1;
+      }
+      return w;
+    }
+    if !self.atom() {
+      return -1;
+    }
+    if self.is("Bool") {
+      return 0;
+    }
+    self.fail_at_atom("unknown sort");
+    return -1;
+  }
+
+  // ---- Terms ----
+
+  fn kind(self : &Session, t : i32) -> i32 {
+    return self.nodes.get(NODE * t);
+  }
+
+  fn width(self : &Session, t : i32) -> i32 {
+    return self.nodes.get(NODE * t + 1);
+  }
+
+  fn arg(self : &Session, t : i32, i : i32) -> i32 {
+    return self.nodes.get(NODE * t + 2 + i);
+  }
+
+  fn param(self : &Session, t : i32, i : i32) -> i32 {
+    return self.nodes.get(NODE * t + 5 + i);
+  }
+
+  fn node(self : &mut Session, kind : i32, width : i32, a : i32, b : i32, c : i32, p : i32, q : i32) -> i32 {
+    let t = self.nodes.len() / NODE;
+    self.nodes.push(kind);
+    self.nodes.push(width);
+    self.nodes.push(a);
+    self.nodes.push(b);
+    self.nodes.push(c);
+    self.nodes.push(p);
+    self.nodes.push(q);
+    return t;
+  }
+
+  fn node1(self : &mut Session, kind : i32, width : i32, a : i32) -> i32 {
+    return self.node(kind, width, a, -1, -1, 0, 0);
+  }
+
+  fn node2(self : &mut Session, kind : i32, width : i32, a : i32, b : i32) -> i32 {
+    return self.node(kind, width, a, b, -1, 0, 0);
+  }
+
+  // A bit-vector constant with the bits `bits`, lowest first.
+  fn constant(self : &mut Session, bits : &Vec<i8>) -> i32 {
+    let p = self.const_bits.len();
+    for i in 0..bits.len() {
+      self.const_bits.push(bits.get(i));
+    }
+    return self.node(T_BITS, bits.len(), -1, -1, -1, p, 0);
+  }
+
+  // Reads a term. Returns its id, or -1 after an error.
+  fn term(self : &mut Session) -> i32 {
+    if self.peek() == 40u8 {
+      return self.application();
+    }
+    if !self.atom() {
+      return -1;
+    }
+    let first = self.text.get(self.tok_start);
+    if first == 35u8 && self.tok_end - self.tok_start >= 3 {
+      return self.literal();
+    }
+    if self.is("true") {
+      return self.node(T_BOOL, 0, -1, -1, -1, 1, 0);
+    }
+    if self.is("false") {
+      return self.node(T_BOOL, 0, -1, -1, -1, 0, 0);
+    }
+    let name = self.atom_string();
+    match self.symbols.get(&name) {
+      Option<&i32>::Some(t) => {
+        return *t;
+      },
+      Option<&i32>::None() => {}
+    }
+    self.fail_at_atom("unknown name");
+    return -1;
+  }
+
+  // The literal `#b...` or `#x...` in the last atom.
+  fn literal(self : &mut Session) -> i32 {
+    let mut bits = Vec<i8>::new();
+    let kind = self.text.get(self.tok_start + 1);
+    let mut i = self.tok_end - 1;
+    while i >= self.tok_start + 2 {
+      let b = self.text.get(i);
+      if kind == 98u8 {
+        if b == 48u8 {
+          bits.push(0i8);
+        } else if b == 49u8 {
+          bits.push(1i8);
+        } else {
+          self.fail_at_atom("not a binary literal:");
+          return -1;
+        }
+      } else if kind == 120u8 {
+        let mut d = -1;
+        if b >= 48u8 && b <= 57u8 {
+          d = (b - 48u8) as i32;
+        } else if b >= 97u8 && b <= 102u8 {
+          d = (b - 87u8) as i32;
+        } else if b >= 65u8 && b <= 70u8 {
+          d = (b - 55u8) as i32;
+        }
+        if d < 0 {
+          self.fail_at_atom("not a hex literal:");
+          return -1;
+        }
+        for k in 0..4 {
+          bits.push(((d >> k) & 1) as i8);
+        }
+      } else {
+        self.fail_at_atom("unknown literal");
+        return -1;
+      }
+      i -= 1;
+    }
+    return self.constant(&bits);
+  }
+
+  // Reads `(_ bvN w)` after its `_`: the number N in w bits.
+  fn decimal_literal(self : &mut Session) -> i32 {
+    if !self.atom() {
+      return -1;
+    }
+    let n = self.tok_end - self.tok_start;
+    if n < 3 || self.text.get(self.tok_start) != 98u8 || self.text.get(self.tok_start + 1) != 118u8 {
+      self.fail_at_atom("unknown indexed term");
+      return -1;
+    }
+    let digits_from = self.tok_start + 2;
+    let digits_to = self.tok_end;
+    let w = self.number();
+    if w < 0 {
+      return -1;
+    }
+    if w == 0 {
+      self.fail("a bit-vector needs at least one bit");
+      return -1;
+    }
+    if !self.close() {
+      return -1;
+    }
+    // The bits of N, lowest first: for each digit, bits = bits * 10 + digit, mod 2^w.
+    let mut bits = Vec<i8>::new();
+    for _k in 0..w {
+      bits.push(0i8);
+    }
+    for i in digits_from..digits_to {
+      let b = self.text.get(i);
+      if b < 48u8 || b > 57u8 {
+        self.fail("a bv literal needs a decimal number");
+        return -1;
+      }
+      let mut carry = (b - 48u8) as i32;
+      for k in 0..w {
+        let v = (bits.get(k) as i32) * 10 + carry;
+        bits.set(k, (v % 2) as i8);
+        carry = v / 2;
+      }
+    }
+    return self.constant(&bits);
+  }
+
+  // The operator of the last atom, or -1.
+  fn operator(self : &Session) -> i32 {
+    if self.is("not") {
+      return T_NOT;
+    }
+    if self.is("and") {
+      return T_AND;
+    }
+    if self.is("or") {
+      return T_OR;
+    }
+    if self.is("xor") {
+      return T_XOR;
+    }
+    if self.is("=>") {
+      return T_IMPLIES;
+    }
+    if self.is("=") {
+      return T_EQ;
+    }
+    if self.is("distinct") {
+      return O_DISTINCT;
+    }
+    if self.is("ite") {
+      return T_ITE;
+    }
+    if self.is("bvnot") {
+      return T_BVNOT;
+    }
+    if self.is("bvand") {
+      return T_BVAND;
+    }
+    if self.is("bvor") {
+      return T_BVOR;
+    }
+    if self.is("bvxor") {
+      return T_BVXOR;
+    }
+    if self.is("bvnand") {
+      return O_BVNAND;
+    }
+    if self.is("bvnor") {
+      return O_BVNOR;
+    }
+    if self.is("bvxnor") {
+      return O_BVXNOR;
+    }
+    if self.is("bvneg") {
+      return T_BVNEG;
+    }
+    if self.is("bvadd") {
+      return T_BVADD;
+    }
+    if self.is("bvsub") {
+      return T_BVSUB;
+    }
+    if self.is("bvmul") {
+      return T_BVMUL;
+    }
+    if self.is("bvult") {
+      return T_BVULT;
+    }
+    if self.is("bvule") {
+      return O_BVULE;
+    }
+    if self.is("bvugt") {
+      return O_BVUGT;
+    }
+    if self.is("bvuge") {
+      return O_BVUGE;
+    }
+    if self.is("bvslt") {
+      return T_BVSLT;
+    }
+    if self.is("bvsle") {
+      return O_BVSLE;
+    }
+    if self.is("bvsgt") {
+      return O_BVSGT;
+    }
+    if self.is("bvsge") {
+      return O_BVSGE;
+    }
+    if self.is("concat") {
+      return T_CONCAT;
+    }
+    if self.is("bvcomp") {
+      return T_BVCOMP;
+    }
+    return -1;
+  }
+
+  // The indexed operator of the last atom, such as `extract` in `(_ extract 7 0)`, or -1.
+  fn indexed_operator(self : &Session) -> i32 {
+    if self.is("extract") {
+      return T_EXTRACT;
+    }
+    if self.is("zero_extend") {
+      return T_ZERO_EXTEND;
+    }
+    if self.is("sign_extend") {
+      return T_SIGN_EXTEND;
+    }
+    if self.is("repeat") {
+      return T_REPEAT;
+    }
+    if self.is("rotate_left") {
+      return T_ROTATE_LEFT;
+    }
+    if self.is("rotate_right") {
+      return T_ROTATE_RIGHT;
+    }
+    return -1;
+  }
+
+  // Reads the arguments of an application up to its `)`.
+  fn arguments(self : &mut Session, args : &mut Vec<i32>) -> bool {
+    loop {
+      let b = self.peek();
+      if b == 41u8 {
+        self.pos += 1;
+        return true;
+      }
+      if b == 0u8 {
+        self.fail("a ( has no closing )");
+        return false;
+      }
+      let t = self.term();
+      if t < 0 {
+        return false;
+      }
+      args.push(t);
+    }
+  }
+
+  // Reads a term that starts with `(`.
+  fn application(self : &mut Session) -> i32 {
+    self.pos += 1;
+    if self.peek() == 40u8 {
+      // `((_ extract 7 0) x)`
+      self.pos += 1;
+      if !self.atom() {
+        return -1;
+      }
+      if !self.is("_") {
+        self.fail_at_atom("expected _, not");
+        return -1;
+      }
+      if !self.atom() {
+        return -1;
+      }
+      let op = self.indexed_operator();
+      if op < 0 {
+        self.fail_at_atom("unknown operator");
+        return -1;
+      }
+      let p = self.number();
+      if p < 0 {
+        return -1;
+      }
+      let mut q = 0;
+      if op == T_EXTRACT {
+        q = self.number();
+        if q < 0 {
+          return -1;
+        }
+      }
+      if !self.close() {
+        return -1;
+      }
+      let mut args = Vec<i32>::new();
+      if !self.arguments(&mut args) {
+        return -1;
+      }
+      return self.apply(op, &args, p, q);
+    }
+    if !self.atom() {
+      return -1;
+    }
+    if self.is("_") {
+      return self.decimal_literal();
+    }
+    if self.is("let") {
+      return self.let_term();
+    }
+    let op = self.operator();
+    if op < 0 {
+      self.fail_at_atom("unknown operator");
+      return -1;
+    }
+    let mut args = Vec<i32>::new();
+    if !self.arguments(&mut args) {
+      return -1;
+    }
+    return self.apply(op, &args, 0, 0);
+  }
+
+  // Reads `(let ((x t) ...) body)` after its `let`. Each `t` is read before any `x` is in scope.
+  fn let_term(self : &mut Session) -> i32 {
+    if !self.open() {
+      return -1;
+    }
+    let mut starts = Vec<i32>::new();
+    let mut ends = Vec<i32>::new();
+    let mut values = Vec<i32>::new();
+    while self.peek() == 40u8 {
+      self.pos += 1;
+      if !self.atom() {
+        return -1;
+      }
+      starts.push(self.tok_start);
+      ends.push(self.tok_end);
+      let t = self.term();
+      if t < 0 {
+        return -1;
+      }
+      values.push(t);
+      if !self.close() {
+        return -1;
+      }
+    }
+    if !self.close() {
+      return -1;
+    }
+    let mut old = Vec<i32>::new();
+    for i in 0..values.len() {
+      self.tok_start = starts.get(i);
+      self.tok_end = ends.get(i);
+      let key = self.atom_string();
+      match self.symbols.insert(key, values.get(i)) {
+        Option<i32>::Some(t) => {
+          old.push(t);
+        },
+        Option<i32>::None() => {
+          old.push(-1);
+        }
+      }
+    }
+    let body = self.term();
+    let closed = body >= 0 && self.close();
+    // Put back what the names meant before, newest first.
+    let mut i = values.len() - 1;
+    while i >= 0 {
+      self.tok_start = starts.get(i);
+      self.tok_end = ends.get(i);
+      if old.get(i) >= 0 {
+        let key = self.atom_string();
+        let _replaced = self.symbols.insert(key, old.get(i));
+      } else {
+        let key = self.atom_string();
+        let _removed = self.symbols.remove(&key);
+      }
+      i -= 1;
+    }
+    if !closed {
+      return -1;
+    }
+    return body;
+  }
+
+  // Checks that each argument has the sort `w`.
+  fn all_have_sort(self : &mut Session, args : &Vec<i32>, w : i32) -> bool {
+    for i in 0..args.len() {
+      if self.width(args.get(i)) != w {
+        self.fail("an argument has the wrong sort");
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Checks that there are `n` arguments.
+  fn count_is(self : &mut Session, args : &Vec<i32>, n : i32) -> bool {
+    if args.len() != n {
+      self.fail("wrong number of arguments");
+      return false;
+    }
+    return true;
+  }
+
+  // Checks that there are at least `n` arguments, and that each is a bit-vector of the width
+  // of the first.
+  fn bit_vectors(self : &mut Session, args : &Vec<i32>, n : i32) -> bool {
+    if args.len() < n {
+      self.fail("wrong number of arguments");
+      return false;
+    }
+    let w = self.width(args.get(0));
+    if w == 0 {
+      self.fail("an argument is a Bool, not a bit-vector");
+      return false;
+    }
+    return self.all_have_sort(args, w);
+  }
+
+  // The term `op` of `args`, written with the core operators. `p` and `q` are the numbers of
+  // an indexed operator.
+  fn apply(self : &mut Session, op : i32, args : &Vec<i32>, p : i32, q : i32) -> i32 {
+    let n = args.len();
+    if op == T_NOT {
+      if !self.count_is(args, 1) || !self.all_have_sort(args, 0) {
+        return -1;
+      }
+      return self.node1(T_NOT, 0, args.get(0));
+    }
+    if op == T_AND || op == T_OR || op == T_XOR {
+      // One argument is that argument, as in z3. seam.rs sends `(or a)` for one buffer.
+      if n < 1 {
+        self.fail("wrong number of arguments");
+        return -1;
+      }
+      if !self.all_have_sort(args, 0) {
+        return -1;
+      }
+      let mut r = args.get(0);
+      for i in 1..n {
+        r = self.node2(op, 0, r, args.get(i));
+      }
+      return r;
+    }
+    if op == T_IMPLIES {
+      if n < 2 {
+        self.fail("wrong number of arguments");
+        return -1;
+      }
+      if !self.all_have_sort(args, 0) {
+        return -1;
+      }
+      // `=>` groups to the right.
+      let mut r = args.get(n - 1);
+      let mut i = n - 2;
+      while i >= 0 {
+        r = self.node2(T_IMPLIES, 0, args.get(i), r);
+        i -= 1;
+      }
+      return r;
+    }
+    if op == T_EQ || op == O_DISTINCT {
+      if n < 2 {
+        self.fail("wrong number of arguments");
+        return -1;
+      }
+      let w = self.width(args.get(0));
+      if !self.all_have_sort(args, w) {
+        return -1;
+      }
+      if op == T_EQ {
+        // `(= a b c)` is `(and (= a b) (= b c))`.
+        let mut r = self.node2(T_EQ, 0, args.get(0), args.get(1));
+        for i in 2..n {
+          let e = self.node2(T_EQ, 0, args.get(i - 1), args.get(i));
+          r = self.node2(T_AND, 0, r, e);
+        }
+        return r;
+      }
+      // `(distinct a b c)` says that no two are equal.
+      let mut r = -1;
+      for i in 0..n {
+        for j in (i + 1)..n {
+          let e = self.node2(T_EQ, 0, args.get(i), args.get(j));
+          let d = self.node1(T_NOT, 0, e);
+          if r < 0 {
+            r = d;
+          } else {
+            r = self.node2(T_AND, 0, r, d);
+          }
+        }
+      }
+      return r;
+    }
+    if op == T_ITE {
+      if !self.count_is(args, 3) {
+        return -1;
+      }
+      if self.width(args.get(0)) != 0 || self.width(args.get(1)) != self.width(args.get(2)) {
+        self.fail("an argument has the wrong sort");
+        return -1;
+      }
+      return self.node(T_ITE, self.width(args.get(1)), args.get(0), args.get(1), args.get(2), 0, 0);
+    }
+    if op == T_BVNOT || op == T_BVNEG {
+      if !self.count_is(args, 1) || !self.bit_vectors(args, 1) {
+        return -1;
+      }
+      return self.node1(op, self.width(args.get(0)), args.get(0));
+    }
+    if op == T_BVAND || op == T_BVOR || op == T_BVXOR || op == T_BVADD || op == T_BVSUB || op == T_BVMUL {
+      if !self.bit_vectors(args, 2) {
+        return -1;
+      }
+      let w = self.width(args.get(0));
+      let mut r = args.get(0);
+      for i in 1..n {
+        r = self.node2(op, w, r, args.get(i));
+      }
+      return r;
+    }
+    if op == O_BVNAND || op == O_BVNOR || op == O_BVXNOR {
+      if !self.count_is(args, 2) || !self.bit_vectors(args, 2) {
+        return -1;
+      }
+      let w = self.width(args.get(0));
+      let mut base = T_BVXOR;
+      if op == O_BVNAND {
+        base = T_BVAND;
+      } else if op == O_BVNOR {
+        base = T_BVOR;
+      }
+      let r = self.node2(base, w, args.get(0), args.get(1));
+      return self.node1(T_BVNOT, w, r);
+    }
+    if op == T_BVCOMP {
+      if !self.count_is(args, 2) || !self.bit_vectors(args, 2) {
+        return -1;
+      }
+      return self.node2(T_BVCOMP, 1, args.get(0), args.get(1));
+    }
+    if op == T_BVULT || op == T_BVSLT || (op >= O_BVULE && op <= O_BVSGE) {
+      if !self.count_is(args, 2) || !self.bit_vectors(args, 2) {
+        return -1;
+      }
+      let a = args.get(0);
+      let b = args.get(1);
+      let mut less = T_BVULT;
+      if op == T_BVSLT || op >= O_BVSLE {
+        less = T_BVSLT;
+      }
+      // `a <= b` is `!(b < a)`, `a > b` is `b < a`, and `a >= b` is `!(a < b)`.
+      if op == T_BVULT || op == T_BVSLT {
+        return self.node2(less, 0, a, b);
+      }
+      if op == O_BVUGT || op == O_BVSGT {
+        return self.node2(less, 0, b, a);
+      }
+      if op == O_BVULE || op == O_BVSLE {
+        let r = self.node2(less, 0, b, a);
+        return self.node1(T_NOT, 0, r);
+      }
+      let r = self.node2(less, 0, a, b);
+      return self.node1(T_NOT, 0, r);
+    }
+    if op == T_CONCAT {
+      if n < 2 {
+        self.fail("wrong number of arguments");
+        return -1;
+      }
+      let mut r = args.get(0);
+      if self.width(r) == 0 {
+        self.fail("an argument is a Bool, not a bit-vector");
+        return -1;
+      }
+      for i in 1..n {
+        let b = args.get(i);
+        if self.width(b) == 0 {
+          self.fail("an argument is a Bool, not a bit-vector");
+          return -1;
+        }
+        r = self.node2(T_CONCAT, self.width(r) + self.width(b), r, b);
+      }
+      return r;
+    }
+    // The indexed operators.
+    if !self.count_is(args, 1) || !self.bit_vectors(args, 1) {
+      return -1;
+    }
+    let a = args.get(0);
+    let w = self.width(a);
+    if op == T_EXTRACT {
+      if p >= w || q > p {
+        self.fail("extract needs width > i >= j");
+        return -1;
+      }
+      return self.node(T_EXTRACT, p - q + 1, a, -1, -1, p, q);
+    }
+    if op == T_ZERO_EXTEND || op == T_SIGN_EXTEND {
+      return self.node(op, w + p, a, -1, -1, p, 0);
+    }
+    if op == T_REPEAT {
+      if p < 1 {
+        self.fail("repeat needs a count of at least 1");
+        return -1;
+      }
+      return self.node(T_REPEAT, w * p, a, -1, -1, p, 0);
+    }
+    return self.node(op, w, a, -1, -1, p % w, 0);
+  }
+
+  // ---- Commands ----
+
+  // Gives the symbol of the last atom the term `t`, in the current scope.
+  fn bind(self : &mut Session, t : i32) -> bool {
+    let name = self.atom_string();
+    if self.symbols.contains_key(&name) {
+      self.fail_at_atom("already declared:");
+      return false;
+    }
+    let _old = self.symbols.insert(name, t);
+    let again = self.atom_string();
+    self.bound.push(again);
+    return true;
+  }
+
+  // Reads one command, from its `(`.
+  fn command(self : &mut Session, out : &mut String) -> void {
+    self.pos += 1;
+    if !self.atom() {
+      return;
+    }
+    if self.is("assert") {
+      let t = self.term();
+      if t < 0 {
+        return;
+      }
+      if self.width(t) != 0 {
+        self.fail("assert needs a Bool");
+        return;
+      }
+      if !self.close() {
+        return;
+      }
+      self.assertions.push(t);
+      self.model_ok = false;
+      self.proof_ok = false;
+    } else if self.is("declare-const") || self.is("declare-fun") {
+      let fun = self.is("declare-fun");
+      if !self.atom() {
+        return;
+      }
+      let name_start = self.tok_start;
+      let name_end = self.tok_end;
+      if fun {
+        if !self.open() {
+          return;
+        }
+        if self.peek() != 41u8 {
+          self.fail("declare-fun with parameters is not supported");
+          return;
+        }
+        self.pos += 1;
+      }
+      let w = self.sort();
+      if w < 0 || !self.close() {
+        return;
+      }
+      let t = self.node(T_NAME, w, -1, -1, -1, self.names.len(), 0);
+      self.tok_start = name_start;
+      self.tok_end = name_end;
+      if !self.bind(t) {
+        return;
+      }
+      let name = self.atom_string();
+      self.names.push(name);
+      self.name_term.push(t);
+      self.model_ok = false;
+      self.proof_ok = false;
+    } else if self.is("define-fun") {
+      if !self.atom() {
+        return;
+      }
+      let name_start = self.tok_start;
+      let name_end = self.tok_end;
+      if !self.open() {
+        return;
+      }
+      if self.peek() != 41u8 {
+        self.fail("define-fun with parameters is not supported");
+        return;
+      }
+      self.pos += 1;
+      let w = self.sort();
+      if w < 0 {
+        return;
+      }
+      let t = self.term();
+      if t < 0 {
+        return;
+      }
+      if self.width(t) != w {
+        self.fail("the term does not have the sort of the definition");
+        return;
+      }
+      if !self.close() {
+        return;
+      }
+      self.tok_start = name_start;
+      self.tok_end = name_end;
+      let _bound = self.bind(t);
+      self.model_ok = false;
+      self.proof_ok = false;
+    } else if self.is("push") || self.is("pop") {
+      let push = self.is("push");
+      let mut n = 1;
+      if self.peek() != 41u8 {
+        n = self.number();
+        if n < 0 {
+          return;
+        }
+      }
+      if !self.close() {
+        return;
+      }
+      if push {
+        for _k in 0..n {
+          let sizes = [self.bound.len(), self.assertions.len(), self.nodes.len(), self.names.len(), self.const_bits.len()];
+          for s in 0..SCOPE {
+            self.scopes.push(sizes[s]);
+          }
+        }
+      } else {
+        if n * SCOPE > self.scopes.len() {
+          self.fail("pop of more scopes than push made");
+          return;
+        }
+        for _k in 0..n {
+          self.pop_scope();
+        }
+      }
+      self.model_ok = false;
+      self.proof_ok = false;
+    } else if self.is("check-sat") {
+      if !self.close() {
+        return;
+      }
+      self.check_sat(out);
+    } else if self.is("get-value") {
+      if !self.open() {
+        return;
+      }
+      let mut terms = Vec<i32>::new();
+      if !self.arguments(&mut terms) || !self.close() {
+        return;
+      }
+      if !self.model_ok {
+        self.fail("get-value needs a check-sat that answered sat");
+        return;
+      }
+      for i in 0..terms.len() {
+        if self.kind(terms.get(i)) != T_NAME {
+          self.fail("get-value supports declared names only");
+          return;
+        }
+      }
+      self.write_values(&terms, out);
+    } else if self.is("get-proof") {
+      if !self.close() {
+        return;
+      }
+      if !self.proof_ok {
+        self.fail("get-proof needs :produce-proofs and a check-sat that answered unsat");
+        return;
+      }
+      put(out, "(proof\n");
+      for k in 0..self.sat.proof_len() {
+        self.sat.write_lrat_step(k, out);
+      }
+      put(out, ")\n");
+    } else if self.is("set-logic") {
+      if !self.atom() {
+        return;
+      }
+      if !self.is("QF_BV") {
+        self.fail_at_atom("unsupported logic");
+        return;
+      }
+      let _closed = self.close();
+    } else if self.is("set-option") {
+      if !self.atom() {
+        return;
+      }
+      let proofs = self.is(":produce-proofs");
+      let rlimit = self.is(":rlimit");
+      if !self.atom() {
+        return;
+      }
+      if proofs {
+        self.produce_proofs = self.is("true");
+      } else if rlimit {
+        let v = self.atom_number();
+        if v < 0 {
+          self.fail_at_atom("expected a number, not");
+          return;
+        }
+        self.step_limit = v as i64;
+      }
+      let _closed = self.close();
+    } else if self.is("set-info") {
+      // The value can be any s-expression, and `run` skips the rest of a command after an
+      // error. So the rest of `set-info` is skipped the same way, without an error.
+      self.pos = self.end_of_command(self.pos);
+    } else if self.is("echo") {
+      if !self.string_literal() {
+        return;
+      }
+      let from = self.tok_start;
+      let to = self.tok_end;
+      if !self.close() {
+        return;
+      }
+      out.push_ascii(34u8);
+      for i in from..to {
+        out.push_ascii(self.text.get(i));
+      }
+      out.push_ascii(34u8);
+      out.push_ascii(10u8);
+    } else if self.is("exit") {
+      if !self.close() {
+        return;
+      }
+      self.exited = true;
+    } else {
+      self.fail_at_atom("unknown command");
+    }
+  }
+
+  // Undoes the newest `push`.
+  fn pop_scope(self : &mut Session) -> void {
+    let at = self.scopes.len() - SCOPE;
+    let bound = self.scopes.get(at);
+    let assertions = self.scopes.get(at + 1);
+    let nodes = self.scopes.get(at + 2);
+    let names = self.scopes.get(at + 3);
+    let const_bits = self.scopes.get(at + 4);
+    while self.bound.len() > bound {
+      match self.bound.pop() {
+        Option<String>::Some(s) => {
+          let _removed = self.symbols.remove(&s);
+        },
+        Option<String>::None() => {}
+      }
+    }
+    while self.assertions.len() > assertions {
+      let _a = self.assertions.pop();
+    }
+    while self.nodes.len() > nodes {
+      let _w = self.nodes.pop();
+    }
+    while self.names.len() > names {
+      let _n = self.names.pop();
+      let _t = self.name_term.pop();
+    }
+    while self.const_bits.len() > const_bits {
+      let _b = self.const_bits.pop();
+    }
+    for _k in 0..SCOPE {
+      let _s = self.scopes.pop();
+    }
+  }
+
+  // Bit-blasts the assertions in scope, solves the clauses, and writes the answer.
+  fn check_sat(self : &mut Session, out : &mut String) -> void {
+    self.sat = Solver::new();
+    if self.produce_proofs {
+      self.sat.enable_proof();
+    }
+    self.sat.set_step_limit(self.step_limit);
+    self.ands = HashMap<i64, i32>::new();
+    self.xors = HashMap<i64, i32>::new();
+    self.bits = Vec<i32>::new();
+    self.memo = Vec<i32>::new();
+    for _t in 0..(self.nodes.len() / NODE) {
+      self.memo.push(-1);
+    }
+    let _true_var = self.sat.new_var();
+    self.clause1(TRUE_LIT);
+    for i in 0..self.assertions.len() {
+      let assertion = self.assertions.get(i);
+      let at = self.blast(assertion);
+      let lit = self.bits.get(at);
+      self.clause1(lit);
+    }
+    match self.sat.solve() {
+      Answer::Sat => {
+        put(out, "sat\n");
+        self.model_ok = true;
+        self.proof_ok = false;
+      },
+      Answer::Unsat => {
+        put(out, "unsat\n");
+        self.model_ok = false;
+        self.proof_ok = self.produce_proofs;
+      },
+      Answer::Unknown => {
+        put(out, "unknown\n");
+        self.model_ok = false;
+        self.proof_ok = false;
+      }
+    }
+  }
+
+  // Writes `((name value) ...)` for the names `terms`, with the values of the last `sat`.
+  fn write_values(self : &Session, terms : &Vec<i32>, out : &mut String) -> void {
+    out.push_ascii(40u8);
+    for i in 0..terms.len() {
+      let t = terms.get(i);
+      if i > 0 {
+        put(out, "\n ");
+      }
+      out.push_ascii(40u8);
+      let name = self.names.get_ref(self.param(t, 0));
+      let mut plain = name.len() > 0;
+      for k in 0..name.len() {
+        if ends_atom(name.byte(k)) {
+          plain = false;
+        }
+      }
+      if !plain {
+        out.push_ascii(124u8);
+      }
+      out.push_str(name);
+      if !plain {
+        out.push_ascii(124u8);
+      }
+      out.push_ascii(32u8);
+      let w = self.width(t);
+      let at = if t < self.memo.len() {
+        self.memo.get(t)
+      } else {
+        -1
+      };
+      if w == 0 {
+        if at >= 0 && self.bit_value(self.bits.get(at)) {
+          put(out, "true");
+        } else {
+          put(out, "false");
+        }
+      } else if w % 4 == 0 {
+        put(out, "#x");
+        let mut d = w / 4 - 1;
+        while d >= 0 {
+          let mut digit = 0;
+          for k in 0..4 {
+            if at >= 0 && self.bit_value(self.bits.get(at + 4 * d + k)) {
+              digit += 1 << k;
+            }
+          }
+          if digit < 10 {
+            out.push_ascii((48 + digit) as u8);
+          } else {
+            out.push_ascii((87 + digit) as u8);
+          }
+          d -= 1;
+        }
+      } else {
+        put(out, "#b");
+        let mut k = w - 1;
+        while k >= 0 {
+          if at >= 0 && self.bit_value(self.bits.get(at + k)) {
+            out.push_ascii(49u8);
+          } else {
+            out.push_ascii(48u8);
+          }
+          k -= 1;
+        }
+      }
+      out.push_ascii(41u8);
+    }
+    out.push_ascii(41u8);
+    out.push_ascii(10u8);
+  }
+
+  // The value of a bit of a name in the last `sat` answer. Each such bit is a new variable.
+  fn bit_value(self : &Session, var : i32) -> bool {
+    if var <= 0 {
+      panic("Session::bit_value: a bit of a name is not a variable. This is a bug in std::algo::smt.");
+    }
+    return self.sat.value(var);
+  }
+
+  // ---- Gates ----
+
+  fn clause1(self : &mut Session, a : i32) -> void {
+    let mut c = Vec<i32>::new();
+    c.push(a);
+    self.sat.add_clause(&c);
+  }
+
+  fn clause2(self : &mut Session, a : i32, b : i32) -> void {
+    let mut c = Vec<i32>::new();
+    c.push(a);
+    c.push(b);
+    self.sat.add_clause(&c);
+  }
+
+  fn clause3(self : &mut Session, a : i32, b : i32, d : i32) -> void {
+    let mut c = Vec<i32>::new();
+    c.push(a);
+    c.push(b);
+    c.push(d);
+    self.sat.add_clause(&c);
+  }
+
+  // A literal that is true when `a` and `b` are. A new gate `v` with the inputs `x < y` adds
+  // the clauses `-v x`, `-v y` and `v -x -y`.
+  fn and_gate(self : &mut Session, a : i32, b : i32) -> i32 {
+    if a == FALSE_LIT || b == FALSE_LIT || a == -b {
+      return FALSE_LIT;
+    }
+    if a == TRUE_LIT || a == b {
+      return b;
+    }
+    if b == TRUE_LIT {
+      return a;
+    }
+    let x = min(a, b);
+    let y = max(a, b);
+    let key = pair_key(x, y);
+    match self.ands.get(&key) {
+      Option<&i32>::Some(v) => {
+        return *v;
+      },
+      Option<&i32>::None() => {}
+    }
+    let v = self.sat.new_var();
+    self.clause2(-v, x);
+    self.clause2(-v, y);
+    self.clause3(v, -x, -y);
+    let _old = self.ands.insert(key, v);
+    return v;
+  }
+
+  fn or_gate(self : &mut Session, a : i32, b : i32) -> i32 {
+    return -self.and_gate(-a, -b);
+  }
+
+  // A literal that is true when one of `a` and `b` is. The gate takes the variables of `a` and
+  // `b`, and the result is negated when one of them is negative. A new gate `v` with the
+  // variables `x < y` adds the clauses `-v x y`, `-v -x -y`, `v -x y` and `v x -y`.
+  fn xor_gate(self : &mut Session, a : i32, b : i32) -> i32 {
+    if a == FALSE_LIT {
+      return b;
+    }
+    if b == FALSE_LIT {
+      return a;
+    }
+    if a == TRUE_LIT {
+      return -b;
+    }
+    if b == TRUE_LIT {
+      return -a;
+    }
+    if a == b {
+      return FALSE_LIT;
+    }
+    if a == -b {
+      return TRUE_LIT;
+    }
+    let negated = (a < 0) != (b < 0);
+    let va = if a < 0 {
+      -a
+    } else {
+      a
+    };
+    let vb = if b < 0 {
+      -b
+    } else {
+      b
+    };
+    let x = min(va, vb);
+    let y = max(va, vb);
+    let key = pair_key(x, y);
+    let mut v = 0;
+    match self.xors.get(&key) {
+      Option<&i32>::Some(g) => {
+        v = *g;
+      },
+      Option<&i32>::None() => {}
+    }
+    if v == 0 {
+      v = self.sat.new_var();
+      self.clause3(-v, x, y);
+      self.clause3(-v, -x, -y);
+      self.clause3(v, -x, y);
+      self.clause3(v, x, -y);
+      let _old = self.xors.insert(key, v);
+    }
+    if negated {
+      return -v;
+    }
+    return v;
+  }
+
+  // `t` when `c` is true, else `e`: `(c and t) or (-c and e)`.
+  fn ite_gate(self : &mut Session, c : i32, t : i32, e : i32) -> i32 {
+    if c == TRUE_LIT || t == e {
+      return t;
+    }
+    if c == FALSE_LIT {
+      return e;
+    }
+    let x = self.and_gate(c, t);
+    let y = self.and_gate(-c, e);
+    return self.or_gate(x, y);
+  }
+
+  // ---- Bit-blasting ----
+
+  // The `n` bits that start at `at` in `bits`.
+  fn bits_at(self : &Session, at : i32, n : i32) -> Vec<i32> {
+    let mut v = Vec<i32>::new();
+    for i in 0..n {
+      v.push(self.bits.get(at + i));
+    }
+    return v;
+  }
+
+  // `x + y + carry`, lowest bit first. Bit i adds `t = x_i xor y_i`, the sum `t xor carry`,
+  // and below the top bit the carry `(x_i and y_i) or (t and carry)`.
+  fn add_bits(self : &mut Session, x : &Vec<i32>, y : &Vec<i32>, carry_in : i32) -> Vec<i32> {
+    let w = x.len();
+    let mut out = Vec<i32>::new();
+    let mut carry = carry_in;
+    for i in 0..w {
+      let t = self.xor_gate(x.get(i), y.get(i));
+      out.push(self.xor_gate(t, carry));
+      if i + 1 < w {
+        let g = self.and_gate(x.get(i), y.get(i));
+        let p = self.and_gate(t, carry);
+        carry = self.or_gate(g, p);
+      }
+    }
+    return out;
+  }
+
+  // `x < y` as unsigned numbers. From the lowest bit up:
+  // `less = (-x_i and y_i) or (-(x_i xor y_i) and less)`.
+  fn less_bits(self : &mut Session, x : &Vec<i32>, y : &Vec<i32>) -> i32 {
+    let mut less = FALSE_LIT;
+    for i in 0..x.len() {
+      let d = self.xor_gate(x.get(i), y.get(i));
+      let l = self.and_gate(-x.get(i), y.get(i));
+      let m = self.and_gate(-d, less);
+      less = self.or_gate(l, m);
+    }
+    return less;
+  }
+
+  // `x == y`: the AND of `-(x_i xor y_i)`, from the lowest bit up.
+  fn equal_bits(self : &mut Session, x : &Vec<i32>, y : &Vec<i32>) -> i32 {
+    let mut r = TRUE_LIT;
+    for i in 0..x.len() {
+      let d = self.xor_gate(x.get(i), y.get(i));
+      r = self.and_gate(r, -d);
+    }
+    return r;
+  }
+
+  // Bit-blasts term `t`, and returns where its bits start in `bits`. A Bool has one bit.
+  fn blast(self : &mut Session, t : i32) -> i32 {
+    let done = self.memo.get(t);
+    if done >= 0 {
+      return done;
+    }
+    let k = self.kind(t);
+    let w = self.width(t);
+    // The arguments first, left to right.
+    let mut at = Vec<i32>::new();
+    let mut size = Vec<i32>::new();
+    for i in 0..3 {
+      let a = self.arg(t, i);
+      if a >= 0 {
+        at.push(self.blast(a));
+        let aw = self.width(a);
+        size.push(if aw == 0 {
+          1
+        } else {
+          aw
+        });
+      }
+    }
+    let mut x = Vec<i32>::new();
+    let mut y = Vec<i32>::new();
+    let mut z = Vec<i32>::new();
+    if at.len() > 0 {
+      x = self.bits_at(at.get(0), size.get(0));
+    }
+    if at.len() > 1 {
+      y = self.bits_at(at.get(1), size.get(1));
+    }
+    if at.len() > 2 {
+      z = self.bits_at(at.get(2), size.get(2));
+    }
+    let p = self.param(t, 0);
+    let q = self.param(t, 1);
+    let mut out = Vec<i32>::new();
+    if k == T_NAME {
+      let n = if w == 0 {
+        1
+      } else {
+        w
+      };
+      for _i in 0..n {
+        out.push(self.sat.new_var());
+      }
+    } else if k == T_BOOL {
+      out.push(if p == 1 {
+        TRUE_LIT
+      } else {
+        FALSE_LIT
+      });
+    } else if k == T_BITS {
+      for i in 0..w {
+        out.push(if self.const_bits.get(p + i) == 1i8 {
+          TRUE_LIT
+        } else {
+          FALSE_LIT
+        });
+      }
+    } else if k == T_NOT {
+      out.push(-x.get(0));
+    } else if k == T_AND {
+      out.push(self.and_gate(x.get(0), y.get(0)));
+    } else if k == T_OR {
+      out.push(self.or_gate(x.get(0), y.get(0)));
+    } else if k == T_XOR {
+      out.push(self.xor_gate(x.get(0), y.get(0)));
+    } else if k == T_IMPLIES {
+      out.push(self.or_gate(-x.get(0), y.get(0)));
+    } else if k == T_EQ {
+      if self.width(self.arg(t, 0)) == 0 {
+        out.push(-self.xor_gate(x.get(0), y.get(0)));
+      } else {
+        out.push(self.equal_bits(&x, &y));
+      }
+    } else if k == T_ITE {
+      for i in 0..y.len() {
+        out.push(self.ite_gate(x.get(0), y.get(i), z.get(i)));
+      }
+    } else if k == T_BVNOT {
+      for i in 0..w {
+        out.push(-x.get(i));
+      }
+    } else if k == T_BVAND {
+      for i in 0..w {
+        out.push(self.and_gate(x.get(i), y.get(i)));
+      }
+    } else if k == T_BVOR {
+      for i in 0..w {
+        out.push(self.or_gate(x.get(i), y.get(i)));
+      }
+    } else if k == T_BVXOR {
+      for i in 0..w {
+        out.push(self.xor_gate(x.get(i), y.get(i)));
+      }
+    } else if k == T_BVNEG {
+      // `-x` is `0 + not x + 1`.
+      let mut zero = Vec<i32>::new();
+      let mut inverse = Vec<i32>::new();
+      for i in 0..w {
+        zero.push(FALSE_LIT);
+        inverse.push(-x.get(i));
+      }
+      out = self.add_bits(&zero, &inverse, TRUE_LIT);
+    } else if k == T_BVADD {
+      out = self.add_bits(&x, &y, FALSE_LIT);
+    } else if k == T_BVSUB {
+      // `x - y` is `x + not y + 1`.
+      let mut inverse = Vec<i32>::new();
+      for i in 0..w {
+        inverse.push(-y.get(i));
+      }
+      out = self.add_bits(&x, &inverse, TRUE_LIT);
+    } else if k == T_BVMUL {
+      // For each bit i of y that is not false, add `x << i` with each bit ANDed with y_i.
+      for _i in 0..w {
+        out.push(FALSE_LIT);
+      }
+      for i in 0..w {
+        let b = y.get(i);
+        if b == FALSE_LIT {
+          continue;
+        }
+        let mut row = Vec<i32>::new();
+        for j in 0..w {
+          if j < i {
+            row.push(FALSE_LIT);
+          } else {
+            row.push(self.and_gate(b, x.get(j - i)));
+          }
+        }
+        out = self.add_bits(&out, &row, FALSE_LIT);
+      }
+    } else if k == T_BVULT {
+      out.push(self.less_bits(&x, &y));
+    } else if k == T_BVSLT {
+      // As signed numbers, the top bit counts below zero: flip it and compare unsigned.
+      let n = x.len();
+      let top_x = -x.get(n - 1);
+      let top_y = -y.get(n - 1);
+      x.set(n - 1, top_x);
+      y.set(n - 1, top_y);
+      out.push(self.less_bits(&x, &y));
+    } else if k == T_CONCAT {
+      for i in 0..y.len() {
+        out.push(y.get(i));
+      }
+      for i in 0..x.len() {
+        out.push(x.get(i));
+      }
+    } else if k == T_EXTRACT {
+      for i in q..(p + 1) {
+        out.push(x.get(i));
+      }
+    } else if k == T_ZERO_EXTEND || k == T_SIGN_EXTEND {
+      let n = x.len();
+      for i in 0..n {
+        out.push(x.get(i));
+      }
+      let fill = if k == T_ZERO_EXTEND {
+        FALSE_LIT
+      } else {
+        x.get(n - 1)
+      };
+      for _i in 0..p {
+        out.push(fill);
+      }
+    } else if k == T_REPEAT {
+      for _r in 0..p {
+        for i in 0..x.len() {
+          out.push(x.get(i));
+        }
+      }
+    } else if k == T_ROTATE_LEFT {
+      // Bit i of the result is bit i - p of x.
+      for i in 0..w {
+        out.push(x.get((i - p + w) % w));
+      }
+    } else if k == T_ROTATE_RIGHT {
+      for i in 0..w {
+        out.push(x.get((i + p) % w));
+      }
+    } else if k == T_BVCOMP {
+      out.push(self.equal_bits(&x, &y));
+    } else {
+      panic("Session::blast: unknown term. This is a bug in std::algo::smt.");
+    }
+    let start = self.bits.len();
+    for i in 0..out.len() {
+      self.bits.push(out.get(i));
+    }
+    self.memo.set(t, start);
+    return start;
+  }
+}

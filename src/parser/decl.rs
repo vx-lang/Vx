@@ -11,8 +11,73 @@
 //===----------------------------------------------------------------------===//
 
 use super::*;
+use crate::gid::Visibility;
+
+/// Turn the trailing expression of a function body, written without `;`, into `return <expr>`.
+/// A trait default method needs this as much as a normal function does.
+fn return_the_trailing_expression(body: &mut [Statement]) {
+    let Some(last) = body.last_mut() else {
+        return;
+    };
+    let Statement::ExprStmt(ExprStmtStmt {
+        expr,
+        has_semi,
+        span,
+    }) = last
+    else {
+        return;
+    };
+    // Two reasons a trailing expression is not the block's value: it produces nothing
+    // (an else-less `if`, an `unsafe` block with no trailing expression), or every path
+    // through it already returned.
+    if *has_semi
+        || crate::syntax::expr::yields_no_value(expr)
+        || crate::syntax::expr::diverges_on_every_path(expr)
+    {
+        return;
+    }
+    *last = Statement::Return(ReturnStmt {
+        expr: Some(expr.clone()),
+        span: *span,
+    });
+}
 
 impl<'a> Parser<'a> {
+    /// The message for a `#` where an item should start. Vx has no attributes. For
+    /// `#[derive(Clone)]` and `#[derive(Copy)]`, it shows the `impl` to write instead.
+    fn attribute_message(&self) -> String {
+        let mut message = String::from("Vx has no attributes yet, so `#[...]` does not work.");
+        let is_derive = self.peek_n(1).kind == TokenType::LeftBracket
+            && self.peek_n(2).kind == TokenType::Identifier("derive")
+            && self.peek_n(3).kind == TokenType::LeftParen;
+        if !is_derive {
+            return message;
+        }
+        let mut impls = Vec::new();
+        let mut offset = 4;
+        while let TokenType::Identifier(name) = self.peek_n(offset).kind {
+            match name {
+                "Clone" => {
+                    impls.push("`impl Clone for Type { fn clone(self : &Self) -> Self { ... } }`")
+                }
+                "Copy" => impls.push("`impl Copy for Type {}`"),
+                _ => {}
+            }
+            offset += 1;
+            if self.peek_n(offset).kind != TokenType::Comma {
+                break;
+            }
+            offset += 1;
+        }
+        if !impls.is_empty() {
+            message.push_str(&format!(
+                " Write the impl yourself: {}.",
+                impls.join(" and ")
+            ));
+        }
+        message
+    }
+
     pub(crate) fn expect_identifier(&mut self, msg: &str) -> ParseResult<'a, String> {
         let token = self.advance();
         match &token.kind {
@@ -28,16 +93,26 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// The parameters of a function. With `extent_names`, a tensor type of a parameter can name
+    /// its run-time extents, as `?n` does in `t : &Tensor<f32, [?n]>`.
     fn parse_comma_separated_params(
         &mut self,
+        extent_names: bool,
     ) -> ParseResult<'a, Vec<(crate::symbol::Symbol, Type)>> {
         let mut params: Vec<(crate::symbol::Symbol, crate::syntax::types::Type)> = Vec::new();
+        let mut name_tokens = Vec::new();
         if !self.check(&TokenType::RightParen) {
             loop {
                 let is_mut = self.match_token(&TokenType::Mut);
                 // Keep the name token so a missing type on `self` can point at the name.
                 let name_token = self.peek().clone();
+                let at = self.pos;
                 let name = self.expect_identifier("Expected parameter name")?;
+                // A parameter of a function with a body is in scope in the body, one level of
+                // braces down.
+                if extent_names {
+                    self.note_local(&name, at, 1);
+                }
                 if is_mut {
                     self.mut_params.push(name.clone().into());
                 }
@@ -50,12 +125,41 @@ impl<'a> Parser<'a> {
                     ));
                 }
                 self.consume(&TokenType::Colon, "Expected ':'")?;
-                let ty = self.parse_type()?;
+                let outer = std::mem::replace(&mut self.extent_names_allowed, extent_names);
+                let ty = self.parse_type();
+                self.extent_names_allowed = outer;
+                let ty = ty?;
+                let mut anywhere = Vec::new();
+                ty.all_extent_names(&mut anywhere);
+                let at_top =
+                    crate::syntax::types::extent_names(&[(name.clone().into(), ty.clone())]);
+                if anywhere.len() != at_top.len() {
+                    return Err(self.error_at(
+                        &name_token,
+                        &format!(
+                            "parameter `{name}`: a name such as `?{}` can stand only in the \
+                             tensor type of the parameter itself, as in `t : &Tensor<f32, [?n]>`",
+                            anywhere[0]
+                        ),
+                    ));
+                }
                 params.push((name.into(), ty));
+                name_tokens.push(name_token);
 
                 if !self.match_token(&TokenType::Comma) {
                     break;
                 }
+            }
+        }
+        // An extent name is a variable of the body, as a parameter is.
+        for (extent, _, _) in crate::syntax::types::extent_names(&params) {
+            if let Some(i) = params.iter().position(|(p, _)| *p == extent) {
+                return Err(self.error_at(
+                    &name_tokens[i],
+                    &format!(
+                        "`?{extent}` names an extent, so no parameter can have the name `{extent}`"
+                    ),
+                ));
             }
         }
         Ok(params)
@@ -147,6 +251,46 @@ impl<'a> Parser<'a> {
         Ok(bound)
     }
 
+    /// `extern fn`: a function with a body that the object file exports to C.
+    pub(crate) fn at_extern_fn(&self) -> bool {
+        self.check(&TokenType::Extern) && matches!(self.peek_n(1).kind, TokenType::Fn)
+    }
+
+    /// `pub`, `pkg` or neither, before an item. `pkg` and `ws` are levels only before `fn`,
+    /// `unsafe`, `extern` or `safe`. So a call of a macro with either name can still start an
+    /// item, and a variable in a function body can have either name.
+    pub(crate) fn parse_visibility(&mut self) -> ParseResult<'a, Visibility> {
+        if self.match_token(&TokenType::Pub) {
+            if self.check(&TokenType::LeftParen) {
+                return Err(self.error(
+                    "Vx has no `pub(..)`. Write `pkg fn` for a function that each file of its \
+                     package can call",
+                ));
+            }
+            return Ok(Visibility::Public);
+        }
+        if self.at_level_word("pkg") {
+            self.advance();
+            return Ok(Visibility::Package);
+        }
+        if self.at_level_word("ws") {
+            return Err(self.error(
+                "`ws` needs a workspace group, and Vx has no manifest to declare one yet. Write \
+                 `pkg` or `pub`",
+            ));
+        }
+        Ok(Visibility::Private)
+    }
+
+    /// Whether the level `word`, such as `pkg`, starts an item here.
+    pub(crate) fn at_level_word(&self, word: &str) -> bool {
+        self.peek().kind == TokenType::Identifier(word)
+            && matches!(
+                self.peek_n(1).kind,
+                TokenType::Fn | TokenType::Unsafe | TokenType::Extern | TokenType::Safe
+            )
+    }
+
     /// Whether a function declaration starts here: `fn`, or `unsafe fn`.
     pub(crate) fn at_fn_start(&self) -> bool {
         self.check(&TokenType::Fn)
@@ -156,7 +300,19 @@ impl<'a> Parser<'a> {
     pub fn parse_function(&mut self) -> ParseResult<'a, Function> {
         // A top-level `pub fn` has its `pub` read before this, so one here is on a method.
         if self.check(&TokenType::Pub) {
-            return Err(self.error("`pub` on a method is not supported yet"));
+            return Err(self.error("`pub` is not allowed here"));
+        }
+        if self.check(&TokenType::Unsafe) {
+            let level = match &self.peek_n(1).kind {
+                TokenType::Pub => Some("pub"),
+                TokenType::Identifier("pkg") => Some("pkg"),
+                _ => None,
+            };
+            if let Some(level) = level {
+                return Err(self.error(&format!(
+                    "write `{level} unsafe fn`: `{level}` comes before `unsafe`"
+                )));
+            }
         }
         let is_unsafe = self.match_token(&TokenType::Unsafe);
         self.consume(&TokenType::Fn, "Expected 'fn'")?;
@@ -174,9 +330,16 @@ impl<'a> Parser<'a> {
 
         self.consume(&TokenType::LeftParen, "Expected '(' after function name")?;
         self.mut_params.clear();
-        let params = self.parse_comma_separated_params()?;
+        let params = self.parse_comma_separated_params(true)?;
         let mut_params = std::mem::take(&mut self.mut_params);
         self.consume(&TokenType::RightParen, "Expected ')'")?;
+        if name == "main" && takes_a_root_and_more(&params) {
+            return Err(self.error_at(
+                name_token,
+                "A `main` that takes a `Root` can take one more parameter only: the words of \
+                 the command line, as a `Vec<String>`",
+            ));
+        }
 
         let mut topology = Topology::CPU;
         if self.match_token(&TokenType::On) {
@@ -203,12 +366,12 @@ impl<'a> Parser<'a> {
 
         let mut requires = Vec::new();
         while self.match_token(&TokenType::Requires) {
-            requires.push(self.parse_expr()?);
+            requires.push(self.parse_expr_before_block()?);
         }
 
         let mut ensures = Vec::new();
         while self.match_token(&TokenType::Ensures) {
-            ensures.push(self.parse_expr()?);
+            ensures.push(self.parse_expr_before_block()?);
         }
 
         // `where Reachable<A, B> [, Reachable<C, D>]*` -- topology transfer constraints.
@@ -256,27 +419,7 @@ impl<'a> Parser<'a> {
             self.parse_statement_into(&mut body)?;
         }
 
-        // Transform implicit return
-        if let Some(Statement::ExprStmt(ExprStmtStmt {
-            expr,
-            has_semi,
-            span,
-        })) = body.last().cloned()
-        {
-            // Two reasons a trailing expression is not the block's value: it produces nothing
-            // (an else-less `if`, an `unsafe` block with no trailing expression), or every path
-            // through it already returned.
-            if !has_semi
-                && !crate::syntax::expr::yields_no_value(&expr)
-                && !crate::syntax::expr::diverges_on_every_path(&expr)
-            {
-                let lsyntax_idx = body.len() - 1;
-                body[lsyntax_idx] = Statement::Return(ReturnStmt {
-                    expr: Some(expr),
-                    span,
-                });
-            }
-        }
+        return_the_trailing_expression(&mut body);
 
         self.consume(&TokenType::RightBrace, "Expected '}'")?;
 
@@ -287,7 +430,8 @@ impl<'a> Parser<'a> {
 
         Ok(Function {
             is_unsafe,
-            is_pub: false,
+            visibility: crate::gid::Visibility::Private,
+            exported: false,
             name: name.into(),
             generics,
             params,
@@ -301,6 +445,7 @@ impl<'a> Parser<'a> {
             doc_comment: None,
             span,
             file: None,
+            package: None,
         })
     }
 
@@ -1028,11 +1173,20 @@ impl<'a> Parser<'a> {
     /// Text rather than `f64` so [`crate::units::to_bytes`] can do exact integer arithmetic: `3.35`
     /// is not representable in binary floating point, and a parse-multiply-round pipeline is
     /// correct only for the particular values it happens to be given.
+    ///
+    /// The spellings are those of a literal in an expression, so `1_048_576` and `0x100000`
+    /// are read here too, and come back as plain decimal text.
     fn parse_number_text(&mut self, what: &str) -> ParseResult<'a, String> {
-        match &self.advance().kind {
-            TokenType::Number(s) => Ok(s.to_string()),
-            other => Err(self.error(&format!("Expected {}, got {:?}", what, other))),
+        let literal = match &self.advance().kind {
+            TokenType::Number(s) => s.to_string(),
+            other => return Err(self.error(&format!("Expected {}, got {:?}", what, other))),
+        };
+        let (text, suffix) =
+            crate::parser::expr::infer_number_literal(&literal).map_err(|e| self.error(&e))?;
+        if suffix.is_some() {
+            return Err(self.error(&format!("{what} takes no type suffix, got '{literal}'")));
         }
+        Ok(text)
     }
 
     /// Exact mantissa-times-unit, with the failure reported where the reader can see the figure.
@@ -1114,6 +1268,26 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    /// Refuse a second field of a struct, or a second variant of an enum, named `name`. `at` is
+    /// where it was written, and `what` is "field" or "variant".
+    fn refuse_second_name(
+        &self,
+        defined_at: &mut std::collections::HashMap<String, (usize, usize)>,
+        name: &str,
+        at: &Token<'a>,
+        what: &str,
+        owner: &str,
+    ) -> ParseResult<'a, ()> {
+        if let Some((line, column)) = defined_at.get(name) {
+            return Err(self.error_at(
+                at,
+                &format!("`{owner}` already has a {what} `{name}`, at {line}:{column}"),
+            ));
+        }
+        defined_at.insert(name.to_string(), (at.line, at.column));
+        Ok(())
+    }
+
     pub(crate) fn parse_struct_decl(&mut self) -> ParseResult<'a, StructDecl> {
         self.consume(&TokenType::Struct, "Expected 'struct'")?;
         let place_span = self.next_span();
@@ -1122,24 +1296,55 @@ impl<'a> Parser<'a> {
 
         let generics = self.parse_generic_params()?;
 
-        let mut invariants = Vec::new();
-        while self.match_token(&TokenType::Invariant) {
-            invariants.push(self.parse_expr()?);
+        if self.check(&TokenType::Invariant) {
+            return Err(self.error(&format!(
+                "an invariant of a struct comes after its last field, inside the braces. Move \
+                 this invariant into the braces of `{name}`."
+            )));
         }
 
         self.consume(&TokenType::LeftBrace, "Expected '{'")?;
         let mut fields: Vec<(crate::symbol::Symbol, crate::syntax::types::Type)> = Vec::new();
+        let mut field_at = std::collections::HashMap::new();
+        let mut invariants = Vec::new();
         while !self.check(&TokenType::RightBrace) && !self.check(&TokenType::Eof) {
-            let f_name = self.expect_identifier("Expected field name")?;
-            self.consume(&TokenType::Colon, "Expected ':'")?;
-            let f_type = self.parse_type()?;
-            fields.push((f_name.into(), f_type));
+            if self.match_token(&TokenType::Invariant) {
+                let start = self.pos;
+                invariants.push(self.parse_expr()?);
+                self.refuse_self_in_invariant(start, &name)?;
+            } else {
+                if !invariants.is_empty() {
+                    return Err(self.error(&format!(
+                        "a field cannot come after an invariant. Put each field of `{name}` \
+                         before its first invariant."
+                    )));
+                }
+                let at = self.peek().clone();
+                let f_name = self.expect_identifier("Expected field name")?;
+                self.refuse_second_name(&mut field_at, &f_name, &at, "field", &name)?;
+                self.consume(&TokenType::Colon, "Expected ':'")?;
+                let f_type = self.parse_type()?;
+                fields.push((f_name.into(), f_type));
+            }
 
             if !self.match_token(&TokenType::Comma) {
                 break;
             }
         }
         self.consume(&TokenType::RightBrace, "Expected '}'")?;
+        // The checker reads a field of an invariant as `self.<field>`.
+        for invariant in &mut invariants {
+            crate::syntax::visit_expr_mut(invariant, &mut |e| {
+                if let Expr::Identifier(id) = e {
+                    if fields.iter().any(|(field, _)| *field == id.name) {
+                        let this = Expr::Identifier(IdentifierExpr::new("self".into(), id.span));
+                        let member =
+                            MemberAccessExpr::new(Box::new(this), id.name.clone(), id.span);
+                        *e = Expr::MemberAccess(member);
+                    }
+                }
+            });
+        }
 
         // Remove generic params from scope
         for _ in 0..generics.len() {
@@ -1159,6 +1364,36 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// An invariant names the fields of its struct, so a written `self` is an error. `start` is
+    /// the position of the first token of the invariant.
+    fn refuse_self_in_invariant(&self, start: usize, struct_name: &str) -> ParseResult<'a, ()> {
+        let tokens = &self.tokens[start..self.pos];
+        for (i, token) in tokens.iter().enumerate() {
+            if token.kind != TokenType::Identifier("self") {
+                continue;
+            }
+            let field = match (tokens.get(i + 1), tokens.get(i + 2)) {
+                (Some(dot), Some(next)) if dot.kind == TokenType::Dot => match &next.kind {
+                    TokenType::Identifier(field) => Some(*field),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let message = match field {
+                Some(field) => format!(
+                    "an invariant names a field without `self`. Write `{field}`, not \
+                     `self.{field}`."
+                ),
+                None => format!(
+                    "an invariant cannot name `self`. It can name only the fields of \
+                     `{struct_name}`."
+                ),
+            };
+            return Err(self.error_at(token, &message));
+        }
+        Ok(())
+    }
+
     pub(crate) fn parse_enum_decl(&mut self) -> ParseResult<'a, EnumDecl> {
         self.consume(&TokenType::Enum, "Expected 'enum'")?;
         let place_span = self.next_span();
@@ -1172,8 +1407,11 @@ impl<'a> Parser<'a> {
             crate::symbol::Symbol,
             Option<Vec<crate::syntax::types::Type>>,
         )> = Vec::new();
+        let mut variant_at = std::collections::HashMap::new();
         while !self.check(&TokenType::RightBrace) && !self.check(&TokenType::Eof) {
+            let at = self.peek().clone();
             let v_name = self.expect_identifier("Expected enum variant name")?;
+            self.refuse_second_name(&mut variant_at, &v_name, &at, "variant", &name)?;
 
             let mut payload = None;
             if self.match_token(&TokenType::LeftParen) {
@@ -1248,6 +1486,7 @@ impl<'a> Parser<'a> {
             }
             let decl_line = self.peek().line;
             let decl_column = self.peek().column;
+            let visibility = self.parse_visibility()?;
             let is_safe = self.match_token(&TokenType::Safe);
             self.consume(&TokenType::Fn, "Expected 'fn'")?;
             let name = self.expect_identifier("Expected function name")?;
@@ -1272,7 +1511,7 @@ impl<'a> Parser<'a> {
             }
 
             self.consume(&TokenType::LeftParen, "Expected '('")?;
-            let params = self.parse_comma_separated_params()?;
+            let params = self.parse_comma_separated_params(false)?;
             self.consume(&TokenType::RightParen, "Expected ')'")?;
 
             self.consume(&TokenType::Arrow, "Expected '->'")?;
@@ -1287,6 +1526,7 @@ impl<'a> Parser<'a> {
             }
 
             externs.push(ExternDecl {
+                visibility,
                 name: name.into(),
                 is_safe,
                 memories,
@@ -1299,6 +1539,8 @@ impl<'a> Parser<'a> {
                     length: 0,
                     expansion: self.expansion(),
                 },
+                file: None,
+                package: None,
                 doc_comment,
             });
         }
@@ -1351,7 +1593,7 @@ impl<'a> Parser<'a> {
                 return Err(self.error("`unsafe fn` on a trait method is not supported yet"));
             }
             if self.check(&TokenType::Pub) {
-                return Err(self.error("`pub` on a method is not supported yet"));
+                return Err(self.error("a method of a trait needs no `pub`: each one is public"));
             }
             self.consume(&TokenType::Fn, "Expected 'fn' in trait")?;
             let method_name = self.expect_identifier("Expected method name")?;
@@ -1360,14 +1602,14 @@ impl<'a> Parser<'a> {
             let method_generics = self.parse_generic_params()?;
             self.consume(&TokenType::LeftParen, "Expected '('")?;
             self.mut_params.clear();
-            let params = self.parse_comma_separated_params()?;
+            let params = self.parse_comma_separated_params(false)?;
             let mut_params = std::mem::take(&mut self.mut_params);
             self.consume(&TokenType::RightParen, "Expected ')'")?;
             self.consume(&TokenType::Arrow, "Expected '->'")?;
             let return_type = self.parse_return_type()?;
             let mut ensures = Vec::new();
             while self.match_token(&TokenType::Ensures) {
-                ensures.push(self.parse_expr()?);
+                ensures.push(self.parse_expr_before_block()?);
             }
             // A trait method is either a requirement, ending in `;`, or a default, whose body
             // an impl inherits unless it writes its own.
@@ -1380,6 +1622,7 @@ impl<'a> Parser<'a> {
                     &TokenType::RightBrace,
                     "Expected '}' after trait method body",
                 )?;
+                return_the_trailing_expression(&mut body);
                 Some(body)
             } else {
                 self.consume(
@@ -1451,9 +1694,11 @@ impl<'a> Parser<'a> {
         // if we see `Identifier` followed by `for`, it's a trait. Otherwise it's a type.
         // Note: parse_type handles `Struct(name)`, which is an identifier!
         // We can just peek ahead.
+        let mut target_token = self.peek().clone();
         let parsed_type = self.parse_type()?;
         let target_type = if self.check(&TokenType::For) {
             self.advance(); // consume 'for'
+            target_token = self.peek().clone();
             if let Type::Struct(name, _) = parsed_type {
                 trait_name = Some(name);
             } else if let Type::GenericInstance(inner, args) = parsed_type {
@@ -1470,6 +1715,22 @@ impl<'a> Parser<'a> {
         } else {
             parsed_type
         };
+        // No method call finds a method of an impl for `&T` or `*mut T`.
+        if let Type::Borrow { inner, .. } | Type::Ref(inner, _) | Type::Pointer(inner, ..) =
+            &target_type
+        {
+            let header = match &trait_name {
+                Some(t) => format!("impl {t} for {inner}"),
+                None => format!("impl {inner}"),
+            };
+            return Err(self.error_at(
+                &target_token,
+                &format!(
+                    "an impl is for a type, not for a reference or a raw pointer to it. Write \
+                     `{header}`"
+                ),
+            ));
+        }
 
         self.consume(&TokenType::LeftBrace, "Expected '{' after impl target")?;
         let outer_self = self.impl_self.replace(target_type.clone());
@@ -1504,7 +1765,16 @@ impl<'a> Parser<'a> {
                 continue;
             }
 
+            let pub_token = self.peek().clone();
+            let visibility = self.parse_visibility()?;
+            if visibility != Visibility::Private && trait_name.is_some() {
+                return Err(self.error_at(
+                    &pub_token,
+                    "a method of a trait impl needs no `pub`: the trait makes it public",
+                ));
+            }
             let mut method = self.parse_function()?;
+            method.visibility = visibility;
             method.doc_comment = doc_comment;
             // A method of a generic impl block has the block's parameters in scope, so the
             // method is generic too even when it declares none of its own. Saying so here is
@@ -1546,6 +1816,7 @@ impl<'a> Parser<'a> {
             assoc_bindings,
             copied_defaults: Vec::new(),
             is_unsafe: false,
+            is_extern: false,
         })
     }
 
@@ -1636,6 +1907,7 @@ impl<'a> Parser<'a> {
     /// an unparsed token tree -- because what it expands to is decided by the macro's rules,
     /// not by this parser.
     fn parse_item_macro_call(&mut self) -> ParseResult<'a, crate::syntax::stmt::MacroCallStmt> {
+        let span = self.next_span();
         let name = match &self.advance().kind {
             TokenType::Identifier(s) => s.to_string(),
             other => {
@@ -1649,12 +1921,14 @@ impl<'a> Parser<'a> {
             block_tree = Some(self.parse_token_tree()?);
         }
         let has_semi = self.match_token(&TokenType::Semicolon);
+        // A macro call outside a function has no variables in scope.
         Ok(crate::syntax::stmt::MacroCallStmt {
             name: name.into(),
             token_tree,
             block_tree,
             has_semi,
-            span: Span::default(),
+            span,
+            locals: Vec::new(),
         })
     }
 
@@ -1732,7 +2006,19 @@ impl<'a> Parser<'a> {
                 imports.push(self.parse_import_decl()?);
             } else if self.check(&TokenType::MacroRules) {
                 macros.push(self.parse_macro_def()?);
-            } else if self.check(&TokenType::Extern) {
+            } else if self.check(&TokenType::Extern)
+                && matches!(self.peek_n(1).kind, TokenType::Unsafe)
+                && matches!(self.peek_n(2).kind, TokenType::Impl)
+            {
+                return Err(self.error("write `unsafe extern impl`, not `extern unsafe impl`"));
+            } else if self.check(&TokenType::Extern)
+                && matches!(self.peek_n(1).kind, TokenType::Impl)
+            {
+                self.advance();
+                let mut ib = self.parse_impl_block()?;
+                ib.is_extern = true;
+                impls.push(ib);
+            } else if self.check(&TokenType::Extern) && !self.at_extern_fn() {
                 let mut at = self.peek().clone();
                 let block = self.parse_extern_block()?;
                 // A C function keeps its name, so a Vx function cannot share it.
@@ -1757,6 +2043,16 @@ impl<'a> Parser<'a> {
                 self.advance();
                 let mut ib = self.parse_impl_block()?;
                 ib.is_unsafe = true;
+                impls.push(ib);
+            } else if self.check(&TokenType::Unsafe)
+                && matches!(self.peek_n(1).kind, TokenType::Extern)
+                && matches!(self.peek_n(2).kind, TokenType::Impl)
+            {
+                self.advance();
+                self.advance();
+                let mut ib = self.parse_impl_block()?;
+                ib.is_unsafe = true;
+                ib.is_extern = true;
                 impls.push(ib);
             } else if self.check(&TokenType::Impl) {
                 // `impl Transfer<Memory::A, Memory::B> for Topology::X { ... }` is a transfer
@@ -1793,19 +2089,32 @@ impl<'a> Parser<'a> {
                 let mut c = self.parse_const_item()?;
                 c.doc_comment = doc_comment;
                 consts.push(c);
-            } else if self.at_fn_start() || self.check(&TokenType::Pub) {
+            } else if self.at_fn_start()
+                || self.check(&TokenType::Pub)
+                || self.at_level_word("pkg")
+                || self.at_level_word("ws")
+                || self.at_extern_fn()
+                || (self.check(&TokenType::Unsafe)
+                    && matches!(
+                        self.peek_n(1).kind,
+                        TokenType::Pub | TokenType::Identifier("pkg")
+                    ))
+            {
                 let start = self.peek().clone();
-                let is_pub = self.match_token(&TokenType::Pub);
-                if is_pub && !self.at_fn_start() {
-                    return Err(self.error("Expected 'fn' after 'pub'"));
+                let visibility = self.parse_visibility()?;
+                let has_level = visibility != Visibility::Private;
+                let exported = self.at_extern_fn() && self.match_token(&TokenType::Extern);
+                if (has_level || exported) && !self.at_fn_start() {
+                    return Err(self.error("Expected 'fn' after 'pub', 'pkg' or 'extern'"));
                 }
                 let mut f = self.parse_function()?;
                 // A generic function becomes one copy per type, each with its own name, so
                 // there is no single name to export.
-                if is_pub && !f.generics.is_empty() {
-                    return Err(self.error_at(&start, "a generic function cannot be `pub` yet"));
+                if exported && !f.generics.is_empty() {
+                    return Err(self.error_at(&start, "a generic function cannot be `extern`"));
                 }
-                f.is_pub = is_pub;
+                f.visibility = visibility;
+                f.exported = exported;
                 f.doc_comment = doc_comment;
                 // Vx has no overloading: a second `fn foo` replaced the first without a word.
                 let earlier = defined_at.get(&f.name).copied().or_else(|| {
@@ -1837,8 +2146,16 @@ impl<'a> Parser<'a> {
                 // `stamp_impl!(i32);` where an item goes. What it expands to is not known until
                 // macro expansion runs, so it is recorded and replaced there.
                 item_macros.push(self.parse_item_macro_call()?);
+            } else if self.peek().kind == TokenType::Unknown('#') {
+                return Err(self.error(&self.attribute_message()));
             } else if self.peek().kind == TokenType::Unknown('"') {
                 return Err(self.error(super::UNCLOSED_STRING));
+            } else if self.peek().kind == TokenType::Identifier("use") {
+                // A Rust programmer writes `use core::option::Option;` first. Vx has `import`,
+                // and it takes a module path, so the message does not repeat the user's path.
+                return Err(self.error(
+                    "Vx has no `use`: write `import` with a module path, as in `import core::option;`",
+                ));
             } else {
                 return Err(self.error(&format!(
                     "Unexpected token at top level: {:?}",
@@ -1856,7 +2173,7 @@ impl<'a> Parser<'a> {
                 path: vec!["core".into(), "tuple".into()],
             });
         }
-        // `Distinct::check(t)` is a call of a function in `core::distinct`.
+        // `Distinct::check(t)` and `DisjointRanges::check(t)` call functions in `core::distinct`.
         if self.uses_distinct_check
             && !imports.iter().any(|i: &ImportDecl| {
                 i.path.len() == 2 && &*i.path[0] == "core" && &*i.path[1] == "distinct"
@@ -1884,9 +2201,20 @@ impl<'a> Parser<'a> {
                 path: vec!["core".into(), "c_str".into()],
             });
         }
+        if give_main_its_root(&mut functions)
+            && !imports.iter().any(|i: &ImportDecl| {
+                i.path.len() == 2 && &*i.path[0] == "std" && &*i.path[1] == "root"
+            })
+        {
+            imports.push(ImportDecl {
+                path: vec!["std".into(), "root".into()],
+            });
+        }
         Ok(Program {
             module_path: self.source.to_string().into(), // Default fallback, should be overridden by pipeline
             file: None,
+            package: None,
+            standard_library: false,
             item_macros,
             imports,
             macros,
@@ -1900,6 +2228,9 @@ impl<'a> Parser<'a> {
             topologies,
             memories,
             transfer_impls,
+            macro_call_sites: Vec::new(),
+            macro_homes: Vec::new(),
+            no_trusted_code: None,
         })
     }
 
@@ -2006,6 +2337,82 @@ impl<'a> Parser<'a> {
         })
     }
 }
+/// `fn main(root : Root) -> i32` gets the capabilities of the program, and
+/// `fn main(root : Root, args : Vec<String>) -> i32` also gets the words of the command line.
+/// Its body becomes the function `main_with_root`. A generated `main` passes it the `Root` and
+/// the words from `std::root`. The generated `unsafe` blocks are not trusted code that a program
+/// wrote, so `vxc --audit` leaves them out. Returns whether `main` takes a `Root`.
+fn give_main_its_root(functions: &mut Vec<Function>) -> bool {
+    let takes_a_root = |f: &Function| {
+        f.name.as_ref() == "main" && matches!(&f.params[..], [(_, t)] | [(_, t), _] if is_a_root(t))
+    };
+    let Some(user) = functions.iter_mut().find(|f| takes_a_root(f)) else {
+        return false;
+    };
+    user.name = "main_with_root".into();
+    let span = user.span;
+    let mut main = Parser::parse_fn_from_str(if user.params.len() == 1 {
+        "fn main() -> i32 { return main_with_root(unsafe { root_of_the_program() }); }"
+    } else {
+        "fn main(argc : i32, argv : *mut *mut i8) -> i32 { \
+         return main_with_root(unsafe { root_of_the_program() }, \
+         unsafe { arguments_of_the_program(argc, argv) }); }"
+    });
+    main.span = span;
+    let Some(Statement::Return(ReturnStmt {
+        expr: Some(Expr::FunctionCall(call)),
+        ..
+    })) = main.body.first_mut()
+    else {
+        unreachable!("the generated `main` is one `return` of a call");
+    };
+    for arg in &mut call.args {
+        let Expr::UnsafeBlock(block) = arg else {
+            unreachable!("each argument of the generated call is an `unsafe` block");
+        };
+        block.generated = true;
+    }
+    functions.push(main);
+    true
+}
+
+fn is_a_root(t: &Type) -> bool {
+    matches!(t, Type::Struct(name, _) if name.as_ref() == "Root")
+}
+
+/// Whether `params` start with a `Root` and have more after it than one `Vec<String>`.
+fn takes_a_root_and_more(params: &[(crate::symbol::Symbol, Type)]) -> bool {
+    let is_the_command_line = |t: &Type| {
+        matches!(t, Type::GenericInstance(base, args)
+            if matches!(&**base, Type::Struct(v, _) if v.as_ref() == "Vec")
+                && matches!(args.as_slice(), [Type::Struct(s, _)] if s.as_ref() == "String"))
+    };
+    match params {
+        [(_, root), rest @ ..] if is_a_root(root) => match rest {
+            [] => false,
+            [(_, words)] => !is_the_command_line(words),
+            _ => true,
+        },
+        _ => false,
+    }
+}
+
+/// Whether `f` is the `main` that `give_main_its_root` writes, which makes the `Root` of the
+/// program.
+pub(crate) fn makes_the_root(f: &Function) -> bool {
+    let [Statement::Return(ReturnStmt {
+        expr: Some(Expr::FunctionCall(call)),
+        ..
+    })] = f.body.as_slice()
+    else {
+        return false;
+    };
+    f.name.as_ref() == "main"
+        && call.name.as_ref() == "main_with_root"
+        && !call.args.is_empty()
+        && (call.args.iter()).all(|a| matches!(a, Expr::UnsafeBlock(block) if block.generated))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2021,6 +2428,25 @@ mod tests {
         let program = parser.parse().unwrap();
         assert_eq!(program.functions.len(), 1);
         assert_eq!(program.functions[0].name.as_ref(), "main");
+    }
+
+    /// A `main` that takes a `Root` can take one more parameter: the words of the command line.
+    #[rstest]
+    #[case("fn main(root : Root) -> i32 { return 0; }", true)]
+    #[case("fn main(root : Root, args : Vec<String>) -> i32 { return 0; }", true)]
+    #[case("fn main(root : Root, count : i32) -> i32 { return 0; }", false)]
+    #[case("fn main(root : Root, args : Vec<i32>) -> i32 { return 0; }", false)]
+    #[case(
+        "fn main(root : Root, args : Vec<String>, n : i32) -> i32 { return 0; }",
+        false
+    )]
+    fn main_takes_a_root_and_only_the_command_line(#[case] input: &str, #[case] parses: bool) {
+        let tokens = Lexer::new(input).tokenize();
+        assert_eq!(
+            Parser::new(&tokens, input).parse().is_ok(),
+            parses,
+            "{input}"
+        );
     }
 
     #[test]
@@ -2127,13 +2553,9 @@ impl Transfer<Memory::L2, Memory::SMEM> for Topology::Dev {
         let tokens = lexer.tokenize();
         let mut parser = Parser::new(&tokens, input);
         let mut program = parser.parse().unwrap();
-        // Mirror the driver: collect rules into the name-keyed map the expander takes.
-        let mut rules = std::collections::HashMap::new();
-        for mac in &program.macros {
-            rules.insert(mac.name.clone(), mac.rules.clone());
-        }
+        let macros = crate::parser::MacroTable::new(std::iter::once(&program));
         let defaults = crate::resolver::collect_trait_defaults(std::iter::once(&program));
-        let expander = crate::parser::MacroExpander::new(&rules, &defaults);
+        let expander = crate::parser::MacroExpander::new(&macros, &defaults);
         expander.expand_module(&mut program).unwrap();
         let body = format!("{:?}", program.transfer_impls[0].methods[0].body);
         assert!(
@@ -2211,7 +2633,7 @@ fn distributed_matmul(a: Ref<Tensor<f32, [?, ?]>, Memory::CPU_DRAM>, b: Ref<Tens
             func.return_type,
             Type::Verified(Box::new(Type::Tensor(
                 ElementType::F32,
-                vec![Dim::Dyn, Dim::Dyn],
+                vec![Dim::Dyn(None), Dim::Dyn(None)],
                 None
             )))
         );
@@ -2236,6 +2658,7 @@ fn distributed_matmul(a: Ref<Tensor<f32, [?, ?]>, Memory::CPU_DRAM>, b: Ref<Tens
                 // A topology index is a compile-time dimension, stamped to its default type at
                 // parse time (#240) rather than left untyped like a value-position literal.
                 Topology::NPU(Box::new(Expr::Number(NumberExpr {
+                    written: None,
                     value: "0".to_string().into(),
                     ty: Some(ElementType::I32),
                     span: Span::default()
@@ -2269,7 +2692,7 @@ fn distributed_matmul(a: Ref<Tensor<f32, [?, ?]>, Memory::CPU_DRAM>, b: Ref<Tens
                 ty,
                 &Some(Type::Tensor(
                     ElementType::F32,
-                    vec![Dim::Dyn, Dim::Dyn],
+                    vec![Dim::Dyn(None), Dim::Dyn(None)],
                     None
                 ))
             );
@@ -2277,8 +2700,7 @@ fn distributed_matmul(a: Ref<Tensor<f32, [?, ?]>, Memory::CPU_DRAM>, b: Ref<Tens
                 owner_type_args: _,
                 name: func_name,
                 args,
-                span: _,
-                type_args: _,
+                ..
             }) = expr
             {
                 assert_eq!(func_name.as_ref(), "Tensor");
@@ -2436,6 +2858,7 @@ fn distributed_matmul(a: Ref<Tensor<f32, [?, ?]>, Memory::CPU_DRAM>, b: Ref<Tens
                 assert_eq!(
                     **start,
                     Expr::Number(NumberExpr {
+                        written: None,
                         value: "0".to_string().into(),
                         ty: None,
                         span: Span::default()
@@ -2444,6 +2867,7 @@ fn distributed_matmul(a: Ref<Tensor<f32, [?, ?]>, Memory::CPU_DRAM>, b: Ref<Tens
                 assert_eq!(
                     **end,
                     Expr::Number(NumberExpr {
+                        written: None,
                         value: "10".to_string().into(),
                         ty: None,
                         span: Span::default()
@@ -2700,7 +3124,7 @@ fn distributed_matmul(a: Ref<Tensor<f32, [?, ?]>, Memory::CPU_DRAM>, b: Ref<Tens
         if let Type::Pointer(inner, None, true) = &program.externs[0].return_type {
             assert_eq!(
                 **inner,
-                Type::Tensor(ElementType::F32, vec![Dim::Dyn, Dim::Dyn], None)
+                Type::Tensor(ElementType::F32, vec![Dim::Dyn(None), Dim::Dyn(None)], None)
             );
         } else {
             panic!("Expected pointer return type");
@@ -2731,8 +3155,7 @@ fn stderr_write(buffer: *const u8, len: i64) -> i64 {
                 owner_type_args: _,
                 name,
                 args,
-                span: _,
-                type_args: _,
+                ..
             })) = expr
             {
                 assert_eq!(name.as_ref(), "vx_stdout_write");
@@ -2757,8 +3180,7 @@ fn stderr_write(buffer: *const u8, len: i64) -> i64 {
                 owner_type_args: _,
                 name,
                 args,
-                span: _,
-                type_args: _,
+                ..
             }) = expr
             {
                 assert_eq!(name.as_ref(), "vx_stderr_write");
