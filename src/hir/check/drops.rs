@@ -775,7 +775,12 @@ fn rename_in_node(e: &mut Expr, from: &str, to: &str) {
                 rename_stmt_names(b, from, to);
             }
         }
-        Expr::UnsafeBlock(b) => rename_stmt_names(&mut b.stmts, from, to),
+        Expr::UnsafeBlock(b) => {
+            for n in b.takes.iter_mut().filter(|n| n.as_ref() == from) {
+                *n = to.into();
+            }
+            rename_stmt_names(&mut b.stmts, from, to);
+        }
         Expr::ComptimeBlock(b) => rename_stmt_names(&mut b.stmts, from, to),
         Expr::SpawnOn(b) => rename_stmt_names(&mut b.stmts, from, to),
         Expr::TaskBlock(b) => rename_stmt_names(&mut b.stmts, from, to),

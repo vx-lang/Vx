@@ -364,6 +364,10 @@ pub enum Opcode {
     /// register, in its low 32 bits. Its high 32 bits hold the operation, the `Opcode` of
     /// `Add`, `Sub`, `Mul` or `Div`. See `elementwise_into_imm`.
     ElementwiseInto = 87,
+    /// At the start of a task: the task takes the value in the slot `operand1` at its `spawn`,
+    /// because it moves or copies the variable. The task then works on a slot of its own. It
+    /// never reads the slot outside, which the code around the task can use for a new value.
+    TaskTakes = 88,
 }
 
 /// The `imm` of an `ElementwiseInto` that writes `op` of its operands into `dst`.
@@ -611,6 +615,7 @@ impl Opcode {
             85 => TensorCast,
             86 => TensorRange,
             87 => ElementwiseInto,
+            88 => TaskTakes,
             8 => Call,
             9 => Ret,
             10 => Matmul,

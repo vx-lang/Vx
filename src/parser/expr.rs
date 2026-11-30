@@ -1075,6 +1075,7 @@ impl<'a> Parser<'a> {
                 cancels_on_err: None,
                 value_ty: None,
                 closure_body: false,
+                takes: Vec::new(),
             });
             return Ok(self.wrap_try(expr));
         } else if self.check(&TokenType::If) {
