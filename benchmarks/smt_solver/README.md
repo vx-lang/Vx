@@ -20,7 +20,9 @@ load average is below 2. Last, it compiles a program with one relaxed transfer 1
 solver, in turns.
 
 The results of 2026-11-30 on an Apple M4 and an Intel Xeon 6975P-C are in
-[results/2026-11-30-m4-and-xeon](results/2026-11-30-m4-and-xeon/README.md).
+[results/2026-11-30-m4-and-xeon](results/2026-11-30-m4-and-xeon/README.md). The results on the M4
+after the speedups of that day are in
+[results/2026-11-30-m4-after-the-speedups](results/2026-11-30-m4-after-the-speedups/README.md).
 
 ## Run it
 
