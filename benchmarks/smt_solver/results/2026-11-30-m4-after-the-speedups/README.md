@@ -1,7 +1,9 @@
 # The solver written in Vx against z3 on an Apple M4, after the speedups
 
 `benchmarks/smt_solver/run.py` timed the obligations of `src/hir/seam.rs` on 2026-11-30 at commit
-cac88ce34. The run of [2026-11-30-m4-and-xeon](../2026-11-30-m4-and-xeon/README.md) measured the
+cac88ce34. That commit is on no branch now, because PR #4355 was rebuilt on a newer `main`. Commit
+014e9d793 of the PR has the same files of the solver, of vxc and of `run.py`. It differs only in
+three methods of `Vec` from `main`, which the solver does not call. The run of [2026-11-30-m4-and-xeon](../2026-11-30-m4-and-xeon/README.md) measured the
 same obligations on the same machine with the same z3, before the changes that this report lists.
 
 ## The claim
@@ -29,7 +31,7 @@ The setup of the run before the changes applies, with these differences:
 
 | | Before | After |
 |---|---|---|
-| Commit | 331fdc59f, with the files of ec69033dd | cac88ce34 |
+| Commit | 331fdc59f, with the files of ec69033dd | cac88ce34, which has the solver of 014e9d793 |
 | Load (1, 5, 15 min) before the rounds | 1.73 to 1.80, 2.31 to 2.33, 2.87 to 2.88 | 1.89 to 1.90, 2.42 to 2.43, 2.80 to 2.81 |
 | The split of the Vx time | solve, reply, check | parse, solve, check |
 
@@ -94,12 +96,11 @@ The list of the run before the changes applies:
 - The obligations of `prover.rs`, which still go to z3 only.
 - Queries larger than those of `seam.rs`.
 - The same work on both sides: z3 writes no proof, and vxc checks no answer of z3.
-- A run on the Xeon after the changes.
 
 ## Files
 
 `m4/` has `setup.txt`, `round1.csv` to `round3.csv`, `compile.csv` and `summary.txt`, as `run.py`
-wrote them.
+wrote them, with the path of the checkout written as `<checkout>`.
 
 ## Command
 
