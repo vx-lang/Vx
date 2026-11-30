@@ -309,9 +309,27 @@ mod tests {
     #[test]
     fn test_format_off_block() {
         let input = "fn foo() -> i32 {\n// vx-format-begin: OFF\n      let   x = 1;\n// vx-format-end: OFF\nlet y = 2;\n}";
-        let expected = "fn foo() -> i32 {\n// vx-format-begin: OFF\n      let   x = 1;\n// vx-format-end: OFF\n  let y = 2;\n}";
+        let expected = "fn foo() -> i32 {\n// vx-format-begin: OFF\n      let   x = 1;\n  // vx-format-end: OFF\n  let y = 2;\n}";
         let formatted = format_file(input, 2);
         assert_eq!(formatted, expected);
+    }
+
+    #[test]
+    fn test_format_off_keeps_its_blocks_and_lines() {
+        // Outside the region, each of these lines would change.
+        let input = "fn main() -> i32 {\n  let mut x = 1;\n  // vx-format-begin: OFF\n  unsafe {\n    x = 2;\n  }\n  if x > 0 { x = 3; }\n  if x > 0{\n    x = 4;\n  }\n  let b = x\n    == 3;\n  // vx-format-end: OFF\n  return x;\n}";
+        assert_eq!(format_file(input, 2), input);
+    }
+
+    #[test]
+    fn test_format_off_end_marker_takes_the_indentation_of_the_code() {
+        let input = "fn foo() -> i32 {\n  // vx-format-begin: OFF\n  let   x = 1;\n      // vx-format-end: OFF\n  let y = 2;\n}";
+        let expected = "fn foo() -> i32 {\n  // vx-format-begin: OFF\n  let   x = 1;\n  // vx-format-end: OFF\n  let y = 2;\n}";
+        let result = format_file_with_report(input, &FormatConfig::default());
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+        let formatted = result.text;
+        assert_eq!(formatted, expected);
+        assert_eq!(format_file(&formatted, 2), expected);
     }
 
     #[test]

@@ -1,0 +1,48 @@
+//===- a_slice_of_bytes_finds_a_byte.vx - Vx Compiler -------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `find_byte` on a `Slice<u8>` gives the index of the first byte that equals its argument. It
+// searches 64 bytes at a time, so the test puts the byte at each side of the first 64 bytes,
+// and far after them. A slice that starts later counts from its own start. A byte that is not
+// there, and an empty slice, give `None`.
+//
+// EXPECT: at 0 0 | at 63 63 | at 64 64 | at 65 65 | at 1000 1000 | later 990 | first of two 5 | none true | empty true
+
+import core::option;
+import core::slice;
+import std::vec;
+
+// 1100 zero bytes with a 1 at `at`.
+fn with_one_at(at : i32) -> Vec<u8> {
+  let mut v = Vec<u8>::new();
+  for i in 0..1100 {
+    if i == at {
+      v.push(1u8);
+    } else {
+      v.push(0u8);
+    }
+  }
+  return v;
+}
+
+fn first_one(at : i32) -> i32 {
+  let v = with_one_at(at);
+  return v.slice(0, v.len()).find_byte(1u8).unwrap();
+}
+
+fn main() -> i32 {
+  print!("at 0 {} | at 63 {} | at 64 {} | at 65 {} | at 1000 {}", first_one(0), first_one(63),
+  first_one(64), first_one(65), first_one(1000));
+  let v = with_one_at(1000);
+  print!(" | later {}", v.slice(10, v.len()).find_byte(1u8).unwrap());
+  let mut two = with_one_at(5);
+  two.set(70, 1u8);
+  print!(" | first of two {}", two.slice(0, two.len()).find_byte(1u8).unwrap());
+  print!(" | none {}", v.slice(0, v.len()).find_byte(2u8).is_none());
+  println!(" | empty {}", v.slice(3, 3).find_byte(0u8).is_none());
+  return 0;
+}

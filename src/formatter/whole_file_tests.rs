@@ -126,7 +126,7 @@ fn braces_in_code_with_formatting_off_still_count_for_indentation() {
     let input = "fn read() -> i32 {\n// vx-format-begin: OFF\nif true {\n// vx-format-end: OFF\nreturn 1;\n}\nreturn 0;\n}";
     let result = checked(input, 100);
     assert!(result.warnings.is_empty(), "{:?}", result.warnings);
-    assert_eq!(result.text, "fn read() -> i32 {\n// vx-format-begin: OFF\nif true {\n// vx-format-end: OFF\n    return 1;\n  }\n  return 0;\n}");
+    assert_eq!(result.text, "fn read() -> i32 {\n// vx-format-begin: OFF\nif true {\n    // vx-format-end: OFF\n    return 1;\n  }\n  return 0;\n}");
 }
 
 #[test]
@@ -375,7 +375,10 @@ fn excluded_statements_do_not_disable_the_rest_of_the_body() {
     assert!(result.warnings.is_empty(), "{:?}", result.warnings);
     assert_eq!(
         result.text,
-        format!("fn known(value: i32) -> i32 {{\n{excluded}  return value;\n}}\n")
+        format!(
+            "fn known(value: i32) -> i32 {{\n{}  return value;\n}}\n",
+            excluded.replace("// vx-format-end: OFF", "  // vx-format-end: OFF")
+        )
     );
     assert_eq!(checked(&result.text, 100).text, result.text);
 }

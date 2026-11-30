@@ -315,3 +315,53 @@ fn child_shapes_reserve_parent_width_and_indent_once() {
     assert_eq!(parent.child_line().column, 8);
     assert!(parent.reserve(33).is_none());
 }
+
+struct HeaderWithoutFirstToken;
+
+impl NodeFormatter for HeaderWithoutFirstToken {
+    fn kind(&self) -> SyntaxKind {
+        SyntaxKind::Header
+    }
+
+    fn roots<'a>(&self, source: &'a SourceFileView<'_>) -> Vec<SyntaxNode<'a>> {
+        source
+            .functions
+            .iter()
+            .map(|function| SyntaxNode::Header(&function.header))
+            .collect()
+    }
+
+    fn format(
+        &self,
+        node: SyntaxNode<'_>,
+        context: &NodeContext<'_, '_, '_>,
+        _: Shape,
+    ) -> Result<Document, CoverageWarning> {
+        Ok(Document::Concat(
+            (node.tokens().start + 1..node.tokens().end)
+                .filter(|&token| {
+                    !matches!(
+                        context.source.tokens[token].token.kind,
+                        TokenType::Whitespace(_)
+                    )
+                })
+                .map(|token| Document::Token(TokenId(token)))
+                .collect(),
+        ))
+    }
+}
+
+#[test]
+#[should_panic(
+    expected = "internal formatter error: Layout removed, duplicated, or reordered source tokens"
+)]
+fn the_engine_stops_when_a_layout_drops_a_token() {
+    let formatter = HeaderWithoutFirstToken;
+    let formatters: &[&dyn NodeFormatter] = &[&formatter];
+    let registry = NodeRegistry::new(formatters).unwrap();
+    engine::format_source_with_registry(
+        "fn value() -> i32 { 1 }",
+        &FormatConfig::default(),
+        &registry,
+    );
+}

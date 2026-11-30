@@ -58,6 +58,7 @@ disagrees with the specification, the specification wins.
 | [`generics_design.md`](generics_design.md) | Monomorphization |
 | [`ast_reference.md`](ast_reference.md) | The AST, for people working on the frontend |
 | [`spawn_on.md`](spawn_on.md) | Why `spawn on` keeps sequential meaning, and how the runtime is meant to overlap it anyway |
+| [`solver/README.md`](solver/README.md) | The solver written in Vx that replaces z3: how its SAT, bit-vector and big-number parts work, with examples |
 
 ## Plans
 

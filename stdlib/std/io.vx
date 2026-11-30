@@ -141,6 +141,35 @@ impl Stdin {
     }
     return Result<u64, StdioError>::Ok(done);
   }
+
+  /// Read until the input ends, add the bytes to the end of `buffer`, and give how many there
+  /// were. Each read goes straight into the free room of `buffer`, so nothing is copied. After
+  /// an error, `buffer` keeps the bytes that arrived before it.
+  pub fn read_to_end(self : &mut Stdin, buffer : &mut Vec<u8>) -> Result<u64, StdioError> {
+    let start = buffer.len();
+    loop {
+      // Room for at least 64 KiB. When the buffer grows, its capacity at least doubles.
+      if buffer.capacity() - buffer.len() < 65536 {
+        buffer.reserve(65536);
+      }
+      let len = buffer.len();
+      let room = buffer.capacity() - len;
+      let mut count : u64 = 0;
+      let status = unsafe {
+        vx_stdin_read_some(add_mut(buffer.as_mut_ptr(), len as usize), room as u64,
+        (&mut count) as *mut u64)
+      };
+      if status != 0 {
+        return Result<u64, StdioError>::Err(stdio_error(status));
+      }
+      if count == 0 {
+        break;
+      }
+      // The read wrote `count` bytes after the first `len`.
+      unsafe { buffer.set_len(len + count as i32); }
+    }
+    return Result<u64, StdioError>::Ok((buffer.len() - start) as u64);
+  }
 }
 
 impl Stdout {

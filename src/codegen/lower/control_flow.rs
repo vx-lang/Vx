@@ -289,6 +289,13 @@ impl<'c> LowerToMelior<'c> for ForLoopStmt {
         let depth = gen.open_block();
         gen.note_shadow(self.iter.as_str());
         gen.allocs.remove(self.iter.as_str());
+        // A range's variable has the range's type, so an index `t[k]` of a `u8` range is
+        // widened as an unsigned number.
+        if let Some(ty) = range_type(gen, self) {
+            gen.ast_env.insert(self.iter.clone().into(), ty);
+        } else {
+            gen.ast_env.remove(self.iter.as_str());
+        }
         let kind = self.across.as_ref().and_then(|a| a.kind);
         gen.across_kinds.extend(kind);
         let result = lower_for_loop(self, gen, block);
@@ -333,16 +340,20 @@ fn loop_marks(for_loop: &ForLoopStmt, gen: &mut MeliorGenerator<'_>) -> Option<L
     }
 }
 
-/// Whether the range of `for_loop` has an unsigned type. An MLIR integer has no sign, so the
-/// checker's type of a bound decides. Both bounds have the same type.
-fn range_is_unsigned(gen: &MeliorGenerator<'_>, for_loop: &ForLoopStmt) -> bool {
+/// The type of the range of `for_loop`, as the checker gives it to a bound. Both bounds have
+/// the same type.
+fn range_type(gen: &MeliorGenerator<'_>, for_loop: &ForLoopStmt) -> Option<syntax::Type> {
     let Expr::Range(range) = &*for_loop.iterable else {
-        return false;
+        return None;
     };
-    let ty = gen
-        .infer_ast_type(&range.start)
-        .or_else(|| gen.infer_ast_type(&range.end));
-    matches!(ty, Some(syntax::Type::Scalar(e)) if e.is_unsigned_int())
+    gen.infer_ast_type(&range.start)
+        .or_else(|| gen.infer_ast_type(&range.end))
+}
+
+/// Whether the range of `for_loop` has an unsigned type. An MLIR integer has no sign, so the
+/// checker's type of a bound decides.
+fn range_is_unsigned(gen: &MeliorGenerator<'_>, for_loop: &ForLoopStmt) -> bool {
+    matches!(range_type(gen, for_loop), Some(syntax::Type::Scalar(e)) if e.is_unsigned_int())
 }
 
 /// The compare that keeps a loop over the range of `for_loop` going: `ult` for an unsigned
@@ -387,7 +398,7 @@ pub(super) fn lower_marked_range_loop<'c>(
     };
     let slot_ty = Type::parse(gen.context, &format!("memref<{ty}>"))
         .ok_or_else(|| LowerError::ParseType(format!("memref<{ty}>")))?;
-    let slot_of = |gen: &MeliorGenerator<'c>, value: Value<'c, 'c>, mark: Option<&str>| {
+    let slot_of = |gen: &MeliorGenerator<'c>, value: Value<'c, 'c>, marks: &[&str]| {
         let slot: Value<'c, 'c> = block
             .append_operation(
                 OperationBuilder::new("memref.alloca", gen.loc())
@@ -398,14 +409,20 @@ pub(super) fn lower_marked_range_loop<'c>(
             .into();
         let mut store =
             OperationBuilder::new("memref.store", gen.loc()).add_operands(&[value, slot]);
-        if let Some(mark) = mark {
+        for mark in marks {
             store = store.add_attributes(&[(Identifier::new(gen.context, mark), unit)]);
         }
         block.append_operation(store.build()?);
         Ok::<_, LowerError>(slot)
     };
-    let counter = slot_of(gen, start, marks.as_ref().map(|m| m.init))?;
-    let bound = slot_of(gen, end, marks.as_ref().and_then(|m| m.bound))?;
+    // `vx.parallel_unsigned` says that the loop counts in an unsigned type, so the trip and the
+    // split over the workers use unsigned arithmetic.
+    let mut init_marks: Vec<&str> = marks.as_ref().map(|m| m.init).into_iter().collect();
+    if init_marks == ["vx.parallel_init"] && range_is_unsigned(gen, for_loop) {
+        init_marks.push("vx.parallel_unsigned");
+    }
+    let counter = slot_of(gen, start, &init_marks)?;
+    let bound = slot_of(gen, end, marks.as_ref().and_then(|m| m.bound).as_slice())?;
 
     let region = block.parent_region().unwrap();
     let cond_block = region.append_block(melior::ir::Block::new(&[]));

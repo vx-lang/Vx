@@ -181,9 +181,10 @@ let   value = 1;
 // vx-format-end: OFF
 ```
 
-The formatter preserves both marker lines and enclosed text exactly.
+The formatter preserves the opening marker line and enclosed text exactly.
+The closing marker gets the indentation of the code around it.
 A macro call keeps its bytes exactly as written, but its first line gets the indentation of the code around it.
-A `macro_rules!` definition keeps its lines exactly as written.
+A `macro_rules name { ... }` definition keeps its lines exactly as written.
 File exclusions through TOML are not implemented yet.
 
 ## Function declarations

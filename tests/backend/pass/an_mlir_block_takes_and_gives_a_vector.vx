@@ -1,0 +1,30 @@
+//===- an_mlir_block_takes_and_gives_a_vector.vx - Vx Compiler ----*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// An `mlir!` block can take a `<N x T>` value and give one. Here it takes the square root of
+// each lane with `math.sqrt`, which LLVM can make one instruction for all lanes.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s
+// RUN: vxc --legacy-codegen %s 2>&1 | FileCheck %s
+// The flat code generator compiles it, with no fall back to the legacy one.
+// CHECK-NOT: declined
+// CHECK: roots 3 4
+
+fn root(a : <4 x f64>) -> <4 x f64> {
+  return mlir!( inputs : (%a = a : vector<4xf64>), returns : <4 x f64>, dialects : ["math"]) {
+    %r = math.sqrt %a : vector<4xf64>
+    macro.yield %r : vector<4xf64>
+  };
+}
+
+fn main() -> i32 {
+  let mut v : <4 x f64> = splat(9.0f64);
+  v[3] = 16.0f64;
+  let r = root(v);
+  println!("roots {} {}", r[0], r[3]);
+  return 0;
+}

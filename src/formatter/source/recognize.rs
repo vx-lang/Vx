@@ -186,8 +186,18 @@ impl<'source> SourceFileView<'source> {
                 begin.get_or_insert(start);
             } else if text.contains("vx-format-begin: ON") || text.contains("vx-format-end: OFF") {
                 if let Some(start) = begin.take() {
-                    let end = token.bytes.end
-                        + usize::from(self.text[token.bytes.end..].starts_with('\n'));
+                    // Formatting resumes before the closing marker's indentation.
+                    let line_start = self.text[..token.bytes.start]
+                        .rfind('\n')
+                        .map_or(0, |offset| offset + 1);
+                    let end = if self.text[line_start..token.bytes.start]
+                        .chars()
+                        .all(char::is_whitespace)
+                    {
+                        line_start
+                    } else {
+                        token.bytes.start
+                    };
                     self.exclusions.push(start..end);
                 }
             }
