@@ -1124,6 +1124,25 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Ends each borrow made since `before` that no variable in scope holds. Unlike
+    /// `restore_borrows_keeping_held`, a borrow that ended since `before` stays ended.
+    pub(crate) fn end_unheld_borrows_since(
+        &mut self,
+        before: &HashMap<crate::symbol::Symbol, Vec<BorrowRecord>>,
+    ) {
+        let held = |n: &str| {
+            self.borrow.is_running_task(n)
+                || Self::holder_depth(&self.scopes, &self.pending_lets, n).is_some()
+        };
+        let unheld: Vec<_> = self
+            .borrow
+            .added_copies_since(before)
+            .into_iter()
+            .filter(|(_, r)| !r.borrower_name.as_deref().is_some_and(held))
+            .collect();
+        self.borrow.forget_one_copy_each(unheld);
+    }
+
     /// A `let` declares a new variable `name`. The borrows of an older variable of that name are
     /// not borrows of the new one, so they wait until the scope of the new variable ends.
     pub(crate) fn shadow_borrows(&mut self, name: &str) {

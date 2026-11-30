@@ -740,10 +740,17 @@ impl BorrowCx {
     ) {
         // One copy each: an equal record from before can belong to an outer variable of this
         // name, as after `x = &q` in the same block.
-        for (base, record) in self.added_copies_since(before) {
-            if record.borrower_name.as_deref() != Some(holder) {
-                continue;
-            }
+        let held: Vec<_> = self
+            .added_copies_since(before)
+            .into_iter()
+            .filter(|(_, r)| r.borrower_name.as_deref() == Some(holder))
+            .collect();
+        self.forget_one_copy_each(held);
+    }
+
+    /// Drop one copy of each of `records`, as [`Self::added_copies_since`] returned them.
+    pub(crate) fn forget_one_copy_each(&mut self, records: Vec<(Symbol, BorrowRecord)>) {
+        for (base, record) in records {
             let list = self.active_borrows.get_mut(&base).expect("an added record");
             let at = list
                 .iter()
