@@ -135,6 +135,8 @@ fn construction_tail(e: &Expr) -> bool {
 /// One argument of a `print!`, lowered and not printed yet.
 enum PrintPiece {
     Text(String),
+    /// A float with this many decimals, from a `{:.N}`.
+    Fixed(Val, u8),
     Value(Val),
     /// A NUL-terminated copy of a `String`, which the runtime made and printing frees.
     StringCopy(Val),
@@ -1037,15 +1039,25 @@ impl<'r> Lowerer<'r> {
 
     /// Lower a `print!` or a `println!`, and an `eprint!` or an `eprintln!` between two
     /// `PrintStream`s.
-    fn lower_print(&mut self, args: &[Expr], newline: bool, to_stderr: bool) -> Lowered<()> {
+    fn lower_print(
+        &mut self,
+        args: &[Expr],
+        precisions: &[Option<u8>],
+        newline: bool,
+        to_stderr: bool,
+    ) -> Lowered<()> {
         if to_stderr {
             self.emit_print_stream(true);
         }
         // Every argument is evaluated, left to right, before anything is printed, so a call in
         // an argument that prints cannot split the line.
         let mut pieces = Vec::with_capacity(args.len());
-        for arg in args {
-            pieces.push(self.lower_print_arg(arg)?);
+        for (i, arg) in args.iter().enumerate() {
+            let piece = self.lower_print_arg(arg)?;
+            pieces.push(match (piece, precisions.get(i).copied().flatten()) {
+                (PrintPiece::Value(v), Some(decimals)) => PrintPiece::Fixed(v, decimals),
+                (piece, _) => piece,
+            });
         }
         for piece in pieces {
             self.emit_print_piece(piece)?;
@@ -1064,6 +1076,13 @@ impl<'r> Lowerer<'r> {
         match piece {
             PrintPiece::Text(text) => self.emit_print_str(&text),
             PrintPiece::Value(v) => self.emit_print(v)?,
+            // `imm` is the count of decimals plus 1, and 0 for a plain print.
+            PrintPiece::Fixed(v, decimals) => {
+                self.emit_print(v)?;
+                if let Some(last) = self.code.last_mut() {
+                    last.imm = u64::from(decimals) + 1;
+                }
+            }
             // A NUL-terminated copy of a `String`, freed once it is printed.
             PrintPiece::StringCopy(c) => {
                 self.emit_print(c.clone())?;
@@ -2409,11 +2428,11 @@ impl<'r> Lowerer<'r> {
             // value is a placeholder `i32`; the status the AST path's helper returns is never
             // read.
             Expr::Print(p) => {
-                self.lower_print(&p.args, false, p.to_stderr)?;
+                self.lower_print(&p.args, &p.precisions, false, p.to_stderr)?;
                 Ok(self.emit_value(Opcode::Const, Register(0), Register(0), ElementType::I32, 0))
             }
             Expr::Println(p) => {
-                self.lower_print(&p.args, true, p.to_stderr)?;
+                self.lower_print(&p.args, &p.precisions, true, p.to_stderr)?;
                 Ok(self.emit_value(Opcode::Const, Register(0), Register(0), ElementType::I32, 0))
             }
             Expr::MethodCall(mc) if matches!(mc.method_name.as_ref(), "reshape" | "transpose") => {
@@ -8028,7 +8047,7 @@ impl<'r> Lowerer<'r> {
                         abort_msg = "panic";
                         if self.device_depth == 0 {
                             let print = crate::syntax::panic_message(fc);
-                            self.lower_print(&print, true, true)?;
+                            self.lower_print(&print, &[], true, true)?;
                             abort_msg = "";
                         }
                     }
@@ -8054,11 +8073,11 @@ impl<'r> Lowerer<'r> {
                 // The `print!` macro form (`Expr::Print`): prints each argument in sequence via the same
                 // `vx_print_*` / `vx_print_str` helpers, no separators — matching the AST codegen. A
                 // `StringLiteral` arg emits a `PrintStr`; any other arg is lowered and `print`ed.
-                Expr::Print(p) => self.lower_print(&p.args, false, p.to_stderr),
+                Expr::Print(p) => self.lower_print(&p.args, &p.precisions, false, p.to_stderr),
                 // The `println!` macro form (`Expr::Println`): print each argument (as `print!`), then a
                 // trailing newline. The AST path calls a `vx_println()` runtime helper for the newline;
                 // printing a `"\n"` string is byte-identical, so reuse `PrintStr` and add no new helper.
-                Expr::Println(p) => self.lower_print(&p.args, true, p.to_stderr),
+                Expr::Println(p) => self.lower_print(&p.args, &p.precisions, true, p.to_stderr),
                 other => {
                     self.lower_expr(other)?;
                     Ok(())

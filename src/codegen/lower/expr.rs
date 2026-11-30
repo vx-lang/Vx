@@ -6236,7 +6236,48 @@ impl<'c> LowerToMelior<'c> for syntax::expr::PrintExpr {
             block = next;
             values.push((arg, arg_val, arg_ty));
         }
-        for (arg, arg_val, arg_ty) in values {
+        for (i, (arg, arg_val, arg_ty)) in values.into_iter().enumerate() {
+            if let Some(decimals) = self.precision(i) {
+                // `{:.N}`: the runtime prints the float with `N` decimals. An `f32` widens to
+                // `f64` with no change of value, so one helper prints both.
+                let wide = match arg_ty.to_string().as_str() {
+                    "f64" => arg_val,
+                    "f32" => block
+                        .append_operation(
+                            OperationBuilder::new("arith.extf", gen.loc())
+                                .add_operands(&[arg_val])
+                                .add_results(&[gen.f64_ty])
+                                .build()?,
+                        )
+                        .result(0)?
+                        .into(),
+                    other => {
+                        return Err(LowerError::from(format!(
+                            "`{{:.N}}` prints a float, not a value of type {other}"
+                        )))
+                    }
+                };
+                let digits = block
+                    .append_operation(
+                        OperationBuilder::new("arith.constant", gen.loc())
+                            .add_attributes(&[(
+                                Identifier::new(gen.context, "value"),
+                                IntegerAttribute::new(gen.i32_ty, i64::from(decimals)).into(),
+                            )])
+                            .add_results(&[gen.i32_ty])
+                            .build()?,
+                    )
+                    .result(0)?
+                    .into();
+                super::call_runtime_fn(
+                    gen,
+                    block,
+                    "vx_print_f64_fixed",
+                    &[(wide, "f64"), (digits, "i32")],
+                    "i32",
+                )?;
+                continue;
+            }
             if let Some((fn_name, arg_val, arg_ty_str)) =
                 super::pick_scalar_print(gen, block, arg, arg_val, arg_ty)?
             {
@@ -6342,6 +6383,7 @@ impl<'c> LowerToMelior<'c> for syntax::expr::PrintlnExpr {
                 args: self.args.clone(),
                 span: self.span,
                 to_stderr: false,
+                precisions: self.precisions.clone(),
             };
             block = print_expr.lower(gen, block)?.2;
         }
