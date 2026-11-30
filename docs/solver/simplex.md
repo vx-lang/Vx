@@ -1,4 +1,4 @@
-# std::algo::simplex: linear arithmetic over the rationals
+# std::algo::simplex: linear arithmetic over the rationals and the integers
 
 `std::algo::simplex` decides whether linear bounds over rational numbers have a solution, such as
 `2x + 3y <= 12` and `x >= 2`. It gives values when a solution exists. When none exists, it gives a
@@ -9,20 +9,25 @@ It is the simplex method of Dutertre and de Moura, "A Fast Linear-Arithmetic Sol
 (CAV 2006). Yices and z3 use the same method. Step 5 of #4268 adds it. The later steps connect it
 to the SAT solver, so that `src/hir/prover.rs` can use it.
 
+Some variables can be integers. Then the solver searches with branch-and-bound, and its
+certificate is a tree of Farkas certificates. [Integers](#integers) says how.
+
 ## Use it
 
-- `new_var` adds a variable, a number from 0.
+- `new_var` adds a variable, a number from 0. `new_int_var` adds a variable that takes only
+  integer values.
 - `add_row` adds a variable that is a linear sum of other variables. A bound on it is a bound on
   the sum.
 - `assert_upper` and `assert_lower` add a bound `<=` or `>=`, or `<` or `>` when `strict`. Each
-  bound has a *reason*, a number that the caller chooses. An equality is an upper and a lower bound
-  with one reason.
+  bound has a *reason*, a number of 0 or more that the caller chooses. An equality is an upper and
+  a lower bound with one reason.
 - `check` answers `Sat`, `Unsat` or `Unknown`, the `Answer` of `std::algo::sat`. After `Sat`,
-  `value` gives the value of a variable. After `Unsat`, `cert_len`, `cert_reason`, `cert_is_upper`
-  and `cert_weight` give the certificate.
+  `value` gives the value of a variable. After `Unsat`, the `cert_` functions give the certificate.
+  It is a tree, and without integers it is one leaf, node 0. `cert_len(0)`, `cert_reason(0, i)`,
+  `cert_is_upper(0, i)` and `cert_weight(0, i)` read the bounds of that leaf.
 - `push` starts a scope, and `pop` removes the bounds added after it.
-- `set_step_limit` sets the most pivots that one `check` may make. After the limit, `check`
-  answers `Unknown`.
+- `set_step_limit` sets the most steps that one `check` may make. A step is a pivot or a branch.
+  After the limit, `check` answers `Unknown`.
 
 A bakery has 12 kg of flour and 7 hours. A kilogram of bread takes 2 kg of flour and 1 hour, and a
 kilogram of cake takes 3 kg of flour and 2 hours. The orders are 2 kg of bread and 1 kg of cake.
@@ -78,17 +83,17 @@ fn report(s : &mut Simplex, bread : i32, cake : i32) -> void {
     },
     Answer::Unsat => {
       print!("unsat:");
-      for k in 0..s.cert_len() {
-        let side : *const i8 = if s.cert_is_upper(k) {
+      for k in 0..s.cert_len(0) {
+        let side : *const i8 = if s.cert_is_upper(0, k) {
           "upper"
         } else {
           "lower"
         };
         let text : String = unsafe {
-          String::from_c_str(name(s.cert_reason(k)))
+          String::from_c_str(name(s.cert_reason(0, k)))
         };
         let side_text : String = unsafe { String::from_c_str(side) };
-        print!(" {} * {} ({})", s.cert_weight(k).to_string(), text, side_text);
+        print!(" {} * {} ({})", s.cert_weight(0, k).to_string(), text, side_text);
       }
       println!("");
     },
@@ -167,6 +172,170 @@ The checker uses fractions of two `i128` numbers. When a number of the sum does 
 fail, but it cannot make the checker accept a wrong certificate. Nothing calls the checker yet. The
 step that connects simplex to the SAT solver will call it.
 
+## Integers
+
+`2x == 1` has the solution `x = 1/2`, but no integer solution. With `new_int_var`, `check` looks
+for integer values. When it finds values in which an integer variable `x` has a value `v` that is
+not an integer, it *branches*. It searches again with the bound `x <= floor(v)`, and then with
+`x >= floor(v) + 1`. No integer is between the two bounds, so the two searches cover each integer
+value of `x`.
+Each branch is a `push` and a `pop`, so the search changes no bound of the caller.
+
+Eggs come in boxes of 6 and of 9. A shop wants to pack exactly 20 eggs, and then 21:
+
+<!-- vx-doctest: run -->
+
+```vx
+import std::algo::sat;
+import std::algo::simplex;
+import std::bigint;
+import std::vec;
+
+const EGGS : i32 = 1;
+const SMALL_AT_LEAST_0 : i32 = 2;
+const LARGE_AT_LEAST_0 : i32 = 3;
+
+fn q(n : i64) -> Rational {
+  return Rational::from_i64(n);
+}
+
+fn indent(depth : i32) -> void {
+  for _i in 0..depth {
+    print!("  ");
+  }
+}
+
+fn name(v : i32) -> *const i8 {
+  if v == 0 {
+    return "small";
+  }
+  return "large";
+}
+
+// Prints the child `n` of a split: a leaf, or the split itself one level in.
+fn show_child(s : &Simplex, n : i32, depth : i32) -> void {
+  if s.cert_is_leaf(n) {
+    println!(" leaf");
+  } else {
+    println!("");
+    show_split(s, n, depth + 1);
+  }
+}
+
+// Prints split node `n` as its two cases.
+fn show_split(s : &Simplex, n : i32, depth : i32) -> void {
+  let k = s.cert_bound(n);
+  indent(depth);
+  print!("{} <= {}:", unsafe { String::from_c_str(name(s.cert_var(n))) }, k.to_string());
+  show_child(s, s.cert_below(n), depth);
+  indent(depth);
+  print!("{} >= {}:", unsafe { String::from_c_str(name(s.cert_var(n))) }, k.add(&q(1i64)).to_string());
+  show_child(s, s.cert_above(n), depth);
+}
+
+// Can boxes of 6 and of 9 eggs hold exactly `eggs` eggs?
+fn pack(eggs : i64) -> void {
+  let mut s = Simplex::new();
+  // The numbers of small and of large boxes.
+  let small = s.new_int_var();
+  let large = s.new_int_var();
+  let mut vars = Vec<i32>::new();
+  let mut coeffs = Vec<Rational>::new();
+  vars.push(small);
+  coeffs.push(q(6i64));
+  vars.push(large);
+  coeffs.push(q(9i64));
+  let total = s.add_row(&vars, &coeffs);
+  let _a = s.assert_upper(total, &q(eggs), false, EGGS);
+  let _b = s.assert_lower(total, &q(eggs), false, EGGS);
+  let _c = s.assert_lower(small, &q(0i64), false, SMALL_AT_LEAST_0);
+  let _d = s.assert_lower(large, &q(0i64), false, LARGE_AT_LEAST_0);
+  match s.check() {
+    Answer::Sat => {
+      println!("{} eggs: {} small boxes and {} large", eggs, s.value(small).to_string(), s.value(large).to_string());
+    },
+    Answer::Unsat => {
+      println!("{} eggs: no way", eggs);
+      show_split(&s, 0, 0);
+    },
+    Answer::Unknown => {
+      println!("{} eggs: unknown", eggs);
+    }
+  }
+}
+
+fn main() -> i32 {
+  pack(20i64);
+  pack(21i64);
+  return 0;
+}
+```
+
+It prints:
+
+```text
+20 eggs: no way
+small <= 3:
+  large <= 0: leaf
+  large >= 1:
+    small <= 1:
+      large <= 1: leaf
+      large >= 2:
+        small <= 0:
+          large <= 2: leaf
+          large >= 3: leaf
+        small >= 1: leaf
+    small >= 2: leaf
+small >= 4: leaf
+21 eggs: 2 small boxes and 1 large
+```
+
+The tree divides the integer values into cases, and each leaf shows that its case has no solution.
+The first leaf is the case `small <= 3` and `large <= 0`. Its Farkas certificate uses the bounds
+of both splits on its path:
+
+| Weight | Bound | Written as |
+|---|---|---|
+| 1 | split: `large <= 0` | `large <= 0` |
+| 2/3 | split: `small <= 3` | `small - 3 <= 0` |
+| 1/9 | eggs: `6 small + 9 large >= 20` | `20 - 6 small - 9 large <= 0` |
+| | sum | `2/9 <= 0` |
+
+In the `cert_` functions, a split node has `cert_var`, `cert_bound` (the `k` of `x <= k`),
+`cert_below` and `cert_above`. A bound of a leaf with `cert_is_branch` is the bound of a split on
+the path to the leaf, and its `cert_reason` is the number of that split node.
+
+### Rounded bounds
+
+A variable from `new_int_var` takes only integer values. So does a row with integer coefficients
+over such variables, and `is_integer` tells which. The solver rounds a bound on such a variable to
+an integer: `x < 3` becomes `x <= 2`, and `x >= 5/2` becomes `x >= 3`. So no bound on an integer
+variable is strict, and `assert_lower` returns false for `x >= 5/2` after `x <= 5/2`.
+
+### When the search does not stop
+
+Branch-and-bound stops when each integer variable has a lower and an upper bound. Without them, it
+can continue forever. `2c + 4d == 3` has no integer solution, because the left side is even. But
+after each split, at least one of the two cases still has a rational solution, so the search can
+always go one level deeper. Set a step limit for such a system. #4387 plans the GCD test, which shows at once that `2c + 4d == 3` has no integer
+solution, and cuts for other cases.
+
+### The check of a tree
+
+`check_tree` in `src/hir/farkas.rs` checks a tree. Its arguments are the facts, which variables are
+integers, and the tree. It checks each leaf with the rules above, plus these:
+
+- A leaf can name the bound of each split on its path, after the facts: the bound of the root is
+  fact `facts.len()`, the next one down is `facts.len() + 1`, and so on.
+- A fact whose sum takes only integer values has its bound rounded, as the solver does.
+- An *integer split* on a sum `t` at `k` must have an integer `k`, and `t` must take only integer
+  values. Then each integer value has `t <= k` or `t >= k + 1`.
+- A *rational split* adds `t <= k` and `t > k`. One of the two holds for any `t` and any `k`. The
+  solver does not make these yet. They let a cut be a node of the tree, so that the checker needs
+  no extra rule for cuts.
+- Each child is a node that no other split has as a child, so the tree has no loops. The check
+  walks the tree without recursion, so a deep tree cannot overflow the stack.
+
 ## How it works
 
 ### The tableau
@@ -224,14 +393,21 @@ make large numerators and denominators. The design plans a faster path for numbe
 ## Tests
 
 - `src/hir/farkas.rs` has unit tests for each rule of the checker, with the certificates of this
-  page and of the simplex test.
+  page and of the simplex tests.
 - `tests/backend/pass/std_algo_simplex.vx` checks small systems whose answers are easy to check by
   hand. They include strict bounds, an equality, scopes and the step limit.
 - `tests/backend/pass/std_algo_simplex_random.vx` solves 400 random systems. It checks each answer
   itself: the values against each constraint, and each certificate as above.
+- `tests/backend/pass/std_algo_simplex_integers.vx` checks small integer systems by hand: a tree,
+  rounded bounds, the bounds of the branches after a search, and the step limit.
+- `tests/backend/pass/std_algo_simplex_integers_random.vx` solves 300 random integer systems inside
+  small boxes. It tries each integer point of the box, so it knows each answer. It checks the
+  values and the tree of each answer itself.
 
 ## Not yet
 
+- **Cuts.** The GCD test and Gomory cuts, for integer systems where branch-and-bound does not stop
+  (#4387).
 - **Bounds from bounds.** The paper finds new bounds from the rows. For example, `x + y <= 4` and
   `y >= 1` give `x <= 3`. The SAT solver needs this when the two solvers work together (step 7 of
   #4268).

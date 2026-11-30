@@ -1,0 +1,193 @@
+//===- std_algo_simplex_integers.vx - Vx Compiler ------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `Simplex` of `std::algo::simplex` with integer variables, on systems that are easy to check by
+// hand.
+//
+// - `2x == 1` has the rational solution x = 1/2, so the search branches on x <= 0 and x >= 1.
+//   Each leaf of the tree cites the bound of its branch and a side of 2x == 1.
+// - On an integer, `y <= 5/2` is `y <= 2` and `y >= 5/2` is `y >= 3`, so the second contradicts
+//   the first as soon as it is added.
+// - `1 < z < 3` leaves only z = 2, with no branch.
+// - `2a + 2b >= 3` with a, b >= 0 needs a + b >= 2. The search ends with a = 0 and b = 2, under the
+//   bounds b >= 2 and a <= 0 of its branches. With b <= 0 in a new scope, a = 2 and b = 0, so those
+//   bounds are gone.
+// - `2c + 4d == 3` has no integer solution, but the search always finds a case deeper down with a
+//   rational one. So it stops at the step limit. After it, a scope with c = 0 and d = 1 contradicts
+//   `2c + 4d == 3` and no bound of the search: each scope that the search opened is gone.
+// - A row with a fraction, or over a variable that is not an integer, is not an integer sum, so
+//   its bounds are not rounded. `w/2 >= 1/4` with w <= 1 gives w = 1, and `1/2 <= 2r <= 3/4` gives
+//   r = 1/4.
+//
+// A leaf prints each bound as reason:side:weight. The bound of a split prints as splitN.
+//
+// EXPECT: half=unsat
+// EXPECT:   node 0 splits x0 at 0: below 1, above 2
+// EXPECT:   node 1: split0:upper:1 2:lower:1/2
+// EXPECT:   node 2: split0:lower:1 1:upper:1/2
+// EXPECT: assert=false; rounded=unsat
+// EXPECT:   node 0: 3:upper:1 4:lower:1
+// EXPECT: strict=sat; z=2; branches=0;
+// EXPECT: search=sat; a=0; b=2; branches=4;
+// EXPECT: b_at_most_0=sat; a=2; b=0;
+// EXPECT: no_bounds=unknown; branches=25;
+// EXPECT: after_unknown=unsat
+// EXPECT:   node 0: 16:lower:1 17:lower:2 11:upper:1/2
+// EXPECT: fractions=sat; w=1; r=1/4; integer_rows=false false;
+import std::algo::sat;
+import std::algo::simplex;
+import std::bigint;
+import std::string;
+import std::vec;
+
+fn q(n : i64) -> Rational {
+  return Rational::from_i64(n);
+}
+
+// Adds the sum `a * x + b * y` as a new variable. A `b` of 0 leaves out `y`.
+fn row2(s : &mut Simplex, x : i32, a : i64, y : i32, b : i64) -> i32 {
+  let mut vars = Vec<i32>::new();
+  let mut coeffs = Vec<Rational>::new();
+  vars.push(x);
+  coeffs.push(q(a));
+  if b != 0i64 {
+    vars.push(y);
+    coeffs.push(q(b));
+  }
+  return s.add_row(&vars, &coeffs);
+}
+
+fn show(name : *const i8, a : Answer) -> void {
+  print!("{}=", unsafe { String::from_c_str(name) });
+  match a {
+    Answer::Sat => {
+      print!("sat;");
+    },
+    Answer::Unsat => {
+      print!("unsat");
+    },
+    Answer::Unknown => {
+      print!("unknown;");
+    }
+  }
+}
+
+fn show_tree(s : &Simplex) -> void {
+  for n in 0..s.cert_nodes() {
+    if !s.cert_is_leaf(n) {
+      println!("  node {} splits x{} at {}: below {}, above {}", n, s.cert_var(n), s.cert_bound(n).to_string(), s.cert_below(n), s.cert_above(n));
+      continue;
+    }
+    print!("  node {}:", n);
+    for i in 0..s.cert_len(n) {
+      let side : *const i8 = if s.cert_is_upper(n, i) {
+        "upper"
+      } else {
+        "lower"
+      };
+      let side_name : String = unsafe { String::from_c_str(side) };
+      let weight = s.cert_weight(n, i).to_string();
+      if s.cert_is_branch(n, i) {
+        print!(" split{}:{}:{}", s.cert_reason(n, i), side_name, weight);
+      } else {
+        print!(" {}:{}:{}", s.cert_reason(n, i), side_name, weight);
+      }
+    }
+    println!("");
+  }
+}
+
+fn main() -> i32 {
+  let mut s = Simplex::new();
+  let x = s.new_int_var();
+  let two_x = row2(&mut s, x, 2i64, x, 0i64);
+  s.push();
+  let _a = s.assert_upper(two_x, &q(1i64), false, 1);
+  let _b = s.assert_lower(two_x, &q(1i64), false, 2);
+  let half = s.check();
+  show("half", half);
+  println!("");
+  show_tree(&s);
+  s.pop();
+
+  let y = s.new_int_var();
+  let five_halves = Rational::new(&BigInt::from_i64(5i64), &BigInt::from_i64(2i64));
+  s.push();
+  let _c = s.assert_upper(y, &five_halves, false, 3);
+  let ok = s.assert_lower(y, &five_halves, false, 4);
+  print!("assert={}; ", ok);
+  let rounded = s.check();
+  show("rounded", rounded);
+  println!("");
+  show_tree(&s);
+  s.pop();
+
+  let mut u = Simplex::new();
+  let z = u.new_int_var();
+  let _d = u.assert_lower(z, &q(1i64), true, 5);
+  let _e = u.assert_upper(z, &q(3i64), true, 6);
+  let strict = u.check();
+  show("strict", strict);
+  println!(" z={}; branches={};", u.value(z).to_string(), u.num_branches());
+
+  let mut v = Simplex::new();
+  let a = v.new_int_var();
+  let b = v.new_int_var();
+  let sum = row2(&mut v, a, 2i64, b, 2i64);
+  let _f = v.assert_lower(sum, &q(3i64), false, 7);
+  let _g = v.assert_lower(a, &q(0i64), false, 8);
+  let _h = v.assert_lower(b, &q(0i64), false, 9);
+  let search = v.check();
+  show("search", search);
+  println!(" a={}; b={}; branches={};", v.value(a).to_string(), v.value(b).to_string(), v.num_branches());
+  v.push();
+  let _k = v.assert_upper(b, &q(0i64), false, 10);
+  let at_most_0 = v.check();
+  show("b_at_most_0", at_most_0);
+  println!(" a={}; b={};", v.value(a).to_string(), v.value(b).to_string());
+  v.pop();
+
+  let mut t = Simplex::new();
+  let c = t.new_int_var();
+  let d = t.new_int_var();
+  let eq = row2(&mut t, c, 2i64, d, 4i64);
+  let _m = t.assert_upper(eq, &q(3i64), false, 11);
+  let _n = t.assert_lower(eq, &q(3i64), false, 11);
+  t.set_step_limit(50i64);
+  let no_bounds = t.check();
+  show("no_bounds", no_bounds);
+  println!(" branches={};", t.num_branches());
+  t.push();
+  let _u = t.assert_upper(c, &q(0i64), false, 16);
+  let _v = t.assert_lower(c, &q(0i64), false, 16);
+  let _w = t.assert_upper(d, &q(1i64), false, 17);
+  let _x = t.assert_lower(d, &q(1i64), false, 17);
+  let after_unknown = t.check();
+  show("after_unknown", after_unknown);
+  println!("");
+  show_tree(&t);
+  t.pop();
+
+  let mut m = Simplex::new();
+  let w = m.new_int_var();
+  let r = m.new_var();
+  let quarter = Rational::new(&BigInt::from_i64(1i64), &BigInt::from_i64(4i64));
+  let mut w_only = Vec<i32>::new();
+  w_only.push(w);
+  let mut one_half = Vec<Rational>::new();
+  one_half.push(Rational::new(&BigInt::from_i64(1i64), &BigInt::from_i64(2i64)));
+  let half_w = m.add_row(&w_only, &one_half);
+  let two_r = row2(&mut m, r, 2i64, r, 0i64);
+  let _o = m.assert_lower(half_w, &quarter, false, 12);
+  let _p = m.assert_upper(w, &q(1i64), false, 13);
+  let _r = m.assert_lower(two_r, &quarter.mul(&q(2i64)), false, 14);
+  let _t = m.assert_upper(two_r, &quarter.mul(&q(3i64)), false, 15);
+  let fractions = m.check();
+  show("fractions", fractions);
+  println!(" w={}; r={}; integer_rows={} {};", m.value(w).to_string(), m.value(r).to_string(), m.is_integer(half_w), m.is_integer(two_r));
+  return 0;
+}
