@@ -1076,7 +1076,13 @@ impl<'a> Parser<'a> {
                 value_ty: None,
                 closure_body: false,
             });
-            return Ok(self.wrap_try(expr));
+            let expr = self.wrap_try(expr);
+            // `unsafe { .. }.len()` calls a method on the value of the block. Only a `.` starts the
+            // postfix operators here, because a `(` or a `[` after the block starts a statement.
+            if self.check(&TokenType::Dot) {
+                return self.parse_postfix(expr);
+            }
+            return Ok(expr);
         } else if self.check(&TokenType::If) {
             let expr = Expr::If(self.parse_if_expr()?);
             return Ok(self.wrap_try(expr));
@@ -1154,7 +1160,7 @@ impl<'a> Parser<'a> {
         }
 
         let peeked_token = self.peek().clone();
-        let mut expr = match peeked_token.kind {
+        let expr = match peeked_token.kind {
             TokenType::Transfer | TokenType::TransferAsync => {
                 let is_async = self.advance().kind == TokenType::TransferAsync;
                 self.consume(&TokenType::LeftParen, "Expected '(' after transfer")?;
@@ -1675,7 +1681,12 @@ impl<'a> Parser<'a> {
             }
         };
 
-        // Postfix operators: .member, .method(), [index], ?
+        self.parse_postfix(expr)
+    }
+
+    /// The postfix operators after an expression: `.member`, `.method()`, `(args)`, `[index]`
+    /// and `?`.
+    fn parse_postfix(&mut self, mut expr: Expr) -> ParseResult<'a, Expr> {
         loop {
             if self.match_token(&TokenType::Dot) {
                 // The method name's own token, so a diagnostic about the call points at it.
