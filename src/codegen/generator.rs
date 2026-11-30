@@ -2251,6 +2251,7 @@ impl<'c> MeliorGenerator<'c> {
                             args: syntax::panic_message(e),
                             span: e.span,
                             to_stderr: true,
+                            precisions: Vec::new(),
                         });
                         block = self.generate_expr(&print, block)?.2;
                         abort_msg = "";

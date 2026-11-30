@@ -1231,7 +1231,7 @@ pub struct SubspaceInfo {
 /// `func.func private` declaration prepended. Order is load-bearing — the emit records which of
 /// these a function called as a bitmask over this array's indices, so inserting in the middle
 /// renumbers existing entries.
-const RUNTIME_HELPERS: [(&str, &str); 28] = [
+const RUNTIME_HELPERS: [(&str, &str); 29] = [
     ("printMemrefF32", "(memref<*xf32>)"),
     ("printMemrefF64", "(memref<*xf64>)"),
     ("printMemrefI32", "(memref<*xi32>)"),
@@ -1260,6 +1260,7 @@ const RUNTIME_HELPERS: [(&str, &str); 28] = [
     ("vx_task_failed", "()"),
     ("vx_cancel_off", "(i64)"),
     ("vx_cancel_on", "()"),
+    ("vx_print_f64_fixed", "(f64, i32) -> i32"),
 ];
 
 // The helper mask is a `u64`, so the table must not grow past 64 entries.
@@ -2492,7 +2493,8 @@ pub(crate) struct FnEmit<'a> {
     /// stamp the `topology` attribute, and where in `body` its op begins, so a region with a
     /// value can be given its result name when the value is known. Empty outside a spawn.
     /// The third field is the spawn's name index, as its `imm` carries it.
-    pub(crate) spawn_stack: Vec<(i64, usize, u64)>,
+    /// The fourth field is max_registers (maxnreg).
+    pub(crate) spawn_stack: Vec<(i64, usize, u64, u64)>,
     /// For each open `vx.spawn`, where its stack slots go: the end of the slots in its first
     /// block for a region with `across` loops, and `None` for another region.
     pub(crate) region_slots: Vec<Option<usize>>,
@@ -2578,7 +2580,7 @@ impl<'a> FnEmit<'a> {
             // lifted out of it stops being the kernel's own scratch and becomes
             // a value defined above it -- which outlining captures and passes
             // in, handing a device kernel a host stack pointer. Those stay.
-            Some((t, _, _)) if *t != 0 => self.body += text,
+            Some((t, ..)) if *t != 0 => self.body += text,
             // A host region is inlined where it was written, so its slots
             // belong to the enclosing function like any other.
             _ => self.entry += text,

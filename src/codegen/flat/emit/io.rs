@@ -53,6 +53,25 @@ impl FnEmit<'_> {
             self.body += &format!("  func.call @{helper}({c}) : (memref<*x{et}>) -> ()\n");
         } else if let Some(e) = self.elem_at(ins.operand1.0) {
             let et = mlir_scalar(&e).ok_or(crate::emitter_gap!())?;
+            if ins.imm > 0 {
+                // `{:.N}`: the runtime prints the float with `imm - 1` decimals. An `f32` widens
+                // to `f64` with no change of value, so one helper prints both.
+                let wide = match et {
+                    "f64" => arg,
+                    "f32" => {
+                        let w = format!("%pw{idx}");
+                        self.body += &format!("  {w} = arith.extf {arg} : f32 to f64\n");
+                        w
+                    }
+                    _ => return Err(crate::emitter_gap!()),
+                };
+                let d = format!("%pd{idx}");
+                self.body += &format!("  {d} = arith.constant {} : i32\n", ins.imm - 1);
+                self.body += &format!(
+                    "  %v{idx} = func.call @vx_print_f64_fixed({wide}, {d}) : (f64, i32) -> i32\n"
+                );
+                return Ok(());
+            }
             // Each unsigned width has a helper of its own, so the element type alone decides
             // which one, and nothing has to reason about where a value still fits.
             let unsigned_helper = match e {
