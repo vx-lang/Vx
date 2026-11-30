@@ -1096,7 +1096,7 @@ impl<'a> TypeChecker<'a> {
 
     /// The length of the text that `e` names: a string literal, or a `let` without `mut` whose
     /// value is one.
-    fn text_len(&self, e: &Expr) -> Option<usize> {
+    pub(crate) fn text_len(&self, e: &Expr) -> Option<usize> {
         match e {
             Expr::StringLiteral(l) => Some(l.value.as_ref().len()),
             Expr::Identifier(id) => {

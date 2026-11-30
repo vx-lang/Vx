@@ -511,6 +511,12 @@ pub enum DiagnosticCode {
     /// symbol, so only one of the types can be right. Declare the function once, or give each
     /// declaration the same type. A raw pointer or a reference can point at any type.
     E3072,
+    /// A call of `String::from_literal` whose argument is not a string literal. The argument can
+    /// also be a `let` without `mut` whose value is a string literal. The call needs no `unsafe`
+    /// because the compiler makes each literal, so it knows that the bytes are a C string. It
+    /// does not know that for another pointer. For such a pointer, call `String::from_c_str` in
+    /// `unsafe` code.
+    E3073,
 
     // --- Borrow/Ownership Errors (E4xxx) ---
     /// Use of moved or consumed linear variable
