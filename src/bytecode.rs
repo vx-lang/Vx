@@ -364,6 +364,9 @@ pub enum Opcode {
     /// register, in its low 32 bits. Its high 32 bits hold the operation, the `Opcode` of
     /// `Add`, `Sub`, `Mul` or `Div`. See `elementwise_into_imm`.
     ElementwiseInto = 87,
+    /// `splat(x)`: a vector `<N x T>` with the scalar `operand1` in each lane. `imm` = N, and
+    /// the element type is the one of `operand1`.
+    VectorSplat = 88,
 }
 
 /// The `imm` of an `ElementwiseInto` that writes `op` of its operands into `dst`.

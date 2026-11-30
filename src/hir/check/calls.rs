@@ -1309,6 +1309,11 @@ impl<'a> TypeChecker<'a> {
                     &explicit_generic_args,
                     *span,
                 ) {
+                    // `splat(x)` takes its vector type from where its value goes. The call keeps
+                    // it, so that the code generators know the count of lanes.
+                    if resolved_name.as_ref() == "splat" && matches!(intrinsic_ty, Type::Simd(..)) {
+                        *type_args = Some(vec![intrinsic_ty.clone()]);
+                    }
                     return intrinsic_ty;
                 }
 
@@ -3579,6 +3584,40 @@ impl<'a> TypeChecker<'a> {
                 ));
             }
             Some(Type::Scalar(ElementType::F32))
+        } else if resolved_name == "splat"
+            && !self.env.functions.contains_key("splat")
+            && !self.env.generic_functions.contains_key("splat")
+        {
+            // `splat(x)`: the vector `<N x T>` with `x` in each lane. It is a built-in, because its
+            // type depends on where its value goes: `let v : <4 x f32> = splat(x)`.
+            let target = explicit_generic_args
+                .first()
+                .cloned()
+                .or_else(|| self.expected_type.clone());
+            match (target, arg_types) {
+                (Some(Type::Simd(e, n)), [Type::Scalar(a)]) if *a == e => Some(Type::Simd(e, n)),
+                (Some(Type::Simd(e, n)), [other]) => {
+                    self.errors.error_with_code(
+                        crate::diagnostic::DiagnosticCode::E3004,
+                        format!(
+                            "Type mismatch in splat: {} has lanes of {e}, and the value is {other}",
+                            Type::Simd(e.clone(), n)
+                        ),
+                        Some(crate::diagnostic::SourceSpan::from_ast_span(&call_span)),
+                    );
+                    Some(Type::Simd(e, n))
+                }
+                _ => {
+                    self.errors.error_with_code(
+                        crate::diagnostic::DiagnosticCode::E3004,
+                        "splat(x) takes one value and needs to know its vector type: write it where \
+                         a vector type is known, as in `let v : <4 x f32> = splat(x)`"
+                            .to_string(),
+                        Some(crate::diagnostic::SourceSpan::from_ast_span(&call_span)),
+                    );
+                    Some(Type::Unknown)
+                }
+            }
         } else if resolved_name == "abort" {
             // Terminating the program is SAFE: it ends the process rather than violating any
             // memory-safety property (the reason `std::process::abort` needs no `unsafe` in

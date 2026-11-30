@@ -6,6 +6,24 @@
 use super::super::*;
 
 impl FnEmit<'_> {
+    /// `splat(x)`: a `vector.broadcast` of the scalar into each lane. `imm` is the count of
+    /// lanes.
+    pub(crate) fn op_vector_splat(&mut self, idx: usize, ins: &HirInstruction) -> Lowered<()> {
+        let x = self
+            .names
+            .get(ins.operand1.0 as usize)
+            .ok_or(crate::emitter_gap!())?
+            .clone();
+        let e = self.elem_at(ins.operand1.0).ok_or(crate::emitter_gap!())?;
+        let vecty = VectorTy::new(&e, ins.imm as usize).ok_or(crate::emitter_gap!())?;
+        let et = mlir_scalar(&e).ok_or(crate::emitter_gap!())?;
+        let n = format!("%v{idx}");
+        self.body += &format!("  {n} = vector.broadcast {x} : {et} to {vecty}\n");
+        self.names[idx] = n;
+        self.vec_of[idx] = Some(vecty);
+        Ok(())
+    }
+
     pub(crate) fn op_const(&mut self, idx: usize, ins: &HirInstruction) -> Lowered<()> {
         let e = self.ty_at(ins.type_idx.0).ok_or(crate::emitter_gap!())?;
         let mt = mlir_scalar(&e).ok_or(crate::emitter_gap!())?;

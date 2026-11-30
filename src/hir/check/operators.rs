@@ -407,8 +407,11 @@ impl<'a> TypeChecker<'a> {
         rhs: &mut Expr,
         consume: bool,
     ) -> (Type, Type) {
-        let lhs_untyped_lit = crate::hir::expr::is_untyped_numeric_literal(lhs);
-        let rhs_untyped_lit = crate::hir::expr::is_untyped_numeric_literal(rhs);
+        // A `splat(x)` takes its vector type from the other operand, as a number with no
+        // written type does: `w - splat(2)`.
+        let is_splat = |e: &Expr| matches!(e, Expr::FunctionCall(fc) if fc.name.as_ref() == "splat" && fc.type_args.is_none());
+        let lhs_untyped_lit = crate::hir::expr::is_untyped_numeric_literal(lhs) || is_splat(lhs);
+        let rhs_untyped_lit = crate::hir::expr::is_untyped_numeric_literal(rhs) || is_splat(rhs);
         if rhs_untyped_lit && !lhs_untyped_lit {
             let lt = self.check_expr_type_flag(lhs, consume);
             let rt = self.check_expr_expecting(rhs, Some(lt.clone()), consume);

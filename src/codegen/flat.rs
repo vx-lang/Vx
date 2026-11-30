@@ -2719,6 +2719,7 @@ impl<'a> FnEmit<'a> {
             Opcode::Matmul => self.op_matmul(idx, ins),
             Opcode::MatmulInto => self.op_matmul_into(idx, ins),
             Opcode::ElementwiseInto => self.op_elementwise_into(ins),
+            Opcode::VectorSplat => self.op_vector_splat(idx, ins),
             // Store into a tensor place (no result). A scalar-element place (an `imm = 1`
             // `TensorIndex`) → `memref.store`; a row/sub-view place (an `imm = 0` `TensorIndex`, a row
             // memref in `mem_of`) takes an elementwise vector value → `vector.store`.

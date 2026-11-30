@@ -1833,6 +1833,23 @@ impl<'r> Lowerer<'r> {
                         }
                         Ok(self.emit_typed(Opcode::PtrIndex, base.reg, index.reg, elem, 0))
                     }
+                    // A lane of a vector, `v[2]`: the checker made sure that the index is a
+                    // constant below the lane count. The emitter reads it with `vector.extract`.
+                    LoweredTy::Vector { elem, .. } => {
+                        let index = self.lower_expr(&ix.index)?;
+                        if !matches!(index.ty, LoweredTy::Scalar(_)) {
+                            return Err(Decline::TypeNotModelled {
+                                what: "an index that is not a scalar",
+                            });
+                        }
+                        Ok(self.emit_typed(
+                            Opcode::TensorIndex,
+                            base.reg,
+                            index.reg,
+                            LoweredTy::Scalar(elem.clone()),
+                            0,
+                        ))
+                    }
                     _ => Err(Decline::TypeNotModelled {
                         what: "a member access the flat path has no layout for",
                     }),
@@ -1905,6 +1922,29 @@ impl<'r> Lowerer<'r> {
                     return self.lower_tensor_alloc(fc).ok_or(Decline::TypeNotModelled {
                         what: "a tensor allocation the flat path does not model",
                     });
+                }
+                // `splat(x)`: the checker wrote its vector type as the type argument of the call.
+                if let (true, Some([Type::Simd(elem, lanes)]), [arg]) = (
+                    fc.name.as_ref() == "splat" && !self.registry.fn_sigs.contains_key("splat"),
+                    fc.type_args.as_deref(),
+                    fc.args.as_slice(),
+                ) {
+                    let x = self.lower_expr(arg)?;
+                    if !matches!(x.ty, LoweredTy::Scalar(_)) {
+                        return Err(Decline::TypeNotModelled {
+                            what: "a splat of a value that is not a scalar",
+                        });
+                    }
+                    return Ok(self.emit_typed(
+                        Opcode::VectorSplat,
+                        x.reg,
+                        Register(0),
+                        LoweredTy::Vector {
+                            elem: elem.clone(),
+                            lanes: *lanes,
+                        },
+                        *lanes as u64,
+                    ));
                 }
                 // The `raw::` primitives of a user transfer lowering. The checker allows them
                 // only in such a body.
