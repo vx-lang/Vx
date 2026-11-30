@@ -65,6 +65,30 @@ pub fn vector_gid(elem: &ElementType, lanes: usize) -> TypeId {
     TypeId::new(0, sym, 0, 0)
 }
 
+/// The element type and the count of lanes of the vector whose GID is `gid`, the inverse of
+/// `vector_gid`. A count of lanes is a power of two (the checker refuses any other), so the
+/// table of every vector of a scalar element is small.
+pub fn vector_of_gid(gid: TypeId) -> Option<(ElementType, usize)> {
+    static TABLE: std::sync::OnceLock<HashMap<TypeId, (ElementType, usize)>> =
+        std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        use ElementType::*;
+        let elems = [
+            F16, F32, F64, BF16, F8E4M3, F8E5M2, F4E2M1, F8E8M0, I4, U4, I8, U8, I16, U16, I32,
+            U32, I64, U64, I128, U128, USize, Bool,
+        ];
+        let mut t = HashMap::new();
+        for e in elems {
+            for shift in 0..=10 {
+                let lanes = 1usize << shift;
+                t.insert(vector_gid(&e, lanes), (e.clone(), lanes));
+            }
+        }
+        t
+    });
+    table.get(&gid).cloned()
+}
+
 /// The stable GID of a raw pointer type (`!llvm.ptr`): module 0 (builtin) + a content hash of a fixed
 /// name. Every pointer — a string value, a `*mut i8`/`*const u8` FFI argument or result — is the same
 /// opaque `!llvm.ptr`, so one GID identifies them all (matching MLIR's opaque pointer model). Kept
@@ -1691,6 +1715,14 @@ impl<'r> Lowerer<'r> {
                 let l = self.read_rank0(l);
                 let rhs = self.lower_expr(&r.rhs)?;
                 let rhs = self.read_rank0(rhs);
+                // Two vectors compare lane by lane, and give a vector of `bool`.
+                if let LoweredTy::Vector { lanes, .. } = &l.ty {
+                    let ty = LoweredTy::Vector {
+                        elem: ElementType::Bool,
+                        lanes: *lanes,
+                    };
+                    return Ok(self.emit_typed(Opcode::Cmp, l.reg, rhs.reg, ty, rel_code(&r.op)));
+                }
                 // Both operands already share a type (the checker reconciles them and rejects a
                 // genuine mismatch, #240), so `Cmp` compares them directly.
                 Ok(self.emit_value(
@@ -7241,6 +7273,33 @@ impl<'r> Lowerer<'r> {
                     self.pending_place_write = prev;
                     return r;
                 }
+            }
+        }
+        // `v[2] = x` on a vector local: a new vector with lane 2 replaced, which `v` then holds.
+        // The checker made sure that the index is a number below the count of lanes.
+        if let Expr::IndexAccess(ix) = lhs {
+            if let (Some(Type::Simd(elem, lanes)), Some(name)) =
+                (self.infer_ast_type(&ix.base), simple_ident(&ix.base))
+            {
+                let lane = match &*ix.index {
+                    Expr::Number(n) => n.value.as_ref().parse::<u64>().ok(),
+                    _ => None,
+                }
+                .ok_or(Decline::Unsupported {
+                    what: "a lane index that is not a number",
+                })?;
+                let old = self.lower_expr(&ix.base)?;
+                let x = self.lower_value_for(lhs, rhs)?;
+                let new = self.emit_typed(
+                    Opcode::VectorInsert,
+                    old.reg,
+                    x.reg,
+                    LoweredTy::Vector { elem, lanes },
+                    lane,
+                );
+                return self.assign_local(&name, new).ok_or(Decline::Unsupported {
+                    what: "an assignment to a local the flat path does not track",
+                });
             }
         }
         // An indexed place store `place[i] = value`. A *tensor* place is a `TensorIndex` (a row/sub-view
