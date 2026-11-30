@@ -321,6 +321,8 @@ Lean's `InferBorrow` marks function and join-point parameters as either **borrow
   - Single final use $\\to$ direct Vx move `x`.
   - $k \\ge 2$ uses $\\to$ $k - 1$ calls to `x.clone_ref()`, plus 1 final move `x`.
 
+**The generated code does not rely on the drop points that Vx chooses.** In Vx, a value whose type implements `Drop` waits for the end of its block (`docs/lang/semantics.md` section 2.6). `Shared<T>` implements `Drop`, so this rule covers it. If the emitter left the drops to Vx, the count of a dead value would stay above 1 until the block ends. Then `Shared::take_unique` would return `None` where Lean reuses the cell. So Pass 4 writes an explicit `drop_val(x)`, which is `core::mem::drop(x)`, at each point where Lean has `dec x`. It writes `x.clone_ref()` at each `inc x`. Then the counts of `Shared<T>` match the counts in Lean. Vx keeps its drop rule, so this needs no change to the language.
+
 #### 4.2 Defunctionalizing Curried Closures (`pap`)
 
 After `lambdaLifting` and `reduceArity`, direct saturated calls emit normal static Vx calls. Unsaturated partial applications (`LetValue.pap fnId args`) lower via **Link-Unit Arity-1 Curried Defunctionalization**:
@@ -505,7 +507,7 @@ Place these six rules verbatim in `AGENTS.md` at repository root before launchin
   1. Implement `TypedResetReuse.lean` porting the `R`, `D`, `S` functions from `Lean.Compiler.LCNF.ResetReuse`, constrained to same-constructor reuse (`Shared::take_unique`).
   1. Implement `TypedRC.lean` backward liveness analysis inserting minimal `clone_ref()` and deterministic `drop_val()` calls.
   1. Implement `Defunctionalize.lean` lowering `LetValue.pap` and higher-order indirect calls to `Closure1` dispatch enums.
-- **Gate:** Pass all 40 tests in `tests/corpus/m3_perceus_closures/` **plus an allocation-count assertion test**: running `List.map (fun x => x + 1)` on a uniquely owned `List UInt64` of length $100,000$ must perform **zero** heap allocations inside `List.map` (verified via an allocation counter in `lean_trusted.vx`).
+- **Gate:** Pass all 40 tests in `tests/corpus/m3_perceus_closures/` **plus an allocation-count assertion test**: running `List.map (fun x => x + 1)` on a uniquely owned `List UInt64` of length $100,000$ must perform **zero** heap allocations inside `List.map` (verified via an allocation counter in `lean_trusted.vx`). The allocation tests include a case where the dead value and the new value are in the same block. A drop that comes too late shows only in that case.
 
 ##### Milestone 4 (Parallel Pure-Vx Runtime Worktrees — ~1,700 LoC)
 
