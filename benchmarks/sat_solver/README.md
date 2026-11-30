@@ -15,7 +15,7 @@ VX_SAT_CNF=f.cnf VX_SAT_LRAT=f.lrat ./target/release/vxc -O2 benchmarks/sat_solv
 ```
 
 The results of 2026-11-29 on an Apple M4 are in
-[docs/benchmarks/2026-11-29-m4-sat-solver](../../docs/benchmarks/2026-11-29-m4-sat-solver/README.md).
+[results/2026-11-29-m4](results/2026-11-29-m4/README.md).
 
 ## Run it
 
