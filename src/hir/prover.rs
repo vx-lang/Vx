@@ -119,6 +119,12 @@ impl SmtProver {
     }
 
     pub fn prove(&self) -> Result<bool, String> {
+        let folder = std::env::var_os(QUERIES_FOLDER);
+        self.prove_and_save(folder.as_deref().map(std::path::Path::new))
+    }
+
+    /// `prove`, which also writes the query to `folder` when there is one.
+    fn prove_and_save(&self, folder: Option<&std::path::Path>) -> Result<bool, String> {
         let logic = if self.nonlinear { "QF_NIA" } else { "QF_LIA" };
         let mut script = format!("(set-option :rlimit {Z3_STEP_LIMIT})\n(set-logic {logic})\n");
         let sorts = self.resolve_sorts()?;
@@ -140,6 +146,7 @@ impl SmtProver {
 
         script.push_str("(check-sat)\n");
 
+        let start = std::time::Instant::now();
         let mut child = match Command::new("z3")
             .arg("-in")
             .arg("-smt2")
@@ -174,7 +181,16 @@ impl SmtProver {
             "z3 rejected part of a query of the prover. This is a bug in the compiler.\n\
              The query:\n{script}\nThe answer of z3:\n{result_str}"
         );
-        solver_result(&result_str, output.status.success())
+        let answer = solver_result(&result_str, output.status.success());
+        if let Some(folder) = folder {
+            let status = match answer {
+                Ok(true) => "sat",
+                Ok(false) => "unsat",
+                Err(_) => "unknown",
+            };
+            save_query(folder, &script, status, start.elapsed());
+        }
+        answer
     }
 
     /// Add `expr` as a fact. `type_of` gives an expression's integer type, so that the prover knows
@@ -520,6 +536,45 @@ fn static_sort(e: &Expr, type_of: IntTypeOf) -> Option<Sort> {
         | Expr::Topology(_) => Some(Sort::Int),
         _ => None,
     }
+}
+
+/// With `VX_SOLVER_QUERIES=<folder>`, `prove` writes each query to `<folder>/<hash>.smt2`, with
+/// the answer of z3. It also adds a line to `<folder>/calls.txt` for each call: the hash, the
+/// answer and the microseconds that z3 took.
+const QUERIES_FOLDER: &str = "VX_SOLVER_QUERIES";
+
+fn save_query(folder: &std::path::Path, script: &str, status: &str, time: std::time::Duration) {
+    let fail = |e: std::io::Error| -> ! {
+        panic!(
+            "{QUERIES_FOLDER}: cannot write to {}: {e}",
+            folder.display()
+        )
+    };
+    std::fs::create_dir_all(folder).unwrap_or_else(|e| fail(e));
+    let hash = format!("{:016x}", fnv1a(script.as_bytes()));
+    // Two workers can write the same query. Each writes a file of its own and renames it, so no
+    // worker reads or writes a part of the file of another worker.
+    let thread = format!("{:?}", std::thread::current().id());
+    let thread: String = thread.chars().filter(char::is_ascii_digit).collect();
+    let part = folder.join(format!(".{hash}.{}.{thread}", std::process::id()));
+    std::fs::write(&part, format!("(set-info :status {status})\n{script}"))
+        .unwrap_or_else(|e| fail(e));
+    std::fs::rename(&part, folder.join(format!("{hash}.smt2"))).unwrap_or_else(|e| fail(e));
+    // One write of one short line to a file opened to append: lines of two workers do not mix.
+    let line = format!("{hash} {status} {}\n", time.as_micros());
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(folder.join("calls.txt"))
+        .and_then(|mut f| f.write_all(line.as_bytes()))
+        .unwrap_or_else(|e| fail(e));
+}
+
+/// The 64-bit FNV-1a hash. It is the same in every run and on every machine.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
 }
 
 /// The answer of z3 is its last line.
@@ -1184,5 +1239,64 @@ mod tests {
         assert_eq!(solver_result(&format!("{error}\nsat"), false), Ok(true));
         assert!(solver_result(&format!("{error}\nunknown"), false).is_err());
         assert!(solver_result(error, false).is_err());
+    }
+
+    #[test]
+    fn the_hash_of_a_query_is_fnv1a() {
+        assert_eq!(fnv1a(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(fnv1a(b"foobar"), 0x8594_4171_f739_67e8);
+    }
+
+    #[test]
+    fn a_query_asked_twice_makes_one_file_and_two_lines() {
+        let folder = std::env::temp_dir().join(format!("vx-solver-queries-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let query = "(set-logic QF_LIA)\n(declare-const |x| Int)\n(check-sat)\n";
+        let other = "(set-logic QF_LIA)\n(check-sat)\n";
+        save_query(&folder, query, "sat", std::time::Duration::from_micros(7));
+        save_query(&folder, query, "sat", std::time::Duration::from_micros(9));
+        save_query(&folder, other, "unsat", std::time::Duration::from_micros(5));
+        let mut names: Vec<String> = std::fs::read_dir(&folder)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        let hash = format!("{:016x}", fnv1a(query.as_bytes()));
+        let other_hash = format!("{:016x}", fnv1a(other.as_bytes()));
+        let mut want = vec![
+            "calls.txt".to_string(),
+            format!("{hash}.smt2"),
+            format!("{other_hash}.smt2"),
+        ];
+        want.sort();
+        assert_eq!(names, want, "the files in the folder");
+        assert_eq!(
+            std::fs::read_to_string(folder.join(format!("{hash}.smt2"))).unwrap(),
+            format!("(set-info :status sat)\n{query}")
+        );
+        assert_eq!(
+            std::fs::read_to_string(folder.join("calls.txt")).unwrap(),
+            format!("{hash} sat 7\n{hash} sat 9\n{other_hash} unsat 5\n")
+        );
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn prove_writes_its_query_with_the_answer_of_z3() {
+        let folder = std::env::temp_dir().join(format!("vx-prover-query-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let mut prover = SmtProver::new();
+        prover.add_smt("(< 2 1)".to_string());
+        assert_eq!(prover.prove_and_save(Some(&folder)), Ok(false));
+        let calls = std::fs::read_to_string(folder.join("calls.txt")).unwrap();
+        let hash = calls.split(' ').next().unwrap();
+        let query = std::fs::read_to_string(folder.join(format!("{hash}.smt2"))).unwrap();
+        assert!(
+            query.starts_with("(set-info :status unsat)\n") && query.contains("(assert (< 2 1))"),
+            "{query}"
+        );
+        assert!(calls.starts_with(&format!("{hash} unsat ")), "{calls}");
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }

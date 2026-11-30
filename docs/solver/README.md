@@ -111,6 +111,13 @@ VX_SOLVER=vx target/release/vxc tests/warnings/pass/w1027_relaxed_transfer_loses
 `VX_SOLVER_LIB` gives the path of the library when it is not beside vxc. Without `VX_SOLVER`, vxc
 uses z3.
 
+## The queries of prover.rs
+
+`VX_SOLVER_QUERIES=<folder>` makes vxc write each query that `prover.rs` sends to z3 to that folder,
+with the answer of z3. `tests/solver/queries/` keeps a sample of the `QF_LIA` queries from one run of
+the test suite. They are tests for the integer solver. Its
+[README](../../tests/solver/queries/README.md) says how to make a new sample.
+
 ## Speed
 
 `benchmarks/smt_solver/` times the solver against z3 on the 7 obligations. Its
