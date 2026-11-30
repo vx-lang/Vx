@@ -15,7 +15,7 @@ vxc can use these solvers in place of z3 for some of its own checks, and
 
 ## Variables, literals and clauses
 
-- A *variable* is a number from 1. Its value is true or false.
+- A *variable* has a number: 1, 2, 3 and so on. Its value is true or false.
 - A *literal* is a variable `v`, or its negation `-v`.
 - A *clause* is a list of literals. It holds when at least one of its literals is true.
 - A *formula* is a list of clauses. It holds when each of its clauses holds.
@@ -25,8 +25,8 @@ vxc can use these solvers in place of z3 for some of its own checks, and
 - `Answer::Sat`: values exist that make each clause hold. `value(v)` gives the value of variable
   `v`.
 - `Answer::Unsat`: no such values exist.
-- `Answer::Unknown`: the solver reached its step limit first. A solver has no limit until you set
-  one.
+- `Answer::Unknown`: the solver reached its step limit before it found an answer. A solver has no
+  limit until you set one.
 
 ## A first program
 
@@ -46,10 +46,11 @@ unsat: no guest list keeps each rule
 ```
 
 - The rule "if Alice comes, Bob comes" is the clause `-1 2`: Alice does not come, or Bob comes.
-- A program can add clauses after `solve`, and call `solve` again. The solver keeps the clauses
-  that it learned, so the next search is often faster.
-- After the third rule, Bob and Carol cannot come. Then Alice cannot come, because Bob comes with
-  her. But Alice or Carol must come, so the answer is `Unsat`.
+- A program can add clauses after `solve`, and call `solve` again. During a search, the solver adds
+  *learned clauses*, which follow from the other clauses. It keeps them, so the next search is often
+  faster.
+- After the last two clauses, neither Bob nor Carol can come. Alice cannot come either, because if
+  she comes, Bob comes. But Alice or Carol must come, so the answer is `Unsat`.
 
 ## Rules as clauses
 
@@ -67,13 +68,13 @@ Most rules become clauses in one of these ways:
 | `c` is `a` or `b` | `c -a`, `c -b` and `-c a b` |
 | `c` is `a` xor `b` | `-c a b`, `-c -a -b`, `c -a b` and `c a -b` |
 
-The last three rows give a new variable `c` the value of a part of a formula. Then a large formula
+The last three rows make a new variable `c` equal to a part of a formula. Then a large formula
 becomes many short clauses, with one new variable for each part. This is the Tseitin translation.
 `new_var` gives the number of a new variable.
 
 "At most one" needs a clause for each pair. For 8 variables, that is 28 clauses. For 1000
-variables, it is 499,500 clauses. For a long list, a translation with more variables needs fewer
-clauses, for example a sequential counter.
+variables, it is 499,500 clauses. With extra variables, a long list needs fewer clauses. The
+sequential counter is one such translation.
 
 ## Eight queens
 
@@ -100,9 +101,9 @@ Q . . . . . . .
 ```
 
 - A function such as `square` gives each fact its variable number. Keep that mapping in one place.
-- To find every solution, add a *blocking clause* after each `Sat`: a clause that this solution
-  does not keep. Here the clause names the 8 squares with a queen. Each other solution moves at
-  least one queen, so it keeps the clause. When no solution remains, `solve` answers `Unsat`.
+- To find every solution, add a *blocking clause* after each `Sat`: a clause that does not hold for
+  this solution. Here the clause names the 8 squares with a queen. Each other solution moves at
+  least one queen, so the clause holds for it. When no solution remains, `solve` answers `Unsat`.
 
 ## When no solution exists
 
@@ -131,7 +132,7 @@ It prints:
 
 ### A proof of `Unsat`
 
-A wrong `Sat` is easy to find: put the values in each clause. A wrong `Unsat` is not, so the solver
+A wrong `Sat` is easy to check: put the values in each clause. A wrong `Unsat` is not, so the solver
 can write a proof. Call `enable_proof` before the first `add_clause`. After `Unsat`, the proof is
 in the LRAT format, one step on each line:
 
@@ -142,12 +143,12 @@ id  literals  0  hints  0
 - Each step adds a clause that follows from earlier clauses. The input clauses have the ids 1 to 9,
   in the order of `add_clause`, so the first step has the id 10.
 - The *hints* are the ids of the clauses that show why the new clause follows.
-- The last step adds the empty clause, which has no literals. A formula that implies it has no
-  solution.
+- The last step adds the empty clause, which has no literals. If a formula implies the empty
+  clause, the formula has no solution.
 
-To check a step, assume that its clause is false, and use each hint in order. Each hint must force
-one more value, and the last hint must become false. Step 10 says `-2`: pigeon 0 is not in hole 1.
-Assume that it is, so variable 2 is true.
+To check a step, assume that its clause is false. Then use each hint in order. Each hint must force
+one more value. The clause of the last hint must become false. Step 10 says `-2`: pigeon 0 is not in
+hole 1. Assume that pigeon 0 is in hole 1. Then variable 2 is true.
 
 | Hint | Clause | What it gives |
 |---|---|---|
@@ -157,16 +158,17 @@ Assume that it is, so variable 2 is true.
 | 3 | `5 6` | pigeon 2 is in hole 0 |
 | 6 | `-3 -5` | false: pigeons 1 and 2 are both in hole 0 |
 
-A checker needs only this one rule, so it can be short and simple. `lrat-check`, in the
+A checker needs only this one check, so it can be short and simple. `lrat-check`, in the
 [drat-trim](https://github.com/marijnheule/drat-trim) repository, reads a DIMACS file and an LRAT
 proof. vxc has its own checker for the proofs of the queries that it sends.
 
 ### A step limit
 
-Some formulas need a very long search. A CDCL search of a formula with no solution builds a
-resolution proof, and each resolution proof of a pigeon formula is exponentially long in the number
-of pigeons. `set_step_limit` sets the most steps that one `solve` may take. A step is a literal
-that the search propagated, or a conflict. The limit counts steps, not seconds, so the answer is
+Some formulas need a very long search. A CDCL search that answers `Unsat` builds a proof by
+*resolution*: each step joins two clauses into one. For a pigeon formula, each such proof is
+exponentially long in the number of pigeons. `set_step_limit` sets the most steps that one `solve`
+may take. A step is a value that the search gives a variable, or a *conflict*: a clause with each
+literal false. The limit counts steps, not seconds, so the answer is
 the same on each machine. In this run, the limit of 100,000 steps stopped the search after 6154
 conflicts.
 
@@ -174,7 +176,8 @@ conflicts.
 
 DIMACS is the text format of the SAT Competition. A line `p cnf <variables> <clauses>` comes first,
 and each clause is a list of literals that ends with 0. `add_dimacs` reads it. It gives the number
-of clauses, or the place of the first byte that is not DIMACS (`book_sat_read_dimacs.vx`):
+of clauses. For text with an error, it gives the position of the first wrong byte
+(`book_sat_read_dimacs.vx`):
 
 ```rust
 {{#include ../../../tests/backend/pass/book_sat_read_dimacs.vx:program}}
@@ -198,14 +201,14 @@ the solver with CaDiCaL and Kissat.
 Many questions about code are questions about integers of a fixed width: does this bit trick give
 the right answer for every `u32`? `std::algo::smt` answers them. A `Session` reads commands in
 SMT-LIB, the standard text format of SMT solvers, and writes the answers, as `z3 -in` does. It
-gives each bit of each number a SAT variable, and solves the clauses with `std::algo::sat`.
+makes one SAT variable for each bit of each number, and solves the clauses with `std::algo::sat`.
 
 The SMT-LIB logic is `QF_BV`. Its numbers are bit-vectors: `(_ BitVec 32)` is a 32-bit number.
 The operators include `bvadd`, `bvsub`, `bvmul`, `bvand`, `bvor`, `bvxor`, `bvnot`, `bvneg`, the
-comparisons `bvult` to `bvsge`, `concat` and `extract`. Division, remainder and shifts are not
-there yet.
+comparisons (`bvult`, `bvslt` and the others), `concat` and `extract`. Division, remainder and
+shifts are not there yet.
 
-This program factors 143, and checks two facts about `+`, `|`, `&` and `^`
+This program factors 143, and tests two claims about `+`, `|`, `&` and `^`
 (`book_smt_bit_vectors.vx`):
 
 ```rust
@@ -225,10 +228,11 @@ sat
 ```
 
 - `get-value` gives values in hexadecimal: `x` is 11 and `y` is 13, and 11 × 13 = 143.
-- `push` and `pop` put assertions in a scope. `pop` removes the assertions since the `push`.
-- To prove a fact for every value, assert that the fact is false. `unsat` means that no value
-  makes it false. So `a + b == (a | b) + (a & b)` holds for each of the 2^64 pairs of 32-bit
-  numbers.
+- `push` and `pop` put assertions in a scope. `pop` removes the assertions made after the matching
+  `push`.
+- To prove a fact for every value, assert that the fact is false. If the answer is `unsat`, no
+  value makes the fact false. So `a + b == (a | b) + (a & b)` holds for each of the 2^64 pairs of
+  32-bit numbers.
 - `a + b == a ^ b` does not hold. For the values above, `a + b` is `#x3ffffffe` and `a ^ b` is
   `#xbffffffe`. Bit 30 is 1 in both numbers, so its carry changes bit 31 of the sum.
 - `String::from_c_str` needs `unsafe`, because a string literal is a C pointer.
