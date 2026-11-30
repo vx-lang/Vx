@@ -119,6 +119,12 @@ const QUERIES: &[(&str, &str)] = &[
          (= (bvcomp x y) (ite (= x y) #b0 #b1))))\n",
         "unsat",
     ),
+    // `(not p)` and `(= #x3 x)` fix `p` and `x`, so the last assertion folds to false.
+    (
+        "(declare-const p Bool)\n(declare-const x (_ BitVec 4))\n(assert (not p))\n\
+         (assert (= #x3 x))\n(assert (or p (bvult x #x2)))\n",
+        "unsat",
+    ),
     // Bools, `let` and the derived operators.
     (
         "(declare-const p Bool)\n(declare-const q Bool)\n(declare-const x (_ BitVec 4))\n\

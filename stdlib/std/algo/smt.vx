@@ -14,13 +14,19 @@
 // `(get-proof)`. So both must make the same clauses, with the same numbers, by these rules:
 //
 // - Each `check-sat` makes a new set of clauses. Variable 1 is true, and clause 1 is `1`.
-// - The assertions in scope are bit-blasted oldest first. After the gates of an assertion
-//   comes its unit clause.
+// - The conjuncts are the assertions in scope, oldest first, with each `and` at the top split into
+//   its two sides, left first.
+// - A conjunct `(= x c)` or `(= c x)`, with a name `x` and a constant `c`, fixes `x` to `c`. A Bool
+//   name `x` fixes `x` to true, and `(not x)` fixes it to false. Only the first such conjunct of a
+//   name fixes it. A fixed name has the bits of its constant, and the conjunct that fixed it adds
+//   no clause.
+// - The other conjuncts are bit-blasted in order. After the gates of a conjunct comes its unit
+//   clause.
 // - The reader writes each operator with more than two arguments, and each derived operator,
 //   as the core operators of `apply`. The arguments of a term are bit-blasted left to right
 //   before the term.
-// - A name gets one new variable for each bit, lowest bit first, when the bit-blaster first
-//   meets it.
+// - A name that is not fixed gets one new variable for each bit, lowest bit first, when the
+//   bit-blaster first meets it.
 // - Each gate is an AND or an XOR, made by `and_gate` or `xor_gate`. Two gates with the same
 //   inputs are one gate, so the clauses do not depend on how often a term occurs.
 //===----------------------------------------------------------------------===//
@@ -87,6 +93,10 @@ const O_BVSLE : i32 = 107;
 const O_BVSGT : i32 = 108;
 const O_BVSGE : i32 = 109;
 
+// A Bool name fixed by itself, or by `(not x)`.
+const FIXED_TRUE : i32 = -2;
+const FIXED_FALSE : i32 = -3;
+
 // The words of a scope in `scopes`.
 const SCOPE : i32 = 5;
 
@@ -129,6 +139,8 @@ struct Session {
   xors : HashMap<i64, i32>,
   bits : Vec<i32>,
   memo : Vec<i32>,
+  // For each name: the term of the constant that fixes it, FIXED_TRUE, FIXED_FALSE, or -1.
+  fixed : Vec<i32>,
   // True while the last `check-sat` answered `sat`, or `unsat` with a proof, and no command
   // changed the assertions since.
   model_ok : bool,
@@ -203,6 +215,7 @@ impl Session {
       xors : HashMap<i64, i32>::new(),
       bits : Vec<i32>::new(),
       memo : Vec<i32>::new(),
+      fixed : Vec<i32>::new(),
       model_ok : false,
       proof_ok : false,
     };
@@ -1445,11 +1458,28 @@ impl Session {
     for _t in 0..(self.nodes.len() / NODE) {
       self.memo.push(-1);
     }
-    let _true_var = self.sat.new_var();
-    self.clause1(TRUE_LIT);
+    let mut conjuncts = Vec<i32>::new();
     for i in 0..self.assertions.len() {
       let assertion = self.assertions.get(i);
-      let at = self.blast(assertion);
+      self.conjuncts(assertion, &mut conjuncts);
+    }
+    self.fixed = Vec<i32>::new();
+    for _n in 0..self.names.len() {
+      self.fixed.push(-1);
+    }
+    let mut fixes = Vec<bool>::new();
+    for i in 0..conjuncts.len() {
+      let c = conjuncts.get(i);
+      fixes.push(self.try_fix(c));
+    }
+    let _true_var = self.sat.new_var();
+    self.clause1(TRUE_LIT);
+    for i in 0..conjuncts.len() {
+      if fixes.get(i) {
+        continue;
+      }
+      let c = conjuncts.get(i);
+      let at = self.blast(c);
       let lit = self.bits.get(at);
       self.clause1(lit);
     }
@@ -1470,6 +1500,66 @@ impl Session {
         self.proof_ok = false;
       }
     }
+  }
+
+  // Adds the conjuncts of `t` to `out`: its two sides when it is an `and`, left first, else `t`.
+  fn conjuncts(self : &Session, t : i32, out : &mut Vec<i32>) -> void {
+    if self.kind(t) == T_AND {
+      self.conjuncts(self.arg(t, 0), out);
+      self.conjuncts(self.arg(t, 1), out);
+    } else {
+      out.push(t);
+    }
+  }
+
+  fn is_constant(self : &Session, t : i32) -> bool {
+    return self.kind(t) == T_BITS || self.kind(t) == T_BOOL;
+  }
+
+  // Fixes the name of term `name` to `value`, unless a conjunct fixed it already.
+  fn fix(self : &mut Session, name : i32, value : i32) -> bool {
+    let n = self.param(name, 0);
+    if self.fixed.get(n) != -1 {
+      return false;
+    }
+    self.fixed.set(n, value);
+    return true;
+  }
+
+  // Whether conjunct `t` fixes a name, by the rules at the top of this file.
+  fn try_fix(self : &mut Session, t : i32) -> bool {
+    let k = self.kind(t);
+    if k == T_NAME && self.width(t) == 0 {
+      return self.fix(t, FIXED_TRUE);
+    }
+    if k == T_NOT && self.kind(self.arg(t, 0)) == T_NAME {
+      return self.fix(self.arg(t, 0), FIXED_FALSE);
+    }
+    if k == T_EQ {
+      let a = self.arg(t, 0);
+      let b = self.arg(t, 1);
+      if self.kind(a) == T_NAME && self.is_constant(b) {
+        return self.fix(a, b);
+      }
+      if self.is_constant(a) && self.kind(b) == T_NAME {
+        return self.fix(b, a);
+      }
+    }
+    return false;
+  }
+
+  // Bit `i` of the constant `f` that fixes a name: a term, FIXED_TRUE or FIXED_FALSE.
+  fn fixed_bit(self : &Session, f : i32, i : i32) -> bool {
+    if f == FIXED_TRUE {
+      return true;
+    }
+    if f == FIXED_FALSE {
+      return false;
+    }
+    if self.kind(f) == T_BOOL {
+      return self.param(f, 0) == 1;
+    }
+    return self.const_bits.get(self.param(f, 0) + i) == 1i8;
   }
 
   // Writes `((name value) ...)` for the names `terms`, with the values of the last `sat`.
@@ -1497,13 +1587,8 @@ impl Session {
       }
       out.push_ascii(32u8);
       let w = self.width(t);
-      let at = if t < self.memo.len() {
-        self.memo.get(t)
-      } else {
-        -1
-      };
       if w == 0 {
-        if at >= 0 && self.bit_value(self.bits.get(at)) {
+        if self.name_bit(t, 0) {
           put(out, "true");
         } else {
           put(out, "false");
@@ -1514,7 +1599,7 @@ impl Session {
         while d >= 0 {
           let mut digit = 0;
           for k in 0..4 {
-            if at >= 0 && self.bit_value(self.bits.get(at + 4 * d + k)) {
+            if self.name_bit(t, 4 * d + k) {
               digit += 1 << k;
             }
           }
@@ -1529,7 +1614,7 @@ impl Session {
         put(out, "#b");
         let mut k = w - 1;
         while k >= 0 {
-          if at >= 0 && self.bit_value(self.bits.get(at + k)) {
+          if self.name_bit(t, k) {
             out.push_ascii(49u8);
           } else {
             out.push_ascii(48u8);
@@ -1541,6 +1626,24 @@ impl Session {
     }
     out.push_ascii(41u8);
     out.push_ascii(10u8);
+  }
+
+  // Bit `i` of name `t` in the last `sat` answer: the bit of its constant when a conjunct fixed it,
+  // else the value of its variable, or false for a name that no clause has.
+  fn name_bit(self : &Session, t : i32, i : i32) -> bool {
+    let n = self.param(t, 0);
+    if n < self.fixed.len() && self.fixed.get(n) != -1 {
+      return self.fixed_bit(self.fixed.get(n), i);
+    }
+    let at = if t < self.memo.len() {
+      self.memo.get(t)
+    } else {
+      -1
+    };
+    if at < 0 {
+      return false;
+    }
+    return self.bit_value(self.bits.get(at + i));
   }
 
   // The value of a bit of a name in the last `sat` answer. Each such bit is a new variable.
@@ -1773,8 +1876,15 @@ impl Session {
       } else {
         w
       };
-      for _i in 0..n {
-        out.push(self.sat.new_var());
+      let f = self.fixed.get(p);
+      for i in 0..n {
+        if f == -1 {
+          out.push(self.sat.new_var());
+        } else if self.fixed_bit(f, i) {
+          out.push(TRUE_LIT);
+        } else {
+          out.push(FALSE_LIT);
+        }
       }
     } else if k == T_BOOL {
       out.push(if p == 1 {

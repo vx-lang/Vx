@@ -641,18 +641,83 @@ impl Query {
     /// The clauses of the assertions, numbered as `std::algo::smt` numbers them: clause `i` of the
     /// result has the LRAT id `i + 1`.
     pub fn clauses(&self) -> Vec<Vec<i32>> {
+        let mut conjuncts = Vec::new();
+        for &a in &self.assertions {
+            self.conjuncts(a, &mut conjuncts);
+        }
+        let mut fixed: Vec<Option<Vec<i32>>> = vec![None; self.names.len()];
+        let fixes: Vec<bool> = conjuncts
+            .iter()
+            .map(|&c| self.try_fix(c, &mut fixed))
+            .collect();
         let mut b = Blaster {
             clauses: vec![vec![TRUE]],
             vars: 1,
             ands: HashMap::new(),
             xors: HashMap::new(),
             memo: vec![None; self.terms.len()],
+            fixed,
         };
-        for &a in &self.assertions {
-            let lit = b.blast(self, a)[0];
-            b.clauses.push(vec![lit]);
+        for (&c, fixes) in conjuncts.iter().zip(fixes) {
+            if !fixes {
+                let lit = b.blast(self, c)[0];
+                b.clauses.push(vec![lit]);
+            }
         }
         b.clauses
+    }
+
+    /// The conjuncts of `t`: its two sides when it is an `and`, left first, else `t`.
+    fn conjuncts(&self, t: usize, out: &mut Vec<usize>) {
+        if self.terms[t].op == Op::And {
+            self.conjuncts(self.terms[t].args[0], out);
+            self.conjuncts(self.terms[t].args[1], out);
+        } else {
+            out.push(t);
+        }
+    }
+
+    /// The literals of the constant term `t`, lowest bit first, or None when `t` is not one.
+    fn constant_literals(&self, t: usize) -> Option<Vec<i32>> {
+        let lit = |b: bool| if b { TRUE } else { FALSE };
+        match &self.terms[t].op {
+            Op::Bool(b) => Some(vec![lit(*b)]),
+            Op::Bits(bits) => Some(bits.iter().map(|&b| lit(b)).collect()),
+            _ => None,
+        }
+    }
+
+    /// Whether conjunct `t` fixes a name, by the rules at the top of stdlib/std/algo/smt.vx: `(= x
+    /// c)`, `(= c x)`, a Bool name `x`, or `(not x)`. Only the first such conjunct of a name fixes it.
+    fn try_fix(&self, t: usize, fixed: &mut [Option<Vec<i32>>]) -> bool {
+        let term = &self.terms[t];
+        let name_of = |u: usize| match self.terms[u].op {
+            Op::Name(i) => Some(i),
+            _ => None,
+        };
+        let (name, value) = match &term.op {
+            Op::Name(i) if term.width == 0 => (*i, vec![TRUE]),
+            Op::Not => match name_of(term.args[0]) {
+                Some(i) => (i, vec![FALSE]),
+                None => return false,
+            },
+            Op::Eq => {
+                let (a, b) = (term.args[0], term.args[1]);
+                match (name_of(a), self.constant_literals(b)) {
+                    (Some(i), Some(v)) => (i, v),
+                    _ => match (self.constant_literals(a), name_of(b)) {
+                        (Some(v), Some(i)) => (i, v),
+                        _ => return false,
+                    },
+                }
+            }
+            _ => return false,
+        };
+        if fixed[name].is_some() {
+            return false;
+        }
+        fixed[name] = Some(value);
+        true
     }
 
     /// Whether each assertion holds with the values `model`. Each name of the assertions needs a
@@ -800,6 +865,8 @@ struct Blaster {
     ands: HashMap<(i32, i32), i32>,
     xors: HashMap<(i32, i32), i32>,
     memo: Vec<Option<Vec<i32>>>,
+    /// For each name that a conjunct fixed: the literals of its constant.
+    fixed: Vec<Option<Vec<i32>>>,
 }
 
 impl Blaster {
@@ -933,7 +1000,10 @@ impl Blaster {
         let a: Vec<Vec<i32>> = term.args.iter().map(|&x| self.blast(q, x)).collect();
         let w = term.width as usize;
         let out: Vec<i32> = match &term.op {
-            Op::Name(_) => (0..w.max(1)).map(|_| self.new_var()).collect(),
+            Op::Name(i) => match &self.fixed[*i] {
+                Some(bits) => bits.clone(),
+                None => (0..w.max(1)).map(|_| self.new_var()).collect(),
+            },
             Op::Bool(b) => vec![if *b { TRUE } else { FALSE }],
             Op::Bits(bits) => bits.iter().map(|&b| if b { TRUE } else { FALSE }).collect(),
             Op::Not => vec![-a[0][0]],
@@ -1092,18 +1162,30 @@ mod tests {
     #[test]
     fn the_clauses_follow_the_rules_of_std_algo_smt() {
         // Variable 1 is true, `a` and `b` get 2 and 3 when the bit-blaster meets them, and the AND
-        // gate gets 4. Its three clauses come before the unit clause of the assertion.
-        let q =
-            Query::parse("(declare-const b Bool)\n(declare-const a Bool)\n(assert (and a b))\n")
-                .unwrap();
+        // gate of `(or a b)`, which is `(not (and (not a) (not b)))`, gets 4. Its three clauses
+        // come before the unit clause of the assertion.
+        let q = Query::parse("(declare-const b Bool)\n(declare-const a Bool)\n(assert (or a b))\n")
+            .unwrap();
         assert_eq!(
             q.clauses(),
-            vec![vec![1], vec![-4, 2], vec![-4, 3], vec![4, -2, -3], vec![4]]
+            vec![vec![1], vec![-4, -3], vec![-4, -2], vec![4, 3, 2], vec![-4]]
         );
-        // Equal inputs share one gate. A constant input needs no gate.
+        // `(= x #b10)`, `p`, `(not q)` and `(= #b1 y)` fix their names, and add no clause. The bits
+        // of `x` are then constants, so `x < 3` is true. `(= x #b01)` does not fix `x` again, and
+        // it is false. `(or q (= y #b0))` is false too.
+        let q = Query::parse(
+            "(declare-const x (_ BitVec 2))\n(declare-const p Bool)\n(declare-const q Bool)\n\
+             (declare-const y (_ BitVec 1))\n(assert (and (= x #b10) p))\n(assert (not q))\n\
+             (assert (= #b1 y))\n(assert (bvult x #b11))\n(assert (= x #b01))\n\
+             (assert (or q (= y #b0)))\n",
+        )
+        .unwrap();
+        assert_eq!(q.clauses(), vec![vec![1], vec![1], vec![-1], vec![-1]]);
+        // Equal inputs share one gate. A constant input needs no gate. `(or a false)` is `a`, but
+        // it is not a name, so it fixes nothing.
         let q = Query::parse(
             "(declare-const a Bool)\n(declare-const b Bool)\n\
-             (assert (xor b a))\n(assert (xor (not a) b))\n(assert (and a true))\n",
+             (assert (xor b a))\n(assert (xor (not a) b))\n(assert (or a false))\n",
         )
         .unwrap();
         assert_eq!(
@@ -1123,12 +1205,13 @@ mod tests {
 
     #[test]
     fn a_proof_passes_for_its_own_clauses_only() {
-        // Clauses: 1 is `1`, 2 is `2` (a), 3 is `-2` (not a).
-        let q = "(declare-const a Bool)\n(assert a)\n(assert (not a))\n";
+        // Clauses: 1 is `1`, 2 is `2` (a), 3 is `-2` (not a). `(or a a)` is `a`, but it is not a
+        // name, so it fixes nothing.
+        let q = "(declare-const a Bool)\n(assert (or a a))\n(assert (not (or a a)))\n";
         assert_eq!(check_unsat(q, "4 0 2 3 0\n"), Ok(()));
         // With `a` asserted once, clause 3 does not exist.
         assert_eq!(
-            check_unsat("(declare-const a Bool)\n(assert a)\n", "4 0 2 3 0\n"),
+            check_unsat("(declare-const a Bool)\n(assert (or a a))\n", "4 0 2 3 0\n"),
             Err(Rejected::Proof(lrat::CheckError::UnknownHint {
                 id: 4,
                 hint: 3
@@ -1137,7 +1220,8 @@ mod tests {
         // `pop` removes the second assertion before the proof is checked.
         assert_eq!(
             check_unsat(
-                "(declare-const a Bool)\n(assert a)\n(push 1)\n(assert (not a))\n(pop 1)\n",
+                "(declare-const a Bool)\n(assert (or a a))\n(push 1)\n\
+                 (assert (not (or a a)))\n(pop 1)\n",
                 "4 0 2 3 0\n"
             ),
             Err(Rejected::Proof(lrat::CheckError::UnknownHint {
