@@ -66,10 +66,10 @@ fn sign(x : i32) -> i32 {
 fn guarded_pages(page : i64) -> *mut i8 {
   // MAP_PRIVATE | MAP_ANONYMOUS is 34 on Linux and 4098 on macOS. Each fails on the other system.
   let mut p = unsafe { mmap(null_mut<i8>(), 5 * page, 0, 34, -1, 0) };
-  if address(p) == -1 {
+  if mapping_failed(p) {
     p = unsafe { mmap(null_mut<i8>(), 5 * page, 0, 4098, -1, 0) };
   }
-  if address(p) == -1 {
+  if mapping_failed(p) {
     println!("mmap failed");
     return null_mut<i8>();
   }
