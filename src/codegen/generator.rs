@@ -74,7 +74,8 @@ pub struct MeliorGenerator<'c> {
     pub(crate) enum_generics: HashMap<crate::symbol::Symbol, Vec<crate::symbol::Symbol>>,
     pub(crate) functions: HashMap<crate::symbol::Symbol, (Type<'c>, Vec<Type<'c>>)>,
     pub(crate) syntax_functions: HashMap<crate::symbol::Symbol, syntax::Function>,
-    extern_return_types: HashMap<crate::symbol::Symbol, syntax::Type>,
+    /// The `unsafe fn` type of each `extern` function, for a call and for a use as a value.
+    extern_types: HashMap<crate::symbol::Symbol, syntax::Type>,
     pub(crate) enzyme_decls: std::collections::HashSet<String>,
     pub string_counter: usize,
     /// The program's `const` tables by name; `generate_module` adds each one's global.
@@ -1110,7 +1111,7 @@ impl<'c> MeliorGenerator<'c> {
             enum_generics: HashMap::new(),
             functions: HashMap::new(),
             syntax_functions: HashMap::new(),
-            extern_return_types: HashMap::new(),
+            extern_types: HashMap::new(),
             enzyme_decls: std::collections::HashSet::new(),
             string_counter: 0,
             const_tables: HashMap::new(),
@@ -1377,8 +1378,7 @@ impl<'c> MeliorGenerator<'c> {
             }
         }
         for ext in &program.externs {
-            self.extern_return_types
-                .insert(ext.name.clone(), ext.return_type.clone());
+            self.extern_types.insert(ext.name.clone(), extern_type(ext));
             let ret_ty = self.lower_type(&ext.return_type)?;
             let mut arg_tys = Vec::new();
             for (_, ty) in &ext.params {
@@ -1411,8 +1411,7 @@ impl<'c> MeliorGenerator<'c> {
 
         for module_prog in sorted_modules.iter().copied() {
             for ext in &module_prog.externs {
-                self.extern_return_types
-                    .insert(ext.name.clone(), ext.return_type.clone());
+                self.extern_types.insert(ext.name.clone(), extern_type(ext));
                 let ret_ty = self.lower_type(&ext.return_type)?;
                 let mut arg_tys = Vec::new();
                 for (_, ty) in &ext.params {
@@ -3249,13 +3248,16 @@ impl<'c> MeliorGenerator<'c> {
                 // can build the callee type (#268). The frontend already types this via `self.lookup`;
                 // this is the codegen counterpart, keeping `ast_env` populated so `lower/expr.rs`'s
                 // indirect-call path does not hit "Missing signature for function pointer".
-                self.syntax_functions.get(&id.name).map(|f| {
-                    syntax::Type::Function(
-                        f.params.iter().map(|(_, t)| t.clone()).collect(),
-                        Box::new(f.return_type.clone()),
-                        f.is_unsafe,
-                    )
-                })
+                self.syntax_functions
+                    .get(&id.name)
+                    .map(|f| {
+                        syntax::Type::Function(
+                            f.params.iter().map(|(_, t)| t.clone()).collect(),
+                            Box::new(f.return_type.clone()),
+                            f.is_unsafe,
+                        )
+                    })
+                    .or_else(|| self.extern_types.get(&id.name).cloned())
             }),
             Expr::MemberAccess(ma) => {
                 let mut base_ty = self.infer_ast_type(&ma.base)?;
@@ -3362,7 +3364,10 @@ impl<'c> MeliorGenerator<'c> {
                 self.syntax_functions
                     .get(&fc.name)
                     .map(|decl| decl.return_type.clone())
-                    .or_else(|| self.extern_return_types.get(&fc.name).cloned())
+                    .or_else(|| match self.extern_types.get(&fc.name) {
+                        Some(syntax::Type::Function(_, ret, _)) => Some(ret.as_ref().clone()),
+                        _ => None,
+                    })
             }
             // `transfer(x, space)` relocates x but preserves its shape, so a slice of a
             // transferred tensor (`q[i]` inside a spawn) can still recover its static dims.
@@ -3651,6 +3656,15 @@ pub(crate) fn written_placement(ty: &syntax::Type) -> Option<&syntax::Placement>
         | syntax::Type::Pinned(inner, _) => written_placement(inner),
         _ => None,
     }
+}
+
+/// The type of an `extern` function used as a value: an `unsafe fn`, unless it is declared `safe`.
+fn extern_type(ext: &syntax::decl::ExternDecl) -> syntax::Type {
+    syntax::Type::Function(
+        ext.params.iter().map(|(_, t)| t.clone()).collect(),
+        Box::new(ext.return_type.clone()),
+        !ext.is_safe,
+    )
 }
 
 /// Whether a parameter is a pointer into memory other than host memory, such as GPU memory. A

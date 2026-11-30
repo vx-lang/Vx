@@ -570,6 +570,7 @@ impl<'a> TypeChecker<'a> {
                         self.refuse_a_private_function(&shown, &shown, &place, &span);
                     }
                     self.check_function_value(name.as_ref(), span);
+                    self.refuse_a_c_function_with_a_struct_as_a_value(name.as_ref(), span);
                     if let Some((ret_ty, is_unsafe, params, _, _, _)) =
                         self.env.functions.get(name.as_ref())
                     {

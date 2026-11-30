@@ -511,6 +511,11 @@ pub enum DiagnosticCode {
     /// symbol, so only one of the types can be right. Declare the function once, or give each
     /// declaration the same type. A raw pointer or a reference can point at any type.
     E3072,
+    /// A C function with a struct parameter or result, used as a value, as in
+    /// `let f = c_function;`. C passes a struct in other registers than Vx does, and the type
+    /// of the value does not say which of the two the function is. So a call through the value
+    /// would pass the struct the wrong way. Call the C function by its name.
+    E3073,
 
     // --- Borrow/Ownership Errors (E4xxx) ---
     /// Use of moved or consumed linear variable
