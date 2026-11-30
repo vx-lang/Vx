@@ -942,6 +942,37 @@ impl<'c> LowerToMelior<'c> for syntax::IndexAccessExpr {
         let base_ty_str = base_ty.to_string();
         let is_ptr = base_ty_str.starts_with("!llvm.ptr");
 
+        // A lane of a vector, `v[2]`. The checker made sure that the index is a number below the
+        // lane count, so it is the static position of a `vector.extract`.
+        if base_ty_str.starts_with("vector<") {
+            let lane = match self.index.as_ref() {
+                syntax::Expr::Number(n) => n.value.as_ref().parse::<i64>().ok(),
+                _ => None,
+            }
+            .ok_or_else(|| LowerError::from("a lane index that is not a number".to_string()))?;
+            // `vector<4xf32>`: the element type is the text after the last `x`.
+            let el_ty_str = base_ty_str
+                .trim_end_matches('>')
+                .rsplit('x')
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            let el_ty = Type::parse(gen.context, &el_ty_str)
+                .ok_or_else(|| LowerError::ParseType(el_ty_str.clone()))?;
+            let op = OperationBuilder::new("vector.extract", gen.loc())
+                .add_operands(&[base_val])
+                .add_results(&[el_ty])
+                .add_attributes(&[(
+                    Identifier::new(gen.context, "static_position"),
+                    Attribute::parse(gen.context, &format!("array<i64: {lane}>"))
+                        .ok_or_else(|| LowerError::from("a lane position".to_string()))?,
+                )])
+                .build()?;
+            let lane_val = block.append_operation(op).result(0)?.into();
+            let _ = indices;
+            return Ok((lane_val, el_ty, block));
+        }
+
         if is_ptr {
             let mut inferred_el_ty_str = None;
             // A buffer of tensors holds the descriptor of each one.
@@ -4109,6 +4140,23 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
         // kernel its device twin (`isDeviceLowerableDialect` excludes func).
         if let Some(prim) = name.as_ref().strip_prefix("raw::") {
             return lower_raw_primitive(gen, block, prim, args);
+        }
+        // `splat(x)`: the checker wrote its vector type as the type argument of the call.
+        if let (true, Some([syntax::Type::Simd(elem, lanes)]), [arg]) = (
+            name.as_ref() == "splat" && !gen.functions.contains_key(name),
+            type_args.as_deref(),
+            args.as_slice(),
+        ) {
+            let (x, _, block) = gen.generate_expr(arg, block)?;
+            let vec_ty_str = gen.lower_type_str(&syntax::Type::Simd(elem.clone(), *lanes))?;
+            let vec_ty = Type::parse(gen.context, &vec_ty_str)
+                .ok_or_else(|| LowerError::ParseType(vec_ty_str.clone()))?;
+            let op = OperationBuilder::new("vector.broadcast", gen.loc())
+                .add_operands(&[x])
+                .add_results(&[vec_ty])
+                .build()?;
+            let v = block.append_operation(op).result(0)?.into();
+            return Ok((v, vec_ty, block));
         }
         // `barrier()` in a `spawn` region: the same `vx.barrier` the flat code generator emits.
         // A later pass gives it the target's meaning, `gpu.barrier` in a GPU kernel.
