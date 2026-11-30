@@ -17,6 +17,7 @@ use std::process::{Command, Stdio};
 /// The integer type of an expression, and whether its range is a fact.
 pub type IntTypeOf<'a> = &'a dyn Fn(&Expr) -> Option<(ElementType, bool)>;
 
+#[derive(Clone)]
 pub struct SmtProver {
     assertions: Vec<String>,
     /// Sorted, so that one program gives z3 the same query in every run. A step limit gives the
