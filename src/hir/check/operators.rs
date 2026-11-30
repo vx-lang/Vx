@@ -1330,6 +1330,13 @@ impl<'a> TypeChecker<'a> {
                 if let Type::Scalar(e) = &lhs_ty {
                     *operand_ty = Some(e.clone());
                 }
+                // Two vectors compare lane by lane, and give a vector of `bool`.
+                if let (Type::Simd(e, n), Type::Simd(re, rn)) = (&lhs_ty, &rhs_ty) {
+                    if e == re && n == rn {
+                        *operand_ty = Some(e.clone());
+                        return Type::Simd(ElementType::Bool, *n);
+                    }
+                }
                 // A relational compares element *values*, so wrapper differences
                 // (Pinned/Ref/Tensor vs a bare Scalar) are fine as long as the element
                 // types agree -- e.g. comparing a device-resident scalar to a constant.

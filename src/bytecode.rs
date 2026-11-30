@@ -369,6 +369,9 @@ pub enum Opcode {
     /// `splat(x)`: a vector `<N x T>` with the scalar `operand1` in each lane. `imm` = N, and
     /// the element type is the one of `operand1`.
     VectorSplat = 88,
+    /// `v[i] = x` on a vector: the vector `operand1` with lane `imm` replaced by the scalar
+    /// `operand2`.
+    VectorInsert = 89,
 }
 
 /// The `imm` of an `ElementwiseInto` that writes `op` of its operands into `dst`.

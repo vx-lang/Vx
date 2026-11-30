@@ -2469,6 +2469,8 @@ pub(crate) struct FnEmit<'a> {
     /// The memref type a *tensor slot* holds (a `memref<memref<..>>` alloca), for a tensor local
     /// given a new value in a branch.
     pub(crate) tslot_of: Vec<Option<String>>,
+    /// A slot that holds a `<N x T>` local: a rank-0 memref of the vector type.
+    pub(crate) vslot_of: Vec<Option<VectorTy>>,
     /// The function body's MLIR text, appended to as the walk proceeds.
     /// The function's entry block, for allocations that must happen once.
     ///
@@ -2722,6 +2724,7 @@ impl<'a> FnEmit<'a> {
             Opcode::MatmulInto => self.op_matmul_into(idx, ins),
             Opcode::ElementwiseInto => self.op_elementwise_into(ins),
             Opcode::VectorSplat => self.op_vector_splat(idx, ins),
+            Opcode::VectorInsert => self.op_vector_insert(idx, ins),
             // Store into a tensor place (no result). A scalar-element place (an `imm = 1`
             // `TensorIndex`) → `memref.store`; a row/sub-view place (an `imm = 0` `TensorIndex`, a row
             // memref in `mem_of`) takes an elementwise vector value → `vector.store`.
@@ -2997,6 +3000,7 @@ pub fn emit_function_mlir(
         pslot_of: vec![false; hir.len()],
         sslot_of: vec![None; hir.len()],
         tslot_of: vec![None; hir.len()],
+        vslot_of: vec![None; hir.len()],
         entry: String::new(),
         body: String::new(),
         terminated: false,

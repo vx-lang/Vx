@@ -1930,7 +1930,16 @@ impl<'c> LowerToMelior<'c> for RelationalOpExpr {
         builder = builder.add_operands(&[lhs_val, rhs_val]);
 
         let ret_ty = if let Some(pred_val) = op.get_predicate(is_float, is_unsigned) {
-            let i1_ty = gen.i1_ty;
+            // Two vectors compare lane by lane, so the result is a vector of `i1`.
+            let final_str = final_ty.to_string();
+            let i1_ty = match final_str
+                .strip_prefix("vector<")
+                .and_then(|r| r.split('x').next())
+            {
+                Some(lanes) => Type::parse(gen.context, &format!("vector<{lanes}xi1>"))
+                    .ok_or_else(|| LowerError::ParseType(final_str.clone()))?,
+                None => gen.i1_ty,
+            };
             let i64_ty = gen.i64_ty;
             builder = builder.add_results(&[i1_ty]).add_attributes(&[(
                 Identifier::new(gen.context, "predicate"),
@@ -4140,6 +4149,29 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
         // kernel its device twin (`isDeviceLowerableDialect` excludes func).
         if let Some(prim) = name.as_ref().strip_prefix("raw::") {
             return lower_raw_primitive(gen, block, prim, args);
+        }
+        // `$lane_insert(v, x, i)`, which the lowering of `v[i] = x` writes: `v` with lane `i`
+        // replaced by `x`. The checker made sure that `i` is a number below the count of lanes.
+        if let ("$lane_insert", [v, x, syntax::Expr::Number(lane)]) =
+            (name.as_ref(), args.as_slice())
+        {
+            let (v_val, v_ty, block) = gen.generate_expr(v, block)?;
+            let (x_val, _, block) = gen.generate_expr(x, block)?;
+            let lane =
+                lane.value.as_ref().parse::<i64>().map_err(|_| {
+                    LowerError::from("a lane index that is not a number".to_string())
+                })?;
+            let op = OperationBuilder::new("vector.insert", gen.loc())
+                .add_operands(&[x_val, v_val])
+                .add_results(&[v_ty])
+                .add_attributes(&[(
+                    Identifier::new(gen.context, "static_position"),
+                    Attribute::parse(gen.context, &format!("array<i64: {lane}>"))
+                        .ok_or_else(|| LowerError::from("a lane position".to_string()))?,
+                )])
+                .build()?;
+            let new_val = block.append_operation(op).result(0)?.into();
+            return Ok((new_val, v_ty, block));
         }
         // `splat(x)`: the checker wrote its vector type as the type argument of the call.
         if let (true, Some([syntax::Type::Simd(elem, lanes)]), [arg]) = (
