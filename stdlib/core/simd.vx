@@ -12,7 +12,7 @@
 // An `mlir!` block names one MLIR type, so the macros below write an `impl` for each count of
 // lanes and each element type. A sum of the lanes is a `vector.reduction`, which is not in the
 // dialects that the checker verifies, so it is in an `unsafe` block. It gives a value for each
-// input.
+// input. `core::slice` reads a vector from a `Slice`, and `std::vec` from a `Vec`.
 
 macro_rules stamp_float_vector {
   ($n : expr , $t : ident) => {
