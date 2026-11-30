@@ -11,8 +11,8 @@ The ignored test `seam::tests::bench_vx_against_z3` measures three things:
 - **Each obligation:** the 7 obligations of `tests/integration_test/seam_uses_the_vx_solver.rs`,
   1000 times each, warm, in one session. Four of them have the answer `unsat` (the transfer is
   safe), and three have `sat` (a consumer can read stale data).
-- **The split of the Vx time:** solving, the reply (the text of the values or of the proof), and
-  the check of vxc.
+- **The split of the Vx time,** as `seam.rs` spends it: vxc reads the query (parse), one call into
+  the library solves it and writes the reply (solve), and vxc checks the reply (check).
 
 `run.py` builds vxc, the test and the library in release mode. Then it runs the test 3 times, and
 the second run takes the solvers in the other order. Before each run, it waits until the 1-minute
