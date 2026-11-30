@@ -1,0 +1,610 @@
+//===- simplex.vx - Vx Compiler --------------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Linear arithmetic over the rationals, with exact numbers. It is the simplex method of Dutertre
+// and de Moura, "A Fast Linear-Arithmetic Solver for DPLL(T)" (CAV 2006), which Yices and z3 also
+// use. Section 3.3 of docs/discussions/a_solver_written_in_vx_that_replaces_z3.md gives the design.
+//
+// A caller adds variables, names each linear sum with `add_row`, and puts bounds on variables.
+// `check` finds values inside each bound, or a Farkas certificate: a weight for each of some
+// bounds, so that the weighted sum of those bounds says `0 <= c` for a `c` below zero.
+//===----------------------------------------------------------------------===//
+
+import core::clone;
+import core::cmp;
+import core::option;
+import core::panic;
+import std::algo::sat;
+import std::bigint;
+import std::vec;
+
+/// The number `c + k * d`, where `d` stands for a positive number as small as the bounds need. A
+/// strict bound `x < c` is the bound `x <= c - d`, so each bound is a `<=` or a `>=`.
+struct Delta {
+  c : Rational,
+  k : Rational,
+}
+
+impl Delta {
+  fn zero() -> Delta {
+    return Delta {
+      c : Rational::zero(), k : Rational::zero()
+    };
+  }
+
+  fn add(self : &Delta, other : &Delta) -> Delta {
+    return Delta {
+      c : self.c.add(&other.c), k : self.k.add(&other.k)
+    };
+  }
+
+  fn sub(self : &Delta, other : &Delta) -> Delta {
+    return Delta {
+      c : self.c.sub(&other.c), k : self.k.sub(&other.k)
+    };
+  }
+
+  // `a * self`.
+  fn scale(self : &Delta, a : &Rational) -> Delta {
+    return Delta {
+      c : self.c.mul(a), k : self.k.mul(a)
+    };
+  }
+
+  // Whether `self < other` for each small enough `d`.
+  fn lt(self : &Delta, other : &Delta) -> bool {
+    match self.c.cmp(&other.c) {
+      Ordering::Less => {
+        return true;
+      },
+      Ordering::Greater => {
+        return false;
+      },
+      Ordering::Equal => {
+        return self.k.cmp(&other.k) == Ordering::Less;
+      }
+    }
+  }
+}
+
+impl Clone for Delta {
+  fn clone(self : &Delta) -> Delta {
+    return Delta {
+      c : self.c.clone(), k : self.k.clone()
+    };
+  }
+}
+
+/// A set of linear bounds over the rationals.
+///
+/// A variable is a number from 0. Each variable is *basic* or not. A basic variable has a row,
+/// which gives it as a sum of the variables that are not basic. The value of a variable that is
+/// not basic is always inside its bounds. `check` moves the values until each basic variable is
+/// inside its bounds too, or until a row shows that no values exist.
+struct Simplex {
+  // For each variable: its value, and its bounds with the reason of each. A reason is the number
+  // that the caller gave with the bound.
+  value : Vec<Delta>,
+  lower : Vec<Delta>,
+  upper : Vec<Delta>,
+  has_lower : Vec<bool>,
+  has_upper : Vec<bool>,
+  lower_reason : Vec<i32>,
+  upper_reason : Vec<i32>,
+  // For each variable: its row when it is basic, else -1.
+  row_of : Vec<i32>,
+  // For each row: its basic variable, and one coefficient for each variable. Row `r` says that
+  // `basic[r]` is the sum of `rows[r][j] * x_j`. The coefficient of each basic variable is 0.
+  basic : Vec<i32>,
+  rows : Vec<Vec<Rational>>,
+  // The bounds that each assertion replaced, newest last: the variable, the side, whether a bound
+  // was there, the bound and its reason.
+  trail_var : Vec<i32>,
+  trail_upper : Vec<bool>,
+  trail_had : Vec<bool>,
+  trail_bound : Vec<Delta>,
+  trail_reason : Vec<i32>,
+  // Where each `push` started on the trail.
+  scopes : Vec<i32>,
+  // The number of scopes when an assertion contradicted a bound, or -1. Until a `pop` removes
+  // that scope, `check` answers `Unsat`.
+  failed_depth : i32,
+  // The certificate of the last `Unsat`: for each bound in it, the reason, the side and the
+  // weight.
+  cert_reason : Vec<i32>,
+  cert_upper : Vec<bool>,
+  cert_weight : Vec<Rational>,
+  // The values of the last `Sat`, with a number in place of `d`.
+  model : Vec<Rational>,
+  pivots : i64,
+  // The most pivots that one `check` may make, or -1 for no limit.
+  step_limit : i64,
+}
+
+impl Simplex {
+  /// A set with no variables and no bounds.
+  pub fn new() -> Simplex {
+    return Simplex {
+      value : Vec<Delta>::new(),
+      lower : Vec<Delta>::new(),
+      upper : Vec<Delta>::new(),
+      has_lower : Vec<bool>::new(),
+      has_upper : Vec<bool>::new(),
+      lower_reason : Vec<i32>::new(),
+      upper_reason : Vec<i32>::new(),
+      row_of : Vec<i32>::new(),
+      basic : Vec<i32>::new(),
+      rows : Vec<Vec<Rational>>::new(),
+      trail_var : Vec<i32>::new(),
+      trail_upper : Vec<bool>::new(),
+      trail_had : Vec<bool>::new(),
+      trail_bound : Vec<Delta>::new(),
+      trail_reason : Vec<i32>::new(),
+      scopes : Vec<i32>::new(),
+      failed_depth : -1,
+      cert_reason : Vec<i32>::new(),
+      cert_upper : Vec<bool>::new(),
+      cert_weight : Vec<Rational>::new(),
+      model : Vec<Rational>::new(),
+      pivots : 0i64,
+      step_limit : -1i64,
+    };
+  }
+
+  /// The number of variables. They are 0 to this number minus 1.
+  pub fn num_vars(self : &Simplex) -> i32 {
+    return self.value.len();
+  }
+
+  /// Adds a variable with no bounds and returns its number.
+  pub fn new_var(self : &mut Simplex) -> i32 {
+    self.value.push(Delta::zero());
+    self.lower.push(Delta::zero());
+    self.upper.push(Delta::zero());
+    self.has_lower.push(false);
+    self.has_upper.push(false);
+    self.lower_reason.push(-1);
+    self.upper_reason.push(-1);
+    self.row_of.push(-1);
+    for r in 0..self.rows.len() {
+      self.rows[r].push(Rational::zero());
+    }
+    return self.value.len() - 1;
+  }
+
+  /// Adds a variable that is the sum of `coeffs[t] * vars[t]`, and returns its number. Bounds on
+  /// it are bounds on the sum.
+  pub fn add_row(self : &mut Simplex, vars : &Vec<i32>, coeffs : &Vec<Rational>) -> i32 {
+    if vars.len() != coeffs.len() {
+      panic("Simplex::add_row: vars and coeffs have different lengths");
+    }
+    let s = self.new_var();
+    let mut row = Vec<Rational>::new();
+    for _j in 0..self.num_vars() {
+      row.push(Rational::zero());
+    }
+    for t in 0..vars.len() {
+      let x = vars.get(t);
+      if x < 0 || x >= s {
+        panic("Simplex::add_row: no such variable");
+      }
+      let a = coeffs.get_ref(t);
+      let r = self.row_of.get(x);
+      if r < 0 {
+        let sum = row.get_ref(x).add(a);
+        row.set(x, sum);
+      } else {
+        // `x` is basic, so put its row in its place.
+        for k in 0..s {
+          let sum = row.get_ref(k).add(&a.mul(self.rows.get_ref(r).get_ref(k)));
+          row.set(k, sum);
+        }
+      }
+    }
+    let mut v = Delta::zero();
+    for k in 0..s {
+      if !row.get_ref(k).is_zero() {
+        v = v.add(&self.value.get_ref(k).scale(row.get_ref(k)));
+      }
+    }
+    self.value.set(s, v);
+    self.row_of.set(s, self.rows.len());
+    self.basic.push(s);
+    self.rows.push(row);
+    return s;
+  }
+
+  /// Adds the bound `v <= bound`, or `v < bound` when `strict`. Returns false when the bound
+  /// contradicts the lower bound of `v`. Then `check` answers `Unsat` until a `pop` removes the
+  /// scope of this call.
+  pub fn assert_upper(self : &mut Simplex, v : i32, bound : &Rational, strict : bool, reason : i32) -> bool {
+    let b = Delta {
+      c : bound.clone(), k : Rational::from_i64(if strict {
+        -1i64
+      } else {
+        0i64
+      })
+    };
+    return self.set_bound(v, b, true, reason);
+  }
+
+  /// Adds the bound `v >= bound`, or `v > bound` when `strict`. Returns false as `assert_upper`
+  /// does.
+  pub fn assert_lower(self : &mut Simplex, v : i32, bound : &Rational, strict : bool, reason : i32) -> bool {
+    let b = Delta {
+      c : bound.clone(), k : Rational::from_i64(if strict {
+        1i64
+      } else {
+        0i64
+      })
+    };
+    return self.set_bound(v, b, false, reason);
+  }
+
+  /// Starts a scope. `pop` removes each bound that was added after it.
+  pub fn push(self : &mut Simplex) -> void {
+    self.scopes.push(self.trail_var.len());
+  }
+
+  /// Removes the bounds added since the last `push`, and that scope. Stops the program when there
+  /// is no scope.
+  pub fn pop(self : &mut Simplex) -> void {
+    let mark = match self.scopes.pop() {
+      Option<i32>::Some(m) => {
+        m
+      },
+      Option<i32>::None() => {
+        panic("Simplex::pop: no scope to remove")
+      }
+    };
+    while self.trail_var.len() > mark {
+      let at = self.trail_var.len() - 1;
+      let v = self.trail_var.get(at);
+      let bound = self.trail_bound.get_ref(at).clone();
+      if self.trail_upper.get(at) {
+        self.has_upper.set(v, self.trail_had.get(at));
+        self.upper.set(v, bound);
+        self.upper_reason.set(v, self.trail_reason.get(at));
+      } else {
+        self.has_lower.set(v, self.trail_had.get(at));
+        self.lower.set(v, bound);
+        self.lower_reason.set(v, self.trail_reason.get(at));
+      }
+      self.trail_var.truncate(at);
+      self.trail_upper.truncate(at);
+      self.trail_had.truncate(at);
+      self.trail_bound.truncate(at);
+      self.trail_reason.truncate(at);
+    }
+    if self.failed_depth > self.scopes.len() {
+      self.failed_depth = -1;
+    }
+  }
+
+  /// The most pivots that one `check` may make before it answers `Unknown`, or -1 for no limit.
+  /// A pivot is the step that makes one variable basic in place of another.
+  pub fn set_step_limit(self : &mut Simplex, limit : i64) -> void {
+    self.step_limit = limit;
+  }
+
+  /// The number of pivots in all checks so far.
+  pub fn num_pivots(self : &Simplex) -> i64 {
+    return self.pivots;
+  }
+
+  /// Searches for values inside each bound. After `Sat`, `value` reads them. After `Unsat`, the
+  /// certificate tells why none exist.
+  pub fn check(self : &mut Simplex) -> Answer {
+    if self.failed_depth >= 0 {
+      return Answer::Unsat;
+    }
+    let start = self.pivots;
+    loop {
+      // Bland's rule: the lowest numbers, so that the search always ends.
+      let mut out = -1;
+      let mut below = false;
+      for v in 0..self.num_vars() {
+        if out < 0 && self.row_of.get(v) >= 0 {
+          if self.has_lower.get(v) && self.value.get_ref(v).lt(self.lower.get_ref(v)) {
+            out = v;
+            below = true;
+          } else if self.has_upper.get(v) && self.upper.get_ref(v).lt(self.value.get_ref(v)) {
+            out = v;
+          }
+        }
+      }
+      if out < 0 {
+        self.save_model();
+        return Answer::Sat;
+      }
+      if self.step_limit >= 0i64 && self.pivots - start >= self.step_limit {
+        return Answer::Unknown;
+      }
+      let r = self.row_of.get(out);
+      // A variable of the row that can move `out` toward its bound. It goes up when its
+      // coefficient has the sign of the move.
+      let mut enter = -1;
+      for j in 0..self.num_vars() {
+        if enter < 0 && self.row_of.get(j) < 0 {
+          let sign = self.rows.get_ref(r).get_ref(j).signum();
+          if sign != 0 {
+            if (sign > 0) == below {
+              if self.can_increase(j) {
+                enter = j;
+              }
+            } else if self.can_decrease(j) {
+              enter = j;
+            }
+          }
+        }
+      }
+      if enter < 0 {
+        self.explain_row(r, below);
+        return Answer::Unsat;
+      }
+      let target = if below {
+        self.lower.get_ref(out).clone()
+      } else {
+        self.upper.get_ref(out).clone()
+      };
+      self.pivot_and_update(r, enter, &target);
+    }
+  }
+
+  /// The value of variable `v` after the last `Sat`.
+  pub fn value(self : &Simplex, v : i32) -> Rational {
+    if v < 0 || v >= self.model.len() {
+      panic("Simplex::value: no value for this variable");
+    }
+    return self.model.get_ref(v).clone();
+  }
+
+  /// The number of bounds in the certificate of the last `Unsat`.
+  pub fn cert_len(self : &Simplex) -> i32 {
+    return self.cert_reason.len();
+  }
+
+  /// The reason of bound `k` of the certificate.
+  pub fn cert_reason(self : &Simplex, k : i32) -> i32 {
+    return self.cert_reason.get(k);
+  }
+
+  /// Whether bound `k` of the certificate is an upper bound (`<=` or `<`), else a lower bound.
+  pub fn cert_is_upper(self : &Simplex, k : i32) -> bool {
+    return self.cert_upper.get(k);
+  }
+
+  /// The weight of bound `k` of the certificate, a positive number. Write each upper bound as
+  /// `sum - bound <= 0` and each lower bound as `bound - sum <= 0`. Then the weighted sum of these
+  /// has no variables, and its number is above zero, or zero with a strict bound in it.
+  pub fn cert_weight(self : &Simplex, k : i32) -> Rational {
+    return self.cert_weight.get_ref(k).clone();
+  }
+
+  // ---- The search ----
+
+  fn set_bound(self : &mut Simplex, v : i32, b : Delta, upper : bool, reason : i32) -> bool {
+    if v < 0 || v >= self.num_vars() {
+      panic("Simplex: no such variable");
+    }
+    if self.failed_depth >= 0 {
+      return false;
+    }
+    if upper {
+      if self.has_upper.get(v) && !b.lt(self.upper.get_ref(v)) {
+        return true;
+      }
+      let contradicts = self.has_lower.get(v) && b.lt(self.lower.get_ref(v));
+      if contradicts {
+        let other = self.lower_reason.get(v);
+        self.fail(reason, other);
+        return false;
+      }
+    } else {
+      if self.has_lower.get(v) && !self.lower.get_ref(v).lt(&b) {
+        return true;
+      }
+      let contradicts = self.has_upper.get(v) && self.upper.get_ref(v).lt(&b);
+      if contradicts {
+        let other = self.upper_reason.get(v);
+        self.fail(other, reason);
+        return false;
+      }
+    }
+    self.trail_var.push(v);
+    self.trail_upper.push(upper);
+    if upper {
+      self.trail_had.push(self.has_upper.get(v));
+      self.trail_bound.push(self.upper.get_ref(v).clone());
+      self.trail_reason.push(self.upper_reason.get(v));
+      self.has_upper.set(v, true);
+      self.upper.set(v, b.clone());
+      self.upper_reason.set(v, reason);
+    } else {
+      self.trail_had.push(self.has_lower.get(v));
+      self.trail_bound.push(self.lower.get_ref(v).clone());
+      self.trail_reason.push(self.lower_reason.get(v));
+      self.has_lower.set(v, true);
+      self.lower.set(v, b.clone());
+      self.lower_reason.set(v, reason);
+    }
+    // A variable that is not basic must stay inside its bounds.
+    if self.row_of.get(v) < 0 {
+      let outside = if upper {
+        b.lt(self.value.get_ref(v))
+      } else {
+        self.value.get_ref(v).lt(&b)
+      };
+      if outside {
+        self.update(v, &b);
+      }
+    }
+    return true;
+  }
+
+  // An upper bound with reason `up` is below a lower bound with reason `low`, on one variable.
+  fn fail(self : &mut Simplex, up : i32, low : i32) -> void {
+    self.clear_cert();
+    self.cert_reason.push(up);
+    self.cert_upper.push(true);
+    self.cert_weight.push(Rational::from_i64(1i64));
+    self.cert_reason.push(low);
+    self.cert_upper.push(false);
+    self.cert_weight.push(Rational::from_i64(1i64));
+    self.failed_depth = self.scopes.len();
+  }
+
+  fn clear_cert(self : &mut Simplex) -> void {
+    self.cert_reason.clear();
+    self.cert_upper.clear();
+    self.cert_weight.clear();
+  }
+
+  fn can_increase(self : &Simplex, j : i32) -> bool {
+    return !self.has_upper.get(j) || self.value.get_ref(j).lt(self.upper.get_ref(j));
+  }
+
+  fn can_decrease(self : &Simplex, j : i32) -> bool {
+    return !self.has_lower.get(j) || self.lower.get_ref(j).lt(self.value.get_ref(j));
+  }
+
+  // Gives `x`, which is not basic, the value `to`, and changes each basic variable with it.
+  fn update(self : &mut Simplex, x : i32, to : &Delta) -> void {
+    let diff = to.sub(self.value.get_ref(x));
+    let next = self.moved_values(x, &diff, -1, to);
+    self.value = next;
+  }
+
+  // The values after variable `x`, which is not basic, moves by `by`: each basic variable moves
+  // by its coefficient of `x` times `by`. Variable `fixed`, when it is not -1, gets `to`.
+  fn moved_values(self : &Simplex, x : i32, by : &Delta, fixed : i32, to : &Delta) -> Vec<Delta> {
+    let mut next = Vec<Delta>::new();
+    for v in 0..self.num_vars() {
+      let r = self.row_of.get(v);
+      if v == fixed || (fixed < 0 && v == x) {
+        next.push(to.clone());
+      } else if v == x {
+        next.push(self.value.get_ref(v).add(by));
+      } else if r >= 0 && !self.rows.get_ref(r).get_ref(x).is_zero() {
+        next.push(self.value.get_ref(v).add(&by.scale(self.rows.get_ref(r).get_ref(x))));
+      } else {
+        next.push(self.value.get_ref(v).clone());
+      }
+    }
+    return next;
+  }
+
+  // Moves the basic variable of row `r` to `target` by moving variable `j`, then makes `j` basic
+  // in its place.
+  fn pivot_and_update(self : &mut Simplex, r : i32, j : i32, target : &Delta) -> void {
+    let i = self.basic.get(r);
+    let a = self.rows.get_ref(r).get_ref(j).clone();
+    let theta = target.sub(self.value.get_ref(i)).scale(&Rational::from_i64(1i64).div(&a));
+    let next = self.moved_values(j, &theta, i, target);
+    self.value = next;
+    self.pivot(r, j);
+  }
+
+  // Makes `j` the basic variable of row `r`, and puts the new row of `j` into each other row.
+  fn pivot(self : &mut Simplex, r : i32, j : i32) -> void {
+    self.pivots += 1i64;
+    let i = self.basic.get(r);
+    let n = self.num_vars();
+    // Row `r` says i = a * j + (the rest), so j = i / a - (the rest) / a.
+    let inv = Rational::from_i64(1i64).div(self.rows.get_ref(r).get_ref(j));
+    let mut new_row = Vec<Rational>::new();
+    for k in 0..n {
+      if k == j {
+        new_row.push(Rational::zero());
+      } else if k == i {
+        new_row.push(inv.clone());
+      } else {
+        new_row.push(self.rows.get_ref(r).get_ref(k).negate().mul(&inv));
+      }
+    }
+    for r2 in 0..self.rows.len() {
+      if r2 != r {
+        let b = self.rows.get_ref(r2).get_ref(j).clone();
+        if !b.is_zero() {
+          for k in 0..n {
+            if k == j {
+              self.rows[r2].set(k, Rational::zero());
+            } else if !new_row.get_ref(k).is_zero() {
+              let sum = self.rows.get_ref(r2).get_ref(k).add(&b.mul(new_row.get_ref(k)));
+              self.rows[r2].set(k, sum);
+            }
+          }
+        }
+      }
+    }
+    self.rows.set(r, new_row);
+    self.basic.set(r, j);
+    self.row_of.set(j, r);
+    self.row_of.set(i, -1);
+  }
+
+  // Row `r` cannot move its basic variable up (when `below`) or down to its bound, because each
+  // variable of the row is at the bound that blocks it. Those bounds, weighted by the size of
+  // their coefficients, and the bound of the basic variable, are the certificate.
+  fn explain_row(self : &mut Simplex, r : i32, below : bool) -> void {
+    self.clear_cert();
+    let i = self.basic.get(r);
+    if below {
+      self.cert_reason.push(self.lower_reason.get(i));
+    } else {
+      self.cert_reason.push(self.upper_reason.get(i));
+    }
+    self.cert_upper.push(!below);
+    self.cert_weight.push(Rational::from_i64(1i64));
+    for j in 0..self.num_vars() {
+      let a = self.rows.get_ref(r).get_ref(j).clone();
+      if !a.is_zero() {
+        // The bound that keeps `j` from moving `i` toward its bound.
+        let up = (a.signum() > 0) == below;
+        if up {
+          self.cert_reason.push(self.upper_reason.get(j));
+        } else {
+          self.cert_reason.push(self.lower_reason.get(j));
+        }
+        self.cert_upper.push(up);
+        self.cert_weight.push(a.abs());
+      }
+    }
+  }
+
+  // Picks a number for `d` that keeps each bound, and saves the values.
+  fn save_model(self : &mut Simplex) -> void {
+    let mut d = Rational::from_i64(1i64);
+    for v in 0..self.num_vars() {
+      let x = self.value.get_ref(v).clone();
+      // A bound `lo <= x` holds for each `d` up to (x.c - lo.c) / (lo.k - x.k) when lo.k > x.k.
+      if self.has_lower.get(v) {
+        let lo = self.lower.get_ref(v).clone();
+        if lo.k.cmp(&x.k) == Ordering::Greater {
+          let most = x.c.sub(&lo.c).div(&lo.k.sub(&x.k));
+          if most.cmp(&d) == Ordering::Less {
+            d = most;
+          }
+        }
+      }
+      if self.has_upper.get(v) {
+        let hi = self.upper.get_ref(v).clone();
+        if x.k.cmp(&hi.k) == Ordering::Greater {
+          let most = hi.c.sub(&x.c).div(&x.k.sub(&hi.k));
+          if most.cmp(&d) == Ordering::Less {
+            d = most;
+          }
+        }
+      }
+    }
+    self.model.clear();
+    for v in 0..self.num_vars() {
+      let x = self.value.get_ref(v);
+      self.model.push(x.c.add(&x.k.mul(&d)));
+    }
+  }
+}

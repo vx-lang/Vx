@@ -20,6 +20,7 @@ mod comptime_interpreter;
 pub mod decl_check;
 pub mod env;
 pub mod expr;
+pub mod farkas;
 pub mod flatten;
 pub mod frees;
 pub mod lrat;
