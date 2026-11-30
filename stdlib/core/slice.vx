@@ -26,6 +26,11 @@ struct Slice<T> {
   borrows : PhantomData<&T>,
 }
 
+// A slice only reads its values, as a `&T` does. So tasks can share it, or take it, when they
+// can share a `T`, as Rust's `&[T]` allows.
+unsafe impl<T : Sync> Sync for Slice<T> {}
+unsafe impl<T : Sync> Send for Slice<T> {}
+
 fn slice_range_out_of_bounds(from : i32, to : i32, len : i32) -> ! {
   eprintln!("Slice: the range {} to {} is not inside a length of {}", from, to, len);
   panic("Slice: range out of bounds");
