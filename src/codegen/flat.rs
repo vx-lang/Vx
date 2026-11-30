@@ -3075,6 +3075,14 @@ pub fn emit_function_mlir(
     }
     if func.exported {
         attrs.push("vx.pub".to_string());
+        // `vx-c-abi` takes the struct parameters and result as a C caller passes them.
+        let structs = params
+            .iter()
+            .chain(&ret_mlir)
+            .any(|p| p.contains("!llvm.struct"));
+        if structs {
+            attrs.push("vx.c_abi".to_string());
+        }
     }
     // A function that holds a `spawn` keeps the Vx name and type of each parameter, so the
     // compiler can describe the parameters of a GPU kernel that `--emit-ptx` writes.

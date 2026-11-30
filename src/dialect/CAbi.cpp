@@ -3,8 +3,10 @@
 // A Vx struct reaches an `llvm.call` as one `!llvm.struct` value, and LLVM
 // passes such a value one field per register. The C ABI of the platform says
 // otherwise, so the C function reads its arguments from the wrong places. This
-// pass rewrites each declaration that the code generators mark `vx.c_abi`, and
-// each call to it, as clang does for the same C declaration:
+// pass rewrites each function that the code generators mark `vx.c_abi`, and
+// each call to it, as clang does for the same C declaration. The marked
+// functions are the declarations of C functions and the `extern fn`s that C
+// can call. Such an `extern fn` builds each struct from its C parameters.
 //
 // - x86-64 (System V): a struct of more than 16 bytes goes on the stack
 //   (`byval`). So does a smaller struct when too few registers remain for
@@ -227,15 +229,93 @@ struct CAbiPass : public PassWrapper<CAbiPass, OperationPass<ModuleOp>> {
   // A stack slot of `size` bytes in the first block of the function that
   // holds `at`. The first block keeps it a frame slot inside a loop too.
   Value slot(Operation *at, uint64_t size, uint64_t align) {
-    auto func = at->getParentOfType<LLVM::LLVMFuncOp>();
+    return slot(at->getParentOfType<LLVM::LLVMFuncOp>(), size, align);
+  }
+
+  Value slot(LLVM::LLVMFuncOp func, uint64_t size, uint64_t align) {
     Block &entry = func.getBody().front();
     OpBuilder b(&entry, entry.begin());
     Location loc = func.getLoc();
-    MLIRContext *ctx = at->getContext();
+    MLIRContext *ctx = func.getContext();
     Value one = LLVM::ConstantOp::create(b, loc, IntegerType::get(ctx, 64), 1);
     Type bytes = LLVM::LLVMArrayType::get(IntegerType::get(ctx, 8), size);
     return LLVM::AllocaOp::create(b, loc, LLVM::LLVMPointerType::get(ctx),
                                   bytes, one, align);
+  }
+
+  // The body of a function that C calls. It gets the C parameters, builds
+  // each struct from them at its start, and gives a struct result back as C
+  // expects it.
+  void rewriteBody(LLVM::LLVMFuncOp func, const Param &ret,
+                   llvm::ArrayRef<Param> params) {
+    Block &entry = func.getBody().front();
+    Location loc = func.getLoc();
+    MLIRContext *ctx = func.getContext();
+    Type ptr = LLVM::LLVMPointerType::get(ctx);
+    // The new arguments go after the old ones, and then the old ones go.
+    Value sret;
+    if (ret.kind == Param::Memory)
+      sret = entry.addArgument(ptr, loc);
+    OpBuilder b(&entry, entry.begin());
+    for (auto [i, p] : llvm::enumerate(params)) {
+      BlockArgument old = entry.getArgument(i);
+      switch (p.kind) {
+      case Param::Same:
+        old.replaceAllUsesWith(entry.addArgument(old.getType(), old.getLoc()));
+        break;
+      case Param::Memory:
+        old.replaceAllUsesWith(LLVM::LoadOp::create(
+            b, loc, p.type, entry.addArgument(ptr, loc), p.layout.align));
+        break;
+      case Param::Pieces: {
+        uint64_t align = std::max<uint64_t>(p.layout.align, 8);
+        Value copy = slot(func, llvm::alignTo(p.layout.size, 8), align);
+        for (const Piece &piece : p.plan.pieces)
+          LLVM::StoreOp::create(b, loc, entry.addArgument(piece.type, loc),
+                                at(b, loc, copy, piece.offset));
+        old.replaceAllUsesWith(
+            LLVM::LoadOp::create(b, loc, p.type, copy, align));
+        break;
+      }
+      }
+    }
+    entry.eraseArguments(0, params.size());
+    if (ret.kind == Param::Same)
+      return;
+    llvm::SmallVector<LLVM::ReturnOp> returns;
+    func.walk([&](LLVM::ReturnOp r) { returns.push_back(r); });
+    for (LLVM::ReturnOp r : returns) {
+      OpBuilder rb(r);
+      Location rloc = r.getLoc();
+      Value value = r.getArg();
+      if (ret.kind == Param::Memory) {
+        LLVM::StoreOp::create(rb, rloc, value, sret, ret.layout.align);
+        LLVM::ReturnOp::create(rb, rloc, ValueRange{});
+        r.erase();
+        continue;
+      }
+      uint64_t align = std::max<uint64_t>(ret.layout.align, 8);
+      Value back = slot(func, llvm::alignTo(ret.layout.size, 8), align);
+      LLVM::StoreOp::create(rb, rloc, value, back, align);
+      llvm::SmallVector<Value, 2> parts;
+      llvm::SmallVector<Type, 2> types;
+      for (const Piece &piece : ret.plan.pieces) {
+        parts.push_back(LLVM::LoadOp::create(rb, rloc, piece.type,
+                                             at(rb, rloc, back, piece.offset)));
+        types.push_back(piece.type);
+      }
+      Value out = parts.front();
+      if (parts.size() > 1) {
+        out = LLVM::PoisonOp::create(
+            rb, rloc, LLVM::LLVMStructType::getLiteral(ctx, types));
+        for (auto [i, part] : llvm::enumerate(parts))
+          out = LLVM::InsertValueOp::create(
+              rb, rloc, out, part,
+              llvm::ArrayRef<int64_t>{static_cast<int64_t>(i)});
+      }
+      LLVM::ReturnOp::create(rb, rloc, out);
+      r.erase();
+    }
   }
 
   Value at(OpBuilder &b, Location loc, Value base, uint64_t offset) {
@@ -373,6 +453,8 @@ struct CAbiPass : public PassWrapper<CAbiPass, OperationPass<ModuleOp>> {
     func.setArgAttrsAttr(ArrayAttr::get(ctx, newAttrs));
     if (ret.kind != Param::Same)
       func.setResAttrsAttr(nullptr);
+    if (!func.isExternal())
+      rewriteBody(func, ret, params);
 
     // Each call.
     for (LLVM::CallOp call : calls) {
