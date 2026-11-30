@@ -38,6 +38,7 @@ OUTPUT = Path("www/book/src/stdlib-reference.md")
 MODULE_BLURB = {
     "algo::sat": "`Solver`, a SAT solver: values for Boolean variables that make each clause true.",
     "algo::smt": "`Session`, an SMT solver for bit-vector formulas, which reads SMT-LIB commands.",
+    "algo::simplex": "`Simplex`, linear bounds over the rationals: values that keep each bound, or a Farkas certificate.",
     "alloc": "Raw allocation and deallocation.",
     "bigint": "`BigInt` and `Rational`, integers and fractions of any size, with exact arithmetic.",
     "box": "`Box<T>`, a single-owner heap allocation. Required for recursive types.",
