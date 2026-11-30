@@ -66,27 +66,21 @@ pub fn vector_gid(elem: &ElementType, lanes: usize) -> TypeId {
 }
 
 /// The element type and the count of lanes of the vector whose GID is `gid`, the inverse of
-/// `vector_gid`. A count of lanes is a power of two (the checker refuses any other), so the
-/// table of every vector of a scalar element is small.
+/// `vector_gid`. A count of lanes is a power of two (the checker refuses any other), so it
+/// tries each scalar element with each count up to 1024. Only a slot or the result of an `mlir!`
+/// block asks, so the search costs little.
 pub fn vector_of_gid(gid: TypeId) -> Option<(ElementType, usize)> {
-    static TABLE: std::sync::OnceLock<HashMap<TypeId, (ElementType, usize)>> =
-        std::sync::OnceLock::new();
-    let table = TABLE.get_or_init(|| {
-        use ElementType::*;
-        let elems = [
-            F16, F32, F64, BF16, F8E4M3, F8E5M2, F4E2M1, F8E8M0, I4, U4, I8, U8, I16, U16, I32,
-            U32, I64, U64, I128, U128, USize, Bool,
-        ];
-        let mut t = HashMap::new();
-        for e in elems {
-            for shift in 0..=10 {
-                let lanes = 1usize << shift;
-                t.insert(vector_gid(&e, lanes), (e.clone(), lanes));
-            }
-        }
-        t
-    });
-    table.get(&gid).cloned()
+    use ElementType::*;
+    let elems = [
+        F16, F32, F64, BF16, F8E4M3, F8E5M2, F4E2M1, F8E8M0, I4, U4, I8, U8, I16, U16, I32, U32,
+        I64, U64, I128, U128, USize, Bool,
+    ];
+    elems.into_iter().find_map(|e| {
+        (0..=10)
+            .map(|shift| 1usize << shift)
+            .find(|&lanes| vector_gid(&e, lanes) == gid)
+            .map(|lanes| (e.clone(), lanes))
+    })
 }
 
 /// The stable GID of a raw pointer type (`!llvm.ptr`): module 0 (builtin) + a content hash of a fixed
