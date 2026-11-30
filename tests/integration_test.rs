@@ -65,6 +65,7 @@ mod integration_test {
     mod resolution_test;
     mod runtime_test_build;
     mod sat_proofs_pass_the_lrat_checker;
+    mod seam_uses_the_vx_solver;
     mod shipped_programs_compile;
     mod smt_answers_pass_the_checker;
     mod solver_policy_test;

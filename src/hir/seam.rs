@@ -299,13 +299,20 @@ pub fn check_seam_buffers(
     }
 }
 
-/// A persistent z3 process, reused across every seam in a compilation. The spawn and
-/// preamble are paid **once** (`new`); each obligation is one `(push)`/`(check-sat)`/
-/// `(pop)` round-trip (`check`/`check_buffers`), so the per-seam cost the compiler
-/// reports is solving time, not process-startup time. If z3 is absent the solver is
-/// `unavailable` and every obligation fails open (Accept), matching `prover.rs`.
+/// A persistent solver, reused across every seam in a compilation: a z3 process, or a session of
+/// the solver written in Vx when `VX_SOLVER=vx`. The start and the preamble are paid **once**
+/// (`new`); each obligation is one `(push)`/`(check-sat)`/`(pop)` round-trip
+/// (`check`/`check_buffers`), so the per-seam cost the compiler reports is solving time, not
+/// startup time. If the solver cannot start, each obligation reports that it was not verified.
 pub struct Solver {
-    pipe: Option<Pipe>,
+    backend: Backend,
+}
+
+enum Backend {
+    /// A z3 process, or none when z3 could not start.
+    Z3(Option<Pipe>),
+    /// A session of the solver written in Vx, or why it could not start.
+    Vx(Result<crate::hir::vx_solver::Session, String>),
 }
 
 struct Pipe {
@@ -317,13 +324,51 @@ struct Pipe {
 /// Echoed after each obligation so the reader knows the solver's reply is complete.
 const SENTINEL: &str = "<<SEAM-DONE>>";
 
+/// The solver written in Vx gives an LRAT proof of each `unsat` answer, which vxc checks.
+const VX_PREAMBLE: &str = "(set-option :produce-proofs true)\n";
+
 impl Solver {
-    /// Spawn the persistent solver and install the one-time preamble. Never fails here:
-    /// if z3 cannot be started the solver is unavailable, and `query` reports each obligation
-    /// as undischarged rather than certifying it (Vx#374).
+    /// The solver that `VX_SOLVER` chooses: the one written in Vx for `vx`, else z3. Never fails
+    /// here: if the solver cannot be started, `query` reports each obligation as undischarged
+    /// rather than certifying it (Vx#374).
     pub fn new() -> Self {
+        if crate::hir::vx_solver::chosen() {
+            Self::vx()
+        } else {
+            Self::z3()
+        }
+    }
+
+    /// A z3 process, whatever `VX_SOLVER` says.
+    pub fn z3() -> Self {
         Solver {
-            pipe: Self::start().ok(),
+            backend: Backend::Z3(Self::start().ok()),
+        }
+    }
+
+    /// A session of the solver written in Vx, whatever `VX_SOLVER` says. vxc checks each of its
+    /// answers with `bv_check`.
+    pub fn vx() -> Self {
+        match crate::hir::vx_solver::library_path() {
+            Ok(path) => Self::vx_at(&path),
+            Err(e) => Solver {
+                backend: Backend::Vx(Err(e)),
+            },
+        }
+    }
+
+    /// A session of the solver written in Vx, from the library at `path`.
+    pub fn vx_at(path: &std::path::Path) -> Self {
+        let session = crate::hir::vx_solver::Session::open_at(path).and_then(|mut s| {
+            let reply = s.run(&format!("{PREAMBLE}{VX_PREAMBLE}"));
+            if reply.is_empty() {
+                Ok(s)
+            } else {
+                Err(format!("the solver did not take the preamble: {reply}"))
+            }
+        });
+        Solver {
+            backend: Backend::Vx(session),
         }
     }
 
@@ -350,8 +395,16 @@ impl Solver {
     /// Run one obligation body (state + goal) inside a fresh assertion scope. Returns
     /// `(violable, model)`; an unavailable solver is an error, not a verdict (Vx#374).
     fn query(&mut self, body: &str) -> Result<(bool, String), String> {
+        match &mut self.backend {
+            Backend::Z3(pipe) => Self::query_z3(pipe, body),
+            Backend::Vx(Ok(session)) => Self::query_vx(session, body),
+            Backend::Vx(Err(e)) => Err(crate::hir::solver::vx_missing_message(e)),
+        }
+    }
+
+    fn query_z3(pipe: &mut Option<Pipe>, body: &str) -> Result<(bool, String), String> {
         use std::io::{BufRead, Write};
-        let pipe = match &mut self.pipe {
+        let pipe = match pipe {
             Some(p) => p,
             None => {
                 // `(false, _)` here means "not violable", i.e. the seam is safe -- so an
@@ -397,6 +450,67 @@ impl Solver {
             Some(v) => Ok((v, model)),
             None => Err("no sat/unsat from z3".into()),
         }
+    }
+
+    /// The solver written in Vx answers the commands of `body` before its `check-sat`. vxc then
+    /// checks the answer: for `sat`, the values of every name in scope, and for `unsat`, the LRAT
+    /// proof against the clauses of its own bit-blaster. An answer that does not pass is an
+    /// error, so the obligation is reported as not verified.
+    fn query_vx(
+        session: &mut crate::hir::vx_solver::Session,
+        body: &str,
+    ) -> Result<(bool, String), String> {
+        use crate::hir::bv_check;
+        let Some((commands, _)) = body.split_once("(check-sat)") else {
+            return Err("a seam obligation has no check-sat".into());
+        };
+        // The commands in the session, as the checker reads them.
+        let in_scope = format!("{PREAMBLE}{VX_PREAMBLE}(push 1)\n{commands}");
+        let answer = session.run(&format!("(push 1)\n{commands}(check-sat)\n"));
+        let result = match answer.trim() {
+            "sat" => bv_check::Query::parse(&in_scope)
+                .map_err(|e| format!("vxc could not read its own query: {e}"))
+                .and_then(|q| {
+                    let names: Vec<&str> = q.names().collect();
+                    let values = session.run(&format!("(get-value ({}))\n", names.join(" ")));
+                    bv_check::check_sat(&in_scope, &values)
+                        .map_err(|e| {
+                            format!(
+                                "the solver written in Vx answered sat, and its values do not \
+                                 pass the check of vxc: {e:?}"
+                            )
+                        })
+                        .map(|()| {
+                            let model: Vec<&str> = values.lines().map(str::trim).collect();
+                            (true, model.join(" "))
+                        })
+                }),
+            "unsat" => {
+                let proof = session.run("(get-proof)\n");
+                match proof
+                    .strip_prefix("(proof\n")
+                    .and_then(|p| p.strip_suffix(")\n"))
+                {
+                    None => Err(format!(
+                        "the solver written in Vx answered unsat, with no proof: {proof}"
+                    )),
+                    Some(steps) => bv_check::check_unsat(&in_scope, steps)
+                        .map_err(|e| {
+                            format!(
+                                "the solver written in Vx answered unsat, and its proof does \
+                                 not pass the check of vxc: {e:?}"
+                            )
+                        })
+                        .map(|()| (false, String::new())),
+                }
+            }
+            other => Err(format!("the solver written in Vx answered {other}")),
+        };
+        let popped = session.run("(pop 1)\n");
+        if !popped.is_empty() {
+            return Err(format!("the solver written in Vx did not pop: {popped}"));
+        }
+        result
     }
 
     /// Persistent-solver counterpart of [`check_seam`].
@@ -477,7 +591,7 @@ impl Default for Solver {
 
 impl Drop for Solver {
     fn drop(&mut self) {
-        if let Some(pipe) = &mut self.pipe {
+        if let Backend::Z3(Some(pipe)) = &mut self.backend {
             use std::io::Write;
             // Best-effort clean shutdown; ignore errors (process may already be gone).
             let _ = pipe.stdin.write_all(b"(exit)\n");

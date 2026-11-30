@@ -30,6 +30,7 @@ pub mod prover;
 pub mod seam;
 pub mod solver;
 pub mod stmt;
+pub mod vx_solver;
 
 pub use env::*;
 #[cfg(test)]

@@ -62,6 +62,22 @@ Box<T> {
     forget(self);
     return value;
   }
+
+  /// The pointer to the value, for C code to hold. The value is not dropped, and the memory stays
+  /// until `from_raw` makes a box of the pointer again.
+  pub fn into_raw(self : Box<T>) -> *mut T {
+    let p = self.ptr;
+    forget(self);
+    return p;
+  }
+
+  /// The box of `p`, a pointer that `into_raw` gave. The box owns the value again, so it drops
+  /// the value. Give each pointer from `into_raw` to `from_raw` once.
+  pub unsafe fn from_raw(p : *mut T) -> Box<T> {
+    return Box<T> {
+      ptr : p
+    };
+  }
 }
 
 impl<T> Drop for Box<T> {
