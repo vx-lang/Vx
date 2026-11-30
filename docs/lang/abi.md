@@ -51,6 +51,14 @@ A Vx type maps to its natural C counterpart:
 | `*const T`, `*mut T` | pointer, GP register |
 | `*mut T in Memory::X` | the same pointer; the placement is erased at the C boundary |
 | `Tensor`, memref-backed values | passed as an MLIR memref descriptor (see §3) |
+| a struct, by value | as the C compiler passes the same C struct (see below) |
+
+A struct argument or result of an `extern` function goes where a C compiler puts the same C
+struct. The pass `vx-c-abi` (`src/dialect/CAbi.cpp`) does this for x86-64 (System V) and AArch64
+(AAPCS64). A struct of more than 16 bytes goes in memory. A smaller struct goes in one or two
+registers. On another target, a struct by value in an `extern` signature is an error. An
+`extern fn` that C calls still takes its struct parameters as LLVM splits them, one field per
+register.
 
 Because Vx follows the platform convention, calling a C library function or
 being called from C requires no shims as long as the declared signature matches.
