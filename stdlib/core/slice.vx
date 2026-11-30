@@ -125,3 +125,18 @@ impl<T : Hash> Hash for Slice<T> {
     return 0;
   }
 }
+
+impl Slice<u8> {
+  /// The index of the first byte that equals `byte`, or `None`. It searches 64 bytes at a time,
+  /// as C's `memchr` does.
+  pub fn find_byte(self : &Slice<u8>, byte : u8) -> Option<i32> {
+    match unsafe { find_byte(self.ptr, byte, self.len as usize) } {
+      Option<usize>::Some(at) => {
+        return Option<i32>::Some(at as i32);
+      },
+      Option<usize>::None => {
+        return Option<i32>::None;
+      }
+    }
+  }
+}
