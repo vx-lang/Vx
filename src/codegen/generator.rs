@@ -1543,6 +1543,17 @@ impl<'c> MeliorGenerator<'c> {
                         melior::ir::attribute::StringAttribute::new(self.context, "private").into(),
                     ),
                 ]);
+            // `vx-c-abi` passes the struct arguments and results of an `extern` as C does.
+            if arg_tys
+                .iter()
+                .chain(&actual_ret_tys)
+                .any(|t| t.to_string().starts_with("!llvm.struct"))
+            {
+                builder = builder.add_attributes(&[(
+                    melior::ir::Identifier::new(self.context, "vx.c_abi"),
+                    melior::ir::attribute::Attribute::unit(self.context),
+                )]);
+            }
             if gets_device_pointer(ext.params.iter().map(|(_, t)| t)) {
                 builder = builder.add_attributes(&[(
                     melior::ir::Identifier::new(self.context, "vx.gets_device_pointer"),

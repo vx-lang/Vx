@@ -2040,15 +2040,21 @@ pub fn emit_module_mlir(
         } else {
             format!(" -> {ret}")
         };
-        let mark = match registry.fn_sigs.get(name.as_str()) {
-            Some(sig)
-                if crate::codegen::generator::gets_device_pointer(
-                    sig.params.iter().map(peel_wrappers),
-                ) =>
-            {
-                " attributes {vx.gets_device_pointer}"
-            }
-            _ => "",
+        // `vx.c_abi`: `vx-c-abi` passes the struct arguments and results of an `extern` as C does.
+        let sig = registry.fn_sigs.get(name.as_str());
+        let device = sig.is_some_and(|sig| {
+            crate::codegen::generator::gets_device_pointer(sig.params.iter().map(peel_wrappers))
+        });
+        let structs = arg_types
+            .iter()
+            .chain([ret])
+            .any(|t| t.starts_with("!llvm.struct"));
+        let c_abi = structs && sig.is_some_and(|sig| sig.is_extern(name));
+        let mark = match (device, c_abi) {
+            (true, true) => " attributes {vx.c_abi, vx.gets_device_pointer}",
+            (true, false) => " attributes {vx.gets_device_pointer}",
+            (false, true) => " attributes {vx.c_abi}",
+            (false, false) => "",
         };
         decls += &format!(
             "  func.func private {}({}){ret_sig}{mark}\n",
