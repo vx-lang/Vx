@@ -3152,6 +3152,25 @@ impl<'a> TypeChecker<'a> {
     /// Get a `print` operand ready for code generation.
     ///
     /// A reference to a number prints the number, as in Rust: `x` becomes `*x`. A written
+    /// A `{:.N}` in a format string prints a float with `N` decimals, so its value must be an
+    /// `f32` or an `f64`.
+    pub(crate) fn check_print_precision_operand(&mut self, arg: &Expr, ty: &Type) {
+        if matches!(
+            ty,
+            Type::Scalar(ElementType::F32 | ElementType::F64) | Type::Unknown
+        ) {
+            return;
+        }
+        self.errors.error_with_code(
+            crate::diagnostic::DiagnosticCode::E3004,
+            format!(
+                "Type mismatch in a format string: `{{:.N}}` prints a float with N decimals, so \
+                 its value must be an f32 or an f64, not {ty}"
+            ),
+            Some(crate::diagnostic::SourceSpan::from_ast_span(&arg.span())),
+        );
+    }
+
     /// `&x` is left alone, since `print` already looks through it.
     ///
     /// MLIR integers carry no sign, so the AST code generator cannot tell a `u64` from an

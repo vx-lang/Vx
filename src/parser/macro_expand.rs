@@ -200,21 +200,24 @@ fn take_expr(expr: &mut expr::Expr) -> expr::Expr {
 /// was printed verbatim, placeholders included, and the arguments were appended after it:
 /// `println!("value={}", x)` wrote `value={}1.5`.
 ///
-/// `{{` and `}}` are the escapes for a literal brace, as in Rust. A format spec (`{:.3}`, `{name}`)
-/// is refused rather than silently printed, so the gap is visible where it is written.
+/// `{{` and `}}` are the escapes for a literal brace, as in Rust. `{:.N}` prints a float with `N`
+/// decimals: the second list gives `Some(N)` for its piece, and it is empty when no piece has
+/// one. Any other format spec (`{:5}`, `{name}`) is refused rather than silently printed, so the
+/// gap is visible where it is written.
 ///
 /// A leading string with no `{}` at all is left alone: it is a label, and `println!("count: ", v)`
 /// -- print the arguments in sequence -- is how the corpus already spells that.
 fn interleave_format_args(
     exprs: Vec<expr::Expr>,
     macro_name: &str,
-) -> Result<Vec<expr::Expr>, String> {
+) -> Result<(Vec<expr::Expr>, Vec<Option<u8>>), String> {
     // Only a leading string literal is a format string. `print!(x)` prints a value and has none.
     let Some(expr::Expr::StringLiteral(fmt)) = exprs.first() else {
-        return Ok(exprs);
+        return Ok((exprs, Vec::new()));
     };
     let (text, fmt_span) = (fmt.value.as_ref().to_string(), fmt.span);
     let mut pieces: Vec<expr::Expr> = Vec::new();
+    let mut precisions: Vec<Option<u8>> = Vec::new();
     let mut lit = String::new();
     let mut args = exprs.iter().skip(1);
     let mut used = 0usize;
@@ -231,9 +234,29 @@ fn interleave_format_args(
                 lit.push('}');
             }
             '{' => {
+                let mut precision = None;
+                if chars.peek() == Some(&':') {
+                    // `{:.N}`: a float with `N` decimals, as in Rust.
+                    chars.next();
+                    let mut digits = String::new();
+                    if chars.next() == Some('.') {
+                        while let Some(d) = chars.peek().copied().filter(char::is_ascii_digit) {
+                            digits.push(d);
+                            chars.next();
+                        }
+                    }
+                    match digits.parse::<u8>() {
+                        Ok(n) if chars.peek() == Some(&'}') => precision = Some(n),
+                        _ => {
+                            return Err(format!(
+                                "{macro_name}: a format spec can only be `{{:.N}}`, the decimals of a float, with N from 0 to 255; write other values as arguments of their own"
+                            ))
+                        }
+                    }
+                }
                 if chars.peek() != Some(&'}') {
                     return Err(format!(
-                        "{macro_name}: only `{{}}` is supported in a format string; write the value as its own argument"
+                        "{macro_name}: only `{{}}` and `{{:.N}}` are supported in a format string; write the value as its own argument"
                     ));
                 }
                 chars.next();
@@ -248,8 +271,10 @@ fn interleave_format_args(
                         std::mem::take(&mut lit),
                         fmt_span,
                     )));
+                    precisions.push(None);
                 }
                 pieces.push(arg.clone());
+                precisions.push(precision);
             }
             '}' => return Err(format!("{macro_name}: unmatched `}}` in the format string")),
             _ => lit.push(c),
@@ -259,6 +284,10 @@ fn interleave_format_args(
         pieces.push(expr::Expr::StringLiteral(expr::StringLiteralExpr::new(
             lit, fmt_span,
         )));
+        precisions.push(None);
+    }
+    if precisions.iter().all(Option::is_none) {
+        precisions.clear();
     }
     let supplied = exprs.len() - 1;
     // A leading string with no placeholders is a label, not a format string: Vx prints a macro's
@@ -274,16 +303,16 @@ fn interleave_format_args(
         if unescaped {
             let mut out = pieces;
             out.extend(exprs.iter().skip(1).cloned());
-            return Ok(out);
+            return Ok((out, Vec::new()));
         }
-        return Ok(exprs);
+        return Ok((exprs, Vec::new()));
     }
     if used != supplied {
         return Err(format!(
             "{macro_name}: the format string has {used} `{{}}` but {supplied} argument(s) were given"
         ));
     }
-    Ok(pieces)
+    Ok((pieces, precisions))
 }
 
 impl<'a> MacroExpander<'a> {
@@ -1260,10 +1289,12 @@ impl<'a> MacroExpander<'a> {
         });
         let exprs = self.parse_expanded_exprs(&tokens)?;
         let name = if to_stderr { "eprint!" } else { "print!" };
+        let (args, precisions) = interleave_format_args(exprs, name)?;
         Ok(expr::Expr::Print(expr::PrintExpr {
-            args: interleave_format_args(exprs, name)?,
+            args,
             span: Span::default(),
             to_stderr,
+            precisions,
         }))
     }
 
@@ -1285,10 +1316,12 @@ impl<'a> MacroExpander<'a> {
         });
         let exprs = self.parse_expanded_exprs(&tokens)?;
         let name = if to_stderr { "eprintln!" } else { "println!" };
+        let (args, precisions) = interleave_format_args(exprs, name)?;
         Ok(expr::Expr::Println(expr::PrintlnExpr {
-            args: interleave_format_args(exprs, name)?,
+            args,
             span: Span::default(),
             to_stderr,
+            precisions,
         }))
     }
 
@@ -1328,19 +1361,21 @@ impl<'a> MacroExpander<'a> {
             ));
         }
         let writer = exprs.remove(0);
-        let args = interleave_format_args(exprs, name)?;
+        let (args, precisions) = interleave_format_args(exprs, name)?;
         let print = |to_stderr: bool| {
             let e = if newline {
                 expr::Expr::Println(expr::PrintlnExpr {
                     args: args.clone(),
                     span: Span::default(),
                     to_stderr,
+                    precisions: precisions.clone(),
                 })
             } else {
                 expr::Expr::Print(expr::PrintExpr {
                     args: args.clone(),
                     span: Span::default(),
                     to_stderr,
+                    precisions: precisions.clone(),
                 })
             };
             vec![stmt::Statement::ExprStmt(stmt::ExprStmtStmt {
