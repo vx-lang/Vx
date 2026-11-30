@@ -22,7 +22,7 @@ the test suite has one, a program that triggers it.
 - [Type Errors](#type-errors) — `E3001`–`E3072` (70 codes)
 - [Borrow/Ownership Errors](#borrowownership-errors) — `E4001`–`E4017` (17 codes)
 - [Safety Errors](#safety-errors) — `E5001`–`E5005` (5 codes)
-- [Topology/Hardware Errors](#topologyhardware-errors) — `E6001`–`E6042` (42 codes)
+- [Topology/Hardware Errors](#topologyhardware-errors) — `E6001`–`E6044` (44 codes)
 - [Tensor/Math Errors](#tensormath-errors) — `E7001`–`E7004` (4 codes)
 - [Contract/Verification Errors](#contractverification-errors) — `E8001`–`E8016` (16 codes)
 
@@ -184,7 +184,7 @@ Raised by the borrow checker and the linear-type rules. These rule out use-after
 | [`E4002`](/errors/E4002/) | Cannot access mutably borrowed variable |
 | [`E4003`](/errors/E4003/) | Cannot borrow as mutable (already immutably borrowed) |
 | [`E4004`](/errors/E4004/) | Cannot borrow (already mutably borrowed) |
-| [`E4005`](/errors/E4005/) | A value that points into this function's stack frame would outlive the function: a reference to a local, or a closure that uses one, returned (on its own or inside a struct), stored through a reference, or passed to a call that could store it there. What it points at is gone once the function returns. The same holds inside a function for a block: a variable declared outside a block cannot be given a value that points at a variable declared inside it. Nor can a variable keep a reference into a value with no name, such as `make_vec()` in `let r = &make_vec();`, when that value is dropped at the end of its statement. A closure cannot return a reference to its own parameter, or to the copy it keeps of a variable it uses (`|| &x`): each call has its own frame. |
+| [`E4005`](/errors/E4005/) | A value that points into this function's stack frame would outlive the function: a reference to a local, or a closure that uses one, returned (on its own or inside a struct), stored through a reference, or passed to a call that could store it there. What it points at is gone once the function returns. The same holds inside a function for a block: a variable declared outside a block cannot be given a value that points at a variable declared inside it. Nor can a variable keep a reference into a value with no name, such as `make_vec()` in `let r = &make_vec();`, when that value is dropped at the end of its statement. A closure cannot return a reference to its own parameter, or to the copy it keeps of a variable it uses (`|| &x`): each call has its own frame. A value whose `drop` can read a reference cannot hold a reference to a variable that is declared after it in the same block, when the type of that variable implements `Drop`. A block drops its variables in reverse order of declaration, so that variable is dropped first. Declare it before the value that holds the reference. |
 | [`E4006`](/errors/E4006/) | An assignment through a shared reference: `*r = v`, `r.f = v` or `r[i] = v` where `r` is a `&T`. A shared reference only reads; writing needs a `&mut T`. The same for a `*const T` pointer and for a view of memory made from one: a write, a `&mut` borrow or a `&mut self` call through it. Writing needs a `*mut T`. A call through `f : &F` of a closure that changes a value it captures is one too. Pass the closure by value or as `&mut`. |
 | [`E4007`](/errors/E4007/) | A value moved while a borrow of it is still used afterwards: `let r = &a; let b = a;` followed by a use of `r`. The borrow would point at a value that has moved away. |
 | [`E4008`](/errors/E4008/) | A value moved out from behind a reference: `let b = *r;` where `r` is a reference to a type that is not `Copy`. The reference does not own the value, so it cannot give it away. Copy or clone it instead. A method that takes `self` by value, called as `r.f()`, takes `*r` the same way, and so does a call through `f : &F` of a closure that moves a value it captures. A `match` on a reference binds references to parts of the value behind it, so `match r { Two::Both(p) => p.left }` cannot move `p.left` either. Through a raw pointer, `let b = *p;` and `let b = p[i];` are refused when the value has something to drop, since its owner drops it too. Only an `unsafe fn` such as `core::ptr::read(p)` may take it out. |
@@ -258,6 +258,8 @@ Raised by the placement and capacity rules — the checks that make Vx different
 | [`E6040`](/errors/E6040/) | A channel of tensors in a memory with a capacity, with a room that is not known at compile time. The channel can hold that many tensors at once, so the working set has no bound. Downgraded to W1028 when the space is declared `overcommit`. |
 | [`E6041`](/errors/E6041/) | A function that makes a channel of tensors in a memory with a capacity, and returns an end of that channel. The room of the channel is counted in the function that calls `channel`, only until that function returns. |
 | [`E6042`](/errors/E6042/) | Code on device 1 or a later device of a declared GPU (`arch: nvptx64` with `count:`). The CUDA runtime gets only device 0 of a declared GPU, and the memory of every device is on GPU 0, so the code has no GPU to run on yet. Run it on device 0. |
+| [`E6043`](/errors/E6043/) | A register budget (`max_registers`) on a target that is not an NVIDIA GPU (`arch: nvptx64`). |
+| [`E6044`](/errors/E6044/) | A register budget (`max_registers`) that is 0 or greater than 255. |
 
 ## Tensor/Math Errors
 
@@ -295,4 +297,4 @@ Raised when a `requires`, `ensures` or `invariant` clause cannot be discharged, 
 
 ______________________________________________________________________
 
-204 diagnostics.
+206 diagnostics.

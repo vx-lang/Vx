@@ -157,6 +157,7 @@ pub struct SpawnOnExpr {
         crate::syntax::MemorySpace,
         Option<crate::syntax::MemorySpace>,
     )>,
+    pub max_registers: Option<u64>,
 }
 impl SpawnOnExpr {
     pub fn new(top: Topology, stmts: Vec<Statement>, ret: Option<Box<Expr>>, span: Span) -> Self {
@@ -166,6 +167,7 @@ impl SpawnOnExpr {
             ret,
             span,
             arrivals: None,
+            max_registers: None,
         }
     }
 }
@@ -1181,6 +1183,9 @@ pub struct MacroCallExpr {
     pub token_tree: TokenTree,
     pub block_tree: Option<TokenTree>,
     pub span: Span,
+    /// The variables and parameters in scope at the call. The expansion parses the tokens of
+    /// the call again, and `a < b` after one of these names is a comparison there too.
+    pub locals: Vec<Symbol>,
 }
 impl MacroCallExpr {
     pub fn new(
@@ -1194,6 +1199,7 @@ impl MacroCallExpr {
             token_tree,
             block_tree,
             span,
+            locals: Vec::new(),
         }
     }
 }
@@ -1204,6 +1210,9 @@ pub struct PrintExpr {
     pub span: Span,
     /// `eprint!`: the arguments go to standard error.
     pub to_stderr: bool,
+    /// For each argument, the number of decimals of a `{:.N}` in the format string, or `None`
+    /// for a `{}`. Empty when no argument has one.
+    pub precisions: Vec<Option<u8>>,
 }
 impl PrintExpr {
     pub fn new(args: Vec<Expr>, span: Span) -> Self {
@@ -1211,7 +1220,13 @@ impl PrintExpr {
             args,
             span,
             to_stderr: false,
+            precisions: Vec::new(),
         }
+    }
+
+    /// The decimals that argument `i` prints with, from a `{:.N}`.
+    pub fn precision(&self, i: usize) -> Option<u8> {
+        self.precisions.get(i).copied().flatten()
     }
 }
 
@@ -1221,6 +1236,9 @@ pub struct PrintlnExpr {
     pub span: Span,
     /// `eprintln!`: the arguments and the newline go to standard error.
     pub to_stderr: bool,
+    /// For each argument, the number of decimals of a `{:.N}` in the format string, or `None`
+    /// for a `{}`. Empty when no argument has one.
+    pub precisions: Vec<Option<u8>>,
 }
 impl PrintlnExpr {
     pub fn new(args: Vec<Expr>, span: Span) -> Self {
@@ -1228,7 +1246,13 @@ impl PrintlnExpr {
             args,
             span,
             to_stderr: false,
+            precisions: Vec::new(),
         }
+    }
+
+    /// The decimals that argument `i` prints with, from a `{:.N}`.
+    pub fn precision(&self, i: usize) -> Option<u8> {
+        self.precisions.get(i).copied().flatten()
     }
 }
 
@@ -2038,6 +2062,7 @@ impl Expr {
                 ret: e.ret.as_ref().map(|r| Box::new(r.substitute(mapping))),
                 span: e.span,
                 arrivals: e.arrivals.clone(),
+                max_registers: e.max_registers,
             }),
             Expr::TaskBlock(e) => Expr::TaskBlock(TaskBlockExpr {
                 kind: e.kind,
@@ -2110,16 +2135,19 @@ impl Expr {
                 token_tree: e.token_tree.clone(),
                 block_tree: e.block_tree.clone(),
                 span: e.span,
+                locals: e.locals.clone(),
             }),
             Expr::Print(e) => Expr::Print(PrintExpr {
                 args: e.args.iter().map(|ex| ex.substitute(mapping)).collect(),
                 span: e.span,
                 to_stderr: e.to_stderr,
+                precisions: e.precisions.clone(),
             }),
             Expr::Println(e) => Expr::Println(PrintlnExpr {
                 args: e.args.iter().map(|ex| ex.substitute(mapping)).collect(),
                 span: e.span,
                 to_stderr: e.to_stderr,
+                precisions: e.precisions.clone(),
             }),
             Expr::SizeOf(e) => Expr::SizeOf(SizeOfExpr {
                 target_ty: e.target_ty.substitute(mapping),

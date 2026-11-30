@@ -67,6 +67,17 @@ pub fn missing_message(reason: &str) -> String {
     )
 }
 
+/// The message shown when `VX_SOLVER=vx` chose the solver written in Vx, and it could not start.
+pub fn vx_missing_message(reason: &str) -> String {
+    format!(
+        "the solver written in Vx could not start, so this proof obligation could not be \
+         discharged: {reason}. Unset {} to use z3, or set {ALLOW_UNVERIFIED}=1 to compile with \
+         obligations left unverified",
+        crate::hir::vx_solver::SOLVER,
+        reason = reason.trim_end_matches('.')
+    )
+}
+
 /// The message shown when the SMT prover cannot run because no solver is available.
 ///
 /// Used by every `SmtProver` caller: contracts, loop invariants, `Verified<T>` asserts and

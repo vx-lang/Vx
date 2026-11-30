@@ -702,7 +702,9 @@ impl<'a> Parser<'a> {
         }
 
         let mut parsed_type_args = self_type_args;
-        if self.check(&TokenType::LeftAngle) {
+        // After a variable, `<` is a comparison: `f(a < b, c > (d))` passes two `bool`s. Vx has
+        // no `::<`, so only the name tells a comparison from type arguments.
+        if self.check(&TokenType::LeftAngle) && !self.is_local_in_scope(&call_name) {
             let saved_pos = self.pos;
             self.advance(); // consume '<'
             if let Ok(type_args) = self.parse_generic_type_args() {
@@ -1074,7 +1076,13 @@ impl<'a> Parser<'a> {
                 value_ty: None,
                 closure_body: false,
             });
-            return Ok(self.wrap_try(expr));
+            let expr = self.wrap_try(expr);
+            // `unsafe { .. }.len()` calls a method on the value of the block. Only a `.` starts the
+            // postfix operators here, because a `(` or a `[` after the block starts a statement.
+            if self.check(&TokenType::Dot) {
+                return self.parse_postfix(expr);
+            }
+            return Ok(expr);
         } else if self.check(&TokenType::If) {
             let expr = Expr::If(self.parse_if_expr()?);
             return Ok(self.wrap_try(expr));
@@ -1152,7 +1160,7 @@ impl<'a> Parser<'a> {
         }
 
         let peeked_token = self.peek().clone();
-        let mut expr = match peeked_token.kind {
+        let expr = match peeked_token.kind {
             TokenType::Transfer | TokenType::TransferAsync => {
                 let is_async = self.advance().kind == TokenType::TransferAsync;
                 self.consume(&TokenType::LeftParen, "Expected '(' after transfer")?;
@@ -1454,15 +1462,16 @@ impl<'a> Parser<'a> {
                                     line: token.line,
                                     column: token.column,
                                     length: token.length,
-                                    expansion: self.expansion(),
+                                    expansion: token.expansion,
                                 },
+                                locals: self.locals_in_scope(),
                             })
                         } else {
                             let span = crate::syntax::Span {
                                 line: token.line,
                                 column: token.column,
                                 length: token.length,
-                                expansion: self.expansion(),
+                                expansion: token.expansion,
                             };
                             self.parse_identifier_expr(s.to_string(), span)?
                         }
@@ -1610,6 +1619,70 @@ impl<'a> Parser<'a> {
                         self.consume(&TokenType::On, "Expected 'on' or '{' after 'spawn'")?;
                         self.consume(&TokenType::LeftParen, "Expected '('")?;
                         let top = self.parse_topology()?;
+                        let mut max_registers = None;
+                        while self.match_token(&TokenType::Comma) {
+                            if self.check(&TokenType::RightParen) {
+                                break;
+                            }
+                            let opt_token = self.peek().clone();
+                            let opt_name = match &opt_token.kind {
+                                TokenType::Identifier(id) => (*id).to_string(),
+                                _ => {
+                                    return Err(self.error_at(
+                                        &opt_token,
+                                        "Expected option name in 'on(...)'",
+                                    ));
+                                }
+                            };
+                            self.advance();
+                            match opt_name.as_ref() {
+                                "max_registers" => {
+                                    if max_registers.is_some() {
+                                        return Err(self.error_at(
+                                            &opt_token,
+                                            "Duplicate option 'max_registers' in 'on(...)'",
+                                        ));
+                                    }
+                                    self.consume(
+                                        &TokenType::Colon,
+                                        "Expected ':' after 'max_registers'",
+                                    )?;
+                                    let val_token = self.peek().clone();
+                                    if let TokenType::Number(n_str) = val_token.kind {
+                                        self.advance();
+                                        // A `Number` token keeps its type suffix (`96i32`), so the
+                                        // digits run to the first letter. The value is parsed as
+                                        // `u64` and the checker compares it, so a value that PTX
+                                        // cannot take is error E6044, not a parse error.
+                                        let digits =
+                                            match n_str.find(|c: char| c.is_ascii_alphabetic()) {
+                                                Some(pos) => &n_str[..pos],
+                                                None => n_str,
+                                            };
+                                        match digits.parse::<u64>() {
+                                            Ok(val) => max_registers = Some(val),
+                                            Err(_) => {
+                                                return Err(self.error_at(
+                                                    &val_token,
+                                                    "Expected a valid integer for 'max_registers'",
+                                                ));
+                                            }
+                                        }
+                                    } else {
+                                        return Err(self.error_at(
+                                            &val_token,
+                                            "Expected a number after 'max_registers:'",
+                                        ));
+                                    }
+                                }
+                                other => {
+                                    return Err(self.error_at(
+                                        &opt_token,
+                                        &format!("Unknown option '{}' in 'on(...)'", other),
+                                    ));
+                                }
+                            }
+                        }
                         self.consume(&TokenType::RightParen, "Expected ')'")?;
                         self.consume(&TokenType::LeftBrace, "Expected '{'")?;
                         let mut stmts = Vec::new();
@@ -1636,19 +1709,19 @@ impl<'a> Parser<'a> {
                             stmts.append(&mut self.pending_stmts);
                         }
                         self.consume(&TokenType::RightBrace, "Expected '}'")?;
-                        let expr = Expr::SpawnOn(SpawnOnExpr {
+                        let mut spawn_expr = SpawnOnExpr::new(
                             top,
                             stmts,
-                            ret: ret_expr,
-                            span: Span {
+                            ret_expr,
+                            Span {
                                 line: token.line,
                                 column: token.column,
                                 length: token.length,
                                 expansion: self.expansion(),
                             },
-                            arrivals: None,
-                        });
-                        return Ok(self.wrap_try(expr));
+                        );
+                        spawn_expr.max_registers = max_registers;
+                        return Ok(self.wrap_try(Expr::SpawnOn(spawn_expr)));
                     }
                     TokenType::Unknown('"') => {
                         return Err(self.error_at(&token, super::UNCLOSED_STRING))
@@ -1672,7 +1745,12 @@ impl<'a> Parser<'a> {
             }
         };
 
-        // Postfix operators: .member, .method(), [index], ?
+        self.parse_postfix(expr)
+    }
+
+    /// The postfix operators after an expression: `.member`, `.method()`, `(args)`, `[index]`
+    /// and `?`.
+    fn parse_postfix(&mut self, mut expr: Expr) -> ParseResult<'a, Expr> {
         loop {
             if self.match_token(&TokenType::Dot) {
                 // The method name's own token, so a diagnostic about the call points at it.
@@ -1680,7 +1758,7 @@ impl<'a> Parser<'a> {
                     line: self.peek().line,
                     column: self.peek().column,
                     length: self.peek().length,
-                    expansion: self.expansion(),
+                    expansion: self.peek().expansion,
                 };
                 let ident = match self.advance().kind.clone() {
                     TokenType::Identifier(s) => s.to_string(),
@@ -3501,6 +3579,34 @@ mod tests {
                 "Expected Assign statement for second statement, got {:?}",
                 other
             ),
+        }
+    }
+
+    #[test]
+    fn test_parse_spawn_with_max_registers() {
+        let input = r#"
+            fn main() -> i32 {
+                spawn on(Topology::GPU, max_registers: 96) {
+                    let x = 1;
+                }
+                return 0;
+            }
+        "#;
+        let program = parse_program(input);
+        let func = &program.functions[0];
+
+        match &func.body[0] {
+            Statement::ExprStmt(stmt) => match &stmt.expr {
+                Expr::SpawnOn(spawn) => {
+                    assert_eq!(
+                        spawn.max_registers,
+                        Some(96),
+                        "max_registers was not parsed correctly"
+                    );
+                }
+                other => panic!("Expected SpawnOn, got {:?}", other),
+            },
+            other => panic!("Expected ExprStmt, got {:?}", other),
         }
     }
 }

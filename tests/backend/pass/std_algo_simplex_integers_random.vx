@@ -1,0 +1,393 @@
+//===- std_algo_simplex_integers_random.vx - Vx Compiler -----------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `Simplex` of `std::algo::simplex` on 300 random systems over one to three integer variables,
+// each inside a small box. The test tries each integer point of the box, so it knows each answer.
+//
+// The constraints are added one at a time, each in its own scope, and removed again. After each
+// change, the answer of `check` must be the known answer. Each `sat` answer must give integer
+// values that keep each constraint. Each `unsat` answer must give a tree whose leaves are valid
+// Farkas certificates. `bad` counts the answers that fail.
+//
+// EXPECT: sat=77 unsat=223 bad=0 branches=196
+import core::convert;
+import std::algo::sat;
+import std::algo::simplex;
+import std::bigint;
+import std::vec;
+
+// The kinds of a constraint `sum kind bound`.
+const LE : i32 = 0;
+const LT : i32 = 1;
+const GE : i32 = 2;
+const GT : i32 = 3;
+const EQ : i32 = 4;
+
+// A fixed sequence of numbers, the same on each run.
+struct Random {
+  state : u64,
+}
+
+impl Random {
+  // A number from 0 to n - 1.
+  fn below(self : &mut Random, n : i32) -> i32 {
+    self.state = self.state * 6364136223846793005u64 + 1442695040888963407u64;
+    return ((self.state >> 33u64) % (n as u64)) as i32;
+  }
+}
+
+fn q(n : i64) -> Rational {
+  return Rational::from_i64(n);
+}
+
+// The variables, their boxes and the constraints of one problem. `coeffs[c * vars + v]` is the
+// coefficient of variable `v` in constraint `c`. Bound `c` is `halves[c] / 2`.
+struct Problem {
+  vars : i32,
+  lo : Vec<i64>,
+  hi : Vec<i64>,
+  coeffs : Vec<i64>,
+  kinds : Vec<i32>,
+  halves : Vec<i64>,
+}
+
+fn random_problem(rng : &mut Random) -> Problem {
+  let vars = 1 + rng.below(3);
+  let count = 1 + rng.below(5);
+  let mut p = Problem {
+    vars : vars, lo : Vec<i64>::new(), hi : Vec<i64>::new(), coeffs : Vec<i64>::new(), kinds : Vec<i32>::new(), halves : Vec<i64>::new()
+  };
+  for _v in 0..vars {
+    let lo = i64::from(rng.below(5) - 4);
+    p.lo.push(lo);
+    p.hi.push(lo + i64::from(rng.below(5)));
+  }
+  for _c in 0..count {
+    let mut any = false;
+    for _v in 0..vars {
+      let a = i64::from(rng.below(7) - 3);
+      if a != 0i64 {
+        any = true;
+      }
+      p.coeffs.push(a);
+    }
+    if !any {
+      let at = p.coeffs.len() - 1;
+      p.coeffs.set(at, 1i64);
+    }
+    p.kinds.push(rng.below(5));
+    p.halves.push(i64::from(rng.below(21) - 10));
+  }
+  return p;
+}
+
+fn bound(p : &Problem, c : i32) -> Rational {
+  return Rational::new(&BigInt::from_i64(p.halves.get(c)), &BigInt::from_i64(2i64));
+}
+
+// Whether `2 * sum kind halves` holds, for the doubled sum `twice` of constraint `c`.
+fn compares(kind : i32, twice : i64, halves : i64) -> bool {
+  if kind == LE {
+    return twice <= halves;
+  }
+  if kind == LT {
+    return twice < halves;
+  }
+  if kind == GE {
+    return twice >= halves;
+  }
+  if kind == GT {
+    return twice > halves;
+  }
+  return twice == halves;
+}
+
+// Whether an integer point of the box keeps each constraint in `used`. Tries each point.
+fn has_solution(p : &Problem, used : &Vec<bool>) -> bool {
+  let mut total = 1i64;
+  for v in 0..p.vars {
+    total = total * (p.hi.get(v) - p.lo.get(v) + 1i64);
+  }
+  for point in 0i64..total {
+    let mut rest = point;
+    let mut values = Vec<i64>::new();
+    for v in 0..p.vars {
+      let width = p.hi.get(v) - p.lo.get(v) + 1i64;
+      values.push(p.lo.get(v) + rest % width);
+      rest = rest / width;
+    }
+    let mut all = true;
+    for c in 0..p.kinds.len() {
+      if used.get(c) {
+        let mut sum = 0i64;
+        for v in 0..p.vars {
+          sum = sum + p.coeffs.get(c * p.vars + v) * values.get(v);
+        }
+        if !compares(p.kinds.get(c), 2i64 * sum, p.halves.get(c)) {
+          all = false;
+        }
+      }
+    }
+    if all {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Whether the values of `s` are integers inside the box that keep each constraint in `used`.
+fn values_hold(s : &Simplex, p : &Problem, used : &Vec<bool>) -> bool {
+  for v in 0..p.vars {
+    let x = s.value(v);
+    if !x.is_integer() || x.cmp(&q(p.lo.get(v))) == Ordering::Less || x.cmp(&q(p.hi.get(v))) == Ordering::Greater {
+      return false;
+    }
+  }
+  for c in 0..p.kinds.len() {
+    if used.get(c) {
+      let mut sum = q(0i64);
+      for v in 0..p.vars {
+        sum = sum.add(&q(p.coeffs.get(c * p.vars + v)).mul(&s.value(v)));
+      }
+      let twice = sum.mul(&q(2i64));
+      if !twice.is_integer() {
+        return false;
+      }
+      let cmp = twice.cmp(&q(p.halves.get(c)));
+      let kind = p.kinds.get(c);
+      let holds = if kind == LE {
+        cmp != Ordering::Greater
+      } else if kind == LT {
+        cmp == Ordering::Less
+      } else if kind == GE {
+        cmp != Ordering::Less
+      } else if kind == GT {
+        cmp == Ordering::Greater
+      } else {
+        cmp == Ordering::Equal
+      };
+      if !holds {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// The bound of a side of constraint `c` on integers: `sum < b` is `sum <= ceil(b) - 1`, and
+// `sum <= b` is `sum <= floor(b)`. A lower side is the same, the other way up.
+fn rounded(p : &Problem, c : i32, upper : bool) -> Rational {
+  let b = bound(p, c);
+  let kind = p.kinds.get(c);
+  let one = BigInt::from_i64(1i64);
+  if upper {
+    if kind == LT {
+      return Rational::from_bigint(&b.ceil().sub(&one));
+    }
+    return Rational::from_bigint(&b.floor());
+  }
+  if kind == GT {
+    return Rational::from_bigint(&b.floor().add(&one));
+  }
+  return Rational::from_bigint(&b.ceil());
+}
+
+// Adds `w * (sum - b)` to `sums` and `constant` for an upper bound `sum <= b` of variable
+// `v`, or `w * (b - sum)` for a lower bound.
+fn add_bound(sums : &mut Vec<Rational>, constant : &Rational, v : i32, a : &Rational, upper : bool, b : &Rational, w : &Rational) -> Rational {
+  let sign = if upper {
+    q(1i64)
+  } else {
+    q(-1i64)
+  };
+  if v >= 0 {
+    let next = sums.get_ref(v).add(&sign.mul(a).mul(w));
+    sums.set(v, next);
+  }
+  return constant.sub(&sign.mul(b).mul(w));
+}
+
+// Whether node `n` of the tree of `s`, and each node under it, is valid. `side[m]` is 0 when the
+// path to `n` takes the first child of split node `m`, 1 for the second child, and -1 when `m` is
+// not on the path.
+fn node_holds(s : &Simplex, p : &Problem, used : &Vec<bool>, n : i32, side : &mut Vec<i32>) -> bool {
+  let count = p.kinds.len();
+  if !s.cert_is_leaf(n) {
+    let x = s.cert_var(n);
+    let below = s.cert_below(n);
+    let above = s.cert_above(n);
+    if x < 0 || x >= p.vars || !s.cert_bound(n).is_integer() {
+      return false;
+    }
+    if below <= n || above <= n || below >= s.cert_nodes() || above >= s.cert_nodes() {
+      return false;
+    }
+    side.set(n, 0);
+    let first = node_holds(s, p, used, below, side);
+    side.set(n, 1);
+    let second = node_holds(s, p, used, above, side);
+    side.set(n, -1);
+    return first && second;
+  }
+  let mut sums = Vec<Rational>::new();
+  for _v in 0..p.vars {
+    sums.push(q(0i64));
+  }
+  let mut constant = q(0i64);
+  if s.cert_len(n) == 0 {
+    return false;
+  }
+  for i in 0..s.cert_len(n) {
+    let w = s.cert_weight(n, i);
+    let upper = s.cert_is_upper(n, i);
+    let r = s.cert_reason(n, i);
+    if w.signum() <= 0 {
+      return false;
+    }
+    if s.cert_is_branch(n, i) {
+      // The bound of split node `r`, which must be on the path, on the side that the path takes.
+      if r < 0 || r >= s.cert_nodes() || side.get(r) < 0 || upper != (side.get(r) == 0) {
+        return false;
+      }
+      let k = s.cert_bound(r);
+      let b = if upper {
+        k
+      } else {
+        k.add(&q(1i64))
+      };
+      constant = add_bound(&mut sums, &constant, s.cert_var(r), &q(1i64), upper, &b, &w);
+    } else if r >= 0 && r < count {
+      let kind = p.kinds.get(r);
+      if !used.get(r) || (upper && (kind == GE || kind == GT)) || (!upper && (kind == LE || kind == LT)) {
+        return false;
+      }
+      let b = rounded(p, r, upper);
+      for v in 0..p.vars {
+        constant = add_bound(&mut sums, &constant, v, &q(p.coeffs.get(r * p.vars + v)), upper, &q(0i64), &w);
+      }
+      constant = add_bound(&mut sums, &constant, -1, &q(0i64), upper, &b, &w);
+    } else if r >= count && r < count + 2 * p.vars {
+      // Reason count + 2v is the lower end of the box of v, and count + 2v + 1 the upper end.
+      let v = (r - count) / 2;
+      let is_upper_end = (r - count) % 2 == 1;
+      if upper != is_upper_end {
+        return false;
+      }
+      let b = if upper {
+        q(p.hi.get(v))
+      } else {
+        q(p.lo.get(v))
+      };
+      constant = add_bound(&mut sums, &constant, v, &q(1i64), upper, &b, &w);
+    } else {
+      return false;
+    }
+  }
+  for v in 0..p.vars {
+    if !sums.get_ref(v).is_zero() {
+      return false;
+    }
+  }
+  // The weighted sum says `0 + constant <= 0`. Each bound is rounded, so none is strict.
+  return constant.signum() > 0;
+}
+
+fn tree_holds(s : &Simplex, p : &Problem, used : &Vec<bool>) -> bool {
+  let mut side = Vec<i32>::new();
+  for _n in 0..s.cert_nodes() {
+    side.push(-1);
+  }
+  return s.cert_nodes() > 0 && node_holds(s, p, used, 0, &mut side);
+}
+
+// Checks the answer of `s` against the known answer, and counts each answer that fails.
+fn checked(s : &mut Simplex, p : &Problem, used : &Vec<bool>) -> i32 {
+  let expected = has_solution(p, used);
+  match s.check() {
+    Answer::Sat => {
+      if expected && values_hold(s, p, used) {
+        return 0;
+      }
+      return 1;
+    },
+    Answer::Unsat => {
+      if !expected && tree_holds(s, p, used) {
+        return 0;
+      }
+      return 1;
+    },
+    Answer::Unknown => {
+      return 1;
+    }
+  }
+}
+
+fn main() -> i32 {
+  let mut rng = Random {
+    state : 2024u64
+  };
+  let mut sat_count = 0;
+  let mut unsat_count = 0;
+  let mut bad = 0;
+  let mut branches = 0i64;
+  for _trial in 0..300 {
+    let p = random_problem(&mut rng);
+    let count = p.kinds.len();
+    let mut s = Simplex::new();
+    for v in 0..p.vars {
+      let _x = s.new_int_var();
+      let _l = s.assert_lower(v, &q(p.lo.get(v)), false, count + 2 * v);
+      let _u = s.assert_upper(v, &q(p.hi.get(v)), false, count + 2 * v + 1);
+    }
+    let mut rows = Vec<i32>::new();
+    for c in 0..count {
+      let mut vars = Vec<i32>::new();
+      let mut coeffs = Vec<Rational>::new();
+      for v in 0..p.vars {
+        let a = p.coeffs.get(c * p.vars + v);
+        if a != 0i64 {
+          vars.push(v);
+          coeffs.push(q(a));
+        }
+      }
+      rows.push(s.add_row(&vars, &coeffs));
+    }
+    let mut used = Vec<bool>::new();
+    for _c in 0..count {
+      used.push(false);
+    }
+    for c in 0..count {
+      s.push();
+      used.set(c, true);
+      let row = rows.get(c);
+      let kind = p.kinds.get(c);
+      let b = bound(&p, c);
+      if kind == LE || kind == LT || kind == EQ {
+        let _up = s.assert_upper(row, &b, kind == LT, c);
+      }
+      if kind == GE || kind == GT || kind == EQ {
+        let _low = s.assert_lower(row, &b, kind == GT, c);
+      }
+      bad += checked(&mut s, &p, &used);
+    }
+    if has_solution(&p, &used) {
+      sat_count += 1;
+    } else {
+      unsat_count += 1;
+    }
+    // Remove the scopes, newest first, and check again after each.
+    for c in 0..count {
+      let top = count - 1 - c;
+      s.pop();
+      used.set(top, false);
+      bad += checked(&mut s, &p, &used);
+    }
+    branches += s.num_branches();
+  }
+  println!("sat={} unsat={} bad={} branches={}", sat_count, unsat_count, bad, branches);
+  return 0;
+}

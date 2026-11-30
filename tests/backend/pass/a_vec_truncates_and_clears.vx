@@ -1,0 +1,83 @@
+//===- a_vec_truncates_and_clears.vx - Vx Compiler ----------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `Vec::truncate(n)` keeps the first `n` elements, and drops the others first to last, as Rust
+// does. A length at or above the length of the vector changes nothing. `Vec::clear` drops every
+// element. The capacity stays, so the vector takes new elements after either one.
+//
+// EXPECT: ints 1 2 3 | 1 2 | 1 2 | 0 | 7 | drops 3 4 | 1 2 | 1 2 | 1 2 0 | 5 | 5 end
+
+import core::ops;
+import std::vec;
+
+struct Noisy {
+  id : i32,
+}
+
+impl Drop for Noisy {
+  fn drop(self : &mut Noisy) -> void {
+    print(self.id);
+    print!(" ");
+  }
+}
+
+fn show(v : &Vec<i32>) -> void {
+  for i in 0..v.len() {
+    print(v.get(i));
+    print!(" ");
+  }
+  print!("| ");
+}
+
+fn main() -> i32 {
+  let mut v = Vec<i32>::new();
+  v.push(1);
+  v.push(2);
+  v.push(3);
+  print!("ints ");
+  show(&v);
+  v.truncate(2);
+  show(&v);
+  v.truncate(5);
+  show(&v);
+  v.clear();
+  print(v.len());
+  print!(" | ");
+  v.push(7);
+  show(&v);
+  let mut n = Vec<Noisy>::new();
+  for i in 1..5 {
+    n.push(Noisy {
+      id: i
+    });
+  }
+  print!("drops ");
+  n.truncate(2);
+  print!("| ");
+  for i in 0..n.len() {
+    print(n.get_ref(i).id);
+    print!(" ");
+  }
+  print!("| ");
+  n.truncate(2);
+  for i in 0..n.len() {
+    print(n.get_ref(i).id);
+    print!(" ");
+  }
+  print!("| ");
+  n.clear();
+  print(n.len());
+  print!(" | ");
+  n.push(Noisy {
+    id: 5
+  });
+  print(n.get_ref(0).id);
+  print!(" | ");
+  n.clear();
+  print!("end");
+  return 0;
+}

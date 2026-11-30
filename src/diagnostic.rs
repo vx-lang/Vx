@@ -529,7 +529,11 @@ pub enum DiagnosticCode {
     /// at a variable declared inside it. Nor can a variable keep a reference into a value with
     /// no name, such as `make_vec()` in `let r = &make_vec();`, when that value is dropped at
     /// the end of its statement. A closure cannot return a reference to its own parameter, or to
-    /// the copy it keeps of a variable it uses (`|| &x`): each call has its own frame.
+    /// the copy it keeps of a variable it uses (`|| &x`): each call has its own frame. A value
+    /// whose `drop` can read a reference cannot hold a reference to a variable that is declared
+    /// after it in the same block, when the type of that variable implements `Drop`. A block
+    /// drops its variables in reverse order of declaration, so that variable is dropped first.
+    /// Declare it before the value that holds the reference.
     E4005,
     /// An assignment through a shared reference: `*r = v`, `r.f = v` or `r[i] = v` where
     /// `r` is a `&T`. A shared reference only reads; writing needs a `&mut T`. The same for a
@@ -845,6 +849,10 @@ pub enum DiagnosticCode {
     /// CUDA runtime gets only device 0 of a declared GPU, and the memory of every device is on
     /// GPU 0, so the code has no GPU to run on yet. Run it on device 0.
     E6042,
+    /// A register budget (`max_registers`) on a target that is not an NVIDIA GPU (`arch: nvptx64`).
+    E6043,
+    /// A register budget (`max_registers`) that is 0 or greater than 255.
+    E6044,
 
     // --- Tensor/Math Errors (E7xxx) ---
     /// Matmul dimension mismatch

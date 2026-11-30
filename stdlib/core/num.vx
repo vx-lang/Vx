@@ -1130,9 +1130,9 @@ impl u8 {
 /// `mlir!` blocks that skip the trap.
 ///
 /// Absent because their answer could set the top bit: `rotate_left`, `rotate_right`,
-/// `swap_bytes`, `reverse_bits`, and so `to_be` and `from_be`. `leading_ones` is absent too,
-/// since it is always zero. `to_le` and `from_le` are here: on a little-endian target they
-/// change nothing.
+/// `swap_bytes`, `reverse_bits`, and so `to_be` and `from_be`, and the `from_*_bytes`
+/// functions. `leading_ones` is absent too, since it is always zero. `to_le` and `from_le` are
+/// here: on a little-endian target they change nothing. So are the `to_*_bytes` functions.
 impl usize {
   /// The value in little-endian order. On a little-endian target nothing changes.
   pub fn to_le(self : usize) -> usize {
@@ -1142,6 +1142,22 @@ impl usize {
   /// Reads a little-endian value. On a little-endian target nothing changes.
   pub fn from_le(self : usize) -> usize {
     return self;
+  }
+
+  /// The 8 bytes of this value, the least significant byte first. There is no
+  /// `from_le_bytes`, because 8 bytes can hold a value above the largest `usize`.
+  pub fn to_le_bytes(self : usize) -> Tensor<u8, [8]> {
+    return (self as u64).to_le_bytes();
+  }
+
+  /// The 8 bytes of this value, the most significant byte first.
+  pub fn to_be_bytes(self : usize) -> Tensor<u8, [8]> {
+    return (self as u64).to_be_bytes();
+  }
+
+  /// The 8 bytes of this value in the target's byte order (little-endian).
+  pub fn to_ne_bytes(self : usize) -> Tensor<u8, [8]> {
+    return (self as u64).to_ne_bytes();
   }
 
   /// Zero.
@@ -3057,6 +3073,47 @@ macro_rules stamp_float_bits {
 
 stamp_float_bits!(f32 , u32 , i32 , 2147483649 , 2147483647 , 24 , 6 , -125 , 128 , -37 , 38);
 stamp_float_bits!(f64 , u64 , i64 , 9223372036854775809 , 9223372036854775807 , 53 , 15 , -1021 , 1024 , -307 , 308);
+
+/// Stamps the byte conversions for one float width, through the bits of `to_bits`. `$u` is the
+/// unsigned integer of the same width and `$n` its number of bytes. A NaN keeps its bits.
+macro_rules stamp_float_bytes {
+  ($t : ident , $u : ident , $n : expr) => {
+    impl $t {
+      /// The bytes of this value, the least significant byte first.
+      pub fn to_le_bytes(self : $t) -> Tensor<u8, [$n]> {
+        return self.to_bits().to_le_bytes();
+      }
+
+      /// The bytes of this value, the most significant byte first.
+      pub fn to_be_bytes(self : $t) -> Tensor<u8, [$n]> {
+        return self.to_bits().to_be_bytes();
+      }
+
+      /// The bytes of this value in the target's byte order (little-endian).
+      pub fn to_ne_bytes(self : $t) -> Tensor<u8, [$n]> {
+        return self.to_bits().to_ne_bytes();
+      }
+
+      /// The value whose bytes, the least significant first, are `b`. Static.
+      pub fn from_le_bytes(b : Tensor<u8, [$n]>) -> $t {
+        return $t::from_bits($u::from_le_bytes(b));
+      }
+
+      /// The value whose bytes, the most significant first, are `b`. Static.
+      pub fn from_be_bytes(b : Tensor<u8, [$n]>) -> $t {
+        return $t::from_bits($u::from_be_bytes(b));
+      }
+
+      /// The value whose bytes, in the target's byte order (little-endian), are `b`. Static.
+      pub fn from_ne_bytes(b : Tensor<u8, [$n]>) -> $t {
+        return $t::from_bits($u::from_ne_bytes(b));
+      }
+    }
+  };
+}
+
+stamp_float_bytes!(f32 , u32 , 4);
+stamp_float_bytes!(f64 , u64 , 8);
 
 /// Stamps the text forms of a float width, from `core::num::float_to_decimal`. `$from_bits`
 /// reads the value's bits into a `FloatDecimal` with the shortest digits for this width.

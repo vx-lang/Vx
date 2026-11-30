@@ -166,6 +166,9 @@ pub struct MacroExpander<'a> {
     /// For each expansion, by its id less 1: where to report the code that it wrote. See
     /// `Program::macro_call_sites`.
     call_sites: std::cell::RefCell<Vec<Option<Span>>>,
+    /// For each expansion, by its id less 1: the module whose privileges its tokens have. See
+    /// `Program::macro_homes`.
+    homes: std::cell::RefCell<Vec<Option<Symbol>>>,
     /// The trait methods that carry a default body, across every module. Held here because
     /// filling them in is the last thing expansion does, and it has to be the last thing:
     /// an impl a macro produced is entitled to the defaults, and nothing before expansion
@@ -174,6 +177,9 @@ pub struct MacroExpander<'a> {
     /// The id the last expansion in this module got. Counted per module, so a parallel compile
     /// gives the same ids as a normal one.
     expansions: std::cell::Cell<u32>,
+    /// The variables in scope at the macro call that is being expanded. The parsers of the
+    /// expansion read `a < b` after one of them as a comparison.
+    call_locals: std::cell::RefCell<Vec<Symbol>>,
 }
 
 fn take_expr(expr: &mut expr::Expr) -> expr::Expr {
@@ -194,21 +200,24 @@ fn take_expr(expr: &mut expr::Expr) -> expr::Expr {
 /// was printed verbatim, placeholders included, and the arguments were appended after it:
 /// `println!("value={}", x)` wrote `value={}1.5`.
 ///
-/// `{{` and `}}` are the escapes for a literal brace, as in Rust. A format spec (`{:.3}`, `{name}`)
-/// is refused rather than silently printed, so the gap is visible where it is written.
+/// `{{` and `}}` are the escapes for a literal brace, as in Rust. `{:.N}` prints a float with `N`
+/// decimals: the second list gives `Some(N)` for its piece, and it is empty when no piece has
+/// one. Any other format spec (`{:5}`, `{name}`) is refused rather than silently printed, so the
+/// gap is visible where it is written.
 ///
 /// A leading string with no `{}` at all is left alone: it is a label, and `println!("count: ", v)`
 /// -- print the arguments in sequence -- is how the corpus already spells that.
 fn interleave_format_args(
     exprs: Vec<expr::Expr>,
     macro_name: &str,
-) -> Result<Vec<expr::Expr>, String> {
+) -> Result<(Vec<expr::Expr>, Vec<Option<u8>>), String> {
     // Only a leading string literal is a format string. `print!(x)` prints a value and has none.
     let Some(expr::Expr::StringLiteral(fmt)) = exprs.first() else {
-        return Ok(exprs);
+        return Ok((exprs, Vec::new()));
     };
     let (text, fmt_span) = (fmt.value.as_ref().to_string(), fmt.span);
     let mut pieces: Vec<expr::Expr> = Vec::new();
+    let mut precisions: Vec<Option<u8>> = Vec::new();
     let mut lit = String::new();
     let mut args = exprs.iter().skip(1);
     let mut used = 0usize;
@@ -225,9 +234,29 @@ fn interleave_format_args(
                 lit.push('}');
             }
             '{' => {
+                let mut precision = None;
+                if chars.peek() == Some(&':') {
+                    // `{:.N}`: a float with `N` decimals, as in Rust.
+                    chars.next();
+                    let mut digits = String::new();
+                    if chars.next() == Some('.') {
+                        while let Some(d) = chars.peek().copied().filter(char::is_ascii_digit) {
+                            digits.push(d);
+                            chars.next();
+                        }
+                    }
+                    match digits.parse::<u8>() {
+                        Ok(n) if chars.peek() == Some(&'}') => precision = Some(n),
+                        _ => {
+                            return Err(format!(
+                                "{macro_name}: a format spec can only be `{{:.N}}`, the decimals of a float, with N from 0 to 255; write other values as arguments of their own"
+                            ))
+                        }
+                    }
+                }
                 if chars.peek() != Some(&'}') {
                     return Err(format!(
-                        "{macro_name}: only `{{}}` is supported in a format string; write the value as its own argument"
+                        "{macro_name}: only `{{}}` and `{{:.N}}` are supported in a format string; write the value as its own argument"
                     ));
                 }
                 chars.next();
@@ -242,8 +271,10 @@ fn interleave_format_args(
                         std::mem::take(&mut lit),
                         fmt_span,
                     )));
+                    precisions.push(None);
                 }
                 pieces.push(arg.clone());
+                precisions.push(precision);
             }
             '}' => return Err(format!("{macro_name}: unmatched `}}` in the format string")),
             _ => lit.push(c),
@@ -253,6 +284,10 @@ fn interleave_format_args(
         pieces.push(expr::Expr::StringLiteral(expr::StringLiteralExpr::new(
             lit, fmt_span,
         )));
+        precisions.push(None);
+    }
+    if precisions.iter().all(Option::is_none) {
+        precisions.clear();
     }
     let supplied = exprs.len() - 1;
     // A leading string with no placeholders is a label, not a format string: Vx prints a macro's
@@ -268,16 +303,16 @@ fn interleave_format_args(
         if unescaped {
             let mut out = pieces;
             out.extend(exprs.iter().skip(1).cloned());
-            return Ok(out);
+            return Ok((out, Vec::new()));
         }
-        return Ok(exprs);
+        return Ok((exprs, Vec::new()));
     }
     if used != supplied {
         return Err(format!(
             "{macro_name}: the format string has {used} `{{}}` but {supplied} argument(s) were given"
         ));
     }
-    Ok(pieces)
+    Ok((pieces, precisions))
 }
 
 impl<'a> MacroExpander<'a> {
@@ -286,8 +321,10 @@ impl<'a> MacroExpander<'a> {
             macros,
             module: Symbol::from(""),
             call_sites: std::cell::RefCell::new(Vec::new()),
+            homes: std::cell::RefCell::new(Vec::new()),
             trait_defaults,
             expansions: std::cell::Cell::new(0),
+            call_locals: std::cell::RefCell::new(Vec::new()),
         }
     }
 
@@ -301,6 +338,7 @@ impl<'a> MacroExpander<'a> {
         use crate::lexer::TokenType;
         let lexed_tokens: Vec<_> = tokens.iter().map(|t| t.as_token()).collect();
         let mut parser = crate::parser::Parser::new(&lexed_tokens, "");
+        parser.seed_locals(&self.call_locals.borrow());
         if let Ok(expr) = parser.parse_expr() {
             parser.match_token(&TokenType::Semicolon);
             if parser.check(&TokenType::Eof) {
@@ -326,6 +364,7 @@ impl<'a> MacroExpander<'a> {
         );
         let lexed_tokens: Vec<_> = block_tokens.iter().map(|t| t.as_token()).collect();
         let mut parser = crate::parser::Parser::new(&lexed_tokens, "");
+        parser.seed_locals(&self.call_locals.borrow());
         let mut stmts = Vec::new();
         while !parser.check(&TokenType::RightBrace) {
             parser
@@ -341,6 +380,7 @@ impl<'a> MacroExpander<'a> {
     ) -> Result<Vec<expr::Expr>, String> {
         let lexed_tokens: Vec<_> = tokens.iter().map(|t| t.as_token()).collect();
         let mut parser = crate::parser::Parser::new(&lexed_tokens, "");
+        parser.seed_locals(&self.call_locals.borrow());
         let mut exprs = Vec::new();
         while !parser.check(&crate::lexer::TokenType::Eof) {
             exprs.push(parser.parse_expr().map_err(|e| format!("{:?}", e))?);
@@ -391,7 +431,8 @@ impl<'a> MacroExpander<'a> {
         &self,
         call: &stmt::MacroCallStmt,
     ) -> Result<crate::syntax::Program, String> {
-        let (home, rules) = self.macros.rules(&self.module, call.name.as_ref())?;
+        let caller = self.privileges(call.span.expansion);
+        let (home, rules) = self.macros.rules(&caller, call.name.as_ref())?;
         let call_site = self.call_site(home, call.span);
         for rule in rules {
             self.validate_matcher(call.name.as_ref(), &rule.matcher)?;
@@ -408,7 +449,8 @@ impl<'a> MacroExpander<'a> {
         };
         for rule in rules {
             if let Ok(captures) = self.match_rule(&rule.matcher, &input_tokens) {
-                let mut transcribed = self.transcribe(&rule.transcriber, &captures, call_site)?;
+                let mut transcribed =
+                    self.transcribe(&rule.transcriber, &captures, call_site, home)?;
                 transcribed.push(crate::lexer::OwnedToken {
                     kind: OwnedTokenType::Eof,
                     line: 0,
@@ -431,6 +473,7 @@ impl<'a> MacroExpander<'a> {
         expander.module = module.module_path.clone();
         expander.expand_module_from_zero(module)?;
         module.macro_call_sites = expander.call_sites.take();
+        module.macro_homes = expander.homes.take();
         Ok(())
     }
 
@@ -509,8 +552,13 @@ impl<'a> MacroExpander<'a> {
 
     fn expand_stmt(&self, mut stmt: stmt::Statement) -> Result<Vec<stmt::Statement>, String> {
         if let stmt::Statement::MacroCall(call) = stmt {
-            let body =
-                self.expand_macro_call(&call.name, &call.token_tree, &call.block_tree, call.span)?;
+            let body = self.expand_macro_call_with_locals(
+                &call.name,
+                &call.token_tree,
+                &call.block_tree,
+                call.span,
+                &call.locals,
+            )?;
             let expanded_expr = match body {
                 MacroBody::Expr(e) => *e,
                 MacroBody::Stmts(stmts) => {
@@ -581,8 +629,13 @@ impl<'a> MacroExpander<'a> {
 
     fn expand_expr(&self, mut expr: expr::Expr) -> Result<expr::Expr, String> {
         if let expr::Expr::MacroCall(call) = expr {
-            let body =
-                self.expand_macro_call(&call.name, &call.token_tree, &call.block_tree, call.span)?;
+            let body = self.expand_macro_call_with_locals(
+                &call.name,
+                &call.token_tree,
+                &call.block_tree,
+                call.span,
+                &call.locals,
+            )?;
             let MacroBody::Expr(expanded) = body else {
                 return Err(format!(
                     "the body of macro `{name}` is not one expression, so the call at line {line} \
@@ -797,6 +850,22 @@ impl<'a> MacroExpander<'a> {
         Ok(expr)
     }
 
+    /// `expand_macro_call`, with the variables in scope at `call` known to the parsers of the
+    /// expansion.
+    fn expand_macro_call_with_locals(
+        &self,
+        name: &str,
+        tt: &TokenTree,
+        block_tree: &Option<TokenTree>,
+        span: Span,
+        locals: &[Symbol],
+    ) -> Result<MacroBody, String> {
+        let outer = self.call_locals.replace(locals.to_vec());
+        let body = self.expand_macro_call(name, tt, block_tree, span);
+        self.call_locals.replace(outer);
+        body
+    }
+
     fn expand_macro_call(
         &self,
         name: &str,
@@ -831,7 +900,8 @@ impl<'a> MacroExpander<'a> {
                 .map(|e| MacroBody::Expr(Box::new(e)));
         }
 
-        let (home, rules) = self.macros.rules(&self.module, name)?;
+        let caller = self.privileges(span.expansion);
+        let (home, rules) = self.macros.rules(&caller, name)?;
         let call_site = self.call_site(home, span);
         for rule in rules {
             self.validate_matcher(name, &rule.matcher)?;
@@ -850,7 +920,8 @@ impl<'a> MacroExpander<'a> {
 
         for rule in rules {
             if let Ok(captures) = self.match_rule(&rule.matcher, &input_tokens) {
-                let mut transcribed = self.transcribe(&rule.transcriber, &captures, call_site)?;
+                let mut transcribed =
+                    self.transcribe(&rule.transcriber, &captures, call_site, home)?;
                 // IMPORTANT: The parser expects an EOF token at the end!
                 transcribed.push(crate::lexer::OwnedToken {
                     kind: OwnedTokenType::Eof,
@@ -1044,14 +1115,46 @@ impl<'a> MacroExpander<'a> {
         Some(outer.unwrap_or(span))
     }
 
-    /// The tokens of one expansion. `call_site` is where to report the code that they make.
+    /// The module whose privileges a token of expansion `expansion` has: the module that
+    /// defines the macro for a token of its body, and the caller's for a token of an argument.
+    fn privileges(&self, expansion: u32) -> Symbol {
+        let home = expansion
+            .checked_sub(1)
+            .and_then(|i| self.homes.borrow().get(i as usize).cloned().flatten());
+        home.unwrap_or_else(|| self.module.clone())
+    }
+
+    /// A new expansion id, for tokens that are reported at `call_site` and have the privileges
+    /// of `home`.
+    fn new_expansion(&self, call_site: Option<Span>, home: Symbol) -> u32 {
+        let id = self.expansions.get() + 1;
+        self.expansions.set(id);
+        let mut call_sites = self.call_sites.borrow_mut();
+        call_sites.push(call_site);
+        assert_eq!(
+            call_sites.len(),
+            id as usize,
+            "one call site for each expansion"
+        );
+        let mut homes = self.homes.borrow_mut();
+        homes.push((home != self.module).then_some(home));
+        assert_eq!(homes.len(), id as usize, "one home for each expansion");
+        id
+    }
+
+    /// The tokens of one expansion of a macro of `home`. `call_site` is where to report the code
+    /// that they make.
     fn transcribe(
         &self,
         transcriber: &[TokenTree],
         captures: &HashMap<crate::symbol::Symbol, Vec<crate::lexer::OwnedToken>>,
         call_site: Option<Span>,
+        home: &Symbol,
     ) -> Result<Vec<crate::lexer::OwnedToken>, String> {
         let mut tokens = Vec::new();
+        // For each token: `None` when the macro body wrote it, or the expansion id it had in the
+        // argument of the call.
+        let mut origins: Vec<Option<u32>> = Vec::new();
         let mut transcriber_tokens = Vec::new();
         for tt in transcriber {
             transcriber_tokens.extend(self.flatten_tt(tt));
@@ -1091,6 +1194,7 @@ impl<'a> MacroExpander<'a> {
                                     }
                                 }
                             }
+                            origins.push(Some(placed.expansion));
                             tokens.push(placed);
                         }
                         let one_line = captured.iter().all(|t| t.line == 0)
@@ -1107,11 +1211,13 @@ impl<'a> MacroExpander<'a> {
                     }
                 }
             }
+            origins.push(None);
             tokens.push(m_tok.clone());
             j += 1;
         }
 
         // Append EOF to ensure parser completes
+        origins.push(None);
         tokens.push(crate::lexer::OwnedToken {
             kind: OwnedTokenType::Eof,
             line: 0,
@@ -1121,18 +1227,23 @@ impl<'a> MacroExpander<'a> {
         });
 
         // Two expansions of one macro give their tokens the same positions, so the id is
-        // what keeps their nodes apart.
-        let id = self.expansions.get() + 1;
-        self.expansions.set(id);
-        let mut call_sites = self.call_sites.borrow_mut();
-        call_sites.push(call_site);
-        assert_eq!(
-            call_sites.len(),
-            id as usize,
-            "one call site for each expansion"
-        );
-        for tok in &mut tokens {
-            tok.expansion = id;
+        // what keeps their nodes apart. The tokens of the body get one id, with the privileges
+        // of `home`. The tokens of an argument get another id for each id that they had, with
+        // the privileges that they had.
+        let body = self.new_expansion(call_site, home.clone());
+        let mut argument_ids: Vec<(u32, u32)> = Vec::new();
+        for (tok, origin) in tokens.iter_mut().zip(origins) {
+            tok.expansion = match origin {
+                None => body,
+                Some(old) => match argument_ids.iter().find(|(o, _)| *o == old) {
+                    Some((_, new)) => *new,
+                    None => {
+                        let new = self.new_expansion(call_site, self.privileges(old));
+                        argument_ids.push((old, new));
+                        new
+                    }
+                },
+            };
         }
         Ok(tokens)
     }
@@ -1178,10 +1289,12 @@ impl<'a> MacroExpander<'a> {
         });
         let exprs = self.parse_expanded_exprs(&tokens)?;
         let name = if to_stderr { "eprint!" } else { "print!" };
+        let (args, precisions) = interleave_format_args(exprs, name)?;
         Ok(expr::Expr::Print(expr::PrintExpr {
-            args: interleave_format_args(exprs, name)?,
+            args,
             span: Span::default(),
             to_stderr,
+            precisions,
         }))
     }
 
@@ -1203,10 +1316,12 @@ impl<'a> MacroExpander<'a> {
         });
         let exprs = self.parse_expanded_exprs(&tokens)?;
         let name = if to_stderr { "eprintln!" } else { "println!" };
+        let (args, precisions) = interleave_format_args(exprs, name)?;
         Ok(expr::Expr::Println(expr::PrintlnExpr {
-            args: interleave_format_args(exprs, name)?,
+            args,
             span: Span::default(),
             to_stderr,
+            precisions,
         }))
     }
 
@@ -1246,19 +1361,21 @@ impl<'a> MacroExpander<'a> {
             ));
         }
         let writer = exprs.remove(0);
-        let args = interleave_format_args(exprs, name)?;
+        let (args, precisions) = interleave_format_args(exprs, name)?;
         let print = |to_stderr: bool| {
             let e = if newline {
                 expr::Expr::Println(expr::PrintlnExpr {
                     args: args.clone(),
                     span: Span::default(),
                     to_stderr,
+                    precisions: precisions.clone(),
                 })
             } else {
                 expr::Expr::Print(expr::PrintExpr {
                     args: args.clone(),
                     span: Span::default(),
                     to_stderr,
+                    precisions: precisions.clone(),
                 })
             };
             vec![stmt::Statement::ExprStmt(stmt::ExprStmtStmt {
@@ -1316,6 +1433,7 @@ impl<'a> MacroExpander<'a> {
 
         let lexed_tokens: Vec<_> = tokens.iter().map(|t| t.as_token()).collect();
         let mut parser = crate::parser::Parser::new(&lexed_tokens, "");
+        parser.seed_locals(&self.call_locals.borrow());
 
         while !parser.check(&crate::lexer::TokenType::Eof) {
             let field_name = match &parser.advance().kind {

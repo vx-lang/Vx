@@ -20,6 +20,14 @@ use std::collections::HashMap;
 const MAX_UNROLLED_PASSES: i64 = 1024;
 
 impl<'a> TypeChecker<'a> {
+    /// The lane that `v[i]` reads, when `i` is a whole number written in the program.
+    fn lane_index(idx: &Expr) -> Option<usize> {
+        match idx {
+            Expr::Number(n) => n.value.as_ref().parse::<usize>().ok(),
+            _ => None,
+        }
+    }
+
     /// Whether a type opts out of being moved by implementing `Copy`.
     ///
     /// `Copy` is an ordinary marker trait -- a trait with no methods -- rather than
@@ -557,7 +565,7 @@ impl<'a> TypeChecker<'a> {
                         self.refuse_a_use_of_main(&span);
                         return Type::Unknown;
                     }
-                    if let Some(place) = self.place_of_function(name.as_ref()) {
+                    if let Some(place) = self.place_of_function(name.as_ref(), &span) {
                         let shown = name.to_string();
                         self.refuse_a_private_function(&shown, &shown, &place, &span);
                     }
@@ -1949,6 +1957,26 @@ impl<'a> TypeChecker<'a> {
                     } else {
                         Type::Scalar(el_ty)
                     }
+                } else if let Type::Simd(el_ty, lanes) = &base {
+                    // A lane of a vector, `v[2]`. The index is a constant below the lane count,
+                    // so each read is a `vector.extract` with no check at run time.
+                    match Self::lane_index(idx) {
+                        Some(i) if i < *lanes => Type::Scalar(el_ty.clone()),
+                        _ => {
+                            if !self.speculating {
+                                self.errors.error_with_code(
+                                    crate::diagnostic::DiagnosticCode::E3004,
+                                    format!(
+                                        "the index of a lane of {base} must be a number from 0 \
+                                         to {}, written in the program",
+                                        lanes - 1
+                                    ),
+                                    Some(crate::diagnostic::SourceSpan::from_ast_span(&ix_span)),
+                                );
+                            }
+                            Type::Unknown
+                        }
+                    }
                 } else if let Some(elem) = self.container_element_type(&base) {
                     // A user container (`Vec<T>`): its element type, resolved from the backing
                     // `data` pointer. `v[i]` on a `Vec<i32>` is `i32`, not the `f32` this used to
@@ -2049,6 +2077,9 @@ impl<'a> TypeChecker<'a> {
                 // placement in its type, so each read through it is checked where it happens.
                 let borrows_placed = Self::extract_base_and_path(inner).is_some()
                     && self.check_expr_type_probe(inner).placement().is_some();
+                if *is_mut && !self.speculating {
+                    self.index_through_index_mut(inner);
+                }
                 if *is_mut {
                     self.record_change(inner);
                     self.note_a_change_to(inner);
@@ -2164,6 +2195,42 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             _ => panic!("Expected IndexAccess, got {:?}", expr),
+        }
+    }
+
+    /// In the place of a `&mut`, `a[i]` on a type with `IndexMut` becomes `*a.index_mut(i)`, as in
+    /// Rust, also inside `a[i][j]` and `a[i].f`. A read `a[i]` of a `Copy` element is a copy, so
+    /// a `&mut` of it pointed at the copy, and a write through it was lost.
+    fn index_through_index_mut(&mut self, place: &mut Expr) {
+        match place {
+            Expr::MemberAccess(m) => self.index_through_index_mut(&mut m.base),
+            Expr::IndexAccess(ix) => {
+                self.index_through_index_mut(&mut ix.base);
+                let ty = match self.operand_type(&ix.base) {
+                    Type::Borrow { inner, .. } => *inner,
+                    ty => ty,
+                };
+                let has_index_mut = Self::is_user_type(&ty)
+                    && self
+                        .resolve_method_in_impls(&ty, &"index_mut".into(), &mut HashMap::new())
+                        .is_some();
+                if has_index_mut {
+                    let span = ix.span;
+                    let call = Expr::MethodCall(crate::syntax::MethodCallExpr {
+                        base: ix.base.clone(),
+                        method_name: "index_mut".into(),
+                        type_args: None,
+                        args: vec![(*ix.index).clone()],
+                        span,
+                    });
+                    *place = Expr::Dereference(crate::syntax::expr::DereferenceExpr {
+                        expr: Box::new(call),
+                        ty: None,
+                        span,
+                    });
+                }
+            }
+            _ => {}
         }
     }
 

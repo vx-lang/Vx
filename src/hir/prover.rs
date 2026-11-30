@@ -234,13 +234,20 @@ impl SmtProver {
             Expr::Number(n) => {
                 // A float number has no integer value. A comparison with one may not know its
                 // operand type, as in a condition the prover is asked to prove.
+                // A negative constant, such as the value of `const MISSING : i32 = -1`, has a sign.
+                let digits = n.value.strip_prefix('-');
                 if n.ty.as_ref().is_some_and(|t| t.is_float())
-                    || (n.value.parse::<u128>().is_err() && n.value.parse::<f64>().is_ok())
+                    || (digits.unwrap_or(&n.value).parse::<u128>().is_err()
+                        && n.value.parse::<f64>().is_ok())
                 {
                     return Err("a float number".to_string());
                 }
                 expect(want, Sort::Int)?;
-                Ok(n.value.to_string())
+                // SMT-LIB writes a negative number as `(- 1)`.
+                Ok(match digits {
+                    Some(d) => format!("(- {d})"),
+                    None => n.value.to_string(),
+                })
             }
             Expr::Identifier(id) if is_bool_literal(&id.name) => {
                 expect(want, Sort::Bool)?;

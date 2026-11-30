@@ -136,6 +136,9 @@ impl<'a> TypeChecker<'a> {
                                                 )
                                             }
                                         });
+                                        let expr_ty = self
+                                            .closure_literal_as_value(expr, &expected_ty)
+                                            .unwrap_or(expr_ty);
                                         if Self::is_located_tensor_payload(&expected_ty) {
                                             if !self.speculating {
                                                 self.errors.error_with_code(
@@ -921,6 +924,9 @@ impl<'a> TypeChecker<'a> {
                         let f_type = self.check_whole_value(f_expr, |c, e| {
                             c.check_expr_expecting(e, Some(expected_type.clone()), consume)
                         });
+                        let f_type = self
+                            .closure_literal_as_value(f_expr, expected_type)
+                            .unwrap_or(f_type);
                         self.check_view_stored(&format!("the field `{f_name}`"), f_expr, &f_type);
                         if let (Expr::Identifier(id), Some(holder)) =
                             (&*f_expr, self.current_assignment_target.clone())
@@ -928,6 +934,9 @@ impl<'a> TypeChecker<'a> {
                             self.borrow
                                 .copy_borrows(id.name.as_ref(), &holder, self.scopes.len());
                             self.reborrow_mut_variable(id.name.as_ref(), &holder);
+                        }
+                        if let Some(holder) = self.current_assignment_target.clone() {
+                            self.hold_borrows_of_a_field_read(&holder, f_expr, expected_type);
                         }
                         if f_type != Type::Unknown
                             && !self.is_assignable(expected_type, &f_type)

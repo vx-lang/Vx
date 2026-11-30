@@ -136,7 +136,8 @@ operating system. `std::<name>` holds the rest. Every type and function is liste
 | --- | --- |
 | **core** | `option`, `result`, `iter`, `ops`, `cmp`, `clone`, `convert`, `default`, `hash`, `marker`, `mem`, `fmt`, `num`, `cell`, `ptr`, `tuple`, `time` |
 | **Collections** | `std::vec`, `std::string`, `std::box`, `std::alloc` |
-| **Numerics** | `std::tensor`, `std::simd`, `std::rand`, `std::nn` |
+| **Numerics** | `std::tensor`, `std::simd`, `std::rand`, `std::nn`, `std::bigint` |
+| **Algorithms** | `std::algo::sat`, `std::algo::smt` |
 | **Tasks** | `std::sync::channel`, `std::sync::mutex`, `std::sync::arc`, `std::sync::jobs`, `std::sync::semaphore`, `std::sync::wait`, `std::collective` |
 | **System** | `std::io`, `std::fs`, `std::net`, `std::mmap`, `std::time`, `std::libc` |
 | **Testing** | `std::googletest` |
@@ -193,6 +194,8 @@ status 1, so a build script or a CI job sees the failure.
 | `VX_DISPATCH_LIB` | The accelerator dispatch backend to load |
 | `ENZYME_LIB` | The Enzyme plugin, for autodiff |
 | `VX_ALLOW_UNVERIFIED` | Downgrade an undischarged seam obligation to a warning |
+| `VX_SOLVER` | `vx` checks seams with the solver written in Vx (`std::algo::smt`), not z3. vxc checks each of its answers. Build its library first with `scripts/build_solver_library.sh target/<profile>/vxc` |
+| `VX_SOLVER_LIB` | The library of the solver written in Vx, when it is not beside `vxc` or in `lib/` |
 | `VX_TASK_RUNTIME` | `shared` runs many tasks on a few OS threads. `threads`, the default, gives each task an OS thread of its own. Any other value stops the program. See [How tasks run](tasks.md#how-tasks-run) |
 | `VX_TASK_WORKERS` | With `VX_TASK_RUNTIME=shared`, the number of threads at the start. The default is one thread for each CPU |
 | `VX_TASK_MAX_WORKERS` | With `VX_TASK_RUNTIME=shared`, the largest number of threads. The default is 256, or `VX_TASK_WORKERS` when that is larger |
