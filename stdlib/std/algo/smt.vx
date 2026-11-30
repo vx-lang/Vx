@@ -20,8 +20,11 @@
 //   name `x` fixes `x` to true, and `(not x)` fixes it to false. Only the first such conjunct of a
 //   name fixes it. A fixed name has the bits of its constant, and the conjunct that fixed it adds
 //   no clause.
-// - The other conjuncts are bit-blasted in order. After the gates of a conjunct comes its unit
-//   clause.
+// - Each other conjunct, in order, adds one clause: the literals of its disjuncts, after their
+//   gates. `(or a b)` has the disjuncts of `a` and then of `b`, and `(=> a b)` those of `(not a)`
+//   and then of `b`. `(not (not a))` has those of `a`, and `(not (and a b))` those of `(not a)`
+//   and then of `(not b)`. `(not (= x y))` of bit-vectors has `x_i xor y_i` for each bit, lowest
+//   first. Any other term is one disjunct, its literal, negated under a `not`.
 // - The reader writes each operator with more than two arguments, and each derived operator,
 //   as the core operators of `apply`. The arguments of a term are bit-blasted left to right
 //   before the term.
@@ -1479,9 +1482,9 @@ impl Session {
         continue;
       }
       let c = conjuncts.get(i);
-      let at = self.blast(c);
-      let lit = self.bits.get(at);
-      self.clause1(lit);
+      let mut lits = Vec<i32>::new();
+      self.disjuncts(c, false, &mut lits);
+      self.sat.add_clause(&lits);
     }
     match self.sat.solve() {
       Answer::Sat => {
@@ -1510,6 +1513,50 @@ impl Session {
     } else {
       out.push(t);
     }
+  }
+
+  // Adds the literals of the disjuncts of `t` to `lits`, or of `(not t)` when `neg` is true, by the
+  // rules at the top of this file.
+  fn disjuncts(self : &mut Session, t : i32, neg : bool, lits : &mut Vec<i32>) -> void {
+    let k = self.kind(t);
+    let a = self.arg(t, 0);
+    let b = self.arg(t, 1);
+    if k == T_NOT {
+      self.disjuncts(a, !neg, lits);
+      return;
+    }
+    if !neg && k == T_OR {
+      self.disjuncts(a, false, lits);
+      self.disjuncts(b, false, lits);
+      return;
+    }
+    if !neg && k == T_IMPLIES {
+      self.disjuncts(a, true, lits);
+      self.disjuncts(b, false, lits);
+      return;
+    }
+    if neg && k == T_AND {
+      self.disjuncts(a, true, lits);
+      self.disjuncts(b, true, lits);
+      return;
+    }
+    if neg && k == T_EQ && self.width(a) > 0 {
+      let sa = self.blast(a);
+      let sb = self.blast(b);
+      for i in 0..self.width(a) {
+        let x = self.bits.get(sa + i);
+        let y = self.bits.get(sb + i);
+        lits.push(self.xor_gate(x, y));
+      }
+      return;
+    }
+    let at = self.blast(t);
+    let l = self.bits.get(at);
+    lits.push(if neg {
+      -l
+    } else {
+      l
+    });
   }
 
   fn is_constant(self : &Session, t : i32) -> bool {

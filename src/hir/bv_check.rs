@@ -660,8 +660,9 @@ impl Query {
         };
         for (&c, fixes) in conjuncts.iter().zip(fixes) {
             if !fixes {
-                let lit = b.blast(self, c)[0];
-                b.clauses.push(vec![lit]);
+                let mut lits = Vec::new();
+                b.disjuncts(self, c, false, &mut lits);
+                b.clauses.push(lits);
             }
         }
         b.clauses
@@ -990,6 +991,38 @@ impl Blaster {
         r
     }
 
+    /// Adds the literals of the disjuncts of `t` to `lits`, or of `(not t)` when `neg` is true, by
+    /// the rules at the top of stdlib/std/algo/smt.vx.
+    fn disjuncts(&mut self, q: &Query, t: usize, neg: bool, lits: &mut Vec<i32>) {
+        let term = &q.terms[t];
+        match (&term.op, neg) {
+            (Op::Not, _) => self.disjuncts(q, term.args[0], !neg, lits),
+            (Op::Or, false) => {
+                self.disjuncts(q, term.args[0], false, lits);
+                self.disjuncts(q, term.args[1], false, lits);
+            }
+            (Op::Implies, false) => {
+                self.disjuncts(q, term.args[0], true, lits);
+                self.disjuncts(q, term.args[1], false, lits);
+            }
+            (Op::And, true) => {
+                self.disjuncts(q, term.args[0], true, lits);
+                self.disjuncts(q, term.args[1], true, lits);
+            }
+            (Op::Eq, true) if q.terms[term.args[0]].width > 0 => {
+                let x = self.blast(q, term.args[0]);
+                let y = self.blast(q, term.args[1]);
+                for i in 0..x.len() {
+                    lits.push(self.xor_gate(x[i], y[i]));
+                }
+            }
+            _ => {
+                let l = self.blast(q, t)[0];
+                lits.push(if neg { -l } else { l });
+            }
+        }
+    }
+
     /// The bits of term `t`, lowest first. A Bool has one bit.
     fn blast(&mut self, q: &Query, t: usize) -> Vec<i32> {
         if let Some(bits) = &self.memo[t] {
@@ -1161,18 +1194,39 @@ mod tests {
 
     #[test]
     fn the_clauses_follow_the_rules_of_std_algo_smt() {
-        // Variable 1 is true, `a` and `b` get 2 and 3 when the bit-blaster meets them, and the AND
-        // gate of `(or a b)`, which is `(not (and (not a) (not b)))`, gets 4. Its three clauses
-        // come before the unit clause of the assertion.
-        let q = Query::parse("(declare-const b Bool)\n(declare-const a Bool)\n(assert (or a b))\n")
-            .unwrap();
+        // Variable 1 is true, `a` and `b` get 2 and 3 when the bit-blaster meets them, the AND
+        // gate of `a` and `b` gets 4, and `c` gets 5. The assertion is one clause of its two
+        // disjuncts, after the three clauses of the gate.
+        let q = Query::parse(
+            "(declare-const b Bool)\n(declare-const a Bool)\n(declare-const c Bool)\n\
+             (assert (or (and a b) c))\n",
+        )
+        .unwrap();
         assert_eq!(
             q.clauses(),
-            vec![vec![1], vec![-4, -3], vec![-4, -2], vec![4, 3, 2], vec![-4]]
+            vec![
+                vec![1],
+                vec![-4, 2],
+                vec![-4, 3],
+                vec![4, -2, -3],
+                vec![4, 5]
+            ]
+        );
+        // `(not (= x #b101))` is one clause, with a literal for each bit of `x`. `(=> p (not (and q
+        // p)))` is the clause `-p -q -p`, and `(not (not r))` the clause `r`.
+        let q = Query::parse(
+            "(declare-const x (_ BitVec 3))\n(declare-const p Bool)\n(declare-const q Bool)\n\
+             (declare-const r Bool)\n(assert (not (= x #b101)))\n\
+             (assert (=> p (not (and q p))))\n(assert (not (not r)))\n",
+        )
+        .unwrap();
+        assert_eq!(
+            q.clauses(),
+            vec![vec![1], vec![-2, 3, -4], vec![-5, -6, -5], vec![7]]
         );
         // `(= x #b10)`, `p`, `(not q)` and `(= #b1 y)` fix their names, and add no clause. The bits
         // of `x` are then constants, so `x < 3` is true. `(= x #b01)` does not fix `x` again, and
-        // it is false. `(or q (= y #b0))` is false too.
+        // it is false. Both disjuncts of `(or q (= y #b0))` are false too.
         let q = Query::parse(
             "(declare-const x (_ BitVec 2))\n(declare-const p Bool)\n(declare-const q Bool)\n\
              (declare-const y (_ BitVec 1))\n(assert (and (= x #b10) p))\n(assert (not q))\n\
@@ -1180,7 +1234,7 @@ mod tests {
              (assert (or q (= y #b0)))\n",
         )
         .unwrap();
-        assert_eq!(q.clauses(), vec![vec![1], vec![1], vec![-1], vec![-1]]);
+        assert_eq!(q.clauses(), vec![vec![1], vec![1], vec![-1], vec![-1, -1]]);
         // Equal inputs share one gate. A constant input needs no gate. `(or a false)` is `a`, but
         // it is not a name, so it fixes nothing.
         let q = Query::parse(
@@ -1198,15 +1252,15 @@ mod tests {
                 vec![4, 2, -3],
                 vec![4],
                 vec![-4],
-                vec![3],
+                vec![3, -1],
             ]
         );
     }
 
     #[test]
     fn a_proof_passes_for_its_own_clauses_only() {
-        // Clauses: 1 is `1`, 2 is `2` (a), 3 is `-2` (not a). `(or a a)` is `a`, but it is not a
-        // name, so it fixes nothing.
+        // Clauses: 1 is `1`, 2 is `2 2` (a or a), 3 is `-2` (not (or a a)). `(or a a)` is `a`, but
+        // it is not a name, so it fixes nothing.
         let q = "(declare-const a Bool)\n(assert (or a a))\n(assert (not (or a a)))\n";
         assert_eq!(check_unsat(q, "4 0 2 3 0\n"), Ok(()));
         // With `a` asserted once, clause 3 does not exist.

@@ -125,6 +125,15 @@ const QUERIES: &[(&str, &str)] = &[
          (assert (= #x3 x))\n(assert (or p (bvult x #x2)))\n",
         "unsat",
     ),
+    // `or`, `(not (and ...))`, `=>` and `(not (= x y))` at the top of an assertion are each one
+    // clause.
+    (
+        "(declare-const x (_ BitVec 4))\n(declare-const y (_ BitVec 4))\n\
+         (assert (or (bvult x y) (bvult y x)))\n\
+         (assert (not (and (bvult y x) (= x y))))\n(assert (bvult x y))\n\
+         (assert (=> (bvult x y) (bvult y x)))\n(assert (not (= x y)))\n",
+        "unsat",
+    ),
     // Bools, `let` and the derived operators.
     (
         "(declare-const p Bool)\n(declare-const q Bool)\n(declare-const x (_ BitVec 4))\n\
