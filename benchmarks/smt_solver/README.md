@@ -19,6 +19,9 @@ the second run takes the solvers in the other order. Before each run, it waits u
 load average is below 2. Last, it compiles a program with one relaxed transfer 10 times with each
 solver, in turns.
 
+The results of 2026-11-30 on an Apple M4 and an Intel Xeon 6975P-C are in
+[results/2026-11-30-m4-and-xeon](results/2026-11-30-m4-and-xeon/README.md).
+
 ## Run it
 
 ```bash
