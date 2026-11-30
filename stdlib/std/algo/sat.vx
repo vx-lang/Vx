@@ -45,6 +45,19 @@ const NONE : i32 = -1;
 const KEEP_LBD : i32 = 2;
 const MAX_LBD : i32 = 64;
 
+// Appends the decimal digits of `v` to `out`, after a `-` when `v` is negative.
+fn push_decimal(out : &mut Vec<u8>, v : i64) -> void {
+  let mut n = v;
+  if n < 0i64 {
+    out.push(45u8);
+    n = -n;
+  }
+  if n >= 10i64 {
+    push_decimal(out, n / 10i64);
+  }
+  out.push((48i64 + n % 10i64) as u8);
+}
+
 /// A SAT solver. A variable is a number from 1, and a literal is `v` for variable `v` or `-v`
 /// for its negation, as in the DIMACS format.
 struct Solver {
@@ -76,6 +89,9 @@ struct Solver {
   // For each literal, the clauses that watch it. An entry is a clause offset times 2^32, plus
   // another literal of the clause. When that literal is true, the visit can stop early.
   watches : Vec<Vec<i64>>,
+  // An empty list, for `propagate` to swap with the list it works on, so that the move needs no
+  // allocation.
+  spare : Vec<i64>,
   // A heap of variables, highest activity first, and the place of each variable in it (-1 when
   // the variable is not in it).
   heap : Vec<i32>,
@@ -139,6 +155,7 @@ impl Solver {
       wasted : 0,
       learnts : Vec<i32>::new(),
       watches : Vec<Vec<i64>>::new(),
+      spare : Vec<i64>::new(),
       heap : Vec<i32>::new(),
       heap_index : Vec<i32>::new(),
       var_inc : 1.0,
@@ -180,8 +197,12 @@ impl Solver {
     self.seen.push(false);
     self.heap_index.push(-1);
     self.model.push(UNSET);
-    self.watches.push(Vec<i64>::new());
-    self.watches.push(Vec<i64>::new());
+    // A list that `reset` emptied stays, with its memory.
+    let l = self.values.len() - 2;
+    if self.watches.len() <= l {
+      self.watches.push(Vec<i64>::new());
+      self.watches.push(Vec<i64>::new());
+    }
     self.lit_stamp.push(0i64);
     self.lit_stamp.push(0i64);
     self.level_stamp.push(0i64);
@@ -408,23 +429,75 @@ impl Solver {
 
   /// Appends proof step `k` to `out` as one line of the LRAT text format: the id, the literals
   /// and 0, then the hints and 0.
-  pub fn write_lrat_step(self : &Solver, k : i32, out : &mut String) -> void {
-    (self.num_input_clauses() + k + 1).append_to(out);
-    let lits = self.proof_clause(k);
-    for i in 0..lits.len() {
-      out.push_ascii(32u8);
-      lits.get(i).append_to(out);
+  pub fn write_lrat_step(self : &Solver, k : i32, out : &mut Vec<u8>) -> void {
+    let inputs = self.num_input_clauses();
+    push_decimal(out, i64::from(inputs + k + 1));
+    let start = self.proof_starts.get(k);
+    let n = self.proof.get(start);
+    for i in 0..n {
+      out.push(32u8);
+      push_decimal(out, i64::from(self.proof.get(start + 1 + i)));
     }
-    out.push_ascii(32u8);
-    out.push_ascii(48u8);
-    let hints = self.proof_hints(k);
-    for i in 0..hints.len() {
-      out.push_ascii(32u8);
-      hints.get(i).append_to(out);
+    out.push(32u8);
+    out.push(48u8);
+    let at = start + 1 + n;
+    for i in 0..self.proof.get(at) {
+      let h = self.proof.get(at + 1 + i);
+      out.push(32u8);
+      push_decimal(out, i64::from(if h > 0 {
+        h
+      } else {
+        inputs - h
+      }));
     }
-    out.push_ascii(32u8);
-    out.push_ascii(48u8);
-    out.push_ascii(10u8);
+    out.push(32u8);
+    out.push(48u8);
+    out.push(10u8);
+  }
+
+  /// Makes the solver as `Solver::new` makes one: no variables, no clauses, no proof and no step
+  /// limit. Its tables keep their memory, so the next problem needs fewer allocations.
+  pub fn reset(self : &mut Solver) -> void {
+    self.ok = true;
+    self.values.clear();
+    self.level.clear();
+    self.reason.clear();
+    self.activity.clear();
+    self.phase.clear();
+    self.seen.clear();
+    self.trail.clear();
+    self.trail_lim.clear();
+    self.qhead = 0;
+    self.arena.clear();
+    self.wasted = 0;
+    self.learnts.clear();
+    // Each list of watches stays, empty, for the variable of the same number.
+    for l in 0..self.watches.len() {
+      self.watches[l].clear();
+    }
+    self.heap.clear();
+    self.heap_index.clear();
+    self.var_inc = 1.0;
+    self.model.clear();
+    self.next_id = 1;
+    self.stamp = 0i64;
+    self.level_stamp.clear();
+    self.level_stamp.push(0i64);
+    self.lit_stamp.clear();
+    self.conflicts = 0i64;
+    self.decisions = 0i64;
+    self.propagations = 0i64;
+    self.reductions = 0i64;
+    self.collections = 0i64;
+    self.step_limit = -1i64;
+    self.proof_on = false;
+    self.proof.clear();
+    self.proof_starts.clear();
+    self.unit_id.clear();
+    self.trail_pos.clear();
+    self.var_stamp.clear();
+    self.chain.clear();
+    self.minimized.clear();
   }
 
   /// The most steps that one `solve` may take before it answers `Unknown`, or -1 for no limit.
@@ -689,16 +762,18 @@ impl Solver {
       self.qhead += 1;
       self.propagations += 1i64;
       let false_lit = negate(p);
-      let mut ws = replace(&mut self.watches[false_lit], Vec<i64>::new());
-      let n = ws.len();
+      // The watches of `false_lit` go to `spare`, and back after the loop. Each clause that moves
+      // gets a watch on a literal that is not false, so no push reaches `watches[false_lit]`.
+      swap(&mut self.watches[false_lit], &mut self.spare);
+      let n = self.spare.len();
       let mut i = 0;
       let mut j = 0;
       while i < n {
-        let w = ws.get(i);
+        let w = self.spare.get(i);
         i += 1;
         let blocker = watch_blocker(w);
         if self.values.get(blocker) == TRUE {
-          ws.set(j, w);
+          self.spare.set(j, w);
           j += 1;
           continue;
         }
@@ -717,7 +792,7 @@ impl Solver {
         let first = self.arena.get(lits);
         let kept = watch(c, first);
         if first != blocker && self.values.get(first) == TRUE {
-          ws.set(j, kept);
+          self.spare.set(j, kept);
           j += 1;
           continue;
         }
@@ -740,13 +815,13 @@ impl Solver {
           continue;
         }
         // Each literal but the first is false: the clause forces the first, or it is false.
-        ws.set(j, kept);
+        self.spare.set(j, kept);
         j += 1;
         if self.values.get(first) == FALSE {
           conflict = c;
           while i < n {
-            let rest = ws.get(i);
-            ws.set(j, rest);
+            let rest = self.spare.get(i);
+            self.spare.set(j, rest);
             j += 1;
             i += 1;
           }
@@ -754,10 +829,8 @@ impl Solver {
           self.enqueue(first, c, 0);
         }
       }
-      while ws.len() > j {
-        let _dropped = ws.pop();
-      }
-      self.watches.set(false_lit, ws);
+      self.spare.truncate(j);
+      swap(&mut self.watches[false_lit], &mut self.spare);
     }
     if conflict != NONE {
       self.qhead = self.trail.len();
@@ -1137,7 +1210,7 @@ impl Solver {
       self.learnts.set(i, moved);
     }
     for l in 0..self.watches.len() {
-      self.watches.set(l, Vec<i64>::new());
+      self.watches[l].clear();
     }
     let mut d = 0;
     while d < self.arena.len() {

@@ -11,8 +11,8 @@ The ignored test `seam::tests::bench_vx_against_z3` measures three things:
 - **Each obligation:** the 7 obligations of `tests/integration_test/seam_uses_the_vx_solver.rs`,
   1000 times each, warm, in one session. Four of them have the answer `unsat` (the transfer is
   safe), and three have `sat` (a consumer can read stale data).
-- **The split of the Vx time:** solving, the reply (the text of the values or of the proof), and
-  the check of vxc.
+- **The split of the Vx time,** as `seam.rs` spends it: vxc reads the query (parse), one call into
+  the library solves it and writes the reply (solve), and vxc checks the reply (check).
 
 `run.py` builds vxc, the test and the library in release mode. Then it runs the test 3 times, and
 the second run takes the solvers in the other order. Before each run, it waits until the 1-minute
@@ -20,7 +20,10 @@ load average is below 2. Last, it compiles a program with one relaxed transfer 1
 solver, in turns.
 
 The results of 2026-11-30 on an Apple M4 and an Intel Xeon 6975P-C are in
-[results/2026-11-30-m4-and-xeon](results/2026-11-30-m4-and-xeon/README.md).
+[results/2026-11-30-m4-and-xeon](results/2026-11-30-m4-and-xeon/README.md). The results
+after the speedups of that day are in
+[results/2026-11-30-m4-after-the-speedups](results/2026-11-30-m4-after-the-speedups/README.md) and
+[results/2026-11-30-xeon-after-the-speedups](results/2026-11-30-xeon-after-the-speedups/README.md).
 
 ## Run it
 
@@ -47,8 +50,9 @@ It writes these files into the folder:
 ## What it does not measure
 
 - The obligations of `prover.rs`, which still go to z3 only.
-- Queries larger than those of `seam.rs`. Each obligation has at most 264 variables and 399
-  clauses after bit-blasting.
+- Queries larger than those of `seam.rs`. After the speedups of 2026-11-30, each obligation has at
+  most 65 variables and 4 clauses after bit-blasting. Before them, each had at most 264 variables
+  and 399 clauses.
 - The same work on both sides. z3 does not check its answers, and vxc checks each answer of the
   Vx solver. The split gives the time of that check.
 - A cold start. The first of the 20 starts in each round loads the library into the process, and

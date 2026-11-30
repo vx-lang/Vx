@@ -167,8 +167,8 @@ def summary(out):
     mean = math.exp(sum(map(math.log, ratios)) / len(ratios))
     text.append(f"  geometric mean of vx/z3: {mean:.2f}. vx is faster on {sum(r < 1 for r in ratios)} "
                 f"of {len(ratios)}. Smallest ratio {min(ratios):.2f}, largest {max(ratios):.2f}.")
-    text += ["", "Where the time of vx goes: solve | reply (the text of the values or the proof) | "
-             "check of vxc"]
+    text += ["", "Where the time of vx goes: parse (vxc reads the query) | solve (one call into the "
+             "library, with the text of its reply) | check (vxc checks the reply)"]
     split = {}
     for (kind, _, what), m in per.items():
         if kind == "split":
@@ -176,7 +176,7 @@ def summary(out):
             split.setdefault(name, {})[part] = statistics.median(m)
             split[name]["size"] = ", ".join(size)
     for name, parts in split.items():
-        text.append(f"  {name:20} {parts['solve']:7.1f} | {parts['reply']:6.1f} | "
+        text.append(f"  {name:20} {parts['parse']:6.1f} | {parts['solve']:7.1f} | "
                     f"{parts['check']:6.1f}   {parts['size']}")
     compile_ms = {"z3": [], "vx": []}
     for line in (out / "compile.csv").read_text().split()[1:]:

@@ -5,10 +5,11 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// `std::algo::smt` gives each operator of QF_BV its SMT-LIB value. The assertions fix the names
-// `x`, `y` and `z` to constants, and each `r` name to the value of one operator. The values come
-// from the clauses of the gates, because `x`, `y` and `z` are names, not constants. The last
-// queries ask the solver to find a value, or to show that none exists.
+// `std::algo::smt` gives each operator of QF_BV its SMT-LIB value. The assertions give the names
+// `x`, `y` and `z` constant values through `bvnot`, and each `r` name the value of one operator.
+// An assertion `(= x c)` would fix `x` to `c` before bit-blasting. `(= (bvnot x) c)` fixes nothing,
+// so the values come from the clauses of the gates. The last queries ask the solver to find a
+// value, or to show that none exists.
 //
 // RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=error
 // RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=error
@@ -44,9 +45,9 @@ fn main() -> i32 {
 (declare-const x (_ BitVec 8))
 (declare-const y (_ BitVec 8))
 (declare-const z (_ BitVec 6))
-(assert (= x #x0f))
-(assert (= y #x3c))
-(assert (= z #b110110))
+(assert (= (bvnot x) #xf0))
+(assert (= (bvnot y) #xc3))
+(assert (= (bvnot z) #b001001))
 (declare-const r_not (_ BitVec 8))
 (declare-const r_and (_ BitVec 8))
 (declare-const r_or (_ BitVec 8))

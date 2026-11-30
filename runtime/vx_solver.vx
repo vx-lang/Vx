@@ -34,14 +34,15 @@ extern fn vx_solver_new() -> *mut Handle {
 /// Runs the `len` bytes of SMT-LIB commands at `text` in session `h`. Returns the number of bytes
 /// of the answers, which start at `vx_solver_output(h)`.
 extern fn vx_solver_run(h : *mut Handle, text : *const u8, len : i64) -> i64 {
-  let mut commands = Vec<u8>::new();
-  for i in 0..(len as i32) {
-    commands.push(unsafe { text[i] });
-  }
   let handle = unsafe { &mut *h };
-  let mut out = String::new();
-  handle.session.run(&commands, &mut out);
-  handle.out = out.to_bytes();
+  // The commands go straight into the buffer that the session reads.
+  let input = handle.session.input();
+  input.clear();
+  if len > 0i64 {
+    let _copied = unsafe { input.extend_from_raw(text, len as i32) };
+  }
+  handle.out.clear();
+  handle.session.run_input(&mut handle.out);
   return i64::from(handle.out.len());
 }
 

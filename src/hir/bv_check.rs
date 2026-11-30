@@ -22,6 +22,8 @@
 
 use std::collections::HashMap;
 
+use rustc_hash::FxHashMap;
+
 use crate::hir::lrat;
 
 /// An operator of a term, after the reader wrote each derived operator with these ones.
@@ -86,16 +88,16 @@ pub struct Query {
 pub type Model = HashMap<String, Vec<bool>>;
 
 #[derive(Clone, Debug, PartialEq)]
-enum Sexp {
-    Atom(String),
-    List(Vec<Sexp>),
+enum Sexp<'a> {
+    Atom(&'a str),
+    List(Vec<Sexp<'a>>),
 }
 
 /// Splits `text` into s-expressions. A quoted symbol `|a b|` becomes the atom `a b`, and a string
 /// keeps its quotes.
-fn parse_sexps(text: &str) -> Result<Vec<Sexp>, String> {
+fn parse_sexps(text: &str) -> Result<Vec<Sexp<'_>>, String> {
     let bytes = text.as_bytes();
-    let mut stack: Vec<Vec<Sexp>> = vec![Vec::new()];
+    let mut stack: Vec<Vec<Sexp<'_>>> = vec![Vec::new()];
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
@@ -132,10 +134,7 @@ fn parse_sexps(text: &str) -> Result<Vec<Sexp>, String> {
                 } else {
                     &text[start..=i]
                 };
-                stack
-                    .last_mut()
-                    .unwrap()
-                    .push(Sexp::Atom(inner.to_string()));
+                stack.last_mut().unwrap().push(Sexp::Atom(inner));
                 i += 1;
             }
             _ => {
@@ -143,10 +142,7 @@ fn parse_sexps(text: &str) -> Result<Vec<Sexp>, String> {
                 while i < bytes.len() && !b" \t\n\r();|\"".contains(&bytes[i]) {
                     i += 1;
                 }
-                stack
-                    .last_mut()
-                    .unwrap()
-                    .push(Sexp::Atom(text[start..i].to_string()));
+                stack.last_mut().unwrap().push(Sexp::Atom(&text[start..i]));
             }
         }
     }
@@ -156,23 +152,23 @@ fn parse_sexps(text: &str) -> Result<Vec<Sexp>, String> {
     Ok(stack.pop().unwrap())
 }
 
-fn atom(s: &Sexp) -> Result<&str, String> {
+fn atom<'a>(s: &Sexp<'a>) -> Result<&'a str, String> {
     match s {
         Sexp::Atom(a) => Ok(a),
         Sexp::List(_) => Err("expected a symbol".into()),
     }
 }
 
-fn number(s: &Sexp) -> Result<u32, String> {
+fn number(s: &Sexp<'_>) -> Result<u32, String> {
     let a = atom(s)?;
     a.parse::<u32>()
         .map_err(|_| format!("expected a number, not {a}"))
 }
 
-fn sort(s: &Sexp) -> Result<u32, String> {
+fn sort(s: &Sexp<'_>) -> Result<u32, String> {
     match s {
-        Sexp::Atom(a) if a == "Bool" => Ok(0),
-        Sexp::List(l) if l.len() == 3 && l[0] == Sexp::Atom("_".into()) => {
+        Sexp::Atom(a) if *a == "Bool" => Ok(0),
+        Sexp::List(l) if l.len() == 3 && l[0] == Sexp::Atom("_") => {
             if atom(&l[1])? != "BitVec" {
                 return Err("unknown sort".into());
             }
@@ -241,9 +237,9 @@ impl Query {
     /// change the assertions, so this skips them.
     pub fn parse(text: &str) -> Result<Query, String> {
         let mut q = Query::default();
-        let mut symbols: HashMap<String, usize> = HashMap::new();
+        let mut symbols: FxHashMap<&str, usize> = FxHashMap::default();
         // For each scope: the symbols it bound, and the lengths of `names` and `assertions`.
-        let mut scopes: Vec<(Vec<String>, usize, usize)> = vec![(Vec::new(), 0, 0)];
+        let mut scopes: Vec<(Vec<&str>, usize, usize)> = vec![(Vec::new(), 0, 0)];
         for cmd in parse_sexps(text)? {
             let Sexp::List(c) = cmd else {
                 return Err("a command must start with (".into());
@@ -266,8 +262,8 @@ impl Query {
                     let w = sort(s)?;
                     let t = q.add(Op::Name(q.names.len()), w, vec![]);
                     q.names.push((name.to_string(), t));
-                    symbols.insert(name.to_string(), t);
-                    scopes.last_mut().unwrap().0.push(name.to_string());
+                    symbols.insert(name, t);
+                    scopes.last_mut().unwrap().0.push(name);
                 }
                 "define-fun" => {
                     if c.len() != 5 || c[2] != Sexp::List(Vec::new()) {
@@ -282,8 +278,8 @@ impl Query {
                     if q.terms[t].width != w {
                         return Err("the term does not have the sort of the definition".into());
                     }
-                    symbols.insert(name.to_string(), t);
-                    scopes.last_mut().unwrap().0.push(name.to_string());
+                    symbols.insert(name, t);
+                    scopes.last_mut().unwrap().0.push(name);
                 }
                 "assert" => {
                     if c.len() != 2 {
@@ -306,7 +302,7 @@ impl Query {
                             }
                             let (bound, names, assertions) = scopes.pop().unwrap();
                             for s in bound {
-                                symbols.remove(&s);
+                                symbols.remove(s);
                             }
                             q.names.truncate(names);
                             q.assertions.truncate(assertions);
@@ -341,7 +337,11 @@ impl Query {
     }
 
     /// Reads a term. `symbols` gives the term of each name in scope.
-    fn term(&mut self, s: &Sexp, symbols: &mut HashMap<String, usize>) -> Result<usize, String> {
+    fn term<'a>(
+        &mut self,
+        s: &Sexp<'a>,
+        symbols: &mut FxHashMap<&'a str, usize>,
+    ) -> Result<usize, String> {
         let l = match s {
             Sexp::Atom(a) => {
                 if a.starts_with('#') {
@@ -349,11 +349,11 @@ impl Query {
                     let w = bits.len() as u32;
                     return Ok(self.add(Op::Bits(bits), w, vec![]));
                 }
-                if a == "true" || a == "false" {
-                    return Ok(self.add(Op::Bool(a == "true"), 0, vec![]));
+                if *a == "true" || *a == "false" {
+                    return Ok(self.add(Op::Bool(*a == "true"), 0, vec![]));
                 }
                 return symbols
-                    .get(a)
+                    .get(*a)
                     .copied()
                     .ok_or_else(|| format!("unknown name {a}"));
             }
@@ -439,17 +439,17 @@ impl Query {
                 if pair.len() != 2 {
                     return Err("a binding needs a name and a term".into());
                 }
-                values.push((atom(&pair[0])?.to_string(), self.term(&pair[1], symbols)?));
+                values.push((atom(&pair[0])?, self.term(&pair[1], symbols)?));
             }
             let mut old = Vec::new();
-            for (name, t) in &values {
-                old.push((name.clone(), symbols.insert(name.clone(), *t)));
+            for &(name, t) in &values {
+                old.push((name, symbols.insert(name, t)));
             }
             let body = self.term(&l[2], symbols);
             for (name, before) in old.into_iter().rev() {
                 match before {
                     Some(t) => symbols.insert(name, t),
-                    None => symbols.remove(&name),
+                    None => symbols.remove(name),
                 };
             }
             return body;
@@ -641,18 +641,84 @@ impl Query {
     /// The clauses of the assertions, numbered as `std::algo::smt` numbers them: clause `i` of the
     /// result has the LRAT id `i + 1`.
     pub fn clauses(&self) -> Vec<Vec<i32>> {
+        let mut conjuncts = Vec::new();
+        for &a in &self.assertions {
+            self.conjuncts(a, &mut conjuncts);
+        }
+        let mut fixed: Vec<Option<Vec<i32>>> = vec![None; self.names.len()];
+        let fixes: Vec<bool> = conjuncts
+            .iter()
+            .map(|&c| self.try_fix(c, &mut fixed))
+            .collect();
         let mut b = Blaster {
             clauses: vec![vec![TRUE]],
             vars: 1,
-            ands: HashMap::new(),
-            xors: HashMap::new(),
+            ands: FxHashMap::default(),
+            xors: FxHashMap::default(),
             memo: vec![None; self.terms.len()],
+            fixed,
         };
-        for &a in &self.assertions {
-            let lit = b.blast(self, a)[0];
-            b.clauses.push(vec![lit]);
+        for (&c, fixes) in conjuncts.iter().zip(fixes) {
+            if !fixes {
+                let mut lits = Vec::new();
+                b.disjuncts(self, c, false, &mut lits);
+                b.clauses.push(lits);
+            }
         }
         b.clauses
+    }
+
+    /// The conjuncts of `t`: its two sides when it is an `and`, left first, else `t`.
+    fn conjuncts(&self, t: usize, out: &mut Vec<usize>) {
+        if self.terms[t].op == Op::And {
+            self.conjuncts(self.terms[t].args[0], out);
+            self.conjuncts(self.terms[t].args[1], out);
+        } else {
+            out.push(t);
+        }
+    }
+
+    /// The literals of the constant term `t`, lowest bit first, or None when `t` is not one.
+    fn constant_literals(&self, t: usize) -> Option<Vec<i32>> {
+        let lit = |b: bool| if b { TRUE } else { FALSE };
+        match &self.terms[t].op {
+            Op::Bool(b) => Some(vec![lit(*b)]),
+            Op::Bits(bits) => Some(bits.iter().map(|&b| lit(b)).collect()),
+            _ => None,
+        }
+    }
+
+    /// Whether conjunct `t` fixes a name, by the rules at the top of stdlib/std/algo/smt.vx: `(= x
+    /// c)`, `(= c x)`, a Bool name `x`, or `(not x)`. Only the first such conjunct of a name fixes it.
+    fn try_fix(&self, t: usize, fixed: &mut [Option<Vec<i32>>]) -> bool {
+        let term = &self.terms[t];
+        let name_of = |u: usize| match self.terms[u].op {
+            Op::Name(i) => Some(i),
+            _ => None,
+        };
+        let (name, value) = match &term.op {
+            Op::Name(i) if term.width == 0 => (*i, vec![TRUE]),
+            Op::Not => match name_of(term.args[0]) {
+                Some(i) => (i, vec![FALSE]),
+                None => return false,
+            },
+            Op::Eq => {
+                let (a, b) = (term.args[0], term.args[1]);
+                match (name_of(a), self.constant_literals(b)) {
+                    (Some(i), Some(v)) => (i, v),
+                    _ => match (self.constant_literals(a), name_of(b)) {
+                        (Some(v), Some(i)) => (i, v),
+                        _ => return false,
+                    },
+                }
+            }
+            _ => return false,
+        };
+        if fixed[name].is_some() {
+            return false;
+        }
+        fixed[name] = Some(value);
+        true
     }
 
     /// Whether each assertion holds with the values `model`. Each name of the assertions needs a
@@ -797,9 +863,11 @@ const FALSE: i32 = -1;
 struct Blaster {
     clauses: Vec<Vec<i32>>,
     vars: i32,
-    ands: HashMap<(i32, i32), i32>,
-    xors: HashMap<(i32, i32), i32>,
+    ands: FxHashMap<(i32, i32), i32>,
+    xors: FxHashMap<(i32, i32), i32>,
     memo: Vec<Option<Vec<i32>>>,
+    /// For each name that a conjunct fixed: the literals of its constant.
+    fixed: Vec<Option<Vec<i32>>>,
 }
 
 impl Blaster {
@@ -923,6 +991,38 @@ impl Blaster {
         r
     }
 
+    /// Adds the literals of the disjuncts of `t` to `lits`, or of `(not t)` when `neg` is true, by
+    /// the rules at the top of stdlib/std/algo/smt.vx.
+    fn disjuncts(&mut self, q: &Query, t: usize, neg: bool, lits: &mut Vec<i32>) {
+        let term = &q.terms[t];
+        match (&term.op, neg) {
+            (Op::Not, _) => self.disjuncts(q, term.args[0], !neg, lits),
+            (Op::Or, false) => {
+                self.disjuncts(q, term.args[0], false, lits);
+                self.disjuncts(q, term.args[1], false, lits);
+            }
+            (Op::Implies, false) => {
+                self.disjuncts(q, term.args[0], true, lits);
+                self.disjuncts(q, term.args[1], false, lits);
+            }
+            (Op::And, true) => {
+                self.disjuncts(q, term.args[0], true, lits);
+                self.disjuncts(q, term.args[1], true, lits);
+            }
+            (Op::Eq, true) if q.terms[term.args[0]].width > 0 => {
+                let x = self.blast(q, term.args[0]);
+                let y = self.blast(q, term.args[1]);
+                for i in 0..x.len() {
+                    lits.push(self.xor_gate(x[i], y[i]));
+                }
+            }
+            _ => {
+                let l = self.blast(q, t)[0];
+                lits.push(if neg { -l } else { l });
+            }
+        }
+    }
+
     /// The bits of term `t`, lowest first. A Bool has one bit.
     fn blast(&mut self, q: &Query, t: usize) -> Vec<i32> {
         if let Some(bits) = &self.memo[t] {
@@ -933,7 +1033,10 @@ impl Blaster {
         let a: Vec<Vec<i32>> = term.args.iter().map(|&x| self.blast(q, x)).collect();
         let w = term.width as usize;
         let out: Vec<i32> = match &term.op {
-            Op::Name(_) => (0..w.max(1)).map(|_| self.new_var()).collect(),
+            Op::Name(i) => match &self.fixed[*i] {
+                Some(bits) => bits.clone(),
+                None => (0..w.max(1)).map(|_| self.new_var()).collect(),
+            },
             Op::Bool(b) => vec![if *b { TRUE } else { FALSE }],
             Op::Bits(bits) => bits.iter().map(|&b| if b { TRUE } else { FALSE }).collect(),
             Op::Not => vec![-a[0][0]],
@@ -1064,21 +1167,37 @@ pub enum Rejected {
 /// Checks a `sat` answer: each assertion in scope after `commands` holds with the values of
 /// `get_value`, the answer of a `get-value` of every name in scope.
 pub fn check_sat(commands: &str, get_value: &str) -> Result<(), Rejected> {
-    let q = Query::parse(commands).map_err(Rejected::Query)?;
-    let model = parse_values(get_value).map_err(Rejected::Values)?;
-    match q.holds(&model) {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(Rejected::False),
-        Err(e) => Err(Rejected::Values(e)),
-    }
+    Query::parse(commands)
+        .map_err(Rejected::Query)?
+        .check_values(get_value)
 }
 
 /// Checks an `unsat` answer: `proof`, the LRAT steps of `get-proof`, shows that the clauses of the
 /// assertions in scope after `commands` have no solution.
 pub fn check_unsat(commands: &str, proof: &str) -> Result<(), Rejected> {
-    let q = Query::parse(commands).map_err(Rejected::Query)?;
-    let steps = lrat::parse_lrat(proof).map_err(Rejected::ProofFormat)?;
-    lrat::check(&q.clauses(), &steps).map_err(Rejected::Proof)
+    Query::parse(commands)
+        .map_err(Rejected::Query)?
+        .check_proof(proof)
+}
+
+impl Query {
+    /// Checks a `sat` answer of this query: each assertion holds with the values of `get_value`,
+    /// the answer of a `get-value` of every name in scope.
+    pub fn check_values(&self, get_value: &str) -> Result<(), Rejected> {
+        let model = parse_values(get_value).map_err(Rejected::Values)?;
+        match self.holds(&model) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Rejected::False),
+            Err(e) => Err(Rejected::Values(e)),
+        }
+    }
+
+    /// Checks an `unsat` answer of this query: `proof`, the LRAT steps of `get-proof`, shows that
+    /// the clauses of its assertions have no solution.
+    pub fn check_proof(&self, proof: &str) -> Result<(), Rejected> {
+        let steps = lrat::parse_lrat(proof).map_err(Rejected::ProofFormat)?;
+        lrat::check(&self.clauses(), &steps).map_err(Rejected::Proof)
+    }
 }
 
 #[cfg(test)]
@@ -1091,19 +1210,52 @@ mod tests {
 
     #[test]
     fn the_clauses_follow_the_rules_of_std_algo_smt() {
-        // Variable 1 is true, `a` and `b` get 2 and 3 when the bit-blaster meets them, and the AND
-        // gate gets 4. Its three clauses come before the unit clause of the assertion.
-        let q =
-            Query::parse("(declare-const b Bool)\n(declare-const a Bool)\n(assert (and a b))\n")
-                .unwrap();
+        // Variable 1 is true, `a` and `b` get 2 and 3 when the bit-blaster meets them, the AND
+        // gate of `a` and `b` gets 4, and `c` gets 5. The assertion is one clause of its two
+        // disjuncts, after the three clauses of the gate.
+        let q = Query::parse(
+            "(declare-const b Bool)\n(declare-const a Bool)\n(declare-const c Bool)\n\
+             (assert (or (and a b) c))\n",
+        )
+        .unwrap();
         assert_eq!(
             q.clauses(),
-            vec![vec![1], vec![-4, 2], vec![-4, 3], vec![4, -2, -3], vec![4]]
+            vec![
+                vec![1],
+                vec![-4, 2],
+                vec![-4, 3],
+                vec![4, -2, -3],
+                vec![4, 5]
+            ]
         );
-        // Equal inputs share one gate. A constant input needs no gate.
+        // `(not (= x #b101))` is one clause, with a literal for each bit of `x`. `(=> p (not (and q
+        // p)))` is the clause `-p -q -p`, and `(not (not r))` the clause `r`.
+        let q = Query::parse(
+            "(declare-const x (_ BitVec 3))\n(declare-const p Bool)\n(declare-const q Bool)\n\
+             (declare-const r Bool)\n(assert (not (= x #b101)))\n\
+             (assert (=> p (not (and q p))))\n(assert (not (not r)))\n",
+        )
+        .unwrap();
+        assert_eq!(
+            q.clauses(),
+            vec![vec![1], vec![-2, 3, -4], vec![-5, -6, -5], vec![7]]
+        );
+        // `(= x #b10)`, `p`, `(not q)` and `(= #b1 y)` fix their names, and add no clause. The bits
+        // of `x` are then constants, so `x < 3` is true. `(= x #b01)` does not fix `x` again, and
+        // it is false. Both disjuncts of `(or q (= y #b0))` are false too.
+        let q = Query::parse(
+            "(declare-const x (_ BitVec 2))\n(declare-const p Bool)\n(declare-const q Bool)\n\
+             (declare-const y (_ BitVec 1))\n(assert (and (= x #b10) p))\n(assert (not q))\n\
+             (assert (= #b1 y))\n(assert (bvult x #b11))\n(assert (= x #b01))\n\
+             (assert (or q (= y #b0)))\n",
+        )
+        .unwrap();
+        assert_eq!(q.clauses(), vec![vec![1], vec![1], vec![-1], vec![-1, -1]]);
+        // Equal inputs share one gate. A constant input needs no gate. `(or a false)` is `a`, but
+        // it is not a name, so it fixes nothing.
         let q = Query::parse(
             "(declare-const a Bool)\n(declare-const b Bool)\n\
-             (assert (xor b a))\n(assert (xor (not a) b))\n(assert (and a true))\n",
+             (assert (xor b a))\n(assert (xor (not a) b))\n(assert (or a false))\n",
         )
         .unwrap();
         assert_eq!(
@@ -1116,19 +1268,20 @@ mod tests {
                 vec![4, 2, -3],
                 vec![4],
                 vec![-4],
-                vec![3],
+                vec![3, -1],
             ]
         );
     }
 
     #[test]
     fn a_proof_passes_for_its_own_clauses_only() {
-        // Clauses: 1 is `1`, 2 is `2` (a), 3 is `-2` (not a).
-        let q = "(declare-const a Bool)\n(assert a)\n(assert (not a))\n";
+        // Clauses: 1 is `1`, 2 is `2 2` (a or a), 3 is `-2` (not (or a a)). `(or a a)` is `a`, but
+        // it is not a name, so it fixes nothing.
+        let q = "(declare-const a Bool)\n(assert (or a a))\n(assert (not (or a a)))\n";
         assert_eq!(check_unsat(q, "4 0 2 3 0\n"), Ok(()));
         // With `a` asserted once, clause 3 does not exist.
         assert_eq!(
-            check_unsat("(declare-const a Bool)\n(assert a)\n", "4 0 2 3 0\n"),
+            check_unsat("(declare-const a Bool)\n(assert (or a a))\n", "4 0 2 3 0\n"),
             Err(Rejected::Proof(lrat::CheckError::UnknownHint {
                 id: 4,
                 hint: 3
@@ -1137,7 +1290,8 @@ mod tests {
         // `pop` removes the second assertion before the proof is checked.
         assert_eq!(
             check_unsat(
-                "(declare-const a Bool)\n(assert a)\n(push 1)\n(assert (not a))\n(pop 1)\n",
+                "(declare-const a Bool)\n(assert (or a a))\n(push 1)\n\
+                 (assert (not (or a a)))\n(pop 1)\n",
                 "4 0 2 3 0\n"
             ),
             Err(Rejected::Proof(lrat::CheckError::UnknownHint {
@@ -1186,8 +1340,8 @@ mod tests {
             let mut q2 = Query::parse("").unwrap();
             q2.terms = q.terms.clone();
             q2.names = q.names.clone();
-            let mut symbols: HashMap<String, usize> =
-                q.names.iter().map(|(n, t)| (n.clone(), *t)).collect();
+            let mut symbols: FxHashMap<&str, usize> =
+                q.names.iter().map(|(n, t)| (n.as_str(), *t)).collect();
             let t = q2
                 .term(&parse_sexps(term).unwrap()[0], &mut symbols)
                 .unwrap();

@@ -326,6 +326,25 @@ Vec<T> {
     return Option<T>::Some(unsafe { vec_take(self.data, self.len) });
   }
 
+  /// Keeps the first `n` elements and drops the others, first to last. Does nothing when the vector
+  /// has `n` elements or fewer. The capacity stays, so a later `push` reuses the slots. Stops the
+  /// program when `n` is negative.
+  pub fn truncate(self : &mut Vec<T>, n : i32) -> void {
+    if n < 0 {
+      panic("Vec::truncate: the length is negative");
+    }
+    if n >= self.len {
+      return;
+    }
+    let old = self.len;
+    self.len = n;
+    if needs_drop<T>() {
+      for i in n..old {
+        let _dropped : T = unsafe { vec_take(self.data, i) };
+      }
+    }
+  }
+
   /// Drops each element and leaves the vector empty. The capacity stays, so later pushes reuse
   /// the buffer.
   pub fn clear(self : &mut Vec<T>) -> void {

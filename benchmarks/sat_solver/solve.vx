@@ -78,10 +78,9 @@ fn map_file(files : &Files, path : &String) -> Option<Mapping> {
   }
 }
 
-// Writes `text` to `file`. Returns false when the file takes fewer bytes.
-fn write_text(file : &mut File, text : &String) -> bool {
-  let bytes = text.to_bytes();
-  match file.write(&bytes) {
+// Writes `bytes` to `file`. Returns false when the file takes fewer bytes.
+fn write_text(file : &mut File, bytes : &Vec<u8>) -> bool {
+  match file.write(bytes) {
     Result<u64, FileError>::Ok(count) => {
       return count == u64::from(bytes.len() as u32);
     },
@@ -97,14 +96,14 @@ fn write_proof(files : &Files, path : &String, s : &Solver) -> bool {
   match File::open(files, path, OpenMode::Write) {
     Result<File, FileError>::Ok(f) => {
       let mut file = f;
-      let mut text = String::new();
+      let mut text = Vec<u8>::new();
       for k in 0..s.proof_len() {
         s.write_lrat_step(k, &mut text);
         if text.len() > 1000000 {
           if !write_text(&mut file, &text) {
             return false;
           }
-          text = String::new();
+          text.clear();
         }
       }
       return write_text(&mut file, &text);
