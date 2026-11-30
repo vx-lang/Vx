@@ -1,0 +1,110 @@
+//===- simd.vx - Vx Standard Library -------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Methods of the vector types `<N x T>`: math on each lane, the sum of the lanes, and the lanes
+// of a `<N x bool>`. Each method is an `mlir!` block, so both code generators make the same
+// vector operation. LLVM makes one instruction for all the lanes where the target has one.
+//
+// An `mlir!` block names one MLIR type, so the macros below write an `impl` for each count of
+// lanes and each element type. A sum of the lanes is a `vector.reduction`, which is not in the
+// dialects that the checker verifies, so it is in an `unsafe` block. It gives a value for each
+// input.
+
+macro_rules stamp_float_vector {
+  ($n : expr , $t : ident) => {
+    impl <$n x $t> {
+      /// The square root of each lane. NaN for a lane below 0.
+      pub fn sqrt(self : <$n x $t>) -> <$n x $t> {
+        return mlir!( inputs : (%a = self : vector<$n x $t>), returns : <$n x $t>, dialects : ["math"]) {
+          %r = math.sqrt %a : vector<$n x $t>
+          macro.yield %r : vector<$n x $t>
+        };
+      }
+
+      /// The absolute value of each lane.
+      pub fn abs(self : <$n x $t>) -> <$n x $t> {
+        return mlir!( inputs : (%a = self : vector<$n x $t>), returns : <$n x $t>, dialects : ["math"]) {
+          %r = math.absf %a : vector<$n x $t>
+          macro.yield %r : vector<$n x $t>
+        };
+      }
+
+      /// The smaller of the two values in each lane. NaN when either one is NaN.
+      pub fn min(self : <$n x $t>, other : <$n x $t>) -> <$n x $t> {
+        return mlir!( inputs : (%a = self : vector<$n x $t>, %b = other : vector<$n x $t>), returns : <$n x $t>, dialects : ["arith"]) {
+          %r = arith.minimumf %a, %b : vector<$n x $t>
+          macro.yield %r : vector<$n x $t>
+        };
+      }
+
+      /// The larger of the two values in each lane. NaN when either one is NaN.
+      pub fn max(self : <$n x $t>, other : <$n x $t>) -> <$n x $t> {
+        return mlir!( inputs : (%a = self : vector<$n x $t>, %b = other : vector<$n x $t>), returns : <$n x $t>, dialects : ["arith"]) {
+          %r = arith.maximumf %a, %b : vector<$n x $t>
+          macro.yield %r : vector<$n x $t>
+        };
+      }
+
+      /// `self * a + b` in each lane, rounded once.
+      pub fn mul_add(self : <$n x $t>, a : <$n x $t>, b : <$n x $t>) -> <$n x $t> {
+        return mlir!( inputs : (%x = self : vector<$n x $t>, %a = a : vector<$n x $t>, %b = b : vector<$n x $t>), returns : <$n x $t>, dialects : ["math"]) {
+          %r = math.fma %x, %a, %b : vector<$n x $t>
+          macro.yield %r : vector<$n x $t>
+        };
+      }
+
+      /// The sum of the lanes. It adds them in an order that it chooses, so the last bits can
+      /// differ from a sum that adds the lanes one after the other.
+      pub fn sum(self : <$n x $t>) -> $t {
+        return unsafe {
+          mlir!( inputs : (%a = self : vector<$n x $t>), returns : $t, dialects : ["vector"]) {
+            %r = vector.reduction <add>, %a fastmath<reassoc> : vector<$n x $t> into $t
+            macro.yield %r : $t
+          }
+        };
+      }
+    }
+  };
+}
+
+macro_rules stamp_mask {
+  ($n : expr) => {
+    impl <$n x bool> {
+      /// Whether at least one lane is true.
+      pub fn any(self : <$n x bool>) -> bool {
+        return unsafe {
+          mlir!( inputs : (%a = self : vector<$n x i1>), returns : bool, dialects : ["vector"]) {
+            %r = vector.reduction <or>, %a : vector<$n x i1> into i1
+            macro.yield %r : i1
+          }
+        };
+      }
+
+      /// Whether each lane is true.
+      pub fn all(self : <$n x bool>) -> bool {
+        return unsafe {
+          mlir!( inputs : (%a = self : vector<$n x i1>), returns : bool, dialects : ["vector"]) {
+            %r = vector.reduction <and>, %a : vector<$n x i1> into i1
+            macro.yield %r : i1
+          }
+        };
+      }
+    }
+  };
+}
+
+stamp_float_vector!(2, f64);
+stamp_float_vector!(4, f64);
+stamp_float_vector!(8, f64);
+stamp_float_vector!(4, f32);
+stamp_float_vector!(8, f32);
+stamp_float_vector!(16, f32);
+
+stamp_mask!(2);
+stamp_mask!(4);
+stamp_mask!(8);
+stamp_mask!(16);
