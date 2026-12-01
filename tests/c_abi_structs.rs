@@ -368,20 +368,25 @@ fn runtime_library(vxc: &Path) -> Result<PathBuf, String> {
     }
 }
 
-// Builds the program with `vxc_flags`, links it with the C functions, and runs it.
-fn build_and_run(dir: &Path, vxc_flags: &[&str]) -> Result<String, String> {
+// Builds `program` with `vxc_flags`, links it with `c_functions`, and runs it.
+fn build_and_run(
+    dir: &Path,
+    program: &str,
+    c_functions: &str,
+    vxc_flags: &[&str],
+) -> Result<String, String> {
     let vxc = Path::new(env!("CARGO_BIN_EXE_vxc"));
-    let program = dir.join("structs.vx");
+    let source = dir.join("structs.vx");
     let c_file = dir.join("functions.c");
-    std::fs::write(&program, PROGRAM).map_err(|e| format!("write the program: {e}"))?;
-    std::fs::write(&c_file, C_FUNCTIONS).map_err(|e| format!("write the C file: {e}"))?;
+    std::fs::write(&source, program).map_err(|e| format!("write the program: {e}"))?;
+    std::fs::write(&c_file, c_functions).map_err(|e| format!("write the C file: {e}"))?;
     let program_obj = dir.join("structs.o");
     let c_obj = dir.join("functions.o");
     let exe = dir.join("structs");
     run(
         Command::new(vxc)
             .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .arg(&program)
+            .arg(&source)
             .args(["--action", "emit-obj", "-o"])
             .arg(&program_obj)
             .args(vxc_flags),
@@ -424,10 +429,8 @@ fn build_and_run(dir: &Path, vxc_flags: &[&str]) -> Result<String, String> {
     run(&mut Command::new(&exe), "the program")
 }
 
-fn check(vxc_flags: &[&str]) -> Result<(), String> {
-    let dir = tempfile::tempdir().map_err(|e| format!("create a test directory: {e}"))?;
-    let output = build_and_run(dir.path(), vxc_flags)?;
-    let wrong: Vec<String> = EXPECTED
+fn check(output: &str, expected: &[(&str, &str)], vxc_flags: &[&str]) -> Result<(), String> {
+    let wrong: Vec<String> = expected
         .iter()
         .filter(|(line, _)| !output.lines().any(|l| l == *line))
         .map(|(line, rule)| format!("  expected `{line}`: {rule}"))
@@ -441,12 +444,107 @@ fn check(vxc_flags: &[&str]) -> Result<(), String> {
     ))
 }
 
+fn check_program(vxc_flags: &[&str]) -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|e| format!("create a test directory: {e}"))?;
+    let output = build_and_run(dir.path(), PROGRAM, C_FUNCTIONS, vxc_flags)?;
+    check(&output, EXPECTED, vxc_flags)
+}
+
 #[test]
 fn structs_pass_to_and_from_c_as_the_c_abi_says() -> Result<(), String> {
-    check(&[])
+    check_program(&[])
 }
 
 #[test]
 fn structs_pass_to_and_from_c_as_the_c_abi_says_with_the_legacy_generator() -> Result<(), String> {
-    check(&["--legacy-codegen"])
+    check_program(&["--legacy-codegen"])
+}
+
+// A program that links a library through its interface (a `.vxlib`) builds its own copy of each
+// library function that it calls. A copy of an `extern fn` keeps the C name, so C code in the
+// program calls the copy, and the copy must follow the C ABI too.
+const LIBRARY: &str = r#"
+struct Ints { a : i32, b : i32, }
+struct Three { a : u64, b : u64, c : u64, }
+impl Copy for Ints {}
+impl Copy for Three {}
+pub extern fn vx_lib_make_ints(a : i32, b : i32) -> Ints {
+  return Ints { a : a, b : b };
+}
+pub extern fn vx_lib_make_three(a : u64) -> Three {
+  return Three { a : a, b : a + 1u64, c : a + 2u64 };
+}
+pub extern fn vx_lib_sum(i : Ints, t : Three) -> i64 {
+  return (i.a as i64) * 1000 + (i.b as i64) * 100 + ((t.a + t.b + t.c) as i64);
+}
+"#;
+
+const LIBRARY_USER: &str = r#"
+extern "C" {
+  fn call_library() -> void;
+}
+fn main() -> i32 {
+  let i = vx_lib_make_ints(1, 2);
+  let t = vx_lib_make_three(3u64);
+  println!("Vx: {} {} {} {} {} {}", i.a, i.b, t.a, t.b, t.c, vx_lib_sum(i, t));
+  unsafe {
+    call_library();
+  }
+  return 0;
+}
+"#;
+
+const LIBRARY_C_FUNCTIONS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+typedef struct { int32_t a, b; } Ints;
+typedef struct { uint64_t a, b, c; } Three;
+Ints vx_lib_make_ints(int32_t a, int32_t b);
+Three vx_lib_make_three(uint64_t a);
+int64_t vx_lib_sum(Ints i, Three t);
+void call_library(void) {
+  Ints i = vx_lib_make_ints(-4, 5);
+  printf("vx_lib_make_ints: %d %d\n", i.a, i.b);
+  Three t = vx_lib_make_three(20);
+  printf("vx_lib_make_three: %llu %llu %llu\n", (unsigned long long)t.a,
+         (unsigned long long)t.b, (unsigned long long)t.c);
+  Ints j = {6, 7};
+  Three u = {1, 2, 3};
+  printf("vx_lib_sum: %lld\n", (long long)vx_lib_sum(j, u));
+}
+"#;
+
+const LIBRARY_EXPECTED: &[(&str, &str)] = &[
+    ("Vx: 1 2 3 4 5 1212", "Vx calls the library with structs"),
+    (
+        "vx_lib_make_ints: -4 5",
+        "C calls the library: a result of two i32 fields goes back in one register",
+    ),
+    (
+        "vx_lib_make_three: 20 21 22",
+        "C calls the library: a result of more than 16 bytes goes in memory that C gives",
+    ),
+    (
+        "vx_lib_sum: 6706",
+        "C calls the library: a struct of more than 16 bytes goes in memory",
+    ),
+];
+
+#[test]
+fn structs_pass_to_and_from_c_through_a_library_interface() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|e| format!("create a test directory: {e}"))?;
+    let library = dir.path().join("library.vx");
+    let interface = dir.path().join("library.vxlib");
+    std::fs::write(&library, LIBRARY).map_err(|e| format!("write the library: {e}"))?;
+    run(
+        Command::new(env!("CARGO_BIN_EXE_vxc"))
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .arg(&library)
+            .args(["--action", "emit-interface", "-o"])
+            .arg(&interface),
+        "vxc --emit-interface",
+    )?;
+    let flags = ["--link-interface", interface.to_str().unwrap()];
+    let output = build_and_run(dir.path(), LIBRARY_USER, LIBRARY_C_FUNCTIONS, &flags)?;
+    check(&output, LIBRARY_EXPECTED, &flags)
 }
