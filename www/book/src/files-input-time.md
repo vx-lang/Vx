@@ -17,8 +17,8 @@ Each complete program in this chapter is also a test of the compiler. You can fi
 `String` is a text that can grow. `String::new()` makes an empty string. `push_c_str` adds a
 string literal to the end. `len()` gives the length in bytes, not in characters.
 
-`to_string()` on an integer gives its decimal digits as a `String`. `String::from_c_str` copies a
-string literal. `==` on two strings compares their bytes. `parse_int` reads the digits at the
+`to_string()` on an integer gives its decimal digits as a `String`. `String::from_literal` copies
+a string literal. `==` on two strings compares their bytes. `parse_int` reads the digits at the
 start of a text as an `i32` (`book_io_build_a_string.vx`):
 
 ```rust
@@ -36,10 +36,15 @@ parsed 124
 `println!` moves a `String` argument ([Vx#3235](https://github.com/vx-lang/Vx/issues/3235)). So the
 program gets the length before it prints `greeting`.
 
+`String::from_literal("hello")` needs no `unsafe`, because the compiler makes each string literal
+and knows that it is a C string. Its argument must be a string literal, or a `let` without `mut`
+whose value is a string literal. The compiler refuses any other pointer (E3074). For such a
+pointer, `String::from_c_str` makes the copy, and that call is `unsafe`.
+
 A string literal is its bytes and a NUL at the end, and the compiler knows how many bytes it has.
 `"hello" as *const u8` gives those bytes as a `*const u8`, the type that `String::from_bytes`
-below takes. So `String::from_bytes("hello" as *const u8, 5)` makes a `String` with no `unsafe`. A length of
-6 would also copy the NUL, and the compiler refuses it (E8006).
+below takes. So `String::from_bytes("hello" as *const u8, 5)` also makes a `String` with no
+`unsafe`. A length of 6 would also copy the NUL, and the compiler refuses it (E8006).
 
 `String::from_utf8(&v)` copies the bytes of a `Vec<u8>`, and `String::from_bytes(p, n)` copies
 the `n` bytes at the raw pointer `p`. Neither one needs `unsafe`. But a call of `from_bytes` in
@@ -111,7 +116,7 @@ import std::string;
 
 // Reads `HOME`. A function needs a `&Environment` to read a variable.
 fn home(env : &Environment) -> String {
-  let name = unsafe { String::from_c_str("HOME") };
+  let name = String::from_literal("HOME");
   match env.var(&name) {
     Result<String, EnvError>::Ok(value) => {
       return value;
@@ -128,8 +133,7 @@ fn main(root : Root) -> i32 {
 }
 ```
 
-The `unsafe` block only makes a `String` from the literal, as [Networks](#networks) explains. The
-test is `a_program_reads_its_environment_variables.vx`.
+The test is `a_program_reads_its_environment_variables.vx`.
 
 ## Files
 
@@ -376,10 +380,8 @@ The methods of these types take a `String` address and a `Vec<u8>` buffer, and n
 The length of the vector is the size of the buffer. Each type also has methods that take raw
 pointers. Their names end in `_c_str` or `_raw`.
 
-A string literal is a raw pointer to its bytes. `String::from_c_str("..")` makes a `String` from
-it. That call is `unsafe`, because nothing checks that the pointer ends in a NUL byte. A literal
-always does, but Vx has no safe way yet to make a `String` or a `Vec<u8>` from a literal. So the
-examples below use `unsafe` only for that.
+A string literal is a raw pointer to its bytes. `String::from_literal("..")` makes a `String` from
+it, as [Strings](#strings) explains.
 
 Each call that can fail gives a `Result`. Its `Err` holds a `NetError`, which says why the call
 failed:
@@ -496,9 +498,9 @@ import std::vec;
 
 // Runs `ls -l`. A function needs a `&Processes` to start a program.
 fn list(processes : &Processes) -> i32 {
-  let program = unsafe { String::from_c_str("ls") };
+  let program = String::from_literal("ls");
   let mut args : Vec<String> = Vec::new();
-  args.push(unsafe { String::from_c_str("-l") });
+  args.push(String::from_literal("-l"));
   match processes.run(&program, &args) {
     Result<i32, ProcessError>::Ok(code) => {
       return code;

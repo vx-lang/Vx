@@ -388,6 +388,7 @@ impl<'a> TypeChecker<'a> {
                 let span = expr.span();
                 let ty = self
                     .check_a_call_that_can_change_facts(expr, |c, e| c.check_functioncall_expr(e));
+                self.check_from_literal_arg(expr, &ty);
                 // A comptime lambda runs while compiling, so its calls fold here. With every
                 // call folded the lambda is unused, and the `let` that bound it is dropped.
                 self.fold_comptime_lambda_call(expr, &span, &ty);

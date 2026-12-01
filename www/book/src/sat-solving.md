@@ -235,9 +235,6 @@ sat
   32-bit numbers.
 - `a + b == a ^ b` does not hold. For the values above, `a + b` is `#x3ffffffe` and `a ^ b` is
   `#xbffffffe`. Bit 30 is 1 in both numbers, so its carry changes bit 31 of the sum.
-- `String::from_c_str` needs `unsafe`, because a string literal is a C pointer.
-  [#4331](https://github.com/vx-lang/Vx/issues/4331) tracks a safe way to make a `String` from a
-  string literal.
 
 After `(set-option :produce-proofs true)`, `(get-proof)` gives the LRAT proof of an `unsat`
 answer.

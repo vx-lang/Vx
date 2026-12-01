@@ -115,8 +115,8 @@ fn write_proof(files : &Files, path : &String, s : &Solver) -> bool {
 }
 
 fn main(root : Root) -> i32 {
-  let name = unsafe { String::from_c_str("VX_SAT_CNF") };
-  let proof_name = unsafe { String::from_c_str("VX_SAT_LRAT") };
+  let name = String::from_literal("VX_SAT_CNF");
+  let proof_name = String::from_literal("VX_SAT_LRAT");
   // The file for the proof, or an empty name for no proof.
   let mut proof_path = String::new();
   match root.env.var(&proof_name) {

@@ -56,13 +56,13 @@ fn add_pigeons(s : &mut Solver, pigeons : i32, holes : i32) -> void {
 fn name(a : Answer) -> String {
   match a {
     Answer::Sat => {
-      return unsafe { String::from_c_str("sat") };
+      return String::from_literal("sat");
     },
     Answer::Unsat => {
-      return unsafe { String::from_c_str("unsat") };
+      return String::from_literal("unsat");
     },
     Answer::Unknown => {
-      return unsafe { String::from_c_str("unknown") };
+      return String::from_literal("unknown");
     }
   }
 }
