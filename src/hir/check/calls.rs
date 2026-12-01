@@ -1928,7 +1928,7 @@ impl<'a> TypeChecker<'a> {
         first
     }
 
-    /// E3073 for a call of `String::from_literal` whose argument is not a string literal or a
+    /// E3074 for a call of `String::from_literal` whose argument is not a string literal or a
     /// name for one. The function reads its argument as a C string, and its call needs no
     /// `unsafe`, so no other pointer may reach it.
     ///
@@ -1950,7 +1950,7 @@ impl<'a> TypeChecker<'a> {
         }
         let span = fc.span;
         self.errors.error_with_code(
-            crate::diagnostic::DiagnosticCode::E3073,
+            crate::diagnostic::DiagnosticCode::E3074,
             "the argument of `String::from_literal` must be a string literal, or a `let` \
              without `mut` whose value is a string literal. For another C string, call \
              `String::from_c_str` in `unsafe` code"

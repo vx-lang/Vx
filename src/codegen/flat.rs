@@ -1875,6 +1875,18 @@ pub fn emit_module_mlir(
     for (gid, s) in sigs {
         ctx.func_sigs.insert(gid, s);
     }
+    // A C function used as a value: its `extern` declaration gives the signature.
+    for (name, sig) in &registry.fn_sigs {
+        if !sig.is_extern(name) || ctx.func_sigs.contains_key(&sig.gid) {
+            continue;
+        }
+        let params: Option<Vec<String>> =
+            sig.params.iter().map(|t| ty_mlir(t, &ctx).ok()).collect();
+        let ret = ty_mlir(&sig.ret_ty, &ctx).unwrap_or_else(|_| "()".to_string());
+        if let Some(params) = params {
+            ctx.func_sigs.insert(sig.gid, (params, ret));
+        }
+    }
     // Two module-wide numbering schemes are threaded through the per-function emit:
     //
     //  - String literals. Each function's literals are numbered from a running module-wide base, so a
@@ -2041,15 +2053,21 @@ pub fn emit_module_mlir(
         } else {
             format!(" -> {ret}")
         };
-        let mark = match registry.fn_sigs.get(name.as_str()) {
-            Some(sig)
-                if crate::codegen::generator::gets_device_pointer(
-                    sig.params.iter().map(peel_wrappers),
-                ) =>
-            {
-                " attributes {vx.gets_device_pointer}"
-            }
-            _ => "",
+        // `vx.c_abi`: `vx-c-abi` passes the struct arguments and results of an `extern` as C does.
+        let sig = registry.fn_sigs.get(name.as_str());
+        let device = sig.is_some_and(|sig| {
+            crate::codegen::generator::gets_device_pointer(sig.params.iter().map(peel_wrappers))
+        });
+        let structs = arg_types
+            .iter()
+            .chain([ret])
+            .any(|t| t.starts_with("!llvm.struct"));
+        let c_abi = structs && sig.is_some_and(|sig| sig.is_extern(name));
+        let mark = match (device, c_abi) {
+            (true, true) => " attributes {vx.c_abi, vx.gets_device_pointer}",
+            (true, false) => " attributes {vx.gets_device_pointer}",
+            (false, true) => " attributes {vx.c_abi}",
+            (false, false) => "",
         };
         decls += &format!(
             "  func.func private {}({}){ret_sig}{mark}\n",
@@ -3069,6 +3087,14 @@ pub fn emit_function_mlir(
     }
     if func.exported {
         attrs.push("vx.pub".to_string());
+        // `vx-c-abi` takes the struct parameters and result as a C caller passes them.
+        let structs = params
+            .iter()
+            .chain(&ret_mlir)
+            .any(|p| p.contains("!llvm.struct"));
+        if structs {
+            attrs.push("vx.c_abi".to_string());
+        }
     }
     // A function that holds a `spawn` keeps the Vx name and type of each parameter, so the
     // compiler can describe the parameters of a GPU kernel that `--emit-ptx` writes.

@@ -7,14 +7,14 @@
 //===----------------------------------------------------------------------===//
 // `String::from_literal` needs no `unsafe`, because the compiler knows that a string literal is
 // a C string. So its argument must be a string literal, or a `let` without `mut` whose value is
-// a string literal. Any other pointer is an error (E3073), also in `unsafe` code.
+// a string literal. Any other pointer is an error (E3074), also in `unsafe` code.
 //
 // RUN: not vxc %s --action emit-mlir -o /dev/null 2>&1 | FileCheck %s --implicit-check-not=Error
 
 import std::string;
 
 fn from_a_parameter(text : *const i8) -> String {
-  // CHECK: Error[E3073] at {{.*}}:[[#@LINE+1]]:10: the argument of `String::from_literal` must be a string literal, or a `let` without `mut` whose value is a string literal. For another C string, call `String::from_c_str` in `unsafe` code
+  // CHECK: Error[E3074] at {{.*}}:[[#@LINE+1]]:10: the argument of `String::from_literal` must be a string literal, or a `let` without `mut` whose value is a string literal. For another C string, call `String::from_c_str` in `unsafe` code
   return String::from_literal(text);
 }
 
@@ -22,7 +22,7 @@ fn from_a_parameter(text : *const i8) -> String {
 fn from_a_let_mut() -> String {
   let mut text = "first";
   text = "second";
-  // CHECK: Error[E3073] at {{.*}}:[[#@LINE+1]]:10: the argument of `String::from_literal`
+  // CHECK: Error[E3074] at {{.*}}:[[#@LINE+1]]:10: the argument of `String::from_literal`
   return String::from_literal(text);
 }
 
@@ -30,7 +30,7 @@ fn from_a_let_mut() -> String {
 fn from_a_name_that_a_later_let_took(other : *const i8) -> String {
   let text = "a literal";
   let text = other;
-  // CHECK: Error[E3073] at {{.*}}:[[#@LINE+1]]:10: the argument of `String::from_literal`
+  // CHECK: Error[E3074] at {{.*}}:[[#@LINE+1]]:10: the argument of `String::from_literal`
   return String::from_literal(text);
 }
 
@@ -39,24 +39,24 @@ fn from_a_name_that_a_block_took(other : *const i8, inner : bool) -> String {
   let text = "a literal";
   if inner {
     let text = other;
-    // CHECK: Error[E3073] at {{.*}}:[[#@LINE+1]]:12: the argument of `String::from_literal`
+    // CHECK: Error[E3074] at {{.*}}:[[#@LINE+1]]:12: the argument of `String::from_literal`
     return String::from_literal(text);
   }
   return String::from_literal(text);
 }
 
 fn from_a_cast() -> String {
-  // CHECK: Error[E3073] at {{.*}}:[[#@LINE+1]]:10: the argument of `String::from_literal`
+  // CHECK: Error[E3074] at {{.*}}:[[#@LINE+1]]:10: the argument of `String::from_literal`
   return String::from_literal("a literal" as *const i8);
 }
 
 fn from_the_pointer_of_a_string(s : &String) -> String {
-  // CHECK: Error[E3073] at {{.*}}:[[#@LINE+1]]:10: the argument of `String::from_literal`
+  // CHECK: Error[E3074] at {{.*}}:[[#@LINE+1]]:10: the argument of `String::from_literal`
   return String::from_literal(s.as_c_str());
 }
 
 fn in_unsafe_code(text : *const i8) -> String {
-  // CHECK: Error[E3073] at {{.*}}:[[#@LINE+1]]:19: the argument of `String::from_literal`
+  // CHECK: Error[E3074] at {{.*}}:[[#@LINE+1]]:19: the argument of `String::from_literal`
   return unsafe { String::from_literal(text) };
 }
 

@@ -1,0 +1,550 @@
+// The C ABI for a struct that a program passes to, or gets from, a C function.
+//
+// A Vx struct reaches an `llvm.call` as one `!llvm.struct` value, and LLVM
+// passes such a value one field per register. The C ABI of the platform says
+// otherwise, so the C function reads its arguments from the wrong places. This
+// pass rewrites each function that the code generators mark `vx.c_abi`, and
+// each call to it, as clang does for the same C declaration. The marked
+// functions are the declarations of C functions and the `extern fn`s that C
+// can call. Such an `extern fn` builds each struct from its C parameters.
+//
+// - x86-64 (System V): a struct of more than 16 bytes goes on the stack
+//   (`byval`). So does a smaller struct when too few registers remain for
+//   it. Else each 8 bytes of it go in one register: a float register when the
+//   8 bytes hold only floats, else an integer register.
+// - AArch64 (AAPCS64): a struct of 1 to 4 floats of one type goes in float
+//   registers. Another struct of more than 16 bytes goes as a pointer to a copy
+//   that the caller makes. A smaller one goes in one or two 64-bit registers.
+//
+// On both, a struct result of more than 16 bytes goes in memory that the
+// caller gives (`sret`), and a smaller one comes back as the arguments go.
+
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/IR/Builders.h"
+#include "mlir/IR/BuiltinOps.h"
+#include "mlir/Pass/Pass.h"
+#include "llvm/ADT/StringMap.h"
+#include "llvm/Support/MathExtras.h"
+#include "llvm/TargetParser/Host.h"
+#include "llvm/TargetParser/Triple.h"
+
+#include <optional>
+
+using namespace mlir;
+
+namespace {
+
+struct Layout {
+  uint64_t size, align;
+};
+
+// The C layout of `t`, or nothing for a type that this pass does not model.
+std::optional<Layout> layoutOf(Type t) {
+  if (auto i = dyn_cast<IntegerType>(t)) {
+    if (i.getWidth() > 128)
+      return std::nullopt;
+    uint64_t bytes = llvm::PowerOf2Ceil((i.getWidth() + 7) / 8);
+    return Layout{bytes, bytes};
+  }
+  if (t.isF16() || t.isBF16())
+    return Layout{2, 2};
+  if (t.isF32())
+    return Layout{4, 4};
+  if (t.isF64())
+    return Layout{8, 8};
+  if (isa<LLVM::LLVMPointerType>(t))
+    return Layout{8, 8};
+  if (auto a = dyn_cast<LLVM::LLVMArrayType>(t)) {
+    std::optional<Layout> e = layoutOf(a.getElementType());
+    if (!e)
+      return std::nullopt;
+    return Layout{e->size * a.getNumElements(), e->align};
+  }
+  if (auto s = dyn_cast<LLVM::LLVMStructType>(t)) {
+    if (s.isPacked() || s.isOpaque())
+      return std::nullopt;
+    uint64_t size = 0, align = 1;
+    for (Type field : s.getBody()) {
+      std::optional<Layout> f = layoutOf(field);
+      if (!f)
+        return std::nullopt;
+      size = llvm::alignTo(size, f->align) + f->size;
+      align = std::max(align, f->align);
+    }
+    return Layout{llvm::alignTo(size, align), align};
+  }
+  return std::nullopt;
+}
+
+// A number or a pointer inside a struct, at its byte offset.
+struct Leaf {
+  uint64_t offset;
+  Type type;
+};
+
+void leavesOf(Type t, uint64_t at, llvm::SmallVectorImpl<Leaf> &out) {
+  if (auto a = dyn_cast<LLVM::LLVMArrayType>(t)) {
+    uint64_t step = layoutOf(a.getElementType())->size;
+    for (uint64_t i = 0; i < a.getNumElements(); ++i)
+      leavesOf(a.getElementType(), at + i * step, out);
+    return;
+  }
+  if (auto s = dyn_cast<LLVM::LLVMStructType>(t)) {
+    uint64_t offset = 0;
+    for (Type field : s.getBody()) {
+      Layout f = *layoutOf(field);
+      offset = llvm::alignTo(offset, f.align);
+      leavesOf(field, at + offset, out);
+      offset += f.size;
+    }
+    return;
+  }
+  out.push_back({at, t});
+}
+
+// A part of a struct that goes in one register, at its byte offset.
+struct Piece {
+  Type type;
+  uint64_t offset;
+};
+
+// How one struct goes to or from a C function.
+struct Plan {
+  // In memory: `byval` on x86-64, a pointer to a copy on AArch64, and `sret`
+  // for a result. Else in the registers of `pieces`.
+  bool inMemory = false;
+  llvm::SmallVector<Piece, 2> pieces;
+  // The integer and float registers that `pieces` need.
+  unsigned ints = 0, floats = 0;
+};
+
+// The System V plan for a struct of layout `l`, or nothing when the struct
+// holds a type that the pass does not model.
+std::optional<Plan> x86Plan(Type t, Layout l) {
+  Plan plan;
+  if (l.size > 16) {
+    plan.inMemory = true;
+    return plan;
+  }
+  llvm::SmallVector<Leaf> leaves;
+  leavesOf(t, 0, leaves);
+  MLIRContext *ctx = t.getContext();
+  for (uint64_t lo = 0; lo < l.size; lo += 8) {
+    uint64_t hi = std::min(lo + 8, l.size);
+    bool any = false, integer = false;
+    unsigned f32s = 0, f64s = 0;
+    for (const Leaf &leaf : leaves) {
+      uint64_t end = leaf.offset + layoutOf(leaf.type)->size;
+      if (leaf.offset >= hi || end <= lo)
+        continue;
+      any = true;
+      if (leaf.type.isF32())
+        ++f32s;
+      else if (leaf.type.isF64())
+        ++f64s;
+      else if (isa<FloatType>(leaf.type))
+        return std::nullopt;
+      else
+        integer = true;
+    }
+    if (!any)
+      return std::nullopt;
+    Type piece;
+    if (integer) {
+      piece = IntegerType::get(ctx, (hi - lo) * 8);
+      ++plan.ints;
+    } else {
+      if (f64s)
+        piece = Float64Type::get(ctx);
+      else if (f32s == 1)
+        piece = Float32Type::get(ctx);
+      else
+        piece = VectorType::get({2}, Float32Type::get(ctx));
+      ++plan.floats;
+    }
+    plan.pieces.push_back({piece, lo});
+  }
+  return plan;
+}
+
+// The AAPCS64 plan for a struct of layout `l`.
+std::optional<Plan> aarch64Plan(Type t, Layout l) {
+  Plan plan;
+  MLIRContext *ctx = t.getContext();
+  llvm::SmallVector<Leaf> leaves;
+  leavesOf(t, 0, leaves);
+  Type first = leaves.empty() ? Type() : leaves.front().type;
+  bool sameFloats =
+      first && isa<FloatType>(first) && leaves.size() <= 4 &&
+      llvm::all_of(leaves,
+                   [&](const Leaf &leaf) { return leaf.type == first; }) &&
+      leaves.size() * layoutOf(first)->size == l.size;
+  if (sameFloats) {
+    plan.pieces.push_back({LLVM::LLVMArrayType::get(first, leaves.size()), 0});
+    plan.floats = leaves.size();
+    return plan;
+  }
+  if (l.size > 16) {
+    plan.inMemory = true;
+    return plan;
+  }
+  Type piece;
+  if (l.align == 16)
+    piece = IntegerType::get(ctx, 128);
+  else if (l.size <= 8)
+    piece = IntegerType::get(ctx, 64);
+  else
+    piece = LLVM::LLVMArrayType::get(IntegerType::get(ctx, 64), 2);
+  plan.pieces.push_back({piece, 0});
+  plan.ints = l.size > 8 ? 2 : 1;
+  return plan;
+}
+
+// How one parameter of a C function changes.
+struct Param {
+  enum Kind { Same, Pieces, Memory } kind = Same;
+  Type type; // the struct, for Pieces and Memory
+  Layout layout{0, 0};
+  Plan plan;
+};
+
+struct CAbiPass : public PassWrapper<CAbiPass, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(CAbiPass)
+
+  llvm::StringRef getArgument() const override { return "vx-c-abi"; }
+
+  llvm::StringRef getDescription() const override {
+    return "Passes the structs of calls to C functions as the C ABI of the "
+           "target says";
+  }
+
+  llvm::Triple triple;
+
+  std::optional<Plan> planFor(Type t, Layout l) {
+    if (triple.getArch() == llvm::Triple::x86_64)
+      return x86Plan(t, l);
+    return aarch64Plan(t, l);
+  }
+
+  // A stack slot of `size` bytes in the first block of the function that
+  // holds `at`. The first block keeps it a frame slot inside a loop too.
+  Value slot(Operation *at, uint64_t size, uint64_t align) {
+    return slot(at->getParentOfType<LLVM::LLVMFuncOp>(), size, align);
+  }
+
+  Value slot(LLVM::LLVMFuncOp func, uint64_t size, uint64_t align) {
+    Block &entry = func.getBody().front();
+    OpBuilder b(&entry, entry.begin());
+    Location loc = func.getLoc();
+    MLIRContext *ctx = func.getContext();
+    Value one = LLVM::ConstantOp::create(b, loc, IntegerType::get(ctx, 64), 1);
+    Type bytes = LLVM::LLVMArrayType::get(IntegerType::get(ctx, 8), size);
+    return LLVM::AllocaOp::create(b, loc, LLVM::LLVMPointerType::get(ctx),
+                                  bytes, one, align);
+  }
+
+  // The body of a function that C calls. It gets the C parameters, builds
+  // each struct from them at its start, and gives a struct result back as C
+  // expects it.
+  void rewriteBody(LLVM::LLVMFuncOp func, const Param &ret,
+                   llvm::ArrayRef<Param> params) {
+    Block &entry = func.getBody().front();
+    Location loc = func.getLoc();
+    MLIRContext *ctx = func.getContext();
+    Type ptr = LLVM::LLVMPointerType::get(ctx);
+    // The new arguments go after the old ones, and then the old ones go.
+    Value sret;
+    if (ret.kind == Param::Memory)
+      sret = entry.addArgument(ptr, loc);
+    OpBuilder b(&entry, entry.begin());
+    for (auto [i, p] : llvm::enumerate(params)) {
+      BlockArgument old = entry.getArgument(i);
+      switch (p.kind) {
+      case Param::Same:
+        old.replaceAllUsesWith(entry.addArgument(old.getType(), old.getLoc()));
+        break;
+      case Param::Memory:
+        old.replaceAllUsesWith(LLVM::LoadOp::create(
+            b, loc, p.type, entry.addArgument(ptr, loc), p.layout.align));
+        break;
+      case Param::Pieces: {
+        uint64_t align = std::max<uint64_t>(p.layout.align, 8);
+        Value copy = slot(func, llvm::alignTo(p.layout.size, 8), align);
+        for (const Piece &piece : p.plan.pieces)
+          LLVM::StoreOp::create(b, loc, entry.addArgument(piece.type, loc),
+                                at(b, loc, copy, piece.offset));
+        old.replaceAllUsesWith(
+            LLVM::LoadOp::create(b, loc, p.type, copy, align));
+        break;
+      }
+      }
+    }
+    entry.eraseArguments(0, params.size());
+    if (ret.kind == Param::Same)
+      return;
+    llvm::SmallVector<LLVM::ReturnOp> returns;
+    func.walk([&](LLVM::ReturnOp r) { returns.push_back(r); });
+    for (LLVM::ReturnOp r : returns) {
+      OpBuilder rb(r);
+      Location rloc = r.getLoc();
+      Value value = r.getArg();
+      if (ret.kind == Param::Memory) {
+        LLVM::StoreOp::create(rb, rloc, value, sret, ret.layout.align);
+        LLVM::ReturnOp::create(rb, rloc, ValueRange{});
+        r.erase();
+        continue;
+      }
+      uint64_t align = std::max<uint64_t>(ret.layout.align, 8);
+      Value back = slot(func, llvm::alignTo(ret.layout.size, 8), align);
+      LLVM::StoreOp::create(rb, rloc, value, back, align);
+      llvm::SmallVector<Value, 2> parts;
+      llvm::SmallVector<Type, 2> types;
+      for (const Piece &piece : ret.plan.pieces) {
+        parts.push_back(LLVM::LoadOp::create(rb, rloc, piece.type,
+                                             at(rb, rloc, back, piece.offset)));
+        types.push_back(piece.type);
+      }
+      Value out = parts.front();
+      if (parts.size() > 1) {
+        out = LLVM::PoisonOp::create(
+            rb, rloc, LLVM::LLVMStructType::getLiteral(ctx, types));
+        for (auto [i, part] : llvm::enumerate(parts))
+          out = LLVM::InsertValueOp::create(
+              rb, rloc, out, part,
+              llvm::ArrayRef<int64_t>{static_cast<int64_t>(i)});
+      }
+      LLVM::ReturnOp::create(rb, rloc, out);
+      r.erase();
+    }
+  }
+
+  Value at(OpBuilder &b, Location loc, Value base, uint64_t offset) {
+    if (offset == 0)
+      return base;
+    MLIRContext *ctx = b.getContext();
+    return LLVM::GEPOp::create(
+        b, loc, LLVM::LLVMPointerType::get(ctx), IntegerType::get(ctx, 8), base,
+        llvm::ArrayRef<LLVM::GEPArg>{static_cast<int32_t>(offset)});
+  }
+
+  LogicalResult rewrite(LLVM::LLVMFuncOp func,
+                        llvm::ArrayRef<LLVM::CallOp> calls) {
+    MLIRContext *ctx = func.getContext();
+    LLVM::LLVMFunctionType type = func.getFunctionType();
+    Type ptr = LLVM::LLVMPointerType::get(ctx);
+    Type i64 = IntegerType::get(ctx, 64);
+    Type result = type.getReturnType();
+    bool structs = isa<LLVM::LLVMStructType>(result) ||
+                   llvm::any_of(type.getParams(), [](Type t) {
+                     return isa<LLVM::LLVMStructType>(t);
+                   });
+    if (!structs)
+      return success();
+    if (triple.isOSWindows() || (triple.getArch() != llvm::Triple::x86_64 &&
+                                 triple.getArch() != llvm::Triple::aarch64))
+      return func.emitError("this compiler cannot pass a struct by value to "
+                            "the C function `")
+             << func.getSymName() << "` on " << triple.str();
+    auto refuse = [&](Type t) {
+      return func.emitError("this compiler cannot pass the struct ")
+             << t << " by value to the C function `" << func.getSymName()
+             << "`, because the C ABI of one of its fields is not modelled";
+    };
+
+    // The result.
+    Param ret;
+    if (isa<LLVM::LLVMStructType>(result)) {
+      std::optional<Layout> l = layoutOf(result);
+      if (!l || l->size == 0)
+        return refuse(result);
+      std::optional<Plan> plan = planFor(result, *l);
+      if (!plan)
+        return refuse(result);
+      ret = {plan->inMemory ? Param::Memory : Param::Pieces, result, *l, *plan};
+    }
+
+    // The parameters. System V passes a struct in memory when the registers
+    // that are left cannot hold all of it.
+    unsigned freeInts = 6, freeFloats = 8;
+    if (ret.kind == Param::Memory)
+      --freeInts;
+    auto take = [](unsigned &free, unsigned n) { free -= std::min(free, n); };
+    llvm::SmallVector<Param> params;
+    for (Type t : type.getParams()) {
+      Param p;
+      if (isa<LLVM::LLVMStructType>(t)) {
+        std::optional<Layout> l = layoutOf(t);
+        if (!l || l->size == 0)
+          return refuse(t);
+        std::optional<Plan> plan = planFor(t, *l);
+        if (!plan)
+          return refuse(t);
+        bool fits = plan->ints <= freeInts && plan->floats <= freeFloats;
+        if (triple.getArch() == llvm::Triple::x86_64 && !fits)
+          plan->inMemory = true;
+        p = {plan->inMemory ? Param::Memory : Param::Pieces, t, *l, *plan};
+        if (!plan->inMemory) {
+          take(freeInts, plan->ints);
+          take(freeFloats, plan->floats);
+        }
+      } else if (isa<FloatType, VectorType>(t)) {
+        take(freeFloats, 1);
+      } else if (auto i = dyn_cast<IntegerType>(t)) {
+        take(freeInts, i.getWidth() > 64 ? 2 : 1);
+      } else if (isa<LLVM::LLVMPointerType>(t)) {
+        take(freeInts, 1);
+      }
+      params.push_back(p);
+    }
+
+    // The new declaration.
+    llvm::SmallVector<Type> newParams;
+    llvm::SmallVector<Attribute> newAttrs;
+    auto empty = DictionaryAttr::get(ctx);
+    auto memoryAttrs = [&](llvm::StringRef kind, Type t, uint64_t align) {
+      return DictionaryAttr::get(
+          ctx, {NamedAttribute(StringAttr::get(ctx, kind), TypeAttr::get(t)),
+                NamedAttribute(
+                    StringAttr::get(ctx, LLVM::LLVMDialect::getAlignAttrName()),
+                    IntegerAttr::get(i64, align))});
+    };
+    if (ret.kind == Param::Memory) {
+      newParams.push_back(ptr);
+      newAttrs.push_back(memoryAttrs(LLVM::LLVMDialect::getStructRetAttrName(),
+                                     result, ret.layout.align));
+    }
+    for (auto [i, p] : llvm::enumerate(params)) {
+      switch (p.kind) {
+      case Param::Same:
+        newParams.push_back(type.getParams()[i]);
+        newAttrs.push_back(func.getArgAttrDict(i) ? func.getArgAttrDict(i)
+                                                  : empty);
+        break;
+      case Param::Pieces:
+        for (const Piece &piece : p.plan.pieces) {
+          newParams.push_back(piece.type);
+          newAttrs.push_back(empty);
+        }
+        break;
+      case Param::Memory:
+        newParams.push_back(ptr);
+        if (triple.getArch() == llvm::Triple::x86_64)
+          newAttrs.push_back(
+              memoryAttrs(LLVM::LLVMDialect::getByValAttrName(), p.type,
+                          std::max<uint64_t>(p.layout.align, 8)));
+        else
+          newAttrs.push_back(empty);
+        break;
+      }
+    }
+    Type newResult = result;
+    if (ret.kind == Param::Memory) {
+      newResult = LLVM::LLVMVoidType::get(ctx);
+    } else if (ret.kind == Param::Pieces) {
+      llvm::SmallVector<Type, 2> pieces;
+      for (const Piece &piece : ret.plan.pieces)
+        pieces.push_back(piece.type);
+      newResult = pieces.size() == 1
+                      ? pieces.front()
+                      : LLVM::LLVMStructType::getLiteral(ctx, pieces);
+    }
+    func.setFunctionTypeAttr(TypeAttr::get(
+        LLVM::LLVMFunctionType::get(newResult, newParams, type.isVarArg())));
+    func.setArgAttrsAttr(ArrayAttr::get(ctx, newAttrs));
+    if (ret.kind != Param::Same)
+      func.setResAttrsAttr(nullptr);
+    if (!func.isExternal())
+      rewriteBody(func, ret, params);
+
+    // Each call.
+    for (LLVM::CallOp call : calls) {
+      OpBuilder b(call);
+      Location loc = call.getLoc();
+      llvm::SmallVector<Value> args;
+      Value sret;
+      if (ret.kind == Param::Memory) {
+        sret = slot(call, ret.layout.size,
+                    std::max<uint64_t>(ret.layout.align, 8));
+        args.push_back(sret);
+      }
+      auto operands = call.getArgOperands();
+      for (auto [i, arg] : llvm::enumerate(operands)) {
+        if (i >= params.size()) {
+          if (isa<LLVM::LLVMStructType>(arg.getType()))
+            return call.emitError("this compiler cannot pass a struct as a "
+                                  "variadic argument of a C function");
+          args.push_back(arg);
+          continue;
+        }
+        const Param &p = params[i];
+        if (p.kind == Param::Same) {
+          args.push_back(arg);
+          continue;
+        }
+        uint64_t align = std::max<uint64_t>(p.layout.align, 8);
+        Value copy = slot(call, llvm::alignTo(p.layout.size, 8), align);
+        LLVM::StoreOp::create(b, loc, arg, copy, align);
+        if (p.kind == Param::Memory) {
+          args.push_back(copy);
+          continue;
+        }
+        for (const Piece &piece : p.plan.pieces)
+          args.push_back(LLVM::LoadOp::create(b, loc, piece.type,
+                                              at(b, loc, copy, piece.offset)));
+      }
+      auto newCall = LLVM::CallOp::create(b, loc, func, args);
+      if (ret.kind == Param::Memory) {
+        b.setInsertionPointAfter(newCall);
+        call.getResult().replaceAllUsesWith(
+            LLVM::LoadOp::create(b, loc, result, sret, ret.layout.align));
+      } else if (ret.kind == Param::Pieces) {
+        b.setInsertionPointAfter(newCall);
+        uint64_t align = std::max<uint64_t>(ret.layout.align, 8);
+        Value back = slot(call, llvm::alignTo(ret.layout.size, 8), align);
+        if (ret.plan.pieces.size() == 1) {
+          LLVM::StoreOp::create(b, loc, newCall.getResult(), back, align);
+        } else {
+          for (auto [i, piece] : llvm::enumerate(ret.plan.pieces)) {
+            Value part = LLVM::ExtractValueOp::create(
+                b, loc, newCall.getResult(),
+                llvm::ArrayRef<int64_t>{static_cast<int64_t>(i)});
+            LLVM::StoreOp::create(b, loc, part, at(b, loc, back, piece.offset));
+          }
+        }
+        call.getResult().replaceAllUsesWith(
+            LLVM::LoadOp::create(b, loc, result, back, align));
+      } else if (call.getNumResults()) {
+        call.getResult().replaceAllUsesWith(newCall.getResult());
+      }
+      call.erase();
+    }
+    return success();
+  }
+
+  void runOnOperation() override {
+    ModuleOp module = getOperation();
+    auto named = module->getAttrOfType<StringAttr>(
+        LLVM::LLVMDialect::getTargetTripleAttrName());
+    triple = llvm::Triple(named ? named.str() : llvm::sys::getProcessTriple());
+    llvm::StringMap<llvm::SmallVector<LLVM::CallOp>> callsTo;
+    module.walk([&](LLVM::CallOp call) {
+      if (auto callee = call.getCallee())
+        callsTo[*callee].push_back(call);
+    });
+    for (auto func :
+         llvm::make_early_inc_range(module.getOps<LLVM::LLVMFuncOp>())) {
+      if (!func->removeAttr("vx.c_abi"))
+        continue;
+      if (failed(rewrite(func, callsTo.lookup(func.getSymName()))))
+        return signalPassFailure();
+    }
+  }
+};
+
+} // namespace
+
+namespace mlir {
+namespace vx {
+std::unique_ptr<Pass> createCAbiPass() { return std::make_unique<CAbiPass>(); }
+} // namespace vx
+} // namespace mlir

@@ -387,6 +387,13 @@ impl FnEmit<'_> {
         );
         self.body +=
             &format!("  {nm} = builtin.unrealized_conversion_cast {fc} : {fnty} to !llvm.ptr\n");
+        // A C function has no body here, so the module declares it, as for a call.
+        let ret = if ret == "()" {
+            String::new()
+        } else {
+            ret.clone()
+        };
+        self.calls.push((callee.name.clone(), params.clone(), ret));
         self.names[idx] = nm;
         self.ptr_of[idx] = true;
         Ok(())

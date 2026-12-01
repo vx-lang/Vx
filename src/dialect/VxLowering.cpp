@@ -15012,9 +15012,11 @@ struct BoundedInlinerPass
 namespace mlir {
 namespace vx {
 std::unique_ptr<Pass> createExpandNarrowFloatsPass();
+std::unique_ptr<Pass> createCAbiPass();
 
 void registerVxPasses() {
   mlir::registerPass(createExpandNarrowFloatsPass);
+  mlir::registerPass(createCAbiPass);
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return std::make_unique<ConvertVxToStandardPass>();
   });

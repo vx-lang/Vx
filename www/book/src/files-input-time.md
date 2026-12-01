@@ -38,7 +38,7 @@ program gets the length before it prints `greeting`.
 
 `String::from_literal("hello")` needs no `unsafe`, because the compiler makes each string literal
 and knows that it is a C string. Its argument must be a string literal, or a `let` without `mut`
-whose value is a string literal. The compiler refuses any other pointer (E3073). For such a
+whose value is a string literal. The compiler refuses any other pointer (E3074). For such a
 pointer, `String::from_c_str` makes the copy, and that call is `unsafe`.
 
 A string literal is its bytes and a NUL at the end, and the compiler knows how many bytes it has.
