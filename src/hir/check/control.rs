@@ -615,6 +615,7 @@ impl<'a> TypeChecker<'a> {
         let borrows_before_cond = self.borrow.snapshot();
         let cond_ty =
             self.check_head_of_branches(branch_uses, |c| c.check_expr_type(&mut if_expr.cond));
+        self.check_frame_escape_of_a_condition(&if_expr.cond);
         self.end_unheld_borrows_since(&borrows_before_cond);
         self.current_assignment_target = target;
         if cond_ty != Type::Scalar(ElementType::Bool) {

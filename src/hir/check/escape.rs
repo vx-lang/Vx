@@ -76,6 +76,14 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// The calls in the condition of an `if`. They are checked before the borrows of the
+    /// condition end, because a call can store a reference that must stay borrowed.
+    pub(crate) fn check_frame_escape_of_a_condition(&mut self, cond: &Expr) {
+        if !self.speculating {
+            self.check_escape_in_calls(cond);
+        }
+    }
+
     /// The escape checks for `lhs = rhs`. Returns the local that now holds a value pointing
     /// into a block, if there is one.
     fn check_store_escape(
@@ -643,6 +651,10 @@ impl<'a> TypeChecker<'a> {
     /// `&mut` reaches holds the borrows of the other arguments: `set_r(&mut h, &y)` and
     /// `v.push(&y)` leave `h` and `v` borrowing `y`. An argument that `kept` says no for, whose
     /// parameter says `!keeps`, is stored nowhere.
+    ///
+    /// When the `&mut` is a reference parameter `h`, the store lands in memory of the caller.
+    /// The caller can read it after this function returns, so the borrows that `h` gets here
+    /// last until then.
     fn hold_borrows_a_call_may_store(
         &mut self,
         all: &[&Expr],
@@ -659,30 +671,64 @@ impl<'a> TypeChecker<'a> {
             if !self.type_can_hold_reference(&target) {
                 continue;
             }
-            // Through a reference, the store lands in memory this function does not own.
             let Some((holder, through_deref)) = Self::place_root_through(arg) else {
                 continue;
             };
             let borrows_the_variable =
                 matches!(arg, Expr::Borrow(b) if matches!(&*b.expr, Expr::Identifier(_)));
-            if through_deref || (!borrows_the_variable && self.is_reference_variable(&holder)) {
+            let through_reference =
+                through_deref || (!borrows_the_variable && self.is_reference_variable(&holder));
+            let for_caller = through_reference
+                && self
+                    .borrow
+                    .current_params
+                    .contains_key(holder.as_ref() as &str);
+            // Through a local reference, the store lands in a variable that is not tracked here.
+            if through_reference && !for_caller {
                 continue;
             }
             let depth = self.scope_depth_of(&holder);
+            let held = |is_mut: bool, path: Vec<String>| crate::hir::env::BorrowRecord {
+                is_mut,
+                scope_depth: depth,
+                borrower_name: Some(holder.to_string()),
+                path,
+                carried_from: None,
+            };
             for (j, other) in all.iter().enumerate() {
                 if j == i || !kept(j) {
                     continue;
                 }
+                // A number or a `bool` carries no reference.
+                if matches!(self.check_expr_type_probe(other), Type::Scalar(_)) {
+                    continue;
+                }
                 let mut made = Vec::new();
-                crate::syntax::visit_expr(other, &mut |e| {
-                    if let Expr::Borrow(b) = e {
-                        made.push(((*b.expr).clone(), b.is_mut));
+                // A `&mut` variable that the argument reads, as in `v.get_ref(0)`: the call can
+                // store a reference to what `v` points at.
+                let mut read: Vec<String> = Vec::new();
+                crate::syntax::visit_expr(other, &mut |e| match e {
+                    Expr::Borrow(b) => made.push(((*b.expr).clone(), b.is_mut)),
+                    Expr::Identifier(id) => {
+                        let is_mut_ref = matches!(
+                            self.lookup(id.name.as_ref()).map(|(t, _)| t),
+                            Some(Type::Borrow { is_mut: true, .. })
+                        );
+                        let name = id.name.to_string();
+                        if is_mut_ref && name != holder.as_ref() && !read.contains(&name) {
+                            read.push(name);
+                        }
                     }
+                    _ => {}
                 });
                 let mut passed_on: Vec<String> = Vec::new();
                 if let Expr::Identifier(id) = other {
                     passed_on.push(id.name.to_string());
                 }
+                let mut records: Vec<(String, crate::hir::env::BorrowRecord)> = read
+                    .into_iter()
+                    .map(|var| (var, held(false, Vec::new())))
+                    .collect();
                 for (place, is_mut) in made {
                     let Some((base, path)) = Self::extract_base_and_path(&place) else {
                         continue;
@@ -695,16 +741,13 @@ impl<'a> TypeChecker<'a> {
                         passed_on.push(base);
                         continue;
                     }
-                    self.borrow.record(
-                        &base,
-                        crate::hir::env::BorrowRecord {
-                            is_mut,
-                            scope_depth: depth,
-                            borrower_name: Some(holder.to_string()),
-                            path,
-                            carried_from: None,
-                        },
-                    );
+                    records.push((base, held(is_mut, path)));
+                }
+                if for_caller && !records.is_empty() {
+                    self.borrow.held_until_return.insert(holder.to_string());
+                }
+                for (base, record) in records {
+                    self.borrow.record(&base, record);
                 }
                 for var in passed_on {
                     if var != holder.as_ref() {
@@ -855,9 +898,14 @@ impl<'a> TypeChecker<'a> {
             .map(|(_, t)| t.substitute(&mapping))
     }
 
-    /// The sub-expressions whose values make up `expr`'s value. Blocks are not entered.
+    /// The sub-expressions that `expr` evaluates as parts of itself: the parts of a value, and
+    /// the operands of an operator. Blocks are not entered.
     fn value_parts(expr: &Expr) -> Vec<&Expr> {
         match expr {
+            Expr::BinaryOp(o) => vec![&*o.lhs, &*o.rhs],
+            Expr::RelationalOp(o) => vec![&*o.lhs, &*o.rhs],
+            Expr::LogicalOp(o) => vec![&*o.lhs, &*o.rhs],
+            Expr::UnaryOp(o) => vec![&*o.expr],
             Expr::StructInit(s) => s.fields.iter().map(|(_, e)| e).collect(),
             Expr::EnumVariant(v) => v.payload.iter().flatten().collect(),
             Expr::MemberAccess(m) => vec![&*m.base],

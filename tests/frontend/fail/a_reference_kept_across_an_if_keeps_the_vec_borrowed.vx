@@ -57,7 +57,34 @@ fn a_reference_that_the_if_gives_a_let() -> i64 {
   return *r;
 }
 
-// CHECK: 3 error(s) emitted
+fn sum(v : &Vec<i64>) -> i64 {
+  let mut total = 0i64;
+  for i in 0..v.len() {
+    total += v[i];
+  }
+  return total;
+}
+
+// The task still reads `v` when the body of the outer `if` runs.
+fn a_task_that_the_condition_starts() -> i64 {
+  let mut v = one();
+  return tasks {
+    if (if v.len() > 0 {
+      let t = spawn {
+        sum(&v)
+      };
+      true
+    } else {
+      false
+    }) {
+      // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:9: Cannot borrow 'v' as mutable
+      v.push(6i64);
+    }
+    1i64
+  };
+}
+
+// CHECK: 4 error(s) emitted
 fn main() -> i32 {
   return 0;
 }

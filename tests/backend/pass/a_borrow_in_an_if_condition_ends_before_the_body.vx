@@ -16,6 +16,8 @@
 // CHECK-NEXT: {{^}}clone 2{{$}}
 // CHECK-NEXT: {{^}}while 3{{$}}
 // CHECK-NEXT: {{^}}method 1{{$}}
+// CHECK-NEXT: {{^}}number 0 2{{$}}
+// CHECK-NEXT: {{^}}total 5 2{{$}}
 import std::vec;
 
 fn one() -> Vec<i64> {
@@ -99,6 +101,42 @@ fn change_in_a_method() -> void {
   println!("method {}", *b.value.get_ref(0));
 }
 
+struct Holder {
+  r : &i64,
+}
+
+fn is_above(h : &mut Holder, n : i32) -> bool {
+  return n > 0 && *h.r == 0i64;
+}
+
+fn add_to(total : &mut i64, x : &i64) -> bool {
+  *total = *total + *x;
+  return true;
+}
+
+// The call gets a number, and a number carries no reference into `v`.
+fn change_after_a_call_that_gets_a_number() -> void {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  if is_above(&mut h, v.len()) {
+    v.push(6i64);
+  }
+  println!("number {} {}", *h.r, v.len());
+}
+
+// An `i64` cannot hold a reference, so the call stores nothing in `total`.
+fn change_after_a_call_that_cannot_store_a_reference() -> void {
+  let mut v = one();
+  let mut total = 0i64;
+  if add_to(&mut total, v.get_ref(0)) {
+    v.push(6i64);
+  }
+  println!("total {} {}", total, v.len());
+}
+
 fn main() -> i32 {
   change_in_an_if();
   change_in_an_else();
@@ -106,5 +144,7 @@ fn main() -> i32 {
   change_after_a_clone_in_the_condition();
   change_in_a_while();
   change_in_a_method();
+  change_after_a_call_that_gets_a_number();
+  change_after_a_call_that_cannot_store_a_reference();
   return 0;
 }
