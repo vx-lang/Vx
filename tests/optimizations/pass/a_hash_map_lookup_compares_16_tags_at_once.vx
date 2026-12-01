@@ -1,0 +1,40 @@
+//===- a_hash_map_lookup_compares_16_tags_at_once.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `HashMap` lookup compares the 7 bits of the hash with the control bytes of a group of 16
+// slots in one vector compare. In a loop that counts keys, the lookup is part of the loop, and
+// only the insert of a new key is a call.
+//
+// RUN: vxc %s -O3 --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | opt -passes='default<O3>' -S | FileCheck %s
+// CHECK-LABEL: define {{.*}} @count_keys(
+// CHECK-NOT: call {{.*}}get_or_insert
+// CHECK: [[TAGS:%[0-9]+]] = shufflevector <16 x i8>
+// CHECK: icmp eq <16 x i8> %{{[0-9]+}}, [[TAGS]]
+// CHECK-NOT: call {{.*}}get_or_insert
+// CHECK: call {{.*}}put_new
+// CHECK-NOT: call {{.*}}get_or_insert
+// CHECK: {{^}}}
+import std::hash_map;
+import std::vec;
+
+fn count_keys(keys : &Vec<u32>) -> i32 {
+  let mut m = HashMap<u32, i32>::new();
+  for i in 0..keys.len() {
+    let c = m.get_or_insert(keys[i], 0);
+    *c = *c + 1;
+  }
+  return m.len();
+}
+
+fn main() -> i32 {
+  let mut keys = Vec<u32>::new();
+  for i in 0..100 {
+    keys.push((i % 7) as u32);
+  }
+  print(count_keys(&keys));
+  return 0;
+}
