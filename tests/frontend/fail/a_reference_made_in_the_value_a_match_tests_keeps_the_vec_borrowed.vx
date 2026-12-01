@@ -12,6 +12,7 @@
 // - An arm uses the reference that the tested value holds.
 // - The `match` drops a `Guard` from the tested value after the arms, and its `drop` reads `v`.
 // - The tested value makes `x` point into `v`, and an arm reads `x`.
+// - The tested value is a row of a tensor, which points into the tensor.
 //
 // RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 import std::vec;
@@ -177,7 +178,24 @@ fn a_variable_that_the_tested_value_points_into_the_vec() -> i64 {
   return *x;
 }
 
-// CHECK: 7 error(s) emitted
+fn change(_t : &mut Tensor<i32, [2, 2]>) -> void {}
+
+fn view(t : &Tensor<i32, [2, 2]>) -> &Tensor<i32, [2, 2]> {
+  return t;
+}
+
+fn a_row_of_a_tensor() -> i32 {
+  let mut t = Tensor<i32, [2, 2]>::new();
+  match view(&t)[0] {
+    row => {
+      // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:14: Cannot borrow 't' as mutable
+      change(&mut t);
+      return row[0];
+    }
+  }
+}
+
+// CHECK: 8 error(s) emitted
 fn main() -> i32 {
   return 0;
 }

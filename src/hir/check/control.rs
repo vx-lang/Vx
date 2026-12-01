@@ -597,16 +597,17 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// Ends the borrows made since `before` by `tested`, the value that a `match` tests, of type
-    /// `ty`. An arm can use a reference in that value, as in `match get(&s) { Held::R(r) => .. }`.
+    /// `ty`. An arm can use a reference in that value, as in `match get(&s) { Held::R(r) => .. }`,
+    /// and a row of a tensor points into its owner. So the value must be a number or a `bool`.
     /// The `match` drops a temporary of it, as in `match make(&v).first()`, after the arms. So
-    /// the borrows end only when neither can hold a reference.
+    /// no such temporary can hold a reference either.
     fn end_borrows_of_a_tested_value(
         &mut self,
         tested: &Expr,
         ty: &Type,
         before: &HashMap<crate::symbol::Symbol, Vec<crate::hir::env::BorrowRecord>>,
     ) {
-        if self.type_can_hold_reference(ty) {
+        if !matches!(ty, Type::Scalar(e) if !matches!(e, ElementType::Generic(_))) {
             return;
         }
         let mut made = Vec::new();
