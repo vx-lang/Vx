@@ -7,6 +7,8 @@
 //===----------------------------------------------------------------------===//
 // An i32 range keeps its signed bounds when the loop counter becomes an i32.
 // LLVM can then remove the helper's redundant check.
+// Only LEGACY tests the legacy code generator change. Its OPT and VECTOR checks
+// also pass without this change.
 //
 // REQUIRES: flat-codegen
 // REQUIRES: x86_64
