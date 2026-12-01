@@ -180,6 +180,20 @@ fn main() -> i32 {
 ");
   // `3x + 5y = 1` has rational solutions in the box, such as `x = 1/3, y = 0`, and no integer one.
   // CHECK-NEXT: {{^}}unsat{{$}}
+  run(&mut s, "(push 1)
+(assert (= (+ (* 0 x) y) 7))
+(check-sat)
+(get-value (y))
+(pop 1)
+(push 1)
+(assert (>= (* 0 x) 1))
+(check-sat)
+(pop 1)
+");
+  // A product by 0 has no term in the sum. So `0x + y = 7` gives `y = 7`, and `0x >= 1` is false.
+  // CHECK-NEXT: {{^}}sat{{$}}
+  // CHECK-NEXT: {{^}}((y 7)){{$}}
+  // CHECK-NEXT: {{^}}unsat{{$}}
   run(&mut s, "(set-option :produce-proofs true)
 (push 1)
 (assert (< x 0))

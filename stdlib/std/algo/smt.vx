@@ -41,9 +41,9 @@
 //   Int constants is a constant. An Int `ite` whose condition is `true` or `false` is the branch
 //   that it picks. A `mod` or `div` by 0 stays.
 // - Each Int term is a linear sum of integer variables plus a constant, made from its arguments
-//   left to right. An Int name gets a new variable when the translation first meets it. The
-//   integer variables and the rows of the simplex are its variables, from 0, in the order they
-//   are made.
+//   left to right. A sum has no term with the coefficient 0, and its variables are in order.
+//   An Int name gets a new variable when the translation first meets it. The integer variables
+//   and the rows of the simplex are its variables, from 0, in the order they are made.
 // - `(mod t k)` and `(div t k)` with the same `k` and the same sum `t` share the variables `q`
 //   and `r` of `t == k*q + r`, new when first met, `q` first. For a `k` that is not 0, four unit
 //   clauses follow: `t - k*q - r <= 0`, `t - k*q - r >= 0`, `r >= 0` and `r <= |k| - 1`.
@@ -2297,7 +2297,8 @@ impl Session {
     return s;
   }
 
-  // A new sum `ka * a + kb * b`, for the sums `a` and `b`. `b` can be -1 for no sum.
+  // A new sum `ka * a + kb * b`, for the sums `a` and `b`. `b` can be -1 for no sum. A term whose
+  // coefficient is 0 drops out.
   fn combine(self : &mut Session, a : i32, ka : &BigInt, b : i32, kb : &BigInt) -> i32 {
     let first = self.sum_var.len();
     let mut c = self.sum_const.get_ref(a).mul(ka);
@@ -2323,13 +2324,17 @@ impl Session {
       };
       if va < vb {
         let x = self.sum_coeff.get_ref(i).mul(ka);
-        self.sum_var.push(va);
-        self.sum_coeff.push(x);
+        if !x.is_zero() {
+          self.sum_var.push(va);
+          self.sum_coeff.push(x);
+        }
         i += 1;
       } else if vb < va {
         let x = self.sum_coeff.get_ref(j).mul(kb);
-        self.sum_var.push(vb);
-        self.sum_coeff.push(x);
+        if !x.is_zero() {
+          self.sum_var.push(vb);
+          self.sum_coeff.push(x);
+        }
         j += 1;
       } else {
         let x = self.sum_coeff.get_ref(i).mul(ka).add(&self.sum_coeff.get_ref(j).mul(kb));
