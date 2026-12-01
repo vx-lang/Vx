@@ -285,10 +285,11 @@ impl FnEmit<'_> {
                 .get(*r as usize)
                 .ok_or(crate::emitter_gap!())?
                 .clone();
-            let vt = mlir_scalar(&self.elem_at(*r).ok_or(crate::emitter_gap!())?)
-                .ok_or(crate::emitter_gap!())?;
+            let ve = self.elem_at(*r).ok_or(crate::emitter_gap!())?;
+            let vt = mlir_scalar(&ve).ok_or(crate::emitter_gap!())?;
+            let cast = crate::mlir_ty::index_cast_op(&ve);
             let ix = format!("%tai{idx}_{k}");
-            self.body += &format!("  {ix} = arith.index_cast {v} : {vt} to index\n");
+            self.body += &format!("  {ix} = {cast} {v} : {vt} to index\n");
             sizes.push(ix);
         }
         let sizes = sizes.join(", ");
@@ -991,12 +992,13 @@ impl FnEmit<'_> {
             .get(ins.operand2.0 as usize)
             .ok_or(crate::emitter_gap!())?
             .clone();
-        let kt = mlir_scalar(&self.elem_at(ins.operand2.0).ok_or(crate::emitter_gap!())?)
-            .ok_or(crate::emitter_gap!())?;
+        let ke = self.elem_at(ins.operand2.0).ok_or(crate::emitter_gap!())?;
+        let kt = mlir_scalar(&ke).ok_or(crate::emitter_gap!())?;
+        let kcast = crate::mlir_ty::index_cast_op(&ke);
         let ki = format!("%tdi{idx}");
         let d = format!("%tdd{idx}");
         let n = format!("%v{idx}");
-        self.body += &format!("  {ki} = arith.index_cast {k} : {kt} to index\n");
+        self.body += &format!("  {ki} = {kcast} {k} : {kt} to index\n");
         self.body += &format!("  {d} = memref.dim {t}, {ki} : {memty}\n");
         self.body += &format!("  {n} = arith.index_cast {d} : index to i32\n");
         self.names[idx] = n;
@@ -1112,8 +1114,9 @@ impl FnEmit<'_> {
             elem_of_gid(result_gid),
             ins.imm & 1 == 1,
         ) {
-            let imt = mlir_scalar(&self.elem_at(ins.operand2.0).ok_or(crate::emitter_gap!())?)
-                .ok_or(crate::emitter_gap!())?;
+            let ie = self.elem_at(ins.operand2.0).ok_or(crate::emitter_gap!())?;
+            let imt = mlir_scalar(&ie).ok_or(crate::emitter_gap!())?;
+            let icast = crate::mlir_ty::index_cast_op(&ie);
             let et = mlir_scalar(&e).ok_or(crate::emitter_gap!())?;
             let iname = self
                 .names
@@ -1122,7 +1125,7 @@ impl FnEmit<'_> {
                 .clone();
             let ic = format!("%ic{idx}");
             let n = format!("%v{idx}");
-            self.body += &format!("  {ic} = arith.index_cast {iname} : {imt} to index\n");
+            self.body += &format!("  {ic} = {icast} {iname} : {imt} to index\n");
             self.body += &format!("  {n} = vector.extract {base}[{ic}] : {et} from {vecty}\n");
             self.names[idx] = n;
             self.etypes[idx] = Some(e);
@@ -1134,15 +1137,16 @@ impl FnEmit<'_> {
             .ok_or(crate::emitter_gap!())?
             .clone()
             .ok_or(crate::emitter_gap!())?;
-        let imt = mlir_scalar(&self.elem_at(ins.operand2.0).ok_or(crate::emitter_gap!())?)
-            .ok_or(crate::emitter_gap!())?;
+        let ie = self.elem_at(ins.operand2.0).ok_or(crate::emitter_gap!())?;
+        let imt = mlir_scalar(&ie).ok_or(crate::emitter_gap!())?;
+        let icast = crate::mlir_ty::index_cast_op(&ie);
         let iname = self
             .names
             .get(ins.operand2.0 as usize)
             .ok_or(crate::emitter_gap!())?
             .clone();
         let ic = format!("%ic{idx}");
-        self.body += &format!("  {ic} = arith.index_cast {iname} : {imt} to index\n");
+        self.body += &format!("  {ic} = {icast} {iname} : {imt} to index\n");
 
         if let Some(e) = elem_of_gid(result_gid) {
             // Scalar element: a value read or a store place (works on a contiguous or a
@@ -1318,15 +1322,16 @@ impl FnEmit<'_> {
                 txt.to_string()
             }
         };
-        let imt = mlir_scalar(&self.elem_at(ins.operand2.0).ok_or(crate::emitter_gap!())?)
-            .ok_or(crate::emitter_gap!())?;
+        let ie = self.elem_at(ins.operand2.0).ok_or(crate::emitter_gap!())?;
+        let imt = mlir_scalar(&ie).ok_or(crate::emitter_gap!())?;
+        let icast = crate::mlir_ty::index_cast_op(&ie);
         let start = self
             .names
             .get(ins.operand2.0 as usize)
             .ok_or(crate::emitter_gap!())?
             .clone();
         let ic = format!("%ic{idx}");
-        self.body += &format!("  {ic} = arith.index_cast {start} : {imt} to index\n");
+        self.body += &format!("  {ic} = {icast} {start} : {imt} to index\n");
         let row_stride = if strides[0] == DYN_DIM {
             value(&strides[0], 2 + rank)
         } else {

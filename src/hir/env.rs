@@ -163,6 +163,9 @@ pub struct GlobalAstEnv<'a> {
     pub consts: HashMap<crate::symbol::Symbol, &'a crate::syntax::ConstDecl>,
     /// Where to report the code that a macro of another file wrote, by the file of the call.
     pub macro_call_sites: crate::diagnostic::MacroCallSites,
+    /// For each file, by expansion id less 1: the file whose privileges the names of that
+    /// expansion have, or `None` for the file itself. See `Program::macro_homes`.
+    pub macro_homes: HashMap<crate::symbol::Symbol, Vec<Option<crate::symbol::Symbol>>>,
     /// The files of the modules of `core` and `std`, which declare the built-in types.
     pub library_files: std::collections::HashSet<crate::symbol::Symbol>,
 }
@@ -198,6 +201,7 @@ impl<'a> GlobalAstEnv<'a> {
             transfer_cost_graph: crate::arch::TransferCostGraph::default(),
             consts: HashMap::new(),
             macro_call_sites: Default::default(),
+            macro_homes: HashMap::new(),
             library_files: Default::default(),
         };
         let mut macro_call_sites = HashMap::new();
@@ -213,6 +217,24 @@ impl<'a> GlobalAstEnv<'a> {
                 if module.macro_call_sites.iter().any(Option::is_some) {
                     macro_call_sites.insert(file.clone(), module.macro_call_sites.clone());
                 }
+            }
+        }
+        let files: HashMap<&crate::symbol::Symbol, &crate::symbol::Symbol> = (modules.iter())
+            .filter_map(|m| Some((&m.module_path, m.file.as_ref()?)))
+            .collect();
+        for module in modules {
+            let Some(file) = &module.file else {
+                continue;
+            };
+            if module.macro_homes.iter().any(Option::is_some) {
+                let homes = module.macro_homes.iter();
+                let homes =
+                    homes.map(|h| h.as_ref().and_then(|m| files.get(m)).map(|f| (*f).clone()));
+                env.macro_homes.insert(file.clone(), homes.collect());
+            }
+            // A module with no functions can still define a macro that calls a `pkg` function.
+            if let Some(package) = &module.package {
+                env.file_packages.insert(file.clone(), package.clone());
             }
         }
         for module in modules {
@@ -672,6 +694,9 @@ pub struct TypeChecker<'a> {
     /// type that a `return` of the closure gave, after the statements, which reset
     /// `expected_type`.
     pub(crate) closure_body_next: bool,
+    /// Whether a statement of the block that the checker finished last has the type `!`, as a
+    /// call of a `-> !` method has. No path reaches the end of such a block.
+    pub(crate) last_block_has_a_never_statement: bool,
     /// Inside the body of an `unsafe fn`, whose caller keeps the promises the body cannot check.
     pub(crate) in_unsafe_fn: bool,
     /// Inside an `unsafe` block someone wrote, not only one the compiler made for `vec![..]`.
@@ -702,6 +727,10 @@ pub struct TypeChecker<'a> {
     /// "fresh check" entry points (`check_expr_type`, `check_block`) force it back off, so the
     /// field's dynamic scope reproduces the old parameter's exactly.
     pub(crate) speculating: bool,
+    /// While a probe runs whose diagnostics the checker drops: the diagnostics of each function
+    /// body that the probe checks for the first time. No later check repeats that body, so the
+    /// checker keeps them.
+    pub(crate) kept_from_probe: Option<Vec<crate::diagnostic::Diagnostic>>,
     /// The `for` loops around the expression being checked, innermost last.
     pub(crate) unroll_candidates: Vec<UnrollCandidate>,
     /// Identifiers already reported as unreadable from the active topology, so the indexing of
@@ -723,6 +752,9 @@ pub struct TypeChecker<'a> {
     /// on every pass. Otherwise the variables that the condition reads: an arm that changes one
     /// can end the loop.
     pub(crate) cancel_loops: Vec<Option<Vec<String>>>,
+    /// The names that `?n` gives the run-time extents of the parameters of the function being
+    /// checked: for each, the parameter whose extent it is first, and the axis.
+    pub(crate) extent_homes: HashMap<crate::symbol::Symbol, (crate::symbol::Symbol, usize)>,
     /// The function being checked is the `drop` of a `Drop` impl, for W1036.
     pub(crate) in_drop: bool,
     /// The function being checked is the `wait_limit` of a `Drop` impl, for W1036.
@@ -830,6 +862,32 @@ pub struct TypeChecker<'a> {
     pub(crate) across_register_indices: Vec<(String, String, crate::syntax::Span)>,
 }
 
+/// The keys of `mapping` in the order that `generics` declares them, as the program writes the
+/// arguments: `fn pair<B, A>` gives `B`, then `A`. A key that `generics` does not declare comes
+/// after them, in sorted order, so that the name is the same in each run. `T::Item` follows from
+/// `T`, so it adds nothing to the name.
+fn in_declared_order<'m, V>(
+    generics: &[crate::syntax::decl::GenericParam],
+    mapping: &'m std::collections::HashMap<crate::symbol::Symbol, V>,
+) -> Vec<&'m crate::symbol::Symbol> {
+    use crate::syntax::decl::GenericParam;
+    let mut keys: Vec<&crate::symbol::Symbol> = generics
+        .iter()
+        .filter_map(|g| match g {
+            GenericParam::Type { name, .. } | GenericParam::Const { name, .. } => {
+                mapping.get_key_value(name).map(|(k, _)| k)
+            }
+        })
+        .filter(|k| !k.as_ref().contains("::"))
+        .collect();
+    let mut rest: Vec<&crate::symbol::Symbol> = mapping
+        .keys()
+        .filter(|k| !k.as_ref().contains("::") && !keys.contains(k))
+        .collect();
+    rest.sort();
+    keys.extend(rest);
+    keys
+}
 impl<'a> TypeChecker<'a> {
     pub fn new(
         env: &'a GlobalAstEnv<'a>,
@@ -854,6 +912,7 @@ impl<'a> TypeChecker<'a> {
             in_unsafe_block: false,
             tokens: Vec::new(),
             closure_body_next: false,
+            last_block_has_a_never_statement: false,
             in_unsafe_fn: false,
             in_written_unsafe_block: false,
             unsafe_op_seen: false,
@@ -867,12 +926,14 @@ impl<'a> TypeChecker<'a> {
             transfer_cost_graph,
             borrow: crate::hir::borrow_cx::BorrowCx::default(),
             speculating: false,
+            kept_from_probe: None,
             unroll_candidates: Vec::new(),
             unreadable_reported: Default::default(),
             device_spawn: None,
             indexed_name: None,
             value_unused: false,
             cancel_loops: Vec::new(),
+            extent_homes: HashMap::new(),
             in_drop: false,
             in_wait_limit: false,
             within_depth: 0,
@@ -1048,7 +1109,7 @@ impl<'a> TypeChecker<'a> {
                 .as_deref()
                 .is_some_and(|n| self.borrow.is_running_task(n))
             {
-                self.borrow.record(&base, record);
+                self.borrow.record_again(&base, record);
                 continue;
             }
             let Some(held_at) = record
@@ -1059,7 +1120,7 @@ impl<'a> TypeChecker<'a> {
                 continue;
             };
             record.scope_depth = record.scope_depth.min(held_at);
-            self.borrow.record(&base, record);
+            self.borrow.record_again(&base, record);
         }
     }
 
@@ -1070,6 +1131,7 @@ impl<'a> TypeChecker<'a> {
     }
 
     pub fn insert(&mut self, name: String, ty: Type) {
+        self.refuse_a_variable_with_an_extent_name(&name);
         // A new variable of this name: a move of the old one, or of its fields, says nothing
         // about it.
         if let Some(moved) = self.borrow.moved_vars.last_mut() {
@@ -1635,7 +1697,7 @@ impl<'a> TypeChecker<'a> {
                 }
                 for (dim1, dim2) in d1.iter().zip(d2.iter()) {
                     match (dim1, dim2) {
-                        (Dim::Dyn, _) => {}
+                        (Dim::Dyn(_), _) => {}
                         (Dim::Static(Expr::Identifier(id)), Dim::Static(Expr::Number(n))) => {
                             let extent = Type::Generic(n.value.clone(), None);
                             if !Self::bind_dim(&id.name, extent, mapping) {
@@ -1648,7 +1710,7 @@ impl<'a> TypeChecker<'a> {
                                 return false;
                             }
                         }
-                        (Dim::Static(Expr::Identifier(_)), Dim::Dyn) => return false,
+                        (Dim::Static(Expr::Identifier(_)), Dim::Dyn(_)) => return false,
                         _ if dim1 != dim2 => return false,
                         _ => {}
                     }
@@ -1954,13 +2016,7 @@ impl<'a> TypeChecker<'a> {
         topo_mapping: &std::collections::HashMap<crate::symbol::Symbol, Topology>,
     ) -> Option<Function> {
         let mut mangled_name = generic_func.name.to_string();
-        // `T::Item` follows from `T`, so it adds nothing to the name.
-        let mut sorted_keys: Vec<&crate::symbol::Symbol> = mapping
-            .keys()
-            .filter(|k| !k.as_ref().contains("::"))
-            .collect();
-        sorted_keys.sort();
-        for g_name in sorted_keys {
+        for g_name in in_declared_order(&generic_func.generics, mapping) {
             if let Some(ty) = mapping.get(g_name) {
                 let Some(type_name) = crate::syntax::identity::specialization_type_name(ty) else {
                     if !self.speculating {
@@ -1975,9 +2031,7 @@ impl<'a> TypeChecker<'a> {
             }
         }
         // Device indices and slice bounds also distinguish topology instantiations.
-        let mut topo_keys: Vec<&crate::symbol::Symbol> = topo_mapping.keys().collect();
-        topo_keys.sort();
-        for g_name in topo_keys {
+        for g_name in in_declared_order(&generic_func.generics, topo_mapping) {
             if let Some(top) = topo_mapping.get(g_name) {
                 let Some(key) = crate::syntax::identity::topology_key(top) else {
                     if !self.speculating {
@@ -2087,6 +2141,10 @@ impl<'a> TypeChecker<'a> {
     }
 
     pub fn check_function(&mut self, func: &mut Function) {
+        // Before the return for a generic function: its instances have no const parameters.
+        let file = std::mem::replace(&mut self.errors.file, func.file.clone());
+        self.warn_extent_names_that_hide(&func.params, &func.generics, func.span);
+        self.errors.file = file;
         if !func.generics.is_empty() {
             return;
         }
@@ -2322,6 +2380,8 @@ impl<'a> TypeChecker<'a> {
         // The drop frames too, so that a raw pointer in a generic callee does not make the
         // caller count as a function that uses raw pointers.
         let prev_drops = std::mem::take(&mut self.borrow.drops);
+        // The extent names of a caller do not reach the body of a function that it calls.
+        let prev_extent_homes = std::mem::take(&mut self.extent_homes);
         for (name, ty) in &func.params {
             self.insert(name.to_string(), ty.clone());
             // A token that the caller passes must be waited by the function.
@@ -2329,6 +2389,7 @@ impl<'a> TypeChecker<'a> {
             self.borrow.current_params.insert(name.clone(), ty.clone());
             self.set_mutable(name.as_ref(), func.mut_params.contains(name));
         }
+        self.declare_extent_names(&func.params);
         // Inside a transfer lowering, the raw:: primitives may only touch tiles the
         // transfer was given -- record the parameter names they are allowed to name.
         if self.seam.lowering_edge.is_some() {
@@ -2420,6 +2481,12 @@ impl<'a> TypeChecker<'a> {
                 }
             });
         }
+        // A contract about an extent, `n` of `?n`, is about the parameter of the extent.
+        for (extent, p, _) in crate::syntax::types::extent_names(&func.params) {
+            if in_contracts.contains(&extent) {
+                in_contracts.push(func.params[p].0.clone());
+            }
+        }
         for (param_name, _) in &func.params {
             let name_str: &str = param_name.as_ref();
             if !name_str.starts_with('_')
@@ -2477,6 +2544,10 @@ impl<'a> TypeChecker<'a> {
                 );
             }
         }
+
+        // The code generators read the extent where the body names it.
+        self.rewrite_extent_names(&mut func.body);
+        self.extent_homes = prev_extent_homes;
 
         // W1033: a `spawn` loop that runs on one thread although its passes could run at once.
         if !self.speculating {

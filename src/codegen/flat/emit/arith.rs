@@ -6,6 +6,53 @@
 use super::super::*;
 
 impl FnEmit<'_> {
+    /// `v[i] = x` on a vector: a `vector.insert` of the scalar `operand2` at lane `imm`.
+    pub(crate) fn op_vector_insert(&mut self, idx: usize, ins: &HirInstruction) -> Lowered<()> {
+        let v = self
+            .names
+            .get(ins.operand1.0 as usize)
+            .ok_or(crate::emitter_gap!())?
+            .clone();
+        let vecty = self
+            .vec_of
+            .get(ins.operand1.0 as usize)
+            .cloned()
+            .flatten()
+            .ok_or(crate::emitter_gap!())?;
+        let x = self
+            .names
+            .get(ins.operand2.0 as usize)
+            .ok_or(crate::emitter_gap!())?
+            .clone();
+        let et = mlir_scalar(vecty.elem()).ok_or(crate::emitter_gap!())?;
+        let n = format!("%v{idx}");
+        self.body += &format!(
+            "  {n} = vector.insert {x}, {v} [{}] : {et} into {vecty}\n",
+            ins.imm
+        );
+        self.names[idx] = n;
+        self.vec_of[idx] = Some(vecty);
+        Ok(())
+    }
+
+    /// `splat(x)`: a `vector.broadcast` of the scalar into each lane. `imm` is the count of
+    /// lanes.
+    pub(crate) fn op_vector_splat(&mut self, idx: usize, ins: &HirInstruction) -> Lowered<()> {
+        let x = self
+            .names
+            .get(ins.operand1.0 as usize)
+            .ok_or(crate::emitter_gap!())?
+            .clone();
+        let e = self.elem_at(ins.operand1.0).ok_or(crate::emitter_gap!())?;
+        let vecty = VectorTy::new(&e, ins.imm as usize).ok_or(crate::emitter_gap!())?;
+        let et = mlir_scalar(&e).ok_or(crate::emitter_gap!())?;
+        let n = format!("%v{idx}");
+        self.body += &format!("  {n} = vector.broadcast {x} : {et} to {vecty}\n");
+        self.names[idx] = n;
+        self.vec_of[idx] = Some(vecty);
+        Ok(())
+    }
+
     pub(crate) fn op_const(&mut self, idx: usize, ins: &HirInstruction) -> Lowered<()> {
         let e = self.ty_at(ins.type_idx.0).ok_or(crate::emitter_gap!())?;
         let mt = mlir_scalar(&e).ok_or(crate::emitter_gap!())?;
@@ -441,6 +488,23 @@ impl FnEmit<'_> {
             self.body += &format!("  {n} = llvm.icmp \"{pred}\" {a}, {b} : !llvm.ptr\n");
             self.names[idx] = n;
             self.etypes[idx] = Some(ElementType::Bool);
+            return Ok(());
+        }
+        // Two vectors compare lane by lane, and give a vector of `i1`.
+        if let Some(Some(v)) = self.vec_of.get(ins.operand1.0 as usize).cloned() {
+            let (op, pred) = cmp_op(ins.imm, v.elem()).ok_or(crate::emitter_gap!())?;
+            let a = self
+                .names
+                .get(ins.operand1.0 as usize)
+                .ok_or(crate::emitter_gap!())?;
+            let b = self
+                .names
+                .get(ins.operand2.0 as usize)
+                .ok_or(crate::emitter_gap!())?;
+            let n = format!("%v{idx}");
+            self.body += &format!("  {n} = {op} {pred}, {a}, {b} : {v}\n");
+            self.names[idx] = n;
+            self.vec_of[idx] = v.with_elem(&ElementType::Bool);
             return Ok(());
         }
         let e = self.elem_at(ins.operand1.0).ok_or(crate::emitter_gap!())?;
