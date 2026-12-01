@@ -600,7 +600,7 @@ impl<'a> TypeChecker<'a> {
     /// `ty`. An arm can use a reference in that value, as in `match get(&s) { Held::R(r) => .. }`,
     /// and a row of a tensor points into its owner. So the value must be a number or a `bool`.
     /// The `match` drops a temporary of it, as in `match make(&v).first()`, after the arms. So
-    /// no such temporary can hold a reference either.
+    /// the `drop` of no such temporary can read a reference or a row of a tensor either.
     fn end_borrows_of_a_tested_value(
         &mut self,
         tested: &Expr,
@@ -611,12 +611,17 @@ impl<'a> TypeChecker<'a> {
             return;
         }
         let mut made = Vec::new();
-        crate::syntax::visit_expr(tested, &mut |e| {
-            if matches!(e, Expr::FunctionCall(_) | Expr::StructInit(_)) {
+        crate::syntax::visit_expr(tested, &mut |e| match e {
+            Expr::FunctionCall(_) | Expr::StructInit(_) => {
                 made.push(self.check_expr_type_probe(e));
             }
+            Expr::EnumVariant(v) => made.push(Type::Enum(v.enum_name.clone(), None)),
+            _ => {}
         });
-        if made.iter().any(|t| self.drop_reads_a_reference(t)) {
+        if made.iter().any(|t| {
+            self.drop_reads_a_reference(t)
+                || self.holds_a_tensor(t, &mut std::collections::HashSet::new(), 0)
+        }) {
             return;
         }
         // The variable of `let x = match ..` gets the value of an arm, not this value. A statement
@@ -630,6 +635,34 @@ impl<'a> TypeChecker<'a> {
             }
         }
         self.end_unheld_borrows_since(before);
+    }
+
+    /// Whether `ty` is a tensor, or holds one in a field or a payload. A tensor in a value can
+    /// be a row that points into its owner. A type that grows as it recurses gets the safe answer.
+    fn holds_a_tensor(
+        &self,
+        ty: &Type,
+        seen: &mut std::collections::HashSet<String>,
+        depth: usize,
+    ) -> bool {
+        let parts = match ty {
+            Type::Tensor(..) => return true,
+            _ if depth > 32 => return true,
+            Type::Verified(inner)
+            | Type::Distinct(inner)
+            | Type::DisjointRanges(inner)
+            | Type::Pinned(inner, _) => return self.holds_a_tensor(inner, seen, depth),
+            Type::Struct(name, _) | Type::Enum(name, _) => self.declared_part_types(name, &[]),
+            Type::GenericInstance(base, args) => match &**base {
+                Type::Struct(name, _) | Type::Enum(name, _) => self.declared_part_types(name, args),
+                _ => return false,
+            },
+            _ => return false,
+        };
+        seen.insert(ty.to_string())
+            && parts
+                .iter()
+                .any(|p| self.holds_a_tensor(p, seen, depth + 1))
     }
 
     pub(crate) fn check_if_expr(&mut self, expr: &mut Expr, consume: bool) -> Type {
