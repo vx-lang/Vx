@@ -704,14 +704,32 @@ LocalDevice local_devices[64];
 std::atomic<size_t> local_device_count{0};
 std::mutex local_devices_mutex;
 
+/// The GPU whose context is current on the calling thread, or -1 when no
+/// context is current.
+static int current_context_gpu() {
+  const DriverApi *d = load_driver_api();
+  CUcontext current = nullptr;
+  CUdevice device = 0;
+  if (!d || d->CtxGetCurrent(&current) != CUDA_SUCCESS || !current ||
+      d->CtxGetDevice(&device) != CUDA_SUCCESS) {
+    return -1;
+  }
+  return (int)device;
+}
+
 /// The GPU ordinal a topology id names, or -1 when it names no GPU. A declared
-/// id is looked up in `local_devices` first.
+/// id is looked up in `local_devices` first. A declared GPU is the GPU of the
+/// calling thread: the one whose context is current, or GPU 0 when no context
+/// is current. So a process that works on GPU r makes GPU r's context current,
+/// and its spawns run there. `Topology::GPU[k]` is always GPU k.
 int gpu_index(int32_t topology_id) {
   const size_t count = local_device_count.load(std::memory_order_acquire);
   for (size_t i = 0; i < count; ++i) {
     if (local_devices[i].declared == topology_id) {
-      topology_id = local_devices[i].builtin;
-      break;
+      int builtin =
+          vx_topology_device_index(local_devices[i].builtin, VX_TOPO_GPU_BASE);
+      int current = builtin < 0 ? -1 : current_context_gpu();
+      return current >= 0 ? current : builtin;
     }
   }
   return vx_topology_device_index(topology_id, VX_TOPO_GPU_BASE);
