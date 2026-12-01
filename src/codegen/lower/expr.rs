@@ -906,10 +906,11 @@ impl<'c> LowerToMelior<'c> for syntax::IndexAccessExpr {
                     let idx_val = if i_ty == index_ty {
                         i_val
                     } else {
-                        let cast_op = OperationBuilder::new("arith.index_cast", gen.loc())
-                            .add_operands(&[i_val])
-                            .add_results(&[index_ty])
-                            .build()?;
+                        let cast_op =
+                            OperationBuilder::new(gen.index_cast_of(&self.index), gen.loc())
+                                .add_operands(&[i_val])
+                                .add_results(&[index_ty])
+                                .build()?;
                         block.append_operation(cast_op).result(0)?.into()
                     };
                     let dim_op = OperationBuilder::new("memref.dim", gen.loc())
@@ -940,6 +941,37 @@ impl<'c> LowerToMelior<'c> for syntax::IndexAccessExpr {
 
         let base_ty_str = base_ty.to_string();
         let is_ptr = base_ty_str.starts_with("!llvm.ptr");
+
+        // A lane of a vector, `v[2]`. The checker made sure that the index is a number below the
+        // lane count, so it is the static position of a `vector.extract`.
+        if base_ty_str.starts_with("vector<") {
+            let lane = match self.index.as_ref() {
+                syntax::Expr::Number(n) => n.value.as_ref().parse::<i64>().ok(),
+                _ => None,
+            }
+            .ok_or_else(|| LowerError::from("a lane index that is not a number".to_string()))?;
+            // `vector<4xf32>`: the element type is the text after the last `x`.
+            let el_ty_str = base_ty_str
+                .trim_end_matches('>')
+                .rsplit('x')
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            let el_ty = Type::parse(gen.context, &el_ty_str)
+                .ok_or_else(|| LowerError::ParseType(el_ty_str.clone()))?;
+            let op = OperationBuilder::new("vector.extract", gen.loc())
+                .add_operands(&[base_val])
+                .add_results(&[el_ty])
+                .add_attributes(&[(
+                    Identifier::new(gen.context, "static_position"),
+                    Attribute::parse(gen.context, &format!("array<i64: {lane}>"))
+                        .ok_or_else(|| LowerError::from("a lane position".to_string()))?,
+                )])
+                .build()?;
+            let lane_val = block.append_operation(op).result(0)?.into();
+            let _ = indices;
+            return Ok((lane_val, el_ty, block));
+        }
 
         if is_ptr {
             let mut inferred_el_ty_str = None;
@@ -1898,7 +1930,16 @@ impl<'c> LowerToMelior<'c> for RelationalOpExpr {
         builder = builder.add_operands(&[lhs_val, rhs_val]);
 
         let ret_ty = if let Some(pred_val) = op.get_predicate(is_float, is_unsigned) {
-            let i1_ty = gen.i1_ty;
+            // Two vectors compare lane by lane, so the result is a vector of `i1`.
+            let final_str = final_ty.to_string();
+            let i1_ty = match final_str
+                .strip_prefix("vector<")
+                .and_then(|r| r.split('x').next())
+            {
+                Some(lanes) => Type::parse(gen.context, &format!("vector<{lanes}xi1>"))
+                    .ok_or_else(|| LowerError::ParseType(final_str.clone()))?,
+                None => gen.i1_ty,
+            };
             let i64_ty = gen.i64_ty;
             builder = builder.add_results(&[i1_ty]).add_attributes(&[(
                 Identifier::new(gen.context, "predicate"),
@@ -4110,6 +4151,46 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
         if let Some(prim) = name.as_ref().strip_prefix("raw::") {
             return lower_raw_primitive(gen, block, prim, args);
         }
+        // `$lane_insert(v, x, i)`, which the lowering of `v[i] = x` writes: `v` with lane `i`
+        // replaced by `x`. The checker made sure that `i` is a number below the count of lanes.
+        if let ("$lane_insert", [v, x, syntax::Expr::Number(lane)]) =
+            (name.as_ref(), args.as_slice())
+        {
+            let (v_val, v_ty, block) = gen.generate_expr(v, block)?;
+            let (x_val, _, block) = gen.generate_expr(x, block)?;
+            let lane =
+                lane.value.as_ref().parse::<i64>().map_err(|_| {
+                    LowerError::from("a lane index that is not a number".to_string())
+                })?;
+            let op = OperationBuilder::new("vector.insert", gen.loc())
+                .add_operands(&[x_val, v_val])
+                .add_results(&[v_ty])
+                .add_attributes(&[(
+                    Identifier::new(gen.context, "static_position"),
+                    Attribute::parse(gen.context, &format!("array<i64: {lane}>"))
+                        .ok_or_else(|| LowerError::from("a lane position".to_string()))?,
+                )])
+                .build()?;
+            let new_val = block.append_operation(op).result(0)?.into();
+            return Ok((new_val, v_ty, block));
+        }
+        // `splat(x)`: the checker wrote its vector type as the type argument of the call.
+        if let (true, Some([syntax::Type::Simd(elem, lanes)]), [arg]) = (
+            name.as_ref() == "splat" && !gen.functions.contains_key(name),
+            type_args.as_deref(),
+            args.as_slice(),
+        ) {
+            let (x, _, block) = gen.generate_expr(arg, block)?;
+            let vec_ty_str = gen.lower_type_str(&syntax::Type::Simd(elem.clone(), *lanes))?;
+            let vec_ty = Type::parse(gen.context, &vec_ty_str)
+                .ok_or_else(|| LowerError::ParseType(vec_ty_str.clone()))?;
+            let op = OperationBuilder::new("vector.broadcast", gen.loc())
+                .add_operands(&[x])
+                .add_results(&[vec_ty])
+                .build()?;
+            let v = block.append_operation(op).result(0)?.into();
+            return Ok((v, vec_ty, block));
+        }
         // `barrier()` in a `spawn` region: the same `vx.barrier` the flat code generator emits.
         // A later pass gives it the target's meaning, `gpu.barrier` in a GPU kernel.
         if name.as_ref() == "barrier" && args.is_empty() {
@@ -4270,7 +4351,7 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
                     let (mut val, ty, new_b) = gen.generate_expr(el, current_b)?;
                     current_b = new_b;
                     if ty.to_string() != "index" {
-                        let cast_op = OperationBuilder::new("arith.index_cast", gen.loc())
+                        let cast_op = OperationBuilder::new(gen.index_cast_of(el), gen.loc())
                             .add_operands(&[val])
                             .add_results(&[Type::index(gen.context)])
                             .build()
@@ -4285,7 +4366,7 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
                     let (mut val, ty, new_b) = gen.generate_expr(el, current_b)?;
                     current_b = new_b;
                     if ty.to_string() != "index" {
-                        let cast_op = OperationBuilder::new("arith.index_cast", gen.loc())
+                        let cast_op = OperationBuilder::new(gen.index_cast_of(el), gen.loc())
                             .add_operands(&[val])
                             .add_results(&[Type::index(gen.context)])
                             .build()
@@ -6277,7 +6358,48 @@ impl<'c> LowerToMelior<'c> for syntax::expr::PrintExpr {
             block = next;
             values.push((arg, arg_val, arg_ty));
         }
-        for (arg, arg_val, arg_ty) in values {
+        for (i, (arg, arg_val, arg_ty)) in values.into_iter().enumerate() {
+            if let Some(decimals) = self.precision(i) {
+                // `{:.N}`: the runtime prints the float with `N` decimals. An `f32` widens to
+                // `f64` with no change of value, so one helper prints both.
+                let wide = match arg_ty.to_string().as_str() {
+                    "f64" => arg_val,
+                    "f32" => block
+                        .append_operation(
+                            OperationBuilder::new("arith.extf", gen.loc())
+                                .add_operands(&[arg_val])
+                                .add_results(&[gen.f64_ty])
+                                .build()?,
+                        )
+                        .result(0)?
+                        .into(),
+                    other => {
+                        return Err(LowerError::from(format!(
+                            "`{{:.N}}` prints a float, not a value of type {other}"
+                        )))
+                    }
+                };
+                let digits = block
+                    .append_operation(
+                        OperationBuilder::new("arith.constant", gen.loc())
+                            .add_attributes(&[(
+                                Identifier::new(gen.context, "value"),
+                                IntegerAttribute::new(gen.i32_ty, i64::from(decimals)).into(),
+                            )])
+                            .add_results(&[gen.i32_ty])
+                            .build()?,
+                    )
+                    .result(0)?
+                    .into();
+                super::call_runtime_fn(
+                    gen,
+                    block,
+                    "vx_print_f64_fixed",
+                    &[(wide, "f64"), (digits, "i32")],
+                    "i32",
+                )?;
+                continue;
+            }
             if let Some((fn_name, arg_val, arg_ty_str)) =
                 super::pick_scalar_print(gen, block, arg, arg_val, arg_ty)?
             {
@@ -6383,6 +6505,7 @@ impl<'c> LowerToMelior<'c> for syntax::expr::PrintlnExpr {
                 args: self.args.clone(),
                 span: self.span,
                 to_stderr: false,
+                precisions: self.precisions.clone(),
             };
             block = print_expr.lower(gen, block)?.2;
         }

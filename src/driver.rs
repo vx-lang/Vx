@@ -2348,6 +2348,9 @@ fn get_optimization_pipeline(
         // `lift-cf-to-scf` leaves `ub.poison` placeholders behind; nothing else lowers them.
         passes.push("convert-ub-to-llvm".to_string());
         passes.push("reconcile-unrealized-casts".to_string());
+        // A struct passed to or from a C function follows the C ABI of the target. See the pass.
+        // Keep in sync with the pipeline in src/codegen/mod.rs.
+        passes.push("vx-c-abi".to_string());
         // After the memref descriptors are LLVM values. See the pass.
         passes.push("vx-lifetime-markers-on-allocas".to_string());
         // A function the program defines is not exported, so a `fn write` cannot replace

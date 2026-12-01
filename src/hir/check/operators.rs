@@ -407,8 +407,11 @@ impl<'a> TypeChecker<'a> {
         rhs: &mut Expr,
         consume: bool,
     ) -> (Type, Type) {
-        let lhs_untyped_lit = crate::hir::expr::is_untyped_numeric_literal(lhs);
-        let rhs_untyped_lit = crate::hir::expr::is_untyped_numeric_literal(rhs);
+        // A `splat(x)` takes its vector type from the other operand, as a number with no
+        // written type does: `w - splat(2)`.
+        let is_splat = |e: &Expr| matches!(e, Expr::FunctionCall(fc) if fc.name.as_ref() == "splat" && fc.type_args.is_none());
+        let lhs_untyped_lit = crate::hir::expr::is_untyped_numeric_literal(lhs) || is_splat(lhs);
+        let rhs_untyped_lit = crate::hir::expr::is_untyped_numeric_literal(rhs) || is_splat(rhs);
         if rhs_untyped_lit && !lhs_untyped_lit {
             let lt = self.check_expr_type_flag(lhs, consume);
             let rt = self.check_expr_expecting(rhs, Some(lt.clone()), consume);
@@ -1326,6 +1329,13 @@ impl<'a> TypeChecker<'a> {
                 // does not carry.
                 if let Type::Scalar(e) = &lhs_ty {
                     *operand_ty = Some(e.clone());
+                }
+                // Two vectors compare lane by lane, and give a vector of `bool`.
+                if let (Type::Simd(e, n), Type::Simd(re, rn)) = (&lhs_ty, &rhs_ty) {
+                    if e == re && n == rn {
+                        *operand_ty = Some(e.clone());
+                        return Type::Simd(ElementType::Bool, *n);
+                    }
                 }
                 // A relational compares element *values*, so wrapper differences
                 // (Pinned/Ref/Tensor vs a bare Scalar) are fine as long as the element

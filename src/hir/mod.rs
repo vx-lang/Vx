@@ -13,14 +13,17 @@
 use crate::syntax::*;
 
 pub mod borrow_cx;
+pub mod bv_check;
 pub mod check;
 pub mod check_state;
 mod comptime_interpreter;
 pub mod decl_check;
 pub mod env;
 pub mod expr;
+pub mod farkas;
 pub mod flatten;
 pub mod frees;
+pub mod lrat;
 pub mod memory;
 pub mod places;
 pub mod provenance;
@@ -28,6 +31,7 @@ pub mod prover;
 pub mod seam;
 pub mod solver;
 pub mod stmt;
+pub mod vx_solver;
 
 pub use env::*;
 #[cfg(test)]

@@ -378,9 +378,17 @@ impl<'c> LowerToMelior<'c> for LetDeclStmt {
                 let parsed_memref_ty = Type::parse(gen.context, &memref_ty).ok_or_else(|| {
                     crate::codegen::lower::LowerError::ParseType("Type::parse failed".to_string())
                 })?;
-                let alloca_op = OperationBuilder::new("memref.alloca", gen.loc())
-                    .add_results(&[parsed_memref_ty])
-                    .build()?;
+                let mut alloca_op = OperationBuilder::new("memref.alloca", gen.loc())
+                    .add_results(&[parsed_memref_ty]);
+                // A vector's loads and stores use its own alignment, up to 64 bytes, which is
+                // more than the default alignment of the slot.
+                if ty.to_string().starts_with("vector<") {
+                    alloca_op = alloca_op.add_attributes(&[(
+                        Identifier::new(gen.context, "alignment"),
+                        IntegerAttribute::new(gen.i64_ty, 64).into(),
+                    )]);
+                }
+                let alloca_op = alloca_op.build()?;
                 let alloca_ref = block.append_operation(alloca_op);
                 let alloca_val = alloca_ref.result(0)?.into();
 
@@ -926,6 +934,24 @@ impl<'c> LowerToMelior<'c> for AssignStmt {
             }
         }
 
+        // `v[2] = x` on a vector is lowered as `v = $lane_insert(v, x, 2)`: a new vector with
+        // lane 2 replaced, which `v` then holds.
+        if let Expr::IndexAccess(ix) = lhs {
+            if let (Some(syntax::Type::Simd(..)), Expr::Identifier(_)) =
+                (gen.infer_ast_type(&ix.base), ix.base.as_ref())
+            {
+                let mut call = syntax::FunctionCallExpr::new(
+                    "$lane_insert".into(),
+                    None,
+                    vec![(*ix.base).clone(), rhs.clone(), (*ix.index).clone()],
+                    *span,
+                );
+                call.by_the_compiler = true;
+                let assign = AssignStmt::new((*ix.base).clone(), Expr::FunctionCall(call), *span);
+                return assign.lower(gen, block);
+            }
+        }
+
         // `a.b.c = v` is lowered as `a.b = B { c: v, d: a.b.d, ... }`. The store below handles
         // only a field of a variable, so each level of nesting peels off one field.
         if let Expr::MemberAccess(m) = lhs {
@@ -1129,7 +1155,9 @@ impl<'c> LowerToMelior<'c> for AssignStmt {
         // Slice store (S3): `o[i] = <slice>` where the RHS is a vector<Dxf32> (from a slice
         // elementwise op). Lower the LHS partial index to its S1 row view (a reinterpret_cast'd
         // rank-1 memref aliasing `o`) and `vector.store` the result back into it.
-        if rhs_ty.to_string().starts_with("vector<") {
+        let to_a_vector_local = matches!(lhs, Expr::Identifier(_))
+            && matches!(gen.infer_ast_type(lhs), Some(syntax::Type::Simd(..)));
+        if rhs_ty.to_string().starts_with("vector<") && !to_a_vector_local {
             gen.place_indices = place_indices.take();
             let lowered = gen.generate_expr(lhs, block);
             gen.place_indices = None;

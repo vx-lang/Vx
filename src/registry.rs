@@ -66,6 +66,24 @@ pub struct FnSig {
     pub file: Option<crate::symbol::Symbol>,
 }
 
+/// The GID of the `extern` function `name`. An `extern` names a global symbol that links by name,
+/// so its GID is the name alone, in module 0.
+pub fn extern_gid(name: &str) -> TypeId {
+    TypeId::new(
+        0,
+        crate::hash::DefPath::Named(name).compute_symbol_hash(),
+        0,
+        0,
+    )
+}
+
+impl FnSig {
+    /// A function of an `extern` block, which follows the C ABI.
+    pub fn is_extern(&self, name: &str) -> bool {
+        self.gid == extern_gid(name)
+    }
+}
+
 /// The name of the file `path`, with no folder. An interface keeps only this name, so that it
 /// does not depend on the folder of the build.
 pub fn file_name_only(path: &crate::symbol::Symbol) -> crate::symbol::Symbol {

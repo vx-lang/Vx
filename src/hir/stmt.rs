@@ -2143,7 +2143,7 @@ impl<'a> TypeChecker<'a> {
             .collect();
         let lost: Vec<usize> = open
             .into_iter()
-            .filter(|(_, fact)| !self.prove_expr(fact))
+            .filter(|(_, fact)| !self.prove_quietly(fact))
             .map(|(k, _)| k)
             .collect();
         let lp = self.invariant_loops.last_mut().expect("checked above");
@@ -2746,8 +2746,12 @@ impl<'a> TypeChecker<'a> {
                 return false;
             }
         }
-        // A moved variable reads as `Unknown`, and E4001 already reported it.
-        if rhs_ty != Type::Unknown && !self.is_assignable(&lhs_ty, &rhs_ty) {
+        // A moved variable reads as `Unknown`, and E4001 already reported it. A place of type
+        // `Unknown`, such as a lane with an index out of range, has its error too.
+        if rhs_ty != Type::Unknown
+            && lhs_ty != Type::Unknown
+            && !self.is_assignable(&lhs_ty, &rhs_ty)
+        {
             // Named types and a location, like every other type error: this fires on a
             // narrowing store into half storage, where the fix is to write the `as` the
             // language requires rather than to guess what was meant.
@@ -3580,6 +3584,16 @@ impl<'a> TypeChecker<'a> {
     }
 
     pub(crate) fn prove_expr(&mut self, expr: &Expr) -> bool {
+        self.prove_and_maybe_warn(expr, true)
+    }
+
+    /// `prove_expr` without its warnings, for a proof that the program did not ask for. When such
+    /// a proof fails, the checker only loses a fact, and a later proof that needs it warns there.
+    fn prove_quietly(&mut self, expr: &Expr) -> bool {
+        self.prove_and_maybe_warn(expr, false)
+    }
+
+    fn prove_and_maybe_warn(&mut self, expr: &Expr, warn: bool) -> bool {
         let mut prover = hir::prover::SmtProver::new();
         // Each call becomes a fresh name, and the callee's `ensures` become facts about it.
         let mut calls = 0;
@@ -3596,9 +3610,11 @@ impl<'a> TypeChecker<'a> {
         // or a later "cannot prove" has no visible cause.
         for constraint in constraints.iter().chain(&facts) {
             if let Err(what) = prover.add_constraint(constraint, &|n| self.prover_int_type(n)) {
-                self.errors.push_warning(format!(
-                    "the prover ignores a condition here: it cannot reason about {what}"
-                ));
+                if warn {
+                    self.errors.push_warning(format!(
+                        "the prover ignores a condition here: it cannot reason about {what}"
+                    ));
+                }
             }
         }
 
@@ -3625,7 +3641,9 @@ impl<'a> TypeChecker<'a> {
         match prover.prove() {
             Ok(is_sat) => !is_sat, // If unsat, then the expression is proven (valid)
             Err(e) => {
-                self.errors.push_warning(format!("SMT solver error: {}", e));
+                if warn {
+                    self.errors.push_warning(format!("SMT solver error: {}", e));
+                }
                 false
             }
         }
