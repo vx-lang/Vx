@@ -54,7 +54,8 @@ A Vx type maps to its natural C counterpart:
 | a struct, by value | as the C compiler passes the same C struct (see below) |
 
 A struct argument or result of an `extern` function goes where a C compiler puts the same C
-struct. This holds for a C function that Vx calls and for an `extern fn` that C calls. The pass
+struct. This holds for a C function that Vx calls and for an `extern fn` that C calls. It also
+holds for an `extern fn` of a library that a program links through its `.vxlib`. The pass
 `vx-c-abi` (`src/dialect/CAbi.cpp`) does this for x86-64 (System V) and AArch64 (AAPCS64). A
 struct of more than 16 bytes goes in memory. A smaller struct goes in one or two registers. On
 another target, a struct by value in an `extern` signature is an error.

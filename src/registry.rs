@@ -130,6 +130,8 @@ pub struct FnBody {
     pub name: crate::symbol::Symbol,
     pub params: Vec<crate::syntax::Type>,
     pub ret_ty: crate::syntax::Type,
+    /// An `extern fn`: C calls it by its name, so a copy in another compile follows the C ABI too.
+    pub exported: bool,
     pub hir: Vec<crate::bytecode::HirInstruction>,
     /// The body's type stream (global GIDs), indexed by each instruction's `type_idx`.
     pub types: Vec<TypeId>,
