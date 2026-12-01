@@ -1509,6 +1509,7 @@ impl<'a> TypeChecker<'a> {
                         c.check_expr_type(match_expr)
                     }
                 });
+                self.check_frame_escape_of_a_condition(match_expr);
                 // A `match` on a reference moves nothing. Its names are parts of a value that
                 // someone else owns, and so are the names of a `match` on one of them.
                 self.warn_wait_again_after_cancel(&expr_ty, arms);

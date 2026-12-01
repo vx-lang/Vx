@@ -76,8 +76,9 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// The calls in the condition of an `if`. They are checked before the borrows of the
-    /// condition end, because a call can store a reference that must stay borrowed.
+    /// The calls in the condition of an `if`, or in the value that a `match` tests. They are
+    /// checked before the borrows of the condition end, because a call can store a reference
+    /// that must stay borrowed.
     pub(crate) fn check_frame_escape_of_a_condition(&mut self, cond: &Expr) {
         if !self.speculating {
             self.check_escape_in_calls(cond);
