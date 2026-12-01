@@ -42,7 +42,9 @@ impl<K, V> Map<K, V> {
   }
 
   fn free_slot(self : &mut Map<K, V>, h : u64) -> i32 {
-    if h == 0u64 { return 0; }
+    if h == 0u64 {
+      return 0;
+    }
     return 0;
   }
 
@@ -70,10 +72,14 @@ fn main() -> i32 {
   bytes.push(97u8);
   let mut m = Map<Piece, i32> {
     n : 0,
-    first : Piece { seq : &bytes, at : 0 },
+    first : Piece {
+      seq : &bytes, at : 0
+    },
     seed0 : 1u64,
     seed1 : 2u64
   };
-  let _x = m.put_new(Piece { seq : &bytes, at : 0 }, 1, 3u64);
+  let _x = m.put_new(Piece {
+    seq : &bytes, at : 0
+  }, 1, 3u64);
   return 0;
 }
