@@ -19,11 +19,18 @@ fn call_once<T>(
     call()
 }
 
-fn connect_and_block(addr: &str) -> std::io::Result<std::net::TcpStream> {
+fn connect_and_block(
+    addr: &str,
+    _failed_from: &mut Option<std::net::SocketAddr>,
+) -> std::io::Result<std::net::TcpStream> {
     std::net::TcpStream::connect(addr)
 }
 
-fn connect_from_and_block(addr: &str, _local: &str) -> std::io::Result<std::net::TcpStream> {
+fn connect_from_and_block(
+    addr: &str,
+    _local: &str,
+    _failed_from: &mut Option<std::net::SocketAddr>,
+) -> std::io::Result<std::net::TcpStream> {
     std::net::TcpStream::connect(addr)
 }
 

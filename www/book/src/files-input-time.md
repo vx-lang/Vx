@@ -361,6 +361,12 @@ right too, because the lookup can send the name to the network.
 port. `stream.local_addr()` and `stream.peer_addr()` give the two ends of a connection as text,
 for example `127.0.0.1:43210` or `[::1]:43210`.
 
+`TcpStream::try_connect` and `try_connect_from` connect in the same way. A failure gives a
+`ConnectFailure`: the `NetError` in `error`, and in `local` the local address that the system
+gave the socket, as `local_addr` writes it. curl's `-v` prints this address for each failed
+address. `local` is empty when the connect failed before the socket had an address, for example
+at a failed bind.
+
 `UnixStream::connect(&root.network, &path)` connects to a Unix-domain socket, whose address is
 the path of a socket file. `UnixListener::bind` makes one and `accept` takes its connections. A
 `UnixStream` has the same `read`, `write`, `read_exact` and `write_all` as a `TcpStream`. They
