@@ -363,25 +363,41 @@ impl<'a> TypeChecker<'a> {
 
     /// The borrows that one pass of a loop body may leave for the next: `r = &x`,
     /// `r = x.get_ref(i)` or `keep(&mut r, &x)` anywhere in the body, where `r` and `x` are
-    /// declared before the loop. A body that ends in `break` or `return` has no next pass.
+    /// declared before the loop. A pass that leaves the loop leaves nothing, and a store does
+    /// not reach the next pass when a later statement of the body assigns `r` again.
     fn carried_borrow_seeds(
         &mut self,
         body: &[Statement],
         root: usize,
     ) -> Vec<(crate::symbol::Symbol, crate::hir::env::BorrowRecord)> {
-        if matches!(
-            body.last(),
-            Some(Statement::Break(_) | Statement::Return(_))
-        ) {
+        // A `continue` starts the next pass from any point of the body.
+        let continues = Self::has_continue(body);
+        if Self::leaves_the_loop(body) {
             return Vec::new();
         }
+        let local = Self::loop_local_uses(body);
+        let is_local =
+            |e: &Expr| Self::root_identifier(e).is_some_and(|id| local.contains(&id.span));
+        // `h = ..` replaces what a store left in `h` or in a part of `h`.
+        let replaces = |s: &Statement, place: &Expr| match (s, Self::root_identifier(place)) {
+            (Statement::Assign(a), Some(root)) => {
+                matches!(&a.lhs, Expr::Identifier(id) if id.name == root.name) && !is_local(&a.lhs)
+            }
+            _ => false,
+        };
         let mut assignments = Vec::new();
-        Self::each_assignment(body, &mut |lhs, rhs| {
-            assignments.push((lhs.clone(), rhs.clone()))
-        });
-        assignments.extend(self.stores_calls_may_make(body));
+        for (k, stmt) in body.iter().enumerate() {
+            let mut stores = self.stores_in(stmt);
+            if !continues {
+                stores.retain(|(lhs, _)| !body[k + 1..].iter().any(|s| replaces(s, lhs)));
+            }
+            assignments.extend(stores);
+        }
         let mut seeds = Vec::new();
         for (lhs, rhs) in assignments {
+            if is_local(&lhs) {
+                continue;
+            }
             let Some((holder, _)) = Self::extract_base_and_path(&lhs) else {
                 continue;
             };
@@ -403,11 +419,14 @@ impl<'a> TypeChecker<'a> {
             });
             // A method's result may point into its receiver, as a call's may point into a
             // reference argument. The method may not be instantiated yet, so this does not ask it.
-            if let Expr::MethodCall(m) = &rhs {
-                let is_mut = matches!(holder_ty, Type::Borrow { is_mut: true, .. });
-                borrowed.push(((*m.base).clone(), is_mut));
+            let is_mut = matches!(holder_ty, Type::Borrow { is_mut: true, .. });
+            for base in Self::method_receivers_in_value(&rhs) {
+                borrowed.push((base.clone(), is_mut));
             }
             for (place, is_mut) in borrowed {
+                if is_local(&place) {
+                    continue;
+                }
                 let Some((base, path)) = Self::extract_base_and_path(&place) else {
                     continue;
                 };
@@ -436,9 +455,102 @@ impl<'a> TypeChecker<'a> {
         seeds
     }
 
+    /// The stores of `stmt`, a statement of a loop body, that can reach the next pass. A pass
+    /// that runs a block of an `if` that leaves the loop has no next pass.
+    fn stores_in(&mut self, stmt: &Statement) -> Vec<(Expr, Expr)> {
+        let mut trimmed = None;
+        if let Statement::ExprStmt(e) = stmt {
+            if matches!(&e.expr, Expr::If(i) if Self::leaves_the_loop(&i.then_block)) {
+                let mut copy = stmt.clone();
+                if let Statement::ExprStmt(ExprStmtStmt {
+                    expr: Expr::If(i), ..
+                }) = &mut copy
+                {
+                    i.then_block.clear();
+                }
+                trimmed = Some(copy);
+            }
+        }
+        let stmts = std::slice::from_ref(trimmed.as_ref().unwrap_or(stmt));
+        let mut stores = Vec::new();
+        Self::each_assignment(stmts, &mut |lhs, rhs| {
+            stores.push((lhs.clone(), rhs.clone()))
+        });
+        stores.extend(self.stores_calls_may_make(stmts));
+        stores
+    }
+
+    /// Whether a pass that runs `block` leaves the loop: it ends in `break` or `return`, and no
+    /// `continue` starts the next pass before that.
+    fn leaves_the_loop(block: &[Statement]) -> bool {
+        matches!(
+            block.last(),
+            Some(Statement::Break(_) | Statement::Return(_))
+        ) && !Self::has_continue(block)
+    }
+
+    /// Whether `stmts` has a `continue` at any depth, also one of an inner loop.
+    fn has_continue(stmts: &[Statement]) -> bool {
+        let mut found = false;
+        Self::each_block(stmts, &mut |block| {
+            found |= block.iter().any(|s| matches!(s, Statement::Continue(_)));
+        });
+        found
+    }
+
+    /// The places in `body` where a name means a variable that `body` declares: the uses after a
+    /// `let` in its block, and the uses of the variable of an inner `for` loop in that loop.
+    fn loop_local_uses(body: &[Statement]) -> HashSet<crate::syntax::Span> {
+        let mut uses = HashSet::new();
+        Self::each_block(body, &mut |block| {
+            for (k, stmt) in block.iter().enumerate() {
+                let (name, scope) = match stmt {
+                    Statement::LetDecl(l) => (l.name.as_ref(), &block[k + 1..]),
+                    Statement::ForLoop(l) => (l.iter.as_str(), l.body.as_slice()),
+                    _ => continue,
+                };
+                crate::syntax::visit_exprs(scope, &mut |e| match e {
+                    Expr::Identifier(id)
+                        if id.name.as_ref() == name
+                            && id.span != crate::syntax::Span::default() =>
+                    {
+                        uses.insert(id.span);
+                    }
+                    _ => {}
+                });
+            }
+        });
+        uses
+    }
+
+    /// The variable that the place `e` is in: `h` for `h`, `h.r` and `h[i]`.
+    fn root_identifier(e: &Expr) -> Option<&crate::syntax::IdentifierExpr> {
+        match e {
+            Expr::Identifier(id) => Some(id),
+            Expr::MemberAccess(m) => Self::root_identifier(&m.base),
+            Expr::IndexAccess(i) => Self::root_identifier(&i.base),
+            _ => None,
+        }
+    }
+
+    /// The receivers of the method calls whose results make up `value`: `value` itself, or a
+    /// field of a struct literal.
+    fn method_receivers_in_value(value: &Expr) -> Vec<&Expr> {
+        match value {
+            Expr::MethodCall(m) => vec![&*m.base],
+            Expr::StructInit(s) => s
+                .fields
+                .iter()
+                .flat_map(|(_, e)| Self::method_receivers_in_value(e))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
     /// Each `(place, value)` where a call in `stmts` may store `value` in `place`, written as the
-    /// assignment `place = value`. A call may store an argument that can hold a reference
-    /// through any `&mut` argument, as `hold_borrows_a_call_may_store` says.
+    /// assignment `place = value`. A call may store each argument whose parameter can hold a
+    /// reference and does not say `!keeps`, through each parameter `&mut T` where `T` can hold
+    /// a reference. A method that takes `&self` gets a reference to its receiver.
     fn stores_calls_may_make(&mut self, stmts: &[Statement]) -> Vec<(Expr, Expr)> {
         let mut calls = Vec::new();
         crate::syntax::visit_exprs(stmts, &mut |e| {
@@ -448,42 +560,95 @@ impl<'a> TypeChecker<'a> {
         });
         let mut stores = Vec::new();
         for call in &calls {
-            let (all, has_receiver, not_kept): (Vec<&Expr>, bool, u32) = match call {
-                Expr::FunctionCall(c) => {
-                    (c.args.iter().collect(), false, self.not_kept_by(&c.name))
-                }
-                Expr::MethodCall(m) => {
-                    (std::iter::once(&*m.base).chain(&m.args).collect(), true, 0)
-                }
+            let (all, has_receiver): (Vec<&Expr>, bool) = match call {
+                Expr::FunctionCall(c) => (c.args.iter().collect(), false),
+                Expr::MethodCall(m) => (std::iter::once(&*m.base).chain(&m.args).collect(), true),
                 _ => unreachable!("only calls were collected"),
             };
-            let places: Vec<&Expr> = all
-                .iter()
-                .enumerate()
-                .filter(|&(i, arg)| {
-                    self.mutable_reference_target(arg, has_receiver && i == 0)
-                        .is_some_and(|target| self.type_can_hold_reference(&target))
-                })
-                .map(|(_, arg)| match arg {
-                    Expr::Borrow(b) => &*b.expr,
-                    other => *other,
-                })
-                .collect();
-            if places.is_empty() {
-                continue;
-            }
-            for (j, value) in all.iter().enumerate() {
-                if j < 32 && not_kept & (1 << j) != 0 {
+            let (params, not_kept) = match self.declared_parameters(call) {
+                Some((params, not_kept)) if params.len() == all.len() => (Some(params), not_kept),
+                _ => match call {
+                    Expr::FunctionCall(c) => (None, self.not_kept_by(&c.name)),
+                    _ => (None, 0),
+                },
+            };
+            let mut places = Vec::new();
+            let mut values = Vec::new();
+            for (i, arg) in all.iter().enumerate() {
+                let is_receiver = has_receiver && i == 0;
+                let (target, ty) = match &params {
+                    Some(params) => {
+                        let target = match &params[i] {
+                            Type::Borrow {
+                                inner,
+                                is_mut: true,
+                                ..
+                            }
+                            | Type::Pointer(inner, _, true) => Some((**inner).clone()),
+                            _ => None,
+                        };
+                        (target, params[i].clone())
+                    }
+                    None => (
+                        self.mutable_reference_target(arg, is_receiver),
+                        self.check_expr_type_probe(arg),
+                    ),
+                };
+                if target.is_some_and(|t| self.type_can_hold_reference(&t)) {
+                    places.push(match arg {
+                        Expr::Borrow(b) => (*b.expr).clone(),
+                        other => (*other).clone(),
+                    });
+                }
+                let kept = i >= 32 || not_kept & (1 << i) == 0;
+                if !kept || !self.type_can_hold_reference(&ty) {
                     continue;
                 }
-                // The loop body is not checked yet, so the type comes from checking a copy.
-                let ty = self.operand_type_without_diagnostics(value);
-                if self.type_can_hold_reference(&ty) {
-                    stores.extend(places.iter().map(|&p| (p.clone(), (*value).clone())));
-                }
+                values.push(match (&params, &ty) {
+                    (Some(_), Type::Borrow { is_mut, .. })
+                        if is_receiver && !matches!(arg, Expr::Borrow(_)) =>
+                    {
+                        Expr::Borrow(crate::syntax::BorrowExpr::new(
+                            Box::new((*arg).clone()),
+                            *is_mut,
+                            arg.span(),
+                        ))
+                    }
+                    _ => (*arg).clone(),
+                });
+            }
+            for place in &places {
+                stores.extend(values.iter().map(|v| (place.clone(), v.clone())));
             }
         }
         stores
+    }
+
+    /// The declared types of the parameters of `call`, a method's receiver first, and the
+    /// parameters that say `!keeps`, as bits. `None` when the callee is not known before the
+    /// call is checked.
+    fn declared_parameters(&mut self, call: &Expr) -> Option<(Vec<Type>, u32)> {
+        match call {
+            Expr::FunctionCall(c) => {
+                let f = (self.env.syntax_functions.get(&c.name).copied())
+                    .or_else(|| self.env.generic_functions.get(&c.name).map(|(f, _)| *f))?;
+                let params = f.params.iter().map(|(_, t)| t.clone()).collect();
+                Some((params, self.not_kept_by(&c.name)))
+            }
+            Expr::MethodCall(m) => {
+                let ty = self.check_expr_type_probe(&m.base);
+                let speculating = std::mem::replace(&mut self.speculating, true);
+                let found = self.resolve_method_in_impls(&ty, &m.method_name, &mut HashMap::new());
+                self.speculating = speculating;
+                let (f, _) = found?;
+                let params = f.params.iter().map(|(_, t)| t.clone()).collect();
+                Some((
+                    params,
+                    crate::hir::check::borrow_clauses::not_kept_params(&f),
+                ))
+            }
+            _ => None,
+        }
     }
 
     /// Calls `f` on each `lhs = rhs` in `stmts`, inside nested blocks and loops too.
@@ -498,21 +663,47 @@ impl<'a> TypeChecker<'a> {
         }
         // `visit_exprs` reaches the blocks of every depth, so only their own statements here.
         crate::syntax::visit_exprs(stmts, &mut |e| {
-            let blocks: Vec<&[Statement]> = match e {
-                Expr::If(i) => std::iter::once(i.then_block.as_slice())
-                    .chain(i.else_block.as_deref())
-                    .collect(),
-                Expr::Match(m) => m.arms.iter().map(|a| a.body.as_slice()).collect(),
-                Expr::UnsafeBlock(u) => vec![u.stmts.as_slice()],
-                Expr::TaskBlock(t) => vec![t.stmts.as_slice()],
-                _ => Vec::new(),
-            };
-            for s in blocks.into_iter().flatten() {
+            for s in Self::blocks_of(e).into_iter().flatten() {
                 if let Statement::Assign(a) = s {
                     f(&a.lhs, &a.rhs);
                 }
             }
         });
+    }
+
+    /// Calls `f` once on each list of statements in `stmts`, at any depth: `stmts`, the bodies
+    /// of its loops, and the blocks of its expressions.
+    fn each_block(stmts: &[Statement], f: &mut dyn FnMut(&[Statement])) {
+        fn with_loop_bodies(stmts: &[Statement], f: &mut dyn FnMut(&[Statement])) {
+            f(stmts);
+            for stmt in stmts {
+                match stmt {
+                    Statement::ForLoop(l) => with_loop_bodies(&l.body, f),
+                    Statement::Loop(l) => with_loop_bodies(&l.body, f),
+                    _ => {}
+                }
+            }
+        }
+        with_loop_bodies(stmts, f);
+        // `visit_exprs` reaches the blocks of every depth, also inside loops.
+        crate::syntax::visit_exprs(stmts, &mut |e| {
+            for block in Self::blocks_of(e) {
+                with_loop_bodies(block, f);
+            }
+        });
+    }
+
+    /// The blocks of the expression `e` itself, not of the expressions inside it.
+    fn blocks_of(e: &Expr) -> Vec<&[Statement]> {
+        match e {
+            Expr::If(i) => std::iter::once(i.then_block.as_slice())
+                .chain(i.else_block.as_deref())
+                .collect(),
+            Expr::Match(m) => m.arms.iter().map(|a| a.body.as_slice()).collect(),
+            Expr::UnsafeBlock(u) => vec![u.stmts.as_slice()],
+            Expr::TaskBlock(t) => vec![t.stmts.as_slice()],
+            _ => Vec::new(),
+        }
     }
 
     /// What the checks after a `return`, `break` or `continue` change, but code that runs
