@@ -1,0 +1,183 @@
+//===- a_reference_made_in_the_value_a_match_tests_keeps_the_vec_borrowed.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The value that a `match` tests borrows `v`. In each function, code that runs after that value
+// can still read a reference into `v`, so `v` cannot change:
+//
+// - `keep` stores a reference to an element of `v` in `h`.
+// - An arm uses the reference that the tested value holds.
+// - The `match` drops a `Guard` from the tested value after the arms, and its `drop` reads `v`.
+// - The tested value makes `x` point into `v`, and an arm reads `x`.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+import std::vec;
+
+struct Holder {
+  r : &i64,
+}
+
+fn keep(h : &mut Holder, x : &i64) -> bool {
+  h.r = x;
+  return true;
+}
+
+enum Kept {
+  R(&i64),
+  Nothing,
+}
+
+fn keep_and_give(h : &mut Holder, x : &i64) -> Kept {
+  h.r = x;
+  return Kept::R(x);
+}
+
+fn first(v : &Vec<i64>) -> Kept {
+  return Kept::R(v.get_ref(0));
+}
+
+struct Guard {
+  r : &Vec<i64>,
+}
+
+impl Drop for Guard {
+  fn drop(self : &mut Guard) -> void {
+    println!("{}", self.r.len());
+  }
+}
+
+impl Guard {
+  fn first(self : &Guard) -> i64 {
+    return *self.r.get_ref(0);
+  }
+}
+
+fn make(v : &Vec<i64>) -> Guard {
+  return Guard {
+    r : v
+  };
+}
+
+fn one() -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(5i64);
+  return v;
+}
+
+fn a_call_that_stores_a_reference() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  match keep(&mut h, v.get_ref(0)) {
+    true => {}
+    false => {}
+  }
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *h.r;
+}
+
+fn a_call_that_stores_a_reference_and_a_change_in_an_arm() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  match keep(&mut h, v.get_ref(0)) {
+    true => {
+      // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:9: Cannot borrow 'v' as mutable
+      v.push(6i64);
+    }
+    false => {}
+  }
+  return *h.r;
+}
+
+// The tested value can hold a reference too, and `h` still keeps its own.
+fn a_call_that_stores_a_reference_and_gives_one() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  match keep_and_give(&mut h, v.get_ref(0)) {
+    Kept::R(r) => {
+      println!("{}", *r);
+    }
+    Kept::Nothing => {}
+  }
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *h.r;
+}
+
+fn an_arm_that_uses_the_reference_in_the_value() -> i64 {
+  let mut v = one();
+  match first(&v) {
+    Kept::R(r) => {
+      // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:9: Cannot borrow 'v' as mutable
+      v.push(6i64);
+      return *r;
+    }
+    Kept::Nothing => {
+      return 0i64;
+    }
+  }
+}
+
+fn a_guard_that_is_dropped_after_the_arms() -> void {
+  let mut v = one();
+  match make(&v).first() {
+    5i64 => {
+      // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:9: Cannot borrow 'v' as mutable
+      v.push(6i64);
+    }
+    _ => {}
+  }
+}
+
+fn a_guard_written_as_a_struct_literal() -> void {
+  let mut v = one();
+  match Guard {
+    r : &v
+  }.first() {
+    5i64 => {
+      // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:9: Cannot borrow 'v' as mutable
+      v.push(6i64);
+    }
+    _ => {}
+  }
+}
+
+// `x` gets the value of the `match`. Before that, the tested value makes `x` point into `v`.
+fn a_variable_that_the_tested_value_points_into_the_vec() -> i64 {
+  let mut v = one();
+  let other = one();
+  let mut x = other.get_ref(0);
+  x = match (if v.len() > 0 {
+    x = v.get_ref(0);
+    1
+  } else {
+    2
+  }) {
+    1 => {
+      // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:9: Cannot borrow 'v' as mutable
+      v.push(7i64);
+      x
+    }
+    _ => {
+      x
+    }
+  };
+  return *x;
+}
+
+// CHECK: 7 error(s) emitted
+fn main() -> i32 {
+  return 0;
+}
