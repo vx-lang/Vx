@@ -1509,13 +1509,8 @@ impl<'c> LowerToMelior<'c> for AssignStmt {
                             if let Some(rank) = crate::codegen::generator::tensor_field_rank(
                                 &struct_decl.fields[field_idx].1,
                             ) {
-                                let stored_ty = crate::codegen::lower::expr::field_storage_ty(
-                                    gen,
-                                    &struct_decl.fields[field_idx].1,
-                                    field_ty,
-                                )?;
                                 field_val = super::expr::tensor_into_field(
-                                    gen, &new_b, field_val, rhs_ty, stored_ty, rank,
+                                    gen, &new_b, field_val, rhs_ty, field_ty, rank,
                                 )?;
                             }
 

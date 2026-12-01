@@ -138,13 +138,6 @@ pub struct MeliorGenerator<'c> {
     pub(crate) tagless_enums: std::cell::RefCell<HashMap<String, usize>>,
     /// `Box` and `NonNull`, when they are the standard ones: their pointer is never null.
     pub(crate) never_null_structs: std::collections::HashSet<crate::symbol::Symbol>,
-
-    /// The variant payload slots that name an address space (`ptr<1>`), by enum name and
-    /// `(variant, position)`. A descriptor built by hand in the variant expression matches
-    /// its slot, so one that names no space stays plain.
-    pub(crate) spaced_payload_variants: std::cell::RefCell<
-        std::collections::HashMap<String, std::collections::HashSet<(String, usize)>>,
-    >,
     pub continue_blocks: Vec<*const melior::ir::Block<'c>>,
     pub allocs: std::collections::HashSet<String>,
     /// The struct slots whose lifetime a `let` started, by their `llvm.alloca` value. Only
@@ -1143,7 +1136,6 @@ impl<'c> MeliorGenerator<'c> {
             enum_tensor_payloads: Default::default(),
             tagless_enums: Default::default(),
             never_null_structs: Default::default(),
-            spaced_payload_variants: Default::default(),
             continue_blocks: Vec::new(),
             allocs: std::collections::HashSet::new(),
             started_slots: std::collections::HashSet::new(),
@@ -2571,27 +2563,13 @@ impl<'c> MeliorGenerator<'c> {
                 {
                     let rank = tensor_field_rank(&ty).expect("a tensor payload has a rank");
                     let tensor_memref = erase_memref_extents(&self.lower_type_str(tensor_ty)?);
-                    let space: u32 = tensor_memref
-                        .clone()
-                        .rsplit_once(',')
-                        .and_then(|(_, rest)| {
-                            rest.trim().trim_end_matches('>').trim().parse::<u32>().ok()
-                        })
-                        .unwrap_or(0);
+                    let space = crate::codegen::lower::expr::memref_space(&tensor_memref);
                     self.enum_tensor_payloads
                         .borrow_mut()
                         .entry(struct_name.to_string())
                         .or_default()
                         .insert((v_name.to_string(), position), tensor_memref.clone());
                     lowered = crate::codegen::lower::expr::spaced_descriptor_str(rank, space);
-                    let lowered_no_space = crate::codegen::generator::tensor_descriptor_str(rank);
-                    if lowered != lowered_no_space {
-                        self.spaced_payload_variants
-                            .borrow_mut()
-                            .entry(struct_name.to_string())
-                            .or_default()
-                            .insert((v_name.to_string(), position));
-                    }
                 } else if lowered.starts_with("memref<") {
                     lowered = "!llvm.ptr".to_string();
                 }
@@ -2644,10 +2622,7 @@ impl<'c> MeliorGenerator<'c> {
             let tensor_ty =
                 tensor_payload_of(ty).expect("a tensor field has a tensor under its wrappers");
             let tensor_memref = erase_memref_extents(&self.lower_type_str(tensor_ty)?);
-            let space: u32 = tensor_memref
-                .rsplit_once(',')
-                .and_then(|(_, rest)| rest.trim().trim_end_matches('>').trim().parse::<u32>().ok())
-                .unwrap_or(0);
+            let space = crate::codegen::lower::expr::memref_space(&tensor_memref);
             return Ok(crate::codegen::lower::expr::spaced_descriptor_str(
                 rank, space,
             ));
