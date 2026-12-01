@@ -1124,6 +1124,25 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Ends each borrow made since `before` that no variable in scope holds. Unlike
+    /// `restore_borrows_keeping_held`, a borrow that ended since `before` stays ended.
+    pub(crate) fn end_unheld_borrows_since(
+        &mut self,
+        before: &HashMap<crate::symbol::Symbol, Vec<BorrowRecord>>,
+    ) {
+        let held = |n: &str| {
+            self.borrow.is_running_task(n)
+                || Self::holder_depth(&self.scopes, &self.pending_lets, n).is_some()
+        };
+        let unheld: Vec<_> = self
+            .borrow
+            .added_copies_since(before)
+            .into_iter()
+            .filter(|(_, r)| !r.borrower_name.as_deref().is_some_and(held))
+            .collect();
+        self.borrow.forget_one_copy_each(unheld);
+    }
+
     /// A `let` declares a new variable `name`. The borrows of an older variable of that name are
     /// not borrows of the new one, so they wait until the scope of the new variable ends.
     pub(crate) fn shadow_borrows(&mut self, name: &str) {
@@ -2354,6 +2373,7 @@ impl<'a> TypeChecker<'a> {
         let prev_params = std::mem::take(&mut self.borrow.current_params);
         let prev_provenance = std::mem::take(&mut self.borrow.ref_provenance);
         let prev_store_targets = std::mem::take(&mut self.borrow.store_targets);
+        let prev_held_until_return = std::mem::take(&mut self.borrow.held_until_return);
         let prev_store_target_vars = std::mem::take(&mut self.borrow.store_target_vars);
         let prev_views = std::mem::take(&mut self.borrow.views);
         let prev_foreign_views = std::mem::take(&mut self.borrow.foreign_views);
@@ -2596,6 +2616,7 @@ impl<'a> TypeChecker<'a> {
         self.borrow.current_params = prev_params;
         self.borrow.ref_provenance = prev_provenance;
         self.borrow.store_targets = prev_store_targets;
+        self.borrow.held_until_return = prev_held_until_return;
         self.borrow.store_target_vars = prev_store_target_vars;
         self.borrow.views = prev_views;
         self.borrow.foreign_views = prev_foreign_views;

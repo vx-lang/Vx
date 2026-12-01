@@ -76,6 +76,10 @@ pub(crate) struct BorrowCx {
     /// The tasks that have started and that nothing has joined yet. A task holds its borrows
     /// until then, also where no statement names it. See `check/tasks.rs`.
     running_tasks: HashSet<String>,
+    /// The reference parameters through which a call stored a borrow. The caller can read the
+    /// stored reference after the function returns, so their borrows never end. Reset per
+    /// function.
+    pub(crate) held_until_return: HashSet<String>,
     /// What each view variable (`let r = q[i]`) borrows. Reset per function.
     pub(crate) views: HashMap<Symbol, crate::hir::check::views::View>,
     /// The variables bound to a view of memory from a raw pointer (`tensor_view_1d`,
@@ -148,6 +152,7 @@ impl Default for BorrowCx {
             borrowers_ever: HashMap::new(),
             drops: Default::default(),
             running_tasks: HashSet::new(),
+            held_until_return: HashSet::new(),
             stored: Vec::new(),
         }
     }
@@ -196,7 +201,10 @@ impl BorrowCx {
     /// around it can see that variable. A loop body that names a variable from outside it
     /// answers yes too, because its next pass names it again.
     pub(crate) fn is_variable_used_after(&self, name: &str) -> bool {
-        if self.is_running_task(name) || self.drops.drop_reads_borrows(name) {
+        if self.is_running_task(name)
+            || self.held_until_return.contains(name)
+            || self.drops.drop_reads_borrows(name)
+        {
             return true;
         }
         self.used_after_in(name, self.block_liveness.len())
@@ -740,10 +748,17 @@ impl BorrowCx {
     ) {
         // One copy each: an equal record from before can belong to an outer variable of this
         // name, as after `x = &q` in the same block.
-        for (base, record) in self.added_copies_since(before) {
-            if record.borrower_name.as_deref() != Some(holder) {
-                continue;
-            }
+        let held: Vec<_> = self
+            .added_copies_since(before)
+            .into_iter()
+            .filter(|(_, r)| r.borrower_name.as_deref() == Some(holder))
+            .collect();
+        self.forget_one_copy_each(held);
+    }
+
+    /// Drop one copy of each of `records`, as [`Self::added_copies_since`] returned them.
+    pub(crate) fn forget_one_copy_each(&mut self, records: Vec<(Symbol, BorrowRecord)>) {
+        for (base, record) in records {
             let list = self.active_borrows.get_mut(&base).expect("an added record");
             let at = list
                 .iter()

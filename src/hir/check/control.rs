@@ -609,8 +609,15 @@ impl<'a> TypeChecker<'a> {
         if let Some(else_block) = &if_expr.else_block {
             Self::extract_uses_block(else_block, None, &mut branch_uses);
         }
+        // The condition is a `bool`: its borrows end before a branch runs, and the variable of
+        // `let x = if ...` does not hold them.
+        let target = self.current_assignment_target.take();
+        let borrows_before_cond = self.borrow.snapshot();
         let cond_ty =
             self.check_head_of_branches(branch_uses, |c| c.check_expr_type(&mut if_expr.cond));
+        self.check_frame_escape_of_a_condition(&if_expr.cond);
+        self.end_unheld_borrows_since(&borrows_before_cond);
+        self.current_assignment_target = target;
         if cond_ty != Type::Scalar(ElementType::Bool) {
             self.errors
                 .push("Condition in if expression must be of type bool (i1)".to_string());
