@@ -1346,6 +1346,40 @@ impl Type {
             _ => {}
         }
     }
+
+    /// Whether anything inside this type is a `Storage::Stack` tensor, at any depth. A struct
+    /// value or an enum value can outlive the function that made it, so nothing it holds can
+    /// be the memory of one function's frame. A `&` or a raw pointer does not hold the buffer,
+    /// but a type behind one is still inside the value's type, so this walks through it too.
+    pub fn holds_a_stack_tensor(&self) -> bool {
+        let mut found = false;
+        self.for_each_tensor_type(&mut |_, _, _, storage| {
+            if *storage == Storage::Stack {
+                found = true;
+            }
+        });
+        found
+    }
+
+    /// Whether a value of this type is, or carries by value, a `Storage::Stack` tensor. A `&`,
+    /// a borrow or a raw pointer reads the buffer where it is instead of moving it, so the
+    /// walk stops there: a parameter that says `&` can take a stack tensor.
+    pub fn moves_a_stack_tensor(&self) -> bool {
+        if matches!(self, Type::Tensor(.., Storage::Stack)) {
+            return true;
+        }
+        match self {
+            Type::Ref(..) | Type::Borrow { .. } | Type::Pointer(..) => false,
+            Type::Verified(inner)
+            | Type::Distinct(inner)
+            | Type::DisjointRanges(inner)
+            | Type::Pinned(inner, _) => inner.moves_a_stack_tensor(),
+            Type::GenericInstance(base, args) => {
+                base.moves_a_stack_tensor() || args.iter().any(Type::moves_a_stack_tensor)
+            }
+            _ => false,
+        }
+    }
 }
 
 /// The value of a const generic argument written with numbers and `+ - * /`, as text: `3.14`,

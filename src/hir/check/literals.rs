@@ -930,6 +930,27 @@ impl<'a> TypeChecker<'a> {
                         }
                         previous = Some(previous.map_or(index, |p| p.max(index)));
                         let expected_type = &struct_fields[index].1.substitute(&mapping);
+                        // A type argument is concrete here, so a `Storage::Stack` tensor that
+                        // rode in as one shows up now: the struct value can outlive the frame
+                        // that made the tensor, and the field would carry its buffer.
+                        if !self.speculating && expected_type.holds_a_stack_tensor() {
+                            self.errors.error_with_code(
+                                crate::diagnostic::DiagnosticCode::E4005,
+                                format!(
+                                    "the type arguments of '{base_name}' make the field \
+                                     '{f_name}' a `Storage::Stack` tensor. A struct value can \
+                                     outlive the function that made it, and a tensor with \
+                                     `Storage::Stack` is the memory of the frame of the \
+                                     function that made it: use `Storage::Heap` or \
+                                     `Storage::Auto`"
+                                ),
+                                Some(crate::diagnostic::SourceSpan::from_ast_span(
+                                    &Some(f_expr.span())
+                                        .filter(|s| s.line > 0)
+                                        .unwrap_or(literal_span),
+                                )),
+                            );
+                        }
                         // `&mut a` stored as a raw pointer keeps no borrow of `a`.
                         if Self::is_raw_pointer(expected_type) {
                             self.borrow.drops.note_raw_pointer();

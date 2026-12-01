@@ -1,0 +1,23 @@
+//===- an_option_parameter_does_not_name_storage_stack.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+//
+// A stack tensor can ride inside a value, as the payload of `Option`, so a by-value
+// parameter is walked at any depth. A tensor with `Storage::Stack` is the memory of the
+// frame of the function that made it, and the callee could keep the value.
+
+// CHECK: parameter 'o' of function 'take' takes a `Storage::Stack` tensor by value
+import core::option;
+
+fn take(o : Option<Tensor<f32, [4], Storage::Stack>>) -> f32 {
+  return 1.0;
+}
+
+fn main() -> i32 {
+  return 0;
+}

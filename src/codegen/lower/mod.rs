@@ -1641,6 +1641,17 @@ pub enum LowerError {
     ParseType(String),
 }
 
+impl std::fmt::Display for LowerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LowerError::UnsupportedElementType(why) | LowerError::ParseType(why) => {
+                write!(f, "{why}")
+            }
+            LowerError::Melior(e) => write!(f, "{e:?}"),
+        }
+    }
+}
+
 impl From<melior::Error> for LowerError {
     fn from(e: melior::Error) -> Self {
         LowerError::Melior(e)

@@ -2057,7 +2057,21 @@ impl<'a> TypeChecker<'a> {
                     Self::substitute_topology_in_type(t.substitute(mapping), topo_mapping);
                 (n.clone(), substituted)
             })
-            .collect();
+            .collect::<Vec<(crate::symbol::Symbol, Type)>>();
+        // The type arguments of the instance are concrete here, so a `Storage::Stack` tensor
+        // that rode in as one shows up now: `fn first<T>(t: T)` called with one carries the
+        // buffer of the caller's frame into the callee's.
+        for (n, t) in &new_params {
+            if !self.speculating && t.moves_a_stack_tensor() {
+                self.errors.push(format!(
+                    "parameter '{n}' of '{mangled_name}' takes a `Storage::Stack` tensor by \
+                     value. A tensor with `Storage::Stack` is the memory of the frame of the \
+                     function that made it, and a by-value parameter is memory of the frame \
+                     of the callee: pass it by reference with `&`, or take `Storage::Heap` or \
+                     `Storage::Auto`"
+                ));
+            }
+        }
         let new_ret = Self::substitute_topology_in_type(
             generic_func.return_type.substitute(mapping),
             topo_mapping,
