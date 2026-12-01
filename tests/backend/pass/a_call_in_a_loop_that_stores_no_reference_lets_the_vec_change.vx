@@ -1,0 +1,137 @@
+//===- a_call_in_a_loop_that_stores_no_reference_lets_the_vec_change.vx - Vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Each loop below makes a call that cannot store a reference to a variable from before the loop.
+// So the next pass can change that variable, and the loop compiles. The value is a number, the
+// parameter says `!keeps`, `h` is passed as `&h`, or the `&mut` points at a `Vec<i64>`.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}a number from a function call: 9{{$}}
+// CHECK-NEXT: {{^}}a number from a method call: 9{{$}}
+// CHECK-NEXT: {{^}}a parameter that says !keeps: 15{{$}}
+// CHECK-NEXT: {{^}}a holder passed as &h: 15{{$}}
+// CHECK-NEXT: {{^}}numbers behind a &mut parameter: 6{{$}}
+import std::vec;
+
+struct Holder {
+  r : &i64,
+}
+
+fn length_if_zero(h : &mut Holder, n : i32) -> i32 {
+  if *h.r == 0i64 {
+    return n;
+  }
+  return 0;
+}
+
+fn add_without_keeping(h : &mut Holder, x : &i64) -> i64 ensures !keeps(x) {
+  return *h.r + *x;
+}
+
+fn keep_in(out : &mut Holder, h : &Holder, x : &i64) -> i64 {
+  out.r = x;
+  return *h.r + *x;
+}
+
+fn mark(seen : &mut Vec<i64>, x : i64, log : &mut Vec<i64>) -> bool {
+  seen.push(x);
+  log.push(x);
+  return true;
+}
+
+impl Holder {
+  fn length_if_zero(self : &mut Holder, n : i32) -> i32 {
+    if *self.r == 0i64 {
+      return n;
+    }
+    return 0;
+  }
+}
+
+fn one() -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(5i64);
+  return v;
+}
+
+fn a_number_from_a_function_call() -> i32 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut total = 0;
+  for i in 0..3 {
+    v.push(6i64);
+    total = total + length_if_zero(&mut h, v.len());
+  }
+  return total;
+}
+
+fn a_number_from_a_method_call() -> i32 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut total = 0;
+  for i in 0..3 {
+    v.push(6i64);
+    total = total + h.length_if_zero(v.len());
+  }
+  return total;
+}
+
+fn a_parameter_that_says_not_kept() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut total = 0i64;
+  for i in 0..3 {
+    v.push(6i64);
+    total = total + add_without_keeping(&mut h, v.get_ref(0));
+  }
+  return total;
+}
+
+fn a_holder_passed_as_a_shared_reference() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let h = Holder {
+    r : &zero
+  };
+  let mut total = 0i64;
+  for i in 0..3 {
+    v.push(6i64);
+    let mut out = Holder {
+      r : &zero
+    };
+    total = total + keep_in(&mut out, &h, v.get_ref(0));
+  }
+  return total;
+}
+
+fn numbers_behind_a_mut_parameter(seen : &mut Vec<i64>) -> i64 {
+  let mut log = Vec<i64>::new();
+  for i in 0..3 {
+    mark(seen, 6i64, &mut log);
+  }
+  return log.get(0);
+}
+
+fn main() -> i32 {
+  println!("a number from a function call: {}", a_number_from_a_function_call());
+  println!("a number from a method call: {}", a_number_from_a_method_call());
+  println!("a parameter that says !keeps: {}", a_parameter_that_says_not_kept());
+  println!("a holder passed as &h: {}", a_holder_passed_as_a_shared_reference());
+  let mut seen = Vec<i64>::new();
+  println!("numbers behind a &mut parameter: {}", numbers_behind_a_mut_parameter(&mut seen));
+  return 0;
+}
