@@ -2156,12 +2156,15 @@ impl<'a> TypeChecker<'a> {
                         // `rq`'s last use. Conflicts are checked on `rq`, which already holds
                         // its own borrow of it.
                         if is_reborrow {
-                            for (owner, owner_path) in self.borrow.borrowed_by(&name) {
+                            // What `rq` only borrows shared, `&mut *rq` cannot change either.
+                            for (owner, owner_path, owner_mut) in
+                                self.borrow.borrowed_by_with_mutability(&name)
+                            {
                                 self.borrow.record(
                                     &owner,
                                     BorrowRecord {
                                         carried_from: None,
-                                        is_mut: *is_mut,
+                                        is_mut: *is_mut && owner_mut,
                                         scope_depth: self.scopes.len(),
                                         borrower_name: self.current_assignment_target.clone(),
                                         path: owner_path,
@@ -2588,6 +2591,12 @@ impl<'a> TypeChecker<'a> {
 
     /// The depth of the scope `name` was declared in. Vx has no globals, so a name that is
     /// not open any more was declared in a block that has already ended, deeper than here.
+    /// Whether no variable named `name` hides another one. The borrow table names variables, so
+    /// two variables of one name share their records.
+    pub(crate) fn declared_once(&self, name: &str) -> bool {
+        self.scopes.iter().filter(|s| s.contains_key(name)).count() == 1
+    }
+
     pub(crate) fn scope_depth_of(&self, name: &str) -> usize {
         self.scopes
             .iter()
