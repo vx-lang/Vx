@@ -5,15 +5,17 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// Methods of the vector types `<N x T>`: math on each lane, the sum of the lanes, and tests and
+// Methods of the vector types `<N x T>`: math on each lane, the sum of the lanes, the lanes in
+// the opposite order, a choice between two vectors, a table lookup in each lane, and tests and
 // bits of the lanes of a `<N x bool>`. Each method is an `mlir!` block, so both code generators
 // make the same vector operation. LLVM makes one instruction for all the lanes where the target
 // has one.
 //
 // An `mlir!` block names one MLIR type, so the macros below write an `impl` for each count of
-// lanes and each element type. `sum`, `any`, `all` and `to_bitmask` use the `vector` and `llvm`
-// dialects, which the checker does not verify, so each one is in an `unsafe` block. Each gives a
-// value for each input. `core::slice` reads a vector from a `Slice`, and `std::vec` from a `Vec`.
+// lanes and each element type. `sum`, `any`, `all`, `to_bitmask`, `reverse` and `lookup` use the
+// `vector` and `llvm` dialects, which the checker does not verify, so each one is in an `unsafe`
+// block. Each gives a value for each input. `core::slice` reads a vector from a `Slice`, and
+// `std::vec` from a `Vec`.
 
 macro_rules stamp_float_vector {
   ($n : expr , $t : ident) => {
@@ -72,6 +74,39 @@ macro_rules stamp_float_vector {
   };
 }
 
+/// A vector type whose lanes a mask `M` with the same count of lanes can choose. A mask calls it
+/// in `m.select(a, b)`.
+trait Choose<M> {
+  /// Lane `k` of `self` where lane `k` of `m` is true, and lane `k` of `other` where it is false.
+  fn choose(self : Self, m : M, other : Self) -> Self;
+}
+
+// Methods for every element type. `$e` is the MLIR type of an element: `u8` is `i8` in MLIR.
+macro_rules stamp_lanes {
+  ($n : expr , $t : ident , $e : ident) => {
+    impl <$n x $t> {
+      /// The lanes in the opposite order: lane `k` of the result is lane `N - 1 - k` of `self`.
+      pub fn reverse(self : <$n x $t>) -> <$n x $t> {
+        return unsafe {
+          mlir!( inputs : (%a = self : vector<$n x $e>), returns : <$n x $t>, dialects : ["llvm"]) {
+            %r = llvm.call_intrinsic "llvm.vector.reverse"(%a) : (vector<$n x $e>) -> vector<$n x $e>
+            macro.yield %r : vector<$n x $e>
+          }
+        };
+      }
+    }
+
+    impl Choose<<$n x bool>> for <$n x $t> {
+      fn choose(self : <$n x $t>, m : <$n x bool>, other : <$n x $t>) -> <$n x $t> {
+        return mlir!( inputs : (%m = m : vector<$n x i1>, %a = self : vector<$n x $e>, %b = other : vector<$n x $e>), returns : <$n x $t>, dialects : ["arith"]) {
+          %r = arith.select %m, %a, %b : vector<$n x i1>, vector<$n x $e>
+          macro.yield %r : vector<$n x $e>
+        };
+      }
+    }
+  };
+}
+
 // `$bits` is the MLIR integer type with one bit for each lane.
 macro_rules stamp_mask {
   ($n : expr , $bits : ident) => {
@@ -107,8 +142,52 @@ macro_rules stamp_mask {
           }
         };
       }
+
+      /// Lane `k` of `a` where lane `k` of the mask is true, and lane `k` of `b` where it is
+      /// false.
+      pub fn select<V : Choose<<$n x bool>>>(self : <$n x bool>, a : V, b : V) -> V {
+        return a.choose(self, b);
+      }
     }
   };
+}
+
+impl <16 x u8> {
+  /// A lookup in a table of 16 bytes for each lane. Lane `k` of the result is lane
+  /// `idx[k] & 15` of `self`. On x86-64 with SSSE3 it is one `pshufb` after the `& 15`, and on
+  /// AArch64 one `tbl`.
+  pub fn lookup(self : <16 x u8>, idx : <16 x u8>) -> <16 x u8> {
+    let i = idx & splat(15u8);
+    let mut r : <16 x u8> = splat(0u8);
+    r[0] = self.lane_at(i[0]);
+    r[1] = self.lane_at(i[1]);
+    r[2] = self.lane_at(i[2]);
+    r[3] = self.lane_at(i[3]);
+    r[4] = self.lane_at(i[4]);
+    r[5] = self.lane_at(i[5]);
+    r[6] = self.lane_at(i[6]);
+    r[7] = self.lane_at(i[7]);
+    r[8] = self.lane_at(i[8]);
+    r[9] = self.lane_at(i[9]);
+    r[10] = self.lane_at(i[10]);
+    r[11] = self.lane_at(i[11]);
+    r[12] = self.lane_at(i[12]);
+    r[13] = self.lane_at(i[13]);
+    r[14] = self.lane_at(i[14]);
+    r[15] = self.lane_at(i[15]);
+    return r;
+  }
+
+  // Lane `i` of `self`, for an `i` from 0 to 15 that is known only when the program runs.
+  fn lane_at(self : <16 x u8>, i : u8) -> u8 {
+    return unsafe {
+      mlir!( inputs : (%a = self : vector<16 x i8>, %i = i : i8), returns : u8, dialects : ["arith", "vector"]) {
+        %k = arith.index_castui %i : i8 to index
+        %r = vector.extract %a[%k] : i8 from vector<16 x i8>
+        macro.yield %r : i8
+      }
+    };
+  }
 }
 
 stamp_float_vector!(2, f64);
@@ -117,6 +196,20 @@ stamp_float_vector!(8, f64);
 stamp_float_vector!(4, f32);
 stamp_float_vector!(8, f32);
 stamp_float_vector!(16, f32);
+
+stamp_lanes!(2, f64, f64);
+stamp_lanes!(4, f64, f64);
+stamp_lanes!(8, f64, f64);
+stamp_lanes!(4, f32, f32);
+stamp_lanes!(8, f32, f32);
+stamp_lanes!(16, f32, f32);
+stamp_lanes!(2, i64, i64);
+stamp_lanes!(4, i64, i64);
+stamp_lanes!(8, i64, i64);
+stamp_lanes!(4, i32, i32);
+stamp_lanes!(8, i32, i32);
+stamp_lanes!(16, i32, i32);
+stamp_lanes!(16, u8, i8);
 
 stamp_mask!(2, i2);
 stamp_mask!(4, i4);
