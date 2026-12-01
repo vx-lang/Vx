@@ -5822,6 +5822,8 @@ static void expandLaneMatmulWithMma(OpBuilder &b, vx::LaneMatmulOp op,
   };
 
   if (fragments) {
+    // Each piece of the accumulator is one matrix of the lane: the unrolled
+    // loop gives it the slot that `moveLaneFragments` moves.
     for (int64_t top = 0; top < m; top += 16)
       for (int64_t left = 0; left < n; left += 8)
         piece(b, loc, index(top), index(left), (top / 16) * (n / 8) + left / 8);

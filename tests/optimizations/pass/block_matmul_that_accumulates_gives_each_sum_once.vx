@@ -10,7 +10,8 @@
 // each warp of the `mma.sync` path must add its own band of 16 rows: a warp
 // that adds a band of another warp reads what that warp stored, and the sum of
 // that row grows by one product each time. So every row of the sum gets one
-// product of the loop, and the test fails when a row has more.
+// product of the loop. On a GPU, where the lanes of a block run in parallel,
+// the sums check fails when a row has more.
 //
 // The bands are a fact of the kernel, so the MLIR says them: the loop over the
 // rows starts at the row of the warp (`tid.x / 32 * 16`) and steps over all
@@ -57,8 +58,13 @@ fn main() -> i32 {
 
 // MLIR-LABEL: func.func @{{.*}}accumulate
 // The rows loop of the block: one warp starts at its own row, and steps over
-// the rows of all the warps of the block.
-// MLIR: {{%[a-z0-9._]+}} = arith.divui {{%thread_id_x[0-9_]*}}, {{%c32[0-9_]*}} : index
+// the rows of all the warps of the block. The start and the step are tied to
+// the warp, so the checks refuse a loop whose warps repeat rows, and one that
+// leaves rows without a product.
+// MLIR: [[WARPS:%[0-9]+]] = arith.divui {{%c128[0-9_]*}}, {{%c32[0-9_]*}} : index
+// MLIR: [[WARP:%[0-9]+]] = arith.divui {{%thread_id_x[0-9_]*}}, {{%c32[0-9_]*}} : index
+// MLIR: [[START:%[0-9]+]] = arith.muli [[WARP]], {{%c16[0-9_]*}} : index
+// MLIR: [[STEP:%[0-9]+]] = arith.muli [[WARPS]], {{%c16[0-9_]*}} : index
+// MLIR: scf.for {{%[a-z0-9_]+}} = [[START]] to {{%c128[0-9_]*}} step [[STEP]] {
 // MLIR-NOT: scf.for {{%[a-z0-9._]+}} = {{%c0[0-9_]*}} to {{%c128[0-9_]*}} step {{%c16[0-9_]*}} {
-// MLIR: scf.for {{%[a-z0-9._]+}} = {{%[a-z0-9._]+}} to {{%c128[0-9_]*}} step {{%[a-z0-9._]+}} {
 // CHECK: {{^}}first 128 last 128 sum of all 262144{{$}}
