@@ -1875,6 +1875,18 @@ pub fn emit_module_mlir(
     for (gid, s) in sigs {
         ctx.func_sigs.insert(gid, s);
     }
+    // A C function used as a value: its `extern` declaration gives the signature.
+    for (name, sig) in &registry.fn_sigs {
+        if !sig.is_extern(name) || ctx.func_sigs.contains_key(&sig.gid) {
+            continue;
+        }
+        let params: Option<Vec<String>> =
+            sig.params.iter().map(|t| ty_mlir(t, &ctx).ok()).collect();
+        let ret = ty_mlir(&sig.ret_ty, &ctx).unwrap_or_else(|_| "()".to_string());
+        if let Some(params) = params {
+            ctx.func_sigs.insert(sig.gid, (params, ret));
+        }
+    }
     // Two module-wide numbering schemes are threaded through the per-function emit:
     //
     //  - String literals. Each function's literals are numbered from a running module-wide base, so a

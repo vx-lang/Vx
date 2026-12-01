@@ -380,7 +380,13 @@ impl<'a> Parser<'a> {
                 )));
             }
             Ok(Type::Simd(el_ty, n))
-        } else if self.match_token(&TokenType::Fn) {
+        } else if self.check(&TokenType::Fn)
+            || (self.check(&TokenType::Unsafe) && matches!(self.peek_n(1).kind, TokenType::Fn))
+        {
+            // `unsafe fn(..) -> R`: a call through it needs an unsafe block, as a call of an
+            // `unsafe fn` or a C function does.
+            let unsafe_fn = self.match_token(&TokenType::Unsafe);
+            self.consume(&TokenType::Fn, "Expected 'fn'")?;
             self.consume(&TokenType::LeftParen, "Expected '(' after 'fn'")?;
             let mut params = Vec::new();
             while !self.check(&TokenType::RightParen) && !self.check(&TokenType::Eof) {
@@ -395,7 +401,7 @@ impl<'a> Parser<'a> {
             )?;
             self.consume(&TokenType::Arrow, "Expected '->' after function parameters")?;
             let ret = self.parse_type()?;
-            Ok(Type::Function(params, Box::new(ret), false))
+            Ok(Type::Function(params, Box::new(ret), unsafe_fn))
         } else if self.match_token(&TokenType::OrOr) {
             self.consume(&TokenType::Arrow, "Expected '->' after closure parameters")?;
             let ret = self.parse_type()?;
