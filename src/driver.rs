@@ -1519,6 +1519,29 @@ impl CompilerDriver {
     /// One caller walks a `HashMap` and the other a `Vec`, and reading the first match out of
     /// either used to stamp a different target triple on the same program from one run to the
     /// next, and a different one again under `-j`.
+    /// The target the run and object paths build for: what a `--host` file declares.
+    ///
+    /// `host_arch` can also name a topology the *program* declares -- `host_arch_of`
+    /// prefers a declared host over the synthesised native one, and a program that
+    /// declares a `spirv64` device answers it. That derivation exists for the triple
+    /// `emit-llvm` stamps (#342), not for machine code: without a `--host` file naming
+    /// one, there is no declaration to build for, so run and object build for the
+    /// machine vxc runs on, as they always have. `--host default` is not a declaration
+    /// either: the native path in jit.rs keeps today's behavior for it (#4308).
+    fn declared_build_target(
+        &self,
+        host_arch: Option<&str>,
+    ) -> Result<Option<crate::arch::TargetSpec>, String> {
+        let named = self.options.host.as_deref().is_some_and(|h| h != "default");
+        if named {
+            host_arch
+                .map(|arch| crate::arch::TargetSpec::from_declared(arch, None, &[]))
+                .transpose()
+        } else {
+            Ok(None)
+        }
+    }
+
     fn host_arch_of<'a>(
         programs: impl Iterator<Item = &'a crate::syntax::Program>,
     ) -> Option<String> {
@@ -1736,13 +1759,6 @@ impl CompilerDriver {
         main_file: &std::path::Path,
         mlir_args: &[String],
     ) -> Result<(), String> {
-        // What the host file declares, once, for every action that builds for a machine.
-        // `None` -- `--host default` -- is not a declaration: the native path in jit.rs
-        // keeps today's behavior for it (#4308).
-        let target = match host_arch.as_deref() {
-            None => None,
-            Some(arch) => Some(crate::arch::TargetSpec::from_declared(arch, None, &[])?),
-        };
         let verified = crate::intern_mode::timed("mlir_verify", || module.as_operation().verify());
         if !verified {
             return Err(format!("MLIR verification failed for {}", filename));
@@ -1824,11 +1840,13 @@ impl CompilerDriver {
                 // stamped `nvptx64-nvidia-cuda` onto a module containing `main`, which NVPTX
                 // has no notion of.
                 if self.options.action == Action::EmitLlvm {
-                    // The target of the module is what the host file declares; `--host
-                    // default` names no attributes, as before. An arch no target has was
-                    // already refused when `target` was built, with the same message for
-                    // every action: emit-llvm does not refuse alone anymore.
-                    if let Some(spec) = &target {
+                    // The target of the module is what the host model answers: the `--host`
+                    // file, or a host the program itself declares. An arch no target has
+                    // (`applegpu`, `spirv64`) is refused rather than defaulted to the
+                    // native one, with the same message every action that builds for a
+                    // declared host gives.
+                    if let Some(arch) = host_arch.as_deref() {
+                        let spec = crate::arch::TargetSpec::from_declared(arch, None, &[])?;
                         use melior::ir::operation::OperationMutLike;
                         module.as_operation_mut().set_attribute(
                             "llvm.target_triple",
@@ -1853,6 +1871,7 @@ impl CompilerDriver {
             }
             Action::RunJit => {
                 let mlir_str = module_text_with_locations(&module)?;
+                let target = self.declared_build_target(host_arch.as_deref())?;
                 let out = crate::jit::execute_mlir_streams(
                     &mlir_str,
                     self.options.program_args.clone(),
@@ -1908,6 +1927,7 @@ impl CompilerDriver {
                 // were hidden. The engine's machine code shared stack slots also at `-O0`, as
                 // `llc` does only from `-O1` up, so `llc` runs at `-O2` or higher.
                 let mlir_str = module_text_with_locations(&module)?;
+                let target = self.declared_build_target(host_arch.as_deref())?;
                 let temp_dir = tempfile::tempdir().map_err(|e| e.to_string())?;
                 let obj = crate::jit::compile_mlir_to_object_with_codegen_level(
                     &mlir_str,
