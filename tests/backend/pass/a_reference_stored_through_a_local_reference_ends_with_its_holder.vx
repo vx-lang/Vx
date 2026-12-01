@@ -1,0 +1,178 @@
+//===- a_reference_stored_through_a_local_reference_ends_with_its_holder.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `keep(hr, v.get_ref(0))`, with `hr` bound to `&mut h`, stores a reference to an element of
+// `v` in `h`. Each function changes `v` only after the last use of that reference, so each one
+// compiles.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: {{^}}first=5; len=2;{{$}}
+// CHECK-NEXT: {{^}}number=0; len=3;{{$}}
+// CHECK-NEXT: {{^}}overwritten=0; len=4;{{$}}
+// CHECK-NEXT: {{^}}through_hr=5; a=0; len=5;{{$}}
+// CHECK-NEXT: {{^}}hidden=0; len=6;{{$}}
+// CHECK-NEXT: {{^}}old_target=0; len=7;{{$}}
+// CHECK-NEXT: {{^}}borrowed_again=5; zero=0; len=8;{{$}}
+// CHECK-NEXT: {{^}}pair=5; seen=0; len=9;{{$}}
+import std::vec;
+
+struct Holder {
+  r : &i64,
+}
+
+// `seen` only reads a `Holder`.
+struct Pair {
+  r : &i64,
+  seen : &Holder,
+}
+
+fn keep(h : &mut Holder, x : &i64) -> bool {
+  h.r = x;
+  return true;
+}
+
+fn keep_in_pair(p : &mut Pair, x : &i64) -> bool {
+  p.r = x;
+  return true;
+}
+
+fn keep_number(_h : &mut Holder, n : i64) -> bool {
+  return n > 0;
+}
+
+fn h_not_used_after_the_push(v : &mut Vec<i64>) -> void {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let hr = &mut h;
+  keep(hr, v.get_ref(0));
+  let first = *h.r;
+  v.push(6i64);
+  println!("first={}; len={};", first, v.len());
+}
+
+// A number holds no reference, so `h` gets no borrow of `v`.
+fn a_number_argument(v : &mut Vec<i64>) -> void {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let hr = &mut h;
+  keep_number(hr, *v.get_ref(0));
+  v.push(6i64);
+  println!("number={}; len={};", *h.r, v.len());
+}
+
+fn h_given_a_new_value(v : &mut Vec<i64>) -> void {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let hr = &mut h;
+  keep(hr, v.get_ref(0));
+  h = Holder {
+    r : &zero
+  };
+  v.push(6i64);
+  println!("overwritten={}; len={};", *h.r, v.len());
+}
+
+// `hr` never points at `a`, so `a` gets no borrow of `v`.
+fn another_holder(v : &mut Vec<i64>) -> void {
+  let zero = 0i64;
+  let a = Holder {
+    r : &zero
+  };
+  let mut h = Holder {
+    r : &zero
+  };
+  let hr = &mut h;
+  keep(hr, v.get_ref(0));
+  let first = *hr.r;
+  v.push(6i64);
+  println!("through_hr={}; a={}; len={};", first, *a.r, v.len());
+}
+
+fn h_hidden_by_a_new_h(v : &mut Vec<i64>) -> void {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let hr = &mut h;
+  keep(hr, v.get_ref(0));
+  if v.len() > 0 {
+    let h = Holder {
+      r : &zero
+    };
+    v.push(6i64);
+    println!("hidden={}; len={};", *h.r, v.len());
+  }
+}
+
+// `hr` points at `h`, not at `a`, when the call stores the reference. Rust refuses this program,
+// because it gives `a` and `h` one lifetime. Vx follows where `hr` points.
+fn a_local_reference_given_a_new_value(v : &mut Vec<i64>) -> void {
+  let zero = 0i64;
+  let mut a = Holder {
+    r : &zero
+  };
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut hr = &mut a;
+  hr = &mut h;
+  keep(hr, v.get_ref(0));
+  v.push(6i64);
+  println!("old_target={}; len={};", *a.r, v.len());
+}
+
+// `zero` is a number, so the call cannot store a reference in it.
+fn a_local_reference_borrowed_again(v : &mut Vec<i64>) -> void {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let hr = &mut h;
+  let hr2 = &mut *hr;
+  keep(hr2, v.get_ref(0));
+  let first = *h.r;
+  v.push(6i64);
+  println!("borrowed_again={}; zero={}; len={};", first, zero, v.len());
+}
+
+// `pr` points at `p`, and `p.seen` points at `a`. The call can change `p`, but not `a`.
+fn a_holder_seen_through_a_shared_reference(v : &mut Vec<i64>) -> void {
+  let zero = 0i64;
+  let a = Holder {
+    r : &zero
+  };
+  let mut p = Pair {
+    r : &zero,
+    seen : &a
+  };
+  let pr = &mut p;
+  keep_in_pair(pr, v.get_ref(0));
+  let first = *p.r;
+  v.push(6i64);
+  println!("pair={}; seen={}; len={};", first, *a.r, v.len());
+}
+
+fn main() -> i32 {
+  let mut v = Vec<i64>::new();
+  v.push(5i64);
+  h_not_used_after_the_push(&mut v);
+  a_number_argument(&mut v);
+  h_given_a_new_value(&mut v);
+  another_holder(&mut v);
+  h_hidden_by_a_new_h(&mut v);
+  a_local_reference_given_a_new_value(&mut v);
+  a_local_reference_borrowed_again(&mut v);
+  a_holder_seen_through_a_shared_reference(&mut v);
+  return 0;
+}
