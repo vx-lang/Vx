@@ -286,11 +286,12 @@ pub fn take_phases() -> Vec<(&'static str, std::time::Duration)> {
         .collect()
 }
 
-/// One machine-readable line per phase: `phase,<name>,<milliseconds>,<peak MB>`, so a harness
+/// One machine-readable line per phase: `phase,<name>,<milliseconds>,<peak MiB>`, so a harness
 /// can parse a run without scraping the human report.
 ///
-/// The peak is the process's peak resident memory when the phase ended. It never goes down, so
-/// the phase where it jumps is the phase that raised it.
+/// The peak is the process's peak resident memory when the phase ended.
+/// An indented phase is part of the phase above it and ends before that phase ends.
+/// Its reported peak can therefore be lower than the peak in the preceding row.
 ///
 /// Its caller writes these to stderr, keeping stdout for the MLIR a compile prints.
 pub fn phases_csv() -> String {
