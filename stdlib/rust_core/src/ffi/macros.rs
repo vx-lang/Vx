@@ -1094,13 +1094,58 @@ macro_rules! instantiate_tcp_stream_ffi {
             }
             let addr_str = unsafe { std::ffi::CStr::from_ptr(c_addr) }.to_string_lossy();
             let local_str = unsafe { std::ffi::CStr::from_ptr(c_local) }.to_string_lossy();
-            match $connect_from(addr_str.as_ref(), local_str.as_ref()) {
+            match $connect_from(addr_str.as_ref(), local_str.as_ref(), &mut None) {
                 Ok(stream) => {
                     unsafe { *out = Box::into_raw(Box::new(stream)) as *mut std::ffi::c_void };
                     0
                 }
                 Err(e) => {
                     unsafe { *bind_errno = $bind_error(&e).unwrap_or(0) };
+                    $status(&e)
+                }
+            }
+        }
+
+        /// Connects to `c_addr`, from `c_local` when it is not null. After a failure, it writes
+        /// the local address of the last try into the `cap` bytes at `local_out`, as
+        /// `vx_tcp_stream_local_addr` does, and its length to `local_len`. The length is 0 when
+        /// that try had no local address. After a failed bind, it writes the error number of
+        /// the system to `bind_errno`.
+        #[no_mangle]
+        pub extern "C" fn vx_tcp_stream_try_connect(
+            c_addr: *const std::ffi::c_char,
+            c_local: *const std::ffi::c_char,
+            out: *mut *mut std::ffi::c_void,
+            bind_errno: *mut i32,
+            local_out: *mut u8,
+            cap: u64,
+            local_len: *mut u64,
+        ) -> i32 {
+            if c_addr.is_null() || out.is_null() || bind_errno.is_null() || local_len.is_null() {
+                return 22;
+            }
+            unsafe { *local_len = 0 };
+            let addr_str = unsafe { std::ffi::CStr::from_ptr(c_addr) }.to_string_lossy();
+            let mut failed_from = None;
+            let result = if c_local.is_null() {
+                $connect(addr_str.as_ref(), &mut failed_from)
+            } else {
+                let local_str = unsafe { std::ffi::CStr::from_ptr(c_local) }.to_string_lossy();
+                $connect_from(addr_str.as_ref(), local_str.as_ref(), &mut failed_from)
+            };
+            match result {
+                Ok(stream) => {
+                    unsafe { *out = Box::into_raw(Box::new(stream)) as *mut std::ffi::c_void };
+                    0
+                }
+                Err(e) => {
+                    unsafe { *bind_errno = $bind_error(&e).unwrap_or(0) };
+                    if let Some(local) = failed_from {
+                        let written = vx_write_socket_address(Ok(local), local_out, cap, local_len);
+                        if written != 0 {
+                            return written;
+                        }
+                    }
                     $status(&e)
                 }
             }
@@ -1167,7 +1212,7 @@ macro_rules! instantiate_tcp_stream_ffi {
                 return 22;
             }
             let addr_str = unsafe { std::ffi::CStr::from_ptr(c_addr) }.to_string_lossy();
-            match $connect(addr_str.as_ref()) {
+            match $connect(addr_str.as_ref(), &mut None) {
                 Ok(stream) => {
                     unsafe { *out = Box::into_raw(Box::new(stream)) as *mut std::ffi::c_void };
                     0
