@@ -743,7 +743,11 @@ impl<'a> TypeChecker<'a> {
                     }
                     records.push((base, held(is_mut, path)));
                 }
-                if for_caller && !records.is_empty() {
+                // `keep(h, r)` after `let r = v.get_ref(0)` gives `h` the borrows that `r` holds.
+                let passes_a_borrow = passed_on
+                    .iter()
+                    .any(|var| var != holder.as_ref() && !self.borrow.borrowed_by(var).is_empty());
+                if for_caller && (!records.is_empty() || passes_a_borrow) {
                     self.borrow.held_until_return.insert(holder.to_string());
                 }
                 for (base, record) in records {

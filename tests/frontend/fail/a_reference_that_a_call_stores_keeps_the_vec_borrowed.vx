@@ -149,6 +149,13 @@ fn a_holder_parameter_before_a_loop(h : &mut Holder, v : &mut Vec<i64>) -> void 
   }
 }
 
+fn a_holder_parameter_and_a_reference_from_a_let(h : &mut Holder, v : &mut Vec<i64>) -> void {
+  let r = v.get_ref(0);
+  keep(h, r);
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+}
+
 fn a_local_holder_and_a_vec_parameter(v : &mut Vec<i64>) -> i64 {
   let zero = 0i64;
   let mut h = Holder {
@@ -160,7 +167,7 @@ fn a_local_holder_and_a_vec_parameter(v : &mut Vec<i64>) -> i64 {
   return *h.r;
 }
 
-// CHECK: 11 error(s) emitted
+// CHECK: 12 error(s) emitted
 fn main() -> i32 {
   return 0;
 }
