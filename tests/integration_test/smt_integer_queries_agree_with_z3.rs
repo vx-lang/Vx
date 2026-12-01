@@ -8,12 +8,15 @@
 //
 // std::algo::smt answers each integer query in tests/solver/queries/, which src/hir/prover.rs sent
 // to z3 in a run of the test suite. Each answer must be the answer of z3 in the first line of the
-// file. For each `sat` answer, z3 must accept the values of `get-value`.
+// file. For each `sat` answer, z3 must accept the values of `get-value`. For each `unsat` answer,
+// the checker of vxc (src/hir/smt_check.rs) must accept the proof of `get-proof`.
 //
 //===----------------------------------------------------------------------===//
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use vxc::hir::smt_check::check_unsat;
 
 /// One query of the sample: its file name, the answer of z3, its text, and its names.
 struct Query {
@@ -74,17 +77,25 @@ fn next_block<'a>(lines: &mut impl Iterator<Item = &'a str>) -> String {
     block
 }
 
-/// Runs each query in its own scope of one session of std::algo::smt. Returns the answer of each,
-/// and what `get-value` printed for it.
-fn solve(queries: &[Query]) -> Vec<(String, String)> {
-    let mut script = String::new();
+/// What the solver printed for one query.
+struct Reply {
+    answer: String,
+    /// The reply to `get-value`, or nothing when the query has no names.
+    values: String,
+    /// The reply to `get-proof`.
+    proof: String,
+}
+
+/// Runs each query in its own scope of one session of std::algo::smt, with proofs on.
+fn solve(queries: &[Query]) -> Vec<Reply> {
+    let mut script = String::from("(set-option :produce-proofs true)\n");
     for q in queries {
         script += "(push 1)\n";
         script += &q.text;
         if !q.names.is_empty() {
             script += &format!("(get-value ({}))\n", q.names.join(" "));
         }
-        script += "(pop 1)\n";
+        script += "(get-proof)\n(pop 1)\n";
     }
     // The script is a string of the program. It has no quote and no backslash to escape.
     assert!(!script.contains('"') && !script.contains('\\'));
@@ -133,7 +144,12 @@ fn solve(queries: &[Query]) -> Vec<(String, String)> {
             } else {
                 next_block(&mut lines)
             };
-            (answer, values)
+            let proof = next_block(&mut lines);
+            Reply {
+                answer,
+                values,
+                proof,
+            }
         })
         .collect()
 }
@@ -191,17 +207,32 @@ fn the_integer_solver_gives_the_answers_of_z3_on_the_queries_of_the_prover() {
     );
     let replies = solve(&queries);
     let mut sat = 0;
-    for (q, (answer, reply)) in queries.iter().zip(&replies) {
-        assert_eq!(*answer, q.expected, "{}:\n{}", q.name, q.text);
-        if answer == "sat" {
+    for (q, reply) in queries.iter().zip(&replies) {
+        assert_eq!(reply.answer, q.expected, "{}:\n{}", q.name, q.text);
+        if reply.answer == "sat" {
             sat += 1;
             if !q.names.is_empty() {
                 assert!(
-                    z3_accepts(&q.text, reply),
-                    "{}: z3 does not accept the values\n{reply}",
-                    q.name
+                    z3_accepts(&q.text, &reply.values),
+                    "{}: z3 does not accept the values\n{}",
+                    q.name,
+                    reply.values
                 );
             }
+        } else {
+            let commands = &q.text[..q.text.find("(check-sat)").expect("no check-sat")];
+            let steps = reply
+                .proof
+                .strip_prefix("(proof\n")
+                .and_then(|p| p.strip_suffix(")\n"))
+                .unwrap_or_else(|| panic!("{}: no proof\n{}", q.name, reply.proof));
+            assert_eq!(
+                check_unsat(commands, steps),
+                Ok(()),
+                "{}: vxc does not accept the proof\n{}",
+                q.name,
+                reply.proof
+            );
         }
     }
     // The sample has 20 queries of each answer, and its 5 largest.

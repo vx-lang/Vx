@@ -347,7 +347,7 @@ impl Solver {
     }
 
     /// A session of the solver written in Vx, whatever `VX_SOLVER` says. vxc checks each of its
-    /// answers with `bv_check`.
+    /// answers with `smt_check`.
     pub fn vx() -> Self {
         match crate::hir::vx_solver::library_path() {
             Ok(path) => Self::vx_at(&path),
@@ -464,13 +464,13 @@ impl Solver {
         session: &mut crate::hir::vx_solver::Session,
         body: &str,
     ) -> Result<(bool, String), String> {
-        use crate::hir::bv_check;
+        use crate::hir::smt_check;
         let Some((commands, _)) = body.split_once("(check-sat)") else {
             return Err("a seam obligation has no check-sat".into());
         };
         // The commands in the session, as the checker reads them.
         let in_scope = format!("{PREAMBLE}{VX_PREAMBLE}(push 1)\n{commands}");
-        let query = bv_check::Query::parse(&in_scope)
+        let query = smt_check::Query::parse(&in_scope)
             .map_err(|e| format!("vxc could not read its own query: {e}"))?;
         let names: Vec<&str> = query.names().collect();
         let reply = session.run(&format!(
@@ -940,7 +940,7 @@ mod tests {
             let mut proof_lines = 0;
             for i in 0..(n + 100) {
                 let t0 = std::time::Instant::now();
-                let q = crate::hir::bv_check::Query::parse(&in_scope).unwrap();
+                let q = crate::hir::smt_check::Query::parse(&in_scope).unwrap();
                 let names: Vec<&str> = q.names().collect();
                 let t1 = std::time::Instant::now();
                 let reply = session.run(&format!(
@@ -966,7 +966,7 @@ mod tests {
                     check.push((t3 - t2).as_secs_f64() * 1e6);
                 }
             }
-            let q = crate::hir::bv_check::Query::parse(&in_scope).unwrap();
+            let q = crate::hir::smt_check::Query::parse(&in_scope).unwrap();
             let clauses = q.clauses();
             let vars = clauses.iter().flatten().map(|l| l.abs()).max().unwrap_or(0);
             for (part, us) in [
