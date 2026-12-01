@@ -652,9 +652,9 @@ impl<'a> TypeChecker<'a> {
     /// `v.push(&y)` leave `h` and `v` borrowing `y`. An argument that `kept` says no for, whose
     /// parameter says `!keeps`, is stored nowhere.
     ///
-    /// When the `&mut` is a reference parameter `h`, the store lands in memory of the caller.
-    /// The caller can read it after this function returns, so the borrows that `h` gets here
-    /// last until then.
+    /// When the `&mut` reaches what a reference parameter `p` points at, the store lands in
+    /// memory of the caller. The caller can read it after this function returns, so the borrows
+    /// that `p` gets here last until then.
     fn hold_borrows_a_call_may_store(
         &mut self,
         all: &[&Expr],
@@ -664,6 +664,7 @@ impl<'a> TypeChecker<'a> {
         if self.speculating {
             return;
         }
+        let mut holders: Vec<(usize, crate::symbol::Symbol, bool)> = Vec::new();
         for (i, arg) in all.iter().enumerate() {
             let Some(target) = self.mutable_reference_target(arg, has_receiver && i == 0) else {
                 continue;
@@ -671,22 +672,31 @@ impl<'a> TypeChecker<'a> {
             if !self.type_can_hold_reference(&target) {
                 continue;
             }
-            let Some((holder, through_deref)) = Self::place_root_through(arg) else {
+            let Some((root, through_deref)) = Self::place_root_through(arg) else {
                 continue;
             };
             let borrows_the_variable =
                 matches!(arg, Expr::Borrow(b) if matches!(&*b.expr, Expr::Identifier(_)));
-            let through_reference =
-                through_deref || (!borrows_the_variable && self.is_reference_variable(&holder));
-            let for_caller = through_reference
-                && self
-                    .borrow
-                    .current_params
-                    .contains_key(holder.as_ref() as &str);
-            // Through a local reference, the store lands in a variable that is not tracked here.
-            if through_reference && !for_caller {
+            if !through_deref && (borrows_the_variable || !self.is_reference_variable(&root)) {
+                holders.push((i, root, false));
                 continue;
             }
+            // Through a reference `r`, the store lands in each variable that `r` holds a `&mut`
+            // borrow of. A later read through `r` sees the store too, so `r` also holds it.
+            let reached = self
+                .borrow
+                .mut_borrowed_by(&root)
+                .into_iter()
+                .filter(|name| {
+                    self.lookup(name)
+                        .is_some_and(|(t, _)| self.type_can_hold_reference(t))
+                });
+            for name in std::iter::once(root.to_string()).chain(reached) {
+                let for_caller = self.borrow.current_params.contains_key(name.as_str());
+                holders.push((i, name.as_str().into(), for_caller));
+            }
+        }
+        for (i, holder, for_caller) in holders {
             let depth = self.scope_depth_of(&holder);
             let held = |is_mut: bool, path: Vec<String>| crate::hir::env::BorrowRecord {
                 is_mut,

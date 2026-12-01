@@ -367,6 +367,23 @@ impl BorrowCx {
         found
     }
 
+    /// Each variable that `borrower` holds a `&mut` borrow of: `h` after `let r = &mut h`. After
+    /// `r = &mut a` in one branch of an `if` and `r = &mut b` in the other, both `a` and `b`.
+    pub(crate) fn mut_borrowed_by(&self, borrower: &str) -> Vec<String> {
+        let mut found: Vec<String> = self
+            .active_borrows
+            .iter()
+            .filter(|(_, records)| {
+                records
+                    .iter()
+                    .any(|r| r.is_mut && r.borrower_name.as_deref() == Some(borrower))
+            })
+            .map(|(base, _)| base.to_string())
+            .collect();
+        found.sort();
+        found
+    }
+
     /// Ends every borrow that `holder` holds, also in the tables that the statements around
     /// this point put back when they end: the wait of a copy token, which ends the copy.
     pub(crate) fn forget_borrows_of(&mut self, holder: &str) {
