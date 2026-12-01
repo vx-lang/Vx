@@ -1816,7 +1816,8 @@ impl CompilerDriver {
                 // has no notion of.
                 if self.options.action == Action::EmitLlvm {
                     if let Some(arch) = host_arch.as_deref() {
-                        let Some((triple, datalayout)) = arch_triple_and_datalayout(arch) else {
+                        let Some((triple, datalayout, _, _)) = crate::arch::base_for_arch(arch)
+                        else {
                             // An architecture with no LLVM target is refused rather than
                             // defaulted to the native one. `applegpu` is the live example:
                             // real hardware, no backend, reached through a vendor library --
@@ -2477,28 +2478,6 @@ pub fn translate_to_llvm_ir(
         ));
     }
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
-}
-
-/// The LLVM triple and data layout for a declared `arch:`.
-///
-/// Keyed on what a machine model declares rather than on a flag, so the module cannot be
-/// tagged with a target that disagrees with the machine it was admitted against (#342).
-///
-/// `None` for an architecture Vx does not emit code for. That is a real answer rather than a
-/// gap: `applegpu` names hardware reached through CoreML behind the plugin ABI, and a machine
-/// dispatched to rather than compiled for has no triple to give.
-fn arch_triple_and_datalayout(arch: &str) -> Option<(&'static str, &'static str)> {
-    match arch {
-        "x86_64" | "x86-64" | "x86" => Some((
-            "x86_64-unknown-linux-gnu",
-            "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128",
-        )),
-        "aarch64" | "arm64" => Some((
-            "aarch64-unknown-linux-gnu",
-            "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128",
-        )),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
