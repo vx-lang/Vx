@@ -2414,6 +2414,15 @@ impl<'a> TypeChecker<'a> {
         expr: &Expr,
     ) -> Option<crate::hir::env::RefProvenance> {
         use crate::hir::env::RefProvenance;
+        // A value whose type cannot hold a reference does not point at anything. A
+        // u64 from a call given a key reference is one: the type is known, and an
+        // integer cannot hold a reference. Without this, the call kept the
+        // provenance of that key, and a later integer cast (whose type the probe
+        // used to miss) was refused as if it could be stored through self (#4428).
+        let ty = self.check_expr_type_probe(expr);
+        if !matches!(ty, Type::Unknown) && !self.type_can_hold_reference(&ty) {
+            return None;
+        }
         match expr {
             // `&base` / `&base.field`: a fresh borrow. It is safe to return only when it reborrows
             // *through* a caller-owned reference parameter (e.g. `&m.slot` for `m: &Map`).
