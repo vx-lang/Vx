@@ -343,6 +343,8 @@ Pass 6 eliminates all `jp`/`jmp` nodes and mutual tail calls in three determinis
 1. **Acyclic Single-Exit Forward Join Points:** For `jp j (q0: Q0) := J; M` where `j` does not jump back to itself, emit a local state enum or single-iteration `loop { ... break; }` block that sets `jp_args` on `jmp j` and runs `J` afterward.
 1. **Cyclic / Mutually Recursive Join Points:** Partition local join points into Tarjan Strongly Connected Components (SCCs). Any SCC with cycles lowers to a flat state-machine `loop`:
 
+<!-- vx-doctest: skip (a sketch of generated code: its statements are not in a function) -->
+
 ```vx
 enum JpState<T0, T1, R> {
     Entry,
