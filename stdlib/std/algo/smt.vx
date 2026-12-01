@@ -5,10 +5,12 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// An SMT solver for bit-vector formulas, the SMT-LIB logic QF_BV. It reads SMT-LIB commands,
-// changes each term into one Boolean variable for each bit (bit-blasting), and solves the
-// clauses with `std::algo::sat`. Section 3.2 of
-// docs/discussions/a_solver_written_in_vx_that_replaces_z3.md gives the design.
+// An SMT solver for bit-vector formulas, the SMT-LIB logic QF_BV, and for linear integer
+// arithmetic, QF_LIA. It reads SMT-LIB commands, changes each term into one Boolean variable for
+// each bit (bit-blasting), and solves the clauses with `std::algo::sat`. Each integer comparison
+// is one Boolean variable, and `std::algo::simplex` checks the comparisons that the SAT solver
+// sets. Section 3.2 of docs/discussions/a_solver_written_in_vx_that_replaces_z3.md gives the
+// design.
 //
 // vxc checks an `unsat` answer with its own bit-blaster, against the LRAT proof of
 // `(get-proof)`. So both must make the same clauses, with the same numbers, by these rules:
@@ -32,11 +34,39 @@
 //   bit-blaster first meets it.
 // - Each gate is an AND or an XOR, made by `and_gate` or `xor_gate`. Two gates with the same
 //   inputs are one gate, so the clauses do not depend on how often a term occurs.
+//
+// Integer terms follow these rules too:
+//
+// - The reader folds constants. An arithmetic operator or a comparison whose arguments are all
+//   Int constants is a constant. An Int `ite` whose condition is `true` or `false` is the branch
+//   that it picks. A `mod` or `div` by 0 stays.
+// - Each Int term is a linear sum of integer variables plus a constant, made from its arguments
+//   left to right. A sum has no term with the coefficient 0, and its variables are in order.
+//   An Int name gets a new variable when the translation first meets it. The integer variables
+//   and the rows of the simplex are its variables, from 0, in the order they are made.
+// - `(mod t k)` and `(div t k)` with the same `k` and the same sum `t` share the variables `q`
+//   and `r` of `t == k*q + r`, new when first met, `q` first. For a `k` that is not 0, four unit
+//   clauses follow: `t - k*q - r <= 0`, `t - k*q - r >= 0`, `r >= 0` and `r <= |k| - 1`.
+// - `(ite c a b)` of Ints has the literal of `c`, the sums of `a` and `b`, and a new variable `v`
+//   with the clauses `-c (v - a <= 0)`, `-c (v - a >= 0)`, `c (v - b <= 0)` and `c (v - b >= 0)`.
+// - `(<= a b)` is `a - b <= 0`, and `(< a b)` is `a - b <= -1`. `(= a b)` of Ints is the AND gate
+//   of `a - b <= 0` and `a - b >= 0`. `s >= b` is the negation of `s <= b - 1`.
+// - A fact `s <= b` with no variables is true or false. Else the fact is divided by the GCD of
+//   the coefficients of `s`, with `b` rounded down. When the coefficient of the lowest variable is
+//   below zero, `s <= b` is the negation of `-s <= -b - 1`. Each fact `s <= b` that is left is an
+//   *atom*: one Boolean variable, new when first met.
+// - The sum of an atom is one variable of the simplex: the variable itself when the sum is one
+//   variable with the coefficient 1, else a row, new when first met.
+// - After the clauses of the assertions, each conflict of the simplex adds one clause, a
+//   *lemma*.
 //===----------------------------------------------------------------------===//
 
 import core::option;
 import core::panic;
 import std::algo::sat;
+import std::algo::simplex;
+import std::bigint;
+import std::hash_map;
 import std::string;
 import std::vec;
 
@@ -83,6 +113,18 @@ const T_ROTATE_LEFT : i32 = 25;
 const T_ROTATE_RIGHT : i32 = 26;
 // One bit: 1 when the arguments are equal.
 const T_BVCOMP : i32 = 27;
+// An Int constant. Its value is at `p` in `nums`.
+const T_NUM : i32 = 28;
+const T_ADD : i32 = 29;
+const T_NEG : i32 = 30;
+// The constant of the first argument times the second argument.
+const T_MUL : i32 = 31;
+// `(mod a k)` and `(div a k)`, with a constant `k` as the second argument.
+const T_MOD : i32 = 32;
+const T_DIV : i32 = 33;
+// `a <= b` and `a < b`, for two Ints.
+const T_LE : i32 = 34;
+const T_LT : i32 = 35;
 // Operators that the reader writes with the core ones.
 const O_DISTINCT : i32 = 100;
 const O_BVNAND : i32 = 101;
@@ -94,13 +136,25 @@ const O_BVUGE : i32 = 106;
 const O_BVSLE : i32 = 107;
 const O_BVSGT : i32 = 108;
 const O_BVSGE : i32 = 109;
+const O_PLUS : i32 = 110;
+const O_MINUS : i32 = 111;
+const O_TIMES : i32 = 112;
+const O_LE : i32 = 113;
+const O_LT : i32 = 114;
+const O_GE : i32 = 115;
+const O_GT : i32 = 116;
+
+// The width of an Int term. A Bool has the width 0, and a bit-vector the number of its bits.
+const INT : i32 = -1;
+// What `sort` returns after an error.
+const NO_SORT : i32 = -2;
 
 // A Bool name fixed by itself, or by `(not x)`.
 const FIXED_TRUE : i32 = -2;
 const FIXED_FALSE : i32 = -3;
 
 // The words of a scope in `scopes`.
-const SCOPE : i32 = 5;
+const SCOPE : i32 = 6;
 
 /// Reads SMT-LIB commands and answers them, as `z3 -in` does. It knows the commands
 /// `declare-const`, `declare-fun` with no parameters, `define-fun` with no parameters,
@@ -165,6 +219,33 @@ struct Session {
   // changed the assertions since.
   model_ok : bool,
   proof_ok : bool,
+  // The values of the Int constants, for the nodes of kind T_NUM.
+  nums : Vec<BigInt>,
+  // The arithmetic of the last `check-sat`: the simplex, and the simplex variable of each Int
+  // name, or -1.
+  lia : Simplex,
+  name_var : Vec<i32>,
+  // True when the simplex gave the values of the last `sat`.
+  lia_model_ok : bool,
+  // The linear sums of the Int terms. `sum_of` gives the sum of each term, or -1. Sum `s` has
+  // the terms `sum_first[s]` to `sum_first[s] + sum_count[s] - 1` of `sum_var` and `sum_coeff`,
+  // lowest variable first, and the constant `sum_const[s]`.
+  sum_of : Vec<i32>,
+  sum_first : Vec<i32>,
+  sum_count : Vec<i32>,
+  sum_const : Vec<BigInt>,
+  sum_var : Vec<i32>,
+  sum_coeff : Vec<BigInt>,
+  // The atoms `s <= b`: the Boolean variable of each, the simplex variable of `s`, and `b`.
+  atom_var : Vec<i32>,
+  atom_row : Vec<i32>,
+  atom_bound : Vec<BigInt>,
+  // The atoms, the rows, and the `q` of each `mod` and `div`, by a text key of their sums.
+  atom_table : HashMap<String, i32>,
+  row_table : HashMap<String, i32>,
+  mod_table : HashMap<String, i32>,
+  // The lemmas of the last `check-sat` with their certificates, as `get-proof` writes them.
+  lemmas : Vec<u8>,
 }
 
 fn is_space(b : u8) -> bool {
@@ -195,6 +276,23 @@ fn put_decimal(out : &mut Vec<u8>, v : i32) -> void {
     put_decimal(out, v / 10);
   }
   out.push((48 + v % 10) as u8);
+}
+
+// Appends the decimal digits of `v`, after a `-` when `v` is below zero.
+fn put_int(out : &mut Vec<u8>, v : i32) -> void {
+  if v < 0 {
+    out.push(45u8);
+    put_decimal(out, -v);
+  } else {
+    put_decimal(out, v);
+  }
+}
+
+// Appends the bytes of `s`.
+fn put_string(out : &mut Vec<u8>, s : &String) -> void {
+  for i in 0..s.len() {
+    out.push(s.byte(i));
+  }
 }
 
 // The FNV-1a hash of `bytes[from..to]`, below 2^31.
@@ -364,6 +462,23 @@ impl Session {
       argstack : Vec<i32>::new(),
       model_ok : false,
       proof_ok : false,
+      nums : Vec<BigInt>::new(),
+      lia : Simplex::new(),
+      name_var : Vec<i32>::new(),
+      lia_model_ok : false,
+      sum_of : Vec<i32>::new(),
+      sum_first : Vec<i32>::new(),
+      sum_count : Vec<i32>::new(),
+      sum_const : Vec<BigInt>::new(),
+      sum_var : Vec<i32>::new(),
+      sum_coeff : Vec<BigInt>::new(),
+      atom_var : Vec<i32>::new(),
+      atom_row : Vec<i32>::new(),
+      atom_bound : Vec<BigInt>::new(),
+      atom_table : HashMap<String, i32>::new(),
+      row_table : HashMap<String, i32>::new(),
+      mod_table : HashMap<String, i32>::new(),
+      lemmas : Vec<u8>::new(),
     };
   }
 
@@ -735,45 +850,49 @@ impl Session {
     return v;
   }
 
-  // Reads a sort: 0 for `Bool`, or the width of `(_ BitVec n)`. -1 after an error.
+  // Reads a sort: 0 for `Bool`, INT for `Int`, or the width of `(_ BitVec n)`. NO_SORT after an
+  // error.
   fn sort(self : &mut Session) -> i32 {
     if self.peek() == 40u8 {
       self.pos += 1;
       if !self.atom() {
-        return -1;
+        return NO_SORT;
       }
       if !self.is("_") {
         self.fail_at_atom("unknown sort");
-        return -1;
+        return NO_SORT;
       }
       if !self.atom() {
-        return -1;
+        return NO_SORT;
       }
       if !self.is("BitVec") {
         self.fail_at_atom("unknown sort");
-        return -1;
+        return NO_SORT;
       }
       let w = self.number();
       if w < 0 {
-        return -1;
+        return NO_SORT;
       }
       if w == 0 {
         self.fail("a bit-vector needs at least one bit");
-        return -1;
+        return NO_SORT;
       }
       if !self.close() {
-        return -1;
+        return NO_SORT;
       }
       return w;
     }
     if !self.atom() {
-      return -1;
+      return NO_SORT;
     }
     if self.is("Bool") {
       return 0;
     }
+    if self.is("Int") {
+      return INT;
+    }
     self.fail_at_atom("unknown sort");
-    return -1;
+    return NO_SORT;
   }
 
   // ---- Terms ----
@@ -835,6 +954,9 @@ impl Session {
     if first == 35u8 && self.tok_end - self.tok_start >= 3 {
       return self.literal();
     }
+    if first >= 48u8 && first <= 57u8 {
+      return self.numeral();
+    }
     if self.is("true") {
       return self.node(T_BOOL, 0, -1, -1, -1, 1, 0);
     }
@@ -892,6 +1014,110 @@ impl Session {
       i -= 1;
     }
     return self.node(T_BITS, self.const_bits.len() - from, -1, -1, -1, from, 0);
+  }
+
+  // The Int constant of the decimal numeral in the last atom. Nine digits at a time go into the
+  // big number.
+  fn numeral(self : &mut Session) -> i32 {
+    let mut v = BigInt::zero();
+    let mut chunk : i64 = 0i64;
+    let mut scale : i64 = 1i64;
+    for i in self.tok_start..self.tok_end {
+      let b = self.text.get(i);
+      if b < 48u8 || b > 57u8 {
+        self.fail_at_atom("not an integer:");
+        return -1;
+      }
+      chunk = chunk * 10i64 + i64::from(b - 48u8);
+      scale = scale * 10i64;
+      if scale == 1000000000i64 {
+        v = v.mul(&BigInt::from_i64(scale)).add(&BigInt::from_i64(chunk));
+        chunk = 0i64;
+        scale = 1i64;
+      }
+    }
+    v = v.mul(&BigInt::from_i64(scale)).add(&BigInt::from_i64(chunk));
+    return self.num_node(v);
+  }
+
+  // A new Int constant with the value `v`.
+  fn num_node(self : &mut Session, v : BigInt) -> i32 {
+    let p = self.nums.len();
+    self.nums.push(v);
+    return self.node(T_NUM, INT, -1, -1, -1, p, 0);
+  }
+
+  fn bool_node(self : &mut Session, v : bool) -> i32 {
+    return self.node(T_BOOL, 0, -1, -1, -1, if v {
+      1
+    } else {
+      0
+    }, 0);
+  }
+
+  // The value of the Int constant `t`.
+  fn num(self : &Session, t : i32) -> BigInt {
+    return self.nums.get_ref(self.param(t, 0)).clone();
+  }
+
+  fn is_num(self : &Session, t : i32) -> bool {
+    return self.kind(t) == T_NUM;
+  }
+
+  // ---- Int terms, with constants folded ----
+
+  fn add_term(self : &mut Session, a : i32, b : i32) -> i32 {
+    if self.is_num(a) && self.is_num(b) {
+      let v = self.num(a).add(&self.num(b));
+      return self.num_node(v);
+    }
+    return self.node2(T_ADD, INT, a, b);
+  }
+
+  fn neg_term(self : &mut Session, a : i32) -> i32 {
+    if self.is_num(a) {
+      let v = self.num(a).negate();
+      return self.num_node(v);
+    }
+    return self.node1(T_NEG, INT, a);
+  }
+
+  // `a * b`, where one of the two is a constant. -1 after an error.
+  fn mul_term(self : &mut Session, a : i32, b : i32) -> i32 {
+    if self.is_num(a) && self.is_num(b) {
+      let v = self.num(a).mul(&self.num(b));
+      return self.num_node(v);
+    }
+    if self.is_num(a) {
+      return self.node2(T_MUL, INT, a, b);
+    }
+    if self.is_num(b) {
+      return self.node2(T_MUL, INT, b, a);
+    }
+    self.fail("a product needs a constant on one side");
+    return -1;
+  }
+
+  // `a <= b`, or `a < b` when `strict`, for two Ints.
+  fn compare_term(self : &mut Session, a : i32, b : i32, strict : bool) -> i32 {
+    if self.is_num(a) && self.is_num(b) {
+      let order = self.num(a).cmp(&self.num(b));
+      return self.bool_node(order == Ordering::Less || (!strict && order == Ordering::Equal));
+    }
+    return self.node2(if strict {
+      T_LT
+    } else {
+      T_LE
+    }, 0, a, b);
+  }
+
+  // `a = b`, for two terms of the same sort.
+  fn eq_term(self : &mut Session, a : i32, b : i32) -> i32 {
+    if self.is_num(a) && self.is_num(b) {
+      let same = self.num(a).cmp(&self.num(b)) == Ordering::Equal;
+      return self.bool_node(same);
+    }
+    return self.node2(T_EQ, 0, a, b);
   }
 
   // Reads `(_ bvN w)` after its `_`: the number N in w bits.
@@ -1026,6 +1252,33 @@ impl Session {
     }
     if self.is("bvcomp") {
       return T_BVCOMP;
+    }
+    if self.is("+") {
+      return O_PLUS;
+    }
+    if self.is("-") {
+      return O_MINUS;
+    }
+    if self.is("*") {
+      return O_TIMES;
+    }
+    if self.is("<=") {
+      return O_LE;
+    }
+    if self.is("<") {
+      return O_LT;
+    }
+    if self.is(">=") {
+      return O_GE;
+    }
+    if self.is(">") {
+      return O_GT;
+    }
+    if self.is("mod") {
+      return T_MOD;
+    }
+    if self.is("div") {
+      return T_DIV;
     }
     return -1;
   }
@@ -1210,12 +1463,25 @@ impl Session {
       self.fail("wrong number of arguments");
       return false;
     }
-    let w = self.width(self.argstack.get(base));
+    let first = self.argstack.get(base);
+    if !self.need_bit_vector(first) {
+      return false;
+    }
+    return self.all_have_sort(base, n, self.width(first));
+  }
+
+  // Checks that term `t` is a bit-vector.
+  fn need_bit_vector(self : &mut Session, t : i32) -> bool {
+    let w = self.width(t);
     if w == 0 {
       self.fail("an argument is a Bool, not a bit-vector");
       return false;
     }
-    return self.all_have_sort(base, n, w);
+    if w == INT {
+      self.fail("an argument is an Int, not a bit-vector");
+      return false;
+    }
+    return true;
   }
 
   // The term `op` of the `n` arguments at `base` in `argstack`, written with the core operators.
@@ -1270,9 +1536,9 @@ impl Session {
       }
       if op == T_EQ {
         // `(= a b c)` is `(and (= a b) (= b c))`.
-        let mut r = self.node2(T_EQ, 0, self.argstack.get(base), self.argstack.get(base + 1));
+        let mut r = self.eq_term(self.argstack.get(base), self.argstack.get(base + 1));
         for i in 2..n {
-          let e = self.node2(T_EQ, 0, self.argstack.get(base + i - 1), self.argstack.get(base + i));
+          let e = self.eq_term(self.argstack.get(base + i - 1), self.argstack.get(base + i));
           r = self.node2(T_AND, 0, r, e);
         }
         return r;
@@ -1281,7 +1547,7 @@ impl Session {
       let mut r = -1;
       for i in 0..n {
         for j in (i + 1)..n {
-          let e = self.node2(T_EQ, 0, self.argstack.get(base + i), self.argstack.get(base + j));
+          let e = self.eq_term(self.argstack.get(base + i), self.argstack.get(base + j));
           let d = self.node1(T_NOT, 0, e);
           if r < 0 {
             r = d;
@@ -1296,11 +1562,101 @@ impl Session {
       if !self.count_is(n, 3) {
         return -1;
       }
-      if self.width(self.argstack.get(base)) != 0 || self.width(self.argstack.get(base + 1)) != self.width(self.argstack.get(base + 2)) {
+      let c = self.argstack.get(base);
+      let a = self.argstack.get(base + 1);
+      let b = self.argstack.get(base + 2);
+      if self.width(c) != 0 || self.width(a) != self.width(b) {
         self.fail("an argument has the wrong sort");
         return -1;
       }
-      return self.node(T_ITE, self.width(self.argstack.get(base + 1)), self.argstack.get(base), self.argstack.get(base + 1), self.argstack.get(base + 2), 0, 0);
+      if self.width(a) == INT && self.kind(c) == T_BOOL {
+        if self.param(c, 0) == 1 {
+          return a;
+        }
+        return b;
+      }
+      return self.node(T_ITE, self.width(a), c, a, b, 0, 0);
+    }
+    if op == O_PLUS || op == O_MINUS || op == O_TIMES {
+      if n < 1 || (op == O_TIMES && n < 2) {
+        self.fail("wrong number of arguments");
+        return -1;
+      }
+      if !self.all_have_sort(base, n, INT) {
+        return -1;
+      }
+      let first = self.argstack.get(base);
+      if op == O_MINUS && n == 1 {
+        return self.neg_term(first);
+      }
+      let mut r = first;
+      for i in 1..n {
+        let b = self.argstack.get(base + i);
+        if op == O_PLUS {
+          r = self.add_term(r, b);
+        } else if op == O_MINUS {
+          let nb = self.neg_term(b);
+          r = self.add_term(r, nb);
+        } else {
+          r = self.mul_term(r, b);
+          if r < 0 {
+            return -1;
+          }
+        }
+      }
+      return r;
+    }
+    if op >= O_LE && op <= O_GT {
+      if n < 2 {
+        self.fail("wrong number of arguments");
+        return -1;
+      }
+      if !self.all_have_sort(base, n, INT) {
+        return -1;
+      }
+      // `(<= a b c)` is `(and (<= a b) (<= b c))`.
+      let mut r = -1;
+      for i in 1..n {
+        let a = self.argstack.get(base + i - 1);
+        let b = self.argstack.get(base + i);
+        let c = if op == O_LE {
+          self.compare_term(a, b, false)
+        } else if op == O_LT {
+          self.compare_term(a, b, true)
+        } else if op == O_GE {
+          self.compare_term(b, a, false)
+        } else {
+          self.compare_term(b, a, true)
+        };
+        if r < 0 {
+          r = c;
+        } else {
+          r = self.node2(T_AND, 0, r, c);
+        }
+      }
+      return r;
+    }
+    if op == T_MOD || op == T_DIV {
+      if !self.count_is(n, 2) || !self.all_have_sort(base, n, INT) {
+        return -1;
+      }
+      let a = self.argstack.get(base);
+      let k = self.argstack.get(base + 1);
+      if !self.is_num(k) {
+        self.fail("mod and div need a constant divisor");
+        return -1;
+      }
+      let kv = self.num(k);
+      if self.is_num(a) && !kv.is_zero() {
+        let av = self.num(a);
+        let v = if op == T_MOD {
+          av.rem_euclid(&kv)
+        } else {
+          av.div_euclid(&kv)
+        };
+        return self.num_node(v);
+      }
+      return self.node2(op, INT, a, k);
     }
     if op == T_BVNOT || op == T_BVNEG {
       if !self.count_is(n, 1) || !self.bit_vectors(base, n, 1) {
@@ -1369,14 +1725,12 @@ impl Session {
         return -1;
       }
       let mut r = self.argstack.get(base);
-      if self.width(r) == 0 {
-        self.fail("an argument is a Bool, not a bit-vector");
+      if !self.need_bit_vector(r) {
         return -1;
       }
       for i in 1..n {
         let b = self.argstack.get(base + i);
-        if self.width(b) == 0 {
-          self.fail("an argument is a Bool, not a bit-vector");
+        if !self.need_bit_vector(b) {
           return -1;
         }
         r = self.node2(T_CONCAT, self.width(r) + self.width(b), r, b);
@@ -1462,7 +1816,7 @@ impl Session {
         self.pos += 1;
       }
       let w = self.sort();
-      if w < 0 || !self.close() {
+      if w == NO_SORT || !self.close() {
         return;
       }
       let t = self.node(T_NAME, w, -1, -1, -1, self.name_term.len(), 0);
@@ -1491,7 +1845,7 @@ impl Session {
       }
       self.pos += 1;
       let w = self.sort();
-      if w < 0 {
+      if w == NO_SORT {
         return;
       }
       let t = self.term();
@@ -1524,7 +1878,7 @@ impl Session {
       }
       if push {
         for _k in 0..n {
-          let sizes = [self.sym_term.len(), self.assertions.len(), self.nodes.len(), self.name_term.len(), self.const_bits.len()];
+          let sizes = [self.sym_term.len(), self.assertions.len(), self.nodes.len(), self.name_term.len(), self.const_bits.len(), self.nums.len()];
           for s in 0..SCOPE {
             self.scopes.push(sizes[s]);
           }
@@ -1579,6 +1933,9 @@ impl Session {
         return;
       }
       put(out, "(proof\n");
+      for i in 0..self.lemmas.len() {
+        out.push(self.lemmas.get(i));
+      }
       for k in 0..self.sat.proof_len() {
         self.sat.write_lrat_step(k, out);
       }
@@ -1587,7 +1944,7 @@ impl Session {
       if !self.atom() {
         return;
       }
-      if !self.is("QF_BV") {
+      if !self.is("QF_BV") && !self.is("QF_LIA") {
         self.fail_at_atom("unsupported logic");
         return;
       }
@@ -1649,6 +2006,7 @@ impl Session {
     let nodes = self.scopes.get(at + 2);
     let names = self.scopes.get(at + 3);
     let const_bits = self.scopes.get(at + 4);
+    let nums = self.scopes.get(at + 5);
     while self.sym_term.len() > symbols {
       self.pop_symbol();
     }
@@ -1657,6 +2015,7 @@ impl Session {
     self.name_sym.truncate(names);
     self.name_term.truncate(names);
     self.const_bits.truncate(const_bits);
+    self.nums.truncate(nums);
     self.scopes.truncate(at);
   }
 
@@ -1671,9 +2030,29 @@ impl Session {
     self.xors.reset();
     self.bits.clear();
     self.memo.clear();
+    self.sum_of.clear();
     for _t in 0..(self.nodes.len() / NODE) {
       self.memo.push(-1);
+      self.sum_of.push(-1);
     }
+    self.lia = Simplex::new();
+    self.lia_model_ok = false;
+    self.name_var.clear();
+    for _n in 0..self.name_term.len() {
+      self.name_var.push(-1);
+    }
+    self.sum_first.clear();
+    self.sum_count.clear();
+    self.sum_const.clear();
+    self.sum_var.clear();
+    self.sum_coeff.clear();
+    self.atom_var.clear();
+    self.atom_row.clear();
+    self.atom_bound.clear();
+    self.atom_table = HashMap<String, i32>::new();
+    self.row_table = HashMap<String, i32>::new();
+    self.mod_table = HashMap<String, i32>::new();
+    self.lemmas.clear();
     self.conjuncts.clear();
     for i in 0..self.assertions.len() {
       let assertion = self.assertions.get(i);
@@ -1700,7 +2079,7 @@ impl Session {
       self.disjuncts(c, false);
       self.sat.add_clause(&self.lits);
     }
-    match self.sat.solve() {
+    match self.solve_clauses() {
       Answer::Sat => {
         put(out, "sat\n");
         self.model_ok = true;
@@ -1717,6 +2096,518 @@ impl Session {
         self.proof_ok = false;
       }
     }
+  }
+
+  // Solves the clauses. With atoms, each `Sat` of the SAT solver goes to the simplex: a true atom
+  // `s <= b` is that bound, and a false one is `s >= b + 1`. A conflict of the simplex comes back
+  // as a lemma, the negation of the atoms in its certificate. The loop ends when the simplex finds
+  // values, when the SAT solver answers `Unsat`, or when the two together reach the step limit.
+  fn solve_clauses(self : &mut Session) -> Answer {
+    if self.atom_var.len() == 0 {
+      return self.sat.solve();
+    }
+    let mut used : i64 = 0i64;
+    loop {
+      let sat_steps = self.steps_left(used);
+      if sat_steps == 0i64 {
+        return Answer::Unknown;
+      }
+      self.sat.set_step_limit(sat_steps);
+      let before = self.sat.num_conflicts() + self.sat.num_propagations();
+      let answer = self.sat.solve();
+      used += self.sat.num_conflicts() + self.sat.num_propagations() - before;
+      match answer {
+        Answer::Sat => {},
+        Answer::Unsat => {
+          return Answer::Unsat;
+        },
+        Answer::Unknown => {
+          return Answer::Unknown;
+        }
+      }
+      let lia_steps = self.steps_left(used);
+      if lia_steps == 0i64 {
+        return Answer::Unknown;
+      }
+      self.lia.push();
+      for i in 0..self.atom_var.len() {
+        let row = self.atom_row.get(i);
+        let b = self.atom_bound.get_ref(i).clone();
+        let kept = if self.sat.value(self.atom_var.get(i)) {
+          self.lia.assert_upper(row, &Rational::from_bigint(&b), false, i)
+        } else {
+          let above = b.add(&BigInt::from_i64(1i64));
+          self.lia.assert_lower(row, &Rational::from_bigint(&above), false, i)
+        };
+        // A bound that contradicts another one ends the scope. `check` answers `Unsat` with the
+        // two.
+        if !kept {
+          break;
+        }
+      }
+      self.lia.set_step_limit(lia_steps);
+      let lia_before = self.lia_steps();
+      let found = self.lia.check();
+      used += self.lia_steps() - lia_before;
+      match found {
+        Answer::Sat => {
+          self.lia.pop();
+          self.lia_model_ok = true;
+          return Answer::Sat;
+        },
+        Answer::Unsat => {
+          self.add_lemma();
+        },
+        Answer::Unknown => {
+          self.lia.pop();
+          return Answer::Unknown;
+        }
+      }
+    }
+  }
+
+  // The steps left of the step limit after `used` steps, or -1 for no limit.
+  fn steps_left(self : &Session, used : i64) -> i64 {
+    if self.step_limit < 0i64 {
+      return -1i64;
+    }
+    if used >= self.step_limit {
+      return 0i64;
+    }
+    return self.step_limit - used;
+  }
+
+  fn lia_steps(self : &Session) -> i64 {
+    return self.lia.num_pivots() + self.lia.num_branches() + self.lia.num_cuts();
+  }
+
+  // Adds the lemma of the last `Unsat` of the simplex: for each atom in a leaf of its certificate,
+  // the literal that is false now. Closes the scope of the simplex.
+  fn add_lemma(self : &mut Session) -> void {
+    let mut clause = Vec<i32>::new();
+    let mut seen = Vec<bool>::new();
+    for _a in 0..self.atom_var.len() {
+      seen.push(false);
+    }
+    for n in 0..self.lia.cert_nodes() {
+      if self.lia.cert_is_leaf(n) {
+        for i in 0..self.lia.cert_len(n) {
+          if !self.lia.cert_is_branch(n, i) {
+            let a = self.lia.cert_reason(n, i);
+            if !seen.get(a) {
+              seen.set(a, true);
+              let v = self.atom_var.get(a);
+              clause.push(if self.lia.cert_is_upper(n, i) {
+                -v
+              } else {
+                v
+              });
+            }
+          }
+        }
+      }
+    }
+    if self.produce_proofs {
+      self.write_lemma(&clause);
+    }
+    self.lia.pop();
+    self.sat.add_clause(&clause);
+  }
+
+  // Appends the lemma `clause` and the certificate of the last `Unsat` of the simplex to
+  // `lemmas`: `(lemma <id> <literals>`, then one line for each node of the tree, from node 0.
+  // - A split is `(split <k> int|cut <below> <above> (<coefficient> <variable>) ...)`.
+  // - A leaf is `(leaf (<weight> <literal>) ...)`. The literal is the atom of a bound of the
+  //   query, negated for a lower bound. `(<weight> split <n>)` is the bound of split node `n`.
+  fn write_lemma(self : &mut Session, clause : &Vec<i32>) -> void {
+    let mut out = Vec<u8>::new();
+    put(&mut out, "(lemma ");
+    put_decimal(&mut out, self.sat.num_input_clauses() + 1);
+    for i in 0..clause.len() {
+      out.push(32u8);
+      put_int(&mut out, clause.get(i));
+    }
+    for n in 0..self.lia.cert_nodes() {
+      put(&mut out, "\n ");
+      if self.lia.cert_is_leaf(n) {
+        put(&mut out, "(leaf");
+        for i in 0..self.lia.cert_len(n) {
+          put(&mut out, " (");
+          put_string(&mut out, &self.lia.cert_weight(n, i).to_string());
+          if self.lia.cert_is_branch(n, i) {
+            put(&mut out, " split ");
+            put_decimal(&mut out, self.lia.cert_reason(n, i));
+          } else {
+            out.push(32u8);
+            let v = self.atom_var.get(self.lia.cert_reason(n, i));
+            put_int(&mut out, if self.lia.cert_is_upper(n, i) {
+              v
+            } else {
+              -v
+            });
+          }
+          out.push(41u8);
+        }
+      } else {
+        put(&mut out, "(split ");
+        put_string(&mut out, &self.lia.cert_bound(n).to_string());
+        if self.lia.cert_is_integer_split(n) {
+          put(&mut out, " int ");
+        } else {
+          put(&mut out, " cut ");
+        }
+        put_decimal(&mut out, self.lia.cert_below(n));
+        out.push(32u8);
+        put_decimal(&mut out, self.lia.cert_above(n));
+        for i in 0..self.lia.cert_terms(n) {
+          put(&mut out, " (");
+          put_string(&mut out, &self.lia.cert_term_coeff(n, i).to_string());
+          out.push(32u8);
+          put_decimal(&mut out, self.lia.cert_term_var(n, i));
+          out.push(41u8);
+        }
+      }
+      out.push(41u8);
+    }
+    put(&mut out, ")\n");
+    for i in 0..out.len() {
+      self.lemmas.push(out.get(i));
+    }
+  }
+
+  // ---- Integer arithmetic ----
+
+  // A new sum with no terms and the constant `c`.
+  fn const_sum(self : &mut Session, c : BigInt) -> i32 {
+    let s = self.sum_first.len();
+    self.sum_first.push(self.sum_var.len());
+    self.sum_count.push(0);
+    self.sum_const.push(c);
+    return s;
+  }
+
+  // A new sum: the variable `v`.
+  fn var_sum(self : &mut Session, v : i32) -> i32 {
+    let s = self.sum_first.len();
+    self.sum_first.push(self.sum_var.len());
+    self.sum_count.push(1);
+    self.sum_const.push(BigInt::zero());
+    self.sum_var.push(v);
+    self.sum_coeff.push(BigInt::from_i64(1i64));
+    return s;
+  }
+
+  // A new sum `ka * a + kb * b`, for the sums `a` and `b`. `b` can be -1 for no sum. A term whose
+  // coefficient is 0 drops out.
+  fn combine(self : &mut Session, a : i32, ka : &BigInt, b : i32, kb : &BigInt) -> i32 {
+    let first = self.sum_var.len();
+    let mut c = self.sum_const.get_ref(a).mul(ka);
+    let mut i = self.sum_first.get(a);
+    let end_a = i + self.sum_count.get(a);
+    let mut j = 0;
+    let mut end_b = 0;
+    if b >= 0 {
+      c = c.add(&self.sum_const.get_ref(b).mul(kb));
+      j = self.sum_first.get(b);
+      end_b = j + self.sum_count.get(b);
+    }
+    while i < end_a || j < end_b {
+      let va = if i < end_a {
+        self.sum_var.get(i)
+      } else {
+        2147483647
+      };
+      let vb = if j < end_b {
+        self.sum_var.get(j)
+      } else {
+        2147483647
+      };
+      if va < vb {
+        let x = self.sum_coeff.get_ref(i).mul(ka);
+        if !x.is_zero() {
+          self.sum_var.push(va);
+          self.sum_coeff.push(x);
+        }
+        i += 1;
+      } else if vb < va {
+        let x = self.sum_coeff.get_ref(j).mul(kb);
+        if !x.is_zero() {
+          self.sum_var.push(vb);
+          self.sum_coeff.push(x);
+        }
+        j += 1;
+      } else {
+        let x = self.sum_coeff.get_ref(i).mul(ka).add(&self.sum_coeff.get_ref(j).mul(kb));
+        if !x.is_zero() {
+          self.sum_var.push(va);
+          self.sum_coeff.push(x);
+        }
+        i += 1;
+        j += 1;
+      }
+    }
+    let s = self.sum_first.len();
+    self.sum_first.push(first);
+    self.sum_count.push(self.sum_var.len() - first);
+    self.sum_const.push(c);
+    return s;
+  }
+
+  // The sum of Int term `t`, by the rules at the top of this file.
+  fn linear(self : &mut Session, t : i32) -> i32 {
+    let done = self.sum_of.get(t);
+    if done >= 0 {
+      return done;
+    }
+    let k = self.kind(t);
+    let a0 = self.arg(t, 0);
+    let a1 = self.arg(t, 1);
+    let one = BigInt::from_i64(1i64);
+    let mut s = -1;
+    if k == T_NUM {
+      let c = self.num(t);
+      s = self.const_sum(c);
+    } else if k == T_NAME {
+      let n = self.param(t, 0);
+      let mut v = self.name_var.get(n);
+      if v < 0 {
+        v = self.lia.new_int_var();
+        self.name_var.set(n, v);
+      }
+      s = self.var_sum(v);
+    } else if k == T_ADD {
+      let sa = self.linear(a0);
+      let sb = self.linear(a1);
+      s = self.combine(sa, &one, sb, &one);
+    } else if k == T_NEG {
+      let sa = self.linear(a0);
+      s = self.combine(sa, &one.negate(), -1, &one);
+    } else if k == T_MUL {
+      let c = self.num(a0);
+      let sb = self.linear(a1);
+      s = self.combine(sb, &c, -1, &one);
+    } else if k == T_MOD || k == T_DIV {
+      let divisor = self.num(a1);
+      let sa = self.linear(a0);
+      let q = self.quotient(sa, &divisor);
+      s = self.var_sum(if k == T_DIV {
+        q
+      } else {
+        q + 1
+      });
+    } else if k == T_ITE {
+      s = self.int_ite(t);
+    } else {
+      panic("Session::linear: not an Int term. This is a bug in std::algo::smt.");
+    }
+    self.sum_of.set(t, s);
+    return s;
+  }
+
+  // The variable `q` of `(div t k)` for the sum `t` at `sa`. The variable `r` of `(mod t k)` is
+  // `q + 1`.
+  fn quotient(self : &mut Session, sa : i32, k : &BigInt) -> i32 {
+    let mut key = self.sum_key(sa);
+    key.push_ascii(35u8);
+    key.push_str(&self.sum_const.get_ref(sa).to_string());
+    key.push_ascii(37u8);
+    key.push_str(&k.to_string());
+    let found : i32 = match self.mod_table.get(&key) {
+      Option<&i32>::Some(q) => {
+        *q
+      },
+      Option<&i32>::None() => {
+        -1
+      }
+    };
+    if found >= 0 {
+      return found;
+    }
+    let q = self.lia.new_int_var();
+    let r = self.lia.new_int_var();
+    self.mod_table.insert(key, q);
+    if k.is_zero() {
+      return q;
+    }
+    let one = BigInt::from_i64(1i64);
+    let minus_one = one.negate();
+    let sq = self.var_sum(q);
+    let sr = self.var_sum(r);
+    let kq_r = self.combine(sq, k, sr, &one);
+    let rest = self.combine(sa, &one, kq_r, &minus_one);
+    let at_most = self.le_literal(rest, &BigInt::zero());
+    self.clause1(at_most);
+    let below = self.le_literal(rest, &minus_one);
+    self.clause1(-below);
+    let negative = self.le_literal(sr, &minus_one);
+    self.clause1(-negative);
+    let most = k.abs().sub(&one);
+    let small = self.le_literal(sr, &most);
+    self.clause1(small);
+    return q;
+  }
+
+  // The sum of the Int term `(ite c a b)` at `t`: the sum of `a` or `b` when `c` is a constant,
+  // else a new variable `v` with the clauses of the rules at the top of this file.
+  fn int_ite(self : &mut Session, t : i32) -> i32 {
+    let cond = self.arg(t, 0);
+    let a = self.arg(t, 1);
+    let b = self.arg(t, 2);
+    let at = self.blast(cond);
+    let c = self.bits.get(at);
+    let sa = self.linear(a);
+    let sb = self.linear(b);
+    if c == TRUE_LIT {
+      return sa;
+    }
+    if c == FALSE_LIT {
+      return sb;
+    }
+    let one = BigInt::from_i64(1i64);
+    let minus_one = one.negate();
+    let zero = BigInt::zero();
+    let v = self.lia.new_int_var();
+    let sv = self.var_sum(v);
+    let da = self.combine(sv, &one, sa, &minus_one);
+    let db = self.combine(sv, &one, sb, &minus_one);
+    let a_most = self.le_literal(da, &zero);
+    self.clause2(-c, a_most);
+    let a_below = self.le_literal(da, &minus_one);
+    self.clause2(-c, -a_below);
+    let b_most = self.le_literal(db, &zero);
+    self.clause2(c, b_most);
+    let b_below = self.le_literal(db, &minus_one);
+    self.clause2(c, -b_below);
+    return sv;
+  }
+
+  // The literal of the Int comparison `t`.
+  fn compare(self : &mut Session, t : i32) -> i32 {
+    let k = self.kind(t);
+    let a = self.arg(t, 0);
+    let b = self.arg(t, 1);
+    let sa = self.linear(a);
+    let sb = self.linear(b);
+    let one = BigInt::from_i64(1i64);
+    let minus_one = one.negate();
+    let d = self.combine(sa, &one, sb, &minus_one);
+    if k == T_LE {
+      return self.le_literal(d, &BigInt::zero());
+    }
+    if k == T_LT {
+      return self.le_literal(d, &minus_one);
+    }
+    let most = self.le_literal(d, &BigInt::zero());
+    let below = self.le_literal(d, &minus_one);
+    return self.and_gate(most, -below);
+  }
+
+  // The text of the terms of sum `s`, as a key of the tables.
+  fn sum_key(self : &Session, s : i32) -> String {
+    let mut key = String::new();
+    let first = self.sum_first.get(s);
+    for i in first..(first + self.sum_count.get(s)) {
+      self.sum_var.get(i).append_to(&mut key);
+      key.push_ascii(42u8);
+      key.push_str(&self.sum_coeff.get_ref(i).to_string());
+      key.push_ascii(43u8);
+    }
+    return key;
+  }
+
+  // The literal of `S <= rhs` for the sum `S` at `s`, by the rules at the top of this file.
+  fn le_literal(self : &mut Session, s : i32, rhs : &BigInt) -> i32 {
+    let bound = rhs.sub(self.sum_const.get_ref(s));
+    let first = self.sum_first.get(s);
+    let n = self.sum_count.get(s);
+    if n == 0 {
+      if bound.is_negative() {
+        return FALSE_LIT;
+      }
+      return TRUE_LIT;
+    }
+    let mut g = BigInt::zero();
+    for i in first..(first + n) {
+      g = g.gcd(self.sum_coeff.get_ref(i));
+    }
+    let flip = self.sum_coeff.get_ref(first).is_negative();
+    let mut vars = Vec<i32>::new();
+    let mut coeffs = Vec<BigInt>::new();
+    for i in first..(first + n) {
+      vars.push(self.sum_var.get(i));
+      let c = self.sum_coeff.get_ref(i).div_euclid(&g);
+      coeffs.push(if flip {
+        c.negate()
+      } else {
+        c
+      });
+    }
+    // `g > 0`, so this rounds down.
+    let b = bound.div_euclid(&g);
+    if !flip {
+      return self.atom_literal(&vars, &coeffs, &b);
+    }
+    let flipped = b.negate().sub(&BigInt::from_i64(1i64));
+    return -self.atom_literal(&vars, &coeffs, &flipped);
+  }
+
+  // The Boolean variable of the atom `sum <= b`, where the sum has the terms `coeffs[i] * vars[i]`.
+  fn atom_literal(self : &mut Session, vars : &Vec<i32>, coeffs : &Vec<BigInt>, b : &BigInt) -> i32 {
+    let mut sum = String::new();
+    for i in 0..vars.len() {
+      vars.get(i).append_to(&mut sum);
+      sum.push_ascii(42u8);
+      sum.push_str(&coeffs.get_ref(i).to_string());
+      sum.push_ascii(43u8);
+    }
+    let mut key = String::new();
+    key.push_str(&sum);
+    key.push_ascii(60u8);
+    key.push_str(&b.to_string());
+    let found : i32 = match self.atom_table.get(&key) {
+      Option<&i32>::Some(a) => {
+        *a
+      },
+      Option<&i32>::None() => {
+        -1
+      }
+    };
+    if found >= 0 {
+      return self.atom_var.get(found);
+    }
+    let row = self.row(vars, coeffs, sum);
+    let v = self.sat.new_var();
+    let id = self.atom_var.len();
+    self.atom_table.insert(key, id);
+    self.atom_var.push(v);
+    self.atom_row.push(row);
+    self.atom_bound.push(b.clone());
+    return v;
+  }
+
+  // The simplex variable of the sum with the terms `coeffs[i] * vars[i]`, whose key is `key`.
+  fn row(self : &mut Session, vars : &Vec<i32>, coeffs : &Vec<BigInt>, key : String) -> i32 {
+    if vars.len() == 1 && coeffs.get_ref(0).cmp(&BigInt::from_i64(1i64)) == Ordering::Equal {
+      return vars.get(0);
+    }
+    let found : i32 = match self.row_table.get(&key) {
+      Option<&i32>::Some(r) => {
+        *r
+      },
+      Option<&i32>::None() => {
+        -1
+      }
+    };
+    if found >= 0 {
+      return found;
+    }
+    let mut rationals = Vec<Rational>::new();
+    for i in 0..coeffs.len() {
+      rationals.push(Rational::from_bigint(coeffs.get_ref(i)));
+    }
+    let r = self.lia.add_row(vars, &rationals);
+    self.row_table.insert(key, r);
+    return r;
   }
 
   // Adds the conjuncts of `t` to `conjuncts`: its two sides when it is an `and`, left first, else
@@ -1856,7 +2747,16 @@ impl Session {
       }
       out.push(32u8);
       let w = self.width(t);
-      if w == 0 {
+      if w == INT {
+        let v = self.int_value(t);
+        if v.is_negative() {
+          put(out, "(- ");
+          put_string(out, &v.negate().to_string());
+          out.push(41u8);
+        } else {
+          put_string(out, &v.to_string());
+        }
+      } else if w == 0 {
         if self.name_bit(t, 0) {
           put(out, "true");
         } else {
@@ -1895,6 +2795,21 @@ impl Session {
     }
     out.push(41u8);
     out.push(10u8);
+  }
+
+  // The value of the Int name `t` in the last `sat` answer: its value in the simplex, or 0 when no
+  // atom has it.
+  fn int_value(self : &Session, t : i32) -> BigInt {
+    let n = self.param(t, 0);
+    let v = if n < self.name_var.len() {
+      self.name_var.get(n)
+    } else {
+      -1
+    };
+    if v < 0 || !self.lia_model_ok {
+      return BigInt::zero();
+    }
+    return self.lia.value(v).numerator();
   }
 
   // Bit `i` of name `t` in the last `sat` answer: the bit of its constant when a conjunct fixed it,
@@ -2123,6 +3038,16 @@ impl Session {
     }
     let k = self.kind(t);
     let w = self.width(t);
+    if k == T_LE || k == T_LT || (k == T_EQ && self.width(self.arg(t, 0)) == INT) {
+      let lit = self.compare(t);
+      let at = self.bits.len();
+      self.bits.push(lit);
+      self.memo.set(t, at);
+      return at;
+    }
+    if w == INT {
+      panic("Session::blast: an Int term has no bits. This is a bug in std::algo::smt.");
+    }
     // The arguments first, left to right.
     let a0 = self.arg(t, 0);
     let a1 = self.arg(t, 1);
