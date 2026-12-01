@@ -145,6 +145,17 @@ fn wait_ready(fd: RawFd, write: bool) -> bool {
     true
 }
 
+/// Whether `fd` can be read now with no wait, from a `poll` with a time limit of 0. A regular
+/// file can always be read, and so can a pipe that holds bytes or whose writer closed it.
+fn readable_now(fd: RawFd) -> bool {
+    let mut p = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    (unsafe { libc::poll(&mut p, 1, 0) }) == 1
+}
+
 /// The addresses of `addr`, written as `host:port`. A fiber looks up the host on a helper
 /// thread, as for `off_the_worker`.
 pub fn lookup(addr: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
@@ -429,7 +440,11 @@ pub unsafe extern "C" fn vx_stdin_read_some(buffer: *mut u8, len: u64, out: *mut
         return 0;
     }
     loop {
-        if !wait_ready(libc::STDIN_FILENO, false) {
+        // Input that can be read now needs no wait, so the read does not go through the poller
+        // thread. A cancelled task gets `Cancelled` in both cases, as from the wait.
+        if crate::ffi::tasks::vx_cancelled() != 0
+            || (!readable_now(libc::STDIN_FILENO) && !wait_ready(libc::STDIN_FILENO, false))
+        {
             return stdio_status(&std::io::Error::other(Cancelled));
         }
         let n = unsafe { libc::read(libc::STDIN_FILENO, buffer.cast(), len as usize) };
@@ -986,6 +1001,34 @@ mod tests {
         fn drop(&mut self) {
             self.done.store(1, Ordering::SeqCst);
         }
+    }
+
+    /// A read of standard input skips the poller thread when `readable_now` gives true. An empty
+    /// pipe must give false, so that the read waits. A pipe with a byte, and a pipe whose writer
+    /// closed it, must give true, because a read of them does not block.
+    #[test]
+    fn readable_now_is_true_for_a_pipe_with_a_byte_or_with_no_writer() {
+        let mut fds: [std::os::fd::RawFd; 2] = [0; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let (reader, writer) = (fds[0], fds[1]);
+        assert!(!super::readable_now(reader), "an empty pipe was readable");
+        let byte = 1u8;
+        assert_eq!(
+            unsafe { libc::write(writer, (&raw const byte).cast(), 1) },
+            1
+        );
+        assert!(
+            super::readable_now(reader),
+            "a pipe with a byte was not readable"
+        );
+        let mut got = 0u8;
+        assert_eq!(unsafe { libc::read(reader, (&raw mut got).cast(), 1) }, 1);
+        unsafe { libc::close(writer) };
+        assert!(
+            super::readable_now(reader),
+            "a pipe with no writer was not readable"
+        );
+        unsafe { libc::close(reader) };
     }
 
     #[test]
