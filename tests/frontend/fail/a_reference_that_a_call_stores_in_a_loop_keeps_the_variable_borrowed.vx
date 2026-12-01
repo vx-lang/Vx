@@ -122,10 +122,29 @@ fn a_call_before_a_continue_that_skips_the_new_value() -> i64 {
   return *h.r;
 }
 
+// `h` gets a new value at the end of the pass, but the new value copies the reference out of `h`.
+fn a_new_value_that_keeps_the_stored_reference() -> i64 {
+  let zero = 0i64;
+  let mut x = 1i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:5: `x` is assigned while it is borrowed
+    x = 7i64;
+    keep(&mut h, &x);
+    h = Holder {
+      r : h.r
+    };
+  }
+  return *h.r;
+}
+
 fn main() -> i32 {
   println!("{}", a_method_that_stores_a_reference_to_its_receiver());
   println!("{}", a_reference_inside_a_struct_argument());
   println!("{}", a_call_before_a_continue_in_a_loop_that_ends_in_break());
   println!("{}", a_call_before_a_continue_that_skips_the_new_value());
+  println!("{}", a_new_value_that_keeps_the_stored_reference());
   return 0;
 }
