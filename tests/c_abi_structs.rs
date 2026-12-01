@@ -1,6 +1,7 @@
 // A struct passed by value to a C function, or returned by one, must follow the C ABI of the
 // machine: the C side reads each field where its C compiler puts it. Each case below is one rule
-// of that ABI. The program is built with both code generators and linked with C code from clang.
+// of that ABI. The same rules hold when C calls an `extern fn` of the program (the `vx_` lines).
+// The program is built with both code generators and linked with C code from clang.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -45,6 +46,46 @@ extern "C" {
   fn make_three(a : u64) -> Three;
   fn make_four(a : f32) -> FourFloats;
   fn make_small(a : u8) -> Small;
+  fn call_vx() -> void;
+}
+extern fn vx_take_three(s : Three, flags : u32) -> void {
+  println!("vx_take_three: {} {} {} {}", s.a, s.b, s.c, flags);
+}
+extern fn vx_take_handle(out : u32, h : Handle, flags : u32) -> void {
+  println!("vx_take_handle: {} {} {} {} {} {} {} {} {} {}", out, h.w0, h.w1, h.w2, h.w3, h.w4, h.w5, h.w6, h.w7, flags);
+}
+extern fn vx_take_ints(s : Ints, t : Ints, flags : u32) -> void {
+  println!("vx_take_ints: {} {} {} {} {}", s.a, s.b, t.a, t.b, flags);
+}
+extern fn vx_take_floats(s : Floats, x : f32, d : Doubles, flags : u32) -> void {
+  println!("vx_take_floats: {} {} {} {} {} {}", s.x, s.y, x, d.x, d.y, flags);
+}
+extern fn vx_take_mixed(m : Mixed, t : ThreeFloats, q : FourFloats, flags : u32) -> void {
+  println!("vx_take_mixed: {} {} {} {} {} {} {} {} {} {}", m.n, m.x, t.x, t.y, t.z, q.a, q.b, q.c, q.d, flags);
+}
+extern fn vx_take_small(s : Small, f : Flag, b : Bytes3, flags : u32) -> void {
+  println!("vx_take_small: {} {} {} {} {} {} {} {} {}", s.a, s.b, s.c, f.set, f.n, b.a, b.b, b.c, flags);
+}
+extern fn vx_take_after_five(a : u64, b : u64, c : u64, d : u64, e : u64, s : Two, flags : u32) -> void {
+  println!("vx_take_after_five: {} {} {} {} {} {} {} {}", a, b, c, d, e, s.a, s.b, flags);
+}
+extern fn vx_make_ints(a : i32, b : i32) -> Ints {
+  return Ints { a : a, b : b };
+}
+extern fn vx_make_floats(x : f32, y : f32) -> Floats {
+  return Floats { x : x, y : y };
+}
+extern fn vx_make_mixed(n : i64, x : f64) -> Mixed {
+  return Mixed { n : n, x : x };
+}
+extern fn vx_make_three(a : u64) -> Three {
+  return Three { a : a, b : a + 1u64, c : a + 2u64 };
+}
+extern fn vx_make_four(a : f32) -> FourFloats {
+  return FourFloats { a : a, b : a * 2.0f32, c : a * 3.0f32, d : a * 4.0f32 };
+}
+extern fn vx_make_small(a : u8) -> Small {
+  return Small { a : a, b : (a as u16) * 1000u16, c : (a as u32) * 100000u32 };
 }
 fn main() -> i32 {
   let h = Handle { w0 : 10u64, w1 : 11u64, w2 : 12u64, w3 : 13u64, w4 : 14u64, w5 : 15u64, w6 : 16u64, w7 : 17u64 };
@@ -69,7 +110,11 @@ fn main() -> i32 {
     println!("make_four: {} {} {} {}", q.a, q.b, q.c, q.d);
     let s = make_small(12u8);
     println!("make_small: {} {} {}", s.a, s.b, s.c);
+    call_vx();
   }
+  vx_take_ints(Ints { a : 5, b : -6 }, Ints { a : -7, b : 8 }, 1u32);
+  let v = vx_make_three(31u64);
+  println!("vx_make_three from Vx: {} {} {}", v.a, v.b, v.c);
   return 0;
 }
 "#;
@@ -136,6 +181,43 @@ Mixed make_mixed(int64_t n, double x) { Mixed r = {n, x}; return r; }
 Three make_three(uint64_t a) { Three r = {a, a + 1, a + 2}; return r; }
 FourFloats make_four(float a) { FourFloats r = {a, a * 2, a * 3, a * 4}; return r; }
 Small make_small(uint8_t a) { Small r = {a, (uint16_t)(a * 1000), (uint32_t)a * 100000u}; return r; }
+void vx_take_three(Three s, uint32_t flags);
+void vx_take_handle(uint32_t out, Handle h, uint32_t flags);
+void vx_take_ints(Ints s, Ints t, uint32_t flags);
+void vx_take_floats(Floats s, float x, Doubles d, uint32_t flags);
+void vx_take_mixed(Mixed m, ThreeFloats t, FourFloats q, uint32_t flags);
+void vx_take_small(Small s, Flag f, Bytes3 b, uint32_t flags);
+void vx_take_after_five(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, Two s,
+                        uint32_t flags);
+Ints vx_make_ints(int32_t a, int32_t b);
+Floats vx_make_floats(float x, float y);
+Mixed vx_make_mixed(int64_t n, double x);
+Three vx_make_three(uint64_t a);
+FourFloats vx_make_four(float a);
+Small vx_make_small(uint8_t a);
+void call_vx(void) {
+  Handle h = {{20, 21, 22, 23, 24, 25, 26, 27}};
+  vx_take_three((Three){1, 2, 3}, 9);
+  vx_take_handle(7, h, 9);
+  vx_take_ints((Ints){-1, 2}, (Ints){3, -4}, 9);
+  vx_take_floats((Floats){1.5f, 2.5f}, 3.5f, (Doubles){4.5, 5.5}, 9);
+  vx_take_mixed((Mixed){-6, 6.5}, (ThreeFloats){7.5f, 8.5f, 9.5f}, (FourFloats){1, 2, 3, 4}, 9);
+  vx_take_small((Small){200, 60000, 4000000000u}, (Flag){true, -5}, (Bytes3){1, 2, 3}, 9);
+  vx_take_after_five(1, 2, 3, 4, 5, (Two){6, 7}, 9);
+  Ints i = vx_make_ints(-8, 9);
+  printf("vx_make_ints: %d %d\n", i.a, i.b);
+  Floats f = vx_make_floats(1.25f, 2.75f);
+  printf("vx_make_floats: %g %g\n", f.x, f.y);
+  Mixed m = vx_make_mixed(-10, 10.5);
+  printf("vx_make_mixed: %lld %g\n", (long long)m.n, m.x);
+  Three t = vx_make_three(11);
+  printf("vx_make_three: %llu %llu %llu\n", (ull)t.a, (ull)t.b, (ull)t.c);
+  FourFloats q = vx_make_four(0.5f);
+  printf("vx_make_four: %g %g %g %g\n", q.a, q.b, q.c, q.d);
+  Small s = vx_make_small(12);
+  printf("vx_make_small: %u %u %u\n", s.a, s.b, s.c);
+  fflush(stdout);
+}
 "#;
 
 // Each line that the program must print, and the rule of the C ABI that it checks.
@@ -188,6 +270,67 @@ const EXPECTED: &[(&str, &str)] = &[
     ),
     ("make_four: 0.5 1 1.5 2", "a result of four f32 fields"),
     ("make_small: 12 12000 1200000", "a result of small fields"),
+    (
+        "vx_take_three: 1 2 3 9",
+        "C calls Vx: a struct of more than 16 bytes comes in memory",
+    ),
+    (
+        "vx_take_handle: 7 20 21 22 23 24 25 26 27 9",
+        "C calls Vx: a 64-byte struct comes in memory, between two numbers",
+    ),
+    (
+        "vx_take_ints: -1 2 3 -4 9",
+        "C calls Vx: two i32 fields share one register",
+    ),
+    (
+        "vx_take_floats: 1.5 2.5 3.5 4.5 5.5 9",
+        "C calls Vx: two f32 fields share one float register, and two f64 fields take two",
+    ),
+    (
+        "vx_take_mixed: -6 6.5 7.5 8.5 9.5 1 2 3 4 9",
+        "C calls Vx: an integer and a float, and structs of three and four f32 fields",
+    ),
+    (
+        "vx_take_small: 200 60000 4000000000 true -5 1 2 3 9",
+        "C calls Vx: small fields, a bool field and a 3-byte struct share registers",
+    ),
+    (
+        "vx_take_after_five: 1 2 3 4 5 6 7 9",
+        "C calls Vx: a struct comes in memory when too few registers are left for it",
+    ),
+    (
+        "vx_make_ints: -8 9",
+        "C calls Vx: a result of two i32 fields goes back in one register",
+    ),
+    (
+        "vx_make_floats: 1.25 2.75",
+        "C calls Vx: a result of two f32 fields goes back in one register",
+    ),
+    // LLVM's own split of this result gives the same two registers, so this line is a control.
+    (
+        "vx_make_mixed: -10 10.5",
+        "C calls Vx: a result of an integer and a float",
+    ),
+    (
+        "vx_make_three: 11 12 13",
+        "C calls Vx: a result of more than 16 bytes goes in memory that C gives",
+    ),
+    (
+        "vx_make_four: 0.5 1 1.5 2",
+        "C calls Vx: a result of four f32 fields",
+    ),
+    (
+        "vx_make_small: 12 12000 1200000",
+        "C calls Vx: a result of small fields",
+    ),
+    (
+        "vx_take_ints: 5 -6 -7 8 1",
+        "Vx calls an extern fn of its own with structs",
+    ),
+    (
+        "vx_make_three from Vx: 31 32 33",
+        "Vx gets a struct result from an extern fn of its own",
+    ),
 ];
 
 fn run(command: &mut Command, what: &str) -> Result<String, String> {

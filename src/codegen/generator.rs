@@ -1897,6 +1897,17 @@ impl<'c> MeliorGenerator<'c> {
                 melior::ir::Identifier::new(self.context, "vx.pub"),
                 melior::ir::Attribute::unit(self.context),
             ));
+            // `vx-c-abi` takes the struct parameters and result as a C caller passes them.
+            if arg_tys
+                .iter()
+                .chain(&actual_ret_tys)
+                .any(|t| t.to_string().starts_with("!llvm.struct"))
+            {
+                func_attributes.push((
+                    melior::ir::Identifier::new(self.context, "vx.c_abi"),
+                    melior::ir::Attribute::unit(self.context),
+                ));
+            }
         }
 
         let func_op = melior::ir::operation::OperationBuilder::new("func.func", func_loc)
