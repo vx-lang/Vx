@@ -378,10 +378,19 @@ impl<'a> TypeChecker<'a> {
         let local = Self::loop_local_uses(body);
         let is_local =
             |e: &Expr| Self::root_identifier(e).is_some_and(|id| local.contains(&id.span));
-        // `h = ..` replaces what a store left in `h` or in a part of `h`.
+        // `h = ..` replaces what a store left in `h` or in a part of `h`. It does not when the
+        // new value reads `h`, as `h = Holder { r : h.r }` does.
         let replaces = |s: &Statement, place: &Expr| match (s, Self::root_identifier(place)) {
             (Statement::Assign(a), Some(root)) => {
-                matches!(&a.lhs, Expr::Identifier(id) if id.name == root.name) && !is_local(&a.lhs)
+                let mut reads_root = false;
+                crate::syntax::visit_expr(&a.rhs, &mut |e| {
+                    if let Expr::Identifier(id) = e {
+                        reads_root |= id.name == root.name && !local.contains(&id.span);
+                    }
+                });
+                matches!(&a.lhs, Expr::Identifier(id) if id.name == root.name)
+                    && !is_local(&a.lhs)
+                    && !reads_root
             }
             _ => false,
         };
