@@ -815,7 +815,95 @@ pub fn base_for_arch(
             &[],
             None,
         )),
+        "riscv64" => Some((
+            "riscv64-unknown-linux-gnu",
+            "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128",
+            &["+m", "+a", "+f", "+d", "+c"],
+            Some("lp64d"),
+        )),
         _ => None,
+    }
+}
+
+/// The codegen facts of the machine a program is built for, derived from what the
+/// `--host` file declares — not from the machine running vxc.
+///
+/// Keyed on what a machine model declares rather than on a flag, so a module cannot
+/// carry a target that disagrees with the machine it was admitted against (#342).
+/// An `arch:` naming no machine Vx emits code for is a refusal in [`TargetSpec::from_declared`]
+/// — never a silent default downstream (docs/lang/hosts_and_machines.md).
+///
+/// `--host default` is not a `TargetSpec` at all: that path keeps today's native
+/// behavior (`llvm-config --host-target` and `-mcpu=native`), which is what
+/// #4305's decision 3 asks for.
+#[derive(Debug)]
+pub struct TargetSpec {
+    /// The full LLVM triple, e.g. "riscv64-unknown-linux-gnu".
+    pub triple: &'static str,
+    /// The data layout of the pinned LLVM (22.1.8) for this triple. The tests in this
+    /// module pin the string of every arch, and #4308 re-checks each against the LLVM
+    /// being linked, so an LLVM bump cannot rot it silently.
+    pub data_layout: &'static str,
+    /// The `-mcpu` to pass, if any. `None` means the flag is omitted: LLVM's default
+    /// (generic) applies, which keeps a declared build reproducible. A profile name
+    /// from the host file's `isa:` field lands here (`rva23u64` is a valid CPU name
+    /// in LLVM). `-mcpu=native` never comes from a declaration: it is the native
+    /// path's alone (#4305 decision 3).
+    pub cpu: Option<String>,
+    /// The `-mattr` value, base features merged with whatever the host file declares.
+    /// `None` means no `-mattr` at all — the behavior for declared x86_64/aarch64.
+    pub features: Option<String>,
+    /// The `-target-abi` to pass, if any. riscv64 always names `lp64d`: a weak CPU or
+    /// feature set can otherwise yield soft-float code that does not link with glibc.
+    pub abi: Option<&'static str>,
+}
+
+impl TargetSpec {
+    /// The base features joined with the declared ones, or `None` when there are none.
+    ///
+    /// A feature the user wrote bare becomes `+f`; one already carrying `+` or `-`
+    /// (LLVM also takes negative features) goes through unchanged.
+    fn merge_features(base: &[&str], declared: &[String]) -> Option<String> {
+        let mut combined: Vec<String> = base.iter().map(|s| (*s).to_string()).collect();
+        for feat in declared {
+            let normalized = if feat.starts_with('+') || feat.starts_with('-') {
+                feat.clone()
+            } else {
+                format!("+{feat}")
+            };
+            if !combined.contains(&normalized) {
+                combined.push(normalized);
+            }
+        }
+        (!combined.is_empty()).then(|| combined.join(","))
+    }
+
+    /// The spec of the machine a host file declares: its `arch:`, an optional `isa:`
+    /// (a profile, becoming `-mcpu`) and optional `features:` (becoming `-mattr`).
+    ///
+    /// riscv64 always carries the base `+m,+a,+f,+d,+c`: without them a weak feature
+    /// set gives soft-float code that does not link with glibc (#4308). The error for
+    /// an arch no target has is the emit-llvm refusal, word for word, so every action
+    /// that builds for a declared host refuses the same way.
+    pub fn from_declared(
+        arch: &str,
+        isa: Option<&str>,
+        features: &[String],
+    ) -> Result<TargetSpec, String> {
+        let Some((triple, data_layout, base_features, abi)) = base_for_arch(arch) else {
+            return Err(format!(
+                "no LLVM target for architecture '{arch}', declared by the host model. Vx \
+                 emits no code for it -- if the machine is reached through a plugin rather \
+                 than compiled for, it has no triple."
+            ));
+        };
+        Ok(TargetSpec {
+            triple,
+            data_layout,
+            cpu: isa.map(String::from),
+            features: Self::merge_features(base_features, features),
+            abi,
+        })
     }
 }
 
@@ -1991,7 +2079,67 @@ mod tests {
     #[test]
     fn base_for_arch_refuses_an_unknown_arch() {
         assert_eq!(base_for_arch("applegpu"), None);
-        assert_eq!(base_for_arch("riscv64"), None);
+    }
+
+    /// riscv64 always carries the base `+m,+a,+f,+d,+c`: a weak feature set gives
+    /// soft-float code that does not link with glibc (#4308). The declared features
+    /// ride along, deduplicated, and the ABI is `lp64d` without anyone asking.
+    #[test]
+    fn base_for_arch_answers_riscv64() {
+        let (triple, layout, features, abi) = base_for_arch("riscv64").expect("riscv64 arm");
+        assert_eq!(triple, "riscv64-unknown-linux-gnu");
+        assert_eq!(layout, "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128");
+        assert_eq!(features, &["+m", "+a", "+f", "+d", "+c"]);
+        assert_eq!(abi, Some("lp64d"));
+    }
+
+    /// A declared riscv64 host with no `isa:` and no `features:` carries the base
+    /// features and the ABI, and names no CPU: a generic build is a reproducible one,
+    /// and `-mcpu=native` is the native path's alone (#4305 decision 3).
+    #[test]
+    fn from_declared_riscv64_without_isa_or_features() {
+        let spec = TargetSpec::from_declared("riscv64", None, &[]).expect("riscv64 is declared");
+        assert_eq!(spec.triple, "riscv64-unknown-linux-gnu");
+        assert_eq!(spec.cpu, None);
+        assert_eq!(spec.features.as_deref(), Some("+m,+a,+f,+d,+c"));
+        assert_eq!(spec.abi, Some("lp64d"));
+    }
+
+    /// `isa:` names the CPU (`rva23u64` is a valid CPU name in LLVM), and declared
+    /// features merge onto the base ones.
+    #[test]
+    fn from_declared_riscv64_with_isa_and_features() {
+        let spec = TargetSpec::from_declared(
+            "riscv64",
+            Some("rva23u64"),
+            &["v".to_string(), "zfh".to_string(), "a".to_string()],
+        )
+        .expect("riscv64 is declared");
+        assert_eq!(spec.cpu.as_deref(), Some("rva23u64"));
+        assert_eq!(spec.features.as_deref(), Some("+m,+a,+f,+d,+c,+v,+zfh"));
+    }
+
+    /// Declared x86_64 and aarch64 carry nothing extra: no CPU, no features, no ABI,
+    /// which keeps `-mattr` out of the toolchain invocation entirely.
+    #[test]
+    fn from_declared_known_arches_carry_nothing_extra() {
+        for arch in ["x86_64", "aarch64"] {
+            let spec = TargetSpec::from_declared(arch, None, &[]).expect("known arch");
+            assert_eq!(spec.cpu, None);
+            assert_eq!(spec.features, None);
+            assert_eq!(spec.abi, None);
+        }
+    }
+
+    /// An arch no target has is the emit-llvm refusal, word for word, so every action
+    /// that builds for a declared host refuses the same way.
+    #[test]
+    fn from_declared_refuses_an_unknown_arch() {
+        let err = TargetSpec::from_declared("applegpu", None, &[]).expect_err("applegpu refuses");
+        assert!(
+            err.contains("no LLVM target for architecture 'applegpu'"),
+            "{err}"
+        );
     }
 
     #[test]

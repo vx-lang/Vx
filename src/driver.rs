@@ -736,6 +736,7 @@ impl CompilerDriver {
         }
 
         if self.options.action == Action::RunJit {
+            // An MLIR input names no host, so this path runs on the machine vxc is on.
             let out = crate::jit::execute_mlir_streams(
                 &mlir_src,
                 self.options.program_args.clone(),
@@ -743,6 +744,7 @@ impl CompilerDriver {
                 self.options.disable_llvm_optimizations,
                 self.options.thread_sanitizer(),
                 std::process::Stdio::inherit(),
+                None,
             )
             .map_err(|e| e.to_string())?;
             print_program_output(&out);
@@ -1734,6 +1736,13 @@ impl CompilerDriver {
         main_file: &std::path::Path,
         mlir_args: &[String],
     ) -> Result<(), String> {
+        // What the host file declares, once, for every action that builds for a machine.
+        // `None` -- `--host default` -- is not a declaration: the native path in jit.rs
+        // keeps today's behavior for it (#4308).
+        let target = match host_arch.as_deref() {
+            None => None,
+            Some(arch) => Some(crate::arch::TargetSpec::from_declared(arch, None, &[])?),
+        };
         let verified = crate::intern_mode::timed("mlir_verify", || module.as_operation().verify());
         if !verified {
             return Err(format!("MLIR verification failed for {}", filename));
@@ -1815,29 +1824,29 @@ impl CompilerDriver {
                 // stamped `nvptx64-nvidia-cuda` onto a module containing `main`, which NVPTX
                 // has no notion of.
                 if self.options.action == Action::EmitLlvm {
-                    if let Some(arch) = host_arch.as_deref() {
-                        let Some((triple, datalayout, _, _)) = crate::arch::base_for_arch(arch)
-                        else {
-                            // An architecture with no LLVM target is refused rather than
-                            // defaulted to the native one. `applegpu` is the live example:
-                            // real hardware, no backend, reached through a vendor library --
-                            // so there is no honest triple, and inventing one would produce a
-                            // module that links and is wrong about the machine it names.
-                            return Err(format!(
-                                "no LLVM target for architecture '{arch}', declared by the host \
-                                 model. Vx emits no code for it -- if the machine is reached \
-                                 through a plugin rather than compiled for, it has no triple."
-                            ));
-                        };
+                    // The target of the module is what the host file declares; `--host
+                    // default` names no attributes, as before. An arch no target has was
+                    // already refused when `target` was built, with the same message for
+                    // every action: emit-llvm does not refuse alone anymore.
+                    if let Some(spec) = &target {
                         use melior::ir::operation::OperationMutLike;
                         module.as_operation_mut().set_attribute(
                             "llvm.target_triple",
-                            melior::ir::attribute::StringAttribute::new(context, triple).into(),
+                            melior::ir::attribute::StringAttribute::new(context, spec.triple)
+                                .into(),
                         );
                         module.as_operation_mut().set_attribute(
                             "llvm.data_layout",
-                            melior::ir::attribute::StringAttribute::new(context, datalayout).into(),
+                            melior::ir::attribute::StringAttribute::new(context, spec.data_layout)
+                                .into(),
                         );
+                        if let Some(features) = &spec.features {
+                            module.as_operation_mut().set_attribute(
+                                "target-features",
+                                melior::ir::attribute::StringAttribute::new(context, features)
+                                    .into(),
+                            );
+                        }
                     }
                 }
                 crate::intern_mode::timed("mlir_print", || println!("{}", module.as_operation()));
@@ -1851,6 +1860,7 @@ impl CompilerDriver {
                     self.options.disable_llvm_optimizations,
                     self.options.thread_sanitizer(),
                     std::process::Stdio::inherit(),
+                    target.as_ref(),
                 )
                 .map_err(|e| e.to_string())?;
                 print_program_output(&out);
@@ -1906,6 +1916,7 @@ impl CompilerDriver {
                     Some(self.options.opt_level.max(2)),
                     self.options.disable_llvm_optimizations,
                     false,
+                    target.as_ref(),
                 )?;
                 std::fs::copy(&obj, &output_path)
                     .map_err(|e| format!("could not write '{}': {e}", output_path.display()))?;
