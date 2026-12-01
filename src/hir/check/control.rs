@@ -2307,8 +2307,9 @@ fn join_facts_of_branches(before: &[Expr], ends: Vec<BranchEnd>) -> Vec<Expr> {
     let no_fact = crate::hir::check::raw::no_fact();
     let mut joined = Vec::with_capacity(before.len());
     let mut either: Vec<Vec<Expr>> = vec![Vec::new(); ends.len()];
+    let is_worth_keeping = |fact: &Expr| *fact != no_fact && is_a_condition(fact);
     let keep = |facts: &mut Vec<Expr>, fact: &Expr| {
-        if *fact != no_fact && is_a_condition(fact) {
+        if is_worth_keeping(fact) {
             facts.push(fact.clone());
         }
     };
@@ -2334,13 +2335,16 @@ fn join_facts_of_branches(before: &[Expr], ends: Vec<BranchEnd>) -> Vec<Expr> {
             }
         }
     }
+    // Move the learned facts, do not copy them. In an `else if` chain, the fact that an inner `if`
+    // joined holds the facts of all the `if`s inside it. With a copy at each link, the time grows
+    // with the cube of the length of the chain.
     for (j, end) in ends.into_iter().enumerate() {
         for fact in end.learned {
             // A marker is a note for a later error, and the prover skips it.
             if crate::hir::stmt::read_lost_invariant(&fact).is_some() {
                 joined.push(fact);
-            } else {
-                keep(&mut either[j], &fact);
+            } else if is_worth_keeping(&fact) {
+                either[j].push(fact);
             }
         }
     }
@@ -2523,5 +2527,61 @@ fn is_struct_like(ty: &Type) -> bool {
         Type::Struct(..) => true,
         Type::GenericInstance(base, _) => matches!(**base, Type::Struct(..)),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `t < k`
+    fn t_less_than(k: &str) -> Expr {
+        let t = IdentifierExpr::new("t".into(), Span::default());
+        let k = NumberExpr::new(k.into(), None, Span::default());
+        Expr::RelationalOp(RelationalOpExpr::new(
+            Box::new(Expr::Identifier(t)),
+            RelationalOp::Lt,
+            Box::new(Expr::Number(k)),
+            Span::default(),
+        ))
+    }
+
+    /// The number on the right of `t < k`, where the fact keeps it on the heap.
+    fn right_side(fact: &Expr) -> &Expr {
+        match fact {
+            Expr::RelationalOp(r) => &r.rhs,
+            _ => panic!("the fact is not a comparison: {fact:?}"),
+        }
+    }
+
+    /// The join moves the facts that each branch learned into the joined fact and does not copy
+    /// them. In an `else if` chain, the facts of an `else` branch hold the facts of every `if`
+    /// after it, so a copy at each link made the check slow.
+    #[test]
+    fn join_moves_the_learned_facts_of_each_branch() {
+        let (then_fact, else_fact) = (t_less_than("1"), t_less_than("2"));
+        let then_number: *const Expr = right_side(&then_fact);
+        let else_number: *const Expr = right_side(&else_fact);
+        let branches = vec![
+            BranchEnd {
+                before: Vec::new(),
+                learned: vec![then_fact],
+            },
+            BranchEnd {
+                before: Vec::new(),
+                learned: vec![else_fact],
+            },
+        ];
+        let joined = join_facts_of_branches(&[], branches);
+        let expected = join_with(vec![t_less_than("1"), t_less_than("2")], LogicalOp::Or);
+        assert_eq!(joined, [expected], "the join gives `t < 1 || t < 2`");
+        let Expr::LogicalOp(or) = &joined[0] else {
+            unreachable!("the joined fact is `t < 1 || t < 2`")
+        };
+        assert!(
+            std::ptr::eq(right_side(&or.lhs), then_number)
+                && std::ptr::eq(right_side(&or.rhs), else_number),
+            "the joined fact holds the facts of the branches, not copies of them"
+        );
     }
 }
