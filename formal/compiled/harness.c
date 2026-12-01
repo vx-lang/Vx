@@ -152,6 +152,10 @@ void vx_wake_all(atomic_long *word) {
 void vx_watch(atomic_long *key, atomic_long *waiter) {
   assert(0 && "no select runs");
 }
+void vx_watch_source(atomic_long *key, atomic_long *waiter, int kind,
+                     const char *made_file, int made_line) {
+  assert(0 && "no select runs");
+}
 void vx_unwatch(atomic_long *key, atomic_long *waiter) {
   assert(0 && "no select runs");
 }
@@ -168,8 +172,8 @@ void vx_channel_forget_skips(atomic_long *words) {}
 // Printing and signals. A panic prints its message and calls `abort`, and GenMC
 // reports the `abort`.
 long write(int fd, const void *buf, long n) { return n; }
-int print_i32(int v) { return 0; }
-int print_str(const char *s) { return 0; }
+int vx_print_i32(int v) { return 0; }
+int vx_print_str(const char *s) { return 0; }
 int vx_print_to_stderr(int on) { return 0; }
 void vx_init_signals(void) {}
 void vx_cancel_off(double limit) {}

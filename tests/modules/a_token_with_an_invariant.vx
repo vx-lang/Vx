@@ -14,9 +14,11 @@ struct Token {
   invariant 0i64 <= number,
 }
 
-fn token_from_mlir() -> Token {
-  return mlir!(inputs : (), returns : Token, dialects : ["llvm"]) {
-    %u = llvm.mlir.undef : !llvm.struct<(i64)>
-    macro.yield %u : !llvm.struct<(i64)>
-  };
+pub fn token_from_mlir() -> Token {
+  unsafe {
+    return mlir!(inputs : (), returns : Token, dialects : ["llvm"]) {
+      %u = llvm.mlir.undef : !llvm.struct<(i64)>
+      macro.yield %u : !llvm.struct<(i64)>
+    };
+  }
 }

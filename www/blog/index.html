@@ -43,6 +43,24 @@
 
   <ul class="posts">
     <li>
+      <a href="/blog/why-vx-is-easier-to-read-than-cpp-and-rust.html">Why Vx is easier to read than C++ and Rust</a>
+      <time datetime="2026-11-27">27 November 2026</time>
+      <p>Vx keeps the parts of C++ and Rust that read well, and leaves out the turbofish, async
+      functions, lifetime markers, inline assembly strings, <code>#[cfg]</code> and the C
+      preprocessor. Parallel code is a loop with <code>across blocks</code> and
+      <code>across lanes</code>, and <code>requires</code> and <code>ensures</code> say what a
+      function needs and gives. The same code in C++, Rust and Vx, and what each choice costs.</p>
+    </li>
+    <li>
+      <a href="/blog/how-main-got-its-parameters.html">How main got its parameters</a>
+      <time datetime="2026-11-25">25 November 2026</time>
+      <p>In Vx, <code>main</code> is where a program gets its rights to use the operating system.
+      It went from returning any type, to an <code>i32</code> exit code, to
+      <code>main(root : Root)</code>, and today to
+      <code>main(root : Root, args : Vec&lt;String&gt;)</code>. What each form meant for
+      programmers and for security, in Vx and eight other languages.</p>
+    </li>
+    <li>
       <a href="/blog/let-vx-handle-lean-proofs-for-you.html">Let Vx handle Lean proofs for you</a>
       <time datetime="2026-11-20">20 November 2026</time>
       <p>A Lean proof has a theorem, which says what you want, and proof steps, which tell Lean why
@@ -54,7 +72,8 @@
       <time datetime="2026-11-20">20 November 2026</time>
       <p>glm-vx's GPU kernels had 99 pieces of hand-written PTX. We moved most of them to MLIR ops,
       with a test that pins every instruction the old PTX had. 14 of 20 kernels got the same PTX.
-      In 6, the compiler saw the code around the old asm and wrote fewer instructions. Four
+      In 6, the compiler saw the code around the old asm and wrote fewer PTX instructions, and
+      the top-k kernels got fewer popc instructions in their machine code. Four
       places got worse: one needed a fix, and three keep their asm.</p>
     </li>
     <li>

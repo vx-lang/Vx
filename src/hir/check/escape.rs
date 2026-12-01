@@ -63,24 +63,6 @@ impl<'a> TypeChecker<'a> {
             Statement::CompoundAssign(CompoundAssignStmt { rhs, .. }) => {
                 self.check_escape_in_calls(rhs)
             }
-            Statement::Return(ReturnStmt {
-                expr: Some(expr), ..
-            }) => {
-                self.check_stack_tensor_escape_in(expr);
-                // A stack tensor can leave only through a caller's stack slot, which is what a
-                // `Storage::Stack` return type means. Any other return would leave a dangling buffer.
-                let returns_stack = matches!(
-                    self.current_return_type,
-                    Some(Type::Tensor(_, _, _, crate::syntax::Storage::Stack))
-                );
-                if self.is_stack_tensor_value(expr) && !returns_stack {
-                    self.report_stack_tensor_escape(
-                        "this returns a stack tensor from a function that does not return `Storage::Stack`",
-                        &expr.span(),
-                    );
-                }
-                self.check_escape_in_calls(expr)
-            }
             Statement::ExprStmt(ExprStmtStmt { expr, .. }) => {
                 self.check_stack_tensor_escape_in(expr);
                 self.check_escape_in_calls(expr)
@@ -88,6 +70,38 @@ impl<'a> TypeChecker<'a> {
             Statement::ForLoop(floop) => self.check_escape_in_calls(&floop.iterable),
             Statement::Assert(a) => self.check_escape_in_calls(&a.expr),
             _ => {}
+        }
+        // The calls above can record a borrow, so this comes last. The value of a block has
+        // no place as a statement, and a statement that the compiler wrote has no place at all.
+        let value = match stmt {
+            Statement::ExprStmt(ExprStmtStmt { expr, .. }) => expr.span(),
+            _ => crate::syntax::Span::default(),
+        };
+        let at = [stmt.span(), value]
+            .into_iter()
+            .find(|span| *span != crate::syntax::Span::default())
+            .unwrap_or(self.errors.at);
+        self.drops_note_borrows_of_holders(at);
+    }
+
+    /// The calls in the value of a `return`. They are checked before the `return` drops what
+    /// it leaves, because a call can store a reference in a value that is dropped there.
+    pub(crate) fn check_frame_escape_of_a_return(&mut self, value: &Expr) {
+        if !self.speculating {
+            self.check_stack_tensor_escape_in(value);
+            // A stack tensor can leave only through a caller's stack slot, which is what a
+            // `Storage::Stack` return type means. Any other return would leave a dangling buffer.
+            let returns_stack = matches!(
+                self.current_return_type,
+                Some(Type::Tensor(_, _, _, crate::syntax::Storage::Stack))
+            );
+            if self.is_stack_tensor_value(value) && !returns_stack {
+                self.report_stack_tensor_escape(
+                    "this returns a stack tensor from a function that does not return `Storage::Stack`",
+                    &value.span(),
+                );
+            }
+            self.check_escape_in_calls(value);
         }
     }
 

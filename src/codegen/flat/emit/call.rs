@@ -267,6 +267,8 @@ impl FnEmit<'_> {
                 mlir_scalar(&e).ok_or(crate::emitter_gap!())?.to_string()
             } else if let Some(Some(m)) = self.mem_of.get(r) {
                 m.clone()
+            } else if let Some(Some(v)) = self.vec_of.get(r) {
+                v.to_string()
             } else if self.is_pointer_value(r)? {
                 "!llvm.ptr".to_string()
             } else {
@@ -323,6 +325,10 @@ impl FnEmit<'_> {
             } else if gid == ptr_gid() {
                 self.ptr_of[idx] = true;
                 Some("!llvm.ptr".to_string())
+            } else if let Some((e, lanes)) = crate::hir::flatten::vector_of_gid(gid) {
+                let v = VectorTy::new(&e, lanes).ok_or(crate::emitter_gap!())?;
+                self.vec_of[idx] = Some(v.clone());
+                Some(v.to_string())
             } else {
                 return Err(crate::emitter_gap!());
             }
@@ -388,6 +394,13 @@ impl FnEmit<'_> {
         );
         self.body +=
             &format!("  {nm} = builtin.unrealized_conversion_cast {fc} : {fnty} to !llvm.ptr\n");
+        // A C function has no body here, so the module declares it, as for a call.
+        let ret = if ret == "()" {
+            String::new()
+        } else {
+            ret.clone()
+        };
+        self.calls.push((callee.name.clone(), params.clone(), ret));
         self.names[idx] = nm;
         self.ptr_of[idx] = true;
         Ok(())

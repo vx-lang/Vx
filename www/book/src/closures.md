@@ -50,6 +50,9 @@ The compiler checks each way:
   before the last use of the closure (E4002).
 - A closure whose body moves a struct, for example by passing it by value to a function, takes the
   struct. After that, the code around the closure cannot use the struct (E4001).
+- Such a closure runs only once, because a second call would move the struct again. A second call,
+  or a call in a loop, is E4001. Write it in a `let` with no type, and call it there. A copy of it,
+  or such a closure passed to a function or returned, is E4017.
 
 Inside a closure, `?` needs the return type written:
 `|x : i32| -> Result<i32, E> { .. }`. [Vx for Rust programmers](for-rust-programmers.md) says
@@ -64,8 +67,10 @@ A *closure type* names the parameters and the result of a closure: `|i64| -> i64
 and returns an `i64`. `|| -> i64` takes nothing. A function parameter with a closure type accepts a
 closure, and the function calls it as `f(x)`.
 
-A closure that you write directly as an argument gets the parameter's type. A closure that you keep
-in a variable needs `as` and the closure type: `call_twice(next as || -> i64)`. A generic function
+A closure that you write directly as an argument gets the parameter's type. So does a closure that
+you write directly in a `let` with a closure type, or in a struct field or enum payload of a closure
+type. A closure that you keep in a variable needs `as` and the closure type:
+`call_twice(next as || -> i64)`. A generic function
 can use its type parameters in the closure type, for example `f : |T| -> T`.
 
 The standard library takes closures too. `Option::map`, `Result::map` and the iterator methods such

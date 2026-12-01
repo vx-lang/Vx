@@ -20,6 +20,14 @@ use std::collections::HashMap;
 const MAX_UNROLLED_PASSES: i64 = 1024;
 
 impl<'a> TypeChecker<'a> {
+    /// The lane that `v[i]` reads, when `i` is a whole number written in the program.
+    fn lane_index(idx: &Expr) -> Option<usize> {
+        match idx {
+            Expr::Number(n) => n.value.as_ref().parse::<usize>().ok(),
+            _ => None,
+        }
+    }
+
     /// Whether a type opts out of being moved by implementing `Copy`.
     ///
     /// `Copy` is an ordinary marker trait -- a trait with no methods -- rather than
@@ -148,6 +156,7 @@ impl<'a> TypeChecker<'a> {
                 n.value.clone()
             };
             return Some(Expr::Number(NumberExpr {
+                written: None,
                 value,
                 ty: Some(elem),
                 span: *span,
@@ -177,12 +186,14 @@ impl<'a> TypeChecker<'a> {
                 span: *span,
             })),
             (Value::Int(i), false) => Some(Expr::Number(NumberExpr {
+                written: None,
                 value: i.to_string().into(),
                 ty: Some(elem),
                 span: *span,
             })),
             (Value::Number(f), false) if is_float && f.is_finite() => {
                 Some(Expr::Number(NumberExpr {
+                    written: None,
                     value: f.to_string().into(),
                     ty: Some(elem),
                     span: *span,
@@ -406,6 +417,9 @@ impl<'a> TypeChecker<'a> {
                 if name.as_ref() == "true" || name.as_ref() == "false" {
                     return Type::Scalar(ElementType::Bool);
                 }
+                if let Some(ty) = self.check_extent_name_read(&name, span) {
+                    return ty;
+                }
 
                 // Track variable usage for W1001/W1009 diagnostics
                 self.used_vars.insert(name.clone());
@@ -473,6 +487,24 @@ impl<'a> TypeChecker<'a> {
                     }
                     return Type::Unknown;
                 }
+                // A closure that runs once is only called, and a call does not come here.
+                if let (Some((Type::Struct(closure, _), _)), false) =
+                    (&lookup_res, self.speculating)
+                {
+                    if let Some(moved) = self.mono.closures_that_run_once.get(closure).cloned() {
+                        if !self.is_moved(name.as_ref()) {
+                            self.errors.error_with_code(
+                                crate::diagnostic::DiagnosticCode::E4017,
+                                format!(
+                                    "`{name}` moves `{moved}`, a value that it captures, so it \
+                                     can run only once. Call `{name}`, and do not copy, return \
+                                     or pass it"
+                                ),
+                                Some(crate::diagnostic::SourceSpan::from_ast_span(&span)),
+                            );
+                        }
+                    }
+                }
                 if self.is_moved(name.as_ref()) {
                     if !self.speculating {
                         self.errors.error_with_code(
@@ -529,7 +561,16 @@ impl<'a> TypeChecker<'a> {
                             None => decl.ty.clone(),
                         };
                     }
+                    if name.as_ref() == "main" {
+                        self.refuse_a_use_of_main(&span);
+                        return Type::Unknown;
+                    }
+                    if let Some(place) = self.place_of_function(name.as_ref(), &span) {
+                        let shown = name.to_string();
+                        self.refuse_a_private_function(&shown, &shown, &place, &span);
+                    }
                     self.check_function_value(name.as_ref(), span);
+                    self.refuse_a_c_function_with_a_struct_as_a_value(name.as_ref(), span);
                     if let Some((ret_ty, is_unsafe, params, _, _, _)) =
                         self.env.functions.get(name.as_ref())
                     {
@@ -803,6 +844,18 @@ impl<'a> TypeChecker<'a> {
                  owner still drops it; clone it, or use `core::ptr::read` and make sure only one \
                  of the two is dropped"
             ),
+            Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
+        );
+    }
+
+    /// A `void` pointer has no element type, so `*p` and `p[i]` on it have nothing to read.
+    fn refuse_void_pointer_access(&mut self, inner: &Type, what: &str, span: &Span) {
+        if !matches!(inner, Type::Struct(n, None) if n.as_ref() == "void") {
+            return;
+        }
+        self.errors.error_with_code(
+            crate::diagnostic::DiagnosticCode::E3067,
+            format!("{what} needs an element type, and a `void` pointer has none"),
             Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
         );
     }
@@ -1116,7 +1169,7 @@ impl<'a> TypeChecker<'a> {
                     // is the list of the tensor's extents, indexed by axis.
                     return Type::Tensor(
                         ElementType::I32,
-                        vec![crate::syntax::Dim::Dyn],
+                        vec![crate::syntax::Dim::Dyn(None)],
                         None,
                         Storage::Auto,
                     );
@@ -1143,7 +1196,8 @@ impl<'a> TypeChecker<'a> {
     /// `v[i] = x` on a user container such as `Vec<T>` is `v.set(i, x)`, as a read `v[i]` is
     /// `v.get(i)`. `set` drops the element it replaces. `v[i] += x` is
     /// `v.set(i, v.get(i) + x)`, when `v` and `i` call nothing, so naming them twice is safe.
-    /// `None` when the type has no `set`, or when it has `IndexMut`, which the write goes through.
+    /// `None` when the type has no `set`. A write to a field, `v[i].n = x`, goes through
+    /// `IndexMut`, as in Rust.
     pub(crate) fn container_store(
         &mut self,
         lhs: &Expr,
@@ -1166,7 +1220,7 @@ impl<'a> TypeChecker<'a> {
         let has = |s: &mut Self, m: &str, mapping: &mut HashMap<_, _>| {
             s.resolve_method_in_impls(&ty, &m.into(), mapping).is_some()
         };
-        if has(self, "index_mut", &mut mapping) || !has(self, "set", &mut mapping) {
+        if !has(self, "set", &mut mapping) {
             return None;
         }
         let call = |name: &str, args: Vec<Expr>| {
@@ -1790,6 +1844,12 @@ impl<'a> TypeChecker<'a> {
                 self.check_expr_type(idx);
                 self.checking_assign_lhs = lhs;
 
+                // `p[i]` on a `&mut f32` reads the buffer that `p` points into, as a pointer does.
+                // A `Ref` or a `Pinned` number has no index: the code generators cannot read one.
+                let number_by_reference = match &obj_ty {
+                    Type::Borrow { inner, .. } => matches!(**inner, Type::Scalar(_)),
+                    _ => false,
+                };
                 // Look through a Pinned/Ref device wrapper to the underlying tensor so that
                 // indexing a transferred tensor follows the same rule as a local one.
                 let base = match obj_ty {
@@ -1870,6 +1930,7 @@ impl<'a> TypeChecker<'a> {
                 }
                 if let Type::Pointer(inner, _, _) = &base {
                     self.require_unsafe_raw_access("Indexing a raw pointer", &ix_span);
+                    self.refuse_void_pointer_access(inner, "Indexing a raw pointer", &ix_span);
                     self.check_pointer_target_is_visible(&base, "Indexing a raw pointer", &ix_span);
                     self.refuse_move_through_raw_pointer(inner, consume, &ix_span);
                 }
@@ -1887,12 +1948,45 @@ impl<'a> TypeChecker<'a> {
                         &ix_span,
                     )
                 } else if let Type::Tensor(el_ty, dims, top, storage) = base {
-                    if dims.len() > 1 {
+                    if dims.is_empty() {
+                        // A rank-0 tensor, `Tensor<f32, []>`, holds one number and has no index.
+                        if !self.speculating {
+                            self.errors.error_with_code(
+                                crate::diagnostic::DiagnosticCode::E3004,
+                                format!(
+                                    "Cannot index a value of type {}",
+                                    Type::Tensor(el_ty, dims, top, storage)
+                                ),
+                                Some(crate::diagnostic::SourceSpan::from_ast_span(&ix_span)),
+                            );
+                        }
+                        Type::Unknown
+                    } else if dims.len() > 1 {
                         // Partial index (S1): a rank-reduced slice of the remaining dimensions,
                         // e.g. `q[i]` on Tensor<f32,[N,D]> is a Tensor<f32,[D]> row view.
                         Type::Tensor(el_ty, dims[1..].to_vec(), top, storage)
                     } else {
                         Type::Scalar(el_ty)
+                    }
+                } else if let Type::Simd(el_ty, lanes) = &base {
+                    // A lane of a vector, `v[2]`. The index is a constant below the lane count,
+                    // so each read is a `vector.extract` with no check at run time.
+                    match Self::lane_index(idx) {
+                        Some(i) if i < *lanes => Type::Scalar(el_ty.clone()),
+                        _ => {
+                            if !self.speculating {
+                                self.errors.error_with_code(
+                                    crate::diagnostic::DiagnosticCode::E3004,
+                                    format!(
+                                        "the index of a lane of {base} must be a number from 0 \
+                                         to {}, written in the program",
+                                        lanes - 1
+                                    ),
+                                    Some(crate::diagnostic::SourceSpan::from_ast_span(&ix_span)),
+                                );
+                            }
+                            Type::Unknown
+                        }
                     }
                 } else if let Some(elem) = self.container_element_type(&base) {
                     // A user container (`Vec<T>`): its element type, resolved from the backing
@@ -1931,20 +2025,10 @@ impl<'a> TypeChecker<'a> {
                         return t;
                     }
                     elem
-                } else if let Type::Scalar(el_ty) = base {
-                    // A dynamically shaped `Tensor<T>` carries no dims, so the branch above
-                    // takes `dims.len() > 1` as false and the *first* index already yields
-                    // `Scalar(T)`. The second index of `t[i][j]` therefore arrives here with a
-                    // scalar base, and used to fall through to the F32 default below --
-                    // silently retyping the element of every tensor whose element is not f32.
-                    // f32 tensors never revealed it because the wrong answer matched the right
-                    // one, which is why this reads as an f16 bug (#324) and is not one.
-                    //
-                    // Carrying the element type through is what a further index of an
-                    // already-elemental value means. It does not model rank: a rank-unknown
-                    // tensor cannot say how many indices exhaust it, and `t[i]` yielding a row
-                    // view rather than an element is a separate question (#324).
-                    Type::Scalar(el_ty)
+                } else if let (Type::Scalar(el_ty), true) = (&base, number_by_reference) {
+                    // Only a reference to a number has an index. Any other number, such as
+                    // `x[0]` for an `f32 x` or `q[0][0][0]` for a 2-D `q`, gets E3004 below.
+                    Type::Scalar(el_ty.clone())
                 } else if base == Type::Unknown {
                     // Already-reported failure upstream; stay quiet (#294).
                     Type::Unknown
@@ -1959,7 +2043,7 @@ impl<'a> TypeChecker<'a> {
                         self.errors.error_with_code(
                             crate::diagnostic::DiagnosticCode::E3004,
                             format!("Cannot index a value of type {}", base),
-                            None,
+                            Some(crate::diagnostic::SourceSpan::from_ast_span(&ix_span)),
                         );
                     }
                     Type::Unknown
@@ -2004,6 +2088,9 @@ impl<'a> TypeChecker<'a> {
                 // placement in its type, so each read through it is checked where it happens.
                 let borrows_placed = Self::extract_base_and_path(inner).is_some()
                     && self.check_expr_type_probe(inner).placement().is_some();
+                if *is_mut && !self.speculating {
+                    self.index_through_index_mut(inner);
+                }
                 if *is_mut {
                     self.record_change(inner);
                     self.note_a_change_to(inner);
@@ -2014,7 +2101,9 @@ impl<'a> TypeChecker<'a> {
                 if let Expr::Identifier(id) = &**inner {
                     self.borrowed_name = Some(id.span);
                 }
-                let inner_ty = self.check_expr_type_flag(inner, false);
+                // `&r.unwrap()` borrows the value that the call gives, and the call moves `r`.
+                let inner_is_a_call = matches!(&**inner, Expr::MethodCall(_));
+                let inner_ty = self.check_expr_type_flag(inner, inner_is_a_call);
                 self.borrowed_name = old_borrowed;
                 self.allow_cross_topology = old_allow;
                 // Quiet when a reference to a reference is what was asked for, as in
@@ -2062,6 +2151,11 @@ impl<'a> TypeChecker<'a> {
                 });
                 let is_reborrow = direct.is_none() || through_ref;
                 let place = direct.or_else(|| self.reborrow_base_and_path(inner));
+                // `&p.b` is valid as long as `p`, so it gets the block of `p`, not the block where
+                // it is written. Through a reference `p`, what `p` points at outlives `p`.
+                let region = place.as_ref().map_or(self.scopes.len(), |(name, _)| {
+                    (self.scope_depth_of(name) + 1).min(self.scopes.len())
+                });
                 if let Some((name, path)) = place {
                     if *is_mut {
                         self.check_two_mut_element_borrows(&name, &path, span);
@@ -2108,10 +2202,46 @@ impl<'a> TypeChecker<'a> {
                     inner: Box::new(inner_ty),
                     mem_space: None,
                     is_mut: *is_mut,
-                    region_id: self.scopes.len(),
+                    region_id: region,
                 }
             }
             _ => panic!("Expected IndexAccess, got {:?}", expr),
+        }
+    }
+
+    /// In the place of a `&mut`, `a[i]` on a type with `IndexMut` becomes `*a.index_mut(i)`, as in
+    /// Rust, also inside `a[i][j]` and `a[i].f`. A read `a[i]` of a `Copy` element is a copy, so
+    /// a `&mut` of it pointed at the copy, and a write through it was lost.
+    fn index_through_index_mut(&mut self, place: &mut Expr) {
+        match place {
+            Expr::MemberAccess(m) => self.index_through_index_mut(&mut m.base),
+            Expr::IndexAccess(ix) => {
+                self.index_through_index_mut(&mut ix.base);
+                let ty = match self.operand_type(&ix.base) {
+                    Type::Borrow { inner, .. } => *inner,
+                    ty => ty,
+                };
+                let has_index_mut = Self::is_user_type(&ty)
+                    && self
+                        .resolve_method_in_impls(&ty, &"index_mut".into(), &mut HashMap::new())
+                        .is_some();
+                if has_index_mut {
+                    let span = ix.span;
+                    let call = Expr::MethodCall(crate::syntax::MethodCallExpr {
+                        base: ix.base.clone(),
+                        method_name: "index_mut".into(),
+                        type_args: None,
+                        args: vec![(*ix.index).clone()],
+                        span,
+                    });
+                    *place = Expr::Dereference(crate::syntax::expr::DereferenceExpr {
+                        expr: Box::new(call),
+                        ty: None,
+                        span,
+                    });
+                }
+            }
+            _ => {}
         }
     }
 
@@ -2698,6 +2828,9 @@ impl<'a> TypeChecker<'a> {
         if self.speculating {
             return;
         }
+        if self.extent_homes.contains_key(name) {
+            return self.refuse_an_assignment_to_an_extent_name(name, span);
+        }
         if self.lookup(name).is_none() && self.env.consts.contains_key(name) {
             self.errors.error_with_code(
                 crate::diagnostic::DiagnosticCode::E4010,
@@ -2882,6 +3015,7 @@ impl<'a> TypeChecker<'a> {
                             "Dereferencing a raw pointer"
                         };
                         self.require_unsafe_raw_access(verb, &e.span);
+                        self.refuse_void_pointer_access(&t, verb, &e.span);
                         self.check_pointer_target_is_visible(&inner_ty, verb, &e.span);
                         *t
                     }
@@ -2904,6 +3038,7 @@ impl<'a> TypeChecker<'a> {
 pub(crate) fn extent_literal(value: i64, span: Span) -> Expr {
     let value = value.to_string();
     Expr::Number(NumberExpr {
+        written: None,
         ty: Some(crate::parser::expr::default_number_elem(&value)),
         value: value.into(),
         span,

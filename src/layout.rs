@@ -41,6 +41,9 @@ pub struct GeneratedAggregateLayout {
     /// Actual payload types and metadata in declaration order for each enum variant.
     /// Struct layouts have no variants.
     pub variant_payloads: Vec<Vec<GeneratedPayloadLayout>>,
+    /// An enum with this set has no tag. Its only field holds the payload of its other variant,
+    /// a pointer that is never null, and a null pointer there means this variant.
+    pub null_variant: Option<u32>,
 }
 
 /// One generated field, in LLVM struct field order.
@@ -65,6 +68,7 @@ impl GeneratedAggregateLayout {
             && self.size_bytes == other.size_bytes
             && self.align_bytes == other.align_bytes
             && self.fields == other.fields
+            && self.null_variant == other.null_variant
             && self.variant_payloads.len() == other.variant_payloads.len()
             && self
                 .variant_payloads
@@ -81,6 +85,11 @@ impl GeneratedAggregateLayout {
                                 )
                         })
                 })
+    }
+
+    /// The storage field of an enum payload, which comes after the tag when there is one.
+    pub fn payload_field(&self, payload: usize) -> usize {
+        payload + usize::from(self.null_variant.is_none())
     }
 
     pub fn field_offsets(&self) -> Vec<u64> {
@@ -113,6 +122,30 @@ impl GeneratedAggregateLayout {
                 })
                 .collect(),
         }
+    }
+}
+
+/// The layout of a closure value (`|i32| -> i32`): the pair `{ env, func }` of two pointers.
+pub fn closure_pair_layout() -> GeneratedAggregateLayout {
+    let field = |name: &str, offset| GeneratedFieldLayout {
+        layout: FieldLayout {
+            name: name.into(),
+            offset,
+            size: 8,
+            ty: FieldTy::Opaque,
+        },
+        mlir_type: "!llvm.ptr".to_string(),
+        aggregate_id: None,
+        pointer_target_id: None,
+    };
+    GeneratedAggregateLayout {
+        type_id: crate::hir::flatten::closure_pair_gid(),
+        name: "closure".to_string(),
+        size_bytes: 16,
+        align_bytes: 8,
+        fields: vec![field("env", 0), field("func", 8)],
+        variant_payloads: Vec::new(),
+        null_variant: None,
     }
 }
 
@@ -163,12 +196,16 @@ pub(crate) fn structural_field_info(ty: &Type) -> Option<(usize, usize, FieldTy)
             structural_field_info(inner)
         }
         // Pointer-like fields, all a pointer-sized opaque word: raw pointers, borrows, and a
-        // function/closure type (a function pointer, e.g. `Closure1`'s `func` field). (#242)
-        Type::Pointer(..)
-        | Type::Ref(..)
-        | Type::Borrow { .. }
-        | Type::Function(..)
-        | Type::Closure(..) => Some((8, 8, FieldTy::Opaque)),
+        // function type (a function pointer, e.g. `Closure1`'s `func` field).
+        Type::Pointer(..) | Type::Ref(..) | Type::Borrow { .. } | Type::Function(..) => {
+            Some((8, 8, FieldTy::Opaque))
+        }
+        // A closure value is the pair `{ env, func }` of two pointers.
+        Type::Closure(..) => Some((
+            16,
+            8,
+            FieldTy::Nominal(crate::hir::flatten::closure_pair_gid()),
+        )),
         // A tensor field is its memref descriptor by value, 8-aligned: two pointers, an
         // offset, and a size and a stride per rank. A generic element has no descriptor yet.
         Type::Tensor(elem, dims, _, _) => {
@@ -658,6 +695,7 @@ mod tests {
                 aggregate_id: None,
                 pointer_target_id: Some(node),
             }]],
+            null_variant: None,
         };
         (record, identities)
     }

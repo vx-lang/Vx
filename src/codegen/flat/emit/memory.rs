@@ -107,6 +107,17 @@ impl FnEmit<'_> {
             self.emit_slot(&format!("  {n} = memref.alloca() : memref<{mt}>\n"));
             self.names[idx] = n;
             self.tslot_of[idx] = Some(mt);
+        } else if let Some((e, lanes)) = crate::hir::flatten::vector_of_gid(gid) {
+            // A `<N x T>` local that a loop or a branch changes: a rank-0 memref of the vector.
+            let v = VectorTy::new(&e, lanes).ok_or(crate::emitter_gap!())?;
+            let n = format!("%v{idx}");
+            // The vector's loads and stores use its own alignment, up to 64 bytes, which is more
+            // than the default alignment of the slot.
+            self.emit_slot(&format!(
+                "  {n} = memref.alloca() {{alignment = 64 : i64}} : memref<{v}>\n"
+            ));
+            self.names[idx] = n;
+            self.vslot_of[idx] = Some(v);
         } else {
             let agg = self.ctx.aggs.get(&gid).ok_or(Decline::TypeNotModelled {
                 what: "an aggregate slot with no struct type",
@@ -153,7 +164,15 @@ impl FnEmit<'_> {
         // text as a discardable attribute -- the marker the device clone offsets by an id
         // (#251 flat grid-stride; Vx#379 block/thread), and the loop bound alongside it,
         // which the host clone moves to give each worker a contiguous range.
+        // `vx.parallel_unsigned` says that the loop counts in an unsigned type, so the trip and
+        // the split over the workers use unsigned arithmetic.
+        let unsigned = self
+            .elem_at(ins.operand2.0)
+            .is_some_and(|e| e.is_unsigned_int());
         let attr = match ins.imm {
+            crate::bytecode::IMM_PARALLEL_INIT if unsigned => {
+                " {vx.parallel_init, vx.parallel_unsigned}"
+            }
             crate::bytecode::IMM_PARALLEL_INIT => " {vx.parallel_init}",
             crate::bytecode::IMM_BLOCK_INIT => " {vx.parallel_binit}",
             crate::bytecode::IMM_THREAD_INIT => " {vx.parallel_tinit}",
@@ -161,7 +180,14 @@ impl FnEmit<'_> {
             crate::bytecode::IMM_BLOCK_BOUND => " {vx.parallel_bbound}",
             _ => "",
         };
-        if let Some(mt) = self
+        if let Some(v) = self
+            .vslot_of
+            .get(ins.operand1.0 as usize)
+            .cloned()
+            .flatten()
+        {
+            self.body += &format!("  memref.store {val}, {slot}[] : memref<{v}>\n");
+        } else if let Some(mt) = self
             .tslot_of
             .get(ins.operand1.0 as usize)
             .cloned()
@@ -219,7 +245,21 @@ impl FnEmit<'_> {
         // A pointer slot loads back an `!llvm.ptr` value (`llvm.load`); an aggregate slot loads
         // the whole `!llvm.struct` value (`llvm.load`, #242 Vec<Vec<T>>); a scalar slot loads
         // its element from the rank-0 memref (`memref.load`). (#235)
-        if let Some(mt) = self
+        if let Some(v) = self
+            .vslot_of
+            .get(ins.operand1.0 as usize)
+            .cloned()
+            .flatten()
+        {
+            let slot = self
+                .names
+                .get(ins.operand1.0 as usize)
+                .ok_or(crate::emitter_gap!())?;
+            let n = format!("%v{idx}");
+            self.body += &format!("  {n} = memref.load {slot}[] : memref<{v}>\n");
+            self.names[idx] = n;
+            self.vec_of[idx] = Some(v);
+        } else if let Some(mt) = self
             .tslot_of
             .get(ins.operand1.0 as usize)
             .cloned()

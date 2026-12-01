@@ -335,7 +335,7 @@ impl<'a> TypeChecker<'a> {
         if let Some(root) = carried_root {
             self.borrow.forget_carried(root);
         }
-        self.drops_exit_block(body, terminated_at, false);
+        self.drops_exit_block(body, None, terminated_at, false);
         self.speculating = saved_speculating;
         self.borrow.exit_block();
     }
@@ -367,6 +367,11 @@ impl<'a> TypeChecker<'a> {
                 Some(ty) if self.type_can_hold_reference(&ty) => ty,
                 _ => continue,
             };
+            // `info.text = text_of(&u)` with `info : &mut Info` stores a `Vec<u8>` in `info`.
+            // The stored value cannot hold a reference, so `info` keeps no borrow of `u`.
+            if !self.type_can_hold_reference(&self.check_expr_type_probe(&lhs)) {
+                continue;
+            }
             let depth = self.scope_depth_of(&holder);
             let mut borrowed = Vec::new();
             crate::syntax::visit_expr(&rhs, &mut |e| {
@@ -800,6 +805,7 @@ impl<'a> TypeChecker<'a> {
         // The parser's `let` for the sum in `let r = (v + w)[1]` holds what was the base of an
         // index. Reading an index does not move its base, so `v` and `w` stay usable.
         let consume = consume && !name.starts_with(crate::syntax::expr::INDEXED_TEMPORARY);
+        let borrows_before = self.borrow.snapshot();
         let ty = self.check_whole_value(expr, |c, e| c.check_expr_type_flag(e, consume));
         self.traffic.tile_holder = prev_holder;
         self.let_closure = None;
@@ -831,6 +837,7 @@ impl<'a> TypeChecker<'a> {
             matches!(expr, Expr::Transfer(_)) || self.view_of(expr, &ty).is_some();
         let context = format!("variable '{}'", name);
         let binding_ty = if let Some(ann) = ty_ann {
+            let ty = self.closure_literal_as_value(expr, ann).unwrap_or(ty);
             // `Unknown` is the poison type of an already-reported failure (an unresolved call, a
             // type parameter nothing binds); a mismatch against it would report that twice.
             if ty != Type::Unknown && !self.is_assignable(ann, &ty) {
@@ -849,9 +856,29 @@ impl<'a> TypeChecker<'a> {
                         Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
                     );
                 } else {
+                    // `Some(..)` has no type arguments of its own, so it needs the type spelled.
+                    let bare_some = matches!(
+                        expr,
+                        Expr::FunctionCall(c)
+                            if c.name.as_ref() == "Some" && c.owner_type_args.is_none()
+                    ) || matches!(
+                        expr,
+                        Expr::EnumVariant(v)
+                            if v.enum_name.as_ref() == "Option"
+                                && v.variant_name.as_ref() == "Some"
+                                && v.type_args.as_ref().is_none_or(|a| a.is_empty())
+                    );
+                    let bare_some = bare_some
+                        && matches!(&*ann, Type::GenericInstance(base, _)
+                        if matches!(&**base, Type::Enum(n, _) | Type::Struct(n, _) if n.as_ref() == "Option"));
+                    let hint = if bare_some {
+                        format!(". Write `{ann}::Some(value)`")
+                    } else {
+                        String::new()
+                    };
                     self.errors.error_with_code(
                         crate::diagnostic::DiagnosticCode::E3001,
-                        format!("'{name}' is declared {ann} but its initializer is {ty}"),
+                        format!("'{name}' is declared {ann} but its initializer is {ty}{hint}"),
                         Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
                     );
                 }
@@ -872,7 +899,23 @@ impl<'a> TypeChecker<'a> {
                 self.place_for_let(name, &ty, &context, span);
             }
             self.shadow_borrows(name);
-            self.insert(name.to_string(), ty.clone());
+            // A reference is valid no longer than the variable that holds it. So `alias` in
+            // `let mut alias = &mut outside` in an inner block can later take a borrow there.
+            let held = match ty.clone() {
+                Type::Borrow {
+                    inner,
+                    mem_space,
+                    is_mut,
+                    region_id,
+                } => Type::Borrow {
+                    inner,
+                    mem_space,
+                    is_mut,
+                    region_id: region_id.max(self.scopes.len()),
+                },
+                other => other,
+            };
+            self.insert(name.to_string(), held);
             let depth = self.current_scope_depth();
             if from_literal {
                 self.literal_typed_lets.insert(name.to_string(), depth);
@@ -881,6 +924,10 @@ impl<'a> TypeChecker<'a> {
             }
             ty
         };
+        if matches!(binding_ty, Type::Scalar(_)) && !self.speculating {
+            self.borrow
+                .forget_new_borrows_of(name.as_ref(), &borrows_before);
+        }
         let depth = self.current_scope_depth();
         if let Some(len) = text_len {
             self.string_literal_lets
@@ -986,14 +1033,26 @@ impl<'a> TypeChecker<'a> {
         let value = self.fold_raw_extent(crate::syntax::bare_unsafe_value(expr));
         // In `let y = y + 1`, the `y` on the right is the old variable, and the fact
         // `y == y + 1` would be false. Each change of a `let mut` ends its facts. Its fact
-        // must be one that the prover can model, so that no new program warns.
+        // must be one that the prover can model, so that no new program warns. The `ensures`
+        // facts of a call are always ones that it can model.
         let recorded = !*_is_mut || crate::hir::prover::is_modelled(&value);
-        if recorded && !crate::hir::check::raw::expr_mentions(&value, name.as_ref()) {
+        if matches!(value, Expr::StructInit(_)) {
+            let place = Expr::Identifier(IdentifierExpr {
+                name: name.clone(),
+                span: Span::default(),
+            });
+            let ty = self.lookup(name.as_ref()).map(|(t, _)| t.clone());
+            let facts = ty.map(|ty| self.facts_of_a_struct_literal(&place, &ty, &value, name));
+            self.consteval.constraints.extend(facts.unwrap_or_default());
+        } else if !crate::hir::check::raw::expr_mentions(&value, name.as_ref()) {
             // A call can change its arguments. Re-evaluating it in a later proof would use
             // their new values, not the values from when the result was returned.
             let changes_an_argument = matches!(&value, Expr::FunctionCall(c)
                 if c.args.iter().any(|a| self.call_may_change_argument(a)));
-            if !changes_an_argument {
+            // A fact reads each variable as it is after the `let`. A variable that the value
+            // read before a call in the value changed it had another value at the read.
+            let read_before_a_change = self.variables_read_before_a_change(&value);
+            if recorded && !changes_an_argument && read_before_a_change.is_empty() {
                 let id_expr = Expr::Identifier(IdentifierExpr {
                     name: name.clone(),
                     span: Span::default(),
@@ -1011,6 +1070,65 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// The facts of the struct literal `value` of type `ty` at `place`: `place.f == e` for each
+    /// field `f` of an integer type, when the prover can model `e`. A field that is a struct
+    /// literal gives the facts of its own fields. A value that names `root` gives no fact: in
+    /// `let c = Counter { n : c.n + 1i32, .. }`, the `c` on the right is the earlier `c`.
+    fn facts_of_a_struct_literal(
+        &self,
+        place: &Expr,
+        ty: &Type,
+        value: &Expr,
+        root: &str,
+    ) -> Vec<Expr> {
+        let Expr::StructInit(si) = value else {
+            return Vec::new();
+        };
+        let (name, args) = match ty {
+            Type::Struct(n, _) => (n.clone(), Vec::new()),
+            Type::GenericInstance(b, a) => match &**b {
+                Type::Struct(n, _) => (n.clone(), a.clone()),
+                _ => return Vec::new(),
+            },
+            _ => return Vec::new(),
+        };
+        let mut facts = Vec::new();
+        for (field, e) in &si.fields {
+            let Some(field_ty) = self.struct_field_type(&name, &args, field) else {
+                continue;
+            };
+            let member = Expr::MemberAccess(MemberAccessExpr::new(
+                Box::new(place.clone()),
+                field.clone(),
+                Span::default(),
+            ));
+            let e = crate::syntax::bare_unsafe_value(e);
+            if matches!(e, Expr::StructInit(_)) {
+                facts.extend(self.facts_of_a_struct_literal(&member, &field_ty, e, root));
+                continue;
+            }
+            let integer = matches!(field_ty,
+                Type::Scalar(t) if t.int_bits().is_some() && t != ElementType::Bool);
+            // As in a `let`, a call that can change its arguments gives no fact.
+            let changes_an_argument = matches!(e, Expr::FunctionCall(c)
+                if c.args.iter().any(|a| self.call_may_change_argument(a)));
+            if integer
+                && hir::prover::is_modelled(e)
+                && !crate::hir::check::raw::expr_mentions(e, root)
+                && !changes_an_argument
+            {
+                facts.push(Expr::RelationalOp(RelationalOpExpr {
+                    lhs: Box::new(member),
+                    op: RelationalOp::Eq,
+                    rhs: Box::new(e.clone()),
+                    span: Span::default(),
+                    operand_ty: None,
+                }));
+            }
+        }
+        facts
+    }
+
     /// Whether a call can change the value behind the argument `arg`: a `&mut` or a pointer.
     fn call_may_change_argument(&self, arg: &Expr) -> bool {
         matches!(arg, Expr::Borrow(b) if b.is_mut)
@@ -1020,13 +1138,111 @@ impl<'a> TypeChecker<'a> {
             )
     }
 
+    /// The variables that `value` read before a call inside `value` changed them. In
+    /// `first(read(&c), halve(&mut c))`, `read` gets the old `c`. A fact made from the text of
+    /// `value` reads the new `c`, so a fact that names one of these variables can be false.
+    fn variables_read_before_a_change(&self, value: &Expr) -> Vec<String> {
+        let mut order = ReadsAndChanges::default();
+        self.note_reads_and_changes(value, &mut order);
+        order.read_before_a_change
+    }
+
+    /// Adds the reads and the changes of `e` to `order`, in the order in which `e` runs.
+    fn note_reads_and_changes(&self, e: &Expr, order: &mut ReadsAndChanges) {
+        match e {
+            Expr::Identifier(id) => order.read.push(id.name.to_string()),
+            Expr::Number(_) | Expr::StringLiteral(_) | Expr::MemorySpace(_) | Expr::Topology(_) => {
+            }
+            Expr::BinaryOp(b) => {
+                self.note_reads_and_changes(&b.lhs, order);
+                self.note_reads_and_changes(&b.rhs, order);
+            }
+            Expr::RelationalOp(r) => {
+                self.note_reads_and_changes(&r.lhs, order);
+                self.note_reads_and_changes(&r.rhs, order);
+            }
+            Expr::LogicalOp(l) => {
+                self.note_reads_and_changes(&l.lhs, order);
+                self.note_reads_and_changes(&l.rhs, order);
+            }
+            Expr::IndexAccess(ix) => {
+                self.note_reads_and_changes(&ix.base, order);
+                self.note_reads_and_changes(&ix.index, order);
+            }
+            Expr::UnaryOp(u) => self.note_reads_and_changes(&u.expr, order),
+            Expr::Borrow(b) => self.note_reads_and_changes(&b.expr, order),
+            Expr::Dereference(d) => self.note_reads_and_changes(&d.expr, order),
+            Expr::MemberAccess(m) => self.note_reads_and_changes(&m.base, order),
+            Expr::AsCast(c) => self.note_reads_and_changes(&c.expr, order),
+            Expr::EnumVariant(v) => {
+                for x in v.payload.iter().flatten() {
+                    self.note_reads_and_changes(x, order);
+                }
+            }
+            Expr::FunctionCall(c) => {
+                let params = self.call_param_types(c.name.as_ref(), e);
+                self.note_a_call(None, &c.args, params.as_deref(), order);
+            }
+            // The check of the `let` turned each method call that it found into a call of the
+            // function of the method. A method call that stays is of a built-in method.
+            Expr::MethodCall(m) => self.note_a_call(Some(&m.base), &m.args, None, order),
+            // Any other expression can read and change each variable.
+            _ => {
+                order
+                    .read_before_a_change
+                    .extend(order.read.iter().cloned());
+                order.unknown_read = true;
+            }
+        }
+    }
+
+    /// A call reads its receiver and its arguments from left to right. Then it changes each
+    /// variable that it can write through. It cannot write through the argument of a `&`
+    /// parameter. `params` has the parameter types, when the checker knows them.
+    fn note_a_call(
+        &self,
+        receiver: Option<&Expr>,
+        args: &[Expr],
+        params: Option<&[Type]>,
+        order: &mut ReadsAndChanges,
+    ) {
+        let mut changed = Vec::new();
+        if let Some(receiver) = receiver {
+            self.note_reads_and_changes(receiver, order);
+            // The method can take `&mut self` when the receiver is a `let mut` or a `&mut`.
+            let root = Self::arg_reborrow_base(receiver).map(|(root, _)| root);
+            let can_change = self.call_may_change_argument(receiver)
+                || root.as_ref().is_none_or(|root| self.is_mutable(root));
+            changed.extend(root.filter(|_| can_change));
+        }
+        for (i, arg) in args.iter().enumerate() {
+            self.note_reads_and_changes(arg, order);
+            let param = params.and_then(|p| p.get(i));
+            let reads_only = matches!(param, Some(Type::Borrow { is_mut: false, .. }));
+            if !reads_only && self.call_may_change_argument(arg) {
+                changed.extend(Self::arg_reborrow_base(arg).map(|(root, _)| root));
+            }
+        }
+        for root in &changed {
+            // The `&mut` in the call reads the variable once. Any other read came before.
+            let reads = order.read.iter().filter(|r| *r == root).count();
+            let by_this_call = changed.iter().filter(|r| *r == root).count();
+            if reads > by_this_call || order.unknown_read {
+                order.read_before_a_change.push(root.clone());
+            }
+        }
+    }
+
     /// A returned number keeps its postconditions even when a later call changes an input
     /// buffer. The equation `name == call(args)` does not: a later proof evaluates the call
-    /// again with the new buffer.
+    /// again with the new buffer. A postcondition is not kept when it names a variable that the
+    /// call read before a call in an argument changed it.
     fn keep_call_result_ensures(&mut self, name: &crate::symbol::Symbol, value: &Expr) {
-        let Expr::FunctionCall(call) = crate::syntax::bare_unsafe_value(value) else {
+        let value = crate::syntax::bare_unsafe_value(value);
+        let Expr::FunctionCall(call) = value else {
             return;
         };
+        let read_before_a_change = self.variables_read_before_a_change(value);
         let Some((params, return_type, ensures)) = self.declared_callee(&call.name) else {
             return;
         };
@@ -1036,15 +1252,21 @@ impl<'a> TypeChecker<'a> {
             .filter(|arg| self.call_may_change_argument(arg))
             .filter_map(|arg| Self::arg_reborrow_base(arg).map(|(root, _)| root))
             .collect();
-        let mut names: HashMap<_, _> = params
-            .iter()
-            .map(|(p, _)| p.clone())
-            .zip(
+        let mut names = self
+            .callee_extent_values(params, &call.args, &mut |extent| {
+                Expr::Identifier(IdentifierExpr {
+                    name: format!("$extent_{name}_{extent}").into(),
+                    span: Span::default(),
+                })
+            })
+            .values;
+        names.extend(
+            params.iter().map(|(p, _)| p.clone()).zip(
                 call.args
                     .iter()
                     .map(|a| crate::hir::prover::without_borrow(a).clone()),
-            )
-            .collect();
+            ),
+        );
         names.insert(
             "return".into(),
             Expr::Identifier(IdentifierExpr {
@@ -1063,6 +1285,7 @@ impl<'a> TypeChecker<'a> {
             .filter(|e| {
                 !changed
                     .iter()
+                    .chain(&read_before_a_change)
                     .any(|root| crate::hir::check::raw::expr_mentions(e, root))
             })
             .collect();
@@ -1382,6 +1605,10 @@ impl<'a> TypeChecker<'a> {
                         Type::Scalar(ElementType::I64)
                     }
                 }
+                // An element of a tensor of rank 2 or more is a row.
+                Type::Tensor(el_ty, dims, top, storage) if dims.len() > 1 => {
+                    Type::Tensor(el_ty, dims[1..].to_vec(), top, storage)
+                }
                 Type::Tensor(el_ty, _, _, _) => Type::Scalar(el_ty),
                 // A scalar iterable is an integer range (`a..b`); the induction variable takes
                 // the range's element type, so `for i in 0..10` binds `i: i32` and code like
@@ -1502,6 +1729,7 @@ impl<'a> TypeChecker<'a> {
         // environment, and settling that up requires the state it started from.
         let before = self.consteval_snapshot();
         let scopes = self.consteval_scopes();
+        self.forget_values_a_loop_writes(body);
 
         let marks_before = self.moved_snapshot();
         let passes = self.pass_count(iterable);
@@ -1842,6 +2070,7 @@ impl<'a> TypeChecker<'a> {
         // what the program does, so what it folded is settled up once the loop has been run.
         let before = self.consteval_snapshot();
         let scopes = self.consteval_scopes();
+        self.forget_values_a_loop_writes(body);
 
         let marks_before = self.moved_snapshot();
         self.borrow
@@ -1914,7 +2143,7 @@ impl<'a> TypeChecker<'a> {
             .collect();
         let lost: Vec<usize> = open
             .into_iter()
-            .filter(|(_, fact)| !self.prove_expr(fact))
+            .filter(|(_, fact)| !self.prove_quietly(fact))
             .map(|(k, _)| k)
             .collect();
         let lp = self.invariant_loops.last_mut().expect("checked above");
@@ -2194,6 +2423,22 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// `holder = h.r`, `holder.f = h.r` or `Holder { f : h.r }`: the value copies a reference
+    /// out of the variable `h`, so `holder` holds the borrows that `h` holds. `ty` is the type
+    /// of the value.
+    pub(crate) fn hold_borrows_of_a_field_read(&mut self, holder: &str, value: &Expr, ty: &Type) {
+        if self.speculating || !matches!(value, Expr::MemberAccess(_)) {
+            return;
+        }
+        let Some((root, _)) = Self::extract_base_and_path(value) else {
+            return;
+        };
+        if root != holder && self.type_can_hold_reference(ty) {
+            let depth = self.scope_depth_of(holder);
+            self.borrow.copy_borrows(&root, holder, depth);
+        }
+    }
+
     /// `name = &v` or `&mut v`: a use of `name` reaches what `v` borrows, so `name` holds
     /// those borrows too.
     fn reach_borrows_of(&mut self, name: &crate::symbol::Symbol, value: &Expr, depth: usize) {
@@ -2305,7 +2550,12 @@ impl<'a> TypeChecker<'a> {
         };
         self.checking_assign_lhs = false;
         self.check_field_change(lhs, "this assignment changes");
-        let temporary_place = matches!(lhs, Expr::Dereference(d)
+        // `(*v.index_mut(i)).n = x`, from `v[i].n = x`, writes through such a reference too.
+        let mut place = &*lhs;
+        while let Expr::MemberAccess(m) = place {
+            place = &m.base;
+        }
+        let temporary_place = matches!(place, Expr::Dereference(d)
             if matches!(*d.expr, Expr::FunctionCall(_) | Expr::MethodCall(_)));
         // The place runs before the value, so its mutable borrow is only reserved while the
         // right-hand side is checked: `v[i] = v[i] + 1` reads `v` there.
@@ -2338,8 +2588,13 @@ impl<'a> TypeChecker<'a> {
         // Determine target name for NLL
         if let Expr::Identifier(id) = lhs {
             self.current_assignment_target = Some(id.name.to_string());
-        } else if let Expr::MemberAccess(ma) = lhs {
-            if let Expr::Identifier(id) = &*ma.base {
+        } else if let Expr::MemberAccess(_) = lhs {
+            // `o.inner.r = &b`: the variable `o` holds the borrow, at any depth of field.
+            let mut base: &Expr = lhs;
+            while let Expr::MemberAccess(ma) = base {
+                base = &ma.base;
+            }
+            if let Expr::Identifier(id) = base {
                 self.current_assignment_target = Some(id.name.to_string());
             }
         } else if let Some(var) = self.store_target_var_of(lhs) {
@@ -2392,6 +2647,13 @@ impl<'a> TypeChecker<'a> {
             c.check_expr_expecting(e, Some(lhs_ty.clone()), consume && !copies_into_tensor)
         });
         rhs_ty = crate::hir::check::operators::round_narrow_arithmetic(rhs, rhs_ty, Some(&lhs_ty));
+        // `x = q[0].a` with `x : i64`: a number holds no borrow.
+        if let (Expr::Identifier(id), Type::Scalar(_)) = (&*lhs, &lhs_ty) {
+            if !self.speculating {
+                self.borrow
+                    .forget_new_borrows_of(id.name.as_ref(), &before_rhs);
+            }
+        }
         // What the value left in the target is stored there, not borrowed only for a call.
         if let Some(target) = self.current_assignment_target.take() {
             let stored: Vec<_> = self
@@ -2439,11 +2701,20 @@ impl<'a> TypeChecker<'a> {
                             .copy_borrows(from.name.as_ref(), id.name.as_ref(), depth);
                     }
                 }
+                self.hold_borrows_of_a_field_read(id.name.as_ref(), rhs, &lhs_ty);
                 let depth = self.scope_depth_of(&id.name);
                 self.reach_borrows_of(&id.name, rhs, depth);
             } else {
                 if let Some((root, path)) = Self::extract_base_and_path(lhs) {
                     self.unconsume_field(&root, &path);
+                    // `p.r = rb` stores what `rb` holds in `p`, so `p` holds its borrows too.
+                    if let (Expr::Identifier(from), false) = (&*rhs, self.speculating) {
+                        if self.type_can_hold_reference(&lhs_ty) {
+                            let depth = self.scope_depth_of(&root);
+                            self.borrow.copy_borrows(from.name.as_ref(), &root, depth);
+                        }
+                    }
+                    self.hold_borrows_of_a_field_read(&root, rhs, &lhs_ty);
                 }
                 self.drops_note_place_assign(
                     lhs,
@@ -2475,8 +2746,12 @@ impl<'a> TypeChecker<'a> {
                 return false;
             }
         }
-        // A moved variable reads as `Unknown`, and E4001 already reported it.
-        if rhs_ty != Type::Unknown && !self.is_assignable(&lhs_ty, &rhs_ty) {
+        // A moved variable reads as `Unknown`, and E4001 already reported it. A place of type
+        // `Unknown`, such as a lane with an index out of range, has its error too.
+        if rhs_ty != Type::Unknown
+            && lhs_ty != Type::Unknown
+            && !self.is_assignable(&lhs_ty, &rhs_ty)
+        {
             // Named types and a location, like every other type error: this fires on a
             // narrowing store into half storage, where the fix is to write the `as` the
             // language requires rather than to guess what was meant.
@@ -2526,9 +2801,27 @@ impl<'a> TypeChecker<'a> {
             None => rhs.clone(),
         };
         let renamed = self.name_the_old_value(lhs, &lhs_ty);
+        // As in a `let`: a call that can change an argument gives no equation, because a later
+        // proof would evaluate the call again with the new value.
+        let changes_an_argument = matches!(crate::syntax::bare_unsafe_value(&assigned),
+            Expr::FunctionCall(c) if c.args.iter().any(|a| self.call_may_change_argument(a)));
         let new_fact = renamed
             .as_ref()
+            .filter(|_| !changes_an_argument)
             .and_then(|names| Self::fact_of_an_assignment(lhs, &assigned, names));
+        // `x = f(x)`: the `x` in the argument is the old value.
+        let call_result = match (op, &*lhs, &renamed) {
+            (None, Expr::Identifier(id), Some(names)) => Some((
+                id.name.clone(),
+                hir::prover::substitute_names(crate::syntax::bare_unsafe_value(rhs), names),
+            )),
+            _ => None,
+        };
+        // A write to an integer field keeps the facts about the other fields.
+        let field_fact = match renamed {
+            Some(_) => None,
+            None => self.name_the_old_value_of_a_field(lhs, &lhs_ty, &assigned),
+        };
 
         // A fact the prover holds about the assigned variable stops being true here. A write to
         // a field, an element or through a pointer drops every fact about the variable.
@@ -2553,11 +2846,15 @@ impl<'a> TypeChecker<'a> {
                 self.note_a_change_behind(root.to_string());
             } else if let Some(names) = &renamed {
                 self.pointer_facts_name_the_old_value(root.as_ref(), names);
-            } else {
+            } else if field_fact.is_none() {
                 self.note_a_change_to_variable(root.to_string());
             }
         }
         self.consteval.constraints.extend(new_fact);
+        self.consteval.constraints.extend(field_fact.flatten());
+        if let Some((name, value)) = call_result {
+            self.keep_call_result_ensures(&name, &value);
+        }
         if let Expr::Identifier(id) = lhs {
             self.note_pointer_value(id.name.as_ref(), pointer);
         }
@@ -2649,6 +2946,19 @@ impl<'a> TypeChecker<'a> {
             }
         }
         scopes
+    }
+
+    /// Drop the compile-time value of each variable that a loop body writes, before the body
+    /// is checked. The body is checked once, but it runs many times. On a later pass such a
+    /// variable does not hold the value that it had before the loop.
+    fn forget_values_a_loop_writes(&mut self, body: &[Statement]) {
+        for name in crate::hir::check::raw::names_a_body_writes(body) {
+            // Every scope: the value of an outer variable of the same name must not show in
+            // place of the dropped one.
+            for scope in &mut self.consteval.env {
+                scope.remove(name.as_str());
+            }
+        }
     }
 
     /// Settle what the constant environment knows about the variables a loop body writes.
@@ -2843,6 +3153,7 @@ impl<'a> TypeChecker<'a> {
         let ty = crate::hir::check::operators::round_narrow_arithmetic(expr, ty, Some(return_type));
         self.expected_type = prev_expected;
         self.prove_pointer_ensures(Some(expr), *span, "at this `return`");
+        self.check_frame_escape_of_a_return(expr);
         self.drops_exit("return", span, crate::hir::check::drops::ExitTo::Function);
 
         let mut expected_ty = return_type.clone();
@@ -2897,13 +3208,6 @@ impl<'a> TypeChecker<'a> {
             name: "return".to_string().into(),
             span: *span,
         });
-        let return_eq = Expr::RelationalOp(RelationalOpExpr {
-            lhs: Box::new(return_ident),
-            op: RelationalOp::Eq,
-            rhs: Box::new(expr.clone()),
-            span: *span,
-            operand_ty: None,
-        });
         // A `match` or an `if` whose branches all return makes no value. The parser writes a
         // `match` at the end of a body as such a `return`.
         let makes_no_value = crate::syntax::is_never_ty(&ty)
@@ -2922,8 +3226,21 @@ impl<'a> TypeChecker<'a> {
         let ensures = self.consteval.current_ensures.clone();
         if !ensures.is_empty() && !self.speculating {
             let facts = self.consteval.constraints.len();
+            // A struct literal gives the fact of each field, such as `return.n == 0`.
             if !makes_no_value {
-                self.consteval.constraints.push(return_eq);
+                let return_facts = match crate::syntax::bare_unsafe_value(expr) {
+                    value @ Expr::StructInit(_) => {
+                        self.facts_of_a_struct_literal(&return_ident, return_type, value, "return")
+                    }
+                    _ => vec![Expr::RelationalOp(RelationalOpExpr {
+                        lhs: Box::new(return_ident),
+                        op: RelationalOp::Eq,
+                        rhs: Box::new(expr.clone()),
+                        span: *span,
+                        operand_ty: None,
+                    })],
+                };
+                self.consteval.constraints.extend(return_facts);
             }
             for ens in &ensures {
                 if !self.prove_expr(ens) {
@@ -2985,7 +3302,7 @@ impl<'a> TypeChecker<'a> {
                 if is_verified {
                     self.errors
                         .push(format!("Contract violated for Verified return type: {}", m));
-                } else {
+                } else if self.consteval.uncertain_branch_depth == 0 {
                     self.errors.error_with_code(
                         crate::diagnostic::DiagnosticCode::E8002,
                         format!("Comptime assert failed: {}", m),
@@ -3063,8 +3380,16 @@ impl<'a> TypeChecker<'a> {
                         })
                         .collect();
                 if let Some((params, return_type, ensures)) = callee {
-                    let mut names: HashMap<crate::symbol::Symbol, Expr> =
-                        params.iter().map(|(p, _)| p.clone()).zip(args).collect();
+                    let call_index = *calls;
+                    let mut names = self
+                        .callee_extent_values(params, &c.args, &mut |extent| {
+                            Expr::Identifier(IdentifierExpr {
+                                name: format!("$extent_{call_index}_{extent}").into(),
+                                span: c.span,
+                            })
+                        })
+                        .values;
+                    names.extend(params.iter().map(|(p, _)| p.clone()).zip(args));
                     names.insert("return".into(), result.clone());
                     for ens in ensures
                         .iter()
@@ -3151,7 +3476,14 @@ impl<'a> TypeChecker<'a> {
                 Expr::Identifier(id) => params
                     .iter()
                     .find(|(name, _)| *name == id.name)
-                    .map(|(_, ty)| ty.clone()),
+                    .map(|(_, ty)| ty.clone())
+                    .or_else(|| {
+                        // An extent name, `n` of `?n`, is a `usize`.
+                        crate::syntax::types::extent_names(params)
+                            .iter()
+                            .any(|(n, _, _)| *n == id.name)
+                            .then_some(Type::Scalar(ElementType::USize))
+                    }),
                 Expr::MemberAccess(m) => {
                     let mut base = declared_type(checker, &m.base, params, return_type)?;
                     while let Type::Borrow { inner, .. }
@@ -3238,7 +3570,9 @@ impl<'a> TypeChecker<'a> {
                 .iter()
                 .find(|(p, _)| p.as_ref() == n);
             let hidden = self.declared_vars.iter().any(|(v, _)| v.as_ref() == n);
-            let ranged = param.is_some_and(|(_, p)| *p == ty) && !hidden;
+            // An extent name is never hidden: no variable can have its name.
+            let ranged = (param.is_some_and(|(_, p)| *p == ty) && !hidden)
+                || self.extent_homes.contains_key(n);
             (ty, ranged)
         };
         match ty {
@@ -3250,6 +3584,16 @@ impl<'a> TypeChecker<'a> {
     }
 
     pub(crate) fn prove_expr(&mut self, expr: &Expr) -> bool {
+        self.prove_and_maybe_warn(expr, true)
+    }
+
+    /// `prove_expr` without its warnings, for a proof that the program did not ask for. When such
+    /// a proof fails, the checker only loses a fact, and a later proof that needs it warns there.
+    fn prove_quietly(&mut self, expr: &Expr) -> bool {
+        self.prove_and_maybe_warn(expr, false)
+    }
+
+    fn prove_and_maybe_warn(&mut self, expr: &Expr, warn: bool) -> bool {
         let mut prover = hir::prover::SmtProver::new();
         // Each call becomes a fresh name, and the callee's `ensures` become facts about it.
         let mut calls = 0;
@@ -3266,9 +3610,11 @@ impl<'a> TypeChecker<'a> {
         // or a later "cannot prove" has no visible cause.
         for constraint in constraints.iter().chain(&facts) {
             if let Err(what) = prover.add_constraint(constraint, &|n| self.prover_int_type(n)) {
-                self.errors.push_warning(format!(
-                    "the prover ignores a condition here: it cannot reason about {what}"
-                ));
+                if warn {
+                    self.errors.push_warning(format!(
+                        "the prover ignores a condition here: it cannot reason about {what}"
+                    ));
+                }
             }
         }
 
@@ -3295,7 +3641,9 @@ impl<'a> TypeChecker<'a> {
         match prover.prove() {
             Ok(is_sat) => !is_sat, // If unsat, then the expression is proven (valid)
             Err(e) => {
-                self.errors.push_warning(format!("SMT solver error: {}", e));
+                if warn {
+                    self.errors.push_warning(format!("SMT solver error: {}", e));
+                }
                 false
             }
         }
@@ -3463,6 +3811,7 @@ impl<'a> TypeChecker<'a> {
     ) -> Option<Value> {
         match expr {
             Expr::Number(NumberExpr {
+                written: _,
                 value: n_str,
                 ty,
                 span: _,
@@ -3679,7 +4028,7 @@ impl<'a> TypeChecker<'a> {
                 name,
                 type_args,
                 args,
-                span: _,
+                ..
             }) => {
                 // Ignored on purpose: the checker has already instantiated the call and
                 // substituted the arguments into the body, so `sort<4>` arrives with its
@@ -3834,7 +4183,7 @@ impl<'a> TypeChecker<'a> {
             name,
             type_args: None,
             args,
-            span: _,
+            ..
         } = call
         else {
             return None;
@@ -4385,6 +4734,17 @@ impl<'a> TypeChecker<'a> {
             _ => false,
         }
     }
+}
+
+/// What an expression did up to one point as it runs.
+#[derive(Default)]
+struct ReadsAndChanges {
+    /// The variable of each read up to this point, in order.
+    read: Vec<String>,
+    /// An expression that the checker cannot look into ran, and it can read each variable.
+    unknown_read: bool,
+    /// The variables that a call changed after the expression read them.
+    read_before_a_change: Vec<String>,
 }
 
 /// The type definitions `TypeChecker::type_can_carry_mut_reference` looks through, apart from the

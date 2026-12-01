@@ -58,8 +58,40 @@ pub struct FnSig {
     /// The length of an `ensures valid(return, n)`, when it is a parameter or a number. The code
     /// generator tells LLVM after each call that the result points at `n` elements.
     pub ret_valid: Option<crate::hir::check::pointer_clauses::Length>,
-
     pub ret_storage: Storage,
+    /// Which files can call the function. A program that links the function through a `.vxlib`
+    /// interface is another compile, so it can call only a `pub` function.
+    pub visibility: crate::gid::Visibility,
+    /// The name of the file that declares the function, with no folder, for the error that
+    /// refuses a call of a function that is not `pub`.
+    pub file: Option<crate::symbol::Symbol>,
+}
+
+/// The GID of the `extern` function `name`. An `extern` names a global symbol that links by name,
+/// so its GID is the name alone, in module 0.
+pub fn extern_gid(name: &str) -> TypeId {
+    TypeId::new(
+        0,
+        crate::hash::DefPath::Named(name).compute_symbol_hash(),
+        0,
+        0,
+    )
+}
+
+impl FnSig {
+    /// A function of an `extern` block, which follows the C ABI.
+    pub fn is_extern(&self, name: &str) -> bool {
+        self.gid == extern_gid(name)
+    }
+}
+
+/// The name of the file `path`, with no folder. An interface keeps only this name, so that it
+/// does not depend on the folder of the build.
+pub fn file_name_only(path: &crate::symbol::Symbol) -> crate::symbol::Symbol {
+    std::path::Path::new(path.as_ref())
+        .file_name()
+        .map(|name| crate::symbol::Symbol::from(name.to_string_lossy().as_ref()))
+        .unwrap_or_else(|| path.clone())
 }
 
 /// The generic field-type information the flat path needs to resolve a member access *through a
@@ -454,6 +486,19 @@ impl ImmutableGlobalRegistry {
 
             let node_idx = graph.add_node(def.id);
             node_map.insert(def.id, node_idx);
+            layouts.insert(def.id, def);
+        }
+
+        // A field or an enum payload of a closure type holds the closure pair, which no
+        // declaration gives.
+        let pair = crate::hir::flatten::closure_pair_gid();
+        if !layouts.contains_key(&pair)
+            && layouts
+                .values()
+                .any(|def| def.by_value_dependencies.contains(&pair))
+        {
+            let def = crate::layout::closure_pair_layout().type_definition();
+            node_map.insert(def.id, graph.add_node(def.id));
             layouts.insert(def.id, def);
         }
 
@@ -1051,6 +1096,8 @@ mod tests {
             ret_prov: 0,
             is_unsafe: false,
             ret_valid: None,
+            visibility: crate::gid::Visibility::Public,
+            file: None,
         }
     }
 

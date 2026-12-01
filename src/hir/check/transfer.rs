@@ -811,6 +811,11 @@ impl<'a> TypeChecker<'a> {
                 return;
             };
             let Some(raw) = crate::hir::memory::static_tensor_bytes(elem, dims) else {
+                // A parameter, a return type, a struct field or a raw pointer makes no tensor.
+                // The code that makes the tensor gets the check, or this warning.
+                if !record {
+                    return;
+                }
                 // A dynamic (non-literal) shape placed in a capacity-bounded space cannot be
                 // capacity-checked (E6009/E6010) — warn rather than skip silently, so the user knows
                 // the placement is unverified. We are past the `capacity` guard above, so there
@@ -825,7 +830,7 @@ impl<'a> TypeChecker<'a> {
                         Dim::Static(Expr::Identifier(id)) => {
                             format!("dimension {i} is the runtime value '{}'", id.name)
                         }
-                        Dim::Dyn => format!("dimension {i} is a run-time extent"),
+                        Dim::Dyn(_) => format!("dimension {i} is a run-time extent"),
                         _ => format!("dimension {i} is not a compile-time constant"),
                     })
                     .unwrap_or_else(|| "the shape is not statically known".to_string());
@@ -2559,17 +2564,20 @@ impl<'a> TypeChecker<'a> {
     fn pinned_topology_for(space: &MemorySpace) -> Topology {
         match space {
             MemorySpace::NPUHBM => Topology::NPU(Box::new(Expr::Number(NumberExpr {
+                written: None,
                 value: "0".into(),
                 ty: Some(ElementType::I32),
                 span: Span::default(),
             }))),
             MemorySpace::LocalSRAM => Topology::AccCore(Box::new(Expr::Number(NumberExpr {
+                written: None,
                 value: "0".into(),
                 ty: Some(ElementType::I32),
                 span: Span::default(),
             }))),
             MemorySpace::NicRam | MemorySpace::RemoteHbm => {
                 Topology::NPU(Box::new(Expr::Number(NumberExpr {
+                    written: None,
                     value: "0".into(),
                     ty: Some(ElementType::I32),
                     span: Span::default(),
@@ -2763,6 +2771,7 @@ impl<'a> TypeChecker<'a> {
                 ret,
                 span,
                 arrivals,
+                max_registers,
             }) => {
                 let spawn_span = *span;
                 let mut actual_top = top.clone();
@@ -2777,6 +2786,61 @@ impl<'a> TypeChecker<'a> {
                         );
                     }
                     actual_top = self.active_topology.clone();
+                }
+
+                if let Some(regs) = max_registers {
+                    // `operand_type` checks a copy of an operand speculatively and keeps its
+                    // errors, so these two are guarded like the warning above: a spawn inside an
+                    // expression reports each error once.
+                    if !self.speculating {
+                        // The code generators read the topology that the program wrote.
+                        // `Topology::Current` makes no new kernel, so there is nothing to give
+                        // the budget to.
+                        if *top == Topology::Current {
+                            self.errors.error_with_code(
+                                crate::diagnostic::DiagnosticCode::E6043,
+                                "`max_registers` needs a `spawn on(...)` that makes a new kernel, \
+                                 and `Topology::Current` makes none; write the topology the kernel \
+                                 runs on"
+                                    .to_string(),
+                                Some(crate::diagnostic::SourceSpan::from_ast_span(&spawn_span)),
+                            );
+                        } else {
+                            if *regs == 0 || *regs > 255 {
+                                self.errors.error_with_code(
+                                    crate::diagnostic::DiagnosticCode::E6044,
+                                    format!(
+                                        "`max_registers` must be between 1 and 255, got {regs}"
+                                    ),
+                                    Some(crate::diagnostic::SourceSpan::from_ast_span(&spawn_span)),
+                                );
+                            }
+                            let declared: std::collections::HashMap<
+                                crate::symbol::Symbol,
+                                crate::arch::TopologyDescriptor,
+                            > = self
+                                .env
+                                .topologies
+                                .iter()
+                                .map(|(name, t)| (name.clone(), t.descriptor.clone()))
+                                .collect();
+                            let (arch, _, _) = crate::arch::topology_arch_and_chip(top, &declared);
+                            if arch.as_deref() != Some("nvptx64") {
+                                let target_desc = match arch {
+                                    Some(a) => format!("arch `{a}`"),
+                                    None => "no `arch:`".to_string(),
+                                };
+                                self.errors.error_with_code(
+                                    crate::diagnostic::DiagnosticCode::E6043,
+                                    format!(
+                                        "Only an NVIDIA GPU target (`arch: nvptx64`) takes \
+                                         `max_registers`, but `{top}` has {target_desc}"
+                                    ),
+                                    Some(crate::diagnostic::SourceSpan::from_ast_span(&spawn_span)),
+                                );
+                            }
+                        }
+                    }
                 }
                 // Code after the `across` nest runs once, in the last pass to end. That pass
                 // knows it is the last from a count in the region's own memory.
@@ -3106,6 +3170,67 @@ impl TypeChecker<'_> {
         }
         *expr = base;
         Some(token_inner(&ty).cloned().unwrap_or(Type::Unknown))
+    }
+
+    /// `t.copy_end()` on a token of `transfer_async`: a source of `select` that is ready when the
+    /// copy ended. It is `copy_end_at(t.as_ptr() as *const void in M)` from `std::sync::select`,
+    /// so it borrows the token, and `t.wait()` still comes after it.
+    pub(crate) fn check_token_copy_end(&mut self, expr: &mut Expr) -> Option<Type> {
+        let Expr::MethodCall(m) = &*expr else {
+            return None;
+        };
+        if m.method_name.as_ref() != "copy_end" || !m.args.is_empty() {
+            return None;
+        }
+        let probe = self.check_expr_type_probe(&m.base);
+        let Some(Type::Tensor(_, _, place, _)) = token_inner(&probe) else {
+            return None;
+        };
+        let known = self.env.generic_functions.contains_key("copy_end_at")
+            || (self.worker.global.registry.fn_sigs)
+                .contains_key(&crate::symbol::Symbol::from("copy_end_at"));
+        if !known {
+            self.errors.error_with_code(
+                crate::diagnostic::DiagnosticCode::E2002,
+                "`copy_end` on a token needs `import std::sync::select`".to_string(),
+                Some(crate::diagnostic::SourceSpan::from_ast_span(&m.span)),
+            );
+            return Some(Type::Unknown);
+        }
+        let address = Type::Pointer(
+            Box::new(Type::Struct("void".into(), None)),
+            place.clone(),
+            false,
+        );
+        let Expr::MethodCall(m) = std::mem::replace(
+            expr,
+            Expr::Number(crate::syntax::NumberExpr::new(
+                "0".to_string(),
+                None,
+                Span::default(),
+            )),
+        ) else {
+            unreachable!("matched above")
+        };
+        let pointer = Expr::MethodCall(crate::syntax::expr::MethodCallExpr::new(
+            m.base,
+            "as_ptr".into(),
+            None,
+            Vec::new(),
+            m.span,
+        ));
+        let cast = Expr::AsCast(crate::syntax::expr::AsCastExpr {
+            expr: Box::new(pointer),
+            target_ty: address,
+            source_ty: None,
+            span: m.span,
+        });
+        *expr = Expr::FunctionCall(crate::syntax::expr::FunctionCallExpr::by_the_compiler(
+            "copy_end_at".into(),
+            vec![cast],
+            m.span,
+        ));
+        Some(self.check_expr_type_flag(expr, true))
     }
 
     /// A `let` of `name` that holds a token: it must be waited before its scope ends.

@@ -14,6 +14,7 @@
 //===----------------------------------------------------------------------===//
 
 use super::super::*;
+use crate::gid::Visibility;
 use crate::hir::check_state::ComptimeCheckProblemKind;
 use crate::hir::expr::{expected_numeric_elem, int_dim_expr};
 use std::collections::HashMap;
@@ -80,6 +81,15 @@ fn impl_display(trait_name: &crate::symbol::Symbol, ib: &decl::ImplBlock) -> Str
     format!("{}<{}>", trait_name, args.join(", "))
 }
 
+/// Can a call run a value of type `ty`: a function, a closure value or a closure literal?
+fn is_callable(ty: &Type) -> bool {
+    match ty {
+        Type::Function(..) | Type::Closure(..) => true,
+        Type::Struct(name, _) => name.starts_with("Closure_"),
+        _ => false,
+    }
+}
+
 /// The byte index of the first `::` in `name` that is outside angle brackets.
 fn top_level_path_sep(name: &str) -> Option<usize> {
     let mut depth = 0i32;
@@ -95,13 +105,27 @@ fn top_level_path_sep(name: &str) -> Option<usize> {
     None
 }
 
+/// A call `splat(x)` that has no vector type yet, so it takes one from where its value goes.
+fn is_bare_splat(e: &Expr) -> bool {
+    matches!(e, Expr::FunctionCall(fc) if fc.name.as_ref() == "splat" && fc.type_args.is_none())
+}
+
 impl<'a> TypeChecker<'a> {
     pub(crate) fn check_indirectcall_expr(&mut self, expr: &mut Expr, consume: bool) -> Type {
         let (callee, args, call_span) = match expr {
             Expr::IndirectCall(c) => (&mut c.callee, &mut c.args, c.span),
             _ => panic!("Expected IndexAccess, got {:?}", expr),
         };
-        let callee_ty = self.check_expr_type_flag(callee, consume);
+        // `(*f)(x)` reads what `f` points at, and does not move it.
+        let through = match &**callee {
+            Expr::Dereference(d) => Some(self.operand_type(&d.expr)),
+            _ => None,
+        };
+        let callee_ty = self.check_expr_type_flag(callee, consume && through.is_none());
+        let shared = matches!(
+            through,
+            Some(Type::Borrow { is_mut: false, .. } | Type::Ref(..))
+        );
         // As for a call by name: the arguments are moved whatever is done with the result.
         let mut arg_types = Vec::new();
         for arg in args.iter_mut() {
@@ -110,6 +134,9 @@ impl<'a> TypeChecker<'a> {
 
         if let Type::Struct(struct_name, _) = callee_ty {
             if struct_name.starts_with("Closure_") {
+                if shared && !self.speculating {
+                    self.refuse_a_closure_call_through_a_shared_reference(&struct_name, &call_span);
+                }
                 let call_name = format!("{}_call", struct_name);
                 if let Some((param_types, closure_ret)) = self
                     .mono
@@ -141,7 +168,8 @@ impl<'a> TypeChecker<'a> {
                         }
                     } else {
                         for (i, param_ty) in param_types.iter().enumerate() {
-                            let arg_ty = &arg_types[i];
+                            let arg_ty =
+                                &self.refine_literal_arg(&mut args[i], param_ty, &arg_types[i]);
                             if !self.is_assignable(param_ty, arg_ty) && !self.speculating {
                                 self.errors.push(format!(
                                     "Type mismatch in argument {} for closure. Expected {}, got {}",
@@ -166,6 +194,7 @@ impl<'a> TypeChecker<'a> {
                         type_args: None,
                         args: new_args,
                         span: Span::default(),
+                        by_the_compiler: false,
                     });
 
                     return closure_ret;
@@ -194,7 +223,7 @@ impl<'a> TypeChecker<'a> {
                 }
             } else {
                 for (i, param_ty) in param_types.iter().enumerate() {
-                    let arg_ty = &arg_types[i];
+                    let arg_ty = &self.refine_literal_arg(&mut args[i], param_ty, &arg_types[i]);
                     if !self.is_assignable(param_ty, arg_ty) && !self.speculating {
                         self.errors.push(format!(
                             "Type mismatch in argument {} for closure fat pointer. Expected {}, got {}",
@@ -209,13 +238,41 @@ impl<'a> TypeChecker<'a> {
             }
 
             return *ret_ty.clone();
-        } else if let Type::Function(..) = callee_ty {
-            if !self.speculating {
-                self.errors.push(
-                    "Function pointers are not natively callable yet; use closure interfaces."
+        } else if let Type::Function(param_types, ret_ty, callee_unsafe) = &callee_ty {
+            if *callee_unsafe && self.unsafe_is_missing() {
+                self.errors.error_with_code(
+                    crate::diagnostic::DiagnosticCode::E5001,
+                    "Call to an unsafe function is unsafe and requires unsafe function or block"
                         .to_string(),
+                    Some(crate::diagnostic::SourceSpan::from_ast_span(&call_span)),
                 );
             }
+            if args.len() != param_types.len() {
+                if !self.speculating {
+                    self.errors.push(format!(
+                        "Function pointer expects {} arguments, got {}",
+                        param_types.len(),
+                        args.len()
+                    ));
+                }
+            } else {
+                for (i, param_ty) in param_types.iter().enumerate() {
+                    let arg_ty = &self.refine_literal_arg(&mut args[i], param_ty, &arg_types[i]);
+                    if !self.is_assignable(param_ty, arg_ty) && !self.speculating {
+                        self.errors.push(format!(
+                            "Type mismatch in argument {} for function pointer. Expected {}, got {}",
+                            i + 1,
+                            param_ty,
+                            arg_ty
+                        ));
+                    }
+                }
+            }
+            let ret_ty = *ret_ty.clone();
+            if let Expr::IndirectCall(ref mut ic) = expr {
+                ic.target_func_ty = Some(callee_ty.clone());
+            }
+            return ret_ty;
         } else {
             if !self.speculating {
                 self.errors
@@ -224,6 +281,41 @@ impl<'a> TypeChecker<'a> {
         }
 
         Type::Unknown
+    }
+
+    /// A call through `&F` can run a closure many times, and at the same time from many tasks.
+    /// So the closure must not change or move a value that it captures.
+    fn refuse_a_closure_call_through_a_shared_reference(
+        &mut self,
+        closure: &crate::symbol::Symbol,
+        at: &crate::syntax::Span,
+    ) {
+        let at = Some(crate::diagnostic::SourceSpan::from_ast_span(at));
+        if let Some(moved) = self.mono.closures_that_run_once.get(closure).cloned() {
+            self.errors.error_with_code(
+                crate::diagnostic::DiagnosticCode::E4008,
+                format!(
+                    "this call runs a closure through a `&` reference, but the closure moves \
+                     `{moved}`, a value that it captures, so it can run only once. Pass the \
+                     closure by value"
+                ),
+                at,
+            );
+        } else if let Some(changed) = self
+            .mono
+            .closures_that_change_captures
+            .get(closure)
+            .cloned()
+        {
+            self.errors.error_with_code(
+                crate::diagnostic::DiagnosticCode::E4006,
+                format!(
+                    "this call runs a closure through a `&` reference, but the closure changes \
+                     `{changed}`, a value that it captures. Pass the closure by value or as `&mut`"
+                ),
+                at,
+            );
+        }
     }
 
     /// Type-check `e` under an explicit expected type, restoring the previous one after. The
@@ -285,25 +377,11 @@ impl<'a> TypeChecker<'a> {
     /// the call wrote `as`. A closure in a variable still needs the `as`. Gives the literal's
     /// closure type, which may not fit the parameter, or `None` when `arg` is not a literal.
     pub(crate) fn closure_literal_as(&mut self, arg: &mut Expr, param_ty: &Type) -> Option<Type> {
-        let Type::Closure(..) = param_ty else {
-            return None;
-        };
         let Expr::StructInit(init) = &*arg else {
             return None;
         };
-        let (name, span) = (init.name.clone(), init.span);
-        let (params, ret) = self.mono.closure_signatures.get(&name)?.clone();
-        let closure_ty = Type::Closure(params, Box::new(ret));
-        let literal = std::mem::replace(
-            arg,
-            Expr::Number(NumberExpr::new("0".to_string(), None, span)),
-        );
-        *arg = Expr::AsCast(AsCastExpr {
-            expr: Box::new(literal),
-            target_ty: closure_ty.clone(),
-            source_ty: Some(Type::Struct(name.clone(), None)),
-            span,
-        });
+        let name = init.name.clone();
+        let closure_ty = self.closure_literal_as_value(arg, param_ty)?;
         // Every argument of the call is checked by now, and the callee cannot keep a closure.
         // So the literal's borrows end with the call.
         for (base, is_mut) in self
@@ -314,6 +392,37 @@ impl<'a> TypeChecker<'a> {
         {
             self.borrow.forget_unheld_borrow(&base, is_mut);
         }
+        Some(closure_ty)
+    }
+
+    /// A closure literal stored where a closure type is expected, such as in a `let` with a
+    /// type, a struct field or an enum payload, takes that type as if the code wrote `as`. The
+    /// literal keeps its borrows, because the place keeps the closure. Gives the literal's closure
+    /// type, which may not fit, or `None` when `value` is not a closure literal.
+    pub(crate) fn closure_literal_as_value(
+        &mut self,
+        value: &mut Expr,
+        expected: &Type,
+    ) -> Option<Type> {
+        let Type::Closure(..) = expected else {
+            return None;
+        };
+        let Expr::StructInit(init) = &*value else {
+            return None;
+        };
+        let (name, span) = (init.name.clone(), init.span);
+        let (params, ret) = self.mono.closure_signatures.get(&name)?.clone();
+        let closure_ty = Type::Closure(params, Box::new(ret));
+        let literal = std::mem::replace(
+            value,
+            Expr::Number(NumberExpr::new("0".to_string(), None, span)),
+        );
+        *value = Expr::AsCast(AsCastExpr {
+            expr: Box::new(literal),
+            target_ty: closure_ty.clone(),
+            source_ty: Some(Type::Struct(name, None)),
+            span,
+        });
         Some(closure_ty)
     }
 
@@ -844,19 +953,29 @@ impl<'a> TypeChecker<'a> {
                 .find(|(f, _)| f.name.as_ref() == name)
                 .map(|(f, _)| f)
         });
-        let Some((params, requires)) = callee.filter(|f| !f.requires.is_empty()).map(|f| {
-            let params: Vec<_> = f.params.iter().map(|(p, _)| p.clone()).collect();
-            (
-                params,
-                f.requires
-                    .iter()
-                    .map(|req| self.typed_callee_contract(req, &f.params, &f.return_type))
-                    .collect::<Vec<_>>(),
-            )
-        }) else {
+        let Some((callee_params, callee_requires, callee_return)) =
+            callee.map(|f| (f.params.clone(), f.requires.clone(), f.return_type.clone()))
+        else {
             return;
         };
-        let mut names = HashMap::new();
+        // The callee's extent names are the extents of the arguments. The prover knows nothing
+        // about an extent that the caller does not know.
+        let extents = self.callee_extent_values(&callee_params, args, &mut |name| {
+            Expr::Identifier(IdentifierExpr {
+                name: format!("$extent_{}_{}_{name}", span.line, span.column).into(),
+                span: *span,
+            })
+        });
+        self.report_extent_mismatches(shown, &extents.mismatches, span);
+        if callee_requires.is_empty() {
+            return;
+        }
+        let params: Vec<_> = callee_params.iter().map(|(p, _)| p.clone()).collect();
+        let requires = callee_requires
+            .iter()
+            .map(|req| self.typed_callee_contract(req, &callee_params, &callee_return))
+            .collect::<Vec<_>>();
+        let mut names = extents.values;
         for (i, (param, arg)) in params.iter().zip(args).enumerate() {
             let arg = crate::hir::prover::without_borrow(arg);
             let value = if crate::hir::prover::is_modelled(arg) {
@@ -1005,11 +1124,34 @@ impl<'a> TypeChecker<'a> {
                 type_args,
                 args,
                 span,
+                by_the_compiler,
             }) => {
                 let resolved_name = name.clone();
                 // Calling a local, `p(env, x)` with `p` a closure's function, uses it.
                 if self.lookup(&resolved_name).is_some() {
                     self.used_vars.insert(resolved_name.clone());
+                } else if resolved_name.as_ref() == "main" {
+                    self.refuse_a_use_of_main(span);
+                    return Type::Unknown;
+                } else if !*by_the_compiler {
+                    self.refuse_a_call_of_a_private_function(resolved_name.as_ref(), span);
+                }
+                // `f(x)` with `f : &F` calls the closure or the function that `f` points at.
+                if let Some((Type::Borrow { inner, .. }, _)) = self.lookup(&resolved_name) {
+                    if is_callable(inner) {
+                        let callee = Expr::Dereference(crate::syntax::expr::DereferenceExpr {
+                            expr: Box::new(Expr::Identifier(IdentifierExpr::new(
+                                resolved_name.clone(),
+                                *span,
+                            ))),
+                            ty: Some((**inner).clone()),
+                            span: *span,
+                        });
+                        let call =
+                            IndirectCallExpr::new(Box::new(callee), std::mem::take(args), *span);
+                        *expr = Expr::IndirectCall(call);
+                        return self.check_indirectcall_expr(expr, true);
+                    }
                 }
                 let mut base_name = resolved_name.clone();
                 let mut explicit_generic_args = type_args.clone().unwrap_or_default();
@@ -1101,8 +1243,17 @@ impl<'a> TypeChecker<'a> {
                         base_name.as_ref(),
                         "Distinct" | "DisjointRanges" | "Verified"
                     );
-                for arg in args.iter_mut() {
-                    let ty = if declared {
+                for (i, arg) in args.iter_mut().enumerate() {
+                    // A `splat(x)` takes the vector type of its parameter.
+                    let splat_ty = reborrow_plan
+                        .callee_sig
+                        .as_ref()
+                        .and_then(|(params, _)| params.get(i))
+                        .filter(|t| matches!(t, Type::Simd(..)) && is_bare_splat(arg))
+                        .cloned();
+                    let ty = if let Some(t) = splat_ty {
+                        self.check_expr_expecting(arg, Some(t), arg_consume)
+                    } else if declared {
                         self.check_whole_value(arg, |c, e| c.check_expr_type_flag(e, arg_consume))
                     } else {
                         self.check_expr_type_flag(arg, arg_consume)
@@ -1172,6 +1323,11 @@ impl<'a> TypeChecker<'a> {
                     &explicit_generic_args,
                     *span,
                 ) {
+                    // `splat(x)` takes its vector type from where its value goes. The call keeps
+                    // it, so that the code generators know the count of lanes.
+                    if resolved_name.as_ref() == "splat" && matches!(intrinsic_ty, Type::Simd(..)) {
+                        *type_args = Some(vec![intrinsic_ty.clone()]);
+                    }
                     return intrinsic_ty;
                 }
 
@@ -1202,7 +1358,8 @@ impl<'a> TypeChecker<'a> {
                         ));
                     } else {
                         for (i, param_ty) in param_types.iter().enumerate() {
-                            let arg_ty = &arg_types[i];
+                            let arg_ty =
+                                &self.refine_literal_arg(&mut args[i], param_ty, &arg_types[i]);
                             if !self.is_assignable(param_ty, arg_ty) && !self.speculating {
                                 self.errors.push(format!(
                                         "Type mismatch in argument {} for function pointer '{}'. Expected {}, got {}",
@@ -1224,7 +1381,8 @@ impl<'a> TypeChecker<'a> {
                         ));
                     } else {
                         for (i, param_ty) in param_types.iter().enumerate() {
-                            let arg_ty = &arg_types[i];
+                            let arg_ty =
+                                &self.refine_literal_arg(&mut args[i], param_ty, &arg_types[i]);
                             if !self.is_assignable(param_ty, arg_ty) && !self.speculating {
                                 self.errors.push(format!(
                                         "Type mismatch in argument {} for closure '{}'. Expected {}, got {}",
@@ -1238,20 +1396,40 @@ impl<'a> TypeChecker<'a> {
                     self.lookup(&resolved_name).cloned()
                 {
                     if struct_name.starts_with("Closure_") {
+                        // A call uses up a closure that runs once.
+                        let once = self.mono.closures_that_run_once.get(&struct_name).cloned();
+                        if let (Some(moved), false) = (once, self.speculating) {
+                            if self.is_moved(&resolved_name) {
+                                self.errors.error_with_code(
+                                    crate::diagnostic::DiagnosticCode::E4001,
+                                    format!(
+                                        "`{resolved_name}` already ran. It moves `{moved}`, a \
+                                         value that it captures, so it can run only once"
+                                    ),
+                                    Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
+                                );
+                            } else {
+                                self.consume(&resolved_name);
+                            }
+                        }
                         let call_name = format!("{}_call", struct_name);
-                        if let Some(func) = self
+                        if let Some((param_types, closure_ret)) = self
                             .mono
                             .functions
                             .iter()
                             .find(|f| f.0.name == call_name.as_str().into())
+                            .map(|func| {
+                                (
+                                    func.0
+                                        .params
+                                        .iter()
+                                        .skip(1)
+                                        .map(|(_, t)| t.clone())
+                                        .collect::<Vec<Type>>(),
+                                    func.0.return_type.clone(),
+                                )
+                            })
                         {
-                            let param_types: Vec<Type> = func
-                                .0
-                                .params
-                                .iter()
-                                .skip(1)
-                                .map(|(_, t)| t.clone())
-                                .collect();
                             if args.len() != param_types.len() {
                                 if !self.speculating {
                                     self.errors.push(format!(
@@ -1263,7 +1441,11 @@ impl<'a> TypeChecker<'a> {
                                 }
                             } else {
                                 for (i, param_ty) in param_types.iter().enumerate() {
-                                    let arg_ty = &arg_types[i];
+                                    let arg_ty = &self.refine_literal_arg(
+                                        &mut args[i],
+                                        param_ty,
+                                        &arg_types[i],
+                                    );
                                     if !self.is_assignable(param_ty, arg_ty) && !self.speculating {
                                         self.errors.push(format!(
                                                 "Type mismatch in argument {} for closure '{}'. Expected {}, got {}",
@@ -1289,9 +1471,10 @@ impl<'a> TypeChecker<'a> {
                                 type_args: None,
                                 args: new_args,
                                 span: Span::default(),
+                                by_the_compiler: false,
                             });
 
-                            func.0.return_type.clone()
+                            closure_ret
                         } else {
                             if !self.speculating {
                                 self.errors.push(format!(
@@ -1428,7 +1611,7 @@ impl<'a> TypeChecker<'a> {
                         ty @ Type::Scalar(_) if !ty.has_generic_params() => ty.clone(),
                         _ => Type::Unknown,
                     };
-                    self.instantiate_generic_function_call(
+                    let ret = self.instantiate_generic_function_call(
                         generic_func,
                         origin_hash,
                         &resolved_name,
@@ -1437,8 +1620,12 @@ impl<'a> TypeChecker<'a> {
                         &arg_types,
                         &explicit_generic_args,
                         span,
-                    )
-                    .unwrap_or(declared_scalar)
+                    );
+                    // `name` is the instance now, which has the `requires` of the template.
+                    if ret.is_some() {
+                        self.check_call_requires(name.as_ref(), &resolved_name, args, span);
+                    }
+                    ret.unwrap_or(declared_scalar)
                 } else if resolved_name.contains("::") {
                     self.check_static_method_call(&resolved_name, name, args, &arg_types, span)
                 } else if let Some(sig) = self
@@ -1457,7 +1644,8 @@ impl<'a> TypeChecker<'a> {
                     // compile the registry is empty, so this arm is inert and the call falls to E2002.
                     // The signature carries the callee's unsafe-ness precisely so an importing
                     // module can refuse the call without seeing the body. Read it here, or the
-                    // flag crosses the boundary and means nothing.
+                    // flag crosses the boundary and means nothing. The level is the same.
+                    self.refuse_a_private_imported_function(&resolved_name, &sig, span);
                     if sig.is_unsafe && self.unsafe_is_missing() {
                         self.errors.error_with_code(
                             crate::diagnostic::DiagnosticCode::E5001,
@@ -1561,6 +1749,182 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// The file of this compile, as the compiler was given it.
+    /// E5004 for a call of `main` or for `main` as a value, so that no code gets a second `Root`.
+    pub(crate) fn refuse_a_use_of_main(&mut self, at: &crate::syntax::Span) {
+        if self.speculating {
+            return;
+        }
+        self.errors.error_with_code(
+            crate::diagnostic::DiagnosticCode::E5004,
+            "A program cannot call `main` or use it as a value. Only the runtime starts `main`. \
+             A `main` that takes a `Root` would make a new `Root` at each call"
+                .to_string(),
+            Some(crate::diagnostic::SourceSpan::from_ast_span(at)),
+        );
+    }
+
+    /// E5005 when the current function may not call `place`, a function that it calls or
+    /// names. `shown` is the function as the program writes it, and `short` its own name.
+    pub(crate) fn refuse_a_private_function(
+        &mut self,
+        shown: &str,
+        short: &str,
+        place: &FunctionPlace,
+        at: &crate::syntax::Span,
+    ) {
+        if self.speculating || self.may_call(place, at) {
+            return;
+        }
+        let Some(theirs) = &place.file else {
+            return;
+        };
+        let package = place.package.as_ref();
+        let file = std::path::Path::new(theirs.as_ref())
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| theirs.to_string());
+        let message = match (place.visibility, package) {
+            (Visibility::Package, Some(package)) => {
+                format!(
+                    "`{shown}` is `pkg` in `{file}`, so only the package `{}` can call it. \
+                 Write `pub fn {short}` there, so that other packages can call it",
+                    if package.is_empty() {
+                        "of the program"
+                    } else {
+                        package.as_ref()
+                    }
+                )
+            }
+            _ => format!(
+                "`{shown}` is private to `{file}`. Write `pub fn {short}` there, so that other \
+                 files can call it"
+            ),
+        };
+        self.errors.error_with_code(
+            crate::diagnostic::DiagnosticCode::E5005,
+            message,
+            Some(crate::diagnostic::SourceSpan::from_ast_span(at)),
+        );
+    }
+
+    /// E5005 for a call of `name`, a function of a library that this program links through its
+    /// `.vxlib` interface. The library is another compile, with its own files and package, so the
+    /// program can call only its `pub` functions.
+    fn refuse_a_private_imported_function(
+        &mut self,
+        name: &str,
+        sig: &crate::registry::FnSig,
+        at: &crate::syntax::Span,
+    ) {
+        if self.speculating || sig.visibility == Visibility::Public {
+            return;
+        }
+        let file = match &sig.file {
+            Some(file) => format!("`{file}`"),
+            None => "its file".to_string(),
+        };
+        let message = match sig.visibility {
+            Visibility::Package => format!(
+                "`{name}` is `pkg` in {file} of a library that this program links, so only that \
+                 library can call it. Write `pub fn {name}` there, so that other packages can call it"
+            ),
+            _ => format!(
+                "`{name}` is private to {file}. Write `pub fn {name}` there, so that other files \
+                 can call it"
+            ),
+        };
+        self.errors.error_with_code(
+            crate::diagnostic::DiagnosticCode::E5005,
+            message,
+            Some(crate::diagnostic::SourceSpan::from_ast_span(at)),
+        );
+    }
+
+    /// E5005 for a call of `name`, a function or `Type::method`, that the current function may
+    /// not call. A method of a trait impl is public, because the trait is.
+    pub(crate) fn refuse_a_call_of_a_private_function(
+        &mut self,
+        name: &str,
+        at: &crate::syntax::Span,
+    ) {
+        let found = match top_level_path_sep(name) {
+            Some(idx) => {
+                let ty = name[..idx].split('<').next().unwrap_or_default();
+                let method = name[idx + 2..].split('<').next().unwrap_or_default();
+                let place = self
+                    .env
+                    .impls
+                    .values()
+                    .flatten()
+                    .filter(|ib| ib.trait_name.is_none() && impl_type_name(&ib.target_type) == ty)
+                    .flat_map(|ib| ib.methods.iter())
+                    .find(|m| m.name.as_ref() == method)
+                    .map(FunctionPlace::of);
+                place.map(|p| (format!("{ty}::{method}"), method.to_string(), p))
+            }
+            None => {
+                let base = name.split('<').next().unwrap_or_default();
+                self.place_of_function(base, at)
+                    .map(|p| (base.to_string(), base.to_string(), p))
+            }
+        };
+        if let Some((shown, short, place)) = found {
+            self.refuse_a_private_function(&shown, &short, &place, at);
+        }
+    }
+
+    /// Whether the name at `at` may call a function at `place`: a `pub` function, one of its
+    /// own file, or a `pkg` function of its own package. A name that a macro of another file
+    /// wrote has the privileges of that file.
+    fn may_call(&self, place: &FunctionPlace, at: &crate::syntax::Span) -> bool {
+        if place.visibility == Visibility::Public {
+            return true;
+        }
+        let (Some(theirs), Some(ours)) = (&place.file, &self.errors.file) else {
+            return true;
+        };
+        let home = (at.expansion.checked_sub(1))
+            .and_then(|i| self.env.macro_homes.get(ours)?.get(i as usize)?.as_ref());
+        let ours = home.unwrap_or(ours);
+        if theirs == ours {
+            return true;
+        }
+        let package = place.package.as_ref();
+        place.visibility == Visibility::Package
+            && package.is_some()
+            && package == self.env.file_packages.get(ours)
+    }
+
+    /// The file, package and visibility of the function, generic function or C function `name`.
+    /// Every `extern` declaration of a C function names the same C symbol, so a C function has
+    /// the place of a declaration that the name at `at` may call, when one exists. The order
+    /// of the declarations is not fixed.
+    pub(crate) fn place_of_function(
+        &self,
+        name: &str,
+        at: &crate::syntax::Span,
+    ) -> Option<FunctionPlace> {
+        if let Some(f) = self.env.syntax_functions.get(name) {
+            return Some(FunctionPlace::of(f));
+        }
+        if let Some((f, _)) = self.env.generic_functions.get(name) {
+            return Some(FunctionPlace::of(f));
+        }
+        let mut first = None;
+        for e in self.env.externs.iter().filter(|e| e.name.as_ref() == name) {
+            let place = FunctionPlace {
+                file: e.file.clone(),
+                package: e.package.clone(),
+                visibility: e.visibility,
+            };
+            if self.may_call(&place, at) {
+                return Some(place);
+            }
+            first.get_or_insert(place);
+        }
+        first
+    }
+
     pub(crate) fn file_name(&self) -> String {
         self.errors
             .file
@@ -1635,12 +1999,14 @@ impl<'a> TypeChecker<'a> {
                 ("column".into(), number(span.column)),
             ],
             type_id: None,
+            made_by_the_compiler: true,
             span: *span,
         });
         args.push(Expr::StructInit(crate::syntax::StructInitExpr {
             name: "Caller".into(),
             fields: vec![("location".into(), location)],
             type_id: None,
+            made_by_the_compiler: true,
             span: *span,
         }));
         true
@@ -1712,6 +2078,9 @@ impl<'a> TypeChecker<'a> {
                         continue;
                     }
                 }
+                if self.refuse_untyped_closure_parameter(callee, i, param_ty, &arg_ty, span) {
+                    continue;
+                }
                 let got = match (&args[i], &arg_ty, param_ty) {
                     (Expr::Identifier(id), Type::Struct(n, _), Type::Closure(..))
                         if n.starts_with("Closure_") =>
@@ -1738,6 +2107,61 @@ impl<'a> TypeChecker<'a> {
                 );
             }
         }
+    }
+
+    /// E3003: a closure literal with a parameter that has no type cannot match a closure
+    /// parameter, so say that the closure needs the type. Gives `true` when it reported.
+    /// It stays silent when the parameter is not a closure with the same number of parameters.
+    fn refuse_untyped_closure_parameter(
+        &mut self,
+        callee: &str,
+        i: usize,
+        param_ty: &Type,
+        arg_ty: &Type,
+        span: &crate::syntax::Span,
+    ) -> bool {
+        // A closure literal is a `Closure_N` struct, or a `Type::Closure` when the callee wrote
+        // its parameter as a closure type such as `| i64 | -> i64`.
+        let closure_params = match arg_ty {
+            Type::Closure(params, _) => params,
+            Type::Struct(closure, _) => match self.mono.closure_signatures.get(closure) {
+                Some((params, _)) => params,
+                None => return false,
+            },
+            _ => return false,
+        };
+        let Some(untyped) = closure_params.iter().position(|t| *t == Type::Unknown) else {
+            return false;
+        };
+        // Only a parameter that takes a closure with as many parameters as this one is
+        // fixed by giving the closure parameter a type. Other mismatches keep the usual error.
+        let wanted = match param_ty {
+            Type::Closure(args, _) if args.len() == closure_params.len() => args.get(untyped),
+            Type::GenericInstance(inner, args)
+                if matches!(&**inner, Type::Struct(n, _) if n.starts_with("Closure"))
+                    && args.len() == closure_params.len() + 1 =>
+            {
+                args.get(untyped)
+            }
+            _ => None,
+        };
+        let Some(wanted) = wanted else {
+            return false;
+        };
+        self.errors.error_with_code(
+            crate::diagnostic::DiagnosticCode::E3003,
+            format!(
+                "argument {} of '{}' is a closure whose parameter {} has no type. A closure \
+                 parameter needs a type. Write parameter {} as `name : {}`",
+                i + 1,
+                callee,
+                untyped + 1,
+                untyped + 1,
+                wanted
+            ),
+            Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
+        );
+        true
     }
 
     /// E6003: a generic parameter that names no memory, `Tensor<T, [4]>`, matches a tensor in
@@ -2005,6 +2429,7 @@ impl<'a> TypeChecker<'a> {
         for d in dims {
             if let Some(v) = self.extent_value(d) {
                 *d = Expr::Number(NumberExpr {
+                    written: None,
                     value: v.to_string().into(),
                     ty: None,
                     span: d.span(),
@@ -2030,6 +2455,7 @@ impl<'a> TypeChecker<'a> {
                 if !self.env.structs.contains_key(name) && !self.env.enums.contains_key(name) {
                     if let Some(v) = self.const_int(name) {
                         *arg = Type::Const(Box::new(Expr::Number(NumberExpr {
+                            written: None,
                             value: v.to_string().into(),
                             ty: None,
                             span: Span::default(),
@@ -2055,10 +2481,25 @@ impl<'a> TypeChecker<'a> {
                 continue;
             };
             **expr = Expr::Number(NumberExpr {
+                written: None,
                 value: value.into(),
                 ty: None,
                 span: Span::default(),
             });
+        }
+    }
+
+    /// A sentence that names the import a common standard type needs, or an empty string when
+    /// the type is not in the table or the program defines a type with that name.
+    pub(crate) fn missing_import_hint(&self, type_name: &str) -> String {
+        let defined =
+            self.env.structs.contains_key(type_name) || self.env.enums.contains_key(type_name);
+        match standard_type_module(type_name) {
+            Some(module) if !defined => format!(
+                " '{}' is in '{}'. Add `import {};`.",
+                type_name, module, module
+            ),
+            _ => String::new(),
         }
     }
 
@@ -2350,13 +2791,7 @@ impl<'a> TypeChecker<'a> {
 
             let mut modified_func = generic_func.clone();
             modified_func.name = format!("{}::{}{}", struct_name, chosen_seg, method_name).into();
-            modified_func.generics = found_mapping
-                .keys()
-                .map(|k| decl::GenericParam::Type {
-                    name: k.clone(),
-                    bounds: Vec::new(),
-                })
-                .collect();
+            modified_func.generics = instance_generics(&found_generics, &found_mapping);
 
             let inst_func = self.instantiate_function(
                 &modified_func,
@@ -2395,9 +2830,11 @@ impl<'a> TypeChecker<'a> {
                         "'{}' has no impl of '{}' with a method '{}'.",
                         struct_name, t, method_name
                     )),
-                    None => self
-                        .errors
-                        .push(format!("Undefined static method '{}'.", resolved_name)),
+                    None => self.errors.push(format!(
+                        "Undefined static method '{}'.{}",
+                        resolved_name,
+                        self.missing_import_hint(&struct_name)
+                    )),
                 }
             }
             Type::Unknown
@@ -2734,6 +3171,25 @@ impl<'a> TypeChecker<'a> {
     /// Get a `print` operand ready for code generation.
     ///
     /// A reference to a number prints the number, as in Rust: `x` becomes `*x`. A written
+    /// A `{:.N}` in a format string prints a float with `N` decimals, so its value must be an
+    /// `f32` or an `f64`.
+    pub(crate) fn check_print_precision_operand(&mut self, arg: &Expr, ty: &Type) {
+        if matches!(
+            ty,
+            Type::Scalar(ElementType::F32 | ElementType::F64) | Type::Unknown
+        ) {
+            return;
+        }
+        self.errors.error_with_code(
+            crate::diagnostic::DiagnosticCode::E3004,
+            format!(
+                "Type mismatch in a format string: `{{:.N}}` prints a float with N decimals, so \
+                 its value must be an f32 or an f64, not {ty}"
+            ),
+            Some(crate::diagnostic::SourceSpan::from_ast_span(&arg.span())),
+        );
+    }
+
     /// `&x` is left alone, since `print` already looks through it.
     ///
     /// MLIR integers carry no sign, so the AST code generator cannot tell a `u64` from an
@@ -2845,6 +3301,70 @@ impl<'a> TypeChecker<'a> {
         );
     }
 
+    /// The shape of `Tensor<T, [?, 4]>::new([n, 4])` is a list in brackets with one extent for
+    /// each dimension, and a fixed dimension gets the extent of the type. The code generators
+    /// make the tensor from the list, so any other list gives a tensor that its type misreads.
+    fn check_run_time_shape(&mut self, ty: &Type, shape: &Expr) {
+        let Type::Tensor(_, dims, _, _) = ty else {
+            return;
+        };
+        let code = crate::diagnostic::DiagnosticCode::E3070;
+        let at = |e: &Expr| Some(crate::diagnostic::SourceSpan::from_ast_span(&e.span()));
+        let Expr::Array(list) = shape else {
+            self.errors.error_with_code(
+                code,
+                format!(
+                    "write the shape of `{ty}` as a list of extents in brackets, such as `[n, m]`"
+                ),
+                at(shape),
+            );
+            return;
+        };
+        if list.elements.len() != dims.len() {
+            let count =
+                |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
+            self.errors.error_with_code(
+                code,
+                format!(
+                    "`{ty}` has {}, so its shape needs {}, one for each dimension. This shape \
+                     has {}",
+                    count(dims.len(), "dimension"),
+                    count(dims.len(), "extent"),
+                    count(list.elements.len(), "extent")
+                ),
+                at(shape),
+            );
+            return;
+        }
+        let mut env = HashMap::new();
+        for scope in &self.consteval.env {
+            for (k, v) in scope {
+                env.insert(k.clone(), v.clone());
+            }
+        }
+        for (i, (dim, extent)) in dims.iter().zip(&list.elements).enumerate() {
+            // An extent of the type that does not evaluate is a run-time value, such as `k` in
+            // `Tensor<f32, [?, k]>`, so the checker cannot compare it.
+            let Some(want) = dim.as_static().and_then(|e| self.eval_expr(e, &env)) else {
+                continue;
+            };
+            if self.eval_expr(extent, &env).as_ref() != Some(&want) {
+                let want = match want {
+                    Value::Int(n) => n.to_string(),
+                    other => format!("{other:?}"),
+                };
+                self.errors.error_with_code(
+                    code,
+                    format!(
+                        "dimension {i} of `{ty}` has the extent {want}, so write {want} for it \
+                         in the shape"
+                    ),
+                    at(extent),
+                );
+            }
+        }
+    }
+
     pub(crate) fn resolve_intrinsic_function(
         &mut self,
         resolved_name: &str,
@@ -2881,10 +3401,13 @@ impl<'a> TypeChecker<'a> {
             // takes exactly the arguments the other cannot. `::fill(v)` adds one on top: the
             // value, which no other constructor takes.
             let fills = resolved_name == "Tensor::fill";
-            let dynamic = matches!(ty, Type::Tensor(_, dims, _, _) if dims.iter().any(|d| matches!(d, Dim::Dyn)));
+            let dynamic = matches!(ty, Type::Tensor(_, dims, _, _) if dims.iter().any(|d| matches!(d, Dim::Dyn(_))));
             let wanted = usize::from(dynamic) + usize::from(fills);
             if args.len() != wanted {
-                let why = if fills {
+                let why = if fills && dynamic {
+                    "a run-time extent is not in the type, so `::fill` takes the shape and then \
+                     the value: `::fill([n, m], v)`"
+                } else if fills {
                     "`::fill` takes the value to write into every element"
                 } else if wanted == 0 {
                     "a Tensor's shape is part of its type, so the constructor takes no arguments"
@@ -2895,6 +3418,9 @@ impl<'a> TypeChecker<'a> {
                 self.errors.push(format!(
                     "'{resolved_name}' expects {wanted} argument(s): {why}"
                 ));
+            }
+            if let (true, Some(shape)) = (dynamic, args.first()) {
+                self.check_run_time_shape(ty, shape);
             }
             // `unsafe` is where a program says it writes every element of `::uninit()` storage
             // before reading it, so the call is what an `unsafe` block around it is for (W1010).
@@ -3069,7 +3595,7 @@ impl<'a> TypeChecker<'a> {
                     if self.eval_expr(&d, &env).is_some() {
                         Dim::Static(d)
                     } else {
-                        Dim::Dyn
+                        Dim::Dyn(None)
                     }
                 })
                 .collect::<Vec<_>>();
@@ -3091,6 +3617,44 @@ impl<'a> TypeChecker<'a> {
                 ));
             }
             Some(Type::Scalar(ElementType::F32))
+        } else if resolved_name == "splat"
+            && !self.env.functions.contains_key("splat")
+            && !self.env.generic_functions.contains_key("splat")
+        {
+            // `splat(x)`: the vector `<N x T>` with `x` in each lane. It is a built-in, because its
+            // type depends on where its value goes: `let v : <4 x f32> = splat(x)`.
+            let target = explicit_generic_args
+                .first()
+                .cloned()
+                .or_else(|| self.expected_type.clone());
+            match (target, arg_types) {
+                (Some(Type::Simd(e, n)), [Type::Scalar(a)]) if *a == e => Some(Type::Simd(e, n)),
+                (Some(Type::Simd(e, n)), [other]) => {
+                    if !self.speculating {
+                        self.errors.error_with_code(
+                            crate::diagnostic::DiagnosticCode::E3004,
+                            format!(
+                                "Type mismatch in splat: {} has lanes of {e}, and the value is \
+                                 {other}",
+                                Type::Simd(e.clone(), n)
+                            ),
+                            Some(crate::diagnostic::SourceSpan::from_ast_span(&call_span)),
+                        );
+                    }
+                    Some(Type::Simd(e, n))
+                }
+                _ if self.speculating => Some(Type::Unknown),
+                _ => {
+                    self.errors.error_with_code(
+                        crate::diagnostic::DiagnosticCode::E3004,
+                        "splat(x) takes one value and needs to know its vector type: write it where \
+                         a vector type is known, as in `let v : <4 x f32> = splat(x)`"
+                            .to_string(),
+                        Some(crate::diagnostic::SourceSpan::from_ast_span(&call_span)),
+                    );
+                    Some(Type::Unknown)
+                }
+            }
         } else if resolved_name == "abort" {
             // Terminating the program is SAFE: it ends the process rather than violating any
             // memory-safety property (the reason `std::process::abort` needs no `unsafe` in
@@ -3139,7 +3703,32 @@ impl<'a> TypeChecker<'a> {
                 self.errors
                     .push(format!("Function '{}' expects 1 argument", resolved_name));
             }
-            Some(Type::Struct("Option".into(), None))
+            // A `let` with an `Option<T>` annotation names the type to write in its own error.
+            let names_option = |t: &Type| match t {
+                Type::GenericInstance(base, _) => {
+                    matches!(&**base, Type::Struct(n, _) | Type::Enum(n, _) if n.as_ref() == "Option")
+                }
+                Type::Struct(n, _) | Type::Enum(n, _) => n.as_ref() == "Option",
+                _ => false,
+            };
+            if self.expected_type.as_ref().is_some_and(names_option) || self.speculating {
+                return Some(Type::Struct("Option".into(), None));
+            }
+            let at = Some(crate::diagnostic::SourceSpan::from_ast_span(&call_span));
+            if self.env.enums.contains_key("Option") {
+                self.errors.error_with_code(
+                    crate::diagnostic::DiagnosticCode::E2002,
+                    "`Some(value)` does not name its enum. Write `Option::Some(value)`".to_string(),
+                    at,
+                );
+            } else {
+                self.errors.error_with_code(
+                    crate::diagnostic::DiagnosticCode::E2003,
+                    format!("Unknown enum Option.{}", self.missing_import_hint("Option")),
+                    at,
+                );
+            }
+            Some(Type::Unknown)
         } else if resolved_name == "matmul_into" {
             // `dst = &a @ &b` rebinds dst to a fresh allocation, so a view over
             // a caller's buffer is left untouched -- and a model's
@@ -3224,11 +3813,11 @@ impl<'a> TypeChecker<'a> {
                                 if self.eval_expr(a, &env).is_some() {
                                     Dim::Static(a.clone())
                                 } else {
-                                    Dim::Dyn
+                                    Dim::Dyn(None)
                                 }
                             })
                             .collect(),
-                        None => vec![Dim::Dyn; rank],
+                        None => vec![Dim::Dyn(None); rank],
                     };
                     Some(Type::Tensor(e, dims, place, Storage::Auto))
                 }
@@ -3457,6 +4046,9 @@ impl<'a> TypeChecker<'a> {
             .entry(Self::generic_body_key(template))
             .or_default();
         self.errors.drop_warnings_already_given(start, given);
+        if let Some(kept) = &mut self.kept_from_probe {
+            kept.extend(self.errors.inner.drain(start..));
+        }
     }
 
     /// `generic_method` of `ib`, instantiated at `mapping` for the receiver type `base_ty`,
@@ -3469,15 +4061,16 @@ impl<'a> TypeChecker<'a> {
         base_ty: &Type,
         ib: &decl::ImplBlock,
     ) -> Option<(Function, String)> {
-        // Provide generic mapping to the method itself by copying impl block generics
+        // The method gets the parameters of its impl block, then its own, in the order that
+        // they are written. The name of the instance lists the type arguments in that order.
         let mut modified_func = generic_method.clone();
-        modified_func.generics = mapping
-            .keys()
-            .map(|k| decl::GenericParam::Type {
-                name: k.clone(),
-                bounds: Vec::new(),
-            })
+        let declared: Vec<decl::GenericParam> = ib
+            .generics
+            .iter()
+            .chain(&generic_method.generics)
+            .cloned()
             .collect();
+        modified_func.generics = instance_generics(&declared, mapping);
         let mut method_func =
             self.instantiate_function(&modified_func, mapping, &std::collections::HashMap::new())?;
 
@@ -3648,6 +4241,7 @@ impl<'a> TypeChecker<'a> {
             type_args: None,
             args: call_args,
             span,
+            by_the_compiler: false,
         });
         // Probe the synthesized call *speculatively* to recover its return type without
         // emitting diagnostics or committing borrow/move side effects: the method-call
@@ -3725,7 +4319,10 @@ impl<'a> TypeChecker<'a> {
                 // Found before the check rewrites `v[i]` into a call: the variable that
                 // changes if the method changes its receiver.
                 let receiver_root = self.changed_root(obj);
-                let mut base_ty = self.check_expr_type_flag(obj, false);
+                // A call that gives the receiver runs as in a `let`, so it moves what it takes:
+                // `r.unwrap().len()` moves `r`.
+                let receiver_is_a_call = matches!(&**obj, Expr::MethodCall(_));
+                let mut base_ty = self.check_expr_type_flag(obj, receiver_is_a_call);
                 self.allow_cross_topology = prev_allow;
                 self.warn_wait_in_drop(&base_ty, _method, &method_span);
 
@@ -3776,9 +4373,13 @@ impl<'a> TypeChecker<'a> {
                 let of_a_struct = matches!(receiver, Type::Struct(..) | Type::GenericInstance(..));
                 let mut checked_arg_types: Vec<Type> = Vec::with_capacity(args.len());
                 for (i, arg) in args.iter_mut().enumerate() {
-                    // Only `reduce`'s start value gets an expected type here; every other
+                    // `reduce`'s start value gets an expected type here, and so does a
+                    // `splat(x)` given to a method of a vector: the vector's type. Every other
                     // argument keeps the one it inherits.
-                    let Some(init_ty) = reduce_init_ty.clone().filter(|_| i == 0) else {
+                    let splat_ty = (is_bare_splat(arg) && matches!(receiver, Type::Simd(..)))
+                        .then(|| receiver.clone());
+                    let Some(init_ty) = reduce_init_ty.clone().filter(|_| i == 0).or(splat_ty)
+                    else {
                         // A method of a struct is written in Vx, as a function is.
                         let ty = if of_a_struct {
                             self.check_whole_value(arg, |c, e| c.check_expr_type(e))
@@ -3804,6 +4405,7 @@ impl<'a> TypeChecker<'a> {
                             type_args: None,
                             args: args.clone(),
                             span: Span::default(),
+                            by_the_compiler: false,
                         });
                         *expr = func_call;
                         return exported_ty.clone();
@@ -3934,6 +4536,15 @@ impl<'a> TypeChecker<'a> {
                 let mut mapping = HashMap::new();
                 let found_method = self.resolve_method_in_impls(&base_ty, _method, &mut mapping);
                 if let Some((generic_method, ib)) = found_method {
+                    if ib.trait_name.is_none() {
+                        let shown = format!("{}::{}", impl_type_name(&ib.target_type), _method);
+                        self.refuse_a_private_function(
+                            &shown,
+                            _method.as_ref(),
+                            &FunctionPlace::of(&generic_method),
+                            &method_span,
+                        );
+                    }
                     let after_self: Vec<Type> = generic_method
                         .params
                         .iter()
@@ -4257,9 +4868,27 @@ impl<'a> TypeChecker<'a> {
                         Type::Pointer(_, _, _) => {
                             self.errors.push("Already a pointer".to_string());
                         }
+                        // The token of a `transfer_async`: the address that its copy fills. The
+                        // copy may still run, so the token gives no `as_mut_ptr`.
+                        token
+                            if !is_mut
+                                && matches!(
+                                    crate::syntax::types::transfer_token_inner(token),
+                                    Some(Type::Tensor(..))
+                                ) =>
+                        {
+                            let Some(Type::Tensor(el, _, place, _)) =
+                                crate::syntax::types::transfer_token_inner(token)
+                            else {
+                                unreachable!("matched above")
+                            };
+                            base_ty = element_pointer(false, el, place);
+                        }
                         _ => {
                             self.errors
                                 .push(format!("Cannot call {} on {}", _method, base_ty));
+                            // The call gives no pointer, and no value of the type of its base.
+                            base_ty = Type::Unknown;
                         }
                     }
                 } else if _method.as_ref() == "len" {
@@ -4277,7 +4906,17 @@ impl<'a> TypeChecker<'a> {
                     // A method that is not found might have changed its receiver; assume so,
                     // so the error does not also bring a warning that its `mut` is not needed.
                     self.changed_vars.extend(receiver_root.clone());
-                    if !self.speculating {
+                    if _method.as_ref() == "is_standard_error" {
+                        // `print_s!` and `println_s!` call it on their first argument.
+                        if !self.speculating {
+                            self.errors.push(format!(
+                                "the first argument of `print_s!` or `println_s!` is the right to \
+                                 print: a `Stdout` or a `Stderr` from `root`, or a reference to \
+                                 one. Its type is `{base_ty}`"
+                            ));
+                        }
+                        base_ty = Type::Scalar(ElementType::Bool);
+                    } else if !self.speculating {
                         self.errors.push(format!(
                             "Method '{}' not found on type {}",
                             _method, base_ty
@@ -4776,6 +5415,7 @@ impl<'a> TypeChecker<'a> {
                     let empty_env = HashMap::new();
                     let mut new_dims = vec![
                         Dim::Static(Expr::Number(NumberExpr {
+                            written: None,
                             value: "0".into(),
                             ty: Some(ElementType::I32),
                             span: Span::default()
@@ -4827,4 +5467,71 @@ impl<'a> TypeChecker<'a> {
         }
         None
     }
+}
+
+/// The file and package of a function, and which files can call it.
+pub(crate) struct FunctionPlace {
+    pub file: Option<crate::symbol::Symbol>,
+    pub package: Option<crate::symbol::Symbol>,
+    pub visibility: Visibility,
+}
+
+impl FunctionPlace {
+    fn of(f: &crate::syntax::Function) -> Self {
+        Self {
+            file: f.file.clone(),
+            package: f.package.clone(),
+            visibility: f.visibility,
+        }
+    }
+}
+
+/// The name of the type of an impl block, with no type arguments: `Vec` for `impl<T> Vec<T>`.
+fn impl_type_name(ty: &Type) -> String {
+    match ty {
+        Type::Struct(name, _) | Type::Enum(name, _) => name.to_string(),
+        Type::GenericInstance(base, _) => impl_type_name(base),
+        other => other.to_string(),
+    }
+}
+
+/// The module that defines a common standard type, for the error that asks for its import.
+fn standard_type_module(type_name: &str) -> Option<&'static str> {
+    match type_name {
+        "Option" => Some("core::option"),
+        "Result" => Some("core::result"),
+        "Vec" => Some("std::vec"),
+        "String" => Some("std::string"),
+        _ => None,
+    }
+}
+
+/// The parameters of an instance: each name of `declared` that `mapping` binds, in the order that
+/// `declared` lists them and once, then any other name of `mapping`, sorted. The name of the
+/// instance lists its type arguments in this order, so it must not depend on a `HashMap`.
+fn instance_generics(
+    declared: &[decl::GenericParam],
+    mapping: &std::collections::HashMap<crate::symbol::Symbol, Type>,
+) -> Vec<decl::GenericParam> {
+    let mut names: Vec<crate::symbol::Symbol> = Vec::new();
+    for g in declared {
+        let name = crate::symbol::Symbol::from(g.name());
+        if mapping.contains_key(&name) && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let mut rest: Vec<crate::symbol::Symbol> = mapping
+        .keys()
+        .filter(|k| !names.contains(k))
+        .cloned()
+        .collect();
+    rest.sort();
+    names.extend(rest);
+    names
+        .into_iter()
+        .map(|name| decl::GenericParam::Type {
+            name,
+            bounds: Vec::new(),
+        })
+        .collect()
 }

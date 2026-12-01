@@ -391,6 +391,43 @@ impl<'c> LowerToMelior<'c> for BorrowExpr {
     ) -> Self::Output {
         let BorrowExpr { expr, .. } = self;
         if let Expr::Identifier(id) = &**expr {
+            // `&add_one`, a function by its name: a slot holds the function's address, so that
+            // `*f` gives the function as for a `fn` variable.
+            if !gen.env.contains_key(&*id.name) && gen.functions.contains_key(&*id.name) {
+                let (fn_ptr, ptr_ty, block) = gen.generate_expr(expr, block)?;
+                let i32_ty = gen.i32_ty;
+                let c1 = block
+                    .append_operation(
+                        OperationBuilder::new("llvm.mlir.constant", gen.loc())
+                            .add_results(&[i32_ty])
+                            .add_attributes(&[(
+                                Identifier::new(gen.context, "value"),
+                                IntegerAttribute::new(i32_ty, 1).into(),
+                            )])
+                            .build()?,
+                    )
+                    .result(0)?
+                    .into();
+                let slot = block
+                    .append_operation(
+                        OperationBuilder::new("llvm.alloca", gen.loc())
+                            .add_operands(&[c1])
+                            .add_results(&[ptr_ty])
+                            .add_attributes(&[(
+                                Identifier::new(gen.context, "elem_type"),
+                                TypeAttribute::new(ptr_ty).into(),
+                            )])
+                            .build()?,
+                    )
+                    .result(0)?
+                    .into();
+                block.append_operation(
+                    OperationBuilder::new("llvm.store", gen.loc())
+                        .add_operands(&[fn_ptr, slot])
+                        .build()?,
+                );
+                return Ok((slot, ptr_ty, block));
+            }
             if gen.allocs.contains(&*id.name) {
                 if let Some((val, val_ty)) = gen.env.get(&*id.name) {
                     let ptr_ty = gen.ptr_ty;
@@ -758,8 +795,15 @@ pub(crate) fn deref_target<'c>(
                 return Ok((val, ty, block));
             }
         }
+        return gen.generate_expr(expr, block);
     }
-    gen.generate_expr(expr, block)
+    // The pointer is a value, also when `*p` is a place: in `&*b.ptr`, the place is what
+    // `b.ptr` points to, not the field `ptr`.
+    let prev_lvalue = gen.is_lvalue_context;
+    gen.is_lvalue_context = false;
+    let target = gen.generate_expr(expr, block);
+    gen.is_lvalue_context = prev_lvalue;
+    target
 }
 
 impl<'c> LowerToMelior<'c> for DereferenceExpr {
@@ -862,10 +906,11 @@ impl<'c> LowerToMelior<'c> for syntax::IndexAccessExpr {
                     let idx_val = if i_ty == index_ty {
                         i_val
                     } else {
-                        let cast_op = OperationBuilder::new("arith.index_cast", gen.loc())
-                            .add_operands(&[i_val])
-                            .add_results(&[index_ty])
-                            .build()?;
+                        let cast_op =
+                            OperationBuilder::new(gen.index_cast_of(&self.index), gen.loc())
+                                .add_operands(&[i_val])
+                                .add_results(&[index_ty])
+                                .build()?;
                         block.append_operation(cast_op).result(0)?.into()
                     };
                     let dim_op = OperationBuilder::new("memref.dim", gen.loc())
@@ -896,6 +941,37 @@ impl<'c> LowerToMelior<'c> for syntax::IndexAccessExpr {
 
         let base_ty_str = base_ty.to_string();
         let is_ptr = base_ty_str.starts_with("!llvm.ptr");
+
+        // A lane of a vector, `v[2]`. The checker made sure that the index is a number below the
+        // lane count, so it is the static position of a `vector.extract`.
+        if base_ty_str.starts_with("vector<") {
+            let lane = match self.index.as_ref() {
+                syntax::Expr::Number(n) => n.value.as_ref().parse::<i64>().ok(),
+                _ => None,
+            }
+            .ok_or_else(|| LowerError::from("a lane index that is not a number".to_string()))?;
+            // `vector<4xf32>`: the element type is the text after the last `x`.
+            let el_ty_str = base_ty_str
+                .trim_end_matches('>')
+                .rsplit('x')
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            let el_ty = Type::parse(gen.context, &el_ty_str)
+                .ok_or_else(|| LowerError::ParseType(el_ty_str.clone()))?;
+            let op = OperationBuilder::new("vector.extract", gen.loc())
+                .add_operands(&[base_val])
+                .add_results(&[el_ty])
+                .add_attributes(&[(
+                    Identifier::new(gen.context, "static_position"),
+                    Attribute::parse(gen.context, &format!("array<i64: {lane}>"))
+                        .ok_or_else(|| LowerError::from("a lane position".to_string()))?,
+                )])
+                .build()?;
+            let lane_val = block.append_operation(op).result(0)?.into();
+            let _ = indices;
+            return Ok((lane_val, el_ty, block));
+        }
 
         if is_ptr {
             let mut inferred_el_ty_str = None;
@@ -1854,7 +1930,16 @@ impl<'c> LowerToMelior<'c> for RelationalOpExpr {
         builder = builder.add_operands(&[lhs_val, rhs_val]);
 
         let ret_ty = if let Some(pred_val) = op.get_predicate(is_float, is_unsigned) {
-            let i1_ty = gen.i1_ty;
+            // Two vectors compare lane by lane, so the result is a vector of `i1`.
+            let final_str = final_ty.to_string();
+            let i1_ty = match final_str
+                .strip_prefix("vector<")
+                .and_then(|r| r.split('x').next())
+            {
+                Some(lanes) => Type::parse(gen.context, &format!("vector<{lanes}xi1>"))
+                    .ok_or_else(|| LowerError::ParseType(final_str.clone()))?,
+                None => gen.i1_ty,
+            };
             let i64_ty = gen.i64_ty;
             builder = builder.add_results(&[i1_ty]).add_attributes(&[(
                 Identifier::new(gen.context, "predicate"),
@@ -2007,6 +2092,7 @@ impl<'c> LowerToMelior<'c> for StructInitExpr {
             name,
             fields,
             type_id: _,
+            made_by_the_compiler: _,
             span: _,
         } = self;
         let base_name = name.split('<').next().unwrap_or(name).to_string();
@@ -2605,27 +2691,7 @@ fn cancel_on_err<'c>(
     val: Value<'c, 'c>,
 ) -> Result<melior::ir::BlockRef<'c, 'c>, LowerError> {
     // `Result` declares `Ok` first and `Err` second.
-    let tag = block.append_operation(
-        OperationBuilder::new("llvm.extractvalue", gen.loc())
-            .add_operands(&[val])
-            .add_results(&[gen.i32_ty])
-            .add_attributes(&[(
-                Identifier::new(gen.context, "position"),
-                melior::ir::attribute::DenseI64ArrayAttribute::new(gen.context, &[0]).into(),
-            )])
-            .build()?,
-    );
-    let err = constant_i32(gen, block, 1)?;
-    let cond = block.append_operation(
-        OperationBuilder::new("arith.cmpi", gen.loc())
-            .add_operands(&[tag.result(0)?.into(), err])
-            .add_attributes(&[(
-                Identifier::new(gen.context, "predicate"),
-                IntegerAttribute::new(gen.i64_ty, 0).into(),
-            )])
-            .add_results(&[gen.i1_ty])
-            .build()?,
-    );
+    let cond = super::emit_variant_test(gen, &block, val, val.r#type(), 1)?;
     let region = block
         .parent_region()
         .expect("a block being lowered into always sits in a region");
@@ -2633,7 +2699,7 @@ fn cancel_on_err<'c>(
     let next_b = region.append_block(melior::ir::Block::new(&[]));
     block.append_operation(
         OperationBuilder::new("cf.cond_br", gen.loc())
-            .add_operands(&[cond.result(0)?.into()])
+            .add_operands(&[cond])
             .add_successors(&[&failed_b, &next_b])
             .add_attributes(&[(
                 Identifier::new(gen.context, "operandSegmentSizes"),
@@ -4066,8 +4132,13 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
             name,
             args,
             type_args,
-            span: _,
+            by_the_compiler,
+            ..
         } = self;
+        // `t.transpose([1, 0])` arrives here as a call to `transpose` that the code generator
+        // wrote (see `MethodCallExpr`). A call that the program wrote goes to the program's own
+        // function of that name, when it has one.
+        let tensor_method = *by_the_compiler || !gen.functions.contains_key(name);
         if matches!(name.as_ref(), "Verified" | "Distinct" | "DisjointRanges") {
             return gen.generate_expr(&args[0], block);
         }
@@ -4078,6 +4149,46 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
         // kernel its device twin (`isDeviceLowerableDialect` excludes func).
         if let Some(prim) = name.as_ref().strip_prefix("raw::") {
             return lower_raw_primitive(gen, block, prim, args);
+        }
+        // `$lane_insert(v, x, i)`, which the lowering of `v[i] = x` writes: `v` with lane `i`
+        // replaced by `x`. The checker made sure that `i` is a number below the count of lanes.
+        if let ("$lane_insert", [v, x, syntax::Expr::Number(lane)]) =
+            (name.as_ref(), args.as_slice())
+        {
+            let (v_val, v_ty, block) = gen.generate_expr(v, block)?;
+            let (x_val, _, block) = gen.generate_expr(x, block)?;
+            let lane =
+                lane.value.as_ref().parse::<i64>().map_err(|_| {
+                    LowerError::from("a lane index that is not a number".to_string())
+                })?;
+            let op = OperationBuilder::new("vector.insert", gen.loc())
+                .add_operands(&[x_val, v_val])
+                .add_results(&[v_ty])
+                .add_attributes(&[(
+                    Identifier::new(gen.context, "static_position"),
+                    Attribute::parse(gen.context, &format!("array<i64: {lane}>"))
+                        .ok_or_else(|| LowerError::from("a lane position".to_string()))?,
+                )])
+                .build()?;
+            let new_val = block.append_operation(op).result(0)?.into();
+            return Ok((new_val, v_ty, block));
+        }
+        // `splat(x)`: the checker wrote its vector type as the type argument of the call.
+        if let (true, Some([syntax::Type::Simd(elem, lanes)]), [arg]) = (
+            name.as_ref() == "splat" && !gen.functions.contains_key(name),
+            type_args.as_deref(),
+            args.as_slice(),
+        ) {
+            let (x, _, block) = gen.generate_expr(arg, block)?;
+            let vec_ty_str = gen.lower_type_str(&syntax::Type::Simd(elem.clone(), *lanes))?;
+            let vec_ty = Type::parse(gen.context, &vec_ty_str)
+                .ok_or_else(|| LowerError::ParseType(vec_ty_str.clone()))?;
+            let op = OperationBuilder::new("vector.broadcast", gen.loc())
+                .add_operands(&[x])
+                .add_results(&[vec_ty])
+                .build()?;
+            let v = block.append_operation(op).result(0)?.into();
+            return Ok((v, vec_ty, block));
         }
         // `barrier()` in a `spawn` region: the same `vx.barrier` the flat code generator emits.
         // A later pass gives it the target's meaning, `gpu.barrier` in a GPU kernel.
@@ -4142,13 +4253,14 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
             name.as_ref(),
             "Tensor" | "Tensor::new" | "Tensor::uninit" | "Tensor::fill"
         ) {
-            // `Tensor<T, [d0, d1]>::fill(v)` takes its shape from the type like `::new()` does, so
-            // the call argument is the fill value rather than an extent. Captured before `args` is
-            // rebound to the normalised shape below.
-            let fill_expr: Option<Expr> = if name.as_ref() == "Tensor::fill" {
-                args.first().cloned()
-            } else {
-                None
+            // The value of `::fill` is its last argument: `::fill(v)`, or `::fill([n, 2], v)` with
+            // a run-time shape. Captured before `args` is rebound to the normalised shape below,
+            // which leaves the value out.
+            let (fill_expr, args): (Option<Expr>, &[Expr]) = match args.split_last() {
+                Some((value, shape)) if name.as_ref() == "Tensor::fill" => {
+                    (Some(value.clone()), shape)
+                }
+                _ => (None, args),
             };
             // `Tensor<T, [d0, d1]>::uninit()` writes its element and shape in the type; the older
             // `Tensor<T>([d0, d1])` splits them between the generic argument and the call
@@ -4172,7 +4284,7 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
                 // A shape with a run-time extent is not in the type, so it stays where it was
                 // written; a static one is rebuilt from the type as the one array argument.
                 Some(syntax::Type::Tensor(el, dims, _, _))
-                    if dims.iter().any(|d| matches!(d, syntax::Dim::Dyn)) =>
+                    if dims.iter().any(|d| matches!(d, syntax::Dim::Dyn(_))) =>
                 {
                     (syntax::Type::Scalar(el.clone()), args.to_vec())
                 }
@@ -4251,7 +4363,7 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
                     let (mut val, ty, new_b) = gen.generate_expr(el, current_b)?;
                     current_b = new_b;
                     if ty.to_string() != "index" {
-                        let cast_op = OperationBuilder::new("arith.index_cast", gen.loc())
+                        let cast_op = OperationBuilder::new(gen.index_cast_of(el), gen.loc())
                             .add_operands(&[val])
                             .add_results(&[Type::index(gen.context)])
                             .build()
@@ -4266,7 +4378,7 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
                     let (mut val, ty, new_b) = gen.generate_expr(el, current_b)?;
                     current_b = new_b;
                     if ty.to_string() != "index" {
-                        let cast_op = OperationBuilder::new("arith.index_cast", gen.loc())
+                        let cast_op = OperationBuilder::new(gen.index_cast_of(el), gen.loc())
                             .add_operands(&[val])
                             .add_results(&[Type::index(gen.context)])
                             .build()
@@ -4396,9 +4508,10 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
             return Ok((alloc_val, tensor_ty, block));
         }
 
-        if name.as_ref() == "reshape"
-            || **name == *"transpose"
-            || (**name == *"pad" && args.len() == 2 && matches!(args[1], Expr::Array(_)))
+        if tensor_method
+            && (name.as_ref() == "reshape"
+                || **name == *"transpose"
+                || (**name == *"pad" && args.len() == 2 && matches!(args[1], Expr::Array(_))))
         {
             // `memref.cast` cannot reshape or permute data (it only changes
             // static/dynamic/ranked info), so model these as buffer views:
@@ -4567,14 +4680,13 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
             return Ok((out_val, tgt_ty, block));
         }
 
-        if name.as_ref() == "clone" && args.len() == 1 {
+        if tensor_method && name.as_ref() == "clone" && args.len() == 1 {
             return lower_clone_call(gen, block, &args[0]);
         }
 
         // `t.as_ptr()` / `t.as_mut_ptr()` on a tensor: its data pointer as a bare `!llvm.ptr`.
-        // A method of that name on anything else was renamed by the checker before it got here,
-        // so a bare `as_ptr` with one argument is always the tensor intrinsic.
-        if matches!(name.as_ref(), "as_ptr" | "as_mut_ptr") && args.len() == 1 {
+        // A method of that name on anything else was renamed by the checker before it got here.
+        if tensor_method && matches!(name.as_ref(), "as_ptr" | "as_mut_ptr") && args.len() == 1 {
             let (val, val_ty, block) = gen.generate_expr(&args[0], block)?;
             let ty_text = val_ty.to_string();
             // `(&mut c[0][0]).as_mut_ptr()`: a borrow is already the element's address.
@@ -4615,11 +4727,11 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
             return Ok((ptr, gen.ptr_ty, block));
         }
 
-        if name.as_ref() == "map" {
+        if tensor_method && name.as_ref() == "map" {
             return lower_map_call(gen, block, args);
         }
 
-        if name.as_ref() == "reduce" && args.len() == 3 {
+        if tensor_method && name.as_ref() == "reduce" && args.len() == 3 {
             return lower_reduce_call(gen, block, args);
         }
 
@@ -4972,101 +5084,98 @@ impl<'c> LowerToMelior<'c> for IndirectCallExpr {
         } = self;
 
         let (callee_val, callee_ty, block) = gen.generate_expr(callee, block)?;
+        // The checker gives the type of the callee: a closure value, which is a pair of its
+        // environment and its function, or a plain function.
+        let target_func_ty = target_func_ty
+            .as_ref()
+            .expect("IndirectCallExpr MLIR lowering needs explicit target_func_ty from Sema");
+        let (func_args, ret, is_closure) = match target_func_ty {
+            syntax::Type::Closure(func_args, ret) => (func_args, ret, true),
+            syntax::Type::Function(func_args, ret, _) => (func_args, ret, false),
+            other => panic!("Unsupported callee type for indirect call: {other}"),
+        };
+        let pair = callee_ty.to_string() == "!llvm.struct<(ptr, ptr)>";
+        assert_eq!(
+            pair, is_closure,
+            "an indirect call of a closure takes a pair, and of a function a pointer: {callee_ty}"
+        );
 
-        if callee_ty.to_string() == "!llvm.struct<(ptr, ptr)>" {
-            // Extract env_ptr
-            let extract_env_op = OperationBuilder::new("llvm.extractvalue", gen.loc())
+        let extract = |block: melior::ir::BlockRef<'c, 'c>,
+                       position: i64|
+         -> Result<Value<'c, 'c>, LowerError> {
+            let op = OperationBuilder::new("llvm.extractvalue", gen.loc())
                 .add_operands(&[callee_val])
                 .add_attributes(&[(
                     Identifier::new(gen.context, "position"),
-                    melior::ir::attribute::DenseI64ArrayAttribute::new(gen.context, &[0]).into(),
+                    melior::ir::attribute::DenseI64ArrayAttribute::new(gen.context, &[position])
+                        .into(),
                 )])
                 .add_results(&[gen.ptr_ty])
                 .build()?;
-            let extract_env_ref = block.append_operation(extract_env_op);
-            let env_ptr = extract_env_ref.result(0)?.into();
-
-            // Extract func_ptr
-            let extract_func_op = OperationBuilder::new("llvm.extractvalue", gen.loc())
-                .add_operands(&[callee_val])
-                .add_attributes(&[(
-                    Identifier::new(gen.context, "position"),
-                    melior::ir::attribute::DenseI64ArrayAttribute::new(gen.context, &[1]).into(),
-                )])
-                .add_results(&[gen.ptr_ty])
-                .build()?;
-            let extract_func_ref = block.append_operation(extract_func_op);
-            let mut actual_ptr_val = extract_func_ref.result(0)?.into();
-
-            let mut arg_vals = Vec::new();
-            let mut current_b = block;
-            for arg in args {
-                let (arg_val, _, new_b) = gen.generate_expr(arg, current_b)?;
-                arg_vals.push(arg_val);
-                current_b = new_b;
-            }
-
-            // In our current implementation we assume all functions taking closure
-            // arguments are dynamically typed correctly via Sema. We don't have
-            // the exact MLIR FunctionType statically available here without
-            // looking it up, but `func.call_indirect` requires the operand to
-            // match the callee type exactly. Since we don't have the explicit
-            // func signature here, we construct it from the generated arg types!
-            // To figure out the return type, we use `target_func_ty` from Sema.
-            let target_func_ty = target_func_ty
-                .as_ref()
-                .expect("IndirectCallExpr MLIR lowering needs explicit target_func_ty from Sema");
-            let syntax::Type::Closure(func_args, ret) = target_func_ty else {
-                panic!("Expected Type::Closure for indirect call fat pointer target");
-            };
-
-            let r = gen.lower_type(ret)?;
-            let mut a: Vec<_> = vec![gen.ptr_ty];
-            for t in func_args.iter() {
-                a.push(gen.lower_type(t)?);
-            }
-            let actual_func_ty = function_type(gen, &a, r);
-            let ret_ty = r;
-
-            // Cast the raw func ptr to the actual function signature
-            let cast_op = OperationBuilder::new("builtin.unrealized_conversion_cast", gen.loc())
-                .add_operands(&[actual_ptr_val])
-                .add_results(&[actual_func_ty])
-                .build()?;
-            let cast_ref = current_b.append_operation(cast_op);
-            actual_ptr_val = cast_ref.result(0)?.into();
-
-            let mut builder = OperationBuilder::new("func.call_indirect", gen.loc())
-                .add_operands(&[actual_ptr_val, env_ptr]);
-
-            for a_val in &arg_vals {
-                builder = builder.add_operands(&[*a_val]);
-            }
-
-            if ret_ty.to_string() != "none" {
-                builder = builder.add_results(&[ret_ty]);
-                let call_op = builder.build()?;
-                let call_ref = current_b.append_operation(call_op);
-                Ok((call_ref.result(0)?.into(), ret_ty, current_b))
-            } else {
-                let call_op = builder.build()?;
-                current_b.append_operation(call_op);
-                let none_ty = gen.none_ty;
-                let dummy_op = OperationBuilder::new("llvm.mlir.constant", gen.loc())
-                    .add_results(&[gen.i32_ty])
-                    .add_attributes(&[(
-                        Identifier::new(gen.context, "value"),
-                        IntegerAttribute::new(gen.i32_ty, 0).into(),
-                    )])
-                    .build()?;
-                Ok((
-                    current_b.append_operation(dummy_op).result(0)?.into(),
-                    none_ty,
-                    current_b,
-                ))
-            }
+            Ok(block.append_operation(op).result(0)?.into())
+        };
+        let (env_ptr, mut actual_ptr_val) = if is_closure {
+            (Some(extract(block, 0)?), extract(block, 1)?)
         } else {
-            panic!("Unsupported callee type for indirect call: {}", callee_ty);
+            (None, callee_val)
+        };
+
+        let mut arg_vals = Vec::new();
+        let mut current_b = block;
+        for arg in args {
+            let (arg_val, _, new_b) = gen.generate_expr(arg, current_b)?;
+            arg_vals.push(arg_val);
+            current_b = new_b;
+        }
+
+        // `func.call_indirect` needs the callee's exact function type, so build it from the
+        // checker's type. A closure's function takes its environment first.
+        let r = gen.lower_type(ret)?;
+        let mut a: Vec<_> = env_ptr.iter().map(|_| gen.ptr_ty).collect();
+        for t in func_args.iter() {
+            a.push(gen.lower_type(t)?);
+        }
+        let actual_func_ty = function_type(gen, &a, r);
+        let ret_ty = r;
+
+        // Cast the raw func ptr to the actual function signature
+        let cast_op = OperationBuilder::new("builtin.unrealized_conversion_cast", gen.loc())
+            .add_operands(&[actual_ptr_val])
+            .add_results(&[actual_func_ty])
+            .build()?;
+        let cast_ref = current_b.append_operation(cast_op);
+        actual_ptr_val = cast_ref.result(0)?.into();
+
+        let mut builder =
+            OperationBuilder::new("func.call_indirect", gen.loc()).add_operands(&[actual_ptr_val]);
+        if let Some(ep) = env_ptr {
+            builder = builder.add_operands(&[ep]);
+        }
+        for a_val in &arg_vals {
+            builder = builder.add_operands(&[*a_val]);
+        }
+
+        if ret_ty.to_string() != "none" {
+            builder = builder.add_results(&[ret_ty]);
+            let call_op = builder.build()?;
+            let call_ref = current_b.append_operation(call_op);
+            Ok((call_ref.result(0)?.into(), ret_ty, current_b))
+        } else {
+            let call_op = builder.build()?;
+            current_b.append_operation(call_op);
+            let none_ty = gen.none_ty;
+            let dummy_op = OperationBuilder::new("llvm.mlir.constant", gen.loc())
+                .add_results(&[gen.i32_ty])
+                .add_attributes(&[(
+                    Identifier::new(gen.context, "value"),
+                    IntegerAttribute::new(gen.i32_ty, 0).into(),
+                )])
+                .build()?;
+            Ok((
+                current_b.append_operation(dummy_op).result(0)?.into(),
+                none_ty,
+                current_b,
+            ))
         }
     }
 }
@@ -5087,6 +5196,8 @@ impl<'c> LowerToMelior<'c> for MethodCallExpr {
         } = self;
         let mut new_args = vec![*base.clone()];
         new_args.extend(args.clone());
+        // The compiler wrote this call. So it stays the method of the tensor when the program
+        // has a function of the same name.
         gen.generate_expr(
             &Expr::FunctionCall(FunctionCallExpr {
                 owner_type_args: None,
@@ -5094,6 +5205,7 @@ impl<'c> LowerToMelior<'c> for MethodCallExpr {
                 type_args: None,
                 args: new_args,
                 span: *span,
+                by_the_compiler: true,
             }),
             block,
         )
@@ -5351,6 +5463,7 @@ impl<'c> LowerToMelior<'c> for NumberExpr {
         block: melior::ir::BlockRef<'c, 'c>,
     ) -> Self::Output {
         let NumberExpr {
+            written: _,
             value: val_str,
             ty: ast_ty_opt,
             span: _,
@@ -5393,11 +5506,12 @@ impl<'c> LowerToMelior<'c> for NumberExpr {
 
 /// The type of an arm whose value is a name its pattern binds, `Ok(v) => { v }`: the variant's
 /// payload type, with the type arguments that the pattern's enum names.
-fn payload_binding_type(
+pub(crate) fn payload_binding_type(
     gen: &MeliorGenerator<'_>,
     arm: &syntax::MatchArm,
     value: &Expr,
     scrutinee_ty: Option<&syntax::Type>,
+    binds_references: bool,
 ) -> Option<syntax::Type> {
     let (Expr::Identifier(id), syntax::Pattern::EnumVariant(en, vn, Some(pats))) =
         (value, &arm.pattern)
@@ -5410,7 +5524,21 @@ fn payload_binding_type(
     let position = pats
         .iter()
         .position(|p| matches!(p, syntax::Pattern::Identifier(n) if *n == id.name))?;
-    variant_payload_type(gen, en, vn, position, scrutinee_ty)
+    match scrutinee_ty {
+        // A `match` through a reference binds a reference to the payload.
+        Some(syntax::Type::Borrow {
+            inner,
+            mem_space,
+            is_mut,
+            region_id,
+        }) if binds_references => Some(syntax::Type::Borrow {
+            inner: Box::new(variant_payload_type(gen, en, vn, position, Some(inner))?),
+            mem_space: mem_space.clone(),
+            is_mut: *is_mut,
+            region_id: *region_id,
+        }),
+        _ => variant_payload_type(gen, en, vn, position, scrutinee_ty),
+    }
 }
 
 /// The type of the payload at `position` of the variant `vn` of `en`, with the type arguments
@@ -5456,12 +5584,24 @@ impl<'c> LowerToMelior<'c> for MatchExpr {
     ) -> Self::Output {
         // Read before the scrutinee is generated, which may set it for its own operands.
         let outer_expected = gen.expected_type;
-        let (mut match_val, mut match_ty, block) = gen.generate_expr(&self.expr, block)?;
+        // The matched value is a value even when this `match` is a statement. A `match` that
+        // `?` became must not read `none` here and give no value.
+        gen.expected_type = None;
+        let scrutinee = gen.generate_expr(&self.expr, block);
+        gen.expected_type = outer_expected;
+        let (mut match_val, mut match_ty, block) = scrutinee?;
+        let mut matched_reference = None;
         // `match self` with `self : &Op`: the scrutinee is a pointer, and the arms read the
         // tag out of the enum it points at.
         if match_ty == gen.ptr_ty {
-            if let Some(syntax::Type::Borrow { inner, .. }) = gen.infer_ast_type(&self.expr) {
-                let enum_ty = gen.lower_type(&inner)?;
+            if let Some(subject_ty @ syntax::Type::Borrow { .. }) = gen.infer_ast_type(&self.expr) {
+                let syntax::Type::Borrow { inner, .. } = &subject_ty else {
+                    unreachable!("the pattern above is a reference");
+                };
+                let enum_ty = gen.lower_type(inner)?;
+                if self.binds_references {
+                    matched_reference = Some((match_val, subject_ty.clone()));
+                }
                 match_val = block
                     .append_operation(
                         OperationBuilder::new("llvm.load", gen.loc())
@@ -5517,16 +5657,22 @@ impl<'c> LowerToMelior<'c> for MatchExpr {
             }
             // A name that the arm's pattern binds hides any outer local of that name, so the
             // payload type comes first.
-            other => payload_binding_type(gen, arm, other, scrutinee_ty.as_ref())
-                .or_else(|| gen.infer_ast_type(other))
-                .or_else(|| match other {
-                    // `r * 3`: the checker gives the operands' type, which is the result's.
-                    Expr::BinaryOp(b) if b.op != syntax::expr::BinaryOp::MatMul => {
-                        b.operand_ty.clone().map(syntax::Type::Scalar)
-                    }
-                    _ => None,
-                })
-                .and_then(|t| gen.lower_type(&t).ok()),
+            other => payload_binding_type(
+                gen,
+                arm,
+                other,
+                scrutinee_ty.as_ref(),
+                self.binds_references,
+            )
+            .or_else(|| gen.infer_ast_type(other))
+            .or_else(|| match other {
+                // `r * 3`: the checker gives the operands' type, which is the result's.
+                Expr::BinaryOp(b) if b.op != syntax::expr::BinaryOp::MatMul => {
+                    b.operand_ty.clone().map(syntax::Type::Scalar)
+                }
+                _ => None,
+            })
+            .and_then(|t| gen.lower_type(&t).ok()),
         };
         let value_ty = if tail_expr.is_none() || in_statement {
             None
@@ -5548,11 +5694,19 @@ impl<'c> LowerToMelior<'c> for MatchExpr {
             Some(ty) => parent_region.append_block(melior::ir::Block::new(&[(ty, gen.loc())])),
             None => parent_region.append_block(melior::ir::Block::new(&[])),
         };
+        // The checker binds references, so the arms need the address of the enum.
+        if self.binds_references && matched_reference.is_none() {
+            return Err(LowerError::from(
+                "a `match` through a reference whose value is not an address".to_string(),
+            ));
+        }
         generate_match_chain(
             gen,
             &self.arms,
             match_val,
             match_ty,
+            matched_reference.as_ref(),
+            scrutinee_ty.as_ref(),
             block,
             merge_block,
             value_ty,
@@ -5653,9 +5807,10 @@ pub(crate) fn is_narrower_int(slot: &str, want: &str) -> bool {
 }
 
 /// The payload slots of an enum's `{tag, slot, slot, ..}` struct type, one per payload
-/// position, split at the commas that are not inside a nested type.
+/// position, split at the commas that are not inside a nested type. An enum with no tag has
+/// one slot, which is never an `i32`.
 pub(crate) fn enum_payload_slot_texts(struct_ty_text: &str) -> Vec<String> {
-    let Some(start) = struct_ty_text.find("(i32, ").map(|i| i + 6) else {
+    let Some(start) = struct_ty_text.find("\", (").map(|i| i + 4) else {
         return Vec::new();
     };
     let Some(end) = struct_ty_text.rfind(')') else {
@@ -5664,7 +5819,11 @@ pub(crate) fn enum_payload_slot_texts(struct_ty_text: &str) -> Vec<String> {
     if end <= start {
         return Vec::new();
     }
-    split_top_level(&struct_ty_text[start..end])
+    let mut slots = split_top_level(&struct_ty_text[start..end]);
+    if slots.first().is_some_and(|tag| tag == "i32") {
+        slots.remove(0);
+    }
+    slots
 }
 
 /// Splits a list of types at the commas that are not inside a nested type.
@@ -5888,6 +6047,7 @@ impl<'c> LowerToMelior<'c> for EnumVariantExpr {
             }
         }
 
+        let variant_ordinal = tag_val;
         let i32_ty = gen.i32_ty;
         let tag_op = OperationBuilder::new("arith.constant", gen.loc())
             .add_results(&[i32_ty])
@@ -5906,25 +6066,33 @@ impl<'c> LowerToMelior<'c> for EnumVariantExpr {
         let struct_ty = Type::parse(gen.context, &enum_ty_str).ok_or_else(|| {
             crate::codegen::lower::LowerError::ParseType("Type::parse failed".to_string())
         })?;
-        let undef_op = OperationBuilder::new("llvm.mlir.undef", gen.loc())
+        // An enum with no tag is a null pointer for one variant, and its payload for the other.
+        let struct_text = struct_ty.to_string();
+        let null_variant = gen.tagless_null_variant(&struct_text);
+        let start = match null_variant {
+            Some(null) if null as i64 == variant_ordinal => "llvm.mlir.zero",
+            _ => "llvm.mlir.undef",
+        };
+        let start_op = OperationBuilder::new(start, gen.loc())
             .add_results(&[struct_ty])
             .build()?;
-        let undef_val = block.append_operation(undef_op).result(0)?.into();
-
-        let insert_tag_op = OperationBuilder::new("llvm.insertvalue", gen.loc())
-            .add_operands(&[undef_val, tag_val])
-            .add_results(&[struct_ty])
-            .add_attributes(&[(
-                Identifier::new(gen.context, "position"),
-                melior::ir::attribute::DenseI64ArrayAttribute::new(gen.context, &[0]).into(),
-            )])
-            .build()?;
-        let mut struct_val = block.append_operation(insert_tag_op).result(0)?.into();
+        let mut struct_val = block.append_operation(start_op).result(0)?.into();
+        if null_variant.is_none() {
+            let insert_tag_op = OperationBuilder::new("llvm.insertvalue", gen.loc())
+                .add_operands(&[struct_val, tag_val])
+                .add_results(&[struct_ty])
+                .add_attributes(&[(
+                    Identifier::new(gen.context, "position"),
+                    melior::ir::attribute::DenseI64ArrayAttribute::new(gen.context, &[0]).into(),
+                )])
+                .build()?;
+            struct_val = block.append_operation(insert_tag_op).result(0)?.into();
+        }
 
         let mut block = block;
         if let Some(payload_exprs) = payload {
             // Each element of the payload goes in the slot for its position.
-            let slots = enum_payload_slot_texts(&struct_ty.to_string());
+            let slots = enum_payload_slot_texts(&struct_text);
             for (i, payload_expr) in payload_exprs.iter().enumerate() {
                 let rank = match gen.infer_ast_type(payload_expr) {
                     Some(syntax::Type::Tensor(_, dims, _, _)) => Some(dims.len()),
@@ -5969,7 +6137,7 @@ impl<'c> LowerToMelior<'c> for EnumVariantExpr {
                         Identifier::new(gen.context, "position"),
                         melior::ir::attribute::DenseI64ArrayAttribute::new(
                             gen.context,
-                            &[i as i64 + 1],
+                            &[super::enum_payload_field(gen, &struct_text, i) as i64],
                         )
                         .into(),
                     )])
@@ -6009,6 +6177,7 @@ impl<'c> LowerToMelior<'c> for VecMacroExpr {
             _ => {
                 if let Some(syntax::Type::Struct(s, _)) =
                     gen.infer_ast_type(self.elements.first().unwrap_or(&Expr::Number(NumberExpr {
+                        written: None,
                         value: "0".into(),
                         ty: None,
                         span: Span::default(),
@@ -6031,6 +6200,7 @@ impl<'c> LowerToMelior<'c> for VecMacroExpr {
             args: vec![],
             type_args: None,
             span: self.span,
+            by_the_compiler: false,
         });
 
         let (vec_val, vec_ty, block) = gen.generate_expr(&new_call, block)?;
@@ -6089,6 +6259,7 @@ impl<'c> LowerToMelior<'c> for VecMacroExpr {
                 ],
                 type_args: None,
                 span: self.span,
+                by_the_compiler: false,
             });
             gen.generate_expr(&push_call, block)?;
         }
@@ -6115,7 +6286,7 @@ impl<'c> LowerToMelior<'c> for ClosureExpr {
     }
 }
 
-/// Switches the `print_*` helpers to standard error, or back, around an `eprint!` or a `panic`.
+/// Switches the `vx_print_*` helpers to standard error, or back, around an `eprint!` or a `panic`.
 fn switch_print_stream<'c>(
     gen: &mut MeliorGenerator<'c>,
     block: melior::ir::BlockRef<'c, 'c>,
@@ -6158,7 +6329,48 @@ impl<'c> LowerToMelior<'c> for syntax::expr::PrintExpr {
             block = next;
             values.push((arg, arg_val, arg_ty));
         }
-        for (arg, arg_val, arg_ty) in values {
+        for (i, (arg, arg_val, arg_ty)) in values.into_iter().enumerate() {
+            if let Some(decimals) = self.precision(i) {
+                // `{:.N}`: the runtime prints the float with `N` decimals. An `f32` widens to
+                // `f64` with no change of value, so one helper prints both.
+                let wide = match arg_ty.to_string().as_str() {
+                    "f64" => arg_val,
+                    "f32" => block
+                        .append_operation(
+                            OperationBuilder::new("arith.extf", gen.loc())
+                                .add_operands(&[arg_val])
+                                .add_results(&[gen.f64_ty])
+                                .build()?,
+                        )
+                        .result(0)?
+                        .into(),
+                    other => {
+                        return Err(LowerError::from(format!(
+                            "`{{:.N}}` prints a float, not a value of type {other}"
+                        )))
+                    }
+                };
+                let digits = block
+                    .append_operation(
+                        OperationBuilder::new("arith.constant", gen.loc())
+                            .add_attributes(&[(
+                                Identifier::new(gen.context, "value"),
+                                IntegerAttribute::new(gen.i32_ty, i64::from(decimals)).into(),
+                            )])
+                            .add_results(&[gen.i32_ty])
+                            .build()?,
+                    )
+                    .result(0)?
+                    .into();
+                super::call_runtime_fn(
+                    gen,
+                    block,
+                    "vx_print_f64_fixed",
+                    &[(wide, "f64"), (digits, "i32")],
+                    "i32",
+                )?;
+                continue;
+            }
             if let Some((fn_name, arg_val, arg_ty_str)) =
                 super::pick_scalar_print(gen, block, arg, arg_val, arg_ty)?
             {
@@ -6166,8 +6378,29 @@ impl<'c> LowerToMelior<'c> for syntax::expr::PrintExpr {
                 continue;
             }
 
-            let arg_ty_str = arg_ty.to_string();
-            if arg_ty_str == r#"!llvm.struct<"String", (ptr)>"# {
+            let mut arg_ty_str = arg_ty.to_string();
+            let mut arg_val = arg_val;
+            // A reference to a `String`, such as `&s` or `v.get_ref(0)`, is a pointer to it.
+            // The `String` is read through it, and printed as below.
+            let string_ty = r#"!llvm.struct<"String", (ptr)>"#;
+            let to_a_string = matches!(gen.infer_ast_type(arg),
+                Some(syntax::Type::Borrow { inner, .. })
+                    if matches!(&*inner, syntax::Type::Struct(n, _) if n.as_ref() == "String"));
+            if arg_ty_str == "!llvm.ptr" && to_a_string {
+                let ty = melior::ir::Type::parse(gen.context, string_ty)
+                    .ok_or_else(|| LowerError::from("the type of a String".to_string()))?;
+                arg_val = block
+                    .append_operation(
+                        OperationBuilder::new("llvm.load", gen.loc())
+                            .add_operands(&[arg_val])
+                            .add_results(&[ty])
+                            .build()?,
+                    )
+                    .result(0)?
+                    .into();
+                arg_ty_str = string_ty.to_string();
+            }
+            if arg_ty_str == string_ty {
                 // A `String` prints through a NUL-terminated copy of its contents, freed after.
                 let handle = block
                     .append_operation(
@@ -6189,7 +6422,7 @@ impl<'c> LowerToMelior<'c> for syntax::expr::PrintExpr {
                     &[(handle, "!llvm.ptr")],
                     "!llvm.ptr",
                 )?;
-                super::call_runtime_fn(gen, block, "print_str", &[(c_str, "!llvm.ptr")], "i32")?;
+                super::call_runtime_fn(gen, block, "vx_print_str", &[(c_str, "!llvm.ptr")], "i32")?;
                 super::call_runtime_fn(
                     gen,
                     block,
@@ -6204,7 +6437,7 @@ impl<'c> LowerToMelior<'c> for syntax::expr::PrintExpr {
                     "print cannot print a value of type {arg_ty}"
                 )));
             }
-            super::call_runtime_fn(gen, block, "print_str", &[(arg_val, "!llvm.ptr")], "i32")?;
+            super::call_runtime_fn(gen, block, "vx_print_str", &[(arg_val, "!llvm.ptr")], "i32")?;
         }
         if self.to_stderr {
             switch_print_stream(gen, block, false)?;
@@ -6243,19 +6476,20 @@ impl<'c> LowerToMelior<'c> for syntax::expr::PrintlnExpr {
                 args: self.args.clone(),
                 span: self.span,
                 to_stderr: false,
+                precisions: self.precisions.clone(),
             };
             block = print_expr.lower(gen, block)?.2;
         }
 
-        // Then emit a call to println()
-        if !gen.functions.contains_key("println") {
+        // Then emit a call to vx_println()
+        if !gen.functions.contains_key("vx_println") {
             let func_ty = Type::parse(gen.context, "() -> i32").unwrap();
 
             let func_decl = OperationBuilder::new("func.func", gen.loc())
                 .add_attributes(&[
                     (
                         Identifier::new(gen.context, "sym_name"),
-                        StringAttribute::new(gen.context, "println").into(),
+                        StringAttribute::new(gen.context, "vx_println").into(),
                     ),
                     (
                         Identifier::new(gen.context, "function_type"),
@@ -6271,10 +6505,10 @@ impl<'c> LowerToMelior<'c> for syntax::expr::PrintlnExpr {
 
             gen.module.body().append_operation(func_decl);
             gen.functions
-                .insert("println".to_string().into(), (gen.i32_ty, vec![]));
+                .insert("vx_println".to_string().into(), (gen.i32_ty, vec![]));
         }
 
-        let name_attr = FlatSymbolRefAttribute::new(gen.context, "println");
+        let name_attr = FlatSymbolRefAttribute::new(gen.context, "vx_println");
         let call_op = OperationBuilder::new("func.call", gen.loc())
             .add_results(&[gen.i32_ty])
             .add_attributes(&[(Identifier::new(gen.context, "callee"), name_attr.into())])
