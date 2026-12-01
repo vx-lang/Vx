@@ -8,7 +8,7 @@
 //
 // The solver written in Vx, as a library that vxc loads. runtime/vx_solver.vx is its source, and
 // scripts/build_solver_library.sh builds it beside vxc. A `Session` runs SMT-LIB commands in one
-// session of std::algo::smt. vxc checks each answer with src/hir/bv_check.rs, so it never trusts
+// session of std::algo::smt. vxc checks each answer with src/hir/smt_check.rs, so it never trusts
 // the library.
 //
 // Each `Session` opens the library itself. The system loader loads it once and counts the opens,

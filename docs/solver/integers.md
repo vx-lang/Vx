@@ -186,23 +186,41 @@ assertions.
 - `(split <k> int|cut <below> <above> (<coefficient> <variable>) ...)` is a split of the tree, on
   a sum over the variables of the simplex.
 
-#4390 plans the check of these proofs in vxc.
+### How vxc checks the proof
+
+`src/hir/smt_check.rs` checks an `unsat` answer in vxc:
+
+1. It reads the query, and makes the clauses of the assertions itself, by the rules at the top of
+   `smt.vx`. It makes the atoms and the variables of the simplex too, with the same numbers.
+1. For each lemma, it writes each literal of a leaf as the bound of its atom, and each row of a
+   split as its sum. Then `src/hir/farkas.rs` checks the tree. The lemma must be the next clause,
+   and it must have the negation of each literal in the leaves.
+1. `src/hir/lrat.rs` checks the LRAT steps against the clauses of the assertions and the lemmas.
+
+So a bug in the solver can make a check fail, but it cannot make vxc accept a false `unsat`. For the
+second query of the example, the leaf is the table of [The loop](#the-loop), and the lemma
+`-4 5 -3` has the negation of each of its three literals.
+
+The numbers of a proof can be large. The constants of wrapping arithmetic reach 2^128, and a weight
+of a leaf can have hundreds of digits. So the checker uses exact fractions of big integers.
 
 ## Tests
 
 - `tests/backend/pass/std_algo_smt_integers.vx` has one small query for each operator. Each has
   one answer that is easy to find by hand. It also checks the proof of a small query, the step
   limit, a constant above 2^128 in a scope, and the errors.
+- The unit tests of `src/hir/smt_check.rs` give the clauses of small queries, found by hand with
+  the rules. They also change a proof of the solver in one place for each check of a lemma, and
+  vxc must not accept it.
 - `tests/integration_test/smt_integer_queries_agree_with_z3.rs` runs the 45 queries of
   `tests/solver/queries/`, which the prover sent to z3 in a run of the test suite. Each answer
-  must be the answer of z3. For each `sat` answer, z3 must accept the values of `get-value`.
+  must be the answer of z3. For each `sat` answer, z3 must accept the values of `get-value`. For
+  each `unsat` answer, vxc must accept the proof.
 
 ## Not yet
 
-- **The check in vxc.** #4390 checks each lemma with its tree, and the LRAT proof against the
-  clauses that vxc makes itself. The Farkas checker of vxc uses `i128` fractions, and the queries
-  have constants as large as 2^128. So the checker needs big numbers too.
-- **The prover.** #4391 sends the queries of `prover.rs` to this solver with `VX_SOLVER=vx`.
+- **The prover.** #4391 sends the queries of `prover.rs` to this solver with `VX_SOLVER=vx`. vxc
+  does not compute Int terms yet, so #4391 also checks the values of a `sat` answer in vxc.
 - **Speed.** The simplex sees the atoms only after the SAT solver sets all of them. #4392 checks
   the bounds during the search of the SAT solver.
 - **Bounds from bounds.** The rows `t - 2^64*q - r == 0` of wrapping arithmetic make the integer

@@ -168,10 +168,8 @@ checker does what the table above does:
 - The weighted sum must have no variables. Its number must be above zero, or zero with a strict
   fact in the sum.
 
-The checker uses fractions of two `i128` numbers. When a number of the sum does not fit, it reports
-`TooLarge`, and vxc reports that it could not prove the fact. So a large number can make a check
-fail, but it cannot make the checker accept a wrong certificate. Nothing calls the checker yet. The
-step that connects simplex to the SAT solver will call it.
+The checker uses exact fractions of big integers, so a number of any size fits. vxc checks the
+certificate of each lemma of the [integer solver](integers.md#how-vxc-checks-the-proof) with it.
 
 ## Integers
 
