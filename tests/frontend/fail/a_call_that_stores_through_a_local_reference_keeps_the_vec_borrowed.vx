@@ -6,8 +6,8 @@
 //
 //===----------------------------------------------------------------------===//
 // `keep` stores a reference to an element of `v` through its `&mut` argument. Here that
-// argument is a local reference, such as `hr` after `let hr = &mut h;`. So the call stores the
-// reference in `h`, and `v` cannot change while `h` or `hr` is used later.
+// argument is a reference held in a variable or a field, such as `hr` after `let hr = &mut h;`.
+// So the call stores the reference in `h`, and `v` cannot change while `h` or `hr` is used later.
 //
 // RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 import std::vec;
@@ -18,6 +18,23 @@ struct Holder {
 
 struct Outer {
   inner : Holder,
+}
+
+struct TwoLinks {
+  left : &mut Holder,
+  right : &mut Holder,
+}
+
+struct Slot {
+  target : &mut Holder,
+}
+
+struct Source {
+  r : &i64,
+}
+
+struct Links {
+  links : TwoLinks,
 }
 
 fn keep(h : &mut Holder, x : &i64) -> bool {
@@ -197,7 +214,152 @@ fn a_parameter_moved_to_a_local(p : &mut Holder, v : &mut Vec<i64>) -> void {
   v.push(6i64);
 }
 
-// CHECK: 13 error(s) emitted
+fn a_parameter_assigned_to_a_local_reference(p : &mut Holder, v : &mut Vec<i64>) -> void {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut hr = &mut h;
+  hr = p;
+  keep(hr, v.get_ref(0));
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+}
+
+// The call stores the reference in `p`'s target also when `p` takes a new value after the call.
+fn a_parameter_given_a_new_value_after_the_call(mut p : &mut Holder, q : &mut Holder, v : &mut Vec<i64>) -> i64 {
+  let hr = p;
+  keep(hr, v.get_ref(0));
+  p = q;
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *p.r;
+}
+
+// `p.target` points at memory of the caller.
+fn a_reference_field_of_a_parameter(p : Slot, v : &mut Vec<i64>) -> void {
+  let hr = p.target;
+  keep(hr, v.get_ref(0));
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+}
+
+// `links.left` points at `a`, so the call stores the reference in `a`.
+fn a_reference_field_of_a_local(v : &mut Vec<i64>) -> i64 {
+  let zero = 0i64;
+  let mut a = Holder {
+    r : &zero
+  };
+  let mut b = Holder {
+    r : &zero
+  };
+  let links = TwoLinks {
+    left : &mut a,
+    right : &mut b
+  };
+  keep(links.left, v.get_ref(0));
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *a.r;
+}
+
+fn a_local_reference_chosen_by_an_if(v : &mut Vec<i64>, c : bool) -> i64 {
+  let zero = 0i64;
+  let mut a = Holder {
+    r : &zero
+  };
+  let mut b = Holder {
+    r : &zero
+  };
+  let ar = &mut a;
+  let br = &mut b;
+  let hr = if c {
+    ar
+  } else {
+    br
+  };
+  keep(hr, v.get_ref(0));
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *a.r;
+}
+
+fn a_local_reference_chosen_by_a_match(v : &mut Vec<i64>, c : bool) -> i64 {
+  let zero = 0i64;
+  let mut a = Holder {
+    r : &zero
+  };
+  let mut b = Holder {
+    r : &zero
+  };
+  let ar = &mut a;
+  let br = &mut b;
+  let hr = match c {
+    true => {
+      ar
+    }
+    false => {
+      br
+    }
+  };
+  keep(hr, v.get_ref(0));
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *a.r;
+}
+
+// The stored reference is the one in `src.r`, which points into `v`.
+fn a_reference_read_from_a_field(v : &mut Vec<i64>) -> i64 {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let hr = &mut h;
+  let src = Source {
+    r : v.get_ref(0)
+  };
+  keep(hr, src.r);
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *h.r;
+}
+
+// `hr` points at `outer.links`, and `outer.links.left` points at `a`.
+fn a_reference_field_reached_through_a_local_reference(v : &mut Vec<i64>) -> i64 {
+  let zero = 0i64;
+  let mut a = Holder {
+    r : &zero
+  };
+  let mut b = Holder {
+    r : &zero
+  };
+  let mut outer = Links {
+    links : TwoLinks {
+      left : &mut a,
+      right : &mut b
+    }
+  };
+  let hr = &mut outer.links;
+  keep(hr.left, v.get_ref(0));
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *a.r;
+}
+
+fn a_reference_borrowed_again_as_the_argument(v : &mut Vec<i64>) -> i64 {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let hr = &mut h;
+  let r = v.get_ref(0);
+  keep(hr, &*r);
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *h.r;
+}
+
+// CHECK: 22 error(s) emitted
 fn main() -> i32 {
   return 0;
 }
