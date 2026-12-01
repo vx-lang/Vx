@@ -306,9 +306,7 @@ impl crate::hir::TypeChecker<'_> {
         }
         let shown = shown_function(&f.name, |t| self.env.generic_functions.contains_key(t));
         for clause in f.ensures.iter().filter(|e| is_writes_only(e)) {
-            if is_writes_nothing(clause) {
-                self.check_writes_nothing(f, shown, clause.span());
-            } else {
+            if !is_writes_nothing(clause) {
                 self.atomic_error(
                     format!(
                         "`writes_only` takes no arguments here: `writes_only()` says that \
@@ -518,6 +516,19 @@ impl crate::hir::TypeChecker<'_> {
             .collect()
     }
 
+    /// The declared effects of the visible functions.
+    pub(crate) fn call_effects(&self) -> super::call_effects::CallEffects {
+        super::call_effects::CallEffects::from_functions(self.known_functions())
+    }
+
+    /// Methods are resolved to ordinary calls before this local body check.
+    pub(crate) fn check_no_write_contract(&mut self, f: &Function) {
+        let shown = shown_function(&f.name, |t| self.env.generic_functions.contains_key(t));
+        for clause in f.ensures.iter().filter(|e| is_writes_nothing(e)) {
+            self.check_writes_nothing(f, shown, clause.span());
+        }
+    }
+
     /// Every function the checker knows by name: the plain ones, the generic templates and the
     /// instances made so far.
     fn known_functions(&self) -> impl Iterator<Item = (&crate::symbol::Symbol, &Function)> {
@@ -674,11 +685,7 @@ impl crate::hir::TypeChecker<'_> {
                 at,
             );
         }
-        let callees: HashSet<String> = self
-            .known_functions()
-            .filter(|(_, g)| writes_nothing(g))
-            .map(|(n, _)| n.as_ref().to_string())
-            .collect();
+        let effects = self.call_effects();
         let mut bad: Vec<(String, Span)> = Vec::new();
         crate::syntax::visit_exprs(&f.body, &mut |e| match e {
             Expr::InlineMlir(m) if !m.ensures.iter().any(is_writes_nothing) => bad.push((
@@ -688,21 +695,19 @@ impl crate::hir::TypeChecker<'_> {
                 ),
                 m.span,
             )),
-            Expr::FunctionCall(fc)
-                if !callees.contains(fc.name.as_ref())
-                    && !crate::hir::check::parallel::parallel_pure_call(&fc.name) =>
-            {
-                bad.push((
-                    format!(
-                        "`{shown}` says `writes_only()`, so it may call only a function that says \
-                         it too, but `{}` does not",
-                        fc.name
-                    ),
-                    fc.span,
-                ))
-            }
+            Expr::FunctionCall(fc) if effects.for_callee(&fc.name).may_write_memory => bad.push((
+                format!(
+                    "`{shown}` says `writes_only()`, so it may call only a function that says \
+                     it too, but `{}` does not",
+                    fc.name
+                ),
+                fc.span,
+            )),
             Expr::MethodCall(mc) => bad.push((
-                format!("`{shown}` says `writes_only()`, so it may call no method"),
+                format!(
+                    "`{shown}` says `writes_only()`, but the checker cannot establish that \
+                     this method writes no memory"
+                ),
                 mc.span,
             )),
             _ => {}

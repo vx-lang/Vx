@@ -141,6 +141,7 @@ struct Access {
 struct Proof<'c> {
     /// The parameters with an `atomic` clause, for each function that has one.
     contracts: &'c HashMap<String, Vec<usize>>,
+    effects: &'c super::call_effects::CallEffects,
     /// The names of the generic functions.
     templates: &'c HashSet<String>,
     /// The shape of the tile of each `lanes::copy` out of shared memory, by the position of its
@@ -213,6 +214,7 @@ pub(crate) fn across_loop_race(
     f: &ForLoopStmt,
     level: &str,
     contracts: &HashMap<String, Vec<usize>>,
+    effects: &super::call_effects::CallEffects,
     templates: &HashSet<String>,
     copies_out: &HashMap<Span, Vec<u64>>,
     claims: &HashMap<String, (Claim, ElementType)>,
@@ -228,6 +230,7 @@ pub(crate) fn across_loop_race(
     let prove = |limits: HashMap<String, i128>| {
         let mut p = Proof {
             contracts,
+            effects,
             templates,
             copies_out,
             own: String::new(),
@@ -835,7 +838,7 @@ impl Proof<'_> {
                 // Making a tensor writes only the new tensor.
                 // A lane reduction reads its tensor and writes nothing. The type checker
                 // refuses a name after `lanes::` that is not one.
-                let pure = crate::hir::check::parallel::parallel_pure_call(&fc.name)
+                let pure = !self.effects.for_callee(&fc.name).may_write_memory
                     || is_tensor_alloc_call(fc)
                     || fc.name.as_ref().starts_with("lanes::");
                 // A call with an atomic contract changes only the tensors that it names.

@@ -89,6 +89,7 @@ struct Walk<'g> {
     register_tiles: Vec<(String, Span, crate::syntax::Type)>,
     /// The parameters with an `atomic` clause, for each function that has one.
     contracts: HashMap<String, Vec<usize>>,
+    effects: super::call_effects::CallEffects,
     /// The names of the generic functions, to name an instance by its template in a message.
     templates: HashSet<String>,
     /// The size of the tensor of each lane reduction, from the type checker.
@@ -182,6 +183,7 @@ impl crate::hir::TypeChecker<'_> {
             registers,
             register_tiles: Vec::new(),
             contracts: self.atomic_contracts(),
+            effects: self.call_effects(),
             templates: self
                 .env
                 .generic_functions
@@ -1444,6 +1446,7 @@ impl Walk<'_> {
             f,
             kind_word(level.kind),
             &self.contracts,
+            &self.effects,
             &self.templates,
             &self.lane_copies_out,
             &self.claims,
