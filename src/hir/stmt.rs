@@ -42,7 +42,7 @@ pub(crate) struct LoopHeader<'e> {
 pub(crate) struct InvariantLoop {
     invariants: Vec<Expr>,
     /// The first scope of the loop. It and the scopes above it hold the variables of the body.
-    scope: usize,
+    pub(crate) scope: usize,
     /// The variable of a `for` loop, and its value in the next pass when the checker knows it.
     next: Option<(crate::symbol::Symbol, Option<Expr>)>,
     /// Whether the body declares a variable with the name of the loop variable.
@@ -843,7 +843,7 @@ impl<'a> TypeChecker<'a> {
             if ty != Type::Unknown && !self.is_assignable(ann, &ty) {
                 let splat = matches!(
                     (&*ann, &ty),
-                    (Type::Tensor(el, dims, _), Type::Scalar(s)) if !dims.is_empty() && el == s
+                    (Type::Tensor(el, dims, _, _), Type::Scalar(s)) if !dims.is_empty() && el == s
                 );
                 if splat {
                     self.errors.error_with_code(
@@ -1606,10 +1606,10 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
                 // An element of a tensor of rank 2 or more is a row.
-                Type::Tensor(el_ty, dims, top) if dims.len() > 1 => {
-                    Type::Tensor(el_ty, dims[1..].to_vec(), top)
+                Type::Tensor(el_ty, dims, top, storage) if dims.len() > 1 => {
+                    Type::Tensor(el_ty, dims[1..].to_vec(), top, storage)
                 }
-                Type::Tensor(el_ty, _, _) => Type::Scalar(el_ty),
+                Type::Tensor(el_ty, _, _, _) => Type::Scalar(el_ty),
                 // A scalar iterable is an integer range (`a..b`); the induction variable takes
                 // the range's element type, so `for i in 0..10` binds `i: i32` and code like
                 // `sum + i` / `return i` type-checks without a coercion (#240). The flat
@@ -2610,7 +2610,7 @@ impl<'a> TypeChecker<'a> {
         // `?` extent does not promise.
         let copies_into_tensor =
             matches!(lhs, Expr::Dereference(_)) && matches!(lhs_ty, Type::Tensor(..));
-        if let (true, Type::Tensor(_, dims, _)) = (copies_into_tensor, &lhs_ty) {
+        if let (true, Type::Tensor(_, dims, _, _)) = (copies_into_tensor, &lhs_ty) {
             if dims.iter().any(|d| d.as_static().is_none()) && !self.speculating {
                 self.errors.error_with_code(
                     crate::diagnostic::DiagnosticCode::E3003,

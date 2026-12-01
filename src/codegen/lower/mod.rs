@@ -32,7 +32,7 @@ mod tensors;
 /// wrappers (`&T`, `Pinned<T, ..>`, ..) are transparent.
 pub(crate) fn tensor_dims_of(ty: &syntax::Type) -> Option<&Vec<syntax::Dim>> {
     match ty {
-        syntax::Type::Tensor(_, dims, _) => Some(dims),
+        syntax::Type::Tensor(_, dims, _, _) => Some(dims),
         syntax::Type::Verified(inner)
         | syntax::Type::Distinct(inner)
         | syntax::Type::DisjointRanges(inner)
@@ -1641,6 +1641,17 @@ pub enum LowerError {
     ParseType(String),
 }
 
+impl std::fmt::Display for LowerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LowerError::UnsupportedElementType(why) | LowerError::ParseType(why) => {
+                write!(f, "{why}")
+            }
+            LowerError::Melior(e) => write!(f, "{e:?}"),
+        }
+    }
+}
+
 impl From<melior::Error> for LowerError {
     fn from(e: melior::Error) -> Self {
         LowerError::Melior(e)
@@ -1666,7 +1677,7 @@ pub(crate) fn lower_print_call<'c>(
     // integers carry no sign, and its runtime printer reads them signed.
     let mut unsigned_tensor = false;
     if let Expr::AsCast(cast) = print_arg {
-        if let syntax::Type::Tensor(e, _, _) = &cast.target_ty {
+        if let syntax::Type::Tensor(e, _, _, _) = &cast.target_ty {
             unsigned_tensor = matches!(
                 e,
                 syntax::types::ElementType::U8
@@ -2039,7 +2050,7 @@ pub(crate) fn lower_raw_primitive<'c>(
         let mut inner = &ty;
         loop {
             match inner {
-                syntax::Type::Tensor(_, dims, _) => {
+                syntax::Type::Tensor(_, dims, _, _) => {
                     let mut out = Vec::new();
                     for d in dims {
                         let Some(n) = d.literal() else {
@@ -2074,7 +2085,7 @@ pub(crate) fn lower_raw_primitive<'c>(
         let mut inner = &ty;
         loop {
             match inner {
-                syntax::Type::Tensor(el, _, _) => {
+                syntax::Type::Tensor(el, _, _, _) => {
                     let s = match el {
                         ElementType::F16 => "f16",
                         ElementType::F32 => "f32",

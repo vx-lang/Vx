@@ -1,0 +1,18 @@
+//===- a_stack_tensor_does_not_fill_a_placed_type.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+//
+// The storage is part of a tensor's type. A name whose type says where the tensor lives,
+// as `Memory::CPU_DRAM`, cannot hold a stack tensor, whose buffer is the frame's memory.
+
+// CHECK: is declared Tensor<f32, [4], Memory::CPU_DRAM> but its initializer is
+fn main() -> i32 {
+  let t : Tensor<f32, [4], Storage::Stack> = Tensor<f32, [4], Storage::Stack>::new();
+  let u : Tensor<f32, [4], Memory::CPU_DRAM> = t;
+  return 0;
+}

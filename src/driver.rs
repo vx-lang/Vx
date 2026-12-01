@@ -1715,7 +1715,7 @@ impl CompilerDriver {
                     matches!(self.options.action, Action::EmitPtx | Action::EmitMsl);
                 codegen
                     .generate(&monomorphized_ast, &module_syntaxes)
-                    .map_err(|e| format!("Codegen Error: {:?}", e))?;
+                    .map_err(|e| format!("Codegen Error: {e}"))?;
                 codegen.into_module()
             }
         };
