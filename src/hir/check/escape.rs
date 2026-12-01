@@ -813,9 +813,6 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// The type a mutable reference argument points at, when it is one: `&mut x` gives the
-    /// type of `x`; a variable of type `&mut T` or `*mut T` gives `T`; a receiver is taken
-    /// to be one, since the method may borrow it mutably.
     /// The parameter types of the function that `call` calls, in the order of its arguments. A
     /// method's receiver comes first. `None` when the callee is not known here.
     fn parameter_types_of_call(&mut self, call: &Expr) -> Option<Vec<Type>> {
@@ -850,7 +847,10 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    fn mutable_reference_target(&self, arg: &Expr, is_receiver: bool) -> Option<Type> {
+    /// The type a mutable reference argument points at, when it is one: `&mut x` gives the
+    /// type of `x`; a variable of type `&mut T` or `*mut T` gives `T`; a receiver is taken
+    /// to be one, since the method may borrow it mutably.
+    pub(crate) fn mutable_reference_target(&self, arg: &Expr, is_receiver: bool) -> Option<Type> {
         if let Expr::Borrow(b) = arg {
             return if b.is_mut {
                 Some(self.check_expr_type_probe(&b.expr))

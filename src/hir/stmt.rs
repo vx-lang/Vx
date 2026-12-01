@@ -361,9 +361,9 @@ impl<'a> TypeChecker<'a> {
         self.borrow.exit_block();
     }
 
-    /// The borrows that one pass of a loop body may leave for the next: `r = &x` or
-    /// `r = x.get_ref(i)` anywhere in the body, where `r` and `x` are declared before the loop.
-    /// A body that ends in `break` or `return` has no next pass.
+    /// The borrows that one pass of a loop body may leave for the next: `r = &x`,
+    /// `r = x.get_ref(i)` or `keep(&mut r, &x)` anywhere in the body, where `r` and `x` are
+    /// declared before the loop. A body that ends in `break` or `return` has no next pass.
     fn carried_borrow_seeds(
         &mut self,
         body: &[Statement],
@@ -379,6 +379,7 @@ impl<'a> TypeChecker<'a> {
         Self::each_assignment(body, &mut |lhs, rhs| {
             assignments.push((lhs.clone(), rhs.clone()))
         });
+        assignments.extend(self.stores_calls_may_make(body));
         let mut seeds = Vec::new();
         for (lhs, rhs) in assignments {
             let Some((holder, _)) = Self::extract_base_and_path(&lhs) else {
@@ -433,6 +434,56 @@ impl<'a> TypeChecker<'a> {
             }
         }
         seeds
+    }
+
+    /// Each `(place, value)` where a call in `stmts` may store `value` in `place`, written as the
+    /// assignment `place = value`. A call may store an argument that can hold a reference
+    /// through any `&mut` argument, as `hold_borrows_a_call_may_store` says.
+    fn stores_calls_may_make(&mut self, stmts: &[Statement]) -> Vec<(Expr, Expr)> {
+        let mut calls = Vec::new();
+        crate::syntax::visit_exprs(stmts, &mut |e| {
+            if matches!(e, Expr::FunctionCall(_) | Expr::MethodCall(_)) {
+                calls.push(e.clone());
+            }
+        });
+        let mut stores = Vec::new();
+        for call in &calls {
+            let (all, has_receiver, not_kept): (Vec<&Expr>, bool, u32) = match call {
+                Expr::FunctionCall(c) => {
+                    (c.args.iter().collect(), false, self.not_kept_by(&c.name))
+                }
+                Expr::MethodCall(m) => {
+                    (std::iter::once(&*m.base).chain(&m.args).collect(), true, 0)
+                }
+                _ => unreachable!("only calls were collected"),
+            };
+            let places: Vec<&Expr> = all
+                .iter()
+                .enumerate()
+                .filter(|&(i, arg)| {
+                    self.mutable_reference_target(arg, has_receiver && i == 0)
+                        .is_some_and(|target| self.type_can_hold_reference(&target))
+                })
+                .map(|(_, arg)| match arg {
+                    Expr::Borrow(b) => &*b.expr,
+                    other => *other,
+                })
+                .collect();
+            if places.is_empty() {
+                continue;
+            }
+            for (j, value) in all.iter().enumerate() {
+                if j < 32 && not_kept & (1 << j) != 0 {
+                    continue;
+                }
+                // The loop body is not checked yet, so the type comes from checking a copy.
+                let ty = self.operand_type_without_diagnostics(value);
+                if self.type_can_hold_reference(&ty) {
+                    stores.extend(places.iter().map(|&p| (p.clone(), (*value).clone())));
+                }
+            }
+        }
+        stores
     }
 
     /// Calls `f` on each `lhs = rhs` in `stmts`, inside nested blocks and loops too.
