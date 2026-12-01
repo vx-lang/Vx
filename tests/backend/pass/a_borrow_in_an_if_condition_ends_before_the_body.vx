@@ -18,6 +18,7 @@
 // CHECK-NEXT: {{^}}method 1{{$}}
 // CHECK-NEXT: {{^}}number 0 2{{$}}
 // CHECK-NEXT: {{^}}total 5 2{{$}}
+// CHECK-NEXT: {{^}}pair 5 2{{$}}
 import std::vec;
 
 fn one() -> Vec<i64> {
@@ -137,6 +138,42 @@ fn change_after_a_call_that_cannot_store_a_reference() -> void {
   println!("total {} {}", total, v.len());
 }
 
+struct Pair {
+  a : i64,
+  b : i64,
+}
+
+struct PairHolder {
+  r : &i64,
+  p : Pair,
+}
+
+fn set_pair(h : &mut PairHolder, p : Pair) -> bool {
+  h.p = p;
+  return true;
+}
+
+// A `Pair` holds no reference, so `h` gets no reference into `v` from this call.
+fn copy_through_a_parameter(h : &mut PairHolder, v : &mut Vec<i64>) -> void {
+  set_pair(h, Pair {
+    a : *v.get_ref(0), b : 0i64
+  });
+  v.push(1i64);
+}
+
+fn change_after_a_call_that_gets_a_struct_of_numbers() -> void {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = PairHolder {
+    r : &zero, p : Pair {
+      a : 0i64, b : 0i64
+    }
+  };
+  copy_through_a_parameter(&mut h, &mut v);
+  let copied = h.p.a;
+  println!("pair {} {}", copied, v.len());
+}
+
 fn main() -> i32 {
   change_in_an_if();
   change_in_an_else();
@@ -146,5 +183,6 @@ fn main() -> i32 {
   change_in_a_method();
   change_after_a_call_that_gets_a_number();
   change_after_a_call_that_cannot_store_a_reference();
+  change_after_a_call_that_gets_a_struct_of_numbers();
   return 0;
 }

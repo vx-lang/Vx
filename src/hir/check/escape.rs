@@ -699,8 +699,8 @@ impl<'a> TypeChecker<'a> {
                 if j == i || !kept(j) {
                     continue;
                 }
-                // A number or a `bool` carries no reference.
-                if matches!(self.check_expr_type_probe(other), Type::Scalar(_)) {
+                // A value that holds no reference, such as a number, gives the holder none.
+                if !self.type_can_hold_reference(&self.check_expr_type_probe(other)) {
                     continue;
                 }
                 let mut made = Vec::new();
