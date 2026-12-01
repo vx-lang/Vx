@@ -17,8 +17,9 @@
 // a strict fact is in the sum. When `c` is above zero, or zero with a strict fact, that is false.
 //
 // When some variables are integers, a certificate is a tree. Each split node divides the values
-// into two cases, and each leaf is a Farkas certificate for the case of its path. A fact whose sum
-// takes only integer values has its bound rounded: `sum < 3` is `sum <= 2`.
+// into two cases, and each leaf is a Farkas certificate for the case of its path. A sum over
+// integer variables takes only multiples of the GCD of its coefficients, so the bound of a fact on
+// it is rounded to such a multiple: `x < 3` is `x <= 2`, and `2x + 4y <= 3` is `2x + 4y <= 2`.
 //
 //===----------------------------------------------------------------------===//
 
@@ -183,21 +184,50 @@ fn integer_sum(terms: &[(usize, Rational)], integer: &[bool]) -> bool {
         .all(|&(var, a)| a.is_integer() && integer.get(var) == Some(&true))
 }
 
-// The bound of `side` of `fact`, and whether it is strict. On an integer sum, the bound is rounded
-// and not strict: `sum < b` is `sum <= ceil(b) - 1`, and `sum <= b` is `sum <= floor(b)`.
+// The largest `g` for which `a / g` is an integer for each coefficient `a` of `terms`, or 1 when
+// each coefficient is zero. `None` when it does not fit.
+fn coefficient_gcd(terms: &[(usize, Rational)]) -> Option<Rational> {
+    let mut num = 0;
+    let mut den = 1;
+    for &(_, a) in terms.iter().filter(|(_, a)| !a.is_zero()) {
+        num = if num == 0 {
+            a.num.abs()
+        } else {
+            gcd(num, a.num)
+        };
+        den = (den / gcd(den, a.den)).checked_mul(a.den)?;
+    }
+    if num == 0 {
+        return Some(Rational::integer(1));
+    }
+    Rational::new(num, den)
+}
+
+// The bound of `side` of `fact`, and whether it is strict. A sum over integer variables takes only
+// multiples of `g`, the GCD of its coefficients. So its bound is rounded to such a multiple, and
+// it is not strict: `sum < b` is `sum <= g * (ceil(b / g) - 1)`, and `sum <= b` is
+// `sum <= g * floor(b / g)`.
 fn side_bound(fact: &Fact, side: Side, integer: &[bool]) -> Result<(Rational, bool), CheckError> {
     let strict = matches!(fact.relation, Relation::Lt | Relation::Gt);
-    if !integer_sum(&fact.terms, integer) {
+    if !fact
+        .terms
+        .iter()
+        .all(|&(var, _)| integer.get(var) == Some(&true))
+    {
         return Ok((fact.bound, strict));
     }
-    let b = fact.bound;
-    let rounded = match (side, strict) {
-        (Side::Upper, true) => b.ceil().checked_add(Rational::integer(-1)),
-        (Side::Upper, false) => Some(b.floor()),
-        (Side::Lower, true) => b.floor().checked_add(Rational::integer(1)),
-        (Side::Lower, false) => Some(b.ceil()),
+    let rounded = || {
+        let g = coefficient_gcd(&fact.terms)?;
+        let b = fact.bound.checked_mul(Rational::new(g.den, g.num)?)?;
+        let n = match (side, strict) {
+            (Side::Upper, true) => b.ceil().checked_add(Rational::integer(-1))?,
+            (Side::Upper, false) => b.floor(),
+            (Side::Lower, true) => b.floor().checked_add(Rational::integer(1))?,
+            (Side::Lower, false) => b.ceil(),
+        };
+        n.checked_mul(g)
     };
-    Ok((rounded.ok_or(CheckError::TooLarge)?, false))
+    Ok((rounded().ok_or(CheckError::TooLarge)?, false))
 }
 
 // Checks one Farkas certificate. Entry `fact` names `facts[fact]`, or `path[fact - facts.len()]`
@@ -879,9 +909,9 @@ mod tests {
     }
 
     #[test]
-    fn a_sum_with_a_fraction_is_not_rounded() {
-        // x / 2 = 1/4 has no integer solution, but x / 2 is not an integer sum, so its bounds stay
-        // as they are, and one leaf cannot show it.
+    fn a_sum_with_a_fraction_is_rounded_to_a_multiple_of_the_fraction() {
+        // On an integer x, x / 2 takes only multiples of 1/2. So x / 2 = 1/4 is x / 2 <= 0 and
+        // x / 2 >= 1/2: (x/2 - 0) + (1/2 - x/2) = 1/2.
         let quarter = Rational::new(1, 4).unwrap();
         let facts = vec![
             Fact {
@@ -899,13 +929,126 @@ mod tests {
             entry(0, Side::Upper, 1),
             entry(1, Side::Lower, 1),
         ])];
+        assert_eq!(check_tree(&facts, &[true], &leaf), Ok(()));
+        // Over the rationals, x = 1/2 is a solution.
         assert_eq!(
-            check_tree(&facts, &[true], &leaf),
+            check_tree(&facts, &[false], &leaf),
             Err(TreeError::Leaf {
                 node: 0,
                 error: CheckError::NotAContradiction
             })
         );
+    }
+
+    // `sum relation bound` for a sum over integer variables 0 and 1 with integer coefficients.
+    fn two_terms(a: i64, b: i64, relation: Relation, bound: i64) -> Fact {
+        fact(&[(0, a), (1, b)], relation, bound)
+    }
+
+    // The leaf `upper + lower`, with weight 1 for each.
+    fn upper_and_lower(upper: usize, lower: usize) -> Vec<Node> {
+        vec![Node::Leaf(vec![
+            entry(upper, Side::Upper, 1),
+            entry(lower, Side::Lower, 1),
+        ])]
+    }
+
+    #[test]
+    fn a_bound_is_rounded_to_a_multiple_of_the_gcd() {
+        // 2x + 4y is even. So 2x + 4y <= 3 is 2x + 4y <= 2, and 2x + 4y >= 3 is 2x + 4y >= 4:
+        // (2x + 4y - 2) + (4 - 2x - 4y) = 2.
+        let facts = vec![
+            two_terms(2, 4, Relation::Le, 3),
+            two_terms(2, 4, Relation::Ge, 3),
+        ];
+        assert_eq!(
+            check_tree(&facts, &[true, true], &upper_and_lower(0, 1)),
+            Ok(())
+        );
+        // With y not an integer, x = 0 and y = 3/4 is a solution.
+        assert_eq!(
+            check_tree(&facts, &[true, false], &upper_and_lower(0, 1)),
+            Err(TreeError::Leaf {
+                node: 0,
+                error: CheckError::NotAContradiction
+            })
+        );
+        // 2x <= 5 is 2x <= 4, and x = 2 keeps it: (2x - 4) + 2 (2 - x) = 0.
+        let five = vec![
+            fact(&[(0, 2)], Relation::Le, 5),
+            fact(&[(0, 1)], Relation::Ge, 2),
+        ];
+        let leaf = vec![Node::Leaf(vec![
+            entry(0, Side::Upper, 1),
+            entry(1, Side::Lower, 2),
+        ])];
+        assert_eq!(
+            check_tree(&five, &[true], &leaf),
+            Err(TreeError::Leaf {
+                node: 0,
+                error: CheckError::NotAContradiction
+            })
+        );
+        // 2x + 3y can be 3, with x = 0 and y = 1.
+        let odd = vec![
+            two_terms(2, 3, Relation::Le, 3),
+            two_terms(2, 3, Relation::Ge, 3),
+        ];
+        assert_eq!(
+            check_tree(&odd, &[true, true], &upper_and_lower(0, 1)),
+            Err(TreeError::Leaf {
+                node: 0,
+                error: CheckError::NotAContradiction
+            })
+        );
+    }
+
+    #[test]
+    fn a_strict_bound_is_rounded_to_a_multiple_of_the_gcd() {
+        // 6x - 3y < 3 is 6x - 3y <= 0, and 6x - 3y > 0 is 6x - 3y >= 3.
+        let facts = vec![
+            two_terms(6, -3, Relation::Lt, 3),
+            two_terms(6, -3, Relation::Gt, 0),
+            two_terms(6, -3, Relation::Ge, 2),
+            two_terms(6, -3, Relation::Le, 4),
+        ];
+        assert_eq!(
+            check_tree(&facts, &[true, true], &upper_and_lower(0, 1)),
+            Ok(())
+        );
+        // 6x - 3y >= 2 is 6x - 3y >= 3, and 6x - 3y = 3 keeps 6x - 3y <= 4.
+        assert_eq!(
+            check_tree(&facts, &[true, true], &upper_and_lower(3, 2)),
+            Err(TreeError::Leaf {
+                node: 0,
+                error: CheckError::NotAContradiction
+            })
+        );
+        // 6x - 3y <= 4 is 6x - 3y <= 3, and 6x - 3y = 3 keeps 6x - 3y > 0.
+        assert_eq!(
+            check_tree(&facts, &[true, true], &upper_and_lower(3, 1)),
+            Err(TreeError::Leaf {
+                node: 0,
+                error: CheckError::NotAContradiction
+            })
+        );
+    }
+
+    #[test]
+    fn the_gcd_of_fractions_is_a_fraction() {
+        let r = |n, d| Rational::new(n, d).unwrap();
+        let gcd_of = |coefficients: &[Rational]| {
+            let terms: Vec<(usize, Rational)> = coefficients.iter().map(|&a| (0, a)).collect();
+            coefficient_gcd(&terms)
+        };
+        assert_eq!(gcd_of(&[q(4), q(-6)]), Some(q(2)));
+        assert_eq!(gcd_of(&[q(-4), q(6)]), Some(q(2)));
+        assert_eq!(gcd_of(&[q(-4)]), Some(q(4)));
+        assert_eq!(gcd_of(&[r(2, 3), r(4, 9)]), Some(r(2, 9)));
+        assert_eq!(gcd_of(&[r(1, 2), q(0), r(1, 3)]), Some(r(1, 6)));
+        assert_eq!(gcd_of(&[q(0)]), Some(q(1)));
+        assert_eq!(gcd_of(&[]), Some(q(1)));
+        assert_eq!(gcd_of(&[r(1, 1 << 100), r(1, (1 << 100) + 1)]), None);
     }
 
     #[test]

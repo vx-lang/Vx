@@ -17,7 +17,7 @@ compiles and runs it, and checks that it prints the text below it.
 | Bit-vector solver | `stdlib/std/algo/smt.vx` | Reads SMT-LIB, makes one Boolean variable for each bit, and solves the clauses with the SAT solver. | [bit_vectors.md](bit_vectors.md) |
 | Answer checker | `src/hir/bv_check.rs` | Checks each answer of the bit-vector solver, in vxc. | [bit_vectors.md](bit_vectors.md#how-vxc-checks-an-answer) |
 | Big numbers | `stdlib/std/bigint.vx` | Integers and fractions of any size, for the arithmetic of the next steps. | [bigint.md](bigint.md) |
-| Simplex | `stdlib/std/algo/simplex.vx` | Decides whether linear bounds over the rationals have a solution, or gives a Farkas certificate that shows why not. With integer variables, it searches with branch-and-bound, and the certificate is a tree. | [simplex.md](simplex.md) |
+| Simplex | `stdlib/std/algo/simplex.vx` | Decides whether linear bounds over the rationals have a solution, or gives a Farkas certificate that shows why not. With integer variables, it searches with branch-and-bound and Gomory cuts, and the certificate is a tree. | [simplex.md](simplex.md) |
 | Certificate checker | `src/hir/farkas.rs` | Checks the Farkas certificates of the simplex, and their trees for integers, in vxc. | [simplex.md](simplex.md#farkas-certificates) |
 
 `runtime/vx_solver.vx` makes the bit-vector solver a library with four C functions.
@@ -26,8 +26,8 @@ it.
 
 Today `src/hir/seam.rs` can use the solver, with `VX_SOLVER=vx`. `src/hir/prover.rs` still uses
 z3. It sends integer arithmetic, which needs simplex, branch-and-bound, and a connection between
-simplex and the SAT solver (steps 5 to 7 of #4268). Simplex and branch-and-bound are in, and
-nothing uses them yet.
+simplex and the SAT solver (steps 5 to 7 of #4268). Simplex, branch-and-bound and cuts are in,
+and nothing uses them yet.
 
 ## vxc checks every answer
 
