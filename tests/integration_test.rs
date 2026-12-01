@@ -68,6 +68,7 @@ mod integration_test {
     mod seam_uses_the_vx_solver;
     mod shipped_programs_compile;
     mod smt_answers_pass_the_checker;
+    mod smt_integer_queries_agree_with_z3;
     mod solver_policy_test;
     mod solver_questions_of_raw_pointer_writes;
     // It patches ELF libraries with patchelf, and pocl runs on Linux.

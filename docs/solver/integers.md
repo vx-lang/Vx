@@ -1,0 +1,211 @@
+# std::algo::smt: integer queries
+
+`std::algo::smt` also answers questions about integers with linear arithmetic, the SMT-LIB logic
+`QF_LIA`. These are the questions that `src/hir/prover.rs` asks about contracts and loop
+invariants. The reader and the [bit-blaster](bit_vectors.md) are the same as for bit-vectors. Each
+integer comparison becomes one Boolean variable of the [SAT solver](sat.md). The
+[simplex](simplex.md) checks the comparisons that the SAT solver sets. The source is
+`stdlib/std/algo/smt.vx`.
+
+## What it reads
+
+- **Sorts:** `Int`, with `Bool` and `(_ BitVec n)`.
+- **Constants:** decimal numerals of any size, such as `18446744073709551616` (2^64). A negative
+  number is `(- 5)`.
+- **Int operators:** `+`, `-`, and `*` with a constant on one side. `mod` and `div` by a constant.
+  `ite` with Int branches.
+- **Comparisons:** `<=`, `<`, `>=`, `>`, `=` and `distinct`. Each can have more than two
+  arguments, such as `(<= 0 i n)`.
+- **Commands:** the commands of the bit-vector solver. `get-value` gives an Int name as `5` or
+  `(- 5)`.
+
+`(* x y)` of two names and `(mod x y)` by a name are errors. They are `QF_NIA`, which #4369
+plans.
+
+## Use it
+
+<!-- vx-doctest: run -->
+
+```vx
+import std::algo::smt;
+import std::string;
+import std::vec;
+
+// The bytes of the string literal `s`, without the NUL at its end.
+fn bytes_of(s : *const i8) -> Vec<u8> {
+  let mut out = Vec<u8>::new();
+  let mut i = 0;
+  loop {
+    let b = unsafe { s[i] };
+    if b == 0i8 {
+      break;
+    }
+    out.push(b as u8);
+    i += 1;
+  }
+  return out;
+}
+
+fn main() -> i32 {
+  let mut s = Session::new();
+  let mut out = String::new();
+  s.run(&bytes_of("(set-option :produce-proofs true)
+(set-logic QF_LIA)
+(declare-const i Int)
+(declare-const n Int)
+(push 1)
+(assert (= n (mod (+ i 1) 256)))
+(assert (< n i))
+(check-sat)
+(get-value (i n))
+(pop 1)
+(push 1)
+(assert (<= 0 i))
+(assert (< i n))
+(assert (<= n 10))
+(assert (not (<= (+ i 1) 10)))
+(check-sat)
+(get-proof)
+(pop 1)
+"), &mut out);
+  print!("{}", &out);
+  return 0;
+}
+```
+
+It prints:
+
+```text
+sat
+((i 255)
+ (n 0))
+unsat
+(proof
+(lemma 6 -4 5 -3
+ (leaf (1 4) (1 -5) (1 3)))
+7 0 4 5 3 6 0
+)
+```
+
+- The first query asks for an `i` whose next value, in 8-bit wrapping arithmetic, is below `i`.
+  The answer is `i = 255`, where `(255 + 1) mod 256` is 0.
+- The second query is a loop index: `0 <= i < n <= 10`. It asks whether `i + 1 <= 10` can be
+  false. It cannot, and [The loop](#the-loop) follows this query step by step.
+
+## From terms to atoms
+
+The reader folds constants as it reads. The prover writes wrapping arithmetic as
+`(- (mod (+ x 9223372036854775808) 18446744073709551616) 9223372036854775808)`. When `x` is a
+constant, the reader makes one constant of the whole term. An `ite` whose condition folds to
+`true` or `false` is its branch.
+
+Each `check-sat` then makes clauses, as for bit-vectors. Each Int term is a linear sum of integer
+variables plus a constant. Each comparison is a fact `s <= b`:
+
+| Comparison | Fact |
+|---|---|
+| `(<= a b)` | `a - b <= 0` |
+| `(< a b)` | `a - b <= -1`, because the values are integers |
+| `(>= a b)`, `(> a b)` | `(<= b a)`, `(< b a)` |
+| `(= a b)` | The AND gate of `a - b <= 0` and `a - b >= 0` |
+| `s >= b` | The negation of `s <= b - 1` |
+
+Two rules make equal facts one variable:
+
+- The solver divides a fact by the GCD of its coefficients, and rounds the bound down. So
+  `2x + 2y <= 7` is `x + y <= 3`. This also finds the facts with no integer solution:
+  `(= (* 2 x) 1)` is the AND of `x <= 0` and its negation, which is false.
+- When the coefficient of the lowest variable is below zero, `s <= b` is the negation of
+  `-s <= -b - 1`. So `x >= 0` is the negation of `x <= -1`.
+
+Each fact that remains is an *atom*: one Boolean variable, and a bound on one variable of the
+simplex. That variable is a name, or a row of the simplex for a sum. The atoms `x - y <= 0` and
+`x - y <= -1` share the row of `x - y`.
+
+Two operators add variables and clauses:
+
+- `(mod t k)` and `(div t k)` add the variables `q` and `r`, with `t == k*q + r` and
+  `0 <= r <= |k| - 1`. These are four unit clauses of atoms. `(mod t k)` is `r`, and
+  `(div t k)` is `q`. Two such terms with the same `t` and `k` share `q` and `r`.
+- `(ite c a b)` of Ints adds a variable `v`, with the clauses `c => v == a` and
+  `(not c) => v == b`.
+
+The top of `smt.vx` lists these rules exactly, with the order in which the variables get their
+numbers. The checker in vxc must make the same clauses, so the order is part of the rules.
+
+## The loop
+
+The SAT solver and the simplex take turns:
+
+1. The SAT solver finds values for the Boolean variables, or answers `unsat`.
+1. The simplex gets a bound for each atom. A true atom `s <= b` is the bound `s <= b`, and a false
+   one is `s >= b + 1`.
+1. The simplex searches for integer values inside the bounds, with
+   [branch-and-bound and cuts](simplex.md#integers). When it finds them, the answer is `sat`.
+1. Else its certificate names some of the bounds. Their atoms cannot all have these values, so
+   the negation of each is a new clause, a *lemma*. The loop goes back to step 1.
+
+Each lemma makes the values of step 1 false, so the SAT solver never gives them again. There are
+only finitely many values for the atoms, so the loop ends. `(set-option :rlimit n)` limits the
+steps of the SAT solver and the simplex together. After the limit, the answer is `unknown`.
+
+The second query of the example has four atoms. Variable 1 is true, and the names `i` and `n`
+are variables 0 and 1 of the simplex.
+
+| Assertion | Fact | Clause |
+|---|---|---|
+| `(<= 0 i)` | not atom 2, `i <= -1` | 2: `-2` |
+| `(< i n)` | atom 3, `i - n <= -1` | 3: `3` |
+| `(<= n 10)` | atom 4, `n <= 10` | 4: `4` |
+| `(not (<= (+ i 1) 10))` | not atom 5, `i <= 9` | 5: `-5` |
+
+The unit clauses set each atom. The simplex gets `i >= 0`, `i - n <= -1`, `n <= 10` and
+`i >= 10`. The last three have no solution:
+
+| Weight | Bound | Written as `e <= 0` |
+|---|---|---|
+| 1 | atom 4: `n <= 10` | `n - 10 <= 0` |
+| 1 | not atom 5: `i >= 10` | `10 - i <= 0` |
+| 1 | atom 3: `i - n <= -1` | `i - n + 1 <= 0` |
+| | sum | `1 <= 0` |
+
+The lemma is `-4 5 -3`, clause 6. With clauses 3, 4 and 5, it gives the empty clause, so the
+answer is `unsat`.
+
+## The proof
+
+With `:produce-proofs`, `get-proof` gives the lemmas, and then the [LRAT proof](sat.md#proofs-lrat)
+of the SAT solver. The lemmas are input clauses of the LRAT proof, after the clauses of the
+assertions.
+
+- `(lemma <id> <literals>` starts a lemma. The literals are those of the clause.
+- One line follows for each node of the certificate tree of the simplex, from node 0.
+- `(leaf (<weight> <literal>) ...)` is a [Farkas certificate](simplex.md#farkas-certificates). The
+  literal names an atom: positive for its bound `s <= b`, negative for `s >= b + 1`.
+  `(<weight> split <n>)` is the bound of split node `n` on the path to the leaf.
+- `(split <k> int|cut <below> <above> (<coefficient> <variable>) ...)` is a split of the tree, on
+  a sum over the variables of the simplex.
+
+#4390 plans the check of these proofs in vxc.
+
+## Tests
+
+- `tests/backend/pass/std_algo_smt_integers.vx` has one small query for each operator. Each has
+  one answer that is easy to find by hand. It also checks the proof of a small query, the step
+  limit, a constant above 2^128 in a scope, and the errors.
+- `tests/integration_test/smt_integer_queries_agree_with_z3.rs` runs the 45 queries of
+  `tests/solver/queries/`, which the prover sent to z3 in a run of the test suite. Each answer
+  must be the answer of z3. For each `sat` answer, z3 must accept the values of `get-value`.
+
+## Not yet
+
+- **The check in vxc.** #4390 checks each lemma with its tree, and the LRAT proof against the
+  clauses that vxc makes itself. The Farkas checker of vxc uses `i128` fractions, and the queries
+  have constants as large as 2^128. So the checker needs big numbers too.
+- **The prover.** #4391 sends the queries of `prover.rs` to this solver with `VX_SOLVER=vx`.
+- **Speed.** The simplex sees the atoms only after the SAT solver sets all of them. #4392 checks
+  the bounds during the search of the SAT solver.
+- **Bounds from bounds.** The rows `t - 2^64*q - r == 0` of wrapping arithmetic make the integer
+  search slow. Over the rationals, `q` can take a fraction, so the search branches on `q` many
+  times. The bounds of `t` and `r` often fix `q` to one integer, but the simplex does not find
+  bounds that way yet. #4392 tracks it.

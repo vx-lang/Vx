@@ -7,7 +7,8 @@ with [`std::algo::sat`](sat.md). The source is `stdlib/std/algo/smt.vx`.
 
 ## What it reads
 
-The SMT-LIB logic is `QF_BV`: bit-vectors, with no quantifiers.
+The SMT-LIB logic is `QF_BV`: bit-vectors, with no quantifiers. The same session also reads
+integer queries, `QF_LIA`, which [integers.md](integers.md) describes.
 
 - **Commands:** `declare-const`, `declare-fun` and `define-fun` with no parameters, `assert`,
   `push`, `pop`, `check-sat`, `get-value` of names, `get-proof`, `set-logic`, `set-option`,

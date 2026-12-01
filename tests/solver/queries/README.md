@@ -4,8 +4,9 @@ Each file here is a query that `src/hir/prover.rs` sent to z3 during a run of th
 first line gives the answer of z3: `(set-info :status sat)` or `(set-info :status unsat)`. The name
 of the file is a hash of the query.
 
-They are tests for the integer solver written in Vx. Each answer of the solver must be the
-answer of z3, or `unknown`.
+They are tests for the integer solver written in Vx.
+`tests/integration_test/smt_integer_queries_agree_with_z3.rs` runs each of them. The answer of the
+solver must be the answer of z3, and z3 must accept the values of each `sat` answer.
 
 ## Make a new sample
 
