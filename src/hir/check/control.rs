@@ -596,6 +596,41 @@ impl<'a> TypeChecker<'a> {
         ty
     }
 
+    /// Ends the borrows made since `before` by `tested`, the value that a `match` tests, of type
+    /// `ty`. An arm can use a reference in that value, as in `match get(&s) { Held::R(r) => .. }`.
+    /// The `match` drops a temporary of it, as in `match make(&v).first()`, after the arms. So
+    /// the borrows end only when neither can hold a reference.
+    fn end_borrows_of_a_tested_value(
+        &mut self,
+        tested: &Expr,
+        ty: &Type,
+        before: &HashMap<crate::symbol::Symbol, Vec<crate::hir::env::BorrowRecord>>,
+    ) {
+        if self.type_can_hold_reference(ty) {
+            return;
+        }
+        let mut made = Vec::new();
+        crate::syntax::visit_expr(tested, &mut |e| {
+            if matches!(e, Expr::FunctionCall(_) | Expr::StructInit(_)) {
+                made.push(self.check_expr_type_probe(e));
+            }
+        });
+        if made.iter().any(|t| self.drop_reads_a_reference(t)) {
+            return;
+        }
+        // The variable of `let x = match ..` gets the value of an arm, not this value. A statement
+        // in this value can give a borrow only to a variable that exists and can hold one.
+        if let Some(target) = self.current_assignment_target.clone() {
+            if !self
+                .lookup(&target)
+                .is_some_and(|(t, _)| self.type_can_hold_reference(t))
+            {
+                self.borrow.forget_new_borrows_of(&target, before);
+            }
+        }
+        self.end_unheld_borrows_since(before);
+    }
+
     pub(crate) fn check_if_expr(&mut self, expr: &mut Expr, consume: bool) -> Type {
         let unused = std::mem::replace(&mut self.value_unused, false);
         let if_expr = match expr {
@@ -1502,6 +1537,7 @@ impl<'a> TypeChecker<'a> {
                     }
                     arm_uses.extend(uses);
                 }
+                let borrows_before_head = self.borrow.snapshot();
                 let expr_ty = self.check_head_of_branches(arm_uses, |c| {
                     if place {
                         c.check_expr_type_flag(match_expr, false)
@@ -1510,6 +1546,7 @@ impl<'a> TypeChecker<'a> {
                     }
                 });
                 self.check_frame_escape_of_a_condition(match_expr);
+                self.end_borrows_of_a_tested_value(match_expr, &expr_ty, &borrows_before_head);
                 // A `match` on a reference moves nothing. Its names are parts of a value that
                 // someone else owns, and so are the names of a `match` on one of them.
                 self.warn_wait_again_after_cancel(&expr_ty, arms);
