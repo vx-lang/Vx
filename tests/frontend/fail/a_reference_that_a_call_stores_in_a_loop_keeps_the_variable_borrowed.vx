@@ -1,0 +1,131 @@
+//===- a_reference_that_a_call_stores_in_a_loop_keeps_the_variable_borrowed.vx - Vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// In one pass of a loop, a call stores a reference to a variable in `h`. The next pass changes
+// that variable while `h` still holds the reference, so the change is an error.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+
+struct Holder {
+  r : &i64,
+}
+
+struct Number {
+  n : i64,
+}
+
+struct Wrapped {
+  value : &i64,
+}
+
+fn keep(h : &mut Holder, x : &i64) -> bool {
+  h.r = x;
+  return true;
+}
+
+fn keep_wrapped(h : &mut Holder, w : Wrapped) -> bool {
+  h.r = w.value;
+  return true;
+}
+
+impl Number {
+  fn save_in(self : &Number, h : &mut Holder) -> bool {
+    h.r = &self.n;
+    return true;
+  }
+
+  fn view(self : &Number) -> &i64 {
+    return &self.n;
+  }
+}
+
+// `save_in` takes `&self`, and stores a reference to its receiver `n` in `h`.
+fn a_method_that_stores_a_reference_to_its_receiver() -> i64 {
+  let zero = 0i64;
+  let mut n = Number {
+    n : 1i64
+  };
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:7: `n.n` is assigned while it is borrowed
+    n.n = 7i64;
+    if i == 0 {
+      n.save_in(&mut h);
+    }
+  }
+  return *h.r;
+}
+
+fn a_reference_inside_a_struct_argument() -> i64 {
+  let zero = 0i64;
+  let mut n = Number {
+    n : 1i64
+  };
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:7: `n.n` is assigned while it is borrowed
+    n.n = 7i64;
+    if i == 0 {
+      keep_wrapped(&mut h, Wrapped {
+        value : n.view()
+      });
+    }
+  }
+  return *h.r;
+}
+
+// The body ends in `break`, but the `continue` starts a next pass after the call.
+fn a_call_before_a_continue_in_a_loop_that_ends_in_break() -> i64 {
+  let zero = 0i64;
+  let mut x = 1i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:5: `x` is assigned while it is borrowed
+    x = 7i64;
+    if i == 0 {
+      keep(&mut h, &x);
+      continue;
+    }
+    break;
+  }
+  return *h.r;
+}
+
+// `h` gets a new value at the end of the pass, but the `continue` skips it after the call.
+fn a_call_before_a_continue_that_skips_the_new_value() -> i64 {
+  let zero = 0i64;
+  let mut x = 1i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:5: `x` is assigned while it is borrowed
+    x = 7i64;
+    keep(&mut h, &x);
+    if i == 0 {
+      continue;
+    }
+    h = Holder {
+      r : &zero
+    };
+  }
+  return *h.r;
+}
+
+fn main() -> i32 {
+  println!("{}", a_method_that_stores_a_reference_to_its_receiver());
+  println!("{}", a_reference_inside_a_struct_argument());
+  println!("{}", a_call_before_a_continue_in_a_loop_that_ends_in_break());
+  println!("{}", a_call_before_a_continue_that_skips_the_new_value());
+  return 0;
+}

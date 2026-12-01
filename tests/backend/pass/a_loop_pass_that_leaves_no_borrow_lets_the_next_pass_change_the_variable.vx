@@ -1,0 +1,131 @@
+//===- a_loop_pass_that_leaves_no_borrow_lets_the_next_pass_change_the_variable.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Each loop below makes a call with `&x` and then changes `x` in the next pass. No reference to
+// `x` from one pass reaches the next pass, so each loop compiles.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}a number made from a reference: 21{{$}}
+// CHECK-NEXT: {{^}}a holder that gets a new value later in the pass: 0{{$}}
+// CHECK-NEXT: {{^}}a store only in the pass that leaves the loop: 1{{$}}
+// CHECK-NEXT: {{^}}a holder declared in the loop: 0{{$}}
+// CHECK-NEXT: {{^}}a variable declared in the loop: 12{{$}}
+struct Holder {
+  r : &i64,
+}
+
+struct Plain {
+  n : i64,
+}
+
+fn keep(h : &mut Holder, x : &i64) -> bool {
+  h.r = x;
+  return true;
+}
+
+fn add(h : &mut Holder, n : i64) -> i64 {
+  return *h.r + n;
+}
+
+fn times_two(x : &i64) -> i64 {
+  return 2i64 * *x;
+}
+
+fn twice<T>(x : T) -> T {
+  return x + x;
+}
+
+fn a_number_made_from_a_reference() -> i64 {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut x = 0i64;
+  let mut sum = 0i64;
+  for i in 0..3 {
+    x = 3i64;
+    sum = sum + add(&mut h, times_two(&x) + 1i64);
+  }
+  return sum;
+}
+
+fn a_holder_that_gets_a_new_value_later_in_the_pass() -> i64 {
+  let zero = 0i64;
+  let mut x = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    x = 7i64;
+    keep(&mut h, &x);
+    h = Holder {
+      r : &zero
+    };
+  }
+  return *h.r;
+}
+
+fn a_store_only_in_the_pass_that_leaves_the_loop() -> i64 {
+  let zero = 0i64;
+  let mut x = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    x = 1i64;
+    if i == 1 {
+      keep(&mut h, &x);
+      break;
+    }
+  }
+  return *h.r;
+}
+
+fn a_holder_declared_in_the_loop() -> i64 {
+  let zero = 0i64;
+  let mut x = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    x = 7i64;
+    if i == 0 {
+      let mut h = Holder {
+        r : &zero
+      };
+      keep(&mut h, &x);
+    }
+  }
+  return *h.r;
+}
+
+// `twice(x)` takes the `x` of the loop, an `i64`, not the `Plain` from before the loop.
+fn a_variable_declared_in_the_loop() -> i64 {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let x = Plain {
+    n : 0i64
+  };
+  let mut sum = x.n;
+  for i in 0..3 {
+    let x = 2i64;
+    sum = sum + add(&mut h, twice(x));
+  }
+  return sum;
+}
+
+fn main() -> i32 {
+  println!("a number made from a reference: {}", a_number_made_from_a_reference());
+  println!("a holder that gets a new value later in the pass: {}", a_holder_that_gets_a_new_value_later_in_the_pass());
+  println!("a store only in the pass that leaves the loop: {}", a_store_only_in_the_pass_that_leaves_the_loop());
+  println!("a holder declared in the loop: {}", a_holder_declared_in_the_loop());
+  println!("a variable declared in the loop: {}", a_variable_declared_in_the_loop());
+  return 0;
+}

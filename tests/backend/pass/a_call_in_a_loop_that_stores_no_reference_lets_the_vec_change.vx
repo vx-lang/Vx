@@ -7,7 +7,8 @@
 //===----------------------------------------------------------------------===//
 // Each loop below makes a call that cannot store a reference to a variable from before the loop.
 // So the next pass can change that variable, and the loop compiles. The value is a number, the
-// parameter says `!keeps`, `h` is passed as `&h`, or the `&mut` points at a `Vec<i64>`.
+// parameter says `!keeps`, `h` is passed as `&h` or to `&self`, or the `&mut` points at a
+// `Vec<i64>`.
 //
 // RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 // RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
@@ -16,6 +17,8 @@
 // CHECK-NEXT: {{^}}a parameter that says !keeps: 15{{$}}
 // CHECK-NEXT: {{^}}a holder passed as &h: 15{{$}}
 // CHECK-NEXT: {{^}}numbers behind a &mut parameter: 6{{$}}
+// CHECK-NEXT: {{^}}a method that takes &self: 15{{$}}
+// CHECK-NEXT: {{^}}a method whose parameter says !keeps: 15{{$}}
 import std::vec;
 
 struct Holder {
@@ -45,6 +48,14 @@ fn mark(seen : &mut Vec<i64>, x : i64, log : &mut Vec<i64>) -> bool {
 }
 
 impl Holder {
+  fn add_to_own(self : &Holder, x : &i64) -> i64 {
+    return *self.r + *x;
+  }
+
+  fn add_without_keeping(self : &mut Holder, x : &i64) -> i64 ensures !keeps(x) {
+    return *self.r + *x;
+  }
+
   fn length_if_zero(self : &mut Holder, n : i32) -> i32 {
     if *self.r == 0i64 {
       return n;
@@ -126,6 +137,34 @@ fn numbers_behind_a_mut_parameter(seen : &mut Vec<i64>) -> i64 {
   return log.get(0);
 }
 
+fn a_method_that_takes_shared_self() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let h = Holder {
+    r : &zero
+  };
+  let mut total = 0i64;
+  for i in 0..3 {
+    v.push(6i64);
+    total = total + h.add_to_own(v.get_ref(0));
+  }
+  return total;
+}
+
+fn a_method_whose_parameter_says_not_kept() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut total = 0i64;
+  for i in 0..3 {
+    v.push(6i64);
+    total = total + h.add_without_keeping(v.get_ref(0));
+  }
+  return total;
+}
+
 fn main() -> i32 {
   println!("a number from a function call: {}", a_number_from_a_function_call());
   println!("a number from a method call: {}", a_number_from_a_method_call());
@@ -133,5 +172,7 @@ fn main() -> i32 {
   println!("a holder passed as &h: {}", a_holder_passed_as_a_shared_reference());
   let mut seen = Vec<i64>::new();
   println!("numbers behind a &mut parameter: {}", numbers_behind_a_mut_parameter(&mut seen));
+  println!("a method that takes &self: {}", a_method_that_takes_shared_self());
+  println!("a method whose parameter says !keeps: {}", a_method_whose_parameter_says_not_kept());
   return 0;
 }
