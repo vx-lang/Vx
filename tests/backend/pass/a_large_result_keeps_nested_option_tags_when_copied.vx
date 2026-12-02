@@ -1,3 +1,10 @@
+//===- a_large_result_keeps_nested_option_tags_when_copied.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
 // A large error keeps its fields through a return, `?`, and a copy.
 // Each input prints the original and its copy. Both optional fields use Some and None.
 // RUN: vxc %s -O0 2>&1 | FileCheck %s --implicit-check-not=Error
