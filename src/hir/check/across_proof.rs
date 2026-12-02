@@ -986,20 +986,15 @@ impl Proof<'_> {
             ),
             // The rest hold only expressions.
             _ => {
-                let mut subs: Vec<Expr> = Vec::new();
-                crate::syntax::visit_expr(e, &mut |s| {
-                    if !std::ptr::eq(s, e) {
-                        subs.push(s.clone());
+                let mut operands: Vec<&Expr> = Vec::new();
+                crate::syntax::visit_expr_pruned(e, &mut |s| {
+                    if std::ptr::eq(s, e) {
+                        return true;
                     }
+                    operands.push(s);
+                    false
                 });
-                // Only the direct operands: `visit_expr` also yields what they hold.
-                let mut direct: Vec<Expr> = Vec::new();
-                for s in subs {
-                    if !direct.iter().any(|d| contains(d, &s)) {
-                        direct.push(s);
-                    }
-                }
-                for s in &direct {
+                for s in operands {
                     self.expr(s);
                 }
             }
@@ -1767,11 +1762,4 @@ fn what(e: &Expr) -> &'static str {
         Expr::ComptimeBlock(_) => "a `comptime` block",
         _ => "a derivative",
     }
-}
-
-/// Whether `inner` is inside `outer`.
-fn contains(outer: &Expr, inner: &Expr) -> bool {
-    let mut found = false;
-    crate::syntax::visit_expr(outer, &mut |e| found |= e == inner);
-    found
 }
