@@ -1579,6 +1579,11 @@ impl<'a> TypeChecker<'a> {
                 }
             }
         }
+        // A range is two numbers, so the borrows that its ends made, as in `0..v[i].len()`, end
+        // before the body. An iterator can point into what it walks, so its borrows last.
+        if !self.type_can_hold_reference(&iterable_ty) {
+            self.end_unheld_borrows_since(&borrows_before_iterable);
+        }
         let iterable_borrows = self.borrow.added_since(&borrows_before_iterable);
         let outer_depth = self.scopes.len();
         self.push_releasing_scope();
