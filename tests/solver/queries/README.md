@@ -6,13 +6,15 @@ of the file is a hash of the query.
 
 They are tests for the integer solver written in Vx.
 `tests/integration_test/smt_integer_queries_agree_with_z3.rs` runs each of them. The answer of the
-solver must be the answer of z3, and z3 must accept the values of each `sat` answer.
+solver must be the answer of z3, and vxc and z3 must accept the values of each `sat` answer.
 
 ## Make a new sample
 
 `VX_SOLVER_QUERIES=<folder>` makes vxc write each query of the prover to `<folder>/<hash>.smt2`.
 It also adds one line for each call to `<folder>/calls.txt`: the hash, the answer of z3, and the
-microseconds that z3 took. A script then copies a sample of the `QF_LIA` queries to this folder:
+microseconds that z3 took. With `VX_SOLVER=vx`, the solver written in Vx answers each `QF_LIA`
+query, so make the sample without it. A script then copies a sample of the `QF_LIA` queries to this
+folder:
 
 ```bash
 VX_SOLVER_QUERIES=/tmp/queries cargo test

@@ -452,71 +452,24 @@ impl Solver {
         }
     }
 
-    /// The solver written in Vx answers the commands of `body` before its `check-sat`. vxc then
-    /// checks the answer: for `sat`, the values of every name in scope, and for `unsat`, the LRAT
-    /// proof against the clauses of its own bit-blaster. An answer that does not pass is an
-    /// error, so the obligation is reported as not verified.
-    ///
-    /// One call sends the obligation, `check-sat`, `get-value` of every name, `get-proof` and
-    /// `pop`. One of `get-value` and `get-proof` gives an error, because it does not fit the
-    /// answer.
+    /// The solver written in Vx answers the commands of `body` before its `check-sat`, and vxc
+    /// checks the answer (`vx_solver::Session::check`). An answer that does not pass is an error,
+    /// so the obligation is reported as not verified.
     fn query_vx(
         session: &mut crate::hir::vx_solver::Session,
         body: &str,
     ) -> Result<(bool, String), String> {
-        use crate::hir::smt_check;
+        use crate::hir::vx_solver::Answer;
         let Some((commands, _)) = body.split_once("(check-sat)") else {
             return Err("a seam obligation has no check-sat".into());
         };
-        // The commands in the session, as the checker reads them.
-        let in_scope = format!("{PREAMBLE}{VX_PREAMBLE}(push 1)\n{commands}");
-        let query = smt_check::Query::parse(&in_scope)
-            .map_err(|e| format!("vxc could not read its own query: {e}"))?;
-        let names: Vec<&str> = query.names().collect();
-        let reply = session.run(&format!(
-            "(push 1)\n{commands}(check-sat)\n(get-value ({}))\n(get-proof)\n(pop 1)\n",
-            names.join(" ")
-        ));
-        let blocks = reply_blocks(&reply);
-        let [answer, values, proof] = blocks.as_slice() else {
-            return Err(format!(
-                "the solver written in Vx gave an unexpected reply: {reply}"
-            ));
-        };
-        match *answer {
-            "sat\n" => query
-                .check_values(values)
-                .map_err(|e| {
-                    format!(
-                        "the solver written in Vx answered sat, and its values do not pass the \
-                         check of vxc: {e:?}"
-                    )
-                })
-                .map(|()| {
-                    let model: Vec<&str> = values.lines().map(str::trim).collect();
-                    (true, model.join(" "))
-                }),
-            "unsat\n" => {
-                let steps = proof
-                    .strip_prefix("(proof\n")
-                    .and_then(|p| p.strip_suffix(")\n"))
-                    .ok_or_else(|| {
-                        format!("the solver written in Vx answered unsat, with no proof: {proof}")
-                    })?;
-                query
-                    .check_proof(steps)
-                    .map_err(|e| {
-                        format!(
-                            "the solver written in Vx answered unsat, and its proof does not \
-                             pass the check of vxc: {e:?}"
-                        )
-                    })
-                    .map(|()| (false, String::new()))
+        match session.check(&format!("{PREAMBLE}{VX_PREAMBLE}"), commands)? {
+            Answer::Sat(values) => {
+                let model: Vec<&str> = values.lines().map(str::trim).collect();
+                Ok((true, model.join(" ")))
             }
-            other => Err(format!(
-                "the solver written in Vx answered {}",
-                other.trim()
-            )),
+            Answer::Unsat => Ok((false, String::new())),
+            Answer::Unknown => Err("the solver written in Vx answered unknown".into()),
         }
     }
 
@@ -588,38 +541,6 @@ impl Solver {
             Verdict::Accept
         })
     }
-}
-
-/// The replies in `text`, one for each command that gives one: `sat`, `unsat` or `unknown` on a
-/// line, or the lines up to the one where the parentheses close. A parenthesis in a string, as in
-/// the message of an error, does not count.
-fn reply_blocks(text: &str) -> Vec<&str> {
-    let mut blocks = Vec::new();
-    let mut start = 0;
-    let mut depth = 0i32;
-    let mut in_string = false;
-    for (i, b) in text.bytes().enumerate() {
-        match b {
-            b'"' => in_string = !in_string,
-            _ if in_string => {}
-            b'(' => depth += 1,
-            b')' => depth -= 1,
-            b'\n' if depth <= 0 => {
-                if text[start..i].trim().is_empty() {
-                    start = i + 1;
-                } else {
-                    blocks.push(&text[start..=i]);
-                    start = i + 1;
-                }
-                depth = 0;
-            }
-            _ => {}
-        }
-    }
-    if !text[start..].trim().is_empty() {
-        blocks.push(&text[start..]);
-    }
-    blocks
 }
 
 impl Default for Solver {
@@ -948,7 +869,7 @@ mod tests {
                     names.join(" ")
                 ));
                 let t2 = std::time::Instant::now();
-                let blocks = reply_blocks(&reply);
+                let blocks = crate::hir::vx_solver::reply_blocks(&reply);
                 if blocks[0] == "sat\n" {
                     q.check_values(blocks[1]).unwrap();
                 } else {
@@ -981,23 +902,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn a_reply_splits_into_one_block_for_each_command() {
-        let reply = "sat\n((tag_x #b11)\n (val_x #x00))\n(error \"line 4: expected (\")\n";
-        assert_eq!(
-            reply_blocks(reply),
-            vec![
-                "sat\n",
-                "((tag_x #b11)\n (val_x #x00))\n",
-                "(error \"line 4: expected (\")\n"
-            ]
-        );
-        let reply = "unsat\n(error \"line 3: get-value needs a check-sat that answered sat\")\n\
-                     (proof\n3 0 1 2 0\n)\n";
-        assert_eq!(reply_blocks(reply).len(), 3);
-        assert_eq!(reply_blocks(reply)[2], "(proof\n3 0 1 2 0\n)\n");
     }
 
     #[test]

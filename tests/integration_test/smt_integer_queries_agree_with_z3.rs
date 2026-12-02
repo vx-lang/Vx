@@ -8,9 +8,9 @@
 //
 // std::algo::smt answers each integer query in tests/solver/queries/ and its folder slow/. The
 // prover (src/hir/prover.rs) sent these queries to z3 in a run of the test suite. Each answer must
-// be the answer of z3 in the first line of the file. For each `sat` answer, z3 must accept the
-// values of `get-value`. For each `unsat` answer, the checker of vxc (src/hir/smt_check.rs) must
-// accept the proof of `get-proof`.
+// be the answer of z3 in the first line of the file. For each `sat` answer, the checker of vxc
+// (src/hir/smt_check.rs) and z3 must accept the values of `get-value`. For each `unsat` answer, the
+// checker must accept the proof of `get-proof`.
 //
 //===----------------------------------------------------------------------===//
 
@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use vxc::hir::smt_check::check_unsat;
+use vxc::hir::smt_check::{check_sat, check_unsat};
 
 /// One query of the sample: its file name, the answer of z3, its text, and its names.
 struct Query {
@@ -241,8 +241,16 @@ fn the_integer_solver_gives_the_answers_of_z3_on_the_queries_of_the_prover() {
     let mut sat = 0;
     for (q, reply) in queries.iter().zip(&replies) {
         assert_eq!(reply.answer, q.expected, "{}:\n{}", q.name, q.text);
+        let commands = &q.text[..q.text.find("(check-sat)").expect("no check-sat")];
         if reply.answer == "sat" {
             sat += 1;
+            assert_eq!(
+                check_sat(commands, &reply.values),
+                Ok(()),
+                "{}: vxc does not accept the values\n{}",
+                q.name,
+                reply.values
+            );
             if !q.names.is_empty() {
                 assert!(
                     z3_accepts(&q.text, &reply.values),
@@ -252,7 +260,6 @@ fn the_integer_solver_gives_the_answers_of_z3_on_the_queries_of_the_prover() {
                 );
             }
         } else {
-            let commands = &q.text[..q.text.find("(check-sat)").expect("no check-sat")];
             let steps = reply
                 .proof
                 .strip_prefix("(proof\n")
