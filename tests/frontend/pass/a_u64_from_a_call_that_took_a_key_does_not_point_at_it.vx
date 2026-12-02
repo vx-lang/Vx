@@ -10,7 +10,7 @@
 // A call that is given a reference to a key can return a u64. That result cannot
 // hold a reference, so it does not point at the key. After grow, put_new hashes
 // the key again and stores map_tag(h) as u8 through self. A map whose keys hold
-// a reference must still allow that store (#4428).
+// a reference must still allow that store.
 
 import std::vec;
 

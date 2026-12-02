@@ -99,14 +99,23 @@ impl<'a> TypeChecker<'a> {
         };
         let Some(depth) = local_depth else {
             // `r = p` makes `r` point wherever `p` does now; a stale "local" would
-            // refuse a later `return r` that is fine.
+            // refuse a later `return r` that is fine. Only a type that can hold a
+            // reference keeps that provenance. A u64 from a call that took a key
+            // does not: the let path already checks this, and a store must too.
+            // A type the checker cannot see into is treated as if it could.
             if let Expr::Identifier(id) = lhs {
-                match provenance {
-                    Some(p) => {
-                        self.borrow.ref_provenance.insert(id.name.clone(), p);
-                    }
-                    None => {
-                        self.borrow.ref_provenance.remove(&id.name);
+                if self.type_is_visible_for_escape(&stored_ty)
+                    && !self.type_can_hold_reference(&stored_ty)
+                {
+                    self.borrow.ref_provenance.remove(&id.name);
+                } else {
+                    match provenance {
+                        Some(p) => {
+                            self.borrow.ref_provenance.insert(id.name.clone(), p);
+                        }
+                        None => {
+                            self.borrow.ref_provenance.remove(&id.name);
+                        }
                     }
                 }
             }
@@ -801,10 +810,18 @@ impl<'a> TypeChecker<'a> {
                     _ => Type::Unknown,
                 }
             }
-            // A cast's type is the type it names. Missing this, an integer cast
-            // was Unknown, and the escape gate treated it as if it could hold a
-            // reference (#4428).
-            Expr::AsCast(c) => c.target_ty.clone(),
+            // A cast's type is the type it names, when the checker can see into
+            // that type. An integer cast is not Unknown, so it does not count as
+            // a value that can hold a reference. A name the checker cannot find,
+            // such as an alias or Self, stays Unknown, so the escape gate stays
+            // conservative.
+            Expr::AsCast(c) => {
+                if self.type_is_visible_for_escape(&c.target_ty) {
+                    c.target_ty.clone()
+                } else {
+                    Type::Unknown
+                }
+            }
             // A call to a function the checker has resolved: its declared return type.
             Expr::FunctionCall(fc) => {
                 if let Some(f) = self.env.functions.get(&fc.name) {

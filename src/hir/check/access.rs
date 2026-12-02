@@ -2414,15 +2414,6 @@ impl<'a> TypeChecker<'a> {
         expr: &Expr,
     ) -> Option<crate::hir::env::RefProvenance> {
         use crate::hir::env::RefProvenance;
-        // A value whose type cannot hold a reference does not point at anything. A
-        // u64 from a call given a key reference is one: the type is known, and an
-        // integer cannot hold a reference. Without this, the call kept the
-        // provenance of that key, and a later integer cast (whose type the probe
-        // used to miss) was refused as if it could be stored through self (#4428).
-        let ty = self.check_expr_type_probe(expr);
-        if !matches!(ty, Type::Unknown) && !self.type_can_hold_reference(&ty) {
-            return None;
-        }
         match expr {
             // `&base` / `&base.field`: a fresh borrow. It is safe to return only when it reborrows
             // *through* a caller-owned reference parameter (e.g. `&m.slot` for `m: &Map`).
@@ -2634,6 +2625,37 @@ impl<'a> TypeChecker<'a> {
         stmts: &[Statement],
     ) -> Option<crate::hir::env::RefProvenance> {
         Self::join_provenances(self.block_value_provenance(stmts))
+    }
+
+    /// True when the checker can see into `ty` well enough to decide whether it
+    /// holds a reference. A name it cannot find, such as an alias or `Self`, is
+    /// not visible; the escape gate should treat those as `Unknown`.
+    pub(crate) fn type_is_visible_for_escape(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Struct(name, _) | Type::Enum(name, _) => {
+                let base = name.split('<').next().unwrap_or(name);
+                name.starts_with("Closure")
+                    || self.env.structs.contains_key(base)
+                    || self
+                        .mono
+                        .generated_structs
+                        .iter()
+                        .any(|s| s.name.as_ref() == base)
+                    || self.env.enums.contains_key(base)
+            }
+            Type::GenericInstance(base, args) => {
+                self.type_is_visible_for_escape(base)
+                    && args.iter().all(|a| self.type_is_visible_for_escape(a))
+            }
+            Type::Pointer(inner, ..)
+            | Type::Pinned(inner, _)
+            | Type::Verified(inner)
+            | Type::Distinct(inner)
+            | Type::DisjointRanges(inner)
+            | Type::Ref(inner, _)
+            | Type::Borrow { inner, .. } => self.type_is_visible_for_escape(inner),
+            _ => true,
+        }
     }
 
     /// Could a value of type `ty` hold a reference into a stack frame? This is the gate for
