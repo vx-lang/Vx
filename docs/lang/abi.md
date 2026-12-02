@@ -362,9 +362,11 @@ CUDA backend (`runtime/cuda_dispatch.cpp`). These rules hold for such a call:
 - **Context.** Vx uses the primary context of each GPU, the one that the CUDA runtime API uses.
   Make it current (`cuDevicePrimaryCtxRetain`, then `cuCtxSetCurrent`) and allocate in it. Vx
   stops the program with a message when it finds another context current.
-- **GPU.** A spawn on a GPU topology of a machine file (`arch: nvptx64`) runs on the GPU whose
-  context is current on the calling thread. With no context current, it runs on GPU 0. Its
-  memory is on the same GPU. `Topology::GPU[k]` always runs on GPU k.
+- **GPU.** The first use of a GPU topology of a machine file (`arch: nvptx64`) in a process
+  chooses its GPU: the GPU whose context is current on the calling thread, or GPU 0 when no
+  context is current. Every later spawn and allocation on that topology uses the same GPU, on
+  every thread. So make the context of GPU r current before the first call to Vx.
+  `Topology::GPU[k]` always runs on GPU k.
 - **Stream.** By default, each Vx launch and copy goes on the legacy default stream, and a
   launch does not wait for the GPU (#25). Work of the host program on the legacy default stream,
   on the per-thread default stream, or on a blocking stream is ordered with Vx's. Work on a
@@ -400,7 +402,7 @@ CUDA backend (`runtime/cuda_dispatch.cpp`). These rules hold for such a call:
 
 A job runs one process per GPU, for example with `CUDA_VISIBLE_DEVICES=<rank>`. Each process
 is one rank. When every process sees all the GPUs, rank r makes the primary context of GPU r
-current (§3.6). The dispatch library has these C functions (`runtime/vx_collective.h`):
+current before its first call to Vx (§3.6). The dispatch library has these C functions (`runtime/vx_collective.h`):
 
 | Function | What it does |
 |---|---|
