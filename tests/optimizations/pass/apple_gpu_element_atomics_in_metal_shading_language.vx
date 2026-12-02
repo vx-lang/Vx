@@ -1,7 +1,7 @@
 // The MSL that vxc writes for the 32-bit element atomics of `core::sync::atomic` on the Apple GPU
 // (`fleet/m4-uma.vx`). Metal atomics take only `memory_order_relaxed`. Vx makes each Relaxed read
-// an Acquire read (docs/lang/semantics.md, section 2.5), so an acquire fence follows each atomic
-// that reads. With `-fweak-relaxed-atomics`, no fence follows. The CHECK lines hold for both code
+// an Acquire read (docs/lang/semantics.md, section 2.5), so a fence follows each atomic that
+// reads. With `-fweak-relaxed-atomics`, no fence follows. The CHECK lines hold for both code
 // generators. The test needs no GPU.
 //
 // RUN: vxc %s --host default --machine fleet/m4-uma.vx --emit-msl -o %t.metal
