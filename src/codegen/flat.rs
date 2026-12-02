@@ -2130,7 +2130,10 @@ fn string_globals_named_in(text: &str) -> std::collections::HashSet<usize> {
         let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
         // A whole name ends with its closing quote.
         if digits > 0 && rest.as_bytes().get(digits) == Some(&b'"') {
-            named.insert(rest[..digits].parse().expect("only digits"));
+            // A number in inline MLIR can be too large for usize.
+            if let Ok(n) = rest[..digits].parse() {
+                named.insert(n);
+            }
         }
     }
     named
@@ -3157,9 +3160,11 @@ mod tests {
     use std::sync::Arc;
 
     /// Only a whole name `@".str.<n>"` counts, with all of its digits and its closing quote.
+    /// The scan ignores numbers too large for usize.
     #[test]
     fn string_globals_named_in_reads_whole_names() {
-        let text = r#"%a = llvm.mlir.addressof @".str.12" : !llvm.ptr
+        let text = r#"@".str.99999999999999999999999"
+%a = llvm.mlir.addressof @".str.12" : !llvm.ptr
 %b = llvm.mlir.addressof @".str.3" : !llvm.ptr
 %c = llvm.mlir.addressof @".str.3" : !llvm.ptr
 @".str." @".str.x" @".str.7"#;

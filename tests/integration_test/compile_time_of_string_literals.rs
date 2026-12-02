@@ -47,8 +47,7 @@ fn forty_thousand_string_literals_generate_code_in_seconds() {
         "vxc failed on the program:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    // About 4 s in a test build. The old search took 78 s. The limit leaves room for a slow,
-    // busy machine.
+    // The limit leaves room for a slow, busy machine.
     assert!(
         took < Duration::from_secs(30),
         "{LINES} string literals took {took:?} to compile"
