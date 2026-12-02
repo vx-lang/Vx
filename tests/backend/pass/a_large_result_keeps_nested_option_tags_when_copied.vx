@@ -1,0 +1,95 @@
+//===- a_large_result_keeps_nested_option_tags_when_copied.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A large error keeps its fields through a return, `?`, and a copy.
+// Each input prints the original and its copy. Both optional fields use Some and None.
+// RUN: vxc %s -O0 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s -O3 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen -O0 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen -O3 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK-COUNT-4: {{^}}ok 100{{$}}
+// CHECK-COUNT-4: {{^}}ok 101{{$}}
+// CHECK-COUNT-4: {{^}}ok 102{{$}}
+// CHECK-COUNT-2: {{^}}error 2 3 -1 7 end{{$}}
+// CHECK-COUNT-2: {{^}}error 3 3 5 -1 set{{$}}
+// CHECK-COUNT-2: {{^}}error 2 4 -1 7 end{{$}}
+// CHECK-COUNT-2: {{^}}error 3 4 5 -1 set{{$}}
+// CHECK-COUNT-2: {{^}}error 2 5 -1 7 end{{$}}
+// CHECK-COUNT-2: {{^}}error 3 5 5 -1 set{{$}}
+
+import core::option;
+import core::result;
+
+struct BigError {
+  kind: i32,
+  offset: u64,
+  column: Option<i32>,
+  page: Option<i32>,
+  reason: *const i8,
+}
+impl Copy for BigError {}
+
+fn fail(n: u64, column_set: bool) -> Result<u64, BigError> {
+  if n > 2u64 {
+    if column_set {
+      return Result<u64, BigError>::Err(BigError {
+        kind: 3, offset: n, column: Option<i32>::Some(5), page: Option<i32>::None(), reason: "set"
+      });
+    }
+    return Result<u64, BigError>::Err(BigError {
+      kind: 2, offset: n, column: Option<i32>::None(), page: Option<i32>::Some(7), reason: "end"
+    });
+  }
+  return Result<u64, BigError>::Ok(n);
+}
+
+fn pass_on(n: u64, column_set: bool) -> Result<u64, BigError> {
+  let value = fail(n, column_set)?;
+  return Result<u64, BigError>::Ok(value + 100u64);
+}
+
+fn show(value: Result<u64, BigError>) -> void {
+  match value {
+    Result<u64, BigError>::Ok(n) => {
+      println!("ok {}", n);
+    }
+    Result<u64, BigError>::Err(error) => {
+      let column = match error.column {
+        Option<i32>::Some(n) => {
+          n
+        },
+        Option<i32>::None => {
+          -1
+        },
+      };
+      let page = match error.page {
+        Option<i32>::Some(n) => {
+          n
+        },
+        Option<i32>::None => {
+          -1
+        },
+      };
+      println!("error {} {} {} {} {}", error.kind, error.offset, column, page, error.reason);
+    }
+  }
+}
+
+fn show_copies(n: u64, column_set: bool) -> void {
+  let original = pass_on(n, column_set);
+  let copied = original;
+  show(original);
+  show(copied);
+}
+
+fn main() -> i32 {
+  for n in 0u64..6u64 {
+    show_copies(n, false);
+    show_copies(n, true);
+  }
+  return 0;
+}

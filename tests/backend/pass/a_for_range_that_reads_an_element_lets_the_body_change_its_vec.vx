@@ -1,0 +1,57 @@
+//===- a_for_range_that_reads_an_element_lets_the_body_change_its_vec.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The range of a `for` loop is two numbers, worked out once before the body. So a range whose end
+// reads an element, as `0..self.lists[x].len()` does, keeps no borrow in the body. The body can
+// call a `&mut self` method, or push to the Vec that the range read.
+//
+// EXPECT: calls=2
+// EXPECT: lists=3
+import std::vec;
+
+struct Counter {
+  lists : Vec<Vec<i32>>,
+  calls : i32,
+}
+
+impl Counter {
+  fn bump(self : &mut Counter) -> void {
+    self.calls += 1;
+  }
+
+  // Calls `bump` once for each entry of list `x`.
+  fn count(self : &mut Counter, x : i32) -> void {
+    for _i in 0..self.lists[x].len() {
+      self.bump();
+    }
+  }
+}
+
+fn two_entries() -> Vec<i32> {
+  let mut inner = Vec<i32>::new();
+  inner.push(7);
+  inner.push(8);
+  return inner;
+}
+
+fn main() -> i32 {
+  let mut lists = Vec<Vec<i32>>::new();
+  lists.push(two_entries());
+  let mut c = Counter {
+    lists : lists, calls : 0
+  };
+  c.count(0);
+  println!("calls={}", c.calls);
+
+  let mut local = Vec<Vec<i32>>::new();
+  local.push(two_entries());
+  for _i in 0..local[0].len() {
+    local.push(Vec<i32>::new());
+  }
+  println!("lists={}", local.len());
+  return 0;
+}

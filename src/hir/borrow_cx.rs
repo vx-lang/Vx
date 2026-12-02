@@ -609,7 +609,6 @@ impl BorrowCx {
     pub(crate) fn retain_scope(
         &mut self,
         depth: usize,
-        popped_holder: impl Fn(&str) -> bool,
         holder_depth: impl Fn(&str) -> Option<usize>,
     ) {
         for borrows in self.active_borrows.values_mut() {
@@ -617,13 +616,7 @@ impl BorrowCx {
                 if b.scope_depth < depth {
                     return true;
                 }
-                let Some(holder) = b.borrower_name.as_deref() else {
-                    return false;
-                };
-                if popped_holder(holder) {
-                    return false;
-                }
-                match holder_depth(holder) {
+                match b.borrower_name.as_deref().and_then(&holder_depth) {
                     Some(held_at) => {
                         b.scope_depth = held_at;
                         true
@@ -631,6 +624,18 @@ impl BorrowCx {
                     None => false,
                 }
             });
+        }
+    }
+
+    /// Each borrow that `holder` holds lasts at least to `depth`, the depth of its scope.
+    pub(crate) fn hold_at_least_to(&mut self, holder: &str, depth: usize) {
+        for records in self.active_borrows.values_mut() {
+            for r in records
+                .iter_mut()
+                .filter(|r| r.borrower_name.as_deref() == Some(holder))
+            {
+                r.scope_depth = r.scope_depth.min(depth);
+            }
         }
     }
 

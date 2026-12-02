@@ -1151,6 +1151,18 @@ impl<'a> TypeChecker<'a> {
                     _ => Type::Unknown,
                 }
             }
+            // A cast's type is the type it names, when the checker can see into
+            // that type. An integer cast is not Unknown, so it does not count as
+            // a value that can hold a reference. A name the checker cannot find,
+            // such as an alias or Self, stays Unknown, so the escape gate stays
+            // conservative.
+            Expr::AsCast(c) => {
+                if self.type_is_visible_for_escape(&c.target_ty) {
+                    c.target_ty.clone()
+                } else {
+                    Type::Unknown
+                }
+            }
             // A call to a function the checker has resolved: its declared return type.
             Expr::FunctionCall(fc) => {
                 if let Some(f) = self.env.functions.get(&fc.name) {

@@ -1,6 +1,7 @@
-// At -O3, three methods of `core::simd` on 16 bytes become a few SSE instructions on x86-64:
+// At -O3, four methods of `core::simd` on 16 bytes become a few SSE instructions on x86-64:
 //
 // - `t.lookup(i)` is a `pand` of the indices with 15 and one `pshufb`.
+// - `t.lookup_or_zero(i)` is one `pshufb`, with no `pand`.
 // - `a.reverse()` is one `pshufb` with a constant order of lanes.
 // - `m.select(a, b)` is one `pblendvb`, after the compare that makes `m`.
 //
@@ -10,6 +11,7 @@
 // REQUIRES: x86_64
 // RUN: vxc %s -O3 --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | opt -passes='default<O3>' | llc -mtriple=x86_64-unknown-linux-gnu -mattr=+ssse3,+sse4.1 -o %t.s
 // RUN: FileCheck %s --check-prefix=LOOK --input-file=%t.s
+// RUN: FileCheck %s --check-prefix=ZERO --input-file=%t.s
 // RUN: FileCheck %s --check-prefix=BACK --input-file=%t.s
 // RUN: FileCheck %s --check-prefix=PICK --input-file=%t.s
 //
@@ -18,6 +20,11 @@
 // LOOK-NEXT: pand
 // LOOK-NEXT: pshufb %xmm1, %xmm0
 // LOOK-NEXT: retq
+//
+// ZERO-LABEL: {{^}}look_or_zero:
+// ZERO-NEXT: # %bb.0:
+// ZERO-NEXT: pshufb %xmm1, %xmm0
+// ZERO-NEXT: retq
 //
 // BACK-LABEL: {{^}}back:
 // BACK-NEXT: # %bb.0:
@@ -34,6 +41,10 @@ import core::simd;
 
 pub fn look(t : <16 x u8>, i : <16 x u8>) -> <16 x u8> {
   return t.lookup(i);
+}
+
+pub fn look_or_zero(t : <16 x u8>, i : <16 x u8>) -> <16 x u8> {
+  return t.lookup_or_zero(i);
 }
 
 pub fn back(a : <16 x u8>) -> <16 x u8> {
