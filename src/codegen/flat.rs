@@ -1153,10 +1153,10 @@ pub struct EmitCtx {
     pub describe_params: bool,
     pub callees: CalleeMap,
     pub aggs: AggMap,
-    /// Layout GID → the alias `!vx_struct<k>` that a field access writes in place of the whole
+    /// Layout GID → the alias `!vx_fields<k>` that a field access writes in place of the whole
     /// struct type. Empty unless `name_struct_types` ran.
-    struct_aliases: HashMap<TypeId, String>,
-    /// The struct type of each alias `!vx_struct<k>`, at index `k`.
+    struct_aliases: HashMap<TypeId, (usize, String)>,
+    /// The struct type of each alias `!vx_fields<k>`, at index `k`.
     struct_alias_tys: Vec<String>,
     /// Base struct/enum name → modelled layout GID, for resolving a monomorphized cross-module
     /// aggregate whose signature carries an unresolved base GID (`Struct("Vec", None)`). (#242)
@@ -1385,7 +1385,7 @@ pub fn subspaces_from_env(env: &crate::hir::GlobalAstEnv) -> Vec<SubspaceInfo> {
 }
 
 impl EmitCtx {
-    /// Give each struct type in `aggs` an alias `!vx_struct<k>`. A field access writes the alias,
+    /// Give each struct type in `aggs` an alias `!vx_fields<k>`. A field access writes the alias,
     /// so the text of a wide struct is not written once for each access. The types are numbered in
     /// sorted order, so the same program gets the same names.
     fn name_struct_types(&mut self) {
@@ -1396,17 +1396,29 @@ impl EmitCtx {
         self.struct_aliases = self
             .aggs
             .iter()
-            .map(|(gid, a)| (*gid, format!("!vx_struct{}", index[a.struct_ty.as_str()])))
+            .map(|(gid, a)| {
+                let k = index[a.struct_ty.as_str()];
+                (*gid, (k, format!("!vx_fields{k}")))
+            })
             .collect();
         self.struct_alias_tys = tys.into_iter().map(str::to_string).collect();
     }
 
     /// The struct type of the layout `gid` as a field access writes it: its alias, or the whole
     /// type when it has no alias.
-    pub(crate) fn field_access_ty<'a>(&'a self, gid: &TypeId, agg: &'a AggLayout) -> &'a str {
-        self.struct_aliases
-            .get(gid)
-            .map_or(agg.struct_ty.as_str(), String::as_str)
+    pub(crate) fn field_access_ty<'a>(
+        &'a self,
+        gid: &TypeId,
+        agg: &'a AggLayout,
+        used_aliases: &mut std::collections::BTreeSet<usize>,
+    ) -> &'a str {
+        match self.struct_aliases.get(gid) {
+            Some((k, name)) => {
+                used_aliases.insert(*k);
+                name
+            }
+            None => &agg.struct_ty,
+        }
     }
 
     pub fn topo_arch(&self, topo: i64) -> Option<DeclaredArch> {
@@ -1760,7 +1772,7 @@ fn mlir_block_error(text: &str, location: &str, message: &str) -> Option<String>
 }
 
 /// One function's emitted text, the calls it makes, the runtime-helper bitmask over
-/// `RUNTIME_HELPERS`, and the numbers `k` of the aliases `!vx_struct<k>` that the text uses.
+/// `RUNTIME_HELPERS`, and the numbers `k` of the aliases `!vx_fields<k>` that the text uses.
 type FnEmission = (String, Vec<(String, Vec<String>, String)>, u64, Vec<usize>);
 
 /// `why`, naming the function it was found in.
@@ -1799,6 +1811,7 @@ fn emit_one(
 ) -> Lowered<FnEmission> {
     let mut calls = Vec::new();
     let mut distinct_ctr = distinct_ctr;
+    let mut aliases = std::collections::BTreeSet::new();
     let text = emit_function_mlir(
         func,
         hir,
@@ -1811,6 +1824,7 @@ fn emit_one(
         inline_blocks,
         alias_stores,
         &mut distinct_ctr,
+        &mut aliases,
     )
     .map_err(|why| name_the_gap(why, func))?;
     let helpers = helper_pats.iter().enumerate().fold(0u64, |m, (i, pat)| {
@@ -1820,28 +1834,7 @@ fn emit_one(
             m
         }
     });
-    let aliases = if ctx.struct_aliases.is_empty() {
-        Vec::new()
-    } else {
-        struct_aliases_named_in(&text)
-    };
-    Ok((text, calls, helpers, aliases))
-}
-
-/// The numbers `k` of the aliases `!vx_struct<k>` that `text` names, each once, in order.
-fn struct_aliases_named_in(text: &str) -> Vec<usize> {
-    const PREFIX: &str = "!vx_struct";
-    let mut named: Vec<usize> = text
-        .match_indices(PREFIX)
-        .filter_map(|(at, _)| {
-            let rest = &text[at + PREFIX.len()..];
-            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-            rest[..digits].parse().ok()
-        })
-        .collect();
-    named.sort_unstable();
-    named.dedup();
-    named
+    Ok((text, calls, helpers, aliases.into_iter().collect()))
 }
 
 /// Generate MLIR for all functions, wrapped in `module { … }`.
@@ -2147,11 +2140,10 @@ pub fn emit_module_mlir(
     );
     // MLIR wants a type alias defined at the top level, before the module that uses it.
     let mut aliases = String::new();
-    // A number with no alias comes from text that the program wrote, such as an `mlir!` block or
-    // an assert message. It gets no definition.
+    // Only field accesses generated by the compiler request these definitions.
     for k in used_aliases {
         if let Some(ty) = ctx.struct_alias_tys.get(k) {
-            aliases += &format!("!vx_struct{k} = {ty}\n");
+            aliases += &format!("!vx_fields{k} = {ty}\n");
         }
     }
     const CLOSE: &str = "}\n";
@@ -2489,6 +2481,8 @@ pub(crate) struct FnEmit<'a> {
     pub(crate) mult_of_marks: Vec<Vec<(usize, usize, String)>>,
     /// Callees this function reaches, collected so the module can declare them.
     pub(crate) calls: &'a mut Vec<(String, Vec<String>, String)>,
+    /// Struct aliases written by field accesses, excluding user-written inline MLIR.
+    pub(crate) used_struct_aliases: &'a mut std::collections::BTreeSet<usize>,
     /// The SSA name each register carries.
     pub(crate) names: Vec<String>,
     /// The scalar element type each register carries, indexed by register (= instruction position
@@ -2947,6 +2941,7 @@ pub fn emit_function_mlir(
     inline_blocks: &[crate::hir::flatten::InlineBlock],
     alias_stores: &[(usize, usize, Vec<usize>)],
     distinct_ctr: &mut u32,
+    used_struct_aliases: &mut std::collections::BTreeSet<usize>,
 ) -> Lowered<String> {
     // Signature (taken from the resolved AST signature; the *body* is flat-driven). A scalar param is
     // its element type; a tensor param is a memref recovered by GID from the side table (`ctx.tensors`
@@ -3072,6 +3067,7 @@ pub fn emit_function_mlir(
         alias_scope_of,
         mult_of_marks: Vec::new(),
         calls,
+        used_struct_aliases,
         names: vec![String::new(); hir.len()],
         etypes: vec![None; hir.len()],
         agg_of: vec![None; hir.len()],
@@ -3385,6 +3381,7 @@ mod tests {
             &w.local_inline_blocks,
             &w.local_place_alias_stores,
             &mut 1,
+            &mut Default::default(),
         )
         .expect("emits flat MLIR");
 
@@ -3640,7 +3637,7 @@ mod tests {
             .expect("a module header");
         let ty = header
             .lines()
-            .filter(|l| l.starts_with("!vx_struct"))
+            .filter(|l| l.starts_with("!vx_fields"))
             .find_map(|l| l.split_once(" = "))
             .map(|(_, ty)| ty)
             .expect("an alias before the module");
@@ -3849,6 +3846,7 @@ mod tests {
             &[],
             &[],
             &mut 1,
+            &mut Default::default(),
         )
         .expect("direct field operation emits MLIR");
         assert!(
