@@ -363,8 +363,9 @@ impl<'a> TypeChecker<'a> {
 
     /// The borrows that one pass of a loop body may leave for the next: `r = &x`,
     /// `r = x.get_ref(i)` or `keep(&mut r, &x)` anywhere in the body, where `r` and `x` are
-    /// declared before the loop. A pass that leaves the loop leaves nothing, and a store does
-    /// not reach the next pass when a later statement of the body assigns `r` again.
+    /// declared before the loop. A pass that leaves the loop leaves nothing. A store does not
+    /// reach the next pass when a later statement of the body assigns `r` again before any
+    /// read of `r`.
     fn carried_borrow_seeds(
         &mut self,
         body: &[Statement],
@@ -378,11 +379,30 @@ impl<'a> TypeChecker<'a> {
         let local = Self::loop_local_uses(body);
         let is_local =
             |e: &Expr| Self::root_identifier(e).is_some_and(|id| local.contains(&id.span));
-        let mut_targets = self.loop_mut_targets(body, &local);
-        let bindings = Self::loop_local_values(body, &local);
+        let mut bindings = Self::loop_local_values(body, &local);
+        let mut_targets = self.loop_mut_targets(body, &local, &bindings);
+        // `g.r = x` and `keep(&mut g, x)` put `x` in a loop-local `g`, so `h = g` can copy it.
+        let mut part_stores = Vec::new();
+        Self::each_assignment(body, &mut |lhs, rhs| {
+            if !matches!(lhs, Expr::Identifier(_)) {
+                part_stores.push((lhs.clone(), rhs.clone()));
+            }
+        });
+        part_stores.extend(self.stores_calls_may_make(body, &local, &bindings));
+        for (place, value) in part_stores {
+            let Some(id) = Self::root_identifier_through(&place) else {
+                continue;
+            };
+            let start = (id.name.to_string(), local.contains(&id.span));
+            for (name, is_loc) in Self::reached_by(&mut_targets, start) {
+                if is_loc {
+                    bindings.entry(name).or_default().push(value.clone());
+                }
+            }
+        }
         let mut assignments = Vec::new();
         for (k, stmt) in body.iter().enumerate() {
-            for (lhs, rhs) in self.stores_in(stmt, &local) {
+            for (lhs, rhs) in self.stores_in(stmt, &local, &bindings) {
                 let Some(root_id) = Self::root_identifier_through(&lhs) else {
                     continue;
                 };
@@ -406,7 +426,7 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
                 for holder in holders {
-                    if !continues && Self::replaced_before_read(&body[k + 1..], &holder, &local) {
+                    if !continues && Self::replaced_before_read(body, k, &holder, &local) {
                         continue;
                     }
                     assignments.push((holder, lhs.clone(), rhs.clone()));
@@ -500,6 +520,7 @@ impl<'a> TypeChecker<'a> {
         &mut self,
         stmt: &Statement,
         local: &HashSet<crate::syntax::Span>,
+        bindings: &HashMap<String, Vec<Expr>>,
     ) -> Vec<(Expr, Expr)> {
         let mut trimmed = None;
         if let Statement::ExprStmt(e) = stmt {
@@ -519,20 +540,52 @@ impl<'a> TypeChecker<'a> {
         Self::each_assignment(stmts, &mut |lhs, rhs| {
             stores.push((lhs.clone(), rhs.clone()))
         });
-        stores.extend(self.stores_calls_may_make(stmts, local));
+        stores.extend(self.stores_calls_may_make(stmts, local, bindings));
         stores
     }
 
-    /// Whether a later statement of `rest` gives `holder` a new value, `holder = ..`, before
+    /// The variables that a store through the variable `from` may reach, `from` too: each
+    /// variable is a `(name, is_local)` pair, as in `loop_mut_targets`.
+    fn reached_by(
+        mut_targets: &HashMap<(String, bool), Vec<(String, bool)>>,
+        from: (String, bool),
+    ) -> HashSet<(String, bool)> {
+        let mut seen = HashSet::new();
+        let mut pending = vec![from];
+        while let Some(var) = pending.pop() {
+            if let Some(targets) = mut_targets.get(&var) {
+                pending.extend(targets.iter().filter(|t| !seen.contains(*t)).cloned());
+            }
+            seen.insert(var);
+        }
+        seen
+    }
+
+    /// Whether a statement after `body[k]` gives `holder` a new value, `holder = ..`, before
     /// any statement reads `holder`. A read can copy the stored reference out of `holder`, as
     /// `let t = h.r` and `h = Holder { r : h.r }` do. A store into a part of `holder`, such as
     /// `h.n = 5`, is not a read.
+    ///
+    /// `body[k]` makes the store. It may read `holder` again after the store, as
+    /// `if c { keep(&mut g, x); h.r = g.r; }` does. So this is false when `body[k]` names
+    /// `holder` more than once.
     fn replaced_before_read(
-        rest: &[Statement],
+        body: &[Statement],
+        k: usize,
         holder: &str,
         local: &HashSet<crate::syntax::Span>,
     ) -> bool {
-        for stmt in rest {
+        let is_holder = |id: &crate::syntax::IdentifierExpr| {
+            id.name.as_ref() == holder && !local.contains(&id.span)
+        };
+        let mut names = 0;
+        crate::syntax::visit_exprs(std::slice::from_ref(&body[k]), &mut |e| {
+            names += matches!(e, Expr::Identifier(id) if is_holder(id)) as usize;
+        });
+        if names > 1 {
+            return false;
+        }
+        for stmt in &body[k + 1..] {
             let stmts = std::slice::from_ref(stmt);
             let mut written = HashSet::new();
             Self::each_assignment(stmts, &mut |lhs, _| {
@@ -545,9 +598,7 @@ impl<'a> TypeChecker<'a> {
             let mut reads = false;
             crate::syntax::visit_exprs(stmts, &mut |e| {
                 if let Expr::Identifier(id) = e {
-                    reads |= id.name.as_ref() == holder
-                        && !local.contains(&id.span)
-                        && !written.contains(&id.span);
+                    reads |= is_holder(id) && !written.contains(&id.span);
                 }
             });
             if reads {
@@ -635,6 +686,7 @@ impl<'a> TypeChecker<'a> {
         &mut self,
         body: &[Statement],
         local: &HashSet<crate::syntax::Span>,
+        bindings: &HashMap<String, Vec<Expr>>,
     ) -> HashMap<(String, bool), Vec<(String, bool)>> {
         let mut map: HashMap<(String, bool), Vec<(String, bool)>> = HashMap::new();
         Self::each_block(body, &mut |block| {
@@ -650,7 +702,7 @@ impl<'a> TypeChecker<'a> {
                     _ => continue,
                 };
                 let mut targets = Vec::new();
-                self.mut_targets_of(value, local, &mut targets);
+                self.mut_targets_of(value, local, bindings, &mut targets);
                 let entry = map.entry(key).or_default();
                 for id in targets {
                     entry.push((id.name.to_string(), local.contains(&id.span)));
@@ -663,10 +715,13 @@ impl<'a> TypeChecker<'a> {
     /// The variables that the value `e` may give a mutable reference to: `h` for `&mut h` and
     /// `&mut *h`, and the variables of each branch of an `if` or a `match`. A value such as
     /// `p`, `links.left` or `pick(&mut h)` gives one only when its type can write a reference.
+    /// So does `pair.first()`, which may point into `pair`, and `id(&mut h)` for
+    /// `fn id<T>(x : T) -> T`.
     fn mut_targets_of<'e>(
         &mut self,
         e: &'e Expr,
         local: &HashSet<crate::syntax::Span>,
+        bindings: &HashMap<String, Vec<Expr>>,
         out: &mut Vec<&'e crate::syntax::IdentifierExpr>,
     ) {
         match e {
@@ -676,28 +731,45 @@ impl<'a> TypeChecker<'a> {
                 let Some(id) = Self::root_identifier(e) else {
                     return;
                 };
-                if local.contains(&id.span) || self.may_write_reference(e, local) {
+                if local.contains(&id.span) || self.may_write_reference(e, local, bindings) {
                     out.push(id);
                 }
             }
-            // Only a call whose result is known to be able to write a reference.
+            // Only a call with a known result type that can write a reference, or a call whose
+            // result has the type of a parameter `x : T` and so may be that argument.
             Expr::FunctionCall(c) => {
-                if self.known_to_write_reference(e, local) {
-                    c.args
-                        .iter()
-                        .for_each(|a| self.mut_targets_of(a, local, out));
+                let ty = self.value_type(e, local, bindings);
+                let can_write = !matches!(ty, Type::Unknown) && self.type_can_write_reference(&ty);
+                let params = (self.env.syntax_functions.get(&c.name).copied())
+                    .or_else(|| self.env.generic_functions.get(&c.name).map(|(f, _)| *f))
+                    .map(|f| f.params.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>());
+                for (i, arg) in c.args.iter().enumerate() {
+                    let same_generic = match (&ty, params.as_ref().and_then(|p| p.get(i))) {
+                        (Type::Generic(r, _), Some(Type::Generic(p, _))) => r == p,
+                        _ => false,
+                    };
+                    if can_write || same_generic {
+                        self.mut_targets_of(arg, local, bindings, out);
+                    }
                 }
             }
             Expr::MethodCall(m) => {
-                if self.known_to_write_reference(e, local) {
-                    std::iter::once(&*m.base)
-                        .chain(&m.args)
-                        .for_each(|a| self.mut_targets_of(a, local, out));
+                if self.known_to_write_reference(e, local, bindings) {
+                    // The receiver is a target even when it is not a reference itself.
+                    match Self::root_identifier_through(&m.base) {
+                        Some(id) => out.push(id),
+                        None => self.mut_targets_of(&m.base, local, bindings, out),
+                    }
+                    for arg in &m.args {
+                        self.mut_targets_of(arg, local, bindings, out);
+                    }
                 }
             }
             _ => {
                 for block in Self::blocks_of(e) {
-                    Self::block_values(block).for_each(|v| self.mut_targets_of(v, local, out));
+                    for value in Self::block_values(block) {
+                        self.mut_targets_of(value, local, bindings, out);
+                    }
                 }
             }
         }
@@ -705,30 +777,72 @@ impl<'a> TypeChecker<'a> {
 
     /// Whether the value `e` may write a reference somewhere, as a `&mut Holder` can. A value
     /// whose type is not known here may.
-    fn may_write_reference(&mut self, e: &Expr, local: &HashSet<crate::syntax::Span>) -> bool {
-        let ty = self.value_type(e, local);
+    fn may_write_reference(
+        &mut self,
+        e: &Expr,
+        local: &HashSet<crate::syntax::Span>,
+        bindings: &HashMap<String, Vec<Expr>>,
+    ) -> bool {
+        let ty = self.value_type(e, local, bindings);
         matches!(ty, Type::Unknown) || self.type_can_write_reference(&ty)
     }
 
     /// Whether the type of the value `e` is known, and can write a reference.
-    fn known_to_write_reference(&mut self, e: &Expr, local: &HashSet<crate::syntax::Span>) -> bool {
-        let ty = self.value_type(e, local);
+    fn known_to_write_reference(
+        &mut self,
+        e: &Expr,
+        local: &HashSet<crate::syntax::Span>,
+        bindings: &HashMap<String, Vec<Expr>>,
+    ) -> bool {
+        let ty = self.value_type(e, local, bindings);
         !matches!(ty, Type::Unknown) && self.type_can_write_reference(&ty)
     }
 
     /// The type of the value `e`, or `Type::Unknown` when it is not known before the
-    /// statement is checked. A variable in `local`, one that the loop body declares, has no
-    /// known type here. The type of a call comes from its declaration and its receiver, so a
-    /// loop-local argument does not hide it.
-    fn value_type(&mut self, e: &Expr, local: &HashSet<crate::syntax::Span>) -> Type {
+    /// statement is checked. A variable in `local`, one that the loop body declares, gets the
+    /// type of the values in `bindings` that the body gives it. The type of a call comes from
+    /// its declaration and its receiver, so a loop-local argument does not hide it.
+    fn value_type(
+        &mut self,
+        e: &Expr,
+        local: &HashSet<crate::syntax::Span>,
+        bindings: &HashMap<String, Vec<Expr>>,
+    ) -> Type {
+        self.value_type_in(e, local, bindings, &mut HashSet::new())
+    }
+
+    /// `value_type`. `seen` holds the loop-local variables that the outer calls look at, so
+    /// `x = x` does not make an endless loop.
+    fn value_type_in(
+        &mut self,
+        e: &Expr,
+        local: &HashSet<crate::syntax::Span>,
+        bindings: &HashMap<String, Vec<Expr>>,
+        seen: &mut HashSet<String>,
+    ) -> Type {
+        let strip = |ty: Type| match ty {
+            Type::Borrow { inner, .. } | Type::Pointer(inner, ..) | Type::Ref(inner, _) => {
+                Some(*inner)
+            }
+            _ => None,
+        };
         match e {
-            Expr::FunctionCall(c) => (self.env.syntax_functions.get(&c.name).copied())
-                .or_else(|| self.env.generic_functions.get(&c.name).map(|(f, _)| *f))
-                .map_or(Type::Unknown, |f| f.return_type.clone()),
+            // A function, a static method such as `Holder::make(x)`, or a variant of an enum
+            // such as `Maybe::Yes(x)`.
+            Expr::FunctionCall(c) => {
+                if let Some(name) = self.enum_of_variant(&c.name) {
+                    return Type::Enum(name, None);
+                }
+                (self.env.syntax_functions.get(&c.name).copied())
+                    .or_else(|| self.env.generic_functions.get(&c.name).map(|(f, _)| *f))
+                    .map(|f| f.return_type.clone())
+                    .or_else(|| self.resolve_callee_ref_signature(&c.name).map(|(_, r)| r))
+                    .unwrap_or(Type::Unknown)
+            }
             // The declared result type, with the type parameters of the receiver's type and
             // `Self` put in: `rows.get_ref(r)` with `rows : Vec<Vec<i64>>` gives `&Vec<i64>`.
             Expr::MethodCall(m) => {
-                let receiver = self.value_type(&m.base, local);
+                let receiver = self.value_type_in(&m.base, local, bindings, seen);
                 if matches!(receiver, Type::Unknown) {
                     return Type::Unknown;
                 }
@@ -749,9 +863,63 @@ impl<'a> TypeChecker<'a> {
                 mapping.entry("Self".into()).or_insert(target);
                 f.return_type.substitute(&mapping)
             }
+            // `items.get_ref(0).id` is an `i64` when `Item` declares `id : i64`.
+            Expr::MemberAccess(m) => {
+                let base = self.value_type_in(&m.base, local, bindings, seen);
+                let (name, args) = match strip(base.clone()).unwrap_or(base) {
+                    Type::Struct(n, _) => (n, Vec::new()),
+                    Type::GenericInstance(b, a) => match *b {
+                        Type::Struct(n, _) => (n, a),
+                        _ => return Type::Unknown,
+                    },
+                    _ => return Type::Unknown,
+                };
+                (self.struct_field_type(&name, &args, &m.member)).unwrap_or(Type::Unknown)
+            }
+            Expr::Dereference(d) => {
+                let ty = self.value_type_in(&d.expr, local, bindings, seen);
+                strip(ty).unwrap_or(Type::Unknown)
+            }
+            Expr::If(_) | Expr::Match(_) => {
+                for block in Self::blocks_of(e) {
+                    for value in Self::block_values(block) {
+                        let ty = self.value_type_in(value, local, bindings, seen);
+                        if !matches!(ty, Type::Unknown) {
+                            return ty;
+                        }
+                    }
+                }
+                Type::Unknown
+            }
+            // The type of every value that the body gives the variable. Two loop-local
+            // variables can have one name, so a variable whose values have different types has
+            // no known type.
+            Expr::Identifier(id) if local.contains(&id.span) => {
+                let name = id.name.to_string();
+                if !seen.insert(name.clone()) {
+                    return Type::Unknown;
+                }
+                let mut types = Vec::new();
+                for value in bindings.get(&name).into_iter().flatten() {
+                    types.push(self.value_type_in(value, local, bindings, seen));
+                }
+                seen.remove(&name);
+                match types.first() {
+                    Some(first) if types.iter().all(|t| t == first) => first.clone(),
+                    _ => Type::Unknown,
+                }
+            }
             _ if Self::names_a_local(e, local) => Type::Unknown,
             _ => self.check_expr_type_probe(e),
         }
+    }
+
+    /// The enum whose variant the call `name` makes, such as `Maybe` for `Maybe::Yes`.
+    fn enum_of_variant(&self, name: &str) -> Option<crate::symbol::Symbol> {
+        let (enum_name, variant) = name.rsplit_once("::")?;
+        let base = enum_name.split('<').next().unwrap_or(enum_name);
+        let decl = self.env.enums.get(base)?;
+        (decl.variants.iter().any(|(v, _)| v.as_ref() == variant)).then(|| base.into())
     }
 
     /// Whether `e` names a variable in `local`, one that the loop body declares.
@@ -839,7 +1007,7 @@ impl<'a> TypeChecker<'a> {
             Expr::Identifier(id) if local.contains(&id.span) => {
                 if followed.insert(id.name.to_string()) {
                     for value in bindings.get(id.name.as_ref()).into_iter().flatten() {
-                        let ty = self.value_type(value, local);
+                        let ty = self.value_type(value, local, bindings);
                         let follow = match ty {
                             Type::Unknown => Self::names_a_local(value, local),
                             _ => self.type_can_hold_reference(&ty),
@@ -857,27 +1025,33 @@ impl<'a> TypeChecker<'a> {
             }
         }
         for part in parts {
-            if self.may_hold_reference(part, local) {
+            if self.may_hold_reference(part, local, bindings) {
                 self.borrows_in_value(part, bindings, local, followed, found);
             }
         }
     }
 
     /// Whether the value `e` may hold a reference. `v.len()` gives a number, which holds none.
-    fn may_hold_reference(&mut self, e: &Expr, local: &HashSet<crate::syntax::Span>) -> bool {
-        let ty = self.value_type(e, local);
+    fn may_hold_reference(
+        &mut self,
+        e: &Expr,
+        local: &HashSet<crate::syntax::Span>,
+        bindings: &HashMap<String, Vec<Expr>>,
+    ) -> bool {
+        let ty = self.value_type(e, local, bindings);
         self.type_can_hold_reference(&ty)
     }
 
     /// Each `(place, value)` where a call in `stmts` may store `value` in `place`, written as the
     /// assignment `place = value`. A call may store each argument whose parameter can hold a
     /// reference and does not say `!keeps`, through each parameter `&mut T` where `T` can hold
-    /// a reference. A method that takes `&self` gets a reference to its receiver. The type of a
-    /// variable in `local`, one that the loop body declares, is not known here.
+    /// a reference. A method that takes `&self` gets a reference to its receiver. A variable in
+    /// `local`, one that the loop body declares, gets its type from the values in `bindings`.
     fn stores_calls_may_make(
         &mut self,
         stmts: &[Statement],
         local: &HashSet<crate::syntax::Span>,
+        bindings: &HashMap<String, Vec<Expr>>,
     ) -> Vec<(Expr, Expr)> {
         let mut calls = Vec::new();
         crate::syntax::visit_exprs(stmts, &mut |e| {
@@ -929,8 +1103,7 @@ impl<'a> TypeChecker<'a> {
                         };
                         (target, params[i].clone())
                     }
-                    None if arg_is_local => (target_of(self), Type::Unknown),
-                    None => (target_of(self), self.check_expr_type_probe(arg)),
+                    None => (target_of(self), self.value_type(arg, local, bindings)),
                 };
                 if target.is_some_and(|t| self.type_can_hold_reference(&t)) {
                     places.push((*arg).clone());
