@@ -19,6 +19,8 @@ use std::collections::HashMap;
 /// The most passes of one loop that the compiler unrolls for a register tensor.
 const MAX_UNROLLED_PASSES: i64 = 1024;
 
+pub(crate) const MAX_TYPE_RECURSION_DEPTH: usize = 32;
+
 impl<'a> TypeChecker<'a> {
     /// The lane that `v[i]` reads, when `i` is a whole number written in the program.
     fn lane_index(idx: &Expr) -> Option<usize> {
@@ -2688,9 +2690,7 @@ impl<'a> TypeChecker<'a> {
             // which as a bare parameter would count as "could hold one".
             Type::GenericInstance(base, args) => match &**base {
                 Type::Struct(name, _) | Type::Enum(name, _) if !is_closure_k(name) => {
-                    // `Wrap<i32>` and `Wrap<&i64>` are different types. A type that grows as it
-                    // recurses, as `List<T>` holding a `List<Wrap<T>>`, gets the safe answer.
-                    if depth > 32 {
+                    if depth > MAX_TYPE_RECURSION_DEPTH {
                         return true;
                     }
                     if !seen.insert(ty.to_string()) {

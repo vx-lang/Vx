@@ -5,9 +5,6 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// The value that a `match` tests can borrow `v` to read a number. A number holds no reference,
-// so the borrow ends before the arms run, and an arm can change `v`, as in Rust.
-//
 // RUN: env VX_NO_AST_FALLBACK=1 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
 // RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
 // CHECK: {{^}}number 2{{$}}
@@ -97,7 +94,6 @@ fn count(n : i64) -> Count {
   };
 }
 
-// The `match` drops the `Count` after the arms, but the `Count` holds no reference into `v`.
 fn change_while_a_value_with_a_drop_is_alive() -> void {
   let mut v = one();
   match count(v.get_ref(0).clone()).get() {

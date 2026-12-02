@@ -596,36 +596,34 @@ impl<'a> TypeChecker<'a> {
         ty
     }
 
-    /// Ends the borrows made since `before` by `tested`, the value that a `match` tests, of type
-    /// `ty`. An arm can use a reference in that value, as in `match get(&s) { Held::R(r) => .. }`,
-    /// and a row of a tensor points into its owner. So the value must be a number or a `bool`.
-    /// The `match` drops a temporary of it, as in `match make(&v).first()`, after the arms. So
-    /// the `drop` of no such temporary can read a reference or a row of a tensor either.
-    fn end_borrows_of_a_tested_value(
-        &mut self,
-        tested: &Expr,
-        ty: &Type,
-        before: &HashMap<crate::symbol::Symbol, Vec<crate::hir::env::BorrowRecord>>,
-    ) {
-        if !matches!(ty, Type::Scalar(e) if !matches!(e, ElementType::Generic(_))) {
-            return;
-        }
+    fn is_concrete_scalar(ty: &Type) -> bool {
+        matches!(ty, Type::Scalar(e) if !matches!(e, ElementType::Generic(_)))
+    }
+
+    fn has_borrowing_temporary_drop(&mut self, expr: &Expr) -> bool {
         let mut made = Vec::new();
-        crate::syntax::visit_expr(tested, &mut |e| match e {
+        crate::syntax::visit_expr(expr, &mut |e| match e {
             Expr::FunctionCall(_) | Expr::StructInit(_) => {
                 made.push(self.check_expr_type_probe(e));
             }
             Expr::EnumVariant(v) => made.push(Type::Enum(v.enum_name.clone(), None)),
             _ => {}
         });
-        if made.iter().any(|t| {
+        made.iter().any(|t| {
             self.drop_reads_a_reference(t)
                 || self.holds_a_tensor(t, &mut std::collections::HashSet::new(), 0)
-        }) {
+        })
+    }
+
+    fn end_borrows_of_a_tested_value(
+        &mut self,
+        tested: &Expr,
+        ty: &Type,
+        before: &HashMap<crate::symbol::Symbol, Vec<crate::hir::env::BorrowRecord>>,
+    ) {
+        if !Self::is_concrete_scalar(ty) || self.has_borrowing_temporary_drop(tested) {
             return;
         }
-        // The variable of `let x = match ..` gets the value of an arm, not this value. A statement
-        // in this value can give a borrow only to a variable that exists and can hold one.
         if let Some(target) = self.current_assignment_target.clone() {
             if !self
                 .lookup(&target)
@@ -637,8 +635,6 @@ impl<'a> TypeChecker<'a> {
         self.end_unheld_borrows_since(before);
     }
 
-    /// Whether `ty` is a tensor, or holds one in a field or a payload. A tensor in a value can
-    /// be a row that points into its owner. A type that grows as it recurses gets the safe answer.
     fn holds_a_tensor(
         &self,
         ty: &Type,
@@ -647,7 +643,7 @@ impl<'a> TypeChecker<'a> {
     ) -> bool {
         let parts = match ty {
             Type::Tensor(..) => return true,
-            _ if depth > 32 => return true,
+            _ if depth > super::access::MAX_TYPE_RECURSION_DEPTH => return true,
             Type::Verified(inner)
             | Type::Distinct(inner)
             | Type::DisjointRanges(inner)
@@ -684,7 +680,7 @@ impl<'a> TypeChecker<'a> {
         let borrows_before_cond = self.borrow.snapshot();
         let cond_ty =
             self.check_head_of_branches(branch_uses, |c| c.check_expr_type(&mut if_expr.cond));
-        self.check_frame_escape_of_a_condition(&if_expr.cond);
+        self.check_frame_escape_of_branch_head(&if_expr.cond);
         self.end_unheld_borrows_since(&borrows_before_cond);
         self.current_assignment_target = target;
         if cond_ty != Type::Scalar(ElementType::Bool) {
@@ -1579,7 +1575,7 @@ impl<'a> TypeChecker<'a> {
                         c.check_expr_type(match_expr)
                     }
                 });
-                self.check_frame_escape_of_a_condition(match_expr);
+                self.check_frame_escape_of_branch_head(match_expr);
                 self.end_borrows_of_a_tested_value(match_expr, &expr_ty, &borrows_before_head);
                 // A `match` on a reference moves nothing. Its names are parts of a value that
                 // someone else owns, and so are the names of a `match` on one of them.

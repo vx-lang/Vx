@@ -76,12 +76,9 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// The calls in the condition of an `if`, or in the value that a `match` tests. They are
-    /// checked before the borrows of the condition end, because a call can store a reference
-    /// that must stay borrowed.
-    pub(crate) fn check_frame_escape_of_a_condition(&mut self, cond: &Expr) {
+    pub(crate) fn check_frame_escape_of_branch_head(&mut self, head: &Expr) {
         if !self.speculating {
-            self.check_escape_in_calls(cond);
+            self.check_escape_in_calls(head);
         }
     }
 
@@ -275,7 +272,6 @@ impl<'a> TypeChecker<'a> {
                 for sub in Self::value_parts(expr) {
                     self.check_escape_in_calls(sub);
                 }
-                // A call in an index, as in `a[save(&mut h, &x)]`, can store a reference too.
                 if let Expr::IndexAccess(ix) = expr {
                     self.check_escape_in_calls(&ix.index);
                 }
@@ -679,25 +675,44 @@ impl<'a> TypeChecker<'a> {
         if self.speculating {
             return;
         }
-        // Each `&mut` the call is given, with the index of the argument that holds it.
-        let mut destinations: Vec<(usize, &Expr, Type)> = Vec::new();
+        struct StoreDestination<'e> {
+            arg_index: usize,
+            expr: &'e Expr,
+            target: Type,
+            is_direct: bool,
+        }
+        let mut destinations: Vec<StoreDestination<'_>> = Vec::new();
         for (i, arg) in all.iter().enumerate() {
             if shared(i) {
                 continue;
             }
             match self.mutable_reference_target(arg, has_receiver && i == 0) {
                 Some(target) if Self::place_root_through(arg).is_some() => {
-                    destinations.push((i, arg, target))
+                    destinations.push(StoreDestination {
+                        arg_index: i,
+                        expr: arg,
+                        target,
+                        is_direct: true,
+                    });
                 }
                 _ => {
                     let mut wrapped = Vec::new();
                     self.wrapped_mutable_references(arg, &mut wrapped);
-                    destinations.extend(wrapped.into_iter().map(|(e, t)| (i, e, t)));
+                    destinations.extend(wrapped.into_iter().map(|(expr, target)| {
+                        StoreDestination {
+                            arg_index: i,
+                            expr,
+                            target,
+                            is_direct: false,
+                        }
+                    }));
                 }
             }
         }
-        let mut holders: Vec<(usize, &Expr, crate::symbol::Symbol, bool)> = Vec::new();
-        for (i, arg, target) in destinations {
+        let mut holders: Vec<(usize, bool, crate::symbol::Symbol, bool)> = Vec::new();
+        for dest in destinations {
+            let (i, arg, target, is_direct) =
+                (dest.arg_index, dest.expr, dest.target, dest.is_direct);
             if !self.type_can_hold_reference(&target) {
                 continue;
             }
@@ -716,7 +731,7 @@ impl<'a> TypeChecker<'a> {
                 && !reads_a_reference
                 && (borrows_the_variable || !self.is_reference_variable(&root))
             {
-                holders.push((i, arg, root, false));
+                holders.push((i, is_direct, root, false));
                 continue;
             }
             // Through a reference read from `r`, the store lands in each variable that `r` holds
@@ -743,10 +758,10 @@ impl<'a> TypeChecker<'a> {
                         .current_params
                         .get(name.as_str())
                         .is_some_and(|t| self.type_can_write_reference(t));
-                holders.push((i, arg, name.as_str().into(), for_caller));
+                holders.push((i, is_direct, name.as_str().into(), for_caller));
             }
         }
-        for (i, arg, holder, for_caller) in holders {
+        for (i, is_direct, holder, for_caller) in holders {
             let depth = self.scope_depth_of(&holder);
             let held = |is_mut: bool, path: Vec<String>| crate::hir::env::BorrowRecord {
                 is_mut,
@@ -756,8 +771,7 @@ impl<'a> TypeChecker<'a> {
                 carried_from: None,
             };
             for (j, other) in all.iter().enumerate() {
-                // In `keep(Sink { dst : &mut h, src : &y })`, the call can store `&y` in `h`.
-                if (j == i && std::ptr::eq(*other, arg)) || !kept(j) {
+                if (j == i && is_direct) || !kept(j) {
                     continue;
                 }
                 // A value that holds no reference, such as a number, gives the holder none.
@@ -830,9 +844,6 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// The `&mut` references in a struct, enum or array literal, with the type each points at,
-    /// as `&mut h` in `Sink { dst : &mut h }`. A call can store a reference through them too.
-    /// A call that gives back a `&mut`, as `as_holder(&mut h)`, can give back one it was given.
     fn wrapped_mutable_references<'e>(&self, expr: &'e Expr, out: &mut Vec<(&'e Expr, Type)>) {
         let gives_mut = || self.mutable_reference_target(expr, false).is_some();
         let parts: Vec<&Expr> = match expr {

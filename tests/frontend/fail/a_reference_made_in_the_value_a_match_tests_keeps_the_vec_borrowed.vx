@@ -5,17 +5,6 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// The value that a `match` tests borrows `v`. In each function, code that runs after that value
-// can still read a reference into `v`, so `v` cannot change:
-//
-// - `keep` stores a reference to an element of `v` in `h`. `h` can also be inside a struct
-//   argument, be given back by a call, or be given to a call inside an index.
-// - An arm uses the reference that the tested value holds.
-// - The `match` drops a value from the tested value after the arms, and its `drop` reads `v`.
-//   The value can be an enum, a struct of generic structs, or a struct with a row of a tensor.
-// - The tested value makes `x` point into `v`, and an arm reads `x`.
-// - The tested value is a row of a tensor, which points into the tensor.
-//
 // RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 import std::vec;
 
@@ -101,7 +90,6 @@ fn a_call_that_stores_a_reference_and_a_change_in_an_arm() -> i64 {
   return *h.r;
 }
 
-// The tested value can hold a reference too, and `h` still keeps its own.
 fn a_call_that_stores_a_reference_and_gives_one() -> i64 {
   let mut v = one();
   let zero = 0i64;
@@ -157,7 +145,6 @@ fn a_guard_written_as_a_struct_literal() -> void {
   }
 }
 
-// `x` gets the value of the `match`. Before that, the tested value makes `x` point into `v`.
 fn a_variable_that_the_tested_value_points_into_the_vec() -> i64 {
   let mut v = one();
   let other = one();
@@ -197,7 +184,6 @@ fn a_row_of_a_tensor() -> i32 {
   }
 }
 
-// `Wrap<i32>` holds no reference, but `Wrap<&i64>` does.
 struct Wrap<T> {
   value : T,
 }
