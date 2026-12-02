@@ -1,8 +1,26 @@
 // A method name alone gives no effects. A declared contract must hold in the method body.
+// Diagnostics show method names with their receiver types, as written in Vx.
 // RUN: not vxc %s --emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error
 // RUN: not vxc %s -j 2 --emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error
-// CHECK-DAG: Error[E8007]{{.*}}`calls_uncontracted_method` says `writes_only()`{{.*}}is_finite{{.*}}does not
-// CHECK-DAG: Error[E8007]{{.*}}broken{{.*}}says `writes_only()`{{.*}}uncontracted{{.*}}does not
+// CHECK-DAG: Error[E8007]{{.*}}`calls_uncontracted_method` says `writes_only()`{{.*}}`Counter::is_finite` does not
+// CHECK-DAG: Error[E8007]{{.*}}`Counter::broken` says `writes_only()`{{.*}}`uncontracted` does not
+// CHECK-DAG: Error[E8007]{{.*}}`broken` says `writes_only()`{{.*}}`uncontracted` does not
+// CHECK-DAG: Error[E8007]{{.*}}`pushes` says `writes_only()`{{.*}}`Vec<i32>::push` does not
+// CHECK-DAG: Error[E8007]{{.*}}`pushes` says `writes_only()`{{.*}}`new_values` does not
+
+import std::vec;
+
+fn pushes() -> i32
+ensures writes_only()
+{
+  let mut values = new_values();
+  values.push(1);
+  return 0;
+}
+
+fn new_values() -> Vec<i32> {
+  return Vec<i32>::new();
+}
 
 struct Counter {
   value: i32

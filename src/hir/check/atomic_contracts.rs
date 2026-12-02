@@ -523,9 +523,16 @@ impl crate::hir::TypeChecker<'_> {
 
     /// Methods are resolved to ordinary calls before this local body check.
     pub(crate) fn check_no_write_contract(&mut self, f: &Function) {
-        let shown = shown_function(&f.name, |t| self.env.generic_functions.contains_key(t));
+        let shown = self
+            .mono
+            .method_display_names
+            .get(&f.name)
+            .cloned()
+            .unwrap_or_else(|| {
+                shown_function(&f.name, |t| self.env.generic_functions.contains_key(t)).to_string()
+            });
         for clause in f.ensures.iter().filter(|e| is_writes_nothing(e)) {
-            self.check_writes_nothing(f, shown, clause.span());
+            self.check_writes_nothing(f, &shown, clause.span());
         }
     }
 
@@ -699,7 +706,11 @@ impl crate::hir::TypeChecker<'_> {
                 format!(
                     "`{shown}` says `writes_only()`, so it may call only a function that says \
                      it too, but `{}` does not",
-                    fc.name
+                    self.mono
+                        .method_display_names
+                        .get(&fc.name)
+                        .map(String::as_str)
+                        .unwrap_or(&fc.name)
                 ),
                 fc.span,
             )),

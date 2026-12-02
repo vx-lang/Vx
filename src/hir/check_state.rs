@@ -738,6 +738,8 @@ impl Default for ConstEvalState {
 /// produces them.
 #[derive(Default)]
 pub struct MonoState {
+    /// Method names for diagnostics, indexed by the names used for generated functions.
+    pub method_display_names: HashMap<Symbol, String>,
     /// Concrete instantiations produced during checking, with the hash of the arguments.
     pub functions: Vec<(Function, u64)>,
     /// Structs synthesized during checking (closure environments, instantiated generics).
