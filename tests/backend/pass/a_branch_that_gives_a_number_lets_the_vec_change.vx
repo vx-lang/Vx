@@ -1,0 +1,51 @@
+//===- a_branch_that_gives_a_number_lets_the_vec_change.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A branch that reads through its own reference `q` and gives a number keeps no borrow of `v`.
+// A branch that gives `q` itself keeps `v` borrowed only while the variable that takes it is used.
+//
+// EXPECT: 5
+// EXPECT: 7
+import std::vec;
+
+fn one() -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(5i64);
+  return v;
+}
+
+fn gives_a_number(c : bool) -> i64 {
+  let mut v = one();
+  let n = if c {
+    let q = v.get_ref(0);
+    *q
+  } else {
+    0i64
+  };
+  v.push(6i64);
+  return n;
+}
+
+fn gives_a_reference_that_is_not_used_after(c : bool) -> i64 {
+  let mut v = one();
+  let w = one();
+  let s : &i64 = if c {
+    let q = v.get_ref(0);
+    q
+  } else {
+    w.get_ref(0)
+  };
+  let n = *s + 2i64;
+  v.push(6i64);
+  return n;
+}
+
+fn main() -> i32 {
+  println!("{}", gives_a_number(true));
+  println!("{}", gives_a_reference_that_is_not_used_after(true));
+  return 0;
+}
