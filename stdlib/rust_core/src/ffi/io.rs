@@ -1304,9 +1304,11 @@ mod tests {
         assert_ne!(local.port(), 0, "the system chose a port");
     }
 
-    /// The device that the socket of `stream` is bound to, as `SO_BINDTODEVICE` gives it.
+    /// The device that the socket of `stream` is bound to, as `SO_BINDTODEVICE` gives it, or
+    /// `None` when the system cannot read the option back. QEMU's user mode cannot, and gives
+    /// `EINVAL`.
     #[cfg(target_os = "linux")]
-    fn bound_device(stream: &std::net::TcpStream) -> String {
+    fn bound_device(stream: &std::net::TcpStream) -> Option<String> {
         let mut name = [0u8; 64];
         let mut len = name.len() as libc::socklen_t;
         let got = unsafe {
@@ -1318,9 +1320,16 @@ mod tests {
                 &mut len,
             )
         };
-        assert_eq!(got, 0, "getsockopt of SO_BINDTODEVICE");
+        if got != 0 {
+            let e = std::io::Error::last_os_error();
+            assert!(
+                e.raw_os_error() == Some(libc::EINVAL),
+                "getsockopt of SO_BINDTODEVICE: {e}"
+            );
+            return None;
+        }
         let name = &name[..len as usize];
-        String::from_utf8(name.split(|&b| b == 0).next().unwrap().to_vec()).unwrap()
+        Some(String::from_utf8(name.split(|&b| b == 0).next().unwrap().to_vec()).unwrap())
     }
 
     /// `vx_tcp_stream_try_connect_on` binds the socket to the device before the connect, with
@@ -1355,7 +1364,9 @@ mod tests {
             let (status, stream, _, _) = try_on("lo", local);
             assert_eq!(status, 0, "a connect on lo from {local:?}");
             let stream = unsafe { Box::from_raw(stream.cast::<std::net::TcpStream>()) };
-            assert_eq!(bound_device(&stream), "lo", "from {local:?}");
+            if let Some(device) = bound_device(&stream) {
+                assert_eq!(device, "lo", "from {local:?}");
+            }
             assert_eq!(stream.local_addr().unwrap().ip().to_string(), from);
             listener.accept().unwrap();
         }
