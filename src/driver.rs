@@ -2243,6 +2243,13 @@ fn module_text_with_locations(module: &melior::ir::Module) -> Result<String, Str
         .map_err(|e| format!("could not print the MLIR module: {e}"))
 }
 
+/// Upstream's `convert-linalg-to-loops` and `convert-vector-to-llvm` merge blocks, so they run
+/// only on the functions that have a linalg or a vector op. Shared with src/codegen/mod.rs.
+pub(crate) const LINALG_TO_LOOPS: &str =
+    "vx-on-functions-using{dialect=linalg pipeline=convert-linalg-to-loops}";
+pub(crate) const VECTOR_TO_LLVM: &str =
+    "vx-on-functions-using{dialect=vector pipeline=convert-vector-to-llvm}";
+
 fn get_optimization_pipeline(
     opt_level: u8,
     llvm_lower: bool,
@@ -2304,9 +2311,12 @@ fn get_optimization_pipeline(
         // `vx-to-llvm` expands a lane matmul on the CPU, which converts fp8 tiles to f32.
         passes.push("vx-expand-narrow-floats".to_string());
         passes.push("arith-expand{include-bf16=true}".to_string());
-        passes.push("func.func(convert-linalg-to-loops,lower-affine)".to_string());
+        // No pass from here on merges blocks, except in a function with a linalg or a vector
+        // op. See `ExpandStridedMetadataPass` in src/dialect/VxLowering.cpp.
+        passes.push(LINALG_TO_LOOPS.to_string());
+        passes.push("func.func(lower-affine)".to_string());
         passes.push("convert-scf-to-cf".to_string());
-        passes.push("expand-strided-metadata".to_string());
+        passes.push("vx-expand-strided-metadata".to_string());
         // A buffer that does not escape its function and is small enough belongs on the stack,
         // not in a `malloc` nothing frees (#641). The limit is per buffer: a program's tensors
         // run to megabytes and the default stack is 8 MiB, so only the small ones -- array
@@ -2330,7 +2340,7 @@ fn get_optimization_pipeline(
         // Keep in sync with the pipeline in src/codegen/mod.rs.
         passes.push("symbol-dce".to_string());
         passes.push("finalize-memref-to-llvm".to_string());
-        passes.push("convert-vector-to-llvm".to_string());
+        passes.push(VECTOR_TO_LLVM.to_string());
         // A math op with no LLVM intrinsic becomes a libm call, declared as a `func.func`, so
         // both math conversions run before `convert-func-to-llvm`.
         passes.push("convert-func-to-llvm".to_string());

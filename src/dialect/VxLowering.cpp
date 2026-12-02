@@ -29,6 +29,7 @@
 #include "mlir/Dialect/Linalg/Transforms/Transforms.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/MemRef/Transforms/Transforms.h"
 #include "mlir/Dialect/NVGPU/IR/NVGPUDialect.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/UB/IR/UBOps.h"
@@ -42,6 +43,7 @@
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/InitAllPasses.h"
 #include "mlir/Interfaces/CallInterfaces.h"
+#include "mlir/Interfaces/FunctionInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Pass/PassRegistry.h"
@@ -14135,6 +14137,130 @@ struct RaiseLoopAccessesPass
   }
 };
 
+// Upstream's `expand-strided-metadata` with the same patterns, but with
+// `Normal` region simplification, not the default `Aggressive`, which merges
+// blocks. A merge of two blocks that differ only in which stack slot they use
+// makes one block that takes the slot as an argument, and LLVM then cannot keep
+// that slot in registers. Each `?` ends in such a block, so a merge left a
+// `Result`-returning function with many slots, too large for LLVM to inline.
+struct ExpandStridedMetadataPass
+    : public PassWrapper<ExpandStridedMetadataPass, OperationPass<>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ExpandStridedMetadataPass)
+
+  llvm::StringRef getArgument() const override {
+    return "vx-expand-strided-metadata";
+  }
+
+  llvm::StringRef getDescription() const override {
+    return "Upstream's expand-strided-metadata, without block merging";
+  }
+
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<affine::AffineDialect, arith::ArithDialect,
+                    memref::MemRefDialect>();
+  }
+
+  void runOnOperation() override {
+    RewritePatternSet patterns(&getContext());
+    memref::populateExpandStridedMetadataPatterns(patterns);
+    GreedyRewriteConfig config;
+    config.setRegionSimplificationLevel(GreedySimplifyRegionLevel::Normal);
+    if (failed(
+            applyPatternsGreedily(getOperation(), std::move(patterns), config)))
+      signalPassFailure();
+  }
+};
+
+// Runs `pipeline` on each function that has an op of `dialect`, and leaves
+// the other functions as they are. It is for an upstream pass that merges
+// blocks (see `ExpandStridedMetadataPass`) and has work to do in few
+// functions: `convert-vector-to-llvm` and `convert-linalg-to-loops`.
+struct OnFunctionsUsingPass
+    : public PassWrapper<OnFunctionsUsingPass, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(OnFunctionsUsingPass)
+
+  OnFunctionsUsingPass() = default;
+  OnFunctionsUsingPass(const OnFunctionsUsingPass &other)
+      : PassWrapper(other), nested(other.nested) {}
+
+  llvm::StringRef getArgument() const override {
+    return "vx-on-functions-using";
+  }
+
+  llvm::StringRef getDescription() const override {
+    return "Runs a pipeline on each function that has an op of a dialect";
+  }
+
+  LogicalResult initializeOptions(
+      StringRef options,
+      function_ref<LogicalResult(const Twine &)> errorHandler) override {
+    if (failed(Pass::initializeOptions(options, errorHandler)))
+      return failure();
+    nested = OpPassManager(OpPassManager::Nesting::Implicit);
+    if (failed(parsePassPipeline(pipeline, nested)))
+      return errorHandler("vx-on-functions-using: the pipeline `" + pipeline +
+                          "` does not parse");
+    return success();
+  }
+
+  void getDependentDialects(DialectRegistry &registry) const override {
+    nested.getDependentDialects(registry);
+  }
+
+  void runOnOperation() override {
+    if (dialect.empty() || pipeline.empty()) {
+      getOperation().emitError("vx-on-functions-using needs a dialect and a "
+                               "pipeline");
+      return signalPassFailure();
+    }
+    auto inDialect = [&](Operation *op) {
+      return op->getName().getDialectNamespace() == dialect;
+    };
+    // An op of the dialect outside every function would not be lowered.
+    WalkResult outside = getOperation()->walk([&](Operation *op) {
+      if (inDialect(op) && !op->getParentOfType<FunctionOpInterface>()) {
+        op->emitError("vx-on-functions-using: this op is outside every "
+                      "function, so `")
+            << pipeline << "` would not run on it";
+        return WalkResult::interrupt();
+      }
+      return WalkResult::advance();
+    });
+    if (outside.wasInterrupted())
+      return signalPassFailure();
+
+    SmallVector<FunctionOpInterface> users, others;
+    getOperation()->walk<WalkOrder::PreOrder>([&](FunctionOpInterface fn) {
+      if (fn->walk([&](Operation *op) {
+              return inDialect(op) ? WalkResult::interrupt()
+                                   : WalkResult::advance();
+            }).wasInterrupted())
+        users.push_back(fn);
+      else
+        others.push_back(fn);
+      return WalkResult::skip();
+    });
+    for (FunctionOpInterface fn : users)
+      if (failed(runPipeline(nested, fn)))
+        return signalPassFailure();
+    // The upstream pass would also fold and remove dead ops in the other
+    // functions, as its greedy driver does with no pattern to apply. Do the
+    // same, without the block merging.
+    GreedyRewriteConfig config;
+    config.setRegionSimplificationLevel(GreedySimplifyRegionLevel::Normal);
+    FrozenRewritePatternSet noPatterns{RewritePatternSet(&getContext())};
+    for (FunctionOpInterface fn : others)
+      (void)applyPatternsGreedily(fn, noPatterns, config);
+  }
+
+  Option<std::string> dialect{*this, "dialect",
+                              llvm::cl::desc("The namespace of the dialect")};
+  Option<std::string> pipeline{
+      *this, "pipeline",
+      llvm::cl::desc("The pipeline to run on each function that uses it")};
+  OpPassManager nested{OpPassManager::Nesting::Implicit};
+};
+
 // Upstream's `convert-linalg-to-affine-loops` makes an `affine.for` for each
 // loop of a linalg op, with a size of an operand as its bound. A size that a
 // loop computes, such as that of a tensor made in the loop, is not an affine
@@ -14184,7 +14310,11 @@ struct LinalgToAffineLoopsPass
     patterns.add<Lower>(context);
     memref::DimOp::getCanonicalizationPatterns(patterns, context);
     affine::AffineApplyOp::getCanonicalizationPatterns(patterns, context);
-    (void)applyPatternsGreedily(getOperation(), std::move(patterns));
+    // `Normal`, not the default `Aggressive`, which merges blocks. See
+    // `ExpandStridedMetadataPass`.
+    GreedyRewriteConfig config;
+    config.setRegionSimplificationLevel(GreedySimplifyRegionLevel::Normal);
+    (void)applyPatternsGreedily(getOperation(), std::move(patterns), config);
   }
 };
 
@@ -15181,6 +15311,12 @@ void registerVxPasses() {
   });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return std::make_unique<UnrollLoopsPass>();
+  });
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+    return std::make_unique<ExpandStridedMetadataPass>();
+  });
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+    return std::make_unique<OnFunctionsUsingPass>();
   });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return std::make_unique<LinalgToAffineLoopsPass>();
