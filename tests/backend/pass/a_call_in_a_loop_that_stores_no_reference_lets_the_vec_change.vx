@@ -19,6 +19,7 @@
 // CHECK-NEXT: {{^}}numbers behind a &mut parameter: 6{{$}}
 // CHECK-NEXT: {{^}}a method that takes &self: 15{{$}}
 // CHECK-NEXT: {{^}}a method whose parameter says !keeps: 15{{$}}
+// CHECK-NEXT: {{^}}a push into a &mut Vec<i64>: 5{{$}}
 import std::vec;
 
 struct Holder {
@@ -165,6 +166,14 @@ fn a_method_whose_parameter_says_not_kept() -> i64 {
   return total;
 }
 
+fn a_push_into_a_mut_vec_of_numbers(out : &mut Vec<i64>, v : &mut Vec<i64>) -> i64 {
+  for i in 0..3 {
+    out.push(v.get(0));
+    v.push(6i64);
+  }
+  return out.get(0);
+}
+
 fn main() -> i32 {
   println!("a number from a function call: {}", a_number_from_a_function_call());
   println!("a number from a method call: {}", a_number_from_a_method_call());
@@ -174,5 +183,8 @@ fn main() -> i32 {
   println!("numbers behind a &mut parameter: {}", numbers_behind_a_mut_parameter(&mut seen));
   println!("a method that takes &self: {}", a_method_that_takes_shared_self());
   println!("a method whose parameter says !keeps: {}", a_method_whose_parameter_says_not_kept());
+  let mut out = Vec<i64>::new();
+  let mut v = one();
+  println!("a push into a &mut Vec<i64>: {}", a_push_into_a_mut_vec_of_numbers(&mut out, &mut v));
   return 0;
 }

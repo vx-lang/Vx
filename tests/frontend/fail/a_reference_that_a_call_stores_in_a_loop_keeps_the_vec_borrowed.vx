@@ -126,6 +126,67 @@ fn a_borrow_of_a_variable() -> i64 {
   return *h.r;
 }
 
+fn a_call_through_a_local_reference_before_the_loop(v : &mut Vec<i64>) -> i64 {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let hr = &mut h;
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      keep(hr, v.get_ref(0));
+    }
+  }
+  return *h.r;
+}
+
+fn a_call_through_a_local_reference_inside_the_loop(v : &mut Vec<i64>) -> i64 {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      let hr = &mut h;
+      keep(hr, v.get_ref(0));
+    }
+  }
+  return *h.r;
+}
+
+// `hr` points at `other` after the call, but `h` still holds the reference stored in the first pass.
+fn a_local_reference_reassigned_after_the_call(v : &mut Vec<i64>, other : &mut Holder) -> i64 {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut hr = &mut h;
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      keep(hr, v.get_ref(0));
+    }
+    hr = other;
+  }
+  return *h.r;
+}
+
+fn a_call_through_a_reborrowed_parameter_inside_the_loop(p : &mut Holder, v : &mut Vec<i64>) -> void {
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      let hr = &mut *p;
+      keep(hr, v.get_ref(0));
+    }
+  }
+}
+
 fn main() -> i32 {
   println!("{}", a_call_in_the_first_pass());
   println!("{}", a_method_call_in_the_first_pass());
@@ -133,5 +194,14 @@ fn main() -> i32 {
   println!("{}", a_call_in_an_if_condition());
   println!("{}", a_call_on_every_pass());
   println!("{}", a_borrow_of_a_variable());
+  let mut v = one();
+  let zero = 0i64;
+  let mut other = Holder {
+    r : &zero
+  };
+  println!("{}", a_call_through_a_local_reference_before_the_loop(&mut v));
+  println!("{}", a_call_through_a_local_reference_inside_the_loop(&mut v));
+  println!("{}", a_local_reference_reassigned_after_the_call(&mut v, &mut other));
+  a_call_through_a_reborrowed_parameter_inside_the_loop(&mut other, &mut v);
   return 0;
 }
