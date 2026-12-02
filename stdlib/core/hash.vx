@@ -211,6 +211,26 @@ impl Hasher for FoldHasher {
     return 0;
   }
 
+  fn write_u32(self : &mut FoldHasher, v : u32) -> i32 {
+    if self.nbuf <= 4u64 {
+      self.buf = self.buf | ((v as u64) << (self.nbuf * 8u64));
+      self.nbuf = self.nbuf + 4u64;
+      self.count = self.count + 4u64;
+      if self.nbuf == 8u64 {
+        self.take_word(self.buf);
+        self.buf = 0u64;
+        self.nbuf = 0u64;
+      }
+      return 0;
+    }
+    let mut x : u32 = v;
+    for _i in 0..4 {
+      let _byte = self.write_u8((x & 255u32) as u8);
+      x = x >> 8u32;
+    }
+    return 0;
+  }
+
   fn write_u64(self : &mut FoldHasher, v : u64) -> i32 {
     if self.nbuf == 0u64 {
       self.take_word(v);
@@ -226,9 +246,9 @@ impl Hasher for FoldHasher {
   }
 
   fn finish(self : &FoldHasher) -> u64 {
-    // The count of bytes goes in the top byte, which the at most 7 bytes left never reach. So
-    // "a" and "a" then a 0 byte do not hash the same.
-    let tail = self.buf ^ ((self.count & 255u64) << 56u64);
+    // The top byte holds `count ^ 8`, which the at most 7 leftover bytes never reach.
+    // This makes `tail` zero for an 8-byte key, while 0 bytes and 8 zero bytes still hash differently.
+    let tail = self.buf ^ (((self.count ^ 8u64) & 255u64) << 56u64);
     if self.has_word {
       return folded_multiply(self.acc ^ self.word, self.fold ^ tail);
     }
