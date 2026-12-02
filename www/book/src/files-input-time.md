@@ -371,6 +371,10 @@ gave the socket, as `local_addr` writes it. curl's `-v` prints this address for 
 address. `local` is empty when the connect failed before the socket had an address, for example
 at a failed bind.
 
+`TcpStream::try_connect_on(&root.network, &addr, &device, &local)` binds the socket to the network
+device `device`, such as `eth0`, before the connect, as curl's `--interface` does. Then the
+connection goes only through that device. An empty `local` connects from no chosen address.
+
 `UnixStream::connect(&root.network, &path)` connects to a Unix-domain socket, whose address is
 the path of a socket file. `UnixListener::bind` makes one and `accept` takes its connections. A
 `UnixStream` has the same `read`, `write`, `read_exact` and `write_all` as a `TcpStream`. They
@@ -394,6 +398,8 @@ failed:
 - `InUse`: another socket uses the address.
 - `CannotBind(code)`: `connect_from` could not bind the socket to its local address, with the
   error number of the system.
+- `CannotBindDevice(code)`: `try_connect_on` could not bind the socket to its network device,
+  with the error number of the system.
 - `Cancelled`: the program cancelled the `tasks` block of the task while the call waited.
 - `Os(code)`: another failure, with the error number of the system.
 
