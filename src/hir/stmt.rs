@@ -378,45 +378,65 @@ impl<'a> TypeChecker<'a> {
         let local = Self::loop_local_uses(body);
         let is_local =
             |e: &Expr| Self::root_identifier(e).is_some_and(|id| local.contains(&id.span));
+        let mut_targets = Self::loop_mut_targets(body, &local);
         // `h = ..` replaces what a store left in `h` or in a part of `h`. It does not when the
         // new value reads `h`, as `h = Holder { r : h.r }` does.
-        let replaces = |s: &Statement, place: &Expr| match (s, Self::root_identifier(place)) {
-            (Statement::Assign(a), Some(root)) => {
-                let mut reads_root = false;
+        let replaces = |s: &Statement, holder: &str| match s {
+            Statement::Assign(a) => {
+                let mut reads_holder = false;
                 crate::syntax::visit_expr(&a.rhs, &mut |e| {
                     if let Expr::Identifier(id) = e {
-                        reads_root |= id.name == root.name && !local.contains(&id.span);
+                        reads_holder |= id.name.as_ref() == holder && !local.contains(&id.span);
                     }
                 });
-                matches!(&a.lhs, Expr::Identifier(id) if id.name == root.name)
+                matches!(&a.lhs, Expr::Identifier(id) if id.name.as_ref() == holder)
                     && !is_local(&a.lhs)
-                    && !reads_root
+                    && !reads_holder
             }
             _ => false,
         };
         let mut assignments = Vec::new();
         for (k, stmt) in body.iter().enumerate() {
-            let mut stores = self.stores_in(stmt);
-            if !continues {
-                stores.retain(|(lhs, _)| !body[k + 1..].iter().any(|s| replaces(s, lhs)));
+            for (lhs, rhs) in self.stores_in(stmt) {
+                let Some(root_id) = Self::root_identifier_through(&lhs) else {
+                    continue;
+                };
+                // Follow references (before or inside the loop) to each outer variable a store
+                // through `lhs` can reach.
+                let mut seen = HashSet::new();
+                let mut pending = vec![(root_id.name.to_string(), local.contains(&root_id.span))];
+                let mut holders = Vec::new();
+                while let Some((name, is_loc)) = pending.pop() {
+                    if !seen.insert((name.clone(), is_loc)) {
+                        continue;
+                    }
+                    if !is_loc {
+                        holders.push(name.clone());
+                        for target in self.borrow.mut_borrowed_by(&name) {
+                            pending.push((target, false));
+                        }
+                    }
+                    if let Some(targets) = mut_targets.get(&(name, is_loc)) {
+                        pending.extend(targets.iter().cloned());
+                    }
+                }
+                for holder in holders {
+                    if !continues && body[k + 1..].iter().any(|s| replaces(s, &holder)) {
+                        continue;
+                    }
+                    assignments.push((holder, lhs.clone(), rhs.clone()));
+                }
             }
-            assignments.extend(stores);
         }
         let mut seeds = Vec::new();
-        for (lhs, rhs) in assignments {
-            if is_local(&lhs) {
-                continue;
-            }
-            let Some((holder, _)) = Self::extract_base_and_path(&lhs) else {
-                continue;
-            };
+        for (holder, lhs, rhs) in assignments {
             let holder_ty = match self.lookup(&holder).map(|(t, _)| t.clone()) {
                 Some(ty) if self.type_can_hold_reference(&ty) => ty,
                 _ => continue,
             };
             // `info.text = text_of(&u)` with `info : &mut Info` stores a `Vec<u8>` in `info`.
             // The stored value cannot hold a reference, so `info` keeps no borrow of `u`.
-            if !self.type_can_hold_reference(&self.check_expr_type_probe(&lhs)) {
+            if !is_local(&lhs) && !self.type_can_hold_reference(&self.check_expr_type_probe(&lhs)) {
                 continue;
             }
             let depth = self.scope_depth_of(&holder);
@@ -428,7 +448,14 @@ impl<'a> TypeChecker<'a> {
             });
             // A method's result may point into its receiver, as a call's may point into a
             // reference argument. The method may not be instantiated yet, so this does not ask it.
-            let is_mut = matches!(holder_ty, Type::Borrow { is_mut: true, .. });
+            let is_mut = matches!(
+                &holder_ty,
+                Type::Borrow {
+                    is_mut: true,
+                    inner,
+                    ..
+                } if !self.type_can_hold_reference(inner)
+            );
             for base in Self::method_receivers_in_value(&rhs) {
                 borrowed.push((base.clone(), is_mut));
             }
@@ -439,11 +466,14 @@ impl<'a> TypeChecker<'a> {
                 let Some((base, path)) = Self::extract_base_and_path(&place) else {
                     continue;
                 };
-                let owned = matches!(
+                let borrowable = matches!(
                     self.lookup(&base).map(|(t, _)| t),
-                    Some(t) if !matches!(t, Type::Borrow { .. } | Type::Pointer(..) | Type::Ref(..))
+                    Some(t) if !matches!(
+                        t,
+                        Type::Borrow { is_mut: false, .. } | Type::Pointer(..) | Type::Ref(..)
+                    )
                 );
-                if base == holder || !owned {
+                if base == holder || !borrowable {
                     continue;
                 }
                 let seed = (
@@ -542,6 +572,44 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Like `root_identifier`, also stepping through `&`, `&mut`, and `*`.
+    fn root_identifier_through(e: &Expr) -> Option<&crate::syntax::IdentifierExpr> {
+        match e {
+            Expr::Identifier(id) => Some(id),
+            Expr::MemberAccess(m) => Self::root_identifier_through(&m.base),
+            Expr::IndexAccess(i) => Self::root_identifier_through(&i.base),
+            Expr::Borrow(b) => Self::root_identifier_through(&b.expr),
+            Expr::Dereference(d) => Self::root_identifier_through(&d.expr),
+            _ => None,
+        }
+    }
+
+    /// For each loop-local variable bound to `&mut target` in `body`, the variable it borrows.
+    /// Keyed by `(name, true)` so a loop-local variable does not mix with an outer variable of
+    /// the same name.
+    fn loop_mut_targets(
+        body: &[Statement],
+        local: &HashSet<crate::syntax::Span>,
+    ) -> HashMap<(String, bool), Vec<(String, bool)>> {
+        let mut map: HashMap<(String, bool), Vec<(String, bool)>> = HashMap::new();
+        Self::each_block(body, &mut |block| {
+            for stmt in block {
+                if let Statement::LetDecl(l) = stmt {
+                    if let Expr::Borrow(b) = &l.expr {
+                        if b.is_mut {
+                            if let Some(id) = Self::root_identifier_through(&b.expr) {
+                                map.entry((l.name.to_string(), true))
+                                    .or_default()
+                                    .push((id.name.to_string(), local.contains(&id.span)));
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        map
+    }
+
     /// The receivers of the method calls whose results make up `value`: `value` itself, or a
     /// field of a struct literal.
     fn method_receivers_in_value(value: &Expr) -> Vec<&Expr> {
@@ -593,7 +661,14 @@ impl<'a> TypeChecker<'a> {
                                 is_mut: true,
                                 ..
                             }
-                            | Type::Pointer(inner, _, true) => Some((**inner).clone()),
+                            | Type::Pointer(inner, _, true) => {
+                                // A generic method like `Vec<T>::push` has an unsubstituted `Vec<T>`
+                                // here; use the argument's concrete target type when it is known.
+                                match self.mutable_reference_target(arg, is_receiver) {
+                                    Some(t) if !matches!(t, Type::Unknown) => Some(t),
+                                    _ => Some((**inner).clone()),
+                                }
+                            }
                             _ => None,
                         };
                         (target, params[i].clone())
@@ -604,10 +679,7 @@ impl<'a> TypeChecker<'a> {
                     ),
                 };
                 if target.is_some_and(|t| self.type_can_hold_reference(&t)) {
-                    places.push(match arg {
-                        Expr::Borrow(b) => (*b.expr).clone(),
-                        other => (*other).clone(),
-                    });
+                    places.push((*arg).clone());
                 }
                 let kept = i >= 32 || not_kept & (1 << i) == 0;
                 if !kept || !self.type_can_hold_reference(&ty) {
