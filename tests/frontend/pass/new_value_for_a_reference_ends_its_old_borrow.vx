@@ -33,7 +33,49 @@ fn struct_holding_a_reference() -> i32 {
   return *outer.r + x;
 }
 
+// Both exits from the outer loop replace the borrow that the inner loop kept.
+fn reassign_before_each_break(early : bool) -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let z = 3;
+  let mut r = &x;
+  loop {
+    loop {
+      break;
+    }
+    if early {
+      r = &y;
+      // This r goes out of scope at the break.
+      let r = &x;
+      let _ = *r;
+      break;
+    }
+    r = &z;
+    break;
+  }
+  x = 5;
+  return *r + x;
+}
+
+fn read_before_changing_the_owner(early : bool) -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let mut r = &x;
+  loop {
+    if early {
+      break;
+    }
+    r = &y;
+    break;
+  }
+  let value = *r;
+  x = 5;
+  return value + x;
+}
+
 fn main() -> i32 {
   print(reference() + struct_holding_a_reference());
+  print(reassign_before_each_break(true));
+  print(read_before_changing_the_owner(false));
   return 0;
 }

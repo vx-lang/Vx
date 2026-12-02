@@ -1,0 +1,50 @@
+//===- borrows_kept_at_each_break.vx - Vx Compiler -----------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s --print-ast 2>&1 | FileCheck %s
+
+import std::vec;
+
+// Each break can leave r pointing to a different value.
+fn choose(first : bool, second : bool) -> i64 {
+  let mut v = Vec<i64>::with_capacity(2);
+  v.push(1i64);
+  let mut middle = 2i64;
+  let mut last = 3i64;
+  let mut r = v.get_ref(0);
+  loop {
+    if first {
+      break;
+    }
+    r = &middle;
+    match second {
+      true => {
+        // This name hides the value that r still borrows.
+        let middle = 0i64;
+        break;
+      }
+      false => {}
+    }
+    r = &last;
+    break;
+  }
+  for _ in 0..1 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:{{.*}}Cannot borrow 'v' as mutable
+    v.push(4i64);
+  }
+  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:{{.*}}`middle` is assigned while it is borrowed
+  middle = 5i64;
+  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:{{.*}}`last` is assigned while it is borrowed
+  last = 6i64;
+  return *r;
+}
+
+fn main() -> i32 {
+  return choose(true, false) as i32;
+}
+
+// CHECK: 3 error(s) emitted
