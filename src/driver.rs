@@ -15,7 +15,10 @@ use crate::parser::MacroExpander;
 use crate::syntax_printer::AstPrinter;
 use clap::{Parser, ValueEnum};
 use codegen::MeliorGenerator;
+use melior::ir::attribute::{ArrayAttribute, StringAttribute};
 use melior::ir::operation::OperationLike;
+use melior::ir::operation::OperationMutLike;
+use melior::ir::BlockLike;
 use std::path::{Path, PathBuf};
 
 use crate::config::Schedule;
@@ -1893,7 +1896,6 @@ impl CompilerDriver {
                             d.isa.as_deref(),
                             &d.features,
                         )?;
-                        use melior::ir::operation::OperationMutLike;
                         module.as_operation_mut().set_attribute(
                             "llvm.target_triple",
                             melior::ir::attribute::StringAttribute::new(context, spec.triple)
@@ -1904,12 +1906,65 @@ impl CompilerDriver {
                             melior::ir::attribute::StringAttribute::new(context, spec.data_layout)
                                 .into(),
                         );
+
                         if let Some(features) = &spec.features {
-                            module.as_operation_mut().set_attribute(
-                                "target-features",
-                                melior::ir::attribute::StringAttribute::new(context, features)
-                                    .into(),
+                            let pair = ArrayAttribute::new(
+                                context,
+                                &[
+                                    StringAttribute::new(context, "target-features").into(),
+                                    StringAttribute::new(context, features).into(),
+                                ],
                             );
+                            // The same pair in its MLIR text, for splicing into a
+                            // passthrough that already carries attributes.
+                            let pair_text = format!("[\"target-features\", \"{features}\"]");
+                            let triple = spec.triple;
+
+                            let mut next = module.body().first_operation_mut();
+                            while let Some(mut op) = next {
+                                next = op.next_in_block_mut();
+                                if op.name().as_string_ref().as_str() != Ok("llvm.func") {
+                                    continue;
+                                }
+                                match op.attribute("passthrough") {
+                                    Err(_) => {
+                                        op.set_attribute(
+                                            "passthrough",
+                                            ArrayAttribute::new(context, &[pair.into()]).into(),
+                                        );
+                                    }
+                                    Ok(existing) => {
+                                        // melior 0.27's ArrayAttribute::try_from checks
+                                        // `is_dense_i64_array`, so it refuses every real
+                                        // array attribute; the elements cannot be read
+                                        // through it. The attribute renders to its own MLIR
+                                        // text, so splice the pair in before the last `]` of
+                                        // the outermost array and re-parse. One bracket, so
+                                        // a nested pair such as `["probe-stack",
+                                        // "inline-asm"]` stays a pair.
+                                        let text = existing.to_string();
+                                        if !(text.starts_with('[') && text.ends_with(']')) {
+                                            return Err(format!(
+                                                "the passthrough of a function of the module \
+                                                 for {triple} is not an array: {text}"
+                                            ));
+                                        }
+                                        let spliced =
+                                            format!("{}, {}]", &text[..text.len() - 1], pair_text);
+                                        op.set_attribute(
+                                            "passthrough",
+                                            melior::ir::Attribute::parse(context, &spliced)
+                                                .ok_or_else(|| {
+                                                    format!(
+                                                        "could not parse the spliced passthrough \
+                                                         of a function of the module for \
+                                                         {triple}: {spliced}"
+                                                    )
+                                                })?,
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
                 }
