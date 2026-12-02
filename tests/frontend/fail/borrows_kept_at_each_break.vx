@@ -5,23 +5,25 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
+// A reference can point to a different value at each loop exit. Each value must stay borrowed until the last read.
 // RUN: not vxc %s --print-ast 2>&1 | FileCheck %s
 
 import std::vec;
 
-fn choose(first : bool, second : bool) -> i64 {
+fn three_breaks_keep_three_borrows(keep_first : bool, use_last : bool) -> i64 {
   let mut v = Vec<i64>::with_capacity(2);
   v.push(1i64);
   let mut middle = 2i64;
   let mut last = 3i64;
   let mut r = v.get_ref(0);
   loop {
-    if first {
+    if keep_first {
       break;
     }
     r = &middle;
+    // This hides the name of the value that `r` still borrows.
     let middle = 0i64;
-    match second {
+    match use_last {
       true => {
         r = &last;
         break;
@@ -30,13 +32,11 @@ fn choose(first : bool, second : bool) -> i64 {
     }
     break;
   }
-  for _ in 0..1 {
-    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:{{.*}}Cannot borrow 'v' as mutable
-    v.push(4i64);
-  }
-  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:{{.*}}`middle` is assigned while it is borrowed
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(4i64);
+  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:3: `middle` is assigned while it is borrowed
   middle = 5i64;
-  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:{{.*}}`last` is assigned while it is borrowed
+  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:3: `last` is assigned while it is borrowed
   last = 6i64;
   return *r;
 }
@@ -44,27 +44,98 @@ fn choose(first : bool, second : bool) -> i64 {
 fn break_on_the_next_pass(repeat : bool) -> i32 {
   let mut x = 1;
   let y = 2;
-  let mut r = &y;
+  let other = &y;
+  let mut r = other;
   let mut done = false;
   loop {
+    // Reading `x` leaves the reference from the previous pass in `r`.
+    let _ = x;
     if done {
       break;
     }
+    r = &x;
     if repeat {
-      r = &x;
       done = true;
       continue;
     }
-    r = &y;
+    r = other;
     break;
   }
-  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:{{.*}}`x` is assigned while it is borrowed
+  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:3: `x` is assigned while it is borrowed
   x = 3;
   return *r;
 }
 
-fn main() -> i32 {
-  return (choose(true, false) as i32) + break_on_the_next_pass(true);
+fn for_break_before_reassignment(v : &mut Vec<i64>, stop : bool) -> i64 {
+  let other = 0i64;
+  let mut r = v.get_ref(0);
+  for _ in 0..2 {
+    if stop {
+      break;
+    }
+    r = &other;
+    break;
+  }
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *r;
 }
 
-// CHECK: 4 error(s) emitted
+fn for_continue_before_reassignment(skip : bool) -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let mut r = &y;
+  for _ in 0..2 {
+    r = &x;
+    if skip {
+      continue;
+    }
+    r = &y;
+  }
+  // The last pass can continue with `r` still pointing at `x`.
+  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:3: `x` is assigned while it is borrowed
+  x = 3;
+  return *r;
+}
+
+fn inner_loop_breaks_with_a_borrow(stop : bool) -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let mut r = &y;
+  loop {
+    loop {
+      r = &x;
+      if stop {
+        break;
+      }
+      r = &y;
+      break;
+    }
+    break;
+  }
+  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:3: `x` is assigned while it is borrowed
+  x = 3;
+  return *r;
+}
+
+fn only_the_inner_r_gets_a_new_value() -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let z = 3;
+  let r = &x;
+  loop {
+    let mut r = &y;
+    r = &z;
+    let _ = *r;
+    break;
+  }
+  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:3: `x` is assigned while it is borrowed
+  x = 5;
+  return *r;
+}
+
+fn main() -> i32 {
+  return 0;
+}
+
+// CHECK: 8 error(s) emitted

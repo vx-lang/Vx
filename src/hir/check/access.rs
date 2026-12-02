@@ -2589,19 +2589,24 @@ impl<'a> TypeChecker<'a> {
         self.scopes.len().saturating_sub(1)
     }
 
-    /// The depth of the scope `name` was declared in. Vx has no globals, so a name that is
-    /// not open any more was declared in a block that has already ended, deeper than here.
     /// Whether no variable named `name` hides another one. The borrow table names variables, so
     /// two variables of one name share their records.
     pub(crate) fn declared_once(&self, name: &str) -> bool {
         self.scopes.iter().filter(|s| s.contains_key(name)).count() == 1
     }
 
+    /// The depth of the scope `name` was declared in. Vx has no globals, so a name that is
+    /// not open any more was declared in a block that has already ended, deeper than here.
     pub(crate) fn scope_depth_of(&self, name: &str) -> usize {
         self.scopes
             .iter()
             .rposition(|s| s.contains_key(name))
             .unwrap_or(self.current_scope_depth() + 1)
+    }
+
+    /// Borrow records count open scopes. A holder at scope index `i` has borrow depth `i + 1`.
+    pub(crate) fn borrow_holder_depth(&self, holder: &str) -> usize {
+        self.scope_depth_of(holder) + 1
     }
 
     fn join_provenances(

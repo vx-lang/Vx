@@ -731,7 +731,7 @@ impl<'a> TypeChecker<'a> {
             }
         }
         for (i, holder, for_caller) in holders {
-            let depth = self.scope_depth_of(&holder);
+            let depth = self.borrow_holder_depth(&holder);
             let held = |is_mut: bool, path: Vec<String>| crate::hir::env::BorrowRecord {
                 is_mut,
                 scope_depth: depth,

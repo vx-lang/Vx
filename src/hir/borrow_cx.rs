@@ -56,6 +56,7 @@ pub(crate) struct BorrowCx {
     /// function; lets the return-escape analysis tell a caller-owned reference parameter apart from a
     /// local binding of the same reference type.
     pub(crate) current_params: HashMap<Symbol, Type>,
+    /// The moves and borrows at the exits of each open loop, innermost last.
     pub(crate) loop_exits: Vec<LoopExits>,
     /// How many of `loop_exits` are around the closure being checked. A `break` or `continue`
     /// in the closure needs a loop inside the closure.
@@ -111,6 +112,7 @@ pub(crate) struct BlockUses {
     pub(crate) assigns: Vec<Option<Symbol>>,
 }
 
+/// The moves and borrows that leave a loop or reach its next pass.
 #[derive(Default)]
 pub(crate) struct LoopExits {
     pub(crate) at_break: Option<Vec<HashSet<String>>>,
@@ -125,6 +127,8 @@ pub(crate) struct LoopExits {
     pub(crate) order: usize,
     pub(crate) scopes_outside: usize,
     pub(crate) borrows: Vec<(LoopEdge, ScopedBorrow)>,
+    /// Each (owner, holder) pair predicted at the start of this loop's body.
+    pub(crate) seeded_borrows: Vec<(Symbol, String)>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -137,6 +141,15 @@ enum BorrowOwner {
 pub(crate) struct ScopedBorrow {
     owner: BorrowOwner,
     record: BorrowRecord,
+}
+
+impl ScopedBorrow {
+    fn visible_owner_and_holder(&self) -> Option<(&str, &str)> {
+        let BorrowOwner::Visible(owner) = &self.owner else {
+            return None;
+        };
+        Some((owner, self.record.borrower_name.as_deref()?))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -152,22 +165,30 @@ pub(crate) enum LoopEdge {
 }
 
 impl LoopExits {
-    fn holders_carrying_to_break(&self, loop_body_block: usize) -> HashSet<&str> {
-        self.borrows
+    fn seeds_missing_at_every_break(&self, loop_body_block: usize) -> HashSet<(&str, &str)> {
+        let mut missing: HashSet<_> = self
+            .seeded_borrows
             .iter()
-            .filter(|(edge, borrow)| {
-                *edge == LoopEdge::Break && borrow.record.carried_from == Some(loop_body_block)
-            })
-            .filter_map(|(_, borrow)| borrow.record.borrower_name.as_deref())
-            .collect()
+            .map(|(owner, holder)| (owner.as_ref(), holder.as_str()))
+            .collect();
+        for (edge, borrow) in &self.borrows {
+            if *edge == LoopEdge::Break && borrow.record.carried_from == Some(loop_body_block) {
+                if let Some(pair) = borrow.visible_owner_and_holder() {
+                    missing.remove(&pair);
+                }
+            }
+        }
+        missing
     }
 
+    /// A seed predicts an assignment that may never run, so only a borrow from a real pass can leave the loop.
+    /// A copy or call can leave a borrow for a later break even when that pair had no seed.
     pub(crate) fn borrows_after(
         &self,
         loop_body_block: usize,
         can_exhaust_iterable: bool,
     ) -> Vec<ScopedBorrow> {
-        let holders_reaching_break = self.holders_carrying_to_break(loop_body_block);
+        let missing_at_break = self.seeds_missing_at_every_break(loop_body_block);
         self.borrows
             .iter()
             .filter(|(edge, borrow)| {
@@ -175,10 +196,9 @@ impl LoopExits {
                 let from_real_pass = record.carried_from != Some(loop_body_block);
                 let reaches_exit = *edge == LoopEdge::Break
                     || can_exhaust_iterable
-                    || record
-                        .borrower_name
-                        .as_deref()
-                        .is_some_and(|name| holders_reaching_break.contains(name));
+                    || borrow
+                        .visible_owner_and_holder()
+                        .is_none_or(|pair| !missing_at_break.contains(&pair));
                 from_real_pass && reaches_exit
             })
             .map(|(_, borrow)| borrow.clone())
@@ -348,7 +368,13 @@ impl BorrowCx {
 
     /// Record `seeds`, the borrows that the previous pass of a loop may have left.
     pub(crate) fn seed_carried(&mut self, seeds: Vec<(Symbol, BorrowRecord)>) {
+        let exits = self.loop_exits.last_mut().expect("checking a loop body");
         for (base, record) in seeds {
+            let holder = record
+                .borrower_name
+                .as_ref()
+                .expect("a loop seed has a holder");
+            exits.seeded_borrows.push((base.clone(), holder.clone()));
             self.active_borrows.entry(base).or_default().push(record);
         }
     }
@@ -380,22 +406,11 @@ impl BorrowCx {
 
     // --- borrow records ---
 
-    /// The **only** way to read `base`'s borrow records for a conflict check. Sweeps dead borrows (NLL)
-    /// first — dropping every record whose borrower local is no longer used past the current statement —
-    /// so no caller can observe a stale record. Removing records can only *remove* diagnostics, never add
-    /// an unsound accept (the #269/#276 safety argument).
+    /// The only way to read `base`'s borrow records for a conflict check. Drops dead borrows
+    /// and returns the borrows that are live at this statement.
     pub(crate) fn live_borrows(&mut self, base: &str) -> &[BorrowRecord] {
-        self.sweep(base);
-        self.active_borrows
-            .get(base)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
-    }
-
-    /// NLL dead-borrow cleanup for `base`. Private — folded into `live_borrows` so it is never skipped.
-    fn sweep(&mut self, base: &str) {
         let Some(borrows) = self.active_borrows.get(base) else {
-            return;
+            return &[];
         };
         let dead: Vec<bool> = borrows
             .iter()
@@ -405,13 +420,20 @@ impl BorrowCx {
                 (None, _) => false,
             })
             .collect();
+        let borrows = self.active_borrows.get_mut(base).expect("checked above");
         if !dead.contains(&true) {
-            return;
+            return borrows;
         }
+        // A seed can be inactive for this access yet reach a break before the next assignment.
+        // Keep those seeds past the live slice so the loop still sees what each holder carries.
         let mut dead = dead.into_iter();
-        if let Some(borrows) = self.active_borrows.get_mut(base) {
-            borrows.retain(|_| !dead.next().unwrap_or(false));
-        }
+        let inactive_seeds: Vec<_> = borrows
+            .extract_if(.., |_| dead.next().expect("one flag per record"))
+            .filter(|r| r.carried_from.is_some())
+            .collect();
+        let live = borrows.len();
+        borrows.extend(inactive_seeds);
+        &borrows[..live]
     }
 
     /// Each variable `borrower` holds a borrow of, with the path inside it: what `rq` points
@@ -828,6 +850,7 @@ impl BorrowCx {
         added
     }
 
+    /// A new value ends this holder's borrows. A shallower binding with the same name keeps its own.
     pub(crate) fn end_borrows_on_assignment(
         &mut self,
         holder: &str,

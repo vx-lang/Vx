@@ -364,6 +364,9 @@ impl<'a> TypeChecker<'a> {
         self.borrow.exit_block();
     }
 
+    /// Predict the borrows that `r = &x` or `r = x.get_ref(i)` may leave for the next pass
+    /// when both variables exist before the loop. A `continue` can start another pass even
+    /// when the body ends in `break` or `return`.
     fn carried_borrow_seeds(
         &mut self,
         body: &[Statement],
@@ -394,7 +397,7 @@ impl<'a> TypeChecker<'a> {
             if !self.type_can_hold_reference(&self.check_expr_type_probe(&lhs)) {
                 continue;
             }
-            let depth = self.scope_depth_of(&holder) + 1;
+            let depth = self.borrow_holder_depth(&holder);
             let mut borrowed = Vec::new();
             crate::syntax::visit_expr(&rhs, &mut |e| {
                 if let Expr::Borrow(b) = e {
@@ -1059,7 +1062,7 @@ impl<'a> TypeChecker<'a> {
             .store_target_vars
             .retain(|_, (v, _)| *v != *name);
         self.set_store_target_var(name, expr, self.current_scope_depth());
-        self.reach_borrows_of(name, expr, self.current_scope_depth());
+        self.reach_borrows_of(name, expr, self.scopes.len());
 
         // Shadowing: this binding hides any earlier one with the same name, so earlier
         // facts about the name are now about a dead binding and must not participate in
@@ -1856,6 +1859,7 @@ impl<'a> TypeChecker<'a> {
 
         self.consteval.constraints.truncate(prev_constraints_len);
         self.pop_scope();
+        // A `for` can exhaust its iterable after a pass. Keep those borrows alongside the borrows at each break.
         self.borrow.join_scoped(borrows);
         self.borrow.forget(&iterable_borrows);
         if let (true, Some(exit), Some((lo, hi))) = (ordered, exit, exit_range) {
@@ -2168,6 +2172,7 @@ impl<'a> TypeChecker<'a> {
 
         self.consteval.constraints.truncate(prev_constraints_len);
         self.pop_scope();
+        // Only a break can leave a `loop`. Reaching the end of its body starts another pass.
         self.borrow.restore_scoped(&[]);
         self.borrow.join_scoped(borrows);
         // A loop with no `break` never ends, so no code after it runs.
@@ -2477,7 +2482,13 @@ impl<'a> TypeChecker<'a> {
     /// `holder = h.r`, `holder.f = h.r` or `Holder { f : h.r }`: the value copies a reference
     /// out of the variable `h`, so `holder` holds the borrows that `h` holds. `ty` is the type
     /// of the value.
-    pub(crate) fn hold_borrows_of_a_field_read(&mut self, holder: &str, value: &Expr, ty: &Type) {
+    pub(crate) fn hold_borrows_of_a_field_read(
+        &mut self,
+        holder: &str,
+        value: &Expr,
+        ty: &Type,
+        depth: usize,
+    ) {
         if self.speculating || !matches!(value, Expr::MemberAccess(_)) {
             return;
         }
@@ -2485,7 +2496,6 @@ impl<'a> TypeChecker<'a> {
             return;
         };
         if root != holder && self.type_can_hold_reference(ty) {
-            let depth = self.scope_depth_of(holder);
             self.borrow.copy_borrows(&root, holder, depth);
         }
     }
@@ -2685,7 +2695,7 @@ impl<'a> TypeChecker<'a> {
             });
             let held_until_return = self.borrow.held_until_return.contains(id.name.as_ref());
             if !reads_target && !held_until_return && !self.speculating {
-                let held_at = self.scope_depth_of(id.name.as_ref()) + 1;
+                let held_at = self.borrow_holder_depth(&id.name);
                 let held = self.borrow.end_borrows_on_assignment(&id.name, held_at);
                 // A hidden variable of the same name keeps its borrows after the statement.
                 if self.declared_once(id.name.as_ref()) {
@@ -2708,13 +2718,13 @@ impl<'a> TypeChecker<'a> {
         // What the value left in the target is stored there, not borrowed only for a call.
         if let Some(target) = self.current_assignment_target.take() {
             self.borrow
-                .note_stored(&target, self.scope_depth_of(&target) + 1, &before_rhs);
+                .note_stored(&target, self.borrow_holder_depth(&target), &before_rhs);
         }
         // `*r = &mut y`, with `r` bound to `&mut x`: `r` reaches the borrows `x` now holds.
         if let (Some(var), Expr::Dereference(d)) = (self.store_target_var_of(lhs), &*lhs) {
             if let Expr::Identifier(r) = &*d.expr {
                 if !self.speculating {
-                    let depth = self.scope_depth_of(&r.name);
+                    let depth = self.borrow_holder_depth(&r.name);
                     self.borrow
                         .copy_borrows(var.as_ref(), r.name.as_ref(), depth);
                 }
@@ -2740,8 +2750,8 @@ impl<'a> TypeChecker<'a> {
                 self.drops_note_assign(id.name.as_ref(), owner_before, id.span.line, in_place);
                 self.unconsume(id.name.as_ref());
                 self.borrow.views.remove(id.name.as_ref());
+                let depth = self.borrow_holder_depth(&id.name);
                 if !self.speculating {
-                    let depth = self.scope_depth_of(&id.name);
                     for from in Self::value_variables(rhs) {
                         self.borrow
                             .copy_borrows(from.as_ref(), id.name.as_ref(), depth);
@@ -2749,20 +2759,19 @@ impl<'a> TypeChecker<'a> {
                         self.reborrow_mut_variable(from.as_ref(), id.name.as_ref());
                     }
                 }
-                self.hold_borrows_of_a_field_read(id.name.as_ref(), rhs, &lhs_ty);
-                let depth = self.scope_depth_of(&id.name);
+                self.hold_borrows_of_a_field_read(id.name.as_ref(), rhs, &lhs_ty, depth);
                 self.reach_borrows_of(&id.name, rhs, depth);
             } else {
                 if let Some((root, path)) = Self::extract_base_and_path(lhs) {
                     self.unconsume_field(&root, &path);
+                    let depth = self.borrow_holder_depth(&root);
                     // `p.r = rb` stores what `rb` holds in `p`, so `p` holds its borrows too.
                     if let (Expr::Identifier(from), false) = (&*rhs, self.speculating) {
                         if self.type_can_hold_reference(&lhs_ty) {
-                            let depth = self.scope_depth_of(&root);
                             self.borrow.copy_borrows(from.name.as_ref(), &root, depth);
                         }
                     }
-                    self.hold_borrows_of_a_field_read(&root, rhs, &lhs_ty);
+                    self.hold_borrows_of_a_field_read(&root, rhs, &lhs_ty, depth);
                 }
                 self.drops_note_place_assign(
                     lhs,

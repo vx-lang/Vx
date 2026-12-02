@@ -14,6 +14,7 @@
 //===----------------------------------------------------------------------===//
 
 use super::super::*;
+use crate::hir::borrow_cx::BorrowScopeView;
 use crate::hir::check_state::{
     ComptimeCheck, ComptimeCheckProblem, ComptimeCheckProblemKind, ComptimeEvalFlow,
 };
@@ -650,9 +651,7 @@ impl<'a> TypeChecker<'a> {
         let marks_before = self.moved_snapshot();
         // The same for borrows: the `else` branch does not see what the `then` branch borrowed,
         // and still sees what the `then` branch ended.
-        let borrows_before = self
-            .borrow
-            .scoped_borrows(crate::hir::borrow_cx::BorrowScopeView::CurrentScope);
+        let borrows_before = self.borrow.scoped_borrows(BorrowScopeView::CurrentScope);
         // The prover's facts follow the paths: the `then` branch knows the condition and the
         // `else` branch its negation, and what a branch learns ends with it.
         let facts_before = self.consteval.constraints.len();
@@ -1547,9 +1546,7 @@ impl<'a> TypeChecker<'a> {
                 // Each arm starts from the moves made before the `match`; afterwards a
                 // variable is moved if an arm that reaches the following code moved it.
                 let marks_before = self.moved_snapshot();
-                let borrows_before = self
-                    .borrow
-                    .scoped_borrows(crate::hir::borrow_cx::BorrowScopeView::CurrentScope);
+                let borrows_before = self.borrow.scoped_borrows(BorrowScopeView::CurrentScope);
                 let mut arm_borrows = Vec::new();
                 let mut joined: Option<Vec<std::collections::HashSet<String>>> = None;
                 // Each arm starts from the facts before the `match`, and the arms join after it.

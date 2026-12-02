@@ -1,0 +1,79 @@
+//===- borrows_stored_during_a_loop.vx - Vx Compiler ---------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A pass can leave a reference to a vector element in a variable or a struct. A later push can move that element.
+// RUN: not vxc %s --print-ast 2>&1 | FileCheck %s
+
+import std::vec;
+
+fn copy_in_a_while_loop(v : &mut Vec<i64>, w : &Vec<i64>, mut k : i32) -> i64 {
+  let p = v.get_ref(0);
+  let mut r = w.get_ref(0);
+  while k > 0 {
+    r = p;
+    k = k - 1;
+  }
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *r;
+}
+
+// The first pass saves a reference to `v`. The next pass copies that reference back into `r` before the break.
+fn copy_back_the_reference_from_the_previous_pass(v : &mut Vec<i64>) -> i64 {
+  let other = 0i64;
+  let p = v.get_ref(0);
+  let mut saved = &other;
+  let mut r = &other;
+  let mut done = false;
+  loop {
+    if done {
+      r = saved;
+      break;
+    }
+    r = &other;
+    let _ = *r;
+    r = p;
+    saved = r;
+    done = true;
+  }
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *r;
+}
+
+struct Holder {
+  r : &i64,
+}
+
+fn keep(h : &mut Holder, value : &i64) -> void {
+  h.r = value;
+}
+
+fn call_stores_a_reference_before_the_next_break(v : &mut Vec<i64>) -> i64 {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let hr = &mut h;
+  let mut done = false;
+  loop {
+    if done {
+      break;
+    }
+    keep(hr, v.get_ref(0));
+    done = true;
+  }
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *h.r;
+}
+
+fn main() -> i32 {
+  return 0;
+}
+
+// CHECK: 3 error(s) emitted
