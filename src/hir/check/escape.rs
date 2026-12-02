@@ -41,7 +41,7 @@ impl<'a> TypeChecker<'a> {
                 let held = self.check_store_escape(lhs, rhs, &span);
                 if let Expr::Identifier(id) = lhs {
                     let depth = self.scope_depth_of(&id.name);
-                    self.set_store_target_var(&id.name, rhs, depth);
+                    self.set_store_target_var(&id.name, rhs, depth, false);
                 }
                 if let Some(root) = held.or(retargeted) {
                     self.check_writes_against_holds(Some(&root), &span);
@@ -479,24 +479,58 @@ impl<'a> TypeChecker<'a> {
         name: &crate::symbol::Symbol,
         value: &Expr,
         depth: usize,
+        new_binding: bool,
     ) {
-        let var = match value {
+        let through = |r: &crate::symbol::Symbol| {
+            let var = self.store_target_var_of_name(r)?;
+            let holders = self.known_field_holders(r).map(|holders| {
+                let mut holders = holders.to_vec();
+                holders.push(r.clone());
+                holders
+            });
+            Some((var, holders))
+        };
+        let target = match value {
             Expr::Borrow(b) if b.is_mut => match &*b.expr {
-                Expr::Identifier(v) => Some(v.name.clone()),
+                Expr::Identifier(v) => Some((
+                    v.name.clone(),
+                    (!self.is_reference_variable(&v.name)).then(|| vec![v.name.clone()]),
+                )),
                 Expr::Dereference(d) => match &*d.expr {
-                    Expr::Identifier(r) => self.store_target_var_of_name(&r.name),
+                    Expr::Identifier(r) => through(&r.name),
                     _ => None,
                 },
                 _ => None,
             },
-            Expr::Identifier(r) => self.store_target_var_of_name(&r.name),
+            Expr::Identifier(r) => through(&r.name),
             _ => None,
         };
-        match var {
-            Some(v) if v != *name => {
-                self.borrow
-                    .store_target_vars
-                    .insert(name.clone(), (v, depth));
+        match target {
+            Some((variable, mut field_holders)) if variable != *name => {
+                // An assignment in one branch does not rule out the other branch's targets.
+                if !new_binding {
+                    let old = self
+                        .borrow
+                        .store_target_vars
+                        .get(name)
+                        .filter(|old| old.depth == depth);
+                    field_holders = field_holders.and_then(|mut holders| {
+                        for alias in old?.field_holders.as_ref()? {
+                            if !holders.contains(alias) {
+                                holders.push(alias.clone());
+                            }
+                        }
+                        Some(holders)
+                    });
+                }
+                self.borrow.store_target_vars.insert(
+                    name.clone(),
+                    crate::hir::borrow_cx::LocalStoreTarget {
+                        variable,
+                        depth,
+                        field_holders,
+                    },
+                );
             }
             _ => {
                 self.borrow.store_target_vars.remove(name);
@@ -519,8 +553,20 @@ impl<'a> TypeChecker<'a> {
     /// The variable that the local `r` points at, when it is bound to `&mut` of one.
     fn store_target_var_of_name(&self, r: &crate::symbol::Symbol) -> Option<crate::symbol::Symbol> {
         // An entry made in a block that has ended is about another variable of that name.
-        let (var, depth) = self.borrow.store_target_vars.get(r)?;
-        (*depth == self.scope_depth_of(r)).then(|| var.clone())
+        let target = self.borrow.store_target_vars.get(r)?;
+        (target.depth == self.scope_depth_of(r)).then(|| target.variable.clone())
+    }
+
+    /// Known local destinations. Inside a nested block, a previous loop pass can have
+    /// changed an outer mutable reference, so use its active borrows there.
+    fn known_field_holders(&self, r: &crate::symbol::Symbol) -> Option<&[crate::symbol::Symbol]> {
+        let target = self.borrow.store_target_vars.get(r)?;
+        if target.depth != self.scope_depth_of(r)
+            || (self.is_mutable(r) && target.depth != self.current_scope_depth())
+        {
+            return None;
+        }
+        target.field_holders.as_deref()
     }
 
     /// For `lhs = rhs`: record the `&mut` that `rhs` puts into a local. Returns that local.
@@ -703,32 +749,11 @@ impl<'a> TypeChecker<'a> {
                 holders.push((i, root, false));
                 continue;
             }
-            // Through a reference read from `r`, the store lands in each variable that `r` holds
-            // a `&mut` borrow of, and in what their `&mut` fields point at. A later read through
-            // `r` sees the store too, so `r` also holds it. A number cannot hold the reference.
-            let mut reached: Vec<String> = Vec::new();
-            let mut pending = vec![root.to_string()];
-            while let Some(name) = pending.pop() {
-                if !reached.contains(&name) {
-                    pending.extend(self.borrow.mut_borrowed_by(&name));
-                    reached.push(name);
-                }
-            }
-            let can_hold = |name: &String| {
-                name == root.as_ref()
-                    || self
-                        .lookup(name)
-                        .is_some_and(|(t, _)| self.type_can_hold_reference(t))
-            };
-            for name in reached.into_iter().filter(can_hold) {
-                let for_caller = self.declared_once(&name)
-                    && self
-                        .borrow
-                        .current_params
-                        .get(name.as_str())
-                        .is_some_and(|t| self.type_can_write_reference(t));
-                holders.push((i, name.as_str().into(), for_caller));
-            }
+            holders.extend(
+                self.holders_through_mut_reference(&root)
+                    .into_iter()
+                    .map(|(name, for_caller)| (i, name, for_caller)),
+            );
         }
         for (i, holder, for_caller) in holders {
             let depth = self.scope_depth_of(&holder);
@@ -811,6 +836,74 @@ impl<'a> TypeChecker<'a> {
                 }
             }
         }
+    }
+
+    /// A write to an inline field of a known local changes that local. A write through
+    /// a reference-valued field can also change the storage that field points at.
+    pub(crate) fn field_store_holders(
+        &self,
+        field: &MemberAccessExpr,
+        root: &crate::symbol::Symbol,
+    ) -> Vec<(crate::symbol::Symbol, bool)> {
+        let mut base = &*field.base;
+        loop {
+            if matches!(
+                self.check_expr_type_probe(base),
+                Type::Borrow { is_mut: true, .. }
+            ) {
+                let holders = self.holders_through_mut_reference(root);
+                if let Expr::Identifier(id) = base {
+                    if let Some(locals) = self.known_field_holders(&id.name) {
+                        return holders
+                            .into_iter()
+                            .filter(|(v, _)| locals.contains(v))
+                            .map(|(v, _)| (v, false))
+                            .collect();
+                    }
+                }
+                return holders;
+            }
+            base = match base {
+                Expr::MemberAccess(m) => &m.base,
+                Expr::Dereference(d) => &d.expr,
+                Expr::IndexAccess(i) => &i.base,
+                _ => return Vec::new(),
+            };
+        }
+    }
+
+    /// A store through `root` is visible through the reference and through the variables it
+    /// borrows mutably. The flag marks storage the caller can still read after this function.
+    fn holders_through_mut_reference(
+        &self,
+        root: &crate::symbol::Symbol,
+    ) -> Vec<(crate::symbol::Symbol, bool)> {
+        let mut reached = Vec::new();
+        let mut pending = vec![root.to_string()];
+        while let Some(name) = pending.pop() {
+            if !reached.contains(&name) {
+                pending.extend(self.borrow.mut_borrowed_by(&name));
+                reached.push(name);
+            }
+        }
+        reached
+            .into_iter()
+            .filter(|name| {
+                name == root.as_ref()
+                    || self
+                        .lookup(name)
+                        .is_some_and(|(t, _)| self.type_can_hold_reference(t))
+            })
+            .map(|name| {
+                let for_caller = self.declared_once(&name)
+                    && self
+                        .borrow
+                        .current_params
+                        .get(name.as_str())
+                        .is_some_and(|t| self.type_can_write_reference(t));
+                (name.into(), for_caller)
+            })
+            .collect()
     }
 
     /// The type a mutable reference argument points at, when it is one: `&mut x` gives the
@@ -1034,7 +1127,7 @@ impl<'a> TypeChecker<'a> {
 
     /// The variable a place expression is rooted in, and whether the path goes through a
     /// dereference on the way. Unlike `place_root`, this follows field reads too.
-    fn place_root_through(expr: &Expr) -> Option<(crate::symbol::Symbol, bool)> {
+    pub(crate) fn place_root_through(expr: &Expr) -> Option<(crate::symbol::Symbol, bool)> {
         match expr {
             Expr::Identifier(id) => Some((id.name.clone(), false)),
             Expr::MemberAccess(m) => Self::place_root_through(&m.base),

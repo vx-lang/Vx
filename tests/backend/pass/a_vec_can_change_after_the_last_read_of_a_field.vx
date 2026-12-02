@@ -1,10 +1,16 @@
 // RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
 // CHECK: {{^}}first=5 old=0 len=2{{$}}
+// CHECK-NEXT: {{^}}first=5 other=0 len=3{{$}}
 
 import std::vec;
 
 struct Holder {
   r : &i64,
+}
+
+struct Pair {
+  r : &i64,
+  other : &mut Holder,
 }
 
 fn read_then_push(v : &mut Vec<i64>) -> void {
@@ -23,9 +29,25 @@ fn read_then_push(v : &mut Vec<i64>) -> void {
   println!("first={} old={} len={}", first, *old.r, v.len());
 }
 
+fn write_one_field(v : &mut Vec<i64>) -> void {
+  let zero = 0i64;
+  let mut other = Holder {
+    r : &zero
+  };
+  let mut pair = Pair {
+    r : &zero, other : &mut other
+  };
+  let dest = &mut pair;
+  dest.r = v.get_ref(0);
+  let first = *pair.r;
+  v.push(6i64);
+  println!("first={} other={} len={}", first, *other.r, v.len());
+}
+
 fn main() -> i32 {
   let mut v = Vec<i64>::new();
   v.push(5i64);
   read_then_push(&mut v);
+  write_one_field(&mut v);
   return 0;
 }

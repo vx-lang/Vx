@@ -27,6 +27,8 @@ pub(crate) struct BorrowCx {
     pub(crate) before_statements: Vec<HashMap<Symbol, Vec<BorrowRecord>>>,
     /// What each open block names and declares (NLL). The innermost block is `.last()`.
     block_liveness: Vec<BlockUses>,
+    /// References whose field values are still being evaluated, with the block of the write.
+    pub(crate) field_values: Vec<(Symbol, usize)>,
     /// The statement index currently being checked, one entry per open block. Innermost is `.last()`.
     current_stmt_idx: Vec<usize>,
     /// Whether borrow-conflict checks are suppressed (e.g. while typing a member-access receiver,
@@ -51,7 +53,7 @@ pub(crate) struct BorrowCx {
     pub(crate) store_targets: HashMap<Symbol, RefProvenance>,
     /// For each local bound to `&mut v`: the variable `v`, and the block depth of the local.
     /// A store through the local is then a store into `v`. Reset per function.
-    pub(crate) store_target_vars: HashMap<Symbol, (Symbol, usize)>,
+    pub(crate) store_target_vars: HashMap<Symbol, LocalStoreTarget>,
     /// Parameters (name -> declared type) of the function currently being checked (#243). Reset per
     /// function; lets the return-escape analysis tell a caller-owned reference parameter apart from a
     /// local binding of the same reference type.
@@ -96,6 +98,13 @@ pub(crate) struct BorrowCx {
     pub(crate) view_owners_by_let: HashMap<crate::syntax::Span, Vec<String>>,
 }
 
+pub(crate) struct LocalStoreTarget {
+    pub(crate) variable: Symbol,
+    pub(crate) depth: usize,
+    /// The possible local holders and their aliases, when they are known on every path.
+    pub(crate) field_holders: Option<Vec<Symbol>>,
+}
+
 /// What the borrow checker needs to know about a block to decide when a borrow made in or
 /// before it ends.
 #[derive(Default)]
@@ -134,6 +143,7 @@ impl Default for BorrowCx {
             active_borrows: HashMap::new(),
             before_statements: Vec::new(),
             block_liveness: Vec::new(),
+            field_values: Vec::new(),
             current_stmt_idx: Vec::new(),
             skip_borrow_check: false,
             // One scope so `consume`'s `moved_vars.last_mut()` is always `Some` at top level.
@@ -183,6 +193,23 @@ impl BorrowCx {
         self.current_stmt_idx.pop();
     }
 
+    pub(crate) fn begin_field_value(&mut self, name: &str) {
+        self.field_values.push((name.into(), self.block_count()));
+    }
+
+    pub(crate) fn end_field_value(&mut self) {
+        self.field_values.pop().expect("a field value was started");
+    }
+
+    fn is_field_value(&self, name: &str) -> bool {
+        self.field_values.iter().rev().any(|(holder, depth)| {
+            holder.as_ref() == name
+                && !self.block_liveness[*depth..]
+                    .iter()
+                    .any(|b| b.declared.contains(holder))
+        })
+    }
+
     /// Whether `name` is read at all in the innermost block.
     ///
     /// A binding nobody reads has no last use, so it is absent from the block's liveness map. The
@@ -206,6 +233,7 @@ impl BorrowCx {
     pub(crate) fn is_variable_used_after(&self, name: &str) -> bool {
         if self.is_running_task(name)
             || self.held_until_return.contains(name)
+            || self.is_field_value(name)
             || self.drops.drop_reads_borrows(name)
         {
             return true;
@@ -454,6 +482,7 @@ impl BorrowCx {
     /// `from` holds, and every borrow that a variable `from` borrows holds, and so on. After
     /// `let x = it.next()`, `x` holds the borrow of the vector that `it` holds.
     pub(crate) fn copy_borrows_through(&mut self, from: &str, to: &str, scope_depth: usize) {
+        let field_value = self.is_field_value(to);
         let mut reached: Vec<String> = Vec::new();
         let mut pending = vec![from.to_string()];
         while let Some(var) = pending.pop() {
@@ -469,7 +498,8 @@ impl BorrowCx {
                 .is_some_and(|b| reached.iter().any(|v| v == b))
         };
         for (base, records) in &mut self.active_borrows {
-            // Two variables `from` reaches can hold one borrow. `to` gets one copy of it.
+            // The new value gets one copy of each borrow, even if an earlier value in
+            // another field already holds the same borrow.
             let mut copies: Vec<BorrowRecord> = Vec::new();
             for r in records.iter().filter(|r| held_by_reached(r)) {
                 let same = |c: &BorrowRecord| {
@@ -477,7 +507,7 @@ impl BorrowCx {
                         && c.is_mut == r.is_mut
                         && c.path == r.path
                 };
-                if !records.iter().any(same) && !copies.iter().any(same) {
+                if (field_value || !records.iter().any(same)) && !copies.iter().any(same) {
                     copies.push(BorrowRecord {
                         borrower_name: Some(to.to_string()),
                         scope_depth,

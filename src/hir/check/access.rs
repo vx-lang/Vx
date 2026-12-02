@@ -2080,6 +2080,12 @@ impl<'a> TypeChecker<'a> {
                     && self.check_expr_type_probe(inner).placement().is_some();
                 if *is_mut && !self.speculating {
                     self.index_through_index_mut(inner);
+                    if let Expr::Identifier(v) = &**inner {
+                        if let Some(target) = self.borrow.store_target_vars.get_mut(&v.name) {
+                            // A write through this address can give the reference a new target.
+                            target.field_holders = None;
+                        }
+                    }
                 }
                 if *is_mut {
                     self.record_change(inner);

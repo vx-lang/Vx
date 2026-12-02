@@ -29,11 +29,10 @@ fn _write_to_either_holder(v : &mut Vec<i64>, choose_left : bool) -> void {
   let mut right = Holder {
     r : &zero
   };
-  let dest = if choose_left {
-    &mut left
-  } else {
-    &mut right
-  };
+  let mut dest = &mut left;
+  if !choose_left {
+    dest = &mut right;
+  }
   let saved = v.get_ref(0);
   dest.r = saved;
   if choose_left {
@@ -70,7 +69,74 @@ fn _write_to_the_callers_holder(h : &mut Holder, v : &mut Vec<i64>) -> void {
   v.push(6i64);
 }
 
-// CHECK: 5 error(s) emitted
+fn _write_a_reference_chosen_in_a_branch(v : &mut Vec<i64>, fallback : &i64, choose_first : bool) -> void {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let dest = &mut h;
+  dest.r = if choose_first {
+    let first = v.get_ref(0);
+    first
+  } else {
+    fallback
+  };
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  let _saved = h.r;
+}
+
+struct Entry {
+  r : &i64,
+  len : i32,
+}
+
+struct Table {
+  entry : Entry,
+}
+
+fn _write_an_entry(v : &mut Vec<i64>) -> void {
+  let zero = 0i64;
+  let mut table = Table {
+    entry : Entry {
+      r : &zero, len : 0
+    }
+  };
+  let dest = &mut table;
+  dest.entry = Entry {
+    r : v.get_ref(0), len : v.len()
+  };
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  let _saved = table.entry.r;
+}
+
+fn _same_reference(value : &i64) -> &i64 {
+  return value;
+}
+
+fn _both_holders_can_borrow_the_same_vec(v : &mut Vec<i64>, choose_second : bool) -> void {
+  let zero = 0i64;
+  let mut first = Holder {
+    r : v.get_ref(0)
+  };
+  let mut second = Holder {
+    r : &zero
+  };
+  let mut dest = &mut first;
+  if choose_second {
+    dest = &mut second;
+  }
+  let source = Holder {
+    r : v.get_ref(0)
+  };
+  dest.r = _same_reference(source.r);
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  let _saved = second.r;
+}
+
+// CHECK: 8 error(s) emitted
 fn main() -> i32 {
   return 0;
 }

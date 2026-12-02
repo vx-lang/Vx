@@ -2384,6 +2384,7 @@ impl<'a> TypeChecker<'a> {
         let prev_held_until_return = std::mem::take(&mut self.borrow.held_until_return);
         let prev_ended_by_assignment = std::mem::take(&mut self.borrow.ended_by_assignment);
         let prev_store_target_vars = std::mem::take(&mut self.borrow.store_target_vars);
+        let prev_field_values = std::mem::take(&mut self.borrow.field_values);
         let prev_views = std::mem::take(&mut self.borrow.views);
         let prev_foreign_views = std::mem::take(&mut self.borrow.foreign_views);
         let prev_const_views = std::mem::take(&mut self.borrow.const_views);
@@ -2631,6 +2632,7 @@ impl<'a> TypeChecker<'a> {
         self.borrow.held_until_return = prev_held_until_return;
         self.borrow.ended_by_assignment = prev_ended_by_assignment;
         self.borrow.store_target_vars = prev_store_target_vars;
+        self.borrow.field_values = prev_field_values;
         self.borrow.views = prev_views;
         self.borrow.foreign_views = prev_foreign_views;
         self.borrow.const_views = prev_const_views;
