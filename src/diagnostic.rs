@@ -511,6 +511,17 @@ pub enum DiagnosticCode {
     /// symbol, so only one of the types can be right. Declare the function once, or give each
     /// declaration the same type. A raw pointer or a reference can point at any type.
     E3072,
+    /// A C function with a struct parameter or result, used as a value, as in
+    /// `let f = c_function;`. C passes a struct in other registers than Vx does, and the type
+    /// of the value does not say which of the two the function is. So a call through the value
+    /// would pass the struct the wrong way. Call the C function by its name.
+    E3073,
+    /// A call of `String::from_literal` whose argument is not a string literal. The argument can
+    /// also be a `let` without `mut` whose value is a string literal. The call needs no `unsafe`
+    /// because the compiler makes each literal, so it knows that the bytes are a C string. It
+    /// does not know that for another pointer. For such a pointer, call `String::from_c_str` in
+    /// `unsafe` code.
+    E3074,
 
     // --- Borrow/Ownership Errors (E4xxx) ---
     /// Use of moved or consumed linear variable
@@ -847,8 +858,12 @@ pub enum DiagnosticCode {
     E6041,
     /// Code on device 1 or a later device of a declared GPU (`arch: nvptx64` with `count:`). The
     /// CUDA runtime gets only device 0 of a declared GPU, and the memory of every device is on
-    /// GPU 0, so the code has no GPU to run on yet. Run it on device 0.
+    /// the GPU of device 0. So the code has no GPU to run on yet. Run it on device 0.
     E6042,
+    /// A register budget (`max_registers`) on a target that is not an NVIDIA GPU (`arch: nvptx64`).
+    E6043,
+    /// A register budget (`max_registers`) that is 0 or greater than 255.
+    E6044,
 
     // --- Tensor/Math Errors (E7xxx) ---
     /// Matmul dimension mismatch

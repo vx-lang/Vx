@@ -9,7 +9,7 @@
 // function that reads a variable. A variable that is set gives its value, and an empty one gives
 // an empty `String`. A missing variable, an empty name and a name with `=` give `NotPresent`. A
 // value that is not UTF-8 gives `NotUnicode`. The legacy code generator prints a `String` that
-// `from_c_str` made with no text (#3972), so its run checks the text after each name.
+// `from_literal` made with no text (#3972), so its run checks the text after each name.
 //
 // RUN: env VX_GREETING="hello there" VX_EMPTY= VX_BYTES="$(printf 'a\377b')" vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 // RUN: env VX_GREETING="hello there" VX_EMPTY= VX_BYTES="$(printf 'a\377b')" vxc %s --legacy-codegen 2>&1 | FileCheck %s --check-prefix=LEGACY --implicit-check-not=Error
@@ -55,19 +55,17 @@ fn show(env : &Environment, label : &String, name : String) -> void {
 }
 
 fn main(root : Root) -> i32 {
-  let greeting = unsafe { String::from_c_str("VX_GREETING") };
-  show(&root.env, &greeting, unsafe { String::from_c_str("VX_GREETING") });
-  let empty = unsafe { String::from_c_str("VX_EMPTY") };
-  show(&root.env, &empty, unsafe { String::from_c_str("VX_EMPTY") });
-  let missing = unsafe { String::from_c_str("VX_MISSING") };
-  show(&root.env, &missing, unsafe { String::from_c_str("VX_MISSING") });
-  let no_name = unsafe { String::from_c_str("the empty name") };
+  let greeting = String::from_literal("VX_GREETING");
+  show(&root.env, &greeting, String::from_literal("VX_GREETING"));
+  let empty = String::from_literal("VX_EMPTY");
+  show(&root.env, &empty, String::from_literal("VX_EMPTY"));
+  let missing = String::from_literal("VX_MISSING");
+  show(&root.env, &missing, String::from_literal("VX_MISSING"));
+  let no_name = String::from_literal("the empty name");
   show(&root.env, &no_name, String::new());
-  let with_equals = unsafe { String::from_c_str("VX_GREETING=hello") };
-  show(&root.env, &with_equals, unsafe {
-    String::from_c_str("VX_GREETING=hello")
-  });
-  let bytes = unsafe { String::from_c_str("VX_BYTES") };
-  show(&root.env, &bytes, unsafe { String::from_c_str("VX_BYTES") });
+  let with_equals = String::from_literal("VX_GREETING=hello");
+  show(&root.env, &with_equals, String::from_literal("VX_GREETING=hello"));
+  let bytes = String::from_literal("VX_BYTES");
+  show(&root.env, &bytes, String::from_literal("VX_BYTES"));
   return 0;
 }

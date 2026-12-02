@@ -1,0 +1,207 @@
+//===- vx_solver.rs - Vx Compiler ----------------------------------*- Rust -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// The solver written in Vx, as a library that vxc loads. runtime/vx_solver.vx is its source, and
+// scripts/build_solver_library.sh builds it beside vxc. A `Session` runs SMT-LIB commands in one
+// session of std::algo::smt. vxc checks each answer with src/hir/smt_check.rs, so it never trusts
+// the library.
+//
+// Each `Session` opens the library itself. The system loader loads it once and counts the opens,
+// so vxc keeps no handle in a global (docs/parallel_compiler_architecture.md 2.7).
+//
+//===----------------------------------------------------------------------===//
+
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::path::PathBuf;
+
+/// The environment variable that chooses the solver. `vx` chooses the solver written in Vx. Any
+/// other value, or none, chooses z3.
+pub const SOLVER: &str = "VX_SOLVER";
+
+/// The environment variable that names the library file, for a layout where vxc cannot find it.
+pub const SOLVER_LIB: &str = "VX_SOLVER_LIB";
+
+/// Whether the user chose the solver written in Vx.
+pub fn chosen() -> bool {
+    std::env::var(SOLVER).map(|v| v == "vx").unwrap_or(false)
+}
+
+extern "C" {
+    fn dlopen(path: *const c_char, mode: i32) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn dlclose(handle: *mut c_void) -> i32;
+    fn dlerror() -> *const c_char;
+}
+
+/// `RTLD_NOW` on Linux and macOS: resolve every symbol when the library loads.
+const RTLD_NOW: i32 = 2;
+
+/// The file name of the library on this system.
+fn file_name() -> String {
+    format!(
+        "{}vx_solver{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    )
+}
+
+/// Where the library is: the file in `VX_SOLVER_LIB`, else beside the compiler, in `../lib` as an
+/// installed toolchain has it or in the folder of vxc as a cargo build has it. Last, the cargo
+/// target folder of a source checkout, from the working folder, as for the runtime library. A test
+/// that checks a program in its own process needs that one.
+pub fn library_path() -> Result<PathBuf, String> {
+    if let Ok(path) = std::env::var(SOLVER_LIB) {
+        let path = PathBuf::from(path);
+        if path.exists() {
+            return Ok(path);
+        }
+        return Err(format!(
+            "{SOLVER_LIB} names {}, which does not exist",
+            path.display()
+        ));
+    }
+    let mut tried = Vec::new();
+    if let Some(bin_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|p| p.to_path_buf()))
+    {
+        for relative in ["../lib", "."] {
+            let path = bin_dir.join(relative).join(file_name());
+            if path.exists() {
+                return Ok(path);
+            }
+            tried.push(path);
+        }
+    }
+    let profile = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    if let Ok(dir) = std::env::current_dir() {
+        let path = dir.join("target").join(profile).join(file_name());
+        if path.exists() {
+            return Ok(path);
+        }
+        tried.push(path);
+    }
+    let looked = tried
+        .iter()
+        .map(|p| format!("  {}", p.display()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Err(format!(
+        "the library of the Vx solver is missing. Looked in:\n{looked}\nIn a source checkout, \
+         build it with `scripts/build_solver_library.sh target/<profile>/vxc`. Or point \
+         {SOLVER_LIB} at the file."
+    ))
+}
+
+/// The text of the last error of the system loader.
+fn loader_error() -> String {
+    let e = unsafe { dlerror() };
+    if e.is_null() {
+        return "no reason given".into();
+    }
+    unsafe { CStr::from_ptr(e) }.to_string_lossy().into_owned()
+}
+
+type NewFn = unsafe extern "C" fn() -> *mut c_void;
+type RunFn = unsafe extern "C" fn(*mut c_void, *const u8, i64) -> i64;
+type OutputFn = unsafe extern "C" fn(*mut c_void) -> *const u8;
+type FreeFn = unsafe extern "C" fn(*mut c_void);
+
+/// One session of the solver written in Vx.
+pub struct Session {
+    library: *mut c_void,
+    session: *mut c_void,
+    run: RunFn,
+    output: OutputFn,
+    free: FreeFn,
+}
+
+// The session belongs to one `Session` value, and the library keeps no state between sessions. So
+// a worker thread can own a `Session`, and two threads can use two of them at the same time.
+unsafe impl Send for Session {}
+
+impl Session {
+    /// Loads the library that `library_path` finds, and starts a session with no names and no
+    /// assertions.
+    pub fn open() -> Result<Session, String> {
+        Self::open_at(&library_path()?)
+    }
+
+    /// Loads the library at `path`, and starts a session with no names and no assertions.
+    pub fn open_at(path: &std::path::Path) -> Result<Session, String> {
+        let c_path = CString::new(path.to_string_lossy().as_bytes())
+            .map_err(|_| "the path of the library has a NUL byte".to_string())?;
+        let library = unsafe { dlopen(c_path.as_ptr(), RTLD_NOW) };
+        if library.is_null() {
+            return Err(format!(
+                "could not load {}: {}",
+                path.display(),
+                loader_error()
+            ));
+        }
+        let symbol = |name: &str| -> Result<*mut c_void, String> {
+            let c_name = CString::new(name).unwrap();
+            let f = unsafe { dlsym(library, c_name.as_ptr()) };
+            if f.is_null() {
+                return Err(format!("{} has no function {name}", path.display()));
+            }
+            Ok(f)
+        };
+        let found = (|| {
+            Ok::<_, String>((
+                symbol("vx_solver_new")?,
+                symbol("vx_solver_run")?,
+                symbol("vx_solver_output")?,
+                symbol("vx_solver_free")?,
+            ))
+        })();
+        let (new, run, output, free) = match found {
+            Ok(f) => f,
+            Err(e) => {
+                unsafe { dlclose(library) };
+                return Err(e);
+            }
+        };
+        // Each symbol is a function of runtime/vx_solver.vx with the type it has there.
+        let new: NewFn = unsafe { std::mem::transmute::<*mut c_void, NewFn>(new) };
+        let session = unsafe { new() };
+        assert!(!session.is_null(), "vx_solver_new gave no session");
+        Ok(Session {
+            library,
+            session,
+            run: unsafe { std::mem::transmute::<*mut c_void, RunFn>(run) },
+            output: unsafe { std::mem::transmute::<*mut c_void, OutputFn>(output) },
+            free: unsafe { std::mem::transmute::<*mut c_void, FreeFn>(free) },
+        })
+    }
+
+    /// Runs `commands` in the session, and returns what the solver answered.
+    pub fn run(&mut self, commands: &str) -> String {
+        let len = unsafe { (self.run)(self.session, commands.as_ptr(), commands.len() as i64) };
+        assert!(len >= 0, "vx_solver_run gave a negative length");
+        if len == 0 {
+            return String::new();
+        }
+        let bytes =
+            unsafe { std::slice::from_raw_parts((self.output)(self.session), len as usize) };
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        unsafe {
+            (self.free)(self.session);
+            dlclose(self.library);
+        }
+    }
+}

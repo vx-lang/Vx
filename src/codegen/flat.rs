@@ -877,6 +877,8 @@ pub struct AggLayout {
     pub field_agg: Vec<Option<TypeId>>,
     /// Actual payload metadata for each variant, separate from shared storage fields.
     pub variant_payloads: Vec<Vec<crate::layout::GeneratedPayloadLayout>>,
+    /// The variant that a null pointer stands for in an enum with no tag.
+    pub null_variant: Option<u32>,
 }
 
 /// Build an LLVM struct type from the generated fields in declaration order.
@@ -905,6 +907,7 @@ impl AggLayout {
             field_pointee: layout.fields.iter().map(|f| f.pointer_target_id).collect(),
             field_agg: layout.fields.iter().map(|f| f.aggregate_id).collect(),
             variant_payloads: layout.variant_payloads.clone(),
+            null_variant: layout.null_variant,
         }
     }
 }
@@ -942,6 +945,7 @@ pub fn build_agg_map(registry: &ImmutableGlobalRegistry, sched: crate::config::S
                     field_pointee: Vec::new(),
                     field_agg: Vec::new(),
                     variant_payloads: Vec::new(),
+                    null_variant: None,
                 },
             ));
         }
@@ -1029,6 +1033,7 @@ pub fn build_agg_map(registry: &ImmutableGlobalRegistry, sched: crate::config::S
                 field_pointee,
                 field_agg,
                 variant_payloads: Vec::new(),
+                null_variant: None,
             },
         ))
     };
@@ -1226,7 +1231,7 @@ pub struct SubspaceInfo {
 /// `func.func private` declaration prepended. Order is load-bearing — the emit records which of
 /// these a function called as a bitmask over this array's indices, so inserting in the middle
 /// renumbers existing entries.
-const RUNTIME_HELPERS: [(&str, &str); 28] = [
+const RUNTIME_HELPERS: [(&str, &str); 29] = [
     ("printMemrefF32", "(memref<*xf32>)"),
     ("printMemrefF64", "(memref<*xf64>)"),
     ("printMemrefI32", "(memref<*xi32>)"),
@@ -1255,6 +1260,7 @@ const RUNTIME_HELPERS: [(&str, &str); 28] = [
     ("vx_task_failed", "()"),
     ("vx_cancel_off", "(i64)"),
     ("vx_cancel_on", "()"),
+    ("vx_print_f64_fixed", "(f64, i32) -> i32"),
 ];
 
 // The helper mask is a `u64`, so the table must not grow past 64 entries.
@@ -1869,6 +1875,18 @@ pub fn emit_module_mlir(
     for (gid, s) in sigs {
         ctx.func_sigs.insert(gid, s);
     }
+    // A C function used as a value: its `extern` declaration gives the signature.
+    for (name, sig) in &registry.fn_sigs {
+        if !sig.is_extern(name) || ctx.func_sigs.contains_key(&sig.gid) {
+            continue;
+        }
+        let params: Option<Vec<String>> =
+            sig.params.iter().map(|t| ty_mlir(t, &ctx).ok()).collect();
+        let ret = ty_mlir(&sig.ret_ty, &ctx).unwrap_or_else(|_| "()".to_string());
+        if let Some(params) = params {
+            ctx.func_sigs.insert(sig.gid, (params, ret));
+        }
+    }
     // Two module-wide numbering schemes are threaded through the per-function emit:
     //
     //  - String literals. Each function's literals are numbered from a running module-wide base, so a
@@ -2040,15 +2058,21 @@ pub fn emit_module_mlir(
         } else {
             format!(" -> {ret}")
         };
-        let mark = match registry.fn_sigs.get(name.as_str()) {
-            Some(sig)
-                if crate::codegen::generator::gets_device_pointer(
-                    sig.params.iter().map(peel_wrappers),
-                ) =>
-            {
-                " attributes {vx.gets_device_pointer}"
-            }
-            _ => "",
+        // `vx.c_abi`: `vx-c-abi` passes the struct arguments and results of an `extern` as C does.
+        let sig = registry.fn_sigs.get(name.as_str());
+        let device = sig.is_some_and(|sig| {
+            crate::codegen::generator::gets_device_pointer(sig.params.iter().map(peel_wrappers))
+        });
+        let structs = arg_types
+            .iter()
+            .chain([ret])
+            .any(|t| t.starts_with("!llvm.struct"));
+        let c_abi = structs && sig.is_some_and(|sig| sig.is_extern(name));
+        let mark = match (device, c_abi) {
+            (true, true) => " attributes {vx.c_abi, vx.gets_device_pointer}",
+            (true, false) => " attributes {vx.gets_device_pointer}",
+            (false, true) => " attributes {vx.c_abi}",
+            (false, false) => "",
         };
         decls += &format!(
             "  func.func private {}({}){ret_sig}{mark}\n",
@@ -2483,6 +2507,8 @@ pub(crate) struct FnEmit<'a> {
     /// The memref type a *tensor slot* holds (a `memref<memref<..>>` alloca), for a tensor local
     /// given a new value in a branch.
     pub(crate) tslot_of: Vec<Option<String>>,
+    /// A slot that holds a `<N x T>` local: a rank-0 memref of the vector type.
+    pub(crate) vslot_of: Vec<Option<VectorTy>>,
     /// The function body's MLIR text, appended to as the walk proceeds.
     /// The function's entry block, for allocations that must happen once.
     ///
@@ -2507,7 +2533,8 @@ pub(crate) struct FnEmit<'a> {
     /// stamp the `topology` attribute, and where in `body` its op begins, so a region with a
     /// value can be given its result name when the value is known. Empty outside a spawn.
     /// The third field is the spawn's name index, as its `imm` carries it.
-    pub(crate) spawn_stack: Vec<(i64, usize, u64)>,
+    /// The fourth field is max_registers (maxnreg).
+    pub(crate) spawn_stack: Vec<(i64, usize, u64, u64)>,
     /// For each open `vx.spawn`, where its stack slots go: the end of the slots in its first
     /// block for a region with `across` loops, and `None` for another region.
     pub(crate) region_slots: Vec<Option<usize>>,
@@ -2593,7 +2620,7 @@ impl<'a> FnEmit<'a> {
             // lifted out of it stops being the kernel's own scratch and becomes
             // a value defined above it -- which outlining captures and passes
             // in, handing a device kernel a host stack pointer. Those stay.
-            Some((t, _, _)) if *t != 0 => self.body += text,
+            Some((t, ..)) if *t != 0 => self.body += text,
             // A host region is inlined where it was written, so its slots
             // belong to the enclosing function like any other.
             _ => self.entry += text,
@@ -2734,6 +2761,8 @@ impl<'a> FnEmit<'a> {
             Opcode::Matmul => self.op_matmul(idx, ins),
             Opcode::MatmulInto => self.op_matmul_into(idx, ins),
             Opcode::ElementwiseInto => self.op_elementwise_into(ins),
+            Opcode::VectorSplat => self.op_vector_splat(idx, ins),
+            Opcode::VectorInsert => self.op_vector_insert(idx, ins),
             // Store into a tensor place (no result). A scalar-element place (an `imm = 1`
             // `TensorIndex`) → `memref.store`; a row/sub-view place (an `imm = 0` `TensorIndex`, a row
             // memref in `mem_of`) takes an elementwise vector value → `vector.store`.
@@ -3009,6 +3038,7 @@ pub fn emit_function_mlir(
         pslot_of: vec![false; hir.len()],
         sslot_of: vec![None; hir.len()],
         tslot_of: vec![None; hir.len()],
+        vslot_of: vec![None; hir.len()],
         entry: String::new(),
         body: String::new(),
         terminated: false,
@@ -3077,6 +3107,14 @@ pub fn emit_function_mlir(
     }
     if func.exported {
         attrs.push("vx.pub".to_string());
+        // `vx-c-abi` takes the struct parameters and result as a C caller passes them.
+        let structs = params
+            .iter()
+            .chain(&ret_mlir)
+            .any(|p| p.contains("!llvm.struct"));
+        if structs {
+            attrs.push("vx.c_abi".to_string());
+        }
     }
     // A function that holds a `spawn` keeps the Vx name and type of each parameter, so the
     // compiler can describe the parameters of a GPU kernel that `--emit-ptx` writes.
@@ -3637,6 +3675,7 @@ mod tests {
             field_pointee: vec![None; 5],
             field_agg: vec![None; 5],
             variant_payloads: vec![],
+            null_variant: None,
         }
     }
 
@@ -3962,6 +4001,7 @@ mod tests {
                 })
                 .collect(),
             variant_payloads: vec![],
+            null_variant: None,
         };
         (registry, layout)
     }
@@ -4403,6 +4443,7 @@ mod tests {
                 pointer_target_id: None,
             }],
             variant_payloads: vec![],
+            null_variant: None,
         };
         let mut ctx = EmitCtx::from_registry(&registry, crate::config::Schedule::Sequential);
         // Model a nominal layout that becomes complete only during function lowering.
@@ -4812,7 +4853,7 @@ mod tests {
     #[test]
     fn emits_verifiable_affine_for_loop() {
         // A signed range that nothing leaves is an `affine.for`. The bound `n` is cast to `index`
-        // before the loop, and the loop variable is cast back to `i32`.
+        // before the loop, and the loop variable becomes an i32 without signed overflow.
         let mlir = emit_and_verify(
             "fn sum(n: i32) -> i32 { let mut s = 0; for i in 0..n { s = s + i; } return s; }",
         );
@@ -4821,7 +4862,7 @@ mod tests {
             "{mlir}"
         );
         assert!(mlir.contains("affine.for "), "{mlir}");
-        assert!(mlir.contains(" : index to i32"), "{mlir}");
+        assert!(mlir.contains("overflow<nsw> : i64 to i32"), "{mlir}");
         assert!(!mlir.contains("cf.cond_br "), "{mlir}");
         assert!(!mlir.contains("scf.execute_region"), "{mlir}");
     }

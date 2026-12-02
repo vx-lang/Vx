@@ -29,6 +29,7 @@
 - [Low-precision numbers](low-precision-numbers.md)
 - [Exact and fast math](exact-and-fast-math.md)
 - [Tensor operations](tensor-ops.md)
+- [Solving constraints with SAT](sat-solving.md)
 
 # Heterogeneous computing
 

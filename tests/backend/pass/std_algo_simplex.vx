@@ -1,0 +1,141 @@
+//===- std_algo_simplex.vx - Vx Compiler ---------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `Simplex` of `std::algo::simplex` on small systems whose answers are easy to check by hand.
+// A certificate prints each bound as reason:side:weight, where side is upper or lower.
+//
+// - x + y <= 4 (reason 1), x - y >= 1 (reason 2) and y >= 1 (reason 3) have the values x = 2,
+//   y = 1.
+// - x >= 4 (reason 4) then contradicts them: (1 - y) + (4 - x) + (x + y - 4) is 1, so the weighted
+//   sum says 1 <= 0. A `pop` removes x >= 4.
+// - 0 < z < 1 has the value 1/2, a number for the strict bounds.
+// - z >= 1 contradicts z < 1 as soon as it is added, until a `pop` removes it.
+// - 2y - z = 3 (reason 8, an equality) needs y above 3/2, because z > 0. But x - y >= 1 and
+//   x + y <= 4 give y <= 3/2. The weighted sum is 0 with the strict bound z > 0 in it, so it says
+//   0 < 0.
+// - In a new set, each value starts at 0. So u + w >= 2 needs a pivot, and a step limit of 0
+//   answers `unknown`. With no limit, u = 2 and w = 0.
+//
+// EXPECT: first=sat; x=2; y=1;
+// EXPECT: second=unsat 3:lower:1 4:lower:1 1:upper:1;
+// EXPECT: after_pop=sat;
+// EXPECT: strict=sat; z=1/2;
+// EXPECT: assert=false; third=unsat 6:upper:1 7:lower:1;
+// EXPECT: after_second_pop=sat;
+// EXPECT: fourth=unsat 2:lower:1 1:upper:1 5:lower:1 8:lower:1;
+// EXPECT: limit=unknown; no_limit=sat; u=2; w=0; pivots=1;
+import std::algo::sat;
+import std::algo::simplex;
+import std::bigint;
+import std::string;
+import std::vec;
+
+fn q(n : i64) -> Rational {
+  return Rational::from_i64(n);
+}
+
+// Adds the sum `a * x + b * y` as a new variable.
+fn row2(s : &mut Simplex, x : i32, a : i64, y : i32, b : i64) -> i32 {
+  let mut vars = Vec<i32>::new();
+  let mut coeffs = Vec<Rational>::new();
+  vars.push(x);
+  coeffs.push(q(a));
+  vars.push(y);
+  coeffs.push(q(b));
+  return s.add_row(&vars, &coeffs);
+}
+
+fn show(name : *const i8, s : &Simplex, a : Answer) -> void {
+  print!("{}=", unsafe { String::from_c_str(name) });
+  match a {
+    Answer::Sat => {
+      print!("sat;");
+    },
+    Answer::Unsat => {
+      print!("unsat");
+      for k in 0..s.cert_len(0) {
+        let side : *const i8 = if s.cert_is_upper(0, k) {
+          "upper"
+        } else {
+          "lower"
+        };
+        let side_name : String = unsafe { String::from_c_str(side) };
+        print!(" {}:{}:{}", s.cert_reason(0, k), side_name, s.cert_weight(0, k).to_string());
+      }
+      print!(";");
+    },
+    Answer::Unknown => {
+      print!("unknown;");
+    }
+  }
+}
+
+fn main() -> i32 {
+  let mut s = Simplex::new();
+  let x = s.new_var();
+  let y = s.new_var();
+  let sum = row2(&mut s, x, 1i64, y, 1i64);
+  let diff = row2(&mut s, x, 1i64, y, -1i64);
+  let _a = s.assert_upper(sum, &q(4i64), false, 1);
+  let _b = s.assert_lower(diff, &q(1i64), false, 2);
+  let _c = s.assert_lower(y, &q(1i64), false, 3);
+  let first = s.check();
+  show("first", &s, first);
+  println!(" x={}; y={};", s.value(x).to_string(), s.value(y).to_string());
+
+  s.push();
+  let _d = s.assert_lower(x, &q(4i64), false, 4);
+  let second = s.check();
+  show("second", &s, second);
+  println!("");
+  s.pop();
+  let after_pop = s.check();
+  show("after_pop", &s, after_pop);
+  println!("");
+
+  let z = s.new_var();
+  let _e = s.assert_lower(z, &q(0i64), true, 5);
+  let _f = s.assert_upper(z, &q(1i64), true, 6);
+  let strict = s.check();
+  show("strict", &s, strict);
+  println!(" z={};", s.value(z).to_string());
+
+  s.push();
+  let ok = s.assert_lower(z, &q(1i64), false, 7);
+  print!("assert={}; ", ok);
+  let third = s.check();
+  show("third", &s, third);
+  println!("");
+  s.pop();
+  let after_second_pop = s.check();
+  show("after_second_pop", &s, after_second_pop);
+  println!("");
+
+  let eq = row2(&mut s, y, 2i64, z, -1i64);
+  s.push();
+  let _g = s.assert_upper(eq, &q(3i64), false, 8);
+  let _h = s.assert_lower(eq, &q(3i64), false, 8);
+  let fourth = s.check();
+  show("fourth", &s, fourth);
+  println!("");
+  s.pop();
+
+  let mut t = Simplex::new();
+  let u = t.new_var();
+  let w = t.new_var();
+  let both = row2(&mut t, u, 1i64, w, 1i64);
+  let _k = t.assert_lower(both, &q(2i64), false, 10);
+  t.set_step_limit(0i64);
+  let limited = t.check();
+  show("limit", &t, limited);
+  t.set_step_limit(-1i64);
+  let unlimited = t.check();
+  print!(" ");
+  show("no_limit", &t, unlimited);
+  println!(" u={}; w={}; pivots={};", t.value(u).to_string(), t.value(w).to_string(), t.num_pivots());
+  return 0;
+}

@@ -952,6 +952,7 @@ impl CompilerDriver {
             // same way for it as for a host file (#342).
             transfer_impls: Vec::new(),
             macro_call_sites: Vec::new(),
+            macro_homes: Vec::new(),
             no_trusted_code: None,
             topologies: vec![crate::arch::TopologyDecl {
                 name: crate::symbol::Symbol::from("Host"),
@@ -1161,6 +1162,7 @@ impl CompilerDriver {
             memories: Vec::new(),
             transfer_impls: Vec::new(),
             macro_call_sites: Vec::new(),
+            macro_homes: Vec::new(),
             no_trusted_code: None,
         })
     }
@@ -2107,7 +2109,7 @@ impl CompilerDriver {
             let synth = crate::syntax::Function {
                 is_unsafe: false,
                 visibility: crate::gid::Visibility::Private,
-                exported: false,
+                exported: body.exported,
                 name: body.name.clone(),
                 generics: vec![],
                 params: body
@@ -2346,6 +2348,9 @@ fn get_optimization_pipeline(
         // `lift-cf-to-scf` leaves `ub.poison` placeholders behind; nothing else lowers them.
         passes.push("convert-ub-to-llvm".to_string());
         passes.push("reconcile-unrealized-casts".to_string());
+        // A struct passed to or from a C function follows the C ABI of the target. See the pass.
+        // Keep in sync with the pipeline in src/codegen/mod.rs.
+        passes.push("vx-c-abi".to_string());
         // After the memref descriptors are LLVM values. See the pass.
         passes.push("vx-lifetime-markers-on-allocas".to_string());
         // A function the program defines is not exported, so a `fn write` cannot replace

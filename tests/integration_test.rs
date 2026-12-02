@@ -23,6 +23,7 @@ mod integration_test {
     mod codegen_determinism;
     mod collective_test;
     mod compile_test;
+    mod compile_time_of_nested_ifs;
     mod compile_time_of_string_literals;
     mod compile_time_of_vec_calls;
     mod comptime_twins;
@@ -65,7 +66,11 @@ mod integration_test {
     mod remote_region_test;
     mod resolution_test;
     mod runtime_test_build;
+    mod sat_proofs_pass_the_lrat_checker;
+    mod seam_uses_the_vx_solver;
     mod shipped_programs_compile;
+    mod smt_answers_pass_the_checker;
+    mod smt_integer_queries_agree_with_z3;
     mod solver_policy_test;
     mod solver_questions_of_raw_pointer_writes;
     // It patches ELF libraries with patchelf, and pocl runs on Linux.

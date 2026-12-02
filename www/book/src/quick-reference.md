@@ -74,7 +74,8 @@ when writing Vx with Rust habits.
 ## Printing and stopping
 
 - `print(x)` prints one value. `print!("text")` prints text. `println!("{} and {}", a, b)` puts
-  each value in place of a `{}` and ends the line.
+  each value in place of a `{}` and ends the line. `{:.3}` prints a float with 3 decimals, as in
+  Rust.
 - `eprint!` and `eprintln!` do the same on standard error.
 - `print_s!(out, ..)` and `println_s!(out, ..)` do the same, but take the right to print first: a
   `Stdout` or a `Stderr` from `root`, or a reference to one.
@@ -110,6 +111,9 @@ fn main() -> i32 {
 - `core::option`, `core::result`, `core::cmp`, `core::clone`, `core::convert`, `core::panic`.
 - `std::vec` (`Vec<T>`: `push`, `pop`, `get`, `set`, `len`, `iter`), `std::box`, `std::io`,
   `std::fs`, `std::tensor`.
+- `std::hash_map` (`HashMap<K, V>`: `insert`, `get`, `get_mut`, `get_or_insert`, `remove`,
+  `contains_key`, `len`, `keys`, `values`) and `std::hash_set` (`HashSet<T>`: `insert`,
+  `contains`, `remove`, `len`, `iter`). A key needs `Hash` and `Eq`.
 
 ## Three programs
 
