@@ -1053,12 +1053,7 @@ pub fn build_frozen_registry_with(
         // one GID and is not a spurious "ambiguous" pair. A genuine conflict — the same name with a
         // different signature — is still flagged ambiguous (its GID collides but the `FnSig` differs).
         for ext in &module.externs {
-            let gid = crate::gid::TypeId::new(
-                0,
-                crate::hash::DefPath::Named(ext.name.as_ref()).compute_symbol_hash(),
-                0,
-                0,
-            );
+            let gid = crate::registry::extern_gid(ext.name.as_ref());
             match registry.fn_sigs.get(&ext.name) {
                 Some(existing) if existing.gid != gid || existing.ret_ty != ext.return_type => {
                     ambiguous_fns.insert(ext.name.clone());
@@ -1291,6 +1286,7 @@ fn harvest_bodies(
                     name: func.name.clone(),
                     params: func.params.iter().map(|(_, t)| t.clone()).collect(),
                     ret_ty: func.return_type.clone(),
+                    exported: func.exported,
                     hir: worker.local_hir_stream,
                     types: worker.local_type_stream,
                 },

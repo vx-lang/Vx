@@ -65,6 +65,24 @@ pub fn vector_gid(elem: &ElementType, lanes: usize) -> TypeId {
     TypeId::new(0, sym, 0, 0)
 }
 
+/// The element type and the count of lanes of the vector whose GID is `gid`, the inverse of
+/// `vector_gid`. A count of lanes is a power of two (the checker refuses any other), so it
+/// tries each scalar element with each count up to 1024. Only a slot or the result of an `mlir!`
+/// block asks, so the search costs little.
+pub fn vector_of_gid(gid: TypeId) -> Option<(ElementType, usize)> {
+    use ElementType::*;
+    let elems = [
+        F16, F32, F64, BF16, F8E4M3, F8E5M2, F4E2M1, F8E8M0, I4, U4, I8, U8, I16, U16, I32, U32,
+        I64, U64, I128, U128, USize, Bool,
+    ];
+    elems.into_iter().find_map(|e| {
+        (0..=10)
+            .map(|shift| 1usize << shift)
+            .find(|&lanes| vector_gid(&e, lanes) == gid)
+            .map(|lanes| (e.clone(), lanes))
+    })
+}
+
 /// The stable GID of a raw pointer type (`!llvm.ptr`): module 0 (builtin) + a content hash of a fixed
 /// name. Every pointer — a string value, a `*mut i8`/`*const u8` FFI argument or result — is the same
 /// opaque `!llvm.ptr`, so one GID identifies them all (matching MLIR's opaque pointer model). Kept
@@ -135,6 +153,8 @@ fn construction_tail(e: &Expr) -> bool {
 /// One argument of a `print!`, lowered and not printed yet.
 enum PrintPiece {
     Text(String),
+    /// A float with this many decimals, from a `{:.N}`.
+    Fixed(Val, u8),
     Value(Val),
     /// A NUL-terminated copy of a `String`, which the runtime made and printing frees.
     StringCopy(Val),
@@ -426,10 +446,11 @@ enum Binding {
 }
 
 /// The launch shape of a `spawn` region: each size with its axis, from its `across` loops, and
-/// whether it has `across` loops.
+/// whether it has `across` loops. `max_registers` is the register budget of `on(...)`, or 0.
 struct RegionLaunch<'a> {
     shape: &'a [(u64, Val)],
     across: bool,
+    max_registers: u64,
 }
 
 /// A name a `let` in a block shadows, with the binding and type it had before the block.
@@ -1041,15 +1062,25 @@ impl<'r> Lowerer<'r> {
 
     /// Lower a `print!` or a `println!`, and an `eprint!` or an `eprintln!` between two
     /// `PrintStream`s.
-    fn lower_print(&mut self, args: &[Expr], newline: bool, to_stderr: bool) -> Lowered<()> {
+    fn lower_print(
+        &mut self,
+        args: &[Expr],
+        precisions: &[Option<u8>],
+        newline: bool,
+        to_stderr: bool,
+    ) -> Lowered<()> {
         if to_stderr {
             self.emit_print_stream(true);
         }
         // Every argument is evaluated, left to right, before anything is printed, so a call in
         // an argument that prints cannot split the line.
         let mut pieces = Vec::with_capacity(args.len());
-        for arg in args {
-            pieces.push(self.lower_print_arg(arg)?);
+        for (i, arg) in args.iter().enumerate() {
+            let piece = self.lower_print_arg(arg)?;
+            pieces.push(match (piece, precisions.get(i).copied().flatten()) {
+                (PrintPiece::Value(v), Some(decimals)) => PrintPiece::Fixed(v, decimals),
+                (piece, _) => piece,
+            });
         }
         for piece in pieces {
             self.emit_print_piece(piece)?;
@@ -1068,6 +1099,13 @@ impl<'r> Lowerer<'r> {
         match piece {
             PrintPiece::Text(text) => self.emit_print_str(&text),
             PrintPiece::Value(v) => self.emit_print(v)?,
+            // `imm` is the count of decimals plus 1, and 0 for a plain print.
+            PrintPiece::Fixed(v, decimals) => {
+                self.emit_print(v)?;
+                if let Some(last) = self.code.last_mut() {
+                    last.imm = u64::from(decimals) + 1;
+                }
+            }
             // A NUL-terminated copy of a `String`, freed once it is printed.
             PrintPiece::StringCopy(c) => {
                 self.emit_print(c.clone())?;
@@ -1675,6 +1713,14 @@ impl<'r> Lowerer<'r> {
                 let l = self.read_rank0(l);
                 let rhs = self.lower_expr(&r.rhs)?;
                 let rhs = self.read_rank0(rhs);
+                // Two vectors compare lane by lane, and give a vector of `bool`.
+                if let LoweredTy::Vector { lanes, .. } = &l.ty {
+                    let ty = LoweredTy::Vector {
+                        elem: ElementType::Bool,
+                        lanes: *lanes,
+                    };
+                    return Ok(self.emit_typed(Opcode::Cmp, l.reg, rhs.reg, ty, rel_code(&r.op)));
+                }
                 // Both operands already share a type (the checker reconciles them and rejects a
                 // genuine mismatch, #240), so `Cmp` compares them directly.
                 Ok(self.emit_value(
@@ -1837,6 +1883,23 @@ impl<'r> Lowerer<'r> {
                         }
                         Ok(self.emit_typed(Opcode::PtrIndex, base.reg, index.reg, elem, 0))
                     }
+                    // A lane of a vector, `v[2]`: the checker made sure that the index is a
+                    // constant below the lane count. The emitter reads it with `vector.extract`.
+                    LoweredTy::Vector { elem, .. } => {
+                        let index = self.lower_expr(&ix.index)?;
+                        if !matches!(index.ty, LoweredTy::Scalar(_)) {
+                            return Err(Decline::TypeNotModelled {
+                                what: "an index that is not a scalar",
+                            });
+                        }
+                        Ok(self.emit_typed(
+                            Opcode::TensorIndex,
+                            base.reg,
+                            index.reg,
+                            LoweredTy::Scalar(elem.clone()),
+                            0,
+                        ))
+                    }
                     _ => Err(Decline::TypeNotModelled {
                         what: "a member access the flat path has no layout for",
                     }),
@@ -1909,6 +1972,29 @@ impl<'r> Lowerer<'r> {
                     return self.lower_tensor_alloc(fc).ok_or(Decline::TypeNotModelled {
                         what: "a tensor allocation the flat path does not model",
                     });
+                }
+                // `splat(x)`: the checker wrote its vector type as the type argument of the call.
+                if let (true, Some([Type::Simd(elem, lanes)]), [arg]) = (
+                    fc.name.as_ref() == "splat" && !self.registry.fn_sigs.contains_key("splat"),
+                    fc.type_args.as_deref(),
+                    fc.args.as_slice(),
+                ) {
+                    let x = self.lower_expr(arg)?;
+                    if !matches!(x.ty, LoweredTy::Scalar(_)) {
+                        return Err(Decline::TypeNotModelled {
+                            what: "a splat of a value that is not a scalar",
+                        });
+                    }
+                    return Ok(self.emit_typed(
+                        Opcode::VectorSplat,
+                        x.reg,
+                        Register(0),
+                        LoweredTy::Vector {
+                            elem: elem.clone(),
+                            lanes: *lanes,
+                        },
+                        *lanes as u64,
+                    ));
                 }
                 // The `raw::` primitives of a user transfer lowering. The checker allows them
                 // only in such a body.
@@ -2413,11 +2499,11 @@ impl<'r> Lowerer<'r> {
             // value is a placeholder `i32`; the status the AST path's helper returns is never
             // read.
             Expr::Print(p) => {
-                self.lower_print(&p.args, false, p.to_stderr)?;
+                self.lower_print(&p.args, &p.precisions, false, p.to_stderr)?;
                 Ok(self.emit_value(Opcode::Const, Register(0), Register(0), ElementType::I32, 0))
             }
             Expr::Println(p) => {
-                self.lower_print(&p.args, true, p.to_stderr)?;
+                self.lower_print(&p.args, &p.precisions, true, p.to_stderr)?;
                 Ok(self.emit_value(Opcode::Const, Register(0), Register(0), ElementType::I32, 0))
             }
             Expr::MethodCall(mc) if matches!(mc.method_name.as_ref(), "reshape" | "transpose") => {
@@ -4194,6 +4280,7 @@ impl<'r> Lowerer<'r> {
             RegionLaunch {
                 shape: &shape,
                 across: lanes.is_some(),
+                max_registers: s.max_registers.unwrap_or(0),
             },
             &s.stmts,
             s.ret.as_deref(),
@@ -4299,6 +4386,7 @@ impl<'r> Lowerer<'r> {
         let launch = RegionLaunch {
             shape: &[],
             across: false,
+            max_registers: 0,
         };
         let exits = kind == crate::syntax::TaskBlockKind::Tasks && has_tasks_exit(&u.stmts);
         if !exits {
@@ -4567,7 +4655,12 @@ impl<'r> Lowerer<'r> {
         } else {
             Vec::new()
         };
-        self.emit_effect(Opcode::Spawn, Register(0), Register(0), imm);
+        self.emit_effect(
+            Opcode::Spawn,
+            Register(launch.max_registers as u32),
+            Register(0),
+            imm,
+        );
         for name in &takes {
             match self.scope.get(name) {
                 Some(Binding::Slot { reg, .. }) => {
@@ -7199,6 +7292,33 @@ impl<'r> Lowerer<'r> {
                 }
             }
         }
+        // `v[2] = x` on a vector local: a new vector with lane 2 replaced, which `v` then holds.
+        // The checker made sure that the index is a number below the count of lanes.
+        if let Expr::IndexAccess(ix) = lhs {
+            if let (Some(Type::Simd(elem, lanes)), Some(name)) =
+                (self.infer_ast_type(&ix.base), simple_ident(&ix.base))
+            {
+                let lane = match &*ix.index {
+                    Expr::Number(n) => n.value.as_ref().parse::<u64>().ok(),
+                    _ => None,
+                }
+                .ok_or(Decline::Unsupported {
+                    what: "a lane index that is not a number",
+                })?;
+                let old = self.lower_expr(&ix.base)?;
+                let x = self.lower_value_for(lhs, rhs)?;
+                let new = self.emit_typed(
+                    Opcode::VectorInsert,
+                    old.reg,
+                    x.reg,
+                    LoweredTy::Vector { elem, lanes },
+                    lane,
+                );
+                return self.assign_local(&name, new).ok_or(Decline::Unsupported {
+                    what: "an assignment to a local the flat path does not track",
+                });
+            }
+        }
         // An indexed place store `place[i] = value`. A *tensor* place is a `TensorIndex` (a row/sub-view
         // `o[i] = <slice>` or a scalar element `q[i][j] = <scalar>`, the final index marked `imm = 1`)
         // written by a `TensorStore`; a *raw-pointer* place (`self.data[i] = val`) is a `PtrIndex` place
@@ -7450,7 +7570,8 @@ impl<'r> Lowerer<'r> {
             return false;
         }
         for (i, ins) in self.code.iter().enumerate().skip(r.0 as usize + 1) {
-            let uses = ins.operand1 == r
+            // `Spawn`'s `operand1` carries the register budget, not a register (bytecode.rs).
+            let uses = (ins.operand1 == r && ins.opcode != Opcode::Spawn)
                 || ins.operand2 == r
                 || (ins.opcode == Opcode::MatmulInto && ins.imm == r.0 as u64)
                 || (ins.opcode == Opcode::ElementwiseInto
@@ -8051,7 +8172,7 @@ impl<'r> Lowerer<'r> {
                         abort_msg = "panic";
                         if self.device_depth == 0 {
                             let print = crate::syntax::panic_message(fc);
-                            self.lower_print(&print, true, true)?;
+                            self.lower_print(&print, &[], true, true)?;
                             abort_msg = "";
                         }
                     }
@@ -8077,11 +8198,11 @@ impl<'r> Lowerer<'r> {
                 // The `print!` macro form (`Expr::Print`): prints each argument in sequence via the same
                 // `vx_print_*` / `vx_print_str` helpers, no separators — matching the AST codegen. A
                 // `StringLiteral` arg emits a `PrintStr`; any other arg is lowered and `print`ed.
-                Expr::Print(p) => self.lower_print(&p.args, false, p.to_stderr),
+                Expr::Print(p) => self.lower_print(&p.args, &p.precisions, false, p.to_stderr),
                 // The `println!` macro form (`Expr::Println`): print each argument (as `print!`), then a
                 // trailing newline. The AST path calls a `vx_println()` runtime helper for the newline;
                 // printing a `"\n"` string is byte-identical, so reuse `PrintStr` and add no new helper.
-                Expr::Println(p) => self.lower_print(&p.args, true, p.to_stderr),
+                Expr::Println(p) => self.lower_print(&p.args, &p.precisions, true, p.to_stderr),
                 other => {
                     self.lower_expr(other)?;
                     Ok(())

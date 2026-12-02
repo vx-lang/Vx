@@ -78,10 +78,9 @@ fn map_file(files : &Files, path : &String) -> Option<Mapping> {
   }
 }
 
-// Writes `text` to `file`. Returns false when the file takes fewer bytes.
-fn write_text(file : &mut File, text : &String) -> bool {
-  let bytes = text.to_bytes();
-  match file.write(&bytes) {
+// Writes `bytes` to `file`. Returns false when the file takes fewer bytes.
+fn write_text(file : &mut File, bytes : &Vec<u8>) -> bool {
+  match file.write(bytes) {
     Result<u64, FileError>::Ok(count) => {
       return count == u64::from(bytes.len() as u32);
     },
@@ -97,14 +96,14 @@ fn write_proof(files : &Files, path : &String, s : &Solver) -> bool {
   match File::open(files, path, OpenMode::Write) {
     Result<File, FileError>::Ok(f) => {
       let mut file = f;
-      let mut text = String::new();
+      let mut text = Vec<u8>::new();
       for k in 0..s.proof_len() {
         s.write_lrat_step(k, &mut text);
         if text.len() > 1000000 {
           if !write_text(&mut file, &text) {
             return false;
           }
-          text = String::new();
+          text.clear();
         }
       }
       return write_text(&mut file, &text);
@@ -116,8 +115,8 @@ fn write_proof(files : &Files, path : &String, s : &Solver) -> bool {
 }
 
 fn main(root : Root) -> i32 {
-  let name = unsafe { String::from_c_str("VX_SAT_CNF") };
-  let proof_name = unsafe { String::from_c_str("VX_SAT_LRAT") };
+  let name = String::from_literal("VX_SAT_CNF");
+  let proof_name = String::from_literal("VX_SAT_LRAT");
   // The file for the proof, or an empty name for no proof.
   let mut proof_path = String::new();
   match root.env.var(&proof_name) {

@@ -169,20 +169,21 @@ impl IndentLevel {
 
 fn normalize_and_expand_blocks(mut tokens: Vec<Token>, indent_spaces: usize) -> Vec<Token> {
     // Pass 1a: Ensure spaces before `{`
+    let off = in_off_region(&tokens);
     let mut spaced_tokens: Vec<Token> = Vec::with_capacity(tokens.len() + 10);
-    for token in &tokens {
-        if let TokenType::LeftBrace = token.kind {
-            if !spaced_tokens.is_empty()
-                && !matches!(spaced_tokens.last().unwrap().kind, TokenType::Whitespace(_))
-            {
-                spaced_tokens.push(Token {
-                    kind: TokenType::Whitespace(" "),
-                    line: token.line,
-                    column: token.column,
-                    length: 1,
-                    expansion: token.expansion,
-                });
-            }
+    for (idx, token) in tokens.iter().enumerate() {
+        if matches!(token.kind, TokenType::LeftBrace)
+            && !off[idx]
+            && !spaced_tokens.is_empty()
+            && !matches!(spaced_tokens.last().unwrap().kind, TokenType::Whitespace(_))
+        {
+            spaced_tokens.push(Token {
+                kind: TokenType::Whitespace(" "),
+                line: token.line,
+                column: token.column,
+                length: 1,
+                expansion: token.expansion,
+            });
         }
         spaced_tokens.push(token.clone());
     }
@@ -206,11 +207,14 @@ fn normalize_and_expand_blocks(mut tokens: Vec<Token>, indent_spaces: usize) -> 
     }
 
     // Pass 1c: Process blocks (collapsing `unsafe` or expanding others)
+    let off = in_off_region(&tokens);
     let mut new_tokens: Vec<Token> = Vec::with_capacity(tokens.len() + 20);
     let mut indent = IndentLevel::default();
     let mut i = 0;
     while i < tokens.len() {
-        if let TokenType::LeftBrace = tokens[i].kind {
+        if off[i] {
+            // A brace in an OFF region stays as it is.
+        } else if let TokenType::LeftBrace = tokens[i].kind {
             if let Some(&rb_idx) = left_to_right.get(&i) {
                 let lb_idx = i;
                 let has_newline = tokens[(lb_idx + 1)..rb_idx].iter().any(|t| {
@@ -394,6 +398,7 @@ fn normalize_and_expand_blocks(mut tokens: Vec<Token>, indent_spaces: usize) -> 
 }
 
 fn adjust_spacing(tokens: Vec<Token>) -> Vec<Token> {
+    let off = in_off_region(&tokens);
     let mut new_tokens = Vec::with_capacity(tokens.len());
     let mut last_non_ws: Option<TokenType> = None;
 
@@ -415,6 +420,10 @@ fn adjust_spacing(tokens: Vec<Token>) -> Vec<Token> {
             TokenType::Whitespace(_) | TokenType::Comment(_) | TokenType::DocComment(_)
         ) {
             last_non_ws = Some(token.kind.clone());
+            new_tokens.push(token);
+            continue;
+        }
+        if off[i] {
             new_tokens.push(token);
             continue;
         }
@@ -460,6 +469,36 @@ fn adjust_spacing(tokens: Vec<Token>) -> Vec<Token> {
     }
 
     new_tokens
+}
+
+/// What a comment says about formatting: `Some(false)` when it starts a region that the formatter
+/// keeps as it is (an OFF region), and `Some(true)` when it ends one.
+fn format_switch(comment: &str) -> Option<bool> {
+    if comment.contains("vx-format-begin: OFF") {
+        Some(false)
+    } else if comment.contains("vx-format-begin: ON") || comment.contains("vx-format-end: OFF") {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// For each token, whether it is inside an OFF region. The comments that start and end the region
+/// are not inside it.
+fn in_off_region(tokens: &[Token]) -> Vec<bool> {
+    let mut off = false;
+    tokens
+        .iter()
+        .map(|t| {
+            if let TokenType::Comment(c) | TokenType::DocComment(c) = t.kind {
+                if let Some(on) = format_switch(c) {
+                    off = !on;
+                    return false;
+                }
+            }
+            off
+        })
+        .collect()
 }
 
 fn emit_formatted_string(tokens: Vec<Token>, indent_spaces: usize, original_len: usize) -> String {
@@ -552,15 +591,17 @@ fn emit_formatted_string(tokens: Vec<Token>, indent_spaces: usize, original_len:
                 indent_level += 1;
             }
             TokenType::Comment(c) | TokenType::DocComment(c) => {
-                let mut turning_off = false;
-                if c.contains("vx-format-begin: OFF") {
-                    format_enabled = false;
-                    turning_off = true;
-                } else if c.contains("vx-format-begin: ON") || c.contains("vx-format-end: OFF") {
-                    format_enabled = true;
+                let was_enabled = format_enabled;
+                if let Some(on) = format_switch(c) {
+                    format_enabled = on;
                 }
-
-                if (format_enabled || turning_off) && is_new_line {
+                if !was_enabled && format_enabled && is_new_line {
+                    // The OFF region wrote the spaces before this comment as they were. The
+                    // comment gets the indentation of the code around it instead.
+                    let kept = formatted.trim_end_matches([' ', '\t']).len();
+                    formatted.truncate(kept);
+                }
+                if (was_enabled || format_enabled) && is_new_line {
                     write_indent(&mut formatted, indent_level, indent_spaces);
                 }
                 is_new_line = false;
@@ -653,6 +694,22 @@ mod tests {
         let expected = "fn foo() {\n  // vx-format-begin: OFF\n      let   x = 1;\n  // vx-format-end: OFF\n  let y = 2;\n}";
         let formatted = format_file(input, 2);
         assert_eq!(formatted, expected);
+    }
+
+    #[test]
+    fn test_format_off_keeps_its_blocks_and_lines() {
+        // Outside the region, each of these lines would change.
+        let input = "fn main() -> i32 {\n  let mut x = 1;\n  // vx-format-begin: OFF\n  unsafe {\n    x = 2;\n  }\n  if x > 0 { x = 3; }\n  if x > 0{\n    x = 4;\n  }\n  let b = x\n    == 3;\n  // vx-format-end: OFF\n  return x;\n}";
+        assert_eq!(format_file(input, 2), input);
+    }
+
+    #[test]
+    fn test_format_off_end_marker_takes_the_indentation_of_the_code() {
+        let input = "fn foo() {\n  // vx-format-begin: OFF\n  let   x = 1;\n      // vx-format-end: OFF\n  let y = 2;\n}";
+        let expected = "fn foo() {\n  // vx-format-begin: OFF\n  let   x = 1;\n  // vx-format-end: OFF\n  let y = 2;\n}";
+        let formatted = format_file(input, 2);
+        assert_eq!(formatted, expected);
+        assert_eq!(format_file(&formatted, 2), expected);
     }
 
     #[test]

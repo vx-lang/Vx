@@ -157,6 +157,7 @@ pub struct SpawnOnExpr {
         crate::syntax::MemorySpace,
         Option<crate::syntax::MemorySpace>,
     )>,
+    pub max_registers: Option<u64>,
 }
 impl SpawnOnExpr {
     pub fn new(top: Topology, stmts: Vec<Statement>, ret: Option<Box<Expr>>, span: Span) -> Self {
@@ -166,6 +167,7 @@ impl SpawnOnExpr {
             ret,
             span,
             arrivals: None,
+            max_registers: None,
         }
     }
 }
@@ -1212,6 +1214,9 @@ pub struct PrintExpr {
     pub span: Span,
     /// `eprint!`: the arguments go to standard error.
     pub to_stderr: bool,
+    /// For each argument, the number of decimals of a `{:.N}` in the format string, or `None`
+    /// for a `{}`. Empty when no argument has one.
+    pub precisions: Vec<Option<u8>>,
 }
 impl PrintExpr {
     pub fn new(args: Vec<Expr>, span: Span) -> Self {
@@ -1219,7 +1224,13 @@ impl PrintExpr {
             args,
             span,
             to_stderr: false,
+            precisions: Vec::new(),
         }
+    }
+
+    /// The decimals that argument `i` prints with, from a `{:.N}`.
+    pub fn precision(&self, i: usize) -> Option<u8> {
+        self.precisions.get(i).copied().flatten()
     }
 }
 
@@ -1229,6 +1240,9 @@ pub struct PrintlnExpr {
     pub span: Span,
     /// `eprintln!`: the arguments and the newline go to standard error.
     pub to_stderr: bool,
+    /// For each argument, the number of decimals of a `{:.N}` in the format string, or `None`
+    /// for a `{}`. Empty when no argument has one.
+    pub precisions: Vec<Option<u8>>,
 }
 impl PrintlnExpr {
     pub fn new(args: Vec<Expr>, span: Span) -> Self {
@@ -1236,7 +1250,13 @@ impl PrintlnExpr {
             args,
             span,
             to_stderr: false,
+            precisions: Vec::new(),
         }
+    }
+
+    /// The decimals that argument `i` prints with, from a `{:.N}`.
+    pub fn precision(&self, i: usize) -> Option<u8> {
+        self.precisions.get(i).copied().flatten()
     }
 }
 
@@ -1507,33 +1527,49 @@ pub fn is_string_pattern(pattern: &Pattern) -> bool {
 
 /// Calls `f` on every expression in `stmts`, each one before the expressions inside it. The
 /// tokens of a macro that was not expanded are not expressions, and are not visited.
-pub fn visit_exprs(stmts: &[Statement], f: &mut dyn FnMut(&Expr)) {
+pub fn visit_exprs<'a>(stmts: &'a [Statement], f: &mut dyn FnMut(&'a Expr)) {
+    visit_exprs_pruned(stmts, &mut |e| {
+        f(e);
+        true
+    });
+}
+
+/// Calls `f` on `e` and then on every expression inside it; see [`visit_exprs`].
+pub fn visit_expr<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
+    visit_expr_pruned(e, &mut |e| {
+        f(e);
+        true
+    });
+}
+
+/// [`visit_exprs`], but it skips the expressions inside an expression for which `f` returns false.
+pub fn visit_exprs_pruned<'a>(stmts: &'a [Statement], f: &mut dyn FnMut(&'a Expr) -> bool) {
     for stmt in stmts {
         match stmt {
-            Statement::LetDecl(l) => visit_expr(&l.expr, f),
+            Statement::LetDecl(l) => visit_expr_pruned(&l.expr, f),
             Statement::Return(r) => {
                 if let Some(e) = &r.expr {
-                    visit_expr(e, f);
+                    visit_expr_pruned(e, f);
                 }
             }
-            Statement::ExprStmt(e) => visit_expr(&e.expr, f),
+            Statement::ExprStmt(e) => visit_expr_pruned(&e.expr, f),
             Statement::ForLoop(l) => {
-                visit_expr(&l.iterable, f);
-                l.invariants.iter().for_each(|e| visit_expr(e, f));
-                visit_exprs(&l.body, f);
+                visit_expr_pruned(&l.iterable, f);
+                l.invariants.iter().for_each(|e| visit_expr_pruned(e, f));
+                visit_exprs_pruned(&l.body, f);
             }
             Statement::Assign(a) => {
-                visit_expr(&a.lhs, f);
-                visit_expr(&a.rhs, f);
+                visit_expr_pruned(&a.lhs, f);
+                visit_expr_pruned(&a.rhs, f);
             }
             Statement::CompoundAssign(a) => {
-                visit_expr(&a.lhs, f);
-                visit_expr(&a.rhs, f);
+                visit_expr_pruned(&a.lhs, f);
+                visit_expr_pruned(&a.rhs, f);
             }
-            Statement::Assert(a) => visit_expr(&a.expr, f),
+            Statement::Assert(a) => visit_expr_pruned(&a.expr, f),
             Statement::Loop(l) => {
-                l.invariants.iter().for_each(|e| visit_expr(e, f));
-                visit_exprs(&l.body, f);
+                l.invariants.iter().for_each(|e| visit_expr_pruned(e, f));
+                visit_exprs_pruned(&l.body, f);
             }
             Statement::Break(_)
             | Statement::Continue(_)
@@ -1544,10 +1580,14 @@ pub fn visit_exprs(stmts: &[Statement], f: &mut dyn FnMut(&Expr)) {
     }
 }
 
-/// Calls `f` on `e` and then on every expression inside it; see [`visit_exprs`].
-pub fn visit_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
-    f(e);
-    let all = |es: &[Expr], f: &mut dyn FnMut(&Expr)| es.iter().for_each(|e| visit_expr(e, f));
+/// [`visit_expr`], but it skips the expressions inside an expression for which `f` returns false.
+pub fn visit_expr_pruned<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr) -> bool) {
+    if !f(e) {
+        return;
+    }
+    let all = |es: &'a [Expr], f: &mut dyn FnMut(&'a Expr) -> bool| {
+        es.iter().for_each(|e| visit_expr_pruned(e, f))
+    };
     match e {
         Expr::Identifier(_)
         | Expr::Number(_)
@@ -1562,93 +1602,97 @@ pub fn visit_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
                 all(payload, f);
             }
         }
-        Expr::Transfer(t) => visit_expr(&t.expr, f),
+        Expr::Transfer(t) => visit_expr_pruned(&t.expr, f),
         Expr::FunctionCall(c) => all(&c.args, f),
         Expr::IndirectCall(c) => {
-            visit_expr(&c.callee, f);
+            visit_expr_pruned(&c.callee, f);
             all(&c.args, f);
         }
         Expr::Array(a) => all(&a.elements, f),
-        Expr::MemberAccess(m) => visit_expr(&m.base, f),
+        Expr::MemberAccess(m) => visit_expr_pruned(&m.base, f),
         Expr::IndexAccess(i) => {
-            visit_expr(&i.base, f);
-            visit_expr(&i.index, f);
+            visit_expr_pruned(&i.base, f);
+            visit_expr_pruned(&i.index, f);
         }
         Expr::MethodCall(m) => {
-            visit_expr(&m.base, f);
+            visit_expr_pruned(&m.base, f);
             all(&m.args, f);
         }
         Expr::BinaryOp(b) => {
-            visit_expr(&b.lhs, f);
-            visit_expr(&b.rhs, f);
+            visit_expr_pruned(&b.lhs, f);
+            visit_expr_pruned(&b.rhs, f);
         }
         Expr::RelationalOp(r) => {
-            visit_expr(&r.lhs, f);
-            visit_expr(&r.rhs, f);
+            visit_expr_pruned(&r.lhs, f);
+            visit_expr_pruned(&r.rhs, f);
         }
         Expr::LogicalOp(l) => {
-            visit_expr(&l.lhs, f);
-            visit_expr(&l.rhs, f);
+            visit_expr_pruned(&l.lhs, f);
+            visit_expr_pruned(&l.rhs, f);
         }
-        Expr::UnaryOp(u) => visit_expr(&u.expr, f),
-        Expr::Borrow(b) => visit_expr(&b.expr, f),
-        Expr::Dereference(d) => visit_expr(&d.expr, f),
+        Expr::UnaryOp(u) => visit_expr_pruned(&u.expr, f),
+        Expr::Borrow(b) => visit_expr_pruned(&b.expr, f),
+        Expr::Dereference(d) => visit_expr_pruned(&d.expr, f),
         Expr::UnsafeBlock(b) => {
-            visit_exprs(&b.stmts, f);
+            visit_exprs_pruned(&b.stmts, f);
             if let Some(r) = &b.ret {
-                visit_expr(r, f);
+                visit_expr_pruned(r, f);
             }
         }
         Expr::ComptimeBlock(b) => {
-            visit_exprs(&b.stmts, f);
+            visit_exprs_pruned(&b.stmts, f);
             if let Some(r) = &b.ret {
-                visit_expr(r, f);
+                visit_expr_pruned(r, f);
             }
         }
         Expr::SpawnOn(b) => {
-            visit_exprs(&b.stmts, f);
+            visit_exprs_pruned(&b.stmts, f);
             if let Some(r) = &b.ret {
-                visit_expr(r, f);
+                visit_expr_pruned(r, f);
             }
         }
         Expr::TaskBlock(b) => {
-            visit_exprs(&b.stmts, f);
+            visit_exprs_pruned(&b.stmts, f);
             if let Some(r) = &b.ret {
-                visit_expr(r, f);
+                visit_expr_pruned(r, f);
             }
         }
-        Expr::StructInit(s) => s.fields.iter().for_each(|(_, e)| visit_expr(e, f)),
+        Expr::StructInit(s) => s.fields.iter().for_each(|(_, e)| visit_expr_pruned(e, f)),
         Expr::If(i) => {
-            visit_expr(&i.cond, f);
-            visit_exprs(&i.then_block, f);
+            visit_expr_pruned(&i.cond, f);
+            visit_exprs_pruned(&i.then_block, f);
             if let Some(b) = &i.else_block {
-                visit_exprs(b, f);
+                visit_exprs_pruned(b, f);
             }
         }
         Expr::Range(r) => {
-            visit_expr(&r.start, f);
-            visit_expr(&r.end, f);
+            visit_expr_pruned(&r.start, f);
+            visit_expr_pruned(&r.end, f);
         }
         Expr::Match(m) => {
-            visit_expr(&m.expr, f);
-            m.arms.iter().for_each(|arm| visit_exprs(&arm.body, f));
+            visit_expr_pruned(&m.expr, f);
+            m.arms
+                .iter()
+                .for_each(|arm| visit_exprs_pruned(&arm.body, f));
         }
         Expr::Grad(g) => all(&g.args, f),
         Expr::Vjp(v) => {
             all(&v.args, f);
-            visit_expr(&v.cotangent, f);
+            visit_expr_pruned(&v.cotangent, f);
         }
         Expr::Jvp(j) => {
             all(&j.args, f);
-            visit_expr(&j.tangent, f);
+            visit_expr_pruned(&j.tangent, f);
         }
         Expr::VecMacro(v) => all(&v.elements, f),
-        Expr::Closure(c) => visit_expr(&c.body, f),
-        Expr::AsCast(c) => visit_expr(&c.expr, f),
+        Expr::Closure(c) => visit_expr_pruned(&c.body, f),
+        Expr::AsCast(c) => visit_expr_pruned(&c.expr, f),
         Expr::Print(p) => all(&p.args, f),
         Expr::Println(p) => all(&p.args, f),
         Expr::InlineMlir(m) => {
-            m.inputs.iter().for_each(|(_, e, _)| visit_expr(e, f));
+            m.inputs
+                .iter()
+                .for_each(|(_, e, _)| visit_expr_pruned(e, f));
             all(&m.clobbers, f);
         }
     }
@@ -2047,6 +2091,7 @@ impl Expr {
                 ret: e.ret.as_ref().map(|r| Box::new(r.substitute(mapping))),
                 span: e.span,
                 arrivals: e.arrivals.clone(),
+                max_registers: e.max_registers,
             }),
             Expr::TaskBlock(e) => Expr::TaskBlock(TaskBlockExpr {
                 kind: e.kind,
@@ -2125,11 +2170,13 @@ impl Expr {
                 args: e.args.iter().map(|ex| ex.substitute(mapping)).collect(),
                 span: e.span,
                 to_stderr: e.to_stderr,
+                precisions: e.precisions.clone(),
             }),
             Expr::Println(e) => Expr::Println(PrintlnExpr {
                 args: e.args.iter().map(|ex| ex.substitute(mapping)).collect(),
                 span: e.span,
                 to_stderr: e.to_stderr,
+                precisions: e.precisions.clone(),
             }),
             Expr::SizeOf(e) => Expr::SizeOf(SizeOfExpr {
                 target_ty: e.target_ty.substitute(mapping),

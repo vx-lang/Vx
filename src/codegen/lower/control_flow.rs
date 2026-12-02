@@ -662,10 +662,32 @@ fn lower_for_loop<'c>(
             // a tuple or a tensor literal that holds it then gets the type it expects.
             let iter_binding =
                 if start_ty != ty_index && melior::ir::r#type::TypeLike::is_integer(&start_ty) {
-                    let cast = OperationBuilder::new("arith.index_cast", gen.loc())
-                        .add_operands(&[current_idx])
-                        .add_results(&[start_ty])
-                        .build()?;
+                    let cast = if start_ty == gen.i32_ty && !range_is_unsigned(gen, for_loop) {
+                        // Both bounds are i32, so every counter value fits without signed overflow.
+                        let wide = body_block
+                            .append_operation(
+                                OperationBuilder::new("arith.index_cast", gen.loc())
+                                    .add_operands(&[current_idx])
+                                    .add_results(&[gen.i64_ty])
+                                    .build()?,
+                            )
+                            .result(0)?
+                            .into();
+                        OperationBuilder::new("arith.trunci", gen.loc())
+                            .add_operands(&[wide])
+                            .add_results(&[start_ty])
+                            .add_attributes(&[(
+                                Identifier::new(gen.context, "overflowFlags"),
+                                melior::ir::Attribute::parse(gen.context, "#arith.overflow<nsw>")
+                                    .expect("valid signed overflow flag"),
+                            )])
+                            .build()?
+                    } else {
+                        OperationBuilder::new("arith.index_cast", gen.loc())
+                            .add_operands(&[current_idx])
+                            .add_results(&[start_ty])
+                            .build()?
+                    };
                     (
                         body_block.append_operation(cast).result(0)?.into(),
                         start_ty,

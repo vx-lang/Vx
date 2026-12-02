@@ -126,11 +126,26 @@ AGENT_BUGS = [
     ("a_host_waits_after_eof", WORKER_DIES, "EachHostEnds"),
 ]
 
+# The checks of SpawnCapture. Each task moves the local of its pass, or with JoinEachPass, it
+# borrows the local and its pass joins it.
+JOIN_EACH_PASS = {"JoinEachPass": "TRUE"}
+SPAWN_CAPTURE_MODELS = [
+    ("as in SpawnCapture.cfg", {}),
+    ("with a join in each pass", JOIN_EACH_PASS),
+]
+SPAWN_CAPTURE_BUGS = [
+    ("address_of_a_reused_slot", {}, "EachTaskSeesItsPass"),
+    ("address_of_a_reused_slot", {}, "EachValueIsDroppedOnce"),
+    ("copy_a_borrowed_local", JOIN_EACH_PASS, "TheJoinSeesTheWrite"),
+    ("a_join_waits_for_a_later_task", JOIN_EACH_PASS, "TheBlockEnds"),
+]
+
 # Each module: its checks, its mistakes, and its temporal claims.
 MODULES = {
     "WaitWake": (MODELS, BUGS, {"EachWaitEnds", "DeadlockIsReported"}),
     "Rendezvous": (RENDEZVOUS_MODELS, RENDEZVOUS_BUGS, {"EachRankEnds", "EveryRankJoins"}),
     "Agent": (AGENT_MODELS, AGENT_BUGS, {"EachHostEnds"}),
+    "SpawnCapture": (SPAWN_CAPTURE_MODELS, SPAWN_CAPTURE_BUGS, {"TheBlockEnds"}),
 }
 
 

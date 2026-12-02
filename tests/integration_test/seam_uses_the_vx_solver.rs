@@ -140,9 +140,18 @@ fn the_vx_solver_gives_the_verdicts_of_z3() {
 }
 
 /// A library with the functions of runtime/vx_solver.vx that gives `answer` to each `check-sat`,
-/// a proof that proves nothing, and values that break the query.
+/// with a proof that proves nothing or values that break the query. seam.rs sends `check-sat`,
+/// `get-value`, `get-proof` and `pop` in one call, so the reply has an error for the one of
+/// `get-value` and `get-proof` that does not fit the answer.
 fn false_library(dir: &Path, answer: &str) -> PathBuf {
     let source = dir.join(format!("{answer}.c"));
+    let values = "((tag_buf #b01)\\n (val_buf #x0000000000000007))\\n";
+    let proof = "(proof\\n1000000 0 1 0\\n)\\n";
+    let reply = if answer == "sat" {
+        format!("sat\\n{values}(error \\\"no proof\\\")\\n")
+    } else {
+        format!("unsat\\n(error \\\"no values\\\")\\n{proof}")
+    };
     std::fs::write(
         &source,
         format!(
@@ -153,7 +162,7 @@ void *vx_solver_new(void) {{ return calloc(1, sizeof(struct session)); }}
 long long vx_solver_run(void *p, const char *text, long long len) {{
   struct session *s = p;
   char *copy = strndup(text, (size_t)len);
-  if (strstr(copy, "(check-sat)")) s->out = "{answer}\n";
+  if (strstr(copy, "(check-sat)")) s->out = "{reply}";
   else if (strstr(copy, "(get-proof)")) s->out = "(proof\n1000000 0 1 0\n)\n";
   else if (strstr(copy, "(get-value")) s->out = "((tag_buf #b01)\n (val_buf #x0000000000000007))\n";
   else s->out = "";

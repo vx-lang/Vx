@@ -7,7 +7,7 @@
 //===----------------------------------------------------------------------===//
 //
 // The bit-vector solver of std::algo::smt answers a list of queries, each in its own scope. The
-// checker of vxc (src/hir/bv_check.rs) accepts each answer: the values of each `sat`, and the
+// checker of vxc (src/hir/smt_check.rs) accepts each answer: the values of each `sat`, and the
 // LRAT proof of each `unsat` against the checker's own clauses. A model with one bit changed, and
 // a proof with one hint taken out, are not accepted.
 //
@@ -16,7 +16,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use vxc::hir::bv_check::{check_sat, check_unsat, Query, Rejected};
+use vxc::hir::smt_check::{check_sat, check_unsat, Query, Rejected};
 
 /// The commands before the queries, as src/hir/seam.rs sends them.
 const PREAMBLE: &str = "(set-option :produce-models true)\n\
@@ -117,6 +117,21 @@ const QUERIES: &[(&str, &str)] = &[
          (distinct (bvnand x y) (bvor (bvnot x) (bvnot y)))\n\
          (distinct (bvnor x y) (bvand (bvnot x) (bvnot y)))\n\
          (= (bvcomp x y) (ite (= x y) #b0 #b1))))\n",
+        "unsat",
+    ),
+    // `(not p)` and `(= #x3 x)` fix `p` and `x`, so the last assertion folds to false.
+    (
+        "(declare-const p Bool)\n(declare-const x (_ BitVec 4))\n(assert (not p))\n\
+         (assert (= #x3 x))\n(assert (or p (bvult x #x2)))\n",
+        "unsat",
+    ),
+    // `or`, `(not (and ...))`, `=>` and `(not (= x y))` at the top of an assertion are each one
+    // clause.
+    (
+        "(declare-const x (_ BitVec 4))\n(declare-const y (_ BitVec 4))\n\
+         (assert (or (bvult x y) (bvult y x)))\n\
+         (assert (not (and (bvult y x) (= x y))))\n(assert (bvult x y))\n\
+         (assert (=> (bvult x y) (bvult y x)))\n(assert (not (= x y)))\n",
         "unsat",
     ),
     // Bools, `let` and the derived operators.

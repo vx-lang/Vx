@@ -1258,6 +1258,8 @@ struct SpawnOpLowering : public OpRewritePattern<SpawnOp> {
       kernelOp->setAttr("arch", arch);
     if (auto chip = op->getAttrOfType<StringAttr>("chip"))
       kernelOp->setAttr("chip", chip);
+    if (auto maxnreg = op->getAttrOfType<IntegerAttr>("vx.maxnreg"))
+      kernelOp->setAttr("vx.maxnreg", maxnreg);
     if (auto bytes = op->getAttrOfType<IntegerAttr>("shared_bytes"))
       kernelOp->setAttr("shared_bytes", bytes);
     // The function that holds the region, and the function parameter that
@@ -8802,6 +8804,9 @@ struct ConvertVxToStandardPass
                            inner.getDenseI32ArrayAttr({blockThreads, 1, 1}));
       }
 
+      if (auto maxnreg = kernel->getAttrOfType<IntegerAttr>("vx.maxnreg"))
+        gpuFunc->setAttr("nvvm.maxnreg", maxnreg);
+
       // The whole region, not its entry block. What the outliner produces is
       // raw CFG -- `cf.br` and `cf.cond_br` over a dozen blocks, every
       // induction variable in an `alloca` -- so copying only the first block
@@ -14070,6 +14075,23 @@ struct RaiseLoopAccessesPass
 
   void runOnOperation() override {
     func::FuncOp func = getOperation();
+    // An exact signed truncation followed by a cast back to index recovers the
+    // counter. Fold it before raising accesses, so a[i] stays an affine access.
+    unsigned indexBits = DataLayout::closest(func)
+                             .getTypeSizeInBits(IndexType::get(&getContext()))
+                             .getFixedValue();
+    func.walk([&](arith::IndexCastOp cast) {
+      auto trunc = cast.getIn().getDefiningOp<arith::TruncIOp>();
+      if (!trunc || !trunc.hasNoSignedWrap())
+        return;
+      auto wide = trunc.getIn().getDefiningOp<arith::IndexCastOp>();
+      if (wide && isa<IntegerType>(wide.getType()) &&
+          wide.getType().getIntOrFloatBitWidth() >= indexBits &&
+          wide.getIn().getType() == cast.getType()) {
+        cast.replaceAllUsesWith(wide.getIn());
+        cast.erase();
+      }
+    });
     OpPassManager pm(func::FuncOp::getOperationName());
     if (failed(parsePassPipeline("affine-raise-from-memref", pm)) ||
         failed(runPipeline(pm, func))) {
@@ -15132,9 +15154,11 @@ struct BoundedInlinerPass
 namespace mlir {
 namespace vx {
 std::unique_ptr<Pass> createExpandNarrowFloatsPass();
+std::unique_ptr<Pass> createCAbiPass();
 
 void registerVxPasses() {
   mlir::registerPass(createExpandNarrowFloatsPass);
+  mlir::registerPass(createCAbiPass);
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return std::make_unique<ConvertVxToStandardPass>();
   });

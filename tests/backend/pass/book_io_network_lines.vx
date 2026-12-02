@@ -22,21 +22,11 @@ import std::net;
 import std::string;
 import std::vec;
 
-// The bytes of a string literal, without the NUL at its end.
-fn bytes(text : *const i8) -> Vec<u8> {
-  let mut v = Vec<u8>::new();
-  let length = unsafe { string_length(text) };
-  for i in 0..length {
-    v.push(unsafe { text[i] } as u8);
-  }
-  return v;
-}
-
 fn client(network : &Network, addr : &String) -> Result<u64, NetError> {
   let stream = TcpStream::connect(network, addr)?;
   let mut out = TcpBufWriter::new(stream);
-  let _first = out.write(&bytes("first line\n"))?;
-  let _second = out.write(&bytes("second line\n"))?;
+  let _first = out.write(&String::from_literal("first line\n").to_bytes())?;
+  let _second = out.write(&String::from_literal("second line\n").to_bytes())?;
   // Both lines go to the server in one write.
   return out.flush();
 }
@@ -61,7 +51,7 @@ fn server(listener : TcpListener) -> Result<u64, NetError> {
 
 fn main(root : Root) -> i32 {
   let network = &root.network;
-  let addr = unsafe { String::from_c_str("127.0.0.1:21765") };
+  let addr = String::from_literal("127.0.0.1:21765");
   match TcpListener::bind(network, &addr) {
     Result<TcpListener, NetError>::Ok(listener) => {
       tasks {

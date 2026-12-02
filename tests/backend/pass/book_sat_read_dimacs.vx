@@ -1,0 +1,53 @@
+//===- book_sat_read_dimacs.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A program of the book chapter on SAT (www/book/src/sat-solving.md): `add_dimacs` reads a formula
+// in the DIMACS text format and gives the number of clauses, or the place of the first byte that
+// is not DIMACS.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}2 clauses{{$}}
+// CHECK-NEXT: {{^}}sat: x1=false x2=true{{$}}
+// CHECK-NEXT: {{^}}not DIMACS at byte 12{{$}}
+
+// ANCHOR: program
+import core::result;
+import std::algo::sat;
+import std::string;
+import std::vec;
+
+fn read(s : &mut Solver, text : &String) -> void {
+  match s.add_dimacs(&text.to_bytes()) {
+    Result<i32, i64>::Ok(n) => {
+      println!("{} clauses", n);
+    },
+    Result<i32, i64>::Err(at) => {
+      println!("not DIMACS at byte {}", at);
+    }
+  }
+}
+
+fn main() -> i32 {
+  let mut s = Solver::new();
+  // A comment, the header (2 variables, 2 clauses), then "x1 or x2" and "not x1".
+  let good = String::from_literal("c an example\np cnf 2 2\n1 2 0\n-1 0\n");
+  read(&mut s, &good);
+  match s.solve() {
+    Answer::Sat => {
+      println!("sat: x1={} x2={}", s.value(1), s.value(2));
+    },
+    _ => {
+      println!("no solution");
+    }
+  }
+  // The `x` at byte 12 is not a literal.
+  let bad = String::from_literal("p cnf 1 1\n1 x 0\n");
+  read(&mut s, &bad);
+  return 0;
+}
+// ANCHOR_END: program

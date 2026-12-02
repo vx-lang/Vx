@@ -20,6 +20,14 @@ use std::collections::HashMap;
 const MAX_UNROLLED_PASSES: i64 = 1024;
 
 impl<'a> TypeChecker<'a> {
+    /// The lane that `v[i]` reads, when `i` is a whole number written in the program.
+    fn lane_index(idx: &Expr) -> Option<usize> {
+        match idx {
+            Expr::Number(n) => n.value.as_ref().parse::<usize>().ok(),
+            _ => None,
+        }
+    }
+
     /// Whether a type opts out of being moved by implementing `Copy`.
     ///
     /// `Copy` is an ordinary marker trait -- a trait with no methods -- rather than
@@ -562,6 +570,7 @@ impl<'a> TypeChecker<'a> {
                         self.refuse_a_private_function(&shown, &shown, &place, &span);
                     }
                     self.check_function_value(name.as_ref(), span);
+                    self.refuse_a_c_function_with_a_struct_as_a_value(name.as_ref(), span);
                     if let Some((ret_ty, is_unsafe, params, _, _, _)) =
                         self.env.functions.get(name.as_ref())
                     {
@@ -1949,6 +1958,26 @@ impl<'a> TypeChecker<'a> {
                     } else {
                         Type::Scalar(el_ty)
                     }
+                } else if let Type::Simd(el_ty, lanes) = &base {
+                    // A lane of a vector, `v[2]`. The index is a constant below the lane count,
+                    // so each read is a `vector.extract` with no check at run time.
+                    match Self::lane_index(idx) {
+                        Some(i) if i < *lanes => Type::Scalar(el_ty.clone()),
+                        _ => {
+                            if !self.speculating {
+                                self.errors.error_with_code(
+                                    crate::diagnostic::DiagnosticCode::E3004,
+                                    format!(
+                                        "the index of a lane of {base} must be a number from 0 \
+                                         to {}, written in the program",
+                                        lanes - 1
+                                    ),
+                                    Some(crate::diagnostic::SourceSpan::from_ast_span(&ix_span)),
+                                );
+                            }
+                            Type::Unknown
+                        }
+                    }
                 } else if let Some(elem) = self.container_element_type(&base) {
                     // A user container (`Vec<T>`): its element type, resolved from the backing
                     // `data` pointer. `v[i]` on a `Vec<i32>` is `i32`, not the `f32` this used to
@@ -2127,12 +2156,15 @@ impl<'a> TypeChecker<'a> {
                         // `rq`'s last use. Conflicts are checked on `rq`, which already holds
                         // its own borrow of it.
                         if is_reborrow {
-                            for (owner, owner_path) in self.borrow.borrowed_by(&name) {
+                            // What `rq` only borrows shared, `&mut *rq` cannot change either.
+                            for (owner, owner_path, owner_mut) in
+                                self.borrow.borrowed_by_with_mutability(&name)
+                            {
                                 self.borrow.record(
                                     &owner,
                                     BorrowRecord {
                                         carried_from: None,
-                                        is_mut: *is_mut,
+                                        is_mut: *is_mut && owner_mut,
                                         scope_depth: self.scopes.len(),
                                         borrower_name: self.current_assignment_target.clone(),
                                         path: owner_path,
@@ -2559,6 +2591,12 @@ impl<'a> TypeChecker<'a> {
 
     /// The depth of the scope `name` was declared in. Vx has no globals, so a name that is
     /// not open any more was declared in a block that has already ended, deeper than here.
+    /// Whether no variable named `name` hides another one. The borrow table names variables, so
+    /// two variables of one name share their records.
+    pub(crate) fn declared_once(&self, name: &str) -> bool {
+        self.scopes.iter().filter(|s| s.contains_key(name)).count() == 1
+    }
+
     pub(crate) fn scope_depth_of(&self, name: &str) -> usize {
         self.scopes
             .iter()

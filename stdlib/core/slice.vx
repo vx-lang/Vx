@@ -26,6 +26,11 @@ struct Slice<T> {
   borrows : PhantomData<&T>,
 }
 
+// A slice only reads its values, as a `&T` does. So tasks can share it, or take it, when they
+// can share a `T`, as Rust's `&[T]` allows.
+unsafe impl<T : Sync> Sync for Slice<T> {}
+unsafe impl<T : Sync> Send for Slice<T> {}
+
 fn slice_range_out_of_bounds(from : i32, to : i32, len : i32) -> ! {
   eprintln!("Slice: the range {} to {} is not inside a length of {}", from, to, len);
   panic("Slice: range out of bounds");
@@ -120,3 +125,57 @@ impl<T : Hash> Hash for Slice<T> {
     return 0;
   }
 }
+
+impl Slice<u8> {
+  /// The index of the first byte that equals `byte`, or `None`. It searches 64 bytes at a time,
+  /// as C's `memchr` does.
+  pub fn find_byte(self : &Slice<u8>, byte : u8) -> Option<i32> {
+    match unsafe { find_byte(self.ptr, byte, self.len as usize) } {
+      Option<usize>::Some(at) => {
+        return Option<i32>::Some(at as i32);
+      },
+      Option<usize>::None => {
+        return Option<i32>::None;
+      }
+    }
+  }
+}
+
+// `$read(i)` on a `Slice<$t>`: values `i` to `i + $n - 1`, as a `<$n x $t>`. `$m` is the MLIR
+// spelling of `$t`, which has no sign.
+macro_rules stamp_slice_lanes {
+  ($n : expr , $t : ident , $m : ident , $read : ident) => {
+    impl Slice<$t> {
+      /// The values from `i` on, as a vector: lane `k` is `self[i + k]`. Stops the program when
+      /// they are not all in the slice. The values need no alignment beyond their own.
+      pub fn $read(self : &Slice<$t>, i : i32) -> <$n x $t> {
+        let _in_range = slice_check_range(i, i + $n, self.len);
+        let p = add(self.ptr, i as usize);
+        return unsafe {
+          mlir!( inputs : (%p = p : !llvm.ptr), returns : <$n x $t>, dialects : ["llvm"]) {
+            %r = llvm.load %p {
+              alignment = 1 : i64
+            } : !llvm.ptr -> vector<$n x $m>
+            macro.yield %r : vector<$n x $m>
+          }
+        };
+      }
+    }
+  };
+}
+
+stamp_slice_lanes!(2, f64, f64, lanes2);
+stamp_slice_lanes!(4, f64, f64, lanes4);
+stamp_slice_lanes!(8, f64, f64, lanes8);
+stamp_slice_lanes!(4, f32, f32, lanes4);
+stamp_slice_lanes!(8, f32, f32, lanes8);
+stamp_slice_lanes!(16, f32, f32, lanes16);
+stamp_slice_lanes!(2, i64, i64, lanes2);
+stamp_slice_lanes!(4, i64, i64, lanes4);
+stamp_slice_lanes!(8, i64, i64, lanes8);
+stamp_slice_lanes!(4, i32, i32, lanes4);
+stamp_slice_lanes!(8, i32, i32, lanes8);
+stamp_slice_lanes!(16, i32, i32, lanes16);
+stamp_slice_lanes!(16, u8, i8, lanes16);
+stamp_slice_lanes!(32, u8, i8, lanes32);
+stamp_slice_lanes!(64, u8, i8, lanes64);

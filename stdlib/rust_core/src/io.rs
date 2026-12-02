@@ -179,6 +179,14 @@ pub extern "C" fn vx_print_f64(val: f64) -> i32 {
     0
 }
 
+/// Print `val` with `decimals` decimals, as Rust's `{:.N}` does, for a `{:.N}` in `print!`. An
+/// `f32` comes here widened to `f64`, which does not change its value or its text.
+#[no_mangle]
+pub extern "C" fn vx_print_f64_fixed(val: f64, decimals: i32) -> i32 {
+    lines::print(&format!("{:.*}", decimals.max(0) as usize, val));
+    0
+}
+
 #[no_mangle]
 pub extern "C" fn vx_print_str(piece: *const libc::c_char) -> i32 {
     if piece.is_null() {

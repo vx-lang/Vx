@@ -216,11 +216,15 @@ pub unsafe extern "C" fn vx_net_lookup_host(
 }
 
 /// Connects to `addr`, written as `host:port`, and tries each address of the host in turn. The
-/// wait for each connection is as for `when_ready`.
-pub fn connect(addr: &str) -> std::io::Result<std::net::TcpStream> {
+/// wait for each connection is as for `when_ready`. After a failure, `failed_from` holds the
+/// local address of the last try, when its socket had one.
+pub fn connect(
+    addr: &str,
+    failed_from: &mut Option<std::net::SocketAddr>,
+) -> std::io::Result<std::net::TcpStream> {
     let mut last = std::io::Error::other(BadAddress);
     for a in lookup(addr)? {
-        match connect_to(a, None) {
+        match connect_to(a, None, failed_from) {
             Ok(stream) => return Ok(stream),
             Err(e) => last = e,
         }
@@ -231,13 +235,17 @@ pub fn connect(addr: &str) -> std::io::Result<std::net::TcpStream> {
 /// Connects to `addr` as `connect` does, from the local address `local`, written as `ip:port`.
 /// Port 0 lets the system choose the port. It tries each address of `addr` with each address of
 /// `local` of the same family. A failed bind gives a `CannotBind`, and so does an `addr` with no
-/// address of the family of `local`.
-pub fn connect_from(addr: &str, local: &str) -> std::io::Result<std::net::TcpStream> {
+/// address of the family of `local`. `failed_from` is as for `connect`.
+pub fn connect_from(
+    addr: &str,
+    local: &str,
+    failed_from: &mut Option<std::net::SocketAddr>,
+) -> std::io::Result<std::net::TcpStream> {
     let locals = lookup(local)?;
     let mut last = std::io::Error::other(CannotBind(libc::EAFNOSUPPORT));
     for a in lookup(addr)? {
         for l in locals.iter().filter(|l| l.is_ipv4() == a.is_ipv4()) {
-            match connect_to(a, Some(*l)) {
+            match connect_to(a, Some(*l), failed_from) {
                 Ok(stream) => return Ok(stream),
                 Err(e) => last = e,
             }
@@ -246,10 +254,15 @@ pub fn connect_from(addr: &str, local: &str) -> std::io::Result<std::net::TcpStr
     Err(last)
 }
 
+/// Connects one socket to `addr`, from `local` when it is `Some`. After a failure,
+/// `failed_from` holds the local address of the socket, as `getsockname` gives it before the
+/// socket closes. It is `None` when the socket had no address yet.
 fn connect_to(
     addr: std::net::SocketAddr,
     local: Option<std::net::SocketAddr>,
+    failed_from: &mut Option<std::net::SocketAddr>,
 ) -> std::io::Result<std::net::TcpStream> {
+    *failed_from = None;
     let (family, storage, len) = socket_address(addr);
     let fd = unsafe { libc::socket(family, libc::SOCK_STREAM, 0) };
     if fd < 0 {
@@ -258,6 +271,23 @@ fn connect_to(
     // The stream closes the socket on each error below.
     let stream = unsafe { <std::net::TcpStream as std::os::fd::FromRawFd>::from_raw_fd(fd) };
     unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    let result = start_and_wait(&stream, local, &storage, len);
+    if result.is_err() {
+        // An unbound socket gives the unspecified address with port 0.
+        *failed_from = stream.local_addr().ok().filter(|a| a.port() != 0);
+    }
+    result.map(|()| stream)
+}
+
+/// Binds `stream` to `local` when it is `Some`, connects it to the address that `storage` and
+/// `len` hold, and waits for the connection.
+fn start_and_wait(
+    stream: &std::net::TcpStream,
+    local: Option<std::net::SocketAddr>,
+    storage: &libc::sockaddr_storage,
+    len: libc::socklen_t,
+) -> std::io::Result<()> {
+    let fd = std::os::fd::AsRawFd::as_raw_fd(stream);
     stream.set_nonblocking(true)?;
     if let Some(local) = local {
         let (_, local_storage, local_len) = socket_address(local);
@@ -268,9 +298,10 @@ fn connect_to(
             )));
         }
     }
-    let started = unsafe { libc::connect(fd, (&raw const storage).cast(), len) };
+    let started =
+        unsafe { libc::connect(fd, (storage as *const libc::sockaddr_storage).cast(), len) };
     if started == 0 {
-        return Ok(stream);
+        return Ok(());
     }
     let e = std::io::Error::last_os_error();
     // After EINTR, the connection goes on as after EINPROGRESS.
@@ -289,7 +320,7 @@ fn connect_to(
         }
         // A wait can return early. The connection is made once the socket has a peer.
         if stream.peer_addr().is_ok() {
-            return Ok(stream);
+            return Ok(());
         }
     }
 }
@@ -1082,6 +1113,40 @@ mod tests {
     #[test]
     fn a_cancel_stops_a_task_thread_that_waits_for_a_socket() {
         a_cancel_stops_a_read("a_cancel_stops_a_task_thread_that_waits_for_a_socket", None);
+    }
+
+    /// On Linux, a refused connect still has the local port that the system chose for it, and
+    /// `vx_tcp_stream_try_connect` gives it, as curl's `-v` prints it. The port of a listener that
+    /// closed is free, so nothing listens there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refused_connect_gives_the_local_port_that_the_system_chose() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let addr = CString::new(format!("127.0.0.1:{port}")).unwrap();
+        let mut stream = std::ptr::null_mut();
+        let mut bind_errno = 0;
+        let mut local = [0u8; 64];
+        let mut len = 0u64;
+        let status = crate::net::vx_tcp_stream_try_connect(
+            addr.as_ptr(),
+            std::ptr::null(),
+            &mut stream,
+            &mut bind_errno,
+            local.as_mut_ptr(),
+            local.len() as u64,
+            &mut len,
+        );
+        assert_eq!(status, -3, "the connect is refused");
+        let local: std::net::SocketAddr = std::str::from_utf8(&local[..len as usize])
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(local.ip().to_string(), "127.0.0.1");
+        assert_ne!(local.port(), 0, "the system chose a port");
     }
 
     /// A connected pair of sockets: the client, and the non-blocking server end.
