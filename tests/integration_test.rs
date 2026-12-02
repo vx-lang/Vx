@@ -23,6 +23,7 @@ mod integration_test {
     mod codegen_determinism;
     mod collective_test;
     mod compile_test;
+    mod compile_time_of_ifs_in_a_row;
     mod compile_time_of_nested_ifs;
     mod compile_time_of_vec_calls;
     mod comptime_twins;

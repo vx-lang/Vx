@@ -37,6 +37,7 @@ pub mod imported_errors;
 pub mod lanes;
 pub mod literals;
 pub mod mlir_dialects;
+pub mod old_values;
 pub mod operators;
 pub mod parallel;
 pub mod pointer_clauses;
