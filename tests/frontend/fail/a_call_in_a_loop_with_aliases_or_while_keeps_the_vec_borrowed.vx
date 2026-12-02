@@ -1,0 +1,702 @@
+//===- a_call_in_a_loop_with_aliases_or_while_keeps_the_vec_borrowed.vx - Vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A call in a `for`, `while`, or `loop` body can store a reference to an element of a vector
+// through a reborrow, field, method result, branch, struct wrapper, indirect call, `unsafe`
+// block, or `match` arm. The next pass cannot change or read the vector in a way that conflicts
+// with that borrow.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+import std::vec;
+
+struct Holder {
+  r : &i64,
+}
+
+struct MutHolder {
+  r : &mut i64,
+}
+
+struct Pair {
+  first : Holder,
+  second : Holder,
+}
+
+struct Links {
+  left : &mut Holder,
+}
+
+struct Sub {
+  val : i64,
+}
+
+struct Item {
+  at : i64,
+  sub : Sub,
+}
+
+enum Maybe {
+  Yes(&i64),
+  No
+}
+
+struct Boxed<T> {
+  val : T,
+}
+
+impl Sub {
+  fn as_ref(self : &Sub) -> &i64 {
+    return &self.val;
+  }
+}
+
+impl Holder {
+  fn take(self : &mut Holder, r : &i64) -> void {
+    self.r = r;
+  }
+}
+
+impl Pair {
+  fn first_mut(self : &mut Pair) -> &mut Holder {
+    return &mut self.first;
+  }
+}
+
+impl<T> Boxed<T> {
+  fn put(self : &mut Boxed<T>, x : T) -> void {
+    self.val = x;
+  }
+}
+
+fn keep(h : &mut Holder, r : &i64) -> void {
+  h.r = r;
+}
+
+fn keep_mut(h : &mut MutHolder, r : &mut i64) -> void {
+  h.r = r;
+}
+
+fn keep_links(mut l : Links, r : &i64) -> void {
+  l.left.r = r;
+}
+
+fn pick(h : &mut Holder) -> &mut Holder {
+  return h;
+}
+
+fn get_cb() -> fn(&mut Holder, &i64) -> void {
+  return keep;
+}
+
+fn use_ref(r : &i64) -> i64 {
+  return *r;
+}
+
+fn one() -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(5i64);
+  return v;
+}
+
+fn a_reborrow_of_get_ref() -> i64 {
+  let zero = 0i64;
+  let mut v = one();
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      keep(&mut h, &*v.get_ref(0));
+    }
+  }
+  return *h.r;
+}
+
+fn a_field_of_a_local_element_reference(items : &mut Vec<Item>) -> i64 {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK-DAG: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:11: Cannot borrow 'items' as mutable
+    items.push(Item {
+      at : 6i64,
+      sub : Sub {
+        val : 8i64
+      }
+    });
+    if i == 0 {
+      let p = items.get_ref(0);
+      // CHECK-DAG: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:7: `h` is given a value that points at a variable of an inner block
+      keep(&mut h, &p.at);
+    }
+  }
+  return *h.r;
+}
+
+fn a_field_directly_on_get_ref(items : &mut Vec<Item>) -> i64 {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK-DAG: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:11: Cannot borrow 'items' as mutable
+    items.push(Item {
+      at : 6i64,
+      sub : Sub {
+        val : 8i64
+      }
+    });
+    if i == 0 {
+      // CHECK-DAG: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:7: `h` is given a value that points at a variable of an inner block
+      keep(&mut h, &items.get_ref(0).at);
+    }
+  }
+  return *h.r;
+}
+
+fn a_method_on_a_field_of_get_ref(items : &mut Vec<Item>) -> i64 {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK-DAG: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:11: Cannot borrow 'items' as mutable
+    items.push(Item {
+      at : 6i64,
+      sub : Sub {
+        val : 8i64
+      }
+    });
+    if i == 0 {
+      // CHECK-DAG: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:7: `h` is given a value that points at a variable of an inner block
+      keep(&mut h, items.get_ref(0).sub.as_ref());
+    }
+  }
+  return *h.r;
+}
+
+fn a_deref_of_a_nested_vec() -> i64 {
+  let zero = 0i64;
+  let mut vv = Vec<Vec<i64>>::new();
+  vv.push(one());
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:8: Cannot borrow 'vv' as mutable
+    vv.push(one());
+    if i == 0 {
+      keep(&mut h, (*vv.get_ref(0)).get_ref(0));
+    }
+  }
+  return *h.r;
+}
+
+fn a_local_bound_in_an_unsafe_block() -> i64 {
+  let zero = 0i64;
+  let mut v = one();
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      let r = unsafe { v.get_ref(0) };
+      keep(&mut h, r);
+    }
+  }
+  return *h.r;
+}
+
+fn a_closure_that_returns_the_reference() -> i64 {
+  let zero = 0i64;
+  let mut v = one();
+  let mut h = Holder {
+    r : &zero
+  };
+  let f = |r : &i64| -> &i64 {
+    r
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      let r = f(v.get_ref(0));
+      keep(&mut h, r);
+    }
+  }
+  return *h.r;
+}
+
+fn a_target_returned_by_a_call() -> i64 {
+  let zero = 0i64;
+  let mut v = one();
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      keep(pick(&mut h), v.get_ref(0));
+    }
+  }
+  return *h.r;
+}
+
+fn a_target_returned_by_a_method() -> i64 {
+  let zero = 0i64;
+  let mut v = one();
+  let mut pair = Pair {
+    first : Holder {
+      r : &zero
+    },
+    second : Holder {
+      r : &zero
+    }
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      keep(pair.first_mut(), v.get_ref(0));
+    }
+  }
+  return *pair.first.r;
+}
+
+fn a_method_call_on_a_returned_target() -> i64 {
+  let zero = 0i64;
+  let mut v = one();
+  let mut pair = Pair {
+    first : Holder {
+      r : &zero
+    },
+    second : Holder {
+      r : &zero
+    }
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      pair.first_mut().take(v.get_ref(0));
+    }
+  }
+  return *pair.first.r;
+}
+
+fn a_field_write_on_a_returned_target(v : &mut Vec<i64>) -> i64 {
+  let zero = 0i64;
+  let mut pair = Pair {
+    first : Holder {
+      r : &zero
+    },
+    second : Holder {
+      r : &zero
+    }
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      pair.first_mut().r = v.get_ref(0);
+    }
+  }
+  return *pair.first.r;
+}
+
+fn a_target_picked_by_an_if() -> i64 {
+  let zero = 0i64;
+  let mut v = one();
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut h2 = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      keep(if i == 0 {
+        &mut h
+      } else {
+        &mut h2
+      }, v.get_ref(0));
+    }
+  }
+  return *h.r + *h2.r;
+}
+
+fn a_target_wrapped_in_a_struct_argument() -> i64 {
+  let zero = 0i64;
+  let mut v = one();
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      keep_links(Links {
+        left : &mut h
+      }, v.get_ref(0));
+    }
+  }
+  return *h.r;
+}
+
+fn a_target_wrapped_in_a_local_struct() -> i64 {
+  let zero = 0i64;
+  let mut v = one();
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      let links = Links {
+        left : &mut h
+      };
+      keep_links(links, v.get_ref(0));
+    }
+  }
+  return *h.r;
+}
+
+fn an_indirect_call() -> i64 {
+  let zero = 0i64;
+  let mut v = one();
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      get_cb()(&mut h, v.get_ref(0));
+    }
+  }
+  return *h.r;
+}
+
+fn a_chain_between_two_outer_holders() -> i64 {
+  let zero = 0i64;
+  let mut v = one();
+  let mut h1 = Holder {
+    r : &zero
+  };
+  let mut h2 = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    h1 = Holder {
+      r : &zero
+    };
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      keep(&mut h1, v.get_ref(0));
+      h2.r = h1.r;
+    }
+  }
+  return *h2.r;
+}
+
+fn a_local_copy_used_after_the_holder_is_reset() -> i64 {
+  let zero = 0i64;
+  let mut v = one();
+  let mut g = Holder {
+    r : &zero
+  };
+  let mut s = 0i64;
+  for i in 0..3 {
+    let t = g.r;
+    g = Holder {
+      r : &zero
+    };
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    s = s + use_ref(t);
+    if i == 0 {
+      g.r = v.get_ref(0);
+    }
+  }
+  return s;
+}
+
+fn a_mutable_reference_reassigned_after_a_store(v : &mut Vec<i64>) -> i64 {
+  let zero = 0i64;
+  let mut h1 = Holder {
+    r : &zero
+  };
+  let mut h2 = Holder {
+    r : &zero
+  };
+  let mut p = &mut h1;
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      keep(p, v.get_ref(0));
+      p = &mut h2;
+    }
+  }
+  return *h1.r + *p.r;
+}
+
+fn a_struct_field_reference_retargeted_to_another_holder(v : &mut Vec<i64>) -> i64 {
+  let zero = 0i64;
+  let mut h1 = Holder {
+    r : &zero
+  };
+  let mut h2 = Holder {
+    r : &zero
+  };
+  let mut links = Links {
+    left : &mut h1
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      keep(links.left, v.get_ref(0));
+    }
+    links = Links {
+      left : &mut h2
+    };
+  }
+  return *h2.r;
+}
+
+fn a_mutable_element_reference_stored_by_a_call() -> i64 {
+  let mut zero = 0i64;
+  let mut v = one();
+  let mut h = MutHolder {
+    r : &mut zero
+  };
+  let mut s = 0i64;
+  for i in 0..3 {
+    // CHECK: Error[E4004] at {{.*}}.vx:[[@LINE+1]]:16: Cannot borrow 'v' because it is already borrowed as mutable
+    s = s + *v.get_ref(0);
+    if i == 0 {
+      // CHECK: Error[E4004] at {{.*}}.vx:[[@LINE+1]]:26: Cannot borrow 'v' because it is already borrowed as mutable
+      keep_mut(&mut h, v.as_mut_slice());
+    }
+  }
+  return s + *h.r;
+}
+
+fn an_unsafe_expression_argument() -> i64 {
+  let zero = 0i64;
+  let mut v = one();
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      keep(&mut h, unsafe { v.get_ref(0) });
+    }
+  }
+  return *h.r;
+}
+
+fn an_unsafe_target_binding(v : &mut Vec<i64>) -> i64 {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      let p = unsafe { &mut h };
+      keep(p, v.get_ref(0));
+    }
+  }
+  return *h.r;
+}
+
+fn a_reference_unpacked_by_a_match() -> i64 {
+  let zero = 0i64;
+  let mut v = one();
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      match Maybe::Yes(v.get_ref(0)) {
+        Maybe::Yes(r) => {
+          keep(&mut h, r);
+        }
+        Maybe::No => {}
+      }
+    }
+  }
+  return *h.r;
+}
+
+fn a_struct_field_written_before_the_call() -> i64 {
+  let zero = 0i64;
+  let mut v = one();
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut h2 = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      let mut links = Links {
+        left : &mut h2
+      };
+      links.left = &mut h;
+      keep(links.left, v.get_ref(0));
+    }
+  }
+  return *h.r;
+}
+
+fn a_generic_method_that_stores_a_reference() -> i64 {
+  let zero = 0i64;
+  let mut v = one();
+  let mut b = Boxed {
+    val : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      b.put(v.get_ref(0));
+    }
+  }
+  return *b.val;
+}
+
+fn a_call_in_a_while_loop() -> i64 {
+  let zero = 0i64;
+  let mut v = one();
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut i = 0i64;
+  while i < 3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      keep(&mut h, v.get_ref(0));
+    }
+    i = i + 1;
+  }
+  return *h.r;
+}
+
+fn a_call_before_continue_in_a_while_loop() -> i64 {
+  let zero = 0i64;
+  let mut v = one();
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut i = 0i64;
+  while i < 3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      keep(&mut h, v.get_ref(0));
+      i = i + 1;
+      continue;
+    }
+    h = Holder {
+      r : &zero
+    };
+    i = i + 1;
+  }
+  return *h.r;
+}
+
+fn a_call_in_a_loop_statement() -> i64 {
+  let zero = 0i64;
+  let mut v = one();
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut i = 0i64;
+  loop {
+    if i >= 3 {
+      break;
+    }
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      keep(&mut h, v.get_ref(0));
+    }
+    i = i + 1;
+  }
+  return *h.r;
+}
+
+fn a_call_before_continue_in_a_loop_statement() -> i64 {
+  let zero = 0i64;
+  let mut v = one();
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut i = 0i64;
+  loop {
+    if i >= 3 {
+      break;
+    }
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      keep(&mut h, v.get_ref(0));
+      i = i + 1;
+      continue;
+    }
+    h = Holder {
+      r : &zero
+    };
+    i = i + 1;
+  }
+  return *h.r;
+}
+
+fn a_while_break_still_borrows_after_the_loop() -> i64 {
+  let zero = 0i64;
+  let mut x = 1i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut n = 0i64;
+  while n < 2 {
+    x = n;
+    if n == 1 {
+      keep(&mut h, &x);
+      break;
+    }
+    n = n + 1;
+  }
+  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:3: `x` is assigned while it is borrowed
+  x = 99i64;
+  return *h.r;
+}
+
+fn main() -> i32 {
+  return 0;
+}

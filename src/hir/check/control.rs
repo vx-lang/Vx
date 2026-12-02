@@ -734,6 +734,7 @@ impl<'a> TypeChecker<'a> {
         let (then_name, else_name) = Self::pointer_branch_names(if_expr).unzip();
         let named = then_name.is_some();
         self.pointer_branches.extend(then_name);
+        self.record_loop_branch_start();
         self.push_releasing_scope();
         let mut then_ty = Type::Struct("void".into(), None);
         if !self.speculating && !if_expr.then_block.is_empty() {
@@ -744,6 +745,8 @@ impl<'a> TypeChecker<'a> {
             self.consteval.uncertain_branch_depth -= uncertain;
         }
         self.pop_scope();
+        let then_ends_early_for_loop = self.branch_ends_early(&if_expr.then_block);
+        self.record_loop_branch_next(then_ends_early_for_loop);
         if named {
             self.pointer_branches.pop();
         }
@@ -898,14 +901,17 @@ impl<'a> TypeChecker<'a> {
             (None, None) => marks_before,
         };
         self.restore_moved(joined);
-        // A `then` branch that returns leaves no borrow for the code after the `if`. One that
-        // ends in `break` or `continue` does: the loop's next pass, or the code after the loop.
-        let then_returns = if_expr
-            .then_block
-            .iter()
-            .any(|s| matches!(s, Statement::Return(_)));
-        if !then_returns {
-            self.borrow.add_back(then_borrows);
+        self.record_loop_branch_end(else_ends, true);
+        // Only branches that reach the code after the `if` leave borrows here. A branch ending in
+        // `break` or `continue` already recorded its borrows for after the loop or the next pass.
+        match (then_ends, else_ends) {
+            (false, false) => self.borrow.add_back(then_borrows),
+            (false, true) => {
+                self.borrow.restore(HashMap::new());
+                self.borrow.add_back(then_borrows);
+            }
+            (true, false) => {}
+            (true, true) => self.borrow.restore(HashMap::new()),
         }
 
         // If it was comptime evaluated to false, the return type should just be the else block type
@@ -1323,10 +1329,67 @@ impl<'a> TypeChecker<'a> {
         let provenance = self.ref_provenance_of(scrutinee);
         let store_target = self.store_target_of(scrutinee);
         for name in bound {
+            if !self
+                .lookup(name.as_ref())
+                .is_some_and(|(t, _)| self.type_can_hold_reference(t))
+            {
+                continue;
+            }
             if let Expr::Identifier(from) = scrutinee {
-                self.borrow
-                    .copy_borrows(from.name.as_ref(), name.as_ref(), self.scopes.len());
+                self.copy_borrows_tracked(from.name.as_ref(), name.as_ref(), self.scopes.len());
                 self.reborrow_mut_variable(from.name.as_ref(), name.as_ref());
+            } else {
+                let depth = self.scopes.len();
+                let mut made = Vec::new();
+                let mut vars = Vec::new();
+                crate::syntax::visit_expr_pruned(scrutinee, &mut |e| {
+                    if matches!(
+                        e,
+                        Expr::BinaryOp(_)
+                            | Expr::UnaryOp(_)
+                            | Expr::RelationalOp(_)
+                            | Expr::LogicalOp(_)
+                    ) || (matches!(e, Expr::FunctionCall(_) | Expr::MethodCall(_))
+                        && !self.type_can_hold_reference(&self.check_expr_type_probe(e)))
+                    {
+                        return false;
+                    }
+                    match e {
+                        Expr::Borrow(b) => made.push(((*b.expr).clone(), b.is_mut)),
+                        Expr::Identifier(id)
+                            if self
+                                .lookup(id.name.as_ref())
+                                .is_some_and(|(t, _)| self.type_can_hold_reference(t)) =>
+                        {
+                            vars.push(id.name.to_string());
+                        }
+                        _ => {}
+                    }
+                    true
+                });
+                for (place, is_mut) in made {
+                    if let Some((base, path)) = Self::extract_base_and_path(&place) {
+                        if !self.is_reference_variable(&base.as_str().into()) {
+                            self.borrow.record(
+                                &base,
+                                crate::hir::env::BorrowRecord {
+                                    carried_from: None,
+                                    is_mut,
+                                    scope_depth: depth,
+                                    borrower_name: Some(name.to_string()),
+                                    path,
+                                },
+                            );
+                        } else {
+                            self.copy_borrows_tracked(&base, name.as_ref(), depth);
+                        }
+                    }
+                }
+                for var in vars {
+                    if var != name.as_ref() {
+                        self.copy_borrows_tracked(&var, name.as_ref(), depth);
+                    }
+                }
             }
             match provenance {
                 Some(p) => self.borrow.ref_provenance.insert(name.clone(), p),
@@ -1629,6 +1692,10 @@ impl<'a> TypeChecker<'a> {
                 // The arms that can end with no value and no `return`.
                 let mut arms_that_can_end: Vec<Span> = Vec::new();
                 let uncertain = (arms.len() > 1) as u32;
+                let mut prev_arm_ended_early = false;
+                if !arms.is_empty() {
+                    self.record_loop_branch_start();
+                }
                 for (i, arm) in arms.iter_mut().enumerate() {
                     let literal_arm = self.expected_type.is_none()
                         && unsuffixed_number_tail(&mut arm.body).is_some_and(|n| n.ty.is_none());
@@ -1639,7 +1706,11 @@ impl<'a> TypeChecker<'a> {
                     self.consteval.constraints = prefix_before.clone();
                     self.restore_moved(marks_before.clone());
                     if i > 0 {
-                        arm_borrows.extend(self.borrow.next_branch(&borrows_before));
+                        self.record_loop_branch_next(prev_arm_ended_early);
+                        let prev = self.borrow.next_branch(&borrows_before);
+                        if !prev_arm_ended_early {
+                            arm_borrows.extend(prev);
+                        }
                     }
                     match &arm.pattern {
                         Pattern::Wildcard | Pattern::Identifier(_) => has_wildcard = true,
@@ -1692,6 +1763,9 @@ impl<'a> TypeChecker<'a> {
                         // (E4008), and through a raw pointer the value stays with its owner.
                         takes_value = matches!(**match_expr, Expr::Identifier(_));
                     }
+                    if !*binds_references && self.type_can_hold_reference(&expr_ty) {
+                        self.hold_what_the_matched_reference_holds(&arm.pattern, match_expr);
+                    }
                     if takes_value && !self.speculating {
                         if self.drops_rewriting() {
                             self.name_the_parts_to_drop(&mut arm.pattern, &expr_ty);
@@ -1734,7 +1808,8 @@ impl<'a> TypeChecker<'a> {
                     }
                     self.pop_scope();
                     self.pointer_branches.pop();
-                    every_arm_ends &= self.branch_ends_early(&arm.body);
+                    prev_arm_ended_early = self.branch_ends_early(&arm.body);
+                    every_arm_ends &= prev_arm_ended_early;
                     if !self.branch_ends_early(&arm.body) {
                         values_after_arms.push(self.consteval.env.clone());
                         let mut before = std::mem::take(&mut self.consteval.constraints);
@@ -1781,6 +1856,16 @@ impl<'a> TypeChecker<'a> {
                     None => match_ty = literal_ty,
                 }
                 self.restore_moved(joined.unwrap_or(marks_before));
+                if !arms.is_empty() {
+                    self.record_loop_branch_end(prev_arm_ended_early, has_wildcard);
+                    let last = self.borrow.next_branch(&borrows_before);
+                    if !prev_arm_ended_early {
+                        arm_borrows.extend(last);
+                    }
+                    if has_wildcard {
+                        self.borrow.restore(HashMap::new());
+                    }
+                }
                 self.borrow.add_back(arm_borrows);
                 // With no `_` arm, the value may match no arm at all.
                 if !has_wildcard || values_after_arms.is_empty() {
@@ -1993,6 +2078,7 @@ impl<'a> TypeChecker<'a> {
                     &mut self.borrow.loops_outside_the_closure,
                     self.borrow.loop_exits.len(),
                 );
+                let outer_loop_logs = std::mem::take(&mut self.borrow.loop_logs);
                 self.traffic.closure_depth += 1;
                 self.consteval.comptime_return_is_value = matches!(*b, Expr::ComptimeBlock(_));
                 // The body runs when a call runs it, so it starts with no fact of its parent.
@@ -2014,6 +2100,7 @@ impl<'a> TypeChecker<'a> {
                 self.consteval.comptime_return_is_value = false;
                 self.traffic.closure_depth -= 1;
                 self.borrow.loops_outside_the_closure = outer_loops;
+                self.borrow.loop_logs = outer_loop_logs;
                 self.drops_exit_function();
                 self.consteval.closure_body_depth -= 1;
                 self.consteval.comptime_depth = outer_comptime;

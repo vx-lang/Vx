@@ -1039,8 +1039,9 @@ impl<'a> TypeChecker<'a> {
             self.traffic.scope_chain.pop();
         }
         let depth = self.scopes.len();
-        if let Some(vars) = self.scopes.pop() {
-            self.pointer_facts_end_scope(&vars);
+        let popped = self.scopes.pop();
+        if let Some(vars) = &popped {
+            self.pointer_facts_end_scope(vars);
             // After the scope, the name is an outer variable, or no variable.
             for name in vars.keys() {
                 self.forget_value_facts_about(name.as_ref());
@@ -1056,10 +1057,14 @@ impl<'a> TypeChecker<'a> {
 
         // Lexical Lifetime cleanup: Remove borrows originating in this scope. A borrow
         // recorded at depth `d` was made when `scopes.len()` was `d`, so a variable of scope
-        // `i` is held at depth `i + 1`.
+        // `i` is held at depth `i + 1`. A variable declared in the popped scope ends here even
+        // when an outer scope has a variable of the same name.
         let (scopes, pending) = (&self.scopes, &self.pending_lets);
-        self.borrow
-            .retain_scope(depth, |name| Self::holder_depth(scopes, pending, name));
+        self.borrow.retain_scope(
+            depth,
+            |name| popped.as_ref().is_some_and(|v| v.contains_key(name)),
+            |name| Self::holder_depth(scopes, pending, name),
+        );
     }
 
     /// The depth to which a borrow held by `name` lasts: one past the innermost scope that
@@ -1079,6 +1084,13 @@ impl<'a> TypeChecker<'a> {
             .find(|(n, _)| n == name)
             .map(|(_, d)| *d);
         declared.max(pending)
+    }
+
+    /// The 1-based scope depth of `holder` if it is in scope (or pending), else the current scope.
+    pub(crate) fn borrow_scope_depth(&self, holder: Option<&str>) -> usize {
+        holder
+            .and_then(|n| Self::holder_depth(&self.scopes, &self.pending_lets, n))
+            .unwrap_or(self.scopes.len())
     }
 
     /// Before an expression statement: keeps the borrow table to put back after it, for
@@ -2399,6 +2411,7 @@ impl<'a> TypeChecker<'a> {
         let prev_cancel_loops = std::mem::take(&mut self.cancel_loops);
         // A `break` in the body leaves a loop of the body, never a loop around the call.
         let prev_loop_exits = std::mem::take(&mut self.borrow.loop_exits);
+        let prev_loop_logs = std::mem::take(&mut self.borrow.loop_logs);
         let prev_loops_outside = std::mem::take(&mut self.borrow.loops_outside_the_closure);
         let in_drop = self.is_drop_impl(func);
         let prev_in_drop = std::mem::replace(&mut self.in_drop, in_drop);
@@ -2640,6 +2653,7 @@ impl<'a> TypeChecker<'a> {
         self.closure_copies = prev_closure_copies;
         self.cancel_loops = prev_cancel_loops;
         self.borrow.loop_exits = prev_loop_exits;
+        self.borrow.loop_logs = prev_loop_logs;
         self.borrow.loops_outside_the_closure = prev_loops_outside;
         self.in_drop = prev_in_drop;
         self.in_wait_limit = prev_in_wait_limit;

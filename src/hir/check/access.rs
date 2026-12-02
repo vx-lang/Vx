@@ -431,8 +431,10 @@ impl<'a> TypeChecker<'a> {
                     // NLL: a borrow whose borrower is dead past this access no longer conflicts, so a
                     // semantically dead `&mut x` does not spuriously block reading `x` (#276). `live_borrows`
                     // sweeps first; the `!self.speculating` gate keeps speculative checks from mutating borrow state.
+                    let mut conflict_reported = false;
                     for b in &self.borrow.live_borrows(name.as_ref()).to_vec() {
                         if b.is_mut {
+                            conflict_reported = true;
                             self.errors.error_with_code(
                                 crate::diagnostic::DiagnosticCode::E4002,
                                 format!(
@@ -444,6 +446,14 @@ impl<'a> TypeChecker<'a> {
                             );
                             break;
                         }
+                    }
+                    if !conflict_reported {
+                        self.record_loop_access(
+                            name.as_ref(),
+                            &[],
+                            crate::hir::check::loop_borrows::LoopAccessKind::Access,
+                            &span,
+                        );
                     }
                 }
                 let lookup_depth_res = self
@@ -793,17 +803,24 @@ impl<'a> TypeChecker<'a> {
                             && !self.speculating
                             && !self.refuse_move_behind_ref(name.as_ref(), name.as_ref(), &span)
                         {
-                            if !self.borrow.skip_borrow_check
-                                && !self.borrow.live_borrows(name.as_ref()).is_empty()
-                            {
-                                self.errors.error_with_code(
-                                    crate::diagnostic::DiagnosticCode::E4007,
-                                    format!(
-                                        "`{name}` is moved while it is borrowed, and the borrow \
-                                         is used after the move"
-                                    ),
-                                    Some(crate::diagnostic::SourceSpan::from_ast_span(&span)),
-                                );
+                            if !self.borrow.skip_borrow_check {
+                                if !self.borrow.live_borrows(name.as_ref()).is_empty() {
+                                    self.errors.error_with_code(
+                                        crate::diagnostic::DiagnosticCode::E4007,
+                                        format!(
+                                            "`{name}` is moved while it is borrowed, and the borrow \
+                                             is used after the move"
+                                        ),
+                                        Some(crate::diagnostic::SourceSpan::from_ast_span(&span)),
+                                    );
+                                } else {
+                                    self.record_loop_access(
+                                        name.as_ref(),
+                                        &[],
+                                        crate::hir::check::loop_borrows::LoopAccessKind::Move,
+                                        &span,
+                                    );
+                                }
                             }
                             self.consume(name.as_ref());
                         }
@@ -1016,8 +1033,10 @@ impl<'a> TypeChecker<'a> {
                         // NLL: `live_borrows` sweeps dead borrows of the base before testing path overlap,
                         // so reading a field after its `&mut p.x` borrow is dead is accepted — Example B's
                         // `return p.x` after `*r = 42` (#276). Gated on `!self.speculating` like the identifier arm.
+                        let mut conflict_reported = false;
                         for b in &self.borrow.live_borrows(&name).to_vec() {
                             if b.is_mut && crate::hir::places::paths_may_alias(&path, &b.path) {
+                                conflict_reported = true;
                                 self.errors.error_with_code(
                                     crate::diagnostic::DiagnosticCode::E4002,
                                     format!(
@@ -1029,6 +1048,14 @@ impl<'a> TypeChecker<'a> {
                                 );
                                 break;
                             }
+                        }
+                        if !conflict_reported {
+                            self.record_loop_access(
+                                &name,
+                                &path,
+                                crate::hir::check::loop_borrows::LoopAccessKind::Access,
+                                &ma_span,
+                            );
                         }
                     }
                 }
@@ -1762,6 +1789,23 @@ impl<'a> TypeChecker<'a> {
                                 ),
                                 Some(crate::diagnostic::SourceSpan::from_ast_span(&at)),
                             );
+                        } else {
+                            let mut root = &**obj;
+                            while let Expr::IndexAccess(IndexAccessExpr { base, .. })
+                            | Expr::MemberAccess(MemberAccessExpr { base, .. }) = root
+                            {
+                                root = base;
+                            }
+                            let at = match root {
+                                Expr::Identifier(id) => id.span,
+                                _ => ix_span,
+                            };
+                            self.record_loop_access(
+                                &name,
+                                &path,
+                                crate::hir::check::loop_borrows::LoopAccessKind::Access,
+                                &at,
+                            );
                         }
                     }
                 }
@@ -2057,12 +2101,13 @@ impl<'a> TypeChecker<'a> {
         {
             return;
         }
+        let depth = self.borrow_scope_depth(Some(holder));
         self.borrow.record(
             from,
             BorrowRecord {
                 carried_from: None,
                 is_mut: true,
-                scope_depth: self.scopes.len(),
+                scope_depth: depth,
                 borrower_name: Some(holder.to_string()),
                 path: Vec::new(),
             },
@@ -2154,6 +2199,8 @@ impl<'a> TypeChecker<'a> {
                     }
                     self.check_borrow_conflicts(&name, &path, *is_mut, span);
                     if !self.speculating {
+                        let depth =
+                            self.borrow_scope_depth(self.current_assignment_target.as_deref());
                         // `&*rq` points at what `rq` points at, and keeps it borrowed after
                         // `rq`'s last use. Conflicts are checked on `rq`, which already holds
                         // its own borrow of it.
@@ -2167,7 +2214,7 @@ impl<'a> TypeChecker<'a> {
                                     BorrowRecord {
                                         carried_from: None,
                                         is_mut: *is_mut && owner_mut,
-                                        scope_depth: self.scopes.len(),
+                                        scope_depth: depth,
                                         borrower_name: self.current_assignment_target.clone(),
                                         path: owner_path,
                                     },
@@ -2179,7 +2226,7 @@ impl<'a> TypeChecker<'a> {
                             BorrowRecord {
                                 carried_from: None,
                                 is_mut: *is_mut,
-                                scope_depth: self.scopes.len(),
+                                scope_depth: depth,
                                 borrower_name: self.current_assignment_target.clone(),
                                 path,
                             },
@@ -2287,6 +2334,13 @@ impl<'a> TypeChecker<'a> {
                 ),
                 Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
             );
+        } else {
+            self.record_loop_access(
+                name,
+                path,
+                crate::hir::check::loop_borrows::LoopAccessKind::BorrowOtherElement { copy_tokens },
+                span,
+            );
         }
     }
 
@@ -2336,6 +2390,13 @@ impl<'a> TypeChecker<'a> {
         }
         if conflict_reported {
             self.drop_access_error_for(name, span);
+        } else {
+            self.record_loop_access(
+                name,
+                path,
+                crate::hir::check::loop_borrows::LoopAccessKind::Borrow { is_mut },
+                span,
+            );
         }
     }
 
@@ -2858,7 +2919,7 @@ impl<'a> TypeChecker<'a> {
 
     /// Drop the E4002 already reported for reading `name` on this line. A borrow conflict on
     /// the same variable, E4003 or E4004, says the same thing more precisely.
-    fn drop_access_error_for(&mut self, name: &str, at: &crate::syntax::Span) {
+    pub(crate) fn drop_access_error_for(&mut self, name: &str, at: &crate::syntax::Span) {
         let quoted = format!("'{name}'");
         self.errors.inner.retain(|d| {
             !(d.code == Some(crate::diagnostic::DiagnosticCode::E4002)
@@ -2881,6 +2942,7 @@ impl<'a> TypeChecker<'a> {
         }
         // NLL: `live_borrows` drops records whose borrower is no longer used past this point (the same
         // sweep the access checks run, #276) before the shared-XOR-mutable conflict check.
+        let mut conflict_reported = false;
         let mut mutable_conflict = false;
         for b in &self.borrow.live_borrows(base).to_vec() {
             // Overlapping-path conflict, shared with `check_borrow_expr` (#275 §16.2).
@@ -2888,6 +2950,7 @@ impl<'a> TypeChecker<'a> {
                 continue;
             }
             if b.is_mut {
+                conflict_reported = true;
                 mutable_conflict = true;
                 self.errors.error_with_code(
                     crate::diagnostic::DiagnosticCode::E4004,
@@ -2899,6 +2962,7 @@ impl<'a> TypeChecker<'a> {
                     Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
                 );
             } else if access_is_mut {
+                conflict_reported = true;
                 self.errors.error_with_code(
                     crate::diagnostic::DiagnosticCode::E4003,
                     format!(
@@ -2913,13 +2977,24 @@ impl<'a> TypeChecker<'a> {
         if mutable_conflict {
             self.drop_access_error_for(base, span);
         }
+        if !conflict_reported {
+            self.record_loop_access(
+                base,
+                &path,
+                crate::hir::check::loop_borrows::LoopAccessKind::Borrow {
+                    is_mut: access_is_mut,
+                },
+                span,
+            );
+        }
         if persist {
+            let depth = self.borrow_scope_depth(self.current_assignment_target.as_deref());
             self.borrow.record(
                 base,
                 BorrowRecord {
                     carried_from: None,
                     is_mut: record_is_mut,
-                    scope_depth: self.scopes.len(),
+                    scope_depth: depth,
                     borrower_name: self.current_assignment_target.clone(),
                     path,
                 },

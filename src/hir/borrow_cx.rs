@@ -15,6 +15,7 @@ use crate::hir::env::{BorrowRecord, RefProvenance};
 use crate::symbol::Symbol;
 use crate::syntax::Type;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 /// The active borrow table plus the NLL liveness that keeps it honest, and the rest of the frontend's
 /// borrow/move-checking state (moves, reference provenance, current parameters). See the module docs.
@@ -26,7 +27,7 @@ pub(crate) struct BorrowCx {
     /// last. The end of each statement puts its table back.
     pub(crate) before_statements: Vec<HashMap<Symbol, Vec<BorrowRecord>>>,
     /// What each open block names and declares (NLL). The innermost block is `.last()`.
-    block_liveness: Vec<BlockUses>,
+    block_liveness: Vec<Rc<BlockUses>>,
     /// The statement index currently being checked, one entry per open block. Innermost is `.last()`.
     current_stmt_idx: Vec<usize>,
     /// Whether borrow-conflict checks are suppressed (e.g. while typing a member-access receiver,
@@ -58,6 +59,9 @@ pub(crate) struct BorrowCx {
     pub(crate) current_params: HashMap<Symbol, Type>,
     /// The moves at each `break` and `continue` of the loops being checked, innermost last.
     pub(crate) loop_exits: Vec<LoopExits>,
+    /// Recorded pass-1 borrow events for enclosing loops, replayed against carried borrows at
+    /// the end of each loop body.
+    pub(crate) loop_logs: Vec<crate::hir::check::loop_borrows::LoopBorrowLog>,
     /// How many of `loop_exits` are around the closure being checked. A `break` or `continue`
     /// in the closure needs a loop inside the closure.
     pub(crate) loops_outside_the_closure: usize,
@@ -120,6 +124,9 @@ pub(crate) struct LoopExits {
     /// The borrows at each `break` that a variable from before the loop holds. They reach the
     /// code after the loop, even when the rest of the body ends them.
     pub(crate) borrows_at_break: Vec<(Symbol, BorrowRecord)>,
+    /// The borrows at each `continue` that a variable from before the loop holds. They reach
+    /// the next pass of the loop, even when statements after the `continue` end them.
+    pub(crate) borrows_at_continue: Vec<(Symbol, BorrowRecord)>,
     /// The count of scopes outside the loop.
     pub(crate) outer_depth: usize,
     pub(crate) at_continue: Option<Vec<HashSet<String>>>,
@@ -150,6 +157,7 @@ impl Default for BorrowCx {
             store_target_vars: HashMap::new(),
             current_params: HashMap::new(),
             loop_exits: Vec::new(),
+            loop_logs: Vec::new(),
             loops_outside_the_closure: 0,
             views: HashMap::new(),
             foreign_views: HashMap::new(),
@@ -171,7 +179,7 @@ impl BorrowCx {
 
     /// Enter a block: install what it names and declares, and start at statement 0.
     pub(crate) fn enter_block(&mut self, uses: BlockUses) {
-        self.block_liveness.push(uses);
+        self.block_liveness.push(Rc::new(uses));
         self.current_stmt_idx.push(0);
     }
 
@@ -238,13 +246,44 @@ impl BorrowCx {
         false
     }
 
+    /// Snapshot the open block liveness from `root` to the innermost block.
+    pub(crate) fn liveness_tail(&self, root: usize) -> Vec<(Rc<BlockUses>, usize)> {
+        self.block_liveness[root..]
+            .iter()
+            .cloned()
+            .zip(self.current_stmt_idx[root..].iter().copied())
+            .collect()
+    }
+
     /// Whether the borrow that the previous pass of the loop with body block `root` left in
-    /// `name` may still be read. It is, unless `name` gets a new value before any read: later
-    /// in this pass, or in the next pass before the statement being checked. A statement that
-    /// reads `name` anywhere counts as a read, so a branch is never missed. The caller reads
-    /// a parameter in `held_until_return` after the function returns.
-    fn carried_borrow_live(&self, name: &str, root: usize) -> bool {
-        if self.is_running_task(name) || self.held_until_return.contains(name) {
+    /// `name` may still be read at the point captured by `tail`. It is, unless `name` gets a
+    /// new value before any read: later in this pass, or in the next pass before the statement
+    /// being checked. A statement that reads `name` anywhere counts as a read, so a branch is
+    /// never missed. The caller reads a parameter in `held_until_return` after the function
+    /// returns.
+    pub(crate) fn carried_borrow_live_at(
+        &self,
+        name: &str,
+        root: usize,
+        tail: &[(Rc<BlockUses>, usize)],
+    ) -> bool {
+        self.borrow_live_in_tail(name, Some(root), tail)
+    }
+
+    pub(crate) fn local_borrow_live_at(&self, name: &str, tail: &[(Rc<BlockUses>, usize)]) -> bool {
+        self.borrow_live_in_tail(name, None, tail)
+    }
+
+    fn borrow_live_in_tail(
+        &self,
+        name: &str,
+        carry_root: Option<usize>,
+        tail: &[(Rc<BlockUses>, usize)],
+    ) -> bool {
+        if self.is_running_task(name)
+            || self.held_until_return.contains(name)
+            || self.drops.drop_reads_borrows(name)
+        {
             return true;
         }
         let decide = |block: &BlockUses, from: usize, to: usize| -> Option<bool> {
@@ -263,50 +302,43 @@ impl BorrowCx {
             None
         };
         // This pass, from the statement being checked out to the end of the loop body.
-        for b in (root..self.block_liveness.len()).rev() {
-            let block = &self.block_liveness[b];
-            let at = self.current_stmt_idx[b];
+        for (offset, (block, at)) in tail.iter().enumerate().rev() {
             if block.reads.is_empty() {
                 // No statements of its own, such as the head of an `if`: only what it names.
-                if block.last_use.get(name).is_some_and(|&u| u >= at) {
+                if block.last_use.get(name).is_some_and(|&u| u >= *at) {
                     return true;
                 }
-            } else if block.reads.get(at).is_some_and(|r| r.contains(name)) {
+            } else if block.reads.get(*at).is_some_and(|r| r.contains(name)) {
                 return true;
-            } else if let Some(live) = decide(block, at + 1, block.reads.len()) {
+            } else if let Some(live) = decide(block, *at + 1, block.reads.len()) {
                 return live;
             }
-            if b != root && block.declared.contains(name) {
+            if (carry_root.is_none() || offset != 0) && block.declared.contains(name) {
                 return false;
             }
         }
+        let Some(root) = carry_root else {
+            return false;
+        };
         // The loop may end here, and code after it read the borrow.
         if self.used_after_in(name, root) {
             return true;
         }
         // The next pass, up to the statement being checked.
-        let at = self.current_stmt_idx[root];
-        decide(&self.block_liveness[root], 0, at + 1).unwrap_or(false)
+        let Some((root_block, at)) = tail.first() else {
+            return false;
+        };
+        decide(root_block, 0, *at + 1).unwrap_or(false)
+    }
+
+    fn carried_borrow_live(&self, name: &str, root: usize) -> bool {
+        let tail = self.liveness_tail(root);
+        self.carried_borrow_live_at(name, root, &tail)
     }
 
     /// The number of blocks open now. The innermost is `self.block_count() - 1`.
     pub(crate) fn block_count(&self) -> usize {
         self.block_liveness.len()
-    }
-
-    /// Record `seeds`, the borrows that the previous pass of a loop may have left.
-    pub(crate) fn seed_carried(&mut self, seeds: Vec<(Symbol, BorrowRecord)>) {
-        for (base, record) in seeds {
-            self.active_borrows.entry(base).or_default().push(record);
-        }
-    }
-
-    /// Forget the borrows seeded for the loop with body block `root`, at the end of its body.
-    pub(crate) fn forget_carried(&mut self, root: usize) {
-        for list in self.active_borrows.values_mut() {
-            list.retain(|r| r.carried_from != Some(root));
-        }
-        self.active_borrows.retain(|_, list| !list.is_empty());
     }
 
     /// A task started, and holds its borrows until [`Self::end_task`].
@@ -435,6 +467,9 @@ impl BorrowCx {
     /// borrowed.
     pub(crate) fn copy_borrows(&mut self, from: &str, to: &str, scope_depth: usize) {
         for (base, records) in &mut self.active_borrows {
+            if base.as_ref() == to {
+                continue;
+            }
             let copies: Vec<BorrowRecord> = records
                 .iter()
                 .filter(|r| r.borrower_name.as_deref() == Some(from))
@@ -449,8 +484,8 @@ impl BorrowCx {
             }
             records.extend(copies);
         }
-        for borrowers in self.borrowers_ever.values_mut() {
-            if borrowers.contains(from) {
+        for (base, borrowers) in &mut self.borrowers_ever {
+            if base != to && borrowers.contains(from) {
                 borrowers.insert(to.to_string());
             }
         }
@@ -459,7 +494,12 @@ impl BorrowCx {
     /// `to` may point where anything that `from` reaches points: `to` holds every borrow that
     /// `from` holds, and every borrow that a variable `from` borrows holds, and so on. After
     /// `let x = it.next()`, `x` holds the borrow of the vector that `it` holds.
-    pub(crate) fn copy_borrows_through(&mut self, from: &str, to: &str, scope_depth: usize) {
+    pub(crate) fn copy_borrows_through(
+        &mut self,
+        from: &str,
+        to: &str,
+        scope_depth: usize,
+    ) -> Vec<String> {
         let mut reached: Vec<String> = Vec::new();
         let mut pending = vec![from.to_string()];
         while let Some(var) = pending.pop() {
@@ -475,6 +515,9 @@ impl BorrowCx {
                 .is_some_and(|b| reached.iter().any(|v| v == b))
         };
         for (base, records) in &mut self.active_borrows {
+            if base.as_ref() == to {
+                continue;
+            }
             // Two variables `from` reaches can hold one borrow. `to` gets one copy of it.
             let mut copies: Vec<BorrowRecord> = Vec::new();
             for r in records.iter().filter(|r| held_by_reached(r)) {
@@ -501,6 +544,7 @@ impl BorrowCx {
                 borrowers.insert(to.to_string());
             }
         }
+        reached
     }
 
     /// Every variable that has borrowed `base` in this function.
@@ -576,6 +620,7 @@ impl BorrowCx {
     pub(crate) fn retain_scope(
         &mut self,
         depth: usize,
+        popped_holder: impl Fn(&str) -> bool,
         holder_depth: impl Fn(&str) -> Option<usize>,
     ) {
         for borrows in self.active_borrows.values_mut() {
@@ -583,7 +628,13 @@ impl BorrowCx {
                 if b.scope_depth < depth {
                     return true;
                 }
-                match b.borrower_name.as_deref().and_then(&holder_depth) {
+                let Some(holder) = b.borrower_name.as_deref() else {
+                    return false;
+                };
+                if popped_holder(holder) {
+                    return false;
+                }
+                match holder_depth(holder) {
                     Some(held_at) => {
                         b.scope_depth = held_at;
                         true

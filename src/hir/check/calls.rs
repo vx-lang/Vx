@@ -789,8 +789,7 @@ impl<'a> TypeChecker<'a> {
             }
             if summary.holds(slot) {
                 if let Some(target) = &target {
-                    self.borrow
-                        .copy_borrows_through(&base, target, self.scopes.len());
+                    self.copy_borrows_through_tracked(&base, target, self.scopes.len());
                 }
             }
         }
@@ -871,8 +870,7 @@ impl<'a> TypeChecker<'a> {
             // holds.
             if holds(*i) {
                 if let Some(target) = self.current_assignment_target.clone() {
-                    self.borrow
-                        .copy_borrows_through(base, &target, self.scopes.len());
+                    self.copy_borrows_through_tracked(base, &target, self.scopes.len());
                 }
             }
         }
@@ -886,8 +884,7 @@ impl<'a> TypeChecker<'a> {
             );
             if holds(*i) {
                 if let Some(target) = self.current_assignment_target.clone() {
-                    self.borrow
-                        .copy_borrows_through(base, &target, self.scopes.len());
+                    self.copy_borrows_through_tracked(base, &target, self.scopes.len());
                 }
             }
         }
@@ -895,8 +892,7 @@ impl<'a> TypeChecker<'a> {
         for (i, var) in &plan.held_args {
             if holds(*i) {
                 if let Some(target) = self.current_assignment_target.clone() {
-                    self.borrow
-                        .copy_borrows_through(var, &target, self.scopes.len());
+                    self.copy_borrows_through_tracked(var, &target, self.scopes.len());
                 }
             }
         }
@@ -4420,20 +4416,30 @@ impl<'a> TypeChecker<'a> {
                     // argument keeps the one it inherits.
                     let splat_ty = (is_bare_splat(arg) && matches!(receiver, Type::Simd(..)))
                         .then(|| receiver.clone());
-                    let Some(init_ty) = reduce_init_ty.clone().filter(|_| i == 0).or(splat_ty)
-                    else {
+                    let before_arg = (self.current_assignment_target.is_some()
+                        && !self.speculating)
+                        .then(|| self.borrow.snapshot());
+                    let arg_ty = if let Some(init_ty) =
+                        reduce_init_ty.clone().filter(|_| i == 0).or(splat_ty)
+                    {
+                        let prev = self.expected_type.replace(init_ty);
+                        let ty = self.check_expr_type(arg);
+                        self.expected_type = prev;
+                        ty
+                    } else if of_a_struct {
                         // A method of a struct is written in Vx, as a function is.
-                        let ty = if of_a_struct {
-                            self.check_whole_value(arg, |c, e| c.check_expr_type(e))
-                        } else {
-                            self.check_expr_type(arg)
-                        };
-                        checked_arg_types.push(ty);
-                        continue;
+                        self.check_whole_value(arg, |c, e| c.check_expr_type(e))
+                    } else {
+                        self.check_expr_type(arg)
                     };
-                    let prev = self.expected_type.replace(init_ty);
-                    checked_arg_types.push(self.check_expr_type(arg));
-                    self.expected_type = prev;
+                    if let (Some(before), Some(target)) =
+                        (&before_arg, self.current_assignment_target.as_deref())
+                    {
+                        if !self.type_can_hold_reference(&arg_ty) {
+                            self.borrow.forget_new_borrows_of(target, before);
+                        }
+                    }
+                    checked_arg_types.push(arg_ty);
                 }
 
                 if let Type::Module(ref path, ref exports) = base_ty {
@@ -4784,8 +4790,11 @@ impl<'a> TypeChecker<'a> {
                             Self::arg_reborrow_base(obj),
                             self.current_assignment_target.clone(),
                         ) {
-                            self.borrow
-                                .copy_borrows_through(&receiver, &target, self.scopes.len());
+                            self.copy_borrows_through_tracked(
+                                &receiver,
+                                &target,
+                                self.scopes.len(),
+                            );
                         }
                     }
                     if returns_ref && !self.speculating {

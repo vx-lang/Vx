@@ -15,6 +15,11 @@
 // CHECK-NEXT: {{^}}a store only in the pass that leaves the loop: 1{{$}}
 // CHECK-NEXT: {{^}}a holder declared in the loop: 0{{$}}
 // CHECK-NEXT: {{^}}a variable declared in the loop: 12{{$}}
+// CHECK-NEXT: {{^}}a while loop that resets the holder: 2{{$}}
+// CHECK-NEXT: {{^}}a while loop that stores only before break: 1{{$}}
+// CHECK-NEXT: {{^}}a loop statement that resets the holder: 2{{$}}
+// CHECK-NEXT: {{^}}a loop statement that stores only before break: 1{{$}}
+// CHECK-NEXT: {{^}}a local copy used before the holder resets: 5{{$}}
 struct Holder {
   r : &i64,
 }
@@ -121,11 +126,115 @@ fn a_variable_declared_in_the_loop() -> i64 {
   return sum;
 }
 
+fn a_while_loop_that_resets_the_holder() -> i64 {
+  let zero = 0i64;
+  let mut x = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut n = 0i64;
+  while n < 3 {
+    h = Holder {
+      r : &zero
+    };
+    x = n;
+    keep(&mut h, &x);
+    n = n + 1;
+  }
+  return *h.r;
+}
+
+fn a_while_loop_that_stores_only_before_break() -> i64 {
+  let zero = 0i64;
+  let mut x = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut n = 0i64;
+  while n < 3 {
+    x = n;
+    if n == 1 {
+      keep(&mut h, &x);
+      break;
+    }
+    n = n + 1;
+  }
+  return *h.r;
+}
+
+fn a_loop_statement_that_resets_the_holder() -> i64 {
+  let zero = 0i64;
+  let mut x = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut n = 0i64;
+  loop {
+    if n >= 3 {
+      break;
+    }
+    h = Holder {
+      r : &zero
+    };
+    x = n;
+    keep(&mut h, &x);
+    n = n + 1;
+  }
+  return *h.r;
+}
+
+fn a_loop_statement_that_stores_only_before_break() -> i64 {
+  let zero = 0i64;
+  let mut x = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut n = 0i64;
+  loop {
+    if n >= 3 {
+      break;
+    }
+    x = n;
+    if n == 1 {
+      keep(&mut h, &x);
+      break;
+    }
+    n = n + 1;
+  }
+  return *h.r;
+}
+
+fn a_local_copy_used_before_the_holder_resets() -> i64 {
+  let zero = 0i64;
+  let mut x = 5i64;
+  let mut g = Holder {
+    r : &zero
+  };
+  let mut sum = 0i64;
+  for i in 0..3 {
+    let t = g.r;
+    sum = sum + *t;
+    g = Holder {
+      r : &zero
+    };
+    x = 5i64;
+    if i == 0 {
+      keep(&mut g, &x);
+    }
+  }
+  return sum;
+}
+
 fn main() -> i32 {
   println!("a number made from a reference: {}", a_number_made_from_a_reference());
   println!("a holder that gets a new value later in the pass: {}", a_holder_that_gets_a_new_value_later_in_the_pass());
   println!("a store only in the pass that leaves the loop: {}", a_store_only_in_the_pass_that_leaves_the_loop());
   println!("a holder declared in the loop: {}", a_holder_declared_in_the_loop());
   println!("a variable declared in the loop: {}", a_variable_declared_in_the_loop());
+  println!("a while loop that resets the holder: {}", a_while_loop_that_resets_the_holder());
+  println!("a while loop that stores only before break: {}", a_while_loop_that_stores_only_before_break());
+  println!("a loop statement that resets the holder: {}", a_loop_statement_that_resets_the_holder());
+  println!("a loop statement that stores only before break: {}", a_loop_statement_that_stores_only_before_break());
+  println!("a local copy used before the holder resets: {}", a_local_copy_used_before_the_holder_resets());
   return 0;
 }

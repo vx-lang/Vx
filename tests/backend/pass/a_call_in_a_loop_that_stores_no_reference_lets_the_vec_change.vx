@@ -33,14 +33,45 @@
 // CHECK-NEXT: {{^}}a local reference given to a closure: 3{{$}}
 // CHECK-NEXT: {{^}}two locals with one name: 6{{$}}
 // CHECK-NEXT: {{^}}a local holder that gets a reference after the copy: 0{{$}}
+// CHECK-NEXT: {{^}}a struct literal whose number field borrows the vec: 4{{$}}
+// CHECK-NEXT: {{^}}an if condition that borrows the vec: 0{{$}}
+// CHECK-NEXT: {{^}}a mutable parameter given only a number: 4{{$}}
+// CHECK-NEXT: {{^}}a generic method given a number: 4{{$}}
 import std::vec;
 
 struct Holder {
   r : &i64,
 }
 
+struct HolderWithNum {
+  r : &i64,
+  n : i32,
+}
+
+struct Boxed<T> {
+  val : T,
+}
+
 struct Item {
   at : i32,
+}
+
+impl<T> Boxed<T> {
+  fn put(self : &mut Boxed<T>, x : T) -> void {
+    self.val = x;
+  }
+}
+
+fn len_of(v : &Vec<i64>) -> i32 {
+  return v.len();
+}
+
+fn has_items(v : &Vec<i64>) -> bool {
+  return v.len() > 0;
+}
+
+fn set_num(h : &mut HolderWithNum, n : i32) -> void {
+  h.n = n;
 }
 
 fn length_if_zero(h : &mut Holder, n : i32) -> i32 {
@@ -424,6 +455,61 @@ fn a_local_holder_that_gets_a_reference_after_the_copy() -> i64 {
   return *h.r;
 }
 
+fn a_struct_literal_whose_number_field_borrows_the_vec() -> i32 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = HolderWithNum {
+    r : &zero,
+    n : 0
+  };
+  for i in 0..3 {
+    v.push(6i64);
+    h = HolderWithNum {
+      r : &zero,
+      n : len_of(&v)
+    };
+  }
+  return h.n;
+}
+
+fn an_if_condition_that_borrows_the_vec() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    v.push(6i64);
+    keep(&mut h, if has_items(&v) {
+      &zero
+    } else {
+      &zero
+    });
+  }
+  return *h.r;
+}
+
+fn a_mutable_parameter_given_only_a_number(h : &mut HolderWithNum) -> i32 {
+  let mut v = one();
+  for i in 0..3 {
+    v.push(6i64);
+    set_num(h, len_of(&v));
+  }
+  return h.n;
+}
+
+fn a_generic_method_given_a_number() -> i32 {
+  let mut v = one();
+  let mut b = Boxed {
+    val : 0
+  };
+  for i in 0..3 {
+    v.push(6i64);
+    b.put(v.len());
+  }
+  return b.val;
+}
+
 fn main() -> i32 {
   println!("a number from a function call: {}", a_number_from_a_function_call());
   println!("a number from a method call: {}", a_number_from_a_method_call());
@@ -447,5 +533,14 @@ fn main() -> i32 {
   println!("a local reference given to a closure: {}", a_local_reference_given_to_a_closure());
   println!("two locals with one name: {}", two_locals_with_one_name());
   println!("a local holder that gets a reference after the copy: {}", a_local_holder_that_gets_a_reference_after_the_copy());
+  println!("a struct literal whose number field borrows the vec: {}", a_struct_literal_whose_number_field_borrows_the_vec());
+  println!("an if condition that borrows the vec: {}", an_if_condition_that_borrows_the_vec());
+  let zero = 0i64;
+  let mut hn = HolderWithNum {
+    r : &zero,
+    n : 0
+  };
+  println!("a mutable parameter given only a number: {}", a_mutable_parameter_given_only_a_number(&mut hn));
+  println!("a generic method given a number: {}", a_generic_method_given_a_number());
   return 0;
 }
