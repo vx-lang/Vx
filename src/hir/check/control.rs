@@ -596,6 +596,71 @@ impl<'a> TypeChecker<'a> {
         ty
     }
 
+    fn is_concrete_scalar(ty: &Type) -> bool {
+        matches!(ty, Type::Scalar(e) if !matches!(e, ElementType::Generic(_)))
+    }
+
+    fn has_borrowing_temporary_drop(&mut self, expr: &Expr) -> bool {
+        let mut made = Vec::new();
+        crate::syntax::visit_expr(expr, &mut |e| match e {
+            Expr::FunctionCall(_) | Expr::StructInit(_) => {
+                made.push(self.check_expr_type_probe(e));
+            }
+            Expr::EnumVariant(v) => made.push(Type::Enum(v.enum_name.clone(), None)),
+            _ => {}
+        });
+        made.iter().any(|t| {
+            self.drop_reads_a_reference(t)
+                || self.holds_a_tensor(t, &mut std::collections::HashSet::new(), 0)
+        })
+    }
+
+    fn end_borrows_of_a_tested_value(
+        &mut self,
+        tested: &Expr,
+        ty: &Type,
+        before: &HashMap<crate::symbol::Symbol, Vec<crate::hir::env::BorrowRecord>>,
+    ) {
+        if !Self::is_concrete_scalar(ty) || self.has_borrowing_temporary_drop(tested) {
+            return;
+        }
+        if let Some(target) = self.current_assignment_target.clone() {
+            if !self
+                .lookup(&target)
+                .is_some_and(|(t, _)| self.type_can_hold_reference(t))
+            {
+                self.borrow.forget_new_borrows_of(&target, before);
+            }
+        }
+        self.end_unheld_borrows_since(before);
+    }
+
+    fn holds_a_tensor(
+        &self,
+        ty: &Type,
+        seen: &mut std::collections::HashSet<String>,
+        depth: usize,
+    ) -> bool {
+        let parts = match ty {
+            Type::Tensor(..) => return true,
+            _ if depth > super::access::MAX_TYPE_RECURSION_DEPTH => return true,
+            Type::Verified(inner)
+            | Type::Distinct(inner)
+            | Type::DisjointRanges(inner)
+            | Type::Pinned(inner, _) => return self.holds_a_tensor(inner, seen, depth),
+            Type::Struct(name, _) | Type::Enum(name, _) => self.declared_part_types(name, &[]),
+            Type::GenericInstance(base, args) => match &**base {
+                Type::Struct(name, _) | Type::Enum(name, _) => self.declared_part_types(name, args),
+                _ => return false,
+            },
+            _ => return false,
+        };
+        seen.insert(ty.to_string())
+            && parts
+                .iter()
+                .any(|p| self.holds_a_tensor(p, seen, depth + 1))
+    }
+
     pub(crate) fn check_if_expr(&mut self, expr: &mut Expr, consume: bool) -> Type {
         let unused = std::mem::replace(&mut self.value_unused, false);
         let if_expr = match expr {
@@ -615,7 +680,7 @@ impl<'a> TypeChecker<'a> {
         let borrows_before_cond = self.borrow.snapshot();
         let cond_ty =
             self.check_head_of_branches(branch_uses, |c| c.check_expr_type(&mut if_expr.cond));
-        self.check_frame_escape_of_a_condition(&if_expr.cond);
+        self.check_frame_escape_of_branch_head(&if_expr.cond);
         self.end_unheld_borrows_since(&borrows_before_cond);
         self.current_assignment_target = target;
         if cond_ty != Type::Scalar(ElementType::Bool) {
@@ -1502,6 +1567,7 @@ impl<'a> TypeChecker<'a> {
                     }
                     arm_uses.extend(uses);
                 }
+                let borrows_before_head = self.borrow.snapshot();
                 let expr_ty = self.check_head_of_branches(arm_uses, |c| {
                     if place {
                         c.check_expr_type_flag(match_expr, false)
@@ -1509,6 +1575,8 @@ impl<'a> TypeChecker<'a> {
                         c.check_expr_type(match_expr)
                     }
                 });
+                self.check_frame_escape_of_branch_head(match_expr);
+                self.end_borrows_of_a_tested_value(match_expr, &expr_ty, &borrows_before_head);
                 // A `match` on a reference moves nothing. Its names are parts of a value that
                 // someone else owns, and so are the names of a `match` on one of them.
                 self.warn_wait_again_after_cancel(&expr_ty, arms);
