@@ -9,8 +9,9 @@ It is the simplex method of Dutertre and de Moura, "A Fast Linear-Arithmetic Sol
 (CAV 2006). Yices and z3 use the same method. Step 5 of #4268 adds it. The later steps connect it
 to the SAT solver, so that `src/hir/prover.rs` can use it.
 
-Some variables can be integers. Then the solver searches with branch-and-bound and Gomory cuts, and
-its certificate is a tree of Farkas certificates. [Integers](#integers) says how.
+Some variables can be integers. Then the solver searches with branch-and-bound, Gomory cuts and
+splits that the rows show, and its certificate is a tree of Farkas certificates.
+[Integers](#integers) says how.
 
 ## Use it
 
@@ -27,8 +28,9 @@ its certificate is a tree of Farkas certificates. [Integers](#integers) says how
   `cert_is_upper(0, i)` and `cert_weight(0, i)` read the bounds of that leaf.
 - `push` starts a scope, and `pop` removes the bounds added after it.
 - `set_step_limit` sets the most steps that one `check` may make. A step is a pivot, a branch or a
-  cut. After the limit, `check` answers `Unknown`.
-- `set_cuts(false)` turns off the cuts of [Integers](#cuts).
+  cut. A split from a row counts as a branch. After the limit, `check` answers `Unknown`.
+- `set_cuts(false)` turns off the cuts of [Integers](#cuts), and `set_row_splits(false)` turns off
+  the [splits from rows](#splits-from-rows).
 
 A bakery has 12 kg of flour and 7 hours. A kilogram of bread takes 2 kg of flour and 1 hour, and a
 kilogram of cake takes 3 kg of flour and 2 hours. The orders are 2 kg of bread and 1 kg of cake.
@@ -182,7 +184,7 @@ Each branch is a `push` and a `pop`, so the search changes no bound of the calle
 
 Eggs come in boxes of 5 and of 7. A shop wants to pack exactly 23 eggs, and then 24. The example
 turns cuts off first, to show the branches alone, and then shows the same search with
-[cuts](#cuts):
+[cuts](#cuts). It turns off the [splits from rows](#splits-from-rows) in each search:
 
 <!-- vx-doctest: run -->
 
@@ -268,6 +270,7 @@ fn show_split(s : &Simplex, n : i32, depth : i32) -> void {
 fn pack(eggs : i64, cuts : bool) -> void {
   let mut s = Simplex::new();
   s.set_cuts(cuts);
+  s.set_row_splits(false);
   // The numbers of small and of large boxes.
   let small = s.new_int_var();
   let large = s.new_int_var();
@@ -393,12 +396,39 @@ itself. So a wrong cut costs steps, but it cannot give a wrong answer.
 After a cut, the next split on the same path is a branch, so cuts alone cannot go on forever. A
 cut needs a row for its bound. `check` adds these rows, and removes them before it returns.
 
+### Splits from rows
+
+Before a cut or a branch, the search looks at what the rows show. It finds two kinds of split, and
+in each, the child that breaks the split has no rational values. So that child is a leaf, and the
+search goes on only in the other child.
+
+- **A bound from the bounds of a row.** A row `x - 4q - r == 0` with `x <= 2` and `r >= 0` gives
+  `4q <= 2`, so `q <= 1/2`, and `q <= 0` for an integer `q`. The search splits on `q` at 0. Under
+  `q >= 1`, the bounds of `x` and `r` contradict the row. The search makes such a split when the
+  bound, rounded to an integer, is on the other side of the value of the variable, or when the
+  variable has no bound on that side yet.
+- **A sum with no multiple of its step in its range.** The rows `x + y == 0` and
+  `x - y - 2z == 1` give `2x - 2z == 1`. The sum `2x - 2z` takes only even values, so the split on
+  it at 0 has a leaf in each child: `2x - 2z <= 0` contradicts the rows, and `2x - 2z >= 1` rounds
+  up to `2x - 2z >= 2`, which contradicts them too. The search finds such a sum in a row of the
+  tableau, after the other variables at fixed values add their numbers. A variable with both
+  bounds can stay out of the sum, and then the range of the sum follows from those bounds. This is
+  the extended GCD test of z3.
+
+These splits end the searches of the wrapping arithmetic of the prover, where `t - 2^64 q - r == 0`
+and the bounds of `t` and `r` leave one or two values for `q`.
+
+When the search branches, it picks the integer variable with the smallest range between its bounds,
+of those whose value is not an integer. A bound from a row often gives a small range to a variable
+such as `q`.
+
 ### When the search does not stop
 
 Branch-and-bound stops when each integer variable has a lower and an upper bound. Without them, it
 can continue forever. `x + y == 0` and `x - y - 2z == 1` have no integer solution, because together
 they say `2x - 2z == 1`. But after each branch, at least one of the two cases still has a rational
-solution, so branches alone can always go one level deeper. A cut ends this search.
+solution, so branches alone can always go one level deeper. A cut ends this search, and so does a
+[split from the rows](#splits-from-rows).
 
 Cuts do not end each such search. A Gomory cut needs each other variable of its row at a bound,
 so a row with a variable that has no bounds gives no cut. Set a step limit for such a system.
@@ -482,8 +512,8 @@ make large numerators and denominators. The design plans a faster path for numbe
 - `tests/backend/pass/std_algo_simplex_random.vx` solves 400 random systems. It checks each answer
   itself: the values against each constraint, and each certificate as above.
 - `tests/backend/pass/std_algo_simplex_integers.vx` checks small integer systems by hand: trees
-  with and without a cut, rounded bounds, the GCD test, the bounds and rows of a search after it
-  ends, and the step limit.
+  with and without a cut, splits from rows, rounded bounds, the GCD test, the bounds and rows of a
+  search after it ends, and the step limit.
 - `tests/backend/pass/std_algo_simplex_integers_random.vx` solves 300 random integer systems inside
   small boxes. It tries each integer point of the box, so it knows each answer. Then it solves 300
   systems with variables that have no bounds, with cuts and without, and counts the `unknown`
@@ -493,7 +523,7 @@ make large numerators and denominators. The design plans a faster path for numbe
 
 - **More cuts.** A row with a variable that has no bounds gives no Gomory cut. z3 has other cuts
   for such rows, such as the cuts from proofs of Dillig, Dillig and Aiken (CAV 2009).
-- **Bounds from bounds.** The paper finds new bounds from the rows. For example, `x + y <= 4` and
-  `y >= 1` give `x <= 3`. The SAT solver needs this when the two solvers work together (step 7 of
-  #4268).
+- **Bounds from bounds for the SAT solver.** The search uses the bounds that follow from the rows
+  for its splits. The SAT solver needs them too, to set the literals that follow from the bounds
+  (#4392).
 - **The `i64` path** for small numbers.
