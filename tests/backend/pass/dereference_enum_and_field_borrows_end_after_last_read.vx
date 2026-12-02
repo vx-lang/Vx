@@ -1,0 +1,110 @@
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: {{^}}field_ref=5 scalar=5 matched=5 copied=5 loop=5 len=6{{$}}
+
+import std::vec;
+
+struct Holder {
+  r : &i64,
+}
+
+struct Entry {
+  r : &i64,
+}
+
+struct Table {
+  entry : Entry,
+}
+
+enum MaybeRef {
+  None,
+  Has(&i64),
+}
+
+fn write_field_ref_then_push(v : &mut Vec<i64>) -> i64 {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let fr = &mut h.r;
+  *fr = v.get_ref(0);
+  let val = *h.r;
+  v.push(6i64);
+  return val;
+}
+
+fn write_scalar_deref_then_push(v : &mut Vec<i64>) -> i64 {
+  let mut n = 0i64;
+  let nr = &mut n;
+  *nr = *v.get_ref(0);
+  v.push(6i64);
+  return n;
+}
+
+fn match_enum_then_push(v : &mut Vec<i64>) -> i64 {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let dest = &mut h;
+  let e = MaybeRef::Has(v.get_ref(0));
+  match e {
+    MaybeRef::Has(r) => {
+      dest.r = r;
+    },
+    _ => {}
+  }
+  let val = *h.r;
+  v.push(6i64);
+  return val;
+}
+
+fn copy_field_through_ref_then_push(v : &mut Vec<i64>) -> i64 {
+  let table = Table {
+    entry : Entry {
+      r : v.get_ref(0)
+    }
+  };
+  let er = &table.entry;
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  h.r = er.r;
+  let val = *h.r;
+  v.push(6i64);
+  return val;
+}
+
+fn loop_retarget_to_caller(v : &mut Vec<i64>, out : &mut Holder) -> void {
+  let zero = 0i64;
+  let mut first = Holder {
+    r : &zero
+  };
+  let mut dest = &mut first;
+  for i in 0..2 {
+    dest.r = v.get_ref(0);
+    dest = if i == 0 {
+      out
+    } else {
+      dest
+    };
+  }
+}
+
+fn main() -> i32 {
+  let mut v = Vec<i64>::new();
+  v.push(5i64);
+  let field_ref = write_field_ref_then_push(&mut v);
+  let scalar = write_scalar_deref_then_push(&mut v);
+  let matched = match_enum_then_push(&mut v);
+  let copied = copy_field_through_ref_then_push(&mut v);
+  let zero = 0i64;
+  let mut out = Holder {
+    r : &zero
+  };
+  loop_retarget_to_caller(&mut v, &mut out);
+  let loop_val = *out.r;
+  v.push(6i64);
+  println!("field_ref={} scalar={} matched={} copied={} loop={} len={}", field_ref, scalar, matched, copied, loop_val, v.len());
+  return 0;
+}

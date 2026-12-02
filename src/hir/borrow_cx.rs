@@ -84,6 +84,9 @@ pub(crate) struct BorrowCx {
     pub(crate) held_until_return: HashSet<String>,
     /// The borrows that `r = v` ended, because `r` took a new value. Reset per function.
     pub(crate) ended_by_assignment: Vec<(Symbol, BorrowRecord)>,
+    /// The variable being overwritten by `var = if/match ...`, so a branch that does not read
+    /// `var` can release its previous borrows before evaluating the branch.
+    pub(crate) overwritten_on_branch: Option<Symbol>,
     /// What each view variable (`let r = q[i]`) borrows. Reset per function.
     pub(crate) views: HashMap<Symbol, crate::hir::check::views::View>,
     /// The variables bound to a view of memory from a raw pointer (`tensor_view_1d`,
@@ -128,8 +131,9 @@ pub(crate) struct ShadowedBorrows {
 pub(crate) struct BlockUses {
     /// The index of the last statement in the block that names each variable.
     pub(crate) last_use: HashMap<Symbol, usize>,
-    /// The variables the block declares. Nothing outside the block can name them.
-    pub(crate) declared: HashSet<Symbol>,
+    /// The variables the block declares, mapped to the first statement index where the block's
+    /// own declaration is in scope (`0` for a loop header binding, `i + 1` for a `let` at `i`).
+    pub(crate) declared_from: HashMap<Symbol, usize>,
     /// A loop body runs again after its last statement.
     pub(crate) is_loop: bool,
     /// For each statement, and the block's value after them: the variables it reads, and the
@@ -183,6 +187,7 @@ impl Default for BorrowCx {
             running_tasks: HashSet::new(),
             held_until_return: HashSet::new(),
             ended_by_assignment: Vec::new(),
+            overwritten_on_branch: None,
             stored: Vec::new(),
         }
     }
@@ -223,7 +228,8 @@ impl BorrowCx {
             holder.as_ref() == name
                 && !self.block_liveness[*depth..]
                     .iter()
-                    .any(|b| b.declared.contains(holder))
+                    .zip(&self.current_stmt_idx[*depth..])
+                    .any(|(b, &at)| b.declared_from.get(holder).is_some_and(|&from| at >= from))
         })
     }
 
@@ -259,18 +265,50 @@ impl BorrowCx {
             || self.used_after_in(name, blocks)
     }
 
+    fn hidden_variable_used_after(&self, name: &str, shadow_block: usize) -> bool {
+        if self.variable_used_after_in(name, shadow_block) {
+            return true;
+        }
+        // A loop body that shadows an outer binding reads the outer binding again on its next
+        // pass before the shadowing `let`.
+        self.block_liveness.get(shadow_block).is_some_and(|block| {
+            if !block.is_loop {
+                return false;
+            }
+            let limit = block
+                .declared_from
+                .get(name)
+                .copied()
+                .unwrap_or(block.reads.len())
+                .min(block.reads.len());
+            block.reads[..limit].iter().any(|r| r.contains(name))
+        })
+    }
+
     /// [`Self::is_variable_used_after`], asking only the outermost `blocks` blocks.
     fn used_after_in(&self, name: &str, blocks: usize) -> bool {
         let blocks = self.block_liveness[..blocks]
             .iter()
             .zip(&self.current_stmt_idx);
         for (block, &current_idx) in blocks.rev() {
+            let declared_from = block.declared_from.get(name).copied();
+            if declared_from.is_some_and(|from| current_idx >= from) {
+                return block.last_use.get(name).is_some_and(|&u| u > current_idx);
+            }
+            if let Some(limit) = declared_from {
+                let limit = limit.min(block.reads.len());
+                let from = (current_idx + 1).min(limit);
+                if block.reads[from..limit].iter().any(|r| r.contains(name)) {
+                    return true;
+                }
+                if block.is_loop && block.reads[..limit].iter().any(|r| r.contains(name)) {
+                    return true;
+                }
+                continue;
+            }
             let last_use = block.last_use.get(name);
             if last_use.is_some_and(|&u| u > current_idx) {
                 return true;
-            }
-            if block.declared.contains(name) {
-                return false;
             }
             if block.is_loop && last_use.is_some() {
                 return true;
@@ -316,7 +354,12 @@ impl BorrowCx {
             } else if let Some(live) = decide(block, at + 1, block.reads.len()) {
                 return live;
             }
-            if b != root && block.declared.contains(name) {
+            if b != root
+                && block
+                    .declared_from
+                    .get(name)
+                    .is_some_and(|&from| at >= from)
+            {
                 return false;
             }
         }
@@ -388,12 +431,10 @@ impl BorrowCx {
             .iter()
             .map(|b| match (&b.borrower_name, b.carried_from) {
                 (Some(borrower), Some(root)) => !self.carried_borrow_live(borrower, root),
-                (Some(borrower), None) => {
-                    let blocks = self
-                        .hidden_borrower(borrower, b.scope_depth)
-                        .map_or(self.block_count(), |s| s.outer_blocks);
-                    !self.variable_used_after_in(borrower, blocks)
-                }
+                (Some(borrower), None) => match self.hidden_borrower(borrower, b.scope_depth) {
+                    Some(shadow) => !self.hidden_variable_used_after(borrower, shadow.outer_blocks),
+                    None => !self.variable_used_after_in(borrower, self.block_count()),
+                },
                 (None, _) => false,
             })
             .collect();
@@ -503,12 +544,16 @@ impl BorrowCx {
     /// borrowed.
     pub(crate) fn copy_borrows(&mut self, from: &str, to: &str, scope_depth: usize) {
         for (base, records) in &mut self.active_borrows {
+            if base.as_ref() == to {
+                continue;
+            }
             let copies: Vec<BorrowRecord> = records
                 .iter()
                 .filter(|r| r.borrower_name.as_deref() == Some(from))
                 .map(|r| BorrowRecord {
                     borrower_name: Some(to.to_string()),
                     scope_depth,
+                    carried_from: None,
                     ..r.clone()
                 })
                 .collect();
@@ -536,6 +581,15 @@ impl BorrowCx {
                 continue;
             }
             pending.extend(self.borrowed_by(&var).into_iter().map(|(base, _)| base));
+            for shadow in &self.shadowed {
+                if shadow
+                    .records
+                    .iter()
+                    .any(|r| r.borrower_name.as_deref() == Some(var.as_str()))
+                {
+                    pending.push(shadow.name.to_string());
+                }
+            }
             reached.push(var);
         }
         let held_by_reached = |r: &BorrowRecord| {
@@ -544,6 +598,9 @@ impl BorrowCx {
                 .is_some_and(|b| reached.iter().any(|v| v == b))
         };
         for (base, records) in &mut self.active_borrows {
+            if base.as_ref() == to {
+                continue;
+            }
             // The new value gets one copy of each borrow, even if an earlier value in
             // another field already holds the same borrow.
             let mut copies: Vec<BorrowRecord> = Vec::new();
@@ -557,6 +614,7 @@ impl BorrowCx {
                     copies.push(BorrowRecord {
                         borrower_name: Some(to.to_string()),
                         scope_depth,
+                        carried_from: None,
                         ..r.clone()
                     });
                 }
@@ -896,20 +954,41 @@ impl BorrowCx {
         });
     }
 
-    /// Drop each of `records`, as [`Self::added_since`] returned them.
-    /// Ends the borrows that `holder` took since `before`. A variable of a number type holds no
-    /// borrow, so in `let x = q[0].a` the borrow of `q` ends with the read.
+    /// Ends the borrows that `holder` took at or inside `depth` since `before`, keeping any
+    /// borrow stored into an outer or same-name binding by an assignment in the initializer.
     pub(crate) fn forget_new_borrows_of(
         &mut self,
         holder: &str,
+        depth: usize,
         before: &HashMap<Symbol, Vec<BorrowRecord>>,
     ) {
-        // One copy each: an equal record from before can belong to an outer variable of this
-        // name, as after `x = &q` in the same block.
+        let mut stored: Vec<(Symbol, BorrowRecord)> = self
+            .stored
+            .iter()
+            .filter(|(_, r)| r.borrower_name.as_deref() == Some(holder))
+            .cloned()
+            .collect();
         let held: Vec<_> = self
             .added_copies_since(before)
             .into_iter()
-            .filter(|(_, r)| r.borrower_name.as_deref() == Some(holder))
+            .filter(|(base, r)| {
+                if r.borrower_name.as_deref() != Some(holder) || r.scope_depth < depth {
+                    return false;
+                }
+                let same = |(sb, sr): &(Symbol, BorrowRecord)| {
+                    sb == base
+                        && sr.borrower_name == r.borrower_name
+                        && sr.path == r.path
+                        && sr.is_mut == r.is_mut
+                };
+                match stored.iter().position(same) {
+                    Some(i) => {
+                        stored.swap_remove(i);
+                        false
+                    }
+                    None => true,
+                }
+            })
             .collect();
         self.forget_one_copy_each(held);
     }

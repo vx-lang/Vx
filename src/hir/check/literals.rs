@@ -139,6 +139,13 @@ impl<'a> TypeChecker<'a> {
                                         let expr_ty = self
                                             .closure_literal_as_value(expr, &expected_ty)
                                             .unwrap_or(expr_ty);
+                                        if let Some(holder) =
+                                            self.current_assignment_target.borrower()
+                                        {
+                                            self.hold_borrows_of_stored_value(
+                                                &holder, expr, &expr_ty,
+                                            );
+                                        }
                                         if Self::is_located_tensor_payload(&expected_ty) {
                                             if !self.speculating {
                                                 self.errors.error_with_code(

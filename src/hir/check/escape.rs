@@ -809,9 +809,11 @@ impl<'a> TypeChecker<'a> {
                 match other {
                     Expr::Identifier(id) => passed_on.push(id.name.to_string()),
                     // `src.r` passes on the reference that `src` holds.
-                    Expr::MemberAccess(_) => {
-                        passed_on.extend(Self::extract_base_and_path(other).map(|(base, _)| base))
-                    }
+                    Expr::MemberAccess(_) => passed_on.extend(
+                        Self::extract_base_and_path(other)
+                            .or_else(|| self.reborrow_base_and_path(other))
+                            .map(|(base, _)| base),
+                    ),
                     _ => {}
                 }
                 let mut records: Vec<(String, crate::hir::env::BorrowRecord)> = read
@@ -846,7 +848,8 @@ impl<'a> TypeChecker<'a> {
                 }
                 for var in passed_on {
                     if var != holder.as_ref() {
-                        self.borrow.copy_borrows(&var, holder.as_ref(), depth);
+                        self.borrow
+                            .copy_borrows_through(&var, holder.as_ref(), depth);
                     }
                 }
             }
@@ -855,12 +858,11 @@ impl<'a> TypeChecker<'a> {
 
     /// A write to an inline field of a known local changes that local. A write through
     /// a reference-valued field can also change the storage that field points at.
-    pub(crate) fn field_store_holders(
+    pub(crate) fn store_holders_through(
         &self,
-        field: &MemberAccessExpr,
+        mut base: &Expr,
         root: &crate::symbol::Symbol,
     ) -> Vec<StoreHolder> {
-        let mut base = &*field.base;
         loop {
             if matches!(
                 self.check_expr_type_probe(base),
@@ -1130,6 +1132,34 @@ impl<'a> TypeChecker<'a> {
             };
             match expr {
                 Expr::Identifier(id) => found.push(id.name.clone()),
+                Expr::If(i) => {
+                    add_block(&i.then_block);
+                    add_block(i.else_block.as_deref().unwrap_or_default());
+                }
+                Expr::Match(m) => m.arms.iter().for_each(|a| add_block(&a.body)),
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        add(expr, &mut found);
+        found
+    }
+
+    /// The place expressions (`a`, `pair.other`, `*r`) whose value `expr` can be, following
+    /// `if` and `match` branch tails.
+    pub(crate) fn value_places(expr: &Expr) -> Vec<&Expr> {
+        fn add<'a>(expr: &'a Expr, found: &mut Vec<&'a Expr>) {
+            let mut add_block = |stmts: &'a [Statement]| {
+                if let Some(Statement::ExprStmt(e)) = stmts.last() {
+                    if !e.has_semi {
+                        add(&e.expr, found);
+                    }
+                }
+            };
+            match expr {
+                Expr::Identifier(_) | Expr::MemberAccess(_) | Expr::Dereference(_) => {
+                    found.push(expr);
+                }
                 Expr::If(i) => {
                     add_block(&i.then_block);
                     add_block(i.else_block.as_deref().unwrap_or_default());

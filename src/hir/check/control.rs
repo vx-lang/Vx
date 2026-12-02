@@ -598,6 +598,7 @@ impl<'a> TypeChecker<'a> {
 
     pub(crate) fn check_if_expr(&mut self, expr: &mut Expr, consume: bool) -> Type {
         let unused = std::mem::replace(&mut self.value_unused, false);
+        let overwritten = self.borrow.overwritten_on_branch.take();
         let if_expr = match expr {
             Expr::If(e) => e,
             _ => panic!("Expected IndexAccess, got {:?}", expr),
@@ -672,6 +673,12 @@ impl<'a> TypeChecker<'a> {
         self.push_releasing_scope();
         let mut then_ty = Type::Struct("void".into(), None);
         if !self.speculating && !if_expr.then_block.is_empty() {
+            if let Some(name) = overwritten
+                .as_ref()
+                .filter(|n| !Self::branch_reads_or_exits(&if_expr.then_block, n))
+            {
+                self.borrow.end_reassigned_borrows(name, false);
+            }
             self.value_unused = unused;
             let uncertain = (taken != Some(true)) as u32;
             self.consteval.uncertain_branch_depth += uncertain;
@@ -704,6 +711,12 @@ impl<'a> TypeChecker<'a> {
                 self.pointer_branches.extend(else_name);
                 self.push_releasing_scope();
                 if !self.speculating {
+                    if let Some(name) = overwritten
+                        .as_ref()
+                        .filter(|n| !Self::branch_reads_or_exits(else_b, n))
+                    {
+                        self.borrow.end_reassigned_borrows(name, false);
+                    }
                     self.value_unused = unused;
                     let uncertain = (taken != Some(false)) as u32;
                     self.consteval.uncertain_branch_depth += uncertain;
@@ -1247,6 +1260,39 @@ impl<'a> TypeChecker<'a> {
         );
     }
 
+    fn branch_reads_or_exits(stmts: &[Statement], var: &str) -> bool {
+        let mut uses = std::collections::HashSet::new();
+        Self::extract_uses_block(stmts, None, &mut uses);
+        if uses.contains(var) {
+            return true;
+        }
+        fn has_loop_exit(stmts: &[Statement]) -> bool {
+            for stmt in stmts {
+                match stmt {
+                    Statement::Break(_) | Statement::Continue(_) => return true,
+                    Statement::ForLoop(l) if has_loop_exit(&l.body) => return true,
+                    Statement::Loop(l) if has_loop_exit(&l.body) => return true,
+                    _ => {}
+                }
+            }
+            let mut found = false;
+            crate::syntax::visit_exprs(stmts, &mut |e| match e {
+                Expr::If(i) => {
+                    found |= has_loop_exit(&i.then_block)
+                        || i.else_block.as_deref().is_some_and(has_loop_exit);
+                }
+                Expr::Match(m) => {
+                    found |= m.arms.iter().any(|a| has_loop_exit(&a.body));
+                }
+                Expr::UnsafeBlock(u) => found |= has_loop_exit(&u.stmts),
+                Expr::TaskBlock(t) => found |= has_loop_exit(&t.stmts),
+                _ => {}
+            });
+            found
+        }
+        has_loop_exit(stmts)
+    }
+
     /// The names of `pattern`, in a `match` on the reference `scrutinee`, are references into
     /// the same value. So each one holds what `scrutinee` holds, as after `let x = scrutinee`.
     fn hold_what_the_matched_reference_holds(&mut self, pattern: &Pattern, scrutinee: &Expr) {
@@ -1257,11 +1303,12 @@ impl<'a> TypeChecker<'a> {
         pattern_names(pattern, &mut bound);
         let provenance = self.ref_provenance_of(scrutinee);
         let store_target = self.store_target_of(scrutinee);
+        let root = Self::place_root_through(scrutinee).map(|(r, _)| r);
         for name in bound {
-            if let Expr::Identifier(from) = scrutinee {
+            if let Some(from) = &root {
                 self.borrow
-                    .copy_borrows(from.name.as_ref(), name.as_ref(), self.scopes.len());
-                self.reborrow_mut_variable(from.name.as_ref(), name.as_ref());
+                    .copy_borrows_through(from.as_ref(), name.as_ref(), self.scopes.len());
+                self.reborrow_mut_variable(from.as_ref(), name.as_ref());
             }
             match provenance {
                 Some(p) => self.borrow.ref_provenance.insert(name.clone(), p),
@@ -1271,6 +1318,58 @@ impl<'a> TypeChecker<'a> {
                 Some(t) => self.borrow.store_targets.insert(name.clone(), t),
                 None => self.borrow.store_targets.remove(name.as_ref()),
             };
+        }
+    }
+
+    /// By-value `match`: each bound payload name whose type can hold a reference keeps the
+    /// borrows held by the matched value.
+    fn hold_what_the_matched_value_holds(
+        &mut self,
+        pattern: &Pattern,
+        scrutinee: &Expr,
+        scrutinee_borrows: &[(crate::symbol::Symbol, crate::hir::env::BorrowRecord)],
+    ) {
+        if self.speculating {
+            return;
+        }
+        let mut bound = Vec::new();
+        pattern_names(pattern, &mut bound);
+        let depth = self.scopes.len();
+        let mut sources = Self::value_variables(scrutinee);
+        if let Some((root, _)) = Self::place_root_through(scrutinee) {
+            if !sources.contains(&root) {
+                sources.push(root);
+            }
+        }
+        for name in bound {
+            let Some(ty) = self.lookup(name.as_ref()).map(|(t, _)| t.clone()) else {
+                continue;
+            };
+            if !self.type_can_hold_reference(&ty) {
+                continue;
+            }
+            for from in &sources {
+                if from != &name {
+                    self.borrow
+                        .copy_borrows_through(from.as_ref(), name.as_ref(), depth);
+                    if matches!(ty, Type::Borrow { is_mut: true, .. }) {
+                        self.reborrow_mut_variable(from.as_ref(), name.as_ref());
+                    }
+                }
+            }
+            for (base, record) in scrutinee_borrows {
+                if base != &name {
+                    self.borrow.record(
+                        base,
+                        crate::hir::env::BorrowRecord {
+                            borrower_name: Some(name.to_string()),
+                            scope_depth: depth,
+                            carried_from: None,
+                            ..record.clone()
+                        },
+                    );
+                }
+            }
         }
     }
 
@@ -1490,6 +1589,7 @@ impl<'a> TypeChecker<'a> {
                 // Matching a variable, or what a reference points at, reads it: only an arm
                 // that binds a value which has to move moves it (below). Any other scrutinee
                 // is a value the match takes.
+                let overwritten = self.borrow.overwritten_on_branch.take();
                 let place = matches!(**match_expr, Expr::Identifier(_) | Expr::Dereference(_));
                 let mut arm_uses = std::collections::HashSet::new();
                 for arm in arms.iter() {
@@ -1502,6 +1602,7 @@ impl<'a> TypeChecker<'a> {
                     }
                     arm_uses.extend(uses);
                 }
+                let borrows_before_scrutinee = self.borrow.snapshot();
                 let expr_ty = self.check_head_of_branches(arm_uses, |c| {
                     if place {
                         c.check_expr_type_flag(match_expr, false)
@@ -1509,6 +1610,15 @@ impl<'a> TypeChecker<'a> {
                         c.check_expr_type(match_expr)
                     }
                 });
+                let scrutinee_borrows: Vec<_> = if self.speculating {
+                    Vec::new()
+                } else {
+                    self.borrow
+                        .added_copies_since(&borrows_before_scrutinee)
+                        .into_iter()
+                        .filter(|(_, r)| r.borrower_name.is_none())
+                        .collect()
+                };
                 // A `match` on a reference moves nothing. Its names are parts of a value that
                 // someone else owns, and so are the names of a `match` on one of them.
                 self.warn_wait_again_after_cancel(&expr_ty, arms);
@@ -1623,6 +1733,21 @@ impl<'a> TypeChecker<'a> {
                         // `match *p` takes nothing: through a reference the move is refused
                         // (E4008), and through a raw pointer the value stays with its owner.
                         takes_value = matches!(**match_expr, Expr::Identifier(_));
+                    }
+                    if !*binds_references {
+                        self.hold_what_the_matched_value_holds(
+                            &arm.pattern,
+                            match_expr,
+                            &scrutinee_borrows,
+                        );
+                    }
+                    if !self.speculating {
+                        if let Some(name) = overwritten
+                            .as_ref()
+                            .filter(|n| !Self::branch_reads_or_exits(&arm.body, n))
+                        {
+                            self.borrow.end_reassigned_borrows(name, false);
+                        }
                     }
                     if takes_value && !self.speculating {
                         if self.drops_rewriting() {

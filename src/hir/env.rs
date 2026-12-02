@@ -636,21 +636,31 @@ pub struct BorrowRecord {
 pub(crate) enum AssignmentTarget {
     #[default]
     None,
-    BorrowHolder(crate::symbol::Symbol),
+    BorrowHolder {
+        name: crate::symbol::Symbol,
+        depth: usize,
+    },
     ValueOnly(crate::symbol::Symbol),
 }
 
 impl AssignmentTarget {
     pub(crate) fn name(&self) -> Option<&str> {
         match self {
-            Self::BorrowHolder(name) | Self::ValueOnly(name) => Some(name),
+            Self::BorrowHolder { name, .. } | Self::ValueOnly(name) => Some(name),
             Self::None => None,
         }
     }
 
     pub(crate) fn borrower(&self) -> Option<crate::symbol::Symbol> {
         match self {
-            Self::BorrowHolder(name) => Some(name.clone()),
+            Self::BorrowHolder { name, .. } => Some(name.clone()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn depth_for(&self, holder: &str) -> Option<usize> {
+        match self {
+            Self::BorrowHolder { name, depth } if name.as_ref() == holder => Some(*depth),
             _ => None,
         }
     }
@@ -1106,8 +1116,19 @@ impl<'a> TypeChecker<'a> {
         declared.max(pending)
     }
 
+    pub(crate) fn declared_holder_depth(&self, name: &str) -> Option<usize> {
+        self.scopes
+            .iter()
+            .rposition(|s| s.contains_key(name))
+            .map(|i| i + 1)
+    }
+
     pub(crate) fn borrow_holder_depth(&self, name: &str) -> usize {
-        Self::holder_depth(&self.scopes, &self.pending_lets, name).unwrap_or(self.scopes.len())
+        if let Some(depth) = self.current_assignment_target.depth_for(name) {
+            return depth;
+        }
+        self.declared_holder_depth(name)
+            .unwrap_or_else(|| self.scopes.len())
     }
 
     /// Before an expression statement: keeps the borrow table to put back after it, for

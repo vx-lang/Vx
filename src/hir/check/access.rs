@@ -2347,17 +2347,12 @@ impl<'a> TypeChecker<'a> {
     /// pointer has no borrows to track.
     pub(crate) fn reborrow_base_and_path(&self, e: &Expr) -> Option<(String, Vec<String>)> {
         match e {
-            Expr::Dereference(d) => match &*d.expr {
-                Expr::Identifier(id)
-                    if matches!(
-                        self.lookup(id.name.as_ref()).map(|(t, _)| t),
-                        Some(Type::Borrow { .. })
-                    ) =>
-                {
-                    Some((id.name.to_string(), Vec::new()))
-                }
-                _ => None,
-            },
+            Expr::Dereference(d)
+                if matches!(self.check_expr_type_probe(&d.expr), Type::Borrow { .. }) =>
+            {
+                Self::extract_base_and_path(&d.expr)
+                    .or_else(|| self.reborrow_base_and_path(&d.expr))
+            }
             Expr::MemberAccess(m) => {
                 let (root, mut path) = self.reborrow_base_and_path(&m.base)?;
                 path.push(m.member.to_string());
