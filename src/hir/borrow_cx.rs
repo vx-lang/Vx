@@ -236,9 +236,10 @@ impl BorrowCx {
     /// Whether the borrow that the previous pass of the loop with body block `root` left in
     /// `name` may still be read. It is, unless `name` gets a new value before any read: later
     /// in this pass, or in the next pass before the statement being checked. A statement that
-    /// reads `name` anywhere counts as a read, so a branch is never missed.
+    /// reads `name` anywhere counts as a read, so a branch is never missed. The caller reads
+    /// a parameter in `held_until_return` after the function returns.
     fn carried_borrow_live(&self, name: &str, root: usize) -> bool {
-        if self.is_running_task(name) {
+        if self.is_running_task(name) || self.held_until_return.contains(name) {
             return true;
         }
         let decide = |block: &BlockUses, from: usize, to: usize| -> Option<bool> {

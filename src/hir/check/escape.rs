@@ -609,7 +609,7 @@ impl<'a> TypeChecker<'a> {
     /// Can a value of this type write a reference somewhere: does it hold a `&mut` to
     /// something that can hold a reference? A raw pointer is left out, as in
     /// `type_can_hold_reference`, and so is a type parameter.
-    fn type_can_write_reference(&self, ty: &Type) -> bool {
+    pub(crate) fn type_can_write_reference(&self, ty: &Type) -> bool {
         self.type_can_write_reference_in(ty, &mut std::collections::HashSet::new())
     }
 
