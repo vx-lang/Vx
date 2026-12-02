@@ -8,7 +8,7 @@
 // Each loop below makes a call that cannot store a reference to a variable from before the loop.
 // So the next pass can change that variable, and the loop compiles. The value is a number, the
 // parameter says `!keeps`, `h` is passed as `&h` or to `&self`, or the `&mut` points at a
-// `Vec<i64>`.
+// `Vec<i64>`. In the last loop, `h` keeps a reference into `w`, and `v` only gives the index.
 //
 // RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 // RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
@@ -20,6 +20,7 @@
 // CHECK-NEXT: {{^}}a method that takes &self: 15{{$}}
 // CHECK-NEXT: {{^}}a method whose parameter says !keeps: 15{{$}}
 // CHECK-NEXT: {{^}}a push into a &mut Vec<i64>: 5{{$}}
+// CHECK-NEXT: {{^}}an index from a method call: 4{{$}}
 import std::vec;
 
 struct Holder {
@@ -40,6 +41,11 @@ fn add_without_keeping(h : &mut Holder, x : &i64) -> i64 ensures !keeps(x) {
 fn keep_in(out : &mut Holder, h : &Holder, x : &i64) -> i64 {
   out.r = x;
   return *h.r + *x;
+}
+
+fn keep(h : &mut Holder, x : &i64) -> bool {
+  h.r = x;
+  return true;
 }
 
 fn mark(seen : &mut Vec<i64>, x : i64, log : &mut Vec<i64>) -> bool {
@@ -174,6 +180,25 @@ fn a_push_into_a_mut_vec_of_numbers(out : &mut Vec<i64>, v : &mut Vec<i64>) -> i
   return out.get(0);
 }
 
+fn an_index_from_a_method_call() -> i64 {
+  let mut v = one();
+  let mut w = Vec<i64>::new();
+  let mut k = 0i64;
+  for j in 0..5 {
+    w.push(k);
+    k = k + 1i64;
+  }
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    v.push(6i64);
+    keep(&mut h, w.get_ref(v.len()));
+  }
+  return *h.r;
+}
+
 fn main() -> i32 {
   println!("a number from a function call: {}", a_number_from_a_function_call());
   println!("a number from a method call: {}", a_number_from_a_method_call());
@@ -186,5 +211,6 @@ fn main() -> i32 {
   let mut out = Vec<i64>::new();
   let mut v = one();
   println!("a push into a &mut Vec<i64>: {}", a_push_into_a_mut_vec_of_numbers(&mut out, &mut v));
+  println!("an index from a method call: {}", an_index_from_a_method_call());
   return 0;
 }
