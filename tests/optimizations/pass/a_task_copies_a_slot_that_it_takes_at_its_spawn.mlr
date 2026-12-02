@@ -1,4 +1,4 @@
-// RUN: vx-opt %s --pass-pipeline="builtin.module(convert-vx-to-standard)" | FileCheck %s
+// RUN: vx-opt %s --pass-pipeline="builtin.module(convert-vx-to-standard)" | FileCheck %s --implicit-check-not=take_at_spawn
 
 // A loop starts a task in each pass. The task reads a field of a struct of its pass. The loop
 // gives the struct's slot a new value in each pass, so the `spawn` must copy the slot: the task
@@ -19,7 +19,6 @@ module {
   // CHECK: %[[OWN:.*]] = llvm.alloca %{{.*}} x !llvm.struct<(i64, i64)>
   // CHECK: llvm.store %[[COPY]], %[[OWN]]
   // CHECK: llvm.getelementptr %[[OWN]][0, 0]
-  // CHECK-NOT: vx.take_at_spawn
   func.func @main() {
     vx.spawn topology(10) {
       %c0 = arith.constant 0 : i64
