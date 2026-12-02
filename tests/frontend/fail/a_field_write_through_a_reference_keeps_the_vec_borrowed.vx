@@ -1,0 +1,76 @@
+// A reference stored in a field stays live while the holder can still use it.
+// RUN: not vxc --emit-mlir %s 2>&1 | FileCheck %s --implicit-check-not=Error
+
+import std::vec;
+
+struct Holder {
+  r : &i64,
+}
+
+fn _write_through_a_local(v : &mut Vec<i64>) -> void {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let hr = &mut h;
+  hr.r = v.get_ref(0);
+  for k in 0..100 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+  }
+  let _saved = h.r;
+}
+
+fn _write_to_either_holder(v : &mut Vec<i64>, choose_left : bool) -> void {
+  let zero = 0i64;
+  let mut left = Holder {
+    r : &zero
+  };
+  let mut right = Holder {
+    r : &zero
+  };
+  let dest = if choose_left {
+    &mut left
+  } else {
+    &mut right
+  };
+  let saved = v.get_ref(0);
+  dest.r = saved;
+  if choose_left {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    let _saved = left.r;
+  } else {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    let _saved = right.r;
+  }
+}
+
+fn _copy_a_field_through_a_reborrow(v : &mut Vec<i64>) -> void {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let source = Holder {
+    r : v.get_ref(0)
+  };
+  let hr = &mut h;
+  let dest = &mut *hr;
+  (*dest).r = source.r;
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  let _saved = h.r;
+}
+
+fn _write_to_the_callers_holder(h : &mut Holder, v : &mut Vec<i64>) -> void {
+  let dest = &mut *h;
+  dest.r = v.get_ref(0);
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+}
+
+// CHECK: 5 error(s) emitted
+fn main() -> i32 {
+  return 0;
+}
