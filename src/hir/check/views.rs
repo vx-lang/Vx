@@ -18,17 +18,15 @@
 
 use super::super::*;
 use crate::hir::env::RefProvenance;
+use std::collections::HashMap;
 
-/// What a view borrows: each tensor it may point into, with the path inside it, and where
-/// those tensors live (`None` when the checker cannot tell). A view chosen by an `if` or a
-/// `match` may point into any of several tensors.
 #[derive(Clone)]
 pub(crate) struct View {
-    pub(crate) owners: Vec<(String, Vec<String>)>,
+    pub(crate) owners: Vec<(String, usize, Vec<String>)>,
     /// The tensors behind a reference among `owners`: `q` for `rq[1]` with `rq = &q`. The
     /// view keeps them borrowed too, but conflicts are checked on the reference, which
     /// already holds its own borrow of them.
-    pub(crate) behind: Vec<(String, Vec<String>)>,
+    pub(crate) behind: Vec<(String, usize, Vec<String>)>,
     pub(crate) provenance: Option<RefProvenance>,
 }
 
@@ -83,7 +81,10 @@ impl<'a> TypeChecker<'a> {
             return None;
         }
         match expr {
-            Expr::Identifier(id) => self.borrow.views.get(id.name.as_ref()).cloned(),
+            Expr::Identifier(id) => {
+                let depth = self.holder_scope_depth(id.name.as_ref());
+                self.borrow.views.get(&(id.name.clone(), depth)).cloned()
+            }
             Expr::IndexAccess(_) | Expr::MemberAccess(_) => {
                 let (root, path) = Self::extract_base_and_path(expr)?;
                 Some(self.view_into(root, path))
@@ -125,10 +126,11 @@ impl<'a> TypeChecker<'a> {
     /// A view of `path` inside the variable `root`. When `root` is itself a view, or a
     /// reference, the view borrows what `root` borrows.
     fn view_into(&self, root: String, path: Vec<String>) -> View {
-        if let Some(outer) = self.borrow.views.get(root.as_str()) {
-            let extend = |list: &[(String, Vec<String>)]| {
+        let root_depth = self.holder_scope_depth(&root);
+        if let Some(outer) = self.borrow.views.get(&(root.as_str().into(), root_depth)) {
+            let extend = |list: &[(String, usize, Vec<String>)]| {
                 list.iter()
-                    .map(|(o, p)| (o.clone(), joined_path(p, &path)))
+                    .map(|(o, d, p)| (o.clone(), *d, joined_path(p, &path)))
                     .collect()
             };
             return View {
@@ -147,12 +149,12 @@ impl<'a> TypeChecker<'a> {
             // `rq`'s last use.
             let behind = self
                 .borrow
-                .borrowed_by(&root)
+                .borrowed_by(&root, root_depth)
                 .into_iter()
-                .map(|(o, p)| (o, joined_path(&p, &path)))
+                .map(|(o, d, p)| (o, d, joined_path(&p, &path)))
                 .collect();
             return View {
-                owners: vec![(root, path)],
+                owners: vec![(root, root_depth, path)],
                 behind,
                 provenance,
             };
@@ -164,70 +166,128 @@ impl<'a> TypeChecker<'a> {
             None => Some(RefProvenance::Local(self.current_scope_depth() + 1)),
         };
         View {
-            owners: vec![(root, path)],
+            owners: vec![(root, root_depth, path)],
             behind: Vec::new(),
             provenance,
         }
     }
 
-    /// `let name = expr`: when `expr` is a view, record that `name` borrows each tensor it
-    /// may point into, mutably when `name` is declared `mut`. A closure that uses a view
-    /// borrows what the view borrows, for as long as the closure is used.
+    pub(crate) fn closure_capture_depths(
+        &self,
+        expr: &Expr,
+    ) -> HashMap<crate::symbol::Symbol, usize> {
+        let mut depths = HashMap::new();
+        let Expr::StructInit(s) = expr else {
+            return depths;
+        };
+        if !s.name.starts_with("Closure_") {
+            return depths;
+        }
+        for (_, field) in &s.fields {
+            let id = match field {
+                Expr::Identifier(id) => id,
+                Expr::Borrow(b) => match &*b.expr {
+                    Expr::Identifier(id) => id,
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            depths.insert(id.name.clone(), self.holder_scope_depth(id.name.as_ref()));
+        }
+        depths
+    }
+
     pub(crate) fn bind_view(
         &mut self,
         name: &str,
         is_mut: bool,
         expr: &Expr,
-        ty: &Type,
+        pre_view: Option<View>,
+        capture_depths: &HashMap<crate::symbol::Symbol, usize>,
         span: &crate::syntax::Span,
     ) {
         if self.speculating {
             return;
         }
-        self.borrow.views.remove(name);
+        let current_depth = self.scopes.len();
+        let prev_view = self.borrow.views.remove(&(name.into(), current_depth));
         if let Expr::StructInit(s) = expr {
             if s.name.starts_with("Closure_") {
                 for (_, field) in &s.fields {
-                    let Expr::Identifier(id) = field else {
-                        continue;
+                    let (id, by_value) = match field {
+                        Expr::Identifier(id) => (id, true),
+                        Expr::Borrow(b) => match &*b.expr {
+                            Expr::Identifier(id) => (id, false),
+                            _ => continue,
+                        },
+                        _ => continue,
                     };
-                    // A captured reference: the closure holds what it borrows.
+                    let from_depth = capture_depths
+                        .get(&id.name)
+                        .copied()
+                        .unwrap_or_else(|| self.holder_scope_depth(id.name.as_ref()));
                     self.borrow
-                        .copy_borrows(id.name.as_ref(), name, self.scopes.len());
-                    let Some(view) = self.borrow.views.get(id.name.as_ref()).cloned() else {
+                        .copy_borrows(id.name.as_ref(), from_depth, name, current_depth);
+                    if !by_value {
+                        continue;
+                    }
+                    let view = if id.name.as_ref() == name && from_depth == current_depth {
+                        prev_view.clone()
+                    } else {
+                        self.borrow
+                            .views
+                            .get(&(id.name.clone(), from_depth))
+                            .cloned()
+                    };
+                    let Some(view) = view else {
                         continue;
                     };
-                    let view_is_mut = self.is_mutable(id.name.as_ref());
+                    let view_is_mut = self
+                        .borrow
+                        .mutable_vars
+                        .get(from_depth.saturating_sub(1))
+                        .is_some_and(|m| m.contains(id.name.as_ref()));
                     self.borrow_for_view(name, &view, view_is_mut, span);
                 }
                 return;
             }
         }
-        let Some(view) = self.view_of(expr, ty) else {
+        let Some(view) = pre_view else {
             self.borrow.view_owners_by_let.remove(span);
             return;
         };
-        let owners = view.owners.iter().map(|(owner, _)| owner.clone()).collect();
+        let owners = view
+            .owners
+            .iter()
+            .map(|(owner, _, _)| owner.clone())
+            .collect();
         self.borrow.view_owners_by_let.insert(*span, owners);
         if let Some(RefProvenance::Local(depth)) = view.provenance {
             if depth > self.current_scope_depth() {
                 self.report_block_escape(name, depth, span);
             }
         }
-        for (owner, _) in &view.owners {
-            let through_reference = matches!(
-                self.lookup(owner).map(|(t, _)| t),
-                Some(t) if Self::is_ref_type(t)
-            );
-            if is_mut && !through_reference && self.lookup(owner).is_some() {
+        for (owner, owner_depth, _) in &view.owners {
+            let owner_ty = self
+                .scopes
+                .get(owner_depth.saturating_sub(1))
+                .and_then(|s| s.get(owner.as_str()))
+                .map(|(t, _)| t);
+            let through_reference = owner_ty.is_some_and(Self::is_ref_type);
+            let owner_is_mut = self
+                .borrow
+                .mutable_vars
+                .get(owner_depth.saturating_sub(1))
+                .is_some_and(|m| m.contains(owner.as_str()));
+            if is_mut && !through_reference && owner_ty.is_some() {
                 self.changed_vars.insert(owner.to_string());
-                if !self.is_mutable(owner) {
+                if !owner_is_mut {
                     self.report_read_only(owner, "a view of it cannot be declared `mut`", span);
                 }
             }
         }
         self.borrow_for_view(name, &view, is_mut, span);
-        self.borrow.views.insert(name.into(), view);
+        self.borrow.views.insert((name.into(), current_depth), view);
     }
 
     /// Record that `borrower` borrows each tensor `view` may point into.
@@ -238,12 +298,13 @@ impl<'a> TypeChecker<'a> {
         is_mut: bool,
         span: &crate::syntax::Span,
     ) {
-        for (owner, path) in &view.owners {
-            self.check_borrow_conflicts(owner, path, is_mut, span);
+        for (owner, owner_depth, path) in &view.owners {
+            self.check_borrow_conflicts_at(owner, *owner_depth, path, is_mut, span);
         }
-        for (owner, path) in view.owners.iter().chain(&view.behind) {
+        for (owner, owner_depth, path) in view.owners.iter().chain(&view.behind) {
             self.borrow.record(
                 owner,
+                *owner_depth,
                 BorrowRecord {
                     carried_from: None,
                     is_mut,
