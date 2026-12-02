@@ -3051,8 +3051,55 @@ impl<'r> Lowerer<'r> {
                         _ => None,
                     }
                 }),
+            // A value if: the type of a branch's trailing expression. A name the branch itself
+            // bound (let q = v.get_ref(0); q) is typed from that let's initializer, because q
+            // is not in ast_types until the branch is lowered. Without this, let s = if c {
+            // let q = v.get_ref(0); q } else { .. }; return *s has no type for s, and
+            // lower_ptr_deref declines. (#4471)
+            Expr::If(iff) => self.infer_ast_type_if(iff),
             _ => None,
         }
+    }
+
+    /// The type of a value if: its then branch, or its else branch when the then branch
+    /// gives none. A comptime if uses the branch the checker kept.
+    fn infer_ast_type_if(&self, iff: &crate::syntax::IfExpr) -> Option<Type> {
+        if let Some(block) = comptime_survivor(iff) {
+            return self.infer_ast_type_block(block);
+        }
+        self.infer_ast_type_block(&iff.then_block).or_else(|| {
+            iff.else_block
+                .as_deref()
+                .and_then(|b| self.infer_ast_type_block(b))
+        })
+    }
+
+    /// The type of a block's trailing semicolon-less value. A trailing name the block bound is
+    /// typed from that let's annotation or initializer, not from ast_types.
+    fn infer_ast_type_block(&self, stmts: &[Statement]) -> Option<Type> {
+        match stmts.last()? {
+            Statement::ExprStmt(es) if !es.has_semi => {
+                if let Expr::Identifier(id) = &es.expr {
+                    if let Some(ty) = self.infer_ast_type_block_let(&id.name, stmts) {
+                        return Some(ty);
+                    }
+                }
+                self.infer_ast_type(&es.expr)
+            }
+            _ => None,
+        }
+    }
+
+    /// The type of a let in stmts that binds name. A later let of the same name wins.
+    fn infer_ast_type_block_let(&self, name: &Symbol, stmts: &[Statement]) -> Option<Type> {
+        for s in stmts.iter().rev() {
+            if let Statement::LetDecl(l) = s {
+                if l.name == *name {
+                    return l.ty_ann.clone().or_else(|| self.infer_ast_type(&l.expr));
+                }
+            }
+        }
+        None
     }
 
     /// Resolve a member-access base to the `!llvm.ptr` register addressing the aggregate plus its

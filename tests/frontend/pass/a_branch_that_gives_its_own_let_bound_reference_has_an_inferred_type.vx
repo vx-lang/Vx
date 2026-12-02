@@ -1,0 +1,54 @@
+//===- a_branch_that_gives_its_own_let_bound_reference_has_an_inferred_type.vx - Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A branch can bind a reference to its own variable and give it as its value. The flat path
+// must infer that type for the let that takes the branch, so a later read through the
+// reference does not decline. The same program with a written type, or with the reference as
+// the branch value itself, already stayed on the flat path. (#4471)
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=declined
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}5{{$}}
+// CHECK-NEXT: {{^}}5{{$}}
+
+import std::vec;
+
+fn one() -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(5i64);
+  return v;
+}
+
+fn branch_binds_then_gives(c : bool) -> i64 {
+  let v = one();
+  let w = one();
+  let s = if c {
+    let q = v.get_ref(0);
+    q
+  } else {
+    w.get_ref(0)
+  };
+  return *s;
+}
+
+fn branch_gives_the_call(c : bool) -> i64 {
+  let v = one();
+  let w = one();
+  let s = if c {
+    v.get_ref(0)
+  } else {
+    w.get_ref(0)
+  };
+  return *s;
+}
+
+fn main() -> i32 {
+  println!("{}", branch_binds_then_gives(true));
+  println!("{}", branch_gives_the_call(true));
+  return 0;
+}
+
