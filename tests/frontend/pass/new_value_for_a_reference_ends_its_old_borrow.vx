@@ -33,7 +33,6 @@ fn struct_holding_a_reference() -> i32 {
   return *outer.r + x;
 }
 
-// The inner break leaves only the inner loop. Both outer breaks point r away from x.
 fn reassign_before_each_break(early : bool) -> i32 {
   let mut x = 1;
   let y = 2;
@@ -45,7 +44,6 @@ fn reassign_before_each_break(early : bool) -> i32 {
     }
     if early {
       r = &y;
-      // This local r borrows x only until the break.
       let r = &x;
       let _ = *r;
       break;
@@ -68,7 +66,6 @@ fn last_read_before_x_changes(early : bool) -> i32 {
     r = &y;
     break;
   }
-  // On the early path r still borrows x until this read.
   let value = *r;
   x = 5;
   return value + x;

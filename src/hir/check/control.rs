@@ -516,7 +516,7 @@ impl<'a> TypeChecker<'a> {
                 expr: Expr::Match(m),
                 ..
             }) => {
-                !match_can_miss(&m.arms)
+                !match_has_only_non_bool_literal_arms(&m.arms)
                     && m.arms.iter().all(|a| self.no_path_reaches_the_end(&a.body))
             }
             Statement::ExprStmt(ExprStmtStmt {
@@ -650,7 +650,9 @@ impl<'a> TypeChecker<'a> {
         let marks_before = self.moved_snapshot();
         // The same for borrows: the `else` branch does not see what the `then` branch borrowed,
         // and still sees what the `then` branch ended.
-        let borrows_before = self.borrow.scoped_borrows(None);
+        let borrows_before = self
+            .borrow
+            .scoped_borrows(crate::hir::borrow_cx::BorrowScopeView::CurrentScope);
         // The prover's facts follow the paths: the `then` branch knows the condition and the
         // `else` branch its negation, and what a branch learns ends with it.
         let facts_before = self.consteval.constraints.len();
@@ -1545,7 +1547,9 @@ impl<'a> TypeChecker<'a> {
                 // Each arm starts from the moves made before the `match`; afterwards a
                 // variable is moved if an arm that reaches the following code moved it.
                 let marks_before = self.moved_snapshot();
-                let borrows_before = self.borrow.scoped_borrows(None);
+                let borrows_before = self
+                    .borrow
+                    .scoped_borrows(crate::hir::borrow_cx::BorrowScopeView::CurrentScope);
                 let mut arm_borrows = Vec::new();
                 let mut joined: Option<Vec<std::collections::HashSet<String>>> = None;
                 // Each arm starts from the facts before the `match`, and the arms join after it.
@@ -1724,7 +1728,7 @@ impl<'a> TypeChecker<'a> {
                     None => match_ty = literal_ty,
                 }
                 self.restore_moved(joined.unwrap_or(marks_before));
-                if !match_can_miss(arms) {
+                if !match_has_only_non_bool_literal_arms(arms) {
                     self.borrow.restore_scoped(&[]);
                 }
                 self.borrow.join_scoped(arm_borrows);
@@ -2389,9 +2393,7 @@ fn is_a_condition(e: &Expr) -> bool {
     }
 }
 
-/// Only a match on literals other than booleans can legally omit a case.
-/// Boolean and enum matches must cover every case, even in statement position.
-fn match_can_miss(arms: &[crate::syntax::MatchArm]) -> bool {
+fn match_has_only_non_bool_literal_arms(arms: &[crate::syntax::MatchArm]) -> bool {
     arms.iter()
         .all(|arm| matches!(&arm.pattern, Pattern::Literal(lit) if bool_literal(lit).is_none()))
 }

@@ -17,11 +17,9 @@ fn choose(first : bool, second : bool) -> i64 {
   let mut r = v.get_ref(0);
   loop {
     if first {
-      // r still points into v.
       break;
     }
     r = &middle;
-    // r borrows the outer middle even while this name hides it.
     let middle = 0i64;
     match second {
       true => {
@@ -30,7 +28,6 @@ fn choose(first : bool, second : bool) -> i64 {
       }
       false => {}
     }
-    // Only the false arm reaches this break with r still borrowing middle.
     break;
   }
   for _ in 0..1 {

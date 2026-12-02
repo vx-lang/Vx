@@ -815,36 +815,39 @@ fn loop_has_jump(stmts: &[Statement], jump: fn(&Statement) -> bool) -> bool {
     stmts.iter().any(|s| match s {
         _ if jump(s) => true,
         Statement::Loop(_) => false,
-        Statement::ForLoop(f) => holds_a_jump(&f.iterable, jump),
+        Statement::ForLoop(f) => expr_contains_jump_at_any_depth(&f.iterable, jump),
         Statement::ExprStmt(ExprStmtStmt { expr, .. }) => match expr {
             Expr::If(i) => {
-                holds_a_jump(&i.cond, jump)
+                expr_contains_jump_at_any_depth(&i.cond, jump)
                     || loop_has_jump(&i.then_block, jump)
                     || i.else_block
                         .as_deref()
                         .is_some_and(|b| loop_has_jump(b, jump))
             }
             Expr::Match(m) => {
-                holds_a_jump(&m.expr, jump) || m.arms.iter().any(|a| loop_has_jump(&a.body, jump))
+                expr_contains_jump_at_any_depth(&m.expr, jump)
+                    || m.arms.iter().any(|a| loop_has_jump(&a.body, jump))
             }
             Expr::UnsafeBlock(UnsafeBlockExpr { stmts, ret, .. })
             | Expr::TaskBlock(TaskBlockExpr { stmts, ret, .. }) => {
-                loop_has_jump(stmts, jump) || ret.as_deref().is_some_and(|e| holds_a_jump(e, jump))
+                loop_has_jump(stmts, jump)
+                    || ret
+                        .as_deref()
+                        .is_some_and(|e| expr_contains_jump_at_any_depth(e, jump))
             }
-            e => holds_a_jump(e, jump),
+            e => expr_contains_jump_at_any_depth(e, jump),
         },
         other => {
             let mut found = false;
             visit_exprs(std::slice::from_ref(other), &mut |e| {
-                found |= holds_a_jump(e, jump)
+                found |= expr_contains_jump_at_any_depth(e, jump)
             });
             found
         }
     })
 }
 
-/// A jump deep inside an expression also counts when it belongs to a nested loop.
-fn holds_a_jump(e: &Expr, jump: fn(&Statement) -> bool) -> bool {
+fn expr_contains_jump_at_any_depth(e: &Expr, jump: fn(&Statement) -> bool) -> bool {
     let mut found = false;
     visit_expr(e, &mut |e| {
         let blocks: Vec<&[Statement]> = match e {

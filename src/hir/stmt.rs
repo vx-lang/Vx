@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use super::*;
 
 use crate::hir;
-use crate::hir::borrow_cx::{BlockUses, LoopEdge, ScopedBorrow};
+use crate::hir::borrow_cx::{BlockUses, BorrowScopeView, LoopEdge, ScopedBorrow};
 
 /// Facts lowered for the current function. Goals only modify a copy of the prover.
 pub(crate) struct ProofCache {
@@ -364,9 +364,6 @@ impl<'a> TypeChecker<'a> {
         self.borrow.exit_block();
     }
 
-    /// The borrows that one pass of a loop body may leave for the next: `r = &x` or
-    /// `r = x.get_ref(i)` anywhere in the body, where `r` and `x` are declared before the loop.
-    /// A body that ends in `break` or `return` can start another pass at a `continue`.
     fn carried_borrow_seeds(
         &mut self,
         body: &[Statement],
@@ -479,7 +476,7 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn save_flow_state(&self) -> FlowState {
         FlowState {
             moved: self.moved_snapshot(),
-            borrows: self.borrow.scoped_borrows(None),
+            borrows: self.borrow.scoped_borrows(BorrowScopeView::CurrentScope),
             drops: self.drops_save(),
         }
     }
@@ -1866,7 +1863,6 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Check moves that reach another pass (E4001) and collect the borrows that can leave the loop.
     fn settle_loop_exits(
         &mut self,
         marks_before: Vec<std::collections::HashSet<String>>,
