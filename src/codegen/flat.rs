@@ -4821,7 +4821,7 @@ mod tests {
     #[test]
     fn emits_verifiable_affine_for_loop() {
         // A signed range that nothing leaves is an `affine.for`. The bound `n` is cast to `index`
-        // before the loop, and the loop variable is cast back to `i32`.
+        // before the loop, and the loop variable becomes an i32 without signed overflow.
         let mlir = emit_and_verify(
             "fn sum(n: i32) -> i32 { let mut s = 0; for i in 0..n { s = s + i; } return s; }",
         );
@@ -4830,7 +4830,7 @@ mod tests {
             "{mlir}"
         );
         assert!(mlir.contains("affine.for "), "{mlir}");
-        assert!(mlir.contains(" : index to i32"), "{mlir}");
+        assert!(mlir.contains("overflow<nsw> : i64 to i32"), "{mlir}");
         assert!(!mlir.contains("cf.cond_br "), "{mlir}");
         assert!(!mlir.contains("scf.execute_region"), "{mlir}");
     }

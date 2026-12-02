@@ -13950,6 +13950,23 @@ struct RaiseLoopAccessesPass
 
   void runOnOperation() override {
     func::FuncOp func = getOperation();
+    // An exact signed truncation followed by a cast back to index recovers the
+    // counter. Fold it before raising accesses, so a[i] stays an affine access.
+    unsigned indexBits = DataLayout::closest(func)
+                             .getTypeSizeInBits(IndexType::get(&getContext()))
+                             .getFixedValue();
+    func.walk([&](arith::IndexCastOp cast) {
+      auto trunc = cast.getIn().getDefiningOp<arith::TruncIOp>();
+      if (!trunc || !trunc.hasNoSignedWrap())
+        return;
+      auto wide = trunc.getIn().getDefiningOp<arith::IndexCastOp>();
+      if (wide && isa<IntegerType>(wide.getType()) &&
+          wide.getType().getIntOrFloatBitWidth() >= indexBits &&
+          wide.getIn().getType() == cast.getType()) {
+        cast.replaceAllUsesWith(wide.getIn());
+        cast.erase();
+      }
+    });
     OpPassManager pm(func::FuncOp::getOperationName());
     if (failed(parsePassPipeline("affine-raise-from-memref", pm)) ||
         failed(runPipeline(pm, func))) {
