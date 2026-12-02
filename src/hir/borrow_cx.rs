@@ -117,6 +117,11 @@ pub(crate) struct BlockUses {
 #[derive(Default)]
 pub(crate) struct LoopExits {
     pub(crate) at_break: Option<Vec<HashSet<String>>>,
+    /// The borrows at each `break` that a variable from before the loop holds. They reach the
+    /// code after the loop, even when the rest of the body ends them.
+    pub(crate) borrows_at_break: Vec<(Symbol, BorrowRecord)>,
+    /// The count of scopes outside the loop.
+    pub(crate) outer_depth: usize,
     pub(crate) at_continue: Option<Vec<HashSet<String>>>,
     /// What the function changed before the loop. While the loop is checked, `changed_vars`
     /// holds only what the loop changes.

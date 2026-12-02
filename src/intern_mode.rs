@@ -286,11 +286,13 @@ pub fn take_phases() -> Vec<(&'static str, std::time::Duration)> {
         .collect()
 }
 
-/// One machine-readable line per phase: `phase,<name>,<milliseconds>,<peak MB>`, so a harness
+/// One machine-readable line per phase: `phase,<name>,<milliseconds>,<peak MiB>`, so a harness
 /// can parse a run without scraping the human report.
 ///
-/// The peak is the process's peak resident memory when the phase ended. It never goes down, so
-/// the phase where it jumps is the phase that raised it.
+/// The peak is the process's peak resident memory when the phase ended.
+/// It never decreases between unindented phases, so the phase where it increases is the phase that raised it.
+/// A sub-phase, such as `codegen:lower`, ends before `codegen` ends, but its row comes after the `codegen` row.
+/// A sub-phase can therefore report a lower peak than `codegen`.
 ///
 /// Its caller writes these to stderr, keeping stdout for the MLIR a compile prints.
 pub fn phases_csv() -> String {
@@ -346,9 +348,9 @@ mod tests {
         drop(buffer);
         assert!(
             peak >= BUFFER as u64,
-            "peak {peak} is below the 256 MB buffer"
+            "peak {peak} is below the 256 MiB buffer"
         );
-        assert!(peak < 64 << 30, "peak {peak} is above 64 GB");
+        assert!(peak < 64 << 30, "peak {peak} is above 64 GiB");
     }
 
     /// Every phase name the compiler hands to `timed` has to be declared here, or `record` drops

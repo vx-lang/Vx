@@ -4121,6 +4121,14 @@ impl<'a> TypeChecker<'a> {
         method_func.name = mangled_name.clone().into();
 
         let mangled_sym = crate::symbol::Symbol::from(mangled_name.as_str());
+        let mut receiver = base_ty;
+        while let Type::Borrow { inner, .. } | Type::Ref(inner, _) = receiver {
+            receiver = inner;
+        }
+        self.mono.method_display_names.insert(
+            mangled_sym.clone(),
+            format!("{receiver}::{}", generic_method.name),
+        );
         if !self.env.functions.contains_key(&*mangled_name)
             && !self
                 .mono

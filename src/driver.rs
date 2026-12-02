@@ -2279,11 +2279,12 @@ fn get_optimization_pipeline(
         // makes their loads and stores affine.
         // Fusion and tiling run only where no two buffers can alias; see the pass. Only small
         // functions are inlined, so deeply nested calls do not multiply the code.
+        // `vx-unroll-loops` unrolls only the loops with a constant trip count.
         passes.push("vx-inline".to_string());
         passes.push("canonicalize".to_string());
         passes.push("cse".to_string());
         passes.push(
-            "func.func(vx-linalg-to-affine-loops,vx-raise-loop-accesses,vx-fuse-and-tile-loops,affine-loop-unroll,affine-scalrep)"
+            "func.func(vx-linalg-to-affine-loops,vx-raise-loop-accesses,vx-fuse-and-tile-loops,vx-unroll-loops,affine-scalrep)"
                 .to_string(),
         );
         passes.push("lower-affine".to_string());

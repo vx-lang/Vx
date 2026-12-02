@@ -1064,7 +1064,7 @@ impl<'a> TypeChecker<'a> {
 
     /// The depth to which a borrow held by `name` lasts: one past the innermost scope that
     /// declares `name`, or the depth of a `let` that declares it once its value is checked.
-    fn holder_depth(
+    pub(crate) fn holder_depth(
         scopes: &[HashMap<crate::symbol::Symbol, (Type, Topology)>],
         pending_lets: &[(String, usize)],
         name: &str,
@@ -2470,6 +2470,7 @@ impl<'a> TypeChecker<'a> {
         // made during a probe is not checked again.
         let speculating = std::mem::replace(&mut self.speculating, false);
         self.check_integer_literals_fit(&func.body);
+        self.check_no_write_contract(func);
         self.check_borrow_clauses(func);
         self.check_pointer_clauses(func);
         self.print_proved_borrow_clauses(func);

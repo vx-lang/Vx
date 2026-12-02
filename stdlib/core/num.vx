@@ -2380,7 +2380,9 @@ macro_rules stamp_float {
       }
 
       /// Is this the value that is equal to nothing, itself included?
-      pub fn is_nan(self : $t) -> bool {
+      pub fn is_nan(self : $t) -> bool
+      ensures writes_only()
+      {
         return self != self;
       }
 
@@ -2395,7 +2397,9 @@ macro_rules stamp_float {
       }
 
       /// Is this a real number, rather than an infinity or a NaN?
-      pub fn is_finite(self : $t) -> bool {
+      pub fn is_finite(self : $t) -> bool
+      ensures writes_only()
+      {
         if self.is_nan() {
           return false;
         }
@@ -2405,7 +2409,9 @@ macro_rules stamp_float {
       }
 
       /// Is this an infinity, of either sign?
-      pub fn is_infinite(self : $t) -> bool {
+      pub fn is_infinite(self : $t) -> bool
+      ensures writes_only()
+      {
         if self.is_nan() {
           return false;
         }
