@@ -2640,6 +2640,37 @@ impl<'a> TypeChecker<'a> {
         Self::join_provenances(self.block_value_provenance(stmts))
     }
 
+    /// True when the checker can see into `ty` well enough to decide whether it
+    /// holds a reference. A name it cannot find, such as an alias or `Self`, is
+    /// not visible; the escape gate should treat those as `Unknown`.
+    pub(crate) fn type_is_visible_for_escape(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Struct(name, _) | Type::Enum(name, _) => {
+                let base = name.split('<').next().unwrap_or(name);
+                name.starts_with("Closure")
+                    || self.env.structs.contains_key(base)
+                    || self
+                        .mono
+                        .generated_structs
+                        .iter()
+                        .any(|s| s.name.as_ref() == base)
+                    || self.env.enums.contains_key(base)
+            }
+            Type::GenericInstance(base, args) => {
+                self.type_is_visible_for_escape(base)
+                    && args.iter().all(|a| self.type_is_visible_for_escape(a))
+            }
+            Type::Pointer(inner, ..)
+            | Type::Pinned(inner, _)
+            | Type::Verified(inner)
+            | Type::Distinct(inner)
+            | Type::DisjointRanges(inner)
+            | Type::Ref(inner, _)
+            | Type::Borrow { inner, .. } => self.type_is_visible_for_escape(inner),
+            _ => true,
+        }
+    }
+
     /// Could a value of type `ty` hold a reference into a stack frame? This is the gate for
     /// the escape checks: a returned `View { r : &i32 }` needs looking at, a returned `i32`
     /// does not.
