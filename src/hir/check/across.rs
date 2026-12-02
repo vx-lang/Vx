@@ -759,19 +759,22 @@ impl Walk<'_> {
             }
             Expr::If(i) => {
                 self.expr(&i.cond, ctx);
-                let branches = || i.then_block.iter().chain(i.else_block.iter().flatten());
-                let around = branches().any(across_lanes::holds_across);
-                // An `if` that cannot jump lets every lane get to the barrier.
-                let mut jumps = false;
-                let stmts: Vec<Statement> = branches().cloned().collect();
-                across_lanes::visit_stmts(&stmts, &mut |s| {
-                    jumps |= matches!(
-                        s,
-                        Statement::Break(_) | Statement::Continue(_) | Statement::Return(_)
-                    );
-                });
-                if Self::stretch_level(ctx) && (around || (ctx.strict_ifs && jumps)) {
-                    self.uniform_around(&i.cond, "this condition", ctx);
+                if Self::stretch_level(ctx) {
+                    let branches = || std::iter::once(&i.then_block).chain(&i.else_block);
+                    let around = branches().flatten().any(across_lanes::holds_across);
+                    // An `if` that cannot jump lets every lane get to the barrier.
+                    let mut jumps = false;
+                    for b in branches() {
+                        across_lanes::visit_stmts(b, &mut |s| {
+                            jumps |= matches!(
+                                s,
+                                Statement::Break(_) | Statement::Continue(_) | Statement::Return(_)
+                            );
+                        });
+                    }
+                    if around || (ctx.strict_ifs && jumps) {
+                        self.uniform_around(&i.cond, "this condition", ctx);
+                    }
                 }
                 let inner = Self::inner(ctx);
                 self.stmts(&i.then_block, &inner);
@@ -808,20 +811,15 @@ impl Walk<'_> {
             // The other expressions hold no statements, but they can hold an expression that
             // does, such as `1 + if c { .. } else { .. }`.
             _ => {
-                let mut subs: Vec<Expr> = Vec::new();
-                crate::syntax::visit_expr(e, &mut |s| {
-                    if !std::ptr::eq(s, e) && holds_statements(s) {
-                        subs.push(s.clone());
+                let mut outermost: Vec<&Expr> = Vec::new();
+                crate::syntax::visit_expr_pruned(e, &mut |s| {
+                    if std::ptr::eq(s, e) || !holds_statements(s) {
+                        return true;
                     }
+                    outermost.push(s);
+                    false
                 });
-                // `visit_expr` also visits what a found expression holds; keep the outermost.
-                let mut seen: Vec<Expr> = Vec::new();
-                for s in subs {
-                    if !seen.iter().any(|o| contains(o, &s)) {
-                        seen.push(s);
-                    }
-                }
-                for s in &seen {
+                for s in outermost {
                     self.expr(s, ctx);
                 }
             }
@@ -1673,11 +1671,4 @@ fn holds_statements(e: &Expr) -> bool {
             | Expr::ComptimeBlock(_)
             | Expr::Closure(_)
     )
-}
-
-/// Whether `inner` is inside `outer`.
-fn contains(outer: &Expr, inner: &Expr) -> bool {
-    let mut found = false;
-    crate::syntax::visit_expr(outer, &mut |e| found |= e == inner);
-    found
 }

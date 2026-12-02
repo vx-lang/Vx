@@ -1,0 +1,188 @@
+//===- a_borrow_in_an_if_condition_ends_before_the_body.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The condition of an `if` or a `while` can borrow `v` to read it. The condition is a `bool`,
+// so the borrow ends before the body runs, and the body can change `v`, as in Rust.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: {{^}}if 2{{$}}
+// CHECK-NEXT: {{^}}else 2{{$}}
+// CHECK-NEXT: {{^}}let 1 2{{$}}
+// CHECK-NEXT: {{^}}clone 2{{$}}
+// CHECK-NEXT: {{^}}while 3{{$}}
+// CHECK-NEXT: {{^}}method 1{{$}}
+// CHECK-NEXT: {{^}}number 0 2{{$}}
+// CHECK-NEXT: {{^}}total 5 2{{$}}
+// CHECK-NEXT: {{^}}pair 5 2{{$}}
+import std::vec;
+
+fn one() -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(5i64);
+  return v;
+}
+
+fn change_in_an_if() -> void {
+  let mut v = one();
+  if *v.get_ref(0) > 0i64 {
+    v.push(6i64);
+  }
+  println!("if {}", v.len());
+}
+
+fn change_in_an_else() -> void {
+  let mut v = one();
+  if *v.get_ref(0) < 0i64 {
+    v.push(6i64);
+  } else {
+    v.push(7i64);
+  }
+  println!("else {}", v.len());
+}
+
+fn change_in_an_if_that_gives_a_let_its_value() -> void {
+  let mut v = one();
+  let x = if *v.get_ref(0) > 0i64 {
+    v.push(6i64);
+    1
+  } else {
+    0
+  };
+  println!("let {} {}", x, v.len());
+}
+
+fn change_after_a_clone_in_the_condition() -> void {
+  let mut v = one();
+  if v.get_ref(0).clone() > 0i64 {
+    v.push(6i64);
+  }
+  println!("clone {}", v.len());
+}
+
+fn change_in_a_while() -> void {
+  let mut v = one();
+  while *v.get_ref(0) > 0i64 && v.len() < 3 {
+    v.push(6i64);
+  }
+  println!("while {}", v.len());
+}
+
+struct Bounds {
+  value : Vec<i64>,
+  lower : Vec<i64>,
+  has_lower : Vec<bool>,
+}
+
+impl Bounds {
+  fn update(self : &mut Bounds, at : i32, to : &i64) -> void {
+    self.value.set(at, *to);
+  }
+
+  fn raise_to_lower(self : &mut Bounds, at : i32) -> void {
+    let to = *self.lower.get_ref(at);
+    if self.has_lower.get(at) && *self.value.get_ref(at) < *self.lower.get_ref(at) {
+      self.update(at, &to);
+    }
+  }
+}
+
+fn change_in_a_method() -> void {
+  let mut b = Bounds {
+    value : Vec<i64>::new(), lower : Vec<i64>::new(), has_lower : Vec<bool>::new()
+  };
+  b.value.push(0i64);
+  b.lower.push(1i64);
+  b.has_lower.push(true);
+  b.raise_to_lower(0);
+  println!("method {}", *b.value.get_ref(0));
+}
+
+struct Holder {
+  r : &i64,
+}
+
+fn is_above(h : &mut Holder, n : i32) -> bool {
+  return n > 0 && *h.r == 0i64;
+}
+
+fn add_to(total : &mut i64, x : &i64) -> bool {
+  *total = *total + *x;
+  return true;
+}
+
+// The call gets a number, and a number carries no reference into `v`.
+fn change_after_a_call_that_gets_a_number() -> void {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  if is_above(&mut h, v.len()) {
+    v.push(6i64);
+  }
+  println!("number {} {}", *h.r, v.len());
+}
+
+// An `i64` cannot hold a reference, so the call stores nothing in `total`.
+fn change_after_a_call_that_cannot_store_a_reference() -> void {
+  let mut v = one();
+  let mut total = 0i64;
+  if add_to(&mut total, v.get_ref(0)) {
+    v.push(6i64);
+  }
+  println!("total {} {}", total, v.len());
+}
+
+struct Pair {
+  a : i64,
+  b : i64,
+}
+
+struct PairHolder {
+  r : &i64,
+  p : Pair,
+}
+
+fn set_pair(h : &mut PairHolder, p : Pair) -> bool {
+  h.p = p;
+  return true;
+}
+
+// A `Pair` holds no reference, so `h` gets no reference into `v` from this call.
+fn copy_through_a_parameter(h : &mut PairHolder, v : &mut Vec<i64>) -> void {
+  set_pair(h, Pair {
+    a : *v.get_ref(0), b : 0i64
+  });
+  v.push(1i64);
+}
+
+fn change_after_a_call_that_gets_a_struct_of_numbers() -> void {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = PairHolder {
+    r : &zero, p : Pair {
+      a : 0i64, b : 0i64
+    }
+  };
+  copy_through_a_parameter(&mut h, &mut v);
+  let copied = h.p.a;
+  println!("pair {} {}", copied, v.len());
+}
+
+fn main() -> i32 {
+  change_in_an_if();
+  change_in_an_else();
+  change_in_an_if_that_gives_a_let_its_value();
+  change_after_a_clone_in_the_condition();
+  change_in_a_while();
+  change_in_a_method();
+  change_after_a_call_that_gets_a_number();
+  change_after_a_call_that_cannot_store_a_reference();
+  change_after_a_call_that_gets_a_struct_of_numbers();
+  return 0;
+}

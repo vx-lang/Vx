@@ -97,6 +97,18 @@ impl String {
     }
   }
 
+  /// A copy of the text of a string literal, as in `String::from_literal("hello")`.
+  ///
+  /// The argument is a string literal, or a `let` without `mut` whose value is a string literal.
+  /// The compiler refuses any other argument (E3074), so a call needs no `unsafe`.
+  pub fn from_literal(literal : *const i8) -> String {
+    let ptr = unsafe { vx_string_from_c_str(literal) };
+    String {
+      ptr:
+      ptr
+    }
+  }
+
   /// A copy of the `n` bytes at `p`, which must be UTF-8. It copies a 0 byte like any other.
   ///
   /// A call in safe code proves that `p` points at `n` bytes that hold values, for example

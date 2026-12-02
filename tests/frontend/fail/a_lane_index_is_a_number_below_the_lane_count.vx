@@ -1,0 +1,29 @@
+//===- a_lane_index_is_a_number_below_the_lane_count.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// The index of a lane is a number written in the program, below the count of lanes, so a read
+// or a write of a lane needs no check when the program runs. `splat(x)` needs to know its vector type, and
+// its value has the type of the lanes.
+
+fn main() -> i32 {
+  let v : <4 x f32> = splat(1.0f32);
+  let i = 2;
+  // CHECK: Error[E3004] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: the index of a lane of <4 x f32> must be a number from 0 to 3, written in the program
+  let _past = v[4];
+  // CHECK: Error[E3004] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: the index of a lane of <4 x f32> must be a number from 0 to 3, written in the program
+  let _variable = v[i];
+  let mut w : <4 x f32> = splat(1.0f32);
+  // CHECK: Error[E3004] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: the index of a lane of <4 x f32> must be a number from 0 to 3, written in the program
+  w[4] = 2.0f32;
+  // CHECK: Error[E3004] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: splat(x) takes one value and needs to know its vector type
+  let _unknown = splat(1.0f32);
+  // CHECK: Error[E3004] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: Type mismatch in splat: <4 x f32> has lanes of f32, and the value is i32
+  let _wrong : <4 x f32> = splat(1);
+  return 0;
+}

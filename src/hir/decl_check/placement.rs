@@ -123,7 +123,7 @@ impl TypeChecker<'_> {
 
     /// Why code cannot run on `top` yet, when it is device 1 or a later device of a declared GPU.
     /// The CUDA runtime gets only device 0 of a declared GPU, and the memory of every device is
-    /// on GPU 0.
+    /// on the GPU of device 0.
     pub(crate) fn device_with_no_gpu(&self, top: &crate::syntax::Topology) -> Option<String> {
         let crate::syntax::Topology::Custom(name, Some(index)) = top else {
             return None;

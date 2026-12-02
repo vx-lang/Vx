@@ -8,7 +8,7 @@
 // `HashMap<K, V>` with three kinds of key: `i64`, `String`, and a struct that borrows its bytes
 // from a `Vec<u8>` and hashes and compares them.
 //
-// - ints: 1000 keys, so the table of 8 slots grows 8 times. `insert` on a key that is there
+// - ints: 1000 keys, so the table of 16 slots grows 7 times. `insert` on a key that is there
 //   gives the old value, 14, and 7 then holds 2010. `get_or_insert` counts each of 0 to 9 99 more
 //   times, so 3 holds 6 + 99. `remove` takes 100 to 109 out. A removed slot stays on the search
 //   path of the keys after it, so each of the 990 keys left is still found. The sum of the values that are left is
