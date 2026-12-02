@@ -17,6 +17,27 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+/// The arch and the OS of a triple, as the comparison of a declared target with the
+/// machine running vxc sees them.
+///
+/// `arm64` and `aarch64` name one machine, and an OS is what its spelling begins
+/// with: `darwin` covers `darwin27` and `macosx`, `linux` covers `linux-gnu`.
+fn triple_arch_and_os(triple: &str) -> (&str, &str) {
+    let mut parts = triple.split('-');
+    let arch = parts.next().unwrap_or("");
+    let arch = if arch == "arm64" { "aarch64" } else { arch };
+    // The OS is the third component, after the arch and the vendor.
+    let os = parts.nth(1).unwrap_or("");
+    let os = if os.starts_with("darwin") || os.starts_with("macosx") {
+        "darwin"
+    } else if os.starts_with("linux") {
+        "linux"
+    } else {
+        os
+    };
+    (arch, os)
+}
+
 /// The target triple of the machine running the compiler, from `llvm-config --host-target`.
 fn host_target_triple() -> Result<String, String> {
     let llvm_config_path =
@@ -585,13 +606,19 @@ pub fn execute_mlir_streams(
 
     if let Some(spec) = target {
         let native = host_target_triple()?;
-        let arch_of =
-            |triple: &str| -> String { triple.split('-').next().unwrap_or("").to_string() };
-        if arch_of(spec.triple) != arch_of(&native) {
+        // The arch and the OS both decide: an aarch64 host file names a machine whose
+        // first component an Apple Silicon Mac shares after `arm64` is read as
+        // `aarch64`, and an Intel Mac shares the arch of a declared x86_64 host -- but
+        // both name an OS the Mac does not run, and a program built for it cannot be
+        // linked or run here.
+        let (declared_arch, declared_os) = triple_arch_and_os(spec.triple);
+        let (native_arch, native_os) = triple_arch_and_os(&native);
+        if declared_arch != native_arch || declared_os != native_os {
             return Err(format!(
-                "the host file declares arch of '{}', but this machine runs {}. Vx cannot \
-                 link or run a program for another machine yet -- that arrives with #4309 \
-                 (cross linking) and #4310 (running under an emulator).",
+                "the host file declares a machine for '{}', but vxc runs on '{}'. Vx cannot \
+                 build a program for another machine yet: it cannot link one for a \
+                 different system, or run one under an emulator. Name a host file that \
+                 describes this machine, or omit --host.",
                 spec.triple, native
             ));
         }
@@ -935,6 +962,25 @@ fn killed_by_signal(status: &std::process::ExitStatus) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The cross-run check compares what a triple *names*, not how it spells it: an
+    /// Apple Silicon Mac and a declared aarch64 Linux host share an arch under two
+    /// spellings, and `darwin27` and `darwin` share an OS.
+    #[test]
+    fn triple_arch_and_os_names_the_machine_a_triple_names() {
+        let (arch, os) = triple_arch_and_os("arm64-apple-darwin27.4.0");
+        assert_eq!(arch, "aarch64");
+        assert_eq!(os, "darwin");
+        let (arch, os) = triple_arch_and_os("aarch64-unknown-linux-gnu");
+        assert_eq!(arch, "aarch64");
+        assert_eq!(os, "linux");
+        let (arch, os) = triple_arch_and_os("x86_64-unknown-linux-gnu");
+        assert_eq!(arch, "x86_64");
+        assert_eq!(os, "linux");
+        let (arch, os) = triple_arch_and_os("x86_64-apple-macosx15.0");
+        assert_eq!(arch, "x86_64");
+        assert_eq!(os, "darwin");
+    }
 
     /// Without the shared library every test that runs a program fails, and each one reports
     /// only a clang error naming a file it has never heard of. This one names the cause.
