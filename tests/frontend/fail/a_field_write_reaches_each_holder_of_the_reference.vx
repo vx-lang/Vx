@@ -1,0 +1,128 @@
+// RUN: not vxc --emit-mlir %s 2>&1 | FileCheck %s --implicit-check-not=Error
+
+import std::vec;
+
+struct Holder {
+  r : &i64,
+}
+
+fn _a_branch_copies_a_reference_the_first_holder_already_has(v : &mut Vec<i64>, fallback : &i64, switch : bool, take_ref : bool) -> void {
+  let mut first = Holder {
+    r : v.get_ref(0)
+  };
+  let mut second = Holder {
+    r : fallback
+  };
+  let mut dest = &mut first;
+  if switch {
+    dest = &mut second;
+  }
+  dest.r = if take_ref {
+    let r = v.get_ref(0);
+    r
+  } else {
+    fallback
+  };
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  let _saved = second.r;
+}
+
+fn _a_match_can_store_the_borrow_in_the_caller(v : &mut Vec<i64>, out : &mut Holder, fallback : &i64, switch : bool, take_ref : bool) -> void {
+  let mut first = Holder {
+    r : v.get_ref(0)
+  };
+  let mut dest = &mut first;
+  if switch {
+    dest = &mut *out;
+  }
+  dest.r = match take_ref {
+    true => {
+      let r = v.get_ref(0); r
+    },
+    _ => {
+      fallback
+    },
+  };
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+}
+
+fn _a_branch_can_repeat_an_earlier_field_write(v : &mut Vec<i64>, fallback : &i64, switch : bool, take_ref : bool) -> void {
+  let mut first = Holder {
+    r : fallback
+  };
+  let mut second = Holder {
+    r : fallback
+  };
+  let mut dest = &mut first;
+  dest.r = v.get_ref(0);
+  if switch {
+    dest = &mut second;
+  }
+  dest.r = if take_ref {
+    v.get_ref(0)
+  } else {
+    fallback
+  };
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  let _saved = second.r;
+}
+
+fn _an_alias_can_write_a_holder_while_its_name_is_hidden(v : &mut Vec<i64>, fallback : &i64, enter : bool) -> void {
+  let mut h = Holder {
+    r : fallback
+  };
+  let dest = &mut h;
+  if enter {
+    let h = 0i64;
+    dest.r = v.get_ref(0);
+    let _inner = h;
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+  }
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  let _outer = h.r;
+}
+
+fn _the_next_pass_can_write_a_reborrowed_local(v : &mut Vec<i64>, fallback : &i64) -> void {
+  let mut first = Holder {
+    r : fallback
+  };
+  let mut second = Holder {
+    r : fallback
+  };
+  let other = &mut second;
+  let mut dest = &mut first;
+  for i in 0..2 {
+    dest.r = v.get_ref(0);
+    if i == 0 {
+      dest = &mut *other;
+    }
+  }
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  let _saved = second.r;
+}
+
+fn _the_next_pass_can_write_the_callers_holder(v : &mut Vec<i64>, out : &mut Holder, fallback : &i64) -> void {
+  let mut first = Holder {
+    r : fallback
+  };
+  let mut dest = &mut first;
+  for i in 0..2 {
+    dest.r = v.get_ref(0);
+    if i == 0 {
+      dest = &mut *out;
+    }
+  }
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+}
+
+// CHECK: 7 error(s) emitted
+fn main() -> i32 {
+  return 0;
+}
