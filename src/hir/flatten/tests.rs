@@ -4380,9 +4380,10 @@ fn enum_payload_loads_keep_indices_out_of_register_operands() {
         .filter(|ins| ins.opcode == Opcode::FieldLoad)
         .map(|ins| (ins.operand2.0, ins.imm))
         .collect();
+    // Two loads: the last arm, `Value::Empty`, is the only variant left, so it tests no tag.
     assert_eq!(
         tags,
-        vec![(0, encode_field_index(0)); 3],
+        vec![(0, encode_field_index(0)); 2],
         "enum tags use an explicit field index without a second register"
     );
     verify_hir_stream(&worker);
