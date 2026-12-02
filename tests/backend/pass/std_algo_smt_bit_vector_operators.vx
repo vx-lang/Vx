@@ -1,0 +1,227 @@
+//===- std_algo_smt_bit_vector_operators.vx - Vx Compiler ---------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `std::algo::smt` gives each operator of QF_BV its SMT-LIB value. The assertions give the names
+// `x`, `y` and `z` constant values through `bvnot`, and each `r` name the value of one operator.
+// An assertion `(= x c)` would fix `x` to `c` before bit-blasting. `(= (bvnot x) c)` fixes nothing,
+// so the values come from the clauses of the gates. The last queries ask the solver to find a
+// value, or to show that none exists.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=error
+import std::algo::smt;
+import std::string;
+import std::vec;
+
+// The bytes of the C string `s`, without its NUL.
+fn bytes_of(s : *const i8) -> Vec<u8> {
+  let mut out = Vec<u8>::new();
+  let mut i = 0;
+  loop {
+    let b = unsafe { s[i] };
+    if b == 0i8 {
+      break;
+    }
+    out.push(b as u8);
+    i += 1;
+  }
+  return out;
+}
+
+// Runs `text` in `s` and prints the answers.
+fn run(s : &mut Session, text : *const i8) -> void {
+  let mut out = String::new();
+  s.run(&bytes_of(text), &mut out);
+  print!("{}", &out);
+}
+
+fn main() -> i32 {
+  let mut s = Session::new();
+  run(&mut s, "(set-logic QF_BV)
+(declare-const x (_ BitVec 8))
+(declare-const y (_ BitVec 8))
+(declare-const z (_ BitVec 6))
+(assert (= (bvnot x) #xf0))
+(assert (= (bvnot y) #xc3))
+(assert (= (bvnot z) #b001001))
+(declare-const r_not (_ BitVec 8))
+(declare-const r_and (_ BitVec 8))
+(declare-const r_or (_ BitVec 8))
+(declare-const r_xor (_ BitVec 8))
+(declare-const r_nand (_ BitVec 8))
+(declare-const r_nor (_ BitVec 8))
+(declare-const r_xnor (_ BitVec 8))
+(declare-const r_neg (_ BitVec 8))
+(declare-const r_add (_ BitVec 8))
+(declare-const r_add3 (_ BitVec 8))
+(declare-const r_sub (_ BitVec 8))
+(declare-const r_mul (_ BitVec 8))
+(assert (= r_not (bvnot x)))
+(assert (= r_and (bvand x y)))
+(assert (= r_or (bvor x y)))
+(assert (= r_xor (bvxor x y)))
+(assert (= r_nand (bvnand x y)))
+(assert (= r_nor (bvnor x y)))
+(assert (= r_xnor (bvxnor x y)))
+(assert (= r_neg (bvneg x)))
+(assert (= r_add (bvadd x y)))
+(assert (= r_add3 (bvadd x y #xf0)))
+(assert (= r_sub (bvsub x y)))
+(assert (= r_mul (bvmul x y)))
+(check-sat)
+(get-value (r_not r_and r_or r_xor r_nand r_nor r_xnor r_neg r_add r_add3 r_sub r_mul))
+");
+  // CHECK: {{^}}sat{{$}}
+  // CHECK-NEXT: {{^}}((r_not #xf0){{$}}
+  // CHECK-NEXT: {{^}} (r_and #x0c){{$}}
+  // CHECK-NEXT: {{^}} (r_or #x3f){{$}}
+  // CHECK-NEXT: {{^}} (r_xor #x33){{$}}
+  // CHECK-NEXT: {{^}} (r_nand #xf3){{$}}
+  // CHECK-NEXT: {{^}} (r_nor #xc0){{$}}
+  // CHECK-NEXT: {{^}} (r_xnor #xcc){{$}}
+  // 0x0f + 0x3c = 0x4b, and 0x4b + 0xf0 = 0x13b, which is 0x3b in 8 bits.
+  // CHECK-NEXT: {{^}} (r_neg #xf1){{$}}
+  // CHECK-NEXT: {{^}} (r_add #x4b){{$}}
+  // CHECK-NEXT: {{^}} (r_add3 #x3b){{$}}
+  // 15 - 60 = -45, which is 0xd3. 15 * 60 = 900 = 0x384, which is 0x84 in 8 bits.
+  // CHECK-NEXT: {{^}} (r_sub #xd3){{$}}
+  // CHECK-NEXT: {{^}} (r_mul #x84)){{$}}
+
+  // 0x3c is 60 as an unsigned number and as a signed one. 0xf0 is 240 unsigned and -16 signed.
+  run(&mut s, "(declare-const c_ult Bool)
+(declare-const c_ule Bool)
+(declare-const c_ugt Bool)
+(declare-const c_uge Bool)
+(declare-const c_slt Bool)
+(declare-const c_sle Bool)
+(declare-const c_sgt Bool)
+(declare-const c_sge Bool)
+(declare-const c_ule_same Bool)
+(declare-const c_slt_same Bool)
+(assert (= c_ult (bvult y (bvnot x))))
+(assert (= c_ule (bvule (bvnot x) y)))
+(assert (= c_ugt (bvugt (bvnot x) y)))
+(assert (= c_uge (bvuge y (bvnot x))))
+(assert (= c_slt (bvslt y (bvnot x))))
+(assert (= c_sle (bvsle (bvnot x) y)))
+(assert (= c_sgt (bvsgt (bvnot x) y)))
+(assert (= c_sge (bvsge y (bvnot x))))
+(assert (= c_ule_same (bvule x x)))
+(assert (= c_slt_same (bvslt x x)))
+(check-sat)
+(get-value (c_ult c_ule c_ugt c_uge c_slt c_sle c_sgt c_sge c_ule_same c_slt_same))
+");
+  // CHECK-NEXT: {{^}}sat{{$}}
+  // CHECK-NEXT: {{^}}((c_ult true){{$}}
+  // CHECK-NEXT: {{^}} (c_ule false){{$}}
+  // CHECK-NEXT: {{^}} (c_ugt true){{$}}
+  // CHECK-NEXT: {{^}} (c_uge false){{$}}
+  // CHECK-NEXT: {{^}} (c_slt false){{$}}
+  // CHECK-NEXT: {{^}} (c_sle true){{$}}
+  // CHECK-NEXT: {{^}} (c_sgt false){{$}}
+  // CHECK-NEXT: {{^}} (c_sge true){{$}}
+  // CHECK-NEXT: {{^}} (c_ule_same true){{$}}
+  // CHECK-NEXT: {{^}} (c_slt_same false)){{$}}
+
+  // z is 0b110110. Its bits 5 to 2 are 0b1101.
+  run(&mut s, "(declare-const r_concat (_ BitVec 14))
+(declare-const r_extract (_ BitVec 4))
+(declare-const r_zero_extend (_ BitVec 9))
+(declare-const r_sign_extend (_ BitVec 9))
+(declare-const r_repeat (_ BitVec 12))
+(declare-const r_rotate_left (_ BitVec 6))
+(declare-const r_rotate_right (_ BitVec 6))
+(declare-const r_comp (_ BitVec 1))
+(declare-const r_ite (_ BitVec 8))
+(declare-const r_decimal (_ BitVec 8))
+(assert (= r_concat (concat z x)))
+(assert (= r_extract ((_ extract 5 2) z)))
+(assert (= r_zero_extend ((_ zero_extend 3) z)))
+(assert (= r_sign_extend ((_ sign_extend 3) z)))
+(assert (= r_repeat ((_ repeat 2) z)))
+(assert (= r_rotate_left ((_ rotate_left 1) z)))
+(assert (= r_rotate_right ((_ rotate_right 8) z)))
+(assert (= r_comp (bvcomp x (bvnot (bvnot x)))))
+(assert (= r_ite (ite (bvult x y) y x)))
+(assert (= r_decimal (bvadd x (_ bv300 8))))
+(check-sat)
+(get-value (r_concat r_extract r_zero_extend r_sign_extend r_repeat r_rotate_left r_rotate_right r_comp r_ite r_decimal))
+");
+  // CHECK-NEXT: {{^}}sat{{$}}
+  // CHECK-NEXT: {{^}}((r_concat #b11011000001111){{$}}
+  // CHECK-NEXT: {{^}} (r_extract #xd){{$}}
+  // CHECK-NEXT: {{^}} (r_zero_extend #b000110110){{$}}
+  // CHECK-NEXT: {{^}} (r_sign_extend #b111110110){{$}}
+  // CHECK-NEXT: {{^}} (r_repeat #xdb6){{$}}
+  // A rotation by 8 of 6 bits is a rotation by 2.
+  // CHECK-NEXT: {{^}} (r_rotate_left #b101101){{$}}
+  // CHECK-NEXT: {{^}} (r_rotate_right #b101101){{$}}
+  // CHECK-NEXT: {{^}} (r_comp #b1){{$}}
+  // 300 is 0x12c, which is 0x2c in 8 bits, and 0x0f + 0x2c = 0x3b.
+  // CHECK-NEXT: {{^}} (r_ite #x3c){{$}}
+  // CHECK-NEXT: {{^}} (r_decimal #x3b)){{$}}
+
+  run(&mut s, "(declare-const b_implies Bool)
+(declare-const b_implies3 Bool)
+(declare-const b_xor Bool)
+(declare-const b_eq Bool)
+(declare-const b_distinct Bool)
+(declare-const b_ite Bool)
+(declare-const b_or1 Bool)
+(declare-const b_and1 Bool)
+(assert (= b_implies (=> (= x #x0f) (= y #x00))))
+(assert (= b_implies3 (=> false true false)))
+(assert (= b_xor (xor true (= x #x0f) false)))
+(assert (= b_eq (= x #x0f (bvnot #xf0))))
+(assert (= b_distinct (distinct x y (bvnot x))))
+(assert (= b_ite (ite (= x y) false true)))
+(assert (= b_or1 (or (= x #x0f))))
+(assert (= b_and1 (and (= x y))))
+(check-sat)
+(get-value (b_implies b_implies3 b_xor b_eq b_distinct b_ite b_or1 b_and1))
+");
+  // `(=> a b c)` is `(=> a (=> b c))`, so it holds when `a` is false. With one argument, `or` and
+  // `and` give that argument, as in z3.
+  // CHECK-NEXT: {{^}}sat{{$}}
+  // CHECK-NEXT: {{^}}((b_implies false){{$}}
+  // CHECK-NEXT: {{^}} (b_implies3 true){{$}}
+  // CHECK-NEXT: {{^}} (b_xor false){{$}}
+  // CHECK-NEXT: {{^}} (b_eq true){{$}}
+  // CHECK-NEXT: {{^}} (b_distinct true){{$}}
+  // CHECK-NEXT: {{^}} (b_ite true){{$}}
+  // CHECK-NEXT: {{^}} (b_or1 true){{$}}
+  // CHECK-NEXT: {{^}} (b_and1 false)){{$}}
+
+  // 11 is the only value of `a` with 3 * a = 1 in 4 bits. No 8-bit `u` is below 0, and three
+  // 1-bit values cannot all differ.
+  let mut t = Session::new();
+  run(&mut t, "(declare-const a (_ BitVec 4))
+(assert (= (bvmul a #x3) #x1))
+(check-sat)
+(get-value (a))
+(push 1)
+(assert (distinct a #xb))
+(check-sat)
+(pop 1)
+(declare-const u (_ BitVec 8))
+(assert (bvult u #x00))
+(check-sat)
+");
+  // CHECK-NEXT: {{^}}sat{{$}}
+  // CHECK-NEXT: {{^}}((a #xb)){{$}}
+  // CHECK-NEXT: {{^}}unsat{{$}}
+  // CHECK-NEXT: {{^}}unsat{{$}}
+  let mut p = Session::new();
+  run(&mut p, "(declare-const p (_ BitVec 1))
+(declare-const q (_ BitVec 1))
+(declare-const r (_ BitVec 1))
+(assert (distinct p q r))
+(check-sat)
+");
+  // CHECK-NEXT: {{^}}unsat{{$}}
+  return 0;
+}

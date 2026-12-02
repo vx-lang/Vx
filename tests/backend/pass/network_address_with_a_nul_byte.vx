@@ -63,7 +63,7 @@ fn main(root : Root) -> i32 {
   report("TcpListener::bind", TcpListener::bind(network, &with_a_nul("127.0.0.1:21771")));
   report("TcpStream::connect", TcpStream::connect(network, &with_a_nul("127.0.0.1:21771")));
   report("UdpSocket::bind", UdpSocket::bind(network, &with_a_nul("127.0.0.1:21772")));
-  match UdpSocket::bind(network, &unsafe { String::from_c_str("127.0.0.1:0") }) {
+  match UdpSocket::bind(network, &String::from_literal("127.0.0.1:0")) {
     Result<UdpSocket, NetError>::Ok(socket) => {
       let mut s = socket;
       let mut one = Vec<u8>::new();

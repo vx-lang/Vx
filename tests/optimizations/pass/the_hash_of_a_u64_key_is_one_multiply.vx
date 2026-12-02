@@ -1,0 +1,29 @@
+//===- the_hash_of_a_u64_key_is_one_multiply.vx - Vx Compiler --*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The hash of a `u64` key, as `HashMap` makes it, is one multiply with a 128-bit product.
+// `FoldHasher` keeps the 8 bytes of the key back, and `finish` mixes them in with the count of
+// bytes in that one multiply. Before, the same hash took three multiplies.
+//
+// RUN: vxc %s -O3 --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | opt -passes='default<O3>' -S | FileCheck %s
+// CHECK-LABEL: define {{.*}} @hash_of(
+// CHECK: mul nuw i128
+// CHECK-NOT: mul {{.*}}i128
+// CHECK: {{^}}}
+import core::hash;
+import core::hash::traits;
+
+fn hash_of(key : u64, seed0 : u64, seed1 : u64) -> u64 {
+  let mut h = FoldHasher::with_seeds(seed0, seed1);
+  let _w = h.write_u64(key);
+  return h.finish();
+}
+
+fn main() -> i32 {
+  print(hash_of(1u64, 2u64, 3u64));
+  return 0;
+}

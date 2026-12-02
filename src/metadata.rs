@@ -95,7 +95,7 @@ impl<'a> VxMetadata<'a> {
 const VXLIB_MAGIC: &[u8; 4] = b"VXLB";
 /// Format tag folded into an FNV-1a stamp (`src/hash.rs`) written after the magic. A codec change
 /// bumps this string, so a stale artifact is *detected* (version mismatch on load) rather than misread.
-const VXLIB_FORMAT_TAG: &str = "vxlib-interface-v21";
+const VXLIB_FORMAT_TAG: &str = "vxlib-interface-v22";
 
 /// Append-only little-endian byte writer for the interface codec.
 struct Writer {
@@ -754,6 +754,7 @@ fn write_fn_body(w: &mut Writer, gid: &TypeId, body: &FnBody) -> Result<(), Stri
     w.u64(body.params.len() as u64);
     w.buf.extend_from_slice(&params.buf);
     w.buf.extend_from_slice(&sig.buf);
+    w.u8(u8::from(body.exported));
     w.u64(body.hir.len() as u64);
     for ins in &body.hir {
         write_hir_instruction(w, ins);
@@ -774,6 +775,7 @@ fn read_fn_body(r: &mut Reader) -> Result<(TypeId, FnBody), String> {
         params.push(read_type(r)?);
     }
     let ret_ty = read_type(r)?;
+    let exported = r.u8()? != 0;
     let n_hir = r.u64()? as usize;
     let mut hir = Vec::with_capacity(n_hir);
     for _ in 0..n_hir {
@@ -790,6 +792,7 @@ fn read_fn_body(r: &mut Reader) -> Result<(TypeId, FnBody), String> {
             name,
             params,
             ret_ty,
+            exported,
             hir,
             types,
         },
@@ -1724,6 +1727,7 @@ mod tests {
             name: func.name.clone(),
             params: func.params.iter().map(|(_, t)| t.clone()).collect(),
             ret_ty: func.return_type.clone(),
+            exported: false,
             hir: worker.local_hir_stream.clone(),
             types: worker.local_type_stream.clone(),
         };
@@ -1761,6 +1765,7 @@ mod tests {
                 name: Symbol::from("add"),
                 params: vec![Type::Scalar(ElementType::I32)],
                 ret_ty: Type::Scalar(ElementType::I32),
+                exported: false,
                 hir: Vec::new(),
                 types: vec![deferred],
             },

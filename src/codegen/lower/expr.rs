@@ -795,8 +795,15 @@ pub(crate) fn deref_target<'c>(
                 return Ok((val, ty, block));
             }
         }
+        return gen.generate_expr(expr, block);
     }
-    gen.generate_expr(expr, block)
+    // The pointer is a value, also when `*p` is a place: in `&*b.ptr`, the place is what
+    // `b.ptr` points to, not the field `ptr`.
+    let prev_lvalue = gen.is_lvalue_context;
+    gen.is_lvalue_context = false;
+    let target = gen.generate_expr(expr, block);
+    gen.is_lvalue_context = prev_lvalue;
+    target
 }
 
 impl<'c> LowerToMelior<'c> for DereferenceExpr {
@@ -899,10 +906,11 @@ impl<'c> LowerToMelior<'c> for syntax::IndexAccessExpr {
                     let idx_val = if i_ty == index_ty {
                         i_val
                     } else {
-                        let cast_op = OperationBuilder::new("arith.index_cast", gen.loc())
-                            .add_operands(&[i_val])
-                            .add_results(&[index_ty])
-                            .build()?;
+                        let cast_op =
+                            OperationBuilder::new(gen.index_cast_of(&self.index), gen.loc())
+                                .add_operands(&[i_val])
+                                .add_results(&[index_ty])
+                                .build()?;
                         block.append_operation(cast_op).result(0)?.into()
                     };
                     let dim_op = OperationBuilder::new("memref.dim", gen.loc())
@@ -933,6 +941,37 @@ impl<'c> LowerToMelior<'c> for syntax::IndexAccessExpr {
 
         let base_ty_str = base_ty.to_string();
         let is_ptr = base_ty_str.starts_with("!llvm.ptr");
+
+        // A lane of a vector, `v[2]`. The checker made sure that the index is a number below the
+        // lane count, so it is the static position of a `vector.extract`.
+        if base_ty_str.starts_with("vector<") {
+            let lane = match self.index.as_ref() {
+                syntax::Expr::Number(n) => n.value.as_ref().parse::<i64>().ok(),
+                _ => None,
+            }
+            .ok_or_else(|| LowerError::from("a lane index that is not a number".to_string()))?;
+            // `vector<4xf32>`: the element type is the text after the last `x`.
+            let el_ty_str = base_ty_str
+                .trim_end_matches('>')
+                .rsplit('x')
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            let el_ty = Type::parse(gen.context, &el_ty_str)
+                .ok_or_else(|| LowerError::ParseType(el_ty_str.clone()))?;
+            let op = OperationBuilder::new("vector.extract", gen.loc())
+                .add_operands(&[base_val])
+                .add_results(&[el_ty])
+                .add_attributes(&[(
+                    Identifier::new(gen.context, "static_position"),
+                    Attribute::parse(gen.context, &format!("array<i64: {lane}>"))
+                        .ok_or_else(|| LowerError::from("a lane position".to_string()))?,
+                )])
+                .build()?;
+            let lane_val = block.append_operation(op).result(0)?.into();
+            let _ = indices;
+            return Ok((lane_val, el_ty, block));
+        }
 
         if is_ptr {
             let mut inferred_el_ty_str = None;
@@ -1891,7 +1930,16 @@ impl<'c> LowerToMelior<'c> for RelationalOpExpr {
         builder = builder.add_operands(&[lhs_val, rhs_val]);
 
         let ret_ty = if let Some(pred_val) = op.get_predicate(is_float, is_unsigned) {
-            let i1_ty = gen.i1_ty;
+            // Two vectors compare lane by lane, so the result is a vector of `i1`.
+            let final_str = final_ty.to_string();
+            let i1_ty = match final_str
+                .strip_prefix("vector<")
+                .and_then(|r| r.split('x').next())
+            {
+                Some(lanes) => Type::parse(gen.context, &format!("vector<{lanes}xi1>"))
+                    .ok_or_else(|| LowerError::ParseType(final_str.clone()))?,
+                None => gen.i1_ty,
+            };
             let i64_ty = gen.i64_ty;
             builder = builder.add_results(&[i1_ty]).add_attributes(&[(
                 Identifier::new(gen.context, "predicate"),
@@ -2643,27 +2691,7 @@ fn cancel_on_err<'c>(
     val: Value<'c, 'c>,
 ) -> Result<melior::ir::BlockRef<'c, 'c>, LowerError> {
     // `Result` declares `Ok` first and `Err` second.
-    let tag = block.append_operation(
-        OperationBuilder::new("llvm.extractvalue", gen.loc())
-            .add_operands(&[val])
-            .add_results(&[gen.i32_ty])
-            .add_attributes(&[(
-                Identifier::new(gen.context, "position"),
-                melior::ir::attribute::DenseI64ArrayAttribute::new(gen.context, &[0]).into(),
-            )])
-            .build()?,
-    );
-    let err = constant_i32(gen, block, 1)?;
-    let cond = block.append_operation(
-        OperationBuilder::new("arith.cmpi", gen.loc())
-            .add_operands(&[tag.result(0)?.into(), err])
-            .add_attributes(&[(
-                Identifier::new(gen.context, "predicate"),
-                IntegerAttribute::new(gen.i64_ty, 0).into(),
-            )])
-            .add_results(&[gen.i1_ty])
-            .build()?,
-    );
+    let cond = super::emit_variant_test(gen, &block, val, val.r#type(), 1)?;
     let region = block
         .parent_region()
         .expect("a block being lowered into always sits in a region");
@@ -2671,7 +2699,7 @@ fn cancel_on_err<'c>(
     let next_b = region.append_block(melior::ir::Block::new(&[]));
     block.append_operation(
         OperationBuilder::new("cf.cond_br", gen.loc())
-            .add_operands(&[cond.result(0)?.into()])
+            .add_operands(&[cond])
             .add_successors(&[&failed_b, &next_b])
             .add_attributes(&[(
                 Identifier::new(gen.context, "operandSegmentSizes"),
@@ -4122,6 +4150,46 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
         if let Some(prim) = name.as_ref().strip_prefix("raw::") {
             return lower_raw_primitive(gen, block, prim, args);
         }
+        // `$lane_insert(v, x, i)`, which the lowering of `v[i] = x` writes: `v` with lane `i`
+        // replaced by `x`. The checker made sure that `i` is a number below the count of lanes.
+        if let ("$lane_insert", [v, x, syntax::Expr::Number(lane)]) =
+            (name.as_ref(), args.as_slice())
+        {
+            let (v_val, v_ty, block) = gen.generate_expr(v, block)?;
+            let (x_val, _, block) = gen.generate_expr(x, block)?;
+            let lane =
+                lane.value.as_ref().parse::<i64>().map_err(|_| {
+                    LowerError::from("a lane index that is not a number".to_string())
+                })?;
+            let op = OperationBuilder::new("vector.insert", gen.loc())
+                .add_operands(&[x_val, v_val])
+                .add_results(&[v_ty])
+                .add_attributes(&[(
+                    Identifier::new(gen.context, "static_position"),
+                    Attribute::parse(gen.context, &format!("array<i64: {lane}>"))
+                        .ok_or_else(|| LowerError::from("a lane position".to_string()))?,
+                )])
+                .build()?;
+            let new_val = block.append_operation(op).result(0)?.into();
+            return Ok((new_val, v_ty, block));
+        }
+        // `splat(x)`: the checker wrote its vector type as the type argument of the call.
+        if let (true, Some([syntax::Type::Simd(elem, lanes)]), [arg]) = (
+            name.as_ref() == "splat" && !gen.functions.contains_key(name),
+            type_args.as_deref(),
+            args.as_slice(),
+        ) {
+            let (x, _, block) = gen.generate_expr(arg, block)?;
+            let vec_ty_str = gen.lower_type_str(&syntax::Type::Simd(elem.clone(), *lanes))?;
+            let vec_ty = Type::parse(gen.context, &vec_ty_str)
+                .ok_or_else(|| LowerError::ParseType(vec_ty_str.clone()))?;
+            let op = OperationBuilder::new("vector.broadcast", gen.loc())
+                .add_operands(&[x])
+                .add_results(&[vec_ty])
+                .build()?;
+            let v = block.append_operation(op).result(0)?.into();
+            return Ok((v, vec_ty, block));
+        }
         // `barrier()` in a `spawn` region: the same `vx.barrier` the flat code generator emits.
         // A later pass gives it the target's meaning, `gpu.barrier` in a GPU kernel.
         if name.as_ref() == "barrier" && args.is_empty() {
@@ -4282,7 +4350,7 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
                     let (mut val, ty, new_b) = gen.generate_expr(el, current_b)?;
                     current_b = new_b;
                     if ty.to_string() != "index" {
-                        let cast_op = OperationBuilder::new("arith.index_cast", gen.loc())
+                        let cast_op = OperationBuilder::new(gen.index_cast_of(el), gen.loc())
                             .add_operands(&[val])
                             .add_results(&[Type::index(gen.context)])
                             .build()
@@ -4297,7 +4365,7 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
                     let (mut val, ty, new_b) = gen.generate_expr(el, current_b)?;
                     current_b = new_b;
                     if ty.to_string() != "index" {
-                        let cast_op = OperationBuilder::new("arith.index_cast", gen.loc())
+                        let cast_op = OperationBuilder::new(gen.index_cast_of(el), gen.loc())
                             .add_operands(&[val])
                             .add_results(&[Type::index(gen.context)])
                             .build()
@@ -5625,6 +5693,7 @@ impl<'c> LowerToMelior<'c> for MatchExpr {
             match_val,
             match_ty,
             matched_reference.as_ref(),
+            scrutinee_ty.as_ref(),
             block,
             merge_block,
             value_ty,
@@ -5725,9 +5794,10 @@ pub(crate) fn is_narrower_int(slot: &str, want: &str) -> bool {
 }
 
 /// The payload slots of an enum's `{tag, slot, slot, ..}` struct type, one per payload
-/// position, split at the commas that are not inside a nested type.
+/// position, split at the commas that are not inside a nested type. An enum with no tag has
+/// one slot, which is never an `i32`.
 pub(crate) fn enum_payload_slot_texts(struct_ty_text: &str) -> Vec<String> {
-    let Some(start) = struct_ty_text.find("(i32, ").map(|i| i + 6) else {
+    let Some(start) = struct_ty_text.find("\", (").map(|i| i + 4) else {
         return Vec::new();
     };
     let Some(end) = struct_ty_text.rfind(')') else {
@@ -5736,7 +5806,11 @@ pub(crate) fn enum_payload_slot_texts(struct_ty_text: &str) -> Vec<String> {
     if end <= start {
         return Vec::new();
     }
-    split_top_level(&struct_ty_text[start..end])
+    let mut slots = split_top_level(&struct_ty_text[start..end]);
+    if slots.first().is_some_and(|tag| tag == "i32") {
+        slots.remove(0);
+    }
+    slots
 }
 
 /// Splits a list of types at the commas that are not inside a nested type.
@@ -5960,6 +6034,7 @@ impl<'c> LowerToMelior<'c> for EnumVariantExpr {
             }
         }
 
+        let variant_ordinal = tag_val;
         let i32_ty = gen.i32_ty;
         let tag_op = OperationBuilder::new("arith.constant", gen.loc())
             .add_results(&[i32_ty])
@@ -5978,25 +6053,33 @@ impl<'c> LowerToMelior<'c> for EnumVariantExpr {
         let struct_ty = Type::parse(gen.context, &enum_ty_str).ok_or_else(|| {
             crate::codegen::lower::LowerError::ParseType("Type::parse failed".to_string())
         })?;
-        let undef_op = OperationBuilder::new("llvm.mlir.undef", gen.loc())
+        // An enum with no tag is a null pointer for one variant, and its payload for the other.
+        let struct_text = struct_ty.to_string();
+        let null_variant = gen.tagless_null_variant(&struct_text);
+        let start = match null_variant {
+            Some(null) if null as i64 == variant_ordinal => "llvm.mlir.zero",
+            _ => "llvm.mlir.undef",
+        };
+        let start_op = OperationBuilder::new(start, gen.loc())
             .add_results(&[struct_ty])
             .build()?;
-        let undef_val = block.append_operation(undef_op).result(0)?.into();
-
-        let insert_tag_op = OperationBuilder::new("llvm.insertvalue", gen.loc())
-            .add_operands(&[undef_val, tag_val])
-            .add_results(&[struct_ty])
-            .add_attributes(&[(
-                Identifier::new(gen.context, "position"),
-                melior::ir::attribute::DenseI64ArrayAttribute::new(gen.context, &[0]).into(),
-            )])
-            .build()?;
-        let mut struct_val = block.append_operation(insert_tag_op).result(0)?.into();
+        let mut struct_val = block.append_operation(start_op).result(0)?.into();
+        if null_variant.is_none() {
+            let insert_tag_op = OperationBuilder::new("llvm.insertvalue", gen.loc())
+                .add_operands(&[struct_val, tag_val])
+                .add_results(&[struct_ty])
+                .add_attributes(&[(
+                    Identifier::new(gen.context, "position"),
+                    melior::ir::attribute::DenseI64ArrayAttribute::new(gen.context, &[0]).into(),
+                )])
+                .build()?;
+            struct_val = block.append_operation(insert_tag_op).result(0)?.into();
+        }
 
         let mut block = block;
         if let Some(payload_exprs) = payload {
             // Each element of the payload goes in the slot for its position.
-            let slots = enum_payload_slot_texts(&struct_ty.to_string());
+            let slots = enum_payload_slot_texts(&struct_text);
             for (i, payload_expr) in payload_exprs.iter().enumerate() {
                 let rank = match gen.infer_ast_type(payload_expr) {
                     Some(syntax::Type::Tensor(_, dims, _)) => Some(dims.len()),
@@ -6041,7 +6124,7 @@ impl<'c> LowerToMelior<'c> for EnumVariantExpr {
                         Identifier::new(gen.context, "position"),
                         melior::ir::attribute::DenseI64ArrayAttribute::new(
                             gen.context,
-                            &[i as i64 + 1],
+                            &[super::enum_payload_field(gen, &struct_text, i) as i64],
                         )
                         .into(),
                     )])
@@ -6233,7 +6316,48 @@ impl<'c> LowerToMelior<'c> for syntax::expr::PrintExpr {
             block = next;
             values.push((arg, arg_val, arg_ty));
         }
-        for (arg, arg_val, arg_ty) in values {
+        for (i, (arg, arg_val, arg_ty)) in values.into_iter().enumerate() {
+            if let Some(decimals) = self.precision(i) {
+                // `{:.N}`: the runtime prints the float with `N` decimals. An `f32` widens to
+                // `f64` with no change of value, so one helper prints both.
+                let wide = match arg_ty.to_string().as_str() {
+                    "f64" => arg_val,
+                    "f32" => block
+                        .append_operation(
+                            OperationBuilder::new("arith.extf", gen.loc())
+                                .add_operands(&[arg_val])
+                                .add_results(&[gen.f64_ty])
+                                .build()?,
+                        )
+                        .result(0)?
+                        .into(),
+                    other => {
+                        return Err(LowerError::from(format!(
+                            "`{{:.N}}` prints a float, not a value of type {other}"
+                        )))
+                    }
+                };
+                let digits = block
+                    .append_operation(
+                        OperationBuilder::new("arith.constant", gen.loc())
+                            .add_attributes(&[(
+                                Identifier::new(gen.context, "value"),
+                                IntegerAttribute::new(gen.i32_ty, i64::from(decimals)).into(),
+                            )])
+                            .add_results(&[gen.i32_ty])
+                            .build()?,
+                    )
+                    .result(0)?
+                    .into();
+                super::call_runtime_fn(
+                    gen,
+                    block,
+                    "vx_print_f64_fixed",
+                    &[(wide, "f64"), (digits, "i32")],
+                    "i32",
+                )?;
+                continue;
+            }
             if let Some((fn_name, arg_val, arg_ty_str)) =
                 super::pick_scalar_print(gen, block, arg, arg_val, arg_ty)?
             {
@@ -6339,6 +6463,7 @@ impl<'c> LowerToMelior<'c> for syntax::expr::PrintlnExpr {
                 args: self.args.clone(),
                 span: self.span,
                 to_stderr: false,
+                precisions: self.precisions.clone(),
             };
             block = print_expr.lower(gen, block)?.2;
         }
