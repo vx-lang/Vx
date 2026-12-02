@@ -141,6 +141,11 @@ pub(crate) struct BlockUses {
 #[derive(Default)]
 pub(crate) struct LoopExits {
     pub(crate) at_break: Option<Vec<HashSet<String>>>,
+    /// The borrows at each `break` that a variable from before the loop holds. They reach the
+    /// code after the loop, even when the rest of the body ends them.
+    pub(crate) borrows_at_break: Vec<(Symbol, BorrowRecord)>,
+    /// The count of scopes outside the loop.
+    pub(crate) outer_depth: usize,
     pub(crate) at_continue: Option<Vec<HashSet<String>>>,
     /// What the function changed before the loop. While the loop is checked, `changed_vars`
     /// holds only what the loop changes.
@@ -729,6 +734,18 @@ impl BorrowCx {
         }
     }
 
+    /// Each borrow that `holder` holds lasts at least to `depth`, the depth of its scope.
+    pub(crate) fn hold_at_least_to(&mut self, holder: &str, depth: usize) {
+        for records in self.active_borrows.values_mut() {
+            for r in records
+                .iter_mut()
+                .filter(|r| r.borrower_name.as_deref() == Some(holder))
+            {
+                r.scope_depth = r.scope_depth.min(depth);
+            }
+        }
+    }
+
     /// Set the records of `name` aside while a new variable of that name, declared at `depth`,
     /// is in scope.
     pub(crate) fn shadow(&mut self, name: &Symbol, depth: usize, holder: Option<StoreHolder>) {
@@ -915,6 +932,18 @@ impl BorrowCx {
     pub(crate) fn add_back(&mut self, branch: HashMap<Symbol, Vec<BorrowRecord>>) {
         for (base, record) in Self::added_copies(&self.active_borrows, &branch) {
             self.record_again(&base, record);
+        }
+    }
+
+    pub(crate) fn add_back_records(&mut self, records: Vec<(Symbol, BorrowRecord)>) {
+        for (base, record) in records {
+            let present = self
+                .active_borrows
+                .get(&base)
+                .is_some_and(|list| list.contains(&record));
+            if !present {
+                self.record_again(&base, record);
+            }
         }
     }
 

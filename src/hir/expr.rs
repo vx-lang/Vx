@@ -230,7 +230,16 @@ impl<'a> TypeChecker<'a> {
                     }
                     ret_ty = ty;
                 }
+                // The value of the block can be a variable of an inner branch that is out of
+                // scope now, as `q` in `if d { let q = &v; q } else { .. }`. Its borrows stay
+                // for the variable that takes the value.
+                let given = if !*has_semi && i == last && tail.is_none() {
+                    self.borrows_held_by(&Self::value_variables(expr))
+                } else {
+                    Vec::new()
+                };
                 self.restore_borrows_keeping_held(saved_borrows);
+                self.borrow.add_back_records(given);
                 self.settle_mut_borrow_call(expr, &before, &scopes);
                 // `check_statement` asks this of every other statement.
                 self.check_frame_escape(s);

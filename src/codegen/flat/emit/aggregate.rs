@@ -45,7 +45,7 @@ impl FnEmit<'_> {
         // A tensor value goes in as its descriptor. A rank the field does not have (a rank-0
         // `Tensor<f32>()` for a `[?, ?]` field, which the checker admits) has no descriptor the
         // field can hold, and no pass folds the cast, so the function declines.
-        // An enum's payload slot is plain bytes, so a tensor goes in as the descriptor of its
+        // An enum's payload slot uses integer storage, so a tensor goes in as the descriptor of its
         // own rank.
         let mut descriptor = None;
         let val = match self.mem_of.get(ins.operand2.0 as usize).cloned().flatten() {

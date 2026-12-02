@@ -77,11 +77,9 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// The calls in the condition of an `if`. They are checked before the borrows of the
-    /// condition end, because a call can store a reference that must stay borrowed.
-    pub(crate) fn check_frame_escape_of_a_condition(&mut self, cond: &Expr) {
+    pub(crate) fn check_frame_escape_of_branch_head(&mut self, head: &Expr) {
         if !self.speculating {
-            self.check_escape_in_calls(cond);
+            self.check_escape_in_calls(head);
         }
     }
 
@@ -274,6 +272,9 @@ impl<'a> TypeChecker<'a> {
             _ => {
                 for sub in Self::value_parts(expr) {
                     self.check_escape_in_calls(sub);
+                }
+                if let Expr::IndexAccess(ix) = expr {
+                    self.check_escape_in_calls(&ix.index);
                 }
                 if matches!(expr, Expr::StructInit(_) | Expr::EnumVariant(_))
                     && self.type_can_hold_reference(&self.check_expr_type_probe(expr))
@@ -718,14 +719,44 @@ impl<'a> TypeChecker<'a> {
         if self.speculating {
             return;
         }
-        let mut holders = Vec::new();
+        struct StoreDestination<'e> {
+            arg_index: usize,
+            expr: &'e Expr,
+            target: Type,
+            is_direct: bool,
+        }
+        let mut destinations: Vec<StoreDestination<'_>> = Vec::new();
         for (i, arg) in all.iter().enumerate() {
             if shared(i) {
                 continue;
             }
-            let Some(target) = self.mutable_reference_target(arg, has_receiver && i == 0) else {
-                continue;
-            };
+            match self.mutable_reference_target(arg, has_receiver && i == 0) {
+                Some(target) if Self::place_root_through(arg).is_some() => {
+                    destinations.push(StoreDestination {
+                        arg_index: i,
+                        expr: arg,
+                        target,
+                        is_direct: true,
+                    });
+                }
+                _ => {
+                    let mut wrapped = Vec::new();
+                    self.wrapped_mutable_references(arg, &mut wrapped);
+                    destinations.extend(wrapped.into_iter().map(|(expr, target)| {
+                        StoreDestination {
+                            arg_index: i,
+                            expr,
+                            target,
+                            is_direct: false,
+                        }
+                    }));
+                }
+            }
+        }
+        let mut holders: Vec<(usize, bool, StoreHolder)> = Vec::new();
+        for dest in destinations {
+            let (i, arg, target, is_direct) =
+                (dest.arg_index, dest.expr, dest.target, dest.is_direct);
             if !self.type_can_hold_reference(&target) {
                 continue;
             }
@@ -746,6 +777,7 @@ impl<'a> TypeChecker<'a> {
             {
                 holders.push((
                     i,
+                    is_direct,
                     StoreHolder {
                         for_caller: false,
                         ..self.store_holder(&root)
@@ -756,11 +788,12 @@ impl<'a> TypeChecker<'a> {
             holders.extend(
                 self.holders_through_mut_reference(&root)
                     .into_iter()
-                    .map(|holder| (i, holder)),
+                    .map(|holder| (i, is_direct, holder)),
             );
         }
         for (
             i,
+            is_direct,
             StoreHolder {
                 name: holder,
                 depth,
@@ -777,7 +810,7 @@ impl<'a> TypeChecker<'a> {
                 carried_from: None,
             };
             for (j, other) in all.iter().enumerate() {
-                if j == i || !kept(j) {
+                if (j == i && is_direct) || !kept(j) {
                     continue;
                 }
                 // A value that holds no reference, such as a number, gives the holder none.
@@ -919,6 +952,28 @@ impl<'a> TypeChecker<'a> {
         reached
     }
 
+    fn wrapped_mutable_references<'e>(&self, expr: &'e Expr, out: &mut Vec<(&'e Expr, Type)>) {
+        let gives_mut = || self.mutable_reference_target(expr, false).is_some();
+        let parts: Vec<&Expr> = match expr {
+            Expr::StructInit(s) => s.fields.iter().map(|(_, e)| e).collect(),
+            Expr::EnumVariant(v) => v.payload.iter().flatten().collect(),
+            Expr::Array(a) => a.elements.iter().collect(),
+            Expr::FunctionCall(c) if gives_mut() => c.args.iter().collect(),
+            Expr::MethodCall(c) if gives_mut() => {
+                std::iter::once(&*c.base).chain(c.args.iter()).collect()
+            }
+            _ => return,
+        };
+        for part in parts {
+            match self.mutable_reference_target(part, false) {
+                Some(target) if Self::place_root_through(part).is_some() => {
+                    out.push((part, target))
+                }
+                _ => self.wrapped_mutable_references(part, out),
+            }
+        }
+    }
+
     /// The type a mutable reference argument points at, when it is one: `&mut x` gives the
     /// type of `x`; a variable of type `&mut T` or `*mut T` gives `T`; a receiver is taken
     /// to be one, since the method may borrow it mutably.
@@ -1037,6 +1092,18 @@ impl<'a> TypeChecker<'a> {
                         Type::Tensor(el, dims[1..].to_vec(), top)
                     }
                     _ => Type::Unknown,
+                }
+            }
+            // A cast's type is the type it names, when the checker can see into
+            // that type. An integer cast is not Unknown, so it does not count as
+            // a value that can hold a reference. A name the checker cannot find,
+            // such as an alias or Self, stays Unknown, so the escape gate stays
+            // conservative.
+            Expr::AsCast(c) => {
+                if self.type_is_visible_for_escape(&c.target_ty) {
+                    c.target_ty.clone()
+                } else {
+                    Type::Unknown
                 }
             }
             // A call to a function the checker has resolved: its declared return type.

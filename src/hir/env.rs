@@ -1085,17 +1085,14 @@ impl<'a> TypeChecker<'a> {
             self.traffic.scope_chain.pop();
         }
         let depth = self.scopes.len();
-        self.borrow.unshadow(depth);
-        let (scopes, pending) = (&self.scopes, &self.pending_lets);
-        self.borrow.retain_scope(depth, |name| {
-            Self::holder_depth(scopes, pending, name).filter(|&d| d < depth)
-        });
+        let mut declared_here = std::collections::HashSet::new();
         if let Some(vars) = self.scopes.pop() {
             self.pointer_facts_end_scope(&vars);
             // After the scope, the name is an outer variable, or no variable.
             for name in vars.keys() {
                 self.forget_value_facts_about(name.as_ref());
             }
+            declared_here = vars.into_keys().collect();
         }
         self.borrow.moved_vars.pop();
         self.borrow.mutable_vars.pop();
@@ -1103,11 +1100,24 @@ impl<'a> TypeChecker<'a> {
         self.consteval.env.pop();
         self.literal_typed_lets.retain(|_, d| *d + 1 < depth);
         self.string_literal_lets.retain(|_, (d, _)| *d + 1 < depth);
+        self.borrow.unshadow(depth);
+
+        // Lexical Lifetime cleanup: Remove borrows originating in this scope. A borrow
+        // recorded at depth `d` was made when `scopes.len()` was `d`, so a variable of scope
+        // `i` is held at depth `i + 1`. A borrow that a variable of this scope holds ends with it,
+        // even when an outer variable has the same name.
+        let (scopes, pending) = (&self.scopes, &self.pending_lets);
+        self.borrow.retain_scope(depth, |name| {
+            if declared_here.contains(name) {
+                return None;
+            }
+            Self::holder_depth(scopes, pending, name)
+        });
     }
 
     /// The depth to which a borrow held by `name` lasts: one past the innermost scope that
     /// declares `name`, or the depth of a `let` that declares it once its value is checked.
-    fn holder_depth(
+    pub(crate) fn holder_depth(
         scopes: &[HashMap<crate::symbol::Symbol, (Type, Topology)>],
         pending_lets: &[(String, usize)],
         name: &str,

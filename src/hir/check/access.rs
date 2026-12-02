@@ -19,6 +19,8 @@ use std::collections::HashMap;
 /// The most passes of one loop that the compiler unrolls for a register tensor.
 const MAX_UNROLLED_PASSES: i64 = 1024;
 
+pub(crate) const MAX_TYPE_RECURSION_DEPTH: usize = 32;
+
 impl<'a> TypeChecker<'a> {
     /// The lane that `v[i]` reads, when `i` is a whole number written in the program.
     fn lane_index(idx: &Expr) -> Option<usize> {
@@ -2637,6 +2639,37 @@ impl<'a> TypeChecker<'a> {
         Self::join_provenances(self.block_value_provenance(stmts))
     }
 
+    /// True when the checker can see into `ty` well enough to decide whether it
+    /// holds a reference. A name it cannot find, such as an alias or `Self`, is
+    /// not visible; the escape gate should treat those as `Unknown`.
+    pub(crate) fn type_is_visible_for_escape(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Struct(name, _) | Type::Enum(name, _) => {
+                let base = name.split('<').next().unwrap_or(name);
+                name.starts_with("Closure")
+                    || self.env.structs.contains_key(base)
+                    || self
+                        .mono
+                        .generated_structs
+                        .iter()
+                        .any(|s| s.name.as_ref() == base)
+                    || self.env.enums.contains_key(base)
+            }
+            Type::GenericInstance(base, args) => {
+                self.type_is_visible_for_escape(base)
+                    && args.iter().all(|a| self.type_is_visible_for_escape(a))
+            }
+            Type::Pointer(inner, ..)
+            | Type::Pinned(inner, _)
+            | Type::Verified(inner)
+            | Type::Distinct(inner)
+            | Type::DisjointRanges(inner)
+            | Type::Ref(inner, _)
+            | Type::Borrow { inner, .. } => self.type_is_visible_for_escape(inner),
+            _ => true,
+        }
+    }
+
     /// Could a value of type `ty` hold a reference into a stack frame? This is the gate for
     /// the escape checks: a returned `View { r : &i32 }` needs looking at, a returned `i32`
     /// does not.
@@ -2645,13 +2678,14 @@ impl<'a> TypeChecker<'a> {
     /// one inside a `ClosureK`, which points at the frame that made the closure. A type this
     /// cannot see into, such as a type parameter, is assumed to.
     pub(crate) fn type_can_hold_reference(&self, ty: &Type) -> bool {
-        self.type_can_hold_reference_in(ty, &mut std::collections::HashSet::new())
+        self.type_can_hold_reference_in(ty, &mut std::collections::HashSet::new(), 0)
     }
 
     fn type_can_hold_reference_in(
         &self,
         ty: &Type,
         seen: &mut std::collections::HashSet<String>,
+        depth: usize,
     ) -> bool {
         let is_closure_k = |name: &str| {
             name.strip_prefix("Closure")
@@ -2676,30 +2710,33 @@ impl<'a> TypeChecker<'a> {
                 }
                 self.declared_part_types(name, &[])
                     .iter()
-                    .any(|t| self.type_can_hold_reference_in(t, seen))
+                    .any(|t| self.type_can_hold_reference_in(t, seen, depth))
             }
             // `PhantomData<&T>` stores nothing, and says the struct holding it borrows a `T`, as
             // in Rust: how a struct over a raw pointer borrows what it points into.
             Type::GenericInstance(base, args) if matches!(&**base, Type::Struct(name, _) if name.as_ref() == "PhantomData") => {
                 args.iter()
-                    .any(|a| self.type_can_hold_reference_in(a, seen))
+                    .any(|a| self.type_can_hold_reference_in(a, seen, depth))
             }
             // `Option<Ordering>` is asked about `Ordering`, not about the declared `T`,
             // which as a bare parameter would count as "could hold one".
             Type::GenericInstance(base, args) => match &**base {
                 Type::Struct(name, _) | Type::Enum(name, _) if !is_closure_k(name) => {
-                    if !seen.insert(format!("{name}<{}>", args.len())) {
+                    if depth > MAX_TYPE_RECURSION_DEPTH {
+                        return true;
+                    }
+                    if !seen.insert(ty.to_string()) {
                         return false;
                     }
                     self.declared_part_types(name, args)
                         .iter()
-                        .any(|t| self.type_can_hold_reference_in(t, seen))
+                        .any(|t| self.type_can_hold_reference_in(t, seen, depth + 1))
                 }
                 _ => {
-                    self.type_can_hold_reference_in(base, seen)
+                    self.type_can_hold_reference_in(base, seen, depth)
                         || args
                             .iter()
-                            .any(|a| self.type_can_hold_reference_in(a, seen))
+                            .any(|a| self.type_can_hold_reference_in(a, seen, depth))
                 }
             },
             // A raw pointer has no lifetime of its own, but what it points at may hold
@@ -2708,7 +2745,7 @@ impl<'a> TypeChecker<'a> {
             | Type::Pinned(inner, _)
             | Type::Verified(inner)
             | Type::Distinct(inner)
-            | Type::DisjointRanges(inner) => self.type_can_hold_reference_in(inner, seen),
+            | Type::DisjointRanges(inner) => self.type_can_hold_reference_in(inner, seen, depth),
             _ => false,
         }
     }

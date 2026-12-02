@@ -5765,7 +5765,7 @@ impl<'r> Lowerer<'r> {
         });
         let mut fields: Vec<_> = tag.into_iter().collect();
         for (index, slot) in storage.slots.iter().enumerate() {
-            // Payload types can contain padding or sub-byte fields. Copy every carrier byte instead.
+            // Payload types can contain padding or sub-byte fields. Copy the slot's storage words instead.
             let mlir = crate::layout::enum_slot_storage(slot)?;
             fields.push(crate::layout::GeneratedFieldLayout {
                 layout: crate::layout::FieldLayout {
