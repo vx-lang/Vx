@@ -134,6 +134,8 @@ pub(crate) struct BlockUses {
     /// The variables the block declares, mapped to the first statement index where the block's
     /// own declaration is in scope (`0` for a loop header binding, `i + 1` for a `let` at `i`).
     pub(crate) declared_from: HashMap<Symbol, usize>,
+    /// The variables read by a loop header expression on each pass.
+    pub(crate) header_reads: HashSet<Symbol>,
     /// A loop body runs again after its last statement.
     pub(crate) is_loop: bool,
     /// For each statement, and the block's value after them: the variables it reads, and the
@@ -275,6 +277,9 @@ impl BorrowCx {
             if !block.is_loop {
                 return false;
             }
+            if block.header_reads.contains(name) {
+                return true;
+            }
             let limit = block
                 .declared_from
                 .get(name)
@@ -301,7 +306,10 @@ impl BorrowCx {
                 if block.reads[from..limit].iter().any(|r| r.contains(name)) {
                     return true;
                 }
-                if block.is_loop && block.reads[..limit].iter().any(|r| r.contains(name)) {
+                if block.is_loop
+                    && (block.header_reads.contains(name)
+                        || block.reads[..limit].iter().any(|r| r.contains(name)))
+                {
                     return true;
                 }
                 continue;
@@ -573,11 +581,21 @@ impl BorrowCx {
     /// `from` holds, and every borrow that a variable `from` borrows holds, and so on. After
     /// `let x = it.next()`, `x` holds the borrow of the vector that `it` holds.
     pub(crate) fn copy_borrows_through(&mut self, from: &str, to: &str, scope_depth: usize) {
-        let field_value = self.is_field_value(to);
+        self.copy_borrows_through_to(from, Some(to), scope_depth);
+    }
+
+    /// Like [`Self::copy_borrows_through`], or records temporary unheld borrows when `to` is `None`.
+    pub(crate) fn copy_borrows_through_to(
+        &mut self,
+        from: &str,
+        to: Option<&str>,
+        scope_depth: usize,
+    ) {
+        let field_value = to.is_some_and(|name| self.is_field_value(name));
         let mut reached: Vec<String> = Vec::new();
         let mut pending = vec![from.to_string()];
         while let Some(var) = pending.pop() {
-            if var == to || reached.contains(&var) {
+            if to.is_some_and(|name| var == name) || reached.contains(&var) {
                 continue;
             }
             pending.extend(self.borrowed_by(&var).into_iter().map(|(base, _)| base));
@@ -598,7 +616,7 @@ impl BorrowCx {
                 .is_some_and(|b| reached.iter().any(|v| v == b))
         };
         for (base, records) in &mut self.active_borrows {
-            if base.as_ref() == to {
+            if to.is_some_and(|name| base.as_ref() == name) {
                 continue;
             }
             // The new value gets one copy of each borrow, even if an earlier value in
@@ -606,13 +624,11 @@ impl BorrowCx {
             let mut copies: Vec<BorrowRecord> = Vec::new();
             for r in records.iter().filter(|r| held_by_reached(r)) {
                 let same = |c: &BorrowRecord| {
-                    c.borrower_name.as_deref() == Some(to)
-                        && c.is_mut == r.is_mut
-                        && c.path == r.path
+                    c.borrower_name.as_deref() == to && c.is_mut == r.is_mut && c.path == r.path
                 };
                 if (field_value || !records.iter().any(same)) && !copies.iter().any(same) {
                     copies.push(BorrowRecord {
-                        borrower_name: Some(to.to_string()),
+                        borrower_name: to.map(str::to_string),
                         scope_depth,
                         carried_from: None,
                         ..r.clone()
@@ -620,13 +636,17 @@ impl BorrowCx {
                 }
             }
             if !copies.is_empty() {
-                self.drops.note_given(base, to);
+                if let Some(name) = to {
+                    self.drops.note_given(base, name);
+                }
             }
             records.extend(copies);
         }
-        for borrowers in self.borrowers_ever.values_mut() {
-            if reached.iter().any(|v| borrowers.contains(v)) {
-                borrowers.insert(to.to_string());
+        if let Some(name) = to {
+            for borrowers in self.borrowers_ever.values_mut() {
+                if reached.iter().any(|v| borrowers.contains(v)) {
+                    borrowers.insert(name.to_string());
+                }
             }
         }
     }

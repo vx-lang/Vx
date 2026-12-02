@@ -1,5 +1,5 @@
 // RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
-// CHECK: {{^}}field_ref=5 scalar=5 matched=5 copied=5 loop=5 len=6{{$}}
+// CHECK: {{^}}field_ref=5 scalar=5 matched=5 ignored=0 copied=5 loop=5 len=8{{$}}
 
 import std::vec;
 
@@ -58,6 +58,22 @@ fn match_enum_then_push(v : &mut Vec<i64>) -> i64 {
   return val;
 }
 
+fn match_ignored_payload_then_push(v : &mut Vec<i64>) -> i64 {
+  let zero = 0i64;
+  let fallback = &zero;
+  let r : &i64 = match MaybeRef::Has(v.get_ref(0)) {
+    MaybeRef::Has(_) => {
+      v.push(6i64);
+      fallback
+    },
+    _ => {
+      fallback
+    }
+  };
+  v.push(7i64);
+  return *r;
+}
+
 fn copy_field_through_ref_then_push(v : &mut Vec<i64>) -> i64 {
   let table = Table {
     entry : Entry {
@@ -97,6 +113,7 @@ fn main() -> i32 {
   let field_ref = write_field_ref_then_push(&mut v);
   let scalar = write_scalar_deref_then_push(&mut v);
   let matched = match_enum_then_push(&mut v);
+  let ignored = match_ignored_payload_then_push(&mut v);
   let copied = copy_field_through_ref_then_push(&mut v);
   let zero = 0i64;
   let mut out = Holder {
@@ -105,6 +122,6 @@ fn main() -> i32 {
   loop_retarget_to_caller(&mut v, &mut out);
   let loop_val = *out.r;
   v.push(6i64);
-  println!("field_ref={} scalar={} matched={} copied={} loop={} len={}", field_ref, scalar, matched, copied, loop_val, v.len());
+  println!("field_ref={} scalar={} matched={} ignored={} copied={} loop={} len={}", field_ref, scalar, matched, ignored, copied, loop_val, v.len());
   return 0;
 }

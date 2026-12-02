@@ -807,10 +807,13 @@ impl<'a> TypeChecker<'a> {
     }
 
     fn copy_borrows_to_call_result(&mut self, from: &str) {
-        if let Some(target) = self.current_assignment_target.borrower() {
-            let depth = self.borrow_holder_depth(&target);
-            self.borrow.copy_borrows_through(from, &target, depth);
+        if !self.current_assignment_target.collects_borrows() {
+            return;
         }
+        let target = self.current_assignment_target.borrower();
+        let depth = self.target_borrow_depth(target.as_deref());
+        self.borrow
+            .copy_borrows_through_to(from, target.as_deref(), depth);
     }
 
     /// After the argument loop, decide which reference-argument reborrows persist past the call

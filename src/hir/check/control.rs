@@ -1295,20 +1295,39 @@ impl<'a> TypeChecker<'a> {
 
     /// The names of `pattern`, in a `match` on the reference `scrutinee`, are references into
     /// the same value. So each one holds what `scrutinee` holds, as after `let x = scrutinee`.
-    fn hold_what_the_matched_reference_holds(&mut self, pattern: &Pattern, scrutinee: &Expr) {
+    fn hold_what_the_matched_reference_holds(
+        &mut self,
+        pattern: &Pattern,
+        scrutinee: &Expr,
+        scrutinee_borrows: &[(crate::symbol::Symbol, crate::hir::env::BorrowRecord)],
+    ) {
         if self.speculating {
             return;
         }
         let mut bound = Vec::new();
         pattern_names(pattern, &mut bound);
+        let depth = self.scopes.len();
         let provenance = self.ref_provenance_of(scrutinee);
         let store_target = self.store_target_of(scrutinee);
         let root = Self::place_root_through(scrutinee).map(|(r, _)| r);
         for name in bound {
             if let Some(from) = &root {
                 self.borrow
-                    .copy_borrows_through(from.as_ref(), name.as_ref(), self.scopes.len());
+                    .copy_borrows_through(from.as_ref(), name.as_ref(), depth);
                 self.reborrow_mut_variable(from.as_ref(), name.as_ref());
+            }
+            for (base, record) in scrutinee_borrows {
+                if base != &name {
+                    self.borrow.record(
+                        base,
+                        crate::hir::env::BorrowRecord {
+                            borrower_name: Some(name.to_string()),
+                            scope_depth: depth,
+                            carried_from: None,
+                            ..record.clone()
+                        },
+                    );
+                }
             }
             match provenance {
                 Some(p) => self.borrow.ref_provenance.insert(name.clone(), p),
@@ -1602,6 +1621,10 @@ impl<'a> TypeChecker<'a> {
                     }
                     arm_uses.extend(uses);
                 }
+                let target = std::mem::replace(
+                    &mut self.current_assignment_target,
+                    crate::hir::env::AssignmentTarget::Scrutinee(self.scopes.len()),
+                );
                 let borrows_before_scrutinee = self.borrow.snapshot();
                 let expr_ty = self.check_head_of_branches(arm_uses, |c| {
                     if place {
@@ -1619,6 +1642,10 @@ impl<'a> TypeChecker<'a> {
                         .filter(|(_, r)| r.borrower_name.is_none())
                         .collect()
                 };
+                if !self.speculating {
+                    self.end_unheld_borrows_since(&borrows_before_scrutinee);
+                }
+                self.current_assignment_target = target;
                 // A `match` on a reference moves nothing. Its names are parts of a value that
                 // someone else owns, and so are the names of a `match` on one of them.
                 self.warn_wait_again_after_cancel(&expr_ty, arms);
@@ -1712,7 +1739,11 @@ impl<'a> TypeChecker<'a> {
                     self.bind_pattern_variables(&arm.pattern, &expr_ty);
                     let mut takes_value = !place;
                     if *binds_references {
-                        self.hold_what_the_matched_reference_holds(&arm.pattern, match_expr);
+                        self.hold_what_the_matched_reference_holds(
+                            &arm.pattern,
+                            match_expr,
+                            &scrutinee_borrows,
+                        );
                         takes_value = false;
                     } else if behind_ref {
                         self.mark_bound_behind_ref(&arm.pattern);

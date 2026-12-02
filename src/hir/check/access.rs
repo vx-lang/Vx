@@ -2069,9 +2069,7 @@ impl<'a> TypeChecker<'a> {
 
     fn record_result_borrow(&mut self, base: &str, path: Vec<String>, is_mut: bool) {
         let borrower = self.current_assignment_target.borrower();
-        let depth = borrower
-            .as_deref()
-            .map_or(self.scopes.len(), |name| self.borrow_holder_depth(name));
+        let depth = self.target_borrow_depth(borrower.as_deref());
         self.borrow.record(
             base,
             BorrowRecord {

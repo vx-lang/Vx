@@ -217,10 +217,8 @@ impl<'a> TypeChecker<'a> {
                 self.allow_spawn_statement(expr);
                 let prev_statement_span = self.errors.enter_statement(*stmt_span);
                 let ty = self.check_expr_type_flag(expr, consume);
-                if is_value {
-                    if let Some(holder) = target.borrower() {
-                        self.hold_borrows_of_stored_value(&holder, expr, &ty);
-                    }
+                if is_value && target.collects_borrows() {
+                    self.hold_borrows_of_stored_value_to(target.borrower().as_deref(), expr, &ty);
                 }
                 self.errors.at = prev_statement_span;
                 never_statement |= crate::syntax::is_never_ty(&ty);
@@ -269,10 +267,9 @@ impl<'a> TypeChecker<'a> {
                 self.expected_type = Some(t);
             }
             let ty = self.check_expr_type_flag(value, consume);
-            if !unused {
-                if let Some(holder) = self.current_assignment_target.borrower() {
-                    self.hold_borrows_of_stored_value(&holder, value, &ty);
-                }
+            if !unused && self.current_assignment_target.collects_borrows() {
+                let holder = self.current_assignment_target.borrower();
+                self.hold_borrows_of_stored_value_to(holder.as_deref(), value, &ty);
             }
             self.expected_type = outer;
             value_expr = Some((value, ty.clone()));

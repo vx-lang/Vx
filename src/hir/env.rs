@@ -641,19 +641,31 @@ pub(crate) enum AssignmentTarget {
         depth: usize,
     },
     ValueOnly(crate::symbol::Symbol),
+    Scrutinee(usize),
 }
 
 impl AssignmentTarget {
     pub(crate) fn name(&self) -> Option<&str> {
         match self {
             Self::BorrowHolder { name, .. } | Self::ValueOnly(name) => Some(name),
-            Self::None => None,
+            Self::None | Self::Scrutinee(_) => None,
         }
     }
 
     pub(crate) fn borrower(&self) -> Option<crate::symbol::Symbol> {
         match self {
             Self::BorrowHolder { name, .. } => Some(name.clone()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn collects_borrows(&self) -> bool {
+        matches!(self, Self::BorrowHolder { .. } | Self::Scrutinee(_))
+    }
+
+    pub(crate) fn borrow_depth(&self) -> Option<usize> {
+        match self {
+            Self::BorrowHolder { depth, .. } | Self::Scrutinee(depth) => Some(*depth),
             _ => None,
         }
     }
@@ -1128,7 +1140,16 @@ impl<'a> TypeChecker<'a> {
             return depth;
         }
         self.declared_holder_depth(name)
-            .unwrap_or_else(|| self.scopes.len())
+            .unwrap_or(self.scopes.len())
+    }
+
+    pub(crate) fn target_borrow_depth(&self, holder: Option<&str>) -> usize {
+        if let Some(name) = holder {
+            return self.borrow_holder_depth(name);
+        }
+        self.current_assignment_target
+            .borrow_depth()
+            .unwrap_or(self.scopes.len())
     }
 
     /// Before an expression statement: keeps the borrow table to put back after it, for
@@ -1164,6 +1185,16 @@ impl<'a> TypeChecker<'a> {
                 .borrower_name
                 .as_deref()
                 .is_some_and(|n| self.borrow.is_running_task(n))
+            {
+                self.borrow.record_again(&base, record);
+                continue;
+            }
+            if record.borrower_name.is_none()
+                && matches!(
+                    self.current_assignment_target,
+                    AssignmentTarget::Scrutinee(scrutinee_depth)
+                        if record.scope_depth <= scrutinee_depth
+                )
             {
                 self.borrow.record_again(&base, record);
                 continue;
