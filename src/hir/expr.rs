@@ -194,7 +194,7 @@ impl<'a> TypeChecker<'a> {
                 && i == last
                 && tail.is_none()
                 && !block_unused;
-            let target = self.current_assignment_target.take();
+            let target = std::mem::take(&mut self.current_assignment_target);
             if is_value {
                 self.current_assignment_target = target.clone();
             }
@@ -218,8 +218,8 @@ impl<'a> TypeChecker<'a> {
                 let prev_statement_span = self.errors.enter_statement(*stmt_span);
                 let ty = self.check_expr_type_flag(expr, consume);
                 if is_value {
-                    if let Some(holder) = &target {
-                        self.hold_borrows_of_stored_value(holder, expr, &ty);
+                    if let Some(holder) = target.borrower() {
+                        self.hold_borrows_of_stored_value(&holder, expr, &ty);
                     }
                 }
                 self.errors.at = prev_statement_span;
@@ -270,7 +270,7 @@ impl<'a> TypeChecker<'a> {
             }
             let ty = self.check_expr_type_flag(value, consume);
             if !unused {
-                if let Some(holder) = self.current_assignment_target.clone() {
+                if let Some(holder) = self.current_assignment_target.borrower() {
                     self.hold_borrows_of_stored_value(&holder, value, &ty);
                 }
             }

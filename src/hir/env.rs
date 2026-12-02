@@ -630,6 +630,32 @@ pub struct BorrowRecord {
     pub carried_from: Option<usize>,
 }
 
+/// Where the expression's result goes. A reference-free field still has a named
+/// destination for tensor placement, while a reference used to compute its value is temporary.
+#[derive(Clone, Default)]
+pub(crate) enum AssignmentTarget {
+    #[default]
+    None,
+    BorrowHolder(crate::symbol::Symbol),
+    ValueOnly(crate::symbol::Symbol),
+}
+
+impl AssignmentTarget {
+    pub(crate) fn name(&self) -> Option<&str> {
+        match self {
+            Self::BorrowHolder(name) | Self::ValueOnly(name) => Some(name),
+            Self::None => None,
+        }
+    }
+
+    pub(crate) fn borrower(&self) -> Option<crate::symbol::Symbol> {
+        match self {
+            Self::BorrowHolder(name) => Some(name.clone()),
+            _ => None,
+        }
+    }
+}
+
 /// Where a reference value ultimately points, for return-escape analysis (#243).
 /// A reference may be returned iff its provenance is `External`; returning a `Local`
 /// reference would leave it dangling once the function's stack frame is gone.
@@ -785,7 +811,7 @@ pub struct TypeChecker<'a> {
     /// where it came from (a program may have several `spawn` regions in different
     /// functions). Saved and restored around `check_function` like `current_return_type`.
     pub(crate) current_function: String,
-    pub(crate) current_assignment_target: Option<String>,
+    pub(crate) current_assignment_target: AssignmentTarget,
     /// Each `let` whose value is being checked, with the depth its variable will be held at. A
     /// borrow made in a block inside the value, `if c { &mut x } else { .. }`, outlives that block.
     pub(crate) pending_lets: Vec<(String, usize)>,
@@ -950,7 +976,7 @@ impl<'a> TypeChecker<'a> {
             next_id: 1,
             current_return_type: None,
             current_function: String::new(),
-            current_assignment_target: None,
+            current_assignment_target: AssignmentTarget::None,
             pending_lets: Vec::new(),
             used_vars: std::collections::HashSet::new(),
             declared_vars: Vec::new(),
@@ -1039,6 +1065,13 @@ impl<'a> TypeChecker<'a> {
             self.traffic.scope_chain.pop();
         }
         let depth = self.scopes.len();
+        self.borrow.unshadow(depth);
+        // Resolve the holder before removing this scope. An outer variable of the same
+        // name does not inherit a borrow that the departing variable held.
+        let (scopes, pending) = (&self.scopes, &self.pending_lets);
+        self.borrow.retain_scope(depth, |name| {
+            Self::holder_depth(scopes, pending, name).filter(|&d| d < depth)
+        });
         if let Some(vars) = self.scopes.pop() {
             self.pointer_facts_end_scope(&vars);
             // After the scope, the name is an outer variable, or no variable.
@@ -1052,14 +1085,6 @@ impl<'a> TypeChecker<'a> {
         self.consteval.env.pop();
         self.literal_typed_lets.retain(|_, d| *d + 1 < depth);
         self.string_literal_lets.retain(|_, (d, _)| *d + 1 < depth);
-        self.borrow.unshadow(depth);
-
-        // Lexical Lifetime cleanup: Remove borrows originating in this scope. A borrow
-        // recorded at depth `d` was made when `scopes.len()` was `d`, so a variable of scope
-        // `i` is held at depth `i + 1`.
-        let (scopes, pending) = (&self.scopes, &self.pending_lets);
-        self.borrow
-            .retain_scope(depth, |name| Self::holder_depth(scopes, pending, name));
     }
 
     /// The depth to which a borrow held by `name` lasts: one past the innermost scope that
@@ -1079,6 +1104,10 @@ impl<'a> TypeChecker<'a> {
             .find(|(n, _)| n == name)
             .map(|(_, d)| *d);
         declared.max(pending)
+    }
+
+    pub(crate) fn borrow_holder_depth(&self, name: &str) -> usize {
+        Self::holder_depth(&self.scopes, &self.pending_lets, name).unwrap_or(self.scopes.len())
     }
 
     /// Before an expression statement: keeps the borrow table to put back after it, for
@@ -1105,7 +1134,7 @@ impl<'a> TypeChecker<'a> {
             .before_statements
             .pop()
             .expect("a table per statement");
-        let added = self.borrow.added_since(&saved);
+        let added = self.borrow.added_copies_since(&saved);
         let saved = self.borrow.without_ended_by_assignment(saved);
         self.borrow.restore(saved);
         for (base, mut record) in added {
@@ -1151,8 +1180,9 @@ impl<'a> TypeChecker<'a> {
 
     /// A `let` declares a new variable `name`. The borrows of an older variable of that name are
     /// not borrows of the new one, so they wait until the scope of the new variable ends.
-    pub(crate) fn shadow_borrows(&mut self, name: &str) {
-        self.borrow.shadow(name, self.scopes.len());
+    pub(crate) fn shadow_borrows(&mut self, name: &crate::symbol::Symbol) {
+        let previous = self.lookup(name).map(|_| self.store_holder(name));
+        self.borrow.shadow(name, self.scopes.len(), previous);
     }
 
     pub fn insert(&mut self, name: String, ty: Type) {

@@ -68,7 +68,7 @@ pub(crate) struct BorrowCx {
     borrowers_ever: HashMap<String, HashSet<String>>,
     /// The borrows of variables that a newer `let` of the same name hides: the depth of the
     /// new variable's scope, the name, and the records.
-    shadowed: Vec<(usize, Symbol, Vec<BorrowRecord>)>,
+    shadowed: Vec<ShadowedBorrows>,
     /// Where each owned tensor is dropped. See `check/drops.rs`.
     pub(crate) drops: crate::hir::check::drops::DropFrames,
     /// The borrows that an assignment stored in its holder during the statement being checked,
@@ -103,6 +103,23 @@ pub(crate) struct LocalStoreTarget {
     pub(crate) depth: usize,
     /// The possible local holders and their aliases, when they are known on every path.
     pub(crate) field_holders: Option<Vec<Symbol>>,
+}
+
+/// The binding that receives a stored reference. Its name may be hidden at the write.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct StoreHolder {
+    pub(crate) name: Symbol,
+    pub(crate) depth: usize,
+    pub(crate) for_caller: bool,
+    pub(crate) holds_references: bool,
+}
+
+pub(crate) struct ShadowedBorrows {
+    name: Symbol,
+    hidden_at: usize,
+    outer_blocks: usize,
+    holder: Option<StoreHolder>,
+    records: Vec<BorrowRecord>,
 }
 
 /// What the borrow checker needs to know about a block to decide when a borrow made in or
@@ -231,14 +248,15 @@ impl BorrowCx {
     /// around it can see that variable. A loop body that names a variable from outside it
     /// answers yes too, because its next pass names it again.
     pub(crate) fn is_variable_used_after(&self, name: &str) -> bool {
-        if self.is_running_task(name)
+        self.variable_used_after_in(name, self.block_count())
+    }
+
+    fn variable_used_after_in(&self, name: &str, blocks: usize) -> bool {
+        self.is_running_task(name)
             || self.held_until_return.contains(name)
             || self.is_field_value(name)
             || self.drops.drop_reads_borrows(name)
-        {
-            return true;
-        }
-        self.used_after_in(name, self.block_liveness.len())
+            || self.used_after_in(name, blocks)
     }
 
     /// [`Self::is_variable_used_after`], asking only the outermost `blocks` blocks.
@@ -370,7 +388,12 @@ impl BorrowCx {
             .iter()
             .map(|b| match (&b.borrower_name, b.carried_from) {
                 (Some(borrower), Some(root)) => !self.carried_borrow_live(borrower, root),
-                (Some(borrower), None) => !self.is_variable_used_after(borrower),
+                (Some(borrower), None) => {
+                    let blocks = self
+                        .hidden_borrower(borrower, b.scope_depth)
+                        .map_or(self.block_count(), |s| s.outer_blocks);
+                    !self.variable_used_after_in(borrower, blocks)
+                }
                 (None, _) => false,
             })
             .collect();
@@ -411,19 +434,42 @@ impl BorrowCx {
 
     /// Each variable that `borrower` holds a `&mut` borrow of: `h` after `let r = &mut h`. After
     /// `r = &mut a` in one branch of an `if` and `r = &mut b` in the other, both `a` and `b`.
-    pub(crate) fn mut_borrowed_by(&self, borrower: &str) -> Vec<String> {
-        let mut found: Vec<String> = self
+    pub(crate) fn mut_borrowed_by(
+        &self,
+        borrower: &StoreHolder,
+        visible: impl Fn(&Symbol) -> StoreHolder,
+    ) -> Vec<StoreHolder> {
+        let current = visible(&borrower.name);
+        let borrows_base = |records: &[BorrowRecord]| {
+            records.iter().any(|r| {
+                r.is_mut
+                    && r.borrower_name.as_deref() == Some(borrower.name.as_ref())
+                    && match self.hidden_borrower(&borrower.name, r.scope_depth) {
+                        Some(shadow) => shadow.holder.as_ref() == Some(borrower),
+                        None => &current == borrower,
+                    }
+            })
+        };
+        let mut found: Vec<_> = self
             .active_borrows
             .iter()
-            .filter(|(_, records)| {
-                records
+            .filter(|(_, records)| borrows_base(records))
+            .map(|(base, _)| visible(base))
+            .chain(
+                self.shadowed
                     .iter()
-                    .any(|r| r.is_mut && r.borrower_name.as_deref() == Some(borrower))
-            })
-            .map(|(base, _)| base.to_string())
+                    .filter(|s| borrows_base(&s.records))
+                    .filter_map(|s| s.holder.clone()),
+            )
             .collect();
-        found.sort();
+        found.sort_by(|a, b| (&a.name, a.depth).cmp(&(&b.name, b.depth)));
         found
+    }
+
+    fn hidden_borrower(&self, name: &str, depth: usize) -> Option<&ShadowedBorrows> {
+        self.shadowed
+            .iter()
+            .find(|s| s.name.as_ref() == name && depth < s.hidden_at)
     }
 
     /// Ends every borrow that `holder` holds, also in the tables that the statements around
@@ -620,25 +666,37 @@ impl BorrowCx {
 
     /// Set the records of `name` aside while a new variable of that name, declared at `depth`,
     /// is in scope.
-    pub(crate) fn shadow(&mut self, name: &str, depth: usize) {
-        if let Some(records) = self.active_borrows.remove(name) {
-            self.shadowed.push((depth, name.into(), records));
+    pub(crate) fn shadow(&mut self, name: &Symbol, depth: usize, holder: Option<StoreHolder>) {
+        let records = self.active_borrows.remove(name);
+        if records.is_some() || holder.is_some() {
+            self.shadowed.push(ShadowedBorrows {
+                name: name.clone(),
+                hidden_at: depth,
+                outer_blocks: self.block_count().saturating_sub(1),
+                holder,
+                records: records.unwrap_or_default(),
+            });
         }
     }
 
     /// The scope at `depth` ends: put back the records that its variables hid.
     pub(crate) fn unshadow(&mut self, depth: usize) {
-        while self.shadowed.last().is_some_and(|(d, _, _)| *d >= depth) {
-            let (_, name, records) = self.shadowed.pop().expect("checked above");
-            self.active_borrows.entry(name).or_default().extend(records);
+        while self.shadowed.last().is_some_and(|s| s.hidden_at >= depth) {
+            let shadow = self.shadowed.pop().expect("checked above");
+            if !shadow.records.is_empty() {
+                self.active_borrows
+                    .entry(shadow.name)
+                    .or_default()
+                    .extend(shadow.records);
+            }
         }
     }
 
-    pub(crate) fn take_shadowed(&mut self) -> Vec<(usize, Symbol, Vec<BorrowRecord>)> {
+    pub(crate) fn take_shadowed(&mut self) -> Vec<ShadowedBorrows> {
         std::mem::take(&mut self.shadowed)
     }
 
-    pub(crate) fn restore_shadowed(&mut self, shadowed: Vec<(usize, Symbol, Vec<BorrowRecord>)>) {
+    pub(crate) fn restore_shadowed(&mut self, shadowed: Vec<ShadowedBorrows>) {
         self.shadowed = shadowed;
     }
 
@@ -713,8 +771,15 @@ impl BorrowCx {
         &self,
         before: &HashMap<Symbol, Vec<BorrowRecord>>,
     ) -> Vec<(Symbol, BorrowRecord)> {
+        Self::added_copies(before, &self.active_borrows)
+    }
+
+    fn added_copies(
+        before: &HashMap<Symbol, Vec<BorrowRecord>>,
+        after: &HashMap<Symbol, Vec<BorrowRecord>>,
+    ) -> Vec<(Symbol, BorrowRecord)> {
         let mut added = Vec::new();
-        for (base, list) in &self.active_borrows {
+        for (base, list) in after {
             let mut old: Vec<&BorrowRecord> = before.get(base).into_iter().flatten().collect();
             for r in list {
                 match old.iter().position(|o| *o == r) {
@@ -759,11 +824,8 @@ impl BorrowCx {
     pub(crate) fn next_branch(
         &mut self,
         before: &HashMap<Symbol, Vec<BorrowRecord>>,
-    ) -> Vec<(Symbol, BorrowRecord)> {
+    ) -> HashMap<Symbol, Vec<BorrowRecord>> {
         std::mem::replace(&mut self.active_borrows, before.clone())
-            .into_iter()
-            .flat_map(|(base, list)| list.into_iter().map(move |r| (base.clone(), r)))
-            .collect()
     }
 
     /// Turn each of `records` into a shared borrow, and answer the shared ones: a mutable borrow
@@ -785,17 +847,11 @@ impl BorrowCx {
         shared
     }
 
-    /// Add back each of `records`, as [`Self::added_since`] returned them, that is not there
-    /// now: the borrows one branch made, joined with the other branches'.
-    pub(crate) fn add_back(&mut self, records: Vec<(Symbol, BorrowRecord)>) {
-        for (base, record) in records {
-            let present = self
-                .active_borrows
-                .get(&base)
-                .is_some_and(|list| list.contains(&record));
-            if !present {
-                self.record_again(&base, record);
-            }
+    /// Keep as many copies of each borrow as either branch held. A branch can store a
+    /// borrow that an earlier field already held.
+    pub(crate) fn add_back(&mut self, branch: HashMap<Symbol, Vec<BorrowRecord>>) {
+        for (base, record) in Self::added_copies(&self.active_borrows, &branch) {
+            self.record_again(&base, record);
         }
     }
 
@@ -816,6 +872,28 @@ impl BorrowCx {
         }
         table.retain(|_, list| !list.is_empty());
         table
+    }
+
+    /// Replacing a binding ends its borrows. A hidden binding of the same name keeps its own.
+    pub(crate) fn end_reassigned_borrows(&mut self, holder: &str, remember: bool) {
+        let depth = self
+            .shadowed
+            .iter()
+            .rev()
+            .find(|s| s.name.as_ref() == holder)
+            .map_or(0, |s| s.hidden_at);
+        self.active_borrows.retain(|base, records| {
+            records.retain(|r| {
+                if r.borrower_name.as_deref() != Some(holder) || r.scope_depth < depth {
+                    return true;
+                }
+                if remember {
+                    self.ended_by_assignment.push((base.clone(), r.clone()));
+                }
+                false
+            });
+            !records.is_empty()
+        });
     }
 
     /// Drop each of `records`, as [`Self::added_since`] returned them.

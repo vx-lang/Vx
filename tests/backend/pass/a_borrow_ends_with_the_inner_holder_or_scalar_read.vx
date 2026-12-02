@@ -1,5 +1,5 @@
 // RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
-// CHECK: {{^}}holder=16 branch=25 field=5 len=4{{$}}
+// CHECK: {{^}}holder=16 branch=25 field=5 last=5 len=5{{$}}
 
 import std::vec;
 
@@ -32,7 +32,7 @@ fn inner_reference(v : &mut Vec<i64>, enter : bool) -> i64 {
   let mut seen = 0i64;
   if enter {
     let zero = 0i64;
-    let x = if enter {
+    let x : &i64 = if enter {
       let r = v.get_ref(0);
       r
     } else {
@@ -54,12 +54,32 @@ fn copy_a_number(v : &mut Vec<i64>) -> i64 {
   return cr.n;
 }
 
+fn only_pass(v : &mut Vec<i64>, out : &mut Holder) -> i64 {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut dest = &mut h;
+  for i in 0..1 {
+    dest.r = v.get_ref(0);
+    dest = &mut *out;
+  }
+  let seen = *h.r;
+  v.push(6i64);
+  return seen;
+}
+
 fn main() -> i32 {
   let mut v = Vec<i64>::new();
   v.push(5i64);
   let h = inner_holder(&mut v, true);
   let x = inner_reference(&mut v, true);
   let n = copy_a_number(&mut v);
-  println!("holder={} branch={} field={} len={}", h, x, n, v.len());
+  let zero = 0i64;
+  let mut out = Holder {
+    r : &zero
+  };
+  let last = only_pass(&mut v, &mut out);
+  println!("holder={} branch={} field={} last={} len={}", h, x, n, last, v.len());
   return 0;
 }

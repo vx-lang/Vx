@@ -2060,9 +2060,26 @@ impl<'a> TypeChecker<'a> {
             BorrowRecord {
                 carried_from: None,
                 is_mut: true,
-                scope_depth: self.scopes.len(),
+                scope_depth: self.borrow_holder_depth(holder),
                 borrower_name: Some(holder.to_string()),
                 path: Vec::new(),
+            },
+        );
+    }
+
+    fn record_result_borrow(&mut self, base: &str, path: Vec<String>, is_mut: bool) {
+        let borrower = self.current_assignment_target.borrower();
+        let depth = borrower
+            .as_deref()
+            .map_or(self.scopes.len(), |name| self.borrow_holder_depth(name));
+        self.borrow.record(
+            base,
+            BorrowRecord {
+                carried_from: None,
+                is_mut,
+                scope_depth: depth,
+                borrower_name: borrower.map(|name| name.to_string()),
+                path,
             },
         );
     }
@@ -2166,28 +2183,10 @@ impl<'a> TypeChecker<'a> {
                             for (owner, owner_path, owner_mut) in
                                 self.borrow.borrowed_by_with_mutability(&name)
                             {
-                                self.borrow.record(
-                                    &owner,
-                                    BorrowRecord {
-                                        carried_from: None,
-                                        is_mut: *is_mut && owner_mut,
-                                        scope_depth: self.scopes.len(),
-                                        borrower_name: self.current_assignment_target.clone(),
-                                        path: owner_path,
-                                    },
-                                );
+                                self.record_result_borrow(&owner, owner_path, *is_mut && owner_mut);
                             }
                         }
-                        self.borrow.record(
-                            &name,
-                            BorrowRecord {
-                                carried_from: None,
-                                is_mut: *is_mut,
-                                scope_depth: self.scopes.len(),
-                                borrower_name: self.current_assignment_target.clone(),
-                                path,
-                            },
-                        );
+                        self.record_result_borrow(&name, path, *is_mut);
                         // Whoever holds a mutable borrow can write through it, and the
                         // evaluator does not follow that. The variable stops having a
                         // compile-time value rather than keeping the one it had.
@@ -2914,16 +2913,7 @@ impl<'a> TypeChecker<'a> {
             self.drop_access_error_for(base, span);
         }
         if persist {
-            self.borrow.record(
-                base,
-                BorrowRecord {
-                    carried_from: None,
-                    is_mut: record_is_mut,
-                    scope_depth: self.scopes.len(),
-                    borrower_name: self.current_assignment_target.clone(),
-                    path,
-                },
-            );
+            self.record_result_borrow(base, path, record_is_mut);
         }
     }
 

@@ -611,7 +611,7 @@ impl<'a> TypeChecker<'a> {
         }
         // The condition is a `bool`: its borrows end before a branch runs, and the variable of
         // `let x = if ...` does not hold them.
-        let target = self.current_assignment_target.take();
+        let target = std::mem::take(&mut self.current_assignment_target);
         let borrows_before_cond = self.borrow.snapshot();
         let cond_ty =
             self.check_head_of_branches(branch_uses, |c| c.check_expr_type(&mut if_expr.cond));
@@ -1571,7 +1571,7 @@ impl<'a> TypeChecker<'a> {
                     self.consteval.constraints = prefix_before.clone();
                     self.restore_moved(marks_before.clone());
                     if i > 0 {
-                        arm_borrows.extend(self.borrow.next_branch(&borrows_before));
+                        arm_borrows.push(self.borrow.next_branch(&borrows_before));
                     }
                     match &arm.pattern {
                         Pattern::Wildcard | Pattern::Identifier(_) => has_wildcard = true,
@@ -1713,7 +1713,9 @@ impl<'a> TypeChecker<'a> {
                     None => match_ty = literal_ty,
                 }
                 self.restore_moved(joined.unwrap_or(marks_before));
-                self.borrow.add_back(arm_borrows);
+                for arm in arm_borrows {
+                    self.borrow.add_back(arm);
+                }
                 // With no `_` arm, the value may match no arm at all.
                 if !has_wildcard || values_after_arms.is_empty() {
                     values_after_arms.push(values_before);
@@ -1881,10 +1883,11 @@ impl<'a> TypeChecker<'a> {
                 // A `let` with a type makes the closure a value of that type, which copies.
                 let typed = self.expected_type.is_some();
                 // The `let` whose value this closure is. A `let` in the body changes the field.
-                let in_let = self
-                    .let_closure
-                    .take()
-                    .zip(self.current_assignment_target.clone());
+                let in_let = self.let_closure.take().zip(
+                    self.current_assignment_target
+                        .borrower()
+                        .map(|n| n.to_string()),
+                );
                 // The variable that holds the closure. A closure in another place, such as a
                 // call argument, holds its borrows until the end of its statement.
                 let holder = in_let.as_ref().map(|(_, closure)| closure.clone());
