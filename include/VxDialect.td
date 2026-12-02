@@ -226,6 +226,18 @@ def Vx_SubgroupScheduleBarrierOp : Vx_Op<"subgroup_schedule_barrier",
     let assemblyFormat = "attr-dict";
 }
 
+// `<16 x u8>.lookup_or_zero`: lane `k` of the result is lane `idx[k] & 15` of
+// `table`, or 0 when `idx[k]` is 128 or more. `vx-to-llvm` writes the
+// instruction of the target that does exactly this.
+def Vx_LookupOrZeroOp : Vx_Op<"lookup_or_zero", [Pure,
+        AllTypesMatch<["table", "idx", "result"]>]> {
+    let summary = "A lookup in a table of 16 bytes for each lane, or 0.";
+    let arguments = (ins VectorOfLengthAndType<[16], [I8]>:$table,
+                         VectorOfLengthAndType<[16], [I8]>:$idx);
+    let results = (outs VectorOfLengthAndType<[16], [I8]>:$result);
+    let assemblyFormat = "$table `,` $idx attr-dict `:` type($result)";
+}
+
 // The op of a lane routine. Each one has two expansions, and each expansion
 // writes its code before the op. The caller then erases the op.
 def Vx_LaneOpInterface : OpInterface<"LaneOpInterface"> {
