@@ -29,7 +29,7 @@ use crate::ffi::sched::{self, FiberRef};
 use crate::ffi::tsan;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const BUCKETS: usize = 64;
 
@@ -576,8 +576,101 @@ pub unsafe extern "C" fn vx_wait_while_or_cancel(word: *const i64, value: i64) {
 /// deadline on this clock.
 #[no_mangle]
 pub extern "C" fn vx_clock_ns() -> i64 {
-    static START: OnceLock<Instant> = OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_nanos() as i64
+    // The start first: a reading after it is never below it, also when another thread sets it.
+    // A reading below 0 made `Instant::checked_add` overflow, and a `sleep` never ended.
+    let start = clock_start();
+    clock::precise() - start
+}
+
+/// The clock of `vx_clock_ns`, read the cheap way. It is never ahead of `vx_clock_ns`, and at
+/// most `clock::coarse_lag_ns()` behind it. Just after the start, the coarse clock can be behind
+/// the start, so the reading is 0 then.
+pub(crate) fn coarse_clock_ns() -> i64 {
+    let start = clock_start();
+    (clock::coarse() - start).max(0)
+}
+
+/// The reading of `clock::precise` at the first call of `vx_clock_ns` or `coarse_clock_ns`.
+fn clock_start() -> i64 {
+    static START: OnceLock<i64> = OnceLock::new();
+    *START.get_or_init(clock::precise)
+}
+
+/// The monotonic clock of `Instant` in nanoseconds, from a start that does not matter, and the
+/// coarse form of the same clock. The coarse form costs less to read, and the system moves it on
+/// at least every few milliseconds.
+#[cfg(target_os = "macos")]
+pub(crate) mod clock {
+    extern "C" {
+        fn clock_gettime_nsec_np(clock_id: libc::clockid_t) -> u64;
+    }
+
+    pub(crate) fn precise() -> i64 {
+        unsafe { clock_gettime_nsec_np(libc::CLOCK_UPTIME_RAW) as i64 }
+    }
+
+    pub(crate) fn coarse() -> i64 {
+        unsafe { clock_gettime_nsec_np(libc::CLOCK_UPTIME_RAW_APPROX) as i64 }
+    }
+
+    /// The most that `coarse` can be behind `precise`. On an M4, it was 2.2 ms behind in a busy
+    /// loop.
+    pub(crate) fn coarse_lag_ns() -> i64 {
+        10_000_000
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) mod clock {
+    fn read(id: libc::clockid_t) -> i64 {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        unsafe { libc::clock_gettime(id, &mut ts) };
+        ts.tv_sec as i64 * 1_000_000_000 + ts.tv_nsec as i64
+    }
+
+    pub(crate) fn precise() -> i64 {
+        read(libc::CLOCK_MONOTONIC)
+    }
+
+    pub(crate) fn coarse() -> i64 {
+        read(libc::CLOCK_MONOTONIC_COARSE)
+    }
+
+    /// Two ticks of the coarse clock, which `clock_getres` gives. The kernel can move it on a
+    /// little after a tick.
+    pub(crate) fn coarse_lag_ns() -> i64 {
+        static TICK: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+        *TICK.get_or_init(|| {
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            unsafe { libc::clock_getres(libc::CLOCK_MONOTONIC_COARSE, &mut ts) };
+            2 * (ts.tv_sec as i64 * 1_000_000_000 + ts.tv_nsec as i64)
+        })
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(crate) mod clock {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+
+    pub(crate) fn precise() -> i64 {
+        static ANCHOR: OnceLock<Instant> = OnceLock::new();
+        ANCHOR.get_or_init(Instant::now).elapsed().as_nanos() as i64
+    }
+
+    pub(crate) fn coarse() -> i64 {
+        precise()
+    }
+
+    pub(crate) fn coarse_lag_ns() -> i64 {
+        0
+    }
 }
 
 /// `vx_wait_while`, or `vx_wait_while_or_cancel` when `or_cancel` is not 0, that also returns
@@ -1842,5 +1935,20 @@ mod tests {
         unsafe { crate::ffi::tasks::vx_tasks_end(group) };
         assert_eq!(entries, 1, "a task in a callback is on the list twice");
         assert!(parked, "a task in a callback counted as blocked twice");
+    }
+
+    #[test]
+    fn the_coarse_clock_is_never_ahead_and_never_behind_by_more_than_its_lag() {
+        for _ in 0..100_000 {
+            let coarse = coarse_clock_ns();
+            let precise = vx_clock_ns();
+            assert!(coarse >= 0, "the coarse clock is below 0");
+            assert!(coarse <= precise, "the coarse clock is ahead");
+            assert!(
+                precise - coarse <= clock::coarse_lag_ns(),
+                "the coarse clock is {} ns behind",
+                precise - coarse
+            );
+        }
     }
 }
