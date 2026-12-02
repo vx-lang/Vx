@@ -692,6 +692,48 @@ fn reroot_place(place: &mut Expr, reference: &str) {
     }
 }
 
+/// An owner that may have moved as a whole took its fields with it, so each place that sets
+/// its flag also sets the flags of its fields that may have moved on their own. The drop of
+/// such a field then needs only the field's flag, whichever path moved what.
+fn set_field_flags_with_owner(owner: &Owner, body: &mut Vec<Statement>, value: Option<&mut Expr>) {
+    let (Moved::Maybe, Some(owner_flag)) = (owner.moved, owner.flag.as_deref()) else {
+        return;
+    };
+    let field_flags: Vec<&str> = owner
+        .fields
+        .iter()
+        .filter(|f| f.moved == Moved::Maybe)
+        .filter_map(|f| f.flag.as_deref())
+        .collect();
+    if field_flags.is_empty() {
+        return;
+    }
+    let mut set_too = |stmts: &mut Vec<Statement>| {
+        let mut i = 0;
+        while i < stmts.len() {
+            if sets_flag(&stmts[i], owner_flag) {
+                let sets = field_flags.iter().map(|f| assign_stmt(f, ident("true")));
+                stmts.splice(i + 1..i + 1, sets);
+                i += field_flags.len();
+            }
+            i += 1;
+        }
+    };
+    blocks_in_list(body, &mut set_too);
+    if let Some(value) = value {
+        blocks_in_expr(value, &mut set_too);
+    }
+}
+
+/// Whether `s` is `flag = true`, which says that the owner of `flag` moved.
+fn sets_flag(s: &Statement, flag: &str) -> bool {
+    let Statement::Assign(a) = s else {
+        return false;
+    };
+    matches!(&a.lhs, Expr::Identifier(id) if id.name.as_ref() == flag)
+        && matches!(&a.rhs, Expr::Identifier(id) if id.name.as_ref() == "true")
+}
+
 /// A drop that runs once the statement it precedes has computed its value.
 fn after_value(mut s: Statement) -> Statement {
     if let Statement::Drop(d) = &mut s {
@@ -2785,6 +2827,10 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             body.extend(after_the_value.into_iter().map(after_value));
+            for owner in &owners {
+                let value = value.as_mut().map(|(v, _)| &mut **v);
+                set_field_flags_with_owner(owner, body, value);
+            }
         }
     }
 
