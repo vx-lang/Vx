@@ -24,6 +24,10 @@ struct Counter {
   n : i64,
 }
 
+struct Pair {
+  first : Holder,
+}
+
 enum Maybe {
   Yes(&i64),
   No
@@ -63,7 +67,19 @@ impl Counter {
   }
 }
 
+impl Pair {
+  fn first_mut(self : &mut Pair) -> &mut Holder {
+    return &mut self.first;
+  }
+}
+
 impl Holder {
+  fn make(x : &i64) -> Holder {
+    return Holder {
+      r : x
+    };
+  }
+
   fn take(self : &mut Holder, x : &i64) -> bool {
     self.r = x;
     return true;
@@ -526,6 +542,239 @@ fn a_local_reference_that_hides_a_number(v : &mut Vec<i64>) -> i64 {
   return *h.r;
 }
 
+// The `if` copies the reference out of `g` after it stores it. `g` gets a new value later,
+// but `h` keeps the reference.
+fn a_reference_copied_out_in_the_same_if() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut g = Holder {
+    r : &zero
+  };
+  let mut total = 0i64;
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    total = total + *h.r;
+    if i == 0 {
+      g.r = v.get_ref(0);
+      h.r = g.r;
+    }
+    g = Holder {
+      r : &zero
+    };
+  }
+  return total;
+}
+
+// As above, with calls that store the references.
+fn a_reference_a_call_copies_out_in_the_same_if() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut g = Holder {
+    r : &zero
+  };
+  let mut total = 0i64;
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    total = total + *h.r;
+    if i == 0 {
+      keep(&mut g, v.get_ref(0));
+      keep(&mut h, g.r);
+    }
+    g = Holder {
+      r : &zero
+    };
+  }
+  return total;
+}
+
+// As above, in an inner loop.
+fn a_reference_copied_out_in_the_same_inner_loop() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut g = Holder {
+    r : &zero
+  };
+  let mut total = 0i64;
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    total = total + *h.r;
+    for j in 0..1 {
+      g.r = v.get_ref(0);
+      h.r = g.r;
+    }
+    g = Holder {
+      r : &zero
+    };
+  }
+  return total;
+}
+
+fn a_reference_that_an_if_gives_a_local() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      let r = if i < 5 {
+        v.get_ref(0)
+      } else {
+        v.get_ref(0)
+      };
+      keep(&mut h, r);
+    }
+  }
+  return *h.r;
+}
+
+fn an_enum_value_kept_in_a_local() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      let m = Maybe::Yes(v.get_ref(0));
+      keep_maybe(&mut h, m);
+    }
+  }
+  return *h.r;
+}
+
+fn a_holder_that_a_static_method_makes() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      let w = Holder::make(v.get_ref(0));
+      h = w;
+    }
+  }
+  return *h.r;
+}
+
+// A call stores the reference in `g`, a holder of the loop body. Then `h = g` copies it.
+fn a_holder_in_the_loop_that_a_call_fills() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      let mut g = Holder {
+        r : &zero
+      };
+      keep(&mut g, v.get_ref(0));
+      h = g;
+    }
+  }
+  return *h.r;
+}
+
+// As above, with an assignment to a field of `g`.
+fn a_holder_in_the_loop_that_an_assignment_fills() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      let mut g = Holder {
+        r : &zero
+      };
+      g.r = v.get_ref(0);
+      h = g;
+    }
+  }
+  return *h.r;
+}
+
+// As above, with a call that stores through `gr`, which points at `g`.
+fn a_holder_in_the_loop_that_a_call_fills_through_a_local_reference(v : &mut Vec<i64>) -> i64 {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      let mut g = Holder {
+        r : &zero
+      };
+      let gr = &mut g;
+      keep(gr, v.get_ref(0));
+      h = g;
+    }
+  }
+  return *h.r;
+}
+
+// `id(&mut h)` returns its argument, so `hr` points at `h`.
+fn a_local_reference_that_a_generic_function_returns(v : &mut Vec<i64>) -> i64 {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      let hr = id(&mut h);
+      keep(hr, v.get_ref(0));
+    }
+  }
+  return *h.r;
+}
+
+// `pair.first_mut()` returns a reference into `pair`, which is not a reference itself.
+fn a_local_reference_into_a_struct_that_a_method_returns(v : &mut Vec<i64>) -> i64 {
+  let zero = 0i64;
+  let mut pair = Pair {
+    first : Holder {
+      r : &zero
+    }
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      let hr = pair.first_mut();
+      keep(hr, v.get_ref(0));
+    }
+  }
+  return *pair.first.r;
+}
+
 fn main() -> i32 {
   println!("{}", a_call_in_the_first_pass());
   println!("{}", a_method_call_in_the_first_pass());
@@ -577,5 +826,16 @@ fn main() -> i32 {
   a_parameter_that_keeps_the_reference_after_the_local_reference_moves_on(&mut s, &mut s2, &mut v4);
   let mut v5 = one();
   println!("{}", a_local_reference_that_hides_a_struct_with_the_same_method(&mut v5));
+  println!("{}", a_reference_copied_out_in_the_same_if());
+  println!("{}", a_reference_a_call_copies_out_in_the_same_if());
+  println!("{}", a_reference_copied_out_in_the_same_inner_loop());
+  println!("{}", a_reference_that_an_if_gives_a_local());
+  println!("{}", an_enum_value_kept_in_a_local());
+  println!("{}", a_holder_that_a_static_method_makes());
+  println!("{}", a_holder_in_the_loop_that_a_call_fills());
+  println!("{}", a_holder_in_the_loop_that_an_assignment_fills());
+  println!("{}", a_holder_in_the_loop_that_a_call_fills_through_a_local_reference(&mut v5));
+  println!("{}", a_local_reference_that_a_generic_function_returns(&mut v5));
+  println!("{}", a_local_reference_into_a_struct_that_a_method_returns(&mut v5));
   return 0;
 }

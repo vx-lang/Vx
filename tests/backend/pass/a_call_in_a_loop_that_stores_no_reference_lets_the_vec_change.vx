@@ -8,7 +8,8 @@
 // Each loop below makes a call that cannot store a reference to a variable from before the loop.
 // So the next pass can change that variable, and the loop compiles. The value is a number, the
 // parameter says `!keeps`, `h` is passed as `&h` or to `&self`, or the `&mut` points at a
-// `Vec<i64>`. In the last loop, `h` keeps a reference into `w`, and `v` only gives the index.
+// `Vec<i64>`. In the loops with "index" in their names, `h` keeps a reference into `w`. `v`,
+// `items` or `idx` only gives the number that picks the element of `w`.
 //
 // RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 // RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
@@ -21,10 +22,18 @@
 // CHECK-NEXT: {{^}}a method whose parameter says !keeps: 15{{$}}
 // CHECK-NEXT: {{^}}a push into a &mut Vec<i64>: 5{{$}}
 // CHECK-NEXT: {{^}}an index from a method call: 4{{$}}
+// CHECK-NEXT: {{^}}an index from a field of an element: 3{{$}}
+// CHECK-NEXT: {{^}}an index read through a reference: 3{{$}}
+// CHECK-NEXT: {{^}}an index kept in locals: 3{{$}}
+// CHECK-NEXT: {{^}}a number given to a method through a local reference: 9{{$}}
 import std::vec;
 
 struct Holder {
   r : &i64,
+}
+
+struct Item {
+  at : i32,
 }
 
 fn length_if_zero(h : &mut Holder, n : i32) -> i32 {
@@ -199,6 +208,82 @@ fn an_index_from_a_method_call() -> i64 {
   return *h.r;
 }
 
+fn zero_to_four() -> Vec<i64> {
+  let mut w = Vec<i64>::new();
+  let mut k = 0i64;
+  for j in 0..5 {
+    w.push(k);
+    k = k + 1i64;
+  }
+  return w;
+}
+
+fn an_index_from_a_field_of_an_element() -> i64 {
+  let w = zero_to_four();
+  let mut items = Vec<Item>::new();
+  items.push(Item {
+    at : 3
+  });
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    items.push(Item {
+      at : 1
+    });
+    h.r = w.get_ref(items.get_ref(0).at);
+  }
+  return *h.r;
+}
+
+fn an_index_read_through_a_reference() -> i64 {
+  let w = zero_to_four();
+  let mut idx = Vec<i32>::new();
+  idx.push(3);
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    idx.push(1);
+    h.r = w.get_ref(*idx.get_ref(0));
+  }
+  return *h.r;
+}
+
+fn an_index_kept_in_locals() -> i64 {
+  let w = zero_to_four();
+  let mut idx = Vec<i32>::new();
+  idx.push(3);
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    idx.push(1);
+    let e = idx.get_ref(0);
+    let n = *e;
+    h.r = w.get_ref(n);
+  }
+  return *h.r;
+}
+
+fn a_number_given_to_a_method_through_a_local_reference() -> i32 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut total = 0;
+  for i in 0..3 {
+    v.push(6i64);
+    let hr = &mut h;
+    total = total + hr.length_if_zero(v.len());
+  }
+  return total;
+}
+
 fn main() -> i32 {
   println!("a number from a function call: {}", a_number_from_a_function_call());
   println!("a number from a method call: {}", a_number_from_a_method_call());
@@ -212,5 +297,9 @@ fn main() -> i32 {
   let mut v = one();
   println!("a push into a &mut Vec<i64>: {}", a_push_into_a_mut_vec_of_numbers(&mut out, &mut v));
   println!("an index from a method call: {}", an_index_from_a_method_call());
+  println!("an index from a field of an element: {}", an_index_from_a_field_of_an_element());
+  println!("an index read through a reference: {}", an_index_read_through_a_reference());
+  println!("an index kept in locals: {}", an_index_kept_in_locals());
+  println!("a number given to a method through a local reference: {}", a_number_given_to_a_method_through_a_local_reference());
   return 0;
 }
