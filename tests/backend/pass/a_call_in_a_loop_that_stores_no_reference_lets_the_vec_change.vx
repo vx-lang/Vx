@@ -5,13 +5,6 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// Each loop below makes a call that cannot store a reference to a variable from before the loop.
-// So the next pass can change that variable, and the loop compiles. The value is a number, the
-// parameter says `!keeps`, `h` is passed as `&h` or to `&self`, or the `&mut` points at a
-// `Vec<i64>`. In the loops with "index" in their names, `h` keeps a reference into `w`. `v`,
-// `items` or `idx` only gives the number that picks the element of `w`. In the last two loops,
-// the reference that `h` copies from a variable of the loop body does not point into `v`.
-//
 // RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 // RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
 // CHECK: {{^}}a number from a function call: 9{{$}}
@@ -328,7 +321,6 @@ fn a_number_given_to_a_method_through_a_local_reference() -> i32 {
   return total;
 }
 
-// `hr` is a `&mut Holder`, but `add_to_own` takes `&self`, so it cannot store `x` in `h`.
 fn a_method_that_takes_shared_self_through_a_local_reference() -> i64 {
   let mut v = one();
   let zero = 0i64;
@@ -387,7 +379,6 @@ fn an_index_from_a_method_call_on_a_local_reference() -> i64 {
   return *h.r;
 }
 
-// `at_of` only reads a number from `e`, a reference into `items`.
 fn a_local_reference_given_to_a_closure() -> i64 {
   let w = zero_to_four();
   let mut items = Vec<Item>::new();
@@ -412,8 +403,6 @@ fn a_local_reference_given_to_a_closure() -> i64 {
   return *h.r;
 }
 
-// Two blocks of the loop body declare a variable `x`. Only the second `x` goes into `h`, and it
-// points into `w`, not into `v`.
 fn two_locals_with_one_name() -> i64 {
   let mut v = one();
   let w = zero_to_four();
@@ -436,8 +425,6 @@ fn two_locals_with_one_name() -> i64 {
   return *h.r + total;
 }
 
-// `h.r = g.r` copies `&zero`. The reference into `v` goes into `g` after the copy, and each pass
-// makes a new `g`.
 fn a_local_holder_that_gets_a_reference_after_the_copy() -> i64 {
   let mut v = one();
   let zero = 0i64;

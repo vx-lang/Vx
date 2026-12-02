@@ -1055,10 +1055,6 @@ impl<'a> TypeChecker<'a> {
         self.string_literal_lets.retain(|_, (d, _)| *d + 1 < depth);
         self.borrow.unshadow(depth);
 
-        // Lexical Lifetime cleanup: Remove borrows originating in this scope. A borrow
-        // recorded at depth `d` was made when `scopes.len()` was `d`, so a variable of scope
-        // `i` is held at depth `i + 1`. A variable declared in the popped scope ends here even
-        // when an outer scope has a variable of the same name.
         let (scopes, pending) = (&self.scopes, &self.pending_lets);
         self.borrow.retain_scope(
             depth,
@@ -1086,7 +1082,6 @@ impl<'a> TypeChecker<'a> {
         declared.max(pending)
     }
 
-    /// The 1-based scope depth of `holder` if it is in scope (or pending), else the current scope.
     pub(crate) fn borrow_scope_depth(&self, holder: Option<&str>) -> usize {
         holder
             .and_then(|n| Self::holder_depth(&self.scopes, &self.pending_lets, n))

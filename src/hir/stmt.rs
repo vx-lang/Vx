@@ -296,8 +296,6 @@ impl<'a> TypeChecker<'a> {
         }
 
         self.borrow.enter_block(uses);
-        // Record pass-1 borrow checks for a loop body so they can be replayed against outer
-        // borrows that reach the next pass.
         let carried_root = (!is_function_body).then(|| self.borrow.block_count() - 1);
         let borrows_before_body = (!is_function_body).then(|| self.borrow.snapshot());
         if let Some(root) = carried_root {

@@ -785,8 +785,6 @@ impl<'a> TypeChecker<'a> {
                 if (j == i && is_direct) || !kept(j) {
                     continue;
                 }
-                // A value that holds no reference, such as a number or arithmetic result, gives
-                // the holder none.
                 if matches!(
                     other,
                     Expr::BinaryOp(_)
@@ -805,9 +803,6 @@ impl<'a> TypeChecker<'a> {
                 // store a reference to what `v` points at.
                 let mut read: Vec<String> = Vec::new();
                 crate::syntax::visit_expr_pruned(other, &mut |e| {
-                    // A sub-call or operator whose result cannot hold a reference, such as
-                    // `v.len()` inside `w.get_ref(v.len())` or `check(&v)` in an `if`, does
-                    // not pass a reference into the outer value.
                     if matches!(
                         e,
                         Expr::BinaryOp(_)
@@ -892,7 +887,6 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Variables whose held borrows `expr` may pass on to a call argument.
     fn collect_passed_on_vars(&self, expr: &Expr, out: &mut Vec<String>) {
         let mut add_block = |stmts: &[Statement]| {
             if let Some(Statement::ExprStmt(e)) = stmts.last() {
@@ -1074,9 +1068,6 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// The type a mutable reference argument points at, when it is one: `&mut x` gives the
-    /// type of `x`; a variable of type `&mut T` or `*mut T` gives `T`; a receiver is taken
-    /// to be one, since the method may borrow it mutably.
     pub(crate) fn mutable_reference_target(&self, arg: &Expr, is_receiver: bool) -> Option<Type> {
         if let Expr::Borrow(b) = arg {
             return if b.is_mut {

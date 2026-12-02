@@ -59,8 +59,6 @@ pub(crate) struct BorrowCx {
     pub(crate) current_params: HashMap<Symbol, Type>,
     /// The moves at each `break` and `continue` of the loops being checked, innermost last.
     pub(crate) loop_exits: Vec<LoopExits>,
-    /// Recorded pass-1 borrow events for enclosing loops, replayed against carried borrows at
-    /// the end of each loop body.
     pub(crate) loop_logs: Vec<crate::hir::check::loop_borrows::LoopBorrowLog>,
     /// How many of `loop_exits` are around the closure being checked. A `break` or `continue`
     /// in the closure needs a loop inside the closure.
@@ -124,8 +122,6 @@ pub(crate) struct LoopExits {
     /// The borrows at each `break` that a variable from before the loop holds. They reach the
     /// code after the loop, even when the rest of the body ends them.
     pub(crate) borrows_at_break: Vec<(Symbol, BorrowRecord)>,
-    /// The borrows at each `continue` that a variable from before the loop holds. They reach
-    /// the next pass of the loop, even when statements after the `continue` end them.
     pub(crate) borrows_at_continue: Vec<(Symbol, BorrowRecord)>,
     /// The count of scopes outside the loop.
     pub(crate) outer_depth: usize,
@@ -246,7 +242,6 @@ impl BorrowCx {
         false
     }
 
-    /// Snapshot the open block liveness from `root` to the innermost block.
     pub(crate) fn liveness_tail(&self, root: usize) -> Vec<(Rc<BlockUses>, usize)> {
         self.block_liveness[root..]
             .iter()
@@ -255,12 +250,6 @@ impl BorrowCx {
             .collect()
     }
 
-    /// Whether the borrow that the previous pass of the loop with body block `root` left in
-    /// `name` may still be read at the point captured by `tail`. It is, unless `name` gets a
-    /// new value before any read: later in this pass, or in the next pass before the statement
-    /// being checked. A statement that reads `name` anywhere counts as a read, so a branch is
-    /// never missed. The caller reads a parameter in `held_until_return` after the function
-    /// returns.
     pub(crate) fn carried_borrow_live_at(
         &self,
         name: &str,

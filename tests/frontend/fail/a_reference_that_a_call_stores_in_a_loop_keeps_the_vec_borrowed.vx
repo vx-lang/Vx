@@ -5,10 +5,6 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// In one pass of a loop, a call stores a reference to an element of `v` in `h`. The next pass
-// can change `v` before the call runs again, and `h` still holds that reference. So the change
-// is an error, as it is for the assignment `r = v.get_ref(0)`.
-//
 // RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 import std::vec;
 
@@ -157,7 +153,6 @@ fn a_call_in_an_if_condition() -> i64 {
   return *h.r;
 }
 
-// `keep` can read `h.r` before it stores the new reference. Rust refuses this loop too.
 fn a_call_on_every_pass() -> i64 {
   let mut v = one();
   let zero = 0i64;
@@ -220,7 +215,6 @@ fn a_call_through_a_local_reference_inside_the_loop(v : &mut Vec<i64>) -> i64 {
   return *h.r;
 }
 
-// `hr` points at `other` after the call, but `h` still holds the reference stored in the first pass.
 fn a_local_reference_reassigned_after_the_call(v : &mut Vec<i64>, other : &mut Holder) -> i64 {
   let zero = 0i64;
   let mut h = Holder {
@@ -249,7 +243,6 @@ fn a_call_through_a_reborrowed_parameter_inside_the_loop(p : &mut Holder, v : &m
   }
 }
 
-// `g` gets a new value at the end of the pass, but `h` copied the reference out of `g` first.
 fn a_reference_copied_out_before_the_holder_gets_a_new_value() -> i64 {
   let mut v = one();
   let zero = 0i64;
@@ -273,7 +266,6 @@ fn a_reference_copied_out_before_the_holder_gets_a_new_value() -> i64 {
   return total;
 }
 
-// As above, with calls that store the references.
 fn a_reference_a_call_copies_out_before_the_holder_gets_a_new_value() -> i64 {
   let mut v = one();
   let zero = 0i64;
@@ -297,8 +289,6 @@ fn a_reference_a_call_copies_out_before_the_holder_gets_a_new_value() -> i64 {
   return total;
 }
 
-// `h` gets a new value at the end of the pass, but the new value is the reference that `t`
-// copied out of `h`.
 fn a_reference_copied_into_a_local_before_the_holder_gets_a_new_value() -> i64 {
   let mut v = one();
   let zero = 0i64;
@@ -454,7 +444,6 @@ fn a_parameter_copied_into_a_local_reference(p : &mut Holder, v : &mut Vec<i64>)
   }
 }
 
-// From the second pass on, `hr` points at `h2`, so the call stores the reference in `h2`.
 fn an_outer_reference_that_the_loop_points_at_another_holder(v : &mut Vec<i64>) -> i64 {
   let zero = 0i64;
   let mut h = Holder {
@@ -475,7 +464,6 @@ fn an_outer_reference_that_the_loop_points_at_another_holder(v : &mut Vec<i64>) 
   return *h2.r;
 }
 
-// The function does not read `p` after the loop, but its caller can read the stored reference.
 fn a_parameter_that_the_function_does_not_read_again(p : &mut Holder, other : &mut Holder, v : &mut Vec<i64>) -> void {
   let mut hr = &mut *p;
   for i in 0..3 {
@@ -488,7 +476,6 @@ fn a_parameter_that_the_function_does_not_read_again(p : &mut Holder, other : &m
   }
 }
 
-// `hr` points at `other` from the second pass on. `p` keeps the reference from the first pass.
 fn a_parameter_that_keeps_the_reference_after_the_local_reference_moves_on(p : &mut Holder, other : &mut Holder, v : &mut Vec<i64>) -> void {
   let mut hr = &mut *p;
   for i in 0..3 {
@@ -501,8 +488,6 @@ fn a_parameter_that_keeps_the_reference_after_the_local_reference_moves_on(p : &
   }
 }
 
-// The `hr` of the loop body is a reference, not the `Counter` named `hr` before the loop.
-// `Counter` has a method `take` too, but its `take` keeps no reference.
 fn a_local_reference_that_hides_a_struct_with_the_same_method(v : &mut Vec<i64>) -> i64 {
   let zero = 0i64;
   let mut h = Holder {
@@ -523,7 +508,6 @@ fn a_local_reference_that_hides_a_struct_with_the_same_method(v : &mut Vec<i64>)
   return *h.r;
 }
 
-// The `hr` of the loop body is a reference, not the number `hr` declared before the loop.
 fn a_local_reference_that_hides_a_number(v : &mut Vec<i64>) -> i64 {
   let zero = 0i64;
   let mut h = Holder {
@@ -542,8 +526,6 @@ fn a_local_reference_that_hides_a_number(v : &mut Vec<i64>) -> i64 {
   return *h.r;
 }
 
-// The `if` copies the reference out of `g` after it stores it. `g` gets a new value later,
-// but `h` keeps the reference.
 fn a_reference_copied_out_in_the_same_if() -> i64 {
   let mut v = one();
   let zero = 0i64;
@@ -569,7 +551,6 @@ fn a_reference_copied_out_in_the_same_if() -> i64 {
   return total;
 }
 
-// As above, with calls that store the references.
 fn a_reference_a_call_copies_out_in_the_same_if() -> i64 {
   let mut v = one();
   let zero = 0i64;
@@ -595,7 +576,6 @@ fn a_reference_a_call_copies_out_in_the_same_if() -> i64 {
   return total;
 }
 
-// As above, in an inner loop.
 fn a_reference_copied_out_in_the_same_inner_loop() -> i64 {
   let mut v = one();
   let zero = 0i64;
@@ -676,7 +656,6 @@ fn a_holder_that_a_static_method_makes() -> i64 {
   return *h.r;
 }
 
-// A call stores the reference in `g`, a holder of the loop body. Then `h = g` copies it.
 fn a_holder_in_the_loop_that_a_call_fills() -> i64 {
   let mut v = one();
   let zero = 0i64;
@@ -697,7 +676,6 @@ fn a_holder_in_the_loop_that_a_call_fills() -> i64 {
   return *h.r;
 }
 
-// As above, with an assignment to a field of `g`.
 fn a_holder_in_the_loop_that_an_assignment_fills() -> i64 {
   let mut v = one();
   let zero = 0i64;
@@ -718,7 +696,6 @@ fn a_holder_in_the_loop_that_an_assignment_fills() -> i64 {
   return *h.r;
 }
 
-// As above, with a call that stores through `gr`, which points at `g`.
 fn a_holder_in_the_loop_that_a_call_fills_through_a_local_reference(v : &mut Vec<i64>) -> i64 {
   let zero = 0i64;
   let mut h = Holder {
@@ -739,7 +716,6 @@ fn a_holder_in_the_loop_that_a_call_fills_through_a_local_reference(v : &mut Vec
   return *h.r;
 }
 
-// `id(&mut h)` returns its argument, so `hr` points at `h`.
 fn a_local_reference_that_a_generic_function_returns(v : &mut Vec<i64>) -> i64 {
   let zero = 0i64;
   let mut h = Holder {
@@ -756,7 +732,6 @@ fn a_local_reference_that_a_generic_function_returns(v : &mut Vec<i64>) -> i64 {
   return *h.r;
 }
 
-// `pair.first_mut()` returns a reference into `pair`, which is not a reference itself.
 fn a_local_reference_into_a_struct_that_a_method_returns(v : &mut Vec<i64>) -> i64 {
   let zero = 0i64;
   let mut pair = Pair {
@@ -775,7 +750,6 @@ fn a_local_reference_into_a_struct_that_a_method_returns(v : &mut Vec<i64>) -> i
   return *pair.first.r;
 }
 
-// `&mut *pick(&mut h)` points at `h`, as `pick(&mut h)` does.
 fn a_local_reference_through_a_dereferenced_call(v : &mut Vec<i64>) -> i64 {
   let zero = 0i64;
   let mut h = Holder {
@@ -792,7 +766,6 @@ fn a_local_reference_through_a_dereferenced_call(v : &mut Vec<i64>) -> i64 {
   return *h.r;
 }
 
-// `q` points at `pair` through `p`, so `q.first_mut()` returns a reference into `pair`.
 fn a_method_call_on_a_reborrowed_local_reference(v : &mut Vec<i64>) -> i64 {
   let zero = 0i64;
   let mut pair = Pair {
@@ -813,7 +786,6 @@ fn a_method_call_on_a_reborrowed_local_reference(v : &mut Vec<i64>) -> i64 {
   return *pair.first.r;
 }
 
-// `links.left` points at `h`.
 fn a_local_struct_with_a_reference_to_the_holder(v : &mut Vec<i64>) -> i64 {
   let zero = 0i64;
   let mut h = Holder {
@@ -832,8 +804,6 @@ fn a_local_struct_with_a_reference_to_the_holder(v : &mut Vec<i64>) -> i64 {
   return *h.r;
 }
 
-// Two blocks of the loop body declare a variable `p`. The first `p` points at `pair`. The
-// second `p` is a number, and it does not hide what the first `p` does.
 fn two_locals_with_one_name(v : &mut Vec<i64>) -> i64 {
   let zero = 0i64;
   let mut pair = Pair {
@@ -858,8 +828,6 @@ fn two_locals_with_one_name(v : &mut Vec<i64>) -> i64 {
   return *pair.first.r + total;
 }
 
-// `h.r = g.r` comes before `g.r = v.get_ref(0)`, but both are in an inner loop. The second pass
-// of the inner loop copies the reference that the first pass put in `g`.
 fn a_local_holder_that_gets_a_reference_after_the_copy_in_an_inner_loop() -> i64 {
   let mut v = one();
   let zero = 0i64;
@@ -880,7 +848,6 @@ fn a_local_holder_that_gets_a_reference_after_the_copy_in_an_inner_loop() -> i64
   return *h.r;
 }
 
-// `t` copies `g.r` before `g.r = v.get_ref(0)`, but the `else` block reads `g.r` after it.
 fn a_local_holder_read_before_and_after_it_gets_a_reference() -> i64 {
   let mut v = one();
   let zero = 0i64;

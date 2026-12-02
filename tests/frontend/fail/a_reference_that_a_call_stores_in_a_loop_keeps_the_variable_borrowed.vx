@@ -5,9 +5,6 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// In one pass of a loop, a call stores a reference to a variable in `h`. The next pass changes
-// that variable while `h` still holds the reference, so the change is an error.
-//
 // RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 
 struct Holder {
@@ -43,7 +40,6 @@ impl Number {
   }
 }
 
-// `save_in` takes `&self`, and stores a reference to its receiver `n` in `h`.
 fn a_method_that_stores_a_reference_to_its_receiver() -> i64 {
   let zero = 0i64;
   let mut n = Number {
@@ -82,7 +78,6 @@ fn a_reference_inside_a_struct_argument() -> i64 {
   return *h.r;
 }
 
-// The body ends in `break`, but the `continue` starts a next pass after the call.
 fn a_call_before_a_continue_in_a_loop_that_ends_in_break() -> i64 {
   let zero = 0i64;
   let mut x = 1i64;
@@ -101,7 +96,6 @@ fn a_call_before_a_continue_in_a_loop_that_ends_in_break() -> i64 {
   return *h.r;
 }
 
-// `h` gets a new value at the end of the pass, but the `continue` skips it after the call.
 fn a_call_before_a_continue_that_skips_the_new_value() -> i64 {
   let zero = 0i64;
   let mut x = 1i64;
@@ -122,7 +116,6 @@ fn a_call_before_a_continue_that_skips_the_new_value() -> i64 {
   return *h.r;
 }
 
-// `h` gets a new value at the end of the pass, but the new value copies the reference out of `h`.
 fn a_new_value_that_keeps_the_stored_reference() -> i64 {
   let zero = 0i64;
   let mut x = 1i64;
@@ -140,8 +133,6 @@ fn a_new_value_that_keeps_the_stored_reference() -> i64 {
   return *h.r;
 }
 
-// `h` gets a new value at the end of the pass, but `t` copied the stored reference out of `h`
-// first, and the new value holds `t`.
 fn a_reference_copied_out_before_the_new_value() -> i64 {
   let zero = 0i64;
   let mut x = 1i64;

@@ -902,8 +902,6 @@ impl<'a> TypeChecker<'a> {
         };
         self.restore_moved(joined);
         self.record_loop_branch_end(else_ends, true);
-        // Only branches that reach the code after the `if` leave borrows here. A branch ending in
-        // `break` or `continue` already recorded its borrows for after the loop or the next pass.
         match (then_ends, else_ends) {
             (false, false) => self.borrow.add_back(then_borrows),
             (false, true) => {

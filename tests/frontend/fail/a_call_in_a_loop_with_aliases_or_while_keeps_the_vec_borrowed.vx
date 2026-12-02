@@ -5,11 +5,6 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// A call in a `for`, `while`, or `loop` body can store a reference to an element of a vector
-// through a reborrow, field, method result, branch, struct wrapper, indirect call, `unsafe`
-// block, or `match` arm. The next pass cannot change or read the vector in a way that conflicts
-// with that borrow.
-//
 // RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 import std::vec;
 

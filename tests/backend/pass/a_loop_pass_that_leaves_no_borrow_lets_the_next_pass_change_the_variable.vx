@@ -5,9 +5,6 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// Each loop below makes a call with `&x` and then changes `x` in the next pass. No reference to
-// `x` from one pass reaches the next pass, so each loop compiles.
-//
 // RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 // RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
 // CHECK: {{^}}a number made from a reference: 21{{$}}
@@ -109,7 +106,6 @@ fn a_holder_declared_in_the_loop() -> i64 {
   return *h.r;
 }
 
-// `twice(x)` takes the `x` of the loop, an `i64`, not the `Plain` from before the loop.
 fn a_variable_declared_in_the_loop() -> i64 {
   let zero = 0i64;
   let mut h = Holder {

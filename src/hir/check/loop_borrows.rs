@@ -5,15 +5,6 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-//
-// A pass of a loop body can leave a borrow in a variable declared before the loop.
-// The next pass then starts with that borrow active. Instead of predicting borrows
-// from untyped syntax before checking the body, we record each borrow check during
-// the real check of the body, collect the outer borrows that reach the next pass
-// (from the end of the body and from every `continue`), and replay those checks
-// against the carried borrows.
-//
-//===----------------------------------------------------------------------===//
 
 use super::super::*;
 use crate::hir::borrow_cx::BlockUses;
@@ -25,7 +16,6 @@ use std::rc::Rc;
 type HolderKey = (Symbol, usize);
 type ActiveCarried = HashMap<HolderKey, Vec<(Symbol, BorrowRecord)>>;
 
-/// A borrow-checking operation performed during pass 1 of a loop body.
 pub(crate) enum LoopAccessKind {
     Borrow { is_mut: bool },
     BorrowOtherElement { copy_tokens: HashSet<String> },
@@ -34,8 +24,6 @@ pub(crate) enum LoopAccessKind {
     Move,
 }
 
-/// An event recorded during pass 1 of a loop body so pass 2 can replay borrow checks
-/// against borrows carried from pass 1.
 pub(crate) enum LoopEvent {
     Access {
         base: Symbol,
@@ -44,9 +32,7 @@ pub(crate) enum LoopEvent {
         span: Span,
         liveness_tail: Vec<(Rc<BlockUses>, usize)>,
     },
-    /// `holder = rhs` overwrote `holder` without reading it.
     KillHolder(HolderKey),
-    /// `to` copied borrows held by `from`.
     Copy {
         from: HolderKey,
         to: HolderKey,
@@ -61,14 +47,17 @@ pub(crate) enum LoopEvent {
     },
 }
 
-/// Recorded pass-1 events for one enclosing loop body.
+pub(crate) struct StoreThroughRef {
+    pub(crate) ref_var: Symbol,
+    pub(crate) base: Symbol,
+    pub(crate) record: BorrowRecord,
+}
+
 pub(crate) struct LoopBorrowLog {
     pub(crate) root: usize,
     pub(crate) outer_depth: usize,
     pub(crate) events: Vec<LoopEvent>,
-    /// Stores made through an outer reference variable in pass 1, as `(ref_var, base, record)`.
-    /// If pass 1 later retargets `ref_var` to another outer variable `h2`, pass 2 stores there.
-    pub(crate) stores_through_refs: Vec<(Symbol, Symbol, BorrowRecord)>,
+    pub(crate) stores_through_refs: Vec<StoreThroughRef>,
     pub(crate) has_copies: bool,
 }
 
@@ -108,7 +97,6 @@ fn merge_active_branches(branches: Vec<ActiveCarried>) -> ActiveCarried {
 }
 
 impl<'a> TypeChecker<'a> {
-    /// Start recording pass-1 events for the loop body at `root`.
     pub(crate) fn start_loop_borrow_log(&mut self, root: usize) {
         let Some(outer_depth) = self.borrow.loop_exits.last().map(|l| l.outer_depth) else {
             return;
@@ -122,13 +110,11 @@ impl<'a> TypeChecker<'a> {
         });
     }
 
-    /// Copy borrows from `from` to `to` and log the edge for enclosing loops.
     pub(crate) fn copy_borrows_tracked(&mut self, from: &str, to: &str, scope_depth: usize) {
         self.borrow.copy_borrows(from, to, scope_depth);
         self.record_loop_copy(from, to);
     }
 
-    /// Copy borrows reachable through `from` to `to` and log every edge for enclosing loops.
     pub(crate) fn copy_borrows_through_tracked(
         &mut self,
         from: &str,
@@ -161,7 +147,6 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Record a store of `record` on `base` made through reference variable `ref_var`.
     pub(crate) fn record_loop_store_through_ref(
         &mut self,
         ref_var: &str,
@@ -179,14 +164,15 @@ impl<'a> TypeChecker<'a> {
         };
         for log in &mut self.borrow.loop_logs {
             if ref_depth <= log.outer_depth && base_depth <= log.outer_depth {
-                log.stores_through_refs
-                    .push((ref_var.into(), base.into(), record.clone()));
+                log.stores_through_refs.push(StoreThroughRef {
+                    ref_var: ref_var.into(),
+                    base: base.into(),
+                    record: record.clone(),
+                });
             }
         }
     }
 
-    /// Record a borrow-checking operation on `base` for every enclosing loop whose
-    /// scope encloses `base`.
     pub(crate) fn record_loop_access(
         &mut self,
         base: &str,
@@ -234,8 +220,6 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Record that `holder` was overwritten without being read, ending any carried borrow
-    /// it held on this path.
     pub(crate) fn record_loop_kill_holder(&mut self, holder: &str) {
         if self.speculating || self.borrow.loop_logs.is_empty() {
             return;
@@ -279,8 +263,6 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// A `continue` starts the next pass of the innermost loop. Each active borrow held by a
-    /// variable from before the loop reaches that next pass.
     pub(crate) fn note_borrows_at_continue(&mut self) {
         let Some(outer_depth) = self.borrow.loop_exits.last().map(|l| l.outer_depth) else {
             return;
@@ -298,7 +280,6 @@ impl<'a> TypeChecker<'a> {
             .find_map(|s| s.get(name).map(|(t, _)| t))
     }
 
-    /// Active borrows whose holder was declared at or outside `outer_depth`.
     fn outer_held_borrows(&self, outer_depth: usize) -> Vec<(Symbol, BorrowRecord)> {
         self.borrow
             .added_since(&HashMap::new())
@@ -340,8 +321,6 @@ impl<'a> TypeChecker<'a> {
         active
     }
 
-    /// Finish pass 1 for the loop body at `root` and replay recorded accesses against all
-    /// outer borrows carried into pass 2.
     pub(crate) fn finish_loop_borrow_log(
         &mut self,
         root: usize,
@@ -362,139 +341,167 @@ impl<'a> TypeChecker<'a> {
             carried_list.extend(std::mem::take(&mut exits.borrows_at_continue));
         }
 
-        // If pass 1 retargeted an outer reference `hr` to another outer variable `h2` (leaving a
-        // carried `&mut` borrow of `h2` held by `hr`), any store made through `hr` in pass 1 will
-        // land in `h2` on pass 2.
         if !log.stores_through_refs.is_empty() {
-            let mut ref_targets: HashMap<String, Vec<String>> = HashMap::new();
-            for (target, record) in &carried_list {
-                if record.is_mut {
-                    if let Some(borrower) = &record.borrower_name {
-                        ref_targets
-                            .entry(borrower.clone())
-                            .or_default()
-                            .push(target.to_string());
-                    }
-                }
-            }
-            for (ref_var, base, record) in &log.stores_through_refs {
-                let mut seen: HashSet<String> = HashSet::new();
-                let mut pending = vec![ref_var.to_string()];
-                while let Some(name) = pending.pop() {
-                    if !seen.insert(name.clone()) {
-                        continue;
-                    }
-                    if let Some(targets) = ref_targets.get(&name) {
-                        for target in targets {
-                            pending.push(target.clone());
-                            if self
-                                .lookup(target)
-                                .is_some_and(|(t, _)| self.type_can_hold_reference(t))
-                            {
-                                let mut forwarded = record.clone();
-                                forwarded.borrower_name = Some(target.clone());
-                                forwarded.scope_depth =
-                                    self.borrow_scope_depth(Some(target.as_str()));
-                                carried_list.push((base.clone(), forwarded));
-                            }
-                        }
-                    }
-                }
-            }
+            self.forward_stores_through_retargeted_refs(
+                &log.stores_through_refs,
+                &mut carried_list,
+            );
         }
-
         if carried_list.is_empty() {
             return;
         }
-
-        // Propagate carried borrows across recorded copy edges (`h.r = g.r`, `let t = g.r; h.r = t`)
-        // to a fixed point. Newly reached outer borrows are also recorded in `self.borrow` so
-        // enclosing loops and code after this loop see them.
         if log.has_copies {
-            let mut changed = true;
-            while changed {
-                changed = false;
-                let mut active = self.seed_active_from_list(&carried_list);
-                let mut branch_stack: Vec<ActiveBranchFrame> = Vec::new();
-                let mut new_outer: Vec<(Symbol, BorrowRecord)> = Vec::new();
-                for event in &log.events {
-                    match event {
-                        LoopEvent::KillHolder(key) => {
-                            if !self.borrow.held_until_return.contains(key.0.as_ref()) {
-                                active.remove(key);
-                            }
-                        }
-                        LoopEvent::Copy { from, to } => {
-                            let Some(items) = active.get(from).cloned() else {
-                                continue;
-                            };
-                            let mut copied_items: Vec<(Symbol, BorrowRecord)> = Vec::new();
-                            for (base, record) in items {
-                                if base == to.0 {
-                                    continue;
-                                }
-                                let mut copied = record;
-                                copied.borrower_name = Some(to.0.to_string());
-                                copied.scope_depth = to.1;
-                                copied_items.push((base, copied));
-                            }
-                            let entry = active.entry(to.clone()).or_default();
-                            for (base, copied) in copied_items {
-                                push_unique_carried(entry, base.clone(), copied.clone());
-                                if to.1 <= outer_depth
-                                    && !carried_list.iter().any(|(b, r)| {
-                                        b == &base
-                                            && r.borrower_name == copied.borrower_name
-                                            && r.is_mut == copied.is_mut
-                                            && r.path == copied.path
-                                    })
-                                {
-                                    push_unique_carried(&mut new_outer, base, copied);
-                                }
-                            }
-                        }
-                        LoopEvent::BranchStart => {
-                            branch_stack.push(ActiveBranchFrame {
-                                before: active.clone(),
-                                reaching: Vec::new(),
-                            });
-                        }
-                        LoopEvent::BranchNext { prev_ended_early } => {
-                            if let Some(frame) = branch_stack.last_mut() {
-                                if !prev_ended_early {
-                                    frame.reaching.push(active);
-                                }
-                                active = frame.before.clone();
-                            }
-                        }
-                        LoopEvent::BranchEnd {
-                            last_ended_early,
-                            exhaustive,
-                        } => {
-                            if let Some(mut frame) = branch_stack.pop() {
-                                if !last_ended_early {
-                                    frame.reaching.push(active);
-                                }
-                                if !exhaustive {
-                                    frame.reaching.push(frame.before);
-                                }
-                                active = merge_active_branches(frame.reaching);
-                            }
-                        }
-                        LoopEvent::Access { .. } => {}
-                    }
-                }
-                if !new_outer.is_empty() {
-                    changed = true;
-                    for (base, record) in &new_outer {
-                        self.borrow.record(base.as_ref(), record.clone());
-                    }
-                    carried_list.extend(new_outer);
+            self.propagate_carried_borrows_across_copies(
+                &log.events,
+                outer_depth,
+                &mut carried_list,
+            );
+        }
+
+        let newly_carried = Self::filter_new_carried_borrows(root, carried_list, borrows_before);
+        if newly_carried.is_empty() {
+            return;
+        }
+
+        self.replay_loop_events(root, outer_depth, log.events, &newly_carried);
+    }
+
+    fn forward_stores_through_retargeted_refs(
+        &self,
+        stores: &[StoreThroughRef],
+        carried_list: &mut Vec<(Symbol, BorrowRecord)>,
+    ) {
+        let mut ref_targets: HashMap<String, Vec<String>> = HashMap::new();
+        for (target, record) in carried_list.iter() {
+            if record.is_mut {
+                if let Some(borrower) = &record.borrower_name {
+                    ref_targets
+                        .entry(borrower.clone())
+                        .or_default()
+                        .push(target.to_string());
                 }
             }
         }
+        for store in stores {
+            let mut seen: HashSet<String> = HashSet::new();
+            let mut pending = vec![store.ref_var.to_string()];
+            while let Some(name) = pending.pop() {
+                if !seen.insert(name.clone()) {
+                    continue;
+                }
+                let Some(targets) = ref_targets.get(&name) else {
+                    continue;
+                };
+                for target in targets {
+                    pending.push(target.clone());
+                    if self
+                        .lookup(target)
+                        .is_some_and(|(t, _)| self.type_can_hold_reference(t))
+                    {
+                        let mut forwarded = store.record.clone();
+                        forwarded.borrower_name = Some(target.clone());
+                        forwarded.scope_depth = self.borrow_scope_depth(Some(target.as_str()));
+                        carried_list.push((store.base.clone(), forwarded));
+                    }
+                }
+            }
+        }
+    }
 
-        // Drop records already active before the loop (pass 1 already checked against those).
+    fn propagate_carried_borrows_across_copies(
+        &mut self,
+        events: &[LoopEvent],
+        outer_depth: usize,
+        carried_list: &mut Vec<(Symbol, BorrowRecord)>,
+    ) {
+        let mut changed = true;
+        while changed {
+            changed = false;
+            let mut active = self.seed_active_from_list(carried_list);
+            let mut branch_stack: Vec<ActiveBranchFrame> = Vec::new();
+            let mut new_outer: Vec<(Symbol, BorrowRecord)> = Vec::new();
+            for event in events {
+                match event {
+                    LoopEvent::KillHolder(key) => {
+                        if !self.borrow.held_until_return.contains(key.0.as_ref()) {
+                            active.remove(key);
+                        }
+                    }
+                    LoopEvent::Copy { from, to } => {
+                        let Some(items) = active.get(from).cloned() else {
+                            continue;
+                        };
+                        let mut copied_items: Vec<(Symbol, BorrowRecord)> = Vec::new();
+                        for (base, record) in items {
+                            if base == to.0 {
+                                continue;
+                            }
+                            let mut copied = record;
+                            copied.borrower_name = Some(to.0.to_string());
+                            copied.scope_depth = to.1;
+                            copied_items.push((base, copied));
+                        }
+                        let entry = active.entry(to.clone()).or_default();
+                        for (base, copied) in copied_items {
+                            push_unique_carried(entry, base.clone(), copied.clone());
+                            if to.1 <= outer_depth
+                                && !carried_list.iter().any(|(b, r)| {
+                                    b == &base
+                                        && r.borrower_name == copied.borrower_name
+                                        && r.is_mut == copied.is_mut
+                                        && r.path == copied.path
+                                })
+                            {
+                                push_unique_carried(&mut new_outer, base, copied);
+                            }
+                        }
+                    }
+                    LoopEvent::BranchStart => {
+                        branch_stack.push(ActiveBranchFrame {
+                            before: active.clone(),
+                            reaching: Vec::new(),
+                        });
+                    }
+                    LoopEvent::BranchNext { prev_ended_early } => {
+                        if let Some(frame) = branch_stack.last_mut() {
+                            if !prev_ended_early {
+                                frame.reaching.push(active);
+                            }
+                            active = frame.before.clone();
+                        }
+                    }
+                    LoopEvent::BranchEnd {
+                        last_ended_early,
+                        exhaustive,
+                    } => {
+                        if let Some(mut frame) = branch_stack.pop() {
+                            if !last_ended_early {
+                                frame.reaching.push(active);
+                            }
+                            if !exhaustive {
+                                frame.reaching.push(frame.before);
+                            }
+                            active = merge_active_branches(frame.reaching);
+                        }
+                    }
+                    LoopEvent::Access { .. } => {}
+                }
+            }
+            if !new_outer.is_empty() {
+                changed = true;
+                for (base, record) in &new_outer {
+                    self.borrow.record(base.as_ref(), record.clone());
+                }
+                carried_list.extend(new_outer);
+            }
+        }
+    }
+
+    fn filter_new_carried_borrows(
+        root: usize,
+        carried_list: Vec<(Symbol, BorrowRecord)>,
+        borrows_before: &HashMap<Symbol, Vec<BorrowRecord>>,
+    ) -> Vec<(Symbol, BorrowRecord)> {
         let mut newly_carried: Vec<(Symbol, BorrowRecord)> = Vec::new();
         for (base, mut record) in carried_list {
             let already_before = borrows_before
@@ -506,13 +513,19 @@ impl<'a> TypeChecker<'a> {
             record.carried_from = Some(root);
             push_unique_carried(&mut newly_carried, base, record);
         }
-        if newly_carried.is_empty() {
-            return;
-        }
+        newly_carried
+    }
 
-        let mut active = self.seed_active_from_list(&newly_carried);
+    fn replay_loop_events(
+        &mut self,
+        root: usize,
+        outer_depth: usize,
+        events: Vec<LoopEvent>,
+        newly_carried: &[(Symbol, BorrowRecord)],
+    ) {
+        let mut active = self.seed_active_from_list(newly_carried);
         let mut branch_stack: Vec<ActiveBranchFrame> = Vec::new();
-        for event in log.events {
+        for event in events {
             match event {
                 LoopEvent::KillHolder(key) => {
                     if !self.borrow.held_until_return.contains(key.0.as_ref()) {
