@@ -9,7 +9,8 @@
 // So the next pass can change that variable, and the loop compiles. The value is a number, the
 // parameter says `!keeps`, `h` is passed as `&h` or to `&self`, or the `&mut` points at a
 // `Vec<i64>`. In the loops with "index" in their names, `h` keeps a reference into `w`. `v`,
-// `items` or `idx` only gives the number that picks the element of `w`.
+// `items` or `idx` only gives the number that picks the element of `w`. In the last two loops,
+// the reference that `h` copies from a variable of the loop body does not point into `v`.
 //
 // RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 // RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
@@ -26,6 +27,12 @@
 // CHECK-NEXT: {{^}}an index read through a reference: 3{{$}}
 // CHECK-NEXT: {{^}}an index kept in locals: 3{{$}}
 // CHECK-NEXT: {{^}}a number given to a method through a local reference: 9{{$}}
+// CHECK-NEXT: {{^}}a method that takes &self through a local reference: 15{{$}}
+// CHECK-NEXT: {{^}}a method call on a local reference to an element: 9{{$}}
+// CHECK-NEXT: {{^}}an index from a method call on a local reference: 3{{$}}
+// CHECK-NEXT: {{^}}a local reference given to a closure: 3{{$}}
+// CHECK-NEXT: {{^}}two locals with one name: 6{{$}}
+// CHECK-NEXT: {{^}}a local holder that gets a reference after the copy: 0{{$}}
 import std::vec;
 
 struct Holder {
@@ -77,6 +84,12 @@ impl Holder {
       return n;
     }
     return 0;
+  }
+}
+
+impl Item {
+  fn position(self : &Item) -> i32 {
+    return self.at;
   }
 }
 
@@ -284,6 +297,133 @@ fn a_number_given_to_a_method_through_a_local_reference() -> i32 {
   return total;
 }
 
+// `hr` is a `&mut Holder`, but `add_to_own` takes `&self`, so it cannot store `x` in `h`.
+fn a_method_that_takes_shared_self_through_a_local_reference() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut total = 0i64;
+  for i in 0..3 {
+    v.push(6i64);
+    let hr = &mut h;
+    total = total + hr.add_to_own(v.get_ref(0));
+  }
+  return total;
+}
+
+fn a_method_call_on_a_local_reference_to_an_element() -> i32 {
+  let w = zero_to_four();
+  let mut items = Vec<Item>::new();
+  items.push(Item {
+    at : 3
+  });
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut total = 0;
+  for i in 0..3 {
+    items.push(Item {
+      at : 1
+    });
+    let e = items.get_ref(0);
+    let n = e.at;
+    total = total + e.position();
+    h.r = w.get_ref(n);
+  }
+  return total;
+}
+
+fn an_index_from_a_method_call_on_a_local_reference() -> i64 {
+  let w = zero_to_four();
+  let mut items = Vec<Item>::new();
+  items.push(Item {
+    at : 3
+  });
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    items.push(Item {
+      at : 1
+    });
+    let e = items.get_ref(0);
+    h.r = w.get_ref(e.position());
+  }
+  return *h.r;
+}
+
+// `at_of` only reads a number from `e`, a reference into `items`.
+fn a_local_reference_given_to_a_closure() -> i64 {
+  let w = zero_to_four();
+  let mut items = Vec<Item>::new();
+  items.push(Item {
+    at : 3
+  });
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut total = 0;
+  let at_of = |x : &Item| x.at;
+  for i in 0..3 {
+    items.push(Item {
+      at : 1
+    });
+    let e = items.get_ref(0);
+    total = total + at_of(e);
+    let n = e.at;
+    h.r = w.get_ref(n);
+  }
+  return *h.r;
+}
+
+// Two blocks of the loop body declare a variable `x`. Only the second `x` goes into `h`, and it
+// points into `w`, not into `v`.
+fn two_locals_with_one_name() -> i64 {
+  let mut v = one();
+  let w = zero_to_four();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut total = 0i64;
+  for i in 0..3 {
+    v.push(6i64);
+    if i == 0 {
+      let x = v.get_ref(0);
+      total = total + *x;
+    }
+    if i == 1 {
+      let x = w.get_ref(1);
+      h.r = x;
+    }
+  }
+  return *h.r + total;
+}
+
+// `h.r = g.r` copies `&zero`. The reference into `v` goes into `g` after the copy, and each pass
+// makes a new `g`.
+fn a_local_holder_that_gets_a_reference_after_the_copy() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    v.push(6i64);
+    let mut g = Holder {
+      r : &zero
+    };
+    h.r = g.r;
+    g.r = v.get_ref(0);
+  }
+  return *h.r;
+}
+
 fn main() -> i32 {
   println!("a number from a function call: {}", a_number_from_a_function_call());
   println!("a number from a method call: {}", a_number_from_a_method_call());
@@ -301,5 +441,11 @@ fn main() -> i32 {
   println!("an index read through a reference: {}", an_index_read_through_a_reference());
   println!("an index kept in locals: {}", an_index_kept_in_locals());
   println!("a number given to a method through a local reference: {}", a_number_given_to_a_method_through_a_local_reference());
+  println!("a method that takes &self through a local reference: {}", a_method_that_takes_shared_self_through_a_local_reference());
+  println!("a method call on a local reference to an element: {}", a_method_call_on_a_local_reference_to_an_element());
+  println!("an index from a method call on a local reference: {}", an_index_from_a_method_call_on_a_local_reference());
+  println!("a local reference given to a closure: {}", a_local_reference_given_to_a_closure());
+  println!("two locals with one name: {}", two_locals_with_one_name());
+  println!("a local holder that gets a reference after the copy: {}", a_local_holder_that_gets_a_reference_after_the_copy());
   return 0;
 }

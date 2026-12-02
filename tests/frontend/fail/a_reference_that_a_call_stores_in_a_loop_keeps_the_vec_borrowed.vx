@@ -775,6 +775,135 @@ fn a_local_reference_into_a_struct_that_a_method_returns(v : &mut Vec<i64>) -> i
   return *pair.first.r;
 }
 
+// `&mut *pick(&mut h)` points at `h`, as `pick(&mut h)` does.
+fn a_local_reference_through_a_dereferenced_call(v : &mut Vec<i64>) -> i64 {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      let hr = &mut *pick(&mut h);
+      keep(hr, v.get_ref(0));
+    }
+  }
+  return *h.r;
+}
+
+// `q` points at `pair` through `p`, so `q.first_mut()` returns a reference into `pair`.
+fn a_method_call_on_a_reborrowed_local_reference(v : &mut Vec<i64>) -> i64 {
+  let zero = 0i64;
+  let mut pair = Pair {
+    first : Holder {
+      r : &zero
+    }
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      let p = &mut pair;
+      let q = &mut *p;
+      let hr = q.first_mut();
+      keep(hr, v.get_ref(0));
+    }
+  }
+  return *pair.first.r;
+}
+
+// `links.left` points at `h`.
+fn a_local_struct_with_a_reference_to_the_holder(v : &mut Vec<i64>) -> i64 {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      let links = Links {
+        left : &mut h
+      };
+      keep(links.left, v.get_ref(0));
+    }
+  }
+  return *h.r;
+}
+
+// Two blocks of the loop body declare a variable `p`. The first `p` points at `pair`. The
+// second `p` is a number, and it does not hide what the first `p` does.
+fn two_locals_with_one_name(v : &mut Vec<i64>) -> i64 {
+  let zero = 0i64;
+  let mut pair = Pair {
+    first : Holder {
+      r : &zero
+    }
+  };
+  let mut total = 0i64;
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      let p = &mut pair;
+      let hr = p.first_mut();
+      keep(hr, v.get_ref(0));
+    }
+    if i == 1 {
+      let p = 5i64;
+      total = total + p;
+    }
+  }
+  return *pair.first.r + total;
+}
+
+// `h.r = g.r` comes before `g.r = v.get_ref(0)`, but both are in an inner loop. The second pass
+// of the inner loop copies the reference that the first pass put in `g`.
+fn a_local_holder_that_gets_a_reference_after_the_copy_in_an_inner_loop() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    let mut g = Holder {
+      r : &zero
+    };
+    for j in 0..2 {
+      h.r = g.r;
+      g.r = v.get_ref(0);
+    }
+  }
+  return *h.r;
+}
+
+// `t` copies `g.r` before `g.r = v.get_ref(0)`, but the `else` block reads `g.r` after it.
+fn a_local_holder_read_before_and_after_it_gets_a_reference() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    let mut g = Holder {
+      r : &zero
+    };
+    let t = g.r;
+    g.r = v.get_ref(0);
+    h.r = if i == 0 {
+      t
+    } else {
+      g.r
+    };
+  }
+  return *h.r;
+}
+
 fn main() -> i32 {
   println!("{}", a_call_in_the_first_pass());
   println!("{}", a_method_call_in_the_first_pass());
@@ -837,5 +966,11 @@ fn main() -> i32 {
   println!("{}", a_holder_in_the_loop_that_a_call_fills_through_a_local_reference(&mut v5));
   println!("{}", a_local_reference_that_a_generic_function_returns(&mut v5));
   println!("{}", a_local_reference_into_a_struct_that_a_method_returns(&mut v5));
+  println!("{}", a_local_reference_through_a_dereferenced_call(&mut v5));
+  println!("{}", a_method_call_on_a_reborrowed_local_reference(&mut v5));
+  println!("{}", a_local_struct_with_a_reference_to_the_holder(&mut v5));
+  println!("{}", two_locals_with_one_name(&mut v5));
+  println!("{}", a_local_holder_that_gets_a_reference_after_the_copy_in_an_inner_loop());
+  println!("{}", a_local_holder_read_before_and_after_it_gets_a_reference());
   return 0;
 }
