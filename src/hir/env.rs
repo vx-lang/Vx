@@ -1064,7 +1064,7 @@ impl<'a> TypeChecker<'a> {
 
     /// The depth to which a borrow held by `name` lasts: one past the innermost scope that
     /// declares `name`, or the depth of a `let` that declares it once its value is checked.
-    fn holder_depth(
+    pub(crate) fn holder_depth(
         scopes: &[HashMap<crate::symbol::Symbol, (Type, Topology)>],
         pending_lets: &[(String, usize)],
         name: &str,
