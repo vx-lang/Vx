@@ -8,7 +8,7 @@
 // `read` returns a `Result` with a 40-byte error. At -O3, LLVM must keep the error in words.
 // When the LLVM type of an enum payload ended in a byte array, LLVM split the error into one
 // `i8` value per byte. The return code then picked each byte with a `phi i8` and stored each
-// byte on its own, also on an `Ok` return. That made the call 3 times slower.
+// byte on its own, also on an `Ok` return.
 //
 // RUN: vxc %s -O3 --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | opt -passes='default<O3>' -S | FileCheck %s # flat-codegen
 // CHECK-LABEL: define {{.*}} @"{{.*}}Cursor$read"(
