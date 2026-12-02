@@ -230,6 +230,8 @@ pub struct TopologyDescriptor {
     /// device `i`. `None` is one device. The built-in topologies have none, and their own index
     /// rules.
     pub count: Option<u64>,
+    pub isa: Option<crate::symbol::Symbol>,
+    pub features: Option<Vec<crate::symbol::Symbol>>,
 }
 
 /// The largest `count:` a topology can declare.
@@ -1162,6 +1164,8 @@ pub(crate) fn builtin_descriptors() -> HashMap<crate::syntax::TopologyKind, Topo
             levels: None,
             offload,
             count: None,
+            isa: None,
+            features: None,
         }
     };
 
@@ -2189,6 +2193,8 @@ mod tests {
             levels: None,
             offload: false,
             count: Some(2),
+            isa: None,
+            features: None,
         };
         let ids = declared_dispatch_ids(&name, Some(2));
         let gpu = |i| topology_dispatch_id(&Topology::gpu(i));
@@ -2215,6 +2221,8 @@ mod tests {
             levels: None,
             offload: false,
             count: Some(2),
+            isa: None,
+            features: None,
         };
         // `VX_TOPO_SPIRV_BASE` in include/vx_hardware_runtime.h, pinned here so moving this device
         // is a decision rather than a side effect of the NUMA band moving.
@@ -2678,6 +2686,8 @@ mod tests {
             levels: None,
             offload: false,
             count: None,
+            isa: None,
+            features: None,
         };
         let mut g = TransferCostGraph::default();
         g.apply_descriptor_edges(&desc);
@@ -2715,6 +2725,8 @@ mod tests {
             levels: None,
             offload: false,
             count: None,
+            isa: None,
+            features: None,
         };
         let mut g = TransferCostGraph::default();
         g.apply_descriptor_edges(&desc);
@@ -2757,6 +2769,8 @@ mod tests {
             levels: None,
             offload: false,
             count: None,
+            isa: None,
+            features: None,
         };
         let mut g = TransferCostGraph::default();
         g.apply_descriptor_edges(&desc);
@@ -3010,6 +3024,8 @@ mod tests {
                 levels: None,
                 offload: false,
                 count: None,
+                isa: None,
+                features: None,
             },
             place: Default::default(),
         }
@@ -3096,6 +3112,8 @@ mod tests {
             levels: None,
             offload: false,
             count: None,
+            isa: None,
+            features: None,
         };
         graph.apply_descriptor_edges(&desc);
         graph.precompute_costs();
@@ -3131,6 +3149,8 @@ mod tests {
             levels: None,
             offload: false,
             count: None,
+            isa: None,
+            features: None,
         };
         graph.apply_descriptor_edges(&desc);
         graph.precompute_costs();
@@ -3154,6 +3174,8 @@ mod tests {
             levels: None,
             offload: false,
             count: None,
+            isa: None,
+            features: None,
         };
         assert!(
             descriptor_coherence(&bad, &graph).contains(&CoherenceIssue::MemoryUnreachableFromHost)
@@ -3170,6 +3192,8 @@ mod tests {
             levels: None,
             offload: false,
             count: None,
+            isa: None,
+            features: None,
         };
         assert!(descriptor_coherence(&bad2, &graph).contains(&CoherenceIssue::DefaultNotVisible));
 
@@ -3184,6 +3208,8 @@ mod tests {
             levels: None,
             offload: false,
             count: None,
+            isa: None,
+            features: None,
         };
         assert!(descriptor_coherence(&good, &graph).is_empty());
     }
@@ -3291,6 +3317,8 @@ mod tests {
                     levels: None,
                     offload: false,
                     count: None,
+                    isa: None,
+                    features: None,
                 },
             );
         }
@@ -3324,6 +3352,8 @@ mod tests {
                 levels: None,
                 offload: false,
                 count: None,
+                isa: None,
+                features: None,
             },
         };
 
