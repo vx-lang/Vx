@@ -622,13 +622,19 @@ pub(crate) mod clock {
 
 #[cfg(target_os = "linux")]
 pub(crate) mod clock {
+    /// `ts` in nanoseconds. Its fields are `i64` on 64-bit Linux, and narrower on 32-bit Linux.
+    #[allow(clippy::unnecessary_cast)]
+    fn nanoseconds(ts: &libc::timespec) -> i64 {
+        ts.tv_sec as i64 * 1_000_000_000 + ts.tv_nsec as i64
+    }
+
     fn read(id: libc::clockid_t) -> i64 {
         let mut ts = libc::timespec {
             tv_sec: 0,
             tv_nsec: 0,
         };
         unsafe { libc::clock_gettime(id, &mut ts) };
-        ts.tv_sec as i64 * 1_000_000_000 + ts.tv_nsec as i64
+        nanoseconds(&ts)
     }
 
     pub(crate) fn precise() -> i64 {
@@ -649,7 +655,7 @@ pub(crate) mod clock {
                 tv_nsec: 0,
             };
             unsafe { libc::clock_getres(libc::CLOCK_MONOTONIC_COARSE, &mut ts) };
-            2 * (ts.tv_sec as i64 * 1_000_000_000 + ts.tv_nsec as i64)
+            2 * nanoseconds(&ts)
         })
     }
 }
