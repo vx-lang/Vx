@@ -804,38 +804,47 @@ pub fn statement_always_exits(stmt: &Statement, never: &dyn Fn(&str) -> bool) ->
 /// Whether a `break` in `stmts`, the body of a loop, can leave that loop. A `break` in an inner
 /// loop leaves the inner loop only. A `break` deep inside another expression counts, to be safe.
 pub fn breaks_out_of_loop(stmts: &[Statement]) -> bool {
+    loop_has_jump(stmts, |s| matches!(s, Statement::Break(_)))
+}
+
+pub(crate) fn continues_loop(stmts: &[Statement]) -> bool {
+    loop_has_jump(stmts, |s| matches!(s, Statement::Continue(_)))
+}
+
+fn loop_has_jump(stmts: &[Statement], jump: fn(&Statement) -> bool) -> bool {
     stmts.iter().any(|s| match s {
-        Statement::Break(_) => true,
+        _ if jump(s) => true,
         Statement::Loop(_) => false,
-        Statement::ForLoop(f) => holds_a_break(&f.iterable),
+        Statement::ForLoop(f) => holds_a_jump(&f.iterable, jump),
         Statement::ExprStmt(ExprStmtStmt { expr, .. }) => match expr {
             Expr::If(i) => {
-                holds_a_break(&i.cond)
-                    || breaks_out_of_loop(&i.then_block)
-                    || i.else_block.as_deref().is_some_and(breaks_out_of_loop)
+                holds_a_jump(&i.cond, jump)
+                    || loop_has_jump(&i.then_block, jump)
+                    || i.else_block
+                        .as_deref()
+                        .is_some_and(|b| loop_has_jump(b, jump))
             }
             Expr::Match(m) => {
-                holds_a_break(&m.expr) || m.arms.iter().any(|a| breaks_out_of_loop(&a.body))
+                holds_a_jump(&m.expr, jump) || m.arms.iter().any(|a| loop_has_jump(&a.body, jump))
             }
             Expr::UnsafeBlock(UnsafeBlockExpr { stmts, ret, .. })
             | Expr::TaskBlock(TaskBlockExpr { stmts, ret, .. }) => {
-                breaks_out_of_loop(stmts) || ret.as_deref().is_some_and(holds_a_break)
+                loop_has_jump(stmts, jump) || ret.as_deref().is_some_and(|e| holds_a_jump(e, jump))
             }
-            e => holds_a_break(e),
+            e => holds_a_jump(e, jump),
         },
         other => {
             let mut found = false;
             visit_exprs(std::slice::from_ref(other), &mut |e| {
-                found |= holds_a_break(e)
+                found |= holds_a_jump(e, jump)
             });
             found
         }
     })
 }
 
-/// Whether a block inside `e` holds a `break`, at any depth. This also counts a `break` of an
-/// inner loop, so it may say yes when no `break` leaves the loop around `e`.
-fn holds_a_break(e: &Expr) -> bool {
+/// A jump deep inside an expression also counts when it belongs to a nested loop.
+fn holds_a_jump(e: &Expr, jump: fn(&Statement) -> bool) -> bool {
     let mut found = false;
     visit_expr(e, &mut |e| {
         let blocks: Vec<&[Statement]> = match e {
@@ -849,9 +858,7 @@ fn holds_a_break(e: &Expr) -> bool {
             Expr::SpawnOn(b) => vec![&b.stmts],
             _ => Vec::new(),
         };
-        found |= blocks
-            .iter()
-            .any(|b| b.iter().any(|s| matches!(s, Statement::Break(_))));
+        found |= blocks.iter().any(|b| b.iter().any(jump));
     });
     found
 }

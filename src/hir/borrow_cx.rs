@@ -56,7 +56,7 @@ pub(crate) struct BorrowCx {
     /// function; lets the return-escape analysis tell a caller-owned reference parameter apart from a
     /// local binding of the same reference type.
     pub(crate) current_params: HashMap<Symbol, Type>,
-    /// The moves at each `break` and `continue` of the loops being checked, innermost last.
+    /// The moves and borrows at the exits of each open loop, innermost last.
     pub(crate) loop_exits: Vec<LoopExits>,
     /// How many of `loop_exits` are around the closure being checked. A `break` or `continue`
     /// in the closure needs a loop inside the closure.
@@ -112,8 +112,7 @@ pub(crate) struct BlockUses {
     pub(crate) assigns: Vec<Option<Symbol>>,
 }
 
-/// What a loop's `break`s carry out of it and its `continue`s carry into its next pass: the
-/// moved marks, joined over every such statement.
+/// The moves and borrows that leave a loop or reach its next pass.
 #[derive(Default)]
 pub(crate) struct LoopExits {
     pub(crate) at_break: Option<Vec<HashSet<String>>>,
@@ -126,6 +125,60 @@ pub(crate) struct LoopExits {
     /// `placement_order` when the loop starts. A task that a pass starts runs during the later
     /// passes too.
     pub(crate) order: usize,
+    /// The number of scopes outside the loop body.
+    pub(crate) scopes_outside: usize,
+    pub(crate) borrows: Vec<(LoopEdge, ScopedBorrow)>,
+}
+
+#[derive(Clone, PartialEq)]
+enum BorrowOwner {
+    Visible(Symbol),
+    /// The owner's slot among the bindings hidden outside the join.
+    Shadowed(usize),
+}
+
+#[derive(Clone, PartialEq)]
+pub(crate) struct ScopedBorrow {
+    owner: BorrowOwner,
+    record: BorrowRecord,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoopEdge {
+    Break,
+    NextPass,
+}
+
+impl LoopExits {
+    pub(crate) fn borrows_after(
+        &self,
+        root: usize,
+        can_exhaust_iterable: bool,
+    ) -> Vec<ScopedBorrow> {
+        // A borrow seeded for this loop can reach a break only if an actual pass
+        // left a borrow in that holder.
+        let carried_to_break: HashSet<_> = self
+            .borrows
+            .iter()
+            .filter(|(edge, borrow)| {
+                *edge == LoopEdge::Break && borrow.record.carried_from == Some(root)
+            })
+            .filter_map(|(_, borrow)| borrow.record.borrower_name.as_deref())
+            .collect();
+        self.borrows
+            .iter()
+            .filter(|(edge, borrow)| {
+                let r = &borrow.record;
+                r.carried_from != Some(root)
+                    && (*edge == LoopEdge::Break
+                        || can_exhaust_iterable
+                        || r.borrower_name
+                            .as_deref()
+                            .is_some_and(|name| carried_to_break.contains(name)))
+            })
+            .map(|(_, borrow)| borrow.clone())
+            .collect()
+    }
 }
 
 impl Default for BorrowCx {
@@ -297,7 +350,8 @@ impl BorrowCx {
 
     /// Forget the borrows seeded for the loop with body block `root`, at the end of its body.
     pub(crate) fn forget_carried(&mut self, root: usize) {
-        for list in self.active_borrows.values_mut() {
+        let hidden = self.shadowed.iter_mut().map(|(_, _, records)| records);
+        for list in self.active_borrows.values_mut().chain(hidden) {
             list.retain(|r| r.carried_from != Some(root));
         }
         self.active_borrows.retain(|_, list| !list.is_empty());
@@ -588,6 +642,80 @@ impl BorrowCx {
         }
     }
 
+    /// The owners visible at a join depend on which scopes the path leaves.
+    /// An owner still hidden there keeps its slot in the shadow stack.
+    pub(crate) fn scoped_borrows(&self, leaving_to: Option<usize>) -> Vec<ScopedBorrow> {
+        let visible = self
+            .active_borrows
+            .iter()
+            .map(|(base, records)| (BorrowOwner::Visible(base.clone()), records));
+        let hidden = self
+            .shadowed
+            .iter()
+            .enumerate()
+            .map(|(slot, (depth, base, records))| {
+                let owner = if leaving_to.is_some_and(|outside| *depth > outside) {
+                    BorrowOwner::Visible(base.clone())
+                } else {
+                    BorrowOwner::Shadowed(slot)
+                };
+                (owner, records)
+            });
+        visible
+            .chain(hidden)
+            .flat_map(|(owner, records)| {
+                records.iter().cloned().map(move |record| ScopedBorrow {
+                    owner: owner.clone(),
+                    record,
+                })
+            })
+            .collect()
+    }
+
+    /// Save the borrows whose holders survive this loop exit.
+    pub(crate) fn note_loop_edge(
+        &mut self,
+        edge: LoopEdge,
+        holder_depth: impl Fn(&str) -> Option<usize>,
+    ) {
+        let outside = self
+            .loop_exits
+            .last()
+            .expect("inside a loop")
+            .scopes_outside;
+        let borrows = self.scoped_borrows(Some(outside));
+        let exits = &mut self.loop_exits.last_mut().expect("inside a loop").borrows;
+        for mut borrow in borrows {
+            let r = &mut borrow.record;
+            if r.scope_depth > outside {
+                let Some(depth) = r
+                    .borrower_name
+                    .as_deref()
+                    .and_then(&holder_depth)
+                    .filter(|&d| d <= outside)
+                else {
+                    continue;
+                };
+                r.scope_depth = depth;
+            }
+            let at_exit = (edge, borrow);
+            if !exits.contains(&at_exit) {
+                exits.push(at_exit);
+            }
+        }
+    }
+
+    pub(crate) fn loop_exit_count(&self) -> Option<usize> {
+        self.loop_exits.last().map(|exits| exits.borrows.len())
+    }
+
+    /// Discard exits found while type-checking code that cannot run.
+    pub(crate) fn truncate_loop_exits(&mut self, count: Option<usize>) {
+        if let (Some(count), Some(exits)) = (count, self.loop_exits.last_mut()) {
+            exits.borrows.truncate(count);
+        }
+    }
+
     /// Set the records of `name` aside while a new variable of that name, declared at `depth`,
     /// is in scope.
     pub(crate) fn shadow(&mut self, name: &str, depth: usize) {
@@ -698,9 +826,47 @@ impl BorrowCx {
         added
     }
 
-    /// Note `records` as stored by an assignment in the statement being checked.
-    pub(crate) fn note_stored(&mut self, records: Vec<(Symbol, BorrowRecord)>) {
-        self.stored.extend(records);
+    pub(crate) fn end_borrows_on_assignment(
+        &mut self,
+        holder: &str,
+        depth: usize,
+    ) -> Vec<(Symbol, BorrowRecord)> {
+        let mut ended = Vec::new();
+        let hidden = self
+            .shadowed
+            .iter_mut()
+            .map(|(_, base, records)| (&*base, records));
+        for (base, records) in self.active_borrows.iter_mut().chain(hidden) {
+            records.retain(|r| {
+                if r.borrower_name.as_deref() == Some(holder) && r.scope_depth >= depth {
+                    ended.push((base.clone(), r.clone()));
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        ended
+    }
+
+    /// Record the holder's depth now, before another binding can hide its name.
+    pub(crate) fn note_stored(
+        &mut self,
+        holder: &str,
+        depth: usize,
+        before: &HashMap<Symbol, Vec<BorrowRecord>>,
+    ) {
+        let added = self.added_copies_since(before);
+        self.stored.extend(
+            added
+                .into_iter()
+                .filter(|(_, r)| r.borrower_name.as_deref() == Some(holder)),
+        );
+        for record in self.active_borrows.values_mut().flatten() {
+            if record.borrower_name.as_deref() == Some(holder) {
+                record.scope_depth = record.scope_depth.min(depth);
+            }
+        }
     }
 
     /// The statement ends, and with it what [`Self::note_stored`] noted.
@@ -723,17 +889,38 @@ impl BorrowCx {
         added
     }
 
-    /// Start the next branch of an `if` or a `match` from `before`, the borrows before its first
-    /// branch. Answers what the branch just checked left, for [`Self::add_back`] after the last
-    /// branch: a borrow that one branch ended still holds on the path through another.
-    pub(crate) fn next_branch(
-        &mut self,
-        before: &HashMap<Symbol, Vec<BorrowRecord>>,
-    ) -> Vec<(Symbol, BorrowRecord)> {
-        std::mem::replace(&mut self.active_borrows, before.clone())
-            .into_iter()
-            .flat_map(|(base, list)| list.into_iter().map(move |r| (base.clone(), r)))
-            .collect()
+    fn records_of(&mut self, owner: BorrowOwner) -> &mut Vec<BorrowRecord> {
+        match owner {
+            BorrowOwner::Visible(base) => self.active_borrows.entry(base).or_default(),
+            BorrowOwner::Shadowed(slot) => &mut self.shadowed[slot].2,
+        }
+    }
+
+    pub(crate) fn restore_scoped(&mut self, borrows: &[ScopedBorrow]) {
+        self.active_borrows.clear();
+        for (_, _, records) in &mut self.shadowed {
+            records.clear();
+        }
+        for borrow in borrows {
+            self.records_of(borrow.owner.clone())
+                .push(borrow.record.clone());
+        }
+    }
+
+    pub(crate) fn join_scoped(&mut self, borrows: Vec<ScopedBorrow>) {
+        for ScopedBorrow { owner, record } in borrows {
+            let records = self.records_of(owner);
+            if !records.contains(&record) {
+                records.push(record);
+            }
+        }
+    }
+
+    /// Save this arm's borrows and restore all owners for the next arm.
+    pub(crate) fn next_branch(&mut self, before: &[ScopedBorrow]) -> Vec<ScopedBorrow> {
+        let branch = self.scoped_borrows(None);
+        self.restore_scoped(before);
+        branch
     }
 
     /// Turn each of `records` into a shared borrow, and answer the shared ones: a mutable borrow
@@ -753,20 +940,6 @@ impl BorrowCx {
             }
         }
         shared
-    }
-
-    /// Add back each of `records`, as [`Self::added_since`] returned them, that is not there
-    /// now: the borrows one branch made, joined with the other branches'.
-    pub(crate) fn add_back(&mut self, records: Vec<(Symbol, BorrowRecord)>) {
-        for (base, record) in records {
-            let present = self
-                .active_borrows
-                .get(&base)
-                .is_some_and(|list| list.contains(&record));
-            if !present {
-                self.record_again(&base, record);
-            }
-        }
     }
 
     /// `table` without each borrow that an assignment ended and that is not in the table now:

@@ -33,7 +33,7 @@ fn struct_holding_a_reference() -> i32 {
   return *outer.r + x;
 }
 
-// Both exits from the outer loop replace the borrow that the inner loop kept.
+// The inner break leaves only the inner loop. Both outer breaks point r away from x.
 fn reassign_before_each_break(early : bool) -> i32 {
   let mut x = 1;
   let y = 2;
@@ -45,7 +45,7 @@ fn reassign_before_each_break(early : bool) -> i32 {
     }
     if early {
       r = &y;
-      // This r goes out of scope at the break.
+      // This local r borrows x only until the break.
       let r = &x;
       let _ = *r;
       break;
@@ -57,7 +57,7 @@ fn reassign_before_each_break(early : bool) -> i32 {
   return *r + x;
 }
 
-fn read_before_changing_the_owner(early : bool) -> i32 {
+fn last_read_before_x_changes(early : bool) -> i32 {
   let mut x = 1;
   let y = 2;
   let mut r = &x;
@@ -68,14 +68,34 @@ fn read_before_changing_the_owner(early : bool) -> i32 {
     r = &y;
     break;
   }
+  // On the early path r still borrows x until this read.
   let value = *r;
   x = 5;
   return value + x;
 }
 
+fn borrow_ends_before_the_next_break(repeat : bool) -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let mut again = repeat;
+  let mut r = &y;
+  loop {
+    r = &y;
+    if again {
+      r = &x;
+      again = false;
+      continue;
+    }
+    break;
+  }
+  x = 3;
+  return *r + x;
+}
+
 fn main() -> i32 {
   print(reference() + struct_holding_a_reference());
   print(reassign_before_each_break(true));
-  print(read_before_changing_the_owner(false));
+  print(last_read_before_x_changes(false));
+  print(borrow_ends_before_the_next_break(true));
   return 0;
 }

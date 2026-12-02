@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use super::*;
 
 use crate::hir;
-use crate::hir::borrow_cx::BlockUses;
+use crate::hir::borrow_cx::{BlockUses, LoopEdge, ScopedBorrow};
 
 /// Facts lowered for the current function. Goals only modify a copy of the prover.
 pub(crate) struct ProofCache {
@@ -41,7 +41,7 @@ impl Default for ProofCache {
 /// See [`TypeChecker::save_flow_state`].
 pub(crate) struct FlowState {
     moved: Vec<HashSet<String>>,
-    borrows: HashMap<crate::symbol::Symbol, Vec<crate::hir::env::BorrowRecord>>,
+    borrows: Vec<ScopedBorrow>,
     drops: crate::hir::check::drops::DropFrames,
 }
 use crate::hir::check_state::ComptimeEvalContext;
@@ -313,6 +313,7 @@ impl<'a> TypeChecker<'a> {
 
         let mut terminated_at = None;
         let mut state_at_end = None;
+        let mut live_exits = None;
         let mut declared = HashMap::new();
         if is_function_body {
             for name in self.borrow.current_params.keys() {
@@ -339,6 +340,7 @@ impl<'a> TypeChecker<'a> {
             if is_function_body {
                 self.borrow.clear_stored();
             }
+            live_exits = live_exits.or_else(|| self.exits_before_dead_code(&body[i]));
             match &body[i] {
                 Statement::Return(_) | Statement::Break(_) | Statement::Continue(_)
                     if !terminated =>
@@ -353,6 +355,7 @@ impl<'a> TypeChecker<'a> {
         if let Some(state) = state_at_end {
             self.restore_flow_state(state);
         }
+        self.borrow.truncate_loop_exits(live_exits);
         if let Some(root) = carried_root {
             self.borrow.forget_carried(root);
         }
@@ -363,7 +366,7 @@ impl<'a> TypeChecker<'a> {
 
     /// The borrows that one pass of a loop body may leave for the next: `r = &x` or
     /// `r = x.get_ref(i)` anywhere in the body, where `r` and `x` are declared before the loop.
-    /// A body that ends in `break` or `return` has no next pass.
+    /// A body that ends in `break` or `return` can start another pass at a `continue`.
     fn carried_borrow_seeds(
         &mut self,
         body: &[Statement],
@@ -372,7 +375,8 @@ impl<'a> TypeChecker<'a> {
         if matches!(
             body.last(),
             Some(Statement::Break(_) | Statement::Return(_))
-        ) {
+        ) && !crate::syntax::expr::continues_loop(body)
+        {
             return Vec::new();
         }
         let mut assignments = Vec::new();
@@ -393,7 +397,7 @@ impl<'a> TypeChecker<'a> {
             if !self.type_can_hold_reference(&self.check_expr_type_probe(&lhs)) {
                 continue;
             }
-            let depth = self.scope_depth_of(&holder);
+            let depth = self.scope_depth_of(&holder) + 1;
             let mut borrowed = Vec::new();
             crate::syntax::visit_expr(&rhs, &mut |e| {
                 if let Expr::Borrow(b) = e {
@@ -464,19 +468,25 @@ impl<'a> TypeChecker<'a> {
         });
     }
 
+    pub(crate) fn exits_before_dead_code(&self, stmt: &Statement) -> Option<usize> {
+        self.borrow
+            .loop_exit_count()
+            .filter(|_| self.no_path_reaches_the_end(std::slice::from_ref(stmt)))
+    }
+
     /// What the checks after a `return`, `break` or `continue` change, but code that runs
     /// must not see: moves, borrows and drop points.
     pub(crate) fn save_flow_state(&self) -> FlowState {
         FlowState {
             moved: self.moved_snapshot(),
-            borrows: self.borrow.snapshot(),
+            borrows: self.borrow.scoped_borrows(None),
             drops: self.drops_save(),
         }
     }
 
     pub(crate) fn restore_flow_state(&mut self, state: FlowState) {
         self.restore_moved(state.moved);
-        self.borrow.restore(state.borrows);
+        self.borrow.restore_scoped(&state.borrows);
         self.drops_restore(state.drops);
     }
 
@@ -667,10 +677,12 @@ impl<'a> TypeChecker<'a> {
                 self.check_task_exit(&Statement::Break(b.clone()));
                 self.note_exit_facts_at_break(b.span);
                 self.pointer_facts_at_break();
+                self.note_loop_borrows(LoopEdge::Break);
                 self.drops_exit("break", &b.span, crate::hir::check::drops::ExitTo::Loop)
             }
             Statement::Continue(c) => {
                 self.check_task_exit(&Statement::Continue(c.clone()));
+                self.note_loop_borrows(LoopEdge::NextPass);
                 self.prove_invariants_for_the_next_pass(Some(c.span));
                 self.drops_exit("continue", &c.span, crate::hir::check::drops::ExitTo::Loop)
             }
@@ -1775,6 +1787,7 @@ impl<'a> TypeChecker<'a> {
                 changed_before: std::mem::take(&mut self.changed_vars),
                 passes,
                 order: self.traffic.placement_order,
+                scopes_outside: outer_depth,
                 ..Default::default()
             });
         self.drops_enter_loop();
@@ -1830,7 +1843,7 @@ impl<'a> TypeChecker<'a> {
             *unroll = c.bounds;
         }
         self.drops_exit_loop();
-        self.settle_loop_moves(marks_before, outer_depth, body, &loop_span);
+        let borrows = self.settle_loop_exits(marks_before, outer_depth, body, &loop_span, true);
 
         if !self.branch_ends_early(body) {
             self.prove_invariants_at_the_end_of_the_body(at_the_end);
@@ -1846,26 +1859,28 @@ impl<'a> TypeChecker<'a> {
 
         self.consteval.constraints.truncate(prev_constraints_len);
         self.pop_scope();
+        self.borrow.join_scoped(borrows);
         self.borrow.forget(&iterable_borrows);
         if let (true, Some(exit), Some((lo, hi))) = (ordered, exit, exit_range) {
             self.add_facts_after_a_for_loop(&lp, iter, exit, lo, hi);
         }
     }
 
-    /// Check an infinite `loop`: prove invariants on entry, check the body, then re-prove them
-    /// across iterations.
-    /// After a loop body: a variable from outside the loop that the body moves, on a path that
-    /// goes round again, is used after the move on the next pass (E4001). After the loop, a
-    /// variable is moved if any path out of it moved it.
-    fn settle_loop_moves(
+    /// Check moves that reach another pass (E4001) and collect the borrows that can leave the loop.
+    fn settle_loop_exits(
         &mut self,
         marks_before: Vec<std::collections::HashSet<String>>,
         outer_depth: usize,
         body: &[Statement],
         span: &syntax::Span,
-    ) {
+        can_exhaust_iterable: bool,
+    ) -> Vec<ScopedBorrow> {
+        if !self.no_path_reaches_the_end(body) {
+            self.note_loop_borrows(LoopEdge::NextPass);
+        }
         let end = self.branch_end(body);
         let exits = self.borrow.loop_exits.pop().expect("pushed by the loop");
+        let borrows = exits.borrows_after(self.borrow.block_count(), can_exhaust_iterable);
         let changed_in_loop = std::mem::replace(&mut self.changed_vars, exits.changed_before);
         self.changed_vars.extend(changed_in_loop.iter().cloned());
         self.check_tasks_in_loop(outer_depth, &changed_in_loop, span);
@@ -1900,6 +1915,7 @@ impl<'a> TypeChecker<'a> {
             .flatten()
             .fold(marks_before, Self::union_moved);
         self.restore_moved(after);
+        borrows
     }
 
     /// E8008 or E8009: a loop invariant that the prover cannot show to hold when the loop
@@ -2114,6 +2130,7 @@ impl<'a> TypeChecker<'a> {
             .push(crate::hir::borrow_cx::LoopExits {
                 changed_before: std::mem::take(&mut self.changed_vars),
                 order: self.traffic.placement_order,
+                scopes_outside: outer_depth,
                 ..Default::default()
             });
         self.drops_enter_loop();
@@ -2140,7 +2157,7 @@ impl<'a> TypeChecker<'a> {
         self.pointer_facts_after_a_loop(None, None);
         self.cancel_loops.pop();
         self.drops_exit_loop();
-        self.settle_loop_moves(marks_before, outer_depth, body, &loop_span);
+        let borrows = self.settle_loop_exits(marks_before, outer_depth, body, &loop_span, false);
 
         if !self.branch_ends_early(body) {
             self.prove_invariants_at_the_end_of_the_body(at_the_end);
@@ -2155,6 +2172,8 @@ impl<'a> TypeChecker<'a> {
 
         self.consteval.constraints.truncate(prev_constraints_len);
         self.pop_scope();
+        self.borrow.restore_scoped(&[]);
+        self.borrow.join_scoped(borrows);
         // A loop with no `break` never ends, so no code after it runs.
         if lp.breaks {
             self.add_facts_after_a_loop(&lp, &HashMap::new());
@@ -2670,14 +2689,8 @@ impl<'a> TypeChecker<'a> {
             });
             let held_until_return = self.borrow.held_until_return.contains(id.name.as_ref());
             if !reads_target && !held_until_return && !self.speculating {
-                let held: Vec<_> = self
-                    .borrow
-                    .snapshot()
-                    .into_iter()
-                    .flat_map(|(base, records)| records.into_iter().map(move |r| (base.clone(), r)))
-                    .filter(|(_, r)| r.borrower_name.as_deref() == Some(id.name.as_ref()))
-                    .collect();
-                self.borrow.forget(&held);
+                let held_at = self.scope_depth_of(id.name.as_ref()) + 1;
+                let held = self.borrow.end_borrows_on_assignment(&id.name, held_at);
                 // A hidden variable of the same name keeps its borrows after the statement.
                 if self.declared_once(id.name.as_ref()) {
                     self.borrow.ended_by_assignment.extend(held);
@@ -2698,13 +2711,8 @@ impl<'a> TypeChecker<'a> {
         }
         // What the value left in the target is stored there, not borrowed only for a call.
         if let Some(target) = self.current_assignment_target.take() {
-            let stored: Vec<_> = self
-                .borrow
-                .added_copies_since(&before_rhs)
-                .into_iter()
-                .filter(|(_, r)| r.borrower_name.as_deref() == Some(target.as_str()))
-                .collect();
-            self.borrow.note_stored(stored);
+            self.borrow
+                .note_stored(&target, self.scope_depth_of(&target) + 1, &before_rhs);
         }
         // `*r = &mut y`, with `r` bound to `&mut x`: `r` reaches the borrows `x` now holds.
         if let (Some(var), Expr::Dereference(d)) = (self.store_target_var_of(lhs), &*lhs) {

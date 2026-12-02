@@ -9,7 +9,6 @@
 
 import std::vec;
 
-// Each break can leave r pointing to a different value.
 fn choose(first : bool, second : bool) -> i64 {
   let mut v = Vec<i64>::with_capacity(2);
   v.push(1i64);
@@ -18,18 +17,20 @@ fn choose(first : bool, second : bool) -> i64 {
   let mut r = v.get_ref(0);
   loop {
     if first {
+      // r still points into v.
       break;
     }
     r = &middle;
+    // r borrows the outer middle even while this name hides it.
+    let middle = 0i64;
     match second {
       true => {
-        // This name hides the value that r still borrows.
-        let middle = 0i64;
+        r = &last;
         break;
       }
       false => {}
     }
-    r = &last;
+    // Only the false arm reaches this break with r still borrowing middle.
     break;
   }
   for _ in 0..1 {
@@ -43,8 +44,30 @@ fn choose(first : bool, second : bool) -> i64 {
   return *r;
 }
 
-fn main() -> i32 {
-  return choose(true, false) as i32;
+fn break_on_the_next_pass(repeat : bool) -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let mut r = &y;
+  let mut done = false;
+  loop {
+    if done {
+      break;
+    }
+    if repeat {
+      r = &x;
+      done = true;
+      continue;
+    }
+    r = &y;
+    break;
+  }
+  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:{{.*}}`x` is assigned while it is borrowed
+  x = 3;
+  return *r;
 }
 
-// CHECK: 3 error(s) emitted
+fn main() -> i32 {
+  return (choose(true, false) as i32) + break_on_the_next_pass(true);
+}
+
+// CHECK: 4 error(s) emitted

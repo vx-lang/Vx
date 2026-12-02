@@ -1062,6 +1062,14 @@ impl<'a> TypeChecker<'a> {
             .retain_scope(depth, |name| Self::holder_depth(scopes, pending, name));
     }
 
+    pub(crate) fn note_loop_borrows(&mut self, edge: crate::hir::borrow_cx::LoopEdge) {
+        if !self.speculating {
+            let (scopes, pending) = (&self.scopes, &self.pending_lets);
+            self.borrow
+                .note_loop_edge(edge, |name| Self::holder_depth(scopes, pending, name));
+        }
+    }
+
     /// The depth to which a borrow held by `name` lasts: one past the innermost scope that
     /// declares `name`, or the depth of a `let` that declares it once its value is checked.
     fn holder_depth(

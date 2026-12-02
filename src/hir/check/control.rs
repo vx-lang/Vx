@@ -495,24 +495,29 @@ impl<'a> TypeChecker<'a> {
     /// Whether no path reaches the end of `stmts`. This is `branch_ends_early`, but it also looks
     /// for a `break` or a `continue` in each `if`, `match` and `unsafe` block, and it knows
     /// `while true`.
-    fn no_path_reaches_the_end(&self, stmts: &[Statement]) -> bool {
+    pub(crate) fn no_path_reaches_the_end(&self, stmts: &[Statement]) -> bool {
         stmts.iter().any(|s| match s {
             Statement::ExprStmt(ExprStmtStmt {
-                expr:
-                    Expr::If(IfExpr {
-                        then_block,
-                        else_block: Some(else_block),
-                        ..
-                    }),
-                ..
+                expr: Expr::If(i), ..
             }) => {
-                self.no_path_reaches_the_end(then_block) && self.no_path_reaches_the_end(else_block)
+                let then_ends = || self.no_path_reaches_the_end(&i.then_block);
+                let else_ends = || {
+                    i.else_block
+                        .as_deref()
+                        .is_some_and(|b| self.no_path_reaches_the_end(b))
+                };
+                match bool_literal(&i.cond).as_deref() {
+                    Some("true") => then_ends(),
+                    Some("false") => else_ends(),
+                    _ => then_ends() && else_ends(),
+                }
             }
             Statement::ExprStmt(ExprStmtStmt {
                 expr: Expr::Match(m),
                 ..
             }) => {
-                !m.arms.is_empty() && m.arms.iter().all(|a| self.no_path_reaches_the_end(&a.body))
+                !match_can_miss(&m.arms)
+                    && m.arms.iter().all(|a| self.no_path_reaches_the_end(&a.body))
             }
             Statement::ExprStmt(ExprStmtStmt {
                 expr: Expr::UnsafeBlock(u),
@@ -645,7 +650,7 @@ impl<'a> TypeChecker<'a> {
         let marks_before = self.moved_snapshot();
         // The same for borrows: the `else` branch does not see what the `then` branch borrowed,
         // and still sees what the `then` branch ended.
-        let borrows_before = self.borrow.snapshot();
+        let borrows_before = self.borrow.scoped_borrows(None);
         // The prover's facts follow the paths: the `then` branch knows the condition and the
         // `else` branch its negation, and what a branch learns ends with it.
         let facts_before = self.consteval.constraints.len();
@@ -670,12 +675,17 @@ impl<'a> TypeChecker<'a> {
         let named = then_name.is_some();
         self.pointer_branches.extend(then_name);
         self.push_releasing_scope();
+        let literal_condition = bool_literal(&if_expr.cond).map(|s| s.as_ref() == "true");
         let mut then_ty = Type::Struct("void".into(), None);
         if !self.speculating && !if_expr.then_block.is_empty() {
             self.value_unused = unused;
             let uncertain = (taken != Some(true)) as u32;
             self.consteval.uncertain_branch_depth += uncertain;
+            let before = self.borrow.loop_exit_count();
             then_ty = self.check_expr_block(&mut if_expr.then_block, None, consume);
+            if literal_condition == Some(false) {
+                self.borrow.truncate_loop_exits(before);
+            }
             self.consteval.uncertain_branch_depth -= uncertain;
         }
         self.pop_scope();
@@ -707,7 +717,11 @@ impl<'a> TypeChecker<'a> {
                     self.value_unused = unused;
                     let uncertain = (taken != Some(false)) as u32;
                     self.consteval.uncertain_branch_depth += uncertain;
+                    let before = self.borrow.loop_exit_count();
                     else_ty = self.check_expr_block(else_b, None, consume);
+                    if literal_condition == Some(true) {
+                        self.borrow.truncate_loop_exits(before);
+                    }
                     self.consteval.uncertain_branch_depth -= uncertain;
                 }
                 self.pop_scope();
@@ -792,11 +806,11 @@ impl<'a> TypeChecker<'a> {
         let pointers_else = std::mem::take(&mut self.pointer_facts);
         // When one branch ends early, the code after the `if` is reached only through the other,
         // so what that branch knew at its end still holds. When both end early, it is not reached.
-        let then_ends = self.branch_ends_early(&if_expr.then_block);
+        let then_ends = self.no_path_reaches_the_end(&if_expr.then_block);
         let else_ends = if_expr
             .else_block
             .as_ref()
-            .is_some_and(|b| self.branch_ends_early(b));
+            .is_some_and(|b| self.no_path_reaches_the_end(b));
         let values_after_else = std::mem::take(&mut self.consteval.env);
         self.consteval.env = match (taken, then_ends, else_ends) {
             (Some(true), _, _) | (None, false, true) => values_after_then,
@@ -833,14 +847,11 @@ impl<'a> TypeChecker<'a> {
             (None, None) => marks_before,
         };
         self.restore_moved(joined);
-        // A `then` branch that returns leaves no borrow for the code after the `if`. One that
-        // ends in `break` or `continue` does: the loop's next pass, or the code after the loop.
-        let then_returns = if_expr
-            .then_block
-            .iter()
-            .any(|s| matches!(s, Statement::Return(_)));
-        if !then_returns {
-            self.borrow.add_back(then_borrows);
+        if else_ends || literal_condition == Some(true) {
+            self.borrow.restore_scoped(&[]);
+        }
+        if !then_ends && literal_condition != Some(false) {
+            self.borrow.join_scoped(then_borrows);
         }
 
         // If it was comptime evaluated to false, the return type should just be the else block type
@@ -1534,7 +1545,7 @@ impl<'a> TypeChecker<'a> {
                 // Each arm starts from the moves made before the `match`; afterwards a
                 // variable is moved if an arm that reaches the following code moved it.
                 let marks_before = self.moved_snapshot();
-                let borrows_before = self.borrow.snapshot();
+                let borrows_before = self.borrow.scoped_borrows(None);
                 let mut arm_borrows = Vec::new();
                 let mut joined: Option<Vec<std::collections::HashSet<String>>> = None;
                 // Each arm starts from the facts before the `match`, and the arms join after it.
@@ -1570,9 +1581,6 @@ impl<'a> TypeChecker<'a> {
                     // starts from a copy of them.
                     self.consteval.constraints = prefix_before.clone();
                     self.restore_moved(marks_before.clone());
-                    if i > 0 {
-                        arm_borrows.extend(self.borrow.next_branch(&borrows_before));
-                    }
                     match &arm.pattern {
                         Pattern::Wildcard | Pattern::Identifier(_) => has_wildcard = true,
                         Pattern::EnumVariant(_, variant, _) => covered.push(variant.clone()),
@@ -1666,8 +1674,11 @@ impl<'a> TypeChecker<'a> {
                     }
                     self.pop_scope();
                     self.pointer_branches.pop();
-                    every_arm_ends &= self.branch_ends_early(&arm.body);
-                    if !self.branch_ends_early(&arm.body) {
+                    let borrows = self.borrow.next_branch(&borrows_before);
+                    let arm_ends = self.no_path_reaches_the_end(&arm.body);
+                    every_arm_ends &= arm_ends;
+                    if !arm_ends {
+                        arm_borrows.extend(borrows);
                         values_after_arms.push(self.consteval.env.clone());
                         let mut before = std::mem::take(&mut self.consteval.constraints);
                         let learned = before.split_off(facts_before);
@@ -1713,7 +1724,10 @@ impl<'a> TypeChecker<'a> {
                     None => match_ty = literal_ty,
                 }
                 self.restore_moved(joined.unwrap_or(marks_before));
-                self.borrow.add_back(arm_borrows);
+                if !match_can_miss(arms) {
+                    self.borrow.restore_scoped(&[]);
+                }
+                self.borrow.join_scoped(arm_borrows);
                 // With no `_` arm, the value may match no arm at all.
                 if !has_wildcard || values_after_arms.is_empty() {
                     values_after_arms.push(values_before);
@@ -2373,6 +2387,13 @@ fn is_a_condition(e: &Expr) -> bool {
         Expr::UnaryOp(u) if matches!(u.op, UnaryOp::Not) => is_a_condition(&u.expr),
         _ => false,
     }
+}
+
+/// Only a match on literals other than booleans can legally omit a case.
+/// Boolean and enum matches must cover every case, even in statement position.
+fn match_can_miss(arms: &[crate::syntax::MatchArm]) -> bool {
+    arms.iter()
+        .all(|arm| matches!(&arm.pattern, Pattern::Literal(lit) if bool_literal(lit).is_none()))
 }
 
 /// `true` or `false`, when the literal of a pattern is one of them.
