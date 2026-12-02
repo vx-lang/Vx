@@ -2046,8 +2046,12 @@ impl<'a> TypeChecker<'a> {
     /// `holder` gets a copy of the `&mut` in `from`, as in `let b = a` or `H { r : a }`. That
     /// reborrows `*from`, so `from` cannot be used while `holder` is.
     pub(crate) fn reborrow_mut_variable(&mut self, from: &str, holder: &str) {
+        self.reborrow_mut_variable_to(from, Some(holder));
+    }
+
+    pub(crate) fn reborrow_mut_variable_to(&mut self, from: &str, holder: Option<&str>) {
         if self.speculating
-            || from == holder
+            || holder == Some(from)
             || !matches!(
                 self.lookup(from),
                 Some((Type::Borrow { is_mut: true, .. }, _))
@@ -2060,8 +2064,8 @@ impl<'a> TypeChecker<'a> {
             BorrowRecord {
                 carried_from: None,
                 is_mut: true,
-                scope_depth: self.borrow_holder_depth(holder),
-                borrower_name: Some(holder.to_string()),
+                scope_depth: self.target_borrow_depth(holder),
+                borrower_name: holder.map(str::to_string),
                 path: Vec::new(),
             },
         );
@@ -2097,7 +2101,6 @@ impl<'a> TypeChecker<'a> {
                     self.index_through_index_mut(inner);
                     if let Expr::Identifier(v) = &**inner {
                         if let Some(target) = self.borrow.store_target_vars.get_mut(&v.name) {
-                            // A write through this address can give the reference a new target.
                             target.field_holders = None;
                         }
                     }

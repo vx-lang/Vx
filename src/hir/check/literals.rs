@@ -938,35 +938,15 @@ impl<'a> TypeChecker<'a> {
                         self.check_view_stored(&format!("the field `{f_name}`"), f_expr, &f_type);
                         if self.current_assignment_target.collects_borrows() {
                             let holder = self.current_assignment_target.borrower();
-                            let depth = self.target_borrow_depth(holder.as_deref());
-                            if let Expr::Identifier(id) = &*f_expr {
-                                if !self.speculating && holder.as_deref() != Some(id.name.as_ref())
-                                {
-                                    self.borrow.copy_borrows_through_to(
-                                        id.name.as_ref(),
-                                        holder.as_deref(),
-                                        depth,
-                                    );
-                                    if let Some(name) = holder.as_deref() {
-                                        self.reborrow_mut_variable(id.name.as_ref(), name);
-                                    } else if matches!(f_type, Type::Borrow { is_mut: true, .. }) {
-                                        self.borrow.record(
-                                            id.name.as_ref(),
-                                            crate::hir::env::BorrowRecord {
-                                                carried_from: None,
-                                                is_mut: true,
-                                                scope_depth: depth,
-                                                borrower_name: None,
-                                                path: Vec::new(),
-                                            },
-                                        );
-                                    }
-                                }
-                            }
-                            self.hold_borrows_of_a_field_read_to(
+                            let stored_ty = if f_type == Type::Unknown {
+                                expected_type
+                            } else {
+                                &f_type
+                            };
+                            self.hold_borrows_of_stored_value_to(
                                 holder.as_deref(),
                                 f_expr,
-                                expected_type,
+                                stored_ty,
                             );
                         }
                         if f_type != Type::Unknown

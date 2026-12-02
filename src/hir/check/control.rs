@@ -1340,8 +1340,6 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// By-value `match`: each bound payload name whose type can hold a reference keeps the
-    /// borrows held by the matched value.
     fn hold_what_the_matched_value_holds(
         &mut self,
         pattern: &Pattern,

@@ -1,4 +1,3 @@
-// References placed into enums or copied from fields through references keep their source borrowed.
 // RUN: not vxc --emit-mlir %s 2>&1 | FileCheck %s --implicit-check-not=Error
 
 import std::vec;

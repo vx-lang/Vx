@@ -1,4 +1,3 @@
-// Whole-value writes through mutable references keep every reachable holder borrowed.
 // RUN: not vxc --emit-mlir %s 2>&1 | FileCheck %s --implicit-check-not=Error
 
 import std::vec;

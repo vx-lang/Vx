@@ -630,8 +630,6 @@ pub struct BorrowRecord {
     pub carried_from: Option<usize>,
 }
 
-/// Where the expression's result goes. A reference-free field still has a named
-/// destination for tensor placement, while a reference used to compute its value is temporary.
 #[derive(Clone, Default)]
 pub(crate) enum AssignmentTarget {
     #[default]
@@ -1088,8 +1086,6 @@ impl<'a> TypeChecker<'a> {
         }
         let depth = self.scopes.len();
         self.borrow.unshadow(depth);
-        // Resolve the holder before removing this scope. An outer variable of the same
-        // name does not inherit a borrow that the departing variable held.
         let (scopes, pending) = (&self.scopes, &self.pending_lets);
         self.borrow.retain_scope(depth, |name| {
             Self::holder_depth(scopes, pending, name).filter(|&d| d < depth)

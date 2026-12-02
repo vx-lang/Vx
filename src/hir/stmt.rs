@@ -420,7 +420,6 @@ impl<'a> TypeChecker<'a> {
                 let is_mut = matches!(holder_ty, Type::Borrow { is_mut: true, .. });
                 borrowed.push(((*m.base).clone(), is_mut));
             } else if mutable_alias {
-                // Assigning a mutable reference to another one reborrows its possible sources.
                 for place in Self::value_places(&rhs) {
                     borrowed.push((place.clone(), true));
                 }
@@ -837,7 +836,6 @@ impl<'a> TypeChecker<'a> {
                 depth: target_depth,
             }
         };
-        // The variable is declared into the innermost scope, so it holds its borrows there.
         self.pending_lets.push((name.to_string(), target_depth));
         let bare = match &*expr {
             Expr::UnaryOp(u) if u.op == UnaryOp::Neg => &*u.expr,
@@ -1029,8 +1027,6 @@ impl<'a> TypeChecker<'a> {
                 self.reborrow_mut_variable(from.as_ref(), name.as_ref());
             }
         }
-        // `let w = h.r` or `let r = (*hr).r` copies a reference or reference-holding value out of
-        // its source, so `w` keeps the borrows reachable through it.
         self.hold_borrows_of_a_field_read(name.as_ref(), expr, &binding_ty);
 
         // Record where a binding points, so a later `return` of it can be checked for
@@ -2473,9 +2469,6 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// `holder = h.r`, `holder.f = h.r`, `Holder { f : h.r }` or `let r = *fr`: the value copies
-    /// a reference or reference-holding value out of `h`, so `holder` keeps the borrows reachable
-    /// through `h`. When the value is `&mut`, `holder` also reborrows that place.
     pub(crate) fn hold_borrows_of_a_field_read(&mut self, holder: &str, value: &Expr, ty: &Type) {
         self.hold_borrows_of_a_field_read_to(Some(holder), value, ty);
     }
@@ -2512,7 +2505,6 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// A value copied from a variable or field keeps the borrows of its source.
     pub(crate) fn hold_borrows_of_stored_value(&mut self, holder: &str, value: &Expr, ty: &Type) {
         self.hold_borrows_of_stored_value_to(Some(holder), value, ty);
     }
@@ -2531,20 +2523,7 @@ impl<'a> TypeChecker<'a> {
                 let depth = self.target_borrow_depth(holder);
                 self.borrow
                     .copy_borrows_through_to(&from.name, holder, depth);
-                if let Some(name) = holder {
-                    self.reborrow_mut_variable(&from.name, name);
-                } else if matches!(ty, Type::Borrow { is_mut: true, .. }) {
-                    self.borrow.record(
-                        &from.name,
-                        crate::hir::env::BorrowRecord {
-                            carried_from: None,
-                            is_mut: true,
-                            scope_depth: depth,
-                            borrower_name: None,
-                            path: Vec::new(),
-                        },
-                    );
-                }
+                self.reborrow_mut_variable_to(&from.name, holder);
             }
         } else {
             self.hold_borrows_of_a_field_read_to(holder, value, ty);
@@ -2775,7 +2754,6 @@ impl<'a> TypeChecker<'a> {
             base.and_then(|base| Some((base, Self::place_root_through(base)?.0)))
         {
             if reference_free {
-                // A tensor placement through a reference is named for the local it writes.
                 let name = if matches!(lhs, Expr::Dereference(_)) {
                     self.store_target_var_of(lhs)
                 } else {

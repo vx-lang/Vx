@@ -27,7 +27,6 @@ pub(crate) struct BorrowCx {
     pub(crate) before_statements: Vec<HashMap<Symbol, Vec<BorrowRecord>>>,
     /// What each open block names and declares (NLL). The innermost block is `.last()`.
     block_liveness: Vec<BlockUses>,
-    /// References whose field values are still being evaluated, with the block of the write.
     pub(crate) field_values: Vec<(Symbol, usize)>,
     /// The statement index currently being checked, one entry per open block. Innermost is `.last()`.
     current_stmt_idx: Vec<usize>,
@@ -84,8 +83,6 @@ pub(crate) struct BorrowCx {
     pub(crate) held_until_return: HashSet<String>,
     /// The borrows that `r = v` ended, because `r` took a new value. Reset per function.
     pub(crate) ended_by_assignment: Vec<(Symbol, BorrowRecord)>,
-    /// The variable being overwritten by `var = if/match ...`, so a branch that does not read
-    /// `var` can release its previous borrows before evaluating the branch.
     pub(crate) overwritten_on_branch: Option<Symbol>,
     /// What each view variable (`let r = q[i]`) borrows. Reset per function.
     pub(crate) views: HashMap<Symbol, crate::hir::check::views::View>,
@@ -104,11 +101,9 @@ pub(crate) struct BorrowCx {
 pub(crate) struct LocalStoreTarget {
     pub(crate) variable: Symbol,
     pub(crate) depth: usize,
-    /// The possible local holders and their aliases, when they are known on every path.
     pub(crate) field_holders: Option<Vec<Symbol>>,
 }
 
-/// The binding that receives a stored reference. Its name may be hidden at the write.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct StoreHolder {
     pub(crate) name: Symbol,
@@ -131,10 +126,7 @@ pub(crate) struct ShadowedBorrows {
 pub(crate) struct BlockUses {
     /// The index of the last statement in the block that names each variable.
     pub(crate) last_use: HashMap<Symbol, usize>,
-    /// The variables the block declares, mapped to the first statement index where the block's
-    /// own declaration is in scope (`0` for a loop header binding, `i + 1` for a `let` at `i`).
     pub(crate) declared_from: HashMap<Symbol, usize>,
-    /// The variables read by a loop header expression on each pass.
     pub(crate) header_reads: HashSet<Symbol>,
     /// A loop body runs again after its last statement.
     pub(crate) is_loop: bool,
@@ -271,8 +263,6 @@ impl BorrowCx {
         if self.variable_used_after_in(name, shadow_block) {
             return true;
         }
-        // A loop body that shadows an outer binding reads the outer binding again on its next
-        // pass before the shadowing `let`.
         self.block_liveness.get(shadow_block).is_some_and(|block| {
             if !block.is_loop {
                 return false;
@@ -584,7 +574,6 @@ impl BorrowCx {
         self.copy_borrows_through_to(from, Some(to), scope_depth);
     }
 
-    /// Like [`Self::copy_borrows_through`], or records temporary unheld borrows when `to` is `None`.
     pub(crate) fn copy_borrows_through_to(
         &mut self,
         from: &str,
@@ -619,8 +608,6 @@ impl BorrowCx {
             if to.is_some_and(|name| base.as_ref() == name) {
                 continue;
             }
-            // The new value gets one copy of each borrow, even if an earlier value in
-            // another field already holds the same borrow.
             let mut copies: Vec<BorrowRecord> = Vec::new();
             for r in records.iter().filter(|r| held_by_reached(r)) {
                 let same = |c: &BorrowRecord| {
@@ -925,8 +912,6 @@ impl BorrowCx {
         shared
     }
 
-    /// Keep as many copies of each borrow as either branch held. A branch can store a
-    /// borrow that an earlier field already held.
     pub(crate) fn add_back(&mut self, branch: HashMap<Symbol, Vec<BorrowRecord>>) {
         for (base, record) in Self::added_copies(&self.active_borrows, &branch) {
             self.record_again(&base, record);
@@ -952,7 +937,6 @@ impl BorrowCx {
         table
     }
 
-    /// Replacing a binding ends its borrows. A hidden binding of the same name keeps its own.
     pub(crate) fn end_reassigned_borrows(&mut self, holder: &str, remember: bool) {
         let depth = self
             .shadowed
@@ -974,8 +958,6 @@ impl BorrowCx {
         });
     }
 
-    /// Ends the borrows that `holder` took at or inside `depth` since `before`, keeping any
-    /// borrow stored into an outer or same-name binding by an assignment in the initializer.
     pub(crate) fn forget_new_borrows_of(
         &mut self,
         holder: &str,

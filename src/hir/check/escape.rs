@@ -508,7 +508,6 @@ impl<'a> TypeChecker<'a> {
         };
         match target {
             Some((variable, mut field_holders)) if variable != *name => {
-                // An assignment in one branch does not rule out the other branch's targets.
                 if !new_binding {
                     let old = self
                         .borrow
@@ -558,8 +557,6 @@ impl<'a> TypeChecker<'a> {
         (target.depth == self.scope_depth_of(r)).then(|| target.variable.clone())
     }
 
-    /// Known local destinations. Inside a nested block, a previous loop pass can have
-    /// changed an outer mutable reference, so use its active borrows there.
     fn known_field_holders(&self, r: &crate::symbol::Symbol) -> Option<&[crate::symbol::Symbol]> {
         let target = self.borrow.store_target_vars.get(r)?;
         if target.depth != self.scope_depth_of(r)
@@ -856,8 +853,6 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// A write to an inline field of a known local changes that local. A write through
-    /// a reference-valued field can also change the storage that field points at.
     pub(crate) fn store_holders_through(
         &self,
         mut base: &Expr,
@@ -908,8 +903,6 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// A store through `root` is visible through the reference and through the bindings it
-    /// borrows mutably, including a binding whose name an inner block has hidden.
     fn holders_through_mut_reference(&self, root: &crate::symbol::Symbol) -> Vec<StoreHolder> {
         let mut reached = Vec::new();
         let mut pending = vec![self.store_holder(root)];
@@ -1145,8 +1138,6 @@ impl<'a> TypeChecker<'a> {
         found
     }
 
-    /// The place expressions (`a`, `pair.other`, `*r`) whose value `expr` can be, following
-    /// `if` and `match` branch tails.
     pub(crate) fn value_places(expr: &Expr) -> Vec<&Expr> {
         fn add<'a>(expr: &'a Expr, found: &mut Vec<&'a Expr>) {
             let mut add_block = |stmts: &'a [Statement]| {

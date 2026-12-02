@@ -1,4 +1,3 @@
-// A reference stored in a field stays live while the holder can still use it.
 // RUN: not vxc --emit-mlir %s 2>&1 | FileCheck %s --implicit-check-not=Error
 
 import std::vec;

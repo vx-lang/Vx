@@ -1,4 +1,3 @@
-// Shadowing an outer holder or retargeting an alias in a loop keeps its borrow live.
 // RUN: not vxc --emit-mlir %s 2>&1 | FileCheck %s --implicit-check-not=Error
 
 import std::vec;
