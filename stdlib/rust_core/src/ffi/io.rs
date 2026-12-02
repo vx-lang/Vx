@@ -52,6 +52,11 @@ struct BadAddress;
 #[derive(Debug)]
 pub struct CannotBind(pub i32);
 
+/// The error of a bind to a network device, such as `eth0`, before a connect, with the error
+/// number of the system.
+#[derive(Debug)]
+pub struct CannotBindDevice(pub i32);
+
 impl std::fmt::Display for Cancelled {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("the wait was cancelled")
@@ -74,15 +79,28 @@ impl std::fmt::Display for CannotBind {
     }
 }
 
+impl std::fmt::Display for CannotBindDevice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the bind to the network device failed with error {}",
+            self.0
+        )
+    }
+}
+
 impl std::error::Error for Cancelled {}
 impl std::error::Error for BadAddress {}
 impl std::error::Error for CannotBind {}
+impl std::error::Error for CannotBindDevice {}
 
-/// The error number of a failed bind, when `e` is a `CannotBind`.
+/// The error number of a failed bind, when `e` is a `CannotBind` or a `CannotBindDevice`.
 pub fn bind_error(e: &std::io::Error) -> Option<i32> {
-    e.get_ref()
-        .and_then(|x| x.downcast_ref::<CannotBind>())
+    let inner = e.get_ref()?;
+    inner
+        .downcast_ref::<CannotBind>()
         .map(|b| b.0)
+        .or_else(|| inner.downcast_ref::<CannotBindDevice>().map(|b| b.0))
 }
 
 /// The status that a network call of `std/net.vx` gives for `e`: a number below 0 for each
@@ -99,6 +117,9 @@ pub fn net_status(e: &std::io::Error) -> i32 {
     }
     if inner.is_some_and(|x| x.is::<CannotBind>()) {
         return -7;
+    }
+    if inner.is_some_and(|x| x.is::<CannotBindDevice>()) {
+        return -8;
     }
     match e.kind() {
         K::ConnectionRefused => -3,
@@ -233,14 +254,7 @@ pub fn connect(
     addr: &str,
     failed_from: &mut Option<std::net::SocketAddr>,
 ) -> std::io::Result<std::net::TcpStream> {
-    let mut last = std::io::Error::other(BadAddress);
-    for a in lookup(addr)? {
-        match connect_to(a, None, failed_from) {
-            Ok(stream) => return Ok(stream),
-            Err(e) => last = e,
-        }
-    }
-    Err(last)
+    connect_through(addr, None, None, failed_from)
 }
 
 /// Connects to `addr` as `connect` does, from the local address `local`, written as `ip:port`.
@@ -252,12 +266,46 @@ pub fn connect_from(
     local: &str,
     failed_from: &mut Option<std::net::SocketAddr>,
 ) -> std::io::Result<std::net::TcpStream> {
-    let locals = lookup(local)?;
-    let mut last = std::io::Error::other(CannotBind(libc::EAFNOSUPPORT));
+    connect_through(addr, Some(local), None, failed_from)
+}
+
+/// Connects to `addr` as `connect_from` does, or as `connect` does when `local` is `None`. Each
+/// socket is bound to the network device `device`, such as `eth0`, before its connect. A failed
+/// device bind gives a `CannotBindDevice` at once, before any connect.
+pub fn connect_on(
+    addr: &str,
+    device: &std::ffi::CStr,
+    local: Option<&str>,
+    failed_from: &mut Option<std::net::SocketAddr>,
+) -> std::io::Result<std::net::TcpStream> {
+    connect_through(addr, local, Some(device), failed_from)
+}
+
+/// Tries each address of `addr` with each address of `local` of the same family, or with no
+/// local address when `local` is `None`.
+fn connect_through(
+    addr: &str,
+    local: Option<&str>,
+    device: Option<&std::ffi::CStr>,
+    failed_from: &mut Option<std::net::SocketAddr>,
+) -> std::io::Result<std::net::TcpStream> {
+    let (locals, mut last) = match local {
+        Some(local) => (
+            lookup(local)?.into_iter().map(Some).collect(),
+            std::io::Error::other(CannotBind(libc::EAFNOSUPPORT)),
+        ),
+        None => (vec![None], std::io::Error::other(BadAddress)),
+    };
     for a in lookup(addr)? {
-        for l in locals.iter().filter(|l| l.is_ipv4() == a.is_ipv4()) {
-            match connect_to(a, Some(*l), failed_from) {
+        for l in locals
+            .iter()
+            .filter(|l| l.is_none_or(|l| l.is_ipv4() == a.is_ipv4()))
+        {
+            match connect_to(a, *l, device, failed_from) {
                 Ok(stream) => return Ok(stream),
+                Err(e) if e.get_ref().is_some_and(|x| x.is::<CannotBindDevice>()) => {
+                    return Err(e);
+                }
                 Err(e) => last = e,
             }
         }
@@ -271,6 +319,7 @@ pub fn connect_from(
 fn connect_to(
     addr: std::net::SocketAddr,
     local: Option<std::net::SocketAddr>,
+    device: Option<&std::ffi::CStr>,
     failed_from: &mut Option<std::net::SocketAddr>,
 ) -> std::io::Result<std::net::TcpStream> {
     *failed_from = None;
@@ -282,12 +331,75 @@ fn connect_to(
     // The stream closes the socket on each error below.
     let stream = unsafe { <std::net::TcpStream as std::os::fd::FromRawFd>::from_raw_fd(fd) };
     unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    if let Some(device) = device {
+        bind_to_device(fd, device, addr.is_ipv6())?;
+    }
     let result = start_and_wait(&stream, local, &storage, len);
     if result.is_err() {
         // An unbound socket gives the unspecified address with port 0.
         *failed_from = stream.local_addr().ok().filter(|a| a.port() != 0);
     }
     result.map(|()| stream)
+}
+
+/// Binds the socket `fd` to the network device `device`, so that its traffic goes only through
+/// that device.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn bind_to_device(fd: RawFd, device: &std::ffi::CStr, _ipv6: bool) -> std::io::Result<()> {
+    let name = device.to_bytes_with_nul();
+    let set = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_BINDTODEVICE,
+            name.as_ptr().cast(),
+            name.len() as libc::socklen_t,
+        )
+    };
+    if set != 0 {
+        return Err(cannot_bind_device());
+    }
+    Ok(())
+}
+
+/// Binds the socket `fd` to the network device `device`, by the index of the device.
+#[cfg(target_vendor = "apple")]
+fn bind_to_device(fd: RawFd, device: &std::ffi::CStr, ipv6: bool) -> std::io::Result<()> {
+    let index = unsafe { libc::if_nametoindex(device.as_ptr()) };
+    if index == 0 {
+        return Err(cannot_bind_device());
+    }
+    let (level, option) = if ipv6 {
+        (libc::IPPROTO_IPV6, libc::IPV6_BOUND_IF)
+    } else {
+        (libc::IPPROTO_IP, libc::IP_BOUND_IF)
+    };
+    let set = unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            option,
+            (&raw const index).cast(),
+            std::mem::size_of_val(&index) as libc::socklen_t,
+        )
+    };
+    if set != 0 {
+        return Err(cannot_bind_device());
+    }
+    Ok(())
+}
+
+/// No device bind on this system.
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+fn bind_to_device(_fd: RawFd, _device: &std::ffi::CStr, _ipv6: bool) -> std::io::Result<()> {
+    Err(std::io::Error::other(CannotBindDevice(libc::EOPNOTSUPP)))
+}
+
+/// A `CannotBindDevice` with the error number of the last system call.
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn cannot_bind_device() -> std::io::Error {
+    let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    std::io::Error::other(CannotBindDevice(errno))
 }
 
 /// Binds `stream` to `local` when it is `Some`, connects it to the address that `storage` and
@@ -1190,6 +1302,79 @@ mod tests {
             .unwrap();
         assert_eq!(local.ip().to_string(), "127.0.0.1");
         assert_ne!(local.port(), 0, "the system chose a port");
+    }
+
+    /// The device that the socket of `stream` is bound to, as `SO_BINDTODEVICE` gives it, or
+    /// `None` when the system cannot read the option back. QEMU's user mode cannot, and gives
+    /// `EINVAL`.
+    #[cfg(target_os = "linux")]
+    fn bound_device(stream: &std::net::TcpStream) -> Option<String> {
+        let mut name = [0u8; 64];
+        let mut len = name.len() as libc::socklen_t;
+        let got = unsafe {
+            libc::getsockopt(
+                std::os::fd::AsRawFd::as_raw_fd(stream),
+                libc::SOL_SOCKET,
+                libc::SO_BINDTODEVICE,
+                name.as_mut_ptr().cast(),
+                &mut len,
+            )
+        };
+        if got != 0 {
+            let e = std::io::Error::last_os_error();
+            assert!(
+                e.raw_os_error() == Some(libc::EINVAL),
+                "getsockopt of SO_BINDTODEVICE: {e}"
+            );
+            return None;
+        }
+        let name = &name[..len as usize];
+        Some(String::from_utf8(name.split(|&b| b == 0).next().unwrap().to_vec()).unwrap())
+    }
+
+    /// `vx_tcp_stream_try_connect_on` binds the socket to the device before the connect, with
+    /// and with no local address. A device that does not exist gives -8 and its error number.
+    /// The device bind comes before the bind to the local address, so that socket has no local
+    /// address.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_connect_on_a_device_binds_the_socket_to_it() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = CString::new(listener.local_addr().unwrap().to_string()).unwrap();
+        let try_on = |device: &str, local: Option<&str>| {
+            let device = CString::new(device).unwrap();
+            let local = local.map(|l| CString::new(l).unwrap());
+            let mut stream = std::ptr::null_mut();
+            let mut bind_errno = 0;
+            let mut local_out = [0u8; 64];
+            let mut len = 0u64;
+            let status = crate::net::vx_tcp_stream_try_connect_on(
+                addr.as_ptr(),
+                device.as_ptr(),
+                local.as_ref().map_or(std::ptr::null(), |l| l.as_ptr()),
+                &mut stream,
+                &mut bind_errno,
+                local_out.as_mut_ptr(),
+                local_out.len() as u64,
+                &mut len,
+            );
+            (status, stream, bind_errno, len)
+        };
+        for (local, from) in [(None, "127.0.0.1"), (Some("127.0.0.2:0"), "127.0.0.2")] {
+            let (status, stream, _, _) = try_on("lo", local);
+            assert_eq!(status, 0, "a connect on lo from {local:?}");
+            let stream = unsafe { Box::from_raw(stream.cast::<std::net::TcpStream>()) };
+            if let Some(device) = bound_device(&stream) {
+                assert_eq!(device, "lo", "from {local:?}");
+            }
+            assert_eq!(stream.local_addr().unwrap().ip().to_string(), from);
+            listener.accept().unwrap();
+        }
+        let (status, stream, bind_errno, len) = try_on("vx-no-such0", Some("127.0.0.1:0"));
+        assert_eq!(status, -8, "a device that does not exist");
+        assert!(stream.is_null());
+        assert_eq!(bind_errno, libc::ENODEV);
+        assert_eq!(len, 0, "the socket had no local address");
     }
 
     /// A connected pair of sockets: the client, and the non-blocking server end.

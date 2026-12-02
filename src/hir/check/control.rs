@@ -602,6 +602,71 @@ impl<'a> TypeChecker<'a> {
         ty
     }
 
+    fn is_concrete_scalar(ty: &Type) -> bool {
+        matches!(ty, Type::Scalar(e) if !matches!(e, ElementType::Generic(_)))
+    }
+
+    fn has_borrowing_temporary_drop(&mut self, expr: &Expr) -> bool {
+        let mut made = Vec::new();
+        crate::syntax::visit_expr(expr, &mut |e| match e {
+            Expr::FunctionCall(_) | Expr::StructInit(_) => {
+                made.push(self.check_expr_type_probe(e));
+            }
+            Expr::EnumVariant(v) => made.push(Type::Enum(v.enum_name.clone(), None)),
+            _ => {}
+        });
+        made.iter().any(|t| {
+            self.drop_reads_a_reference(t)
+                || self.holds_a_tensor(t, &mut std::collections::HashSet::new(), 0)
+        })
+    }
+
+    fn end_borrows_of_a_tested_value(
+        &mut self,
+        tested: &Expr,
+        ty: &Type,
+        before: &HashMap<crate::symbol::Symbol, Vec<crate::hir::env::BorrowRecord>>,
+    ) {
+        if !Self::is_concrete_scalar(ty) || self.has_borrowing_temporary_drop(tested) {
+            return;
+        }
+        if let Some(target) = self.current_assignment_target.clone() {
+            if !self
+                .lookup(&target)
+                .is_some_and(|(t, _)| self.type_can_hold_reference(t))
+            {
+                self.borrow.forget_new_borrows_of(&target, before);
+            }
+        }
+        self.end_unheld_borrows_since(before);
+    }
+
+    fn holds_a_tensor(
+        &self,
+        ty: &Type,
+        seen: &mut std::collections::HashSet<String>,
+        depth: usize,
+    ) -> bool {
+        let parts = match ty {
+            Type::Tensor(..) => return true,
+            _ if depth > super::access::MAX_TYPE_RECURSION_DEPTH => return true,
+            Type::Verified(inner)
+            | Type::Distinct(inner)
+            | Type::DisjointRanges(inner)
+            | Type::Pinned(inner, _) => return self.holds_a_tensor(inner, seen, depth),
+            Type::Struct(name, _) | Type::Enum(name, _) => self.declared_part_types(name, &[]),
+            Type::GenericInstance(base, args) => match &**base {
+                Type::Struct(name, _) | Type::Enum(name, _) => self.declared_part_types(name, args),
+                _ => return false,
+            },
+            _ => return false,
+        };
+        seen.insert(ty.to_string())
+            && parts
+                .iter()
+                .any(|p| self.holds_a_tensor(p, seen, depth + 1))
+    }
+
     pub(crate) fn check_if_expr(&mut self, expr: &mut Expr, consume: bool) -> Type {
         let unused = std::mem::replace(&mut self.value_unused, false);
         let if_expr = match expr {
@@ -621,7 +686,7 @@ impl<'a> TypeChecker<'a> {
         let borrows_before_cond = self.borrow.snapshot();
         let cond_ty =
             self.check_head_of_branches(branch_uses, |c| c.check_expr_type(&mut if_expr.cond));
-        self.check_frame_escape_of_a_condition(&if_expr.cond);
+        self.check_frame_escape_of_branch_head(&if_expr.cond);
         self.end_unheld_borrows_since(&borrows_before_cond);
         self.current_assignment_target = target;
         if cond_ty != Type::Scalar(ElementType::Bool) {
@@ -1514,6 +1579,7 @@ impl<'a> TypeChecker<'a> {
                     }
                     arm_uses.extend(uses);
                 }
+                let borrows_before_head = self.borrow.snapshot();
                 let expr_ty = self.check_head_of_branches(arm_uses, |c| {
                     if place {
                         c.check_expr_type_flag(match_expr, false)
@@ -1521,6 +1587,8 @@ impl<'a> TypeChecker<'a> {
                         c.check_expr_type(match_expr)
                     }
                 });
+                self.check_frame_escape_of_branch_head(match_expr);
+                self.end_borrows_of_a_tested_value(match_expr, &expr_ty, &borrows_before_head);
                 // A `match` on a reference moves nothing. Its names are parts of a value that
                 // someone else owns, and so are the names of a `match` on one of them.
                 self.warn_wait_again_after_cancel(&expr_ty, arms);
@@ -2330,8 +2398,9 @@ fn join_facts_of_branches(before: &[Expr], ends: Vec<BranchEnd>) -> Vec<Expr> {
     let no_fact = crate::hir::check::raw::no_fact();
     let mut joined = Vec::with_capacity(before.len());
     let mut either: Vec<Vec<Expr>> = vec![Vec::new(); ends.len()];
+    let is_worth_keeping = |fact: &Expr| *fact != no_fact && is_a_condition(fact);
     let keep = |facts: &mut Vec<Expr>, fact: &Expr| {
-        if *fact != no_fact && is_a_condition(fact) {
+        if is_worth_keeping(fact) {
             facts.push(fact.clone());
         }
     };
@@ -2357,13 +2426,16 @@ fn join_facts_of_branches(before: &[Expr], ends: Vec<BranchEnd>) -> Vec<Expr> {
             }
         }
     }
+    // Move the learned facts, do not copy them. In an `else if` chain, the fact that an inner `if`
+    // joined holds the facts of all the `if`s inside it. With a copy at each link, the time grows
+    // with the cube of the length of the chain.
     for (j, end) in ends.into_iter().enumerate() {
         for fact in end.learned {
             // A marker is a note for a later error, and the prover skips it.
             if crate::hir::stmt::read_lost_invariant(&fact).is_some() {
                 joined.push(fact);
-            } else {
-                keep(&mut either[j], &fact);
+            } else if is_worth_keeping(&fact) {
+                either[j].push(fact);
             }
         }
     }
@@ -2551,5 +2623,61 @@ fn is_struct_like(ty: &Type) -> bool {
         Type::Struct(..) => true,
         Type::GenericInstance(base, _) => matches!(**base, Type::Struct(..)),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `t < k`
+    fn t_less_than(k: &str) -> Expr {
+        let t = IdentifierExpr::new("t".into(), Span::default());
+        let k = NumberExpr::new(k.into(), None, Span::default());
+        Expr::RelationalOp(RelationalOpExpr::new(
+            Box::new(Expr::Identifier(t)),
+            RelationalOp::Lt,
+            Box::new(Expr::Number(k)),
+            Span::default(),
+        ))
+    }
+
+    /// The number on the right of `t < k`, where the fact keeps it on the heap.
+    fn right_side(fact: &Expr) -> &Expr {
+        match fact {
+            Expr::RelationalOp(r) => &r.rhs,
+            _ => panic!("the fact is not a comparison: {fact:?}"),
+        }
+    }
+
+    /// The join moves the facts that each branch learned into the joined fact and does not copy
+    /// them. In an `else if` chain, the facts of an `else` branch hold the facts of every `if`
+    /// after it, so a copy at each link made the check slow.
+    #[test]
+    fn join_moves_the_learned_facts_of_each_branch() {
+        let (then_fact, else_fact) = (t_less_than("1"), t_less_than("2"));
+        let then_number: *const Expr = right_side(&then_fact);
+        let else_number: *const Expr = right_side(&else_fact);
+        let branches = vec![
+            BranchEnd {
+                before: Vec::new(),
+                learned: vec![then_fact],
+            },
+            BranchEnd {
+                before: Vec::new(),
+                learned: vec![else_fact],
+            },
+        ];
+        let joined = join_facts_of_branches(&[], branches);
+        let expected = join_with(vec![t_less_than("1"), t_less_than("2")], LogicalOp::Or);
+        assert_eq!(joined, [expected], "the join gives `t < 1 || t < 2`");
+        let Expr::LogicalOp(or) = &joined[0] else {
+            unreachable!("the joined fact is `t < 1 || t < 2`")
+        };
+        assert!(
+            std::ptr::eq(right_side(&or.lhs), then_number)
+                && std::ptr::eq(right_side(&or.rhs), else_number),
+            "the joined fact holds the facts of the branches, not copies of them"
+        );
     }
 }

@@ -213,8 +213,8 @@ of a leaf can have hundreds of digits. So the checker uses exact fractions of bi
   the rules. They also change a proof of the solver in one place for each check of a lemma, and
   vxc must not accept it.
 - `tests/integration_test/smt_integer_queries_agree_with_z3.rs` runs the 45 queries of
-  `tests/solver/queries/`, which the prover sent to z3 in a run of the test suite. Each answer
-  must be the answer of z3. For each `sat` answer, z3 must accept the values of `get-value`. For
+  `tests/solver/queries/` and the 14 of its folder `slow/`. The prover sent them to z3 in a run of
+  the test suite. Each answer must be the answer of z3. For each `sat` answer, z3 must accept the values of `get-value`. For
   each `unsat` answer, vxc must accept the proof.
 
 ## Not yet
@@ -223,7 +223,3 @@ of a leaf can have hundreds of digits. So the checker uses exact fractions of bi
   does not compute Int terms yet, so #4391 also checks the values of a `sat` answer in vxc.
 - **Speed.** The simplex sees the atoms only after the SAT solver sets all of them. #4392 checks
   the bounds during the search of the SAT solver.
-- **Bounds from bounds.** The rows `t - 2^64*q - r == 0` of wrapping arithmetic make the integer
-  search slow. Over the rationals, `q` can take a fraction, so the search branches on `q` many
-  times. The bounds of `t` and `r` often fix `q` to one integer, but the simplex does not find
-  bounds that way yet. #4392 tracks it.

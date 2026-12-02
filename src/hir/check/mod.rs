@@ -22,6 +22,7 @@ pub mod atomic_contracts;
 pub mod audit;
 pub mod autodiff;
 pub mod borrow_clauses;
+pub mod call_effects;
 pub mod calls;
 pub mod cancel_loops;
 pub mod capacity_fold;

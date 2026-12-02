@@ -10,7 +10,9 @@
 #include "mlir/Conversion/LLVMCommon/Pattern.h"
 #include "mlir/Conversion/LLVMCommon/TypeConverter.h"
 #include "mlir/Conversion/Passes.h"
+#include "mlir/Dialect/Affine/Analysis/LoopAnalysis.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
+#include "mlir/Dialect/Affine/LoopUtils.h"
 #include "mlir/Dialect/Affine/Utils.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Arith/Transforms/Passes.h"
@@ -13908,6 +13910,58 @@ struct FuseAndTileLoopsPass
   }
 };
 
+// Unrolls 4 times each innermost affine loop with a constant trip count.
+//
+// The upstream `affine-loop-unroll` also unrolls a loop whose trip count is not
+// a constant. The loop that it adds for the last iterations starts below the
+// lower bound when the upper bound is below it, so an empty loop runs. LLVM can
+// unroll such loops later.
+struct UnrollLoopsPass
+    : public PassWrapper<UnrollLoopsPass, OperationPass<func::FuncOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(UnrollLoopsPass)
+
+  llvm::StringRef getArgument() const override { return "vx-unroll-loops"; }
+
+  llvm::StringRef getDescription() const override {
+    return "Unrolls 4 times each innermost affine loop with a constant trip "
+           "count";
+  }
+
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<affine::AffineDialect>();
+  }
+
+  // Whether the trip count of `loop` is a constant. A negative difference of
+  // the bounds does not count, because `getConstantTripCount` reads it as a
+  // large unsigned number.
+  static bool hasConstantTripCount(affine::AffineForOp loop) {
+    AffineMap map;
+    SmallVector<Value> operands;
+    affine::getTripCountMapAndOperands(loop, &map, &operands);
+    if (!map || map.getNumResults() == 0)
+      return false;
+    return llvm::all_of(map.getResults(), [](AffineExpr result) {
+      auto count = dyn_cast<AffineConstantExpr>(result);
+      return count && count.getValue() >= 0;
+    });
+  }
+
+  void runOnOperation() override {
+    SmallVector<affine::AffineForOp> loops;
+    getOperation().walk([&](affine::AffineForOp loop) {
+      bool innermost = !loop.getBody()
+                            ->walk([](affine::AffineForOp) {
+                              return WalkResult::interrupt();
+                            })
+                            .wasInterrupted();
+      if (innermost && hasConstantTripCount(loop))
+        loops.push_back(loop);
+    });
+    for (affine::AffineForOp loop : loops)
+      (void)affine::loopUnrollByFactor(loop, 4);
+  }
+};
+
 // Raise the loads and stores in affine loops to affine ops, so that loop fusion
 // and `affine-scalrep` can see them.
 //
@@ -15051,6 +15105,9 @@ void registerVxPasses() {
   });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return std::make_unique<RaiseLoopAccessesPass>();
+  });
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+    return std::make_unique<UnrollLoopsPass>();
   });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return std::make_unique<LinalgToAffineLoopsPass>();
