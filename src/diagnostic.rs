@@ -553,7 +553,9 @@ pub enum DiagnosticCode {
     /// closure that changes a value it captures is one too. Pass the closure by value or as `&mut`.
     E4006,
     /// A value moved while a borrow of it is still used afterwards: `let r = &a; let b = a;`
-    /// followed by a use of `r`. The borrow would point at a value that has moved away.
+    /// followed by a use of `r`. The borrow would point at a value that has moved away. A call
+    /// uses its receiver after its arguments run, so `v.push(take(v))` and `&mut v[take(v)]`
+    /// are such moves too.
     E4007,
     /// A value moved out from behind a reference: `let b = *r;` where `r` is a reference to a
     /// type that is not `Copy`. The reference does not own the value, so it cannot give it
