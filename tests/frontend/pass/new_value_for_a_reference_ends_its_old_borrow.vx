@@ -5,13 +5,11 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// Each write below happens after the reference stopped borrowing the value or after its last read.
 
 struct W {
   r : &i32,
 }
 
-// The new reference points at `y`, so `x` can change.
 fn reference() -> i32 {
   let mut x : i32 = 1;
   let y : i32 = 2;
@@ -21,7 +19,6 @@ fn reference() -> i32 {
   return *r + x;
 }
 
-// Replacing the whole struct replaces the reference in its field.
 fn struct_holding_a_reference() -> i32 {
   let mut x : i32 = 1;
   let y : i32 = 2;
@@ -35,7 +32,6 @@ fn struct_holding_a_reference() -> i32 {
   return *outer.r + x;
 }
 
-// Each path replaces the outer `r` before it breaks. The inner `r` ends with its block.
 fn reassign_before_each_break(early : bool) -> i32 {
   let mut x = 1;
   let y = 2;
@@ -55,7 +51,6 @@ fn reassign_before_each_break(early : bool) -> i32 {
   return *r + x;
 }
 
-// Even when the first break keeps `x` borrowed, the last read comes before the write.
 fn last_read_before_x_changes(early : bool) -> i32 {
   let mut x = 1;
   let y = 2;
@@ -72,7 +67,6 @@ fn last_read_before_x_changes(early : bool) -> i32 {
   return value + x;
 }
 
-// Each pass sets `r` to `&y` before a break, including the pass after a continue.
 fn borrow_ends_before_the_next_break(repeat : bool) -> i32 {
   let mut x = 1;
   let y = 2;
@@ -91,7 +85,6 @@ fn borrow_ends_before_the_next_break(repeat : bool) -> i32 {
   return *r + x;
 }
 
-// The copy in `r` stops borrowing `y` when `r` receives `&z`.
 fn replace_a_copied_reference() -> i32 {
   let x = 1;
   let mut y = 2;
@@ -104,7 +97,6 @@ fn replace_a_copied_reference() -> i32 {
   return *r + y;
 }
 
-// Replacing `r` also ends the borrow of `x` that it held through `first`.
 fn replace_a_reference_to_a_reference() -> i32 {
   let mut x = 1;
   let y = 2;
@@ -116,7 +108,6 @@ fn replace_a_reference_to_a_reference() -> i32 {
   return **r + x;
 }
 
-// The first break skips the only assignment that could make `r` borrow `x`.
 fn unreachable_break() -> i32 {
   let mut x = 1;
   let y = 2;
@@ -130,7 +121,6 @@ fn unreachable_break() -> i32 {
   return *r + x;
 }
 
-// The condition is always true, so every exit follows the assignment to `r`.
 fn while_true_replaces_the_reference() -> i32 {
   let mut x = 1;
   let y = 2;

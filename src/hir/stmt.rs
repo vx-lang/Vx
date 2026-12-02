@@ -364,9 +364,6 @@ impl<'a> TypeChecker<'a> {
         self.borrow.exit_block();
     }
 
-    /// Predict the borrows that `r = &x` or `r = x.get_ref(i)` may leave for the next pass
-    /// when both variables exist before the loop. A `continue` can start another pass even
-    /// when the body ends in `break` or `return`.
     fn carried_borrow_seeds(
         &mut self,
         body: &[Statement],
@@ -1859,7 +1856,6 @@ impl<'a> TypeChecker<'a> {
 
         self.consteval.constraints.truncate(prev_constraints_len);
         self.pop_scope();
-        // A `for` can exhaust its iterable after a pass. Keep those borrows alongside the borrows at each break.
         self.borrow.join_scoped(borrows);
         self.borrow.forget(&iterable_borrows);
         if let (true, Some(exit), Some((lo, hi))) = (ordered, exit, exit_range) {
@@ -2172,7 +2168,6 @@ impl<'a> TypeChecker<'a> {
 
         self.consteval.constraints.truncate(prev_constraints_len);
         self.pop_scope();
-        // Only a break can leave a `loop`. Reaching the end of its body starts another pass.
         self.borrow.restore_scoped(&[]);
         self.borrow.join_scoped(borrows);
         // A loop with no `break` never ends, so no code after it runs.

@@ -5,7 +5,6 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// A pass can leave a reference to a vector element in a variable or a struct. A later push can move that element.
 // RUN: not vxc %s --print-ast 2>&1 | FileCheck %s
 
 import std::vec;
@@ -22,7 +21,6 @@ fn copy_in_a_while_loop(v : &mut Vec<i64>, w : &Vec<i64>, mut k : i32) -> i64 {
   return *r;
 }
 
-// The first pass saves a reference to `v`. The next pass copies that reference back into `r` before the break.
 fn copy_back_the_reference_from_the_previous_pass(v : &mut Vec<i64>) -> i64 {
   let other = 0i64;
   let p = v.get_ref(0);

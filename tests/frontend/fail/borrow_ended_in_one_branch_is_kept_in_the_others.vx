@@ -42,7 +42,6 @@ fn assign_in_a_later_arm(k : i32) -> i32 {
   return *r;
 }
 
-// Each listed number replaces `r` and returns. Any other number leaves the `if` with `r` still pointing at `x`.
 fn number_matches_neither_arm(borrow_x : bool, number : i32) -> i32 {
   let mut x = 1;
   let y = 2;
