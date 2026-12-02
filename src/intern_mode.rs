@@ -290,8 +290,9 @@ pub fn take_phases() -> Vec<(&'static str, std::time::Duration)> {
 /// can parse a run without scraping the human report.
 ///
 /// The peak is the process's peak resident memory when the phase ended.
-/// An indented phase is part of the phase above it and ends before that phase ends.
-/// Its reported peak can therefore be lower than the peak in the preceding row.
+/// It never decreases between unindented phases, so the phase where it increases is the phase that raised it.
+/// A sub-phase, such as `codegen:lower`, ends before `codegen` ends, but its row comes after the `codegen` row.
+/// A sub-phase can therefore report a lower peak than `codegen`.
 ///
 /// Its caller writes these to stderr, keeping stdout for the MLIR a compile prints.
 pub fn phases_csv() -> String {
@@ -347,9 +348,9 @@ mod tests {
         drop(buffer);
         assert!(
             peak >= BUFFER as u64,
-            "peak {peak} is below the 256 MB buffer"
+            "peak {peak} is below the 256 MiB buffer"
         );
-        assert!(peak < 64 << 30, "peak {peak} is above 64 GB");
+        assert!(peak < 64 << 30, "peak {peak} is above 64 GiB");
     }
 
     /// Every phase name the compiler hands to `timed` has to be declared here, or `record` drops
