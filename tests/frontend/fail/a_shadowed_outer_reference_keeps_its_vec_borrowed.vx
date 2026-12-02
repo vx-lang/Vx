@@ -1,0 +1,306 @@
+//===- a_shadowed_outer_reference_keeps_its_vec_borrowed.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+import std::vec;
+
+struct Hold {
+  r : &i64,
+}
+
+struct TensorHold {
+  t : Tensor<f32, [2, 4]>,
+}
+
+fn take_tensor(t : Tensor<f32, [2, 4]>) -> f32 {
+  return t[0][0];
+}
+
+fn take_tensor_3d(t : Tensor<f32, [2, 2, 4]>) -> f32 {
+  return t[0][0][0];
+}
+
+fn take_tensor_hold(h : TensorHold) -> f32 {
+  return h.t[0][0];
+}
+
+fn one() -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(5i64);
+  return v;
+}
+
+fn outer_borrow_kept_at_break_when_shadowed(c : bool) -> i64 {
+  let mut v = one();
+  let w = one();
+  let mut r = v.get_ref(0);
+  loop {
+    if c {
+      let r = w.get_ref(0);
+      let _ = *r;
+      break;
+    }
+    r = w.get_ref(0);
+    break;
+  }
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *r;
+}
+
+fn outer_borrow_kept_during_loop_when_shadowed() -> i64 {
+  let v = one();
+  let mut w = one();
+  let r = w.get_ref(0);
+  let mut sum = 0i64;
+  loop {
+    let r = v.get_ref(0);
+    sum = sum + *r;
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'w' as mutable
+    w.push(6i64);
+    break;
+  }
+  return sum + *r;
+}
+
+fn assigning_inner_shadow_keeps_outer_borrow(c : bool) -> i64 {
+  let mut v = one();
+  let w = one();
+  let r = v.get_ref(0);
+  if c {
+    let mut r = w.get_ref(0);
+    r = w.get_ref(0);
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    let _ = *r;
+  }
+  return *r;
+}
+
+fn outer_borrow_used_before_inner_let(c : bool) -> i64 {
+  let mut v = one();
+  let w = one();
+  let r = v.get_ref(0);
+  let mut sum = 0i64;
+  if c {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    sum = sum + *r;
+    let r = w.get_ref(0);
+    sum = sum + *r;
+  }
+  return sum;
+}
+
+fn assigning_outer_from_same_name_inner(c : bool) -> i64 {
+  let mut v = one();
+  let w = one();
+  let mut r = w.get_ref(0);
+  r = if c {
+    let r = v.get_ref(0);
+    r
+  } else {
+    w.get_ref(0)
+  };
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *r;
+}
+
+fn for_body_shadows_iterator() -> i64 {
+  let mut v = one();
+  let it = v.iter();
+  let mut n = 0i64;
+  for x in it {
+    let it = 1i64;
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    n = n + it + *x;
+  }
+  return n;
+}
+
+fn outer_borrow_used_inside_shadow_init(c1 : bool, c2 : bool) -> i64 {
+  let mut v = one();
+  let r = v.get_ref(0);
+  let mut out = 0i64;
+  if c1 {
+    let r = if c2 {
+      // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:9: Cannot borrow 'v' as mutable
+      v.push(6i64);
+      *r
+    } else {
+      0i64
+    };
+    out = r;
+  }
+  return out;
+}
+
+fn loop_reads_outer_before_shadow_without_reassign(d : bool) -> i64 {
+  let mut v = one();
+  let r = v.get_ref(0);
+  let mut n = 0i64;
+  loop {
+    n = n + *r;
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(1i64);
+    let r = 5i64;
+    n = n + r;
+    if d {
+      break;
+    }
+  }
+  return n;
+}
+
+fn loop_reads_outer_before_shadow_in_while() -> i64 {
+  let mut v = one();
+  let r = v.get_ref(0);
+  let mut i = 0i64;
+  let mut n = 0i64;
+  while i < 2i64 {
+    n = n + *r;
+    let r = 1i64;
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(r);
+    i = i + 1i64;
+  }
+  return n;
+}
+
+fn closure_named_like_captured_ref(c : bool) -> i64 {
+  let mut v = one();
+  let r = v.get_ref(0);
+  let mut out = 0i64;
+  if c {
+    let r = |n : i64| n + *r;
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    out = r(1i64);
+  }
+  return out;
+}
+
+fn closure_borrows_struct_holding_ref(c : bool) -> i64 {
+  let mut v = one();
+  let h = Hold {
+    r : v.get_ref(0)
+  };
+  let mut out = 0i64;
+  if c {
+    let s = |k : i64| k + *h.r;
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    out = out + s(1i64);
+  }
+  return out;
+}
+
+fn closure_named_like_borrowed_struct_holding_ref(c : bool) -> i64 {
+  let mut v = one();
+  let h = Hold {
+    r : v.get_ref(0)
+  };
+  let mut out = 0i64;
+  if c {
+    let h = |k : i64| k + *h.r;
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    out = out + h(1i64);
+  }
+  return out;
+}
+
+fn row_named_like_its_reference(c : bool) -> f32 {
+  let q = Tensor<f32, [2, 4]>::new();
+  let rq = &q;
+  let mut out = 0.0f32;
+  if c {
+    let rq = rq[1];
+    // CHECK: Error[E4007] at {{.*}}.vx:[[@LINE+1]]:25: `q` is moved while it is borrowed
+    let s = take_tensor(q);
+    out = rq[0] + s;
+  }
+  return out;
+}
+
+fn row_of_a_row_named_like_outer(c : bool) -> f32 {
+  let q = Tensor<f32, [2, 2, 4]>::new();
+  let r = q[1];
+  let mut out = 0.0f32;
+  if c {
+    let r = r[0];
+    // CHECK: Error[E4007] at {{.*}}.vx:[[@LINE+1]]:28: `q` is moved while it is borrowed
+    let s = take_tensor_3d(q);
+    out = r[0] + s;
+  }
+  return out;
+}
+
+fn reshape_named_like_outer(c : bool) -> f32 {
+  let q = Tensor<f32, [2, 4]>::new();
+  let r = q[1];
+  let mut out = 0.0f32;
+  if c {
+    let r = r.reshape([2, 2]);
+    // CHECK: Error[E4007] at {{.*}}.vx:[[@LINE+1]]:25: `q` is moved while it is borrowed
+    let s = take_tensor(q);
+    out = r[0][0] + s;
+  }
+  return out;
+}
+
+fn if_view_named_like_outer(c : bool, d : bool) -> f32 {
+  let q = Tensor<f32, [2, 2, 4]>::new();
+  let r = q[1];
+  let mut out = 0.0f32;
+  if c {
+    let r = if d {
+      r[0]
+    } else {
+      r[1]
+    };
+    // CHECK: Error[E4007] at {{.*}}.vx:[[@LINE+1]]:28: `q` is moved while it is borrowed
+    let s = take_tensor_3d(q);
+    out = r[0] + s;
+  }
+  return out;
+}
+
+fn field_through_ref_named_like_outer(c : bool) -> f32 {
+  let h = TensorHold {
+    t : Tensor<f32, [2, 4]>::new()
+  };
+  let rh = &h;
+  let mut out = 0.0f32;
+  if c {
+    let rh = rh.t;
+    // CHECK: Error[E4007] at {{.*}}.vx:[[@LINE+1]]:30: `h` is moved while it is borrowed
+    let s = take_tensor_hold(h);
+    out = rh[0][0] + s;
+  }
+  return out;
+}
+
+fn row_write_while_inner_view_live(c : bool) -> f32 {
+  let mut q = Tensor<f32, [2, 4]>::new();
+  let rq = &q;
+  let mut out = 0.0f32;
+  if c {
+    let rq = rq[1];
+    // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:9: `q[1][0]` is assigned while it is borrowed
+    q[1][0] = 5.0f32;
+    out = rq[0];
+  }
+  return out;
+}
+
+// CHECK: 18 error(s) emitted
+fn main() -> i32 {
+  return 0;
+}
