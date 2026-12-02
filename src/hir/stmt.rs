@@ -799,6 +799,11 @@ impl<'a> TypeChecker<'a> {
             self.declared_mut_vars.push((name.clone(), *span));
         }
 
+        // The borrows of an outer variable of this name stay its own: they last for its scope,
+        // and do not end with the scope of the new variable.
+        if let Some(i) = self.scopes.iter().rposition(|s| s.contains_key(&*name)) {
+            self.borrow.hold_at_least_to(name.as_ref(), i + 1);
+        }
         self.current_assignment_target = Some(name.to_string());
         // The variable is declared into the innermost scope, so it holds its borrows there.
         self.pending_lets
