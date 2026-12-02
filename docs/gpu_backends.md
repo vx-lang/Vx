@@ -104,9 +104,9 @@ copy. `--emit-msl` writes the MSL and the same manifest as `--emit-ptx`.
   a buffer, and the thread ends. The wait that finishes the launch prints the assert's message and
   stops the program, as a failed assert on NVIDIA stops it at the next wait.
 - The element atomics of `core::sync::atomic` work on `i32` and `u32` tensors in device and
-  shared memory, with the order `Relaxed`. Metal atomics take only `memory_order_relaxed`. So an
-  acquire fence follows each atomic that reads, because Vx makes each `Relaxed` read an
-  `Acquire` read (`docs/lang/semantics.md`, section 2.5). MSL has only a weak compare-and-swap,
+  shared memory, with the order `Relaxed`. Metal atomics take only `memory_order_relaxed`. So a
+  fence follows each atomic that reads, because Vx makes each `Relaxed` read an `Acquire` read
+  (`docs/lang/semantics.md`, section 2.5). MSL has only a weak compare-and-swap,
   so the printed code runs it again after a failure that changed nothing. Another order, an
   atomic on a 64-bit integer or a float, and an atomic on memory of one thread are compile errors
   that give the reason. The Apple GPU has 64-bit atomics only for min and max, and they do not
