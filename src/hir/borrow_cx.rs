@@ -80,6 +80,8 @@ pub(crate) struct BorrowCx {
     /// stored reference after the function returns, so their borrows never end. Reset per
     /// function.
     pub(crate) held_until_return: HashSet<String>,
+    /// The borrows that `r = v` ended, because `r` took a new value. Reset per function.
+    pub(crate) ended_by_assignment: Vec<(Symbol, BorrowRecord)>,
     /// What each view variable (`let r = q[i]`) borrows. Reset per function.
     pub(crate) views: HashMap<Symbol, crate::hir::check::views::View>,
     /// The variables bound to a view of memory from a raw pointer (`tensor_view_1d`,
@@ -153,6 +155,7 @@ impl Default for BorrowCx {
             drops: Default::default(),
             running_tasks: HashSet::new(),
             held_until_return: HashSet::new(),
+            ended_by_assignment: Vec::new(),
             stored: Vec::new(),
         }
     }
@@ -355,14 +358,42 @@ impl BorrowCx {
     /// Each variable `borrower` holds a borrow of, with the path inside it: what `rq` points
     /// at after `let rq = &q.f`.
     pub(crate) fn borrowed_by(&self, borrower: &str) -> Vec<(String, Vec<String>)> {
+        self.borrowed_by_with_mutability(borrower)
+            .into_iter()
+            .map(|(base, path, _)| (base, path))
+            .collect()
+    }
+
+    /// [`Self::borrowed_by`], with whether each borrow is a `&mut` one.
+    pub(crate) fn borrowed_by_with_mutability(
+        &self,
+        borrower: &str,
+    ) -> Vec<(String, Vec<String>, bool)> {
         let mut found = Vec::new();
         for (base, records) in &self.active_borrows {
             for r in records {
                 if r.borrower_name.as_deref() == Some(borrower) {
-                    found.push((base.to_string(), r.path.clone()));
+                    found.push((base.to_string(), r.path.clone(), r.is_mut));
                 }
             }
         }
+        found.sort();
+        found
+    }
+
+    /// Each variable that `borrower` holds a `&mut` borrow of: `h` after `let r = &mut h`. After
+    /// `r = &mut a` in one branch of an `if` and `r = &mut b` in the other, both `a` and `b`.
+    pub(crate) fn mut_borrowed_by(&self, borrower: &str) -> Vec<String> {
+        let mut found: Vec<String> = self
+            .active_borrows
+            .iter()
+            .filter(|(_, records)| {
+                records
+                    .iter()
+                    .any(|r| r.is_mut && r.borrower_name.as_deref() == Some(borrower))
+            })
+            .map(|(base, _)| base.to_string())
+            .collect();
         found.sort();
         found
     }
@@ -736,6 +767,25 @@ impl BorrowCx {
                 self.record_again(&base, record);
             }
         }
+    }
+
+    /// `table` without each borrow that an assignment ended and that is not in the table now:
+    /// `r = &mut b` in both branches of an `if` ends the borrow `r` held before the `if`.
+    pub(crate) fn without_ended_by_assignment(
+        &self,
+        mut table: HashMap<Symbol, Vec<BorrowRecord>>,
+    ) -> HashMap<Symbol, Vec<BorrowRecord>> {
+        for (base, record) in &self.ended_by_assignment {
+            let now = self
+                .active_borrows
+                .get(base)
+                .is_some_and(|list| list.contains(record));
+            if let (false, Some(list)) = (now, table.get_mut(base)) {
+                list.retain(|r| r != record);
+            }
+        }
+        table.retain(|_, list| !list.is_empty());
+        table
     }
 
     /// Drop each of `records`, as [`Self::added_since`] returned them.

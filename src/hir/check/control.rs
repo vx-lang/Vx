@@ -833,7 +833,15 @@ impl<'a> TypeChecker<'a> {
             (None, None) => marks_before,
         };
         self.restore_moved(joined);
-        self.borrow.add_back(then_borrows);
+        // A `then` branch that returns leaves no borrow for the code after the `if`. One that
+        // ends in `break` or `continue` does: the loop's next pass, or the code after the loop.
+        let then_returns = if_expr
+            .then_block
+            .iter()
+            .any(|s| matches!(s, Statement::Return(_)));
+        if !then_returns {
+            self.borrow.add_back(then_borrows);
+        }
 
         // If it was comptime evaluated to false, the return type should just be the else block type
         if if_expr.is_comptime {

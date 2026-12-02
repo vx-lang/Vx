@@ -1106,6 +1106,7 @@ impl<'a> TypeChecker<'a> {
             .pop()
             .expect("a table per statement");
         let added = self.borrow.added_since(&saved);
+        let saved = self.borrow.without_ended_by_assignment(saved);
         self.borrow.restore(saved);
         for (base, mut record) in added {
             // A task's borrows last until its join, past the statement that starts it.
@@ -2381,6 +2382,7 @@ impl<'a> TypeChecker<'a> {
         let prev_provenance = std::mem::take(&mut self.borrow.ref_provenance);
         let prev_store_targets = std::mem::take(&mut self.borrow.store_targets);
         let prev_held_until_return = std::mem::take(&mut self.borrow.held_until_return);
+        let prev_ended_by_assignment = std::mem::take(&mut self.borrow.ended_by_assignment);
         let prev_store_target_vars = std::mem::take(&mut self.borrow.store_target_vars);
         let prev_views = std::mem::take(&mut self.borrow.views);
         let prev_foreign_views = std::mem::take(&mut self.borrow.foreign_views);
@@ -2626,6 +2628,7 @@ impl<'a> TypeChecker<'a> {
         self.borrow.ref_provenance = prev_provenance;
         self.borrow.store_targets = prev_store_targets;
         self.borrow.held_until_return = prev_held_until_return;
+        self.borrow.ended_by_assignment = prev_ended_by_assignment;
         self.borrow.store_target_vars = prev_store_target_vars;
         self.borrow.views = prev_views;
         self.borrow.foreign_views = prev_foreign_views;
