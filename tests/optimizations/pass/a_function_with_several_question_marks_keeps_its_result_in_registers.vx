@@ -9,8 +9,8 @@
 // in registers. But MLIR passes merged blocks that differ only in their slot: one block then
 // took the slot as an argument, and LLVM had to keep every slot in memory. At -O3 `header`
 // had stack slots, and it stored the error on each call that returned `Ok`.
-// `opt` needs a target: with none, an `i64` in the error has 4-byte alignment, which no real
-// target uses, and LLVM keeps some slots for that reason alone.
+// `opt` needs a target: with none, an `i64` in the error has 4-byte alignment, which 64-bit
+// targets do not use, and LLVM keeps some slots for that reason alone.
 //
 // RUN: vxc %s -O3 --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | opt -mtriple=x86_64-unknown-linux-gnu -passes='default<O3>' -S | FileCheck %s # flat-codegen
 // RUN: vxc %s -O3 --run | FileCheck %s --check-prefix=OUT

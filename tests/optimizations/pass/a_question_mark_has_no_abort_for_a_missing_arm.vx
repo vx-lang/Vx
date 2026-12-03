@@ -10,9 +10,8 @@
 // gives a value also had a path that aborts with "no match arm produced a value". That path
 // made a function larger, and LLVM then did not inline it.
 //
-// RUN: vxc %s --emit-mlir | FileCheck %s # flat-codegen
+// RUN: vxc %s --emit-mlir | FileCheck %s --implicit-check-not="no match arm produced a value" # flat-codegen
 // RUN: vxc %s --run | FileCheck %s --check-prefix=OUT
-// CHECK-NOT: no match arm produced a value
 // CHECK-LABEL: func.func @add_one(
 // CHECK-NOT: {{^  [}]$}}
 // CHECK: call @half(

@@ -14245,7 +14245,10 @@ struct OnFunctionsUsingPass
         return signalPassFailure();
     // The upstream pass would also fold and remove dead ops in the other
     // functions, as its greedy driver does with no pattern to apply. Do the
-    // same, without the block merging.
+    // same, without the block merging. `convert-linalg-to-loops` also applies
+    // the canonicalization patterns of `memref.dim`, `tensor.dim` and
+    // `affine.apply` to every function. Those do not run here. This is
+    // probably harmless: `lower-affine` runs next, and the tests pass.
     GreedyRewriteConfig config;
     config.setRegionSimplificationLevel(GreedySimplifyRegionLevel::Normal);
     FrozenRewritePatternSet noPatterns{RewritePatternSet(&getContext())};
