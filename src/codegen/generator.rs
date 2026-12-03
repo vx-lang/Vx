@@ -226,10 +226,6 @@ pub(crate) fn strip_memref_space(s: &str) -> Option<String> {
     Some(format!("memref<{head}>"))
 }
 
-/// The functions in `operations` without the imported ones (the first `imported`) that nothing
-/// reaches: an imported module's function is emitted only when the program calls it, directly
-/// or through another function it calls. A function is reached by any `@name` in a reached
-/// function's code. Also returns every name the kept functions refer to.
 /// The order the flat code generator emits the program's functions in, as indices into
 /// `functions`. It takes the last function from a list that starts as the functions in source
 /// order, then adds the functions that one calls, sorted by name. The two code generators then
@@ -269,9 +265,14 @@ fn flat_emission_order(functions: &[crate::syntax::Function]) -> Vec<usize> {
     order
 }
 
+/// The functions in `operations` without the imported ones (the first `exported_imports.len()`)
+/// that nothing reaches: an imported module's function is emitted only when the program calls it,
+/// directly or through another function it calls. A function is reached by any `@name` in a
+/// reached function's code. An imported `extern fn` is always reached, because C code linked into
+/// the program can call it. Also returns every name the kept functions refer to.
 fn keep_reached_functions<'c>(
     operations: Vec<melior::ir::Operation<'c>>,
-    imported: usize,
+    exported_imports: &[bool],
 ) -> (
     Vec<melior::ir::Operation<'c>>,
     std::collections::HashSet<String>,
@@ -289,8 +290,11 @@ fn keep_reached_functions<'c>(
             Some((name.value().to_string(), i))
         })
         .collect();
-    let mut reached: Vec<bool> = (0..operations.len()).map(|i| i >= imported).collect();
-    let mut pending: Vec<usize> = (imported..operations.len()).collect();
+    let imported = exported_imports.len();
+    let mut reached: Vec<bool> = (0..operations.len())
+        .map(|i| i >= imported || exported_imports[i])
+        .collect();
+    let mut pending: Vec<usize> = (0..operations.len()).filter(|&i| reached[i]).collect();
     let mut referenced = std::collections::HashSet::new();
     while let Some(i) = pending.pop() {
         for found in symbol.captures_iter(&texts[i]) {
@@ -1455,6 +1459,7 @@ impl<'c> MeliorGenerator<'c> {
         }
 
         // Emit module functions (concrete only; generic templates are skipped — see above).
+        let mut exported_imports = Vec::new();
         for module_prog in sorted_modules.iter().copied() {
             for func in module_prog
                 .functions
@@ -1462,9 +1467,9 @@ impl<'c> MeliorGenerator<'c> {
                 .filter(|f| f.generics.is_empty())
             {
                 operations.push(self.generate_function(func)?);
+                exported_imports.push(func.exported);
             }
         }
-        let imported = operations.len();
 
         let mut own = Vec::with_capacity(program.functions.len());
         for func in &program.functions {
@@ -1473,7 +1478,7 @@ impl<'c> MeliorGenerator<'c> {
         for i in flat_emission_order(&program.functions) {
             operations.push(own[i].take().expect("each function is emitted once"));
         }
-        let (operations, referenced) = keep_reached_functions(operations, imported);
+        let (operations, referenced) = keep_reached_functions(operations, &exported_imports);
 
         let body = self.module.body();
 
