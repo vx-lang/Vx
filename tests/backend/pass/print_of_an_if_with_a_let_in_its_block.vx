@@ -16,9 +16,17 @@
 // CHECK-NEXT: {{^}}3{{$}}
 
 fn main() -> i32 {
-  print(if true { let w = 3i64; w } else { 0i64 });
+  print(if true {
+    let w = 3i64; w
+  } else {
+    0i64
+  });
   print("\n");
-  let n = if true { let w = 3i64; w } else { 0i64 };
+  let n = if true {
+    let w = 3i64; w
+  } else {
+    0i64
+  };
   print(n);
   print("\n");
   return 0;
