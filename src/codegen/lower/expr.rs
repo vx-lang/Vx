@@ -456,7 +456,7 @@ impl<'c> LowerToMelior<'c> for BorrowExpr {
                 let val_ty_str = val_ty.to_string();
                 let is_bare_ptr = val.r#type() == ptr_ty;
                 let is_scalar_memref = val_ty_str.starts_with("memref<")
-                    && !val_ty_str.contains('x')
+                    && !crate::codegen::generator::has_extents(&val_ty_str)
                     && !val_ty_str.starts_with("memref<memref<");
                 if is_bare_ptr || is_scalar_memref {
                     // The bare `!llvm.ptr` to store: `r`'s value directly, or the memref's data pointer.
@@ -596,7 +596,7 @@ impl<'c> LowerToMelior<'c> for BorrowExpr {
         // data pointer, as `&r` does above, so `**` reads through plain pointers.
         let (val, ty) = if matches!(&**expr, Expr::Borrow(_))
             && ty.to_string().starts_with("memref<")
-            && !ty.to_string().contains('x')
+            && !crate::codegen::generator::has_extents(&ty.to_string())
         {
             (memref_data_pointer(gen, block, val)?, ptr_ty)
         } else {
@@ -789,7 +789,7 @@ pub(crate) fn deref_target<'c>(
             let ty_str = ty.to_string();
             if !gen.allocs.contains(&*id.name)
                 && ty_str.starts_with("memref<")
-                && !ty_str.contains('x')
+                && !crate::codegen::generator::has_extents(&ty_str)
                 && !ty_str.starts_with("memref<memref<")
             {
                 return Ok((val, ty, block));
@@ -844,7 +844,8 @@ impl<'c> LowerToMelior<'c> for DereferenceExpr {
         }
 
         // A `&mut` to a mutable local holds that local's scalar memref, not a bare pointer.
-        if ptr_ty_str.starts_with("memref<") && !ptr_ty_str.contains('x') {
+        if ptr_ty_str.starts_with("memref<") && !crate::codegen::generator::has_extents(&ptr_ty_str)
+        {
             // A slot of a reference variable holds that reference's memref.
             let inner_ty = if ptr_ty_str.starts_with("memref<memref<") {
                 let elem = &ptr_ty_str[7..ptr_ty_str.len() - 1];
@@ -6531,7 +6532,8 @@ impl<'c> LowerToMelior<'c> for syntax::expr::SizeOfExpr {
             // UB). Falls back to `8` for a type the layout pass doesn't model (tensor, closure). (#242)
             ty @ (syntax::Type::Struct(..)
             | syntax::Type::GenericInstance(..)
-            | syntax::Type::Tensor(..)) => gen
+            | syntax::Type::Tensor(..)
+            | syntax::Type::Simd(..)) => gen
                 .type_size_align(ty, 0)
                 .map(|(s, _)| s as i64)
                 .unwrap_or(8),

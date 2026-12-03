@@ -40,9 +40,11 @@ impl<'a> TypeChecker<'a> {
     /// no special case. Duplicating placed data is still an explicit `transfer`.
     pub(crate) fn is_copy(&mut self, ty: &Type) -> bool {
         // The built-in kinds that are `Copy` whatever impls exist, as in Rust: numbers and
-        // `bool`, shared references, raw pointers and functions.
+        // `bool`, vectors of them, shared references, raw pointers and functions.
         match ty {
-            Type::Scalar(e) if !matches!(e, ElementType::Generic(_)) => return true,
+            Type::Scalar(e) | Type::Simd(e, _) if !matches!(e, ElementType::Generic(_)) => {
+                return true
+            }
             Type::Borrow { is_mut: false, .. } | Type::Pointer(..) | Type::Function(..) => {
                 return true;
             }

@@ -2510,6 +2510,9 @@ pub(crate) struct FnEmit<'a> {
     pub(crate) tslot_of: Vec<Option<String>>,
     /// A slot that holds a `<N x T>` local: a rank-0 memref of the vector type.
     pub(crate) vslot_of: Vec<Option<VectorTy>>,
+    /// A slot that holds a `<N x T>` local whose address `&v` gives: an `llvm.alloca` of the
+    /// vector, so `Store`/`SlotLoad` use `llvm.store`/`llvm.load`.
+    pub(crate) vpslot_of: Vec<Option<VectorTy>>,
     /// The function body's MLIR text, appended to as the walk proceeds.
     /// The function's entry block, for allocations that must happen once.
     ///
@@ -3041,6 +3044,7 @@ pub fn emit_function_mlir(
         sslot_of: vec![None; hir.len()],
         tslot_of: vec![None; hir.len()],
         vslot_of: vec![None; hir.len()],
+        vpslot_of: vec![None; hir.len()],
         entry: String::new(),
         body: String::new(),
         terminated: false,
