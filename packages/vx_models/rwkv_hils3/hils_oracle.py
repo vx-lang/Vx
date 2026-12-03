@@ -46,7 +46,7 @@ section 10.4), so the fixture holds the complete chunks only.
 
 Run with a Python that has torch and safetensors:
 
-    python3 packages/vx_models/rwkv_hils3/hils_oracle.py /tmp/rwkv_hils_layer_oracle
+    python3 packages/vx_models/rwkv_hils3/hils_oracle.py target/rwkv_hils_layer_oracle
 """
 
 from __future__ import annotations
@@ -228,7 +228,7 @@ def run_and_record(attn, h_in, samples):
 
 
 def main():
-    out_dir = sys.argv[1] if len(sys.argv) > 1 else "/tmp/rwkv_hils_layer_oracle"
+    out_dir = sys.argv[1] if len(sys.argv) > 1 else "target/rwkv_hils_layer_oracle"
     os.makedirs(out_dir, exist_ok=True)
 
     torch.manual_seed(20261111)

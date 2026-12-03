@@ -10,7 +10,7 @@
 // tokens greedily, and write every position's logits as raw fp32 for the
 // comparison script.
 //
-// The prompts are `/tmp/rwkv_run/cases.bin`, the fixture the tokenizer check
+// The prompts are `target/rwkv_run/cases.bin`, the fixture the tokenizer check
 // also reads (its header comment gives the layout). One file is written per
 // case, `logits_<case>.f32`, holding `prompt_len + 16` rows of 4096 floats in
 // the same order as the oracle's `logits_<device>_<dtype>_<case>.npy`:
@@ -80,42 +80,42 @@ fn ids_at(buf : &Vec<u8>, at : i32, n : i32) -> Vec<i32> {
 /// string, and the fixture's names are not NUL-terminated.
 fn out_path(c : i32) -> *const i8 {
   if c == 0 {
-    return "/tmp/rwkv_run/logits_case0_niah.f32";
+    return "target/rwkv_run/logits_case0_niah.f32";
   }
   if c == 1 {
-    return "/tmp/rwkv_run/logits_case1_niah.f32";
+    return "target/rwkv_run/logits_case1_niah.f32";
   }
   if c == 2 {
-    return "/tmp/rwkv_run/logits_case2_niah.f32";
+    return "target/rwkv_run/logits_case2_niah.f32";
   }
   if c == 3 {
-    return "/tmp/rwkv_run/logits_case3_niah.f32";
+    return "target/rwkv_run/logits_case3_niah.f32";
   }
   if c == 4 {
-    return "/tmp/rwkv_run/logits_case4_dyck.f32";
+    return "target/rwkv_run/logits_case4_dyck.f32";
   }
   if c == 5 {
-    return "/tmp/rwkv_run/logits_case5_dyck.f32";
+    return "target/rwkv_run/logits_case5_dyck.f32";
   }
   if c == 6 {
-    return "/tmp/rwkv_run/logits_case6_dyck.f32";
+    return "target/rwkv_run/logits_case6_dyck.f32";
   }
   if c == 7 {
-    return "/tmp/rwkv_run/logits_text_the_sea_was.f32";
+    return "target/rwkv_run/logits_text_the_sea_was.f32";
   }
   if c == 8 {
-    return "/tmp/rwkv_run/logits_text_64_tokens.f32";
+    return "target/rwkv_run/logits_text_64_tokens.f32";
   }
   if c == 9 {
-    return "/tmp/rwkv_run/logits_text_128_tokens.f32";
+    return "target/rwkv_run/logits_text_128_tokens.f32";
   }
   if c == 10 {
-    return "/tmp/rwkv_run/logits_text_130_tokens.f32";
+    return "target/rwkv_run/logits_text_130_tokens.f32";
   }
   if c == 11 {
-    return "/tmp/rwkv_run/logits_brackets_24_synthetic.f32";
+    return "target/rwkv_run/logits_brackets_24_synthetic.f32";
   }
-  return "/tmp/rwkv_run/logits_chat_scaffold.f32";
+  return "target/rwkv_run/logits_chat_scaffold.f32";
 }
 
 /// How many rows one on-card copy takes: 256 rows is 1,048,576 floats, well
@@ -201,7 +201,7 @@ fn main() -> i32 {
   let mut logits = unsafe {
     tensor_view_2d(m.logits, graph_logit_rows() * LOGIT_WIDTH, 1)
   };
-  let buf = read_all("/tmp/rwkv_run/cases.bin");
+  let buf = read_all("target/rwkv_run/cases.bin");
   let count = i32_at(&buf, 0);
   print!("cases: ");
   println!(count);

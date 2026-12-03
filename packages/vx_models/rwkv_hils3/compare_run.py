@@ -1,6 +1,6 @@
 """Compare the Vx model's logits with the oracle's.
 
-    python3 packages/vx_models/rwkv_hils3/compare_run.py /tmp/rwkv_run
+    python3 packages/vx_models/rwkv_hils3/compare_run.py target/rwkv_run
 
 Reads `logits_<case>.f32` (written by `tests/rwkv_model_run.vx`, raw fp32, rows
 of 4096) and the oracle's `<case>` JSON entry plus its `.npy`, and reports per
@@ -27,7 +27,7 @@ ORACLE = Path("/home/violetw/projects/rwkv-oracle")
 
 
 def main() -> None:
-    out = Path(sys.argv[1] if len(sys.argv) > 1 else "/tmp/rwkv_run")
+    out = Path(sys.argv[1] if len(sys.argv) > 1 else "target/rwkv_run")
     doc = json.loads((ORACLE / "oracle_xpu_fp32.json").read_text())
     rows = []
     for run in doc["runs"]:

@@ -15,7 +15,7 @@
 //
 // Generate the fixture first, with a Python that has torch and safetensors:
 //
-//   python3 packages/vx_models/rwkv_hils3/oracle.py /tmp/rwkv_layer_oracle
+//   python3 packages/vx_models/rwkv_hils3/oracle.py target/rwkv_layer_oracle
 //
 // then run this program from the repository root:
 //
@@ -43,7 +43,7 @@ import core::num;
 
 /// Where `oracle.py` wrote the fixture, and the release checkpoint.
 fn fixture_dir() -> *const i8 {
-  return "/tmp/rwkv_layer_oracle";
+  return "target/rwkv_layer_oracle";
 }
 
 fn checkpoint() -> *const i8 {

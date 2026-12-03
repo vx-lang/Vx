@@ -10,7 +10,7 @@
 // ids to text, compare that text with the text the oracle saved, encode that
 // text again, and compare the ids with the oracle's.
 //
-// The fixture is `/tmp/rwkv_run/cases.bin`, written by the comparison script
+// The fixture is `target/rwkv_run/cases.bin`, written by the comparison script
 // from `oracle_xpu_fp32.json`:
 //
 //   i32 count
@@ -84,11 +84,12 @@ fn ids_at(buf : &Vec<u8>, at : i32, n : i32) -> Vec<i32> {
 
 fn main() -> i32 {
   let tk = tokenizer_load("/home/violetw/projects/nonsequitor/hils/rwkv-hils-3/release/rwkv-hils-3-m10/tokenizer.json");
-  let buf = read_all("/tmp/rwkv_run/cases.bin");
+  let buf = read_all("target/rwkv_run/cases.bin");
   let count = i32_at(&buf, 0);
   let mut at = 4;
   let mut text_matches = 0;
   let mut id_matches = 0;
+  let mut id_checked = 0;
   for c in 0..count {
     let name_len = i32_at(&buf, at);
     at = at + 4;
@@ -131,15 +132,21 @@ fn main() -> i32 {
       println!(text_len);
     }
 
-    // 2. encode(text) == the reference tokenizer's own encoding of it
+    // 2. encode(text) == the reference tokenizer's own encoding of it.
+    // A case whose fixture carries no reference encoding -- a prompt written as
+    // reserved token ids rather than as text -- is not compared, and counted
+    // separately so the report says how many were.
     let mut text = Vec<u8>::new();
     for i in 0..text_len {
       text.push(buf.get(text_at + i));
     }
     let encoded = tokenizer_encode(&tk, &text);
-    let mut ids_same = encoded.len() == ref_len;
+    let mut ids_same = true;
     let mut first_diff = -1;
-    if ids_same {
+    if ref_len > 0 {
+      ids_same = encoded.len() == ref_len;
+    }
+    if ref_len > 0 && ids_same {
       for i in 0..ref_len {
         if encoded.get(i) != reference.get(i) {
           ids_same = false;
@@ -151,9 +158,13 @@ fn main() -> i32 {
     } else {
       ids_same = false;
     }
-    if ids_same {
+    if ref_len == 0 {
+      // Not comparable here, and said so below rather than counted as a pass.
+    } else if ids_same {
+      id_checked = id_checked + 1;
       id_matches = id_matches + 1;
     } else {
+      id_checked = id_checked + 1;
       print_bytes(&buf, name_at, name_len);
       print!(": the text encodes to ");
       print(encoded.len());
@@ -185,8 +196,11 @@ fn main() -> i32 {
   print!("encode round-trips: ");
   print(id_matches);
   print!(" of ");
-  println!(count);
-  if text_matches != count || id_matches != count {
+  print(id_checked);
+  print!(" (");
+  print(count - id_checked);
+  println!(" not compared: their prompts are reserved ids, and the fixture has no reference encoding of the text)");
+  if text_matches != count || id_matches != id_checked || id_checked == 0 {
     panic("the tokenizer does not round-trip the oracle's prompts");
   }
   return 0;

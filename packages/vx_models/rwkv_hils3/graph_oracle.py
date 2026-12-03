@@ -1,6 +1,6 @@
 """Per-stage values of the reference model, for checking the Vx graph.
 
-    python3 packages/vx_models/rwkv_hils3/graph_oracle.py /tmp/rwkv_graph_oracle
+    python3 packages/vx_models/rwkv_hils3/graph_oracle.py target/rwkv_graph_oracle
 
 Writes raw little-endian fp32 arrays for a short prompt, one file per stage:
 
@@ -42,7 +42,7 @@ def write(out: Path, name: str, array: np.ndarray) -> None:
 
 
 def main() -> None:
-    out = Path(sys.argv[1] if len(sys.argv) > 1 else "/tmp/rwkv_graph_oracle")
+    out = Path(sys.argv[1] if len(sys.argv) > 1 else "target/rwkv_graph_oracle")
     cfg_raw = json.loads((RELEASE / "config.json").read_text())
     fields = {f.name for f in __import__("dataclasses").fields(ModelConfig)}
     config = ModelConfig(**{k: v for k, v in cfg_raw.items() if k in fields})

@@ -29,7 +29,7 @@ What is captured, and where each value comes from:
 
 Run with a Python that has torch and safetensors:
 
-    python3 packages/vx_models/rwkv_hils3/oracle.py /tmp/rwkv_layer_oracle
+    python3 packages/vx_models/rwkv_hils3/oracle.py target/rwkv_layer_oracle
 """
 
 from __future__ import annotations
@@ -120,7 +120,7 @@ def run_case(attn, layer_idx, h, x_prev, v_first, state_in):
 
 
 def main():
-    out_dir = sys.argv[1] if len(sys.argv) > 1 else "/tmp/rwkv_layer_oracle"
+    out_dir = sys.argv[1] if len(sys.argv) > 1 else "target/rwkv_layer_oracle"
     os.makedirs(out_dir, exist_ok=True)
 
     cfg_json = json.load(open(os.path.join(release, "config.json")))

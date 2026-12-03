@@ -15,7 +15,7 @@
 //
 // Generate the reference first, with a Python that has torch and safetensors:
 //
-//   python3 packages/vx_models/rwkv_hils3/graph_oracle.py /tmp/rwkv_graph_oracle
+//   python3 packages/vx_models/rwkv_hils3/graph_oracle.py target/rwkv_graph_oracle
 //
 // then run this program from the repository root:
 //
@@ -25,7 +25,7 @@
 //
 // and compare:
 //
-//   python3 packages/vx_models/rwkv_hils3/graph_compare.py /tmp/rwkv_graph_oracle /tmp/rwkv_graph_check
+//   python3 packages/vx_models/rwkv_hils3/graph_compare.py target/rwkv_graph_oracle target/rwkv_graph_check
 import vx_models::rwkv_hils3::graph;
 import vx_models::rwkv_hils3::kernels;
 import vx_models::rwkv_hils3::loader;
@@ -43,7 +43,7 @@ fn checkpoint() -> *const i8 {
 }
 
 fn out_dir() -> *const i8 {
-  return "/tmp/rwkv_graph_check";
+  return "target/rwkv_graph_check";
 }
 
 /// `dst[i][0] = src[row * n + i]`: one logits row out of the flat buffer.

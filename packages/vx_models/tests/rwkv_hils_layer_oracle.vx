@@ -16,7 +16,7 @@
 //
 // Generate the fixture first, with a Python that has torch and safetensors:
 //
-//   python3 packages/vx_models/rwkv_hils3/hils_oracle.py /tmp/rwkv_hils_layer_oracle
+//   python3 packages/vx_models/rwkv_hils3/hils_oracle.py target/rwkv_hils_layer_oracle
 //
 // then run this program from the repository root:
 //
@@ -79,7 +79,7 @@ const TOLERANCE : f32 = 0.0001;
 const NEG_INFINITY_LIMIT : f32 = 0.0 - 1000000000.0;
 
 fn fixture_dir() -> *const i8 {
-  return "/tmp/rwkv_hils_layer_oracle";
+  return "target/rwkv_hils_layer_oracle";
 }
 
 fn checkpoint() -> *const i8 {
