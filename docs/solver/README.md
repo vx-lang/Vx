@@ -19,15 +19,15 @@ compiles and runs it, and checks that it prints the text below it.
 | Big numbers | `stdlib/std/bigint.vx` | Integers and fractions of any size, for the arithmetic of the next steps. | [bigint.md](bigint.md) |
 | Simplex | `stdlib/std/algo/simplex.vx` | Decides whether linear bounds over the rationals have a solution, or gives a Farkas certificate that shows why not. With integer variables, it searches with branch-and-bound and Gomory cuts, and the certificate is a tree. | [simplex.md](simplex.md) |
 | Certificate checker | `src/hir/farkas.rs` | Checks the Farkas certificates of the simplex, and their trees for integers, in vxc. | [simplex.md](simplex.md#farkas-certificates) |
-| Integer solver | `stdlib/std/algo/smt.vx` | Reads integer queries (`QF_LIA`), makes one Boolean variable for each comparison, and joins the SAT solver and the simplex. | [integers.md](integers.md) |
+| Integer solver | `stdlib/std/algo/smt.vx` | Reads integer queries (`QF_LIA` and `QF_NIA`), makes one Boolean variable for each comparison, and joins the SAT solver and the simplex. A product of two unknowns gets lemmas of tangent planes. | [integers.md](integers.md) |
 
 `runtime/vx_solver.vx` makes the solver a library with four C functions.
 `scripts/build_solver_library.sh` builds the library beside vxc, and `src/hir/vx_solver.rs` loads
 it.
 
 With `VX_SOLVER=vx`, `src/hir/seam.rs` sends its bit-vector queries to the solver, and
-`src/hir/prover.rs` sends its linear integer queries (`QF_LIA`). A nonlinear query (`QF_NIA`) of the
-prover still goes to z3. vxc checks each answer of the solver.
+`src/hir/prover.rs` sends its integer queries (`QF_LIA` and `QF_NIA`). vxc checks each answer of
+the solver.
 
 ## vxc checks every answer
 
@@ -115,8 +115,9 @@ uses z3.
 ## The queries of prover.rs
 
 `VX_SOLVER_QUERIES=<folder>` makes vxc write each query that `prover.rs` sends to that folder, with
-the answer of the solver. `tests/solver/queries/` keeps a sample of the `QF_LIA` queries from one run of
-the test suite. The [integer solver](integers.md#tests) must give the answer of z3 on each. Its
+the answer of the solver. `tests/solver/queries/` keeps a sample of the `QF_LIA` queries from one
+run of the test suite, and its folder `nonlinear/` a sample of the `QF_NIA` queries. The
+[integer solver](integers.md#tests) must give the answer of z3 on each. Its
 [README](../../tests/solver/queries/README.md) says how to make a new sample.
 
 ## Speed

@@ -26,7 +26,7 @@ pub struct SmtProver {
     /// The integer type of each declared name whose range is a fact.
     ranges: std::collections::HashMap<String, ElementType>,
     /// Whether a fact multiplies two values that are not constants, or divides by one. Only then
-    /// does z3 need nonlinear arithmetic, which is much slower.
+    /// does the query need nonlinear arithmetic (QF_NIA), which is much slower.
     nonlinear: bool,
     /// The sort of each name that a fact uses as a number or as a condition.
     sorts: std::collections::HashMap<String, Sort>,
@@ -143,11 +143,10 @@ impl SmtProver {
         }
 
         let start = std::time::Instant::now();
-        // The solver written in Vx knows linear arithmetic only, so z3 answers a nonlinear query.
-        let (script, answer) = if !self.nonlinear && crate::hir::vx_solver::chosen() {
-            prove_with_vx(&body)?
+        let logic = if self.nonlinear { "QF_NIA" } else { "QF_LIA" };
+        let (script, answer) = if crate::hir::vx_solver::chosen() {
+            prove_with_vx(logic, &body)?
         } else {
-            let logic = if self.nonlinear { "QF_NIA" } else { "QF_LIA" };
             prove_with_z3(&format!(
                 "(set-option :rlimit {Z3_STEP_LIMIT})\n(set-logic {logic})\n{body}(check-sat)\n"
             ))?
@@ -552,27 +551,35 @@ fn prove_with_z3(script: &str) -> Asked {
     Ok((script.to_string(), answer))
 }
 
-/// The most work the solver written in Vx may do on one query. A step is a conflict or a
-/// propagation of the SAT solver, or a pivot, a branch or a cut of simplex. It counts steps, not
-/// seconds, so the answer is the same on every machine. Each query of a run of the test suite
-/// needed at most 923 steps.
-const VX_STEP_LIMIT: u64 = 10_000;
+/// The most work the solver written in Vx may do on one query of the logic `logic`. A step is a
+/// conflict or a propagation of the SAT solver, a pivot, a branch or a cut of simplex, or a
+/// lemma of a product. It counts steps, not seconds, so the answer is the same on every machine.
+/// In a run of the test suite, each linear query (QF_LIA) needed at most 923 steps, and each
+/// nonlinear one (QF_NIA) that the solver answered at most 9834.
+fn vx_step_limit(logic: &str) -> u64 {
+    if logic == "QF_NIA" {
+        20_000
+    } else {
+        10_000
+    }
+}
 
-/// The commands before the assertions of a query to the solver written in Vx.
-fn vx_preamble() -> String {
+/// The commands before the assertions of a query to the solver written in Vx, with the logic
+/// `logic`.
+fn vx_preamble(logic: &str) -> String {
     format!(
-        "(set-option :produce-proofs true)\n(set-option :rlimit {VX_STEP_LIMIT})\n\
-         (set-logic QF_LIA)\n"
+        "(set-option :produce-proofs true)\n(set-option :rlimit {})\n(set-logic {logic})\n",
+        vx_step_limit(logic)
     )
 }
 
 /// Sends the declarations and assertions of `body` to a new session of the solver written in
 /// Vx, and checks its answer (`vx_solver::Session::check`). Returns the query and the answer.
-fn prove_with_vx(body: &str) -> Asked {
+fn prove_with_vx(logic: &str, body: &str) -> Asked {
     use crate::hir::vx_solver::{Answer, Session};
     let mut session =
         Session::open().map_err(|e| crate::hir::solver::prover_vx_missing_message(&e))?;
-    let preamble = vx_preamble();
+    let preamble = vx_preamble(logic);
     let reply = session.run(&preamble);
     if !reply.is_empty() {
         return Err(format!(
@@ -585,7 +592,8 @@ fn prove_with_vx(body: &str) -> Asked {
         Ok(Answer::Unsat) => Ok(false),
         Ok(Answer::Unknown) => Err(format!(
             "the solver written in Vx found neither a proof nor a counterexample. It may have \
-             reached its limit of {VX_STEP_LIMIT} steps"
+             reached its limit of {} steps",
+            vx_step_limit(logic)
         )),
         Err(e) => Err(e),
     };
