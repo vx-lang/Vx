@@ -195,6 +195,7 @@ status 1, so a build script or a CI job sees the failure.
 | `ENZYME_LIB` | The Enzyme plugin, for autodiff |
 | `VX_ALLOW_UNVERIFIED` | Downgrade an undischarged seam obligation to a warning |
 | `VX_SOLVER` | `vx` sends the queries of seams to the solver written in Vx (`std::algo::smt`), not z3. It also sends the integer queries of contracts, loop invariants, `Verified<T>` asserts and `raw::` bounds, linear and nonlinear. vxc checks each answer of the solver written in Vx. `both` sends each query to both solvers, uses the answer of z3, and warns when the two disagree. Build its library first with `scripts/build_solver_library.sh target/<profile>/vxc` |
+| `VX_SOLVER_CACHE` | A folder for the answers of the solver written in Vx, one file for each query. vxc checks each answer from the folder again before it uses it |
 | `VX_SOLVER_LIB` | The library of the solver written in Vx, when it is not beside `vxc` or in `lib/` |
 | `VX_SOLVER_QUERIES` | A folder. vxc writes each integer query of its prover there, with the answer of the solver. `tests/solver/queries/README.md` says more |
 | `VX_TASK_RUNTIME` | `shared` runs many tasks on a few OS threads. `threads`, the default, gives each task an OS thread of its own. Any other value stops the program. See [How tasks run](tasks.md#how-tasks-run) |
