@@ -90,7 +90,13 @@ impl crate::hir::TypeChecker<'_> {
                 let Expr::SpawnOn(sp) = e else {
                     return;
                 };
+                if std::env::var_os("VX_SPLIT_DEBUG").is_some() {
+                    eprintln!("[split] ---- line {} ----", sp.span.line);
+                }
                 let split = decide_spawn_split(&sp.stmts, &pure);
+                if std::env::var_os("VX_SPLIT_DEBUG").is_some() {
+                    eprintln!("[split] line {} {:?}", sp.span.line, split);
+                }
                 if let SpawnSplit::Serial { why, span } = &split {
                     // An expression the compiler made may have no position of its own.
                     let at = if *span == Span::default() {
@@ -220,6 +226,14 @@ fn only_scratch_drops_after(stmts: &[Statement], idx: usize) -> bool {
 /// Returns the index of the `for` statement and the trip count, or `None` — and `None` costs
 /// nothing: the region lowers exactly as it always did and runs serially.
 ///
+/// The refusal above, with the check that made it, when `VX_SPLIT_DEBUG` is set.
+fn not_splittable(which: &str) -> Verdict {
+    if std::env::var_os("VX_SPLIT_DEBUG").is_some() {
+        eprintln!("[split] not splittable: {which}");
+    }
+    Verdict::NotSplittable
+}
+
 /// The declared/used-captured distinction is tracked in program order, so the walker is immune to
 /// shadowing tricks without needing scopes: a declaration is only accepted while its name has
 /// never been read as captured.
@@ -232,19 +246,19 @@ fn outer_for(stmts: &[Statement], explain: bool, pure: &dyn Fn(&str) -> bool) ->
     for (i, s) in stmts.iter().enumerate() {
         if matches!(s, S::ForLoop(_)) {
             if for_idx.is_some() {
-                return Verdict::NotSplittable; // two top-level loops: neither owns the region
+                return not_splittable("the region holds two loops, so neither owns it");
             }
             for_idx = Some(i);
         }
     }
     let Some(idx) = for_idx else {
-        return Verdict::NotSplittable;
+        return not_splittable("the region has no loop");
     };
     let S::ForLoop(f) = &stmts[idx] else {
-        return Verdict::NotSplittable;
+        return not_splittable("the loop is not a range");
     };
     let Expr::Range(r) = &*f.iterable else {
-        return Verdict::NotSplittable;
+        return not_splittable("something other than a drop follows the loop");
     };
     let mut scan = ParallelScan::fresh(f.iter.clone(), pure);
     scan.explain = explain;
@@ -259,7 +273,7 @@ fn outer_for(stmts: &[Statement], explain: bool, pure: &dyn Fn(&str) -> bool) ->
     let bounds = parallel_int_literal(&r.start).zip(parallel_int_literal(&r.end));
     if let Some((lo, hi)) = bounds {
         if hi <= lo {
-            return Verdict::NotSplittable;
+            return not_splittable("the region does more than declare names before the loop");
         }
     }
 
@@ -271,7 +285,9 @@ fn outer_for(stmts: &[Statement], explain: bool, pure: &dyn Fn(&str) -> bool) ->
                     s.span(),
                 )
             {
-                return Verdict::NotSplittable;
+                return not_splittable(
+                    "a name declared before the loop cannot be shown safe to copy into every pass",
+                );
             }
             continue;
         };
@@ -288,20 +304,20 @@ fn outer_for(stmts: &[Statement], explain: bool, pure: &dyn Fn(&str) -> bool) ->
             _ => scan.expr(&d.expr),
         };
         if !init_ok || !scan.declare(&d.name, d.span) {
-            return Verdict::NotSplittable;
+            return not_splittable("a bound the compiler cannot read before the loop");
         }
     }
     // A bound known only at run time is read once, before the loop, and every thread reads
     // the same value: the body cannot write a captured name, and a name declared before the
     // loop has a copy in each thread.
     if bounds.is_none() && !(scan.expr(&r.start) && scan.expr(&r.end)) {
-        return Verdict::NotSplittable;
+        return not_splittable("the loop's own variable cannot be declared for the proof");
     }
     if !scan.declare(&f.iter, f.span) || !scan.split_body(&f.body) {
-        return Verdict::NotSplittable;
+        return not_splittable("the loop body cannot be shown to write only memory of its own");
     }
     if scan.shared_write {
-        return Verdict::NotSplittable;
+        return not_splittable("a pass writes memory that another pass may write");
     }
     if let Some(b) = scan.blocker {
         return Verdict::Blocked(b);
