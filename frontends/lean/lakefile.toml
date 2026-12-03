@@ -1,0 +1,17 @@
+name = "vxlc"
+defaultTargets = ["vxlc", "vxlc-fixture"]
+
+# The translator from Lean to Vx (#4505).
+[[lean_lib]]
+name = "Vxlc"
+
+# vxlc Main.lean -o main, and vxlc --emit-vx Main.lean -o <dir>.
+[[lean_exe]]
+name = "vxlc"
+root = "Main"
+
+# Builds a program from a syntax tree written by hand, for the tests of the printer and of the
+# build. It goes away when vxlc translates Lean code (#4508).
+[[lean_exe]]
+name = "vxlc-fixture"
+root = "FixtureMain"
