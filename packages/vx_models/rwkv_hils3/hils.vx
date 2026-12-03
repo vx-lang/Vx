@@ -106,12 +106,12 @@ const CUTOFF_DIM : i32 = FREQ_COUNT * 2;
 
 /// Whether layer `i` is a HiLS layer. The order is computed from
 /// `layer_pattern`, not read from `config.json` (spec section 1).
-fn hils_is_hils_layer(i : i32) -> bool {
+pub fn hils_is_hils_layer(i : i32) -> bool {
   return i == 3 || i == 4 || i == 10 || i == 11;
 }
 
 /// How many chunks `tokens` positions make, i.e. `ceil(tokens / CHUNK)`.
-fn hils_chunk_count(tokens : i32) -> i32 {
+pub fn hils_chunk_count(tokens : i32) -> i32 {
   return (tokens + CHUNK - 1) / CHUNK;
 }
 
@@ -127,7 +127,7 @@ fn hils_candidates(t : i32) -> i32 {
 }
 
 /// How many slots the selection fills, `min(TOP_K, chunks)` (spec section 4.4).
-fn hils_slots(chunks : i32) -> i32 {
+pub fn hils_slots(chunks : i32) -> i32 {
   if chunks < TOP_K {
     return chunks;
   }
@@ -147,7 +147,7 @@ fn hils_window_left(t : i32) -> i32 {
 /// The window's length at `t`. Not `LOCAL_WINDOW`: the left edge is rounded
 /// down to a chunk boundary, so the window is `t + 1` for the first positions
 /// and then between `LOCAL_WINDOW` and `LOCAL_WINDOW + CHUNK - 1`.
-fn hils_window_length(t : i32) -> i32 {
+pub fn hils_window_length(t : i32) -> i32 {
   return t - hils_window_left(t) + 1;
 }
 
@@ -158,11 +158,11 @@ fn hils_window_length(t : i32) -> i32 {
 /// the frequencies come from the checkpoint's `hope.inv_freq` buffer rather
 /// than from a formula, so this table is the reference's own numbers rather
 /// than a recomputation of them.
-fn hils_hope_table(cos_t : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-sin_t : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-inv_freq : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+pub fn hils_hope_table(cos_t : &mut Tensor<f32, [?, ?], Memory::HBM>,
+sin_t : &mut Tensor<f32, [?, ?], Memory::HBM>,
+inv_freq : &Tensor<f32, [?, ?], Memory::HBM>,
 positions : i32) -> void {
-  spawn on(Topology::Arc) {
+  spawn on(Topology::Device) {
     for p in 0..positions {
       let base = p as f32;
       for i in 0..FREQ_COUNT {
@@ -180,15 +180,15 @@ positions : i32) -> void {
 /// The head split is not a separate step: `(HEADS, HEAD_WIDTH)` and `(D,)` are
 /// the same run of elements. That is also why the split has to happen before the
 /// rotation (spec section 11.2) and why these buffers are already head-shaped.
-fn hils_step_project(q_head : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-k_head : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-v : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-h : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-wq : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-wk : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-wv : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+pub fn hils_step_project(q_head : &mut Tensor<f32, [?, ?], Memory::HBM>,
+k_head : &mut Tensor<f32, [?, ?], Memory::HBM>,
+v : &mut Tensor<f32, [?, ?], Memory::HBM>,
+h : &Tensor<f32, [?, ?], Memory::HBM>,
+wq : &Tensor<f32, [?, ?], Memory::HBM>,
+wk : &Tensor<f32, [?, ?], Memory::HBM>,
+wv : &Tensor<f32, [?, ?], Memory::HBM>,
 t : i32) -> void {
-  spawn on(Topology::Arc) {
+  spawn on(Topology::Device) {
     for r in 0..D {
       let mut qa = 0.0;
       let mut ka = 0.0;
@@ -211,14 +211,14 @@ t : i32) -> void {
 ///
 /// Spec section 4.1: the same table for every HiLS layer, applied to `q` and
 /// `k` only, never to `v`, and applied to the head-split tensor.
-fn hils_step_hope(q : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-k : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-q_head : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-k_head : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-cos_t : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-sin_t : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+pub fn hils_step_hope(q : &mut Tensor<f32, [?, ?], Memory::HBM>,
+k : &mut Tensor<f32, [?, ?], Memory::HBM>,
+q_head : &Tensor<f32, [?, ?], Memory::HBM>,
+k_head : &Tensor<f32, [?, ?], Memory::HBM>,
+cos_t : &Tensor<f32, [?, ?], Memory::HBM>,
+sin_t : &Tensor<f32, [?, ?], Memory::HBM>,
 t : i32) -> void {
-  spawn on(Topology::Arc) {
+  spawn on(Topology::Device) {
     for head in 0..HEADS {
       for i in 0..FREQ_COUNT {
         let cs = cos_t[t][i];
@@ -242,10 +242,10 @@ t : i32) -> void {
 
 /// Step 4.3's first half: `inner = q_cal_down(h)`, 512 -> 64, from the layer
 /// input rather than from the query (spec section 4.3's first asymmetry).
-fn hils_step_cal_down(inner : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-down : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-h : &Tensor<f32, [?, ?], Memory::GPU_HBM>, t : i32) -> void {
-  spawn on(Topology::Arc) {
+pub fn hils_step_cal_down(inner : &mut Tensor<f32, [?, ?], Memory::HBM>,
+down : &Tensor<f32, [?, ?], Memory::HBM>,
+h : &Tensor<f32, [?, ?], Memory::HBM>, t : i32) -> void {
+  spawn on(Topology::Device) {
     for r in 0..Q_CAL_RANK {
       let mut acc = 0.0;
       for c in 0..D {
@@ -261,11 +261,11 @@ h : &Tensor<f32, [?, ?], Memory::GPU_HBM>, t : i32) -> void {
 /// The second asymmetry (spec sections 4.3 and 11.2): the low-rank term is added
 /// to the *already rotated* query and is not itself rotated. `q_cal` drives chunk
 /// scoring only; token-level attention uses the uncalibrated `q`.
-fn hils_step_cal_up(q_cal : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-q : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-up : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-inner : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
-  spawn on(Topology::Arc) {
+pub fn hils_step_cal_up(q_cal : &mut Tensor<f32, [?, ?], Memory::HBM>,
+q : &Tensor<f32, [?, ?], Memory::HBM>,
+up : &Tensor<f32, [?, ?], Memory::HBM>,
+inner : &Tensor<f32, [?, ?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
     for r in 0..D {
       let mut acc = 0.0;
       for i in 0..Q_CAL_RANK {
@@ -280,11 +280,11 @@ inner : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
 /// Write this token's key and value into the cache at their absolute position.
 ///
 /// Spec section 6.5: before anything scores, because a query attends itself.
-fn hils_step_cache_put(k_slab : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-v_slab : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-k : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-v : &Tensor<f32, [?, ?], Memory::GPU_HBM>, t : i32) -> void {
-  spawn on(Topology::Arc) {
+pub fn hils_step_cache_put(k_slab : &mut Tensor<f32, [?, ?], Memory::HBM>,
+v_slab : &mut Tensor<f32, [?, ?], Memory::HBM>,
+k : &Tensor<f32, [?, ?], Memory::HBM>,
+v : &Tensor<f32, [?, ?], Memory::HBM>, t : i32) -> void {
+  spawn on(Topology::Device) {
     for head in 0..HEADS {
       for d in 0..HEAD_WIDTH {
         k_slab[head][t * HEAD_WIDTH + d] = k[head][d];
@@ -302,13 +302,13 @@ v : &Tensor<f32, [?, ?], Memory::GPU_HBM>, t : i32) -> void {
 /// the summary is position-dependent (spec section 11.3) and there is no shift
 /// trick. `probs` is scratch: the softmax's probabilities, which the weighted
 /// mean and the entropy both need.
-fn hils_step_summarise(k_sum : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-b_sum : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-probs : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-k_slab : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-sq : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+pub fn hils_step_summarise(k_sum : &mut Tensor<f32, [?, ?], Memory::HBM>,
+b_sum : &mut Tensor<f32, [?, ?], Memory::HBM>,
+probs : &mut Tensor<f32, [?, ?], Memory::HBM>,
+k_slab : &Tensor<f32, [?, ?], Memory::HBM>,
+sq : &Tensor<f32, [?, ?], Memory::HBM>,
 chunk : i32, valid : i32) -> void {
-  spawn on(Topology::Arc) {
+  spawn on(Topology::Device) {
     for head in 0..HEADS {
       let base = chunk * CHUNK;
       let mut top = 0.0 - f32::infinity();
@@ -359,13 +359,13 @@ chunk : i32, valid : i32) -> void {
 /// 11.4), which is a bonus for a flat summary, not a penalty. A chunk that is
 /// not a candidate -- one not entirely `LOCAL_WINDOW` behind the query -- is
 /// `-inf`, which is how the selection and everything after it read "invalid".
-fn hils_step_scores(scores : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-q_cal : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-k_sum : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-b_sum : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+pub fn hils_step_scores(scores : &mut Tensor<f32, [?, ?], Memory::HBM>,
+q_cal : &Tensor<f32, [?, ?], Memory::HBM>,
+k_sum : &Tensor<f32, [?, ?], Memory::HBM>,
+b_sum : &Tensor<f32, [?, ?], Memory::HBM>,
 t : i32, chunks : i32) -> void {
   let candidates = hils_candidates(t);
-  spawn on(Topology::Arc) {
+  spawn on(Topology::Device) {
     for head in 0..HEADS {
       for c in 0..chunks {
         if c < candidates {
@@ -395,12 +395,12 @@ t : i32, chunks : i32) -> void {
 /// an arbitrary index there (its scores are all `-inf`, so `topk` may order
 /// them any way) and its decode path leaves 0; `-1` says "no chunk" outright
 /// and no consumer can mistake it for chunk 0.
-fn hils_step_topk(sel_score : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-sel_index : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-scores : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+pub fn hils_step_topk(sel_score : &mut Tensor<f32, [?, ?], Memory::HBM>,
+sel_index : &mut Tensor<f32, [?, ?], Memory::HBM>,
+scores : &Tensor<f32, [?, ?], Memory::HBM>,
 t : i32, slots : i32) -> void {
   let candidates = hils_candidates(t);
-  spawn on(Topology::Arc) {
+  spawn on(Topology::Device) {
     for head in 0..HEADS {
       for s in 0..slots {
         sel_score[head][s] = 0.0 - f32::infinity();
@@ -435,11 +435,11 @@ t : i32, slots : i32) -> void {
 /// never exactly 512 in general, and a kernel that assumes 512 misses up to 63
 /// positions at the edge. A masked slot -- an empty Top-K slot, or a window
 /// position before the left edge -- is `-1`.
-fn hils_step_positions(pos : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-sel_index : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+pub fn hils_step_positions(pos : &mut Tensor<f32, [?, ?], Memory::HBM>,
+sel_index : &Tensor<f32, [?, ?], Memory::HBM>,
 t : i32, slots : i32) -> void {
   let window_len = hils_window_length(t);
-  spawn on(Topology::Arc) {
+  spawn on(Topology::Device) {
     for head in 0..HEADS {
       for s in 0..slots {
         let id = sel_index[head][s];
@@ -466,13 +466,13 @@ t : i32, slots : i32) -> void {
 }
 
 /// Step 4.6's gather: copy the keys and values at `pos` out of the cache.
-fn hils_step_gather(kg : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-vg : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-k_slab : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-v_slab : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-pos : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+pub fn hils_step_gather(kg : &mut Tensor<f32, [?, ?], Memory::HBM>,
+vg : &mut Tensor<f32, [?, ?], Memory::HBM>,
+k_slab : &Tensor<f32, [?, ?], Memory::HBM>,
+v_slab : &Tensor<f32, [?, ?], Memory::HBM>,
+pos : &Tensor<f32, [?, ?], Memory::HBM>,
 columns : i32) -> void {
-  spawn on(Topology::Arc) {
+  spawn on(Topology::Device) {
     for head in 0..HEADS {
       for j in 0..columns {
         let p = pos[head][j];
@@ -496,10 +496,10 @@ columns : i32) -> void {
 /// Step 4.6's masking: a slot whose gathered position is `-1` carries no `exp`
 /// at all, which `-inf` gives (`exp(-inf - shift) = 0`) and a copied zero would
 /// not.
-fn hils_step_mask(logits : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-pos : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+pub fn hils_step_mask(logits : &mut Tensor<f32, [?, ?], Memory::HBM>,
+pos : &Tensor<f32, [?, ?], Memory::HBM>,
 columns : i32) -> void {
-  spawn on(Topology::Arc) {
+  spawn on(Topology::Device) {
     for head in 0..HEADS {
       for j in 0..columns {
         if pos[head][j] < 0.0 {
@@ -517,13 +517,13 @@ columns : i32) -> void {
 /// denominator and its chunk's share, a window token's carries only the global
 /// one (spec section 11.5). Written as chunk tokens first, then window tokens,
 /// each ascending, which is the order the reference adds them in.
-fn hils_step_attend(attended : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-chunk_w : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-window_w : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-vg : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+pub fn hils_step_attend(attended : &mut Tensor<f32, [?, ?], Memory::HBM>,
+chunk_w : &Tensor<f32, [?, ?], Memory::HBM>,
+window_w : &Tensor<f32, [?, ?], Memory::HBM>,
+vg : &Tensor<f32, [?, ?], Memory::HBM>,
 t : i32, slots : i32) -> void {
   let window_len = hils_window_length(t);
-  spawn on(Topology::Arc) {
+  spawn on(Topology::Device) {
     for head in 0..HEADS {
       for d in 0..HEAD_WIDTH {
         let mut acc = 0.0;
@@ -541,10 +541,10 @@ t : i32, slots : i32) -> void {
 
 /// Step 4.6's output projection, one token:
 /// `out[r][0] = sum_c o_proj[r][c] * attended[c / HEAD_WIDTH][c % HEAD_WIDTH]`.
-fn hils_step_out_proj(out_t : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-o_proj : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-attended : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
-  spawn on(Topology::Arc) {
+pub fn hils_step_out_proj(out_t : &mut Tensor<f32, [?, ?], Memory::HBM>,
+o_proj : &Tensor<f32, [?, ?], Memory::HBM>,
+attended : &Tensor<f32, [?, ?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
     for r in 0..D {
       let mut acc = 0.0;
       for c in 0..D {

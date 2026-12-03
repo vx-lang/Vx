@@ -39,7 +39,7 @@
 // Why every scratch buffer is a parameter: in this compiler a kernel's write
 // reaches the caller only when the buffer is a tensor value the caller owns.
 // A view built from a bare device pointer (`tensor_view_2d` over a
-// `*mut f32 in Memory::GPU_HBM`) reads correctly everywhere, but a kernel
+// `*mut f32 in Memory::HBM`) reads correctly everywhere, but a kernel
 // writing through one loses the write as soon as the view is built in a called
 // function, and a tensor held in a struct cannot be read at all. So the weights
 // are looked up as views per use, and the buffers are the caller's tensors.
@@ -61,7 +61,7 @@ const DECAY_SCALE : f32 = 0.6065306597126334;
 /// A zero state, for the first token of a sequence (spec section 3.1).
 ///
 /// A tensor of the caller's, so the caller passes it to every token.
-fn rwkv7_state_new() -> Tensor<f32, [?, ?], Memory::GPU_HBM> {
+pub fn rwkv7_state_new() -> Tensor<f32, [?, ?], Memory::HBM> {
   let mut host = unsafe {
     Tensor<f32, [?, ?]>::uninit([HEADS, HEAD_WIDTH * HEAD_WIDTH])
   };
@@ -70,27 +70,27 @@ fn rwkv7_state_new() -> Tensor<f32, [?, ?], Memory::GPU_HBM> {
       host[h][i] = 0.0;
     }
   }
-  return transfer(host, Memory::GPU_HBM);
+  return transfer(host, Memory::HBM);
 }
 
 /// Whether the layer at `layer_index` publishes the model's `v_first`.
 ///
 /// Exactly layer 0 does (spec section 3 step 4).
-fn rwkv7_publishes_v_first(layer_index : i32) -> bool {
+pub fn rwkv7_publishes_v_first(layer_index : i32) -> bool {
   return layer_index == 0;
 }
 
 /// Step 1: the token shift, six times, `h + (h_prev - h) * x_*`.
 ///
-fn rwkv7_step_shift(w : &Weights, layer : i32,
-h : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-h_prev : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-h_r : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-h_w : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-h_k : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-h_v : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-h_a : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-h_g : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
+pub fn rwkv7_step_shift(w : &Weights, layer : i32,
+h : &Tensor<f32, [?, ?], Memory::HBM>,
+h_prev : &Tensor<f32, [?, ?], Memory::HBM>,
+h_r : &mut Tensor<f32, [?, ?], Memory::HBM>,
+h_w : &mut Tensor<f32, [?, ?], Memory::HBM>,
+h_k : &mut Tensor<f32, [?, ?], Memory::HBM>,
+h_v : &mut Tensor<f32, [?, ?], Memory::HBM>,
+h_a : &mut Tensor<f32, [?, ?], Memory::HBM>,
+h_g : &mut Tensor<f32, [?, ?], Memory::HBM>) -> void {
   token_shift_512(h_r, h, h_prev, &unsafe {
     tensor_view_2d(weights_ptr(w, layer, "attn.x_r"), D, 1)
   });
@@ -114,26 +114,26 @@ h_g : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
 /// `tanh` between the `w` matrices, sigmoid between the `g` ones, identity for
 /// `a` and `v` (spec section 2.1). The `g` LoRA has no bias and the other three
 /// have one. Layer 0 has no `v_lora` at all, so `v_gate` is left alone there.
-fn rwkv7_step_project(w : &Weights, layer : i32,
-h_r : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-h_w : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-h_k : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-h_v : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-h_a : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-h_g : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-r : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-k_pre : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-value_pre : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-w_inner : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-w_pre : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-a_inner : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-a_pre : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-a_act : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-g_inner : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-g_pre : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-g : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-v_inner : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-v_gate : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
+pub fn rwkv7_step_project(w : &Weights, layer : i32,
+h_r : &Tensor<f32, [?, ?], Memory::HBM>,
+h_w : &Tensor<f32, [?, ?], Memory::HBM>,
+h_k : &Tensor<f32, [?, ?], Memory::HBM>,
+h_v : &Tensor<f32, [?, ?], Memory::HBM>,
+h_a : &Tensor<f32, [?, ?], Memory::HBM>,
+h_g : &Tensor<f32, [?, ?], Memory::HBM>,
+r : &mut Tensor<f32, [?, ?], Memory::HBM>,
+k_pre : &mut Tensor<f32, [?, ?], Memory::HBM>,
+value_pre : &mut Tensor<f32, [?, ?], Memory::HBM>,
+w_inner : &mut Tensor<f32, [?, ?], Memory::HBM>,
+w_pre : &mut Tensor<f32, [?, ?], Memory::HBM>,
+a_inner : &mut Tensor<f32, [?, ?], Memory::HBM>,
+a_pre : &mut Tensor<f32, [?, ?], Memory::HBM>,
+a_act : &mut Tensor<f32, [?, ?], Memory::HBM>,
+g_inner : &mut Tensor<f32, [?, ?], Memory::HBM>,
+g_pre : &mut Tensor<f32, [?, ?], Memory::HBM>,
+g : &mut Tensor<f32, [?, ?], Memory::HBM>,
+v_inner : &mut Tensor<f32, [?, ?], Memory::HBM>,
+v_gate : &mut Tensor<f32, [?, ?], Memory::HBM>) -> void {
   matvec_512_512(r, &unsafe {
     tensor_view_2d(weights_ptr(w, layer, "attn.r_proj.weight"), D, D)
   }, h_r);
@@ -193,17 +193,17 @@ v_gate : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
 }
 
 /// Steps 3, 4 and 5: the decay, the value residual, and the delta-rule gates.
-fn rwkv7_step_gates(w : &Weights, layer : i32,
-v_first : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-w_pre : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-w_out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-value_pre : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-v_gate : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-value : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-k_pre : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-kk : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-a_act : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-k : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
+pub fn rwkv7_step_gates(w : &Weights, layer : i32,
+v_first : &Tensor<f32, [?, ?], Memory::HBM>,
+w_pre : &Tensor<f32, [?, ?], Memory::HBM>,
+w_out : &mut Tensor<f32, [?, ?], Memory::HBM>,
+value_pre : &Tensor<f32, [?, ?], Memory::HBM>,
+v_gate : &Tensor<f32, [?, ?], Memory::HBM>,
+value : &mut Tensor<f32, [?, ?], Memory::HBM>,
+k_pre : &Tensor<f32, [?, ?], Memory::HBM>,
+kk : &mut Tensor<f32, [?, ?], Memory::HBM>,
+a_act : &Tensor<f32, [?, ?], Memory::HBM>,
+k : &mut Tensor<f32, [?, ?], Memory::HBM>) -> void {
   // Step 3: `w` is used from here on as the log of the per-channel decay.
   scale_sigmoid_512(w_out, w_pre, 0.0 - DECAY_SCALE);
 
@@ -229,29 +229,29 @@ k : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
 ///
 /// `decay` is scratch of the caller's, `exp(w)` over `D`: the scan reads it
 /// instead of taking the exponential again for every (column, channel) pair.
-fn rwkv7_step_recurrence(r : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-k : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-value : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-kk : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-a_act : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-w_out : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-decay : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-o : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-state : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
+pub fn rwkv7_step_recurrence(r : &Tensor<f32, [?, ?], Memory::HBM>,
+k : &Tensor<f32, [?, ?], Memory::HBM>,
+value : &Tensor<f32, [?, ?], Memory::HBM>,
+kk : &Tensor<f32, [?, ?], Memory::HBM>,
+a_act : &Tensor<f32, [?, ?], Memory::HBM>,
+w_out : &Tensor<f32, [?, ?], Memory::HBM>,
+decay : &mut Tensor<f32, [?, ?], Memory::HBM>,
+o : &mut Tensor<f32, [?, ?], Memory::HBM>,
+state : &mut Tensor<f32, [?, ?], Memory::HBM>) -> void {
   exp_into_512(decay, w_out);
   dplr_scan_512(o, state, r, k, value, kk, a_act, decay);
 }
 
 /// Steps 7 and 8: the GroupNorm, the output correction, the gate, `o_proj`.
-fn rwkv7_step_output(w : &Weights, layer : i32,
-o : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-gn : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-r : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-k : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-value : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-g : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-y : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
+pub fn rwkv7_step_output(w : &Weights, layer : i32,
+o : &Tensor<f32, [?, ?], Memory::HBM>,
+gn : &mut Tensor<f32, [?, ?], Memory::HBM>,
+r : &Tensor<f32, [?, ?], Memory::HBM>,
+k : &Tensor<f32, [?, ?], Memory::HBM>,
+value : &Tensor<f32, [?, ?], Memory::HBM>,
+g : &Tensor<f32, [?, ?], Memory::HBM>,
+y : &mut Tensor<f32, [?, ?], Memory::HBM>,
+out : &mut Tensor<f32, [?, ?], Memory::HBM>) -> void {
   group_norm(gn, o, &unsafe {
     tensor_view_2d(weights_ptr(w, layer, "attn.g_norm.weight"), D, 1)
   },

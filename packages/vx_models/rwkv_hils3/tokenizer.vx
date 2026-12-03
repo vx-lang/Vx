@@ -381,14 +381,14 @@ fn push_utf8(out : &mut Vec<u8>, cp : i32) -> void {
 }
 
 /// Read `tokenizer.json` and build every table the two directions need.
-fn tokenizer_load(path : *const i8) -> Tokenizer {
-  let mut f = unsafe { File::open(path, OpenMode::Read()) };
+pub fn tokenizer_load(path : *const i8) -> Tokenizer {
+  let mut f = unsafe { File::open_c_str(path, OpenMode::Read()) };
   let size = 262144;
   let mut buf = Vec<u8>::with_capacity(size);
   for i in 0..size {
     buf.push(0);
   }
-  let got = unsafe { f.read(buf.as_mut_ptr(), size as u64) };
+  let got = f.read(&mut buf).unwrap();
   if got == 0 || (got as i32) == size {
     panic("tokenizer.json is empty or larger than this reader expects");
   }
@@ -580,7 +580,7 @@ len : i32) -> void {
 }
 
 /// The text `n` ids stand for (spec section 7).
-fn tokenizer_decode(tk : &Tokenizer, ids : &Vec<i32>, n : i32) -> Vec<u8> {
+pub fn tokenizer_decode(tk : &Tokenizer, ids : &Vec<i32>, n : i32) -> Vec<u8> {
   let mut out = Vec<u8>::new();
   for k in 0..n {
     let id = ids.get(k);
@@ -782,7 +782,7 @@ out : &mut Vec<i32>) -> void {
 }
 
 /// The ids `text` encodes to (spec section 7).
-fn tokenizer_encode(tk : &Tokenizer, text : &Vec<u8>) -> Vec<i32> {
+pub fn tokenizer_encode(tk : &Tokenizer, text : &Vec<u8>) -> Vec<i32> {
   let (cps, starts) = utf8_codepoints(text);
   let mut out = Vec<i32>::new();
   let mut i = 0;

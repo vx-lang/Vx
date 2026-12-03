@@ -40,10 +40,10 @@ const GK_COLUMNS : i32 = 16 * CHUNK + MAX_LOCAL;
 
 /// The gathered positions, as `hils_step_positions` writes them but with both
 /// counts written in.
-fn gk_positions(places : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-sel_index : &Tensor<f32, [?, ?], Memory::GPU_HBM>, t : i32) -> void {
+pub fn gk_positions(places : &mut Tensor<f32, [?, ?], Memory::HBM>,
+sel_index : &Tensor<f32, [?, ?], Memory::HBM>, t : i32) -> void {
   let window_len = hils_window_length(t);
-  spawn on(Topology::Arc) {
+  spawn on(Topology::Device) {
     for head in 0..HEADS {
       for s in 0..16 {
         let id = sel_index[head][s];
@@ -71,11 +71,11 @@ sel_index : &Tensor<f32, [?, ?], Memory::GPU_HBM>, t : i32) -> void {
 
 /// `logits[h][j] = 0.125 * q[h] . k_slab[h][places[h][j]]`, read straight out
 /// of the cache; `-inf` where the slot holds no position.
-fn gk_logits(logits : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-q : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-k_slab : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-places : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
-  spawn on(Topology::Arc) {
+pub fn gk_logits(logits : &mut Tensor<f32, [?, ?], Memory::HBM>,
+q : &Tensor<f32, [?, ?], Memory::HBM>,
+k_slab : &Tensor<f32, [?, ?], Memory::HBM>,
+places : &Tensor<f32, [?, ?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
     for head in 0..HEADS {
       for j in 0..GK_COLUMNS {
         let p = places[head][j];
@@ -96,13 +96,13 @@ places : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
 
 /// The two branches' weights, spec section 4.6, with the chunk count written
 /// in. `window_len` stays a parameter because it is a function of the position.
-fn gk_weights(chunk_w : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-window_w : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-shift_out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-logits : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-chunk_score : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+pub fn gk_weights(chunk_w : &mut Tensor<f32, [?, ?], Memory::HBM>,
+window_w : &mut Tensor<f32, [?, ?], Memory::HBM>,
+shift_out : &mut Tensor<f32, [?, ?], Memory::HBM>,
+logits : &Tensor<f32, [?, ?], Memory::HBM>,
+chunk_score : &Tensor<f32, [?, ?], Memory::HBM>,
 window_len : i32) -> void {
-  spawn on(Topology::Arc) {
+  spawn on(Topology::Device) {
     for h in 0..HEADS {
       let mut shift = 0.0 - f32::infinity();
       for j in 0..GK_COLUMNS {
@@ -163,12 +163,12 @@ window_len : i32) -> void {
 
 /// The mix before `o_proj`, reading each value out of the cache at its gathered
 /// position, chunk tokens first and then the window (spec section 4.6).
-fn gk_attend(attended : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-chunk_w : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-window_w : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-v_slab : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-places : &Tensor<f32, [?, ?], Memory::GPU_HBM>, window_len : i32) -> void {
-  spawn on(Topology::Arc) {
+pub fn gk_attend(attended : &mut Tensor<f32, [?, ?], Memory::HBM>,
+chunk_w : &Tensor<f32, [?, ?], Memory::HBM>,
+window_w : &Tensor<f32, [?, ?], Memory::HBM>,
+v_slab : &Tensor<f32, [?, ?], Memory::HBM>,
+places : &Tensor<f32, [?, ?], Memory::HBM>, window_len : i32) -> void {
+  spawn on(Topology::Device) {
     for h in 0..HEADS {
       for d in 0..HEAD_WIDTH {
         let mut acc = 0.0;
@@ -204,12 +204,12 @@ places : &Tensor<f32, [?, ?], Memory::GPU_HBM>, window_len : i32) -> void {
 /// threads read the cache at once: the eight of the 2-D form wait on one
 /// scattered read each, while the sixty-four threads of a head read the same
 /// cache line together.
-fn gk_attend_512(attended : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-chunk_w : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-window_w : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-v_slab : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-places : &Tensor<f32, [?, ?], Memory::GPU_HBM>, window_len : i32) -> void {
-  spawn on(Topology::Arc) {
+pub fn gk_attend_512(attended : &mut Tensor<f32, [?, ?], Memory::HBM>,
+chunk_w : &Tensor<f32, [?, ?], Memory::HBM>,
+window_w : &Tensor<f32, [?, ?], Memory::HBM>,
+v_slab : &Tensor<f32, [?, ?], Memory::HBM>,
+places : &Tensor<f32, [?, ?], Memory::HBM>, window_len : i32) -> void {
+  spawn on(Topology::Device) {
     for hd in 0..D {
       let h = hd / HEAD_WIDTH;
       let d = hd % HEAD_WIDTH;

@@ -60,17 +60,6 @@ import std::vec;
 import core::convert;
 import core::num;
 
-Memory GPU_HBM {
-  within: Memory::CPU_DRAM, capacity: 12 GiB, bandwidth: 560 GB/s, managed: cached
-}
-Topology Arc {
-  arch: spirv64,
-  memory: Memory::GPU_HBM,
-  visible: [Memory::GPU_HBM],
-  transfer Memory::CPU_DRAM -> Memory::GPU_HBM : 31.5 GB/s,
-  transfer Memory::GPU_HBM -> Memory::CPU_DRAM : 31.5 GB/s
-}
-
 /// Layer 3 is the first HiLS layer of the run (spec section 1).
 const LAYER : i32 = 3;
 
@@ -116,13 +105,13 @@ fn fixture(case : *const i8, name : *const i8, n : i32) -> Tensor<f32, [?, ?]> {
     path.push_c_str(name);
     path.push_c_str(".f32");
   }
-  let mut f = unsafe { File::open(path.as_c_str(), OpenMode::Read()) };
+  let mut f = unsafe { File::open_c_str(path.as_c_str(), OpenMode::Read()) };
   let mut bytes = Vec<u8>::with_capacity(n * 4);
   for i in 0..(n * 4) {
     bytes.push(0);
   }
   let want_bytes = u64::from(n as u32) * 4;
-  let got = unsafe { f.read(bytes.as_mut_ptr(), want_bytes) };
+  let got = f.read(&mut bytes).unwrap();
   if got != want_bytes {
     print!("the fixture for ");
     print_c(name, unsafe { string_length(name) });
@@ -157,15 +146,15 @@ cols : i32) -> Tensor<f32, [?, ?]> {
   return t;
 }
 
-fn device_buffer(rows : i32, cols : i32) -> Tensor<f32, [?, ?], Memory::GPU_HBM> {
-  return unsafe { Tensor<f32, [?, ?], Memory::GPU_HBM>::uninit([rows, cols]) };
+fn device_buffer(rows : i32, cols : i32) -> Tensor<f32, [?, ?], Memory::HBM> {
+  return unsafe { Tensor<f32, [?, ?], Memory::HBM>::uninit([rows, cols]) };
 }
 
 /// `got`'s `n` values read back as a flat `[n, 1]` run.
 ///
 /// The copy exists because a transfer gives its source up and these buffers are
 /// reused by the next step.
-fn read_flat(got : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+fn read_flat(got : &mut Tensor<f32, [?, ?], Memory::HBM>,
 n : i32) -> Tensor<f32, [?, ?]> {
   let flat = unsafe { tensor_view_2d(got.as_mut_ptr(), n, 1) };
   let mut shadow = device_buffer(n, 1);
@@ -175,7 +164,7 @@ n : i32) -> Tensor<f32, [?, ?]> {
 
 /// `got`'s `rows` by `cols` values read back with their shape, so a buffer
 /// wider than the part being compared still indexes correctly.
-fn read_rows(got : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>, rows : i32,
+fn read_rows(got : &mut Tensor<f32, [?, ?], Memory::HBM>, rows : i32,
 cols : i32) -> Tensor<f32, [?, ?]> {
   let flat = read_flat(got, rows * cols);
   let mut t = unsafe { Tensor<f32, [?, ?]>::uninit([rows, cols]) };
@@ -211,7 +200,7 @@ diff : f32, at : i32, got : f32, want : f32) -> void {
 /// A per-token 512-wide vector: the buffer's flat order and the fixture row's
 /// are the same run, because a head split is not a reordering.
 fn check_token_row(worst : &mut Tensor<f32, [11]>, step : i32,
-what : *const i8, got : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>, n : i32,
+what : *const i8, got : &mut Tensor<f32, [?, ?], Memory::HBM>, n : i32,
 want : &Tensor<f32, [?, ?]>, row : i32) -> void {
   let have = read_flat(got, n);
   for i in 0..n {
@@ -228,7 +217,7 @@ want : &Tensor<f32, [?, ?]>, row : i32) -> void {
 /// together. `columns` is the buffer's own row width, which can be wider than the
 /// part being compared.
 fn check_heads(worst : &mut Tensor<f32, [11]>, step : i32, what : *const i8,
-got : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>, columns : i32, from : i32,
+got : &mut Tensor<f32, [?, ?], Memory::HBM>, columns : i32, from : i32,
 count : i32, want : &Tensor<f32, [?, ?]>, base : i32) -> void {
   let have = read_rows(got, 8, columns);
   for h in 0..8 {
@@ -244,7 +233,7 @@ count : i32, want : &Tensor<f32, [?, ?]>, base : i32) -> void {
 /// chunk. A slot the reference left empty must be `-inf` here too, and the
 /// difference of two infinities is not a number to compare.
 fn check_heads_with_inf(worst : &mut Tensor<f32, [11]>, step : i32,
-what : *const i8, got : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>, columns : i32,
+what : *const i8, got : &mut Tensor<f32, [?, ?], Memory::HBM>, columns : i32,
 count : i32, want : &Tensor<f32, [?, ?]>, base : i32) -> void {
   let have = read_rows(got, 8, columns);
   for h in 0..8 {
@@ -273,7 +262,7 @@ count : i32, want : &Tensor<f32, [?, ?]>, base : i32) -> void {
 /// are compared: the reference's `torch.topk` leaves an arbitrary id in an empty
 /// slot (spec section 10.2), while this layer leaves -1.
 fn check_indices(worst : &mut Tensor<f32, [11]>, what : *const i8,
-got : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>, slots : i32,
+got : &mut Tensor<f32, [?, ?], Memory::HBM>, slots : i32,
 want : &Tensor<f32, [?, ?]>, want_score : &Tensor<f32, [?, ?]>,
 base : i32) -> void {
   let have = read_rows(got, 8, slots);
@@ -310,8 +299,8 @@ base : i32) -> void {
 /// holds `-inf` here and the reference's unused gather there, so the two are not
 /// comparable in that slot and are not compared.
 fn check_logits(worst : &mut Tensor<f32, [11]>, what : *const i8,
-logits : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-pos : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+logits : &mut Tensor<f32, [?, ?], Memory::HBM>,
+pos : &mut Tensor<f32, [?, ?], Memory::HBM>,
 want : &Tensor<f32, [?, ?]>, row : i32) -> void {
   let have = read_rows(logits, 8, COLUMNS);
   let places = read_rows(pos, 8, COLUMNS);
@@ -397,7 +386,7 @@ fn run_case(w : &Weights, case : *const i8, tokens : i32) -> void {
   let want_shift = fixture_2d(case, "shift_samples", 8, SAMPLE_ROWS);
 
   // The layer input, on the card: one row per position, `ln1(x)` of layer 3.
-  let mut h = transfer(fixture_2d(case, "h_in", tokens, 512), Memory::GPU_HBM);
+  let mut h = transfer(fixture_2d(case, "h_in", tokens, 512), Memory::HBM);
 
   // The cache (spec section 4.7): keys and values at every position up to the
   // model's limit, and one summary per complete chunk.

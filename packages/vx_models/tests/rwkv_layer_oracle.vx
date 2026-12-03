@@ -41,17 +41,6 @@ import std::vec;
 import core::convert;
 import core::num;
 
-Memory GPU_HBM {
-  within: Memory::CPU_DRAM, capacity: 12 GiB, bandwidth: 560 GB/s, managed: cached
-}
-Topology Arc {
-  arch: spirv64,
-  memory: Memory::GPU_HBM,
-  visible: [Memory::GPU_HBM],
-  transfer Memory::CPU_DRAM -> Memory::GPU_HBM : 31.5 GB/s,
-  transfer Memory::GPU_HBM -> Memory::CPU_DRAM : 31.5 GB/s
-}
-
 /// Where `oracle.py` wrote the fixture, and the release checkpoint.
 fn fixture_dir() -> *const i8 {
   return "/tmp/rwkv_layer_oracle";
@@ -78,8 +67,8 @@ fn print_c(text : *const i8, len : i32) -> void {
 }
 
 /// A `[n, 1]` device buffer of the caller's.
-fn scratch(n : i32) -> Tensor<f32, [?, ?], Memory::GPU_HBM> {
-  return unsafe { Tensor<f32, [?, ?], Memory::GPU_HBM>::uninit([n, 1]) };
+fn scratch(n : i32) -> Tensor<f32, [?, ?], Memory::HBM> {
+  return unsafe { Tensor<f32, [?, ?], Memory::HBM>::uninit([n, 1]) };
 }
 
 /// The fixture's file for `case` and `name`, as a host tensor of `n` values.
@@ -93,13 +82,13 @@ fn fixture(case : *const i8, name : *const i8, n : i32) -> Tensor<f32, [?, ?]> {
     path.push_c_str(name);
     path.push_c_str(".f32");
   }
-  let mut f = unsafe { File::open(path.as_c_str(), OpenMode::Read()) };
+  let mut f = unsafe { File::open_c_str(path.as_c_str(), OpenMode::Read()) };
   let mut bytes = Vec<u8>::with_capacity(n * 4);
   for i in 0..(n * 4) {
     bytes.push(0);
   }
   let want_bytes = u64::from(n as u32) * 4;
-  let got = unsafe { f.read(bytes.as_mut_ptr(), want_bytes) };
+  let got = f.read(&mut bytes).unwrap();
   if got != want_bytes {
     print!("the fixture for ");
     print_c(name, unsafe { string_length(name) });
@@ -127,7 +116,7 @@ fn fixture(case : *const i8, name : *const i8, n : i32) -> Tensor<f32, [?, ?]> {
 /// transfer gives its source up and the buffer is used by the next step. The
 /// copy is made from a `[n, 1]` view of the buffer, because the recurrence
 /// state is `[8, 4096]` and reading that as `[n, 1]` would index out of bounds.
-fn compare(what : *const i8, got : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
+fn compare(what : *const i8, got : &mut Tensor<f32, [?, ?], Memory::HBM>,
 case : *const i8, name : *const i8, n : i32) -> f32 {
   let flat = unsafe { tensor_view_2d(got.as_mut_ptr(), n, 1) };
   let mut shadow = scratch(n);
@@ -163,11 +152,11 @@ case : *const i8, name : *const i8, n : i32) -> f32 {
 /// One token: the fixture's inputs in, every step of the layer compared before
 /// the next one runs.
 fn check_token(w : &Weights, layer_idx : i32, case : *const i8,
-state : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> f32 {
+state : &mut Tensor<f32, [?, ?], Memory::HBM>) -> f32 {
   let mut worst = 0.0;
-  let h = transfer(fixture(case, "h_in", D), Memory::GPU_HBM);
-  let h_prev = transfer(fixture(case, "h_prev", D), Memory::GPU_HBM);
-  let v_first = transfer(fixture(case, "v_first", D), Memory::GPU_HBM);
+  let h = transfer(fixture(case, "h_in", D), Memory::HBM);
+  let h_prev = transfer(fixture(case, "h_prev", D), Memory::HBM);
+  let v_first = transfer(fixture(case, "v_first", D), Memory::HBM);
 
   // Step 1's buffers, then every later one.
   let mut h_r = scratch(D);

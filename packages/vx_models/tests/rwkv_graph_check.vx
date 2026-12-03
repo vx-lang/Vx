@@ -35,17 +35,6 @@ import std::string;
 import std::vec;
 import core::num;
 
-Memory GPU_HBM {
-  within: Memory::CPU_DRAM, capacity: 12 GiB, bandwidth: 560 GB/s, managed: cached
-}
-Topology Arc {
-  arch: spirv64,
-  memory: Memory::GPU_HBM,
-  visible: [Memory::GPU_HBM],
-  transfer Memory::CPU_DRAM -> Memory::GPU_HBM : 31.5 GB/s,
-  transfer Memory::GPU_HBM -> Memory::CPU_DRAM : 31.5 GB/s
-}
-
 /// The three tokens of "The sea was", the shortest of the oracle's prompts.
 const T : i32 = 3;
 
@@ -58,9 +47,9 @@ fn out_dir() -> *const i8 {
 }
 
 /// `dst[i][0] = src[row * n + i]`: one logits row out of the flat buffer.
-fn read_row(dst : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-src : &Tensor<f32, [?, ?], Memory::GPU_HBM>, row : i32, n : i32) -> void {
-  spawn on(Topology::Arc) {
+fn read_row(dst : &mut Tensor<f32, [?, ?], Memory::HBM>,
+src : &Tensor<f32, [?, ?], Memory::HBM>, row : i32, n : i32) -> void {
+  spawn on(Topology::Device) {
     for i in 0..n {
       dst[i][0] = src[row * n + i][0];
     }
@@ -89,8 +78,8 @@ fn write_f32(name : *const i8, host : &Tensor<f32, [?, ?]>, n : i32) -> void {
     bytes.set(at + 3, ((bits >> 24) & 255) as u8);
     at = at + 4;
   }
-  let mut f = unsafe { File::open(path.as_c_str(), OpenMode::Write()) };
-  let wrote = unsafe { f.write(bytes.as_mut_ptr(), (n * 4) as u64) };
+  let mut f = unsafe { File::open_c_str(path.as_c_str(), OpenMode::Write()) };
+  let wrote = f.write(&bytes).unwrap();
   if (wrote as i32) != n * 4 {
     panic("a fixture file was not written whole");
   }
@@ -100,12 +89,12 @@ fn write_f32(name : *const i8, host : &Tensor<f32, [?, ?]>, n : i32) -> void {
 ///
 /// The copy is made on the card first, because a transfer gives its source up
 /// and the buffer is the model's.
-fn read_out(src : *mut f32 in Memory::GPU_HBM, n : i32) -> Tensor<f32, [?, ?]> {
+fn read_out(src : *mut f32 in Memory::HBM, n : i32) -> Tensor<f32, [?, ?]> {
   let mut host = unsafe { Tensor<f32, [?, ?]>::uninit([n, 1]) };
   for i in 0..n {
     host[i][0] = 0.0;
   }
-  let mut copy = transfer(host, Memory::GPU_HBM);
+  let mut copy = transfer(host, Memory::HBM);
   let flat = unsafe { tensor_view_2d(src, n, 1) };
   copy_inplace(&mut copy, &flat, n);
   return transfer(copy, Memory::CPU_DRAM);
@@ -147,7 +136,7 @@ fn main() -> i32 {
       write_f32("t2_x", &x, LAYERS * D);
       let mut row_dev = transfer(unsafe {
         Tensor<f32, [?, ?]>::uninit([VOCAB, 1])
-      }, Memory::GPU_HBM);
+      }, Memory::HBM);
       read_row(&mut row_dev, &logits, t, VOCAB);
       let row = transfer(row_dev, Memory::CPU_DRAM);
       write_f32("t2_logits", &row, VOCAB);

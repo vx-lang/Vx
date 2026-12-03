@@ -29,17 +29,20 @@ extern {
   /// Allocate `bytes` of device memory and copy the host buffer into it.
   ///
   /// Hand-written FFI to the dispatch ABI (`include/vx_hardware_runtime.h`).
-  /// The pointer comes back in `Memory::GPU_HBM`, which is what lets a view of
+  /// The pointer comes back in `Memory::HBM`, which is what lets a view of
   /// it be read inside a region on the card.
   fn vx_plugin_alloc_and_transfer(bytes : i64, host_ptr : *mut u8, topology_id : i32,
-  space_access : i32) -> *mut f32 in Memory::GPU_HBM;
+  space_access : i32) -> *mut f32 in Memory::HBM;
   /// Free a buffer this loader allocated on the card.
-  fn vx_plugin_free(device_ptr : *mut f32 in Memory::GPU_HBM, topology_id : i32) -> void;
+  fn vx_plugin_free(device_ptr : *mut f32 in Memory::HBM, topology_id : i32) -> void;
 }
 
-/// The dispatch id of the card's memory: `Memory::GPU_HBM` is the GPU band's
-/// first device in both `topology_dispatch_id` and the runtime.
-const GPU_TOPOLOGY : i32 = 500;
+/// The dispatch id of the machine file's `Topology Device`: the compiler's
+/// hash of the name, `3000 + fnv32("Device") % (2^31 - 1 - 3000 + 1)`. The
+/// program sends the pair (this id, the SPIR-V band) at startup, and the
+/// runtime then allocates through the device's own USM path. Renaming the
+/// topology in the machine file changes this number.
+const GPU_TOPOLOGY : i32 = 1036766083;
 
 /// The tensors the spec lists, and the totals the file must agree with.
 const TENSOR_COUNT : i32 = 313;
@@ -61,7 +64,7 @@ struct WeightTensor {
   bytes : i64,
   // Byte offset of the tensor inside the file's data section.
   offset : i64,
-  dev : *mut f32 in Memory::GPU_HBM,
+  dev : *mut f32 in Memory::HBM,
 }
 
 impl Copy for WeightTensor {}
@@ -77,12 +80,12 @@ struct Weights {
 
 impl Weights {
   /// How many tensors were read.
-  fn count(self : &Weights) -> i32 {
+  pub fn count(self : &Weights) -> i32 {
     return self.entries.len();
   }
 
   /// How many bytes of weights this loader allocated on the card.
-  fn device_bytes(self : &Weights) -> i64 {
+  pub fn device_bytes(self : &Weights) -> i64 {
     return self.device_bytes;
   }
 }
@@ -140,15 +143,16 @@ fn st_name_is(buf : &Vec<u8>, at : i32, len : i32, want : *const i8) -> bool {
 /// One call, because the runtime's read is one `read(2)` on a regular file and
 /// that delivers the whole request. A short read would mean the file changed
 /// underneath the loader, so it stops the program rather than looping.
-fn st_read_exactly(f : &mut File, at : i64, buf : *mut u8, len : i64) -> void {
+fn st_read_exactly(f : &mut File, at : i64, buf : &mut Vec<u8>) -> void {
   let landed = f.seek(at, 0);
   if landed != at {
     panic("the weights file could not be positioned at a tensor");
   }
-  let got = unsafe { f.read(buf, len as u64) };
-  if (got as i64) != len {
+  let want = buf.len() as i64;
+  let got = f.read(buf).unwrap();
+  if (got as i64) != want {
     print!("wanted ");
-    print(len);
+    print(want);
     print!(" bytes at file offset ");
     print(at);
     print!(" but read ");
@@ -164,7 +168,7 @@ fn st_header_length(f : &mut File) -> i64 {
   for i in 0..8 {
     prefix.push(0);
   }
-  st_read_exactly(f, 0, prefix.as_mut_ptr(), 8);
+  st_read_exactly(f, 0, &mut prefix);
   let mut n : i64 = 0;
   let mut scale : i64 = 1;
   for i in 0..8 {
@@ -332,7 +336,7 @@ fn st_parse_header(buf : &Vec<u8>, entries : &mut Vec<WeightTensor>) -> void {
         name_at : name_at, name_len : name_len, rank : 0,
         d0 : 1, d1 : 1, d2 : 1, d3 : 1,
         elements : 0, bytes : 0, offset : 0,
-        dev : unsafe { 0 as *mut f32 in Memory::GPU_HBM },
+        dev : unsafe { 0 as *mut f32 in Memory::HBM },
       };
       at = st_parse_tensor(buf, at, name_at, name_len, &mut t);
       entries.push(t);
@@ -349,8 +353,8 @@ fn st_parse_header(buf : &Vec<u8>, entries : &mut Vec<WeightTensor>) -> void {
 /// The file is read one tensor at a time through a single scratch buffer, so
 /// the host holds at most the largest tensor (8 MiB) rather than the whole
 /// 178 MB, and the card ends up holding exactly the file's data.
-fn load_weights(path : *const i8) -> Weights {
-  let mut f = unsafe { File::open(path, OpenMode::Read()) };
+pub fn load_weights(path : *const i8) -> Weights {
+  let mut f = unsafe { File::open_c_str(path, OpenMode::Read()) };
   let hlen = st_header_length(&mut f);
   if hlen <= 0 || hlen > 268435456 {
     print!("the header length is ");
@@ -362,7 +366,7 @@ fn load_weights(path : *const i8) -> Weights {
   for i in 0..(hlen as i32) {
     header.push(0);
   }
-  st_read_exactly(&mut f, 8, header.as_mut_ptr(), hlen);
+  st_read_exactly(&mut f, 8, &mut header);
 
   let mut entries = Vec<WeightTensor>::new();
   st_parse_header(&header, &mut entries);
@@ -376,16 +380,17 @@ fn load_weights(path : *const i8) -> Weights {
   }
 
   let data_at = 8 + hlen;
-  let mut scratch_cap : i32 = 4096;
-  let mut scratch = Vec<u8>::with_capacity(scratch_cap);
+  let mut scratch = Vec<u8>::with_capacity(4096);
   let mut total : i64 = 0;
   for i in 0..entries.len() {
     let e = entries.get(i);
-    if e.bytes > (scratch_cap as i64) {
-      scratch_cap = e.bytes as i32;
-      scratch = Vec<u8>::with_capacity(scratch_cap);
+    if (scratch.len() as i64) != e.bytes {
+      scratch = Vec<u8>::with_capacity(e.bytes as i32);
+      while (scratch.len() as i64) < e.bytes {
+        scratch.push(0);
+      }
     }
-    st_read_exactly(&mut f, data_at + e.offset, scratch.as_mut_ptr(), e.bytes);
+    st_read_exactly(&mut f, data_at + e.offset, &mut scratch);
     let dev = unsafe {
       vx_plugin_alloc_and_transfer(e.bytes, scratch.as_mut_ptr(), GPU_TOPOLOGY, 0)
     };
@@ -409,7 +414,7 @@ fn load_weights(path : *const i8) -> Weights {
 /// scratch: a tensor value held in a struct is not usable here (a field of an
 /// aggregate loses what a `transfer` needs), so scratch is held as the pointers
 /// `tensor_view_2d` builds views from.
-fn device_alloc_zeroed(n : i32) -> *mut f32 in Memory::GPU_HBM {
+pub fn device_alloc_zeroed(n : i32) -> *mut f32 in Memory::HBM {
   if n <= 0 {
     panic("a device allocation of no elements");
   }
@@ -475,18 +480,22 @@ fn st_print_name_c(name : *const i8, len : i32) -> void {
   let _n = unsafe { stdout_write(copy.as_mut_ptr(), len as u64) };
 }
 
-/// A `[rows, cols]` view of the tensor called `name`.
+/// The data pointer and the `[rows, cols]` shape of the tensor called `name`.
 ///
 /// A safetensors tensor is a flat run of bytes. This model reads every one of
 /// them as rank 2: a vector is `[n, 1]`, a `(H, Dh)` head block is `[H, Dh]`,
-/// and the `(H, K, V)` recurrence state is `[H, K*V]`. That keeps one view
+/// and the `(H, K, V)` recurrence state is `[H, K*V]`. That keeps one shape
 /// function for the whole model.
-fn weights_view2(w : &Weights, name : *const i8) -> Tensor<f32, [?, ?], Memory::GPU_HBM> {
+///
+/// The caller makes the view itself, because a view may not be returned as a
+/// tensor of its own: the caller would get a copy, and writes would not reach
+/// the weight it names (E4011).
+pub fn weights_view2(w : &Weights, name : *const i8, rows : *mut i32, cols : *mut i32) -> *mut f32 in Memory::HBM {
   let idx = weights_require(w, name);
   let e = w.entries.get(idx);
-  let rows = e.d0;
-  let cols = e.elements / e.d0;
-  return unsafe { tensor_view_2d(e.dev, rows, cols) };
+  unsafe { *rows = e.d0; }
+  unsafe { *cols = e.elements / e.d0; }
+  return e.dev;
 }
 
 /// The index of the entry whose name is the bytes in `name`, or -1.
@@ -506,8 +515,8 @@ fn st_find_built(w : &Weights, name : &Vec<u8>) -> i32 {
 /// A tensor's shape is a property of how it is read, not of where it is, so one
 /// accessor serves a 512-wide vector, a `[512, 512]` matrix and a `[8, 64]`
 /// head block: the caller builds the view it needs with `tensor_view_2d`.
-fn weights_ptr(w : &Weights, layer : i32, suffix : *const i8)
--> *mut f32 in Memory::GPU_HBM {
+pub fn weights_ptr(w : &Weights, layer : i32, suffix : *const i8)
+-> *mut f32 in Memory::HBM {
   let mut name = Vec<u8>::new();
   st_put_name(&mut name, layer, suffix);
   let idx = st_find_built(w, &name);
@@ -654,7 +663,7 @@ fn weights_check_hils_layer(w : &Weights, i : i32) -> void {
 /// Every name the spec gives must be present with the spec's shape, and the
 /// totals must agree. 313 distinct names found in a file of 313 tensors means
 /// the file holds nothing else.
-fn weights_check_all(w : &Weights) -> void {
+pub fn weights_check_all(w : &Weights) -> void {
   weights_check(w, -1, "emb.weight", 2, 4096, 512, 1, 1);
   weights_check(w, -1, "norm.weight", 1, 512, 1, 1, 1);
   weights_check(w, -1, "norm.bias", 1, 512, 1, 1, 1);

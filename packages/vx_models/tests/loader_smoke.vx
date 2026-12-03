@@ -21,18 +21,7 @@ import core::num;
 
 // The card, declared where this program can see it. `fleet/arc-a770.vx` names
 // its device memory `HBM`, which the dispatch library does not recognise as the
-// card's memory, so the weights have to land in `GPU_HBM`.
-Memory GPU_HBM {
-  within: Memory::CPU_DRAM, capacity: 12 GiB, bandwidth: 560 GB/s, managed: cached
-}
-Topology Arc {
-  arch: spirv64,
-  memory: Memory::GPU_HBM,
-  visible: [Memory::GPU_HBM],
-  transfer Memory::CPU_DRAM -> Memory::GPU_HBM : 31.5 GB/s,
-  transfer Memory::GPU_HBM -> Memory::CPU_DRAM : 31.5 GB/s
-}
-
+// card's memory, so the weights have to land in `HBM`.
 fn main() -> i32 {
   let path : *const i8 = "/home/violetw/projects/nonsequitor/hils/rwkv-hils-3/release/rwkv-hils-3-m10/model.safetensors";
   let w = load_weights(path);
@@ -41,17 +30,26 @@ fn main() -> i32 {
   weights_check_all(&w);
 
   // One view, to prove a weight is addressable by the name the spec gives it.
-  let emb = weights_view2(&w, "emb.weight");
-  println!("emb rows {} cols {}", emb.extent(0), emb.extent(1));
-  let inv = weights_view2(&w, "layers.3.attn.hope.inv_freq");
-  println!("inv_freq {} {}", inv.extent(0), inv.extent(1));
+  let mut emb_rows : i32 = 0;
+  let mut emb_cols : i32 = 0;
+  let emb_at = weights_view2(&w, "emb.weight", &mut emb_rows, &mut emb_cols);
+  let emb = unsafe { tensor_view_2d(emb_at, emb_rows, emb_cols) };
+  println!("emb rows {} cols {}", emb_rows, emb_cols);
+  let mut inv_rows : i32 = 0;
+  let mut inv_cols : i32 = 0;
+  let inv_at = weights_view2(&w, "layers.3.attn.hope.inv_freq", &mut inv_rows, &mut inv_cols);
+  let inv = unsafe { tensor_view_2d(inv_at, inv_rows, inv_cols) };
+  println!("inv_freq {} {}", inv_rows, inv_cols);
 
   // Read values back from the card and compare them with the file, so a wrong
   // byte range or a host copy would show as a wrong number rather than as a
   // tensor that merely exists.
   let emb_host = transfer(emb, Memory::CPU_DRAM);
   let inv_host = transfer(inv, Memory::CPU_DRAM);
-  let xr = weights_view2(&w, "layers.0.attn.x_r");
+  let mut xr_rows : i32 = 0;
+  let mut xr_cols : i32 = 0;
+  let xr_at = weights_view2(&w, "layers.0.attn.x_r", &mut xr_rows, &mut xr_cols);
+  let xr = unsafe { tensor_view_2d(xr_at, xr_rows, xr_cols) };
   let xr_host = transfer(xr, Memory::CPU_DRAM);
   println!("emb[0][0] {}", emb_host[0][0]);
   println!("emb[0][1] {}", emb_host[0][1]);

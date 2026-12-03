@@ -64,114 +64,114 @@ const LOGIT_ROWS : i32 = 8189;
 /// slot, so a reader can match a field to `layers.5.` in the weights file.
 struct Model {
   // RWKV-7 recurrence state, `[HEADS, HEADS*HEAD_WIDTH]` each (spec 3.1).
-  s0 : *mut f32 in Memory::GPU_HBM,
-  s1 : *mut f32 in Memory::GPU_HBM,
-  s2 : *mut f32 in Memory::GPU_HBM,
-  s5 : *mut f32 in Memory::GPU_HBM,
-  s6 : *mut f32 in Memory::GPU_HBM,
-  s7 : *mut f32 in Memory::GPU_HBM,
-  s8 : *mut f32 in Memory::GPU_HBM,
-  s9 : *mut f32 in Memory::GPU_HBM,
+  s0 : *mut f32 in Memory::HBM,
+  s1 : *mut f32 in Memory::HBM,
+  s2 : *mut f32 in Memory::HBM,
+  s5 : *mut f32 in Memory::HBM,
+  s6 : *mut f32 in Memory::HBM,
+  s7 : *mut f32 in Memory::HBM,
+  s8 : *mut f32 in Memory::HBM,
+  s9 : *mut f32 in Memory::HBM,
   // The token-shift carry, `ln1(x)` at the previous position, `[D, 1]` each.
-  p0 : *mut f32 in Memory::GPU_HBM,
-  p1 : *mut f32 in Memory::GPU_HBM,
-  p2 : *mut f32 in Memory::GPU_HBM,
-  p5 : *mut f32 in Memory::GPU_HBM,
-  p6 : *mut f32 in Memory::GPU_HBM,
-  p7 : *mut f32 in Memory::GPU_HBM,
-  p8 : *mut f32 in Memory::GPU_HBM,
-  p9 : *mut f32 in Memory::GPU_HBM,
+  p0 : *mut f32 in Memory::HBM,
+  p1 : *mut f32 in Memory::HBM,
+  p2 : *mut f32 in Memory::HBM,
+  p5 : *mut f32 in Memory::HBM,
+  p6 : *mut f32 in Memory::HBM,
+  p7 : *mut f32 in Memory::HBM,
+  p8 : *mut f32 in Memory::HBM,
+  p9 : *mut f32 in Memory::HBM,
   // HiLS caches (spec 4.7): keys, values, chunk summaries, chunk entropies.
-  k3 : *mut f32 in Memory::GPU_HBM,
-  v3 : *mut f32 in Memory::GPU_HBM,
-  ks3 : *mut f32 in Memory::GPU_HBM,
-  bs3 : *mut f32 in Memory::GPU_HBM,
-  k4 : *mut f32 in Memory::GPU_HBM,
-  v4 : *mut f32 in Memory::GPU_HBM,
-  ks4 : *mut f32 in Memory::GPU_HBM,
-  bs4 : *mut f32 in Memory::GPU_HBM,
-  k10 : *mut f32 in Memory::GPU_HBM,
-  v10 : *mut f32 in Memory::GPU_HBM,
-  ks10 : *mut f32 in Memory::GPU_HBM,
-  bs10 : *mut f32 in Memory::GPU_HBM,
-  k11 : *mut f32 in Memory::GPU_HBM,
-  v11 : *mut f32 in Memory::GPU_HBM,
-  ks11 : *mut f32 in Memory::GPU_HBM,
-  bs11 : *mut f32 in Memory::GPU_HBM,
+  k3 : *mut f32 in Memory::HBM,
+  v3 : *mut f32 in Memory::HBM,
+  ks3 : *mut f32 in Memory::HBM,
+  bs3 : *mut f32 in Memory::HBM,
+  k4 : *mut f32 in Memory::HBM,
+  v4 : *mut f32 in Memory::HBM,
+  ks4 : *mut f32 in Memory::HBM,
+  bs4 : *mut f32 in Memory::HBM,
+  k10 : *mut f32 in Memory::HBM,
+  v10 : *mut f32 in Memory::HBM,
+  ks10 : *mut f32 in Memory::HBM,
+  bs10 : *mut f32 in Memory::HBM,
+  k11 : *mut f32 in Memory::HBM,
+  v11 : *mut f32 in Memory::HBM,
+  ks11 : *mut f32 in Memory::HBM,
+  bs11 : *mut f32 in Memory::HBM,
 
   // The residual stream, and the normalised copies of it.
-  x : *mut f32 in Memory::GPU_HBM,
-  h : *mut f32 in Memory::GPU_HBM,
+  x : *mut f32 in Memory::HBM,
+  h : *mut f32 in Memory::HBM,
   // The RWKV-7 layer's temporary vectors (spec section 3).
-  h_r : *mut f32 in Memory::GPU_HBM,
-  h_w : *mut f32 in Memory::GPU_HBM,
-  h_k : *mut f32 in Memory::GPU_HBM,
-  h_v : *mut f32 in Memory::GPU_HBM,
-  h_a : *mut f32 in Memory::GPU_HBM,
-  h_g : *mut f32 in Memory::GPU_HBM,
-  r : *mut f32 in Memory::GPU_HBM,
-  k_pre : *mut f32 in Memory::GPU_HBM,
-  k : *mut f32 in Memory::GPU_HBM,
-  value_pre : *mut f32 in Memory::GPU_HBM,
-  w_inner : *mut f32 in Memory::GPU_HBM,
-  w_pre : *mut f32 in Memory::GPU_HBM,
-  w_out : *mut f32 in Memory::GPU_HBM,
-  a_inner : *mut f32 in Memory::GPU_HBM,
-  a_pre : *mut f32 in Memory::GPU_HBM,
-  a_act : *mut f32 in Memory::GPU_HBM,
-  g_inner : *mut f32 in Memory::GPU_HBM,
-  g_pre : *mut f32 in Memory::GPU_HBM,
-  g : *mut f32 in Memory::GPU_HBM,
-  v_inner : *mut f32 in Memory::GPU_HBM,
-  v_gate : *mut f32 in Memory::GPU_HBM,
-  value : *mut f32 in Memory::GPU_HBM,
-  kk : *mut f32 in Memory::GPU_HBM,
-  o : *mut f32 in Memory::GPU_HBM,
-  gn : *mut f32 in Memory::GPU_HBM,
-  y : *mut f32 in Memory::GPU_HBM,
-  attn_out : *mut f32 in Memory::GPU_HBM,
-  v_first : *mut f32 in Memory::GPU_HBM,
-  ffn_in : *mut f32 in Memory::GPU_HBM,
-  ffn_out : *mut f32 in Memory::GPU_HBM,
-  logit_row : *mut f32 in Memory::GPU_HBM,
+  h_r : *mut f32 in Memory::HBM,
+  h_w : *mut f32 in Memory::HBM,
+  h_k : *mut f32 in Memory::HBM,
+  h_v : *mut f32 in Memory::HBM,
+  h_a : *mut f32 in Memory::HBM,
+  h_g : *mut f32 in Memory::HBM,
+  r : *mut f32 in Memory::HBM,
+  k_pre : *mut f32 in Memory::HBM,
+  k : *mut f32 in Memory::HBM,
+  value_pre : *mut f32 in Memory::HBM,
+  w_inner : *mut f32 in Memory::HBM,
+  w_pre : *mut f32 in Memory::HBM,
+  w_out : *mut f32 in Memory::HBM,
+  a_inner : *mut f32 in Memory::HBM,
+  a_pre : *mut f32 in Memory::HBM,
+  a_act : *mut f32 in Memory::HBM,
+  g_inner : *mut f32 in Memory::HBM,
+  g_pre : *mut f32 in Memory::HBM,
+  g : *mut f32 in Memory::HBM,
+  v_inner : *mut f32 in Memory::HBM,
+  v_gate : *mut f32 in Memory::HBM,
+  value : *mut f32 in Memory::HBM,
+  kk : *mut f32 in Memory::HBM,
+  o : *mut f32 in Memory::HBM,
+  gn : *mut f32 in Memory::HBM,
+  y : *mut f32 in Memory::HBM,
+  attn_out : *mut f32 in Memory::HBM,
+  v_first : *mut f32 in Memory::HBM,
+  ffn_in : *mut f32 in Memory::HBM,
+  ffn_out : *mut f32 in Memory::HBM,
+  logit_row : *mut f32 in Memory::HBM,
   // `exp(w)` for the recurrence, `[D, 1]`: the scan reads it instead of taking
   // 32768 exponentials of the same 512 values.
-  decay : *mut f32 in Memory::GPU_HBM,
+  decay : *mut f32 in Memory::HBM,
 
   // The HiLS layer's temporary buffers (spec section 4).
-  q_head : *mut f32 in Memory::GPU_HBM,
-  k_head : *mut f32 in Memory::GPU_HBM,
-  hv : *mut f32 in Memory::GPU_HBM,
-  hq : *mut f32 in Memory::GPU_HBM,
-  hk : *mut f32 in Memory::GPU_HBM,
-  q_cal : *mut f32 in Memory::GPU_HBM,
-  cal_inner : *mut f32 in Memory::GPU_HBM,
-  probs : *mut f32 in Memory::GPU_HBM,
-  scores : *mut f32 in Memory::GPU_HBM,
-  sel_score : *mut f32 in Memory::GPU_HBM,
-  sel_index : *mut f32 in Memory::GPU_HBM,
-  places : *mut f32 in Memory::GPU_HBM,
-  hlogits : *mut f32 in Memory::GPU_HBM,
-  chunk_w : *mut f32 in Memory::GPU_HBM,
-  window_w : *mut f32 in Memory::GPU_HBM,
-  hshift : *mut f32 in Memory::GPU_HBM,
-  attended : *mut f32 in Memory::GPU_HBM,
-  cos_t : *mut f32 in Memory::GPU_HBM,
-  sin_t : *mut f32 in Memory::GPU_HBM,
+  q_head : *mut f32 in Memory::HBM,
+  k_head : *mut f32 in Memory::HBM,
+  hv : *mut f32 in Memory::HBM,
+  hq : *mut f32 in Memory::HBM,
+  hk : *mut f32 in Memory::HBM,
+  q_cal : *mut f32 in Memory::HBM,
+  cal_inner : *mut f32 in Memory::HBM,
+  probs : *mut f32 in Memory::HBM,
+  scores : *mut f32 in Memory::HBM,
+  sel_score : *mut f32 in Memory::HBM,
+  sel_index : *mut f32 in Memory::HBM,
+  places : *mut f32 in Memory::HBM,
+  hlogits : *mut f32 in Memory::HBM,
+  chunk_w : *mut f32 in Memory::HBM,
+  window_w : *mut f32 in Memory::HBM,
+  hshift : *mut f32 in Memory::HBM,
+  attended : *mut f32 in Memory::HBM,
+  cos_t : *mut f32 in Memory::HBM,
+  sin_t : *mut f32 in Memory::HBM,
 
   // Every position's logits, `[LOGIT_ROWS, VOCAB]`, for the comparison.
-  logits : *mut f32 in Memory::GPU_HBM,
+  logits : *mut f32 in Memory::HBM,
 
   // The last call's per-layer stages, one row per layer: `norm1`'s output, the
   // attention output, and the residual after the layer. They are what the
   // graph check against the reference reads; nothing in the model reads them.
-  trace_h : *mut f32 in Memory::GPU_HBM,
-  trace_a : *mut f32 in Memory::GPU_HBM,
-  trace_x : *mut f32 in Memory::GPU_HBM,
+  trace_h : *mut f32 in Memory::HBM,
+  trace_a : *mut f32 in Memory::HBM,
+  trace_x : *mut f32 in Memory::HBM,
 }
 
 /// `n` zeroed elements on the card.
-fn zeros(n : i32) -> *mut f32 in Memory::GPU_HBM {
+fn zeros(n : i32) -> *mut f32 in Memory::HBM {
   return device_alloc_zeroed(n);
 }
 
@@ -184,11 +184,11 @@ fn zeros(n : i32) -> *mut f32 in Memory::GPU_HBM {
 ///
 /// The variance is the biased one (`mean(x^2) - mean(x)^2`, here summed in two
 /// passes), which is LayerNorm's default and the reference's.
-fn layer_norm(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-src : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-weight : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-bias : &Tensor<f32, [?, ?], Memory::GPU_HBM>, n : i32) -> void {
-  spawn on(Topology::Arc) {
+fn layer_norm(out : &mut Tensor<f32, [?, ?], Memory::HBM>,
+src : &Tensor<f32, [?, ?], Memory::HBM>,
+weight : &Tensor<f32, [?, ?], Memory::HBM>,
+bias : &Tensor<f32, [?, ?], Memory::HBM>, n : i32) -> void {
+  spawn on(Topology::Device) {
     let mut mean = 0.0;
     for i in 0..n {
       mean += src[i][0];
@@ -208,9 +208,9 @@ bias : &Tensor<f32, [?, ?], Memory::GPU_HBM>, n : i32) -> void {
 }
 
 /// `x[i] = x[i] + delta[i]`, one residual add (spec section 5's two adds).
-fn add_inplace(x : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-delta : &Tensor<f32, [?, ?], Memory::GPU_HBM>, n : i32) -> void {
-  spawn on(Topology::Arc) {
+fn add_inplace(x : &mut Tensor<f32, [?, ?], Memory::HBM>,
+delta : &Tensor<f32, [?, ?], Memory::HBM>, n : i32) -> void {
+  spawn on(Topology::Device) {
     for i in 0..n {
       x[i][0] = x[i][0] + delta[i][0];
     }
@@ -219,9 +219,9 @@ delta : &Tensor<f32, [?, ?], Memory::GPU_HBM>, n : i32) -> void {
 
 /// `out = emb[id]`: the token embedding row, with no scale and no position
 /// added (spec section 5).
-fn embedding_row(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-emb : &Tensor<f32, [?, ?], Memory::GPU_HBM>, id : i32, n : i32) -> void {
-  spawn on(Topology::Arc) {
+fn embedding_row(out : &mut Tensor<f32, [?, ?], Memory::HBM>,
+emb : &Tensor<f32, [?, ?], Memory::HBM>, id : i32, n : i32) -> void {
+  spawn on(Topology::Device) {
     for i in 0..n {
       out[i][0] = emb[id][i];
     }
@@ -230,9 +230,9 @@ emb : &Tensor<f32, [?, ?], Memory::GPU_HBM>, id : i32, n : i32) -> void {
 
 /// Copy `src` into `logits` at row `row`, so every position's distribution is
 /// kept for the comparison without a second output projection.
-fn store_row(dst : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-src : &Tensor<f32, [?, ?], Memory::GPU_HBM>, row : i32, n : i32) -> void {
-  spawn on(Topology::Arc) {
+fn store_row(dst : &mut Tensor<f32, [?, ?], Memory::HBM>,
+src : &Tensor<f32, [?, ?], Memory::HBM>, row : i32, n : i32) -> void {
+  spawn on(Topology::Device) {
     for i in 0..n {
       dst[row * n + i][0] = src[i][0];
     }
@@ -243,9 +243,9 @@ src : &Tensor<f32, [?, ?], Memory::GPU_HBM>, row : i32, n : i32) -> void {
 ///
 /// A tie keeps the lower index, which is what a descending scan that replaces
 /// only on a strict `>` gives. Greedy sampling reads this (spec section 5).
-fn argmax_row(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-logits : &Tensor<f32, [?, ?], Memory::GPU_HBM>, row : i32, n : i32) -> void {
-  spawn on(Topology::Arc) {
+fn argmax_row(out : &mut Tensor<f32, [?, ?], Memory::HBM>,
+logits : &Tensor<f32, [?, ?], Memory::HBM>, row : i32, n : i32) -> void {
+  spawn on(Topology::Device) {
     let mut best = logits[row * n][0];
     let mut at = 0;
     for i in 1..n {
@@ -264,18 +264,18 @@ logits : &Tensor<f32, [?, ?], Memory::GPU_HBM>, row : i32, n : i32) -> void {
 /// The row width written in is what lets the compiler split the copy across
 /// threads: `dst[row * n + i]` is the loop's own element either way, but only a
 /// constant `n` makes the pass index provably the iteration's own.
-fn store_row_512(dst : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-src : &Tensor<f32, [?, ?], Memory::GPU_HBM>, row : i32) -> void {
-  spawn on(Topology::Arc) {
+fn store_row_512(dst : &mut Tensor<f32, [?, ?], Memory::HBM>,
+src : &Tensor<f32, [?, ?], Memory::HBM>, row : i32) -> void {
+  spawn on(Topology::Device) {
     for i in 0..D {
       dst[row * D + i][0] = src[i][0];
     }
   }
 }
 
-fn store_row_4096(dst : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-src : &Tensor<f32, [?, ?], Memory::GPU_HBM>, row : i32) -> void {
-  spawn on(Topology::Arc) {
+fn store_row_4096(dst : &mut Tensor<f32, [?, ?], Memory::HBM>,
+src : &Tensor<f32, [?, ?], Memory::HBM>, row : i32) -> void {
+  spawn on(Topology::Device) {
     for i in 0..VOCAB {
       dst[row * VOCAB + i][0] = src[i][0];
     }
@@ -283,9 +283,9 @@ src : &Tensor<f32, [?, ?], Memory::GPU_HBM>, row : i32) -> void {
 }
 
 /// `embedding_row` over `D`: spec section 5's token embedding.
-fn embedding_row_512(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-emb : &Tensor<f32, [?, ?], Memory::GPU_HBM>, id : i32) -> void {
-  spawn on(Topology::Arc) {
+fn embedding_row_512(out : &mut Tensor<f32, [?, ?], Memory::HBM>,
+emb : &Tensor<f32, [?, ?], Memory::HBM>, id : i32) -> void {
+  spawn on(Topology::Device) {
     for i in 0..D {
       out[i][0] = emb[id][i];
     }
@@ -302,38 +302,38 @@ emb : &Tensor<f32, [?, ?], Memory::GPU_HBM>, id : i32) -> void {
 /// back; `state` is the carried `S`; `published` is written with layer 0's
 /// pre-lerp value, which every deeper layer lerps toward (spec step 4).
 fn rwkv_layer(w : &Weights, layer : i32,
-h : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-h_prev : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-state : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-v_first : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-h_r : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-h_w : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-h_k : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-h_v : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-h_a : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-h_g : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-r : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-k_pre : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-k : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-value_pre : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-w_inner : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-w_pre : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-w_out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-a_inner : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-a_pre : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-a_act : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-g_inner : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-g_pre : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-g : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-v_inner : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-v_gate : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-value : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-kk : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-o : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-gn : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-y : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-decay : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
+h : &Tensor<f32, [?, ?], Memory::HBM>,
+h_prev : &Tensor<f32, [?, ?], Memory::HBM>,
+state : &mut Tensor<f32, [?, ?], Memory::HBM>,
+v_first : &Tensor<f32, [?, ?], Memory::HBM>,
+h_r : &mut Tensor<f32, [?, ?], Memory::HBM>,
+h_w : &mut Tensor<f32, [?, ?], Memory::HBM>,
+h_k : &mut Tensor<f32, [?, ?], Memory::HBM>,
+h_v : &mut Tensor<f32, [?, ?], Memory::HBM>,
+h_a : &mut Tensor<f32, [?, ?], Memory::HBM>,
+h_g : &mut Tensor<f32, [?, ?], Memory::HBM>,
+r : &mut Tensor<f32, [?, ?], Memory::HBM>,
+k_pre : &mut Tensor<f32, [?, ?], Memory::HBM>,
+k : &mut Tensor<f32, [?, ?], Memory::HBM>,
+value_pre : &mut Tensor<f32, [?, ?], Memory::HBM>,
+w_inner : &mut Tensor<f32, [?, ?], Memory::HBM>,
+w_pre : &mut Tensor<f32, [?, ?], Memory::HBM>,
+w_out : &mut Tensor<f32, [?, ?], Memory::HBM>,
+a_inner : &mut Tensor<f32, [?, ?], Memory::HBM>,
+a_pre : &mut Tensor<f32, [?, ?], Memory::HBM>,
+a_act : &mut Tensor<f32, [?, ?], Memory::HBM>,
+g_inner : &mut Tensor<f32, [?, ?], Memory::HBM>,
+g_pre : &mut Tensor<f32, [?, ?], Memory::HBM>,
+g : &mut Tensor<f32, [?, ?], Memory::HBM>,
+v_inner : &mut Tensor<f32, [?, ?], Memory::HBM>,
+v_gate : &mut Tensor<f32, [?, ?], Memory::HBM>,
+value : &mut Tensor<f32, [?, ?], Memory::HBM>,
+kk : &mut Tensor<f32, [?, ?], Memory::HBM>,
+o : &mut Tensor<f32, [?, ?], Memory::HBM>,
+gn : &mut Tensor<f32, [?, ?], Memory::HBM>,
+y : &mut Tensor<f32, [?, ?], Memory::HBM>,
+out : &mut Tensor<f32, [?, ?], Memory::HBM>,
+decay : &mut Tensor<f32, [?, ?], Memory::HBM>) -> void {
   rwkv7_step_shift(w, layer, h, h_prev, h_r, h_w, h_k, h_v, h_a, h_g);
   rwkv7_step_project(w, layer, h_r, h_w, h_k, h_v, h_a, h_g, r, k_pre,
   value_pre, w_inner, w_pre, a_inner, a_pre, a_act, g_inner, g_pre, g, v_inner,
@@ -351,31 +351,31 @@ decay : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
 /// score, select, gather and mix. `h_row` is the layer input as `[1, D]`
 /// because the reference's projection and calibration read `h[t]`.
 fn hils_layer(w : &Weights, layer : i32, pos : i32,
-h_row : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-k_slab : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-v_slab : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-k_sum : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-b_sum : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-cos_t : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-sin_t : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-q_head : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-k_head : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-hv : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-hq : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-hk : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-q_cal : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-cal_inner : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-probs : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-scores : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-sel_score : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-sel_index : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-places : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-hlogits : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-chunk_w : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-window_w : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-hshift : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-attended : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
+h_row : &mut Tensor<f32, [?, ?], Memory::HBM>,
+k_slab : &mut Tensor<f32, [?, ?], Memory::HBM>,
+v_slab : &mut Tensor<f32, [?, ?], Memory::HBM>,
+k_sum : &mut Tensor<f32, [?, ?], Memory::HBM>,
+b_sum : &mut Tensor<f32, [?, ?], Memory::HBM>,
+cos_t : &Tensor<f32, [?, ?], Memory::HBM>,
+sin_t : &Tensor<f32, [?, ?], Memory::HBM>,
+q_head : &mut Tensor<f32, [?, ?], Memory::HBM>,
+k_head : &mut Tensor<f32, [?, ?], Memory::HBM>,
+hv : &mut Tensor<f32, [?, ?], Memory::HBM>,
+hq : &mut Tensor<f32, [?, ?], Memory::HBM>,
+hk : &mut Tensor<f32, [?, ?], Memory::HBM>,
+q_cal : &mut Tensor<f32, [?, ?], Memory::HBM>,
+cal_inner : &mut Tensor<f32, [?, ?], Memory::HBM>,
+probs : &mut Tensor<f32, [?, ?], Memory::HBM>,
+scores : &mut Tensor<f32, [?, ?], Memory::HBM>,
+sel_score : &mut Tensor<f32, [?, ?], Memory::HBM>,
+sel_index : &mut Tensor<f32, [?, ?], Memory::HBM>,
+places : &mut Tensor<f32, [?, ?], Memory::HBM>,
+hlogits : &mut Tensor<f32, [?, ?], Memory::HBM>,
+chunk_w : &mut Tensor<f32, [?, ?], Memory::HBM>,
+window_w : &mut Tensor<f32, [?, ?], Memory::HBM>,
+hshift : &mut Tensor<f32, [?, ?], Memory::HBM>,
+attended : &mut Tensor<f32, [?, ?], Memory::HBM>,
+out : &mut Tensor<f32, [?, ?], Memory::HBM>) -> void {
   // The projections, as `[D, 1]` views: a head block and a 512-wide vector are
   // the same run of elements, and a fixed-shape product is ten times faster
   // than a loop whose count is a parameter (`kernels.vx`).
@@ -449,10 +449,10 @@ out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
 /// The feed-forward block every layer ends with: `down(silu(up(x)))` on
 /// `ln2(x)`, added to the residual (spec section 5).
 fn feed_forward(w : &Weights, layer : i32,
-x : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-h : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-ffn_in : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-ffn_out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
+x : &mut Tensor<f32, [?, ?], Memory::HBM>,
+h : &mut Tensor<f32, [?, ?], Memory::HBM>,
+ffn_in : &mut Tensor<f32, [?, ?], Memory::HBM>,
+ffn_out : &mut Tensor<f32, [?, ?], Memory::HBM>) -> void {
   layer_norm(h, x, &unsafe {
     tensor_view_2d(weights_ptr(w, layer, "norm2.weight"), D, 1)
   }, &unsafe { tensor_view_2d(weights_ptr(w, layer, "norm2.bias"), D, 1) }, D);
@@ -476,8 +476,8 @@ ffn_out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
 /// built from `m.logits`. It is a parameter for the same reason every scratch
 /// buffer is: a kernel reaches a buffer through a tensor its caller owns
 /// (`layer.vx`). The logits row is no exception.
-fn forward_token(w : &Weights, m : &Model, id : i32, pos : i32,
-logits : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
+pub fn forward_token(w : &Weights, m : &Model, id : i32, pos : i32,
+logits : &mut Tensor<f32, [?, ?], Memory::HBM>) -> void {
   let emb = unsafe {
     tensor_view_2d(weights_ptr(w, -1, "emb.weight"), VOCAB, D)
   };
@@ -799,7 +799,7 @@ logits : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
 
 /// All the model's buffers, zeroed. The state buffers must start at zero; the
 /// caches only ever hold what this sequence wrote below the current position.
-fn model_new() -> Model {
+pub fn model_new() -> Model {
   let mut m = Model {
     s0: zeros(HEADS * HEAD_WIDTH * HEAD_WIDTH),
     s1: zeros(HEADS * HEAD_WIDTH * HEAD_WIDTH),
@@ -869,7 +869,7 @@ fn model_new() -> Model {
 
 /// Zero the two carries of every RWKV-7 layer, for a new sequence (spec 6.1).
 /// The HiLS caches are not cleared: nothing reads above the current position.
-fn model_reset(m : &Model) -> void {
+pub fn model_reset(m : &Model) -> void {
   let mut s = unsafe {
     tensor_view_2d(m.s0, HEADS * HEAD_WIDTH * HEAD_WIDTH, 1)
   };
@@ -922,7 +922,7 @@ fn model_reset(m : &Model) -> void {
 
 /// Fill in the HoPE cosine and sine tables for every position the model
 /// allows, from the checkpoint's own `hope.inv_freq` (spec section 4.1).
-fn model_hope_table(w : &Weights, m : &Model) -> void {
+pub fn model_hope_table(w : &Weights, m : &Model) -> void {
   let mut cos_t = unsafe { tensor_view_2d(m.cos_t, MAX_SEQ, 25) };
   let mut sin_t = unsafe { tensor_view_2d(m.sin_t, MAX_SEQ, 25) };
   let inv = unsafe {
@@ -937,11 +937,11 @@ fn model_hope_table(w : &Weights, m : &Model) -> void {
 /// section 5); the argmax itself is taken on the card and comes back as one
 /// float. `logits` is the caller's view of the model's buffer, so the buffer
 /// has one owner and one view for the whole process.
-fn row_argmax(row : i32,
-logits : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> i32 {
+pub fn row_argmax(row : i32,
+logits : &Tensor<f32, [?, ?], Memory::HBM>) -> i32 {
   let mut out = unsafe { Tensor<f32, [?, ?]>::uninit([1, 1]) };
   out[0][0] = 0.0;
-  let mut dev = transfer(out, Memory::GPU_HBM);
+  let mut dev = transfer(out, Memory::HBM);
   argmax_row(&mut dev, logits, row, VOCAB);
   let host = transfer(dev, Memory::CPU_DRAM);
   return host[0][0] as i32;
@@ -954,6 +954,6 @@ fn graph_is_hils_layer(i : i32) -> bool {
 }
 
 /// The number of logit rows the model keeps, for a caller reading one row back.
-fn graph_logit_rows() -> i32 {
+pub fn graph_logit_rows() -> i32 {
   return LOGIT_ROWS;
 }

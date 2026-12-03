@@ -47,13 +47,13 @@ fn print_bytes(buf : &Vec<u8>, at : i32, len : i32) -> void {
 
 /// The whole fixture, read into one buffer.
 fn read_all(path : *const i8) -> Vec<u8> {
-  let mut f = unsafe { File::open(path, OpenMode::Read()) };
+  let mut f = unsafe { File::open_c_str(path, OpenMode::Read()) };
   let size = 4194304;
   let mut raw = Vec<u8>::with_capacity(size);
   for i in 0..size {
     raw.push(0);
   }
-  let got = unsafe { f.read(raw.as_mut_ptr(), size as u64) };
+  let got = f.read(&mut raw).unwrap();
   if got == 0 {
     panic("the case fixture is empty");
   }

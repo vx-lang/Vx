@@ -34,18 +34,7 @@ import std::time;
 import std::vec;
 import core::num;
 
-Memory GPU_HBM {
-  within: Memory::CPU_DRAM, capacity: 12 GiB, bandwidth: 560 GB/s, managed: cached
-}
-Topology Arc {
-  arch: spirv64,
-  memory: Memory::GPU_HBM,
-  visible: [Memory::GPU_HBM],
-  transfer Memory::CPU_DRAM -> Memory::GPU_HBM : 31.5 GB/s,
-  transfer Memory::GPU_HBM -> Memory::CPU_DRAM : 31.5 GB/s
-}
-
-const VOCAB : i32 = 4096;
+const LOGIT_WIDTH : i32 = 4096;
 const NEW_TOKENS : i32 = 16;
 
 fn checkpoint() -> *const i8 {
@@ -53,13 +42,13 @@ fn checkpoint() -> *const i8 {
 }
 
 fn read_all(path : *const i8) -> Vec<u8> {
-  let mut f = unsafe { File::open(path, OpenMode::Read()) };
+  let mut f = unsafe { File::open_c_str(path, OpenMode::Read()) };
   let size = 524288;
   let mut raw = Vec<u8>::with_capacity(size);
   for i in 0..size {
     raw.push(0);
   }
-  let got = unsafe { f.read(raw.as_mut_ptr(), size as u64) };
+  let got = f.read(&mut raw).unwrap();
   if got == 0 {
     panic("the case fixture is empty");
   }
@@ -135,20 +124,20 @@ fn out_path(c : i32) -> *const i8 {
 /// logits dump is the only place in this program that copies a large run.
 const DUMP_BLOCK_ROWS : i32 = 256;
 
-/// `dst[i][0] = src[first * VOCAB + i][0]` over `rows * VOCAB` values.
+/// `dst[i][0] = src[first * LOGIT_WIDTH + i][0]` over `rows * LOGIT_WIDTH` values.
 ///
 /// A block of rows, so the on-card copy in `write_logits` never asks for a run
 /// large enough to fault the queue.
-fn copy_rows(dst : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-src : &Tensor<f32, [?, ?], Memory::GPU_HBM>, first : i32, rows : i32) -> void {
-  spawn on(Topology::Arc) {
-    for i in 0..rows * VOCAB {
-      dst[i][0] = src[first * VOCAB + i][0];
+fn copy_rows(dst : &mut Tensor<f32, [?, ?], Memory::HBM>,
+src : &Tensor<f32, [?, ?], Memory::HBM>, first : i32, rows : i32) -> void {
+  spawn on(Topology::Device) {
+    for i in 0..rows * LOGIT_WIDTH {
+      dst[i][0] = src[first * LOGIT_WIDTH + i][0];
     }
   }
 }
 
-/// Write `rows` rows of `VOCAB` floats at the start of the logits buffer.
+/// Write `rows` rows of `LOGIT_WIDTH` floats at the start of the logits buffer.
 ///
 /// `src` is the caller's own view of `m.logits`, kept for the whole process.
 /// The buffer belongs to the model, so this function only borrows it.
@@ -156,11 +145,11 @@ src : &Tensor<f32, [?, ?], Memory::GPU_HBM>, first : i32, rows : i32) -> void {
 /// The rows go out `DUMP_BLOCK_ROWS` at a time. A copy of them all at once
 /// kills the device for the 4K and 8K prompts, and the size it dies at is a
 /// property of this compiler's `spawn`, not of the model.
-fn write_logits(c : i32, src : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+fn write_logits(c : i32, src : &Tensor<f32, [?, ?], Memory::HBM>,
 rows : i32) -> void {
   let mut path = String::new();
   unsafe { path.push_c_str(out_path(c)); }
-  let mut f = unsafe { File::open(path.as_c_str(), OpenMode::Write()) };
+  let mut f = unsafe { File::open_c_str(path.as_c_str(), OpenMode::Write()) };
   let mut written = 0;
   let mut first = 0;
   while first < rows {
@@ -168,14 +157,14 @@ rows : i32) -> void {
     if rows - first < take {
       take = rows - first;
     }
-    let n = take * VOCAB;
+    let n = take * LOGIT_WIDTH;
     // The copy is made on the card, because a transfer gives its source up and
     // the buffer belongs to the model.
     let mut host = unsafe { Tensor<f32, [?, ?]>::uninit([n, 1]) };
     for i in 0..n {
       host[i][0] = 0.0;
     }
-    let mut copy = transfer(host, Memory::GPU_HBM);
+    let mut copy = transfer(host, Memory::HBM);
     copy_rows(&mut copy, src, first, take);
     let back = transfer(copy, Memory::CPU_DRAM);
     let mut bytes = Vec<u8>::with_capacity(n * 4);
@@ -191,7 +180,7 @@ rows : i32) -> void {
       bytes.set(at + 3, ((bits >> 24) & 255) as u8);
       at = at + 4;
     }
-    let wrote = unsafe { f.write(bytes.as_mut_ptr(), (n * 4) as u64) };
+    let wrote = f.write(&bytes).unwrap();
     if (wrote as i32) != n * 4 {
       panic("a logits file was not written whole");
     }
@@ -210,7 +199,7 @@ fn main() -> i32 {
   // The one view of the model's logits, made here where the model is owned
   // and kept for the whole process.
   let mut logits = unsafe {
-    tensor_view_2d(m.logits, graph_logit_rows() * VOCAB, 1)
+    tensor_view_2d(m.logits, graph_logit_rows() * LOGIT_WIDTH, 1)
   };
   let buf = read_all("/tmp/rwkv_run/cases.bin");
   let count = i32_at(&buf, 0);
@@ -248,14 +237,14 @@ fn main() -> i32 {
     print(prompt_len);
     println!(" prompt tokens)");
 
-    let started = now();
+    let started = Instant::now();
     model_reset(&m);
     for t in 0..prompt_len {
       forward_token(&w, &m, prompt.get(t), t, &mut logits);
     }
-    let prefilled = now();
+    let prefilled = Instant::now();
     print!("  prefill ");
-    println!(prefilled - started);
+    println!(prefilled.as_nanos_i64() - started.as_nanos_i64());
 
     // Row L-1 of the prompt picks the first greedy token, and each decode step
     // writes the row that picks the next one (spec section 6.5).
@@ -268,12 +257,12 @@ fn main() -> i32 {
       next = row_argmax(prompt_len + k, &logits);
     }
     println!("");
-    let done = now();
+    let done = Instant::now();
     print!("  decode ");
-    println!(done - prefilled);
+    println!(done.as_nanos_i64() - prefilled.as_nanos_i64());
     write_logits(c, &logits, prompt_len + NEW_TOKENS);
     print!("  total ");
-    println!(done - started);
+    println!(done.as_nanos_i64() - started.as_nanos_i64());
   }
   return 0;
 }

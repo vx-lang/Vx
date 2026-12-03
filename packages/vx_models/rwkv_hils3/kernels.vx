@@ -7,7 +7,7 @@
 //===----------------------------------------------------------------------===//
 //
 // The operations that more than one layer uses. Each one is a loop over device
-// memory inside `spawn on(Topology::Arc)`, so the compiler outlines it into a
+// memory inside `spawn on(Topology::Device)`, so the compiler outlines it into a
 // SPIR-V kernel and the card runs it. The section named on each function is
 // the section of the model specification that gives its arithmetic, and the
 // arithmetic is done in the order the specification writes it.
@@ -27,7 +27,7 @@ import vx_models::rwkv_hils3::shapes;
 
 /// `e^x` on the card. See the note at the top of this file for why this is not
 /// `f32::exp`.
-fn device_exp(x : f32) on Topology::Arc -> f32 {
+pub fn device_exp(x : f32) on Topology::Device -> f32 {
   return mlir!( inputs : (%a = x : f32), returns : f32, dialects : ["math"]) {
     %r = math.exp %a : f32
     macro.yield %r : f32
@@ -35,7 +35,7 @@ fn device_exp(x : f32) on Topology::Arc -> f32 {
 }
 
 /// `tanh(x)` on the card.
-fn device_tanh(x : f32) on Topology::Arc -> f32 {
+fn device_tanh(x : f32) on Topology::Device -> f32 {
   return mlir!( inputs : (%a = x : f32), returns : f32, dialects : ["math"]) {
     %r = math.tanh %a : f32
     macro.yield %r : f32
@@ -43,21 +43,21 @@ fn device_tanh(x : f32) on Topology::Arc -> f32 {
 }
 
 /// `1 / (1 + e^-x)` on the card.
-fn device_sigmoid(x : f32) on Topology::Arc -> f32 {
+fn device_sigmoid(x : f32) on Topology::Device -> f32 {
   return 1.0 / (1.0 + device_exp(0.0 - x));
 }
 
 /// `cos(x)`, `sin(x)` and `ln(x)` on the card, for the same reason as
 /// `device_exp`: `f32::cos` and friends call libm, whose constant tables are a
 /// `memref.global` the device module cannot take.
-fn device_cos(x : f32) on Topology::Arc -> f32 {
+pub fn device_cos(x : f32) on Topology::Device -> f32 {
   return mlir!( inputs : (%a = x : f32), returns : f32, dialects : ["math"]) {
     %r = math.cos %a : f32
     macro.yield %r : f32
   };
 }
 
-fn device_sin(x : f32) on Topology::Arc -> f32 {
+pub fn device_sin(x : f32) on Topology::Device -> f32 {
   return mlir!( inputs : (%a = x : f32), returns : f32, dialects : ["math"]) {
     %r = math.sin %a : f32
     macro.yield %r : f32
@@ -65,7 +65,7 @@ fn device_sin(x : f32) on Topology::Arc -> f32 {
 }
 
 /// `ln(x)`. Used by the chunk summary's entropy, `-sum p ln(p + 1e-12)`.
-fn device_log(x : f32) on Topology::Arc -> f32 {
+pub fn device_log(x : f32) on Topology::Device -> f32 {
   return mlir!( inputs : (%a = x : f32), returns : f32, dialects : ["math"]) {
     %r = math.log %a : f32
     macro.yield %r : f32
@@ -75,9 +75,9 @@ fn device_log(x : f32) on Topology::Arc -> f32 {
 /// `x[i][0] = value`, on the card.
 ///
 /// For a buffer that has to start at something other than zero.
-fn fill_inplace(x : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>, n : i32,
+pub fn fill_inplace(x : &mut Tensor<f32, [?, ?], Memory::HBM>, n : i32,
 value : f32) -> void {
-  spawn on(Topology::Arc) {
+  spawn on(Topology::Device) {
     for i in 0..n {
       x[i][0] = value;
     }
@@ -89,9 +89,9 @@ value : f32) -> void {
 /// For a caller that has to read a buffer without giving it up: a check
 /// comparing the recurrence state after a token is the one caller today, since
 /// the state lives across tokens.
-fn copy_inplace(dst : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-src : &Tensor<f32, [?, ?], Memory::GPU_HBM>, n : i32) -> void {
-  spawn on(Topology::Arc) {
+pub fn copy_inplace(dst : &mut Tensor<f32, [?, ?], Memory::HBM>,
+src : &Tensor<f32, [?, ?], Memory::HBM>, n : i32) -> void {
+  spawn on(Topology::Device) {
     for i in 0..n {
       dst[i][0] = src[i][0];
     }
@@ -107,9 +107,9 @@ src : &Tensor<f32, [?, ?], Memory::GPU_HBM>, n : i32) -> void {
 /// Out of place because the value before the sigmoid is one of the steps a
 /// port checks on its own (spec section 3 step 2), and a caller that does not
 /// need both can pass the same tensor twice.
-fn scale_sigmoid(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-src : &Tensor<f32, [?, ?], Memory::GPU_HBM>, n : i32, scale : f32) -> void {
-  spawn on(Topology::Arc) {
+pub fn scale_sigmoid(out : &mut Tensor<f32, [?, ?], Memory::HBM>,
+src : &Tensor<f32, [?, ?], Memory::HBM>, n : i32, scale : f32) -> void {
+  spawn on(Topology::Device) {
     for i in 0..n {
       out[i][0] = scale * device_sigmoid(src[i][0]);
     }
@@ -120,8 +120,8 @@ src : &Tensor<f32, [?, ?], Memory::GPU_HBM>, n : i32, scale : f32) -> void {
 ///
 /// Spec section 3 step 2: the `w` LoRA's activation between its two matrices is
 /// `tanh`, and nothing else in the model uses it.
-fn tanh_inplace(x : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>, n : i32) -> void {
-  spawn on(Topology::Arc) {
+pub fn tanh_inplace(x : &mut Tensor<f32, [?, ?], Memory::HBM>, n : i32) -> void {
+  spawn on(Topology::Device) {
     for i in 0..n {
       x[i][0] = device_tanh(x[i][0]);
     }
@@ -132,8 +132,8 @@ fn tanh_inplace(x : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>, n : i32) -> void 
 ///
 /// Spec section 3 step 9: the feed-forward block is
 /// `down(silu(up(x)))`, and section 2 gives both matrices' shapes.
-fn silu_inplace(x : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>, n : i32) -> void {
-  spawn on(Topology::Arc) {
+pub fn silu_inplace(x : &mut Tensor<f32, [?, ?], Memory::HBM>, n : i32) -> void {
+  spawn on(Topology::Device) {
     for i in 0..n {
       let v = x[i][0];
       x[i][0] = v * device_sigmoid(v);
@@ -147,12 +147,12 @@ fn silu_inplace(x : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>, n : i32) -> void 
 /// position, `h_prev` the same thing one position back, and `gate` is one of
 /// `x_r`, `x_w`, `x_k`, `x_v`, `x_a`, `x_g`, each 512 wide. Using the raw
 /// residual instead of `h` is the model's largest silent error (spec 11.7).
-fn token_shift(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-h : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-h_prev : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-gate : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+pub fn token_shift(out : &mut Tensor<f32, [?, ?], Memory::HBM>,
+h : &Tensor<f32, [?, ?], Memory::HBM>,
+h_prev : &Tensor<f32, [?, ?], Memory::HBM>,
+gate : &Tensor<f32, [?, ?], Memory::HBM>,
 n : i32) -> void {
-  spawn on(Topology::Arc) {
+  spawn on(Topology::Device) {
     for i in 0..n {
       let now = h[i][0];
       out[i][0] = now + (h_prev[i][0] - now) * gate[i][0];
@@ -169,11 +169,11 @@ n : i32) -> void {
 /// One row at a time, one thread per region: the port this belongs to is
 /// checked for its arithmetic first (spec section 12 lists the parallel axis of
 /// each operation for when that changes).
-fn matvec(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-w : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-x : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+pub fn matvec(out : &mut Tensor<f32, [?, ?], Memory::HBM>,
+w : &Tensor<f32, [?, ?], Memory::HBM>,
+x : &Tensor<f32, [?, ?], Memory::HBM>,
 rows : i32, cols : i32) -> void {
-  spawn on(Topology::Arc) {
+  spawn on(Topology::Device) {
     for i in 0..rows {
       let mut acc = 0.0;
       for j in 0..cols {
@@ -188,12 +188,12 @@ rows : i32, cols : i32) -> void {
 ///
 /// Spec section 3 step 2: the `w`, `a` and `v` LoRAs end in a bias, and the `r`,
 /// `k`, `v`, `g` and `o` projections do not.
-fn matvec_bias(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-w : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-x : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-bias : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+pub fn matvec_bias(out : &mut Tensor<f32, [?, ?], Memory::HBM>,
+w : &Tensor<f32, [?, ?], Memory::HBM>,
+x : &Tensor<f32, [?, ?], Memory::HBM>,
+bias : &Tensor<f32, [?, ?], Memory::HBM>,
 rows : i32, cols : i32) -> void {
-  spawn on(Topology::Arc) {
+  spawn on(Topology::Device) {
     for i in 0..rows {
       let mut acc = 0.0;
       for j in 0..cols {
@@ -212,12 +212,12 @@ rows : i32, cols : i32) -> void {
 ///
 /// Out of place because the caller keeps both: it publishes `value` and feeds
 /// `out` to the recurrence.
-fn value_lerp(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-value : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-v_first : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-gate : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+pub fn value_lerp(out : &mut Tensor<f32, [?, ?], Memory::HBM>,
+value : &Tensor<f32, [?, ?], Memory::HBM>,
+v_first : &Tensor<f32, [?, ?], Memory::HBM>,
+gate : &Tensor<f32, [?, ?], Memory::HBM>,
 n : i32) -> void {
-  spawn on(Topology::Arc) {
+  spawn on(Topology::Device) {
     for i in 0..n {
       let v = value[i][0];
       let a = device_sigmoid(gate[i][0]);
@@ -230,12 +230,12 @@ n : i32) -> void {
 ///
 /// Spec section 3 step 5's second line. `k` is the pre-update key, which `kk`
 /// was also taken from, so the update is written beside it rather than over it.
-fn key_update(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-k : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-k_a : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-a_act : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+pub fn key_update(out : &mut Tensor<f32, [?, ?], Memory::HBM>,
+k : &Tensor<f32, [?, ?], Memory::HBM>,
+k_a : &Tensor<f32, [?, ?], Memory::HBM>,
+a_act : &Tensor<f32, [?, ?], Memory::HBM>,
 n : i32) -> void {
-  spawn on(Topology::Arc) {
+  spawn on(Topology::Device) {
     for i in 0..n {
       out[i][0] = k[i][0] * ((1.0 - k_a[i][0]) + k_a[i][0] * a_act[i][0]);
     }
@@ -251,11 +251,11 @@ n : i32) -> void {
 /// All three tensors are rank-2 column vectors `[heads*width, 1]`, the layout
 /// the rest of this file uses for a 512-wide vector; head `h` owns the
 /// `width` channels from `h*width`.
-fn l2_normalise_scaled(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-k : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-k_k : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+pub fn l2_normalise_scaled(out : &mut Tensor<f32, [?, ?], Memory::HBM>,
+k : &Tensor<f32, [?, ?], Memory::HBM>,
+k_k : &Tensor<f32, [?, ?], Memory::HBM>,
 heads : i32, width : i32) -> void {
-  spawn on(Topology::Arc) {
+  spawn on(Topology::Device) {
     for h in 0..heads {
       let base = h * width;
       let mut squares = 0.0;
@@ -288,12 +288,12 @@ heads : i32, width : i32) -> void {
 /// `weight[g*width + c]`. Scaling by `weight[c]` instead gives every group the
 /// same curve, which is wrong for the second group onward and silently right
 /// for the first.
-fn group_norm(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-src : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-weight : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-bias : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+pub fn group_norm(out : &mut Tensor<f32, [?, ?], Memory::HBM>,
+src : &Tensor<f32, [?, ?], Memory::HBM>,
+weight : &Tensor<f32, [?, ?], Memory::HBM>,
+bias : &Tensor<f32, [?, ?], Memory::HBM>,
 groups : i32, width : i32) -> void {
-  spawn on(Topology::Arc) {
+  spawn on(Topology::Device) {
     for g in 0..groups {
       let base = g * width;
       let mut mean = 0.0;
@@ -335,16 +335,16 @@ groups : i32, width : i32) -> void {
 /// the state before any of it is written, and a region cannot hold a
 /// 64-element temporary. That cost is a recomputed `exp` per (column, key
 /// channel): 32768 of them per token per layer.
-fn dplr_scan(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-state : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-r : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-k : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-value : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-kk : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-a_act : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-w : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+pub fn dplr_scan(out : &mut Tensor<f32, [?, ?], Memory::HBM>,
+state : &mut Tensor<f32, [?, ?], Memory::HBM>,
+r : &Tensor<f32, [?, ?], Memory::HBM>,
+k : &Tensor<f32, [?, ?], Memory::HBM>,
+value : &Tensor<f32, [?, ?], Memory::HBM>,
+kk : &Tensor<f32, [?, ?], Memory::HBM>,
+a_act : &Tensor<f32, [?, ?], Memory::HBM>,
+w : &Tensor<f32, [?, ?], Memory::HBM>,
 heads : i32, k_width : i32, v_width : i32) -> void {
-  spawn on(Topology::Arc) {
+  spawn on(Topology::Device) {
     for h in 0..heads {
       let k_base = h * k_width;
       let v_base = h * v_width;
@@ -378,15 +378,15 @@ heads : i32, k_width : i32, v_width : i32) -> void {
 /// then the whole head's 64 values are multiplied by `g`. Every tensor is a
 /// `[heads*width, 1]` vector, `r_k` included: the file stores it as
 /// `[heads, width]` and its elements are in the same order either way.
-fn output_correction_gate(y : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-gn : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-r : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-k : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-r_k : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-value : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-g : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+pub fn output_correction_gate(y : &mut Tensor<f32, [?, ?], Memory::HBM>,
+gn : &Tensor<f32, [?, ?], Memory::HBM>,
+r : &Tensor<f32, [?, ?], Memory::HBM>,
+k : &Tensor<f32, [?, ?], Memory::HBM>,
+r_k : &Tensor<f32, [?, ?], Memory::HBM>,
+value : &Tensor<f32, [?, ?], Memory::HBM>,
+g : &Tensor<f32, [?, ?], Memory::HBM>,
 heads : i32, width : i32) -> void {
-  spawn on(Topology::Arc) {
+  spawn on(Topology::Device) {
     for h in 0..heads {
       let base = h * width;
       let mut correction = 0.0;
@@ -407,11 +407,11 @@ heads : i32, width : i32) -> void {
 /// how a chunk score's dot product is taken, with `q_cal` in place of `q` and
 /// the summaries in place of the keys: the entropy term is added by the caller
 /// because it belongs to the summary, not to this dot product.
-fn hils_logits(logits : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-q : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-k : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+pub fn hils_logits(logits : &mut Tensor<f32, [?, ?], Memory::HBM>,
+q : &Tensor<f32, [?, ?], Memory::HBM>,
+k : &Tensor<f32, [?, ?], Memory::HBM>,
 heads : i32, width : i32, columns : i32, scale : f32) -> void {
-  spawn on(Topology::Arc) {
+  spawn on(Topology::Device) {
     for h in 0..heads {
       for j in 0..columns {
         let mut acc = 0.0;
@@ -446,14 +446,14 @@ heads : i32, width : i32, columns : i32, scale : f32) -> void {
 /// `shift_out[h][0]` is the shift itself, written out because a softmax's
 /// stability constant is easy to share wrongly and impossible to see in the
 /// weights when both sides are well inside the exponent's range.
-fn hils_weights(chunks : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-window : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-shift_out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-logits : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-chunk_score : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
+pub fn hils_weights(chunks : &mut Tensor<f32, [?, ?], Memory::HBM>,
+window : &mut Tensor<f32, [?, ?], Memory::HBM>,
+shift_out : &mut Tensor<f32, [?, ?], Memory::HBM>,
+logits : &Tensor<f32, [?, ?], Memory::HBM>,
+chunk_score : &Tensor<f32, [?, ?], Memory::HBM>,
 heads : i32, chunk_len : i32, window_len : i32,
 candidates : i32) -> void {
-  spawn on(Topology::Arc) {
+  spawn on(Topology::Device) {
     for h in 0..heads {
       let chunk_tokens = chunks.extent(1);
       let mut shift = 0.0;
@@ -525,10 +525,10 @@ candidates : i32) -> void {
 // differ.
 //===----------------------------------------------------------------------===//
 
-fn matvec_512_512(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-w : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-x : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
-  spawn on(Topology::Arc) {
+pub fn matvec_512_512(out : &mut Tensor<f32, [?, ?], Memory::HBM>,
+w : &Tensor<f32, [?, ?], Memory::HBM>,
+x : &Tensor<f32, [?, ?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
     for i in 0..512 {
       let mut acc = 0.0;
       for j in 0..512 {
@@ -539,10 +539,10 @@ x : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
   }
 }
 
-fn matvec_2048_512(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-w : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-x : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
-  spawn on(Topology::Arc) {
+pub fn matvec_2048_512(out : &mut Tensor<f32, [?, ?], Memory::HBM>,
+w : &Tensor<f32, [?, ?], Memory::HBM>,
+x : &Tensor<f32, [?, ?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
     for i in 0..2048 {
       let mut acc = 0.0;
       for j in 0..512 {
@@ -553,10 +553,10 @@ x : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
   }
 }
 
-fn matvec_512_2048(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-w : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-x : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
-  spawn on(Topology::Arc) {
+pub fn matvec_512_2048(out : &mut Tensor<f32, [?, ?], Memory::HBM>,
+w : &Tensor<f32, [?, ?], Memory::HBM>,
+x : &Tensor<f32, [?, ?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
     for i in 0..512 {
       let mut acc = 0.0;
       for j in 0..2048 {
@@ -567,10 +567,10 @@ x : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
   }
 }
 
-fn matvec_4096_512(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-w : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-x : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
-  spawn on(Topology::Arc) {
+pub fn matvec_4096_512(out : &mut Tensor<f32, [?, ?], Memory::HBM>,
+w : &Tensor<f32, [?, ?], Memory::HBM>,
+x : &Tensor<f32, [?, ?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
     for i in 0..4096 {
       let mut acc = 0.0;
       for j in 0..512 {
@@ -581,10 +581,10 @@ x : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
   }
 }
 
-fn matvec_64_512(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-w : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-x : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
-  spawn on(Topology::Arc) {
+pub fn matvec_64_512(out : &mut Tensor<f32, [?, ?], Memory::HBM>,
+w : &Tensor<f32, [?, ?], Memory::HBM>,
+x : &Tensor<f32, [?, ?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
     for i in 0..64 {
       let mut acc = 0.0;
       for j in 0..512 {
@@ -595,10 +595,10 @@ x : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
   }
 }
 
-fn matvec_128_512(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-w : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-x : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
-  spawn on(Topology::Arc) {
+pub fn matvec_128_512(out : &mut Tensor<f32, [?, ?], Memory::HBM>,
+w : &Tensor<f32, [?, ?], Memory::HBM>,
+x : &Tensor<f32, [?, ?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
     for i in 0..128 {
       let mut acc = 0.0;
       for j in 0..512 {
@@ -609,10 +609,10 @@ x : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
   }
 }
 
-fn matvec_32_512(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-w : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-x : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
-  spawn on(Topology::Arc) {
+pub fn matvec_32_512(out : &mut Tensor<f32, [?, ?], Memory::HBM>,
+w : &Tensor<f32, [?, ?], Memory::HBM>,
+x : &Tensor<f32, [?, ?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
     for i in 0..32 {
       let mut acc = 0.0;
       for j in 0..512 {
@@ -623,10 +623,10 @@ x : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
   }
 }
 
-fn matvec_512_64(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-w : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-x : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
-  spawn on(Topology::Arc) {
+pub fn matvec_512_64(out : &mut Tensor<f32, [?, ?], Memory::HBM>,
+w : &Tensor<f32, [?, ?], Memory::HBM>,
+x : &Tensor<f32, [?, ?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
     for i in 0..512 {
       let mut acc = 0.0;
       for j in 0..64 {
@@ -637,10 +637,10 @@ x : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
   }
 }
 
-fn matvec_512_128(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-w : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-x : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
-  spawn on(Topology::Arc) {
+pub fn matvec_512_128(out : &mut Tensor<f32, [?, ?], Memory::HBM>,
+w : &Tensor<f32, [?, ?], Memory::HBM>,
+x : &Tensor<f32, [?, ?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
     for i in 0..512 {
       let mut acc = 0.0;
       for j in 0..128 {
@@ -651,11 +651,11 @@ x : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
   }
 }
 
-fn matvec_bias_512_64(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-w : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-x : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-bias : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
-  spawn on(Topology::Arc) {
+pub fn matvec_bias_512_64(out : &mut Tensor<f32, [?, ?], Memory::HBM>,
+w : &Tensor<f32, [?, ?], Memory::HBM>,
+x : &Tensor<f32, [?, ?], Memory::HBM>,
+bias : &Tensor<f32, [?, ?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
     for i in 0..512 {
       let mut acc = 0.0;
       for j in 0..64 {
@@ -666,11 +666,11 @@ bias : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
   }
 }
 
-fn matvec_bias_512_32(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-w : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-x : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-bias : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
-  spawn on(Topology::Arc) {
+pub fn matvec_bias_512_32(out : &mut Tensor<f32, [?, ?], Memory::HBM>,
+w : &Tensor<f32, [?, ?], Memory::HBM>,
+x : &Tensor<f32, [?, ?], Memory::HBM>,
+bias : &Tensor<f32, [?, ?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
     for i in 0..512 {
       let mut acc = 0.0;
       for j in 0..32 {
@@ -685,9 +685,9 @@ bias : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
 ///
 /// Spec section 4.3's calibration is `q_cal = q + up(down(h))`: the product is
 /// taken into a buffer of its own and the rotated query is added to it here.
-fn add_512(dst : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-src : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
-  spawn on(Topology::Arc) {
+pub fn add_512(dst : &mut Tensor<f32, [?, ?], Memory::HBM>,
+src : &Tensor<f32, [?, ?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
     for i in 0..512 {
       dst[i][0] = dst[i][0] + src[i][0];
     }
@@ -711,9 +711,9 @@ src : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
 /// Spec section 3 step 6 needs `exp(w[d])` once per key channel. The scan
 /// itself cannot call `device_exp` and still be split across threads, so the
 /// exponentials are taken here and the scan reads them.
-fn exp_into_512(dst : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-src : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
-  spawn on(Topology::Arc) {
+pub fn exp_into_512(dst : &mut Tensor<f32, [?, ?], Memory::HBM>,
+src : &Tensor<f32, [?, ?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
     for i in 0..D {
       dst[i][0] = device_exp(src[i][0]);
     }
@@ -726,15 +726,15 @@ src : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
 /// One thread per value column: `heads` blocks of `width` threads. The thread a
 /// pass runs on decides which column it owns, never the order of the sums, so
 /// this agrees with `dplr_scan` bit for bit.
-fn dplr_scan_512(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-state : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-r : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-k : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-value : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-kk : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-a_act : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-decay : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
-  spawn on(Topology::Arc) {
+pub fn dplr_scan_512(out : &mut Tensor<f32, [?, ?], Memory::HBM>,
+state : &mut Tensor<f32, [?, ?], Memory::HBM>,
+r : &Tensor<f32, [?, ?], Memory::HBM>,
+k : &Tensor<f32, [?, ?], Memory::HBM>,
+value : &Tensor<f32, [?, ?], Memory::HBM>,
+kk : &Tensor<f32, [?, ?], Memory::HBM>,
+a_act : &Tensor<f32, [?, ?], Memory::HBM>,
+decay : &Tensor<f32, [?, ?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
     for h in 0..HEADS {
       for m in 0..HEAD_WIDTH {
         let mut inner = 0.0;
@@ -759,11 +759,11 @@ decay : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
 }
 
 /// The token shift over `D`: spec section 3 step 1, `h + (h_prev - h) * gate`.
-fn token_shift_512(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-h : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-h_prev : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-gate : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
-  spawn on(Topology::Arc) {
+pub fn token_shift_512(out : &mut Tensor<f32, [?, ?], Memory::HBM>,
+h : &Tensor<f32, [?, ?], Memory::HBM>,
+h_prev : &Tensor<f32, [?, ?], Memory::HBM>,
+gate : &Tensor<f32, [?, ?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
     for i in 0..D {
       let now = h[i][0];
       out[i][0] = now + (h_prev[i][0] - now) * gate[i][0];
@@ -772,9 +772,9 @@ gate : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
 }
 
 /// `x[i][0] = x[i][0] + delta[i][0]` over `D`.
-fn add_inplace_512(x : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-delta : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
-  spawn on(Topology::Arc) {
+pub fn add_inplace_512(x : &mut Tensor<f32, [?, ?], Memory::HBM>,
+delta : &Tensor<f32, [?, ?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
     for i in 0..D {
       x[i][0] = x[i][0] + delta[i][0];
     }
@@ -782,9 +782,9 @@ delta : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
 }
 
 /// `dst[i][0] = src[i][0]` over `D`.
-fn copy_inplace_512(dst : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-src : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
-  spawn on(Topology::Arc) {
+pub fn copy_inplace_512(dst : &mut Tensor<f32, [?, ?], Memory::HBM>,
+src : &Tensor<f32, [?, ?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
     for i in 0..D {
       dst[i][0] = src[i][0];
     }
@@ -793,18 +793,18 @@ src : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
 
 /// `out[i][0] = scale * sigmoid(src[i][0])` over `D`, and over `G_RANK`
 /// (`scale_sigmoid_128`): the two widths step 2 and step 3 use.
-fn scale_sigmoid_512(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-src : &Tensor<f32, [?, ?], Memory::GPU_HBM>, scale : f32) -> void {
-  spawn on(Topology::Arc) {
+pub fn scale_sigmoid_512(out : &mut Tensor<f32, [?, ?], Memory::HBM>,
+src : &Tensor<f32, [?, ?], Memory::HBM>, scale : f32) -> void {
+  spawn on(Topology::Device) {
     for i in 0..D {
       out[i][0] = scale * device_sigmoid(src[i][0]);
     }
   }
 }
 
-fn scale_sigmoid_128(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-src : &Tensor<f32, [?, ?], Memory::GPU_HBM>, scale : f32) -> void {
-  spawn on(Topology::Arc) {
+pub fn scale_sigmoid_128(out : &mut Tensor<f32, [?, ?], Memory::HBM>,
+src : &Tensor<f32, [?, ?], Memory::HBM>, scale : f32) -> void {
+  spawn on(Topology::Device) {
     for i in 0..128 {
       out[i][0] = scale * device_sigmoid(src[i][0]);
     }
@@ -812,11 +812,11 @@ src : &Tensor<f32, [?, ?], Memory::GPU_HBM>, scale : f32) -> void {
 }
 
 /// `value_lerp` over `D`: spec section 3 step 4.
-fn value_lerp_512(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-value : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-v_first : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-gate : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
-  spawn on(Topology::Arc) {
+pub fn value_lerp_512(out : &mut Tensor<f32, [?, ?], Memory::HBM>,
+value : &Tensor<f32, [?, ?], Memory::HBM>,
+v_first : &Tensor<f32, [?, ?], Memory::HBM>,
+gate : &Tensor<f32, [?, ?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
     for i in 0..D {
       let v = value[i][0];
       let a = device_sigmoid(gate[i][0]);
@@ -826,11 +826,11 @@ gate : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
 }
 
 /// `key_update` over `D`: spec section 3 step 5.
-fn key_update_512(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-k : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-k_a : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-a_act : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
-  spawn on(Topology::Arc) {
+pub fn key_update_512(out : &mut Tensor<f32, [?, ?], Memory::HBM>,
+k : &Tensor<f32, [?, ?], Memory::HBM>,
+k_a : &Tensor<f32, [?, ?], Memory::HBM>,
+a_act : &Tensor<f32, [?, ?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
     for i in 0..D {
       out[i][0] = k[i][0] * ((1.0 - k_a[i][0]) + k_a[i][0] * a_act[i][0]);
     }
@@ -842,10 +842,10 @@ a_act : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
 ///
 /// Each head's sums stay in one thread, so the sums are taken in the same
 /// order as the generic form's.
-fn l2_normalise_scaled_8_64(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-k : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-k_k : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
-  spawn on(Topology::Arc) {
+fn l2_normalise_scaled_8_64(out : &mut Tensor<f32, [?, ?], Memory::HBM>,
+k : &Tensor<f32, [?, ?], Memory::HBM>,
+k_k : &Tensor<f32, [?, ?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
     for h in 0..HEADS {
       let mut squares = 0.0;
       for d in 0..HEAD_WIDTH {
@@ -866,11 +866,11 @@ k_k : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
   }
 }
 
-fn group_norm_8_64(out : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-src : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-weight : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-bias : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
-  spawn on(Topology::Arc) {
+fn group_norm_8_64(out : &mut Tensor<f32, [?, ?], Memory::HBM>,
+src : &Tensor<f32, [?, ?], Memory::HBM>,
+weight : &Tensor<f32, [?, ?], Memory::HBM>,
+bias : &Tensor<f32, [?, ?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
     for g in 0..HEADS {
       let mut mean = 0.0;
       for c in 0..HEAD_WIDTH {
@@ -892,14 +892,14 @@ bias : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
   }
 }
 
-fn output_correction_gate_8_64(y : &mut Tensor<f32, [?, ?], Memory::GPU_HBM>,
-gn : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-r : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-k : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-r_k : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-value : &Tensor<f32, [?, ?], Memory::GPU_HBM>,
-g : &Tensor<f32, [?, ?], Memory::GPU_HBM>) -> void {
-  spawn on(Topology::Arc) {
+fn output_correction_gate_8_64(y : &mut Tensor<f32, [?, ?], Memory::HBM>,
+gn : &Tensor<f32, [?, ?], Memory::HBM>,
+r : &Tensor<f32, [?, ?], Memory::HBM>,
+k : &Tensor<f32, [?, ?], Memory::HBM>,
+r_k : &Tensor<f32, [?, ?], Memory::HBM>,
+value : &Tensor<f32, [?, ?], Memory::HBM>,
+g : &Tensor<f32, [?, ?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
     for h in 0..HEADS {
       let mut correction = 0.0;
       for d in 0..HEAD_WIDTH {

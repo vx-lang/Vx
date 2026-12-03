@@ -20,17 +20,6 @@ import std::string;
 import std::io;
 import core::num;
 
-Memory GPU_HBM {
-  within: Memory::CPU_DRAM, capacity: 12 GiB, bandwidth: 560 GB/s, managed: cached
-}
-Topology Arc {
-  arch: spirv64,
-  memory: Memory::GPU_HBM,
-  visible: [Memory::GPU_HBM],
-  transfer Memory::CPU_DRAM -> Memory::GPU_HBM : 31.5 GB/s,
-  transfer Memory::GPU_HBM -> Memory::CPU_DRAM : 31.5 GB/s
-}
-
 /// Whether `got` is the hand-computed `want` to six decimal places.
 fn expect(what : *const i8, got : f32, want : f32) -> void {
   let diff = (got - want).abs();
@@ -75,11 +64,11 @@ fn main() -> i32 {
   gate[0][0] = 0.25;
   gate[1][0] = 0.5;
   gate[2][0] = 0.75;
-  let gh = transfer(h, Memory::GPU_HBM);
-  let ghp = transfer(hp, Memory::GPU_HBM);
-  let ggate = transfer(gate, Memory::GPU_HBM);
+  let gh = transfer(h, Memory::HBM);
+  let ghp = transfer(hp, Memory::HBM);
+  let ggate = transfer(gate, Memory::HBM);
   let mut gout = unsafe {
-    Tensor<f32, [?, ?], Memory::GPU_HBM>::uninit([3, 1])
+    Tensor<f32, [?, ?], Memory::HBM>::uninit([3, 1])
   };
   token_shift(&mut gout, &gh, &ghp, &ggate, 3);
   let out = transfer(gout, Memory::CPU_DRAM);
@@ -100,10 +89,10 @@ fn main() -> i32 {
   kk[1][0] = 1.0;
   kk[2][0] = 1.0;
   kk[3][0] = 2.0;
-  let gk = transfer(k, Memory::GPU_HBM);
-  let gkk = transfer(kk, Memory::GPU_HBM);
+  let gk = transfer(k, Memory::HBM);
+  let gkk = transfer(kk, Memory::HBM);
   let mut gnorm = unsafe {
-    Tensor<f32, [?, ?], Memory::GPU_HBM>::uninit([4, 1])
+    Tensor<f32, [?, ?], Memory::HBM>::uninit([4, 1])
   };
   l2_normalise_scaled(&mut gnorm, &gk, &gkk, 2, 2);
   let norm = transfer(gnorm, Memory::CPU_DRAM);
@@ -136,11 +125,11 @@ fn main() -> i32 {
   w[1][0] = 2.0;
   b[2][0] = 0.5;
   b[6][0] = 0.25;
-  let gx = transfer(x, Memory::GPU_HBM);
-  let gw = transfer(w, Memory::GPU_HBM);
-  let gb = transfer(b, Memory::GPU_HBM);
+  let gx = transfer(x, Memory::HBM);
+  let gw = transfer(w, Memory::HBM);
+  let gb = transfer(b, Memory::HBM);
   let mut ggn = unsafe {
-    Tensor<f32, [?, ?], Memory::GPU_HBM>::uninit([8, 1])
+    Tensor<f32, [?, ?], Memory::HBM>::uninit([8, 1])
   };
   group_norm(&mut ggn, &gx, &gw, &gb, 2, 4);
   let gn = transfer(ggn, Memory::CPU_DRAM);
@@ -175,12 +164,12 @@ fn main() -> i32 {
     uv[i][0] = sv[i][0];
     dv[i][0] = sv[i][0];
   }
-  let mut gs = transfer(sv, Memory::GPU_HBM);
-  let mut gt = transfer(tv, Memory::GPU_HBM);
-  let mut gu = transfer(uv, Memory::GPU_HBM);
-  let mut gd = transfer(dv, Memory::GPU_HBM);
+  let mut gs = transfer(sv, Memory::HBM);
+  let mut gt = transfer(tv, Memory::HBM);
+  let mut gu = transfer(uv, Memory::HBM);
+  let mut gd = transfer(dv, Memory::HBM);
   let mut gs_out = unsafe {
-    Tensor<f32, [?, ?], Memory::GPU_HBM>::uninit([4, 1])
+    Tensor<f32, [?, ?], Memory::HBM>::uninit([4, 1])
   };
   scale_sigmoid(&mut gs_out, &gs, 4, 1.0);
   let s_back = transfer(gs_out, Memory::CPU_DRAM);
@@ -189,7 +178,7 @@ fn main() -> i32 {
   expect_at("sigmoid", &s_back, 2, 0, 0.26894142);
   expect_at("sigmoid", &s_back, 3, 0, 0.88079708);
   let mut gd_out = unsafe {
-    Tensor<f32, [?, ?], Memory::GPU_HBM>::uninit([4, 1])
+    Tensor<f32, [?, ?], Memory::HBM>::uninit([4, 1])
   };
   scale_sigmoid(&mut gd_out, &gd, 4, -0.60653066);
   let d_back = transfer(gd_out, Memory::CPU_DRAM);
@@ -227,9 +216,9 @@ fn main() -> i32 {
   kk2[1][1] = 0.0;
   kk2[1][2] = 1.0;
   kk2[1][3] = 1.0;
-  let gq = transfer(q, Memory::GPU_HBM);
-  let gk2 = transfer(kk2, Memory::GPU_HBM);
-  let mut gl = unsafe { Tensor<f32, [?, ?], Memory::GPU_HBM>::uninit([2, 2]) };
+  let gq = transfer(q, Memory::HBM);
+  let gk2 = transfer(kk2, Memory::HBM);
+  let mut gl = unsafe { Tensor<f32, [?, ?], Memory::HBM>::uninit([2, 2]) };
   hils_logits(&mut gl, &gq, &gk2, 2, 2, 2, 0.125);
   let l = transfer(gl, Memory::CPU_DRAM);
   expect_at("hils_logits", &l, 0, 0, 0.125);
@@ -257,16 +246,16 @@ fn main() -> i32 {
   lg[0][5] = 0.25;
   sc[0][0] = 0.75;
   sc[0][1] = 0.5;
-  let glg = transfer(lg, Memory::GPU_HBM);
-  let gsc = transfer(sc, Memory::GPU_HBM);
+  let glg = transfer(lg, Memory::HBM);
+  let gsc = transfer(sc, Memory::HBM);
   let mut gwc = unsafe {
-    Tensor<f32, [?, ?], Memory::GPU_HBM>::uninit([1, 4])
+    Tensor<f32, [?, ?], Memory::HBM>::uninit([1, 4])
   };
   let mut gww = unsafe {
-    Tensor<f32, [?, ?], Memory::GPU_HBM>::uninit([1, 2])
+    Tensor<f32, [?, ?], Memory::HBM>::uninit([1, 2])
   };
   let mut gsh = unsafe {
-    Tensor<f32, [?, ?], Memory::GPU_HBM>::uninit([1, 1])
+    Tensor<f32, [?, ?], Memory::HBM>::uninit([1, 1])
   };
   hils_weights(&mut gwc, &mut gww, &mut gsh, &glg, &gsc, 1, 2, 2, 2);
   let wc = transfer(gwc, Memory::CPU_DRAM);
@@ -300,14 +289,14 @@ fn main() -> i32 {
   mx[2][0] = 2.0;
   mb[0][0] = 0.5;
   mb[1][0] = -1.0;
-  let gmw = transfer(mw, Memory::GPU_HBM);
-  let gmx = transfer(mx, Memory::GPU_HBM);
-  let gmb = transfer(mb, Memory::GPU_HBM);
+  let gmw = transfer(mw, Memory::HBM);
+  let gmx = transfer(mx, Memory::HBM);
+  let gmb = transfer(mb, Memory::HBM);
   let mut gmy = unsafe {
-    Tensor<f32, [?, ?], Memory::GPU_HBM>::uninit([2, 1])
+    Tensor<f32, [?, ?], Memory::HBM>::uninit([2, 1])
   };
   let mut gmz = unsafe {
-    Tensor<f32, [?, ?], Memory::GPU_HBM>::uninit([2, 1])
+    Tensor<f32, [?, ?], Memory::HBM>::uninit([2, 1])
   };
   matvec(&mut gmy, &gmw, &gmx, 2, 3);
   matvec_bias(&mut gmz, &gmw, &gmx, &gmb, 2, 3);
@@ -330,11 +319,11 @@ fn main() -> i32 {
   lf[1][0] = 6.0;
   lg2[0][0] = 0.0;
   lg2[1][0] = 100.0;
-  let glv = transfer(lv, Memory::GPU_HBM);
-  let glf = transfer(lf, Memory::GPU_HBM);
-  let glg2 = transfer(lg2, Memory::GPU_HBM);
+  let glv = transfer(lv, Memory::HBM);
+  let glf = transfer(lf, Memory::HBM);
+  let glg2 = transfer(lg2, Memory::HBM);
   let mut glo = unsafe {
-    Tensor<f32, [?, ?], Memory::GPU_HBM>::uninit([2, 1])
+    Tensor<f32, [?, ?], Memory::HBM>::uninit([2, 1])
   };
   value_lerp(&mut glo, &glv, &glf, &glg2, 2);
   let lo = transfer(glo, Memory::CPU_DRAM);
@@ -353,11 +342,11 @@ fn main() -> i32 {
   uka[1][0] = 0.0;
   uaa[0][0] = 0.5;
   uaa[1][0] = 0.25;
-  let guk = transfer(uk, Memory::GPU_HBM);
-  let guka = transfer(uka, Memory::GPU_HBM);
-  let guaa = transfer(uaa, Memory::GPU_HBM);
+  let guk = transfer(uk, Memory::HBM);
+  let guka = transfer(uka, Memory::HBM);
+  let guaa = transfer(uaa, Memory::HBM);
   let mut gup = unsafe {
-    Tensor<f32, [?, ?], Memory::GPU_HBM>::uninit([2, 1])
+    Tensor<f32, [?, ?], Memory::HBM>::uninit([2, 1])
   };
   key_update(&mut gup, &guk, &guka, &guaa, 2);
   let uk_back = transfer(gup, Memory::CPU_DRAM);
@@ -401,15 +390,15 @@ fn main() -> i32 {
   dact[1][0] = 0.5;
   dw[0][0] = 0.0;
   dw[1][0] = 0.5;
-  let mut gds = transfer(ds, Memory::GPU_HBM);
-  let gdr = transfer(dr, Memory::GPU_HBM);
-  let gdkv = transfer(dkv, Memory::GPU_HBM);
-  let gdvv = transfer(dvv, Memory::GPU_HBM);
-  let gdkk = transfer(dkk, Memory::GPU_HBM);
-  let gdact = transfer(dact, Memory::GPU_HBM);
-  let gdw = transfer(dw, Memory::GPU_HBM);
+  let mut gds = transfer(ds, Memory::HBM);
+  let gdr = transfer(dr, Memory::HBM);
+  let gdkv = transfer(dkv, Memory::HBM);
+  let gdvv = transfer(dvv, Memory::HBM);
+  let gdkk = transfer(dkk, Memory::HBM);
+  let gdact = transfer(dact, Memory::HBM);
+  let gdw = transfer(dw, Memory::HBM);
   let mut gdo = unsafe {
-    Tensor<f32, [?, ?], Memory::GPU_HBM>::uninit([2, 1])
+    Tensor<f32, [?, ?], Memory::HBM>::uninit([2, 1])
   };
   dplr_scan(&mut gdo, &mut gds, &gdr, &gdkv, &gdvv, &gdkk, &gdact, &gdw, 1, 2, 2);
   let do_back = transfer(gdo, Memory::CPU_DRAM);
@@ -452,14 +441,14 @@ fn main() -> i32 {
   cg[1][0] = -1.0;
   cg[2][0] = 0.5;
   cg[3][0] = 2.0;
-  let gcgn = transfer(cgn, Memory::GPU_HBM);
-  let gcr = transfer(cr, Memory::GPU_HBM);
-  let gck = transfer(ck, Memory::GPU_HBM);
-  let gcv = transfer(cv, Memory::GPU_HBM);
-  let gcrk = transfer(crk, Memory::GPU_HBM);
-  let gcg = transfer(cg, Memory::GPU_HBM);
+  let gcgn = transfer(cgn, Memory::HBM);
+  let gcr = transfer(cr, Memory::HBM);
+  let gck = transfer(ck, Memory::HBM);
+  let gcv = transfer(cv, Memory::HBM);
+  let gcrk = transfer(crk, Memory::HBM);
+  let gcg = transfer(cg, Memory::HBM);
   let mut gcy = unsafe {
-    Tensor<f32, [?, ?], Memory::GPU_HBM>::uninit([4, 1])
+    Tensor<f32, [?, ?], Memory::HBM>::uninit([4, 1])
   };
   output_correction_gate(&mut gcy, &gcgn, &gcr, &gck, &gcrk, &gcv, &gcg, 2, 2);
   let cy = transfer(gcy, Memory::CPU_DRAM);
