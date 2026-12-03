@@ -1490,7 +1490,8 @@ impl<'c> MeliorGenerator<'c> {
         let mut seen_externs = std::collections::HashSet::new();
         let mut unique_externs = Vec::new();
         for ext in all_externs {
-            let sig = format!("{}: {:?}", ext.name, ext.params);
+            let types: Vec<_> = ext.params.iter().map(|(_, ty)| ty).collect();
+            let sig = format!("{}: {:?}", ext.name, types);
             if seen_externs.insert(sig) {
                 unique_externs.push(ext);
             }
