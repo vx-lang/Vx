@@ -214,6 +214,7 @@ pub(crate) type LargestEnd = (Span, i128, ElementType);
 /// loop. If it then holds, the loops get the most passes that it allows, and the program checks
 /// each one at launch. Fewer passes only let more arithmetic fit its type: two indices that are
 /// the same in two passes stay the same, so a race stays an error.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn across_loop_race(
     f: &ForLoopStmt,
     level: &str,
