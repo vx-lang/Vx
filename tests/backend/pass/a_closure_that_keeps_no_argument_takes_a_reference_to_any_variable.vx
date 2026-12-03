@@ -1,0 +1,72 @@
+//===- a_closure_that_keeps_no_argument_takes_a_reference_to_any_variable.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A closure keeps a copy of each variable it uses, and a `&mut` to each one that it changes.
+// When none of those can hold a reference, a call cannot keep its argument. So the argument
+// can point at a variable of an inner block, or into a vec that changes after the call.
+import std::vec;
+
+fn reads_a_copy() -> i64 {
+  let base : i64 = 1;
+  let add = | s : &i64 | *s + base;
+  let mut total : i64 = 0;
+  if true {
+    let n : i64 = 3;
+    total = add(&n);
+  }
+  return total;
+}
+
+fn writes_through_a_held_mut() -> i64 {
+  let mut total : i64 = 0;
+  let t : &mut i64 = &mut total;
+  let add = | s : &i64 | {
+    *t = *t + *s;
+  };
+  if true {
+    let n : i64 = 5;
+    add(&n);
+  }
+  let m : i64 = 2;
+  add(&m);
+  return total;
+}
+
+fn reads_an_element_then_the_vec_grows() -> i64 {
+  let base : i64 = 1;
+  let add = | s : &i64 | *s + base;
+  let mut v : Vec<i64> = Vec::new();
+  v.push(4);
+  let a : i64 = add(v.get_ref(0));
+  v.push(5);
+  let x : i64 = 2;
+  return a + add(&x) + *v.get_ref(1);
+}
+
+fn reads_a_vec_through_a_shared_reference() -> i64 {
+  let mut v : Vec<i64> = Vec::new();
+  v.push(6);
+  let add = | s : &i64 | *s + *v.get_ref(0);
+  let mut total : i64 = 0;
+  if true {
+    let n : i64 = 3;
+    total = add(&n);
+  }
+  return total;
+}
+
+fn main() -> i32 {
+  // EXPECT: 4
+  println!("{}", reads_a_copy());
+  // EXPECT: 7
+  println!("{}", writes_through_a_held_mut());
+  // EXPECT: 13
+  println!("{}", reads_an_element_then_the_vec_grows());
+  // EXPECT: 9
+  println!("{}", reads_a_vec_through_a_shared_reference());
+  return 0;
+}
