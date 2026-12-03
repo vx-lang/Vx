@@ -1,3 +1,10 @@
+--===- SyntaxSamples.lean - Vx Lean frontend -------------------*- Lean -*-===--
+--
+-- Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE for license information.
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+--===----------------------------------------------------------------------===--
 /-
 A Vx module that uses every constructor of the syntax tree. `tests/syntax_check.py` prints it and
 checks that `vxc` parses it, so a change of the Vx grammar that breaks the printer fails a test.

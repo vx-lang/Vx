@@ -1,3 +1,10 @@
+--===- VxAST.lean - Vx Lean frontend ---------------------------*- Lean -*-===--
+--
+-- Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE for license information.
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+--===----------------------------------------------------------------------===--
 /-
 A syntax tree for the Vx that vxlc generates.
 

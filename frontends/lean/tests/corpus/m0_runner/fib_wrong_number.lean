@@ -1,3 +1,10 @@
+--===- fib_wrong_number.lean - Vx Lean frontend ----------------*- Lean -*-===--
+--
+-- Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE for license information.
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+--===----------------------------------------------------------------------===--
 -- vxlc-fixture: fib_wrong_number
 -- vxlc-expect: differ
 -- The same program as fib.lean. The Vx side prints `fib 91` where this program prints `fib 90`,

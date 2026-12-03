@@ -1,3 +1,10 @@
+--===- Fixtures.lean - Vx Lean frontend ------------------------*- Lean -*-===--
+--
+-- Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE for license information.
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+--===----------------------------------------------------------------------===--
 /-
 Syntax trees written by hand. They test the printer and the build before vxlc translates Lean
 code (#4508). Each one matches a test in `tests/corpus/m0_runner/`.

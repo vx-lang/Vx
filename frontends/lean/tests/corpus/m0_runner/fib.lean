@@ -1,3 +1,10 @@
+--===- fib.lean - Vx Lean frontend -----------------------------*- Lean -*-===--
+--
+-- Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE for license information.
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+--===----------------------------------------------------------------------===--
 -- vxlc-fixture: fib
 -- An iterative Fibonacci on UInt64. vxlc does not translate Lean code yet, so the Vx side is the
 -- syntax tree `fib` of Vxlc/Fixtures.lean, written by hand. `fib 100` does not fit in a UInt64,
