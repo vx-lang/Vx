@@ -462,15 +462,16 @@ fn a_struct_literal_whose_number_field_borrows_the_vec() -> i32 {
 fn an_if_condition_that_borrows_the_vec() -> i64 {
   let mut v = one();
   let zero = 0i64;
+  let z : &i64 = &zero;
   let mut h = Holder {
     r : &zero
   };
   for i in 0..3 {
     v.push(6i64);
     keep(&mut h, if has_items(&v) {
-      &zero
+      z
     } else {
-      &zero
+      z
     });
   }
   return *h.r;
