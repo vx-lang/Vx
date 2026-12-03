@@ -863,11 +863,36 @@ pub struct TargetSpec {
 impl TargetSpec {
     /// The base features joined with the declared ones, or `None` when there are none.
     ///
-    /// A feature the user wrote bare becomes `+f`; one already carrying `+` or `-`
-    /// (LLVM also takes negative features) goes through unchanged.
-    fn merge_features(base: &[&str], declared: &[String]) -> Option<String> {
+    /// A feature the user wrote bare becomes `+f`; one already carrying `+` goes
+    /// through unchanged. A negative goes through too, unless it names a base
+    /// feature of an arch that carries an ABI: there the refusal is the point.
+    fn merge_features(
+        base: &[&str],
+        declared: &[String],
+        abi: Option<&'static str>,
+    ) -> Result<Option<String>, String> {
         let mut combined: Vec<String> = base.iter().map(|s| (*s).to_string()).collect();
         for feat in declared {
+            // The base features are what the ABI presupposes: removing one changes the
+            // machine the ABI was written for, and LLVM would then silently ignore the
+            // ABI (`lp64d` without `+d`) and pass doubles in the wrong registers. A
+            // negative of a base feature is a different host file, not a tweak.
+            // The base features are what the ABI presupposes: removing one changes the
+            // machine the ABI was written for, and LLVM would then silently ignore the
+            // ABI (`lp64d` without `+d`) and pass doubles in the wrong registers. A
+            // negative of a base feature is a different host file, not a tweak.
+            if let (Some(abi_name), Some(stripped)) = (abi, feat.strip_prefix('-')) {
+                // The base entries carry their `+`: "+d", not "d".
+                let negated = format!("+{stripped}");
+                if base.contains(&negated.as_str()) {
+                    return Err(format!(
+                        "`features:` refuses '{feat}': the declared host builds for the \
+                         {abi_name} ABI, which presupposes the base features {}; a machine \
+                         without {stripped} is not the host this file declares",
+                        base.join(","),
+                    ));
+                }
+            }
             let normalized = if feat.starts_with('+') || feat.starts_with('-') {
                 feat.clone()
             } else {
@@ -877,7 +902,7 @@ impl TargetSpec {
                 combined.push(normalized);
             }
         }
-        (!combined.is_empty()).then(|| combined.join(","))
+        Ok((!combined.is_empty()).then(|| combined.join(",")))
     }
 
     /// The spec of the machine a host file declares: its `arch:`, an optional `isa:`
@@ -903,7 +928,7 @@ impl TargetSpec {
             triple,
             data_layout,
             cpu: isa.map(String::from),
-            features: Self::merge_features(base_features, features),
+            features: Self::merge_features(base_features, features, abi)?,
             abi,
         })
     }
@@ -2121,6 +2146,35 @@ mod tests {
         .expect("riscv64 is declared");
         assert_eq!(spec.cpu.as_deref(), Some("rva23u64"));
         assert_eq!(spec.features.as_deref(), Some("+m,+a,+f,+d,+c,+v,+zfh"));
+    }
+
+    /// A negative of a base feature is a different machine, not a tweak: LLVM would
+    /// silently ignore the lp64d ABI it cannot honor and pass doubles in the wrong
+    /// registers. The refusal names the ABI, which is what presupposes the feature.
+    #[test]
+    fn from_declared_refuses_a_negative_base_feature() {
+        let err = TargetSpec::from_declared("riscv64", None, &["-d".to_string()])
+            .expect_err("-d is a base feature of riscv64");
+        assert!(err.contains("lp64d"), "{err}");
+        assert!(err.contains("'-d'"), "{err}");
+    }
+
+    /// A negative of an extension is a weaker machine of the same family, and stays
+    /// legal: RV64GC without V is a real one.
+    #[test]
+    fn from_declared_passes_a_negative_extension_through() {
+        let spec = TargetSpec::from_declared("riscv64", None, &["-v".to_string()])
+            .expect("-v is not a base feature of riscv64");
+        assert_eq!(spec.features.as_deref(), Some("+m,+a,+f,+d,+c,-v"));
+    }
+
+    /// x86_64 and aarch64 name no ABI, so their declared features carry no gate: a
+    /// negative goes through, as it always has.
+    #[test]
+    fn from_declared_passes_a_negative_on_an_arch_without_an_abi() {
+        let spec = TargetSpec::from_declared("x86_64", None, &["-avx512bf16".to_string()])
+            .expect("x86_64 has no ABI gate");
+        assert_eq!(spec.features.as_deref(), Some("-avx512bf16"));
     }
 
     /// Declared x86_64 and aarch64 carry nothing extra: no CPU, no features, no ABI,
