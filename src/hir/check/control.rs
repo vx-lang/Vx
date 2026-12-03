@@ -2449,6 +2449,8 @@ fn prefer_last_branch_name(firsts: &[HashMap<Place, Symbol>]) -> HashMap<Place, 
     names
 }
 
+/// Gives each place's old value before the branches one shared `$old_N` name across all branches.
+/// Picks the last branch's name so an inner `else if` chain moves its learned facts without a copy.
 fn unify_branch_old_values<'a>(
     start: &'a BranchStart,
     ends: &mut [BranchEnd],
@@ -2568,6 +2570,16 @@ impl BranchOldValues<'_> {
     }
 }
 
+/// Joins the prover's facts from branches that reach the code after them.
+///
+/// - A fact that no branch changed, or that every branch renamed to the same `$old_N`, stays as one
+///   top-level fact.
+/// - A fact that some branches renamed and others kept stays as one renamed fact, and each keeping
+///   branch adds `place == $old_N`.
+/// - When a branch ends a fact (for example through `&mut`), a fact changed in one branch keeps
+///   that version at the top level and the original in other branches. A fact changed in several
+///   branches moves into each branch's disjunct.
+/// - Facts learned inside each branch combine into one `or` fact ("one branch or another").
 fn join_facts_of_branches(
     start: &BranchStart,
     mut ends: Vec<BranchEnd>,
