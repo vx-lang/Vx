@@ -12,17 +12,29 @@ solver must be the answer of z3, and vxc and z3 must accept the values of each `
 
 `VX_SOLVER_QUERIES=<folder>` makes vxc write each query of the prover to `<folder>/<hash>.smt2`.
 It also adds one line for each call to `<folder>/calls.txt`: the hash, the answer of z3, and the
-microseconds that z3 took. With `VX_SOLVER=vx`, the solver written in Vx answers each `QF_LIA`
-query, so make the sample without it. A script then copies a sample of the `QF_LIA` queries to this
-folder:
+microseconds that z3 took. With `VX_SOLVER=both`, the line also has the answer of the solver
+written in Vx and its microseconds. Its answer is `rejected` when it does not pass the check of
+vxc. With `VX_SOLVER=vx`, the solver written in Vx answers each query, so make the sample without
+it. A script then copies a sample of the `QF_LIA` queries to this folder,
+and a sample of the `QF_NIA` queries to its folder `nonlinear/`:
 
 ```bash
 VX_SOLVER_QUERIES=/tmp/queries cargo test
 python3 scripts/tools/sample_solver_queries.py /tmp/queries tests/solver/queries
+python3 scripts/tools/sample_solver_queries.py /tmp/queries tests/solver/queries/nonlinear \
+    --logic QF_NIA --per-answer 10
 ```
 
-The sample is the first 20 queries by name for each answer, and the 5 largest queries. The script
-removes the old sample first.
+The sample of `QF_LIA` queries is the first 20 queries by name for each answer, and the 5 largest
+queries. The sample of `QF_NIA` queries is each `unsat` query and the 10 smallest `sat` queries,
+because a large nonlinear query can take seconds. The script removes the old sample first.
+
+## Nonlinear queries
+
+The folder `nonlinear/` has 13 `QF_NIA` queries: 3 `unsat` and 10 `sat`. The step limit of each is
+20,000, as in the prover, in place of the 1000000 of z3. So a slower search that needs more steps
+than the prover allows answers `unknown`, and the test fails. Two of the `unsat` proofs have product
+lemmas.
 
 ## Slow queries
 

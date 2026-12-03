@@ -880,6 +880,9 @@ fn rename_free_in_expr(e: &mut Expr, from: &str, to: &str) {
             false
         }
         Expr::UnsafeBlock(b) => {
+            for n in b.takes.iter_mut().filter(|n| n.as_ref() == from) {
+                *n = to.into();
+            }
             if !rename_free_in_stmts(&mut b.stmts, from, to) {
                 if let Some(r) = &mut b.ret {
                     rename_free_in_expr(r, from, to);

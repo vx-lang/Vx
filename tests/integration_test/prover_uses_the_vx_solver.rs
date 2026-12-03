@@ -6,9 +6,10 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// With VX_SOLVER=vx, the prover sends each linear integer query (QF_LIA) of a contract to the
-// solver written in Vx, and vxc checks each answer. A nonlinear query (QF_NIA) still goes to z3.
-// The errors are the errors that z3 gives. A library that gives a false answer proves nothing.
+// With VX_SOLVER=vx, the prover sends each query of a contract to the solver written in Vx, and
+// vxc checks each answer. The queries are linear (QF_LIA), or nonlinear (QF_NIA) when a contract
+// multiplies or divides two unknown values. The errors are the errors that z3 gives. A library
+// that gives a false answer proves nothing.
 //
 // The library comes from scripts/build_solver_library.sh, which CI and the commit hook run after
 // cargo build.
@@ -18,8 +19,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// `add_one` keeps its contract. `same` breaks it. The contract of `product` multiplies two
-/// unknown values, so its query is nonlinear, and it breaks the contract for x = y = 10.
+/// `add_one`, `area` and `remainder` keep their contracts. `same` and `product` break theirs.
+/// `area`, `product` and `remainder` multiply or divide two unknown values, so their queries are
+/// nonlinear. `product` breaks its contract for x = y = 10.
 const PROGRAM: &str = "fn add_one(x : i32) -> i32
   requires x < 100
   ensures return > x
@@ -40,8 +42,22 @@ fn product(x : i32, y : i32) -> i32
   return x * y;
 }
 
+fn area(w : i32, h : i32) -> i32
+  requires 0 <= w && w <= 1000 && 0 <= h && h <= 1000
+  ensures return >= 0
+{
+  return w * h;
+}
+
+fn remainder(x : i32, n : i32) -> i32
+  requires x >= 0 && n > 0
+  ensures return >= 0 && return < n
+{
+  return x % n;
+}
+
 fn main() -> i32 {
-  print!(\"{}\\n\", add_one(1) + same(1) + product(2, 3));
+  print!(\"{}\\n\", add_one(1) + same(1) + product(2, 3) + area(2, 3) + remainder(7, 3));
   return 0;
 }
 ";
@@ -121,20 +137,35 @@ fn the_vx_solver_gives_the_errors_of_z3() {
             .iter()
             .any(|e| e.contains("E8001") && e.contains(&format!("'{name}'")))
     };
-    assert!(
-        !names(&from_z3, "add_one") && names(&from_z3, "same") && names(&from_z3, "product"),
-        "{from_z3:#?}"
-    );
+    for kept in ["add_one", "area", "remainder"] {
+        assert!(!names(&from_z3, kept), "{kept}: {from_z3:#?}");
+    }
+    for broken in ["same", "product"] {
+        assert!(names(&from_z3, broken), "{broken}: {from_z3:#?}");
+    }
     assert_eq!(from_vx, from_z3);
 
-    // Each linear query went to the solver written in Vx, with a proof for each `unsat`. The
-    // nonlinear query went to z3.
-    let vx = "(set-option :produce-proofs true) (set-option :rlimit 10000) (set-logic QF_LIA)";
-    let z3 = "(set-option :rlimit 1000000) (set-logic QF_NIA)";
+    // Each query went to the solver written in Vx, with a proof for each `unsat`: the linear ones
+    // and the nonlinear ones.
+    let header = |limit: u32, logic: &str| {
+        format!(
+            "(set-option :produce-proofs true) (set-option :rlimit {limit}) (set-logic {logic})"
+        )
+    };
+    let (linear, nonlinear) = (header(10_000, "QF_LIA"), header(20_000, "QF_NIA"));
     let sent = headers(&dir.path().join("vx"));
-    assert!(sent.iter().any(|h| h == z3), "{sent:#?}");
-    assert!(sent.iter().all(|h| h == vx || h == z3), "{sent:#?}");
-    assert!(sent.iter().filter(|h| *h == vx).count() >= 2, "{sent:#?}");
+    assert!(
+        sent.iter().all(|h| *h == linear || *h == nonlinear),
+        "{sent:#?}"
+    );
+    assert!(
+        sent.iter().filter(|h| **h == linear).count() >= 2,
+        "{sent:#?}"
+    );
+    assert!(
+        sent.iter().filter(|h| **h == nonlinear).count() >= 3,
+        "{sent:#?}"
+    );
 }
 
 /// A library with the functions of runtime/vx_solver.vx that gives `answer` to each `check-sat`,
@@ -188,7 +219,7 @@ fn a_false_answer_of_the_library_proves_nothing() {
     // does not pass the check, so no contract is proved, also `add_one`, which holds.
     let unsat = false_library(dir.path(), "unsat");
     let errors = check(dir.path(), "vx", &unsat, &dir.path().join("unsat"));
-    for name in ["add_one", "same"] {
+    for name in ["add_one", "same", "area", "remainder"] {
         assert!(
             errors
                 .iter()
@@ -208,5 +239,53 @@ fn a_false_answer_of_the_library_proves_nothing() {
     assert!(
         errors.iter().any(|e| e.contains("values do not pass")),
         "{errors:#?}"
+    );
+}
+
+#[test]
+fn both_solvers_give_the_errors_of_z3_and_report_a_false_answer() {
+    let dir = tempfile::tempdir().expect("failed to make a folder");
+    let lib = library();
+    let from_z3 = check(dir.path(), "z3", &lib, &dir.path().join("z3"));
+
+    // With the true library, the two solvers agree, so vxc prints the errors of z3 and no more.
+    // Each line of calls.txt has the answer of z3 and its time, and then the answer of the solver
+    // written in Vx and its time. The two answers are the same.
+    let from_both = check(dir.path(), "both", &lib, &dir.path().join("both"));
+    assert_eq!(from_both, from_z3);
+    let calls = std::fs::read_to_string(dir.path().join("both").join("calls.txt"))
+        .expect("failed to read calls.txt");
+    assert!(calls.lines().count() >= 5, "{calls}");
+    for line in calls.lines() {
+        let words: Vec<&str> = line.split(' ').collect();
+        assert_eq!(words.len(), 5, "{line}");
+        assert_eq!(words[1], words[3], "{line}");
+    }
+
+    // This library answers unsat to each query, with a proof that does not pass. The errors are
+    // still the errors of z3, and vxc reports the false answers.
+    let unsat = false_library(dir.path(), "unsat");
+    let printed = check(dir.path(), "both", &unsat, &dir.path().join("unsat"));
+    let errors = |lines: &[String]| -> Vec<String> {
+        lines
+            .iter()
+            .filter(|l| l.starts_with("Error["))
+            .cloned()
+            .collect()
+    };
+    assert_eq!(errors(&printed), errors(&from_z3));
+    assert!(
+        printed
+            .iter()
+            .any(|l| l.contains("the prover did not pass the check of vxc")),
+        "{printed:#?}"
+    );
+    // VX_SOLVER_QUERIES names a folder, so vxc also writes each report there, with its query.
+    let reports = std::fs::read_to_string(dir.path().join("unsat").join("disagreements.txt"))
+        .expect("failed to read disagreements.txt");
+    assert!(
+        reports.contains("the prover did not pass the check of vxc")
+            && reports.contains("(assert "),
+        "{reports}"
     );
 }

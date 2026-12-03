@@ -1053,10 +1053,9 @@ impl Simplex {
       vars.push(self.basic.get(r));
       cs.push(Rational::from_i64(-1i64));
       for j in 0..self.num_vars() {
-        let a = self.coeff(r, j);
-        if !a.is_zero() {
+        if !self.rows.get_ref(r).get_ref(j).is_zero() {
           vars.push(j);
-          cs.push(a);
+          cs.push(self.coeff(r, j));
         }
       }
       if self.gcd_split_of(n, &vars, &cs) {
@@ -1102,17 +1101,30 @@ impl Simplex {
       }
     }
     let one = Rational::from_i64(1i64);
-    for k in -1..free_vars.len() {
-      let mut g = Rational::zero();
-      let mut t_vars = Vec<i32>::new();
-      let mut t_cs = Vec<Rational>::new();
-      for i in 0..free_vars.len() {
-        if i != k {
-          g = gcd_of(&g, free_cs.get_ref(i));
-          t_vars.push(free_vars.get(i));
-          t_cs.push(free_cs.get_ref(i).clone());
-        }
-      }
+    // `before[i]` is the GCD of the coefficients before `i`, and `after[i]` of those from `i` on.
+    // So the GCD of all but `k` is the GCD of `before[k]` and `after[k + 1]`.
+    let m = free_vars.len();
+    let mut before = Vec<Rational>::new();
+    before.push(Rational::zero());
+    for i in 0..m {
+      let next = gcd_of(before.get_ref(i), free_cs.get_ref(i));
+      before.push(next);
+    }
+    let mut after = Vec<Rational>::new();
+    for _i in 0..(m + 1) {
+      after.push(Rational::zero());
+    }
+    for i in 0..m {
+      let at = m - 1 - i;
+      let next = gcd_of(after.get_ref(at + 1), free_cs.get_ref(at));
+      after.set(at, next);
+    }
+    for k in -1..m {
+      let g = if k < 0 {
+        before.get_ref(m).clone()
+      } else {
+        gcd_of(before.get_ref(k), after.get_ref(k + 1))
+      };
       let mut lo = f.negate();
       let mut hi = f.negate();
       let mut usable = !g.is_zero() && g.cmp(&one) == Ordering::Greater;
@@ -1132,6 +1144,14 @@ impl Simplex {
         }
       }
       if usable && round_up(&lo, &g, false).cmp(&hi) == Ordering::Greater {
+        let mut t_vars = Vec<i32>::new();
+        let mut t_cs = Vec<Rational>::new();
+        for i in 0..m {
+          if i != k {
+            t_vars.push(free_vars.get(i));
+            t_cs.push(free_cs.get_ref(i).clone());
+          }
+        }
         let t = self.add_search_row(&t_vars, &t_cs);
         self.make_split(n, t, &lo.sub(&one), true);
         return true;

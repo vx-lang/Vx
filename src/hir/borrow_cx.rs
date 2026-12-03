@@ -96,6 +96,10 @@ pub(crate) struct BorrowCx {
     pub(crate) view_owners_by_let: HashMap<crate::syntax::Span, Vec<String>>,
     /// The calls whose arguments the checker is checking now, innermost last.
     pub(crate) held_by_calls: Vec<HeldByCall>,
+    /// For each call whose operands the checker is checking now, innermost last: the
+    /// variables that the call uses after the current operand. Those are the later arguments,
+    /// the receiver and the function that the call calls.
+    pub(crate) used_later_by_calls: Vec<HashSet<String>>,
 }
 
 /// What a call uses after its arguments run, so an argument must not assign it. Each place is
@@ -172,6 +176,7 @@ impl Default for BorrowCx {
             const_views: HashSet::new(),
             view_owners_by_let: HashMap::new(),
             held_by_calls: Vec::new(),
+            used_later_by_calls: Vec::new(),
             shadowed: Vec::new(),
             borrowers_ever: HashMap::new(),
             drops: Default::default(),
@@ -355,6 +360,15 @@ impl BorrowCx {
             .unwrap_or(&[])
     }
 
+    /// Whether a call that the checker is checking now uses `borrower` after the operand being
+    /// checked. The statement uses it then, even when no later statement does.
+    fn used_later_in_a_call(&self, borrower: &str) -> bool {
+        let name = borrower.split_once('/').map_or(borrower, |(name, _)| name);
+        self.used_later_by_calls
+            .iter()
+            .any(|names| names.contains(name))
+    }
+
     /// NLL dead-borrow cleanup for `base`. Private — folded into `live_borrows` so it is never skipped.
     fn sweep(&mut self, base: &str) {
         let Some(borrows) = self.active_borrows.get(base) else {
@@ -363,6 +377,7 @@ impl BorrowCx {
         let dead: Vec<bool> = borrows
             .iter()
             .map(|b| match (&b.borrower_name, b.carried_from) {
+                (Some(borrower), _) if self.used_later_in_a_call(borrower) => false,
                 (Some(borrower), Some(root)) => !self.carried_borrow_live(borrower, root),
                 (Some(borrower), None) => !self.is_variable_used_after(borrower),
                 (None, _) => false,

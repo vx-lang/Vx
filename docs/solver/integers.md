@@ -1,26 +1,24 @@
 # std::algo::smt: integer queries
 
-`std::algo::smt` also answers questions about integers with linear arithmetic, the SMT-LIB logic
-`QF_LIA`. These are the questions that `src/hir/prover.rs` asks about contracts and loop
-invariants. The reader and the [bit-blaster](bit_vectors.md) are the same as for bit-vectors. Each
-integer comparison becomes one Boolean variable of the [SAT solver](sat.md). The
-[simplex](simplex.md) checks the comparisons that the SAT solver sets. The source is
-`stdlib/std/algo/smt.vx`.
+`std::algo::smt` also answers questions about integers: linear arithmetic, the SMT-LIB logic
+`QF_LIA`, and products of two unknowns, the logic `QF_NIA`. These are the questions that
+`src/hir/prover.rs` asks about contracts and loop invariants. The reader and the
+[bit-blaster](bit_vectors.md) are the same as for bit-vectors. Each integer comparison becomes one
+Boolean variable of the [SAT solver](sat.md). The [simplex](simplex.md) checks the comparisons
+that the SAT solver sets. The source is `stdlib/std/algo/smt.vx`.
 
 ## What it reads
 
 - **Sorts:** `Int`, with `Bool` and `(_ BitVec n)`.
 - **Constants:** decimal numerals of any size, such as `18446744073709551616` (2^64). A negative
   number is `(- 5)`.
-- **Int operators:** `+`, `-`, and `*` with a constant on one side. `mod` and `div` by a constant.
-  `ite` with Int branches.
+- **Int operators:** `+`, `-`, `*`, `mod`, `div` and `ite` with Int branches. A product of two
+  unknowns, and `mod` and `div` by an unknown, are nonlinear. [Products of two
+  unknowns](#products-of-two-unknowns) says how the solver answers them.
 - **Comparisons:** `<=`, `<`, `>=`, `>`, `=` and `distinct`. Each can have more than two
   arguments, such as `(<= 0 i n)`.
 - **Commands:** the commands of the bit-vector solver. `get-value` gives an Int name as `5` or
   `(- 5)`.
-
-`(* x y)` of two names and `(mod x y)` by a name are errors. They are `QF_NIA`, which #4369
-plans.
 
 ## Use it
 
@@ -204,21 +202,89 @@ second query of the example, the leaf is the table of [The loop](#the-loop), and
 The numbers of a proof can be large. The constants of wrapping arithmetic reach 2^128, and a weight
 of a leaf can have hundreds of digits. So the checker uses exact fractions of big integers.
 
+## Products of two unknowns
+
+`(* x y)` of two names, and `mod` and `div` by a name, are nonlinear: the logic `QF_NIA`. The
+solver reads them with `(set-logic QF_NIA)` or `(set-logic QF_LIA)`. Nonlinear integer arithmetic
+has no method that always answers, so `unknown` stays a possible answer.
+
+The method is *incremental linearization* (Cimatti, Griggio, Irfan, Roveri and Sebastiani, 2018):
+
+1. Each product `a * b` is one more integer variable `p` of the simplex, with no other facts.
+   `(* x y)` and `(* y x)` are one product.
+1. When the simplex finds values, the solver checks each product: is the value of `p` the value
+   of `a` times the value of `b`? If each product is right, the answer is `sat`.
+1. Else it evaluates the assertions with the values of the names. If they hold, the answer is
+   `sat` too, because `get-value` gives only the names.
+1. Else it adds *product lemmas*: clauses that hold for each product, and that the current values
+   break. The loop goes on.
+
+`(mod t d)` by a name `d` adds `q`, `r` and the product `p` of `d` and `q`, with `t == p + r` and
+`0 <= r < |d|` when `d` is not 0. SMT-LIB gives no value to a `mod` or `div` by 0, so then `q` and
+`r` can have any value. vxc does not accept a `sat` answer that needs such a value.
+
+### Product lemmas
+
+A product lemma of `p = a * b` at a point `(s, t)` comes from one fact:
+
+```text
+(a - s) * (b - t)  =  p - t*a - s*b + s*t
+```
+
+When `a >= s` and `b >= t`, the left side is at least 0, so `p - t*a - s*b >= -s*t`. The other
+three corners give three more clauses. Each is a clause of linear atoms, so the SAT solver and the
+simplex use it as any other clause. A lemma holds at any point, and the solver picks these points:
+
+- **(0, 0)**, once for each product. These lemmas give the sign of `p`: for `a >= 0` and `b >= 0`,
+  `p >= 0`. When `a` is 0, `p` is 0.
+- **The values of `a` and `b`.** Two of the four lemmas make the wrong value of `p` false.
+- **The corners of the bounds of `a` and `b`**, from the atoms that the SAT solver set, with three
+  passes of propagation through the atoms of sums. At the corner of the low `a` and the high `b`,
+  the lemma is `p <= high_b * a + low_a * b - low_a * high_b`. With the other three corners, these
+  are the McCormick bounds of the product.
+
+The corners matter for contracts such as `0 <= w <= 1000` and `0 <= h <= 1000`, with the fact that
+the 32-bit wrap of `w * h` is not below 0. The lemma at the corner `(1000, 0)` gives
+`w * h <= 1000 * h` at once. Without the corners, the prover did not answer that query.
+
+### How vxc checks a product lemma
+
+`get-proof` gives each product lemma in the order the solver added it, among the lemmas of the
+simplex. This is the second lemma of the proof that `x >= 1`, `y >= 1` and `x * y < 1` have no
+solution, from `tests/backend/pass/std_algo_smt_nonlinear.vx`:
+
+```text
+(product 6 2 3 8
+ (tangent 2 1 1 1))
+```
+
+`(tangent <p> <s> <t> <form>)` names the product by its variable `p` of the simplex, the point
+`(s, t)`, and the form, from 1 to 4. This is form 1 at `(1, 1)`:
+`(x <= 0) (y <= 0) (p - x - y >= -1)`. The atoms `x <= 0` and `y <= 0` are the variables 2 and 3,
+and the new atom 8 is `x + y - p <= 1`. vxc makes the clause of the form itself, with the same
+atoms, and the lemma must be that clause. The clause holds at any point, so vxc does not need to
+know why the solver picked it.
+
 ## In the prover
 
-With `VX_SOLVER=vx`, `src/hir/prover.rs` sends each `QF_LIA` query to a new session of this
-solver, with a limit of 10,000 steps. vxc checks each answer before it uses it:
+With `VX_SOLVER=vx`, `src/hir/prover.rs` sends each query to a new session of this solver. The
+limit is 10,000 steps for a `QF_LIA` query and 20,000 for a `QF_NIA` query. vxc checks each
+answer before it uses it:
 
 - For `sat`, it evaluates each assertion with the values of `get-value`. It computes `div` and
   `mod` as SMT-LIB does, so `mod` is never below 0. A `div` or `mod` by 0 has no value, so vxc
   rejects a model that needs one.
 - For `unsat`, it checks the proof, as [How vxc checks the proof](#how-vxc-checks-the-proof) says.
 
-An answer that fails its check is an error, and the condition is not proved. A `QF_NIA` query
-still goes to z3.
+An answer that fails its check is an error, and the condition is not proved.
 
 In one run of the test suite, the prover sent 1600 different `QF_LIA` queries. Each answer of this
 solver was the answer of z3. The most steps that a query needed was 923, and the median was 6.
+
+In a later run, the prover sent 292 different `QF_NIA` queries. For 291, the answer of this solver
+was the answer of z3: 287 `sat`, 3 `unsat`, and `unknown` for one that z3 does not answer either.
+z3 found values for the last one, and this solver answers `unknown`. Of the 291 that it answers,
+the median needed 27 steps, and the most 9834. So the limit is twice that.
 
 ## Tests
 
@@ -229,13 +295,24 @@ solver was the answer of z3. The most steps that a query needed was 923, and the
   the rules. They also change a proof of the solver in one place for each check of a lemma, and
   vxc must not accept it.
 - `tests/integration_test/smt_integer_queries_agree_with_z3.rs` runs the 45 queries of
-  `tests/solver/queries/` and the 14 of its folder `slow/`. The prover sent them to z3 in a run of
-  the test suite. Each answer must be the answer of z3. For each `sat` answer, vxc and z3 must
-  accept the values of `get-value`. For each `unsat` answer, vxc must accept the proof.
+  `tests/solver/queries/`, the 14 of its folder `slow/` and the 13 of its folder `nonlinear/`.
+  The prover sent them to z3 in a run of the test suite. Each answer must be the answer of z3.
+  For each `sat` answer, vxc and z3 must accept the values of `get-value`. For each `unsat`
+  answer, vxc must accept the proof.
+- `tests/backend/pass/std_algo_smt_nonlinear.vx` has small nonlinear queries: products, `mod` and
+  `div` by a name, the start of a proof with product lemmas, and the step limit.
+- The unit tests of `src/hir/smt_check.rs` give the clauses of a product and of a `mod` by a name.
+  They also change a product lemma of a proof in one place for each check, and vxc must not
+  accept it.
 - `tests/integration_test/prover_uses_the_vx_solver.rs` checks a program with contracts with each
-  solver, and the errors must be the same. A library that gives a false answer proves nothing.
+  solver, and the errors must be the same. Three of its contracts multiply or divide two unknowns.
+  A library that gives a false answer proves nothing.
 
 ## Not yet
 
 - **Speed.** The simplex sees the atoms only after the SAT solver sets all of them. #4392 checks
   the bounds during the search of the SAT solver.
+- **Products of wrapped values.** In the query that z3 answers and this solver does not, the
+  simplex keeps each remainder of a wrap at its lower bound 0. So each wrapped value starts at
+  -2^31, the points of the lemmas are near 2^31, and the branch-and-bound search on their rows
+  does not end within the limit. #4488 tracks it.
