@@ -14,7 +14,7 @@
 
 use crate::hir::flatten::{is_tensor_alloc_call, tensor_alloc_placement, SPAWN_COOP};
 use crate::syntax::stmt::Statement;
-use crate::syntax::{BinaryOp, Expr, RelationalOp, Span, SpawnSplit};
+use crate::syntax::{BinaryOp, Expr, RelationalOp, Span, SpawnSplit, UnaryOp};
 use std::collections::{HashMap, HashSet};
 
 /// What stops the passes of a `spawn` loop from running at the same time, and where it is.
@@ -1125,12 +1125,38 @@ fn columns_apart(a: &[Option<i64>], b: &[Option<i64>]) -> bool {
             .any(|(x, y)| matches!((x, y), (Some(x), Some(y)) if x != y))
 }
 
-/// A non-negative integer literal, for the flat walk's bounds.
+/// An integer the compiler knows while compiling, for the flat walk's bounds: a literal, or
+/// exact arithmetic over such literals. The checker writes a module `const` out as its literal
+/// before a split is decided, so an imported constant times a number, `D * 16`, arrives here
+/// as `512 * 16` and has to fold like `512` alone did (#4563).
+///
+/// `None` for anything the program works out at run time, such as a function parameter. The
+/// arithmetic is checked and in `i64`; a value that does not fit has no compile-time trip
+/// count rather than a wrapped one.
 fn parallel_int_literal(e: &Expr) -> Option<i64> {
-    let Expr::Number(n) = e else {
-        return None;
-    };
-    n.value.parse::<i64>().ok()
+    match e {
+        Expr::Number(n) => n.value.parse::<i64>().ok(),
+        Expr::UnaryOp(u) if u.op == UnaryOp::Neg => parallel_int_literal(&u.expr)?.checked_neg(),
+        Expr::BinaryOp(b) => {
+            let (l, r) = (parallel_int_literal(&b.lhs)?, parallel_int_literal(&b.rhs)?);
+            match b.op {
+                BinaryOp::Add => l.checked_add(r),
+                BinaryOp::Sub => l.checked_sub(r),
+                BinaryOp::Mul => l.checked_mul(r),
+                BinaryOp::Div => l.checked_div(r),
+                BinaryOp::Rem => l.checked_rem(r),
+                BinaryOp::BitAnd => Some(l & r),
+                BinaryOp::BitOr => Some(l | r),
+                BinaryOp::BitXor => Some(l ^ r),
+                // A count that is negative or at least the operand's width is undefined, so
+                // it is left unfolded rather than folded to something invented.
+                BinaryOp::Shl => u32::try_from(r).ok().and_then(|s| l.checked_shl(s)),
+                BinaryOp::Shr => u32::try_from(r).ok().and_then(|s| l.checked_shr(s)),
+                BinaryOp::MatMul => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 /// `t.$extent[i]`, the read that the checker makes of `t.len()` and `t.extent(i)`: the tensor
@@ -2245,5 +2271,93 @@ fn construct(e: &Expr) -> &'static str {
         Expr::IndirectCall(_) => "a call through a function value",
         Expr::Dereference(_) => "a read through `*`",
         _ => "an expression that is not split across threads",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lexer::Lexer;
+    use crate::parser::Parser;
+
+    /// The split the checker records on the one `spawn` region of function `name`.
+    fn split_of_function(input: &str, name: &str) -> SpawnSplit {
+        let mut lexer = Lexer::new(input);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(&tokens, input);
+        let mut program = parser.parse().expect("the test program parses");
+
+        let program_arr = [program.clone()];
+        let env = crate::hir::env::GlobalAstEnv::build(&program_arr);
+        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
+            crate::session::GlobalSession::new(1),
+        ));
+        let mut checker = crate::hir::TypeChecker::new(&env, &mut worker);
+        for f in &mut program.functions {
+            checker.check_function(f);
+        }
+
+        let func = program
+            .functions
+            .iter()
+            .find(|f| f.name.as_ref() == name)
+            .unwrap_or_else(|| panic!("the test program declares `{name}`"));
+        let mut found = None;
+        crate::syntax::visit_exprs(&func.body, &mut |e| {
+            if let Expr::SpawnOn(sp) = e {
+                found = Some(sp.split.clone());
+            }
+        });
+        found.unwrap_or_else(|| panic!("`{name}` holds a `spawn` region"))
+    }
+
+    /// A bound written as a `const` times a number folds to its value, so the loop gets a
+    /// compile-time trip count and can be split. Before #4563 only a bare literal folded and
+    /// this loop was `trip: 0`, as if the bound were known only at run time.
+    #[test]
+    fn a_constant_times_a_number_gives_the_split_its_trip() {
+        let input = r#"
+const D : i32 = 512;
+
+fn product() -> f32 {
+    let mut o = Tensor<f32, [8192, 1], Memory::GPU_HBM>::new();
+    spawn on(Topology::GPU) {
+        for r in 0..D * 16 {
+            o[r][0] = 1.0;
+        }
+    }
+    return o[0][0];
+}
+"#;
+        assert_eq!(
+            split_of_function(input, "product"),
+            SpawnSplit::Flat {
+                index: 0,
+                trip: 8192
+            },
+            "`D * 16` is 8192 at compile time, so the loop is split into 8192 passes"
+        );
+    }
+
+    /// A bound that is a function parameter is still a run-time value: it has no compile-time
+    /// trip count, and the launch computes the trip instead.
+    #[test]
+    fn a_parameter_bound_leaves_the_trip_to_run_time() {
+        let input = r#"
+fn fill(n : i32) -> f32 {
+    let mut o = Tensor<f32, [8192, 1], Memory::GPU_HBM>::new();
+    spawn on(Topology::GPU) {
+        for r in 0..n {
+            o[r][0] = 1.0;
+        }
+    }
+    return o[0][0];
+}
+"#;
+        assert_eq!(
+            split_of_function(input, "fill"),
+            SpawnSplit::Flat { index: 0, trip: 0 },
+            "`n` is known only at run time, so the trip is `RUN_TIME_TRIP`"
+        );
     }
 }
