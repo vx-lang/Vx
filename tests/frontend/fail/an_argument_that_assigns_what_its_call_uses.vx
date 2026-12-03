@@ -1,0 +1,106 @@
+//===- an_argument_that_assigns_what_its_call_uses.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+//
+// A call uses its receiver, and the references that its earlier arguments give it, after its
+// arguments run. In `g[0].push(..)`, an argument that assigns `g` frees the vector `g[0]`, and
+// `push` then writes into freed memory. So an argument must not assign any of them.
+
+import std::vec;
+
+struct Holder {
+  v : Vec<i64>,
+}
+
+fn one(x : i64) -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(x);
+  return v;
+}
+
+fn grid(x : i64) -> Vec<Vec<i64>> {
+  let mut g = Vec<Vec<i64>>::new();
+  g.push(one(x));
+  return g;
+}
+
+fn show(e : &i64, k : i64) -> i64 {
+  return *e + k;
+}
+
+fn the_receiver_is_an_element_of_the_assigned_vector() -> i64 {
+  let mut g = grid(1i64);
+  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+2]]:5: `g` is assigned by an argument of a call on `g[0]`, and the call uses `g[0]` after the assignment
+  g[0].push(if true {
+    g = grid(9i64); 5i64
+  } else {
+    0i64
+  });
+  return 0i64;
+}
+
+fn an_index_write_assigns_the_vector() -> i64 {
+  let mut g = grid(1i64);
+  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+2]]:5: `g` is assigned by an argument of a call on `g[0]`, and the call uses `g[0]` after the assignment
+  g[0][if true {
+    g = grid(9i64); 0
+  } else {
+    0
+  }] = 4i64;
+  return 0i64;
+}
+
+fn the_receiver_is_the_assigned_variable() -> i64 {
+  let mut v = one(1i64);
+  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+2]]:5: `v` is assigned by an argument of a call on `v`, and the call uses `v` after the assignment
+  v.push(if true {
+    v = one(9i64); 5i64
+  } else {
+    0i64
+  });
+  return 0i64;
+}
+
+fn the_receiver_is_a_field_of_the_assigned_struct() -> i64 {
+  let mut h = Holder {
+    v : one(1i64)
+  };
+  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+2]]:5: `h` is assigned by an argument of a call on `h.v`, and the call uses `h.v` after the assignment
+  h.v.push(if true {
+    h = Holder {
+      v : one(9i64)
+    }; 5i64
+  } else {
+    0i64
+  });
+  return 0i64;
+}
+
+fn an_earlier_argument_borrows_the_assigned_vector() -> i64 {
+  let mut v = one(1i64);
+  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+2]]:5: `v` is assigned while an earlier argument of the call borrows it, and the call uses the borrow after the assignment
+  return show(v.get_ref(0), if true {
+    v = one(9i64); 0i64
+  } else {
+    0i64
+  });
+}
+
+fn an_index_assigns_its_tensor() -> i64 {
+  let mut t : Tensor<i64, [1024]> = Tensor<i64, [1024]>::fill(1i64);
+  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+2]]:5: `t` is assigned by the index into `t`, and the index uses `t` after the assignment
+  return t[if true {
+    t = Tensor<i64, [1024]>::fill(9i64); 0
+  } else {
+    0
+  }];
+}
+
+fn main() -> i32 {
+  return 0;
+}

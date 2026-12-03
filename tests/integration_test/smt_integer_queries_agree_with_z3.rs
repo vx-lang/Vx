@@ -6,19 +6,20 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// std::algo::smt answers each integer query in tests/solver/queries/ and its folder slow/. The
-// prover (src/hir/prover.rs) sent these queries to z3 in a run of the test suite. Each answer must
-// be the answer of z3 in the first line of the file. For each `sat` answer, z3 must accept the
-// values of `get-value`. For each `unsat` answer, the checker of vxc (src/hir/smt_check.rs) must
-// accept the proof of `get-proof`.
+// std::algo::smt answers each integer query in tests/solver/queries/ and its folders slow/ and
+// nonlinear/. The prover (src/hir/prover.rs) sent these queries to z3 in a run of the test suite.
+// Each answer must be the answer of z3 in the first line of the file. For each `sat` answer, the
+// checker of vxc (src/hir/smt_check.rs) and z3 must accept the values of `get-value`. For each
+// `unsat` answer, the checker must accept the proof of `get-proof`.
 //
 //===----------------------------------------------------------------------===//
 
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use vxc::hir::smt_check::check_unsat;
+use vxc::hir::smt_check::{check_sat, check_unsat};
 
 /// One query of the sample: its file name, the answer of z3, its text, and its names.
 struct Query {
@@ -39,11 +40,12 @@ fn smt2_files(folder: &Path) -> Vec<PathBuf> {
     paths
 }
 
-/// The queries of tests/solver/queries/, and then those of its folder slow/.
+/// The queries of tests/solver/queries/, and then those of its folders slow/ and nonlinear/.
 fn read_queries() -> Vec<Query> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/solver/queries");
     let mut paths = smt2_files(&dir);
     paths.extend(smt2_files(&dir.join("slow")));
+    paths.extend(smt2_files(&dir.join("nonlinear")));
     paths
         .iter()
         .map(|p| {
@@ -132,7 +134,8 @@ fn solve(queries: &[Query]) -> Vec<Reply> {
     let dir = tempfile::tempdir().expect("failed to make a folder for the program");
     let path = dir.path().join("queries.vx");
     std::fs::write(&path, program).expect("failed to write the program");
-    // vxc writes to files, so that a full pipe cannot stop it while the test waits.
+    // vxc writes to files, so that a full pipe cannot stop it while the test waits. It runs in a
+    // process group of its own, so that a kill also stops the program that vxc runs.
     let out_path = dir.path().join("out.txt");
     let err_path = dir.path().join("err.txt");
     let file = |p: &Path| std::fs::File::create(p).expect("failed to make an output file");
@@ -141,6 +144,7 @@ fn solve(queries: &[Query]) -> Vec<Reply> {
         .arg(&path)
         .stdout(file(&out_path))
         .stderr(file(&err_path))
+        .process_group(0)
         .spawn()
         .expect("failed to run vxc");
     // A slow search can take hours, because its numbers grow with each step. So the test stops it.
@@ -151,7 +155,9 @@ fn solve(queries: &[Query]) -> Vec<Reply> {
             break status;
         }
         if start.elapsed() > limit {
-            vxc.kill().expect("failed to stop vxc");
+            let _ = Command::new("kill")
+                .args(["-KILL", "--", &format!("-{}", vxc.id())])
+                .status();
             vxc.wait().expect("failed to wait for vxc");
             panic!(
                 "std::algo::smt did not answer the queries in {} s",
@@ -239,10 +245,19 @@ fn the_integer_solver_gives_the_answers_of_z3_on_the_queries_of_the_prover() {
     );
     let replies = solve(&queries);
     let mut sat = 0;
+    let mut with_products = 0;
     for (q, reply) in queries.iter().zip(&replies) {
         assert_eq!(reply.answer, q.expected, "{}:\n{}", q.name, q.text);
+        let commands = &q.text[..q.text.find("(check-sat)").expect("no check-sat")];
         if reply.answer == "sat" {
             sat += 1;
+            assert_eq!(
+                check_sat(commands, &reply.values),
+                Ok(()),
+                "{}: vxc does not accept the values\n{}",
+                q.name,
+                reply.values
+            );
             if !q.names.is_empty() {
                 assert!(
                     z3_accepts(&q.text, &reply.values),
@@ -252,12 +267,14 @@ fn the_integer_solver_gives_the_answers_of_z3_on_the_queries_of_the_prover() {
                 );
             }
         } else {
-            let commands = &q.text[..q.text.find("(check-sat)").expect("no check-sat")];
             let steps = reply
                 .proof
                 .strip_prefix("(proof\n")
                 .and_then(|p| p.strip_suffix(")\n"))
                 .unwrap_or_else(|| panic!("{}: no proof\n{}", q.name, reply.proof));
+            if steps.contains("(product ") {
+                with_products += 1;
+            }
             assert_eq!(
                 check_unsat(commands, steps),
                 Ok(()),
@@ -267,6 +284,11 @@ fn the_integer_solver_gives_the_answers_of_z3_on_the_queries_of_the_prover() {
             );
         }
     }
-    // The sample has 20 queries of each answer, and its 5 largest.
+    // The sample has 20 queries of each answer, and its 5 largest. Two proofs of nonlinear/ have
+    // product lemmas.
     assert!(sat >= 20 && queries.len() - sat >= 20);
+    assert!(
+        with_products >= 2,
+        "{with_products} proofs have product lemmas"
+    );
 }

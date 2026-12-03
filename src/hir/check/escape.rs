@@ -255,6 +255,25 @@ impl<'a> TypeChecker<'a> {
         );
     }
 
+    /// Whether a call of the closure type `closure` can store an argument in the closure. Its
+    /// fields are copies of the variables it uses, a `&mut` to each one that it changes, and a
+    /// `&` to each struct that it only reads. So it can keep an argument when a copied field, or
+    /// what a reference field points at, can hold a reference.
+    fn closure_can_keep_an_argument(&self, closure: &str) -> bool {
+        let Some(decl) = self
+            .mono
+            .generated_structs
+            .iter()
+            .find(|s| s.name.as_ref() == closure)
+        else {
+            return true;
+        };
+        decl.fields.iter().any(|(_, ty)| match ty {
+            Type::Borrow { inner, .. } => self.type_can_hold_reference(inner),
+            ty => self.type_can_hold_reference(ty),
+        })
+    }
+
     /// A call can store an argument through any mutable reference it is given whose target
     /// can hold a reference. So when an argument points into this frame, every such
     /// reference among the other arguments must point into this frame too: one into memory
@@ -301,12 +320,23 @@ impl<'a> TypeChecker<'a> {
             _ => 0,
         };
         let kept = |i: usize| i >= 32 || not_kept & (1 << i) == 0;
+        // `add(x)` calls `Closure_N_call(&mut add, x)`, and stores nothing in `add` itself
+        // unless the closure can keep an argument.
+        let closure_keeps_nothing = match expr {
+            Expr::FunctionCall(c) => c
+                .name
+                .strip_suffix("_call")
+                .filter(|_| Self::is_closure_body(c.name.as_ref()))
+                .is_some_and(|closure| !self.closure_can_keep_an_argument(closure)),
+            _ => false,
+        };
         let parameters = self.parameter_types_of_call(expr);
         let shared = |i: usize| {
-            matches!(
-                parameters.as_ref().and_then(|p| p.get(i)),
-                Some(Type::Borrow { is_mut: false, .. })
-            )
+            (i == 0 && closure_keeps_nothing)
+                || matches!(
+                    parameters.as_ref().and_then(|p| p.get(i)),
+                    Some(Type::Borrow { is_mut: false, .. })
+                )
         };
         self.hold_borrows_a_call_may_store(&all, receiver.is_some(), &kept, &shared);
         // A method call may carry no position of its own; its receiver or first argument
@@ -339,7 +369,7 @@ impl<'a> TypeChecker<'a> {
 
         for (i, arg) in all.iter().enumerate() {
             // Only a holder held by some *other* argument can be stored through this one.
-            if !holders.iter().any(|&h| h != i) {
+            if !holders.iter().any(|&h| h != i) || (i == 0 && closure_keeps_nothing) {
                 continue;
             }
             let is_receiver = receiver.is_some() && i == 0;
