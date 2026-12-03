@@ -532,12 +532,23 @@ impl<'a> GlobalAstEnv<'a> {
             &self.return_provenances,
         );
         // The full bodies are here now, so the freeze of what writes only its own frame is
-        // refilled from them, exactly as the return provenance is.
-        self.spawn_pure = spawn_pure_of(
-            funcs.iter().copied(),
-            self.impls.values().flatten().copied(),
-            &self.decls,
-        );
+        // computed again over every body the environment and the refill can see. Computing it
+        // over only the refill's modules drops the imported free functions `build` proved: the
+        // driver hands `build` the imported modules with bodies and refills only the entry
+        // module, so a `spawn` loop calling a pure helper from a package stopped splitting. One
+        // fixpoint over both lets a call in either direction count -- an entry function calling
+        // an imported helper, and an imported function calling one from the entry module.
+        // Signature clones keep empty bodies, and the walk skips those, so the same function
+        // seen twice is judged once, from its body; the answer cannot depend on which copy a
+        // caller hands in.
+        let bodies = self
+            .syntax_functions
+            .values()
+            .copied()
+            .chain(self.generic_functions.values().map(|(f, _)| *f))
+            .chain(funcs.iter().copied());
+        self.spawn_pure =
+            spawn_pure_of(bodies, self.impls.values().flatten().copied(), &self.decls);
         let plain: Vec<&Function> = funcs
             .iter()
             .copied()
@@ -3231,5 +3242,47 @@ mod specialization_identity_tests {
             Type::Const(c) => assert!(matches!(*c, Expr::AsCast(_))),
             other => panic!("expected Type::Const(AsCast), got {:?}", other),
         }
+    }
+}
+
+#[cfg(test)]
+mod spawn_pure_freeze_tests {
+    use super::*;
+
+    fn parse(src: &str) -> crate::syntax::Program {
+        let mut lexer = crate::lexer::Lexer::new(src);
+        let tokens = lexer.tokenize();
+        let mut parser = crate::parser::Parser::new(&tokens, src);
+        parser.parse().expect("the source must parse")
+    }
+
+    /// The driver builds the environment from the imported modules with their bodies and the
+    /// entry module with only its signatures, then refills from the entry module alone. The
+    /// freeze of what writes only its own frame must keep the imported functions `build`
+    /// already proved. Replacing the freeze with the refill dropped them, so a `spawn` loop
+    /// that called a pure helper imported from a package was left on one thread.
+    #[test]
+    fn a_refill_keeps_the_imported_functions_that_build_froze() {
+        let package = parse("fn device_exp(x : f32) -> f32 { return x.exp(); }");
+        let entry = parse("fn call_it(x : f32) -> f32 { return device_exp(x); }");
+        // What the driver hands `build`: imported modules with bodies, then the entry module
+        // stripped to its signatures.
+        let modules = vec![package, entry.clone_signature()];
+        let mut env = GlobalAstEnv::build(&modules);
+        assert!(
+            env.spawn_pure.contains("device_exp"),
+            "build must prove the imported helper from the body it was given"
+        );
+
+        env.annotate_return_provenances(std::slice::from_ref(&entry));
+
+        assert!(
+            env.spawn_pure.contains("device_exp"),
+            "the refill must not drop a helper imported from a package"
+        );
+        assert!(
+            env.spawn_pure.contains("call_it"),
+            "the refill must add the entry module's bodies"
+        );
     }
 }
