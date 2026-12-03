@@ -5,11 +5,11 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>A SPIR-V backend for Intel GPUs</title>
 <meta name="author" content="Aditya Kumar">
-<meta name="description" content="Vx now compiles GPU regions for arch: spirv64 to binary SPIR-V images and runs them on Intel Arc GPUs through Level Zero and oneMKL. What the compiler rewrites for SPIR-V's typed pointers, five bugs in LLVM 22 and the runtime, and how PoCL runs the images on a CPU.">
+<meta name="description" content="Vx now compiles GPU regions for arch: spirv64 to binary SPIR-V images and runs them on Intel Arc GPUs through Level Zero and oneMKL. Built by Violet White as Vx's first community backend, with flat tensor arguments for typed pointers, five LLVM 22 and runtime fixes, and PoCL CPU tests.">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 
 <meta property="og:title" content="A SPIR-V backend for Intel GPUs">
-<meta property="og:description" content="Vx compiles GPU kernels to binary SPIR-V images and runs them on Intel Arc GPUs through Level Zero and oneMKL. How flat arguments satisfy typed pointers, five bugs along the way, and testing on PoCL.">
+<meta property="og:description" content="Vx compiles GPU kernels to binary SPIR-V images and runs them on Intel Arc GPUs through Level Zero and oneMKL. Built by Violet White as Vx's first community backend.">
 <meta property="og:type" content="article">
 <meta property="article:published_time" content="2026-12-02T18:00:00Z">
 <meta property="og:url" content="https://vxlang.org/blog/a-spirv-backend-for-intel-gpus.html">
@@ -46,16 +46,21 @@
 <blockquote class="tldr"><strong>TL;DR</strong> &mdash; Vx now compiles GPU kernels for
 <code>arch: spirv64</code> to binary SPIR-V device images and runs them on Intel GPUs. The dispatch
 library loads each image through Level Zero and routes matrix products to oneMKL on a SYCL queue.
-Contributor Epsilon built the machine file for the Intel Arc A770, the binary payload format, the
-tensor argument flattener, and the runtime dispatch library. Since then we added block, subgroup and
-lane loops, shared memory, atomics, helper calls, narrow floats, 4-bit integers, math functions and
-<code>assert</code>. Every SPIR-V test also runs on a plain CPU through PoCL. along the way. Atomic loads came out as plain loads, and a static map gave later kernels duplicate
-SPIR-V ids.</blockquote>
+<a href="https://www.linkedin.com/in/violet-white-a8190125a/">Violet White</a> built almost all of
+this backend. Her pull requests added the Arc A770 machine file, the binary payload, the SPIR-V
+argument flattener, the dispatch runtime, and the Arc conformance suite. Vx now runs block,
+subgroup and lane loops, shared memory, atomics, helper calls, narrow floats, 4-bit integers, math
+functions and <code>assert</code> on SPIR-V. Every SPIR-V test also runs on a plain CPU through
+PoCL. Along the way we hit five traps in LLVM 22 and the runtime. Atomic loads came out as plain
+loads, and a static map gave later kernels duplicate SPIR-V ids.</blockquote>
 
 <p class="lede">Three weeks ago, the table in
 <a href="/blog/the-promise-of-vx.html#what-works-today">The promise of Vx</a> listed Linux with an
 Intel GPU as "Not yet". Today the same Vx kernel that becomes PTX on NVIDIA and Metal on Apple
-compiles to SPIR-V and runs on an Intel Arc.</p>
+compiles to SPIR-V and runs on an Intel Arc.
+<a href="https://www.linkedin.com/in/violet-white-a8190125a/">Violet White</a> built almost the
+entire backend as Vx's first community target
+(<a href="https://github.com/vx-lang/Vx/issues/1137">#1137</a>).</p>
 
 <h2 id="same-program"><a href="#same-program">The same program, another machine file</a></h2>
 
@@ -135,11 +140,6 @@ Vx, a missing hardware feature is a compile error, never a silent conversion to 
 Transferring an <code>f64</code> tensor to the Arc, or building an <code>f64</code> value inside a
 <code>spawn on</code> region (<a href="https://github.com/vx-lang/Vx/pull/1474">#1474</a>), fails
 with error <code>E6026</code> before the program runs.</p>
-
-<p>Contributor Epsilon built the foundation of this work as Vx's first community backend
-(<a href="https://github.com/vx-lang/Vx/issues/1137">#1137</a>). Epsilon wrote the Arc A770
-machine file, the address-space mapping, the binary dispatch payload, the kernel argument
-flattener, and the runtime dispatch library.</p>
 
 <h2 id="route"><a href="#route">Why kernel SPIR-V, and why two runtimes</a></h2>
 
@@ -380,6 +380,16 @@ than gating pull requests (<a href="https://github.com/vx-lang/Vx/issues/1374">#
 
 <p>Because the compiler target is standard kernel SPIR-V rather than a vendor-only ISA, the image
 half of this work is not tied to one card. The next backend on the roadmap is AMD.</p>
+
+<h2 id="acknowledgments"><a href="#acknowledgments">Acknowledgments</a></h2>
+
+<p>Almost all of the Intel GPU backend is the work of
+<a href="https://www.linkedin.com/in/violet-white-a8190125a/">Violet White</a>. She measured the
+Intel Arc A770 and wrote its machine file, generalized Vx's address spaces and element-type checks,
+and designed the binary dispatch payload. She then built the SPIR-V compiler pipeline and argument
+flattener, wrote the Level Zero and SYCL dispatch library, and checked every path on Arc hardware.
+Thank you, Violet, for taking Vx's first community backend from an open issue to working
+hardware.</p>
 
 </article>
 
