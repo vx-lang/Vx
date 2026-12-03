@@ -2793,6 +2793,7 @@ impl<'a> FnEmit<'a> {
             // terminator already ended it), stamp the `topology` attribute, and resume emitting into
             // the enclosing block (which the spawn op did not terminate).
             Opcode::SpawnEnd => self.op_spawn_end(idx, ins),
+            Opcode::TaskTakes => self.op_task_takes(ins),
             Opcode::TasksWait => {
                 let join = if ins.imm == 1 { " {join}" } else { "" };
                 self.body += &format!("  \"vx.tasks_wait\"(){join} : () -> ()\n");

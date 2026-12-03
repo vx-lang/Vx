@@ -1075,6 +1075,7 @@ impl<'a> Parser<'a> {
                 cancels_on_err: None,
                 value_ty: None,
                 closure_body: false,
+                takes: Vec::new(),
             });
             let expr = self.wrap_try(expr);
             // `unsafe { .. }.len()` calls a method on the value of the block. Only a `.` starts the
