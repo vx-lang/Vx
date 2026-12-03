@@ -4360,6 +4360,8 @@ impl<'a> TypeChecker<'a> {
                 // A call that gives the receiver runs as in a `let`, so it moves what it takes:
                 // `r.unwrap().len()` moves `r`.
                 let receiver_is_a_call = matches!(&**obj, Expr::MethodCall(_));
+                // Found before the check too: the place that the call uses after its arguments.
+                let receiver_place = Self::place_used_after_arguments(obj);
                 let mut base_ty = self.check_expr_type_flag(obj, receiver_is_a_call);
                 self.allow_cross_topology = prev_allow;
                 self.warn_wait_in_drop(&base_ty, _method, &method_span);
@@ -4404,6 +4406,7 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
                 let errors_before_args = self.errors.inner.len();
+                let moved_before_args = self.moved_marks_before_arguments(receiver_place.as_ref());
                 let receiver = match &base_ty {
                     Type::Borrow { inner, .. } => &**inner,
                     ty => ty,
@@ -4441,6 +4444,12 @@ impl<'a> TypeChecker<'a> {
                     }
                     checked_arg_types.push(arg_ty);
                 }
+                self.refuse_a_move_of_the_receiver(
+                    receiver_place.as_ref(),
+                    moved_before_args,
+                    errors_before_args,
+                    false,
+                );
 
                 if let Type::Module(ref path, ref exports) = base_ty {
                     if let Some(exported_ty) = exports.get(_method) {

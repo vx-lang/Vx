@@ -1751,6 +1751,7 @@ impl<'a> TypeChecker<'a> {
                 // it is checked, and the indexed place is tested against live borrows below,
                 // as a field access does.
                 let place = Self::extract_base_and_path(obj);
+                let used_place = Self::place_used_after_arguments(obj);
                 let old_skip = self.borrow.skip_borrow_check;
                 if place.is_some() {
                     self.borrow.skip_borrow_check = true;
@@ -1885,7 +1886,15 @@ impl<'a> TypeChecker<'a> {
 
                 // The index of a write is a read: `idx[b]` in `y[idx[b]] = v` writes only `y`.
                 let lhs = std::mem::replace(&mut self.checking_assign_lhs, false);
+                let errors_before_index = self.errors.inner.len();
+                let moved_before_index = self.moved_marks_before_arguments(used_place.as_ref());
                 self.check_expr_type(idx);
+                self.refuse_a_move_of_the_receiver(
+                    used_place.as_ref(),
+                    moved_before_index,
+                    errors_before_index,
+                    true,
+                );
                 self.checking_assign_lhs = lhs;
 
                 // `p[i]` on a `&mut f32` reads the buffer that `p` points into, as a pointer does.
@@ -2901,6 +2910,103 @@ impl<'a> TypeChecker<'a> {
                 Some(Type::Borrow { .. } | Type::Pointer(..) | Type::Ref(..))
             );
         (!through_reference).then_some(root)
+    }
+
+    /// The place, and the span of its variable, that a call on `place` or an index into it
+    /// uses after its arguments run. Find it before the check rewrites `v[i]` into a call.
+    pub(crate) fn place_used_after_arguments(
+        place: &Expr,
+    ) -> Option<(String, Vec<String>, crate::syntax::Span)> {
+        let (root, path) = Self::extract_base_and_path(place)?;
+        let mut at = place;
+        while let Expr::IndexAccess(IndexAccessExpr { base, .. })
+        | Expr::MemberAccess(MemberAccessExpr { base, .. }) = at
+        {
+            at = base;
+        }
+        Some((root, path, at.span()))
+    }
+
+    /// The scope of the variable of `receiver`, and its moved marks before the arguments run.
+    pub(crate) fn moved_marks_before_arguments(
+        &self,
+        receiver: Option<&(String, Vec<String>, crate::syntax::Span)>,
+    ) -> Option<(usize, std::collections::HashSet<String>)> {
+        let (root, ..) = receiver?;
+        if self.speculating {
+            return None;
+        }
+        let scope = self
+            .scopes
+            .iter()
+            .rposition(|scope| scope.contains_key(root.as_str()))?;
+        Some((scope, self.borrow.moved_vars.get(scope)?.clone()))
+    }
+
+    /// E4007 when an argument moved the place that a call runs on: `v.push(take(v))`, or
+    /// `&mut v[take(v)]`. The call uses the place after its arguments run, so it would use a
+    /// value that is gone. `before` comes from [`Self::moved_marks_before_arguments`].
+    /// `is_index` is true for the index of a tensor, which is not a call.
+    pub(crate) fn refuse_a_move_of_the_receiver(
+        &mut self,
+        receiver: Option<&(String, Vec<String>, crate::syntax::Span)>,
+        before: Option<(usize, std::collections::HashSet<String>)>,
+        errors_before: usize,
+        is_index: bool,
+    ) {
+        let (Some((root, path, at)), Some((scope, was))) = (receiver, before) else {
+            return;
+        };
+        if self.speculating || self.borrow.skip_borrow_check {
+            return;
+        }
+        let whole = Self::field_place(root, path);
+        let Some(now) = self.borrow.moved_vars.get(scope) else {
+            return;
+        };
+        let Some(moved) = now
+            .iter()
+            .find(|m| {
+                !was.contains(*m)
+                    && (**m == whole
+                        || whole.starts_with(&format!("{m}."))
+                        || m.starts_with(&format!("{whole}.")))
+            })
+            .cloned()
+        else {
+            return;
+        };
+        // The move may have its own E4001 or E4007 already, from a borrow it broke.
+        let named = [format!("`{moved}`"), format!(": {moved}")];
+        let reported = self.errors.inner[errors_before..].iter().any(|d| {
+            matches!(
+                d.code,
+                Some(
+                    crate::diagnostic::DiagnosticCode::E4001
+                        | crate::diagnostic::DiagnosticCode::E4007
+                )
+            ) && named.iter().any(|n| d.message.contains(n.as_str()))
+        });
+        if reported {
+            return;
+        }
+        let what = crate::hir::places::display_place(root, path);
+        let message = if is_index {
+            format!(
+                "`{moved}` is moved by the index into `{what}`, and the index uses `{what}` \
+                 after the move"
+            )
+        } else {
+            format!(
+                "`{moved}` is moved by an argument of a call on `{what}`, and the call uses \
+                 `{what}` after the move"
+            )
+        };
+        self.errors.error_with_code(
+            crate::diagnostic::DiagnosticCode::E4007,
+            message,
+            Some(crate::diagnostic::SourceSpan::from_ast_span(at)),
+        );
     }
 
     /// Record that `place` changes, so its variable's `mut` is needed. Call it before `place`

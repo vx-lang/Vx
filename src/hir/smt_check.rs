@@ -9,8 +9,7 @@
 // A checker for the answers of std::algo::smt, for bit-vector queries (QF_BV) and for integer
 // queries (QF_LIA). vxc reads the same SMT-LIB commands that it sends to the solver:
 //
-// - For `sat`, it evaluates each assertion with the values that `get-value` gave. It knows the
-//   values of bit-vectors and Bools only.
+// - For `sat`, it evaluates each assertion with the values that `get-value` gave.
 // - For `unsat`, it makes the clauses of the assertions itself. Each lemma of `get-proof` must
 //   follow from its certificate, a tree of Farkas certificates that src/hir/farkas.rs checks.
 //   Then the LRAT proof of `get-proof` must refute the clauses and the lemmas.
@@ -111,8 +110,16 @@ pub struct Query {
     assertions: Vec<usize>,
 }
 
-/// A value from `get-value`: the bits of a bit-vector, lowest first, or one bit for a Bool.
-pub type Model = HashMap<String, Vec<bool>>;
+/// A value from `get-value`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Value {
+    /// The bits of a bit-vector, lowest first, or one bit for a Bool.
+    Bits(Vec<bool>),
+    Int(BigInt),
+}
+
+/// The value of each name, from `get-value`.
+pub type Model = HashMap<String, Value>;
 
 #[derive(Clone, Debug, PartialEq)]
 enum Sexp<'a> {
@@ -899,9 +906,12 @@ impl Query {
     }
 
     /// Whether each assertion holds with the values `model`. Each name of the assertions needs a
-    /// value of its width.
+    /// value of its sort.
     pub fn holds(&self, model: &Model) -> Result<bool, String> {
-        let mut memo = vec![None; self.terms.len()];
+        let mut memo = Memo {
+            bits: vec![None; self.terms.len()],
+            ints: vec![None; self.terms.len()],
+        };
         for &a in &self.assertions {
             if !self.eval(a, model, &mut memo)?[0] {
                 return Ok(false);
@@ -910,19 +920,75 @@ impl Query {
         Ok(true)
     }
 
-    /// The value of term `t`, lowest bit first.
-    fn eval(
-        &self,
-        t: usize,
-        model: &Model,
-        memo: &mut Vec<Option<Vec<bool>>>,
-    ) -> Result<Vec<bool>, String> {
-        if let Some(v) = &memo[t] {
+    /// The value of the Int term `t`.
+    fn eval_int(&self, t: usize, model: &Model, memo: &mut Memo) -> Result<BigInt, String> {
+        if let Some(v) = &memo.ints[t] {
             return Ok(v.clone());
         }
         let term = &self.terms[t];
-        if term.width == INT || matches!(term.op, Op::Le | Op::Lt) {
-            return Err("vxc does not check the values of Int terms".into());
+        assert_eq!(term.width, INT, "eval_int of a term that is not an Int");
+        let int = |memo: &mut Memo, i: usize| self.eval_int(term.args[i], model, memo);
+        let v = match &term.op {
+            Op::Name(i) => {
+                let (name, _) = &self.names[*i];
+                match model.get(name) {
+                    Some(Value::Int(v)) => v.clone(),
+                    Some(Value::Bits(_)) => {
+                        return Err(format!("the value of {name} is not an Int"))
+                    }
+                    None => return Err(format!("the model has no value for {name}")),
+                }
+            }
+            Op::Num(v) => v.clone(),
+            Op::Add => int(memo, 0)? + int(memo, 1)?,
+            Op::Neg => -int(memo, 0)?,
+            Op::Mul => int(memo, 0)? * int(memo, 1)?,
+            Op::Mod | Op::Div => {
+                let k = int(memo, 1)?;
+                // SMT-LIB gives no value to a division by 0, so no model can show that it holds.
+                if k.is_zero() {
+                    return Err("a div or mod by 0 has no value".into());
+                }
+                let (q, r) = div_mod_euclid(&int(memo, 0)?, &k);
+                if term.op == Op::Mod {
+                    r
+                } else {
+                    q
+                }
+            }
+            Op::Ite => {
+                if self.eval(term.args[0], model, memo)?[0] {
+                    int(memo, 1)?
+                } else {
+                    int(memo, 2)?
+                }
+            }
+            other => unreachable!("{other:?} is not an Int term"),
+        };
+        memo.ints[t] = Some(v.clone());
+        Ok(v)
+    }
+
+    /// The value of the Bool or bit-vector term `t`, lowest bit first.
+    fn eval(&self, t: usize, model: &Model, memo: &mut Memo) -> Result<Vec<bool>, String> {
+        if let Some(v) = &memo.bits[t] {
+            return Ok(v.clone());
+        }
+        let term = &self.terms[t];
+        assert_ne!(term.width, INT, "eval of an Int term");
+        // A comparison of Ints, or an `=` of Ints.
+        let ints = matches!(term.op, Op::Le | Op::Lt)
+            || (term.op == Op::Eq && self.terms[term.args[0]].width == INT);
+        if ints {
+            let x = self.eval_int(term.args[0], model, memo)?;
+            let y = self.eval_int(term.args[1], model, memo)?;
+            let v = vec![match term.op {
+                Op::Le => x <= y,
+                Op::Lt => x < y,
+                _ => x == y,
+            }];
+            memo.bits[t] = Some(v.clone());
+            return Ok(v);
         }
         let mut a = Vec::new();
         for &x in &term.args {
@@ -932,9 +998,11 @@ impl Query {
         let v = match &term.op {
             Op::Name(i) => {
                 let (name, _) = &self.names[*i];
-                let v = model
-                    .get(name)
-                    .ok_or_else(|| format!("the model has no value for {name}"))?;
+                let v = match model.get(name) {
+                    Some(Value::Bits(v)) => v,
+                    Some(Value::Int(_)) => return Err(format!("the value of {name} is an Int")),
+                    None => return Err(format!("the model has no value for {name}")),
+                };
                 if v.len() != w.max(1) {
                     return Err(format!("the value of {name} has the wrong width"));
                 }
@@ -1007,9 +1075,15 @@ impl Query {
                 unreachable!("an Int term returned above")
             }
         };
-        memo[t] = Some(v.clone());
+        memo.bits[t] = Some(v.clone());
         Ok(v)
     }
+}
+
+/// The values of the terms that `Query::eval` and `Query::eval_int` found.
+struct Memo {
+    bits: Vec<Option<Vec<bool>>>,
+    ints: Vec<Option<BigInt>>,
 }
 
 fn not(x: &[bool]) -> Vec<bool> {
@@ -1595,7 +1669,7 @@ impl Blaster {
 }
 
 /// Reads the answer of `get-value`: `((name value) ...)`, with values such as `#x2a`, `#b101`,
-/// `true` and `false`.
+/// `true`, `false`, `42` and `(- 42)`.
 pub fn parse_values(text: &str) -> Result<Model, String> {
     let mut model = Model::new();
     for s in parse_sexps(text)? {
@@ -1609,16 +1683,28 @@ pub fn parse_values(text: &str) -> Result<Model, String> {
             if pair.len() != 2 {
                 return Err("expected (name value)".into());
             }
-            let value = atom(&pair[1])?;
-            let bits = match value {
-                "true" => vec![true],
-                "false" => vec![false],
-                _ => literal_bits(value)?,
+            let value = match &pair[1] {
+                Sexp::List(minus) => match minus.as_slice() {
+                    [Sexp::Atom("-"), Sexp::Atom(digits)] => Value::Int(-natural(digits)?),
+                    _ => return Err("expected a value".into()),
+                },
+                Sexp::Atom("true") => Value::Bits(vec![true]),
+                Sexp::Atom("false") => Value::Bits(vec![false]),
+                Sexp::Atom(a) if a.starts_with('#') => Value::Bits(literal_bits(a)?),
+                Sexp::Atom(digits) => Value::Int(natural(digits)?),
             };
-            model.insert(atom(&pair[0])?.to_string(), bits);
+            model.insert(atom(&pair[0])?.to_string(), value);
         }
     }
     Ok(model)
+}
+
+/// The number of `digits`, decimal digits only.
+fn natural(digits: &str) -> Result<BigInt, String> {
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("not a number: {digits}"));
+    }
+    Ok(digits.parse().expect("decimal digits are a number"))
 }
 
 /// Why vxc did not accept an answer of the solver.
@@ -2150,9 +2236,9 @@ mod tests {
         )
         .unwrap();
         let mut model = Model::new();
-        model.insert("x".into(), bits(0x0f, 8));
-        model.insert("y".into(), bits(0x3c, 8));
-        model.insert("z".into(), bits(0b110110, 6));
+        model.insert("x".into(), Value::Bits(bits(0x0f, 8)));
+        model.insert("y".into(), Value::Bits(bits(0x3c, 8)));
+        model.insert("z".into(), Value::Bits(bits(0b110110, 6)));
         let cases: &[(&str, u64, usize)] = &[
             ("(bvnot x)", 0xf0, 8),
             ("(bvand x y)", 0x0c, 8),
@@ -2186,7 +2272,10 @@ mod tests {
             let t = q2
                 .term(&parse_sexps(term).unwrap()[0], &mut symbols)
                 .unwrap();
-            let mut memo = vec![None; q2.terms.len()];
+            let mut memo = Memo {
+                bits: vec![None; q2.terms.len()],
+                ints: vec![None; q2.terms.len()],
+            };
             assert_eq!(
                 q2.eval(t, &model, &mut memo).unwrap(),
                 bits(*value, *w),
@@ -2238,6 +2327,45 @@ mod tests {
             check_sat(q, "((a #x0b))"),
             Err(Rejected::Values(_))
         ));
+    }
+
+    #[test]
+    fn a_model_of_ints_is_checked_with_the_smt_lib_meaning_of_each_operator() {
+        let q = "(declare-const x Int)\n(declare-const y Int)\n(assert (<= 0 x 10))\n\
+                 (assert (= (+ x (* 2 y)) 7))\n(assert (= (mod x 3) 1))\n(assert (> y (- 5)))\n";
+        assert_eq!(check_sat(q, "((x 1) (y 3))"), Ok(()));
+        assert_eq!(check_sat(q, "((x 7) (y 0))"), Ok(()));
+        assert_eq!(check_sat(q, "((x 4) (y 3))"), Err(Rejected::False));
+        assert_eq!(check_sat(q, "((x (- 5)) (y 6))"), Err(Rejected::False));
+        // SMT-LIB rounds `div` so that `mod` is never below 0, also for a divisor below 0.
+        for (term, holds) in [
+            ("(= (mod x 3) 1)", true),
+            ("(= (div x 3) (- 1))", true),
+            ("(= (mod x (- 3)) 1)", true),
+            ("(= (div x (- 3)) 1)", true),
+            ("(= (ite (< x 0) (- x) x) 2)", true),
+            ("(= (ite (> x 0) x (- x)) 2)", true),
+            ("(distinct x (- 2))", false),
+            ("(>= x (- 2))", true),
+            ("(< x (- 2))", false),
+        ] {
+            let q = format!("(declare-const x Int)\n(assert {term})\n");
+            let want = if holds { Ok(()) } else { Err(Rejected::False) };
+            assert_eq!(check_sat(&q, "((x (- 2)))"), want, "{term}");
+        }
+        let q = "(declare-const x Int)\n(assert (= (mod x 0) 1))\n";
+        assert!(matches!(check_sat(q, "((x 1))"), Err(Rejected::Values(_))));
+        let q = "(declare-const x Int)\n(assert (<= x 1))\n";
+        for values in ["((x #x1))", "((x -1))", "((x (- (- 1))))", "((y 1))"] {
+            assert!(
+                matches!(check_sat(q, values), Err(Rejected::Values(_))),
+                "{values}"
+            );
+        }
+        assert_eq!(
+            check_sat(q, "((x 100000000000000000000000))"),
+            Err(Rejected::False)
+        );
     }
 
     #[test]

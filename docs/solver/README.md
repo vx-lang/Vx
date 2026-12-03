@@ -25,9 +25,9 @@ compiles and runs it, and checks that it prints the text below it.
 `scripts/build_solver_library.sh` builds the library beside vxc, and `src/hir/vx_solver.rs` loads
 it.
 
-Today `src/hir/seam.rs` can use the solver, with `VX_SOLVER=vx`. `src/hir/prover.rs` still uses
-z3. The integer solver answers its `QF_LIA` queries, and vxc checks each `unsat` answer. #4391
-plans to send the queries of `prover.rs` to the solver.
+With `VX_SOLVER=vx`, `src/hir/seam.rs` sends its bit-vector queries to the solver, and
+`src/hir/prover.rs` sends its linear integer queries (`QF_LIA`). A nonlinear query (`QF_NIA`) of the
+prover still goes to z3. vxc checks each answer of the solver.
 
 ## vxc checks every answer
 
@@ -114,8 +114,8 @@ uses z3.
 
 ## The queries of prover.rs
 
-`VX_SOLVER_QUERIES=<folder>` makes vxc write each query that `prover.rs` sends to z3 to that folder,
-with the answer of z3. `tests/solver/queries/` keeps a sample of the `QF_LIA` queries from one run of
+`VX_SOLVER_QUERIES=<folder>` makes vxc write each query that `prover.rs` sends to that folder, with
+the answer of the solver. `tests/solver/queries/` keeps a sample of the `QF_LIA` queries from one run of
 the test suite. The [integer solver](integers.md#tests) must give the answer of z3 on each. Its
 [README](../../tests/solver/queries/README.md) says how to make a new sample.
 

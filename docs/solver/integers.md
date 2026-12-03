@@ -204,6 +204,22 @@ second query of the example, the leaf is the table of [The loop](#the-loop), and
 The numbers of a proof can be large. The constants of wrapping arithmetic reach 2^128, and a weight
 of a leaf can have hundreds of digits. So the checker uses exact fractions of big integers.
 
+## In the prover
+
+With `VX_SOLVER=vx`, `src/hir/prover.rs` sends each `QF_LIA` query to a new session of this
+solver, with a limit of 10,000 steps. vxc checks each answer before it uses it:
+
+- For `sat`, it evaluates each assertion with the values of `get-value`. It computes `div` and
+  `mod` as SMT-LIB does, so `mod` is never below 0. A `div` or `mod` by 0 has no value, so vxc
+  rejects a model that needs one.
+- For `unsat`, it checks the proof, as [How vxc checks the proof](#how-vxc-checks-the-proof) says.
+
+An answer that fails its check is an error, and the condition is not proved. A `QF_NIA` query
+still goes to z3.
+
+In one run of the test suite, the prover sent 1600 different `QF_LIA` queries. Each answer of this
+solver was the answer of z3. The most steps that a query needed was 923, and the median was 6.
+
 ## Tests
 
 - `tests/backend/pass/std_algo_smt_integers.vx` has one small query for each operator. Each has
@@ -214,12 +230,12 @@ of a leaf can have hundreds of digits. So the checker uses exact fractions of bi
   vxc must not accept it.
 - `tests/integration_test/smt_integer_queries_agree_with_z3.rs` runs the 45 queries of
   `tests/solver/queries/` and the 14 of its folder `slow/`. The prover sent them to z3 in a run of
-  the test suite. Each answer must be the answer of z3. For each `sat` answer, z3 must accept the values of `get-value`. For
-  each `unsat` answer, vxc must accept the proof.
+  the test suite. Each answer must be the answer of z3. For each `sat` answer, vxc and z3 must
+  accept the values of `get-value`. For each `unsat` answer, vxc must accept the proof.
+- `tests/integration_test/prover_uses_the_vx_solver.rs` checks a program with contracts with each
+  solver, and the errors must be the same. A library that gives a false answer proves nothing.
 
 ## Not yet
 
-- **The prover.** #4391 sends the queries of `prover.rs` to this solver with `VX_SOLVER=vx`. vxc
-  does not compute Int terms yet, so #4391 also checks the values of a `sat` answer in vxc.
 - **Speed.** The simplex sees the atoms only after the SAT solver sets all of them. #4392 checks
   the bounds during the search of the SAT solver.

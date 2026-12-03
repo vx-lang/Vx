@@ -126,63 +126,32 @@ impl SmtProver {
 
     /// `prove`, which also writes the query to `folder` when there is one.
     fn prove_and_save(&self, folder: Option<&std::path::Path>) -> Result<bool, String> {
-        let logic = if self.nonlinear { "QF_NIA" } else { "QF_LIA" };
-        let mut script = format!("(set-option :rlimit {Z3_STEP_LIMIT})\n(set-logic {logic})\n");
         let sorts = self.resolve_sorts()?;
-
+        let mut body = String::new();
         for decl in &self.declarations {
             if sorts.get(decl) == Some(&Sort::Bool) {
-                script.push_str(&format!("(declare-const {decl} Bool)\n"));
+                body.push_str(&format!("(declare-const {decl} Bool)\n"));
                 continue;
             }
-            script.push_str(&format!("(declare-const {} Int)\n", decl));
+            body.push_str(&format!("(declare-const {} Int)\n", decl));
             if let Some((lo, hi)) = self.ranges.get(decl).and_then(int_range) {
-                script.push_str(&format!("(assert (<= {lo} {decl} {hi}))\n"));
+                body.push_str(&format!("(assert (<= {lo} {decl} {hi}))\n"));
             }
         }
-
         for assertion in &self.assertions {
-            script.push_str(&format!("(assert {})\n", assertion));
+            body.push_str(&format!("(assert {})\n", assertion));
         }
-
-        script.push_str("(check-sat)\n");
 
         let start = std::time::Instant::now();
-        let mut child = match Command::new("z3")
-            .arg("-in")
-            .arg("-smt2")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-        {
-            Ok(c) => c,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // Used to return Ok(false) -- UNSAT -- so the proof "trivially succeeded" and
-                // compilation continued. That made a missing solver indistinguishable from a
-                // discharged obligation. These prover callers do not read VX_ALLOW_UNVERIFIED,
-                // so the message must not advertise that escape hatch.
-                return Err(crate::hir::solver::prover_missing_message(&e.to_string()));
-            }
-            Err(e) => return Err(format!("Failed to spawn z3: {}", e)),
+        // The solver written in Vx knows linear arithmetic only, so z3 answers a nonlinear query.
+        let (script, answer) = if !self.nonlinear && crate::hir::vx_solver::chosen() {
+            prove_with_vx(&body)?
+        } else {
+            let logic = if self.nonlinear { "QF_NIA" } else { "QF_LIA" };
+            prove_with_z3(&format!(
+                "(set-option :rlimit {Z3_STEP_LIMIT})\n(set-logic {logic})\n{body}(check-sat)\n"
+            ))?
         };
-
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(script.as_bytes())
-                .map_err(|e| e.to_string())?;
-        }
-
-        let output = child.wait_with_output().map_err(|e| e.to_string())?;
-        let result_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        // Each name has its sort and each term is well formed, so z3 rejects nothing. A rejected
-        // fact would be left out without a word.
-        assert!(
-            !result_str.contains("(error"),
-            "z3 rejected part of a query of the prover. This is a bug in the compiler.\n\
-             The query:\n{script}\nThe answer of z3:\n{result_str}"
-        );
-        let answer = solver_result(&result_str, output.status.success());
         if let Some(folder) = folder {
             let status = match answer {
                 Ok(true) => "sat",
@@ -539,9 +508,93 @@ fn static_sort(e: &Expr, type_of: IntTypeOf) -> Option<Sort> {
     }
 }
 
+/// z3 answers `script`: whether its assertions have a solution. An error before z3 answers is
+/// the outer error, and an answer that is neither `sat` nor `unsat` is the inner one.
+type Asked = Result<(String, Result<bool, String>), String>;
+
+/// Sends `script` to a new z3 process. Returns `script` and the answer of z3.
+fn prove_with_z3(script: &str) -> Asked {
+    let mut child = match Command::new("z3")
+        .arg("-in")
+        .arg("-smt2")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Used to return Ok(false) -- UNSAT -- so the proof "trivially succeeded" and
+            // compilation continued. That made a missing solver indistinguishable from a
+            // discharged obligation. These prover callers do not read VX_ALLOW_UNVERIFIED,
+            // so the message must not advertise that escape hatch.
+            return Err(crate::hir::solver::prover_missing_message(&e.to_string()));
+        }
+        Err(e) => return Err(format!("Failed to spawn z3: {}", e)),
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(script.as_bytes())
+            .map_err(|e| e.to_string())?;
+    }
+
+    let output = child.wait_with_output().map_err(|e| e.to_string())?;
+    let result_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    // Each name has its sort and each term is well formed, so z3 rejects nothing. A rejected
+    // fact would be left out without a word.
+    assert!(
+        !result_str.contains("(error"),
+        "z3 rejected part of a query of the prover. This is a bug in the compiler.\n\
+         The query:\n{script}\nThe answer of z3:\n{result_str}"
+    );
+    let answer = solver_result(&result_str, output.status.success());
+    Ok((script.to_string(), answer))
+}
+
+/// The most work the solver written in Vx may do on one query. A step is a conflict or a
+/// propagation of the SAT solver, or a pivot, a branch or a cut of simplex. It counts steps, not
+/// seconds, so the answer is the same on every machine. Each query of a run of the test suite
+/// needed at most 923 steps.
+const VX_STEP_LIMIT: u64 = 10_000;
+
+/// The commands before the assertions of a query to the solver written in Vx.
+fn vx_preamble() -> String {
+    format!(
+        "(set-option :produce-proofs true)\n(set-option :rlimit {VX_STEP_LIMIT})\n\
+         (set-logic QF_LIA)\n"
+    )
+}
+
+/// Sends the declarations and assertions of `body` to a new session of the solver written in
+/// Vx, and checks its answer (`vx_solver::Session::check`). Returns the query and the answer.
+fn prove_with_vx(body: &str) -> Asked {
+    use crate::hir::vx_solver::{Answer, Session};
+    let mut session =
+        Session::open().map_err(|e| crate::hir::solver::prover_vx_missing_message(&e))?;
+    let preamble = vx_preamble();
+    let reply = session.run(&preamble);
+    if !reply.is_empty() {
+        return Err(format!(
+            "the solver written in Vx did not take the preamble: {reply}"
+        ));
+    }
+    let script = format!("{preamble}{body}(check-sat)\n");
+    let answer = match session.check(&preamble, body) {
+        Ok(Answer::Sat(_)) => Ok(true),
+        Ok(Answer::Unsat) => Ok(false),
+        Ok(Answer::Unknown) => Err(format!(
+            "the solver written in Vx found neither a proof nor a counterexample. It may have \
+             reached its limit of {VX_STEP_LIMIT} steps"
+        )),
+        Err(e) => Err(e),
+    };
+    Ok((script, answer))
+}
+
 /// With `VX_SOLVER_QUERIES=<folder>`, `prove` writes each query to `<folder>/<hash>.smt2`, with
-/// the answer of z3. It also adds a line to `<folder>/calls.txt` for each call: the hash, the
-/// answer and the microseconds that z3 took.
+/// the answer of the solver. It also adds a line to `<folder>/calls.txt` for each call: the hash,
+/// the answer and the microseconds that the solver took.
 const QUERIES_FOLDER: &str = "VX_SOLVER_QUERIES";
 
 fn save_query(folder: &std::path::Path, script: &str, status: &str, time: std::time::Duration) {
