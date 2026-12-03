@@ -1162,8 +1162,8 @@ struct Blaster {
 
 /// A sum of integer variables of the simplex plus a constant. The variables are in order, and no
 /// coefficient is 0.
-/// The order of `Ord` is the order of the two sums of a product: the terms one by one, a sum that
-/// is the start of the other first, and then the constants.
+/// The order of `Ord` is the order of the two sums in the key of a product: the terms one by one, a
+/// sum that is the start of the other first, and then the constants.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct Sum {
     terms: Vec<(usize, BigInt)>,
@@ -1460,15 +1460,23 @@ impl Blaster {
         q
     }
 
-    /// The variable `p` of the product of the sums `x` and `y`, as `Session::product` makes it.
-    fn product(&mut self, x: Sum, y: Sum) -> usize {
-        let key = if y < x { (y, x) } else { (x, y) };
+    /// The variable `p` of the product of the sums `a` and `b`, as `Session::product` makes it. A
+    /// new product keeps `a` and `b` in this order.
+    fn product(&mut self, a: Sum, b: Sum) -> usize {
+        let swap = b < a;
+        let key = if swap { (b, a) } else { (a, b) };
         if let Some(&p) = self.products.get(&key) {
             return p;
         }
         let p = self.new_int_var();
         self.products.insert(key.clone(), p);
-        self.product_of.insert(p, key);
+        let (first, second) = key;
+        let sums = if swap {
+            (second, first)
+        } else {
+            (first, second)
+        };
+        self.product_of.insert(p, sums);
         p
     }
 
@@ -3101,6 +3109,33 @@ mod tests {
                 error: LemmaError::WrongId { expected: 5 }
             })
         );
+    }
+
+    /// The proof of std::algo::smt for `PRODUCT` with `(* y x)`. The product keeps `y` as its first
+    /// sum, so atom 5 is `y <= -1`, and lemma 9, form 3 at (0, 0), is `(y <= -1) (x >= 1) (p <= 0)`.
+    const PRODUCT_Y_X_PROOF: &str = "(product 5 5 6 -7\n (tangent 2 0 0 1))\n\
+                                     (product 6 3 2 8\n (tangent 2 1 1 1))\n\
+                                     (product 7 -3 -2 -7\n (tangent 2 0 0 2))\n\
+                                     (product 8 -9 -10 8\n (tangent 2 1 1 2))\n\
+                                     (product 9 5 -2 4\n (tangent 2 0 0 3))\n\
+                                     (product 10 3 -10 -11\n (tangent 2 1 1 3))\n\
+                                     (product 11 -3 6 4\n (tangent 2 0 0 4))\n\
+                                     (product 12 -9 2 -11\n (tangent 2 1 1 4))\n\
+                                     (lemma 13 -8 10 9 -4\n (leaf (1 8) (1 -10) (1 -9) (1 4)))\n\
+                                     (lemma 14 -8 2 9 -4\n (leaf (1 8) (1 -2) (1 -9) (1 4)))\n\
+                                     (lemma 15 -8 2 3 -4\n (leaf (1 8) (1 -2) (1 -3) (1 4)))\n\
+                                     16 8 0 3 2 6 0\n\
+                                     17 -10 -11 0 3 10 0\n\
+                                     18 -9 -11 0 2 12 0\n\
+                                     19 10 9 0 16 4 13 0\n\
+                                     20 9 0 16 2 4 14 0\n\
+                                     21 -11 0 20 18 0\n\
+                                     22 0 16 2 3 4 15 0\n";
+
+    #[test]
+    fn a_product_keeps_its_sums_in_the_order_of_the_query() {
+        let query = PRODUCT.replace("(* x y)", "(* y x)");
+        assert_eq!(check_unsat(&query, PRODUCT_Y_X_PROOF), Ok(()));
     }
 
     #[test]
