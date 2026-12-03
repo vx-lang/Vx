@@ -13,6 +13,7 @@ lake -d frontends/lean build --wfail                       # vxlc and the test p
 source config.local && cargo build --release --bin vxc --bin vx-format
 venv/bin/python3 frontends/lean/tests/syntax_check.py       # the printed Vx parses
 venv/bin/python3 frontends/lean/tests/diff_runner.py        # the test runner
+venv/bin/python3 frontends/lean/tests/runtime_runner.py     # the runtime packages
 ```
 
 When you add a constructor to `Vxlc/IR/VxAST.lean`, add a sample of it to

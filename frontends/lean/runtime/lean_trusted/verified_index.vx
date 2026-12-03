@@ -1,0 +1,19 @@
+//===- verified_index.vx - Vx Lean frontend -----------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A read of a `Vec` element without a bounds check, for an index that Lean proved in range, such
+// as the index of `Array.uget`. `SliceBuf` in lean_core uses it.
+//===----------------------------------------------------------------------===//
+import core::ptr;
+import std::vec;
+
+/// The element at `idx`, with no bounds check. Lean proved that `idx < v.len()`.
+pub fn vec_get_verified<T>(v : &Vec<T>, idx : u64) -> &T {
+  let data : *mut T = v.as_mut_ptr();
+  let element : *mut T = offset_mut(data, idx as i64);
+  return unsafe { &*element };
+}

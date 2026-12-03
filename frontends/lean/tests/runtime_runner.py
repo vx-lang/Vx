@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""Run the tests of the runtime packages lean_trusted and lean_core.
+
+    venv/bin/python3 frontends/lean/tests/runtime_runner.py              # every test
+    venv/bin/python3 frontends/lean/tests/runtime_runner.py shared_counts.vx
+
+Run it with the Python of the repository's `venv`. It needs `vxc` (`cargo build --release`), and
+the Lean toolchain that `frontends/lean/lean-toolchain` names (through elan).
+
+Each test is a Vx program in `frontends/lean/runtime/tests/`. The runner builds it with both
+packages, as vxlc does, and with `--no-trusted-code lean_core`. Then it runs the program and
+checks its standard output in one of two ways:
+
+- When a Lean file with the same name is beside the test, the runner builds that file with
+  Lean's C backend and runs it. The two programs must give the same standard output, standard
+  error and exit code.
+- Otherwise, each `// EXPECT: ` line of the test is one line of the output, in order, and the
+  exit code must be 0.
+
+It also runs `vxc --audit` on each test. The audit must list trusted code in the frontend only in
+`lean_trusted`.
+
+The runner writes the programs to `frontends/lean/tests/out/runtime/`. It exits with 1 when a test
+fails.
+
+Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+See LICENSE for license information.
+SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+"""
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+TESTS = Path(__file__).resolve().parent
+FRONTEND = TESTS.parent
+REPO = FRONTEND.parent.parent
+RUNTIME = FRONTEND / "runtime"
+RUNTIME_TESTS = RUNTIME / "tests"
+TRUSTED = RUNTIME / "lean_trusted"
+OUT = TESTS / "out" / "runtime"
+
+# A program that runs longer than this is stopped, and its test fails.
+RUN_SECONDS = 120
+
+EXPECT = re.compile(r"^// EXPECT: ?(.*)$")
+# A line of the audit: the file, the line and the column of one trusted fact.
+AUDIT_LINE = re.compile(r"^(\S+):\d+:\d+: ")
+
+
+class Failure(Exception):
+    """A step of a test failed. The message says which step, and shows its output."""
+
+
+def step(what, args, cwd=None):
+    """Run one step of a build. A step that fails stops the test. Answers the output."""
+    done = subprocess.run(args, cwd=cwd, capture_output=True, text=True)
+    if done.returncode != 0:
+        raise Failure(f"{what} failed (exit {done.returncode}):\n{done.stdout}{done.stderr}")
+    return done.stdout + done.stderr
+
+
+def run_program(program):
+    """Run a program. Answers its standard output, its standard error and its exit code."""
+    try:
+        done = subprocess.run([str(program)], capture_output=True, timeout=RUN_SECONDS)
+    except subprocess.TimeoutExpired:
+        raise Failure(f"{program} ran longer than {RUN_SECONDS} seconds")
+    return done.stdout, done.stderr, done.returncode
+
+
+def package_args():
+    """The arguments that give vxc the two runtime packages, as vxlc gives them."""
+    return [
+        "--package", f"lean_core={RUNTIME / 'lean_core'}",
+        "--package", f"lean_trusted={TRUSTED}",
+    ]
+
+
+def has_emit_exe(vxc):
+    """Whether this vxc can link a program itself (`--action emit-exe`)."""
+    done = subprocess.run([str(vxc), "--help"], capture_output=True, text=True)
+    return "emit-exe" in done.stdout
+
+
+def shared_library(name):
+    """The file name of a shared library on this system, such as `libvx_std_core.dylib`."""
+    return f"lib{name}{'.dylib' if sys.platform == 'darwin' else '.so'}"
+
+
+def link(vxc, obj, program):
+    """Link an object file from `vxc --action emit-obj` with the libraries that `run-jit` links.
+    It is the link step of vxlc (`linkObject` in Vxlc/Build.lean), for a vxc without emit-exe."""
+    llvm_config = os.environ.get("LLVM_CONFIG_PATH", "llvm-config")
+    llvm_lib = step("llvm-config --libdir", [llvm_config, "--libdir"]).strip()
+    named = [Path(os.environ["VX_RUNTIME_LIB_DIR"])] if "VX_RUNTIME_LIB_DIR" in os.environ else []
+    candidates = [d / shared_library("vx_std_core") for d in named + [vxc.parent / ".." / "lib", vxc.parent]]
+    runtime_lib = next((c for c in candidates if c.exists()), None)
+    if runtime_lib is None:
+        raise Failure(f"cannot find the Vx runtime library. It looked for {candidates}")
+    args = [
+        os.environ.get("CLANG_PATH", "clang"),
+        f"-Wl,-rpath,{llvm_lib}", f"-Wl,-rpath,{runtime_lib.parent}",
+        str(obj), "-o", str(program),
+        f"{llvm_lib}/{shared_library('mlir_c_runner_utils')}",
+        f"{llvm_lib}/{shared_library('mlir_runner_utils')}",
+        str(runtime_lib),
+    ]
+    if sys.platform.startswith("linux"):
+        args.append("-Wl,--allow-shlib-undefined")
+    step("clang", args + ["-lm"])
+
+
+def build_vx(test, work, vxc):
+    """Build the test with both packages, and refuse trusted code in lean_core, as vxlc does."""
+    program = work / "vx_program"
+    emit_exe = has_emit_exe(vxc)
+    target = program if emit_exe else work / "vx_program.o"
+    step("vxc", [str(vxc), "--action", "emit-exe" if emit_exe else "emit-obj", "-O2",
+                 *package_args(), "--no-trusted-code", "lean_core", str(test),
+                 "-o", str(target)], cwd=REPO)
+    if not emit_exe:
+        link(vxc, target, program)
+    return program
+
+
+def build_lean(test, work):
+    """Build the Lean file with Lean's C backend. elan takes the Lean version from the
+    lean-toolchain file of the frontend, because the tools run in that directory."""
+    c_file = work / "lean.c"
+    program = work / "lean_program"
+    step("lean -c", ["lean", "-c", str(c_file), str(test)], cwd=FRONTEND)
+    step("leanc", ["leanc", "-O3", "-DNDEBUG", str(c_file), "-o", str(program)], cwd=FRONTEND)
+    return program
+
+
+def check_audit(test, vxc):
+    """The audit may list trusted code in the frontend only in lean_trusted."""
+    output = step("vxc --audit", [str(vxc), "--audit", *package_args(), str(test)], cwd=REPO)
+    for line in output.splitlines():
+        match = AUDIT_LINE.match(line)
+        if not match:
+            continue
+        place = (REPO / match.group(1)).resolve()
+        if place.is_relative_to(FRONTEND) and not place.is_relative_to(TRUSTED):
+            raise Failure(f"the audit lists trusted code outside lean_trusted:\n  {line}")
+
+
+def first_difference(expected, actual):
+    """The first line of two outputs that differs, with its number."""
+    a, b = expected.split(b"\n"), actual.split(b"\n")
+    for number, (x, y) in enumerate(zip(a, b), start=1):
+        if x != y:
+            return f"line {number}:\n    expected: {x!r}\n    got:      {y!r}"
+    shorter = "expected" if len(a) < len(b) else "got"
+    return f"the {shorter} output ends after line {min(len(a), len(b))}"
+
+
+def differences(expected, actual):
+    """The parts of the two results that differ. For an output, the first line that differs."""
+    found = []
+    for name, a, b in zip(("stdout", "stderr"), expected, actual):
+        if a != b:
+            found.append(f"  {name}, {first_difference(a, b)}")
+    if expected[2] != actual[2]:
+        found.append(f"  exit code: expected {expected[2]}, got {actual[2]}")
+    return found
+
+
+def run_test(test, vxc):
+    """Run one test. Answers None when it passes, and the reason when it fails."""
+    work = OUT / test.stem
+    work.mkdir(parents=True, exist_ok=True)
+    try:
+        check_audit(test, vxc)
+        actual = run_program(build_vx(test, work, vxc))
+        lean_file = test.with_suffix(".lean")
+        if lean_file.exists():
+            expected = run_program(build_lean(lean_file, work))
+        else:
+            lines = [m.group(1) for m in map(EXPECT.match, test.read_text().splitlines()) if m]
+            if not lines:
+                raise Failure("the test has no `// EXPECT:` line and no Lean file beside it")
+            stdout = "".join(line + "\n" for line in lines).encode()
+            # The stderr of a test with EXPECT lines is not checked.
+            expected = (stdout, actual[1], 0)
+    except Failure as e:
+        return str(e)
+    diff = differences(expected, actual)
+    return "\n".join(["the output differs:"] + diff) if diff else None
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("tests", nargs="*", type=Path, help="tests to run")
+    parser.add_argument("--vxc", type=Path, default=REPO / "target" / "release" / "vxc",
+                        help="the vxc to use (default: target/release/vxc)")
+    args = parser.parse_args()
+
+    if not args.vxc.exists():
+        sys.exit(f"{args.vxc} is missing. Build it with: cargo build --release --bin vxc")
+
+    tests = sorted(
+        t if t.is_absolute() else RUNTIME_TESTS / t for t in args.tests
+    ) or sorted(RUNTIME_TESTS.glob("*.vx"))
+    if not tests:
+        sys.exit("no tests found")
+
+    failed = 0
+    for test in tests:
+        reason = run_test(test, args.vxc)
+        if reason is None:
+            print(f"PASS {test.name}")
+        else:
+            failed += 1
+            print(f"FAIL {test.name}: {reason}")
+    print(f"{len(tests) - failed} passed, {failed} failed")
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()
