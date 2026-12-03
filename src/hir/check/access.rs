@@ -3071,7 +3071,92 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// The checker has checked the arguments of the call. `held` comes from
+    /// Whether a value of type `ty` can hold a borrow: a reference, a closure, or a struct or
+    /// enum with a part that can. A closure that captures a variable is a `Closure_` struct. A
+    /// struct with no such part, such as one from `v.get_ref(0).clone()`, can have a borrow on
+    /// record that it does not hold.
+    pub(crate) fn can_hold_a_borrow(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Function(..) => true,
+            Type::Struct(n, _) if n.starts_with("Closure_") => true,
+            ty => self.env.decls.can_hold_a_borrow(ty, &mut Vec::new()),
+        }
+    }
+
+    /// The variables that each of `operands` names and that can hold a borrow.
+    pub(crate) fn holders_in_each(
+        &self,
+        operands: &[Expr],
+    ) -> Vec<std::collections::HashSet<String>> {
+        operands
+            .iter()
+            .map(|e| {
+                let mut names = std::collections::HashSet::new();
+                Self::extract_uses_expr(e, &mut names);
+                names.retain(|name| {
+                    self.lookup(name)
+                        .is_some_and(|(ty, _)| self.can_hold_a_borrow(ty))
+                });
+                names
+            })
+            .collect()
+    }
+
+    /// The call holds the value of an argument until it runs. When the value, of type `ty`,
+    /// can hold a borrow, add the variables in the argument, `names`, to `held`. Then they stay
+    /// in use while the later arguments run.
+    pub(crate) fn hold_the_value(
+        &self,
+        ty: &Type,
+        names: Option<&std::collections::HashSet<String>>,
+        held: &mut std::collections::HashSet<String>,
+    ) {
+        if let Some(names) = names.filter(|_| self.can_hold_a_borrow(ty)) {
+            held.extend(names.iter().cloned());
+        }
+    }
+
+    /// Start to check the operands of a call. Until [`Self::end_the_operands`], a borrow that a
+    /// variable in `later` holds is still used. Gives whether it started, which the end needs.
+    pub(crate) fn start_the_operands(&mut self, later: std::collections::HashSet<String>) -> bool {
+        if self.speculating {
+            return false;
+        }
+        self.borrow.used_later_by_calls.push(later);
+        true
+    }
+
+    /// What a call uses after its argument `i`: `held`, and the names in the arguments after
+    /// `i`. `held` is the function or the receiver, and the earlier arguments that
+    /// [`Self::hold_the_value`] added. `arguments` comes from [`Self::holders_in_each`].
+    pub(crate) fn used_after_operand(
+        held: &std::collections::HashSet<String>,
+        arguments: &[std::collections::HashSet<String>],
+        i: usize,
+    ) -> std::collections::HashSet<String> {
+        let mut names = held.clone();
+        for later in arguments.iter().skip(i + 1) {
+            names.extend(later.iter().cloned());
+        }
+        names
+    }
+
+    /// The next operand of the call: the call uses the variables in `later` after it.
+    pub(crate) fn next_operand(&mut self, started: bool, later: std::collections::HashSet<String>) {
+        if let (true, Some(top)) = (started, self.borrow.used_later_by_calls.last_mut()) {
+            *top = later;
+        }
+    }
+
+    /// The checker checked the operands of the call. `started` comes from
+    /// [`Self::start_the_operands`].
+    pub(crate) fn end_the_operands(&mut self, started: bool) {
+        if started {
+            self.borrow.used_later_by_calls.pop();
+        }
+    }
+
+    /// The checker checked the arguments of the call. `held` comes from
     /// [`Self::hold_for_the_arguments`].
     pub(crate) fn release_the_arguments(&mut self, held: bool) {
         if held {

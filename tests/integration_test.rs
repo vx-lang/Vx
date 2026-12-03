@@ -71,8 +71,10 @@ mod integration_test {
     mod shipped_programs_compile;
     mod smt_answers_pass_the_checker;
     mod smt_integer_queries_agree_with_z3;
+    mod solver_answers_are_cached;
     mod solver_policy_test;
     mod solver_questions_of_raw_pointer_writes;
+    mod solvers_agree_on_random_queries;
     // It patches ELF libraries with patchelf, and pocl runs on Linux.
     #[cfg(target_os = "linux")]
     mod spirv_images_on_pocl;
