@@ -1844,7 +1844,9 @@ impl<'a> TypeChecker<'a> {
                 let lhs = std::mem::replace(&mut self.checking_assign_lhs, false);
                 let errors_before_index = self.errors.inner.len();
                 let moved_before_index = self.moved_marks_before_arguments(used_place.as_ref());
+                let held = self.hold_for_the_arguments(used_place.as_ref(), true, None);
                 self.check_expr_type(idx);
+                self.release_the_arguments(held);
                 self.refuse_a_move_of_the_receiver(
                     used_place.as_ref(),
                     moved_before_index,
@@ -2946,6 +2948,132 @@ impl<'a> TypeChecker<'a> {
             message,
             Some(crate::diagnostic::SourceSpan::from_ast_span(at)),
         );
+    }
+
+    /// The borrow table before the receiver and the arguments of a call run, for
+    /// [`Self::hold_for_the_arguments`]. `None` when speculating.
+    pub(crate) fn borrows_before_the_operands(
+        &self,
+    ) -> Option<std::collections::HashMap<crate::symbol::Symbol, Vec<crate::hir::env::BorrowRecord>>>
+    {
+        (!self.speculating).then(|| self.borrow.snapshot())
+    }
+
+    /// Start to check the arguments of a call, or the index of a tensor. Until
+    /// [`Self::release_the_arguments`], an assignment to `receiver`, or to a value that the
+    /// receiver borrows, is an error. `before` comes from [`Self::borrows_before_the_operands`].
+    /// Gives whether it started, which the release needs.
+    pub(crate) fn hold_for_the_arguments(
+        &mut self,
+        receiver: Option<&(String, Vec<String>, crate::syntax::Span)>,
+        is_index: bool,
+        before: Option<
+            &std::collections::HashMap<crate::symbol::Symbol, Vec<crate::hir::env::BorrowRecord>>,
+        >,
+    ) -> bool {
+        if self.speculating {
+            return false;
+        }
+        let receiver = receiver
+            .and_then(|(root, path, _)| Some((root.clone(), self.scope_of(root)?, path.clone())));
+        self.borrow
+            .held_by_calls
+            .push(crate::hir::borrow_cx::HeldByCall {
+                receiver,
+                is_index,
+                borrows: Vec::new(),
+            });
+        self.hold_the_borrows_of_the_operands(true, before);
+        true
+    }
+
+    /// Add what the operands checked so far borrow for the call, with no variable to hold the
+    /// borrow. Call it before each argument after the first.
+    pub(crate) fn hold_the_borrows_of_the_operands(
+        &mut self,
+        held: bool,
+        before: Option<
+            &std::collections::HashMap<crate::symbol::Symbol, Vec<crate::hir::env::BorrowRecord>>,
+        >,
+    ) {
+        let (true, Some(before)) = (held, before) else {
+            return;
+        };
+        let borrows = self
+            .borrow
+            .temporaries_since(before)
+            .into_iter()
+            .filter_map(|(base, path)| Some((base.to_string(), self.scope_of(&base)?, path)))
+            .collect();
+        if let Some(call) = self.borrow.held_by_calls.last_mut() {
+            call.borrows = borrows;
+        }
+    }
+
+    /// The checker has checked the arguments of the call. `held` comes from
+    /// [`Self::hold_for_the_arguments`].
+    pub(crate) fn release_the_arguments(&mut self, held: bool) {
+        if held {
+            self.borrow.held_by_calls.pop();
+        }
+    }
+
+    /// E4009 when an argument of a call assigns what the call uses after its arguments run: the
+    /// place that the call runs on, a value that holds it, or a value that an earlier argument
+    /// borrows. In `g[0].push(if c { g = h; 1 } else { 0 })`, `push` would write into the
+    /// vector that the assignment freed. The index of a tensor is the same. Gives whether it
+    /// reported.
+    pub(crate) fn refuse_assigning_what_a_call_holds(
+        &mut self,
+        root: &str,
+        path: &[String],
+        place: &str,
+        at: &crate::syntax::Span,
+    ) -> bool {
+        if self.speculating || self.borrow.skip_borrow_check || self.borrow.held_by_calls.is_empty()
+        {
+            return false;
+        }
+        let Some(scope) = self.scope_of(root) else {
+            return false;
+        };
+        let overlaps = |(name, s, p): &(String, usize, Vec<String>)| {
+            name == root && *s == scope && crate::hir::places::paths_may_alias(path, p)
+        };
+        let mut message = None;
+        for call in self.borrow.held_by_calls.iter().rev() {
+            if let Some((name, _, p)) = call.receiver.as_ref().filter(|r| overlaps(r)) {
+                let what = crate::hir::places::display_place(name, p);
+                message = Some(if call.is_index {
+                    format!(
+                        "`{place}` is assigned by the index into `{what}`, and the index uses \
+                         `{what}` after the assignment"
+                    )
+                } else {
+                    format!(
+                        "`{place}` is assigned by an argument of a call on `{what}`, and the \
+                         call uses `{what}` after the assignment"
+                    )
+                });
+                break;
+            }
+            if call.borrows.iter().any(overlaps) {
+                message = Some(format!(
+                    "`{place}` is assigned while an earlier argument of the call borrows it, \
+                     and the call uses the borrow after the assignment"
+                ));
+                break;
+            }
+        }
+        let Some(message) = message else {
+            return false;
+        };
+        self.errors.error_with_code(
+            crate::diagnostic::DiagnosticCode::E4009,
+            message,
+            Some(crate::diagnostic::SourceSpan::from_ast_span(at)),
+        );
+        true
     }
 
     /// Record that `place` changes, so its variable's `mut` is needed. Call it before `place`

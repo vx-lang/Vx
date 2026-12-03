@@ -569,7 +569,9 @@ pub enum DiagnosticCode {
     E4008,
     /// An assignment to a variable, or a field or element of it, while a `&` borrow of it is
     /// still used afterwards: `let r = &x; x = 2;` and then a use of `r`. The borrow would see
-    /// the value change under it.
+    /// the value change under it. A call uses its receiver, and what its earlier arguments
+    /// borrow, after its arguments run. So in `g[0].push(if c { g = h; 1 } else { 0 })`, the
+    /// argument must not assign `g`.
     E4009,
     /// A change to a variable declared without `mut`: assigning it, or a field or element of
     /// it, borrowing it `&mut`, or calling a method that takes `&mut self` on it. Declare it
