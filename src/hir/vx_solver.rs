@@ -23,8 +23,8 @@ use std::path::{Path, PathBuf};
 
 use crate::hir::smt_check;
 
-/// The environment variable that chooses the solver. `vx` chooses the solver written in Vx, and
-/// `both` chooses z3 and the solver written in Vx together. Any other value, or none, chooses z3.
+/// The environment variable that chooses the solver. `z3` chooses z3, and `both` chooses z3 and the
+/// solver written in Vx together. Any other value, or none, chooses the solver written in Vx.
 pub const SOLVER: &str = "VX_SOLVER";
 
 /// The environment variable that names the library file, for a layout where vxc cannot find it.
@@ -167,9 +167,9 @@ fn remember(key: &str, kept: Kept) {
 /// The solvers that answer the queries of vxc.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Choice {
-    /// z3, when `VX_SOLVER` is not `vx` or `both`.
+    /// z3, for `VX_SOLVER=z3`.
     Z3,
-    /// The solver written in Vx, for `VX_SOLVER=vx`.
+    /// The solver written in Vx, when `VX_SOLVER` is not `z3` or `both`.
     Vx,
     /// Both, for `VX_SOLVER=both`. Each query goes to z3 and to the solver written in Vx, and vxc
     /// uses the answer of z3. vxc prints a warning for each query where the answers disagree, as
@@ -180,15 +180,10 @@ pub enum Choice {
 /// The solvers that `VX_SOLVER` chooses.
 pub fn choice() -> Choice {
     match std::env::var(SOLVER).as_deref() {
-        Ok("vx") => Choice::Vx,
+        Ok("z3") => Choice::Z3,
         Ok("both") => Choice::Both,
-        _ => Choice::Z3,
+        _ => Choice::Vx,
     }
-}
-
-/// Whether the user chose the solver written in Vx alone.
-pub fn chosen() -> bool {
-    choice() == Choice::Vx
 }
 
 /// For `VX_SOLVER=both`: prints `report` and `query` as a warning. With `VX_SOLVER_QUERIES`, also
@@ -311,7 +306,7 @@ pub fn library_path() -> Result<PathBuf, String> {
     Err(format!(
         "the library of the Vx solver is missing. Looked in:\n{looked}\nIn a source checkout, \
          build it with `scripts/build_solver_library.sh target/<profile>/vxc`. Or point \
-         {SOLVER_LIB} at the file."
+         {SOLVER_LIB} at the file, or set {SOLVER}=z3 to use z3."
     ))
 }
 

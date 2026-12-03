@@ -25,9 +25,9 @@ compiles and runs it, and checks that it prints the text below it.
 `scripts/build_solver_library.sh` builds the library beside vxc, and `src/hir/vx_solver.rs` loads
 it.
 
-With `VX_SOLVER=vx`, `src/hir/seam.rs` sends its bit-vector queries to the solver, and
+vxc uses this solver by default: `src/hir/seam.rs` sends its bit-vector queries to it, and
 `src/hir/prover.rs` sends its integer queries (`QF_LIA` and `QF_NIA`). vxc checks each answer of
-the solver.
+the solver. `VX_SOLVER=z3` chooses z3.
 
 ## vxc checks every answer
 
@@ -106,11 +106,11 @@ An `unsat` answer means that the program is correct at that seam. A correct prog
 source config.local
 cargo build --release
 scripts/build_solver_library.sh target/release/vxc
-VX_SOLVER=vx target/release/vxc tests/warnings/pass/w1027_relaxed_transfer_loses_visibility.vx
+target/release/vxc tests/warnings/pass/w1027_relaxed_transfer_loses_visibility.vx
 ```
 
-`VX_SOLVER_LIB` gives the path of the library when it is not beside vxc. Without `VX_SOLVER`, vxc
-uses z3.
+`VX_SOLVER_LIB` gives the path of the library when it is not beside vxc. A release of Vx has the
+library in `lib/`. With `VX_SOLVER=z3`, vxc uses z3, and needs no library.
 
 ## The cache of answers
 
