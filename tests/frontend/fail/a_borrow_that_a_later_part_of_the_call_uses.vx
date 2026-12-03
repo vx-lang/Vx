@@ -8,9 +8,10 @@
 // RUN: not vxc %s 2>&1 | FileCheck %s
 //
 // A call uses its later arguments, its receiver and the function it calls after an argument
-// runs. So a `&mut` borrow held by one of them is still in use while the argument runs, even
-// when nothing after the statement uses it. In `show(v.get_ref(0), clear_it(r))`, `clear_it`
-// frees the buffer of `v`, and `show` then reads the freed buffer.
+// runs. So a borrow held by one of them is still in use while the argument runs, even when
+// nothing after the statement uses it. The holder can be a reference, a closure or a struct
+// with a reference in it. In `show(v.get_ref(0), replace_it(r))`, `replace_it` frees the buffer
+// of `v`, and `show` then reads the freed buffer.
 
 import std::vec;
 
@@ -26,9 +27,23 @@ fn grid(x : i64) -> Vec<Vec<i64>> {
   return g;
 }
 
-fn clear_it(r : &mut Vec<i64>) -> i64 {
-  r.clear();
+struct Holder {
+  r : &i64,
+}
+
+impl Holder {
+  fn read(self : &Holder, k : i64) -> i64 {
+    return *self.r + k;
+  }
+}
+
+fn replace_it(r : &mut Vec<i64>) -> i64 {
+  *r = one(9i64);
   return 0i64;
+}
+
+fn add(a : i64, b : i64) -> i64 {
+  return a + b;
 }
 
 fn show(e : &i64, k : i64) -> i64 {
@@ -39,7 +54,7 @@ fn a_later_argument_uses_a_reference() -> i64 {
   let mut v = one(1i64);
   let r = &mut v;
   // CHECK: Error[E4004] at {{.*}}.vx:[[@LINE+1]]:17: Cannot borrow 'v' because it is already borrowed as mutable.
-  return show(v.get_ref(0), clear_it(r));
+  return show(v.get_ref(0), replace_it(r));
 }
 
 fn a_later_argument_calls_a_closure() -> i64 {
@@ -66,7 +81,7 @@ fn the_argument_calls_a_closure_that_assigns_the_receiver() -> i64 {
 fn the_call_calls_a_closure_that_changes_the_argument() -> i64 {
   let mut v = one(1i64);
   let mut f = |e : &i64| {
-    v.clear();
+    v = one(9i64);
     *e
   };
   // CHECK: Error[E4004] at {{.*}}.vx:[[@LINE+1]]:14: Cannot borrow 'v' because it is already borrowed as mutable. The closure 'f' changes it
@@ -79,6 +94,24 @@ fn the_receiver_is_a_reference() -> i64 {
   // CHECK: Error[E4004] at {{.*}}.vx:[[@LINE+1]]:12: Cannot borrow 'v' because it is already borrowed as mutable.
   r.push(v.len() as i64);
   return 0i64;
+}
+
+fn a_later_argument_reads_through_a_struct() -> i64 {
+  let mut v = one(1i64);
+  let h = Holder {
+    r : v.get_ref(0)
+  };
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:25: Cannot borrow 'v' as mutable because it is also borrowed as immutable.
+  return add(replace_it(&mut v), h.read(0i64));
+}
+
+fn the_receiver_is_a_struct_that_holds_a_reference() -> i64 {
+  let mut v = one(1i64);
+  let h = Holder {
+    r : v.get_ref(0)
+  };
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:28: Cannot borrow 'v' as mutable because it is also borrowed as immutable.
+  return h.read(replace_it(&mut v));
 }
 
 fn main() -> i32 {

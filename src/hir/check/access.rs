@@ -3010,10 +3010,19 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// The references and closures that each of `operands` names. A closure that captures a
-    /// variable is a `Closure_` struct. A value of another type, such as a struct from
-    /// `v.get_ref(0).clone()`, can have a borrow on record that it does not hold, so its name is
-    /// left out.
+    /// Whether a value of type `ty` can hold a borrow: a reference, a closure, or a struct or
+    /// enum with a part that can. A closure that captures a variable is a `Closure_` struct. A
+    /// struct with no such part, such as one from `v.get_ref(0).clone()`, can have a borrow on
+    /// record that it does not hold.
+    pub(crate) fn can_hold_a_borrow(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Function(..) => true,
+            Type::Struct(n, _) if n.starts_with("Closure_") => true,
+            ty => self.env.decls.can_hold_a_borrow(ty, &mut Vec::new()),
+        }
+    }
+
+    /// The variables that each of `operands` names and that can hold a borrow.
     pub(crate) fn holders_in_each(
         &self,
         operands: &[Expr],
@@ -3023,20 +3032,27 @@ impl<'a> TypeChecker<'a> {
             .map(|e| {
                 let mut names = std::collections::HashSet::new();
                 Self::extract_uses_expr(e, &mut names);
-                names.retain(|name| match self.lookup(name).map(|(ty, _)| ty) {
-                    Some(Type::Struct(n, _)) => n.starts_with("Closure_"),
-                    Some(ty) => matches!(
-                        ty,
-                        Type::Borrow { .. }
-                            | Type::Ref(..)
-                            | Type::Closure(..)
-                            | Type::Function(..)
-                    ),
-                    None => false,
+                names.retain(|name| {
+                    self.lookup(name)
+                        .is_some_and(|(ty, _)| self.can_hold_a_borrow(ty))
                 });
                 names
             })
             .collect()
+    }
+
+    /// The call holds the value of an argument until it runs. When the value, of type `ty`,
+    /// can hold a borrow, add the variables in the argument, `names`, to `held`. Then they stay
+    /// in use while the later arguments run.
+    pub(crate) fn hold_the_value(
+        &self,
+        ty: &Type,
+        names: Option<&std::collections::HashSet<String>>,
+        held: &mut std::collections::HashSet<String>,
+    ) {
+        if let Some(names) = names.filter(|_| self.can_hold_a_borrow(ty)) {
+            held.extend(names.iter().cloned());
+        }
     }
 
     /// Start to check the operands of a call. Until [`Self::end_the_operands`], a borrow that a
@@ -3049,14 +3065,15 @@ impl<'a> TypeChecker<'a> {
         true
     }
 
-    /// What a call uses after its argument `i`: `always`, and the names in the arguments after
-    /// `i`. `arguments` comes from [`Self::holders_in_each`].
+    /// What a call uses after its argument `i`: `held`, and the names in the arguments after
+    /// `i`. `held` is the function or the receiver, and the earlier arguments that
+    /// [`Self::hold_the_value`] added. `arguments` comes from [`Self::holders_in_each`].
     pub(crate) fn used_after_operand(
-        always: &std::collections::HashSet<String>,
+        held: &std::collections::HashSet<String>,
         arguments: &[std::collections::HashSet<String>],
         i: usize,
     ) -> std::collections::HashSet<String> {
-        let mut names = always.clone();
+        let mut names = held.clone();
         for later in arguments.iter().skip(i + 1) {
             names.extend(later.iter().cloned());
         }
