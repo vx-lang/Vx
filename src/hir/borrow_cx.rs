@@ -731,6 +731,17 @@ impl BorrowCx {
         }
     }
 
+    /// Each borrow that `holder` holds lasts at least to `depth`, the depth of its scope.
+    pub(crate) fn hold_at_least_to(&mut self, holder: &str, depth: usize) {
+        for records in self.active_borrows.values_mut() {
+            for r in records
+                .iter_mut()
+                .filter(|r| r.borrower_name.as_deref() == Some(holder))
+            {
+                r.scope_depth = r.scope_depth.min(depth);
+            }
+        }
+    }
     /// Set the records of `name` aside while a new variable of that name, declared at `depth`,
     /// is in scope.
     pub(crate) fn shadow(&mut self, name: &str, depth: usize) {
@@ -953,6 +964,20 @@ impl BorrowCx {
             }
         }
         shared
+    }
+
+    /// Add back each of `records`, as [`Self::added_since`] returned them, that is not there
+    /// now: the borrows one branch made, joined with the other branches'.
+    pub(crate) fn add_back(&mut self, records: Vec<(Symbol, BorrowRecord)>) {
+        for (base, record) in records {
+            let present = self
+                .active_borrows
+                .get(&base)
+                .is_some_and(|list| list.contains(&record));
+            if !present {
+                self.record_again(&base, record);
+            }
+        }
     }
 
     /// `table` without each borrow that an assignment ended and that is not in the table now:

@@ -476,6 +476,47 @@ impl<'a> TypeChecker<'a> {
         None
     }
 
+    /// Ends the scope of a branch whose value is the last expression of `block`. A variable of the
+    /// branch that the value names gives its borrows to the variable that takes the value, as in
+    /// `let s = if c { let q = v.get_ref(0); q } else { .. }`. So its borrows stay after the scope,
+    /// for the `let` to copy. They end when nothing uses the name.
+    pub(crate) fn pop_branch_scope(&mut self, block: &[Statement]) {
+        let names = match block.last() {
+            Some(Statement::ExprStmt(e)) if !e.has_semi => Self::value_variables(&e.expr),
+            _ => Vec::new(),
+        };
+        let kept = self.borrows_held_by(&names);
+        self.pop_scope();
+        let depth = self.scopes.len();
+        let kept = kept
+            .into_iter()
+            .map(|(base, mut r)| {
+                r.scope_depth = r.scope_depth.min(depth);
+                (base, r)
+            })
+            .collect();
+        self.borrow.add_back(kept);
+    }
+
+    /// Each borrow that one of `names` holds.
+    pub(crate) fn borrows_held_by(
+        &self,
+        names: &[crate::symbol::Symbol],
+    ) -> Vec<(crate::symbol::Symbol, crate::hir::env::BorrowRecord)> {
+        if names.is_empty() {
+            return Vec::new();
+        }
+        self.borrow
+            .added_since(&HashMap::new())
+            .into_iter()
+            .filter(|(_, r)| {
+                r.borrower_name
+                    .as_deref()
+                    .is_some_and(|b| names.iter().any(|n| n.as_ref() == b))
+            })
+            .collect()
+    }
+
     /// Whether control never reaches the end of `stmts`: it returns, breaks, continues, panics,
     /// aborts or calls a function declared `-> !` on every path.
     pub(crate) fn branch_ends_early(&self, stmts: &[Statement]) -> bool {
@@ -754,7 +795,7 @@ impl<'a> TypeChecker<'a> {
             }
             self.consteval.uncertain_branch_depth -= uncertain;
         }
-        self.pop_scope();
+        self.pop_branch_scope(&if_expr.then_block);
         if named {
             self.pointer_branches.pop();
         }
@@ -790,7 +831,7 @@ impl<'a> TypeChecker<'a> {
                     }
                     self.consteval.uncertain_branch_depth -= uncertain;
                 }
-                self.pop_scope();
+                self.pop_branch_scope(else_b);
                 if named {
                     self.pointer_branches.pop();
                 }
@@ -1741,7 +1782,7 @@ impl<'a> TypeChecker<'a> {
                     {
                         arms_that_can_end.push(arm.span);
                     }
-                    self.pop_scope();
+                    self.pop_branch_scope(&arm.body);
                     self.pointer_branches.pop();
                     let borrows = self.borrow.next_branch(&borrows_before);
                     let arm_ends = self.no_path_reaches_the_end(&arm.body);
