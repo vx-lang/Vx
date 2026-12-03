@@ -1,6 +1,72 @@
-# Lean 4 $\\to$ Safe Runtime-Free CPU Vx (`lean2vx`): Complete Discussion, Technical Specification & AI Execution Plan
+# Lean 4 $\\to$ Safe Runtime-Free CPU Vx (`vxlc`): Complete Discussion, Technical Specification & AI Execution Plan
 
-This document archives the complete architectural discussion, lines-of-code (LoC) estimation, compiler lowering specification, and milestone-by-milestone AI execution plan for building a full idiomatic Lean 4 to safe, zero-C-dependency CPU Vx transpiler (`lean2vx`).
+This document archives the complete architectural discussion, lines-of-code (LoC) estimation, compiler lowering specification, and milestone-by-milestone AI execution plan for building a full idiomatic Lean 4 to safe, zero-C-dependency CPU Vx transpiler (`vxlc`).
+
+The tracking issue is #4505. It splits this plan into steps.
+
+______________________________________________________________________
+
+## Corrections
+
+The first version of this plan had some wrong facts. Issue #4506 lists them. The rest of the
+document uses the corrected facts. If older text disagrees with this section, this section is
+correct.
+
+### Decisions since the first version
+
+1. The code lives in this repository, in `frontends/lean/`, as a second frontend of Vx (#4505).
+   Section 6.1 shows the layout. The first version showed a repository of its own.
+1. The compiler is `vxlc`, the Vx Lean compiler. The first version called it `lean2vx`, and its
+   Lean module directory `Lean2Vx/`. The directory is now `Vxlc/`.
+
+### Facts about Vx
+
+The source of each fact is `main` at 88fd94cf6.
+
+1. `vxc --machine host_cpu` and `runtime/fleet/host_cpu.vx` do not exist. `--machine` takes a file
+   that describes an accelerator. A program for the CPU needs no `--machine`. Use plain `vxc`, or
+   `--host default` (`src/driver.rs`).
+1. `IoRight`, `IoCap` and `TaskRight` do not exist. `main` takes `root: Root`. Its fields are the
+   rights `files`, `network`, `env`, `processes`, `stdin`, `stdout` and `stderr`. `File::open`
+   takes `&Files` (`stdlib/std/root.vx`, `stdlib/std/fs.vx`).
+1. Vx has no `goto`, no labelled loops or blocks, no `break` with a value and no guaranteed tail
+   calls (`src/parser/stmt.rs`). Section 4.3 and Pass 6 must not use labelled blocks.
+1. `u128` multiplication works (`tests/backend/pass/print_128_bit_integers.vx`). So the rule "No
+   `u128` Emission" may not be needed. #4514 checks the product of two large `u64` values.
+   `core::num` has no methods for `u128` yet.
+1. Vx has no `Rc` and no `Shared` type. `std` has `Box<T>` and `Arc<T>`, and `Arc<T>` always
+   counts with atomic operations. `lean_core` must write `Shared<T>` itself.
+1. The trust audit has two flags. `vxc --audit` lists what the compiler trusts without a proof.
+   `--no-trusted-code NAME` refuses `unsafe` code in a package that `--package NAME=DIR` gives.
+   So `lean_trusted`, the rest of `lean_core` and the generated code must be separate packages.
+1. Vx has scoped tasks (#1860): each task ends before its `tasks` block ends. A Lean `Task` can
+   outlive the function that made it. So section 5 needs a pool of worker tasks that `main`
+   starts.
+1. A Vx closure that captures a variable cannot leave the function that made it (#847). Vx has no
+   trait objects. So section 4.2 needs its closure enums.
+1. The first version named vxc v0.0.2. `Cargo.toml` says v0.0.6. The rules do not name a version,
+   because it changes.
+
+### Facts about Lean
+
+The source of each fact is Lean v4.35.0, `src/Lean/Compiler/LCNF/`.
+
+1. `getMonoDecl?` gives a function before `extractClosed` runs. In `Passes.lean`, `extractClosed`
+   runs after `saveMono`. So the closed terms are still inside the functions that `vxlc` reads.
+1. The mono phase has no `LetValue.pap`, `fap`, `reset` or `reuse`, and no `Code.inc` or
+   `Code.dec`. They exist only in the impure phase (`Basic.lean`). At the mono phase, a partial
+   application is a `LetValue.const` with fewer arguments than the function takes. A call of a
+   closure is a `LetValue.fvar`.
+1. `InferBorrow`, `ResetReuse` and `ExplicitRC` work on `.impure` code. `vxlc` cannot run them on
+   typed mono-phase code. It must port them.
+1. `vxlc` pins Lean v4.35.0, the version that `formal/memory_model/lean` uses. The first version
+   said v4.29.0 or later.
+
+### Facts the first version left out
+
+1. Lean's `Nat` subtraction stops at zero: `3 - 5 == 0`.
+1. Lean's `panic!`, and so `a[i]!` out of range, prints a message and returns the default value.
+   The program goes on. A Vx `panic` stops the program.
 
 ______________________________________________________________________
 
@@ -8,7 +74,7 @@ ______________________________________________________________________
 
 > **Prompt:** *How difficult is it to write a transpiler from Lean to Vx? Only to run on CPU to begin with.*
 
-Targeting **CPU-only** removes the hardest Vx-specific problem—mapping Lean definitions onto multi-device memory hierarchies and cross-device data movement—collapsing execution into a single host `--machine` declaration. Even on a single CPU memory space, however, the engineering difficulty spans an order of magnitude depending on **where you tap into Lean 4's compiler pipeline** and **whether you allow linking against Lean's C runtime (`libleanrt`) or require safe, zero-dependency Vx**.
+Targeting **CPU-only** removes the hardest Vx-specific problem—mapping Lean definitions onto multi-device memory hierarchies and cross-device data movement. A program for the CPU needs no `--machine` file: plain `vxc` compiles it. Even on a single CPU memory space, however, the engineering difficulty spans an order of magnitude depending on **where you tap into Lean 4's compiler pipeline** and **whether you allow linking against Lean's C runtime (`libleanrt`) or require safe, zero-dependency Vx**.
 
 | Transpiler Architecture | Difficulty | Estimated Effort | Supported Lean Surface | Core Bottleneck |
 |---|---|---|---|---|
@@ -41,7 +107,7 @@ If your goal is not merely linking `libleanrt`, but emitting **safe, zero-runtim
 
 ### Practical Roadmap for a First CPU Prototype
 
-1. **Target a "Systems Lean" subset first (`EmitVx.lean`):** Hook into `LCNF` right after `mono` and borrow inference. Support fixed-width scalars, structs, non-recursive enums, and `ByteArray`/`Array` targeting a single CPU `--machine` profile. Have the transpiler emit a hard diagnostic whenever `LCNF` introduces a heap `inc` (forcing the Lean author to use linear ownership or explicit `.clone()`) or an unsaturated `pap` closure.
+1. **Target a "Systems Lean" subset first (`EmitVx.lean`):** Hook into `LCNF` right after `mono` and borrow inference. Support fixed-width scalars, structs, non-recursive enums, and `ByteArray`/`Array` for the CPU (plain `vxc`, no `--machine`). Have the transpiler emit a hard diagnostic whenever `LCNF` introduces a heap `inc` (forcing the Lean author to use linear ownership or explicit `.clone()`) or an unsaturated `pap` closure.
 1. **Map Lean's `@&` and `reset`/`reuse` directly to Vx ownership:** Translate `@&` parameters to Vx borrows, owned parameters to moves, and uniquely owned `Array.set` / constructor updates into in-place Vx mutation. This yields formally verified Lean algorithms that compile to zero-allocation, `libleanrt`-free safe Vx.
 1. **Add an optional `libleanrt` fallback lane later:** If you eventually need general inductive trees (`List`, `RBNode`) or higher-order combinators for control-plane logic, isolate `lean_object` pointers behind an opaque wrapper module using `extern` C bindings so verified hot loops stay in pure safe Vx.
 
@@ -71,11 +137,11 @@ The crucial insight that makes this tractable instead of a multi-year moonshot i
 
 In Lean 4's modernized `LCNF` backend, hooking in at the very end (`ToImpure` / `EmitC`) is **too late** for safe Vx: by `impure`, Lean has erased all heap types into untyped `lean_object*` (`obj` / `tagged`), flattened ADTs into raw byte-offset projections (`proj_i` / `set x[i]`), and committed to raw untyped memory reuse. `vxc` cannot typecheck raw untyped slot mutation as safe code.
 
-Instead, you fork the pipeline right after **`LCNF.Mono`** (monomorphization + lambda lifting) and run Lean's **`InferBorrow`** and **`ExplicitRC`** analyses at the **typed** level before object erasure:
+Instead, you fork the pipeline right after **`LCNF.Mono`** (monomorphization + lambda lifting) and port Lean's **`InferBorrow`** and **`ExplicitRC`** analyses to the **typed** level before object erasure. Lean runs them only on `.impure` code, so they cannot run unchanged on typed mono-phase code:
 
 1. **Preserve Algebraic Types + Polymorphism:** Where Lean's `Mono` pass leaves unresolved polymorphic parameters as erased `lcErased` ($\\blacksquare$) pointers (uniformly boxed), you have two scalable choices:
    - **Whole-program monomorphization in `vxc`:** Emit generic Vx functions `fn map<A, B>(...)` wherever Lean erased a `Type` parameter to $\\blacksquare$, letting `vxc`'s parallel generic instantiation specialize concrete layouts and eliminate boxing entirely.
-   - **Fallback `AnyBox` enum/trait object:** Only for genuinely existential types or recursive polymorphic containers where monomorphization does not terminate, wrap values in a safe heap-allocated `Shared<Erased>` handle.
+   - **Fallback `AnyBox` enum (Vx has no trait objects):** Only for genuinely existential types or recursive polymorphic containers where monomorphization does not terminate, wrap values in a safe heap-allocated `Shared<Erased>` handle.
 1. **Keep Constructor Types Intact for Reuse:** Instead of untyped `reset`/`reuse` across arbitrary constructors of matching byte size (which requires `unsafe` pointer casts), restrict safe in-place reuse to **same-constructor updates** (which covers ~90% of `List.map`, `RBNode` rebalancing, and state updates) and emit safe mutable field reassignment when uniqueness holds.
 
 ### 2. Solving the Six Core Subsystems Without `libleanrt`
@@ -85,11 +151,11 @@ To compile 100% of pure and `IO` Lean without linking a single line of C, your t
 | Idiomatic Lean Feature | Why `EmitC` Needs `libleanrt` | Safe, Runtime-Free Vx Lowering |
 |---|---|---|
 | **Persistent ADTs & Aliasing** (`List`, `Tree`, shared bindings) | Intrusive `m_rc` header on `lean_object*` with `lean_inc`/`lean_dec` and `Task`-aware atomic promotion | **`Shared<T>` / `Unique<T>` dual representation:** Unaliased values stay value/unique-owned; any LCNF `inc` transitions to `Shared<T>` with `clone_or_unwrap(x) -> Unique<T> \| T` replacing runtime `lean_is_exclusive` |
-| **Higher-Order Currying & `pap`** (partial applications) | Heap-allocated `lean_closure_object` with dynamic arity counter and C varargs dispatch (`lean_apply_n`) | **Typed Closure Defunctionalization:** Per function signature `(A, B) -> C`, generate a safe `enum Fn_AB_C` carrying captured environments as typed struct variants; saturated calls remain direct static calls (`LCNF.ReduceArity` already eliminates ~85%+ of currying) |
-| **Join Points (`jp`/`jmp`) & Mutual Tail Calls** | C labels + `goto` inside functions; C compiler `musttail` / stack growth | **Structured CFG Reconstruction:** Self-recursive `jp` lowers to `loop` with mutable state bindings; forward DAG join points become labeled block merges or hoisted local helpers; mutual tail recursion lowers to a local state-machine `enum` loop |
+| **Higher-Order Currying & partial applications** (`pap` in the impure phase) | Heap-allocated `lean_closure_object` with dynamic arity counter and C varargs dispatch (`lean_apply_n`) | **Typed Closure Defunctionalization** (a Vx closure that captures a variable cannot leave its function, #847): Per function signature `(A, B) -> C`, generate a safe `enum Fn_AB_C` carrying captured environments as typed struct variants; saturated calls remain direct static calls (`LCNF.ReduceArity` already eliminates ~85%+ of currying) |
+| **Join Points (`jp`/`jmp`) & Mutual Tail Calls** | C labels + `goto` inside functions; C compiler `musttail` / stack growth | **Structured CFG Reconstruction:** Self-recursive `jp` lowers to `loop` with mutable state bindings; forward DAG join points become hoisted local helpers or a state `enum` (Vx has no labelled blocks and no `break` with a value); mutual tail recursion lowers to a local state-machine `enum` loop |
 | **Copy-on-Write `Array` $\\alpha$ & `ByteArray`** | `lean_array_uget` / `lean_ensure_exclusive_array` | **Pure-Vx `CowArray<T>`:** Backed by `Shared<Buffer<T>>`. `Array.set` calls `.into_mut()`, mutating in place in $O(1)$ when `refcount == 1` or cloning the backing slice when aliased. Kernel bounds proofs (`h : i < a.size`) map to a single audited `unsafe_get_verified` intrinsic |
 | **Unbounded `Nat` & `Int`** | Tagged 63-bit pointer (`lean_box`) spilling to C GMP `mpz_t` on overflow | **63-bit Small-Nat + Pure-Vx Limb Vec:** `struct Nat(u64)` using LSB tag for $0 \\le n < 2^{63}$ (branch-predicted fast path in 2 CPU instructions) and an index/handle or `Shared<Slice<u64>>` fallback for multi-limb arithmetic written in pure Vx |
-| **Ambient `IO`, `ST`, & `Task` Concurrency** | Ambient C syscalls + `lean_io_mk_world()` + C++ `lean::task_manager` threadpool | **Capability Threading + Vx Scheduler:** Replace Lean's erased `IO.RealWorld` token with `&mut IoCap` threaded from `main`; `ST` $s\\ \\alpha$ lowers to region-local mutable Vx references (`&mut Region`); `Task` $\\alpha$ lowers to a ~400-line pure-Vx work-stealing threadpool |
+| **Ambient `IO`, `ST`, & `Task` Concurrency** | Ambient C syscalls + `lean_io_mk_world()` + C++ `lean::task_manager` threadpool | **Capability Threading + Vx Scheduler:** Replace Lean's erased `IO.RealWorld` token with the rights of `root: Root`, threaded from `main`; `ST` $s\\ \\alpha$ lowers to region-local mutable Vx references (`&mut Region`); `Task` $\\alpha$ lowers to a ~400-line pure-Vx pool of worker tasks that `main` starts (Vx tasks are scoped, #1860) |
 
 ### 3. Two Subtle Semantic Traps in "Full Lean"
 
@@ -99,13 +165,13 @@ When scaling from toy programs to all of `Init`, `Std`, and `Mathlib`, two non-o
 
 One reason Lean 4 is faster than Swift or Rust's `Arc<T>` on AST traversals is that **Lean heap objects start with non-atomic reference counts**. Only when an object crosses into `Task.spawn` / `IO.asTask` does Lean walk its reachable subgraph (`lean_mark_mt`) and flip its RC header negative so subsequent `inc`/`dec` use atomic `fetch_add`.
 
-- **In Safe Vx:** If you naively lower every `inc` to an atomic `Arc<T>`, compiler/symbolic workloads (like Lean's own elaborator or SAT/SMT proof checkers) will pay a **25–40% L1 atomic RMW penalty**. Your `lean_core.vx` `Shared<T>` should preserve Lean's split—either via type-level `Rc<T>` vs `Arc<T>` driven by escape analysis into `Task`, or via the same signed `isize` RC header inside `Shared<T>`'s tiny audited kernel.
+- **In Safe Vx:** If you naively lower every `inc` to an atomic `Arc<T>`, compiler/symbolic workloads (like Lean's own elaborator or SAT/SMT proof checkers) will pay a **25–40% L1 atomic RMW penalty**. Your `lean_core.vx` `Shared<T>` should preserve Lean's split. Vx has no `Rc<T>`, and the `Arc<T>` of `std` always counts with atomic operations. So `lean_core` writes `Shared<T>` itself, with the same signed RC header inside its tiny audited kernel.
 
 #### B. Module Initialization & Closed Term Extraction (`ExtractClosed`)
 
 Lean's `LCNF.ExtractClosed` pass hoists constant heap allocations (lookup tables, static strings, precomputed `Nat` constants, ground arrays) into module-level `initialize` functions or static data marked *persistent* (immortal RC = 0, never freed).
 
-- **In Safe Vx:** Safe Vx forbids mutable global state without capability synchronization. Static ground terms from Lean 4.30+ (`SimpleGroundExpr`) should compile straight into `const` read-only data sections in Vx (`'static` immutable borrows, zero RC traffic), while dynamic `builtin_initialize` expressions must be collected into a deterministic `init_world(&mut InitCap) -> StaticGlobals` struct constructed at startup in `main` and passed by immutable borrow (`&StaticGlobals`) alongside `&mut IoCap`.
+- **In Safe Vx:** Safe Vx forbids mutable global state without capability synchronization. Static ground terms from Lean 4.30+ (`SimpleGroundExpr`) should compile straight into `const` read-only data sections in Vx (`'static` immutable borrows, zero RC traffic), while dynamic `builtin_initialize` expressions must be collected into a deterministic `init_world(&mut InitCap) -> StaticGlobals` struct constructed at startup in `main` and passed by immutable borrow (`&StaticGlobals`) alongside the rights of `root: Root`. Note: `getMonoDecl?` gives each function before `extractClosed` runs. So the closed terms are still inside the functions that `vxlc` reads, and `vxlc` must extract them itself.
 
 ### 4. What You Still Cannot Compile (and Shouldn't Try)
 
@@ -118,10 +184,10 @@ Even in a "Full Idiomatic Lean" transpiler, ~2% of the Lean ecosystem consists o
 
 Building the full-language, runtime-free CPU compiler cleanly separates into four bounded engineering deliverables:
 
-1. **`lean_core.vx` Prelude (~2,000–3,000 LoC of Vx):** `Shared<T>`, `CowArray<T>`, UTF-8 `String` + `Substring`, tagged `Nat`/`Int` with multi-limb arithmetic, `IoCap` filesystem/stdio wrappers, and a basic `Task` pool. Only `Shared<T>`'s refcount cell and `CowArray<T>`'s verified unchecked indexing touch `unsafe` (~150 LoC total, formally auditable).
-1. **Typed LCNF Fork + Monomorphization Bridge (~2,500 LoC in Lean 4):** Tapping `LCNF` post-`Mono`, recovering generic type parameters where $\\blacksquare$ erasure occurred so `vxc` can monomorphize unboxed layouts, and running `InferBorrow` + `ExplicitRC` over typed constructors.
-1. **Structured Control Flow + Closure Defunctionalizer (~1,500 LoC in Lean 4):** Reconstructing `loop` / labeled blocks from `jp`/`jmp` (eliminating `goto`) and emitting typed closure dispatch enums for unsaturated `pap` values.
-1. **Intrinsic Intercept Table (~1,500 LoC in Lean 4):** Mapping the ~180 `@[extern]` primitives in `Init` (`Nat`, `String`, `Array`, `ByteArray`, `Float`, `ST`, `IO`) onto `lean_core.vx` functions and threading `&mut IoCap` + `&StaticGlobals` through impure call graphs.
+1. **`lean_core.vx` Prelude (~2,000–3,000 LoC of Vx):** `Shared<T>`, `CowArray<T>`, UTF-8 `String` + `Substring`, tagged `Nat`/`Int` with multi-limb arithmetic, filesystem/stdio wrappers that take the rights of `Root`, and a basic `Task` pool. Only `Shared<T>`'s refcount cell and `CowArray<T>`'s verified unchecked indexing touch `unsafe` (~150 LoC total, formally auditable).
+1. **Typed LCNF Fork + Monomorphization Bridge (~2,500 LoC in Lean 4):** Tapping `LCNF` post-`Mono`, recovering generic type parameters where $\\blacksquare$ erasure occurred so `vxc` can monomorphize unboxed layouts, and porting `InferBorrow` + `ExplicitRC` to run over typed constructors.
+1. **Structured Control Flow + Closure Defunctionalizer (~1,500 LoC in Lean 4):** Reconstructing `loop`s, local helpers and state enums from `jp`/`jmp` (Vx has no `goto` and no labelled blocks) and emitting typed closure dispatch enums for partial applications.
+1. **Intrinsic Intercept Table (~1,500 LoC in Lean 4):** Mapping the ~180 `@[extern]` primitives in `Init` (`Nat`, `String`, `Array`, `ByteArray`, `Float`, `ST`, `IO`) onto `lean_core.vx` functions and threading the rights of `Root` + `&StaticGlobals` through impure call graphs.
 
 Total footprint is roughly **7.5k–8.5k lines of compiler + prelude code**—about 3–4 months of focused systems work—and the payoff is huge: Lean's `InferBorrow` (`@&`) turns read-only traversals into zero-cost Vx borrows, `vxc` monomorphization unboxes polymorphic containers that even Lean's own C backend boxes, and same-constructor `reset`/`reuse` mutates uniquely owned structures in place without a single C runtime dependency.
 
@@ -133,16 +199,16 @@ ______________________________________________________________________
 
 Expect roughly **9,000 to 11,500 LoC** for a production-ready toolchain covering all of pure Lean, `Init`/`Std` data structures, `Task` concurrency, synchronous `IO`, Lake build integration, and differential tests—or **11,000 to 15,000 LoC** if you also implement async networking (`Std.Async`) and self-hosting compiler serialization.
 
-Within that budget, the **core transpiler and runtime prelude** account for **7,600 to 9,300 LoC** (with **less than 200 LoC** of audited `unsafe` Vx), because you reuse 100% of Lean's front-end elaborator, `LCNF.Mono`, borrow inference, and Perceus RC analysis on one side, and `vxc`'s generic instantiation and CPU codegen on the other.
+Within that budget, the **core transpiler and runtime prelude** account for **7,600 to 9,300 LoC** (with **less than 200 LoC** of audited `unsafe` Vx), because you reuse 100% of Lean's front-end elaborator and `LCNF.Mono`, and port its borrow inference and Perceus RC analysis, on one side, and `vxc`'s generic instantiation and CPU codegen on the other.
 
 ### 1. Lean-Side Compiler Backend (`EmitVx` in Lean 4): ~5,200 – 6,200 LoC
 
 | Component | Est. LoC | What Lives Here |
 |---|---|---|
 | **Typed LCNF Bridge & Perceus Lowering** | 1,700 – 2,000 | Forking post-`Mono` before untyped `obj` erasure; recovering generic type parameters for `vxc`; mapping `@&` borrows, `inc`/`dec`, and same-constructor `reset`/`reuse` |
-| **CFG Structurer (`jp`/`jmp` & Tail Calls)** | 750 – 950 | Lowering forward DAG join points to labeled blocks, self-tail jumps to `while` loops, and mutual tail recursion to local state-machine `enum` loops |
-| **Closure Defunctionalizer (`pap`)** | 650 – 850 | Collecting higher-order function signatures and emitting typed `Fn_*` capture enums + partial-application dispatchers |
-| **Module Init & Capability Threading** | 600 – 750 | Lowering ground constants to static read-only Vx data, collecting dynamic `initialize` blocks into `StaticGlobals`, and threading `&mut IoCap` |
+| **CFG Structurer (`jp`/`jmp` & Tail Calls)** | 750 – 950 | Lowering forward DAG join points to local helpers or state enums, self-tail jumps to `while` loops, and mutual tail recursion to local state-machine `enum` loops |
+| **Closure Defunctionalizer (partial applications)** | 650 – 850 | Collecting higher-order function signatures and emitting typed `Fn_*` capture enums + partial-application dispatchers |
+| **Module Init & Capability Threading** | 600 – 750 | Lowering ground constants to static read-only Vx data, collecting dynamic `initialize` blocks into `StaticGlobals`, and threading the rights of `Root` |
 | **`@[extern]` Intercepts & Vx Emitter** | 1,500 – 1,650 | Intercepting ~180 `Init` `@[extern]` symbols and pretty-printing valid Vx source (for comparison, Lean's flat `EmitC.lean` alone is ~1,200 LoC) |
 
 ### 2. Pure-Vx Runtime Prelude (`lean_core.vx` in Vx): ~2,400 – 3,100 LoC
@@ -154,12 +220,12 @@ This replaces Lean's C++ `libleanrt` (`object.cpp`, `thread.cpp`, `io.cpp`, and 
 | **`Shared<T>`, `Unique<T>`, & `Thunk<T>`** | 350 – 450 | Non-atomic single-threaded RC fast path + `mark_mt` atomic promotion on thread escape; `unwrap_or_clone` for in-place reuse (~100 LoC `unsafe`) |
 | **`CowArray<T>`, `ByteArray`, & `String`** | 550 – 700 | Copy-on-write buffers, UTF-8 codepoint/substring views, and proof-erased unchecked indexing (~50 LoC `unsafe`) |
 | **Tagged `Nat` & `Int` Bignums** | 650 – 850 | 63-bit LSB-tagged immediate fast path + pure-Vx multi-limb `u64` arithmetic (Karatsuba/schoolbook multiply, Knuth Algorithm D division, radix formatting) |
-| **Capability-Scoped Sync `IO` & `ST`** | 450 – 550 | `IoCap` file streams (`IO.FS.Stream`), stdio, env/process args, clocks, and scoped `ST.Ref` mutable cells |
+| **Capability-Scoped Sync `IO` & `ST`** | 450 – 550 | File streams (`IO.FS.Stream`) that take the rights of `Root`, stdio, env/process args, clocks, and scoped `ST.Ref` mutable cells |
 | **`Task` & `Promise` Scheduler** | 400 – 550 | Pure-Vx work-stealing threadpool, task dependency graphs, and `Promise` synchronization tokens |
 
 ### 3. Build Tooling & Optional Ecosystem Extensions: ~1,500 – 5,700 LoC
 
-- **Lake Build Facet & Differential Test Harness (1,500 – 2,200 LoC — Required):** A custom Lake facet (`lake build :vx`) that walks module dependency graphs, invokes `vxc --machine host_cpu`, and runs Lean's compiler test suite side-by-side against `EmitC` to verify bit-identical outputs.
+- **Lake Build Facet & Differential Test Harness (1,500 – 2,200 LoC — Required):** A custom Lake facet (`lake build :vx`) that walks module dependency graphs, invokes plain `vxc` (a CPU program needs no `--machine`), and runs Lean's compiler test suite side-by-side against `EmitC` to verify bit-identical outputs.
 - **`Std.Async` I/O Reactor (1,200 – 2,300 LoC — Optional):** Lean wires `Std.Async` timers, DNS, and TCP/UDP sockets to C++ `libuv` bindings under `src/runtime/uv/*`. Pure Lean, Mathlib, and CLI tools never link this, so you only need a pure-Vx `kqueue`/`epoll` layer here if compiling async network services.
 - **Self-Hosting `.olean` Region Compactor (700 – 1,200 LoC — Optional):** Replaces `src/runtime/compact.cpp`. Only needed if you want to compile **the `lean` compiler binary itself** into Vx and mmap precompiled `.olean` module headers at startup.
 
@@ -175,20 +241,22 @@ ______________________________________________________________________
 
 > **Prompt:** *ok make a detailed report on this plus make a plan at the end. as detailed as possible such that I can use AI to do this full project*
 
-Compiling full idiomatic Lean 4 into safe, zero-C-dependency CPU Vx (`lean2vx`) is best architected as an **out-of-tree Lean 4 compiler backend plugin** paired with a **~2,800-line pure-Vx runtime prelude (`lean_core`)**. Rather than forking Lean's C++ bootstrap (`stage0`), the transpiler hooks directly into `Lean.Compiler.LCNF.PassManager` and Lake's custom facet system, ingesting Lean declarations at the end of `Phase.mono` before untyped `lean_object*` erasure occurs and emitting deterministic, ownership-checked Vx modules compiled by `vxc`.
+Compiling full idiomatic Lean 4 into safe, zero-C-dependency CPU Vx (`vxlc`) is best architected as an **out-of-tree Lean 4 compiler backend plugin** paired with a **~2,800-line pure-Vx runtime prelude (`lean_core`)**. Rather than forking Lean's C++ bootstrap (`stage0`), the transpiler hooks directly into `Lean.Compiler.LCNF.PassManager` and Lake's custom facet system, ingesting Lean declarations at the end of `Phase.mono` before untyped `lean_object*` erasure occurs and emitting deterministic, ownership-checked Vx modules compiled by `vxc`.
 
 ______________________________________________________________________
 
 ### Section 1: Non-Negotiable Vx Target Constraints (Anti-Hallucination Rules)
 
-Any engineer or AI coding agent generating Vx code must obey six hard invariants of the Vx language specification (`vxc` v0.0.2) that differ sharply from Rust and C:
+Any engineer or AI coding agent generating Vx code must obey eight hard invariants of the Vx language specification that differ sharply from Rust and C:
 
 1. **Forbidden Constructs:** Vx has **no `static` items, no `union`, no inline assembly, and no `#[...]` attribute syntax**. Module-level `const` declarations require an explicit type and hold compile-time constants only.
 1. **Explicit Signatures as Complete Contracts:** Every function writes explicit types for all parameters and its return type (`-> void` for unit return, `-> !` for diverging code). Because `vxc` parses and typechecks function bodies in parallel across lock-free Rayon worker threads using 256-bit Global Identifiers (GIDs), a function's signature is the entire contract visible to callers.
 1. **Zero Implicit Conversions:** Integer and float widths never coerce implicitly; every cast uses explicit `as`.
 1. **The `usize` vs. Lean `USize` Trap:** In Vx, fixed-width integers (`i8`..`i64`, `u8`..`u64`) wrap two's-complement on `+`, `-`, and `*`, whereas **`usize` holds `0` to `i64::MAX` and halts the program on arithmetic overflow or out-of-range `as usize` casts**. Lean's `USize` specifies modular wrapping arithmetic (`USize.add`, bit-mixing hashes). Therefore, **Lean `USize` must lower to Vx `u64`**, converting to `usize` solely at buffer/slice indexing sites.
-1. **Avoid `u128` / `i128` in Generated Code:** 128-bit integer codegen is currently partial in `vxc`; implement wide 64-bit multiplication (`Nat` limb arithmetic) using pure `u64` 32-bit half-word splitting.
-1. **Explicit Capability Rights for I/O:** Safe Vx requires an explicit right passed by the caller to open files or sockets, and struct fields support independent borrows (`&T`, `&mut T`) and reborrows.
+1. **`u128` / `i128` in Generated Code:** `u128` multiplication works (`tests/backend/pass/print_128_bit_integers.vx`), but `core::num` has no methods for `u128` yet. #4514 checks the product of two large `u64` values. Until then, wide 64-bit multiplication (`Nat` limb arithmetic) may use pure `u64` 32-bit half-word splitting.
+1. **Explicit Capability Rights for I/O:** Safe Vx requires an explicit right passed by the caller to open files or sockets. `main` takes `root: Root`, whose fields are the rights `files`, `network`, `env`, `processes`, `stdin`, `stdout` and `stderr`. `File::open` takes `&Files`. There is no `IoRight` type. Struct fields support independent borrows (`&T`, `&mut T`) and reborrows.
+1. **Structured Control Flow Only:** Vx has no `goto`, no labelled loops or blocks, no `break` with a value and no guaranteed tail calls. Generated code uses `loop`, `while`, plain `break`, `continue`, `match` and helper functions.
+1. **Closures and Tasks Stay in Their Scope:** A Vx closure that captures a variable cannot leave the function that made it (#847), and Vx has no trait objects. Vx tasks are scoped (#1860): each task ends before its `tasks` block ends. So Lean closures become enums (section 4.2), and Lean tasks run on a pool of worker tasks that `main` starts (section 5).
 
 ______________________________________________________________________
 
@@ -198,13 +266,13 @@ ______________________________________________________________________
 
 Lean 4's modern `LCNF` pipeline executes across three ordered phases indexed by purity: `Phase.base` (`toNat = 0`), `Phase.mono` (`toNat = 1`), and `Phase.impure` (`toNat = 2`):
 
-- **What `Phase.base` and `Phase.mono` Give Us for Free:** Proof terms (`Prop`) and dependent indices erase to $\\blacksquare$ (`lcErased`); typeclasses specialize; nested closures hoist to top-level declarations via `lambdaLifting` (`monoPassesNoLambda` guarantees zero nested `Code.fun` closures remain); unused parameters vanish via `reduceArity`; and closed constant subterms hoist into `._closed_*` definitions via `extractClosed`.
+- **What `Phase.base` and `Phase.mono` Give Us for Free:** Proof terms (`Prop`) and dependent indices erase to $\\blacksquare$ (`lcErased`); typeclasses specialize; nested closures hoist to top-level declarations via `lambdaLifting` (`monoPassesNoLambda` guarantees zero nested `Code.fun` closures remain); and unused parameters vanish via `reduceArity`. `extractClosed`, which hoists closed constant subterms into `._closed_*` definitions, runs after `saveMono`. So the code that `getMonoDecl?` gives still has its closed terms inside the function.
 - **Why `ToImpure` Cannot Be Used Directly:** Transitioning from `Phase.mono` to `Phase.impure` (`Lean.Compiler.LCNF.ToImpure`) erases all heap inductive types into untyped `obj`, `tobj` (`tobject`), `tagged`, and `lcVoid`, turning constructor field reads and destructive updates into raw untyped slot projections that safe `vxc` must reject.
-- **Why Perceus Must Still Run:** Lean's borrow propagation (`PropagateBorrow`), destructive memory reuse (`ResetReuse`), borrow inference (`InferBorrow`), and explicit reference counting (`RC`) run in `Phase.impure`.
+- **Why `vxlc` Must Port Perceus:** Lean's borrow propagation (`PropagateBorrow`), destructive memory reuse (`ResetReuse`), borrow inference (`InferBorrow`), and explicit reference counting (`ExplicitRC`) work on `.impure` code only. `vxlc` cannot run them on typed mono-phase code. It must port them. The mono phase also has no `LetValue.pap`, `fap`, `reset` or `reuse`, and no `Code.inc` or `Code.dec`.
 
 #### 2.2 The Solution: Typed Perceus Over `Phase.mono`
 
-`lean2vx` registers a `PassInstaller` via `@[cpass]` (or reads stored declarations via `getMonoDecl?`) immediately at the end of `Phase.mono` and runs a **Typed Perceus Pass Suite** over `Decl Purity.pure` while preserving `LCNFType` inductive definitions:
+`vxlc` registers a `PassInstaller` via `@[cpass]` (or reads stored declarations via `getMonoDecl?`) immediately at the end of `Phase.mono` and runs its own port of Lean's Perceus passes, a **Typed Perceus Pass Suite**, over `Decl Purity.pure` while preserving `LCNFType` inductive definitions:
 
 ```text
 Lean 4 Frontend + Kernel Typechecker
@@ -213,17 +281,17 @@ Lean 4 Frontend + Kernel Typechecker
 LCNF Phase.base  (simp, pullInstances, specialize, eagerLambdaLifting)
         |
         v
-LCNF Phase.mono  (toMono, lambdaLifting, cse, reduceArity, extractClosed)
+LCNF Phase.mono  (toMono, reduceArity, lambdaLifting, cse, saveMono)
         |
-        +------------------> [Upstream Lean ToImpure -> EmitC] (Used as Differential Test Oracle)
+        +------------------> [Upstream Lean extractClosed -> ToImpure -> EmitC] (Used as Differential Test Oracle)
         |
-        v  <-- lean2vx Hooks Here (Typed LCNF: inductive types & ctors intact, zero local lambdas)
+        v  <-- vxlc Hooks Here (Typed LCNF: inductive types & ctors intact, zero local lambdas, closed terms not extracted)
   [Pass 1: Polymorphic Signature Recovery & DynVal Boundary Insertion]
   [Pass 2: Typed PropagateBorrow + Typed InferBorrow (SCC fixpoint)]
   [Pass 3: Typed Same-Ctor ResetReuse (R / D / S algorithm)]
   [Pass 4: Typed ExplicitRC (liveness-guided clone_ref / drop insertion)]
-  [Pass 5: Link-Unit Closure Defunctionalizer & Global/IoRight Reachability]
-  [Pass 6: Structured CFG Reconstruction (eliminating jp / jmp)]
+  [Pass 5: Link-Unit Closure Defunctionalizer & Global/Root-Rights Reachability]
+  [Pass 6: Structured CFG Reconstruction (eliminating jp / jmp, with no labelled blocks)]
   [Pass 7: Vx AST Pretty-Printer + vx-format + vxc --host default]
 ```
 
@@ -323,9 +391,11 @@ Lean's `InferBorrow` marks function and join-point parameters as either **borrow
 
 **The generated code does not rely on the drop points that Vx chooses.** In Vx, a value whose type implements `Drop` waits for the end of its block (`docs/lang/semantics.md` section 2.6). `Shared<T>` implements `Drop`, so this rule covers it. If the emitter left the drops to Vx, the count of a dead value would stay above 1 until the block ends. Then `Shared::take_unique` would return `None` where Lean reuses the cell. So Pass 4 writes an explicit `drop_val(x)`, which is `core::mem::drop(x)`, at each point where Lean has `dec x`. It writes `x.clone_ref()` at each `inc x`. Then the counts of `Shared<T>` match the counts in Lean. Vx keeps its drop rule, so this needs no change to the language.
 
-#### 4.2 Defunctionalizing Curried Closures (`pap`)
+#### 4.2 Defunctionalizing Curried Closures (Partial Applications)
 
-After `lambdaLifting` and `reduceArity`, direct saturated calls emit normal static Vx calls. Unsaturated partial applications (`LetValue.pap fnId args`) lower via **Link-Unit Arity-1 Curried Defunctionalization**:
+A Vx closure that captures a variable cannot leave the function that made it (#847), and Vx has no trait objects. So a Lean closure cannot become a Vx closure. It becomes a value of a generated enum.
+
+After `lambdaLifting` and `reduceArity`, direct saturated calls emit normal static Vx calls. The mono phase has no `LetValue.pap`: it exists only in the impure phase. At the mono phase, a partial application is a `LetValue.const` with fewer arguments than the function takes, and a call of a closure is a `LetValue.fvar`. Partial applications lower via **Link-Unit Arity-1 Curried Defunctionalization**:
 
 - Every partially applied function of remaining arity $n \\ge 1$ transitions through a generated `enum Closure1<A, R>` for each reachable `(A, R)` pair in the build graph (or `ClosureDyn` over `DynVal` for polymorphic closures).
 - Applying 1 argument dispatches via `match` on the `Closure1` variant:
@@ -337,10 +407,12 @@ After `lambdaLifting` and `reduceArity`, direct saturated calls emit normal stat
 
 In `Phase.mono` post-`lambdaLifting`, `LCNF.Code` contains only seven constructs: `let`, `jp`, `jmp`, `cases`, `return`, `unreach`, and `fun` (asserted unreachable post-lifting). Crucially, **`jmp j args` is always a block terminator**—control never resumes after a `jmp`.
 
+Vx has no `goto`, no labelled loops or blocks, no `break` with a value and no guaranteed tail calls. A plain `break` or `continue` acts on the innermost loop only. Pass 6 must not use labelled blocks.
+
 Pass 6 eliminates all `jp`/`jmp` nodes and mutual tail calls in three deterministic rules:
 
 1. **Direct Self-Tail Recursion:** A top-level function `fn foo(p0: T0, p1: T1) -> R` containing tail-position self-calls binds `let mut cur_p0: T0 = p0; let mut cur_p1: T1 = p1;` and wraps its body in `loop { ... }`, replacing each tail self-call with temporary parallel evaluation + reassignment + `continue`.
-1. **Acyclic Single-Exit Forward Join Points:** For `jp j (q0: Q0) := J; M` where `j` does not jump back to itself, emit a local state enum or single-iteration `loop { ... break; }` block that sets `jp_args` on `jmp j` and runs `J` afterward.
+1. **Acyclic Single-Exit Forward Join Points:** For `jp j (q0: Q0) := J; M` where `j` does not jump back to itself, emit a local state enum or single-iteration `loop { ... break; }` block that sets `jp_args` on `jmp j` and runs `J` afterward. Inside such a block, a `continue` for rule 1 would act on the inner loop. So a self-tail call inside it must set a flag or a state instead.
 1. **Cyclic / Mutually Recursive Join Points:** Partition local join points into Tarjan Strongly Connected Components (SCCs). Any SCC with cycles lowers to a flat state-machine `loop`:
 
 <!-- vx-doctest: skip (a sketch of generated code: its statements are not in a function) -->
@@ -368,23 +440,24 @@ ______________________________________________________________________
 
 ### Section 5: Pure-Vx Runtime Prelude (`lean_core`) & Capability Threading
 
-#### 5.1 Module Globals & `IoRight` Threading Without `static`
+#### 5.1 Module Globals & `Root` Rights Threading Without `static`
 
-Because Vx forbids `static` mutable globals and requires explicit caller rights for I/O, `lean2vx` lowers Lean's `ExtractClosed` constants and `IO.RealWorld` state token into two explicit context parameters computed by call-graph reachability:
+Because Vx forbids `static` mutable globals and requires explicit caller rights for I/O, `vxlc` lowers Lean's closed constants and `IO.RealWorld` state token into two explicit context parameters computed by call-graph reachability. `getMonoDecl?` gives each function before Lean's `extractClosed` runs, so `vxlc` extracts the closed terms itself.
 
-1. **`&LeanGlobals`:** Scalar and string literals emit as typed Vx `const` items. Heap-allocated closed constants (`._closed_i`, e.g., preallocated `Array` or `RBMap` tables) and `initialize` refs live as fields inside a generated `struct LeanGlobals` constructed once at program start (`init_globals(&mut io_right)`) with immortal reference counts (`rc == 0`) and passed as `globals: &LeanGlobals` *only* to functions whose transitive call graph reads a heap global.
-1. **`&mut IoRight`:** Lean compiles `IO` $\\alpha$ as `RealWorld -> EStateM.Result IO.Error RealWorld alpha`. Instead of erasing `RealWorld` to `lcVoid`, `lean2vx` replaces `RealWorld` with `io: &mut IoRight` carrying Vx's standard library filesystem/network rights and lowers `EStateM.Result` to a clean value `enum IoResult<T> { Ok(T), Err(IoError) }`.
+1. **`&LeanGlobals`:** Scalar and string literals emit as typed Vx `const` items. Heap-allocated closed constants (e.g., preallocated `Array` or `RBMap` tables) and `initialize` refs live as fields inside a generated `struct LeanGlobals` constructed once at program start (`init_globals(&root)`) with immortal reference counts (`rc == 0`) and passed as `globals: &LeanGlobals` *only* to functions whose transitive call graph reads a heap global.
+1. **The rights of `Root`:** Lean compiles `IO` $\\alpha$ as `RealWorld -> EStateM.Result IO.Error RealWorld alpha`. Instead of erasing `RealWorld` to `lcVoid`, `vxlc` replaces `RealWorld` with the rights that `main` gets in `root: Root`. Its fields are the rights `files`, `network`, `env`, `processes`, `stdin`, `stdout` and `stderr` (`stdlib/std/root.vx`). For example, `File::open` takes `&Files`. #4516 decides whether a function gets all of `Root` or only the rights it uses. `vxlc` lowers `EStateM.Result` to a clean value `enum IoResult<T> { Ok(T), Err(IoError) }`.
 
-#### 5.2 The Minimal Trusted Kernel (`lean_trusted.vx` — Less Than 200 LoC)
+#### 5.2 The Minimal Trusted Kernel (`lean_trusted` — Less Than 200 LoC)
 
-Vx provides a compiler flag to audit all trusted exceptions in a program. All low-level operations are quarantined inside `runtime/lean_trusted.vx` (~180 LoC total); **every transpiled Lean module (`*.vx`) and all higher-level `lean_core` modules contain zero `unsafe` blocks**:
+The trust audit of Vx has two flags. `vxc --audit` lists what the compiler trusts without a proof. `--no-trusted-code NAME` refuses `unsafe` code in a package that `--package NAME=DIR` gives. So `lean_trusted`, the rest of `lean_core` and the generated code are three separate packages. All low-level operations are quarantined inside the package `frontends/lean/runtime/lean_trusted/` (~180 LoC total); **every transpiled Lean module (`*.vx`) and all higher-level `lean_core` modules contain zero `unsafe` blocks**, and CI compiles them with `--no-trusted-code`:
 
-- **`Shared<T>` & `UniqueBox<T>` (~95 LoC):** Heap allocation header `{ rc: i64, val: T }` implementing Lean's two-tier reference counting:
+- **`Shared<T>` & `UniqueBox<T>` (~95 LoC):** Vx has no `Rc` and no `Shared` type. `std` has `Box<T>` and `Arc<T>`, and `Arc<T>` always counts with atomic operations. So `lean_trusted` writes `Shared<T>` itself. Heap allocation header `{ rc: i64, val: T }` implementing Lean's two-tier reference counting:
   - `rc > 0`: Non-atomic single-threaded RC (`rc = rc + 1` / `rc = rc - 1`) — zero atomic bus-lock overhead during functional AST/proof workloads.
   - `rc < 0`: Atomic multi-threaded RC (`atomic_fetch_add` / `atomic_fetch_sub`). Calling `Task::spawn` invokes `mark_mt` on captured `Shared` handles, flipping positive headers negative before thread handoff.
   - `rc == 0`: Immortal global allocation inside `LeanGlobals` (`clone_ref` and `drop` are instant no-ops).
 - **`SliceBuf<T>` Verified Indexing (~45 LoC):** Exposes `get_verified(&self, idx: u64) -> &T` exclusively for `Array.uget` / `ByteArray.uget` calls carrying an erased Lean kernel proof of bounds validity, plus `into_mut` for $O(1)$ copy-on-write mutation when `rc == 1`.
-- **OS Syscall / Thread Primitives (~40 LoC):** Thin wrappers around clock, environment variables, and worker thread spawn gated behind `&mut IoRight` and `&TaskRight`.
+- **OS Syscall / Thread Primitives (~40 LoC):** Thin wrappers around clock and environment variables, gated behind the rights of `Root`.
+- **Worker tasks:** Vx tasks are scoped (#1860): each task ends before its `tasks` block ends. A Lean `Task` can outlive the function that made it. So `main` starts a pool of worker tasks, and Lean tasks run on that pool (#4517).
 
 #### 5.3 `@[extern]` Intrinsic Intercept Matrix (~180 Symbols in `Init`)
 
@@ -392,15 +465,15 @@ Pass 7 intercepts Lean `@[extern "lean_*"]` declarations by symbol name and rout
 
 | `@[extern]` Symbol Family | Count | Pure-Vx Target Module | Key Implementation Detail |
 |---|---|---|---|
-| `lean_nat_*` (`add`, `sub`, `mul`, `div`, `mod`, `pow`, `gcd`, `land`, `lor`, `shiftl`) | ~38 | `lean_core/nat.vx` | `Nat::Small(u64)` overflow-checks via high-bit / half-word test; spills to normalized `CowArray` of `u64` limbs (Knuth Algorithm D for `div`/`mod`) |
+| `lean_nat_*` (`add`, `sub`, `mul`, `div`, `mod`, `pow`, `gcd`, `land`, `lor`, `shiftl`) | ~38 | `lean_core/nat.vx` | `sub` stops at zero (`3 - 5 == 0`); `Nat::Small(u64)` overflow-checks via high-bit / half-word test; spills to normalized `CowArray` of `u64` limbs (Knuth Algorithm D for `div`/`mod`) |
 | `lean_int_*` (`neg`, `add`, `mul`, `tdiv`, `ediv`, `fdiv`) | ~24 | `lean_core/int.vx` | Sign bit + `Nat` magnitude |
 | `lean_uint{8..64}_*`, `lean_usize_*`, `lean_float_*` | ~45 | Inline Vx ops + `lean_core/prim.vx` | Direct hardware ops; division/modulo by zero returns `0` in Lean (`if b == 0 { 0 } else { a / b }`) to prevent Vx divide-by-zero trap! |
 | `lean_array_*`, `lean_mk_empty_array*`, `lean_copy_expand_array` | ~26 | `lean_core/array.vx` | `CowArray` backed by `Shared` capacity/length buffer |
 | `lean_sarray_*` (`ByteArray`), `lean_float_array_*` | ~18 | `lean_core/sarray.vx` | Packed `u8` and `f64` COW buffers |
 | `lean_string_*`, `lean_char_*` (`utf8_get`, `utf8_next`, `push`, `append`) | ~22 | `lean_core/string.vx` | Validated UTF-8 `ByteBuf` + cached byte/char length matching Lean `lean_string_object` |
 | `lean_st_mk_ref`, `lean_st_ref_get`, `lean_st_ref_take`, `lean_st_ref_set` | ~8 | `lean_core/st.vx` | Scoped single-threaded cell for `ST` $s\\ \\alpha$ (`MutexCell` variant for `IO.Ref`) |
-| `lean_io_prim_*` (stdio, `FS.Handle`, `mono_ms_now`, `get_env`) | ~22 | `lean_core/io.vx` | Requires `io: &mut IoRight` |
-| `lean_task_spawn`, `lean_task_get`, `lean_task_bind`, `lean_io_promise_*` | ~12 | `lean_core/task.vx` | Work-stealing M:N pool; triggers `mark_mt` on captured closures |
+| `lean_io_prim_*` (stdio, `FS.Handle`, `mono_ms_now`, `get_env`) | ~22 | `lean_core/io.vx` | Requires the rights of `Root` (for example `&Files`) |
+| `lean_task_spawn`, `lean_task_get`, `lean_task_bind`, `lean_io_promise_*` | ~12 | `lean_core/task.vx` | Pool of worker tasks that `main` starts; triggers `mark_mt` on captured closures |
 
 > **Critical Semantic Edge Case — Total Division by Zero:** In Lean 4, $a / 0 = 0$ and $a \\bmod 0 = a$ for all `Nat`, `Int`, and `UInt*` types, whereas in Vx hardware `/` and `%` by zero halt the program. Every lowered Lean integer division/modulo without an in-scope non-zero proof **must** emit `lean_div_u64(a, b)` (`if b == 0 { 0 } else { a / b }`).
 
@@ -410,15 +483,17 @@ ______________________________________________________________________
 
 This plan decomposes the ~9,500-LoC project into **8 self-verifying milestones (M0–M6, with parallel sub-milestones)** designed for autonomous execution by AI coding agents (Claude Code, Gemini CLI, Codex, or parallel git worktree agents). Each milestone has isolated file ownership, zero circular dependencies, and an automated **Differential Oracle Gate** against Lean's upstream C compiler (`lean --run` / `EmitC`).
 
-#### 6.1 Repository Blueprint
+#### 6.1 Layout in This Repository
+
+The code lives in this repository, in `frontends/lean/`, as a second frontend of Vx (#4505). The Vx frontend in `src/` reads Vx source. The Lean frontend reads a Lean program and writes Vx source, and `vxc` compiles that source. #4507 sets up this layout:
 
 ```text
-lean2vx/
-|-- AGENTS.md                        # Hard Vx + LCNF invariants loaded into every AI session
-|-- lakefile.lean                    # Lake config + custom `module_facet :vx` & `package_facet :vxExe`
-|-- lean-toolchain                   # Pinned Lean 4 toolchain (e.g. leanprover/lean4:v4.29.0+)
-|-- Lean2Vx/
-|   |-- Driver.lean                  # CLI entrypoint (`lean2vx <Module> -o out_dir`)
+frontends/lean/
+|-- AGENTS.md                        # Rules for this frontend (section 6.2); agents/AGENTS.md still applies
+|-- lakefile.toml                    # The Lake package vxlc
+|-- lean-toolchain                   # leanprover/lean4:v4.35.0, the pin of formal/memory_model/lean
+|-- Vxlc/
+|   |-- Driver.lean                  # CLI entrypoint (`vxlc <Module> -o out_dir`)
 |   |-- Config.lean                  # Target flags, symbol mangling, diagnostic codes
 |   |-- IR/
 |   |   |-- TypedLCNF.lean           # Post-Mono AST annotated with Borrow, RC, Reuse, & Generic params
@@ -428,73 +503,70 @@ lean2vx/
 |   |   |-- TypedBorrow.lean         # PropagateBorrow + SCC fixpoint InferBorrow over TypedLCNF
 |   |   |-- TypedResetReuse.lean     # Same-constructor R/D/S destructive reuse insertion
 |   |   |-- TypedRC.lean             # Backward liveness pass inserting clone_ref and drop_val
-|   |   |-- Defunctionalize.lean     # Link-unit pap closure enum synthesis + apply_1..n generation
-|   |   |-- ThreadEffects.lean       # Reachability for &LeanGlobals and &mut IoRight
+|   |   |-- Defunctionalize.lean     # Link-unit closure enum synthesis + apply_1..n generation
+|   |   |-- ThreadEffects.lean       # Reachability for &LeanGlobals and the rights of Root
 |   |   +-- StructureCFG.lean        # Eliminates jp/jmp and tail recursion into structured Vx loops
 |   |-- Extern/
 |   |   +-- InitTable.lean           # Intercept map for ~180 @[extern] symbols in Lean Init/Std
 |   +-- Emit/
 |       +-- PrintVx.lean             # Deterministic Vx pretty-printer enforcing zero forbidden syntax
 |-- runtime/
-|   |-- fleet/
-|   |   +-- host_cpu.vx              # Standard single-node CPU machine topology declaration
-|   +-- lean_core/
-|       |-- lean_trusted.vx          # ONLY file permitted to use trusted/unsafe primitives (<200 LoC)
+|   |-- lean_trusted/                # The ONLY Vx package with unsafe code (<200 LoC): Shared<T>, SliceBuf<T>
+|   +-- lean_core/                   # The rest of the runtime, in safe Vx
 |       |-- prim.vx                  # Total div/mod/shift wrappers, USize-as-u64 helpers, DynVal
 |       |-- nat.vx                   # Safe enum Nat + multi-limb u64 arithmetic
 |       |-- int.vx                   # Safe enum Int
 |       |-- array.vx                 # CowArray<T>, ByteBuf, FloatBuf
 |       |-- string.vx                # UTF-8 LeanStr, Substring, Char ops
 |       |-- st.vx                    # STRef and IORef cells
-|       |-- io.vx                    # IoRight-gated stdio, filesystem, clock, process args
-|       +-- task.vx                  # Thunk<T>, Task<T>, Promise<T>, work-stealing pool
+|       |-- io.vx                    # Stdio, filesystem, clock, process args, gated by the rights of Root
+|       +-- task.vx                  # Thunk<T>, Task<T>, Promise<T>, pool of worker tasks that main starts
 +-- tests/
-    |-- harness/
-    |   +-- diff_runner.py           # Runs each .lean test via `EmitC` AND `lean2vx -> vxc`, diffs stdout/exit
+    |-- diff_runner.py               # Runs each .lean test via `lean --run` AND `vxlc -> vxc`, diffs stdout/stderr/exit
     +-- corpus/
         |-- m1_scalars/              # 30 tests: wrapping UInt*, total div-by-0, shifts, Bool, Float
         |-- m2_adts_generics/        # 40 tests: List, Tree, Option, mutual inductives, DynVal dependent types
-        |-- m3_perceus_closures/     # 40 tests: @& borrows, in-place map/reverse reuse, curried pap chains
+        |-- m3_perceus_closures/     # 40 tests: @& borrows, in-place map/reverse reuse, curried partial applications
         |-- m4_nat_strings/          # 35 tests: >64-bit Nat factorial/fib/div, Unicode UTF-8 slicing
-        +-- m5_io_tasks/             # 30 tests: ExtractClosed globals, ST refs, file IO, parallel Task.map
+        +-- m5_io_tasks/             # 30 tests: closed-term globals, ST refs, file IO, parallel Task.map
 ```
 
 #### 6.2 Copy-Paste `AGENTS.md` Guardrail Prompt (Create First in M0)
 
-Place these six rules verbatim in `AGENTS.md` at repository root before launching any AI agent:
+Place these six rules in `frontends/lean/AGENTS.md` before launching any AI agent. Do not repeat the rules of `agents/AGENTS.md` there:
 
-1. **Zero Forbidden Vx Syntax:** Never emit `static`, `union`, inline `asm`, or `#[...]` attributes in `.vx` files. `PrintVx.lean` must structurally represent Vx via `VxAST.lean` (never ad-hoc string interpolation) so invalid syntax is unrepresentable.
-1. **Quarantined Trust Surface:** `runtime/lean_core/lean_trusted.vx` is the **only** file allowed to contain `unsafe` blocks. Run `vxc` trust-audit verification on CI to fail any PR that introduces `unsafe` outside `lean_trusted.vx`.
-1. **Critical Semantic Mappings:** Lean `USize` always lowers to Vx `u64` (cast `as usize` only inside `lean_trusted.vx` buffer indexing); Lean integer `/`, `%`, and bit-shifts always route through total helpers in `prim.vx` (`x / 0 == 0`, shift $\\ge$ width masked/zeroed per Lean spec) so Vx hardware traps never fire on valid Lean code.
-1. **No `u128` Emission:** Use 32-bit half-word `u64` splitting (`mul_u64_wide(a: u64, b: u64) -> (u64, u64)`) in `nat.vx`.
-1. **Differential Oracle Rule:** No task is complete until `python3 tests/harness/diff_runner.py` compiles every test in the milestone corpus through both native Lean (`lean --run`) and `lean2vx` + `vxc`, confirming identical stdout, stderr, and exit codes.
+1. **Zero Forbidden Vx Syntax:** Never emit `static`, `union`, inline `asm`, `#[...]` attributes, labelled loops or blocks, or `break` with a value in `.vx` files. `PrintVx.lean` must structurally represent Vx via `VxAST.lean` (never ad-hoc string interpolation) so invalid syntax is unrepresentable.
+1. **Quarantined Trust Surface:** The package `frontends/lean/runtime/lean_trusted/` is the **only** package allowed to contain `unsafe` blocks. `lean_trusted`, the rest of `lean_core` and the generated code are separate packages (`--package NAME=DIR`). CI compiles every package except `lean_trusted` with `--no-trusted-code NAME`, and checks with `vxc --audit` that trusted code is only in `lean_trusted`.
+1. **Critical Semantic Mappings:** Lean `USize` always lowers to Vx `u64` (cast `as usize` only inside `lean_trusted` buffer indexing); Lean integer `/`, `%`, and bit-shifts always route through total helpers in `prim.vx` (`x / 0 == 0`, shift $\\ge$ width masked/zeroed per Lean spec) so Vx hardware traps never fire on valid Lean code. Lean `Nat` subtraction stops at zero (`3 - 5 == 0`), so it also routes through a helper. Lean `panic!` (and so `a[i]!` out of range) prints a message and returns the default value, and the program goes on. Never lower it to a Vx `panic`, which stops the program.
+1. **`u128` Only After a Check:** `u128` multiplication works in Vx, so this rule may not be needed. Until #4514 checks the product of two large `u64` values, use 32-bit half-word `u64` splitting (`mul_u64_wide(a: u64, b: u64) -> (u64, u64)`) in `nat.vx`. `core::num` has no methods for `u128` yet.
+1. **Differential Oracle Rule:** No task is complete until `frontends/lean/tests/diff_runner.py`, run with the Python of `venv`, compiles every test in the milestone corpus through both native Lean (`lean --run`) and `vxlc` + `vxc`, confirming identical stdout, stderr, and exit codes.
 1. **Deterministic Output:** Sort all generated struct/enum declarations, closure variants, and `LeanGlobals` fields lexicographically by mangled Lean `Name` so parallel `vxc` builds produce byte-identical binaries.
 
 #### 6.3 Milestone-by-Milestone Execution Schedule & Worktree Split
 
 | Milestone | Scope | Files Owned | Est. LoC | Parallelizable? |
 |---|---|---|---|---|
-| **M0** | Repo Scaffold, `VxAST` Emitter, `vxc` Smoke Harness & Differential Runner | `lakefile.lean`, `VxAST.lean`, `PrintVx.lean`, `diff_runner.py` | ~900 | Sequential Foundation |
+| **M0** | Repo Scaffold, `VxAST` Emitter, `vxc` Smoke Harness & Differential Runner | `lakefile.toml`, `VxAST.lean`, `PrintVx.lean`, `diff_runner.py` | ~900 | Sequential Foundation |
 | **M1A** | Post-`Mono` Ingestion, Scalars, Non-Recursive Structs/Enums & Structured CFG | `Driver.lean`, `TypedLCNF.lean`, `StructureCFG.lean` | ~1,400 | Parallel with **M1B** & **M4A** |
-| **M1B** | `lean_trusted.vx` (`Shared`, `SliceBuf`) & `prim.vx` (Total Ops, `DynVal`) | `lean_trusted.vx`, `prim.vx`, `host_cpu.vx` | ~550 | Parallel with **M1A** & **M4A** |
+| **M1B** | `lean_trusted` (`Shared`, `SliceBuf`) & `prim.vx` (Total Ops, `DynVal`) | `runtime/lean_trusted/`, `prim.vx` | ~550 | Parallel with **M1A** & **M4A** |
 | **M2** | Recursive ADTs, Polymorphic Generics Recovery & `DynVal` Dependent Erasure | `RecoverGenerics.lean` + ADT layout in `PrintVx.lean` | ~1,100 | Depends on **M1A + M1B** |
 | **M3** | Typed Perceus (`TypedBorrow`, `TypedResetReuse`, `TypedRC`) & `pap` Defunctionalizer | `TypedBorrow.lean`, `TypedResetReuse.lean`, `TypedRC.lean`, `Defunctionalize.lean` | ~2,100 | Depends on **M2**; parallel with **M4B** |
 | **M4A** | Pure-Vx `Nat` & `Int` Arbitrary-Precision Arithmetic | `nat.vx`, `int.vx` + standalone Vx unit tests | ~850 | Parallel from Day 1 (after **M0**) |
 | **M4B** | Pure-Vx `CowArray`, `ByteBuf`, `LeanStr` & `ST` Refs | `array.vx`, `string.vx`, `st.vx` | ~850 | Depends on **M1B**; parallel with **M2/M3** |
-| **M5** | `LeanGlobals` Init, `IoRight` Threading, `Task` Pool & Full `@[extern]` Table | `ThreadEffects.lean`, `InitTable.lean`, `io.vx`, `task.vx` | ~1,750 | Depends on **M3 + M4A + M4B** |
-| **M6** | Lake `module_facet :vx` Integration & `Std` / `Mathlib` Corpus Torture Suite | `lakefile.lean` facet plugin + 200+ differential tests | ~700 | Final Integration Gate |
+| **M5** | `LeanGlobals` Init, `Root` Rights Threading, `Task` Pool & Full `@[extern]` Table | `ThreadEffects.lean`, `InitTable.lean`, `io.vx`, `task.vx` | ~1,750 | Depends on **M3 + M4A + M4B** |
+| **M6** | Lake `module_facet :vx` Integration & `Std` / `Mathlib` Corpus Torture Suite | Lake facet plugin + 200+ differential tests | ~700 | Final Integration Gate |
 
 #### 6.4 Detailed Agent Task Prompts & Acceptance Gates per Milestone
 
 ##### Milestone 0: Skeleton, `VxAST`, and Differential Test Harness (~900 LoC)
 
-- **AI Agent Task:** Initialize Lake package `lean2vx`. Implement `Lean2Vx/IR/VxAST.lean` modeling Vx modules (`FnDecl`, `StructDecl`, `EnumDecl`, `ConstDecl`, `Stmt`, `Expr`, `Ty`) and `Lean2Vx/Emit/PrintVx.lean`. Write `tests/harness/diff_runner.py` which runs `lean` to extract `.vx`, formats with `vx-format`, compiles with `vxc`, executes the binary, and diffs output against `lean --run`.
+- **AI Agent Task:** Initialize Lake package `vxlc` in `frontends/lean/`. Implement `Vxlc/IR/VxAST.lean` modeling Vx modules (`FnDecl`, `StructDecl`, `EnumDecl`, `ConstDecl`, `Stmt`, `Expr`, `Ty`) and `Vxlc/Emit/PrintVx.lean`. Write `frontends/lean/tests/diff_runner.py` which runs `lean` to extract `.vx`, formats with `vx-format`, compiles with `vxc`, executes the binary, and diffs output against `lean --run`. #4507 has the details.
 - **Gate:** Synthesize a hardcoded `VxAST` computing iterative Fibonacci on `u64`, print `.vx`, compile with `vxc`, and verify `diff_runner.py` passes green.
 
 ##### Milestone 1 (Split Across 2 Parallel Agent Worktrees — ~1,950 LoC)
 
 - **Worktree 1A (`M1A` — Compiler Core):** Use `Lean.Elab.runFrontend` + `Lean.Compiler.LCNF.getMonoDecl?` to load all reachable `Phase.mono` declarations of a target Lean module. Implement `StructureCFG.lean` (Tarjan SCC over `Code.jp` + self-tail-call loop lowering) and lower scalar expressions (`UInt8..64`, `USize` $\\to$ `u64`, `Bool`, `Float`), non-recursive `structure`s, and C-like `enum`s.
-- **Worktree 1B (`M1B` — Trusted Kernel & Primitives):** Implement `runtime/lean_core/lean_trusted.vx` (`Shared<T>` with signed `rc: i64` single-threaded/atomic split and `take_unique` reuse API; `SliceBuf<T>`) and `prim.vx` (total division/modulo/shift functions, `DynVal`).
+- **Worktree 1B (`M1B` — Trusted Kernel & Primitives):** Implement the package `runtime/lean_trusted/` (`Shared<T>` with signed `rc: i64` single-threaded/atomic split and `take_unique` reuse API; `SliceBuf<T>`) and `prim.vx` (total division/modulo/shift functions, `DynVal`).
 - **Gate:** Pass all 30 tests in `tests/corpus/m1_scalars/`, including mutual tail-recursive `isEven`/`isOdd` to $10^7$ iterations (verifying $O(1)$ stack usage), `UInt64` division by zero returning `0`, and `USize` hash overflow wrapping cleanly without triggering Vx's `usize` trap.
 
 ##### Milestone 2: Recursive ADTs, Generic Recovery, and `DynVal` (~1,100 LoC)
@@ -508,8 +580,8 @@ Place these six rules verbatim in `AGENTS.md` at repository root before launchin
   1. Implement `TypedBorrow.lean` porting Lean's SCC fixpoint rules from `Lean.Compiler.LCNF.InferBorrow` (preserving tail calls by forcing owned parameters where tail-call arguments are owned; marking reset-reuse targets owned).
   1. Implement `TypedResetReuse.lean` porting the `R`, `D`, `S` functions from `Lean.Compiler.LCNF.ResetReuse`, constrained to same-constructor reuse (`Shared::take_unique`).
   1. Implement `TypedRC.lean` backward liveness analysis inserting minimal `clone_ref()` and deterministic `drop_val()` calls.
-  1. Implement `Defunctionalize.lean` lowering `LetValue.pap` and higher-order indirect calls to `Closure1` dispatch enums.
-- **Gate:** Pass all 40 tests in `tests/corpus/m3_perceus_closures/` **plus an allocation-count assertion test**: running `List.map (fun x => x + 1)` on a uniquely owned `List UInt64` of length $100,000$ must perform **zero** heap allocations inside `List.map` (verified via an allocation counter in `lean_trusted.vx`). The allocation tests include a case where the dead value and the new value are in the same block. A drop that comes too late shows only in that case.
+  1. Implement `Defunctionalize.lean` lowering partial applications (a `LetValue.const` with fewer arguments than the function takes) and higher-order indirect calls (`LetValue.fvar`) to `Closure1` dispatch enums.
+- **Gate:** Pass all 40 tests in `tests/corpus/m3_perceus_closures/` **plus an allocation-count assertion test**: running `List.map (fun x => x + 1)` on a uniquely owned `List UInt64` of length $100,000$ must perform **zero** heap allocations inside `List.map` (verified via an allocation counter in `lean_trusted`). The allocation tests include a case where the dead value and the new value are in the same block. A drop that comes too late shows only in that case.
 
 ##### Milestone 4 (Parallel Pure-Vx Runtime Worktrees — ~1,700 LoC)
 
@@ -517,12 +589,12 @@ Place these six rules verbatim in `AGENTS.md` at repository root before launchin
 - **Worktree 4B (`M4B` — `array.vx`, `string.vx`, `st.vx`):** Implement `CowArray<T>`, `ByteBuf`, UTF-8 `LeanStr` (`utf8ByteSize`, `Iterator`, `Substring`), and `STRef<T>`.
 - **Gate:** Pass 100% of standalone Vx property tests plus `tests/corpus/m4_nat_strings/` ($1000!$, RSA-sized modular exponentiation, `Array.qsort` mutating uniquely owned buffers in place, and multi-byte emoji/CJK string slicing).
 
-##### Milestone 5: `LeanGlobals`, `IoRight` Threading, `Task`, & `@[extern]` Wiring (~1,750 LoC)
+##### Milestone 5: `LeanGlobals`, `Root` Rights Threading, `Task`, & `@[extern]` Wiring (~1,750 LoC)
 
-- **AI Agent Task:** Implement `ThreadEffects.lean` computing call-graph reachability for `globals: &LeanGlobals` (lowering `ExtractClosed` constants with `rc = 0`) and `io: &mut IoRight` (replacing `IO.RealWorld`). Implement `io.vx`, `task.vx` (including `mark_mt` recursive atomic RC promotion on `Task.spawn`), and complete `Extern/InitTable.lean` covering all ~180 `Init` `@[extern]` symbols.
+- **AI Agent Task:** Implement `ThreadEffects.lean` computing call-graph reachability for `globals: &LeanGlobals` (extracting closed terms and lowering them with `rc = 0`) and the rights of `root: Root` (replacing `IO.RealWorld`). Implement `io.vx`, `task.vx` (a pool of worker tasks that `main` starts, including `mark_mt` recursive atomic RC promotion on `Task.spawn`), and complete `Extern/InitTable.lean` covering all ~180 `Init` `@[extern]` symbols.
 - **Gate:** Pass `tests/corpus/m5_io_tasks/`, compiling real multi-file CLI programs that read files, mutate `IO.Ref` state, spawn parallel `Task.map` jobs over shared persistent trees without data races, and pass `vxc`'s race and borrow checks.
 
 ##### Milestone 6: Lake Facet Packaging & Ecosystem Verification (~700 LoC)
 
-- **AI Agent Task:** Add `module_facet vx` and `package_facet vxExe` in `lakefile.lean` so any Lean 4 project can add `lean2vx` as a Lake dependency and run `lake build :vxExe` end-to-end. Harvest 200+ computational tests from Lean 4's upstream `tests/compiler/` directory plus computational `Std` (`HashMap`, `TreeMap`, `BitVec`) and `Mathlib` number-theory/matrix algorithms into CI.
-- **Gate:** 200+ upstream Lean compiler tests pass bit-identically against `EmitC`, `vxc` compiles with zero errors on 1 thread and 16 threads with byte-identical output, and `vxc`'s trust-audit flag confirms zero untrusted assumptions exist outside `lean_trusted.vx`.
+- **AI Agent Task:** Add `module_facet vx` and `package_facet vxExe` to the Lake package. A custom facet is written in Lean, so this step may change `lakefile.toml` to `lakefile.lean`. Then any Lean 4 project can add `vxlc` as a Lake dependency and run `lake build :vxExe` end-to-end. Harvest 200+ computational tests from Lean 4's upstream `tests/compiler/` directory plus computational `Std` (`HashMap`, `TreeMap`, `BitVec`) and `Mathlib` number-theory/matrix algorithms into CI.
+- **Gate:** 200+ upstream Lean compiler tests pass bit-identically against `EmitC`, `vxc` compiles with zero errors on 1 thread and 16 threads with byte-identical output, and `vxc --audit` confirms zero untrusted assumptions exist outside the `lean_trusted` package.
