@@ -1,0 +1,88 @@
+name: Lean frontend
+
+# Builds vxlc, the Lean frontend of Vx in frontends/lean (#4505), and runs its test runner. The
+# runner builds each Lean test twice, with Lean's C backend and with vxlc and vxc, and compares
+# the two programs.
+on:
+  pull_request:
+    branches: [ main ]
+    # vxlc calls vxc to build a program, so a change of the driver or of the link step can
+    # break it too.
+    paths:
+      - 'frontends/lean/**'
+      - 'src/driver.rs'
+      - 'src/jit.rs'
+      - '.github/workflows/vxlc.yml'
+  workflow_dispatch:
+
+jobs:
+  # The same LLVM as ci.yml, from the same cache.
+  llvm:
+    name: Build LLVM
+    runs-on: ubuntu-26.04
+    timeout-minutes: 360
+    outputs:
+      key: ${{ steps.llvm.outputs.key }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Build LLVM if the cache does not have it
+        id: llvm
+        uses: ./.github/actions/build-own-llvm
+        with:
+          restore: 'false'
+
+  vxlc:
+    name: Build vxlc and run the test runner
+    needs: llvm
+    runs-on: ubuntu-26.04
+    timeout-minutes: 120
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ needs.llvm.outputs.key }}
+
+      - name: Use our own LLVM
+        uses: ./.github/actions/use-own-llvm
+        with:
+          key: ${{ needs.llvm.outputs.key }}
+
+      # vxc, vx-format, and the runtime library that the programs link.
+      - name: Build vxc
+        run: cargo build --release --workspace
+
+      - name: Cache Lean
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.elan
+            frontends/lean/.lake
+          key: vxlc-lean-${{ hashFiles('frontends/lean/lean-toolchain', 'frontends/lean/lakefile.toml', 'frontends/lean/**/*.lean') }}
+          restore-keys: vxlc-lean-
+
+      # `lake -d` runs from the repository root, where elan finds no lean-toolchain file, so
+      # make that file's version the default.
+      - name: Install Lean
+        run: |
+          curl -sSfL https://elan.lean-lang.org/elan-init.sh |
+            sh -s -- -y --default-toolchain "$(cat frontends/lean/lean-toolchain)"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      # --wfail fails on warnings.
+      - name: Build vxlc
+        run: lake -d frontends/lean build --wfail
+
+      - name: Run the test runner
+        run: python3 frontends/lean/tests/diff_runner.py
