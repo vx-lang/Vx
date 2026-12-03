@@ -49,8 +49,11 @@
 //   and `r` of `t == k*q + r`, new when first met, `q` first. For a `k` that is not 0, four unit
 //   clauses follow: `t - k*q - r <= 0`, `t - k*q - r >= 0`, `r >= 0` and `r <= |k| - 1`.
 // - `(* a b)` with no constant argument is a *product*. When the sum of `a` or of `b` has no
-//   variables, the product is that constant times the other sum. Else the product of the sums `a`
-//   and `b`, in this order, is a new integer variable `p`, new when first met.
+//   variables, the product is that constant times the other sum. Else the product of the two sums
+//   is a new integer variable `p`, new when first met. The two sums are in order, so `(* x y)` and
+//   `(* y x)` are one product: the terms one by one, each by its variable and then its
+//   coefficient, a sum that is the start of the other first, and then the constants. Below, `a`
+//   is the first sum of a product and `b` the second.
 // - `(mod t d)` and `(div t d)` by a sum `d` with variables share the variables `q` and `r` of
 //   `t == d*q + r`, new when first met, `q` first. Then `p` is the product of `d` and `q`. Each of
 //   the facts `t - p - r <= 0`, `t - p - r >= 0` and `r >= 0`, in this order, adds two clauses:
@@ -2560,8 +2563,42 @@ impl Session {
     return key;
   }
 
-  // The variable `p` of the product of the sums `a` and `b`, which both have variables.
-  fn product(self : &mut Session, a : i32, b : i32) -> i32 {
+  // Whether sum `a` comes before sum `b` in the order of the two sums of a product.
+  fn sum_before(self : &Session, a : i32, b : i32) -> bool {
+    let fa = self.sum_first.get(a);
+    let fb = self.sum_first.get(b);
+    let na = self.sum_count.get(a);
+    let nb = self.sum_count.get(b);
+    for i in 0..min(na, nb) {
+      let va = self.sum_var.get(fa + i);
+      let vb = self.sum_var.get(fb + i);
+      if va != vb {
+        return va < vb;
+      }
+      let order = self.sum_coeff.get_ref(fa + i).cmp(self.sum_coeff.get_ref(fb + i));
+      if order != Ordering::Equal {
+        return order == Ordering::Less;
+      }
+    }
+    if na != nb {
+      return na < nb;
+    }
+    return self.sum_const.get_ref(a).cmp(self.sum_const.get_ref(b)) == Ordering::Less;
+  }
+
+  // The variable `p` of the product of the sums `x` and `y`, which both have variables.
+  fn product(self : &mut Session, x : i32, y : i32) -> i32 {
+    let swap = self.sum_before(y, x);
+    let a = if swap {
+      y
+    } else {
+      x
+    };
+    let b = if swap {
+      x
+    } else {
+      y
+    };
     let mut key = self.full_key(a);
     key.push_ascii(42u8);
     key.push_str(&self.full_key(b));

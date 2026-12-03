@@ -1162,7 +1162,9 @@ struct Blaster {
 
 /// A sum of integer variables of the simplex plus a constant. The variables are in order, and no
 /// coefficient is 0.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// The order of `Ord` is the order of the two sums of a product: the terms one by one, a sum that
+/// is the start of the other first, and then the constants.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct Sum {
     terms: Vec<(usize, BigInt)>,
     constant: BigInt,
@@ -1458,9 +1460,9 @@ impl Blaster {
         q
     }
 
-    /// The variable `p` of the product of the sums `a` and `b`, as `Session::product` makes it.
-    fn product(&mut self, a: Sum, b: Sum) -> usize {
-        let key = (a, b);
+    /// The variable `p` of the product of the sums `x` and `y`, as `Session::product` makes it.
+    fn product(&mut self, x: Sum, y: Sum) -> usize {
+        let key = if y < x { (y, x) } else { (x, y) };
         if let Some(&p) = self.products.get(&key) {
             return p;
         }
@@ -2874,10 +2876,12 @@ mod tests {
         assert_eq!(q.translate().lia.len(), 5);
         assert!(q.translate().products.is_empty());
         assert_eq!(q.clauses()[1], vec![-1]);
-        // Two products of the same sums are one variable, and so are two `mod` of the same sums.
-        // So each comparison is of a sum with itself, which is true with no atom.
+        // Two products of the same sums are one variable, in either order, and so are two `mod` of
+        // the same sums. So each comparison is of a sum with itself, which is true with no atom.
         for term in [
             "(<= (* x y) (* x y))",
+            "(<= (* x y) (* y x))",
+            "(<= (* (+ y 1) x) (* x (+ y 1)))",
             "(= (mod x y) (mod x y))",
             "(= (div (+ x 1) y) (div (+ x 1) y))",
         ] {

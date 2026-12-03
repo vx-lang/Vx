@@ -211,6 +211,7 @@ has no method that always answers, so `unknown` stays a possible answer.
 The method is *incremental linearization* (Cimatti, Griggio, Irfan, Roveri and Sebastiani, 2018):
 
 1. Each product `a * b` is one more integer variable `p` of the simplex, with no other facts.
+   `(* x y)` and `(* y x)` are one product.
 1. When the simplex finds values, the solver checks each product: is the value of `p` the value
    of `a` times the value of `b`? If each product is right, the answer is `sat`.
 1. Else it evaluates the assertions with the values of the names. If they hold, the answer is

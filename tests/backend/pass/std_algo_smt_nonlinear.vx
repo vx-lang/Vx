@@ -77,18 +77,19 @@ fn main() -> i32 {
 (assert (>= y 1))
 (assert (< (* x y) 1))
 (assert (= (* x y) (* x y)))
+(assert (= (* x y) (* y x)))
 (assert (= (mod x y) (mod x y)))
 (check-sat)
 (get-proof)
 (pop 1)
 ");
-  // Two products of the same sums are one variable, and so are two `mod` of the same sums. So each
-  // `=` here is true with no atom, and adds the clause `1`. `(mod x y)` adds 8 clauses. With the
-  // first 4 clauses and these 10, the first lemma is clause 15. vxc makes the same clauses, so the
-  // numbers must match. The rest of the proof above has no line `unsat`.
+  // Two products of the same sums are one variable, in either order, and so are two `mod` of the
+  // same sums. So each `=` here is true with no atom, and adds the clause `1`. `(mod x y)` adds 8
+  // clauses. With the first 4 clauses and these 11, the first lemma is clause 16. vxc makes the
+  // same clauses, so the numbers must match. The rest of the proof above has no line `unsat`.
   // CHECK: {{^}}unsat{{$}}
   // CHECK-NEXT: {{^}}(proof{{$}}
-  // CHECK-NEXT: {{^}}(product 15 {{.*}}{{$}}
+  // CHECK-NEXT: {{^}}(product 16 {{.*}}{{$}}
   run(&mut s, "(push 1)
 (assert (<= (- 10) x 10))
 (assert (= (* x x) 2))
