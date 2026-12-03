@@ -1253,10 +1253,23 @@ impl<'a> TypeChecker<'a> {
                 };
                 let held = args.len() > 1
                     && self.hold_for_the_arguments(None, false, before_operands.as_ref());
+                // The call uses the function, which can be a closure, after its arguments.
+                let arg_names = if args.is_empty() || self.speculating {
+                    Vec::new()
+                } else {
+                    self.holders_in_each(args)
+                };
+                let callee_names = std::iter::once(resolved_name.to_string()).collect();
+                let operands = !arg_names.is_empty()
+                    && self.start_the_operands(std::collections::HashSet::new());
                 for (i, arg) in args.iter_mut().enumerate() {
                     if i > 0 {
                         self.hold_the_borrows_of_the_operands(held, before_operands.as_ref());
                     }
+                    self.next_operand(
+                        operands,
+                        Self::used_after_operand(&callee_names, &arg_names, i),
+                    );
                     // A `splat(x)` takes the vector type of its parameter.
                     let splat_ty = reborrow_plan
                         .callee_sig
@@ -1274,6 +1287,7 @@ impl<'a> TypeChecker<'a> {
                     arg_types.push(ty);
                 }
                 self.release_the_arguments(held);
+                self.end_the_operands(operands);
                 if resolved_name == "Tensor".into() {
                     self.fold_shape_args(args);
                 }
@@ -4382,6 +4396,20 @@ impl<'a> TypeChecker<'a> {
                 } else {
                     self.borrows_before_the_operands()
                 };
+                // The arguments run after the receiver, and the call uses the receiver after
+                // its arguments.
+                let arg_names = if args.is_empty() || self.speculating {
+                    Vec::new()
+                } else {
+                    self.holders_in_each(args)
+                };
+                let receiver_names = self
+                    .holders_in_each(std::slice::from_ref(&**obj))
+                    .pop()
+                    .filter(|_| !arg_names.is_empty())
+                    .unwrap_or_default();
+                let operands = !arg_names.is_empty()
+                    && self.start_the_operands(arg_names.iter().flatten().cloned().collect());
                 let mut base_ty = self.check_expr_type_flag(obj, receiver_is_a_call);
                 self.allow_cross_topology = prev_allow;
                 self.warn_wait_in_drop(&base_ty, _method, &method_span);
@@ -4443,6 +4471,10 @@ impl<'a> TypeChecker<'a> {
                     if i > 0 {
                         self.hold_the_borrows_of_the_operands(held, before_operands.as_ref());
                     }
+                    self.next_operand(
+                        operands,
+                        Self::used_after_operand(&receiver_names, &arg_names, i),
+                    );
                     // `reduce`'s start value gets an expected type here, and so does a
                     // `splat(x)` given to a method of a vector: the vector's type. Every other
                     // argument keeps the one it inherits.
@@ -4464,6 +4496,7 @@ impl<'a> TypeChecker<'a> {
                     self.expected_type = prev;
                 }
                 self.release_the_arguments(held);
+                self.end_the_operands(operands);
                 self.refuse_a_move_of_the_receiver(
                     receiver_place.as_ref(),
                     moved_before_args,

@@ -3010,7 +3010,75 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// The checker has checked the arguments of the call. `held` comes from
+    /// The references and closures that each of `operands` names. A closure that captures a
+    /// variable is a `Closure_` struct. A value of another type, such as a struct from
+    /// `v.get_ref(0).clone()`, can have a borrow on record that it does not hold, so its name is
+    /// left out.
+    pub(crate) fn holders_in_each(
+        &self,
+        operands: &[Expr],
+    ) -> Vec<std::collections::HashSet<String>> {
+        operands
+            .iter()
+            .map(|e| {
+                let mut names = std::collections::HashSet::new();
+                Self::extract_uses_expr(e, &mut names);
+                names.retain(|name| match self.lookup(name).map(|(ty, _)| ty) {
+                    Some(Type::Struct(n, _)) => n.starts_with("Closure_"),
+                    Some(ty) => matches!(
+                        ty,
+                        Type::Borrow { .. }
+                            | Type::Ref(..)
+                            | Type::Closure(..)
+                            | Type::Function(..)
+                    ),
+                    None => false,
+                });
+                names
+            })
+            .collect()
+    }
+
+    /// Start to check the operands of a call. Until [`Self::end_the_operands`], a borrow that a
+    /// variable in `later` holds is still used. Gives whether it started, which the end needs.
+    pub(crate) fn start_the_operands(&mut self, later: std::collections::HashSet<String>) -> bool {
+        if self.speculating {
+            return false;
+        }
+        self.borrow.used_later_by_calls.push(later);
+        true
+    }
+
+    /// What a call uses after its argument `i`: `always`, and the names in the arguments after
+    /// `i`. `arguments` comes from [`Self::holders_in_each`].
+    pub(crate) fn used_after_operand(
+        always: &std::collections::HashSet<String>,
+        arguments: &[std::collections::HashSet<String>],
+        i: usize,
+    ) -> std::collections::HashSet<String> {
+        let mut names = always.clone();
+        for later in arguments.iter().skip(i + 1) {
+            names.extend(later.iter().cloned());
+        }
+        names
+    }
+
+    /// The next operand of the call: the call uses the variables in `later` after it.
+    pub(crate) fn next_operand(&mut self, started: bool, later: std::collections::HashSet<String>) {
+        if let (true, Some(top)) = (started, self.borrow.used_later_by_calls.last_mut()) {
+            *top = later;
+        }
+    }
+
+    /// The checker checked the operands of the call. `started` comes from
+    /// [`Self::start_the_operands`].
+    pub(crate) fn end_the_operands(&mut self, started: bool) {
+        if started {
+            self.borrow.used_later_by_calls.pop();
+        }
+    }
+
+    /// The checker checked the arguments of the call. `held` comes from
     /// [`Self::hold_for_the_arguments`].
     pub(crate) fn release_the_arguments(&mut self, held: bool) {
         if held {

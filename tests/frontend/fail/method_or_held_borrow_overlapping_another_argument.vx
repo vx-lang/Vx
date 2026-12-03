@@ -62,7 +62,7 @@ fn kept_reference_as_receiver() -> i32 {
     n: 5i32
   };
   let kept = &mut holder;
-  // CHECK: Error[E4004]{{.*}}Cannot borrow 'holder' as mutable twice in one call.
+  // CHECK: Error[E4004]{{.*}}Cannot borrow 'holder' because it is already borrowed as mutable.
   let _result = kept.set(&mut holder.n);
   return holder.n;
 }
