@@ -1,5 +1,5 @@
 name = "vxlc"
-defaultTargets = ["vxlc", "vxlc-fixture"]
+defaultTargets = ["vxlc", "vxlc-fixture", "vxlc-syntax-samples"]
 
 # The translator from Lean to Vx (#4505).
 [[lean_lib]]
@@ -15,3 +15,9 @@ root = "Main"
 [[lean_exe]]
 name = "vxlc-fixture"
 root = "FixtureMain"
+
+# Writes a Vx file that uses every constructor of the syntax tree. tests/syntax_check.py checks
+# that vxc parses it.
+[[lean_exe]]
+name = "vxlc-syntax-samples"
+root = "SyntaxSamplesMain"

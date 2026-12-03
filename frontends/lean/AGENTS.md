@@ -9,10 +9,14 @@ the specification. Read it and the issue of your step. Parts 1 to 3 of that file
 ## Build and test
 
 ```bash
-lake -d frontends/lean build --wfail                       # vxlc and vxlc-fixture
+lake -d frontends/lean build --wfail                       # vxlc and the test programs
 source config.local && cargo build --release --bin vxc --bin vx-format
+venv/bin/python3 frontends/lean/tests/syntax_check.py       # the printed Vx parses
 venv/bin/python3 frontends/lean/tests/diff_runner.py        # the test runner
 ```
+
+When you add a constructor to `Vxlc/IR/VxAST.lean`, add a sample of it to
+`Vxlc/SyntaxSamples.lean`. `syntax_check.py` fails until you do.
 
 ## Rules for vxlc
 

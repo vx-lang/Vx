@@ -7,11 +7,14 @@ on:
   pull_request:
     branches: [ main ]
     # vxlc calls vxc to build a program, so a change of the driver or of the link step can
-    # break it too.
+    # break it too. A change of the lexer or of the parser can make vxc refuse the Vx that
+    # vxlc prints.
     paths:
       - 'frontends/lean/**'
       - 'src/driver.rs'
       - 'src/jit.rs'
+      - 'src/lexer.rs'
+      - 'src/parser/**'
       - '.github/workflows/vxlc.yml'
   workflow_dispatch:
 
@@ -83,6 +86,9 @@ jobs:
       # --wfail fails on warnings.
       - name: Build vxlc
         run: lake -d frontends/lean build --wfail
+
+      - name: Check the printed Vx against the Vx grammar
+        run: python3 frontends/lean/tests/syntax_check.py
 
       - name: Run the test runner
         run: python3 frontends/lean/tests/diff_runner.py
