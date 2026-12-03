@@ -14,6 +14,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -132,7 +133,8 @@ fn solve(queries: &[Query]) -> Vec<Reply> {
     let dir = tempfile::tempdir().expect("failed to make a folder for the program");
     let path = dir.path().join("queries.vx");
     std::fs::write(&path, program).expect("failed to write the program");
-    // vxc writes to files, so that a full pipe cannot stop it while the test waits.
+    // vxc writes to files, so that a full pipe cannot stop it while the test waits. It runs in a
+    // process group of its own, so that a kill also stops the program that vxc runs.
     let out_path = dir.path().join("out.txt");
     let err_path = dir.path().join("err.txt");
     let file = |p: &Path| std::fs::File::create(p).expect("failed to make an output file");
@@ -141,6 +143,7 @@ fn solve(queries: &[Query]) -> Vec<Reply> {
         .arg(&path)
         .stdout(file(&out_path))
         .stderr(file(&err_path))
+        .process_group(0)
         .spawn()
         .expect("failed to run vxc");
     // A slow search can take hours, because its numbers grow with each step. So the test stops it.
@@ -151,7 +154,9 @@ fn solve(queries: &[Query]) -> Vec<Reply> {
             break status;
         }
         if start.elapsed() > limit {
-            vxc.kill().expect("failed to stop vxc");
+            let _ = Command::new("kill")
+                .args(["-KILL", "--", &format!("-{}", vxc.id())])
+                .status();
             vxc.wait().expect("failed to wait for vxc");
             panic!(
                 "std::algo::smt did not answer the queries in {} s",
