@@ -112,6 +112,25 @@ VX_SOLVER=vx target/release/vxc tests/warnings/pass/w1027_relaxed_transfer_loses
 `VX_SOLVER_LIB` gives the path of the library when it is not beside vxc. Without `VX_SOLVER`, vxc
 uses z3.
 
+## The cache of answers
+
+Each worker of vxc keeps each answer of the solver written in Vx that passed the check of vxc. For
+the same query, the same commands before it and the same library, the worker gives the answer
+again, with no new search. The prover can ask one query more than once in a compile. The key is
+the whole text of the query, so two queries never share an answer. Each worker has its own answers,
+so no worker waits for another, and a parallel compile (`-j`) gets the same answers as a normal
+one.
+
+With `VX_SOLVER_CACHE=<folder>`, the answers go to that folder too, one file for each query, named
+by a hash of the query. A file has the answer and its certificate: the values for `sat`, and the
+proof for `unsat`. A file can be old, or changed by hand, so vxc checks the certificate again before
+it uses an answer from the folder. An answer that fails the check is not used, and the solver
+answers the query again. An `unknown` has no certificate, so vxc uses it as it is. It proves
+nothing, so it cannot make vxc accept a false fact.
+
+A new build of the library is a new version: the key has a hash of the file of the library. So a new
+solver does not get the answers of an old one.
+
 ## Compare the two solvers
 
 With `VX_SOLVER=both`, each query of `seam.rs` and `prover.rs` goes to z3 and to the solver written

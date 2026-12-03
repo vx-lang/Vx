@@ -10,7 +10,7 @@
 //
 //===----------------------------------------------------------------------===//
 
-use crate::hir::vx_solver::QUERIES_FOLDER;
+use crate::hir::vx_solver::{fnv1a, QUERIES_FOLDER};
 use crate::syntax::*;
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -676,13 +676,6 @@ fn save_query(
         .open(folder.join("calls.txt"))
         .and_then(|mut f| f.write_all(line.as_bytes()))
         .unwrap_or_else(|e| fail(e));
-}
-
-/// The 64-bit FNV-1a hash. It is the same in every run and on every machine.
-fn fnv1a(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| {
-        (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3)
-    })
 }
 
 /// The answer of z3 is its last line.
