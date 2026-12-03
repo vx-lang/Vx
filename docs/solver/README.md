@@ -112,6 +112,28 @@ VX_SOLVER=vx target/release/vxc tests/warnings/pass/w1027_relaxed_transfer_loses
 `VX_SOLVER_LIB` gives the path of the library when it is not beside vxc. Without `VX_SOLVER`, vxc
 uses z3.
 
+## Compare the two solvers
+
+With `VX_SOLVER=both`, each query of `seam.rs` and `prover.rs` goes to z3 and to the solver written
+in Vx, and vxc uses the answer of z3. vxc prints a warning when the two disagree:
+
+- One answers `sat` and the other `unsat`. vxc checked the answer of the solver written in Vx, so
+  z3 or the checker of vxc is wrong.
+- The answer of the solver written in Vx does not pass the check of vxc. Then that solver is wrong.
+
+An `unknown` from either solver is not a disagreement. Most tests keep the output of vxc to
+themselves, so set `VX_SOLVER_QUERIES` too. Then vxc also appends each disagreement, with its
+query, to `disagreements.txt` in that folder:
+
+```bash
+VX_SOLVER=both VX_SOLVER_QUERIES=/tmp/queries cargo test
+cat /tmp/queries/disagreements.txt
+```
+
+With `VX_SOLVER_QUERIES`, each line of `calls.txt` also has the answer of the solver written in Vx
+and its time. `tests/integration_test/solvers_agree_on_random_queries.rs` sends small random
+queries to both solvers in the same way, as a fuzzer.
+
 ## The queries of prover.rs
 
 `VX_SOLVER_QUERIES=<folder>` makes vxc write each query that `prover.rs` sends to that folder, with

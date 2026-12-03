@@ -241,3 +241,51 @@ fn a_false_answer_of_the_library_proves_nothing() {
         "{errors:#?}"
     );
 }
+
+#[test]
+fn both_solvers_give_the_errors_of_z3_and_report_a_false_answer() {
+    let dir = tempfile::tempdir().expect("failed to make a folder");
+    let lib = library();
+    let from_z3 = check(dir.path(), "z3", &lib, &dir.path().join("z3"));
+
+    // With the true library, the two solvers agree, so vxc prints the errors of z3 and no more.
+    // Each line of calls.txt has the answer of z3 and its time, and then the answer of the solver
+    // written in Vx and its time. The two answers are the same.
+    let from_both = check(dir.path(), "both", &lib, &dir.path().join("both"));
+    assert_eq!(from_both, from_z3);
+    let calls = std::fs::read_to_string(dir.path().join("both").join("calls.txt"))
+        .expect("failed to read calls.txt");
+    assert!(calls.lines().count() >= 5, "{calls}");
+    for line in calls.lines() {
+        let words: Vec<&str> = line.split(' ').collect();
+        assert_eq!(words.len(), 5, "{line}");
+        assert_eq!(words[1], words[3], "{line}");
+    }
+
+    // This library answers unsat to each query, with a proof that does not pass. The errors are
+    // still the errors of z3, and vxc reports the false answers.
+    let unsat = false_library(dir.path(), "unsat");
+    let printed = check(dir.path(), "both", &unsat, &dir.path().join("unsat"));
+    let errors = |lines: &[String]| -> Vec<String> {
+        lines
+            .iter()
+            .filter(|l| l.starts_with("Error["))
+            .cloned()
+            .collect()
+    };
+    assert_eq!(errors(&printed), errors(&from_z3));
+    assert!(
+        printed
+            .iter()
+            .any(|l| l.contains("the prover did not pass the check of vxc")),
+        "{printed:#?}"
+    );
+    // VX_SOLVER_QUERIES names a folder, so vxc also writes each report there, with its query.
+    let reports = std::fs::read_to_string(dir.path().join("unsat").join("disagreements.txt"))
+        .expect("failed to read disagreements.txt");
+    assert!(
+        reports.contains("the prover did not pass the check of vxc")
+            && reports.contains("(assert "),
+        "{reports}"
+    );
+}
