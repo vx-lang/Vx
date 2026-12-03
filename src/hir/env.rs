@@ -812,9 +812,8 @@ pub struct TypeChecker<'a> {
     /// prover facts end after the call, because its `requires` is proved before it runs.
     /// `true` marks a variable whose pointer value stays: only the memory behind it changes.
     pub(crate) fact_change_frames: Vec<Vec<(String, bool)>>,
-    /// The integer type of each old value that the prover's facts named, as `$old_N` in
-    /// `x = x + 1`. Each name is new, so the facts about two old values of `x` do not meet.
-    pub(crate) old_values: Vec<ElementType>,
+    /// The type and place for each old value that the prover names, such as `$old_N`.
+    pub(crate) old_values: crate::hir::check::old_values::OldValues,
     /// The integer type of each value of the variable of a `for` loop where the loop ends, as
     /// `$exit_N`. Each loop gets its own name, so the facts of two loops over `i` do not meet.
     pub(crate) exit_values: Vec<ElementType>,
@@ -961,7 +960,7 @@ impl<'a> TypeChecker<'a> {
             string_literal_lets: std::collections::HashMap::new(),
             changed_vars: std::collections::HashSet::new(),
             fact_change_frames: Vec::new(),
-            old_values: Vec::new(),
+            old_values: crate::hir::check::old_values::OldValues::default(),
             exit_values: Vec::new(),
             end_values: Vec::new(),
             pointer_facts: Default::default(),
