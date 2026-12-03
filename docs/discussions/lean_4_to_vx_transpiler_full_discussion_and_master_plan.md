@@ -227,9 +227,28 @@ The owner of #4505 made these decisions on 2026-12-02.
 1. **One link step builds the program (#4519).** A closure enum depends on the whole program. So
    the Lake facet of each module only writes its mono code, and one link step generates all the
    Vx. `vxlc` gives up separate compilation, as MLton and Roc do (section 6.4, M6).
-1. **Tasks run on a pool that `main` starts, and a waiting task helps (#4517).** `Task.get` runs
-   other jobs while its result is not ready, so a pool of one worker makes progress. The result
-   stays in a cell, so `Task.get` can run many times (section 5.4).
+
+One more design follows from the reviews, not from a decision of the owner:
+
+5. **Each Lean task is its own Vx task (#4517).** A spawner in `main` starts them. A fixed pool,
+   and a waiting worker that runs other jobs on its own stack, both deadlock (section 5.4). The
+   result stays in a cell, so `Task.get` can run many times.
+
+### Findings of the third review
+
+A third review checked Part 4. Each point is now part of it.
+
+1. Not every mono function has a base-phase signature. `reduceArity` makes `f._redArg`, and the
+   mono phase lifts lambdas, after `saveBase`. Section 3.3 now says where each signature comes
+   from, and the M2 study checks it.
+1. `DynVal` was an opaque box, so erased code could not build, read or match the values in it.
+   Section 3.4 now gives each such type an erased form, and conversions at the boundary. `DynVal`
+   is a generated enum, so it needs no `unsafe` cast.
+1. A waiting worker that runs other jobs on its own stack can deadlock, even when the jobs depend
+   on each other without a cycle. The review showed this in a small model. Section 5.4 now gives
+   each Lean task its own Vx task.
+1. A join point can read values of the function around it. Section 4.3 now passes those values to
+   the helper, by `&` or by value.
 
 ______________________________________________________________________
 
@@ -449,8 +468,8 @@ Every agent that generates Vx obeys these rules. They are where Vx differs from 
 1. **Closures and tasks stay in their scope.** A Vx closure that captures a variable cannot leave
    the function that made it (#847), and Vx has no trait objects. So Lean closures become enums
    (section 4.2). A Vx `spawn` must be inside a `tasks` block (E3056), and a task handle cannot be
-   stored, returned or passed (E3057). So Lean tasks run on a pool of worker tasks that `main`
-   starts (section 5.4).
+   stored, returned or passed (E3057). So each Lean task runs as a Vx task that a spawner in
+   `main` starts (section 5.4).
 1. **No generics in generated code.** `vxlc` makes the whole program monomorphic (section 3.3).
    The generated Vx has no type parameters. The runtime `lean_core` can have them.
 1. **No `Clone` to rely on.** `Vec`, `String`, `Box` and `HashMap` have no `Clone`, and Vx has no
@@ -508,7 +527,7 @@ LCNF mono phase  (toMono, reduceArity, lambdaLifting, cse, saveMono)
   [6  InferBorrow:   borrowed parameters (with PropagateBorrow)]
   [7  ExplicitRC:    clone_ref and core::mem::drop at Lean's inc and dec points]
   [8  Control flow:  join points and tail calls become loops]
-  [9  Effects:       pass globals, io and the task pool to the functions that need them]
+  [9  Effects:       pass globals, io and the task spawner to the functions that need them]
   [10 Print:         VxAST -> Vx source -> vx-format -> vxc]
 ```
 
@@ -536,7 +555,7 @@ ______________________________________________________________________
 | `Nat`, `Int` | `enum Nat`, `enum Int` | Section 5.3 and #4514. |
 | `Array α`, `ByteArray`, `String` | `CowArray<T>`, `ByteBuf`, `LeanStr` | Copy on write, through `Shared`. |
 | A closure | a generated closure enum | Section 4.2. |
-| `lcAny` that pass 2 cannot resolve | `DynVal` | Section 3.3. |
+| `lcAny` that pass 2 cannot resolve | `DynVal` | Sections 3.3 and 3.4. |
 
 To find the recursive types, `vxlc` builds a graph of the types after passes 2 and 3. It includes
 the generated closure enums. It finds the cycles with Tarjan's algorithm. Each type in a cycle
@@ -601,55 +620,125 @@ of concrete types that the program uses. The generated Vx has no type parameters
 **What the mono phase keeps.** `toMonoType` (`LCNF/MonoTypes.lean`) keeps the type arguments of a
 concrete type: a `List UInt64` in a caller stays `List UInt64`. Inside a polymorphic function, it
 replaces each type variable with `lcAny`. So `List.map` at the mono phase takes a `List lcAny`, and
-its body does not say which `lcAny` is which type variable. The base-phase type of each function
-(`getBaseDecl?`, or the kernel type of a constant) still has the type variables.
+its body does not say which `lcAny` is which type variable.
+
+**Where a signature with type variables comes from.** Not every mono function has one. The mono
+phase makes new functions after `saveBase`, so they have no base-phase declaration. `vxlc` gets a
+signature for each function in one of three ways:
+
+1. **A function with a base-phase declaration** (`getBaseDecl?`), or a constant with a kernel
+   type: that type has the type variables.
+1. **`f._redArg`**, which `reduceArity` makes during the mono phase (`LCNF/ReduceArity.lean`).
+   `reduceArity` saves `f` as a wrapper whose body is `let r := f._redArg <kept params>; return r`.
+   `vxlc` reads the mask of kept parameters from that body. The signature of `f._redArg` is the
+   signature of `f` without the removed parameters. When `f` used no parameter, `f._redArg` takes
+   one `void` parameter instead.
+1. **A function with no base-phase declaration**, such as a lambda that the mono phase lifted
+   (`f._lam_N`). `vxlc` infers its signature from its body, as step 3 below does for a body. It
+   gives each `lcAny` in its mono signature a new type variable, and generalizes the variables
+   that stay free. A lifted lambda is used only in the body of its parent. So `vxlc` infers the
+   parent and its lifted lambdas together. Functions without a base declaration that call each
+   other are inferred together, one strongly connected group at a time.
 
 **Inference.** `vxlc` infers the types in a body by first-order unification.
 
 1. Start from the roots: `main`, each `initialize` block and each closed term. Their types are
    concrete.
-1. To specialize a function `f` at a call, unify the base-phase signature of `f` with the concrete
-   types of the arguments and of the result at the call. This gives each type variable of `f` a
-   concrete type.
+1. To specialize a function `f` at a call, unify the signature of `f` with the concrete types of
+   the arguments and of the result at the call. This gives each type variable of `f` a concrete
+   type.
 1. In the body of `f`, give each local value a type variable for its unknown type. Each call, each
-   constructor, each projection and each `cases` gives an equation, from the base-phase type of
-   the callee, the constructor or the inductive type. Solve the equations by unification.
+   constructor, each projection and each `cases` gives an equation, from the signature of the
+   callee, or the base-phase type of the constructor or the inductive type. Solve the equations
+   by unification.
 1. Each call in the solved body asks for a specialization of its callee. Put the request on a
    work list. Each pair of a function and a list of concrete types is made once.
 1. Name each copy from the Lean name and its types, the same way every time. Sort the output by
    that name.
 
 **When inference fails.** A value whose type has no solution, or whose type depends on a value,
-gets the type `DynVal`. Examples are a dependent `n`-tuple whose type erases to `Nat → ◾`, and an
-interpreter over a universe of types. `vxlc` converts at each place where a concrete value meets
-a `DynVal`.
+gets the type `DynVal` (section 3.4). Examples are a dependent `n`-tuple whose type erases to
+`Nat → ◾`, and an interpreter over a universe of types.
 
 **Termination.** Polymorphic recursion can ask for an unlimited number of copies. For example,
 `f` at `List α` can call `f` at `List (List α)`. `vxlc` stops at a fixed nesting depth of types,
-and at a fixed number of copies of one function. Past either limit, the arguments become
-`DynVal`. #4511 sets the limits and tests them.
+and at a fixed number of copies of one function. Past either limit, the type argument becomes
+`DynVal`, and `f` gets one more copy at `DynVal`. Inside that copy, a deeper call again asks for
+`f` at `DynVal`, so the work list ends. #4511 sets the limits and tests them.
 
 **A check before M2 starts.** The inference rules above are the plan. #4511 starts with a short
-study on `Init` and `Std`. It counts how many functions get a concrete type by these rules, and how
-many need `DynVal`. If the count of `DynVal` is high, #4511 also tries the other input: specialize
-the base-phase code (`getBaseDecl?`), where the type variables are explicit, and then lower it as
-the mono phase does. #4511 writes the result of the study in the issue before the code.
+study on `Init` and `Std`, written in the issue before the code. The study reports two things.
+
+- **Correctness.** For each `f._redArg`, the signature from the mask must agree with the signature
+  that inference gives from its body. For each lifted lambda, inference must give one consistent
+  type at every use. A disagreement is a bug in `vxlc`, not a case for `DynVal`, so `vxlc` stops
+  with an error there.
+- **Coverage.** How many functions get a concrete type by these rules, and how many need `DynVal`.
+
+If the count of `DynVal` is high, #4511 also tries the other input: specialize the base-phase code
+(`getBaseDecl?`), where the type variables are explicit, and then lower it as the mono phase does.
 
 **What M3 gets.** After pass 2, every value has a concrete Vx type or `DynVal`. No `lcAny` is
 left. Passes 3 to 10 work on this typed form (`IR/TypedLCNF.lean`).
 
-**`DynVal`.** Vx has no `Any` and no `TypeId`. So `vxlc` assigns a number to each type that goes
-into a `DynVal`, and the `Heap` case checks that number before it converts back. The conversion
-needs an unsafe cast, which is in `lean_trusted`.
+#### 3.4 The Erased Form: `DynVal`
+
+Some code works on values whose type `vxlc` does not know (section 3.3). That code must still
+build values, read their fields and match on them. So `DynVal` is not an opaque box. It holds each
+value in an **erased form** that such code can use.
+
+**The erased form of a type.** `vxlc` builds the whole program at once, so it knows every type
+that reaches a `DynVal`. For each such inductive type `I`, it generates an erased instance `I_dyn`.
+`I_dyn` has the constructors of `I`. A field whose type uses a type variable, or an erased type, has
+the type `DynVal`. A closure in erased code is a `ClosureDyn`, whose arguments and result are
+`DynVal`. Then `DynVal` is a closed, generated enum:
+
+<!-- vx-doctest: skip (a sketch of generated code: the _dyn types are generated per program) -->
 
 ```vx
 enum DynVal {
     Erased,
-    Scalar64(u64),
-    Float64(f64),
-    Heap(SharedAny),
+    U64(u64),
+    F64(f64),
+    List(Shared<List_dyn>),
+    Prod(Shared<Prod_dyn>),
+    Nat(Nat),
+    Str(LeanStr),
+    Array(CowArray<DynVal>),
+    Fn(ClosureDyn),
 }
 ```
+
+This needs no `unsafe` code and no type numbers: the variant names the type.
+
+**Erased code.** A function copy at `DynVal` (section 3.3) works on erased forms.
+
+- A constructor of `I` builds an `I_dyn` and wraps it in its `DynVal` variant.
+- A projection or a `cases` on a `DynVal` whose Lean type is `I` matches the variant of `I`, and
+  works on the `I_dyn` inside. LCNF names the type in each projection (`proj I i x`) and each
+  `cases`, so `vxlc` always knows which variant to expect. Any other variant is a bug in `vxlc`,
+  and the generated code stops the program there.
+- A call of a closure in erased code calls `apply_dyn`.
+
+**Conversions at the boundary.** Where concrete code passes a value to erased code, or takes one
+back, `vxlc` generates a conversion for that concrete type.
+
+- `to_dyn_T` turns a `T` into a `DynVal`. A scalar goes into its variant. An inductive value is
+  converted field by field into its `I_dyn` form. For example, a `List_u64` becomes a `List_dyn`
+  whose elements are `DynVal::U64`. A concrete closure `Closure1_A_R` goes into a `ClosureDyn`
+  variant `FromConcrete_A_R`, whose `apply_dyn` converts the argument from `DynVal`, calls the
+  closure, and converts the result to `DynVal`.
+- `from_dyn_T` does the reverse, and checks each variant on the way. A `ClosureDyn` that goes back
+  to `A -> R` goes into a variant `FromDyn` of `Closure1_A_R`, which converts in the other
+  direction.
+- Inside erased code, a value that is already an erased form only gets wrapped in its variant. So
+  the conversions of the termination rule above cost nothing extra past the first one.
+
+**The cost.** A conversion of a container copies the whole value: O(n). The copy shares nothing
+with the original, so `ptrEq` on it and in-place reuse of it see a new value. Lean's results do
+not depend on sharing, except through `ptrEq` and `ptrAddrUnsafe` (section 5.3). So the limits of
+section 3.3 must be high enough that conversions are rare. #4511 counts the conversions on the
+corpus.
 
 ______________________________________________________________________
 
@@ -713,7 +802,14 @@ control never comes back after it. Pass 8 removes every `jp` and `jmp` with four
    variables, and wrap the body in a `loop`. A tail call computes all the new arguments first,
    then assigns them, then continues the loop.
 1. **A join point that no code jumps back to.** Put its body in the one place that jumps to it.
-   If several places jump to it, make it a helper function that takes the join point's arguments.
+   If several places jump to it, make it a helper function. A join point can read the parameters
+   and the locals of the function around it, not only its own arguments. For example, `jp j y`
+   can return `x + y`, where `x` is a parameter of the function. Lean's
+   `extendJoinPointContext` does not make every join point closed. So the helper takes the join
+   point's arguments and also each free variable of its body:
+   - A free variable that the body consumes (moves, or drops at Lean's `dec`) goes by value. Each
+     place that jumps still owns it at that point, because passes 6 and 7 ran before this pass.
+   - Every other free variable goes by `&`.
 1. **Join points that jump to each other in a cycle.** Find the strongly connected components of
    the jumps (Tarjan's algorithm). Turn each component into a `loop` over a `match` on a state
    enum. Each variant holds the arguments of one join point.
@@ -806,8 +902,6 @@ the generated code and `lean_core` with `--no-trusted-code`. **The generated cod
     `implemented_by` with an `unsafe def` reach Lean's unchecked read with a false bound. A Vx
     `assume` or a call of an `unsafe fn` would put `unsafe` code in the generated package.
   - `into_mut` copies the buffer when other references to it exist.
-- **`DynVal`'s `Heap` case.** The cast back to the concrete type, after the check of its type
-  number (section 3.3).
 - **An allocation counter**, for the tests of #4512 and #4515.
 
 An `impl` of a trait on a `core` or `std` type must be `extern impl` (E3066), and `--audit` lists
@@ -856,22 +950,38 @@ the default value, and the program goes on. Never lower it to a Vx `panic`.
 #### 5.4 Tasks
 
 A Lean `Task` can outlive the function that made it, and a program can keep, return or store it.
-A Vx task cannot do these things (E3056, E3057). So `lean_core` runs Lean tasks on a pool.
+A Vx task cannot do these things (E3056, E3057). So `lean_core` gives each Lean task its own Vx
+task, which a spawner in `main` starts.
 
-- `main` starts N worker tasks in one `tasks` block, and runs the Lean program inside the block.
-  The workers take jobs from a channel. A job is a closure enum value (section 4.2).
-- `Task.spawn f` sends `f` as a job and returns a `Task<T>`. A `Task<T>` holds a shared cell for
-  the result, on `std::sync::Mutex`. The job writes the result once. **`Task.get` gives a
-  `clone_ref` of the result, as many times as the program calls it**, as Lean does. A `oneshot`
-  does not fit here, because its `recv` takes the value out.
-- **A job that waits must not stop the pool.** With one worker, a job can start a child job and
-  wait for it. Then no worker is free to run the child. Lean adds worker capacity while a task
-  waits (`src/runtime/object.cpp`). `lean_core` lets the waiting task help instead: while its
-  result is not ready, `Task.get` takes jobs from the channel and runs them. If the channel is
-  empty, it waits on the result cell.
-- `Task.map`, `Task.bind`, `IO.asTask` and `IO.Promise` use the same pool and the same cell.
-- Pass 9 passes the pool to the functions that start tasks, as it passes `io`.
+- **The spawner.** `main` opens one `tasks` block. In it, the Lean program runs as one task, and
+  the spawner runs a loop. The loop receives requests from a channel, and spawns one Vx task for
+  each request. `std::sync::jobs` already spawns inside a loop in a `tasks` block
+  (`stdlib/std/sync/jobs.vx`). A request is a closure enum value (section 4.2).
+- **A Lean task is a Vx task.** `Task.spawn f` sends `f` to the spawner and returns a `Task<T>`. So
+  each Lean task has its own stack. A task that waits blocks only itself. No job ever runs on
+  the stack of another job, so a wait cannot hide the task that would end it.
+- **Why not a pool of workers.** A fixed pool deadlocks when every worker waits for a job that no
+  worker is free to run. A waiting worker that runs other jobs on its own stack also deadlocks.
+  For example, a parent queues a job that waits for a promise, then queues a child, and waits for
+  the child. The waiting parent runs the promise job, which runs the child. The child ends, but the
+  parent cannot go on to resolve the promise, because the promise job is above it on the stack.
+  Lean avoids this by adding workers while a task waits (`src/runtime/object.cpp`). A Vx task for
+  each Lean task gives the same result.
+- **The result.** A `Task<T>` holds a shared cell for the result. The task writes it once and
+  wakes every task that waits on it. **`Task.get` gives a `clone_ref` of the result, as many times
+  as the program calls it**, as Lean does. A `oneshot` does not fit, because its `recv` takes the
+  value out.
+- **Threads.** With `VX_TASK_RUNTIME=shared`, Vx runs many tasks on a few threads. #4517 checks
+  that a task that waits on the result cell does not hold a thread there, and decides how a
+  generated program selects this runtime.
+- **The end of the program.** When the Lean program's task ends, it closes the request channel,
+  and the spawner's loop ends. Then the `tasks` block waits for the tasks that still run. #4517
+  checks what Lean does with such tasks when `main` returns, and matches it.
+- `Task.map`, `Task.bind`, `IO.asTask` and `IO.Promise` use the same spawner and the same cell.
+- Pass 9 passes the spawner's channel to the functions that start tasks, as it passes `io`.
 - Every count is atomic (section 5.2), so no count changes when a value goes to another task.
+- **The cost.** A Vx task for each Lean task costs more than a job in a pool. Measure it on the
+  corpus.
 
 ______________________________________________________________________
 
@@ -906,13 +1016,13 @@ frontends/lean/
 |   |   |-- TypedBorrow.lean         # Pass 6: InferBorrow and PropagateBorrow
 |   |   |-- TypedRC.lean             # Pass 7: clone_ref and core::mem::drop
 |   |   |-- StructureCFG.lean        # Pass 8: join points and tail calls become loops
-|   |   +-- Effects.lean             # Pass 9: globals, io and the task pool
+|   |   +-- Effects.lean             # Pass 9: globals, io and the task spawner
 |   |-- Extern/
 |   |   +-- InitTable.lean           # Section 5.3: @[extern] and implemented_by targets
 |   +-- Emit/
 |       +-- PrintVx.lean             # Pass 10: prints VxAST as Vx source
 |-- runtime/
-|   |-- lean_trusted/                # The ONLY Vx package with unsafe code: Shared, Token, SliceBuf, DynVal casts
+|   |-- lean_trusted/                # The ONLY Vx package with unsafe code: Shared, Token, SliceBuf
 |   +-- lean_core/                   # The rest of the runtime, in safe Vx
 |       |-- prim.vx                  # Division, remainder, shifts and float conversions with Lean's rules
 |       |-- nat.vx                   # enum Nat
@@ -923,7 +1033,7 @@ frontends/lean/
 |       |-- st.vx                    # ST.Ref and IO.Ref
 |       |-- globals.vx               # Lazy<T>
 |       |-- io.vx                    # LeanIo: stdio, files, environment, command line, clock
-|       +-- task.vx                  # Task<T>, Promise<T> and the pool
+|       +-- task.vx                  # Task<T>, Promise<T> and the spawner
 +-- tests/
     |-- diff_runner.py               # Compares each program built by Lean's C backend and by vxlc
     +-- corpus/
@@ -1012,13 +1122,15 @@ Put these rules in `frontends/lean/AGENTS.md` before an agent starts. Do not rep
 - **Gate:** `isEven` and `isOdd` run 10^7 times with a fixed stack, at `-O0` and at `-O2`. This
   test runs only the Vx program, because Lean itself overflows the stack. Each other rule has a
   test that passes the runner. A test checks the parallel assignment with a loop that swaps two
-  parameters (`f b a`).
+  parameters (`f b a`). A test has a join point that two places jump to, and whose body reads a
+  heap value of the function around it. It runs once where the body consumes that value and once
+  where it only reads it.
 
 ##### M1B: `lean_trusted` and `prim.vx` (#4510)
 
 - **Task:** Section 5.2: `Shared<T>` with atomic counts, `Token<T>`, `SliceBuf<T>` with checked
-  reads, the cast for `DynVal`, and the allocation counter. Section 5.3: the helpers of
-  `prim.vx`.
+  reads, and the allocation counter. Section 5.3: the helpers of `prim.vx`. `DynVal` is generated
+  per program (section 3.4), so it is not in the runtime.
 - **Gate:** Vx tests cover each operation of `Shared<T>` and `Token<T>`, including `take_unique`
   with one reference and with two, and a `Token` that is dropped. Tests cover each helper with a
   divisor of zero, `MIN / -1`, shifts of the width and more, and NaN, negative and large floats.
@@ -1026,13 +1138,18 @@ Put these rules in `frontends/lean/AGENTS.md` before an agent starts. Do not rep
 
 ##### M2: Specialization and Recursive Types (#4511)
 
-- **Task:** First, the study of section 3.3, written in the issue. Then pass 2 (section 3.3) and
-  the layout of recursive types (section 3.1). Until M3A, clone a heap value at each use after the
-  first.
-- **Gate:** About 40 tests in `m2_adts_generics/` pass the runner. They include `List.reverse` at
-  two element types, insertion into a red-black tree, an evaluator over two inductive types that
-  refer to each other, a dependent `n`-tuple that uses `DynVal`, and polymorphic recursion that
-  reaches the limit of section 3.3.
+- **Task:** First, the study of section 3.3, with its correctness check and its counts, written in
+  the issue. Then pass 2 (section 3.3), the erased form (section 3.4) and the layout of recursive
+  types (section 3.1). Until M3A, clone a heap value at each use after the first.
+- **Gate:** About 40 tests in `m2_adts_generics/` pass the runner. They include:
+  - `List.reverse` at two element types, insertion into a red-black tree, and an evaluator over
+    two inductive types that refer to each other.
+  - A polymorphic function from `Init` that `reduceArity` changed to `_redArg`, and a polymorphic
+    function with a lambda that the mono phase lifted.
+  - A dependent `n`-tuple that uses `DynVal`.
+  - Polymorphic recursion that reaches the limit of section 3.3.
+  - A `List UInt64` and a closure that go from concrete code into erased code, which builds,
+    projects and matches on them, and back into concrete code.
 
 ##### M3A: Reuse, Borrows and Reference Counts (#4512)
 
@@ -1083,10 +1200,18 @@ Put these rules in `frontends/lean/AGENTS.md` before an agent starts. Do not rep
 ##### M5B: Tasks (#4517)
 
 - **Task:** Section 5.4.
+
 - **Gate:** The task tests in `m5_io_tasks/` pass the runner, including `Task.map` over a shared
-  tree on several workers. A program in which a job waits for its child job ends with a pool of
-  one worker. A program that calls `Task.get` twice on one task gets the same value twice. vxc's
-  race and borrow checks pass on the generated code.
+  tree. These programs end, with one thread and with several:
+
+  - A task waits for its child task.
+  - A parent starts a task that waits for a promise, then starts a child, waits for the child,
+    and then resolves the promise.
+  - A chain of 10,000 tasks, each of which waits for the next.
+  - A task waits for a result that a task started later produces.
+
+  A program that calls `Task.get` twice on one task gets the same value twice. vxc's race and
+  borrow checks pass on the generated code.
 
 ##### M5C: The `@[extern]` Table (#4518)
 
