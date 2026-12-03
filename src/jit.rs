@@ -38,6 +38,22 @@ fn triple_arch_and_os(triple: &str) -> (&str, &str) {
     (arch, os)
 }
 
+/// The command `VX_RUN_WITH` names, as words: its program, then its arguments.
+///
+/// `VX_RUN_WITH="qemu-riscv64 -L /usr/riscv64-linux-gnu"` runs a program through
+/// QEMU's RISC-V user mode with the glibc sysroot of the cross toolchain. The
+/// command runs the compiled program as its argument, so wrappers such as
+/// `valgrind`, `env`, or a logger work the same way.
+///
+/// Split on whitespace, with no quoting and no shell words: a path with a space
+/// names itself through a wrapper script. `None` when the variable is unset or
+/// blank, which runs the program directly, as before.
+fn run_with_command() -> Option<Vec<String>> {
+    let value = std::env::var("VX_RUN_WITH").ok()?;
+    let words: Vec<String> = value.split_whitespace().map(str::to_string).collect();
+    (!words.is_empty()).then_some(words)
+}
+
 /// The target triple of the machine running the compiler, from `llvm-config --host-target`.
 fn host_target_triple() -> Result<String, String> {
     let llvm_config_path =
@@ -923,8 +939,24 @@ pub fn execute_mlir_streams(
         true,
     )?;
 
-    println!("[JIT] Executing native binary...");
-    let mut exe_cmd = Command::new(&temp_exe);
+    let with = run_with_command();
+    match &with {
+        Some(with) => println!(
+            "[JIT] Executing native binary through '{}'...",
+            with.join(" ")
+        ),
+        None => println!("[JIT] Executing native binary..."),
+    }
+    let mut exe_cmd = match &with {
+        Some(with) => {
+            let (program, args) = with.split_first().expect("run_with_command gives a word");
+            let mut cmd = Command::new(program);
+            cmd.args(args);
+            cmd.arg(&temp_exe);
+            cmd
+        }
+        None => Command::new(&temp_exe),
+    };
     exe_cmd.args(program_args);
     if std::env::var("RUST_BACKTRACE").is_err() {
         exe_cmd.env("RUST_BACKTRACE", "1");
