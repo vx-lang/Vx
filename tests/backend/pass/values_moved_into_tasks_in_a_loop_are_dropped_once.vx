@@ -1,0 +1,103 @@
+//===- values_moved_into_tasks_in_a_loop_are_dropped_once.vx ----------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// In each pass of a loop, a `spawn` starts a task that moves a `Loud` value of that pass. The
+// `drop` of `Loud` prints its id. Each id must print exactly once, and each task must see the
+// value of its own pass.
+//
+// - `moved_whole`: each task moves a whole `Loud`.
+// - `one_field_moved`: each task moves field `a` of a struct and reads an id from field `b`.
+//
+// The tasks end in any order, so the RUN lines sort the output. Then each line has one
+// `CHECK-NEXT`, and a line that prints twice or never makes the test fail.
+//
+// RUN: vxc %s 2>&1 | LC_ALL=C sort | FileCheck %s --implicit-check-not=dropped --implicit-check-not="task has" --implicit-check-not=Error
+// RUN: env VX_TASK_RUNTIME=threads vxc %s 2>&1 | LC_ALL=C sort | FileCheck %s --implicit-check-not=dropped --implicit-check-not="task has" --implicit-check-not=Error
+// RUN: env VX_TASK_RUNTIME=shared vxc %s 2>&1 | LC_ALL=C sort | FileCheck %s --implicit-check-not=dropped --implicit-check-not="task has" --implicit-check-not=Error
+// RUN: env VX_TASK_SEED=1 vxc %s 2>&1 | LC_ALL=C sort | FileCheck %s --implicit-check-not=dropped --implicit-check-not="task has" --implicit-check-not=Error
+// RUN: env VX_TASK_SEED=2 vxc %s 2>&1 | LC_ALL=C sort | FileCheck %s --implicit-check-not=dropped --implicit-check-not="task has" --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | LC_ALL=C sort | FileCheck %s --implicit-check-not=dropped --implicit-check-not="task has" --implicit-check-not=Error
+// CHECK: {{^}}dropped 0{{$}}
+// CHECK-NEXT: {{^}}dropped 1{{$}}
+// CHECK-NEXT: {{^}}dropped 10{{$}}
+// CHECK-NEXT: {{^}}dropped 11{{$}}
+// CHECK-NEXT: {{^}}dropped 12{{$}}
+// CHECK-NEXT: {{^}}dropped 2{{$}}
+// CHECK-NEXT: {{^}}dropped 20{{$}}
+// CHECK-NEXT: {{^}}dropped 21{{$}}
+// CHECK-NEXT: {{^}}dropped 22{{$}}
+// CHECK-NEXT: {{^}}task has 0{{$}}
+// CHECK-NEXT: {{^}}task has 1{{$}}
+// CHECK-NEXT: {{^}}task has 10 and reads 20{{$}}
+// CHECK-NEXT: {{^}}task has 11 and reads 21{{$}}
+// CHECK-NEXT: {{^}}task has 12 and reads 22{{$}}
+// CHECK-NEXT: {{^}}task has 2{{$}}
+
+import core::ops;
+
+// The number of passes of each loop.
+const PASSES : i64 = 3;
+
+struct Loud {
+  id : i64,
+}
+
+impl Drop for Loud {
+  fn drop(self : &mut Loud) -> void {
+    println!("dropped {}", self.id);
+  }
+}
+
+struct Two {
+  a : Loud,
+  b : Loud,
+}
+
+fn take(l : Loud) -> void {
+  println!("task has {}", l.id);
+}
+
+fn take_a(a : Loud, b_id : i64) -> void {
+  println!("task has {} and reads {}", a.id, b_id);
+}
+
+fn moved_whole() -> void {
+  tasks {
+    for i in 0i64..PASSES {
+      let l = Loud {
+        id: i
+      };
+      spawn {
+        take(l);
+      };
+    }
+  };
+}
+
+fn one_field_moved() -> void {
+  tasks {
+    for i in 0i64..PASSES {
+      let t = Two {
+        a: Loud {
+          id: 10i64 + i
+        },
+        b: Loud {
+          id: 20i64 + i
+        }
+      };
+      spawn {
+        take_a(t.a, t.b.id);
+      };
+    }
+  };
+}
+
+fn main() -> i32 {
+  moved_whole();
+  one_field_moved();
+  return 0;
+}
