@@ -38,6 +38,23 @@ fn triple_arch_and_os(triple: &str) -> (&str, &str) {
     (arch, os)
 }
 
+/// The command `VX_RUN_WITH` names, as words: its program, then its arguments.
+///
+/// `VX_RUN_WITH="qemu-riscv64 -L /usr/riscv64-linux-gnu"` runs a program through
+/// QEMU's RISC-V user mode with the glibc sysroot of the cross toolchain, which is
+/// how a program built for another machine runs on the machine vxc runs on (#4305
+/// P0.3). The command runs the compiled program as its argument, so a wrapper --
+/// `valgrind`, `env`, a logger -- works the same way.
+///
+/// Split on whitespace, with no quoting and no shell words: a path with a space in
+/// it names itself through a wrapper script. `None` when the variable is unset or
+/// blank, which runs the program directly, as before.
+fn run_with_command() -> Option<Vec<String>> {
+    let value = std::env::var("VX_RUN_WITH").ok()?;
+    let words: Vec<String> = value.split_whitespace().map(str::to_string).collect();
+    (!words.is_empty()).then_some(words)
+}
+
 /// The target triple of the machine running the compiler, from `llvm-config --host-target`.
 fn host_target_triple() -> Result<String, String> {
     let llvm_config_path =
@@ -588,6 +605,11 @@ pub fn compile_mlir_to_object_with_codegen_level(
 
 /// Compile and run a program. The program reads its standard input from `stdin`.
 ///
+/// `VX_RUN_WITH` runs the program through a command -- `qemu-riscv64 -L
+/// /usr/riscv64-linux-gnu` under an emulator, or any wrapper. It does not lift the
+/// refusal for a declared target this machine cannot link: the link is still a
+/// native one, and that is #4309.
+///
 /// As in `compile_mlir_to_object`, `target` is the machine a host file declares, `None`
 /// the machine running vxc. A declared target this machine cannot run is a refusal
 /// rather than a wrong answer: linking a program for another machine needs a
@@ -795,8 +817,24 @@ pub fn execute_mlir_streams(
 
     run_cmd(clang_cmd, "clang")?;
 
-    println!("[JIT] Executing native binary...");
-    let mut exe_cmd = Command::new(&temp_exe);
+    let with = run_with_command();
+    match &with {
+        Some(with) => println!(
+            "[JIT] Executing native binary through '{}'...",
+            with.join(" ")
+        ),
+        None => println!("[JIT] Executing native binary..."),
+    }
+    let mut exe_cmd = match &with {
+        Some(with) => {
+            let (program, args) = with.split_first().expect("run_with_command gives a word");
+            let mut cmd = Command::new(program);
+            cmd.args(args);
+            cmd.arg(&temp_exe);
+            cmd
+        }
+        None => Command::new(&temp_exe),
+    };
     exe_cmd.args(program_args);
     if std::env::var("RUST_BACKTRACE").is_err() {
         exe_cmd.env("RUST_BACKTRACE", "1");
@@ -962,6 +1000,33 @@ fn killed_by_signal(status: &std::process::ExitStatus) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `VX_RUN_WITH` splits into words, and unset or blank runs nothing extra. The
+    /// env var is process-global, so this test puts it back the way it found it.
+    #[test]
+    fn vx_run_with_splits_into_a_command() {
+        let had = std::env::var("VX_RUN_WITH").ok();
+        let restore = |v: Option<String>| match v {
+            Some(v) => std::env::set_var("VX_RUN_WITH", v),
+            None => std::env::remove_var("VX_RUN_WITH"),
+        };
+
+        std::env::remove_var("VX_RUN_WITH");
+        assert!(run_with_command().is_none());
+
+        std::env::set_var("VX_RUN_WITH", "qemu-riscv64 -L /usr/riscv64-linux-gnu");
+        let with = run_with_command().expect("the variable is set");
+        assert_eq!(
+            with,
+            ["qemu-riscv64", "-L", "/usr/riscv64-linux-gnu"],
+            "the command splits on whitespace, in order"
+        );
+
+        std::env::set_var("VX_RUN_WITH", "   ");
+        assert!(run_with_command().is_none(), "blank is unset");
+
+        restore(had);
+    }
 
     /// The cross-run check compares what a triple *names*, not how it spells it: an
     /// Apple Silicon Mac and a declared aarch64 Linux host share an arch under two
