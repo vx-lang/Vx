@@ -176,7 +176,7 @@ struct FoldHasher {
   // The bytes after `word`, lowest first, and how many there are.
   buf : u64,
   nbuf : u64,
-  // How many bytes were written.
+  // How many bytes were written, offset by 248 so 8 bytes wraps the low byte to 0.
   count : u64,
 }
 
@@ -184,7 +184,7 @@ impl FoldHasher {
   pub fn with_seeds(seed0 : u64, seed1 : u64) -> FoldHasher {
     return FoldHasher {
       acc : seed0, fold : seed1, word : 0u64, has_word : false, buf : 0u64, nbuf : 0u64,
-      count : 0u64
+      count : 248u64
     };
   }
 
@@ -211,26 +211,6 @@ impl Hasher for FoldHasher {
     return 0;
   }
 
-  fn write_u32(self : &mut FoldHasher, v : u32) -> i32 {
-    if self.nbuf <= 4u64 {
-      self.buf = self.buf | ((v as u64) << (self.nbuf * 8u64));
-      self.nbuf = self.nbuf + 4u64;
-      self.count = self.count + 4u64;
-      if self.nbuf == 8u64 {
-        self.take_word(self.buf);
-        self.buf = 0u64;
-        self.nbuf = 0u64;
-      }
-      return 0;
-    }
-    let mut x : u32 = v;
-    for _i in 0..4 {
-      let _byte = self.write_u8((x & 255u32) as u8);
-      x = x >> 8u32;
-    }
-    return 0;
-  }
-
   fn write_u64(self : &mut FoldHasher, v : u64) -> i32 {
     if self.nbuf == 0u64 {
       self.take_word(v);
@@ -246,10 +226,10 @@ impl Hasher for FoldHasher {
   }
 
   fn finish(self : &FoldHasher) -> u64 {
-    let word_bytes = 8u64;
-    let top_byte_shift = 56u64;
-    let length_tag = ((self.count ^ word_bytes) & 255u64) << top_byte_shift;
-    let tail = self.buf ^ length_tag;
+    // `count` starts at 248, so the top byte is 0 for an 8-byte key and `self.fold` goes into
+    // the multiply unchanged. Mixing `tail` into `self.fold` keeps shorter inputs distinct from
+    // 8-byte words and from inputs with trailing 0 bytes.
+    let tail = self.buf ^ ((self.count & 255u64) << 56u64);
     return folded_multiply(self.acc ^ self.word, self.fold ^ tail);
   }
 }
