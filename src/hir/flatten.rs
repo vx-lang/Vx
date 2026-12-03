@@ -3005,6 +3005,10 @@ impl<'r> Lowerer<'r> {
                 self.infer_ast_block_in(&iff.then_block, locals)
                     .or_else(|| self.infer_ast_block_in(iff.else_block.as_deref()?, locals))
             }
+            // A value match: the type of an arm's trailing expression, using lets
+            // the arm itself bound. A name those lets bind again must not take the type
+            // of an outer variable of the same name.
+            Expr::Match(m) => self.infer_ast_type_match(m, locals),
             Expr::AsCast(c) => Some(c.target_ty.clone()),
             // `&e` has a borrow type over `e`'s type (`&x` where `x : i32` -> `&i32`), so an
             // unannotated `let r = &x` types `r` as `&i32` and a later `*r` recovers `i32`. (#230)
@@ -3051,55 +3055,19 @@ impl<'r> Lowerer<'r> {
                         _ => None,
                     }
                 }),
-            // A value if: the type of a branch's trailing expression. A name the branch itself
-            // bound (let q = v.get_ref(0); q) is typed from that let's initializer, because q
-            // is not in ast_types until the branch is lowered. Without this, let s = if c {
-            // let q = v.get_ref(0); q } else { .. }; return *s has no type for s, and
-            // lower_ptr_deref declines. (#4471)
-            Expr::If(iff) => self.infer_ast_type_if(iff),
             _ => None,
         }
     }
 
-    /// The type of a value if: its then branch, or its else branch when the then branch
-    /// gives none. A comptime if uses the branch the checker kept.
-    fn infer_ast_type_if(&self, iff: &crate::syntax::IfExpr) -> Option<Type> {
-        if let Some(block) = comptime_survivor(iff) {
-            return self.infer_ast_type_block(block);
-        }
-        self.infer_ast_type_block(&iff.then_block).or_else(|| {
-            iff.else_block
-                .as_deref()
-                .and_then(|b| self.infer_ast_type_block(b))
-        })
-    }
-
-    /// The type of a block's trailing semicolon-less value. A trailing name the block bound is
-    /// typed from that let's annotation or initializer, not from ast_types.
-    fn infer_ast_type_block(&self, stmts: &[Statement]) -> Option<Type> {
-        match stmts.last()? {
-            Statement::ExprStmt(es) if !es.has_semi => {
-                if let Expr::Identifier(id) = &es.expr {
-                    if let Some(ty) = self.infer_ast_type_block_let(&id.name, stmts) {
-                        return Some(ty);
-                    }
-                }
-                self.infer_ast_type(&es.expr)
-            }
-            _ => None,
-        }
-    }
-
-    /// The type of a let in stmts that binds name. A later let of the same name wins.
-    fn infer_ast_type_block_let(&self, name: &Symbol, stmts: &[Statement]) -> Option<Type> {
-        for s in stmts.iter().rev() {
-            if let Statement::LetDecl(l) = s {
-                if l.name == *name {
-                    return l.ty_ann.clone().or_else(|| self.infer_ast_type(&l.expr));
-                }
-            }
-        }
-        None
+    /// The type of a match: the first arm whose trailing value has a type.
+    fn infer_ast_type_match(
+        &self,
+        m: &crate::syntax::MatchExpr,
+        locals: &mut InferLocals,
+    ) -> Option<Type> {
+        m.arms
+            .iter()
+            .find_map(|arm| self.infer_ast_block_in(&arm.body, locals))
     }
 
     /// Resolve a member-access base to the `!llvm.ptr` register addressing the aggregate plus its

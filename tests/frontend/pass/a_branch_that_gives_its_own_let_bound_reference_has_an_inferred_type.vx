@@ -7,13 +7,17 @@
 //===----------------------------------------------------------------------===//
 // A branch can bind a reference to its own variable and give it as its value. The flat path
 // must infer that type for the let that takes the branch, so a later read through the
-// reference does not decline. The same program with a written type, or with the reference as
-// the branch value itself, already stayed on the flat path. (#4471)
+// reference does not decline. A name a let in the branch binds again must not take the type
+// of an outer variable of the same name. On main, a branch that gives the call itself also
+// declined on the flat path; this file covers that shape too.
 //
 // RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=declined
 // RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
 // CHECK: {{^}}5{{$}}
 // CHECK-NEXT: {{^}}5{{$}}
+// CHECK-NEXT: {{^}}2.5{{$}}
+// CHECK-NEXT: {{^}}2.5{{$}}
+// CHECK-NEXT: {{^}}2.5{{$}}
 
 import std::vec;
 
@@ -23,7 +27,19 @@ fn one() -> Vec<i64> {
   return v;
 }
 
-fn branch_binds_then_gives(c : bool) -> i64 {
+fn ints() -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(7i64);
+  return v;
+}
+
+fn floats() -> Vec<f64> {
+  let mut v = Vec<f64>::new();
+  v.push(2.5);
+  return v;
+}
+
+fn branch_binds_then_gives(c: bool) -> i64 {
   let v = one();
   let w = one();
   let s = if c {
@@ -35,11 +51,52 @@ fn branch_binds_then_gives(c : bool) -> i64 {
   return *s;
 }
 
-fn branch_gives_the_call(c : bool) -> i64 {
+fn branch_gives_the_call(c: bool) -> i64 {
   let v = one();
   let w = one();
+  let s = if c { v.get_ref(0) } else { w.get_ref(0) };
+  return *s;
+}
+
+fn shadowed_init(c: bool) -> f64 {
+  let v = ints();
+  let w = floats();
+  let p = v.get_ref(0);
   let s = if c {
-    v.get_ref(0)
+    let p = w.get_ref(0);
+    let q = p;
+    q
+  } else {
+    w.get_ref(0)
+  };
+  return *s;
+}
+
+fn shadowed_match(c: bool) -> f64 {
+  let v = ints();
+  let w = floats();
+  let p = v.get_ref(0);
+  let s = match c {
+    true => {
+      let p = w.get_ref(0);
+      let q = p;
+      q
+    }
+    false => {
+      w.get_ref(0)
+    }
+  };
+  return *s;
+}
+
+fn shadowed_deref(c: bool) -> f64 {
+  let v = ints();
+  let w = floats();
+  let p = v.get_ref(0);
+  let s = if c {
+    let p = w.get_ref(0);
+    let q = p;
+    &*q
   } else {
     w.get_ref(0)
   };
@@ -49,6 +106,8 @@ fn branch_gives_the_call(c : bool) -> i64 {
 fn main() -> i32 {
   println!("{}", branch_binds_then_gives(true));
   println!("{}", branch_gives_the_call(true));
+  println!("{}", shadowed_init(true));
+  println!("{}", shadowed_match(true));
+  println!("{}", shadowed_deref(true));
   return 0;
 }
-
