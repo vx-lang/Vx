@@ -42,6 +42,7 @@
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/InitAllPasses.h"
 #include "mlir/Interfaces/CallInterfaces.h"
+#include "mlir/Interfaces/DataLayoutInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Pass/PassRegistry.h"
@@ -94,6 +95,7 @@
 #include "llvm/Transforms/Utils/LoopUtils.h"
 
 #include <atomic>
+#include <limits>
 #include <set>
 
 using namespace mlir;
@@ -14651,6 +14653,279 @@ struct CheckTensorIndicesPass
   }
 };
 
+struct CheckTensorAllocsPass
+    : public PassWrapper<CheckTensorAllocsPass, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(CheckTensorAllocsPass)
+
+  llvm::StringRef getArgument() const override {
+    return "vx-check-tensor-allocs";
+  }
+
+  llvm::StringRef getDescription() const override {
+    return "Traps on a negative tensor extent or an overflowing allocation "
+           "size";
+  }
+
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<cf::ControlFlowDialect, arith::ArithDialect,
+                    memref::MemRefDialect>();
+  }
+
+  static constexpr const char *kNegativeMessage =
+      "tensor allocation failed: an extent is negative";
+  static constexpr const char *kOverflowMessage =
+      "tensor allocation failed: the size is more than 2^63 - 1 bytes";
+  static constexpr uint64_t kMaxBytes =
+      static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+
+  struct Dim {
+    std::optional<uint64_t> constant;
+    Value runtime;
+  };
+
+  static std::optional<uint64_t> elementByteSize(Operation *op, Type elem) {
+    if (elem.isIntOrFloat())
+      return (elem.getIntOrFloatBitWidth() + 7) / 8;
+    if (isa<IndexType>(elem))
+      return 8;
+    if (isa<DataLayoutTypeInterface>(elem))
+      return DataLayout::closest(op).getTypeSize(elem).getFixedValue();
+    if (auto vec = dyn_cast<VectorType>(elem)) {
+      if (auto inner = elementByteSize(op, vec.getElementType()))
+        return static_cast<uint64_t>(vec.getNumElements()) * *inner;
+    }
+    return std::nullopt;
+  }
+
+  static void emitFalseAssert(OpBuilder &b, Location loc, const char *message) {
+    Value f = b.create<arith::ConstantIntOp>(loc, b.getI1Type(), 0);
+    b.create<cf::AssertOp>(loc, f, message);
+  }
+
+  static bool isInsideMetalSpawn(Operation *op) {
+    for (Operation *p = op->getParentOp(); p; p = p->getParentOp())
+      if (isa<vx::SpawnOp>(p) && pipelineOfKernel(p) == DevicePipeline::Metal)
+        return true;
+    return false;
+  }
+
+  static std::optional<Dim> checkDynamicExtent(OpBuilder &b, Location loc,
+                                               Value d, Value &zero64Val) {
+    Type i64Ty = b.getI64Type();
+    auto zero64 = [&]() -> Value {
+      if (!zero64Val)
+        zero64Val = b.create<arith::ConstantIntOp>(loc, i64Ty, 0);
+      return zero64Val;
+    };
+    auto checkUnsignedConstant = [&](const APInt &c) -> std::optional<Dim> {
+      if (c.ugt(kMaxBytes)) {
+        emitFalseAssert(b, loc, kOverflowMessage);
+        return std::nullopt;
+      }
+      return Dim{c.getZExtValue(), Value()};
+    };
+    auto checkSignedConstant = [&](const APInt &c) -> std::optional<Dim> {
+      if (c.isNegative()) {
+        emitFalseAssert(b, loc, kNegativeMessage);
+        return std::nullopt;
+      }
+      return checkUnsignedConstant(c);
+    };
+
+    if (auto castUI = d.getDefiningOp<arith::IndexCastUIOp>()) {
+      Value in = castUI.getIn();
+      APInt c;
+      if (matchPattern(in, m_ConstantInt(&c)))
+        return checkUnsignedConstant(c);
+      if (auto inTy = dyn_cast<IntegerType>(in.getType())) {
+        if (inTy.getWidth() >= 64) {
+          Value maxVal = b.create<arith::ConstantOp>(
+              loc, b.getIntegerAttr(inTy, APInt(inTy.getWidth(), kMaxBytes)));
+          Value ok = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ule, in,
+                                             maxVal);
+          b.create<cf::AssertOp>(loc, ok, kOverflowMessage);
+        }
+        return Dim{std::nullopt, b.create<arith::IndexCastOp>(loc, i64Ty, d)};
+      }
+    } else if (auto castSI = d.getDefiningOp<arith::IndexCastOp>()) {
+      Value in = castSI.getIn();
+      APInt c;
+      if (matchPattern(in, m_ConstantInt(&c)))
+        return checkSignedConstant(c);
+      if (auto inTy = dyn_cast<IntegerType>(in.getType());
+          inTy && inTy.getWidth() > 64) {
+        Value zero = b.create<arith::ConstantOp>(
+            loc, b.getIntegerAttr(inTy, APInt(inTy.getWidth(), 0)));
+        Value nonNeg =
+            b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sge, in, zero);
+        b.create<cf::AssertOp>(loc, nonNeg, kNegativeMessage);
+        Value maxVal = b.create<arith::ConstantOp>(
+            loc, b.getIntegerAttr(inTy, APInt(inTy.getWidth(), kMaxBytes)));
+        Value fits =
+            b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sle, in, maxVal);
+        b.create<cf::AssertOp>(loc, fits, kOverflowMessage);
+        return Dim{std::nullopt, b.create<arith::IndexCastOp>(loc, i64Ty, d)};
+      }
+    } else if (std::optional<int64_t> c = getConstantIntValue(d)) {
+      return checkSignedConstant(APInt(64, static_cast<uint64_t>(*c)));
+    }
+
+    Value v64 = b.create<arith::IndexCastOp>(loc, i64Ty, d);
+    Value nonNeg =
+        b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sge, v64, zero64());
+    b.create<cf::AssertOp>(loc, nonNeg, kNegativeMessage);
+    return Dim{std::nullopt, v64};
+  }
+
+  static void checkAlloc(Operation *op) {
+    MemRefType ty;
+    ValueRange dynSizes;
+    uint64_t align = 0;
+    if (auto alloc = dyn_cast<memref::AllocOp>(op)) {
+      ty = alloc.getType();
+      dynSizes = alloc.getDynamicSizes();
+      if (auto rawAlign = alloc.getAlignment(); rawAlign && *rawAlign > 0)
+        align = static_cast<uint64_t>(*rawAlign);
+    } else {
+      auto vxAlloc = cast<vx::AllocOp>(op);
+      ty = cast<MemRefType>(vxAlloc.getType());
+      dynSizes = vxAlloc.getDynamicSizes();
+    }
+    assert(align <= kMaxBytes && "alignment fits in signed 64-bit integer");
+
+    OpBuilder b(op);
+    Location loc = op->getLoc();
+    Type i64Ty = b.getI64Type();
+    Value zero64Val;
+    auto zero64 = [&]() -> Value {
+      if (!zero64Val)
+        zero64Val = b.create<arith::ConstantIntOp>(loc, i64Ty, 0);
+      return zero64Val;
+    };
+    auto constI64 = [&](uint64_t v) -> Value {
+      return b.create<arith::ConstantIntOp>(loc, i64Ty,
+                                            static_cast<int64_t>(v));
+    };
+
+    SmallVector<Dim> dims;
+    dims.reserve(ty.getRank());
+    size_t dynIdx = 0;
+    for (int64_t k = 0; k < ty.getRank(); ++k) {
+      if (!ty.isDynamicDim(k)) {
+        int64_t s = ty.getDimSize(k);
+        assert(s >= 0 && "MemRefType static dimension cannot be negative");
+        dims.push_back(Dim{static_cast<uint64_t>(s), Value()});
+        continue;
+      }
+      auto dim = checkDynamicExtent(b, loc, dynSizes[dynIdx++], zero64Val);
+      if (!dim)
+        return;
+      dims.push_back(*dim);
+    }
+
+    std::optional<uint64_t> elemBytes =
+        elementByteSize(op, ty.getElementType());
+    bool scaleByElem = elemBytes && *elemBytes != 1;
+    std::optional<uint64_t> prodConst = 1;
+    Value prodDyn;
+
+    auto mulConst = [&](uint64_t factor, bool needValue) -> bool {
+      if (factor == 1)
+        return true;
+      if (factor == 0) {
+        prodConst = 0;
+        prodDyn = Value();
+        return true;
+      }
+      uint64_t limit = kMaxBytes / factor;
+      if (prodConst) {
+        if (*prodConst > limit) {
+          emitFalseAssert(b, loc, kOverflowMessage);
+          return false;
+        }
+        *prodConst *= factor;
+        return true;
+      }
+      Value ok = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sle,
+                                         prodDyn, constI64(limit));
+      b.create<cf::AssertOp>(loc, ok, kOverflowMessage);
+      if (needValue)
+        prodDyn = b.create<arith::MulIOp>(loc, prodDyn, constI64(factor));
+      return true;
+    };
+
+    auto mulDyn = [&](Value factorDyn, bool needValue) {
+      if (prodConst) {
+        if (*prodConst == 0)
+          return;
+        if (*prodConst == 1) {
+          prodConst = std::nullopt;
+          prodDyn = factorDyn;
+          return;
+        }
+        uint64_t limit = kMaxBytes / *prodConst;
+        Value ok = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sle,
+                                           factorDyn, constI64(limit));
+        b.create<cf::AssertOp>(loc, ok, kOverflowMessage);
+        if (needValue)
+          prodDyn =
+              b.create<arith::MulIOp>(loc, factorDyn, constI64(*prodConst));
+        prodConst = std::nullopt;
+        return;
+      }
+      auto mul = b.create<arith::MulUIExtendedOp>(loc, prodDyn, factorDyn);
+      Value hiZero = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq,
+                                             mul.getHigh(), zero64());
+      Value loNonNeg = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sge,
+                                               mul.getLow(), zero64());
+      Value ok = b.create<arith::AndIOp>(loc, hiZero, loNonNeg);
+      b.create<cf::AssertOp>(loc, ok, kOverflowMessage);
+      prodDyn = mul.getLow();
+    };
+
+    // Multiply right to left to match memref stride computation, so a stride
+    // overflow beside a zero outer dimension still traps.
+    for (int64_t k = static_cast<int64_t>(dims.size()) - 1; k >= 0; --k) {
+      bool needValue = (k > 0) || scaleByElem || (align > 0);
+      if (dims[k].constant) {
+        if (!mulConst(*dims[k].constant, needValue))
+          return;
+      } else {
+        mulDyn(dims[k].runtime, needValue);
+      }
+    }
+
+    if (elemBytes && !mulConst(*elemBytes, align > 0))
+      return;
+
+    if (align > 0) {
+      uint64_t maxBeforeAlign = kMaxBytes - align;
+      if (prodConst) {
+        if (*prodConst > maxBeforeAlign) {
+          emitFalseAssert(b, loc, kOverflowMessage);
+          return;
+        }
+      } else {
+        Value ok = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sle,
+                                           prodDyn, constI64(maxBeforeAlign));
+        b.create<cf::AssertOp>(loc, ok, kOverflowMessage);
+      }
+    }
+  }
+
+  void runOnOperation() override {
+    SmallVector<Operation *> ops;
+    getOperation().walk([&](Operation *op) {
+      if (isa<memref::AllocOp, vx::AllocOp>(op) &&
+          op->getParentOp()->getDialect()->getNamespace() != "linalg" &&
+          !isInsideMetalSpawn(op))
+        ops.push_back(op);
+    });
+    for (Operation *op : ops)
+      checkAlloc(op);
+  }
+};
+
 // A task that parks can continue on another thread. Foreign code that calls a
 // Vx function can keep state that belongs to its thread, so the task must stay
 // on its thread until the Vx function returns
@@ -15318,6 +15593,9 @@ void registerVxPasses() {
   });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return std::make_unique<CheckTensorIndicesPass>();
+  });
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+    return std::make_unique<CheckTensorAllocsPass>();
   });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return std::make_unique<HideProgramSymbolsPass>();

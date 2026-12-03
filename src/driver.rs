@@ -2274,6 +2274,9 @@ fn get_optimization_pipeline(
         // Before the lowerings, so that they reuse a program's own `malloc` and `free` rather
         // than declare a second one. See the pass.
         passes.push("vx-libc-externs-to-llvm".to_string());
+        // Before `convert-vx-to-standard`, so pattern folding does not truncate a wide
+        // `index_cast` into a constant before the pass checks it.
+        passes.push("vx-check-tensor-allocs".to_string());
         passes.push("convert-vx-to-standard".to_string());
         // Before any optimization, so none can remove or move a division before it is checked.
         passes.push("vx-check-integer-division".to_string());
