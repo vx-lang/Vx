@@ -59,6 +59,7 @@ mod integration_test {
     mod parallel;
     mod payload_test;
     mod pipeline_scale_test;
+    mod prover_uses_the_vx_solver;
     mod registry_test;
     mod remote_client_test;
     mod remote_kernel_output_test;
