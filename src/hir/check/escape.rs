@@ -76,11 +76,9 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// The calls in the condition of an `if`. They are checked before the borrows of the
-    /// condition end, because a call can store a reference that must stay borrowed.
-    pub(crate) fn check_frame_escape_of_a_condition(&mut self, cond: &Expr) {
+    pub(crate) fn check_frame_escape_of_branch_head(&mut self, head: &Expr) {
         if !self.speculating {
-            self.check_escape_in_calls(cond);
+            self.check_escape_in_calls(head);
         }
     }
 
@@ -257,6 +255,25 @@ impl<'a> TypeChecker<'a> {
         );
     }
 
+    /// Whether a call of the closure type `closure` can store an argument in the closure. Its
+    /// fields are copies of the variables it uses, a `&mut` to each one that it changes, and a
+    /// `&` to each struct that it only reads. So it can keep an argument when a copied field, or
+    /// what a reference field points at, can hold a reference.
+    fn closure_can_keep_an_argument(&self, closure: &str) -> bool {
+        let Some(decl) = self
+            .mono
+            .generated_structs
+            .iter()
+            .find(|s| s.name.as_ref() == closure)
+        else {
+            return true;
+        };
+        decl.fields.iter().any(|(_, ty)| match ty {
+            Type::Borrow { inner, .. } => self.type_can_hold_reference(inner),
+            ty => self.type_can_hold_reference(ty),
+        })
+    }
+
     /// A call can store an argument through any mutable reference it is given whose target
     /// can hold a reference. So when an argument points into this frame, every such
     /// reference among the other arguments must point into this frame too: one into memory
@@ -273,6 +290,9 @@ impl<'a> TypeChecker<'a> {
             _ => {
                 for sub in Self::value_parts(expr) {
                     self.check_escape_in_calls(sub);
+                }
+                if let Expr::IndexAccess(ix) = expr {
+                    self.check_escape_in_calls(&ix.index);
                 }
                 if matches!(expr, Expr::StructInit(_) | Expr::EnumVariant(_))
                     && self.type_can_hold_reference(&self.check_expr_type_probe(expr))
@@ -300,12 +320,23 @@ impl<'a> TypeChecker<'a> {
             _ => 0,
         };
         let kept = |i: usize| i >= 32 || not_kept & (1 << i) == 0;
+        // `add(x)` calls `Closure_N_call(&mut add, x)`, and stores nothing in `add` itself
+        // unless the closure can keep an argument.
+        let closure_keeps_nothing = match expr {
+            Expr::FunctionCall(c) => c
+                .name
+                .strip_suffix("_call")
+                .filter(|_| Self::is_closure_body(c.name.as_ref()))
+                .is_some_and(|closure| !self.closure_can_keep_an_argument(closure)),
+            _ => false,
+        };
         let parameters = self.parameter_types_of_call(expr);
         let shared = |i: usize| {
-            matches!(
-                parameters.as_ref().and_then(|p| p.get(i)),
-                Some(Type::Borrow { is_mut: false, .. })
-            )
+            (i == 0 && closure_keeps_nothing)
+                || matches!(
+                    parameters.as_ref().and_then(|p| p.get(i)),
+                    Some(Type::Borrow { is_mut: false, .. })
+                )
         };
         self.hold_borrows_a_call_may_store(&all, receiver.is_some(), &kept, &shared);
         // A method call may carry no position of its own; its receiver or first argument
@@ -338,7 +369,7 @@ impl<'a> TypeChecker<'a> {
 
         for (i, arg) in all.iter().enumerate() {
             // Only a holder held by some *other* argument can be stored through this one.
-            if !holders.iter().any(|&h| h != i) {
+            if !holders.iter().any(|&h| h != i) || (i == 0 && closure_keeps_nothing) {
                 continue;
             }
             let is_receiver = receiver.is_some() && i == 0;
@@ -674,14 +705,44 @@ impl<'a> TypeChecker<'a> {
         if self.speculating {
             return;
         }
-        let mut holders: Vec<(usize, crate::symbol::Symbol, bool)> = Vec::new();
+        struct StoreDestination<'e> {
+            arg_index: usize,
+            expr: &'e Expr,
+            target: Type,
+            is_direct: bool,
+        }
+        let mut destinations: Vec<StoreDestination<'_>> = Vec::new();
         for (i, arg) in all.iter().enumerate() {
             if shared(i) {
                 continue;
             }
-            let Some(target) = self.mutable_reference_target(arg, has_receiver && i == 0) else {
-                continue;
-            };
+            match self.mutable_reference_target(arg, has_receiver && i == 0) {
+                Some(target) if Self::place_root_through(arg).is_some() => {
+                    destinations.push(StoreDestination {
+                        arg_index: i,
+                        expr: arg,
+                        target,
+                        is_direct: true,
+                    });
+                }
+                _ => {
+                    let mut wrapped = Vec::new();
+                    self.wrapped_mutable_references(arg, &mut wrapped);
+                    destinations.extend(wrapped.into_iter().map(|(expr, target)| {
+                        StoreDestination {
+                            arg_index: i,
+                            expr,
+                            target,
+                            is_direct: false,
+                        }
+                    }));
+                }
+            }
+        }
+        let mut holders: Vec<(usize, bool, crate::symbol::Symbol, bool)> = Vec::new();
+        for dest in destinations {
+            let (i, arg, target, is_direct) =
+                (dest.arg_index, dest.expr, dest.target, dest.is_direct);
             if !self.type_can_hold_reference(&target) {
                 continue;
             }
@@ -700,7 +761,7 @@ impl<'a> TypeChecker<'a> {
                 && !reads_a_reference
                 && (borrows_the_variable || !self.is_reference_variable(&root))
             {
-                holders.push((i, root, false));
+                holders.push((i, is_direct, root, false));
                 continue;
             }
             // Through a reference read from `r`, the store lands in each variable that `r` holds
@@ -727,10 +788,10 @@ impl<'a> TypeChecker<'a> {
                         .current_params
                         .get(name.as_str())
                         .is_some_and(|t| self.type_can_write_reference(t));
-                holders.push((i, name.as_str().into(), for_caller));
+                holders.push((i, is_direct, name.as_str().into(), for_caller));
             }
         }
-        for (i, holder, for_caller) in holders {
+        for (i, is_direct, holder, for_caller) in holders {
             let depth = self.scope_depth_of(&holder);
             let held = |is_mut: bool, path: Vec<String>| crate::hir::env::BorrowRecord {
                 is_mut,
@@ -740,7 +801,7 @@ impl<'a> TypeChecker<'a> {
                 carried_from: None,
             };
             for (j, other) in all.iter().enumerate() {
-                if j == i || !kept(j) {
+                if (j == i && is_direct) || !kept(j) {
                     continue;
                 }
                 // A value that holds no reference, such as a number, gives the holder none.
@@ -809,6 +870,28 @@ impl<'a> TypeChecker<'a> {
                         self.borrow.copy_borrows(&var, holder.as_ref(), depth);
                     }
                 }
+            }
+        }
+    }
+
+    fn wrapped_mutable_references<'e>(&self, expr: &'e Expr, out: &mut Vec<(&'e Expr, Type)>) {
+        let gives_mut = || self.mutable_reference_target(expr, false).is_some();
+        let parts: Vec<&Expr> = match expr {
+            Expr::StructInit(s) => s.fields.iter().map(|(_, e)| e).collect(),
+            Expr::EnumVariant(v) => v.payload.iter().flatten().collect(),
+            Expr::Array(a) => a.elements.iter().collect(),
+            Expr::FunctionCall(c) if gives_mut() => c.args.iter().collect(),
+            Expr::MethodCall(c) if gives_mut() => {
+                std::iter::once(&*c.base).chain(c.args.iter()).collect()
+            }
+            _ => return,
+        };
+        for part in parts {
+            match self.mutable_reference_target(part, false) {
+                Some(target) if Self::place_root_through(part).is_some() => {
+                    out.push((part, target))
+                }
+                _ => self.wrapped_mutable_references(part, out),
             }
         }
     }
@@ -931,6 +1014,18 @@ impl<'a> TypeChecker<'a> {
                         Type::Tensor(el, dims[1..].to_vec(), top)
                     }
                     _ => Type::Unknown,
+                }
+            }
+            // A cast's type is the type it names, when the checker can see into
+            // that type. An integer cast is not Unknown, so it does not count as
+            // a value that can hold a reference. A name the checker cannot find,
+            // such as an alias or Self, stays Unknown, so the escape gate stays
+            // conservative.
+            Expr::AsCast(c) => {
+                if self.type_is_visible_for_escape(&c.target_ty) {
+                    c.target_ty.clone()
+                } else {
+                    Type::Unknown
                 }
             }
             // A call to a function the checker has resolved: its declared return type.

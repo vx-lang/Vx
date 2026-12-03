@@ -94,6 +94,26 @@ pub(crate) struct BorrowCx {
     /// The tensors each view-making `let` may be part of, keyed by the `let`'s position. The
     /// traffic count reads it after the `let`'s scope has closed.
     pub(crate) view_owners_by_let: HashMap<crate::syntax::Span, Vec<String>>,
+    /// The calls whose arguments the checker is checking now, innermost last.
+    pub(crate) held_by_calls: Vec<HeldByCall>,
+    /// For each call whose operands the checker is checking now, innermost last: the
+    /// variables that the call uses after the current operand. Those are the later arguments,
+    /// the receiver and the function that the call calls.
+    pub(crate) used_later_by_calls: Vec<HashSet<String>>,
+}
+
+/// What a call uses after its arguments run, so an argument must not assign it. Each place is
+/// a variable, the index of its scope in `TypeChecker::scopes`, and a path in it.
+#[derive(Default)]
+pub(crate) struct HeldByCall {
+    /// The place that the call runs on: `g[0]` in `g[0].push(..)`. For the index of a tensor,
+    /// the tensor.
+    pub(crate) receiver: Option<(String, usize, Vec<String>)>,
+    /// True for the index of a tensor, which is not a call.
+    pub(crate) is_index: bool,
+    /// What the receiver and the earlier arguments borrow for the call, with no variable to
+    /// hold the borrow: `v` in `show(v.get_ref(0), ..)`.
+    pub(crate) borrows: Vec<(String, usize, Vec<String>)>,
 }
 
 /// What the borrow checker needs to know about a block to decide when a borrow made in or
@@ -117,6 +137,11 @@ pub(crate) struct BlockUses {
 #[derive(Default)]
 pub(crate) struct LoopExits {
     pub(crate) at_break: Option<Vec<HashSet<String>>>,
+    /// The borrows at each `break` that a variable from before the loop holds. They reach the
+    /// code after the loop, even when the rest of the body ends them.
+    pub(crate) borrows_at_break: Vec<(Symbol, BorrowRecord)>,
+    /// The count of scopes outside the loop.
+    pub(crate) outer_depth: usize,
     pub(crate) at_continue: Option<Vec<HashSet<String>>>,
     /// What the function changed before the loop. While the loop is checked, `changed_vars`
     /// holds only what the loop changes.
@@ -150,6 +175,8 @@ impl Default for BorrowCx {
             foreign_views: HashMap::new(),
             const_views: HashSet::new(),
             view_owners_by_let: HashMap::new(),
+            held_by_calls: Vec::new(),
+            used_later_by_calls: Vec::new(),
             shadowed: Vec::new(),
             borrowers_ever: HashMap::new(),
             drops: Default::default(),
@@ -333,6 +360,15 @@ impl BorrowCx {
             .unwrap_or(&[])
     }
 
+    /// Whether a call that the checker is checking now uses `borrower` after the operand being
+    /// checked. The statement uses it then, even when no later statement does.
+    fn used_later_in_a_call(&self, borrower: &str) -> bool {
+        let name = borrower.split_once('/').map_or(borrower, |(name, _)| name);
+        self.used_later_by_calls
+            .iter()
+            .any(|names| names.contains(name))
+    }
+
     /// NLL dead-borrow cleanup for `base`. Private — folded into `live_borrows` so it is never skipped.
     fn sweep(&mut self, base: &str) {
         let Some(borrows) = self.active_borrows.get(base) else {
@@ -341,6 +377,7 @@ impl BorrowCx {
         let dead: Vec<bool> = borrows
             .iter()
             .map(|b| match (&b.borrower_name, b.carried_from) {
+                (Some(borrower), _) if self.used_later_in_a_call(borrower) => false,
                 (Some(borrower), Some(root)) => !self.carried_borrow_live(borrower, root),
                 (Some(borrower), None) => !self.is_variable_used_after(borrower),
                 (None, _) => false,
@@ -588,6 +625,18 @@ impl BorrowCx {
         }
     }
 
+    /// Each borrow that `holder` holds lasts at least to `depth`, the depth of its scope.
+    pub(crate) fn hold_at_least_to(&mut self, holder: &str, depth: usize) {
+        for records in self.active_borrows.values_mut() {
+            for r in records
+                .iter_mut()
+                .filter(|r| r.borrower_name.as_deref() == Some(holder))
+            {
+                r.scope_depth = r.scope_depth.min(depth);
+            }
+        }
+    }
+
     /// Set the records of `name` aside while a new variable of that name, declared at `depth`,
     /// is in scope.
     pub(crate) fn shadow(&mut self, name: &str, depth: usize) {
@@ -621,6 +670,24 @@ impl BorrowCx {
     /// caller restoring afterwards.
     pub(crate) fn take(&mut self) -> HashMap<Symbol, Vec<BorrowRecord>> {
         std::mem::take(&mut self.active_borrows)
+    }
+
+    /// The borrows with no variable to hold them that are in the table now and not in
+    /// `before`: each variable, with the path in it.
+    pub(crate) fn temporaries_since(
+        &self,
+        before: &HashMap<Symbol, Vec<BorrowRecord>>,
+    ) -> Vec<(Symbol, Vec<String>)> {
+        let mut found = Vec::new();
+        for (base, records) in &self.active_borrows {
+            let old = before.get(base);
+            for r in records {
+                if r.borrower_name.is_none() && !old.is_some_and(|old| old.contains(r)) {
+                    found.push((base.clone(), r.path.clone()));
+                }
+            }
+        }
+        found
     }
 
     /// Reinstate a table previously produced by [`Self::snapshot`] or [`Self::take`].

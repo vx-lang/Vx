@@ -1038,12 +1038,14 @@ impl<'a> TypeChecker<'a> {
             self.traffic.scope_chain.pop();
         }
         let depth = self.scopes.len();
+        let mut declared_here = std::collections::HashSet::new();
         if let Some(vars) = self.scopes.pop() {
             self.pointer_facts_end_scope(&vars);
             // After the scope, the name is an outer variable, or no variable.
             for name in vars.keys() {
                 self.forget_value_facts_about(name.as_ref());
             }
+            declared_here = vars.into_keys().collect();
         }
         self.borrow.moved_vars.pop();
         self.borrow.mutable_vars.pop();
@@ -1055,15 +1057,20 @@ impl<'a> TypeChecker<'a> {
 
         // Lexical Lifetime cleanup: Remove borrows originating in this scope. A borrow
         // recorded at depth `d` was made when `scopes.len()` was `d`, so a variable of scope
-        // `i` is held at depth `i + 1`.
+        // `i` is held at depth `i + 1`. A borrow that a variable of this scope holds ends with it,
+        // even when an outer variable has the same name.
         let (scopes, pending) = (&self.scopes, &self.pending_lets);
-        self.borrow
-            .retain_scope(depth, |name| Self::holder_depth(scopes, pending, name));
+        self.borrow.retain_scope(depth, |name| {
+            if declared_here.contains(name) {
+                return None;
+            }
+            Self::holder_depth(scopes, pending, name)
+        });
     }
 
     /// The depth to which a borrow held by `name` lasts: one past the innermost scope that
     /// declares `name`, or the depth of a `let` that declares it once its value is checked.
-    fn holder_depth(
+    pub(crate) fn holder_depth(
         scopes: &[HashMap<crate::symbol::Symbol, (Type, Topology)>],
         pending_lets: &[(String, usize)],
         name: &str,
@@ -1527,7 +1534,7 @@ impl<'a> TypeChecker<'a> {
 
     /// The innermost scope binding `name`. `moved_vars` is pushed and popped alongside
     /// `scopes`, so the index means the same thing in both.
-    fn scope_of(&self, name: &str) -> Option<usize> {
+    pub(crate) fn scope_of(&self, name: &str) -> Option<usize> {
         self.scopes
             .iter()
             .rposition(|scope| scope.contains_key(name))
@@ -2393,6 +2400,8 @@ impl<'a> TypeChecker<'a> {
         // make the callee's uses conflict with the caller's live borrows, reported in the
         // callee's source.
         let prev_borrows = self.borrow.take();
+        let prev_held_by_calls = std::mem::take(&mut self.borrow.held_by_calls);
+        let prev_used_later_by_calls = std::mem::take(&mut self.borrow.used_later_by_calls);
         let prev_shadowed = self.borrow.take_shadowed();
         let prev_closure_copies = std::mem::take(&mut self.closure_copies);
         let prev_cancel_loops = std::mem::take(&mut self.cancel_loops);
@@ -2635,6 +2644,8 @@ impl<'a> TypeChecker<'a> {
         self.borrow.const_views = prev_const_views;
         self.borrow.view_owners_by_let = prev_view_owners;
         self.borrow.restore(prev_borrows);
+        self.borrow.held_by_calls = prev_held_by_calls;
+        self.borrow.used_later_by_calls = prev_used_later_by_calls;
         self.borrow.restore_shadowed(prev_shadowed);
         self.closure_copies = prev_closure_copies;
         self.cancel_loops = prev_cancel_loops;

@@ -84,6 +84,17 @@ pub fn vx_missing_message(reason: &str) -> String {
 /// `raw::` bounds. Same shape as [`missing_message`], but without the `VX_ALLOW_UNVERIFIED`
 /// advice: that variable only downgrades `relaxed` transfer checks, and naming it here sent
 /// readers to an escape hatch that does nothing for these paths.
+/// The message shown when `VX_SOLVER=vx` chose the solver written in Vx for the prover, and it could
+/// not start. The prover does not read `VX_ALLOW_UNVERIFIED`, so the message does not name it.
+pub fn prover_vx_missing_message(reason: &str) -> String {
+    format!(
+        "the solver written in Vx could not start, so this condition could not be proved: \
+         {reason}. Unset {} to use z3",
+        crate::hir::vx_solver::SOLVER,
+        reason = reason.trim_end_matches('.')
+    )
+}
+
 pub fn prover_missing_message(reason: &str) -> String {
     format!(
         "no SMT solver available, so this condition could not be proved ({reason}). \
@@ -146,6 +157,14 @@ mod tests {
             m.contains("No such file or directory"),
             "must carry the underlying reason: {m}"
         );
+    }
+
+    #[test]
+    fn the_prover_message_of_the_vx_solver_names_the_way_back_to_z3() {
+        let m = prover_vx_missing_message("the library is missing.");
+        assert!(m.contains("could not be proved"), "{m}");
+        assert!(m.contains("is missing. Unset VX_SOLVER to use z3"), "{m}");
+        assert!(!m.contains(ALLOW_UNVERIFIED), "{m}");
     }
 
     /// The opt-out is read from the environment every time, with nothing cached between calls.

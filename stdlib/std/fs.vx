@@ -78,7 +78,7 @@ extern {
   pub fn fread(ptr: *mut u8, size: i64, nmemb: i64, stream: *mut i8) -> i64;
   /// C's `fclose`.
   pub fn fclose(stream: *mut i8) -> i32;
-  /// C's `fileno`: the descriptor behind a `FILE*`, for handing to `mmap`.
+  /// C's `fileno`: the descriptor behind a `FILE*`, for example to give to `std::mmap::mmap`.
   pub fn fileno(f: *mut i8) -> i32;
   /// C's `fseek`.
   pub fn fseek(f: *mut i8, offset: i64, whence: i32) -> i32;
@@ -290,10 +290,9 @@ impl File {
   /// Open `path` with a named mode, with no file right. Trusted code uses it, for example code
   /// that gets its path from C.
   ///
-  /// **A failed open cannot be detected.** The returned `File` holds a null pointer, and Vx
-  /// cannot compare a raw pointer against null or cast one to an integer (Vx#714) -- so a
-  /// missing file is indistinguishable from an empty one until that closes. Every later call
-  /// on it answers 0 or -1 rather than doing anything.
+  /// **It does not report a failed open.** The returned `File` then holds a null pointer, and
+  /// every later call on it answers 0 or -1 rather than doing anything. Use `File::open` to get
+  /// a `FileError` when the open fails.
   ///
   /// Unsafe because nothing checks that `path` points at a NUL-terminated string.
   pub unsafe fn open_c_str(path : *const i8, mode : OpenMode) -> File {

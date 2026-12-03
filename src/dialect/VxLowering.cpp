@@ -84,6 +84,8 @@
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/Target/TargetOptions.h"
+#include "llvm/TargetParser/Host.h"
+#include "llvm/TargetParser/Triple.h"
 #include "llvm/Transforms/InstCombine/InstCombine.h"
 #include "llvm/Transforms/Scalar/EarlyCSE.h"
 #include "llvm/Transforms/Scalar/SROA.h"
@@ -10450,6 +10452,75 @@ struct SubgroupScheduleBarrierOpLowering
   }
 };
 
+/// `vx.lookup_or_zero` as one instruction where the target has one with the
+/// same rule: `pshufb` on x86-64 with SSSE3, and `tbl` on AArch64. `tbl` gives
+/// 0 for an index of 16 or more, so an `and` with 0x8F comes first: an index
+/// below 128 becomes one below 16, and the others stay at 128 or more. Any
+/// other target gets one lane at a time and a `select`.
+///
+/// The target is the triple of the module, or else the machine that runs the
+/// compiler. `llc` gets `-mcpu=native`, so SSSE3 is a feature of this machine.
+struct LookupOrZeroOpLowering : public OpRewritePattern<vx::LookupOrZeroOp> {
+  using OpRewritePattern<vx::LookupOrZeroOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(vx::LookupOrZeroOp op,
+                                PatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    Value table = op.getTable();
+    Value idx = op.getIdx();
+    auto type = cast<VectorType>(op.getType());
+    auto splat = [&](uint8_t v) -> Value {
+      return LLVM::ConstantOp::create(
+          rewriter, loc, type, DenseElementsAttr::get(type, APInt(8, v)));
+    };
+
+    llvm::Triple host(llvm::sys::getProcessTriple());
+    llvm::Triple target = host;
+    auto module = op->getParentOfType<ModuleOp>();
+    if (auto name = module ? module->getAttrOfType<StringAttr>(
+                                 LLVM::LLVMDialect::getTargetTripleAttrName())
+                           : nullptr)
+      target = llvm::Triple(name.getValue());
+
+    if (target.getArch() == llvm::Triple::x86_64 &&
+        host.getArch() == llvm::Triple::x86_64 && hostHasSsse3()) {
+      rewriter.replaceOpWithNewOp<LLVM::CallIntrinsicOp>(
+          op, type, rewriter.getStringAttr("llvm.x86.ssse3.pshuf.b.128"),
+          ValueRange{table, idx});
+      return success();
+    }
+    if (target.getArch() == llvm::Triple::aarch64) {
+      Value low = LLVM::AndOp::create(rewriter, loc, idx, splat(0x8F));
+      rewriter.replaceOpWithNewOp<LLVM::CallIntrinsicOp>(
+          op, type, rewriter.getStringAttr("llvm.aarch64.neon.tbl1"),
+          ValueRange{table, low});
+      return success();
+    }
+
+    Value low = LLVM::AndOp::create(rewriter, loc, idx, splat(15));
+    Value lanes = LLVM::PoisonOp::create(rewriter, loc, type);
+    for (int64_t k = 0; k < 16; ++k) {
+      Value at = LLVM::ConstantOp::create(rewriter, loc, rewriter.getI64Type(),
+                                          rewriter.getI64IntegerAttr(k));
+      Value i = LLVM::ExtractElementOp::create(rewriter, loc, low, at);
+      Value wide =
+          LLVM::ZExtOp::create(rewriter, loc, rewriter.getI64Type(), i);
+      Value v = LLVM::ExtractElementOp::create(rewriter, loc, table, wide);
+      lanes = LLVM::InsertElementOp::create(rewriter, loc, lanes, v, at);
+    }
+    Value zero = splat(0);
+    Value high = LLVM::ICmpOp::create(rewriter, loc, LLVM::ICmpPredicate::slt,
+                                      idx, zero);
+    rewriter.replaceOpWithNewOp<LLVM::SelectOp>(op, high, zero, lanes);
+    return success();
+  }
+
+  static bool hostHasSsse3() {
+    static const bool has = llvm::sys::getHostCPUFeatures().lookup("ssse3");
+    return has;
+  }
+};
+
 //===----------------------------------------------------------------------===//
 // The two expansions of each lane op (`LaneOpInterface`)
 //===----------------------------------------------------------------------===//
@@ -13681,6 +13752,7 @@ struct ConvertVxToLLVMPass
     // not know the vx dialect (Vx#379).
     target.addIllegalOp<vx::BarrierOp>();
     target.addIllegalOp<vx::SubgroupScheduleBarrierOp>();
+    target.addIllegalOp<vx::LookupOrZeroOp>();
 
     LLVMTypeConverter typeConverter(&getContext());
     RewritePatternSet patterns(&getContext());
@@ -13693,6 +13765,7 @@ struct ConvertVxToLLVMPass
     patterns.add<ReturnOpLowering>(&getContext());
     patterns.add<BarrierOpLowering>(&getContext());
     patterns.add<SubgroupScheduleBarrierOpLowering>(&getContext());
+    patterns.add<LookupOrZeroOpLowering>(&getContext());
     patterns.add<LaneOpLowering>(&getContext());
 
     adoptDeclaredRuntimeFns(getOperation());

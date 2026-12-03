@@ -157,9 +157,18 @@ pub(crate) fn deadlines_for_a_task() -> PutAside {
 }
 
 /// Starts a scope with a deadline `limit_ns` from now. It keeps the deadline of the scope
-/// around it when that is earlier.
+/// around it when that is earlier. A `drop` reads the coarse clock, because each drop of a value
+/// with a `Drop` impl starts a scope, and the precise clock costs more. The deadline adds the
+/// most that the coarse clock can be behind. So it is never earlier than `limit_ns` from now,
+/// and at most a few milliseconds later.
 fn push_deadline(mark: Option<Arc<CancelMark>>, limit_ns: i64, drop: bool) {
-    let at = crate::ffi::wait::vx_clock_ns().saturating_add(limit_ns);
+    let now = if drop {
+        let lag = crate::ffi::wait::clock::coarse_lag_ns();
+        crate::ffi::wait::coarse_clock_ns().saturating_add(lag)
+    } else {
+        crate::ffi::wait::vx_clock_ns()
+    };
+    let at = now.saturating_add(limit_ns);
     let at = drop_deadline().map_or(at, |outer| outer.min(at));
     PUT_ASIDE.with(|p| {
         p.borrow_mut().push(Deadline {
@@ -673,6 +682,21 @@ mod tests {
     }
 
     const SECOND: i64 = 1_000_000_000;
+
+    #[test]
+    fn the_deadline_of_a_drop_is_its_limit_from_now_or_a_little_later() {
+        // The coarse clock can be up to date at one drop, so the test makes many.
+        let lag = crate::ffi::wait::clock::coarse_lag_ns();
+        for _ in 0..10_000 {
+            let before = crate::ffi::wait::vx_clock_ns();
+            vx_cancel_off(SECOND);
+            let at = scopes()[0].0;
+            let after = crate::ffi::wait::vx_clock_ns();
+            vx_cancel_on();
+            assert!(at >= before + SECOND, "the deadline is before the limit");
+            assert!(at <= after + SECOND + lag, "the deadline is too late");
+        }
+    }
 
     #[test]
     fn a_drop_in_a_drop_with_a_limit_that_is_not_shorter_shares_its_scope() {

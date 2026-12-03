@@ -1,0 +1,87 @@
+//===- a_reference_that_a_branch_gives_as_its_value_keeps_the_vec_borrowed.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A branch can bind a reference to its own variable `q` and give `q` as its value. The variable
+// that takes the value then points into `v`, so `v` cannot change while that variable is used.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+import std::vec;
+
+fn one() -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(5i64);
+  return v;
+}
+
+fn by_an_if(c : bool) -> i64 {
+  let mut v = one();
+  let w = one();
+  let s = if c {
+    let q = v.get_ref(0);
+    q
+  } else {
+    w.get_ref(0)
+  };
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *s;
+}
+
+fn by_a_match(n : i32) -> i64 {
+  let mut v = one();
+  let w = one();
+  let s = match n {
+    0 => {
+      let q = v.get_ref(0);
+      q
+    }
+    _ => {
+      w.get_ref(0)
+    }
+  };
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *s;
+}
+
+fn by_an_assignment(c : bool) -> i64 {
+  let mut v = one();
+  let w = one();
+  let mut s = w.get_ref(0);
+  s = if c {
+    let q = v.get_ref(0);
+    q
+  } else {
+    w.get_ref(0)
+  };
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *s;
+}
+
+fn by_a_nested_if(c : bool, d : bool) -> i64 {
+  let mut v = one();
+  let w = one();
+  let s = if c {
+    if d {
+      let q = v.get_ref(0);
+      q
+    } else {
+      w.get_ref(0)
+    }
+  } else {
+    w.get_ref(0)
+  };
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *s;
+}
+
+// CHECK: 4 error(s) emitted
+fn main() -> i32 {
+  return 0;
+}
