@@ -10,6 +10,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+use crate::hir::vx_solver::QUERIES_FOLDER;
 use crate::syntax::*;
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -142,22 +143,46 @@ impl SmtProver {
             body.push_str(&format!("(assert {})\n", assertion));
         }
 
-        let start = std::time::Instant::now();
+        use crate::hir::vx_solver::{Answer, Choice};
         let logic = if self.nonlinear { "QF_NIA" } else { "QF_LIA" };
-        let (script, answer) = if crate::hir::vx_solver::chosen() {
-            prove_with_vx(logic, &body)?
-        } else {
-            prove_with_z3(&format!(
-                "(set-option :rlimit {Z3_STEP_LIMIT})\n(set-logic {logic})\n{body}(check-sat)\n"
-            ))?
+        let z3_script = format!(
+            "(set-option :rlimit {Z3_STEP_LIMIT})\n(set-logic {logic})\n{body}(check-sat)\n"
+        );
+        let status = |answer: &Result<bool, String>| match answer {
+            Ok(true) => "sat",
+            Ok(false) => "unsat",
+            Err(_) => "unknown",
         };
-        if let Some(folder) = folder {
-            let status = match answer {
-                Ok(true) => "sat",
-                Ok(false) => "unsat",
-                Err(_) => "unknown",
+        let start = std::time::Instant::now();
+        let choice = crate::hir::vx_solver::choice();
+        let (script, answer) = match choice {
+            Choice::Vx => prove_with_vx(logic, &body)?,
+            Choice::Z3 | Choice::Both => prove_with_z3(&z3_script)?,
+        };
+        let time = start.elapsed();
+        // With both solvers, the solver written in Vx answers too, and the answer of z3 stands.
+        let mut vx_call = None;
+        if choice == Choice::Both {
+            let start = std::time::Instant::now();
+            let (vx_script, vx) = ask_vx(logic, &body)?;
+            let vx_time = start.elapsed();
+            if let Some(report) = crate::hir::vx_solver::disagreement(
+                "the prover",
+                answer.as_ref().ok().copied(),
+                &vx,
+            ) {
+                crate::hir::vx_solver::report_disagreement(&report, &vx_script);
+            }
+            let vx_status = match vx {
+                Ok(Answer::Sat(_)) => "sat",
+                Ok(Answer::Unsat) => "unsat",
+                Ok(Answer::Unknown) => "unknown",
+                Err(_) => "rejected",
             };
-            save_query(folder, &script, status, start.elapsed());
+            vx_call = Some((vx_status, vx_time));
+        }
+        if let Some(folder) = folder {
+            save_query(folder, &script, status(&answer), time, vx_call);
         }
         answer
     }
@@ -574,9 +599,13 @@ fn vx_preamble(logic: &str) -> String {
 }
 
 /// Sends the declarations and assertions of `body` to a new session of the solver written in
-/// Vx, and checks its answer (`vx_solver::Session::check`). Returns the query and the answer.
-fn prove_with_vx(logic: &str, body: &str) -> Asked {
-    use crate::hir::vx_solver::{Answer, Session};
+/// Vx, and checks its answer (`vx_solver::Session::check`). Returns the query and the answer
+/// after the check, or why the check did not pass.
+fn ask_vx(
+    logic: &str,
+    body: &str,
+) -> Result<(String, Result<crate::hir::vx_solver::Answer, String>), String> {
+    use crate::hir::vx_solver::Session;
     let mut session =
         Session::open().map_err(|e| crate::hir::solver::prover_vx_missing_message(&e))?;
     let preamble = vx_preamble(logic);
@@ -587,7 +616,14 @@ fn prove_with_vx(logic: &str, body: &str) -> Asked {
         ));
     }
     let script = format!("{preamble}{body}(check-sat)\n");
-    let answer = match session.check(&preamble, body) {
+    Ok((script, session.check(&preamble, body)))
+}
+
+/// `ask_vx`, with an answer of `unknown` as an error.
+fn prove_with_vx(logic: &str, body: &str) -> Asked {
+    use crate::hir::vx_solver::Answer;
+    let (script, answer) = ask_vx(logic, body)?;
+    let answer = match answer {
         Ok(Answer::Sat(_)) => Ok(true),
         Ok(Answer::Unsat) => Ok(false),
         Ok(Answer::Unknown) => Err(format!(
@@ -602,10 +638,16 @@ fn prove_with_vx(logic: &str, body: &str) -> Asked {
 
 /// With `VX_SOLVER_QUERIES=<folder>`, `prove` writes each query to `<folder>/<hash>.smt2`, with
 /// the answer of the solver. It also adds a line to `<folder>/calls.txt` for each call: the hash,
-/// the answer and the microseconds that the solver took.
-const QUERIES_FOLDER: &str = "VX_SOLVER_QUERIES";
-
-fn save_query(folder: &std::path::Path, script: &str, status: &str, time: std::time::Duration) {
+/// the answer and the microseconds that the solver took. With `VX_SOLVER=both`, the line has the
+/// answer of z3 and its microseconds, and then those of the solver written in Vx. The answer of the
+/// solver written in Vx is `rejected` when it did not pass the check of vxc.
+fn save_query(
+    folder: &std::path::Path,
+    script: &str,
+    status: &str,
+    time: std::time::Duration,
+    vx_call: Option<(&str, std::time::Duration)>,
+) {
     let fail = |e: std::io::Error| -> ! {
         panic!(
             "{QUERIES_FOLDER}: cannot write to {}: {e}",
@@ -623,7 +665,11 @@ fn save_query(folder: &std::path::Path, script: &str, status: &str, time: std::t
         .unwrap_or_else(|e| fail(e));
     std::fs::rename(&part, folder.join(format!("{hash}.smt2"))).unwrap_or_else(|e| fail(e));
     // One write of one short line to a file opened to append: lines of two workers do not mix.
-    let line = format!("{hash} {status} {}\n", time.as_micros());
+    let vx = match vx_call {
+        Some((vx_status, vx_time)) => format!(" {vx_status} {}", vx_time.as_micros()),
+        None => String::new(),
+    };
+    let line = format!("{hash} {status} {}{vx}\n", time.as_micros());
     std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -1316,9 +1362,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
         let query = "(set-logic QF_LIA)\n(declare-const |x| Int)\n(check-sat)\n";
         let other = "(set-logic QF_LIA)\n(check-sat)\n";
-        save_query(&folder, query, "sat", std::time::Duration::from_micros(7));
-        save_query(&folder, query, "sat", std::time::Duration::from_micros(9));
-        save_query(&folder, other, "unsat", std::time::Duration::from_micros(5));
+        let us = std::time::Duration::from_micros;
+        save_query(&folder, query, "sat", us(7), None);
+        save_query(&folder, query, "sat", us(9), Some(("sat", us(40))));
+        save_query(&folder, other, "unsat", us(5), Some(("rejected", us(3))));
         let mut names: Vec<String> = std::fs::read_dir(&folder)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -1339,7 +1386,7 @@ mod tests {
         );
         assert_eq!(
             std::fs::read_to_string(folder.join("calls.txt")).unwrap(),
-            format!("{hash} sat 7\n{hash} sat 9\n{other_hash} unsat 5\n")
+            format!("{hash} sat 7\n{hash} sat 9 sat 40\n{other_hash} unsat 5 rejected 3\n")
         );
         std::fs::remove_dir_all(&folder).unwrap();
     }

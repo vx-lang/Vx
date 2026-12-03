@@ -12,8 +12,10 @@ solver must be the answer of z3, and vxc and z3 must accept the values of each `
 
 `VX_SOLVER_QUERIES=<folder>` makes vxc write each query of the prover to `<folder>/<hash>.smt2`.
 It also adds one line for each call to `<folder>/calls.txt`: the hash, the answer of z3, and the
-microseconds that z3 took. With `VX_SOLVER=vx`, the solver written in Vx answers each query, so
-make the sample without it. A script then copies a sample of the `QF_LIA` queries to this folder,
+microseconds that z3 took. With `VX_SOLVER=both`, the line also has the answer of the solver
+written in Vx and its microseconds. Its answer is `rejected` when it does not pass the check of
+vxc. With `VX_SOLVER=vx`, the solver written in Vx answers each query, so make the sample without
+it. A script then copies a sample of the `QF_LIA` queries to this folder,
 and a sample of the `QF_NIA` queries to its folder `nonlinear/`:
 
 ```bash

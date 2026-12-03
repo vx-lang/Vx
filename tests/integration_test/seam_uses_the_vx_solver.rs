@@ -234,3 +234,37 @@ fn a_false_answer_of_the_library_is_not_accepted() {
         "{printed}"
     );
 }
+
+#[test]
+fn both_solvers_give_the_verdicts_of_z3_and_report_a_false_answer() {
+    // With the true library, each verdict is the one of z3, and the two solvers agree.
+    let mut both = Solver::both_at(&library());
+    let mut z3 = Solver::z3();
+    for (what, obligation) in obligations() {
+        let from_both = obligation(&mut both).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let from_z3 = obligation(&mut z3).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(
+            matches!(from_both, Verdict::Accept),
+            matches!(from_z3, Verdict::Accept),
+            "{what}"
+        );
+    }
+    assert_eq!(both.disagreements(), &[] as &[String]);
+
+    // This library answers unsat, so its proof does not pass the check. The verdict is still the
+    // one of z3: a relaxed transfer can make the buffer stale. The report names the check.
+    let dir = tempfile::tempdir().expect("failed to make a folder");
+    let unsat = false_library(dir.path(), "unsat");
+    let mut both = Solver::both_at(&unsat);
+    let buffer = state(&[("buf", Cell::constant(7))]);
+    let verdict = both
+        .check_seam_buffers(&buffer, &relaxed(&["buf"]), &["buf".to_string()])
+        .expect("z3 answers");
+    assert!(matches!(verdict, Verdict::Reject { .. }), "{verdict:?}");
+    assert_eq!(both.disagreements().len(), 1, "{:?}", both.disagreements());
+    assert!(
+        both.disagreements()[0].contains("seam.rs did not pass the check of vxc"),
+        "{:?}",
+        both.disagreements()
+    );
+}

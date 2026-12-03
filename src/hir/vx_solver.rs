@@ -21,16 +21,95 @@ use std::path::PathBuf;
 
 use crate::hir::smt_check;
 
-/// The environment variable that chooses the solver. `vx` chooses the solver written in Vx. Any
-/// other value, or none, chooses z3.
+/// The environment variable that chooses the solver. `vx` chooses the solver written in Vx, and
+/// `both` chooses z3 and the solver written in Vx together. Any other value, or none, chooses z3.
 pub const SOLVER: &str = "VX_SOLVER";
 
 /// The environment variable that names the library file, for a layout where vxc cannot find it.
 pub const SOLVER_LIB: &str = "VX_SOLVER_LIB";
 
-/// Whether the user chose the solver written in Vx.
+/// The environment variable that names a folder for the queries of the prover, and for the
+/// disagreements of `VX_SOLVER=both`.
+pub const QUERIES_FOLDER: &str = "VX_SOLVER_QUERIES";
+
+/// The solvers that answer the queries of vxc.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Choice {
+    /// z3, when `VX_SOLVER` is not `vx` or `both`.
+    Z3,
+    /// The solver written in Vx, for `VX_SOLVER=vx`.
+    Vx,
+    /// Both, for `VX_SOLVER=both`. Each query goes to z3 and to the solver written in Vx, and vxc
+    /// uses the answer of z3. vxc prints a warning for each query where the answers disagree, as
+    /// [`disagreement`] says.
+    Both,
+}
+
+/// The solvers that `VX_SOLVER` chooses.
+pub fn choice() -> Choice {
+    match std::env::var(SOLVER).as_deref() {
+        Ok("vx") => Choice::Vx,
+        Ok("both") => Choice::Both,
+        _ => Choice::Z3,
+    }
+}
+
+/// Whether the user chose the solver written in Vx alone.
 pub fn chosen() -> bool {
-    std::env::var(SOLVER).map(|v| v == "vx").unwrap_or(false)
+    choice() == Choice::Vx
+}
+
+/// For `VX_SOLVER=both`: prints `report` and `query` as a warning. With `VX_SOLVER_QUERIES`, also
+/// appends them to `disagreements.txt` in that folder, so that a run of the test suite keeps them
+/// when a test keeps the output of vxc to itself.
+pub fn report_disagreement(report: &str, query: &str) {
+    use std::io::Write;
+    let text = format!("Warning: {report}. The query:\n{query}");
+    eprintln!("{text}");
+    if let Some(folder) = std::env::var_os(QUERIES_FOLDER) {
+        let folder = std::path::Path::new(&folder);
+        // One write to a file opened to append, so the reports of two workers do not mix.
+        let written = std::fs::create_dir_all(folder).and_then(|()| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(folder.join("disagreements.txt"))?
+                .write_all(format!("{text}\n").as_bytes())
+        });
+        if let Err(e) = written {
+            panic!(
+                "{QUERIES_FOLDER}: cannot write to {}: {e}",
+                folder.display()
+            );
+        }
+    }
+}
+
+/// For `VX_SOLVER=both`: what is wrong with the two answers to one query of `source`, or `None`.
+/// `z3` is the answer of z3: `Some(true)` for `sat`, `Some(false)` for `unsat`, and `None` when z3
+/// gave no answer. `vx` is the answer of the solver written in Vx after vxc checked it.
+///
+/// The answers disagree when one is `sat` and the other is `unsat`, or when the answer of the
+/// solver written in Vx does not pass the check of vxc. An `unknown` disagrees with nothing.
+pub fn disagreement(source: &str, z3: Option<bool>, vx: &Result<Answer, String>) -> Option<String> {
+    let word = |sat: bool| if sat { "sat" } else { "unsat" };
+    match (z3, vx) {
+        (_, Err(e)) => Some(format!(
+            "an answer of the solver written in Vx to a query of {source} did not pass the check of \
+             vxc: {e}"
+        )),
+        (Some(z3), Ok(Answer::Sat(_))) if !z3 => Some(format!(
+            "z3 answered {} to a query of {source}, and the solver written in Vx answered {}",
+            word(z3),
+            word(true)
+        )),
+        (Some(z3), Ok(Answer::Unsat)) if z3 => Some(format!(
+            "z3 answered {} to a query of {source}, and the solver written in Vx answered {}",
+            word(z3),
+            word(false)
+        )),
+        _ => None,
+    }
 }
 
 extern "C" {
@@ -320,6 +399,34 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_opposite_answers_and_failed_checks_are_disagreements() {
+        let sat = Ok(Answer::Sat("((x 1))\n".into()));
+        for (z3, vx, disagree) in [
+            (Some(true), &sat, false),
+            (Some(false), &Ok(Answer::Unsat), false),
+            (None, &Ok(Answer::Unknown), false),
+            (Some(true), &Ok(Answer::Unknown), false),
+            (None, &sat, false),
+            (Some(false), &sat, true),
+            (Some(true), &Ok(Answer::Unsat), true),
+        ] {
+            assert_eq!(
+                disagreement("the prover", z3, vx).is_some(),
+                disagree,
+                "{z3:?} {vx:?}"
+            );
+        }
+        let failed = Err("its proof does not pass".to_string());
+        let report = disagreement("the prover", Some(false), &failed).unwrap();
+        assert!(report.contains("did not pass the check of vxc: its proof does not pass"));
+        let report = disagreement("seam.rs", Some(true), &Ok(Answer::Unsat)).unwrap();
+        assert_eq!(
+            report,
+            "z3 answered sat to a query of seam.rs, and the solver written in Vx answered unsat"
+        );
+    }
 
     #[test]
     fn a_reply_splits_into_one_block_for_each_command() {
