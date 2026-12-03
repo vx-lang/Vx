@@ -553,7 +553,9 @@ pub enum DiagnosticCode {
     /// closure that changes a value it captures is one too. Pass the closure by value or as `&mut`.
     E4006,
     /// A value moved while a borrow of it is still used afterwards: `let r = &a; let b = a;`
-    /// followed by a use of `r`. The borrow would point at a value that has moved away.
+    /// followed by a use of `r`. The borrow would point at a value that has moved away. A call
+    /// uses its receiver after its arguments run, so `v.push(take(v))` and `&mut v[take(v)]`
+    /// are such moves too.
     E4007,
     /// A value moved out from behind a reference: `let b = *r;` where `r` is a reference to a
     /// type that is not `Copy`. The reference does not own the value, so it cannot give it
@@ -567,7 +569,9 @@ pub enum DiagnosticCode {
     E4008,
     /// An assignment to a variable, or a field or element of it, while a `&` borrow of it is
     /// still used afterwards: `let r = &x; x = 2;` and then a use of `r`. The borrow would see
-    /// the value change under it.
+    /// the value change under it. A call uses its receiver, and what its earlier arguments
+    /// borrow, after its arguments run. So in `g[0].push(if c { g = h; 1 } else { 0 })`, the
+    /// argument must not assign `g`.
     E4009,
     /// A change to a variable declared without `mut`: assigning it, or a field or element of
     /// it, borrowing it `&mut`, or calling a method that takes `&mut self` on it. Declare it
