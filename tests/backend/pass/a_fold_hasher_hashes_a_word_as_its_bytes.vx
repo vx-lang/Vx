@@ -5,21 +5,8 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// `folded_multiply` and `FoldHasher`, the hash of `HashMap`.
-//
-// - products: `folded_multiply` gives the two halves of a 128-bit product joined by `^`. The
-//   values come from Python's integers. The first three need a carry between the halves.
-// - words: writing a `u64` hashes the same as writing its 8 bytes, lowest first, also after 3
-//   bytes that are not mixed in yet.
-// - u32s: writing a `u32` hashes the same as writing its 4 bytes, lowest first, after 0, 3, 4,
-//   and 5 bytes, including when another byte follows.
-// - lengths: "a" and "a" then a 0 byte hash differently, and 0 bytes and "a" hash differently
-//   from 8-byte words that carry the same encoded tail bytes.
-// - seeds: the same bytes with other seeds give another hash.
-// - maps: two maps of the same 1000 keys have different random seeds, so their keys come out in
-//   a different order. The two orders are the same with a chance of about 1 in 1000!.
-//
-// EXPECT: products 1 18446744073709551615 18446744073709551615 2528527714576915378 | words true true | u32s true true true true | lengths true true true true | seeds true | maps true
+
+// EXPECT: products 1 18446744073709551615 18446744073709551615 2528527714576915378 | words true true | u32s true true true true true | lengths true true true true | seeds true | maps true
 
 import core::hash;
 import core::hash::traits;
@@ -36,7 +23,6 @@ fn hash_bytes(seed0 : u64, seed1 : u64, bytes : &Vec<u8>) -> u64 {
 }
 
 fn u32_matches_bytes(prefix_len : i64) -> bool {
-  // 0xf4030201 is the bytes 1, 2, 3, 244, lowest first.
   let value : u32 = 4093837825u32;
   let mut by_u32 = FoldHasher::with_seeds(5u64, 7u64);
   let mut by_bytes = FoldHasher::with_seeds(5u64, 7u64);
@@ -51,8 +37,8 @@ fn u32_matches_bytes(prefix_len : i64) -> bool {
   let _b2 = by_bytes.write_u8(3u8);
   let _b3 = by_bytes.write_u8(244u8);
   let same_now = by_u32.finish() == by_bytes.finish();
-  let _t0 = by_u32.write_u8(99u8);
-  let _t1 = by_bytes.write_u8(99u8);
+  let _next_u32 = by_u32.write_u8(99u8);
+  let _next_bytes = by_bytes.write_u8(99u8);
   let same_after = by_u32.finish() == by_bytes.finish();
   return same_now && same_after;
 }
@@ -99,6 +85,8 @@ fn main() -> i32 {
   print(u32_matches_bytes(4));
   print!(" ");
   print(u32_matches_bytes(5));
+  print!(" ");
+  print(u32_matches_bytes(8));
 
   let mut a = Vec<u8>::new();
   a.push(97u8);
@@ -108,18 +96,18 @@ fn main() -> i32 {
   let empty = FoldHasher::with_seeds(5u64, 7u64);
   let mut zero_word = FoldHasher::with_seeds(5u64, 7u64);
   let _z = zero_word.write_u64(0u64);
-  let mut tag0_word = FoldHasher::with_seeds(5u64, 7u64);
-  let _t0w = tag0_word.write_u64(8u64 << 56u64);
-  let mut tag1_word = FoldHasher::with_seeds(5u64, 7u64);
-  let _t1w = tag1_word.write_u64((9u64 << 56u64) | 97u64);
+  let mut eight_shifted = FoldHasher::with_seeds(5u64, 7u64);
+  let _w1 = eight_shifted.write_u64(8u64 << 56u64);
+  let mut nine_shifted_a = FoldHasher::with_seeds(5u64, 7u64);
+  let _w2 = nine_shifted_a.write_u64((9u64 << 56u64) | 97u64);
   print!(" | lengths ");
   print(hash_bytes(5u64, 7u64, &a) != hash_bytes(5u64, 7u64, &a0));
   print!(" ");
   print(empty.finish() != zero_word.finish());
   print!(" ");
-  print(empty.finish() != tag0_word.finish());
+  print(empty.finish() != eight_shifted.finish());
   print!(" ");
-  print(hash_bytes(5u64, 7u64, &a) != tag1_word.finish());
+  print(hash_bytes(5u64, 7u64, &a) != nine_shifted_a.finish());
   print!(" | seeds ");
   print(hash_bytes(5u64, 7u64, &a) != hash_bytes(6u64, 7u64, &a));
 

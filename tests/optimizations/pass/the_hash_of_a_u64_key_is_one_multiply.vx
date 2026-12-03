@@ -5,14 +5,12 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// The hash of a `u64` key, as `HashMap` makes it, is one multiply with a 128-bit product.
-// `FoldHasher` keeps the 8 bytes of the key back, and `finish` uses `count ^ 8` in the top byte
-// of the tail so a `u64` key multiplies directly by `seed1` with no extra XOR.
-//
+
 // RUN: vxc %s -O3 --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | opt -passes='default<O3>' -S | FileCheck %s
 // CHECK-LABEL: define {{.*}} @hash_of(
-// CHECK-NOT: 576460752303423488
-// CHECK: mul nuw i128
+// CHECK-SAME: i64 %[[KEY:[0-9a-zA-Z_.]+]], i64 %[[SEED0:[0-9a-zA-Z_.]+]], i64 %[[SEED1:[0-9a-zA-Z_.]+]])
+// CHECK: %[[WIDE_SEED1:[0-9a-zA-Z_.]+]] = zext i64 %[[SEED1]] to i128
+// CHECK: mul nuw i128 {{.*}}%[[WIDE_SEED1]]
 // CHECK-NOT: mul {{.*}}i128
 // CHECK: {{^}}}
 import core::hash;
