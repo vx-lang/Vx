@@ -63,9 +63,12 @@ macro_rules stamp_float_vector {
       /// The sum of the lanes. It adds them in an order that it chooses, so the last bits can
       /// differ from a sum that adds the lanes one after the other.
       pub fn sum(self : <$n x $t>) -> $t {
+        // The sum starts at -0.0, because `x + -0.0` is `x` for each `x`. So the sum of lanes
+        // that are all -0.0 is -0.0, and LLVM can remove the first add.
         return unsafe {
-          mlir!( inputs : (%a = self : vector<$n x $t>), returns : $t, dialects : ["vector"]) {
-            %r = vector.reduction <add>, %a fastmath<reassoc> : vector<$n x $t> into $t
+          mlir!( inputs : (%a = self : vector<$n x $t>), returns : $t, dialects : ["vector", "arith"]) {
+            %z = arith.constant -0.0 : $t
+            %r = vector.reduction <add>, %a, %z fastmath<reassoc> : vector<$n x $t> into $t
             macro.yield %r : $t
           }
         };
