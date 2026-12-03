@@ -194,9 +194,9 @@ status 1, so a build script or a CI job sees the failure.
 | `VX_DISPATCH_LIB` | The accelerator dispatch backend to load |
 | `ENZYME_LIB` | The Enzyme plugin, for autodiff |
 | `VX_ALLOW_UNVERIFIED` | Downgrade an undischarged seam obligation to a warning |
-| `VX_SOLVER` | `vx` sends the queries of seams to the solver written in Vx (`std::algo::smt`), not z3. It also sends the linear integer queries of contracts, loop invariants, `Verified<T>` asserts and `raw::` bounds. A nonlinear query still goes to z3. vxc checks each answer of the solver written in Vx. Build its library first with `scripts/build_solver_library.sh target/<profile>/vxc` |
+| `VX_SOLVER` | `vx` sends the queries of seams to the solver written in Vx (`std::algo::smt`), not z3. It also sends the integer queries of contracts, loop invariants, `Verified<T>` asserts and `raw::` bounds, linear and nonlinear. vxc checks each answer of the solver written in Vx. Build its library first with `scripts/build_solver_library.sh target/<profile>/vxc` |
 | `VX_SOLVER_LIB` | The library of the solver written in Vx, when it is not beside `vxc` or in `lib/` |
-| `VX_SOLVER_QUERIES` | A folder. vxc writes each integer query that its prover sends to z3 there, with the answer of z3. `tests/solver/queries/README.md` says more |
+| `VX_SOLVER_QUERIES` | A folder. vxc writes each integer query of its prover there, with the answer of the solver. `tests/solver/queries/README.md` says more |
 | `VX_TASK_RUNTIME` | `shared` runs many tasks on a few OS threads. `threads`, the default, gives each task an OS thread of its own. Any other value stops the program. See [How tasks run](tasks.md#how-tasks-run) |
 | `VX_TASK_WORKERS` | With `VX_TASK_RUNTIME=shared`, the number of threads at the start. The default is one thread for each CPU |
 | `VX_TASK_MAX_WORKERS` | With `VX_TASK_RUNTIME=shared`, the largest number of threads. The default is 256, or `VX_TASK_WORKERS` when that is larger |

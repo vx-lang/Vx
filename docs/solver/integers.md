@@ -280,8 +280,8 @@ An answer that fails its check is an error, and the condition is not proved.
 In one run of the test suite, the prover sent 1600 different `QF_LIA` queries. Each answer of this
 solver was the answer of z3. The most steps that a query needed was 923, and the median was 6.
 
-In a later run, the prover sent 293 different `QF_NIA` queries. For 292, the answer of this solver
-was the answer of z3: 288 `sat`, 3 `unsat`, and `unknown` for one that z3 does not answer either.
+In a later run, the prover sent 292 different `QF_NIA` queries. For 291, the answer of this solver
+was the answer of z3: 287 `sat`, 3 `unsat`, and `unknown` for one that z3 does not answer either.
 z3 found values for the last one, and this solver answers `unknown`. Of the 291 that it answers,
 the median needed 27 steps, and the most 9834. So the limit is twice that.
 
