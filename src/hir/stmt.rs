@@ -2496,26 +2496,28 @@ impl<'a> TypeChecker<'a> {
         if through_deref {
             place = format!("*{place}");
         }
-        if let Some(note) = shared {
-            self.errors.error_with_code(
-                crate::diagnostic::DiagnosticCode::E4009,
-                format!(
-                    "`{place}` is assigned while it is borrowed, and the borrow is used after the \
-                     assignment.{note}"
-                ),
-                Some(crate::diagnostic::SourceSpan::from_ast_span(&lhs.span())),
-            );
-        } else {
-            self.record_loop_access(
-                &root,
-                &path,
-                crate::hir::check::loop_borrows::LoopAccessKind::Assign {
-                    place,
-                    joined: joined.to_vec(),
-                },
-                &lhs.span(),
-            );
-        }
+        let Some(note) = shared else {
+            if !self.refuse_assigning_what_a_call_holds(&root, &path, &place, &lhs.span()) {
+                self.record_loop_access(
+                    &root,
+                    &path,
+                    crate::hir::check::loop_borrows::LoopAccessKind::Assign {
+                        place,
+                        joined: joined.to_vec(),
+                    },
+                    &lhs.span(),
+                );
+            }
+            return;
+        };
+        self.errors.error_with_code(
+            crate::diagnostic::DiagnosticCode::E4009,
+            format!(
+                "`{place}` is assigned while it is borrowed, and the borrow is used after the \
+                 assignment.{note}"
+            ),
+            Some(crate::diagnostic::SourceSpan::from_ast_span(&lhs.span())),
+        );
     }
 
     fn check_assign_stmt(

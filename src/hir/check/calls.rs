@@ -1242,7 +1242,17 @@ impl<'a> TypeChecker<'a> {
                         base_name.as_ref(),
                         "Distinct" | "DisjointRanges" | "Verified"
                     );
+                let before_operands = if args.len() > 1 {
+                    self.borrows_before_the_operands()
+                } else {
+                    None
+                };
+                let held = args.len() > 1
+                    && self.hold_for_the_arguments(None, false, before_operands.as_ref());
                 for (i, arg) in args.iter_mut().enumerate() {
+                    if i > 0 {
+                        self.hold_the_borrows_of_the_operands(held, before_operands.as_ref());
+                    }
                     // A `splat(x)` takes the vector type of its parameter.
                     let splat_ty = reborrow_plan
                         .callee_sig
@@ -1259,6 +1269,7 @@ impl<'a> TypeChecker<'a> {
                     };
                     arg_types.push(ty);
                 }
+                self.release_the_arguments(held);
                 if resolved_name == "Tensor".into() {
                     self.fold_shape_args(args);
                 }
@@ -4362,6 +4373,11 @@ impl<'a> TypeChecker<'a> {
                 let receiver_is_a_call = matches!(&**obj, Expr::MethodCall(_));
                 // Found before the check too: the place that the call uses after its arguments.
                 let receiver_place = Self::place_used_after_arguments(obj);
+                let before_operands = if args.is_empty() {
+                    None
+                } else {
+                    self.borrows_before_the_operands()
+                };
                 let mut base_ty = self.check_expr_type_flag(obj, receiver_is_a_call);
                 self.allow_cross_topology = prev_allow;
                 self.warn_wait_in_drop(&base_ty, _method, &method_span);
@@ -4413,7 +4429,16 @@ impl<'a> TypeChecker<'a> {
                 };
                 let of_a_struct = matches!(receiver, Type::Struct(..) | Type::GenericInstance(..));
                 let mut checked_arg_types: Vec<Type> = Vec::with_capacity(args.len());
+                let held = !args.is_empty()
+                    && self.hold_for_the_arguments(
+                        receiver_place.as_ref(),
+                        false,
+                        before_operands.as_ref(),
+                    );
                 for (i, arg) in args.iter_mut().enumerate() {
+                    if i > 0 {
+                        self.hold_the_borrows_of_the_operands(held, before_operands.as_ref());
+                    }
                     // `reduce`'s start value gets an expected type here, and so does a
                     // `splat(x)` given to a method of a vector: the vector's type. Every other
                     // argument keeps the one it inherits.
@@ -4444,6 +4469,7 @@ impl<'a> TypeChecker<'a> {
                     }
                     checked_arg_types.push(arg_ty);
                 }
+                self.release_the_arguments(held);
                 self.refuse_a_move_of_the_receiver(
                     receiver_place.as_ref(),
                     moved_before_args,
