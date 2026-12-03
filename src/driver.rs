@@ -41,6 +41,8 @@ pub enum Action {
     RunJit,
     /// Compile to an object file
     EmitObj,
+    /// Compile and link a program that runs on this machine: the program that run-jit runs
+    EmitExe,
     /// Parse, typecheck, emit MLIR, lower to LLVM dialect, and translate to LLVM IR
     EmitLlvm,
     /// Serialize this module's import interface (frozen registry + flat-HIR bodies) to a `.vxlib`
@@ -410,6 +412,7 @@ impl CompilerDriver {
                 return Err(format!(
                     "-o '{}' has no effect with run-jit, the default action. \
                      run-jit runs the program and writes no file. \
+                     To write the program, use --action emit-exe. \
                      To write an object file, use --action emit-obj. \
                      To run the program, remove -o.",
                     out.display()
@@ -450,6 +453,24 @@ impl CompilerDriver {
         ))
     }
 
+    /// Where `--action emit-exe` writes the program: `-o`, or else the input without its
+    /// extension, so `hello.vx` gives `hello`. An input with no extension would give its own
+    /// path, and the program would overwrite the source, so that needs `-o`.
+    fn program_path(&self, main_file: &std::path::Path) -> Result<PathBuf, String> {
+        if let Some(out) = &self.options.output {
+            return Ok(out.clone());
+        }
+        let path = main_file.with_extension("");
+        if path == main_file {
+            return Err(format!(
+                "'{}' has no extension, so the program would replace it. \
+                 Give the program a name with -o.",
+                main_file.display()
+            ));
+        }
+        Ok(path)
+    }
+
     /// With several inputs, `-o` names a directory for the actions that write a file, and each
     /// input's output goes there under the input's own name with the action's extension. One
     /// file path cannot hold two outputs, so it is refused. The actions that print ignore `-o`,
@@ -458,20 +479,27 @@ impl CompilerDriver {
         let Some(out) = &self.options.output else {
             return Ok(None);
         };
+        // A program has no extension: `hello.vx` gives `hello`.
         let extension = match self.options.action {
             Action::EmitObj => "o",
+            Action::EmitExe => "",
             Action::EmitInterface => "vxlib",
             Action::EmitPtx => "ptx",
             Action::EmitMsl => "metal",
             _ => return Ok(None),
         };
         if !out.is_dir() {
+            let output = if extension.is_empty() {
+                "program".to_string()
+            } else {
+                format!(".{extension}")
+            };
             return Err(format!(
-                "-o '{}' names one file, but {} inputs were given and each writes its own .{}; \
+                "-o '{}' names one file, but {} inputs were given and each writes its own {}; \
                  give a directory and each input's output is written there under its own name",
                 out.display(),
                 self.options.inputs.len(),
-                extension
+                output
             ));
         }
         Ok(Some((out.clone(), extension)))
@@ -505,7 +533,11 @@ impl CompilerDriver {
             let jobs = jobs as usize;
             let compiles = matches!(
                 self.options.action,
-                Action::EmitMlir | Action::EmitLlvm | Action::EmitObj | Action::RunJit
+                Action::EmitMlir
+                    | Action::EmitLlvm
+                    | Action::EmitObj
+                    | Action::EmitExe
+                    | Action::RunJit
             );
             if compiles {
                 if self
@@ -747,6 +779,15 @@ impl CompilerDriver {
             .map_err(|e| e.to_string())?;
             print_program_output(&out);
             return Ok(());
+        }
+
+        if self.options.action == Action::EmitExe {
+            return crate::jit::build_program(
+                &mlir_src,
+                &self.program_path(main_file)?,
+                self.options.opt_level,
+                self.options.disable_llvm_optimizations,
+            );
         }
 
         Err(format!(
@@ -1742,7 +1783,12 @@ impl CompilerDriver {
 
         let llvm_lower = matches!(
             self.options.action,
-            Action::EmitLlvm | Action::RunJit | Action::EmitObj | Action::EmitPtx | Action::EmitMsl
+            Action::EmitLlvm
+                | Action::RunJit
+                | Action::EmitObj
+                | Action::EmitExe
+                | Action::EmitPtx
+                | Action::EmitMsl
         );
         let pipeline_str = get_optimization_pipeline(
             self.options.opt_level,
@@ -1909,6 +1955,15 @@ impl CompilerDriver {
                 std::fs::copy(&obj, &output_path)
                     .map_err(|e| format!("could not write '{}': {e}", output_path.display()))?;
                 crate::jit::set_macos_minimum_version(output_path.to_str().unwrap())?;
+            }
+            Action::EmitExe => {
+                let mlir_str = module_text_with_locations(&module)?;
+                crate::jit::build_program(
+                    &mlir_str,
+                    &self.program_path(main_file)?,
+                    self.options.opt_level,
+                    self.options.disable_llvm_optimizations,
+                )?;
             }
             _ => {}
         }
@@ -2693,6 +2748,11 @@ mod tests {
         assert!(
             err.contains("not_written.bin"),
             "error should name the path: {err}"
+        );
+        // A reader who wanted a program learns which action writes one.
+        assert!(
+            err.contains("--action emit-exe"),
+            "error should name the action that writes a program: {err}"
         );
     }
 

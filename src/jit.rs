@@ -520,33 +520,40 @@ pub fn compile_mlir_to_object_with_codegen_level(
     Ok(temp_obj)
 }
 
-/// Compile and run a program. The program reads its standard input from `stdin`.
-pub fn execute_mlir_streams(
+/// Compile MLIR text and write the program to `exe`. It is the program that `run-jit` builds
+/// and runs.
+pub fn build_program(
     mlir_src: &str,
-    program_args: Vec<std::ffi::OsString>,
+    exe: &std::path::Path,
     opt_level: u8,
     disable_llvm_optimizations: bool,
-    thread_sanitizer: bool,
-    stdin: Stdio,
-) -> Result<ProgramOutput, String> {
+) -> Result<(), String> {
     let temp_dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-
-    let temp_obj = compile_mlir_to_object(
+    let obj = compile_mlir_to_object(
         mlir_src,
         temp_dir.path(),
         opt_level,
         disable_llvm_optimizations,
-        thread_sanitizer,
+        false,
     )?;
+    let exe = exe
+        .to_str()
+        .ok_or_else(|| format!("the path '{}' is not UTF-8", exe.display()))?;
+    link_program(&obj, exe, temp_dir.path(), false)?;
+    Ok(())
+}
 
+/// Link the object file `obj` into the program `exe`, with the libraries that a Vx program
+/// needs. `scratch` holds files that only the link reads. Answers LLVM's library directory.
+fn link_program(
+    obj: &str,
+    exe: &str,
+    scratch: &std::path::Path,
+    thread_sanitizer: bool,
+) -> Result<String, String> {
     let lib_npu = dispatch_library_path();
 
     println!("[JIT] Linking native executable...");
-    let temp_exe = temp_dir
-        .path()
-        .join("temp.out")
-        .to_string_lossy()
-        .into_owned();
     let current_dir = std::env::current_dir().unwrap();
     let profile_dir = if cfg!(debug_assertions) {
         "debug"
@@ -609,7 +616,7 @@ pub fn execute_mlir_streams(
     }
 
     // Input obj and output exe
-    clang_cmd.args([&temp_obj, "-o", &temp_exe]);
+    clang_cmd.args([obj, "-o", exe]);
 
     // Libraries
     clang_cmd.args([
@@ -677,7 +684,7 @@ pub fn execute_mlir_streams(
         // ThreadSanitizer's interceptors live in it.
         clang_cmd.args(outlined_kernel_link_args(
             std::env::consts::OS,
-            temp_dir.path(),
+            scratch,
             thread_sanitizer,
         )?);
 
@@ -700,6 +707,35 @@ pub fn execute_mlir_streams(
     }
 
     run_cmd(clang_cmd, "clang")?;
+
+    Ok(llvm_libdir)
+}
+
+/// Compile and run a program. The program reads its standard input from `stdin`.
+pub fn execute_mlir_streams(
+    mlir_src: &str,
+    program_args: Vec<std::ffi::OsString>,
+    opt_level: u8,
+    disable_llvm_optimizations: bool,
+    thread_sanitizer: bool,
+    stdin: Stdio,
+) -> Result<ProgramOutput, String> {
+    let temp_dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+
+    let temp_obj = compile_mlir_to_object(
+        mlir_src,
+        temp_dir.path(),
+        opt_level,
+        disable_llvm_optimizations,
+        thread_sanitizer,
+    )?;
+
+    let temp_exe = temp_dir
+        .path()
+        .join("temp.out")
+        .to_string_lossy()
+        .into_owned();
+    let llvm_libdir = link_program(&temp_obj, &temp_exe, temp_dir.path(), thread_sanitizer)?;
 
     println!("[JIT] Executing native binary...");
     let mut exe_cmd = Command::new(&temp_exe);

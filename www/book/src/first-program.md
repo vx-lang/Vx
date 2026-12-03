@@ -46,15 +46,17 @@ fn main() -> i32 {
 
 ## Compiling ahead of time
 
-The JIT is convenient for iterating. For anything you intend to keep, compile to an object file
-and link it with the C compiler. The program needs the Vx runtime library, which an installed
-toolchain keeps in `~/.vx/current/lib`:
+The JIT is convenient for iterating. For anything you intend to keep, write the program to a file
+with `--action emit-exe`. It is the same program that the JIT runs, and it runs without `vxc`:
 
 ```bash
-vxc -c hello.vx -o hello.o
-cc hello.o -L ~/.vx/current/lib -lvx_std_core -Wl,-rpath,$HOME/.vx/current/lib -o hello
+vxc --action emit-exe hello.vx -o hello
 ./hello
 ```
+
+Without `-o`, the program takes the name of the source without its extension: `hello.vx` gives
+`hello`. To link Vx code into a program in another language, write an object file with `-c`
+instead (see [unsafe and FFI](unsafe-and-ffi.md)).
 
 `vxc --help` lists the other actions — `--emit-mlir` and `--emit-llvm` are the two you will reach
 for most when you want to see what the compiler did with your code.
