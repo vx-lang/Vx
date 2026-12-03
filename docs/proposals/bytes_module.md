@@ -6,8 +6,10 @@
 - **Builds on:** the standard library RFC in PR #3514
   (`docs/proposals/standard_library_tenets_and_layout.md`). Tenet names such as A3 and C3 refer
   to that RFC.
-- **Depends on:** slices (#534), a `Vec` with 64-bit lengths (#3271), and the byte conversions
-  in `core::num` (#4165)
+- **Builds on:** `Slice<T>` in `core::slice` (#4262)
+- **Depends on:** a `Vec` with 64-bit lengths (#3271), and the byte conversions in `core::num`
+  (#4165)
+- **Adds:** `SliceMut<T>` in `core::slice`, a view that can write
 
 ## Summary
 
@@ -27,7 +29,7 @@ The proposal has four parts:
 | Part | Layer | Contents |
 |---|---|---|
 | `core::num` | core | `to_be_bytes`, `from_le_bytes` and the other conversions |
-| `core::slice` | core | Byte functions on `Slice<u8>`: search, compare, copy |
+| `core::slice` | core | `SliceMut<T>`, and byte functions on `Slice<u8>`: search, compare, copy |
 | `core::bytes` | core | The `Buf` and `BufMut` traits, and the `Take`, `Chain` and `Limit` adapters |
 | `std::bytes` | allocation | `Bytes` (shared, read-only) and `BytesMut` (unique, growable) |
 
@@ -63,16 +65,21 @@ of programs need this module:
 
 ### What Vx has today
 
-Checked on 26 November 2026 in `stdlib/`:
+Checked on 2 December 2026 in `stdlib/`:
 
 - `Vec<u8>` has `push`, `get`, `set` and an unsafe `extend_from_raw`. Its length is `i32`, so it
   holds at most 2 GiB.
+- `Slice<T>` in `core::slice` (#4262) is a read-only view of values that a `Vec` or another owner
+  holds, as Rust's `&[T]` is. It is a library type, because the language has no `&[T]` yet
+  (#534). It has `len`, `is_empty` and `slice`, and `Slice<u8>` has `find_byte`. Its lengths and
+  positions are `i32`, as in `Vec`.
+- No view can write yet: there is no `SliceMut<T>`.
 - `Mapping` (from `File::map`) has `len`, `as_ptr` and a checked `byte(i)`.
 - The integer types have `swap_bytes`. `f64` has `from_bits` and `to_bits`.
-- `i64::parse` and the other parse functions take `(bytes, from, to)`, because there is no slice
-  type.
+- `i64::parse` and the other parse functions take `(bytes, from, to)`. They came before
+  `Slice<T>`.
 
-So a program that reads a big-endian `u32` builds it from four calls to `byte(i)`, or it reads
+So a program that reads a big-endian `u32` builds it from four reads of single bytes, or it reads
 through a raw pointer. Each program writes its own version of this code.
 
 `docs/implementation_plans/file_io_usability.md` asks for "a bounded borrowed byte view or an owned
@@ -131,16 +138,29 @@ caller checks the length of a whole page once. Then it reads many fields.
 `BufError` holds the number of bytes the read needed and the number that remained, as
 `bytes::TryGetError` does. Its final shape follows the RFC's answer to Q3 (errors).
 
-### B3. Sizes and positions are 64-bit
+### B3. Sizes and positions use the length type of `Slice`
 
-Tenet A6 says host containers do not use `i32` for a length. Every length, position and count in
-this module is `usize`, or `i64` if the RFC's Q11 decides so. A memory-mapped file of 10 GiB
-then works as one `Bytes`.
+Tenet A6 says host containers do not use `i32` for a length. The goal is 64-bit lengths, so that
+a memory-mapped file of 10 GiB works as one `Bytes`.
+
+But a cursor gives its bytes as a `Slice<u8>`, and `Slice<T>` uses `i32` today (#4262). If this
+module used 64-bit lengths while `Slice` used `i32`, every call between them would need a
+conversion and a range check. So every length, position and count in this module has the same
+type as the length of `Slice<T>`:
+
+- **Now:** `i32`. A `Bytes` holds at most 2 GiB, as a `Vec` does.
+- **After #3271:** #3271 moves `Vec` to `i64` lengths. `Slice<T>` moves with it, because a slice
+  of a `Vec` must be able to cover all of it. This module moves in the same change. The RFC's Q11
+  decides between `i64` and `usize`, and all three follow that answer.
+
+A larger mapping waits for #3271. A program can still read one through several `Bytes` views
+until then.
 
 ### B4. Where the code runs
 
 - `Buf`, `BufMut`, their adapters, and their impls for `Slice<u8>` and `SliceMut<u8>` are in the
-  core layer. Each method is `on Topology::Any` (rule R1). A GPU kernel can then decode bytes, for
+  core layer. `SliceMut<T>` does not exist yet, so this proposal adds it (see "`core::slice`
+  additions"). Each method is `on Topology::Any` (rule R1). A GPU kernel can then decode bytes, for
   example the pages of a Parquet file.
 - If a `Slice` carries its memory space (RFC Q1), the impls are for `Slice<u8, M>` in any memory
   space `M`.
@@ -161,9 +181,15 @@ pointer, a length and a storage value. The storage value is one of three kinds:
 
 The owner kind lets a file mapping become a `Bytes` without a copy. The `std::bytes` module
 cannot import `std::fs`, because the allocation layer does not depend on the OS layer. So the
-owner kind stores the owner with a function that drops it. That needs a function pointer or a
-way to erase a type. If Vx cannot express that, it is a language gap under rule L2 (open
-question B-Q2).
+owner kind stores the owner without its type: a pointer to the owner on the heap, and a function
+that drops it. `core::ops` already stores a closure this way, as `env : *mut i8` and
+`func : fn(*mut i8) -> Ret`, and a struct field can hold a function pointer
+(`www/book/src/closures.md`).
+
+One part is missing. `from_owner<T>` must store the drop function for its own `T`, and a generic
+function cannot be a value yet. Inside `fn make<T>()`, the field value `drop_owner<T>` fails with
+`E2001 Undefined variable`. A plain function works as a field value. This is a language gap under
+rule L2 (open question B-Q2).
 
 ### B6. No hidden allocation and no hidden copy
 
@@ -186,11 +212,21 @@ Vx refuses an impl on a reference type, so there is no `impl<B : Buf> Buf for &m
 
 ### B8. Bytes between tasks
 
-`Bytes` and `BytesMut` are `Send` and `Sync`. They hold only bytes, and the shared count is an
-atomic integer. The count uses the protocol of `std::sync::Arc`: a clone adds 1 with `Relaxed`. A
-drop takes 1 away with `Release`, and the drop that reaches 0 runs an `Acquire` fence before it
-frees the memory. The implementation reuses that code, or the proof for `Arc` covers it. The
-static kind has no count. The owner kind is `Send` and `Sync` only when the owner is both.
+`Bytes` and `BytesMut` are `Send` and `Sync`. They hold a raw pointer, and `core::marker` derives
+`Send` and `Sync` only for a type without one. So they get them through `unsafe impl Send` and
+`unsafe impl Sync`, as `Vec` does. The two impls are sound for these reasons:
+
+- The bytes are plain data, and a `Bytes` only reads them.
+- The shared count is an atomic integer. It uses the protocol of `std::sync::Arc`: a clone adds 1
+  with `Relaxed`. A drop takes 1 away with `Release`, and the drop that reaches 0 runs an
+  `Acquire` fence before it frees the memory. The implementation reuses that code, or the proof
+  for `Arc` covers it.
+- The static kind has no count.
+- Every owner is `Send` and `Sync`, because `from_owner<T>` requires
+  `T : Send + Sync + Owned`. `Bytes` is one type, so it cannot be `Send` only for some owners.
+  `Owned` (`core::marker`) means that `T` holds no reference at any depth, so the owner can live
+  as long as its last view. The `bytes` crate asks for `Send + 'static` in the same place.
+  `Mapping` from `std::fs` meets the bound already, so `File::map_bytes` works.
 
 ### B9. Two import paths, until re-exports exist
 
@@ -216,18 +252,30 @@ The RFC already lists these in Section 3.1, and #4165 adds them. This module dep
 forms. `core::num` has no 128-bit integer methods yet, so the 128-bit conversions come later,
 with the `get_*` and `put_*` methods for 128 bits.
 
-### `core::slice` byte functions
+### `core::slice` additions
 
-The RFC lists `split_at`, `chunks`, `windows` and `copy_from_slice` for every `Slice<T>`. These
-functions are for `Slice<u8>` only:
+`Slice<T>` exists (#4262). This proposal adds a view that can write, and byte functions.
 
-| Item | Purpose |
-|---|---|
-| `find_byte(b)`, `rfind_byte(b)` | The position of the first or last `b`. It uses SIMD, like C's `memchr`. |
-| `find(needle)` | The position of the first copy of a byte sequence |
-| `starts_with`, `ends_with` | Compare a prefix or a suffix |
-| `eq_ignore_ascii_case` | Compare and treat ASCII upper case and lower case as equal |
-| `ct_eq(other)` | Compare in constant time. RFC Section 7 keeps this one in `std`. |
+**`SliceMut<T>`.** A view of values that another value owns, which can change them, as Rust's
+`&mut [T]` is. `BufMut` needs it (B4): a cursor writes into a `SliceMut<u8>`, and `chunk_mut`
+returns one. It has `len`, `is_empty`, `slice_mut`, `as_slice` and `copy_from_slice`. A
+`SliceMut` borrows its owner as `&mut T` does. So it is `Send` when `T` is `Send`, and `Sync` when
+`T` is `Sync`, as Rust's `&mut [T]` is. Its lengths use the type of B3. When the language gets `&mut [T]` (#534), `SliceMut<T>`
+becomes that type, as `Slice<T>` becomes `&[T]`.
+
+**Byte functions.** The RFC lists `split_at`, `chunks`, `windows` and `copy_from_slice` for every
+`Slice<T>`. These functions are for `Slice<u8>` only:
+
+| Item | Status | Purpose |
+|---|---|---|
+| `find_byte(b)` | Exists (#4262) | The position of the first `b`. It searches 64 bytes at a time, like C's `memchr`. |
+| `rfind_byte(b)` | New | The position of the last `b` |
+| `find(needle)` | New | The position of the first copy of a byte sequence |
+| `starts_with`, `ends_with` | New | Compare a prefix or a suffix |
+| `eq_ignore_ascii_case` | New | Compare and treat ASCII upper case and lower case as equal |
+
+A comparison in constant time, `ct_eq`, is not in this list. RFC Section 7 keeps it in `std`, so
+it is in the `std::bytes` part.
 
 ### `core::bytes::Buf`, the read cursor
 
@@ -286,7 +334,7 @@ or an equivalent `UninitSlice` type.
 |---|---|---|
 | `new()` | Same | An empty `Bytes`. Does not allocate. |
 | `from_static(s)` | Same, but `unsafe` | A view of `s` with no count. Safety: the bytes of `s` live and do not change until the program ends. Vx has no lifetimes, so the compiler cannot check this. |
-| `from_owner(owner)` | Same | A view of bytes that `owner` keeps alive, such as a file mapping (B5) |
+| `from_owner(owner)` | Same | A view of bytes that `owner` keeps alive, such as a file mapping (B5). The owner's type must be `Send + Sync + Owned` (B8). |
 | `copy_from_slice(s)` | Same | A new allocation with a copy of `s` |
 | `len()`, `is_empty()` | Same | |
 | `as_slice()` | `Deref` to `[u8]` | The bytes as a `Slice<u8>` |
@@ -301,8 +349,10 @@ or an equivalent `UninitSlice` type.
 Traits: `Buf`, `Clone`, `Send`, `Sync` (B8), and `PartialEq`, `Eq`, `Ord` and `Hash` by
 content. `PartialEq::eq` compares two values of the same type. So a comparison with another type
 is the named method `eq_slice(s : Slice<u8>)`. A `Vec<u8>` or a `str` is compared through its
-byte slice. Conversions from `Vec<u8>`, `String`, `BytesMut` and a static
-slice, and into `Vec<u8>` (without a copy when unique). Iteration over the bytes. Debug output
+byte slice. Conversions from `Vec<u8>`, `String` and `BytesMut`, and into `Vec<u8>` (without a
+copy when unique). There is no safe conversion from a slice that lives for the whole program.
+Without lifetimes, a conversion cannot know that a slice lives that long. The `unsafe`
+`from_static` covers that case. Iteration over the bytes. Debug output
 prints printable ASCII as text and other bytes as `\xNN`.
 
 ### `std::bytes::BytesMut`, a unique growable buffer
@@ -323,6 +373,20 @@ prints printable ASCII as text and other bytes as `\xNN`.
 
 Traits: `Buf`, `BufMut`, `Send`, `Sync`, `PartialEq`, `Eq`, `Ord`, `Hash`, `eq_slice` and Debug
 output, as for `Bytes`.
+
+### `std::bytes` free functions
+
+| Item | Rust equivalent | Purpose |
+|---|---|---|
+| `copy_to_bytes(buf : &mut B, n)` where `B : Buf` | `Buf::copy_to_bytes` | A new `Bytes` with a copy of the next `n` bytes. It always copies (B6). |
+| `ct_eq(a : Slice<u8>, b : Slice<u8>)` | `subtle::ConstantTimeEq` | Compare two byte slices. The time depends only on the lengths. |
+
+RFC Section 7 keeps a constant-time comparison in `std`, and not in `core`. It also says that Vx
+cannot promise constant-time code yet: the optimizer can add a branch on the bytes. So until the
+language can promise it, the doc comment of `ct_eq` says that the constant time is a goal, not a
+guarantee.
+
+### The split and freeze pattern
 
 The `split` and `freeze` pair is the main pattern for network code. A program reads from a
 socket into the spare capacity, cuts off one complete message with `split_to`, freezes it and
@@ -351,7 +415,7 @@ the RFC's Section 3.3.
 | `Reader`, `Writer` | Yes, in `std::io` |
 | `UninitSlice` | Yes, or `MaybeUninit` slices, after `core::mem` has them |
 | `IntoIter` | Yes, as an `Iterator` impl |
-| `Bytes::from_owner` | Yes, if B-Q2 finds a way to store the owner |
+| `Bytes::from_owner` | Yes, when a generic function can be a value (B-Q2) |
 | `Bytes::from_static` | Yes, as an `unsafe` function |
 | `Buf::copy_to_bytes` | As a free function that always copies (B6) |
 | `impl Buf for &mut B` | No. Adapters own their cursor (B7). |
@@ -377,12 +441,14 @@ the RFC's Section 3.3.
 
 - **Stage:** incubating, with the feature name `bytes`.
 - **Order of work:**
-  1. Prototype a byte view and a read cursor in a real program, before slices exist. This tests
-     the API early.
-  1. Add the `core::num` byte conversions.
-  1. After slices land (#534), add `core::bytes` with `Buf` and `BufMut` for slices.
-  1. After the 64-bit `Vec` lands (#3271), add `std::bytes`.
+  1. Prototype a read cursor over `Slice<u8>` in a real program. This tests the API early.
+  1. Add the `core::num` byte conversions (#4165).
+  1. Add `SliceMut<T>` and the byte functions to `core::slice`.
+  1. Add `core::bytes` with `Buf` and `BufMut` for slices.
+  1. Add `std::bytes`, with the lengths of `Slice` (B3). `Bytes::from_owner` waits for the
+     language gap of B-Q2.
   1. Add the `std::io` adapters with the `Read` and `Write` traits.
+  1. When #3271 moves `Vec` and `Slice` to 64-bit lengths, move this module in the same change.
 - **Benchmarks (P3), each against the Rust `bytes` crate:**
   - Read a million `u32_be` values from a `Slice<u8>`. The goal is one load and one byte swap for
     each value, with the length check moved out of the loop.
@@ -393,7 +459,7 @@ the RFC's Section 3.3.
 
 ## A sketch of use
 
-The syntax is a sketch. It assumes slices.
+The syntax is a sketch. It assumes `core::bytes`, which does not exist yet.
 
 <!-- vx-doctest: skip (core::bytes does not exist yet) -->
 
@@ -421,9 +487,12 @@ fn read_message_header<B : Buf>(buf : &mut B) -> Result<MessageHeader, BufError>
 
 - **B-Q1. The name of the proven form.** This follows the RFC's Q20. With `at` as the name, the
   proven read is `at_u32_be`. Is that clear, or does it need a different pattern?
-- **B-Q2. Owners without trait objects.** How does `Bytes::from_owner` store an owner of any type
-  and drop it later? A function pointer field is one way. A type-erasing language feature is
-  another.
+- **B-Q2. A generic function as a value.** `Bytes::from_owner` stores its owner without the type,
+  as `core::ops` stores a closure: a pointer to the owner and a function pointer that drops it
+  (B5). Vx has the function pointer types for this. The gap is smaller: inside
+  `fn from_owner<T>()`, the value `drop_owner<T>` gives `E2001 Undefined variable 'drop_owner<T>'`.
+  So the function cannot store a drop function for its own `T`. Should the language let a
+  generic function, with its type arguments, be a value? Until it does, `from_owner` waits.
 - **B-Q3. One module or two.** Should the traits live in `core::slice` instead of a new
   `core::bytes`, to keep the number of modules small?
 - **B-Q4. `Bytes` on a device.** If `Slice` carries a memory space (RFC Q1), should `Bytes` carry
