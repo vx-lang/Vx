@@ -10,16 +10,16 @@ solver must be the answer of z3, and vxc and z3 must accept the values of each `
 
 ## Make a new sample
 
-`VX_SOLVER_QUERIES=<folder>` makes vxc write each query of the prover to `<folder>/<hash>.smt2`.
-It also adds one line for each call to `<folder>/calls.txt`: the hash, the answer of z3, and the
-microseconds that z3 took. With `VX_SOLVER=both`, the line also has the answer of the solver
-written in Vx and its microseconds. Its answer is `rejected` when it does not pass the check of
-vxc. With `VX_SOLVER=vx`, the solver written in Vx answers each query, so make the sample without
-it. A script then copies a sample of the `QF_LIA` queries to this folder,
-and a sample of the `QF_NIA` queries to its folder `nonlinear/`:
+`VX_SOLVER_QUERIES=<folder>` makes vxc write each query of the prover to `<folder>/<hash>.smt2`. It
+also adds one line for each call to `<folder>/calls.txt`: the hash, the answer of the solver, and
+the microseconds that it took. With `VX_SOLVER=both`, the line has the answer of z3 and its
+microseconds, and then those of the solver written in Vx. That answer is `rejected` when it does not
+pass the check of vxc. The first line of each query file is the answer of z3 with `VX_SOLVER=z3` or
+`both`, so make the sample with `VX_SOLVER=z3`. A script then copies a sample of the `QF_LIA`
+queries to this folder, and a sample of the `QF_NIA` queries to its folder `nonlinear/`:
 
 ```bash
-VX_SOLVER_QUERIES=/tmp/queries cargo test
+VX_SOLVER=z3 VX_SOLVER_QUERIES=/tmp/queries cargo test
 python3 scripts/tools/sample_solver_queries.py /tmp/queries tests/solver/queries
 python3 scripts/tools/sample_solver_queries.py /tmp/queries tests/solver/queries/nonlinear \
     --logic QF_NIA --per-answer 10

@@ -6,8 +6,8 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// With VX_SOLVER=vx, the prover sends each query of a contract to the solver written in Vx, and
-// vxc checks each answer. The queries are linear (QF_LIA), or nonlinear (QF_NIA) when a contract
+// The prover sends each query of a contract to the solver written in Vx, the default, and vxc
+// checks each answer. VX_SOLVER=z3 chooses z3. The queries are linear (QF_LIA), or nonlinear (QF_NIA) when a contract
 // multiplies or divides two unknown values. The errors are the errors that z3 gives. A library
 // that gives a false answer proves nothing.
 //
@@ -84,20 +84,24 @@ fn library() -> PathBuf {
 }
 
 /// Checks `PROGRAM` with the solver `solver` and the library `lib`, and writes each query of the
-/// prover to `queries`. Returns the errors and warnings that vxc printed.
+/// prover to `queries`. An empty `solver` leaves VX_SOLVER unset. Returns the errors and warnings
+/// that vxc printed.
 fn check(dir: &Path, solver: &str, lib: &Path, queries: &Path) -> Vec<String> {
     let program = dir.join("contracts.vx");
     std::fs::write(&program, PROGRAM).expect("failed to write the program");
-    let out = Command::new(env!("CARGO_BIN_EXE_vxc"))
-        .current_dir(PathBuf::from(env!("CARGO_MANIFEST_DIR")))
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_vxc"));
+    cmd.current_dir(PathBuf::from(env!("CARGO_MANIFEST_DIR")))
         .arg(&program)
         .arg("--action")
         .arg("emit-mlir")
-        .env("VX_SOLVER", solver)
         .env("VX_SOLVER_LIB", lib)
-        .env("VX_SOLVER_QUERIES", queries)
-        .output()
-        .expect("failed to run vxc");
+        .env("VX_SOLVER_QUERIES", queries);
+    if solver.is_empty() {
+        cmd.env_remove("VX_SOLVER");
+    } else {
+        cmd.env("VX_SOLVER", solver);
+    }
+    let out = cmd.output().expect("failed to run vxc");
     let printed =
         String::from_utf8_lossy(&out.stderr).into_owned() + &String::from_utf8_lossy(&out.stdout);
     printed
@@ -287,5 +291,23 @@ fn both_solvers_give_the_errors_of_z3_and_report_a_false_answer() {
         reports.contains("the prover did not pass the check of vxc")
             && reports.contains("(assert "),
         "{reports}"
+    );
+}
+
+#[test]
+fn the_vx_solver_is_the_default() {
+    // With no VX_SOLVER, each query goes to the solver written in Vx, with a proof for each
+    // `unsat`, and the errors are those of VX_SOLVER=vx.
+    let dir = tempfile::tempdir().expect("failed to make a folder");
+    let lib = library();
+    let from_vx = check(dir.path(), "vx", &lib, &dir.path().join("vx"));
+    let by_default = check(dir.path(), "", &lib, &dir.path().join("default"));
+    assert_eq!(by_default, from_vx);
+    let sent = headers(&dir.path().join("default"));
+    assert!(sent.len() >= 5, "{sent:#?}");
+    assert!(
+        sent.iter()
+            .all(|h| h.starts_with("(set-option :produce-proofs true)")),
+        "{sent:#?}"
     );
 }

@@ -188,14 +188,15 @@ each use of the type will get the invariant as a fact
 
 ## What checks these
 
-Conditions are discharged by an SMT solver — z3 — at compile time. If the prover cannot show a
-condition holds, compilation fails with a diagnostic in the `E8xxx` range rather than the program
-being allowed through.
+Conditions are discharged by an SMT solver at compile time: the solver written in Vx, or z3 with
+`VX_SOLVER=z3`. vxc checks each answer of the solver written in Vx before it uses it. If the prover
+cannot show a condition holds, compilation fails with a diagnostic in the `E8xxx` range rather than
+the program being allowed through.
 
 This means two things worth understanding:
 
-- **z3 must be installed** for contracts to be checked. The build instructions in
-  [Building from source](building.md) cover it.
+- **The solver must be there** for contracts to be checked. A release has it. In a source
+  checkout, [Getting started](getting-started.md#the-solver) says how to build it.
 - **The prover can fail to prove something true.** A condition it cannot discharge is reported, not
   assumed. If you hit that, the usual fix is to state an intermediate fact the prover needs, rather
   than to remove the contract.
