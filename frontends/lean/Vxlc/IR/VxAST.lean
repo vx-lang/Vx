@@ -95,6 +95,36 @@ inductive Lit where
   | bool (value : Bool)
   deriving BEq, Repr
 
+/-- The elements of a tuple. A Vx tuple has 2 to 6 elements, so there is one constructor for
+each size, and a tuple of another size cannot be built. -/
+inductive Tuple (α : Type) where
+  | two (a b : α)
+  | three (a b c : α)
+  | four (a b c d : α)
+  | five (a b c d e : α)
+  | six (a b c d e f : α)
+  deriving BEq, Repr
+
+namespace Tuple
+
+def elems : Tuple α → List α
+  | .two a b => [a, b]
+  | .three a b c => [a, b, c]
+  | .four a b c d => [a, b, c, d]
+  | .five a b c d e => [a, b, c, d, e]
+  | .six a b c d e f => [a, b, c, d, e, f]
+
+/-- The tuple of `xs`, or `none` when Vx has no tuple of that size. -/
+def of? : List α → Option (Tuple α)
+  | [a, b] => some (.two a b)
+  | [a, b, c] => some (.three a b c)
+  | [a, b, c, d] => some (.four a b c d)
+  | [a, b, c, d, e] => some (.five a b c d e)
+  | [a, b, c, d, e, f] => some (.six a b c d e f)
+  | _ => none
+
+end Tuple
+
 /-- A Vx type. -/
 inductive Ty where
   | int (t : IntTy)
@@ -104,7 +134,7 @@ inductive Ty where
   A struct or an enum that vxlc declares has none. -/
   | named (name : Ident) (args : List Ty)
   | ref (mutable : Bool) (target : Ty)
-  | tuple (elems : List Ty)
+  | tuple (elems : Tuple Ty)
   deriving BEq, Repr
 
 /-- What a function returns. `void` and `!` are not types of a value, so they are only here. -/
@@ -135,7 +165,7 @@ inductive Expr where
   | call (fn : Ident) (args : List Expr)
   | field (base : Expr) (name : Ident)
   | tupleField (base : Expr) (index : Nat)
-  | tuple (elems : List Expr)
+  | tuple (elems : Tuple Expr)
   /-- `Name { field : value, .. }`, for a struct that vxlc declares. -/
   | structLit (name : Ident) (fields : List (Ident × Expr))
   /-- `Enum<args>::Variant(values)`. `typeArgs` are for a library enum such as `Option<u64>`. -/
@@ -180,12 +210,18 @@ inductive Stream where
   | stdout | stderr
   deriving BEq, Repr
 
+/-- A value that a pattern can test. Vx has no float pattern, so a float is compared with `==`. -/
+inductive PatLit where
+  | int (lit : IntLit)
+  | bool (value : Bool)
+  deriving BEq, Repr
+
 /-- A pattern of a `match` arm. -/
 inductive Pattern where
   | wildcard
   | bind (name : Ident)
-  | lit (l : Lit)
-  | tuple (elems : List Pattern)
+  | lit (l : PatLit)
+  | tuple (elems : Tuple Pattern)
   | variant (enumName : Ident) (typeArgs : List Ty) (variant : Ident) (fields : List Pattern)
   deriving BEq, Repr
 

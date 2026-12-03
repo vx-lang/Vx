@@ -34,6 +34,12 @@ def printLit : Lit → String
   | .f64 bits => s!"f64::from_bits({bits.toNat}u64)"
   | .bool b => if b then "true" else "false"
 
+/-- A pattern cannot hold parentheses or arithmetic, but it reads `-` and the digits as one
+value. So `-9223372036854775808i64` is a valid pattern, though it is not a valid expression. -/
+def printPatLit : PatLit → String
+  | .int l => if l.value ≥ 0 then s!"{l.value}{l.ty.name}" else s!"-{-l.value}{l.ty.name}"
+  | .bool b => if b then "true" else "false"
+
 def printUnOp : UnOp → String
   | .neg => "-" | .not => "!"
 
@@ -51,9 +57,7 @@ partial def printTy : Ty → String
   | .named n [] => n.name
   | .named n args => s!"{n.name}<{sepBy ", " (args.map printTy)}>"
   | .ref m t => (if m then "&mut " else "&") ++ printTy t
-  -- A tuple of one element needs its comma: `(u64,)`.
-  | .tuple [t] => s!"({printTy t},)"
-  | .tuple ts => s!"({sepBy ", " (ts.map printTy)})"
+  | .tuple ts => s!"({sepBy ", " (ts.elems.map printTy)})"
 
 def printRetTy : RetTy → String
   | .value t => printTy t
@@ -76,8 +80,7 @@ partial def printExpr : Expr → String
   -- `t.0.1` would read as `t.` and the float `0.1`, so the inner field gets parentheses.
   | .tupleField e@(.tupleField _ _) i => s!"({printExpr e}).{i}"
   | .tupleField e i => s!"{printExpr e}.{i}"
-  | .tuple [e] => s!"({printExpr e},)"
-  | .tuple es => s!"({sepBy ", " (es.map printExpr)})"
+  | .tuple es => s!"({sepBy ", " (es.elems.map printExpr)})"
   -- In parentheses, because a struct literal right before a block reads as a name and a block.
   | .structLit n fields =>
     s!"({n.name} \{ {sepBy ", " (fields.map fun (f, e) => s!"{f.name} : {printExpr e}")} })"
@@ -96,9 +99,8 @@ partial def printPlace : Place → String
 partial def printPattern : Pattern → String
   | .wildcard => "_"
   | .bind n => n.name
-  | .lit l => printLit l
-  | .tuple [p] => s!"({printPattern p},)"
-  | .tuple ps => s!"({sepBy ", " (ps.map printPattern)})"
+  | .lit l => printPatLit l
+  | .tuple ps => s!"({sepBy ", " (ps.elems.map printPattern)})"
   | .variant e args v [] => s!"{typePrefix e args}::{v.name}"
   | .variant e args v ps =>
     s!"{typePrefix e args}::{v.name}({sepBy ", " (ps.map printPattern)})"
@@ -193,14 +195,10 @@ partial def exprUsesFloat : Expr → Bool
   | .lit _ | .var _ => false
   | .unary _ e | .cast e _ | .field e _ | .tupleField e _ | .ref _ e | .deref e => exprUsesFloat e
   | .binary _ a b => exprUsesFloat a || exprUsesFloat b
-  | .call _ args | .tuple args | .variant _ _ _ args => args.any exprUsesFloat
+  | .call _ args | .variant _ _ _ args => args.any exprUsesFloat
+  | .tuple t => t.elems.any exprUsesFloat
   | .structLit _ fields => fields.any (exprUsesFloat ·.2)
   | .ifElse c t e => exprUsesFloat c || exprUsesFloat t || exprUsesFloat e
-
-partial def patternUsesFloat : Pattern → Bool
-  | .lit (.f32 _) | .lit (.f64 _) => true
-  | .wildcard | .bind _ | .lit _ => false
-  | .tuple ps | .variant _ _ _ ps => ps.any patternUsesFloat
 
 partial def stmtUsesFloat : Stmt → Bool
   | .letDecl _ _ _ e | .assign _ e | .expr e | .ret (some e) => exprUsesFloat e
@@ -209,7 +207,7 @@ partial def stmtUsesFloat : Stmt → Bool
   | .whileLoop c b => exprUsesFloat c || b.any stmtUsesFloat
   | .loop b => b.any stmtUsesFloat
   | .matchOn e arms =>
-    exprUsesFloat e || arms.any fun (p, b) => patternUsesFloat p || b.any stmtUsesFloat
+    exprUsesFloat e || arms.any fun (_, b) => b.any stmtUsesFloat
   | .print _ _ parts => parts.any fun
     | .value e => exprUsesFloat e
     | .text _ => false

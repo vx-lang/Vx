@@ -73,12 +73,11 @@ def step(what, args, cwd=None, env=None):
 
 
 def run_program(program):
-    """Run a program. Answers its standard output, its standard error and its exit code."""
+    """Run a program. Answers its standard output, its standard error and its exit code. The
+    output stays bytes: text mode turns "\\r\\n" into "\\n", and the test would miss that change."""
     env = dict(os.environ, LEAN_BACKTRACE="0")
     try:
-        done = subprocess.run(
-            [str(program)], capture_output=True, text=True, timeout=RUN_SECONDS, env=env
-        )
+        done = subprocess.run([str(program)], capture_output=True, timeout=RUN_SECONDS, env=env)
     except subprocess.TimeoutExpired:
         raise Failure(f"{program} ran longer than {RUN_SECONDS} seconds")
     return done.stdout, done.stderr, done.returncode
