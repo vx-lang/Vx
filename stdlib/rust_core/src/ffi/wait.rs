@@ -1943,17 +1943,21 @@ mod tests {
         assert!(parked, "a task in a callback counted as blocked twice");
     }
 
+    // A precise reading before and after the coarse one. The thread can stop between two
+    // readings, so the test checks the lag against the reading before, and "ahead" against the
+    // reading after.
     #[test]
     fn the_coarse_clock_is_never_ahead_and_never_behind_by_more_than_its_lag() {
         for _ in 0..100_000 {
+            let before = vx_clock_ns();
             let coarse = coarse_clock_ns();
-            let precise = vx_clock_ns();
+            let after = vx_clock_ns();
             assert!(coarse >= 0, "the coarse clock is below 0");
-            assert!(coarse <= precise, "the coarse clock is ahead");
+            assert!(coarse <= after, "the coarse clock is ahead");
             assert!(
-                precise - coarse <= clock::coarse_lag_ns(),
+                before - coarse <= clock::coarse_lag_ns(),
                 "the coarse clock is {} ns behind",
-                precise - coarse
+                before - coarse
             );
         }
     }
