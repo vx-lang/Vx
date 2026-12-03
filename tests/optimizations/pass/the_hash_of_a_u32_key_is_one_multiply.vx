@@ -6,7 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 // The hash of a `u32` key, as `HashMap` makes it, is one multiply with a 128-bit product and no
-// calls. `FoldHasher::write_u32` places the 4 bytes directly into the buffer when room remains.
+// calls.
 //
 // RUN: vxc %s -O3 --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | opt -passes='default<O3>' -S | FileCheck %s
 // CHECK-LABEL: define {{.*}} @hash_of(

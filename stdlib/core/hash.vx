@@ -246,12 +246,13 @@ impl Hasher for FoldHasher {
   }
 
   fn finish(self : &FoldHasher) -> u64 {
-    // The top byte holds `count ^ 8`, which the at most 7 leftover bytes never reach.
-    // This makes `tail` zero for an 8-byte key, while 0 bytes and 8 zero bytes still hash differently.
+    // The top byte holds `count ^ 8`, which the at most 7 leftover bytes never reach. An 8-byte
+    // key then has a zero tail and multiplies directly by `self.fold`, while shorter inputs XOR a
+    // nonzero tail into `self.fold` so they do not collide with any 8-byte word.
     let tail = self.buf ^ (((self.count ^ 8u64) & 255u64) << 56u64);
     if self.has_word {
       return folded_multiply(self.acc ^ self.word, self.fold ^ tail);
     }
-    return folded_multiply(self.acc ^ tail, self.fold);
+    return folded_multiply(self.acc, self.fold ^ tail);
   }
 }

@@ -13,13 +13,13 @@
 //   bytes that are not mixed in yet.
 // - u32s: writing a `u32` hashes the same as writing its 4 bytes, lowest first, after 0, 3, 4,
 //   and 5 bytes, including when another byte follows.
-// - lengths: "a" and "a" then a 0 byte hash differently, and 0 bytes hashes differently from
-//   `0u64`, because the count of bytes is mixed in.
+// - lengths: "a" and "a" then a 0 byte hash differently, and 0 bytes and "a" hash differently
+//   from 8-byte words that carry the same encoded tail bytes.
 // - seeds: the same bytes with other seeds give another hash.
 // - maps: two maps of the same 1000 keys have different random seeds, so their keys come out in
 //   a different order. The two orders are the same with a chance of about 1 in 1000!.
 //
-// EXPECT: products 1 18446744073709551615 18446744073709551615 2528527714576915378 | words true true | u32s true true true true | lengths true true | seeds true | maps true
+// EXPECT: products 1 18446744073709551615 18446744073709551615 2528527714576915378 | words true true | u32s true true true true | lengths true true true true | seeds true | maps true
 
 import core::hash;
 import core::hash::traits;
@@ -108,10 +108,18 @@ fn main() -> i32 {
   let empty = FoldHasher::with_seeds(5u64, 7u64);
   let mut zero_word = FoldHasher::with_seeds(5u64, 7u64);
   let _z = zero_word.write_u64(0u64);
+  let mut tag0_word = FoldHasher::with_seeds(5u64, 7u64);
+  let _t0w = tag0_word.write_u64(8u64 << 56u64);
+  let mut tag1_word = FoldHasher::with_seeds(5u64, 7u64);
+  let _t1w = tag1_word.write_u64((9u64 << 56u64) | 97u64);
   print!(" | lengths ");
   print(hash_bytes(5u64, 7u64, &a) != hash_bytes(5u64, 7u64, &a0));
   print!(" ");
   print(empty.finish() != zero_word.finish());
+  print!(" ");
+  print(empty.finish() != tag0_word.finish());
+  print!(" ");
+  print(hash_bytes(5u64, 7u64, &a) != tag1_word.finish());
   print!(" | seeds ");
   print(hash_bytes(5u64, 7u64, &a) != hash_bytes(6u64, 7u64, &a));
 
