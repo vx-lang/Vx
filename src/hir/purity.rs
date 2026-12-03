@@ -26,9 +26,9 @@
 
 use crate::hir::provenance::Decls;
 use crate::symbol::Symbol;
-use crate::syntax::{Expr, Function, Statement};
+use crate::syntax::{ElementType, Expr, Function, Statement};
 use crate::syntax::{LetDeclStmt, Type};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Whether every parameter of `f` is a value that cannot reach memory, and its result is one
 /// too. A type parameter counts as reaching memory: at this point nothing says what it becomes.
@@ -55,12 +55,69 @@ pub fn writes_only_its_frame(
     if f.body.is_empty() || !signature_is_pure(f, decls) {
         return false;
     }
+    // A method call on a parameter of scalar type, such as `x.exp()`, is a call that the
+    // compiler already trusts. A `let` of the same name anywhere in the body may hide the
+    // parameter, so the whole body is scanned first: `let_names`.
+    let mut scalar_params: HashMap<&str, &str> = HashMap::new();
+    for (name, ty) in &f.params {
+        let Type::Scalar(element) = ty else {
+            continue;
+        };
+        let ty_name = match element {
+            ElementType::F32 => "f32",
+            ElementType::F64 => "f64",
+            ElementType::F16 => "f16",
+            ElementType::BF16 => "bf16",
+            _ => continue,
+        };
+        scalar_params.insert(name.as_ref(), ty_name);
+    }
+    let mut let_names = HashSet::new();
+    collect_let_names(&f.body, &mut let_names);
     let walk = Walk {
         decls,
         callee_pure,
         inside_unsafe: false,
+        scalar_params: &scalar_params,
+        let_names: &let_names,
     };
     walk.stmts(&f.body)
+}
+
+/// The names that `stmts` declares with `let`, at any depth. A `let` inside a loop body or a
+/// block inside an expression hides a parameter of the same name, and then `x.exp()` may be a
+/// call to a user method.
+fn collect_let_names(stmts: &[Statement], names: &mut HashSet<String>) {
+    for s in stmts {
+        match s {
+            Statement::LetDecl(l) => {
+                names.insert(l.name.to_string());
+            }
+            Statement::ForLoop(f) => collect_let_names(&f.body, names),
+            Statement::Loop(l) => collect_let_names(&l.body, names),
+            _ => {}
+        }
+    }
+    // Every block held by an expression has its own `Vec<Statement>`: the two arms of an `if`,
+    // a `match` arm, and the blocks of `unsafe`, `comptime`, `spawn on`, and a task.
+    crate::syntax::visit_exprs(stmts, &mut |e| match e {
+        Expr::If(i) => {
+            collect_let_names(&i.then_block, names);
+            if let Some(b) = &i.else_block {
+                collect_let_names(b, names);
+            }
+        }
+        Expr::Match(m) => {
+            for arm in &m.arms {
+                collect_let_names(&arm.body, names);
+            }
+        }
+        Expr::UnsafeBlock(b) => collect_let_names(&b.stmts, names),
+        Expr::ComptimeBlock(b) => collect_let_names(&b.stmts, names),
+        Expr::SpawnOn(b) => collect_let_names(&b.stmts, names),
+        Expr::TaskBlock(b) => collect_let_names(&b.stmts, names),
+        _ => {}
+    });
 }
 
 /// The declarations that an `mlir!` block names as its input types, checked as text: a block
@@ -75,6 +132,12 @@ struct Walk<'a> {
     callee_pure: &'a dyn Fn(&str) -> bool,
     /// Inside an `unsafe { }` block, where an `mlir!` block may do anything the program says.
     inside_unsafe: bool,
+    /// The parameters of the walked function whose declared type is `f32`, `f64`, `f16` or
+    /// `bf16`, by name, with the type written as the compiler names it in an intrinsic.
+    scalar_params: &'a HashMap<&'a str, &'a str>,
+    /// Every name that the walked function's body declares with `let`, at any depth. One of
+    /// these hides a parameter of the same name.
+    let_names: &'a HashSet<String>,
 }
 
 impl Walk<'_> {
@@ -125,6 +188,25 @@ impl Walk<'_> {
 
     fn exprs(&self, es: &[Expr]) -> bool {
         es.iter().all(|e| self.expr(e))
+    }
+
+    /// Whether `m` is a call to a scalar method that the compiler already trusts, such as
+    /// `x.exp()`. The receiver must be a scalar parameter of the walked function, and no `let`
+    /// of the body may declare that name: a `let x = ..` makes `x` a different value, whose
+    /// `exp` may be a method the program wrote.
+    fn method_call_is_pure(&self, m: &crate::syntax::MethodCallExpr) -> bool {
+        let Expr::Identifier(id) = &*m.base else {
+            return false;
+        };
+        let Some(ty) = self.scalar_params.get(id.name.as_ref()) else {
+            return false;
+        };
+        if self.let_names.contains(id.name.as_ref()) {
+            return false;
+        }
+        crate::hir::check::parallel::parallel_pure_call(&format!("{ty}${}", m.method_name))
+            && self.expr(&m.base)
+            && self.exprs(&m.args)
     }
 
     fn expr(&self, e: &Expr) -> bool {
@@ -178,11 +260,12 @@ impl Walk<'_> {
                         .as_ref()
                         .is_none_or(|ty| !self.decls.reaches_memory(ty, 0))
             }
-            // A method call has not been rewritten into a call by name at the freeze point, so
-            // the walk cannot say which function it is. At the freeze point nothing that reads
-            // a body has run, so refusing here costs only precision.
-            Expr::MethodCall(_)
-            | Expr::Borrow(_)
+            // A method call has not been rewritten into a call by name at the freeze point. When
+            // the receiver is a parameter of scalar type and no `let` of the body hides that
+            // name, the method is one the compiler already trusts (`x.exp()` is `f32$exp`), and
+            // its arguments are pure, the call is pure. Anything else is left to a later pass.
+            Expr::MethodCall(m) => self.method_call_is_pure(m),
+            Expr::Borrow(_)
             | Expr::Dereference(_)
             | Expr::Transfer(_)
             | Expr::TransferPredicate(_)
@@ -327,6 +410,31 @@ mod tests {
         );
         // Writing an element of a local array is memory, not a plain name.
         assert!(!pure.contains("via_local"));
+    }
+
+    #[test]
+    fn a_scalar_method_call_on_a_parameter_counts() {
+        // The compiler already trusts `f32::exp`, and the walk needs no body of it: a helper
+        // that only applies it to its own `f32` parameter writes nothing a caller can see.
+        let pure = pure_names("fn exp_helper(x : f32) -> f32 { return x.exp(); }");
+        assert!(pure.contains("exp_helper"));
+    }
+
+    #[test]
+    fn a_scalar_method_call_on_a_derived_value_does_not_count() {
+        // The receiver is not the parameter itself, so a later pass has to say what it is.
+        let pure = pure_names("fn shift_helper(x : f32) -> f32 { return (0.0 - x).exp(); }");
+        assert!(!pure.contains("shift_helper"));
+    }
+
+    #[test]
+    fn a_let_that_hides_the_parameter_makes_the_method_unknown() {
+        // `x` here is `Other`, not the `f32` parameter, and its `exp` may be a user method.
+        let pure = pure_names(
+            "struct Other { n : f32 }
+             fn shadowing(x : f32) -> f32 { let x = Other { n : x }; return x.exp(); }",
+        );
+        assert!(!pure.contains("shadowing"));
     }
 
     #[test]
