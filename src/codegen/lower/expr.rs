@@ -1,5 +1,7 @@
 use super::*;
-use crate::codegen::generator::{is_any_memref, memref_in_cell, one_value_memref_element};
+use crate::codegen::generator::{
+    is_any_memref, memref_in_cell, one_value_memref_element, shaped_element,
+};
 use crate::syntax;
 use crate::syntax::*;
 use melior::ir::{
@@ -1296,18 +1298,16 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
             op,
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div
         ) {
+            let float = |t: Type<'c>| float_bits(t).is_some();
             let number = |t: Type<'c>| {
-                let s = t.to_string();
-                crate::mlir_ty::float_elem_of_mlir(&s).is_some()
-                    || s.strip_prefix('i')
-                        .is_some_and(|w| w.parse::<u32>().is_ok())
+                float(t)
+                    || melior::ir::r#type::IntegerType::try_from(t).is_ok_and(|i| i.is_signless())
             };
-            let float = |e: &str| crate::mlir_ty::float_elem_of_mlir(e).is_some();
-            let same_or_floats = |a: &str, b: &str| a == b || float(a) && float(b);
+            let same_or_floats = |a: Type<'c>, b: Type<'c>| a == b || float(a) && float(b);
             let mixed = match (tensor_elem(lhs_ty), tensor_elem(rhs_ty)) {
-                (Some(e), None) => number(rhs_ty) && same_or_floats(&e, &rhs_ty.to_string()),
-                (None, Some(e)) => number(lhs_ty) && same_or_floats(&lhs_ty.to_string(), &e),
-                (Some(a), Some(b)) => a != b && float(&a) && float(&b),
+                (Some(e), None) => number(rhs_ty) && same_or_floats(e, rhs_ty),
+                (None, Some(e)) => number(lhs_ty) && same_or_floats(lhs_ty, e),
+                (Some(a), Some(b)) => a != b && float(a) && float(b),
                 (None, None) => false,
             };
             if mixed {
@@ -1326,8 +1326,7 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
         // reads it as it is, so two operands that differ only in that layout need no cast.
         let same_but_layout = gen.is_memref(&lhs_ty)
             && gen.is_memref(&rhs_ty)
-            && without_strided_layout(&lhs_ty.to_string())
-                == without_strided_layout(&rhs_ty.to_string());
+            && without_strided_layout(lhs_ty) == without_strided_layout(rhs_ty);
 
         if lhs_ty != rhs_ty && op != &BinaryOp::MatMul && !same_but_layout {
             // Priority coercion: f64 > f32 > i64 > i32
@@ -1343,47 +1342,31 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
         }
 
         let is_memref = gen.is_memref(&lhs_ty) && gen.is_memref(&rhs_ty);
-
-        let mut is_matmul = false;
-        let mut lhs_parts = Vec::new();
-        let mut rhs_parts = Vec::new();
-        let lhs_ty_str = without_strided_layout(&lhs_ty.to_string());
-        let rhs_ty_str = without_strided_layout(&rhs_ty.to_string());
-
-        let lhs_inner = lhs_ty_str.replace("memref<", "").replace('>', "");
-        let rhs_inner = rhs_ty_str.replace("memref<", "").replace('>', "");
-
-        if is_memref {
-            lhs_parts = lhs_inner.split('x').collect();
-            rhs_parts = rhs_inner.split('x').collect();
-            is_matmul = if op == &BinaryOp::MatMul
-                && is_memref
-                && lhs_parts.len() == 3
-                && rhs_parts.len() == 3
-            {
-                let lhs_dim1 = lhs_parts[1];
-                let rhs_dim0 = rhs_parts[0];
-                lhs_dim1 == rhs_dim0 || lhs_dim1 == "?" || rhs_dim0 == "?"
-            } else {
-                false
-            };
-        }
+        // Each extent of each operand, `None` for one only known when the program runs.
+        let (lhs_dims, rhs_dims) = (memref_dims(lhs_ty), memref_dims(rhs_ty));
+        let is_matmul = op == &BinaryOp::MatMul
+            && is_memref
+            && lhs_dims.len() == 2
+            && rhs_dims.len() == 2
+            && (lhs_dims[1] == rhs_dims[0] || lhs_dims[1].is_none() || rhs_dims[0].is_none());
+        // The element type of both tensor operands.
+        let el_ty = shaped_element(lhs_ty).unwrap_or(lhs_ty);
 
         if is_matmul {
-            let m_str = lhs_parts[0];
-            let n_str = rhs_parts[1];
-            let el_ty_str = lhs_parts[2].split(',').next().unwrap().trim();
-
-            let out_ty_str = format!("memref<{}x{}x{}>", m_str, n_str, el_ty_str);
-            let out_ty = Type::parse(gen.context, &out_ty_str).ok_or_else(|| {
-                crate::codegen::lower::LowerError::ParseType("Type::parse failed".to_string())
-            })?;
+            let (m, n) = (lhs_dims[0], rhs_dims[1]);
+            let out_ty: Type = MemRefType::new(
+                el_ty,
+                &[m.unwrap_or(i64::MIN), n.unwrap_or(i64::MIN)],
+                None,
+                None,
+            )
+            .into();
 
             // Determine dynamic dimensions for alloc
             let mut alloc_operands = Vec::new();
             let index_ty = gen.index_ty;
 
-            if m_str == "?" {
+            if m.is_none() {
                 let m_idx_attr = IntegerAttribute::new(Type::index(gen.context), 0).into();
                 let cst_op = OperationBuilder::new("arith.constant", gen.loc())
                     .add_results(&[index_ty])
@@ -1398,7 +1381,7 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
                 alloc_operands.push(block.append_operation(dim_m_op).result(0)?.into());
             }
 
-            if n_str == "?" {
+            if n.is_none() {
                 let n_idx_attr = IntegerAttribute::new(Type::index(gen.context), 1).into();
                 let cst_op = OperationBuilder::new("arith.constant", gen.loc())
                     .add_results(&[index_ty])
@@ -1435,56 +1418,20 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
             };
 
             // Zero initialize the output buffer since matmul accumulates!
-            let zero_attr = if el_ty_str.starts_with('i') {
-                IntegerAttribute::new(
-                    Type::parse(gen.context, el_ty_str).ok_or_else(|| {
-                        crate::codegen::lower::LowerError::ParseType(
-                            "Type::parse failed".to_string(),
-                        )
-                    })?,
-                    0,
-                )
-                .into()
+            let zero_attr = if el_ty.is_integer() || el_ty.is_index() {
+                IntegerAttribute::new(el_ty, 0).into()
             } else {
-                FloatAttribute::new(
-                    gen.context,
-                    Type::parse(gen.context, el_ty_str).ok_or_else(|| {
-                        crate::codegen::lower::LowerError::ParseType(
-                            "Type::parse failed".to_string(),
-                        )
-                    })?,
-                    0.0,
-                )
-                .into()
+                FloatAttribute::new(gen.context, el_ty, 0.0).into()
             };
 
             let zero_op = OperationBuilder::new("arith.constant", gen.loc())
-                .add_results(&[Type::parse(gen.context, el_ty_str).ok_or_else(|| {
-                    crate::codegen::lower::LowerError::ParseType("Type::parse failed".to_string())
-                })?])
+                .add_results(&[el_ty])
                 .add_attributes(&[(Identifier::new(gen.context, "value"), zero_attr)])
                 .build()?;
             let zero_val = block.append_operation(zero_op).result(0)?.into();
 
             let region_fill = Region::new();
-            let block_fill = melior::ir::Block::new(&[
-                (
-                    Type::parse(gen.context, el_ty_str).ok_or_else(|| {
-                        crate::codegen::lower::LowerError::ParseType(
-                            "Type::parse failed".to_string(),
-                        )
-                    })?,
-                    gen.loc(),
-                ),
-                (
-                    Type::parse(gen.context, el_ty_str).ok_or_else(|| {
-                        crate::codegen::lower::LowerError::ParseType(
-                            "Type::parse failed".to_string(),
-                        )
-                    })?,
-                    gen.loc(),
-                ),
-            ]);
+            let block_fill = melior::ir::Block::new(&[(el_ty, gen.loc()), (el_ty, gen.loc())]);
             let yield_fill = OperationBuilder::new("linalg.yield", gen.loc())
                 .add_operands(&[block_fill
                     .argument(0)
@@ -1512,36 +1459,12 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
             // Execute linalg.matmul
             let region_matmul = Region::new();
             let block_matmul = melior::ir::Block::new(&[
-                (
-                    Type::parse(gen.context, el_ty_str).ok_or_else(|| {
-                        crate::codegen::lower::LowerError::ParseType(
-                            "Type::parse failed".to_string(),
-                        )
-                    })?,
-                    gen.loc(),
-                ),
-                (
-                    Type::parse(gen.context, el_ty_str).ok_or_else(|| {
-                        crate::codegen::lower::LowerError::ParseType(
-                            "Type::parse failed".to_string(),
-                        )
-                    })?,
-                    gen.loc(),
-                ),
-                (
-                    Type::parse(gen.context, el_ty_str).ok_or_else(|| {
-                        crate::codegen::lower::LowerError::ParseType(
-                            "Type::parse failed".to_string(),
-                        )
-                    })?,
-                    gen.loc(),
-                ),
+                (el_ty, gen.loc()),
+                (el_ty, gen.loc()),
+                (el_ty, gen.loc()),
             ]);
 
-            let is_float = el_ty_str.contains("f32")
-                || el_ty_str.contains("f64")
-                || el_ty_str.contains("f16")
-                || el_ty_str.contains("bf16");
+            let is_float = is_float_arith(el_ty);
             let mul_op_name = if is_float { "arith.mulf" } else { "arith.muli" };
             let add_op_name = if is_float { "arith.addf" } else { "arith.addi" };
 
@@ -1566,9 +1489,7 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
                         })?
                         .into(),
                 ])
-                .add_results(&[Type::parse(gen.context, el_ty_str).ok_or_else(|| {
-                    crate::codegen::lower::LowerError::ParseType("Type::parse failed".to_string())
-                })?])
+                .add_results(&[el_ty])
                 .build()?;
             let mul_val = block_matmul.append_operation(mul_op).result(0)?.into();
 
@@ -1585,9 +1506,7 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
                         .into(),
                     mul_val,
                 ])
-                .add_results(&[Type::parse(gen.context, el_ty_str).ok_or_else(|| {
-                    crate::codegen::lower::LowerError::ParseType("Type::parse failed".to_string())
-                })?])
+                .add_results(&[el_ty])
                 .build()?;
             let add_val = block_matmul.append_operation(add_op).result(0)?.into();
 
@@ -1610,18 +1529,13 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
             return Ok((out_val, out_ty, block));
         } else if is_memref {
             // Element-wise Linalg Lowering (Add, Sub, Mul, Div)
-            let out_ty = Type::parse(gen.context, &lhs_ty_str).ok_or_else(|| {
-                crate::codegen::lower::LowerError::ParseType("Type::parse failed".to_string())
-            })?;
+            let out_ty = without_strided_layout(lhs_ty);
 
             let mut alloc_operands = Vec::new();
             let index_ty = gen.index_ty;
 
-            let rank = lhs_parts.len() - 1; // Last part is element type
-            let el_ty_str = lhs_parts.last().unwrap();
-
-            for (i, dim_str) in lhs_parts.iter().take(rank).enumerate() {
-                if *dim_str == "?" {
+            for (i, dim) in lhs_dims.iter().enumerate() {
+                if dim.is_none() {
                     let idx_attr = IntegerAttribute::new(Type::index(gen.context), i as i64).into();
                     let cst_op = OperationBuilder::new("arith.constant", gen.loc())
                         .add_results(&[index_ty])
@@ -1676,38 +1590,14 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
                 }
             };
 
-            let is_float = el_ty_str.contains("f32")
-                || el_ty_str.contains("f64")
-                || el_ty_str.contains("f16")
-                || el_ty_str.contains("bf16");
+            let is_float = is_float_arith(el_ty);
             let arith_op_name = op.get_op_name(is_float, false);
 
             let region = Region::new();
             let block_inner = melior::ir::Block::new(&[
-                (
-                    Type::parse(gen.context, el_ty_str).ok_or_else(|| {
-                        crate::codegen::lower::LowerError::ParseType(
-                            "Type::parse failed".to_string(),
-                        )
-                    })?,
-                    gen.loc(),
-                ),
-                (
-                    Type::parse(gen.context, el_ty_str).ok_or_else(|| {
-                        crate::codegen::lower::LowerError::ParseType(
-                            "Type::parse failed".to_string(),
-                        )
-                    })?,
-                    gen.loc(),
-                ),
-                (
-                    Type::parse(gen.context, el_ty_str).ok_or_else(|| {
-                        crate::codegen::lower::LowerError::ParseType(
-                            "Type::parse failed".to_string(),
-                        )
-                    })?,
-                    gen.loc(),
-                ),
+                (el_ty, gen.loc()),
+                (el_ty, gen.loc()),
+                (el_ty, gen.loc()),
             ]);
 
             let arith_op = OperationBuilder::new(arith_op_name, gen.loc())
@@ -1731,9 +1621,7 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
                         })?
                         .into(),
                 ])
-                .add_results(&[Type::parse(gen.context, el_ty_str).ok_or_else(|| {
-                    crate::codegen::lower::LowerError::ParseType("Type::parse failed".to_string())
-                })?])
+                .add_results(&[el_ty])
                 .build()?;
 
             let arith_val = block_inner.append_operation(arith_op).result(0)?.into();
@@ -1758,11 +1646,9 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
             return Ok((out_val, out_ty, block));
         }
 
-        if lhs_ty != rhs_ty
-            && ((lhs_ty_str == "index" && rhs_ty_str == "i32")
-                || (lhs_ty_str == "i32" && rhs_ty_str == "index"))
-        {
-            if lhs_ty_str == "index" && rhs_ty_str == "i32" {
+        let i32_ty = gen.i32_ty;
+        if (lhs_ty.is_index() && rhs_ty == i32_ty) || (lhs_ty == i32_ty && rhs_ty.is_index()) {
+            if lhs_ty.is_index() {
                 let cast_op = OperationBuilder::new("arith.index_cast", gen.loc())
                     .add_operands(&[rhs_val])
                     .add_results(&[lhs_ty])
@@ -1778,10 +1664,7 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
             }
         }
 
-        let is_float = final_ty.to_string().contains("f32")
-            || final_ty.to_string().contains("f64")
-            || final_ty.to_string().contains("f16")
-            || final_ty.to_string().contains("bf16");
+        let is_float = is_float_arith(final_ty);
 
         // The checker recorded the operands' element type. An MLIR integer has no
         // sign, so this is the only thing that tells `/`, `%` and `>>` which form to use.
@@ -1837,9 +1720,6 @@ impl<'c> LowerToMelior<'c> for RelationalOpExpr {
         let (mut rhs_val, rhs_ty) = load_rank_zero(gen, &block, rhs_val, rhs_ty)?;
         gen.expected_type = prev_expected;
 
-        let _lhs_ty_str = lhs_ty.to_string();
-        let _rhs_ty_str = rhs_ty.to_string();
-
         let mut final_ty = lhs_ty;
 
         if lhs_ty != rhs_ty {
@@ -1850,10 +1730,7 @@ impl<'c> LowerToMelior<'c> for RelationalOpExpr {
             final_ty = lhs_ty;
         }
 
-        let is_float = final_ty.to_string().contains("f32")
-            || final_ty.to_string().contains("f64")
-            || final_ty.to_string().contains("f16")
-            || final_ty.to_string().contains("bf16");
+        let is_float = is_float_arith(final_ty);
 
         // `arith.cmpi` takes only integers. Two raw pointers compare their addresses, as
         // unsigned numbers.
@@ -1880,13 +1757,18 @@ impl<'c> LowerToMelior<'c> for RelationalOpExpr {
 
         let ret_ty = if let Some(pred_val) = op.get_predicate(is_float, is_unsigned) {
             // Two vectors compare lane by lane, so the result is a vector of `i1`.
-            let final_str = final_ty.to_string();
-            let i1_ty = match final_str
-                .strip_prefix("vector<")
-                .and_then(|r| r.split('x').next())
-            {
-                Some(lanes) => Type::parse(gen.context, &format!("vector<{lanes}xi1>"))
-                    .ok_or_else(|| LowerError::ParseType(final_str.clone()))?,
+            let i1_ty = match final_ty.is_vector().then_some(VectorType(final_ty)) {
+                Some(v) => {
+                    let lanes: Vec<u64> = (0..v.rank())
+                        .map(|d| match v.dim_size(d) {
+                            Ok(DimSize::Static(n)) => Ok(n),
+                            _ => Err(LowerError::from(format!(
+                                "a vector of unknown size: {final_ty}"
+                            ))),
+                        })
+                        .collect::<Result<_, _>>()?;
+                    Type::vector(&lanes, gen.i1_ty)
+                }
                 None => gen.i1_ty,
             };
             let i64_ty = gen.i64_ty;
@@ -1997,10 +1879,7 @@ impl<'c> LowerToMelior<'c> for syntax::UnaryOpExpr {
             }
             syntax::UnaryOp::Neg if gen.is_memref(&ty) => lower_tensor_negate(gen, block, val, ty),
             syntax::UnaryOp::Neg => {
-                let is_float = ty.to_string().contains("f32")
-                    || ty.to_string().contains("f64")
-                    || ty.to_string().contains("f16")
-                    || ty.to_string().contains("bf16");
+                let is_float = is_float_arith(ty);
                 if is_float {
                     let neg_op = OperationBuilder::new("arith.negf", gen.loc())
                         .add_operands(&[val])
@@ -6475,8 +6354,8 @@ impl<'c> LowerToMelior<'c> for syntax::expr::AsCastExpr {
             let (val, val_ty, block) = gen.generate_expr(&self.expr, block)?;
             // A tensor in memory: a new tensor of each element cast.
             if val_ty.is_mem_ref() {
-                let target = gen.lower_type(&self.target_ty)?.to_string();
-                return lower_tensor_cast(gen, block, val, val_ty, &target);
+                let target = gen.lower_type(&self.target_ty)?;
+                return lower_tensor_cast(gen, block, val, val_ty, target);
             }
             {
                 let d = dims[0]
@@ -7200,25 +7079,24 @@ fn tensor_from_field<'c>(
 
 /// The memref type `ty` with no `strided<..>` layout: the type of a new buffer of the same
 /// shape, element type and memory space.
-fn without_strided_layout(ty: &str) -> String {
-    let Some(at) = ty.find(", strided<") else {
-        return ty.to_string();
+fn without_strided_layout(ty: Type<'_>) -> Type<'_> {
+    let Ok(memref) = MemRefType::try_from(ty) else {
+        return ty;
     };
-    // The layout ends at the `>` that closes its `strided<`.
-    let mut depth = 0;
-    for (i, c) in ty[at + 2..].char_indices() {
-        match c {
-            '<' => depth += 1,
-            '>' => {
-                depth -= 1;
-                if depth == 0 {
-                    return format!("{}{}", &ty[..at], &ty[at + 2 + i + 1..]);
-                }
-            }
-            _ => {}
-        }
+    if !memref.layout().is_strided_layout() {
+        return ty;
     }
-    ty.to_string()
+    let shape = memref_shape(ty);
+    MemRefType::new(memref.element(), &shape, None, memref.memory_space()).into()
+}
+
+/// The extents of a memref type, with `ShapedType::kDynamic` for one only known when the
+/// program runs, as `MemRefType::new` takes them.
+fn memref_shape(ty: Type<'_>) -> Vec<i64> {
+    memref_dims(ty)
+        .iter()
+        .map(|d| d.unwrap_or(i64::MIN))
+        .collect()
 }
 
 /// A new tensor of the shape of `src`, with elements of type `out_elem`, or of the element type
@@ -7229,24 +7107,16 @@ fn alloc_like<'c>(
     block: melior::ir::BlockRef<'c, 'c>,
     src: Value<'c, 'c>,
     src_ty: Type<'c>,
-    out_elem: Option<&str>,
-) -> Result<(Value<'c, 'c>, Type<'c>, usize, String), LowerError> {
-    let src_str = src_ty.to_string();
-    let inner = src_str
-        .strip_prefix("memref<")
-        .and_then(|s| s.split([',', '>']).next())
-        .ok_or_else(|| {
-            format!("an element operation on something that is not a tensor: {src_str}")
-        })?;
-    let mut parts: Vec<&str> = inner.split('x').collect();
-    let elem = parts
-        .pop()
-        .ok_or_else(|| format!("a tensor with no element type: {src_str}"))?
-        .to_string();
+    out_elem: Option<Type<'c>>,
+) -> Result<(Value<'c, 'c>, Type<'c>, usize, Type<'c>), LowerError> {
+    let elem = MemRefType::try_from(src_ty)
+        .map_err(|_| format!("an element operation on something that is not a tensor: {src_ty}"))?
+        .element();
+    let dims = memref_dims(src_ty);
     let index_ty = Type::index(gen.context);
     let mut sizes = Vec::new();
-    for (k, d) in parts.iter().enumerate() {
-        if *d == "?" {
+    for (k, d) in dims.iter().enumerate() {
+        if d.is_none() {
             let attr = IntegerAttribute::new(index_ty, k as i64).into();
             let c = OperationBuilder::new("arith.constant", gen.loc())
                 .add_results(&[index_ty])
@@ -7260,10 +7130,8 @@ fn alloc_like<'c>(
             sizes.push(block.append_operation(dim).result(0)?.into());
         }
     }
-    let out_elem = out_elem.unwrap_or(&elem);
-    let shape: String = parts.iter().map(|d| format!("{d}x")).collect();
-    let out_ty = Type::parse(gen.context, &format!("memref<{shape}{out_elem}>"))
-        .ok_or_else(|| format!("a tensor with no memref type: {src_str}"))?;
+    let out_ty: Type =
+        MemRefType::new(out_elem.unwrap_or(elem), &memref_shape(src_ty), None, None).into();
     let alloc = OperationBuilder::new("memref.alloc", gen.loc())
         .add_operands(&sizes)
         .add_attributes(&[(
@@ -7273,7 +7141,7 @@ fn alloc_like<'c>(
         .add_results(&[out_ty])
         .build()?;
     let out: Value = block.append_operation(alloc).result(0)?.into();
-    Ok((out, out_ty, parts.len(), elem))
+    Ok((out, out_ty, dims.len(), elem))
 }
 
 /// A `linalg.generic` that writes each element of `out` from the same element of `src`. `body`
@@ -7320,11 +7188,33 @@ fn each_element<'c>(
 
 /// The element type of a tensor's memref type: `f16` in `memref<?xf16, strided<[1]>>`. `None` for
 /// a scalar, and for a memref with no dimensions or with memrefs in it.
-fn tensor_elem(ty: Type) -> Option<String> {
-    let s = ty.to_string();
-    let inner = s.strip_prefix("memref<")?.split([',', '>']).next()?;
-    let (dims, elem) = inner.rsplit_once('x')?;
-    (!dims.is_empty() && !elem.is_empty() && !inner.starts_with("memref")).then(|| elem.to_string())
+fn tensor_elem(ty: Type<'_>) -> Option<Type<'_>> {
+    let memref = MemRefType::try_from(ty).ok()?;
+    let elem = memref.element();
+    (memref.rank() > 0 && !is_any_memref(elem)).then_some(elem)
+}
+
+/// The width of a float that tensor arithmetic computes in: `f16`, `bf16`, `f32` or `f64`.
+/// `None` for any other type.
+fn float_bits(ty: Type<'_>) -> Option<u32> {
+    if ty.is_f16() || ty.is_bf16() {
+        Some(16)
+    } else if ty.is_f32() {
+        Some(32)
+    } else if ty.is_f64() {
+        Some(64)
+    } else {
+        None
+    }
+}
+
+/// Whether arithmetic on `ty` uses the float operations (`arith.addf`, not `arith.addi`):
+/// `ty`, or the element of a vector or a memref, is `f16`, `bf16`, `f32` or `f64`.
+fn is_float_arith(ty: Type<'_>) -> bool {
+    match shaped_element(ty) {
+        Some(elem) => is_float_arith(elem),
+        None => float_bits(ty).is_some(),
+    }
 }
 
 /// `t + s` or `s * t` for a tensor `t` and a scalar `s`, or `a - b` for tensors of two float
@@ -7338,24 +7228,17 @@ fn lower_mixed_tensor_operation<'c>(
     (lhs, lhs_ty): (Value<'c, 'c>, Type<'c>),
     (rhs, rhs_ty): (Value<'c, 'c>, Type<'c>),
 ) -> Result<(Value<'c, 'c>, Type<'c>, melior::ir::BlockRef<'c, 'c>), LowerError> {
-    let elem_of = |t: Type<'c>| tensor_elem(t).unwrap_or_else(|| t.to_string());
+    let elem_of = |t: Type<'c>| tensor_elem(t).unwrap_or(t);
     let (le, re) = (elem_of(lhs_ty), elem_of(rhs_ty));
-    let out_elem = if le == re {
-        le.clone()
-    } else {
-        "f32".to_string()
-    };
+    let out_elem = if le == re { le } else { gen.f32_ty };
     let (shape, shape_ty) = if tensor_elem(lhs_ty).is_some() {
         (lhs, lhs_ty)
     } else {
         (rhs, rhs_ty)
     };
-    let (out, out_ty, rank, _) = alloc_like(gen, block, shape, shape_ty, Some(&out_elem))?;
-    let parse =
-        |t: &str| Type::parse(gen.context, t).ok_or_else(|| LowerError::ParseType(t.to_string()));
-    let (l_el, r_el, o_el, f32_ty) = (parse(&le)?, parse(&re)?, parse(&out_elem)?, parse("f32")?);
-    let body = melior::ir::Block::new(&[(l_el, gen.loc()), (r_el, gen.loc()), (o_el, gen.loc())]);
-    let bits = |t: &str| crate::mlir_ty::float_elem_of_mlir(t).and_then(|e| e.bits());
+    let (out, out_ty, rank, _) = alloc_like(gen, block, shape, shape_ty, Some(out_elem))?;
+    let (o_el, f32_ty) = (out_elem, gen.f32_ty);
+    let body = melior::ir::Block::new(&[(le, gen.loc()), (re, gen.loc()), (o_el, gen.loc())]);
     let convert = |op: &str, ty: Type<'c>, v: Value<'c, '_>| -> Result<Value<'c, '_>, LowerError> {
         let op = OperationBuilder::new(op, gen.loc())
             .add_operands(&[v])
@@ -7364,10 +7247,10 @@ fn lower_mixed_tensor_operation<'c>(
         Ok(body.append_operation(op).result(0)?.into())
     };
     let mut operands = Vec::new();
-    for (k, elem) in [(0, &le), (1, &re)] {
+    for (k, elem) in [(0, le), (1, re)] {
         let x: Value = body.argument(k)?.into();
-        let x = match (bits(elem), bits(&out_elem)) {
-            _ if *elem == out_elem => x,
+        let x = match (float_bits(elem), float_bits(out_elem)) {
+            _ if elem == out_elem => x,
             (Some(from), Some(to)) if from < to => convert("arith.extf", o_el, x)?,
             (Some(from), Some(to)) if from > to => convert("arith.truncf", o_el, x)?,
             (Some(_), Some(_)) => convert("arith.truncf", o_el, convert("arith.extf", f32_ty, x)?)?,
@@ -7375,7 +7258,7 @@ fn lower_mixed_tensor_operation<'c>(
         };
         operands.push(x);
     }
-    let is_float = crate::mlir_ty::float_elem_of_mlir(&out_elem).is_some();
+    let is_float = float_bits(out_elem).is_some();
     let arith = OperationBuilder::new(op.get_op_name(is_float, false), gen.loc())
         .add_operands(&operands)
         .add_results(&[o_el])
@@ -7434,12 +7317,10 @@ fn lower_tensor_negate<'c>(
     src: Value<'c, 'c>,
     src_ty: Type<'c>,
 ) -> Result<(Value<'c, 'c>, Type<'c>, melior::ir::BlockRef<'c, 'c>), LowerError> {
-    let (out, out_ty, rank, elem) = alloc_like(gen, block, src, src_ty, None)?;
-    let el_ty =
-        Type::parse(gen.context, &elem).ok_or_else(|| format!("negation of a tensor of {elem}"))?;
+    let (out, out_ty, rank, el_ty) = alloc_like(gen, block, src, src_ty, None)?;
     let body = melior::ir::Block::new(&[(el_ty, gen.loc()), (el_ty, gen.loc())]);
     let x: Value = body.argument(0)?.into();
-    let negated: Value = if elem.starts_with('f') || elem == "bf16" {
+    let negated: Value = if el_ty.is_float() {
         let op = OperationBuilder::new("arith.negf", gen.loc())
             .add_operands(&[x])
             .add_results(&[el_ty])
@@ -7476,17 +7357,14 @@ fn lower_tensor_cast<'c>(
     block: melior::ir::BlockRef<'c, 'c>,
     src: Value<'c, 'c>,
     src_ty: Type<'c>,
-    target: &str,
+    target: Type<'c>,
 ) -> Result<(Value<'c, 'c>, Type<'c>, melior::ir::BlockRef<'c, 'c>), LowerError> {
     let (out, out_ty, rank, elem) = alloc_like(gen, block, src, src_ty, Some(target))?;
-    let bits = |t: &str| crate::mlir_ty::float_elem_of_mlir(t).and_then(|e| e.bits());
     let (src_bits, dst_bits) = (
-        bits(&elem).ok_or_else(|| format!("a cast of a tensor of {elem}"))?,
-        bits(target).ok_or_else(|| format!("a cast to a tensor of {target}"))?,
+        float_bits(elem).ok_or_else(|| format!("a cast of a tensor of {elem}"))?,
+        float_bits(target).ok_or_else(|| format!("a cast to a tensor of {target}"))?,
     );
-    let parse =
-        |t: &str| Type::parse(gen.context, t).ok_or_else(|| LowerError::ParseType(t.to_string()));
-    let (from, to, f32_ty) = (parse(&elem)?, parse(target)?, parse("f32")?);
+    let (from, to, f32_ty) = (elem, target, gen.f32_ty);
     let body = melior::ir::Block::new(&[(from, gen.loc()), (to, gen.loc())]);
     let mut x: Value = body.argument(0)?.into();
     let convert = |op: &str, ty: Type<'c>, v: Value<'c, '_>| -> Result<Value<'c, '_>, LowerError> {

@@ -346,6 +346,12 @@ pub(crate) fn one_value_memref_element(ty: Type<'_>) -> Option<Type<'_>> {
     (memref.rank() == 0).then(|| memref.element())
 }
 
+/// The element type of a vector, a tensor or a memref. `None` for any other type.
+pub(crate) fn shaped_element(ty: Type<'_>) -> Option<Type<'_>> {
+    ty.is_shaped()
+        .then(|| unsafe { Type::from_raw(mlir_sys::mlirShapedTypeGetElementType(ty.to_raw())) })
+}
+
 /// The memref in a cell, `memref<memref<A>>`: the type a reference to a tensor has.
 pub(crate) fn memref_in_cell(ty: Type<'_>) -> Option<Type<'_>> {
     one_value_memref_element(ty).filter(|inner| is_any_memref(*inner))
