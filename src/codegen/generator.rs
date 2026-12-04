@@ -1490,9 +1490,8 @@ impl<'c> MeliorGenerator<'c> {
         let mut seen_externs = std::collections::HashSet::new();
         let mut unique_externs = Vec::new();
         for ext in all_externs {
-            // The name alone is the key. *mut u8 and *mut i8 are one C pointer type, but
-            // they used to give two keys and two declarations of the same symbol. Types come
-            // from self.functions.get(name). E3072 refuses declarations whose C types differ.
+            // The name alone is the key, because *mut u8 and *mut i8 are one C pointer type.
+            // Types come from self.functions.get(name). E3072 refuses declarations whose C types differ.
             if seen_externs.insert(ext.name.clone()) {
                 unique_externs.push(ext);
             }
