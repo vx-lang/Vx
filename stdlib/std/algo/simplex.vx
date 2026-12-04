@@ -1,0 +1,1579 @@
+//===- simplex.vx - Vx Compiler --------------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Linear arithmetic over the rationals, with exact numbers. It is the simplex method of Dutertre
+// and de Moura, "A Fast Linear-Arithmetic Solver for DPLL(T)" (CAV 2006), which Yices and z3 also
+// use. Section 3.3 of docs/discussions/a_solver_written_in_vx_that_replaces_z3.md gives the design.
+//
+// A caller adds variables, names each linear sum with `add_row`, and puts bounds on variables.
+// `check` finds values inside each bound, or a Farkas certificate: a weight for each of some
+// bounds, so that the weighted sum of those bounds says `0 <= c` for a `c` below zero.
+//
+// Some variables can be integers. Then `check` searches with branch-and-bound and Gomory cuts, and
+// its certificate is a tree of Farkas certificates. Section 3.4 of the design gives the plan.
+//===----------------------------------------------------------------------===//
+
+import core::clone;
+import core::cmp;
+import core::option;
+import core::panic;
+import std::algo::sat;
+import std::bigint;
+import std::vec;
+
+/// The number `c + k * d`, where `d` stands for a positive number as small as the bounds need. A
+/// strict bound `x < c` is the bound `x <= c - d`, so each bound is a `<=` or a `>=`.
+struct Delta {
+  c : Rational,
+  k : Rational,
+}
+
+impl Delta {
+  fn zero() -> Delta {
+    return Delta {
+      c : Rational::zero(), k : Rational::zero()
+    };
+  }
+
+  fn add(self : &Delta, other : &Delta) -> Delta {
+    return Delta {
+      c : self.c.add(&other.c), k : self.k.add(&other.k)
+    };
+  }
+
+  fn sub(self : &Delta, other : &Delta) -> Delta {
+    return Delta {
+      c : self.c.sub(&other.c), k : self.k.sub(&other.k)
+    };
+  }
+
+  // `a * self`.
+  fn scale(self : &Delta, a : &Rational) -> Delta {
+    return Delta {
+      c : self.c.mul(a), k : self.k.mul(a)
+    };
+  }
+
+  // Whether `self < other` for each small enough `d`.
+  fn lt(self : &Delta, other : &Delta) -> bool {
+    match self.c.cmp(&other.c) {
+      Ordering::Less => {
+        return true;
+      },
+      Ordering::Greater => {
+        return false;
+      },
+      Ordering::Equal => {
+        return self.k.cmp(&other.k) == Ordering::Less;
+      }
+    }
+  }
+}
+
+impl Clone for Delta {
+  fn clone(self : &Delta) -> Delta {
+    return Delta {
+      c : self.c.clone(), k : self.k.clone()
+    };
+  }
+}
+
+// What `explore` found at a node of the search.
+const FOUND_SAT : i32 = 0;
+const FOUND_LEAF : i32 = 1;
+const FOUND_SPLIT : i32 = 2;
+const FOUND_UNKNOWN : i32 = 3;
+
+// The reason of a bound that a branch of the search added, at split node `n`. The reasons of the
+// caller are 0 or more, and -1 means no bound, so these are -2 and below.
+fn branch_reason(n : i32) -> i32 {
+  return -2 - n;
+}
+
+fn exact(b : &Rational) -> Delta {
+  return Delta {
+    c : b.clone(), k : Rational::zero()
+  };
+}
+
+// The largest `g` for which `a / g` and `b / g` are both integers. It is zero only when `a` and `b`
+// are both zero.
+fn gcd_of(a : &Rational, b : &Rational) -> Rational {
+  let top = a.numerator().mul(&b.denominator()).gcd(&b.numerator().mul(&a.denominator()));
+  return Rational::new(&top, &a.denominator().mul(&b.denominator()));
+}
+
+// The largest multiple of `step` at most `b`, or below `b` when `strict`.
+fn round_down(b : &Rational, step : &Rational, strict : bool) -> Rational {
+  let n = b.div(step);
+  let m = if strict {
+    n.ceil().sub(&BigInt::from_i64(1i64))
+  } else {
+    n.floor()
+  };
+  return Rational::from_bigint(&m).mul(step);
+}
+
+// The smallest multiple of `step` at least `b`, or above `b` when `strict`.
+fn round_up(b : &Rational, step : &Rational, strict : bool) -> Rational {
+  let n = b.div(step);
+  let m = if strict {
+    n.floor().add(&BigInt::from_i64(1i64))
+  } else {
+    n.ceil()
+  };
+  return Rational::from_bigint(&m).mul(step);
+}
+
+// Whether `v` and `b` are the same number, with no `d` in either.
+fn at(v : &Delta, b : &Delta) -> bool {
+  return v.k.is_zero() && b.k.is_zero() && v.c.cmp(&b.c) == Ordering::Equal;
+}
+
+// The answer of `check` when `explore` found `found`, which is not a split.
+fn found_answer(found : i32) -> Answer {
+  if found == FOUND_SAT {
+    return Answer::Sat;
+  }
+  if found == FOUND_LEAF {
+    return Answer::Unsat;
+  }
+  return Answer::Unknown;
+}
+
+/// A set of linear bounds over the rationals, with some variables that can be integers.
+///
+/// A variable is a number from 0. Each variable is *basic* or not. A basic variable has a row,
+/// which gives it as a sum of the variables that are not basic. The value of a variable that is
+/// not basic is always inside its bounds. `check` moves the values until each basic variable is
+/// inside its bounds too, or until a row shows that no values exist.
+struct Simplex {
+  // For each variable: its value, and its bounds with the reason of each. A reason is the number
+  // that the caller gave with the bound.
+  value : Vec<Delta>,
+  lower : Vec<Delta>,
+  upper : Vec<Delta>,
+  has_lower : Vec<bool>,
+  has_upper : Vec<bool>,
+  lower_reason : Vec<i32>,
+  upper_reason : Vec<i32>,
+  // For each variable: its row when it is basic, else -1.
+  row_of : Vec<i32>,
+  // For each row: its basic variable, and one coefficient for each variable. Row `r` says that
+  // `basic[r]` is the sum of `rows[r][j] * x_j`. The coefficient of each basic variable is 0.
+  basic : Vec<i32>,
+  rows : Vec<Vec<Rational>>,
+  // The bounds that each assertion replaced, newest last: the variable, the side, whether a bound
+  // was there, the bound and its reason.
+  trail_var : Vec<i32>,
+  trail_upper : Vec<bool>,
+  trail_had : Vec<bool>,
+  trail_bound : Vec<Delta>,
+  trail_reason : Vec<i32>,
+  // Where each `push` started on the trail.
+  scopes : Vec<i32>,
+  // The number of scopes when an assertion contradicted a bound, or -1. Until a `pop` removes
+  // that scope, `check` answers `Unsat`.
+  failed_depth : i32,
+  // The Farkas certificate of the last conflict: for each bound in it, the reason, the side and
+  // the weight.
+  conflict_reason : Vec<i32>,
+  conflict_upper : Vec<bool>,
+  conflict_weight : Vec<Rational>,
+  // For each variable: whether it came from `new_int_var`, and its step. The step is a number
+  // `g` above zero when the variable takes only the values `g * n` for integers `n`, else zero. An
+  // integer variable has the step 1. A row over variables with steps has the GCD of its
+  // coefficients times their steps.
+  int_var : Vec<bool>,
+  step : Vec<Rational>,
+  // The tree of the last `Unsat`. A split node bounds variable `node_split` at `node_bound`. Its
+  // child `node_below` adds `<= node_bound`, and its child `node_above` adds `>= node_bound + 1`
+  // when `node_integer`, else `> node_bound`. Its sum over the variables of the caller is entries
+  // `node_first` to `node_first + node_count - 1` of the `term_` lists. A cut also has the integer
+  // split of its child above in `node_then_var` and `node_then_bound`, else -1. A leaf has the
+  // variable -1, and its Farkas certificate is the same entries of the `leaf_` lists.
+  node_split : Vec<i32>,
+  node_integer : Vec<bool>,
+  node_bound : Vec<Rational>,
+  node_below : Vec<i32>,
+  node_above : Vec<i32>,
+  node_then_var : Vec<i32>,
+  node_then_bound : Vec<Rational>,
+  node_first : Vec<i32>,
+  node_count : Vec<i32>,
+  term_var : Vec<i32>,
+  term_coeff : Vec<Rational>,
+  leaf_reason : Vec<i32>,
+  leaf_upper : Vec<bool>,
+  leaf_weight : Vec<Rational>,
+  // During a `check`: the number of variables of the caller. The variables from this number on
+  // are rows of the cuts, and `check` removes them before it returns. `added_sum` has the sum of
+  // each such row, with one coefficient for each variable of the caller.
+  caller_vars : i32,
+  added_sum : Vec<Vec<Rational>>,
+  // For each variable that is a row: the variables and coefficients of the sum that `add_row` got.
+  // A pivot changes `rows`, but not these. Empty for a variable that is not a row.
+  def_vars : Vec<Vec<i32>>,
+  def_coeffs : Vec<Vec<Rational>>,
+  // The values of the last `Sat`, with a number in place of `d`.
+  model : Vec<Rational>,
+  pivots : i64,
+  branches : i64,
+  cuts : i64,
+  use_cuts : bool,
+  use_row_splits : bool,
+  // Whether `check` searches for integer values. Without it, values over the rationals answer
+  // `Sat`.
+  use_integers : bool,
+  // The most steps that one `check` may make, or -1 for no limit.
+  step_limit : i64,
+}
+
+impl Simplex {
+  /// A set with no variables and no bounds.
+  pub fn new() -> Simplex {
+    return Simplex {
+      value : Vec<Delta>::new(),
+      lower : Vec<Delta>::new(),
+      upper : Vec<Delta>::new(),
+      has_lower : Vec<bool>::new(),
+      has_upper : Vec<bool>::new(),
+      lower_reason : Vec<i32>::new(),
+      upper_reason : Vec<i32>::new(),
+      row_of : Vec<i32>::new(),
+      basic : Vec<i32>::new(),
+      rows : Vec<Vec<Rational>>::new(),
+      trail_var : Vec<i32>::new(),
+      trail_upper : Vec<bool>::new(),
+      trail_had : Vec<bool>::new(),
+      trail_bound : Vec<Delta>::new(),
+      trail_reason : Vec<i32>::new(),
+      scopes : Vec<i32>::new(),
+      failed_depth : -1,
+      conflict_reason : Vec<i32>::new(),
+      conflict_upper : Vec<bool>::new(),
+      conflict_weight : Vec<Rational>::new(),
+      int_var : Vec<bool>::new(),
+      step : Vec<Rational>::new(),
+      node_split : Vec<i32>::new(),
+      node_integer : Vec<bool>::new(),
+      node_bound : Vec<Rational>::new(),
+      node_below : Vec<i32>::new(),
+      node_above : Vec<i32>::new(),
+      node_then_var : Vec<i32>::new(),
+      node_then_bound : Vec<Rational>::new(),
+      node_first : Vec<i32>::new(),
+      node_count : Vec<i32>::new(),
+      term_var : Vec<i32>::new(),
+      term_coeff : Vec<Rational>::new(),
+      leaf_reason : Vec<i32>::new(),
+      leaf_upper : Vec<bool>::new(),
+      leaf_weight : Vec<Rational>::new(),
+      caller_vars : 0,
+      added_sum : Vec<Vec<Rational>>::new(),
+      def_vars : Vec<Vec<i32>>::new(),
+      def_coeffs : Vec<Vec<Rational>>::new(),
+      model : Vec<Rational>::new(),
+      pivots : 0i64,
+      branches : 0i64,
+      cuts : 0i64,
+      use_cuts : true,
+      use_row_splits : true,
+      use_integers : true,
+      step_limit : -1i64,
+    };
+  }
+
+  /// The number of variables. They are 0 to this number minus 1.
+  pub fn num_vars(self : &Simplex) -> i32 {
+    return self.value.len();
+  }
+
+  /// Adds a variable with no bounds and returns its number.
+  pub fn new_var(self : &mut Simplex) -> i32 {
+    self.value.push(Delta::zero());
+    self.lower.push(Delta::zero());
+    self.upper.push(Delta::zero());
+    self.has_lower.push(false);
+    self.has_upper.push(false);
+    self.lower_reason.push(-1);
+    self.upper_reason.push(-1);
+    self.row_of.push(-1);
+    self.int_var.push(false);
+    self.step.push(Rational::zero());
+    self.def_vars.push(Vec<i32>::new());
+    self.def_coeffs.push(Vec<Rational>::new());
+    for r in 0..self.rows.len() {
+      self.rows[r].push(Rational::zero());
+    }
+    return self.value.len() - 1;
+  }
+
+  /// Adds a variable that takes only integer values, with no bounds, and returns its number.
+  pub fn new_int_var(self : &mut Simplex) -> i32 {
+    let v = self.new_var();
+    self.int_var.set(v, true);
+    self.step.set(v, Rational::from_i64(1i64));
+    return v;
+  }
+
+  /// Whether variable `v` takes only integer values: it came from `new_int_var`, or it is a row
+  /// with integer coefficients over such variables.
+  ///
+  /// A bound on a row over integer variables is rounded to a multiple of the GCD of its
+  /// coefficients: `2x + 4y <= 3` is `2x + 4y <= 2`, and `x/2 >= 1/4` is `x/2 >= 1/2`. A bound on
+  /// an integer variable is rounded to an integer: `v < 3` is `v <= 2`.
+  pub fn is_integer(self : &Simplex, v : i32) -> bool {
+    let g = self.step.get_ref(v);
+    return !g.is_zero() && g.is_integer();
+  }
+
+  /// Adds a variable that is the sum of `coeffs[t] * vars[t]`, and returns its number. Bounds on
+  /// it are bounds on the sum.
+  pub fn add_row(self : &mut Simplex, vars : &Vec<i32>, coeffs : &Vec<Rational>) -> i32 {
+    if vars.len() != coeffs.len() {
+      panic("Simplex::add_row: vars and coeffs have different lengths");
+    }
+    let s = self.new_var();
+    let mut row = Vec<Rational>::new();
+    for _j in 0..self.num_vars() {
+      row.push(Rational::zero());
+    }
+    let mut integer = true;
+    let mut step = Rational::zero();
+    let mut def_vars = Vec<i32>::new();
+    let mut def_coeffs = Vec<Rational>::new();
+    for t in 0..vars.len() {
+      let x = vars.get(t);
+      if x < 0 || x >= s {
+        panic("Simplex::add_row: no such variable");
+      }
+      let a = coeffs.get_ref(t);
+      def_vars.push(x);
+      def_coeffs.push(a.clone());
+      if self.step.get_ref(x).is_zero() {
+        integer = false;
+      } else {
+        step = gcd_of(&step, &a.mul(self.step.get_ref(x)));
+      }
+      let r = self.row_of.get(x);
+      if r < 0 {
+        let sum = row.get_ref(x).add(a);
+        row.set(x, sum);
+      } else {
+        // `x` is basic, so put its row in its place.
+        for k in 0..s {
+          let sum = row.get_ref(k).add(&a.mul(self.rows.get_ref(r).get_ref(k)));
+          row.set(k, sum);
+        }
+      }
+    }
+    let mut v = Delta::zero();
+    for k in 0..s {
+      if !row.get_ref(k).is_zero() {
+        v = v.add(&self.value.get_ref(k).scale(row.get_ref(k)));
+      }
+    }
+    self.value.set(s, v);
+    self.row_of.set(s, self.rows.len());
+    self.basic.push(s);
+    self.rows.push(row);
+    if !integer {
+      step = Rational::zero();
+    } else if step.is_zero() {
+      // Each coefficient is zero, so the row is always zero.
+      step = Rational::from_i64(1i64);
+    }
+    self.step.set(s, step);
+    self.def_vars.set(s, def_vars);
+    self.def_coeffs.set(s, def_coeffs);
+    return s;
+  }
+
+  /// Adds the bound `v <= bound`, or `v < bound` when `strict`. `reason` is a number of 0 or more
+  /// that names the bound in a certificate. Returns false when the bound contradicts the lower
+  /// bound of `v`. Then `check` answers `Unsat` until a `pop` removes the scope of this call.
+  pub fn assert_upper(self : &mut Simplex, v : i32, bound : &Rational, strict : bool, reason : i32) -> bool {
+    if reason < 0 {
+      panic("Simplex::assert_upper: a reason must be 0 or more");
+    }
+    let g = self.step_of(v);
+    if !g.is_zero() {
+      // A multiple of the step at most `bound`, or below it, is at most this multiple.
+      let most = round_down(bound, &g, strict);
+      return self.set_bound(v, exact(&most), true, reason);
+    }
+    let b = Delta {
+      c : bound.clone(), k : Rational::from_i64(if strict {
+        -1i64
+      } else {
+        0i64
+      })
+    };
+    return self.set_bound(v, b, true, reason);
+  }
+
+  /// Adds the bound `v >= bound`, or `v > bound` when `strict`. The rest is as for `assert_upper`.
+  pub fn assert_lower(self : &mut Simplex, v : i32, bound : &Rational, strict : bool, reason : i32) -> bool {
+    if reason < 0 {
+      panic("Simplex::assert_lower: a reason must be 0 or more");
+    }
+    let g = self.step_of(v);
+    if !g.is_zero() {
+      // A multiple of the step at least `bound`, or above it, is at least this multiple.
+      let least = round_up(bound, &g, strict);
+      return self.set_bound(v, exact(&least), false, reason);
+    }
+    let b = Delta {
+      c : bound.clone(), k : Rational::from_i64(if strict {
+        1i64
+      } else {
+        0i64
+      })
+    };
+    return self.set_bound(v, b, false, reason);
+  }
+
+  // The step of `v`, or zero when there is no such variable. `set_bound` reports that.
+  fn step_of(self : &Simplex, v : i32) -> Rational {
+    if v < 0 || v >= self.num_vars() {
+      return Rational::zero();
+    }
+    return self.step.get_ref(v).clone();
+  }
+
+  /// Starts a scope. `pop` removes each bound that was added after it.
+  pub fn push(self : &mut Simplex) -> void {
+    self.scopes.push(self.trail_var.len());
+  }
+
+  /// Removes the bounds added since the last `push`, and that scope. Stops the program when there
+  /// is no scope.
+  pub fn pop(self : &mut Simplex) -> void {
+    let mark = match self.scopes.pop() {
+      Option<i32>::Some(m) => {
+        m
+      },
+      Option<i32>::None() => {
+        panic("Simplex::pop: no scope to remove")
+      }
+    };
+    while self.trail_var.len() > mark {
+      let at = self.trail_var.len() - 1;
+      let v = self.trail_var.get(at);
+      let bound = self.trail_bound.get_ref(at).clone();
+      if self.trail_upper.get(at) {
+        self.has_upper.set(v, self.trail_had.get(at));
+        self.upper.set(v, bound);
+        self.upper_reason.set(v, self.trail_reason.get(at));
+      } else {
+        self.has_lower.set(v, self.trail_had.get(at));
+        self.lower.set(v, bound);
+        self.lower_reason.set(v, self.trail_reason.get(at));
+      }
+      self.trail_var.truncate(at);
+      self.trail_upper.truncate(at);
+      self.trail_had.truncate(at);
+      self.trail_bound.truncate(at);
+      self.trail_reason.truncate(at);
+    }
+    if self.failed_depth > self.scopes.len() {
+      self.failed_depth = -1;
+    }
+  }
+
+  /// The most steps that one `check` may make before it answers `Unknown`, or -1 for no limit. A
+  /// step is a pivot, which makes one variable basic in place of another, a branch or a cut.
+  pub fn set_step_limit(self : &mut Simplex, limit : i64) -> void {
+    self.step_limit = limit;
+  }
+
+  /// Whether `check` may make Gomory cuts. It may unless this turns them off.
+  pub fn set_cuts(self : &mut Simplex, allowed : bool) -> void {
+    self.use_cuts = allowed;
+  }
+
+  /// Whether `check` may split on what a row shows, before a cut or a branch. It may unless this
+  /// turns it off. A split from a row comes in two kinds:
+  ///
+  /// - A bound of an integer variable that follows from the bounds of the other variables of a
+  ///   row. `x - 4q - r == 0` with `x <= 2` and `r >= 0` gives `q <= 0`.
+  /// - A sum that takes only multiples of some `g`, in a range with no multiple of `g`. The rows
+  ///   `x + y == 0` and `x - y - 2z == 1` give the even sum `2x - 2z == 1`.
+  ///
+  /// Each child of such a split that breaks it has no values over the rationals, so it is a leaf.
+  pub fn set_row_splits(self : &mut Simplex, allowed : bool) -> void {
+    self.use_row_splits = allowed;
+  }
+
+  /// Whether `check` searches for integer values of the integer variables. It does unless this
+  /// turns it off. Then `check` answers `Sat` when values over the rationals exist, and each
+  /// `Unsat` holds over the rationals, so also over the integers. Such a `Sat` does not keep its
+  /// values, so `value` reads those of the last `Sat` with integers.
+  pub fn set_integers(self : &mut Simplex, allowed : bool) -> void {
+    self.use_integers = allowed;
+  }
+
+  /// The number of pivots in all checks so far.
+  pub fn num_pivots(self : &Simplex) -> i64 {
+    return self.pivots;
+  }
+
+  /// The number of branches in all checks so far. A split from a row counts as a branch.
+  pub fn num_branches(self : &Simplex) -> i64 {
+    return self.branches;
+  }
+
+  /// The number of Gomory cuts in all checks so far.
+  pub fn num_cuts(self : &Simplex) -> i64 {
+    return self.cuts;
+  }
+
+  /// Searches for values inside each bound, with an integer value for each integer variable.
+  /// After `Sat`, `value` reads them. After `Unsat`, the certificate tells why none exist.
+  ///
+  /// When an integer variable `x` gets a value `v` that is not an integer, the search branches.
+  /// It searches again with `x <= floor(v)`, and then with `x >= floor(v) + 1`. Or it makes a
+  /// Gomory cut: a bound that each integer solution keeps, but the current values do not. Without
+  /// bounds, this can continue forever, so set a step limit.
+  pub fn check(self : &mut Simplex) -> Answer {
+    self.node_split.clear();
+    self.node_integer.clear();
+    self.node_bound.clear();
+    self.node_below.clear();
+    self.node_above.clear();
+    self.node_then_var.clear();
+    self.node_then_bound.clear();
+    self.node_first.clear();
+    self.node_count.clear();
+    self.term_var.clear();
+    self.term_coeff.clear();
+    self.leaf_reason.clear();
+    self.leaf_upper.clear();
+    self.leaf_weight.clear();
+    self.caller_vars = self.num_vars();
+    let answer = self.search();
+    self.remove_added_rows();
+    return answer;
+  }
+
+  /// The value of variable `v` after the last `Sat`.
+  pub fn value(self : &Simplex, v : i32) -> Rational {
+    if v < 0 || v >= self.model.len() {
+      panic("Simplex::value: no value for this variable");
+    }
+    return self.model.get_ref(v).clone();
+  }
+
+  // ---- The certificate of the last `Unsat` ----
+
+  /// The number of nodes in the tree of the last `Unsat`. Node 0 is the root. Without a split,
+  /// the tree is one leaf.
+  pub fn cert_nodes(self : &Simplex) -> i32 {
+    return self.node_split.len();
+  }
+
+  /// Whether node `n` is a leaf. A leaf has a Farkas certificate, and any other node is a split.
+  pub fn cert_is_leaf(self : &Simplex, n : i32) -> bool {
+    return self.node_split.get(n) < 0;
+  }
+
+  /// Whether split node `n` is an integer split. A split has a sum `t` over the variables of the
+  /// caller and a number `k`. Its child `cert_below` adds `t <= k`. Its child `cert_above` adds
+  /// `t >= k + 1` for an integer split, else `t > k`. An integer split has an integer `k` and a
+  /// sum that takes only integer values. A branch on a variable `x` is an integer split with the
+  /// sum `x`. A Gomory cut is a split that is not an integer split.
+  pub fn cert_is_integer_split(self : &Simplex, n : i32) -> bool {
+    self.need_split(n);
+    return self.node_integer.get(n);
+  }
+
+  /// The number of terms in the sum of split node `n`.
+  pub fn cert_terms(self : &Simplex, n : i32) -> i32 {
+    self.need_split(n);
+    return self.node_count.get(n);
+  }
+
+  /// The variable of term `i` of the sum of split node `n`.
+  pub fn cert_term_var(self : &Simplex, n : i32, i : i32) -> i32 {
+    return self.term_var.get(self.term_entry(n, i));
+  }
+
+  /// The coefficient of term `i` of the sum of split node `n`.
+  pub fn cert_term_coeff(self : &Simplex, n : i32, i : i32) -> Rational {
+    return self.term_coeff.get_ref(self.term_entry(n, i)).clone();
+  }
+
+  /// The number `k` of split node `n`.
+  pub fn cert_bound(self : &Simplex, n : i32) -> Rational {
+    self.need_split(n);
+    return self.node_bound.get_ref(n).clone();
+  }
+
+  /// The child of split node `n` with the bound `t <= k`.
+  pub fn cert_below(self : &Simplex, n : i32) -> i32 {
+    self.need_split(n);
+    return self.node_below.get(n);
+  }
+
+  /// The child of split node `n` with the bound `t >= k + 1`, or `t > k`.
+  pub fn cert_above(self : &Simplex, n : i32) -> i32 {
+    self.need_split(n);
+    return self.node_above.get(n);
+  }
+
+  /// The number of bounds in the Farkas certificate of leaf `n`.
+  pub fn cert_len(self : &Simplex, n : i32) -> i32 {
+    if !self.cert_is_leaf(n) {
+      panic("Simplex::cert_len: the node is a split");
+    }
+    return self.node_count.get(n);
+  }
+
+  /// Whether bound `i` of leaf `n` is the bound of a split above the leaf. Else it is a bound of
+  /// the caller.
+  pub fn cert_is_branch(self : &Simplex, n : i32, i : i32) -> bool {
+    return self.leaf_reason.get(self.leaf_entry(n, i)) < -1;
+  }
+
+  /// The reason of bound `i` of leaf `n`. For the bound of a split, it is the number of the split
+  /// node.
+  pub fn cert_reason(self : &Simplex, n : i32, i : i32) -> i32 {
+    let reason = self.leaf_reason.get(self.leaf_entry(n, i));
+    if reason < -1 {
+      return -2 - reason;
+    }
+    return reason;
+  }
+
+  /// Whether bound `i` of leaf `n` is an upper bound (`<=` or `<`), else a lower bound.
+  pub fn cert_is_upper(self : &Simplex, n : i32, i : i32) -> bool {
+    return self.leaf_upper.get(self.leaf_entry(n, i));
+  }
+
+  /// The weight of bound `i` of leaf `n`, a positive number. Write each upper bound as
+  /// `sum - bound <= 0` and each lower bound as `bound - sum <= 0`. Then the weighted sum of these
+  /// has no variables, and its number is above zero, or zero with a strict bound in it. A bound
+  /// on a row over integer variables counts as rounded, as `is_integer` says.
+  pub fn cert_weight(self : &Simplex, n : i32, i : i32) -> Rational {
+    return self.leaf_weight.get_ref(self.leaf_entry(n, i)).clone();
+  }
+
+  // ---- The search ----
+
+  fn need_split(self : &Simplex, n : i32) -> void {
+    if self.cert_is_leaf(n) {
+      panic("Simplex: the node is a leaf, not a split");
+    }
+  }
+
+  fn leaf_entry(self : &Simplex, n : i32, i : i32) -> i32 {
+    if i < 0 || i >= self.cert_len(n) {
+      panic("Simplex: no such bound in the certificate");
+    }
+    return self.node_first.get(n) + i;
+  }
+
+  fn term_entry(self : &Simplex, n : i32, i : i32) -> i32 {
+    if i < 0 || i >= self.cert_terms(n) {
+      panic("Simplex: no such term in the sum of the split");
+    }
+    return self.node_first.get(n) + i;
+  }
+
+  fn new_node(self : &mut Simplex) -> i32 {
+    self.node_split.push(-1);
+    self.node_integer.push(true);
+    self.node_bound.push(Rational::zero());
+    self.node_below.push(-1);
+    self.node_above.push(-1);
+    self.node_then_var.push(-1);
+    self.node_then_bound.push(Rational::zero());
+    self.node_first.push(0);
+    self.node_count.push(0);
+    return self.node_split.len() - 1;
+  }
+
+  fn steps(self : &Simplex) -> i64 {
+    return self.pivots + self.branches + self.cuts;
+  }
+
+  // Makes node `n` a split on variable `x` at `k`, with the sum of `x` over the variables of the
+  // caller.
+  fn make_split(self : &mut Simplex, n : i32, x : i32, k : &Rational, integer : bool) -> void {
+    self.node_split.set(n, x);
+    self.node_integer.set(n, integer);
+    self.node_bound.set(n, k.clone());
+    self.node_first.set(n, self.term_var.len());
+    if x < self.caller_vars {
+      self.term_var.push(x);
+      self.term_coeff.push(Rational::from_i64(1i64));
+    } else {
+      let sum = self.added_sum.get_ref(x - self.caller_vars);
+      for v in 0..self.caller_vars {
+        if !sum.get_ref(v).is_zero() {
+          self.term_var.push(v);
+          self.term_coeff.push(sum.get_ref(v).clone());
+        }
+      }
+    }
+    self.node_count.set(n, self.term_var.len() - self.node_first.get(n));
+  }
+
+  // Depth-first over the split nodes. Each node on `path` but the root has a scope open, with the
+  // bound of the split that leads to it. `below_done` tells whether the first child of the node is
+  // done.
+  fn search(self : &mut Simplex) -> Answer {
+    let start = self.steps();
+    let root = self.new_node();
+    let first = self.explore(start, root, -1, &Rational::zero(), true);
+    if first != FOUND_SPLIT {
+      return found_answer(first);
+    }
+    let mut path = Vec<i32>::new();
+    let mut below_done = Vec<bool>::new();
+    path.push(root);
+    below_done.push(false);
+    while path.len() > 0 {
+      let top = path.len() - 1;
+      let n = path.get(top);
+      if below_done.get(top) && self.node_above.get(n) >= 0 {
+        // Neither child of `n` has a solution.
+        path.truncate(top);
+        below_done.truncate(top);
+        if top > 0 {
+          self.pop();
+        }
+        continue;
+      }
+      self.push();
+      let child = self.new_node();
+      let x = self.node_split.get(n);
+      let k = self.node_bound.get_ref(n).clone();
+      let mut then_var = -1;
+      let mut then_bound = Rational::zero();
+      // The sum of an integer split takes only multiples of its step, so its bounds round to them.
+      let g = self.step.get_ref(x).clone();
+      let rounds = self.node_integer.get(n) && self.is_integer(x);
+      if !below_done.get(top) {
+        below_done.set(top, true);
+        self.node_below.set(n, child);
+        let most = if rounds {
+          round_down(&k, &g, false)
+        } else {
+          k
+        };
+        let _kept = self.set_bound(x, exact(&most), true, branch_reason(n));
+      } else if self.node_integer.get(n) {
+        self.node_above.set(n, child);
+        let next = k.add(&Rational::from_i64(1i64));
+        let least = if rounds {
+          round_up(&next, &g, false)
+        } else {
+          next
+        };
+        let _kept = self.set_bound(x, exact(&least), false, branch_reason(n));
+      } else {
+        // The child of a cut in which the cut does not hold: `x > k`, which is `x >= k + d`.
+        self.node_above.set(n, child);
+        let above = Delta {
+          c : k, k : Rational::from_i64(1i64)
+        };
+        let _kept = self.set_bound(x, above, false, branch_reason(n));
+        then_var = self.node_then_var.get(n);
+        then_bound = self.node_then_bound.get_ref(n).clone();
+      }
+      // After a cut, the child that keeps the cut branches, so that cuts alone do not go on.
+      let found = self.explore(start, child, then_var, &then_bound, self.node_integer.get(n));
+      if found == FOUND_SPLIT {
+        path.push(child);
+        below_done.push(false);
+      } else {
+        self.pop();
+        if found != FOUND_LEAF {
+          // Close the scope of each node on the path but the root.
+          for _i in 1..path.len() {
+            self.pop();
+          }
+          return found_answer(found);
+        }
+      }
+    }
+    return Answer::Unsat;
+  }
+
+  // Searches at node `n` of the tree, with the bounds of the splits that lead to it. Makes `n` a
+  // leaf when no values exist. When an integer variable has a value that is not an integer, makes
+  // `n` a split: on `then_var` at `then_bound` when `then_var` is not -1, else a split from a row
+  // when a row gives one, else a cut when `may_cut` and the row allows one, else a branch.
+  fn explore(self : &mut Simplex, start : i64, n : i32, then_var : i32, then_bound : &Rational, may_cut : bool) -> i32 {
+    match self.check_rationals(start) {
+      Answer::Sat => {},
+      Answer::Unsat => {
+        self.node_first.set(n, self.leaf_reason.len());
+        self.node_count.set(n, self.conflict_reason.len());
+        for i in 0..self.conflict_reason.len() {
+          self.leaf_reason.push(self.conflict_reason.get(i));
+          self.leaf_upper.push(self.conflict_upper.get(i));
+          self.leaf_weight.push(self.conflict_weight.get_ref(i).clone());
+        }
+        return FOUND_LEAF;
+      },
+      Answer::Unknown => {
+        return FOUND_UNKNOWN;
+      }
+    }
+    if !self.use_integers {
+      return FOUND_SAT;
+    }
+    // Of the integer variables whose value is not an integer, the one with the smallest range
+    // between its bounds, and of those the one with the smallest number. A variable without both
+    // bounds comes after each variable with both.
+    let mut x = -1;
+    let mut x_range = Rational::zero();
+    for v in 0..self.num_vars() {
+      if self.int_var.get(v) && !self.model.get_ref(v).is_integer() {
+        let bounded = self.has_lower.get(v) && self.has_upper.get(v);
+        let range = if bounded {
+          self.upper.get_ref(v).c.sub(&self.lower.get_ref(v).c)
+        } else {
+          Rational::zero()
+        };
+        let x_bounded = x >= 0 && self.has_lower.get(x) && self.has_upper.get(x);
+        let better = if x < 0 {
+          true
+        } else if bounded != x_bounded {
+          bounded
+        } else {
+          bounded && range.cmp(&x_range) == Ordering::Less
+        };
+        if better {
+          x = v;
+          x_range = range;
+        }
+      }
+    }
+    if x < 0 {
+      return FOUND_SAT;
+    }
+    if self.step_limit >= 0i64 && self.steps() - start >= self.step_limit {
+      return FOUND_UNKNOWN;
+    }
+    if then_var >= 0 {
+      self.branches += 1i64;
+      self.make_split(n, then_var, then_bound, true);
+      return FOUND_SPLIT;
+    }
+    if self.use_row_splits && (self.make_bound_split(n) || self.make_gcd_split(n)) {
+      self.branches += 1i64;
+      return FOUND_SPLIT;
+    }
+    if may_cut && self.use_cuts && self.make_cut(n, x) {
+      self.cuts += 1i64;
+      return FOUND_SPLIT;
+    }
+    self.branches += 1i64;
+    let k = Rational::from_bigint(&self.model.get_ref(x).floor());
+    self.make_split(n, x, &k, true);
+    return FOUND_SPLIT;
+  }
+
+  // Makes node `n` a Gomory cut from the row of `x`, an integer variable whose value `b0` is not
+  // an integer. Returns false when the row does not allow a cut: each other variable `x_j` of the
+  // row must be at a bound `b_j`, with no `d` in it.
+  //
+  // Write `y_j = x_j - b_j` at a lower bound and `y_j = b_j - x_j` at an upper bound, so the row
+  // says `x = b0 + sum a_j * y_j` with each `y_j >= 0`. Let `f0` be the part of `b0` after the
+  // point. Each integer `z = x - sum n_j * y_j`, with an integer `n_j` for each integer `y_j`, has
+  // `z <= floor(b0)` or `z >= floor(b0) + 1`. Each case gives a bound `sum c_j * y_j >= 1`, with a
+  // `c_j` that depends on `n_j`. The cut takes the larger `c_j` of the two cases, so it holds in
+  // both, and the current values, with each `y_j = 0`, do not keep it.
+  //
+  // The split is on the cut. Its child below keeps the cut, and the search goes on there. Its
+  // child above breaks the cut, and splits on `z` at `floor(b0)`. Each child of that split is then
+  // a leaf. The search finds the leaves itself, so a wrong cut costs steps and gives no wrong
+  // answer.
+  fn make_cut(self : &mut Simplex, n : i32, x : i32) -> bool {
+    let r = self.row_of.get(x);
+    let xv = self.value.get_ref(x).clone();
+    if r < 0 || !xv.k.is_zero() {
+      return false;
+    }
+    let one = Rational::from_i64(1i64);
+    let b0 = xv.c.clone();
+    let f0 = b0.sub(&Rational::from_bigint(&b0.floor()));
+    let rest = one.sub(&f0);
+    // The cut is `sum cut_coeffs * cut_vars <= cut_bound`, and `z` is `sum z_coeffs * z_vars`.
+    let mut cut_vars = Vec<i32>::new();
+    let mut cut_coeffs = Vec<Rational>::new();
+    let mut cut_bound = Rational::from_i64(-1i64);
+    let mut z_vars = Vec<i32>::new();
+    let mut z_coeffs = Vec<Rational>::new();
+    let mut z_bound = Rational::from_bigint(&b0.floor());
+    z_vars.push(x);
+    z_coeffs.push(one.clone());
+    for j in 0..self.num_vars() {
+      let a = self.coeff(r, j);
+      if !a.is_zero() {
+        let v = self.value.get_ref(j).clone();
+        let lo = self.lower.get_ref(j).clone();
+        let hi = self.upper.get_ref(j).clone();
+        let at_lower = self.has_lower.get(j) && at(&v, &lo);
+        let at_upper = self.has_upper.get(j) && at(&v, &hi);
+        if !at_lower && !at_upper {
+          return false;
+        }
+        let sign = if at_lower {
+          one.clone()
+        } else {
+          one.negate()
+        };
+        let b = v.c.clone();
+        let aj = a.mul(&sign);
+        let g = self.step.get_ref(j).clone();
+        // `y_j` is an integer when `x_j` and `b_j` are multiples of an integer step.
+        let integer = !g.is_zero() && g.is_integer() && b.div(&g).is_integer();
+        // The part of `a_j` after the point decides whether `n_j` is `floor(a_j)` or one more.
+        let low = Rational::from_bigint(&aj.floor());
+        let f = aj.sub(&low);
+        let round_up_nj = integer && f.cmp(&rest) == Ordering::Greater;
+        let c = if !integer && aj.signum() > 0 {
+          aj.div(&rest)
+        } else if !integer {
+          aj.negate().div(&f0)
+        } else if round_up_nj {
+          one.sub(&f).div(&f0)
+        } else {
+          f.div(&rest)
+        };
+        let nj = if round_up_nj {
+          low.add(&one)
+        } else {
+          low
+        };
+        if integer && !nj.is_zero() {
+          // `- n_j * y_j` is `- n_j * sign * x_j + n_j * sign * b_j`.
+          z_vars.push(j);
+          z_coeffs.push(nj.mul(&sign).negate());
+          z_bound = z_bound.sub(&nj.mul(&sign).mul(&b));
+        }
+        if !c.is_zero() {
+          // `sum c_j * y_j >= 1` is `sum -c_j * sign * x_j <= -1 - sum c_j * sign * b_j`.
+          cut_vars.push(j);
+          cut_coeffs.push(c.mul(&sign).negate());
+          cut_bound = cut_bound.sub(&c.mul(&sign).mul(&b));
+        }
+      }
+    }
+    let cut = self.add_search_row(&cut_vars, &cut_coeffs);
+    let z = self.add_search_row(&z_vars, &z_coeffs);
+    self.make_split(n, cut, &cut_bound, false);
+    self.node_then_var.set(n, z);
+    self.node_then_bound.set(n, z_bound);
+    return true;
+  }
+
+  // Makes node `n` a split on a bound that follows from the bounds of a row. The bound, rounded to
+  // an integer, must be on the other side of the value of an integer variable, or on a side where
+  // that variable has no bound yet. Returns false when no row gives one.
+  //
+  // A row `s = sum a_j * x_j` is the equation `sum c_v * v = 0` with `c_s = -1`. Each variable `t`
+  // of it is `sum (-c_v / c_t) * v` over the other variables, so their bounds bound `t`. For an
+  // upper bound `u` below the value of `t`, the split on `t` at `u` keeps the search in its child
+  // below. Its child above has no values over the rationals, so the search makes it a leaf. A
+  // lower bound `l` gives the split at `l - 1`, with the leaf below.
+  fn make_bound_split(self : &mut Simplex, n : i32) -> bool {
+    let one = Rational::from_i64(1i64);
+    for s in 0..self.num_vars() {
+      let m = self.def_vars.get_ref(s).len();
+      if m > 0 {
+        let mut vars = Vec<i32>::new();
+        let mut cs = Vec<Rational>::new();
+        vars.push(s);
+        cs.push(one.negate());
+        for i in 0..m {
+          vars.push(self.def_vars.get_ref(s).get(i));
+          cs.push(self.def_coeffs.get_ref(s).get_ref(i).clone());
+        }
+        for ti in 0..vars.len() {
+          let t = vars.get(ti);
+          if self.int_var.get(t) && !cs.get_ref(ti).is_zero() {
+            let value = self.model_value(t);
+            match self.bound_from_row(&vars, &cs, ti, true) {
+              Option<Rational>::Some(most) => {
+                let u = Rational::from_bigint(&most.floor());
+                if value.cmp(&u) == Ordering::Greater || !self.has_upper.get(t) {
+                  self.make_split(n, t, &u, true);
+                  return true;
+                }
+              },
+              Option<Rational>::None() => {}
+            }
+            match self.bound_from_row(&vars, &cs, ti, false) {
+              Option<Rational>::Some(least) => {
+                let l = Rational::from_bigint(&least.ceil());
+                if value.cmp(&l) == Ordering::Less || !self.has_lower.get(t) {
+                  self.make_split(n, t, &l.sub(&one), true);
+                  return true;
+                }
+              },
+              Option<Rational>::None() => {}
+            }
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  // The upper bound (when `upper`) or the lower bound of variable `vars[ti]` that follows from the
+  // equation `sum cs[i] * vars[i] = 0` and the bounds of the other variables. None when one of
+  // those bounds is missing, or has a `d` in it.
+  fn bound_from_row(self : &Simplex, vars : &Vec<i32>, cs : &Vec<Rational>, ti : i32, upper : bool) -> Option<Rational> {
+    let ct = cs.get_ref(ti).clone();
+    let mut sum = Rational::zero();
+    for i in 0..vars.len() {
+      if i != ti {
+        let f = cs.get_ref(i).negate().div(&ct);
+        if !f.is_zero() {
+          let o = vars.get(i);
+          let use_upper = (f.signum() > 0) == upper;
+          if use_upper {
+            if !self.has_upper.get(o) || !self.upper.get_ref(o).k.is_zero() {
+              return Option<Rational>::None();
+            }
+            sum = sum.add(&f.mul(&self.upper.get_ref(o).c));
+          } else {
+            if !self.has_lower.get(o) || !self.lower.get_ref(o).k.is_zero() {
+              return Option<Rational>::None();
+            }
+            sum = sum.add(&f.mul(&self.lower.get_ref(o).c));
+          }
+        }
+      }
+    }
+    return Option<Rational>::Some(sum);
+  }
+
+  // Makes node `n` a split on a sum that takes only multiples of some `g`, when a row shows that
+  // the sum lies in a range with no multiple of `g`. Returns false when no row shows one.
+  fn make_gcd_split(self : &mut Simplex, n : i32) -> bool {
+    for r in 0..self.rows.len() {
+      let mut vars = Vec<i32>::new();
+      let mut cs = Vec<Rational>::new();
+      vars.push(self.basic.get(r));
+      cs.push(Rational::from_i64(-1i64));
+      for j in 0..self.num_vars() {
+        if !self.rows.get_ref(r).get_ref(j).is_zero() {
+          vars.push(j);
+          cs.push(self.coeff(r, j));
+        }
+      }
+      if self.gcd_split_of(n, &vars, &cs) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // The split of `make_gcd_split` for the row `sum cs[i] * vars[i] = 0`, as the extended GCD test
+  // of z3 finds it. Each variable must be one of the caller that takes only integer values.
+  //
+  // After a division by their GCD, the coefficients are integers. The fixed variables, with equal
+  // bounds, add a number `f`. For a variable `v` with both bounds, the sum `t` of the other
+  // variables that are not fixed is `-f - c_v * v`, so it lies in a range. Each coefficient of `t`
+  // is a multiple of their GCD `g`, so `t` is a multiple of `g` too. When the range has no multiple
+  // of `g`, the split on `t` just below the range has a leaf in each child. The child below is under
+  // the range, and the child above rounds up to a multiple past it. With no such `v`, `t` is the sum
+  // of each variable that is not fixed, and its range is the one number `-f`.
+  fn gcd_split_of(self : &mut Simplex, n : i32, vars : &Vec<i32>, cs : &Vec<Rational>) -> bool {
+    let mut all = Rational::zero();
+    for i in 0..vars.len() {
+      let v = vars.get(i);
+      if v >= self.caller_vars || !self.is_integer(v) {
+        return false;
+      }
+      all = gcd_of(&all, cs.get_ref(i));
+    }
+    if all.is_zero() {
+      return false;
+    }
+    let mut f = Rational::zero();
+    let mut free_vars = Vec<i32>::new();
+    let mut free_cs = Vec<Rational>::new();
+    for i in 0..vars.len() {
+      let v = vars.get(i);
+      let c = cs.get_ref(i).div(&all);
+      if self.is_fixed(v) {
+        f = f.add(&c.mul(&self.lower_number(v)));
+      } else {
+        free_vars.push(v);
+        free_cs.push(c);
+      }
+    }
+    let one = Rational::from_i64(1i64);
+    // `before[i]` is the GCD of the coefficients before `i`, and `after[i]` of those from `i` on.
+    // So the GCD of all but `k` is the GCD of `before[k]` and `after[k + 1]`.
+    let m = free_vars.len();
+    let mut before = Vec<Rational>::new();
+    before.push(Rational::zero());
+    for i in 0..m {
+      let next = gcd_of(before.get_ref(i), free_cs.get_ref(i));
+      before.push(next);
+    }
+    let mut after = Vec<Rational>::new();
+    for _i in 0..(m + 1) {
+      after.push(Rational::zero());
+    }
+    for i in 0..m {
+      let at = m - 1 - i;
+      let next = gcd_of(after.get_ref(at + 1), free_cs.get_ref(at));
+      after.set(at, next);
+    }
+    for k in -1..m {
+      let g = if k < 0 {
+        before.get_ref(m).clone()
+      } else {
+        gcd_of(before.get_ref(k), after.get_ref(k + 1))
+      };
+      let mut lo = f.negate();
+      let mut hi = f.negate();
+      let mut usable = !g.is_zero() && g.cmp(&one) == Ordering::Greater;
+      if usable && k >= 0 {
+        let v = free_vars.get(k);
+        usable = self.has_exact_bounds(v);
+        if usable {
+          let a = free_cs.get_ref(k).mul(&self.lower_number(v));
+          let b = free_cs.get_ref(k).mul(&self.upper_number(v));
+          if a.cmp(&b) == Ordering::Less {
+            lo = f.negate().sub(&b);
+            hi = f.negate().sub(&a);
+          } else {
+            lo = f.negate().sub(&a);
+            hi = f.negate().sub(&b);
+          }
+        }
+      }
+      if usable && round_up(&lo, &g, false).cmp(&hi) == Ordering::Greater {
+        let mut t_vars = Vec<i32>::new();
+        let mut t_cs = Vec<Rational>::new();
+        for i in 0..m {
+          if i != k {
+            t_vars.push(free_vars.get(i));
+            t_cs.push(free_cs.get_ref(i).clone());
+          }
+        }
+        let t = self.add_search_row(&t_vars, &t_cs);
+        self.make_split(n, t, &lo.sub(&one), true);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // The numbers of the bounds of `v`, without their `d`. These are methods because the borrow
+  // check counts a copy made in place as a borrow of `self`.
+  fn lower_number(self : &Simplex, v : i32) -> Rational {
+    return self.lower.get_ref(v).c.clone();
+  }
+
+  fn upper_number(self : &Simplex, v : i32) -> Rational {
+    return self.upper.get_ref(v).c.clone();
+  }
+
+  // Whether variable `v` has both bounds, each with no `d`.
+  fn has_exact_bounds(self : &Simplex, v : i32) -> bool {
+    return self.has_lower.get(v) && self.has_upper.get(v) && self.lower.get_ref(v).k.is_zero() && self.upper.get_ref(v).k.is_zero();
+  }
+
+  // Whether variable `v` has equal bounds, with no `d`.
+  fn is_fixed(self : &Simplex, v : i32) -> bool {
+    return self.has_exact_bounds(v) && self.lower.get_ref(v).c.cmp(&self.upper.get_ref(v).c) == Ordering::Equal;
+  }
+
+  // The value of variable `v` in the last values over the rationals.
+  fn model_value(self : &Simplex, v : i32) -> Rational {
+    return self.model.get_ref(v).clone();
+  }
+
+  // The coefficient of variable `j` in row `r`.
+  fn coeff(self : &Simplex, r : i32, j : i32) -> Rational {
+    return self.rows.get_ref(r).get_ref(j).clone();
+  }
+
+  // Adds a row for a split of the search, and keeps its sum over the variables of the caller.
+  fn add_search_row(self : &mut Simplex, vars : &Vec<i32>, coeffs : &Vec<Rational>) -> i32 {
+    let mut sum = Vec<Rational>::new();
+    for _v in 0..self.caller_vars {
+      sum.push(Rational::zero());
+    }
+    for t in 0..vars.len() {
+      let x = vars.get(t);
+      let a = coeffs.get_ref(t);
+      if x < self.caller_vars {
+        let next = sum.get_ref(x).add(a);
+        sum.set(x, next);
+      } else {
+        for v in 0..self.caller_vars {
+          let next = sum.get_ref(v).add(&a.mul(self.added_sum.get_ref(x - self.caller_vars).get_ref(v)));
+          sum.set(v, next);
+        }
+      }
+    }
+    let s = self.add_row(vars, coeffs);
+    self.added_sum.push(sum);
+    return s;
+  }
+
+  // Removes the rows that the search added, newest first. A row that is not basic first becomes
+  // basic in a row where it has a coefficient, so that no other row uses it.
+  fn remove_added_rows(self : &mut Simplex) -> void {
+    while self.num_vars() > self.caller_vars {
+      let v = self.num_vars() - 1;
+      if self.row_of.get(v) < 0 {
+        let mut r = -1;
+        for r2 in 0..self.rows.len() {
+          if r < 0 && !self.rows.get_ref(r2).get_ref(v).is_zero() {
+            r = r2;
+          }
+        }
+        if r >= 0 {
+          let old = self.basic.get(r);
+          self.pivot(r, v);
+          self.pivots -= 1i64;
+          // `old` is not basic now, so it must be inside its bounds.
+          let now = self.value.get_ref(old).clone();
+          let lo = self.lower.get_ref(old).clone();
+          let hi = self.upper.get_ref(old).clone();
+          if self.has_lower.get(old) && now.lt(&lo) {
+            self.update(old, &lo);
+          } else if self.has_upper.get(old) && hi.lt(&now) {
+            self.update(old, &hi);
+          }
+        }
+      }
+      let r = self.row_of.get(v);
+      if r >= 0 {
+        let last = self.rows.len() - 1;
+        let moved = match self.rows.pop() {
+          Option<Vec<Rational>>::Some(row) => {
+            row
+          },
+          Option<Vec<Rational>>::None() => {
+            panic("Simplex: no row to remove")
+          }
+        };
+        let moved_basic = self.basic.get(last);
+        self.basic.truncate(last);
+        if r != last {
+          self.rows.set(r, moved);
+          self.basic.set(r, moved_basic);
+          self.row_of.set(moved_basic, r);
+        }
+      }
+      self.value.truncate(v);
+      self.lower.truncate(v);
+      self.upper.truncate(v);
+      self.has_lower.truncate(v);
+      self.has_upper.truncate(v);
+      self.lower_reason.truncate(v);
+      self.upper_reason.truncate(v);
+      self.row_of.truncate(v);
+      self.int_var.truncate(v);
+      self.step.truncate(v);
+      self.def_vars.truncate(v);
+      self.def_coeffs.truncate(v);
+      for r2 in 0..self.rows.len() {
+        self.rows[r2].truncate(v);
+      }
+      self.added_sum.truncate(v - self.caller_vars);
+    }
+    if self.model.len() > self.caller_vars {
+      self.model.truncate(self.caller_vars);
+    }
+  }
+
+  // Searches for values inside each bound, over the rationals.
+  fn check_rationals(self : &mut Simplex, start : i64) -> Answer {
+    if self.failed_depth >= 0 {
+      return Answer::Unsat;
+    }
+    loop {
+      // Bland's rule: the lowest numbers, so that the search always ends.
+      let mut out = -1;
+      let mut below = false;
+      for v in 0..self.num_vars() {
+        if out < 0 && self.row_of.get(v) >= 0 {
+          if self.has_lower.get(v) && self.value.get_ref(v).lt(self.lower.get_ref(v)) {
+            out = v;
+            below = true;
+          } else if self.has_upper.get(v) && self.upper.get_ref(v).lt(self.value.get_ref(v)) {
+            out = v;
+          }
+        }
+      }
+      if out < 0 {
+        if self.use_integers {
+          self.save_model();
+        }
+        return Answer::Sat;
+      }
+      if self.step_limit >= 0i64 && self.steps() - start >= self.step_limit {
+        return Answer::Unknown;
+      }
+      let r = self.row_of.get(out);
+      // A variable of the row that can move `out` toward its bound. It goes up when its
+      // coefficient has the sign of the move.
+      let mut enter = -1;
+      for j in 0..self.num_vars() {
+        if enter < 0 && self.row_of.get(j) < 0 {
+          let sign = self.rows.get_ref(r).get_ref(j).signum();
+          if sign != 0 {
+            if (sign > 0) == below {
+              if self.can_increase(j) {
+                enter = j;
+              }
+            } else if self.can_decrease(j) {
+              enter = j;
+            }
+          }
+        }
+      }
+      if enter < 0 {
+        self.explain_row(r, below);
+        return Answer::Unsat;
+      }
+      let target = if below {
+        self.lower.get_ref(out).clone()
+      } else {
+        self.upper.get_ref(out).clone()
+      };
+      self.pivot_and_update(r, enter, &target);
+    }
+  }
+
+  fn set_bound(self : &mut Simplex, v : i32, b : Delta, upper : bool, reason : i32) -> bool {
+    if v < 0 || v >= self.num_vars() {
+      panic("Simplex: no such variable");
+    }
+    if self.failed_depth >= 0 {
+      return false;
+    }
+    if upper {
+      if self.has_upper.get(v) && !b.lt(self.upper.get_ref(v)) {
+        return true;
+      }
+      let contradicts = self.has_lower.get(v) && b.lt(self.lower.get_ref(v));
+      if contradicts {
+        let other = self.lower_reason.get(v);
+        self.fail(reason, other);
+        return false;
+      }
+    } else {
+      if self.has_lower.get(v) && !self.lower.get_ref(v).lt(&b) {
+        return true;
+      }
+      let contradicts = self.has_upper.get(v) && self.upper.get_ref(v).lt(&b);
+      if contradicts {
+        let other = self.upper_reason.get(v);
+        self.fail(other, reason);
+        return false;
+      }
+    }
+    self.trail_var.push(v);
+    self.trail_upper.push(upper);
+    if upper {
+      self.trail_had.push(self.has_upper.get(v));
+      self.trail_bound.push(self.upper.get_ref(v).clone());
+      self.trail_reason.push(self.upper_reason.get(v));
+      self.has_upper.set(v, true);
+      self.upper.set(v, b.clone());
+      self.upper_reason.set(v, reason);
+    } else {
+      self.trail_had.push(self.has_lower.get(v));
+      self.trail_bound.push(self.lower.get_ref(v).clone());
+      self.trail_reason.push(self.lower_reason.get(v));
+      self.has_lower.set(v, true);
+      self.lower.set(v, b.clone());
+      self.lower_reason.set(v, reason);
+    }
+    // A variable that is not basic must stay inside its bounds.
+    if self.row_of.get(v) < 0 {
+      let outside = if upper {
+        b.lt(self.value.get_ref(v))
+      } else {
+        self.value.get_ref(v).lt(&b)
+      };
+      if outside {
+        self.update(v, &b);
+      }
+    }
+    return true;
+  }
+
+  // An upper bound with reason `up` is below a lower bound with reason `low`, on one variable.
+  fn fail(self : &mut Simplex, up : i32, low : i32) -> void {
+    self.clear_conflict();
+    self.conflict_reason.push(up);
+    self.conflict_upper.push(true);
+    self.conflict_weight.push(Rational::from_i64(1i64));
+    self.conflict_reason.push(low);
+    self.conflict_upper.push(false);
+    self.conflict_weight.push(Rational::from_i64(1i64));
+    self.failed_depth = self.scopes.len();
+  }
+
+  fn clear_conflict(self : &mut Simplex) -> void {
+    self.conflict_reason.clear();
+    self.conflict_upper.clear();
+    self.conflict_weight.clear();
+  }
+
+  fn can_increase(self : &Simplex, j : i32) -> bool {
+    return !self.has_upper.get(j) || self.value.get_ref(j).lt(self.upper.get_ref(j));
+  }
+
+  fn can_decrease(self : &Simplex, j : i32) -> bool {
+    return !self.has_lower.get(j) || self.lower.get_ref(j).lt(self.value.get_ref(j));
+  }
+
+  // Gives `x`, which is not basic, the value `to`, and changes each basic variable with it.
+  fn update(self : &mut Simplex, x : i32, to : &Delta) -> void {
+    let diff = to.sub(self.value.get_ref(x));
+    let next = self.moved_values(x, &diff, -1, to);
+    self.value = next;
+  }
+
+  // The values after variable `x`, which is not basic, moves by `by`: each basic variable moves
+  // by its coefficient of `x` times `by`. Variable `fixed`, when it is not -1, gets `to`.
+  fn moved_values(self : &Simplex, x : i32, by : &Delta, fixed : i32, to : &Delta) -> Vec<Delta> {
+    let mut next = Vec<Delta>::new();
+    for v in 0..self.num_vars() {
+      let r = self.row_of.get(v);
+      if v == fixed || (fixed < 0 && v == x) {
+        next.push(to.clone());
+      } else if v == x {
+        next.push(self.value.get_ref(v).add(by));
+      } else if r >= 0 && !self.rows.get_ref(r).get_ref(x).is_zero() {
+        next.push(self.value.get_ref(v).add(&by.scale(self.rows.get_ref(r).get_ref(x))));
+      } else {
+        next.push(self.value.get_ref(v).clone());
+      }
+    }
+    return next;
+  }
+
+  // Moves the basic variable of row `r` to `target` by moving variable `j`, then makes `j` basic
+  // in its place.
+  fn pivot_and_update(self : &mut Simplex, r : i32, j : i32, target : &Delta) -> void {
+    let i = self.basic.get(r);
+    let a = self.rows.get_ref(r).get_ref(j).clone();
+    let theta = target.sub(self.value.get_ref(i)).scale(&Rational::from_i64(1i64).div(&a));
+    let next = self.moved_values(j, &theta, i, target);
+    self.value = next;
+    self.pivot(r, j);
+  }
+
+  // Makes `j` the basic variable of row `r`, and puts the new row of `j` into each other row.
+  fn pivot(self : &mut Simplex, r : i32, j : i32) -> void {
+    self.pivots += 1i64;
+    let i = self.basic.get(r);
+    let n = self.num_vars();
+    // Row `r` says i = a * j + (the rest), so j = i / a - (the rest) / a.
+    let inv = Rational::from_i64(1i64).div(self.rows.get_ref(r).get_ref(j));
+    let mut new_row = Vec<Rational>::new();
+    for k in 0..n {
+      if k == j {
+        new_row.push(Rational::zero());
+      } else if k == i {
+        new_row.push(inv.clone());
+      } else {
+        new_row.push(self.rows.get_ref(r).get_ref(k).negate().mul(&inv));
+      }
+    }
+    for r2 in 0..self.rows.len() {
+      if r2 != r {
+        let b = self.rows.get_ref(r2).get_ref(j).clone();
+        if !b.is_zero() {
+          for k in 0..n {
+            if k == j {
+              self.rows[r2].set(k, Rational::zero());
+            } else if !new_row.get_ref(k).is_zero() {
+              let sum = self.rows.get_ref(r2).get_ref(k).add(&b.mul(new_row.get_ref(k)));
+              self.rows[r2].set(k, sum);
+            }
+          }
+        }
+      }
+    }
+    self.rows.set(r, new_row);
+    self.basic.set(r, j);
+    self.row_of.set(j, r);
+    self.row_of.set(i, -1);
+  }
+
+  // Row `r` cannot move its basic variable up (when `below`) or down to its bound, because each
+  // variable of the row is at the bound that blocks it. Those bounds, weighted by the size of
+  // their coefficients, and the bound of the basic variable, are the certificate.
+  fn explain_row(self : &mut Simplex, r : i32, below : bool) -> void {
+    self.clear_conflict();
+    let i = self.basic.get(r);
+    if below {
+      self.conflict_reason.push(self.lower_reason.get(i));
+    } else {
+      self.conflict_reason.push(self.upper_reason.get(i));
+    }
+    self.conflict_upper.push(!below);
+    self.conflict_weight.push(Rational::from_i64(1i64));
+    for j in 0..self.num_vars() {
+      let a = self.rows.get_ref(r).get_ref(j).clone();
+      if !a.is_zero() {
+        // The bound that keeps `j` from moving `i` toward its bound.
+        let up = (a.signum() > 0) == below;
+        if up {
+          self.conflict_reason.push(self.upper_reason.get(j));
+        } else {
+          self.conflict_reason.push(self.lower_reason.get(j));
+        }
+        self.conflict_upper.push(up);
+        self.conflict_weight.push(a.abs());
+      }
+    }
+  }
+
+  // Picks a number for `d` that keeps each bound, and saves the values.
+  fn save_model(self : &mut Simplex) -> void {
+    let mut d = Rational::from_i64(1i64);
+    for v in 0..self.num_vars() {
+      let x = self.value.get_ref(v).clone();
+      // A bound `lo <= x` holds for each `d` up to (x.c - lo.c) / (lo.k - x.k) when lo.k > x.k.
+      if self.has_lower.get(v) {
+        let lo = self.lower.get_ref(v).clone();
+        if lo.k.cmp(&x.k) == Ordering::Greater {
+          let most = x.c.sub(&lo.c).div(&lo.k.sub(&x.k));
+          if most.cmp(&d) == Ordering::Less {
+            d = most;
+          }
+        }
+      }
+      if self.has_upper.get(v) {
+        let hi = self.upper.get_ref(v).clone();
+        if x.k.cmp(&hi.k) == Ordering::Greater {
+          let most = hi.c.sub(&x.c).div(&x.k.sub(&hi.k));
+          if most.cmp(&d) == Ordering::Less {
+            d = most;
+          }
+        }
+      }
+    }
+    self.model.clear();
+    for v in 0..self.num_vars() {
+      let x = self.value.get_ref(v);
+      self.model.push(x.c.add(&x.k.mul(&d)));
+    }
+  }
+}

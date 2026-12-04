@@ -1,0 +1,7 @@
+(set-info :status sat)
+(set-option :rlimit 1000000)
+(set-logic QF_LIA)
+(assert (>= 1 0))
+(assert (= 0 0))
+(assert (not (and (<= 0 1) false)))
+(check-sat)

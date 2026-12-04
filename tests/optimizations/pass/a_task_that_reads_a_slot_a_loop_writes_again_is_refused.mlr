@@ -1,0 +1,40 @@
+// RUN: not vx-opt %s --pass-pipeline="builtin.module(convert-vx-to-standard)" 2>&1 | FileCheck %s
+
+// A loop starts a task in each pass, and the task reads a field of a struct of its pass. Here the
+// task has no `vx.take_at_spawn` for the struct, so it would get the address of the slot. The
+// loop gives the slot a new value in each pass, before the task reads it. The lowering must stop
+// with an error, and not make a task that can read the value of a later pass.
+
+module {
+  func.func private @use(i64)
+
+  // CHECK: error: the compiler gives this task the address of a variable, and the loop around the `spawn` gives the variable a new value in each pass. So the task can read the value of a later pass. This is a bug in the compiler
+  func.func @main() {
+    vx.spawn topology(10) {
+      %c0 = arith.constant 0 : i64
+      %c1 = arith.constant 1 : i64
+      %c3 = arith.constant 3 : i64
+      %one = llvm.mlir.constant(1 : i32) : i32
+      %slot = llvm.alloca %one x !llvm.struct<(i64, i64)> : (i32) -> !llvm.ptr
+      cf.br ^head(%c0 : i64)
+    ^head(%i: i64):
+      %more = arith.cmpi slt, %i, %c3 : i64
+      cf.cond_br %more, ^body, ^exit
+    ^body:
+      llvm.intr.lifetime.start %slot : !llvm.ptr
+      %id = llvm.getelementptr %slot[0, 0] : (!llvm.ptr) -> !llvm.ptr, !llvm.struct<(i64, i64)>
+      llvm.store %i, %id : i64, !llvm.ptr
+      vx.spawn topology(11) {
+        %field = llvm.getelementptr %slot[0, 0] : (!llvm.ptr) -> !llvm.ptr, !llvm.struct<(i64, i64)>
+        %v = llvm.load %field : !llvm.ptr -> i64
+        func.call @use(%v) : (i64) -> ()
+        vx.yield
+      }
+      %next = arith.addi %i, %c1 : i64
+      cf.br ^head(%next : i64)
+    ^exit:
+      vx.yield
+    }
+    return
+  }
+}
