@@ -230,10 +230,11 @@ fn main() -> i32 {
   // CHECK-NEXT: {{^}}3 0 1 2 0{{$}}
   // CHECK-NEXT: {{^}}){{$}}
   // The two `(mod x 4)` share their `q` and `r`, so they are the same sum and `distinct` is false.
-  // Clauses 2 to 5 give the bounds of `q` and `r`, and clause 6 is `-1`.
+  // Clauses 2 to 5 give the bounds of `q` and `r`, clauses 6 and 7 make `q` 0 when `x` is from 0
+  // to 3, and clause 8 is `-1`.
   // CHECK-NEXT: {{^}}unsat{{$}}
   // CHECK-NEXT: {{^}}(proof{{$}}
-  // CHECK-NEXT: {{^}}7 0 1 6 0{{$}}
+  // CHECK-NEXT: {{^}}9 0 1 8 0{{$}}
   // CHECK-NEXT: {{^}}){{$}}
   run(&mut s, "(set-option :produce-proofs false)
 (set-option :rlimit 1)

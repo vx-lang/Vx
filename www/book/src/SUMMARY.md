@@ -13,7 +13,7 @@
 - [A tour of Vx](tour.md)
 - [Vx for Rust programmers](for-rust-programmers.md)
 - [Control flow](control-flow.md)
-- [Errors, Option and Result](errors.md)
+- [Error handling](errors.md)
 - [Ownership and borrowing](ownership.md)
 - [Files, input and time](files-input-time.md)
 - [Tasks and channels](tasks.md)

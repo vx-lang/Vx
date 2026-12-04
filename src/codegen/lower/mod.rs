@@ -1678,7 +1678,12 @@ pub(crate) fn lower_print_call<'c>(
         }
     }
 
-    let (mut arg_val, arg_ty, block) = gen.generate_expr(print_arg, block)?;
+    // A `print(..);` statement expects no value, but the argument gives one. Without this
+    // reset, an `if` or a `match` argument takes the `none` type of the statement.
+    let prev_expected = gen.expected_type.take();
+    let lowered = gen.generate_expr(print_arg, block);
+    gen.expected_type = prev_expected;
+    let (mut arg_val, arg_ty, block) = lowered?;
 
     // Scalar fast-path (#185): `printMemref*` only accepts ranked memrefs/tensors, so a
     // bare scalar must route through the scalar `vx_print_*` runtime helpers instead.

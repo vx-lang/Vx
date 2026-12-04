@@ -65,7 +65,7 @@ impl<T> ReceiverOfAChannel for WatchReceiver<T> {}
 /// a `send`. Each receiver gets a clone of the value, so `T` must be `Clone`.
 pub fn watch<T : Send + Owned + Clone>(v : T, at : Caller) -> (WatchSender<T>, WatchReceiver<T>) {
   let words : *mut AtomicI64 = alloc(WATCH_WORDS * 8, 8);
-  let data : *mut T = alloc(sizeof<T>(), 16);
+  let data : *mut T = alloc(sizeof<T>(), heap_align<T>());
   if is_null_mut(words) || is_null_mut(data) {
     panic("watch: out of memory");
   }
@@ -106,7 +106,7 @@ fn watch_release<T>(words : *mut AtomicI64, data : *mut T) -> void {
   drop(value);
   let w : *mut i8 = words;
   let d : *mut i8 = data;
-  unsafe { dealloc(w, 8); dealloc(d, 16); }
+  unsafe { dealloc(w, 8); dealloc(d, heap_align<T>()); }
 }
 
 impl<T : Clone>

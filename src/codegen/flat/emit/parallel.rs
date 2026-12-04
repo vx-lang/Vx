@@ -234,6 +234,8 @@ impl FnEmit<'_> {
             "!llvm.ptr".to_string()
         } else if let Some(e) = self.sslot_of.get(r).cloned().flatten() {
             mlir_scalar(&e).ok_or(crate::emitter_gap!())?.to_string()
+        } else if let Some(v) = self.vpslot_of.get(r).cloned().flatten() {
+            v.to_string()
         } else {
             return Ok(());
         };
