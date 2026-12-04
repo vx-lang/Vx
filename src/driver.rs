@@ -777,12 +777,11 @@ impl CompilerDriver {
         // message.
         let mut programs = crate::intern_mode::timed("parse", || loader.load_all(&roots, sched))
             .map_err(|e| format!("Frontend failed to load '{}': {}", filename, e))?;
-        let mut auto: Vec<(crate::symbol::Symbol, Vec<u8>)> =
-            std::mem::take(&mut loader.loaded_interfaces)
-                .into_iter()
-                .collect();
+        let mut auto: Vec<_> = std::mem::take(&mut loader.loaded_interfaces)
+            .into_iter()
+            .collect();
         auto.sort_by(|a, b| a.0.cmp(&b.0));
-        let auto_interfaces: Vec<Vec<u8>> = auto.into_iter().map(|(_, b)| b).collect();
+        let auto_interfaces: Vec<Vec<u8>> = auto.into_iter().map(|(_, i)| i.bytes).collect();
         if self.options.host.as_deref() == Some("default") {
             programs.push(Self::native_host_program());
         }
@@ -846,12 +845,20 @@ impl CompilerDriver {
         // per-compilation by `GlobalAstEnv`, so there is no process-global state to reset --
         // declarations cannot leak between compilations by construction.
         let (mut program_arr, auto_interfaces) = self.load_and_expand(filename)?;
+        let interface_files: Vec<_> = (auto_interfaces.iter())
+            .map(|(module, i)| (module.clone(), i.path.clone()))
+            .collect();
         crate::hir::check::audit::mark_refused_packages(
             &mut program_arr,
             &self.options.no_trusted_code,
             &self.options.packages,
         )?;
-        let refused = crate::hir::check::audit::refused_trusted_code(&program_arr);
+        let mut refused = crate::hir::check::audit::refused_trusted_code(&program_arr);
+        refused.extend(crate::hir::check::audit::refused_interfaces(
+            &interface_files,
+            &self.options.no_trusted_code,
+            &self.options.packages,
+        ));
         if !refused.is_empty() {
             for d in &refused {
                 eprintln!("{d}");
@@ -869,7 +876,8 @@ impl CompilerDriver {
 
         // Interfaces to merge into the registry: `.vxlib` imports auto-loaded above, plus an explicit
         // `--link-interface`. Both the frontend session and the flat codegen consume this set (#219).
-        let interfaces = self.all_interface_bytes(auto_interfaces)?;
+        let interfaces =
+            self.all_interface_bytes(auto_interfaces.into_iter().map(|(_, i)| i.bytes).collect())?;
 
         let (mut main_ast, mut other_asts) =
             self.prepare_semantic_analysis(&mut program_arr, filename)?;
@@ -890,6 +898,10 @@ impl CompilerDriver {
             return Ok(());
         }
         if self.options.action == Action::Audit {
+            let linked = self.options.link_interface.iter().cloned();
+            for file in interface_files.into_iter().map(|(_, f)| f).chain(linked) {
+                println!("{}", crate::hir::check::audit::not_audited(&file));
+            }
             return Ok(());
         }
 
@@ -916,13 +928,19 @@ impl CompilerDriver {
         loader
     }
 
-    /// Load + macro-expand the entry module and its imports. Returns the parsed modules plus the
-    /// serialized interface bytes of any import that resolved to a precompiled `.vxlib` (#219) — those
-    /// modules are never parsed; their interfaces are merged into the registry instead.
+    /// Load + macro-expand the entry module and its imports. Returns the parsed modules plus each
+    /// import that resolved to a precompiled `.vxlib`, with its module name. The loader never
+    /// parses those modules. The driver merges their interfaces into the registry.
     fn load_and_expand(
         &self,
         filename: &str,
-    ) -> Result<(Vec<crate::syntax::Program>, Vec<Vec<u8>>), String> {
+    ) -> Result<
+        (
+            Vec<crate::syntax::Program>,
+            crate::module_loader::InterfaceFiles,
+        ),
+        String,
+    > {
         let mut loader = self.module_loader();
         // The machine model loads first, so its declarations are in the unit before the program's
         // own module. It is a peer module, not an import: the program never names it, which is the
@@ -956,12 +974,10 @@ impl CompilerDriver {
         // Sorted by module name: `merge_from` is order-independent since #291, but a deterministic
         // merge order additionally keeps diagnostics and artifacts byte-stable across runs (the
         // `HashMap` iteration order here used to decide name collisions by coin flip).
-        let mut auto: Vec<(crate::symbol::Symbol, Vec<u8>)> =
-            std::mem::take(&mut loader.loaded_interfaces)
-                .into_iter()
-                .collect();
-        auto.sort_by(|a, b| a.0.cmp(&b.0));
-        let auto_interfaces: Vec<Vec<u8>> = auto.into_iter().map(|(_, b)| b).collect();
+        let mut auto_interfaces: Vec<_> = std::mem::take(&mut loader.loaded_interfaces)
+            .into_iter()
+            .collect();
+        auto_interfaces.sort_by(|a, b| a.0.cmp(&b.0));
         let mut program_arr = loader
             .into_programs()
             .map_err(|e| format!("Frontend failed to parse '{}': {}", filename, e))?;

@@ -48,9 +48,19 @@ impl std::fmt::Display for ModuleError {
 enum Resolved {
     /// A `.vx` file, to be parsed in the next wave.
     Source(PathBuf),
-    /// The serialized interface of a precompiled `.vxlib`, never parsed.
-    Interface(Vec<u8>),
+    /// A precompiled `.vxlib`, never parsed.
+    Interface(InterfaceFile),
 }
+
+/// A `.vxlib` file that an import read in place of the `.vx` source, and the serialized module
+/// interface in it.
+pub struct InterfaceFile {
+    pub path: PathBuf,
+    pub bytes: Vec<u8>,
+}
+
+/// Each `.vxlib` that the imports read, with the name of its module.
+pub type InterfaceFiles = Vec<(Symbol, InterfaceFile)>;
 
 pub struct ModuleLoader {
     /// Where the standard library is: `--std-path`, or found from the compiler itself.
@@ -61,10 +71,10 @@ pub struct ModuleLoader {
     packages: Vec<(String, PathBuf)>,
     pub loaded_modules: HashMap<crate::symbol::Symbol, Program>,
     /// Imports resolved to a precompiled `.vxlib` **interface** instead of `.vx` source (#219): the
-    /// module's source is never parsed, and its serialized module-interface bytes are collected here
-    /// (keyed by module name) for the driver to deserialize + merge into the frozen registry. This is
-    /// the automatic form of `--link-interface`.
-    pub loaded_interfaces: HashMap<crate::symbol::Symbol, Vec<u8>>,
+    /// module's source is never parsed, and its file and serialized module-interface bytes are
+    /// collected here (keyed by module name) for the driver to deserialize + merge into the frozen
+    /// registry. This is the automatic form of `--link-interface`.
+    pub loaded_interfaces: HashMap<crate::symbol::Symbol, InterfaceFile>,
     /// Set by [`ModuleLoader::load_all`], which returns the modules it parsed rather than storing
     /// them here. Read by [`ModuleLoader::into_programs`], so that asking this loader for modules
     /// it never kept is a crash instead of an empty compile.
@@ -216,8 +226,8 @@ impl ModuleLoader {
             for ((module_name, _), found) in pending.into_iter().zip(resolved) {
                 match found? {
                     Resolved::Source(path) => wave.push((module_name, path)),
-                    Resolved::Interface(bytes) => {
-                        self.loaded_interfaces.insert(module_name, bytes);
+                    Resolved::Interface(file) => {
+                        self.loaded_interfaces.insert(module_name, file);
                     }
                 }
             }
@@ -342,7 +352,10 @@ impl ModuleLoader {
         if let Some(artifact) = self.resolve_artifact_path(path) {
             let bytes =
                 crate::metadata::read_interface_file(&artifact).map_err(ModuleError::Interface)?;
-            return Ok(Resolved::Interface(bytes));
+            return Ok(Resolved::Interface(InterfaceFile {
+                path: artifact,
+                bytes,
+            }));
         }
         match self.resolve_module_path(path) {
             Some(p) => Ok(Resolved::Source(p)),
@@ -506,8 +519,8 @@ impl ModuleLoader {
         // Both loaders ask `resolve_import` rather than each probing for the artifact themselves,
         // so the two cannot come to different conclusions about which file an import leads to.
         let resolved_path = match self.resolve_import(path)? {
-            Resolved::Interface(bytes) => {
-                self.loaded_interfaces.insert(module_name, bytes);
+            Resolved::Interface(file) => {
+                self.loaded_interfaces.insert(module_name, file);
                 return Ok(());
             }
             Resolved::Source(p) => p,
