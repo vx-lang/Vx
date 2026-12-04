@@ -203,9 +203,9 @@ impl<K : Hash + Eq, V> HashMap<K, V> {
     while groups * 14 < n {
       groups = groups * 2;
     }
-    let ctrl : *mut u8 = vec_alloc(1, (groups as i64) * 16 + 16);
+    let ctrl : *mut u8 = vec_alloc(1, (groups as i64) * 16 + 16, vec_align());
     map_fill_empty(ctrl, groups);
-    let entries : *mut MapEntry<K, V> = vec_alloc(sizeof<MapEntry<K, V>>(), (groups as i64) * 16);
+    let entries : *mut MapEntry<K, V> = vec_alloc(sizeof<MapEntry<K, V>>(), (groups as i64) * 16, heap_align<MapEntry<K, V>>());
     return HashMap<K, V> {
       ctrl : ctrl,
       entries : entries,
@@ -481,7 +481,7 @@ impl<K, V> Drop for HashMap<K, V> {
     unsafe { dealloc(ctrl, vec_align()) };
     if sizeof<MapEntry<K, V>>() > 0 {
       let entries : *mut i8 = self.entries;
-      unsafe { dealloc(entries, vec_align()) };
+      unsafe { dealloc(entries, heap_align<MapEntry<K, V>>()) };
     }
   }
 }

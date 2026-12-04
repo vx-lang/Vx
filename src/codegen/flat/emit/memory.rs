@@ -111,6 +111,18 @@ impl FnEmit<'_> {
             // A `<N x T>` local that a loop or a branch changes: a rank-0 memref of the vector.
             let v = VectorTy::new(&e, lanes).ok_or(crate::emitter_gap!())?;
             let n = format!("%v{idx}");
+            if ins.imm == 1 {
+                // A vector whose address is taken: an `llvm.alloca`, so `&v` is a `!llvm.ptr`.
+                let cnt = format!("%n{idx}");
+                self.emit_slot(&format!("  {cnt} = llvm.mlir.constant(1 : i32) : i32\n"));
+                self.emit_slot(&format!(
+                    "  {n} = llvm.alloca {cnt} x {v} {{alignment = 64 : i64}} : (i32) -> !llvm.ptr\n"
+                ));
+                self.names[idx] = n;
+                self.vpslot_of[idx] = Some(v);
+                self.ptr_of[idx] = true;
+                return Ok(());
+            }
             // The vector's loads and stores use its own alignment, up to 64 bytes, which is more
             // than the default alignment of the slot.
             self.emit_slot(&format!(
@@ -187,6 +199,13 @@ impl FnEmit<'_> {
             .flatten()
         {
             self.body += &format!("  memref.store {val}, {slot}[] : memref<{v}>\n");
+        } else if let Some(v) = self
+            .vpslot_of
+            .get(ins.operand1.0 as usize)
+            .cloned()
+            .flatten()
+        {
+            self.body += &format!("  llvm.store {val}, {slot} : {v}, !llvm.ptr\n");
         } else if let Some(mt) = self
             .tslot_of
             .get(ins.operand1.0 as usize)
@@ -257,6 +276,20 @@ impl FnEmit<'_> {
                 .ok_or(crate::emitter_gap!())?;
             let n = format!("%v{idx}");
             self.body += &format!("  {n} = memref.load {slot}[] : memref<{v}>\n");
+            self.names[idx] = n;
+            self.vec_of[idx] = Some(v);
+        } else if let Some(v) = self
+            .vpslot_of
+            .get(ins.operand1.0 as usize)
+            .cloned()
+            .flatten()
+        {
+            let slot = self
+                .names
+                .get(ins.operand1.0 as usize)
+                .ok_or(crate::emitter_gap!())?;
+            let n = format!("%v{idx}");
+            self.body += &format!("  {n} = llvm.load {slot} : !llvm.ptr -> {v}\n");
             self.names[idx] = n;
             self.vec_of[idx] = Some(v);
         } else if let Some(mt) = self

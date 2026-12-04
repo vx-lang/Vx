@@ -67,8 +67,8 @@ pub fn vector_gid(elem: &ElementType, lanes: usize) -> TypeId {
 
 /// The element type and the count of lanes of the vector whose GID is `gid`, the inverse of
 /// `vector_gid`. A count of lanes is a power of two (the checker refuses any other), so it
-/// tries each scalar element with each count up to 1024. Only a slot or the result of an `mlir!`
-/// block asks, so the search costs little.
+/// tries each scalar element with each count up to 1024. Only a slot, the result of an `mlir!`
+/// block, or a pointer to no other type asks, so the search costs little.
 pub fn vector_of_gid(gid: TypeId) -> Option<(ElementType, usize)> {
     use ElementType::*;
     let elems = [
@@ -1472,8 +1472,8 @@ impl<'r> Lowerer<'r> {
         if matches!(v.ty, LoweredTy::Tensor { .. }) {
             self.tensor_depth.insert(v.reg.0, self.block_frames.len());
         }
-        let materialized_scalar =
-            matches!(v.ty, LoweredTy::Scalar(_)) && self.materialized.contains(&name);
+        let materialized_value = matches!(v.ty, LoweredTy::Scalar(_) | LoweredTy::Vector { .. })
+            && self.materialized.contains(&name);
         // The per-local slot decision (§3.2 step 2 + §5 escape refinement):
         //   - an aggregate always needs a slot (its fields must be `getelementptr`'d, #215);
         //   - a scalar needs one only if its address is *materialized* (an escaping `&x`, #275) or it is
@@ -1495,7 +1495,7 @@ impl<'r> Lowerer<'r> {
             LoweredTy::Aggregate(_) => true,
             // Code that lane 0 alone runs keeps each name in a slot, which later code can read.
             LoweredTy::Scalar(_) => {
-                materialized_scalar
+                materialized_value
                     || (self.has_control_flow && self.mutated.contains(&name))
                     || self.across.on_lane0
             }
@@ -1506,7 +1506,9 @@ impl<'r> Lowerer<'r> {
             }
             // A vector is a value, as a scalar is.
             LoweredTy::Vector { .. } => {
-                (self.has_control_flow && self.mutated.contains(&name)) || self.across.on_lane0
+                materialized_value
+                    || (self.has_control_flow && self.mutated.contains(&name))
+                    || self.across.on_lane0
             }
             _ => self.memory,
         };
@@ -1515,7 +1517,7 @@ impl<'r> Lowerer<'r> {
             // pointer, not a rank-0 `memref` (which cannot be `getelementptr`'d). Signalled to codegen
             // by `imm = 1` on the `Alloca`; a memory-mode-but-never-borrowed scalar keeps the memref
             // (`imm = 0`). This matches the AST codegen, which allocas every mutable scalar as `!llvm.ptr`.
-            let slot = if materialized_scalar {
+            let slot = if materialized_value {
                 self.emit_typed(Opcode::Alloca, Register(0), Register(0), v.ty.clone(), 1)
             } else {
                 self.emit_alloca(v.ty.clone())
@@ -2408,6 +2410,7 @@ impl<'r> Lowerer<'r> {
                     let addr_gid = match &fty {
                         FieldTy::Nominal(gid) => Some(*gid),
                         FieldTy::Scalar(e) => Some(scalar_gid(e)),
+                        FieldTy::Vector(e, lanes) => Some(vector_gid(e, *lanes)),
                         // A pointer field, such as the `*mut T` that `SharedCell<*mut T>` holds.
                         FieldTy::Opaque
                             if matches!(self.infer_ast_type(&b.expr), Some(Type::Pointer(..))) =>
@@ -5295,7 +5298,10 @@ impl<'r> Lowerer<'r> {
             _ => return None,
         };
         match self.lower_ty_synth(inner)? {
-            e @ (LoweredTy::Scalar(_) | LoweredTy::Aggregate(_) | LoweredTy::Ptr) => Some(e),
+            e @ (LoweredTy::Scalar(_)
+            | LoweredTy::Aggregate(_)
+            | LoweredTy::Ptr
+            | LoweredTy::Vector { .. }) => Some(e),
             // A raw pointer to tensors, a channel's buffer, holds their descriptors. A reference to
             // a tensor is the descriptor itself, so its elements are the tensor's numbers.
             e @ LoweredTy::Tensor { .. } if matches!(ty, Type::Pointer(..)) => Some(e),
@@ -9509,6 +9515,14 @@ fn parse_scalar_type_arg(s: &str) -> Type {
             return ty;
         }
     }
+    // A vector argument (`Box<<4 x f64>>`).
+    if s.starts_with('<') {
+        let tokens = crate::lexer::Lexer::new(s).tokenize();
+        let mut parser = crate::parser::Parser::new(&tokens, s);
+        if let Ok(ty @ Type::Simd(..)) = parser.parse_type() {
+            return ty;
+        }
+    }
     // A `const` argument (`Array<f32, 10>`) is the literal it was written as.
     if s.chars().all(|c| c.is_ascii_digit()) && !s.is_empty() {
         return Type::Const(Box::new(Expr::Number(crate::syntax::NumberExpr::new(
@@ -9676,6 +9690,7 @@ fn sizeof_bytes(ty: &Type) -> Option<u64> {
         Type::Tensor(_, dims, _) if !dims.is_empty() => {
             crate::layout::tensor_descriptor_bytes(dims.len()) as u64
         }
+        Type::Simd(e, lanes) => crate::layout::vector_size_align(e, *lanes)?.0 as u64,
         _ => return None,
     })
 }

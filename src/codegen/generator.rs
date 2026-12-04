@@ -347,6 +347,20 @@ pub(crate) fn returns_through_slot(ty_text: &str) -> bool {
     ty_text.starts_with("memref<") && !ty_text.contains('?') && !ty_text.contains(',')
 }
 
+/// Whether a type spelling has an `x` outside a vector type, as the extents of `memref<4xf32>`
+/// have. The slot of one vector, `memref<vector<4xf64>>`, holds one value, as `memref<f64>` does.
+pub(crate) fn has_extents(ty_text: &str) -> bool {
+    let mut rest = ty_text;
+    while let Some(start) = rest.find("vector<") {
+        if rest[..start].contains('x') {
+            return true;
+        }
+        rest = &rest[start..];
+        rest = &rest[rest.find('>').map_or(rest.len(), |end| end + 1)..];
+    }
+    rest.contains('x')
+}
+
 /// The width in bits of a scalar MLIR type, so `i8` gives 8. `None` for anything with no
 /// width of its own, such as a pointer or an aggregate.
 pub(crate) fn scalar_type_bits(ty_text: &str) -> Option<u32> {
@@ -590,7 +604,7 @@ impl<'c> MeliorGenerator<'c> {
     pub fn is_scalar_memref(&self, ty: &Type<'c>) -> bool {
         let ty_str = ty.to_string();
         ty_str.starts_with("memref<")
-            && !ty_str.contains('x')
+            && !has_extents(&ty_str)
             && !ty_str.starts_with("memref<memref<")
     }
 
@@ -973,7 +987,7 @@ impl<'c> MeliorGenerator<'c> {
         // nested `&mut r` is lowered (#278) — the resulting `!llvm.ptr` aliases the same storage. (#273)
         if to_ty == self.ptr_ty
             && from_str.starts_with("memref<")
-            && !from_str.contains('x')
+            && !has_extents(&from_str)
             && !from_str.starts_with("memref<memref<")
         {
             let raw_idx = block
@@ -1017,7 +1031,7 @@ impl<'c> MeliorGenerator<'c> {
         // descriptor whose two pointers are `val` and whose offset is 0.
         if from_ty == self.ptr_ty
             && to_str.starts_with("memref<")
-            && !to_str.contains('x')
+            && !has_extents(&to_str)
             && !to_str.starts_with("memref<memref<")
         {
             use melior::ir::operation::OperationBuilder;
@@ -2456,6 +2470,7 @@ impl<'c> MeliorGenerator<'c> {
             syntax::Type::Pointer(..) | syntax::Type::Borrow { .. } | syntax::Type::Ref(..) => {
                 Some((8, 8))
             }
+            syntax::Type::Simd(e, lanes) => crate::layout::vector_size_align(e, *lanes),
             syntax::Type::Pinned(inner, _)
             | syntax::Type::Verified(inner)
             | syntax::Type::Distinct(inner)
