@@ -375,6 +375,21 @@ pub(crate) fn memref_shape(ty: Type<'_>) -> Vec<i64> {
         .collect()
 }
 
+/// The extents of a vector type: `[2, 4]` for `vector<2x4xf32>`. `None` for any other type, and
+/// for a scalable vector, whose extents are only known when the program runs.
+pub(crate) fn vector_shape(ty: Type<'_>) -> Option<Vec<i64>> {
+    let raw = ty.to_raw();
+    if !ty.is_vector() || unsafe { mlir_sys::mlirVectorTypeIsScalable(raw) } {
+        return None;
+    }
+    let rank = unsafe { mlir_sys::mlirShapedTypeGetRank(raw) };
+    Some(
+        (0..rank as isize)
+            .map(|d| unsafe { mlir_sys::mlirShapedTypeGetDimSize(raw, d) })
+            .collect(),
+    )
+}
+
 /// Whether `ty` is a memref with a `strided<..>` layout, such as a row of a larger tensor.
 pub(crate) fn is_strided_memref(ty: Type<'_>) -> bool {
     use melior::ir::attribute::AttributeLike;
