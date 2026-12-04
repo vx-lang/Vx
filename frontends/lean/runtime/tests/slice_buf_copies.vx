@@ -53,23 +53,23 @@ fn set_first(u : &mut Unique<Vec<Tracked>>, v : i64) -> void {
 
 fn main() -> i32 {
   let a = three();
-  println!("len {} last {}", a.len(), a.get_verified(2u64).v);
+  println!("len {} last {}", a.len(), a.get(2u64).v);
 
-  let first = a.get_verified(0u64) as *const Tracked;
+  let first = a.get(0u64) as *const Tracked;
   let buffer = a.buf.get() as *const Vec<Tracked>;
   let mut only = a.into_mut();
   set_first(&mut only, 11);
   let changed = SliceBuf<Tracked>::from_unique(only);
-  let same_elements = eq(first, changed.get_verified(0u64) as *const Tracked);
+  let same_elements = eq(first, changed.get(0u64) as *const Tracked);
   let same_buffer = eq(buffer, changed.buf.get() as *const Vec<Tracked>);
-  println!("one owner: {} {}, same elements: {}, same buffer: {}", changed.get_verified(0u64).v, changed.count(), same_elements, same_buffer);
+  println!("one owner: {} {}, same elements: {}, same buffer: {}", changed.get(0u64).v, changed.count(), same_elements, same_buffer);
 
   let other = changed.clone_ref();
   let mut copy = other.into_mut();
   set_first(&mut copy, 12);
   let copied = SliceBuf<Tracked>::from_unique(copy);
-  let copied_elements = eq(changed.get_verified(0u64) as *const Tracked, copied.get_verified(0u64) as *const Tracked);
-  println!("two owners: {} {} {} {}, same elements: {}", changed.get_verified(0u64).v, copied.get_verified(0u64).v, changed.count(), copied.count(), copied_elements);
+  let copied_elements = eq(changed.get(0u64) as *const Tracked, copied.get(0u64) as *const Tracked);
+  println!("two owners: {} {} {} {}, same elements: {}", changed.get(0u64).v, copied.get(0u64).v, changed.count(), copied.count(), copied_elements);
   return 0;
 }
 

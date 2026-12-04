@@ -14,8 +14,9 @@ checks its standard output in one of two ways:
 - When a Lean file with the same name is beside the test, the runner builds that file with
   Lean's C backend and runs it. The two programs must give the same standard output, standard
   error and exit code.
-- Otherwise, each `// EXPECT: ` line of the test is one line of the output, in order, and the
-  exit code must be 0.
+- Otherwise, each `// EXPECT: ` line of the test is one line of the output, in order. The exit
+  code must be 0, or the number of a `// EXIT: ` line. A negative number is the signal that
+  stopped the program: a Vx `panic` gives -6 (SIGABRT).
 
 It also runs `vxc --audit` on each test. The audit must list trusted code in the frontend only in
 `lean_trusted`.
@@ -47,6 +48,7 @@ OUT = TESTS / "out" / "runtime"
 RUN_SECONDS = 120
 
 EXPECT = re.compile(r"^// EXPECT: ?(.*)$")
+EXIT = re.compile(r"^// EXIT: (-?\d+)$")
 # A line of the audit: the file, the line and the column of one trusted fact.
 AUDIT_LINE = re.compile(r"^(\S+):\d+:\d+: ")
 
@@ -181,12 +183,14 @@ def run_test(test, vxc):
         if lean_file.exists():
             expected = run_program(build_lean(lean_file, work))
         else:
-            lines = [m.group(1) for m in map(EXPECT.match, test.read_text().splitlines()) if m]
+            text = test.read_text().splitlines()
+            lines = [m.group(1) for m in map(EXPECT.match, text) if m]
             if not lines:
                 raise Failure("the test has no `// EXPECT:` line and no Lean file beside it")
             stdout = "".join(line + "\n" for line in lines).encode()
+            exits = [int(m.group(1)) for m in map(EXIT.match, text) if m]
             # The stderr of a test with EXPECT lines is not checked.
-            expected = (stdout, actual[1], 0)
+            expected = (stdout, actual[1], exits[0] if exits else 0)
     except Failure as e:
         return str(e)
     diff = differences(expected, actual)

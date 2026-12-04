@@ -13,7 +13,7 @@
 //   same address. An allocation counter can.
 // - `take_unique` and `try_unique` with two owners,
 // - a value that is never freed (count 0),
-// - a count after `mark_mt`, which is below 0,
+// - four tasks that each clone and drop the value 1000 times, and a last drop in another task,
 // - `Unique::into_value`, and a `Shared` inside a `Shared`.
 import core::option;
 import core::ptr;
@@ -112,27 +112,37 @@ fn never_freed() -> void {
   println!("end of never_freed");
 }
 
-fn atomic_counts() -> void {
+fn clone_and_drop_many(a : &Shared<Noisy>) -> void {
+  for _i in 0i64..1000i64 {
+    let b = a.clone_ref();
+    drop(b);
+  }
+}
+
+fn drop_in_a_task(b : Shared<Noisy>) -> void {
+  drop(b);
+}
+
+fn counts_across_tasks() -> void {
   let a = Shared<Noisy>::new(Noisy {
     id : 5
   });
+  tasks {
+    for _t in 0i64..4i64 {
+      spawn {
+        clone_and_drop_many(&a);
+      };
+    }
+  };
+  println!("after the tasks: {}", a.count());
   let b = a.clone_ref();
-  a.mark_mt();
-  println!("mark_mt: {}", a.count());
-  let c = b.clone_ref();
-  println!("clone: {}", a.count());
-  drop(c);
-  drop(b);
-  println!("drops: {}", a.count());
-  match a.take_unique() {
-    Option<Unique<Noisy>>::Some(_u) => {
-      println!("unique");
-    }
-    Option<Unique<Noisy>>::None => {
-      println!("atomic: not unique");
-    }
-  }
-  println!("end of atomic_counts");
+  drop(a);
+  tasks {
+    spawn {
+      drop_in_a_task(b);
+    };
+  };
+  println!("end of counts_across_tasks");
 }
 
 fn into_value_and_nesting() -> void {
@@ -157,7 +167,7 @@ fn main() -> i32 {
   reuse_with_one_owner();
   no_reuse_with_two_owners();
   never_freed();
-  atomic_counts();
+  counts_across_tasks();
   into_value_and_nesting();
   return 0;
 }
@@ -177,12 +187,9 @@ fn main() -> i32 {
 // EXPECT: persistent: 0 0
 // EXPECT: persistent: not unique
 // EXPECT: end of never_freed
-// EXPECT: mark_mt: -2
-// EXPECT: clone: -3
-// EXPECT: drops: -1
+// EXPECT: after the tasks: 1
 // EXPECT: drop 5
-// EXPECT: atomic: not unique
-// EXPECT: end of atomic_counts
+// EXPECT: end of counts_across_tasks
 // EXPECT: into_value: 6
 // EXPECT: drop 6
 // EXPECT: inner count: 1

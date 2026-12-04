@@ -8,8 +8,8 @@
 // `SliceBuf<T>` is the buffer of a Lean array: a `Vec<T>` in a `Shared`, so that several arrays
 // can share one buffer.
 //
-// - `get_verified` reads an element without a bounds check, through `vec_get_verified` of
-//   lean_trusted. Use it only for an index that Lean proved in range.
+// - `get` checks the bound of every index, also one that Lean proved in range. A Lean proof can
+//   come from `sorry` or a false axiom, so it does not make an unchecked read safe.
 // - `into_mut` gives the buffer to change. It copies the buffer first when other arrays share
 //   it, and copies nothing when the array is its only owner.
 //===----------------------------------------------------------------------===//
@@ -17,7 +17,6 @@ import core::clone;
 import core::option;
 import core::result;
 import lean_trusted::shared;
-import lean_trusted::verified_index;
 import std::vec;
 
 struct SliceBuf<T> {
@@ -55,9 +54,14 @@ SliceBuf<T> {
     };
   }
 
-  /// The element at `idx`, with no bounds check. Lean proved that `idx < len`.
-  pub fn get_verified(self : &SliceBuf<T>, idx : u64) -> &T {
-    return vec_get_verified(self.buf.get(), idx);
+  /// The element at `idx`. An index out of range stops the program. A `Vec` index is an `i32`,
+  /// and the check makes the conversion exact.
+  pub fn get(self : &SliceBuf<T>, idx : u64) -> &T {
+    let v : &Vec<T> = self.buf.get();
+    if idx >= v.len() as u64 {
+      panic("SliceBuf: index out of range");
+    }
+    return v.get_ref(idx as i32);
   }
 }
 
