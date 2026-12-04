@@ -30,6 +30,21 @@ enum Answer {
 
 impl Copy for Answer {}
 
+/// Why `Solver::search` stopped.
+enum Stop {
+  // Each variable has a value, and no clause is false. `Solver::finish` keeps the values.
+  Full,
+  // A variable of `Solver::watch_value` got a value since the last stop, and no clause is false.
+  // Some variables have no value yet.
+  Partial,
+  // No values make each clause hold.
+  Unsat,
+  // The search reached its step limit.
+  Unknown,
+}
+
+impl Copy for Stop {}
+
 // The words before the literals of a clause in the arena: its size, its flags, its LBD (the
 // number of decision levels in it) and its id.
 const HEADER : i32 = 4;
@@ -133,6 +148,18 @@ struct Solver {
   // that it left out of the learned clause, oldest first.
   chain : Vec<i32>,
   minimized : Vec<i32>,
+  // The state of a search that `search` stops and goes on with: the restarts so far, the
+  // conflicts until the next restart and until the next removal of learned clauses, the count
+  // `theory_values` at the last stop, and a false clause that `add_clause_now` found, or NONE.
+  restarts : i32,
+  until_restart : i64,
+  next_reduce : i64,
+  stopped_at : i64,
+  pending : i32,
+  // For each variable: whether `search` stops when it gets a value. And the number of times such
+  // a variable got a value.
+  theory : Vec<bool>,
+  theory_values : i64,
 }
 
 impl Solver {
@@ -177,7 +204,14 @@ impl Solver {
       trail_pos : Vec<i32>::new(),
       var_stamp : Vec<i64>::new(),
       chain : Vec<i32>::new(),
-      minimized : Vec<i32>::new()
+      minimized : Vec<i32>::new(),
+      restarts : 0,
+      until_restart : 0i64,
+      next_reduce : 0i64,
+      stopped_at : 0i64,
+      pending : NONE,
+      theory : Vec<bool>::new(),
+      theory_values : 0i64
     };
   }
 
@@ -197,6 +231,7 @@ impl Solver {
     self.seen.push(false);
     self.heap_index.push(-1);
     self.model.push(UNSET);
+    self.theory.push(false);
     // A list that `reset` emptied stays, with its memory.
     let l = self.values.len() - 2;
     if self.watches.len() <= l {
@@ -498,6 +533,13 @@ impl Solver {
     self.var_stamp.clear();
     self.chain.clear();
     self.minimized.clear();
+    self.restarts = 0;
+    self.until_restart = 0i64;
+    self.next_reduce = 0i64;
+    self.stopped_at = 0i64;
+    self.pending = NONE;
+    self.theory.clear();
+    self.theory_values = 0i64;
   }
 
   /// The most steps that one `solve` may take before it answers `Unknown`, or -1 for no limit.
@@ -508,55 +550,217 @@ impl Solver {
 
   /// Searches for values that make each clause hold.
   pub fn solve(self : &mut Solver) -> Answer {
+    self.start_search();
+    match self.run(false) {
+      Stop::Full => {
+        self.finish();
+        return Answer::Sat;
+      },
+      Stop::Partial => {
+        panic("Solver::solve: a search with no stops stopped. This is a bug in std::algo::sat.");
+      },
+      Stop::Unsat => {
+        return Answer::Unsat;
+      },
+      Stop::Unknown => {
+        return Answer::Unknown;
+      }
+    }
+  }
+
+  /// Makes `search` stop when variable `v` gets a value. Without such variables, it stops only
+  /// when each variable has a value.
+  pub fn watch_value(self : &mut Solver, v : i32) -> void {
+    self.theory.set(v - 1, true);
+  }
+
+  /// Starts a search that `search` makes in parts. Between the parts, the caller can read the
+  /// values with `current` and add clauses with `add_clause_now`.
+  pub fn start_search(self : &mut Solver) -> void {
+    self.restarts = 0;
+    self.until_restart = 100i64 * luby(0);
+    self.next_reduce = self.conflicts + 2000i64;
+    self.stopped_at = -1i64;
+    self.pending = NONE;
+  }
+
+  /// Goes on with the search of `start_search`, as `solve` searches. It stops when a variable of
+  /// `watch_value` got a value and no clause is false, when each variable has a value, or with an
+  /// answer. The step limit counts from this call.
+  pub fn search(self : &mut Solver) -> Stop {
+    return self.run(true);
+  }
+
+  // The search of `solve` and `search`, from the state of `start_search`. With `stop_partial`, it
+  // stops when a variable of `watch_value` got a value. At `Full`, `model` has the values.
+  fn run(self : &mut Solver, stop_partial : bool) -> Stop {
     if !self.ok {
-      return Answer::Unsat;
+      return Stop::Unsat;
     }
     let first_step = self.conflicts + self.propagations;
-    let mut restarts = 0;
-    let mut until_restart : i64 = 100i64 * luby(restarts);
-    let mut next_reduce : i64 = self.conflicts + 2000i64;
     loop {
-      let conflict = self.propagate();
+      let mut conflict = self.pending;
+      self.pending = NONE;
+      if conflict == NONE {
+        conflict = self.propagate();
+      }
       if conflict != NONE {
         self.conflicts += 1i64;
         if self.trail_lim.len() == 0 {
           self.derive_empty(conflict);
           self.ok = false;
-          return Answer::Unsat;
+          return Stop::Unsat;
         }
         self.learn(conflict);
-        until_restart -= 1i64;
-        if self.conflicts >= next_reduce {
+        self.until_restart -= 1i64;
+        if self.conflicts >= self.next_reduce {
           self.reduce_db();
-          next_reduce = self.conflicts + 2000i64 + 300i64 * self.reductions;
+          self.next_reduce = self.conflicts + 2000i64 + 300i64 * self.reductions;
         }
         continue;
       }
-      if self.step_limit >= 0i64 && self.conflicts + self.propagations - first_step > self.step_limit {
+      let taken = self.conflicts + self.propagations - first_step;
+      if self.step_limit >= 0i64 && taken > self.step_limit {
         self.cancel_until(0);
-        return Answer::Unknown;
+        return Stop::Unknown;
       }
-      if until_restart <= 0i64 {
-        restarts += 1;
-        until_restart = 100i64 * luby(restarts);
+      if stop_partial && self.theory_values != self.stopped_at {
+        self.stopped_at = self.theory_values;
+        return Stop::Partial;
+      }
+      if self.until_restart <= 0i64 {
+        self.restarts += 1;
+        self.until_restart = 100i64 * luby(self.restarts);
         self.cancel_until(0);
         continue;
       }
       let next = self.pick_branch();
       if next == NONE {
-        // Each variable has a value, and no clause is false.
         for v in 0..self.num_vars() {
           let value = self.values.get(2 * v);
           self.model.set(v, value);
         }
-        self.cancel_until(0);
-        return Answer::Sat;
+        return Stop::Full;
       }
       let start = self.trail.len();
       self.trail_lim.push(start);
       self.decisions += 1i64;
       self.enqueue(next, NONE, 0);
     }
+  }
+
+  /// Ends a search after `search` stopped with `Full`. `value` reads the values of that stop.
+  pub fn finish(self : &mut Solver) -> void {
+    self.cancel_until(0);
+  }
+
+  /// The number of literals that have a value in the search now.
+  pub fn num_assigned(self : &Solver) -> i32 {
+    return self.trail.len();
+  }
+
+  /// Literal `i` of those that have a value in the search now, in the order they got it, as a
+  /// DIMACS literal.
+  pub fn assigned(self : &Solver, i : i32) -> i32 {
+    return to_dimacs(self.trail.get(i));
+  }
+
+  /// The value of variable `v` in the search now: 1 for true, -1 for false, 0 for none.
+  pub fn current(self : &Solver, v : i32) -> i32 {
+    let x = self.values.get(2 * (v - 1));
+    if x == TRUE {
+      return 1;
+    }
+    if x == FALSE {
+      return -1;
+    }
+    return 0;
+  }
+
+  /// Adds the clause `lits` while `search` is stopped, as `add_clause` adds it before a search,
+  /// with the next id. When the values now make each literal but one false, the clause gives that
+  /// literal its value. When they make each literal false, the search goes back to the highest
+  /// level of the clause, and the next `search` starts from this conflict.
+  pub fn add_clause_now(self : &mut Solver, lits : &Vec<i32>) -> void {
+    if self.trail_lim.len() == 0 {
+      self.add_clause(lits);
+      return;
+    }
+    self.stamp += 1i64;
+    let mark = self.stamp;
+    let mut clause = Vec<i32>::new();
+    for i in 0..lits.len() {
+      let x = lits.get(i);
+      if x == 0 {
+        panic("Solver::add_clause_now: 0 is not a literal");
+      }
+      let v = if x > 0 {
+        x
+      } else {
+        -x
+      };
+      while self.num_vars() < v {
+        let _added = self.new_var();
+      }
+      let l = to_lit(x);
+      // A clause with a literal and its negation always holds. It still takes an id.
+      if self.lit_stamp.get(negate(l)) == mark {
+        self.next_id += 1;
+        return;
+      }
+      if self.lit_stamp.get(l) != mark {
+        self.lit_stamp.set(l, mark);
+        clause.push(l);
+      }
+    }
+    if clause.len() < 2 {
+      self.cancel_until(0);
+      self.add_clause(lits);
+      return;
+    }
+    let id = self.next_id;
+    self.next_id += 1;
+    if !self.ok {
+      return;
+    }
+    // The literals that are not false come first, then the false ones, highest level first, so
+    // that the clause watches the right two.
+    for i in 1..clause.len() {
+      let x = clause.get(i);
+      let key = self.watch_rank(x);
+      let mut j = i;
+      while j > 0 && self.watch_rank(clause.get(j - 1)) < key {
+        let before = clause.get(j - 1);
+        clause.set(j, before);
+        j -= 1;
+      }
+      clause.set(j, x);
+    }
+    let c = self.alloc(&clause, false, 0, id);
+    self.attach(c);
+    let a = clause.get(0);
+    if self.values.get(a) != FALSE {
+      if self.values.get(a) == UNSET && self.values.get(clause.get(1)) == FALSE {
+        self.enqueue(a, c, 0);
+      }
+      return;
+    }
+    // A false clause of a lower level replaces one that an earlier call found. Going back to
+    // that level makes the other one not false.
+    let top = self.level.get(var_of(a));
+    if self.pending == NONE || top < self.trail_lim.len() {
+      self.cancel_until(top);
+      self.pending = c;
+    }
+  }
+
+  // The order of literal `l` in a clause that `add_clause_now` adds: a literal that is not false
+  // before a false one, and a false one of a higher level before one of a lower level.
+  fn watch_rank(self : &Solver, l : i32) -> i32 {
+    if self.values.get(l) != FALSE {
+      return 2147483647;
+    }
+    return self.level.get(var_of(l));
   }
 
   /// The value of variable `v` when `solve` last answered `Sat`. Stops the program when there is
@@ -599,6 +803,9 @@ impl Solver {
     let v = var_of(l);
     let current = self.trail_lim.len();
     let place = self.trail.len();
+    if self.theory.get(v) {
+      self.theory_values += 1i64;
+    }
     self.values.set(l, TRUE);
     self.values.set(negate(l), FALSE);
     self.level.set(v, current);
