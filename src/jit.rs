@@ -38,21 +38,31 @@ fn triple_arch_and_os(triple: &str) -> (&str, &str) {
     (arch, os)
 }
 
+fn parse_run_with(value: &str) -> Option<Vec<String>> {
+    let words: Vec<String> = value.split_whitespace().map(str::to_string).collect();
+
+    (!words.is_empty()).then_some(words)
+}
+
 /// The command `VX_RUN_WITH` names, as words: its program, then its arguments.
 ///
 /// `VX_RUN_WITH="qemu-riscv64 -L /usr/riscv64-linux-gnu"` runs a program through
 /// QEMU's RISC-V user mode with the glibc sysroot of the cross toolchain, which is
-/// how a program built for another machine runs on the machine vxc runs on (#4305
-/// P0.3). The command runs the compiled program as its argument, so a wrapper --
-/// `valgrind`, `env`, a logger -- works the same way.
+/// how a program built for another machine runs on the machine vxc runs on.
 ///
 /// Split on whitespace, with no quoting and no shell words: a path with a space in
 /// it names itself through a wrapper script. `None` when the variable is unset or
 /// blank, which runs the program directly, as before.
-fn run_with_command() -> Option<Vec<String>> {
-    let value = std::env::var("VX_RUN_WITH").ok()?;
-    let words: Vec<String> = value.split_whitespace().map(str::to_string).collect();
-    (!words.is_empty()).then_some(words)
+fn run_with_command() -> Result<Option<Vec<String>>, String> {
+    let Some(value) = std::env::var_os("VX_RUN_WITH") else {
+        return Ok(None);
+    };
+
+    let value = value
+        .into_string()
+        .map_err(|value| format!("VX_RUN_WITH is not valid UTF-8: {value:?}"))?;
+
+    Ok(parse_run_with(&value))
 }
 
 /// The target triple of the machine running the compiler, from `llvm-config --host-target`.
@@ -638,9 +648,8 @@ pub fn execute_mlir_streams(
         if declared_arch != native_arch || declared_os != native_os {
             return Err(format!(
                 "the host file declares a machine for '{}', but vxc runs on '{}'. Vx cannot \
-                 build a program for another machine yet: it cannot link one for a \
-                 different system, or run one under an emulator. Name a host file that \
-                 describes this machine, or omit --host.",
+                link a program for a different system yet. Name a host file that \
+                describes this machine, or omit --host.",
                 spec.triple, native
             ));
         }
@@ -817,7 +826,7 @@ pub fn execute_mlir_streams(
 
     run_cmd(clang_cmd, "clang")?;
 
-    let with = run_with_command();
+    let with = run_with_command()?;
     match &with {
         Some(with) => println!(
             "[JIT] Executing native binary through '{}'...",
@@ -857,7 +866,13 @@ pub fn execute_mlir_streams(
 
     // Without this, `output()` gives the program `/dev/null` as its standard input.
     exe_cmd.stdin(stdin);
-    let exe_out = exe_cmd.output().map_err(|e| e.to_string())?;
+    let exe_out = exe_cmd.output().map_err(|e| match &with {
+        Some(with) => format!(
+            "Failed to start wrapper command '{}' from VX_RUN_WITH: {e}",
+            with[0]
+        ),
+        None => format!("Failed to start native program: {e}"),
+    })?;
 
     if !exe_out.status.success() {
         let err_str = String::from_utf8_lossy(&exe_out.stderr);
@@ -1005,27 +1020,16 @@ mod tests {
     /// env var is process-global, so this test puts it back the way it found it.
     #[test]
     fn vx_run_with_splits_into_a_command() {
-        let had = std::env::var("VX_RUN_WITH").ok();
-        let restore = |v: Option<String>| match v {
-            Some(v) => std::env::set_var("VX_RUN_WITH", v),
-            None => std::env::remove_var("VX_RUN_WITH"),
-        };
+        let with = parse_run_with("qemu-riscv64 -L /usr/riscv64-linux-gnu")
+            .expect("the command is not blank");
 
-        std::env::remove_var("VX_RUN_WITH");
-        assert!(run_with_command().is_none());
-
-        std::env::set_var("VX_RUN_WITH", "qemu-riscv64 -L /usr/riscv64-linux-gnu");
-        let with = run_with_command().expect("the variable is set");
         assert_eq!(
             with,
             ["qemu-riscv64", "-L", "/usr/riscv64-linux-gnu"],
             "the command splits on whitespace, in order"
         );
 
-        std::env::set_var("VX_RUN_WITH", "   ");
-        assert!(run_with_command().is_none(), "blank is unset");
-
-        restore(had);
+        assert!(parse_run_with("   ").is_none(), "blank is unset");
     }
 
     /// The cross-run check compares what a triple *names*, not how it spells it: an
