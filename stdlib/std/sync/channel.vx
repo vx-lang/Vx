@@ -161,7 +161,7 @@ impl<T> ReceiverOfAChannel for Receiver<T> {}
 pub fn channel<T : Send + Owned>(n : i64, at : Caller) -> (Sender<T>, Receiver<T>) {
   assert(n >= 1, "channel: the room must be at least 1");
   let words : *mut AtomicI64 = alloc((SLOTS + n) * 8, 8);
-  let data : *mut T = alloc(n * sizeof<T>(), 16);
+  let data : *mut T = alloc(n * sizeof<T>(), heap_align<T>());
   if is_null_mut(words) || is_null_mut(data) {
     panic("channel: out of memory");
   }
@@ -282,7 +282,7 @@ pkg fn release<T>(words : *mut AtomicI64, data : *mut T, cap : i64) -> void {
   }
   let w : *mut i8 = words;
   let d : *mut i8 = data;
-  unsafe { dealloc(w, 8); dealloc(d, 16); }
+  unsafe { dealloc(w, 8); dealloc(d, heap_align<T>()); }
 }
 
 impl<T>

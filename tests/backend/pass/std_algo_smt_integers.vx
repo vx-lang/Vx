@@ -1,0 +1,275 @@
+//===- std_algo_smt_integers.vx - Vx Compiler ---------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `std::algo::smt` answers small integer queries (QF_LIA), one for each operator. Each query has
+// one answer that is easy to find by hand, and `get-value` gives the only values that fit.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s
+import std::algo::smt;
+import std::string;
+import std::vec;
+
+// The bytes of the C string `s`, without its NUL.
+fn bytes_of(s : *const i8) -> Vec<u8> {
+  let mut out = Vec<u8>::new();
+  let mut i = 0;
+  loop {
+    let b = unsafe { s[i] };
+    if b == 0i8 {
+      break;
+    }
+    out.push(b as u8);
+    i += 1;
+  }
+  return out;
+}
+
+// Runs `text` in `s` and prints the answers.
+fn run(s : &mut Session, text : *const i8) -> void {
+  let mut out = String::new();
+  s.run(&bytes_of(text), &mut out);
+  print!("{}", &out);
+}
+
+fn main() -> i32 {
+  let mut s = Session::new();
+  run(&mut s, "(set-logic QF_LIA)
+(declare-const x Int)
+(declare-const y Int)
+(declare-const z Int)
+(declare-const p Bool)
+(push 1)
+(assert (<= 1 x 3))
+(assert (= (+ x y) 10))
+(assert (> y 8))
+(check-sat)
+(get-value (x y))
+(pop 1)
+");
+  // `x` is 1 to 3 and `y = 10 - x`. `y > 8` leaves `x = 1`.
+  // CHECK: {{^}}sat{{$}}
+  // CHECK-NEXT: {{^}}((x 1){{$}}
+  // CHECK-NEXT: {{^}} (y 9)){{$}}
+  run(&mut s, "(push 1)
+(assert (= (* 3 x) (- y (- 1))))
+(assert (< 0 y 5))
+(check-sat)
+(get-value (x y))
+(pop 1)
+");
+  // `3x = y + 1` with `y` from 1 to 4: only `y + 1 = 3` is a multiple of 3.
+  // CHECK-NEXT: {{^}}sat{{$}}
+  // CHECK-NEXT: {{^}}((x 1){{$}}
+  // CHECK-NEXT: {{^}} (y 2)){{$}}
+  run(&mut s, "(push 1)
+(assert (= (* 2 x) (+ (* 4 y) 1)))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (<= (* 2 x) (- 3)))
+(assert (>= x (- 1)))
+(check-sat)
+(pop 1)
+");
+  // `2x - 4y` is even, so it is never 1. `2x <= -3` is `x <= -2`, because -3/2 rounds down. So
+  // `x >= -1` is false.
+  // CHECK-NEXT: {{^}}unsat{{$}}
+  // CHECK-NEXT: {{^}}unsat{{$}}
+  run(&mut s, "(push 1)
+(assert (= (mod x 5) 3))
+(assert (= (div x 5) (- 2)))
+(assert (= y (div (- 7) 5)))
+(assert (= z (mod (- 7) 5)))
+(check-sat)
+(get-value (x y z))
+(pop 1)
+");
+  // `x = 5 * (-2) + 3`. In SMT-LIB, the remainder is never below zero. The reader folds
+  // `(div (- 7) 5)` and `(mod (- 7) 5)` to the same -2 and 3.
+  // CHECK-NEXT: {{^}}sat{{$}}
+  // CHECK-NEXT: {{^}}((x (- 7)){{$}}
+  // CHECK-NEXT: {{^}} (y (- 2)){{$}}
+  // CHECK-NEXT: {{^}} (z 3)){{$}}
+  run(&mut s, "(push 1)
+(assert (= y (div x (- 5))))
+(assert (= z (mod x (- 5))))
+(assert (= x 7))
+(check-sat)
+(get-value (y z))
+(pop 1)
+");
+  // A divisor below zero: `7 = -5 * -1 + 2`.
+  // CHECK-NEXT: {{^}}sat{{$}}
+  // CHECK-NEXT: {{^}}((y (- 1)){{$}}
+  // CHECK-NEXT: {{^}} (z 2)){{$}}
+  run(&mut s, "(push 1)
+(assert (= x (- (mod (+ 18446744073709551615 3) 18446744073709551616) 2)))
+(assert (= y (* 340282366920938463463374607431768211456 (- 1))))
+(assert (= z (ite (< 1 2) 3 4)))
+(assert (<= 2 2))
+(assert (not (< 2 2)))
+(check-sat)
+(get-value (x y z))
+(pop 1)
+");
+  // The reader folds each term of constants. `(2^64 - 1 + 3) mod 2^64` is 2, so `x = 0`, and `y`
+  // is `-2^128`. `1 < 2`, so the `ite` is 3. `2 <= 2` is true, and `2 < 2` is false.
+  // CHECK-NEXT: {{^}}sat{{$}}
+  // CHECK-NEXT: {{^}}((x 0){{$}}
+  // CHECK-NEXT: {{^}} (y (- 340282366920938463463374607431768211456)){{$}}
+  // CHECK-NEXT: {{^}} (z 3)){{$}}
+  run(&mut s, "(push 1)
+(assert (= y (ite p 10 20)))
+(assert (>= y 15))
+(check-sat)
+(get-value (p y))
+(pop 1)
+");
+  // Only `p = false` gives `y >= 15`.
+  // CHECK-NEXT: {{^}}sat{{$}}
+  // CHECK-NEXT: {{^}}((p false){{$}}
+  // CHECK-NEXT: {{^}} (y 20)){{$}}
+  run(&mut s, "(push 1)
+(assert (<= 0 x 1))
+(assert (<= 0 y 1))
+(assert (<= 0 z 1))
+(assert (distinct x y z))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (<= 0 x 2))
+(assert (<= 0 y 2))
+(assert (<= 0 z 2))
+(assert (distinct x y z))
+(assert (< x y z))
+(check-sat)
+(get-value (x y z))
+(pop 1)
+");
+  // Three different numbers do not fit in {0, 1}. In {0, 1, 2}, `x < y < z` gives 0, 1, 2.
+  // CHECK-NEXT: {{^}}unsat{{$}}
+  // CHECK-NEXT: {{^}}sat{{$}}
+  // CHECK-NEXT: {{^}}((x 0){{$}}
+  // CHECK-NEXT: {{^}} (y 1){{$}}
+  // CHECK-NEXT: {{^}} (z 2)){{$}}
+  run(&mut s, "(push 1)
+(assert (= x y z))
+(assert (or (> x 4) (< z (- 4))))
+(assert (<= (- 5) y 5))
+(assert (not (= x 5)))
+(check-sat)
+(get-value (x y z))
+(pop 1)
+");
+  // `x = y = z`, from -5 to 5, and not 5. Of `x > 4` and `x < -4`, only `x = -5` is left.
+  // CHECK-NEXT: {{^}}sat{{$}}
+  // CHECK-NEXT: {{^}}((x (- 5)){{$}}
+  // CHECK-NEXT: {{^}} (y (- 5)){{$}}
+  // CHECK-NEXT: {{^}} (z (- 5))){{$}}
+  run(&mut s, "(push 1)
+(assert (= (+ (* 3 x) (* 5 y)) 1))
+(assert (<= 0 x 3))
+(assert (<= 0 y 3))
+(check-sat)
+(pop 1)
+");
+  // `3x + 5y = 1` has rational solutions in the box, such as `x = 1/3, y = 0`, and no integer one.
+  // CHECK-NEXT: {{^}}unsat{{$}}
+  run(&mut s, "(push 1)
+(assert (= (+ (* 0 x) y) 7))
+(check-sat)
+(get-value (y))
+(pop 1)
+(push 1)
+(assert (>= (* 0 x) 1))
+(check-sat)
+(pop 1)
+");
+  // A product by 0 has no term in the sum. So `0x + y = 7` gives `y = 7`, and `0x >= 1` is false.
+  // CHECK-NEXT: {{^}}sat{{$}}
+  // CHECK-NEXT: {{^}}((y 7)){{$}}
+  // CHECK-NEXT: {{^}}unsat{{$}}
+  run(&mut s, "(set-option :produce-proofs true)
+(push 1)
+(assert (< x 0))
+(assert (> x 0))
+(check-sat)
+(get-proof)
+(pop 1)
+(push 1)
+(assert (= (* 2 x) 1))
+(check-sat)
+(get-proof)
+(pop 1)
+(push 1)
+(assert (distinct (mod x 4) (mod x 4)))
+(check-sat)
+(get-proof)
+(pop 1)
+");
+  // Atom 2 is `x <= -1`, and atom 3 is `x <= 0`, so `x > 0` is `-3`. The SAT solver sets 2 and
+  // -3. The simplex finds `x <= -1` and `x >= 1`, and the lemma `-2 3` is clause 4. Its
+  // certificate is one leaf: `(x - (-1)) + (1 - x) = 2 <= 0` is false. Then clauses 2, 3 and 4
+  // give the empty clause.
+  // CHECK-NEXT: {{^}}unsat{{$}}
+  // CHECK-NEXT: {{^}}(proof{{$}}
+  // CHECK-NEXT: {{^}}(lemma 4 -2 3{{$}}
+  // CHECK-NEXT: {{^}} (leaf (1 2) (1 -3))){{$}}
+  // CHECK-NEXT: {{^}}5 0 2 3 4 0{{$}}
+  // CHECK-NEXT: {{^}}){{$}}
+  // `2x <= 1` and `2x <= 0` are both `x <= 0` after the division by 2. So `(= (* 2 x) 1)` is the
+  // AND of `x <= 0` and its negation, which is false. Clause 2 is `-1`, and the proof needs no
+  // lemma.
+  // CHECK-NEXT: {{^}}unsat{{$}}
+  // CHECK-NEXT: {{^}}(proof{{$}}
+  // CHECK-NEXT: {{^}}3 0 1 2 0{{$}}
+  // CHECK-NEXT: {{^}}){{$}}
+  // The two `(mod x 4)` share their `q` and `r`, so they are the same sum and `distinct` is false.
+  // Clauses 2 to 5 give the bounds of `q` and `r`, clauses 6 and 7 make `q` 0 when `x` is from 0
+  // to 3, and clause 8 is `-1`.
+  // CHECK-NEXT: {{^}}unsat{{$}}
+  // CHECK-NEXT: {{^}}(proof{{$}}
+  // CHECK-NEXT: {{^}}9 0 1 8 0{{$}}
+  // CHECK-NEXT: {{^}}){{$}}
+  run(&mut s, "(set-option :produce-proofs false)
+(set-option :rlimit 1)
+(push 1)
+(assert (<= 0 x 1))
+(assert (<= 0 y 1))
+(assert (<= 0 z 1))
+(assert (distinct x y z))
+(check-sat)
+(pop 1)
+(set-option :rlimit 1000000)
+(push 1)
+(declare-const big Int)
+(assert (= big 123456789012345678901234567890))
+(check-sat)
+(get-value (big))
+(pop 1)
+(assert (= x 4))
+(check-sat)
+(get-value (x))
+");
+  // With a limit of 1 step, the solver stops before an answer. A scope with a new constant ends,
+  // and the query after it still works.
+  // CHECK-NEXT: {{^}}unknown{{$}}
+  // CHECK-NEXT: {{^}}sat{{$}}
+  // CHECK-NEXT: {{^}}((big 123456789012345678901234567890)){{$}}
+  // CHECK-NEXT: {{^}}sat{{$}}
+  // CHECK-NEXT: {{^}}((x 4)){{$}}
+  run(&mut s, "(assert (+ x 1))
+(assert (bvult x y))
+(assert (= x #x01))
+");
+  // A term with the wrong sort is an error.
+  // CHECK-NEXT: {{^}}(error "line 1: assert needs a Bool"){{$}}
+  // CHECK-NEXT: {{^}}(error "line 2: an argument is an Int, not a bit-vector"){{$}}
+  // CHECK-NEXT: {{^}}(error "line 3: an argument has the wrong sort"){{$}}
+  return 0;
+}

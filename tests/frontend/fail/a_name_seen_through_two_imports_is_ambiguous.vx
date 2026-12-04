@@ -1,0 +1,21 @@
+//===- a_name_seen_through_two_imports_is_ambiguous.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Neither import declares `Point`, but each one sees a different `Point` through its own import.
+// No direct import declares it, so neither one wins, and the use is an error.
+// RUN: not vxc --package tests=tests %s --action print-ast 2>&1 | FileCheck %s
+import tests::modules::imports_clash_middle;
+import tests::modules::imports_clash_right;
+
+fn main() -> i32 {
+  let p = Point {
+    w : 1i64
+  };
+  return 0;
+}
+
+// CHECK: line 15: `Point` is declared by both `tests::modules::clash_middle` and `tests::modules::clash_right`, and this module sees both through its imports

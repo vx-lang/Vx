@@ -38,6 +38,7 @@ import html
 import json
 import re
 import sys
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -64,6 +65,7 @@ DEFAULT_CARD = f"{SITE}/cards/default.png"
 CREDIT = f"{AUTHOR}, {PROJECT} (vxlang.org)"
 
 BOOK_SRC = Path("www/book/src")
+BLOG_FEED = Path("www/blog/feed.xml")
 
 # Identifiers for the schema.org graph, so the separate records on separate pages resolve to
 # one entity rather than to a new publisher per page.
@@ -123,10 +125,28 @@ def chapter_summary(src):
                 break
             continue
         para.append(stripped)
-    text = strip_markdown(" ".join(para))
+    return shorten(strip_markdown(" ".join(para)))
+
+
+def shorten(text):
+    """At most 300 characters, cut at a word."""
     if len(text) > 300:
         text = text[:297].rsplit(" ", 1)[0] + "…"
     return text
+
+
+def blog_posts():
+    """The posts in the blog's Atom feed, newest first, as (title, url, first sentence)."""
+    atom = {"a": "http://www.w3.org/2005/Atom"}
+    out = []
+    for entry in ET.parse(BLOG_FEED).getroot().findall("a:entry", atom):
+        title = entry.findtext("a:title", namespaces=atom).strip()
+        url = entry.find("a:link", atom).get("href")
+        summary = " ".join(entry.findtext("a:summary", "", namespaces=atom).split())
+        first = re.split(r"(?<=[.!?])\s+(?=[A-Z])", summary, maxsplit=1)[0]
+        out.append((title, url, shorten(first)))
+    assert out, f"no posts in {BLOG_FEED}"
+    return out
 
 
 # ---------------------------------------------------------------------------- per page
@@ -471,6 +491,47 @@ back to its source is a language nobody adopts. The full terms are at {POLICY_UR
 Everything here is under {LICENSE_NAME} ({LICENSE_URL}).
 """
 
+# The newest release, and what in it changes code written for an older Vx, which an agent may
+# know from its training data. docs/releasing.md says to update this with every release.
+RELEASE = "v0.0.6"
+RELEASE_CHANGES = [
+    (
+        "Private functions and `pkg`",
+        "docs/for-rust-programmers.html#modules-and-items",
+        "a function with no `pub` is private to its file, and a `pkg fn` is visible to each"
+        " file of its package. A call of a private function from another file is error E5005.",
+    ),
+    (
+        "Rights from `main`",
+        "docs/files-input-time.html",
+        "a program gets the rights to files, the network, environment variables, other programs"
+        " and standard input and output from `fn main(root : Root, args : Vec<String>)`."
+        " `File::open` and `TcpStream::connect` take one of these rights.",
+    ),
+    (
+        "`extern fn` exports a function to C",
+        "docs/unsafe-and-ffi.html#calling-vx-from-c",
+        "C can call an `extern fn` by its own name. A `pub fn` is not exported.",
+    ),
+    (
+        "Where an impl goes",
+        "docs/generics.html#where-an-impl-goes",
+        "only the file that declares a type writes a plain `impl` of it. Another file writes"
+        " `extern impl`.",
+    ),
+    (
+        "Type invariants",
+        "docs/contracts.html#type-invariants",
+        "the invariants of a struct go inside its braces, after the last field.",
+    ),
+    (
+        "Trusted code",
+        "docs/tooling.html#packages",
+        "`vxc --audit` lists each use of `unsafe`, `mlir!`, `extern` and `extern impl` in a"
+        " program. `--no-trusted-code NAME` makes each use in the package NAME an error.",
+    ),
+]
+
 
 def write_llms(site, pages):
     """The llmstxt.org map: what is here and where, with the request stated first."""
@@ -488,6 +549,16 @@ def write_llms(site, pages):
         "",
         f"- [Vx in one page]({SITE}/llms-small.txt): the short reference and the differences"
         " from Rust, with complete programs that compile. Read this before writing Vx.",
+        "",
+        "## The newest release",
+        "",
+        f"- [Vx {RELEASE}]({REPO}/releases/tag/{RELEASE}): the release notes. Install it with"
+        f" `curl -fsSL {SITE}/install.sh | sh`. Code written for an older Vx may need the"
+        " changes below.",
+    ]
+    for title, page, text in RELEASE_CHANGES:
+        lines.append(f"- [{title}]({SITE}/{page}): {text}")
+    lines += [
         "",
         "## Documentation",
         "",
@@ -509,6 +580,9 @@ def write_llms(site, pages):
         "",
         f"- [Blog]({SITE}/blog/): notes on the design and construction of the language.",
         f"- [Atom feed]({SITE}/blog/feed.xml)",
+    ]
+    lines += [f"- [{title}]({url}): {first}" for title, url, first in blog_posts()]
+    lines += [
         "",
         "## Optional",
         "",

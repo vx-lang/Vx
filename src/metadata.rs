@@ -95,7 +95,7 @@ impl<'a> VxMetadata<'a> {
 const VXLIB_MAGIC: &[u8; 4] = b"VXLB";
 /// Format tag folded into an FNV-1a stamp (`src/hash.rs`) written after the magic. A codec change
 /// bumps this string, so a stale artifact is *detected* (version mismatch on load) rather than misread.
-const VXLIB_FORMAT_TAG: &str = "vxlib-interface-v20";
+const VXLIB_FORMAT_TAG: &str = "vxlib-interface-v22";
 
 /// Append-only little-endian byte writer for the interface codec.
 struct Writer {
@@ -754,6 +754,7 @@ fn write_fn_body(w: &mut Writer, gid: &TypeId, body: &FnBody) -> Result<(), Stri
     w.u64(body.params.len() as u64);
     w.buf.extend_from_slice(&params.buf);
     w.buf.extend_from_slice(&sig.buf);
+    w.u8(u8::from(body.exported));
     w.u64(body.hir.len() as u64);
     for ins in &body.hir {
         write_hir_instruction(w, ins);
@@ -774,6 +775,7 @@ fn read_fn_body(r: &mut Reader) -> Result<(TypeId, FnBody), String> {
         params.push(read_type(r)?);
     }
     let ret_ty = read_type(r)?;
+    let exported = r.u8()? != 0;
     let n_hir = r.u64()? as usize;
     let mut hir = Vec::with_capacity(n_hir);
     for _ in 0..n_hir {
@@ -790,6 +792,7 @@ fn read_fn_body(r: &mut Reader) -> Result<(TypeId, FnBody), String> {
             name,
             params,
             ret_ty,
+            exported,
             hir,
             types,
         },
@@ -797,7 +800,8 @@ fn read_fn_body(r: &mut Reader) -> Result<(TypeId, FnBody), String> {
 }
 
 /// Encode a `FnSig`'s payload (everything after its name/gid/receiver): the param count, each param
-/// type, the return type, then the 1-byte return-provenance code (#265 step 7). `Err` (with the codec's
+/// type, the return type, the 1-byte return-provenance code (#265 step 7), `unsafe`, the length of
+/// a `valid` result, the level, and the name of the file. `Err` (with the codec's
 /// reason) if any param or the return type is not encodable yet, so the caller skips the whole
 /// signature — fail-closed, matching the body codec — and can report *why* it was dropped (#292).
 fn encode_sig_record(sig: &FnSig) -> Result<Vec<u8>, String> {
@@ -822,12 +826,24 @@ fn encode_sig_record(sig: &FnSig) -> Result<Vec<u8>, String> {
             rec.u64(*c as u64);
         }
     }
+    rec.u8(match sig.visibility {
+        crate::gid::Visibility::Private => 0,
+        crate::gid::Visibility::Package => 1,
+        crate::gid::Visibility::Public => 2,
+    });
+    match &sig.file {
+        None => rec.u8(0),
+        Some(file) => {
+            rec.u8(1);
+            rec.sym(file);
+        }
+    }
     Ok(rec.buf)
 }
 
-/// Decode the payload written by [`encode_sig_record`] — params, return type, provenance code. The
-/// caller reads the name/gid/receiver that precede it.
-fn read_sig_record(r: &mut Reader) -> Result<SigRecord, String> {
+/// Decode the payload written by [`encode_sig_record`] into the signature of the function `gid`.
+/// The caller reads the name/gid/receiver that precede it.
+fn read_sig_record(r: &mut Reader, gid: TypeId) -> Result<FnSig, String> {
     let n_params = r.u64()? as usize;
     let mut params = Vec::new();
     for _ in 0..n_params {
@@ -843,18 +859,28 @@ fn read_sig_record(r: &mut Reader) -> Result<SigRecord, String> {
         2 => Some(Length::Constant(r.u64()? as i64)),
         tag => return Err(format!("the length of a `valid` result has the tag {tag}")),
     };
-    Ok((params, ret_ty, ret_prov, is_unsafe, ret_valid))
+    let visibility = match r.u8()? {
+        0 => crate::gid::Visibility::Private,
+        1 => crate::gid::Visibility::Package,
+        2 => crate::gid::Visibility::Public,
+        tag => return Err(format!("the level of a function has the tag {tag}")),
+    };
+    let file = match r.u8()? {
+        0 => None,
+        1 => Some(r.sym()?),
+        tag => return Err(format!("the file of a function has the tag {tag}")),
+    };
+    Ok(FnSig {
+        gid,
+        params,
+        ret_ty,
+        ret_prov,
+        is_unsafe,
+        ret_valid,
+        visibility,
+        file,
+    })
 }
-
-/// The payload of a signature: params, return type, provenance code, `unsafe`, and the length of
-/// an `ensures valid(return, n)`.
-type SigRecord = (
-    Vec<crate::syntax::Type>,
-    crate::syntax::Type,
-    u8,
-    bool,
-    Option<crate::hir::check::pointer_clauses::Length>,
-);
 
 /// One table's encode/skip accounting for a `serialize_registry_interface` run (#292).
 #[derive(Debug)]
@@ -1165,18 +1191,7 @@ pub fn deserialize_registry_interface(bytes: &[u8]) -> Result<ImmutableGlobalReg
     for _ in 0..n_fns {
         let name = r.sym()?;
         let gid = r.typeid()?;
-        let (params, ret_ty, ret_prov, is_unsafe, ret_valid) = read_sig_record(&mut r)?;
-        fn_sigs.insert(
-            name,
-            FnSig {
-                gid,
-                params,
-                ret_ty,
-                ret_prov,
-                is_unsafe,
-                ret_valid,
-            },
-        );
+        fn_sigs.insert(name, read_sig_record(&mut r, gid)?);
     }
 
     let mut methods: FxHashMap<(TypeId, Symbol), FnSig> = FxHashMap::default();
@@ -1185,18 +1200,7 @@ pub fn deserialize_registry_interface(bytes: &[u8]) -> Result<ImmutableGlobalReg
         let recv = r.typeid()?;
         let name = r.sym()?;
         let gid = r.typeid()?;
-        let (params, ret_ty, ret_prov, is_unsafe, ret_valid) = read_sig_record(&mut r)?;
-        methods.insert(
-            (recv, name),
-            FnSig {
-                gid,
-                params,
-                ret_ty,
-                ret_prov,
-                is_unsafe,
-                ret_valid,
-            },
-        );
+        methods.insert((recv, name), read_sig_record(&mut r, gid)?);
     }
 
     let mut bodies: FxHashMap<TypeId, FnBody> = FxHashMap::default();
@@ -1723,6 +1727,7 @@ mod tests {
             name: func.name.clone(),
             params: func.params.iter().map(|(_, t)| t.clone()).collect(),
             ret_ty: func.return_type.clone(),
+            exported: false,
             hir: worker.local_hir_stream.clone(),
             types: worker.local_type_stream.clone(),
         };
@@ -1760,6 +1765,7 @@ mod tests {
                 name: Symbol::from("add"),
                 params: vec![Type::Scalar(ElementType::I32)],
                 ret_ty: Type::Scalar(ElementType::I32),
+                exported: false,
                 hir: Vec::new(),
                 types: vec![deferred],
             },
@@ -1806,6 +1812,8 @@ mod tests {
                 ret_prov: 0,
                 is_unsafe: false,
                 ret_valid: None,
+                visibility: crate::gid::Visibility::Public,
+                file: None,
             },
         );
         // A tensor return whose dimension is a name belongs to a template, and `write_type`
@@ -1827,6 +1835,8 @@ mod tests {
                 ret_prov: 0,
                 is_unsafe: false,
                 ret_valid: None,
+                visibility: crate::gid::Visibility::Public,
+                file: None,
             },
         );
 

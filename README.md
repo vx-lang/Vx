@@ -6,7 +6,7 @@
 <p>
     <a href="https://github.com/vx-lang/Vx/actions"><img src="https://img.shields.io/badge/CI-passing-success?style=flat-square" alt="CI Status" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0%20with%20LLVM%20Exceptions-blue?style=flat-square" alt="License" /></a>
-    <img src="https://img.shields.io/badge/version-v0.0.5-orange?style=flat-square" alt="Version" />
+    <img src="https://img.shields.io/badge/version-v0.0.6-orange?style=flat-square" alt="Version" />
     <img src="https://img.shields.io/badge/rust-2021-blueviolet?style=flat-square" alt="Rust 2021" />
     <img src="https://img.shields.io/badge/LLVM%2FMLIR-22-red?style=flat-square" alt="LLVM/MLIR 22" />
     <img src="https://img.shields.io/badge/targets-x86__64%20%7C%20AArch64%20%7C%20CUDA%20%7C%20Apple%20GPU%20%7C%20Apple%20ANE-brightgreen?style=flat-square" alt="Targets" />
@@ -132,7 +132,7 @@ cargo build --release
 ./target/release/vxc examples/docker_smoke.vx
 
 # Build and run against a declared NVIDIA H100 machine. This works on any host.
-# run-jit writes no file, so do not pass -o. To write an object file, use --action emit-obj.
+# run-jit writes no file, so do not pass -o. To write the program, use --action emit-exe.
 ./target/release/vxc --host default --machine fleet/h100-sxm.vx examples/docker_smoke.vx
 
 # Inspect capacity admission and routing costs as JSON
@@ -168,7 +168,7 @@ The compiler enforces strict invariants before codegen:
 | **Capacity admission** | `E6009`, `E6010` | Single tensors or multi-tensor working sets that exceed available memory |
 | **Transfer reachability** | `E6002` | Copying between memory domains with no declared hardware edge |
 | **Optimal transfer routing** | Cost Model | Sub-optimal routes; automatically prices containment hops across memory hierarchies |
-| **Seam contracts** | Prover (`z3`) | Reading an asynchronous transfer buffer before it has been synchronized |
+| **Seam contracts** | Prover (SMT solver) | Reading an asynchronous transfer buffer before it has been synchronized |
 | **Linear buffers** | Borrow Checker | Use-after-move of consumed device memory buffers |
 
 A differential test suite pairs each check against CUDA on an NVIDIA A100: errors that CUDA detects as runtime aborts, failed `cudaMalloc` allocations, or segfaults are caught by Vx at compile time.
@@ -233,7 +233,7 @@ ______________________________________________________________________
 ```mermaid
 flowchart TD
     SRC["Source Program (*.vx)"] --> PARSER["Parallel Frontend\n(256-bit GID content hashes)"]
-    FLEET["Machine Declaration (fleet/*.vx)"] --> CHECKER["Topology & Memory Algebra Engine\n(Capacity E6009, Visibility E6003, Z3 Seams)"]
+    FLEET["Machine Declaration (fleet/*.vx)"] --> CHECKER["Topology & Memory Algebra Engine\n(Capacity E6009, Visibility E6003, SMT Seams)"]
     PARSER --> CHECKER
     CHECKER --> HIR["Flat HIR Instruction Stream"]
     HIR --> MLIR["MLIR (Custom vx Dialect)"]
@@ -259,12 +259,12 @@ ______________________________________________________________________
 
 ## Current Status & Known Limitations
 
-> **Release Version**: Vx is currently in **v0.0.5**.
+> **Release Version**: Vx is currently in **v0.0.6**.
 > The syntax and core type-system checks are stable. The placement, routing, and memory algebra systems are verified by active test suites. However, as an early research systems compiler, several language features are actively being built.
 
 ### What is working vs. in progress
 
-| Category | Status in v0.0.5 | Tracking Issue / Reference |
+| Category | Status in v0.0.6 | Tracking Issue / Reference |
 | :--- | :--- | :--- |
 | **Memory Algebra & Topology** | ✅ Implemented, tested, diagnostic codes active | [`docs/memory_algebra.md`](docs/memory_algebra.md) |
 | **JIT & AOT Cross-Compilation** | ✅ Fully supported via LLVM and declared machines | [ROADMAP.md](ROADMAP.md) |
@@ -346,7 +346,7 @@ If you use Vx in your research or systems work, please cite:
   title        = {{Vx}: a systems programming language for heterogeneous computing},
   year         = {2026},
   howpublished = {\url{https://vxlang.org}},
-  note         = {Version 0.0.5. Source at \url{https://github.com/vx-lang/Vx}}
+  note         = {Version 0.0.6. Source at \url{https://github.com/vx-lang/Vx}}
 }
 ```
 

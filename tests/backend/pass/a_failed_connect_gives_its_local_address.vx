@@ -1,0 +1,66 @@
+//===- a_failed_connect_gives_its_local_address.vx - Vx Compiler ---------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `TcpStream::try_connect_from` gives the local address of the socket when the connect fails,
+// as curl's `-v` prints it. Nothing listens on port 21795, so a connect from port 21796 is
+// refused, and the failure gives 127.0.0.1:21796. A failed bind and an address with no port
+// fail before the socket has an address, so their local address is empty. `try_connect` to a
+// listener connects.
+//
+// EXPECT: refused from a chosen port: Refused, local '127.0.0.1:21796'
+// EXPECT: from 192.0.2.1: CannotBind with an error number, local ''
+// EXPECT: to an address with no port: BadAddress, local ''
+// EXPECT: to a listener: connected
+
+import core::result;
+import std::net;
+import std::root;
+import std::string;
+
+fn text(s : *const i8) -> String {
+  return unsafe { String::from_c_str(s) };
+}
+
+fn show(label : *const i8, result : Result<TcpStream, ConnectFailure>) -> void {
+  match result {
+    Result::Ok(_stream) => {
+      println!("{}: connected", label);
+    }
+    Result::Err(failure) => {
+      let mut error = "another error";
+      match failure.error {
+        NetError::Refused => {
+          error = "Refused";
+        }
+        NetError::CannotBind(n) => {
+          if n > 0 {
+            error = "CannotBind with an error number";
+          } else {
+            error = "CannotBind with no error number";
+          }
+        }
+        NetError::BadAddress => {
+          error = "BadAddress";
+        }
+        _ => {}
+      }
+      println!("{}: {}, local '{}'", label, error, failure.local);
+    }
+  }
+}
+
+fn main(root : Root) -> i32 {
+  let network = &root.network;
+  show("refused from a chosen port", TcpStream::try_connect_from(network,
+  &text("127.0.0.1:21795"), &text("127.0.0.1:21796")));
+  show("from 192.0.2.1", TcpStream::try_connect_from(network, &text("127.0.0.1:21795"),
+  &text("192.0.2.1:0")));
+  show("to an address with no port", TcpStream::try_connect(network, &text("127.0.0.1")));
+  let _listener = TcpListener::bind(network, &text("127.0.0.1:21797")).unwrap();
+  show("to a listener", TcpStream::try_connect(network, &text("127.0.0.1:21797")));
+  return 0;
+}

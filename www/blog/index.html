@@ -43,6 +43,24 @@
 
   <ul class="posts">
     <li>
+      <a href="/blog/a-spirv-backend-for-intel-gpus.html">A SPIR-V backend for Intel GPUs</a>
+      <time datetime="2026-12-02">2 December 2026</time>
+      <p>Vx now compiles GPU kernels for <code>arch: spirv64</code> to binary SPIR-V images, runs
+      them on Intel Arc GPUs through Level Zero, and sends matrix products to oneMKL on a SYCL
+      queue. Violet White built almost all of this backend as Vx's first community target. How flat
+      arguments satisfy SPIR-V's typed pointers, five problems along the way, and running
+      every image on a CPU with PoCL.</p>
+    </li>
+    <li>
+      <a href="/blog/why-vx-is-easier-to-read-than-cpp-and-rust.html">Why Vx is easier to read than C++ and Rust</a>
+      <time datetime="2026-11-27">27 November 2026</time>
+      <p>Vx keeps the parts of C++ and Rust that read well, and leaves out the turbofish, async
+      functions, lifetime markers, inline assembly strings, <code>#[cfg]</code> and the C
+      preprocessor. Parallel code is a loop with <code>across blocks</code> and
+      <code>across lanes</code>, and <code>requires</code> and <code>ensures</code> say what a
+      function needs and gives. The same code in C++, Rust and Vx, and what each choice costs.</p>
+    </li>
+    <li>
       <a href="/blog/how-main-got-its-parameters.html">How main got its parameters</a>
       <time datetime="2026-11-25">25 November 2026</time>
       <p>In Vx, <code>main</code> is where a program gets its rights to use the operating system.

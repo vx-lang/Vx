@@ -46,8 +46,7 @@ when writing Vx with Rust habits.
 - `Tensor<f32, [2, 3]>`: the shape is part of the type. `?` is a size known only at run time,
   `Tensor<f32, [?, ?]>`, read with `t.extent(0)`. A third argument names the memory it lives in:
   `Tensor<f32, [4], Memory::NPU_HBM>`. Arrays are tensors: `let a : Tensor<f32, [3]> = [1.0, 2.0, 3.0];`.
-- `?n` names a run-time extent of a parameter: in `fn f(t : &Tensor<f32, [?n]>) -> usize requires
-  n % 4 == 0`, the body and the contracts read `n` as a `usize`. Each `?n` of a function is one
+- `?n` names a run-time extent of a parameter: in `fn f(t : &Tensor<f32, [?n]>) -> usize requires n % 4 == 0`, the body and the contracts read `n` as a `usize`. Each `?n` of a function is one
   extent, and a call must show the `requires`.
 - `Option<T>` and `Result<T, E>` (`import core::option;`, `import core::result;`), `Vec<T>`
   (`import std::vec;`), `Box<T>` (`import std::box;`).
@@ -75,8 +74,11 @@ when writing Vx with Rust habits.
 ## Printing and stopping
 
 - `print(x)` prints one value. `print!("text")` prints text. `println!("{} and {}", a, b)` puts
-  each value in place of a `{}` and ends the line.
+  each value in place of a `{}` and ends the line. `{:.3}` prints a float with 3 decimals, as in
+  Rust.
 - `eprint!` and `eprintln!` do the same on standard error.
+- `print_s!(out, ..)` and `println_s!(out, ..)` do the same, but take the right to print first: a
+  `Stdout` or a `Stderr` from `root`, or a reference to one.
 - `panic("message")` stops the program with a message on standard error, and `abort()` without
   one.
 
@@ -109,6 +111,9 @@ fn main() -> i32 {
 - `core::option`, `core::result`, `core::cmp`, `core::clone`, `core::convert`, `core::panic`.
 - `std::vec` (`Vec<T>`: `push`, `pop`, `get`, `set`, `len`, `iter`), `std::box`, `std::io`,
   `std::fs`, `std::tensor`.
+- `std::hash_map` (`HashMap<K, V>`: `insert`, `get`, `get_mut`, `get_or_insert`, `remove`,
+  `contains_key`, `len`, `keys`, `values`) and `std::hash_set` (`HashSet<T>`: `insert`,
+  `contains`, `remove`, `len`, `iter`). A key needs `Hash` and `Eq`.
 
 ## Three programs
 
