@@ -3383,6 +3383,9 @@ impl<'r> Lowerer<'r> {
             .zip(args.iter().cloned())
             .collect();
         let merge = self.new_block();
+        // The variants that no earlier arm takes. An arm that takes the last of them needs no test:
+        // the tag of a value is always one of its variants.
+        let mut untaken = vec![true; data.variants.len()];
         // Each arm is a block: its pattern's names and its `let`s end with it.
         let depth = self.block_frames.len();
         for arm in &m.arms {
@@ -3397,16 +3400,39 @@ impl<'r> Lowerer<'r> {
                         .ok_or(Decline::TypeNotModelled {
                             what: "a variant not in the enum",
                         })? as u64;
-                    let cond = self.emit_variant_test(slot, gid, ordinal)?;
-                    let body_b = self.new_block();
-                    let next_b = self.new_block();
-                    self.emit_effect(
-                        Opcode::CondBr,
-                        cond.reg,
-                        Register(0),
-                        pack_targets(body_b, next_b),
-                    );
-                    self.emit_effect(Opcode::BlockStart, Register(0), Register(0), body_b as u64);
+                    let takes_variant = payload_pats.iter().flatten().all(|p| {
+                        matches!(
+                            p,
+                            crate::syntax::Pattern::Identifier(_)
+                                | crate::syntax::Pattern::Wildcard
+                        )
+                    });
+                    let last_variant = takes_variant
+                        && untaken[ordinal as usize]
+                        && untaken.iter().filter(|&&u| u).count() == 1;
+                    if takes_variant {
+                        untaken[ordinal as usize] = false;
+                    }
+                    let next_b = if last_variant {
+                        None
+                    } else {
+                        let cond = self.emit_variant_test(slot, gid, ordinal)?;
+                        let body_b = self.new_block();
+                        let next_b = self.new_block();
+                        self.emit_effect(
+                            Opcode::CondBr,
+                            cond.reg,
+                            Register(0),
+                            pack_targets(body_b, next_b),
+                        );
+                        self.emit_effect(
+                            Opcode::BlockStart,
+                            Register(0),
+                            Register(0),
+                            body_b as u64,
+                        );
+                        Some(next_b)
+                    };
                     // Void payloads have names but occupy no storage fields.
                     if let Some(pats) = payload_pats {
                         let mut field = 0;
@@ -3515,7 +3541,16 @@ impl<'r> Lowerer<'r> {
                     if !self.block_terminated() {
                         self.emit_effect(Opcode::Br, Register(0), Register(0), merge as u64);
                     }
-                    self.emit_effect(Opcode::BlockStart, Register(0), Register(0), next_b as u64);
+                    match next_b {
+                        Some(next_b) => self.emit_effect(
+                            Opcode::BlockStart,
+                            Register(0),
+                            Register(0),
+                            next_b as u64,
+                        ),
+                        // Every variant is taken, so any later arm is unreachable.
+                        None => break,
+                    }
                 }
                 crate::syntax::Pattern::Wildcard => {
                     self.lower_match_arm(&arm.body, result)?;
