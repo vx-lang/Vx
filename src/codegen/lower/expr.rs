@@ -5499,29 +5499,18 @@ impl<'c> LowerToMelior<'c> for MatchExpr {
     }
 }
 
-/// Whether `want` is a strictly narrower integer type than `slot`, so a value read out of
-/// the slot has to be truncated to it. Floats are left out: reinterpreting one is the
-/// denormal hazard `enum_payload_per_variant.vx` records.
-pub(crate) fn is_narrower_int(slot: &str, want: &str) -> bool {
-    let bits = |t: &str| t.strip_prefix('i').and_then(|r| r.parse::<u32>().ok());
-    matches!((bits(slot), bits(want)), (Some(s), Some(w)) if w < s)
-}
-
 /// The payload slots of an enum's `{tag, slot, slot, ..}` struct type, one per payload
-/// position, split at the commas that are not inside a nested type. An enum with no tag has
-/// one slot, which is never an `i32`.
-pub(crate) fn enum_payload_slot_texts(struct_ty_text: &str) -> Vec<String> {
-    let Some(start) = struct_ty_text.find("\", (").map(|i| i + 4) else {
-        return Vec::new();
-    };
-    let Some(end) = struct_ty_text.rfind(')') else {
-        return Vec::new();
-    };
-    if end <= start {
+/// position. An enum with no tag has one slot, which is never an `i32`.
+pub(crate) fn enum_payload_slots(enum_ty: Type<'_>) -> Vec<Type<'_>> {
+    if crate::codegen::generator::llvm_struct_name(enum_ty).is_none() {
         return Vec::new();
     }
-    let mut slots = split_top_level(&struct_ty_text[start..end]);
-    if slots.first().is_some_and(|tag| tag == "i32") {
+    let mut slots = crate::codegen::generator::llvm_struct_fields(enum_ty);
+    let is_tag = |t: &Type<'_>| {
+        melior::ir::r#type::IntegerType::try_from(*t)
+            .is_ok_and(|i| i.is_signless() && i.width() == 32)
+    };
+    if slots.first().is_some_and(is_tag) {
         slots.remove(0);
     }
     slots
@@ -5544,19 +5533,6 @@ pub(crate) fn split_top_level(text: &str) -> Vec<String> {
     }
     parts.push(text[from..].trim().to_string());
     parts
-}
-
-/// The full spelling of a type printed inside an LLVM struct, where MLIR leaves out the
-/// `!llvm.` of a nested LLVM type.
-pub(crate) fn full_llvm_type_text(text: &str) -> String {
-    if ["struct<", "ptr", "func", "array<"]
-        .iter()
-        .any(|p| text.starts_with(p))
-    {
-        format!("!llvm.{text}")
-    } else {
-        text.to_string()
-    }
 }
 
 /// Reads the bits of `val` back as type `to`, through a stack slot of type `slot`. `slot` is
@@ -5616,43 +5592,43 @@ pub(crate) fn reinterpret_through_memory<'c>(
 /// variant's type, so the value coming back is too wide and is truncated here. Either
 /// direction round-trips the bits, so the signedness this path no longer knows does not
 /// matter. A genuinely too-wide value cannot reach this point: E3008 rejects it.
-pub(crate) fn fit_payload_to_slot_text<'c>(
+pub(crate) fn fit_payload_to_slot<'c>(
     gen: &mut MeliorGenerator<'c>,
     block: melior::ir::BlockRef<'c, 'c>,
     payload_val: Value<'c, 'c>,
     payload_ty: &Type<'c>,
-    slot_text: &str,
+    slot_ty: Type<'c>,
 ) -> Result<Value<'c, 'c>, LowerError> {
-    let slot_text = full_llvm_type_text(slot_text);
     // A byte slot holds payloads of different kinds. The payload goes in as its bits.
-    if slot_text.starts_with("!llvm.array<") && payload_ty.to_string() != slot_text {
-        if payload_ty.to_string().starts_with("memref<") {
+    if gen.is_llvm_array(slot_ty) && *payload_ty != slot_ty {
+        if is_any_memref(*payload_ty) {
             return Err(LowerError::from(format!(
                 "the legacy code generator cannot put a {payload_ty} in an enum whose variants \
                  carry different kinds of payload"
             )));
         }
         let mut val = payload_val;
-        if *payload_ty == Type::index(gen.context) {
+        if payload_ty.is_index() {
             let cast = OperationBuilder::new("arith.index_cast", gen.loc())
                 .add_operands(&[val])
                 .add_results(&[gen.i64_ty])
                 .build()?;
             val = block.append_operation(cast).result(0)?.into();
         }
-        let slot_ty = Type::parse(gen.context, &slot_text)
-            .ok_or_else(|| LowerError::ParseType("Type::parse failed".to_string()))?;
         return reinterpret_through_memory(gen, block, val, slot_ty, slot_ty);
     }
     // Integers only. Reinterpreting an integer into a float slot would make a denormal
     // that a copy may flush to zero, which is the hazard
     // `tests/optimizations/pass/enum_payload_per_variant.vx` records.
-    let int_bits = |t: &str| t.strip_prefix('i').and_then(|r| r.parse::<u32>().ok());
+    let int_bits = |t: Type<'c>| {
+        melior::ir::r#type::IntegerType::try_from(t)
+            .ok()
+            .filter(|int| int.is_signless())
+            .map(|int| int.width())
+    };
     // A loop variable is an `index` in MLIR and an integer in Vx, and `index` is not a type a
     // struct can hold, so it is cast to the slot's integer type.
-    if *payload_ty == Type::index(gen.context) && int_bits(&slot_text).is_some() {
-        let slot_ty = Type::parse(gen.context, &slot_text)
-            .ok_or_else(|| LowerError::ParseType("Type::parse failed".to_string()))?;
+    if payload_ty.is_index() && int_bits(slot_ty).is_some() {
         let cast = OperationBuilder::new("arith.index_cast", gen.loc())
             .add_operands(&[payload_val])
             .add_results(&[slot_ty])
@@ -5662,12 +5638,10 @@ pub(crate) fn fit_payload_to_slot_text<'c>(
     // A float in an integer slot goes in as its bits.
     let mut payload_val = payload_val;
     let mut payload_ty = *payload_ty;
-    let payload_text = payload_ty.to_string();
-    if crate::codegen::generator::is_float_text(&payload_text) && int_bits(&slot_text).is_some() {
-        let bits = crate::codegen::generator::scalar_type_bits(&payload_text)
-            .ok_or_else(|| LowerError::from(format!("a float of no width: {payload_text}")))?;
-        let as_int = Type::parse(gen.context, &format!("i{bits}"))
-            .ok_or_else(|| LowerError::ParseType("Type::parse failed".to_string()))?;
+    if payload_ty.is_float() && int_bits(slot_ty).is_some() {
+        let bits = crate::codegen::generator::scalar_bits(payload_ty)
+            .ok_or_else(|| LowerError::from(format!("a float of no width: {payload_ty}")))?;
+        let as_int: Type = melior::ir::r#type::IntegerType::new(gen.context, bits).into();
         let cast = OperationBuilder::new("arith.bitcast", gen.loc())
             .add_operands(&[payload_val])
             .add_results(&[as_int])
@@ -5675,14 +5649,12 @@ pub(crate) fn fit_payload_to_slot_text<'c>(
         payload_val = block.append_operation(cast).result(0)?.into();
         payload_ty = as_int;
     }
-    let (Some(have), Some(want)) = (int_bits(&payload_ty.to_string()), int_bits(&slot_text)) else {
+    let (Some(have), Some(want)) = (int_bits(payload_ty), int_bits(slot_ty)) else {
         return Ok(payload_val);
     };
     if have == want {
         return Ok(payload_val);
     }
-    let slot_ty = Type::parse(gen.context, &slot_text)
-        .ok_or_else(|| LowerError::ParseType("Type::parse failed".to_string()))?;
     let op = if have < want {
         "arith.extui"
     } else {
@@ -5768,8 +5740,7 @@ impl<'c> LowerToMelior<'c> for EnumVariantExpr {
             crate::codegen::lower::LowerError::ParseType("Type::parse failed".to_string())
         })?;
         // An enum with no tag is a null pointer for one variant, and its payload for the other.
-        let struct_text = struct_ty.to_string();
-        let null_variant = gen.tagless_null_variant(&struct_text);
+        let null_variant = gen.tagless_null_variant(struct_ty);
         let start = match null_variant {
             Some(null) if null as i64 == variant_ordinal => "llvm.mlir.zero",
             _ => "llvm.mlir.undef",
@@ -5793,7 +5764,7 @@ impl<'c> LowerToMelior<'c> for EnumVariantExpr {
         let mut block = block;
         if let Some(payload_exprs) = payload {
             // Each element of the payload goes in the slot for its position.
-            let slots = enum_payload_slot_texts(&struct_text);
+            let slots = enum_payload_slots(struct_ty);
             for (i, payload_expr) in payload_exprs.iter().enumerate() {
                 let rank = match gen.infer_ast_type(payload_expr) {
                     Some(syntax::Type::Tensor(_, dims, _)) => Some(dims.len()),
@@ -5807,9 +5778,7 @@ impl<'c> LowerToMelior<'c> for EnumVariantExpr {
                 let rank = rank.or_else(|| {
                     let memref = melior::ir::r#type::MemRefType::try_from(payload_val_ty).ok()?;
                     let rank = memref.rank();
-                    (full_llvm_type_text(slots.get(i)?)
-                        == crate::codegen::generator::tensor_descriptor_str(rank))
-                    .then_some(rank)
+                    (*slots.get(i)? == gen.tensor_descriptor_ty(rank)).then_some(rank)
                 });
                 // A tensor goes in as its descriptor.
                 if let Some(rank) = rank {
@@ -5823,14 +5792,14 @@ impl<'c> LowerToMelior<'c> for EnumVariantExpr {
                     )?;
                     payload_val_ty = payload_val.r#type();
                 }
-                let slot = slots.get(i).ok_or_else(|| {
+                let slot = *slots.get(i).ok_or_else(|| {
                     crate::codegen::lower::LowerError::from(format!(
                         "enum variant {enum_name}::{variant_name} has more payload values than \
                          its type has slots"
                     ))
                 })?;
                 let payload_val =
-                    fit_payload_to_slot_text(gen, block, payload_val, &payload_val_ty, slot)?;
+                    fit_payload_to_slot(gen, block, payload_val, &payload_val_ty, slot)?;
                 let insert_payload_op = OperationBuilder::new("llvm.insertvalue", gen.loc())
                     .add_operands(&[struct_val, payload_val])
                     .add_results(&[struct_ty])
@@ -5838,7 +5807,7 @@ impl<'c> LowerToMelior<'c> for EnumVariantExpr {
                         Identifier::new(gen.context, "position"),
                         melior::ir::attribute::DenseI64ArrayAttribute::new(
                             gen.context,
-                            &[super::enum_payload_field(gen, &struct_text, i) as i64],
+                            &[super::enum_payload_field(gen, struct_ty, i) as i64],
                         )
                         .into(),
                     )])

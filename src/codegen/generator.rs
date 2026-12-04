@@ -391,6 +391,19 @@ pub(crate) fn memref_in_space<'c>(
     Some(MemRefType::new(memref.element(), &memref_shape(ty), layout, space).into())
 }
 
+/// The field types of an LLVM struct type, in order. Empty for any other type.
+pub(crate) fn llvm_struct_fields(ty: Type<'_>) -> Vec<Type<'_>> {
+    if !ty.is_llvm_struct_type() {
+        return Vec::new();
+    }
+    let count = unsafe { mlir_sys::mlirLLVMStructTypeGetNumElementTypes(ty.to_raw()) };
+    (0..count)
+        .map(|i| unsafe {
+            Type::from_raw(mlir_sys::mlirLLVMStructTypeGetElementType(ty.to_raw(), i))
+        })
+        .collect()
+}
+
 /// The memref in a cell, `memref<memref<A>>`: the type a reference to a tensor has.
 pub(crate) fn memref_in_cell(ty: Type<'_>) -> Option<Type<'_>> {
     one_value_memref_element(ty).filter(|inner| is_any_memref(*inner))
@@ -2826,9 +2839,27 @@ impl<'c> MeliorGenerator<'c> {
     }
 
     /// The variant that a null pointer stands for, when the enum of this struct type has no tag.
-    pub(crate) fn tagless_null_variant(&self, enum_ty_text: &str) -> Option<usize> {
-        let name = enum_ty_text.split('"').nth(1)?;
-        self.tagless_enums.borrow().get(name).copied()
+    pub(crate) fn tagless_null_variant(&self, enum_ty: Type<'c>) -> Option<usize> {
+        let name = llvm_struct_name(enum_ty)?;
+        self.tagless_enums.borrow().get(&name).copied()
+    }
+
+    /// Whether `ty` is an LLVM array, such as `!llvm.array<8 x i8>`. Every array type has the
+    /// TypeID of the array type class, so one array of any size tells them apart.
+    pub(crate) fn is_llvm_array(&self, ty: Type<'c>) -> bool {
+        let i8_ty = melior::ir::r#type::IntegerType::new(self.context, 8).into();
+        ty.id() == melior::dialect::llvm::r#type::array(i8_ty, 1).id()
+    }
+
+    /// The LLVM struct type of a tensor's descriptor, as `tensor_descriptor_str` spells it.
+    pub(crate) fn tensor_descriptor_ty(&self, rank: usize) -> Type<'c> {
+        use melior::dialect::llvm::r#type as llvm;
+        let mut fields = vec![self.ptr_ty, self.ptr_ty, self.i64_ty];
+        if rank > 0 {
+            let sizes = llvm::array(self.i64_ty, rank as u32);
+            fields.extend([sizes, sizes]);
+        }
+        llvm::r#struct(self.context, &fields, false)
     }
 
     fn generic_enum_type(
