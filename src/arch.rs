@@ -469,6 +469,16 @@ fn topology_index(expr: &crate::syntax::Expr) -> i32 {
 pub const TASKS_BLOCK_DISPATCH_ID: i32 = 10;
 pub const TASK_DISPATCH_ID: i32 = 11;
 
+/// Whether a spawn with this dispatch id runs on a device: anything but the CPU, its two
+/// feature levels, and the two task ids.
+pub fn is_device_dispatch_id(id: i64) -> bool {
+    let host = [Topology::CPU, Topology::CpuAvx512, Topology::CpuNeon]
+        .iter()
+        .map(topology_dispatch_id)
+        .chain([TASKS_BLOCK_DISPATCH_ID, TASK_DISPATCH_ID]);
+    !host.map(i64::from).any(|h| h == id)
+}
+
 pub fn topology_dispatch_id(top: &Topology) -> i32 {
     match top {
         Topology::CPU | Topology::Current => 0,
@@ -569,7 +579,9 @@ pub fn memory_space_dispatch_id(mem: &MemorySpace) -> i32 {
 /// fleet/h100-sxm.vx is a GPU, and it allocated that memory on the host. The program sends
 /// these pairs to the backend at startup (`VX_CTRL_LOCAL_DEVICE`). Every declared GPU is device
 /// 0 of its arch's own band for now; a name the fleet manifest lists is still sent to its remote
-/// machine.
+/// machine. The CUDA library runs a declared GPU on the GPU whose context was current at its
+/// first use in the process, and on GPU 0 when no context was current
+/// (runtime/vx_declared_gpu.h).
 ///
 /// The second number is the arch's device id, not always the GPU band: `nvptx64` sends 500 and
 /// `spirv64` sends [`SPIRV_DISPATCH_ID`] -- see [`DeviceTarget::device_dispatch_id`]. The CUDA
@@ -767,6 +779,46 @@ impl DeviceTarget {
     }
 }
 
+/// The base codegen facts of a declared `arch:`: the LLVM triple, the data layout of
+/// the pinned LLVM (22.1.8) for that triple, the base features every program built for
+/// the arch needs, and the `-target-abi` to pass, if any.
+///
+/// Keyed on what a machine model declares rather than on a flag, so a module cannot
+/// carry a target that disagrees with the machine it was admitted against (#342).
+/// `None` for an architecture Vx does not emit code for. That is a real answer rather
+/// than a gap: `applegpu` names hardware reached through CoreML behind the plugin ABI,
+/// and a machine dispatched to rather than compiled for has no triple to give. The
+/// caller refuses such an arch loudly instead of defaulting to the native one
+/// (docs/lang/hosts_and_machines.md).
+///
+/// The data layout strings are literals because the LLVM build is pinned; a test in
+/// this module pins them so a change is deliberate, and the strings are re-checked
+/// against the pinned LLVM on every LLVM bump (#4308).
+pub fn base_for_arch(
+    arch: &str,
+) -> Option<(
+    &'static str,
+    &'static str,
+    &'static [&'static str],
+    Option<&'static str>,
+)> {
+    match arch {
+        "x86_64" | "x86-64" | "x86" => Some((
+            "x86_64-unknown-linux-gnu",
+            "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
+            &[],
+            None,
+        )),
+        "aarch64" | "arm64" => Some((
+            "aarch64-unknown-linux-gnu",
+            "e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32",
+            &[],
+            None,
+        )),
+        _ => None,
+    }
+}
+
 /// The number for `space` under a declared `arch:`, for callers that may have no declaration
 /// in hand at all.
 ///
@@ -914,6 +966,7 @@ fn first_device_of(kind: &crate::syntax::TopologyKind) -> Topology {
     use crate::syntax::TopologyKind as K;
     let zero = || {
         Box::new(crate::syntax::Expr::Number(crate::syntax::NumberExpr {
+            written: None,
             value: "0".into(),
             ty: None,
             span: crate::syntax::Span::default(),
@@ -1903,6 +1956,42 @@ mod tests {
             Some(TopologyKind::AccCore)
         );
         assert_eq!(builtin_kind_from_dispatch_id(800), None);
+    }
+
+    /// Every arm of `base_for_arch` answers the triple and data layout checked against the
+    /// pinned LLVM (22.1.8) on this machine. This test pins the strings, so a change is a
+    /// deliberate edit rather than rot; a run that cross-checks them against the LLVM being
+    /// linked comes with #4308's toolchain plumbing.
+    #[test]
+    fn base_for_arch_matches_the_pinned_llvm() {
+        let (x86_triple, x86_layout, x86_features, x86_abi) =
+            base_for_arch("x86_64").expect("x86_64 is a supported arch");
+        assert_eq!(x86_triple, "x86_64-unknown-linux-gnu");
+        assert_eq!(
+            x86_layout,
+            "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+        );
+        assert!(x86_features.is_empty());
+        assert_eq!(x86_abi, None);
+
+        let (arm_triple, arm_layout, arm_features, arm_abi) =
+            base_for_arch("aarch64").expect("aarch64 is a supported arch");
+        assert_eq!(arm_triple, "aarch64-unknown-linux-gnu");
+        assert_eq!(
+            arm_layout,
+            "e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32"
+        );
+        assert!(arm_features.is_empty());
+        assert_eq!(arm_abi, None);
+    }
+
+    /// An `arch:` naming no machine Vx emits code for is `None`, which the caller turns
+    /// into a loud refusal -- never a panic and never a native default. `applegpu` is the
+    /// live example: real hardware, reached through a plugin, with no triple to give.
+    #[test]
+    fn base_for_arch_refuses_an_unknown_arch() {
+        assert_eq!(base_for_arch("applegpu"), None);
+        assert_eq!(base_for_arch("riscv64"), None);
     }
 
     #[test]

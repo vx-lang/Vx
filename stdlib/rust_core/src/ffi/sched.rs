@@ -615,6 +615,13 @@ pub(crate) fn wake(FiberRef(fiber): FiberRef) {
     }
 }
 
+/// How many CPUs the program can run on: the CPUs of its affinity mask, and fewer when a cgroup
+/// gives it less CPU time. At least 1.
+#[no_mangle]
+pub extern "C" fn vx_available_parallelism() -> i64 {
+    std::thread::available_parallelism().map_or(1, |n| n.get() as i64)
+}
+
 /// What `vx_task_pin_current` gives when it cannot pin the task. std/task.vx reads the same
 /// numbers. The other results are in `pin_this_thread`.
 const PIN_UNSUPPORTED: i32 = 1;

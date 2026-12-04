@@ -1,0 +1,52 @@
+//===- tasks_share_a_slice_of_a_vec.vx - Vx Compiler -------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `Slice<i64>` is `Sync` and `Send`, as Rust's `&[i64]` is. Two tasks read one slice of a Vec
+// at the same time, and a third task takes a slice of its own.
+//
+// EXPECT: halves 15 40, moved 55
+
+import core::convert;
+import core::slice;
+import std::vec;
+
+fn sum(s : &Slice<i64>, from : i32, to : i32) -> i64 {
+  let mut total : i64 = 0;
+  for i in from..to {
+    total += s[i];
+  }
+  return total;
+}
+
+fn main() -> i32 {
+  let mut v = Vec<i64>::new();
+  for i in 1..11 {
+    v.push(i64::from(i));
+  }
+  let s = v.slice(0, 10);
+  let halves = tasks {
+    let a = spawn {
+      sum(&s, 0, 5)
+    };
+    let b = spawn {
+      sum(&s, 5, 10)
+    };
+    let low = a.join();
+    let high = b.join();
+    low * 100 + high
+  };
+  let all = v.slice(0, 10);
+  let moved = tasks {
+    let c = spawn {
+      let mine = all;
+      sum(&mine, 0, 10)
+    };
+    c.join()
+  };
+  println!("halves {} {}, moved {}", halves / 100, halves % 100, moved);
+  return 0;
+}

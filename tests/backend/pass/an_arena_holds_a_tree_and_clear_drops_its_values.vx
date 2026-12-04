@@ -1,0 +1,104 @@
+//===- an_arena_holds_a_tree_and_clear_drops_its_values.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// An `Arena<Node>` holds a binary tree of 15 nodes, which refer to their children by
+// `ArenaRef`. `get_mut` changes the value of the root. `clear` empties the arena, and the next
+// `alloc` gets index 0 again. In a second arena, `clear` drops each `Noisy` value, and the end
+// of `main` drops the one that is left.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s
+// CHECK: nodes 15, sum 120
+// CHECK-NEXT: root 100, sum 219
+// CHECK-NEXT: after clear 0, next index 0
+// CHECK-NEXT: drop 1
+// CHECK-NEXT: drop 2
+// CHECK-NEXT: cleared 0
+// CHECK-NEXT: drop 3
+
+import core::option;
+import std::arena;
+import std::vec;
+
+struct Node {
+  value : i64,
+  left : Option<ArenaRef<Node>>,
+  right : Option<ArenaRef<Node>>,
+}
+
+// A tree of `depth` levels. Its nodes get the numbers from `*next` on, the root first.
+fn tree(a : &mut Arena<Node>, depth : i32, next : &mut i64) -> ArenaRef<Node> {
+  let value = *next;
+  *next = *next + 1;
+  if depth == 1 {
+    return a.alloc(Node {
+      value : value, left : Option<ArenaRef<Node>>::None, right : Option<ArenaRef<Node>>::None
+    });
+  }
+  let left = tree(a, depth - 1, next);
+  let right = tree(a, depth - 1, next);
+  return a.alloc(Node {
+    value : value, left : Option<ArenaRef<Node>>::Some(left), right : Option<ArenaRef<Node>>::Some(right)
+  });
+}
+
+fn sum(a : &Arena<Node>, r : ArenaRef<Node>) -> i64 {
+  let n = a.get(r);
+  let mut total = n.value;
+  match &n.left {
+    Option<ArenaRef<Node>>::Some(l) => {
+      total += sum(a, *l);
+    },
+    Option<ArenaRef<Node>>::None => {}
+  }
+  match &n.right {
+    Option<ArenaRef<Node>>::Some(rr) => {
+      total += sum(a, *rr);
+    },
+    Option<ArenaRef<Node>>::None => {}
+  }
+  return total;
+}
+
+struct Noisy {
+  id : i64,
+}
+
+impl Drop for Noisy {
+  fn drop(self : &mut Noisy) -> void {
+    println!("drop {}", self.id);
+  }
+}
+
+fn main() -> i32 {
+  let mut a = Arena<Node>::new();
+  let mut next : i64 = 1;
+  let root = tree(&mut a, 4, &mut next);
+  println!("nodes {}, sum {}", a.len(), sum(&a, root));
+  // In a `let` of its own: `a.get_mut(root).value = 100` keeps `a` borrowed (Vx#4287).
+  let top = a.get_mut(root);
+  top.value = 100;
+  println!("root {}, sum {}", a.get(root).value, sum(&a, root));
+  a.clear();
+  let first = a.alloc(Node {
+    value : 0, left : Option<ArenaRef<Node>>::None, right : Option<ArenaRef<Node>>::None
+  });
+  println!("after clear {}, next index {}", a.len() - 1, first.index());
+
+  let mut noisy = Arena<Noisy>::new();
+  let _one = noisy.alloc(Noisy {
+    id : 1
+  });
+  let _two = noisy.alloc(Noisy {
+    id : 2
+  });
+  noisy.clear();
+  println!("cleared {}", noisy.len());
+  let _three = noisy.alloc(Noisy {
+    id : 3
+  });
+  return 0;
+}

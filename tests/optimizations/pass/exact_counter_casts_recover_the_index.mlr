@@ -1,0 +1,47 @@
+// An exact signed narrowing can recover an index only if the first cast kept every bit.
+// RUN: vxc %s -x mlir --emit-mlir -X mlir=--pass-pipeline="builtin.module(func.func(vx-raise-loop-accesses))" | FileCheck %s
+module {
+  // CHECK-LABEL: func.func @exact(
+  // CHECK-SAME: %[[ORIGINAL:[^:]+]]: index)
+  // CHECK-NOT: func.func
+  // CHECK: return %[[ORIGINAL]] : index
+  func.func @exact(%i: index) -> index {
+    %wide = arith.index_cast %i : index to i64
+    %small = arith.trunci %wide overflow<nsw> : i64 to i32
+    %back = arith.index_cast %small : i32 to index
+    return %back : index
+  }
+
+  // CHECK-LABEL: func.func @may_wrap(
+  // CHECK-NOT: func.func
+  // CHECK: %[[BACK:[^ ]+]] = arith.index_cast {{.*}} : i32 to index
+  // CHECK: return %[[BACK]] : index
+  func.func @may_wrap(%i: index) -> index {
+    %wide = arith.index_cast %i : index to i64
+    %small = arith.trunci %wide : i64 to i32
+    %back = arith.index_cast %small : i32 to index
+    return %back : index
+  }
+
+  // CHECK-LABEL: func.func @first_cast_loses_bits(
+  // CHECK-NOT: func.func
+  // CHECK: %[[NARROW_BACK:[^ ]+]] = arith.index_cast {{.*}} : i16 to index
+  // CHECK: return %[[NARROW_BACK]] : index
+  func.func @first_cast_loses_bits(%i: index) -> index {
+    %wide = arith.index_cast %i : index to i32
+    %small = arith.trunci %wide overflow<nsw> : i32 to i16
+    %back = arith.index_cast %small : i16 to index
+    return %back : index
+  }
+
+  // Vector casts are also legal input to the pass.
+  // CHECK-LABEL: func.func @vector_casts(
+  // CHECK-NOT: func.func
+  // CHECK: return {{.*}} : vector<2xindex>
+  func.func @vector_casts(%i: vector<2xindex>) -> vector<2xindex> {
+    %wide = arith.index_cast %i : vector<2xindex> to vector<2xi64>
+    %small = arith.trunci %wide overflow<nsw> : vector<2xi64> to vector<2xi32>
+    %back = arith.index_cast %small : vector<2xi32> to vector<2xindex>
+    return %back : vector<2xindex>
+  }
+}

@@ -1,0 +1,7 @@
+(set-info :status sat)
+(set-option :rlimit 1000000)
+(set-logic QF_LIA)
+(declare-const |n| Int)
+(assert (<= (- 9223372036854775808) |n| (- 9223372036854775808 1)))
+(assert (not (> |n| 0)))
+(check-sat)
