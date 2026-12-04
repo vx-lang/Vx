@@ -1,4 +1,5 @@
 use super::*;
+use crate::codegen::generator::{is_any_memref, memref_in_cell, one_value_memref_element};
 use crate::syntax;
 use crate::syntax::*;
 use melior::ir::{
@@ -45,12 +46,9 @@ fn load_rank_zero<'c>(
     val: Value<'c, 'c>,
     ty: Type<'c>,
 ) -> Result<(Value<'c, 'c>, Type<'c>), LowerError> {
-    if !gen.is_scalar_memref(&ty) {
+    let Some(elem) = one_value_memref_element(ty).filter(|e| !is_any_memref(*e)) else {
         return Ok((val, ty));
-    }
-    let text = ty.to_string();
-    let elem = Type::parse(gen.context, &text[7..text.len() - 1])
-        .ok_or_else(|| LowerError::ParseType(text.clone()))?;
+    };
     let load = OperationBuilder::new("memref.load", gen.loc())
         .add_operands(&[val])
         .add_results(&[elem])
@@ -85,12 +83,14 @@ impl<'c> LowerToMelior<'c> for IdentifierExpr {
             return Ok((const_ref.result(0)?.into(), i1_ty, block));
         }
         if let Some((val, ty)) = gen.env.get(name) {
-            let ty_str = ty.to_string();
+            // The one value a memref slot holds, and of that, a reference: the descriptor of a
+            // tensor, in the cell of a `&Tensor`.
+            let element = one_value_memref_element(*ty);
+            let reference = memref_in_cell(*ty);
             if gen.allocs.contains(name.as_ref()) {
-                if ty_str.starts_with("memref<") {
-                    let inner_ty_str = &ty_str[7..ty_str.len() - 1];
-                    let inner_ty = Type::parse(gen.context, inner_ty_str).unwrap_or_else(|| {
-                        panic!("failed to parse {:?} for variable {:?}", inner_ty_str, name)
+                if is_any_memref(*ty) {
+                    let inner_ty = element.unwrap_or_else(|| {
+                        panic!("the slot of {name:?} holds more than one value: {ty}")
                     });
                     let load_op = OperationBuilder::new("memref.load", gen.loc())
                         .add_operands(&[*val])
@@ -98,11 +98,11 @@ impl<'c> LowerToMelior<'c> for IdentifierExpr {
                         .build()?;
                     let load_ref = block.append_operation(load_op);
                     return Ok((load_ref.result(0)?.into(), inner_ty, block));
-                } else if ty_str.starts_with("!llvm.ptr")
-                    || ty_str.starts_with("!llvm.struct")
-                    || ty_str.starts_with("i")
-                    || ty_str.starts_with("u")
-                    || ty_str.starts_with("f")
+                } else if ty.is_llvm_pointer_type()
+                    || ty.is_llvm_struct_type()
+                    || ty.is_integer()
+                    || ty.is_index()
+                    || ty.is_float()
                 {
                     if gen.is_lvalue_context {
                         let ptr_ty = gen.ptr_ty;
@@ -117,28 +117,19 @@ impl<'c> LowerToMelior<'c> for IdentifierExpr {
                     return Ok((load_ref.result(0)?.into(), elem_ty, block));
                 }
             }
-            if ty_str.starts_with("memref<memref<") && holds_a_reference_to_a_reference(gen, name) {
+            if reference.is_some() && holds_a_reference_to_a_reference(gen, name) {
                 Ok((*val, *ty, block))
-            } else if ty_str.starts_with("memref<memref<") {
-                let inner_ty_str = &ty_str[7..ty_str.len() - 1];
-                let inner_ty = Type::parse(gen.context, inner_ty_str).ok_or_else(|| {
-                    crate::codegen::lower::LowerError::ParseType("Type::parse failed".to_string())
-                })?;
+            } else if let Some(inner_ty) = reference {
                 let load_op = OperationBuilder::new("memref.load", gen.loc())
                     .add_operands(&[*val])
                     .add_results(&[inner_ty])
                     .build()?;
                 let load_ref = block.append_operation(load_op);
                 Ok((load_ref.result(0)?.into(), inner_ty, block))
-            } else if ty_str.starts_with("memref<")
-                && !ty_str.contains("x")
-                && !holds_a_reference(gen, name)
-                && !is_rank_zero_tensor(gen, name)
+            } else if let Some(inner_ty) = element
+                .filter(|e| !e.is_vector())
+                .filter(|_| !holds_a_reference(gen, name) && !is_rank_zero_tensor(gen, name))
             {
-                let inner_ty_str = &ty_str[7..ty_str.len() - 1];
-                let inner_ty = Type::parse(gen.context, inner_ty_str).ok_or_else(|| {
-                    crate::codegen::lower::LowerError::ParseType("Type::parse failed".to_string())
-                })?;
                 let load_op = OperationBuilder::new("memref.load", gen.loc())
                     .add_operands(&[*val])
                     .add_results(&[inner_ty])
@@ -586,18 +577,17 @@ impl<'c> LowerToMelior<'c> for BorrowExpr {
         if ty == ptr_ty && is_place {
             return Ok((val, ptr_ty, block));
         }
-        if ty.to_string().starts_with("memref<memref<") {
+        if memref_in_cell(ty).is_some() {
             return Ok((val, ty, block));
         }
         // `&(&mut b)`: the inner `&mut` of a local is that local's scalar memref. Keep only its
         // data pointer, as `&r` does above, so `**` reads through plain pointers.
-        let (val, ty) = if matches!(&**expr, Expr::Borrow(_))
-            && crate::codegen::generator::one_value_memref_element(ty).is_some()
-        {
-            (memref_data_pointer(gen, block, val)?, ptr_ty)
-        } else {
-            (val, ty)
-        };
+        let (val, ty) =
+            if matches!(&**expr, Expr::Borrow(_)) && one_value_memref_element(ty).is_some() {
+                (memref_data_pointer(gen, block, val)?, ptr_ty)
+            } else {
+                (val, ty)
+            };
         if gen.is_memref(&ty) {
             // Allocate a pointer to the memref
             let alloca_op = block.append_operation(
@@ -805,13 +795,12 @@ impl<'c> LowerToMelior<'c> for DereferenceExpr {
         block: melior::ir::BlockRef<'c, 'c>,
     ) -> Self::Output {
         let (ptr_val, ptr_ty, block) = deref_target(gen, &self.expr, block)?;
-        let ptr_ty_str = ptr_ty.to_string();
 
         // The pointee (loaded) type: the checker-set `self.ty` when present; else the pointee recovered
         // from the pointer expression's AST type (`p : *mut i32` -> `i32`) — MLIR opaque pointers carry
         // no pointee, so the old `!llvm.ptr<…>` string-parse never fired and fell through to a wrong
         // `f32` default (a bare `*p` on an i32 pointer returned garbage). Only if inference fails too do
-        // we fall back to the string-parse/`f32` path. (#242)
+        // we fall back to `f32`. (#242)
         let inner_ty = if let Some(t) = &self.ty {
             gen.lower_type(t)?
         } else if let Some(inner) = gen
@@ -820,14 +809,7 @@ impl<'c> LowerToMelior<'c> for DereferenceExpr {
         {
             gen.lower_type(&inner)?
         } else {
-            let inner_ty_str = if ptr_ty_str.starts_with("!llvm.ptr<") {
-                ptr_ty_str[10..ptr_ty_str.len() - 1].to_string()
-            } else {
-                "f32".to_string()
-            };
-            Type::parse(gen.context, &inner_ty_str).ok_or_else(|| {
-                crate::codegen::lower::LowerError::ParseType("Type::parse failed".to_string())
-            })?
+            gen.f32_ty
         };
 
         if gen.is_lvalue_context {
@@ -835,7 +817,7 @@ impl<'c> LowerToMelior<'c> for DereferenceExpr {
         }
 
         // A `&mut` to a mutable local holds that local's scalar memref, not a bare pointer.
-        if let Some(elem) = crate::codegen::generator::one_value_memref_element(ptr_ty) {
+        if let Some(elem) = one_value_memref_element(ptr_ty) {
             // A slot of a reference variable holds that reference's memref.
             let inner_ty = if elem.is_mem_ref() { elem } else { inner_ty };
             let load_op = OperationBuilder::new("memref.load", gen.loc())
@@ -859,15 +841,16 @@ impl<'c> LowerToMelior<'c> for DereferenceExpr {
 }
 
 /// The extents of a memref type spelled `memref<4x?xf32, ..>`, with `None` for each `?`.
-fn memref_dims(ty: &str) -> Vec<Option<i64>> {
-    let Some(body) = ty.strip_prefix("memref<") else {
+fn memref_dims(ty: Type<'_>) -> Vec<Option<i64>> {
+    let Ok(memref) = MemRefType::try_from(ty) else {
         return Vec::new();
     };
-    let shape = body.split([',', '>']).next().unwrap_or("");
-    let mut parts: Vec<&str> = shape.split('x').collect();
-    // The last part is the element type.
-    parts.pop();
-    parts.iter().map(|d| d.trim().parse::<i64>().ok()).collect()
+    (0..memref.rank())
+        .map(|d| match memref.dim_size(d) {
+            Ok(DimSize::Static(n)) => i64::try_from(n).ok(),
+            _ => None,
+        })
+        .collect()
 }
 
 impl<'c> LowerToMelior<'c> for syntax::IndexAccessExpr {
@@ -885,7 +868,7 @@ impl<'c> LowerToMelior<'c> for syntax::IndexAccessExpr {
                 let (t_val, mut t_ty, block) = gen.generate_expr(&ma.base, block)?;
                 // A call that returns `&Tensor` gives the slot that holds the tensor.
                 let t_val = load_tensor_slot(gen, &block, t_val, &mut t_ty)?;
-                if t_ty.to_string().starts_with("memref<") {
+                if is_any_memref(t_ty) {
                     let (i_val, i_ty, block) = gen.generate_expr(&self.index, block)?;
                     let index_ty = Type::index(gen.context);
                     let idx_val = if i_ty == index_ty {
@@ -925,25 +908,17 @@ impl<'c> LowerToMelior<'c> for syntax::IndexAccessExpr {
             .expect("Failed to flatten indices for IndexAccess");
 
         let base_ty_str = base_ty.to_string();
-        let is_ptr = base_ty_str.starts_with("!llvm.ptr");
+        let is_ptr = base_ty.is_llvm_pointer_type();
 
         // A lane of a vector, `v[2]`. The checker made sure that the index is a number below the
         // lane count, so it is the static position of a `vector.extract`.
-        if base_ty_str.starts_with("vector<") {
+        if base_ty.is_vector() {
             let lane = match self.index.as_ref() {
                 syntax::Expr::Number(n) => n.value.as_ref().parse::<i64>().ok(),
                 _ => None,
             }
             .ok_or_else(|| LowerError::from("a lane index that is not a number".to_string()))?;
-            // `vector<4xf32>`: the element type is the text after the last `x`.
-            let el_ty_str = base_ty_str
-                .trim_end_matches('>')
-                .rsplit('x')
-                .next()
-                .unwrap_or_default()
-                .to_string();
-            let el_ty = Type::parse(gen.context, &el_ty_str)
-                .ok_or_else(|| LowerError::ParseType(el_ty_str.clone()))?;
+            let el_ty = VectorType(base_ty).element();
             let op = OperationBuilder::new("vector.extract", gen.loc())
                 .add_operands(&[base_val])
                 .add_results(&[el_ty])
@@ -978,16 +953,13 @@ impl<'c> LowerToMelior<'c> for syntax::IndexAccessExpr {
                 }
             }
 
-            let inner_ty_str = if base_ty_str.contains("<") {
-                base_ty_str[base_ty_str.find('<').unwrap() + 1..base_ty_str.len() - 1].to_string()
-            } else if let Some(el_str) = inferred_el_ty_str {
-                el_str
-            } else {
-                return Err(LowerError::from(
+            // An LLVM pointer has no element type, so it comes from the Vx type.
+            let inner_ty_str = inferred_el_ty_str.ok_or_else(|| {
+                LowerError::from(
                     "internal compiler error: cannot determine the pointer element type for indexing"
                         .to_string(),
-                ));
-            };
+                )
+            })?;
             let inner_ty = Type::parse(gen.context, &inner_ty_str)
                 .unwrap_or_else(|| panic!("Failed to parse inner ptr type: {}", inner_ty_str));
 
@@ -1035,14 +1007,9 @@ impl<'c> LowerToMelior<'c> for syntax::IndexAccessExpr {
             }
             Ok((loaded, inner_ty, block))
         } else {
-            let inner_ty_str = if base_ty_str.starts_with("memref<") {
-                let inner = base_ty_str.replace("memref<", "").replace('>', "");
-                let parts: Vec<&str> = inner.split('x').collect();
-                let last_part = parts.last().unwrap();
-                last_part.split(',').next().unwrap().trim().to_string()
-            } else {
-                "f32".to_string()
-            };
+            let inner_ty = MemRefType::try_from(base_ty).map_or(gen.f32_ty, |m| m.element());
+            let inner_ty_str = inner_ty.to_string();
+            let memref_extents = memref_dims(base_ty);
 
             // Slice indexing (S1): fewer indices than the tensor's rank -> a rank-reduced view
             // of the remaining dimensions (e.g. `q[i]` on Tensor<f32,[N,D]> is row i, a
@@ -1070,7 +1037,7 @@ impl<'c> LowerToMelior<'c> for syntax::IndexAccessExpr {
             // A local made from `v + w` has no type in the checker's table. Its memref type has
             // the rank, and the extents known while compiling.
             let base_dims = if base_dims.is_empty() {
-                memref_dims(&base_ty_str)
+                memref_extents
             } else {
                 base_dims
             };
@@ -1233,9 +1200,6 @@ impl<'c> LowerToMelior<'c> for syntax::IndexAccessExpr {
                 return Ok((r, result_ty, block));
             }
 
-            let inner_ty = Type::parse(gen.context, &inner_ty_str).ok_or_else(|| {
-                crate::codegen::lower::LowerError::ParseType("Type::parse failed".to_string())
-            })?;
             // docs/lane_reductions.md: a read of an element of this lane alone.
             let mut load_builder = OperationBuilder::new("memref.load", gen.loc())
                 .add_operands(&[base_val])
@@ -3753,16 +3717,9 @@ pub(crate) fn load_tensor_slot<'c>(
     val: Value<'c, 'c>,
     ty: &mut Type<'c>,
 ) -> Result<Value<'c, 'c>, LowerError> {
-    let ty_str = ty.to_string();
-    if !ty_str.starts_with("memref<memref<") {
+    let Some(inner_ty) = memref_in_cell(*ty) else {
         return Ok(val);
-    }
-
-    // Strip one `memref<` ... `>` layer to name the descriptor's own type.
-    let inner_str = &ty_str["memref<".len()..ty_str.len() - 1];
-    let inner_ty = Type::parse(gen.context, inner_str)
-        .ok_or_else(|| LowerError::ParseType(inner_str.to_string()))?;
-
+    };
     let load_op = OperationBuilder::new("memref.load", gen.loc())
         .add_operands(&[val])
         .add_results(&[inner_ty])
@@ -3774,18 +3731,12 @@ pub(crate) fn load_tensor_slot<'c>(
 
 /// Give `ty` the type of the descriptor that it holds when it is a cell, `memref<memref<A>>`
 /// to `memref<A>`. Return whether it was a cell.
-fn load_tensor_slot_ty<'c>(
-    gen: &MeliorGenerator<'c>,
-    ty: &mut Type<'c>,
-) -> Result<bool, LowerError> {
-    let ty_str = ty.to_string();
-    if !ty_str.starts_with("memref<memref<") {
-        return Ok(false);
-    }
-    let inner_str = &ty_str["memref<".len()..ty_str.len() - 1];
-    *ty = Type::parse(gen.context, inner_str)
-        .ok_or_else(|| LowerError::ParseType(inner_str.to_string()))?;
-    Ok(true)
+fn load_tensor_slot_ty(ty: &mut Type<'_>) -> bool {
+    let Some(inner_ty) = memref_in_cell(*ty) else {
+        return false;
+    };
+    *ty = inner_ty;
+    true
 }
 
 /// The slot `val` of type `memref<memref<A>>` as type `to`, `memref<memref<B>>`, when `A` and `B`
@@ -7074,7 +7025,7 @@ pub(crate) fn tensor_into_field<'c>(
     // descriptor itself.
     let mut val = load_tensor_slot(gen, block, val, &mut val_ty)?;
     let mut field_ty = field_ty;
-    load_tensor_slot_ty(gen, &mut field_ty)?;
+    load_tensor_slot_ty(&mut field_ty);
     let val_str = val_ty.to_string();
     if val_str.contains("strided<") {
         let plain = contiguous_view_as_plain(&val_str)
@@ -7243,7 +7194,7 @@ fn tensor_from_field<'c>(
     // A reference to a tensor is read back as the tensor. A `let` of it, or a call, makes the
     // cell that a reference is.
     let mut tensor_ty = field_ty;
-    load_tensor_slot_ty(gen, &mut tensor_ty)?;
+    load_tensor_slot_ty(&mut tensor_ty);
     Ok((memref_of(gen, block, val, tensor_ty)?, tensor_ty))
 }
 

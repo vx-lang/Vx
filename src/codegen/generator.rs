@@ -346,6 +346,11 @@ pub(crate) fn one_value_memref_element(ty: Type<'_>) -> Option<Type<'_>> {
     (memref.rank() == 0).then(|| memref.element())
 }
 
+/// The memref in a cell, `memref<memref<A>>`: the type a reference to a tensor has.
+pub(crate) fn memref_in_cell(ty: Type<'_>) -> Option<Type<'_>> {
+    one_value_memref_element(ty).filter(|inner| is_any_memref(*inner))
+}
+
 /// Whether `ty` is a memref, with a rank (`memref<4xf32>`) or without one (`memref<*xf32>`).
 pub(crate) fn is_any_memref(ty: Type<'_>) -> bool {
     ty.is_mem_ref() || ty.is_unranked_mem_ref()
@@ -569,8 +574,7 @@ impl<'c> MeliorGenerator<'c> {
     /// `ret_ty`, `memref<memref<A>>`, holds. A cell on the callee's stack would be gone once it
     /// returns, so the caller makes a cell of its own for the descriptor.
     pub(crate) fn reference_result_ty(&self, ret_ty: Type<'c>) -> Type<'c> {
-        one_value_memref_element(ret_ty)
-            .filter(|inner| is_any_memref(*inner))
+        memref_in_cell(ret_ty)
             .unwrap_or_else(|| panic!("a reference to a tensor is a cell, not {ret_ty}"))
     }
 
