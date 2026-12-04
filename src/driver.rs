@@ -15,7 +15,10 @@ use crate::parser::MacroExpander;
 use crate::syntax_printer::AstPrinter;
 use clap::{Parser, ValueEnum};
 use codegen::MeliorGenerator;
+use melior::ir::attribute::{ArrayAttribute, StringAttribute};
 use melior::ir::operation::OperationLike;
+use melior::ir::operation::OperationMutLike;
+use melior::ir::BlockLike;
 use std::path::{Path, PathBuf};
 
 use crate::config::Schedule;
@@ -288,6 +291,15 @@ pub struct DriverOptions {
     /// Arguments to pass to the running program
     #[arg(last = true)]
     pub program_args: Vec<std::ffi::OsString>,
+}
+
+/// What a host declares, reduced from its `TopologyDescriptor`: the arch, the
+/// profile and the extensions, in the shape `TargetSpec::from_declared` consumes.
+#[derive(Debug, PartialEq, Eq)]
+struct HostDecl {
+    arch: String,
+    isa: Option<String>,
+    features: Vec<String>,
 }
 
 impl DriverOptions {
@@ -577,7 +589,7 @@ impl CompilerDriver {
             Self::widen_heap_growth();
         }
 
-        let compile = || -> Result<Option<(String, Option<String>)>, String> {
+        let compile = || -> Result<Option<(String, Option<HostDecl>)>, String> {
             let (mut programs, interfaces) = self.load_modules(filename, sched)?;
             crate::hir::check::audit::mark_refused_packages(
                 &mut programs,
@@ -591,7 +603,7 @@ impl CompilerDriver {
                 );
                 return Ok(None);
             }
-            let host_arch = Self::host_arch_of(programs.iter());
+            let host_decl = Self::host_decl_of(programs.iter());
             // Only the file the user named reports its diagnostics, matching what the
             // sequential driver keeps from its own import pass.
             let reported =
@@ -622,7 +634,7 @@ impl CompilerDriver {
                 );
                 return Ok(None);
             };
-            Ok(Some((text, host_arch)))
+            Ok(Some((text, host_decl)))
         };
         let compiled = if jobs == 1 {
             compile()
@@ -633,11 +645,11 @@ impl CompilerDriver {
                 .map_err(|e| format!("could not start {jobs} compiler threads: {e}"))?;
             pool.install(compile)
         };
-        let Some((text, host_arch)) = compiled? else {
+        let Some((text, host_decl)) = compiled? else {
             return Ok(None);
         };
         eprintln!("[parallel-frontend] emitted module with -j {jobs}");
-        self.emit_from_mlir_text(&text, host_arch, filename, main_file, mlir_args)
+        self.emit_from_mlir_text(&text, host_decl.as_ref(), filename, main_file, mlir_args)
     }
 
     /// Under `VX_PIPELINE_PHASES`, the per-phase wall clock of this compile, one line per phase
@@ -736,6 +748,7 @@ impl CompilerDriver {
         }
 
         if self.options.action == Action::RunJit {
+            // An MLIR input names no host, so this path runs on the machine vxc is on.
             let out = crate::jit::execute_mlir_streams(
                 &mlir_src,
                 self.options.program_args.clone(),
@@ -743,6 +756,7 @@ impl CompilerDriver {
                 self.options.disable_llvm_optimizations,
                 self.options.thread_sanitizer(),
                 std::process::Stdio::inherit(),
+                None,
             )
             .map_err(|e| e.to_string())?;
             print_program_output(&out);
@@ -966,6 +980,8 @@ impl CompilerDriver {
                     levels: None,
                     offload: false,
                     count: None,
+                    isa: None,
+                    features: None,
                 },
                 place: Default::default(),
             }],
@@ -1517,9 +1533,47 @@ impl CompilerDriver {
     /// One caller walks a `HashMap` and the other a `Vec`, and reading the first match out of
     /// either used to stamp a different target triple on the same program from one run to the
     /// next, and a different one again under `-j`.
-    fn host_arch_of<'a>(
+    /// The target the run and object paths build for: what a `--host` file declares.
+    ///
+    /// `host_decl` can also name a topology the *program* declares -- `host_decl_of`
+    /// prefers a declared host over the synthesised native one, and a program that
+    /// declares a `spirv64` device answers it. That derivation exists for the triple
+    /// `emit-llvm` stamps (#342), not for machine code: without a `--host` file naming
+    /// one, there is no declaration to build for, so run and object build for the
+    /// machine vxc runs on, as they always have. `--host default` is not a declaration
+    /// either: the native path in jit.rs keeps today's behavior for it (#4308).
+    fn declared_build_target(
+        &self,
+        host_decl: Option<&HostDecl>,
+    ) -> Result<Option<crate::arch::TargetSpec>, String> {
+        let named = self.options.host.as_deref().is_some_and(|h| h != "default");
+        if named {
+            host_decl
+                .map(|d| {
+                    crate::arch::TargetSpec::from_declared(&d.arch, d.isa.as_deref(), &d.features)
+                })
+                .transpose()
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// The architecture the module's code is for, taken from the host's declaration.
+    ///
+    /// Identified by what it *is* rather than by which file it came from: the host is the
+    /// topology whose memory is host memory. That holds for a `--host` file and for the
+    /// `--host default` declaration synthesised from the compiling machine, so there is
+    /// one rule and no special case.
+    ///
+    /// More than one module can declare such a topology -- `--machine fleet/h100.vx --host
+    /// default` gives two -- so the candidates are put in a defined order before one is picked,
+    /// and the order is a property of the modules rather than of how the caller collected them.
+    /// One caller walks a `HashMap` and the other a `Vec`, and reading the first match out of
+    /// either used to stamp a different target triple on the same program from one run to the
+    /// next, and a different one again under `-j`.
+    fn host_decl_of<'a>(
         programs: impl Iterator<Item = &'a crate::syntax::Program>,
-    ) -> Option<String> {
+    ) -> Option<HostDecl> {
         let mut hosts: Vec<(&str, &crate::arch::TopologyDecl)> = programs
             .flat_map(|p| {
                 let module = p.module_path.as_ref();
@@ -1536,10 +1590,19 @@ impl CompilerDriver {
         // says only "this machine", which is the answer when nothing else was stated. Among
         // declared hosts the module name decides, so the answer never depends on iteration order.
         hosts.sort_by_key(|(module, _)| (*module == NATIVE_HOST_MODULE, *module));
-        hosts
-            .first()
-            .and_then(|(_, t)| t.descriptor.arch.as_ref())
-            .map(|a| a.to_string())
+        hosts.first().and_then(|(_, t)| {
+            t.descriptor.arch.as_ref().map(|a| HostDecl {
+                arch: a.to_string(),
+                isa: t.descriptor.isa.as_ref().map(|s| s.to_string()),
+                features: t
+                    .descriptor
+                    .features
+                    .iter()
+                    .flatten()
+                    .map(|s| s.to_string())
+                    .collect(),
+            })
+        })
     }
 
     /// An MLIR context with every dialect, every pass and the Vx dialect registered, and a
@@ -1601,7 +1664,7 @@ impl CompilerDriver {
     fn emit_from_mlir_text(
         &self,
         text: &str,
-        host_arch: Option<String>,
+        host_decl: Option<&HostDecl>,
         filename: &str,
         main_file: &std::path::Path,
         mlir_args: &[String],
@@ -1629,7 +1692,7 @@ impl CompilerDriver {
             );
             return Ok(None);
         };
-        self.lower_and_emit(&context, module, host_arch, filename, main_file, mlir_args)
+        self.lower_and_emit(&context, module, filename, main_file, mlir_args, host_decl)
             .map(Some)
     }
 
@@ -1642,7 +1705,7 @@ impl CompilerDriver {
         mlir_args: &[String],
         interfaces: &[Vec<u8>],
     ) -> Result<(), String> {
-        let host_arch = Self::host_arch_of(
+        let host_decl = Self::host_decl_of(
             module_syntaxes
                 .values()
                 .chain(std::iter::once(&monomorphized_ast)),
@@ -1720,7 +1783,14 @@ impl CompilerDriver {
             }
         };
 
-        self.lower_and_emit(&context, module, host_arch, filename, main_file, mlir_args)
+        self.lower_and_emit(
+            &context,
+            module,
+            filename,
+            main_file,
+            mlir_args,
+            host_decl.as_ref(),
+        )
     }
 
     /// The backend from an MLIR module to the action's output: verification, the pass pipeline,
@@ -1729,10 +1799,10 @@ impl CompilerDriver {
         &self,
         context: &'c melior::Context,
         mut module: melior::ir::Module<'c>,
-        host_arch: Option<String>,
         filename: &str,
         main_file: &std::path::Path,
         mlir_args: &[String],
+        host_decl: Option<&HostDecl>,
     ) -> Result<(), String> {
         let verified = crate::intern_mode::timed("mlir_verify", || module.as_operation().verify());
         if !verified {
@@ -1815,34 +1885,94 @@ impl CompilerDriver {
                 // stamped `nvptx64-nvidia-cuda` onto a module containing `main`, which NVPTX
                 // has no notion of.
                 if self.options.action == Action::EmitLlvm {
-                    if let Some(arch) = host_arch.as_deref() {
-                        let Some((triple, datalayout)) = arch_triple_and_datalayout(arch) else {
-                            // An architecture with no LLVM target is refused rather than
-                            // defaulted to the native one. `applegpu` is the live example:
-                            // real hardware, no backend, reached through a vendor library --
-                            // so there is no honest triple, and inventing one would produce a
-                            // module that links and is wrong about the machine it names.
-                            return Err(format!(
-                                "no LLVM target for architecture '{arch}', declared by the host \
-                                 model. Vx emits no code for it -- if the machine is reached \
-                                 through a plugin rather than compiled for, it has no triple."
-                            ));
-                        };
-                        use melior::ir::operation::OperationMutLike;
+                    // The target of the module is what the host model answers: the `--host`
+                    // file, or a host the program itself declares. An arch no target has
+                    // (`applegpu`, `spirv64`) is refused rather than defaulted to the
+                    // native one, with the same message every action that builds for a
+                    // declared host gives.
+                    if let Some(d) = host_decl {
+                        let spec = crate::arch::TargetSpec::from_declared(
+                            &d.arch,
+                            d.isa.as_deref(),
+                            &d.features,
+                        )?;
                         module.as_operation_mut().set_attribute(
                             "llvm.target_triple",
-                            melior::ir::attribute::StringAttribute::new(context, triple).into(),
+                            melior::ir::attribute::StringAttribute::new(context, spec.triple)
+                                .into(),
                         );
                         module.as_operation_mut().set_attribute(
                             "llvm.data_layout",
-                            melior::ir::attribute::StringAttribute::new(context, datalayout).into(),
+                            melior::ir::attribute::StringAttribute::new(context, spec.data_layout)
+                                .into(),
                         );
+
+                        if let Some(features) = &spec.features {
+                            let pair = ArrayAttribute::new(
+                                context,
+                                &[
+                                    StringAttribute::new(context, "target-features").into(),
+                                    StringAttribute::new(context, features).into(),
+                                ],
+                            );
+                            // The same pair in its MLIR text, for splicing into a
+                            // passthrough that already carries attributes.
+                            let pair_text = format!("[\"target-features\", \"{features}\"]");
+                            let triple = spec.triple;
+
+                            let mut next = module.body().first_operation_mut();
+                            while let Some(mut op) = next {
+                                next = op.next_in_block_mut();
+                                if op.name().as_string_ref().as_str() != Ok("llvm.func") {
+                                    continue;
+                                }
+                                match op.attribute("passthrough") {
+                                    Err(_) => {
+                                        op.set_attribute(
+                                            "passthrough",
+                                            ArrayAttribute::new(context, &[pair.into()]).into(),
+                                        );
+                                    }
+                                    Ok(existing) => {
+                                        // melior 0.27's ArrayAttribute::try_from checks
+                                        // `is_dense_i64_array`, so it refuses every real
+                                        // array attribute; the elements cannot be read
+                                        // through it. The attribute renders to its own MLIR
+                                        // text, so splice the pair in before the last `]` of
+                                        // the outermost array and re-parse. One bracket, so
+                                        // a nested pair such as `["probe-stack",
+                                        // "inline-asm"]` stays a pair.
+                                        let text = existing.to_string();
+                                        if !(text.starts_with('[') && text.ends_with(']')) {
+                                            return Err(format!(
+                                                "the passthrough of a function of the module \
+                                                 for {triple} is not an array: {text}"
+                                            ));
+                                        }
+                                        let spliced =
+                                            format!("{}, {}]", &text[..text.len() - 1], pair_text);
+                                        op.set_attribute(
+                                            "passthrough",
+                                            melior::ir::Attribute::parse(context, &spliced)
+                                                .ok_or_else(|| {
+                                                    format!(
+                                                        "could not parse the spliced passthrough \
+                                                         of a function of the module for \
+                                                         {triple}: {spliced}"
+                                                    )
+                                                })?,
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 crate::intern_mode::timed("mlir_print", || println!("{}", module.as_operation()));
             }
             Action::RunJit => {
                 let mlir_str = module_text_with_locations(&module)?;
+                let target = self.declared_build_target(host_decl)?;
                 let out = crate::jit::execute_mlir_streams(
                     &mlir_str,
                     self.options.program_args.clone(),
@@ -1850,6 +1980,7 @@ impl CompilerDriver {
                     self.options.disable_llvm_optimizations,
                     self.options.thread_sanitizer(),
                     std::process::Stdio::inherit(),
+                    target.as_ref(),
                 )
                 .map_err(|e| e.to_string())?;
                 print_program_output(&out);
@@ -1897,6 +2028,7 @@ impl CompilerDriver {
                 // were hidden. The engine's machine code shared stack slots also at `-O0`, as
                 // `llc` does only from `-O1` up, so `llc` runs at `-O2` or higher.
                 let mlir_str = module_text_with_locations(&module)?;
+                let target = self.declared_build_target(host_decl)?;
                 let temp_dir = tempfile::tempdir().map_err(|e| e.to_string())?;
                 let obj = crate::jit::compile_mlir_to_object_with_codegen_level(
                     &mlir_str,
@@ -1905,6 +2037,7 @@ impl CompilerDriver {
                     Some(self.options.opt_level.max(2)),
                     self.options.disable_llvm_optimizations,
                     false,
+                    target.as_ref(),
                 )?;
                 std::fs::copy(&obj, &output_path)
                     .map_err(|e| format!("could not write '{}': {e}", output_path.display()))?;
@@ -2493,28 +2626,6 @@ pub fn translate_to_llvm_ir(
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
-/// The LLVM triple and data layout for a declared `arch:`.
-///
-/// Keyed on what a machine model declares rather than on a flag, so the module cannot be
-/// tagged with a target that disagrees with the machine it was admitted against (#342).
-///
-/// `None` for an architecture Vx does not emit code for. That is a real answer rather than a
-/// gap: `applegpu` names hardware reached through CoreML behind the plugin ABI, and a machine
-/// dispatched to rather than compiled for has no triple to give.
-fn arch_triple_and_datalayout(arch: &str) -> Option<(&'static str, &'static str)> {
-    match arch {
-        "x86_64" | "x86-64" | "x86" => Some((
-            "x86_64-unknown-linux-gnu",
-            "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128",
-        )),
-        "aarch64" | "arm64" => Some((
-            "aarch64-unknown-linux-gnu",
-            "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128",
-        )),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod flat_codegen_tests {
     use super::*;
@@ -2634,14 +2745,14 @@ mod tests {
         machine.module_path = crate::symbol::Symbol::from("fleet::h100");
         machine.topologies[0].descriptor.arch = Some(crate::symbol::Symbol::from("declared-arch"));
 
-        let forwards = CompilerDriver::host_arch_of([&machine, &native].into_iter());
-        let backwards = CompilerDriver::host_arch_of([&native, &machine].into_iter());
+        let forwards = CompilerDriver::host_decl_of([&machine, &native].into_iter());
+        let backwards = CompilerDriver::host_decl_of([&native, &machine].into_iter());
         assert_eq!(
             forwards, backwards,
             "the order the modules arrived in changed the host architecture"
         );
         assert_eq!(
-            forwards.as_deref(),
+            forwards.as_ref().map(|d| d.arch.as_str()),
             Some("declared-arch"),
             "a declared host lost to the one --host default synthesises"
         );

@@ -17,6 +17,54 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+/// The arch and the OS of a triple, as the comparison of a declared target with the
+/// machine running vxc sees them.
+///
+/// `arm64` and `aarch64` name one machine, and an OS is what its spelling begins
+/// with: `darwin` covers `darwin27` and `macosx`, `linux` covers `linux-gnu`.
+fn triple_arch_and_os(triple: &str) -> (&str, &str) {
+    let mut parts = triple.split('-');
+    let arch = parts.next().unwrap_or("");
+    let arch = if arch == "arm64" { "aarch64" } else { arch };
+    // The OS is the third component, after the arch and the vendor.
+    let os = parts.nth(1).unwrap_or("");
+    let os = if os.starts_with("darwin") || os.starts_with("macosx") {
+        "darwin"
+    } else if os.starts_with("linux") {
+        "linux"
+    } else {
+        os
+    };
+    (arch, os)
+}
+
+fn parse_run_with(value: &str) -> Option<Vec<String>> {
+    let words: Vec<String> = value.split_whitespace().map(str::to_string).collect();
+
+    (!words.is_empty()).then_some(words)
+}
+
+/// The command `VX_RUN_WITH` names, as words: its program, then its arguments.
+///
+/// `VX_RUN_WITH="qemu-riscv64 -L /usr/riscv64-linux-gnu"` runs a program through
+/// QEMU's RISC-V user mode with the glibc sysroot of the cross toolchain, which is
+/// how a program built for another machine runs on the machine vxc runs on.
+///
+/// Split on whitespace, with no quoting and no shell words: a path with a space in
+/// it names itself through a wrapper script. `None` when the variable is unset or
+/// blank, which runs the program directly, as before.
+fn run_with_command() -> Result<Option<Vec<String>>, String> {
+    let Some(value) = std::env::var_os("VX_RUN_WITH") else {
+        return Ok(None);
+    };
+
+    let value = value
+        .into_string()
+        .map_err(|value| format!("VX_RUN_WITH is not valid UTF-8: {value:?}"))?;
+
+    Ok(parse_run_with(&value))
+}
+
 /// The target triple of the machine running the compiler, from `llvm-config --host-target`.
 fn host_target_triple() -> Result<String, String> {
     let llvm_config_path =
@@ -377,6 +425,7 @@ pub fn execute_mlir(
         disable_llvm_optimizations,
         false,
         Stdio::null(),
+        None,
     )?;
     Ok(format!("{}{}", out.stdout, out.stderr))
 }
@@ -413,6 +462,7 @@ pub fn compile_mlir_to_object(
     opt_level: u8,
     disable_llvm_optimizations: bool,
     thread_sanitizer: bool,
+    target: Option<&crate::arch::TargetSpec>,
 ) -> Result<String, String> {
     compile_mlir_to_object_with_codegen_level(
         mlir_src,
@@ -421,11 +471,18 @@ pub fn compile_mlir_to_object(
         None,
         disable_llvm_optimizations,
         thread_sanitizer,
+        target,
     )
 }
 
 /// As `compile_mlir_to_object`, with `llc` at `codegen_level` when it is given, and at
 /// `opt_level` when it is not.
+///
+/// `target` is the machine a host file declares. `None` is `--host default`: the
+/// object is built for the machine running vxc, the way it always was, from
+/// `llvm-config --host-target` and `-mcpu=native`. A declared target replaces both
+/// (#4308): the triple, the CPU, the features and the ABI all come from the
+/// declaration, and the machine running vxc is not consulted.
 pub fn compile_mlir_to_object_with_codegen_level(
     mlir_src: &str,
     temp_dir: &std::path::Path,
@@ -433,6 +490,7 @@ pub fn compile_mlir_to_object_with_codegen_level(
     codegen_level: Option<u8>,
     disable_llvm_optimizations: bool,
     thread_sanitizer: bool,
+    target: Option<&crate::arch::TargetSpec>,
 ) -> Result<String, String> {
     let temp_mlir = temp_dir.join("input.mlir").to_string_lossy().into_owned();
     let temp_ll = temp_dir.join("input.ll").to_string_lossy().into_owned();
@@ -469,10 +527,39 @@ pub fn compile_mlir_to_object_with_codegen_level(
 
     // The translated module names no target. Without one, `opt` has no target machine, so its
     // vectorizer sees no vector registers and leaves every loop scalar.
-    let triple = host_target_triple()?;
+    //
+    // A declared target names the triple, and the CPU, features and ABI come from it;
+    // `-mcpu=native` is the native path's alone (#4305 decision 3). The bf16 rules ride
+    // along either way: they are properties of the triple, not of who declared it.
+    let (triple, mcpu, mattr) = match target {
+        Some(spec) => {
+            let mut parts: Vec<String> = spec
+                .features
+                .iter()
+                .flat_map(|f| f.split(',').map(str::to_string))
+                .collect();
+            if let Some(negative) = no_bf16_convert(spec.triple) {
+                parts.extend(
+                    negative
+                        .trim_start_matches("-mattr=")
+                        .split(',')
+                        .map(str::to_string),
+                );
+            }
+            (
+                spec.triple.to_string(),
+                spec.cpu.as_ref().map(|c| format!("-mcpu={c}")),
+                (!parts.is_empty()).then(|| format!("-mattr={}", parts.join(","))),
+            )
+        }
+        None => {
+            let triple = host_target_triple()?;
+            let mattr = no_bf16_convert(&triple);
+            (triple, Some("-mcpu=native".to_string()), mattr)
+        }
+    };
     opt_args.push(format!("-mtriple={triple}"));
-    opt_args.push("-mcpu=native".to_string());
-    let mattr = no_bf16_convert(&triple);
+    opt_args.extend(mcpu.clone());
     opt_args.extend(mattr.clone());
 
     let mut passes = format!("default<O{}>", actual_opt_level);
@@ -505,22 +592,39 @@ pub fn compile_mlir_to_object_with_codegen_level(
     println!("[JIT] Compiling to native object (-O{})...", llc_level);
     let temp_obj = temp_dir.join("opt.o").to_string_lossy().into_owned();
     let mut llc_cmd = Command::new(&llc_path);
-    llc_cmd.args([
-        &format!("-O={}", llc_level),
-        &format!("-mtriple={triple}"),
-        "-mcpu=native",
-        "-filetype=obj",
-        "-relocation-model=pic",
-        &temp_opt_ll,
-        "-o",
-        &temp_obj,
-    ]);
-    llc_cmd.args(&mattr);
+    llc_cmd.arg(format!("-O={}", llc_level));
+    llc_cmd.arg(format!("-mtriple={triple}"));
+    llc_cmd.args(mcpu);
+    // The ABI is a property of the declared target's code generation: without
+    // `-target-abi=lp64d`, a riscv64 object's calling convention can disagree with the
+    // C library it links against (#4308). The native path names no ABI, as clang's
+    // default for the running machine has always been the right one there.
+    if let Some(spec) = target {
+        if let Some(abi) = spec.abi {
+            llc_cmd.arg(format!("-target-abi={abi}"));
+        }
+    }
+    llc_cmd.args(["-filetype=obj", "-relocation-model=pic"]);
+    llc_cmd.arg(&temp_opt_ll);
+    llc_cmd.arg("-o");
+    llc_cmd.arg(&temp_obj);
+    llc_cmd.args(mattr);
     run_cmd(llc_cmd, "llc")?;
     Ok(temp_obj)
 }
 
 /// Compile and run a program. The program reads its standard input from `stdin`.
+///
+/// `VX_RUN_WITH` runs the program through a command -- `qemu-riscv64 -L
+/// /usr/riscv64-linux-gnu` under an emulator, or any wrapper. It does not lift the
+/// refusal for a declared target this machine cannot link: the link is still a
+/// native one, and that is #4309.
+///
+/// As in `compile_mlir_to_object`, `target` is the machine a host file declares, `None`
+/// the machine running vxc. A declared target this machine cannot run is a refusal
+/// rather than a wrong answer: linking a program for another machine needs a
+/// cross-built runtime and sysroot, and running one needs an emulator -- #4309 and
+/// #4310, not here.
 pub fn execute_mlir_streams(
     mlir_src: &str,
     program_args: Vec<std::ffi::OsString>,
@@ -528,8 +632,28 @@ pub fn execute_mlir_streams(
     disable_llvm_optimizations: bool,
     thread_sanitizer: bool,
     stdin: Stdio,
+    target: Option<&crate::arch::TargetSpec>,
 ) -> Result<ProgramOutput, String> {
     let temp_dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+
+    if let Some(spec) = target {
+        let native = host_target_triple()?;
+        // The arch and the OS both decide: an aarch64 host file names a machine whose
+        // first component an Apple Silicon Mac shares after `arm64` is read as
+        // `aarch64`, and an Intel Mac shares the arch of a declared x86_64 host -- but
+        // both name an OS the Mac does not run, and a program built for it cannot be
+        // linked or run here.
+        let (declared_arch, declared_os) = triple_arch_and_os(spec.triple);
+        let (native_arch, native_os) = triple_arch_and_os(&native);
+        if declared_arch != native_arch || declared_os != native_os {
+            return Err(format!(
+                "the host file declares a machine for '{}', but vxc runs on '{}'. Vx cannot \
+                link a program for a different system yet. Name a host file that \
+                describes this machine, or omit --host.",
+                spec.triple, native
+            ));
+        }
+    }
 
     let temp_obj = compile_mlir_to_object(
         mlir_src,
@@ -537,6 +661,7 @@ pub fn execute_mlir_streams(
         opt_level,
         disable_llvm_optimizations,
         thread_sanitizer,
+        target,
     )?;
 
     let lib_npu = dispatch_library_path();
@@ -701,8 +826,24 @@ pub fn execute_mlir_streams(
 
     run_cmd(clang_cmd, "clang")?;
 
-    println!("[JIT] Executing native binary...");
-    let mut exe_cmd = Command::new(&temp_exe);
+    let with = run_with_command()?;
+    match &with {
+        Some(with) => println!(
+            "[JIT] Executing native binary through '{}'...",
+            with.join(" ")
+        ),
+        None => println!("[JIT] Executing native binary..."),
+    }
+    let mut exe_cmd = match &with {
+        Some(with) => {
+            let (program, args) = with.split_first().expect("run_with_command gives a word");
+            let mut cmd = Command::new(program);
+            cmd.args(args);
+            cmd.arg(&temp_exe);
+            cmd
+        }
+        None => Command::new(&temp_exe),
+    };
     exe_cmd.args(program_args);
     if std::env::var("RUST_BACKTRACE").is_err() {
         exe_cmd.env("RUST_BACKTRACE", "1");
@@ -725,7 +866,13 @@ pub fn execute_mlir_streams(
 
     // Without this, `output()` gives the program `/dev/null` as its standard input.
     exe_cmd.stdin(stdin);
-    let exe_out = exe_cmd.output().map_err(|e| e.to_string())?;
+    let exe_out = exe_cmd.output().map_err(|e| match &with {
+        Some(with) => format!(
+            "Failed to start wrapper command '{}' from VX_RUN_WITH: {e}",
+            with[0]
+        ),
+        None => format!("Failed to start native program: {e}"),
+    })?;
 
     if !exe_out.status.success() {
         let err_str = String::from_utf8_lossy(&exe_out.stderr);
@@ -868,6 +1015,41 @@ fn killed_by_signal(status: &std::process::ExitStatus) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `VX_RUN_WITH` splits into words, and unset or blank runs nothing extra. The
+    /// env var is process-global, so this test puts it back the way it found it.
+    #[test]
+    fn vx_run_with_splits_into_a_command() {
+        let with = parse_run_with("qemu-riscv64 -L /usr/riscv64-linux-gnu")
+            .expect("the command is not blank");
+
+        assert_eq!(
+            with,
+            ["qemu-riscv64", "-L", "/usr/riscv64-linux-gnu"],
+            "the command splits on whitespace, in order"
+        );
+
+        assert!(parse_run_with("   ").is_none(), "blank is unset");
+    }
+
+    /// The cross-run check compares what a triple *names*, not how it spells it: an
+    /// Apple Silicon Mac and a declared aarch64 Linux host share an arch under two
+    /// spellings, and `darwin27` and `darwin` share an OS.
+    #[test]
+    fn triple_arch_and_os_names_the_machine_a_triple_names() {
+        let (arch, os) = triple_arch_and_os("arm64-apple-darwin27.4.0");
+        assert_eq!(arch, "aarch64");
+        assert_eq!(os, "darwin");
+        let (arch, os) = triple_arch_and_os("aarch64-unknown-linux-gnu");
+        assert_eq!(arch, "aarch64");
+        assert_eq!(os, "linux");
+        let (arch, os) = triple_arch_and_os("x86_64-unknown-linux-gnu");
+        assert_eq!(arch, "x86_64");
+        assert_eq!(os, "linux");
+        let (arch, os) = triple_arch_and_os("x86_64-apple-macosx15.0");
+        assert_eq!(arch, "x86_64");
+        assert_eq!(os, "darwin");
+    }
 
     /// Without the shared library every test that runs a program fails, and each one reports
     /// only a clang error naming a file it has never heard of. This one names the cause.
