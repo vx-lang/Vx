@@ -1639,6 +1639,7 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::thread::ThreadId;
+    use std::time::Instant;
 
     // Other tests can wait on words of the same bucket at the same time. So each test counts
     // only its own thread or its own scheduler.
