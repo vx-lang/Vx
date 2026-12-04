@@ -51,26 +51,64 @@ pub(crate) fn clause_text(e: &Expr) -> String {
     crate::hir::prover::to_source(e).unwrap_or_else(|| "..".to_string())
 }
 
-/// Each `requires` of an `extern fn`, which C code can call with no proof, and the name of its
-/// function. The compiler does not check the clause at the call, and the body relies on it.
-fn exported_requires(program: &Program) -> impl Iterator<Item = (&Expr, &str)> {
+/// Each `requires` of an `extern fn`, which C code can call with no proof, and the place of the
+/// clause with the expansion id of the function. The compiler does not check the clause at the
+/// call, and the body relies on it.
+fn exported_requires(program: &Program) -> impl Iterator<Item = (&Expr, &str, Span)> {
     let exported = program.functions.iter().filter(|f| f.exported);
-    exported.flat_map(|f| f.requires.iter().map(move |e| (e, f.name.as_ref())))
+    exported.flat_map(|f| {
+        let at = |e: &Expr| Span {
+            expansion: f.span.expansion,
+            ..e.span()
+        };
+        f.requires.iter().map(move |e| (e, f.name.as_ref(), at(e)))
+    })
+}
+
+/// The modules of a compile, by module path.
+pub type Modules<'p> = std::collections::HashMap<&'p crate::symbol::Symbol, &'p Program>;
+
+/// The modules of `programs`, by module path.
+pub fn modules<'p>(programs: impl IntoIterator<Item = &'p Program>) -> Modules<'p> {
+    programs.into_iter().map(|p| (&p.module_path, p)).collect()
+}
+
+/// The module that wrote the code at `at` in `program`, and the place of the code in the file
+/// of that module. A macro of another module can write code into `program`. `at` has the
+/// expansion id of the first token of the code.
+fn written<'p>(program: &'p Program, at: Span, modules: &Modules<'p>) -> (&'p Program, Span) {
+    let Some(i) = at.expansion.checked_sub(1).map(|i| i as usize) else {
+        return (program, at);
+    };
+    let home = program
+        .macro_homes
+        .get(i)
+        .expect("an expansion of this module");
+    let writer = match home {
+        Some(home) => *modules
+            .get(home)
+            .expect("a macro of a module of the compile"),
+        None => program,
+    };
+    (writer, program.macro_written_at[i].unwrap_or(at))
+}
+
+fn file_name(program: &Program) -> String {
+    (program.file.as_ref()).map_or_else(|| "?".to_string(), |f| f.to_string())
 }
 
 /// The facts that the declarations of `program` state and the compiler trusts: each `ensures`
 /// of a function in an `extern` block, whose body the compiler cannot read, and each `requires`
 /// of an `extern fn`, because a call from C proves nothing.
-pub fn trusted_declarations(program: &Program) -> Vec<Trusted> {
-    let file = program
-        .file
-        .as_ref()
-        .map_or_else(|| "?".to_string(), |f| f.to_string());
-    let at = |span: Span, what: String| Trusted {
-        file: file.clone(),
-        line: span.line,
-        column: span.column,
-        what,
+pub fn trusted_declarations(program: &Program, modules: &Modules) -> Vec<Trusted> {
+    let at = |span: Span, what: String| {
+        let (writer, place) = written(program, span, modules);
+        Trusted {
+            file: file_name(writer),
+            line: place.line,
+            column: place.column,
+            what,
+        }
     };
     let mut found = Vec::new();
     for ext in &program.externs {
@@ -80,15 +118,19 @@ pub fn trusted_declarations(program: &Program) -> Vec<Trusted> {
                 ext.name,
                 clause_text(clause)
             );
-            found.push(at(clause.span(), what));
+            let span = Span {
+                expansion: ext.span.expansion,
+                ..clause.span()
+            };
+            found.push(at(span, what));
         }
     }
-    for (clause, name) in exported_requires(program) {
+    for (clause, name, span) in exported_requires(program) {
         let what = format!(
             "the exported function `{name}` requires `{}`, and a call from C proves nothing",
             clause_text(clause)
         );
-        found.push(at(clause.span(), what));
+        found.push(at(span, what));
     }
     found
 }
@@ -121,22 +163,11 @@ impl TrustedCode {
 }
 
 /// Each use of trusted code in `program`: an `unsafe` block or an `unsafe fn` that the program
-/// wrote, an `mlir!` block, an `extern` function, an `extern impl` and an `unsafe impl`.
-pub fn trusted_code(program: &Program) -> Vec<(TrustedCode, Trusted)> {
-    let file = program
-        .file
-        .as_ref()
-        .map_or_else(|| "?".to_string(), |f| f.to_string());
+/// wrote, an `mlir!` block, an `extern` function, an `extern impl` and an `unsafe impl`. The
+/// span of each has the expansion id of its first token.
+fn sites(program: &Program) -> Vec<(TrustedCode, Span, String)> {
     let mut found = Vec::new();
-    let mut add = |kind: TrustedCode, span: Span, what: String| {
-        let trusted = Trusted {
-            file: file.clone(),
-            line: span.line,
-            column: span.column,
-            what: format!("trusted code: {what}"),
-        };
-        found.push((kind, trusted));
-    };
+    let mut add = |kind: TrustedCode, span: Span, what: String| found.push((kind, span, what));
     for ext in &program.externs {
         let what = format!("the `extern` function `{}`, which runs C code", ext.name);
         add(TrustedCode::ExternFn, ext.span, what);
@@ -205,6 +236,27 @@ pub fn trusted_code(program: &Program) -> Vec<(TrustedCode, Trusted)> {
     found
 }
 
+/// Each use of trusted code in `program`, in the file of the module that wrote it, and that
+/// module. See `sites`.
+pub fn trusted_code<'p>(
+    program: &'p Program,
+    modules: &Modules<'p>,
+) -> Vec<(TrustedCode, Trusted, &'p Program)> {
+    let sites = sites(program).into_iter();
+    sites
+        .map(|(kind, at, what)| {
+            let (writer, place) = written(program, at, modules);
+            let trusted = Trusted {
+                file: file_name(writer),
+                line: place.line,
+                column: place.column,
+                what: format!("trusted code: {what}"),
+            };
+            (kind, trusted, writer)
+        })
+        .collect()
+}
+
 /// The line of the audit for the trusted code of `core` and `std`, which it counts and does not
 /// list. `None` when there is none.
 pub fn library_count_line(
@@ -222,44 +274,71 @@ pub fn library_count_line(
     ))
 }
 
-/// E5003 for each use of trusted code in `program`, and for each `requires` of an `extern fn`,
-/// when `vxc --no-trusted-code` names its package. Runs after macro expansion, so
+/// E5003 for each use of trusted code, and for each `requires` of an `extern fn`, in a package
+/// that `vxc --no-trusted-code` names. The code is in the package when a file of the package
+/// wrote its first token, or when it is in a file of the package. Runs after macro expansion, so
 /// the code that a macro writes counts too.
-pub fn refused_trusted_code(program: &Program) -> Vec<crate::diagnostic::Diagnostic> {
-    let Some(package) = &program.no_trusted_code else {
-        return Vec::new();
-    };
-    let mut found: Vec<Trusted> = trusted_code(program).into_iter().map(|(_, t)| t).collect();
-    let file = program
-        .file
-        .as_ref()
-        .map_or_else(|| "?".to_string(), |f| f.to_string());
-    for (clause, name) in exported_requires(program) {
-        let span = clause.span();
-        found.push(Trusted {
-            file: file.clone(),
-            line: span.line,
-            column: span.column,
-            what: format!(
-                "trusted code: the `requires {}` of the exported function `{name}`, which a \
-                 call from C does not prove",
+pub fn refused_trusted_code(programs: &[Program]) -> Vec<crate::diagnostic::Diagnostic> {
+    let modules = modules(programs);
+    let mut found = Vec::new();
+    for program in programs {
+        let mut sites: Vec<(Span, String)> = (sites(program).into_iter())
+            .map(|(_, at, what)| (at, what))
+            .collect();
+        for (clause, name, at) in exported_requires(program) {
+            let what = format!(
+                "the `requires {}` of the exported function `{name}`, which a call from C does \
+                 not prove",
                 clause_text(clause)
-            ),
-        });
+            );
+            sites.push((at, what));
+        }
+        for (at, what) in sites {
+            let (writer, place) = written(program, at, &modules);
+            // Point at the code in the file of the package. Code that a macro of another
+            // package wrote is in the file of the package at the macro call.
+            let (package, file, place, note) =
+                match (&writer.no_trusted_code, &program.no_trusted_code) {
+                    (Some(package), _) => (package, writer, place, None),
+                    (None, Some(package)) => {
+                        let i = at.expansion.checked_sub(1).map(|i| i as usize);
+                        let call = i.and_then(|i| program.macro_call_sites[i]);
+                        let note = (!std::ptr::eq(writer, program)).then(|| {
+                            let file = file_name(writer);
+                            let (line, column) = (place.line, place.column);
+                            format!("a macro writes this code at {file}:{line}:{column}")
+                        });
+                        (package, program, call.unwrap_or(at), note)
+                    }
+                    (None, None) => continue,
+                };
+            let trusted = Trusted {
+                file: file_name(file),
+                line: place.line,
+                column: place.column,
+                what,
+            };
+            found.push((trusted, note, package, file));
+        }
     }
-    found.sort();
+    // Two calls of one macro write the same code.
+    found.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    found.dedup_by(|a, b| (&a.0, &a.1) == (&b.0, &b.1));
     found
         .into_iter()
-        .map(|t| {
-            let what = t.what.strip_prefix("trusted code: ").unwrap_or(&t.what);
+        .map(|(t, note, package, file)| {
             let mut d = crate::diagnostic::Diagnostic::error(format!(
                 "`--no-trusted-code {package}` refuses trusted code in the package `{package}`, \
-                 and this is {what}"
+                 and this is {}",
+                t.what
             ));
             d.code = Some(crate::diagnostic::DiagnosticCode::E5003);
-            d.file = program.file.clone();
+            d.file = file.file.clone();
             d.source_span = Some(crate::diagnostic::SourceSpan::new(t.line, t.column, 1));
-            d
+            match note {
+                Some(note) => d.with_note(note),
+                None => d,
+            }
         })
         .collect()
 }
@@ -299,11 +378,17 @@ impl TypeChecker<'_> {
         if self.speculating {
             return;
         }
-        let file = self
-            .errors
-            .file
-            .as_ref()
-            .map_or_else(|| "?".to_string(), |f| f.to_string());
+        // Code that a macro of another file wrote is listed in that file.
+        let ours = self.errors.file.as_ref();
+        let i = at.expansion.checked_sub(1).map(|i| i as usize);
+        let home = ours
+            .zip(i)
+            .and_then(|(f, i)| self.env.macro_homes.get(f)?.get(i)?.as_ref());
+        let place = ours
+            .zip(i)
+            .and_then(|(f, i)| *self.env.macro_written_at.get(f)?.get(i)?);
+        let at = place.unwrap_or(at);
+        let file = (home.or(ours)).map_or_else(|| "?".to_string(), |f| f.to_string());
         if let Some(trusted) = &mut self.trusted {
             trusted.insert(Trusted {
                 file,

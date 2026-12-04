@@ -169,6 +169,9 @@ pub struct MacroExpander<'a> {
     /// For each expansion, by its id less 1: the module whose privileges its tokens have. See
     /// `Program::macro_homes`.
     homes: std::cell::RefCell<Vec<Option<Symbol>>>,
+    /// For each expansion, by its id less 1: a place in the file of the module that wrote its
+    /// tokens. See `Program::macro_written_at`.
+    written_at: std::cell::RefCell<Vec<Option<Span>>>,
     /// The trait methods that carry a default body, across every module. Held here because
     /// filling them in is the last thing expansion does, and it has to be the last thing:
     /// an impl a macro produced is entitled to the defaults, and nothing before expansion
@@ -322,6 +325,7 @@ impl<'a> MacroExpander<'a> {
             module: Symbol::from(""),
             call_sites: std::cell::RefCell::new(Vec::new()),
             homes: std::cell::RefCell::new(Vec::new()),
+            written_at: std::cell::RefCell::new(Vec::new()),
             trait_defaults,
             expansions: std::cell::Cell::new(0),
             call_locals: std::cell::RefCell::new(Vec::new()),
@@ -450,7 +454,7 @@ impl<'a> MacroExpander<'a> {
         for rule in rules {
             if let Ok(captures) = self.match_rule(&rule.matcher, &input_tokens) {
                 let mut transcribed =
-                    self.transcribe(&rule.transcriber, &captures, call_site, home)?;
+                    self.transcribe(&rule.transcriber, &captures, call.span, call_site, home)?;
                 transcribed.push(crate::lexer::OwnedToken {
                     kind: OwnedTokenType::Eof,
                     line: 0,
@@ -474,6 +478,7 @@ impl<'a> MacroExpander<'a> {
         expander.expand_module_from_zero(module)?;
         module.macro_call_sites = expander.call_sites.take();
         module.macro_homes = expander.homes.take();
+        module.macro_written_at = expander.written_at.take();
         Ok(())
     }
 
@@ -921,7 +926,7 @@ impl<'a> MacroExpander<'a> {
         for rule in rules {
             if let Ok(captures) = self.match_rule(&rule.matcher, &input_tokens) {
                 let mut transcribed =
-                    self.transcribe(&rule.transcriber, &captures, call_site, home)?;
+                    self.transcribe(&rule.transcriber, &captures, span, call_site, home)?;
                 // IMPORTANT: The parser expects an EOF token at the end!
                 transcribed.push(crate::lexer::OwnedToken {
                     kind: OwnedTokenType::Eof,
@@ -1124,9 +1129,14 @@ impl<'a> MacroExpander<'a> {
         home.unwrap_or_else(|| self.module.clone())
     }
 
-    /// A new expansion id, for tokens that are reported at `call_site` and have the privileges
-    /// of `home`.
-    fn new_expansion(&self, call_site: Option<Span>, home: Symbol) -> u32 {
+    /// A new expansion id, for tokens that are reported at `call_site`, have the privileges
+    /// of `home`, and stand at `written_at` in the file of `home` when it is not `None`.
+    fn new_expansion(
+        &self,
+        call_site: Option<Span>,
+        home: Symbol,
+        written_at: Option<Span>,
+    ) -> u32 {
         let id = self.expansions.get() + 1;
         self.expansions.set(id);
         let mut call_sites = self.call_sites.borrow_mut();
@@ -1139,15 +1149,19 @@ impl<'a> MacroExpander<'a> {
         let mut homes = self.homes.borrow_mut();
         homes.push((home != self.module).then_some(home));
         assert_eq!(homes.len(), id as usize, "one home for each expansion");
+        let mut places = self.written_at.borrow_mut();
+        places.push(written_at);
+        assert_eq!(places.len(), id as usize, "one place for each expansion");
         id
     }
 
-    /// The tokens of one expansion of a macro of `home`. `call_site` is where to report the code
-    /// that they make.
+    /// The tokens of one expansion of a macro of `home`, called at `call`. `call_site` is where
+    /// to report the code that they make.
     fn transcribe(
         &self,
         transcriber: &[TokenTree],
         captures: &HashMap<crate::symbol::Symbol, Vec<crate::lexer::OwnedToken>>,
+        call: Span,
         call_site: Option<Span>,
         home: &Symbol,
     ) -> Result<Vec<crate::lexer::OwnedToken>, String> {
@@ -1230,7 +1244,7 @@ impl<'a> MacroExpander<'a> {
         // what keeps their nodes apart. The tokens of the body get one id, with the privileges
         // of `home`. The tokens of an argument get another id for each id that they had, with
         // the privileges that they had.
-        let body = self.new_expansion(call_site, home.clone());
+        let body = self.new_expansion(call_site, home.clone(), None);
         let mut argument_ids: Vec<(u32, u32)> = Vec::new();
         for (tok, origin) in tokens.iter_mut().zip(origins) {
             tok.expansion = match origin {
@@ -1238,7 +1252,12 @@ impl<'a> MacroExpander<'a> {
                 Some(old) => match argument_ids.iter().find(|(o, _)| *o == old) {
                     Some((_, new)) => *new,
                     None => {
-                        let new = self.new_expansion(call_site, self.privileges(old));
+                        // The tokens of an argument now stand where the body of the macro uses
+                        // them. Keep a place in the file that wrote them: the call that holds
+                        // them there.
+                        let written_at = self.written_at(old).unwrap_or(call);
+                        let writer = self.privileges(old);
+                        let new = self.new_expansion(call_site, writer, Some(written_at));
                         argument_ids.push((old, new));
                         new
                     }
@@ -1246,6 +1265,13 @@ impl<'a> MacroExpander<'a> {
             };
         }
         Ok(tokens)
+    }
+
+    /// The place of the tokens of expansion `expansion` in the file of their writer, when their
+    /// own places are in another file.
+    fn written_at(&self, expansion: u32) -> Option<Span> {
+        let i = expansion.checked_sub(1)?;
+        self.written_at.borrow().get(i as usize).copied().flatten()
     }
 
     fn expand_vec_macro(&self, tt: &TokenTree) -> Result<expr::Expr, String> {

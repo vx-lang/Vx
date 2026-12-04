@@ -166,6 +166,9 @@ pub struct GlobalAstEnv<'a> {
     /// For each file, by expansion id less 1: the file whose privileges the names of that
     /// expansion have, or `None` for the file itself. See `Program::macro_homes`.
     pub macro_homes: HashMap<crate::symbol::Symbol, Vec<Option<crate::symbol::Symbol>>>,
+    /// For each file, by expansion id less 1: a place in the file of `macro_homes` that holds
+    /// the tokens of that expansion. See `Program::macro_written_at`.
+    pub macro_written_at: HashMap<crate::symbol::Symbol, Vec<Option<crate::syntax::Span>>>,
     /// The files in the folders of `core` and `std`, which declare the built-in types.
     pub library_files: std::collections::HashSet<crate::symbol::Symbol>,
 }
@@ -202,6 +205,7 @@ impl<'a> GlobalAstEnv<'a> {
             consts: HashMap::new(),
             macro_call_sites: Default::default(),
             macro_homes: HashMap::new(),
+            macro_written_at: HashMap::new(),
             library_files: Default::default(),
         };
         let mut macro_call_sites = HashMap::new();
@@ -227,6 +231,10 @@ impl<'a> GlobalAstEnv<'a> {
                 let homes =
                     homes.map(|h| h.as_ref().and_then(|m| files.get(m)).map(|f| (*f).clone()));
                 env.macro_homes.insert(file.clone(), homes.collect());
+            }
+            if module.macro_written_at.iter().any(Option::is_some) {
+                let places = module.macro_written_at.clone();
+                env.macro_written_at.insert(file.clone(), places);
             }
             // A module with no functions can still define a macro that calls a `pkg` function.
             if let Some(package) = &module.package {
