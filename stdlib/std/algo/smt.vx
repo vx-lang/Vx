@@ -47,18 +47,15 @@
 //   and the rows of the simplex are its variables, from 0, in the order they are made.
 // - `(mod t k)` and `(div t k)` with the same `k` and the same sum `t` share the variables `q`
 //   and `r` of `t == k*q + r`, new when first met, `q` first. For a `k` that is not 0, four unit
-//   clauses follow: `t - k*q - r <= 0`, `t - k*q - r >= 0`, `r >= 0` and `r <= |k| - 1`.
+//   clauses follow: `t - k*q - r <= 0`, `t - k*q - r >= 0`, `r >= 0` and `r <= |k| - 1`. Then
+//   `(t <= -1) (t >= |k|) (q <= 0)` and `(t <= -1) (t >= |k|) (q >= 0)` follow: `q` is 0 when `t`
+//   is from 0 to `|k| - 1`. So a wrap of a sum that stays in its range is that sum.
 // - `(* a b)` with no constant argument is a *product*. When the sum of `a` or of `b` has no
 //   variables, the product is that constant times the other sum. Else the product of the two sums
 //   is a new integer variable `p`, new when first met. `(* x y)` and `(* y x)` are one product,
 //   because its key has the two sums in order: the terms one by one, each by its variable and then
 //   its coefficient, a sum that is the start of the other first, and then the constants. Below,
 //   `a` and `b` are the two sums in the order of the first `(* a b)` of the product.
-// - The conjuncts `(<= c x)`, `(< c x)`, `(<= x c)` and `(< x c)`, for an Int name `x` and a
-//   constant `c`, give `x` a *range* `lo..hi`: the largest bound from below and the smallest from
-//   above. A range with `hi - lo` from 0 to 255 is *small*. A range adds no clause. When a product
-//   has a sum `c*x + k` for a name `x` with a small range, the simplex checks the atoms during the
-//   search, so the lemmas come in another order.
 // - `(mod t d)` and `(div t d)` by a sum `d` with variables share the variables `q` and `r` of
 //   `t == d*q + r`, new when first met, `q` first. Then `p` is the product of `d` and `q`. Each of
 //   the facts `t - p - r <= 0`, `t - p - r >= 0` and `r >= 0`, in this order, adds two clauses:
@@ -284,11 +281,6 @@ struct Session {
   prod_a : Vec<i32>,
   prod_b : Vec<i32>,
   prod_table : HashMap<String, i32>,
-  // For each name, the range that the conjuncts give it.
-  name_has_low : Vec<bool>,
-  name_has_high : Vec<bool>,
-  name_low : Vec<BigInt>,
-  name_high : Vec<BigInt>,
   // The product lemmas of the last `check-sat`, by a text key of the product, point and form.
   tangents : HashMap<String, i32>,
   // The values of the terms with the values of the names: whether each term has one yet, and the
@@ -563,10 +555,6 @@ impl Session {
       prod_a : Vec<i32>::new(),
       prod_b : Vec<i32>::new(),
       prod_table : HashMap<String, i32>::new(),
-      name_has_low : Vec<bool>::new(),
-      name_has_high : Vec<bool>::new(),
-      name_low : Vec<BigInt>::new(),
-      name_high : Vec<BigInt>::new(),
       tangents : HashMap<String, i32>::new(),
       eval_done : Vec<bool>::new(),
       eval_ints : Vec<BigInt>::new(),
@@ -2181,20 +2169,6 @@ impl Session {
       let f = self.try_fix(c);
       self.fixes.push(f);
     }
-    self.name_has_low.clear();
-    self.name_has_high.clear();
-    self.name_low.clear();
-    self.name_high.clear();
-    for _n in 0..self.name_term.len() {
-      self.name_has_low.push(false);
-      self.name_has_high.push(false);
-      self.name_low.push(BigInt::zero());
-      self.name_high.push(BigInt::zero());
-    }
-    for i in 0..self.conjuncts.len() {
-      let c = self.conjuncts.get(i);
-      self.add_range(c);
-    }
     let _true_var = self.sat.new_var();
     self.clause1(TRUE_LIT);
     for i in 0..self.conjuncts.len() {
@@ -2225,103 +2199,19 @@ impl Session {
     }
   }
 
-  // Solves the clauses. Without atoms, the SAT solver alone solves them. Else, when a product has
-  // a sum `c*x + k` for a name `x` with a small range, the simplex checks the atoms during the
-  // search, by `solve_with_partial_checks`. Else it checks them after each search, by
-  // `solve_with_full_checks`.
+  // Solves the clauses. Without atoms, the SAT solver alone solves them. Else the SAT solver
+  // searches in parts. Each time an atom gets a value, the simplex checks the atoms that have one,
+  // over the rationals: a true atom `s <= b` is that bound, and a false one is `s >= b + 1`. A
+  // conflict comes back at once as a lemma, the negation of the atoms in its certificate. Else each
+  // atom with no value that a bound of its sum decides gets the value from a lemma of two atoms.
+  // When each atom has a value, the simplex checks them over the integers, and values that give a
+  // product a wrong value come back as product lemmas, and each counts as a step. The loop ends
+  // when the simplex finds values that give each product its value, when the SAT solver answers
+  // `Unsat`, or when the two together reach the step limit.
   fn solve_clauses(self : &mut Session) -> Answer {
     if self.atom_var.len() == 0 {
       return self.sat.solve();
     }
-    for i in 0..self.prod_var.len() {
-      let a = self.prod_a.get(i);
-      let b = self.prod_b.get(i);
-      if self.small_name_of(a) >= 0 || self.small_name_of(b) >= 0 {
-        return self.solve_with_partial_checks();
-      }
-    }
-    return self.solve_with_full_checks();
-  }
-
-  // Each `Sat` of the SAT solver goes to the simplex: a true atom `s <= b` is that bound, and a
-  // false one is `s >= b + 1`. A conflict of the simplex comes back as a lemma, the negation of the
-  // atoms in its certificate. Values of the simplex that give a product a wrong value come back as
-  // product lemmas, and each counts as a step. The loop ends when the simplex finds values that
-  // give each product its value, when the SAT solver answers `Unsat`, or when the two together
-  // reach the step limit.
-  fn solve_with_full_checks(self : &mut Session) -> Answer {
-    let mut used : i64 = 0i64;
-    loop {
-      let sat_steps = self.steps_left(used);
-      if sat_steps == 0i64 {
-        return Answer::Unknown;
-      }
-      self.sat.set_step_limit(sat_steps);
-      let before = self.sat.num_conflicts() + self.sat.num_propagations();
-      let answer = self.sat.solve();
-      used += self.sat.num_conflicts() + self.sat.num_propagations() - before;
-      match answer {
-        Answer::Sat => {},
-        Answer::Unsat => {
-          return Answer::Unsat;
-        },
-        Answer::Unknown => {
-          return Answer::Unknown;
-        }
-      }
-      let lia_steps = self.steps_left(used);
-      if lia_steps == 0i64 {
-        return Answer::Unknown;
-      }
-      self.lia.push();
-      for i in 0..self.atom_var.len() {
-        let row = self.atom_row.get(i);
-        let b = self.atom_bound.get_ref(i).clone();
-        let kept = if self.sat.value(self.atom_var.get(i)) {
-          self.lia.assert_upper(row, &Rational::from_bigint(&b), false, i)
-        } else {
-          let above = b.add(&BigInt::from_i64(1i64));
-          self.lia.assert_lower(row, &Rational::from_bigint(&above), false, i)
-        };
-        // A bound that contradicts another one ends the scope. `check` answers `Unsat` with the
-        // two.
-        if !kept {
-          break;
-        }
-      }
-      self.lia.set_step_limit(lia_steps);
-      let lia_before = self.lia_steps();
-      let found = self.lia.check();
-      used += self.lia_steps() - lia_before;
-      match found {
-        Answer::Sat => {
-          let added = self.add_product_lemmas(true);
-          if added == 0 {
-            self.lia_model_ok = true;
-            return Answer::Sat;
-          }
-          used += i64::from(added);
-        },
-        Answer::Unsat => {
-          self.add_lemma();
-          self.lia.pop();
-        },
-        Answer::Unknown => {
-          self.lia.pop();
-          return Answer::Unknown;
-        }
-      }
-    }
-  }
-
-  // The SAT solver searches in parts. Each time an atom gets a value, the simplex checks the
-  // atoms that have one, over the rationals: a true atom `s <= b` is that bound, and a false one
-  // is `s >= b + 1`. A conflict comes back at once as a lemma, the negation of the atoms in its
-  // certificate. Else each atom with no value that a bound of its sum decides gets the value from
-  // a lemma of two atoms. When each atom has a value, the simplex checks them over the integers,
-  // and values that give a product a wrong value come back as product lemmas, and each counts as
-  // a step. The loop ends as in `solve_with_full_checks`.
-  fn solve_with_partial_checks(self : &mut Session) -> Answer {
     let mut used : i64 = 0i64;
     self.sat.start_search();
     loop {
@@ -2361,7 +2251,7 @@ impl Session {
       match found {
         Answer::Sat => {
           if full {
-            let added = self.add_product_lemmas(false);
+            let added = self.add_product_lemmas();
             if added == 0 {
               self.sat.finish();
               self.lia_model_ok = true;
@@ -2807,7 +2697,30 @@ impl Session {
     let most = k.abs().sub(&one);
     let small = self.le_literal(sr, &most);
     self.clause1(small);
+    let below_zero = self.le_literal(sa, &minus_one);
+    let in_range = self.le_literal(sa, &most);
+    let q_most = self.le_literal(sq, &BigInt::zero());
+    self.clause3(below_zero, -in_range, q_most);
+    let q_below = self.le_literal(sq, &minus_one);
+    self.clause3(below_zero, -in_range, -q_below);
+    // A wrap of a sum that stays in its range is the most common case, so the search tries it
+    // first.
+    self.prefer(-below_zero);
+    self.prefer(in_range);
+    self.prefer(q_most);
+    self.prefer(-q_below);
     return q;
+  }
+
+  // Makes the first decision on the variable of literal `l` make `l` true. The literals 1 and -1
+  // are the constants true and false.
+  fn prefer(self : &mut Session, l : i32) -> void {
+    if l > 1 {
+      self.sat.set_phase(l, true);
+    } else if l < -1 {
+      self.sat.set_phase(-l, false);
+    }
+    return;
   }
 
   // The text of sum `s` with its constant, as a key of the tables.
@@ -2877,71 +2790,6 @@ impl Session {
     return p;
   }
 
-  // Narrows the range of a name when conjunct `t` is `(<= c x)`, `(< c x)`, `(<= x c)` or
-  // `(< x c)`, for a name `x` and a constant `c`.
-  fn add_range(self : &mut Session, t : i32) -> void {
-    let k = self.kind(t);
-    if k != T_LE && k != T_LT {
-      return;
-    }
-    let a = self.arg(t, 0);
-    let b = self.arg(t, 1);
-    let step = if k == T_LT {
-      BigInt::from_i64(1i64)
-    } else {
-      BigInt::zero()
-    };
-    if self.is_num(a) && self.kind(b) == T_NAME {
-      let n = self.param(b, 0);
-      let low = self.num(a).add(&step);
-      if !self.name_has_low.get(n) || low.cmp(self.name_low.get_ref(n)) == Ordering::Greater {
-        self.name_has_low.set(n, true);
-        self.name_low.set(n, low);
-      }
-    } else if self.kind(a) == T_NAME && self.is_num(b) {
-      let n = self.param(a, 0);
-      let high = self.num(b).sub(&step);
-      if !self.name_has_high.get(n) || high.cmp(self.name_high.get_ref(n)) == Ordering::Less {
-        self.name_has_high.set(n, true);
-        self.name_high.set(n, high);
-      }
-    }
-    return;
-  }
-
-  // Whether the range of name `n` is small: from `lo` to `hi` with `hi - lo` from 0 to 255.
-  fn has_small_range(self : &Session, n : i32) -> bool {
-    if !self.name_has_low.get(n) || !self.name_has_high.get(n) {
-      return false;
-    }
-    let size = match self.name_high.get_ref(n).sub(self.name_low.get_ref(n)).to_i64() {
-      Option<i64>::Some(d) => {
-        d
-      },
-      Option<i64>::None() => {
-        -1i64
-      }
-    };
-    return size >= 0i64 && size <= 255i64;
-  }
-
-  // The name `x` when sum `s` is `c*x + k` and `x` has a small range, else -1.
-  fn small_name_of(self : &Session, s : i32) -> i32 {
-    if self.sum_count.get(s) != 1 {
-      return -1;
-    }
-    let v = self.sum_var.get(self.sum_first.get(s));
-    for n in 0..self.name_var.len() {
-      if self.name_var.get(n) == v {
-        if self.has_small_range(n) {
-          return n;
-        }
-        return -1;
-      }
-    }
-    return -1;
-  }
-
   // The variable `q` of `(div t d)` for the sums `t` at `sa` and `d` at `sd`, where `d` has
   // variables. The variable `r` of `(mod t d)` is `q + 1`.
   fn quotient_by_sum(self : &mut Session, sa : i32, sd : i32) -> i32 {
@@ -3006,14 +2854,14 @@ impl Session {
   // After a `Sat` of the simplex: when a product has a value other than the product of the values
   // of its sums, and the values of the names do not make each assertion true, adds product lemmas
   // for each such product. Returns the number of lemmas. 0 means that the values of the names
-  // are an answer. With `close`, it closes the scope of the simplex before the lemmas.
+  // are an answer.
   //
   // The points of a product, each with the forms that it has not had:
   // - `(0, 0)` with each form, once. They give the sign of the product.
   // - The values of `a` and `b`, with each form. Two of the forms make these values false.
   // - Each corner of the bounds of `a` and `b` from the atoms, with the form whose literals of `a`
   //   and `b` are false inside the bounds. These give the bounds of the product.
-  fn add_product_lemmas(self : &mut Session, close : bool) -> i32 {
+  fn add_product_lemmas(self : &mut Session) -> i32 {
     let mut wrong = Vec<i32>::new();
     for i in 0..self.prod_var.len() {
       let va = self.sum_value(self.prod_a.get(i));
@@ -3024,9 +2872,6 @@ impl Session {
       }
     }
     if wrong.len() == 0 || self.names_are_an_answer() {
-      if close {
-        self.lia.pop();
-      }
       return 0;
     }
     // The points come first, because a lemma adds atoms, rows and variables to the simplex.
@@ -3085,9 +2930,6 @@ impl Session {
         ys.push(b_low.clone());
         forms.push(4);
       }
-    }
-    if close {
-      self.lia.pop();
     }
     let mut added = 0;
     for k in 0..which.len() {

@@ -568,6 +568,16 @@ impl Solver {
     }
   }
 
+  /// Makes the first decision on variable `v` give it `value`. Later decisions give it its last
+  /// value.
+  pub fn set_phase(self : &mut Solver, v : i32, value : bool) -> void {
+    self.phase.set(v - 1, if value {
+      TRUE
+    } else {
+      FALSE
+    });
+  }
+
   /// Makes `search` stop when variable `v` gets a value. Without such variables, it stops only
   /// when each variable has a value.
   pub fn watch_value(self : &mut Solver, v : i32) -> void {
