@@ -6,7 +6,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// `VX_RUN_WITH` runs a compiled program through a command instead of directly
+// `VX_RUN_WITH` runs a compiled program through a wrapper instead of directly
 // (`qemu-riscv64 -L /usr/riscv64-linux-gnu` under an emulator, or any wrapper).
 // These tests exercise the path with wrappers that need no emulator, so they run
 // on any machine: `env` executes the program unchanged, and `false` fails before
@@ -55,50 +55,67 @@ fn run_with(vx_run_with: Option<&str>) -> Result<String, String> {
     run(&mut cmd, "vxc --run")
 }
 
-/// `env` runs its argument with the environment it was given, so the program's
-/// output is what it would have been without the prefix. The run announces the
-/// command it went through.
-#[test]
-fn the_program_runs_through_the_wrapper_and_prints_what_it_prints() {
-    let without = run_with(None).expect("the program runs without a prefix");
-    assert!(without.contains("42"), "{without}");
+fn output_has_the_answer(run: &str, what: &str) -> Result<(), String> {
+    if !run.lines().any(|line| line == "42") {
+        return Err(format!("{what} did not print 42:\n{run}"));
+    }
+    Ok(())
+}
 
-    let with = run_with(Some("env")).expect("env changes nothing about the run");
-    assert!(with.contains("42"), "{with}");
-    assert!(
-        with.contains("Executing native binary through 'env'"),
-        "{with}"
-    );
+/// `env` runs its argument with the environment it was given, so the program's
+/// output is what it would have been without the wrapper. The run announces the
+/// wrapper it went through.
+#[test]
+fn the_program_runs_through_the_wrapper_and_prints_what_it_prints() -> Result<(), String> {
+    let without = run_with(None).map_err(|e| format!("the direct run failed: {e}"))?;
+    output_has_the_answer(&without, "the direct run")?;
+
+    let with = run_with(Some("env")).map_err(|e| format!("the wrapper run failed: {e}"))?;
+    output_has_the_answer(&with, "the wrapped run")?;
+
+    if !with.contains("Executing native binary through 'env'") {
+        return Err(format!("the run does not name its wrapper:\n{with}"));
+    }
+    Ok(())
 }
 
 /// The wrapper's failure is the run's failure: `false` exits 1 without running the
 /// program, and vxc reports the exit code of what it ran.
 #[test]
-fn a_failing_wrapper_fails_the_run() {
-    let err = run_with(Some("false")).expect_err("false exits 1");
-    assert!(err.contains("exited with code: 1"), "{err}");
+fn a_failing_wrapper_fails_the_run() -> Result<(), String> {
+    match run_with(Some("false")) {
+        Ok(out) => Err(format!("the wrapper ran the program and succeeded:\n{out}")),
+        Err(err) => {
+            if !err.contains("exited with code: 1") {
+                return Err(format!(
+                    "the run does not report the wrapper's exit code:\n{err}"
+                ));
+            }
+            Ok(())
+        }
+    }
 }
 
-/// A declared host the machine cannot run is still a refusal, with a prefix or
-/// without one: the prefix runs the program, and the program cannot be *linked*
-/// for another machine here.
+/// A program for a declared host the machine cannot link for is refused before the
+/// wrapper is read (#4309): the wrapper runs a program, and the link is still a
+/// native one. The test guards against a future change that would run an unlinked
+/// cross-target binary through a wrapper instead.
 #[test]
-fn a_cross_target_refuses_even_with_a_prefix() {
+fn a_cross_target_refuses_even_with_a_wrapper() -> Result<(), String> {
     let vxc = Path::new(env!("CARGO_BIN_EXE_vxc"));
-    let dir = tempfile::tempdir()
-        .map_err(|e| format!("tempdir: {e}"))
-        .unwrap();
+    let dir = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
     let host = dir.path().join("host_riscv64.vx");
-    std::fs::write(&host, "Topology Host {\n  arch: riscv64,\n  memory: Memory::CPU_DRAM,\n  visible: [Memory::CPU_DRAM]\n}\n")
-        .map_err(|e| format!("write the host: {e}"))
-        .unwrap();
+    std::fs::write(
+        &host,
+        "Topology Host {\n  arch: riscv64,\n  memory: Memory::CPU_DRAM,\n  visible: [Memory::CPU_DRAM]\n}\n",
+    )
+    .map_err(|e| format!("write the host: {e}"))?;
     let program = dir.path().join("hello.vx");
     std::fs::write(
         &program,
         "fn main() -> i32 {\n  print(42);\n  return 0;\n}\n",
     )
-    .map_err(|e| format!("write the program: {e}"))
-    .unwrap();
+    .map_err(|e| format!("write the program: {e}"))?;
     let err = run(
         Command::new(vxc)
             .current_dir(env!("CARGO_MANIFEST_DIR"))
@@ -110,9 +127,13 @@ fn a_cross_target_refuses_even_with_a_prefix() {
             .env("VX_RUN_WITH", "env"),
         "vxc --run",
     )
-    .expect_err("the machine cannot link for riscv64");
-    assert!(
-        err.contains("cannot build a program for another machine"),
-        "{err}"
-    );
+    .map(|out| format!("the cross-target run succeeded:\n{out}"));
+    let err = match err {
+        Err(text) => text,
+        Ok(failure) => return Err(failure),
+    };
+    if !err.contains("cannot link one for a different") {
+        return Err(format!("the refusal does not say what is missing:\n{err}"));
+    }
+    Ok(())
 }

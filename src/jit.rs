@@ -48,10 +48,19 @@ fn triple_arch_and_os(triple: &str) -> (&str, &str) {
 /// Split on whitespace, with no quoting and no shell words: a path with a space
 /// names itself through a wrapper script. `None` when the variable is unset or
 /// blank, which runs the program directly, as before.
-fn run_with_command() -> Option<Vec<String>> {
-    let value = std::env::var("VX_RUN_WITH").ok()?;
+fn parse_run_with(value: &str) -> Option<Vec<String>> {
     let words: Vec<String> = value.split_whitespace().map(str::to_string).collect();
     (!words.is_empty()).then_some(words)
+}
+
+fn run_with_command() -> Result<Option<Vec<String>>, String> {
+    let Some(value) = std::env::var_os("VX_RUN_WITH") else {
+        return Ok(None);
+    };
+    let value = value
+        .into_string()
+        .map_err(|value| format!("VX_RUN_WITH is not valid UTF-8: {value:?}"))?;
+    Ok(parse_run_with(&value))
 }
 
 /// The target triple of the machine running the compiler, from `llvm-config --host-target`.
@@ -939,7 +948,7 @@ pub fn execute_mlir_streams(
         true,
     )?;
 
-    let with = run_with_command();
+    let with = run_with_command()?;
     match &with {
         Some(with) => println!(
             "[JIT] Executing native binary through '{}'...",
@@ -979,7 +988,13 @@ pub fn execute_mlir_streams(
 
     // Without this, `output()` gives the program `/dev/null` as its standard input.
     exe_cmd.stdin(stdin);
-    let exe_out = exe_cmd.output().map_err(|e| e.to_string())?;
+    let exe_out = exe_cmd.output().map_err(|e| match &with {
+        Some(with) => format!(
+            "Failed to start wrapper command '{}' from VX_RUN_WITH: {e}",
+            with[0]
+        ),
+        None => format!("Failed to start native program: {e}"),
+    })?;
 
     if !exe_out.status.success() {
         let err_str = String::from_utf8_lossy(&exe_out.stderr);
@@ -1122,6 +1137,19 @@ fn killed_by_signal(status: &std::process::ExitStatus) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The wrapper command splits into words, and a blank value runs nothing extra.
+    #[test]
+    fn vx_run_with_splits_into_a_command() {
+        let with = parse_run_with("qemu-riscv64 -L /usr/riscv64-linux-gnu")
+            .expect("the command is not blank");
+        assert_eq!(
+            with,
+            ["qemu-riscv64", "-L", "/usr/riscv64-linux-gnu"],
+            "the command splits on whitespace, in order"
+        );
+        assert!(parse_run_with("   ").is_none(), "blank is unset");
+    }
 
     /// The cross-run check compares what a triple *names*, not how it spells it: an
     /// Apple Silicon Mac and a declared aarch64 Linux host share an arch under two
