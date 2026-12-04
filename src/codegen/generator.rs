@@ -352,6 +352,45 @@ pub(crate) fn shaped_element(ty: Type<'_>) -> Option<Type<'_>> {
         .then(|| unsafe { Type::from_raw(mlir_sys::mlirShapedTypeGetElementType(ty.to_raw())) })
 }
 
+/// The extents of a memref type, with `None` for one only known when the program runs (a `?`
+/// in `memref<4x?xf32>`). Empty for any other type.
+pub(crate) fn memref_dims(ty: Type<'_>) -> Vec<Option<i64>> {
+    let Ok(memref) = MemRefType::try_from(ty) else {
+        return Vec::new();
+    };
+    (0..memref.rank())
+        .map(|d| match memref.dim_size(d) {
+            Ok(melior::ir::r#type::DimSize::Static(n)) => i64::try_from(n).ok(),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The extents of a memref type, with `ShapedType::kDynamic` for one only known when the
+/// program runs, as `MemRefType::new` takes them.
+pub(crate) fn memref_shape(ty: Type<'_>) -> Vec<i64> {
+    memref_dims(ty)
+        .iter()
+        .map(|d| d.unwrap_or(i64::MIN))
+        .collect()
+}
+
+/// The memory space of a memref type: `1` in `memref<4xf32, 1>`. `None` for the default space
+/// and for any other type.
+pub(crate) fn memory_space(ty: Type<'_>) -> Option<melior::ir::Attribute<'_>> {
+    MemRefType::try_from(ty).ok()?.memory_space()
+}
+
+/// The memref type `ty` in memory space `space`, with the same shape, element and layout.
+pub(crate) fn memref_in_space<'c>(
+    ty: Type<'c>,
+    space: Option<melior::ir::Attribute<'c>>,
+) -> Option<Type<'c>> {
+    let memref = MemRefType::try_from(ty).ok()?;
+    let layout = Some(memref.layout());
+    Some(MemRefType::new(memref.element(), &memref_shape(ty), layout, space).into())
+}
+
 /// The memref in a cell, `memref<memref<A>>`: the type a reference to a tensor has.
 pub(crate) fn memref_in_cell(ty: Type<'_>) -> Option<Type<'_>> {
     one_value_memref_element(ty).filter(|inner| is_any_memref(*inner))
@@ -372,6 +411,16 @@ pub(crate) fn llvm_struct_name(ty: Type<'_>) -> Option<String> {
         melior::StringRef::from_raw(mlir_sys::mlirLLVMStructTypeGetIdentifier(ty.to_raw()))
     };
     name.as_str().ok().map(str::to_string)
+}
+
+/// The width in bits of an integer or a float type, so `i8` gives 8 and `bf16` gives 16. `None`
+/// for anything with no width of its own, such as `index`, a pointer or an aggregate.
+pub(crate) fn scalar_bits(ty: Type<'_>) -> Option<u32> {
+    if let Ok(int) = melior::ir::r#type::IntegerType::try_from(ty) {
+        return int.is_signless().then(|| int.width());
+    }
+    ty.is_float()
+        .then(|| unsafe { mlir_sys::mlirFloatTypeGetWidth(ty.to_raw()) })
 }
 
 /// The width in bits of a scalar MLIR type, so `i8` gives 8. `None` for anything with no
@@ -852,14 +901,12 @@ impl<'c> MeliorGenerator<'c> {
             return Ok(block.append_operation(cast_op).result(0)?.into());
         }
 
-        let is_float = |t: Type<'c>| is_float_text(&t.to_string());
-
         // Any other pair of float types, which includes every pair with an fp8 or fp4 side. Two
         // different types of one width (`f8e4m3` and `f8e5m2`) go through f32, which holds every
         // value of both, so the value rounds only once.
-        if is_float(from_ty) && is_float(to_ty) && from_ty != to_ty {
-            let from_bits = scalar_type_bits(&from_ty.to_string()).unwrap_or(0);
-            let to_bits = scalar_type_bits(&to_ty.to_string()).unwrap_or(0);
+        if from_ty.is_float() && to_ty.is_float() && from_ty != to_ty {
+            let from_bits = scalar_bits(from_ty).unwrap_or(0);
+            let to_bits = scalar_bits(to_ty).unwrap_or(0);
             let convert =
                 |op: &str, v: Value<'c, 'c>, ty: Type<'c>| -> Result<Value<'c, 'c>, LowerError> {
                     let op = melior::ir::operation::OperationBuilder::new(op, self.loc())
@@ -881,7 +928,7 @@ impl<'c> MeliorGenerator<'c> {
         // A `bool` is `i1`, and `sitofp` would make `true` into -1.0.
         let is_number_int = |t: Type<'c>| melior::ir::TypeLike::is_integer(&t) && t != self.i1_ty;
 
-        if is_number_int(from_ty) && is_float(to_ty) {
+        if is_number_int(from_ty) && to_ty.is_float() {
             let cast_op = melior::ir::operation::OperationBuilder::new("arith.sitofp", self.loc())
                 .add_operands(&[val])
                 .add_results(&[to_ty])
@@ -890,7 +937,7 @@ impl<'c> MeliorGenerator<'c> {
             return Ok(block.append_operation(cast_op).result(0)?.into());
         }
 
-        if is_float(from_ty) && is_number_int(to_ty) {
+        if from_ty.is_float() && is_number_int(to_ty) {
             let cast_op = melior::ir::operation::OperationBuilder::new("arith.fptosi", self.loc())
                 .add_operands(&[val])
                 .add_results(&[to_ty])
@@ -904,7 +951,7 @@ impl<'c> MeliorGenerator<'c> {
         // where `i` is lowered as MLIR `index`. Without this the fallback emits a
         // bitcast (unrealized_conversion_cast index->f32) that survives LLVM
         // lowering as an unreconciled `i64 to index` cast and fails translation.
-        if from_ty == self.index_ty && is_float(to_ty) {
+        if from_ty == self.index_ty && to_ty.is_float() {
             let to_i64 =
                 melior::ir::operation::OperationBuilder::new("arith.index_cast", self.loc())
                     .add_operands(&[val])
@@ -920,7 +967,7 @@ impl<'c> MeliorGenerator<'c> {
             return Ok(block.append_operation(cast_op).result(0)?.into());
         }
 
-        if is_float(from_ty) && to_ty == self.index_ty {
+        if from_ty.is_float() && to_ty == self.index_ty {
             let to_i64 = melior::ir::operation::OperationBuilder::new("arith.fptosi", self.loc())
                 .add_operands(&[val])
                 .add_results(&[self.i64_ty])
