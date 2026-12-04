@@ -1,0 +1,423 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A SPIR-V backend for Intel GPUs</title>
+<meta name="author" content="Aditya Kumar">
+<meta name="description" content="Vx now compiles GPU regions for arch: spirv64 to binary SPIR-V images and runs them on Intel Arc GPUs through Level Zero and oneMKL. Built by Violet White as Vx's first community backend, with flat tensor arguments for typed pointers, five problems along the way, and PoCL CPU tests.">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+
+<meta property="og:title" content="A SPIR-V backend for Intel GPUs">
+<meta property="og:description" content="Vx compiles GPU kernels to binary SPIR-V images and runs them on Intel Arc GPUs through Level Zero and oneMKL. Built by Violet White as Vx's first community backend.">
+<meta property="og:type" content="article">
+<meta property="article:published_time" content="2026-12-02T18:00:00Z">
+<meta property="og:url" content="https://vxlang.org/blog/a-spirv-backend-for-intel-gpus.html">
+<meta property="og:image" content="https://vxlang.org/cards/blog-a-spirv-backend-for-intel-gpus.png">
+<meta property="og:image:alt" content="A SPIR-V backend for Intel GPUs: compiling Vx across loops to SPIR-V for Intel Arc GPUs.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://vxlang.org/cards/blog-a-spirv-backend-for-intel-gpus.png">
+
+<link rel="alternate" type="application/atom+xml" title="Vx" href="/blog/feed.xml">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+<header class="nav">
+  <a class="brand" href="/">
+    <span class="mark">Vx</span>
+  </a>
+  <nav>
+    <a href="/docs/getting-started.html">Install</a>
+    <a href="/docs/tour.html">Language tour</a>
+    <a href="/docs/">Docs</a>
+    <a href="/blog/">Blog</a>
+    <a href="https://github.com/vx-lang/Vx">GitHub</a>
+  </nav>
+</header>
+
+<main>
+
+<article class="post">
+
+<h1>A SPIR-V backend for Intel GPUs</h1>
+<p class="post-meta">Aditya Kumar &middot; 2 December 2026</p>
+
+<blockquote class="tldr"><strong>TL;DR</strong> &mdash; Vx now compiles GPU kernels for
+<code>arch: spirv64</code> to SPIR-V and runs them on Intel Arc GPUs, through Level Zero and oneMKL.
+<a href="https://www.linkedin.com/in/violet-white-a8190125a/">Violet White</a> built almost all of
+this backend: the Arc A770 machine file, the binary payload, the SPIR-V argument flattener, the
+dispatch runtime, and the Arc conformance suite. Block, subgroup and lane loops, shared memory,
+atomics, helper calls, narrow floats, 4-bit integers, math functions and <code>assert</code> all
+work, and every SPIR-V test also runs on a plain CPU through PoCL. Along the way we hit five
+problems, such as atomic loads that LLVM 22 wrote as plain loads.</blockquote>
+
+<p class="lede">Three weeks ago, the table in
+<a href="/blog/the-promise-of-vx.html#what-works-today">The promise of Vx</a> listed Linux with an
+Intel GPU as "Not yet". Today the same Vx kernel that becomes PTX on NVIDIA and Metal on Apple
+compiles to SPIR-V and runs on an Intel Arc.
+<a href="https://www.linkedin.com/in/violet-white-a8190125a/">Violet White</a> built almost the
+entire backend as Vx's first community target
+(<a href="https://github.com/vx-lang/Vx/issues/1137">#1137</a>).</p>
+
+<h2 id="same-program"><a href="#same-program">The same program, another machine file</a></h2>
+
+<p>In Vx, a GPU kernel is a <code>spawn on</code> region with plain <code>for</code> loops across
+blocks, subgroups and lanes. This program gives each row of 64 floats to a subgroup of 32 lanes.
+Lane <code>l</code> adds elements <code>l</code> and <code>l + 32</code>, and the subgroup then
+finds the sum and the largest of those 32 pair sums:</p>
+
+<pre><code><span class="k">Memory</span> CPU_DRAM {}
+<span class="k">Memory</span> HBM {
+  within: <span class="t">Memory</span>::CPU_DRAM, capacity: <span class="n">16</span> GiB, bandwidth: <span class="n">560</span> GB/s, managed: cached, scope: device
+}
+<span class="k">Memory</span> SMEM {
+  within: <span class="t">Memory</span>::HBM, capacity: <span class="n">64</span> KiB, managed: explicit, scope: sm
+}
+<span class="k">Topology</span> Device {
+  arch: spirv64,
+  levels: [blocks(max_lanes: <span class="n">1024</span>, memory: cta), subgroups(lanes: <span class="n">32</span>), lanes(memory: thread)],
+  memory: <span class="t">Memory</span>::HBM,
+  visible: [<span class="t">Memory</span>::HBM, <span class="t">Memory</span>::SMEM],
+  transfer <span class="t">Memory</span>::CPU_DRAM -&gt; <span class="t">Memory</span>::HBM : <span class="n">31.5</span> GB/s,
+  transfer <span class="t">Memory</span>::HBM -&gt; <span class="t">Memory</span>::CPU_DRAM : <span class="n">31.5</span> GB/s,
+  transfer <span class="t">Memory</span>::HBM -&gt; <span class="t">Memory</span>::SMEM
+}
+
+<span class="k">fn</span> <span class="f">row_sums</span>(
+    sums : &amp;<span class="k">mut</span> <span class="t">Tensor</span>&lt;<span class="t">f32</span>, [<span class="n">16</span>], <span class="t">Memory</span>::HBM&gt;,
+    peaks : &amp;<span class="k">mut</span> <span class="t">Tensor</span>&lt;<span class="t">f32</span>, [<span class="n">16</span>], <span class="t">Memory</span>::HBM&gt;,
+    w : &amp;<span class="t">Tensor</span>&lt;<span class="t">f32</span>, [<span class="n">1024</span>], <span class="t">Memory</span>::HBM&gt;) -&gt; <span class="t">void</span> {
+  <span class="k">spawn on</span>(<span class="t">Topology</span>::Device) {
+    <span class="k">for</span> rb <span class="k">in</span> <span class="n">0</span>..<span class="n">4</span> <span class="k">across</span> blocks {
+      <span class="k">let mut</span> part = <span class="k">unsafe</span> { <span class="t">Tensor</span>&lt;<span class="t">f32</span>, [<span class="n">4</span>, <span class="n">32</span>], <span class="t">Memory</span>::SMEM&gt;::<span class="f">uninit</span>() };
+      <span class="k">for</span> s <span class="k">in</span> <span class="n">0</span>..<span class="n">4</span> <span class="k">across</span> subgroups {
+        <span class="k">for</span> l <span class="k">in</span> <span class="n">0</span>..<span class="n">32</span> <span class="k">across</span> lanes {
+          <span class="k">let</span> r = rb * <span class="n">4</span> + s;
+          part[s][l] = w[r * <span class="n">64</span> + l] + w[r * <span class="n">64</span> + l + <span class="n">32</span>];
+        }
+        <span class="k">let</span> t = lanes::<span class="f">sum</span>(&amp;part[s], <span class="n">32</span>);
+        <span class="k">let</span> m = lanes::<span class="f">max</span>(&amp;part[s], <span class="n">32</span>);
+        sums[rb * <span class="n">4</span> + s] = t;
+        peaks[rb * <span class="n">4</span> + s] = m;
+      }
+    }
+  }
+  <span class="k">return</span>;
+}
+
+<span class="k">fn</span> <span class="f">main</span>() -&gt; <span class="t">i32</span> {
+  <span class="k">let mut</span> hw = <span class="t">Tensor</span>&lt;<span class="t">f32</span>, [<span class="n">1024</span>]&gt;::<span class="f">fill</span>(<span class="n">0.0</span>);
+  <span class="k">for</span> i <span class="k">in</span> <span class="n">0</span>..<span class="n">1024</span> {
+    hw[i] = i <span class="k">as</span> <span class="t">f32</span>;
+  }
+  <span class="k">let</span> w = <span class="f">transfer</span>(hw, <span class="t">Memory</span>::HBM);
+  <span class="k">let mut</span> sums = <span class="f">transfer</span>(<span class="t">Tensor</span>&lt;<span class="t">f32</span>, [<span class="n">16</span>]&gt;::<span class="f">fill</span>(<span class="n">0.0</span>), <span class="t">Memory</span>::HBM);
+  <span class="k">let mut</span> peaks = <span class="f">transfer</span>(<span class="t">Tensor</span>&lt;<span class="t">f32</span>, [<span class="n">16</span>]&gt;::<span class="f">fill</span>(<span class="n">0.0</span>), <span class="t">Memory</span>::HBM);
+  <span class="f">row_sums</span>(&amp;<span class="k">mut</span> sums, &amp;<span class="k">mut</span> peaks, &amp;w);
+  <span class="k">let</span> out = <span class="f">transfer</span>(sums, <span class="t">Memory</span>::CPU_DRAM);
+  <span class="k">let</span> big = <span class="f">transfer</span>(peaks, <span class="t">Memory</span>::CPU_DRAM);
+  <span class="f">println!</span>(<span class="n">"row 0: {}, row 13: {}, peak 13: {}"</span>, out[<span class="n">0</span>], out[<span class="n">13</span>], big[<span class="n">13</span>]);
+  <span class="k">return</span> <span class="n">0</span>;
+}</code></pre>
+
+<p>It prints <code>row 0: 2016, row 13: 55264, peak 13: 1758</code>.</p>
+
+<p>In a normal program you do not write the <code>Memory</code> and <code>Topology</code> blocks by
+hand. You pass a machine file on the command line, such as <code>fleet/arc-a770.vx</code>
+(<a href="https://github.com/vx-lang/Vx/pull/1471">#1471</a>):</p>
+
+<pre><code>vxc row_sums.vx --host default --machine fleet/arc-a770.vx</code></pre>
+
+<p><code>--host default</code> says that the program runs on the machine that compiles it. The
+machine file describes the Intel Arc A770: 16 GiB of GDDR6, a 16 MiB L2 cache, 64 KiB of
+shared memory, and 32-lane subgroups. It also leaves out one element type:</p>
+
+<pre><code>dtypes: [f32, bf16, f16, i4, u4, i8, u8, i16, u16, i32, u32, i64, u64, bool]</code></pre>
+
+<p><code>f64</code> is not in the list, because the Arc A770 has no <code>f64</code> hardware. In
+Vx, a missing hardware feature is a compile error, never a silent conversion to <code>f32</code>.
+Transferring an <code>f64</code> tensor to the Arc, or building an <code>f64</code> value inside a
+<code>spawn on</code> region (<a href="https://github.com/vx-lang/Vx/pull/1474">#1474</a>), fails
+with error <code>E6026</code> before the program runs.</p>
+
+<h2 id="route"><a href="#route">Why kernel SPIR-V, and why two runtimes</a></h2>
+
+<p>SPIR-V is the binary intermediate format that OpenCL, Level Zero and Vulkan drivers read. Intel
+GPUs take SPIR-V and compile it to native Xe machine code inside the driver.</p>
+
+<p>MLIR has three routes that target SPIR-V or Intel GPUs. Two of them could not compile an
+ordinary Vx kernel:</p>
+
+<ul>
+<li><strong><code>convert-gpu-to-spirv</code></strong> writes shader SPIR-V for Vulkan. It expects
+structured loops and <code>if</code> operations, while a Vx kernel at that point is already a
+control-flow graph of basic blocks. It also replaces each tensor parameter with a Vulkan runtime
+array that drops the tensor's sizes and strides.</li>
+<li><strong><code>gpu-lower-to-xevm-pipeline</code></strong> targets Intel's XeVM dialect. It
+puts the body of the kernel inside a region that accepts only one block, and any Vx kernel with a
+loop has several blocks.</li>
+<li><strong><code>convert-gpu-to-llvm-spv</code></strong> lowers GPU operations to the LLVM dialect
+with SPIR-V calling conventions. From there, LLVM's own <code>spirv64-unknown-unknown</code> target
+writes kernel-flavor SPIR-V (<code>Physical64</code> addressing, where kernel arguments are raw
+64-bit pointers and integers).</li>
+</ul>
+
+<p>We took the third route. Because <code>vxc</code> already links against LLVM 22, it calls the
+<code>spirv64</code> target in its own process and needs no external <code>llc</code> tool.</p>
+
+<p>That choice forced one change to the dispatch payload, the record in the program that carries
+each kernel's metadata and code. PTX and Metal Shading Language are plain text, so
+<code>vxc</code> packed the payload as <code>key=value</code> strings ending in a zero byte. A
+binary SPIR-V module has zero bytes, starting in its header. Rather than encode binary as base64
+text,
+<a href="https://github.com/vx-lang/Vx/pull/1918">#1918</a> gave the payload a version key
+(<code>abi=1</code>), a format tag (<code>format=spirv</code>), and a length-prefixed binary
+section.</p>
+
+<p>On the runtime side, <code>runtime/xpu_dispatch.cpp</code>
+(<a href="https://github.com/vx-lang/Vx/pull/2763">#2763</a>) uses both SYCL and Level Zero, for a
+single reason. Vx sends whole-tensor matrix products (<code>a @ b</code>) to the vendor's BLAS
+library: cuBLAS on NVIDIA, Metal Performance Shaders on Apple, and oneMKL on Intel. oneMKL takes a
+<code>sycl::queue</code>. Yet standard SYCL has no public call that loads raw SPIR-V bytes from
+memory. A SYCL kernel bundle holds only kernels that the SYCL compiler built from the program's own
+source.</p>
+
+<p>Level Zero is the driver layer underneath SYCL, and it loads raw SPIR-V bytes with
+<code>zeModuleCreate</code>. So <code>xpu_dispatch.cpp</code> creates an in-order
+<code>sycl::queue</code>, reads out its native Level Zero context and device with
+<code>sycl::get_native</code>, and loads each SPIR-V image into that context. The kernels, the
+Unified Shared Memory allocations, and oneMKL then share one context and one device.</p>
+
+<h2 id="typed-pointers"><a href="#typed-pointers">Typed pointers and flat tensor arguments</a></h2>
+
+<p>The first kernel compiled down that route still failed <code>spirv-val</code>, the Khronos
+validator for SPIR-V modules.</p>
+
+<p>In MLIR, a tensor parameter arrives at a GPU kernel as a <code>memref</code> descriptor. That
+descriptor is a struct of five fields: an allocated pointer, an aligned pointer, an offset, an
+array of sizes, and an array of strides. On NVIDIA, PTX holds addresses in untyped 64-bit integer
+registers, so that struct passes straight through LLVM.</p>
+
+<p>SPIR-V uses typed pointers. Every pointer type in a SPIR-V module names what it points to and
+its storage class. <code>CrossWorkgroup</code> is device memory, and <code>Workgroup</code> is
+shared memory. In LLVM 22, all pointers are an untyped <code>ptr</code>. When MLIR lowers a
+<code>memref</code> struct to LLVM IR, LLVM's SPIR-V backend has to pick a type for the struct's
+pointer fields and picks <code>i8*</code>. When the kernel puts a <code>float*</code> or
+<code>i32*</code> tensor pointer into that struct, <code>spirv-val</code> refuses the module:</p>
+
+<pre class="diag"><code>The Object type (OpTypePointer) does not match the type that results from indexing into the Composite.</code></pre>
+
+<p>Every memref built inside a kernel hit the same wall. That includes loop counters in stack
+slots, <code>memref.reinterpret_cast</code> row views, and tiles in shared memory.</p>
+
+<p>The fix in <code>src/dialect/SpirvKernelArgs.cpp</code>
+(<a href="https://github.com/vx-lang/Vx/pull/2446">#2446</a>) uses a fact about Vx's launch ABI. On
+the host, <code>runtime/vx_kernel_launch.h</code> never passes a struct to a GPU kernel. It unpacks
+each tensor of rank <code>r</code> into <code>3 + 2 * r</code> separate arguments: two pointers, an
+<code>i64</code> offset, <code>r</code> sizes, and <code>r</code> strides. So the SPIR-V pipeline
+rewrites each kernel in five steps before LLVM sees it:</p>
+
+<ol>
+<li>Inline every helper function that the kernel calls
+(<a href="https://github.com/vx-lang/Vx/pull/3757">#3757</a>), so tensor parameters of helpers
+become operations inside the kernel body.</li>
+<li>Run <code>mem2reg</code> so scalar stack slots, such as loop counters, become SSA values instead
+of one-element memrefs.</li>
+<li>Turn each <code>Memory::SMEM</code> tile into an LLVM global array in address space 3, which
+SPIR-V maps to <code>Workgroup</code> storage
+(<a href="https://github.com/vx-lang/Vx/pull/3756">#3756</a>).</li>
+<li>Expand every tensor parameter of the kernel in place into the flat pointers, offset, sizes and
+strides of the launch ABI.</li>
+<li>Rewrite every load, store and view (<code>memref.reinterpret_cast</code>,
+<code>extract_strided_metadata</code>, <code>memref.dim</code>) into plain 64-bit integer
+arithmetic (<code>offset + i * stride</code>) and typed element pointers.</li>
+</ol>
+
+<p>No memref descriptor reaches LLVM, and the host launch code did not change by a line.</p>
+
+<h2 id="bugs"><a href="#bugs">Five problems along the way</a></h2>
+
+<p>Getting a small elementwise kernel through <code>spirv-val</code> and onto the Arc A770 was only
+step one. Compiling the rest of Vx's GPU language uncovered five problems: three bugs in LLVM 22's
+SPIR-V backend, a gap in standard SPIR-V, and a link problem in <code>vxc</code>.</p>
+
+<p><strong>1. Atomic loads and stores were neither atomic nor ordered.</strong> LLVM 22's SPIR-V
+backend writes an atomic <code>load</code> or <code>store</code> instruction as a plain
+<code>OpLoad</code> or <code>OpStore</code>. Both the atomicity and the memory order vanish. In one
+test, block 0 writes <code>42</code> and sets a flag with a release store, while block 1 spins on
+an acquire load of that flag. Because the load was plain, the flag stayed in a register, and on
+PoCL the loop never ended (<a href="https://github.com/vx-lang/Vx/pull/3763">#3763</a>). Before
+serialization, <code>vxc</code> now rewrites each atomic load to an <code>atomicrmw or</code> with
+<code>0</code>. It rewrites each atomic store to an <code>atomicrmw xchg</code> and drops the old
+value. Both become real SPIR-V atomic instructions with their scope and memory order.</p>
+
+<p><strong>2. Narrow integers kept dirty upper bits &mdash; even in <code>f32</code>
+kernels.</strong> SPIR-V has no 4-bit integer type. LLVM 22's SPIR-V backend holds an
+<code>i4</code> or <code>u4</code> value in an 8-bit integer and never masks or sign-extends bit 3.
+So a sign extension of an <code>i4</code> read bit 7 instead of bit 3, which turned <code>-8</code>
+into <code>8</code>, and <code>15u4 + 1u4</code> produced <code>16</code> instead of
+<code>0</code>.</p>
+
+<p>The same bug broke an <code>f32</code> matrix product with no 4-bit types in the source at all.
+In a subgroup tile multiply with 8 columns, lane <code>l</code> reads column <code>l % 8</code>.
+LLVM's loop strength reduction rewrote <code>l % 8</code> as a zero-extension of an
+<code>i3</code>, which the SPIR-V backend masked with <code>255</code> instead of <code>7</code>.
+Lanes 8 through 31 read the wrong columns. <code>vxc</code> now runs the SPIR-V target machine with
+LLVM's codegen optimizations off, leaving optimization to the GPU driver. A pass before
+serialization widens every 2-to-7-bit integer operation to 8 bits with explicit masks and sign
+shifts (<a href="https://github.com/vx-lang/Vx/pull/3604">#3604</a>). On PoCL, 24 of 39
+<code>i4</code> and <code>u4</code> test programs gave wrong answers before this pass. All 39 match
+the CPU now.</p>
+
+<p><strong>3. A static map in LLVM 22 gave later kernels duplicate SPIR-V ids.</strong>
+<code>vxc</code> compiles each kernel in a SPIR-V module of its own. That keeps one kernel's shared
+tiles and <code>printf</code> format strings out of the next kernel's image. Yet on one test
+program with two kernels, <code>spirv-val</code> rejected about 7% of the compiles with a
+duplicate-id error.</p>
+
+<p>LLVM 22's SPIR-V backend keeps basic-block ids in a <code>static</code> map keyed by the
+<code>MachineFunction</code> address. It forgets to clear that map after each module
+(<a href="https://github.com/llvm/llvm-project/issues/160613">llvm#160613</a>, fixed in LLVM 23).
+When a new <code>MachineFunction</code> landed at the heap address of a freed one, its blocks took
+the old ids and defined them twice. Under LLVM 22, <code>vxc</code> drops the
+<code>Free MachineFunction</code> pass from the SPIR-V pass manager and never frees that manager
+(<a href="https://github.com/vx-lang/Vx/pull/4095">#4095</a>). No two kernels ever get the same
+address.</p>
+
+<p><strong>4. Operations and types that SPIR-V lacks without extensions.</strong> Standard kernel
+SPIR-V has no <code>bf16</code>, <code>fp8</code> or <code>fp4</code> arithmetic, forbids integer
+multiply and shift on <code>bool</code>, and has no instruction that aborts a running kernel:</p>
+
+<table>
+<thead><tr><th>Vx feature</th><th>What the SPIR-V pipeline writes</th></tr></thead>
+<tbody>
+<tr><td><code>bf16</code>, <code>fp8</code>, <code>fp4</code> (<a href="https://github.com/vx-lang/Vx/pull/3582">#3582</a>, <a href="https://github.com/vx-lang/Vx/pull/3603">#3603</a>)</td><td>Arithmetic runs in <code>f32</code> and rounds back to the narrow type, as on the CPU. Memory, <code>phi</code> nodes and <code>select</code> instructions hold <code>bf16</code> as <code>i16</code>, and 8-bit or 4-bit floats as integers of the same width.</td></tr>
+<tr><td>1-bit math on <code>bool</code> (<a href="https://github.com/vx-lang/Vx/pull/3580">#3580</a>)</td><td><code>i1</code> multiply becomes <code>and</code>, defined shifts and divisions keep the left operand, and <code>min</code> and <code>max</code> become <code>and</code> and <code>or</code>.</td></tr>
+<tr><td><code>f32::exp</code>, <code>tanh</code>, <code>sin</code> and 23 other math methods (<a href="https://github.com/vx-lang/Vx/pull/3608">#3608</a>)</td><td>Mapped to OpenCL built-in calls in <code>f32</code>, because Vx's host <code>libm</code> computes in <code>f64</code> and reads lookup tables.</td></tr>
+<tr><td><code>assert</code> in a kernel (<a href="https://github.com/vx-lang/Vx/pull/3610">#3610</a>)</td><td>Adds a hidden pointer to a 4-byte flag. A failed <code>assert</code> prints its message with OpenCL <code>printf</code> and sets the flag with an atomic <code>or</code>. The runtime checks the flag after the wait and stops the program.</td></tr>
+</tbody>
+</table>
+
+<p><strong>5. Linking <code>libsycl</code> broke a Vx function named <code>read</code>.</strong> At
+first, <code>vxc</code> linked the active dispatch library into every compiled binary. When that
+library was XPU, it pulled in <code>libsycl</code>, whose static initializer runs before
+<code>main</code>. A CPU-only Vx test that defined its own <code>fn read(...)</code> exported a
+symbol named <code>read</code>, which replaced <code>libc</code>'s <code>read</code> inside
+<code>libsycl</code>'s startup code and crashed. <code>vxc</code> now links the dispatch library
+only when the program dispatches to a device. It also exports only the kernel entry points
+(<code>_vx_ciface_*</code>), so a GPU program can define its own <code>read</code> too
+(<a href="https://github.com/vx-lang/Vx/pull/2763">#2763</a>).</p>
+
+<h2 id="testing"><a href="#testing">Running SPIR-V images with and without an Intel GPU</a></h2>
+
+<p><code>FileCheck</code> and <code>spirv-val</code> check that an image exists and obeys the
+SPIR-V specification. They cannot check whether the image computes the right numbers.</p>
+
+<p>On the Arc A770, <code>scripts/tools/vx_xpu_conformance.sh</code> runs the same compiled Vx
+binaries against <code>libvx_xpu_dispatch</code> on the GPU and <code>libvx_x86_dispatch</code> on
+the CPU. It checks all 14 element types of <code>fleet/arc-a770.vx</code>, reductions, strided
+transposes, and passing and failing <code>assert</code>s. It also checks 1024&times;1024 and
+8192&times;8192 matrix products through oneMKL, plus eight threads dispatching at once under
+ThreadSanitizer. More cases check the library's own decisions. For example, two libraries name
+their kernel <code>vx_npu_kernel_0</code>, and each call must reach its own kernel.</p>
+
+<p>A second tool, <code>scripts/tools/vx_spirv_run_image.cpp</code>, breaks a launch on purpose. It
+flips a byte in a stride constant, moves a tensor's base pointer, and passes the wrong number of
+parameters, and each break must make the check fail. Level Zero does not check how many parameters
+a caller sets before a launch. So the runtime walks the SPIR-V words of each new image once and
+counts its <code>OpFunctionParameter</code> instructions.</p>
+
+<p>Most machines do not have an Intel GPU, so we also run the SPIR-V images on the CPU with PoCL
+(<a href="https://github.com/vx-lang/Vx/pull/3731">#3731</a>). PoCL is an open-source OpenCL driver
+that compiles and runs SPIR-V modules on host threads. The integration test
+<code>tests/integration_test/spirv_images_on_pocl.rs</code> builds a small OpenCL dispatch library.
+It runs every <code>spirv64</code> test program twice: once on the host copy, and once on PoCL.
+Both runs must print the same output. A float from device math may differ from the host's by at
+most <code>1e-6</code> times the larger value. No kernel with a SPIR-V image may run its host
+copy.</p>
+
+<p>Getting PoCL to run inside the test suite hit two snags of its own:</p>
+
+<ul>
+<li><strong>Two LLVMs in one process.</strong> PoCL links against its own LLVM. A compiled Vx
+program links against MLIR's C runner libraries, whose ELF headers list LLVM 22 even though the
+program calls nothing in LLVM. Loading both aborts the process before <code>main</code>. The test
+copies the runner libraries into a temporary folder and strips their <code>libLLVM</code> and
+<code>libMLIR</code> entries with <code>patchelf</code>.</li>
+<li><strong>Barriers and shuffles in PoCL.</strong> PoCL's default workgroup mode crashed on a
+valid image with a loop, a workgroup barrier, and a second loop over shared memory. Setting
+<code>POCL_WORK_GROUP_METHOD=loops</code> runs it right. And because PoCL lacks
+<code>sub_group_shuffle_down</code>, <code>vxc</code> rewrites <code>down</code> and
+<code>up</code> shuffles into indexed shuffles by lane id before lowering to SPIR-V
+(<a href="https://github.com/vx-lang/Vx/pull/3773">#3773</a>). This rewrite applies to every SPIR-V
+image, so the Arc runs the indexed form too.</li>
+</ul>
+
+<h2 id="today"><a href="#today">What works today, and what does not yet</a></h2>
+
+<p>A <code>spawn on</code> region may use something that a SPIR-V image cannot hold, such as a
+128-bit integer (<a href="https://github.com/vx-lang/Vx/pull/3602">#3602</a>). <code>vxc</code>
+then names the Vx function that holds the region, and gives the reason
+(<a href="https://github.com/vx-lang/Vx/pull/2742">#2742</a>). If the region's tensors are in
+memory the host can read, this is a warning. That region runs on the CPU, and every other kernel
+in the program still gets its SPIR-V image
+(<a href="https://github.com/vx-lang/Vx/pull/3368">#3368</a>,
+<a href="https://github.com/vx-lang/Vx/pull/3603">#3603</a>). <code>fleet/arc-a770.vx</code>
+declares the Arc's memory <code>managed: explicit</code>, which the host cannot read, so there the
+message is an error and the compile stops. At run time, an error in a kernel names its Vx function
+and the line of its <code>spawn on</code>
+(<a href="https://github.com/vx-lang/Vx/pull/3806">#3806</a>).</p>
+
+<p>Here is where the Intel GPU backend stands today:</p>
+
+<ul>
+<li><strong>Works today.</strong> Loops <code>across blocks</code>, <code>across subgroups</code>
+(32 lanes) and <code>across lanes</code> run on the GPU, with <code>Memory::SMEM</code> tiles,
+subgroup tile <code>@</code>, and <code>lanes::sum</code>, <code>max</code>, <code>argmax</code>,
+<code>fill</code> and <code>copy</code>. Integer atomics, <code>scoped_fence</code>, helper calls
+with tensors, <code>bf16</code>, <code>fp8</code>, <code>fp4</code>, <code>i4</code>,
+<code>u4</code>, 26 math methods, <code>assert</code>, and oneMKL matrix products work too.</li>
+<li><strong>No background tile copies yet.</strong> <code>lanes::copy_async</code> and
+<code>lanes::copy_rows_async</code> do not lower to SPIR-V yet. A region that calls them gets no
+SPIR-V image, as described above.</li>
+<li><strong>No XMX matrix instructions inside custom kernels yet.</strong> Whole-tensor
+<code>a @ b</code> in <code>f32</code> or <code>f16</code> goes to oneMKL, which can use the Arc's
+XMX units for <code>f16</code>. XMX has no <code>f32</code> mode on this card. A tile product
+<code>sa @ sb</code> inside a <code>spawn on</code> kernel still runs on scalar and lane FMA
+instructions rather than Xe <code>dpas</code> instructions.</li>
+<li><strong>Shared USM only.</strong> <code>xpu_dispatch.cpp</code> allocates shared Unified Shared
+Memory (<code>sycl::malloc_shared</code>) so that host copies and one-rank collectives can read
+buffers directly. Staging large tensors into device-only GDDR6 is still open.</li>
+<li><strong>One GPU backend per compiler build, and no PoCL in CI yet.</strong>
+<code>build.rs</code> still compiles one GPU dispatch library into <code>vxc</code> at a time. And
+the Ubuntu CI runner does not install PoCL yet, so the PoCL suite runs on developer machines rather
+than gating pull requests (<a href="https://github.com/vx-lang/Vx/issues/1374">#1374</a>).</li>
+</ul>
+
+<p>The images are standard kernel SPIR-V, so they are not tied to the Arc. PoCL already runs them
+on a CPU. The next backend on the roadmap is AMD. It will go through MLIR's
+ROCDL dialect, which sits close to the NVIDIA path.</p>
+
+<h2 id="acknowledgments"><a href="#acknowledgments">Acknowledgments</a></h2>
+
+<p>Almost all of the Intel GPU backend is the work of Violet White
+(<a href="https://www.linkedin.com/in/violet-white-a8190125a/">LinkedIn</a>,
+<a href="https://bsky.app/profile/violetbat.bsky.social">Bluesky</a>). She measured the
+Intel Arc A770 and wrote its machine file, generalized Vx's address spaces and element-type checks,
+and designed the binary dispatch payload. She then built the SPIR-V compiler pipeline and argument
+flattener, wrote the Level Zero and SYCL dispatch library, and checked every path on Arc hardware.
+Thank you, Violet, for taking Vx's first community backend from an open issue to working
+hardware.</p>
+
+</article>
+
+</main>
+
+<footer>
+  <p>Vx is Apache 2.0 with the LLVM exception. <a href="https://github.com/vx-lang/Vx">Source</a>. Questions and discussion: <a href="https://www.reddit.com/r/vxlang">r/vxlang</a>.</p>
+</footer>
+
+<script src="/blog/copy-code.js" defer></script>
+</body>
+</html>

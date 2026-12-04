@@ -1,0 +1,13 @@
+date: 2026-12-02T07:40:26Z
+system: Darwin 27.0.0 arm64
+os: macOS 27.0.1
+cpu: Apple M4, 10 cores, 32 GB
+vxc: vxc 0.0.6, a debug build at 951e5ebbd with this change, <vx checkout>/target/debug/vxc
+vx commit: 951e5ebbd96369f8aabdcb6e3e322779c2b6c8ce
+runtime a: a release build of libvx_std_core at 951e5ebbd (main), the runtime before the change
+runtime b: a release build of libvx_std_core at 951e5ebbd with this change
+clang: Homebrew clang version 22.1.4
+compile: <vx checkout>/target/debug/vxc -O2 <program> --action emit-obj, then clang as in run.sh
+queries: 59 files of tests/solver/queries
+rounds: 3, LOAD_MAX 4
+load: the 1-minute load was 2.94 to 3.02 before the runs. Another job used the machine.
