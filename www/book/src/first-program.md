@@ -54,10 +54,6 @@ vxc --action emit-exe hello.vx -o hello
 ./hello
 ```
 
-This line is enough for a program that prints numbers and text. A program that prints a tensor
-also needs two MLIR libraries, and a program with `spawn on` needs the dispatch library.
-[Linking an object file into an executable](linking.md) gives the full link line. `vxc --run` does
-the link step for you.
 The program runs without `vxc`, on the machine that built it. It is not yet a program that you
 can copy to another machine:
 
@@ -67,7 +63,8 @@ can copy to another machine:
 
 Without `-o`, the program takes the name of the source without its extension: `hello.vx` gives
 `hello`. To link Vx code into a program in another language, write an object file with `-c`
-instead (see [unsafe and FFI](unsafe-and-ffi.md)).
+instead. [Linking an object file into an executable](linking.md) shows how to link it, and
+[unsafe and FFI](unsafe-and-ffi.md) shows how to call it.
 
 `vxc --help` lists the other actions — `--emit-mlir` and `--emit-llvm` are the two you will reach
 for most when you want to see what the compiler did with your code.
