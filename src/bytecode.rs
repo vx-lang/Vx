@@ -754,6 +754,11 @@ pub const IMM_PARALLEL_BOUND: u64 = 4;
 /// schedule the erased barriers already assume.
 pub const IMM_BLOCK_BOUND: u64 = 5;
 
+/// `imm` tag on the `Alloca` of a scalar or a vector whose address the code takes (`&x`). Its
+/// slot is an `llvm.alloca`, so `&x` is a `!llvm.ptr`. The `Alloca` of a struct holds its size in
+/// `imm` instead.
+pub const IMM_ADDRESS_TAKEN: u64 = 1;
+
 #[cfg(test)]
 mod enum_payload_tests {
     use super::*;

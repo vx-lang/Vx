@@ -453,11 +453,8 @@ impl<'c> LowerToMelior<'c> for BorrowExpr {
                 // A non-pointer rvalue (`let x = 5`) or a ranked/tensor memref falls through to the
                 // general materialization below.
                 let ptr_ty = gen.ptr_ty;
-                let val_ty_str = val_ty.to_string();
                 let is_bare_ptr = val.r#type() == ptr_ty;
-                let is_scalar_memref = val_ty_str.starts_with("memref<")
-                    && !crate::codegen::generator::has_extents(&val_ty_str)
-                    && !val_ty_str.starts_with("memref<memref<");
+                let is_scalar_memref = gen.is_scalar_memref(&val_ty);
                 if is_bare_ptr || is_scalar_memref {
                     // The bare `!llvm.ptr` to store: `r`'s value directly, or the memref's data pointer.
                     let ptr_val = if is_bare_ptr {
@@ -595,8 +592,7 @@ impl<'c> LowerToMelior<'c> for BorrowExpr {
         // `&(&mut b)`: the inner `&mut` of a local is that local's scalar memref. Keep only its
         // data pointer, as `&r` does above, so `**` reads through plain pointers.
         let (val, ty) = if matches!(&**expr, Expr::Borrow(_))
-            && ty.to_string().starts_with("memref<")
-            && !crate::codegen::generator::has_extents(&ty.to_string())
+            && crate::codegen::generator::one_value_memref_element(ty).is_some()
         {
             (memref_data_pointer(gen, block, val)?, ptr_ty)
         } else {
@@ -786,12 +782,7 @@ pub(crate) fn deref_target<'c>(
 ) -> Result<(Value<'c, 'c>, Type<'c>, melior::ir::BlockRef<'c, 'c>), LowerError> {
     if let Expr::Identifier(id) = expr {
         if let Some((val, ty)) = gen.env.get(&*id.name).copied() {
-            let ty_str = ty.to_string();
-            if !gen.allocs.contains(&*id.name)
-                && ty_str.starts_with("memref<")
-                && !crate::codegen::generator::has_extents(&ty_str)
-                && !ty_str.starts_with("memref<memref<")
-            {
+            if !gen.allocs.contains(&*id.name) && gen.is_scalar_memref(&ty) {
                 return Ok((val, ty, block));
             }
         }
@@ -844,16 +835,9 @@ impl<'c> LowerToMelior<'c> for DereferenceExpr {
         }
 
         // A `&mut` to a mutable local holds that local's scalar memref, not a bare pointer.
-        if ptr_ty_str.starts_with("memref<") && !crate::codegen::generator::has_extents(&ptr_ty_str)
-        {
+        if let Some(elem) = crate::codegen::generator::one_value_memref_element(ptr_ty) {
             // A slot of a reference variable holds that reference's memref.
-            let inner_ty = if ptr_ty_str.starts_with("memref<memref<") {
-                let elem = &ptr_ty_str[7..ptr_ty_str.len() - 1];
-                Type::parse(gen.context, elem)
-                    .ok_or_else(|| LowerError::ParseType(elem.to_string()))?
-            } else {
-                inner_ty
-            };
+            let inner_ty = if elem.is_mem_ref() { elem } else { inner_ty };
             let load_op = OperationBuilder::new("memref.load", gen.loc())
                 .add_operands(&[ptr_val])
                 .add_results(&[inner_ty])

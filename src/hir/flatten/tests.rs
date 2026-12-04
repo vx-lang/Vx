@@ -2842,7 +2842,11 @@ fn escaping_borrow_materializes_a_flagged_slot() {
         .iter()
         .find(|i| i.opcode == Opcode::Alloca)
         .expect("the escaping base gets a materialized slot");
-    assert_eq!(alloca.imm, 1, "an addressable `llvm.alloca`, not a memref");
+    assert_eq!(
+        alloca.imm,
+        crate::bytecode::IMM_ADDRESS_TAKEN,
+        "an addressable `llvm.alloca`, not a memref"
+    );
 }
 
 #[test]
@@ -2860,7 +2864,7 @@ fn borrow_inside_a_struct_literal_materializes_its_base() {
     let addressable = w
         .local_hir_stream
         .iter()
-        .any(|i| i.opcode == Opcode::Alloca && i.imm == 1);
+        .any(|i| i.opcode == Opcode::Alloca && i.imm == crate::bytecode::IMM_ADDRESS_TAKEN);
     assert!(
         addressable,
         "`&x` inside the struct literal materializes `x` as an addressable slot"
@@ -3039,7 +3043,11 @@ fn void_call_lowers_and_mutates_through_a_reference() {
         .iter()
         .find(|i| i.opcode == Opcode::Alloca)
         .expect("the address-taken `x` gets a slot");
-    assert_eq!(alloca.imm, 1, "x is an address-taken llvm.alloca slot");
+    assert_eq!(
+        alloca.imm,
+        crate::bytecode::IMM_ADDRESS_TAKEN,
+        "x is an address-taken llvm.alloca slot"
+    );
 }
 
 #[test]

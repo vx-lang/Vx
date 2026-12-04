@@ -208,15 +208,17 @@ impl FnEmit<'_> {
             Some(Some((_, _, crate::layout::FieldTy::Vector(e, lanes)))) => {
                 Some(VectorTy::new(&e, lanes).ok_or(crate::emitter_gap!())?)
             }
-            // A struct field of a vector type.
-            None if fty.starts_with("vector<") => {
-                let gid = self.types.get(ins.type_idx.0 as usize).copied();
-                let (e, lanes) = gid
-                    .and_then(crate::hir::flatten::vector_of_gid)
-                    .ok_or(crate::emitter_gap!())?;
-                Some(VectorTy::new(&e, lanes).ok_or(crate::emitter_gap!())?)
-            }
-            _ => None,
+            Some(_) => None,
+            // A struct field of a vector type: the type of the result says so.
+            None => match self
+                .types
+                .get(ins.type_idx.0 as usize)
+                .copied()
+                .and_then(crate::hir::flatten::vector_of_gid)
+            {
+                Some((e, lanes)) => Some(VectorTy::new(&e, lanes).ok_or(crate::emitter_gap!())?),
+                None => None,
+            },
         };
         let load_ty = if pointer {
             "!llvm.ptr".to_string()
