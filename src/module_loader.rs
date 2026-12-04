@@ -28,6 +28,9 @@ pub enum ModuleError {
     /// The error names its file and position itself.
     Parse(crate::error::Error),
     Resolution(String),
+    /// A `.vxlib` that cannot be read, or that is not a valid module interface. The message
+    /// names the file.
+    Interface(String),
 }
 
 impl std::fmt::Display for ModuleError {
@@ -36,6 +39,7 @@ impl std::fmt::Display for ModuleError {
             ModuleError::IO(file, err) => write!(f, "Failed to open file '{}': {}", file, err),
             ModuleError::Parse(err) => write!(f, "{}", err),
             ModuleError::Resolution(err) => write!(f, "Resolution error: {}", err),
+            ModuleError::Interface(err) => write!(f, "{}", err),
         }
     }
 }
@@ -336,10 +340,9 @@ impl ModuleLoader {
     /// resolution is left for the caller to do serially.
     fn resolve_import(&self, path: &[Symbol]) -> Result<Resolved, ModuleError> {
         if let Some(artifact) = self.resolve_artifact_path(path) {
-            let buf = fs::read(&artifact)
-                .map_err(|e| ModuleError::IO(artifact.to_string_lossy().into_owned(), e))?;
-            let meta = crate::metadata::VxMetadata::load_from_buffer(&buf);
-            return Ok(Resolved::Interface(meta.interface_data.to_vec()));
+            let bytes =
+                crate::metadata::read_interface_file(&artifact).map_err(ModuleError::Interface)?;
+            return Ok(Resolved::Interface(bytes));
         }
         match self.resolve_module_path(path) {
             Some(p) => Ok(Resolved::Source(p)),
