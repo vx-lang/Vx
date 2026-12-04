@@ -19,6 +19,12 @@
 // CHECK-LABEL: func.func @allows_memref_element_type
 // CHECK-NOT: cf.assert
 // CHECK: memref.alloc() : memref<memref<4xf32>>
+//
+// CHECK-LABEL: func.func @checks_dynamic_memref_element_type
+// CHECK: cf.assert {{.*}}, "tensor allocation failed: an extent is negative"
+// CHECK: arith.constant 230584300921369395 : i64
+// CHECK: cf.assert {{.*}}, "tensor allocation failed: the size is more than 2^63 - 1 bytes"
+// CHECK: memref.alloc(%{{.*}}) : memref<?xmemref<4xf32>>
 
 module {
   func.func @checks_vx_alloc(%n: i64) -> memref<?xi64> {
@@ -41,5 +47,11 @@ module {
   func.func @allows_memref_element_type() -> memref<memref<4xf32>> {
     %a = memref.alloc() : memref<memref<4xf32>>
     return %a : memref<memref<4xf32>>
+  }
+
+  func.func @checks_dynamic_memref_element_type(%n: i64) -> memref<?xmemref<4xf32>> {
+    %i = arith.index_cast %n : i64 to index
+    %a = memref.alloc(%i) : memref<?xmemref<4xf32>>
+    return %a : memref<?xmemref<4xf32>>
   }
 }

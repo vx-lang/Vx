@@ -14683,18 +14683,21 @@ struct CheckTensorAllocsPass
     Value runtime;
   };
 
-  static std::optional<uint64_t> elementByteSize(Operation *op, Type elem) {
+  static uint64_t elementByteSize(Operation *op, Type elem) {
     if (elem.isIntOrFloat())
       return (elem.getIntOrFloatBitWidth() + 7) / 8;
     if (isa<IndexType>(elem))
       return 8;
+    if (auto inner = dyn_cast<MemRefType>(elem))
+      return 8 * (3 + 2 * static_cast<uint64_t>(inner.getRank()));
+    if (isa<UnrankedMemRefType>(elem))
+      return 16;
     if (isa<DataLayoutTypeInterface>(elem))
       return DataLayout::closest(op).getTypeSize(elem).getFixedValue();
-    if (auto vec = dyn_cast<VectorType>(elem)) {
-      if (auto inner = elementByteSize(op, vec.getElementType()))
-        return static_cast<uint64_t>(vec.getNumElements()) * *inner;
-    }
-    return std::nullopt;
+    if (auto vec = dyn_cast<VectorType>(elem))
+      return static_cast<uint64_t>(vec.getNumElements()) *
+             elementByteSize(op, vec.getElementType());
+    llvm_unreachable("unsupported tensor element type");
   }
 
   static void emitFalseAssert(OpBuilder &b, Location loc, const char *message) {
@@ -14823,9 +14826,7 @@ struct CheckTensorAllocsPass
       dims.push_back(*dim);
     }
 
-    std::optional<uint64_t> elemBytes =
-        elementByteSize(op, ty.getElementType());
-    bool scaleByElem = elemBytes && *elemBytes != 1;
+    uint64_t elemBytes = elementByteSize(op, ty.getElementType());
     std::optional<uint64_t> prodConst = 1;
     Value prodDyn;
 
@@ -14886,7 +14887,7 @@ struct CheckTensorAllocsPass
     // Multiply right to left to match memref stride computation, so a stride
     // overflow beside a zero outer dimension still traps.
     for (int64_t k = static_cast<int64_t>(dims.size()) - 1; k >= 0; --k) {
-      bool needValue = (k > 0) || scaleByElem || (align > 0);
+      bool needValue = (k > 0) || (elemBytes != 1) || (align > 0);
       if (dims[k].constant) {
         if (!mulConst(*dims[k].constant, needValue))
           return;
@@ -14895,7 +14896,7 @@ struct CheckTensorAllocsPass
       }
     }
 
-    if (elemBytes && !mulConst(*elemBytes, align > 0))
+    if (!mulConst(elemBytes, align > 0))
       return;
 
     if (align > 0) {
