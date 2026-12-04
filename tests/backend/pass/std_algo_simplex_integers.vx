@@ -1,0 +1,427 @@
+//===- std_algo_simplex_integers.vx - Vx Compiler ------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `Simplex` of `std::algo::simplex` with integer variables, on systems that are easy to check by
+// hand. Variables are numbered from 0 in the order that the test adds them, rows too.
+//
+// - `x + y == 1` and `x - y == 0` have the rational solution x = y = 1/2. Without cuts, the search
+//   branches on x <= 0 and x >= 1. Each leaf cites the bound of its branch and half of each row.
+//   With cuts, the row x = (sum + diff) / 2 gives the cut sum + diff >= 2, which contradicts
+//   sum <= 1 and diff <= 0. In the child that breaks the cut, the search splits on x as before.
+//   After each check, only the 4 variables of the test are left. Here the splits from rows are
+//   off, to show the branches and the cuts.
+// - On an integer, `y <= 5/2` is `y <= 2` and `y >= 5/2` is `y >= 3`, so the second contradicts
+//   the first as soon as it is added.
+// - `1 < z < 3` leaves only z = 2, with no branch.
+// - `3a + 2b >= 4` with a, b >= 0 and no cuts ends with a = 0 and b = 2, under the bounds a <= 1,
+//   b >= 1 and a <= 0 of its branches. With b <= 0 in a new scope, a = 2 and b = 0, so those
+//   bounds are gone.
+// - `2c + 4d` is even, so `2c + 4d <= 3` is `2c + 4d <= 2`, and `2c + 4d >= 3` contradicts it.
+// - `x + y == 0` and `x - y - 2z == 1` say `2x - 2z == 1`, which no integers keep. Without cuts,
+//   the search always finds a case deeper down with a rational solution, so it stops at the step
+//   limit. With cuts, it answers unsat. With the splits from rows too, one split answers unsat:
+//   the sum 2x - 2z of the two rows takes only even values, and the rows say it is 1.
+//   After each search, a scope with x = 1 and z = 0 contradicts the two rows and no bound of the
+//   search: each scope and each row that the search added is gone.
+// - `x == 4q + r` with `0 <= r <= 1` and `x == 2` says that 2 mod 4 is at most 1, which is
+//   false. Without the splits from rows, the search makes a cut and a branch. With them,
+//   the row gives `q <= (2 - 0) / 4`, so `q <= 0`. The split on q at 0 has a leaf in each child,
+//   because `4q = 2 - r` is from 1 to 2.
+// - `c + a == 1`, `c - a == 0` and `b - a == 0` hold only at c = a = b = 1/2. With the splits from
+//   rows and the cuts off, the search branches on b, which has the smallest range: 0 to 1. a is
+//   from 0 to 10, and c has no bounds, so c comes last.
+// - `x == 4q + r` with `0 <= x <= 7` and `0 <= r <= 3` gives `q <= 7/4` and `q >= -3/4`, so
+//   `q <= 1` and `q >= 0`. The other rows give q = 1/2, which keeps both. q has no bounds of its
+//   own, so the search makes each of them a split first. Then `2q = (q + p) + (q - p) = 1`, and
+//   2q is even, so the split on -2q at -2 ends the search. Above it, -2q >= -1 rounds up to 0.
+// - A row with a fraction over an integer variable takes multiples of that fraction. `w/2 >= 1/4`
+//   is `w/2 >= 1/2`, so w = 1, and `w/2 <= 1/3` is `w/2 <= 0`, which contradicts it. A row over a
+//   variable that is not an integer is not rounded: `1/2 <= 2r <= 3/4` gives r = 1/4.
+//
+// A leaf prints each bound as reason:side:weight. The bound of a split prints as splitN.
+//
+// EXPECT: halves=unsat vars=4
+// EXPECT:   node 0 splits 1*x0 at 0: below 1, above 2
+// EXPECT:   node 1: split0:upper:1 2:lower:1/2 4:lower:1/2
+// EXPECT:   node 2: split0:lower:1 1:upper:1/2 3:upper:1/2
+// EXPECT: halves_with_cuts=unsat vars=4
+// EXPECT:   node 0 cuts -1*x2 -1*x3 at -2: below 1, above 2
+// EXPECT:   node 1: split0:upper:1 1:upper:1 3:upper:1
+// EXPECT:   node 2 splits 1*x0 at 0: below 3, above 4
+// EXPECT:   node 3: split2:upper:1 2:lower:1/2 4:lower:1/2
+// EXPECT:   node 4: split2:lower:1 1:upper:1/2 3:upper:1/2
+// EXPECT: assert=false; rounded=unsat
+// EXPECT:   node 0: 3:upper:1 4:lower:1
+// EXPECT: strict=sat; z=2; branches=0;
+// EXPECT: search=sat; a=0; b=2; branches=3;
+// EXPECT: b_at_most_0=sat; a=2; b=0;
+// EXPECT: assert=false; gcd=unsat
+// EXPECT:   node 0: 11:upper:1 12:lower:1
+// EXPECT: odd=unknown; branches=24; cuts=0; vars=5;
+// EXPECT: after=unsat
+// EXPECT:   node 0: 23:lower:1 24:upper:1 21:upper:1/2 22:upper:1/2
+// EXPECT: odd_with_cuts=unsat branches=3; cuts=2; vars=5;
+// EXPECT: after=unsat
+// EXPECT:   node 0: 24:upper:1 23:lower:1 21:upper:1/2 22:upper:1/2
+// EXPECT: odd_with_splits=unsat branches=1; cuts=0; vars=5;
+// EXPECT: after=unsat
+// EXPECT:   node 0: 23:lower:1 24:upper:1 21:upper:1/2 22:upper:1/2
+// EXPECT: quotient=unsat branches=1; cuts=1; vars=4;
+// EXPECT:   node 0 cuts -1/2*x0 -1/2*x2 -1/2*x3 at -2: below 1, above 2
+// EXPECT:   node 1: 36:upper:1 33:upper:1 31:upper:1 split0:upper:2
+// EXPECT:   node 2 splits 1*x1 at 0: below 3, above 4
+// EXPECT:   node 3: split2:upper:1 34:lower:1/4 36:upper:1/4 31:upper:1/4
+// EXPECT:   node 4: 35:lower:1 33:upper:1 32:lower:1 split2:lower:4
+// EXPECT: quotient_with_splits=unsat branches=1; cuts=0; vars=4;
+// EXPECT:   node 0 splits 1*x1 at 0: below 1, above 2
+// EXPECT:   node 1: 36:upper:1 34:lower:1 split0:upper:4 31:upper:1
+// EXPECT:   node 2: 35:lower:1 33:upper:1 split0:lower:4 32:lower:1
+// EXPECT: smallest_range=unsat branches=1;
+// EXPECT:   node 0 splits 1*x2 at 0: below 1, above 2
+// EXPECT:   node 1: split0:upper:1 45:lower:1/2 46:upper:1/2 47:lower:1
+// EXPECT:   node 2: split0:lower:1 45:upper:1/2 46:lower:1/2 47:upper:1
+// EXPECT: first_bounds=unsat branches=3; cuts=0;
+// EXPECT:   node 0 splits 1*x1 at 1: below 1, above 6
+// EXPECT:   node 1 splits 1*x1 at -1: below 2, above 3
+// EXPECT:   node 2: split1:upper:1 58:lower:1/2 59:lower:1/2
+// EXPECT:   node 3 splits -2*x1 at -2: below 4, above 5
+// EXPECT:   node 4: split3:upper:1 58:upper:1 59:upper:1
+// EXPECT:   node 5: split3:lower:1 58:lower:1 59:lower:1
+// EXPECT:   node 6: split0:lower:1 58:upper:1/2 59:upper:1/2
+// EXPECT: fractions=sat; w=1; r=1/4; integer_rows=false false;
+// EXPECT: assert=false
+import std::algo::sat;
+import std::algo::simplex;
+import std::bigint;
+import std::string;
+import std::vec;
+
+fn q(n : i64) -> Rational {
+  return Rational::from_i64(n);
+}
+
+// Adds the sum `a * x + b * y` as a new variable. A `b` of 0 leaves out `y`.
+fn row2(s : &mut Simplex, x : i32, a : i64, y : i32, b : i64) -> i32 {
+  let mut vars = Vec<i32>::new();
+  let mut coeffs = Vec<Rational>::new();
+  vars.push(x);
+  coeffs.push(q(a));
+  if b != 0i64 {
+    vars.push(y);
+    coeffs.push(q(b));
+  }
+  return s.add_row(&vars, &coeffs);
+}
+
+fn show(name : *const i8, a : Answer) -> void {
+  print!("{}=", unsafe { String::from_c_str(name) });
+  match a {
+    Answer::Sat => {
+      print!("sat;");
+    },
+    Answer::Unsat => {
+      print!("unsat");
+    },
+    Answer::Unknown => {
+      print!("unknown;");
+    }
+  }
+}
+
+fn show_tree(s : &Simplex) -> void {
+  for n in 0..s.cert_nodes() {
+    if !s.cert_is_leaf(n) {
+      let kind : *const i8 = if s.cert_is_integer_split(n) {
+        "splits"
+      } else {
+        "cuts"
+      };
+      print!("  node {} {}", n, unsafe { String::from_c_str(kind) });
+      for i in 0..s.cert_terms(n) {
+        print!(" {}*x{}", s.cert_term_coeff(n, i).to_string(), s.cert_term_var(n, i));
+      }
+      println!(" at {}: below {}, above {}", s.cert_bound(n).to_string(), s.cert_below(n), s.cert_above(n));
+      continue;
+    }
+    print!("  node {}:", n);
+    for i in 0..s.cert_len(n) {
+      let side : *const i8 = if s.cert_is_upper(n, i) {
+        "upper"
+      } else {
+        "lower"
+      };
+      let side_name : String = unsafe { String::from_c_str(side) };
+      let weight = s.cert_weight(n, i).to_string();
+      if s.cert_is_branch(n, i) {
+        print!(" split{}:{}:{}", s.cert_reason(n, i), side_name, weight);
+      } else {
+        print!(" {}:{}:{}", s.cert_reason(n, i), side_name, weight);
+      }
+    }
+    println!("");
+  }
+}
+
+// x + y == 1 and x - y == 0, with x and y integers. The only rational solution is x = y = 1/2.
+fn halves(cuts : bool) -> void {
+  let mut s = Simplex::new();
+  let x = s.new_int_var();
+  let y = s.new_int_var();
+  let sum = row2(&mut s, x, 1i64, y, 1i64);
+  let diff = row2(&mut s, x, 1i64, y, -1i64);
+  let _a = s.assert_upper(sum, &q(1i64), false, 1);
+  let _b = s.assert_lower(sum, &q(1i64), false, 2);
+  let _c = s.assert_upper(diff, &q(0i64), false, 3);
+  let _d = s.assert_lower(diff, &q(0i64), false, 4);
+  s.set_cuts(cuts);
+  s.set_row_splits(false);
+  let a = s.check();
+  if cuts {
+    show("halves_with_cuts", a);
+  } else {
+    show("halves", a);
+  }
+  println!(" vars={}", s.num_vars());
+  show_tree(&s);
+}
+
+// x + y == 0 and x - y - 2z == 1, with x, y and z integers. Then 2x - 2z == 1, which no integers
+// keep, but each row alone has integer solutions.
+fn odd(cuts : bool, row_splits : bool) -> void {
+  let mut t = Simplex::new();
+  let x = t.new_int_var();
+  let y = t.new_int_var();
+  let z = t.new_int_var();
+  let sum = row2(&mut t, x, 1i64, y, 1i64);
+  let mut vars = Vec<i32>::new();
+  let mut coeffs = Vec<Rational>::new();
+  vars.push(x);
+  coeffs.push(q(1i64));
+  vars.push(y);
+  coeffs.push(q(-1i64));
+  vars.push(z);
+  coeffs.push(q(-2i64));
+  let rest = t.add_row(&vars, &coeffs);
+  let _a = t.assert_upper(sum, &q(0i64), false, 21);
+  let _b = t.assert_lower(sum, &q(0i64), false, 21);
+  let _c = t.assert_upper(rest, &q(1i64), false, 22);
+  let _d = t.assert_lower(rest, &q(1i64), false, 22);
+  t.set_cuts(cuts);
+  t.set_row_splits(row_splits);
+  t.set_step_limit(50i64);
+  let a = t.check();
+  if row_splits {
+    show("odd_with_splits", a);
+  } else if cuts {
+    show("odd_with_cuts", a);
+  } else {
+    show("odd", a);
+  }
+  println!(" branches={}; cuts={}; vars={};", t.num_branches(), t.num_cuts(), t.num_vars());
+  // x = 1 and z = 0 keep the first row with y = -1, and break the second.
+  t.push();
+  let _e = t.assert_upper(x, &q(1i64), false, 23);
+  let _f = t.assert_lower(x, &q(1i64), false, 23);
+  let _g = t.assert_upper(z, &q(0i64), false, 24);
+  let _h = t.assert_lower(z, &q(0i64), false, 24);
+  let after = t.check();
+  show("after", after);
+  println!("");
+  show_tree(&t);
+  t.pop();
+}
+
+// x == 4q + r with 0 <= r <= 1 and x == 2, with x, q and r integers: 2 mod 4 is at most 1, which
+// is false. The row is `rest = x - 4q - r`, with rest == 0.
+fn quotient(row_splits : bool) -> void {
+  let mut s = Simplex::new();
+  let x = s.new_int_var();
+  let qv = s.new_int_var();
+  let r = s.new_int_var();
+  let mut vars = Vec<i32>::new();
+  let mut coeffs = Vec<Rational>::new();
+  vars.push(x);
+  coeffs.push(q(1i64));
+  vars.push(qv);
+  coeffs.push(q(-4i64));
+  vars.push(r);
+  coeffs.push(q(-1i64));
+  let rest = s.add_row(&vars, &coeffs);
+  let _a = s.assert_upper(rest, &q(0i64), false, 31);
+  let _b = s.assert_lower(rest, &q(0i64), false, 32);
+  let _c = s.assert_upper(x, &q(2i64), false, 33);
+  let _d = s.assert_lower(x, &q(2i64), false, 34);
+  let _e = s.assert_lower(r, &q(0i64), false, 35);
+  let _f = s.assert_upper(r, &q(1i64), false, 36);
+  s.set_row_splits(row_splits);
+  s.set_step_limit(50i64);
+  let a = s.check();
+  if row_splits {
+    show("quotient_with_splits", a);
+  } else {
+    show("quotient", a);
+  }
+  println!(" branches={}; cuts={}; vars={};", s.num_branches(), s.num_cuts(), s.num_vars());
+  show_tree(&s);
+}
+
+// Adds the row `a * x + b * y` to `s`, and holds it at `k` for the reason `reason`.
+fn row_at(s : &mut Simplex, x : i32, a : i64, y : i32, b : i64, k : i64, reason : i32) -> void {
+  let mut vars = Vec<i32>::new();
+  let mut coeffs = Vec<Rational>::new();
+  vars.push(x);
+  coeffs.push(q(a));
+  vars.push(y);
+  coeffs.push(q(b));
+  let row = s.add_row(&vars, &coeffs);
+  let _a = s.assert_lower(row, &q(k), false, reason);
+  let _b = s.assert_upper(row, &q(k), false, reason);
+}
+
+// c + a == 1, c - a == 0 and b - a == 0, with c, a and b integers. c has no bounds, a is from 0 to
+// 10, and b is from 0 to 1.
+fn smallest_range() -> void {
+  let mut s = Simplex::new();
+  let c = s.new_int_var();
+  let a = s.new_int_var();
+  let b = s.new_int_var();
+  let _a = s.assert_lower(a, &q(0i64), false, 41);
+  let _b = s.assert_upper(a, &q(10i64), false, 42);
+  let _c = s.assert_lower(b, &q(0i64), false, 43);
+  let _d = s.assert_upper(b, &q(1i64), false, 44);
+  row_at(&mut s, c, 1i64, a, 1i64, 1i64, 45);
+  row_at(&mut s, c, 1i64, a, -1i64, 0i64, 46);
+  row_at(&mut s, b, 1i64, a, -1i64, 0i64, 47);
+  s.set_row_splits(false);
+  s.set_cuts(false);
+  s.set_step_limit(50i64);
+  show("smallest_range", s.check());
+  println!(" branches={};", s.num_branches());
+  show_tree(&s);
+}
+
+// x == 4q + r with 0 <= x <= 7 and 0 <= r <= 3, and q + p == 1 and q - p == 0 with 0 <= p <= 5,
+// with x, q, r and p integers. q has no bounds.
+fn first_bounds() -> void {
+  let mut s = Simplex::new();
+  let x = s.new_int_var();
+  let qv = s.new_int_var();
+  let r = s.new_int_var();
+  let p = s.new_int_var();
+  let mut vars = Vec<i32>::new();
+  let mut coeffs = Vec<Rational>::new();
+  vars.push(x);
+  coeffs.push(q(1i64));
+  vars.push(qv);
+  coeffs.push(q(-4i64));
+  vars.push(r);
+  coeffs.push(q(-1i64));
+  let rest = s.add_row(&vars, &coeffs);
+  let _a = s.assert_lower(rest, &q(0i64), false, 51);
+  let _b = s.assert_upper(rest, &q(0i64), false, 51);
+  let _c = s.assert_lower(x, &q(0i64), false, 52);
+  let _d = s.assert_upper(x, &q(7i64), false, 53);
+  let _e = s.assert_lower(r, &q(0i64), false, 54);
+  let _f = s.assert_upper(r, &q(3i64), false, 55);
+  let _g = s.assert_lower(p, &q(0i64), false, 56);
+  let _h = s.assert_upper(p, &q(5i64), false, 57);
+  row_at(&mut s, qv, 1i64, p, 1i64, 1i64, 58);
+  row_at(&mut s, qv, 1i64, p, -1i64, 0i64, 59);
+  s.set_step_limit(50i64);
+  show("first_bounds", s.check());
+  println!(" branches={}; cuts={};", s.num_branches(), s.num_cuts());
+  show_tree(&s);
+}
+
+fn main() -> i32 {
+  halves(false);
+  halves(true);
+
+  let mut s = Simplex::new();
+  let y = s.new_int_var();
+  let five_halves = Rational::new(&BigInt::from_i64(5i64), &BigInt::from_i64(2i64));
+  s.push();
+  let _c = s.assert_upper(y, &five_halves, false, 3);
+  let ok = s.assert_lower(y, &five_halves, false, 4);
+  print!("assert={}; ", ok);
+  let rounded = s.check();
+  show("rounded", rounded);
+  println!("");
+  show_tree(&s);
+  s.pop();
+
+  let mut u = Simplex::new();
+  let z = u.new_int_var();
+  let _d = u.assert_lower(z, &q(1i64), true, 5);
+  let _e = u.assert_upper(z, &q(3i64), true, 6);
+  let strict = u.check();
+  show("strict", strict);
+  println!(" z={}; branches={};", u.value(z).to_string(), u.num_branches());
+
+  let mut v = Simplex::new();
+  let a = v.new_int_var();
+  let b = v.new_int_var();
+  let sum = row2(&mut v, a, 3i64, b, 2i64);
+  let _f = v.assert_lower(sum, &q(4i64), false, 7);
+  let _g = v.assert_lower(a, &q(0i64), false, 8);
+  let _h = v.assert_lower(b, &q(0i64), false, 9);
+  v.set_cuts(false);
+  let search = v.check();
+  show("search", search);
+  println!(" a={}; b={}; branches={};", v.value(a).to_string(), v.value(b).to_string(), v.num_branches());
+  v.push();
+  let _k = v.assert_upper(b, &q(0i64), false, 10);
+  let at_most_0 = v.check();
+  show("b_at_most_0", at_most_0);
+  println!(" a={}; b={};", v.value(a).to_string(), v.value(b).to_string());
+  v.pop();
+
+  let mut t = Simplex::new();
+  let c = t.new_int_var();
+  let d = t.new_int_var();
+  let eq = row2(&mut t, c, 2i64, d, 4i64);
+  let _m = t.assert_upper(eq, &q(3i64), false, 11);
+  let even = t.assert_lower(eq, &q(3i64), false, 12);
+  print!("assert={}; ", even);
+  // Without the GCD test, the search would not stop.
+  t.set_step_limit(50i64);
+  let gcd = t.check();
+  show("gcd", gcd);
+  println!("");
+  show_tree(&t);
+
+  odd(false, false);
+  odd(true, false);
+  odd(true, true);
+  quotient(false);
+  quotient(true);
+  smallest_range();
+  first_bounds();
+
+  let mut m = Simplex::new();
+  let w = m.new_int_var();
+  let r = m.new_var();
+  let quarter = Rational::new(&BigInt::from_i64(1i64), &BigInt::from_i64(4i64));
+  let third = Rational::new(&BigInt::from_i64(1i64), &BigInt::from_i64(3i64));
+  let mut w_only = Vec<i32>::new();
+  w_only.push(w);
+  let mut one_half = Vec<Rational>::new();
+  one_half.push(Rational::new(&BigInt::from_i64(1i64), &BigInt::from_i64(2i64)));
+  let half_w = m.add_row(&w_only, &one_half);
+  let two_r = row2(&mut m, r, 2i64, r, 0i64);
+  let _o = m.assert_lower(half_w, &quarter, false, 13);
+  let _r = m.assert_lower(two_r, &quarter.mul(&q(2i64)), false, 14);
+  let _t = m.assert_upper(two_r, &quarter.mul(&q(3i64)), false, 15);
+  let fractions = m.check();
+  show("fractions", fractions);
+  println!(" w={}; r={}; integer_rows={} {};", m.value(w).to_string(), m.value(r).to_string(), m.is_integer(half_w), m.is_integer(two_r));
+  m.push();
+  let below_third = m.assert_upper(half_w, &third, false, 16);
+  println!("assert={}", below_third);
+  m.pop();
+  return 0;
+}

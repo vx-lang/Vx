@@ -1,0 +1,559 @@
+//===- std_algo_simplex_integers_random.vx - Vx Compiler -----------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `Simplex` of `std::algo::simplex` on random systems over one to three integer variables.
+//
+// First come 300 systems in which each variable is inside a small box. The test tries each integer
+// point of the box, so it knows each answer. Then come 300 systems in which some variables have no
+// bound on one side or on both. There the test tries each integer point from -5 to 5 for a side
+// with no bound. A system with such a point has a solution, but a system without one may have a
+// solution too. The test runs these systems with cuts and without them, with a step limit, and
+// counts the `unknown` answers.
+//
+// The constraints are added one at a time, each in its own scope, and removed again. After each
+// change, the answer of `check` must be the known answer, or `unknown` when a variable has no
+// bound. Each `sat` answer must give integer values that keep each constraint. Each `unsat` answer
+// must give a tree that the rules of `check_tree` in src/hir/farkas.rs accept. `bad` counts the
+// answers that fail.
+//
+// For the boxes, the first line counts the systems with and without a solution. For the free
+// variables, the lines count the answers of all checks. `unsat_with_cut` counts the `unsat`
+// answers whose tree has a cut, which the `unsat` count leaves out. `branches` counts the splits
+// from rows too.
+//
+// EXPECT: boxes: sat=77 unsat=223 bad=0 branches=36 cuts=21 unsat_with_cut=0
+// EXPECT: free, with cuts: sat=1101 unsat=685 unsat_with_cut=6 unknown=0 bad=0
+// EXPECT: free, without cuts: sat=1100 unsat=691 unknown=1 bad=0
+import core::convert;
+import std::algo::sat;
+import std::algo::simplex;
+import std::bigint;
+import std::vec;
+
+// The kinds of a constraint `sum kind bound`.
+const LE : i32 = 0;
+const LT : i32 = 1;
+const GE : i32 = 2;
+const GT : i32 = 3;
+const EQ : i32 = 4;
+
+// A fixed sequence of numbers, the same on each run.
+struct Random {
+  state : u64,
+}
+
+impl Random {
+  // A number from 0 to n - 1.
+  fn below(self : &mut Random, n : i32) -> i32 {
+    self.state = self.state * 6364136223846793005u64 + 1442695040888963407u64;
+    return ((self.state >> 33u64) % (n as u64)) as i32;
+  }
+}
+
+// The answers that `checked` counts.
+const SAT : i32 = 0;
+const UNSAT : i32 = 1;
+const UNKNOWN : i32 = 2;
+const BAD : i32 = 3;
+// An UNSAT answer whose tree has a cut.
+const UNSAT_WITH_CUT : i32 = 4;
+// The places of the counts of branches and cuts.
+const BRANCHES : i32 = 5;
+const CUTS : i32 = 6;
+
+// The bounds that the test tries in place of a side with no bound.
+const FAR : i64 = 5i64;
+
+// The most steps of one `check` on a system with a side with no bound.
+const STEP_LIMIT : i64 = 300i64;
+
+fn q(n : i64) -> Rational {
+  return Rational::from_i64(n);
+}
+
+// The variables, their boxes and the constraints of one problem. `coeffs[c * vars + v]` is the
+// coefficient of variable `v` in constraint `c`. Bound `c` is `halves[c] / 2`. A variable without
+// a lower bound has `has_lo` false, and `lo` is -FAR. The upper side is the same.
+struct Problem {
+  vars : i32,
+  lo : Vec<i64>,
+  hi : Vec<i64>,
+  has_lo : Vec<bool>,
+  has_hi : Vec<bool>,
+  free : bool,
+  coeffs : Vec<i64>,
+  kinds : Vec<i32>,
+  halves : Vec<i64>,
+}
+
+fn random_problem(rng : &mut Random, free : bool) -> Problem {
+  let vars = 1 + rng.below(3);
+  let count = 1 + rng.below(5);
+  let mut p = Problem {
+    vars : vars, lo : Vec<i64>::new(), hi : Vec<i64>::new(), has_lo : Vec<bool>::new(), has_hi : Vec<bool>::new(), free : free, coeffs : Vec<i64>::new(), kinds : Vec<i32>::new(), halves : Vec<i64>::new()
+  };
+  for _v in 0..vars {
+    let lo = i64::from(rng.below(5) - 4);
+    let hi = lo + i64::from(rng.below(5));
+    let has_lo = !free || rng.below(2) == 0;
+    let has_hi = !free || rng.below(2) == 0;
+    p.lo.push(if has_lo {
+      lo
+    } else {
+      -FAR
+    });
+    p.hi.push(if has_hi {
+      hi
+    } else {
+      FAR
+    });
+    p.has_lo.push(has_lo);
+    p.has_hi.push(has_hi);
+  }
+  for _c in 0..count {
+    let mut any = false;
+    for _v in 0..vars {
+      let a = i64::from(rng.below(7) - 3);
+      if a != 0i64 {
+        any = true;
+      }
+      p.coeffs.push(a);
+    }
+    if !any {
+      let at = p.coeffs.len() - 1;
+      p.coeffs.set(at, 1i64);
+    }
+    p.kinds.push(rng.below(5));
+    p.halves.push(i64::from(rng.below(21) - 10));
+  }
+  return p;
+}
+
+fn bound(p : &Problem, c : i32) -> Rational {
+  return Rational::new(&BigInt::from_i64(p.halves.get(c)), &BigInt::from_i64(2i64));
+}
+
+// Whether `2 * sum kind halves` holds, for the doubled sum `twice` of constraint `c`.
+fn compares(kind : i32, twice : i64, halves : i64) -> bool {
+  if kind == LE {
+    return twice <= halves;
+  }
+  if kind == LT {
+    return twice < halves;
+  }
+  if kind == GE {
+    return twice >= halves;
+  }
+  if kind == GT {
+    return twice > halves;
+  }
+  return twice == halves;
+}
+
+// Whether an integer point from `lo` to `hi` keeps each constraint in `used`. Tries each point.
+fn has_solution(p : &Problem, used : &Vec<bool>) -> bool {
+  let mut total = 1i64;
+  for v in 0..p.vars {
+    total = total * (p.hi.get(v) - p.lo.get(v) + 1i64);
+  }
+  for point in 0i64..total {
+    let mut rest = point;
+    let mut values = Vec<i64>::new();
+    for v in 0..p.vars {
+      let width = p.hi.get(v) - p.lo.get(v) + 1i64;
+      values.push(p.lo.get(v) + rest % width);
+      rest = rest / width;
+    }
+    let mut all = true;
+    for c in 0..p.kinds.len() {
+      if used.get(c) {
+        let mut sum = 0i64;
+        for v in 0..p.vars {
+          sum = sum + p.coeffs.get(c * p.vars + v) * values.get(v);
+        }
+        if !compares(p.kinds.get(c), 2i64 * sum, p.halves.get(c)) {
+          all = false;
+        }
+      }
+    }
+    if all {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Whether the values of `s` are integers inside the bounds that keep each constraint in `used`.
+fn values_hold(s : &Simplex, p : &Problem, used : &Vec<bool>) -> bool {
+  for v in 0..p.vars {
+    let x = s.value(v);
+    if !x.is_integer() || (p.has_lo.get(v) && x.cmp(&q(p.lo.get(v))) == Ordering::Less) || (p.has_hi.get(v) && x.cmp(&q(p.hi.get(v))) == Ordering::Greater) {
+      return false;
+    }
+  }
+  for c in 0..p.kinds.len() {
+    if used.get(c) {
+      let mut sum = q(0i64);
+      for v in 0..p.vars {
+        sum = sum.add(&q(p.coeffs.get(c * p.vars + v)).mul(&s.value(v)));
+      }
+      let twice = sum.mul(&q(2i64));
+      if !twice.is_integer() {
+        return false;
+      }
+      let cmp = twice.cmp(&q(p.halves.get(c)));
+      let kind = p.kinds.get(c);
+      let holds = if kind == LE {
+        cmp != Ordering::Greater
+      } else if kind == LT {
+        cmp == Ordering::Less
+      } else if kind == GE {
+        cmp != Ordering::Less
+      } else if kind == GT {
+        cmp == Ordering::Greater
+      } else {
+        cmp == Ordering::Equal
+      };
+      if !holds {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// The largest `g` for which `a / g` and `b / g` are integers, or zero when both are zero.
+fn gcd_of(a : &Rational, b : &Rational) -> Rational {
+  let top = a.numerator().mul(&b.denominator()).gcd(&b.numerator().mul(&a.denominator()));
+  return Rational::new(&top, &a.denominator().mul(&b.denominator()));
+}
+
+// The bound of a side of `sum <= b`, `sum < b`, `sum >= b` or `sum > b`, as `check_tree` takes it.
+// Each variable is an integer, so `sum` takes only multiples of the GCD `g` of its coefficients,
+// and the bound is rounded to such a multiple: `sum < b` is `sum <= g * (ceil(b / g) - 1)`.
+fn rounded(sum : &Vec<Rational>, b : &Rational, upper : bool, strict : bool) -> Rational {
+  let mut g = q(0i64);
+  for v in 0..sum.len() {
+    g = gcd_of(&g, sum.get_ref(v));
+  }
+  if g.is_zero() {
+    g = q(1i64);
+  }
+  let n = b.div(&g);
+  let one = BigInt::from_i64(1i64);
+  let m = if upper && strict {
+    n.ceil().sub(&one)
+  } else if upper {
+    n.floor()
+  } else if strict {
+    n.floor().add(&one)
+  } else {
+    n.ceil()
+  };
+  return Rational::from_bigint(&m).mul(&g);
+}
+
+// The sum of constraint `c` over the variables.
+fn constraint_sum(p : &Problem, c : i32) -> Vec<Rational> {
+  let mut sum = Vec<Rational>::new();
+  for v in 0..p.vars {
+    sum.push(q(p.coeffs.get(c * p.vars + v)));
+  }
+  return sum;
+}
+
+// The sum of split node `n` over the variables. A row of the caller is the sum of its constraint.
+// An empty list means a term that names no variable of the caller.
+fn split_sum(s : &Simplex, p : &Problem, n : i32) -> Vec<Rational> {
+  let mut sum = Vec<Rational>::new();
+  for _v in 0..p.vars {
+    sum.push(q(0i64));
+  }
+  for i in 0..s.cert_terms(n) {
+    let u = s.cert_term_var(n, i);
+    let a = s.cert_term_coeff(n, i);
+    if u >= 0 && u < p.vars {
+      let next = sum.get_ref(u).add(&a);
+      sum.set(u, next);
+    } else if u >= p.vars && u < p.vars + p.kinds.len() {
+      let c = u - p.vars;
+      for v in 0..p.vars {
+        let next = sum.get_ref(v).add(&a.mul(&q(p.coeffs.get(c * p.vars + v))));
+        sum.set(v, next);
+      }
+    } else {
+      return Vec<Rational>::new();
+    }
+  }
+  return sum;
+}
+
+// Adds `w * (sum - b)` to `sums` and returns the new constant, for an upper bound `sum <= b`. A
+// lower bound `sum >= b` adds `w * (b - sum)`.
+fn add_bound(sums : &mut Vec<Rational>, constant : &Rational, sum : &Vec<Rational>, upper : bool, b : &Rational, w : &Rational) -> Rational {
+  let sign = if upper {
+    q(1i64)
+  } else {
+    q(-1i64)
+  };
+  for v in 0..sum.len() {
+    let next = sums.get_ref(v).add(&sign.mul(sum.get_ref(v)).mul(w));
+    sums.set(v, next);
+  }
+  return constant.sub(&sign.mul(b).mul(w));
+}
+
+// Whether node `n` of the tree of `s`, and each node under it, is valid. `side[m]` is 0 when the
+// path to `n` takes the child below of split node `m`, 1 for the child above, and -1 when `m` is
+// not on the path. `reached[m]` tells whether an earlier split has `m` as a child.
+fn node_holds(s : &Simplex, p : &Problem, used : &Vec<bool>, n : i32, side : &mut Vec<i32>, reached : &mut Vec<bool>) -> bool {
+  let count = p.kinds.len();
+  if !s.cert_is_leaf(n) {
+    let sum = split_sum(s, p, n);
+    if sum.len() != p.vars {
+      return false;
+    }
+    if s.cert_is_integer_split(n) {
+      // An integer bound, on a sum with integer coefficients.
+      let mut integer = s.cert_bound(n).is_integer();
+      for v in 0..p.vars {
+        if !sum.get_ref(v).is_integer() {
+          integer = false;
+        }
+      }
+      if !integer {
+        return false;
+      }
+    }
+    let below = s.cert_below(n);
+    let above = s.cert_above(n);
+    if below < 0 || above < 0 || below >= s.cert_nodes() || above >= s.cert_nodes() || reached.get(below) || reached.get(above) || below == above {
+      return false;
+    }
+    reached.set(below, true);
+    reached.set(above, true);
+    side.set(n, 0);
+    let first = node_holds(s, p, used, below, side, reached);
+    side.set(n, 1);
+    let second = node_holds(s, p, used, above, side, reached);
+    side.set(n, -1);
+    return first && second;
+  }
+  let mut sums = Vec<Rational>::new();
+  for _v in 0..p.vars {
+    sums.push(q(0i64));
+  }
+  let mut constant = q(0i64);
+  if s.cert_len(n) == 0 {
+    return false;
+  }
+  for i in 0..s.cert_len(n) {
+    let w = s.cert_weight(n, i);
+    let upper = s.cert_is_upper(n, i);
+    let r = s.cert_reason(n, i);
+    if w.signum() <= 0 {
+      return false;
+    }
+    if s.cert_is_branch(n, i) {
+      // The bound of split node `r`, which must be on the path, on the side that the path takes.
+      if r < 0 || r >= s.cert_nodes() || side.get(r) < 0 || upper != (side.get(r) == 0) {
+        return false;
+      }
+      let sum = split_sum(s, p, r);
+      let k = s.cert_bound(r);
+      let integer = s.cert_is_integer_split(r);
+      let b = if !upper && integer {
+        k.add(&q(1i64))
+      } else {
+        k
+      };
+      let strict = !upper && !integer;
+      constant = add_bound(&mut sums, &constant, &sum, upper, &rounded(&sum, &b, upper, strict), &w);
+    } else if r >= 0 && r < count {
+      let kind = p.kinds.get(r);
+      if !used.get(r) || (upper && (kind == GE || kind == GT)) || (!upper && (kind == LE || kind == LT)) {
+        return false;
+      }
+      let sum = constraint_sum(p, r);
+      let b = rounded(&sum, &bound(p, r), upper, kind == LT || kind == GT);
+      constant = add_bound(&mut sums, &constant, &sum, upper, &b, &w);
+    } else if r >= count && r < count + 2 * p.vars {
+      // Reason count + 2v is the lower end of the box of v, and count + 2v + 1 the upper end.
+      let v = (r - count) / 2;
+      let is_upper_end = (r - count) % 2 == 1;
+      if upper != is_upper_end || (upper && !p.has_hi.get(v)) || (!upper && !p.has_lo.get(v)) {
+        return false;
+      }
+      let mut sum = Vec<Rational>::new();
+      for u in 0..p.vars {
+        sum.push(q(if u == v {
+          1i64
+        } else {
+          0i64
+        }));
+      }
+      let b = if upper {
+        q(p.hi.get(v))
+      } else {
+        q(p.lo.get(v))
+      };
+      constant = add_bound(&mut sums, &constant, &sum, upper, &b, &w);
+    } else {
+      return false;
+    }
+  }
+  for v in 0..p.vars {
+    if !sums.get_ref(v).is_zero() {
+      return false;
+    }
+  }
+  // The weighted sum says `0 + constant <= 0`. Each bound is rounded, so none is strict.
+  return constant.signum() > 0;
+}
+
+fn tree_holds(s : &Simplex, p : &Problem, used : &Vec<bool>) -> bool {
+  let mut side = Vec<i32>::new();
+  let mut reached = Vec<bool>::new();
+  for _n in 0..s.cert_nodes() {
+    side.push(-1);
+    reached.push(false);
+  }
+  return s.cert_nodes() > 0 && node_holds(s, p, used, 0, &mut side, &mut reached);
+}
+
+// The answer of `s`, checked against what the test knows: SAT, UNSAT, UNKNOWN or BAD.
+fn checked(s : &mut Simplex, p : &Problem, used : &Vec<bool>) -> i32 {
+  let point = has_solution(p, used);
+  match s.check() {
+    Answer::Sat => {
+      if (point || p.free) && values_hold(s, p, used) {
+        return SAT;
+      }
+      return BAD;
+    },
+    Answer::Unsat => {
+      if point || !tree_holds(s, p, used) {
+        return BAD;
+      }
+      for n in 0..s.cert_nodes() {
+        if !s.cert_is_leaf(n) && !s.cert_is_integer_split(n) {
+          return UNSAT_WITH_CUT;
+        }
+      }
+      return UNSAT;
+    },
+    Answer::Unknown => {
+      if p.free {
+        return UNKNOWN;
+      }
+      return BAD;
+    }
+  }
+}
+
+// Solves `p` with its constraints added one at a time and removed again. Adds the count of each
+// answer to `answers`, and the number of branches and cuts.
+fn run(p : &Problem, cuts : bool, answers : &mut Vec<i64>) -> void {
+  let count = p.kinds.len();
+  let mut s = Simplex::new();
+  s.set_cuts(cuts);
+  if p.free {
+    s.set_step_limit(STEP_LIMIT);
+  }
+  for v in 0..p.vars {
+    let _x = s.new_int_var();
+    if p.has_lo.get(v) {
+      let _l = s.assert_lower(v, &q(p.lo.get(v)), false, count + 2 * v);
+    }
+    if p.has_hi.get(v) {
+      let _u = s.assert_upper(v, &q(p.hi.get(v)), false, count + 2 * v + 1);
+    }
+  }
+  let mut rows = Vec<i32>::new();
+  for c in 0..count {
+    let mut vars = Vec<i32>::new();
+    let mut coeffs = Vec<Rational>::new();
+    for v in 0..p.vars {
+      let a = p.coeffs.get(c * p.vars + v);
+      if a != 0i64 {
+        vars.push(v);
+        coeffs.push(q(a));
+      }
+    }
+    rows.push(s.add_row(&vars, &coeffs));
+  }
+  let mut used = Vec<bool>::new();
+  for _c in 0..count {
+    used.push(false);
+  }
+  for c in 0..count {
+    s.push();
+    used.set(c, true);
+    let row = rows.get(c);
+    let kind = p.kinds.get(c);
+    let b = bound(p, c);
+    if kind == LE || kind == LT || kind == EQ {
+      let _up = s.assert_upper(row, &b, kind == LT, c);
+    }
+    if kind == GE || kind == GT || kind == EQ {
+      let _low = s.assert_lower(row, &b, kind == GT, c);
+    }
+    let a = checked(&mut s, p, &used);
+    answers.set(a, answers.get(a) + 1i64);
+  }
+  // Remove the scopes, newest first, and check again after each.
+  for c in 0..count {
+    let top = count - 1 - c;
+    s.pop();
+    used.set(top, false);
+    let a = checked(&mut s, p, &used);
+    answers.set(a, answers.get(a) + 1i64);
+  }
+  answers.set(BRANCHES, answers.get(BRANCHES) + s.num_branches());
+  answers.set(CUTS, answers.get(CUTS) + s.num_cuts());
+}
+
+fn no_answers() -> Vec<i64> {
+  let mut answers = Vec<i64>::new();
+  for _i in 0..7 {
+    answers.push(0i64);
+  }
+  return answers;
+}
+
+fn main() -> i32 {
+  let mut rng = Random {
+    state : 2024u64
+  };
+  let mut sat_count = 0;
+  let mut unsat_count = 0;
+  let mut boxes = no_answers();
+  for _trial in 0..300 {
+    let p = random_problem(&mut rng, false);
+    run(&p, true, &mut boxes);
+    let mut all = Vec<bool>::new();
+    for _c in 0..p.kinds.len() {
+      all.push(true);
+    }
+    if has_solution(&p, &all) {
+      sat_count += 1;
+    } else {
+      unsat_count += 1;
+    }
+  }
+  println!("boxes: sat={} unsat={} bad={} branches={} cuts={} unsat_with_cut={}", sat_count, unsat_count, boxes.get(BAD), boxes.get(BRANCHES), boxes.get(CUTS), boxes.get(UNSAT_WITH_CUT));
+  let mut with_cuts = no_answers();
+  let mut without_cuts = no_answers();
+  for _trial in 0..300 {
+    let p = random_problem(&mut rng, true);
+    run(&p, true, &mut with_cuts);
+    run(&p, false, &mut without_cuts);
+  }
+  println!("free, with cuts: sat={} unsat={} unsat_with_cut={} unknown={} bad={}", with_cuts.get(SAT), with_cuts.get(UNSAT), with_cuts.get(UNSAT_WITH_CUT), with_cuts.get(UNKNOWN), with_cuts.get(BAD));
+  println!("free, without cuts: sat={} unsat={} unknown={} bad={}", without_cuts.get(SAT), without_cuts.get(UNSAT), without_cuts.get(UNKNOWN), without_cuts.get(BAD));
+  return 0;
+}

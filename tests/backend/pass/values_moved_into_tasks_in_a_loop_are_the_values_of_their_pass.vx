@@ -1,0 +1,234 @@
+//===- values_moved_into_tasks_in_a_loop_are_the_values_of_their_pass.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// In each pass of a loop, a `spawn` starts a task that takes a local of that pass. Each task must
+// see the value of its own pass, also when the loop gives the local a new value before the task
+// runs. Each task sends `1000 * pass + value` on a channel, and the main code prints the values
+// in the order of the passes.
+//
+// - `receiver_per_pass`: each task moves the `Receiver` of its own channel.
+// - `struct_with_a_sender`: each task moves a struct that holds a `Sender` and an `id`.
+// - `sender_two_fields_deep`: the `Sender` is in a struct in a struct.
+// - `one_field_moved`: each task moves one field of a struct and reads another.
+// - `copy_struct_read_by_field`: each task reads one field of a `Copy` struct.
+// - `borrow_joined_in_the_same_pass`: each task writes a field of a struct of its pass, and the
+//   pass joins the task. The task must write the struct itself, not a copy, so the main code
+//   then reads the value that the task wrote.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: env VX_TASK_RUNTIME=threads vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: env VX_TASK_RUNTIME=shared vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: env VX_TASK_SEED=1 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: env VX_TASK_SEED=2 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}receiver_per_pass: pass 0 got 100{{$}}
+// CHECK-NEXT: {{^}}receiver_per_pass: pass 1 got 101{{$}}
+// CHECK-NEXT: {{^}}receiver_per_pass: pass 2 got 102{{$}}
+// CHECK-NEXT: {{^}}struct_with_a_sender: pass 0 got 0{{$}}
+// CHECK-NEXT: {{^}}struct_with_a_sender: pass 1 got 1{{$}}
+// CHECK-NEXT: {{^}}struct_with_a_sender: pass 2 got 2{{$}}
+// CHECK-NEXT: {{^}}sender_two_fields_deep: pass 0 got 0{{$}}
+// CHECK-NEXT: {{^}}sender_two_fields_deep: pass 1 got 1{{$}}
+// CHECK-NEXT: {{^}}sender_two_fields_deep: pass 2 got 2{{$}}
+// CHECK-NEXT: {{^}}one_field_moved: pass 0 got 200{{$}}
+// CHECK-NEXT: {{^}}one_field_moved: pass 1 got 201{{$}}
+// CHECK-NEXT: {{^}}one_field_moved: pass 2 got 202{{$}}
+// CHECK-NEXT: {{^}}copy_struct_read_by_field: pass 0 got 0{{$}}
+// CHECK-NEXT: {{^}}copy_struct_read_by_field: pass 1 got 1{{$}}
+// CHECK-NEXT: {{^}}copy_struct_read_by_field: pass 2 got 2{{$}}
+// CHECK-NEXT: {{^}}borrow_joined_in_the_same_pass: pass 0 got 100{{$}}
+// CHECK-NEXT: {{^}}borrow_joined_in_the_same_pass: pass 1 got 101{{$}}
+// CHECK-NEXT: {{^}}borrow_joined_in_the_same_pass: pass 2 got 102{{$}}
+
+import std::sync::channel;
+import std::vec;
+
+// The number of passes of each loop.
+const PASSES : i64 = 3;
+
+fn send(tx : &Sender<i64>, value : i64) -> void {
+  match tx.send(value) {
+    Result<void, SendError<i64>>::Ok() => {}
+    Result<void, SendError<i64>>::Err(_e) => {
+      println!("a send failed");
+    }
+  }
+}
+
+fn receive(rx : &Receiver<i64>) -> i64 {
+  match rx.recv() {
+    Result<i64, RecvError>::Ok(v) => {
+      return v;
+    }
+    Result<i64, RecvError>::Err(_e) => {
+      return -1;
+    }
+  }
+}
+
+// Receives one `1000 * pass + value` for each pass, and prints the values in the order of the
+// passes.
+fn print_by_pass(name : *const i8, rx : &Receiver<i64>) -> void {
+  let mut got : Vec<i64> = Vec::new();
+  for _p in 0i64..PASSES {
+    got.push(-1i64);
+  }
+  for _k in 0i64..PASSES {
+    let r = receive(rx);
+    got.set((r / 1000i64) as i32, r % 1000i64);
+  }
+  for p in 0i64..PASSES {
+    println!("{}: pass {} got {}", name, p, got.get(p as i32));
+  }
+}
+
+fn read_own_channel(pass : i64, rx : Receiver<i64>, out : Sender<i64>) -> void {
+  send(&out, 1000i64 * pass + receive(&rx));
+}
+
+fn receiver_per_pass() -> void {
+  let (out, results) = channel<i64>(8);
+  tasks {
+    for i in 0i64..PASSES {
+      let (tx, rx) = channel<i64>(1);
+      send(&tx, 100i64 + i);
+      let out_of_pass = out.clone();
+      spawn {
+        read_own_channel(i, rx, out_of_pass);
+      };
+    }
+  };
+  print_by_pass("receiver_per_pass", &results);
+}
+
+struct WithSender {
+  id : i64,
+  tx : Sender<i64>,
+}
+
+fn send_id(pass : i64, w : WithSender) -> void {
+  send(&w.tx, 1000i64 * pass + w.id);
+}
+
+fn struct_with_a_sender() -> void {
+  let (out, results) = channel<i64>(8);
+  tasks {
+    for i in 0i64..PASSES {
+      let w = WithSender {
+        id: i, tx: out.clone()
+      };
+      spawn {
+        send_id(i, w);
+      };
+    }
+  };
+  print_by_pass("struct_with_a_sender", &results);
+}
+
+struct Outer {
+  inner : WithSender,
+}
+
+fn send_inner_id(pass : i64, o : Outer) -> void {
+  send_id(pass, o.inner);
+}
+
+fn sender_two_fields_deep() -> void {
+  let (out, results) = channel<i64>(8);
+  tasks {
+    for i in 0i64..PASSES {
+      let o = Outer {
+        inner: WithSender {
+          id: i, tx: out.clone()
+        }
+      };
+      spawn {
+        send_inner_id(i, o);
+      };
+    }
+  };
+  print_by_pass("sender_two_fields_deep", &results);
+}
+
+struct WithReceiver {
+  id : i64,
+  rx : Receiver<i64>,
+}
+
+fn send_from_channel(pass : i64, rx : Receiver<i64>, out : &Sender<i64>) -> void {
+  send(out, 1000i64 * pass + receive(&rx));
+}
+
+fn one_field_moved() -> void {
+  let (out, results) = channel<i64>(8);
+  tasks {
+    for i in 0i64..PASSES {
+      let (tx, rx) = channel<i64>(1);
+      send(&tx, 200i64 + i);
+      let w = WithReceiver {
+        id: i, rx: rx
+      };
+      let out_of_pass = out.clone();
+      spawn {
+        send_from_channel(w.id, w.rx, &out_of_pass);
+      };
+    }
+  };
+  print_by_pass("one_field_moved", &results);
+}
+
+struct Point {
+  id : i64,
+  y : i64,
+}
+
+impl Copy for Point {}
+
+fn copy_struct_read_by_field() -> void {
+  let (out, results) = channel<i64>(8);
+  tasks {
+    for i in 0i64..PASSES {
+      let p = Point {
+        id: i, y: 0i64
+      };
+      let out_of_pass = out.clone();
+      spawn {
+        send(&out_of_pass, 1000i64 * i + p.id + p.y);
+      };
+    }
+  };
+  print_by_pass("copy_struct_read_by_field", &results);
+}
+
+struct Counter {
+  n : i64,
+}
+
+fn borrow_joined_in_the_same_pass() -> void {
+  tasks {
+    for i in 0i64..PASSES {
+      let mut c = Counter {
+        n: i
+      };
+      let h = spawn {
+        c.n = c.n + 100i64;
+      };
+      h.join();
+      println!("borrow_joined_in_the_same_pass: pass {} got {}", i, c.n);
+    }
+  };
+}
+
+fn main() -> i32 {
+  receiver_per_pass();
+  struct_with_a_sender();
+  sender_two_fields_deep();
+  one_field_moved();
+  copy_struct_read_by_field();
+  borrow_joined_in_the_same_pass();
+  return 0;
+}

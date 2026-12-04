@@ -1,0 +1,64 @@
+//===- book_smt_bit_vectors.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A program of the book chapter on SAT (www/book/src/sat-solving.md): SMT-LIB queries on
+// bit-vectors. The solver factors 143, proves an identity of `|`, `&` and `+` for each pair of
+// 32-bit numbers, and finds numbers for which `x + y` and `x ^ y` differ.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}sat{{$}}
+// CHECK-NEXT: {{^}}((x #x000b){{$}}
+// CHECK-NEXT: {{^}} (y #x000d)){{$}}
+// CHECK-NEXT: {{^}}unsat{{$}}
+// CHECK-NEXT: {{^}}sat{{$}}
+// CHECK-NEXT: {{^}}((a #x40000000){{$}}
+// CHECK-NEXT: {{^}} (b #xfffffffe)){{$}}
+
+// ANCHOR: program
+import std::algo::smt;
+import std::string;
+import std::vec;
+
+// Runs the SMT-LIB commands of `text`, and prints the answers.
+fn run(s : &mut Session, text : &String) -> void {
+  let mut out = String::new();
+  s.run(&text.to_bytes(), &mut out);
+  print!("{}", out);
+}
+
+fn main() -> i32 {
+  let mut s = Session::new();
+  // Two numbers above 1 whose product is 143. Below 256, the 16-bit product cannot wrap.
+  let factor = String::from_literal("(set-logic QF_BV)
+(declare-const x (_ BitVec 16))
+(declare-const y (_ BitVec 16))
+(push 1)
+(assert (= (bvmul x y) #x008f))
+(assert (bvugt x #x0001))
+(assert (bvult x y))
+(assert (bvult y #x0100))
+(check-sat)
+(get-value (x y))
+(pop 1)");
+  run(&mut s, &factor);
+  // To prove a fact for each value, ask for a value where it is false. `unsat` means none exists.
+  let identities = String::from_literal("(declare-const a (_ BitVec 32))
+(declare-const b (_ BitVec 32))
+(push 1)
+(assert (not (= (bvadd a b) (bvadd (bvor a b) (bvand a b)))))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (not (= (bvadd a b) (bvxor a b))))
+(check-sat)
+(get-value (a b))
+(pop 1)");
+  run(&mut s, &identities);
+  return 0;
+}
+// ANCHOR_END: program

@@ -23,7 +23,7 @@ struct Step {
 }
 
 impl TypeChecker<'_> {
-    /// E3070 for each struct or enum that holds itself by value, through its own fields, other
+    /// E3075 for each struct or enum that holds itself by value, through its own fields, other
     /// structs, enum variants or generic instances such as `Option<Node>`. A generic type, such
     /// as `List<T>`, is checked with its own parameters as its arguments.
     pub fn check_types_have_a_size(&mut self) {
@@ -82,7 +82,7 @@ impl TypeChecker<'_> {
                 .collect();
             self.errors.point_at(place, &outside);
             self.errors.error_with_code(
-                crate::diagnostic::DiagnosticCode::E3070,
+                crate::diagnostic::DiagnosticCode::E3075,
                 format!(
                     "`{name}` holds itself by value, so its size is infinite: {}. Hold the value \
                      through a pointer, for example `Box<{name}>`",

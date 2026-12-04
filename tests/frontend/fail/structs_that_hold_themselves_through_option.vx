@@ -12,9 +12,9 @@
 //
 // RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 // RUN: not vxc -j 2 %s 2>&1 | FileCheck %s --implicit-check-not=Error
-// CHECK: Error[E3070] at {{.*}}structs_that_hold_themselves_through_option.vx:22:8: `Node` holds itself by value, so its size is infinite: field `next` of `Node` holds `Option<Node>`, variant `Some` of `Option<Node>` holds `Node`. Hold the value through a pointer, for example `Box<Node>`
-// CHECK: Error[E3070] at {{.*}}structs_that_hold_themselves_through_option.vx:26:8: `A` holds itself by value, so its size is infinite: field `b` of `A` holds `Option<B>`, variant `Some` of `Option<B>` holds `B`, field `a` of `B` holds `A`. Hold the value through a pointer, for example `Box<A>`
-// CHECK: Error[E3070] at {{.*}}structs_that_hold_themselves_through_option.vx:33:8: `List<T>` holds itself by value, so its size is infinite: field `tail` of `List<T>` holds `Option<List<T>>`, variant `Some` of `Option<List<T>>` holds `List<T>`. Hold the value through a pointer, for example `Box<List<T>>`
+// CHECK: Error[E3075] at {{.*}}structs_that_hold_themselves_through_option.vx:22:8: `Node` holds itself by value, so its size is infinite: field `next` of `Node` holds `Option<Node>`, variant `Some` of `Option<Node>` holds `Node`. Hold the value through a pointer, for example `Box<Node>`
+// CHECK: Error[E3075] at {{.*}}structs_that_hold_themselves_through_option.vx:26:8: `A` holds itself by value, so its size is infinite: field `b` of `A` holds `Option<B>`, variant `Some` of `Option<B>` holds `B`, field `a` of `B` holds `A`. Hold the value through a pointer, for example `Box<A>`
+// CHECK: Error[E3075] at {{.*}}structs_that_hold_themselves_through_option.vx:33:8: `List<T>` holds itself by value, so its size is infinite: field `tail` of `List<T>` holds `Option<List<T>>`, variant `Some` of `Option<List<T>>` holds `List<T>`. Hold the value through a pointer, for example `Box<List<T>>`
 
 import core::option;
 import core::result;
