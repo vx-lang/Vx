@@ -1697,3 +1697,118 @@ fn pattern_binds(p: &crate::syntax::Pattern, name: &str) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::syntax::{visit_exprs, Expr};
+
+    /// Checks the function `main` of `src`, and gives the names that its tasks take at their
+    /// `spawn`: the names that the task moves or copies.
+    fn names_taken_at_spawn(src: &str) -> Vec<String> {
+        let mut lexer = crate::lexer::Lexer::new(src);
+        let tokens = lexer.tokenize();
+        let mut parser = crate::parser::Parser::new(&tokens, src);
+        let mut program = parser.parse().expect("the program parses");
+        program.module_path = "crate::t".into();
+        let mut modules = vec![program];
+        let symbol_map = crate::resolver::build_symbol_map(&modules);
+        modules[0].resolve_names(&symbol_map, &[]);
+        let env_modules = modules.clone();
+        let env = crate::hir::GlobalAstEnv::build(&env_modules);
+        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
+            crate::session::GlobalSession::new(1),
+        ));
+        let mut checker = crate::hir::TypeChecker::new(&env, &mut worker);
+        let main = modules[0]
+            .functions
+            .iter_mut()
+            .find(|f| f.name.as_ref() == "main")
+            .expect("the program has a `main`");
+        checker.check_function(main);
+        assert!(
+            checker.errors.is_empty(),
+            "the program has errors: {:?}",
+            checker.errors
+        );
+        let mut names = Vec::new();
+        visit_exprs(&main.body, &mut |e| {
+            if let Expr::UnsafeBlock(block) = e {
+                names.extend(block.takes.iter().map(|n| n.to_string()));
+            }
+        });
+        names.sort();
+        names
+    }
+
+    const TYPES: &str = "
+        struct Holder { id : i64 }
+        struct Point { x : i64 }
+        impl Copy for Point {}
+        fn take(h : Holder) -> void {}
+        fn show(n : i64) -> void {}
+    ";
+
+    #[test]
+    fn a_task_takes_a_variable_that_it_moves() {
+        let src = format!(
+            "{TYPES}
+            fn main() -> i32 {{
+              let h = Holder {{ id: 1 }};
+              tasks {{
+                spawn {{ take(h); }};
+              }};
+              return 0;
+            }}"
+        );
+        assert_eq!(names_taken_at_spawn(&src), ["h"]);
+    }
+
+    #[test]
+    fn a_task_takes_a_copy_value_that_it_only_reads() {
+        let src = format!(
+            "{TYPES}
+            fn main() -> i32 {{
+              let p = Point {{ x: 1 }};
+              let n : i64 = 2;
+              tasks {{
+                spawn {{ show(p.x + n); }};
+              }};
+              return 0;
+            }}"
+        );
+        assert_eq!(names_taken_at_spawn(&src), ["n", "p"]);
+    }
+
+    #[test]
+    fn a_task_does_not_take_a_variable_that_it_writes() {
+        let src = format!(
+            "{TYPES}
+            fn main() -> i32 {{
+              let mut h = Holder {{ id: 1 }};
+              tasks {{
+                let t = spawn {{ h.id = h.id + 1; }};
+                t.join();
+              }};
+              show(h.id);
+              return 0;
+            }}"
+        );
+        assert_eq!(names_taken_at_spawn(&src), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_task_does_not_take_a_reference_that_it_copies() {
+        let src = format!(
+            "{TYPES}
+            fn main() -> i32 {{
+              let h = Holder {{ id: 1 }};
+              let r = &h;
+              tasks {{
+                spawn {{ show(r.id); }};
+              }};
+              return 0;
+            }}"
+        );
+        assert_eq!(names_taken_at_spawn(&src), Vec::<String>::new());
+    }
+}
