@@ -6,8 +6,8 @@ The tracking issue is #4505. It splits this plan into steps.
 
 **How to read this document.** Part 4 is the specification of `vxlc`. Parts 1 to 3 record the
 discussion that led to it, and some of their facts are wrong. An agent that works on `vxlc` reads
-Part 4 and the issue of its step. The Corrections section below records what changed since the
-first version, and why.
+Part 4 and the issue of its step. If the issue disagrees with Part 4, Part 4 is correct. The
+Corrections section below records what changed since the first version, and why.
 
 ______________________________________________________________________
 
@@ -23,6 +23,9 @@ first text, apart from small fixes.
    Section 6.1 shows the layout. The first version showed a repository of its own.
 1. The compiler is `vxlc`, the Vx Lean compiler. The first version called it `lean2vx`, and its
    Lean module directory `Lean2Vx/`. The directory is now `Vxlc/`.
+1. `vxlc Main.lean -o main` builds a program in one command: Lean, then Vx, MLIR, LLVM and a
+   binary. `vxlc` calls `vxc` for the steps after Vx. `vxlc --emit-vx Main.lean -o DIR` stops
+   after the Vx source. The first version ran `vxc` as a separate step.
 
 ### Facts about Vx
 
@@ -45,8 +48,9 @@ The source of each fact is `main` at 88fd94cf6.
    `--no-trusted-code NAME` refuses `unsafe` code in a package that `--package NAME=DIR` gives.
    So `lean_trusted`, the rest of `lean_core` and the generated code must be separate packages.
 1. Vx has scoped tasks (#1860): each task ends before its `tasks` block ends. A Lean `Task` can
-   outlive the function that made it. So section 5 needs a pool of worker tasks that `main`
-   starts.
+   outlive the function that made it. This correction first gave section 5 a pool of worker
+   tasks that `main` starts. Section 5.4 replaces the pool: each Lean task is its own Vx task,
+   which a spawner in `main` starts.
 1. A Vx closure that captures a variable cannot leave the function that made it (#847). Vx has no
    trait objects. So section 4.2 needs its closure enums.
 1. The first version named vxc v0.0.2. `Cargo.toml` says v0.0.6. The rules do not name a version,
@@ -95,11 +99,12 @@ Lean v4.35.0 sources confirmed the points about `IO`, `Int` division, shifts, `F
    form. Each generic `T` that the code clones also needs a `T : Clone` bound.
 1. A safe `get_verified` is unsound, because any safe caller can pass a bad index. A Lean proof
    does not protect it: `sorry`, a false axiom or `implemented_by` with an `unsafe def` reach
-   Lean's unchecked read with a false bound. See decision 2.
+   Lean's unchecked read with a false bound. See decision 2 in the section "Decisions" below.
 1. An `impl` of a trait on a `core` or `std` type must be `extern impl` (E3066). `--audit` lists
    it as trusted code.
-1. Vx has no `Any` and no `TypeId`. A `DynVal` heap handle needs an unsafe cast and a tag that
-   `vxlc` assigns. That code goes in `lean_trusted`.
+1. Vx has no `Any` and no `TypeId`. So a `DynVal` that is an opaque heap handle needs an unsafe
+   cast and a tag that `vxlc` assigns. The third review replaced this design. `DynVal` is now a
+   generated enum, and it needs no `unsafe` code (section 3.4).
 1. Lean turns only self tail calls into loops. Compiled Lean overflowed the stack for mutual
    `isEven`/`isOdd` at 10^8, and `lean --run` overflowed at 10^7. So the test runner cannot
    compare that case. `vxlc` merges each group of functions that tail-call each other into one
@@ -113,9 +118,10 @@ Lean v4.35.0 sources confirmed the points about `IO`, `Int` division, shifts, `F
    reuse still covers red-black trees, because their rebalancing reuses node cells as node cells.
 1. A Vx `spawn` must be inside a `tasks` block (E3056). A task handle cannot be stored, returned
    or passed (E3057). Vx has an M:N runtime (`VX_TASK_RUNTIME=shared`), channels and
-   `std::sync::oneshot`. See decision 5.
+   `std::sync::oneshot`. See decision 5 in the section "Decisions" below.
 1. A `Shared<T>` with a count that is not atomic must not be `Send`. `mark_mt` makes the count
-   atomic at run time, and a static check cannot see that change. See decision 3.
+   atomic at run time, and a static check cannot see that change. See decision 3 in the section
+   "Decisions" below.
 1. Neither side is free of C. Every Vx program links libc (`malloc` and `free`) and the Vx
    runtime library. Every Lean program links libuv and GMP. In this document,
    "zero-C-dependency" means only that the generated code does not link Lean's C runtime.
@@ -431,9 +437,14 @@ some of their facts are wrong. If Parts 1 to 3 disagree with Part 4, Part 4 is c
 Corrections section at the start of the document says what changed, and why. An agent that works
 on `vxlc` reads Part 4 and the issue of its step (#4505). It does not read Parts 1 to 3.
 
+The issues of the steps were written before the reviews of this plan, and some of them still
+describe an older design. If an issue disagrees with Part 4, Part 4 is correct. A comment on each
+such issue lists the differences.
+
 `vxlc` is a Lean 4 program in `frontends/lean/`. It reads each function of a Lean program at the
 end of Lean's mono phase. It writes safe Vx source for the whole program, and `vxc` compiles that
-source for the CPU. The program does not link Lean's C runtime. It still links libc and the Vx
+source for the CPU. `vxlc` calls `vxc` itself, so `vxlc Main.lean -o main` builds the program in
+one command. `vxlc --emit-vx` stops after the Vx source. The program does not link Lean's C runtime. It still links libc and the Vx
 runtime library, as every Vx program does. A Vx runtime, `lean_core`, replaces Lean's C runtime.
 Only its small package `lean_trusted` holds `unsafe` code.
 
@@ -869,8 +880,10 @@ directly or through a call. It finds those functions by reachability over the ca
 (`Init/System/IO.lean`). At the mono phase, the world is an `lcVoid` parameter. Pass 9 replaces it
 with `io: &LeanIo`, which holds the rights from `Root` that the program uses.
 
-- It is `&`, not `&mut`. `File::open` takes `&Files`, and a `&mut` could not go to two tasks at
-  once.
+- It is `&`, not `&mut`, because a `&mut` could not go to two tasks at once. `File::open` takes
+  `&Files`. But `Stdin::read*`, `Stdout::write_all` and `Stderr::write_all` take `&mut`
+  (`stdlib/std/io.vx`). So `LeanIo` holds each of the three streams in a `std::sync::Mutex`, and
+  `lean_core/io.vx` locks the stream for each read or write.
 - The type `IO α` does not say which right a function uses. So `LeanIo` holds all of them.
 - The result of an `EST` step, a value or an `IO.Error`, becomes
   `enum IoResult<T> { Ok(T), Err(IoError) }`.
@@ -905,8 +918,8 @@ the generated code and `lean_core` with `--no-trusted-code`. **The generated cod
 - **An allocation counter**, for the tests of #4512 and #4515.
 
 An `impl` of a trait on a `core` or `std` type must be `extern impl` (E3066), and `--audit` lists
-it as trusted code. So `lean_core` writes conversions such as `u64` to `DynVal` as free
-functions.
+it as trusted code. So the conversions such as `u64` to `DynVal` are free functions. `vxlc`
+generates them with `DynVal` for each program (section 3.4), so `lean_core` has none.
 
 #### 5.3 Lean's `@[extern]` Functions
 
@@ -1002,9 +1015,14 @@ frontends/lean/
 |-- AGENTS.md                        # Rules for this frontend (section 6.2); agents/AGENTS.md still applies
 |-- lakefile.toml                    # The Lake package vxlc (M6 may change it to lakefile.lean)
 |-- lean-toolchain                   # leanprover/lean4:v4.35.0, the pin of formal/memory_model/lean
+|-- Main.lean                        # The command `vxlc`
+|-- FixtureMain.lean                 # `vxlc-fixture`: builds a syntax tree written by hand, until M1A'
+|-- SyntaxSamplesMain.lean           # Prints a sample of each syntax tree node, for syntax_check.py
 |-- Vxlc/
-|   |-- Driver.lean                  # The command `vxlc`
-|   |-- Config.lean                  # Flags, names of generated items, error codes
+|   |-- Cli.lean                     # The command line
+|   |-- Build.lean                   # Writes the Vx, runs vx-format and vxc, and links the program
+|   |-- Fixtures.lean                # The syntax trees written by hand
+|   |-- SyntaxSamples.lean           # The samples for syntax_check.py
 |   |-- IR/
 |   |   |-- TypedLCNF.lean           # Mono code with concrete types, borrows, counts and reuse
 |   |   +-- VxAST.lean               # A syntax tree for the Vx that vxlc generates
@@ -1036,7 +1054,9 @@ frontends/lean/
 |       +-- task.vx                  # Task<T>, Promise<T> and the spawner
 +-- tests/
     |-- diff_runner.py               # Compares each program built by Lean's C backend and by vxlc
+    |-- syntax_check.py              # Checks that vxc parses each sample of the syntax tree
     +-- corpus/
+        |-- m0_runner/
         |-- m1_scalars/
         |-- m2_adts_generics/
         |-- m3_perceus_closures/
@@ -1068,10 +1088,11 @@ Put these rules in `frontends/lean/AGENTS.md` before an agent starts. Do not rep
    - It builds each test with Lean's C backend: `lean -c` and `leanc -O3 -DNDEBUG`, or a Lake
      executable, with `LEAN_BACKTRACE=0`. `lean --run` is Lean's interpreter, so it is not the
      reference.
-   - It builds each test with `vxlc` and `vxc -c -O2`, and runs the program. `vxc --run` gives
-     the exit status 1 for any result that is not 0.
+   - It builds each test with `vxlc -O2`, which calls `vxc`, and runs the program. It does not
+     use `vxc --run`, which gives the exit status 1 for any result that is not 0.
    - It compares stdout, stderr and the exit code.
-   - A test with no Lean reference runs only the Vx program, and compares with a file.
+   - A test with no Lean reference runs only the Vx program, and compares with a file. M1A' adds
+     this mode to the runner, for the `isEven` and `isOdd` test.
 1. **The same input gives the same output.** Sort the generated declarations, closure variants
    and `LeanGlobals` fields by the mangled Lean name. vxc already gives the same MLIR for `-j 1`,
    `-j 4` and `-j 16`. Sorting keeps the generated Vx the same, so that diffs stay small.
@@ -1081,7 +1102,7 @@ Put these rules in `frontends/lean/AGENTS.md` before an agent starts. Do not rep
 | Milestone | Scope | Issue | Files | Est. lines | Order |
 |---|---|---|---|---|---|
 | **M0** | Package, `VxAST`, printer, test runner, CI | #4507 | `lakefile.toml`, `VxAST.lean`, `PrintVx.lean`, `diff_runner.py` | ~900 | First |
-| **M1A** | Load mono code, scalars, plain structures and enums | #4508 | `Driver.lean`, `TypedLCNF.lean` | ~900 | After M0 |
+| **M1A** | Load mono code, scalars, plain structures and enums | #4508 | `Main.lean`, `TypedLCNF.lean` | ~900 | After M0 |
 | **M1A'** | Join points and tail calls | #4509 | `StructureCFG.lean` | ~500 | After M1A |
 | **M1B** | `lean_trusted` and `prim.vx` | #4510 | `runtime/lean_trusted/`, `prim.vx` | ~550 | After M0 |
 | **M2** | Specialization, recursive types, `DynVal` | #4511 | `Specialize.lean`, layout in `PrintVx.lean` | ~1,100 | After M1A, M1A' and M1B |
@@ -1099,8 +1120,8 @@ Put these rules in `frontends/lean/AGENTS.md` before an agent starts. Do not rep
 ##### M0: Package, Syntax Tree and Test Runner (#4507)
 
 - **Task:** Make the Lake package `vxlc` in `frontends/lean/`. Write `IR/VxAST.lean`, a syntax tree
-  for the Vx that `vxlc` generates, and `Emit/PrintVx.lean`, which prints it and runs
-  `vx-format`. Write `tests/diff_runner.py` as rule 5 of section 6.2 says. Add the CI workflow.
+  for the Vx that `vxlc` generates, and `Emit/PrintVx.lean`, which prints it. `Build.lean` runs
+  `vx-format` and `vxc`. Write `tests/diff_runner.py` as rule 5 of section 6.2 says. Add the CI workflow.
 - **Gate:** A hand-built syntax tree for an iterative Fibonacci on `u64` prints as Vx, compiles,
   and gives the same output as the Lean program in the runner. A Vx program that prints a
   different number makes the runner fail.
