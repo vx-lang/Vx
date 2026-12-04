@@ -1163,7 +1163,8 @@ impl CompilerDriver {
                 e
             )
         })?;
-        let meta = crate::metadata::VxMetadata::load_from_buffer(&buf);
+        let meta = crate::metadata::VxMetadata::load_from_buffer(&buf)
+            .map_err(|e| format!("{} is not a valid interface: {}", path.display(), e))?;
         Ok(Some(meta.interface_data.to_vec()))
     }
 

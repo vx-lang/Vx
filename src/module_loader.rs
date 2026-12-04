@@ -28,6 +28,8 @@ pub enum ModuleError {
     /// The error names its file and position itself.
     Parse(crate::error::Error),
     Resolution(String),
+    /// A `.vxlib` was found for an import, but it is not a valid interface.
+    InvalidInterface(String, String),
 }
 
 impl std::fmt::Display for ModuleError {
@@ -36,6 +38,9 @@ impl std::fmt::Display for ModuleError {
             ModuleError::IO(file, err) => write!(f, "Failed to open file '{}': {}", file, err),
             ModuleError::Parse(err) => write!(f, "{}", err),
             ModuleError::Resolution(err) => write!(f, "Resolution error: {}", err),
+            ModuleError::InvalidInterface(file, err) => {
+                write!(f, "{} is not a valid interface: {}", file, err)
+            }
         }
     }
 }
@@ -318,7 +323,9 @@ impl ModuleLoader {
         if let Some(artifact) = self.resolve_artifact_path(path) {
             let buf = fs::read(&artifact)
                 .map_err(|e| ModuleError::IO(artifact.to_string_lossy().into_owned(), e))?;
-            let meta = crate::metadata::VxMetadata::load_from_buffer(&buf);
+            let meta = crate::metadata::VxMetadata::load_from_buffer(&buf).map_err(|e| {
+                ModuleError::InvalidInterface(artifact.to_string_lossy().into_owned(), e)
+            })?;
             return Ok(Resolved::Interface(meta.interface_data.to_vec()));
         }
         match self.resolve_module_path(path) {
@@ -677,5 +684,42 @@ mod tests {
         let expected = vec![Some(Symbol::from(root.as_str())); 2];
         assert_eq!(files(recursive.into_programs().unwrap()), expected);
         assert_eq!(files(from_load_all), expected);
+    }
+
+    /// An empty `.vxlib` beside a module is preferred over the `.vx` file, and used to
+    /// panic in `gid.rs` while reading a length it did not have (#4600). The error names
+    /// the `.vxlib` and says it is not a valid interface.
+    #[test]
+    fn an_empty_vxlib_beside_a_module_is_an_error() {
+        let dir = scratch_dir("empty_vxlib");
+        fs::create_dir_all(dir.join("d")).unwrap();
+        fs::write(
+            dir.join("d/lib.vx"),
+            "pub fn one() -> i32 {
+  return 1;
+}
+",
+        )
+        .unwrap();
+        fs::write(dir.join("d/lib.vxlib"), b"").unwrap();
+        let main = dir.join("main.vx");
+        fs::write(
+            &main,
+            "import d::lib;
+
+fn main() -> i32 {
+  return one();
+}
+",
+        )
+        .unwrap();
+        let err = ModuleLoader::new()
+            .load_all(&[main.to_string_lossy().into_owned()], Schedule::Sequential)
+            .expect_err("an empty .vxlib must not be treated as a module");
+        let text = err.to_string();
+        assert!(
+            text.contains("lib.vxlib") && text.contains("is not a valid interface"),
+            "unexpected error: {text}"
+        );
     }
 }

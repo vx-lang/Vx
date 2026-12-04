@@ -2614,7 +2614,7 @@ fn indexed_fields_survive_imports(#[case] jobs: Option<usize>, #[case] artifact_
             String::from_utf8_lossy(&export.stderr)
         );
         let bytes = std::fs::read(&artifact).expect("read exported interface");
-        let metadata = vxc::metadata::VxMetadata::load_from_buffer(&bytes);
+        let metadata = vxc::metadata::VxMetadata::load_from_buffer(&bytes).expect("valid fixture");
         let registry = vxc::metadata::deserialize_registry_interface(metadata.interface_data)
             .expect("read exported function bodies");
         for (name, opcode) in [

@@ -402,18 +402,27 @@ pub fn serialize_metadata_symbols<W: std::io::Write>(
     Ok(())
 }
 
-/// Instantly maps a byte array back into a slice of `TypeId`s without allocating
-/// new memory or chasing pointers.
-pub fn deserialize_metadata_symbols(bytes: &[u8]) -> (&[TypeId], &[u8]) {
+/// Maps a byte array back into a slice of `TypeId`s without allocating new memory
+/// or chasing pointers. Returns `Err` when the length header is missing or the
+/// dictionary is shorter than it claims, so a truncated or empty buffer is not
+/// read with `split_at`.
+pub fn deserialize_metadata_symbols(bytes: &[u8]) -> Result<(&[TypeId], &[u8]), String> {
+    if bytes.len() < 8 {
+        return Err("vxlib: type dictionary is truncated (not a valid interface)".into());
+    }
     let (len_bytes, remaining) = bytes.split_at(8);
     let len = u64::from_le_bytes(len_bytes.try_into().unwrap()) as usize;
-
-    let byte_len = len * std::mem::size_of::<TypeId>();
+    let byte_len = len
+        .checked_mul(std::mem::size_of::<TypeId>())
+        .ok_or_else(|| "vxlib: type dictionary length is too large".to_string())?;
+    if remaining.len() < byte_len {
+        return Err("vxlib: type dictionary is truncated (not a valid interface)".into());
+    }
     let (dict_bytes, rest) = remaining.split_at(byte_len);
 
     // Cast raw file bytes straight into a Rust slice with zero overhead
     let types: &[TypeId] = bytemuck::cast_slice(dict_bytes);
-    (types, rest)
+    Ok((types, rest))
 }
 
 #[cfg(test)]
@@ -662,7 +671,7 @@ mod tests {
         // The length header is 8 bytes, plus 2 TypeIds (32 bytes each) = 72 bytes total.
         assert_eq!(buffer.len(), 72);
 
-        let (deserialized, remaining) = deserialize_metadata_symbols(&buffer);
+        let (deserialized, remaining) = deserialize_metadata_symbols(&buffer).unwrap();
         assert_eq!(remaining.len(), 0);
         assert_eq!(deserialized.len(), 2);
 
@@ -671,6 +680,18 @@ mod tests {
 
         assert_eq!(deserialized[1], t2);
         assert_eq!(deserialized[1].visibility(), Visibility::Public);
+    }
+
+    /// An empty or truncated buffer used to panic in `split_at`. It is an error now (#4600).
+    #[test]
+    fn deserialize_metadata_symbols_rejects_a_truncated_buffer() {
+        for bytes in [b"" as &[u8], b"short", b"\x01\x00\x00\x00\x00\x00\x00\x00"] {
+            assert!(
+                deserialize_metadata_symbols(bytes).is_err(),
+                "expected an error for a {}-byte buffer",
+                bytes.len()
+            );
+        }
     }
 
     /// The slot-0 return-provenance code round-trips through set/extract for every legal value (#265).

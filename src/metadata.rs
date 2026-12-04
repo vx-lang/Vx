@@ -66,12 +66,12 @@ impl<'a> VxMetadata<'a> {
     /// Load the Type Dictionary directly from disk using a Zero-Copy memory cast.
     /// This requires the caller to own the `[u8]` backing buffer, returning
     /// a struct containing slice references mapped over that buffer.
-    pub fn load_from_buffer(buffer: &'a [u8]) -> Self {
-        let (type_dictionary, interface_data) = deserialize_metadata_symbols(buffer);
-        Self {
+    pub fn load_from_buffer(buffer: &'a [u8]) -> Result<Self, String> {
+        let (type_dictionary, interface_data) = deserialize_metadata_symbols(buffer)?;
+        Ok(Self {
             type_dictionary,
             interface_data,
-        }
+        })
     }
 }
 
@@ -1500,7 +1500,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("vx_iface_{}.vxlib", std::process::id()));
         VxMetadata::save_with_interface(&dict, &bytes, &path).expect("save");
         let buffer = fs::read(&path).expect("read");
-        let loaded = VxMetadata::load_from_buffer(&buffer);
+        let loaded = VxMetadata::load_from_buffer(&buffer).expect("valid fixture");
         assert_eq!(loaded.interface_data, bytes.as_slice());
         let round = deserialize_registry_interface(loaded.interface_data).expect("deserialize");
         let _ = fs::remove_file(&path);
@@ -1796,6 +1796,11 @@ mod tests {
 
         // Truncated mid-stream: a bounds-checked read fails rather than panicking.
         assert!(deserialize_registry_interface(&good[..good.len() - 4]).is_err());
+
+        // An empty file, or one too short to hold the type-dictionary header, used to
+        // panic in `deserialize_metadata_symbols` (#4600).
+        assert!(VxMetadata::load_from_buffer(&[]).is_err());
+        assert!(VxMetadata::load_from_buffer(b"short").is_err());
     }
 
     /// The #292 acceptance: a deliberately unencodable signature is skipped from the artifact AND

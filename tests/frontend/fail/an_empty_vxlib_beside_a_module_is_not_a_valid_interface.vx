@@ -1,0 +1,19 @@
+//===- an_empty_vxlib_beside_a_module_is_not_a_valid_interface.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// An empty `.vxlib` beside a module is preferred over the `.vx` source, so the
+// source never gets a chance. vxc used to panic in `gid.rs` while reading a
+// length the file did not have (#4600). It now reports that the `.vxlib` is not
+// a valid interface.
+//
+// RUN: mkdir -p %t.d/d
+// RUN: printf 'pub fn one() -> i32 {\n  return 1;\n}\n' > %t.d/d/lib.vx
+// RUN: : > %t.d/d/lib.vxlib
+// RUN: printf 'import d::lib;\n\nfn main() -> i32 {\n  return one();\n}\n' > %t.d/main.vx
+// RUN: not vxc %t.d/main.vx --action print-ast 2>&1 | FileCheck %s --implicit-check-not=panicked --implicit-check-not="Internal Error"
+
+// CHECK: lib.vxlib is not a valid interface
