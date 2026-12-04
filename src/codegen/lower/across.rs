@@ -1107,7 +1107,7 @@ pub(crate) fn lower_count<'c>(
         )
         .result(0)?
         .into();
-    super::expr::emit_zero_fill(gen, &block, host, "i32")?;
+    super::expr::emit_zero_fill(gen, &block, host, gen.i32_ty)?;
     // The count moves to the memory of the region as a tensor that a program moves there. The
     // name has a space, so no name of the program is the same.
     let name: crate::symbol::Symbol = "vx count".into();

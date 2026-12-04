@@ -1372,13 +1372,8 @@ pub(crate) fn lower_map_call<'c>(
         block.append_operation(store_op);
 
         // Extract invoke method name
-        let ty_str = closure_ty.to_string();
-        let struct_name = ty_str
-            .strip_prefix("!llvm.struct<\"")
-            .unwrap_or(&ty_str)
-            .split("\"")
-            .next()
-            .unwrap();
+        let struct_name = crate::codegen::generator::llvm_struct_name(closure_ty)
+            .unwrap_or_else(|| closure_ty.to_string());
         let invoke_method = format!("{}_call", struct_name);
 
         let call_op = OperationBuilder::new("func.call", gen.loc())
@@ -1510,13 +1505,8 @@ pub(crate) fn lower_reduce_call<'c>(
         .add_operands(&[closure_val, env_ptr])
         .build()?;
     block.append_operation(store_op);
-    let ty_str = closure_ty.to_string();
-    let struct_name = ty_str
-        .strip_prefix("!llvm.struct<\"")
-        .unwrap_or(&ty_str)
-        .split('"')
-        .next()
-        .unwrap();
+    let struct_name = crate::codegen::generator::llvm_struct_name(closure_ty)
+        .unwrap_or_else(|| closure_ty.to_string());
     let invoke_method = format!("{}_call", struct_name);
 
     // The body: `acc = closure(env, acc, x)` for each element `x`.
@@ -1675,10 +1665,14 @@ pub(crate) fn lower_print_call<'c>(
         // Strip the space and nothing else -- `memref.memory_space_cast` cannot change the shape,
         // so naming a dynamic one here made the cast invalid for any statically shaped placed
         // tensor (Vx#429). Falls back to the old spelling where there is no space to strip.
-        let stripped = crate::codegen::generator::strip_memref_space(&arg_ty.to_string())
-            .unwrap_or_else(|| format!("memref<?x?x{}>", el_ty_str));
-        let stripped_ty = Type::parse(gen.context, &stripped)
-            .ok_or_else(|| LowerError::ParseType(stripped.clone()))?;
+        use crate::codegen::generator::{memory_space, memref_in_space, shaped_element};
+        let stripped_ty = match memory_space(arg_ty).and(memref_in_space(arg_ty, None)) {
+            Some(ty) => ty,
+            None => {
+                let el_ty = shaped_element(arg_ty).expect("a memref has an element type");
+                MemRefType::new(el_ty, &[i64::MIN, i64::MIN], None, None).into()
+            }
+        };
         let mcast_op = block.append_operation(
             OperationBuilder::new("memref.memory_space_cast", gen.loc())
                 .add_operands(&[arg_val])

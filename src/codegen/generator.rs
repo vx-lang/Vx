@@ -222,16 +222,32 @@ pub(crate) fn erase_memref_extents(s: &str) -> String {
     format!("memref<{}>", out.join("x"))
 }
 
-/// `memref<4x4xf64, 1>` -> `memref<4x4xf64>`, keeping the shape and element type.
-///
-/// `memref.memory_space_cast` changes the space and nothing else, so a cast that also has to
-/// change the shape needs the intermediate type this produces. Returns `None` where there is no
-/// space to strip, or where the trailing component is a layout rather than a space.
-pub(crate) fn strip_memref_space(s: &str) -> Option<String> {
-    let inner = s.strip_prefix("memref<")?.strip_suffix('>')?;
-    let (head, tail) = inner.rsplit_once(',')?;
-    tail.trim().parse::<u32>().ok()?;
-    Some(format!("memref<{head}>"))
+/// `memref<2x3xf32>` as `memref<?x?xf32>`, with the same rank and element type. A memref with a
+/// layout or a memory space, and any other type, is returned unchanged, as `erase_memref_extents`
+/// does.
+pub(crate) fn memref_without_extents(ty: Type<'_>) -> Type<'_> {
+    match MemRefType::try_from(ty) {
+        Ok(m) if m.memory_space().is_none() && m.affine_map().is_identity() => {
+            MemRefType::new(m.element(), &vec![i64::MIN; m.rank()], None, None).into()
+        }
+        _ => ty,
+    }
+}
+
+/// The layout `strided<[strides], offset: offset>` of a memref. `i64::MIN` in either is a `?`.
+pub(crate) fn strided_layout<'c>(
+    context: &'c Context,
+    offset: i64,
+    strides: &[i64],
+) -> melior::ir::Attribute<'c> {
+    unsafe {
+        melior::ir::Attribute::from_raw(mlir_sys::mlirStridedLayoutAttrGet(
+            context.to_raw(),
+            offset,
+            strides.len() as isize,
+            strides.as_ptr(),
+        ))
+    }
 }
 
 /// The order the flat code generator emits the program's functions in, as indices into
