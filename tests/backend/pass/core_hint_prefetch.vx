@@ -17,13 +17,13 @@
 // RUN: vxc %s --action emit-llvm --legacy-codegen 2>/dev/null | ${MLIR_TRANSLATE_PATH:-mlir-translate} --mlir-to-llvmir | ${OPT_PATH:-opt} -S -passes=inline | FileCheck %s --check-prefix=READ
 // RUN: vxc %s --action emit-llvm --legacy-codegen 2>/dev/null | ${MLIR_TRANSLATE_PATH:-mlir-translate} --mlir-to-llvmir | ${OPT_PATH:-opt} -S -passes=inline | FileCheck %s --check-prefix=WRITE
 //
-// WRITE-LABEL: define {{.*}}@"prefetch_write$ptr${{[a-z]+}}$in$GPU_HBM${{.*}}$f32"(ptr %0)
+// WRITE-LABEL: define {{.*}}@"prefetch_write$i64$ptr${{[a-z]+}}$Unknown"(ptr %0)
 // WRITE-NEXT: call void @llvm.prefetch.p0(ptr %0, i32 1, i32 3, i32 1)
-// WRITE-LABEL: define {{.*}}@"prefetch_write$ptr${{[a-z]+}}$Unknown$i64"(ptr %0)
+// WRITE-LABEL: define {{.*}}@"prefetch_write$f32$ptr${{[a-z]+}}$in$GPU_HBM${{.*}}"(ptr %0)
 // WRITE-NEXT: call void @llvm.prefetch.p0(ptr %0, i32 1, i32 3, i32 1)
-// READ-LABEL: define {{.*}}@"prefetch_read$ptr$const$in$GPU_HBM${{.*}}$f32"(ptr %0)
+// READ-LABEL: define {{.*}}@"prefetch_read$i64$ptr$const$Unknown"(ptr %0)
 // READ-NEXT: call void @llvm.prefetch.p0(ptr %0, i32 0, i32 3, i32 1)
-// READ-LABEL: define {{.*}}@"prefetch_read$ptr$const$Unknown$i64"(ptr %0)
+// READ-LABEL: define {{.*}}@"prefetch_read$f32$ptr$const$in$GPU_HBM${{.*}}"(ptr %0)
 // READ-NEXT: call void @llvm.prefetch.p0(ptr %0, i32 0, i32 3, i32 1)
 // EXPECT: 11
 import core::hint;
