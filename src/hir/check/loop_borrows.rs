@@ -45,6 +45,8 @@ pub(crate) enum LoopEvent {
         last_ended_early: bool,
         exhaustive: bool,
     },
+    Continue,
+    Break,
 }
 
 pub(crate) struct StoreThroughRef {
@@ -263,10 +265,24 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    pub(crate) fn record_loop_break(&mut self) {
+        if self.speculating {
+            return;
+        }
+        if let Some(log) = self.borrow.loop_logs.last_mut() {
+            log.events.push(LoopEvent::Break);
+        }
+    }
+
     pub(crate) fn note_borrows_at_continue(&mut self) {
         let Some(outer_depth) = self.borrow.loop_exits.last().map(|l| l.outer_depth) else {
             return;
         };
+        if !self.speculating {
+            if let Some(log) = self.borrow.loop_logs.last_mut() {
+                log.events.push(LoopEvent::Continue);
+            }
+        }
         let held = self.outer_held_borrows(outer_depth);
         let exits = self.borrow.loop_exits.last_mut().expect("checked above");
         exits.borrows_at_continue.extend(held);
@@ -280,14 +296,28 @@ impl<'a> TypeChecker<'a> {
             .find_map(|s| s.get(name).map(|(t, _)| t))
     }
 
+    fn outer_decl_depth(&self, name: &str, outer_depth: usize) -> Option<usize> {
+        self.scopes
+            .iter()
+            .take(outer_depth)
+            .rposition(|s| s.contains_key(name))
+            .map(|i| i + 1)
+    }
+
+    fn inner_shadow_depth(&self, name: &str, outer_depth: usize) -> Option<usize> {
+        self.scopes
+            .get(outer_depth..)?
+            .iter()
+            .position(|s| s.contains_key(name))
+            .map(|i| outer_depth + i + 1)
+    }
+
     fn outer_held_borrows(&self, outer_depth: usize) -> Vec<(Symbol, BorrowRecord)> {
         self.borrow
-            .added_since(&HashMap::new())
+            .outer_borrows_for_depth(|name| self.inner_shadow_depth(name, outer_depth))
             .into_iter()
             .filter(|(base, r)| {
-                let base_outer =
-                    Self::holder_depth(&self.scopes, &self.pending_lets, base.as_ref())
-                        .is_some_and(|d| d <= outer_depth);
+                let base_outer = self.outer_type_of(base.as_ref(), outer_depth).is_some();
                 let holder_outer = r.borrower_name.as_deref().is_some_and(|n| {
                     let can_hold = self
                         .outer_type_of(n, outer_depth)
@@ -306,13 +336,17 @@ impl<'a> TypeChecker<'a> {
             .collect()
     }
 
-    fn seed_active_from_list(&self, carried_list: &[(Symbol, BorrowRecord)]) -> ActiveCarried {
+    fn seed_active_from_list(
+        &self,
+        carried_list: &[(Symbol, BorrowRecord)],
+        outer_depth: usize,
+    ) -> ActiveCarried {
         let mut active: ActiveCarried = HashMap::new();
         for (base, record) in carried_list {
             let Some(holder) = record.borrower_name.as_deref() else {
                 continue;
             };
-            let Some(depth) = Self::holder_depth(&self.scopes, &self.pending_lets, holder) else {
+            let Some(depth) = self.outer_decl_depth(holder, outer_depth) else {
                 continue;
             };
             let entry = active.entry((holder.into(), depth)).or_default();
@@ -343,6 +377,7 @@ impl<'a> TypeChecker<'a> {
 
         if !log.stores_through_refs.is_empty() {
             self.forward_stores_through_retargeted_refs(
+                outer_depth,
                 &log.stores_through_refs,
                 &mut carried_list,
             );
@@ -354,6 +389,7 @@ impl<'a> TypeChecker<'a> {
             self.propagate_carried_borrows_across_copies(
                 &log.events,
                 outer_depth,
+                terminated,
                 &mut carried_list,
             );
         }
@@ -367,7 +403,8 @@ impl<'a> TypeChecker<'a> {
     }
 
     fn forward_stores_through_retargeted_refs(
-        &self,
+        &mut self,
+        outer_depth: usize,
         stores: &[StoreThroughRef],
         carried_list: &mut Vec<(Symbol, BorrowRecord)>,
     ) {
@@ -382,6 +419,7 @@ impl<'a> TypeChecker<'a> {
                 }
             }
         }
+        let mut forwarded_all: Vec<(Symbol, BorrowRecord)> = Vec::new();
         for store in stores {
             let mut seen: HashSet<String> = HashSet::new();
             let mut pending = vec![store.ref_var.to_string()];
@@ -394,15 +432,47 @@ impl<'a> TypeChecker<'a> {
                 };
                 for target in targets {
                     pending.push(target.clone());
-                    if self
-                        .lookup(target)
-                        .is_some_and(|(t, _)| self.type_can_hold_reference(t))
-                    {
+                    let can_hold = self
+                        .outer_type_of(target, outer_depth)
+                        .is_some_and(|t| self.type_can_hold_reference(t));
+                    let Some(target_depth) = self.outer_decl_depth(target, outer_depth) else {
+                        continue;
+                    };
+                    if can_hold {
                         let mut forwarded = store.record.clone();
                         forwarded.borrower_name = Some(target.clone());
-                        forwarded.scope_depth = self.borrow_scope_depth(Some(target.as_str()));
-                        carried_list.push((store.base.clone(), forwarded));
+                        forwarded.scope_depth = target_depth;
+                        push_unique_carried(&mut forwarded_all, store.base.clone(), forwarded);
                     }
+                }
+            }
+        }
+        for (base, record) in forwarded_all {
+            if push_unique_carried(carried_list, base.clone(), record.clone()) {
+                self.borrow.record(base.as_ref(), record);
+            }
+        }
+    }
+
+    fn collect_outer_borrows_from_active(
+        active: &ActiveCarried,
+        outer_depth: usize,
+        carried_list: &[(Symbol, BorrowRecord)],
+        out: &mut Vec<(Symbol, BorrowRecord)>,
+    ) {
+        for ((_, depth), items) in active {
+            if *depth > outer_depth {
+                continue;
+            }
+            for (base, record) in items {
+                let already_carried = carried_list.iter().any(|(b, r)| {
+                    b == base
+                        && r.borrower_name == record.borrower_name
+                        && r.is_mut == record.is_mut
+                        && r.path == record.path
+                });
+                if !already_carried {
+                    push_unique_carried(out, base.clone(), record.clone());
                 }
             }
         }
@@ -412,12 +482,14 @@ impl<'a> TypeChecker<'a> {
         &mut self,
         events: &[LoopEvent],
         outer_depth: usize,
+        terminated: bool,
         carried_list: &mut Vec<(Symbol, BorrowRecord)>,
     ) {
+        let mut exiting_outer: Vec<(Symbol, BorrowRecord)> = Vec::new();
         let mut changed = true;
         while changed {
             changed = false;
-            let mut active = self.seed_active_from_list(carried_list);
+            let mut active = self.seed_active_from_list(carried_list, outer_depth);
             let mut branch_stack: Vec<ActiveBranchFrame> = Vec::new();
             let mut new_outer: Vec<(Symbol, BorrowRecord)> = Vec::new();
             for event in events {
@@ -443,18 +515,24 @@ impl<'a> TypeChecker<'a> {
                         }
                         let entry = active.entry(to.clone()).or_default();
                         for (base, copied) in copied_items {
-                            push_unique_carried(entry, base.clone(), copied.clone());
-                            if to.1 <= outer_depth
-                                && !carried_list.iter().any(|(b, r)| {
-                                    b == &base
-                                        && r.borrower_name == copied.borrower_name
-                                        && r.is_mut == copied.is_mut
-                                        && r.path == copied.path
-                                })
-                            {
-                                push_unique_carried(&mut new_outer, base, copied);
-                            }
+                            push_unique_carried(entry, base, copied);
                         }
+                    }
+                    LoopEvent::Continue => {
+                        Self::collect_outer_borrows_from_active(
+                            &active,
+                            outer_depth,
+                            carried_list,
+                            &mut new_outer,
+                        );
+                    }
+                    LoopEvent::Break => {
+                        Self::collect_outer_borrows_from_active(
+                            &active,
+                            outer_depth,
+                            carried_list,
+                            &mut exiting_outer,
+                        );
                     }
                     LoopEvent::BranchStart => {
                         branch_stack.push(ActiveBranchFrame {
@@ -487,12 +565,31 @@ impl<'a> TypeChecker<'a> {
                     LoopEvent::Access { .. } => {}
                 }
             }
+            if !terminated {
+                Self::collect_outer_borrows_from_active(
+                    &active,
+                    outer_depth,
+                    carried_list,
+                    &mut new_outer,
+                );
+            }
             if !new_outer.is_empty() {
                 changed = true;
                 for (base, record) in &new_outer {
                     self.borrow.record(base.as_ref(), record.clone());
                 }
                 carried_list.extend(new_outer);
+            }
+        }
+        for (base, record) in exiting_outer {
+            let already_carried = carried_list.iter().any(|(b, r)| {
+                b == &base
+                    && r.borrower_name == record.borrower_name
+                    && r.is_mut == record.is_mut
+                    && r.path == record.path
+            });
+            if !already_carried {
+                self.borrow.record(base.as_ref(), record);
             }
         }
     }
@@ -523,7 +620,7 @@ impl<'a> TypeChecker<'a> {
         events: Vec<LoopEvent>,
         newly_carried: &[(Symbol, BorrowRecord)],
     ) {
-        let mut active = self.seed_active_from_list(newly_carried);
+        let mut active = self.seed_active_from_list(newly_carried, outer_depth);
         let mut branch_stack: Vec<ActiveBranchFrame> = Vec::new();
         for event in events {
             match event {
@@ -575,6 +672,7 @@ impl<'a> TypeChecker<'a> {
                         active = merge_active_branches(frame.reaching);
                     }
                 }
+                LoopEvent::Continue | LoopEvent::Break => {}
                 LoopEvent::Access {
                     base,
                     path,

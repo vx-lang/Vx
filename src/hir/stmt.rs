@@ -296,19 +296,19 @@ impl<'a> TypeChecker<'a> {
         }
 
         self.borrow.enter_block(uses);
-        let carried_root = (!is_function_body).then(|| self.borrow.block_count() - 1);
-        let borrows_before_body = (!is_function_body).then(|| self.borrow.snapshot());
-        if let Some(root) = carried_root {
-            self.start_loop_borrow_log(root);
-        }
-        self.drops_enter_block(body, None);
-
         // A block is always checked for real, never speculatively. Force `speculating` off for the
         // loop so a block reached from *inside* a return-type probe (e.g. a generic function body
         // instantiated during the methodcall probe) is still fully checked — reproducing the old
         // hard-coded `silent = false` this loop passed to `check_statement` (#279 R3).
         let saved_speculating = self.speculating;
         self.speculating = false;
+        let carried_root = (!is_function_body).then(|| self.borrow.block_count() - 1);
+        let borrows_before_body = (!is_function_body).then(|| self.borrow.snapshot());
+        if let Some(root) = carried_root {
+            self.record_loop_branch_start();
+            self.start_loop_borrow_log(root);
+        }
+        self.drops_enter_block(body, None);
 
         let mut terminated_at = None;
         let mut state_at_end = None;
@@ -354,6 +354,7 @@ impl<'a> TypeChecker<'a> {
         }
         if let (Some(root), Some(before)) = (carried_root, borrows_before_body) {
             self.finish_loop_borrow_log(root, terminated, &before);
+            self.record_loop_branch_end(false, false);
         }
         self.drops_exit_block(body, None, terminated_at, false);
         self.speculating = saved_speculating;
@@ -562,6 +563,7 @@ impl<'a> TypeChecker<'a> {
             Statement::Break(b) => {
                 self.check_task_exit(&Statement::Break(b.clone()));
                 self.note_borrows_at_break();
+                self.record_loop_break();
                 self.note_exit_facts_at_break(b.span);
                 self.pointer_facts_at_break();
                 self.drops_exit("break", &b.span, crate::hir::check::drops::ExitTo::Loop)

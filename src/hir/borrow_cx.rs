@@ -695,6 +695,31 @@ impl BorrowCx {
         self.shadowed = shadowed;
     }
 
+    pub(crate) fn outer_borrows_for_depth(
+        &self,
+        inner_shadow_depth: impl Fn(&str) -> Option<usize>,
+    ) -> Vec<(Symbol, BorrowRecord)> {
+        let mut out = Vec::new();
+        for (base, records) in &self.active_borrows {
+            if inner_shadow_depth(base.as_ref()).is_none() {
+                for r in records {
+                    out.push((base.clone(), r.clone()));
+                }
+            }
+        }
+        let mut seen_shadowed: HashSet<Symbol> = HashSet::new();
+        for (depth, base, records) in &self.shadowed {
+            if inner_shadow_depth(base.as_ref()) == Some(*depth)
+                && seen_shadowed.insert(base.clone())
+            {
+                for r in records {
+                    out.push((base.clone(), r.clone()));
+                }
+            }
+        }
+        out
+    }
+
     /// Clone the whole borrow table (a speculative/expression check restores it afterwards).
     pub(crate) fn snapshot(&self) -> HashMap<Symbol, Vec<BorrowRecord>> {
         self.active_borrows.clone()

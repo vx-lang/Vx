@@ -17,6 +17,7 @@
 // CHECK-NEXT: {{^}}a loop statement that resets the holder: 2{{$}}
 // CHECK-NEXT: {{^}}a loop statement that stores only before break: 1{{$}}
 // CHECK-NEXT: {{^}}a local copy used before the holder resets: 5{{$}}
+// CHECK-NEXT: {{^}}a copied reference overwritten before the pass ends: 1{{$}}
 struct Holder {
   r : &i64,
 }
@@ -221,6 +222,20 @@ fn a_local_copy_used_before_the_holder_resets() -> i64 {
   return sum;
 }
 
+fn a_copied_reference_overwritten_before_the_pass_ends() -> i64 {
+  let zero = 0i64;
+  let mut x = 5i64;
+  let mut a = &zero;
+  let mut b = &zero;
+  for i in 0..3 {
+    b = a;
+    b = &zero;
+    a = &x;
+  }
+  x = 1i64;
+  return *b + x;
+}
+
 fn main() -> i32 {
   println!("a number made from a reference: {}", a_number_made_from_a_reference());
   println!("a holder that gets a new value later in the pass: {}", a_holder_that_gets_a_new_value_later_in_the_pass());
@@ -232,5 +247,6 @@ fn main() -> i32 {
   println!("a loop statement that resets the holder: {}", a_loop_statement_that_resets_the_holder());
   println!("a loop statement that stores only before break: {}", a_loop_statement_that_stores_only_before_break());
   println!("a local copy used before the holder resets: {}", a_local_copy_used_before_the_holder_resets());
+  println!("a copied reference overwritten before the pass ends: {}", a_copied_reference_overwritten_before_the_pass_ends());
   return 0;
 }
