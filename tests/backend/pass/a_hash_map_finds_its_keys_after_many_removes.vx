@@ -1,0 +1,120 @@
+//===- a_hash_map_finds_its_keys_after_many_removes.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `HashMap` that keeps 400 keys while 3000 keys go in and out of it.
+//
+// - churn: 400 keys, then 30 rounds that each remove the 100 oldest keys and insert 100 new
+//   ones. After each round, the 400 keys are found with their values, and the 100 removed ones
+//   are not. Then `get_or_insert` adds 1 to each of the 400 values. The map still has 400 keys,
+//   so it put no key in twice.
+// - drops: 20 values go in, so the table grows once. A growing table moves the values and does
+//   not drop them. Then each `remove` gives back one value, which drops at once.
+//
+// EXPECT: churn 400 0 0 400 0 | drops grown 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 end
+
+import core::option;
+import std::hash_map;
+
+struct Noisy {
+  id : i32,
+}
+
+impl Drop for Noisy {
+  fn drop(self : &mut Noisy) -> void {
+    print(self.id);
+    print!(" ");
+  }
+}
+
+// How many of the keys `from` to `to` are not in the map, and how many have a value that is not
+// `3 * key + extra`.
+fn count_bad(m : &HashMap<i64, i64>, from : i64, to : i64, extra : i64) -> Tensor<i32, [2]> {
+  let mut missing = 0;
+  let mut wrong = 0;
+  for i in from..to {
+    // A copy, since `&` of a `for` variable does not compile in every loop yet.
+    let key : i64 = i;
+    match m.get(&key) {
+      Option<&i64>::Some(v) => {
+        if *v != key * 3i64 + extra {
+          wrong += 1;
+        }
+      },
+      Option<&i64>::None() => {
+        missing += 1;
+      }
+    }
+  }
+  return [missing, wrong];
+}
+
+fn churn() -> void {
+  let mut m = HashMap<i64, i64>::new();
+  for key in 0i64..400i64 {
+    let _none = m.insert(key, key * 3i64);
+  }
+  let mut missing = 0;
+  let mut wrong = 0;
+  let mut lo = 0i64;
+  for _round in 0..30 {
+    for i in lo..lo + 100i64 {
+      let key : i64 = i;
+      let _gone = m.remove(&key);
+    }
+    for key in lo + 400i64..lo + 500i64 {
+      let _none = m.insert(key, key * 3i64);
+    }
+    lo = lo + 100i64;
+    let bad = count_bad(&m, lo, lo + 400i64, 0i64);
+    missing += bad[0];
+    wrong += bad[1];
+    for i in lo - 100i64..lo {
+      let key : i64 = i;
+      if m.contains_key(&key) {
+        wrong += 1;
+      }
+    }
+  }
+  print!("churn ");
+  print(m.len());
+  print!(" ");
+  print(missing);
+  print!(" ");
+  print(wrong);
+  print!(" ");
+  for key in lo..lo + 400i64 {
+    let v = m.get_or_insert(key, 0i64);
+    *v = *v + 1i64;
+  }
+  print(m.len());
+  print!(" ");
+  let bad = count_bad(&m, lo, lo + 400i64, 1i64);
+  print(bad[0] + bad[1]);
+  print!(" | ");
+}
+
+fn drops() -> void {
+  let mut m = HashMap<i32, Noisy>::new();
+  for id in 0..20 {
+    let _none = m.insert(id, Noisy {
+      id : id
+    });
+  }
+  print!("drops grown ");
+  for i in 0..20 {
+    let id : i32 = i;
+    let _value = m.remove(&id);
+  }
+  print!("end");
+}
+
+fn main() -> i32 {
+  churn();
+  drops();
+  println!("");
+  return 0;
+}

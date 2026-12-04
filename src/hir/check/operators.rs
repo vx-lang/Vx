@@ -358,6 +358,17 @@ impl<'a> TypeChecker<'a> {
             {
                 return target_ty;
             }
+            // A pointer to an integer to a pointer to an integer of the same width, as
+            // `"text" as *const u8`: the same bytes, read with the other sign.
+            (Type::Pointer(from, from_space, _), Type::Pointer(to, to_space, _))
+                if from_space == to_space
+                    && matches!(
+                        (from.as_ref(), to.as_ref()),
+                        (Type::Scalar(a), Type::Scalar(b)) if a.is_int_of_the_same_width(b)
+                    ) =>
+            {
+                return target_ty;
+            }
             // Any pointer to `*const void` in the same memory: an address that no program can
             // read through, as C's `void *`.
             (Type::Pointer(_, from_space, _), Type::Pointer(to, to_space, _))
@@ -396,8 +407,11 @@ impl<'a> TypeChecker<'a> {
         rhs: &mut Expr,
         consume: bool,
     ) -> (Type, Type) {
-        let lhs_untyped_lit = crate::hir::expr::is_untyped_numeric_literal(lhs);
-        let rhs_untyped_lit = crate::hir::expr::is_untyped_numeric_literal(rhs);
+        // A `splat(x)` takes its vector type from the other operand, as a number with no
+        // written type does: `w - splat(2)`.
+        let is_splat = |e: &Expr| matches!(e, Expr::FunctionCall(fc) if fc.name.as_ref() == "splat" && fc.type_args.is_none());
+        let lhs_untyped_lit = crate::hir::expr::is_untyped_numeric_literal(lhs) || is_splat(lhs);
+        let rhs_untyped_lit = crate::hir::expr::is_untyped_numeric_literal(rhs) || is_splat(rhs);
         if rhs_untyped_lit && !lhs_untyped_lit {
             let lt = self.check_expr_type_flag(lhs, consume);
             let rt = self.check_expr_expecting(rhs, Some(lt.clone()), consume);
@@ -526,6 +540,22 @@ impl<'a> TypeChecker<'a> {
             Type::GenericInstance(base, _) => matches!(**base, Type::Struct(..) | Type::Enum(..)),
             _ => false,
         }
+    }
+
+    /// `operand_type` of `e`, with the diagnostics of the probe dropped. A function body that
+    /// the probe checks for the first time keeps its diagnostics, because no later check
+    /// repeats that body.
+    pub(crate) fn operand_type_without_diagnostics(&mut self, e: &Expr) -> Type {
+        let start = self.errors.len();
+        let outer = self.kept_from_probe.replace(Vec::new());
+        let ty = self.operand_type(e);
+        self.errors.inner.truncate(start);
+        let kept = std::mem::replace(&mut self.kept_from_probe, outer).expect("set above");
+        match &mut self.kept_from_probe {
+            Some(outer) => outer.extend(kept),
+            None => self.errors.inner.extend(kept),
+        }
+        ty
     }
 
     /// The type of an operator's left operand, worked out without checking it: the quick
@@ -991,15 +1021,20 @@ impl<'a> TypeChecker<'a> {
             op,
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div
         ) {
-            let is_bool = |t: &Type| Self::scalar_elem(t) == Some(ElementType::Bool);
+            // A vector of bools, such as the result of `a < b` on vectors, is refused too.
+            let is_bool = |t: &Type| {
+                Self::scalar_elem(t) == Some(ElementType::Bool)
+                    || matches!(t, Type::Simd(ElementType::Bool, _))
+            };
             // One `bool` and one number is a type mismatch, which the caller reports.
             if !(is_bool(lhs_ty) && is_bool(rhs_ty)) {
                 return true;
             }
-            // A shaped tensor has no `&`, `|` or `^` either, so the hint is for single values.
-            let hint = if Self::single_value_elem(lhs_ty).is_some()
-                && Self::single_value_elem(rhs_ty).is_some()
-            {
+            // A shaped tensor has no `&`, `|` or `^` either, so the hint is for single values
+            // and vectors.
+            let has_bitwise =
+                |t: &Type| Self::single_value_elem(t).is_some() || matches!(t, Type::Simd(..));
+            let hint = if has_bitwise(lhs_ty) && has_bitwise(rhs_ty) {
                 ". For bools, use `&` (and), `|` (or) or `^` (xor)"
             } else {
                 ""
@@ -1020,10 +1055,13 @@ impl<'a> TypeChecker<'a> {
         if *op != BinaryOp::Rem && !bitwise && !shift {
             return true;
         }
-        let admissible = |t: &Type| match Self::single_value_elem(t) {
-            None => false,
-            Some(ElementType::Bool) => bitwise,
-            Some(e) => !((bitwise || shift) && e.is_float()),
+        // A vector takes `&`, `|` and `^` lane by lane, on lanes of integers or bools. It has
+        // no `%` and no shifts yet.
+        let admissible = |t: &Type| match (t, Self::single_value_elem(t)) {
+            (Type::Simd(e, _), _) => bitwise && !e.is_float(),
+            (_, None) => false,
+            (_, Some(ElementType::Bool)) => bitwise,
+            (_, Some(e)) => !((bitwise || shift) && e.is_float()),
         };
         if admissible(lhs_ty) && admissible(rhs_ty) {
             return true;
@@ -1035,15 +1073,26 @@ impl<'a> TypeChecker<'a> {
         } else {
             "two numbers"
         };
-        self.errors.error_with_code(
-            crate::diagnostic::DiagnosticCode::E3030,
+        let is_vector = |t: &Type| matches!(t, Type::Simd(..));
+        let message = if !bitwise && (is_vector(lhs_ty) || is_vector(rhs_ty)) {
+            format!(
+                "`{}` does not take vectors yet, got {} and {}",
+                binary_op_symbol(op),
+                lhs_ty,
+                rhs_ty
+            )
+        } else {
             format!(
                 "`{}` takes {}, got {} and {}",
                 binary_op_symbol(op),
                 wanted,
                 lhs_ty,
                 rhs_ty
-            ),
+            )
+        };
+        self.errors.error_with_code(
+            crate::diagnostic::DiagnosticCode::E3030,
+            message,
             Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
         );
         false
@@ -1066,7 +1115,7 @@ impl<'a> TypeChecker<'a> {
 
     /// The length of the text that `e` names: a string literal, or a `let` without `mut` whose
     /// value is one.
-    fn text_len(&self, e: &Expr) -> Option<usize> {
+    pub(crate) fn text_len(&self, e: &Expr) -> Option<usize> {
         match e {
             Expr::StringLiteral(l) => Some(l.value.as_ref().len()),
             Expr::Identifier(id) => {
@@ -1097,9 +1146,8 @@ impl<'a> TypeChecker<'a> {
             Some(ElementType::I64),
             *span,
         ));
-        let mut compare = Expr::FunctionCall(crate::syntax::FunctionCallExpr::new(
+        let mut compare = Expr::FunctionCall(crate::syntax::FunctionCallExpr::by_the_compiler(
             "c_str_equals".into(),
-            None,
             vec![(**lhs).clone(), (**rhs).clone(), bound],
             *span,
         ));
@@ -1220,6 +1268,7 @@ impl<'a> TypeChecker<'a> {
                     type_args: None,
                     args: vec![lhs_ref, rhs_ref],
                     span,
+                    by_the_compiler: false,
                 });
                 let ty = self.check_expr_type_flag(&mut call, false);
                 *expr = call;
@@ -1300,6 +1349,13 @@ impl<'a> TypeChecker<'a> {
                 if let Type::Scalar(e) = &lhs_ty {
                     *operand_ty = Some(e.clone());
                 }
+                // Two vectors compare lane by lane, and give a vector of `bool`.
+                if let (Type::Simd(e, n), Type::Simd(re, rn)) = (&lhs_ty, &rhs_ty) {
+                    if e == re && n == rn {
+                        *operand_ty = Some(e.clone());
+                        return Type::Simd(ElementType::Bool, *n);
+                    }
+                }
                 // A relational compares element *values*, so wrapper differences
                 // (Pinned/Ref/Tensor vs a bare Scalar) are fine as long as the element
                 // types agree -- e.g. comparing a device-resident scalar to a constant.
@@ -1327,13 +1383,15 @@ impl<'a> TypeChecker<'a> {
 
     pub(crate) fn check_logicalop_expr(&mut self, expr: &mut Expr) -> Type {
         match expr {
-            Expr::LogicalOp(LogicalOpExpr {
-                lhs,
-                op: _,
-                rhs,
-                span,
-            }) => {
+            Expr::LogicalOp(LogicalOpExpr { lhs, op, rhs, span }) => {
                 let (lhs_ty, rhs_ty) = self.check_operand_pair(lhs, rhs, false);
+                // `Unknown` is an error reported already.
+                let is_bool = |t: &Type| {
+                    matches!(
+                        t,
+                        Type::Scalar(ElementType::Bool) | Type::Generic(..) | Type::Unknown
+                    )
+                };
                 if !self.is_assignable(&lhs_ty, &rhs_ty) {
                     self.errors.error_with_code(
                         crate::diagnostic::DiagnosticCode::E3006,
@@ -1341,6 +1399,16 @@ impl<'a> TypeChecker<'a> {
                             "Type mismatch in logical operation: {} vs {}",
                             lhs_ty, rhs_ty
                         ),
+                        Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
+                    );
+                } else if !is_bool(&lhs_ty) || !is_bool(&rhs_ty) {
+                    let op = match op {
+                        LogicalOp::And => "&&",
+                        LogicalOp::Or => "||",
+                    };
+                    self.errors.error_with_code(
+                        crate::diagnostic::DiagnosticCode::E3006,
+                        format!("`{op}` takes two `bool` values, but both sides are {lhs_ty}"),
                         Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
                     );
                 }
@@ -1379,7 +1447,15 @@ impl<'a> TypeChecker<'a> {
                 expr: inner,
                 span,
             }) => {
-                let inner_ty = self.check_expr_type(inner);
+                let mut inner_ty = self.check_expr_type(inner);
+                // An untyped literal is past the largest `i64`, but `-9223372036854775808` is
+                // the smallest `i64`.
+                if let (UnaryOp::Neg, Expr::Number(n)) = (&*op, &mut **inner) {
+                    if n.ty.is_none() && format!("-{}", n.value).parse::<i64>().is_ok() {
+                        n.ty = Some(ElementType::I64);
+                        inner_ty = Type::Scalar(ElementType::I64);
+                    }
+                }
                 if let (UnaryOp::Neg, Expr::Number(n)) = (&*op, &**inner) {
                     if Self::scalar_elem(&inner_ty).is_some_and(|e| e.is_narrow_float()) {
                         let value = match n.value.as_ref().strip_prefix('-') {

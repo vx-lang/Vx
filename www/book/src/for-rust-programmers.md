@@ -8,8 +8,12 @@ lists what to change. Each item shows the Rust form and the Vx form.
 - **`import`, not `use`.** `use core::option;` is `import core::option;`. An import brings in
   everything the module declares.
 - **`extern fn` exports a symbol.** An `extern fn` is exported from the object file, so C can call
-  it. Every top-level item is visible to a module that imports it, with or without `pub`. For now a
-  `pub fn` that is not generic is exported too.
+  it. `pub` does not export.
+- **A function without `pub` is private to its file**, as in Rust. Write `pub fn` for a function
+  or method that another file calls. A method of a trait impl is public and takes no `pub`.
+  `pkg fn` is visible to each file of the same package, such as `std`, as `pub(crate)` is in
+  Rust. Vx has no `pub(..)`.
+  Structs, enums and traits take no `pub`: a module that imports them sees them all.
 - **No attributes.** There is no `#[derive(..)]`, `#[test]` or `#[inline]`.
 
 ## Functions and methods
@@ -27,19 +31,27 @@ lists what to change. Each item shows the Rust form and the Vx form.
 - **Closure parameters have types.** `|x| x + 1` is `| x : i64 | x + 1`.
 - **No `async`, and no tokio.** A `tasks` block and `spawn` start tasks, and a function that waits
   is a normal function. [Writing parallel code](writing-parallel-code.md) maps tokio to Vx.
+- **A `Mutex` has no poisoning.** `m.lock().unwrap()` is `m.lock()`. A `panic` stops the program
+  and does not unwind, so no task sees a value that a panic left half changed. There is no
+  `catch_unwind`. [A panic does not unwind](errors.md#a-panic-does-not-unwind) says why.
 - **No `impl Trait` parameters.** `fn show(g : &impl Area)` is `fn show<T : Area>(g : &T)`.
 - **An impl is for the type itself.** `impl Area for &Rect` and `impl Area for *const Rect` are
   errors. Write `impl Area for Rect`.
 
 ## Types and values
 
-- **No turbofish.** `Vec::<i32>::new()` is `Vec<i32>::new()`.
+- **No turbofish.** `Vec::<i32>::new()` is `Vec<i32>::new()`. After the name of a variable or a
+  parameter, `<` is a comparison, so `f(a < b, c > (d))` passes two `bool`s. After any other name,
+  `<` starts the type arguments.
 - **An enum variant is written with its type.** `Some(3)` is `Option<i64>::Some(3)`, and `None` is
   `Option<i64>::None()`. `Option` comes from `import core::option;`.
 - **An integer variable with no written type is `i32`.** Rust reads `let mut total = 0;` as an
   `i64` when `i64`s are added to it later. Vx does not, so write `let mut total : i64 = 0;`.
 - **Arrays are tensors.** `[i32; 4]` is `Tensor<i32, [4]>`. The shape is part of the type, and a
   `?` marks a size known only at run time: `Tensor<f32, [?, ?]>`.
+- **`&v[a..b]` is `v.slice(a, b)`.** It gives a `Slice<T>` (`import core::slice;`), which borrows
+  `v` as a `&[T]` does. `s[i]`, `s.len()`, `==` and hashing work on it, so it can be a `HashMap`
+  key. Vx has no `&[T]` type yet, and an assignment moves a `Slice` instead of copying it.
 - **The atomic orders are `AtomicOrdering`**, because `Ordering` is the result of a comparison.
   A `Relaxed` read is compiled as an `Acquire` read, so no value comes out of thin air.
   `-fweak-relaxed-atomics` gives Rust's `Relaxed`. See

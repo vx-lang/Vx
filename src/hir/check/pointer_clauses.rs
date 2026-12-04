@@ -535,6 +535,32 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// E3073 for a C function with a struct parameter or result used as a value. A call
+    /// through the value would pass the struct as Vx does, not as C does.
+    pub(crate) fn refuse_a_c_function_with_a_struct_as_a_value(&mut self, name: &str, at: Span) {
+        if self.speculating {
+            return;
+        }
+        let Some(ext) = self.env.externs.iter().find(|e| e.name.as_ref() == name) else {
+            return;
+        };
+        let by_value = |t: &Type| match t {
+            Type::Struct(n, _) => self.env.structs.contains_key(n),
+            Type::GenericInstance(base, _) => matches!(base.as_ref(), Type::Struct(..)),
+            _ => false,
+        };
+        if ext.params.iter().any(|(_, t)| by_value(t)) || by_value(&ext.return_type) {
+            self.errors.error_with_code(
+                crate::diagnostic::DiagnosticCode::E3073,
+                format!(
+                    "the C function `{name}` takes or returns a struct, so it cannot be a function \
+                     value yet. Call it by its name"
+                ),
+                Some(crate::diagnostic::SourceSpan::from_ast_span(&at)),
+            );
+        }
+    }
+
     /// E8011 for a safe method of a trait impl with a pointer `requires`, and for a method of a
     /// trait impl with a `!frees` that the trait method does not have: a call through a trait
     /// bound reads the clauses of the trait, not of the impl.

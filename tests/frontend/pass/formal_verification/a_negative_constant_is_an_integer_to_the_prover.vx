@@ -1,0 +1,21 @@
+// A negative constant is an integer to the prover. So `i > MISSING` gives `i >= 0`, and the
+// call to `get` meets its `requires`. The prover used to read `-1` as a float and leave the
+// fact out, so it could not prove the call.
+
+const MISSING : i32 = -1;
+
+fn get(i : i32) -> i32 requires i >= 0 {
+  return i;
+}
+
+fn after_check(i : i32) -> i32 {
+  if i > MISSING {
+    return get(i);
+  }
+  return 0;
+}
+
+fn main() -> i32 {
+  print(after_check(3));
+  return 0;
+}

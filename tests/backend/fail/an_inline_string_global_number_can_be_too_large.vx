@@ -1,0 +1,24 @@
+//===- an_inline_string_global_number_can_be_too_large.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// An oversized string number in inline MLIR produces a missing global error without a compiler panic.
+// RUN: not env VX_NO_AST_FALLBACK=1 vxc %s --emit-mlir 2>&1 | FileCheck %s --implicit-check-not='Internal Error' --implicit-check-not=panicked
+// RUN: not env VX_NO_AST_FALLBACK=1 vxc %s -j 2 --emit-mlir 2>&1 | FileCheck %s --implicit-check-not='Internal Error' --implicit-check-not=panicked
+// CHECK: 'llvm.mlir.addressof' op must reference a global
+
+fn address_of_a_missing_string() -> i64 {
+  println!("a string literal");
+  return unsafe { mlir!( returns : i64, dialects : ["llvm"]) {
+      %p = llvm.mlir.addressof @".str.99999999999999999999999" : !llvm.ptr
+      %a = llvm.ptrtoint %p : !llvm.ptr to i64
+      macro.yield %a : i64
+    } };
+}
+
+fn main() -> i32 {
+  return address_of_a_missing_string() as i32;
+}
