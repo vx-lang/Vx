@@ -4967,6 +4967,15 @@ impl<'r> Lowerer<'r> {
     /// call's return (`VecIter::next -> Option<i32>`), a `let` binding. Falls back to `lowered_ty`
     /// for everything else. (#242)
     fn lower_ty_synth(&mut self, ty: &Type) -> Option<LoweredTy> {
+        // A checker-level wrapper stores its inner value, as in `lowered_ty`.
+        if let Type::Verified(inner)
+        | Type::Distinct(inner)
+        | Type::DisjointRanges(inner)
+        | Type::Ref(inner, _)
+        | Type::Pinned(inner, _) = ty
+        {
+            return self.lower_ty_synth(inner);
+        }
         if matches!(ty, Type::Closure(..)) {
             return Some(LoweredTy::Aggregate(self.closure_pair_layout()));
         }

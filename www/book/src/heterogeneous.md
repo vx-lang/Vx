@@ -217,7 +217,7 @@ time, with the required and available figures in the diagnostic. See
 
 **Unvisible transfers.** An asynchronous `transfer` whose completion has not been made visible before
 the buffer is read is a *seam* violation. Turn the check on with `--verify-seams`; it discharges the
-obligation with an SMT solver, and needs `z3` on your `PATH`.
+obligation with an SMT solver.
 
 ## Verified values
 
