@@ -1688,35 +1688,33 @@ pub fn visit_expr_pruned<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr) -> bool) {
     }
 }
 
-/// Calls `f` on every expression in `stmts`, each one after the expressions inside it, so that
-/// `f` can replace an expression. See [`visit_exprs`].
-pub fn visit_exprs_mut(stmts: &mut [Statement], f: &mut dyn FnMut(&mut Expr)) {
+fn visit_stmts_children_mut(stmts: &mut [Statement], child: &mut dyn FnMut(&mut Expr)) {
     for stmt in stmts {
         match stmt {
-            Statement::LetDecl(l) => visit_expr_mut(&mut l.expr, f),
+            Statement::LetDecl(l) => child(&mut l.expr),
             Statement::Return(r) => {
                 if let Some(e) = &mut r.expr {
-                    visit_expr_mut(e, f);
+                    child(e);
                 }
             }
-            Statement::ExprStmt(e) => visit_expr_mut(&mut e.expr, f),
+            Statement::ExprStmt(e) => child(&mut e.expr),
             Statement::ForLoop(l) => {
-                visit_expr_mut(&mut l.iterable, f);
-                l.invariants.iter_mut().for_each(|e| visit_expr_mut(e, f));
-                visit_exprs_mut(&mut l.body, f);
+                child(&mut l.iterable);
+                l.invariants.iter_mut().for_each(&mut *child);
+                visit_stmts_children_mut(&mut l.body, child);
             }
             Statement::Assign(a) => {
-                visit_expr_mut(&mut a.lhs, f);
-                visit_expr_mut(&mut a.rhs, f);
+                child(&mut a.lhs);
+                child(&mut a.rhs);
             }
             Statement::CompoundAssign(a) => {
-                visit_expr_mut(&mut a.lhs, f);
-                visit_expr_mut(&mut a.rhs, f);
+                child(&mut a.lhs);
+                child(&mut a.rhs);
             }
-            Statement::Assert(a) => visit_expr_mut(&mut a.expr, f),
+            Statement::Assert(a) => child(&mut a.expr),
             Statement::Loop(l) => {
-                l.invariants.iter_mut().for_each(|e| visit_expr_mut(e, f));
-                visit_exprs_mut(&mut l.body, f);
+                l.invariants.iter_mut().for_each(&mut *child);
+                visit_stmts_children_mut(&mut l.body, child);
             }
             Statement::Break(_)
             | Statement::Continue(_)
@@ -1725,287 +1723,136 @@ pub fn visit_exprs_mut(stmts: &mut [Statement], f: &mut dyn FnMut(&mut Expr)) {
             | Statement::Error(_) => {}
         }
     }
+}
+
+fn visit_expr_children_mut(e: &mut Expr, child: &mut dyn FnMut(&mut Expr)) {
+    match e {
+        Expr::Identifier(_)
+        | Expr::Number(_)
+        | Expr::StringLiteral(_)
+        | Expr::TransferPredicate(_)
+        | Expr::MemorySpace(_)
+        | Expr::Topology(_)
+        | Expr::MacroCall(_)
+        | Expr::SizeOf(_) => {}
+        Expr::EnumVariant(v) => {
+            if let Some(payload) = &mut v.payload {
+                payload.iter_mut().for_each(child);
+            }
+        }
+        Expr::Transfer(t) => child(&mut t.expr),
+        Expr::FunctionCall(c) => c.args.iter_mut().for_each(child),
+        Expr::IndirectCall(c) => {
+            child(&mut c.callee);
+            c.args.iter_mut().for_each(child);
+        }
+        Expr::Array(a) => a.elements.iter_mut().for_each(child),
+        Expr::MemberAccess(m) => child(&mut m.base),
+        Expr::IndexAccess(i) => {
+            child(&mut i.base);
+            child(&mut i.index);
+        }
+        Expr::MethodCall(m) => {
+            child(&mut m.base);
+            m.args.iter_mut().for_each(child);
+        }
+        Expr::BinaryOp(b) => {
+            child(&mut b.lhs);
+            child(&mut b.rhs);
+        }
+        Expr::RelationalOp(r) => {
+            child(&mut r.lhs);
+            child(&mut r.rhs);
+        }
+        Expr::LogicalOp(l) => {
+            child(&mut l.lhs);
+            child(&mut l.rhs);
+        }
+        Expr::UnaryOp(u) => child(&mut u.expr),
+        Expr::Borrow(b) => child(&mut b.expr),
+        Expr::Dereference(d) => child(&mut d.expr),
+        Expr::UnsafeBlock(b) => {
+            visit_stmts_children_mut(&mut b.stmts, child);
+            if let Some(r) = &mut b.ret {
+                child(r);
+            }
+        }
+        Expr::ComptimeBlock(b) => {
+            visit_stmts_children_mut(&mut b.stmts, child);
+            if let Some(r) = &mut b.ret {
+                child(r);
+            }
+        }
+        Expr::SpawnOn(b) => {
+            visit_stmts_children_mut(&mut b.stmts, child);
+            if let Some(r) = &mut b.ret {
+                child(r);
+            }
+        }
+        Expr::TaskBlock(b) => {
+            visit_stmts_children_mut(&mut b.stmts, child);
+            if let Some(r) = &mut b.ret {
+                child(r);
+            }
+        }
+        Expr::StructInit(s) => s.fields.iter_mut().for_each(|(_, e)| child(e)),
+        Expr::If(i) => {
+            child(&mut i.cond);
+            visit_stmts_children_mut(&mut i.then_block, child);
+            if let Some(b) = &mut i.else_block {
+                visit_stmts_children_mut(b, child);
+            }
+        }
+        Expr::Range(r) => {
+            child(&mut r.start);
+            child(&mut r.end);
+        }
+        Expr::Match(m) => {
+            child(&mut m.expr);
+            m.arms
+                .iter_mut()
+                .for_each(|arm| visit_stmts_children_mut(&mut arm.body, child));
+        }
+        Expr::Grad(g) => g.args.iter_mut().for_each(child),
+        Expr::Vjp(v) => {
+            v.args.iter_mut().for_each(&mut *child);
+            child(&mut v.cotangent);
+        }
+        Expr::Jvp(j) => {
+            j.args.iter_mut().for_each(&mut *child);
+            child(&mut j.tangent);
+        }
+        Expr::VecMacro(v) => v.elements.iter_mut().for_each(child),
+        Expr::Closure(c) => child(&mut c.body),
+        Expr::AsCast(c) => child(&mut c.expr),
+        Expr::Print(p) => p.args.iter_mut().for_each(child),
+        Expr::Println(p) => p.args.iter_mut().for_each(child),
+        Expr::InlineMlir(m) => {
+            m.inputs.iter_mut().for_each(|(_, e, _)| child(e));
+            m.clobbers.iter_mut().for_each(child);
+        }
+    }
+}
+
+/// Calls `f` on every expression in `stmts`, each one after the expressions inside it, so that
+/// `f` can replace an expression. See [`visit_exprs`].
+pub fn visit_exprs_mut(stmts: &mut [Statement], f: &mut dyn FnMut(&mut Expr)) {
+    visit_stmts_children_mut(stmts, &mut |e| visit_expr_mut(e, f));
 }
 
 /// Calls `f` on every expression inside `e`, and then on `e`; see [`visit_exprs_mut`].
 pub fn visit_expr_mut(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
-    let all = |es: &mut [Expr], f: &mut dyn FnMut(&mut Expr)| {
-        es.iter_mut().for_each(|e| visit_expr_mut(e, f))
-    };
-    match e {
-        Expr::Identifier(_)
-        | Expr::Number(_)
-        | Expr::StringLiteral(_)
-        | Expr::TransferPredicate(_)
-        | Expr::MemorySpace(_)
-        | Expr::Topology(_)
-        | Expr::MacroCall(_)
-        | Expr::SizeOf(_) => {}
-        Expr::EnumVariant(v) => {
-            if let Some(payload) = &mut v.payload {
-                all(payload, f);
-            }
-        }
-        Expr::Transfer(t) => visit_expr_mut(&mut t.expr, f),
-        Expr::FunctionCall(c) => all(&mut c.args, f),
-        Expr::IndirectCall(c) => {
-            visit_expr_mut(&mut c.callee, f);
-            all(&mut c.args, f);
-        }
-        Expr::Array(a) => all(&mut a.elements, f),
-        Expr::MemberAccess(m) => visit_expr_mut(&mut m.base, f),
-        Expr::IndexAccess(i) => {
-            visit_expr_mut(&mut i.base, f);
-            visit_expr_mut(&mut i.index, f);
-        }
-        Expr::MethodCall(m) => {
-            visit_expr_mut(&mut m.base, f);
-            all(&mut m.args, f);
-        }
-        Expr::BinaryOp(b) => {
-            visit_expr_mut(&mut b.lhs, f);
-            visit_expr_mut(&mut b.rhs, f);
-        }
-        Expr::RelationalOp(r) => {
-            visit_expr_mut(&mut r.lhs, f);
-            visit_expr_mut(&mut r.rhs, f);
-        }
-        Expr::LogicalOp(l) => {
-            visit_expr_mut(&mut l.lhs, f);
-            visit_expr_mut(&mut l.rhs, f);
-        }
-        Expr::UnaryOp(u) => visit_expr_mut(&mut u.expr, f),
-        Expr::Borrow(b) => visit_expr_mut(&mut b.expr, f),
-        Expr::Dereference(d) => visit_expr_mut(&mut d.expr, f),
-        Expr::UnsafeBlock(b) => {
-            visit_exprs_mut(&mut b.stmts, f);
-            if let Some(r) = &mut b.ret {
-                visit_expr_mut(r, f);
-            }
-        }
-        Expr::ComptimeBlock(b) => {
-            visit_exprs_mut(&mut b.stmts, f);
-            if let Some(r) = &mut b.ret {
-                visit_expr_mut(r, f);
-            }
-        }
-        Expr::SpawnOn(b) => {
-            visit_exprs_mut(&mut b.stmts, f);
-            if let Some(r) = &mut b.ret {
-                visit_expr_mut(r, f);
-            }
-        }
-        Expr::TaskBlock(b) => {
-            visit_exprs_mut(&mut b.stmts, f);
-            if let Some(r) = &mut b.ret {
-                visit_expr_mut(r, f);
-            }
-        }
-        Expr::StructInit(s) => s.fields.iter_mut().for_each(|(_, e)| visit_expr_mut(e, f)),
-        Expr::If(i) => {
-            visit_expr_mut(&mut i.cond, f);
-            visit_exprs_mut(&mut i.then_block, f);
-            if let Some(b) = &mut i.else_block {
-                visit_exprs_mut(b, f);
-            }
-        }
-        Expr::Range(r) => {
-            visit_expr_mut(&mut r.start, f);
-            visit_expr_mut(&mut r.end, f);
-        }
-        Expr::Match(m) => {
-            visit_expr_mut(&mut m.expr, f);
-            m.arms
-                .iter_mut()
-                .for_each(|arm| visit_exprs_mut(&mut arm.body, f));
-        }
-        Expr::Grad(g) => all(&mut g.args, f),
-        Expr::Vjp(v) => {
-            all(&mut v.args, f);
-            visit_expr_mut(&mut v.cotangent, f);
-        }
-        Expr::Jvp(j) => {
-            all(&mut j.args, f);
-            visit_expr_mut(&mut j.tangent, f);
-        }
-        Expr::VecMacro(v) => all(&mut v.elements, f),
-        Expr::Closure(c) => visit_expr_mut(&mut c.body, f),
-        Expr::AsCast(c) => visit_expr_mut(&mut c.expr, f),
-        Expr::Print(p) => all(&mut p.args, f),
-        Expr::Println(p) => all(&mut p.args, f),
-        Expr::InlineMlir(m) => {
-            m.inputs
-                .iter_mut()
-                .for_each(|(_, e, _)| visit_expr_mut(e, f));
-            all(&mut m.clobbers, f);
-        }
-    }
+    visit_expr_children_mut(e, &mut |c| visit_expr_mut(c, f));
     f(e);
 }
 
-/// Calls `f` on every expression in `stmts`, each one before the expressions inside it, and
-/// skips the expressions inside one for which `f` returns false.
-pub fn visit_exprs_mut_pruned(stmts: &mut [Statement], f: &mut dyn FnMut(&mut Expr) -> bool) {
-    for stmt in stmts {
-        match stmt {
-            Statement::LetDecl(l) => visit_expr_mut_pruned(&mut l.expr, f),
-            Statement::Return(r) => {
-                if let Some(e) = &mut r.expr {
-                    visit_expr_mut_pruned(e, f);
-                }
-            }
-            Statement::ExprStmt(e) => visit_expr_mut_pruned(&mut e.expr, f),
-            Statement::ForLoop(l) => {
-                visit_expr_mut_pruned(&mut l.iterable, f);
-                l.invariants
-                    .iter_mut()
-                    .for_each(|e| visit_expr_mut_pruned(e, f));
-                visit_exprs_mut_pruned(&mut l.body, f);
-            }
-            Statement::Assign(a) => {
-                visit_expr_mut_pruned(&mut a.lhs, f);
-                visit_expr_mut_pruned(&mut a.rhs, f);
-            }
-            Statement::CompoundAssign(a) => {
-                visit_expr_mut_pruned(&mut a.lhs, f);
-                visit_expr_mut_pruned(&mut a.rhs, f);
-            }
-            Statement::Assert(a) => visit_expr_mut_pruned(&mut a.expr, f),
-            Statement::Loop(l) => {
-                l.invariants
-                    .iter_mut()
-                    .for_each(|e| visit_expr_mut_pruned(e, f));
-                visit_exprs_mut_pruned(&mut l.body, f);
-            }
-            Statement::Break(_)
-            | Statement::Continue(_)
-            | Statement::MacroCall(_)
-            | Statement::Drop(_)
-            | Statement::Error(_) => {}
-        }
-    }
-}
-
 /// Calls `f` on `e` and then on every expression inside it, skipping the expressions inside one
-/// for which `f` returns false. See [`visit_exprs_mut_pruned`].
+/// for which `f` returns false.
 pub fn visit_expr_mut_pruned(e: &mut Expr, f: &mut dyn FnMut(&mut Expr) -> bool) {
     if !f(e) {
         return;
     }
-    let all = |es: &mut [Expr], f: &mut dyn FnMut(&mut Expr) -> bool| {
-        es.iter_mut().for_each(|e| visit_expr_mut_pruned(e, f))
-    };
-    match e {
-        Expr::Identifier(_)
-        | Expr::Number(_)
-        | Expr::StringLiteral(_)
-        | Expr::TransferPredicate(_)
-        | Expr::MemorySpace(_)
-        | Expr::Topology(_)
-        | Expr::MacroCall(_)
-        | Expr::SizeOf(_) => {}
-        Expr::EnumVariant(v) => {
-            if let Some(payload) = &mut v.payload {
-                all(payload, f);
-            }
-        }
-        Expr::Transfer(t) => visit_expr_mut_pruned(&mut t.expr, f),
-        Expr::FunctionCall(c) => all(&mut c.args, f),
-        Expr::IndirectCall(c) => {
-            visit_expr_mut_pruned(&mut c.callee, f);
-            all(&mut c.args, f);
-        }
-        Expr::Array(a) => all(&mut a.elements, f),
-        Expr::MemberAccess(m) => visit_expr_mut_pruned(&mut m.base, f),
-        Expr::IndexAccess(i) => {
-            visit_expr_mut_pruned(&mut i.base, f);
-            visit_expr_mut_pruned(&mut i.index, f);
-        }
-        Expr::MethodCall(m) => {
-            visit_expr_mut_pruned(&mut m.base, f);
-            all(&mut m.args, f);
-        }
-        Expr::BinaryOp(b) => {
-            visit_expr_mut_pruned(&mut b.lhs, f);
-            visit_expr_mut_pruned(&mut b.rhs, f);
-        }
-        Expr::RelationalOp(r) => {
-            visit_expr_mut_pruned(&mut r.lhs, f);
-            visit_expr_mut_pruned(&mut r.rhs, f);
-        }
-        Expr::LogicalOp(l) => {
-            visit_expr_mut_pruned(&mut l.lhs, f);
-            visit_expr_mut_pruned(&mut l.rhs, f);
-        }
-        Expr::UnaryOp(u) => visit_expr_mut_pruned(&mut u.expr, f),
-        Expr::Borrow(b) => visit_expr_mut_pruned(&mut b.expr, f),
-        Expr::Dereference(d) => visit_expr_mut_pruned(&mut d.expr, f),
-        Expr::UnsafeBlock(b) => {
-            visit_exprs_mut_pruned(&mut b.stmts, f);
-            if let Some(r) = &mut b.ret {
-                visit_expr_mut_pruned(r, f);
-            }
-        }
-        Expr::ComptimeBlock(b) => {
-            visit_exprs_mut_pruned(&mut b.stmts, f);
-            if let Some(r) = &mut b.ret {
-                visit_expr_mut_pruned(r, f);
-            }
-        }
-        Expr::SpawnOn(b) => {
-            visit_exprs_mut_pruned(&mut b.stmts, f);
-            if let Some(r) = &mut b.ret {
-                visit_expr_mut_pruned(r, f);
-            }
-        }
-        Expr::TaskBlock(b) => {
-            visit_exprs_mut_pruned(&mut b.stmts, f);
-            if let Some(r) = &mut b.ret {
-                visit_expr_mut_pruned(r, f);
-            }
-        }
-        Expr::StructInit(s) => s
-            .fields
-            .iter_mut()
-            .for_each(|(_, e)| visit_expr_mut_pruned(e, f)),
-        Expr::If(i) => {
-            visit_expr_mut_pruned(&mut i.cond, f);
-            visit_exprs_mut_pruned(&mut i.then_block, f);
-            if let Some(b) = &mut i.else_block {
-                visit_exprs_mut_pruned(b, f);
-            }
-        }
-        Expr::Range(r) => {
-            visit_expr_mut_pruned(&mut r.start, f);
-            visit_expr_mut_pruned(&mut r.end, f);
-        }
-        Expr::Match(m) => {
-            visit_expr_mut_pruned(&mut m.expr, f);
-            m.arms
-                .iter_mut()
-                .for_each(|arm| visit_exprs_mut_pruned(&mut arm.body, f));
-        }
-        Expr::Grad(g) => all(&mut g.args, f),
-        Expr::Vjp(v) => {
-            all(&mut v.args, f);
-            visit_expr_mut_pruned(&mut v.cotangent, f);
-        }
-        Expr::Jvp(j) => {
-            all(&mut j.args, f);
-            visit_expr_mut_pruned(&mut j.tangent, f);
-        }
-        Expr::VecMacro(v) => all(&mut v.elements, f),
-        Expr::Closure(c) => visit_expr_mut_pruned(&mut c.body, f),
-        Expr::AsCast(c) => visit_expr_mut_pruned(&mut c.expr, f),
-        Expr::Print(p) => all(&mut p.args, f),
-        Expr::Println(p) => all(&mut p.args, f),
-        Expr::InlineMlir(m) => {
-            m.inputs
-                .iter_mut()
-                .for_each(|(_, e, _)| visit_expr_mut_pruned(e, f));
-            all(&mut m.clobbers, f);
-        }
-    }
+    visit_expr_children_mut(e, &mut |c| visit_expr_mut_pruned(c, f));
 }
 
 impl Expr {

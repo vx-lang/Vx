@@ -3345,12 +3345,28 @@ impl<'c> MeliorGenerator<'c> {
                 }
                 None
             }
+            Expr::BinaryOp(b) if b.op == syntax::expr::BinaryOp::MatMul => {
+                let syntax::Type::Tensor(elem, ls, place) =
+                    self.infer_ast_type_in(&b.lhs, locals)?
+                else {
+                    return None;
+                };
+                let syntax::Type::Tensor(_, rs, _) = self.infer_ast_type_in(&b.rhs, locals)? else {
+                    return None;
+                };
+                if ls.len() == 2 && rs.len() == 2 {
+                    Some(syntax::Type::Tensor(
+                        elem,
+                        vec![ls[0].clone(), rs[1].clone()],
+                        place,
+                    ))
+                } else {
+                    None
+                }
+            }
             Expr::BinaryOp(b) => {
                 let Some(l) = self.infer_ast_type_in(&b.lhs, locals) else {
-                    return match (&b.op, &b.operand_ty) {
-                        (syntax::expr::BinaryOp::MatMul, _) | (_, None) => None,
-                        (_, Some(e)) => Some(syntax::Type::Scalar(e.clone())),
-                    };
+                    return b.operand_ty.clone().map(syntax::Type::Scalar);
                 };
                 if matches!(l, syntax::Type::Tensor(..)) {
                     return Some(l);

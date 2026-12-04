@@ -32,6 +32,8 @@
 // CHECK-NEXT: {{^}}tensor_op_shadow 3.5 3.5{{$}}
 // CHECK-NEXT: {{^}}spawn_shadow 5{{$}}
 // CHECK-NEXT: {{^}}escape_ref_shadow 42{{$}}
+// CHECK-NEXT: {{^}}matmul_in_branch 9{{$}}
+// CHECK-NEXT: {{^}}shadow_pointer_with_field 31{{$}}
 
 import core::ops;
 import core::option;
@@ -280,24 +282,47 @@ fn spawn_shadow() -> i64 {
   return out;
 }
 
-fn return_shadowed_ref(x : &mut i64, y : &mut i64) -> &i64 {
+fn return_shadowed_ref(x : &mut i64, b : &BoxRef) -> &i64 {
   let h = Holder {
     r : x
   };
   if true {
-    let h = BoxRef {
-      r : y
-    };
+    let h = b;
     return &*h.r;
   }
-  return &*y;
+  return &*b.r;
 }
 
 fn escape_ref_shadow() -> i64 {
   let mut a = 1i64;
   let mut b = 42i64;
-  let r = return_shadowed_ref(&mut a, &mut b);
+  let box_ref = BoxRef {
+    r : &mut b
+  };
+  let r = return_shadowed_ref(&mut a, &box_ref);
   return *r;
+}
+
+fn matmul_in_branch() -> i32 {
+  let d = if true {
+    let a2 = Tensor<f32, [2, 3]>::fill(1.0);
+    let b2 = Tensor<f32, [3, 4]>::fill(3.0);
+    let e = a2 @ b2;
+    e
+  } else {
+    Tensor<f32, [2, 4]>::fill(0.0)
+  };
+  return d[1][3] as i32;
+}
+
+fn shadow_pointer_with_field() -> i64 {
+  let pair = Pair {
+    a : 31i64,
+    b : 40i64
+  };
+  let p : &Pair = &pair;
+  let p = (*p).a;
+  return p;
 }
 
 fn main() -> i32 {
@@ -317,5 +342,7 @@ fn main() -> i32 {
   println!("tensor_op_shadow {} {}", tensor_op_same_block(), tensor_op_in_if(true));
   println!("spawn_shadow {}", spawn_shadow());
   println!("escape_ref_shadow {}", escape_ref_shadow());
+  println!("matmul_in_branch {}", matmul_in_branch());
+  println!("shadow_pointer_with_field {}", shadow_pointer_with_field());
   return 0;
 }

@@ -2625,15 +2625,31 @@ impl<'r> Lowerer<'r> {
                     Binding::Place { .. } => None,
                 }
             }
+            Expr::BinaryOp(b) if b.op == BinaryOp::MatMul => {
+                let LoweredTy::Tensor { elem, shape: ls } =
+                    self.infer_expr_ty_in(&b.lhs, locals)?
+                else {
+                    return None;
+                };
+                let LoweredTy::Tensor { shape: rs, .. } = self.infer_expr_ty_in(&b.rhs, locals)?
+                else {
+                    return None;
+                };
+                if ls.len() == 2 && rs.len() == 2 {
+                    Some(LoweredTy::Tensor {
+                        elem,
+                        shape: vec![ls[0].clone(), rs[1].clone()],
+                    })
+                } else {
+                    None
+                }
+            }
             Expr::BinaryOp(b) => {
                 // Mirror `lower_expr`: the result is the tensor side if either operand is a tensor,
                 // else the left operand's type. A match arm's `r * 3` reads a binding whose type
                 // may not be known here, so the checker's operand type gives the answer there.
                 let Some(l) = self.infer_expr_ty_in(&b.lhs, locals) else {
-                    return match (&b.op, &b.operand_ty) {
-                        (BinaryOp::MatMul, _) | (_, None) => None,
-                        (_, Some(e)) => Some(LoweredTy::Scalar(e.clone())),
-                    };
+                    return b.operand_ty.clone().map(LoweredTy::Scalar);
                 };
                 if matches!(l, LoweredTy::Tensor { .. }) {
                     return Some(l);
