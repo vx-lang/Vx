@@ -32,8 +32,10 @@ A package is one of these:
 - A package that `vxc --package NAME=DIR` gives.
 - The program: the files that `vxc` compiles, and the files that they import from beside them.
 
-The compiler finds the package of a module from the root that its import path resolved against.
-It knows this before it reads any function body.
+The compiler finds the package of a module from the folder that holds its file, whatever import
+path reads the file. When two package folders hold the file, the inner folder gives the package.
+A file that `vxc` compiles is in the program. The compiler knows the package before it reads any
+function body.
 
 A workspace group is a set of packages that a manifest declares, and that always release
 together. Vx has no manifest yet, so `ws` waits for it (section 8).
