@@ -306,6 +306,8 @@ pub fn check_seam_buffers(
 /// startup time. If the solver cannot start, each obligation reports that it was not verified.
 pub struct Solver {
     backend: Backend,
+    /// With both solvers: each disagreement of the two, as `vx_solver::disagreement` says.
+    disagreements: Vec<String>,
 }
 
 enum Backend {
@@ -313,6 +315,8 @@ enum Backend {
     Z3(Option<Pipe>),
     /// A session of the solver written in Vx, or why it could not start.
     Vx(Result<crate::hir::vx_solver::Session, String>),
+    /// Both. The verdict is the one of z3.
+    Both(Option<Pipe>, Result<crate::hir::vx_solver::Session, String>),
 }
 
 struct Pipe {
@@ -328,22 +332,31 @@ const SENTINEL: &str = "<<SEAM-DONE>>";
 const VX_PREAMBLE: &str = "(set-option :produce-proofs true)\n";
 
 impl Solver {
-    /// The solver that `VX_SOLVER` chooses: the one written in Vx for `vx`, else z3. Never fails
-    /// here: if the solver cannot be started, `query` reports each obligation as undischarged
-    /// rather than certifying it (Vx#374).
+    /// The solver that `VX_SOLVER` chooses: the one written in Vx for `vx`, both for `both`,
+    /// else z3. Never fails here: if the solver cannot be started, `query` reports each obligation
+    /// as undischarged rather than certifying it (Vx#374).
     pub fn new() -> Self {
-        if crate::hir::vx_solver::chosen() {
-            Self::vx()
-        } else {
-            Self::z3()
+        use crate::hir::vx_solver::Choice;
+        match crate::hir::vx_solver::choice() {
+            Choice::Z3 => Self::z3(),
+            Choice::Vx => Self::vx(),
+            Choice::Both => Solver::with(Backend::Both(
+                Self::start().ok(),
+                crate::hir::vx_solver::library_path().and_then(|p| Self::session_at(&p)),
+            )),
+        }
+    }
+
+    fn with(backend: Backend) -> Self {
+        Solver {
+            backend,
+            disagreements: Vec::new(),
         }
     }
 
     /// A z3 process, whatever `VX_SOLVER` says.
     pub fn z3() -> Self {
-        Solver {
-            backend: Backend::Z3(Self::start().ok()),
-        }
+        Solver::with(Backend::Z3(Self::start().ok()))
     }
 
     /// A session of the solver written in Vx, whatever `VX_SOLVER` says. vxc checks each of its
@@ -351,25 +364,35 @@ impl Solver {
     pub fn vx() -> Self {
         match crate::hir::vx_solver::library_path() {
             Ok(path) => Self::vx_at(&path),
-            Err(e) => Solver {
-                backend: Backend::Vx(Err(e)),
-            },
+            Err(e) => Solver::with(Backend::Vx(Err(e))),
         }
     }
 
     /// A session of the solver written in Vx, from the library at `path`.
     pub fn vx_at(path: &std::path::Path) -> Self {
-        let session = crate::hir::vx_solver::Session::open_at(path).and_then(|mut s| {
+        Solver::with(Backend::Vx(Self::session_at(path)))
+    }
+
+    /// z3 and a session of the solver written in Vx from the library at `path`, as for
+    /// `VX_SOLVER=both`. The verdict is the one of z3.
+    pub fn both_at(path: &std::path::Path) -> Self {
+        Solver::with(Backend::Both(Self::start().ok(), Self::session_at(path)))
+    }
+
+    /// The disagreements of the two solvers so far, when this has both.
+    pub fn disagreements(&self) -> &[String] {
+        &self.disagreements
+    }
+
+    fn session_at(path: &std::path::Path) -> Result<crate::hir::vx_solver::Session, String> {
+        crate::hir::vx_solver::Session::open_at(path).and_then(|mut s| {
             let reply = s.run(&format!("{PREAMBLE}{VX_PREAMBLE}"));
             if reply.is_empty() {
                 Ok(s)
             } else {
                 Err(format!("the solver did not take the preamble: {reply}"))
             }
-        });
-        Solver {
-            backend: Backend::Vx(session),
-        }
+        })
     }
 
     fn start() -> Result<Pipe, String> {
@@ -399,6 +422,19 @@ impl Solver {
             Backend::Z3(pipe) => Self::query_z3(pipe, body),
             Backend::Vx(Ok(session)) => Self::query_vx(session, body),
             Backend::Vx(Err(e)) => Err(crate::hir::solver::vx_missing_message(e)),
+            Backend::Both(pipe, session) => {
+                let from_z3 = Self::query_z3(pipe, body);
+                let from_vx = match session {
+                    Ok(session) => Self::ask_vx(session, body),
+                    Err(e) => Err(crate::hir::solver::vx_missing_message(e)),
+                };
+                let z3 = from_z3.as_ref().ok().map(|(violable, _)| *violable);
+                if let Some(report) = crate::hir::vx_solver::disagreement("seam.rs", z3, &from_vx) {
+                    crate::hir::vx_solver::report_disagreement(&report, body);
+                    self.disagreements.push(report);
+                }
+                from_z3
+            }
         }
     }
 
@@ -460,10 +496,7 @@ impl Solver {
         body: &str,
     ) -> Result<(bool, String), String> {
         use crate::hir::vx_solver::Answer;
-        let Some((commands, _)) = body.split_once("(check-sat)") else {
-            return Err("a seam obligation has no check-sat".into());
-        };
-        match session.check(&format!("{PREAMBLE}{VX_PREAMBLE}"), commands)? {
+        match Self::ask_vx(session, body)? {
             Answer::Sat(values) => {
                 let model: Vec<&str> = values.lines().map(str::trim).collect();
                 Ok((true, model.join(" ")))
@@ -471,6 +504,18 @@ impl Solver {
             Answer::Unsat => Ok((false, String::new())),
             Answer::Unknown => Err("the solver written in Vx answered unknown".into()),
         }
+    }
+
+    /// The answer of the solver written in Vx to the commands of `body` before its `check-sat`,
+    /// after vxc checked it, or why the check did not pass.
+    fn ask_vx(
+        session: &mut crate::hir::vx_solver::Session,
+        body: &str,
+    ) -> Result<crate::hir::vx_solver::Answer, String> {
+        let Some((commands, _)) = body.split_once("(check-sat)") else {
+            return Err("a seam obligation has no check-sat".into());
+        };
+        session.check(&format!("{PREAMBLE}{VX_PREAMBLE}"), commands)
     }
 
     /// Persistent-solver counterpart of [`check_seam`].
@@ -551,7 +596,7 @@ impl Default for Solver {
 
 impl Drop for Solver {
     fn drop(&mut self) {
-        if let Backend::Z3(Some(pipe)) = &mut self.backend {
+        if let Backend::Z3(Some(pipe)) | Backend::Both(Some(pipe), _) = &mut self.backend {
             use std::io::Write;
             // Best-effort clean shutdown; ignore errors (process may already be gone).
             let _ = pipe.stdin.write_all(b"(exit)\n");

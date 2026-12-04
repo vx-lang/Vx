@@ -1,0 +1,51 @@
+// RUN: vx-opt %s --pass-pipeline="builtin.module(convert-vx-to-standard)" | FileCheck %s --implicit-check-not=take_at_spawn
+
+// A loop starts a task in each pass. The task reads a field of a struct of its pass. The loop
+// gives the struct's slot a new value in each pass, so the `spawn` must copy the slot: the task
+// then reads its own copy, not the slot, which already holds the value of a later pass.
+
+module {
+  func.func private @use(i64)
+
+  // The `spawn` loads the whole struct from the slot and puts it in the task's environment.
+  // CHECK-LABEL: func.func @main
+  // CHECK: %[[VALUE:.*]] = llvm.load %[[SLOT:.*]] : !llvm.ptr -> !llvm.struct<(i64, i64)>
+  // CHECK: llvm.store %[[VALUE]], %{{.*}} : !llvm.struct<(i64, i64)>, !llvm.ptr
+  // CHECK: llvm.call @vx_task_start_at
+
+  // The task puts the value in a slot of its own, and reads the field there.
+  // CHECK-LABEL: func.func private @vx_task_
+  // CHECK: %[[COPY:.*]] = llvm.load %{{.*}} : !llvm.ptr -> !llvm.struct<(i64, i64)>
+  // CHECK: %[[OWN:.*]] = llvm.alloca %{{.*}} x !llvm.struct<(i64, i64)>
+  // CHECK: llvm.store %[[COPY]], %[[OWN]]
+  // CHECK: llvm.getelementptr %[[OWN]][0, 0]
+  func.func @main() {
+    vx.spawn topology(10) {
+      %c0 = arith.constant 0 : i64
+      %c1 = arith.constant 1 : i64
+      %c3 = arith.constant 3 : i64
+      %one = llvm.mlir.constant(1 : i32) : i32
+      %slot = llvm.alloca %one x !llvm.struct<(i64, i64)> : (i32) -> !llvm.ptr
+      cf.br ^head(%c0 : i64)
+    ^head(%i: i64):
+      %more = arith.cmpi slt, %i, %c3 : i64
+      cf.cond_br %more, ^body, ^exit
+    ^body:
+      llvm.intr.lifetime.start %slot : !llvm.ptr
+      %id = llvm.getelementptr %slot[0, 0] : (!llvm.ptr) -> !llvm.ptr, !llvm.struct<(i64, i64)>
+      llvm.store %i, %id : i64, !llvm.ptr
+      vx.spawn topology(11) {
+        "vx.take_at_spawn"(%slot) {value_type = !llvm.struct<(i64, i64)>} : (!llvm.ptr) -> ()
+        %field = llvm.getelementptr %slot[0, 0] : (!llvm.ptr) -> !llvm.ptr, !llvm.struct<(i64, i64)>
+        %v = llvm.load %field : !llvm.ptr -> i64
+        func.call @use(%v) : (i64) -> ()
+        vx.yield
+      }
+      %next = arith.addi %i, %c1 : i64
+      cf.br ^head(%next : i64)
+    ^exit:
+      vx.yield
+    }
+    return
+  }
+}

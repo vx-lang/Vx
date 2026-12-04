@@ -529,6 +529,9 @@ struct Lowerer<'r> {
     /// The `Result` type of the next task region, when its task can fail. An `Err` value at its
     /// end cancels its `tasks` block (F3).
     region_cancels_on_err: Option<Type>,
+    /// The variables that the next task region moves or copies. The region starts with a
+    /// `TaskTakes` for each one that is in a slot.
+    region_takes: Vec<Symbol>,
     /// Tensor-type side table `GID -> (element, shape)`, recorded as tensor-typed values are emitted.
     /// Tensor GIDs are content hashes, so codegen recovers a tensor's memref shape from here rather
     /// than by inverting the GID (which is impossible). Committed onto the worker.
@@ -690,6 +693,7 @@ impl<'r> Lowerer<'r> {
             task_bodies: Vec::new(),
             region_tail_slot: None,
             region_cancels_on_err: None,
+            region_takes: Vec::new(),
             tensor_types: Vec::new(),
             strings: Vec::new(),
             ast_types: HashMap::new(),
@@ -4389,6 +4393,7 @@ impl<'r> Lowerer<'r> {
             self.region_cancels_on_err = u.cancels_on_err.clone();
             let task = kind == crate::syntax::TaskBlockKind::Spawn;
             if task {
+                self.region_takes = u.takes.clone();
                 self.task_bodies.push(TaskBody {
                     spawn_depth: self.spawn_depth + 1,
                     want_value,
@@ -4630,6 +4635,7 @@ impl<'r> Lowerer<'r> {
     ) -> Lowered<Option<Val>> {
         let tail_slot = self.region_tail_slot.take();
         let cancels_on_err = self.region_cancels_on_err.take();
+        let takes = std::mem::take(&mut self.region_takes);
         let on_device = !matches!(
             imm as u32 as i32,
             crate::arch::TASK_DISPATCH_ID | crate::arch::TASKS_BLOCK_DISPATCH_ID
@@ -4655,6 +4661,23 @@ impl<'r> Lowerer<'r> {
             Register(0),
             imm,
         );
+        for name in &takes {
+            match self.scope.get(name) {
+                Some(Binding::Slot { reg, .. }) => {
+                    let reg = *reg;
+                    self.emit_effect(Opcode::TaskTakes, reg, Register(0), 0);
+                }
+                // A value in a register is copied into the task anyway. A struct value in a
+                // register is in a slot, and the code generator finds it.
+                Some(Binding::Reg(v)) => {
+                    let reg = v.reg;
+                    self.emit_effect(Opcode::TaskTakes, reg, Register(0), 0);
+                }
+                // A reference that has no address in memory: the task reads what it names.
+                Some(Binding::Place { .. }) => {}
+                None => panic!("the task takes '{name}', which has no binding"),
+            }
+        }
         if launch.across {
             self.emit_effect(Opcode::AcrossRegion, Register(0), Register(0), 0);
         }
@@ -4944,6 +4967,15 @@ impl<'r> Lowerer<'r> {
     /// call's return (`VecIter::next -> Option<i32>`), a `let` binding. Falls back to `lowered_ty`
     /// for everything else. (#242)
     fn lower_ty_synth(&mut self, ty: &Type) -> Option<LoweredTy> {
+        // A checker-level wrapper stores its inner value, as in `lowered_ty`.
+        if let Type::Verified(inner)
+        | Type::Distinct(inner)
+        | Type::DisjointRanges(inner)
+        | Type::Ref(inner, _)
+        | Type::Pinned(inner, _) = ty
+        {
+            return self.lower_ty_synth(inner);
+        }
         if matches!(ty, Type::Closure(..)) {
             return Some(LoweredTy::Aggregate(self.closure_pair_layout()));
         }

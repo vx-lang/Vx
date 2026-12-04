@@ -10,6 +10,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+use crate::hir::vx_solver::{fnv1a, QUERIES_FOLDER};
 use crate::syntax::*;
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -26,7 +27,7 @@ pub struct SmtProver {
     /// The integer type of each declared name whose range is a fact.
     ranges: std::collections::HashMap<String, ElementType>,
     /// Whether a fact multiplies two values that are not constants, or divides by one. Only then
-    /// does z3 need nonlinear arithmetic, which is much slower.
+    /// does the query need nonlinear arithmetic (QF_NIA), which is much slower.
     nonlinear: bool,
     /// The sort of each name that a fact uses as a number or as a condition.
     sorts: std::collections::HashMap<String, Sort>,
@@ -142,23 +143,46 @@ impl SmtProver {
             body.push_str(&format!("(assert {})\n", assertion));
         }
 
-        let start = std::time::Instant::now();
-        // The solver written in Vx knows linear arithmetic only, so z3 answers a nonlinear query.
-        let (script, answer) = if !self.nonlinear && crate::hir::vx_solver::chosen() {
-            prove_with_vx(&body)?
-        } else {
-            let logic = if self.nonlinear { "QF_NIA" } else { "QF_LIA" };
-            prove_with_z3(&format!(
-                "(set-option :rlimit {Z3_STEP_LIMIT})\n(set-logic {logic})\n{body}(check-sat)\n"
-            ))?
+        use crate::hir::vx_solver::{Answer, Choice};
+        let logic = if self.nonlinear { "QF_NIA" } else { "QF_LIA" };
+        let z3_script = format!(
+            "(set-option :rlimit {Z3_STEP_LIMIT})\n(set-logic {logic})\n{body}(check-sat)\n"
+        );
+        let status = |answer: &Result<bool, String>| match answer {
+            Ok(true) => "sat",
+            Ok(false) => "unsat",
+            Err(_) => "unknown",
         };
-        if let Some(folder) = folder {
-            let status = match answer {
-                Ok(true) => "sat",
-                Ok(false) => "unsat",
-                Err(_) => "unknown",
+        let start = std::time::Instant::now();
+        let choice = crate::hir::vx_solver::choice();
+        let (script, answer) = match choice {
+            Choice::Vx => prove_with_vx(logic, &body)?,
+            Choice::Z3 | Choice::Both => prove_with_z3(&z3_script)?,
+        };
+        let time = start.elapsed();
+        // With both solvers, the solver written in Vx answers too, and the answer of z3 stands.
+        let mut vx_call = None;
+        if choice == Choice::Both {
+            let start = std::time::Instant::now();
+            let (vx_script, vx) = ask_vx(logic, &body)?;
+            let vx_time = start.elapsed();
+            if let Some(report) = crate::hir::vx_solver::disagreement(
+                "the prover",
+                answer.as_ref().ok().copied(),
+                &vx,
+            ) {
+                crate::hir::vx_solver::report_disagreement(&report, &vx_script);
+            }
+            let vx_status = match vx {
+                Ok(Answer::Sat(_)) => "sat",
+                Ok(Answer::Unsat) => "unsat",
+                Ok(Answer::Unknown) => "unknown",
+                Err(_) => "rejected",
             };
-            save_query(folder, &script, status, start.elapsed());
+            vx_call = Some((vx_status, vx_time));
+        }
+        if let Some(folder) = folder {
+            save_query(folder, &script, status(&answer), time, vx_call);
         }
         answer
     }
@@ -552,27 +576,39 @@ fn prove_with_z3(script: &str) -> Asked {
     Ok((script.to_string(), answer))
 }
 
-/// The most work the solver written in Vx may do on one query. A step is a conflict or a
-/// propagation of the SAT solver, or a pivot, a branch or a cut of simplex. It counts steps, not
-/// seconds, so the answer is the same on every machine. Each query of a run of the test suite
-/// needed at most 923 steps.
-const VX_STEP_LIMIT: u64 = 10_000;
+/// The most work the solver written in Vx may do on one query of the logic `logic`. A step is a
+/// conflict or a propagation of the SAT solver, a pivot, a branch or a cut of simplex, or a
+/// lemma of a product. It counts steps, not seconds, so the answer is the same on every machine.
+/// In a run of the test suite, each linear query (QF_LIA) needed at most 923 steps, and each
+/// nonlinear one (QF_NIA) that the solver answered at most 9834.
+fn vx_step_limit(logic: &str) -> u64 {
+    if logic == "QF_NIA" {
+        20_000
+    } else {
+        10_000
+    }
+}
 
-/// The commands before the assertions of a query to the solver written in Vx.
-fn vx_preamble() -> String {
+/// The commands before the assertions of a query to the solver written in Vx, with the logic
+/// `logic`.
+fn vx_preamble(logic: &str) -> String {
     format!(
-        "(set-option :produce-proofs true)\n(set-option :rlimit {VX_STEP_LIMIT})\n\
-         (set-logic QF_LIA)\n"
+        "(set-option :produce-proofs true)\n(set-option :rlimit {})\n(set-logic {logic})\n",
+        vx_step_limit(logic)
     )
 }
 
 /// Sends the declarations and assertions of `body` to a new session of the solver written in
-/// Vx, and checks its answer (`vx_solver::Session::check`). Returns the query and the answer.
-fn prove_with_vx(body: &str) -> Asked {
-    use crate::hir::vx_solver::{Answer, Session};
+/// Vx, and checks its answer (`vx_solver::Session::check`). Returns the query and the answer
+/// after the check, or why the check did not pass.
+fn ask_vx(
+    logic: &str,
+    body: &str,
+) -> Result<(String, Result<crate::hir::vx_solver::Answer, String>), String> {
+    use crate::hir::vx_solver::Session;
     let mut session =
         Session::open().map_err(|e| crate::hir::solver::prover_vx_missing_message(&e))?;
-    let preamble = vx_preamble();
+    let preamble = vx_preamble(logic);
     let reply = session.run(&preamble);
     if !reply.is_empty() {
         return Err(format!(
@@ -580,12 +616,20 @@ fn prove_with_vx(body: &str) -> Asked {
         ));
     }
     let script = format!("{preamble}{body}(check-sat)\n");
-    let answer = match session.check(&preamble, body) {
+    Ok((script, session.check(&preamble, body)))
+}
+
+/// `ask_vx`, with an answer of `unknown` as an error.
+fn prove_with_vx(logic: &str, body: &str) -> Asked {
+    use crate::hir::vx_solver::Answer;
+    let (script, answer) = ask_vx(logic, body)?;
+    let answer = match answer {
         Ok(Answer::Sat(_)) => Ok(true),
         Ok(Answer::Unsat) => Ok(false),
         Ok(Answer::Unknown) => Err(format!(
             "the solver written in Vx found neither a proof nor a counterexample. It may have \
-             reached its limit of {VX_STEP_LIMIT} steps"
+             reached its limit of {} steps",
+            vx_step_limit(logic)
         )),
         Err(e) => Err(e),
     };
@@ -594,10 +638,16 @@ fn prove_with_vx(body: &str) -> Asked {
 
 /// With `VX_SOLVER_QUERIES=<folder>`, `prove` writes each query to `<folder>/<hash>.smt2`, with
 /// the answer of the solver. It also adds a line to `<folder>/calls.txt` for each call: the hash,
-/// the answer and the microseconds that the solver took.
-const QUERIES_FOLDER: &str = "VX_SOLVER_QUERIES";
-
-fn save_query(folder: &std::path::Path, script: &str, status: &str, time: std::time::Duration) {
+/// the answer and the microseconds that the solver took. With `VX_SOLVER=both`, the line has the
+/// answer of z3 and its microseconds, and then those of the solver written in Vx. The answer of the
+/// solver written in Vx is `rejected` when it did not pass the check of vxc.
+fn save_query(
+    folder: &std::path::Path,
+    script: &str,
+    status: &str,
+    time: std::time::Duration,
+    vx_call: Option<(&str, std::time::Duration)>,
+) {
     let fail = |e: std::io::Error| -> ! {
         panic!(
             "{QUERIES_FOLDER}: cannot write to {}: {e}",
@@ -615,20 +665,17 @@ fn save_query(folder: &std::path::Path, script: &str, status: &str, time: std::t
         .unwrap_or_else(|e| fail(e));
     std::fs::rename(&part, folder.join(format!("{hash}.smt2"))).unwrap_or_else(|e| fail(e));
     // One write of one short line to a file opened to append: lines of two workers do not mix.
-    let line = format!("{hash} {status} {}\n", time.as_micros());
+    let vx = match vx_call {
+        Some((vx_status, vx_time)) => format!(" {vx_status} {}", vx_time.as_micros()),
+        None => String::new(),
+    };
+    let line = format!("{hash} {status} {}{vx}\n", time.as_micros());
     std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(folder.join("calls.txt"))
         .and_then(|mut f| f.write_all(line.as_bytes()))
         .unwrap_or_else(|e| fail(e));
-}
-
-/// The 64-bit FNV-1a hash. It is the same in every run and on every machine.
-fn fnv1a(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| {
-        (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3)
-    })
 }
 
 /// The answer of z3 is its last line.
@@ -1308,9 +1355,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
         let query = "(set-logic QF_LIA)\n(declare-const |x| Int)\n(check-sat)\n";
         let other = "(set-logic QF_LIA)\n(check-sat)\n";
-        save_query(&folder, query, "sat", std::time::Duration::from_micros(7));
-        save_query(&folder, query, "sat", std::time::Duration::from_micros(9));
-        save_query(&folder, other, "unsat", std::time::Duration::from_micros(5));
+        let us = std::time::Duration::from_micros;
+        save_query(&folder, query, "sat", us(7), None);
+        save_query(&folder, query, "sat", us(9), Some(("sat", us(40))));
+        save_query(&folder, other, "unsat", us(5), Some(("rejected", us(3))));
         let mut names: Vec<String> = std::fs::read_dir(&folder)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -1331,7 +1379,7 @@ mod tests {
         );
         assert_eq!(
             std::fs::read_to_string(folder.join("calls.txt")).unwrap(),
-            format!("{hash} sat 7\n{hash} sat 9\n{other_hash} unsat 5\n")
+            format!("{hash} sat 7\n{hash} sat 9 sat 40\n{other_hash} unsat 5 rejected 3\n")
         );
         std::fs::remove_dir_all(&folder).unwrap();
     }

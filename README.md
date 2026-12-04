@@ -168,7 +168,7 @@ The compiler enforces strict invariants before codegen:
 | **Capacity admission** | `E6009`, `E6010` | Single tensors or multi-tensor working sets that exceed available memory |
 | **Transfer reachability** | `E6002` | Copying between memory domains with no declared hardware edge |
 | **Optimal transfer routing** | Cost Model | Sub-optimal routes; automatically prices containment hops across memory hierarchies |
-| **Seam contracts** | Prover (`z3`) | Reading an asynchronous transfer buffer before it has been synchronized |
+| **Seam contracts** | Prover (SMT solver) | Reading an asynchronous transfer buffer before it has been synchronized |
 | **Linear buffers** | Borrow Checker | Use-after-move of consumed device memory buffers |
 
 A differential test suite pairs each check against CUDA on an NVIDIA A100: errors that CUDA detects as runtime aborts, failed `cudaMalloc` allocations, or segfaults are caught by Vx at compile time.
@@ -233,7 +233,7 @@ ______________________________________________________________________
 ```mermaid
 flowchart TD
     SRC["Source Program (*.vx)"] --> PARSER["Parallel Frontend\n(256-bit GID content hashes)"]
-    FLEET["Machine Declaration (fleet/*.vx)"] --> CHECKER["Topology & Memory Algebra Engine\n(Capacity E6009, Visibility E6003, Z3 Seams)"]
+    FLEET["Machine Declaration (fleet/*.vx)"] --> CHECKER["Topology & Memory Algebra Engine\n(Capacity E6009, Visibility E6003, SMT Seams)"]
     PARSER --> CHECKER
     CHECKER --> HIR["Flat HIR Instruction Stream"]
     HIR --> MLIR["MLIR (Custom vx Dialect)"]
