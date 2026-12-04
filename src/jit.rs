@@ -421,11 +421,12 @@ pub fn compile_mlir_to_object(
         None,
         disable_llvm_optimizations,
         thread_sanitizer,
+        true,
     )
 }
 
 /// As `compile_mlir_to_object`, with `llc` at `codegen_level` when it is given, and at
-/// `opt_level` when it is not.
+/// `opt_level` when it is not. With `progress`, it prints a `[JIT]` line before each step.
 pub fn compile_mlir_to_object_with_codegen_level(
     mlir_src: &str,
     temp_dir: &std::path::Path,
@@ -433,6 +434,7 @@ pub fn compile_mlir_to_object_with_codegen_level(
     codegen_level: Option<u8>,
     disable_llvm_optimizations: bool,
     thread_sanitizer: bool,
+    progress: bool,
 ) -> Result<String, String> {
     let temp_mlir = temp_dir.join("input.mlir").to_string_lossy().into_owned();
     let temp_ll = temp_dir.join("input.ll").to_string_lossy().into_owned();
@@ -447,7 +449,9 @@ pub fn compile_mlir_to_object_with_codegen_level(
 
     let mlir_translate_path =
         std::env::var("MLIR_TRANSLATE_PATH").unwrap_or_else(|_| "mlir-translate".to_string());
-    println!("[JIT] Translating to LLVM IR...");
+    if progress {
+        println!("[JIT] Translating to LLVM IR...");
+    }
     let mut mlir_translate_cmd = Command::new(&mlir_translate_path);
     mlir_translate_cmd.args(["--mlir-to-llvmir", &temp_mlir]);
     let mlir_translate_out = run_cmd(mlir_translate_cmd, "mlir-translate")?;
@@ -492,7 +496,9 @@ pub fn compile_mlir_to_object_with_codegen_level(
     opt_args.push(temp_opt_ll.clone());
 
     let opt_path = std::env::var("OPT_PATH").unwrap_or_else(|_| "opt".to_string());
-    println!("[JIT] Optimizing LLVM IR (-O{})...", actual_opt_level);
+    if progress {
+        println!("[JIT] Optimizing LLVM IR (-O{})...", actual_opt_level);
+    }
     let mut opt_cmd = Command::new(&opt_path);
     opt_cmd.args(&opt_args);
     run_cmd(opt_cmd, "opt")?;
@@ -502,7 +508,9 @@ pub fn compile_mlir_to_object_with_codegen_level(
         Some(level) if !disable_llvm_optimizations => level,
         _ => actual_opt_level,
     };
-    println!("[JIT] Compiling to native object (-O{})...", llc_level);
+    if progress {
+        println!("[JIT] Compiling to native object (-O{})...", llc_level);
+    }
     let temp_obj = temp_dir.join("opt.o").to_string_lossy().into_owned();
     let mut llc_cmd = Command::new(&llc_path);
     llc_cmd.args([
@@ -521,7 +529,7 @@ pub fn compile_mlir_to_object_with_codegen_level(
 }
 
 /// Compile MLIR text and write the program to `exe`. It is the program that `run-jit` builds
-/// and runs.
+/// and runs. It prints no `[JIT]` lines, because it runs nothing.
 pub fn build_program(
     mlir_src: &str,
     exe: &std::path::Path,
@@ -529,37 +537,37 @@ pub fn build_program(
     disable_llvm_optimizations: bool,
 ) -> Result<(), String> {
     let temp_dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let obj = compile_mlir_to_object(
+    let obj = compile_mlir_to_object_with_codegen_level(
         mlir_src,
         temp_dir.path(),
         opt_level,
+        None,
         disable_llvm_optimizations,
+        false,
         false,
     )?;
     let exe = exe
         .to_str()
         .ok_or_else(|| format!("the path '{}' is not UTF-8", exe.display()))?;
-    link_program(&obj, exe, temp_dir.path(), false)?;
+    link_program(&obj, exe, temp_dir.path(), false, false)?;
     Ok(())
 }
 
 /// Link the object file `obj` into the program `exe`, with the libraries that a Vx program
-/// needs. `scratch` holds files that only the link reads. Answers LLVM's library directory.
+/// needs. `scratch` holds files that only the link reads. With `progress`, it prints a `[JIT]`
+/// line first. Answers LLVM's library directory.
 fn link_program(
     obj: &str,
     exe: &str,
     scratch: &std::path::Path,
     thread_sanitizer: bool,
+    progress: bool,
 ) -> Result<String, String> {
     let lib_npu = dispatch_library_path();
 
-    println!("[JIT] Linking native executable...");
-    let current_dir = std::env::current_dir().unwrap();
-    let profile_dir = if cfg!(debug_assertions) {
-        "debug"
-    } else {
-        "release"
-    };
+    if progress {
+        println!("[JIT] Linking native executable...");
+    }
 
     // Resolve through PATH by default (config.local puts the intended LLVM
     // first), matching how build.rs locates the toolchain. Hardcoding a
@@ -604,12 +612,6 @@ fn link_program(
     clang_cmd.args([
         &format!("-Wl,-rpath,{}", llvm_libdir),
         &format!("-Wl,-rpath,{}", parent_of(&runtime_lib)),
-        &format!(
-            "-Wl,-rpath,{}/target/{}",
-            current_dir.display(),
-            profile_dir
-        ),
-        // No longer need target/jit in rpath
     ]);
     if !shims.is_empty() {
         clang_cmd.arg(format!("-Wl,-rpath,{}", parent_of(&shims)));
@@ -735,7 +737,13 @@ pub fn execute_mlir_streams(
         .join("temp.out")
         .to_string_lossy()
         .into_owned();
-    let llvm_libdir = link_program(&temp_obj, &temp_exe, temp_dir.path(), thread_sanitizer)?;
+    let llvm_libdir = link_program(
+        &temp_obj,
+        &temp_exe,
+        temp_dir.path(),
+        thread_sanitizer,
+        true,
+    )?;
 
     println!("[JIT] Executing native binary...");
     let mut exe_cmd = Command::new(&temp_exe);

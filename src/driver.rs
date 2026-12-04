@@ -419,6 +419,14 @@ impl CompilerDriver {
                 ));
             }
         }
+        let output = if self.options.inputs.len() == 1 {
+            None
+        } else {
+            self.output_dir_for_several_inputs()?
+        };
+        if self.options.action == Action::EmitExe {
+            self.refuse_a_program_that_replaces_an_input(&output)?;
+        }
         if self.options.inputs.len() == 1 {
             return self.execute_one();
         }
@@ -428,15 +436,11 @@ impl CompilerDriver {
         // `import`, so a module that is both given here and imported by another input is
         // compiled twice, once as each unit. Every input is compiled even when an earlier one
         // fails: one run reports every error, and the exit status says how many inputs failed.
-        let output = self.output_dir_for_several_inputs()?;
         let mut failed: Vec<String> = Vec::new();
         for input in &self.options.inputs {
             let mut options = self.options.clone();
             options.inputs = vec![input.clone()];
-            options.output = output.as_ref().map(|(dir, extension)| {
-                dir.join(input.file_name().unwrap_or_default())
-                    .with_extension(extension)
-            });
+            options.output = Self::output_in_dir(input, &output);
             if let Err(e) = (CompilerDriver { options }).execute_one() {
                 eprintln!("{e}");
                 failed.push(input.to_string_lossy().into_owned());
@@ -454,21 +458,55 @@ impl CompilerDriver {
     }
 
     /// Where `--action emit-exe` writes the program: `-o`, or else the input without its
-    /// extension, so `hello.vx` gives `hello`. An input with no extension would give its own
-    /// path, and the program would overwrite the source, so that needs `-o`.
-    fn program_path(&self, main_file: &std::path::Path) -> Result<PathBuf, String> {
-        if let Some(out) = &self.options.output {
-            return Ok(out.clone());
+    /// extension, so `hello.vx` gives `hello`.
+    fn program_path(&self, main_file: &std::path::Path) -> PathBuf {
+        match &self.options.output {
+            Some(out) => out.clone(),
+            None => main_file.with_extension(""),
         }
-        let path = main_file.with_extension("");
-        if path == main_file {
-            return Err(format!(
-                "'{}' has no extension, so the program would replace it. \
-                 Give the program a name with -o.",
-                main_file.display()
-            ));
+    }
+
+    /// With several inputs and `-o <dir>`, the output of `input`: its own name in `dir`, with
+    /// the extension of the action.
+    fn output_in_dir(input: &std::path::Path, dir: &Option<(PathBuf, &str)>) -> Option<PathBuf> {
+        dir.as_ref().map(|(dir, extension)| {
+            dir.join(input.file_name().unwrap_or_default())
+                .with_extension(extension)
+        })
+    }
+
+    /// `--action emit-exe` must not write a program over an input. An input with no extension,
+    /// `-o` that names an input, or `-o .` with an input `prog` would each replace a source.
+    /// `./prog` and `prog` name the same file, so the check compares canonical paths.
+    fn refuse_a_program_that_replaces_an_input(
+        &self,
+        several: &Option<(PathBuf, &str)>,
+    ) -> Result<(), String> {
+        let sources: Vec<PathBuf> = self
+            .options
+            .inputs
+            .iter()
+            .filter_map(|input| input.canonicalize().ok())
+            .collect();
+        for input in &self.options.inputs {
+            let program = match Self::output_in_dir(input, several) {
+                Some(path) => path,
+                None => self.program_path(input),
+            };
+            // A path that does not exist yet is not an input.
+            let Ok(canonical) = program.canonicalize() else {
+                continue;
+            };
+            if sources.contains(&canonical) {
+                return Err(format!(
+                    "the program of '{}' would replace the input '{}'. \
+                     Give the program another name with -o.",
+                    input.display(),
+                    program.display()
+                ));
+            }
         }
-        Ok(path)
+        Ok(())
     }
 
     /// With several inputs, `-o` names a directory for the actions that write a file, and each
@@ -784,7 +822,7 @@ impl CompilerDriver {
         if self.options.action == Action::EmitExe {
             return crate::jit::build_program(
                 &mlir_src,
-                &self.program_path(main_file)?,
+                &self.program_path(main_file),
                 self.options.opt_level,
                 self.options.disable_llvm_optimizations,
             );
@@ -1951,6 +1989,7 @@ impl CompilerDriver {
                     Some(self.options.opt_level.max(2)),
                     self.options.disable_llvm_optimizations,
                     false,
+                    true,
                 )?;
                 std::fs::copy(&obj, &output_path)
                     .map_err(|e| format!("could not write '{}': {e}", output_path.display()))?;
@@ -1960,7 +1999,7 @@ impl CompilerDriver {
                 let mlir_str = module_text_with_locations(&module)?;
                 crate::jit::build_program(
                     &mlir_str,
-                    &self.program_path(main_file)?,
+                    &self.program_path(main_file),
                     self.options.opt_level,
                     self.options.disable_llvm_optimizations,
                 )?;

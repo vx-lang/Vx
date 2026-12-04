@@ -47,12 +47,19 @@ fn main() -> i32 {
 ## Compiling ahead of time
 
 The JIT is convenient for iterating. For anything you intend to keep, write the program to a file
-with `--action emit-exe`. It is the same program that the JIT runs, and it runs without `vxc`:
+with `--action emit-exe`. It is the same program that the JIT runs:
 
 ```bash
 vxc --action emit-exe hello.vx -o hello
 ./hello
 ```
+
+The program runs without `vxc`, on the machine that built it. It is not yet a program that you
+can copy to another machine:
+
+- It loads the Vx runtime libraries and LLVM's MLIR runner libraries from where they were when
+  `vxc` built it. Keep the Vx toolchain and LLVM where they are.
+- It is built for the CPU of this machine (`-mcpu=native`).
 
 Without `-o`, the program takes the name of the source without its extension: `hello.vx` gives
 `hello`. To link Vx code into a program in another language, write an object file with `-c`
