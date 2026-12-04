@@ -7130,7 +7130,7 @@ fn float_bits(ty: Type<'_>) -> Option<u32> {
 
 /// Whether arithmetic on `ty` uses the float operations (`arith.addf`, not `arith.addi`):
 /// `ty`, or the element of a vector or a memref, is `f16`, `bf16`, `f32` or `f64`.
-fn is_float_arith(ty: Type<'_>) -> bool {
+pub(super) fn is_float_arith(ty: Type<'_>) -> bool {
     match shaped_element(ty) {
         Some(elem) => is_float_arith(elem),
         None => float_bits(ty).is_some(),
