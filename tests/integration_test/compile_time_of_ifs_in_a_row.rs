@@ -17,11 +17,8 @@ fn assert_type_checks_in_seconds(src: &str, what: &str) {
     let errors = dir.path().join("errors.txt");
 
     let start = Instant::now();
-    // These tests time the type checker, so they use z3. The solver written in Vx cannot prove
-    // these `ensures` yet: it stops at its step limit, or it takes more than a minute.
     let mut vxc = Command::new(env!("CARGO_BIN_EXE_vxc"))
         .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .env("VX_SOLVER", "z3")
         .arg(&path)
         .args(["-j", "1", "--action", "print-ast"])
         .stdout(Stdio::null())

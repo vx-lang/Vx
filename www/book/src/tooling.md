@@ -7,7 +7,8 @@
 | Flag | What it does |
 | --- | --- |
 | `--run` | Compile and execute immediately. A program that returns a value other than 0 makes `vxc` exit with status 1 |
-| `-c` | Compile to an object file |
+| `-c` | Compile to an object file. [Linking an object file into an executable](linking.md) shows how to link it |
+| `--action emit-exe` | Write the program to a file. It is the program that `--run` runs. Without `-o`, `hello.vx` gives `hello` |
 | `--emit-mlir` | Emit the MLIR representation |
 | `--emit-llvm` | Emit LLVM IR |
 | `--print-ast` | Parse and typecheck, then print the AST |
@@ -20,6 +21,7 @@
 
 ```bash
 vxc --run program.vx
+vxc --action emit-exe program.vx -o program
 vxc -c program.vx -o program.o
 vxc --emit-mlir program.vx
 ```

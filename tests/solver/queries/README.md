@@ -38,16 +38,24 @@ lemmas.
 
 ## Slow queries
 
-The folder `slow/` has 15 queries. The integer search of #4389 did not answer 13 of them within
-10 s. An early version of the splits from rows did not answer `47d691dd18154ec8`. With the splits
-from rows of `std::algo::simplex`, each of these 14 needs from 14 to 923 steps.
+The folder `slow/` has 18 queries. The integer search of #4389 did not answer 13 of them within
+10 s. An early version of the splits from rows did not answer `47d691dd18154ec8`. Each of these 14
+now needs from 23 to 165 steps.
 
-The last query, `07649242af852e21`, is a `QF_NIA` query of `tests/backend/pass/llama2.vx`. It needs
-3578 steps. A version of the solver put the two sums of each product in a fixed order, in place of
-the order of the query. That version did not answer it in 5000 steps.
+The query `07649242af852e21` is a `QF_NIA` query of `tests/backend/pass/llama2.vx`. It needs 1760
+steps. A version of the solver put the two sums of each product in a fixed order, in place of the
+order of the query. That version did not answer it in 5000 steps.
 
-Each query has
-a step limit of twice the steps that it needs, in place of the 1000000 of the prover. So a slower
-search answers `unknown`, and the test fails. Each step of a bad search can also get slower,
-because its numbers grow. So the test stops vxc after 10 minutes, and fails. Without the bound
-splits, the test failed in this way. The sample script does not remove these queries.
+`fuzzer_seed_1_query_43` and `fuzzer_seed_1_query_136` are two `QF_NIA` queries of
+`tests/integration_test/solvers_agree_on_random_queries.rs`. They need 3623 and 29596 steps. With
+checks of the atoms only when each atom has a value, they needed 134583 and 263347 steps.
+
+The query `e123c43010cbbba8` is the `QF_NIA` query of #4488, from the llama programs, with wrapped
+products. It needs 1546 steps. Before the rule that makes `q` of a wrap 0 when its sum stays in
+range, the solver did not answer it in 20000 steps.
+
+Each query has a step limit of twice the steps that it needs, in place of the 1000000 of the
+prover. So a slower search answers `unknown`, and the test fails. Each step of a bad search can
+also get slower, because its numbers grow. So the test stops vxc after 10 minutes, and fails.
+Without the bound splits, the test failed in this way. The sample script does not remove these
+queries.

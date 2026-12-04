@@ -1455,8 +1455,16 @@ impl Blaster {
         self.clauses.push(vec![-below]);
         let negative = self.le_literal(&var_sum(r), &minus_one);
         self.clauses.push(vec![-negative]);
-        let small = self.le_literal(&var_sum(r), &(k.abs() - &one));
+        let most = k.abs() - &one;
+        let small = self.le_literal(&var_sum(r), &most);
         self.clauses.push(vec![small]);
+        // `q` is 0 when `t` is from 0 to `|k| - 1`.
+        let below_zero = self.le_literal(a, &minus_one);
+        let in_range = self.le_literal(a, &most);
+        let q_most = self.le_literal(&var_sum(q), &BigInt::zero());
+        self.clauses.push(vec![below_zero, -in_range, q_most]);
+        let q_below = self.le_literal(&var_sum(q), &minus_one);
+        self.clauses.push(vec![below_zero, -in_range, -q_below]);
         q
     }
 
@@ -2699,18 +2707,18 @@ mod tests {
                            (assert (= (mod x 3) (ite p 1 2)))\n(assert (= (mod x 3) 0))\n";
 
     const MOD_ITE_PROOF: &str = "\
-(lemma 18 11 -13 7
- (leaf (1 -11) (1 13) (1 -7)))
-(lemma 19 11 -13 8
- (leaf (1 -11) (1 13) (1 -8)))
-20 -11 0 13 10 0
-21 10 0 13 11 0
-22 14 -13 0 4 16 0
-23 13 0 17 15 0
-24 7 0 20 23 18 0
-25 6 0 24 9 0
-26 -8 0 25 7 0
-27 0 20 23 26 19 0
+(lemma 20 15 -17 11
+ (leaf (1 -15) (1 17) (1 -11)))
+(lemma 21 15 -17 12
+ (leaf (1 -15) (1 17) (1 -12)))
+22 -15 0 15 12 0
+23 14 0 15 13 0
+24 18 -17 0 4 18 0
+25 17 0 19 17 0
+26 11 0 22 25 20 0
+27 10 0 26 11 0
+28 -12 0 27 9 0
+29 0 22 25 28 21 0
 ";
 
     #[test]
@@ -2740,11 +2748,12 @@ mod tests {
             vec![None, None, Some(vec![(0, big(3)), (1, big(5))])]
         );
         // `(mod x 3)` adds `q` and `r`, and four unit clauses: the atoms `x - 3q - r <= 0` (2),
-        // `x - 3q - r <= -1` (3), `r <= -1` (4) and `r <= 2` (5). `(ite p 1 2)` adds `v`, after
-        // `p` gets the variable 6. Its clauses use the atoms `v <= 1` (7), `v <= 0` (8) and
-        // `v <= 2` (9). `=` is the AND gate 12 of `r - v <= 0` (10) and `r - v <= -1` (11). The
-        // second `(mod x 3)` has the same `q` and `r`, and `r = 0` is the AND gate 14 of the new
-        // atom `r <= 0` (13) and `r <= -1`.
+        // `x - 3q - r <= -1` (3), `r <= -1` (4) and `r <= 2` (5). Then `q` is 0 when `x` is from 0
+        // to 2: the atoms `x <= -1` (6), `x <= 2` (7), `q <= 0` (8) and `q <= -1` (9). `(ite p 1
+        // 2)` adds `v`, after `p` gets the variable 10. Its clauses use the atoms `v <= 1` (11),
+        // `v <= 0` (12) and `v <= 2` (13). `=` is the AND gate 16 of `r - v <= 0` (14) and
+        // `r - v <= -1` (15). The second `(mod x 3)` has the same `q` and `r`, and no more
+        // clauses. `r = 0` is the AND gate 18 of the new atom `r <= 0` (17) and `r <= -1`.
         assert_eq!(
             Query::parse(MOD_ITE).unwrap().clauses(),
             vec![
@@ -2753,18 +2762,20 @@ mod tests {
                 vec![-3],
                 vec![-4],
                 vec![5],
-                vec![-6, 7],
-                vec![-6, -8],
-                vec![6, 9],
-                vec![6, -7],
-                vec![-12, -11],
-                vec![-12, 10],
-                vec![12, 11, -10],
-                vec![12],
-                vec![-14, -4],
-                vec![-14, 13],
-                vec![14, 4, -13],
-                vec![14]
+                vec![6, -7, 8],
+                vec![6, -7, -9],
+                vec![-10, 11],
+                vec![-10, -12],
+                vec![10, 13],
+                vec![10, -11],
+                vec![-16, -15],
+                vec![-16, 14],
+                vec![16, 15, -14],
+                vec![16],
+                vec![-18, -4],
+                vec![-18, 17],
+                vec![18, 4, -17],
+                vec![18]
             ]
         );
         // `2x <= 5` is `x <= 2` after the division by the GCD 2, and `6 <= 4x` is `-x <= -2`,
@@ -2780,9 +2791,9 @@ mod tests {
         );
         // An `ite` takes the literal of its condition before the sums of its branches. So `y` is
         // variable 0 of the simplex, and `y <= 0` is the Boolean variable 2. Then `(mod x 2)` adds
-        // `x`, `q`, `r` and the row `x - 2q - r`, with the atoms 3 to 6. `v` is variable 5. Its
-        // clauses use the row `r - v`, variable 6, as `v - r <= 0` is the negation of
-        // `r - v <= -1` (7).
+        // `x`, `q`, `r` and the row `x - 2q - r`, with the atoms 3 to 6, and the atoms 7 to 10 of
+        // `q = 0` when `x` is 0 or 1. `v` is variable 5. Its clauses use the row `r - v`, variable
+        // 6, as `v - r <= 0` is the negation of `r - v <= -1` (11).
         let q = Query::parse(
             "(declare-const x Int)\n(declare-const y Int)\n\
              (assert (= (ite (<= y 0) (mod x 2) 0) 1))\n",
@@ -2796,14 +2807,16 @@ mod tests {
                 vec![-4],
                 vec![-5],
                 vec![6],
-                vec![-2, -7],
-                vec![-2, 8],
-                vec![2, 9],
-                vec![2, -10],
-                vec![-12, -9],
-                vec![-12, 11],
-                vec![12, 9, -11],
-                vec![12]
+                vec![7, -8, 9],
+                vec![7, -8, -10],
+                vec![-2, -11],
+                vec![-2, 12],
+                vec![2, 13],
+                vec![2, -14],
+                vec![-16, -13],
+                vec![-16, 15],
+                vec![16, 13, -15],
+                vec![16]
             ]
         );
         assert_eq!(
@@ -3151,7 +3164,7 @@ mod tests {
         );
         // The LRAT steps of MOD_ITE need its second lemma too.
         let one_lemma =
-            MOD_ITE_PROOF.replace("(lemma 19 11 -13 8\n (leaf (1 -11) (1 13) (1 -8)))\n", "");
+            MOD_ITE_PROOF.replace("(lemma 21 15 -17 12\n (leaf (1 -15) (1 17) (1 -12)))\n", "");
         assert!(matches!(
             check_unsat(MOD_ITE, &one_lemma),
             Err(Rejected::Proof(_))

@@ -23,6 +23,22 @@ fn parse_llvm_struct_name(ty_str: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
+type AstLocals = Vec<(crate::symbol::Symbol, Option<syntax::Type>)>;
+
+fn push_unknown_pattern_ast(pat: &syntax::Pattern, locals: &mut AstLocals) {
+    match pat {
+        syntax::Pattern::Identifier(n) => locals.push((n.clone(), None)),
+        syntax::Pattern::EnumVariant(_, _, Some(pats)) => {
+            for p in pats {
+                push_unknown_pattern_ast(p, locals);
+            }
+        }
+        syntax::Pattern::Wildcard
+        | syntax::Pattern::Literal(_)
+        | syntax::Pattern::EnumVariant(_, _, None) => {}
+    }
+}
+
 /// A name a `let` in a block shadows, with everything the generator knew about it before.
 pub(crate) struct Shadowed<'c> {
     name: crate::symbol::Symbol,
@@ -331,6 +347,20 @@ pub(crate) fn returns_through_slot(ty_text: &str) -> bool {
     ty_text.starts_with("memref<") && !ty_text.contains('?') && !ty_text.contains(',')
 }
 
+/// Whether a type spelling has an `x` outside a vector type, as the extents of `memref<4xf32>`
+/// have. The slot of one vector, `memref<vector<4xf64>>`, holds one value, as `memref<f64>` does.
+pub(crate) fn has_extents(ty_text: &str) -> bool {
+    let mut rest = ty_text;
+    while let Some(start) = rest.find("vector<") {
+        if rest[..start].contains('x') {
+            return true;
+        }
+        rest = &rest[start..];
+        rest = &rest[rest.find('>').map_or(rest.len(), |end| end + 1)..];
+    }
+    rest.contains('x')
+}
+
 /// The width in bits of a scalar MLIR type, so `i8` gives 8. `None` for anything with no
 /// width of its own, such as a pointer or an aggregate.
 pub(crate) fn scalar_type_bits(ty_text: &str) -> Option<u32> {
@@ -574,7 +604,7 @@ impl<'c> MeliorGenerator<'c> {
     pub fn is_scalar_memref(&self, ty: &Type<'c>) -> bool {
         let ty_str = ty.to_string();
         ty_str.starts_with("memref<")
-            && !ty_str.contains('x')
+            && !has_extents(&ty_str)
             && !ty_str.starts_with("memref<memref<")
     }
 
@@ -957,7 +987,7 @@ impl<'c> MeliorGenerator<'c> {
         // nested `&mut r` is lowered (#278) — the resulting `!llvm.ptr` aliases the same storage. (#273)
         if to_ty == self.ptr_ty
             && from_str.starts_with("memref<")
-            && !from_str.contains('x')
+            && !has_extents(&from_str)
             && !from_str.starts_with("memref<memref<")
         {
             let raw_idx = block
@@ -1001,7 +1031,7 @@ impl<'c> MeliorGenerator<'c> {
         // descriptor whose two pointers are `val` and whose offset is 0.
         if from_ty == self.ptr_ty
             && to_str.starts_with("memref<")
-            && !to_str.contains('x')
+            && !has_extents(&to_str)
             && !to_str.starts_with("memref<memref<")
         {
             use melior::ir::operation::OperationBuilder;
@@ -1490,9 +1520,9 @@ impl<'c> MeliorGenerator<'c> {
         let mut seen_externs = std::collections::HashSet::new();
         let mut unique_externs = Vec::new();
         for ext in all_externs {
-            let types: Vec<_> = ext.params.iter().map(|(_, ty)| ty).collect();
-            let sig = format!("{}: {:?}", ext.name, types);
-            if seen_externs.insert(sig) {
+            // The name alone is the key, because *mut u8 and *mut i8 are one C pointer type.
+            // Types come from self.functions.get(name). E3072 refuses declarations whose C types differ.
+            if seen_externs.insert(ext.name.clone()) {
                 unique_externs.push(ext);
             }
         }
@@ -2440,6 +2470,7 @@ impl<'c> MeliorGenerator<'c> {
             syntax::Type::Pointer(..) | syntax::Type::Borrow { .. } | syntax::Type::Ref(..) => {
                 Some((8, 8))
             }
+            syntax::Type::Simd(e, lanes) => crate::layout::vector_size_align(e, *lanes),
             syntax::Type::Pinned(inner, _)
             | syntax::Type::Verified(inner)
             | syntax::Type::Distinct(inner)
@@ -3163,6 +3194,115 @@ impl<'c> MeliorGenerator<'c> {
     }
 
     pub fn infer_ast_type(&self, expr: &Expr) -> Option<syntax::Type> {
+        let mut locals = Vec::new();
+        self.infer_ast_type_in(expr, &mut locals)
+    }
+
+    pub(crate) fn infer_match_arm_ast_type(
+        &self,
+        arm: &syntax::MatchArm,
+        scrutinee: Option<&syntax::Type>,
+        binds_references: bool,
+    ) -> Option<syntax::Type> {
+        let mut locals = Vec::new();
+        self.infer_bind_pattern_ast(&arm.pattern, scrutinee, binds_references, &mut locals);
+        self.infer_ast_block_in(&arm.body, &mut locals)
+    }
+
+    fn infer_bind_ast_stmts(&self, stmts: &[syntax::Statement], locals: &mut AstLocals) {
+        for stmt in stmts {
+            if let syntax::Statement::LetDecl(l) = stmt {
+                let ty = l
+                    .ty_ann
+                    .clone()
+                    .or_else(|| self.infer_ast_type_in(&l.expr, locals));
+                locals.push((l.name.clone(), ty));
+            }
+        }
+    }
+
+    fn infer_ast_tail_in(
+        &self,
+        stmts: &[syntax::Statement],
+        ret: Option<&Expr>,
+        locals: &mut AstLocals,
+    ) -> Option<syntax::Type> {
+        let ret = ret?;
+        let mark = locals.len();
+        self.infer_bind_ast_stmts(stmts, locals);
+        let ty = self.infer_ast_type_in(ret, locals);
+        locals.truncate(mark);
+        ty
+    }
+
+    fn infer_ast_block_in(
+        &self,
+        stmts: &[syntax::Statement],
+        locals: &mut AstLocals,
+    ) -> Option<syntax::Type> {
+        let (last, prefix) = stmts.split_last()?;
+        let syntax::Statement::ExprStmt(e) = last else {
+            return None;
+        };
+        if e.has_semi {
+            return None;
+        }
+        self.infer_ast_tail_in(prefix, Some(&e.expr), locals)
+    }
+
+    fn infer_bind_pattern_ast(
+        &self,
+        pattern: &syntax::Pattern,
+        scrutinee: Option<&syntax::Type>,
+        binds_references: bool,
+        locals: &mut AstLocals,
+    ) {
+        match pattern {
+            syntax::Pattern::Wildcard
+            | syntax::Pattern::Literal(_)
+            | syntax::Pattern::EnumVariant(_, _, None) => {}
+            syntax::Pattern::Identifier(n) => {
+                locals.push((n.clone(), scrutinee.cloned()));
+            }
+            syntax::Pattern::EnumVariant(en, vn, Some(pats)) => {
+                for (position, pat) in pats.iter().enumerate() {
+                    let syntax::Pattern::Identifier(n) = pat else {
+                        push_unknown_pattern_ast(pat, locals);
+                        continue;
+                    };
+                    let ty = match scrutinee {
+                        // A `match` through a reference binds a reference to the payload.
+                        Some(syntax::Type::Borrow {
+                            inner,
+                            mem_space,
+                            is_mut,
+                            region_id,
+                        }) if binds_references => {
+                            crate::codegen::lower::expr::variant_payload_type(
+                                self,
+                                en,
+                                vn,
+                                position,
+                                Some(inner),
+                            )
+                            .map(|payload| syntax::Type::Borrow {
+                                inner: Box::new(payload),
+                                mem_space: mem_space.clone(),
+                                is_mut: *is_mut,
+                                region_id: *region_id,
+                            })
+                        }
+                        _ => crate::codegen::lower::expr::variant_payload_type(
+                            self, en, vn, position, scrutinee,
+                        ),
+                    };
+                    locals.push((n.clone(), ty));
+                }
+            }
+        }
+    }
+
+    fn infer_ast_type_in(&self, expr: &Expr, locals: &mut AstLocals) -> Option<syntax::Type> {
         match expr {
             Expr::StringLiteral(_) => Some(syntax::Type::Pointer(
                 Box::new(syntax::Type::Scalar(syntax::ElementType::I8)),
@@ -3170,7 +3310,7 @@ impl<'c> MeliorGenerator<'c> {
                 false,
             )),
             Expr::IndexAccess(ix) => {
-                let mut base = self.infer_ast_type(&ix.base)?;
+                let mut base = self.infer_ast_type_in(&ix.base, locals)?;
                 if let syntax::Type::Borrow { inner, .. } | syntax::Type::Ref(inner, _) = base {
                     base = *inner;
                 }
@@ -3192,39 +3332,77 @@ impl<'c> MeliorGenerator<'c> {
             // unannotated `let` over one records nothing in `ast_env`, so every consumer is blind
             // to a type the checker already computed -- and a redundant annotation then decides
             // which code is generated. The flat path's inference already sees through it.
-            Expr::UnsafeBlock(u) => self.infer_ast_type(u.ret.as_deref()?),
+            Expr::UnsafeBlock(u) => self.infer_ast_tail_in(&u.stmts, u.ret.as_deref(), locals),
+            Expr::ComptimeBlock(cb) => self.infer_ast_tail_in(&cb.stmts, cb.ret.as_deref(), locals),
             // A `spawn` block that gives a value has the type of its tail expression too.
-            Expr::SpawnOn(s) => self.infer_ast_type(s.ret.as_deref()?),
-            // An `if` that gives a value has the type of its first branch's last expression.
-            Expr::If(i) => match i.then_block.last()? {
-                syntax::Statement::ExprStmt(e) if !e.has_semi => self.infer_ast_type(&e.expr),
-                _ => None,
-            },
-            // A `match` that gives a value has the type of an arm's last expression. That is often
-            // a name that the arm's pattern binds, as `x` in `Ok(x) => { x }`.
+            Expr::SpawnOn(s) => self.infer_ast_tail_in(&s.stmts, s.ret.as_deref(), locals),
+            // An `if` that gives a value has the type of its `then` branch, or its `else` branch
+            // when the `then` branch yields none.
+            Expr::If(i) => self
+                .infer_ast_block_in(&i.then_block, locals)
+                .or_else(|| self.infer_ast_block_in(i.else_block.as_deref()?, locals)),
+            // A `match` that gives a value has the type of an arm's last expression.
             Expr::Match(m) => {
-                let scrutinee = self.infer_ast_type(&m.expr);
-                m.arms.iter().find_map(|arm| match arm.body.last()? {
-                    syntax::Statement::ExprStmt(e) if !e.has_semi => {
-                        crate::codegen::lower::expr::payload_binding_type(
-                            self,
-                            arm,
-                            &e.expr,
-                            scrutinee.as_ref(),
-                            m.binds_references,
-                        )
-                        .or_else(|| self.infer_ast_type(&e.expr))
+                let scrutinee = self.infer_ast_type_in(&m.expr, locals);
+                for arm in &m.arms {
+                    let mark = locals.len();
+                    self.infer_bind_pattern_ast(
+                        &arm.pattern,
+                        scrutinee.as_ref(),
+                        m.binds_references,
+                        locals,
+                    );
+                    let ty = self.infer_ast_block_in(&arm.body, locals);
+                    locals.truncate(mark);
+                    if ty.is_some() {
+                        return ty;
                     }
-                    _ => None,
-                })
+                }
+                None
             }
+            Expr::BinaryOp(b) if b.op == syntax::expr::BinaryOp::MatMul => {
+                let syntax::Type::Tensor(elem, ls, place) =
+                    self.infer_ast_type_in(&b.lhs, locals)?
+                else {
+                    return None;
+                };
+                let syntax::Type::Tensor(_, rs, _) = self.infer_ast_type_in(&b.rhs, locals)? else {
+                    return None;
+                };
+                if ls.len() == 2 && rs.len() == 2 {
+                    Some(syntax::Type::Tensor(
+                        elem,
+                        vec![ls[0].clone(), rs[1].clone()],
+                        place,
+                    ))
+                } else {
+                    None
+                }
+            }
+            Expr::BinaryOp(b) => {
+                let Some(l) = self.infer_ast_type_in(&b.lhs, locals) else {
+                    return b.operand_ty.clone().map(syntax::Type::Scalar);
+                };
+                if matches!(l, syntax::Type::Tensor(..)) {
+                    return Some(l);
+                }
+                if let Some(r @ syntax::Type::Tensor(..)) = self.infer_ast_type_in(&b.rhs, locals) {
+                    return Some(r);
+                }
+                Some(l)
+            }
+            Expr::UnaryOp(u) => self.infer_ast_type_in(&u.expr, locals),
+            Expr::RelationalOp(_) | Expr::LogicalOp(_) => {
+                Some(syntax::Type::Scalar(syntax::ElementType::Bool))
+            }
+            Expr::Topology(_) => Some(syntax::Type::Scalar(syntax::ElementType::I32)),
             // A number has the type the checker gave it.
             Expr::Number(n) => n.ty.clone().map(syntax::Type::Scalar),
             // `let p = &mut x` binds a reference. Recording that is what tells a later read of
             // `p` to hand the reference back rather than load through it; an unannotated binding
             // recorded nothing, so the read could not tell `p` from a scalar local of its own.
             Expr::Borrow(b) => Some(syntax::Type::Borrow {
-                inner: Box::new(self.infer_ast_type(&b.expr)?),
+                inner: Box::new(self.infer_ast_type_in(&b.expr, locals)?),
                 mem_space: None,
                 is_mut: b.is_mut,
                 region_id: syntax::REGION_UNSET as usize,
@@ -3259,25 +3437,30 @@ impl<'c> MeliorGenerator<'c> {
             Expr::Identifier(id) if matches!(id.name.as_ref(), "true" | "false") => {
                 Some(syntax::Type::Scalar(syntax::ElementType::Bool))
             }
-            Expr::Identifier(id) => self.ast_env.get(&id.name).cloned().or_else(|| {
-                // A bare function name used as a *value* (`let f = probe`) is a function pointer;
-                // recover its signature from the function registry so a later indirect call `f(..)`
-                // can build the callee type (#268). The frontend already types this via `self.lookup`;
-                // this is the codegen counterpart, keeping `ast_env` populated so `lower/expr.rs`'s
-                // indirect-call path does not hit "Missing signature for function pointer".
-                self.syntax_functions
-                    .get(&id.name)
-                    .map(|f| {
-                        syntax::Type::Function(
-                            f.params.iter().map(|(_, t)| t.clone()).collect(),
-                            Box::new(f.return_type.clone()),
-                            f.is_unsafe,
-                        )
-                    })
-                    .or_else(|| self.extern_types.get(&id.name).cloned())
-            }),
+            Expr::Identifier(id) => {
+                if let Some((_, ty)) = locals.iter().rev().find(|(n, _)| n == &id.name) {
+                    return ty.clone();
+                }
+                self.ast_env.get(&id.name).cloned().or_else(|| {
+                    // A bare function name used as a *value* (`let f = probe`) is a function pointer;
+                    // recover its signature from the function registry so a later indirect call `f(..)`
+                    // can build the callee type (#268). The frontend already types this via `self.lookup`;
+                    // this is the codegen counterpart, keeping `ast_env` populated so `lower/expr.rs`'s
+                    // indirect-call path does not hit "Missing signature for function pointer".
+                    self.syntax_functions
+                        .get(&id.name)
+                        .map(|f| {
+                            syntax::Type::Function(
+                                f.params.iter().map(|(_, t)| t.clone()).collect(),
+                                Box::new(f.return_type.clone()),
+                                f.is_unsafe,
+                            )
+                        })
+                        .or_else(|| self.extern_types.get(&id.name).cloned())
+                })
+            }
             Expr::MemberAccess(ma) => {
-                let mut base_ty = self.infer_ast_type(&ma.base)?;
+                let mut base_ty = self.infer_ast_type_in(&ma.base, locals)?;
                 if let syntax::Type::Borrow { inner, .. } = base_ty {
                     base_ty = *inner;
                 }
@@ -3365,7 +3548,7 @@ impl<'c> MeliorGenerator<'c> {
                         .cloned()
                         .collect();
                     if dims.len() == rank {
-                        let el_ty = match self.infer_ast_type(&fc.args[0]) {
+                        let el_ty = match self.infer_ast_type_in(&fc.args[0], locals) {
                             Some(syntax::Type::Pointer(inner, _, _)) => match *inner {
                                 syntax::Type::Scalar(e) => Some(e),
                                 _ => None,
@@ -3389,7 +3572,7 @@ impl<'c> MeliorGenerator<'c> {
             // `transfer(x, space)` relocates x but preserves its shape, so a slice of a
             // transferred tensor (`q[i]` inside a spawn) can still recover its static dims.
             // The transfer of a tensor, owned or borrowed, is a new tensor in `space`.
-            Expr::Transfer(e) => match self.infer_ast_type(&e.expr)? {
+            Expr::Transfer(e) => match self.infer_ast_type_in(&e.expr, locals)? {
                 syntax::Type::Borrow { inner, .. } => match *inner {
                     syntax::Type::Tensor(el, dims, _) => Some(syntax::Type::Tensor(
                         el,
@@ -3405,14 +3588,14 @@ impl<'c> MeliorGenerator<'c> {
                 )),
                 other => Some(other),
             },
-            Expr::Dereference(d) => match self.infer_ast_type(&d.expr)? {
+            Expr::Dereference(d) => match self.infer_ast_type_in(&d.expr, locals)? {
                 syntax::Type::Pointer(inner, ..)
                 | syntax::Type::Borrow { inner, .. }
                 | syntax::Type::Ref(inner, ..) => Some(*inner),
                 _ => None,
             },
             Expr::MethodCall(mc) => {
-                let mut base_ty = self.infer_ast_type(&mc.base)?;
+                let mut base_ty = self.infer_ast_type_in(&mc.base, locals)?;
                 if let syntax::Type::Borrow { inner, .. } = base_ty {
                     base_ty = *inner;
                 }

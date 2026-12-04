@@ -208,6 +208,14 @@ impl FnEmit<'_> {
             Some(Some((_, _, crate::layout::FieldTy::Vector(e, lanes)))) => {
                 Some(VectorTy::new(&e, lanes).ok_or(crate::emitter_gap!())?)
             }
+            // A struct field of a vector type.
+            None if fty.starts_with("vector<") => {
+                let gid = self.types.get(ins.type_idx.0 as usize).copied();
+                let (e, lanes) = gid
+                    .and_then(crate::hir::flatten::vector_of_gid)
+                    .ok_or(crate::emitter_gap!())?;
+                Some(VectorTy::new(&e, lanes).ok_or(crate::emitter_gap!())?)
+            }
             _ => None,
         };
         let load_ty = if pointer {
@@ -340,6 +348,7 @@ impl FnEmit<'_> {
             }
             None => None,
         };
+        let mut vector_e = None;
         let (et, scalar_e, agg_gid) = if elem_is_ptr {
             ("!llvm.ptr".to_string(), None, None)
         } else if let Some((_, shape)) = self.ctx.tensors.get(&gid) {
@@ -352,6 +361,12 @@ impl FnEmit<'_> {
             )
         } else if let Some(agg) = self.ctx.aggs.get(&gid) {
             (agg.struct_ty.clone(), None, Some(gid))
+        } else if let Some((e, lanes)) = crate::hir::flatten::vector_of_gid(gid) {
+            // A vector element (`&mut <4 x f64>`) is the whole vector.
+            let v = VectorTy::new(&e, lanes).ok_or(crate::emitter_gap!())?;
+            let et = v.to_string();
+            vector_e = Some(v);
+            (et, None, None)
         } else {
             return Err(crate::emitter_gap!());
         };
@@ -397,6 +412,7 @@ impl FnEmit<'_> {
             self.names[idx] = n;
             self.etypes[idx] = scalar_e;
             self.agg_val_of[idx] = agg_gid;
+            self.vec_of[idx] = vector_e;
             // The loaded value is a pointer (`*rr : &i32`): mark it so an outer deref treats it
             // as a `!llvm.ptr` base rather than a scalar. (#278)
             if elem_is_ptr {

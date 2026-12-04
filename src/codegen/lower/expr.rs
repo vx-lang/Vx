@@ -456,7 +456,7 @@ impl<'c> LowerToMelior<'c> for BorrowExpr {
                 let val_ty_str = val_ty.to_string();
                 let is_bare_ptr = val.r#type() == ptr_ty;
                 let is_scalar_memref = val_ty_str.starts_with("memref<")
-                    && !val_ty_str.contains('x')
+                    && !crate::codegen::generator::has_extents(&val_ty_str)
                     && !val_ty_str.starts_with("memref<memref<");
                 if is_bare_ptr || is_scalar_memref {
                     // The bare `!llvm.ptr` to store: `r`'s value directly, or the memref's data pointer.
@@ -596,7 +596,7 @@ impl<'c> LowerToMelior<'c> for BorrowExpr {
         // data pointer, as `&r` does above, so `**` reads through plain pointers.
         let (val, ty) = if matches!(&**expr, Expr::Borrow(_))
             && ty.to_string().starts_with("memref<")
-            && !ty.to_string().contains('x')
+            && !crate::codegen::generator::has_extents(&ty.to_string())
         {
             (memref_data_pointer(gen, block, val)?, ptr_ty)
         } else {
@@ -789,7 +789,7 @@ pub(crate) fn deref_target<'c>(
             let ty_str = ty.to_string();
             if !gen.allocs.contains(&*id.name)
                 && ty_str.starts_with("memref<")
-                && !ty_str.contains('x')
+                && !crate::codegen::generator::has_extents(&ty_str)
                 && !ty_str.starts_with("memref<memref<")
             {
                 return Ok((val, ty, block));
@@ -844,7 +844,8 @@ impl<'c> LowerToMelior<'c> for DereferenceExpr {
         }
 
         // A `&mut` to a mutable local holds that local's scalar memref, not a bare pointer.
-        if ptr_ty_str.starts_with("memref<") && !ptr_ty_str.contains('x') {
+        if ptr_ty_str.starts_with("memref<") && !crate::codegen::generator::has_extents(&ptr_ty_str)
+        {
             // A slot of a reference variable holds that reference's memref.
             let inner_ty = if ptr_ty_str.starts_with("memref<memref<") {
                 let elem = &ptr_ty_str[7..ptr_ty_str.len() - 1];
@@ -5491,43 +5492,6 @@ impl<'c> LowerToMelior<'c> for NumberExpr {
     }
 }
 
-/// The type of an arm whose value is a name its pattern binds, `Ok(v) => { v }`: the variant's
-/// payload type, with the type arguments that the pattern's enum names.
-pub(crate) fn payload_binding_type(
-    gen: &MeliorGenerator<'_>,
-    arm: &syntax::MatchArm,
-    value: &Expr,
-    scrutinee_ty: Option<&syntax::Type>,
-    binds_references: bool,
-) -> Option<syntax::Type> {
-    let (Expr::Identifier(id), syntax::Pattern::EnumVariant(en, vn, Some(pats))) =
-        (value, &arm.pattern)
-    else {
-        return None;
-    };
-    if arm.body_declares(id.name.as_ref()) {
-        return None;
-    }
-    let position = pats
-        .iter()
-        .position(|p| matches!(p, syntax::Pattern::Identifier(n) if *n == id.name))?;
-    match scrutinee_ty {
-        // A `match` through a reference binds a reference to the payload.
-        Some(syntax::Type::Borrow {
-            inner,
-            mem_space,
-            is_mut,
-            region_id,
-        }) if binds_references => Some(syntax::Type::Borrow {
-            inner: Box::new(variant_payload_type(gen, en, vn, position, Some(inner))?),
-            mem_space: mem_space.clone(),
-            is_mut: *is_mut,
-            region_id: *region_id,
-        }),
-        _ => variant_payload_type(gen, en, vn, position, scrutinee_ty),
-    }
-}
-
 /// The type of the payload at `position` of the variant `vn` of `en`, with the type arguments
 /// that `en` names, such as `T` of `Result<T, E>::Ok`.
 pub(crate) fn variant_payload_type(
@@ -5642,24 +5606,16 @@ impl<'c> LowerToMelior<'c> for MatchExpr {
                     .unwrap_or_else(|| crate::parser::expr::default_number_elem(n.value.as_ref()));
                 gen.lower_type(&syntax::Type::Scalar(elem)).ok()
             }
-            // A name that the arm's pattern binds hides any outer local of that name, so the
-            // payload type comes first.
-            other => payload_binding_type(
-                gen,
-                arm,
-                other,
-                scrutinee_ty.as_ref(),
-                self.binds_references,
-            )
-            .or_else(|| gen.infer_ast_type(other))
-            .or_else(|| match other {
-                // `r * 3`: the checker gives the operands' type, which is the result's.
-                Expr::BinaryOp(b) if b.op != syntax::expr::BinaryOp::MatMul => {
-                    b.operand_ty.clone().map(syntax::Type::Scalar)
-                }
-                _ => None,
-            })
-            .and_then(|t| gen.lower_type(&t).ok()),
+            other => gen
+                .infer_match_arm_ast_type(arm, scrutinee_ty.as_ref(), self.binds_references)
+                .or_else(|| match other {
+                    // `r * 3`: the checker gives the operands' type, which is the result's.
+                    Expr::BinaryOp(b) if b.op != syntax::expr::BinaryOp::MatMul => {
+                        b.operand_ty.clone().map(syntax::Type::Scalar)
+                    }
+                    _ => None,
+                })
+                .and_then(|t| gen.lower_type(&t).ok()),
         };
         let value_ty = if tail_expr.is_none() || in_statement {
             None
@@ -6531,7 +6487,8 @@ impl<'c> LowerToMelior<'c> for syntax::expr::SizeOfExpr {
             // UB). Falls back to `8` for a type the layout pass doesn't model (tensor, closure). (#242)
             ty @ (syntax::Type::Struct(..)
             | syntax::Type::GenericInstance(..)
-            | syntax::Type::Tensor(..)) => gen
+            | syntax::Type::Tensor(..)
+            | syntax::Type::Simd(..)) => gen
                 .type_size_align(ty, 0)
                 .map(|(s, _)| s as i64)
                 .unwrap_or(8),

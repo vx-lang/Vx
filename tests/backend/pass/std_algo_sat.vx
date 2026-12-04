@@ -10,7 +10,8 @@
 // For each `sat` answer, the test checks that the values make each clause true. For 200 random
 // formulas of 10 variables, it compares the answer with a check of all 1024 assignments. Python
 // counted the satisfiable ones with the same generator. For each `unsat` answer, a checker in this
-// file checks the LRAT proof of the solver.
+// file checks the LRAT proof of the solver. A search in parts adds clauses while `search` is
+// stopped, as a theory solver adds its facts.
 //
 // EXPECT: empty: sat;
 // EXPECT: contradiction: unsat; empty_clause: unsat;
@@ -25,7 +26,9 @@
 // EXPECT: long_sat: sat holds=true reduced=true compacted=true;
 // EXPECT: limit: unknown, then unsat;
 // EXPECT: models: 7;
-// EXPECT: proofs: checked=85 valid=85;
+// EXPECT: in_parts: unsat units=true; sat ones=1 holds=true units=true; unsat units=true;
+// EXPECT: in_parts_lazy: unsat;
+// EXPECT: proofs: checked=88 valid=88;
 import core::option;
 import std::algo::sat;
 import std::vec;
@@ -389,6 +392,111 @@ fn planted_formula(state : &mut u64, n : i32, m : i32) -> Formula {
   return f;
 }
 
+fn is_unsat_stop(stop : Stop) -> bool {
+  match stop {
+    Stop::Unsat => {
+      return true;
+    },
+    _ => {
+      return false;
+    }
+  }
+}
+
+// Searches the clauses of `f` in parts, with "at most one of variables 1 to `n` is true" added at
+// the stops, as a theory solver adds its facts. `search` stops each time one of these variables
+// gets a value. Then for the true variable `a` with the smallest number, the test adds `(-a -b)`
+// for each other `b` that is true. When `eager`, it also adds them for each `b` with no value, and
+// checks that each such clause gives `b` the value false at once. A clause that makes the clauses
+// contradict each other ends the search, so then the next `search` answers `unsat` at once. Prints
+// the answer, and for `sat`, the number of true variables.
+fn at_most_one_in_parts(f : &mut Formula, n : i32, eager : bool, proofs : &mut Proofs) -> void {
+  let mut s = f.solver();
+  for v in 1..(n + 1) {
+    s.watch_value(v);
+  }
+  s.start_search();
+  let mut units = true;
+  let mut unforced = false;
+  let mut stops = 0;
+  loop {
+    // A solver that loses a clause can stop forever with the same values.
+    stops += 1;
+    if stops > 10000 {
+      print!("too many stops");
+      return;
+    }
+    let stop = s.search();
+    if unforced && !is_unsat_stop(stop) {
+      units = false;
+    }
+    unforced = false;
+    let full = match stop {
+      Stop::Full => {
+        true
+      },
+      Stop::Partial => {
+        false
+      },
+      Stop::Unsat => {
+        print!("unsat");
+        if eager {
+          print!(" units=");
+          print(units);
+        }
+        proofs.check(Answer::Unsat, f, &s);
+        return;
+      },
+      Stop::Unknown => {
+        print!("unknown");
+        return;
+      }
+    };
+    let mut a = 0;
+    for v in 1..(n + 1) {
+      if a == 0 && s.current(v) == 1 {
+        a = v;
+      }
+    }
+    let mut added = Vec<Vec<i32>>::new();
+    if a > 0 {
+      for b in 1..(n + 1) {
+        let value = s.current(b);
+        if b != a && (value == 1 || (eager && value == 0)) {
+          added.push(clause2(-a, -b));
+        }
+      }
+    }
+    for i in 0..added.len() {
+      let b = -added[i].get(1);
+      let unit = s.current(a) == 1 && s.current(b) == 0;
+      s.add_clause_now(&added[i]);
+      if unit && s.current(b) != -1 {
+        unforced = true;
+      }
+      f.add(copy_clause(&added[i]));
+    }
+    if full && added.len() == 0 {
+      s.finish();
+      let mut ones = 0;
+      for v in 1..(n + 1) {
+        if s.value(v) {
+          ones += 1;
+        }
+      }
+      print!("sat ones=");
+      print(ones);
+      print!(" holds=");
+      print(f.holds(&s));
+      if eager {
+        print!(" units=");
+        print(units);
+      }
+      return;
+    }
+  }
+}
+
 fn main() -> i32 {
   let mut proofs = Proofs {
     checked : 0, valid : 0
@@ -602,6 +710,35 @@ fn main() -> i32 {
   proofs.check(last, &mf, &m);
   print!("models: ");
   print(models);
+  print!(";\n");
+
+  // A search in parts: two pairs that each need a true variable, then one clause of four, then
+  // four pairs of eight variables. "At most one" makes the pairs unsatisfiable. The last search
+  // adds a clause only when two variables are true, so it needs each false clause as a conflict.
+  print!("in_parts: ");
+  let mut pairs = Formula::new();
+  pairs.add(clause2(1, 2));
+  pairs.add(clause2(3, 4));
+  at_most_one_in_parts(&mut pairs, 4, true, &mut proofs);
+  print!("; ");
+  let mut four = Formula::new();
+  let mut any = Vec<i32>::new();
+  for v in 1..5 {
+    any.push(v);
+  }
+  four.add(any);
+  at_most_one_in_parts(&mut four, 4, true, &mut proofs);
+  print!("; ");
+  let mut eight = Formula::new();
+  for p in 0..4 {
+    eight.add(clause2(2 * p + 1, 2 * p + 2));
+  }
+  at_most_one_in_parts(&mut eight, 8, true, &mut proofs);
+  print!(";\nin_parts_lazy: ");
+  let mut lazy = Formula::new();
+  lazy.add(clause2(1, 2));
+  lazy.add(clause2(3, 4));
+  at_most_one_in_parts(&mut lazy, 4, false, &mut proofs);
   print!(";\n");
   print!("proofs: checked=");
   print(proofs.checked);
