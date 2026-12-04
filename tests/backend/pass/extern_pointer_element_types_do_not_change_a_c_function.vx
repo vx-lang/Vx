@@ -1,0 +1,35 @@
+//===- extern_pointer_element_types_do_not_change_a_c_function.vx - Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// std::mmap declares munmap with *mut i8. A second declaration with *mut u8 is
+// the same C symbol. The checker already treats every pointer as one C type (E3072).
+// The legacy code generator used to declare the symbol twice, because its key held the
+// parameter types.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}ok 0{{$}}
+
+import core::ptr;
+import std::mmap;
+
+extern {
+  fn munmap(addr : *mut u8, length : i64) -> i32;
+}
+
+fn main() -> i32 {
+  // MAP_PRIVATE | MAP_ANONYMOUS is 34 on Linux and 4098 on macOS.
+  let mut p = unsafe { mmap(null_mut<i8>(), 4096, 3, 34, -1, 0) };
+  if mapping_failed(p) {
+    p = unsafe { mmap(null_mut<i8>(), 4096, 3, 4098, -1, 0) };
+  }
+  if mapping_failed(p) {
+    return 1;
+  }
+  println!("ok {}", unsafe { munmap(p as *mut u8, 4096) });
+  return 0;
+}

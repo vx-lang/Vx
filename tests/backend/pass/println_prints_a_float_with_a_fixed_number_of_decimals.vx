@@ -1,0 +1,34 @@
+//===- println_prints_a_float_with_a_fixed_number_of_decimals.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `{:.N}` in a format string prints a float with N decimals, as in Rust. The expected lines are
+// what Rust prints for the same values. A value halfway between two results goes to the even one
+// (`half`). 1.005 is a little below 1.005 in binary, so it rounds down (`short`). An `f32`
+// prints the same as its value as an `f64`. `{:.N}` and `{}` can be in one string, and
+// `eprintln!` takes them too.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s
+// RUN: vxc --legacy-codegen %s 2>&1 | FileCheck %s
+// CHECK: energy -0.169075164
+// CHECK-NEXT: half 0 2 2
+// CHECK-NEXT: short 1.00 0.100
+// CHECK-NEXT: zero -0.000 0.0
+// CHECK-NEXT: big 100000000000000000000.00
+// CHECK-NEXT: mixed 7 and 3.1416 then end
+// CHECK: to stderr 0.33
+
+fn main() -> i32 {
+  let e : f64 = -0.169075164;
+  println!("energy {:.9}", e);
+  println!("half {:.0} {:.0} {:.0}", 0.5f64, 1.5f64, 2.5f64);
+  println!("short {:.2} {:.3}", 1.005f64, 0.1f32);
+  println!("zero {:.3} {:.1}", -0.0f64, 0.04f64);
+  println!("big {:.2}", 1e20f64);
+  println!("mixed {} and {:.4} then {}", 7, 3.14159265f64, "end");
+  eprintln!("to stderr {:.2}", 1.0f64 / 3.0f64);
+  return 0;
+}

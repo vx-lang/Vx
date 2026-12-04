@@ -24,6 +24,18 @@ import std::sync::channel;
 import std::sync::wait;
 import std::vec;
 
+extern {
+  /// The Rust core behind `available_parallelism`.
+  pkg fn vx_available_parallelism() -> i64;
+}
+
+/// How many CPUs the program can run on, at least 1. It counts the CPUs that the program may use
+/// (`taskset` limits them), as Rust's `std::thread::available_parallelism` does, not all the CPUs
+/// of the machine. A good `n` for `run_jobs` when each job keeps one CPU busy.
+pub fn available_parallelism() -> i64 {
+  return unsafe { vx_available_parallelism() };
+}
+
 /// Why `run_jobs` gave no results.
 enum RunJobsError {
   // The `tasks` block around the call was cancelled. The jobs that did not start do not run.

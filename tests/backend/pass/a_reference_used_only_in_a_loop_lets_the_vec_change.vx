@@ -1,0 +1,66 @@
+//===- a_reference_used_only_in_a_loop_lets_the_vec_change.vx - Vx Compiler ---*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A reference that only the body of a loop uses, or that points into `w` on every path out of
+// the loop, does not keep `v` borrowed after the loop.
+//
+// EXPECT: 15
+// EXPECT: 5
+// EXPECT: 5
+import std::vec;
+
+fn one() -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(5i64);
+  return v;
+}
+
+fn used_only_in_the_loop(n : i32) -> i64 {
+  let mut v = one();
+  let r = v.get_ref(0);
+  let mut sum = 0i64;
+  for i in 0..n {
+    sum = sum + *r;
+  }
+  v.push(6i64);
+  return sum;
+}
+
+fn set_before_the_loop_too(n : i32) -> i64 {
+  let mut v = one();
+  let w = one();
+  let mut r = v.get_ref(0);
+  r = w.get_ref(0);
+  for i in 0..n {
+    r = w.get_ref(0);
+  }
+  v.push(6i64);
+  return *r;
+}
+
+fn a_loop_that_sets_the_reference_on_each_path(c : bool) -> i64 {
+  let mut v = one();
+  let w = one();
+  let mut r = v.get_ref(0);
+  loop {
+    if c {
+      r = w.get_ref(0);
+      break;
+    }
+    r = w.get_ref(0);
+    break;
+  }
+  v.push(6i64);
+  return *r;
+}
+
+fn main() -> i32 {
+  println!("{}", used_only_in_the_loop(3));
+  println!("{}", set_before_the_loop_too(0));
+  println!("{}", a_loop_that_sets_the_reference_on_each_path(true));
+  return 0;
+}

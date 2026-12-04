@@ -77,7 +77,7 @@ pub fn broadcast<T : Send + Owned + Clone>(n : i64, at : Caller) -> (BroadcastSe
   assert(n >= 1, "broadcast: the room must be at least 1");
   let size = BROADCAST_SLOTS + 2 * n;
   let words : *mut AtomicI64 = alloc(size * 8, 8);
-  let data : *mut T = alloc(n * sizeof<T>(), 16);
+  let data : *mut T = alloc(n * sizeof<T>(), heap_align<T>());
   if is_null_mut(words) || is_null_mut(data) {
     panic("broadcast: out of memory");
   }
@@ -133,7 +133,7 @@ fn broadcast_release<T>(words : *mut AtomicI64, data : *mut T, cap : i64) -> voi
   }
   let w : *mut i8 = words;
   let d : *mut i8 = data;
-  unsafe { dealloc(w, 8); dealloc(d, 16); }
+  unsafe { dealloc(w, 8); dealloc(d, heap_align<T>()); }
 }
 
 impl<T : Clone>
