@@ -33,8 +33,52 @@ pub fn parse_type_text(text: &str) -> Option<Type> {
     parser.check(&TokenType::Eof).then_some(ty)
 }
 
+/// Whether `name` is a built-in type: `void`, a scalar, or a name `parse_named_type` reads as
+/// built in. A struct, enum or trait with such a name could never be used.
+pub(crate) fn is_builtin_type_name(name: &str) -> bool {
+    matches!(name, "void" | "Tensor" | "DynTensor") || name.parse::<ElementType>().is_ok()
+}
+
 impl<'a> Parser<'a> {
+    /// The `n` of `?n`, a name right after the `?` with no space.
+    fn parse_extent_name(
+        &mut self,
+        question: &Token<'a>,
+    ) -> ParseResult<'a, Option<crate::symbol::Symbol>> {
+        let next = self.peek();
+        let TokenType::Identifier(name) = &next.kind else {
+            return Ok(None);
+        };
+        if next.line != question.line || next.column != question.column + question.length {
+            return Ok(None);
+        }
+        if !self.extent_names_allowed {
+            return Err(self.error_at(
+                next,
+                &format!(
+                    "`?{name}` gives a run-time extent a name, and only the type of a parameter \
+                     of a function with a body can do that"
+                ),
+            ));
+        }
+        self.advance();
+        Ok(Some(crate::symbol::Symbol::from(name.to_string().as_str())))
+    }
+
     pub(crate) fn parse_topology(&mut self) -> ParseResult<'a, Topology> {
+        let topology = self.parse_topology_or_any()?;
+        if topology == Topology::Custom(crate::syntax::ANY_TOPOLOGY.into(), None) {
+            return Err(self.error(
+                "`Topology::Any` can only follow `on` in a function signature, where it means \
+                 that the function runs where it is called",
+            ));
+        }
+        Ok(topology)
+    }
+
+    /// `parse_topology`, but `Topology::Any` is allowed. Only the `on` clause of a function
+    /// gives it a meaning.
+    pub(crate) fn parse_topology_or_any(&mut self) -> ParseResult<'a, Topology> {
         self.consume(&TokenType::Topology, "Expected 'Topology'")?;
         self.consume(&TokenType::DoubleColon, "Expected '::' after 'Topology'")?;
         let ident = match &self.advance().kind {
@@ -98,11 +142,33 @@ impl<'a> Parser<'a> {
             }
             TopologyKind::CpuAvx512 => Ok(Topology::CpuAvx512),
             TopologyKind::CpuNeon => Ok(Topology::CpuNeon),
-            // Any other identifier is a user-defined topology, kept as a bare name here; its
-            // descriptor is resolved later from the AST-carried declarations
-            // (`Program.topologies`, indexed by `GlobalAstEnv`). Because the topology set is open,
-            // an unknown built-in typo is indistinguishable from a custom name here.
-            TopologyKind::Custom(name) => Ok(Topology::Custom(name)),
+            // Any other identifier is a user-defined topology; its descriptor is resolved later
+            // from the AST-carried declarations (`Program.topologies`, indexed by
+            // `GlobalAstEnv`). Because the topology set is open, an unknown built-in typo is
+            // indistinguishable from a custom name here. An index picks one device of a
+            // topology with `count:`, and the checker compares it with the count.
+            TopologyKind::Custom(name) => {
+                if !self.match_token(&TokenType::LeftBracket) {
+                    return Ok(Topology::Custom(name, None));
+                }
+                if name.as_ref() == crate::syntax::ANY_TOPOLOGY {
+                    return Err(self.error(
+                        "`Topology::Any` is not a device, so it takes no index in `[...]`",
+                    ));
+                }
+                let mut expr = self.parse_expr()?;
+                super::expr::stamp_dim_literals(&mut expr);
+                self.consume(&TokenType::RightBracket, "Expected ']'")?;
+                if let Expr::Range(RangeExpr { start, end, .. }) = expr {
+                    Ok(Topology::Slice(
+                        Box::new(Topology::Custom(name, Some(start.clone()))),
+                        start,
+                        end,
+                    ))
+                } else {
+                    Ok(Topology::Custom(name, Some(Box::new(expr))))
+                }
+            }
             TopologyKind::Slice => unreachable!("from_name never returns Slice"),
         }
     }
@@ -114,7 +180,7 @@ impl<'a> Parser<'a> {
             self.parse_topology()
         } else {
             let n = self.expect_identifier("Expected a topology name in Reachable<A, B>")?;
-            Ok(Topology::Custom(n.into()))
+            Ok(Topology::Custom(n.into(), None))
         }
     }
 
@@ -255,6 +321,16 @@ impl<'a> Parser<'a> {
             let inner = self.parse_type()?;
             self.consume(&TokenType::RightAngle, "Expected '>'")?;
             Ok(Type::Verified(Box::new(inner)))
+        } else if self.match_token(&TokenType::Distinct) {
+            self.consume(&TokenType::LeftAngle, "Expected '<'")?;
+            let inner = self.parse_type()?;
+            self.consume(&TokenType::RightAngle, "Expected '>'")?;
+            Ok(Type::Distinct(Box::new(inner)))
+        } else if self.match_token(&TokenType::DisjointRanges) {
+            self.consume(&TokenType::LeftAngle, "Expected '<'")?;
+            let inner = self.parse_type()?;
+            self.consume(&TokenType::RightAngle, "Expected '>'")?;
+            Ok(Type::DisjointRanges(Box::new(inner)))
         } else if self.match_token(&TokenType::Pinned) {
             self.consume(&TokenType::LeftAngle, "Expected '<'")?;
             let inner = self.parse_type()?;
@@ -273,9 +349,12 @@ impl<'a> Parser<'a> {
             Ok(Type::Scalar(ElementType::I32))
         } else if self.match_token(&TokenType::LeftAngle) {
             let n = match &self.advance().kind {
-                TokenType::Number(s) => s
-                    .parse::<usize>()
-                    .map_err(|_| self.error("Expected integer for SIMD size"))?,
+                // The spellings of any other literal: `<0x4 x f32>`, but no type suffix.
+                TokenType::Number(s) => match crate::parser::expr::infer_number_literal(s) {
+                    Ok((text, None)) => text.parse::<usize>().ok(),
+                    _ => None,
+                }
+                .ok_or_else(|| self.error("Expected integer for SIMD size"))?,
                 _ => return Err(self.error("Expected number after '<' in SIMD type")),
             };
             match &self.advance().kind {
@@ -301,7 +380,13 @@ impl<'a> Parser<'a> {
                 )));
             }
             Ok(Type::Simd(el_ty, n))
-        } else if self.match_token(&TokenType::Fn) {
+        } else if self.check(&TokenType::Fn)
+            || (self.check(&TokenType::Unsafe) && matches!(self.peek_n(1).kind, TokenType::Fn))
+        {
+            // `unsafe fn(..) -> R`: a call through it needs an unsafe block, as a call of an
+            // `unsafe fn` or a C function does.
+            let unsafe_fn = self.match_token(&TokenType::Unsafe);
+            self.consume(&TokenType::Fn, "Expected 'fn'")?;
             self.consume(&TokenType::LeftParen, "Expected '(' after 'fn'")?;
             let mut params = Vec::new();
             while !self.check(&TokenType::RightParen) && !self.check(&TokenType::Eof) {
@@ -316,7 +401,7 @@ impl<'a> Parser<'a> {
             )?;
             self.consume(&TokenType::Arrow, "Expected '->' after function parameters")?;
             let ret = self.parse_type()?;
-            Ok(Type::Function(params, Box::new(ret), false))
+            Ok(Type::Function(params, Box::new(ret), unsafe_fn))
         } else if self.match_token(&TokenType::OrOr) {
             self.consume(&TokenType::Arrow, "Expected '->' after closure parameters")?;
             let ret = self.parse_type()?;
@@ -416,6 +501,17 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn parse_named_type(&mut self) -> ParseResult<'a, Type> {
+        if self.check(&TokenType::Impl) {
+            // Name the trait the user wrote, so the example matches their code.
+            let trait_name = match &self.peek_n(1).kind {
+                TokenType::Identifier(name) => name.to_string(),
+                _ => "Trait".to_string(),
+            };
+            return Err(self.error(&format!(
+                "Vx has no `impl Trait` type yet. In a parameter, write a generic parameter \
+                 instead, as in `fn show<T : {trait_name}>(g : &T)`"
+            )));
+        }
         let ident = match &self.advance().kind {
             TokenType::Identifier(s) => s.to_string(),
             _ => return Err(self.error("Expected type identifier")),
@@ -458,6 +554,7 @@ impl<'a> Parser<'a> {
             return Ok(base_type);
         }
 
+        // A new built-in name here also goes in `is_builtin_type_name`.
         match ident.as_ref() {
             "Tensor" => {
                 if !matches!(&self.peek().kind, TokenType::LeftAngle) {
@@ -486,8 +583,9 @@ impl<'a> Parser<'a> {
                             while !self.check(&TokenType::RightBracket)
                                 && !self.check(&TokenType::Eof)
                             {
+                                let question = self.peek();
                                 if self.match_token(&TokenType::Question) {
-                                    dims.push(Dim::Dyn);
+                                    dims.push(Dim::Dyn(self.parse_extent_name(question)?));
                                 } else {
                                     let mut dim = self.parse_expr()?;
                                     super::expr::stamp_dim_literals(&mut dim);
@@ -546,7 +644,6 @@ impl<'a> Parser<'a> {
                     "`DynTensor<{el}>` is spelled `Tensor<{el}, [?, ?]>`; state the rank"
                 )))
             }
-            "Matrix" => Ok(Type::Matrix),
             _ => {
                 if let Ok(el_ty) = std::str::FromStr::from_str(&ident) {
                     return Ok(Type::Scalar(el_ty));

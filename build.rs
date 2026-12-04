@@ -22,7 +22,7 @@
 //! directly into the final application.
 
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Where a usable CUDA toolkit lives, as (root, library directory), or `None`
@@ -62,6 +62,71 @@ fn cuda_root() -> Option<(PathBuf, PathBuf)> {
                 return Some((root, libdir));
             }
         }
+    }
+
+    None
+}
+
+/// A oneAPI install that can build the Intel XPU dispatch library.
+struct XpuToolchain {
+    /// The oneAPI root, for the message that says which one was found.
+    root: PathBuf,
+    /// `icpx`, which compiles and links the library.
+    compiler: PathBuf,
+    /// One `-I` per directory, the compiler's and oneMKL's.
+    include_dirs: Vec<PathBuf>,
+    /// One `-L` (and `-rpath`) per directory, the compiler's and oneMKL's.
+    lib_dirs: Vec<PathBuf>,
+}
+
+/// Where a usable oneAPI toolchain lives, or `None` to build the portable host
+/// shim instead.
+///
+/// The XPU backend needs oneAPI three times over: oneMKL's SYCL interface is
+/// C++ that only DPC++ compiles, the image goes in through Level Zero, and the
+/// device it was measured on is reached through SYCL. A GPU is not required
+/// here and deliberately not looked for -- the library decides at run time
+/// whether a device is present (see `xpu_available()` in
+/// runtime/xpu_dispatch.cpp), exactly as the CUDA backend does -- so only the
+/// toolkit is looked for.
+///
+/// Set VX_DISABLE_XPU to build the host shim on a machine that has oneAPI.
+fn xpu_root() -> Option<XpuToolchain> {
+    // Which library a build links is decided here, so a change of either
+    // setting has to run this script again: without this, `VX_DISABLE_XPU=1
+    // cargo build` after a build with oneAPI succeeds and keeps linking
+    // `libvx_xpu_dispatch`, because every input file is unchanged.
+    for var in ["VX_DISABLE_XPU", "ONEAPI_ROOT"] {
+        println!("cargo:rerun-if-env-changed={}", var);
+    }
+    if env::var_os("VX_DISABLE_XPU").is_some() {
+        return None;
+    }
+
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = env::var_os("ONEAPI_ROOT") {
+        roots.push(PathBuf::from(dir));
+    }
+    roots.push(PathBuf::from("/opt/intel/oneapi"));
+
+    for root in roots {
+        // `latest` is the symlink the installer writes; a root with no such
+        // link is not one this looks into rather than being guessed at.
+        let compiler = root.join("compiler/latest");
+        let mkl = root.join("mkl/latest");
+        if !compiler.join("include/sycl/sycl.hpp").exists()
+            || !compiler.join("bin/icpx").exists()
+            || !mkl.join("include/oneapi/mkl.hpp").exists()
+            || !mkl.join("lib/libmkl_sycl_blas.so").exists()
+        {
+            continue;
+        }
+        return Some(XpuToolchain {
+            root,
+            compiler: compiler.join("bin/icpx"),
+            include_dirs: vec![compiler.join("include"), mkl.join("include")],
+            lib_dirs: vec![compiler.join("lib"), mkl.join("lib")],
+        });
     }
 
     None
@@ -158,16 +223,28 @@ fn main() {
     println!("cargo:rerun-if-changed=runtime/vx_device_pool.h");
     println!("cargo:rerun-if-changed=runtime/vx_dispatch_plan.h");
     println!("cargo:rerun-if-changed=runtime/vx_host_call.h");
+    println!("cargo:rerun-if-changed=runtime/vx_declared_gpu.h");
     println!("cargo:rerun-if-changed=include/vx_hardware_runtime.h");
 
     // Check if we're on macOS
     if cfg!(target_os = "macos") {
         println!("cargo:rerun-if-changed=runtime/npu_dispatch.mm");
+        println!("cargo:rerun-if-changed=runtime/metal_dispatch.mm");
         println!("cargo:rerun-if-changed=runtime/npu_dispatch.h");
         println!("cargo:rerun-if-changed=scripts/tools/generate_ane_primitives.py");
+        // A new interpreter or a recreated venv can build models that the old one could not.
+        // Cargo reruns this script on every build for a watched file that is missing, so
+        // watch only the venvs that exist.
+        println!("cargo:rerun-if-env-changed=VX_PYTHON");
+        for cfg in ["venv-ane/pyvenv.cfg", "venv/pyvenv.cfg"] {
+            if Path::new(cfg).exists() {
+                println!("cargo:rerun-if-changed={cfg}");
+            }
+        }
 
         let out_dir = env::var("OUT_DIR").unwrap();
         let obj_path = PathBuf::from(&out_dir).join("npu_dispatch.o");
+        let metal_obj_path = PathBuf::from(&out_dir).join("metal_dispatch.o");
         let lib_path = PathBuf::from(&out_dir).join("libnpu_dispatch.a");
 
         // Square f16 matmul sizes to build Neural Engine primitives for.
@@ -221,9 +298,10 @@ fn main() {
             Some(p) => eprintln!("ANE models: generating with {p}"),
             None => println!(
                 "cargo:warning=No interpreter can build the ANE models: none of $VX_PYTHON, \
-                 venv/bin/python3, python3, python3.13, python3.12 or python3.11 has a working \
-                 coremltools (the compiled half, libmilstoragepython, is what is checked). \
-                 Dispatch will use the CPU shim. Set VX_PYTHON to one that does."
+                 venv-ane/bin/python3, venv/bin/python3, python3, python3.13, python3.12 or \
+                 python3.11 has a working coremltools (the compiled half, libmilstoragepython, \
+                 is what is checked). Dispatch will use the CPU shim. Set VX_PYTHON to one that \
+                 does."
             ),
         }
 
@@ -245,10 +323,10 @@ fn main() {
             if status.success() {
                 // Compile the .mlpackage into .mlmodelc
                 // The fp16 512x512 is the one the Neural Engine will actually take:
-                // CoreML prefers the CPU for every fp32 matmul at every size, and
-                // for fp16 below 512. The 4x4 pair stays because the dispatcher's
-                // fp32 matmul and affine routes are written against it; no test
-                // covers the affine route.
+                // CoreML prefers the CPU or the GPU for every fp32 matmul, never
+                // the Neural Engine, and the CPU for fp16 below 512. The 4x4 pair
+                // stays because the dispatcher's fp32 matmul and affine routes are
+                // written against it; no test covers the affine route.
                 for model_name in &[
                     "matmul_4x4",
                     "affine_4",
@@ -335,11 +413,7 @@ fn main() {
         let cxx = env::var("CXX").unwrap_or_else(|_| "clang++".to_string());
         let cxxflags_env =
             env::var("CXXFLAGS").unwrap_or_else(|_| "-O3 -Wno-deprecated-declarations".to_string());
-        let mut cxxflags: Vec<&str> = cxxflags_env.split_whitespace().collect();
-        // Fall back to running the outlined kernel on the CPU (via libffi) when the ANE/CoreML
-        // path is unavailable -- no accelerator, or the CoreML models were not built (no
-        // coremltools/coremlc). Without this the dispatcher aborts on any unhandled kernel.
-        cxxflags.push("-DVX_ENABLE_CPU_FALLBACK");
+        let cxxflags: Vec<&str> = cxxflags_env.split_whitespace().collect();
 
         // Compile the Objective-C++ runtime file for AOT (Static Archive)
         let mut clang_cmd = Command::new(&cxx);
@@ -358,6 +432,24 @@ fn main() {
 
         assert!(status.success(), "clang++ compilation failed");
 
+        // The Apple GPU half of the same library.
+        let mut metal_cmd = Command::new(&cxx);
+        metal_cmd.args([
+            "-c",
+            "runtime/metal_dispatch.mm",
+            "-o",
+            metal_obj_path.to_str().unwrap(),
+            "-fobjc-arc",
+        ]);
+        metal_cmd.args(&cxxflags);
+        let status = metal_cmd
+            .status()
+            .unwrap_or_else(|_| panic!("Failed to execute {}", cxx));
+        assert!(
+            status.success(),
+            "clang++ compilation failed for metal_dispatch"
+        );
+
         // Determine archiver and flags
         let ar = env::var("AR").unwrap_or_else(|_| "ar".to_string());
         let arflags_env = env::var("ARFLAGS").unwrap_or_else(|_| "rcs".to_string());
@@ -366,7 +458,11 @@ fn main() {
         // Create the static archive
         let mut ar_cmd = Command::new(&ar);
         ar_cmd.args(&arflags);
-        ar_cmd.args([lib_path.to_str().unwrap(), obj_path.to_str().unwrap()]);
+        ar_cmd.args([
+            lib_path.to_str().unwrap(),
+            obj_path.to_str().unwrap(),
+            metal_obj_path.to_str().unwrap(),
+        ]);
 
         let status = ar_cmd
             .status()
@@ -383,6 +479,7 @@ fn main() {
             "-fPIC",
             "-fobjc-arc",
             "runtime/npu_dispatch.mm",
+            "runtime/metal_dispatch.mm",
             "-framework",
             "Accelerate",
             "-framework",
@@ -433,31 +530,38 @@ fn main() {
         // A program containing a non-CPU `spawn on` needs a provider for the
         // vx_plugin_* ABI or it will not link, so one is always built. Which
         // one depends on what the machine has: the CUDA backend where a toolkit
-        // is installed (runtime/cuda_dispatch.cpp), and otherwise the portable
+        // is installed (runtime/cuda_dispatch.cpp), the Intel XPU backend where
+        // oneAPI is (runtime/xpu_dispatch.cpp), and otherwise the portable
         // shim that runs outlined kernels on the CPU through libffi
-        // (runtime/host_dispatch.cpp). Both fall back to the host for anything
-        // they cannot route, so the choice affects speed, not results.
+        // (runtime/host_dispatch.cpp). Each falls back to the host for anything
+        // it cannot route, so the choice affects speed, not results.
         println!("cargo:rerun-if-changed=runtime/host_dispatch.cpp");
         println!("cargo:rerun-if-changed=runtime/host_dispatch_common.h");
         println!("cargo:rerun-if-changed=runtime/x86_dispatch.cpp");
         println!("cargo:rerun-if-changed=runtime/arm64_dispatch.cpp");
         println!("cargo:rerun-if-changed=runtime/cuda_dispatch.cpp");
+        println!("cargo:rerun-if-changed=runtime/xpu_dispatch.cpp");
+        println!("cargo:rerun-if-changed=runtime/vx_kernel_launch.h");
 
         // Which backend answers the plugin ABI. CUDA wins where a toolkit is
-        // installed, since it is the only one of these that can reach an
-        // accelerator; otherwise the target's own CPU backend, and the portable
-        // one for an architecture nobody has looked at yet.
+        // installed, then oneAPI where it is, otherwise the target's own CPU
+        // backend, and the portable one for an architecture nobody has looked
+        // at yet. The order is the precedence: one library serves the process,
+        // so a machine with both toolkits takes the first row.
         //
         // Every target gets a backend, which is what lets the compiler emit
         // allocate/transfer/free unconditionally and never name a vendor.
         let cuda = cuda_root();
+        let xpu = xpu_root();
         let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-        let (source, lib_stem) = match (&cuda, arch.as_str()) {
-            (Some(_), _) => ("runtime/cuda_dispatch.cpp", "vx_cuda_dispatch"),
-            (None, "x86_64") => ("runtime/x86_dispatch.cpp", "vx_x86_dispatch"),
-            (None, "aarch64") => ("runtime/arm64_dispatch.cpp", "vx_arm64_dispatch"),
-            (None, _) => ("runtime/host_dispatch.cpp", "vx_host_dispatch"),
+        let (source, lib_stem) = match (&cuda, &xpu, arch.as_str()) {
+            (Some(_), _, _) => ("runtime/cuda_dispatch.cpp", "vx_cuda_dispatch"),
+            (None, Some(_), _) => ("runtime/xpu_dispatch.cpp", "vx_xpu_dispatch"),
+            (None, None, "x86_64") => ("runtime/x86_dispatch.cpp", "vx_x86_dispatch"),
+            (None, None, "aarch64") => ("runtime/arm64_dispatch.cpp", "vx_arm64_dispatch"),
+            (None, None, _) => ("runtime/host_dispatch.cpp", "vx_host_dispatch"),
         };
+        let use_xpu = cuda.is_none() && xpu.is_some();
 
         let out_dir = env::var("OUT_DIR").unwrap();
         let lib_shared_path = PathBuf::from(&out_dir).join(format!(
@@ -467,7 +571,15 @@ fn main() {
             std::env::consts::DLL_SUFFIX
         ));
 
-        let cxx = env::var("CXX").unwrap_or_else(|_| "clang++".to_string());
+        // The XPU library is built with oneAPI's compiler rather than clang++,
+        // which is the one difference this backend has from the other three:
+        // oneMKL's SYCL interface is C++ that needs DPC++ to compile and to
+        // link.
+        let cxx = if use_xpu {
+            xpu.as_ref().unwrap().compiler.clone()
+        } else {
+            PathBuf::from(env::var("CXX").unwrap_or_else(|_| "clang++".to_string()))
+        };
         let cxxflags_env = env::var("CXXFLAGS").unwrap_or_else(|_| "-O3".to_string());
         let cxxflags: Vec<&str> = cxxflags_env.split_whitespace().collect();
 
@@ -480,6 +592,34 @@ fn main() {
             "-o",
             lib_shared_path.to_str().unwrap(),
         ]);
+        if use_xpu {
+            let toolchain = xpu.as_ref().unwrap();
+            clang_shared_cmd.arg("-fsycl");
+            // Level Zero is the layer the image is loaded through; its loader
+            // comes from the system, so it is named and not path-qualified.
+            clang_shared_cmd.arg("-lze_loader");
+            for dir in &toolchain.include_dirs {
+                clang_shared_cmd.arg(format!("-I{}", dir.display()));
+            }
+            for dir in &toolchain.lib_dirs {
+                clang_shared_cmd.arg(format!("-L{}", dir.display()));
+                // The rpath matters because this library is loaded by the
+                // programs vxc links, not by vxc itself: without it a program
+                // would have to be run with oneAPI on LD_LIBRARY_PATH.
+                clang_shared_cmd.arg(format!("-Wl,-rpath,{}", dir.display()));
+            }
+            clang_shared_cmd.args([
+                "-lmkl_sycl_blas",
+                "-lmkl_intel_ilp64",
+                "-lmkl_sequential",
+                "-lmkl_core",
+                "-lsycl",
+                "-lOpenCL",
+                "-lpthread",
+                "-lm",
+                "-ldl",
+            ]);
+        }
         clang_shared_cmd.args(&cxxflags);
 
         if let Some((root, libdir)) = &cuda {
@@ -499,33 +639,37 @@ fn main() {
 
         let status = clang_shared_cmd
             .status()
-            .unwrap_or_else(|_| panic!("Failed to execute {} for {}", cxx, source));
-        assert!(status.success(), "{} failed to build {}", cxx, source);
+            .unwrap_or_else(|_| panic!("Failed to execute {} for {}", cxx.display(), source));
+        assert!(
+            status.success(),
+            "{} failed to build {}",
+            cxx.display(),
+            source
+        );
 
         println!(
             "cargo:rustc-env=NPU_SHARED_LIB_PATH={}",
             lib_shared_path.display()
         );
-        match &cuda {
-            Some((root, _)) => eprintln!(
+        match (&cuda, &xpu) {
+            (Some((root, _)), _) => eprintln!(
                 "Built the CUDA dispatch backend against {}; \
                  recognised matmuls run on the GPU, everything else on the CPU.",
                 root.display()
             ),
-            None => eprintln!(
+            (None, Some(toolchain)) if use_xpu => eprintln!(
+                "Built the Intel XPU dispatch backend against {}; \
+                 placed kernels run on the GPU through Level Zero and oneMKL.",
+                toolchain.root.display()
+            ),
+            _ => eprintln!(
                 "Built the {} dispatch backend; kernels run on the CPU via libffi.",
                 source
             ),
         }
     }
 
-    // --- Compile MLIR Pass Plugin Loader Wrapper ---
-    println!("cargo:rerun-if-changed=src/plugin_loader.cpp");
-
     let out_dir = env::var("OUT_DIR").unwrap();
-    let plugin_obj_path = PathBuf::from(&out_dir).join("plugin_loader.o");
-    let plugin_lib_path = PathBuf::from(&out_dir).join("libplugin_loader.a");
-
     let cxx = env::var("CXX").unwrap_or_else(|_| "clang++".to_string());
 
     // Get LLVM CXXFLAGS via llvm-config
@@ -538,41 +682,11 @@ fn main() {
         .to_string();
     let llvm_cxxflags_vec: Vec<&str> = llvm_cxxflags.split_whitespace().collect();
 
-    let mut plugin_cmd = Command::new(&cxx);
-    plugin_cmd.args([
-        "-c",
-        "src/plugin_loader.cpp",
-        "-o",
-        plugin_obj_path.to_str().unwrap(),
-        "-std=c++17",
-    ]);
-    plugin_cmd.args(&llvm_cxxflags_vec);
-
-    let status = plugin_cmd
-        .status()
-        .unwrap_or_else(|_| panic!("Failed to execute {} for plugin_loader", cxx));
-    assert!(
-        status.success(),
-        "clang++ compilation failed for plugin_loader"
-    );
-
     let ar = env::var("AR").unwrap_or_else(|_| "ar".to_string());
     let arflags_env = env::var("ARFLAGS").unwrap_or_else(|_| "rcs".to_string());
     let arflags: Vec<&str> = arflags_env.split_whitespace().collect();
 
-    let mut ar_cmd = Command::new(&ar);
-    ar_cmd.args(&arflags);
-    ar_cmd.args([
-        plugin_lib_path.to_str().unwrap(),
-        plugin_obj_path.to_str().unwrap(),
-    ]);
-    let status = ar_cmd
-        .status()
-        .unwrap_or_else(|_| panic!("Failed to archive libplugin_loader.a"));
-    assert!(status.success(), "ar failed for libplugin_loader");
-
     println!("cargo:rustc-link-search=native={}", out_dir);
-    println!("cargo:rustc-link-lib=static=plugin_loader");
 
     // --- Compile Vx MLIR Dialect ---
     println!("cargo:rerun-if-changed=include/VxDialect.td");
@@ -597,70 +711,44 @@ fn main() {
         .trim()
         .to_string();
 
-    // 1. Generate Dialect Declarations
-    let status = Command::new(tblgen_str)
-        .args([
-            "-gen-dialect-decls",
-            "-I",
-            &llvm_include,
-            "include/VxDialect.td",
-            "-o",
-            &format!("{}/VxDialect.h.inc", out_dir),
-        ])
-        .status()
-        .expect("Failed to run mlir-tblgen for dialect decls");
-    assert!(status.success(), "mlir-tblgen failed");
-
-    // 2. Generate Dialect Definitions
-    let status = Command::new(tblgen_str)
-        .args([
-            "-gen-dialect-defs",
-            "-I",
-            &llvm_include,
-            "include/VxDialect.td",
-            "-o",
-            &format!("{}/VxDialect.cpp.inc", out_dir),
-        ])
-        .status()
-        .expect("Failed to run mlir-tblgen for dialect defs");
-    assert!(status.success(), "mlir-tblgen failed");
-
-    // 3. Generate Operation Declarations
-    let status = Command::new(tblgen_str)
-        .args([
-            "-gen-op-decls",
-            "-I",
-            &llvm_include,
-            "include/VxDialect.td",
-            "-o",
-            &format!("{}/VxOps.h.inc", out_dir),
-        ])
-        .status()
-        .expect("Failed to run mlir-tblgen for op decls");
-    assert!(status.success(), "mlir-tblgen failed");
-
-    // 4. Generate Operation Definitions
-    let status = Command::new(tblgen_str)
-        .args([
-            "-gen-op-defs",
-            "-I",
-            &llvm_include,
-            "include/VxDialect.td",
-            "-o",
-            &format!("{}/VxOps.cpp.inc", out_dir),
-        ])
-        .status()
-        .expect("Failed to run mlir-tblgen for op defs");
-    assert!(status.success(), "mlir-tblgen failed");
+    // The dialect, its ops and the interfaces of its ops, from VxDialect.td.
+    for (generator, file) in [
+        ("-gen-dialect-decls", "VxDialect.h.inc"),
+        ("-gen-dialect-defs", "VxDialect.cpp.inc"),
+        ("-gen-op-decls", "VxOps.h.inc"),
+        ("-gen-op-defs", "VxOps.cpp.inc"),
+        ("-gen-op-interface-decls", "VxOpInterfaces.h.inc"),
+        ("-gen-op-interface-defs", "VxOpInterfaces.cpp.inc"),
+    ] {
+        let status = Command::new(tblgen_str)
+            .args([
+                generator,
+                "-I",
+                &llvm_include,
+                "include/VxDialect.td",
+                "-o",
+                &format!("{}/{}", out_dir, file),
+            ])
+            .status()
+            .unwrap_or_else(|e| panic!("mlir-tblgen {generator} did not start: {e}"));
+        assert!(status.success(), "mlir-tblgen {generator} failed");
+    }
     println!("cargo:rerun-if-changed=src/dialect/VxLowering.cpp");
+    println!("cargo:rerun-if-changed=src/dialect/SpirvKernelArgs.cpp");
+    println!("cargo:rerun-if-changed=src/dialect/SpirvKernelArgs.h");
     println!("cargo:rerun-if-changed=src/dialect/vx-opt.cpp");
     println!("cargo:rerun-if-changed=src/dialect/NarrowFloats.cpp");
+    println!("cargo:rerun-if-changed=src/dialect/MetalImage.cpp");
+    println!("cargo:rerun-if-changed=src/dialect/CAbi.cpp");
 
     // Compile the dialect
     let dialect_obj_path = PathBuf::from(&out_dir).join("VxDialect.o");
     let lowering_obj_path = PathBuf::from(&out_dir).join("VxLowering.o");
+    let spirv_args_obj_path = PathBuf::from(&out_dir).join("SpirvKernelArgs.o");
     let vx_opt_obj_path = PathBuf::from(&out_dir).join("vx-opt.o");
     let narrow_floats_obj_path = PathBuf::from(&out_dir).join("NarrowFloats.o");
+    let metal_image_obj_path = PathBuf::from(&out_dir).join("MetalImage.o");
+    let c_abi_obj_path = PathBuf::from(&out_dir).join("CAbi.o");
     let dialect_lib_path = PathBuf::from(&out_dir).join("libvx_dialect.a");
 
     let mut dialect_cmd = Command::new(&cxx);
@@ -679,6 +767,18 @@ fn main() {
         .expect("Failed to execute cxx for VxDialect");
     assert!(status.success(), "clang++ compilation failed for VxDialect");
 
+    // The SPIR-V device image is written by LLVM's SPIR-V code generator, and the functions
+    // that register it exist only in an LLVM built with that target. The LLVM that
+    // scripts/provision/build_llvm.sh builds has it, and an LLVM from elsewhere may not, so the
+    // calls need to be behind this define or the file does not compile there. `llvm-config` is
+    // how the build script already asks LLVM about itself.
+    let llvm_targets_built = Command::new("llvm-config")
+        .arg("--targets-built")
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        .unwrap_or_default();
+    let llvm_has_spirv_target = llvm_targets_built.split_whitespace().any(|t| t == "SPIRV");
+
     let mut lowering_cmd = Command::new(&cxx);
     lowering_cmd.args([
         "-c",
@@ -689,6 +789,9 @@ fn main() {
         &format!("-I{}", out_dir), // to find the generated .inc files
         "-Iinclude",               // to find VxDialect.h
     ]);
+    if llvm_has_spirv_target {
+        lowering_cmd.arg("-DVX_LLVM_HAS_SPIRV_TARGET");
+    }
     lowering_cmd.args(&llvm_cxxflags_vec);
     let status = lowering_cmd
         .status()
@@ -696,6 +799,26 @@ fn main() {
     assert!(
         status.success(),
         "clang++ compilation failed for VxLowering"
+    );
+
+    let mut spirv_args_cmd = Command::new(&cxx);
+    spirv_args_cmd.args([
+        "-c",
+        "src/dialect/SpirvKernelArgs.cpp",
+        "-o",
+        spirv_args_obj_path.to_str().unwrap(),
+        "-std=c++17",
+        &format!("-I{}", out_dir), // to find the generated .inc files
+        "-Iinclude",               // to find vx_hardware_runtime.h
+        "-Isrc/dialect",           // to find SpirvKernelArgs.h
+    ]);
+    spirv_args_cmd.args(&llvm_cxxflags_vec);
+    let status = spirv_args_cmd
+        .status()
+        .expect("Failed to execute cxx for SpirvKernelArgs");
+    assert!(
+        status.success(),
+        "clang++ compilation failed for SpirvKernelArgs"
     );
 
     let mut vxopt_cmd = Command::new(&cxx);
@@ -731,14 +854,46 @@ fn main() {
         "clang++ compilation failed for NarrowFloats"
     );
 
+    let mut c_abi_cmd = Command::new(&cxx);
+    c_abi_cmd.args([
+        "-c",
+        "src/dialect/CAbi.cpp",
+        "-o",
+        c_abi_obj_path.to_str().unwrap(),
+        "-std=c++17",
+    ]);
+    c_abi_cmd.args(&llvm_cxxflags_vec);
+    let status = c_abi_cmd.status().expect("Failed to execute cxx for CAbi");
+    assert!(status.success(), "clang++ compilation failed for CAbi");
+
+    let mut metal_image_cmd = Command::new(&cxx);
+    metal_image_cmd.args([
+        "-c",
+        "src/dialect/MetalImage.cpp",
+        "-o",
+        metal_image_obj_path.to_str().unwrap(),
+        "-std=c++17",
+    ]);
+    metal_image_cmd.args(&llvm_cxxflags_vec);
+    let status = metal_image_cmd
+        .status()
+        .expect("Failed to execute cxx for MetalImage");
+    assert!(
+        status.success(),
+        "clang++ compilation failed for MetalImage"
+    );
+
     let mut ar_cmd = Command::new(&ar);
     ar_cmd.args(&arflags);
     ar_cmd.args([
         dialect_lib_path.to_str().unwrap(),
         dialect_obj_path.to_str().unwrap(),
         lowering_obj_path.to_str().unwrap(),
+        spirv_args_obj_path.to_str().unwrap(),
         vx_opt_obj_path.to_str().unwrap(),
         narrow_floats_obj_path.to_str().unwrap(),
+        metal_image_obj_path.to_str().unwrap(),
+        c_abi_obj_path.to_str().unwrap(),
     ]);
     let status = ar_cmd.status().expect("Failed to archive libvx_dialect.a");
     assert!(status.success(), "ar failed for libvx_dialect");

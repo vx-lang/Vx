@@ -10,14 +10,19 @@
 // global namespace, so each copy but one is renamed, in the module that declares it and in every
 // module that sees it.
 //
-// A module sees its own declaration of a name first. A module that declares none sees what its
-// direct imports see; if they see different declarations, the name is ambiguous there, and an
-// error if that module uses it. This is how a local item shadows a glob import in Rust.
+// A module sees its own declaration of a name first. A module that declares none sees the
+// declarations of its direct imports next, and only when they declare none, what its direct
+// imports see. If it sees more than one declaration, the name is ambiguous there, and an error if
+// that module uses it. This is how a local item shadows a glob import in Rust, and how a glob
+// import does not bring in the imports of its module. Through an import, a module sees only a
+// function that it can call: a `pub` one, or a `pkg` one of its own package.
 //
 // A C function in an `extern` block cannot be renamed, so a Vx function with its name is renamed
-// in every module, and the modules that see only the C function call it.
+// in every module, and the modules that see only the C function call it. An `extern fn` with the
+// name of a C function is an error, because the object file must export it under its own name.
 //
 //===----------------------------------------------------------------------===//
+use crate::gid::Visibility;
 use crate::lexer::{Token, TokenTypeBase};
 use crate::symbol::Symbol;
 use crate::syntax::Program;
@@ -34,6 +39,10 @@ pub enum Rename {
 
 /// The renames each module needs, by module name. A module missing here is parsed as written.
 pub type Plan = HashMap<Symbol, HashMap<Symbol, Rename>>;
+
+/// C functions that the lowering calls for a heap block or a task. A Vx function with one of
+/// these names is renamed, as if an `extern` block declared the name.
+const C_FUNCTIONS_THE_COMPILER_CALLS: &[&str] = &["malloc", "realloc", "aligned_alloc", "free"];
 
 /// Names the compiler looks up by spelling, so the stdlib's declaration cannot be renamed.
 const NAMES_THE_COMPILER_USES: &[&str] = &[
@@ -86,12 +95,32 @@ pub fn plan(programs: &[Program], roots: &[Symbol]) -> Result<Plan, String> {
     let c_functions: BTreeSet<&Symbol> = programs
         .iter()
         .flat_map(|p| p.externs.iter().map(|e| &e.name))
+        .chain(
+            programs
+                .iter()
+                .flat_map(|p| p.functions.iter().map(|f| &f.name))
+                .filter(|name| C_FUNCTIONS_THE_COMPILER_CALLS.contains(&name.as_ref())),
+        )
         .filter(|name| {
             programs
                 .iter()
                 .any(|p| p.functions.iter().any(|f| &f.name == *name))
         })
         .collect();
+    // A C program calls an exported function by its name, so the compiler cannot rename it.
+    for p in programs {
+        for f in &p.functions {
+            if f.exported && c_functions.contains(&f.name) {
+                let file = f.file.as_ref().unwrap_or(&p.module_path);
+                return Err(format!(
+                    "{file}:{}: the exported function `{name}` cannot keep its name, because the C \
+                     function `{name}` has that name. Choose another name",
+                    f.span.line,
+                    name = f.name
+                ));
+            }
+        }
+    }
     let clashes = declarers
         .into_iter()
         .filter(|(name, mods)| mods.len() > 1 || c_functions.contains(name));
@@ -172,18 +201,43 @@ fn sees<'p>(
         // The C function, which keeps its name.
         BTreeSet::new()
     } else {
-        let mut out = BTreeSet::new();
+        // The declarations of the direct imports, and those that the imports see.
+        let mut declared = BTreeSet::new();
+        let mut through = BTreeSet::new();
         for import in &p.imports {
             let imported = module_name(&import.path);
             if let Some((key, _)) = by_name.get_key_value(&imported) {
-                out.extend(sees(key, name, by_name, memo, visiting));
+                let seen = sees(key, name, by_name, memo, visiting);
+                let to = if seen.contains(key) {
+                    &mut declared
+                } else {
+                    &mut through
+                };
+                to.extend(seen.into_iter().filter(|d| may_use(by_name[d], name, p)));
             }
         }
-        out
+        if declared.is_empty() {
+            through
+        } else {
+            declared
+        }
     };
     visiting.remove(module);
     memo.insert(module, out.clone());
     out
+}
+
+/// Whether `user` may use the declaration of `name` in `declarer`: a type, or a function that is
+/// `pub`, or `pkg` in the package of `user`.
+fn may_use(declarer: &Program, name: &Symbol, user: &Program) -> bool {
+    let Some(f) = declarer.functions.iter().find(|f| &f.name == name) else {
+        return true;
+    };
+    match f.visibility {
+        Visibility::Public => true,
+        Visibility::Package => declarer.package.is_some() && declarer.package == user.package,
+        Visibility::Private => false,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -194,6 +248,8 @@ enum Scope {
     EnumBody,
     /// An `impl` or `trait` body: `fn name` here is a method.
     ItemBody,
+    /// A `macro_rules` body. An `impl` or `trait` that it writes is an item of the file.
+    Macro,
 }
 
 fn is_trivia<S, C>(kind: &TokenTypeBase<S, C>) -> bool {
@@ -219,11 +275,13 @@ pub fn rename_tokens<'a>(
             continue;
         }
         let top_level = scopes.is_empty();
+        let item_level = top_level || scopes == [Scope::Macro, Scope::Block];
         match &tokens[i].kind {
             TokenTypeBase::Import => in_import = true,
             TokenTypeBase::Semicolon => in_import = false,
+            TokenTypeBase::MacroRules if top_level => next_brace = Some(Scope::Macro),
             TokenTypeBase::Enum if top_level => next_brace = Some(Scope::EnumBody),
-            TokenTypeBase::Impl | TokenTypeBase::Trait if top_level => {
+            TokenTypeBase::Impl | TokenTypeBase::Trait if item_level => {
                 next_brace = Some(Scope::ItemBody)
             }
             TokenTypeBase::LeftBrace => scopes.push(next_brace.take().unwrap_or(Scope::Block)),
@@ -259,12 +317,19 @@ pub fn rename_tokens<'a>(
                     match rename {
                         Rename::To(new) => tokens[i].kind = TokenTypeBase::Identifier(new),
                         Rename::Ambiguous(from) => {
-                            let from: Vec<String> = from.iter().map(|m| format!("`{m}`")).collect();
+                            let mut from: Vec<String> =
+                                from.iter().map(|m| format!("`{m}`")).collect();
+                            let last = from.pop().unwrap_or_default();
+                            let (all, each) = if from.len() == 1 {
+                                ("both ", "both")
+                            } else {
+                                ("", "each of them")
+                            };
                             return Err(format!(
-                                "line {}: `{text}` is declared by both {}, and this module \
-                                 sees both through its imports",
+                                "line {}: `{text}` is declared by {all}{} and {last}, and this \
+                                 module sees {each} through its imports",
                                 tokens[i].line,
-                                from.join(" and ")
+                                from.join(", ")
                             ));
                         }
                     }

@@ -127,7 +127,7 @@ pub(crate) struct ComptimeInterpreter<'graph, 'bodies> {
 }
 
 /// The values an `i64` holds, for an integer whose type the checker did not record.
-const I64_RANGE: (i128, i128) = (i64::MIN as i128, i64::MAX as i128);
+pub(crate) const I64_RANGE: (i128, i128) = (i64::MIN as i128, i64::MAX as i128);
 
 /// How many bytes one `comptime` block may put in byte buffers.
 const MAX_HEAP_BYTES: usize = 1 << 20;
@@ -453,8 +453,11 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
                 let reference_place = self.binding_reference_place(&let_decl.expr);
                 self.context
                     .declare(let_decl.name.clone(), outcome.value.facts.clone());
-                self.env
-                    .insert(let_decl.name.clone(), outcome.value.clone());
+                let mut value = outcome.value.clone();
+                if let Some(Type::Scalar(elem)) = &let_decl.ty_ann {
+                    value.ty = Some(elem.clone());
+                }
+                self.env.insert(let_decl.name.clone(), value);
                 if let Some(place) = reference_place {
                     self.reference_places.insert(let_decl.name.clone(), place);
                 } else {
@@ -486,6 +489,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
                     self.context.note_check(
                         ComptimeCheck::Assert(assert.msg.clone()),
                         condition,
+                        outcome.value.facts.out_of_range,
                         assert.span,
                     );
                 }
@@ -1160,6 +1164,13 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
         operand_ty: Option<&ElementType>,
         span: Span,
     ) -> ComptimeEvalOutcome {
+        // A body the checker has not typed has no operand type. The operands' own types stand
+        // in for it.
+        let ty = operand_ty
+            .cloned()
+            .or_else(|| lhs.value.ty.clone())
+            .or_else(|| rhs.value.ty.clone());
+        let operand_ty = ty.as_ref();
         let range = operand_ty.and_then(Self::integer_range);
         if matches!(op, BinaryOp::Div | BinaryOp::Rem)
             && !operand_ty.is_some_and(|ty| ty.is_float())
@@ -1169,30 +1180,61 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
                 rhs.value.concrete.as_ref(),
                 range,
             );
-            self.context
-                .note_check(ComptimeCheck::Division, passes, span);
+            self.context.note_check(
+                ComptimeCheck::Division,
+                passes,
+                lhs.value.facts.out_of_range || rhs.value.facts.out_of_range,
+                span,
+            );
         }
         let concrete = match (&lhs.value.concrete, &rhs.value.concrete) {
             (Some(Value::Int(a)), Some(Value::Int(b))) => {
                 Self::integer_op(*a, *b, op, range.unwrap_or(I64_RANGE)).map(Value::Int)
             }
             (Some(left), Some(right)) => match (left.as_f64(), right.as_f64(), op) {
-                (Some(a), Some(b), BinaryOp::Add) => Some(Value::Number(a + b)),
-                (Some(a), Some(b), BinaryOp::Sub) => Some(Value::Number(a - b)),
-                (Some(a), Some(b), BinaryOp::Mul) => Some(Value::Number(a * b)),
-                (Some(a), Some(b), BinaryOp::Div) => Some(Value::Number(a / b)),
-                (Some(a), Some(b), BinaryOp::Rem) if b != 0.0 => Some(Value::Number(a % b)),
+                (Some(a), Some(b), BinaryOp::Add) => Self::round_float(a + b, operand_ty),
+                (Some(a), Some(b), BinaryOp::Sub) => Self::round_float(a - b, operand_ty),
+                (Some(a), Some(b), BinaryOp::Mul) => Self::round_float(a * b, operand_ty),
+                (Some(a), Some(b), BinaryOp::Div) => Self::round_float(a / b, operand_ty),
+                (Some(a), Some(b), BinaryOp::Rem) if b != 0.0 => {
+                    Self::round_float(a % b, operand_ty)
+                }
                 _ => None,
-            },
+            }
+            .map(Value::Number),
             _ => None,
         };
+        // These operations on two known integers have no value only when the result is outside
+        // the type.
+        let out_of_range = concrete.is_none()
+            && matches!(
+                op,
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Shl | BinaryOp::Shr
+            )
+            && matches!(
+                (&lhs.value.concrete, &rhs.value.concrete),
+                (Some(Value::Int(_)), Some(Value::Int(_)))
+            );
         let mut outcome = self.unknown_after([lhs, rhs]);
         outcome.value.concrete = concrete;
+        outcome.value.ty = ty;
+        outcome.value.facts.out_of_range |= out_of_range;
         outcome
     }
 
+    /// `value` as the float type `ty` holds it. An `f32` operation on `f32` inputs, done in
+    /// `f64` and then rounded once, gives the `f32` result. The smaller float types have no
+    /// value until they are rounded too.
+    pub(crate) fn round_float(value: f64, ty: Option<&ElementType>) -> Option<f64> {
+        match ty {
+            Some(ElementType::F32) => Some(value as f32 as f64),
+            Some(ty) if ty.is_float() && *ty != ElementType::F64 => None,
+            _ => Some(value),
+        }
+    }
+
     /// The values an integer type holds, or `None` for a type that is not an integer.
-    fn integer_range(ty: &ElementType) -> Option<(i128, i128)> {
+    pub(crate) fn integer_range(ty: &ElementType) -> Option<(i128, i128)> {
         use ElementType::*;
         let bits = match ty {
             I4 | U4 => 4,
@@ -1214,15 +1256,29 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
 
     /// `a op b` for integers of the type whose values are `min..=max`. A result outside the
     /// type has no value: the program wraps it, and a wrapped value folded into the program
-    /// would look like something the compiler worked out.
-    fn integer_op(a: i64, b: i64, op: &BinaryOp, (min, max): (i128, i128)) -> Option<i64> {
+    /// would look like something the compiler worked out. So has a `<<` that loses bits.
+    pub(crate) fn integer_op(
+        a: i64,
+        b: i64,
+        op: &BinaryOp,
+        (min, max): (i128, i128),
+    ) -> Option<i64> {
         let (a, b) = (i128::from(a), i128::from(b));
+        let bits = 128 - i128::from(max.leading_zeros()) + i128::from(min < 0);
         let result = match op {
             BinaryOp::Add => a + b,
             BinaryOp::Sub => a - b,
             BinaryOp::Mul => a * b,
             BinaryOp::Div => a.checked_div(b)?,
             BinaryOp::Rem => a.checked_rem(b)?,
+            BinaryOp::BitAnd => a & b,
+            BinaryOp::BitOr => a | b,
+            BinaryOp::BitXor => a ^ b,
+            // A shift by the type's width or more has no value in the program. `a` fits in an
+            // `i64`, so a shift below 64 cannot overflow the `i128`. `>>` keeps a negative
+            // value's sign, as the program does for a signed type.
+            BinaryOp::Shl if (0..bits.min(64)).contains(&b) => a << b,
+            BinaryOp::Shr if (0..bits).contains(&b) => a >> b,
             _ => return None,
         };
         if result < min || result > max {
@@ -1313,7 +1369,22 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
                     && self.topology_exprs_equal(left_start, right_start)?
                     && self.topology_exprs_equal(left_end, right_end)?,
             ),
-            (Topology::Custom(left), Topology::Custom(right)) => Some(left == right),
+            (Topology::Custom(left, left_index), Topology::Custom(right, right_index)) => {
+                if left != right {
+                    return Some(false);
+                }
+                match (left_index, right_index) {
+                    (None, None) => Some(true),
+                    (Some(left), Some(right)) => self.topology_exprs_equal(left, right),
+                    // A bare name is device 0.
+                    (Some(index), None) | (None, Some(index)) => {
+                        match self.clone().expr(index).value.concrete? {
+                            Value::Int(index) => Some(index == 0),
+                            _ => None,
+                        }
+                    }
+                }
+            }
             _ => Some(false),
         }
     }
@@ -1460,7 +1531,10 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
             .map(|(place, target)| (place.clone(), target.clone()))
             .collect();
         self.context.push_scope();
-        for ((((parameter, _), parameter_can_carry_mut_reference), argument), writeback) in function
+        for (
+            (((parameter, parameter_ty), parameter_can_carry_mut_reference), argument),
+            writeback,
+        ) in function
             .params
             .iter()
             .zip(&mutable_reference_params)
@@ -1469,7 +1543,11 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
         {
             self.context
                 .declare(parameter.clone(), argument.value.facts.clone());
-            self.env.insert(parameter.clone(), argument.value.clone());
+            let mut value = argument.value.clone();
+            if let Type::Scalar(elem) = parameter_ty {
+                value.ty = Some(elem.clone());
+            }
+            self.env.insert(parameter.clone(), value);
             if *parameter_can_carry_mut_reference && writeback.is_some() {
                 // The parameter's private binding is its lvalue inside this call. When the call
                 // returns, its final value is copied to the caller's tracked place below.
@@ -1539,6 +1617,9 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
         if !writebacks_supported {
             outcome.mark_unsupported();
         }
+        if let Type::Scalar(elem) = &function.return_type {
+            outcome.value.ty = Some(elem.clone());
+        }
         outcome
     }
 
@@ -1571,6 +1652,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
                         concrete: None,
                         facts: environment.clone(),
                         aggregate: None,
+                        ty: None,
                     },
                     ..ComptimeEvalOutcome::default()
                 },
@@ -1589,6 +1671,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
                             concrete: None,
                             facts: environment.clone(),
                             aggregate: None,
+                            ty: None,
                         },
                         ..ComptimeEvalOutcome::default()
                     },
@@ -1946,11 +2029,10 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
     fn number_literal(number: &NumberExpr) -> Option<Value> {
         let is_float = number.ty.as_ref().is_some_and(ElementType::is_float)
             || (number.ty.is_none()
-                && (number.value.contains('.')
-                    || number.value.contains('e')
-                    || number.value.contains('E')));
+                && crate::parser::expr::is_float_literal_spelling(&number.value));
         if is_float {
-            number.value.parse::<f64>().ok().map(Value::Number)
+            let value = number.value.parse::<f64>().ok()?;
+            Self::round_float(value, number.ty.as_ref()).map(Value::Number)
         } else {
             // An integer too big for an i64 has no value, rather than a float's rounded one.
             number.value.parse::<i64>().ok().map(Value::Int)
@@ -2123,6 +2205,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
             if end.flow != ComptimeEvalFlow::Normal {
                 return end;
             }
+            let iterator_ty = start.value.ty.clone().or_else(|| end.value.ty.clone());
             if let (Some(Value::Int(start_index)), Some(Value::Int(end_index))) =
                 (&start.value.concrete, &end.value.concrete)
             {
@@ -2141,10 +2224,9 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
                         outcome.mark_unsupported();
                         break;
                     }
-                    self.env.insert(
-                        iterator.clone(),
-                        ComptimeEvalValue::known(Value::Int(index)),
-                    );
+                    let mut value = ComptimeEvalValue::known(Value::Int(index));
+                    value.ty = iterator_ty.clone();
+                    self.env.insert(iterator.clone(), value);
                     self.reference_places.remove(&iterator);
                     let body = self.block(&loop_stmt.body);
                     outcome.support.merge_from(body.support);
@@ -2277,9 +2359,14 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
                     ..Default::default()
                 }
             }
-            Expr::Number(number) => Self::number_literal(number)
-                .map(ComptimeEvalOutcome::known)
-                .unwrap_or_else(ComptimeEvalOutcome::unsupported),
+            Expr::Number(number) => match Self::number_literal(number) {
+                Some(value) => {
+                    let mut outcome = ComptimeEvalOutcome::known(value);
+                    outcome.value.ty = number.ty.clone();
+                    outcome
+                }
+                None => ComptimeEvalOutcome::unsupported(),
+            },
             Expr::EnumVariant(variant) => {
                 let values = variant
                     .payload
@@ -2459,10 +2546,20 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
                 let mut outcome = self.unknown_after([inner.clone()]);
                 outcome.value.concrete = match (&inner.value.concrete, &op.op) {
                     (Some(Value::Bool(value)), UnaryOp::Not) => Some(Value::Bool(!value)),
-                    (Some(Value::Int(value)), UnaryOp::Neg) => value.checked_neg().map(Value::Int),
+                    (Some(Value::Int(value)), UnaryOp::Neg) => {
+                        let range = inner.value.ty.as_ref().and_then(Self::integer_range);
+                        Self::integer_op(0, *value, &BinaryOp::Sub, range.unwrap_or(I64_RANGE))
+                            .map(Value::Int)
+                    }
                     (Some(Value::Number(value)), UnaryOp::Neg) => Some(Value::Number(-value)),
                     _ => None,
                 };
+                if matches!(op.op, UnaryOp::Neg) {
+                    outcome.value.ty = inner.value.ty.clone();
+                    // `-x` of the minimum value of a signed type.
+                    outcome.value.facts.out_of_range |= outcome.value.concrete.is_none()
+                        && matches!(inner.value.concrete, Some(Value::Int(_)));
+                }
                 outcome
             }
             Expr::Borrow(borrow) => {
@@ -2509,7 +2606,15 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
                 let fields = init
                     .fields
                     .iter()
-                    .map(|(name, value)| (name.clone(), self.expr(value), self.place_facts(value)))
+                    .map(|(name, value)| {
+                        // A closure holds a local that it changes or borrows as `&x`, and the
+                        // place it captured is `x`.
+                        let place = match value {
+                            Expr::Borrow(b) if init.name.starts_with("Closure_") => &*b.expr,
+                            value => value,
+                        };
+                        (name.clone(), self.expr(value), self.place_facts(place))
+                    })
                     .collect::<Vec<_>>();
                 let mut outcome = self.unknown_after(
                     fields
@@ -2625,7 +2730,13 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
             Expr::Closure(_) => ComptimeEvalOutcome::refusal(),
             Expr::AsCast(cast) => {
                 let value = self.expr(&cast.expr);
-                let concrete = match (&cast.source_ty, &cast.target_ty) {
+                // A body the checker has not typed has no source type. The operand's own type
+                // stands in for it.
+                let source_ty = cast
+                    .source_ty
+                    .clone()
+                    .or_else(|| value.value.ty.clone().map(Type::Scalar));
+                let concrete = match (&source_ty, &cast.target_ty) {
                     // `*const i8` to `*mut i8` and back: the same buffer. Only a pointer is a
                     // `Ptr`, so this holds in a body the checker has not seen yet too.
                     (_, Type::Pointer(..)) => value
@@ -2647,6 +2758,9 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
                 };
                 let mut outcome = self.unknown_after([value]);
                 outcome.value.concrete = Some(concrete);
+                if let Type::Scalar(elem) = &cast.target_ty {
+                    outcome.value.ty = Some(elem.clone());
+                }
                 outcome
             }
             Expr::Print(print) => {
@@ -2686,7 +2800,10 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
 
     fn topology(&mut self, topology: &Topology) -> ComptimeEvalOutcome {
         match topology {
-            Topology::NPU(index) | Topology::AccCore(index) | Topology::GPU(index) => {
+            Topology::NPU(index)
+            | Topology::AccCore(index)
+            | Topology::GPU(index)
+            | Topology::Custom(_, Some(index)) => {
                 let index = self.expr(index);
                 let index_is_concrete = index.value.concrete.is_some();
                 let mut outcome = self.unknown_after([index]);
@@ -2713,7 +2830,9 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
             | Topology::ANE
             | Topology::CpuAvx512
             | Topology::CpuNeon
-            | Topology::Custom(_) => ComptimeEvalOutcome::known(Value::Topology(topology.clone())),
+            | Topology::Custom(_, None) => {
+                ComptimeEvalOutcome::known(Value::Topology(topology.clone()))
+            }
             Topology::Current => {
                 ComptimeEvalOutcome::known(Value::Topology(self.active_topology.clone()))
             }
@@ -2950,5 +3069,36 @@ mod tests {
         interpreter.note_opaque_callable(&facts, &[]);
 
         assert_eq!(interpreter.context.escaping_write(), Some(&outside));
+    }
+
+    /// A shift that the program cannot do, or that loses bits, has no value at compile time.
+    #[test]
+    fn a_shift_out_of_the_type_has_no_value() {
+        let range = |ty| ComptimeInterpreter::integer_range(&ty).unwrap();
+        let op = ComptimeInterpreter::integer_op;
+        // The top bit of a u32 is a value bit, and the top bit of an i32 is the sign.
+        assert_eq!(
+            op(1, 31, &BinaryOp::Shl, range(ElementType::U32)),
+            Some(1 << 31)
+        );
+        assert_eq!(op(1, 31, &BinaryOp::Shl, range(ElementType::I32)), None);
+        // A shift by the width or more, or by a negative amount. A shift by one less is a
+        // value, and the sign bit counts in the width.
+        assert_eq!(op(1, 32, &BinaryOp::Shl, range(ElementType::U32)), None);
+        assert_eq!(op(0, 32, &BinaryOp::Shl, range(ElementType::U32)), None);
+        assert_eq!(
+            op(-1, 31, &BinaryOp::Shr, range(ElementType::I32)),
+            Some(-1)
+        );
+        assert_eq!(op(8, 32, &BinaryOp::Shr, range(ElementType::U32)), None);
+        assert_eq!(op(8, -1, &BinaryOp::Shr, range(ElementType::I32)), None);
+        // A usize holds 63 bits, and the program stops on a `<<` past them.
+        assert_eq!(
+            op(1, 62, &BinaryOp::Shl, range(ElementType::USize)),
+            Some(1 << 62)
+        );
+        assert_eq!(op(1, 63, &BinaryOp::Shl, range(ElementType::USize)), None);
+        // `>>` keeps the sign of a negative value.
+        assert_eq!(op(-7, 1, &BinaryOp::Shr, range(ElementType::I32)), Some(-4));
     }
 }

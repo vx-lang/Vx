@@ -18,9 +18,8 @@ use crate::hir::expr::expected_numeric_elem;
 use std::collections::HashMap;
 
 impl<'a> TypeChecker<'a> {
-    /// An enum expression's name read back as a type. The parser re-serializes the turbofish
-    /// arguments into the name (`Option<*mut i8>`), so recovering them needs the type parser
-    /// (Vx#415). `None` when the name carries no arguments.
+    /// Recover arguments for compiler-generated enum expressions that carry only a name.
+    /// Parsed enum expressions retain structural arguments instead.
     fn enum_name_as_type(&self, enum_name: &str) -> Option<Type> {
         match crate::parser::types::parse_type_text(enum_name)? {
             Type::GenericInstance(base, args) => Some(Type::GenericInstance(
@@ -30,14 +29,6 @@ impl<'a> TypeChecker<'a> {
                     .collect(),
             )),
             _ => None,
-        }
-    }
-
-    /// The type arguments that name carries, empty when it carries none.
-    fn enum_name_type_args(&self, enum_name: &str) -> Vec<Type> {
-        match self.enum_name_as_type(enum_name) {
-            Some(Type::GenericInstance(_, args)) => args,
-            _ => Vec::new(),
         }
     }
 
@@ -61,10 +52,19 @@ impl<'a> TypeChecker<'a> {
         match expr {
             Expr::EnumVariant(EnumVariantExpr {
                 enum_name,
+                type_args,
                 variant_name: variant,
                 payload,
                 span,
             }) => {
+                let args =
+                    type_args.get_or_insert_with(|| match self.enum_name_as_type(enum_name) {
+                        Some(Type::GenericInstance(_, args)) => args,
+                        _ => Vec::new(),
+                    });
+                for arg in args.iter_mut() {
+                    *arg = self.as_scoped_generic(arg.clone());
+                }
                 let actual_enum_name = if let Some(idx) = enum_name.find('<') {
                     &enum_name[..idx]
                 } else {
@@ -79,7 +79,7 @@ impl<'a> TypeChecker<'a> {
                         // argument, as Rust's `Ok(())` holds nothing.
                         let void_payload = expected_payload.as_ref().is_some_and(|exp_types| {
                             let mut mapping = HashMap::new();
-                            let ty_args = self.enum_name_type_args(enum_name);
+                            let ty_args = args.as_slice();
                             for (param, ty_arg) in enum_decl.generics.iter().zip(ty_args.iter()) {
                                 mapping.insert(param.name().into(), ty_arg.clone());
                             }
@@ -94,13 +94,22 @@ impl<'a> TypeChecker<'a> {
                                     if !self.speculating {
                                         self.errors.error_with_code(
                                             crate::diagnostic::DiagnosticCode::E3009,
-                                            format!("Enum variant {}::{} expects {} payload arguments, got {}", actual_enum_name, variant, exp_types.len(), expr_payload.len()),
-                                            Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
+                                            format!(
+                                                "Enum variant {}::{} expects {} value{}, got {}",
+                                                actual_enum_name,
+                                                variant,
+                                                exp_types.len(),
+                                                if exp_types.len() == 1 { "" } else { "s" },
+                                                expr_payload.len()
+                                            ),
+                                            Some(crate::diagnostic::SourceSpan::from_ast_span(
+                                                span,
+                                            )),
                                         );
                                     }
                                 } else {
                                     let mut mapping = HashMap::new();
-                                    let ty_args = self.enum_name_type_args(enum_name);
+                                    let ty_args = args.as_slice();
                                     for (param, ty_arg) in
                                         enum_decl.generics.iter().zip(ty_args.iter())
                                     {
@@ -111,30 +120,33 @@ impl<'a> TypeChecker<'a> {
                                         // An untyped literal takes the payload's type:
                                         // `Pair<i32, f64>::Of(1, 2.5)` holds an `f64`.
                                         let expected_ty = exp_types[i].substitute(&mapping);
-                                        let expr_ty = if matches!(
+                                        let generic = matches!(
                                             expected_ty,
                                             Type::Generic(..)
                                                 | Type::Scalar(ElementType::Generic(_))
-                                        ) {
-                                            self.check_expr_type_flag(expr, consume)
-                                        } else {
-                                            self.check_expr_expecting(
-                                                expr,
-                                                Some(expected_ty.clone()),
-                                                consume,
-                                            )
-                                        };
-                                        // A tensor payload has no lowering: the variant's slot is
-                                        // built with `llvm.insertvalue`, which takes primitives,
-                                        // and the AST path emitted the tag and dropped the tensor
-                                        // without saying so.
-                                        if Self::is_tensor_payload(&expected_ty) {
+                                        );
+                                        let expr_ty = self.check_whole_value(expr, |c, e| {
+                                            if generic {
+                                                c.check_expr_type_flag(e, consume)
+                                            } else {
+                                                c.check_expr_expecting(
+                                                    e,
+                                                    Some(expected_ty.clone()),
+                                                    consume,
+                                                )
+                                            }
+                                        });
+                                        let expr_ty = self
+                                            .closure_literal_as_value(expr, &expected_ty)
+                                            .unwrap_or(expr_ty);
+                                        if Self::is_located_tensor_payload(&expected_ty) {
                                             if !self.speculating {
                                                 self.errors.error_with_code(
                                                     crate::diagnostic::DiagnosticCode::E3021,
                                                     format!(
-                                                        "payload argument {} of {}::{} is {}; an \
-                                                         enum variant cannot carry a tensor",
+                                                        "payload argument {} of {}::{} is {}. An \
+                                                         enum variant cannot carry a `Pinned` or \
+                                                         `Ref` tensor yet",
                                                         i + 1,
                                                         actual_enum_name,
                                                         variant,
@@ -199,16 +211,27 @@ impl<'a> TypeChecker<'a> {
                         if poisoned {
                             crate::registry::ambiguous_import_message("Enum", enum_name)
                         } else {
-                            format!("Unknown enum {}", enum_name)
+                            let base = enum_name.split('<').next().unwrap_or(enum_name);
+                            let hint = self.missing_import_hint(base);
+                            if hint.is_empty() {
+                                format!("Unknown enum {}", enum_name)
+                            } else {
+                                format!("Unknown enum {}.{}", enum_name, hint)
+                            }
                         },
                         Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
                     );
                 }
 
-                if let Some(ty) = self.enum_name_as_type(enum_name) {
-                    return ty;
+                if args.is_empty() {
+                    Type::Enum(actual_enum_name.into(), None)
+                } else {
+                    // Generic annotations use `Struct` for a nominal base, including enum declarations.
+                    Type::GenericInstance(
+                        Box::new(Type::Struct(actual_enum_name.into(), None)),
+                        args.clone(),
+                    )
                 }
-                Type::Enum(enum_name.clone(), None)
             }
             _ => panic!("Expected IndexAccess, got {:?}", expr),
         }
@@ -222,17 +245,22 @@ impl<'a> TypeChecker<'a> {
     /// type. A suffixed literal already carries its type and is returned unchanged.
     pub(crate) fn check_number_literal(&mut self, n: &mut NumberExpr) -> Type {
         if let Some(el) = &n.ty {
-            let el = el.clone();
-            self.check_usize_literal(n, &el);
-            return Type::Scalar(el);
+            return Type::Scalar(el.clone());
         }
-        let elem = self
+        let expected = self
             .expected_type
             .as_ref()
-            .and_then(|t| expected_numeric_elem(t, &n.value))
+            .and_then(|t| expected_numeric_elem(t, &n.value));
+        let elem = expected
+            .clone()
             .unwrap_or_else(|| crate::parser::expr::default_number_elem(&n.value));
+        // Past the largest `i64`, the default is an `i128`, which no code generator supports.
+        // The literal stays untyped, so `check_integer_literals_fit` refuses it, unless a call
+        // gives it a type first.
+        if expected.is_none() && elem == ElementType::I128 {
+            return Type::Scalar(elem);
+        }
         n.ty = Some(elem.clone());
-        self.check_usize_literal(n, &elem);
         Type::Scalar(elem)
     }
 
@@ -263,26 +291,99 @@ impl<'a> TypeChecker<'a> {
         })
     }
 
-    /// A `usize` never has its top bit set, which is what lets its arithmetic be marked as
-    /// never wrapping, so a literal past the largest `i64` is refused rather than stored.
-    pub(crate) fn check_usize_literal(&mut self, n: &NumberExpr, elem: &ElementType) {
-        if *elem != ElementType::USize
-            || self.speculating
-            || elem.accepts_integer_literal(n.value.as_ref()) != Some(false)
-        {
-            return;
+    /// E3045 for each integer literal in `body` that its type cannot hold. Without it, the
+    /// code generators kept the low bits, so `let x : i32 = 3000000000` held -1294967296.
+    ///
+    /// It runs once the body is checked, because a literal can change type after it is first
+    /// checked: a literal argument takes the type of its parameter only when the call is
+    /// resolved. A literal under a `-` is read with it, so `-128` fits an `i8`, though `128`
+    /// does not. A `usize` never has its top bit set, which is what lets its arithmetic be
+    /// marked as never wrapping. A literal that is still untyped is past the largest `i64`,
+    /// and nothing gave it a type.
+    pub(crate) fn check_integer_literals_fit(&mut self, body: &[Statement]) {
+        // The value to test, the literal as written for the message, its type, and where it is.
+        let mut found: Vec<(String, String, Option<ElementType>, Span)> = Vec::new();
+        let mut negated: std::collections::HashSet<*const NumberExpr> = Default::default();
+        let written = |n: &NumberExpr| n.written.as_ref().map_or(&n.value, |w| &w.text).to_string();
+        crate::syntax::visit_exprs(body, &mut |e| match e {
+            Expr::UnaryOp(u) if u.op == UnaryOp::Neg => {
+                if let Expr::Number(n) = &*u.expr {
+                    negated.insert(n as *const NumberExpr);
+                    // `-` on a `usize` has its own error, E3030.
+                    if n.ty != Some(ElementType::USize) {
+                        let value = format!("-{}", n.value);
+                        found.push((value, format!("-{}", written(n)), n.ty.clone(), u.span));
+                    }
+                }
+            }
+            Expr::Number(n) if !negated.contains(&(n as *const NumberExpr)) => {
+                let at = n.written.as_ref().map_or(n.span, |w| w.span);
+                found.push((n.value.to_string(), written(n), n.ty.clone(), at));
+            }
+            _ => {}
+        });
+        for (value, text, ty, span) in found {
+            let integer = match &ty {
+                Some(ty) => ty.accepts_integer_literal(&value).is_some(),
+                None => !crate::parser::expr::is_float_literal_spelling(&value),
+            };
+            // Both code generators hold an integer constant in 64 bits, or in 128 bits for an
+            // `i128` or a `u128`.
+            let magnitude = value.trim_start_matches('-');
+            let too_wide = integer
+                && match ty {
+                    Some(ElementType::I128 | ElementType::U128) => {
+                        magnitude.parse::<u128>().is_err()
+                    }
+                    _ => magnitude.parse::<u64>().is_err(),
+                };
+            let mut notes = Vec::new();
+            let message = match &ty {
+                Some(ty) if ty.accepts_integer_literal(&value) == Some(false) => {
+                    if *ty == ElementType::USize {
+                        format!(
+                            "{text} does not fit `usize`, which holds 0 up to {}",
+                            i64::MAX
+                        )
+                    } else {
+                        format!("{text} does not fit `{ty}`")
+                    }
+                }
+                _ if too_wide => format!(
+                    "{text} needs more than 64 bits, and an integer literal that wide is not \
+                     supported yet"
+                ),
+                Some(_) => continue,
+                None if !integer || value.parse::<i64>().is_ok() => continue,
+                None => {
+                    notes.push(
+                        "an integer literal with no suffix is at most an `i64`, unless the code \
+                         around it gives it a type"
+                            .to_string(),
+                    );
+                    if !value.starts_with('-') {
+                        notes.push(format!("write `{text}u64` for a `u64`"));
+                    }
+                    format!(
+                        "{text} does not fit `i64`, which holds {} up to {}",
+                        i64::MIN,
+                        i64::MAX
+                    )
+                }
+            };
+            // A literal the compiler made has no position.
+            let at = (span != Span::default())
+                .then(|| crate::diagnostic::SourceSpan::from_ast_span(&span));
+            let diagnostic =
+                self.errors
+                    .error_with_code(crate::diagnostic::DiagnosticCode::E3045, message, at);
+            for message in notes {
+                diagnostic.notes.push(crate::diagnostic::Note {
+                    message: message.into(),
+                    span: None,
+                });
+            }
         }
-        self.errors.error_with_code(
-            crate::diagnostic::DiagnosticCode::E3045,
-            format!(
-                "{} does not fit `usize`, which holds 0 up to {}",
-                n.value,
-                i64::MAX
-            ),
-            // A number literal has no span of its own: spans take part in comparing types,
-            // and a literal is also a tensor dimension.
-            None,
-        );
     }
 
     /// The tensor an operand denotes, seen through the wrappers that do not
@@ -336,7 +437,7 @@ impl<'a> TypeChecker<'a> {
         for (i, (p, a)) in pd.iter().zip(ad.iter()).enumerate() {
             if let (
                 crate::syntax::Dim::Static(crate::syntax::Expr::Identifier(id)),
-                crate::syntax::Dim::Dyn,
+                crate::syntax::Dim::Dyn(None),
             ) = (p, a)
             {
                 return format!(
@@ -429,10 +530,8 @@ impl<'a> TypeChecker<'a> {
         matches!(inner, Type::Tensor(ElementType::F32, dims, _) if dims.len() == 1)
     }
 
-    /// A rank-1 f16/bf16 tensor slice: half-precision STORAGE that every slice contract widens
-    /// to f32 on load (Vx#320). Storage precision and arithmetic precision are separate
-    /// decisions -- a wide-slice op computes in f32 and its result IS f32; only an explicit
-    /// store back into a half tensor narrows again.
+    /// A rank-1 f16/bf16 tensor slice. A reduction over it (`dot`, `sum`, `max`, `min`) gives
+    /// f32. Elementwise arithmetic gives f32 only when the other operand has another type.
     pub(crate) fn is_half_slice(t: &Type) -> bool {
         let inner = match t {
             Type::Borrow { inner, .. }
@@ -447,21 +546,21 @@ impl<'a> TypeChecker<'a> {
         )
     }
 
-    /// A short human name for a type, for diagnostics that only need to say what KIND of thing
-    /// the programmer wrote. The `{:?}` rendering used elsewhere prints the whole AST of every
-    /// dimension expression, which buries the one word the reader needs.
-    /// Whether a payload type is a tensor, through the wrappers that restate where it lives
-    /// without changing how it is represented.
-    fn is_tensor_payload(t: &Type) -> bool {
+    /// Whether a payload type is a tensor that `Pinned` or `Ref` gives a location. The drop of
+    /// such a payload does not know where the tensor lives.
+    fn is_located_tensor_payload(t: &Type) -> bool {
         match t {
-            Type::Tensor(..) => true,
-            Type::Verified(inner) | Type::Pinned(inner, _) | Type::Ref(inner, _) => {
-                Self::is_tensor_payload(inner)
+            Type::Pinned(inner, _) | Type::Ref(inner, _) => matches!(**inner, Type::Tensor(..)),
+            Type::Verified(inner) | Type::Distinct(inner) | Type::DisjointRanges(inner) => {
+                Self::is_located_tensor_payload(inner)
             }
             _ => false,
         }
     }
 
+    /// A short human name for a type, for diagnostics that only need to say what KIND of thing
+    /// the programmer wrote. The `{:?}` rendering used elsewhere prints the whole AST of every
+    /// dimension expression, which buries the one word the reader needs.
     pub(crate) fn short_type_name(t: &Type) -> String {
         match t {
             Type::Scalar(e) => format!("a scalar {e:?}"),
@@ -648,8 +747,10 @@ impl<'a> TypeChecker<'a> {
                 name,
                 fields,
                 type_id,
-                span: _,
+                made_by_the_compiler,
+                span: literal_span,
             }) => {
+                let literal_span = *literal_span;
                 let resolved_name = name.clone();
                 let mut base_name = resolved_name.clone();
                 let mut generic_args = Vec::new();
@@ -659,6 +760,9 @@ impl<'a> TypeChecker<'a> {
                         base_name = s;
                     }
                     generic_args = args;
+                }
+                if !*made_by_the_compiler {
+                    self.check_struct_literal_module(base_name.as_ref(), &literal_span);
                 }
 
                 // Attach the struct's resolved GID so downstream consumers (the flat-HIR lowerer)
@@ -770,58 +874,12 @@ impl<'a> TypeChecker<'a> {
                         }
                     }
 
-                    // Check missing fields and type mismatch
-                    for (expected_name, raw_expected_type) in &struct_fields {
-                        let expected_type = &raw_expected_type.substitute(&mapping);
-                        let mut found = false;
-                        for (f_name, f_expr) in fields.iter_mut() {
-                            if f_name == expected_name {
-                                found = true;
-                                // The field's type is the expected type of what initializes it,
-                                // so `Counter { n : 0 }` writes a `u64` zero into a `u64` field
-                                // rather than an `i32` one the field then refuses.
-                                let f_type = self.check_expr_expecting(
-                                    f_expr,
-                                    Some(expected_type.clone()),
-                                    consume,
-                                );
-                                self.check_view_stored(
-                                    &format!("the field `{expected_name}`"),
-                                    f_expr,
-                                    &f_type,
-                                );
-                                if let (Expr::Identifier(id), Some(holder)) =
-                                    (&*f_expr, self.current_assignment_target.clone())
-                                {
-                                    self.borrow.copy_borrows(
-                                        id.name.as_ref(),
-                                        &holder,
-                                        self.scopes.len(),
-                                    );
-                                    self.reborrow_mut_variable(id.name.as_ref(), &holder);
-                                }
-                                if f_type != Type::Unknown
-                                    && !self.is_assignable(expected_type, &f_type)
-                                    && !self.speculating
-                                {
-                                    self.errors.push(format!(
-                                            "Type mismatch in struct initialization for field '{}'. Expected {}, got {}",
-                                            expected_name, expected_type, f_type
-                                        ));
-                                }
-                                break;
-                            }
-                        }
-                        if !found && !self.speculating {
-                            self.errors.push(format!(
-                                "Missing field '{}' in initialization of struct '{}'",
-                                expected_name, resolved_name
-                            ));
-                        }
-                    }
-                    // Check extra fields
+                    // The fields run in the order the source writes them, so they are checked in
+                    // that order. That order must also be the declaration order (E3062).
+                    let mut previous: Option<usize> = None;
                     for (f_name, f_expr) in fields.iter_mut() {
-                        if !struct_fields.iter().any(|(n, _)| n == f_name) {
+                        let Some(index) = struct_fields.iter().position(|(n, _)| n == f_name)
+                        else {
                             if !self.speculating {
                                 self.errors.push(format!(
                                     "Struct '{}' has no field '{}'",
@@ -829,6 +887,73 @@ impl<'a> TypeChecker<'a> {
                                 ));
                             }
                             self.check_expr_type_flag(f_expr, consume); // evaluate to find errors
+                            continue;
+                        };
+                        if let Some(prev) = previous.filter(|&p| index < p) {
+                            if !self.speculating {
+                                let order: Vec<&str> =
+                                    struct_fields.iter().map(|(n, _)| n.as_ref()).collect();
+                                self.errors.error_with_code(
+                                    crate::diagnostic::DiagnosticCode::E3062,
+                                    format!(
+                                        "the field `{f_name}` comes after `{}`, but \
+                                         `{base_name}` declares `{f_name}` first. Write the \
+                                         fields in the order of the declaration: {}",
+                                        struct_fields[prev].0,
+                                        order.join(", ")
+                                    ),
+                                    // At the field's value, or at the struct literal when the
+                                    // value has no place.
+                                    Some(crate::diagnostic::SourceSpan::from_ast_span(
+                                        &Some(f_expr.span())
+                                            .filter(|s| s.line > 0)
+                                            .unwrap_or(literal_span),
+                                    )),
+                                );
+                            }
+                        }
+                        previous = Some(previous.map_or(index, |p| p.max(index)));
+                        let expected_type = &struct_fields[index].1.substitute(&mapping);
+                        // `&mut a` stored as a raw pointer keeps no borrow of `a`.
+                        if Self::is_raw_pointer(expected_type) {
+                            self.borrow.drops.note_raw_pointer();
+                        }
+                        // The field's type is the expected type of what initializes it, so
+                        // `Counter { n : 0 }` writes a `u64` zero into a `u64` field rather than
+                        // an `i32` one the field then refuses.
+                        let f_type = self.check_whole_value(f_expr, |c, e| {
+                            c.check_expr_expecting(e, Some(expected_type.clone()), consume)
+                        });
+                        let f_type = self
+                            .closure_literal_as_value(f_expr, expected_type)
+                            .unwrap_or(f_type);
+                        self.check_view_stored(&format!("the field `{f_name}`"), f_expr, &f_type);
+                        if let (Expr::Identifier(id), Some(holder)) =
+                            (&*f_expr, self.current_assignment_target.clone())
+                        {
+                            self.borrow
+                                .copy_borrows(id.name.as_ref(), &holder, self.scopes.len());
+                            self.reborrow_mut_variable(id.name.as_ref(), &holder);
+                        }
+                        if let Some(holder) = self.current_assignment_target.clone() {
+                            self.hold_borrows_of_a_field_read(&holder, f_expr, expected_type);
+                        }
+                        if f_type != Type::Unknown
+                            && !self.is_assignable(expected_type, &f_type)
+                            && !self.speculating
+                        {
+                            self.errors.push(format!(
+                                "Type mismatch in struct initialization for field '{}'. Expected {}, got {}",
+                                f_name, expected_type, f_type
+                            ));
+                        }
+                    }
+                    for (expected_name, _) in &struct_fields {
+                        if !fields.iter().any(|(n, _)| n == expected_name) && !self.speculating {
+                            self.errors.push(format!(
+                                "Missing field '{}' in initialization of struct '{}'",
+                                expected_name, resolved_name
+                            ));
                         }
                     }
                 } else {

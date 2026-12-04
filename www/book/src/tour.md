@@ -24,6 +24,24 @@ wants one; you write the conversion. Integer literals infer to the type the cont
 This is deliberate — silent widening is a common source of both bugs and unintended performance
 cliffs.
 
+An integer can be written in decimal, hex, octal or binary, and `_` can separate groups of digits
+in any of them. The spelling is for the reader. The value is the same either way:
+
+```rust
+fn main() -> i32 {
+    let mask : i32 = 0b1111_0000;   // binary: 240
+    let page : i32 = 0x1000;        // hex: 4096
+    let mode : i32 = 0o755;         // octal: 493
+    let big : i64 = 1_000_000;
+    if big != 1000000 {
+        return 1;
+    }
+    return mask - 240 + page - 4096 + mode - 493;
+}
+```
+
+A prefixed literal is an integer, so `0x1.5` is an error. Write a fraction in decimal.
+
 A `const` at the top level names a value known while compiling. Its type is required, and each use
 is replaced by the value:
 
@@ -69,7 +87,7 @@ if x > 10 {
 }
 
 for i in 0..n {
-    // ...
+    total = total + i;
 }
 
 while i < n {
@@ -209,10 +227,12 @@ fn pick(x : i32) -> i32 {
 
 ## Stopping a program
 
-`panic(msg)` prints `panic: ` and the message, then stops the program; `abort()` stops it with no
-message. A function declared `-> !` never returns, like `core::panic`'s `unreachable()`, `todo()`
-and `unimplemented()`. A function can end with a call to one, and the call can stand where any
-value is expected:
+`panic(msg)` prints `panic: ` and the message, and the file and line of the call under it. Then it
+stops the program. `panic(msg, at)` prints the place in the `Caller` `at` instead, so a function
+that takes `at : Caller` can report the line of its own caller. `unwrap`, `expect` and `todo()` do
+this. `abort()` stops the program with no message. A function declared `-> !` never returns, like
+`core::panic`'s `unreachable()`, `todo()` and `unimplemented()`. A function can end with a call to
+one, and the call can stand where any value is expected:
 
 ```rust
 import core::panic;
@@ -224,6 +244,10 @@ fn get(ok: bool, v: i64) -> i64 {
 ```
 
 `Option::expect(msg)` and `Result::expect(msg)` stop the program with the caller's message.
+
+The compiler expects a call to a `-> !` function to be rare. In CPU code, it does not inline that
+function. So put the code that reports a rare failure in such a function. A small function that calls it
+then stays small, and the compiler can inline that small function into its callers.
 
 ## Arrays and tensors
 
@@ -288,7 +312,7 @@ fn main() -> i32 {
 }
 ```
 
-Also available: `HashMap`, `HashSet`, `Option`, `Result`, `String`, `Box`, and iterator adaptors.
+Also available: `Option`, `Result`, `String`, `Box`, and iterator adaptors.
 See [the standard library](tooling.md#the-standard-library) for the full list.
 
 ## Modules
@@ -301,13 +325,18 @@ import std::io;
 import graph::traversal;
 ```
 
-`std::` resolves against the standard library shipped with your toolchain. Anything else resolves
-against the library search path and then the current directory.
+`std::` resolves against the standard library shipped with your toolchain. Any other import
+resolves against the standard library roots first, so `graph::traversal` is the library's `graph`.
+Then it resolves against the directory of the file you compile, and never against the current
+directory. `--package` adds a library in another directory ([Tooling](tooling.md)).
 
 An import brings in everything the module declares, and everything it imports. A module's own
 declaration wins over an imported one with the same name, so declaring `struct Range` does not
-disturb the library code that uses `core::iter`'s. When two imports declare the same name, using
-it is an error, since nothing says which one is meant.
+disturb the library code that uses `core::iter`'s. Next, a declaration of a module that you import
+wins over a name that comes only through the imports of that module. So a new name in `core::ptr`,
+which `std::vec` imports, does not clash with a function of the same name in your own imported
+module. When two imports declare the same name, using it is an error, since nothing says which one
+is meant.
 
 ## Unsafe
 
@@ -315,14 +344,16 @@ Raw pointers exist, and the operations that can go wrong with them require `unsa
 
 ```rust
 extern "C" {
-    fn vx_vec_new_i32() -> *mut i8;
-    fn vx_vec_push_i32(vec : *mut i8, val : i32) -> i32;
+    fn malloc(size : i64) -> *mut i8;
+    fn free(p : *mut i8) -> void;
 }
 
 fn main() -> i32 {
     unsafe {
-        let v = vx_vec_new_i32();
-        vx_vec_push_i32(v, 42);
+        let p = malloc(4);
+        p[0] = 42;
+        print(p[0]);
+        free(p);
     }
     return 0;
 }

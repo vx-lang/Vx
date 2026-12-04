@@ -55,6 +55,42 @@ pub struct FnSig {
     /// function unsafe states a contract rather than changing what the function is -- the same
     /// reason `ret_prov` lives here.
     pub is_unsafe: bool,
+    /// The length of an `ensures valid(return, n)`, when it is a parameter or a number. The code
+    /// generator tells LLVM after each call that the result points at `n` elements.
+    pub ret_valid: Option<crate::hir::check::pointer_clauses::Length>,
+    /// Which files can call the function. A program that links the function through a `.vxlib`
+    /// interface is another compile, so it can call only a `pub` function.
+    pub visibility: crate::gid::Visibility,
+    /// The name of the file that declares the function, with no folder, for the error that
+    /// refuses a call of a function that is not `pub`.
+    pub file: Option<crate::symbol::Symbol>,
+}
+
+/// The GID of the `extern` function `name`. An `extern` names a global symbol that links by name,
+/// so its GID is the name alone, in module 0.
+pub fn extern_gid(name: &str) -> TypeId {
+    TypeId::new(
+        0,
+        crate::hash::DefPath::Named(name).compute_symbol_hash(),
+        0,
+        0,
+    )
+}
+
+impl FnSig {
+    /// A function of an `extern` block, which follows the C ABI.
+    pub fn is_extern(&self, name: &str) -> bool {
+        self.gid == extern_gid(name)
+    }
+}
+
+/// The name of the file `path`, with no folder. An interface keeps only this name, so that it
+/// does not depend on the folder of the build.
+pub fn file_name_only(path: &crate::symbol::Symbol) -> crate::symbol::Symbol {
+    std::path::Path::new(path.as_ref())
+        .file_name()
+        .map(|name| crate::symbol::Symbol::from(name.to_string_lossy().as_ref()))
+        .unwrap_or_else(|| path.clone())
 }
 
 /// The generic field-type information the flat path needs to resolve a member access *through a
@@ -94,6 +130,8 @@ pub struct FnBody {
     pub name: crate::symbol::Symbol,
     pub params: Vec<crate::syntax::Type>,
     pub ret_ty: crate::syntax::Type,
+    /// An `extern fn`: C calls it by its name, so a copy in another compile follows the C ABI too.
+    pub exported: bool,
     pub hir: Vec<crate::bytecode::HirInstruction>,
     /// The body's type stream (global GIDs), indexed by each instruction's `type_idx`.
     pub types: Vec<TypeId>,
@@ -102,6 +140,7 @@ pub struct FnBody {
 /// The globally frozen type registry for parallel compilation phases.
 #[derive(Debug, Clone)]
 pub struct ImmutableGlobalRegistry {
+    pub(crate) aggregate_identities: std::sync::Arc<crate::layout::identity::AggregateIdentities>,
     pub layouts: FxHashMap<TypeId, TypeDefinition>,
     pub module_indices: FxHashMap<u64, FxHashMap<crate::symbol::Symbol, TypeId>>,
     /// Function signatures by name, for call resolution in the flat HIR. A name defined in more than
@@ -132,6 +171,9 @@ pub struct ImmutableGlobalRegistry {
     /// name through `struct_fields_of` / `resolve_unique_nominal`. Populated by
     /// `build_frozen_registry` and when deserialized from a `.vxlib` (#219/#242).
     pub structs: FxHashMap<TypeId, StructFields>,
+    /// The structs of `structs` that have an invariant. An interface cannot carry the invariant
+    /// yet, so it leaves these structs out.
+    pub structs_with_invariants: FxHashSet<TypeId>,
     /// Data-carrying (tagged-union) enum declarations keyed by name, carrying each variant's *declared*
     /// (possibly generic) payload types + the enum's generic parameters. A monomorphized instance
     /// (`Option<i32>`) has an instance-dependent layout (`{ i32 tag, i32 payload }`) that the frozen
@@ -155,10 +197,9 @@ pub struct ImmutableGlobalRegistry {
     pub(crate) layout_by_base_name: LayoutNameIndex,
 }
 
-/// The base-name index over a registry's layouts: `Some(gid)` for a name exactly one non-stub
-/// layout has, `None` (present) for a name two distinct ones share, absent when no non-stub
-/// layout has it. Carries the length of the table it was built from, so a lookup can refuse an
-/// index the table has outgrown.
+/// The base-name index over declarations: `Some(gid)` for a unique, complete layout.
+/// Incomplete declarations also count when deciding whether a name is ambiguous.
+/// The table length detects an index that needs rebuilding.
 #[derive(Debug, Clone, Default)]
 pub struct LayoutNameIndex {
     built_from: usize,
@@ -167,21 +208,17 @@ pub struct LayoutNameIndex {
 
 impl LayoutNameIndex {
     pub fn build(layouts: &FxHashMap<TypeId, TypeDefinition>) -> Self {
-        let mut by_base_name: FxHashMap<String, Option<TypeId>> = FxHashMap::default();
-        for def in layouts.values() {
-            if def.align_bytes == 0 {
-                continue;
-            }
-            match by_base_name.get(&def.name) {
-                Some(Some(existing)) if *existing != def.id => {
-                    by_base_name.insert(def.name.clone(), None);
-                }
-                Some(_) => {}
-                None => {
-                    by_base_name.insert(def.name.clone(), Some(def.id));
-                }
-            }
-        }
+        let identities = crate::layout::identity::AggregateIdentities::from_layouts(layouts);
+        let by_base_name = layouts
+            .values()
+            .map(|def| {
+                let id = identities
+                    .resolve_base(def.name.as_str().into())
+                    .map(|(_, id)| id)
+                    .filter(|id| layouts[id].align_bytes != 0);
+                (def.name.clone(), id)
+            })
+            .collect();
         Self {
             built_from: layouts.len(),
             by_base_name,
@@ -453,6 +490,19 @@ impl ImmutableGlobalRegistry {
             layouts.insert(def.id, def);
         }
 
+        // A field or an enum payload of a closure type holds the closure pair, which no
+        // declaration gives.
+        let pair = crate::hir::flatten::closure_pair_gid();
+        if !layouts.contains_key(&pair)
+            && layouts
+                .values()
+                .any(|def| def.by_value_dependencies.contains(&pair))
+        {
+            let def = crate::layout::closure_pair_layout().type_definition();
+            node_map.insert(def.id, graph.add_node(def.id));
+            layouts.insert(def.id, def);
+        }
+
         // 2. Add dependency edges
         for def in layouts.values() {
             let source_idx = *node_map.get(&def.id).unwrap();
@@ -479,7 +529,11 @@ impl ImmutableGlobalRegistry {
         }
 
         let layout_by_base_name = LayoutNameIndex::build(&layouts);
+        let aggregate_identities = std::sync::Arc::new(
+            crate::layout::identity::AggregateIdentities::from_layouts(&layouts),
+        );
         Ok(Self {
+            aggregate_identities,
             layouts,
             module_indices,
             fn_sigs: FxHashMap::default(),
@@ -487,11 +541,23 @@ impl ImmutableGlobalRegistry {
             bodies: FxHashMap::default(),
             enum_variants: FxHashMap::default(),
             structs: FxHashMap::default(),
+            structs_with_invariants: Default::default(),
             enum_data: FxHashMap::default(),
             merge_state: MergeState::default(),
             const_tables: Vec::new(),
             layout_by_base_name,
         })
+    }
+
+    pub fn aggregate_identities(
+        &self,
+    ) -> &std::sync::Arc<crate::layout::identity::AggregateIdentities> {
+        assert_eq!(
+            self.aggregate_identities.len(),
+            self.layouts.len(),
+            "layouts changed after the aggregate identity index was built"
+        );
+        &self.aggregate_identities
     }
 
     /// An enum whose variants carry no data: its layout has no fields, and its value is an
@@ -513,8 +579,8 @@ impl ImmutableGlobalRegistry {
 
     /// The unique modelled layout of a struct or enum, by base name (`Vec<i32>` asks for `Vec`): the
     /// fallback for a monomorphized cross-module instance whose base GID name resolution left
-    /// unattached. Only a non-stub layout counts, and a name two distinct layouts share answers
-    /// `None`, so a wrong layout is never chosen.
+    /// unattached. Resolve the unique declaration first, then require a complete layout.
+    /// Incomplete declarations also count when checking name ambiguity.
     ///
     /// One hash probe. This used to walk every layout comparing names, once per nominal-typed
     /// parameter the lowerer met, and on a 1,000-module corpus that scan was 80% of the compile.
@@ -532,6 +598,15 @@ impl ImmutableGlobalRegistry {
             .get(base)
             .copied()
             .flatten()
+    }
+
+    /// Resolve a declaration before checking storage. An attached ID never falls back to a name.
+    pub fn nominal_layout_id(&self, ty: &crate::syntax::Type) -> Option<TypeId> {
+        let (_, id) = self.aggregate_identities().resolve_base(ty.into())?;
+        self.layouts
+            .get(&id)
+            .filter(|def| def.align_bytes != 0)
+            .map(|_| id)
     }
 
     /// Resolve a method `recv.method(..)` to its signature by `(receiver GID, method name)` -- the
@@ -585,6 +660,9 @@ impl ImmutableGlobalRegistry {
         }
         // The merge is the one path that grows `layouts` after the freeze, so the index follows it.
         self.layout_by_base_name = LayoutNameIndex::build(&self.layouts);
+        self.aggregate_identities = std::sync::Arc::new(
+            crate::layout::identity::AggregateIdentities::from_layouts(&self.layouts),
+        );
         for (module_hash, by_name) in other.module_indices {
             let dst = self.module_indices.entry(module_hash).or_default();
             for (name, gid) in by_name {
@@ -692,9 +770,10 @@ impl ImmutableGlobalRegistry {
         assert!(depth < 64, "holds_shared_cell: {ty:?} nests too deep");
         let (base, args): (&Type, &[Type]) = match ty {
             Type::GenericInstance(base, args) => (base, args),
-            Type::Verified(inner) | Type::Pinned(inner, _) => {
-                return self.holds_shared_cell_at(inner, depth + 1)
-            }
+            Type::Verified(inner)
+            | Type::Distinct(inner)
+            | Type::DisjointRanges(inner)
+            | Type::Pinned(inner, _) => return self.holds_shared_cell_at(inner, depth + 1),
             _ => (ty, &[]),
         };
         let subst = |fty: &Type, generics: &[crate::symbol::Symbol]| {
@@ -787,11 +866,21 @@ mod tests {
         }
     }
 
-    /// The base-name index answers what the old scan of every layout answered, in one probe: the
-    /// unique modelled layout, or nothing for an ambiguous or unknown name, with a stub (alignment
-    /// 0) never counted and a generic instance asking for its base.
     #[test]
-    fn layout_gid_by_base_name_answers_as_the_scan_did() {
+    #[should_panic(expected = "aggregate identity index")]
+    fn aggregate_identity_index_refuses_a_table_that_grew_under_it() {
+        let mut registry =
+            ImmutableGlobalRegistry::build_and_validate(vec![make_def("First", 1, 1, vec![])])
+                .unwrap();
+        let second = make_def("Second", 1, 2, vec![]);
+        registry.layouts.insert(second.id, second);
+        registry.aggregate_identities();
+    }
+
+    /// An incomplete declaration still makes a shared name ambiguous.
+    /// A generic instance asks for its base declaration.
+    #[test]
+    fn layout_gid_by_base_name_requires_a_unique_declaration() {
         let mut stub = make_def("Vec", 1, 100, vec![]);
         stub.align_bytes = 0; // a generic base whose layout could not be computed
         let vec_b = make_def("Vec", 2, 100, vec![]);
@@ -800,11 +889,7 @@ mod tests {
         let reg = ImmutableGlobalRegistry::build_and_validate(vec![stub, vec_b, point_a, point_b])
             .unwrap();
 
-        // Unique among the non-stub layouts, asked for through an instance's spelling.
-        assert_eq!(
-            reg.layout_gid_by_base_name("Vec<i32>"),
-            Some(TypeId::new(2, 100, 0, 0))
-        );
+        assert_eq!(reg.layout_gid_by_base_name("Vec<i32>"), None);
         // Two distinct non-stub layouts share the name: ambiguous, so no answer.
         assert_eq!(reg.layout_gid_by_base_name("Point"), None);
         // No such layout at all.
@@ -1010,6 +1095,9 @@ mod tests {
             ret_ty: crate::syntax::Type::Scalar(crate::syntax::types::ElementType::I32),
             ret_prov: 0,
             is_unsafe: false,
+            ret_valid: None,
+            visibility: crate::gid::Visibility::Public,
+            file: None,
         }
     }
 

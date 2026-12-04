@@ -95,7 +95,7 @@ impl<'a> VxMetadata<'a> {
 const VXLIB_MAGIC: &[u8; 4] = b"VXLB";
 /// Format tag folded into an FNV-1a stamp (`src/hash.rs`) written after the magic. A codec change
 /// bumps this string, so a stale artifact is *detected* (version mismatch on load) rather than misread.
-const VXLIB_FORMAT_TAG: &str = "vxlib-interface-v16";
+const VXLIB_FORMAT_TAG: &str = "vxlib-interface-v22";
 
 /// Append-only little-endian byte writer for the interface codec.
 struct Writer {
@@ -197,6 +197,7 @@ fn write_element_type(w: &mut Writer, e: &ElementType) {
         F8E5M2 => 19,
         F4E2M1 => 20,
         USize => 21,
+        F8E8M0 => 22,
     };
     w.u8(tag);
     if let Generic(s) = e {
@@ -229,6 +230,7 @@ fn read_element_type(r: &mut Reader) -> Result<ElementType, String> {
         19 => F8E5M2,
         20 => F4E2M1,
         21 => USize,
+        22 => F8E8M0,
         t => return Err(format!("vxlib: bad ElementType tag {t}")),
     })
 }
@@ -420,9 +422,16 @@ fn write_topology(w: &mut Writer, t: &Topology) -> Result<(), String> {
         CpuAvx512 => w.u8(4),
         CpuNeon => w.u8(5),
         Current => w.u8(6),
-        Custom(s) => {
+        Custom(s, None) => {
             w.u8(7);
             w.sym(s);
+        }
+        Custom(s, Some(e)) => {
+            let idx = crate::arch::const_topology_index(e)
+                .ok_or_else(|| format!("vxlib: device index of '{s}' is not a constant"))?;
+            w.u8(8);
+            w.sym(s);
+            w.u64(idx as u64);
         }
         NPU(_) | AccCore(_) | Slice(..) => {
             return Err(
@@ -443,7 +452,11 @@ fn read_topology(r: &mut Reader) -> Result<Topology, String> {
         4 => CpuAvx512,
         5 => CpuNeon,
         6 => Current,
-        7 => Custom(r.sym()?),
+        7 => Custom(r.sym()?, None),
+        8 => {
+            let name = r.sym()?;
+            Topology::declared_device(name, r.u64()? as i64)
+        }
         t => return Err(format!("vxlib: bad Topology tag {t}")),
     })
 }
@@ -534,6 +547,14 @@ fn write_type(w: &mut Writer, ty: &Type) -> Result<(), String> {
             w.u8(8);
             write_type(w, inner)?;
         }
+        Distinct(inner) => {
+            w.u8(16);
+            write_type(w, inner)?;
+        }
+        DisjointRanges(inner) => {
+            w.u8(17);
+            write_type(w, inner)?;
+        }
         GenericInstance(base, args) => {
             w.u8(9);
             write_type(w, base)?;
@@ -564,7 +585,6 @@ fn write_type(w: &mut Writer, ty: &Type) -> Result<(), String> {
             write_element_type(w, e);
             w.u64(*n as u64);
         }
-        Matrix => w.u8(13),
         Unknown => w.u8(14),
         // A dimension is `?` or a literal. A const-generic name or an arithmetic dimension
         // belongs to a template, and a template is not an interface.
@@ -575,7 +595,11 @@ fn write_type(w: &mut Writer, ty: &Type) -> Result<(), String> {
             w.u64(dims.len() as u64);
             for d in dims {
                 match d {
-                    Dim::Dyn => w.u8(0),
+                    Dim::Dyn(None) => w.u8(0),
+                    Dim::Dyn(Some(name)) => {
+                        w.u8(2);
+                        w.sym(name);
+                    }
                     Dim::Static(_) => {
                         let Some(v) = d.literal() else {
                             return Err("vxlib: tensor type with dimension expressions not \
@@ -657,7 +681,7 @@ fn read_type(r: &mut Reader) -> Result<Type, String> {
             Closure(params, ret)
         }
         12 => Simd(read_element_type(r)?, r.u64()? as usize),
-        13 => Matrix,
+        // No type has tag 13. A `.vxlib` from an older compiler may hold it.
         14 => Unknown,
         15 => {
             let e = read_element_type(r)?;
@@ -666,7 +690,8 @@ fn read_type(r: &mut Reader) -> Result<Type, String> {
             let mut dims = Vec::with_capacity(n);
             for _ in 0..n {
                 dims.push(match r.u8()? {
-                    0 => Dim::Dyn,
+                    0 => Dim::Dyn(None),
+                    2 => Dim::Dyn(Some(r.sym()?)),
                     1 => Dim::Static(crate::syntax::Expr::Number(crate::syntax::NumberExpr::new(
                         r.sym()?.as_ref().to_string(),
                         Some(ElementType::I32),
@@ -677,6 +702,8 @@ fn read_type(r: &mut Reader) -> Result<Type, String> {
             }
             Tensor(e, dims, top)
         }
+        16 => Distinct(Box::new(read_type(r)?)),
+        17 => DisjointRanges(Box::new(read_type(r)?)),
         t => return Err(format!("vxlib: bad Type tag {t}")),
     })
 }
@@ -727,6 +754,7 @@ fn write_fn_body(w: &mut Writer, gid: &TypeId, body: &FnBody) -> Result<(), Stri
     w.u64(body.params.len() as u64);
     w.buf.extend_from_slice(&params.buf);
     w.buf.extend_from_slice(&sig.buf);
+    w.u8(u8::from(body.exported));
     w.u64(body.hir.len() as u64);
     for ins in &body.hir {
         write_hir_instruction(w, ins);
@@ -747,6 +775,7 @@ fn read_fn_body(r: &mut Reader) -> Result<(TypeId, FnBody), String> {
         params.push(read_type(r)?);
     }
     let ret_ty = read_type(r)?;
+    let exported = r.u8()? != 0;
     let n_hir = r.u64()? as usize;
     let mut hir = Vec::with_capacity(n_hir);
     for _ in 0..n_hir {
@@ -763,6 +792,7 @@ fn read_fn_body(r: &mut Reader) -> Result<(TypeId, FnBody), String> {
             name,
             params,
             ret_ty,
+            exported,
             hir,
             types,
         },
@@ -770,7 +800,8 @@ fn read_fn_body(r: &mut Reader) -> Result<(TypeId, FnBody), String> {
 }
 
 /// Encode a `FnSig`'s payload (everything after its name/gid/receiver): the param count, each param
-/// type, the return type, then the 1-byte return-provenance code (#265 step 7). `Err` (with the codec's
+/// type, the return type, the 1-byte return-provenance code (#265 step 7), `unsafe`, the length of
+/// a `valid` result, the level, and the name of the file. `Err` (with the codec's
 /// reason) if any param or the return type is not encodable yet, so the caller skips the whole
 /// signature — fail-closed, matching the body codec — and can report *why* it was dropped (#292).
 fn encode_sig_record(sig: &FnSig) -> Result<Vec<u8>, String> {
@@ -782,14 +813,37 @@ fn encode_sig_record(sig: &FnSig) -> Result<Vec<u8>, String> {
     write_type(&mut rec, &sig.ret_ty)?;
     rec.u8(sig.ret_prov);
     rec.u8(u8::from(sig.is_unsafe));
+    // The length of an `ensures valid(return, n)`: none, a parameter or a number.
+    use crate::hir::check::pointer_clauses::Length;
+    match &sig.ret_valid {
+        None | Some(Length::Other) => rec.u8(0),
+        Some(Length::Param(i)) => {
+            rec.u8(1);
+            rec.u64(*i as u64);
+        }
+        Some(Length::Constant(c)) => {
+            rec.u8(2);
+            rec.u64(*c as u64);
+        }
+    }
+    rec.u8(match sig.visibility {
+        crate::gid::Visibility::Private => 0,
+        crate::gid::Visibility::Package => 1,
+        crate::gid::Visibility::Public => 2,
+    });
+    match &sig.file {
+        None => rec.u8(0),
+        Some(file) => {
+            rec.u8(1);
+            rec.sym(file);
+        }
+    }
     Ok(rec.buf)
 }
 
-/// Decode the payload written by [`encode_sig_record`] — params, return type, provenance code. The
-/// caller reads the name/gid/receiver that precede it.
-fn read_sig_record(
-    r: &mut Reader,
-) -> Result<(Vec<crate::syntax::Type>, crate::syntax::Type, u8, bool), String> {
+/// Decode the payload written by [`encode_sig_record`] into the signature of the function `gid`.
+/// The caller reads the name/gid/receiver that precede it.
+fn read_sig_record(r: &mut Reader, gid: TypeId) -> Result<FnSig, String> {
     let n_params = r.u64()? as usize;
     let mut params = Vec::new();
     for _ in 0..n_params {
@@ -798,7 +852,34 @@ fn read_sig_record(
     let ret_ty = read_type(r)?;
     let ret_prov = r.u8()?;
     let is_unsafe = r.u8()? != 0;
-    Ok((params, ret_ty, ret_prov, is_unsafe))
+    use crate::hir::check::pointer_clauses::Length;
+    let ret_valid = match r.u8()? {
+        0 => None,
+        1 => Some(Length::Param(r.u64()? as usize)),
+        2 => Some(Length::Constant(r.u64()? as i64)),
+        tag => return Err(format!("the length of a `valid` result has the tag {tag}")),
+    };
+    let visibility = match r.u8()? {
+        0 => crate::gid::Visibility::Private,
+        1 => crate::gid::Visibility::Package,
+        2 => crate::gid::Visibility::Public,
+        tag => return Err(format!("the level of a function has the tag {tag}")),
+    };
+    let file = match r.u8()? {
+        0 => None,
+        1 => Some(r.sym()?),
+        tag => return Err(format!("the file of a function has the tag {tag}")),
+    };
+    Ok(FnSig {
+        gid,
+        params,
+        ret_ty,
+        ret_prov,
+        is_unsafe,
+        ret_valid,
+        visibility,
+        file,
+    })
 }
 
 /// One table's encode/skip accounting for a `serialize_registry_interface` run (#292).
@@ -990,6 +1071,15 @@ pub fn serialize_registry_interface_reporting(
         skipped: Vec::new(),
     };
     for (gid, sf) in structs {
+        // Another program could write the fields of a struct with an invariant if the interface
+        // carried the struct without its invariant.
+        if reg.structs_with_invariants.contains(gid) {
+            struct_report.skipped.push((
+                nominal_name(reg, gid),
+                "it has an invariant, and an interface cannot carry one yet".to_string(),
+            ));
+            continue;
+        }
         let mut rec = Writer::new();
         rec.u64(sf.generics.len() as u64);
         for g in &sf.generics {
@@ -1101,17 +1191,7 @@ pub fn deserialize_registry_interface(bytes: &[u8]) -> Result<ImmutableGlobalReg
     for _ in 0..n_fns {
         let name = r.sym()?;
         let gid = r.typeid()?;
-        let (params, ret_ty, ret_prov, is_unsafe) = read_sig_record(&mut r)?;
-        fn_sigs.insert(
-            name,
-            FnSig {
-                gid,
-                params,
-                ret_ty,
-                ret_prov,
-                is_unsafe,
-            },
-        );
+        fn_sigs.insert(name, read_sig_record(&mut r, gid)?);
     }
 
     let mut methods: FxHashMap<(TypeId, Symbol), FnSig> = FxHashMap::default();
@@ -1120,17 +1200,7 @@ pub fn deserialize_registry_interface(bytes: &[u8]) -> Result<ImmutableGlobalReg
         let recv = r.typeid()?;
         let name = r.sym()?;
         let gid = r.typeid()?;
-        let (params, ret_ty, ret_prov, is_unsafe) = read_sig_record(&mut r)?;
-        methods.insert(
-            (recv, name),
-            FnSig {
-                gid,
-                params,
-                ret_ty,
-                ret_prov,
-                is_unsafe,
-            },
-        );
+        methods.insert((recv, name), read_sig_record(&mut r, gid)?);
     }
 
     let mut bodies: FxHashMap<TypeId, FnBody> = FxHashMap::default();
@@ -1183,7 +1253,11 @@ pub fn deserialize_registry_interface(bytes: &[u8]) -> Result<ImmutableGlobalReg
     }
 
     let layout_by_base_name = LayoutNameIndex::build(&layouts);
+    let aggregate_identities = std::sync::Arc::new(
+        crate::layout::identity::AggregateIdentities::from_layouts(&layouts),
+    );
     Ok(ImmutableGlobalRegistry {
+        aggregate_identities,
         layouts,
         module_indices,
         fn_sigs,
@@ -1191,6 +1265,8 @@ pub fn deserialize_registry_interface(bytes: &[u8]) -> Result<ImmutableGlobalReg
         bodies,
         enum_variants,
         structs,
+        // The writer leaves out each struct with an invariant.
+        structs_with_invariants: Default::default(),
         // Data-carrying enum decls are not serialized into a `.vxlib` yet; constructing/matching a
         // monomorphized imported enum then falls back to the AST path (#242).
         enum_data: FxHashMap::default(),
@@ -1205,6 +1281,137 @@ pub fn deserialize_registry_interface(bytes: &[u8]) -> Result<ImmutableGlobalReg
 mod tests {
     use super::*;
     use crate::registry::ModuleInterface;
+
+    #[rstest::rstest]
+    #[case::write(true)]
+    #[case::read(false)]
+    fn enum_payload_instruction_keeps_its_wire_fields(#[case] write: bool) {
+        let instruction = HirInstruction::new(
+            Opcode::EnumPayloadLoad,
+            Register(5),
+            Register(0),
+            TypeIdx(3),
+            0x0000_000b_0000_0007,
+        );
+        let bytes: Vec<_> = [70_u64, 5, 0, 3, 0x0000_000b_0000_0007]
+            .into_iter()
+            .flat_map(u64::to_le_bytes)
+            .collect();
+        if write {
+            let mut writer = Writer::new();
+            write_hir_instruction(&mut writer, &instruction);
+            assert_eq!(
+                writer.buf, bytes,
+                "serialized enum payload fields must preserve the immediate"
+            );
+        } else {
+            assert_eq!(
+                read_hir_instruction(&mut Reader::new(&bytes)),
+                Ok(instruction),
+                "decoded enum payload fields must preserve the immediate"
+            );
+        }
+    }
+
+    #[test]
+    fn previous_offset_only_field_format_is_rejected() {
+        let registry = ImmutableGlobalRegistry::build_and_validate(vec![]).unwrap();
+        let mut bytes = serialize_registry_interface(&registry);
+        bytes[4..12].copy_from_slice(
+            &crate::hash::compute_module_hash("vxlib-interface-v17").to_le_bytes(),
+        );
+        assert_eq!(
+            deserialize_registry_interface(&bytes).err(),
+            Some("vxlib: format version mismatch (stale or incompatible artifact)".into())
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::load(Opcode::FieldLoad)]
+    #[case::store(Opcode::FieldStore)]
+    #[case::address(Opcode::FieldAddr)]
+    fn indexed_field_instructions_round_trip(#[case] opcode: Opcode) {
+        let instruction = HirInstruction::new(
+            opcode,
+            Register(5),
+            Register(0),
+            TypeIdx(3),
+            crate::bytecode::encode_field_index(2),
+        );
+        let mut writer = Writer::new();
+        write_hir_instruction(&mut writer, &instruction);
+        let restored = read_hir_instruction(&mut Reader::new(&writer.buf)).unwrap();
+        assert_eq!(
+            crate::bytecode::decode_field_index(restored.imm),
+            2,
+            "the restored instruction must select field 2"
+        );
+        assert_eq!(
+            read_hir_instruction(&mut Reader::new(&writer.buf)),
+            Ok(instruction),
+            "artifact instructions must retain the field index flag and index"
+        );
+    }
+
+    #[test]
+    fn artifacts_without_aggregate_layout_checks_are_rejected() {
+        let registry = ImmutableGlobalRegistry::build_and_validate(vec![]).unwrap();
+        let mut bytes = serialize_registry_interface(&registry);
+        bytes[4..12].copy_from_slice(
+            &crate::hash::compute_module_hash("vxlib-interface-v18").to_le_bytes(),
+        );
+        assert_eq!(
+            deserialize_registry_interface(&bytes).err(),
+            Some("vxlib: format version mismatch (stale or incompatible artifact)".into()),
+            "artifacts without aggregate layout checks require rebuilding"
+        );
+    }
+
+    #[test]
+    fn aggregate_layout_checks_survive_artifact_serialization() {
+        let instruction = HirInstruction::new(
+            Opcode::CheckAggregate,
+            Register(5),
+            Register(0),
+            TypeIdx(3),
+            0,
+        );
+        let mut writer = Writer::new();
+        write_hir_instruction(&mut writer, &instruction);
+        assert_eq!(
+            read_hir_instruction(&mut Reader::new(&writer.buf)),
+            Ok(instruction),
+            "imported functions must retain their aggregate layout checks"
+        );
+    }
+
+    #[test]
+    fn previous_enum_field_load_format_is_rejected() {
+        let registry = ImmutableGlobalRegistry::build_and_validate(vec![]).unwrap();
+        let mut bytes = serialize_registry_interface(&registry);
+        bytes[4..12].copy_from_slice(
+            &crate::hash::compute_module_hash("vxlib-interface-v15").to_le_bytes(),
+        );
+        assert_eq!(
+            deserialize_registry_interface(&bytes).err(),
+            Some("vxlib: format version mismatch (stale or incompatible artifact)".into()),
+            "old enum field-load instructions must not be interpreted as ordinary field loads"
+        );
+    }
+
+    #[test]
+    fn previous_enum_storage_format_is_rejected() {
+        let registry = ImmutableGlobalRegistry::build_and_validate(vec![]).unwrap();
+        let mut bytes = serialize_registry_interface(&registry);
+        bytes[4..12].copy_from_slice(
+            &crate::hash::compute_module_hash("vxlib-interface-v16").to_le_bytes(),
+        );
+        assert_eq!(
+            deserialize_registry_interface(&bytes).err(),
+            Some("vxlib: format version mismatch (stale or incompatible artifact)".into()),
+            "cached enum field offsets must not survive a storage-layout change"
+        );
+    }
 
     /// `usize` has a tag of its own in a `.vxlib`, and reads back as `usize`, not `u64`.
     #[test]
@@ -1227,6 +1434,43 @@ mod tests {
         let symbol_map = crate::resolver::build_symbol_map(&mods);
         mods[0].resolve_names(&symbol_map, &[]);
         mods.pop().unwrap()
+    }
+
+    #[test]
+    fn aggregate_identity_survives_interface_loading_and_merging() {
+        let module = parse_and_resolve(
+            "crate::identity",
+            "struct Node { value: i32 } struct Holder<T> { value: T }",
+        );
+        let original = crate::pipeline::build_frozen_registry(&[module]).unwrap();
+        let bytes = serialize_registry_interface(&original);
+        let loaded = deserialize_registry_interface(&bytes).unwrap();
+        let argument = crate::syntax::Type::Pointer(
+            Box::new(crate::syntax::Type::Struct("Node".into(), None)),
+            None,
+            false,
+        );
+        let key = |registry: &ImmutableGlobalRegistry| {
+            crate::hir::flatten::struct_instance_gid(
+                "Holder",
+                std::slice::from_ref(&argument),
+                registry.aggregate_identities(),
+            )
+            .expect("declarations have a generated identity")
+        };
+        let expected = key(&original);
+        assert_eq!(
+            key(&loaded),
+            expected,
+            "loaded declarations retain aggregate identity"
+        );
+        let mut merged = ImmutableGlobalRegistry::build_and_validate(vec![]).unwrap();
+        merged.merge_from(loaded);
+        assert_eq!(
+            key(&merged),
+            expected,
+            "merged declarations retain aggregate identity"
+        );
     }
 
     /// The registry interface survives a serialize -> file -> load -> deserialize round trip: the
@@ -1288,6 +1532,26 @@ mod tests {
     /// The signature tables round-trip too: `resolve_fn` / `resolve_method` return the same GID and
     /// return type after a serialize -> deserialize cycle, across the return-type shapes the stdlib
     /// actually uses -- scalar, nominal struct, and a (dimensionless) tensor (#220 stage 2).
+    /// `?n` in a parameter type keeps its name across the boundary: the type compares equal to
+    /// `?`, so the round trip below would not see a lost name.
+    #[test]
+    fn registry_interface_keeps_the_names_of_extents() {
+        let m = parse_and_resolve(
+            "crate::m",
+            "fn rows(t: &Tensor<f32, [?n, 4]>) -> usize requires n > 0 { return n; }\n",
+        );
+        let reg =
+            crate::pipeline::build_frozen_registry(std::slice::from_ref(&m)).expect("acyclic");
+        let round = deserialize_registry_interface(&serialize_registry_interface(&reg))
+            .expect("deserialize");
+        let param = round.resolve_fn(&Symbol::from("rows")).unwrap().params[0].clone();
+        let Type::Tensor(_, dims, _) = param.behind_refs() else {
+            panic!("the parameter of rows is not a tensor: {param:?}");
+        };
+        assert_eq!(dims[0].extent_name().map(|n| n.as_ref()), Some("n"));
+        assert_eq!(dims[1].literal(), Some("4"));
+    }
+
     #[test]
     fn registry_interface_round_trips_functions_and_methods() {
         let m = parse_and_resolve(
@@ -1298,6 +1562,8 @@ mod tests {
              fn zeros() -> Tensor<f32, [?, ?]> { return zeros(); }\n\
              fn pick(a: &Point, b: &Point) -> &i32 { return &b.x; }\n\
              unsafe fn peek(p: *mut i32) -> i32 { unsafe { return *p; } }\n\
+             fn grow(p: *mut i32, n: i64) -> *mut i32 ensures valid(return, n) { return p; }\n\
+             fn four(p: *mut i32) -> *mut i32 ensures valid(return, 4) { return p; }\n\
              impl Point { fn sum(self: Point) -> i32 { return self.x + self.y; } }\n\
              trait Sq { fn sq(self: Self) -> f32; }\n\
              impl Sq for f32 { fn sq(self: f32) -> f32 { return self * self; } }\n",
@@ -1322,7 +1588,23 @@ mod tests {
                 got.is_unsafe, sig.is_unsafe,
                 "fn unsafe-ness parity for {name}"
             );
+            assert_eq!(
+                got.ret_valid, sig.ret_valid,
+                "fn valid result parity for {name}"
+            );
         }
+        // The length of `ensures valid(return, n)` comes back, as a parameter or as a number.
+        use crate::hir::check::pointer_clauses::Length;
+        assert_eq!(
+            round.resolve_fn(&Symbol::from("grow")).unwrap().ret_valid,
+            Some(Length::Param(1)),
+            "grow's result is valid for its parameter `n`"
+        );
+        assert_eq!(
+            round.resolve_fn(&Symbol::from("four")).unwrap().ret_valid,
+            Some(Length::Constant(4)),
+            "four's result is valid for 4 elements"
+        );
         // The unsafe flag carries a real value across the boundary, so an importing module can
         // refuse a call from safe code without seeing the body.
         assert!(
@@ -1445,6 +1727,7 @@ mod tests {
             name: func.name.clone(),
             params: func.params.iter().map(|(_, t)| t.clone()).collect(),
             ret_ty: func.return_type.clone(),
+            exported: false,
             hir: worker.local_hir_stream.clone(),
             types: worker.local_type_stream.clone(),
         };
@@ -1482,6 +1765,7 @@ mod tests {
                 name: Symbol::from("add"),
                 params: vec![Type::Scalar(ElementType::I32)],
                 ret_ty: Type::Scalar(ElementType::I32),
+                exported: false,
                 hir: Vec::new(),
                 types: vec![deferred],
             },
@@ -1527,6 +1811,9 @@ mod tests {
                 ret_ty: Type::Scalar(ElementType::I32),
                 ret_prov: 0,
                 is_unsafe: false,
+                ret_valid: None,
+                visibility: crate::gid::Visibility::Public,
+                file: None,
             },
         );
         // A tensor return whose dimension is a name belongs to a template, and `write_type`
@@ -1547,6 +1834,9 @@ mod tests {
                 ),
                 ret_prov: 0,
                 is_unsafe: false,
+                ret_valid: None,
+                visibility: crate::gid::Visibility::Public,
+                file: None,
             },
         );
 

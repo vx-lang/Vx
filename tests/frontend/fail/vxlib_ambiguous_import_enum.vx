@@ -9,12 +9,12 @@
 // pick one. The error says so, rather than calling the enum unknown.
 //
 // RUN: mkdir -p %t.d
-// RUN: printf 'enum Color { Red, Green }\nfn geta() -> i32 { return 1; }\n' > %t.d/ca.vx
+// RUN: printf 'enum Color { Red, Green }\npub fn geta() -> i32 { return 1; }\n' > %t.d/ca.vx
 // RUN: vxc %t.d/ca.vx --action emit-interface -o %t.d/ca.vxlib
-// RUN: printf 'enum Color { Cyan, Green }\nfn getb() -> i32 { return 2; }\n' > %t.d/cb.vx
+// RUN: printf 'enum Color { Cyan, Green }\npub fn getb() -> i32 { return 2; }\n' > %t.d/cb.vx
 // RUN: vxc %t.d/cb.vx --action emit-interface -o %t.d/cb.vxlib
 // RUN: rm %t.d/ca.vx %t.d/cb.vx
-// RUN: VX_STD_PATH=%t.d not vxc %s --action emit-mlir -o /dev/null 2>&1 | FileCheck %s
+// RUN: not vxc %s --std-path %t.d --action emit-mlir -o /dev/null 2>&1 | FileCheck %s
 
 import ca;
 import cb;
@@ -24,4 +24,4 @@ fn main() -> i32 {
   return geta() + getb();
 }
 
-// CHECK: Error[E2003] at 23:{{[0-9]+}}: Enum 'Color' is defined in more than one imported module
+// CHECK: Error[E2003] at {{.*}}vxlib_ambiguous_import_enum.vx:23:{{[0-9]+}}: Enum 'Color' is defined in more than one imported module

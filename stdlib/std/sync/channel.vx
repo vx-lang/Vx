@@ -1,0 +1,619 @@
+//===- channel.vx - Vx Standard Library ---------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A channel moves values from tasks that send to one task that receives
+// (docs/discussions/waiting_tasks_channels_and_task_errors.md, M1 and M2).
+//
+// `channel<T>(n)` makes a ring of `n` slots. Each slot has a number that says whose turn it is.
+// This is the layout of `formal/memory_model/lean/VxMemoryModel/Channel.lean`, with the two flags
+// of each value folded into the number of its slot:
+//
+// - A `send` takes the next send number `k`. It waits until slot `k % n` holds `2k` (the model's
+//   flag `taken k`), writes its value, and sets the number to `2k + 1` (the flag `full k`).
+// - A `recv` takes the next receive number `k`. It waits until the slot holds `2k + 1`, reads the
+//   value, and sets the number to `2(k + n)` (the flag `taken (k + n)`).
+//
+// An even number lets a `send` in, and an odd one a `recv`. With `k + 1` for `full k`, as in
+// Vyukov's queue, `full k` and `taken (k + 1)` are the same number when `n` is 1.
+//
+// So a `send` waits only for the `recv` `n` places before it, and a `recv` only for its own
+// `send`. A `send` takes its number with a `Relaxed` add. The loads of a slot in `send`, `recv`
+// and `try_recv` are `Acquire`, and their stores to it are `Release`
+// (`formal/memory_model/lean/VxMemoryModel/ChannelOrders.lean`). The other accesses stay `SeqCst`.
+// With release and acquire, a wake could miss a sleeper while the sleeper misses the wake.
+//
+// The words of a channel are one array of `AtomicI64`: the counters below, and then the number of
+// each slot. A wait blocks the OS thread of the task (`std::sync::wait`). All waits of a channel
+// sleep on the word `WAKE`. Each change that can end a wait adds 1 to it and wakes the sleepers.
+//
+// A `Receiver` is a source of `select` (`std::sync::select`). A `select` that waits on it adds 1
+// to `WATCHERS`, and `notify` wakes the waiters of the channel only when `WATCHERS` is not 0.
+//
+// A cancelled `send` that has its send number but wrote no value puts the number in a skip set of
+// the runtime. The `recv` of that number passes it, and frees the slot for the next `send`.
+//===----------------------------------------------------------------------===//
+import core::marker;
+import core::mem;
+import core::ptr;
+import core::clone;
+import core::option;
+import core::panic;
+import core::result;
+import core::sync::atomic;
+import core::time;
+import std::alloc;
+import std::sync::select;
+import std::sync::wait;
+import std::time;
+import std::vec;
+
+extern {
+  /// The skip set: a cancelled `send` left the send number `k` of the channel at `words` empty.
+  pub fn vx_channel_skip(words : *mut AtomicI64, k : i64) -> void;
+  /// 1 when `k` is in the skip set. It also takes `k` out of the set.
+  pub fn vx_channel_take_skip(words : *mut AtomicI64, k : i64) -> i32;
+  /// Take each number of the channel at `words` out of the skip set.
+  pub fn vx_channel_forget_skips(words : *mut AtomicI64) -> void;
+  /// The task that runs holds an end of the channel at `words`: a `Sender` for 1, the `Receiver`
+  /// for 0. The checker puts a call at the start of a task for each end that the task moves.
+  pub fn vx_task_holds_an_end(words : *mut AtomicI64, sender : i32) -> void;
+}
+
+// The number of the next `send`.
+const SENDS : i64 = 0;
+// The number of the next `recv`.
+const RECVS : i64 = 1;
+// The `Sender`s that are not dropped. At 0 the channel is closed for good: a new `Sender` comes
+// only from another `Sender`.
+const SENDERS : i64 = 2;
+// 1 until the `Receiver` is dropped. A `work_queue`, a `broadcast` and a `watch` count their
+// receivers here.
+const RECEIVER : i64 = 3;
+// The ends that are not dropped. The last one frees the channel.
+const ENDS : i64 = 4;
+// Changes at each event that can end a wait.
+const WAKE : i64 = 5;
+// The threads that sleep on `WAKE`, so that an event with no sleeper costs no call.
+const SLEEPERS : i64 = 6;
+// The numbers of this channel in the skip set, so that a `recv` with no cancel costs no call.
+const SKIPS : i64 = 7;
+// The `select` calls that watch the channel, so that an event with no watcher costs no call.
+const WATCHERS : i64 = 8;
+// The number of slot 0. The other slots follow it.
+const SLOTS : i64 = 9;
+
+/// Why a `recv` or a `select` gave no value.
+enum RecvError {
+  // Each `Sender` was dropped, and no value is left in the channel.
+  Closed,
+  // The `tasks` block of this task was cancelled.
+  Cancelled,
+  // The time limit of `recv_for` ran out.
+  TimedOut,
+}
+
+/// Why a `try_recv` gave no value.
+enum TryRecvError {
+  // No value is in the channel now.
+  Empty,
+  // Each `Sender` was dropped, and no value is left in the channel.
+  Closed,
+}
+
+/// The value that `select` received, and the index of its channel in the list.
+struct Selected<T> {
+  index : i32,
+  value : T,
+}
+
+/// A `send` that did not send. It gives the value back.
+struct SendError<T> {
+  value : T,
+  // True when the `tasks` block of this task was cancelled.
+  cancelled : bool,
+  // True when the time limit of `send_for` ran out. When both are false, the `Receiver` was
+  // dropped.
+  timed_out : bool,
+}
+
+/// The end of a channel that sends. Clone it to send from many tasks.
+struct Sender<T> {
+  words : *mut AtomicI64,
+  data : *mut T,
+  cap : i64,
+  // The line that made the channel, for the deadlock report.
+  made : Location,
+
+  invariant true,
+}
+
+/// The end of a channel that receives. A channel has one.
+struct Receiver<T> {
+  words : *mut AtomicI64,
+  data : *mut T,
+  cap : i64,
+  // The line that made the channel, for the deadlock report.
+  made : Location,
+
+  invariant true,
+}
+
+// The ends move values of `T` between tasks, so they can move to another task when `T` can.
+// They are not `Sync`: two tasks do not share one end.
+unsafe impl<T : Send> Send for Sender<T> {}
+unsafe impl<T : Send> Send for Receiver<T> {}
+
+// A `send` and a `recv` can wait for another task on the host.
+impl<T> HostOnly for Sender<T> {}
+impl<T> HostOnly for Receiver<T> {}
+
+/// The checker finds the ends that a task moves with these, for the deadlock report.
+trait SenderOfAChannel {}
+trait ReceiverOfAChannel {}
+impl<T> SenderOfAChannel for Sender<T> {}
+impl<T> ReceiverOfAChannel for Receiver<T> {}
+
+/// A channel with room for `n` values. `n` must be at least 1.
+pub fn channel<T : Send + Owned>(n : i64, at : Caller) -> (Sender<T>, Receiver<T>) {
+  assert(n >= 1, "channel: the room must be at least 1");
+  let words : *mut AtomicI64 = alloc((SLOTS + n) * 8, 8);
+  let data : *mut T = alloc(n * sizeof<T>(), 16);
+  if is_null_mut(words) || is_null_mut(data) {
+    panic("channel: out of memory");
+  }
+  for i in 0..SLOTS {
+    unsafe { words[i] = AtomicI64::new(0); }
+  }
+  unsafe {
+    words[SENDERS] = AtomicI64::new(1);
+    words[RECEIVER] = AtomicI64::new(1);
+    words[ENDS] = AtomicI64::new(2);
+  }
+  for i in 0..n {
+    unsafe { words[SLOTS + i] = AtomicI64::new(2 * i); }
+  }
+  return (Sender<T> {
+    words : words, data : data, cap : n, made : at.location
+  },
+  Receiver<T> {
+    words : words, data : data, cap : n, made : at.location
+  });
+}
+
+/// The word `i` of a channel.
+pkg fn word(words : *mut AtomicI64, i : i64) -> &AtomicI64 {
+  return unsafe { &words[i] };
+}
+
+/// Take the lock of a `broadcast` or a `watch`, at the three words from `at`: a ticket lock, as
+/// in `Mutex`. The code that holds it does not wait, so a wait for it is short.
+pkg fn lock_channel(words : *mut AtomicI64, at : i64) -> void {
+  let ticket = word(words, at).fetch_add(1, AtomicOrdering::Relaxed);
+  let serving = word(words, at + 1);
+  let mut now = serving.load(AtomicOrdering::Acquire);
+  while now != ticket {
+    word(words, at + 2).fetch_add(1, AtomicOrdering::SeqCst);
+    wait_while(serving, now);
+    word(words, at + 2).fetch_sub(1, AtomicOrdering::SeqCst);
+    now = serving.load(AtomicOrdering::Acquire);
+  }
+}
+
+/// A word on the heap that holds `v`: the place of one receiver of a `broadcast` or a `watch`.
+/// It is not a field of the receiver: the AST code generator copies a struct argument for each
+/// call of a method that takes `&self`, so a change to a field could be lost.
+pub fn new_receiver_word(v : i64) -> *mut AtomicI64 {
+  let w : *mut AtomicI64 = alloc(8, 8);
+  if is_null_mut(w) {
+    panic("channel: out of memory");
+  }
+  unsafe { w[0] = AtomicI64::new(v); }
+  return w;
+}
+
+/// Free a word of `new_receiver_word`.
+pkg fn free_receiver_word(w : *mut AtomicI64) -> void {
+  let p : *mut i8 = w;
+  unsafe { dealloc(p, 8) };
+}
+
+/// Free the lock that `lock_channel` took.
+pkg fn unlock_channel(words : *mut AtomicI64, at : i64) -> void {
+  word(words, at + 1).fetch_add(1, AtomicOrdering::SeqCst);
+  if word(words, at + 2).load(AtomicOrdering::SeqCst) > 0 {
+    wake_all(word(words, at + 1));
+  }
+}
+
+/// Moves the value in slot `i` out of the buffer. The caller marks the slot taken, so the
+/// buffer does not drop it again.
+pub unsafe fn take_slot<T>(data : *mut T, i : i64) -> T {
+  return unsafe { data[i] };
+}
+
+/// Wake the threads that wait on a channel, and each `select` that watches it. Call it after the
+/// change.
+pkg fn notify(words : *mut AtomicI64) -> void {
+  word(words, WAKE).fetch_add(1, AtomicOrdering::SeqCst);
+  if word(words, SLEEPERS).load(AtomicOrdering::SeqCst) > 0 {
+    wake_all(word(words, WAKE));
+  }
+  if word(words, WATCHERS).load(AtomicOrdering::SeqCst) > 0 {
+    wake_watchers(word(words, WAKE));
+  }
+}
+
+/// Sleep until an event on the channel, unless one came after `seen` was read from `WAKE`. A
+/// cancel of the `tasks` block and the clock reaching `deadline` also end the sleep.
+pkg fn wait_for_event(words : *mut AtomicI64, seen : i64, deadline : Instant, what : i32, at : Caller, made : Location) -> void {
+  word(words, SLEEPERS).fetch_add(1, AtomicOrdering::SeqCst);
+  waiting_for(what, at, made, words);
+  wait_while_until(word(words, WAKE), seen, deadline, true);
+  word(words, SLEEPERS).fetch_sub(1, AtomicOrdering::SeqCst);
+}
+
+/// A `select` borrows a receiver while it watches the channel, so no `select` watches a channel
+/// that is freed. Each kind of channel checks this before it frees its words.
+pkg fn assert_no_watcher(words : *mut AtomicI64) -> void {
+  assert(word(words, WATCHERS).load(AtomicOrdering::SeqCst) == 0, "the library frees a channel that a select still watches");
+}
+
+/// One end is dropped. The last one drops the values that no `recv` took, and frees the channel.
+pkg fn release<T>(words : *mut AtomicI64, data : *mut T, cap : i64) -> void {
+  if word(words, ENDS).fetch_sub(1, AtomicOrdering::SeqCst) != 1 {
+    return;
+  }
+  assert_no_watcher(words);
+  let mut k = word(words, RECVS).load(AtomicOrdering::SeqCst);
+  let end = word(words, SENDS).load(AtomicOrdering::SeqCst);
+  while k < end {
+    if word(words, SLOTS + k % cap).load(AtomicOrdering::SeqCst) == 2 * k + 1 {
+      let value : T = unsafe { take_slot(data, k % cap) };
+      drop(value);
+    }
+    k = k + 1;
+  }
+  if word(words, SKIPS).load(AtomicOrdering::SeqCst) > 0 {
+    unsafe { vx_channel_forget_skips(words); }
+  }
+  let w : *mut i8 = words;
+  let d : *mut i8 = data;
+  unsafe { dealloc(w, 8); dealloc(d, 16); }
+}
+
+impl<T>
+Sender<T> {
+  /// Send `v`. Wait while the channel is full. When the `Receiver` was dropped, or the `tasks`
+  /// block of this task was cancelled, give `v` back.
+  ///
+  /// A `send` that has its place in the ring and is cancelled puts the number of its place in
+  /// the skip set. The `recv` of that place passes it.
+  pub fn send(self : &Sender<T>, v : T, at : Caller) -> Result<void, SendError<T>> {
+    return self.send_until(v, Instant::never(), at);
+  }
+
+  /// `send`, and give `v` back when it waited `limit` for room. A `drop` runs with
+  /// cancellation off, so a `send` in a `drop` uses this to wait for a limited time.
+  pub fn send_for(self : &Sender<T>, v : T, limit : Duration, at : Caller) -> Result<void, SendError<T>> {
+    return self.send_until(v, deadline_after(limit), at);
+  }
+
+  /// `send` until the clock reaches `deadline`.
+  pub fn send_until(self : &Sender<T>, v : T, deadline : Instant, at : Caller) -> Result<void, SendError<T>> {
+    if cancelled_at(at) {
+      return Result<void, SendError<T>>::Err(SendError<T> {
+        value : v, cancelled : true, timed_out : false
+      });
+    }
+    let words = self.words;
+    let k = word(words, SENDS).fetch_add(1, AtomicOrdering::Relaxed);
+    let slot = word(words, SLOTS + k % self.cap);
+    let mut seen = word(words, WAKE).load(AtomicOrdering::SeqCst);
+    // A `work_queue` has many receivers, so this counts them.
+    while word(words, RECEIVER).load(AtomicOrdering::SeqCst) > 0 {
+      if slot.load(AtomicOrdering::Acquire) == 2 * k {
+        let data = self.data;
+        unsafe { data[k % self.cap] = v; }
+        slot.store(2 * k + 1, AtomicOrdering::Release);
+        notify(words);
+        return Result<void, SendError<T>>::Ok();
+      }
+      let was_cancelled = cancelled_at(at);
+      if was_cancelled || past_deadline(deadline) {
+        unsafe { vx_channel_skip(words, k); }
+        word(words, SKIPS).fetch_add(1, AtomicOrdering::SeqCst);
+        notify(words);
+        return Result<void, SendError<T>>::Err(SendError<T> {
+          value : v, cancelled : was_cancelled, timed_out : !was_cancelled
+        });
+      }
+      wait_for_event(words, seen, deadline, WAIT_IN_SEND, at, self.made);
+      seen = word(words, WAKE).load(AtomicOrdering::SeqCst);
+    }
+    return Result<void, SendError<T>>::Err(SendError<T> {
+      value : v, cancelled : false, timed_out : false
+    });
+  }
+}
+
+/// When a cancelled `send` left the receive number `k` empty, pass it: free its slot for the
+/// `send` `cap` places later. The caller then reads the receive number again.
+pkg fn pass_a_skip(words : *mut AtomicI64, cap : i64, k : i64) -> bool {
+  if word(words, SKIPS).load(AtomicOrdering::SeqCst) == 0 {
+    return false;
+  }
+  // A work queue has many receivers. The `recv` `cap` places before can still read the slot,
+  // so pass only when it freed the slot. Its notify wakes this receiver.
+  if word(words, SLOTS + k % cap).load(AtomicOrdering::Acquire) != 2 * k {
+    return false;
+  }
+  if unsafe { vx_channel_take_skip(words, k) } == 0 {
+    return false;
+  }
+  word(words, SKIPS).fetch_sub(1, AtomicOrdering::SeqCst);
+  word(words, RECVS).store(k + 1, AtomicOrdering::SeqCst);
+  word(words, SLOTS + k % cap).store(2 * (k + cap), AtomicOrdering::SeqCst);
+  notify(words);
+  return true;
+}
+
+impl<T>
+Receiver<T> {
+  /// The next value. Wait while the channel is empty. When each `Sender` was dropped and no value
+  /// is left, give `Closed`. When the `tasks` block of this task was cancelled, give `Cancelled`.
+  ///
+  /// A channel has one `Receiver`, so `recv` takes its receive number only when it takes a value
+  /// or passes a skipped one. A cancel can then stop it at any time and leave no place empty.
+  pub fn recv(self : &Receiver<T>, at : Caller) -> Result<T, RecvError> {
+    return self.recv_until(Instant::never(), at);
+  }
+
+  /// `recv`, and give `TimedOut` when it waited `limit` for a value.
+  pub fn recv_for(self : &Receiver<T>, limit : Duration, at : Caller) -> Result<T, RecvError> {
+    return self.recv_until(deadline_after(limit), at);
+  }
+
+  /// `recv` until the clock reaches `deadline`.
+  pub fn recv_until(self : &Receiver<T>, deadline : Instant, at : Caller) -> Result<T, RecvError> {
+    let words = self.words;
+    let mut k = word(words, RECVS).load(AtomicOrdering::SeqCst);
+    let mut seen = word(words, WAKE).load(AtomicOrdering::SeqCst);
+    let mut why = RecvError::Closed;
+    loop {
+      if cancelled_at(at) {
+        why = RecvError::Cancelled;
+        break;
+      }
+      let slot = word(words, SLOTS + k % self.cap);
+      // Read `SENDERS` before the slot, as the model does. The `send` with the number `k` comes
+      // before the drop of its `Sender`, so a closed channel shows its value.
+      let closed = word(words, SENDERS).load(AtomicOrdering::SeqCst) == 0;
+      if slot.load(AtomicOrdering::Acquire) == 2 * k + 1 {
+        word(words, RECVS).store(k + 1, AtomicOrdering::SeqCst);
+        let data = self.data;
+        let value : T = unsafe { take_slot(data, k % self.cap) };
+        slot.store(2 * (k + self.cap), AtomicOrdering::Release);
+        notify(words);
+        return Result<T, RecvError>::Ok(value);
+      }
+      if pass_a_skip(words, self.cap, k) {
+        k = k + 1;
+      } else {
+        if closed {
+          break;
+        }
+        if past_deadline(deadline) {
+          why = RecvError::TimedOut;
+          break;
+        }
+        wait_for_event(words, seen, deadline, WAIT_IN_RECV, at, self.made);
+      }
+      seen = word(words, WAKE).load(AtomicOrdering::SeqCst);
+    }
+    return Result<T, RecvError>::Err(why);
+  }
+
+  /// The next value, if one is in the channel now. It does not wait. A channel has one
+  /// `Receiver`, so no other `recv` takes the receive number between the load and the store.
+  pub fn try_recv(self : &Receiver<T>) -> Result<T, TryRecvError> {
+    let words = self.words;
+    let mut k = word(words, RECVS).load(AtomicOrdering::SeqCst);
+    let mut closed = false;
+    loop {
+      let slot = word(words, SLOTS + k % self.cap);
+      closed = word(words, SENDERS).load(AtomicOrdering::SeqCst) == 0;
+      if slot.load(AtomicOrdering::Acquire) == 2 * k + 1 {
+        word(words, RECVS).store(k + 1, AtomicOrdering::SeqCst);
+        let data = self.data;
+        let value : T = unsafe { take_slot(data, k % self.cap) };
+        slot.store(2 * (k + self.cap), AtomicOrdering::Release);
+        notify(words);
+        return Result<T, TryRecvError>::Ok(value);
+      }
+      if !pass_a_skip(words, self.cap, k) {
+        break;
+      }
+      k = k + 1;
+    }
+    if closed {
+      return Result<T, TryRecvError>::Err(TryRecvError::Closed);
+    }
+    return Result<T, TryRecvError>::Err(TryRecvError::Empty);
+  }
+}
+
+// A `select` can wait until a value or the close is in the channel.
+impl<T> WaitSource for Receiver<T> {
+  /// True when `try_recv` gives a value or `Closed`.
+  fn is_ready(self : &Receiver<T>) -> bool {
+    let words = self.words;
+    // After a `watch`, this read and the `notify` of a `send` are the store-buffering pattern:
+    // the `send` adds to `WAKE` and reads `WATCHERS`, and the `watch` adds to `WATCHERS` and reads
+    // `WAKE`. With `SeqCst` on each, one of them sees the other
+    // (`formal/memory_model/tests/select_watch_then_check_seq_cst.litmus`).
+    let _events = word(words, WAKE).load(AtomicOrdering::SeqCst);
+    let mut k = word(words, RECVS).load(AtomicOrdering::SeqCst);
+    loop {
+      let closed = word(words, SENDERS).load(AtomicOrdering::SeqCst) == 0;
+      if word(words, SLOTS + k % self.cap).load(AtomicOrdering::Acquire) == 2 * k + 1 {
+        return true;
+      }
+      if !pass_a_skip(words, self.cap, k) {
+        return closed;
+      }
+      k = k + 1;
+    }
+    return false;
+  }
+
+  fn watch(self : &Receiver<T>, w : &Waiter) -> void {
+    watch_channel(self.words, self.made, w);
+  }
+
+  fn unwatch(self : &Receiver<T>, w : &Waiter) -> void {
+    unwatch_channel(self.words, w);
+  }
+}
+
+/// Wake `w` at each later event on the channel with the words `words`, which the line `made`
+/// made. Each kind of channel calls it in `watch`. Its `is_ready` then reads `WAKE` with `SeqCst`
+/// first, as `Receiver` does.
+pkg fn watch_channel(words : *mut AtomicI64, made : Location, w : &Waiter) -> void {
+  w.watch_counted(word(words, WATCHERS), word(words, WAKE), SOURCE_CHANNEL, made);
+}
+
+/// Undo `watch_channel`.
+pkg fn unwatch_channel(words : *mut AtomicI64, w : &Waiter) -> void {
+  w.unwatch_counted(word(words, WATCHERS), word(words, WAKE));
+}
+
+/// A list of receivers to wait on together. `select` takes a value from any of them.
+struct Selector<T> {
+  receivers : Vec<Receiver<T>>,
+  // False for a channel that `select` found closed and empty.
+  open : Vec<bool>,
+}
+
+impl<T>
+Selector<T> {
+  pub fn new(receivers : Vec<Receiver<T>>) -> Selector<T> {
+    let mut open = Vec<bool>::new();
+    for _i in 0..receivers.len() {
+      open.push(true);
+    }
+    return Selector<T> {
+      receivers : receivers, open : open
+    };
+  }
+
+  /// The first value from any channel of the list. Wait while each open channel is empty. Give
+  /// `Closed` when each channel is closed and empty, and `Cancelled` when the `tasks` block of
+  /// this task was cancelled.
+  ///
+  /// The search starts after the channel of the last choice of this task (round robin). So a
+  /// channel that has a value gives it within `n` calls, for `n` channels.
+  pub fn select(self : &mut Selector<T>, at : Caller) -> Result<Selected<T>, RecvError> {
+    loop {
+      let mut any_open = false;
+      for i in 0..self.open.len() {
+        any_open = any_open || *self.open.get_ref(i);
+      }
+      if !any_open {
+        return Result<Selected<T>, RecvError>::Err(RecvError::Closed);
+      }
+      let sources = OpenReceivers<T> {
+        receivers : &self.receivers, open : &self.open
+      };
+      match select_from(&sources, at) {
+        Result<i32, SelectError>::Ok(i) => {
+          match self.receivers.get_ref(i).try_recv() {
+            Result<T, TryRecvError>::Ok(v) => {
+              return Result<Selected<T>, RecvError>::Ok(Selected<T> {
+                index : i, value : v
+              });
+            }
+            Result<T, TryRecvError>::Err(e) => {
+              match e {
+                TryRecvError::Closed => {
+                  self.open.set(i, false);
+                }
+                TryRecvError::Empty => {}
+              }
+            }
+          }
+        }
+        Result<i32, SelectError>::Err(_) => {
+          return Result<Selected<T>, RecvError>::Err(RecvError::Cancelled);
+        }
+      }
+    }
+    return Result<Selected<T>, RecvError>::Err(RecvError::Closed);
+  }
+}
+
+/// The receivers of a `Selector` that are still open, as the sources of one `select`.
+struct OpenReceivers<T> {
+  receivers : &Vec<Receiver<T>>,
+  open : &Vec<bool>,
+}
+
+impl<T> WaitSources for OpenReceivers<T> {
+  fn count(self : &OpenReceivers<T>) -> i32 {
+    return self.receivers.len();
+  }
+
+  fn is_ready_at(self : &OpenReceivers<T>, i : i32) -> bool {
+    return *self.open.get_ref(i) && self.receivers.get_ref(i).is_ready();
+  }
+
+  fn watch_all(self : &OpenReceivers<T>, w : &Waiter) -> void {
+    for i in 0..self.receivers.len() {
+      if *self.open.get_ref(i) {
+        self.receivers.get_ref(i).watch(w);
+      }
+    }
+  }
+
+  fn unwatch_all(self : &OpenReceivers<T>, w : &Waiter) -> void {
+    for i in 0..self.receivers.len() {
+      if *self.open.get_ref(i) {
+        self.receivers.get_ref(i).unwatch(w);
+      }
+    }
+  }
+
+  fn deadline(self : &OpenReceivers<T>) -> Instant {
+    return Instant::never();
+  }
+}
+
+impl<T> Clone for Sender<T> {
+  fn clone(self : &Sender<T>) -> Sender<T> {
+    word(self.words, SENDERS).fetch_add(1, AtomicOrdering::SeqCst);
+    word(self.words, ENDS).fetch_add(1, AtomicOrdering::SeqCst);
+    return Sender<T> {
+      words : self.words, data : self.data, cap : self.cap, made : self.made
+    };
+  }
+}
+
+impl<T> Drop for Sender<T> {
+  fn drop(self : &mut Sender<T>) -> void {
+    if word(self.words, SENDERS).fetch_sub(1, AtomicOrdering::SeqCst) == 1 {
+      notify(self.words);
+    }
+    release<T>(self.words, self.data, self.cap);
+  }
+}
+
+impl<T> Drop for Receiver<T> {
+  fn drop(self : &mut Receiver<T>) -> void {
+    word(self.words, RECEIVER).store(0, AtomicOrdering::SeqCst);
+    notify(self.words);
+    release<T>(self.words, self.data, self.cap);
+  }
+}

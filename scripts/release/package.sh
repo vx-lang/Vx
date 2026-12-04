@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build a redistributable Vx toolchain tarball for the host platform.
 #
-#   ./scripts/release/package.sh v0.0.3
+#   ./scripts/release/package.sh v0.0.6
 #
 # Produces  dist/vx-<version>-<target>.tar.gz  and its .sha256.
 #
@@ -30,7 +30,7 @@ set -euo pipefail
 
 VERSION="${1:-}"
 if [ -z "$VERSION" ]; then
-    echo "usage: $0 <version>        e.g. $0 v0.0.3" >&2
+    echo "usage: $0 <version>        e.g. $0 v0.0.6" >&2
     exit 1
 fi
 
@@ -80,13 +80,18 @@ for required in vxc vx-format vx-opt; do
     }
 done
 
+# The library of the solver written in Vx, which vxc loads from lib/ unless VX_SOLVER is `z3`. Only
+# a built vxc can make it.
+echo "==> Building the solver library"
+scripts/build_solver_library.sh "$TARGET_DIR/vxc"
+
 # ------------------------------------------------------------------- stage --
 
 rm -rf "$STAGE"
 mkdir -p "$STAGE"/{bin,libexec,lib,etc}
 
 echo "==> Staging binaries"
-for tool in vxc vx-format vx-opt vx-analyzer; do
+for tool in vxc vx-format vx-opt vx-analyzer vx-api; do
     if [ -x "$TARGET_DIR/$tool" ]; then
         cp "$TARGET_DIR/$tool" "$STAGE/libexec/$tool"
     else
@@ -95,6 +100,7 @@ for tool in vxc vx-format vx-opt vx-analyzer; do
 done
 
 cp "$TARGET_DIR/libvx_std_core.${DLL}" "$STAGE/lib/"
+cp "$TARGET_DIR/libvx_solver.${DLL}" "$STAGE/lib/"
 
 # The dispatch backend and the MLIR print shims are written by build.rs into its OUT_DIR, and the
 # compiler records their ABSOLUTE build-time paths. On the machine that built it those paths exist,
@@ -107,7 +113,8 @@ cp "$TARGET_DIR/libvx_std_core.${DLL}" "$STAGE/lib/"
 # lying around for the glob to find. A clean runner had only vxc-*, shipped no dispatch library,
 # and every program containing `spawn on` failed to link with undefined vx_plugin_* symbols.
 # The filenames below are specific enough to select on their own.
-for out_dir in "$TARGET_DIR"/build/*/out; do
+# Cargo 1.100 moved the output of a build script from build/vxc-<hash>/out to build/vxc/<hash>/out.
+for out_dir in "$TARGET_DIR"/build/*/out "$TARGET_DIR"/build/*/*/out; do
     [ -d "$out_dir" ] || continue
     for lib in "$out_dir"/*dispatch."${DLL}" "$out_dir"/*dispatch.a "$out_dir"/libvx_mlir_shims."${DLL}"; do
         [ -f "$lib" ] && cp "$lib" "$STAGE/lib/"
@@ -124,7 +131,7 @@ ls "$STAGE/lib/"
 set -- "$STAGE"/lib/*dispatch."${DLL}"
 if [ ! -e "$1" ]; then
     echo "error: no shared dispatch library staged into lib/." >&2
-    echo "  Looked in $TARGET_DIR/build/*/out for *dispatch.$DLL." >&2
+    echo "  Looked in $TARGET_DIR/build/*/out and $TARGET_DIR/build/*/*/out for *dispatch.$DLL." >&2
     echo "  Without it every program using 'spawn on' fails to link." >&2
     exit 1
 fi
@@ -175,11 +182,12 @@ echo "$VERSION" > "$STAGE/VERSION"
 # With VX_BUNDLE_LLVM set to the install from scripts/provision/build_llvm.sh, the toolchain
 # carries the part of LLVM that vxc runs, in llvm/, and the user needs no LLVM of their own. The
 # compiler itself already has MLIR and LLVM linked in; these are the tools it shells out to, the
-# libraries a compiled program loads, and Enzyme.
+# symbolizer that the crash report of a program runs, the libraries a compiled program loads, and
+# Enzyme.
 if [ -n "${VX_BUNDLE_LLVM:-}" ]; then
     echo "==> Staging LLVM from $VX_BUNDLE_LLVM"
     mkdir -p "$STAGE/llvm/bin" "$STAGE/llvm/lib"
-    for tool in llvm-config mlir-translate opt llc clang-22 clang; do
+    for tool in llvm-config mlir-translate opt llc llvm-symbolizer clang-22 clang; do
         [ -e "$VX_BUNDLE_LLVM/bin/$tool" ] || {
             echo "error: $VX_BUNDLE_LLVM/bin/$tool is missing." >&2
             exit 1
@@ -245,6 +253,13 @@ if [ "$os" = "Darwin" ]; then
         done
         codesign --force --sign - "$plugin"
     done
+    # The solver library finds libvx_std_core beside it, through @loader_path. Its other rpath
+    # names the target folder of this machine.
+    solver="$STAGE/lib/libvx_solver.dylib"
+    rpaths=$(otool -l "$solver" | awk '/cmd LC_RPATH/ {getline; getline; print $2}' | grep '^/' || true)
+    for rpath in $rpaths; do
+        install_name_tool -delete_rpath "$rpath" "$solver"
+    done
     # Re-sign: mutating a Mach-O invalidates the ad-hoc signature it was built with, and macOS
     # refuses to run a binary whose signature no longer matches its contents.
     for bin in "$STAGE"/libexec/* "$STAGE"/lib/*; do
@@ -256,6 +271,8 @@ elif [ "$os" = "Linux" ]; then
             [ -f "$bin" ] || continue
             patchelf --set-rpath '$ORIGIN/../lib' "$bin" || true
         done
+        # The solver library finds libvx_std_core beside it.
+        patchelf --set-rpath '$ORIGIN' "$STAGE/lib/libvx_solver.so"
     else
         echo "    warning: patchelf not installed; skipping RPATH rewrite."
         echo "             Install it so the toolchain finds its own libraries."
@@ -272,7 +289,7 @@ fi
 # "Failed to run mlir-translate: No such file or directory" -- naming a binary the user has never
 # heard of rather than the toolchain they are missing.
 echo "==> Writing wrappers"
-for tool in vxc vx-format vx-opt vx-analyzer; do
+for tool in vxc vx-format vx-opt vx-analyzer vx-api; do
     [ -f "$STAGE/libexec/$tool" ] || continue
     cat > "$STAGE/bin/$tool" <<WRAPPER
 #!/bin/sh
@@ -328,7 +345,6 @@ if [ -n "\${VX_LLVM_BIN:-}" ] && [ -d "\$VX_LLVM_BIN" ]; then
 fi
 
 export VX_RUNTIME_LIB_DIR="\${VX_RUNTIME_LIB_DIR:-\$PREFIX/lib}"
-export VX_STD_PATH="\${VX_STD_PATH:-\$PREFIX/stdlib/std:\$PREFIX/stdlib}"
 
 # The dispatch backend and the print shims, as shipped in this toolchain rather than wherever they
 # sat on the machine that built it. Each is set only if the file is actually present, so a

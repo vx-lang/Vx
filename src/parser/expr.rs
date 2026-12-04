@@ -10,6 +10,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+use super::formatting::{RecordedKind, SyntaxRecord};
 use super::*;
 
 /// Split a numeric literal token into its numeric part and *explicit* element type.
@@ -19,20 +20,143 @@ use super::*;
 /// type-checking, falling back to [`default_number_elem`] when no context supplies one. This
 /// keeps implicit numeric conversion out of the language: the literal is born at the right type
 /// rather than silently coerced.
-pub(crate) fn infer_number_literal(s: &str) -> Result<(&str, Option<ElementType>), String> {
-    let idx = s.find(|c: char| c.is_alphabetic() || c == '_');
-    let (num_part, suffix_part) = match idx {
-        Some(i) => (&s[..i], &s[i..]),
-        None => (s, ""),
-    };
+///
+/// The numeric part comes back as plain decimal text whatever the literal's spelling. `0x2A`,
+/// `0b101010`, `0o52` and `4_2` all come back as `42`. This is the one place that knows about
+/// the spellings, so everything after the parser keeps reading a literal with `str::parse`.
+/// The formatter never sees this: it prints tokens, so the file keeps the spelling it had.
+pub(crate) fn infer_number_literal(s: &str) -> Result<(String, Option<ElementType>), String> {
+    let (base, prefix, digits, suffix_part) = split_number_literal(s);
 
     let el_ty = if !suffix_part.is_empty() {
+        if base != 10 && suffix_part.starts_with('.') {
+            return Err(format!(
+                "{} literal cannot have a fraction: '{}'",
+                base_name(base),
+                s
+            ));
+        }
+        // `0b1f32`: the `f32` is a type, so calling `f` a bad digit would mislead.
+        if base != 10
+            && suffix_part
+                .parse::<ElementType>()
+                .is_ok_and(|el| el.is_float())
+        {
+            return Err(format!(
+                "{} literal cannot have a float suffix: '{}'",
+                base_name(base),
+                s
+            ));
+        }
+        if base != 10 && !suffix_part.starts_with(['i', 'u']) {
+            return Err(format!(
+                "'{}' is not {} digit in '{}'",
+                suffix_part.chars().next().unwrap(),
+                base_name(base),
+                s
+            ));
+        }
         Some(suffix_part.parse::<ElementType>()?)
     } else {
         None
     };
-    Ok((num_part, el_ty))
+
+    // The grammar wants a digit after the point, as Rust does: `1._5` is not `1.5`.
+    if digits.contains("._") {
+        return Err(format!("a digit must follow the '.' in '{}'", s));
+    }
+    // `_` separates groups of digits and means nothing: `1_000_000` is `1000000`.
+    let digits: String = digits.chars().filter(|c| *c != '_').collect();
+    if base == 10 {
+        return Ok((digits, el_ty));
+    }
+    if digits.is_empty() {
+        return Err(format!(
+            "'{}' needs at least one digit after '{}'",
+            s, prefix
+        ));
+    }
+    let value = u128::from_str_radix(&digits, base)
+        .map_err(|_| format!("'{}' does not fit in 128 bits", s))?;
+    Ok((value.to_string(), el_ty))
 }
+
+/// Split a literal token into its base, its prefix (`0x`), its digits and its type suffix.
+/// In base 10 the first letter that does not start an exponent is the suffix. In the other
+/// bases a letter can be a digit (`0xFF`), so the digits run as far as the base allows and
+/// whatever is left is the suffix.
+fn split_number_literal(s: &str) -> (u32, &str, &str, &str) {
+    let (base, prefix) = match s.as_bytes() {
+        [b'0', b'x', ..] => (16, "0x"),
+        [b'0', b'o', ..] => (8, "0o"),
+        [b'0', b'b', ..] => (2, "0b"),
+        _ => (10, ""),
+    };
+    // `0bf16` is zero as a `bf16`: the `b` starts the type, not a binary literal.
+    if base != 10 && s[1..].parse::<ElementType>().is_ok() {
+        return (10, "", &s[..1], &s[1..]);
+    }
+    let body = &s[prefix.len()..];
+    let idx = if base == 10 {
+        number_suffix_start(body)
+    } else {
+        body.find(|c: char| !(c == '_' || c.is_digit(base)))
+    }
+    .unwrap_or(body.len());
+    (base, prefix, &body[..idx], &body[idx..])
+}
+
+/// The number part of a literal token as the program wrote it, without the type suffix:
+/// `0x1FF` from `0x1FFu8`, `42` from `42_u8`. An error message shows this, not the decimal
+/// value [`infer_number_literal`] computes from it.
+pub(crate) fn written_number(s: &str) -> &str {
+    let (_, prefix, digits, _) = split_number_literal(s);
+    s[..prefix.len() + digits.len()].trim_end_matches('_')
+}
+
+/// How an error message names a literal's base, with its article: `0x` is "a hex".
+fn base_name(base: u32) -> &'static str {
+    match base {
+        16 => "a hex",
+        8 => "an octal",
+        2 => "a binary",
+        _ => "a decimal",
+    }
+}
+
+/// Byte index where a type suffix begins (`i32`, `f64`, …), or `None` when the whole
+/// spelling is the number. An `e`/`E` that starts a scientific exponent (`1e-15`, `3.4E39`)
+/// stays in the number; only a letter that is not part of an exponent is the suffix.
+fn number_suffix_start(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i] as char;
+        if c.is_ascii_digit() || c == '_' || c == '.' || c == '+' || c == '-' {
+            i += 1;
+            continue;
+        }
+        if c == 'e' || c == 'E' {
+            let mut rest = s[i + 1..].chars();
+            let exp_ok = match rest.next() {
+                Some('+') | Some('-') => rest.next().is_some_and(|d| d.is_ascii_digit()),
+                Some(d) if d.is_ascii_digit() => true,
+                _ => false,
+            };
+            if exp_ok {
+                i += 1;
+                continue;
+            }
+        }
+        if c.is_alphabetic() {
+            return Some(i);
+        }
+        return Some(i);
+    }
+    None
+}
+
+pub(crate) use crate::syntax::types::is_float_literal_spelling;
 
 /// The spelling-based default element type for an *untyped* numeric literal — used when no
 /// context supplies an expected type (a bare `42` or `3.14`). Reproduces the historical parser
@@ -43,7 +167,7 @@ pub(crate) fn infer_number_literal(s: &str) -> Result<(&str, Option<ElementType>
 /// arm and the flat lowerer's `infer_elem`, so both backends agree on an un-annotated literal's
 /// type (a differential-parity requirement). `num_part` is already suffix-stripped.
 pub(crate) fn default_number_elem(num_part: &str) -> ElementType {
-    if num_part.contains('.') {
+    if crate::syntax::types::is_float_literal_spelling(num_part) {
         if let Ok(f32_val) = num_part.parse::<f32>() {
             if f32_val.is_infinite() {
                 if let Ok(f64_val) = num_part.parse::<f64>() {
@@ -138,7 +262,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn parse_binary_expr(&mut self, precedence: u8) -> ParseResult<'a, Expr> {
-        let mut left = self.parse_primary_expr()?;
+        let mut left = self.parse_as_expr()?;
 
         loop {
             // A shift-assignment ends the expression. `x <<= 5` opens with the same `<`
@@ -404,6 +528,29 @@ impl<'a> Parser<'a> {
                 let expr = self.parse_primary_expr()?; // parses number or string
                 Ok(Pattern::Literal(Box::new(expr)))
             }
+            TokenType::Minus if matches!(self.peek_n(1).kind, TokenType::Number(_)) => {
+                self.advance();
+                let mut expr = self.parse_primary_expr()?;
+                if let Expr::Number(n) = &mut expr {
+                    n.value = format!("-{}", n.value).into();
+                }
+                Ok(Pattern::Literal(Box::new(expr)))
+            }
+            // `true` and `false` are the two values of a `bool`, not names that bind it.
+            TokenType::Identifier(s) if s == "true" || s == "false" => {
+                self.advance();
+                Ok(Pattern::Literal(Box::new(Expr::Identifier(
+                    IdentifierExpr {
+                        name: s.into(),
+                        span: Span {
+                            line: token.line,
+                            column: token.column,
+                            length: token.length,
+                            expansion: self.expansion(),
+                        },
+                    },
+                ))))
+            }
             TokenType::Identifier(s) => {
                 let mut enum_name = s.to_string();
                 self.advance();
@@ -480,11 +627,19 @@ impl<'a> Parser<'a> {
         mut call_name: String,
         span: Span,
     ) -> ParseResult<'a, Expr> {
+        // The caller has read the first name of the path.
+        let start = self.pos.saturating_sub(1);
         // In an impl, `Self { .. }`, `Self::new()` and `Self::Variant` name the impl's type,
         // spelled as the type prints: `Pair<T>`. `Self::Item::default()` keeps its `Self`.
+        let mut self_type_args = None;
         if call_name == "Self" && !self.is_associated_type_path() {
             if let Some(target) = &self.impl_self {
-                call_name = target.to_string();
+                if let Type::GenericInstance(base, args) = target {
+                    call_name = base.to_string();
+                    self_type_args = Some(args.clone());
+                } else {
+                    call_name = target.to_string();
+                }
             }
         }
         if call_name == "sizeof" {
@@ -549,8 +704,10 @@ impl<'a> Parser<'a> {
             }));
         }
 
-        let mut parsed_type_args = None;
-        if self.check(&TokenType::LeftAngle) {
+        let mut parsed_type_args = self_type_args;
+        // After a variable, `<` is a comparison: `f(a < b, c > (d))` passes two `bool`s. Vx has
+        // no `::<`, so only the name tells a comparison from type arguments.
+        if self.check(&TokenType::LeftAngle) && !self.is_local_in_scope(&call_name) {
             let saved_pos = self.pos;
             self.advance(); // consume '<'
             if let Ok(type_args) = self.parse_generic_type_args() {
@@ -583,6 +740,7 @@ impl<'a> Parser<'a> {
             let assoc = self.expect_identifier("Expected an associated type name")?;
             call_name = format!("{call_name}::{assoc}");
         }
+        let mut owner_type_args = None;
         if self.check(&TokenType::DoubleColon) {
             let t1 = self.tokens.get(self.pos + 1).map(|t| &t.kind);
             let t2 = self.tokens.get(self.pos + 2).map(|t| &t.kind);
@@ -593,7 +751,8 @@ impl<'a> Parser<'a> {
             );
 
             if has_paren {
-                Self::apply_type_args(&mut call_name, parsed_type_args.take());
+                owner_type_args = parsed_type_args.take();
+                Self::apply_type_args(&mut call_name, owner_type_args.clone());
 
                 self.advance(); // consume '::'
                 if let TokenType::Identifier(method_name) = self.peek().kind.clone() {
@@ -626,30 +785,33 @@ impl<'a> Parser<'a> {
             }
             self.consume(&TokenType::RightParen, "Expected ')'")?;
             Ok(Expr::FunctionCall(FunctionCallExpr {
+                owner_type_args,
                 name: call_name.into(),
                 type_args: parsed_type_args,
                 args,
                 span,
+                by_the_compiler: false,
             }))
         } else if self.check(&TokenType::LeftBrace) {
-            let is_struct_init = matches!(
-                (
-                    self.tokens.get(self.pos).map(|t| &t.kind),
-                    self.tokens.get(self.pos + 1).map(|t| &t.kind),
-                    self.tokens.get(self.pos + 2).map(|t| &t.kind),
-                ),
-                (Some(TokenType::LeftBrace), Some(TokenType::RightBrace), _)
-                    | (
-                        Some(TokenType::LeftBrace),
-                        Some(TokenType::Identifier(_)),
-                        Some(TokenType::Colon),
-                    )
+            let after = |n: usize| self.tokens.get(self.pos + n).map(|t| &t.kind);
+            let has_fields = matches!(
+                (after(1), after(2)),
+                (Some(TokenType::Identifier(_)), Some(TokenType::Colon))
             );
-
-            if is_struct_init {
+            let empty = after(1) == Some(&TokenType::RightBrace);
+            let before_block = self.block_follows_here();
+            // A block cannot start with `name :`, so this can only be a struct literal.
+            if has_fields && before_block {
+                return Err(self.error(&format!(
+                    "a struct literal cannot come directly before a block. Put it in \
+                     parentheses: `({call_name} {{ .. }})`"
+                )));
+            }
+            if (has_fields || empty) && !before_block {
                 self.advance(); // consume '{'
                 let mut fields = Vec::new();
                 while !self.check(&TokenType::RightBrace) && !self.check(&TokenType::Eof) {
+                    let field_start = self.pos;
                     let token_kind = self.advance().kind.clone();
                     let f_name = match token_kind {
                         TokenType::Identifier(f) => f.to_string(),
@@ -662,18 +824,21 @@ impl<'a> Parser<'a> {
                     };
                     self.consume(&TokenType::Colon, "Expected ':'")?;
                     let f_expr = self.parse_expr()?;
+                    self.record(RecordedKind::StructField, field_start);
                     fields.push((f_name.into(), f_expr));
                     if !self.match_token(&TokenType::Comma) {
                         break;
                     }
                 }
                 self.consume(&TokenType::RightBrace, "Expected '}'")?;
+                self.record(RecordedKind::StructLiteral, start);
                 Self::apply_type_args(&mut call_name, parsed_type_args);
                 Ok(Expr::StructInit(StructInitExpr {
                     name: call_name.into(),
                     fields,
                     type_id: None,
-                    span: Span::default(),
+                    made_by_the_compiler: false,
+                    span,
                 }))
             } else if self.match_token(&TokenType::DoubleColon) {
                 self.parse_enum_variant_expr(&mut call_name, parsed_type_args)
@@ -726,10 +891,12 @@ impl<'a> Parser<'a> {
         }
         self.consume(&TokenType::RightParen, "Expected ')' after the constructor")?;
         Ok(Expr::FunctionCall(FunctionCallExpr {
+            owner_type_args: None,
             name: format!("{head}::{ctor}").into(),
             type_args: Some(vec![ty]),
             args,
             span,
+            by_the_compiler: false,
         }))
     }
 
@@ -752,6 +919,12 @@ impl<'a> Parser<'a> {
         call_name: &mut String,
         parsed_type_args: Option<Vec<Type>>,
     ) -> ParseResult<'a, Expr> {
+        if self.check(&TokenType::LeftAngle) {
+            return Err(self.error(
+                "Vx writes type arguments without '::', as in `Vec<i32>::new()` \
+                 and not `Vec::<i32>::new()`",
+            ));
+        }
         let variant_line = self.peek().line;
         let variant_column = self.peek().column;
         let variant = match self.advance().kind.clone() {
@@ -772,9 +945,10 @@ impl<'a> Parser<'a> {
             self.consume(&TokenType::RightParen, "Expected ')' after enum payload")?;
             payload = Some(args);
         }
-        Self::apply_type_args(call_name, parsed_type_args);
+        Self::apply_type_args(call_name, parsed_type_args.clone());
         Ok(Expr::EnumVariant(EnumVariantExpr {
             enum_name: call_name.clone().into(),
+            type_args: parsed_type_args,
             variant_name: variant.to_string().into(),
             payload,
             span: Span {
@@ -897,61 +1071,38 @@ impl<'a> Parser<'a> {
                 }
             }
             self.consume(&TokenType::RightBrace, "Expected '}'")?;
-            // Only `as` may follow the block: a `(` or `[` on the next line starts a new
-            // statement, and `as` cannot.
-            return self.parse_as_casts(Expr::UnsafeBlock(UnsafeBlockExpr {
+            let expr = Expr::UnsafeBlock(UnsafeBlockExpr {
                 stmts,
                 ret,
                 span: unsafe_span,
                 generated: false,
                 task: None,
-            }));
+                fails_as: None,
+                cancels_on_err: None,
+                value_ty: None,
+                closure_body: false,
+                takes: Vec::new(),
+            });
+            let expr = self.wrap_try(expr);
+            // `unsafe { .. }.len()` calls a method on the value of the block. Only a `.` starts the
+            // postfix operators here, because a `(` or a `[` after the block starts a statement.
+            if self.check(&TokenType::Dot) {
+                return self.parse_postfix(expr);
+            }
+            return Ok(expr);
         } else if self.check(&TokenType::If) {
-            // The `if` token, so a diagnostic about the `if` points at it.
-            let if_span = crate::syntax::Span {
+            let expr = Expr::If(self.parse_if_expr()?);
+            return Ok(self.wrap_try(expr));
+        } else if self.check(&TokenType::Match) {
+            // The `match` token, so a diagnostic about the `match` points at it.
+            let match_span = Span {
                 line: self.peek().line,
                 column: self.peek().column,
                 length: self.peek().length,
                 expansion: self.expansion(),
             };
+            let match_start = self.pos;
             self.advance();
-            let is_comptime = self.match_token(&TokenType::Comptime);
-            let cond = self.parse_expr()?;
-            self.consume(&TokenType::LeftBrace, "Expected '{'")?;
-            let mut then_block = Vec::new();
-            while !self.check(&TokenType::RightBrace) && !self.check(&TokenType::Eof) {
-                self.parse_statement_into(&mut then_block)?;
-            }
-            self.consume(&TokenType::RightBrace, "Expected '}'")?;
-
-            let mut else_block = None;
-            if self.match_token(&TokenType::Else) {
-                if self.check(&TokenType::If) {
-                    // `else if`
-                    let inner_if = self.parse_primary_expr()?;
-                    else_block = Some(vec![Statement::ExprStmt(ExprStmtStmt {
-                        expr: inner_if,
-                        has_semi: false,
-                        span: Span::default(),
-                    })]);
-                } else {
-                    self.consume(&TokenType::LeftBrace, "Expected '{'")?;
-                    let mut block = Vec::new();
-                    while !self.check(&TokenType::RightBrace) && !self.check(&TokenType::Eof) {
-                        self.parse_statement_into(&mut block)?;
-                    }
-                    self.consume(&TokenType::RightBrace, "Expected '}'")?;
-                    else_block = Some(block);
-                }
-            }
-            return Ok(Expr::If(IfExpr {
-                is_comptime,
-                cond: Box::new(cond),
-                then_block,
-                else_block,
-                span: if_span,
-            }));
-        } else if self.match_token(&TokenType::Match) {
             let at_statement = std::mem::take(&mut self.match_is_statement);
             let expr = self.parse_expr()?;
             self.consume(&TokenType::LeftBrace, "Expected '{' after match expr")?;
@@ -959,6 +1110,7 @@ impl<'a> Parser<'a> {
             let mut tuple_arms = Vec::new();
             while !self.check(&TokenType::RightBrace) && !self.check(&TokenType::Eof) {
                 let arm_token = self.peek().clone();
+                let arm_start = self.pos;
                 let pattern = self.parse_arm_pattern()?;
                 self.consume(&TokenType::FatArrow, "Expected '=>' after pattern")?;
                 let mut body = Vec::new();
@@ -967,19 +1119,38 @@ impl<'a> Parser<'a> {
                         self.parse_statement_into(&mut body)?;
                     }
                     self.consume(&TokenType::RightBrace, "Expected '}'")?;
+                    self.record(RecordedKind::MatchArm, arm_start);
                     self.match_token(&TokenType::Comma); // optional comma
                 } else {
-                    self.parse_statement_into(&mut body)?;
+                    let body_start = self.peek().clone();
+                    if let Err(error) = self.parse_statement_into(&mut body) {
+                        // A Rust programmer writes `0 => 7,`. The statement stops at the comma
+                        // because it wants a ';', which hides that the body should be a block.
+                        return Err(match error {
+                            ParserError::UnexpectedToken { found, expected }
+                                if found.kind == TokenType::Comma && expected == "Expected ';'" =>
+                            {
+                                self.error_at(
+                                    &body_start,
+                                    "The body of a match arm is a block in braces, as in `0 => { 7 }`",
+                                )
+                            }
+                            other => other,
+                        });
+                    }
+                    self.record(RecordedKind::MatchArm, arm_start);
                     self.match_token(&TokenType::Comma); // optional comma
                 }
                 tuple_arms.push((pattern, body, arm_token));
             }
             self.consume(&TokenType::RightBrace, "Expected '}'")?;
+            self.record(RecordedKind::Match, match_start);
             if tuple_arms
                 .iter()
                 .any(|(p, _, _)| matches!(p, tuple_match::ArmPattern::Tuple(_)))
             {
-                return self.lower_tuple_match(expr, tuple_arms, at_statement);
+                let expr = self.lower_tuple_match(expr, tuple_arms, at_statement)?;
+                return Ok(self.wrap_try(expr));
             }
             for (pattern, body, arm_token) in tuple_arms {
                 let tuple_match::ArmPattern::Plain(pattern) = pattern else {
@@ -996,27 +1167,39 @@ impl<'a> Parser<'a> {
                     },
                 });
             }
-            return Ok(Expr::Match(MatchExpr {
-                expr: Box::new(expr),
-                arms,
-                span: Span::default(),
-            }));
+            let expr = Expr::Match(MatchExpr::new(Box::new(expr), arms, match_span));
+            return Ok(self.wrap_try(expr));
         }
 
         let peeked_token = self.peek().clone();
-        let mut expr = match peeked_token.kind {
-            TokenType::Transfer => {
-                self.advance();
+        let expr = match peeked_token.kind {
+            TokenType::Transfer | TokenType::TransferAsync => {
+                let is_async = self.advance().kind == TokenType::TransferAsync;
                 self.consume(&TokenType::LeftParen, "Expected '(' after transfer")?;
                 let inner = self.parse_expr()?;
                 self.consume(&TokenType::Comma, "Expected ','")?;
-                let mem = self.parse_memory_space()?;
+                // `transfer(x, Topology::X[i])` names a device. The checker replaces this space
+                // with the memory that the declaration of the device gives.
+                let (mem, device) = if self.check(&TokenType::Topology) {
+                    let device = self.parse_topology()?;
+                    (
+                        crate::arch::builtin_default_space(&device.kind()),
+                        Some(device),
+                    )
+                } else {
+                    (self.parse_memory_space()?, None)
+                };
                 self.consume(&TokenType::RightParen, "Expected ')'")?;
                 Expr::Transfer(TransferExpr {
                     expr: Box::new(inner),
                     space: mem,
+                    device,
                     cost: None,
                     lowering: None,
+                    is_async,
+                    shared: false,
+                    read_only_source: false,
+                    source_borrowed_for_call: false,
                     span: Span {
                         line: peeked_token.line,
                         column: peeked_token.column,
@@ -1059,10 +1242,79 @@ impl<'a> Parser<'a> {
                 let inner = self.parse_expr()?;
                 self.consume(&TokenType::RightParen, "Expected ')'")?;
                 Expr::FunctionCall(FunctionCallExpr {
+                    owner_type_args: None,
                     name: "Verified".to_string().into(),
                     type_args: None,
                     args: vec![inner],
                     span: Span::default(),
+                    by_the_compiler: false,
+                })
+            }
+            // `Distinct::check(t)` and `DisjointRanges::check(t)` check the values of `t` and
+            // call `core::distinct`.
+            TokenType::Distinct | TokenType::DisjointRanges
+                if self.peek_n(1).kind == TokenType::DoubleColon =>
+            {
+                let claim = if peeked_token.kind == TokenType::Distinct {
+                    "Distinct"
+                } else {
+                    "DisjointRanges"
+                };
+                self.advance();
+                self.advance();
+                match &self.advance().kind {
+                    TokenType::Identifier(s) if *s == "check" => {}
+                    _ => return Err(self.error(&format!("Expected 'check' after '{claim}::'"))),
+                }
+                self.consume(
+                    &TokenType::LeftParen,
+                    &format!("Expected '(' after {claim}::check"),
+                )?;
+                let mut args = Vec::new();
+                if !self.check(&TokenType::RightParen) {
+                    args.push(self.parse_expr()?);
+                    while self.match_token(&TokenType::Comma) {
+                        args.push(self.parse_expr()?);
+                    }
+                }
+                self.consume(&TokenType::RightParen, "Expected ')'")?;
+                self.uses_distinct_check = true;
+                Expr::FunctionCall(FunctionCallExpr {
+                    owner_type_args: None,
+                    name: format!("{claim}::check").into(),
+                    type_args: None,
+                    args,
+                    span: Span {
+                        line: peeked_token.line,
+                        column: peeked_token.column,
+                        length: peeked_token.length,
+                        expansion: self.expansion(),
+                    },
+                    by_the_compiler: false,
+                })
+            }
+            TokenType::Distinct | TokenType::DisjointRanges => {
+                let name = if peeked_token.kind == TokenType::Distinct {
+                    "Distinct"
+                } else {
+                    "DisjointRanges"
+                };
+                self.advance();
+                self.consume(&TokenType::LeftParen, &format!("Expected '(' after {name}"))?;
+                let inner = self.parse_expr()?;
+                self.consume(&TokenType::RightParen, "Expected ')'")?;
+                Expr::FunctionCall(FunctionCallExpr {
+                    owner_type_args: None,
+                    name: name.to_string().into(),
+                    type_args: None,
+                    args: vec![inner],
+                    span: Span {
+                        line: peeked_token.line,
+                        column: peeked_token.column,
+                        length: peeked_token.length,
+                        expansion: self.expansion(),
+                    },
+                    by_the_compiler: false,
                 })
             }
             TokenType::Grad => {
@@ -1183,6 +1435,7 @@ impl<'a> Parser<'a> {
                                     .map(|(i, e)| (format!("_{i}").into(), e))
                                     .collect(),
                                 type_id: None,
+                                made_by_the_compiler: false,
                                 span: Span::default(),
                             })
                         } else {
@@ -1207,22 +1460,30 @@ impl<'a> Parser<'a> {
                         if is_macro {
                             self.advance(); // consume Bang
                             let token_tree = self.parse_token_tree()?;
+                            // Only `mlir!` has a `{ .. }` block after its arguments. After any
+                            // other macro the `{` is not its own, as in `if x == m!(a) {`.
                             let mut block_tree = None;
-                            if self.check(&TokenType::LeftBrace) {
+                            if s == "mlir" && self.check(&TokenType::LeftBrace) {
                                 block_tree = Some(self.parse_token_tree()?);
                             }
                             Expr::MacroCall(MacroCallExpr {
                                 name: s.to_string().into(),
                                 token_tree,
                                 block_tree,
-                                span: Span::default(),
+                                span: crate::syntax::Span {
+                                    line: token.line,
+                                    column: token.column,
+                                    length: token.length,
+                                    expansion: token.expansion,
+                                },
+                                locals: self.locals_in_scope(),
                             })
                         } else {
                             let span = crate::syntax::Span {
                                 line: token.line,
                                 column: token.column,
                                 length: token.length,
-                                expansion: self.expansion(),
+                                expansion: token.expansion,
                             };
                             self.parse_identifier_expr(s.to_string(), span)?
                         }
@@ -1242,8 +1503,22 @@ impl<'a> Parser<'a> {
 
                         Expr::Number(NumberExpr {
                             value: num_str.into(),
+                            written: Some(WrittenNumber {
+                                text: written_number(s).into(),
+                                span: Span {
+                                    line: token.line,
+                                    column: token.column,
+                                    length: token.length,
+                                    expansion: self.expansion(),
+                                },
+                            }),
                             ty: el_ty,
-                            span: Span::default(),
+                            span: crate::syntax::Span {
+                                line: token.line,
+                                column: token.column,
+                                length: token.length,
+                                expansion: self.expansion(),
+                            },
                         })
                     }
                     TokenType::StringLiteral(s) => Expr::StringLiteral(StringLiteralExpr {
@@ -1256,17 +1531,20 @@ impl<'a> Parser<'a> {
                         let mut stmts = Vec::new();
                         let mut ret_expr = None;
                         while !self.check(&TokenType::RightBrace) && !self.check(&TokenType::Eof) {
+                            // A statement that a desugaring puts before this one goes in the block.
+                            let mark = self.prefix_stmts.len();
                             let stmt = self.parse_statement()?;
+                            stmts.extend(self.prefix_stmts.drain(mark..));
+                            // Only a last expression with no `;` is the block's value. A last
+                            // statement that ends with `;` stays one of the block's statements.
                             if self.check(&TokenType::RightBrace) {
                                 if let Statement::ExprStmt(ExprStmtStmt {
                                     expr: e,
-                                    has_semi,
+                                    has_semi: false,
                                     span: _,
                                 }) = stmt
                                 {
-                                    if !has_semi {
-                                        ret_expr = Some(Box::new(e));
-                                    }
+                                    ret_expr = Some(Box::new(e));
                                     break;
                                 }
                             }
@@ -1311,29 +1589,121 @@ impl<'a> Parser<'a> {
                             }
                             self.consume(&TokenType::Pipe, "Expected '|' after closure params")?;
                         }
-                        let body = Box::new(self.parse_expr()?);
+                        // `|x| -> T { .. }`: a closure with a return type has a block body.
+                        let ret_ty = if self.match_token(&TokenType::Arrow) {
+                            Some(self.parse_type()?)
+                        } else {
+                            None
+                        };
+                        let body = if self.check(&TokenType::LeftBrace) {
+                            Box::new(self.parse_closure_block()?)
+                        } else if ret_ty.is_some() {
+                            return Err(self.error(
+                                "A closure with a return type needs a block body: `|x| -> T { .. }`",
+                            ));
+                        } else {
+                            Box::new(self.parse_expr()?)
+                        };
                         Expr::Closure(ClosureExpr {
                             params,
                             body,
-                            ret_ty: None,
+                            ret_ty,
                             captures: vec![],
-                            span: Span::default(),
+                            span: Span {
+                                line: token.line,
+                                column: token.column,
+                                length: token.length,
+                                expansion: self.expansion(),
+                            },
                         })
                     }
-                    TokenType::Tasks => self.parse_task_block(TaskBlockKind::Tasks, &token)?,
+                    // Like `unsafe`, a `tasks` or `spawn` block returns before the postfix loop
+                    // below. A `(` or `[` on the next line then starts a new statement.
+                    TokenType::Tasks => {
+                        let expr = self.parse_task_block(TaskBlockKind::Tasks, &token)?;
+                        return Ok(self.wrap_try(expr));
+                    }
                     TokenType::Spawn if self.check(&TokenType::LeftBrace) => {
-                        self.parse_task_block(TaskBlockKind::Spawn, &token)?
+                        let expr = self.parse_task_block(TaskBlockKind::Spawn, &token)?;
+                        return Ok(self.wrap_try(expr));
                     }
                     TokenType::Spawn => {
                         self.consume(&TokenType::On, "Expected 'on' or '{' after 'spawn'")?;
                         self.consume(&TokenType::LeftParen, "Expected '('")?;
                         let top = self.parse_topology()?;
+                        let mut max_registers = None;
+                        while self.match_token(&TokenType::Comma) {
+                            if self.check(&TokenType::RightParen) {
+                                break;
+                            }
+                            let opt_token = self.peek().clone();
+                            let opt_name = match &opt_token.kind {
+                                TokenType::Identifier(id) => (*id).to_string(),
+                                _ => {
+                                    return Err(self.error_at(
+                                        &opt_token,
+                                        "Expected option name in 'on(...)'",
+                                    ));
+                                }
+                            };
+                            self.advance();
+                            match opt_name.as_ref() {
+                                "max_registers" => {
+                                    if max_registers.is_some() {
+                                        return Err(self.error_at(
+                                            &opt_token,
+                                            "Duplicate option 'max_registers' in 'on(...)'",
+                                        ));
+                                    }
+                                    self.consume(
+                                        &TokenType::Colon,
+                                        "Expected ':' after 'max_registers'",
+                                    )?;
+                                    let val_token = self.peek().clone();
+                                    if let TokenType::Number(n_str) = val_token.kind {
+                                        self.advance();
+                                        // A `Number` token keeps its type suffix (`96i32`), so the
+                                        // digits run to the first letter. The value is parsed as
+                                        // `u64` and the checker compares it, so a value that PTX
+                                        // cannot take is error E6044, not a parse error.
+                                        let digits =
+                                            match n_str.find(|c: char| c.is_ascii_alphabetic()) {
+                                                Some(pos) => &n_str[..pos],
+                                                None => n_str,
+                                            };
+                                        match digits.parse::<u64>() {
+                                            Ok(val) => max_registers = Some(val),
+                                            Err(_) => {
+                                                return Err(self.error_at(
+                                                    &val_token,
+                                                    "Expected a valid integer for 'max_registers'",
+                                                ));
+                                            }
+                                        }
+                                    } else {
+                                        return Err(self.error_at(
+                                            &val_token,
+                                            "Expected a number after 'max_registers:'",
+                                        ));
+                                    }
+                                }
+                                other => {
+                                    return Err(self.error_at(
+                                        &opt_token,
+                                        &format!("Unknown option '{}' in 'on(...)'", other),
+                                    ));
+                                }
+                            }
+                        }
                         self.consume(&TokenType::RightParen, "Expected ')'")?;
                         self.consume(&TokenType::LeftBrace, "Expected '{'")?;
                         let mut stmts = Vec::new();
                         let mut ret_expr = None;
                         while !self.check(&TokenType::RightBrace) && !self.check(&TokenType::Eof) {
+                            // A statement that a desugaring puts before this one goes in the block.
+                            let mark = self.prefix_stmts.len();
                             let stmt = self.parse_statement()?;
+                            stmts.extend(self.prefix_stmts.drain(mark..));
                             if self.check(&TokenType::RightBrace) {
                                 if let Statement::ExprStmt(ExprStmtStmt {
                                     expr: e,
@@ -1351,20 +1721,31 @@ impl<'a> Parser<'a> {
                             stmts.append(&mut self.pending_stmts);
                         }
                         self.consume(&TokenType::RightBrace, "Expected '}'")?;
-                        Expr::SpawnOn(SpawnOnExpr {
+                        let mut spawn_expr = SpawnOnExpr::new(
                             top,
                             stmts,
-                            ret: ret_expr,
-                            span: Span {
+                            ret_expr,
+                            Span {
                                 line: token.line,
                                 column: token.column,
                                 length: token.length,
                                 expansion: self.expansion(),
                             },
-                        })
+                        );
+                        spawn_expr.max_registers = max_registers;
+                        return Ok(self.wrap_try(Expr::SpawnOn(spawn_expr)));
                     }
                     TokenType::Unknown('"') => {
                         return Err(self.error_at(&token, super::UNCLOSED_STRING))
+                    }
+                    TokenType::UnknownEscape(c, _) => {
+                        return Err(self.error_at(
+                            &token,
+                            &format!(
+                                "this string has the escape `\\{c}`, which Vx does not know. A \
+                                 string can use `\\n`, `\\t`, `\\r`, `\\\"` and `\\\\`"
+                            ),
+                        ))
                     }
                     _ => {
                         return Err(self.error_at(
@@ -1376,7 +1757,12 @@ impl<'a> Parser<'a> {
             }
         };
 
-        // Postfix operators: .member, .method(), [index]
+        self.parse_postfix(expr)
+    }
+
+    /// The postfix operators after an expression: `.member`, `.method()`, `(args)`, `[index]`
+    /// and `?`.
+    fn parse_postfix(&mut self, mut expr: Expr) -> ParseResult<'a, Expr> {
         loop {
             if self.match_token(&TokenType::Dot) {
                 // The method name's own token, so a diagnostic about the call points at it.
@@ -1384,7 +1770,7 @@ impl<'a> Parser<'a> {
                     line: self.peek().line,
                     column: self.peek().column,
                     length: self.peek().length,
-                    expansion: self.expansion(),
+                    expansion: self.peek().expansion,
                 };
                 let ident = match self.advance().kind.clone() {
                     TokenType::Identifier(s) => s.to_string(),
@@ -1440,11 +1826,12 @@ impl<'a> Parser<'a> {
                     }
                 }
                 self.consume(&TokenType::RightParen, "Expected ')'")?;
+                let span = expr.span();
                 expr = Expr::IndirectCall(IndirectCallExpr {
                     callee: Box::new(expr),
                     args,
                     target_func_ty: None,
-                    span: Span::default(),
+                    span,
                 });
             } else if self.check(&TokenType::LeftBracket) {
                 // The `[` token, so a diagnostic about the index points at it.
@@ -1462,13 +1849,138 @@ impl<'a> Parser<'a> {
                     index: Box::new(index),
                     span: ix_span,
                 });
-            } else if self.check(&TokenType::As) {
-                expr = self.parse_as_casts(expr)?;
+            } else if self.check(&TokenType::Question) {
+                expr = self.wrap_try(expr);
             } else {
                 break;
             }
         }
 
+        Ok(expr)
+    }
+
+    fn parse_if_expr(&mut self) -> ParseResult<'a, IfExpr> {
+        let start = self.pos;
+        let if_span = self.next_span();
+        self.advance();
+        let is_comptime = self.match_token(&TokenType::Comptime);
+        self.reject_let_condition("if")?;
+        let cond = self.parse_expr_before_block()?;
+        let then_start = self.pos;
+        self.consume(&TokenType::LeftBrace, "Expected '{'")?;
+        let mut then_block = Vec::new();
+        while !self.check(&TokenType::RightBrace) && !self.check(&TokenType::Eof) {
+            self.parse_statement_into(&mut then_block)?;
+        }
+        self.consume(&TokenType::RightBrace, "Expected '}'")?;
+        let then_end = self.pos;
+
+        let mut else_block = None;
+        let mut else_range = None;
+        if self.match_token(&TokenType::Else) {
+            if self.check(&TokenType::If) {
+                // `else if`
+                let inner_if = self.parse_if_expr()?;
+                else_block = Some(vec![Statement::ExprStmt(ExprStmtStmt {
+                    expr: Expr::If(inner_if),
+                    has_semi: false,
+                    span: Span::default(),
+                })]);
+            } else {
+                let else_start = self.pos;
+                self.consume(&TokenType::LeftBrace, "Expected '{'")?;
+                let mut block = Vec::new();
+                while !self.check(&TokenType::RightBrace) && !self.check(&TokenType::Eof) {
+                    self.parse_statement_into(&mut block)?;
+                }
+                self.consume(&TokenType::RightBrace, "Expected '}'")?;
+                else_range = Some(else_start..self.pos);
+                else_block = Some(block);
+            }
+        }
+        // For the formatter: an `if` value that can stay on one line, as in
+        // `if c { 1 } else { 0 }`, with one value and no statement in each branch. A macro call
+        // such as `vec![1]` can be the value too.
+        let one_value = |block: &[Statement]| {
+            matches!(
+                block,
+                [Statement::ExprStmt(ExprStmtStmt {
+                    has_semi: false,
+                    ..
+                })] | [Statement::MacroCall(crate::syntax::stmt::MacroCallStmt {
+                    has_semi: false,
+                    ..
+                })]
+            )
+        };
+        if let (Some(else_range), Some(else_statements)) = (&else_range, &else_block) {
+            if self.recording() && one_value(&then_block) && one_value(else_statements) {
+                if let Some(records) = &mut self.recorder {
+                    for tokens in [then_start..then_end, else_range.clone()] {
+                        records.push(SyntaxRecord {
+                            kind: RecordedKind::IfValueBranch,
+                            tokens,
+                        });
+                    }
+                }
+                self.record(RecordedKind::IfValue, start);
+            }
+        }
+        Ok(IfExpr {
+            is_comptime,
+            cond: Box::new(cond),
+            then_block,
+            else_block,
+            span: if_span,
+        })
+    }
+
+    fn wrap_try(&mut self, mut expr: Expr) -> Expr {
+        while self.check(&TokenType::Question) {
+            let token = self.advance();
+            let span = Span {
+                line: token.line,
+                column: token.column,
+                length: token.length,
+                expansion: self.expansion(),
+            };
+            expr = Expr::UnaryOp(UnaryOpExpr {
+                op: UnaryOp::Try,
+                expr: Box::new(expr),
+                span,
+            });
+        }
+        expr
+    }
+
+    /// `parse_primary_expr` followed by any `as` casts.
+    /// This level sits between binary operators (looser) and unary operators
+    /// (tighter), matching Rust: `*r as T` is `(*r) as T`, not `*(r as T)`.
+    pub(crate) fn parse_as_expr(&mut self) -> ParseResult<'a, Expr> {
+        let mut expr = self.parse_primary_expr()?;
+        while self.check(&TokenType::As) {
+            let as_span = self.next_span();
+            self.advance();
+            let target_ty = self.parse_type()?;
+            expr = Expr::AsCast(AsCastExpr {
+                expr: Box::new(expr),
+                target_ty,
+                source_ty: None,
+                span: as_span,
+            });
+            let op = match self.peek().kind {
+                TokenType::Question => Some(("`?`", "(x as T)?")),
+                TokenType::Dot => Some(("`.`", "(x as T).f")),
+                TokenType::LeftBracket => Some(("`[`", "(x as T)[i]")),
+                TokenType::LeftParen => Some(("`(`", "(x as T)(arg)")),
+                _ => None,
+            };
+            if let Some((op, example)) = op {
+                return Err(self.error(&format!(
+                    "a cast cannot have {op} directly after it. Put the cast in parentheses, as in `{example}`"
+                )));
+            }
+        }
         Ok(expr)
     }
 
@@ -1508,26 +2020,38 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// `expr as T`, any number of times.
-    fn parse_as_casts(&mut self, mut expr: Expr) -> ParseResult<'a, Expr> {
-        while self.check(&TokenType::As) {
-            // The `as` token, so a diagnostic about the cast points at it.
-            let as_span = Span {
-                line: self.peek().line,
-                column: self.peek().column,
-                length: self.peek().length,
-                expansion: self.expansion(),
-            };
-            self.advance();
-            let target_ty = self.parse_type()?;
-            expr = Expr::AsCast(AsCastExpr {
-                expr: Box::new(expr),
-                target_ty,
-                source_ty: None,
-                span: as_span,
-            });
+    /// The block body of a closure, `{ ..; v }`: a plain block whose last expression with no
+    /// `;` is its value.
+    fn parse_closure_block(&mut self) -> ParseResult<'a, Expr> {
+        let brace = self.peek().clone();
+        self.consume(&TokenType::LeftBrace, "Expected '{'")?;
+        let mut stmts = Vec::new();
+        while !self.check(&TokenType::RightBrace) && !self.check(&TokenType::Eof) {
+            self.parse_statement_into(&mut stmts)?;
         }
-        Ok(expr)
+        let mut ret = None;
+        if let Some(Statement::ExprStmt(ExprStmtStmt {
+            has_semi: false, ..
+        })) = stmts.last()
+        {
+            let Some(Statement::ExprStmt(e)) = stmts.pop() else {
+                unreachable!("matched above")
+            };
+            ret = Some(Box::new(e.expr));
+        }
+        self.consume(&TokenType::RightBrace, "Expected '}'")?;
+        let mut block = UnsafeBlockExpr::new(
+            stmts,
+            ret,
+            crate::syntax::Span {
+                line: brace.line,
+                column: brace.column,
+                length: brace.length,
+                expansion: self.expansion(),
+            },
+        );
+        block.closure_body = true;
+        Ok(Expr::UnsafeBlock(block))
     }
 }
 
@@ -1543,6 +2067,24 @@ mod tests {
         parser.parse_expr().expect("Failed to parse expression")
     }
 
+    fn parse_expr_err(input: &str) -> String {
+        let mut lexer = Lexer::new(input);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(&tokens, input);
+        match parser.parse_expr() {
+            Ok(expr) => panic!("Expected parse error for '{}', but got {:?}", input, expr),
+            Err(crate::parser::ParserError::Custom { message, .. }) => message,
+            Err(other) => other.format(input, None),
+        }
+    }
+
+    fn parse_program(input: &str) -> crate::syntax::Program {
+        let mut lexer = Lexer::new(input);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(&tokens, input);
+        parser.parse().expect("Failed to parse program")
+    }
+
     #[test]
     fn test_parse_enum_variant_no_payload() {
         let input = "Option::None";
@@ -1552,6 +2094,7 @@ mod tests {
             variant_name,
             payload,
             span: _,
+            type_args: _,
         }) = expr
         {
             assert_eq!(enum_name.as_ref(), "Option");
@@ -1569,10 +2112,10 @@ mod tests {
         // Enum variants with payloads are parsed as FunctionCall in the parser phase.
         // They are later rewritten to EnumVariant by Sema.
         if let Expr::FunctionCall(FunctionCallExpr {
+            owner_type_args: _,
             name,
             args,
-            span: _,
-            type_args: _,
+            ..
         }) = expr
         {
             assert_eq!(name.as_ref(), "Option::Some");
@@ -1588,15 +2131,42 @@ mod tests {
     }
 
     #[test]
+    fn self_enum_constructions_keep_the_impl_type_arguments() {
+        let argument =
+            crate::parser::types::parse_type_text("*const Tensor<f32, [4], Memory::GPU_HBM>")
+                .unwrap();
+        for input in ["Self::None", "Self::Some(p)"] {
+            let mut lexer = Lexer::new(input);
+            let tokens = lexer.tokenize();
+            let mut parser = Parser::new(&tokens, input);
+            parser.impl_self = Some(Type::GenericInstance(
+                Box::new(Type::Enum("Opt".into(), None)),
+                vec![argument.clone()],
+            ));
+            let expr = parser.parse_expr().expect("enum construction");
+            let arguments = match &expr {
+                Expr::EnumVariant(expr) => &expr.type_args,
+                Expr::FunctionCall(expr) => &expr.owner_type_args,
+                _ => panic!("expected enum construction"),
+            };
+            assert_eq!(
+                arguments.as_deref(),
+                Some(std::slice::from_ref(&argument)),
+                "{input} retains its structural type arguments"
+            );
+        }
+    }
+
+    #[test]
     fn test_parse_generic_enum_variant() {
         let input = "Option<i32>::Some(x)";
         let expr = parse_expr(input);
         // Similarly, generic enum variants with payloads are FunctionCalls initially.
         if let Expr::FunctionCall(FunctionCallExpr {
+            owner_type_args: _,
             name,
             args,
-            span: _,
-            type_args: _,
+            ..
         }) = expr
         {
             assert_eq!(name.as_ref(), "Option<i32>::Some");
@@ -1611,10 +2181,10 @@ mod tests {
         let input = "Vec<i32>::new()";
         let expr = parse_expr(input);
         if let Expr::FunctionCall(FunctionCallExpr {
+            owner_type_args: _,
             name,
             args,
-            span: _,
-            type_args: _,
+            ..
         }) = expr
         {
             assert_eq!(name.as_ref(), "Vec<i32>::new");
@@ -1726,13 +2296,29 @@ mod tests {
     }
 
     #[test]
-    fn test_infer_scientific_notation_is_suffix_split() {
-        // infer_number_literal splits at first alphabetic char.
-        // "1e10" → num_part="1", suffix="e10" → Err (e10 is not a valid ElementType)
-        // This is a known limitation: scientific notation is not supported directly.
-        assert!(infer_number_literal("1e10").is_err());
-        // "3.4e39" → num_part="3.4", suffix="e39" → Err
-        assert!(infer_number_literal("3.4e39").is_err());
+    fn test_infer_scientific_notation() {
+        let (num, ty) = infer_number_literal("1e10").unwrap();
+        assert_eq!(num, "1e10");
+        assert_eq!(ty, None);
+        let (num, ty) = infer_number_literal("1.0e-15").unwrap();
+        assert_eq!(num, "1.0e-15");
+        assert_eq!(ty, None);
+        let (num, ty) = infer_number_literal("3.4E39").unwrap();
+        assert_eq!(num, "3.4E39");
+        assert_eq!(ty, None);
+        let (num, ty) = infer_number_literal("1e-15f64").unwrap();
+        assert_eq!(num, "1e-15");
+        assert_eq!(ty, Some(ElementType::F64));
+        let (num, ty) = infer_number_literal("1.5E3f32").unwrap();
+        assert_eq!(num, "1.5E3");
+        assert_eq!(ty, Some(ElementType::F32));
+    }
+
+    #[test]
+    fn test_default_scientific_is_float() {
+        assert_eq!(default_number_elem("1e-15"), ElementType::F32);
+        // 3.4e39 overflows f32 but fits f64
+        assert_eq!(default_number_elem("3.4e39"), ElementType::F64);
     }
 
     #[test]
@@ -1747,6 +2333,170 @@ mod tests {
         let (num, ty) = infer_number_literal("3.14f64").unwrap();
         assert_eq!(num, "3.14");
         assert_eq!(ty, Some(ElementType::F64));
+    }
+
+    #[test]
+    fn hex_binary_and_octal_literals_become_decimal_text() {
+        assert_eq!(
+            infer_number_literal("0x2A").unwrap(),
+            ("42".to_string(), None)
+        );
+        assert_eq!(
+            infer_number_literal("0xff").unwrap(),
+            ("255".to_string(), None)
+        );
+        assert_eq!(
+            infer_number_literal("0b101010").unwrap(),
+            ("42".to_string(), None)
+        );
+        assert_eq!(
+            infer_number_literal("0o52").unwrap(),
+            ("42".to_string(), None)
+        );
+        assert_eq!(
+            infer_number_literal("0x0").unwrap(),
+            ("0".to_string(), None)
+        );
+    }
+
+    #[test]
+    fn a_prefixed_literal_keeps_its_integer_suffix() {
+        assert_eq!(
+            infer_number_literal("0xFFu8").unwrap(),
+            ("255".to_string(), Some(ElementType::U8))
+        );
+        assert_eq!(
+            infer_number_literal("0b1i64").unwrap(),
+            ("1".to_string(), Some(ElementType::I64))
+        );
+        // `f` is a hex digit, so there is no float suffix on a hex literal: `0xFFf32` is the
+        // number 0xFFF32, as in Rust.
+        assert_eq!(
+            infer_number_literal("0xFFf32").unwrap(),
+            ("1048370".to_string(), None)
+        );
+    }
+
+    #[test]
+    fn underscores_separate_digits_in_any_base() {
+        assert_eq!(
+            infer_number_literal("1_000_000").unwrap(),
+            ("1000000".to_string(), None)
+        );
+        assert_eq!(
+            infer_number_literal("1_000.5").unwrap(),
+            ("1000.5".to_string(), None)
+        );
+        assert_eq!(
+            infer_number_literal("0xDEAD_BEEF").unwrap(),
+            ("3735928559".to_string(), None)
+        );
+        assert_eq!(
+            infer_number_literal("0b1111_0000").unwrap(),
+            ("240".to_string(), None)
+        );
+        // An underscore between the digits and the suffix is allowed, as in Rust.
+        assert_eq!(
+            infer_number_literal("42_u8").unwrap(),
+            ("42".to_string(), Some(ElementType::U8))
+        );
+    }
+
+    #[test]
+    fn a_prefixed_literal_with_no_digits_is_an_error() {
+        assert!(infer_number_literal("0x")
+            .unwrap_err()
+            .contains("at least one digit"));
+        assert!(infer_number_literal("0b_")
+            .unwrap_err()
+            .contains("at least one digit"));
+    }
+
+    #[test]
+    fn a_digit_outside_the_base_is_an_error() {
+        let err = infer_number_literal("0b102").unwrap_err();
+        assert!(err.contains("'2' is not a binary digit"), "{err}");
+        let err = infer_number_literal("0o79").unwrap_err();
+        assert!(err.contains("'9' is not an octal digit"), "{err}");
+        let err = infer_number_literal("0xZZ").unwrap_err();
+        assert!(err.contains("'Z' is not a hex digit"), "{err}");
+    }
+
+    #[test]
+    fn a_prefixed_literal_cannot_have_a_fraction() {
+        let err = infer_number_literal("0x1.5").unwrap_err();
+        assert!(
+            err.contains("a hex literal cannot have a fraction"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn zero_with_a_type_that_starts_with_b_is_not_a_binary_literal() {
+        assert_eq!(
+            infer_number_literal("0bf16").unwrap(),
+            ("0".to_string(), Some(ElementType::BF16))
+        );
+    }
+
+    #[test]
+    fn a_prefixed_literal_cannot_have_a_float_suffix() {
+        let err = infer_number_literal("0b1f32").unwrap_err();
+        assert!(
+            err.contains("a binary literal cannot have a float suffix"),
+            "{err}"
+        );
+        let err = infer_number_literal("0o7bf16").unwrap_err();
+        assert!(
+            err.contains("an octal literal cannot have a float suffix"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn an_underscore_cannot_follow_the_point() {
+        let err = infer_number_literal("1._5").unwrap_err();
+        assert!(err.contains("a digit must follow the '.'"), "{err}");
+        // An underscore before the point, or after a digit of the fraction, is a separator.
+        assert_eq!(
+            infer_number_literal("1_.5_0").unwrap(),
+            ("1.50".to_string(), None)
+        );
+    }
+
+    #[test]
+    fn an_e_in_a_hex_literal_is_a_digit_and_not_an_exponent() {
+        assert_eq!(
+            infer_number_literal("0x1E").unwrap(),
+            ("30".to_string(), None)
+        );
+        // In decimal, `_` can separate the digits of an exponent too.
+        assert_eq!(
+            infer_number_literal("1_0e1_0f64").unwrap(),
+            ("10e10".to_string(), Some(ElementType::F64))
+        );
+    }
+
+    #[test]
+    fn the_written_number_keeps_the_spelling_and_drops_the_suffix() {
+        assert_eq!(written_number("0x1FFu8"), "0x1FF");
+        assert_eq!(written_number("42_u8"), "42");
+        assert_eq!(written_number("0xFFFF_FFFF"), "0xFFFF_FFFF");
+        assert_eq!(written_number("1_000.5f64"), "1_000.5");
+        assert_eq!(written_number("1e-15f64"), "1e-15");
+        assert_eq!(written_number("0bf16"), "0");
+        assert_eq!(written_number("0b1010_1010u8"), "0b1010_1010");
+    }
+
+    #[test]
+    fn a_hex_literal_wider_than_128_bits_is_an_error() {
+        let err = infer_number_literal("0x1_0000_0000_0000_0000_0000_0000_0000_0000").unwrap_err();
+        assert!(err.contains("128 bits"), "{err}");
+        // The largest value that does fit.
+        assert_eq!(
+            infer_number_literal("0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF").unwrap(),
+            (u128::MAX.to_string(), None)
+        );
     }
 
     // ---- Binary operator precedence tests ----
@@ -2085,6 +2835,26 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_match_with_bool_and_negative_literals() {
+        let expr = parse_expr("match x { true => { a; } false => { b; } -1 => { c; } }");
+        let Expr::Match(MatchExpr { arms, .. }) = expr else {
+            panic!("Expected Match, got {:?}", expr);
+        };
+        let literal = |i: usize| match &arms[i].pattern {
+            Pattern::Literal(lit) => match &**lit {
+                Expr::Identifier(id) => id.name.to_string(),
+                Expr::Number(n) => n.value.to_string(),
+                other => panic!("Expected true, false or a number, got {:?}", other),
+            },
+            other => panic!("Expected a literal pattern, got {:?}", other),
+        };
+        assert_eq!(
+            (literal(0), literal(1), literal(2)),
+            ("true".into(), "false".into(), "-1".into())
+        );
+    }
+
+    #[test]
     fn test_parse_match_enum_variant_pattern() {
         let expr = parse_expr("match x { Option::None => { 0; } Option::Some(v) => { v; } }");
         if let Expr::Match(MatchExpr { arms, .. }) = expr {
@@ -2276,6 +3046,38 @@ mod tests {
     }
 
     #[test]
+    fn a_closure_has_a_block_body_and_a_written_type() {
+        let expr = parse_expr("|x : i32| -> i32 { let y = x; y }");
+        let Expr::Closure(ClosureExpr { body, ret_ty, .. }) = expr else {
+            panic!("expected a closure, got {expr:?}");
+        };
+        assert_eq!(ret_ty, Some(Type::Scalar(ElementType::I32)));
+        let Expr::UnsafeBlock(block) = &*body else {
+            panic!("expected a block body, got {body:?}");
+        };
+        assert!(
+            block.closure_body,
+            "the body is not marked as the body of a closure"
+        );
+        assert_eq!(block.stmts.len(), 1);
+        assert!(block.ret.is_some(), "the block has no last value");
+    }
+
+    #[test]
+    fn a_closure_with_a_written_type_needs_a_block() {
+        let input = "|x : i32| -> i32 x";
+        let tokens = Lexer::new(input).tokenize();
+        let mut parser = Parser::new(&tokens, input);
+        let error = parser
+            .parse_expr()
+            .expect_err("a body that is not a block parsed");
+        assert!(
+            format!("{error:?}").contains("needs a block body"),
+            "another error: {error:?}"
+        );
+    }
+
+    #[test]
     fn test_parse_closure_zero_arg() {
         let expr = parse_expr("|| 42");
         if let Expr::Closure(ClosureExpr { params, body, .. }) = expr {
@@ -2404,6 +3206,453 @@ mod tests {
             assert!(matches!(&*inner, Expr::FunctionCall(_)));
         } else {
             panic!("Expected UnaryOp(Neg, FunctionCall), got {:?}", expr);
+        }
+    }
+
+    #[test]
+    fn test_deref_binds_tighter_than_as() {
+        // *p as i32 must parse as (*p) as i32, matching Rust.
+        let expr = parse_expr("*p as i32");
+        match expr {
+            Expr::AsCast(AsCastExpr { expr: inner, .. }) => {
+                assert!(
+                    matches!(&*inner, Expr::Dereference(_)),
+                    "expected (*p) as i32, got cast of {:?}",
+                    inner
+                );
+            }
+            other => panic!("expected AsCast, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_unary_neg_binds_tighter_than_as() {
+        // -x as i64 must parse as (-x) as i64.
+        let expr = parse_expr("-x as i64");
+        match expr {
+            Expr::AsCast(AsCastExpr { expr: inner, .. }) => {
+                assert!(
+                    matches!(&*inner, Expr::UnaryOp(u) if u.op == UnaryOp::Neg),
+                    "expected (-x) as i64, got cast of {:?}",
+                    inner
+                );
+            }
+            other => panic!("expected AsCast, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_deref_cast_chain() {
+        // *p as i64 as f64 → AsCast(AsCast(Dereference(p), i64), f64)
+        let expr = parse_expr("*p as i64 as f64");
+        match expr {
+            Expr::AsCast(AsCastExpr {
+                expr: mid,
+                target_ty: outer_ty,
+                ..
+            }) => {
+                assert!(matches!(
+                    outer_ty,
+                    Type::Scalar(crate::syntax::ElementType::F64)
+                ));
+                match *mid {
+                    Expr::AsCast(AsCastExpr {
+                        expr: inner,
+                        target_ty: inner_ty,
+                        ..
+                    }) => {
+                        assert!(matches!(
+                            inner_ty,
+                            Type::Scalar(crate::syntax::ElementType::I64)
+                        ));
+                        match *inner {
+                            Expr::Dereference(DereferenceExpr { expr: target, .. }) => {
+                                match *target {
+                                    Expr::Identifier(IdentifierExpr { name, .. }) => {
+                                        assert_eq!(name.as_ref(), "p");
+                                    }
+                                    other => panic!("expected Identifier(p), got {:?}", other),
+                                }
+                            }
+                            other => panic!("expected Dereference, got {:?}", other),
+                        }
+                    }
+                    other => panic!("expected inner AsCast, got {:?}", other),
+                }
+            }
+            other => panic!("expected outer AsCast, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_indexed_operand_cast_precedence() {
+        // -values[0] as i64 must parse as (-values[0]) as i64
+        let expr = parse_expr("-values[0] as i64");
+        match expr {
+            Expr::AsCast(AsCastExpr { expr: inner, .. }) => match *inner {
+                Expr::UnaryOp(UnaryOpExpr {
+                    op: UnaryOp::Neg,
+                    expr: neg_inner,
+                    ..
+                }) => match *neg_inner {
+                    Expr::IndexAccess(IndexAccessExpr { base, index, .. }) => {
+                        assert!(
+                            matches!(*base, Expr::Identifier(ref id) if id.name.as_ref() == "values")
+                        );
+                        assert!(
+                            matches!(*index, Expr::Number(ref num) if num.value.as_ref() == "0")
+                        );
+                    }
+                    other => panic!("expected IndexAccess, got {:?}", other),
+                },
+                other => panic!("expected UnaryOp(Neg), got {:?}", other),
+            },
+            other => panic!("expected AsCast, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_unsafe_block_cast() {
+        // unsafe { 7i32 } as i64 must parse as (unsafe { 7i32 }) as i64
+        let expr = parse_expr("unsafe { 7i32 } as i64");
+        match expr {
+            Expr::AsCast(AsCastExpr {
+                expr: inner,
+                target_ty,
+                ..
+            }) => {
+                assert!(matches!(
+                    target_ty,
+                    Type::Scalar(crate::syntax::ElementType::I64)
+                ));
+                match *inner {
+                    Expr::UnsafeBlock(ref block) => {
+                        assert!(block.stmts.is_empty());
+                        match &block.ret {
+                            Some(ret_expr) => {
+                                assert!(
+                                    matches!(**ret_expr, Expr::Number(ref num) if num.value.as_ref() == "7" && num.ty == Some(crate::syntax::ElementType::I32))
+                                );
+                            }
+                            None => panic!("expected return expression in UnsafeBlock"),
+                        }
+                    }
+                    other => panic!("expected UnsafeBlock, got {:?}", other),
+                }
+            }
+            other => panic!("expected AsCast, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_unary_not_binds_tighter_than_as() {
+        // !b as i32 must parse as (!b) as i32
+        let expr = parse_expr("!b as i32");
+        match expr {
+            Expr::AsCast(AsCastExpr { expr: inner, .. }) => match *inner {
+                Expr::UnaryOp(UnaryOpExpr {
+                    op: UnaryOp::Not,
+                    expr: not_inner,
+                    ..
+                }) => {
+                    assert!(
+                        matches!(*not_inner, Expr::Identifier(ref id) if id.name.as_ref() == "b")
+                    );
+                }
+                other => panic!("expected UnaryOp(Not), got {:?}", other),
+            },
+            other => panic!("expected AsCast, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_unary_ref_binds_tighter_than_as() {
+        // &x as *const i32 must parse as (&x) as *const i32
+        let expr = parse_expr("&x as *const i32");
+        match expr {
+            Expr::AsCast(AsCastExpr {
+                expr: inner,
+                target_ty,
+                ..
+            }) => {
+                assert!(matches!(target_ty, Type::Pointer(..)));
+                match *inner {
+                    Expr::Borrow(BorrowExpr {
+                        expr: ref_inner,
+                        is_mut,
+                        ..
+                    }) => {
+                        assert!(!is_mut);
+                        assert!(
+                            matches!(*ref_inner, Expr::Identifier(ref id) if id.name.as_ref() == "x")
+                        );
+                    }
+                    other => panic!("expected Borrow, got {:?}", other),
+                }
+            }
+            other => panic!("expected AsCast, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_try_binds_tighter_than_as() {
+        // x? as i64 must parse as (x?) as i64
+        let expr = parse_expr("x? as i64");
+        match expr {
+            Expr::AsCast(AsCastExpr { expr: inner, .. }) => match *inner {
+                Expr::UnaryOp(UnaryOpExpr {
+                    op: UnaryOp::Try,
+                    expr: try_inner,
+                    ..
+                }) => {
+                    assert!(
+                        matches!(*try_inner, Expr::Identifier(ref id) if id.name.as_ref() == "x")
+                    );
+                }
+                other => panic!("expected UnaryOp(Try), got {:?}", other),
+            },
+            other => panic!("expected AsCast, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_cast_followed_by_postfix_refused() {
+        // Rust refuses ?, ., [, and ( directly after a cast, asking for parentheses.
+        let err_try = parse_expr_err("x as i64?");
+        assert!(err_try.contains(
+            "a cast cannot have `?` directly after it. Put the cast in parentheses, as in `(x as T)?`"
+        ));
+
+        let err_dot = parse_expr_err("x as f64.sqrt()");
+        assert!(err_dot.contains(
+            "a cast cannot have `.` directly after it. Put the cast in parentheses, as in `(x as T).f`"
+        ));
+
+        let err_index = parse_expr_err("x as i64[0]");
+        assert!(err_index.contains(
+            "a cast cannot have `[` directly after it. Put the cast in parentheses, as in `(x as T)[i]`"
+        ));
+
+        let err_call = parse_expr_err("x as i64(0)");
+        assert!(err_call.contains(
+            "a cast cannot have `(` directly after it. Put the cast in parentheses, as in `(x as T)(arg)`"
+        ));
+
+        // With parentheses around the cast, each is accepted:
+        let expr = parse_expr("(x as i64)?");
+        assert!(matches!(
+            expr,
+            Expr::UnaryOp(UnaryOpExpr {
+                op: UnaryOp::Try,
+                ..
+            })
+        ));
+
+        let expr = parse_expr("(x as f64).sqrt()");
+        assert!(matches!(expr, Expr::MethodCall(_)));
+
+        let expr = parse_expr("(x as i64)[0]");
+        assert!(matches!(expr, Expr::IndexAccess(_)));
+    }
+
+    #[test]
+    fn test_if_else_if_chain_trailing_try() {
+        // if a { Ok(1) } else if b { Ok(2) } else { Err(3) }?
+        // must parse with Try wrapping the entire outer If expression,
+        // and the inner else-if must not be wrapped in Try.
+        let expr = parse_expr("if a { Ok(1) } else if b { Ok(2) } else { Err(3) }?");
+        match expr {
+            Expr::UnaryOp(UnaryOpExpr {
+                op: UnaryOp::Try,
+                expr: inner,
+                ..
+            }) => match *inner {
+                Expr::If(IfExpr { else_block, .. }) => {
+                    let stmts = else_block.expect("expected else block");
+                    match &stmts[0] {
+                        Statement::ExprStmt(ExprStmtStmt { expr: inner_if, .. }) => {
+                            assert!(matches!(inner_if, Expr::If(_)));
+                        }
+                        other => panic!("expected inner If expression statement, got {:?}", other),
+                    }
+                }
+                other => panic!("expected outer If, got {:?}", other),
+            },
+            other => panic!("expected Try, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_match_block_cast() {
+        // match x { _ => { 0; } } as i64 must parse as (match ...) as i64
+        let expr = parse_expr("match x { _ => { 0; } } as i64");
+        match expr {
+            Expr::AsCast(AsCastExpr {
+                expr: inner,
+                target_ty,
+                ..
+            }) => {
+                assert!(matches!(
+                    target_ty,
+                    Type::Scalar(crate::syntax::ElementType::I64)
+                ));
+                assert!(matches!(*inner, Expr::Match(_)));
+            }
+            other => panic!("expected AsCast, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_unary_neg_unsafe_block_try() {
+        // -unsafe { r }? must parse as -(unsafe { r }?)
+        let expr = parse_expr("-unsafe { r }?");
+        match expr {
+            Expr::UnaryOp(UnaryOpExpr {
+                op: UnaryOp::Neg,
+                expr: inner,
+                ..
+            }) => match *inner {
+                Expr::UnaryOp(UnaryOpExpr {
+                    op: UnaryOp::Try,
+                    expr: try_inner,
+                    ..
+                }) => {
+                    assert!(matches!(*try_inner, Expr::UnsafeBlock(_)));
+                }
+                other => panic!("expected Try wrapping UnsafeBlock, got {:?}", other),
+            },
+            other => panic!("expected Neg wrapping Try, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_unary_ref_match_try() {
+        // &match x { _ => { r; } }? must parse as &(match x { _ => { r; } }?)
+        let expr = parse_expr("&match x { _ => { r; } }?");
+        match expr {
+            Expr::Borrow(BorrowExpr { expr: inner, .. }) => match *inner {
+                Expr::UnaryOp(UnaryOpExpr {
+                    op: UnaryOp::Try,
+                    expr: try_inner,
+                    ..
+                }) => {
+                    assert!(matches!(*try_inner, Expr::Match(_)));
+                }
+                other => panic!("expected Try wrapping Match, got {:?}", other),
+            },
+            other => panic!("expected Borrow wrapping Try, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_unsafe_block_cast_full_function() {
+        let input = r#"
+            fn value() -> i64 {
+                unsafe { 7i32 } as i64
+            }
+        "#;
+        let program = parse_program(input);
+
+        let func = program.functions.first().expect("No function parsed");
+        assert_eq!(func.name.to_string(), "value");
+
+        let last_stmt = func.body.last().expect("Function body is empty");
+
+        // The parser turns the final expression into a Return statement
+        match last_stmt {
+            Statement::Return(ret) => {
+                if let Some(expr) = &ret.expr {
+                    match &expr {
+                        Expr::AsCast(cast) => {
+                            assert!(
+                                matches!(&*cast.expr, Expr::UnsafeBlock(_)),
+                                "Expected cast of UnsafeBlock, got cast of {:?}",
+                                cast.expr
+                            );
+                        }
+                        other => panic!("Expected AsCast, got {:?}", other),
+                    }
+                } else {
+                    panic!("Expected a return expression");
+                }
+            }
+            other => panic!("Expected final statement to be a Return, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_unsafe_block_statement_boundary() {
+        let input = r#"
+            fn update(x: &mut i32) -> i32 {
+                unsafe {
+                    let value = 7i32;
+                }
+                *x = 1;
+            }
+        "#;
+        let program = parse_program(input);
+
+        let func = program.functions.first().expect("No function parsed");
+        assert_eq!(func.name.to_string(), "update");
+
+        assert_eq!(
+            func.body.len(),
+            2,
+            "Expected exactly 2 statements, got {:?}",
+            func.body
+        );
+
+        match &func.body[0] {
+            Statement::ExprStmt(stmt) => {
+                assert!(
+                    matches!(&stmt.expr, Expr::UnsafeBlock(_)),
+                    "Expected first statement to be UnsafeBlock, got {:?}",
+                    stmt.expr
+                );
+            }
+            other => panic!("Expected ExprStmt for first statement, got {:?}", other),
+        }
+
+        match &func.body[1] {
+            Statement::Assign(assign) => {
+                assert!(
+                    matches!(&assign.lhs, Expr::Dereference(_)),
+                    "Expected LHS of second statement to be Dereference, got {:?}",
+                    assign.lhs
+                );
+            }
+            other => panic!(
+                "Expected Assign statement for second statement, got {:?}",
+                other
+            ),
+        }
+    }
+
+    #[test]
+    fn test_parse_spawn_with_max_registers() {
+        let input = r#"
+            fn main() -> i32 {
+                spawn on(Topology::GPU, max_registers: 96) {
+                    let x = 1;
+                }
+                return 0;
+            }
+        "#;
+        let program = parse_program(input);
+        let func = &program.functions[0];
+
+        match &func.body[0] {
+            Statement::ExprStmt(stmt) => match &stmt.expr {
+                Expr::SpawnOn(spawn) => {
+                    assert_eq!(
+                        spawn.max_registers,
+                        Some(96),
+                        "max_registers was not parsed correctly"
+                    );
+                }
+                other => panic!("Expected SpawnOn, got {:?}", other),
+            },
+            other => panic!("Expected ExprStmt, got {:?}", other),
         }
     }
 }

@@ -5,34 +5,343 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
+// TCP and UDP sockets. Each call that can fail gives a `Result` with a `NetError`.
+//
+// The safe methods take a `String` address and a `Vec<u8>` buffer. The length of the vector is the
+// size of the buffer, and a call always uses the whole vector, because Vx has no slices yet. The
+// `unsafe` methods that end in `_raw` or `_c_str` take raw pointers. `TcpBufReader` reads lines,
+// and `TcpBufWriter` collects small writes into one.
+//
+// `TcpStream`, `TcpListener`, `UdpSocket` and `TcpBufReader` are sources of `select`: each is
+// ready when a read, an `accept` or a `recv` does not wait.
+//
+// A connection and a bound socket need the right to use the network, a `Network`. A program
+// gets it in its `Root`, as `root.network` (`std::root`), and passes `&root.network` on.
+//
+// The Rust core gives a status for each call: 0 when it worked, a number below 0 for each error
+// that `NetError` names, and else the error number of the system. A call that worked writes its
+// value through its last pointer.
+//===----------------------------------------------------------------------===//
 import core::ops;
+import core::ptr;
+import core::result;
+import std::string;
+import std::sync::select;
+import std::vec;
 
 extern {
-  /// The Rust core behind `TcpStream::connect`. Null when the connection fails.
-  fn vx_tcp_stream_connect(c_addr : *const i8) -> *mut i8;
-  /// The Rust core behind `TcpStream::read`.
-  fn vx_tcp_stream_read(ptr : *mut i8, buffer : *mut u8, len : u64) -> u64;
-  /// The Rust core behind `TcpStream::write`.
-  fn vx_tcp_stream_write(ptr : *mut i8, buffer : *const u8, len : u64) -> u64;
+  /// The Rust core behind `lookup`.
+  pkg fn vx_net_lookup_host(host : *const i8, out : *mut u8, cap : u64, count : *mut u64) -> i32;
+  /// The Rust core behind `TcpStream::connect_c_str`.
+  pub fn vx_tcp_stream_connect(c_addr : *const i8, out : *mut *mut i8) -> i32;
+  /// The Rust core behind `TcpStream::connect_from`. After a failed bind, it gives -7 and
+  /// writes the error number of the system to `bind_errno`.
+  pkg fn vx_tcp_stream_connect_from(c_addr : *const i8, c_local : *const i8, out : *mut *mut i8,
+  bind_errno : *mut i32) -> i32;
+  /// The Rust core behind `TcpStream::try_connect` and `try_connect_from`. A null `c_local` is
+  /// a connect from no chosen address. After a failure, it writes the local address of the
+  /// socket into `local_out` and its length to `local_len`, as `vx_tcp_stream_local_addr` does.
+  /// The length is 0 when the socket had no local address.
+  pkg fn vx_tcp_stream_try_connect(c_addr : *const i8, c_local : *const i8, out : *mut *mut i8,
+  bind_errno : *mut i32, local_out : *mut u8, cap : u64, local_len : *mut u64) -> i32;
+  /// The Rust core behind `TcpStream::try_connect_on`. As `vx_tcp_stream_try_connect`, with the
+  /// socket bound to the network device `c_device` first. A failed device bind gives -8.
+  pkg fn vx_tcp_stream_try_connect_on(c_addr : *const i8, c_device : *const i8,
+  c_local : *const i8, out : *mut *mut i8, bind_errno : *mut i32, local_out : *mut u8, cap : u64,
+  local_len : *mut u64) -> i32;
+  /// The Rust core behind `TcpStream::local_addr` and `TcpStream::peer_addr`. Each writes the
+  /// address as text into `out` and its length to `len`.
+  pkg fn vx_tcp_stream_local_addr(ptr : *mut i8, out : *mut u8, cap : u64, len : *mut u64) -> i32;
+  pkg fn vx_tcp_stream_peer_addr(ptr : *mut i8, out : *mut u8, cap : u64, len : *mut u64) -> i32;
+  /// The Rust core behind `TcpStream::read_raw`.
+  pub fn vx_tcp_stream_read(ptr : *mut i8, buffer : *mut u8, len : u64, out : *mut u64) -> i32;
+  /// The Rust core behind `TcpStream::write_raw`.
+  pub fn vx_tcp_stream_write(ptr : *mut i8, buffer : *const u8, len : u64, out : *mut u64) -> i32;
   /// The Rust core behind dropping a `TcpStream`.
-  fn vx_tcp_stream_drop(ptr : *mut i8) -> i32;
+  pub fn vx_tcp_stream_drop(ptr : *mut i8) -> i32;
 
-  /// The Rust core behind `UdpSocket::bind`. Null when the bind fails.
-  fn vx_udp_socket_bind(c_addr : *const i8) -> *mut i8;
-  /// The Rust core behind `UdpSocket::recv`.
-  fn vx_udp_socket_recv(ptr : *mut i8, buffer : *mut u8, len : u64) -> u64;
-  /// The Rust core behind `UdpSocket::send_to`.
-  fn vx_udp_socket_send_to(ptr : *mut i8, buffer : *const u8, len : u64,
-  c_addr : *const i8) -> u64;
+  /// The Rust core behind `UdpSocket::bind_c_str`.
+  pub fn vx_udp_socket_bind(c_addr : *const i8, out : *mut *mut i8) -> i32;
+  /// The Rust core behind `UdpSocket::recv_raw`.
+  pub fn vx_udp_socket_recv(ptr : *mut i8, buffer : *mut u8, len : u64, out : *mut u64) -> i32;
+  /// The Rust core behind `UdpSocket::send_to_raw`.
+  pub fn vx_udp_socket_send_to(ptr : *mut i8, buffer : *const u8, len : u64,
+  c_addr : *const i8, out : *mut u64) -> i32;
   /// The Rust core behind dropping a `UdpSocket`.
-  fn vx_udp_socket_drop(ptr : *mut i8) -> i32;
+  pub fn vx_udp_socket_drop(ptr : *mut i8) -> i32;
 
-  /// The Rust core behind `TcpListener::bind`. Null when the bind fails.
-  fn vx_tcp_listener_bind(c_addr : *const i8) -> *mut i8;
-  /// The Rust core behind `TcpListener::accept`. Blocks until a connection arrives.
-  fn vx_tcp_listener_accept(ptr : *mut i8) -> *mut i8;
+  /// The Rust core behind `TcpListener::bind_c_str`.
+  pub fn vx_tcp_listener_bind(c_addr : *const i8, out : *mut *mut i8) -> i32;
+  /// The Rust core behind `TcpListener::accept`. Waits until a connection arrives.
+  pub fn vx_tcp_listener_accept(ptr : *mut i8, out : *mut *mut i8) -> i32;
   /// The Rust core behind dropping a `TcpListener`.
-  fn vx_tcp_listener_drop(ptr : *mut i8) -> i32;
+  pub fn vx_tcp_listener_drop(ptr : *mut i8) -> i32;
+
+  /// The file descriptor of each kind of socket, for a `select`.
+  pub fn vx_tcp_stream_fd(ptr : *mut i8) -> i32;
+  pub fn vx_tcp_listener_fd(ptr : *mut i8) -> i32;
+  pub fn vx_udp_socket_fd(ptr : *mut i8) -> i32;
+  /// 1 when a read of `fd` does not wait, else 0.
+  pub fn vx_fd_can_read(fd : i32) -> i32;
+  /// The Rust core behind `UnixStream`.
+  pkg fn vx_unix_stream_connect(c_path : *const i8, out : *mut *mut i8) -> i32;
+  pkg fn vx_unix_stream_read(ptr : *mut i8, buffer : *mut u8, len : u64, out : *mut u64) -> i32;
+  pkg fn vx_unix_stream_write(ptr : *mut i8, buffer : *const u8, len : u64, out : *mut u64) -> i32;
+  pkg fn vx_unix_stream_fd(ptr : *mut i8) -> i32;
+  pkg fn vx_unix_stream_drop(ptr : *mut i8) -> void;
+  /// The Rust core behind `UnixListener`.
+  pkg fn vx_unix_listener_bind(c_path : *const i8, out : *mut *mut i8) -> i32;
+  pkg fn vx_unix_listener_accept(ptr : *mut i8, out : *mut *mut i8) -> i32;
+  pkg fn vx_unix_listener_drop(ptr : *mut i8) -> void;
+}
+
+/// The right to open network connections and to bind network addresses. Only this file can
+/// make a `Network`, and a program gets one in its `Root` (`std::root`). A function that gets a
+/// `&Network` uses it during the call and cannot keep it.
+struct Network {
+  invariant true,
+}
+
+/// The network right of the program, for `std::root`. Only `std` can call it, because a second
+/// `Network` gives the right to code that did not get it.
+pkg unsafe fn network_of_the_program() -> Network {
+  return Network {};
+}
+
+/// Why a network call did not work.
+enum NetError {
+  // The `tasks` block of this task was cancelled while the call waited.
+  Cancelled,
+  // The address is not `host:port`, holds a NUL byte, or names a host that has no address.
+  BadAddress,
+  // Nothing listens at the address.
+  Refused,
+  // The peer reset the connection, or closed it while a write waited.
+  Reset,
+  // The peer closed the connection before all the bytes that `read_exact` wants arrived.
+  Closed,
+  // Another socket uses the address already.
+  InUse,
+  // `connect_from` could not bind the socket to its local address, with the error number of
+  // the system. For example, no interface of the machine has the address, or another socket
+  // uses the port.
+  CannotBind(i32),
+  // `try_connect_on` could not bind the socket to its network device, with the error number of
+  // the system. For example, the machine has no device of that name.
+  CannotBindDevice(i32),
+  // Another failure, with the error number of the system, or 0 when it gave none.
+  Os(i32),
+}
+
+impl Copy for NetError {}
+
+/// The `NetError` of a status that is not 0.
+pub fn net_error(status : i32) -> NetError {
+  if status == -1 {
+    return NetError::Cancelled;
+  }
+  if status == -2 {
+    return NetError::BadAddress;
+  }
+  if status == -3 {
+    return NetError::Refused;
+  }
+  if status == -4 {
+    return NetError::Reset;
+  }
+  if status == -5 {
+    return NetError::InUse;
+  }
+  if status == -7 {
+    return NetError::CannotBind(0);
+  }
+  if status == -8 {
+    return NetError::CannotBindDevice(0);
+  }
+  if status < 0 {
+    return NetError::Os(0);
+  }
+  return NetError::Os(status);
+}
+
+/// A count of bytes, or the error of the call that gave its status.
+pub fn count_or_error(status : i32, count : u64) -> Result<u64, NetError> {
+  if status == 0 {
+    return Result<u64, NetError>::Ok(count);
+  }
+  return Result<u64, NetError>::Err(net_error(status));
+}
+
+/// A NUL-terminated copy of an address, for the Rust core. A drop releases it.
+struct CAddress {
+  ptr : *const i8,
+
+  invariant true,
+}
+
+impl CAddress {
+  /// A copy of `addr`, or `BadAddress` when `addr` holds a NUL byte, because a C string ends at
+  /// its first NUL.
+  pub fn of(addr : &String) -> Result<CAddress, NetError> {
+    let ptr = unsafe { vx_string_try_as_c_str(addr.ptr) };
+    if is_null(ptr) {
+      return Result<CAddress, NetError>::Err(NetError::BadAddress);
+    }
+    return Result<CAddress, NetError>::Ok(CAddress {
+      ptr : ptr
+    });
+  }
+}
+
+impl Drop for CAddress {
+  /// Release the copy.
+  fn drop(self : &mut CAddress) -> void {
+    let _freed = unsafe { vx_string_free_c_str(self.ptr) };
+  }
+}
+
+/// An IP address: 4 bytes for IPv4, or 16 bytes for IPv6, in network order.
+struct IpAddress {
+  bytes : Vec<u8>,
+}
+
+impl IpAddress {
+  /// Whether it is an IPv4 address.
+  pub fn is_v4(self : &IpAddress) -> bool {
+    return self.bytes.len() == 4;
+  }
+}
+
+/// The most addresses that `lookup` gives.
+const LOOKUP_LIMIT : i32 = 64;
+
+/// The IP addresses of `host`, in the order that the resolver gives them, at most 64. `host` is a
+/// name such as `example.com`, or an address such as `127.0.0.1` or `::1`, with no port. The
+/// caller needs the network right, a `&Network`, because the lookup can send the name to the
+/// network. A task of the shared runtime parks while it waits. A host with no address gives
+/// `BadAddress`.
+pub fn lookup(_network : &Network, host : &String) -> Result<Vec<IpAddress>, NetError> {
+  let c_host = CAddress::of(host)?;
+  // Each address takes one byte for its length and at most 16 for its bytes.
+  let cap = LOOKUP_LIMIT * 17;
+  let buffer = unsafe { Vec<u8>::zeroed(cap) };
+  let mut count : u64 = 0;
+  let status = unsafe {
+    vx_net_lookup_host(c_host.ptr, buffer.as_mut_ptr(), cap as u64, (&mut count) as *mut u64)
+  };
+  let mut addresses = Vec<IpAddress>::new();
+  if status != 0 {
+    return Result<Vec<IpAddress>, NetError>::Err(net_error(status));
+  }
+  let mut at = 0;
+  for _k in 0..count as i32 {
+    let len = buffer.get(at) as i32;
+    let mut bytes = Vec<u8>::new();
+    for j in 0..len {
+      bytes.push(buffer.get(at + 1 + j));
+    }
+    addresses.push(IpAddress {
+      bytes : bytes
+    });
+    at = at + 1 + len;
+  }
+  return Result<Vec<IpAddress>, NetError>::Ok(addresses);
+}
+
+/// The most bytes of a socket address as text, such as `[::1]:80`.
+const ADDRESS_LIMIT : i32 = 64;
+
+/// The local address of the socket at `ptr`, or the address of its peer when `peer` is set.
+fn socket_address(ptr : *mut i8, peer : bool) -> Result<String, NetError> {
+  let buffer = unsafe { Vec<u8>::zeroed(ADDRESS_LIMIT) };
+  let mut len : u64 = 0;
+  let mut status = 0;
+  if peer {
+    status = unsafe {
+      vx_tcp_stream_peer_addr(ptr, buffer.as_mut_ptr(), ADDRESS_LIMIT as u64, (&mut len) as *mut u64)
+    };
+  } else {
+    status = unsafe {
+      vx_tcp_stream_local_addr(ptr, buffer.as_mut_ptr(), ADDRESS_LIMIT as u64, (&mut len) as *mut u64)
+    };
+  }
+  if status != 0 {
+    return Result<String, NetError>::Err(net_error(status));
+  }
+  let mut text = Vec<u8>::new();
+  for i in 0..len as i32 {
+    text.push(buffer.get(i));
+  }
+  return Result<String, NetError>::Ok(String::from_utf8(&text).unwrap());
+}
+
+/// Why a connect did not work, and the local address that the system gave the socket for it.
+struct ConnectFailure {
+  error : NetError,
+  // The local address, written as `TcpStream::local_addr` writes it, such as `127.0.0.1:43210`.
+  // It is empty when the connect failed before the socket had an address, for example at a
+  // failed bind.
+  local : String,
+}
+
+/// The text of the first `len` bytes of `buffer`.
+fn text_of(buffer : &Vec<u8>, len : u64) -> String {
+  let mut text = Vec<u8>::new();
+  for i in 0..len as i32 {
+    text.push(buffer.get(i));
+  }
+  return String::from_utf8(&text).unwrap();
+}
+
+/// A connect to `c_addr`, from `c_local` when it is not null, on the network device `c_device`
+/// when it is not null, for `TcpStream::try_connect`, `try_connect_from` and `try_connect_on`.
+///
+/// Unsafe because nothing checks that `c_addr`, `c_device` and `c_local` point at NUL-terminated
+/// strings.
+unsafe fn try_connect_c_str(c_addr : *const i8, c_device : *const i8, c_local : *const i8)
+-> Result<TcpStream, ConnectFailure> {
+  let mut ptr : *mut i8 = unsafe { 0 as *mut i8 };
+  let mut bind_errno : i32 = 0;
+  let buffer = unsafe { Vec<u8>::zeroed(ADDRESS_LIMIT) };
+  let mut len : u64 = 0;
+  let mut status : i32 = 0;
+  if is_null(c_device) {
+    status = unsafe {
+      vx_tcp_stream_try_connect(c_addr, c_local, (&mut ptr) as *mut *mut i8,
+      (&mut bind_errno) as *mut i32, buffer.as_mut_ptr(), ADDRESS_LIMIT as u64,
+      (&mut len) as *mut u64)
+    };
+  } else {
+    status = unsafe {
+      vx_tcp_stream_try_connect_on(c_addr, c_device, c_local, (&mut ptr) as *mut *mut i8,
+      (&mut bind_errno) as *mut i32, buffer.as_mut_ptr(), ADDRESS_LIMIT as u64,
+      (&mut len) as *mut u64)
+    };
+  }
+  if status == 0 {
+    return Result<TcpStream, ConnectFailure>::Ok(TcpStream {
+      ptr : ptr
+    });
+  }
+  let mut error = net_error(status);
+  if status == -7 {
+    error = NetError::CannotBind(bind_errno);
+  }
+  if status == -8 {
+    error = NetError::CannotBindDevice(bind_errno);
+  }
+  return Result<TcpStream, ConnectFailure>::Err(ConnectFailure {
+    error : error,
+    local : text_of(&buffer, len)
+  });
+}
+
+/// The `ConnectFailure` of an address that is not right, before any socket.
+fn failure_before_a_socket(error : NetError) -> Result<TcpStream, ConnectFailure> {
+  return Result<TcpStream, ConnectFailure>::Err(ConnectFailure {
+    error : error,
+    local : String::new()
+  });
 }
 
 /// A connected TCP socket, held by the Rust core behind an opaque pointer.
@@ -40,6 +349,8 @@ extern {
 /// Closed when it is dropped.
 struct TcpStream {
   ptr : *mut i8,
+
+  invariant true,
 }
 
 // The handle may move to another task. It is not `Sync`, because each method takes
@@ -47,37 +358,255 @@ struct TcpStream {
 unsafe impl Send for TcpStream {}
 
 impl TcpStream {
-  /// Connect to `addr`, written as `host:port`.  ///
-  /// **A failure cannot be detected.** The value handed back holds a null pointer, and Vx
-  /// cannot compare a raw pointer against null (Vx#714), so a refused connection looks like a
-  /// working one until every later call answers 0.
+  /// Connect to `addr`, written as `host:port`. A task of the shared runtime parks while it
+  /// waits.
   ///
   /// Unsafe because nothing checks that `addr` points at a NUL-terminated string.
-  unsafe fn connect(addr : *const i8) -> TcpStream {
-    let ptr = unsafe { vx_tcp_stream_connect(addr) };
-    TcpStream {
-      ptr:
-      ptr
+  pub unsafe fn connect_c_str(addr : *const i8) -> Result<TcpStream, NetError> {
+    let mut ptr : *mut i8 = unsafe { 0 as *mut i8 };
+    let status = unsafe {
+      vx_tcp_stream_connect(addr, (&mut ptr) as *mut *mut i8)
+    };
+    if status != 0 {
+      return Result<TcpStream, NetError>::Err(net_error(status));
+    }
+    return Result<TcpStream, NetError>::Ok(TcpStream {
+      ptr : ptr
+    });
+  }
+
+  /// Read up to `len` bytes into `buffer` and give how many arrived. 0 means that the peer
+  /// closed the connection. A short read is normal: TCP is a stream, and a message can arrive
+  /// in pieces, so a caller that wants a whole one loops.
+  ///
+  /// Unsafe because `buffer` must have room for `len` bytes.
+  pub unsafe fn read_raw(self : *mut TcpStream, buffer : *mut u8, len : u64)
+  -> Result<u64, NetError> {
+    let mut count : u64 = 0;
+    let status = unsafe {
+      vx_tcp_stream_read(self.ptr, buffer, len, (&mut count) as *mut u64)
+    };
+    return count_or_error(status, count);
+  }
+
+  /// Write up to `len` bytes from `buffer` and give how many were taken. A short write is
+  /// normal, and the rest is not tried again here.
+  pub unsafe fn write_raw(self : *mut TcpStream, buffer : *const u8, len : u64)
+  -> Result<u64, NetError> {
+    let mut count : u64 = 0;
+    let status = unsafe {
+      vx_tcp_stream_write(self.ptr, buffer, len, (&mut count) as *mut u64)
+    };
+    return count_or_error(status, count);
+  }
+
+  /// Fill all `len` bytes of `buffer`, in as many reads as it takes, and give `len`. When the
+  /// peer closes the connection first, it gives `Closed`.
+  ///
+  /// Unsafe because `buffer` must have room for `len` bytes.
+  pub unsafe fn read_exact_raw(self : *mut TcpStream, buffer : *mut u8, len : u64)
+  -> Result<u64, NetError> {
+    let mut done : u64 = 0;
+    while done < len {
+      let part = unsafe {
+        self.read_raw(add_mut(buffer, done as usize), len - done)
+      };
+      let n = part?;
+      if n == 0 {
+        return Result<u64, NetError>::Err(NetError::Closed);
+      }
+      done = done + n;
+    }
+    return Result<u64, NetError>::Ok(done);
+  }
+
+  /// Write all `len` bytes from `buffer`, in as many writes as it takes, and give `len`. A write
+  /// that takes 0 bytes gives `Reset`, because TCP does that only when the connection is gone.
+  ///
+  /// Unsafe because `buffer` must have `len` bytes to read.
+  pub unsafe fn write_all_raw(self : *mut TcpStream, buffer : *const u8, len : u64)
+  -> Result<u64, NetError> {
+    let mut done : u64 = 0;
+    while done < len {
+      let part = unsafe {
+        self.write_raw(add(buffer, done as usize), len - done)
+      };
+      let n = part?;
+      if n == 0 {
+        return Result<u64, NetError>::Err(NetError::Reset);
+      }
+      done = done + n;
+    }
+    return Result<u64, NetError>::Ok(done);
+  }
+
+  /// Connect to `addr`, written as `host:port`. The caller needs the network right, a
+  /// `&Network`. A task of the shared runtime parks while it waits.
+  pub fn connect(_network : &Network, addr : &String) -> Result<TcpStream, NetError> {
+    let c_addr = CAddress::of(addr)?;
+    return unsafe { TcpStream::connect_c_str(c_addr.ptr) };
+  }
+
+  /// Connect to `addr` as `connect` does, from the local address `local`, written as `ip:port`.
+  /// Port 0 lets the system choose the port. A failed bind gives `CannotBind`, and so does an
+  /// `addr` with no address of the family of `local`, IPv4 or IPv6.
+  pub fn connect_from(_network : &Network, addr : &String, local : &String)
+  -> Result<TcpStream, NetError> {
+    let c_addr = CAddress::of(addr)?;
+    let c_local = CAddress::of(local)?;
+    let mut ptr : *mut i8 = unsafe { 0 as *mut i8 };
+    let mut bind_errno : i32 = 0;
+    let status = unsafe {
+      vx_tcp_stream_connect_from(c_addr.ptr, c_local.ptr, (&mut ptr) as *mut *mut i8,
+      (&mut bind_errno) as *mut i32)
+    };
+    if status == -7 {
+      return Result<TcpStream, NetError>::Err(NetError::CannotBind(bind_errno));
+    }
+    if status != 0 {
+      return Result<TcpStream, NetError>::Err(net_error(status));
+    }
+    return Result<TcpStream, NetError>::Ok(TcpStream {
+      ptr : ptr
+    });
+  }
+
+  /// Connect to `addr` as `connect` does. A failure also gives the local address that the
+  /// system gave the socket, which curl's `-v` prints. When `addr` names a host with several
+  /// addresses, it is the local address of the last try.
+  pub fn try_connect(_network : &Network, addr : &String) -> Result<TcpStream, ConnectFailure> {
+    match CAddress::of(addr) {
+      Result::Ok(c_addr) => {
+        return unsafe {
+          try_connect_c_str(c_addr.ptr, 0 as *const i8, 0 as *const i8)
+        };
+      }
+      Result::Err(e) => {
+        return failure_before_a_socket(e);
+      }
     }
   }
 
-  /// Read up to `len` bytes into `buffer` and answer how many arrived.
-  ///
-  /// Zero means the peer closed, a null socket, or a read error. A short read is normal: TCP
-  /// is a stream and a message may arrive in pieces, so a caller wanting a whole one loops.
-  ///
-  /// Unsafe because `buffer` must have room for `len` bytes.
-  unsafe fn read(self : *mut TcpStream, buffer : *mut u8, len : u64)
-  -> u64 {
-    unsafe { vx_tcp_stream_read(self.ptr, buffer, len) }
+  /// Connect to `addr` from `local` as `connect_from` does. A failure gives the local address
+  /// as `try_connect` does.
+  pub fn try_connect_from(_network : &Network, addr : &String, local : &String)
+  -> Result<TcpStream, ConnectFailure> {
+    match CAddress::of(addr) {
+      Result::Ok(c_addr) => {
+        match CAddress::of(local) {
+          Result::Ok(c_local) => {
+            return unsafe {
+              try_connect_c_str(c_addr.ptr, 0 as *const i8, c_local.ptr)
+            };
+          }
+          Result::Err(e) => {
+            return failure_before_a_socket(e);
+          }
+        }
+      }
+      Result::Err(e) => {
+        return failure_before_a_socket(e);
+      }
+    }
   }
 
-  /// Write up to `len` bytes from `buffer` and answer how many were taken.
-  ///
-  /// A short write is normal and the remainder is not retried here.
-  unsafe fn write(self : *mut TcpStream, buffer : *const u8, len : u64)
-  ->u64 {
-    unsafe { vx_tcp_stream_write(self.ptr, buffer, len) }
+  /// Connect to `addr` from `local` as `try_connect_from` does, or as `try_connect` does when
+  /// `local` is empty. Each socket is bound to the network device `device`, such as `eth0`,
+  /// before its connect, as curl's `--interface eth0` does. A failed device bind gives
+  /// `CannotBindDevice` at once, before any connect.
+  pub fn try_connect_on(_network : &Network, addr : &String, device : &String, local : &String)
+  -> Result<TcpStream, ConnectFailure> {
+    let c_addr = match CAddress::of(addr) {
+      Result::Ok(c) => {
+        c
+      }
+      Result::Err(e) => {
+        return failure_before_a_socket(e);
+      }
+    };
+    let c_device = match CAddress::of(device) {
+      Result::Ok(c) => {
+        c
+      }
+      Result::Err(e) => {
+        return failure_before_a_socket(e);
+      }
+    };
+    if local.len() == 0 {
+      return unsafe {
+        try_connect_c_str(c_addr.ptr, c_device.ptr, 0 as *const i8)
+      };
+    }
+    match CAddress::of(local) {
+      Result::Ok(c_local) => {
+        return unsafe {
+          try_connect_c_str(c_addr.ptr, c_device.ptr, c_local.ptr)
+        };
+      }
+      Result::Err(e) => {
+        return failure_before_a_socket(e);
+      }
+    }
+  }
+
+  /// The local address of the stream, such as `127.0.0.1:43210` or `[::1]:43210`.
+  pub fn local_addr(self : &TcpStream) -> Result<String, NetError> {
+    return socket_address(self.ptr, false);
+  }
+
+  /// The address of the peer of the stream, written as `local_addr` writes it.
+  pub fn peer_addr(self : &TcpStream) -> Result<String, NetError> {
+    return socket_address(self.ptr, true);
+  }
+
+  /// Read up to `buffer.len()` bytes into `buffer` and give how many arrived. 0 means that the
+  /// peer closed the connection. A short read is normal, as for `read_raw`.
+  pub fn read(self : &mut TcpStream, buffer : &mut Vec<u8>) -> Result<u64, NetError> {
+    let len = buffer.len() as u64;
+    return unsafe { self.read_raw(buffer.as_mut_ptr(), len) };
+  }
+
+  /// Write up to `buffer.len()` bytes and give how many were taken. A short write is normal.
+  /// `write_all` writes them all.
+  pub fn write(self : &mut TcpStream, buffer : &Vec<u8>) -> Result<u64, NetError> {
+    let len = buffer.len() as u64;
+    return unsafe { self.write_raw(buffer.as_mut_ptr() as *const u8, len) };
+  }
+
+  /// Fill all of `buffer`, in as many reads as it takes, and give its length. When the peer
+  /// closes the connection first, it gives `Closed`.
+  pub fn read_exact(self : &mut TcpStream, buffer : &mut Vec<u8>) -> Result<u64, NetError> {
+    let len = buffer.len() as u64;
+    return unsafe { self.read_exact_raw(buffer.as_mut_ptr(), len) };
+  }
+
+  /// Write all of `buffer`, in as many writes as it takes, and give its length.
+  pub fn write_all(self : &mut TcpStream, buffer : &Vec<u8>) -> Result<u64, NetError> {
+    let len = buffer.len() as u64;
+    return unsafe {
+      self.write_all_raw(buffer.as_mut_ptr() as *const u8, len)
+    };
+  }
+
+  /// The file descriptor of the socket, for code that runs a protocol on it, such as TLS. The
+  /// number gives no right by itself: only trusted code can use it.
+  pub fn fd(self : &TcpStream) -> i32 {
+    return unsafe { vx_tcp_stream_fd(self.ptr) };
+  }
+}
+
+impl WaitSource for TcpStream {
+  /// Ready when `read` does not wait: bytes arrived, or the peer closed the connection.
+  fn is_ready(self : &TcpStream) -> bool {
+    return unsafe { vx_fd_can_read(vx_tcp_stream_fd(self.ptr)) } != 0;
+  }
+
+  fn watch(self : &TcpStream, w : &Waiter) -> void {
+    w.watch_fd(unsafe { vx_tcp_stream_fd(self.ptr) });
+  }
+
+  fn unwatch(self : &TcpStream, w : &Waiter) -> void {
+    w.unwatch_fd(unsafe { vx_tcp_stream_fd(self.ptr) });
   }
 }
 
@@ -91,6 +620,8 @@ impl Drop for TcpStream {
 /// A bound UDP socket, held by the Rust core behind an opaque pointer.
 struct UdpSocket {
   ptr : *mut i8,
+
+  invariant true,
 }
 
 // The handle may move to another task. It is not `Sync`, because each method takes
@@ -98,34 +629,83 @@ struct UdpSocket {
 unsafe impl Send for UdpSocket {}
 
 impl UdpSocket {
-  /// Bind to `addr`, written as `host:port`.  ///
-  /// **A failure cannot be detected.** The value handed back holds a null pointer, and Vx
-  /// cannot compare a raw pointer against null (Vx#714), so a refused connection looks like a
-  /// working one until every later call answers 0.
-  unsafe fn bind(addr : *const i8) -> UdpSocket {
-    let ptr = unsafe { vx_udp_socket_bind(addr) };
-    UdpSocket {
-      ptr:
-      ptr
+  /// Bind to `addr`, written as `host:port`.
+  ///
+  /// Unsafe because nothing checks that `addr` points at a NUL-terminated string.
+  pub unsafe fn bind_c_str(addr : *const i8) -> Result<UdpSocket, NetError> {
+    let mut ptr : *mut i8 = unsafe { 0 as *mut i8 };
+    let status = unsafe {
+      vx_udp_socket_bind(addr, (&mut ptr) as *mut *mut i8)
+    };
+    if status != 0 {
+      return Result<UdpSocket, NetError>::Err(net_error(status));
     }
+    return Result<UdpSocket, NetError>::Ok(UdpSocket {
+      ptr : ptr
+    });
   }
 
-  /// Receive one datagram into `buffer` and answer its length.
+  /// Receive one datagram into `buffer` and give its length. A datagram longer than `len` is
+  /// cut, and the rest is lost: UDP works that way. The address of the sender is not given.
   ///
-  /// A datagram longer than `len` is truncated and the rest is lost, which is UDP's behaviour
-  /// and not an error here. The sender's address is not reported.
-  unsafe fn recv(self : *mut UdpSocket, buffer : *mut u8, len : u64)
-  -> u64 {
-    unsafe { vx_udp_socket_recv(self.ptr, buffer, len) }
+  /// Unsafe because `buffer` must have room for `len` bytes.
+  pub unsafe fn recv_raw(self : *mut UdpSocket, buffer : *mut u8, len : u64)
+  -> Result<u64, NetError> {
+    let mut count : u64 = 0;
+    let status = unsafe {
+      vx_udp_socket_recv(self.ptr, buffer, len, (&mut count) as *mut u64)
+    };
+    return count_or_error(status, count);
   }
 
-  /// Send one datagram of `len` bytes to `addr`, answering how many were sent.
-  ///
-  /// Nothing guarantees it arrives, or arrives once, or arrives in order.
-  unsafe fn send_to(self : *mut UdpSocket, buffer : *const u8, len : u64,
+  /// Send one datagram of `len` bytes to `addr`, and give how many were sent. Nothing makes
+  /// sure that it arrives, or arrives once, or arrives in order.
+  pub unsafe fn send_to_raw(self : *mut UdpSocket, buffer : *const u8, len : u64,
   addr : *const i8)
-  ->u64 {
-    unsafe { vx_udp_socket_send_to(self.ptr, buffer, len, addr) }
+  -> Result<u64, NetError> {
+    let mut count : u64 = 0;
+    let status = unsafe {
+      vx_udp_socket_send_to(self.ptr, buffer, len, addr, (&mut count) as *mut u64)
+    };
+    return count_or_error(status, count);
+  }
+
+  /// Bind to `addr`, written as `host:port`. The caller needs the network right, a `&Network`.
+  pub fn bind(_network : &Network, addr : &String) -> Result<UdpSocket, NetError> {
+    let c_addr = CAddress::of(addr)?;
+    return unsafe { UdpSocket::bind_c_str(c_addr.ptr) };
+  }
+
+  /// Receive one datagram into `buffer` and give its length. A datagram longer than
+  /// `buffer.len()` is cut, as for `recv_raw`. A task of the shared runtime parks while it waits.
+  pub fn recv(self : &mut UdpSocket, buffer : &mut Vec<u8>) -> Result<u64, NetError> {
+    let len = buffer.len() as u64;
+    return unsafe { self.recv_raw(buffer.as_mut_ptr(), len) };
+  }
+
+  /// Send all of `buffer` as one datagram to `addr`, and give how many bytes were sent.
+  pub fn send_to(self : &mut UdpSocket, buffer : &Vec<u8>, addr : &String)
+  -> Result<u64, NetError> {
+    let len = buffer.len() as u64;
+    let c_addr = CAddress::of(addr)?;
+    return unsafe {
+      self.send_to_raw(buffer.as_mut_ptr() as *const u8, len, c_addr.ptr)
+    };
+  }
+}
+
+impl WaitSource for UdpSocket {
+  /// Ready when `recv` does not wait.
+  fn is_ready(self : &UdpSocket) -> bool {
+    return unsafe { vx_fd_can_read(vx_udp_socket_fd(self.ptr)) } != 0;
+  }
+
+  fn watch(self : &UdpSocket, w : &Waiter) -> void {
+    w.watch_fd(unsafe { vx_udp_socket_fd(self.ptr) });
+  }
+
+  fn unwatch(self : &UdpSocket, w : &Waiter) -> void {
+    w.unwatch_fd(unsafe { vx_udp_socket_fd(self.ptr) });
   }
 }
 
@@ -139,6 +719,8 @@ impl Drop for UdpSocket {
 /// A listening TCP socket, held by the Rust core behind an opaque pointer.
 struct TcpListener {
   ptr : *mut i8,
+
+  invariant true,
 }
 
 // The handle may move to another task. It is not `Sync`, because each method takes
@@ -148,25 +730,55 @@ unsafe impl Send for TcpListener {}
 impl TcpListener {
   /// Listen on `addr`, written as `host:port`.
   ///
-  /// **A failure cannot be detected**, for the reason `TcpStream::connect` gives (Vx#714).
-  unsafe fn bind(addr : *const i8) -> TcpListener {
-    let ptr = unsafe { vx_tcp_listener_bind(addr) };
-    TcpListener {
-      ptr:
-      ptr
+  /// Unsafe because nothing checks that `addr` points at a NUL-terminated string.
+  pub unsafe fn bind_c_str(addr : *const i8) -> Result<TcpListener, NetError> {
+    let mut ptr : *mut i8 = unsafe { 0 as *mut i8 };
+    let status = unsafe {
+      vx_tcp_listener_bind(addr, (&mut ptr) as *mut *mut i8)
+    };
+    if status != 0 {
+      return Result<TcpListener, NetError>::Err(net_error(status));
     }
+    return Result<TcpListener, NetError>::Ok(TcpListener {
+      ptr : ptr
+    });
   }
 
-  /// Wait for a connection and answer with it.
-  ///
-  /// Blocks until one arrives. The stream handed back holds a null pointer when the accept
-  /// failed, which cannot be told from a working one either.
-  fn accept(self : *mut TcpListener) -> TcpStream {
-    let stream_ptr = unsafe { vx_tcp_listener_accept(self.ptr) };
-    TcpStream {
-      ptr:
-      stream_ptr
+  /// Listen on `addr`, written as `host:port`. The caller needs the network right, a
+  /// `&Network`. Each connection that `accept` gives needs no other right.
+  pub fn bind(_network : &Network, addr : &String) -> Result<TcpListener, NetError> {
+    let c_addr = CAddress::of(addr)?;
+    return unsafe { TcpListener::bind_c_str(c_addr.ptr) };
+  }
+
+  /// Wait for a connection and give it. A task of the shared runtime parks while it waits, so
+  /// its OS thread can run other tasks.
+  pub fn accept(self : &mut TcpListener) -> Result<TcpStream, NetError> {
+    let mut ptr : *mut i8 = unsafe { 0 as *mut i8 };
+    let status = unsafe {
+      vx_tcp_listener_accept(self.ptr, (&mut ptr) as *mut *mut i8)
+    };
+    if status != 0 {
+      return Result<TcpStream, NetError>::Err(net_error(status));
     }
+    return Result<TcpStream, NetError>::Ok(TcpStream {
+      ptr : ptr
+    });
+  }
+}
+
+impl WaitSource for TcpListener {
+  /// Ready when `accept` does not wait, because a connection arrived.
+  fn is_ready(self : &TcpListener) -> bool {
+    return unsafe { vx_fd_can_read(vx_tcp_listener_fd(self.ptr)) } != 0;
+  }
+
+  fn watch(self : &TcpListener, w : &Waiter) -> void {
+    w.watch_fd(unsafe { vx_tcp_listener_fd(self.ptr) });
+  }
+
+  fn unwatch(self : &TcpListener, w : &Waiter) -> void {
+    w.unwatch_fd(unsafe { vx_tcp_listener_fd(self.ptr) });
   }
 }
 
@@ -174,5 +786,351 @@ impl Drop for TcpListener {
   /// Stop listening and release the socket.
   fn drop(self : &mut TcpListener) -> void {
     let _dropped = unsafe { vx_tcp_listener_drop(self.ptr) };
+  }
+}
+
+/// The size of the buffer of a `TcpBufReader` or a `TcpBufWriter`, in bytes.
+const NET_BUFFER_SIZE : i32 = 4096;
+
+/// A `TcpStream` with a buffer for reads, so that `read_line` reads many bytes per call of the
+/// system, not one.
+struct TcpBufReader {
+  stream : TcpStream,
+  buffer : Vec<u8>,
+  // The next byte of `buffer` to give.
+  start : i32,
+  // The end of the bytes in `buffer` that are not given yet.
+  end : i32,
+}
+
+impl TcpBufReader {
+  /// A reader of `stream`.
+  pub fn new(stream : TcpStream) -> TcpBufReader {
+    return TcpBufReader {
+      stream : stream, buffer : unsafe { Vec<u8>::zeroed(NET_BUFFER_SIZE) }, start : 0, end : 0
+    };
+  }
+
+  /// The stream, for example to write a reply. Read through the reader, not through the stream,
+  /// because the reader can hold the next bytes in its buffer.
+  pub fn get_mut(self : &mut TcpBufReader) -> &mut TcpStream {
+    return &mut self.stream;
+  }
+
+  /// Copy up to `len` bytes that the reader holds to `to`, and give how many it copied.
+  ///
+  /// Unsafe because `to` must have room for `len` bytes.
+  pub unsafe fn take_buffered_raw(self : &mut TcpBufReader, to : *mut u8, len : u64) -> u64 {
+    let mut n = (self.end - self.start) as u64;
+    if n > len {
+      n = len;
+    }
+    let from = add(self.buffer.as_mut_ptr() as *const u8, self.start as usize);
+    unsafe { copy_nonoverlapping(from, to, n as usize); }
+    self.start = self.start + (n as i32);
+    return n;
+  }
+
+  /// Read up to `buffer.len()` bytes into `buffer` and give how many came. The bytes that the
+  /// reader holds come first. 0 means that the peer closed the connection.
+  pub fn read(self : &mut TcpBufReader, buffer : &mut Vec<u8>) -> Result<u64, NetError> {
+    if self.start == self.end {
+      return self.stream.read(buffer);
+    }
+    let len = buffer.len() as u64;
+    return Result<u64, NetError>::Ok(unsafe {
+      self.take_buffered_raw(buffer.as_mut_ptr(), len)
+    });
+  }
+
+  /// Fill all of `buffer` and give its length. The bytes that the reader holds come first, and
+  /// then reads of the stream. When the peer closes the connection first, it gives `Closed`.
+  pub fn read_exact(self : &mut TcpBufReader, buffer : &mut Vec<u8>) -> Result<u64, NetError> {
+    let len = buffer.len() as u64;
+    let data = buffer.as_mut_ptr();
+    let done = unsafe { self.take_buffered_raw(data, len) };
+    let rest = unsafe {
+      self.stream.read_exact_raw(add_mut(data, done as usize), len - done)
+    };
+    let _n = rest?;
+    return Result<u64, NetError>::Ok(len);
+  }
+
+  /// Add the bytes of the next line, with its `\n`, to the end of `line`, and give how many it
+  /// added. The last line can have no `\n`. 0 means that the peer closed the connection.
+  ///
+  /// A line has no length limit. A peer that never sends `\n` makes `line` grow until the memory
+  /// runs out.
+  pub fn read_line(self : &mut TcpBufReader, line : &mut Vec<u8>) -> Result<u64, NetError> {
+    let mut count : u64 = 0;
+    let mut found = false;
+    while !found {
+      if self.start == self.end {
+        let n = self.stream.read(&mut self.buffer)?;
+        if n == 0 {
+          return Result<u64, NetError>::Ok(count);
+        }
+        self.start = 0;
+        self.end = n as i32;
+      }
+      let data = self.buffer.as_mut_ptr() as *const u8;
+      let mut stop = self.start;
+      while stop < self.end && !found {
+        found = unsafe { data[stop] } == 10u8;
+        stop = stop + 1;
+      }
+      unsafe {
+        line.extend_from_raw(add(data, self.start as usize), stop - self.start);
+      }
+      count = count + ((stop - self.start) as u64);
+      self.start = stop;
+    }
+    return Result<u64, NetError>::Ok(count);
+  }
+}
+
+impl WaitSource for TcpBufReader {
+  /// Ready when the buffer holds bytes, or a read of the stream does not wait.
+  fn is_ready(self : &TcpBufReader) -> bool {
+    return self.start < self.end || self.stream.is_ready();
+  }
+
+  fn watch(self : &TcpBufReader, w : &Waiter) -> void {
+    self.stream.watch(w);
+  }
+
+  fn unwatch(self : &TcpBufReader, w : &Waiter) -> void {
+    self.stream.unwatch(w);
+  }
+}
+
+/// A `TcpStream` with a buffer for writes. Small writes go into the buffer, and `flush` sends them
+/// in one write. A drop flushes too, but it cannot report an error, so call `flush` first.
+struct TcpBufWriter {
+  stream : TcpStream,
+  buffer : Vec<u8>,
+  // The number of bytes in `buffer` that are not sent yet.
+  used : i32,
+}
+
+impl TcpBufWriter {
+  /// A writer to `stream`.
+  pub fn new(stream : TcpStream) -> TcpBufWriter {
+    return TcpBufWriter {
+      stream : stream, buffer : unsafe { Vec<u8>::zeroed(NET_BUFFER_SIZE) }, used : 0
+    };
+  }
+
+  /// The stream, for example to read a reply. Call `flush` first, so that the peer gets all bytes.
+  pub fn get_mut(self : &mut TcpBufWriter) -> &mut TcpStream {
+    return &mut self.stream;
+  }
+
+  /// Add all of `bytes` to the buffer, and give their count. When they do not fit, it flushes the
+  /// buffer first. When they are more than the buffer holds, it writes them at once.
+  pub fn write(self : &mut TcpBufWriter, bytes : &Vec<u8>) -> Result<u64, NetError> {
+    let n = bytes.len();
+    if self.used + n > self.buffer.len() {
+      let _sent = self.flush()?;
+    }
+    if n > self.buffer.len() {
+      return self.stream.write_all(bytes);
+    }
+    let to = add_mut(self.buffer.as_mut_ptr(), self.used as usize);
+    unsafe {
+      copy_nonoverlapping(bytes.as_mut_ptr() as *const u8, to, n as usize);
+    }
+    self.used = self.used + n;
+    return Result<u64, NetError>::Ok(n as u64);
+  }
+
+  /// Send all bytes in the buffer, and give their count. The buffer is empty afterwards, also when
+  /// a write fails. Then the program cannot know how many of the bytes the peer got.
+  pub fn flush(self : &mut TcpBufWriter) -> Result<u64, NetError> {
+    let len = self.used as u64;
+    self.used = 0;
+    return unsafe {
+      self.stream.write_all_raw(self.buffer.as_mut_ptr() as *const u8, len)
+    };
+  }
+}
+
+impl Drop for TcpBufWriter {
+  /// Send the bytes in the buffer. An error is lost, because a drop gives no value. In a
+  /// cancelled `tasks` block the send gives `Cancelled`, so the bytes are lost.
+  fn drop(self : &mut TcpBufWriter) -> void {
+    let _sent = self.flush();
+  }
+}
+
+/// A connected Unix-domain stream socket, held by the Rust core behind an opaque pointer. Its
+/// address is the path of a socket file. Closed when it is dropped.
+struct UnixStream {
+  ptr : *mut i8,
+
+  invariant true,
+}
+
+// The handle may move to another task, as a `TcpStream` may.
+unsafe impl Send for UnixStream {}
+
+impl UnixStream {
+  /// Connect to the socket at `path`. The caller needs the network right, a `&Network`, because
+  /// a connection to a local server is a connection too. A task of the shared runtime parks
+  /// while it waits. A path with no socket gives `Os` with the error number of the system, and
+  /// a socket that nothing listens on gives `Refused`.
+  pub fn connect(_network : &Network, path : &String) -> Result<UnixStream, NetError> {
+    let c_path = CAddress::of(path)?;
+    let mut ptr : *mut i8 = unsafe { 0 as *mut i8 };
+    let status = unsafe {
+      vx_unix_stream_connect(c_path.ptr, (&mut ptr) as *mut *mut i8)
+    };
+    if status != 0 {
+      return Result<UnixStream, NetError>::Err(net_error(status));
+    }
+    return Result<UnixStream, NetError>::Ok(UnixStream {
+      ptr : ptr
+    });
+  }
+
+  /// Read up to `buffer.len()` bytes into `buffer` and give how many arrived. 0 means that the
+  /// peer closed the connection. A short read is normal.
+  pub fn read(self : &mut UnixStream, buffer : &mut Vec<u8>) -> Result<u64, NetError> {
+    let len = buffer.len() as u64;
+    let mut count : u64 = 0;
+    let status = unsafe {
+      vx_unix_stream_read(self.ptr, buffer.as_mut_ptr(), len, (&mut count) as *mut u64)
+    };
+    return count_or_error(status, count);
+  }
+
+  /// Write up to `buffer.len()` bytes and give how many were taken. A short write is normal.
+  /// `write_all` writes them all.
+  pub fn write(self : &mut UnixStream, buffer : &Vec<u8>) -> Result<u64, NetError> {
+    let len = buffer.len() as u64;
+    let p = buffer.as_mut_ptr() as *const u8;
+    let mut count : u64 = 0;
+    let status = unsafe {
+      vx_unix_stream_write(self.ptr, p, len, (&mut count) as *mut u64)
+    };
+    return count_or_error(status, count);
+  }
+
+  /// Fill all of `buffer`, in as many reads as it takes, and give its length. When the peer
+  /// closes the connection first, it gives `Closed`.
+  pub fn read_exact(self : &mut UnixStream, buffer : &mut Vec<u8>) -> Result<u64, NetError> {
+    let len = buffer.len() as u64;
+    let p = buffer.as_mut_ptr();
+    let mut done : u64 = 0;
+    while done < len {
+      let mut count : u64 = 0;
+      let out = (&mut count) as *mut u64;
+      let status = unsafe {
+        vx_unix_stream_read(self.ptr, add_mut(p, done as usize), len - done, out)
+      };
+      let n = count_or_error(status, count)?;
+      if n == 0 {
+        return Result<u64, NetError>::Err(NetError::Closed);
+      }
+      done = done + n;
+    }
+    return Result<u64, NetError>::Ok(done);
+  }
+
+  /// Write all of `buffer`, in as many writes as it takes, and give its length. A write that
+  /// takes 0 bytes gives `Reset`.
+  pub fn write_all(self : &mut UnixStream, buffer : &Vec<u8>) -> Result<u64, NetError> {
+    let len = buffer.len() as u64;
+    let p = buffer.as_mut_ptr() as *const u8;
+    let mut done : u64 = 0;
+    while done < len {
+      let mut count : u64 = 0;
+      let status = unsafe {
+        vx_unix_stream_write(self.ptr, add(p, done as usize), len - done, (&mut count) as *mut u64)
+      };
+      let n = count_or_error(status, count)?;
+      if n == 0 {
+        return Result<u64, NetError>::Err(NetError::Reset);
+      }
+      done = done + n;
+    }
+    return Result<u64, NetError>::Ok(done);
+  }
+
+  /// The file descriptor of the socket, for code that runs a protocol on it, such as TLS. The
+  /// number gives no right by itself: only trusted code can use it.
+  pub fn fd(self : &UnixStream) -> i32 {
+    return unsafe { vx_unix_stream_fd(self.ptr) };
+  }
+}
+
+impl WaitSource for UnixStream {
+  /// Ready when `read` does not wait: bytes arrived, or the peer closed the connection.
+  fn is_ready(self : &UnixStream) -> bool {
+    return unsafe { vx_fd_can_read(vx_unix_stream_fd(self.ptr)) } != 0;
+  }
+
+  fn watch(self : &UnixStream, w : &Waiter) -> void {
+    w.watch_fd(unsafe { vx_unix_stream_fd(self.ptr) });
+  }
+
+  fn unwatch(self : &UnixStream, w : &Waiter) -> void {
+    w.unwatch_fd(unsafe { vx_unix_stream_fd(self.ptr) });
+  }
+}
+
+impl Drop for UnixStream {
+  /// Close the connection and release it.
+  fn drop(self : &mut UnixStream) -> void {
+    unsafe { vx_unix_stream_drop(self.ptr) };
+  }
+}
+
+/// A Unix-domain socket that waits for connections, held by the Rust core behind an opaque
+/// pointer. Closed when it is dropped. The socket file stays after the drop.
+struct UnixListener {
+  ptr : *mut i8,
+
+  invariant true,
+}
+
+unsafe impl Send for UnixListener {}
+
+impl UnixListener {
+  /// Make a socket file at `path` and listen on it. The caller needs the network right. A path
+  /// that already exists gives `InUse`.
+  pub fn bind(_network : &Network, path : &String) -> Result<UnixListener, NetError> {
+    let c_path = CAddress::of(path)?;
+    let mut ptr : *mut i8 = unsafe { 0 as *mut i8 };
+    let status = unsafe {
+      vx_unix_listener_bind(c_path.ptr, (&mut ptr) as *mut *mut i8)
+    };
+    if status != 0 {
+      return Result<UnixListener, NetError>::Err(net_error(status));
+    }
+    return Result<UnixListener, NetError>::Ok(UnixListener {
+      ptr : ptr
+    });
+  }
+
+  /// The next connection. A task of the shared runtime parks while it waits.
+  pub fn accept(self : &mut UnixListener) -> Result<UnixStream, NetError> {
+    let mut ptr : *mut i8 = unsafe { 0 as *mut i8 };
+    let status = unsafe {
+      vx_unix_listener_accept(self.ptr, (&mut ptr) as *mut *mut i8)
+    };
+    if status != 0 {
+      return Result<UnixStream, NetError>::Err(net_error(status));
+    }
+    return Result<UnixStream, NetError>::Ok(UnixStream {
+      ptr : ptr
+    });
+  }
+}
+
+impl Drop for UnixListener {
+  /// Close the socket and release it.
+  fn drop(self : &mut UnixListener) -> void {
+    unsafe { vx_unix_listener_drop(self.ptr) };
   }
 }

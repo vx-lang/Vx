@@ -55,11 +55,7 @@ impl<'a> Parser<'a> {
                 self.pending_stmts.extend(out);
                 return Ok(first);
             }
-            Ok(Statement::Assign(AssignStmt {
-                lhs: expr,
-                rhs,
-                span,
-            }))
+            Ok(Statement::Assign(AssignStmt::new(expr, rhs, span)))
         } else if let Some(op) = self.compound_assign_op() {
             let rhs = self.parse_expr()?;
             self.consume(&TokenType::Semicolon, "Expected ';'")?;
@@ -130,8 +126,38 @@ impl<'a> Parser<'a> {
                     type_annotation = Some(self.parse_type()?);
                 }
                 self.consume(&TokenType::Equals, "Expected '='")?;
-                let expr = self.parse_expr()?;
+                let mut expr = self.parse_expr()?;
                 self.consume(&TokenType::Semicolon, "Expected ';'")?;
+                // The new variable is in scope after the `;`, not in its own value.
+                self.note_local(&name, self.pos, 0);
+                // `let r = (v + w)[1]`: `r` is a row of the sum, so the sum must live as long as
+                // `r`, as Rust keeps a temporary that a `let` borrows. A `let` before this one
+                // holds the sum.
+                if let Some(value) = temporary_under_index(&mut expr) {
+                    let temp = format!(
+                        "{}{}",
+                        crate::syntax::expr::INDEXED_TEMPORARY,
+                        self.tuple_lets
+                    );
+                    self.tuple_lets += 1;
+                    let value = std::mem::replace(
+                        value,
+                        Expr::Identifier(IdentifierExpr {
+                            name: temp.clone().into(),
+                            span: value.span(),
+                        }),
+                    );
+                    self.prefix_stmts.push(Statement::LetDecl(LetDeclStmt {
+                        name: temp.into(),
+                        is_mut: false,
+                        ty_ann: None,
+                        expr: value,
+                        span: Span::default(),
+                    }));
+                }
+                if !is_mut && matches!(expr, Expr::StringLiteral(_)) {
+                    self.string_literal_names.insert(name.clone().into());
+                }
                 Ok(Statement::LetDecl(LetDeclStmt {
                     // The `let` keyword's own token: a diagnostic about the binding (a type
                     // mismatch, an unused variable) points at the declaration, not at 0:0.
@@ -201,11 +227,11 @@ impl<'a> Parser<'a> {
                     "Expected ')' after assert condition",
                 )?;
                 self.consume(&TokenType::Semicolon, "Expected ';' after assert statement")?;
-                Ok(Statement::Assert(AssertStmt {
-                    expr: Box::new(expr),
+                Ok(Statement::Assert(AssertStmt::new(
+                    Box::new(expr),
                     msg,
-                    span: token_span,
-                }))
+                    token_span,
+                )))
             }
             TokenType::Return => {
                 self.advance();
@@ -232,7 +258,7 @@ impl<'a> Parser<'a> {
                 self.advance();
                 let mut invariants = Vec::new();
                 while self.match_token(&TokenType::Invariant) {
-                    invariants.push(self.parse_expr()?);
+                    invariants.push(self.parse_expr_before_block()?);
                 }
                 self.consume(&TokenType::LeftBrace, "Expected '{' after loop")?;
                 let mut body = Vec::new();
@@ -254,10 +280,11 @@ impl<'a> Parser<'a> {
                     expansion: self.expansion(),
                 };
                 self.advance();
-                let cond = self.parse_expr()?;
+                self.reject_let_condition("while")?;
+                let cond = self.parse_expr_before_block()?;
                 let mut invariants = Vec::new();
                 while self.match_token(&TokenType::Invariant) {
-                    invariants.push(self.parse_expr()?);
+                    invariants.push(self.parse_expr_before_block()?);
                 }
                 self.consume(&TokenType::LeftBrace, "Expected '{' after while condition")?;
                 let mut while_body = Vec::new();
@@ -266,7 +293,7 @@ impl<'a> Parser<'a> {
                 }
                 self.consume(&TokenType::RightBrace, "Expected '}'")?;
 
-                let else_block = Some(vec![Statement::Break(BreakStmt { span: while_span })]);
+                let else_block = Some(vec![Statement::Break(BreakStmt::new(while_span))]);
 
                 let if_expr = Expr::If(IfExpr {
                     is_comptime: false,
@@ -291,7 +318,7 @@ impl<'a> Parser<'a> {
             TokenType::Break => {
                 self.advance();
                 self.consume(&TokenType::Semicolon, "Expected ';'")?;
-                Ok(Statement::Break(BreakStmt { span: token_span }))
+                Ok(Statement::Break(BreakStmt::new(token_span)))
             }
             TokenType::Continue => {
                 self.advance();
@@ -306,12 +333,16 @@ impl<'a> Parser<'a> {
                     expansion: self.expansion(),
                 };
                 self.advance();
+                let at = self.pos;
                 let iter = self.expect_identifier("Expected identifier after 'for'")?;
+                // The loop variable is in scope in the body, one level of braces down.
+                self.note_local(&iter, at, 1);
                 self.consume(&TokenType::In, "Expected 'in' after for iterator")?;
-                let iterable = self.parse_expr()?;
+                let iterable = self.parse_expr_before_block()?;
+                let across = self.parse_across_clause()?;
                 let mut invariants = Vec::new();
                 while self.match_token(&TokenType::Invariant) {
-                    invariants.push(self.parse_expr()?);
+                    invariants.push(self.parse_expr_before_block()?);
                 }
                 self.consume(&TokenType::LeftBrace, "Expected '{'")?;
                 let mut stmts = Vec::new();
@@ -327,12 +358,36 @@ impl<'a> Parser<'a> {
                     span: for_span,
                     next_fn: None,
                     unroll: None,
+                    across,
                 }))
             }
             TokenType::Identifier(s) => {
                 let ident_line = token_line;
                 let ident_end_col = token_col + token_len;
                 let next_token = self.peek_n(1);
+                // `assume e;`. `assume` is a word of its own only before a name or a `!` with a
+                // space, so a function named `assume` can still be called.
+                let spaced_bang = next_token.kind == TokenType::Bang
+                    && !(next_token.line == ident_line && next_token.column == ident_end_col);
+                if *s == "assume"
+                    && (matches!(next_token.kind, TokenType::Identifier(_)) || spaced_bang)
+                {
+                    self.advance();
+                    let fact = self.parse_expr()?;
+                    self.consume(
+                        &TokenType::Semicolon,
+                        "Expected ';' after the fact of `assume`",
+                    )?;
+                    let call = Expr::FunctionCall(FunctionCallExpr::new(
+                        crate::syntax::stmt::ASSUME.into(),
+                        None,
+                        vec![fact],
+                        token_span,
+                    ));
+                    return Ok(Statement::ExprStmt(ExprStmtStmt::new(
+                        call, true, token_span,
+                    )));
+                }
 
                 let mut is_macro = false;
                 if next_token.kind == TokenType::Bang {
@@ -358,7 +413,8 @@ impl<'a> Parser<'a> {
                         token_tree,
                         block_tree,
                         has_semi,
-                        span: Span::default(),
+                        span: token_span,
+                        locals: self.locals_in_scope(),
                     }));
                 }
                 // fallback to expression parsing
@@ -373,7 +429,7 @@ impl<'a> Parser<'a> {
             | TokenType::Unsafe
             | TokenType::Spawn
             | TokenType::Tasks => {
-                let expr = self.parse_primary_expr()?;
+                let expr = self.parse_as_expr()?;
                 self.parse_expr_or_assign_stmt(expr, token_span)
             }
             _ => {
@@ -388,6 +444,47 @@ impl<'a> Parser<'a> {
     ///
     /// The first `let` is returned and the rest wait in `pending_stmts` for
     /// `parse_statement_into`, since a statement parses to one statement.
+    /// `across <level>` or `across <level>(n)` after the range of a `for`.
+    fn parse_across_clause(&mut self) -> ParseResult<'a, Option<AcrossClause>> {
+        if !self.check(&TokenType::Across) {
+            return Ok(None);
+        }
+        let at = self.advance().clone();
+        let span = Span {
+            line: at.line,
+            column: at.column,
+            length: at.length,
+            expansion: self.expansion(),
+        };
+        let level = match &self.advance().kind {
+            TokenType::Identifier(s) => crate::symbol::Symbol::from(*s),
+            other => {
+                return Err(self.error(&format!(
+                    "Expected a level such as `blocks` or `lanes` after 'across', got {:?}",
+                    other
+                )))
+            }
+        };
+        let share = if self.match_token(&TokenType::LeftParen) {
+            let n = self.parse_expr()?;
+            self.consume(
+                &TokenType::RightParen,
+                "Expected ')' after the count of passes",
+            )?;
+            Some(Box::new(n))
+        } else {
+            None
+        };
+        Ok(Some(AcrossClause {
+            level,
+            share,
+            span,
+            kind: None,
+            subgroup_lanes: None,
+            auto_schedule: false,
+        }))
+    }
+
     fn parse_tuple_let(&mut self, span: Span) -> ParseResult<'a, Statement> {
         let start = self.peek().clone();
         let pattern = self.parse_tuple_pattern()?;
@@ -398,6 +495,9 @@ impl<'a> Parser<'a> {
         self.consume(&TokenType::Equals, "Expected '='")?;
         let expr = self.parse_expr()?;
         self.consume(&TokenType::Semicolon, "Expected ';'")?;
+        for name in pattern.names() {
+            self.note_local(name, self.pos, 0);
+        }
         let mut out = Vec::new();
         self.lower_tuple_pattern(pattern, type_annotation, expr, span, &start, &mut out)?;
         let first = out.remove(0);
@@ -484,7 +584,7 @@ impl<'a> Parser<'a> {
                         name: format!("_{temp}_size").into(),
                         is_mut: false,
                         ty_ann: None,
-                        expr: super::tuple_match::has_elements(elems.len(), &temp_expr),
+                        expr: super::tuple_match::has_elements(elems.len(), &temp_expr, span),
                         span,
                     }));
                 }
@@ -523,7 +623,7 @@ impl<'a> Parser<'a> {
         out: &mut Vec<Statement>,
     ) -> ParseResult<'a, ()> {
         let Expr::StructInit(lit) = lhs else {
-            out.push(Statement::Assign(AssignStmt { lhs, rhs, span }));
+            out.push(Statement::Assign(AssignStmt::new(lhs, rhs, span)));
             return Ok(());
         };
         if let Expr::StructInit(r) = &rhs {
@@ -563,11 +663,7 @@ impl<'a> Parser<'a> {
             if Self::is_tuple_literal(&place) {
                 self.lower_tuple_assign(place, element, span, start, out)?;
             } else {
-                out.push(Statement::Assign(AssignStmt {
-                    lhs: place,
-                    rhs: element,
-                    span,
-                }));
+                out.push(Statement::Assign(AssignStmt::new(place, element, span)));
             }
         }
         Ok(())
@@ -581,4 +677,34 @@ enum TuplePattern {
     /// A name, and whether it was written `mut`.
     Bind(String, bool),
     Tuple(Vec<TuplePattern>),
+}
+
+impl TuplePattern {
+    /// The names that the pattern binds, at any depth.
+    fn names(&self) -> Vec<&str> {
+        match self {
+            TuplePattern::Ignore => Vec::new(),
+            TuplePattern::Bind(name, _) => vec![name.as_str()],
+            TuplePattern::Tuple(elems) => elems.iter().flat_map(TuplePattern::names).collect(),
+        }
+    }
+}
+
+/// The value that `e` indexes, when `e` indexes a value that no variable holds: the sum in
+/// `(v + w)[1]` or `(v + w)[1][0]`, or the result of `f()` in `f()[1]`.
+fn temporary_under_index(e: &mut Expr) -> Option<&mut Expr> {
+    let Expr::IndexAccess(ix) = e else {
+        return None;
+    };
+    let mut root: &mut Expr = &mut ix.base;
+    while let Expr::IndexAccess(inner) = root {
+        root = &mut inner.base;
+    }
+    if matches!(
+        root,
+        Expr::Identifier(_) | Expr::MemberAccess(_) | Expr::Dereference(_)
+    ) {
+        return None;
+    }
+    Some(root)
 }

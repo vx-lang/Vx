@@ -7,30 +7,26 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s # flat-codegen
 // The externs this program pulls in are declared, and main calls them in order with the
 // values threaded between them -- the dataflow the run below scores, stated in the IR.
-// CHECK-DAG: func.func private @print_str(
-// CHECK-LABEL: func.func @main() -> i32
-// CHECK: call @"LlamaConfig::load"(%{{.*}}) : (!llvm.ptr) -> !llvm.struct<{{.*}}(i32, i32, i32, i32, i32, i32, i32)>
+// CHECK-DAG: func.func private @vx_print_str(
+// CHECK-LABEL: func.func @main_with_root(
+// CHECK: call @"LlamaConfig::load"(%{{.*}}, %{{.*}}) : (!llvm.ptr, !llvm.ptr) -> !llvm.struct<{{.*}}(i32, i32, i32, i32, i32, i32, i32)>
 // CHECK: call @"TransformerWeightOffsets::calculate"(%{{.*}}) : (!llvm.ptr) -> !llvm.struct<{{.*}}(i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32)>
-// CHECK: call @"TransformerWeightOffsets::load_all_weights"(%{{.*}}, %{{.*}}) : (!llvm.ptr, !llvm.ptr) -> memref<?x?xf32>
+// CHECK: call @"TransformerWeightOffsets::load_all_weights"(%{{.*}}, %{{.*}}, %{{.*}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr) -> memref<?x?xf32>
 // CHECK: call @malloc_run_state(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}) : (i32, i32, i32, i32, i32, i32, i32) -> !llvm.struct<{{.*}}(ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr, ptr)>
-// CHECK: call @"Tokenizer::load"(%{{.*}}, %{{.*}}) : (!llvm.ptr, i32) -> !llvm.struct<{{.*}}(ptr)>
-// CHECK: call @print_str(%{{.*}}) : (!llvm.ptr) -> i32
-// CHECK: %[[V0:.*]] = call @transformer(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}) : (i32, i32, !llvm.ptr, !llvm.ptr, !llvm.ptr, memref<{{.*}}>) -> !llvm.ptr
-// CHECK: call @argmax(%[[V0]], %{{.*}}) : (!llvm.ptr, i32) -> i32
+// CHECK: call @"Tokenizer::load"(%{{.*}}, %{{.*}}, %{{.*}}) : (!llvm.ptr, !llvm.ptr, i32) -> !llvm.struct<{{.*}}(ptr)>
+// CHECK: call @vx_print_str(%{{.*}}) : (!llvm.ptr) -> i32
+// CHECK: %[[V0:.*]] = func.call @transformer(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}) : (i32, i32, !llvm.ptr, !llvm.ptr, !llvm.ptr, memref<{{.*}}>) -> !llvm.ptr
+// CHECK: func.call @argmax(%[[V0]], %{{.*}}) : (!llvm.ptr, i32) -> i32
 
 import std::llama;
 import std::io;
 import std::vec;
 import core::num;
 import std::time;
-
-extern {
-  fn vx_get_rope_freq(pos : i32, i : i32, head_size : i32)->f32;
-  fn vx_advance_ptr(ptr : &mut f32, offset : i32) -> &mut f32;
-}
+import core::ptr;
 
 struct RunState {
   x : &mut f32,
@@ -85,7 +81,8 @@ fn tensor_to_ptr_1d(t : Tensor<f32, [?, ?]>, ptr : &mut f32, d1 : i32) -> i32 {
   return 0;
 }
 fn safe_get_rope_freq(pos : i32, i : i32, head_size : i32) -> f32 {
-  return unsafe { vx_get_rope_freq(pos, i, head_size) };
+  let base : f32 = 10000.0;
+  return (pos as f32) * base.powf(-(i as f32) / (head_size as f32));
 }
 
 fn rmsnorm(o : &mut f32, x : &mut f32, weight : &Tensor<f32, [?, ?]>, l: i32, size : i32) -> i32 {
@@ -126,7 +123,9 @@ fn rmsnorm_1d(o : *mut f32, x : *mut f32, weight : &Tensor<f32, [?, ?]>, size : 
 }
 
 fn advance_f32_ptr(ptr: &mut f32, offset: i32) -> &mut f32 {
-  return unsafe { vx_advance_ptr(ptr, offset) };
+  let p : *mut f32 = ptr;
+  let q = add_mut(p, offset as usize);
+  return unsafe { &mut *q };
 }
 
 fn transformer(token : i32, pos : i32, p : &LlamaConfig, s : &mut RunState,
@@ -387,25 +386,29 @@ fn argmax(probabilities : &mut f32, n : i32) -> i32 {
   return max_i;
 }
 
-fn main() -> i32 {
+fn main(root : Root) -> i32 {
   let model_path : *const i8 = "tests/backend/pass/stories15M.bin";
   let tokenizer_path : *const i8 = "tests/backend/pass/tokenizer.bin";
   let temperature : f32 = 0.0;
 
-  let config = LlamaConfig::load(model_path);
+  let config = unsafe { LlamaConfig::load(&root.files, model_path) };
   let steps : i32 = 256;
   if config.seq_len < steps {
     let s : i32 = config.seq_len;
   }
 
   let weights = TransformerWeightOffsets::calculate(&config);
-  let all_weights = TransformerWeightOffsets::load_all_weights(model_path, &config);
+  let all_weights = unsafe {
+    TransformerWeightOffsets::load_all_weights(&root.files, model_path, &config)
+  };
 
   let mut state = malloc_run_state(config.dim, config.hidden_dim, config.n_layers,
   config.n_heads, config.n_kv_heads,
   config.seq_len, config.vocab_size);
 
-  let tokenizer = Tokenizer::load(tokenizer_path, config.vocab_size);
+  let tokenizer = unsafe {
+    Tokenizer::load(&root.files, tokenizer_path, config.vocab_size)
+  };
 
   let mut next : i32 = 0;
   let mut token : i32 = 1;

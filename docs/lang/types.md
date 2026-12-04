@@ -247,7 +247,8 @@ fn invalid_cross_access() -> i32 {
 it per concrete target at each call site. Moving a value between two topology variables
 requires a `where Reachable<S, D>` constraint (discharged against the transfer cost graph), and
 the same relation is available as a compile-time `Reachable<A, B>` predicate for `if comptime`
-branch pruning. See [syntax.md §3.2](./syntax.md#32-topology-polymorphic-functions) for the
+branch pruning. An `M: Memory` bound does the same for the memory of a tensor:
+`Tensor<T, [?], Memory::M>` takes a tensor in any memory. See [syntax.md §3.2](./syntax.md#32-topology-polymorphic-functions) for the
 surface syntax and [`hardware_monad.md`](./hardware_monad.md) for the categorical model.
 
 ### 3.5 When Two Topologies Are the Same Topology
@@ -347,7 +348,15 @@ let y = unsafe { Tensor<f32, [8, 8], Memory::NPU_HBM>::uninit() };
 
 // Runtime extents, so they stay an argument
 let z = Tensor<f32, [?, ?], Memory::NPU_HBM>::new([rows, cols]);
+
+// A shape with a runtime extent gives one extent for each dimension, and a fixed one as the type has it
+let w = Tensor<f32, [?, 4], Memory::NPU_HBM>::new([rows, 4]);
+
+// `::fill` takes the shape first and then the value for every element
+let f = Tensor<f32, [?, 4], Memory::NPU_HBM>::fill([rows, 4], 1.5);
 ```
+
+Any other shape list is E3070.
 
 Both allocation kinds are explicit, and neither is the unmarked default. `::uninit()` exists
 because zeroing a buffer that is about to be written in full is wasted bandwidth, and in this
@@ -432,19 +441,63 @@ Each of these is refused with E3001:
 | `let x : Tensor<f32, []> = t;` with `t : Tensor<f32, [4, 4]>` | rank 0 is not rank 2 |
 | `let x : Tensor<f64, [4]> = t;` with `t : Tensor<f32, [4]>` | the element types differ |
 
+### A name for a run-time extent
+
+`?n` in the tensor type of a parameter gives that run-time extent the name `n`. The type is still
+`?`, so any extent fits it. In the body and in the contracts of the function, `n` is a `usize` that
+nothing changes.
+
+```vx
+fn quarter(t : &Tensor<f32, [?n]>) -> usize
+requires n % 4 == 0
+{
+  return n / 4;
+}
+
+fn main() -> i32 {
+  let t = Tensor<f32, [8]>::fill(1.0);
+  println!("{}", quarter(&t));
+  return 0;
+}
+```
+
+- **Each `?n` of a function is one extent.** The compiler refuses a call of `fn dot(a : &Tensor<f32, [?n]>, b : &Tensor<f32, [?n]>)` with the extents 6 and 8 (E3068). When the
+  compiler does not know an extent, it does not check it.
+- **A call shows the `requires`.** At the call, the prover knows that `n` is the extent of the
+  argument (E8006). So the compiler refuses `quarter(&t)` with `t : Tensor<f32, [6]>`.
+- **The name is the extent.** No parameter and no variable of the body can have the name `n`, and
+  no assignment can change `n` (E3069). A constant or a const parameter with the name `n` gets
+  W1039: in the function, `n` is the extent.
+- **Only a parameter names an extent.** A `let`, a return type and a struct field cannot name one
+  yet ([Vx#3874](https://github.com/vx-lang/Vx/issues/3874)).
+
 ## 8. Primitive Types and Arrays
 
 Vx provides a comprehensive set of primitive types:
 
 - **Signed Integers**: `i4`, `i8`, `i16`, `i32`, `i64`, `i128`
 - **Unsigned Integers**: `u4`, `u8`, `u16`, `u32`, `u64`, `u128`
+- **Size**: `usize`, which holds 0 up to `i64::MAX`
 - **Floating Point**: `f16`, `bf16`, `f32`, `f64`
 - **Boolean**: `bool`
 
-### Arrays, Tensors, and Matrices
+### Integer casts
 
-- **Arrays**: Fixed-size arrays are supported using the `[T; N]` syntax.
-- **Tensors and Matrices**: Built-in `Tensor<T, Shape>` and `Matrix` types are first-class constructs natively understood by the compiler for high-performance algebraic operations.
+`x as T` converts the integer `x` to the integer type `T`. A value that fits in `T` stays the
+same. A value that does not fit wraps at the width of `T`: `300 as u8` is 44.
+
+`usize` is the exception: a cast to it never wraps. A cast of a value outside 0 to `i64::MAX`
+stops the program with "cast to usize is out of range". When the compiler knows the value while
+it compiles, it also gives warning W1014. A cast from `u8`, `u16` or `u32` always fits, so it has
+no run-time check.
+
+In a contract, the prover reads a cast to `usize` as its value only for a value in range. So
+`requires (x as usize) < 10` holds only when `x` is in 0..10.
+
+### Arrays and Tensors
+
+- **Arrays**: A fixed-size array is a tensor of rank 1. Vx has no `[T; N]` type: write `Tensor<T, [N]>`. An array literal such as `[1, 2, 3]` is a `Tensor<i32, [3]>`.
+- **Tensors**: The built-in `Tensor<T, Shape>` type is a first-class construct that the compiler understands, for high-performance algebraic operations. A matrix is a tensor of rank 2.
 - **Vectors**: `<N x T>` is N lanes of a scalar type `T` (`<4 x f32>`): one value, lowered to `vector<NxT>`. Arithmetic between two `<N x T>` values is lane-wise. A vector is loaded and stored through a pointer to the vector type (`*mut <4 x f32>`). There is no implicit conversion between `<N x T>` and `T`: an `f32` is not a `<1 x f32>`, and a `*mut f32` dereferences to one `f32`.
 
 ## 9. Linear (Affine) Types vs. Copyable Types
@@ -465,7 +518,6 @@ visits every position `t[i]` accepts. A rank-0 tensor has no `len()`.
 |------|---------|
 | `Tensor<T, Shape>` | `let a : Tensor<f32, []> = 1.0;` |
 | `Tensor<T, Shape, Memory>` | `let d = unsafe { Tensor<f32, [4, 4], Memory::NPU_HBM>::uninit() };` |
-| `Matrix` | `let m : Matrix = ...;` |
 | `Verified<T>` | `let v : Verified<Tensor<f32, [4, 4]>> = ...;` |
 | `Pinned<T, Topology>` | `let p : Pinned<Tensor<f32, [4, 4]>, Topology::NPU[0]> = ...;` |
 | `struct` instances | `let cfg = Config { value: 1.0 };` |

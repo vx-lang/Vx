@@ -1,0 +1,39 @@
+name: Clean the Actions cache
+
+# Deletes the cache entries that no run can use again: the entries of a closed pull request, and
+# an entry of an open pull request that a newer entry of its key replaced. Only that pull request
+# can use them, but they stay for 7 days and count toward the 10 GB of the repository. When the
+# cache is full, GitHub deletes the entries that runs used least recently, even entries of main.
+# scripts/tools/clean_actions_caches.py has the rules. A pull request that changes it gets a run
+# that only prints what it would delete.
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  pull_request:
+    branches: [ main ]
+    paths: [ 'scripts/tools/clean_actions_caches.py', '.github/workflows/clean-caches.yml' ]
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  pull-requests: read
+
+concurrency:
+  group: clean-caches
+
+jobs:
+  clean:
+    name: Delete the cache entries that no run can use
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Delete the entries
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DELETE: ${{ github.event_name != 'pull_request' && '--delete' || '' }}
+        run: python3 scripts/tools/clean_actions_caches.py $DELETE

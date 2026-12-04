@@ -1,10 +1,11 @@
 pub mod decl;
 pub mod expr;
+pub(crate) mod formatting;
 pub mod macro_expand;
 pub mod stmt;
 mod tuple_match;
 pub mod types;
-pub use macro_expand::MacroExpander;
+pub use macro_expand::{MacroExpander, MacroTable};
 
 //===- parser.rs - Vx Compiler ---------------------------------*- Rust -*-===//
 //
@@ -39,14 +40,18 @@ pub enum ParserError<'a> {
 }
 
 impl<'a> ParserError<'a> {
-    pub fn format(&self, source: &str) -> String {
+    /// Render the error with the source line it points at. `file` is the file the source came
+    /// from, printed before the line and column; `None` for source that has no file.
+    pub fn format(&self, source: &str, file: Option<&str>) -> String {
         match self {
             ParserError::UnexpectedToken { expected, found } => {
                 crate::error::format_compiler_error(
                     source,
+                    file,
                     found.line,
                     found.column,
                     found.length.max(1),
+                    Some(crate::diagnostic::DiagnosticCode::E1001),
                     // The caller's message already says what was expected -- all 149 of them
                     // begin "Expected ..." -- so prefixing another one read "Expected Expected '}'".
                     &format!("Unexpected token {:?}. {}", found.kind, expected),
@@ -54,13 +59,21 @@ impl<'a> ParserError<'a> {
             }
             ParserError::Custom { message, token } => crate::error::format_compiler_error(
                 source,
+                file,
                 token.line,
                 token.column,
                 token.length.max(1),
+                None,
                 message,
             ),
             ParserError::EndOfFile { expected } => {
-                format!("Unexpected end of file. {}", expected)
+                let code = crate::diagnostic::DiagnosticCode::E1002;
+                match file {
+                    Some(file) => {
+                        format!("Error[{code}] in {file}: Unexpected end of file. {expected}")
+                    }
+                    None => format!("Error[{code}]: Unexpected end of file. {expected}"),
+                }
             }
         }
     }
@@ -82,6 +95,12 @@ pub struct Parser<'a> {
     /// Set once tuple syntax is seen: the module then imports `core::tuple`, where the structs
     /// it stands for are declared.
     uses_tuples: bool,
+    /// Set once `Distinct::check` or `DisjointRanges::check` is seen: the module then imports
+    /// `core::distinct`, where the checks are.
+    uses_distinct_check: bool,
+    /// The names that a `let` without `mut` binds to a string literal. `==` on such a name
+    /// compares text, so it needs `core::c_str` as a literal does.
+    string_literal_names: std::collections::HashSet<crate::symbol::Symbol>,
     /// Statements a desugaring produced after the one it returned: `let (a, b) = e;` is a `let`
     /// of `e` followed by one per name. `parse_statement_into` appends them.
     pending_stmts: Vec<crate::syntax::Statement>,
@@ -95,6 +114,19 @@ pub struct Parser<'a> {
     match_is_statement: bool,
     /// Inside an impl block, the type the impl is for: what `Self` means there.
     impl_self: Option<crate::syntax::Type>,
+    /// Where each piece of syntax is, for the formatter. `None` when the compiler parses.
+    recorder: Option<Vec<formatting::SyntaxRecord>>,
+    /// The first token of an expression that a block follows, such as the condition of an `if`.
+    /// Outside brackets there, a name and `{` are the name and the block, not a struct literal.
+    block_follows: Option<usize>,
+    /// Set while the parser reads the type of a parameter of a function with a body: only there
+    /// can `?n` give a run-time extent a name.
+    extent_names_allowed: bool,
+    /// For each token, the number of `{` around it. A `}` has the depth after it.
+    brace_depth: Vec<u32>,
+    /// The variables and parameters that the parser has read: the name, the token where its
+    /// scope starts, and the depth of that scope. `a < b` after such a name is a comparison.
+    locals: Vec<(String, usize, u32)>,
 }
 
 impl<'a> Parser<'a> {
@@ -105,7 +137,7 @@ impl<'a> Parser<'a> {
         let mut parser = Parser::new(&tokens, cleaned_source);
         parser
             .parse_function()
-            .map_err(|e| e.format(cleaned_source))
+            .map_err(|e| e.format(cleaned_source, None))
             .expect("Failed to parse function source")
     }
     pub fn new(tokens: &'a [Token<'a>], source: &'a str) -> Self {
@@ -116,12 +148,89 @@ impl<'a> Parser<'a> {
             mut_params: Vec::new(),
             source,
             uses_tuples: false,
+            uses_distinct_check: false,
+            string_literal_names: std::collections::HashSet::new(),
             pending_stmts: Vec::new(),
             tuple_lets: 0,
             prefix_stmts: Vec::new(),
             match_is_statement: false,
             impl_self: None,
+            recorder: None,
+            block_follows: None,
+            extent_names_allowed: false,
+            brace_depth: brace_depths(tokens),
+            locals: Vec::new(),
         }
+    }
+
+    /// `name` is a variable whose scope starts at the token `at` and holds the code `inner`
+    /// levels of braces below that token: 0 for a `let`, 1 for a parameter of the function or
+    /// a `for` loop variable, whose scope is the body that follows.
+    pub(crate) fn note_local(&mut self, name: &str, at: usize, inner: u32) {
+        let depth = self.brace_depth.get(at).copied().unwrap_or(0) + inner;
+        self.locals.push((name.to_string(), at, depth));
+    }
+
+    /// The names of the variables and parameters in scope at the current token.
+    pub(crate) fn locals_in_scope(&self) -> Vec<crate::symbol::Symbol> {
+        let mut names: Vec<crate::symbol::Symbol> = Vec::new();
+        for (name, _, _) in &self.locals {
+            let symbol = crate::symbol::Symbol::from(name.as_str());
+            if !names.contains(&symbol) && self.is_local_in_scope(name) {
+                names.push(symbol);
+            }
+        }
+        names
+    }
+
+    /// `names` are in scope at every token: the parser reads the tokens of a macro call that
+    /// these variables were in scope at.
+    pub(crate) fn seed_locals(&mut self, names: &[crate::symbol::Symbol]) {
+        for name in names {
+            self.locals.push((name.to_string(), 0, 0));
+        }
+    }
+
+    /// Whether `name` is a variable or a parameter in scope at the current token. The scope of
+    /// one starts at its first token at its depth, and ends at the first token above that depth.
+    pub(crate) fn is_local_in_scope(&self, name: &str) -> bool {
+        let here = self.pos.min(self.brace_depth.len().saturating_sub(1));
+        self.locals.iter().rev().any(|(local, at, depth)| {
+            if local != name || *at > here {
+                return false;
+            }
+            let after = &self.brace_depth[*at..=here];
+            match after.iter().position(|d| d >= depth) {
+                Some(start) => after[start..].iter().all(|d| d >= depth),
+                None => false,
+            }
+        })
+    }
+
+    /// Parse an expression that a block follows, such as the condition of an `if` or a `while`.
+    /// As in Rust, a struct literal there must be inside parentheses.
+    pub(crate) fn parse_expr_before_block(&mut self) -> ParseResult<'a, crate::syntax::Expr> {
+        let outer = self.block_follows.replace(self.pos);
+        let expr = self.parse_expr();
+        self.block_follows = outer;
+        expr
+    }
+
+    /// Whether the parser is at the top of an expression that a block follows: not inside a
+    /// `(`, a `[` or a `{` that the expression opened.
+    pub(crate) fn block_follows_here(&self) -> bool {
+        let Some(start) = self.block_follows else {
+            return false;
+        };
+        let depth: i64 = self.tokens[start..self.pos]
+            .iter()
+            .map(|t| match t.kind {
+                TokenType::LeftParen | TokenType::LeftBracket | TokenType::LeftBrace => 1,
+                TokenType::RightParen | TokenType::RightBracket | TokenType::RightBrace => -1,
+                _ => 0,
+            })
+            .sum();
+        depth == 0
     }
 
     /// The largest tuple, as the number of `core::tuple`'s last struct, `Tuple6`.
@@ -152,10 +261,21 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    /// The macro expansion these tokens came from, or 0 for source code. One parser reads one
-    /// expansion, so every span it makes carries the same id.
+    /// The macro expansion these tokens came from, or 0 for source code. A name keeps the id of
+    /// its own token instead, because the body and the arguments of a macro get different ids.
     pub(crate) fn expansion(&self) -> u32 {
         self.tokens.first().map_or(0, |t| t.expansion)
+    }
+
+    /// The place of the next token, the one that `advance` reads next.
+    pub(crate) fn next_span(&self) -> crate::syntax::Span {
+        let token = self.peek();
+        crate::syntax::Span {
+            line: token.line,
+            column: token.column,
+            length: token.length,
+            expansion: self.expansion(),
+        }
     }
 
     pub(crate) fn peek(&self) -> &'a Token<'a> {
@@ -228,6 +348,18 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Vx has no `if let` and no `while let`. Tell the programmer to write a `match`.
+    pub(crate) fn reject_let_condition(&self, keyword: &str) -> ParseResult<'a, ()> {
+        let token = self.peek();
+        if token.kind == TokenType::Let {
+            return Err(self.error_at(
+                token,
+                &format!("Vx has no `{keyword} let`. Use a `match` with a `_` arm instead"),
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn parse_token_tree(&mut self) -> ParseResult<'a, TokenTree> {
         let peek = self.peek();
         match &peek.kind {
@@ -267,6 +399,26 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// For each token, the number of `{` around it. A `}` has the depth after it, so it is outside
+/// the block that it closes.
+fn brace_depths(tokens: &[Token]) -> Vec<u32> {
+    let mut depth = 0u32;
+    tokens
+        .iter()
+        .map(|t| match t.kind {
+            TokenType::RightBrace => {
+                depth = depth.saturating_sub(1);
+                depth
+            }
+            TokenType::LeftBrace => {
+                depth += 1;
+                depth - 1
+            }
+            _ => depth,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -290,7 +442,7 @@ mod tests {
             _ => panic!("Expected UnexpectedToken error, got {:?}", err),
         }
 
-        let formatted = err.format(input);
+        let formatted = err.format(input, None);
         assert!(formatted.contains("("));
         assert!(formatted.contains("fn foo +"));
     }
@@ -312,7 +464,7 @@ mod tests {
             _ => panic!("Expected EndOfFile error, got {:?}", err),
         }
 
-        let formatted = err.format(input);
+        let formatted = err.format(input, None);
         assert!(formatted.contains("Unexpected end of file"));
         assert!(formatted.contains("("));
     }
@@ -407,7 +559,31 @@ mod tests {
         // Any identifier that is not a built-in is a user-defined topology.
         assert_eq!(
             parse_topology("Topology::MyTPU"),
-            Topology::Custom(crate::symbol::Symbol::from("MyTPU"))
+            Topology::Custom(crate::symbol::Symbol::from("MyTPU"), None)
+        );
+    }
+
+    #[test]
+    fn a_declared_topology_takes_an_index_or_a_slice() {
+        assert_eq!(
+            parse_topology("Topology::Dev[1]"),
+            Topology::declared_device("Dev".into(), 1)
+        );
+        assert_eq!(
+            parse_topology("Topology::Dev[0..2]"),
+            Topology::Slice(
+                Box::new(Topology::declared_device("Dev".into(), 0)),
+                Box::new(Expr::Number(NumberExpr::new(
+                    "0".to_string(),
+                    None,
+                    Span::default()
+                ))),
+                Box::new(Expr::Number(NumberExpr::new(
+                    "2".to_string(),
+                    None,
+                    Span::default()
+                ))),
+            )
         );
     }
 
@@ -436,6 +612,27 @@ mod tests {
             .descriptor
             .visibility
             .contains(&crate::syntax::MemorySpace::LocalSRAM));
+    }
+
+    /// `count:` is a number of devices from 1 to `MAX_TOPOLOGY_COUNT`. No `count:` is one device.
+    #[test]
+    fn a_topology_count_is_from_1_to_the_limit() {
+        let count = |field: &str| {
+            let input = format!("Topology Dev {{ memory: Memory::Local_SRAM, {field} }}");
+            let mut lexer = Lexer::new(&input);
+            let tokens = lexer.tokenize();
+            let mut parser = Parser::new(&tokens, &input);
+            // `None` when the parser refuses the declaration.
+            parser
+                .parse_topology_decl()
+                .ok()
+                .map(|d| d.descriptor.count)
+        };
+        assert_eq!(count("count: 2"), Some(Some(2)));
+        assert_eq!(count("count: 65536"), Some(Some(65536)));
+        assert_eq!(count("visible: [Memory::Local_SRAM]"), Some(None));
+        assert_eq!(count("count: 0"), None);
+        assert_eq!(count("count: 65537"), None);
     }
 
     #[test]
@@ -485,12 +682,12 @@ mod tests {
         );
     }
 
-    /// The three edge-cost forms. An edge carries exactly one cost source, so the
+    /// The four edge-cost forms. An edge carries exactly one cost source, so the
     /// grammar has to be able to express "no cost declared" — otherwise a hop whose cost is
     /// derivable from its endpoints' bandwidths has no legal spelling, and every `fleet/` file was
     /// forced to declare a second one (E6013).
     #[test]
-    fn transfer_edges_carry_one_of_three_cost_forms() {
+    fn transfer_edges_carry_one_of_four_cost_forms() {
         use crate::arch::EdgeCost;
         use crate::syntax::{Bandwidth, RatePer};
         let edges = |src: &str| {
@@ -522,6 +719,10 @@ mod tests {
         let e = edges("Topology T { memory: Memory::GPU_HBM, transfer Memory::GPU_HBM -> Memory::Local_SRAM : 300 relaxed }");
         assert_eq!(e[0].cost, EdgeCost::Fixed(300));
         assert!(!e[0].sync);
+
+        // `shared`: both sides address one memory, so the hop copies nothing.
+        let e = edges("Topology T { memory: Memory::GPU_HBM, transfer Memory::GPU_HBM -> Memory::CPU_DRAM : shared }");
+        assert_eq!(e[0].cost, EdgeCost::Shared);
     }
 
     #[test]
@@ -690,7 +891,7 @@ mod tests {
         // topology rather than erroring (its memory model comes from the registry).
         assert_eq!(
             parse_topology("Topology::Quantum"),
-            Topology::Custom(crate::symbol::Symbol::from("Quantum"))
+            Topology::Custom(crate::symbol::Symbol::from("Quantum"), None)
         );
     }
 
@@ -702,7 +903,7 @@ mod tests {
         let tokens = lexer.tokenize();
         let mut parser = Parser::new(&tokens, input);
         let err = parser.parse_topology().unwrap_err();
-        let msg = err.format(input);
+        let msg = err.format(input, None);
         assert!(msg.contains("Expected index for NPU"), "Got: {}", msg);
     }
 
@@ -762,7 +963,7 @@ mod tests {
         );
         assert_eq!(
             parse_type("Tensor<i64, [?, ?]>"),
-            Type::Tensor(ElementType::I64, vec![Dim::Dyn, Dim::Dyn], None),
+            Type::Tensor(ElementType::I64, vec![Dim::Dyn(None), Dim::Dyn(None)], None),
             "the old spelling reads as a rank-2 tensor with run-time extents"
         );
         let shaped = parse_type("Tensor<f32, [2, 3]>");

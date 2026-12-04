@@ -16,6 +16,21 @@
 
 use crate::{instantiate_tcp_listener_ffi, instantiate_tcp_stream_ffi, instantiate_udp_socket_ffi};
 
-instantiate_tcp_stream_ffi!();
-instantiate_udp_socket_ffi!();
-instantiate_tcp_listener_ffi!();
+instantiate_tcp_stream_ffi!(
+    crate::ffi::io::when_ready,
+    crate::ffi::io::connect,
+    crate::ffi::io::connect_from,
+    crate::ffi::io::connect_on,
+    crate::ffi::io::bind_error,
+    crate::ffi::io::net_status
+);
+instantiate_udp_socket_ffi!(
+    crate::ffi::io::when_ready,
+    crate::ffi::io::lookup,
+    crate::ffi::io::net_status
+);
+instantiate_tcp_listener_ffi!(
+    crate::ffi::io::when_ready,
+    crate::ffi::io::lookup,
+    crate::ffi::io::net_status
+);

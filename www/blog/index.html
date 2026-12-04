@@ -43,6 +43,117 @@
 
   <ul class="posts">
     <li>
+      <a href="/blog/a-spirv-backend-for-intel-gpus.html">A SPIR-V backend for Intel GPUs</a>
+      <time datetime="2026-12-02">2 December 2026</time>
+      <p>Vx now compiles GPU kernels for <code>arch: spirv64</code> to binary SPIR-V images, runs
+      them on Intel Arc GPUs through Level Zero, and sends matrix products to oneMKL on a SYCL
+      queue. Violet White built almost all of this backend as Vx's first community target. How flat
+      arguments satisfy SPIR-V's typed pointers, five problems along the way, and running
+      every image on a CPU with PoCL.</p>
+    </li>
+    <li>
+      <a href="/blog/why-vx-is-easier-to-read-than-cpp-and-rust.html">Why Vx is easier to read than C++ and Rust</a>
+      <time datetime="2026-11-27">27 November 2026</time>
+      <p>Vx keeps the parts of C++ and Rust that read well, and leaves out the turbofish, async
+      functions, lifetime markers, inline assembly strings, <code>#[cfg]</code> and the C
+      preprocessor. Parallel code is a loop with <code>across blocks</code> and
+      <code>across lanes</code>, and <code>requires</code> and <code>ensures</code> say what a
+      function needs and gives. The same code in C++, Rust and Vx, and what each choice costs.</p>
+    </li>
+    <li>
+      <a href="/blog/how-main-got-its-parameters.html">How main got its parameters</a>
+      <time datetime="2026-11-25">25 November 2026</time>
+      <p>In Vx, <code>main</code> is where a program gets its rights to use the operating system.
+      It went from returning any type, to an <code>i32</code> exit code, to
+      <code>main(root : Root)</code>, and today to
+      <code>main(root : Root, args : Vec&lt;String&gt;)</code>. What each form meant for
+      programmers and for security, in Vx and eight other languages.</p>
+    </li>
+    <li>
+      <a href="/blog/let-vx-handle-lean-proofs-for-you.html">Let Vx handle Lean proofs for you</a>
+      <time datetime="2026-11-20">20 November 2026</time>
+      <p>A Lean proof has a theorem, which says what you want, and proof steps, which tell Lean why
+      it holds. In Vx you write only the first part, next to the code, and the compiler proves it
+      in the numbers that the program uses. The same two facts, in Lean and in Vx.</p>
+    </li>
+    <li>
+      <a href="/blog/handing-the-ptx-back-to-the-compiler.html">Handing the PTX back to the compiler</a>
+      <time datetime="2026-11-20">20 November 2026</time>
+      <p>glm-vx's GPU kernels had 99 pieces of hand-written PTX. We moved most of them to MLIR ops,
+      with a test that pins every instruction the old PTX had. 14 of 20 kernels got the same PTX.
+      In 6, the compiler saw the code around the old asm and wrote fewer PTX instructions, and
+      the top-k kernels got fewer popc instructions in their machine code. Four
+      places got worse: one needed a fix, and three keep their asm.</p>
+    </li>
+    <li>
+      <a href="/blog/an-escape-hatch-the-size-of-one-fact.html">An escape hatch the size of one fact</a>
+      <time datetime="2026-11-17">17 November 2026</time>
+      <p>No analysis can prove that a GPU kernel writing at rows from an index tensor is free of
+      races. Vx's <code>Distinct</code> type adds the one missing fact, that no two indices are
+      equal, and keeps every other check. What iteration domains can prove, and what C's
+      <code>restrict</code> cannot say.</p>
+    </li>
+    <li>
+      <a href="/blog/vx-meets-postgres.html">Vx meets Postgres</a>
+      <time datetime="2026-11-15">15 November 2026</time>
+      <p>VxVector is a PostgreSQL extension whose core is Vx. One SQL call trains the centroids
+      of a vector index on the CPU or an Apple GPU. The GPU is 24 to 28 times faster than the
+      single-threaded CPU kernel. What it does
+      today, and the prover bugs and language questions that building it beside the compiler found.</p>
+    </li>
+    <li>
+      <a href="/blog/plain-loops-at-the-speed-of-cuda.html">Plain loops at the speed of CUDA</a>
+      <time datetime="2026-11-13">13 November 2026</time>
+      <p>On an A100, a Vx <code>across</code> loop ran 12% faster than the same loop in CUDA, and
+      three of llm.c's kernels came within 5% of llm.c's own. What it took, and how we
+      measured.</p>
+    </li>
+    <li>
+      <a href="/blog/what-compiling-against-z3-taught-us-about-trusting-provers.html">What compiling against z3 taught us about trusting provers</a>
+      <time datetime="2026-11-13">13 November 2026</time>
+      <p>Vx asks the z3 solver to prove contracts while it compiles. A missing z3 that passed every
+      proof, a type error that z3 skipped in most queries, facts that proved false contracts, and
+      one function that asked z3 16,128 questions.</p>
+    </li>
+    <li>
+      <a href="/blog/the-promise-of-vx.html">The promise of Vx</a>
+      <time datetime="2026-11-09">9 November 2026</time>
+      <p>Your desktop has many cores, memory in banks and a GPU, and the apps you download use
+      little of it. Vx lets you write the app you need and use all of it. What works today, and
+      what is still a promise.</p>
+    </li>
+    <li>
+      <a href="/blog/checking-the-deadlock-watcher.html">Checking the deadlock watcher</a>
+      <time datetime="2026-11-03">3 November 2026</time>
+      <p>The Vx runtime stops a program when each task waits and nothing can wake one. A TLA+ model
+      of that watcher found a gap of three lines in the timer, where a busy machine could make the
+      watcher report a deadlock that did not exist.</p>
+    </li>
+    <li>
+      <a href="/blog/two-tensors-one-stack-slot.html">Stack coloring enabled by lifetime markers</a>
+      <time datetime="2026-11-02">2 November 2026</time>
+      <p>LLVM gives two local arrays one stack slot when lifetime markers show that they are not in
+      use at the same time. Clang and rustc end each lifetime at the end of a scope. Vx ends it after
+      the last use of a tensor, so the same function uses 4 KB of stack in Vx and 8 KB in C++ and
+      Rust.</p>
+    </li>
+    <li>
+      <a href="/blog/design-visibility-builds-and-versions-together.html">Design visibility, builds and versions together</a>
+      <time datetime="2026-10-27">27 October 2026</time>
+      <p>Visibility rules, the build system and the package manager all depend on the public
+      interface of a package. In C++, Rust and Swift they disagree, and programmers pay for it. In
+      Vx, one visibility keyword will answer three questions: who can call this, what rebuilds when
+      it changes, and which version bump the change needs.</p>
+    </li>
+    <li>
+      <a href="/blog/two-bugs-the-h100-did-not-show.html">Two bugs the H100 did not show</a>
+      <time datetime="2026-10-27">27 October 2026</time>
+      <p>Five litmus tests of Vx's memory model ran on an H100 for over a million rounds each, and
+      printed 0. So did the controls, so the runs showed nothing. Reading the PTX found two bugs: a
+      relaxed load that the GPU may move after a later store, and LLVM 22 dropping the order of
+      every read-modify-write, such as <code>fetch_add</code>, in a kernel.</p>
+    </li>
+    <li>
       <a href="/blog/glm-on-an-a100.html">GLM on an A100, in Vx</a>
       <time datetime="2026-10-20">20 October 2026</time>
       <p>GLM-5's decoder, with its sparse attention and 256-expert layers, runs on an A100 through
@@ -123,9 +234,10 @@
     <li>
       <a href="/blog/vx-fully-embraces-ml-ir-mlir.html">Vx fully embraces {ML, IR, MLIR}</a>
       <time datetime="2026-10-03">3 October 2026</time>
-      <p>Tensor programs, Vx's own intermediate representation, and a Vx MLIR dialect that keeps
-      where data lives and where code runs, shown stage by stage down to PTX. And the list of what
-      &ldquo;fully&rdquo; does not cover yet.</p>
+      <p>Tensor programs, Vx's own intermediate representation, and a Vx MLIR dialect, shown
+      stage by stage down to a PTX kernel with warp shuffles. Then <code>mlir!</code> blocks that
+      state what they write, so the race proof can check a GPU loop that calls them. Rewritten 24
+      October 2026.</p>
     </li>
     <li>
       <a href="/blog/can-the-borrow-checker-be-auto-vectorized.html">Can the borrow checker algorithm be auto-vectorized? The answer is yes!</a>

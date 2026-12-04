@@ -80,8 +80,12 @@ image, so two topologies with different chips in one program are an error.
 ## Alignment
 
 `alignment:` on a memory space is the least alignment, in bytes, of every tensor in it. The NVIDIA
-files give `SMEM` 16 bytes, which LLVM's 16-byte vector accesses need. A tensor asks for more with
-`aligned(N)` in its type (`docs/lang/types.md`).
+files give `SMEM` and `HBM` 16 bytes, which LLVM's 16-byte vector accesses need. A tensor asks for
+more with `aligned(N)` in its type (`docs/lang/types.md`).
+
+A GPU kernel marks the pointer of each `HBM` tensor that its function borrows with that alignment.
+A view over memory from elsewhere (`tensor_view_2d`) can start at any address, so the runtime
+checks each such pointer before a launch, and stops with an error when it is not aligned.
 
 ## Registers
 
@@ -91,6 +95,27 @@ so each index must be known when compiling: a constant, or made of constants and
 `for` loops with constant bounds. The compiler unrolls those loops, at most 1024 passes each. Any
 other index is E6033, which names the tensor and the reason. An `mlir!` block takes the tensor as
 `memref<32xf32>`. The NVIDIA files give `REG` a capacity of 1020 bytes, which is 255 registers.
+
+## Levels
+
+`levels:` on a topology names the levels of a GPU launch that `across` loops use (#252), outside
+in. The first entry is the block level and needs `max_lanes:`. The last is the lane level. A middle
+one is the subgroup level and needs `lanes:`. `memory:` names the scope whose memory has one copy
+for each pass of the level.
+
+```text
+levels: [blocks(max_lanes: 1024, memory: cta), subgroups(lanes: 32), lanes(memory: thread)]
+```
+
+The compiler has no default levels. Each NVIDIA file here gives the line above, and a topology with
+no `levels:` refuses `across` loops (E6032). On `nvptx64`, a block has at most 1024 lanes and a
+subgroup has 32.
+
+Only the `nvptx64` code generator can launch the levels. On another arch, an `across` loop is
+E6032, unless `-fauto-schedule-levels` is given. With that flag, the loop runs as a plain `for`. Its
+branch back to the loop header carries `vx.across` with the kind of its level, for MLIR passes. A
+loop over lanes or subgroups also gets LLVM loop metadata that asks for vectorization. The default
+is `-fno-auto-schedule-levels`.
 
 ## Element type vocabularies
 
@@ -107,7 +132,7 @@ error rather than a silently ignored word.
 | SKU | Source |
 |---|---|
 | a100-40, a100-80 | NVIDIA A100 Tensor Core GPU Architecture whitepaper v1.0 — "A100 Tensor Cores Support All DL Data Types" (p.26), Table 2 (p.23), Figure 7 (p.22) |
-| h100-sxm, h200 | NVIDIA, "NVIDIA Hopper Architecture In-Depth" — "The FP8, FP16, BF16, TF32, FP64, and INT8 MMA data types are supported." |
+| h100-sxm, h100-pcie, h200 | NVIDIA, "NVIDIA Hopper Architecture In-Depth" — "The FP8, FP16, BF16, TF32, FP64, and INT8 MMA data types are supported." |
 | b200 | NVIDIA RTX Blackwell PRO GPU Architecture whitepaper v1.0 — "Blackwell 5th Generation Tensor Cores" |
 | mi300x | AMD ROCm documentation, "AMD Instinct MI300 series microarchitecture" — per-datatype table |
 | m4-uma | Apple, Metal Shading Language Specification — "Scalar Data Types", Table 2.1 |
@@ -171,6 +196,7 @@ matrix, but enough to flip a marginal cell.
 | Figure class | Status |
 |---|---|
 | `HBM` capacity and bandwidth (A100 40/80, H100, H200, MI300X) | **verified 2026-08-03** — quoted from per-GPU vendor spec tables |
+| `HBM` capacity and bandwidth, SM clock and host link (**H100 PCIe**) | **verified 2026-10-26** — quoted from NVIDIA's "NVIDIA H100 PCIe GPU Product Brief", PB-11133-001_v02. The SM count (114) is a vendor figure, not yet measured |
 | `HBM` capacity (**B200**) | **measured on hardware** — `nvidia-smi` reports 183,359 MiB (192.3 GB, 179.06 GiB), #1204. Vendor materials say 180 GB, most likely a usable-after-reservation figure |
 | `HBM` bandwidth (**B200**) | **contested** — 7.7 TB/s (Lenovo per-GPU table) vs 8.0 TB/s (NVIDIA DGX aggregate ÷ 8). 7.7 used; see `b200.vx` |
 | `L2` capacity and bandwidth | **unverified** — transcribed from architecture whitepapers from memory |

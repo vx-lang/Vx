@@ -1,0 +1,36 @@
+//===- a_method_call_on_the_value_of_an_unsafe_block.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A method call or a field can follow the `}` of an `unsafe` block, as in Rust. `length` calls
+// a method on the String that the block makes, and `field` reads a field of the struct that the
+// block gives. After `unsafe { .. }` as a statement, a line that starts with `(` is a new
+// statement: `swapped` checks that the parser does not read it as a call.
+//
+// EXPECT: length 3, field 7, swapped 2 1
+
+import core::ptr;
+import std::string;
+
+struct Pair {
+  a : i64,
+  b : i64,
+}
+
+fn main() -> i32 {
+  let length = unsafe { String::from_c_str("abc") }.len();
+  let pair = Pair {
+    a : 7, b : 8
+  };
+  let field = unsafe { read((&pair) as *const Pair) }.a;
+  let mut x : i64 = 0;
+  let mut y : i64 = 2;
+  let px = (&mut x) as *mut i64;
+  unsafe { write(px, 1i64); }
+  (x, y) = (y, x);
+  println!("length {}, field {}, swapped {} {}", length, field, x, y);
+  return 0;
+}

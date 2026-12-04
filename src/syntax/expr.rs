@@ -49,6 +49,9 @@ pub enum LogicalOp {
 pub enum UnaryOp {
     Not,
     Neg,
+    /// `x?`: the value of an `Ok`, or the `Err` passed up unchanged. The checker turns it into a
+    /// `match`, so no later pass sees it.
+    Try,
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -65,6 +68,8 @@ impl IdentifierExpr {
 #[derive(Debug, PartialEq, Clone)]
 pub struct EnumVariantExpr {
     pub enum_name: Symbol,
+    /// Parsed type arguments, retained through checking and substitution.
+    pub type_args: Option<Vec<Type>>,
     pub variant_name: Symbol,
     pub payload: Option<Vec<Expr>>,
     pub span: Span,
@@ -78,6 +83,7 @@ impl EnumVariantExpr {
     ) -> Self {
         Self {
             enum_name,
+            type_args: None,
             variant_name,
             payload,
             span,
@@ -85,15 +91,38 @@ impl EnumVariantExpr {
     }
 }
 
-#[derive(Debug, PartialEq, Clone)]
+/// A number compares by its value and type, not its place: a number can be a tensor dimension,
+/// and `[4]` written in two places is one type.
+#[derive(Debug, Clone)]
 pub struct NumberExpr {
     pub value: Symbol,
     pub ty: Option<ElementType>,
     pub span: Span,
+    /// How and where the program wrote the number, for an error message. `None` for a literal
+    /// the compiler made. Left out of `==`: a parsed `0xA` and a synthesised `10` are the same
+    /// dimension.
+    pub written: Option<WrittenNumber>,
 }
+
+/// A number literal as it is in the source file.
+#[derive(Debug, Clone)]
+pub struct WrittenNumber {
+    /// The number without its type suffix, such as `0x1FF` for `0x1FFu8`.
+    pub text: Symbol,
+    /// Where the literal is.
+    pub span: Span,
+}
+
+impl PartialEq for NumberExpr {
+    fn eq(&self, other: &Self) -> bool {
+        self.value == other.value && self.ty == other.ty
+    }
+}
+
 impl NumberExpr {
     pub fn new(value: String, ty: Option<ElementType>, span: Span) -> Self {
         Self {
+            written: None,
             value: value.into(),
             ty,
             span,
@@ -121,6 +150,14 @@ pub struct SpawnOnExpr {
     pub stmts: Vec<Statement>,
     pub ret: Option<Box<Expr>>,
     pub span: Span,
+    /// For a region with code after its `across` nest of blocks, or code of a group: the memory
+    /// that holds the count of the passes that ended, and a shared memory of a block, set by the
+    /// checker. The last pass runs that code.
+    pub arrivals: Option<(
+        crate::syntax::MemorySpace,
+        Option<crate::syntax::MemorySpace>,
+    )>,
+    pub max_registers: Option<u64>,
 }
 impl SpawnOnExpr {
     pub fn new(top: Topology, stmts: Vec<Statement>, ret: Option<Box<Expr>>, span: Span) -> Self {
@@ -129,6 +166,8 @@ impl SpawnOnExpr {
             stmts,
             ret,
             span,
+            arrivals: None,
+            max_registers: None,
         }
     }
 }
@@ -137,6 +176,9 @@ impl SpawnOnExpr {
 pub struct TransferExpr {
     pub expr: Box<Expr>,
     pub space: MemorySpace,
+    /// The device of `transfer(x, Topology::X[i])`, which moves `x` into the memory of that
+    /// device. The checker sets `space` to that memory. `None` when the transfer names a memory.
+    pub device: Option<crate::syntax::Topology>,
     /// The bandwidth-derived roofline cost, filled in by sema. Cycles for a `B/cyc` hop,
     /// picoseconds for a `B/s` one — `u64` because picoseconds overflow `u32` at 4.3 ms.
     pub cost: Option<u64>,
@@ -149,6 +191,20 @@ pub struct TransferExpr {
     /// lowering: two machines may implement `Memory::L2 -> Memory::SMEM` differently, and
     /// the one that runs here is the one sema picked, not whichever the lookup finds first.
     pub lowering: Option<(MemorySpace, MemorySpace, String)>,
+    /// `transfer_async(x, M)`: the copy gives a `Token`, whose `.wait()` gives the placed
+    /// tensor. The code generators copy as for `transfer` today, and the wait is the value.
+    pub is_async: bool,
+    /// Set by sema when the source is a `&` tensor and the edge is `: shared`. The result is still
+    /// a copy, but the lowering may skip the copy when every use of it only reads.
+    pub shared: bool,
+    /// Set by sema with `shared` when the source is memory that nothing can write: a view made
+    /// from a `*const` pointer. The lowering may then read it in place, also when it is not a
+    /// parameter.
+    pub read_only_source: bool,
+    /// Set by sema with `shared` when the source is reached through a shared reference that a
+    /// parameter holds, such as `layer.codes` with `layer : &Layer`. Nothing can write it until
+    /// the call returns, so the lowering may read it in place, as it reads a `&` parameter.
+    pub source_borrowed_for_call: bool,
     pub span: Span,
 }
 
@@ -171,8 +227,13 @@ impl TransferExpr {
         Self {
             expr,
             space,
+            device: None,
             cost: None,
             lowering: None,
+            is_async: false,
+            shared: false,
+            read_only_source: false,
+            source_borrowed_for_call: false,
             span,
         }
     }
@@ -180,18 +241,34 @@ impl TransferExpr {
 
 #[derive(Debug, PartialEq, Clone)]
 pub struct FunctionCallExpr {
+    /// Type arguments before `::`, separate from the function's type arguments.
+    pub owner_type_args: Option<Vec<Type>>,
     pub name: Symbol,
     pub type_args: Option<Vec<Type>>,
     pub args: Vec<Expr>,
     pub span: Span,
+    /// The compiler wrote this call, as `c_str_equals` for `s == "hi"`. The program did not, so
+    /// the check of visibility skips it (docs/lang/visibility.md, section 4, rule 4). The AST
+    /// code generator also writes `transpose(t, [1, 0])` for the method `t.transpose([1, 0])`.
+    pub by_the_compiler: bool,
 }
 impl FunctionCallExpr {
     pub fn new(name: Symbol, type_args: Option<Vec<Type>>, args: Vec<Expr>, span: Span) -> Self {
         Self {
+            owner_type_args: None,
             name,
             type_args,
             args,
             span,
+            by_the_compiler: false,
+        }
+    }
+
+    /// A call that the compiler writes, not the program.
+    pub fn by_the_compiler(name: Symbol, args: Vec<Expr>, span: Span) -> Self {
+        Self {
+            by_the_compiler: true,
+            ..Self::new(name, None, args, span)
         }
     }
 }
@@ -482,6 +559,21 @@ pub struct UnsafeBlockExpr {
     /// The checker made this block from a `tasks` block or a task body. Each pass treats it as a
     /// plain block, which T7 allows. The flat code generator runs a task on a thread of its own.
     pub task: Option<TaskBlockKind>,
+    /// A `tasks` block with a task that can fail: the type of the block, `Result<U, E>`. A
+    /// `join()` of a task that failed leaves the block with an `Err` of this type.
+    pub fails_as: Option<Type>,
+    /// A task body whose value is this `Result` type. When it ends with an `Err`, it cancels its
+    /// `tasks` block (F3).
+    pub cancels_on_err: Option<Type>,
+    /// A `tasks` block with a value: the type of that value, set by the checker. A code generator
+    /// keeps the value in a slot of this type when an exit can leave the block.
+    pub value_ty: Option<Type>,
+    /// The program wrote this block as the body of a closure, `|x| { .. }`. It is a plain block,
+    /// so the code in it cannot do what needs `unsafe`.
+    pub closure_body: bool,
+    /// A task body: the variables from outside that the task moves or copies (T4), set by the
+    /// checker. The task takes each one at its `spawn`, and then uses a copy of its own.
+    pub takes: Vec<Symbol>,
 }
 impl UnsafeBlockExpr {
     pub fn new(stmts: Vec<Statement>, ret: Option<Box<Expr>>, span: Span) -> Self {
@@ -491,6 +583,11 @@ impl UnsafeBlockExpr {
             span,
             generated: false,
             task: None,
+            fails_as: None,
+            cancels_on_err: None,
+            value_ty: None,
+            closure_body: false,
+            takes: Vec::new(),
         }
     }
 }
@@ -537,6 +634,9 @@ pub struct StructInitExpr {
     /// whose identity isn't a plain module symbol. Lets consumers (e.g. the flat-HIR lowerer) map the
     /// construction to its registry layout without re-resolving the name (#199).
     pub type_id: Option<crate::gid::TypeId>,
+    /// True for a literal that the checker writes, such as the `Location` of a `Caller` argument.
+    /// The parser never sets it, so E8014 can let the compiler build a type with an invariant.
+    pub made_by_the_compiler: bool,
     pub span: Span,
 }
 impl StructInitExpr {
@@ -545,6 +645,7 @@ impl StructInitExpr {
             name,
             fields,
             type_id: None,
+            made_by_the_compiler: false,
             span,
         }
     }
@@ -636,15 +737,28 @@ impl JvpExpr {
 /// an arm ending in a bare expression: `match x { 0 => { 7 }, _ => { 9 } }` computed 7 and 9 and
 /// then returned the default, silently.
 pub fn match_yields_a_value(m: &MatchExpr) -> bool {
-    m.arms.iter().any(|a| {
-        matches!(
-            a.body.last(),
-            Some(Statement::ExprStmt(ExprStmtStmt {
-                has_semi: false,
-                ..
-            }))
-        )
-    })
+    m.arms.iter().any(|a| block_gives_a_value(&a.body))
+}
+
+/// Whether `body`, a `match` arm or an `if` branch, gives a value: its last statement is an
+/// expression with no `;`. A last `match` or `if` gives a value only when one of its own arms or
+/// branches does. So an arm that ends in a `match` whose arms all `return` gives none.
+pub fn block_gives_a_value(body: &[Statement]) -> bool {
+    match body.last() {
+        Some(Statement::ExprStmt(ExprStmtStmt {
+            expr,
+            has_semi: false,
+            ..
+        })) => match expr {
+            Expr::Match(m) => match_yields_a_value(m),
+            Expr::If(i) => {
+                block_gives_a_value(&i.then_block)
+                    || i.else_block.as_deref().is_some_and(block_gives_a_value)
+            }
+            _ => true,
+        },
+        _ => false,
+    }
 }
 
 /// Whether control can reach the end of `stmts`, or whether every path out of it returns.
@@ -685,17 +799,179 @@ pub fn statement_always_exits(stmt: &Statement, never: &dyn Fn(&str) -> bool) ->
             }) => block_always_exits(stmts, never),
             _ => false,
         },
+        // A `loop` that no `break` leaves ends only through a `return` or the end of the program.
+        Statement::Loop(l) => !breaks_out_of_loop(&l.body),
         _ => false,
     }
 }
 
-/// Whether this call is `abort()` or `panic(msg)`, the two built-ins that end the program.
+/// Whether a `break` in `stmts`, the body of a loop, can leave that loop. A `break` in an inner
+/// loop leaves the inner loop only. A `break` deep inside another expression counts, to be safe.
+pub fn breaks_out_of_loop(stmts: &[Statement]) -> bool {
+    stmts.iter().any(|s| match s {
+        Statement::Break(_) => true,
+        Statement::Loop(_) => false,
+        Statement::ForLoop(f) => holds_a_break(&f.iterable),
+        Statement::ExprStmt(ExprStmtStmt { expr, .. }) => match expr {
+            Expr::If(i) => {
+                holds_a_break(&i.cond)
+                    || breaks_out_of_loop(&i.then_block)
+                    || i.else_block.as_deref().is_some_and(breaks_out_of_loop)
+            }
+            Expr::Match(m) => {
+                holds_a_break(&m.expr) || m.arms.iter().any(|a| breaks_out_of_loop(&a.body))
+            }
+            Expr::UnsafeBlock(UnsafeBlockExpr { stmts, ret, .. })
+            | Expr::TaskBlock(TaskBlockExpr { stmts, ret, .. }) => {
+                breaks_out_of_loop(stmts) || ret.as_deref().is_some_and(holds_a_break)
+            }
+            e => holds_a_break(e),
+        },
+        other => {
+            let mut found = false;
+            visit_exprs(std::slice::from_ref(other), &mut |e| {
+                found |= holds_a_break(e)
+            });
+            found
+        }
+    })
+}
+
+/// Whether a block inside `e` holds a `break`, at any depth. This also counts a `break` of an
+/// inner loop, so it may say yes when no `break` leaves the loop around `e`.
+fn holds_a_break(e: &Expr) -> bool {
+    let mut found = false;
+    visit_expr(e, &mut |e| {
+        let blocks: Vec<&[Statement]> = match e {
+            Expr::If(i) => std::iter::once(i.then_block.as_slice())
+                .chain(i.else_block.as_deref())
+                .collect(),
+            Expr::Match(m) => m.arms.iter().map(|a| a.body.as_slice()).collect(),
+            Expr::UnsafeBlock(b) => vec![&b.stmts],
+            Expr::TaskBlock(b) => vec![&b.stmts],
+            Expr::ComptimeBlock(b) => vec![&b.stmts],
+            Expr::SpawnOn(b) => vec![&b.stmts],
+            _ => Vec::new(),
+        };
+        found |= blocks
+            .iter()
+            .any(|b| b.iter().any(|s| matches!(s, Statement::Break(_))));
+    });
+    found
+}
+
+/// Whether this call is `abort()` or `panic(msg)`, the two built-ins that end the program. A
+/// `panic` can also have a `Caller`, and after the checker it has a file and a line instead.
 pub fn is_abort_or_panic(c: &FunctionCallExpr) -> bool {
     match c.name.as_ref() {
         "abort" => c.args.is_empty(),
-        "panic" => c.args.len() == 1,
+        "panic" => (1..=3).contains(&c.args.len()),
         _ => false,
     }
+}
+
+/// What a checked `panic(msg, file, line)` prints, as the arguments of an `eprintln!`:
+/// `panic: <msg>`, and `  at <file>:<line>` on the next line.
+pub fn panic_message(c: &FunctionCallExpr) -> Vec<Expr> {
+    assert_eq!(
+        c.args.len(),
+        3,
+        "the checker gives each panic its file and line"
+    );
+    let text = |s: &str| Expr::StringLiteral(StringLiteralExpr::new(s.to_string(), c.span));
+    vec![
+        text("panic: "),
+        c.args[0].clone(),
+        text("\n  at "),
+        c.args[1].clone(),
+        text(":"),
+        c.args[2].clone(),
+    ]
+}
+
+/// The callee of the statement the checker puts before the drops of an exit from a `tasks`
+/// block. No program can name it. It waits for the tasks of the innermost `tasks` block.
+pub const TASKS_WAIT: &str = "$tasks_wait";
+
+/// `$tasks_wait();`, for the exit at `span`.
+pub fn tasks_wait_stmt(span: Span) -> super::Statement {
+    super::Statement::ExprStmt(super::ExprStmtStmt {
+        expr: Expr::FunctionCall(FunctionCallExpr::new(
+            TASKS_WAIT.into(),
+            None,
+            Vec::new(),
+            span,
+        )),
+        has_semi: true,
+        span,
+    })
+}
+
+/// The callee of the statement the checker puts at the end of the body of a `tasks` block, before
+/// the drops of what its tasks use. No program can name it. It joins each task of the block that
+/// is not joined yet, as the end of the block does, and cancels none of them.
+pub const TASKS_JOIN: &str = "$tasks_join";
+
+/// `$tasks_join();`, at the end of a body whose last statement is at `span`.
+pub fn tasks_join_stmt(span: Span) -> super::Statement {
+    super::Statement::ExprStmt(super::ExprStmtStmt {
+        expr: Expr::FunctionCall(FunctionCallExpr::new(
+            TASKS_JOIN.into(),
+            None,
+            Vec::new(),
+            span,
+        )),
+        has_semi: true,
+        span,
+    })
+}
+
+/// Whether `e` is the call of [`tasks_join_stmt`].
+pub fn is_tasks_join(e: &Expr) -> bool {
+    matches!(e, Expr::FunctionCall(c) if c.name.as_ref() == TASKS_JOIN)
+}
+
+/// The callee that `h.join()` becomes, with `h` as its argument. No program can name it. The
+/// code generators wait for the task of `h` at the call, and its value is the value of `h`.
+pub const TASK_JOIN: &str = "$task_join";
+
+/// `$task_join(handle)`, for the join at `span`.
+pub fn task_join_expr(handle: Expr, span: Span) -> Expr {
+    Expr::FunctionCall(FunctionCallExpr::new(
+        TASK_JOIN.into(),
+        None,
+        vec![handle],
+        span,
+    ))
+}
+
+/// The handle of a call of [`task_join_expr`].
+pub fn task_join_handle(e: &Expr) -> Option<&Expr> {
+    match e {
+        Expr::FunctionCall(c) if c.name.as_ref() == TASK_JOIN => c.args.first(),
+        _ => None,
+    }
+}
+
+/// `Err(value)` of the type `Result<U, E>` of a `tasks` block that can fail, as the parser and
+/// the checker write a construction: the type in the name, and its arguments apart.
+pub fn failure_of(result: &Type, value: Expr, span: Span) -> EnumVariantExpr {
+    let Type::GenericInstance(_, args) = result else {
+        panic!("a tasks block that can fail gives a Result<U, E>, not {result}");
+    };
+    let mut ev = EnumVariantExpr::new(
+        result.to_string().into(),
+        "Err".into(),
+        Some(vec![value]),
+        span,
+    );
+    ev.type_args = Some(args.clone());
+    ev
+}
+
+/// Whether `e` is the call of [`tasks_wait_stmt`].
+pub fn is_tasks_wait(e: &Expr) -> bool {
+    matches!(e, Expr::FunctionCall(c) if c.name.as_ref() == TASKS_WAIT)
 }
 
 /// Whether this expression cannot be a value, so a trailing one is a statement rather than the
@@ -749,6 +1025,20 @@ pub fn diverges_on_every_path(expr: &Expr) -> bool {
         }
     }
     match expr {
+        // A folded `if comptime` keeps one branch and leaves the other empty.
+        Expr::If(IfExpr {
+            is_comptime: true,
+            then_block,
+            else_block,
+            ..
+        }) if then_block.is_empty() || else_block.as_ref().is_none_or(|e| e.is_empty()) => {
+            let taken = if then_block.is_empty() {
+                else_block.as_deref().unwrap_or_default()
+            } else {
+                then_block
+            };
+            block_returns(taken)
+        }
         // An `if` with no `else` always has a path that falls through.
         Expr::If(IfExpr {
             then_block,
@@ -803,6 +1093,15 @@ impl RangeExpr {
     pub fn new(start: Box<Expr>, end: Box<Expr>, span: Span) -> Self {
         Self { start, end, span }
     }
+
+    /// Both ends, when both are literal numbers: `(1, 3)` for `1..3`.
+    pub fn literal_ends(&self) -> Option<(u64, u64)> {
+        let literal = |e: &Expr| match e {
+            Expr::Number(n) => n.value.parse::<u64>().ok(),
+            _ => None,
+        };
+        Some((literal(&self.start)?, literal(&self.end)?))
+    }
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -821,15 +1120,33 @@ pub struct MatchArm {
     pub span: Span,
 }
 
+impl MatchArm {
+    /// True if the arm's body has a `let` of `name`, as in `Some(v) => { let v = v as f32; v }`.
+    /// That `let` hides the payload, so the arm's value may have another type.
+    pub fn body_declares(&self, name: &str) -> bool {
+        self.body
+            .iter()
+            .any(|s| matches!(s, Statement::LetDecl(l) if l.name.as_ref() == name))
+    }
+}
+
 #[derive(Debug, PartialEq, Clone)]
 pub struct MatchExpr {
     pub expr: Box<Expr>,
     pub arms: Vec<MatchArm>,
     pub span: Span,
+    /// The checker sets it when the matched value is a reference. Each name in a pattern then
+    /// binds a reference to its part of the value, not a copy of it.
+    pub binds_references: bool,
 }
 impl MatchExpr {
     pub fn new(expr: Box<Expr>, arms: Vec<MatchArm>, span: Span) -> Self {
-        Self { expr, arms, span }
+        Self {
+            expr,
+            arms,
+            span,
+            binds_references: false,
+        }
     }
 }
 
@@ -870,6 +1187,9 @@ pub struct MacroCallExpr {
     pub token_tree: TokenTree,
     pub block_tree: Option<TokenTree>,
     pub span: Span,
+    /// The variables and parameters in scope at the call. The expansion parses the tokens of
+    /// the call again, and `a < b` after one of these names is a comparison there too.
+    pub locals: Vec<Symbol>,
 }
 impl MacroCallExpr {
     pub fn new(
@@ -883,6 +1203,7 @@ impl MacroCallExpr {
             token_tree,
             block_tree,
             span,
+            locals: Vec::new(),
         }
     }
 }
@@ -891,10 +1212,25 @@ impl MacroCallExpr {
 pub struct PrintExpr {
     pub args: Vec<Expr>,
     pub span: Span,
+    /// `eprint!`: the arguments go to standard error.
+    pub to_stderr: bool,
+    /// For each argument, the number of decimals of a `{:.N}` in the format string, or `None`
+    /// for a `{}`. Empty when no argument has one.
+    pub precisions: Vec<Option<u8>>,
 }
 impl PrintExpr {
     pub fn new(args: Vec<Expr>, span: Span) -> Self {
-        Self { args, span }
+        Self {
+            args,
+            span,
+            to_stderr: false,
+            precisions: Vec::new(),
+        }
+    }
+
+    /// The decimals that argument `i` prints with, from a `{:.N}`.
+    pub fn precision(&self, i: usize) -> Option<u8> {
+        self.precisions.get(i).copied().flatten()
     }
 }
 
@@ -902,10 +1238,25 @@ impl PrintExpr {
 pub struct PrintlnExpr {
     pub args: Vec<Expr>,
     pub span: Span,
+    /// `eprintln!`: the arguments and the newline go to standard error.
+    pub to_stderr: bool,
+    /// For each argument, the number of decimals of a `{:.N}` in the format string, or `None`
+    /// for a `{}`. Empty when no argument has one.
+    pub precisions: Vec<Option<u8>>,
 }
 impl PrintlnExpr {
     pub fn new(args: Vec<Expr>, span: Span) -> Self {
-        Self { args, span }
+        Self {
+            args,
+            span,
+            to_stderr: false,
+            precisions: Vec::new(),
+        }
+    }
+
+    /// The decimals that argument `i` prints with, from a `{:.N}`.
+    pub fn precision(&self, i: usize) -> Option<u8> {
+        self.precisions.get(i).copied().flatten()
     }
 }
 
@@ -926,6 +1277,11 @@ pub struct InlineMlirExpr {
     pub clobbers: Vec<Expr>,
     pub returns: Option<Type>, // None for void
     pub dialects: Vec<String>,
+    /// What the block writes, as `atomic(t)` clauses. Not evaluated, so visitors skip them.
+    pub ensures: Vec<Expr>,
+    /// `threads : N`: every thread of a threadgroup of at least `N` runs the block. `None` for a
+    /// block that runs as the code around it runs.
+    pub threads: Option<u32>,
     pub block_str: String,
     pub span: Span,
 }
@@ -1058,16 +1414,26 @@ fn substitute_mlir_returns(ty: &Type, mapping: &std::collections::HashMap<Symbol
         Type::Struct(name, None) if mapping.contains_key(name) => mapping[name].clone(),
         Type::Pointer(inner, mem, is_mut) => Type::Pointer(
             Box::new(substitute_mlir_returns(inner, mapping)),
-            mem.clone(),
+            super::types::substitute_memory(mem, mapping),
             *is_mut,
         ),
         _ => ty.substitute(mapping),
     }
 }
 
+/// The rank of the tensor that a view over raw memory has: 1 for `tensor_view_1d(ptr, len)`,
+/// 2 for `tensor_view_2d(ptr, rows, cols)`. `None` for any other function.
+pub fn tensor_view_rank(name: &str) -> Option<usize> {
+    match name {
+        "tensor_view_1d" => Some(1),
+        "tensor_view_2d" => Some(2),
+        _ => None,
+    }
+}
+
 /// Is this a tensor construction -- storage the compiler allocated?
 ///
-/// A view built with `tensor_view_2d` has the same type and a shape the checker enforces, but
+/// A view built with `tensor_view_1d` or `tensor_view_2d` has the same type and a shape the checker enforces, but
 /// names memory the compiler does not control: two views over one pointer are two names for one
 /// buffer, which no rule about names can see.
 pub fn is_tensor_construction(e: &Expr) -> bool {
@@ -1112,22 +1478,6 @@ pub fn matmul_operand_root(e: &Expr) -> Option<&Symbol> {
     }
 }
 
-/// The locals in `stmts` whose element pointer is taken with `as_ptr()` or `as_mut_ptr()`.
-/// Through that pointer a view can share the tensor's memory under another name.
-pub fn locals_with_pointer_taken(stmts: &[Statement]) -> std::collections::HashSet<Symbol> {
-    let mut names = std::collections::HashSet::new();
-    visit_exprs(stmts, &mut |e| {
-        if let Expr::MethodCall(m) = e {
-            if matches!(m.method_name.as_ref(), "as_ptr" | "as_mut_ptr") {
-                if let Some(root) = matmul_operand_root(&m.base) {
-                    names.insert(root.clone());
-                }
-            }
-        }
-    });
-    names
-}
-
 /// The locals in `stmts` whose address is taken with `&x` or `&mut x`.
 pub fn locals_with_address_taken(stmts: &[Statement]) -> std::collections::HashSet<Symbol> {
     let mut names = std::collections::HashSet::new();
@@ -1141,35 +1491,85 @@ pub fn locals_with_address_taken(stmts: &[Statement]) -> std::collections::HashS
     names
 }
 
+/// The start of the name of the `let` that the parser adds for the sum in `let r = (v + w)[1]`.
+pub const INDEXED_TEMPORARY: &str = "$indexed";
+
+/// Whether `stmts` compare with a string literal: `==` or `!=` with one or with a name in
+/// `literal_names`, or a `match` arm with a string literal pattern. Such code calls
+/// `core::c_str`.
+pub fn compares_with_a_string_literal(
+    stmts: &[Statement],
+    literal_names: &std::collections::HashSet<Symbol>,
+) -> bool {
+    let is_text = |e: &Expr| match e {
+        Expr::StringLiteral(_) => true,
+        Expr::Identifier(id) => literal_names.contains(&id.name),
+        _ => false,
+    };
+    let mut found = false;
+    visit_exprs(stmts, &mut |e| match e {
+        Expr::RelationalOp(r)
+            if matches!(r.op, RelationalOp::Eq | RelationalOp::NotEq)
+                && (is_text(&r.lhs) || is_text(&r.rhs)) =>
+        {
+            found = true
+        }
+        Expr::Match(m) if m.arms.iter().any(|arm| is_string_pattern(&arm.pattern)) => found = true,
+        _ => {}
+    });
+    found
+}
+
+/// Whether `pattern` is a string literal, such as `"hello" => ..`.
+pub fn is_string_pattern(pattern: &Pattern) -> bool {
+    matches!(pattern, Pattern::Literal(lit) if matches!(&**lit, Expr::StringLiteral(_)))
+}
+
 /// Calls `f` on every expression in `stmts`, each one before the expressions inside it. The
 /// tokens of a macro that was not expanded are not expressions, and are not visited.
-pub fn visit_exprs(stmts: &[Statement], f: &mut dyn FnMut(&Expr)) {
+pub fn visit_exprs<'a>(stmts: &'a [Statement], f: &mut dyn FnMut(&'a Expr)) {
+    visit_exprs_pruned(stmts, &mut |e| {
+        f(e);
+        true
+    });
+}
+
+/// Calls `f` on `e` and then on every expression inside it; see [`visit_exprs`].
+pub fn visit_expr<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
+    visit_expr_pruned(e, &mut |e| {
+        f(e);
+        true
+    });
+}
+
+/// [`visit_exprs`], but it skips the expressions inside an expression for which `f` returns false.
+pub fn visit_exprs_pruned<'a>(stmts: &'a [Statement], f: &mut dyn FnMut(&'a Expr) -> bool) {
     for stmt in stmts {
         match stmt {
-            Statement::LetDecl(l) => visit_expr(&l.expr, f),
+            Statement::LetDecl(l) => visit_expr_pruned(&l.expr, f),
             Statement::Return(r) => {
                 if let Some(e) = &r.expr {
-                    visit_expr(e, f);
+                    visit_expr_pruned(e, f);
                 }
             }
-            Statement::ExprStmt(e) => visit_expr(&e.expr, f),
+            Statement::ExprStmt(e) => visit_expr_pruned(&e.expr, f),
             Statement::ForLoop(l) => {
-                visit_expr(&l.iterable, f);
-                l.invariants.iter().for_each(|e| visit_expr(e, f));
-                visit_exprs(&l.body, f);
+                visit_expr_pruned(&l.iterable, f);
+                l.invariants.iter().for_each(|e| visit_expr_pruned(e, f));
+                visit_exprs_pruned(&l.body, f);
             }
             Statement::Assign(a) => {
-                visit_expr(&a.lhs, f);
-                visit_expr(&a.rhs, f);
+                visit_expr_pruned(&a.lhs, f);
+                visit_expr_pruned(&a.rhs, f);
             }
             Statement::CompoundAssign(a) => {
-                visit_expr(&a.lhs, f);
-                visit_expr(&a.rhs, f);
+                visit_expr_pruned(&a.lhs, f);
+                visit_expr_pruned(&a.rhs, f);
             }
-            Statement::Assert(a) => visit_expr(&a.expr, f),
+            Statement::Assert(a) => visit_expr_pruned(&a.expr, f),
             Statement::Loop(l) => {
-                l.invariants.iter().for_each(|e| visit_expr(e, f));
-                visit_exprs(&l.body, f);
+                l.invariants.iter().for_each(|e| visit_expr_pruned(e, f));
+                visit_exprs_pruned(&l.body, f);
             }
             Statement::Break(_)
             | Statement::Continue(_)
@@ -1180,10 +1580,14 @@ pub fn visit_exprs(stmts: &[Statement], f: &mut dyn FnMut(&Expr)) {
     }
 }
 
-/// Calls `f` on `e` and then on every expression inside it; see [`visit_exprs`].
-pub fn visit_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
-    f(e);
-    let all = |es: &[Expr], f: &mut dyn FnMut(&Expr)| es.iter().for_each(|e| visit_expr(e, f));
+/// [`visit_expr`], but it skips the expressions inside an expression for which `f` returns false.
+pub fn visit_expr_pruned<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr) -> bool) {
+    if !f(e) {
+        return;
+    }
+    let all = |es: &'a [Expr], f: &mut dyn FnMut(&'a Expr) -> bool| {
+        es.iter().for_each(|e| visit_expr_pruned(e, f))
+    };
     match e {
         Expr::Identifier(_)
         | Expr::Number(_)
@@ -1198,96 +1602,255 @@ pub fn visit_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
                 all(payload, f);
             }
         }
-        Expr::Transfer(t) => visit_expr(&t.expr, f),
+        Expr::Transfer(t) => visit_expr_pruned(&t.expr, f),
         Expr::FunctionCall(c) => all(&c.args, f),
         Expr::IndirectCall(c) => {
-            visit_expr(&c.callee, f);
+            visit_expr_pruned(&c.callee, f);
             all(&c.args, f);
         }
         Expr::Array(a) => all(&a.elements, f),
-        Expr::MemberAccess(m) => visit_expr(&m.base, f),
+        Expr::MemberAccess(m) => visit_expr_pruned(&m.base, f),
         Expr::IndexAccess(i) => {
-            visit_expr(&i.base, f);
-            visit_expr(&i.index, f);
+            visit_expr_pruned(&i.base, f);
+            visit_expr_pruned(&i.index, f);
         }
         Expr::MethodCall(m) => {
-            visit_expr(&m.base, f);
+            visit_expr_pruned(&m.base, f);
             all(&m.args, f);
         }
         Expr::BinaryOp(b) => {
-            visit_expr(&b.lhs, f);
-            visit_expr(&b.rhs, f);
+            visit_expr_pruned(&b.lhs, f);
+            visit_expr_pruned(&b.rhs, f);
         }
         Expr::RelationalOp(r) => {
-            visit_expr(&r.lhs, f);
-            visit_expr(&r.rhs, f);
+            visit_expr_pruned(&r.lhs, f);
+            visit_expr_pruned(&r.rhs, f);
         }
         Expr::LogicalOp(l) => {
-            visit_expr(&l.lhs, f);
-            visit_expr(&l.rhs, f);
+            visit_expr_pruned(&l.lhs, f);
+            visit_expr_pruned(&l.rhs, f);
         }
-        Expr::UnaryOp(u) => visit_expr(&u.expr, f),
-        Expr::Borrow(b) => visit_expr(&b.expr, f),
-        Expr::Dereference(d) => visit_expr(&d.expr, f),
+        Expr::UnaryOp(u) => visit_expr_pruned(&u.expr, f),
+        Expr::Borrow(b) => visit_expr_pruned(&b.expr, f),
+        Expr::Dereference(d) => visit_expr_pruned(&d.expr, f),
         Expr::UnsafeBlock(b) => {
-            visit_exprs(&b.stmts, f);
+            visit_exprs_pruned(&b.stmts, f);
             if let Some(r) = &b.ret {
-                visit_expr(r, f);
+                visit_expr_pruned(r, f);
             }
         }
         Expr::ComptimeBlock(b) => {
-            visit_exprs(&b.stmts, f);
+            visit_exprs_pruned(&b.stmts, f);
             if let Some(r) = &b.ret {
-                visit_expr(r, f);
+                visit_expr_pruned(r, f);
             }
         }
         Expr::SpawnOn(b) => {
-            visit_exprs(&b.stmts, f);
+            visit_exprs_pruned(&b.stmts, f);
             if let Some(r) = &b.ret {
-                visit_expr(r, f);
+                visit_expr_pruned(r, f);
             }
         }
         Expr::TaskBlock(b) => {
-            visit_exprs(&b.stmts, f);
+            visit_exprs_pruned(&b.stmts, f);
             if let Some(r) = &b.ret {
-                visit_expr(r, f);
+                visit_expr_pruned(r, f);
             }
         }
-        Expr::StructInit(s) => s.fields.iter().for_each(|(_, e)| visit_expr(e, f)),
+        Expr::StructInit(s) => s.fields.iter().for_each(|(_, e)| visit_expr_pruned(e, f)),
         Expr::If(i) => {
-            visit_expr(&i.cond, f);
-            visit_exprs(&i.then_block, f);
+            visit_expr_pruned(&i.cond, f);
+            visit_exprs_pruned(&i.then_block, f);
             if let Some(b) = &i.else_block {
-                visit_exprs(b, f);
+                visit_exprs_pruned(b, f);
             }
         }
         Expr::Range(r) => {
-            visit_expr(&r.start, f);
-            visit_expr(&r.end, f);
+            visit_expr_pruned(&r.start, f);
+            visit_expr_pruned(&r.end, f);
         }
         Expr::Match(m) => {
-            visit_expr(&m.expr, f);
-            m.arms.iter().for_each(|arm| visit_exprs(&arm.body, f));
+            visit_expr_pruned(&m.expr, f);
+            m.arms
+                .iter()
+                .for_each(|arm| visit_exprs_pruned(&arm.body, f));
         }
         Expr::Grad(g) => all(&g.args, f),
         Expr::Vjp(v) => {
             all(&v.args, f);
-            visit_expr(&v.cotangent, f);
+            visit_expr_pruned(&v.cotangent, f);
         }
         Expr::Jvp(j) => {
             all(&j.args, f);
-            visit_expr(&j.tangent, f);
+            visit_expr_pruned(&j.tangent, f);
         }
         Expr::VecMacro(v) => all(&v.elements, f),
-        Expr::Closure(c) => visit_expr(&c.body, f),
-        Expr::AsCast(c) => visit_expr(&c.expr, f),
+        Expr::Closure(c) => visit_expr_pruned(&c.body, f),
+        Expr::AsCast(c) => visit_expr_pruned(&c.expr, f),
         Expr::Print(p) => all(&p.args, f),
         Expr::Println(p) => all(&p.args, f),
         Expr::InlineMlir(m) => {
-            m.inputs.iter().for_each(|(_, e, _)| visit_expr(e, f));
+            m.inputs
+                .iter()
+                .for_each(|(_, e, _)| visit_expr_pruned(e, f));
             all(&m.clobbers, f);
         }
     }
+}
+
+/// Calls `f` on every expression in `stmts`, each one after the expressions inside it, so that
+/// `f` can replace an expression. See [`visit_exprs`].
+pub fn visit_exprs_mut(stmts: &mut [Statement], f: &mut dyn FnMut(&mut Expr)) {
+    for stmt in stmts {
+        match stmt {
+            Statement::LetDecl(l) => visit_expr_mut(&mut l.expr, f),
+            Statement::Return(r) => {
+                if let Some(e) = &mut r.expr {
+                    visit_expr_mut(e, f);
+                }
+            }
+            Statement::ExprStmt(e) => visit_expr_mut(&mut e.expr, f),
+            Statement::ForLoop(l) => {
+                visit_expr_mut(&mut l.iterable, f);
+                l.invariants.iter_mut().for_each(|e| visit_expr_mut(e, f));
+                visit_exprs_mut(&mut l.body, f);
+            }
+            Statement::Assign(a) => {
+                visit_expr_mut(&mut a.lhs, f);
+                visit_expr_mut(&mut a.rhs, f);
+            }
+            Statement::CompoundAssign(a) => {
+                visit_expr_mut(&mut a.lhs, f);
+                visit_expr_mut(&mut a.rhs, f);
+            }
+            Statement::Assert(a) => visit_expr_mut(&mut a.expr, f),
+            Statement::Loop(l) => {
+                l.invariants.iter_mut().for_each(|e| visit_expr_mut(e, f));
+                visit_exprs_mut(&mut l.body, f);
+            }
+            Statement::Break(_)
+            | Statement::Continue(_)
+            | Statement::MacroCall(_)
+            | Statement::Drop(_)
+            | Statement::Error(_) => {}
+        }
+    }
+}
+
+/// Calls `f` on every expression inside `e`, and then on `e`; see [`visit_exprs_mut`].
+pub fn visit_expr_mut(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
+    let all = |es: &mut [Expr], f: &mut dyn FnMut(&mut Expr)| {
+        es.iter_mut().for_each(|e| visit_expr_mut(e, f))
+    };
+    match e {
+        Expr::Identifier(_)
+        | Expr::Number(_)
+        | Expr::StringLiteral(_)
+        | Expr::TransferPredicate(_)
+        | Expr::MemorySpace(_)
+        | Expr::Topology(_)
+        | Expr::MacroCall(_)
+        | Expr::SizeOf(_) => {}
+        Expr::EnumVariant(v) => {
+            if let Some(payload) = &mut v.payload {
+                all(payload, f);
+            }
+        }
+        Expr::Transfer(t) => visit_expr_mut(&mut t.expr, f),
+        Expr::FunctionCall(c) => all(&mut c.args, f),
+        Expr::IndirectCall(c) => {
+            visit_expr_mut(&mut c.callee, f);
+            all(&mut c.args, f);
+        }
+        Expr::Array(a) => all(&mut a.elements, f),
+        Expr::MemberAccess(m) => visit_expr_mut(&mut m.base, f),
+        Expr::IndexAccess(i) => {
+            visit_expr_mut(&mut i.base, f);
+            visit_expr_mut(&mut i.index, f);
+        }
+        Expr::MethodCall(m) => {
+            visit_expr_mut(&mut m.base, f);
+            all(&mut m.args, f);
+        }
+        Expr::BinaryOp(b) => {
+            visit_expr_mut(&mut b.lhs, f);
+            visit_expr_mut(&mut b.rhs, f);
+        }
+        Expr::RelationalOp(r) => {
+            visit_expr_mut(&mut r.lhs, f);
+            visit_expr_mut(&mut r.rhs, f);
+        }
+        Expr::LogicalOp(l) => {
+            visit_expr_mut(&mut l.lhs, f);
+            visit_expr_mut(&mut l.rhs, f);
+        }
+        Expr::UnaryOp(u) => visit_expr_mut(&mut u.expr, f),
+        Expr::Borrow(b) => visit_expr_mut(&mut b.expr, f),
+        Expr::Dereference(d) => visit_expr_mut(&mut d.expr, f),
+        Expr::UnsafeBlock(b) => {
+            visit_exprs_mut(&mut b.stmts, f);
+            if let Some(r) = &mut b.ret {
+                visit_expr_mut(r, f);
+            }
+        }
+        Expr::ComptimeBlock(b) => {
+            visit_exprs_mut(&mut b.stmts, f);
+            if let Some(r) = &mut b.ret {
+                visit_expr_mut(r, f);
+            }
+        }
+        Expr::SpawnOn(b) => {
+            visit_exprs_mut(&mut b.stmts, f);
+            if let Some(r) = &mut b.ret {
+                visit_expr_mut(r, f);
+            }
+        }
+        Expr::TaskBlock(b) => {
+            visit_exprs_mut(&mut b.stmts, f);
+            if let Some(r) = &mut b.ret {
+                visit_expr_mut(r, f);
+            }
+        }
+        Expr::StructInit(s) => s.fields.iter_mut().for_each(|(_, e)| visit_expr_mut(e, f)),
+        Expr::If(i) => {
+            visit_expr_mut(&mut i.cond, f);
+            visit_exprs_mut(&mut i.then_block, f);
+            if let Some(b) = &mut i.else_block {
+                visit_exprs_mut(b, f);
+            }
+        }
+        Expr::Range(r) => {
+            visit_expr_mut(&mut r.start, f);
+            visit_expr_mut(&mut r.end, f);
+        }
+        Expr::Match(m) => {
+            visit_expr_mut(&mut m.expr, f);
+            m.arms
+                .iter_mut()
+                .for_each(|arm| visit_exprs_mut(&mut arm.body, f));
+        }
+        Expr::Grad(g) => all(&mut g.args, f),
+        Expr::Vjp(v) => {
+            all(&mut v.args, f);
+            visit_expr_mut(&mut v.cotangent, f);
+        }
+        Expr::Jvp(j) => {
+            all(&mut j.args, f);
+            visit_expr_mut(&mut j.tangent, f);
+        }
+        Expr::VecMacro(v) => all(&mut v.elements, f),
+        Expr::Closure(c) => visit_expr_mut(&mut c.body, f),
+        Expr::AsCast(c) => visit_expr_mut(&mut c.expr, f),
+        Expr::Print(p) => all(&mut p.args, f),
+        Expr::Println(p) => all(&mut p.args, f),
+        Expr::InlineMlir(m) => {
+            m.inputs
+                .iter_mut()
+                .for_each(|(_, e, _)| visit_expr_mut(e, f));
+            all(&mut m.clobbers, f);
+        }
+    }
+    f(e);
 }
 
 impl Expr {
@@ -1319,8 +1882,13 @@ impl Expr {
             Expr::Transfer(e) => Expr::Transfer(TransferExpr {
                 expr: Box::new(e.expr.substitute(mapping)),
                 space: e.space.clone(),
+                device: e.device.as_ref().map(|d| d.substitute(mapping)),
                 cost: e.cost,
                 lowering: e.lowering.clone(),
+                is_async: e.is_async,
+                shared: e.shared,
+                read_only_source: e.read_only_source,
+                source_borrowed_for_call: e.source_borrowed_for_call,
                 span: e.span,
             }),
             // Type substitution does not touch topologies; topology substitution is done
@@ -1354,10 +1922,15 @@ impl Expr {
                     .as_ref()
                     .map(|tys| tys.iter().map(|ty| ty.substitute(mapping)).collect());
                 Expr::FunctionCall(FunctionCallExpr {
+                    owner_type_args: e
+                        .owner_type_args
+                        .as_ref()
+                        .map(|args| args.iter().map(|ty| ty.substitute(mapping)).collect()),
                     name: new_name,
                     type_args: substituted_type_args,
                     args: e.args.iter().map(|a| a.substitute(mapping)).collect(),
                     span: e.span,
+                    by_the_compiler: e.by_the_compiler,
                 })
             }
             Expr::IndirectCall(e) => Expr::IndirectCall(IndirectCallExpr {
@@ -1435,6 +2008,11 @@ impl Expr {
                 span: e.span,
                 generated: e.generated,
                 task: e.task,
+                fails_as: e.fails_as.as_ref().map(|t| t.substitute(mapping)),
+                cancels_on_err: e.cancels_on_err.as_ref().map(|t| t.substitute(mapping)),
+                value_ty: e.value_ty.as_ref().map(|t| t.substitute(mapping)),
+                closure_body: e.closure_body,
+                takes: e.takes.clone(),
             }),
             Expr::StructInit(e) => {
                 let mut new_name = e.name.clone();
@@ -1449,6 +2027,7 @@ impl Expr {
                         .map(|(n, ex)| (n.clone(), ex.substitute(mapping)))
                         .collect(),
                     type_id: e.type_id,
+                    made_by_the_compiler: e.made_by_the_compiler,
                     span: e.span,
                 })
             }
@@ -1485,6 +2064,7 @@ impl Expr {
                     })
                     .collect(),
                 span: e.span,
+                binds_references: e.binds_references,
             }),
             Expr::Grad(e) => Expr::Grad(GradExpr {
                 target_fn: e.target_fn.clone(),
@@ -1510,6 +2090,8 @@ impl Expr {
                 stmts: e.stmts.iter().map(|s| s.substitute(mapping)).collect(),
                 ret: e.ret.as_ref().map(|r| Box::new(r.substitute(mapping))),
                 span: e.span,
+                arrivals: e.arrivals.clone(),
+                max_registers: e.max_registers,
             }),
             Expr::TaskBlock(e) => Expr::TaskBlock(TaskBlockExpr {
                 kind: e.kind,
@@ -1522,6 +2104,7 @@ impl Expr {
                     if let Type::Generic(val_str, _) = mapped_ty {
                         if val_str.parse::<f64>().is_ok() {
                             return Expr::Number(syntax::NumberExpr {
+                                written: None,
                                 value: val_str.to_string().into(),
                                 ty: None,
                                 span: id.span,
@@ -1545,6 +2128,10 @@ impl Expr {
                 }
                 Expr::EnumVariant(EnumVariantExpr {
                     enum_name: new_name,
+                    type_args: e
+                        .type_args
+                        .as_ref()
+                        .map(|args| args.iter().map(|ty| ty.substitute(mapping)).collect()),
                     variant_name: e.variant_name.clone(),
                     payload: e
                         .payload
@@ -1577,14 +2164,19 @@ impl Expr {
                 token_tree: e.token_tree.clone(),
                 block_tree: e.block_tree.clone(),
                 span: e.span,
+                locals: e.locals.clone(),
             }),
             Expr::Print(e) => Expr::Print(PrintExpr {
                 args: e.args.iter().map(|ex| ex.substitute(mapping)).collect(),
                 span: e.span,
+                to_stderr: e.to_stderr,
+                precisions: e.precisions.clone(),
             }),
             Expr::Println(e) => Expr::Println(PrintlnExpr {
                 args: e.args.iter().map(|ex| ex.substitute(mapping)).collect(),
                 span: e.span,
+                to_stderr: e.to_stderr,
+                precisions: e.precisions.clone(),
             }),
             Expr::SizeOf(e) => Expr::SizeOf(SizeOfExpr {
                 target_ty: e.target_ty.substitute(mapping),
@@ -1612,6 +2204,8 @@ impl Expr {
                     .as_ref()
                     .map(|t| substitute_mlir_returns(t, mapping)),
                 dialects: e.dialects.clone(),
+                ensures: e.ensures.iter().map(|ex| ex.substitute(mapping)).collect(),
+                threads: e.threads,
                 block_str: substitute_words(&e.block_str, mapping),
                 span: e.span,
             }),

@@ -93,11 +93,24 @@ pub struct Function {
     /// unsafe context. The body is not itself one (Rust 2024): an unsafe operation inside still
     /// needs its own `unsafe` block.
     pub is_unsafe: bool,
-    /// `pub fn`: the object file exports the function under its own name. Any other function
+    /// `pub fn` (any file can call the function), `pkg fn` (any file of its package) or
+    /// neither (only its own file). docs/discussions/private_functions.md has the rules.
+    pub visibility: crate::gid::Visibility,
+    /// `extern fn`: the object file exports the function under its own name. Any other function
     /// the program defines is hidden (docs/lang/abi.md, section 4).
-    pub is_pub: bool,
+    pub exported: bool,
     pub body: Vec<Statement>,
     pub doc_comment: Option<String>,
+    /// Where the function's name is written. A diagnostic about the function as a whole, such
+    /// as an unused parameter, points here.
+    pub span: Span,
+    /// The file the function is written in, as the compiler was given it. Every diagnostic
+    /// found while checking the function names it, wherever the check runs from: a generic
+    /// instance checked from its caller still names the file it was written in. `None` for a
+    /// function built in memory.
+    pub file: Option<Symbol>,
+    /// The package of `file`, as [`Program::package`] says.
+    pub package: Option<Symbol>,
 }
 
 impl Function {
@@ -113,22 +126,47 @@ impl Function {
             ensures: self.ensures.clone(),
             where_transfers: self.where_transfers.clone(),
             is_unsafe: self.is_unsafe,
-            is_pub: self.is_pub,
+            visibility: self.visibility,
+            exported: self.exported,
             body: if preserve_body || !self.generics.is_empty() {
                 self.body.clone()
             } else {
                 Vec::new()
             },
             doc_comment: self.doc_comment.clone(),
+            span: self.span,
+            file: self.file.clone(),
+            package: self.package.clone(),
         }
     }
 }
+
+/// Where a declaration is written: its file, and the place of its name there. A diagnostic about
+/// the declaration points at it. Two declarations compare equal whatever their places: one
+/// machine file that a program reaches twice declares one memory space.
+#[derive(Debug, Clone, Default)]
+pub struct DeclPlace {
+    pub file: Option<Symbol>,
+    pub span: Span,
+}
+
+impl PartialEq for DeclPlace {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for DeclPlace {}
 
 #[derive(Debug, PartialEq, Clone)]
 pub struct StructDecl {
     pub name: Symbol,
     pub generics: Vec<GenericParam>,
     pub fields: Vec<(Symbol, Type)>,
+    /// The `invariant` clauses, in which `self` is a value of the type. Only the module that
+    /// declares a type with an invariant can change its fields.
+    pub invariants: Vec<crate::syntax::Expr>,
+    pub place: DeclPlace,
     pub doc_comment: Option<String>,
 }
 
@@ -137,17 +175,30 @@ pub struct EnumDecl {
     pub name: Symbol,
     pub generics: Vec<GenericParam>,
     pub variants: Vec<(Symbol, Option<Vec<Type>>)>,
+    pub place: DeclPlace,
     pub doc_comment: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Clone)]
 pub struct ExternDecl {
     pub name: Symbol,
+    /// `pub fn` or `pkg fn` in the `extern` block, as for [`Function::visibility`].
+    pub visibility: crate::gid::Visibility,
     pub is_safe: bool,
+    /// The memory parameters, the `M` of `fn f<M : Memory>(p : *mut f32 in Memory::M)`. Each
+    /// call binds them to the memories of its pointer arguments.
+    pub memories: Vec<Symbol>,
     pub params: Vec<(Symbol, Type)>,
     pub return_type: Type,
+    /// The `ensures` clauses. The compiler trusts them, because it cannot read the body. Each one
+    /// is a `frees` clause, a pointer clause or a clause about numbers.
+    pub ensures: Vec<crate::syntax::Expr>,
     /// Where the declaration was written, so a diagnostic about the signature can point at it.
     pub span: Span,
+    /// The file of the declaration, set as for the other items.
+    pub file: Option<Symbol>,
+    /// The package of `file`, as [`Program::package`] says.
+    pub package: Option<Symbol>,
     /// The `///` lines above the declaration. Six library modules are nothing but an extern
     /// block, so without this they had no way to say what their functions do.
     pub doc_comment: Option<String>,
@@ -162,6 +213,8 @@ pub struct MethodSignature {
     /// The parameters written `mut`, as for a [`Function`].
     pub mut_params: Vec<Symbol>,
     pub return_type: Type,
+    /// The `ensures` clauses. Each impl of the method gets them too, so each impl must keep them.
+    pub ensures: Vec<crate::syntax::Expr>,
     /// The default body, when the trait writes one instead of a `;`. An impl that does not
     /// provide the method gets a copy of this, with `Self` replaced by the type it is
     /// implemented for. `None` means the method is required.
@@ -179,6 +232,7 @@ pub struct TraitDecl {
     /// `type Item;`. A name the trait's signatures may write as `Self::Item`, which every
     /// impl binds to a type of its own.
     pub assoc_types: Vec<Symbol>,
+    pub place: DeclPlace,
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -200,6 +254,10 @@ pub struct ImplBlock {
     /// `unsafe impl`: the programmer states a fact that the compiler cannot check. Only
     /// `Send` and `Sync` take it.
     pub is_unsafe: bool,
+    /// `extern impl`: an impl in a file that does not declare its type.
+    pub is_extern: bool,
+    /// At the `impl` keyword.
+    pub place: DeclPlace,
 }
 
 impl ImplBlock {
@@ -212,6 +270,8 @@ impl ImplBlock {
             assoc_bindings: self.assoc_bindings.clone(),
             copied_defaults: self.copied_defaults.clone(),
             is_unsafe: self.is_unsafe,
+            is_extern: self.is_extern,
+            place: self.place.clone(),
             // Always preserve method bodies: methods only exist in impl blocks, so
             // method-call monomorphization clones the body from the type-check env
             // (env.impls). Dropping it (as the signature clone does for free
@@ -374,6 +434,7 @@ pub struct MemoryDecl {
     /// `None` means the space is not a NUMA domain, which is every space on every accelerator
     /// in fleet/ -- a GPU has one memory and nothing to choose between.
     pub numa_node: Option<u64>,
+    pub place: DeclPlace,
     pub doc_comment: Option<String>,
 }
 
@@ -408,6 +469,8 @@ pub struct TransferImplDecl {
     /// an alias returns a view) is sema's question, not the parser's, so the parser accepts any
     /// `fn` items here.
     pub methods: Vec<Function>,
+    /// At the `impl` keyword.
+    pub place: DeclPlace,
     pub doc_comment: Option<String>,
 }
 
@@ -429,6 +492,16 @@ pub struct Program {
     /// it produced and empties this list.
     pub item_macros: Vec<crate::syntax::stmt::MacroCallStmt>,
     pub module_path: Symbol,
+    /// The path this module was read from, as the compiler was given it or as the import
+    /// search found it. Diagnostics name it. `None` for a program built in memory.
+    pub file: Option<Symbol>,
+    /// The package the module belongs to: `core`, `std`, a package given with `--package`, or
+    /// the empty name for the files of the program itself. A `pkg fn` is visible to each
+    /// file of its package. `None` for a program built in memory.
+    pub package: Option<Symbol>,
+    /// The module is a file of the standard library. Of its functions with a type error, only
+    /// those that the program uses report the error. Every other module reports all its errors.
+    pub standard_library: bool,
     pub imports: Vec<ImportDecl>,
     pub macros: Vec<MacroDefDecl>,
     pub externs: Vec<ExternDecl>,
@@ -452,6 +525,17 @@ pub struct Program {
     /// carried; nothing consumes them yet — the checks in docs/custom_transfer_contract.md land
     /// against this field.
     pub transfer_impls: Vec<TransferImplDecl>,
+    /// For each macro expansion in this module, by its id less 1: where to report the code that
+    /// it wrote. It is the macro call when another module declares the macro, because the
+    /// places in that code are in the other file. `None` keeps the places in the code.
+    pub macro_call_sites: Vec<Option<crate::syntax::Span>>,
+    /// For each macro expansion in this module, by its id less 1: the module that defines the
+    /// macro whose body wrote the tokens, or `None` for this module. A name has the privileges
+    /// of that module (docs/lang/visibility.md, section 4, rule 3).
+    pub macro_homes: Vec<Option<Symbol>>,
+    /// The package of this module, when `vxc --no-trusted-code` names it. Trusted code in the
+    /// module is then an error.
+    pub no_trusted_code: Option<Symbol>,
 }
 
 pub type VxModule = Program;
@@ -462,9 +546,42 @@ impl Program {
         self.functions.push(func);
     }
 
+    /// Give every function and declaration in the program the program's file. Run after macro
+    /// expansion, which can add items the parser never saw.
+    pub fn name_file_on_items(&mut self) {
+        let file = self.file.clone();
+        let functions = self.functions.iter_mut();
+        let methods = self.impls.iter_mut().flat_map(|i| i.methods.iter_mut());
+        let lowerings = self
+            .transfer_impls
+            .iter_mut()
+            .flat_map(|t| t.methods.iter_mut());
+        for f in functions.chain(methods).chain(lowerings) {
+            f.file = file.clone();
+            f.package = self.package.clone();
+        }
+        let places = self.structs.iter_mut().map(|s| &mut s.place);
+        let places = places.chain(self.enums.iter_mut().map(|e| &mut e.place));
+        let places = places.chain(self.traits.iter_mut().map(|t| &mut t.place));
+        let places = places.chain(self.impls.iter_mut().map(|i| &mut i.place));
+        let places = places.chain(self.memories.iter_mut().map(|m| &mut m.place));
+        let places = places.chain(self.topologies.iter_mut().map(|t| &mut t.place));
+        let places = places.chain(self.transfer_impls.iter_mut().map(|t| &mut t.place));
+        for place in places {
+            place.file = file.clone();
+        }
+        for ext in &mut self.externs {
+            ext.file = file.clone();
+            ext.package = self.package.clone();
+        }
+    }
+
     pub fn clone_signature(&self) -> Self {
         Self {
             module_path: self.module_path.clone(),
+            file: self.file.clone(),
+            package: self.package.clone(),
+            standard_library: self.standard_library,
             // Not carried: a signature-only copy is taken after expansion, when the list is
             // already empty, and carrying it would expand the same call a second time.
             item_macros: Vec::new(),
@@ -499,9 +616,13 @@ impl Program {
                     to: t.to.clone(),
                     topology: t.topology.clone(),
                     methods: t.methods.iter().map(|f| f.clone_signature(true)).collect(),
+                    place: t.place.clone(),
                     doc_comment: t.doc_comment.clone(),
                 })
                 .collect(),
+            macro_call_sites: self.macro_call_sites.clone(),
+            macro_homes: self.macro_homes.clone(),
+            no_trusted_code: self.no_trusted_code.clone(),
         }
     }
 }

@@ -1,25 +1,39 @@
 name: CI
 
+# A pull request merges only after these tests pass, so main does not run them again after each
+# merge. A pull request can restore main's caches but not another pull request's. So main still
+# runs when the LLVM build changes, and once a week, to keep the LLVM and Rust caches current.
 on:
-  push:
-    branches: [ main ]
   pull_request:
     branches: [ main ]
+  push:
+    branches: [ main ]
+    paths: [ 'scripts/provision/build_llvm.sh', '.github/actions/build-own-llvm/**' ]
+  schedule:
+    # Monday 06:00 UTC.
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+# `vxc --version` names the commit it was built from. See vx-build-commit/build.rs.
+env:
+  VX_VERSION_WITH_COMMIT: 1
 
 jobs:
   # Vx is built and tested against its own LLVM, from scripts/provision/build_llvm.sh, kept in
   # the GitHub Actions cache. This job builds it only when the cache does not have it; the test
-  # jobs wait for it and restore it.
+  # jobs wait for it and restore it. The cache key names the Ubuntu release, so each job that
+  # builds or restores LLVM names its release too. With `ubuntu-latest`, a new release made every
+  # run build LLVM again.
   llvm:
     name: Build LLVM
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 360
     outputs:
       key: ${{ steps.llvm.outputs.key }}
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Build LLVM if the cache does not have it
         id: llvm
@@ -27,10 +41,41 @@ jobs:
         with:
           restore: 'false'
 
+  # build.rs compiles runtime/cuda_dispatch.cpp only on a machine with a CUDA toolkit, and the
+  # test jobs have none. So this job installs the toolkit and compiles the plugin. It needs no GPU.
+  cuda-plugin:
+    name: Compile the CUDA plugin
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      # The packages of the CUDA job in release.yml, which says why cuda-nvcc is needed.
+      - name: Install the CUDA toolkit
+        run: |
+          set -euo pipefail
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          # The runner image lists Microsoft's apt repository, which no step here uses. A failure of
+          # that server makes `apt-get update` fail, so the step removes the repository first.
+          sudo rm -f $(grep -l packages.microsoft.com /etc/apt/sources.list.d/*)
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            cuda-cudart-dev-12-6 libcublas-dev-12-6 cuda-driver-dev-12-6 cuda-nvcc-12-6
+          test -f /usr/local/cuda/include/cuda_runtime.h || sudo ln -sfn /usr/local/cuda-12.6 /usr/local/cuda
+
+      # The command of build.rs, with warnings as errors.
+      - name: Compile runtime/cuda_dispatch.cpp
+        run: |
+          clang++ -std=c++17 -O3 -Wall -Wextra -Werror -shared -fPIC runtime/cuda_dispatch.cpp \
+            -I/usr/local/cuda/include -L/usr/local/cuda/lib64 -lffi -lcudart -lcublas -ldl \
+            -o "$RUNNER_TEMP/libvx_cuda_dispatch.so"
+
   test:
     name: Run Tests
     needs: llvm
-    runs-on: ubuntu-latest # Free Linux Tier
+    runs-on: ubuntu-26.04 # Free Linux Tier
     env:
       # Link with lld (installed below) -- much faster than the default linker
       # for the large MLIR/LLVM libraries that get linked into many binaries.
@@ -38,7 +83,7 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -60,6 +105,20 @@ jobs:
             echo "Error: Locking primitives or thread-parking mechanisms are not allowed in the Vx compiler!"
             exit 1
           fi
+
+      # Blog section headings need a stable id and an in-page permalink so deep links
+      # keep working. Only needs python3 and the checkout.
+      - name: Check blog headings have ids
+        run: python3 scripts/tools/check_blog_heading_ids.py
+
+      # The outcome classifier of the admission-matrix harness, against the pilot run's strings.
+      # Only needs python3 and the checkout.
+      - name: Test the admission matrix harness
+        run: python3 -m unittest discover -s utils/campaign -p 'test_*.py'
+
+      # What the error index generator does when mdformat is missing. Only needs python3.
+      - name: Test the error index generator
+        run: python3 -m unittest discover -s scripts/tools -p 'test_*.py'
 
       # Process-global atomics are banned for the same reason as locks: a compilation must be
       # isolated, and a static a worker thread can write is shared mutable state whether or not
@@ -90,8 +149,8 @@ jobs:
       - name: Check Vx Formatting (vx-format)
         run: |
           cargo build --release --bin vx-format
-          find tests stdlib -name "*.vx" -exec ./target/release/vx-format {} +
-          git diff --exit-code || (echo "Vx files are not formatted properly. Run vx-format locally." && exit 1)
+          # Discover the same repository configuration as scripts/pre-commit.sh.
+          find tests stdlib -name "*.vx" -exec ./target/release/vx-format --check {} +
 
       - name: Check Markdown Formatting (mdformat)
         run: |
@@ -109,6 +168,11 @@ jobs:
 
       - name: Build
         run: cargo build --release --workspace --verbose
+
+      # The library of the solver written in Vx, which vxc loads unless VX_SOLVER is `z3`. A build
+      # script of cargo runs before vxc exists, so this step builds it with the vxc above.
+      - name: Build the solver library
+        run: scripts/build_solver_library.sh target/release/vxc
 
       # Documentation drifts silently, because nothing executes it. An audit found the README's
       # own headline example did not parse, a tutorial teaching a topology syntax that was never
@@ -133,6 +197,8 @@ jobs:
           python3 scripts/tools/gen_stdlib_reference.py
 
       - name: Run tests
+        env:
+          VX_TESTS_NEED_THREAD_SANITIZER: 1
         run: cargo test --release --workspace --verbose
 
       # Generated programs, each run on both code generators and as a Rust twin. A program
@@ -146,6 +212,8 @@ jobs:
 
       # The pipeline's claims -- same bytes at any thread count, isolated compilations,
       # parity with the AST oracle -- named so a gate silenced with #[ignore] fails the build.
+      # `--workspace` gives the dependencies the same features as in "Run tests". Without it,
+      # cargo builds the compiler again in release mode.
       - name: Parallel pipeline gates
         run: |
           set -euo pipefail
@@ -154,7 +222,7 @@ jobs:
             read -ra target_args <<< "$1"
             local name="$2"
             echo "== $name"
-            if ! out=$(cargo test --release "${target_args[@]}" -- --exact "$name" --nocapture 2>&1); then
+            if ! out=$(cargo test --release --workspace "${target_args[@]}" -- --exact "$name" --nocapture 2>&1); then
               echo "$out" 
               echo "GATE FAILED: $name"
               exit 1
@@ -193,10 +261,22 @@ jobs:
         run: |
           if [ $((GITHUB_RUN_NUMBER % 10)) -eq 0 ]; then
             echo "Running stress tests for run $GITHUB_RUN_NUMBER"
-            cargo test --release --test stress_test -- --ignored
+            cargo test --release --workspace --test stress_test -- --ignored
           else
             echo "Skipping stress tests. They run every 10th commit (current run: $GITHUB_RUN_NUMBER)."
           fi
+
+      # Each test of tasks again, under other orders of its tasks: 3 seeds on each run, and 20
+      # on every 10th run. "1 passed" fails the step if the test was renamed or did not run.
+      - name: Run the tests of tasks under many schedules
+        run: |
+          seeds=3
+          if [ $((GITHUB_RUN_NUMBER % 10)) -eq 0 ]; then seeds=20; fi
+          echo "Running the tests of tasks with $seeds seeds"
+          out=$(VX_TEST_TASK_SEEDS=$seeds cargo test --release --workspace --test integration_test -- \
+            --ignored --exact integration_test::compile_test::test_tasks_under_many_schedules 2>&1) \
+            || { echo "$out"; exit 1; }
+          grep -q "1 passed" <<<"$out" || { echo "$out"; echo "The test did not run"; exit 1; }
 
       - name: Run benchmarks (Every 10th Commit, offset by 1)
         run: |
@@ -217,13 +297,13 @@ jobs:
   test-debug:
     name: Run Tests (debug profile)
     needs: llvm
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -250,5 +330,82 @@ jobs:
       - name: Build
         run: cargo build --verbose
 
+      - name: Build the solver library
+        run: scripts/build_solver_library.sh target/debug/vxc
+
+      # The C and C++ programs in tests/runtime/ get AddressSanitizer and UndefinedBehaviorSanitizer
+      # here. Our LLVM has no sanitizer runtimes, so they use GCC.
       - name: Run tests (debug)
+        env:
+          VX_TEST_SANITIZERS: 1
+          VX_TEST_CXX: g++
+          VX_TEST_CC: gcc
         run: cargo test --workspace --verbose
+
+  # The task stack switch in stdlib/rust_core is assembly, one version for each CPU. This job
+  # runs the Rust core tests for aarch64 under qemu-user, and builds the macOS aarch64 library,
+  # so that a change to the aarch64 version cannot pass unseen. It needs no LLVM.
+  #
+  # The tests with shadow stacks need QEMU 10.1 or later, which emulates arm64's Guarded Control
+  # Stack. The runner's own QEMU is older, so this job builds one and caches it.
+  # VX_REQUIRE_SHADOW_STACKS makes those tests fail when they find no shadow stacks.
+  # docs/testing_shadow_stacks_with_qemu.md says more.
+  rust-core-aarch64:
+    name: Rust core tests on aarch64 (qemu)
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+      # Not QEMU_VERSION: qemu-aarch64 reads that as -version, prints it and runs no test.
+      VX_QEMU_RELEASE: 10.2.1
+      VX_REQUIRE_SHADOW_STACKS: 1
+    defaults:
+      run:
+        working-directory: stdlib/rust_core
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu, aarch64-apple-darwin
+
+      - name: Install the aarch64 linker
+        run: |
+          # The runner image lists Microsoft's apt repository, which no step here uses. A failure of
+          # that server makes `apt-get update` fail, so the step removes the repository first.
+          sudo rm -f $(grep -l packages.microsoft.com /etc/apt/sources.list.d/*)
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+
+      - name: Cache QEMU
+        id: qemu-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/qemu
+          key: qemu-aarch64-linux-user-${{ env.VX_QEMU_RELEASE }}-${{ runner.os }}
+
+      - name: Build QEMU
+        if: steps.qemu-cache.outputs.cache-hit != 'true'
+        working-directory: ${{ runner.temp }}
+        run: |
+          sudo apt-get install -y ninja-build libglib2.0-dev
+          curl -fsSL "https://download.qemu.org/qemu-${VX_QEMU_RELEASE}.tar.xz" | tar -xJ
+          cd "qemu-${VX_QEMU_RELEASE}"
+          ./configure --target-list=aarch64-linux-user --prefix="$HOME/qemu" --disable-docs --disable-tools
+          make -j"$(nproc)" install
+
+      - name: Use the built QEMU
+        run: |
+          "$HOME/qemu/bin/qemu-aarch64" --version
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER=$HOME/qemu/bin/qemu-aarch64 -L /usr/aarch64-linux-gnu" >> "$GITHUB_ENV"
+
+      - name: Run tests (aarch64 Linux)
+        shell: bash
+        run: |
+          cargo test --target aarch64-unknown-linux-gnu --verbose 2>&1 | tee "$RUNNER_TEMP/tests.log"
+          grep -q "tasks_switch_with_shadow_stacks_on ... ok" "$RUNNER_TEMP/tests.log"
+
+      - name: Build the library (aarch64 macOS)
+        run: cargo rustc --lib --target aarch64-apple-darwin --crate-type staticlib --verbose

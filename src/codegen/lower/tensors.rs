@@ -27,9 +27,35 @@ fn lower_spawn_region<'c>(
     gen: &mut MeliorGenerator<'c>,
     block: melior::ir::BlockRef<'c, 'c>,
 ) -> Result<(Value<'c, 'c>, Type<'c>, melior::ir::BlockRef<'c, 'c>), LowerError> {
+    // A region whose `across` loops run on blocks and lanes. The host computes its launch shape
+    // before the region starts.
+    gen.spawns += 1;
+    let mapped = super::across::mapped_lanes(this);
+    let (shape, tail, block) = match mapped {
+        Some(lanes) => {
+            let (shape, block) = super::across::launch_shape(gen, &this.stmts, lanes, block)?;
+            // The count of the passes of a nest of blocks with code after it.
+            let (tail, block) = super::across::lower_count(gen, this, block)?;
+            (Some(shape), tail, block)
+        }
+        None => (None, None, block),
+    };
+    let count = tail.as_ref().map(|t| t.count);
     let location = gen.loc();
     let region = melior::ir::Region::new();
     let mut body_block = region.append_block(melior::ir::Block::new(&[]));
+    let outer_map = std::mem::replace(
+        &mut gen.across_map,
+        mapped.map(|lanes| super::across::AcrossMap {
+            lanes,
+            tail,
+            ..Default::default()
+        }),
+    );
+    super::across::alloc_flag(gen, body_block)?;
+    if let Some(shape) = &shape {
+        super::across::emit_launch_shape(gen, body_block, shape)?;
+    }
     let prev_in_spawn = gen.in_spawn;
     gen.in_spawn = true;
 
@@ -54,11 +80,84 @@ fn lower_spawn_region<'c>(
             super::seam_cert::emit_seam_certificates(gen, &this.stmts, &this.ret, body_block)?;
     }
 
-    for stmt in &this.stmts {
+    // The multiple-of facts of the tensor parameters this region reads, assumed at the
+    // entry of the kernel body.
+    if is_device {
+        assume_mult_of_params(gen, this, body_block)?;
+    }
+
+    // The same two proofs as the flat code generator, in the same order: one loop whose passes
+    // run on threads or host workers, else a loop of blocks with loops of threads in it. A
+    // region with `across` loops maps its work to lanes itself.
+    let offer = crate::hir::flatten::across::across_block_lanes(&this.stmts).is_none();
+    let one_loop = offer
+        .then(|| crate::hir::check::parallel::parallel_outer_for(&this.stmts))
+        .flatten();
+    let two_level = (offer && one_loop.is_none())
+        .then(|| crate::hir::check::parallel::parallel_two_level(&this.stmts))
+        .flatten();
+    let outer_plan = std::mem::take(&mut gen.two_level_plan);
+    let two_level_trip = two_level.map(|(trip, plan)| {
+        gen.two_level_plan = Some(plan);
+        trip
+    });
+    let (arch, _, _) = crate::arch::topology_arch_and_chip(&this.top, &gen.topologies);
+    gen.spawn_arches.push(arch);
+    // A `&mut Tensor` parameter is a slot that holds the tensor. A SPIR-V kernel cannot take a
+    // memref of memrefs or a memref with a memory space. So the region reads the tensor, loaded
+    // here, before the region, with no memory space, as the flat code generator gives it. Every
+    // device kernel takes the tensor, so that it gets the marks of the tensor and its manifest
+    // describes the tensor and not the slot.
+    let spirv = gen.in_spirv_region();
+    let mut outer_slots = Vec::new();
+    if spirv || is_device {
+        let params: Vec<_> = gen
+            .env
+            .iter()
+            .filter(|(_, (v, t))| {
+                melior::ir::ValueLike::is_block_argument(v)
+                    && t.to_string().starts_with("memref<memref<")
+            })
+            .map(|(name, entry)| (name.clone(), *entry))
+            .collect();
+        for (name, (slot, slot_ty)) in params {
+            let slot_memref = melior::ir::r#type::MemRefType::try_from(slot_ty)
+                .map_err(|_| LowerError::from(format!("not a memref: {slot_ty}")))?;
+            let inner = melior::ir::r#type::ShapedTypeLike::element(&slot_memref);
+            let loaded: Value = block
+                .append_operation(
+                    OperationBuilder::new("memref.load", location)
+                        .add_operands(&[slot])
+                        .add_results(&[inner])
+                        .build()?,
+                )
+                .result(0)?
+                .into();
+            let plain_str = memref_in_space_of(&inner.to_string(), "memref<f32>")
+                .ok_or_else(|| LowerError::from(format!("not a memref: {inner}")))?;
+            let plain = Type::parse(gen.context, &plain_str)
+                .ok_or_else(|| LowerError::ParseType(plain_str.clone()))?;
+            let (loaded, ty) = if spirv {
+                (cast_memref(gen, &block, loaded, inner, plain)?, plain)
+            } else {
+                (loaded, inner)
+            };
+            gen.env.insert(name.clone(), (loaded, ty));
+            outer_slots.push((name, (slot, slot_ty)));
+        }
+    }
+    for (i, stmt) in this.stmts.iter().enumerate() {
+        // The last pass of the nest of blocks runs the code after the nest.
+        if super::across::runs_after_the_nest(gen, stmt) {
+            continue;
+        }
+        gen.mark_next_for = one_loop.is_some_and(|(loop_at, _)| loop_at == i);
         if let Some(b) = gen.generate_statement(stmt, body_block)? {
             body_block = b;
         }
     }
+    gen.mark_next_for = false;
+    gen.two_level_plan = outer_plan;
 
     let mut result_types = vec![];
     let mut ret_val = None;
@@ -98,6 +197,11 @@ fn lower_spawn_region<'c>(
     }
 
     gen.in_spawn = prev_in_spawn;
+    gen.spawn_arches.pop();
+    gen.across_map = outer_map;
+    for (name, entry) in outer_slots {
+        gen.env.insert(name, entry);
+    }
 
     let topology_id = topology_to_i32(&this.top);
     let top_attr = IntegerAttribute::new(gen.i32_ty, topology_id as i64).into();
@@ -123,27 +227,92 @@ fn lower_spawn_region<'c>(
             (Identifier::new(gen.context, "topology_name"), name_attr),
         ])
         .add_regions([region]);
+    // The line and the file of the `spawn`, which a runtime error names.
+    spawn_builder = spawn_builder.add_attributes(&[(
+        Identifier::new(gen.context, "vx.line"),
+        IntegerAttribute::new(gen.i64_ty, this.span.line as i64).into(),
+    )]);
+    if let Some(file) = &gen.function_file {
+        spawn_builder = spawn_builder.add_attributes(&[(
+            Identifier::new(gen.context, "vx.file"),
+            melior::ir::attribute::StringAttribute::new(gen.context, file).into(),
+        )]);
+    }
 
-    // The declared arch travels on the spawn here exactly as on the flat path (Vx#352):
-    // without it, the same source lost its device image whenever flat codegen declined and
-    // this path took over -- silently, since the eligibility gate saw no attribute and a
-    // custom topology's id cannot enter the band fallback. Custom topologies only: built-ins
-    // declare no arch and ride the band, same asymmetry as the flat emitter.
-    if let syntax::Topology::Custom(name) = &this.top {
-        if let Some(desc) = gen.topologies.get(name) {
-            if let Some(arch) = &desc.arch {
-                let arch_attr =
-                    melior::ir::attribute::StringAttribute::new(gen.context, arch.as_ref()).into();
-                spawn_builder = spawn_builder
-                    .add_attributes(&[(Identifier::new(gen.context, "arch"), arch_attr)]);
-            }
-            if let Some(chip) = &desc.chip {
-                let chip_attr =
-                    melior::ir::attribute::StringAttribute::new(gen.context, chip.as_ref()).into();
-                spawn_builder = spawn_builder
-                    .add_attributes(&[(Identifier::new(gen.context, "chip"), chip_attr)]);
-            }
+    // What the proofs found, as the flat code generator writes it: the trip of the loop, and for
+    // a loop of blocks, the widest loop of threads and whether a barrier is in a thread loop.
+    let unit = melior::ir::Attribute::unit(gen.context);
+    if shape.is_some() {
+        spawn_builder =
+            spawn_builder.add_attributes(&[(Identifier::new(gen.context, "vx.across"), unit)]);
+    }
+    let trip_attr = |n: u64| IntegerAttribute::new(gen.i64_ty, n as i64).into();
+    if let Some((_, trip)) = one_loop {
+        spawn_builder = spawn_builder.add_attributes(&[(
+            Identifier::new(gen.context, "vx_parallel_trip"),
+            trip_attr(trip),
+        )]);
+    }
+    if let Some(imm) = two_level_trip.filter(|imm| imm & 0xffff_ffff > 0) {
+        let threads = match (imm >> 32) & 0xffff {
+            0 => 128,
+            n => n,
+        };
+        spawn_builder = spawn_builder.add_attributes(&[
+            (
+                Identifier::new(gen.context, "vx_parallel_trip"),
+                trip_attr(imm & 0xffff_ffff),
+            ),
+            (Identifier::new(gen.context, "vx_parallel_two_level"), unit),
+            (
+                Identifier::new(gen.context, "vx_parallel_threads"),
+                trip_attr(threads),
+            ),
+        ]);
+        if imm & crate::hir::flatten::SPAWN_COOP != 0 {
+            spawn_builder = spawn_builder
+                .add_attributes(&[(Identifier::new(gen.context, "vx_parallel_coop"), unit)]);
         }
+    }
+
+    // The arch travels on the spawn on both paths, so the device pipeline is chosen
+    // from the topology's descriptor rather than from its dispatch-id band. A declared
+    // topology reads it from the machine file; a built-in reads it from the built-in table.
+    let (desc_arch, desc_chip, desc_offload) =
+        crate::arch::topology_arch_and_chip(&this.top, &gen.topologies);
+    if let Some(arch) = &desc_arch {
+        let arch_attr =
+            melior::ir::attribute::StringAttribute::new(gen.context, arch.as_ref()).into();
+        spawn_builder =
+            spawn_builder.add_attributes(&[(Identifier::new(gen.context, "arch"), arch_attr)]);
+    }
+    if let Some(chip) = &desc_chip {
+        let chip_attr =
+            melior::ir::attribute::StringAttribute::new(gen.context, chip.as_ref()).into();
+        spawn_builder =
+            spawn_builder.add_attributes(&[(Identifier::new(gen.context, "chip"), chip_attr)]);
+    }
+    if let Some(bytes) = match &this.top {
+        crate::syntax::Topology::Custom(name, _) => gen
+            .topologies
+            .get(name)
+            .and_then(|d| crate::arch::shared_memory_capacity(d, gen.memories.values())),
+        _ => None,
+    } {
+        let bytes_attr = melior::ir::attribute::IntegerAttribute::new(
+            melior::ir::r#type::IntegerType::new(gen.context, 64).into(),
+            bytes as i64,
+        );
+        spawn_builder = spawn_builder.add_attributes(&[(
+            Identifier::new(gen.context, "shared_bytes"),
+            bytes_attr.into(),
+        )]);
+    }
+    // Whether the fleet may run it on a worker of another node. A built-in has no mark.
+    if let Some(offload) = desc_offload {
+        let offload_attr = melior::ir::attribute::BoolAttribute::new(gen.context, offload);
+        spawn_builder = spawn_builder
+            .add_attributes(&[(Identifier::new(gen.context, "offload"), offload_attr.into())]);
     }
 
     // Topology → plugin selection: if a hardware plugin claims this topology, record its
@@ -161,8 +330,18 @@ fn lower_spawn_region<'c>(
         spawn_builder = spawn_builder.add_results(&result_types);
     }
 
+    if let Some(maxnreg) = this.max_registers {
+        let maxnreg_attr =
+            melior::ir::attribute::IntegerAttribute::new(gen.i32_ty, maxnreg as i64).into();
+        spawn_builder = spawn_builder
+            .add_attributes(&[(Identifier::new(gen.context, "vx.maxnreg"), maxnreg_attr)]);
+    }
+
     let spawn_op = spawn_builder.build()?;
     let spawn_ref = block.append_operation(spawn_op);
+    if let Some(count) = count {
+        gen.emit_drop(count, None, None, block)?;
+    }
 
     if !needs_yield {
         let mut ret_builder = OperationBuilder::new("func.return", location);
@@ -196,8 +375,11 @@ impl<'c> LowerToMelior<'c> for syntax::TransferExpr {
         gen: &mut MeliorGenerator<'c>,
         block: melior::ir::BlockRef<'c, 'c>,
     ) -> Self::Output {
-        let (src_val, src_ty, block) = gen.generate_expr(&self.expr, block)?;
+        let (mut src_val, mut src_ty, block) = gen.generate_expr(&self.expr, block)?;
         let location = gen.loc();
+        // `&g` is the slot that holds g's memref, so the transfer reads the tensor out of it. The
+        // type of the lowered value says so, also for `&view` of a view of raw memory.
+        src_val = super::expr::load_tensor_slot(gen, &block, src_val, &mut src_ty)?;
 
         // Static byte size of the transferred tile, for the SS2 sub-space bump allocator.
         let tile_bytes = gen.infer_ast_type(&self.expr).and_then(|ty| {
@@ -238,10 +420,9 @@ impl<'c> LowerToMelior<'c> for syntax::TransferExpr {
         // at the first variable the value was bound to -- every `let` is an `alloca` and a store,
         // and the read is a load whose operand is the slot. The way home was compiled into a
         // `memcpy` from device memory for exactly that reason (#321, #348).
-        let source_topology_id = match gen.infer_ast_type(&self.expr) {
-            Some(syntax::Type::Pinned(_, top)) => crate::arch::topology_dispatch_id(&top),
-            _ => 0,
-        };
+        let source_topology_id = gen
+            .infer_ast_type(&self.expr)
+            .map_or(0, |ty| crate::arch::source_topology_id(&ty));
 
         use melior::ir::operation::OperationLike;
         let mut target_ty = src_ty;
@@ -310,7 +491,6 @@ impl<'c> LowerToMelior<'c> for syntax::TransferExpr {
         // Reconcile the operand with the static result: `memref.cast` is exactly the
         // dynamic-to-static reconciliation, and the AST type is the authority for the
         // shape it asserts.
-        let mut src_val = src_val;
         if let Some(t) = static_target {
             if src_ty != t {
                 src_val = crate::codegen::lower::cast_memref(gen, &block, src_val, src_ty, t)?;
@@ -335,6 +515,23 @@ impl<'c> LowerToMelior<'c> for syntax::TransferExpr {
             let cost_attr = IntegerAttribute::new(gen.i64_ty, cost as i64).into();
             transfer_builder = transfer_builder
                 .add_attributes(&[(Identifier::new(gen.context, "cost"), cost_attr)]);
+        }
+        if self.shared {
+            let unit = melior::ir::attribute::Attribute::unit(gen.context);
+            transfer_builder =
+                transfer_builder.add_attributes(&[(Identifier::new(gen.context, "shared"), unit)]);
+        }
+        if self.read_only_source {
+            let unit = melior::ir::attribute::Attribute::unit(gen.context);
+            transfer_builder = transfer_builder
+                .add_attributes(&[(Identifier::new(gen.context, "read_only_source"), unit)]);
+        }
+        if self.source_borrowed_for_call {
+            let unit = melior::ir::attribute::Attribute::unit(gen.context);
+            transfer_builder = transfer_builder.add_attributes(&[(
+                Identifier::new(gen.context, "source_borrowed_for_call"),
+                unit,
+            )]);
         }
 
         // Sub-space descriptor as IR metadata (SS1, subspace_scheduling.md): the target space name
@@ -440,6 +637,14 @@ impl<'c> LowerToMelior<'c> for syntax::TransferExpr {
         if user_lowering.is_some() {
             transfer_builder = transfer_builder.add_attributes(&[(
                 Identifier::new(gen.context, "user_lowered"),
+                melior::ir::attribute::Attribute::unit(gen.context),
+            )]);
+        }
+
+        // A `transfer_async`: a device copies in the background until a use of the tensor.
+        if self.is_async {
+            transfer_builder = transfer_builder.add_attributes(&[(
+                Identifier::new(gen.context, "async"),
                 melior::ir::attribute::Attribute::unit(gen.context),
             )]);
         }
@@ -724,4 +929,42 @@ impl<'c> LowerToMelior<'c> for JvpExpr {
         let call_ref = current_b.append_operation(call_op);
         Ok((call_ref.result(0)?.into(), ret_ty, current_b))
     }
+}
+
+/// The `?n` facts of the tensor parameters this region reads, assumed at the entry of the
+/// kernel body, in parameter order. Only names the region reads: an assume for a tensor the
+/// body never touches would make the kernel take an operand it did not need.
+fn assume_mult_of_params<'c>(
+    gen: &mut MeliorGenerator<'c>,
+    this: &syntax::SpawnOnExpr,
+    body_block: melior::ir::BlockRef<'c, 'c>,
+) -> Result<(), LowerError> {
+    let mut used = std::collections::HashSet::new();
+    for s in &this.stmts {
+        super::seam_cert::collect_stmt_idents(s, &mut used);
+    }
+    if let Some(r) = &this.ret {
+        super::seam_cert::collect_expr_idents(r, &mut used);
+    }
+    // Cloned out of `gen` so the loop below can reach `gen.env` while the names are held.
+    let candidates: Vec<(crate::symbol::Symbol, Vec<(usize, u64)>)> = gen
+        .extent_mults
+        .iter()
+        .filter(|(name, _)| {
+            used.contains(name.as_ref())
+                && gen
+                    .ast_env
+                    .get(name)
+                    .and_then(tensor_dims_of)
+                    .is_some_and(|dims| dims.iter().any(|d| matches!(d, syntax::Dim::Dyn(_))))
+        })
+        .cloned()
+        .collect();
+    for (name, mults) in candidates {
+        let Some(&(val, mlir_ty)) = gen.env.get(&name) else {
+            continue;
+        };
+        super::assume_extents_are_multiples(gen, val, mlir_ty, &mults, body_block)?;
+    }
+    Ok(())
 }

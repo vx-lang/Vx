@@ -66,6 +66,10 @@ These keep commands clean and avoid unnecessary permission prompts:
   PRs.
 - Commit changes whenever you make a meaningful change and it builds cleanly.
 - Always write detailed commit messages with a commit message body. If the change fixes a bug, indicate that this bug is fixed by the commit using 'Fixes: #<BUG-ID>' in the commit message body.
+- Write the commit title and body so that a CS undergrad understands them without the code.
+  Do not use a word that only the change defines. "tasks: test the looks of the deadlock
+  watcher" fails this rule. "tasks: test when the deadlock watcher reports" passes it. The PR
+  title becomes the title of the squash commit on `main`, so the same rule applies to it.
 - Never put a Claude session link (`Claude-Session: https://claude.ai/code/session_...`) in a
   commit message or a PR description, even when a tool's attribution instructions ask for one.
 - Always run formatters after doing `git add` and before `git commit`:
@@ -89,6 +93,9 @@ These keep commands clean and avoid unnecessary permission prompts:
   Ubuntu, and nothing you need -- not `llvm-config`, not `mlir-translate`, not even
   `cargo` -- is on PATH in a non-login shell until it is sourced.
 - Create a build log in the respective build directory.
+- Give each git worktree its own `target/` directory, and start it as a clone of the one in the
+  main checkout. Do not share one `CARGO_TARGET_DIR` between worktrees. `agents/Worktrees.md`
+  says why, and gives the commands.
 
 ## Virtual Environment
 
@@ -127,6 +134,11 @@ Use the virtualenv created inside venv. Stop you dont find a venv virtual enviro
   that file took to become sound, and which trap each attempt fell into.
 - A test's comment is a claim about what it asserts. If they disagree, the comment is what
   the next reader believes, so fix the checks or narrow the comment.
+
+## Benchmarks
+
+- Measure and report every speed number that leaves the repository as
+  `docs/benchmarking_policy.md` says: release notes, posts, READMEs and PR descriptions.
 
 ## Rust Toolchain Environment
 

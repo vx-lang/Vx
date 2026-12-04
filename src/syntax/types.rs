@@ -134,6 +134,20 @@ fn topology_index_eq(a: &Expr, b: &Expr) -> bool {
     a == b
 }
 
+/// The index of a declared topology. A bare name is device 0, so `X` and `X[0]` are one device.
+/// Constant indices compare by value, also with a bare name, so the relation stays transitive.
+fn declared_index_eq(a: &Option<Box<Expr>>, b: &Option<Box<Expr>>) -> bool {
+    let value = |e: &Option<Box<Expr>>| match e {
+        None => Some(0),
+        Some(e) => crate::arch::const_topology_index(e),
+    };
+    match (value(a), value(b), a, b) {
+        (Some(x), Some(y), _, _) => x == y,
+        (_, _, Some(x), Some(y)) => topology_index_eq(x, y),
+        _ => false,
+    }
+}
+
 /// Two topologies are equal when they name the SAME DEVICE.
 ///
 /// Hand-written rather than derived, and that is a semantic choice, not a style one. The
@@ -186,7 +200,9 @@ impl PartialEq for Topology {
             (Topology::NPU(a), Topology::NPU(b))
             | (Topology::AccCore(a), Topology::AccCore(b))
             | (Topology::GPU(a), Topology::GPU(b)) => topology_index_eq(a, b),
-            (Topology::Custom(a), Topology::Custom(b)) => a == b,
+            (Topology::Custom(a, ia), Topology::Custom(b, ib)) => {
+                a == b && declared_index_eq(ia, ib)
+            }
             (Topology::Slice(ba, sa, ea), Topology::Slice(bb, sb, eb)) => {
                 ba == bb && topology_index_eq(sa, sb) && topology_index_eq(ea, eb)
             }
@@ -280,7 +296,7 @@ impl Placement {
     /// other direction -- and `complete` replaces it.
     pub fn at(space: MemorySpace) -> Self {
         let topology = crate::arch::owning_topology_in(&space, &Default::default())
-            .unwrap_or_else(|_| Topology::Custom(Symbol::from(space.name().as_str())));
+            .unwrap_or_else(|_| Topology::Custom(Symbol::from(space.name().as_str()), None));
         Self {
             topology,
             space,
@@ -344,7 +360,7 @@ impl Placement {
     pub fn as_written(&self) -> String {
         match self.stated {
             Stated::Device => match self.topology.kind() {
-                TopologyKind::Custom(name) => format!("Topology::{name}"),
+                TopologyKind::Custom(_) => self.topology.to_string(),
                 builtin => format!("Topology::{builtin:?}"),
             },
             Stated::Space => format!("Memory::{}", self.space.name()),
@@ -374,7 +390,10 @@ pub enum Topology {
     /// A user-defined topology, identified by name and described in the topology
     /// registry (`crate::arch::topology_descriptor`). This is the open identity that
     /// lets users add their own topologies without editing the language.
-    Custom(Symbol),
+    ///
+    /// The index picks one device of a topology that declares `count:`. A bare name has
+    /// `None`, and it means device 0.
+    Custom(Symbol, Option<Box<Expr>>),
     Current,
 }
 
@@ -420,6 +439,12 @@ impl MemorySpace {
         }
     }
 }
+
+/// `on Topology::Any` says that a function runs where it is called. The parser writes it as a
+/// generic topology parameter named `ANY_TOPOLOGY_PARAM`. No program can write that name, so no
+/// parameter type can bind it.
+pub const ANY_TOPOLOGY: &str = "Any";
+pub const ANY_TOPOLOGY_PARAM: &str = "$Any";
 
 #[derive(Debug, PartialEq, Eq, Hash, Clone)]
 pub enum TopologyKind {
@@ -471,7 +496,10 @@ impl std::fmt::Display for Topology {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Topology::")?;
         match self {
-            Topology::NPU(e) | Topology::AccCore(e) | Topology::GPU(e) => {
+            Topology::NPU(e)
+            | Topology::AccCore(e)
+            | Topology::GPU(e)
+            | Topology::Custom(_, Some(e)) => {
                 write!(f, "{}[", self.kind())?;
                 write_index(f, e)?;
                 write!(f, "]")
@@ -521,6 +549,18 @@ impl Topology {
         ))))
     }
 
+    /// `Topology::<name>[index]`, device `index` of a declared topology.
+    pub fn declared_device(name: Symbol, index: i64) -> Topology {
+        Topology::Custom(
+            name,
+            Some(Box::new(Expr::Number(crate::syntax::NumberExpr::new(
+                index.to_string(),
+                None,
+                crate::syntax::Span::default(),
+            )))),
+        )
+    }
+
     pub fn kind(&self) -> TopologyKind {
         match self {
             Topology::CPU => TopologyKind::CPU,
@@ -531,8 +571,13 @@ impl Topology {
             Topology::GPU(_) => TopologyKind::GPU,
             Topology::CpuAvx512 => TopologyKind::CpuAvx512,
             Topology::CpuNeon => TopologyKind::CpuNeon,
-            Topology::Slice(..) => TopologyKind::Slice,
-            Topology::Custom(name) => TopologyKind::Custom(name.clone()),
+            // A slice of a declared topology is devices of that topology, with its memory and its
+            // element types. The built-in `Slice` kind is a range of NPUs.
+            Topology::Slice(base, ..) => match base.kind() {
+                declared @ TopologyKind::Custom(_) => declared,
+                _ => TopologyKind::Slice,
+            },
+            Topology::Custom(name, _) => TopologyKind::Custom(name.clone()),
             Topology::Current => TopologyKind::Current,
         }
     }
@@ -548,7 +593,10 @@ impl Topology {
             _ => None,
         };
         match self {
-            Topology::NPU(e) | Topology::AccCore(e) | Topology::GPU(e) => literal(e),
+            Topology::NPU(e)
+            | Topology::AccCore(e)
+            | Topology::GPU(e)
+            | Topology::Custom(_, Some(e)) => literal(e),
             _ => None,
         }
     }
@@ -586,6 +634,9 @@ impl Topology {
             Topology::NPU(e) => Topology::NPU(Box::new(e.substitute(mapping))),
             Topology::GPU(e) => Topology::GPU(Box::new(e.substitute(mapping))),
             Topology::AccCore(e) => Topology::AccCore(Box::new(e.substitute(mapping))),
+            Topology::Custom(name, Some(e)) => {
+                Topology::Custom(name.clone(), Some(Box::new(e.substitute(mapping))))
+            }
             Topology::Slice(base, start, end) => Topology::Slice(
                 Box::new(base.substitute(mapping)),
                 Box::new(start.substitute(mapping)),
@@ -619,7 +670,8 @@ impl Topology {
             Topology::Slice(base, start, end) => {
                 format!("{}[{}..{}]", base.display_name(), idx(start), idx(end))
             }
-            Topology::Custom(name) => name.to_string(),
+            Topology::Custom(name, None) => name.to_string(),
+            Topology::Custom(name, Some(e)) => format!("{name}[{}]", idx(e)),
             Topology::Current => "Current".to_string(),
         }
     }
@@ -636,6 +688,8 @@ pub enum ElementType {
     /// OCP fp4 (E2M1). Blackwell-class tensor cores have it; Hopper does not,
     /// which is the boundary a machine file needs to be able to state.
     F4E2M1,
+    /// OCP E8M0: a power of two from 2^-127 to 2^127, or NaN. It holds the block scales of MXFP4.
+    F8E8M0,
     I4,
     U4,
     I8,
@@ -662,13 +716,26 @@ pub enum ElementType {
 /// `Static` is the common case and `Dyn` the exception, so boxing the expression would cost
 /// an allocation per dimension of every tensor type to shrink the rare `?`.
 #[allow(clippy::large_enum_variant)]
-#[derive(Debug, PartialEq, Clone)]
+#[derive(Debug, Clone)]
 pub enum Dim {
     /// `[2, 3]`, `[N, M]`, `[BATCH * CTX]`: a literal, a const-generic name, or an expression
     /// the checker folds. Everything a dimension could be before `?` existed.
     Static(Expr),
-    /// `?`: the extent is a run-time value. Carries nothing; the rank is the list's length.
-    Dyn,
+    /// `?`: the extent is a run-time value; the rank is the list's length. `?n` also gives the
+    /// extent a name that the function's body and contracts read (`docs/lang/types.md`).
+    Dyn(Option<Symbol>),
+}
+
+/// The name of a run-time extent is not part of its type: `Tensor<f32, [?n]>` is the type
+/// `Tensor<f32, [?]>`, so a tensor of either type fits where the other is asked.
+impl PartialEq for Dim {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Dim::Static(a), Dim::Static(b)) => a == b,
+            (Dim::Dyn(_), Dim::Dyn(_)) => true,
+            _ => false,
+        }
+    }
 }
 
 impl Dim {
@@ -676,7 +743,15 @@ impl Dim {
     pub fn as_static(&self) -> Option<&Expr> {
         match self {
             Dim::Static(e) => Some(e),
-            Dim::Dyn => None,
+            Dim::Dyn(_) => None,
+        }
+    }
+
+    /// The name that `?n` gives a run-time extent.
+    pub fn extent_name(&self) -> Option<&Symbol> {
+        match self {
+            Dim::Dyn(name) => name.as_ref(),
+            Dim::Static(_) => None,
         }
     }
 
@@ -691,9 +766,26 @@ impl Dim {
     pub fn substitute(&self, mapping: &std::collections::HashMap<Symbol, Type>) -> Dim {
         match self {
             Dim::Static(e) => Dim::Static(e.substitute(mapping)),
-            Dim::Dyn => Dim::Dyn,
+            Dim::Dyn(name) => Dim::Dyn(name.clone()),
         }
     }
+}
+
+/// Each `?n` in the tensor types of `params`, in order: the name, the index of the parameter,
+/// and the axis. A parameter's tensor can be behind `&` or `&mut`; the parser refuses a name
+/// anywhere else.
+pub fn extent_names(params: &[(Symbol, Type)]) -> Vec<(Symbol, usize, usize)> {
+    let mut out = Vec::new();
+    for (p, (_, ty)) in params.iter().enumerate() {
+        if let Type::Tensor(_, dims, _) = ty.behind_refs() {
+            for (axis, d) in dims.iter().enumerate() {
+                if let Some(name) = d.extent_name() {
+                    out.push((name.clone(), p, axis));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Split a type-argument list on the commas that separate ARGUMENTS, ignoring those inside a
@@ -729,9 +821,10 @@ pub fn substitute_type_name(
     name: &str,
     mapping: &std::collections::HashMap<Symbol, Type>,
 ) -> String {
-    // `&T` and `&mut T`: the reference stays, what it refers to is substituted.
+    // `&T`, `&mut T`, `*mut T` and `*const T`: the reference or pointer stays, what it refers
+    // to is substituted.
     let trimmed = name.trim();
-    for prefix in ["&mut ", "&"] {
+    for prefix in ["&mut ", "&", "*mut ", "*const "] {
         if let Some(rest) = trimmed.strip_prefix(prefix) {
             return format!("{prefix}{}", substitute_type_name(rest, mapping));
         }
@@ -773,13 +866,37 @@ pub fn substitute_type_name(
     )
 }
 
+/// The memory variable that a tensor's placement names: `M` in `Tensor<f32, [4], Memory::M>`, where
+/// `M` may be a `<M : Memory>` parameter. Only a written memory can be one.
+pub fn memory_variable(p: &Placement) -> Option<&Symbol> {
+    match (&p.space, p.written()) {
+        (MemorySpace::Custom(name), Written::Space) => Some(name),
+        _ => None,
+    }
+}
+
+/// `place`, with a memory variable replaced by the memory that `mapping` binds it to.
+pub(crate) fn substitute_memory(
+    place: &Option<Placement>,
+    mapping: &std::collections::HashMap<Symbol, Type>,
+) -> Option<Placement> {
+    let bound = place
+        .as_ref()
+        .and_then(memory_variable)
+        .and_then(|name| mapping.get(name))
+        .and_then(Type::as_memory_argument);
+    match bound {
+        Some(memory) => memory.clone(),
+        None => place.clone(),
+    }
+}
+
 #[derive(Debug, PartialEq, Clone)]
 pub enum Type {
     /// A shaped tensor. Its extents are part of the type, so `[2, 3]` and `[4, 5]` are
     /// different types and get different monomorphs (Vx#401); each is a [`Dim`], so a
     /// run-time extent is spelled per position rather than by a different type.
     Tensor(ElementType, Vec<Dim>, Option<Placement>),
-    Matrix,
     Ref(Box<Type>, MemorySpace),
     Borrow {
         inner: Box<Type>,
@@ -795,6 +912,12 @@ pub enum Type {
     Struct(Symbol, Option<crate::gid::TypeId>),
     Enum(Symbol, Option<crate::gid::TypeId>),
     Verified(Box<Type>),
+    /// A tensor whose elements are all different. It is read only, so the claim holds while it
+    /// lives.
+    Distinct(Box<Type>),
+    /// A table of `[start, end)` ranges, one in each row, that do not overlap. It is read only, so
+    /// the claim holds while it lives.
+    DisjointRanges(Box<Type>),
     Pinned(Box<Type>, Topology),
     Generic(Symbol, Option<crate::gid::TypeId>), // e.g. T
     GenericInstance(Box<Type>, Vec<Type>),       // e.g. Config<f32>
@@ -874,12 +997,53 @@ pub fn mangle_method(
 }
 
 impl Type {
+    /// Each name that `?n` gives an extent anywhere in this type, also in a type inside it.
+    pub fn all_extent_names(&self, out: &mut Vec<Symbol>) {
+        match self {
+            Type::Tensor(_, dims, _) => {
+                out.extend(dims.iter().filter_map(Dim::extent_name).cloned())
+            }
+            Type::Ref(inner, _)
+            | Type::Borrow { inner, .. }
+            | Type::Pointer(inner, ..)
+            | Type::Verified(inner)
+            | Type::Distinct(inner)
+            | Type::DisjointRanges(inner)
+            | Type::Pinned(inner, _) => inner.all_extent_names(out),
+            Type::GenericInstance(base, args) => {
+                base.all_extent_names(out);
+                args.iter().for_each(|a| a.all_extent_names(out));
+            }
+            Type::Function(params, ret, _) | Type::Closure(params, ret) => {
+                params.iter().for_each(|p| p.all_extent_names(out));
+                ret.all_extent_names(out);
+            }
+            Type::Module(_, symbols) => symbols.values().for_each(|t| t.all_extent_names(out)),
+            Type::Scalar(_)
+            | Type::Struct(..)
+            | Type::Enum(..)
+            | Type::Generic(..)
+            | Type::Simd(..)
+            | Type::Const(_)
+            | Type::Unknown => {}
+        }
+    }
+
+    /// The type that `&` and `&mut` layers refer to.
+    pub fn behind_refs(&self) -> &Type {
+        match self {
+            Type::Ref(inner, _) | Type::Borrow { inner, .. } => inner.behind_refs(),
+            other => other,
+        }
+    }
+
     pub fn is_linear(&self) -> bool {
         match self {
             Type::Ref(_, _)
             | Type::Tensor(_, _, _)
-            | Type::Matrix
             | Type::Verified(_)
+            | Type::Distinct(_)
+            | Type::DisjointRanges(_)
             | Type::Pinned(_, _)
             | Type::Enum(_, _) => true,
             // `void` is spelled as a struct, but there is nothing in it to move.
@@ -892,6 +1056,10 @@ impl Type {
 
     pub fn substitute(&self, mapping: &std::collections::HashMap<Symbol, Type>) -> Type {
         match self {
+            // A trait's `Self` has no concrete target while the parser reads its body.
+            Type::Struct(name, None) if name.as_ref() == "Self" => {
+                mapping.get(name).cloned().unwrap_or_else(|| self.clone())
+            }
             Type::Generic(name, _) => {
                 if let Some(concrete) = mapping.get(name) {
                     concrete.clone()
@@ -916,9 +1084,11 @@ impl Type {
                 is_mut: *is_mut,
                 region_id: *region_id,
             },
-            Type::Pointer(inner, mem, is_mut) => {
-                Type::Pointer(Box::new(inner.substitute(mapping)), mem.clone(), *is_mut)
-            }
+            Type::Pointer(inner, mem, is_mut) => Type::Pointer(
+                Box::new(inner.substitute(mapping)),
+                substitute_memory(mem, mapping),
+                *is_mut,
+            ),
             Type::Tensor(el_ty, dims, top) => {
                 let new_el_ty = if let ElementType::Generic(ref name) = el_ty {
                     if let Some(Type::Scalar(concrete_el)) = mapping.get(name) {
@@ -930,10 +1100,14 @@ impl Type {
                     el_ty.clone()
                 };
                 let new_dims = dims.iter().map(|d| d.substitute(mapping)).collect();
-                Type::Tensor(new_el_ty, new_dims, top.clone())
+                Type::Tensor(new_el_ty, new_dims, substitute_memory(top, mapping))
             }
             Type::Ref(inner, mem) => Type::Ref(Box::new(inner.substitute(mapping)), mem.clone()),
             Type::Verified(inner) => Type::Verified(Box::new(inner.substitute(mapping))),
+            Type::Distinct(inner) => Type::Distinct(Box::new(inner.substitute(mapping))),
+            Type::DisjointRanges(inner) => {
+                Type::DisjointRanges(Box::new(inner.substitute(mapping)))
+            }
             Type::Pinned(inner, top) => {
                 Type::Pinned(Box::new(inner.substitute(mapping)), top.clone())
             }
@@ -974,6 +1148,8 @@ impl Type {
     pub fn placement(&self) -> Option<&Placement> {
         match self {
             Type::Tensor(_, _, p) => p.as_ref(),
+            // A `Distinct` tensor is the tensor, with a claim about its values.
+            Type::Distinct(inner) | Type::DisjointRanges(inner) => inner.placement(),
             _ => None,
         }
     }
@@ -995,6 +1171,8 @@ impl Type {
             | Type::Ref(inner, _)
             | Type::Pointer(inner, ..)
             | Type::Verified(inner)
+            | Type::Distinct(inner)
+            | Type::DisjointRanges(inner)
             | Type::Pinned(inner, _) => inner.has_generic_params(),
             Type::Function(params, ret, _) | Type::Closure(params, ret) => {
                 params.iter().any(Type::has_generic_params) || ret.has_generic_params()
@@ -1010,6 +1188,8 @@ impl Type {
             | Type::Borrow { inner, .. }
             | Type::Pointer(inner, _, _)
             | Type::Verified(inner)
+            | Type::Distinct(inner)
+            | Type::DisjointRanges(inner)
             | Type::Pinned(inner, _) => inner.mentions_tensor(),
             Type::GenericInstance(base, args) => {
                 base.mentions_tensor() || args.iter().any(Type::mentions_tensor)
@@ -1018,8 +1198,7 @@ impl Type {
                 params.iter().any(Type::mentions_tensor) || ret.mentions_tensor()
             }
             Type::Module(_, exports) => exports.values().any(Type::mentions_tensor),
-            Type::Matrix
-            | Type::Scalar(_)
+            Type::Scalar(_)
             | Type::Struct(..)
             | Type::Enum(..)
             | Type::Generic(..)
@@ -1039,6 +1218,8 @@ impl Type {
             Type::Ref(inner, _)
             | Type::Borrow { inner, .. }
             | Type::Verified(inner)
+            | Type::Distinct(inner)
+            | Type::DisjointRanges(inner)
             | Type::Pinned(inner, _) => inner.states_a_location(),
             Type::GenericInstance(base, args) => {
                 base.states_a_location() || args.iter().any(Type::states_a_location)
@@ -1047,14 +1228,27 @@ impl Type {
                 params.iter().any(Type::states_a_location) || ret.states_a_location()
             }
             Type::Module(_, exports) => exports.values().any(Type::states_a_location),
-            Type::Matrix
-            | Type::Scalar(_)
+            Type::Scalar(_)
             | Type::Struct(..)
             | Type::Enum(..)
             | Type::Generic(..)
             | Type::Simd(..)
             | Type::Const(_)
             | Type::Unknown => false,
+        }
+    }
+
+    /// The memory that a `<M : Memory>` parameter is bound to, as the mapping of an instance holds
+    /// it: a pointer of unknown type into that memory. `None` inside is host memory.
+    pub fn memory_argument(memory: Option<Placement>) -> Type {
+        Type::Pointer(Box::new(Type::Unknown), memory, false)
+    }
+
+    /// The memory of a [`Type::memory_argument`].
+    pub fn as_memory_argument(&self) -> Option<&Option<Placement>> {
+        match self {
+            Type::Pointer(inner, memory, false) if **inner == Type::Unknown => Some(memory),
+            _ => None,
         }
     }
 
@@ -1077,6 +1271,8 @@ impl Type {
             Type::Ref(inner, _)
             | Type::Borrow { inner, .. }
             | Type::Verified(inner)
+            | Type::Distinct(inner)
+            | Type::DisjointRanges(inner)
             | Type::Pinned(inner, _) => inner.for_each_placement(f),
             Type::GenericInstance(base, args) => {
                 base.for_each_placement(f);
@@ -1097,7 +1293,7 @@ impl Type {
 
 /// The value of a const generic argument written with numbers and `+ - * /`, as text: `3.14`,
 /// `-2`, or `3` for `1 + 2`. `None` for anything else.
-fn const_value_text(e: &crate::syntax::Expr) -> Option<String> {
+pub(crate) fn const_value_text(e: &crate::syntax::Expr) -> Option<String> {
     use crate::syntax::expr::{BinaryOp, UnaryOp};
     use crate::syntax::Expr;
     #[derive(Clone, Copy)]
@@ -1177,6 +1373,18 @@ impl ElementType {
         matches!(self, I4 | I8 | I16 | I32 | I64 | I128)
     }
 
+    /// Whether this is an unsigned integer, `usize` included. `bool` is not.
+    pub fn is_unsigned_int(&self) -> bool {
+        use ElementType::*;
+        matches!(self, U4 | U8 | U16 | U32 | U64 | U128 | USize)
+    }
+
+    /// Whether this and `other` are integers with the same number of bits, as `i8` and `u8`.
+    pub fn is_int_of_the_same_width(&self, other: &ElementType) -> bool {
+        let int = |e: &ElementType| e.is_signed_int() || e.is_unsigned_int();
+        int(self) && int(other) && self.bits() == other.bits()
+    }
+
     /// Whether this is a floating-point element type (`f16`/`f32`/`f64`/`bf16`/`f8e4m3`/`f8e5m2`).
     pub fn is_float(&self) -> bool {
         matches!(
@@ -1188,7 +1396,13 @@ impl ElementType {
                 | ElementType::F8E4M3
                 | ElementType::F8E5M2
                 | ElementType::F4E2M1
+                | ElementType::F8E8M0
         )
+    }
+
+    /// Whether this is a 16-bit float type (`f16` or `bf16`).
+    pub fn is_half(&self) -> bool {
+        matches!(self, ElementType::F16 | ElementType::BF16)
     }
 
     /// Storage width in bits — the single source of truth for element widths, from which
@@ -1201,7 +1415,7 @@ impl ElementType {
     pub fn is_narrow_float(&self) -> bool {
         matches!(
             self,
-            ElementType::F8E4M3 | ElementType::F8E5M2 | ElementType::F4E2M1
+            ElementType::F8E4M3 | ElementType::F8E5M2 | ElementType::F4E2M1 | ElementType::F8E8M0
         )
     }
 
@@ -1210,6 +1424,9 @@ impl ElementType {
     /// of the `vx-expand-narrow-floats` pass, for a constant that never reaches it: MLIR would
     /// fold a literal too large for `f8e4m3` to NaN. `None` for any other type.
     pub fn nearest_narrow_value(&self, x: f64) -> Option<f64> {
+        if *self == ElementType::F8E8M0 {
+            return Some(power_of_two_below(x));
+        }
         let (mant_bits, bias, max_finite): (i32, i32, u32) = match self {
             ElementType::F8E4M3 => (3, 7, 0x7E),
             ElementType::F8E5M2 => (2, 15, 0x7B),
@@ -1245,7 +1462,11 @@ impl ElementType {
         Some(match self {
             ElementType::Bool => 1,
             ElementType::I4 | ElementType::U4 | ElementType::F4E2M1 => 4,
-            ElementType::I8 | ElementType::U8 | ElementType::F8E4M3 | ElementType::F8E5M2 => 8,
+            ElementType::I8
+            | ElementType::U8
+            | ElementType::F8E4M3
+            | ElementType::F8E5M2
+            | ElementType::F8E8M0 => 8,
             ElementType::F16 | ElementType::BF16 | ElementType::I16 | ElementType::U16 => 16,
             ElementType::F32 | ElementType::I32 | ElementType::U32 => 32,
             ElementType::F64 | ElementType::I64 | ElementType::U64 | ElementType::USize => 64,
@@ -1260,7 +1481,7 @@ impl ElementType {
     /// with a fractional part -- those are type errors reported elsewhere, and answering
     /// "out of range" for them would name the wrong defect).
     pub fn accepts_integer_literal(&self, text: &str) -> Option<bool> {
-        if text.contains('.') {
+        if is_float_literal_spelling(text) {
             return None;
         }
         if *self == ElementType::USize {
@@ -1299,6 +1520,27 @@ impl ElementType {
     }
 }
 
+/// `x as f8e8m0`: the largest power of two that is at most `x`. A value below 2^-127, 0 included,
+/// gives 2^-127, and a value above 2^127 gives 2^127. A value below 0 gives NaN. These are the
+/// rules of the `vx-expand-narrow-floats` pass.
+fn power_of_two_below(x: f64) -> f64 {
+    if x < 0.0 || x.is_nan() {
+        return f64::NAN;
+    }
+    if x >= 2f64.powi(127) {
+        return 2f64.powi(127);
+    }
+    if x <= 2f64.powi(-127) {
+        return 2f64.powi(-127);
+    }
+    let mut p = 2f64.powi(x.log2().floor() as i32);
+    // `log2` can round up to the next whole number for a value just below a power of two.
+    if p > x {
+        p /= 2.0;
+    }
+    p
+}
+
 impl std::fmt::Display for ElementType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -1309,6 +1551,7 @@ impl std::fmt::Display for ElementType {
             ElementType::F8E4M3 => write!(f, "f8e4m3"),
             ElementType::F8E5M2 => write!(f, "f8e5m2"),
             ElementType::F4E2M1 => write!(f, "f4e2m1"),
+            ElementType::F8E8M0 => write!(f, "f8e8m0"),
             ElementType::I4 => write!(f, "i4"),
             ElementType::U4 => write!(f, "u4"),
             ElementType::I8 => write!(f, "i8"),
@@ -1330,6 +1573,12 @@ impl std::fmt::Display for ElementType {
     }
 }
 
+/// Whether a numeric spelling denotes a float: a decimal point, or a scientific exponent
+/// (`1e-15` has no `.` but is still a float).
+pub fn is_float_literal_spelling(s: &str) -> bool {
+    s.contains('.') || s.contains('e') || s.contains('E')
+}
+
 impl std::str::FromStr for ElementType {
     type Err = String;
 
@@ -1342,6 +1591,7 @@ impl std::str::FromStr for ElementType {
             "f8e4m3" => Ok(ElementType::F8E4M3),
             "f8e5m2" => Ok(ElementType::F8E5M2),
             "f4e2m1" => Ok(ElementType::F4E2M1),
+            "f8e8m0" => Ok(ElementType::F8E8M0),
             "i4" => Ok(ElementType::I4),
             "u4" => Ok(ElementType::U4),
             "i8" => Ok(ElementType::I8),
@@ -1418,7 +1668,8 @@ impl std::fmt::Display for Type {
                             write!(f, "{}", id.name)?
                         }
                         Dim::Static(_) => write!(f, "{{..}}")?,
-                        Dim::Dyn => write!(f, "?")?,
+                        Dim::Dyn(None) => write!(f, "?")?,
+                        Dim::Dyn(Some(name)) => write!(f, "?{name}")?,
                     }
                 }
                 write!(f, "]")?;
@@ -1457,9 +1708,10 @@ impl std::fmt::Display for Type {
                 write!(f, "| -> {}", ret)
             }
             Type::Verified(inner) => write!(f, "Verified<{inner}>"),
+            Type::Distinct(inner) => write!(f, "Distinct<{inner}>"),
+            Type::DisjointRanges(inner) => write!(f, "DisjointRanges<{inner}>"),
             Type::Ref(inner, space) => write!(f, "Ref<{inner}, Memory::{}>", space.name()),
             Type::Pinned(inner, topo) => write!(f, "Pinned<{inner}, {topo}>"),
-            Type::Matrix => write!(f, "Matrix"),
             Type::Module(path, _) => write!(f, "module {path}"),
         }
     }
@@ -1495,7 +1747,7 @@ impl Mangle for Type {
             // Extents are part of the identity: `[2, 3]` and `[4, 5]` are different types that
             // lower to different memrefs, so a generic instantiated at both needs two symbols
             // rather than one body serving both (Vx#401). Rank alone was too coarse to separate
-            // them. Topology stays excluded. A dimension the canonical forms below cannot spell
+            // them. Function specializations add placement separately. A dimension these forms cannot spell
             // contributes `d`, which is why two such dimensions can still share a name. `?` is
             // `_`, a character a symbol may carry.
             Type::Tensor(el, dims, _) => {
@@ -1507,12 +1759,11 @@ impl Mangle for Type {
                         Dim::Static(Expr::Number(n)) => write!(w, "{}", n.value)?,
                         Dim::Static(Expr::Identifier(id)) => write!(w, "{}", id.name)?,
                         Dim::Static(_) => write!(w, "d")?,
-                        Dim::Dyn => write!(w, "_")?,
+                        Dim::Dyn(_) => write!(w, "_")?,
                     }
                 }
                 Ok(())
             }
-            Type::Matrix => write!(w, "Matrix"),
             Type::Struct(name, _) => write!(w, "{}", name),
             Type::Enum(name, _) => write!(w, "{}", name),
             Type::Generic(name, _) => write!(w, "{}", name),
@@ -1524,10 +1775,32 @@ impl Mangle for Type {
                 }
                 Ok(())
             }
-            Type::Function(..) => write!(w, "fn"),
-            Type::Closure(_, _) => write!(w, "closure"),
+            // The signature is part of the identity: a generic called with `fn(i64) -> i64` and
+            // with `fn(i64) -> f64` needs two symbols. The count keeps the parameters apart from
+            // the return type.
+            Type::Function(params, ret, _) | Type::Closure(params, ret) => {
+                let kind = if matches!(self, Type::Function(..)) {
+                    "fn"
+                } else {
+                    "closure"
+                };
+                write!(w, "{kind}{}", params.len())?;
+                for p in params.iter().chain(std::iter::once(&**ret)) {
+                    write!(w, "$")?;
+                    p.mangle_to(w)?;
+                }
+                Ok(())
+            }
             Type::Verified(inner) => {
                 write!(w, "Verified$")?;
+                inner.mangle_to(w)
+            }
+            Type::Distinct(inner) => {
+                write!(w, "Distinct$")?;
+                inner.mangle_to(w)
+            }
+            Type::DisjointRanges(inner) => {
+                write!(w, "DisjointRanges$")?;
                 inner.mangle_to(w)
             }
             Type::Pinned(inner, _) => {
@@ -1557,6 +1830,24 @@ impl Mangle for ElementType {
             _ => write!(w, "{}", self),
         }
     }
+}
+
+/// The placed tensor of the type of `transfer_async(x, M)`, `T` in `Token<T>`. A type that the
+/// program declares has a declaration, so a `struct Token` of the program is not a token. The
+/// code generators lower a token as its tensor.
+pub fn transfer_token_inner(ty: &Type) -> Option<&Type> {
+    match ty {
+        Type::GenericInstance(base, args) if args.len() == 1 => match base.as_ref() {
+            Type::Struct(name, None) if name.as_ref() == "Token" => args.first(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether `ty` is the token of a `lanes::copy_async`, `Token<void>`.
+pub fn is_copy_token(ty: &Type) -> bool {
+    matches!(transfer_token_inner(ty), Some(Type::Struct(name, None)) if name.as_ref() == "void")
 }
 
 #[cfg(test)]
@@ -1592,6 +1883,7 @@ mod tests {
             Type::Tensor(
                 ElementType::F32,
                 vec![Dim::Static(Expr::Number(NumberExpr {
+                    written: None,
                     value: "4".into(),
                     ty: None,
                     span: Span::default(),
@@ -1729,7 +2021,6 @@ mod tests {
     #[test]
     fn test_type_is_linear_true_cases() {
         assert!(Type::Tensor(ElementType::F32, vec![], None).is_linear());
-        assert!(Type::Matrix.is_linear());
         assert!(Type::Ref(
             Box::new(Type::Scalar(ElementType::I32)),
             MemorySpace::CPUDRAM
@@ -1808,6 +2099,12 @@ mod tests {
             make_npu_expr("4"),
         );
         assert_eq!(slice.kind(), TopologyKind::Slice);
+        let declared = Topology::Slice(
+            Box::new(Topology::Custom("Dev".into(), Some(make_npu_expr("0")))),
+            make_npu_expr("0"),
+            make_npu_expr("2"),
+        );
+        assert_eq!(declared.kind(), TopologyKind::Custom("Dev".into()));
     }
 
     #[test]
@@ -1861,14 +2158,14 @@ mod tests {
     }
 
     #[test]
-    fn test_mangle_tensor_ignores_topology_and_shape() {
+    fn legacy_type_mangle_omits_tensor_placement() {
         let ty_with = Type::Tensor(
             ElementType::F32,
             vec![],
             Some(Placement::on(Topology::gpu(0))),
         );
         let ty_without = Type::Tensor(ElementType::F32, vec![], None);
-        // Topology is intentionally not included in mangling
+        // Function specializations add placement to this legacy name separately.
         assert_eq!(ty_with.mangle(), ty_without.mangle());
         assert_eq!(ty_with.mangle(), "Tensor$f32");
     }
@@ -2023,7 +2320,8 @@ mod tests {
             Topology::CpuAvx512,
             Topology::CpuNeon,
             Topology::Slice(Box::new(Topology::CPU), idx(), idx()),
-            Topology::Custom("Dev".into()),
+            Topology::Custom("Dev".into(), None),
+            Topology::Custom("Dev".into(), Some(idx())),
             Topology::Current,
         ];
         for t in &all {
@@ -2038,6 +2336,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A declared topology with no index is its device 0, and no other device.
+    #[test]
+    fn a_bare_declared_topology_is_its_device_0() {
+        let at = |i: &str| {
+            Topology::Custom(
+                "Dev".into(),
+                Some(Box::new(Expr::Number(NumberExpr::new(
+                    i.to_string(),
+                    None,
+                    Span::default(),
+                )))),
+            )
+        };
+        let bare = Topology::Custom("Dev".into(), None);
+        assert_eq!(bare, at("0"));
+        assert_eq!(at("0"), bare);
+        assert_ne!(bare, at("1"));
+        assert_ne!(at("1"), bare);
+        assert_ne!(bare, Topology::Custom("Other".into(), None));
     }
 
     /// `Display` and `from_name` each list the built-in names, so the two lists must agree:

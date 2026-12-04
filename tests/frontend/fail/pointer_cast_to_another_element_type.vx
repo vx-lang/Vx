@@ -5,13 +5,14 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// A pointer cast may change `const` to `mut`, not what the pointer points at.
+// A pointer cast may change `const` to `mut`, not what the pointer points at. Only a cast to
+// `void` drops the element type (a_void_pointer_cannot_be_read.vx).
 //
 // RUN: not vxc %s 2>&1 | FileCheck %s
 
 fn main() -> i32 {
   let lit : *const i8 = "xyz";
-  // CHECK: Unsupported cast: cannot cast from Pointer(Scalar(I8), None, false) to Pointer(Scalar(I64), None, false)
+  // CHECK: Unsupported cast: cannot cast from `*const i8` to `*const i64`
   let wide : *const i64 = lit as *const i64;
   return 0;
 }

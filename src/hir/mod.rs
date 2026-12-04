@@ -19,14 +19,19 @@ mod comptime_interpreter;
 pub mod decl_check;
 pub mod env;
 pub mod expr;
+pub mod farkas;
 pub mod flatten;
+pub mod frees;
+pub mod lrat;
 pub mod memory;
 pub mod places;
 pub mod provenance;
 pub mod prover;
 pub mod seam;
+pub mod smt_check;
 pub mod solver;
 pub mod stmt;
+pub mod vx_solver;
 
 pub use env::*;
 #[cfg(test)]
@@ -180,7 +185,7 @@ fn distributed_matmul(a: Tensor<f32, [?, ?]>, b: Tensor<f32, [?, ?]>) -> Tensor<
     let local_a = transfer(a, Memory::NPU_HBM);
     let local_b = transfer(b, Memory::NPU_HBM);
     spawn on(Topology::NPU[0]) {
-        let result = local_a; 
+        let result = &local_a; 
         // In a real kernel, we would have explicit NPU intrinsics here.
         // For this test, we verify the spawn and transfer syntax parses.
     }
@@ -250,7 +255,7 @@ fn bad_matmul() -> Tensor<f32, [?, ?]> {
         fn test_pointers(c: &mut Config) -> bool {
             unsafe {
                 let ptr: *mut Config = c;
-                let val = *ptr;
+                let val = &*ptr;
             }
             return c.value < 20.0f32;
         }
@@ -886,6 +891,8 @@ fn f(a: Tensor<i32, [?, ?]>) -> Pinned<Tensor<i32, [?, ?]>, Topology::NPU[0]> {
                     clobbers: vec![],
                     returns: None,
                     dialects: vec![],
+                    ensures: vec![],
+                    threads: None,
                     block_str: String::new(),
                     span,
                 }),
@@ -897,6 +904,8 @@ fn f(a: Tensor<i32, [?, ?]>) -> Pinned<Tensor<i32, [?, ?]>, Topology::NPU[0]> {
                     clobbers: vec![nested_consumer_assert("inline_mlir_clobber")],
                     returns: None,
                     dialects: vec![],
+                    ensures: vec![],
+                    threads: None,
                     block_str: String::new(),
                     span,
                 }),

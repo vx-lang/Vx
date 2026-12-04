@@ -70,6 +70,10 @@ fn main() -> i32 {
 }
 ```
 
+A `break` or `continue` must be inside a loop of its own function or closure (`E3064`). A closure
+body is not inside a loop around the closure, because a call of the closure can run after the
+loop ends.
+
 ### Loop invariants
 
 A `loop` can carry an `invariant`: a condition that must hold on every turn. The prover checks it.
@@ -88,9 +92,8 @@ fn main() -> i32 {
 }
 ```
 
-The parentheses around the condition are **required** here, unlike `requires` and `ensures` on a
-function, which take theirs optionally. That inconsistency is not deliberate — it is
-[Vx#501](https://github.com/vx-lang/Vx/issues/501).
+The parentheses around the condition are optional, as on `requires` and `ensures`:
+`loop invariant limit > 0 { .. }` works too.
 
 ## while
 
@@ -197,6 +200,27 @@ fn main() -> i32 {
         Colour::Red => { return 0; }
         Colour::Green => { return 1; }
     }
+}
+```
+
+A `match` on a reference gives each name in a pattern a reference to its part of the value.
+Through a `&mut`, an arm can change that part in place. To get a copy of each part instead,
+match on `*o`.
+
+```rust
+import std::vec;
+
+fn add_one(o : &mut Option<i32>) -> void {
+    match o {
+        Option::Some(x) => { *x = *x + 1; }
+        Option::None => {}
+    }
+}
+
+fn main() -> i32 {
+    let mut o = Option<i32>::Some(4);
+    add_one(&mut o);
+    return o.unwrap() - 5;
 }
 ```
 

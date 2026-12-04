@@ -16,6 +16,7 @@ use super::*;
 /// initializer list's nesting).
 pub(crate) fn int_dim_expr(n: usize) -> Expr {
     Expr::Number(NumberExpr {
+        written: None,
         value: n.to_string().into(),
         ty: Some(ElementType::I32),
         span: Span::default(),
@@ -33,7 +34,7 @@ pub(crate) fn expected_numeric_elem(expected: &Type, value: &str) -> Option<Elem
     if matches!(el, ElementType::Bool | ElementType::Generic(_)) {
         return None;
     }
-    let is_float_lit = value.contains('.');
+    let is_float_lit = crate::parser::expr::is_float_literal_spelling(value);
     (el.is_float() == is_float_lit).then(|| el.clone())
 }
 
@@ -151,6 +152,8 @@ impl<'a> TypeChecker<'a> {
         consume: bool,
     ) -> Type {
         let has_value = value.is_some();
+        // Taken here, so that a block inside this one does not see it.
+        let closure_body = std::mem::take(&mut self.closure_body_next);
         let tail = tail.or(value.as_ref().map(|(v, _)| &**v));
         Self::name_loop_literals(stmts);
         self.hoist_spawn_allocations(stmts);
@@ -160,6 +163,7 @@ impl<'a> TypeChecker<'a> {
         let mut terminated_at = None;
         let mut type_at_end = None;
         let mut state_at_end = None;
+        let mut never_statement = false;
         let last = stmts.len().saturating_sub(1);
         // An `if` or `match` arm is a block of its own: what it declares is dropped inside it,
         // and a borrow made in it ends at its last use there.
@@ -184,24 +188,37 @@ impl<'a> TypeChecker<'a> {
 
             // Only a last expression with no `;` gives the block its value.
             ret_ty = Type::Struct("void".into(), None);
+            // A variable that takes the block's value holds the borrows of that value only. The
+            // borrows of a statement, as in `v.push(1);`, end with the statement.
+            let is_value = matches!(s, Statement::ExprStmt(e) if !e.has_semi)
+                && i == last
+                && tail.is_none()
+                && !block_unused;
+            let target = self.current_assignment_target.take();
+            if is_value {
+                self.current_assignment_target = target.clone();
+            }
             if let Statement::ExprStmt(ExprStmtStmt {
                 ref mut expr,
                 has_semi,
-                span: _,
+                span: stmt_span,
             }) = s
             {
                 // See the same call in `check_statement`: the values a mutable borrow is
                 // about to drop have to be read before the arguments are checked.
                 let before = self.consteval_snapshot();
                 let scopes = self.consteval_scopes();
-                let saved_borrows = self.borrow.snapshot();
+                let saved_borrows = self.borrows_before_statement();
                 // With a `tail`, the last statement is not the block's value either.
                 self.value_unused = *has_semi || i != last || tail.is_some() || block_unused;
                 // `v;` reads `v`: it does not move it.
                 let consume =
                     consume && !(self.value_unused && matches!(expr, Expr::Identifier(_)));
                 self.allow_spawn_statement(expr);
+                let prev_statement_span = self.errors.enter_statement(*stmt_span);
                 let ty = self.check_expr_type_flag(expr, consume);
+                self.errors.at = prev_statement_span;
+                never_statement |= crate::syntax::is_never_ty(&ty);
                 if !*has_semi {
                     // A last expression that never finishes, `todo()`, gives the block the type
                     // `!` but no value: it is a statement, after which nothing runs.
@@ -210,7 +227,16 @@ impl<'a> TypeChecker<'a> {
                     }
                     ret_ty = ty;
                 }
+                // The value of the block can be a variable of an inner branch that is out of
+                // scope now, as `q` in `if d { let q = &v; q } else { .. }`. Its borrows stay
+                // for the variable that takes the value.
+                let given = if !*has_semi && i == last && tail.is_none() {
+                    self.borrows_held_by(&Self::value_variables(expr))
+                } else {
+                    Vec::new()
+                };
                 self.restore_borrows_keeping_held(saved_borrows);
+                self.borrow.add_back(given);
                 self.settle_mut_borrow_call(expr, &before, &scopes);
                 // `check_statement` asks this of every other statement.
                 self.check_frame_escape(s);
@@ -222,6 +248,7 @@ impl<'a> TypeChecker<'a> {
                 ));
                 self.check_statement(s, &expected_ret, consume);
             }
+            self.current_assignment_target = target;
 
             match s {
                 Statement::Return(_) | Statement::Break(_) | Statement::Continue(_)
@@ -235,11 +262,20 @@ impl<'a> TypeChecker<'a> {
                 _ => {}
             }
         }
+        let mut value_expr = None;
         let value_ty = value.map(|(value, unused)| {
             self.borrow.set_stmt(stmts.len());
             self.drops_set_stmt(stmts.len());
             self.value_unused = unused;
-            self.check_expr_type_flag(value, consume)
+            let outer = self.expected_type.clone();
+            let returned = self.current_return_type.clone();
+            if let Some(t) = returned.filter(|t| closure_body && *t != Type::Unknown) {
+                self.expected_type = Some(t);
+            }
+            let ty = self.check_expr_type_flag(value, consume);
+            self.expected_type = outer;
+            value_expr = Some((value, ty.clone()));
+            ty
         });
         if let Some(ty) = type_at_end {
             ret_ty = ty;
@@ -250,16 +286,27 @@ impl<'a> TypeChecker<'a> {
         if let Some(state) = state_at_end {
             self.restore_flow_state(state);
         }
-        self.drops_exit_block(stmts, terminated_at, !block_unused && !has_value);
+        self.drops_exit_block(
+            stmts,
+            value_expr,
+            terminated_at,
+            !block_unused && !has_value,
+        );
         self.borrow.exit_block();
+        self.last_block_has_a_never_statement = never_statement;
         ret_ty
     }
 
     pub fn check_expr_type_flag(&mut self, expr: &mut Expr, consume: bool) -> Type {
+        let span = expr.span();
+        // An untyped literal takes whatever type its context gives it, and `Tensor<..>::fill`
+        // looks at one twice. Skipping it here avoids reporting a type it was only briefly
+        // given. The expression or binding that settles its type is checked instead.
+        let untyped_literal = is_untyped_numeric_literal(expr);
         let value_unused = std::mem::replace(&mut self.value_unused, false);
         let mut is_enum_variant = false;
         if let Expr::FunctionCall(fc) = expr {
-            if let Some((enum_name, _)) = fc.name.split_once("::") {
+            if let Some((enum_name, variant)) = fc.name.rsplit_once("::") {
                 let actual_enum_name = if let Some(idx) = enum_name.find('<') {
                     &enum_name[0..idx]
                 } else {
@@ -269,7 +316,6 @@ impl<'a> TypeChecker<'a> {
                 // trait's static method on the enum, which has to reach the static call path
                 // rather than be reported as a variant the enum does not have.
                 if let Some(decl) = self.env.enums.get(actual_enum_name) {
-                    let variant = fc.name[fc.name.find("::").unwrap() + 2..].to_string();
                     if decl.variants.iter().any(|(v, _)| v.as_ref() == variant) {
                         is_enum_variant = true;
                     }
@@ -279,7 +325,7 @@ impl<'a> TypeChecker<'a> {
 
         if is_enum_variant {
             if let Expr::FunctionCall(fc) = expr {
-                if let Some((enum_name, variant)) = fc.name.split_once("::") {
+                if let Some((enum_name, variant)) = fc.name.rsplit_once("::") {
                     let mut payload = None;
                     if !fc.args.is_empty() {
                         let mut args = Vec::new();
@@ -288,6 +334,7 @@ impl<'a> TypeChecker<'a> {
                     }
                     *expr = Expr::EnumVariant(EnumVariantExpr {
                         enum_name: enum_name.into(),
+                        type_args: fc.owner_type_args.clone(),
                         variant_name: variant.to_string().into(),
                         payload,
                         span: fc.span,
@@ -296,7 +343,23 @@ impl<'a> TypeChecker<'a> {
             }
         }
 
-        match expr {
+        // The arguments of a call move their values when the call runs, after every argument.
+        // With one operand, no later operand can leave before the call runs, so the moves
+        // happen at once. A join of a task has only its handle, and the join that fails leaves
+        // after it takes the handle.
+        let operands = match &*expr {
+            Expr::FunctionCall(c) => Some(c.args.len()),
+            Expr::MethodCall(c) => Some(c.args.len() + 1),
+            Expr::IndirectCall(c) => Some(c.args.len() + 1),
+            Expr::StructInit(s) => Some(s.fields.len()),
+            Expr::EnumVariant(v) => Some(v.payload.as_ref().map_or(0, Vec::len)),
+            _ => None,
+        };
+        let call = operands.is_some();
+        if let Some(n) = operands {
+            self.drops_enter_call(n >= 2);
+        }
+        let ty = match expr {
             Expr::Identifier(..) => self.check_identifier_expr(expr, consume),
             Expr::EnumVariant(..) => self.check_enumvariant_expr(expr, consume),
             Expr::Number(n) => self.check_number_literal(n),
@@ -305,6 +368,10 @@ impl<'a> TypeChecker<'a> {
                 None,
                 false, // const
             ),
+            Expr::Transfer(t) if t.is_async => {
+                let placed = self.check_transfer_expr(expr, consume);
+                crate::hir::check::transfer::token_of(placed)
+            }
             Expr::Transfer(..) => self.check_transfer_expr(expr, consume),
             // `Reachable<A, B>` is a comptime boolean.
             Expr::TransferPredicate(..) => Type::Scalar(ElementType::Bool),
@@ -321,15 +388,24 @@ impl<'a> TypeChecker<'a> {
                 self.check_if_expr(expr, consume)
             }
             Expr::SizeOf(..) => Type::Scalar(ElementType::I64),
+            // A join that the check already wrote: a read of the handle.
+            Expr::FunctionCall(fc) if fc.name.as_ref() == crate::syntax::TASK_JOIN => {
+                self.check_expr_type_flag(&mut fc.args[0], consume)
+            }
             Expr::FunctionCall(..) => {
-                let ty = self.check_functioncall_expr(expr);
+                // The check can replace a lambda call with a call that has no place.
+                let span = expr.span();
+                let ty = self
+                    .check_a_call_that_can_change_facts(expr, |c, e| c.check_functioncall_expr(e));
+                self.check_from_literal_arg(expr, &ty);
                 // A comptime lambda runs while compiling, so its calls fold here. With every
                 // call folded the lambda is unused, and the `let` that bound it is dropped.
-                let span = expr.span();
-                self.fold_comptime_lambda_call(expr, &span);
+                self.fold_comptime_lambda_call(expr, &span, &ty);
                 ty
             }
-            Expr::IndirectCall(..) => self.check_indirectcall_expr(expr, consume),
+            Expr::IndirectCall(..) => self.check_a_call_that_can_change_facts(expr, |c, e| {
+                c.check_indirectcall_expr(e, consume)
+            }),
             Expr::Array(..) => self.check_array_expr(expr),
             Expr::MemberAccess(..) => {
                 let ty = self.check_memberaccess_expr(expr);
@@ -338,11 +414,26 @@ impl<'a> TypeChecker<'a> {
                 }
                 ty
             }
-            Expr::IndexAccess(..) => self.check_indexaccess_expr(expr, consume),
-            Expr::MethodCall(..) => match self.check_task_join(expr, consume && !value_unused) {
-                Some(ty) => ty,
-                None => self.check_methodcall_expr(expr, consume),
-            },
+            Expr::IndexAccess(..) => {
+                // The type that the context expects is the element's. The base and the index
+                // have types of their own: in `let b : i8 = t[200]`, `200` is not an `i8`.
+                let expected = self.expected_type.take();
+                let ty = self.check_indexaccess_expr(expr, consume);
+                self.expected_type = expected;
+                ty
+            }
+            Expr::MethodCall(..) => self.check_a_call_that_can_change_facts(expr, |c, e| {
+                if let Some(ty) = c.check_token_wait(e) {
+                    return ty;
+                }
+                if let Some(ty) = c.check_token_copy_end(e) {
+                    return ty;
+                }
+                match c.check_task_join(e, consume && !value_unused) {
+                    Some(ty) => ty,
+                    None => c.check_methodcall_expr(e, consume),
+                }
+            }),
             Expr::BinaryOp(..) => self.check_binaryop_expr(expr, consume),
             Expr::RelationalOp(..) => self.check_relationalop_expr(expr),
             Expr::LogicalOp(..) => self.check_logicalop_expr(expr),
@@ -389,18 +480,47 @@ impl<'a> TypeChecker<'a> {
                 self.check_match_expr(expr, consume)
             }
             Expr::VecMacro(..) => self.check_vecmacro_expr(expr),
-            Expr::Closure(..) => self.check_closure_expr(expr, consume),
+            Expr::Closure(..) => {
+                let loops = std::mem::take(&mut self.cancel_loops);
+                let ty = self.check_closure_expr(expr, consume);
+                self.cancel_loops = loops;
+                ty
+            }
             Expr::AsCast(e) => self.check_ascast_expr(e, consume),
+            // A printed place (a variable, a field, `*r` or `v[i]`) is only read, so it can be
+            // printed again. Any other argument is checked as before, so `b.take()` still moves `b`.
             Expr::Print(p) => {
-                for arg in &mut p.args {
-                    let ty = self.check_expr_type_flag(arg, consume);
+                let precisions = p.precisions.clone();
+                for (i, arg) in p.args.iter_mut().enumerate() {
+                    let read = matches!(
+                        arg,
+                        Expr::Identifier(_)
+                            | Expr::MemberAccess(_)
+                            | Expr::Dereference(_)
+                            | Expr::IndexAccess(_)
+                    );
+                    let ty = self.check_expr_type_flag(arg, consume && !read);
+                    if precisions.get(i).copied().flatten().is_some() {
+                        self.check_print_precision_operand(arg, &ty);
+                    }
                     Self::prepare_print_operand(arg, &ty);
                 }
                 Type::Scalar(ElementType::I32) // Assuming print returns 0 as i32 for C compatibility
             }
             Expr::Println(p) => {
-                for arg in &mut p.args {
-                    let ty = self.check_expr_type_flag(arg, consume);
+                let precisions = p.precisions.clone();
+                for (i, arg) in p.args.iter_mut().enumerate() {
+                    let read = matches!(
+                        arg,
+                        Expr::Identifier(_)
+                            | Expr::MemberAccess(_)
+                            | Expr::Dereference(_)
+                            | Expr::IndexAccess(_)
+                    );
+                    let ty = self.check_expr_type_flag(arg, consume && !read);
+                    if precisions.get(i).copied().flatten().is_some() {
+                        self.check_print_precision_operand(arg, &ty);
+                    }
                     Self::prepare_print_operand(arg, &ty);
                 }
                 Type::Scalar(ElementType::I32)
@@ -410,12 +530,52 @@ impl<'a> TypeChecker<'a> {
                 for (_, arg_expr, _) in &mut e.inputs {
                     self.check_expr_type_flag(arg_expr, consume);
                 }
+                // The indices of `writes_only(t[i][j])`, so the race proof knows their types.
+                for clause in &mut e.ensures {
+                    let Expr::FunctionCall(fc) = clause else {
+                        continue;
+                    };
+                    if fc.name.as_ref() != "writes_only" {
+                        continue;
+                    }
+                    let mut at = fc.args.first_mut();
+                    while let Some(Expr::IndexAccess(ix)) = at {
+                        match ix.index.as_mut() {
+                            Expr::Range(r) => {
+                                self.check_expr_type_flag(&mut r.start, false);
+                                self.check_expr_type_flag(&mut r.end, false);
+                            }
+                            index => {
+                                self.check_expr_type_flag(index, false);
+                            }
+                        }
+                        at = Some(ix.base.as_mut());
+                    }
+                }
+                self.check_atomic_block(e);
+                self.check_block_dialects(e);
+                self.check_mlir_is_verified(e);
+                // The block can free memory through a pointer that it gets.
+                let frees = !e.clobbers.is_empty()
+                    || e.inputs.iter().any(|(_, arg, _)| {
+                        let ty = self.check_expr_type_probe(arg);
+                        self.type_can_free(&ty, 0)
+                    });
+                if frees {
+                    self.pointer_facts_event(e.span, |_| {
+                        "the `mlir!` block, which can free memory".to_string()
+                    });
+                }
                 // Typecheck clobbers. The block writes to each of them, so each one changes.
                 for clobber in &mut e.clobbers {
                     self.record_change(clobber);
+                    self.note_a_change_to(clobber);
                     self.check_expr_type_flag(clobber, consume);
                 }
 
+                if let Some(returns) = &e.returns {
+                    self.check_mlir_block_module(returns, &e.span);
+                }
                 // Return the specified type or Unknown if void
                 e.returns.clone().unwrap_or(Type::Unknown)
             }
@@ -424,7 +584,33 @@ impl<'a> TypeChecker<'a> {
                 crate::syntax::Type::Scalar(crate::syntax::types::ElementType::I32)
                 // Fallback type
             }
+        };
+        if call {
+            self.drops_exit_call();
         }
+
+        // A raw pointer can point into a struct on the stack. A string literal points at a global.
+        if Self::is_raw_pointer(&ty) && !matches!(expr, Expr::StringLiteral(_)) {
+            self.borrow.drops.note_raw_pointer();
+        }
+
+        // A value built inside a device region has no placement, so no placement check sees
+        // it. The region's device has to be able to represent it. Silent outside a region,
+        // because the host declares no `dtypes:`.
+        if !untyped_literal && !self.speculating && self.active_device_declares_dtypes {
+            // Most expression nodes carry no span of their own, so point at the statement
+            // that contains them instead.
+            let statement = self.errors.at;
+            let (span, context) = if span.line != 0 {
+                (span, "this expression")
+            } else {
+                (statement, "a value in this statement")
+            };
+            if span.line != 0 {
+                self.check_type_element_types_in_active_region(&ty, context, &span, &statement);
+            }
+        }
+        ty
     }
 
     /// Lowers an AST `Type` to a globally resolved `TypeId` structure.
@@ -743,6 +929,14 @@ impl<'a> TypeChecker<'a> {
                 }
             }
         }
+        if let (Type::Distinct(inner_target), Type::Distinct(inner_source))
+        | (Type::DisjointRanges(inner_target), Type::DisjointRanges(inner_source)) =
+            (target, source)
+        {
+            if self.is_assignable(inner_target, inner_source) {
+                return true;
+            }
+        }
 
         // Note: Verified<T> should NOT implicitly coerce to T if the user strictly expected T in tests,
         // or perhaps we shouldn't strip it here. Let's revert this coercion so type_mismatch fails again.
@@ -820,9 +1014,11 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn tensor_of(ty: &Type) -> Option<(&ElementType, &[Dim])> {
         match ty {
             Type::Tensor(e, d, _) => Some((e, d.as_slice())),
-            Type::Ref(inner, _) | Type::Pinned(inner, _) | Type::Verified(inner) => {
-                Self::tensor_of(inner)
-            }
+            Type::Ref(inner, _)
+            | Type::Pinned(inner, _)
+            | Type::Verified(inner)
+            | Type::Distinct(inner)
+            | Type::DisjointRanges(inner) => Self::tensor_of(inner),
             _ => None,
         }
     }

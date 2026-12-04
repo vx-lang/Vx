@@ -15,8 +15,11 @@
 
 use crate::{instantiate_file_ffi, instantiate_stdio_ffi};
 
-instantiate_file_ffi!();
+instantiate_file_ffi!(crate::ffi::io::off_the_worker);
 instantiate_stdio_ffi!();
+
+pub mod folder;
+pub mod map;
 
 /// While a task runs, each thread keeps what it prints until a newline, and then writes the
 /// whole line at once. So the lines of tasks that print at the same time do not mix. With no
@@ -31,6 +34,25 @@ pub(crate) mod lines {
 
     thread_local! {
         static LINE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+        /// Set between the two `vx_print_to_stderr` calls around an `eprint!` or a `panic`.
+        static TO_STDERR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub(crate) fn set_stderr(on: bool) {
+        TO_STDERR.with(|flag| flag.set(on));
+    }
+
+    /// Swaps the line and the stderr flag of this thread with these. The shared runtime gives
+    /// each fiber its own, so that the lines of two fibers on one thread do not mix.
+    pub(crate) fn swap_with_thread(line: &mut Vec<u8>, to_stderr: &mut bool) {
+        LINE.with(|l| std::mem::swap(&mut *l.borrow_mut(), line));
+        TO_STDERR.with(|flag| *to_stderr = flag.replace(*to_stderr));
+    }
+
+    /// Takes what this thread keeps of its line.
+    #[cfg(test)]
+    pub(crate) fn take_line() -> Vec<u8> {
+        LINE.with(|l| std::mem::take(&mut *l.borrow_mut()))
     }
 
     pub(crate) fn task_started() {
@@ -57,6 +79,11 @@ pub(crate) mod lines {
     }
 
     pub(crate) fn print(text: &str) {
+        // Standard error is not buffered, and a task's line on it is not kept apart.
+        if TO_STDERR.with(|flag| flag.get()) {
+            let _ = std::io::stderr().lock().write_all(text.as_bytes());
+            return;
+        }
         LINE.with(|line| {
             let mut line = line.borrow_mut();
             if RUNNING_TASKS.load(Ordering::SeqCst) == 0 && line.is_empty() {
@@ -77,66 +104,91 @@ pub(crate) mod lines {
 }
 
 #[no_mangle]
-pub extern "C" fn print_i32(val: i32) -> i32 {
+pub extern "C" fn vx_print_i32(val: i32) -> i32 {
     lines::print(&format!("{}", val));
     0
 }
 
 #[no_mangle]
-pub extern "C" fn print_i64(val: i64) -> i32 {
+pub extern "C" fn vx_print_i64(val: i64) -> i32 {
     lines::print(&format!("{}", val));
     0
 }
 
-/// The unsigned counterparts of `print_i32`/`print_i64`. MLIR's integer types are signless,
+/// The unsigned counterparts of `vx_print_i32`/`vx_print_i64`. MLIR's integer types are signless,
 /// so a Vx `u64` and `i64` reach codegen as the same `i64` and only the element type says
 /// which is which; without these every value above the signed range printed as a negative
 /// number. One per width, so the element type alone decides the call.
 #[no_mangle]
-pub extern "C" fn print_u8(val: u8) -> i32 {
+pub extern "C" fn vx_print_u8(val: u8) -> i32 {
     lines::print(&format!("{}", val));
     0
 }
 
 #[no_mangle]
-pub extern "C" fn print_u16(val: u16) -> i32 {
+pub extern "C" fn vx_print_u16(val: u16) -> i32 {
     lines::print(&format!("{}", val));
     0
 }
 
 #[no_mangle]
-pub extern "C" fn print_u32(val: u32) -> i32 {
+pub extern "C" fn vx_print_u32(val: u32) -> i32 {
     lines::print(&format!("{}", val));
     0
 }
 
 #[no_mangle]
-pub extern "C" fn print_u64(val: u64) -> i32 {
+pub extern "C" fn vx_print_u64(val: u64) -> i32 {
     lines::print(&format!("{}", val));
+    0
+}
+
+/// An `i128` or a `u128`, as its low and its high 64 bits. The caller splits the value, because
+/// a 128-bit integer has no calling convention that every target agrees on.
+#[no_mangle]
+pub extern "C" fn vx_print_i128(low: u64, high: u64) -> i32 {
+    lines::print(&format!(
+        "{}",
+        (((high as u128) << 64) | low as u128) as i128
+    ));
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn vx_print_u128(low: u64, high: u64) -> i32 {
+    lines::print(&format!("{}", ((high as u128) << 64) | low as u128));
     0
 }
 
 /// A `bool`, widened to an `i32` by the caller: prints `true` or `false`, as Rust does.
 #[no_mangle]
-pub extern "C" fn print_bool(val: i32) -> i32 {
+pub extern "C" fn vx_print_bool(val: i32) -> i32 {
     lines::print(&format!("{}", val != 0));
     0
 }
 
 #[no_mangle]
-pub extern "C" fn print_f32(val: f32) -> i32 {
+pub extern "C" fn vx_print_f32(val: f32) -> i32 {
     lines::print(&format!("{}", val));
     0
 }
 
 #[no_mangle]
-pub extern "C" fn print_f64(val: f64) -> i32 {
+pub extern "C" fn vx_print_f64(val: f64) -> i32 {
     lines::print(&format!("{}", val));
     0
 }
 
+/// Print `val` with `decimals` decimals, as Rust's `{:.N}` does, for a `{:.N}` in `print!`. An
+/// `f32` comes here widened to `f64`, which does not change its value or its text.
 #[no_mangle]
-pub extern "C" fn print_str(piece: *const libc::c_char) -> i32 {
+pub extern "C" fn vx_print_f64_fixed(val: f64, decimals: i32) -> i32 {
+    lines::print(&format!("{:.*}", decimals.max(0) as usize, val));
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn vx_print_str(piece: *const libc::c_char) -> i32 {
     if piece.is_null() {
         return 0;
     }
@@ -147,7 +199,15 @@ pub extern "C" fn print_str(piece: *const libc::c_char) -> i32 {
 }
 
 #[no_mangle]
-pub extern "C" fn println() -> i32 {
+pub extern "C" fn vx_println() -> i32 {
     lines::print("\n");
+    0
+}
+
+/// With `on` non-zero, the `vx_print_*` functions write to standard error on this thread until the
+/// next call with zero. The code generators put an `eprint!` and a `panic` between two calls.
+#[no_mangle]
+pub extern "C" fn vx_print_to_stderr(on: i32) -> i32 {
+    lines::set_stderr(on != 0);
     0
 }

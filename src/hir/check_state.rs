@@ -14,9 +14,40 @@
 //! so they compose with the parallel pipeline's phase isolation.
 
 use crate::symbol::Symbol;
-use crate::syntax::{Expr, MemorySpace, Span, StructDecl, Topology, Type};
+use crate::syntax::{ElementType, Expr, MemorySpace, Span, StructDecl, Topology, Type};
 use crate::{hir::env::Value, syntax::Function};
 use std::collections::{HashMap, HashSet};
+
+/// One copy of a memory, which the capacity check counts on its own. Each device of a topology
+/// with more than one device has its own copy of the memory of that topology, and `device` names
+/// it (`Card[1]`). Any other memory has one copy, with no device.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct MemoryCopy {
+    pub space: MemorySpace,
+    pub device: Option<String>,
+}
+
+impl MemoryCopy {
+    /// `CARD_RAM`, or `CARD_RAM of Card[1]`. The cross-call check and the JSON report key on it.
+    pub fn name(&self) -> String {
+        match &self.device {
+            None => self.space.name(),
+            Some(device) => format!("{} of {device}", self.space.name()),
+        }
+    }
+
+    /// The memory that a name from [`MemoryCopy::name`] is a copy of. A memory name has no
+    /// spaces, so the first space ends it.
+    pub fn space_of(name: &str) -> &str {
+        name.split(' ').next().unwrap_or(name)
+    }
+
+    /// A name from [`MemoryCopy::name`] as a message quotes it: `'CARD_RAM' of Card[1]`.
+    pub fn quoted(name: &str) -> String {
+        let space = Self::space_of(name);
+        format!("'{space}'{}", &name[space.len()..])
+    }
+}
 
 /// Compile-time evaluation: the constant environment and the constraints gathered from it.
 /// One tile placed in a memory space: what it costs, where it lives, and when it happened.
@@ -29,6 +60,26 @@ pub struct Placement {
     /// Position in program order, used to tell a tile placed before a sibling block from one
     /// placed after it has closed.
     pub order: usize,
+    /// The `tasks` blocks and tasks that the tile is placed in (`TaskCx::task_chain`).
+    pub(crate) tasks: Vec<crate::hir::check::tasks::TaskLevel>,
+    /// The variable that a `let` binds the tile to.
+    pub holder: Option<String>,
+    /// The first position in program order where the tile is gone, because a statement moved
+    /// it out of its variable.
+    pub end: Option<usize>,
+    /// The element type and sizes of a tile in shared memory or in registers, whose sizes are
+    /// numbers. A lane matmul can keep such a tile in registers (check/subgroup_registers.rs).
+    pub shared_tile: Option<(crate::syntax::ElementType, Vec<u64>)>,
+    /// E6009 for a tile that may stay in registers, reported once the checker knows it does not.
+    pub held_e6009: Option<HeldE6009>,
+}
+
+/// An E6009 that waits for the end of the function: its message, place and facts.
+#[derive(Debug, Clone)]
+pub struct HeldE6009 {
+    pub message: String,
+    pub span: Option<crate::diagnostic::SourceSpan>,
+    pub facts: crate::diagnostic::DiagnosticFacts,
 }
 
 pub struct ConstEvalState {
@@ -67,6 +118,13 @@ pub struct ConstEvalState {
     /// time walking a trip count that belongs to the program. What still happens everywhere
     /// is the settling up: see `settle_loop_consteval`.
     pub comptime_depth: u32,
+    /// Set just before checking a `comptime` block whose `return` gives its value: the whole
+    /// body of a closure, or the value of a `return`.
+    pub comptime_return_is_value: bool,
+    /// How many branches around the statement being checked may not run: an `if` branch whose
+    /// condition is not known at compile time, or an arm of a `match` with more arms. A false
+    /// assert there stops the program only on some inputs, so it stays a run-time check.
+    pub uncertain_branch_depth: u32,
 }
 
 /// Provenance carried by a value while a `comptime` block is interpreted.
@@ -91,6 +149,9 @@ pub(crate) struct ComptimeValueFacts {
     pub captured_writes: HashSet<Symbol>,
     /// The callable's body is unavailable, so a call through it must be conservative.
     pub unknown_callable: bool,
+    /// An integer operation on known values gave this value a result outside its type, such
+    /// as an overflow. So it is unknown, though no value from the running program went in.
+    pub out_of_range: bool,
 }
 
 impl ComptimeValueFacts {
@@ -112,6 +173,7 @@ impl ComptimeValueFacts {
         self.captured_writes
             .extend(other.captured_writes.iter().cloned());
         self.unknown_callable |= other.unknown_callable;
+        self.out_of_range |= other.out_of_range;
     }
 }
 
@@ -134,6 +196,9 @@ pub(crate) struct ComptimeEvalValue {
     pub concrete: Option<Value>,
     pub facts: ComptimeValueFacts,
     pub aggregate: Option<ComptimeAggregateValue>,
+    /// The scalar type of the value, when the code says it. Arithmetic in a body the checker
+    /// has not typed takes its integer range from here.
+    pub ty: Option<ElementType>,
 }
 
 impl ComptimeEvalValue {
@@ -142,6 +207,7 @@ impl ComptimeEvalValue {
             concrete: Some(value),
             facts: ComptimeValueFacts::default(),
             aggregate: None,
+            ty: None,
         }
     }
 
@@ -150,6 +216,9 @@ impl ComptimeEvalValue {
     pub(crate) fn merge_from(&mut self, other: &Self) {
         if self.concrete != other.concrete {
             self.concrete = None;
+        }
+        if self.ty != other.ty {
+            self.ty = None;
         }
         let aggregates_match = match (&mut self.aggregate, &other.aggregate) {
             (
@@ -328,6 +397,9 @@ pub(crate) enum ComptimeCheckProblemKind {
     MayFail,
     /// The check depends on a value known only when the program runs.
     Undecided,
+    /// The check has no value, because an integer operation on known values gives a result
+    /// outside its type.
+    OutOfRange,
 }
 
 /// Per-`comptime`-block state for the unified concrete/abstract interpreter.
@@ -387,11 +459,19 @@ impl ComptimeEvalContext {
     }
 
     /// Records a check that passes when `passes` is `Some(true)`, and nothing in that case.
-    pub(crate) fn note_check(&mut self, check: ComptimeCheck, passes: Option<bool>, span: Span) {
+    /// `out_of_range` says that the check has no value because of an operation on known values.
+    pub(crate) fn note_check(
+        &mut self,
+        check: ComptimeCheck,
+        passes: Option<bool>,
+        out_of_range: bool,
+        span: Span,
+    ) {
         let kind = match (passes, self.on_uncertain_path) {
             (Some(true), _) => return,
             (Some(false), false) => ComptimeCheckProblemKind::Fails,
             (Some(false), true) => ComptimeCheckProblemKind::MayFail,
+            (None, _) if out_of_range => ComptimeCheckProblemKind::OutOfRange,
             (None, _) => ComptimeCheckProblemKind::Undecided,
         };
         self.add_check_problem(ComptimeCheckProblem { span, check, kind });
@@ -647,7 +727,9 @@ impl Default for ConstEvalState {
             loop_steps: std::cell::Cell::new(0),
             steps_exceeded: std::cell::Cell::new(false),
             comptime_depth: 0,
+            comptime_return_is_value: false,
             closure_body_depth: 0,
+            uncertain_branch_depth: 0,
         }
     }
 }
@@ -656,6 +738,8 @@ impl Default for ConstEvalState {
 /// produces them.
 #[derive(Default)]
 pub struct MonoState {
+    /// Method names for diagnostics, indexed by the names used for generated functions.
+    pub method_display_names: HashMap<Symbol, String>,
     /// Concrete instantiations produced during checking, with the hash of the arguments.
     pub functions: Vec<(Function, u64)>,
     /// Structs synthesized during checking (closure environments, instantiated generics).
@@ -667,15 +751,29 @@ pub struct MonoState {
     /// Topology bindings (`D -> concrete topology`) deduced during that unify, consumed by
     /// `instantiate_function` to specialize `on D` and `Pinned<_, D>`.
     pub pending_topo_bindings: HashMap<Symbol, Topology>,
+    /// Memory generic parameters (`<M : Memory>`) of the function being instantiated. Set around
+    /// the same unify, so that a `Tensor<_, _, Memory::M>` param binds `M` to the argument's memory.
+    pub pending_memory_vars: HashSet<Symbol>,
     /// Signature of each closure literal, keyed by its generated `Closure_N` struct name:
     /// `(param types, return type)`. A closure expression checks to `Struct("Closure_N")`, which
     /// erases the call signature, so unifying it against a `ClosureK<Args.., Ret>` parameter needs
     /// this side table to recover the args/ret and bind the method's generics.
     pub closure_signatures: HashMap<Symbol, (Vec<Type>, Type)>,
+    /// The closures that run at most once, by their `Closure_N` struct name, each with a
+    /// captured value that its body moves. A call uses up such a closure.
+    pub closures_that_run_once: HashMap<Symbol, Symbol>,
+    /// The closures whose body changes a value that they capture, by their `Closure_N` struct
+    /// name, each with one such value.
+    pub closures_that_change_captures: HashMap<Symbol, Symbol>,
     /// Nesting depth of each open closure literal, innermost last.
     pub closure_depths: Vec<usize>,
     /// Variables each open closure literal captured, innermost last.
     pub closure_captures_stack: Vec<HashMap<Symbol, Type>>,
+    /// Each use, in the body of each open closure literal, of a variable that the closure
+    /// captured: its name and its span. Innermost last.
+    pub closure_capture_uses: Vec<Vec<(Symbol, crate::syntax::Span)>>,
+    /// The borrows of each closure literal that is not the value of a `let`, by its struct name.
+    pub closure_literal_borrows: HashMap<Symbol, Vec<(Symbol, bool)>>,
     /// How many generic instantiations are open around the call being checked.
     ///
     /// `f<N - 1>()` whose base case is never reached instantiates a new `f` every time
@@ -686,10 +784,20 @@ pub struct MonoState {
     /// only after its body is checked, so a method that calls itself looks here to avoid
     /// checking its own body again, without end.
     pub being_checked: HashSet<Symbol>,
+    /// Instances that a `Type::method(..)` call made, such as `f32::from_bits`.
+    pub static_method_instances: HashSet<Symbol>,
     /// The warnings already given in each generic function's body, keyed by
     /// `TypeChecker::generic_body_key`. Every instance checks the same body, so a later
     /// instance's copy of a warning is dropped.
     pub warnings_given: HashMap<String, HashSet<crate::diagnostic::WarningKey>>,
+    /// The return-provenance summary of each checked instance, by its name. In a checked body a
+    /// method call is a call by name, so the summary can follow it.
+    pub return_provenances: HashMap<Symbol, crate::hir::provenance::ReturnProvenance>,
+    /// The parameters that each checked instance says `!keeps` for, as bits, by its name.
+    pub not_kept: HashMap<Symbol, u32>,
+    /// The parameters that each checked instance says `!frees` for, or that the walk of its
+    /// body proves, as bits, by its name.
+    pub not_freed: HashMap<Symbol, u32>,
 }
 
 /// How deep a chain of generic instantiations the checker will follow before giving up.
@@ -761,7 +869,7 @@ pub struct TrafficState {
     /// The chain is what makes this a peak rather than a sum. A placed tile is released at the
     /// end of the block that placed it, so two tiles in sibling blocks never occupy the space at
     /// the same time, and adding them together describes a program that was never run.
-    pub memory_placements: HashMap<MemorySpace, HashMap<String, Placement>>,
+    pub memory_placements: HashMap<MemoryCopy, HashMap<String, Placement>>,
     /// Monotonic id for placements with no binding name, so they still count toward the sum.
     pub placement_site: usize,
     /// The *releasing* blocks currently open, outermost first.
@@ -794,6 +902,14 @@ pub struct TrafficState {
     /// same expression twice; the first visit's program order wins). Taken, with the
     /// placements, when the function's summary is built.
     pub call_sites: HashMap<String, CallSite>,
+    /// Where the current function calls `channel` for tensors in a memory with a capacity. The
+    /// room of such a channel is counted there.
+    pub channel_rooms: Vec<crate::syntax::Span>,
+    /// The variable of the `let` being checked, which the tiles placed for it go to.
+    pub tile_holder: Option<String>,
+    /// The variables that the current statement moved out of, with the blocks and tasks open at
+    /// the move. A tile of one of them ends after the statement.
+    pub(crate) moved_out: Vec<(String, Vec<u32>, Vec<crate::hir::check::tasks::TaskLevel>)>,
     /// One finished capacity summary per checked function, in check order -- what the
     /// cross-call fold reads after every body is done.
     pub capacity_summaries: Vec<crate::hir::check::capacity_fold::FnCapacitySummary>,
@@ -808,4 +924,6 @@ pub struct CallSite {
     pub span: crate::syntax::Span,
     /// Made from a closure body, which may run anywhere in the function.
     pub in_closure: bool,
+    /// The `tasks` blocks and tasks that the call is in (`TaskCx::task_chain`).
+    pub(crate) tasks: Vec<crate::hir::check::tasks::TaskLevel>,
 }

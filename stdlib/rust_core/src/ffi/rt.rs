@@ -15,36 +15,18 @@
 
 use std::ffi::{c_char, CStr};
 use std::ptr;
-use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 // ============================================================================
 // Math & Core Functions
 // ============================================================================
 
-#[no_mangle]
-pub extern "C" fn vx_sigsegv_handler(sig: libc::c_int) {
-    // A wild memory access can surface as either SIGSEGV (unmapped page) or
-    // SIGBUS (e.g. a far out-of-range address on arm64); catch both so the crash
-    // is always reported with a backtrace rather than a silent signal death.
-    if sig == libc::SIGBUS {
-        println!("Caught SIGBUS: Bus Error!");
-    } else {
-        println!("Caught SIGSEGV: Segmentation Fault!");
-    }
-    println!(
-        "Backtrace:
-{:#?}",
-        std::backtrace::Backtrace::force_capture()
-    );
-    std::process::abort();
-}
-
 /// A failed check prints its message with `puts` and then calls `abort`. Standard output is
 /// buffered when it is a pipe, and `abort` does not flush it, so the message was lost. Flush,
-/// then let the abort go on.
+/// then say which task stopped, then let the abort go on.
 extern "C" fn vx_sigabrt_handler(_sig: libc::c_int) {
     unsafe {
         libc::fflush(ptr::null_mut());
+        crate::ffi::tasks::write_site();
         libc::signal(libc::SIGABRT, libc::SIG_DFL);
         libc::raise(libc::SIGABRT);
     }
@@ -52,46 +34,19 @@ extern "C" fn vx_sigabrt_handler(_sig: libc::c_int) {
 
 #[no_mangle]
 pub extern "C" fn vx_init_signals() {
+    // A bad value stops the program now, and not at its first `drop`.
+    crate::ffi::tasks::drop_wait_cap_ns();
+    crate::ffi::crash_report::prepare();
     unsafe {
+        // The first `backtrace` call of glibc loads libgcc_s, which allocates. Make it here, so
+        // that the call in the SIGSEGV handler does not.
+        let mut frame = [ptr::null_mut(); 1];
+        libc::backtrace(frame.as_mut_ptr(), 1);
         libc::signal(
             libc::SIGABRT,
             vx_sigabrt_handler as *const () as libc::sighandler_t,
         );
-        libc::signal(
-            libc::SIGSEGV,
-            vx_sigsegv_handler as *const () as libc::sighandler_t,
-        );
-        libc::signal(
-            libc::SIGBUS,
-            vx_sigsegv_handler as *const () as libc::sighandler_t,
-        );
     }
-}
-
-#[no_mangle]
-pub extern "C" fn vx_sqrtf(x: f32) -> f32 {
-    x.sqrt()
-}
-
-#[no_mangle]
-pub extern "C" fn vx_expf(x: f32) -> f32 {
-    x.exp()
-}
-
-#[no_mangle]
-pub extern "C" fn vx_cosf(x: f32) -> f32 {
-    x.cos()
-}
-
-#[no_mangle]
-pub extern "C" fn vx_sinf(x: f32) -> f32 {
-    x.sin()
-}
-
-#[no_mangle]
-pub extern "C" fn vx_get_rope_freq(pos: i32, i: i32, head_size: i32) -> f32 {
-    let freq = 10000.0f32.powf(-(i as f32) / (head_size as f32));
-    (pos as f32) * freq
 }
 
 // ============================================================================
@@ -99,7 +54,6 @@ pub extern "C" fn vx_get_rope_freq(pos: i32, i: i32, head_size: i32) -> f32 {
 // ============================================================================
 
 static mut BENCHMARK_START: Option<Instant> = None;
-static mut GLOBAL_START: Option<Instant> = None;
 
 #[no_mangle]
 pub extern "C" fn start_benchmark() -> f32 {
@@ -144,21 +98,26 @@ pub extern "C" fn vx_bench_report(name: *const c_char, unit: *const c_char, valu
     0
 }
 
+/// Sleeps until the clock of `vx_clock_ns` reaches `deadline_ns`. The sleep is a wait, so other
+/// tasks can run on the thread of a task that sleeps. A cancel of the `tasks` block, or the limit
+/// of `within` or of a `drop`, ends it early. Gives 1 when the clock reached the deadline, and 0
+/// when the sleep ended early or the task was cancelled before it.
 #[no_mangle]
-#[allow(static_mut_refs)]
-pub extern "C" fn vx_get_time() -> f32 {
-    unsafe {
-        if GLOBAL_START.is_none() {
-            GLOBAL_START = Some(Instant::now());
+pub extern "C" fn vx_sleep_until(deadline_ns: i64) -> i32 {
+    use crate::ffi::tasks::vx_cancelled;
+    use crate::ffi::wait::{vx_clock_ns, vx_wait_while_until};
+    // Nothing sets this word.
+    let word = std::sync::atomic::AtomicI64::new(0);
+    // The cancel comes first, so that a loop of late sleeps in a cancelled task ends.
+    loop {
+        if vx_cancelled() != 0 {
+            return 0;
         }
-        GLOBAL_START.unwrap().elapsed().as_secs_f32()
+        if vx_clock_ns() >= deadline_ns {
+            return 1;
+        }
+        unsafe { vx_wait_while_until(word.as_ptr(), 0, deadline_ns, 1) };
     }
-}
-
-#[no_mangle]
-pub extern "C" fn vx_sleep(seconds: f32) -> i32 {
-    thread::sleep(Duration::from_secs_f32(seconds));
-    0
 }
 
 #[no_mangle]
@@ -213,26 +172,8 @@ pub extern "C" fn vx_free_f32(p: *mut f32, n: i32) {
 }
 
 #[no_mangle]
-pub extern "C" fn vx_advance_ptr(p: *mut f32, offset: i32) -> *mut f32 {
-    unsafe { p.add(offset as usize) }
-}
-
-#[no_mangle]
-pub extern "C" fn vx_advance_ptr_const(p: *const f32, offset: i32) -> *const f32 {
-    unsafe { p.add(offset as usize) }
-}
-
-#[no_mangle]
 pub extern "C" fn vx_advance_ptr_f32(p: *mut f32, offset: i32) -> *mut f32 {
     unsafe { p.add(offset as usize) }
-}
-
-#[no_mangle]
-pub extern "C" fn vx_memcpy(dest: *mut f32, src: *const f32, num_bytes: i32) -> i32 {
-    unsafe {
-        ptr::copy_nonoverlapping(src as *const u8, dest as *mut u8, num_bytes as usize);
-    }
-    0
 }
 
 #[no_mangle]
@@ -251,80 +192,4 @@ pub extern "C-unwind" fn vx_catch_unwind(f: extern "C-unwind" fn() -> i32) -> i3
             1
         }
     }
-}
-
-// ============================================================================
-// Pseudo-random numbers
-// ============================================================================
-//
-// SplitMix64, which is a multiply-xor-shift over a 64-bit counter. Cheap on
-// purpose: this exists so a test can fill a matrix with values that are not all
-// zero, and a zero-filled matrix hides indexing and transposition errors that
-// varied input catches immediately.
-//
-// Deterministic and seedable, which matters more here than statistical quality:
-// a differential test compares two execution paths on the *same* inputs, so the
-// sequence has to repeat exactly. `vx_rand_seed` sets it; the default seed is
-// fixed rather than taken from the clock, so a run is reproducible without
-// asking for it.
-//
-// Not cryptographic, and not a substitute for a real generator if distribution
-// quality ever matters. SplitMix64 passes BigCrush, which is far more than
-// filling test matrices needs.
-
-/// The generator's state. An atomic because a Vx program may fill buffers from
-/// more than one thread, and a torn read here would be a data race rather than
-/// merely a worse sequence.
-static VX_RNG_STATE: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0x9E37_79B9_7F4A_7C15);
-
-/// One SplitMix64 step: advance the counter, then scramble the value taken.
-fn vx_next_u64() -> u64 {
-    use std::sync::atomic::Ordering;
-    let z = VX_RNG_STATE
-        .fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed)
-        .wrapping_add(0x9E37_79B9_7F4A_7C15);
-    let z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
-}
-
-/// Set the seed, so a differential run sees the same sequence twice.
-#[no_mangle]
-pub extern "C" fn vx_rand_seed(seed: u64) {
-    VX_RNG_STATE.store(seed, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// A uniform `u64` over the whole range.
-#[no_mangle]
-pub extern "C" fn vx_rand_u64() -> u64 {
-    vx_next_u64()
-}
-
-/// A uniform `i32` over the whole range, negatives included.
-#[no_mangle]
-pub extern "C" fn vx_rand_i32() -> i32 {
-    (vx_next_u64() >> 32) as u32 as i32
-}
-
-/// A uniform `f32` in [0, 1).
-///
-/// Built from the top 24 bits rather than by dividing the integer, because f32
-/// has 24 bits of mantissa: taking more would round and could return exactly
-/// 1.0, which a caller scaling into a half-open range does not expect.
-#[no_mangle]
-pub extern "C" fn vx_rand_f32() -> f32 {
-    ((vx_next_u64() >> 40) as f32) * (1.0 / 16_777_216.0)
-}
-
-/// A uniform `f64` in [0, 1), on the same terms with 53 bits.
-#[no_mangle]
-pub extern "C" fn vx_rand_f64() -> f64 {
-    ((vx_next_u64() >> 11) as f64) * (1.0 / 9_007_199_254_740_992.0)
-}
-
-/// A uniform `f32` in [lo, hi), which is what filling a test matrix wants.
-#[no_mangle]
-pub extern "C" fn vx_rand_range_f32(lo: f32, hi: f32) -> f32 {
-    lo + (hi - lo) * vx_rand_f32()
 }

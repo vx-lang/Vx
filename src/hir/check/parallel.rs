@@ -26,8 +26,13 @@ pub(crate) struct Blocker {
 }
 
 /// What `outer_for` found out about a region.
+/// The trip count of a parallel loop whose bounds are known only at run time. A loop with
+/// literal bounds has at least one pass, so 0 is free to mean this.
+pub(crate) const RUN_TIME_TRIP: u64 = 0;
+
 enum Verdict {
-    /// The loop at this statement index runs in parallel, with this many passes.
+    /// The loop at this statement index runs in parallel, with this many passes, or with
+    /// `RUN_TIME_TRIP`.
     Parallel(usize, u64),
     /// The region is not one loop meant to be split: it has no single loop over a range, or
     /// its passes write memory another pass may write too.
@@ -43,7 +48,15 @@ impl crate::hir::TypeChecker<'_> {
     pub(crate) fn warn_serial_spawn_loops(&mut self, body: &[Statement]) {
         let mut found = Vec::new();
         crate::syntax::visit_exprs(body, &mut |e| {
+            // A region with `across` loops maps its work to threads itself.
             if let Expr::SpawnOn(sp) = e {
+                if sp
+                    .stmts
+                    .iter()
+                    .any(crate::hir::check::across_lanes::holds_across)
+                {
+                    return;
+                }
                 if let Some(b) = serial_loop_blocker(&sp.stmts) {
                     // An expression the compiler made may have no position of its own.
                     let at = if b.span == Span::default() {
@@ -111,15 +124,20 @@ fn only_scratch_drops_after(stmts: &[Statement], idx: usize) -> bool {
 /// concurrent device threads instead of one (#251)?
 ///
 /// Splitting a loop across threads is only sound when no iteration can observe another. The proof
-/// obligation is about **captured memory** — everything a thread declares itself is
+/// obligation is mostly about **captured memory** — everything a thread declares itself is
 /// thread-private on a GPU by construction (an entry-block alloca is in the thread's own local
-/// depot, so even the region's pre-loop scratch declarations replicate harmlessly). So the rule
-/// this walker enforces, conservatively and syntactically, is:
+/// depot). The region's pre-loop declarations replicate too, but one thread keeps its copy for
+/// all of its passes. So the rule this walker enforces, conservatively and syntactically, is:
 ///
-/// - the region is `[zero or more local declarations] for iv in lo..hi { body }` and nothing else,
-///   with literal integer bounds (the trip count sizes the launch);
+/// - the region is `[zero or more local declarations] for iv in lo..hi { body }` and nothing else.
+///   Literal bounds give the trip count that sizes the launch. Other bounds must pass the same
+///   no-side-door walk as a read in the body, and the trip is then `RUN_TIME_TRIP`;
 /// - every write in the body lands either in a name declared inside the region, or in a captured
 ///   tensor indexed **first by `iv`** — each iteration then owns row `iv` and no other;
+/// - a pass reads a name declared before the loop that the body writes only after it set that
+///   name itself: a variable with `v = e` at the top of the body, an element with a write at the
+///   top of the body to the same index. Else a thread would read what its own earlier pass left,
+///   not what the pass before it left;
 /// - a captured tensor the body writes is read only at the iteration's own row, since any other
 ///   row may be another iteration's, written at the same time;
 /// - nothing in the body can write through a side door: no free calls, no prints, no transfers, no
@@ -169,6 +187,7 @@ fn outer_for(stmts: &[Statement], explain: bool) -> Verdict {
     };
     let mut scan = ParallelScan::fresh(f.iter.clone());
     scan.explain = explain;
+    (scan.outside, scan.rows) = outside_memory(stmts);
     // A statement the compiler added, such as a drop, is not the program's to change.
     if !only_scratch_drops_after(stmts, idx) {
         match stmts[idx + 1..].iter().find(|s| !matches!(s, S::Drop(_))) {
@@ -181,11 +200,6 @@ fn outer_for(stmts: &[Statement], explain: bool) -> Verdict {
         if hi <= lo {
             return Verdict::NotSplittable;
         }
-    } else if !scan.refuse(
-        "its bounds are not numbers known when compiling",
-        f.iterable.span(),
-    ) {
-        return Verdict::NotSplittable;
     }
 
     for s in &stmts[..idx] {
@@ -216,7 +230,13 @@ fn outer_for(stmts: &[Statement], explain: bool) -> Verdict {
             return Verdict::NotSplittable;
         }
     }
-    if !scan.declare(&f.iter, f.span) || !scan.stmts(&f.body, 0) {
+    // A bound known only at run time is read once, before the loop, and every thread reads
+    // the same value: the body cannot write a captured name, and a name declared before the
+    // loop has a copy in each thread.
+    if bounds.is_none() && !(scan.expr(&r.start) && scan.expr(&r.end)) {
+        return Verdict::NotSplittable;
+    }
+    if !scan.declare(&f.iter, f.span) || !scan.split_body(&f.body) {
         return Verdict::NotSplittable;
     }
     if scan.shared_write {
@@ -231,7 +251,7 @@ fn outer_for(stmts: &[Statement], explain: bool) -> Verdict {
             span,
         }),
         (None, Some((lo, hi))) => Verdict::Parallel(idx, (hi - lo) as u64),
-        (None, None) => Verdict::NotSplittable,
+        (None, None) => Verdict::Parallel(idx, RUN_TIME_TRIP),
     }
 }
 
@@ -328,6 +348,7 @@ fn two_level(stmts: &[Statement]) -> Result<(u64, TwoLevelPlan), Blocker> {
     // A region with no thread loop or no barrier is not a cooperative kernel; let the flat
     // grid-stride path have it (it maps the same work with less machinery).
     let mut scan = ParallelScan::fresh(f.iter.clone());
+    (scan.outside, scan.rows) = outside_memory(stmts);
     let why_not = |scan: ParallelScan, why: &str, span: Span| {
         Err(scan.refusal.unwrap_or(Blocker {
             why: why.to_string(),
@@ -474,7 +495,7 @@ impl TwoLevelWalk {
                 // redundant-per-thread and harmless; a captured or block-shared write at
                 // block scope is every thread racing.
                 S::Assign(a) => {
-                    (matches!(&a.lhs, Expr::Identifier(id)
+                    let ok = (matches!(&a.lhs, Expr::Identifier(id)
                         if self.scan.declared.contains(&*id.name)
                             && !self.scan.smem.contains(&*id.name))
                         || self.scan.fail(
@@ -482,7 +503,12 @@ impl TwoLevelWalk {
                              every thread of the block would write",
                             a.span,
                         ))
-                        && self.scan.expr(&a.rhs)
+                        && self.scan.expr(&a.rhs);
+                    // Every thread sets it to the same value again.
+                    if let Expr::Identifier(id) = &a.lhs {
+                        self.scan.per_thread.remove(&*id.name);
+                    }
+                    ok
                 }
                 S::ExprStmt(_) => {
                     let b = is_barrier(s);
@@ -571,7 +597,7 @@ impl TwoLevelWalk {
         // "dirt since the last barrier", and a thread loop's writes meeting a neighbour's
         // un-barriered reads from the PREVIOUS loop are the same race as within one loop. The
         // access-time seam checks in `target` and `expr` enforce both directions.
-        let ok = self.scan.stmts(&inner.body, 0);
+        let ok = self.scan.split_body(&inner.body);
         self.scan.iv = saved_iv;
         self.scan.affine = saved_affine;
         if ok {
@@ -612,6 +638,7 @@ impl TwoLevelWalk {
         let saved_captured = self.scan.used_captured.clone();
         let saved_written = self.scan.smem_written.clone();
         let saved_read = self.scan.smem_nonown_read.clone();
+        let saved_per_thread = self.scan.per_thread.clone();
         let saved_iv = std::mem::replace(&mut self.scan.iv, inner.iter.to_string());
         let saved_affine = self.scan.affine.take();
         self.scan.affine = Some((self.block_iv.clone(), trip));
@@ -619,7 +646,7 @@ impl TwoLevelWalk {
         self.scan.barrier_ok = true;
         // Twice: the block loop grid-strides, so this body's end wraps to its own beginning
         // (next bq, same block) -- pass two walks that seam.
-        let ok = self.scan.stmts(&inner.body, 0) && self.scan.stmts(&inner.body, 0);
+        let ok = self.scan.split_body(&inner.body) && self.scan.split_body(&inner.body);
         self.scan.coop = false;
         self.scan.barrier_ok = false;
         self.scan.iv = saved_iv;
@@ -629,6 +656,7 @@ impl TwoLevelWalk {
             self.scan.used_captured = saved_captured;
             self.scan.smem_written = saved_written;
             self.scan.smem_nonown_read = saved_read;
+            self.scan.per_thread = saved_per_thread;
             return false;
         }
         self.saw_thread_loop = true;
@@ -640,6 +668,334 @@ impl TwoLevelWalk {
         };
         self.threads.push(addr);
         true
+    }
+}
+
+/// The names that `body` gives a value to: by `let`, by assignment to them or to an element of
+/// them, as a loop variable, or as a name in a `match` pattern. This includes the blocks of an
+/// `if` or a `match` anywhere in an expression, such as `let v = match c { .. };`.
+fn names_set(body: &[Statement], out: &mut HashSet<String>) {
+    use crate::syntax::stmt::Statement as S;
+    fn base(e: &Expr) -> Option<&str> {
+        match e {
+            Expr::Identifier(id) => Some(&id.name),
+            Expr::IndexAccess(ix) => base(&ix.base),
+            Expr::MemberAccess(m) => base(&m.base),
+            _ => None,
+        }
+    }
+    // The statements of `stmts` and of the loops in them. `visit_exprs` below reaches each
+    // block inside an expression once, so this does not go into those blocks.
+    fn statements(stmts: &[Statement], out: &mut HashSet<String>) {
+        for s in stmts {
+            match s {
+                S::LetDecl(d) => {
+                    out.insert(d.name.to_string());
+                }
+                S::Assign(a) => out.extend(base(&a.lhs).map(str::to_string)),
+                S::CompoundAssign(a) => out.extend(base(&a.lhs).map(str::to_string)),
+                S::ForLoop(f) => {
+                    out.insert(f.iter.to_string());
+                    statements(&f.body, out);
+                }
+                S::Loop(l) => statements(&l.body, out),
+                _ => {}
+            }
+        }
+    }
+    statements(body, out);
+    crate::syntax::expr::visit_exprs(body, &mut |e| match e {
+        Expr::If(i) => {
+            statements(&i.then_block, out);
+            statements(i.else_block.as_deref().unwrap_or_default(), out);
+        }
+        Expr::Match(m) => {
+            for arm in &m.arms {
+                let mut bound = Vec::new();
+                crate::hir::check::control::pattern_names(&arm.pattern, &mut bound);
+                out.extend(bound.iter().map(|n| n.to_string()));
+                statements(&arm.body, out);
+            }
+        }
+        _ => {}
+    });
+}
+
+/// For each name that a region gives a value to, the names from outside the region whose memory
+/// that value may be: `out` for `let t = out;`, `let r = out[0];` or `let t = if c { out } else
+/// { u };`. A new tensor, such as `Tensor<f32>([8])`, gives none.
+///
+/// A name keeps what each of its `let`s and assignments gives it, also one that comes later in
+/// the loop: the next pass sees that value.
+///
+/// Also answers the locals that are a row of such a tensor, as `r` in `let r = out[i];`. Each
+/// has one `let`, no assignment, and indices whose names keep their values.
+#[allow(clippy::type_complexity)]
+fn outside_memory(
+    stmts: &[Statement],
+) -> (
+    HashMap<String, HashSet<String>>,
+    HashMap<String, (String, Vec<Expr>)>,
+) {
+    let mut walk = OutsideMemory::default();
+    loop {
+        walk.changed = false;
+        walk.lets.clear();
+        walk.assigned.clear();
+        walk.rows.clear();
+        walk.block(stmts);
+        if !walk.changed {
+            break;
+        }
+    }
+    let fixed = |n: &str| walk.lets.get(n).is_none_or(|&k| k == 1) && !walk.assigned.contains(n);
+    let rows = walk
+        .rows
+        .iter()
+        .filter(|(name, (_, prefix))| {
+            fixed(name)
+                && prefix.iter().all(|e| {
+                    let mut ok = true;
+                    crate::syntax::expr::visit_expr(e, &mut |e| {
+                        if let Expr::Identifier(id) = e {
+                            ok &= fixed(&id.name);
+                        }
+                    });
+                    ok
+                })
+        })
+        .map(|(name, row)| (name.clone(), row.clone()))
+        .collect();
+    (walk.of, rows)
+}
+
+#[derive(Default)]
+struct OutsideMemory {
+    of: HashMap<String, HashSet<String>>,
+    /// The names that the region declares and that are in scope here.
+    scope: Vec<String>,
+    changed: bool,
+    /// How many times the region declares each name.
+    lets: HashMap<String, usize>,
+    /// The names that an assignment gives a new value.
+    assigned: HashSet<String>,
+    /// For a `let t = out[e1]..[en];`, `t` and `(out, [e1, .., en])`.
+    rows: HashMap<String, (String, Vec<Expr>)>,
+}
+
+impl OutsideMemory {
+    /// Walks a block in a scope of its own. Answers what the block's value may be.
+    fn block(&mut self, stmts: &[Statement]) -> HashSet<String> {
+        let len = self.scope.len();
+        let mut value = HashSet::new();
+        for s in stmts {
+            value.extend(self.stmt(s));
+        }
+        self.scope.truncate(len);
+        value
+    }
+
+    fn stmt(&mut self, s: &Statement) -> HashSet<String> {
+        use crate::syntax::stmt::Statement as S;
+        match s {
+            S::LetDecl(d) => {
+                let v = self.value(&d.expr);
+                self.give(&d.name, v);
+                if let Some(row) = self.row(&d.expr) {
+                    self.rows.insert(d.name.to_string(), row);
+                }
+                self.declare(&d.name);
+            }
+            S::Assign(a) => {
+                let v = self.value(&a.rhs);
+                self.assign(&a.lhs, v);
+            }
+            S::CompoundAssign(a) => {
+                let v = self.value(&a.rhs);
+                self.assign(&a.lhs, v);
+            }
+            S::ForLoop(f) => {
+                self.value(&f.iterable);
+                let len = self.scope.len();
+                self.declare(&f.iter);
+                self.block(&f.body);
+                self.scope.truncate(len);
+            }
+            S::Loop(l) => {
+                self.block(&l.body);
+            }
+            S::ExprStmt(e) => return self.value(&e.expr),
+            S::Assert(a) => {
+                self.value(&a.expr);
+            }
+            S::Return(r) => {
+                if let Some(e) = &r.expr {
+                    self.value(e);
+                }
+            }
+            S::Break(_) | S::Continue(_) | S::MacroCall(_) | S::Drop(_) | S::Error(_) => {}
+        }
+        HashSet::new()
+    }
+
+    fn declare(&mut self, name: &str) {
+        *self.lets.entry(name.to_string()).or_default() += 1;
+        self.scope.push(name.to_string());
+    }
+
+    /// `out` and `[e1, .., en]` when `e` is `out[e1]..[en]` and `out` is from outside the region.
+    fn row(&self, e: &Expr) -> Option<(String, Vec<Expr>)> {
+        let mut prefix = Vec::new();
+        let mut cur = crate::syntax::bare_unsafe_value(e);
+        while let Expr::IndexAccess(ix) = cur {
+            prefix.push((*ix.index).clone());
+            cur = &ix.base;
+        }
+        let Expr::Identifier(id) = cur else {
+            return None;
+        };
+        if prefix.is_empty() || self.scope.iter().any(|n| *n == *id.name) {
+            return None;
+        }
+        prefix.reverse();
+        Some((id.name.to_string(), prefix))
+    }
+
+    /// `lhs = v`: a name gets `v`. A write to an element does not change what its base is.
+    fn assign(&mut self, lhs: &Expr, v: HashSet<String>) {
+        match lhs {
+            Expr::Identifier(id) => {
+                self.assigned.insert(id.name.to_string());
+                self.give(&id.name, v)
+            }
+            _ => {
+                self.value(lhs);
+            }
+        }
+    }
+
+    fn give(&mut self, name: &str, v: HashSet<String>) {
+        if v.is_empty() {
+            return;
+        }
+        let names = self.of.entry(name.to_string()).or_default();
+        for n in v {
+            self.changed |= names.insert(n);
+        }
+    }
+
+    /// A name of the region gives what it was given. Any other name is from outside it.
+    fn name(&self, name: &str) -> HashSet<String> {
+        if self.scope.iter().any(|n| n == name) {
+            self.of.get(name).cloned().unwrap_or_default()
+        } else {
+            HashSet::from([name.to_string()])
+        }
+    }
+
+    fn values<'e>(&mut self, es: impl IntoIterator<Item = &'e Expr>) -> HashSet<String> {
+        let mut v = HashSet::new();
+        for e in es {
+            v.extend(self.value(e));
+        }
+        v
+    }
+
+    /// The names from outside the region whose memory the value of `e` may be.
+    fn value(&mut self, e: &Expr) -> HashSet<String> {
+        match crate::syntax::bare_unsafe_value(e) {
+            Expr::Identifier(id) => self.name(&id.name),
+            Expr::Number(_) | Expr::StringLiteral(_) | Expr::SizeOf(_) => HashSet::new(),
+            // The index is a number, not memory.
+            Expr::IndexAccess(ix) => {
+                self.value(&ix.index);
+                self.value(&ix.base)
+            }
+            Expr::FunctionCall(fc) if is_tensor_alloc_call(fc) => {
+                self.values(&fc.args);
+                HashSet::new()
+            }
+            Expr::FunctionCall(fc) => self.values(&fc.args),
+            Expr::MethodCall(mc) => {
+                let mut v = self.value(&mc.base);
+                v.extend(self.values(&mc.args));
+                v
+            }
+            Expr::EnumVariant(ev) => self.values(ev.payload.iter().flatten()),
+            Expr::BinaryOp(b) => self.values([&*b.lhs, &*b.rhs]),
+            Expr::RelationalOp(b) => self.values([&*b.lhs, &*b.rhs]),
+            Expr::LogicalOp(b) => self.values([&*b.lhs, &*b.rhs]),
+            Expr::Range(r) => self.values([&*r.start, &*r.end]),
+            Expr::UnaryOp(u) => self.value(&u.expr),
+            Expr::AsCast(c) => self.value(&c.expr),
+            Expr::Borrow(b) => self.value(&b.expr),
+            Expr::MemberAccess(m) => self.value(&m.base),
+            Expr::Array(a) => self.values(&a.elements),
+            Expr::StructInit(s) => self.values(s.fields.iter().map(|(_, e)| e)),
+            Expr::If(i) => {
+                self.value(&i.cond);
+                let mut v = self.block(&i.then_block);
+                v.extend(self.block(i.else_block.as_deref().unwrap_or_default()));
+                v
+            }
+            Expr::Match(m) => {
+                let tested = self.value(&m.expr);
+                let mut v = HashSet::new();
+                for arm in &m.arms {
+                    let mut bound = Vec::new();
+                    crate::hir::check::control::pattern_names(&arm.pattern, &mut bound);
+                    let len = self.scope.len();
+                    for n in &bound {
+                        self.give(n, tested.clone());
+                        self.declare(n);
+                    }
+                    v.extend(self.block(&arm.body));
+                    self.scope.truncate(len);
+                }
+                v
+            }
+            // The proof refuses any other expression. Each name in it counts.
+            other => {
+                let mut names = Vec::new();
+                crate::syntax::expr::visit_expr(other, &mut |e| {
+                    if let Expr::Identifier(id) = e {
+                        names.push(id.name.to_string());
+                    }
+                });
+                names.iter().flat_map(|n| self.name(n)).collect()
+            }
+        }
+    }
+}
+
+/// Whether each pass of a loop with this body sets `name` before it reads it: the first statement
+/// at the top of the body that mentions `name` is `name = e`, and `e` does not mention `name`.
+fn sets_first(body: &[Statement], name: &str) -> bool {
+    use crate::hir::check::raw::expr_mentions;
+    use crate::syntax::stmt::Statement as S;
+    fn mentions(s: &Statement, name: &str) -> bool {
+        match s {
+            S::LetDecl(d) => *d.name == *name || expr_mentions(&d.expr, name),
+            S::Assign(a) => expr_mentions(&a.lhs, name) || expr_mentions(&a.rhs, name),
+            S::CompoundAssign(a) => expr_mentions(&a.lhs, name) || expr_mentions(&a.rhs, name),
+            S::ExprStmt(e) => expr_mentions(&e.expr, name),
+            S::ForLoop(f) => {
+                *f.iter == *name
+                    || expr_mentions(&f.iterable, name)
+                    || f.body.iter().any(|s| mentions(s, name))
+            }
+            S::Loop(l) => l.body.iter().any(|s| mentions(s, name)),
+            S::Break(_) | S::Continue(_) => false,
+            S::Drop(d) => *d.name == *name,
+            _ => true,
+        }
+    }
+    match body.iter().find(|s| mentions(s, name)) {
+        Some(S::Assign(a)) => {
+            matches!(&a.lhs, Expr::Identifier(id) if *id.name == *name)
+                && !expr_mentions(&a.rhs, name)
+        }
+        _ => false,
     }
 }
 
@@ -687,41 +1043,23 @@ fn parallel_int_literal(e: &Expr) -> Option<i64> {
     n.value.parse::<i64>().ok()
 }
 
-/// Scalar math the walk may trust. By the time `parallel_outer_for` runs, the checker has
-/// rewritten every method call into a mangled free call — `(x).exp()` arrives as
-/// `f32$exp(x)` — so a syntactic walk meets no `MethodCall`, only calls whose names carry the
-/// receiver type. These are the stdlib's value-receiver scalar intrinsics: value in, value out,
-/// nothing written anywhere, which is exactly what the disjointness proof needs from a call.
-/// Anything not on this list rejects the region — a name here is a purity claim.
-fn parallel_pure_call(name: &str) -> bool {
-    let Some((ty, method)) = name.split_once('$') else {
-        return false;
+/// `t.$extent[i]`, the read that the checker makes of `t.len()` and `t.extent(i)`: the tensor
+/// `t` and the axis `i`.
+pub(crate) fn extent_read(e: &Expr) -> Option<(&Expr, &Expr)> {
+    let Expr::IndexAccess(ix) = e else {
+        return None;
     };
-    matches!(ty, "f32" | "f64" | "i32" | "i64")
-        && matches!(
-            method,
-            "exp"
-                | "fast_exp"
-                | "exp2"
-                | "sqrt"
-                | "abs"
-                | "ln"
-                | "log2"
-                | "log10"
-                | "sin"
-                | "cos"
-                | "tan"
-                | "tanh"
-                | "fast_tanh"
-                | "floor"
-                | "ceil"
-                | "round"
-                | "min"
-                | "max"
-                | "pow"
-                | "powi"
-                | "recip"
-        )
+    let Expr::MemberAccess(m) = &*ix.base else {
+        return None;
+    };
+    (m.member.as_ref() == "$extent").then_some((&*m.base, &*ix.index))
+}
+
+/// Known scalar intrinsics return the same value for identical, lane-uniform arguments.
+/// Resolved methods use `f32$exp` names. Calls written with a type path keep `f32::exp`.
+/// A no-write contract alone does not establish this result property.
+pub(crate) fn parallel_pure_call(name: &str) -> bool {
+    super::call_effects::intrinsic_effects(name).uniform_for_uniform_args
 }
 
 /// An index expression written out without spans, with the operands of `+` and `*` in a fixed
@@ -757,6 +1095,12 @@ struct ParallelScan {
     iv: String,
     declared: HashSet<String>,
     used_captured: HashSet<String>,
+    /// For each name that the region gives a value to, the names from outside the region whose
+    /// memory that value may be (see `outside_memory`). A write through such a local is not the
+    /// pass's own.
+    outside: HashMap<String, HashSet<String>>,
+    /// The locals that are a row of a tensor from outside the region (see `OutsideMemory::rows`).
+    rows: HashMap<String, (String, Vec<Expr>)>,
     /// Set while scanning a THREAD loop of a two-level region (Vx#379): `(block_iv, K)` where `K`
     /// is the thread loop's trip. Widens the captured-write rule to accept the affine first index
     /// `block_iv * K + iv` -- the (block, thread-iteration) pair's own row.
@@ -813,6 +1157,38 @@ struct ParallelScan {
     /// For each tensor from outside the region, where a pass first reaches a row another pass
     /// may own: a read of another row, or a second first index (see `row_keys`).
     other_row_at: HashMap<String, Span>,
+    /// The names of the region that the loop split across threads sees from before it. A thread
+    /// runs many passes of that loop with one copy of each such name.
+    before_split: HashSet<String>,
+    /// The names of `before_split` that each pass sets first, with `v = e` at the top of the loop.
+    set_each_pass: HashSet<String>,
+    /// The names that a loop split across threads set. After that loop, each thread has the value
+    /// of its own last pass, not the value of the last pass of the loop.
+    per_thread: HashSet<String>,
+    /// The names of `before_split` that a pass writes but does not set first: a tensor that a pass
+    /// writes an element of, or a value it adds to. A pass may read only the elements of such a
+    /// tensor that it wrote itself.
+    carried: HashSet<String>,
+    /// One for the split loop's body and one for each loop inside it that the walk is in.
+    turns: Vec<Turn>,
+    /// The element that the statement being walked writes, with the turn it belongs to. It counts
+    /// as written when the statement ends, after its own reads.
+    pending_element: Option<(usize, String)>,
+    /// How many `if` blocks the walk is inside. A write in one may not happen.
+    branch_depth: u32,
+}
+
+/// One turn of a loop in the body of a loop split across threads, or one pass of that body.
+struct Turn {
+    /// The loop depth and the `if` depth of a statement at the top of the loop's body.
+    depth: u32,
+    branch_depth: u32,
+    /// The names that the loop's body gives a value to. An index with one of them may point at
+    /// another element when the turn reads it than when it wrote it.
+    set_in_body: HashSet<String>,
+    /// The elements of `carried` tensors that this turn wrote at the top of the body, as
+    /// `name[index]..` written out by `element_key`.
+    written: HashSet<String>,
 }
 
 impl ParallelScan {
@@ -821,6 +1197,8 @@ impl ParallelScan {
             iv,
             declared: HashSet::new(),
             used_captured: HashSet::new(),
+            outside: HashMap::new(),
+            rows: HashMap::new(),
             affine: None,
             smem: HashSet::new(),
             smem_written: HashSet::new(),
@@ -839,7 +1217,123 @@ impl ParallelScan {
             refusal: None,
             shared_write: false,
             other_row_at: HashMap::new(),
+            before_split: HashSet::new(),
+            set_each_pass: HashSet::new(),
+            per_thread: HashSet::new(),
+            carried: HashSet::new(),
+            turns: Vec::new(),
+            pending_element: None,
+            branch_depth: 0,
         }
+    }
+
+    /// Walk the body of a loop whose passes are split across threads.
+    fn split_body(&mut self, body: &[Statement]) -> bool {
+        let mut before = self.declared.clone();
+        before.remove(&self.iv);
+        let set: HashSet<String> = before
+            .iter()
+            .filter(|v| sets_first(body, v))
+            .cloned()
+            .collect();
+        let mut set_in_body = HashSet::new();
+        names_set(body, &mut set_in_body);
+        let carried = before
+            .iter()
+            .filter(|v| !set.contains(*v) && !self.smem.contains(*v) && set_in_body.contains(*v))
+            .cloned()
+            .collect();
+        let saved_before = std::mem::replace(&mut self.before_split, before);
+        let saved_set = std::mem::replace(&mut self.set_each_pass, set);
+        let saved_carried = std::mem::replace(&mut self.carried, carried);
+        let saved_turns = std::mem::take(&mut self.turns);
+        let ok = self.turn(body, 0, set_in_body);
+        self.turns = saved_turns;
+        let set = std::mem::replace(&mut self.set_each_pass, saved_set);
+        let carried = std::mem::replace(&mut self.carried, saved_carried);
+        self.per_thread.extend(set);
+        self.per_thread.extend(carried);
+        self.before_split = saved_before;
+        ok
+    }
+
+    /// Walk one turn of a loop body at `depth`, whose statements give a value to `set_in_body`.
+    fn turn(&mut self, body: &[Statement], depth: u32, set_in_body: HashSet<String>) -> bool {
+        self.turns.push(Turn {
+            depth,
+            branch_depth: self.branch_depth,
+            set_in_body,
+            written: HashSet::new(),
+        });
+        let ok = self.stmts(body, depth);
+        self.turns.pop();
+        ok
+    }
+
+    /// Walk one turn of a loop inside the split loop's body.
+    fn loop_turn(&mut self, body: &[Statement], depth: u32) -> bool {
+        if self.turns.is_empty() {
+            return self.stmts(body, depth);
+        }
+        let mut set_in_body = HashSet::new();
+        names_set(body, &mut set_in_body);
+        self.turn(body, depth, set_in_body)
+    }
+
+    /// An element of `name` at `indices` (outermost last), written out the same way at each
+    /// access in one turn of `turn`. `None` when an index uses a name the turn may change.
+    fn element_key(&self, name: &str, indices: &[&Expr], turn: &Turn) -> Option<String> {
+        let mut key = name.to_string();
+        for e in indices.iter().rev() {
+            if turn
+                .set_in_body
+                .iter()
+                .any(|n| crate::hir::check::raw::expr_mentions(e, n))
+            {
+                return None;
+            }
+            key.push_str(&format!("[{}]", index_key(e, &self.iv)?));
+        }
+        Some(key)
+    }
+
+    /// Whether a value of `name` may differ between threads at this point: a pass carries it to
+    /// the next, or a loop that the threads share set it before.
+    fn per_thread_here(&self, name: &str) -> bool {
+        self.carried.contains(name)
+            || (self.per_thread.contains(name) && !self.set_each_pass.contains(name))
+    }
+
+    /// A read of the element of `name` at `indices` (outermost last).
+    fn element_read_ok(&mut self, name: &str, indices: &[&Expr], span: Span) -> bool {
+        !self.per_thread_here(name)
+            || self.turns.iter().any(|t| {
+                self.element_key(name, indices, t)
+                    .is_some_and(|k| t.written.contains(&k))
+            })
+            || self.refuse_write(
+                &format!(
+                    "a pass reads an element of `{name}` that it did not write first, and each \
+                     thread has its own `{name}`"
+                ),
+                span,
+            )
+    }
+
+    /// The element that the statement just walked wrote now belongs to its turn.
+    fn commit_element(&mut self) {
+        if let Some((i, key)) = self.pending_element.take() {
+            self.turns[i].written.insert(key);
+        }
+    }
+
+    /// A read of `name`. After a loop split across threads set it, each thread has its own value.
+    fn read_ok(&mut self, name: &str, span: Span) -> bool {
+        !self.per_thread_here(name)
+            || self.refuse_write(
+                &format!("it reads `{name}`, and each thread has a value of its own for `{name}`"),
+                span,
+            )
     }
 
     /// Stop the split because of `why`, at `span`. Answers whether the walk goes on: only when
@@ -907,6 +1401,23 @@ impl ParallelScan {
         }
     }
 
+    /// The tensor from outside the region and the indices, outermost first, that the local
+    /// `name` is a row of.
+    fn row_of(&self, name: &str) -> Option<(String, Vec<Expr>)> {
+        if !self.declared.contains(name) {
+            return None;
+        }
+        self.rows.get(name).cloned()
+    }
+
+    /// A name from outside the region whose memory the local `name` may be, if there is one.
+    fn outside_of(&self, name: &str) -> Option<&str> {
+        if !self.declared.contains(name) {
+            return None;
+        }
+        self.outside.get(name)?.iter().min().map(String::as_str)
+    }
+
     /// A `let` (or loop IV) introduces a local — unless the name was already read as captured, or
     /// shadows the outer IV, either of which would let one spelling mean two memories.
     fn declare(&mut self, name: &str, span: Span) -> bool {
@@ -940,9 +1451,17 @@ impl ParallelScan {
         self.depth = depth;
         match s {
             S::LetDecl(d) => self.expr(&d.expr) && self.declare(&d.name, d.span),
-            S::Assign(a) => self.target(&a.lhs) && self.expr(&a.rhs),
+            S::Assign(a) => {
+                let ok = self.target(&a.lhs) && self.expr(&a.rhs);
+                self.commit_element();
+                ok
+            }
             // `x op= e` both reads and writes x; `target` covers the write, `expr` the read.
-            S::CompoundAssign(a) => self.target(&a.lhs) && self.expr(&a.lhs) && self.expr(&a.rhs),
+            S::CompoundAssign(a) => {
+                let ok = self.target(&a.lhs) && self.expr(&a.lhs) && self.expr(&a.rhs);
+                self.commit_element();
+                ok
+            }
             S::ForLoop(inner) => {
                 let Expr::Range(r) = &*inner.iterable else {
                     return self.refuse(
@@ -982,8 +1501,8 @@ impl ParallelScan {
                 // A synchronizing loop wraps: its end meets its own beginning on the next
                 // iteration, and the ledgers a mid-body barrier cleared hide that seam from a
                 // single pass -- so walk the body twice.
-                let ok = self.stmts(&inner.body, depth + 1)
-                    && (!synchronizes || self.stmts(&inner.body, depth + 1));
+                let ok = self.loop_turn(&inner.body, depth + 1)
+                    && (!synchronizes || self.loop_turn(&inner.body, depth + 1));
                 self.loop_barrier_stack.pop();
                 self.declared = outer;
                 ok
@@ -1039,11 +1558,14 @@ impl ParallelScan {
                 }
                 self.expr(&e.expr)
             }
-            // Return, assert, macro calls, parse errors: none of these have stridable semantics.
+            // Return, macro calls, parse errors: none of these have stridable semantics.
             // Frees nothing yet; a drop in a parallel region is decided with phase 5.
             S::Drop(_) => true,
             S::Return(r) => self.refuse("it can `return`", r.span),
-            S::Assert(a) => self.refuse("it holds an `assert`", a.span),
+            // Each pass checks its own assert. A failed one stops the program on every target,
+            // also when several threads fail at once: the host aborts, an NVIDIA kernel traps, and
+            // a SPIR-V or Metal kernel sets a flag that the runtime reads after the launch.
+            S::Assert(a) => self.expr(&a.expr),
             S::MacroCall(_) | S::Error(_) => false,
         }
     }
@@ -1074,8 +1596,8 @@ impl ParallelScan {
                     )
             }
             // An index chain `a[e0][e1]..`: peel to the base. A local base is thread-private
-            // regardless of indices; a captured base must be indexed first by the IV, giving each
-            // iteration its own row.
+            // regardless of indices, unless it may be memory from outside the region. A captured
+            // base must be indexed first by the IV, giving each iteration its own row.
             Expr::IndexAccess(_) => {
                 let mut indices = Vec::new();
                 let mut cur = lhs;
@@ -1097,9 +1619,37 @@ impl ParallelScan {
                 if !indices.iter().all(|e| self.expr(e)) {
                     return false;
                 }
+                // `t` in `let t = out[i];` is a row of `out`, so a write through it writes `out`.
+                if let Some((base, prefix)) = self.row_of(&id.name) {
+                    let mut all = indices.clone();
+                    all.extend(prefix.iter().rev());
+                    return self.captured_write(&base, &all, lhs.span());
+                }
+                if let Some(from) = self.outside_of(&id.name) {
+                    return self.refuse_write(
+                        &format!(
+                            "a pass writes through `{}`, which may be `{from}` from outside the \
+                             region",
+                            id.name
+                        ),
+                        lhs.span(),
+                    );
+                }
                 if self.declared.contains(&*id.name) {
                     if !self.smem.contains(&*id.name) {
-                        return true; // thread-private: any indexing is this thread's own
+                        // Thread-private: any indexing is this thread's own. A write at the top of
+                        // a loop's body gives the rest of that turn the element.
+                        if let Some(t) = self.turns.last() {
+                            if self.before_split.contains(&*id.name)
+                                && self.depth == t.depth
+                                && self.branch_depth == t.branch_depth
+                            {
+                                self.pending_element = self
+                                    .element_key(&id.name, &indices, t)
+                                    .map(|k| (self.turns.len() - 1, k));
+                            }
+                        }
+                        return true;
                     }
                     // Block-shared (Vx#379 stage B): writable only from a thread loop
                     // (`affine` is Some exactly there), one row per iteration, the row being
@@ -1139,33 +1689,53 @@ impl ParallelScan {
                             lhs.span(),
                         );
                 }
-                self.note(&id.name);
-                self.captured_written.insert(id.name.to_string());
-                if !self.owns_row(&indices) {
-                    return self.refuse_write(
-                        &format!(
-                            "the compiler cannot show that each pass of the loop over `{}` \
-                             writes a different element of `{}`",
-                            self.iv, id.name
-                        ),
-                        lhs.span(),
-                    );
-                }
-                self.record_row(&id.name, first, lhs.span());
-                self.captured_write_columns
-                    .entry(id.name.to_string())
-                    .or_default()
-                    .push(columns(&indices));
-                true
+                self.captured_write(&id.name, &indices, lhs.span())
             }
             // A write through a pointer, a field or anything else may reach any memory.
             _ => self.refuse_write("it writes through a pointer or a field", lhs.span()),
         }
     }
 
+    /// A write to the element `indices` (outermost last) of `name`, a tensor from outside the
+    /// region.
+    fn captured_write(&mut self, name: &str, indices: &[&Expr], at: Span) -> bool {
+        self.note(name);
+        self.captured_written.insert(name.to_string());
+        if !self.owns_row(indices) {
+            let iv = &self.iv;
+            let why = match (&self.affine, indices.last()) {
+                (Some((bq, k)), Some(first)) if self.pass_row(first) => format!(
+                    "each block runs the loop over `{iv}`, so all blocks write the same rows of \
+                     `{name}`. A row such as `{bq} * {k} + {iv}` is different in each block"
+                ),
+                _ => format!(
+                    "the compiler cannot show that each pass of the loop over `{iv}` writes a \
+                     different element of `{name}`"
+                ),
+            };
+            return self.refuse_write(&why, at);
+        }
+        self.record_row(name, indices, at);
+        self.captured_write_columns
+            .entry(name.to_string())
+            .or_default()
+            .push(columns(indices));
+        true
+    }
+
     /// Note which row of `name` an access the current pass owns goes to; see `row_keys`.
-    fn record_row(&mut self, name: &str, first: &Expr, at: Span) {
-        if let Some(key) = index_key(first, &self.iv) {
+    fn record_row(&mut self, name: &str, indices: &[&Expr], at: Span) {
+        let Some(first) = indices.last() else {
+            return;
+        };
+        if let Some(mut key) = index_key(first, &self.iv) {
+            // `c[j][i][2]` and `c[j][3][i]` keep the blocks apart in different places. Block 3
+            // and block 2 both reach `c[j][3][2]`, so the two accesses get different keys.
+            if !self.affine_first(first) && !self.block_row_write(indices) {
+                if let Some(pos) = self.block_column(indices) {
+                    key = format!("{key}@{pos}");
+                }
+            }
             let keys = self.row_keys.entry(name.to_string()).or_default();
             keys.insert(key);
             if keys.len() > 1 {
@@ -1231,16 +1801,38 @@ impl ParallelScan {
     }
 
     /// Whether the index chain `indices` (outermost-last, as `target` collects it) names a row
-    /// the current iteration owns: first index the IV, or one of the two-level ownership forms.
+    /// the current iteration owns. In a loop of threads, the row must also depend on the block.
     fn owns_row(&self, indices: &[&Expr]) -> bool {
         let Some(first) = indices.last() else {
             return false;
         };
+        if self.affine.is_some() {
+            // Each block runs the loop of threads, so a row that only `iv` picks is a row of
+            // every block. A later index that is the variable of the loop over blocks, as in
+            // `c[j][i]`, keeps the blocks apart.
+            return self.affine_first(first)
+                || self.block_row_write(indices)
+                || (self.pass_row(first) && self.block_column(indices).is_some());
+        }
+        self.pass_row(first)
+    }
+
+    /// In a loop of threads, the position (0 for the row) of the first index after the row that
+    /// is the variable of the loop over blocks.
+    fn block_column(&self, indices: &[&Expr]) -> Option<usize> {
+        let (bq, _) = self.affine.as_ref()?;
+        let row = indices.len().checked_sub(1)?;
+        (0..row)
+            .rev()
+            .find(|&k| matches!(indices[k], Expr::Identifier(id) if *id.name == **bq))
+            .map(|k| row - k)
+    }
+
+    /// Whether `first`, the first index, is a different row on each pass of the loop over `iv`.
+    fn pass_row(&self, first: &Expr) -> bool {
         matches!(first, Expr::Identifier(fid) if *fid.name == *self.iv)
             || self.offset_first(first)
             || self.group_first(first)
-            || self.affine_first(first)
-            || self.block_row_write(indices)
     }
 
     /// A tensor from outside the region that the loop writes and that a pass reaches at a row
@@ -1350,10 +1942,27 @@ impl ParallelScan {
     /// A read-position expression: allowed unless it could hide a write (a call, a print, a
     /// transfer) or is a construct this walk has no sound story for.
     fn expr(&mut self, e: &Expr) -> bool {
+        // `t.len()` and `t.extent(i)` read the shape of `t`, and no pass writes a shape.
+        if let Some((of, axis)) = extent_read(e) {
+            let mut root = of;
+            let mut indices = vec![axis];
+            while let Expr::IndexAccess(step) = root {
+                indices.push(&*step.index);
+                root = &step.base;
+            }
+            let Expr::Identifier(id) = root else {
+                return self.expr(of) && self.expr(axis);
+            };
+            self.note(&id.name);
+            return self.read_ok(&id.name, id.span) && indices.iter().all(|i| self.expr(i));
+        }
         match e {
             // A name read whole may read every row of it.
             Expr::Identifier(id) => {
                 self.note(&id.name);
+                if !self.read_ok(&id.name, id.span) {
+                    return false;
+                }
                 if !self.declared.contains(&*id.name) {
                     self.captured_nonown_read
                         .entry(id.name.to_string())
@@ -1365,9 +1974,9 @@ impl ParallelScan {
                 }
                 true
             }
-            Expr::Number(_) | Expr::StringLiteral(_) | Expr::SizeOf(_) | Expr::EnumVariant(_) => {
-                true
-            }
+            Expr::Number(_) | Expr::StringLiteral(_) | Expr::SizeOf(_) => true,
+            // A `match` arm can name the payload, so the payload is a read.
+            Expr::EnumVariant(ev) => ev.payload.iter().flatten().all(|e| self.expr(e)),
             Expr::BinaryOp(b) => self.expr(&b.lhs) && self.expr(&b.rhs),
             Expr::RelationalOp(b) => self.expr(&b.lhs) && self.expr(&b.rhs),
             Expr::LogicalOp(b) => self.expr(&b.lhs) && self.expr(&b.rhs),
@@ -1412,9 +2021,7 @@ impl ParallelScan {
                 // A row of a tensor from outside the region that this iteration may not own.
                 if !self.declared.contains(&*id.name) {
                     if self.owns_row(&indices) {
-                        if let Some(first) = indices.last() {
-                            self.record_row(&id.name, first, e.span());
-                        }
+                        self.record_row(&id.name, &indices, e.span());
                     } else {
                         self.captured_nonown_read
                             .entry(id.name.to_string())
@@ -1426,7 +2033,8 @@ impl ParallelScan {
                     }
                 }
                 self.note(&id.name);
-                indices.iter().all(|i| self.expr(i))
+                self.element_read_ok(&id.name, &indices, id.span)
+                    && indices.iter().all(|i| self.expr(i))
             }
             Expr::MemberAccess(m) => self.expr(&m.base),
             Expr::Array(a) => a.elements.iter().all(|el| self.expr(el)),
@@ -1446,15 +2054,16 @@ impl ParallelScan {
                     && self.expr(&b.expr)
             }
             // Belt for the pre-rewrite spelling, should this walk ever run on an unchecked AST: a
-            // method rooted at a captured name is refused (`&mut self` mutation is a write this
-            // walk cannot see); on a local or a computed scalar it is thread-private either way.
+            // method rooted at a captured name, or at a local that may be one, is refused (`&mut
+            // self` mutation is a write this walk cannot see). On any other local or a computed
+            // scalar it is thread-private.
             Expr::MethodCall(mc) => {
                 let mut root = &*mc.base;
                 while let Expr::IndexAccess(ix) = root {
                     root = &ix.base;
                 }
                 if let Expr::Identifier(id) = root {
-                    if !self.declared.contains(&*id.name)
+                    if (!self.declared.contains(&*id.name) || self.outside_of(&id.name).is_some())
                         && !self.refuse_write(
                             &format!("it calls a method on `{}`, which may change it", id.name),
                             mc.span,
@@ -1476,15 +2085,45 @@ impl ParallelScan {
                 let outer = self.multiple_of.len();
                 let multiple = self.multiple_required(&i.cond);
                 self.multiple_of.extend(multiple);
+                self.branch_depth += 1;
                 let then_ok = self.expr(&i.cond) && self.stmts(&i.then_block, depth);
                 self.multiple_of.truncate(outer);
                 let ok = then_ok && i.else_block.as_ref().is_none_or(|b| self.stmts(b, depth));
+                self.branch_depth -= 1;
                 self.barrier_ok = saved;
                 ok
             }
+            // Each arm is like a block of an `if`. A name in its pattern is a local of the arm,
+            // like a `let`.
+            Expr::Match(m) => {
+                let depth = self.depth;
+                let saved = self.barrier_ok;
+                self.barrier_ok = false;
+                self.branch_depth += 1;
+                let ok = self.expr(&m.expr)
+                    && m.arms.iter().all(|arm| {
+                        let mut bound = Vec::new();
+                        crate::hir::check::control::pattern_names(&arm.pattern, &mut bound);
+                        let at = if arm.span == Span::default() {
+                            m.span
+                        } else {
+                            arm.span
+                        };
+                        let outer = self.declared.clone();
+                        let ok = bound.iter().all(|n| self.declare(n, at))
+                            && self.stmts(&arm.body, depth);
+                        self.declared = outer;
+                        ok
+                    });
+                self.branch_depth -= 1;
+                self.barrier_ok = saved;
+                ok
+            }
+            // A struct or a tuple value is a local of the pass. Its fields are reads.
+            Expr::StructInit(s) => s.fields.iter().all(|(_, e)| self.expr(e)),
             // Everything else — calls, prints, transfers, spawns, closures, borrows, raw pointers,
-            // inline MLIR, autodiff, matches, struct construction — is either a possible write or
-            // a construct with no sound striding story. Reject; the loop stays serial.
+            // inline MLIR, autodiff — is either a possible write or a construct with no sound
+            // striding story. Reject; the loop stays serial.
             other => self.refuse(&format!("it holds {}", construct(other)), other.span()),
         }
     }
@@ -1509,7 +2148,6 @@ fn construct(e: &Expr) -> &'static str {
         Expr::Transfer(_) => "a `transfer`",
         Expr::SpawnOn(_) => "a `spawn` of its own",
         Expr::Closure(_) => "a closure",
-        Expr::Match(_) => "a `match`",
         Expr::UnsafeBlock(_) => "an `unsafe` block",
         Expr::IndirectCall(_) => "a call through a function value",
         Expr::Dereference(_) => "a read through `*`",

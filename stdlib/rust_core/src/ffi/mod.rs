@@ -11,7 +11,15 @@
 // statically compiled Rust standard library, ensuring safe data boundary crossings.
 //
 //===----------------------------------------------------------------------===//
+pub mod copies;
+pub(crate) mod crash_report;
+pub mod io;
 pub mod llama;
 pub mod macros;
+pub mod numa;
 pub mod rt;
+pub mod sched;
+pub mod stack;
 pub mod tasks;
+pub(crate) mod tsan;
+pub mod wait;

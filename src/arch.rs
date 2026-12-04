@@ -138,6 +138,9 @@ pub enum EdgeCost {
     /// not scale with transfer size; kept for edges no bandwidth figure describes, and reported as
     /// such rather than quoted as a time.
     Fixed(u32),
+    /// `transfer A -> B : shared` -- both sides address the same memory, as on a Mac with unified
+    /// memory. The hop moves no bytes: the program only waits for the GPU.
+    Shared,
 }
 
 impl EdgeCost {
@@ -151,12 +154,13 @@ impl EdgeCost {
     /// hops instead picked a route 3.57x slower than one the same graph already contained.
     pub fn routing_weight(self) -> u32 {
         match self {
-            EdgeCost::Derived | EdgeCost::Rate(_) => 1,
+            EdgeCost::Derived | EdgeCost::Rate(_) | EdgeCost::Shared => 1,
             EdgeCost::Fixed(c) => c,
         }
     }
 
-    /// This edge's own cost per byte in attoseconds, when the edge declares a link rate.
+    /// This edge's own cost per byte in attoseconds, when the edge declares a link rate. A
+    /// `Shared` edge costs 0, because it copies nothing.
     ///
     /// `None` for `Derived` (the containment tree prices it -- see `resolve_derived_route_costs`),
     /// for `Fixed` (a relative latency is not a time), and for a link declared in `B/cyc`, which
@@ -168,6 +172,7 @@ impl EdgeCost {
             EdgeCost::Rate(bw) if bw.per == crate::syntax::RatePer::Second && bw.bytes > 0 => {
                 u64::try_from(ATTOS_PER_SEC / bw.bytes as u128).ok()
             }
+            EdgeCost::Shared => Some(0),
             _ => None,
         }
     }
@@ -214,6 +219,61 @@ pub struct TopologyDescriptor {
     /// the declaration. `arch:` names the instruction set and not the part, and code for a newer
     /// part does not load on an older one. `None` compiles for `sm_80`.
     pub chip: Option<crate::symbol::Symbol>,
+    /// The levels of a launch that `across` loops name -- `levels: [..]` in the declaration,
+    /// outside in. `None` when the fleet file gives none: an `across` loop on it is E6032.
+    pub levels: Option<Vec<Level>>,
+    /// The fleet may run this topology on a worker of another node -- `offload: true` in the
+    /// declaration. Such a worker does not share the memory of this node, so a host tensor in its
+    /// region needs a `transfer`, also from `managed: cached` memory. False by default.
+    pub offload: bool,
+    /// How many devices the topology has -- `count: 2` in the declaration. `Topology::X[i]` names
+    /// device `i`. `None` is one device. The built-in topologies have none, and their own index
+    /// rules.
+    pub count: Option<u64>,
+}
+
+/// The largest `count:` a topology can declare.
+pub const MAX_TOPOLOGY_COUNT: u64 = 65536;
+
+/// What a level of a launch is, given by its place in `levels:`: the first is a block, the last
+/// a lane, and a middle one a subgroup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LevelKind {
+    /// Lanes that share a memory with `scope: cta` and can wait for each other.
+    Blocks,
+    /// Lanes that the hardware runs together: a warp.
+    Subgroups,
+    /// One thread.
+    Lanes,
+}
+
+/// One entry of `levels:`, such as `blocks(max_lanes: 1024, memory: cta)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Level {
+    /// The word after `across`.
+    pub name: crate::symbol::Symbol,
+    pub kind: LevelKind,
+    /// For a block: the most lanes that one block can have.
+    pub max_lanes: Option<u64>,
+    /// For a subgroup: its size in lanes.
+    pub lanes: Option<u64>,
+    /// The scope whose memory has one copy for each pass of this level.
+    pub memory: Option<crate::syntax::Scope>,
+}
+
+impl TopologyDescriptor {
+    /// Whether the code generator of this topology's arch can launch the levels of `across`
+    /// loops. The built-in GPU, which has no `arch:`, is `nvptx64`.
+    pub fn launches_levels(&self, kind: &crate::syntax::TopologyKind) -> bool {
+        let arch = match (&self.arch, kind) {
+            (Some(a), _) => Some(a.as_ref()),
+            (None, crate::syntax::TopologyKind::GPU) => Some("nvptx64"),
+            (None, _) => None,
+        };
+        arch.and_then(DeviceTarget::from_arch)
+            .and_then(DeviceTarget::launch_limits)
+            .is_some()
+    }
 }
 
 /// A user-declared topology: its name plus its descriptor. Carried on the AST
@@ -223,6 +283,7 @@ pub struct TopologyDescriptor {
 pub struct TopologyDecl {
     pub name: crate::symbol::Symbol,
     pub descriptor: TopologyDescriptor,
+    pub place: crate::syntax::DeclPlace,
 }
 
 /// A way a declared topology fails its coherence obligations. Graph-decidable here; the
@@ -278,9 +339,20 @@ fn fnv32(s: &str) -> u32 {
 }
 
 /// The lowest id a declared name can be given. Everything below is spoken for: the built-in
-/// topologies and their canonical memory spaces occupy 0..999 in hundred-wide bands, NUMA
-/// domains occupy 1000..1999, and slices occupy 2000..2999.
+/// topologies and their canonical memory spaces occupy 0..999 in hundred-wide bands, `spirv64`'s
+/// own device occupies 1000, NUMA domains occupy the bands above that, and slices occupy
+/// 2000..2999.
 pub const CUSTOM_DISPATCH_ID_BASE: i32 = 3000;
+
+/// The dispatch id of the device a `spirv64` topology's `arch:` names. One band of its own, at the
+/// bottom of the space below the NUMA band, mirroring `VX_TOPO_SPIRV_BASE` in
+/// include/vx_hardware_runtime.h.
+///
+/// A backend has to know which accelerator an id is for, and 500 says NVIDIA's GPU: the CUDA
+/// library applies every pair it is given (`runtime/cuda_dispatch.cpp`), so a SPIR-V topology
+/// aliased to 500 would have its tensors allocated with `cudaMalloc` while its kernels ran on the
+/// host. Giving this device its own id is what lets both backends read one map.
+pub const SPIRV_DISPATCH_ID: i32 = 1000;
 
 /// The band a memory space declaring `node: N` is given, so a backend can decode WHICH node it
 /// is rather than only which space.
@@ -290,13 +362,14 @@ pub const CUSTOM_DISPATCH_ID_BASE: i32 = 3000;
 /// nowhere else for it to come from. A name cannot carry it -- names reach the backend as an
 /// FNV hash by design, and two domains of one machine are otherwise indistinguishable.
 ///
-/// 1000..1999 was the old declared-name band, vacated when that moved to 3000 because 1000
-/// slots collided constantly. A node number needs three digits and will not.
-pub const NUMA_DISPATCH_BASE: i32 = 1000;
+/// 1000 is `spirv64`'s device, so the node band starts at the next one. It used to start at 1000
+/// and take all of 1000..1999.
+pub const NUMA_DISPATCH_BASE: i32 = 1100;
 
-/// The largest node number the band can carry. Machines with more than 1000 NUMA domains do
-/// not exist; if one ever does, this refuses rather than aliasing onto a slice id.
-pub const NUMA_DISPATCH_MAX_NODE: u64 = 999;
+/// The largest node number the band can carry without reaching the slice band at 2000. Machines
+/// with more than 900 NUMA domains do not exist; if one ever does, this refuses rather than
+/// aliasing onto a slice id.
+pub const NUMA_DISPATCH_MAX_NODE: u64 = 899;
 
 /// The dispatch id for a space on NUMA node `node`, or `None` when the node is out of band.
 pub fn numa_dispatch_id(node: u64) -> Option<i32> {
@@ -373,9 +446,10 @@ pub fn non_constant_index(top: &Topology) -> Option<&crate::syntax::Expr> {
         // Every indexed kind, and the list must stay that way: an omission here is not a missing
         // warning but a wrong placement reported as a right one. GPU was omitted while the comment
         // above used `GPU[i]` as its example (#345).
-        Topology::NPU(e) | Topology::AccCore(e) | Topology::GPU(e) => {
-            const_topology_index(e).is_none().then_some(&**e)
-        }
+        Topology::NPU(e)
+        | Topology::AccCore(e)
+        | Topology::GPU(e)
+        | Topology::Custom(_, Some(e)) => const_topology_index(e).is_none().then_some(&**e),
         Topology::Slice(base, start, end) => non_constant_index(base)
             .or_else(|| const_topology_index(start).is_none().then_some(&**start))
             .or_else(|| const_topology_index(end).is_none().then_some(&**end)),
@@ -394,6 +468,16 @@ fn topology_index(expr: &crate::syntax::Expr) -> i32 {
 /// these ids. `VxLowering` runs each task on a thread of its own (TasksBlockId, TaskId there).
 pub const TASKS_BLOCK_DISPATCH_ID: i32 = 10;
 pub const TASK_DISPATCH_ID: i32 = 11;
+
+/// Whether a spawn with this dispatch id runs on a device: anything but the CPU, its two
+/// feature levels, and the two task ids.
+pub fn is_device_dispatch_id(id: i64) -> bool {
+    let host = [Topology::CPU, Topology::CpuAvx512, Topology::CpuNeon]
+        .iter()
+        .map(topology_dispatch_id)
+        .chain([TASKS_BLOCK_DISPATCH_ID, TASK_DISPATCH_ID]);
+    !host.map(i64::from).any(|h| h == id)
+}
 
 pub fn topology_dispatch_id(top: &Topology) -> i32 {
     match top {
@@ -419,7 +503,46 @@ pub fn topology_dispatch_id(top: &Topology) -> i32 {
             );
             2000 + (fnv32(&key) % 1000) as i32
         }
-        Topology::Custom(name) => fnv_dispatch_id(name),
+        // Device 0 keeps the id of the name, so a topology with no `count:` is unchanged. A name
+        // cannot contain `[`, so `X[1]` collides with no declared name by its spelling.
+        Topology::Custom(name, index) => match index.as_deref().map(topology_index) {
+            None | Some(0) => fnv_dispatch_id(name),
+            Some(i) => fnv_dispatch_id(&format!("{name}[{i}]")),
+        },
+    }
+}
+
+/// The built-in topology kind for a dispatch id, if the id falls in a built-in range.
+pub fn builtin_kind_from_dispatch_id(id: i64) -> Option<crate::syntax::TopologyKind> {
+    match id {
+        0 => Some(crate::syntax::TopologyKind::CPU),
+        100..200 => Some(crate::syntax::TopologyKind::NPU),
+        200..300 => Some(crate::syntax::TopologyKind::AccCore),
+        300 => Some(crate::syntax::TopologyKind::AMX),
+        400 => Some(crate::syntax::TopologyKind::ANE),
+        500..600 => Some(crate::syntax::TopologyKind::GPU),
+        600 => Some(crate::syntax::TopologyKind::CpuAvx512),
+        700 => Some(crate::syntax::TopologyKind::CpuNeon),
+        _ => None,
+    }
+}
+
+/// The dispatch ids of every device of a declared topology, in device order.
+pub fn declared_dispatch_ids(name: &crate::symbol::Symbol, count: Option<u64>) -> Vec<i32> {
+    (0..count.unwrap_or(1))
+        .map(|i| topology_dispatch_id(&Topology::declared_device(name.clone(), i as i64)))
+        .collect()
+}
+
+/// The dispatch id of the topology that holds a value of type `ty`, the `source_topology` of a
+/// `transfer` of it, or 0 for host memory. A tensor parameter, owned or borrowed, says it with
+/// its placement, and no transfer in the function put it there.
+pub fn source_topology_id(ty: &Type) -> i32 {
+    let placed = |t: &Type| t.topology().map_or(0, |top| topology_dispatch_id(&top));
+    match ty {
+        Type::Pinned(_, top) => topology_dispatch_id(top),
+        Type::Borrow { inner, .. } => placed(inner),
+        _ => placed(ty),
     }
 }
 
@@ -450,24 +573,41 @@ pub fn memory_space_dispatch_id(mem: &MemorySpace) -> i32 {
 }
 
 /// Which local device each declared GPU topology, and the memory it declares as its own, is:
-/// `(declared id, built-in id)` pairs, sorted.
+/// `(declared id, the id of the device it stands for)` pairs, sorted.
 ///
 /// A declared id is a hash of the name, so a backend cannot tell from it that `Device` in
 /// fleet/h100-sxm.vx is a GPU, and it allocated that memory on the host. The program sends
-/// these pairs to the backend at startup (`VX_CTRL_LOCAL_DEVICE`). Every declared GPU is GPU 0
-/// for now; a name the fleet manifest lists is still sent to its remote machine.
+/// these pairs to the backend at startup (`VX_CTRL_LOCAL_DEVICE`). Every declared GPU is device
+/// 0 of its arch's own band for now; a name the fleet manifest lists is still sent to its remote
+/// machine. The CUDA library runs a declared GPU on the GPU whose context was current at its
+/// first use in the process, and on GPU 0 when no context was current
+/// (runtime/vx_declared_gpu.h).
+///
+/// The second number is the arch's device id, not always the GPU band: `nvptx64` sends 500 and
+/// `spirv64` sends [`SPIRV_DISPATCH_ID`] -- see [`DeviceTarget::device_dispatch_id`]. The CUDA
+/// library applies every pair it is given, so a SPIR-V topology has to carry an id CUDA reads as
+/// host memory.
+///
+/// Only device 0 of a topology with `count:` is sent, because the memory of every device is on
+/// device 0. Code on a later device is E6042.
 pub fn local_device_aliases<'a>(
     decls: impl Iterator<Item = (&'a crate::symbol::Symbol, &'a TopologyDescriptor)>,
 ) -> Vec<(i32, i32)> {
-    let gpu0 = topology_dispatch_id(&Topology::gpu(0));
     let mut out = Vec::new();
     for (name, desc) in decls {
-        if desc.arch.as_ref().map(|a| a.as_ref()) != Some("nvptx64") {
+        let arch = desc
+            .arch
+            .as_ref()
+            .and_then(|a| DeviceTarget::from_arch(a.as_ref()));
+        let Some(device) = arch.and_then(DeviceTarget::device_dispatch_id) else {
             continue;
-        }
-        out.push((topology_dispatch_id(&Topology::Custom(name.clone())), gpu0));
+        };
+        out.push((
+            topology_dispatch_id(&Topology::Custom(name.clone(), None)),
+            device,
+        ));
         if matches!(desc.default_space, MemorySpace::Custom(_)) {
-            out.push((memory_space_dispatch_id(&desc.default_space), gpu0));
+            out.push((memory_space_dispatch_id(&desc.default_space), device));
         }
     }
     out.sort_unstable();
@@ -493,7 +633,7 @@ pub fn builtin_memory_space_name(id: u64) -> Option<String> {
 
 /// A target-independent address space: what the memory *is*, not what number a particular GPU
 /// ISA gives it. Codegen maps this to a concrete annotation per target
-/// ([`DeviceTarget::address_space`]; the `#gpu.address_space<..>` attribute spelling when a GPU
+/// ([`DeviceTarget::address_space`], or the `#gpu.address_space<..>` attribute spelling when a GPU
 /// backend lands), so the numbering lives in exactly one place instead of being hardcoded at
 /// every use.
 ///
@@ -544,7 +684,7 @@ impl AddressSpace {
 /// address-space numbers sit behind one table instead of being hardcoded at every use.
 ///
 /// Every target here is one this compiler knows. Only NVPTX has a pipeline today, so only its
-/// arm carries that target's own numbers; the rest answer with the numbers the compiler has
+/// arm carries that target's own numbers. The rest answer with the numbers the compiler has
 /// always emitted, because a number guessed before the target's pipeline exists would land
 /// wrong code silently. A name no target has is not one of these arms --
 /// [`address_space_for_arch`] refuses it.
@@ -557,9 +697,38 @@ pub enum DeviceTarget {
     /// The Intel XPU route (SPIR-V + Level Zero). Its storage-class numbering comes from
     /// MLIR's `SPIRVTypeConverter` and is added with the pipeline, not guessed here first.
     Spirv64,
+    /// The Apple GPU. Vx writes Metal Shading Language for it, and the MSL printer reads the
+    /// NVPTX numbers: 3 is `threadgroup` memory.
+    AppleGpu,
+    AppleAne,
 }
 
 impl DeviceTarget {
+    /// The dispatch id of the device this target's memory is on, or `None` when placement on it
+    /// is not a device a program has to name to its backend.
+    ///
+    /// `nvptx64` is device 0 of the GPU band, the id a `Memory::GPU_HBM` transfer carries.
+    /// `spirv64` has a band of its own, [`SPIRV_DISPATCH_ID`], because the CUDA library applies
+    /// every pair the program sends it (`runtime/cuda_dispatch.cpp`): a SPIR-V topology aliased
+    /// to 500 would get `cudaMalloc` memory while its kernels ran on the host. `spirv64` is the
+    /// Intel Arc's machine file.
+    ///
+    /// `applegpu` answers `None`, because an Apple GPU shares the host's memory (`managed:
+    /// cached` in fleet/m4-uma.vx) and its tensors need no alias to be allocated somewhere else.
+    /// So does `appleane`, which sits beside it on the same memory. So does a target with no
+    /// device-image pipeline, whose kernels run on the host.
+    pub fn device_dispatch_id(self) -> Option<i32> {
+        match self {
+            DeviceTarget::Nvptx64 => Some(topology_dispatch_id(&Topology::gpu(0))),
+            DeviceTarget::Spirv64 => Some(SPIRV_DISPATCH_ID),
+            DeviceTarget::X86_64
+            | DeviceTarget::Aarch64
+            | DeviceTarget::AmdGcn
+            | DeviceTarget::AppleGpu
+            | DeviceTarget::AppleAne => None,
+        }
+    }
+
     /// The target an `arch:` declaration names, `None` for a name no target has: this compiler
     /// has no address-space numbering for such a name, and [`address_space_for_arch`] refuses
     /// it rather than answering with NVPTX's.
@@ -570,7 +739,25 @@ impl DeviceTarget {
             "nvptx64" => Some(DeviceTarget::Nvptx64),
             "amdgcn" => Some(DeviceTarget::AmdGcn),
             "spirv64" => Some(DeviceTarget::Spirv64),
+            "applegpu" => Some(DeviceTarget::AppleGpu),
+            "appleane" => Some(DeviceTarget::AppleAne),
             _ => None,
+        }
+    }
+
+    /// The most lanes in a block and the lanes in a subgroup, on a target whose code generator
+    /// can launch the levels of `across` loops.
+    pub fn launch_limits(self) -> Option<(u64, u64)> {
+        match self {
+            DeviceTarget::Nvptx64 => Some((1024, 32)),
+            // spec: Metal Feature Set Tables: at most 1024 threads in a threadgroup, and a
+            // SIMD-group of 32 threads on Apple GPUs.
+            DeviceTarget::AppleGpu => Some((1024, 32)),
+            // An Intel GPU has subgroups of 8, 16 or 32 lanes, and each SPIR-V kernel asks for
+            // 32 (`SubgroupSize 32`).
+            DeviceTarget::Spirv64 => Some((1024, 32)),
+            DeviceTarget::X86_64 | DeviceTarget::Aarch64 | DeviceTarget::AmdGcn => None,
+            DeviceTarget::AppleAne => None,
         }
     }
 
@@ -578,7 +765,7 @@ impl DeviceTarget {
     pub fn address_space(self, space: AddressSpace) -> i32 {
         match self {
             // NVPTX: 0 generic, 1 global, 3 shared, 5 local.
-            DeviceTarget::Nvptx64 => space.nvptx_addrspace(),
+            DeviceTarget::Nvptx64 | DeviceTarget::AppleGpu => space.nvptx_addrspace(),
             // No other target's pipeline exists yet, so today's numbers stand in until that
             // target's own table replaces this arm. An `arch:` naming nothing never becomes a
             // `DeviceTarget`: `from_arch` returns `None` and the caller refuses it, so no arm
@@ -586,7 +773,8 @@ impl DeviceTarget {
             DeviceTarget::X86_64
             | DeviceTarget::Aarch64
             | DeviceTarget::AmdGcn
-            | DeviceTarget::Spirv64 => space.nvptx_addrspace(),
+            | DeviceTarget::Spirv64
+            | DeviceTarget::AppleAne => space.nvptx_addrspace(),
         }
     }
 }
@@ -682,11 +870,11 @@ pub fn topology_default_space(
         .get(&top.kind())
         .map(|d| d.default_space.clone())
         .or_else(|| match top {
-            Topology::Custom(name) => topologies.get(name).map(|d| d.default_space.clone()),
+            Topology::Custom(name, _) => topologies.get(name).map(|d| d.default_space.clone()),
             _ => None,
         })
         .unwrap_or_else(|| match top {
-            Topology::Custom(name) => MemorySpace::from_name(name.as_ref()),
+            Topology::Custom(name, _) => MemorySpace::from_name(name.as_ref()),
             _ => MemorySpace::CPUDRAM,
         })
 }
@@ -738,6 +926,7 @@ fn first_device_of(kind: &crate::syntax::TopologyKind) -> Topology {
     use crate::syntax::TopologyKind as K;
     let zero = || {
         Box::new(crate::syntax::Expr::Number(crate::syntax::NumberExpr {
+            written: None,
             value: "0".into(),
             ty: None,
             span: crate::syntax::Span::default(),
@@ -752,7 +941,7 @@ fn first_device_of(kind: &crate::syntax::TopologyKind) -> Topology {
         K::GPU => Topology::GPU(zero()),
         K::NPU | K::Slice => Topology::NPU(zero()),
         K::AccCore => Topology::AccCore(zero()),
-        K::Custom(name) => Topology::Custom(name.clone()),
+        K::Custom(name) => Topology::Custom(name.clone(), None),
         K::Current => Topology::Current,
     }
 }
@@ -823,32 +1012,114 @@ pub fn owning_topology_in(
 /// `visibility` includes each topology's own `default_space`, which subsumes the old
 /// "a topology sees its own memory" special-cases (NPU→NPUHBM, AccCore→LocalSRAM,
 /// GPU→GpuHbm).
-fn builtin_descriptors() -> HashMap<crate::syntax::TopologyKind, TopologyDescriptor> {
+pub(crate) fn builtin_descriptors() -> HashMap<crate::syntax::TopologyKind, TopologyDescriptor> {
     use crate::syntax::TopologyKind as K;
     use MemorySpace::*;
-    let d = |default_space: MemorySpace, visibility: &[MemorySpace]| TopologyDescriptor {
-        arch: None,
-        default_space,
-        visibility: visibility.to_vec(),
-        transfers: Vec::new(), // built-in transfer edges live in TransferCostGraph::default
-        // The built-ins describe a class of device rather than a part, and which element types a
-        // GPU has is a property of the part. Undeclared, so they constrain nothing.
-        dtypes: None,
-        chip: None,
-    };
+
     let mut m = HashMap::new();
-    m.insert(K::CPU, d(CPUDRAM, &[CPUDRAM, NPUHBM]));
-    m.insert(K::GPU, d(GpuHbm, &[GpuHbm]));
-    m.insert(K::NPU, d(NPUHBM, &[NPUHBM]));
-    m.insert(K::ANE, d(NPUHBM, &[NPUHBM, CPUDRAM]));
-    m.insert(K::AMX, d(CPUDRAM, &[CPUDRAM]));
-    m.insert(K::AccCore, d(LocalSRAM, &[LocalSRAM]));
-    m.insert(K::CpuAvx512, d(CPUDRAM, &[CPUDRAM]));
-    m.insert(K::CpuNeon, d(CPUDRAM, &[CPUDRAM]));
-    m.insert(K::Slice, d(NPUHBM, &[NPUHBM]));
+
+    let d = |default_space: MemorySpace,
+             visibility: &[MemorySpace],
+             arch: Option<&str>,
+             offload: bool| {
+        TopologyDescriptor {
+            arch: arch.map(|s| s.into()),
+            default_space,
+            visibility: visibility.to_vec(),
+            transfers: Vec::new(),
+            // The built-ins describe a class of device rather than a part, and which element types a
+            // GPU has is a property of the part. Undeclared, so they constrain nothing.
+            dtypes: None,
+            chip: None,
+            levels: None,
+            offload,
+            count: None,
+        }
+    };
+
+    m.insert(K::CPU, d(CPUDRAM, &[CPUDRAM, NPUHBM], None, false));
+    m.insert(K::GPU, d(GpuHbm, &[GpuHbm], Some("nvptx64"), false));
+    m.insert(K::NPU, d(NPUHBM, &[NPUHBM], None, false));
+    m.insert(
+        K::ANE,
+        d(NPUHBM, &[NPUHBM, CPUDRAM], Some("appleane"), false),
+    );
+    m.insert(K::AMX, d(CPUDRAM, &[CPUDRAM], None, false));
+    m.insert(K::AccCore, d(LocalSRAM, &[LocalSRAM], None, false));
+    m.insert(K::CpuAvx512, d(CPUDRAM, &[CPUDRAM], None, false));
+    m.insert(K::CpuNeon, d(CPUDRAM, &[CPUDRAM], None, false));
+    m.insert(K::Slice, d(NPUHBM, &[NPUHBM], None, false));
     m
 }
 
+/// Whether a built-in topology can have its `dtypes:` patched by a machine declaration.
+/// Host execution (CPU) and topologies whose memory belongs to another topology cannot.
+pub fn can_patch_builtin_dtypes(kind: &crate::syntax::TopologyKind) -> bool {
+    if matches!(
+        kind,
+        crate::syntax::TopologyKind::CPU
+            | crate::syntax::TopologyKind::Custom(_)
+            | crate::syntax::TopologyKind::Current
+            | crate::syntax::TopologyKind::Slice
+    ) {
+        return false;
+    }
+    if let Some(desc) = builtin_descriptors().remove(kind) {
+        builtin_space_owner(&desc.default_space).as_ref() == Some(kind)
+    } else {
+        false
+    }
+}
+
+/// The capacity in bytes of the shared memory of a GPU topology: the one memory it can see that
+/// is private to a part of the device (`scope: sm` or `cta`), when that memory has a `capacity:`
+/// and is not `overcommit`. The lowering refuses a kernel that needs more.
+pub fn shared_memory_capacity<'a>(
+    desc: &TopologyDescriptor,
+    memories: impl IntoIterator<Item = &'a crate::syntax::MemoryDecl>,
+) -> Option<u64> {
+    use crate::syntax::Scope;
+    let mut shared = memories.into_iter().filter(|m| {
+        matches!(m.scope, Some(Scope::Sm | Scope::Cta))
+            && desc
+                .visibility
+                .contains(&crate::syntax::MemorySpace::from_name(m.name.as_ref()))
+    });
+    let one = shared.next()?;
+    if shared.next().is_some() || one.overcommit {
+        return None;
+    }
+    one.capacity.map(|c| c.0)
+}
+
+/// The declared arch, chip, and offload for a topology.
+/// Checks the declared topologies first, then falls back to built-in descriptors.
+pub fn topology_arch_and_chip(
+    top: &Topology,
+    declared: &HashMap<crate::symbol::Symbol, TopologyDescriptor>,
+) -> (Option<String>, Option<String>, Option<bool>) {
+    match top {
+        Topology::Custom(name, _) => match declared.get(name) {
+            Some(desc) => (
+                desc.arch.as_ref().map(|a| a.to_string()),
+                desc.chip.as_ref().map(|c| c.to_string()),
+                Some(desc.offload),
+            ),
+            None => (None, None, None),
+        },
+        _ => {
+            let kind = top.kind();
+            match builtin_descriptors().remove(&kind) {
+                Some(desc) if desc.arch.is_some() => (
+                    desc.arch.as_ref().map(|a| a.to_string()),
+                    desc.chip.as_ref().map(|c| c.to_string()),
+                    None,
+                ),
+                _ => (None, None, None),
+            }
+        }
+    }
+}
 // Topology descriptors are no longer a process-global registry. A `TransferCostGraph` carries
 // them per-compilation (`descriptors` field, seeded from the built-ins plus `Program.topologies`
 // via `seed_from_topologies`); see `descriptor` / `default_memory_for` methods below. This is the
@@ -1031,11 +1302,19 @@ impl TransferCostGraph {
     /// double sweep in place.
     pub fn add_topology_edges(&mut self, topologies: &[TopologyDecl]) {
         for decl in topologies {
-            self.apply_descriptor_edges(&decl.descriptor);
-            self.descriptors.insert(
-                crate::syntax::TopologyKind::Custom(decl.name.clone()),
-                decl.descriptor.clone(),
-            );
+            let kind = crate::syntax::TopologyKind::from_name(&decl.name);
+
+            if matches!(kind, crate::syntax::TopologyKind::Custom(_)) {
+                self.apply_descriptor_edges(&decl.descriptor);
+                self.descriptors.insert(kind, decl.descriptor.clone());
+            } else if can_patch_builtin_dtypes(&kind) {
+                if let Some(existing) = self.descriptors.get_mut(&kind) {
+                    // Built-in. Patch the dtypes if provided.
+                    if let Some(dtypes) = &decl.descriptor.dtypes {
+                        existing.dtypes = Some(dtypes.clone());
+                    }
+                }
+            }
         }
     }
 
@@ -1139,7 +1418,7 @@ impl TransferCostGraph {
                 // records residence as `Pinned<_, Topology::Foo>`, so an *undeclared* custom
                 // topology's memory is the like-named space — not host DRAM, which made every
                 // custom-space value look CPU-resident to the visibility check (#253).
-                Topology::Custom(name) => MemorySpace::from_name(name.as_ref()),
+                Topology::Custom(name, _) => MemorySpace::from_name(name.as_ref()),
                 _ => MemorySpace::CPUDRAM,
             })
     }
@@ -1257,7 +1536,9 @@ impl TransferCostGraph {
     fn passed_by_value(ty: &Type) -> bool {
         match ty {
             Type::Scalar(_) | Type::Pointer(..) | Type::Simd(..) | Type::Function(..) => true,
-            Type::Verified(inner) => Self::passed_by_value(inner),
+            Type::Verified(inner) | Type::Distinct(inner) | Type::DisjointRanges(inner) => {
+                Self::passed_by_value(inner)
+            }
             _ => false,
         }
     }
@@ -1332,6 +1613,15 @@ impl TransferCostGraph {
             d.transfers
                 .iter()
                 .any(|e| &e.from == from && &e.to == to && !e.sync)
+        })
+    }
+
+    /// Whether a machine file declares `from -> to` as `: shared`, a hop that moves no bytes.
+    pub fn is_shared_edge(&self, from: &MemorySpace, to: &MemorySpace) -> bool {
+        self.descriptors.values().any(|d| {
+            d.transfers
+                .iter()
+                .any(|e| &e.from == from && &e.to == to && e.cost == EdgeCost::Shared)
         })
     }
 
@@ -1570,6 +1860,8 @@ impl TransferCostGraph {
 
 #[cfg(test)]
 mod tests {
+    use crate::syntax::DeclPlace;
+
     use super::*;
     use syntax::{ElementType, Expr, NumberExpr, Span};
 
@@ -1597,6 +1889,119 @@ mod tests {
         ))))
     }
 
+    #[test]
+    fn test_builtin_kind_from_dispatch_id() {
+        use crate::syntax::{Topology, TopologyKind};
+        let cases = [
+            (Topology::CPU, TopologyKind::CPU),
+            (Topology::AMX, TopologyKind::AMX),
+            (Topology::ANE, TopologyKind::ANE),
+            (Topology::CpuAvx512, TopologyKind::CpuAvx512),
+            (Topology::CpuNeon, TopologyKind::CpuNeon),
+            (Topology::gpu(0), TopologyKind::GPU),
+            (Topology::gpu(99), TopologyKind::GPU),
+        ];
+        for (top, expected_kind) in cases {
+            let id = topology_dispatch_id(&top) as i64;
+            assert_eq!(builtin_kind_from_dispatch_id(id), Some(expected_kind));
+        }
+        assert_eq!(builtin_kind_from_dispatch_id(100), Some(TopologyKind::NPU));
+        assert_eq!(builtin_kind_from_dispatch_id(199), Some(TopologyKind::NPU));
+        assert_eq!(
+            builtin_kind_from_dispatch_id(200),
+            Some(TopologyKind::AccCore)
+        );
+        assert_eq!(
+            builtin_kind_from_dispatch_id(299),
+            Some(TopologyKind::AccCore)
+        );
+        assert_eq!(builtin_kind_from_dispatch_id(800), None);
+    }
+
+    #[test]
+    fn test_can_patch_builtin_dtypes() {
+        use crate::syntax::TopologyKind::*;
+        assert!(can_patch_builtin_dtypes(&GPU));
+        assert!(can_patch_builtin_dtypes(&NPU));
+        assert!(can_patch_builtin_dtypes(&AccCore));
+
+        assert!(!can_patch_builtin_dtypes(&CPU));
+        assert!(!can_patch_builtin_dtypes(&AMX));
+        assert!(!can_patch_builtin_dtypes(&ANE));
+        assert!(!can_patch_builtin_dtypes(&CpuAvx512));
+        assert!(!can_patch_builtin_dtypes(&CpuNeon));
+        assert!(!can_patch_builtin_dtypes(&Current));
+        assert!(!can_patch_builtin_dtypes(&Slice));
+        assert!(!can_patch_builtin_dtypes(&Custom("Dev".into())));
+    }
+
+    /// Device 0 of a declared topology keeps the id of its name, and each other device gets an
+    /// id of its own.
+    #[test]
+    fn each_device_of_a_declared_topology_has_its_own_id() {
+        let name = crate::symbol::Symbol::from("Dev");
+        let bare = topology_dispatch_id(&Topology::Custom(name.clone(), None));
+        let ids = declared_dispatch_ids(&name, Some(3));
+        assert_eq!(ids.len(), 3);
+        assert_eq!(ids[0], bare);
+        assert_ne!(ids[1], ids[0]);
+        assert_ne!(ids[2], ids[0]);
+        assert_ne!(ids[2], ids[1]);
+        assert_eq!(declared_dispatch_ids(&name, None), vec![bare]);
+    }
+
+    /// Only device 0 of a declared NVIDIA topology, and its memory, go to the CUDA runtime: both
+    /// are GPU 0. Device 1 has no GPU yet.
+    #[test]
+    fn only_device_0_of_a_declared_gpu_has_a_cuda_device() {
+        let name = crate::symbol::Symbol::from("Dev");
+        let desc = TopologyDescriptor {
+            default_space: MemorySpace::Custom("HBM".into()),
+            visibility: vec![MemorySpace::Custom("HBM".into())],
+            transfers: Vec::new(),
+            arch: Some("nvptx64".into()),
+            dtypes: None,
+            chip: None,
+            levels: None,
+            offload: false,
+            count: Some(2),
+        };
+        let ids = declared_dispatch_ids(&name, Some(2));
+        let gpu = |i| topology_dispatch_id(&Topology::gpu(i));
+        let hbm = memory_space_dispatch_id(&MemorySpace::Custom("HBM".into()));
+        let mut want = vec![(ids[0], gpu(0)), (hbm, gpu(0))];
+        want.sort_unstable();
+        assert_eq!(local_device_aliases(std::iter::once((&name, &desc))), want);
+    }
+
+    /// A declared SPIR-V topology, and the space it declares as its own, both stand for the SPIR-V
+    /// device: 1000, not the NVIDIA GPU band's 500. The CUDA library applies every pair it is
+    /// given, so 500 here would put this topology's tensors in `cudaMalloc` memory while its
+    /// kernels ran on the host.
+    #[test]
+    fn a_declared_spirv64_topology_and_its_memory_are_the_spirv_device() {
+        let name = crate::symbol::Symbol::from("Dev");
+        let desc = TopologyDescriptor {
+            default_space: MemorySpace::Custom("HBM".into()),
+            visibility: vec![MemorySpace::Custom("HBM".into())],
+            transfers: Vec::new(),
+            arch: Some("spirv64".into()),
+            dtypes: None,
+            chip: None,
+            levels: None,
+            offload: false,
+            count: Some(2),
+        };
+        // `VX_TOPO_SPIRV_BASE` in include/vx_hardware_runtime.h, pinned here so moving this device
+        // is a decision rather than a side effect of the NUMA band moving.
+        let spirv = 1000;
+        let id = declared_dispatch_ids(&name, Some(2))[0];
+        let hbm = memory_space_dispatch_id(&MemorySpace::Custom("HBM".into()));
+        let mut want = vec![(id, spirv), (hbm, spirv)];
+        want.sort_unstable();
+        assert_eq!(local_device_aliases(std::iter::once((&name, &desc))), want);
+    }
+
     fn mem_decl(name: &str, scope: Option<crate::syntax::Scope>) -> crate::syntax::MemoryDecl {
         crate::syntax::MemoryDecl {
             name: name.into(),
@@ -1612,6 +2017,7 @@ mod tests {
             overcommit: false,
             crossing: crate::syntax::Crossing::default(),
             numa_node: None,
+            place: Default::default(),
             doc_comment: None,
         }
     }
@@ -1705,7 +2111,7 @@ mod tests {
     }
 
     /// One table, one entry per target. What this checks: the NVPTX arm carries that target's
-    /// real numbering; a target whose pipeline does not exist yet, and no declared arch at all,
+    /// real numbering. A target whose pipeline does not exist yet, and no declared arch at all,
     /// answer with the numbers the compiler has always emitted, so the emit cannot change while
     /// those arms are still unwritten.
     #[test]
@@ -1744,6 +2150,10 @@ mod tests {
             DeviceTarget::from_arch("spirv64"),
             Some(DeviceTarget::Spirv64)
         );
+        assert_eq!(
+            DeviceTarget::from_arch("applegpu"),
+            Some(DeviceTarget::AppleGpu)
+        );
         assert_eq!(DeviceTarget::from_arch("riscv64"), None);
 
         // No declared arch at all gives today's numbers -- the flat path has no arch for a
@@ -1754,7 +2164,9 @@ mod tests {
 
         // Every arch this compiler knows answers today's numbers too: the SPIR-V arm in
         // particular gets its storage classes from the pipeline, not a constant guessed here.
-        for arch in ["x86_64", "aarch64", "nvptx64", "amdgcn", "spirv64"] {
+        for arch in [
+            "x86_64", "aarch64", "nvptx64", "amdgcn", "spirv64", "applegpu",
+        ] {
             for (space, n) in spaces.iter().zip(today) {
                 assert_eq!(address_space_for_arch(Some(arch), *space), n);
             }
@@ -2039,6 +2451,9 @@ mod tests {
             arch: None,
             dtypes: None,
             chip: None,
+            levels: None,
+            offload: false,
+            count: None,
         };
         let mut g = TransferCostGraph::default();
         g.apply_descriptor_edges(&desc);
@@ -2073,6 +2488,9 @@ mod tests {
             arch: None,
             dtypes: None,
             chip: None,
+            levels: None,
+            offload: false,
+            count: None,
         };
         let mut g = TransferCostGraph::default();
         g.apply_descriptor_edges(&desc);
@@ -2112,6 +2530,9 @@ mod tests {
             arch: None,
             dtypes: None,
             chip: None,
+            levels: None,
+            offload: false,
+            count: None,
         };
         let mut g = TransferCostGraph::default();
         g.apply_descriptor_edges(&desc);
@@ -2362,7 +2783,11 @@ mod tests {
                 transfers: Vec::new(),
                 dtypes: None,
                 chip: None,
+                levels: None,
+                offload: false,
+                count: None,
             },
+            place: Default::default(),
         }
     }
 
@@ -2387,7 +2812,7 @@ mod tests {
         // A user-defined topology, seeded into a graph: the enum identity `Topology::Custom(name)`
         // flows through default_memory_for + is_type_accessible with no hardcoded arm.
         let decl = topo_decl("MyTPU", MemorySpace::LocalSRAM);
-        let top = Topology::Custom("MyTPU".into());
+        let top = Topology::Custom("MyTPU".into(), None);
         let mut graph = TransferCostGraph::default();
         graph.seed_from_topologies(std::slice::from_ref(&decl));
 
@@ -2444,6 +2869,9 @@ mod tests {
             }],
             dtypes: None,
             chip: None,
+            levels: None,
+            offload: false,
+            count: None,
         };
         graph.apply_descriptor_edges(&desc);
         graph.precompute_costs();
@@ -2476,6 +2904,9 @@ mod tests {
             }],
             dtypes: None,
             chip: None,
+            levels: None,
+            offload: false,
+            count: None,
         };
         graph.apply_descriptor_edges(&desc);
         graph.precompute_costs();
@@ -2496,6 +2927,9 @@ mod tests {
             transfers: Vec::new(),
             dtypes: None,
             chip: None,
+            levels: None,
+            offload: false,
+            count: None,
         };
         assert!(
             descriptor_coherence(&bad, &graph).contains(&CoherenceIssue::MemoryUnreachableFromHost)
@@ -2509,6 +2943,9 @@ mod tests {
             transfers: Vec::new(),
             dtypes: None,
             chip: None,
+            levels: None,
+            offload: false,
+            count: None,
         };
         assert!(descriptor_coherence(&bad2, &graph).contains(&CoherenceIssue::DefaultNotVisible));
 
@@ -2520,6 +2957,9 @@ mod tests {
             transfers: Vec::new(),
             dtypes: None,
             chip: None,
+            levels: None,
+            offload: false,
+            count: None,
         };
         assert!(descriptor_coherence(&good, &graph).is_empty());
     }
@@ -2624,11 +3064,55 @@ mod tests {
                     transfers: Vec::new(),
                     dtypes: None,
                     chip: None,
+                    levels: None,
+                    offload: false,
+                    count: None,
                 },
             );
         }
         let err = g.owning_topology(&shared).unwrap_err();
         assert!(err.contains("ambiguous"), "{err}");
         assert!(err.contains("DevA") && err.contains("DevB"), "{err}");
+    }
+
+    #[test]
+    fn test_patch_builtin_topology_dtypes() {
+        let mut graph = TransferCostGraph::default();
+
+        // The built-in NPU has no dtypes
+        let npu_kind = crate::syntax::TopologyKind::NPU;
+        assert!(graph.descriptor(&npu_kind).unwrap().dtypes.is_none());
+
+        // Create a decl that patches it
+        let decl = TopologyDecl {
+            name: "NPU".into(),
+            place: DeclPlace {
+                file: None,
+                span: crate::syntax::Span::default(),
+            },
+            descriptor: TopologyDescriptor {
+                arch: None,
+                default_space: MemorySpace::NPUHBM,
+                visibility: vec![MemorySpace::NPUHBM],
+                transfers: vec![],
+                dtypes: Some(vec![crate::syntax::ElementType::F16]),
+                chip: None,
+                levels: None,
+                offload: false,
+                count: None,
+            },
+        };
+
+        graph.add_topology_edges(&[decl]);
+
+        // It should be patched now
+        let dtypes = graph
+            .descriptor(&npu_kind)
+            .unwrap()
+            .dtypes
+            .as_ref()
+            .unwrap();
+        assert_eq!(dtypes.len(), 1);
+        assert_eq!(dtypes[0], crate::syntax::ElementType::F16);
     }
 }

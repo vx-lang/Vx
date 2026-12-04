@@ -112,7 +112,7 @@ impl AstPrinter {
             let is_last = i == fields.len() - 1;
             let prefix = if is_last { "└─ " } else { "├─ " };
             indent.print(w)?;
-            writeln!(w, "{}{}: {:?}", prefix, name, ty)?;
+            writeln!(w, "{}{}: {}", prefix, name, ty)?;
         }
         Ok(())
     }
@@ -142,7 +142,7 @@ impl AstPrinter {
                     )?;
                     Self::print_expr(w, expr, &indent.child(is_last), true)?;
                 }
-                Statement::Assign(AssignStmt { lhs, rhs, span: _ }) => {
+                Statement::Assign(AssignStmt { lhs, rhs, .. }) => {
                     indent.print(w)?;
                     writeln!(w, "{}Assign", prefix)?;
                     Self::print_expr(w, lhs, &indent.child(is_last), false)?;
@@ -152,15 +152,21 @@ impl AstPrinter {
                     name,
                     path,
                     call,
+                    limit: _,
+                    placement: _,
                     expr,
                     flag,
                     after_value,
+                    ends_lifetime,
                     span: _,
                 }) => {
                     indent.print(w)?;
                     write!(w, "{}Drop {}", prefix, name)?;
                     for field in path {
                         write!(w, ".{}", field)?;
+                    }
+                    if *ends_lifetime {
+                        write!(w, " by ending its lifetime")?;
                     }
                     if let Some(f) = call {
                         write!(w, " by calling {}", f)?;
@@ -214,12 +220,16 @@ impl AstPrinter {
                 writeln!(w, "{}Identifier({})", prefix, name)?;
             }
             Expr::Number(NumberExpr {
+                written: _,
                 value: val,
                 ty: el_ty,
                 span: _,
             }) => {
                 indent.print(w)?;
-                writeln!(w, "{}Number({}{:?})", prefix, val, el_ty)?;
+                match el_ty {
+                    Some(el_ty) => writeln!(w, "{}Number({} : {})", prefix, val, el_ty)?,
+                    None => writeln!(w, "{}Number({})", prefix, val)?,
+                }
             }
             Expr::StringLiteral(StringLiteralExpr { value: s, span: _ }) => {
                 indent.print(w)?;
@@ -239,10 +249,11 @@ impl AstPrinter {
                 Self::print_expr(w, rhs, &new_indent, true)?;
             }
             Expr::FunctionCall(FunctionCallExpr {
+                owner_type_args: _,
                 name,
                 type_args: _,
                 args,
-                span: _,
+                ..
             }) => {
                 indent.print(w)?;
                 writeln!(w, "{}Call({})", prefix, name)?;
@@ -282,6 +293,7 @@ impl AstPrinter {
                 variant_name: variant,
                 payload: _,
                 span: _,
+                type_args: _,
             }) => {
                 indent.print(w)?;
                 writeln!(w, "{}Enum({}::{})", prefix, enum_name, variant)?;

@@ -47,6 +47,8 @@ struct_decl ::= "struct" identifier generic_params? "{" ( identifier ":" type ",
 enum_decl ::= "enum" identifier generic_params? "{" ( identifier ( "(" type ( "," type )* ")" )? ","? )* "}"
 
 function_decl ::= "fn" identifier generic_params? "(" param_list? ")" ( "on" topology )? "->" type where_clause? ( "requires" expr )* ( "ensures" expr )* "{" statement* "}"
+// `on Topology::Any` says that the function runs where it is called. `Topology::Any` can
+// appear only here.
 
 // `Reachable<A, B>` asks whether a transfer path exists between two topologies. It was
 // spelled `Transfer<A, B>` until Vx#353; the old name now names an edge lowering instead
@@ -75,7 +77,8 @@ topology_field ::=
     | "arch" ":" identifier
     | "transfer" memory_space "->" memory_space ( ":" edge_cost )? transfer_marker*
 transfer_marker ::= "relaxed" | "sync" | "copy_engine"
-edge_cost ::= number | rate_literal        // a unitless relative cost, or a link bandwidth
+edge_cost ::= number | rate_literal | "shared"  // a unitless relative cost, a link bandwidth,
+                                                // or a memory that both sides address
 
 // A first-class memory space (all fields optional except the name). Unlike a topology, the
 // descriptor is stored on the AST, not a global registry. `within:` forms the hierarchy tree.
@@ -142,6 +145,10 @@ binary_expr ::=
     | binary_expr "|" binary_expr
     | binary_expr "@" binary_expr
     | binary_expr ".." binary_expr
+    | as_expr
+
+as_expr ::=
+    | as_expr "as" type
     | primary_expr
 
 primary_expr ::= 
@@ -180,11 +187,25 @@ primary_expr ::=
 
 pattern ::= 
     | "_"
-    | number_literal
+    | "-"? number_literal
     | string_literal
+    | "true" | "false"
     | identifier ( "<" identifier ">" )? "::" identifier ( "(" ( pattern ","? )* ")" )?
     | identifier
+
+// How a number is spelled. The base prefix and the `_` separators change nothing about the
+// value: `0x2A`, `0b101010`, `0o52`, `4_2` and `42` are the same literal. A prefixed literal
+// is an integer, so it has no fraction, no exponent and no float suffix. A suffix is the literal's type.
+// Without one, the literal takes the type its context asks for.
+number_literal ::= ( decimal_literal | hex_literal | octal_literal | binary_literal ) element_type?
+decimal_literal ::= digit ( digit | "_" )* ( "." digit ( digit | "_" )* )? exponent?
+exponent        ::= ( "e" | "E" ) ( "+" | "-" )? digit ( digit | "_" )*
+hex_literal     ::= "0x" "_"* hex_digit ( hex_digit | "_" )*
+octal_literal   ::= "0o" "_"* octal_digit ( octal_digit | "_" )*
+binary_literal  ::= "0b" "_"* ( "0" | "1" ) ( "0" | "1" | "_" )*
 ```
+
+For unary operators and type casts (`as`), precedence follows Rust. Unary operators (`*`, `&`, `-`, `!`) bind tighter than type casts (`as`), which bind tighter than binary operators. Therefore, `-n as i64` and `*p as T` evaluate the unary operator first as `(-n) as i64` and `(*p) as T`. Unary negation on an unsigned integer or a `bool` reports error `E3030`.
 
 ## 5. Types & Memory Semantics
 
@@ -208,7 +229,6 @@ type ::=
 // written (see types.md).
 named_type ::= 
     | "Tensor" "<" element_type "," "[" ( shape_dim ","? )* "]" ( "," placement )? ">"
-    | "Matrix"
     | element_type
     | identifier ( "<" type ( "," type )* ">" )?
 
@@ -265,6 +285,7 @@ Internally, the compiler uses a deterministic mangling scheme based on the `$` c
 - Tensors: `Tensor$<element_type>$<rank>` (e.g., `Tensor$f32$2`).
 - Vectors: `Simd$<element_type>$<width>` (e.g., `Simd$f32$4`).
 - Methods: `<struct_name>$<method_name>` (e.g., `Point$distance`).
+- Generic instances: `<name>$<arg1>$<arg2>…`, with the type arguments in the order that the parameters are declared. `fn pair<B, A>` called with an `f32` and an `i32` is `pair$f32$i32`.
 - Shadowed Variables: Appended with `_mangled<index>` starting from `_mangled1` when a local variable shadows an earlier variable in the same scope or parent scope (e.g., `x_mangled1`).
 
 *Note: The user-facing syntax uses `< >` for generics and `::` for paths. The `$` symbol is strictly reserved for backend lowering and internal compiler representation.*

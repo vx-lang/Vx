@@ -32,6 +32,41 @@ use crate::syntax::*;
 ///
 /// Enzyme recognizes the call by this name, so both backends have to spell it the same way:
 /// `__enzyme_fwddiff_jvp_f` for forward mode, `__enzyme_autodiff_grad_f` for reverse.
+/// The largest tensor that goes on the stack, in bytes. A larger one goes on the heap. It is the
+/// limit that `promoteOwnedBuffers` in `src/dialect/VxLowering.cpp` uses for a local tensor.
+pub const STACK_TENSOR_BYTES: u64 = 4096;
+
+/// Whether a buffer of the static memref type `memty`, such as `memref<4x8xf32>`, is at most
+/// `STACK_TENSOR_BYTES`. An element type that is not a number counts as 8 bytes.
+pub fn fits_on_the_stack(memty: &str) -> bool {
+    let Some(shape) = memty
+        .strip_prefix("memref<")
+        .and_then(|b| b.split([',', '>']).next())
+    else {
+        return false;
+    };
+    let mut parts: Vec<&str> = shape.split('x').collect();
+    let Some(elem) = parts.pop() else {
+        return false;
+    };
+    let bytes: u64 = match elem {
+        "f16" | "bf16" => 2,
+        "f32" => 4,
+        "f64" => 8,
+        e if e.starts_with('i') => e[1..].parse::<u64>().map_or(8, |bits| bits.div_ceil(8)),
+        e if e.starts_with("f8") || e.starts_with("f4") => 1,
+        _ => 8,
+    };
+    let mut total = bytes;
+    for d in parts {
+        let Ok(n) = d.parse::<u64>() else {
+            return false;
+        };
+        total = total.saturating_mul(n);
+    }
+    total <= STACK_TENSOR_BYTES
+}
+
 pub fn enzyme_wrapper_name(forward: bool, target: &str) -> String {
     if forward {
         format!("__enzyme_fwddiff_jvp_{target}")
@@ -125,7 +160,6 @@ pub fn mark_libm_for_enzyme<'c>(context: &'c Context, module: &mut Module<'c>) {
 }
 
 extern "C" {
-    fn loadMlirPassPlugin(path: *const std::os::raw::c_char) -> bool;
     fn registerVxDialect(ctx: mlir_sys::MlirContext);
     fn registerVxPassesC();
     fn mlirEnableOptimizationRemarks(ctx: mlir_sys::MlirContext);
@@ -135,6 +169,9 @@ use std::sync::Once;
 
 static INIT: Once = Once::new();
 
+/// Registers every MLIR pass, the upstream ones and the Vx ones, once in the process. MLIR keeps
+/// the passes in a global map with no lock, so two threads that register at the same time can
+/// corrupt the heap. Call this, and not the MLIR registration functions.
 pub fn init_codegen_globals() {
     INIT.call_once(|| {
         melior::utility::register_all_passes();
@@ -154,13 +191,13 @@ pub fn enable_optimization_remarks(context: &Context) {
     }
 }
 
-pub fn register_vx_passes() {
+fn register_vx_passes() {
     unsafe {
         registerVxPassesC();
     }
 }
 
-pub fn lower_to_llvm<'c>(context: &'c Context, module: &mut Module<'c>) -> Result<bool, String> {
+pub fn lower_to_llvm<'c>(context: &'c Context, module: &mut Module<'c>) -> Result<(), String> {
     // Register the custom `vx` dialect before loading dialects
     register_vx_dialect(context);
 
@@ -174,49 +211,22 @@ pub fn lower_to_llvm<'c>(context: &'c Context, module: &mut Module<'c>) -> Resul
     // runtime concern. See docs/lang/abi.md and runtime/npu_dispatch.mm.
     pass_manager.enable_verifier(true);
 
-    // Check if an external plugin is specified via ENZYME_LIB (for MLIR Enzyme)
-    let mut has_enzyme = false;
-    if let Ok(enzyme_lib) = std::env::var("ENZYME_LIB") {
-        match std::ffi::CString::new(enzyme_lib.as_str()) {
-            Ok(c_path) => {
-                let loaded = unsafe { loadMlirPassPlugin(c_path.as_ptr()) };
-                if loaded {
-                    println!("[CodeGen] Loaded MLIR Pass Plugin from {}", enzyme_lib);
-                    has_enzyme = true;
-                } else {
-                    eprintln!(
-                        "[CodeGen] Failed to load MLIR Pass Plugin at {}",
-                        enzyme_lib
-                    );
-                }
-            }
-            Err(_) => {
-                eprintln!("[CodeGen] Invalid ENZYME_LIB path (contains null byte)");
-            }
-        }
-    }
-
     // Run unified pipeline. Custom Vx lowering passes run first, followed by standard lowering.
     // `vx-expand-narrow-floats` and `arith-expand` turn conversions to and from fp8, fp4 and bf16
-    // into integer operations; see the note on the copy of this pipeline in src/driver.rs.
+    // into integer operations, bf16 only after `vx-to-llvm` compiles the NVIDIA GPU kernels; see
+    // the note on the copy of this pipeline in src/driver.rs. `vx-expand-narrow-floats` also runs
+    // first, before a pass folds a conversion of a constant with MLIR's own rounding.
     let mut pipeline =
-        "builtin.module(convert-vx-to-standard,vx-check-integer-division,vx-reorderable-reductions,vx-expand-narrow-floats,arith-expand{include-bf16=true include-f8e8m0=true},vx-to-llvm,".to_string();
-    if has_enzyme {
-        pipeline.push_str("enzyme,");
-    }
-    // symbol-dce must precede finalize-memref-to-llvm. An unused `extern`
-    // declaration lands as `func.func private @malloc`, which memref
-    // finalization cannot reuse (it looks for an llvm.func), so it creates its
-    // own `@malloc` and the symbol table uniques the name -- one `@malloc_N`
-    // per allocation site, none of which resolves at link time. Importing
-    // std::vec was enough to trigger it. Dropping dead declarations first lets
-    // the lowering define `@malloc` under its own name.
+        "builtin.module(vx-expand-narrow-floats,vx-count-callbacks,vx-libc-externs-to-llvm,convert-vx-to-standard,vx-check-integer-division,vx-reorderable-reductions,vx-expand-narrow-floats,arith-expand{include-f8e8m0=true},vx-to-llvm,arith-expand{include-bf16=true},".to_string();
+    // `vx-libc-externs-to-llvm` makes a program's `malloc` and `free` the `llvm.func` that
+    // the task lowering and finalize-memref-to-llvm reuse, so neither declares a second one.
+    // symbol-dce drops the declarations that nothing calls.
     // `vx-promote-buffers-to-stack` + `vx-normalize-stack-buffers`: a small buffer that does not escape
     // belongs on the stack rather than in a `malloc` nothing frees, and the hoist is what makes
     // the promoted allocation a frame slot instead of per-iteration stack growth (#641). What
     // stays on the heap is freed at its drop, by convert-vx-to-standard.
     // See the fuller note on the copy of this pipeline in src/driver.rs.
-    pipeline.push_str("symbol-dce,func.func(convert-linalg-to-loops,lower-affine),convert-scf-to-cf,expand-strided-metadata,func.func(vx-promote-buffers-to-stack),func.func(vx-normalize-stack-buffers),func.func(lower-affine),convert-vector-to-llvm,finalize-memref-to-llvm,convert-func-to-llvm,convert-index-to-llvm,convert-math-to-llvm,convert-math-to-libm,convert-func-to-llvm,convert-cf-to-llvm,convert-arith-to-llvm,convert-ub-to-llvm,reconcile-unrealized-casts,vx-hide-program-symbols)");
+    pipeline.push_str("symbol-dce,func.func(convert-linalg-to-loops,lower-affine),convert-scf-to-cf,expand-strided-metadata,func.func(vx-promote-buffers-to-stack),func.func(vx-normalize-stack-buffers),func.func(lower-affine),convert-vector-to-llvm,finalize-memref-to-llvm,convert-func-to-llvm,convert-index-to-llvm,convert-math-to-llvm,convert-math-to-libm,convert-func-to-llvm,vx-lower-host-asserts,convert-cf-to-llvm,convert-arith-to-llvm,convert-ub-to-llvm,reconcile-unrealized-casts,vx-c-abi,vx-lifetime-markers-on-allocas,vx-hide-program-symbols,vx-probe-stack,vx-order-relaxed-reads)");
 
     melior::utility::parse_pass_pipeline(pass_manager.as_operation_pass_manager(), &pipeline)
         .map_err(|e| format!("Failed to parse pass pipeline: {}", e))?;
@@ -225,5 +235,5 @@ pub fn lower_to_llvm<'c>(context: &'c Context, module: &mut Module<'c>) -> Resul
         .run(module)
         .map_err(|e| format!("Failed to lower MLIR module to LLVM: {}", e))?;
 
-    Ok(has_enzyme)
+    Ok(())
 }

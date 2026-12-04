@@ -112,9 +112,12 @@ impl<'c> LowerToMelior<'c> for IfExpr {
             ));
         }
 
-        let (cond_val, _, block) = gen.generate_expr(cond, block)?;
-
-        let expected = gen.expected_type;
+        // A condition is a `bool`, also when the `if` itself gives no value. An `if` as the
+        // condition then gives its value, not its own condition.
+        let expected = gen.expected_type.replace(gen.i1_ty);
+        let cond = gen.generate_expr(cond, block);
+        gen.expected_type = expected;
+        let (cond_val, _, block) = cond?;
         let has_ret = expected.is_none_or(|t| {
             let t = t.to_string();
             t != "none" && t != "void"
@@ -246,6 +249,9 @@ fn lower_branch_statements<'c>(
     ),
     LowerError,
 > {
+    if !has_ret {
+        return Ok((super::across::lower_level_statements(gen, stmts, b)?, None));
+    }
     let mut val = None;
     for (i, stmt) in stmts.iter().enumerate() {
         if i == stmts.len() - 1 && has_ret {
@@ -283,10 +289,242 @@ impl<'c> LowerToMelior<'c> for ForLoopStmt {
         let depth = gen.open_block();
         gen.note_shadow(self.iter.as_str());
         gen.allocs.remove(self.iter.as_str());
+        // A range's variable has the range's type, so an index `t[k]` of a `u8` range is
+        // widened as an unsigned number.
+        if let Some(ty) = range_type(gen, self) {
+            gen.ast_env.insert(self.iter.clone().into(), ty);
+        } else {
+            gen.ast_env.remove(self.iter.as_str());
+        }
+        let kind = self.across.as_ref().and_then(|a| a.kind);
+        gen.across_kinds.extend(kind);
         let result = lower_for_loop(self, gen, block);
+        if kind.is_some() {
+            gen.across_kinds.pop();
+        }
         gen.close_blocks_to(depth);
         result
     }
+}
+
+/// The marks of a loop whose passes a later pass runs on threads, blocks or host workers: on the
+/// store of its start, on the store of its bound, and on the step of its counter.
+pub(super) struct LoopMarks {
+    init: &'static str,
+    bound: Option<&'static str>,
+    step: &'static str,
+}
+
+/// The marks the `spawn` region's proofs give this loop, if any. Taken, so that the loops in
+/// its body do not get them too.
+fn loop_marks(for_loop: &ForLoopStmt, gen: &mut MeliorGenerator<'_>) -> Option<LoopMarks> {
+    let one_loop = std::mem::take(&mut gen.mark_next_for);
+    let at = for_loop as *const ForLoopStmt as usize;
+    match &gen.two_level_plan {
+        Some(plan) if plan.block == at => Some(LoopMarks {
+            init: "vx.parallel_binit",
+            bound: Some("vx.parallel_bbound"),
+            step: "vx.parallel_bstep",
+        }),
+        Some(plan) if plan.threads.contains(&at) => Some(LoopMarks {
+            init: "vx.parallel_tinit",
+            bound: None,
+            step: "vx.parallel_tstep",
+        }),
+        _ if one_loop => Some(LoopMarks {
+            init: "vx.parallel_init",
+            bound: Some("vx.parallel_bound"),
+            step: "vx.parallel_step",
+        }),
+        _ => None,
+    }
+}
+
+/// The type of the range of `for_loop`, as the checker gives it to a bound. Both bounds have
+/// the same type.
+fn range_type(gen: &MeliorGenerator<'_>, for_loop: &ForLoopStmt) -> Option<syntax::Type> {
+    let Expr::Range(range) = &*for_loop.iterable else {
+        return None;
+    };
+    gen.infer_ast_type(&range.start)
+        .or_else(|| gen.infer_ast_type(&range.end))
+}
+
+/// Whether the range of `for_loop` has an unsigned type. An MLIR integer has no sign, so the
+/// checker's type of a bound decides.
+fn range_is_unsigned(gen: &MeliorGenerator<'_>, for_loop: &ForLoopStmt) -> bool {
+    matches!(range_type(gen, for_loop), Some(syntax::Type::Scalar(e)) if e.is_unsigned_int())
+}
+
+/// The compare that keeps a loop over the range of `for_loop` going: `ult` for an unsigned
+/// range, else `slt`.
+fn range_less_than(
+    gen: &MeliorGenerator<'_>,
+    for_loop: &ForLoopStmt,
+) -> melior::dialect::arith::CmpiPredicate {
+    if range_is_unsigned(gen, for_loop) {
+        melior::dialect::arith::CmpiPredicate::Ult
+    } else {
+        melior::dialect::arith::CmpiPredicate::Slt
+    }
+}
+
+/// A loop over `start..end` whose counter is an integer in a stack slot, as the flat code
+/// generator makes it. A later pass reads the marks, when there are any, on the two stores and
+/// the step. The SPIR-V conversion needs this form, because it cannot take a block argument of
+/// type `index`. The body reads the counter as it reads a `let mut` variable. With `stride`, the
+/// counter starts at `start + first` and goes up by `step`: the passes of one lane or block of an
+/// `across` loop.
+pub(super) fn lower_marked_range_loop<'c>(
+    for_loop: &ForLoopStmt,
+    marks: Option<LoopMarks>,
+    (start, end, ty): (Value<'c, 'c>, Value<'c, 'c>, Type<'c>),
+    stride: Option<(Value<'c, 'c>, Value<'c, 'c>)>,
+    gen: &mut MeliorGenerator<'c>,
+    block: melior::ir::BlockRef<'c, 'c>,
+) -> Result<Option<melior::ir::BlockRef<'c, 'c>>, LowerError> {
+    let unit = melior::ir::Attribute::unit(gen.context);
+    let start = match stride {
+        Some((first, _)) => block
+            .append_operation(
+                OperationBuilder::new("arith.addi", gen.loc())
+                    .add_operands(&[start, first])
+                    .add_results(&[ty])
+                    .build()?,
+            )
+            .result(0)?
+            .into(),
+        None => start,
+    };
+    let slot_ty = Type::parse(gen.context, &format!("memref<{ty}>"))
+        .ok_or_else(|| LowerError::ParseType(format!("memref<{ty}>")))?;
+    let slot_of = |gen: &MeliorGenerator<'c>, value: Value<'c, 'c>, marks: &[&str]| {
+        let slot: Value<'c, 'c> = block
+            .append_operation(
+                OperationBuilder::new("memref.alloca", gen.loc())
+                    .add_results(&[slot_ty])
+                    .build()?,
+            )
+            .result(0)?
+            .into();
+        let mut store =
+            OperationBuilder::new("memref.store", gen.loc()).add_operands(&[value, slot]);
+        for mark in marks {
+            store = store.add_attributes(&[(Identifier::new(gen.context, mark), unit)]);
+        }
+        block.append_operation(store.build()?);
+        Ok::<_, LowerError>(slot)
+    };
+    // `vx.parallel_unsigned` says that the loop counts in an unsigned type, so the trip and the
+    // split over the workers use unsigned arithmetic.
+    let mut init_marks: Vec<&str> = marks.as_ref().map(|m| m.init).into_iter().collect();
+    if init_marks == ["vx.parallel_init"] && range_is_unsigned(gen, for_loop) {
+        init_marks.push("vx.parallel_unsigned");
+    }
+    let counter = slot_of(gen, start, &init_marks)?;
+    let bound = slot_of(gen, end, marks.as_ref().and_then(|m| m.bound).as_slice())?;
+
+    let region = block.parent_region().unwrap();
+    let cond_block = region.append_block(melior::ir::Block::new(&[]));
+    let body_block = region.append_block(melior::ir::Block::new(&[]));
+    let latch_block = region.append_block(melior::ir::Block::new(&[]));
+    let merge_block = region.append_block(melior::ir::Block::new(&[]));
+    let branch_to = |gen: &MeliorGenerator<'c>,
+                     from: melior::ir::BlockRef<'c, 'c>,
+                     to: &melior::ir::Block<'c>| {
+        from.append_operation(
+            OperationBuilder::new("cf.br", gen.loc())
+                .add_successors(&[to])
+                .build()?,
+        );
+        Ok::<_, LowerError>(())
+    };
+    let load =
+        |gen: &MeliorGenerator<'c>, at: melior::ir::BlockRef<'c, 'c>, slot: Value<'c, 'c>| {
+            Ok::<Value<'c, 'c>, LowerError>(
+                at.append_operation(
+                    OperationBuilder::new("memref.load", gen.loc())
+                        .add_operands(&[slot])
+                        .add_results(&[ty])
+                        .build()?,
+                )
+                .result(0)?
+                .into(),
+            )
+        };
+    branch_to(gen, block, &cond_block)?;
+
+    let now = load(gen, cond_block, counter)?;
+    let last = load(gen, cond_block, bound)?;
+    let more: Value = cond_block
+        .append_operation(
+            OperationBuilder::new("arith.cmpi", gen.loc())
+                .add_operands(&[now, last])
+                .add_results(&[gen.i1_ty])
+                .add_attributes(&[(
+                    Identifier::new(gen.context, "predicate"),
+                    IntegerAttribute::new(gen.i64_ty, range_less_than(gen, for_loop) as i64).into(),
+                )])
+                .build()?,
+        )
+        .result(0)?
+        .into();
+    cond_block.append_operation(
+        OperationBuilder::new("cf.cond_br", gen.loc())
+            .add_operands(&[more])
+            .add_successors(&[&*body_block, &*merge_block])
+            .add_attributes(&[(
+                Identifier::new(gen.context, "operandSegmentSizes"),
+                melior::ir::attribute::DenseI32ArrayAttribute::new(gen.context, &[1, 0, 0]).into(),
+            )])
+            .build()?,
+    );
+
+    gen.env
+        .insert(for_loop.iter.clone().into(), (counter, slot_ty));
+    gen.allocs.insert(for_loop.iter.to_string());
+    gen.break_blocks.push(&*merge_block as *const _);
+    gen.continue_blocks.push(&*latch_block as *const _);
+    let body_end = super::across::lower_level_statements(gen, &for_loop.body, body_block)?;
+    gen.break_blocks.pop();
+    gen.continue_blocks.pop();
+    if let Some(body_end) = body_end {
+        branch_to(gen, body_end, &latch_block)?;
+    }
+
+    let now = load(gen, latch_block, counter)?;
+    let one: Value = match stride {
+        Some((_, step)) => step,
+        None => latch_block
+            .append_operation(
+                OperationBuilder::new("arith.constant", gen.loc())
+                    .add_results(&[ty])
+                    .add_attributes(&[(
+                        Identifier::new(gen.context, "value"),
+                        IntegerAttribute::new(ty, 1).into(),
+                    )])
+                    .build()?,
+            )
+            .result(0)?
+            .into(),
+    };
+    let mut step = OperationBuilder::new("arith.addi", gen.loc())
+        .add_operands(&[now, one])
+        .add_results(&[ty]);
+    if let Some(marks) = &marks {
+        step = step.add_attributes(&[(Identifier::new(gen.context, marks.step), unit)]);
+    }
+    let next: Value = latch_block
+        .append_operation(step.build()?)
+        .result(0)?
+        .into();
+    latch_block.append_operation(
+        OperationBuilder::new("memref.store", gen.loc())
+            .add_operands(&[next, counter])
+            .build()?,
+    );
+    branch_to(gen, latch_block, &cond_block)?;
+    Ok(Some(merge_block))
 }
 
 fn lower_for_loop<'c>(
@@ -294,6 +532,11 @@ fn lower_for_loop<'c>(
     gen: &mut MeliorGenerator<'c>,
     block: melior::ir::BlockRef<'c, 'c>,
 ) -> Result<Option<melior::ir::BlockRef<'c, 'c>>, LowerError> {
+    if let Some(kind) = super::across::mapped_kind(gen, for_loop) {
+        return super::across::lower_across_for(for_loop, kind, gen, block);
+    }
+    let marks = loop_marks(for_loop, gen);
+    let in_spirv_kernel = gen.in_spirv_region();
     {
         let ForLoopStmt {
             iter,
@@ -303,6 +546,7 @@ fn lower_for_loop<'c>(
             span: _,
             next_fn,
             unroll: _,
+            across: _,
         } = for_loop;
 
         if let Expr::Range(syntax::expr::RangeExpr {
@@ -314,12 +558,34 @@ fn lower_for_loop<'c>(
             let (start_val, start_ty, block) = gen.generate_expr(start, block)?;
             let (end_val, end_ty, block) = gen.generate_expr(end, block)?;
 
+            // The later pass reads only an integer counter, not an `index` one.
+            if (marks.is_some() || in_spirv_kernel)
+                && for_loop.unroll.is_none()
+                && start_ty == end_ty
+                && melior::ir::r#type::TypeLike::is_integer(&start_ty)
+            {
+                return lower_marked_range_loop(
+                    for_loop,
+                    marks,
+                    (start_val, end_val, start_ty),
+                    None,
+                    gen,
+                    block,
+                );
+            }
+
             let ty_index = gen.index_ty;
+            // An unsigned bound widens with zeros, so 130u8 stays 130 and not -126.
+            let to_index = if range_is_unsigned(gen, for_loop) {
+                "arith.index_castui"
+            } else {
+                "arith.index_cast"
+            };
 
             let start_idx = if start_ty == ty_index {
                 start_val
             } else {
-                let cast_start_op = OperationBuilder::new("arith.index_cast", gen.loc())
+                let cast_start_op = OperationBuilder::new(to_index, gen.loc())
                     .add_operands(&[start_val])
                     .add_results(&[ty_index])
                     .build()?;
@@ -329,7 +595,7 @@ fn lower_for_loop<'c>(
             let end_idx = if end_ty == ty_index {
                 end_val
             } else {
-                let cast_end_op = OperationBuilder::new("arith.index_cast", gen.loc())
+                let cast_end_op = OperationBuilder::new(to_index, gen.loc())
                     .add_operands(&[end_val])
                     .add_results(&[ty_index])
                     .build()?;
@@ -373,11 +639,8 @@ fn lower_for_loop<'c>(
                     .add_results(&[gen.i1_ty])
                     .add_attributes(&[(
                         Identifier::new(gen.context, "predicate"),
-                        IntegerAttribute::new(
-                            gen.i64_ty,
-                            melior::dialect::arith::CmpiPredicate::Slt as i64,
-                        )
-                        .into(),
+                        IntegerAttribute::new(gen.i64_ty, range_less_than(gen, for_loop) as i64)
+                            .into(),
                     )])
                     .build()?,
             );
@@ -395,7 +658,44 @@ fn lower_for_loop<'c>(
                     .build()?,
             );
 
-            gen.env.insert(iter.clone().into(), (current_idx, ty_index));
+            // The variable has the type of the range, as the checker gives it. A struct field,
+            // a tuple or a tensor literal that holds it then gets the type it expects.
+            let iter_binding =
+                if start_ty != ty_index && melior::ir::r#type::TypeLike::is_integer(&start_ty) {
+                    let cast = if start_ty == gen.i32_ty && !range_is_unsigned(gen, for_loop) {
+                        // Both bounds are i32, so every counter value fits without signed overflow.
+                        let wide = body_block
+                            .append_operation(
+                                OperationBuilder::new("arith.index_cast", gen.loc())
+                                    .add_operands(&[current_idx])
+                                    .add_results(&[gen.i64_ty])
+                                    .build()?,
+                            )
+                            .result(0)?
+                            .into();
+                        OperationBuilder::new("arith.trunci", gen.loc())
+                            .add_operands(&[wide])
+                            .add_results(&[start_ty])
+                            .add_attributes(&[(
+                                Identifier::new(gen.context, "overflowFlags"),
+                                melior::ir::Attribute::parse(gen.context, "#arith.overflow<nsw>")
+                                    .expect("valid signed overflow flag"),
+                            )])
+                            .build()?
+                    } else {
+                        OperationBuilder::new("arith.index_cast", gen.loc())
+                            .add_operands(&[current_idx])
+                            .add_results(&[start_ty])
+                            .build()?
+                    };
+                    (
+                        body_block.append_operation(cast).result(0)?.into(),
+                        start_ty,
+                    )
+                } else {
+                    (current_idx, ty_index)
+                };
+            gen.env.insert(iter.clone().into(), iter_binding);
             // `continue` must still advance the loop index, so it targets a
             // dedicated latch block rather than branching to the condition
             // block directly (which would skip the increment and, since the
@@ -405,13 +705,9 @@ fn lower_for_loop<'c>(
             gen.continue_blocks.push(&*latch_block as *const _);
 
             let mut body_terminated = false;
-            for stmt in body {
-                if let Some(b) = gen.generate_statement(stmt, body_block)? {
-                    body_block = b;
-                } else {
-                    body_terminated = true;
-                    break;
-                }
+            match super::across::lower_level_statements(gen, body, body_block)? {
+                Some(b) => body_block = b,
+                None => body_terminated = true,
             }
 
             gen.break_blocks.pop();
@@ -567,13 +863,9 @@ fn lower_for_loop<'c>(
             gen.continue_blocks.push(&*latch_block as *const _);
 
             let mut body_terminated = false;
-            for stmt in body {
-                if let Some(b) = gen.generate_statement(stmt, body_block)? {
-                    body_block = b;
-                } else {
-                    body_terminated = true;
-                    break;
-                }
+            match super::across::lower_level_statements(gen, body, body_block)? {
+                Some(b) => body_block = b,
+                None => body_terminated = true,
             }
 
             gen.break_blocks.pop();
@@ -713,6 +1005,7 @@ fn lower_for_loop<'c>(
         );
 
         let next_call = Expr::FunctionCall(FunctionCallExpr {
+            owner_type_args: None,
             name: actual_next_name.into(),
             type_args: None,
             args: vec![Expr::Borrow(BorrowExpr {
@@ -724,49 +1017,14 @@ fn lower_for_loop<'c>(
                 span: Span::default(),
             })],
             span: Span::default(),
+            by_the_compiler: false,
         });
 
         let (opt_val, opt_ty, cond_block_end) = gen.generate_expr(&next_call, cond_block)?;
 
-        let extract_tag_op = OperationBuilder::new("llvm.extractvalue", gen.loc())
-            .add_operands(&[opt_val])
-            .add_results(&[i32_ty])
-            .add_attributes(&[(
-                Identifier::new(gen.context, "position"),
-                melior::ir::attribute::DenseI64ArrayAttribute::new(gen.context, &[0]).into(),
-            )])
-            .build()?;
-        let tag_val = cond_block_end
-            .append_operation(extract_tag_op)
-            .result(0)?
-            .into();
-
-        let c1_op = cond_block_end.append_operation(
-            OperationBuilder::new("arith.constant", gen.loc())
-                .add_results(&[i32_ty])
-                .add_attributes(&[(
-                    Identifier::new(gen.context, "value"),
-                    IntegerAttribute::new(i32_ty, 0).into(),
-                )])
-                .build()?,
-        );
-        let c1_val = c1_op.result(0)?.into();
-
-        let cmpi_op = cond_block_end.append_operation(
-            OperationBuilder::new("arith.cmpi", gen.loc())
-                .add_operands(&[tag_val, c1_val])
-                .add_results(&[gen.i1_ty])
-                .add_attributes(&[(
-                    Identifier::new(gen.context, "predicate"),
-                    IntegerAttribute::new(
-                        gen.i64_ty,
-                        melior::dialect::arith::CmpiPredicate::Eq as i64,
-                    )
-                    .into(),
-                )])
-                .build()?,
-        );
-        let cond_val = cmpi_op.result(0)?.into();
+        // `Option` declares `Some` first.
+        let cond_val =
+            crate::codegen::lower::emit_variant_test(gen, &cond_block_end, opt_val, opt_ty, 0)?;
 
         cond_block_end.append_operation(
             OperationBuilder::new("cf.cond_br", gen.loc())
@@ -781,13 +1039,10 @@ fn lower_for_loop<'c>(
         );
 
         let opt_ty_str = opt_ty.to_string();
-        let mut payload_ty_str = if opt_ty_str.contains("(i32, ") {
-            let start = opt_ty_str.find("(i32, ").unwrap() + 6;
-            let end = opt_ty_str.rfind(')').unwrap();
-            opt_ty_str[start..end].to_string()
-        } else {
-            "i32".to_string()
-        };
+        let mut payload_ty_str = crate::codegen::lower::expr::enum_payload_slot_texts(&opt_ty_str)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| "i32".to_string());
         // A struct payload prints inside the option's type without its dialect prefix, and
         // parses only with it, as `match` lowering also finds.
         if ["struct", "ptr", "array"]
@@ -805,7 +1060,11 @@ fn lower_for_loop<'c>(
             .add_results(&[payload_ty])
             .add_attributes(&[(
                 Identifier::new(gen.context, "position"),
-                melior::ir::attribute::DenseI64ArrayAttribute::new(gen.context, &[1]).into(),
+                melior::ir::attribute::DenseI64ArrayAttribute::new(
+                    gen.context,
+                    &[crate::codegen::lower::enum_payload_field(gen, &opt_ty_str, 0) as i64],
+                )
+                .into(),
             )])
             .build()?;
         let payload_val = body_block
@@ -819,13 +1078,9 @@ fn lower_for_loop<'c>(
         gen.continue_blocks.push(&*cond_block as *const _);
 
         let mut body_terminated = false;
-        for stmt in body {
-            if let Some(b) = gen.generate_statement(stmt, body_block)? {
-                body_block = b;
-            } else {
-                body_terminated = true;
-                break;
-            }
+        match super::across::lower_level_statements(gen, body, body_block)? {
+            Some(b) => body_block = b,
+            None => body_terminated = true,
         }
 
         gen.break_blocks.pop();
@@ -886,13 +1141,9 @@ fn lower_loop_body<'c>(
     gen.continue_blocks.push(loop_entry_block);
 
     let mut body_terminated = false;
-    for stmt in body {
-        if let Some(b) = gen.generate_statement(stmt, body_block)? {
-            body_block = b;
-        } else {
-            body_terminated = true;
-            break;
-        }
+    match super::across::lower_level_statements(gen, body, body_block)? {
+        Some(b) => body_block = b,
+        None => body_terminated = true,
     }
 
     gen.break_blocks.pop();
@@ -907,6 +1158,11 @@ fn lower_loop_body<'c>(
         );
     }
 
+    // No `break` leaves the loop, so nothing reaches the block after it.
+    if !crate::syntax::expr::breaks_out_of_loop(body) {
+        merge_block.append_operation(OperationBuilder::new("llvm.unreachable", gen.loc()).build()?);
+        return Ok(None);
+    }
     Ok(Some(merge_block))
 }
 
@@ -917,6 +1173,64 @@ impl<'c> LowerToMelior<'c> for BreakStmt {
         gen: &mut MeliorGenerator<'c>,
         block: melior::ir::BlockRef<'c, 'c>,
     ) -> Self::Output {
+        // The `Err` arm of the join of a task that failed: the block after the `tasks` block
+        // takes the failure as the value of the block.
+        if let Some(value) = &self.tasks_value {
+            // A `?` in a task: the task ends with `Err(value)`.
+            if super::expr::leaving_task(gen) {
+                let ty = gen
+                    .task_bodies
+                    .last()
+                    .and_then(|t| t.fails())
+                    .expect("the checker passes an error up only to a task that can fail");
+                let failure = crate::syntax::Expr::EnumVariant(crate::syntax::failure_of(
+                    &ty,
+                    (**value).clone(),
+                    self.span,
+                ));
+                let (val, _, block) = gen.generate_expr(&failure, block)?;
+                super::expr::emit_task_exit(gen, block, Some(val))?;
+                return Ok(None);
+            }
+            if let Some((slot, fails_as)) = super::expr::region_failure_slot(gen) {
+                let failure = crate::syntax::Expr::EnumVariant(crate::syntax::failure_of(
+                    &fails_as,
+                    (**value).clone(),
+                    self.span,
+                ));
+                let (val, _, block) = gen.generate_expr(&failure, block)?;
+                block.append_operation(
+                    OperationBuilder::new("llvm.store", gen.loc())
+                        .add_operands(&[val, slot])
+                        .build()?,
+                );
+                super::expr::emit_tasks_exit(gen, block, super::expr::TasksExitKind::Leave)?;
+                return Ok(None);
+            }
+            let (after_ptr, fails_as) = gen
+                .tasks_leaves
+                .last()
+                .cloned()
+                .expect("the checker leaves only a tasks block that can fail");
+            let failure = crate::syntax::Expr::EnumVariant(crate::syntax::failure_of(
+                &fails_as,
+                (**value).clone(),
+                self.span,
+            ));
+            let (val, _, block) = gen.generate_expr(&failure, block)?;
+            let after: &melior::ir::Block<'c> = unsafe { &*after_ptr };
+            block.append_operation(
+                OperationBuilder::new("cf.br", gen.loc())
+                    .add_operands(&[val])
+                    .add_successors(&[after])
+                    .build()?,
+            );
+            return Ok(None);
+        }
+        if super::expr::leaving_tasks(gen, true) {
+            super::expr::emit_tasks_exit(gen, block, super::expr::TasksExitKind::Break)?;
+            return Ok(None);
+        }
         if let Some(&break_ptr) = gen.break_blocks.last() {
             let break_block: &melior::ir::Block<'c> = unsafe { &*break_ptr };
             block.append_operation(
@@ -938,6 +1252,10 @@ impl<'c> LowerToMelior<'c> for ContinueStmt {
         gen: &mut MeliorGenerator<'c>,
         block: melior::ir::BlockRef<'c, 'c>,
     ) -> Self::Output {
+        if super::expr::leaving_tasks(gen, true) {
+            super::expr::emit_tasks_exit(gen, block, super::expr::TasksExitKind::Continue)?;
+            return Ok(None);
+        }
         if let Some(&continue_ptr) = gen.continue_blocks.last() {
             let continue_block: &melior::ir::Block<'c> = unsafe { &*continue_ptr };
             block.append_operation(

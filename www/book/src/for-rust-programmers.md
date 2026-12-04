@@ -7,8 +7,13 @@ lists what to change. Each item shows the Rust form and the Vx form.
 
 - **`import`, not `use`.** `use core::option;` is `import core::option;`. An import brings in
   everything the module declares.
-- **`pub` exports a symbol.** Every top-level item is visible to a module that imports it, with or
-  without `pub`. A `pub fn` is also exported from the object file, so C can call it.
+- **`extern fn` exports a symbol.** An `extern fn` is exported from the object file, so C can call
+  it. `pub` does not export.
+- **A function without `pub` is private to its file**, as in Rust. Write `pub fn` for a function
+  or method that another file calls. A method of a trait impl is public and takes no `pub`.
+  `pkg fn` is visible to each file of the same package, such as `std`, as `pub(crate)` is in
+  Rust. Vx has no `pub(..)`.
+  Structs, enums and traits take no `pub`: a module that imports them sees them all.
 - **No attributes.** There is no `#[derive(..)]`, `#[test]` or `#[inline]`.
 
 ## Functions and methods
@@ -18,18 +23,42 @@ lists what to change. Each item shows the Rust form and the Vx form.
 - **`self` has a type.** `fn get(&self)` is `fn get(self : &Self)`, `&mut self` is
   `self : &mut Self`, and `self` is `self : Self`. The type's own name works too:
   `self : &Point`.
+- **`#[track_caller]` is a parameter.** End the parameters with `at : Caller`
+  (`import core::panic;`). A call that leaves the argument out passes its own place, in
+  `at.location`: a `Location` with `file`, `line` and `column`. To report the place of your own
+  caller, give your `at` to the call. `Location::here()` is Rust's `Location::caller()` and
+  `file!()`, `line!()` and `column!()` in one.
 - **Closure parameters have types.** `|x| x + 1` is `| x : i64 | x + 1`.
+- **No `async`, and no tokio.** A `tasks` block and `spawn` start tasks, and a function that waits
+  is a normal function. [Writing parallel code](writing-parallel-code.md) maps tokio to Vx.
+- **A `Mutex` has no poisoning.** `m.lock().unwrap()` is `m.lock()`. A `panic` stops the program
+  and does not unwind, so no task sees a value that a panic left half changed.
 - **No `impl Trait` parameters.** `fn show(g : &impl Area)` is `fn show<T : Area>(g : &T)`.
+- **An impl is for the type itself.** `impl Area for &Rect` and `impl Area for *const Rect` are
+  errors. Write `impl Area for Rect`.
 
 ## Types and values
 
-- **No turbofish.** `Vec::<i32>::new()` is `Vec<i32>::new()`.
+- **No turbofish.** `Vec::<i32>::new()` is `Vec<i32>::new()`. After the name of a variable or a
+  parameter, `<` is a comparison, so `f(a < b, c > (d))` passes two `bool`s. After any other name,
+  `<` starts the type arguments.
 - **An enum variant is written with its type.** `Some(3)` is `Option<i64>::Some(3)`, and `None` is
   `Option<i64>::None()`. `Option` comes from `import core::option;`.
 - **An integer variable with no written type is `i32`.** Rust reads `let mut total = 0;` as an
   `i64` when `i64`s are added to it later. Vx does not, so write `let mut total : i64 = 0;`.
 - **Arrays are tensors.** `[i32; 4]` is `Tensor<i32, [4]>`. The shape is part of the type, and a
   `?` marks a size known only at run time: `Tensor<f32, [?, ?]>`.
+- **`&v[a..b]` is `v.slice(a, b)`.** It gives a `Slice<T>` (`import core::slice;`), which borrows
+  `v` as a `&[T]` does. `s[i]`, `s.len()`, `==` and hashing work on it, so it can be a `HashMap`
+  key. Vx has no `&[T]` type yet, and an assignment moves a `Slice` instead of copying it.
+- **The atomic orders are `AtomicOrdering`**, because `Ordering` is the result of a comparison.
+  A `Relaxed` read is compiled as an `Acquire` read, so no value comes out of thin air.
+  `-fweak-relaxed-atomics` gives Rust's `Relaxed`. See
+  [Memory orders](tasks.md#memory-orders).
+- **Float math is correctly rounded on the CPU and on NVIDIA GPUs.** `x.exp()` and the other float
+  methods are written in Vx, and the `f32` ones are correctly rounded. An Intel GPU uses its own
+  functions instead. Rust's `f32::exp` calls the platform's C library, as Vx's `x.fast_exp()` does.
+  See [Exact and fast math](exact-and-fast-math.md).
 - **Uninitialized storage is `unsafe`.** `MaybeUninit` has no equivalent. Write
   `unsafe { Tensor<f32, [4]>::uninit() }` and set every element before reading it, or use
   `Tensor<f32, [4]>::new()`, which is zeroed.
@@ -38,13 +67,17 @@ lists what to change. Each item shows the Rust form and the Vx form.
 
 - **A `match` arm's body is a block.** `0 => 7,` is `0 => { 7 },`.
 - **No `if let` or `while let`.** Use `match`.
-- **No `?` operator.** Use `match` and return early.
+- **`?` does not convert the error.** `x?` passes the `Err` up unchanged, so its type must be
+  the error type of the function. Use `.map_err(..)` to convert it. `?` takes only a `Result`.
+- **`?` in a `tasks` block fails the block**, not the function. The block gives that `Err`, and it
+  cancels its tasks. In a task, `?` ends the task, and the task fails. In a closure, `?` needs
+  the closure's type written: `|x : i32| -> Result<i32, E> { .. }`.
 
 ## Printing
 
 - `print(x)` prints one value with no newline.
 - `print!("text")` prints text. `println!("{} and {}", a, b)` puts each value in place of a `{}`
-  and ends the line.
+  and ends the line. `eprint!` and `eprintln!` do the same on standard error.
 - There is no function called `println`: `println(x)` is an error. Write `println!("{}", x)`.
 
 ## What Rust does not have

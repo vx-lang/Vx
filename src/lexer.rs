@@ -33,6 +33,7 @@ pub enum TokenTypeBase<S, C> {
     On,
     Where,
     Transfer,
+    TransferAsync,
     Unroll,
     Across,
     Match,
@@ -64,6 +65,8 @@ pub enum TokenTypeBase<S, C> {
     Memory,
     Ref,
     Verified,
+    Distinct,
+    DisjointRanges,
     Pinned,
     HardwareState,
 
@@ -71,6 +74,9 @@ pub enum TokenTypeBase<S, C> {
     Identifier(S),
     Number(S),
     StringLiteral(C),
+    /// A string literal with an escape that Vx does not know, such as MLIR's `\0A`: the escape's
+    /// letter, and the text between the quotes as it is written. Only an `mlir!` block takes it.
+    UnknownEscape(char, C),
 
     // Symbols
     LeftParen,
@@ -150,6 +156,7 @@ impl<S: std::fmt::Display, C: std::fmt::Display> std::fmt::Display for TokenType
             TokenTypeBase::On => write!(f, "on"),
             TokenTypeBase::Where => write!(f, "where"),
             TokenTypeBase::Transfer => write!(f, "transfer"),
+            TokenTypeBase::TransferAsync => write!(f, "transfer_async"),
             TokenTypeBase::Unroll => write!(f, "unroll"),
             TokenTypeBase::Across => write!(f, "across"),
             TokenTypeBase::Match => write!(f, "match"),
@@ -177,6 +184,8 @@ impl<S: std::fmt::Display, C: std::fmt::Display> std::fmt::Display for TokenType
             TokenTypeBase::Memory => write!(f, "Memory"),
             TokenTypeBase::Ref => write!(f, "Ref"),
             TokenTypeBase::Verified => write!(f, "Verified"),
+            TokenTypeBase::Distinct => write!(f, "Distinct"),
+            TokenTypeBase::DisjointRanges => write!(f, "DisjointRanges"),
             TokenTypeBase::Pinned => write!(f, "Pinned"),
             TokenTypeBase::HardwareState => write!(f, "HardwareState"),
 
@@ -185,6 +194,7 @@ impl<S: std::fmt::Display, C: std::fmt::Display> std::fmt::Display for TokenType
             TokenTypeBase::Identifier(s) => write!(f, "{}", s),
             TokenTypeBase::Number(s) => write!(f, "{}", s),
             TokenTypeBase::StringLiteral(s) => write!(f, "\"{}\"", s),
+            TokenTypeBase::UnknownEscape(_, raw) => write!(f, "\"{}\"", raw),
 
             TokenTypeBase::LeftParen => write!(f, "("),
             TokenTypeBase::RightParen => write!(f, ")"),
@@ -263,6 +273,7 @@ impl<S, C> TokenTypeBase<S, C> {
                 | TokenTypeBase::On
                 | TokenTypeBase::Where
                 | TokenTypeBase::Transfer
+                | TokenTypeBase::TransferAsync
                 | TokenTypeBase::Unroll
                 | TokenTypeBase::Across
                 | TokenTypeBase::Match
@@ -290,6 +301,8 @@ impl<S, C> TokenTypeBase<S, C> {
                 | TokenTypeBase::Memory
                 | TokenTypeBase::Ref
                 | TokenTypeBase::Verified
+                | TokenTypeBase::Distinct
+                | TokenTypeBase::DisjointRanges
                 | TokenTypeBase::Pinned
                 | TokenTypeBase::HardwareState
         )
@@ -333,6 +346,7 @@ static KEYWORDS: Lazy<
     m.insert("on", TokenTypeBase::On);
     m.insert("where", TokenTypeBase::Where);
     m.insert("transfer", TokenTypeBase::Transfer);
+    m.insert("transfer_async", TokenTypeBase::TransferAsync);
     m.insert("unroll", TokenTypeBase::Unroll);
     m.insert("across", TokenTypeBase::Across);
     m.insert("match", TokenTypeBase::Match);
@@ -340,6 +354,8 @@ static KEYWORDS: Lazy<
     m.insert("Memory", TokenTypeBase::Memory);
     m.insert("Ref", TokenTypeBase::Ref);
     m.insert("Verified", TokenTypeBase::Verified);
+    m.insert("Distinct", TokenTypeBase::Distinct);
+    m.insert("DisjointRanges", TokenTypeBase::DisjointRanges);
     m.insert("Pinned", TokenTypeBase::Pinned);
     m.insert("HardwareState", TokenTypeBase::HardwareState);
     m.insert("struct", TokenTypeBase::Struct);
@@ -494,6 +510,22 @@ impl<'a> Lexer<'a> {
                     break;
                 }
                 self.advance();
+            } else if c == '+' || c == '-' {
+                // Sign of a scientific exponent (`1e-15`, `2.5E+3`). Only after `e`/`E`,
+                // and only when a digit follows, so `42-1` stays two tokens. A literal with a
+                // base prefix has no exponent: in `0x1E-5`, `E` is a hex digit.
+                let so_far = &self.source[start_byte..self.current_byte_offset()];
+                let prefixed = ["0x", "0o", "0b"].iter().any(|p| so_far.starts_with(p));
+                let after_exp = !prefixed && (so_far.ends_with('e') || so_far.ends_with('E'));
+                if after_exp {
+                    let offset = self.current_byte_offset();
+                    let mut chars = self.source[offset + c.len_utf8()..].chars();
+                    if chars.next().is_some_and(|d| d.is_ascii_digit()) {
+                        self.advance();
+                        continue;
+                    }
+                }
+                break;
             } else {
                 break;
             }
@@ -600,7 +632,10 @@ impl<'a> Lexer<'a> {
 
         if let Some(c) = unknown_escape {
             return TokenBase {
-                kind: TokenTypeBase::Unknown(c),
+                kind: TokenTypeBase::UnknownEscape(
+                    c,
+                    std::borrow::Cow::Borrowed(&self.source[start_byte + 1..end_byte - 1]),
+                ),
                 line: self.line,
                 column: start_col,
                 length: self.current_byte_offset() - start_byte,
@@ -909,6 +944,7 @@ impl<'a> Token<'a> {
             TokenTypeBase::On => TokenTypeBase::On,
             TokenTypeBase::Where => TokenTypeBase::Where,
             TokenTypeBase::Transfer => TokenTypeBase::Transfer,
+            TokenTypeBase::TransferAsync => TokenTypeBase::TransferAsync,
             TokenTypeBase::Unroll => TokenTypeBase::Unroll,
             TokenTypeBase::Across => TokenTypeBase::Across,
             TokenTypeBase::Match => TokenTypeBase::Match,
@@ -936,6 +972,8 @@ impl<'a> Token<'a> {
             TokenTypeBase::Memory => TokenTypeBase::Memory,
             TokenTypeBase::Ref => TokenTypeBase::Ref,
             TokenTypeBase::Verified => TokenTypeBase::Verified,
+            TokenTypeBase::Distinct => TokenTypeBase::Distinct,
+            TokenTypeBase::DisjointRanges => TokenTypeBase::DisjointRanges,
             TokenTypeBase::Pinned => TokenTypeBase::Pinned,
             TokenTypeBase::HardwareState => TokenTypeBase::HardwareState,
             TokenTypeBase::Identifier(s) => {
@@ -943,6 +981,9 @@ impl<'a> Token<'a> {
             }
             TokenTypeBase::Number(s) => TokenTypeBase::Number(crate::symbol::Symbol::from(s)),
             TokenTypeBase::StringLiteral(s) => TokenTypeBase::StringLiteral(s.into_owned()),
+            TokenTypeBase::UnknownEscape(c, raw) => {
+                TokenTypeBase::UnknownEscape(c, raw.into_owned())
+            }
             TokenTypeBase::LeftParen => TokenTypeBase::LeftParen,
             TokenTypeBase::RightParen => TokenTypeBase::RightParen,
             TokenTypeBase::LeftBrace => TokenTypeBase::LeftBrace,
@@ -1026,6 +1067,7 @@ impl OwnedToken {
             TokenTypeBase::On => TokenTypeBase::On,
             TokenTypeBase::Where => TokenTypeBase::Where,
             TokenTypeBase::Transfer => TokenTypeBase::Transfer,
+            TokenTypeBase::TransferAsync => TokenTypeBase::TransferAsync,
             TokenTypeBase::Unroll => TokenTypeBase::Unroll,
             TokenTypeBase::Across => TokenTypeBase::Across,
             TokenTypeBase::Match => TokenTypeBase::Match,
@@ -1053,12 +1095,17 @@ impl OwnedToken {
             TokenTypeBase::Memory => TokenTypeBase::Memory,
             TokenTypeBase::Ref => TokenTypeBase::Ref,
             TokenTypeBase::Verified => TokenTypeBase::Verified,
+            TokenTypeBase::Distinct => TokenTypeBase::Distinct,
+            TokenTypeBase::DisjointRanges => TokenTypeBase::DisjointRanges,
             TokenTypeBase::Pinned => TokenTypeBase::Pinned,
             TokenTypeBase::HardwareState => TokenTypeBase::HardwareState,
             TokenTypeBase::Identifier(s) => TokenTypeBase::Identifier(&**s),
             TokenTypeBase::Number(s) => TokenTypeBase::Number(&**s),
             TokenTypeBase::StringLiteral(s) => {
                 TokenTypeBase::StringLiteral(std::borrow::Cow::Borrowed(s.as_str()))
+            }
+            TokenTypeBase::UnknownEscape(c, raw) => {
+                TokenTypeBase::UnknownEscape(*c, std::borrow::Cow::Borrowed(raw.as_str()))
             }
             TokenTypeBase::LeftParen => TokenTypeBase::LeftParen,
             TokenTypeBase::RightParen => TokenTypeBase::RightParen,
@@ -1219,6 +1266,44 @@ mod tests {
     #[test]
     fn test_lex_number_with_suffix() {
         assert_eq!(lex_first("42i64"), TokenTypeBase::Number("42i64"));
+    }
+
+    #[test]
+    fn a_scientific_float_is_one_token() {
+        assert_eq!(lex_first("1e10"), TokenTypeBase::Number("1e10"));
+        assert_eq!(lex_first("1.0e-15"), TokenTypeBase::Number("1.0e-15"));
+        assert_eq!(lex_first("1.5E+3"), TokenTypeBase::Number("1.5E+3"));
+        assert_eq!(lex_first("1e-15f64"), TokenTypeBase::Number("1e-15f64"));
+        // The sign is only part of the number after e/E, so subtraction stays two tokens.
+        let tokens = Lexer::new("42-1").tokenize();
+        assert_eq!(tokens[0].kind, TokenTypeBase::Number("42"));
+        assert_eq!(tokens[1].kind, TokenTypeBase::Minus);
+        assert_eq!(tokens[2].kind, TokenTypeBase::Number("1"));
+    }
+
+    #[test]
+    fn a_sign_after_an_e_in_a_hex_literal_is_an_operator() {
+        // In a hex literal `E` is a digit, not an exponent: `0x1E-5` is `0x1E - 5`.
+        let tokens = Lexer::new("0x1E-5").tokenize();
+        assert_eq!(tokens[0].kind, TokenTypeBase::Number("0x1E"));
+        assert_eq!(tokens[1].kind, TokenTypeBase::Minus);
+        assert_eq!(tokens[2].kind, TokenTypeBase::Number("5"));
+        let tokens = Lexer::new("0x1e+5").tokenize();
+        assert_eq!(tokens[0].kind, TokenTypeBase::Number("0x1e"));
+        assert_eq!(tokens[1].kind, TokenTypeBase::Plus);
+        assert_eq!(tokens[2].kind, TokenTypeBase::Number("5"));
+    }
+
+    #[test]
+    fn a_prefixed_or_underscored_number_is_one_token() {
+        // The lexer keeps the spelling. The parser is what turns `0x2A` into 42, so the
+        // formatter, which prints tokens, leaves the file as it was written.
+        assert_eq!(lex_first("0x2A"), TokenTypeBase::Number("0x2A"));
+        assert_eq!(
+            lex_first("0b1010_1010u8"),
+            TokenTypeBase::Number("0b1010_1010u8")
+        );
+        assert_eq!(lex_first("1_000_000"), TokenTypeBase::Number("1_000_000"));
     }
 
     #[test]
