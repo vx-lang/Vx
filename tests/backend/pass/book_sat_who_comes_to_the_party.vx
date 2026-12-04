@@ -1,0 +1,68 @@
+//===- book_sat_who_comes_to_the_party.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A program of the book chapter on SAT (www/book/src/sat-solving.md): three rules about who comes
+// to a party, as clauses. The solver finds a guest list, then another after one more rule, and
+// answers `Unsat` after a third rule.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}sat: alice=false bob=false carol=true{{$}}
+// CHECK-NEXT: {{^}}sat: alice=true bob=true carol=false{{$}}
+// CHECK-NEXT: {{^}}unsat: no guest list keeps each rule{{$}}
+
+// ANCHOR: program
+import std::algo::sat;
+import std::vec;
+
+// Variable 1 is true when Alice comes, 2 when Bob comes, and 3 when Carol comes.
+const ALICE : i32 = 1;
+const BOB : i32 = 2;
+const CAROL : i32 = 3;
+
+// Adds the clause "a or b". When `b` is 0, the clause is only `a`.
+fn clause(s : &mut Solver, a : i32, b : i32) -> void {
+  let mut lits = Vec<i32>::new();
+  lits.push(a);
+  if b != 0 {
+    lits.push(b);
+  }
+  s.add_clause(&lits);
+}
+
+fn report(s : &mut Solver) -> void {
+  match s.solve() {
+    Answer::Sat => {
+      println!("sat: alice={} bob={} carol={}", s.value(ALICE), s.value(BOB), s.value(CAROL));
+    },
+    Answer::Unsat => {
+      println!("unsat: no guest list keeps each rule");
+    },
+    Answer::Unknown => {
+      println!("unknown");
+    }
+  }
+}
+
+fn main() -> i32 {
+  let mut s = Solver::new();
+  // If Alice comes, Bob comes: "Alice does not come, or Bob comes".
+  clause(&mut s, -ALICE, BOB);
+  // Bob and Carol do not both come.
+  clause(&mut s, -BOB, -CAROL);
+  // Alice or Carol comes.
+  clause(&mut s, ALICE, CAROL);
+  report(&mut s);
+  // Carol cannot come.
+  clause(&mut s, -CAROL, 0);
+  report(&mut s);
+  // Bob cannot come either.
+  clause(&mut s, -BOB, 0);
+  report(&mut s);
+  return 0;
+}
+// ANCHOR_END: program

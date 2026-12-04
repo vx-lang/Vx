@@ -1,0 +1,111 @@
+//===- arguments_that_assign_another_value.vx - Vx Compiler -------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// An argument of a call on `v` can assign a value that the call does not use. All of these
+// compile.
+//
+// EXPECT: 14 12 13 4 6 6
+
+import std::vec;
+
+struct Pair {
+  a : Vec<i64>,
+  b : Vec<i64>,
+}
+
+fn one(x : i64) -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(x);
+  return v;
+}
+
+fn len_of(v : &Vec<i64>) -> i64 {
+  return v.len() as i64;
+}
+
+fn add(a : i64, b : i64) -> i64 {
+  return a + b;
+}
+
+fn an_argument_assigns_another_vector() -> i64 {
+  let mut v = one(1i64);
+  let mut w = one(1i64);
+  v.push(if true {
+    w = one(9i64); 5i64
+  } else {
+    0i64
+  });
+  return v[1] + w[0];
+}
+
+fn an_argument_assigns_another_field() -> i64 {
+  let mut p = Pair {
+    a : one(1i64), b : one(1i64)
+  };
+  p.a.push(if true {
+    p.b = one(7i64); 5i64
+  } else {
+    0i64
+  });
+  return p.a[1] + p.b[0];
+}
+
+// `len_of` gives back a number, so its borrow of `v` ends before the next argument runs.
+fn an_earlier_argument_borrows_only_during_its_own_call() -> i64 {
+  let mut v = one(1i64);
+  let n = add(len_of(&v), if true {
+    v = one(9i64); 3i64
+  } else {
+    0i64
+  });
+  return n + v[0];
+}
+
+fn the_argument_assigns_its_own_variable_of_the_same_name() -> i64 {
+  let mut v = one(1i64);
+  v.push(if true {
+    let mut v = one(3i64);
+    v = one(4i64);
+    v[0]
+  } else {
+    0i64
+  });
+  return v[1];
+}
+
+fn the_receiver_is_assigned_after_the_call() -> i64 {
+  let mut v = one(1i64);
+  v.push(2i64);
+  v = one(6i64);
+  return v[0];
+}
+
+fn an_index_assigns_another_tensor() -> i64 {
+  let t : Tensor<i64, [1024]> = Tensor<i64, [1024]>::fill(1i64);
+  let mut u : Tensor<i64, [1024]> = Tensor<i64, [1024]>::fill(1i64);
+  let x = t[if true {
+    u = Tensor<i64, [1024]>::fill(5i64); 1
+  } else {
+    0
+  }];
+  return x + u[0];
+}
+
+fn main() -> i32 {
+  print(an_argument_assigns_another_vector());
+  print!(" ");
+  print(an_argument_assigns_another_field());
+  print!(" ");
+  print(an_earlier_argument_borrows_only_during_its_own_call());
+  print!(" ");
+  print(the_argument_assigns_its_own_variable_of_the_same_name());
+  print!(" ");
+  print(the_receiver_is_assigned_after_the_call());
+  print!(" ");
+  print(an_index_assigns_another_tensor());
+  return 0;
+}

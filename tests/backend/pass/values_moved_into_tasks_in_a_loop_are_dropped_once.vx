@@ -1,0 +1,156 @@
+//===- values_moved_into_tasks_in_a_loop_are_dropped_once.vx ----------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// In each pass of a loop, a `spawn` starts a task that moves a value of that pass. The `drop` of
+// each value prints its id. Each id must print exactly once, and each task must see the value of
+// its own pass.
+//
+// - `moved_whole`: each task moves a whole `Loud`.
+// - `one_field_moved`: each task moves field `a` of a struct and reads an id from field `b`.
+// - `receiver_moved`: each task moves a struct that holds the `Receiver` of its own channel. Before
+//   each `spawn` copied the values that its task moves, the task started with a read of the
+//   `Receiver` from the slot of the loop, so it could get the struct of a later pass.
+//
+// The tasks end in any order, so the RUN lines sort the output. Then each line has one
+// `CHECK-NEXT`, and a line that prints twice or never makes the test fail.
+//
+// RUN: vxc %s 2>&1 | LC_ALL=C sort | FileCheck %s --implicit-check-not=dropped --implicit-check-not="task has" --implicit-check-not=Error --implicit-check-not="send failed"
+// RUN: env VX_TASK_RUNTIME=threads vxc %s 2>&1 | LC_ALL=C sort | FileCheck %s --implicit-check-not=dropped --implicit-check-not="task has" --implicit-check-not=Error --implicit-check-not="send failed"
+// RUN: env VX_TASK_RUNTIME=shared vxc %s 2>&1 | LC_ALL=C sort | FileCheck %s --implicit-check-not=dropped --implicit-check-not="task has" --implicit-check-not=Error --implicit-check-not="send failed"
+// RUN: env VX_TASK_SEED=1 vxc %s 2>&1 | LC_ALL=C sort | FileCheck %s --implicit-check-not=dropped --implicit-check-not="task has" --implicit-check-not=Error --implicit-check-not="send failed"
+// RUN: env VX_TASK_SEED=2 vxc %s 2>&1 | LC_ALL=C sort | FileCheck %s --implicit-check-not=dropped --implicit-check-not="task has" --implicit-check-not=Error --implicit-check-not="send failed"
+// RUN: vxc %s --legacy-codegen 2>&1 | LC_ALL=C sort | FileCheck %s --implicit-check-not=dropped --implicit-check-not="task has" --implicit-check-not=Error --implicit-check-not="send failed"
+// CHECK: {{^}}dropped 0{{$}}
+// CHECK-NEXT: {{^}}dropped 1{{$}}
+// CHECK-NEXT: {{^}}dropped 10{{$}}
+// CHECK-NEXT: {{^}}dropped 11{{$}}
+// CHECK-NEXT: {{^}}dropped 12{{$}}
+// CHECK-NEXT: {{^}}dropped 2{{$}}
+// CHECK-NEXT: {{^}}dropped 20{{$}}
+// CHECK-NEXT: {{^}}dropped 21{{$}}
+// CHECK-NEXT: {{^}}dropped 22{{$}}
+// CHECK-NEXT: {{^}}dropped 30{{$}}
+// CHECK-NEXT: {{^}}dropped 31{{$}}
+// CHECK-NEXT: {{^}}dropped 32{{$}}
+// CHECK-NEXT: {{^}}task has 0{{$}}
+// CHECK-NEXT: {{^}}task has 1{{$}}
+// CHECK-NEXT: {{^}}task has 10 and reads 20{{$}}
+// CHECK-NEXT: {{^}}task has 11 and reads 21{{$}}
+// CHECK-NEXT: {{^}}task has 12 and reads 22{{$}}
+// CHECK-NEXT: {{^}}task has 2{{$}}
+// CHECK-NEXT: {{^}}task has 30 and receives 300{{$}}
+// CHECK-NEXT: {{^}}task has 31 and receives 301{{$}}
+// CHECK-NEXT: {{^}}task has 32 and receives 302{{$}}
+
+import core::ops;
+import std::sync::channel;
+
+// The number of passes of each loop.
+const PASSES : i64 = 3;
+
+struct Loud {
+  id : i64,
+}
+
+impl Drop for Loud {
+  fn drop(self : &mut Loud) -> void {
+    println!("dropped {}", self.id);
+  }
+}
+
+struct Two {
+  a : Loud,
+  b : Loud,
+}
+
+fn take(l : Loud) -> void {
+  println!("task has {}", l.id);
+}
+
+fn take_a(a : Loud, b_id : i64) -> void {
+  println!("task has {} and reads {}", a.id, b_id);
+}
+
+fn moved_whole() -> void {
+  tasks {
+    for i in 0i64..PASSES {
+      let l = Loud {
+        id: i
+      };
+      spawn {
+        take(l);
+      };
+    }
+  };
+}
+
+fn one_field_moved() -> void {
+  tasks {
+    for i in 0i64..PASSES {
+      let t = Two {
+        a: Loud {
+          id: 10i64 + i
+        },
+        b: Loud {
+          id: 20i64 + i
+        }
+      };
+      spawn {
+        take_a(t.a, t.b.id);
+      };
+    }
+  };
+}
+
+struct LoudReceiver {
+  id : i64,
+  rx : Receiver<i64>,
+}
+
+impl Drop for LoudReceiver {
+  fn drop(self : &mut LoudReceiver) -> void {
+    println!("dropped {}", self.id);
+  }
+}
+
+fn take_receiver(l : LoudReceiver) -> void {
+  match l.rx.recv() {
+    Result<i64, RecvError>::Ok(v) => {
+      println!("task has {} and receives {}", l.id, v);
+    }
+    Result<i64, RecvError>::Err(_e) => {
+      println!("task has {} and receives nothing", l.id);
+    }
+  }
+}
+
+fn receiver_moved() -> void {
+  tasks {
+    for i in 0i64..PASSES {
+      let (tx, rx) = channel<i64>(1);
+      match tx.send(300i64 + i) {
+        Result<void, SendError<i64>>::Ok() => {}
+        Result<void, SendError<i64>>::Err(_e) => {
+          println!("a send failed");
+        }
+      }
+      let l = LoudReceiver {
+        id: 30i64 + i, rx: rx
+      };
+      spawn {
+        take_receiver(l);
+      };
+    }
+  };
+}
+
+fn main() -> i32 {
+  moved_whole();
+  one_field_moved();
+  receiver_moved();
+  return 0;
+}

@@ -89,8 +89,12 @@ fn main() -> i32 {
   print(o.fold(big, 1));
   print!(" ");
 
-  // The bounded default, reaching the bound's method.
-  print(c.via(c));
+  // The bounded default, reaching the bound's method. `via` moves its receiver `c`,
+  // so the argument is another counter.
+  let d : Counter = Counter {
+    n : 5
+  };
+  print(c.via(d));
   return 0;
 }
 
