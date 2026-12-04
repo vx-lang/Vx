@@ -80,7 +80,7 @@ for required in vxc vx-format vx-opt; do
     }
 done
 
-# The library of the solver written in Vx, which vxc loads from lib/ when VX_SOLVER is `vx`. Only
+# The library of the solver written in Vx, which vxc loads from lib/ unless VX_SOLVER is `z3`. Only
 # a built vxc can make it.
 echo "==> Building the solver library"
 scripts/build_solver_library.sh "$TARGET_DIR/vxc"
