@@ -992,7 +992,7 @@ pub fn generate_match_chain<'c>(
         // but against `match_val` directly (no tag extraction). Without this, an integer `match`
         // ICE'd here — `Unsupported pattern in codegen` (#263).
         Pattern::Literal(lit) => {
-            let float = crate::codegen::generator::is_float_text(&_match_ty.to_string());
+            let float = _match_ty.is_float();
             let lit_val = match &**lit {
                 // A number arm of a float `match`, `2` or `0.1`, is a float of that type.
                 Expr::Number(n) if float => {
@@ -2296,23 +2296,21 @@ pub(crate) fn cast_memref<'c>(
     from: melior::ir::Type<'c>,
     to: melior::ir::Type<'c>,
 ) -> Result<melior::ir::Value<'c, 'c>, LowerError> {
-    let (mut from_s, to_s) = (from.to_string(), to.to_string());
+    use crate::codegen::generator::{memory_space, memref_in_space};
+    use melior::ir::attribute::AttributeLike;
+    let strided =
+        |t: Type<'c>| MemRefType::try_from(t).is_ok_and(|m| m.layout().is_strided_layout());
     let mut val = val;
     let mut current = from;
-    if from_s.contains("strided<") && !to_s.contains("strided<") {
-        let plain = expr::contiguous_view_as_plain(&from_s)
-            .ok_or_else(|| LowerError::from(format!("cannot use a {from_s} view as a {to_s}")))?;
-        let plain_ty = melior::ir::Type::parse(gen.context, &plain)
-            .ok_or_else(|| LowerError::ParseType(plain.clone()))?;
+    if strided(from) && !strided(to) {
+        let plain_ty = expr::contiguous_view_as_plain(from)
+            .ok_or_else(|| LowerError::from(format!("cannot use a {from} view as a {to}")))?;
         val = expr::move_view_pointer(gen, block, val, current, plain_ty)?;
         current = plain_ty;
-        from_s = plain;
     }
-    if memref_space(&from_s) != memref_space(&to_s) {
-        let spaced = memref_in_space_of(&from_s, &to_s)
-            .ok_or_else(|| LowerError::from(format!("not a memref: {from_s}")))?;
-        let spaced_ty = melior::ir::Type::parse(gen.context, &spaced)
-            .ok_or_else(|| LowerError::ParseType(spaced.clone()))?;
+    if memory_space(current) != memory_space(to) {
+        let spaced_ty = memref_in_space(current, memory_space(to))
+            .ok_or_else(|| LowerError::from(format!("not a memref: {current}")))?;
         val = block
             .append_operation(
                 OperationBuilder::new("memref.memory_space_cast", gen.loc())
