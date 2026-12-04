@@ -1,0 +1,181 @@
+//===- slice.vx - Vx Standard Library ------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `Slice<T>`, a view of values in a row that another value owns, as Rust's `&[T]`. Vx has no
+// `&[T]` type yet, so this is a library type. `v.slice(from, to)` in `std::vec` makes one.
+import core::cmp;
+import core::hash::traits;
+import core::marker;
+import core::ops;
+import core::panic;
+import core::ptr;
+
+/// `len` values in a row that a `Vec` or another owner holds. A slice borrows its owner, as a
+/// `&[T]` does in Rust, so the owner cannot change while the slice is in use.
+///
+/// Making a slice checks its range once. `s[i]` checks `i` against `len` only, so
+/// in `for i in 0..s.len()` the optimizer can remove the check. Two slices are equal when they
+/// hold equal values, and they hash as a `Vec` of the same values does.
+struct Slice<T> {
+  ptr : *const T,
+  len : i32,
+  borrows : PhantomData<&T>,
+}
+
+// A slice only reads its values, as a `&T` does. So tasks can share it, or take it, when they
+// can share a `T`, as Rust's `&[T]` allows.
+unsafe impl<T : Sync> Sync for Slice<T> {}
+unsafe impl<T : Sync> Send for Slice<T> {}
+
+fn slice_range_out_of_bounds(from : i32, to : i32, len : i32) -> ! {
+  eprintln!("Slice: the range {} to {} is not inside a length of {}", from, to, len);
+  panic("Slice: range out of bounds");
+}
+
+fn slice_index_out_of_bounds(index : i32, len : i32) -> ! {
+  eprintln!("Slice: index {} is out of bounds for length {}", index, len);
+  panic("Slice: index out of bounds");
+}
+
+/// Stops the program unless `0 <= from <= to <= len`.
+pub fn slice_check_range(from : i32, to : i32, len : i32) -> i32 {
+  if from < 0 || from > to || to > len {
+    slice_range_out_of_bounds(from, to, len);
+  }
+  return 0;
+}
+
+impl<T> Slice<T> {
+  /// The `len` values from `ptr` on.
+  ///
+  /// Unsafe because `ptr` must point at `len` values, and nothing may change or free them while
+  /// the slice is in use.
+  pub unsafe fn from_raw_parts(ptr : *const T, len : i32) -> Slice<T> {
+    return Slice<T> {
+      ptr : ptr, len : len, borrows : PhantomData<&T> {}
+    };
+  }
+
+  /// How many values the slice holds.
+  pub fn len(self : &Slice<T>) -> i32 {
+    return self.len;
+  }
+
+  /// True when the slice holds no value.
+  pub fn is_empty(self : &Slice<T>) -> bool {
+    return self.len == 0;
+  }
+
+  /// The values from `from` to `to`, without `to`, as `&s[from..to]` in Rust.
+  ///
+  /// # Panics
+  ///
+  /// When `from` is negative, `from` is past `to`, or `to` is past `len`.
+  pub fn slice(self : &Slice<T>, from : i32, to : i32) -> Slice<T> {
+    slice_check_range(from, to, self.len);
+    return Slice<T> {
+      ptr : add(self.ptr, from as usize), len : to - from, borrows : PhantomData<&T> {}
+    };
+  }
+}
+
+impl<T> Index for Slice<T> {
+  type Output = T;
+
+  /// A reference to the value at `index`. `s[i]` reads through this.
+  ///
+  /// # Panics
+  ///
+  /// When `index` is negative or not below `len`.
+  fn index(self : &Slice<T>, index : i32) -> &T {
+    if index < 0 || index >= self.len {
+      slice_index_out_of_bounds(index, self.len);
+    }
+    return unsafe { &self.ptr[index] };
+  }
+}
+
+/// Equal when both have the same length and the values at each index are equal.
+impl<T : PartialEq> PartialEq for Slice<T> {
+  fn eq(self : &Slice<T>, other : &Slice<T>) -> bool {
+    if self.len != other.len {
+      return false;
+    }
+    let mut i = 0;
+    while i < self.len && unsafe { self.ptr[i].eq(&other.ptr[i]) } {
+      i = i + 1;
+    }
+    return i == self.len;
+  }
+}
+
+impl<T : Eq> Eq for Slice<T> {}
+
+/// The length, then each value, as a `Vec` hashes. So a `Vec` and a slice of all of it hash alike.
+impl<T : Hash> Hash for Slice<T> {
+  fn hash<H : Hasher>(self : &Slice<T>, state : &mut H) -> i32 {
+    let _length = state.write_usize(self.len as usize);
+    for i in 0..self.len {
+      let _value = unsafe { self.ptr[i].hash(state) };
+    }
+    return 0;
+  }
+}
+
+impl Slice<u8> {
+  /// The index of the first byte that equals `byte`, or `None`. It searches 64 bytes at a time,
+  /// as C's `memchr` does.
+  pub fn find_byte(self : &Slice<u8>, byte : u8) -> Option<i32> {
+    match unsafe { find_byte(self.ptr, byte, self.len as usize) } {
+      Option<usize>::Some(at) => {
+        return Option<i32>::Some(at as i32);
+      },
+      Option<usize>::None => {
+        return Option<i32>::None;
+      }
+    }
+  }
+}
+
+// `$read(i)` on a `Slice<$t>`: values `i` to `i + $n - 1`, as a `<$n x $t>`. `$m` is the MLIR
+// spelling of `$t`, which has no sign.
+macro_rules stamp_slice_lanes {
+  ($n : expr , $t : ident , $m : ident , $read : ident) => {
+    impl Slice<$t> {
+      /// The values from `i` on, as a vector: lane `k` is `self[i + k]`. Stops the program when
+      /// they are not all in the slice. The values need no alignment beyond their own.
+      pub fn $read(self : &Slice<$t>, i : i32) -> <$n x $t> {
+        let _in_range = slice_check_range(i, i + $n, self.len);
+        let p = add(self.ptr, i as usize);
+        return unsafe {
+          mlir!( inputs : (%p = p : !llvm.ptr), returns : <$n x $t>, dialects : ["llvm"]) {
+            %r = llvm.load %p {
+              alignment = 1 : i64
+            } : !llvm.ptr -> vector<$n x $m>
+            macro.yield %r : vector<$n x $m>
+          }
+        };
+      }
+    }
+  };
+}
+
+stamp_slice_lanes!(2, f64, f64, lanes2);
+stamp_slice_lanes!(4, f64, f64, lanes4);
+stamp_slice_lanes!(8, f64, f64, lanes8);
+stamp_slice_lanes!(4, f32, f32, lanes4);
+stamp_slice_lanes!(8, f32, f32, lanes8);
+stamp_slice_lanes!(16, f32, f32, lanes16);
+stamp_slice_lanes!(2, i64, i64, lanes2);
+stamp_slice_lanes!(4, i64, i64, lanes4);
+stamp_slice_lanes!(8, i64, i64, lanes8);
+stamp_slice_lanes!(4, i32, i32, lanes4);
+stamp_slice_lanes!(8, i32, i32, lanes8);
+stamp_slice_lanes!(16, i32, i32, lanes16);
+stamp_slice_lanes!(16, u8, i8, lanes16);
+stamp_slice_lanes!(32, u8, i8, lanes32);
+stamp_slice_lanes!(64, u8, i8, lanes64);

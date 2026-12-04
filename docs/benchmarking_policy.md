@@ -85,8 +85,10 @@ and the P50 and P99 of the time to the first token and of the time for each outp
 
 ## 7. Where the data goes
 
-Each published measurement gets a folder in the repository of the app that it measures, for example
-`docs/benchmarks/2026-11-19-m4-decode/`:
+Each published measurement gets a folder in the `benchmarks/` folder of the repository that it
+measures, in the folder of its benchmark. For example, the SAT solver of Vx has
+`benchmarks/sat_solver/results/2026-11-29-m4/`. A report does not go in `docs/benchmarks/`. The
+folder has these files:
 
 - `README.md`: the report, as described in sections 1–6
 - `runs.csv`: one row for each run

@@ -16,6 +16,7 @@ use super::*;
 /// initializer list's nesting).
 pub(crate) fn int_dim_expr(n: usize) -> Expr {
     Expr::Number(NumberExpr {
+        written: None,
         value: n.to_string().into(),
         ty: Some(ElementType::I32),
         span: Span::default(),
@@ -162,6 +163,7 @@ impl<'a> TypeChecker<'a> {
         let mut terminated_at = None;
         let mut type_at_end = None;
         let mut state_at_end = None;
+        let mut never_statement = false;
         let last = stmts.len().saturating_sub(1);
         // An `if` or `match` arm is a block of its own: what it declares is dropped inside it,
         // and a borrow made in it ends at its last use there.
@@ -216,6 +218,7 @@ impl<'a> TypeChecker<'a> {
                 let prev_statement_span = self.errors.enter_statement(*stmt_span);
                 let ty = self.check_expr_type_flag(expr, consume);
                 self.errors.at = prev_statement_span;
+                never_statement |= crate::syntax::is_never_ty(&ty);
                 if !*has_semi {
                     // A last expression that never finishes, `todo()`, gives the block the type
                     // `!` but no value: it is a statement, after which nothing runs.
@@ -224,7 +227,16 @@ impl<'a> TypeChecker<'a> {
                     }
                     ret_ty = ty;
                 }
+                // The value of the block can be a variable of an inner branch that is out of
+                // scope now, as `q` in `if d { let q = &v; q } else { .. }`. Its borrows stay
+                // for the variable that takes the value.
+                let given = if !*has_semi && i == last && tail.is_none() {
+                    self.borrows_held_by(&Self::value_variables(expr))
+                } else {
+                    Vec::new()
+                };
                 self.restore_borrows_keeping_held(saved_borrows);
+                self.borrow.add_back(given);
                 self.settle_mut_borrow_call(expr, &before, &scopes);
                 // `check_statement` asks this of every other statement.
                 self.check_frame_escape(s);
@@ -250,6 +262,7 @@ impl<'a> TypeChecker<'a> {
                 _ => {}
             }
         }
+        let mut value_expr = None;
         let value_ty = value.map(|(value, unused)| {
             self.borrow.set_stmt(stmts.len());
             self.drops_set_stmt(stmts.len());
@@ -261,6 +274,7 @@ impl<'a> TypeChecker<'a> {
             }
             let ty = self.check_expr_type_flag(value, consume);
             self.expected_type = outer;
+            value_expr = Some((value, ty.clone()));
             ty
         });
         if let Some(ty) = type_at_end {
@@ -272,8 +286,14 @@ impl<'a> TypeChecker<'a> {
         if let Some(state) = state_at_end {
             self.restore_flow_state(state);
         }
-        self.drops_exit_block(stmts, terminated_at, !block_unused && !has_value);
+        self.drops_exit_block(
+            stmts,
+            value_expr,
+            terminated_at,
+            !block_unused && !has_value,
+        );
         self.borrow.exit_block();
+        self.last_block_has_a_never_statement = never_statement;
         ret_ty
     }
 
@@ -323,6 +343,22 @@ impl<'a> TypeChecker<'a> {
             }
         }
 
+        // The arguments of a call move their values when the call runs, after every argument.
+        // With one operand, no later operand can leave before the call runs, so the moves
+        // happen at once. A join of a task has only its handle, and the join that fails leaves
+        // after it takes the handle.
+        let operands = match &*expr {
+            Expr::FunctionCall(c) => Some(c.args.len()),
+            Expr::MethodCall(c) => Some(c.args.len() + 1),
+            Expr::IndirectCall(c) => Some(c.args.len() + 1),
+            Expr::StructInit(s) => Some(s.fields.len()),
+            Expr::EnumVariant(v) => Some(v.payload.as_ref().map_or(0, Vec::len)),
+            _ => None,
+        };
+        let call = operands.is_some();
+        if let Some(n) = operands {
+            self.drops_enter_call(n >= 2);
+        }
         let ty = match expr {
             Expr::Identifier(..) => self.check_identifier_expr(expr, consume),
             Expr::EnumVariant(..) => self.check_enumvariant_expr(expr, consume),
@@ -361,6 +397,7 @@ impl<'a> TypeChecker<'a> {
                 let span = expr.span();
                 let ty = self
                     .check_a_call_that_can_change_facts(expr, |c, e| c.check_functioncall_expr(e));
+                self.check_from_literal_arg(expr, &ty);
                 // A comptime lambda runs while compiling, so its calls fold here. With every
                 // call folded the lambda is unused, and the `let` that bound it is dropped.
                 self.fold_comptime_lambda_call(expr, &span, &ty);
@@ -450,16 +487,40 @@ impl<'a> TypeChecker<'a> {
                 ty
             }
             Expr::AsCast(e) => self.check_ascast_expr(e, consume),
+            // A printed place (a variable, a field, `*r` or `v[i]`) is only read, so it can be
+            // printed again. Any other argument is checked as before, so `b.take()` still moves `b`.
             Expr::Print(p) => {
-                for arg in &mut p.args {
-                    let ty = self.check_expr_type_flag(arg, consume);
+                let precisions = p.precisions.clone();
+                for (i, arg) in p.args.iter_mut().enumerate() {
+                    let read = matches!(
+                        arg,
+                        Expr::Identifier(_)
+                            | Expr::MemberAccess(_)
+                            | Expr::Dereference(_)
+                            | Expr::IndexAccess(_)
+                    );
+                    let ty = self.check_expr_type_flag(arg, consume && !read);
+                    if precisions.get(i).copied().flatten().is_some() {
+                        self.check_print_precision_operand(arg, &ty);
+                    }
                     Self::prepare_print_operand(arg, &ty);
                 }
                 Type::Scalar(ElementType::I32) // Assuming print returns 0 as i32 for C compatibility
             }
             Expr::Println(p) => {
-                for arg in &mut p.args {
-                    let ty = self.check_expr_type_flag(arg, consume);
+                let precisions = p.precisions.clone();
+                for (i, arg) in p.args.iter_mut().enumerate() {
+                    let read = matches!(
+                        arg,
+                        Expr::Identifier(_)
+                            | Expr::MemberAccess(_)
+                            | Expr::Dereference(_)
+                            | Expr::IndexAccess(_)
+                    );
+                    let ty = self.check_expr_type_flag(arg, consume && !read);
+                    if precisions.get(i).copied().flatten().is_some() {
+                        self.check_print_precision_operand(arg, &ty);
+                    }
                     Self::prepare_print_operand(arg, &ty);
                 }
                 Type::Scalar(ElementType::I32)
@@ -524,6 +585,9 @@ impl<'a> TypeChecker<'a> {
                 // Fallback type
             }
         };
+        if call {
+            self.drops_exit_call();
+        }
 
         // A raw pointer can point into a struct on the stack. A string literal points at a global.
         if Self::is_raw_pointer(&ty) && !matches!(expr, Expr::StringLiteral(_)) {

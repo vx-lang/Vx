@@ -5,10 +5,12 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// Heap memory for Vx code. Each function is one `vx` op, and the compiler picks the C function
-// for the target. So this module names no C function, and a program can declare C's `malloc`
-// itself and still use the library. C's own functions are in `std::libc`.
+// Heap memory for Vx code. `alloc`, `grow` and `dealloc` are one `vx` op each, and the compiler
+// picks the C function for the target. `alloc_zeroed` is two steps: `alloc`, then a fill with
+// zeros. So this module names no C function, and a program can declare C's `malloc` itself and
+// still use the library. C's own functions are in `std::libc`.
 //===----------------------------------------------------------------------===//
+import core::ptr;
 
 /// `bytes` of uninitialised host memory at `align`, a power of two, or null when there is none.
 pub fn alloc(bytes : i64, align : i64) -> *mut i8 {
@@ -18,6 +20,16 @@ pub fn alloc(bytes : i64, align : i64) -> *mut i8 {
       } : !llvm.ptr
       macro.yield %p : !llvm.ptr
     } };
+}
+
+/// `bytes` of host memory at `align`, a power of two, with each byte set to 0, or null when there
+/// is none. The block comes from `alloc`, and `core::ptr::write_bytes` then fills it with zeros.
+pub fn alloc_zeroed(bytes : i64, align : i64) -> *mut i8 {
+  let p : *mut i8 = alloc(bytes, align);
+  if !is_null_mut(p) {
+    unsafe { write_bytes(p, 0u8, bytes as usize) };
+  }
+  return p;
 }
 
 /// The block at `p`, of `old_bytes`, resized to `new_bytes`, with its contents and its
@@ -30,6 +42,23 @@ pub unsafe fn grow(p : *mut i8, old_bytes : i64, new_bytes : i64, align : i64) -
       } : !llvm.ptr
       macro.yield %q : !llvm.ptr
     } };
+}
+
+/// One byte, then a `T`, for `heap_align`.
+struct AlignProbe<T> {
+  byte : u8,
+  value : T,
+}
+
+/// The alignment for a heap block of `T` values: the alignment of `T`, and at least 16, which
+/// `malloc` gives anyway. `value` starts at the first multiple of that alignment after `byte`,
+/// so `AlignProbe<T>` is larger than `T` by the alignment.
+pub fn heap_align<T>() -> i64 {
+  let align = sizeof<AlignProbe<T>>() - sizeof<T>();
+  if align > 16 {
+    return align;
+  }
+  return 16;
 }
 
 /// Gives back a block from `alloc` or `grow`, with the alignment it was made with. Null is a

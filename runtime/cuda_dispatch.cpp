@@ -54,6 +54,7 @@
 
 #include "vx_arrival_counts.h"
 #include "vx_collective.h"
+#include "vx_declared_gpu.h"
 #include "vx_device_pool.h"
 #include "vx_dispatch_plan.h"
 #include "vx_host_call.h"
@@ -704,14 +705,44 @@ LocalDevice local_devices[64];
 std::atomic<size_t> local_device_count{0};
 std::mutex local_devices_mutex;
 
+/// The GPU whose context is current on the calling thread, or -1 when no
+/// context is current.
+static int current_context_gpu() {
+  const DriverApi *d = load_driver_api();
+  CUcontext current = nullptr;
+  if (!d || d->CtxGetCurrent(&current) != CUDA_SUCCESS || !current) {
+    return -1;
+  }
+  // The runtime API gives the ordinal of the current context.
+  int device = -1;
+  return cudaGetDevice(&device) == cudaSuccess ? device : -1;
+}
+
+/// The GPU of the declared GPUs of this process, or -1 before the first use
+/// chooses it (`vx_declared_gpu_for`).
+std::atomic<int> declared_gpu{-1};
+
 /// The GPU ordinal a topology id names, or -1 when it names no GPU. A declared
-/// id is looked up in `local_devices` first.
+/// id is looked up in `local_devices` first, and its GPU is as
+/// `vx_declared_gpu_for` says. `Topology::GPU[k]` is always GPU k.
 int gpu_index(int32_t topology_id) {
   const size_t count = local_device_count.load(std::memory_order_acquire);
   for (size_t i = 0; i < count; ++i) {
     if (local_devices[i].declared == topology_id) {
-      topology_id = local_devices[i].builtin;
-      break;
+      int builtin =
+          vx_topology_device_index(local_devices[i].builtin, VX_TOPO_GPU_BASE);
+      if (builtin < 0) {
+        return -1;
+      }
+      int chosen = declared_gpu.load(std::memory_order_acquire);
+      if (chosen < 0 && builtin == 0) {
+        int first = vx_declared_gpu_for(-1, current_context_gpu(), builtin);
+        // When two threads choose at once, both take the first choice.
+        if (declared_gpu.compare_exchange_strong(chosen, first)) {
+          chosen = first;
+        }
+      }
+      return vx_declared_gpu_for(chosen, -1, builtin);
     }
   }
   return vx_topology_device_index(topology_id, VX_TOPO_GPU_BASE);
@@ -2188,6 +2219,55 @@ static vx::NcclCollective &collective() {
         return device;
       },
       [](int device) { VX_CUDA_CHECK(cudaSetDevice(device)); },
+      [](size_t bytes) -> void * {
+        void *ptr = nullptr;
+        if (cudaMalloc(&ptr, bytes) != cudaSuccess) {
+          return nullptr;
+        }
+        VX_CUDA_CHECK(cudaMemset(ptr, 0, bytes));
+        VX_CUDA_CHECK(cudaDeviceSynchronize());
+        return ptr;
+      },
+      [](void *ptr) { VX_CUDA_CHECK(cudaFree(ptr)); },
+      [](void *device, const void *host, size_t bytes) {
+        VX_CUDA_CHECK(cudaMemcpy(device, host, bytes, cudaMemcpyHostToDevice));
+      },
+      [](void *host, const void *device, size_t bytes) {
+        VX_CUDA_CHECK(cudaMemcpy(host, device, bytes, cudaMemcpyDeviceToHost));
+      },
+      [](void *stream) {
+        VX_CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
+      },
+      [](void *ptr, void *handle) -> std::string {
+        static_assert(sizeof(cudaIpcMemHandle_t) == vx::kPeerHandleBytes,
+                      "a CUDA IPC handle is 64 bytes");
+        cudaIpcMemHandle_t h;
+        cudaError_t e = cudaIpcGetMemHandle(&h, ptr);
+        if (e != cudaSuccess) {
+          return std::string("cudaIpcGetMemHandle failed: ") +
+                 cudaGetErrorString(e);
+        }
+        memcpy(handle, &h, sizeof h);
+        return "";
+      },
+      [](const void *handle, void **ptr) -> std::string {
+        cudaIpcMemHandle_t h;
+        memcpy(&h, handle, sizeof h);
+        cudaError_t e =
+            cudaIpcOpenMemHandle(ptr, h, cudaIpcMemLazyEnablePeerAccess);
+        if (e != cudaSuccess) {
+          return std::string("cudaIpcOpenMemHandle failed: ") +
+                 cudaGetErrorString(e);
+        }
+        return "";
+      },
+      [](void *ptr) -> std::string {
+        cudaError_t e = cudaIpcCloseMemHandle(ptr);
+        return e == cudaSuccess
+                   ? ""
+                   : std::string("cudaIpcCloseMemHandle failed: ") +
+                         cudaGetErrorString(e);
+      },
   });
   return c;
 }
@@ -2261,6 +2341,25 @@ void vx_collective_all_gather_bf16(const uint16_t *input, uint16_t *output,
                        ? collective().all_gather(input, output, count,
                                                  vx::NcclBfloat16, name)
                        : one_rank.copy(input, output, count, 2, name));
+}
+
+void *vx_peer_buffer_create(int64_t bytes) {
+  void *buffer = nullptr;
+  collective_check(cuda_available()
+                       ? collective().peer_buffer_create(bytes, &buffer)
+                       : one_rank.peer_buffer_create(bytes, &buffer));
+  return buffer;
+}
+
+void vx_peer_buffer_pointers(void *buffer, uint64_t *out) {
+  collective_check(cuda_available()
+                       ? collective().peer_buffer_pointers(buffer, out)
+                       : one_rank.peer_buffer_pointers(buffer, out));
+}
+
+void vx_peer_buffer_destroy(void *buffer) {
+  collective_check(cuda_available() ? collective().peer_buffer_destroy(buffer)
+                                    : one_rank.peer_buffer_destroy(buffer));
 }
 
 static vx::ArrivalCounts &arrival_counts() {

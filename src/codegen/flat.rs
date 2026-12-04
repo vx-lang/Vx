@@ -271,7 +271,7 @@ fn tensor_memref_of_type(ty: &Type) -> Option<String> {
             let mut shape = Vec::with_capacity(dims.len());
             for d in dims {
                 shape.push(match d {
-                    Dim::Dyn => DYN_DIM.to_string(),
+                    Dim::Dyn(_) => DYN_DIM.to_string(),
                     _ => d.literal()?.parse::<i64>().ok()?.to_string(),
                 });
             }
@@ -877,6 +877,8 @@ pub struct AggLayout {
     pub field_agg: Vec<Option<TypeId>>,
     /// Actual payload metadata for each variant, separate from shared storage fields.
     pub variant_payloads: Vec<Vec<crate::layout::GeneratedPayloadLayout>>,
+    /// The variant that a null pointer stands for in an enum with no tag.
+    pub null_variant: Option<u32>,
 }
 
 /// Build an LLVM struct type from the generated fields in declaration order.
@@ -905,6 +907,7 @@ impl AggLayout {
             field_pointee: layout.fields.iter().map(|f| f.pointer_target_id).collect(),
             field_agg: layout.fields.iter().map(|f| f.aggregate_id).collect(),
             variant_payloads: layout.variant_payloads.clone(),
+            null_variant: layout.null_variant,
         }
     }
 }
@@ -942,6 +945,7 @@ pub fn build_agg_map(registry: &ImmutableGlobalRegistry, sched: crate::config::S
                     field_pointee: Vec::new(),
                     field_agg: Vec::new(),
                     variant_payloads: Vec::new(),
+                    null_variant: None,
                 },
             ));
         }
@@ -1029,6 +1033,7 @@ pub fn build_agg_map(registry: &ImmutableGlobalRegistry, sched: crate::config::S
                 field_pointee,
                 field_agg,
                 variant_payloads: Vec::new(),
+                null_variant: None,
             },
         ))
     };
@@ -1226,26 +1231,26 @@ pub struct SubspaceInfo {
 /// `func.func private` declaration prepended. Order is load-bearing — the emit records which of
 /// these a function called as a bitmask over this array's indices, so inserting in the middle
 /// renumbers existing entries.
-const RUNTIME_HELPERS: [(&str, &str); 28] = [
+const RUNTIME_HELPERS: [(&str, &str); 29] = [
     ("printMemrefF32", "(memref<*xf32>)"),
     ("printMemrefF64", "(memref<*xf64>)"),
     ("printMemrefI32", "(memref<*xi32>)"),
     ("printMemrefI64", "(memref<*xi64>)"),
     ("printMemrefBF16", "(memref<*xbf16>)"),
-    ("print_f32", "(f32) -> i32"),
-    ("print_f64", "(f64) -> i32"),
-    ("print_i32", "(i32) -> i32"),
-    ("print_i64", "(i64) -> i32"),
-    ("print_u8", "(i8) -> i32"),
-    ("print_u16", "(i16) -> i32"),
-    ("print_u32", "(i32) -> i32"),
-    ("print_u64", "(i64) -> i32"),
-    ("print_i128", "(i64, i64) -> i32"),
-    ("print_u128", "(i64, i64) -> i32"),
-    ("print_str", "(!llvm.ptr) -> i32"),
+    ("vx_print_f32", "(f32) -> i32"),
+    ("vx_print_f64", "(f64) -> i32"),
+    ("vx_print_i32", "(i32) -> i32"),
+    ("vx_print_i64", "(i64) -> i32"),
+    ("vx_print_u8", "(i8) -> i32"),
+    ("vx_print_u16", "(i16) -> i32"),
+    ("vx_print_u32", "(i32) -> i32"),
+    ("vx_print_u64", "(i64) -> i32"),
+    ("vx_print_i128", "(i64, i64) -> i32"),
+    ("vx_print_u128", "(i64, i64) -> i32"),
+    ("vx_print_str", "(!llvm.ptr) -> i32"),
     ("vx_print_to_stderr", "(i32) -> i32"),
     ("vx_init_signals", "()"),
-    ("print_bool", "(i32) -> i32"),
+    ("vx_print_bool", "(i32) -> i32"),
     ("printMemrefU32", "(memref<*xi32>)"),
     ("printMemrefU64", "(memref<*xi64>)"),
     ("printMemrefI8", "(memref<*xi8>)"),
@@ -1255,6 +1260,7 @@ const RUNTIME_HELPERS: [(&str, &str); 28] = [
     ("vx_task_failed", "()"),
     ("vx_cancel_off", "(i64)"),
     ("vx_cancel_on", "()"),
+    ("vx_print_f64_fixed", "(f64, i32) -> i32"),
 ];
 
 // The helper mask is a `u64`, so the table must not grow past 64 entries.
@@ -1681,8 +1687,8 @@ pub fn parse_emitted_module<'c>(
 fn mlir_block_error(text: &str, location: &str, message: &str) -> Option<String> {
     let mut parts = location.trim_end_matches(')').rsplit(':');
     let _column = parts.next()?;
-    let line: usize = parts.next()?.parse().ok()?;
-    let before: Vec<&str> = text.lines().take(line.checked_sub(1)?).collect();
+    let error_line: usize = parts.next()?.parse().ok()?;
+    let before: Vec<&str> = text.lines().take(error_line.checked_sub(1)?).collect();
     for l in before.into_iter().rev() {
         if l.starts_with(MLIR_BLOCK_END) {
             return None;
@@ -1694,6 +1700,22 @@ fn mlir_block_error(text: &str, location: &str, message: &str) -> Option<String>
         let (column, input) = rest.split_once(' ').unwrap_or((rest, ""));
         let block = format!("The `mlir!` block at line {line}, column {column}");
         let Some(input) = input.strip_prefix("input ") else {
+            // MLIR gives this message for every block without a last instruction, also for
+            // the inner region of an operation. The wrapper has a `return` in place of the
+            // `macro.yield`. When no `return` follows the line of the error, the block itself
+            // has no `macro.yield`.
+            let yield_follows = text
+                .lines()
+                .skip(error_line)
+                .take_while(|l| !l.starts_with(MLIR_BLOCK_END))
+                .any(|l| l.trim() == "return" || l.trim_start().starts_with("return "));
+            if message.starts_with("block with no terminator") && !yield_follows {
+                return Some(format!(
+                    "{block} does not end with `macro.yield`. A block with no `returns` ends \
+                     with a bare `macro.yield`. A block with `returns` ends with `macro.yield` \
+                     and the value to return, such as `macro.yield %r : i32`."
+                ));
+            }
             return Some(format!("{block} is not valid MLIR: {message}"));
         };
         let mut fields = input.split(" | ");
@@ -1704,6 +1726,68 @@ fn mlir_block_error(text: &str, location: &str, message: &str) -> Option<String>
         ));
     }
     None
+}
+
+/// One function's emitted text, the calls it makes, and the runtime-helper bitmask over
+/// `RUNTIME_HELPERS`.
+type FnEmission = (String, Vec<(String, Vec<String>, String)>, u64);
+
+/// `why`, naming the function it was found in.
+///
+/// A name with a `$` is one the compiler made (see `GapFunction`), so it is filled in as an
+/// instance rather than as a source name.
+fn name_the_gap(why: Decline, func: &Function) -> Decline {
+    if func.name.contains('$') {
+        why.in_instance(func.name.as_ref())
+    } else {
+        why.in_function(func.name.as_ref())
+    }
+}
+
+/// Emit one function of the module from its flat HIR, naming the function in any gap the emit
+/// raises.
+///
+/// The naming wraps the whole emit -- signature as well as body -- because a gap found while
+/// spelling a parameter or return type belongs to the same function, and the emitter line alone
+/// does not say which one.
+#[allow(clippy::too_many_arguments)]
+fn emit_one(
+    func: &Function,
+    hir: &[HirInstruction],
+    types: &[TypeId],
+    ctx: &EmitCtx,
+    str_base: usize,
+    strings: &[String],
+    inline_base: usize,
+    inline_blocks: &[crate::hir::flatten::InlineBlock],
+    alias_stores: &[(usize, usize, Vec<usize>)],
+    distinct_ctr: u32,
+    helper_pats: &[String],
+) -> Lowered<FnEmission> {
+    let mut calls = Vec::new();
+    let mut distinct_ctr = distinct_ctr;
+    let text = emit_function_mlir(
+        func,
+        hir,
+        types,
+        ctx,
+        &mut calls,
+        str_base,
+        strings,
+        inline_base,
+        inline_blocks,
+        alias_stores,
+        &mut distinct_ctr,
+    )
+    .map_err(|why| name_the_gap(why, func))?;
+    let helpers = helper_pats.iter().enumerate().fold(0u64, |m, (i, pat)| {
+        if text.contains(pat.as_str()) {
+            m | (1u64 << i)
+        } else {
+            m
+        }
+    });
+    Ok((text, calls, helpers))
 }
 
 /// Generate MLIR for all functions, wrapped in `module { … }`.
@@ -1789,6 +1873,18 @@ pub fn emit_module_mlir(
     for (gid, s) in sigs {
         ctx.func_sigs.insert(gid, s);
     }
+    // A C function used as a value: its `extern` declaration gives the signature.
+    for (name, sig) in &registry.fn_sigs {
+        if !sig.is_extern(name) || ctx.func_sigs.contains_key(&sig.gid) {
+            continue;
+        }
+        let params: Option<Vec<String>> =
+            sig.params.iter().map(|t| ty_mlir(t, &ctx).ok()).collect();
+        let ret = ty_mlir(&sig.ret_ty, &ctx).unwrap_or_else(|_| "()".to_string());
+        if let Some(params) = params {
+            ctx.func_sigs.insert(sig.gid, (params, ret));
+        }
+    }
     // Two module-wide numbering schemes are threaded through the per-function emit:
     //
     //  - String literals. Each function's literals are numbered from a running module-wide base, so a
@@ -1840,7 +1936,6 @@ pub fn emit_module_mlir(
         .map(|(name, _)| format!("@{name}("))
         .collect();
 
-    type FnEmission = (String, Vec<(String, Vec<String>, String)>, u64);
     // An inline block's wrapper is named from a module-wide base, so two functions' do not collide.
     let inline_bases: Vec<usize> = {
         let mut bases = Vec::with_capacity(funcs.len());
@@ -1851,36 +1946,26 @@ pub fn emit_module_mlir(
         }
         bases
     };
-    let emit_one =
+    let emit_at =
         |(fi, (func, hir, types)): (usize, &(&Function, &[HirInstruction], &[TypeId]))| {
-            let mut calls = Vec::new();
-            let mut distinct_ctr = distinct_bases[fi];
-            let text = emit_function_mlir(
+            emit_one(
                 func,
                 hir,
                 types,
                 &ctx,
-                &mut calls,
                 str_bases[fi],
                 string_tables.get(fi).copied().unwrap_or(&[]),
                 inline_bases[fi],
                 inline_tables.get(fi).copied().unwrap_or(&[]),
                 alias_tables.get(fi).copied().unwrap_or(&[]),
-                &mut distinct_ctr,
-            )?;
-            let helpers = helper_pats.iter().enumerate().fold(0u64, |m, (i, pat)| {
-                if text.contains(pat.as_str()) {
-                    m | (1u64 << i)
-                } else {
-                    m
-                }
-            });
-            Ok((text, calls, helpers))
+                distinct_bases[fi],
+                &helper_pats,
+            )
         };
     let mut emitted: Vec<Lowered<FnEmission>> = if sched == crate::config::Schedule::Sequential {
-        funcs.iter().enumerate().map(emit_one).collect()
+        funcs.iter().enumerate().map(emit_at).collect()
     } else {
-        funcs.par_iter().enumerate().map(emit_one).collect()
+        funcs.par_iter().enumerate().map(emit_at).collect()
     };
     crate::intern_mode::record(crate::intern_mode::CODEGEN_EMIT, emit_start.elapsed());
 
@@ -1927,10 +2012,15 @@ pub fn emit_module_mlir(
         // Only the strings the code takes the address of become globals: an assert message
         // or a spawn's topology name is written into the op itself.
         let strs = string_tables.get(fi).copied().unwrap_or(&[]);
+        if strs.is_empty() {
+            continue;
+        }
         let text = emission.as_ref().map(|(t, _, _)| t.as_str()).unwrap_or("");
+        // One scan of the text, not one search of it for each string.
+        let named = string_globals_named_in(text);
         for (li, s) in strs.iter().enumerate() {
             let n = str_bases[fi] + li;
-            if text.contains(&format!("@\".str.{n}\"")) {
+            if named.contains(&n) {
                 globals += &emit_string_global(n, s);
             }
         }
@@ -1966,15 +2056,21 @@ pub fn emit_module_mlir(
         } else {
             format!(" -> {ret}")
         };
-        let mark = match registry.fn_sigs.get(name.as_str()) {
-            Some(sig)
-                if crate::codegen::generator::gets_device_pointer(
-                    sig.params.iter().map(peel_wrappers),
-                ) =>
-            {
-                " attributes {vx.gets_device_pointer}"
-            }
-            _ => "",
+        // `vx.c_abi`: `vx-c-abi` passes the struct arguments and results of an `extern` as C does.
+        let sig = registry.fn_sigs.get(name.as_str());
+        let device = sig.is_some_and(|sig| {
+            crate::codegen::generator::gets_device_pointer(sig.params.iter().map(peel_wrappers))
+        });
+        let structs = arg_types
+            .iter()
+            .chain([ret])
+            .any(|t| t.starts_with("!llvm.struct"));
+        let c_abi = structs && sig.is_some_and(|sig| sig.is_extern(name));
+        let mark = match (device, c_abi) {
+            (true, true) => " attributes {vx.c_abi, vx.gets_device_pointer}",
+            (true, false) => " attributes {vx.gets_device_pointer}",
+            (false, true) => " attributes {vx.c_abi}",
+            (false, false) => "",
         };
         decls += &format!(
             "  func.func private {}({}){ret_sig}{mark}\n",
@@ -2021,6 +2117,24 @@ pub fn emit_module_mlir(
         calls.into_par_iter().for_each(drop);
     }
     Ok(module)
+}
+
+/// The numbers `n` of the string globals `@".str.<n>"` that `text` names.
+fn string_globals_named_in(text: &str) -> std::collections::HashSet<usize> {
+    const PREFIX: &str = "@\".str.";
+    let mut named = std::collections::HashSet::new();
+    for (at, _) in text.match_indices(PREFIX) {
+        let rest = &text[at + PREFIX.len()..];
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        // A whole name ends with its closing quote.
+        if digits > 0 && rest.as_bytes().get(digits) == Some(&b'"') {
+            // A number in inline MLIR can be too large for usize.
+            if let Ok(n) = rest[..digits].parse() {
+                named.insert(n);
+            }
+        }
+    }
+    named
 }
 
 /// Emit the module-level `llvm.mlir.global` for a string literal: an internal constant array holding
@@ -2324,6 +2438,10 @@ pub(crate) struct FnEmit<'a> {
     /// its own alias-scope `distinct[]` id and its disjoint-sibling ids. Numbered from the
     /// module-global counter, so scopes stay distinct across functions.
     pub(crate) alias_scope_of: HashMap<usize, (u32, Vec<u32>)>,
+    /// The `?n` multiple-of assume marks of each open device region: one `(start, end, arg)`
+    /// per parameter assumed, positions into `body`, pushed at `Spawn` and consumed at
+    /// `SpawnEnd`, which prunes the marks for parameters the region body never reads.
+    pub(crate) mult_of_marks: Vec<Vec<(usize, usize, String)>>,
     /// Callees this function reaches, collected so the module can declare them.
     pub(crate) calls: &'a mut Vec<(String, Vec<String>, String)>,
     /// The SSA name each register carries.
@@ -2390,6 +2508,11 @@ pub(crate) struct FnEmit<'a> {
     /// The memref type a *tensor slot* holds (a `memref<memref<..>>` alloca), for a tensor local
     /// given a new value in a branch.
     pub(crate) tslot_of: Vec<Option<String>>,
+    /// A slot that holds a `<N x T>` local: a rank-0 memref of the vector type.
+    pub(crate) vslot_of: Vec<Option<VectorTy>>,
+    /// A slot that holds a `<N x T>` local whose address `&v` gives: an `llvm.alloca` of the
+    /// vector, so `Store`/`SlotLoad` use `llvm.store`/`llvm.load`.
+    pub(crate) vpslot_of: Vec<Option<VectorTy>>,
     /// The function body's MLIR text, appended to as the walk proceeds.
     /// The function's entry block, for allocations that must happen once.
     ///
@@ -2414,7 +2537,8 @@ pub(crate) struct FnEmit<'a> {
     /// stamp the `topology` attribute, and where in `body` its op begins, so a region with a
     /// value can be given its result name when the value is known. Empty outside a spawn.
     /// The third field is the spawn's name index, as its `imm` carries it.
-    pub(crate) spawn_stack: Vec<(i64, usize, u64)>,
+    /// The fourth field is max_registers (maxnreg).
+    pub(crate) spawn_stack: Vec<(i64, usize, u64, u64)>,
     /// For each open `vx.spawn`, where its stack slots go: the end of the slots in its first
     /// block for a region with `across` loops, and `None` for another region.
     pub(crate) region_slots: Vec<Option<usize>>,
@@ -2500,7 +2624,7 @@ impl<'a> FnEmit<'a> {
             // lifted out of it stops being the kernel's own scratch and becomes
             // a value defined above it -- which outlining captures and passes
             // in, handing a device kernel a host stack pointer. Those stay.
-            Some((t, _, _)) if *t != 0 => self.body += text,
+            Some((t, ..)) if *t != 0 => self.body += text,
             // A host region is inlined where it was written, so its slots
             // belong to the enclosing function like any other.
             _ => self.entry += text,
@@ -2641,6 +2765,8 @@ impl<'a> FnEmit<'a> {
             Opcode::Matmul => self.op_matmul(idx, ins),
             Opcode::MatmulInto => self.op_matmul_into(idx, ins),
             Opcode::ElementwiseInto => self.op_elementwise_into(ins),
+            Opcode::VectorSplat => self.op_vector_splat(idx, ins),
+            Opcode::VectorInsert => self.op_vector_insert(idx, ins),
             // Store into a tensor place (no result). A scalar-element place (an `imm = 1`
             // `TensorIndex`) → `memref.store`; a row/sub-view place (an `imm = 0` `TensorIndex`, a row
             // memref in `mem_of`) takes an elementwise vector value → `vector.store`.
@@ -2655,7 +2781,7 @@ impl<'a> FnEmit<'a> {
             // into VMEM/TMEM, and they are dropped otherwise.
             Opcode::Transfer => self.op_transfer(idx, ins),
             // Print a value (no result). A tensor is `memref.cast`'d to an unranked memref and passed
-            // to the `printMemref*` runtime helper; a scalar goes to `print_*`. These are the same
+            // to the `printMemref*` runtime helper; a scalar goes to `vx_print_*`. These are the same
             // helpers the AST path calls; `emit_module_mlir` prepends their `private` declarations.
             Opcode::Print => self.op_print(idx, ins),
             // Open a `vx.spawn` region (generic form). The op is inline in the enclosing block, which
@@ -2668,6 +2794,7 @@ impl<'a> FnEmit<'a> {
             // terminator already ended it), stamp the `topology` attribute, and resume emitting into
             // the enclosing block (which the spawn op did not terminate).
             Opcode::SpawnEnd => self.op_spawn_end(idx, ins),
+            Opcode::TaskTakes => self.op_task_takes(ins),
             Opcode::TasksWait => {
                 let join = if ins.imm == 1 { " {join}" } else { "" };
                 self.body += &format!("  \"vx.tasks_wait\"(){join} : () -> ()\n");
@@ -2711,7 +2838,7 @@ impl<'a> FnEmit<'a> {
                 Ok(())
             }
             // Print a string literal (no result): take the address of the module-level global emitted
-            // for this string (`@".str.<n>"`, `n = str_base + imm`) and call the `@print_str` runtime
+            // for this string (`@".str.<n>"`, `n = str_base + imm`) and call the `@vx_print_str` runtime
             // helper. `emit_module_mlir` emits the global's bytes and the helper's `private` decl.
             // Conditional abort -- `assert`, and `abort()` with a constant-false condition.
             // `cf.assert` rather than a hand-written branch onto a call, because MLIR lowers it
@@ -2902,6 +3029,7 @@ pub fn emit_function_mlir(
         ret_slot,
         arg_offset,
         alias_scope_of,
+        mult_of_marks: Vec::new(),
         calls,
         names: vec![String::new(); hir.len()],
         etypes: vec![None; hir.len()],
@@ -2915,6 +3043,8 @@ pub fn emit_function_mlir(
         pslot_of: vec![false; hir.len()],
         sslot_of: vec![None; hir.len()],
         tslot_of: vec![None; hir.len()],
+        vslot_of: vec![None; hir.len()],
+        vpslot_of: vec![None; hir.len()],
         entry: String::new(),
         body: String::new(),
         terminated: false,
@@ -2943,6 +3073,7 @@ pub fn emit_function_mlir(
     em.entry += &valid_pointer_assumes(func, &valid, arg_offset);
 
     for (idx, ins) in hir.iter().enumerate() {
+        // Any gap here is named by `emit_one`, which wraps the whole emit of this function.
         em.step(idx, ins)?;
     }
 
@@ -2973,14 +3104,23 @@ pub fn emit_function_mlir(
         Some(t) => format!(" -> {t}"),
         None => String::new(),
     };
-    // A function declared `-> !` is `noreturn` to LLVM. An `extern fn` stays exported:
-    // `vx-hide-program-symbols` skips a function with `vx.pub`.
+    // A function declared `-> !` is `noreturn` to LLVM. A call to it runs at most once, so it is
+    // also `cold` and `noinline`: a small function that calls it stays small enough to inline.
+    // An `extern fn` stays exported: `vx-hide-program-symbols` skips a function with `vx.pub`.
     let mut attrs = Vec::new();
     if crate::syntax::is_never_ty(&func.return_type) {
-        attrs.push("passthrough = [\"noreturn\"]".to_string());
+        attrs.push("passthrough = [\"noreturn\", \"cold\", \"noinline\"]".to_string());
     }
     if func.exported {
         attrs.push("vx.pub".to_string());
+        // `vx-c-abi` takes the struct parameters and result as a C caller passes them.
+        let structs = params
+            .iter()
+            .chain(&ret_mlir)
+            .any(|p| p.contains("!llvm.struct"));
+        if structs {
+            attrs.push("vx.c_abi".to_string());
+        }
     }
     // A function that holds a `spawn` keeps the Vx name and type of each parameter, so the
     // compiler can describe the parameters of a GPU kernel that `--emit-ptx` writes.
@@ -3021,6 +3161,20 @@ mod tests {
     use crate::hir::flatten::lower_function_to_hir;
     use crate::session::{GlobalSession, LocalWorkerState};
     use std::sync::Arc;
+
+    /// Only a whole name `@".str.<n>"` counts, with all of its digits and its closing quote.
+    /// The scan ignores numbers too large for usize.
+    #[test]
+    fn string_globals_named_in_reads_whole_names() {
+        let text = r#"@".str.99999999999999999999999"
+%a = llvm.mlir.addressof @".str.12" : !llvm.ptr
+%b = llvm.mlir.addressof @".str.3" : !llvm.ptr
+%c = llvm.mlir.addressof @".str.3" : !llvm.ptr
+@".str." @".str.x" @".str.7"#;
+        let mut named: Vec<usize> = string_globals_named_in(text).into_iter().collect();
+        named.sort();
+        assert_eq!(named, vec![3, 12]);
+    }
 
     /// The prefix for an `mlir!` block's function grows until no function starts with it.
     #[test]
@@ -3252,6 +3406,75 @@ mod tests {
         mlir
     }
 
+    /// A gap found while walking a function's instructions names the function it was found in.
+    ///
+    /// No corpus program reaches a gap: one that did would be an emitter bug, and the corpus
+    /// sweep fails if the flat path declines anything. So the only way to check the walk is to
+    /// hand it a stream it cannot carry. The stream is a field store whose slot nothing
+    /// allocated, which the emitter bails on at its first instruction.
+    #[test]
+    fn a_gap_names_the_function_it_was_found_in() {
+        use crate::bytecode::{Register, TypeIdx};
+        let f = parse_fn("fn check_token() -> i32 { return 0; }");
+        let code = [
+            HirInstruction::new(Opcode::FieldStore, Register(0), Register(0), TypeIdx(0), 0),
+            HirInstruction::new(Opcode::Ret, Register(0), Register(0), TypeIdx(0), 0),
+        ];
+        let types = [scalar_gid(&ElementType::I32)];
+        let decline = emit_one(
+            &f,
+            &code,
+            &types,
+            &EmitCtx::default(),
+            0,
+            &[],
+            0,
+            &[],
+            &[],
+            1,
+            &[],
+        )
+        .expect_err("a field store into a slot nothing allocated has no lowering");
+        let message = decline.to_string();
+        assert!(
+            message.ends_with("in function 'check_token'"),
+            "the gap must name the function the program has, not only the emitter's line: \
+             {message}"
+        );
+    }
+
+    /// A gap found while spelling a function's signature names the function too.
+    ///
+    /// A signature a real program can build is one the module's own registry can spell, so the
+    /// context here is made by hand: it knows the name `Pair` but holds no layout under the GID
+    /// that name maps to. The return type then reaches the signature path's own bail-out. The
+    /// function has no instructions, so the gap can only be the signature's -- a body gap cannot
+    /// happen in an empty stream.
+    #[test]
+    fn a_gap_in_the_signature_names_the_function_it_was_found_in() {
+        let f = parse_fn("fn check_token() -> Pair { }");
+        let missing = TypeId::new(1, 1, 0, 0);
+        let mut ctx = EmitCtx {
+            identities: Arc::new(crate::layout::identity::AggregateIdentities::new([(
+                missing,
+                "Pair".into(),
+            )])),
+            ..EmitCtx::default()
+        };
+        ctx.agg_names.insert("Pair".into(), missing);
+        let decline = emit_one(&f, &[], &[], &ctx, 0, &[], 0, &[], &[], 1, &[])
+            .expect_err("a return type with no layout in the context has no MLIR spelling");
+        let message = decline.to_string();
+        assert!(
+            message.starts_with("an emitter gap at src/codegen/flat.rs:"),
+            "the gap must be the one the signature path raises, not a body gap: {message}"
+        );
+        assert!(
+            message.ends_with("in function 'check_token'"),
+            "a gap found in the signature must name the function as a body gap does: {message}"
+        );
+    }
+
     fn emit_module_with_layouts(
         src: &str,
         change_layouts: impl FnOnce(&mut Vec<crate::layout::GeneratedAggregateLayout>),
@@ -3460,6 +3683,7 @@ mod tests {
             field_pointee: vec![None; 5],
             field_agg: vec![None; 5],
             variant_payloads: vec![],
+            null_variant: None,
         }
     }
 
@@ -3785,6 +4009,7 @@ mod tests {
                 })
                 .collect(),
             variant_payloads: vec![],
+            null_variant: None,
         };
         (registry, layout)
     }
@@ -4226,6 +4451,7 @@ mod tests {
                 pointer_target_id: None,
             }],
             variant_payloads: vec![],
+            null_variant: None,
         };
         let mut ctx = EmitCtx::from_registry(&registry, crate::config::Schedule::Sequential);
         // Model a nominal layout that becomes complete only during function lowering.
@@ -4635,7 +4861,7 @@ mod tests {
     #[test]
     fn emits_verifiable_affine_for_loop() {
         // A signed range that nothing leaves is an `affine.for`. The bound `n` is cast to `index`
-        // before the loop, and the loop variable is cast back to `i32`.
+        // before the loop, and the loop variable becomes an i32 without signed overflow.
         let mlir = emit_and_verify(
             "fn sum(n: i32) -> i32 { let mut s = 0; for i in 0..n { s = s + i; } return s; }",
         );
@@ -4644,7 +4870,7 @@ mod tests {
             "{mlir}"
         );
         assert!(mlir.contains("affine.for "), "{mlir}");
-        assert!(mlir.contains(" : index to i32"), "{mlir}");
+        assert!(mlir.contains("overflow<nsw> : i64 to i32"), "{mlir}");
         assert!(!mlir.contains("cf.cond_br "), "{mlir}");
         assert!(!mlir.contains("scf.execute_region"), "{mlir}");
     }
