@@ -10,18 +10,10 @@
 //
 //===----------------------------------------------------------------------===//
 use super::*;
+use melior::ir::r#type::{MemRefType, ShapedTypeLike, TypeLike};
 
 use crate::codegen::lower::{LowerError, LowerToMelior};
 use crate::syntax;
-
-/// Extract the quoted identifier from an LLVM named-struct MLIR type string, e.g.
-/// `!llvm.struct<"Closure_1", ()>` -> `Closure_1`. Returns `None` for anonymous structs or
-/// non-struct types. Used to recognize closure-env vs nominal-closure structs during coercion.
-fn parse_llvm_struct_name(ty_str: &str) -> Option<String> {
-    let rest = ty_str.strip_prefix("!llvm.struct<\"")?;
-    let end = rest.find('"')?;
-    Some(rest[..end].to_string())
-}
 
 type AstLocals = Vec<(crate::symbol::Symbol, Option<syntax::Type>)>;
 
@@ -350,9 +342,25 @@ pub(crate) fn returns_through_slot(ty_text: &str) -> bool {
 /// The element of `ty` when `ty` is a memref of one value, such as `memref<f64>`,
 /// `memref<vector<4xf64>>` or `memref<memref<f64>>`. The slot of a local is one.
 pub(crate) fn one_value_memref_element(ty: Type<'_>) -> Option<Type<'_>> {
-    use melior::ir::r#type::{MemRefType, ShapedTypeLike};
     let memref = MemRefType::try_from(ty).ok()?;
     (memref.rank() == 0).then(|| memref.element())
+}
+
+/// Whether `ty` is a memref, with a rank (`memref<4xf32>`) or without one (`memref<*xf32>`).
+pub(crate) fn is_any_memref(ty: Type<'_>) -> bool {
+    ty.is_mem_ref() || ty.is_unranked_mem_ref()
+}
+
+/// The name of an LLVM struct that has one, such as `Closure_1` in
+/// `!llvm.struct<"Closure_1", (ptr)>`. `None` for a struct with no name, and for any other type.
+pub(crate) fn llvm_struct_name(ty: Type<'_>) -> Option<String> {
+    if !ty.is_llvm_struct_type() || unsafe { mlir_sys::mlirLLVMStructTypeIsLiteral(ty.to_raw()) } {
+        return None;
+    }
+    let name = unsafe {
+        melior::StringRef::from_raw(mlir_sys::mlirLLVMStructTypeGetIdentifier(ty.to_raw()))
+    };
+    name.as_str().ok().map(str::to_string)
 }
 
 /// The width in bits of a scalar MLIR type, so `i8` gives 8. `None` for anything with no
@@ -561,13 +569,9 @@ impl<'c> MeliorGenerator<'c> {
     /// `ret_ty`, `memref<memref<A>>`, holds. A cell on the callee's stack would be gone once it
     /// returns, so the caller makes a cell of its own for the descriptor.
     pub(crate) fn reference_result_ty(&self, ret_ty: Type<'c>) -> Type<'c> {
-        let text = ret_ty.to_string();
-        let inner = text
-            .strip_prefix("memref<")
-            .and_then(|t| t.strip_suffix('>'))
-            .filter(|t| t.starts_with("memref<"))
-            .unwrap_or_else(|| panic!("a reference to a tensor is a cell, not {text}"));
-        Type::parse(self.context, inner).expect("the descriptor type of a cell parses")
+        one_value_memref_element(ret_ty)
+            .filter(|inner| is_any_memref(*inner))
+            .unwrap_or_else(|| panic!("a reference to a tensor is a cell, not {ret_ty}"))
     }
 
     /// Whether a call to `name` passes a buffer for the result. A reference names a tensor that
@@ -577,13 +581,9 @@ impl<'c> MeliorGenerator<'c> {
     }
 
     pub fn is_memref(&self, ty: &Type<'c>) -> bool {
-        let ty_str = ty.to_string();
-        ty_str.starts_with("memref<")
+        is_any_memref(*ty)
     }
 
-    /// A rank-0 `memref` over a single scalar (`memref<i32>`), which is how a mutable scalar
-    /// local's storage and a borrow of one are both spelled. Ranked memrefs (`memref<4xf32>`)
-    /// and nested ones (`memref<memref<i32>>`) are different shapes and are excluded.
     /// Whether the innermost `spawn` region runs on a `spirv64` topology.
     pub(crate) fn in_spirv_region(&self) -> bool {
         self.spawn_arches
@@ -598,8 +598,7 @@ impl<'c> MeliorGenerator<'c> {
     /// Whether `ty` is the slot of a local that holds a value, not a reference: a memref of one
     /// value that is not a memref, such as `memref<f64>` or `memref<vector<4xf64>>`.
     pub fn is_scalar_memref(&self, ty: &Type<'c>) -> bool {
-        use melior::ir::r#type::TypeLike;
-        one_value_memref_element(*ty).is_some_and(|elem| !elem.is_mem_ref())
+        one_value_memref_element(*ty).is_some_and(|elem| !is_any_memref(elem))
     }
 
     /// Adapt a closure-literal environment struct (`Closure_N`, the by-value capture record) to a
@@ -616,15 +615,13 @@ impl<'c> MeliorGenerator<'c> {
         env_ty: Type<'c>,
         target_ty: Type<'c>,
     ) -> Result<Option<Value<'c, 'c>>, crate::codegen::lower::LowerError> {
-        let env_str = env_ty.to_string();
-        let target_str = target_ty.to_string();
         // Source must be a generated closure-env struct; target a nominal ClosureK (digit after
         // "Closure"). Both are `!llvm.struct<"NAME", (...)>`.
-        let env_name = match parse_llvm_struct_name(&env_str) {
+        let env_name = match llvm_struct_name(env_ty) {
             Some(n) if n.starts_with("Closure_") => n,
             _ => return Ok(None),
         };
-        let is_nominal_closure = parse_llvm_struct_name(&target_str)
+        let is_nominal_closure = llvm_struct_name(target_ty)
             .map(|n| {
                 n.starts_with("Closure")
                     && n[7..].chars().next().is_some_and(|c| c.is_ascii_digit())
@@ -731,18 +728,13 @@ impl<'c> MeliorGenerator<'c> {
         // rather than emitting an invalid f32->memref bitcast. Handles static,
         // identity-layout memrefs whose element type matches the scalar. See #148.
         if self.is_memref(&to_ty) && !self.is_memref(&from_ty) {
-            let to_str = to_ty.to_string();
-            let el = to_str
-                .trim_start_matches("memref<")
-                .split('x')
-                .next_back()
-                .unwrap_or("")
-                .trim_end_matches('>');
-            if to_str.starts_with("memref<")
-                && !to_str.contains('?')
-                && !to_str.contains('*')
-                && el == from_ty.to_string()
-            {
+            let fills = MemRefType::try_from(to_ty).is_ok_and(|m| {
+                m.has_static_shape()
+                    && m.memory_space().is_none()
+                    && m.affine_map().is_identity()
+                    && m.element() == from_ty
+            });
+            if fills {
                 let alloc_op =
                     melior::ir::operation::OperationBuilder::new("memref.alloc", self.loc())
                         .add_attributes(&[(
@@ -1537,7 +1529,7 @@ impl<'c> MeliorGenerator<'c> {
                  aggregate is not modelled (#643)"
             );
             let mut actual_ret_tys = Vec::new();
-            if ret_ty.to_string() != "none" {
+            if !ret_ty.is_none() {
                 actual_ret_tys.push(*ret_ty);
             }
 
@@ -1568,7 +1560,7 @@ impl<'c> MeliorGenerator<'c> {
             if arg_tys
                 .iter()
                 .chain(&actual_ret_tys)
-                .any(|t| t.to_string().starts_with("!llvm.struct"))
+                .any(|t| t.is_llvm_struct_type())
             {
                 builder = builder.add_attributes(&[(
                     melior::ir::Identifier::new(self.context, "vx.c_abi"),
@@ -1675,7 +1667,7 @@ impl<'c> MeliorGenerator<'c> {
         let slot_args = arg_tys.len() - declared_tys.len();
 
         let mut actual_ret_tys = Vec::new();
-        if let Some(rt) = abi_ret.filter(|rt| rt.to_string() != "none") {
+        if let Some(rt) = abi_ret.filter(|rt| !rt.is_none()) {
             actual_ret_tys.push(rt);
         }
         let func_type =
@@ -1720,7 +1712,7 @@ impl<'c> MeliorGenerator<'c> {
             let arg_ty = arg_tys[i + slot_args];
             // A borrowed struct needs one address for all its borrows, as a local does.
             // Without a slot, each `&x` copied `x` to a new place.
-            if self.address_taken.contains(name) && arg_ty.to_string().contains("!llvm.struct") {
+            if self.address_taken.contains(name) && arg_ty.is_llvm_struct_type() {
                 let slot = self.emit_param_slot(arg_val, arg_ty, &current_block)?;
                 self.env.insert(name.to_string().into(), (slot, arg_ty));
                 self.allocs.insert(name.to_string());
@@ -1922,7 +1914,7 @@ impl<'c> MeliorGenerator<'c> {
             if arg_tys
                 .iter()
                 .chain(&actual_ret_tys)
-                .any(|t| t.to_string().starts_with("!llvm.struct"))
+                .any(|t| t.is_llvm_struct_type())
             {
                 func_attributes.push((
                     melior::ir::Identifier::new(self.context, "vx.c_abi"),
@@ -3666,8 +3658,7 @@ impl<'c> MeliorGenerator<'c> {
         self.is_lvalue_context = prev_lvalue;
         let (idx_val, _, block) = lowered.ok()?;
 
-        let idx_ty_str = idx_val.r#type().to_string();
-        let actual_idx = if idx_ty_str != "index" {
+        let actual_idx = if !idx_val.r#type().is_index() {
             let cast_op =
                 melior::ir::operation::OperationBuilder::new(self.index_cast_of(idx), self.loc())
                     .add_operands(&[idx_val])
