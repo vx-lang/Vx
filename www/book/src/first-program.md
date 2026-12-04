@@ -54,6 +54,10 @@ vxc --action emit-exe hello.vx -o hello
 ./hello
 ```
 
+This line is enough for a program that prints numbers and text. A program that prints a tensor
+also needs two MLIR libraries, and a program with `spawn on` needs the dispatch library.
+[Linking an object file into an executable](linking.md) gives the full link line. `vxc --run` does
+the link step for you.
 The program runs without `vxc`, on the machine that built it. It is not yet a program that you
 can copy to another machine:
 
