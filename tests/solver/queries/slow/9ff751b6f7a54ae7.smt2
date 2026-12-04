@@ -1,5 +1,5 @@
 (set-info :status unsat)
-(set-option :rlimit 146)
+(set-option :rlimit 46)
 (set-logic QF_LIA)
 (declare-const |$old_3| Int)
 (assert (<= (- 9223372036854775808) |$old_3| (- 9223372036854775808 1)))

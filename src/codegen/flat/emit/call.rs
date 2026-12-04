@@ -11,7 +11,10 @@ impl FnEmit<'_> {
     /// aggregate slot passed by reference.
     pub(super) fn is_pointer_value(&self, r: usize) -> Lowered<bool> {
         Ok(*self.ptr_of.get(r).ok_or(crate::emitter_gap!())?
-            || self.pslot_of.get(r).copied().unwrap_or(false)
+            || matches!(
+                self.slot_of.get(r),
+                Some(Some(Slot::Alloca(SlotValue::Pointer)))
+            )
             || self.agg_of.get(r).copied().flatten().is_some())
     }
 

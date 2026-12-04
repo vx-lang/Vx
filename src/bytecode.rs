@@ -372,6 +372,10 @@ pub enum Opcode {
     /// `v[i] = x` on a vector: the vector `operand1` with lane `imm` replaced by the scalar
     /// `operand2`.
     VectorInsert = 89,
+    /// At the start of a task: the task takes the value in the slot `operand1` at its `spawn`,
+    /// because it moves or copies the variable. The task then works on a slot of its own. It
+    /// never reads the slot outside, which the code around the task can use for a new value.
+    TaskTakes = 90,
 }
 
 /// The `imm` of an `ElementwiseInto` that writes `op` of its operands into `dst`.
@@ -619,6 +623,9 @@ impl Opcode {
             85 => TensorCast,
             86 => TensorRange,
             87 => ElementwiseInto,
+            88 => VectorSplat,
+            89 => VectorInsert,
+            90 => TaskTakes,
             8 => Call,
             9 => Ret,
             10 => Matmul,
@@ -746,6 +753,11 @@ pub const IMM_PARALLEL_BOUND: u64 = 4;
 /// no bound tag: on the host a block's thread loops run serially inside one worker, which is the
 /// schedule the erased barriers already assume.
 pub const IMM_BLOCK_BOUND: u64 = 5;
+
+/// `imm` tag on the `Alloca` of a scalar or a vector whose address the code takes (`&x`). Its
+/// slot is an `llvm.alloca`, so `&x` is a `!llvm.ptr`. The `Alloca` of a struct holds its size in
+/// `imm` instead.
+pub const IMM_ADDRESS_TAKEN: u64 = 1;
 
 #[cfg(test)]
 mod enum_payload_tests {

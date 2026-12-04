@@ -63,6 +63,9 @@ another target, a struct by value in an `extern` signature is an error.
 Because Vx follows the platform convention, calling a C library function or
 being called from C requires no shims as long as the declared signature matches.
 
+A program gets each `extern fn` of a library that it imports, through its `.vxlib` or from
+source. It also gets one that no Vx function calls, because C code in the program can call it.
+
 A tensor cannot appear in an `extern` signature (E3022): its descriptor expands to
 seven C arguments no C source writes. A C library that takes a device buffer takes
 it as a plain pointer, and that is what a pointer into device memory becomes at the

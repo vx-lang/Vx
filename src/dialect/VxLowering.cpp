@@ -29,6 +29,7 @@
 #include "mlir/Dialect/Linalg/Transforms/Transforms.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/MemRef/Transforms/Transforms.h"
 #include "mlir/Dialect/NVGPU/IR/NVGPUDialect.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/UB/IR/UBOps.h"
@@ -42,6 +43,7 @@
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/InitAllPasses.h"
 #include "mlir/Interfaces/CallInterfaces.h"
+#include "mlir/Interfaces/FunctionInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Pass/PassRegistry.h"
@@ -94,6 +96,7 @@
 #include "llvm/Transforms/Utils/LoopUtils.h"
 
 #include <atomic>
+#include <optional>
 #include <set>
 
 using namespace mlir;
@@ -4389,18 +4392,20 @@ static void expandLaneMatmulOnHost(OpBuilder &b, vx::LaneMatmulOp op) {
 /// `l`, `l + 32` and so on, in row order. The subgroup barrier after the op
 /// makes the elements visible to the other lanes.
 static void expandLaneMatmulOnDevice(OpBuilder &b, vx::LaneMatmulOp op) {
-  assert(op.getSubgroup() &&
-         "the checker allows a lane matmul only in the code "
-         "of a subgroup");
   Location loc = op.getLoc();
   Value lanes = b.create<arith::ConstantIndexOp>(loc, 32);
   Value tid =
       b.create<gpu::ThreadIdOp>(loc, b.getIndexType(), gpu::Dimension::x);
-  Value lane = b.create<arith::RemUIOp>(loc, tid, lanes);
+  Value lb = b.create<arith::RemUIOp>(loc, tid, lanes);
+  Value step = lanes;
+  if (!op.getSubgroup()) {
+    lb = tid;
+    step = b.create<gpu::BlockDimOp>(loc, b.getIndexType(), gpu::Dimension::x);
+  }
   Value cols = b.create<memref::DimOp>(loc, op.getAcc(), 1);
   Value all = b.create<arith::MulIOp>(
       loc, b.create<memref::DimOp>(loc, op.getAcc(), 0), cols);
-  b.create<scf::ForOp>(loc, lane, all, lanes, ValueRange{},
+  b.create<scf::ForOp>(loc, lb, all, step, ValueRange{},
                        [&](OpBuilder &nb, Location l, Value e, ValueRange) {
                          Value i = nb.create<arith::DivUIOp>(l, e, cols);
                          Value j = nb.create<arith::RemUIOp>(l, e, cols);
@@ -4680,6 +4685,11 @@ static void expandLaneMatmulScaledWithMma(OpBuilder &b,
   bar->setAttr("subgroup", b.getUnitAttr());
 }
 
+struct Wgmma {
+  std::string kind;
+  int64_t kStep;
+};
+
 /// The block-scaled `tcgen05.mma` of a scaled lane matmul: its kind, the number
 /// of scales of a row or column in one step of 64 values of k, the values of k
 /// that share one scale, and the instruction descriptor.
@@ -4745,6 +4755,327 @@ static std::optional<Tcgen05Mma> tcgen05MmaFor(vx::LaneMatmulScaledOp op,
   if (isa<Float8E8M0FNUType>(scale) && block == 32)
     return Tcgen05Mma{"mxf4.block_scale.scale_vec::2X", 2, 32, idesc(1)};
   return std::nullopt;
+}
+
+/// The `wgmma.mma_async` that `chip` has for `op`, if any: `sm_90a`. It is off
+/// unless `VX_WGMMA=1`, because no such kernel of Vx has run on a GPU yet.
+/// `acc` has 128 rows and N columns, N a multiple of 8 up to 256. `lhs` and
+/// `rhs` are `f16`, `bf16`, `f8e4m3` or `f8e5m2` matrices, and k is a multiple
+/// of 16 for the first two and of 32 for the last two.
+static std::optional<Wgmma> wgmmaFor(vx::LaneMatmulOp op, StringRef chip) {
+  const char *on = ::getenv("VX_WGMMA");
+  if (!on || StringRef(on) != "1")
+    return std::nullopt;
+  if (chipNumber(chip) != 90 || !chip.ends_with("a"))
+    return std::nullopt;
+  if (op.getSubgroup() || op.getSerial() || op.getLanes() != 128)
+    return std::nullopt;
+  for (Value v : op->getOperands())
+    if (!cast<MemRefType>(v.getType()).hasStaticShape())
+      return std::nullopt;
+  auto acc = cast<MemRefType>(op.getAcc().getType());
+  auto lhs = cast<MemRefType>(op.getLhs().getType());
+  auto rhs = cast<MemRefType>(op.getRhs().getType());
+  int64_t m = acc.getDimSize(0), n = acc.getDimSize(1);
+  int64_t k = lhs.getDimSize(1);
+  if (m != 128 || n % 8 || n > 256 || rhs.getDimSize(0) != k ||
+      rhs.getDimSize(1) != n)
+    return std::nullopt;
+  Type elem = lhs.getElementType();
+  if (elem != rhs.getElementType())
+    return std::nullopt;
+  std::string suffix;
+  int64_t kStep;
+  if (isa<Float16Type>(elem)) {
+    suffix = "f16.f16";
+    kStep = 16;
+  } else if (isa<BFloat16Type>(elem)) {
+    suffix = "bf16.bf16";
+    kStep = 16;
+  } else if (isa<Float8E4M3FNType>(elem)) {
+    suffix = "e4m3.e4m3";
+    kStep = 32;
+  } else if (isa<Float8E5M2Type>(elem)) {
+    suffix = "e5m2.e5m2";
+    kStep = 32;
+  } else {
+    return std::nullopt;
+  }
+  if (k % kStep)
+    return std::nullopt;
+  return Wgmma{"m64n" + std::to_string(n) + "k" + std::to_string(kStep) +
+                   ".row.col.f32." + suffix,
+               kStep};
+}
+
+static void expandLaneMatmulWithWgmma(OpBuilder &b, vx::LaneMatmulOp op,
+                                      const Wgmma &mma) {
+  Location loc = op.getLoc();
+  MLIRContext *ctx = b.getContext();
+  Type i8 = b.getI8Type(), i64 = b.getI64Type(), f32 = b.getF32Type();
+  auto acc = cast<MemRefType>(op.getAcc().getType());
+  int64_t m = acc.getDimSize(0), n = acc.getDimSize(1);
+  int64_t k = cast<MemRefType>(op.getLhs().getType()).getDimSize(1);
+  int64_t steps = k / mma.kStep;
+  // A 128-byte row of the tile holds `kRow` values of k, 8 rows to a 1024-byte
+  // block, and the 128-byte swizzle: chunk c of row r goes to chunk c ^ (r %
+  // 8). `groups` is the number of rows of k, and `perRow` the number of k
+  // steps of one instruction in one row. A step of k is `kStep` values, 32
+  // bytes for both f16 and fp8, so a row holds four steps either way.
+  Type elem = cast<MemRefType>(op.getLhs().getType()).getElementType();
+  int64_t elemBytes = elem.getIntOrFloatBitWidth() / 8;
+  int64_t kRow = 128 / elemBytes;
+  int64_t groups = (k + kRow - 1) / kRow;
+  int64_t perRow = kRow / mma.kStep;
+  auto index = [&](int64_t v) -> Value {
+    return b.create<arith::ConstantIndexOp>(loc, v);
+  };
+  auto ptx = [&](OpBuilder &nb, Location l, StringRef text,
+                 StringRef constraints, ValueRange operands) {
+    lanePtx(nb, l, text, constraints, operands);
+  };
+
+  auto func = op->getParentOfType<gpu::GPUFuncOp>();
+  OpBuilder entry(&func.getBody().front(), func.getBody().front().begin());
+  auto shared = [&](int64_t count, Type elem, int64_t align) -> Value {
+    return entry.create<memref::AllocaOp>(
+        loc,
+        MemRefType::get({count}, elem, MemRefLayoutAttrInterface{},
+                        entry.getI64IntegerAttr(3)),
+        entry.getI64IntegerAttr(align));
+  };
+
+  int64_t lhsBytes = groups * m * 128, rhsBytes = groups * n * 128;
+  Value lhsCopy = shared(lhsBytes, i8, 1024);
+  Value rhsCopy = shared(rhsBytes, i8, 1024);
+
+  Value tid =
+      b.create<gpu::ThreadIdOp>(loc, b.getIndexType(), gpu::Dimension::x);
+  Value warp = b.create<arith::DivUIOp>(loc, tid, index(32));
+  Value lane = b.create<arith::RemUIOp>(loc, tid, index(32));
+
+  // A byte past the end of k holds zero.
+  Type elemInt = b.getIntegerType(elemBytes * 8);
+  Value elemZero =
+      b.create<arith::ConstantOp>(loc, elem, b.getFloatAttr(elem, 0.0));
+
+  // Copy one byte of the tile into the swizzled row of shared memory: byte b
+  // of row r is byte `b % elemBytes` of the value of k `b / elemBytes`.
+  auto copyTile =
+      [&](Value copy, int64_t rows,
+          function_ref<Value(OpBuilder &, Location, Value, Value)> at) {
+        int64_t bytes = groups * rows * 128;
+        b.create<scf::ForOp>(
+            loc, tid, index(bytes), index(128), ValueRange{},
+            [&](OpBuilder &nb, Location l, Value e, ValueRange) {
+              Value group = nb.create<arith::DivUIOp>(l, e, index(rows * 128));
+              Value rest = nb.create<arith::RemUIOp>(l, e, index(rows * 128));
+              Value r = nb.create<arith::DivUIOp>(l, rest, index(128));
+              Value byte = nb.create<arith::RemUIOp>(l, rest, index(128));
+              Value kk = nb.create<arith::AddIOp>(
+                  l, nb.create<arith::MulIOp>(l, group, index(128 / elemBytes)),
+                  nb.create<arith::DivUIOp>(l, byte, index(elemBytes)));
+              Value inside = nb.create<arith::CmpIOp>(
+                  l, arith::CmpIPredicate::ult, kk, index(k));
+              Value safe = nb.create<arith::SelectOp>(l, inside, kk, index(0));
+              Value v = nb.create<arith::SelectOp>(
+                  l, inside, at(nb, l, r, safe), elemZero);
+              Value bits = nb.create<arith::BitcastOp>(l, elemInt, v);
+              Value out;
+              if (elemBytes == 1) {
+                out = bits;
+              } else {
+                Value low = nb.create<arith::TruncIOp>(
+                    l, i8,
+                    nb.create<arith::AndIOp>(
+                        l, bits,
+                        nb.create<arith::ConstantIntOp>(l, elemInt, 0xFF)));
+                Value high = nb.create<arith::TruncIOp>(
+                    l, i8,
+                    nb.create<arith::ShRUIOp>(
+                        l, bits,
+                        nb.create<arith::ConstantIntOp>(l, elemInt, 8)));
+                Value isLow = nb.create<arith::CmpIOp>(
+                    l, arith::CmpIPredicate::eq,
+                    nb.create<arith::RemUIOp>(l, byte, index(elemBytes)),
+                    index(0));
+                out = nb.create<arith::SelectOp>(l, isLow, low, high);
+              }
+              // The 128-byte swizzle: chunk c of row r goes to chunk c ^ (r %
+              // 8).
+              Value chunk = nb.create<arith::XOrIOp>(
+                  l, nb.create<arith::DivUIOp>(l, byte, index(16)),
+                  nb.create<arith::RemUIOp>(l, r, index(8)));
+              Value place = nb.create<arith::AddIOp>(
+                  l,
+                  nb.create<arith::AddIOp>(
+                      l, nb.create<arith::MulIOp>(l, group, index(rows * 128)),
+                      nb.create<arith::MulIOp>(l, r, index(128))),
+                  nb.create<arith::AddIOp>(
+                      l, nb.create<arith::MulIOp>(l, chunk, index(16)),
+                      nb.create<arith::RemUIOp>(l, byte, index(16))));
+              nb.create<memref::StoreOp>(l, out, copy, ValueRange{place});
+              nb.create<scf::YieldOp>(l);
+            });
+      };
+
+  copyTile(lhsCopy, m, [&](OpBuilder &nb, Location l, Value r, Value kk) {
+    return nb.create<memref::LoadOp>(l, op.getLhs(), ValueRange{r, kk})
+        .getResult();
+  });
+  copyTile(rhsCopy, n, [&](OpBuilder &nb, Location l, Value c, Value kk) {
+    return nb.create<memref::LoadOp>(l, op.getRhs(), ValueRange{kk, c})
+        .getResult();
+  });
+  ptx(b, loc, "fence.proxy.async.shared::cta;", "", {});
+  b.create<gpu::BarrierOp>(loc);
+  ptx(b, loc, "wgmma.fence.sync.aligned;", "", {});
+
+  // A 64-bit `wgmma` shared-memory descriptor: the address >> 4 in bits 0-13,
+  // 16 bytes between core matrices along the leading dimension (bits 16-29),
+  // 1024 bytes between core matrices along the stride dimension (bits 32-45),
+  // and the 128-byte swizzle (bits 62-63).
+  auto descriptor = [&](Value at, int64_t offset) -> Value {
+    Value address = b.create<arith::AddIOp>(
+        loc, at, b.create<arith::ConstantIntOp>(loc, i64, offset));
+    Value field = b.create<arith::AndIOp>(
+        loc,
+        b.create<arith::ShRUIOp>(loc, address,
+                                 b.create<arith::ConstantIntOp>(loc, i64, 4)),
+        b.create<arith::ConstantIntOp>(loc, i64, 0x3FFF));
+    return b.create<arith::OrIOp>(
+        loc, field,
+        b.create<arith::ConstantIntOp>(
+            loc, i64, (1ULL << 16) | (64ULL << 32) | (1ULL << 62)));
+  };
+
+  Value lhsAt = laneAddress(b, loc, lhsCopy);
+  Value rhsAt = laneAddress(b, loc, rhsCopy);
+  int64_t regsPerTile = n / 2, tiles = m / 64;
+  SmallVector<Value> accRegs(
+      tiles * regsPerTile,
+      b.create<arith::ConstantOp>(loc, f32, b.getF32FloatAttr(0.0f)));
+
+  // Keep the accumulator ordered across `wgmma.fence` and the wait. LLVM can
+  // otherwise move the initialization below the fence, or the reads above the
+  // wait, because the asm above mentions none of these registers.
+  auto tie = [&](ArrayRef<Value> regs) {
+    auto type = LLVM::LLVMStructType::getLiteral(
+        ctx, SmallVector<Type>(regs.size(), f32));
+    // Each register is an output tied to its own input, as the `mma.sync`
+    // constraints do: the empty asm writes no register of its own, so a
+    // `=f` with no tie would be a new definition that LLVM may reorder.
+    std::string constraints;
+    for (size_t r = 0; r < regs.size(); ++r)
+      constraints += (r ? ",=f" : "=f");
+    for (size_t r = 0; r < regs.size(); ++r)
+      constraints += "," + std::to_string(r);
+    Value packed =
+        b.create<LLVM::InlineAsmOp>(
+             loc, type, regs, "", constraints, /*has_side_effects=*/true,
+             /*is_align_stack=*/false, LLVM::tailcallkind::TailCallKind::None,
+             LLVM::AsmDialectAttr(), ArrayAttr())
+            .getResult(0);
+    SmallVector<Value> out;
+    for (size_t r = 0; r < regs.size(); ++r)
+      out.push_back(b.create<LLVM::ExtractValueOp>(loc, packed, r));
+    return out;
+  };
+  accRegs = tie(accRegs);
+
+  for (int64_t i = 0; i < steps; ++i) {
+    int64_t within = (i % perRow) * mma.kStep * elemBytes;
+    for (int64_t tm = 0; tm < tiles; ++tm) {
+      Value descA =
+          descriptor(lhsAt, (i / perRow) * m * 128 + tm * 64 * 128 + within);
+      Value descB = descriptor(rhsAt, (i / perRow) * n * 128 + within);
+      // Each accumulator register is an output tied to its own input: a step
+      // after the first reads the sums of the steps before it.
+      std::string regList, constraints;
+      for (int64_t r = 0; r < regsPerTile; ++r) {
+        regList += (r ? ", $" : "$") + std::to_string(r);
+        constraints += (r ? ",=f" : "=f");
+      }
+      for (int64_t r = 0; r < regsPerTile; ++r)
+        constraints += "," + std::to_string(r);
+      constraints += ",l,l";
+      SmallVector<Value> operands(accRegs.begin() + tm * regsPerTile,
+                                  accRegs.begin() + (tm + 1) * regsPerTile);
+      operands.push_back(descA);
+      operands.push_back(descB);
+      // `scaleD` is 0 for the first step, so it computes D = A * B, and 1
+      // after, so it accumulates. A and B are neither negated (1, 1) nor
+      // transposed: the copy already laid them out row-major and column-major.
+      // A transpose operand exists only for f16 and bf16, where it says (0, 0)
+      // -- no transpose; the fp8 wgmma takes no transpose operands.
+      std::string scaleD = (i == 0) ? "0" : "1";
+      bool fp8 = mma.kStep == 32;
+      size_t descAIdx = 2 * regsPerTile;
+      size_t descBIdx = 2 * regsPerTile + 1;
+      std::string text = "wgmma.mma_async.sync.aligned." + mma.kind + " {" +
+                         regList + "}, $" + std::to_string(descAIdx) + ", $" +
+                         std::to_string(descBIdx) + ", " + scaleD + ", 1, 1" +
+                         (fp8 ? ";" : ", 0, 0;");
+      auto type = LLVM::LLVMStructType::getLiteral(
+          ctx, SmallVector<Type>(regsPerTile, f32));
+      Value packed = b.create<LLVM::InlineAsmOp>(
+                          loc, type, operands, text, constraints,
+                          /*has_side_effects=*/true, /*is_align_stack=*/false,
+                          LLVM::tailcallkind::TailCallKind::None,
+                          LLVM::AsmDialectAttr(), ArrayAttr())
+                         .getResult(0);
+      for (int64_t r = 0; r < regsPerTile; ++r)
+        accRegs[tm * regsPerTile + r] =
+            b.create<LLVM::ExtractValueOp>(loc, packed, r);
+    }
+  }
+  ptx(b, loc, "wgmma.commit_group.sync.aligned;", "", {});
+  ptx(b, loc, "wgmma.wait_group.sync.aligned 0;", "", {});
+  accRegs = tie(accRegs);
+
+  Value groupID = b.create<arith::DivUIOp>(loc, lane, index(4));
+  Value threadInGroup = b.create<arith::RemUIOp>(loc, lane, index(4));
+  Value warpRowBase = b.create<arith::MulIOp>(loc, warp, index(16));
+  Value row0 = b.create<arith::AddIOp>(loc, warpRowBase, groupID);
+  Value row1 = b.create<arith::AddIOp>(loc, row0, index(8));
+  Value colBase0 = b.create<arith::MulIOp>(loc, threadInGroup, index(2));
+  Value colBase1 = b.create<arith::AddIOp>(loc, colBase0, index(1));
+
+  for (int64_t tm = 0; tm < tiles; ++tm) {
+    Value tileRowOffset = index(tm * 64);
+    Value r0 = b.create<arith::AddIOp>(loc, tileRowOffset, row0);
+    Value r1 = b.create<arith::AddIOp>(loc, tileRowOffset, row1);
+
+    for (int64_t c0 = 0; c0 < n; c0 += 8) {
+      int64_t regBase = tm * regsPerTile + (c0 / 8) * 4;
+      Value cOffset = index(c0);
+      Value col0 = b.create<arith::AddIOp>(loc, cOffset, colBase0);
+      Value col1 = b.create<arith::AddIOp>(loc, cOffset, colBase1);
+      std::array<std::tuple<Value, Value, Value>, 4> coords = {{
+          {r0, col0, accRegs[regBase + 0]},
+          {r0, col1, accRegs[regBase + 1]},
+          {r1, col0, accRegs[regBase + 2]},
+          {r1, col1, accRegs[regBase + 3]},
+      }};
+
+      for (auto [row, col, sum] : coords) {
+        Value insideN = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ult,
+                                                col, index(n));
+        auto ifInBounds =
+            b.create<scf::IfOp>(loc, insideN, /*withElseRegion=*/false);
+        OpBuilder ib =
+            OpBuilder::atBlockTerminator(&ifInBounds.getThenRegion().front());
+        Value old =
+            ib.create<memref::LoadOp>(loc, op.getAcc(), ValueRange{row, col});
+        Value toStore = sum;
+        if (op.getAccumulate()) {
+          toStore = ib.create<arith::AddFOp>(loc, old, sum);
+        }
+        ib.create<memref::StoreOp>(loc, toStore, op.getAcc(),
+                                   ValueRange{row, col});
+      }
+    }
+  }
 }
 
 /// A scaled lane matmul on the tensor cores of the B200, with `tcgen05`. Every
@@ -5495,13 +5826,28 @@ static void expandLaneMatmulWithMma(OpBuilder &b, vx::LaneMatmulOp op,
                                    ValueRange{ij.first, ij.second});
     }
   };
+
   if (fragments) {
+    // Each piece of the accumulator is one matrix of the lane: the unrolled
+    // loop gives it the slot that `moveLaneFragments` moves.
     for (int64_t top = 0; top < m; top += 16)
       for (int64_t left = 0; left < n; left += 8)
         piece(b, loc, index(top), index(left), (top / 16) * (n / 8) + left / 8);
     return;
   }
-  b.create<scf::ForOp>(loc, zero, index(m), index(16), ValueRange{},
+
+  Value outerLb = zero;
+  Value outerStep = index(16);
+  if (!op.getSubgroup()) {
+    Value blockDimX =
+        b.create<gpu::BlockDimOp>(loc, b.getIndexType(), gpu::Dimension::x);
+    Value numWarps = b.create<arith::DivUIOp>(loc, blockDimX, index(32));
+    Value warp = b.create<arith::DivUIOp>(loc, tid, index(32));
+    outerLb = b.create<arith::MulIOp>(loc, warp, index(16));
+    outerStep = b.create<arith::MulIOp>(loc, numWarps, index(16));
+  }
+
+  b.create<scf::ForOp>(loc, outerLb, index(m), outerStep, ValueRange{},
                        [&](OpBuilder &nb, Location l, Value top, ValueRange) {
                          nb.create<scf::ForOp>(l, zero, index(n), index(8),
                                                ValueRange{},
@@ -5985,7 +6331,12 @@ static void expandLaneMatmul(OpBuilder &b, vx::LaneMatmulOp op, bool device,
       fitsSimdgroupMatrices(op))
     return;
   if (device && !op.getSerial()) {
-    if (Type elem = mmaElementFor(op, mmaChip))
+    // A matmul in the code of a subgroup loop runs on the lanes of one warp. A
+    // block matmul splits over whole warps, so the tensor cores take it only
+    // when the lanes make whole warps; any other lane count keeps the generic
+    // expansion, which every thread runs.
+    if (Type elem = mmaElementFor(op, mmaChip);
+        elem && (op.getSubgroup() || op.getLanes() % 32 == 0))
       expandLaneMatmulWithMma(b, op, elem);
     else
       expandLaneMatmulOnDevice(b, op);
@@ -7980,10 +8331,11 @@ static Operation *resultSlotStore(vx::SpawnOp task, Value &slot) {
 }
 
 /// The value that a load of the stack slot `capture` gives, when the task
-/// only loads it: a scalar local, the cell of a `let mut` tensor, or a struct
-/// that the task moves or copies. The task copies such a slot at its `spawn`
-/// (T4), because the variable may end, and its slot get a new value, before
-/// the task reads it. A null type for any other capture.
+/// only loads it: a scalar local, or the cell of a `let mut` tensor. The task
+/// copies such a slot at its `spawn` (T4), because the variable may end, and
+/// its slot get a new value, before the task reads it. A null type for any
+/// other capture. A slot that the task moves or copies and can reach by its
+/// address, such as a struct, has a `vx.take_at_spawn` instead.
 static Type copiedAtSpawn(Value capture, Region &body) {
   Type loaded;
   if (auto type = dyn_cast<MemRefType>(capture.getType())) {
@@ -8015,6 +8367,69 @@ static SmallVector<Operation *> loadsIn(Value slot, func::FuncOp fn) {
     if (isa<memref::LoadOp, LLVM::LoadOp>(user) && fn->isProperAncestor(user))
       loads.push_back(user);
   return loads;
+}
+
+/// The blocks of the region of `task` that are on a cycle through the block of
+/// `task`: the code of a loop around the `spawn`. Empty when no loop is around
+/// it in its region.
+static SmallPtrSet<Block *, 8> loopAroundSpawn(vx::SpawnOp task) {
+  Block *start = task->getBlock();
+  auto walk = [start](bool forward) {
+    SmallPtrSet<Block *, 8> seen;
+    SmallVector<Block *> work;
+    auto next = [&](Block *b) {
+      if (forward)
+        work.append(b->getSuccessors().begin(), b->getSuccessors().end());
+      else
+        work.append(b->getPredecessors().begin(), b->getPredecessors().end());
+    };
+    next(start);
+    while (!work.empty()) {
+      Block *b = work.pop_back_val();
+      if (seen.insert(b).second)
+        next(b);
+    }
+    return seen;
+  };
+  SmallPtrSet<Block *, 8> after = walk(true);
+  SmallPtrSet<Block *, 8> loop;
+  if (!after.contains(start))
+    return loop;
+  for (Block *b : walk(false))
+    if (after.contains(b))
+      loop.insert(b);
+  return loop;
+}
+
+/// Whether code outside `task`, in a block of `loop`, gives the stack slot
+/// `slot` a new value: a store to it or to a field of it, or a new start of its
+/// lifetime, as the `let` of a variable in a loop makes in each pass.
+static bool newValueOnLoop(Value slot, vx::SpawnOp task,
+                           const SmallPtrSet<Block *, 8> &loop) {
+  Region *region = task->getParentRegion();
+  SmallVector<Value> places = {slot};
+  while (!places.empty()) {
+    Value place = places.pop_back_val();
+    for (OpOperand &use : place.getUses()) {
+      Operation *user = use.getOwner();
+      if (task->isAncestor(user))
+        continue;
+      Block *block = region->findAncestorBlockInRegion(*user->getBlock());
+      if (!block || !loop.contains(block))
+        continue;
+      if (auto gep = dyn_cast<LLVM::GEPOp>(user)) {
+        places.push_back(gep.getResult());
+        continue;
+      }
+      auto store = dyn_cast<LLVM::StoreOp>(user);
+      auto cellStore = dyn_cast<memref::StoreOp>(user);
+      if ((store && store.getAddr() == place) ||
+          (cellStore && cellStore.getMemRef() == place) ||
+          isa<LLVM::LifetimeStartOp>(user))
+        return true;
+    }
+  }
+  return false;
 }
 
 /// Outlines `task` into a function that runs on a thread of `group`.
@@ -8055,19 +8470,61 @@ static LogicalResult lowerTask(vx::SpawnOp task, Value group, ModuleOp module,
   if (resultSlot)
     captures.insert(resultSlot);
 
+  // The slots that the task moves or copies, which the checker marked with
+  // `vx.take_at_spawn`. The `spawn` copies each one into the task, whatever the
+  // task does with it. Then the code around the task can give the slot a new
+  // value, as the next pass of a loop does, before the task reads it.
+  DenseMap<Value, Type> taken;
+  SmallVector<vx::TakeAtSpawnOp> takeOps;
+  body.walk([&](vx::TakeAtSpawnOp op) {
+    if (op->getParentOfType<vx::SpawnOp>() != task)
+      return;
+    takeOps.push_back(op);
+    Value slot = op.getSlot();
+    assert(captures.contains(slot) && "a task takes a slot from outside it");
+    assert(isa<LLVM::LLVMPointerType>(slot.getType()) &&
+           "a task takes a value from a place in memory");
+    auto [it, inserted] = taken.try_emplace(slot, op.getValueType());
+    assert((inserted || it->second == op.getValueType()) &&
+           "a task takes a slot with one type");
+    (void)it;
+    (void)inserted;
+  });
+
   // The environment: the header, then one field for each captured value, then
   // the result when no slot takes it.
   // A copied slot has the type of its value, and every other capture its own.
   SmallVector<Type> copied;
   SmallVector<Type> fieldTypes = {ptrTy, i64Ty};
   for (Value capture : captures) {
-    Type copy = capture != resultSlot ? copiedAtSpawn(capture, body) : Type();
+    Type copy;
+    if (auto it = taken.find(capture); it != taken.end())
+      copy = it->second;
+    else if (capture != resultSlot)
+      copy = copiedAtSpawn(capture, body);
     copied.push_back(copy);
     Type type = copy ? copy : capture.getType();
     Type field = converter.convertType(type);
     if (!field)
       return task.emitError("a task cannot take a value of type ") << type;
     fieldTypes.push_back(field);
+  }
+  // A task that nothing joins runs until its `tasks` block ends. When a loop
+  // around its `spawn` gives a slot a new value in each pass, the task must
+  // copy the slot: with the address, it can read the value of a later pass.
+  if (task.getNumResults() == 0) {
+    SmallPtrSet<Block *, 8> loop = loopAroundSpawn(task);
+    for (auto [i, capture] : llvm::enumerate(captures)) {
+      bool slot = capture.getDefiningOp<LLVM::AllocaOp>() ||
+                  capture.getDefiningOp<memref::AllocaOp>();
+      if (!copied[i] && slot && !loop.empty() &&
+          newValueOnLoop(capture, task, loop))
+        return task.emitError(
+            "the compiler gives this task the address of a variable, and the "
+            "loop around the `spawn` gives the variable a new value in each "
+            "pass. So the task can read the value of a later pass. This is a "
+            "bug in the compiler");
+    }
   }
   std::optional<unsigned> resultField;
   Type resultFieldType;
@@ -8116,13 +8573,22 @@ static LogicalResult lowerTask(vx::SpawnOp task, Value group, ModuleOp module,
         cast->setAttr("vx.task_takes", UnitAttr::get(ctx));
       v = cast.getResult(0);
     }
+    // A slot that the task takes: the task gets a slot of its own with the
+    // value, and each use in the task goes to that slot.
+    if (taken.contains(capture)) {
+      Value one = LLVM::ConstantOp::create(b, loc, b.getI32Type(),
+                                           b.getI32IntegerAttr(1));
+      Value own = LLVM::AllocaOp::create(b, loc, ptrTy, type, one);
+      LLVM::StoreOp::create(b, loc, v, own);
+      v = own;
+    }
     inTask.push_back(v);
   }
   Block *first = &body.front();
   fn.getBody().getBlocks().splice(fn.getBody().end(), body.getBlocks());
   cf::BranchOp::create(b, loc, first);
   for (auto [i, capture] : llvm::enumerate(captures)) {
-    if (copied[i]) {
+    if (copied[i] && !taken.contains(capture)) {
       for (Operation *load : loadsIn(capture, fn)) {
         load->getResult(0).replaceAllUsesWith(inTask[i]);
         load->erase();
@@ -8133,6 +8599,16 @@ static LogicalResult lowerTask(vx::SpawnOp task, Value group, ModuleOp module,
       return fn->isProperAncestor(use.getOwner());
     });
   }
+  for (vx::TakeAtSpawnOp op : takeOps)
+    op.erase();
+  // A copied capture has no use left in the task: the task never reads the
+  // slot outside it.
+  for (auto [i, capture] : llvm::enumerate(captures))
+    assert((!copied[i] || llvm::none_of(capture.getUsers(),
+                                        [&](Operation *user) {
+                                          return fn->isProperAncestor(user);
+                                        })) &&
+           "a task reads a slot outside it that it copied");
   Value slotInTask;
   if (resultSlot)
     slotInTask = inTask[llvm::find(captures, resultSlot) - captures.begin()];
@@ -8745,6 +9221,12 @@ struct ConvertVxToStandardPass
           if (simdgroupMatrices && !op.getSerial() &&
               keepSimdgroupSumsInRegisters(op, registerTiles, expanded)) {
             ++registerTiles;
+            continue;
+          }
+          if (std::optional<Wgmma> wg = wgmmaFor(op, mmaChip)) {
+            OpBuilder b(op);
+            expandLaneMatmulWithWgmma(b, op, *wg);
+            op.erase();
             continue;
           }
           Type elem = op.getSerial() ? Type() : mmaElementFor(op, mmaChip);
@@ -14135,6 +14617,133 @@ struct RaiseLoopAccessesPass
   }
 };
 
+// Upstream's `expand-strided-metadata` with the same patterns, but with
+// `Normal` region simplification, not the default `Aggressive`, which merges
+// blocks. A merge of two blocks that differ only in which stack slot they use
+// makes one block that takes the slot as an argument, and LLVM then cannot keep
+// that slot in registers. Each `?` ends in such a block, so a merge left a
+// `Result`-returning function with many slots, too large for LLVM to inline.
+struct ExpandStridedMetadataPass
+    : public PassWrapper<ExpandStridedMetadataPass, OperationPass<>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ExpandStridedMetadataPass)
+
+  llvm::StringRef getArgument() const override {
+    return "vx-expand-strided-metadata";
+  }
+
+  llvm::StringRef getDescription() const override {
+    return "Upstream's expand-strided-metadata, without block merging";
+  }
+
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<affine::AffineDialect, arith::ArithDialect,
+                    memref::MemRefDialect>();
+  }
+
+  void runOnOperation() override {
+    RewritePatternSet patterns(&getContext());
+    memref::populateExpandStridedMetadataPatterns(patterns);
+    GreedyRewriteConfig config;
+    config.setRegionSimplificationLevel(GreedySimplifyRegionLevel::Normal);
+    if (failed(
+            applyPatternsGreedily(getOperation(), std::move(patterns), config)))
+      signalPassFailure();
+  }
+};
+
+// Runs `pipeline` on each function that has an op of `dialect`, and leaves
+// the other functions as they are. It is for an upstream pass that merges
+// blocks (see `ExpandStridedMetadataPass`) and has work to do in few
+// functions: `convert-vector-to-llvm` and `convert-linalg-to-loops`.
+struct OnFunctionsUsingPass
+    : public PassWrapper<OnFunctionsUsingPass, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(OnFunctionsUsingPass)
+
+  OnFunctionsUsingPass() = default;
+  OnFunctionsUsingPass(const OnFunctionsUsingPass &other)
+      : PassWrapper(other), nested(other.nested) {}
+
+  llvm::StringRef getArgument() const override {
+    return "vx-on-functions-using";
+  }
+
+  llvm::StringRef getDescription() const override {
+    return "Runs a pipeline on each function that has an op of a dialect";
+  }
+
+  LogicalResult initializeOptions(
+      StringRef options,
+      function_ref<LogicalResult(const Twine &)> errorHandler) override {
+    if (failed(Pass::initializeOptions(options, errorHandler)))
+      return failure();
+    nested = OpPassManager(OpPassManager::Nesting::Implicit);
+    if (failed(parsePassPipeline(pipeline, nested)))
+      return errorHandler("vx-on-functions-using: the pipeline `" + pipeline +
+                          "` does not parse");
+    return success();
+  }
+
+  void getDependentDialects(DialectRegistry &registry) const override {
+    nested.getDependentDialects(registry);
+  }
+
+  void runOnOperation() override {
+    if (dialect.empty() || pipeline.empty()) {
+      getOperation().emitError("vx-on-functions-using needs a dialect and a "
+                               "pipeline");
+      return signalPassFailure();
+    }
+    auto inDialect = [&](Operation *op) {
+      return op->getName().getDialectNamespace() == dialect;
+    };
+    // An op of the dialect outside every function would not be lowered.
+    WalkResult outside = getOperation()->walk([&](Operation *op) {
+      if (inDialect(op) && !op->getParentOfType<FunctionOpInterface>()) {
+        op->emitError("vx-on-functions-using: this op is outside every "
+                      "function, so `")
+            << pipeline << "` would not run on it";
+        return WalkResult::interrupt();
+      }
+      return WalkResult::advance();
+    });
+    if (outside.wasInterrupted())
+      return signalPassFailure();
+
+    SmallVector<FunctionOpInterface> users, others;
+    getOperation()->walk<WalkOrder::PreOrder>([&](FunctionOpInterface fn) {
+      if (fn->walk([&](Operation *op) {
+              return inDialect(op) ? WalkResult::interrupt()
+                                   : WalkResult::advance();
+            }).wasInterrupted())
+        users.push_back(fn);
+      else
+        others.push_back(fn);
+      return WalkResult::skip();
+    });
+    for (FunctionOpInterface fn : users)
+      if (failed(runPipeline(nested, fn)))
+        return signalPassFailure();
+    // The upstream pass would also fold and remove dead ops in the other
+    // functions, as its greedy driver does with no pattern to apply. Do the
+    // same, without the block merging. `convert-linalg-to-loops` also applies
+    // the canonicalization patterns of `memref.dim`, `tensor.dim` and
+    // `affine.apply` to every function. Those do not run here. This is
+    // probably harmless: `lower-affine` runs next, and the tests pass.
+    GreedyRewriteConfig config;
+    config.setRegionSimplificationLevel(GreedySimplifyRegionLevel::Normal);
+    FrozenRewritePatternSet noPatterns{RewritePatternSet(&getContext())};
+    for (FunctionOpInterface fn : others)
+      (void)applyPatternsGreedily(fn, noPatterns, config);
+  }
+
+  Option<std::string> dialect{*this, "dialect",
+                              llvm::cl::desc("The namespace of the dialect")};
+  Option<std::string> pipeline{
+      *this, "pipeline",
+      llvm::cl::desc("The pipeline to run on each function that uses it")};
+  OpPassManager nested{OpPassManager::Nesting::Implicit};
+};
+
 // Upstream's `convert-linalg-to-affine-loops` makes an `affine.for` for each
 // loop of a linalg op, with a size of an operand as its bound. A size that a
 // loop computes, such as that of a tensor made in the loop, is not an affine
@@ -14184,7 +14793,11 @@ struct LinalgToAffineLoopsPass
     patterns.add<Lower>(context);
     memref::DimOp::getCanonicalizationPatterns(patterns, context);
     affine::AffineApplyOp::getCanonicalizationPatterns(patterns, context);
-    (void)applyPatternsGreedily(getOperation(), std::move(patterns));
+    // `Normal`, not the default `Aggressive`, which merges blocks. See
+    // `ExpandStridedMetadataPass`.
+    GreedyRewriteConfig config;
+    config.setRegionSimplificationLevel(GreedySimplifyRegionLevel::Normal);
+    (void)applyPatternsGreedily(getOperation(), std::move(patterns), config);
   }
 };
 
@@ -15181,6 +15794,12 @@ void registerVxPasses() {
   });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return std::make_unique<UnrollLoopsPass>();
+  });
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+    return std::make_unique<ExpandStridedMetadataPass>();
+  });
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+    return std::make_unique<OnFunctionsUsingPass>();
   });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return std::make_unique<LinalgToAffineLoopsPass>();

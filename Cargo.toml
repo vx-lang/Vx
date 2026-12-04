@@ -140,6 +140,12 @@ strip = "debuginfo"      # Strip debuginfo but keep symbols for dynamic linking
 lto = "thin"      # Thin LTO drops dead LLVM code without taking 10 minutes to link
 codegen-units = 1 # Maximize optimization by compiling as a single unit
 
+# The runtime that vxc, its JIT and libvx_solver load. At opt-level 0, the work of the runtime
+# around each drop took most of the time of code that drops values in a loop, such as the solver
+# written in Vx.
+[profile.dev.package.vx_std_core]
+opt-level = 3
+
 [profile.test]
 # opt-level 1, not 3. The suite's *execution* is ~2 minutes (172 integration tests; the 426 lib
 # tests run in 0.04s), while a pre-commit run takes ~10 -- so roughly 80% of the wall clock is

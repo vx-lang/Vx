@@ -317,6 +317,10 @@ unlocks the `Mutex` (`book_mutex_guards_a_total.vx`):
 It prints `total 20000`. Use an atomic for one number, and a `Mutex` when a change touches more
 than one number.
 
+A `Mutex` in Vx has no poisoning, and `lock()` gives the guard, not a `Result`. A `panic` stops
+the whole program, so no task sees a value that a panic left half changed.
+[A panic does not unwind](errors.md#a-panic-does-not-unwind) says more.
+
 ## `Semaphore`
 
 A `Semaphore` from `std::sync::semaphore` limits how many tasks do a thing at the same time.

@@ -4,6 +4,7 @@ use crate::syntax::*;
 use melior::ir::{
     attribute::{DenseI32ArrayAttribute, IntegerAttribute, TypeAttribute},
     operation::OperationBuilder,
+    r#type::TypeLike,
     Identifier, Type,
 };
 
@@ -906,9 +907,15 @@ fn lower_lane_matmul<'c>(
 ) -> Result<melior::ir::BlockRef<'c, 'c>, LowerError> {
     let routine = crate::hir::check::lanes::matmul_routine(m.accumulate);
     let (_, block) = super::expr::lower_lane_call(gen, block, routine, &[m.acc, m.lhs, m.rhs])?;
-    // Each lane of the subgroup writes some elements of `acc`, and reads the others after this.
+    // Each lane of the subgroup or the block writes some elements of `acc`, and reads the others
+    // after this.
     if gen.across_map.is_some() {
-        super::across::barrier(gen, block, super::across::Level::Subgroup)?;
+        let level = if gen.across_kinds.last() == Some(&crate::arch::LevelKind::Blocks) {
+            super::across::Level::Block
+        } else {
+            super::across::Level::Subgroup
+        };
+        super::across::barrier(gen, block, level)?;
     }
     Ok(block)
 }
@@ -928,7 +935,9 @@ impl<'c> LowerToMelior<'c> for AssignStmt {
         } = self;
 
         // A lane matmul in the code of a subgroup.
-        if gen.across_kinds.last() == Some(&crate::arch::LevelKind::Subgroups) {
+        if gen.across_kinds.last() == Some(&crate::arch::LevelKind::Subgroups)
+            || gen.across_kinds.last() == Some(&crate::arch::LevelKind::Blocks)
+        {
             if let Some(m) = crate::hir::check::lanes::lane_matmul(self) {
                 return lower_lane_matmul(gen, block, &m).map(Some);
             }
@@ -1155,9 +1164,9 @@ impl<'c> LowerToMelior<'c> for AssignStmt {
         // Slice store (S3): `o[i] = <slice>` where the RHS is a vector<Dxf32> (from a slice
         // elementwise op). Lower the LHS partial index to its S1 row view (a reinterpret_cast'd
         // rank-1 memref aliasing `o`) and `vector.store` the result back into it.
-        let to_a_vector_local = matches!(lhs, Expr::Identifier(_))
-            && matches!(gen.infer_ast_type(lhs), Some(syntax::Type::Simd(..)));
-        if rhs_ty.to_string().starts_with("vector<") && !to_a_vector_local {
+        // A place of a vector type, such as `v`, `*r` or `b.pos`, takes the vector as one value.
+        let to_a_vector_place = matches!(gen.infer_ast_type(lhs), Some(syntax::Type::Simd(..)));
+        if rhs_ty.is_vector() && !to_a_vector_place {
             gen.place_indices = place_indices.take();
             let lowered = gen.generate_expr(lhs, block);
             gen.place_indices = None;
@@ -1294,16 +1303,15 @@ impl<'c> LowerToMelior<'c> for AssignStmt {
                 let base_ty_str = base_ty.to_string();
                 if base_ty_str.starts_with("!llvm.ptr") {
                     // A buffer of tensors holds the descriptor of each one.
-                    let (rhs_val, rhs_ty) =
-                        match crate::codegen::lower::expr::buffer_rank(gen, rhs_ty) {
-                            Some(rank) => {
-                                let d = crate::codegen::lower::expr::tensor_into_field(
-                                    gen, &new_b, rhs_val, rhs_ty, rhs_ty, rank,
-                                )?;
-                                (d, d.r#type())
-                            }
-                            None => (rhs_val, rhs_ty),
-                        };
+                    let (rhs_val, rhs_ty) = match crate::codegen::lower::expr::buffer_rank(rhs_ty) {
+                        Some(rank) => {
+                            let d = crate::codegen::lower::expr::tensor_into_field(
+                                gen, &new_b, rhs_val, rhs_ty, rhs_ty, rank,
+                            )?;
+                            (d, d.r#type())
+                        }
+                        None => (rhs_val, rhs_ty),
+                    };
                     let i64_ty = gen.i64_ty;
                     let cast_op = OperationBuilder::new("arith.index_cast", gen.loc())
                         .add_operands(&[indices[0]])
@@ -1426,8 +1434,7 @@ impl<'c> LowerToMelior<'c> for AssignStmt {
                 return Ok(Some(new_b));
             }
             // A `&mut` to a mutable local holds that local's scalar memref.
-            let ptr_ty_str = ptr_ty.to_string();
-            let op_name = if ptr_ty_str.starts_with("memref<") && !ptr_ty_str.contains('x') {
+            let op_name = if crate::codegen::generator::one_value_memref_element(ptr_ty).is_some() {
                 "memref.store"
             } else {
                 "llvm.store"
