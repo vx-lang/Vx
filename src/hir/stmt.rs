@@ -3373,12 +3373,17 @@ impl<'a> TypeChecker<'a> {
                 tmp_env.insert(k.clone(), v.clone());
             }
         }
-        // Each assert has its own loop budget.
+        // Each assert has its own loop and call budgets.
         let outer_steps = self.consteval.loop_steps.replace(0);
+        let outer_calls = self.consteval.calls.replace(0);
         let eval_res = self.eval_expr(expr, &tmp_env);
         self.report_depth_exceeded(span);
         self.report_steps_exceeded(span);
+        if self.consteval.calls.get() > crate::hir::check_state::MAX_COMPTIME_CALLS {
+            self.report_comptime_call_limit(span);
+        }
         self.consteval.loop_steps.set(outer_steps);
+        self.consteval.calls.set(outer_calls);
 
         if let Some(Value::Bool(b)) = eval_res {
             if !b {
@@ -4448,6 +4453,11 @@ impl<'a> TypeChecker<'a> {
     /// Step one call deeper, or refuse. `None` stops the evaluation; whoever asked for the
     /// value reports it, since the evaluator cannot reach the diagnostics from `&self`.
     fn enter_call(&self) -> Option<()> {
+        let calls = self.consteval.calls.get() + 1;
+        self.consteval.calls.set(calls);
+        if calls > crate::hir::check_state::MAX_COMPTIME_CALLS {
+            return None;
+        }
         let depth = self.consteval.call_depth.get();
         if depth >= crate::hir::check_state::MAX_CALL_DEPTH {
             self.consteval.depth_exceeded.set(true);

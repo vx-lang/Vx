@@ -952,6 +952,10 @@ pub enum DiagnosticCode {
     /// and gives only numbers. Any other block goes in `unsafe { }`, because the compiler does not
     /// verify what its operations do.
     E8016,
+    /// A `comptime` block, or an assert that the compiler runs while compiling, that makes more
+    /// than 200,000 calls in all, on every path that it tries. A function that calls itself two or
+    /// more times at each level is the usual cause.
+    E8017,
 }
 
 impl std::fmt::Display for DiagnosticCode {

@@ -1,0 +1,40 @@
+//===- each_comptime_block_and_assert_has_its_own_call_limit.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// Compile-time evaluation stops a `comptime` block or an assert after 200,000 calls (E8017).
+// Each block and each assert below makes 118,097 calls, which is under the limit. Together
+// they make more, and that is not an error: each one has a limit of its own. The calls of the
+// blocks also do not count for the call of the comptime lambda `g` after them.
+
+fn f(n : i32) -> i32 {
+  if n == 0 {
+    return 1;
+  }
+  return f(n - 1) + f(n - 1) - f(n - 1);
+}
+
+fn main() -> i32 {
+  assert(f(10) + f(9) == 2, "the first assert");
+  assert(f(10) + f(9) == 2, "the second assert");
+  let a = comptime {
+    let x = f(10) + f(9);
+    x
+  };
+  let b = comptime {
+    let x = f(10) + f(9);
+    x
+  };
+  let g = |v : i32| comptime {
+    f(v)
+  };
+  let c : i32 = g(5);
+  // CHECK: 2002001
+  print(a * 1000000 + b * 1000 + c);
+  return 0;
+}

@@ -114,6 +114,10 @@ impl<'a> TypeChecker<'a> {
             self.report_comptime_depth_exceeded(&span);
             return ComptimeFold::Refused;
         }
+        if interpretation.call_limit_reached {
+            self.report_comptime_call_limit(&span);
+            return ComptimeFold::Refused;
+        }
         if let Some(loop_span) = interpretation.loop_limit_reached_at {
             self.report_comptime_loop_limit(&loop_span);
             return ComptimeFold::Refused;
@@ -266,6 +270,23 @@ impl<'a> TypeChecker<'a> {
         );
     }
 
+    /// E8017, for a block or an assert that made more calls than the limit.
+    pub(crate) fn report_comptime_call_limit(&mut self, span: &Span) {
+        if self.speculating || self.consteval.closure_body_depth > 0 {
+            return;
+        }
+        self.errors.error_with_code(
+            crate::diagnostic::DiagnosticCode::E8017,
+            format!(
+                "compile-time evaluation made more than {} calls here, so the compiler \
+                 stopped it. Usually a function calls itself two or more times, so its calls \
+                 grow at each level.",
+                crate::hir::check_state::MAX_COMPTIME_CALLS
+            ),
+            Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
+        );
+    }
+
     fn report_comptime_block_failure(&mut self, why: &str, span: &Span) {
         // A closure body is not asked to fold where it is written -- its parameters have no
         // values yet. The call is what has to fold, and that is reported at the call.
@@ -383,8 +404,9 @@ impl<'a> TypeChecker<'a> {
                 }
                 let before = self.consteval_snapshot();
                 self.push_scope();
-                // Each block has its own loop budget, as in the `comptime` interpreter.
+                // Each block has its own loop and call budgets, as in the `comptime` interpreter.
                 let outer_steps = self.consteval.loop_steps.replace(0);
+                let outer_calls = self.consteval.calls.replace(0);
                 self.consteval.comptime_depth += 1;
                 self.value_unused = unused;
                 let mut ret_ty = self.check_expr_block(stmts, ret.as_deref(), consume);
@@ -393,6 +415,7 @@ impl<'a> TypeChecker<'a> {
                 }
                 self.consteval.comptime_depth -= 1;
                 self.consteval.loop_steps.set(outer_steps);
+                self.consteval.calls.set(outer_calls);
                 self.pop_scope();
                 let folded = self.fold_comptime_block(
                     stmts,
