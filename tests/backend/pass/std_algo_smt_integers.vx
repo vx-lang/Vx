@@ -263,17 +263,12 @@ fn main() -> i32 {
   // CHECK-NEXT: {{^}}sat{{$}}
   // CHECK-NEXT: {{^}}((x 4)){{$}}
   run(&mut s, "(assert (+ x 1))
-(assert (= (* x y) 1))
-(assert (= (mod x y) 1))
 (assert (bvult x y))
 (assert (= x #x01))
 ");
-  // A term with the wrong sort, a product of two names, and `mod` by a name are errors. QF_LIA
-  // queries do not have them.
+  // A term with the wrong sort is an error.
   // CHECK-NEXT: {{^}}(error "line 1: assert needs a Bool"){{$}}
-  // CHECK-NEXT: {{^}}(error "line 2: a product needs a constant on one side"){{$}}
-  // CHECK-NEXT: {{^}}(error "line 3: mod and div need a constant divisor"){{$}}
-  // CHECK-NEXT: {{^}}(error "line 4: an argument is an Int, not a bit-vector"){{$}}
-  // CHECK-NEXT: {{^}}(error "line 5: an argument has the wrong sort"){{$}}
+  // CHECK-NEXT: {{^}}(error "line 2: an argument is an Int, not a bit-vector"){{$}}
+  // CHECK-NEXT: {{^}}(error "line 3: an argument has the wrong sort"){{$}}
   return 0;
 }

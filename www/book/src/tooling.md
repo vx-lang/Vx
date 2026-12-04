@@ -42,7 +42,7 @@ For each `-f` feature, the last flag on the command line wins.
 | `--machine <FILE>` | Compile against a declared machine — see [machine files](machine-files.md) |
 | `--host <FILE\|default>` | Declare the host the program runs on |
 | `--diagnostics-json [PATH]` | Write the admission verdict as one structured JSON record |
-| `--verify-seams` | Discharge asynchronous-visibility obligations with z3 |
+| `--verify-seams` | Discharge asynchronous-visibility obligations with the SMT solver |
 
 `--diagnostics-json` is the one to reach for in a build script or a CI job. The schema is versioned,
 and a capacity rejection carries the space, the requirement, the availability and the margin as
@@ -194,9 +194,10 @@ status 1, so a build script or a CI job sees the failure.
 | `VX_DISPATCH_LIB` | The accelerator dispatch backend to load |
 | `ENZYME_LIB` | The Enzyme plugin, for autodiff |
 | `VX_ALLOW_UNVERIFIED` | Downgrade an undischarged seam obligation to a warning |
-| `VX_SOLVER` | `vx` checks seams with the solver written in Vx (`std::algo::smt`), not z3. vxc checks each of its answers. Build its library first with `scripts/build_solver_library.sh target/<profile>/vxc` |
+| `VX_SOLVER` | The solver of the queries of seams, contracts, loop invariants, `Verified<T>` asserts and `raw::` bounds. By default, and with `vx`, it is the solver written in Vx (`std::algo::smt`), and vxc checks each of its answers. A release has its library in `lib/`. In a source checkout, build it with `scripts/build_solver_library.sh target/<profile>/vxc`. `z3` chooses z3. `both` sends each query to both solvers, uses the answer of z3, and warns when the two disagree |
+| `VX_SOLVER_CACHE` | A folder for the answers of the solver written in Vx, one file for each query. vxc checks each answer from the folder again before it uses it |
 | `VX_SOLVER_LIB` | The library of the solver written in Vx, when it is not beside `vxc` or in `lib/` |
-| `VX_SOLVER_QUERIES` | A folder. vxc writes each integer query that its prover sends to z3 there, with the answer of z3. `tests/solver/queries/README.md` says more |
+| `VX_SOLVER_QUERIES` | A folder. vxc writes each integer query of its prover there, with the answer of the solver. `tests/solver/queries/README.md` says more |
 | `VX_TASK_RUNTIME` | `shared` runs many tasks on a few OS threads. `threads`, the default, gives each task an OS thread of its own. Any other value stops the program. See [How tasks run](tasks.md#how-tasks-run) |
 | `VX_TASK_WORKERS` | With `VX_TASK_RUNTIME=shared`, the number of threads at the start. The default is one thread for each CPU |
 | `VX_TASK_MAX_WORKERS` | With `VX_TASK_RUNTIME=shared`, the largest number of threads. The default is 256, or `VX_TASK_WORKERS` when that is larger |

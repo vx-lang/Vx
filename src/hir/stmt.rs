@@ -2556,20 +2556,22 @@ impl<'a> TypeChecker<'a> {
                     && crate::hir::places::paths_may_alias(&path, &b.path)
             })
             .map(|b| self.held_by_note(b, root.as_ref()));
-        if let Some(note) = shared {
-            let mut place = crate::hir::places::display_place(&root, &path);
-            if through_deref {
-                place = format!("*{place}");
-            }
-            self.errors.error_with_code(
-                crate::diagnostic::DiagnosticCode::E4009,
-                format!(
-                    "`{place}` is assigned while it is borrowed, and the borrow is used after the \
-                     assignment.{note}"
-                ),
-                Some(crate::diagnostic::SourceSpan::from_ast_span(&lhs.span())),
-            );
+        let mut place = crate::hir::places::display_place(&root, &path);
+        if through_deref {
+            place = format!("*{place}");
         }
+        let Some(note) = shared else {
+            self.refuse_assigning_what_a_call_holds(&root, &path, &place, &lhs.span());
+            return;
+        };
+        self.errors.error_with_code(
+            crate::diagnostic::DiagnosticCode::E4009,
+            format!(
+                "`{place}` is assigned while it is borrowed, and the borrow is used after the \
+                 assignment.{note}"
+            ),
+            Some(crate::diagnostic::SourceSpan::from_ast_span(&lhs.span())),
+        );
     }
 
     fn check_assign_stmt(
@@ -3621,12 +3623,8 @@ impl<'a> TypeChecker<'a> {
         };
         let n = id.name.as_ref();
         // An old value has the type of its variable, and no `let` can hide its name.
-        if let Some(old) = n.strip_prefix("$old_") {
-            let int = old
-                .parse::<usize>()
-                .ok()
-                .and_then(|i| self.old_values.get(i));
-            return Some((int.expect("each `$old_N` has a type").clone(), true));
+        if let Some(int) = self.old_values.type_of(n) {
+            return Some((int.clone(), true));
         }
         // The same for the value of the variable of a `for` loop where the loop ends.
         if let Some(exit) = n.strip_prefix("$exit_") {
