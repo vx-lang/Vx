@@ -218,8 +218,8 @@ impl ModuleLoader {
                 }
             }
         }
-        self.rename_clashes(&mut programs)?;
         self.name_packages(&mut programs);
+        self.rename_clashes(&mut programs)?;
         Ok(programs)
     }
 
@@ -260,6 +260,7 @@ impl ModuleLoader {
             .filter_map(|r| Some((canonical(r)?, r.file_name() == Some("std".as_ref()))))
             .collect();
         for program in programs {
+            program.standard_library = false;
             let Some(file) = (self.paths.get(&program.module_path)).and_then(|p| canonical(p))
             else {
                 program.package = None;
@@ -271,6 +272,7 @@ impl ModuleLoader {
             let package = if in_package {
                 path[0]
             } else if let Some((_, is_std)) = std_roots.iter().find(|(r, _)| file.starts_with(r)) {
+                program.standard_library = true;
                 if *is_std {
                     "std"
                 } else {
@@ -302,6 +304,8 @@ impl ModuleLoader {
                 "renaming a clashing name changed an import path"
             );
             renamed.file = program.file.clone();
+            renamed.package = program.package.clone();
+            renamed.standard_library = program.standard_library;
             *program = renamed;
         }
         Ok(())
@@ -339,8 +343,8 @@ impl ModuleLoader {
              it for them would compile an empty program"
         );
         let mut programs: Vec<Program> = self.loaded_modules.values().cloned().collect();
-        self.rename_clashes(&mut programs)?;
         self.name_packages(&mut programs);
+        self.rename_clashes(&mut programs)?;
         Ok(programs)
     }
 

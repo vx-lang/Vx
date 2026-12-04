@@ -1,0 +1,64 @@
+//===- vectors_reverse_look_up_and_select_lanes.vx - Vx -------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Three methods of `core::simd`, on lanes of bytes, `i32` and `f64`:
+//
+// - `v.reverse()` gives the lanes in the opposite order.
+// - `t.lookup(i)` reads lane `i[k] & 15` of a table `t` of 16 bytes into lane `k`. The indices 16
+//   and 255 read lanes 0 and 15.
+// - `m.select(a, b)` takes lane `k` from `a` where lane `k` of the mask `m` is true, and from
+//   `b` where it is false.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s
+// RUN: vxc --legacy-codegen %s 2>&1 | FileCheck %s
+// CHECK-NOT: declined
+// CHECK: reverse 25 11 10 | 8 1 | 1.5 0.5
+// CHECK-NEXT: lookup 105 115 100 115
+// CHECK-NEXT: select 10 15 255 | 7 9 | 2.5 1
+
+import core::simd;
+
+fn main() -> i32 {
+  let mut a : <16 x u8> = splat(0u8);
+  a[0] = 10u8;
+  a[1] = 11u8;
+  a[15] = 25u8;
+  let ra = a.reverse();
+  let mut b : <8 x i32> = splat(0);
+  b[0] = 1;
+  b[7] = 8;
+  let rb = b.reverse();
+  let mut c : <4 x f64> = splat(1.5f64);
+  c[0] = 0.5f64;
+  let rc = c.reverse();
+  println!("reverse {} {} {} | {} {} | {} {}", ra[0], ra[14], ra[15], rb[0], rb[7], rc[0], rc[3]);
+
+  let mut table : <16 x u8> = splat(0u8);
+  table[0] = 100u8;
+  table[5] = 105u8;
+  table[15] = 115u8;
+  let mut idx : <16 x u8> = splat(5u8);
+  idx[1] = 15u8;
+  idx[2] = 16u8;
+  idx[3] = 255u8;
+  let t = table.lookup(idx);
+  println!("lookup {} {} {} {}", t[0], t[1], t[2], t[3]);
+
+  // Lane 0 of `idx` is 5, so it comes from `a`. Lanes 1 and 3 come from `idx`.
+  let big = idx > splat(10u8);
+  let s = big.select(idx, a);
+  let x : <4 x i32> = splat(7);
+  let mut y : <4 x i32> = splat(1);
+  y[2] = 9;
+  let z = (x < y).select(y, x);
+  let f : <4 x f64> = splat(2.5f64);
+  let mut g : <4 x f64> = splat(1.0f64);
+  g[0] = 9.0f64;
+  let h = (f < g).select(g, f);
+  println!("select {} {} {} | {} {} | {} {}", s[0], s[1], s[3], z[0], z[2], h[1], h[0] - 8.0f64);
+  return 0;
+}

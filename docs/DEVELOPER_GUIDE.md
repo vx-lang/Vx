@@ -120,10 +120,8 @@ Each tool's path can be overridden by an environment variable — `MLIR_TRANSLAT
 `LLC_PATH`, `CLANG_PATH` — which is how a packaged toolchain points at its own copies rather than
 whatever is on `PATH`.
 
-`--action emit-obj` does not use that chain. It builds an MLIR execution engine in process and asks
-it to write an object file (`ObjectEmitter` in `src/jit.rs`). A program that calls `grad`, `vjp` or
-`jvp` is the exception: those calls are filled in by the Enzyme pass in `opt`, so its object is built
-by the chain up to `llc`.
+`--action emit-exe` runs the same chain and keeps the executable (`build_program` in
+`src/jit.rs`). `--action emit-obj` runs the chain up to `llc`, and runs `llc` at `-O2` or higher.
 
 ## What `vxc` can be asked to do
 
@@ -136,6 +134,7 @@ by the chain up to `llc`.
 | `emit-mlir` | Print the generated MLIR. |
 | `emit-llvm` | Print LLVM IR. |
 | `emit-obj` | Write an object file. |
+| `emit-exe` | Write the program that `run` would run. |
 | `emit-interface` | Write the module's public interface. |
 | `run` | Compile and execute. `--run` is the shorthand. |
 

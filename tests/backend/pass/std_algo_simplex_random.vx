@@ -1,0 +1,271 @@
+//===- std_algo_simplex_random.vx - Vx Compiler --------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `Simplex` of `std::algo::simplex` on 400 random systems of up to 6 constraints over up to 4
+// variables, with <=, <, >=, > and =. The test adds the constraints one at a time, each in a
+// scope, and checks after each. Then it removes the scopes, newest first, and checks again.
+//
+// The test checks each answer itself. For `sat`, the values must keep each constraint. For
+// `unsat`, the certificate must name only constraints in scope, and its weighted sum must have no
+// variables and say `0 <= c` for a `c` below zero, or `0 < 0`. `bad` counts the answers that fail.
+//
+// EXPECT: sat=282 unsat=118 bad=0
+import core::convert;
+import std::algo::sat;
+import std::algo::simplex;
+import std::bigint;
+import std::vec;
+
+// The kinds of a constraint `sum kind bound`.
+const LE : i32 = 0;
+const LT : i32 = 1;
+const GE : i32 = 2;
+const GT : i32 = 3;
+const EQ : i32 = 4;
+
+// A fixed sequence of numbers, the same on each run.
+struct Random {
+  state : u64,
+}
+
+impl Random {
+  // A number from 0 to n - 1.
+  fn below(self : &mut Random, n : i32) -> i32 {
+    self.state = self.state * 6364136223846793005u64 + 1442695040888963407u64;
+    return ((self.state >> 33u64) % (n as u64)) as i32;
+  }
+}
+
+fn q(n : i64) -> Rational {
+  return Rational::from_i64(n);
+}
+
+// The constraints of one problem: `coeffs[c * vars + v]` is the coefficient of variable `v` in
+// constraint `c`.
+struct Problem {
+  vars : i32,
+  coeffs : Vec<i64>,
+  kinds : Vec<i32>,
+  bounds : Vec<i64>,
+}
+
+fn random_problem(rng : &mut Random) -> Problem {
+  let vars = 1 + rng.below(4);
+  let count = 1 + rng.below(6);
+  let mut p = Problem {
+    vars : vars, coeffs : Vec<i64>::new(), kinds : Vec<i32>::new(), bounds : Vec<i64>::new()
+  };
+  for _c in 0..count {
+    let mut any = false;
+    for _v in 0..vars {
+      let a = i64::from(rng.below(7) - 3);
+      if a != 0i64 {
+        any = true;
+      }
+      p.coeffs.push(a);
+    }
+    if !any {
+      let at = p.coeffs.len() - 1;
+      p.coeffs.set(at, 1i64);
+    }
+    p.kinds.push(rng.below(5));
+    p.bounds.push(i64::from(rng.below(11) - 5));
+  }
+  return p;
+}
+
+// Adds constraint `c` of `p` to `s`, with reason `c`. Returns false when it contradicts a bound.
+fn assert_constraint(s : &mut Simplex, p : &Problem, c : i32, row : i32) -> bool {
+  let kind = p.kinds.get(c);
+  let b = q(p.bounds.get(c));
+  if kind == LE {
+    return s.assert_upper(row, &b, false, c);
+  }
+  if kind == LT {
+    return s.assert_upper(row, &b, true, c);
+  }
+  if kind == GE {
+    return s.assert_lower(row, &b, false, c);
+  }
+  if kind == GT {
+    return s.assert_lower(row, &b, true, c);
+  }
+  let up = s.assert_upper(row, &b, false, c);
+  return s.assert_lower(row, &b, false, c) && up;
+}
+
+// Whether the values of `s` keep constraint `c`.
+fn holds(s : &Simplex, p : &Problem, c : i32) -> bool {
+  let mut sum = q(0i64);
+  for v in 0..p.vars {
+    sum = sum.add(&q(p.coeffs.get(c * p.vars + v)).mul(&s.value(v)));
+  }
+  let cmp = sum.cmp(&q(p.bounds.get(c)));
+  let kind = p.kinds.get(c);
+  if kind == LE {
+    return cmp != Ordering::Greater;
+  }
+  if kind == LT {
+    return cmp == Ordering::Less;
+  }
+  if kind == GE {
+    return cmp != Ordering::Less;
+  }
+  if kind == GT {
+    return cmp == Ordering::Greater;
+  }
+  return cmp == Ordering::Equal;
+}
+
+// Whether the certificate of `s` shows that the constraints in `used` have no solution: each
+// bound in it is a side of an asserted constraint, the weighted sum has no variables, and its
+// number says `0 <= c` for a `c` below zero, or `0 < 0`.
+fn certificate_holds(s : &Simplex, p : &Problem, used : &Vec<bool>) -> bool {
+  let mut sums = Vec<Rational>::new();
+  for _v in 0..p.vars {
+    sums.push(q(0i64));
+  }
+  let mut constant = q(0i64);
+  let mut strict = false;
+  if s.cert_len(0) == 0 {
+    return false;
+  }
+  for k in 0..s.cert_len(0) {
+    let c = s.cert_reason(0, k);
+    if c < 0 || c >= p.kinds.len() || !used.get(c) {
+      return false;
+    }
+    let w = s.cert_weight(0, k);
+    if w.signum() <= 0 {
+      return false;
+    }
+    let kind = p.kinds.get(c);
+    let upper = s.cert_is_upper(0, k);
+    // An upper bound is `sum - b <= 0`, and a lower bound is `b - sum <= 0`.
+    let sign = if upper {
+      if kind != LE && kind != LT && kind != EQ {
+        return false;
+      }
+      1i64
+    } else {
+      if kind != GE && kind != GT && kind != EQ {
+        return false;
+      }
+      -1i64
+    };
+    if kind == LT || kind == GT {
+      strict = true;
+    }
+    for v in 0..p.vars {
+      let term = q(sign * p.coeffs.get(c * p.vars + v)).mul(&w);
+      let next = sums.get_ref(v).add(&term);
+      sums.set(v, next);
+    }
+    constant = constant.add(&q(-sign * p.bounds.get(c)).mul(&w));
+  }
+  for v in 0..p.vars {
+    if !sums.get_ref(v).is_zero() {
+      return false;
+    }
+  }
+  // The sum says `0 + constant <= 0`, or `< 0` with a strict bound.
+  let sign = constant.signum();
+  return sign > 0 || (sign == 0 && strict);
+}
+
+fn main() -> i32 {
+  let mut rng = Random {
+    state : 12345u64
+  };
+  let mut sat_count = 0;
+  let mut unsat_count = 0;
+  let mut bad = 0;
+  for _trial in 0..400 {
+    let p = random_problem(&mut rng);
+    let mut s = Simplex::new();
+    for _v in 0..p.vars {
+      let _x = s.new_var();
+    }
+    let mut rows = Vec<i32>::new();
+    for c in 0..p.kinds.len() {
+      let mut vars = Vec<i32>::new();
+      let mut coeffs = Vec<Rational>::new();
+      for v in 0..p.vars {
+        let a = p.coeffs.get(c * p.vars + v);
+        if a != 0i64 {
+          vars.push(v);
+          coeffs.push(q(a));
+        }
+      }
+      rows.push(s.add_row(&vars, &coeffs));
+    }
+    // Assert the constraints one at a time, each in a scope, and check after each.
+    let mut used = Vec<bool>::new();
+    for _c in 0..p.kinds.len() {
+      used.push(false);
+    }
+    let mut last = Answer::Sat;
+    for c in 0..p.kinds.len() {
+      s.push();
+      used.set(c, true);
+      let _ok = assert_constraint(&mut s, &p, c, rows.get(c));
+      last = s.check();
+      match last {
+        Answer::Sat => {
+          for d in 0..p.kinds.len() {
+            if used.get(d) && !holds(&s, &p, d) {
+              bad += 1;
+            }
+          }
+        },
+        Answer::Unsat => {
+          if !certificate_holds(&s, &p, &used) {
+            bad += 1;
+          }
+        },
+        Answer::Unknown => {
+          bad += 1;
+        }
+      }
+    }
+    match last {
+      Answer::Sat => {
+        sat_count += 1;
+      },
+      _ => {
+        unsat_count += 1;
+      }
+    }
+    // Remove the scopes, newest first. Each check must agree with the check made at that point.
+    for c in 0..p.kinds.len() {
+      let top = p.kinds.len() - 1 - c;
+      s.pop();
+      used.set(top, false);
+      if top > 0 {
+        match s.check() {
+          Answer::Sat => {
+            for d in 0..p.kinds.len() {
+              if used.get(d) && !holds(&s, &p, d) {
+                bad += 1;
+              }
+            }
+          },
+          Answer::Unsat => {
+            if !certificate_holds(&s, &p, &used) {
+              bad += 1;
+            }
+          },
+          Answer::Unknown => {
+            bad += 1;
+          }
+        }
+      }
+    }
+  }
+  println!("sat={} unsat={} bad={}", sat_count, unsat_count, bad);
+  return 0;
+}
