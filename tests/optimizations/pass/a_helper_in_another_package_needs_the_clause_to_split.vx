@@ -11,6 +11,7 @@
 // loop that calls `adds_one` does not split, even though the compiler can read that body: the
 // helper is in another package, and a change to that body must not decide this file's loop.
 //
+// REQUIRES: package
 // RUN: vxc %s --package helpers=tests/modules/purity_across_package --action emit-mlir 2>&1 | FileCheck %s --check-prefix=FLAT --implicit-check-not=Error
 // RUN: vxc %s --package helpers=tests/modules/purity_across_package --legacy-codegen --action emit-mlir 2>&1 | FileCheck %s --check-prefix=LEGACY --implicit-check-not=Error
 //

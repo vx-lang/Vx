@@ -126,37 +126,83 @@ pub fn writes_only_its_frame(
 /// The names that `stmts` declares with `let`, at any depth. A `let` inside a loop body or a
 /// block inside an expression hides a parameter of the same name, and then `x.exp()` may be a
 /// call to a user method.
+///
+/// Every block is walked exactly once. The first version let the expression visitor descend into
+/// the blocks of an `if` and then descended into them again itself, which doubled the work at
+/// every link of a chain of `else if`: forty links is a million visits, and a program with forty
+/// links is a fixture (`a_long_else_if_chain_compiles_quickly.vx`).
 fn collect_let_names(stmts: &[Statement], names: &mut HashSet<String>) {
-    for s in stmts {
-        match s {
-            Statement::LetDecl(l) => {
-                names.insert(l.name.to_string());
+    let mut work: Vec<&[Statement]> = vec![stmts];
+    while let Some(block) = work.pop() {
+        for s in block {
+            match s {
+                Statement::LetDecl(l) => {
+                    names.insert(l.name.to_string());
+                }
+                // A loop's body is one of the blocks `work` walks, so only what surrounds it is
+                // visited here: the expression visitor would otherwise descend into the body too.
+                Statement::ForLoop(f) => {
+                    crate::syntax::visit_expr_pruned(&f.iterable, &mut |e| {
+                        cut_blocks(e, &mut work)
+                    });
+                    for e in &f.invariants {
+                        crate::syntax::visit_expr_pruned(e, &mut |e| cut_blocks(e, &mut work));
+                    }
+                    work.push(&f.body);
+                    continue;
+                }
+                Statement::Loop(l) => {
+                    for e in &l.invariants {
+                        crate::syntax::visit_expr_pruned(e, &mut |e| cut_blocks(e, &mut work));
+                    }
+                    work.push(&l.body);
+                    continue;
+                }
+                _ => {}
             }
-            Statement::ForLoop(f) => collect_let_names(&f.body, names),
-            Statement::Loop(l) => collect_let_names(&l.body, names),
-            _ => {}
+            crate::syntax::visit_exprs_pruned(std::slice::from_ref(s), &mut |e| {
+                cut_blocks(e, &mut work)
+            });
         }
     }
-    // Every block held by an expression has its own `Vec<Statement>`: the two arms of an `if`,
-    // a `match` arm, and the blocks of `unsafe`, `comptime`, `spawn on`, and a task.
-    crate::syntax::visit_exprs(stmts, &mut |e| match e {
+}
+
+/// The blocks held by an expression: the two arms of an `if`, a `match` arm, and the blocks of
+/// `unsafe`, `comptime`, `spawn on`, and a task. Each is pushed for the caller to walk once, and
+/// the visitor is told not to descend into it.
+fn cut_blocks<'a>(e: &'a Expr, work: &mut Vec<&'a [Statement]>) -> bool {
+    match e {
         Expr::If(i) => {
-            collect_let_names(&i.then_block, names);
+            work.push(&i.then_block);
             if let Some(b) = &i.else_block {
-                collect_let_names(b, names);
+                work.push(b);
             }
+            false
         }
         Expr::Match(m) => {
             for arm in &m.arms {
-                collect_let_names(&arm.body, names);
+                work.push(&arm.body);
             }
+            false
         }
-        Expr::UnsafeBlock(b) => collect_let_names(&b.stmts, names),
-        Expr::ComptimeBlock(b) => collect_let_names(&b.stmts, names),
-        Expr::SpawnOn(b) => collect_let_names(&b.stmts, names),
-        Expr::TaskBlock(b) => collect_let_names(&b.stmts, names),
-        _ => {}
-    });
+        Expr::UnsafeBlock(b) => {
+            work.push(&b.stmts);
+            false
+        }
+        Expr::ComptimeBlock(b) => {
+            work.push(&b.stmts);
+            false
+        }
+        Expr::SpawnOn(b) => {
+            work.push(&b.stmts);
+            false
+        }
+        Expr::TaskBlock(b) => {
+            work.push(&b.stmts);
+            false
+        }
+        _ => true,
+    }
 }
 
 /// The declarations that an `mlir!` block names as its input types, checked as text: a block
