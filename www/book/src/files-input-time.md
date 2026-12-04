@@ -175,7 +175,7 @@ not move it.
 - `Os(code)`: another failure, with the error number of the system.
 
 The `?` operator gives the error to the caller
-([Errors, Option and Result](errors.md)).
+([Error handling](errors.md)).
 
 `File` implements `Drop`, so a file closes at the end of its scope. You do not close it by hand.
 [Ownership and borrowing](ownership.md) explains `Drop`.
