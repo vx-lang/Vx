@@ -17,6 +17,7 @@ use melior::ir::{
         IntegerAttribute, StringAttribute, TypeAttribute,
     },
     operation::OperationBuilder,
+    r#type::{DimSize, MemRefType, ShapedTypeLike, TypeLike},
     Identifier,
 };
 
@@ -146,7 +147,7 @@ pub(crate) fn assume_extents_are_multiples<'c>(
     // tensor in it.
     let mut mlir_ty = mlir_ty;
     let val = expr::load_tensor_slot(gen, &block, val, &mut mlir_ty)?;
-    if !mlir_ty.to_string().starts_with("memref<") {
+    if !crate::codegen::generator::is_any_memref(mlir_ty) {
         return Ok(());
     }
     let index_ty = melior::ir::r#type::Type::index(gen.context);
@@ -366,46 +367,37 @@ pub(crate) fn topology_to_i32(top: &syntax::Topology) -> i32 {
     crate::arch::topology_dispatch_id(top)
 }
 
-pub(crate) fn extract_mlir_element_type(ty_str: &str) -> Result<&'static str, String> {
-    let mut inner = ty_str;
-    if inner.starts_with("memref<") && inner.ends_with('>') {
-        inner = &inner[7..inner.len() - 1];
-    } else if inner.starts_with("tensor<") && inner.ends_with('>') {
-        inner = &inner[7..inner.len() - 1];
-    } else {
-        return Err(format!("Unsupported MLIR element type in: {}", ty_str));
+/// The MLIR spelling of the element type of a memref or a tensor, such as `f32` for
+/// `memref<4xf32>`. An error for any other type, and for an element this list does not name.
+pub(crate) fn extract_mlir_element_type(ty: Type<'_>) -> Result<&'static str, String> {
+    let unsupported = || format!("Unsupported MLIR element type in: {ty}");
+    if !(crate::codegen::generator::is_any_memref(ty) || ty.is_tensor()) {
+        return Err(unsupported());
     }
-
-    if let Some(idx) = inner.find(',') {
-        inner = &inner[..idx];
+    let elem = unsafe { Type::from_raw(mlir_sys::mlirShapedTypeGetElementType(ty.to_raw())) };
+    if let Ok(int) = melior::ir::r#type::IntegerType::try_from(elem) {
+        return match (int.is_signless(), int.width()) {
+            (true, 1) => Ok("i1"),
+            (true, 8) => Ok("i8"),
+            (true, 16) => Ok("i16"),
+            (true, 32) => Ok("i32"),
+            (true, 64) => Ok("i64"),
+            _ => Err(unsupported()),
+        };
     }
-
-    if let Some(idx) = inner.rfind('x') {
-        inner = &inner[idx + 1..];
-    }
-
-    inner = inner.trim();
-
-    match inner {
-        "f4E2M1FN" => Ok("f4E2M1FN"),
-        "f8E4M3FN" => Ok("f8E4M3FN"),
-        "f8E5M2" => Ok("f8E5M2"),
-        "f8E8M0FNU" => Ok("f8E8M0FNU"),
-        "bf16" => Ok("bf16"),
-        "f16" => Ok("f16"),
-        "f32" => Ok("f32"),
-        "f64" => Ok("f64"),
-        "i32" => Ok("i32"),
-        "i64" => Ok("i64"),
-        "i1" => Ok("i1"),
-        // The narrow integers. MLIR spells an unsigned value with its signed type, so a
-        // `u8`/`u16` tensor arrives here spelled `i8`/`i16`, the same way a `u32` tensor
-        // arrives as `i32`. Before these were listed, printing such a tensor stopped with
-        // `ParseType("Unsupported MLIR element type in: memref<?x?xi8>")`.
-        "i8" | "u8" => Ok("i8"),
-        "i16" | "u16" => Ok("i16"),
-        _ => Err(format!("Unsupported MLIR element type in: {}", ty_str)),
-    }
+    [
+        (elem.is_float_4_e_2_m_1_fn(), "f4E2M1FN"),
+        (elem.is_float8e4m3fn(), "f8E4M3FN"),
+        (elem.is_float8e5m2(), "f8E5M2"),
+        (elem.is_float8e8m0fnu(), "f8E8M0FNU"),
+        (elem.is_bf16(), "bf16"),
+        (elem.is_f16(), "f16"),
+        (elem.is_f32(), "f32"),
+        (elem.is_f64(), "f64"),
+    ]
+    .into_iter()
+    .find_map(|(is, name)| is.then_some(name))
+    .ok_or_else(unsupported)
 }
 
 pub(crate) fn emit_enzyme_decl<'c>(
@@ -1165,11 +1157,12 @@ pub fn generate_match_chain<'c>(
 
             // The type this variant declares, as the generator recorded it when it laid out
             // the enum.
-            let struct_name = opt_ty_str.split('"').nth(1).unwrap_or_default();
+            let struct_name =
+                crate::codegen::generator::llvm_struct_name(_match_ty).unwrap_or_default();
             let recorded = gen
                 .enum_payloads
                 .borrow()
-                .get(struct_name)
+                .get(&struct_name)
                 .and_then(|m| m.get(&(vn.to_string(), position)))
                 .cloned();
             let declared = || {
@@ -1181,7 +1174,7 @@ pub fn generate_match_chain<'c>(
             let tensor = gen
                 .enum_tensor_payloads
                 .borrow()
-                .get(struct_name)
+                .get(&struct_name)
                 .and_then(|m| m.get(&(vn.to_string(), position)))
                 .cloned();
             let as_tensor = |gen: &mut MeliorGenerator<'c>,
@@ -1312,21 +1305,15 @@ pub(crate) fn lower_map_call<'c>(
     let (tensor_val, tensor_ty, block) = gen.generate_expr(&args[0], block)?;
     // args[1] is the closure
     // We need to fetch the closure's function and invoke it inside a linalg.generic.
-    let tensor_ty_str = tensor_ty.to_string();
-    if tensor_ty_str.starts_with("memref<") {
-        let parts: Vec<&str> = tensor_ty_str
-            .trim_start_matches("memref<")
-            .trim_end_matches('>')
-            .split('x')
-            .collect();
-        let el_ty_str = parts.last().unwrap_or(&"f32").trim();
-        let rank = parts.len() - 1;
+    if let Ok(memref) = MemRefType::try_from(tensor_ty) {
+        let el_ty = memref.element();
+        let rank = memref.rank();
 
         // 1. Allocate output memref
         let mut alloc_operands = Vec::new();
         let index_ty = gen.index_ty;
-        for (i, dim_str) in parts.iter().take(rank).enumerate() {
-            if *dim_str == "?" {
+        for i in 0..rank {
+            if matches!(memref.dim_size(i), Ok(DimSize::Dynamic)) {
                 let idx_attr = IntegerAttribute::new(Type::index(gen.context), i as i64).into();
                 let cst_op = OperationBuilder::new("arith.constant", gen.loc())
                     .add_results(&[index_ty])
@@ -1354,20 +1341,7 @@ pub(crate) fn lower_map_call<'c>(
 
         // 2. Generate linalg.generic
         let region = Region::new();
-        let block_generic = melior::ir::Block::new(&[
-            (
-                Type::parse(gen.context, el_ty_str).ok_or_else(|| {
-                    crate::codegen::lower::LowerError::ParseType("Type::parse failed".to_string())
-                })?,
-                gen.loc(),
-            ),
-            (
-                Type::parse(gen.context, el_ty_str).ok_or_else(|| {
-                    crate::codegen::lower::LowerError::ParseType("Type::parse failed".to_string())
-                })?,
-                gen.loc(),
-            ),
-        ]);
+        let block_generic = melior::ir::Block::new(&[(el_ty, gen.loc()), (el_ty, gen.loc())]);
 
         // We need to call the closure!
         // args[1] is the closure expression (StructInitExpr for Closure_N).
@@ -1427,9 +1401,7 @@ pub(crate) fn lower_map_call<'c>(
                 Identifier::new(gen.context, "callee"),
                 FlatSymbolRefAttribute::new(gen.context, &invoke_method).into(),
             )])
-            .add_results(&[Type::parse(gen.context, el_ty_str).ok_or_else(|| {
-                crate::codegen::lower::LowerError::ParseType("Type::parse failed".to_string())
-            })?])
+            .add_results(&[el_ty])
             .build()?;
 
         let call_res = block_generic.append_operation(call_op).result(0)?.into();
@@ -1483,7 +1455,7 @@ pub(crate) fn lower_map_call<'c>(
 
         return Ok((out_val, tensor_ty, block));
     }
-    panic!("map called on unsupported tensor type: {}", tensor_ty_str);
+    panic!("map called on unsupported tensor type: {tensor_ty}");
 }
 
 /// `t.reduce(init, |acc, x| ..)`: `args` is `[t, init, closure]`. A rank-0 accumulator holds
@@ -1496,29 +1468,12 @@ pub(crate) fn lower_reduce_call<'c>(
     args: &[Expr],
 ) -> Result<(Value<'c, 'c>, Type<'c>, melior::ir::BlockRef<'c, 'c>), LowerError> {
     let (tensor_val, tensor_ty, block) = gen.generate_expr(&args[0], block)?;
-    let tensor_ty_str = tensor_ty.to_string();
-    let Some(inner) = tensor_ty_str.strip_prefix("memref<") else {
-        panic!(
-            "reduce called on unsupported tensor type: {}",
-            tensor_ty_str
-        );
+    let Ok(memref) = MemRefType::try_from(tensor_ty) else {
+        panic!("reduce called on unsupported tensor type: {tensor_ty}");
     };
-    let parts: Vec<&str> = inner
-        .trim_end_matches('>')
-        .split(',')
-        .next()
-        .unwrap_or("")
-        .split('x')
-        .collect();
-    let el_ty_str = parts.last().unwrap_or(&"f32").trim();
-    let rank = parts.len() - 1;
-    let parse = |s: &str| {
-        Type::parse(gen.context, s).ok_or_else(|| {
-            crate::codegen::lower::LowerError::ParseType(format!("Type::parse failed on {s}"))
-        })
-    };
-    let el_ty = parse(el_ty_str)?;
-    let acc_ty = parse(&format!("memref<{el_ty_str}>"))?;
+    let el_ty = memref.element();
+    let rank = memref.rank();
+    let acc_ty: Type = MemRefType::new(el_ty, &[], None, None).into();
 
     let (init_val, _, block) = gen.generate_expr(&args[1], block)?;
     let alloca_acc = OperationBuilder::new("memref.alloca", gen.loc())
@@ -1687,20 +1642,20 @@ pub(crate) fn lower_print_call<'c>(
 
     // Scalar fast-path (#185): `printMemref*` only accepts ranked memrefs/tensors, so a
     // bare scalar must route through the scalar `vx_print_*` runtime helpers instead.
-    if let Some((fn_name, arg_val, arg_ty_str)) =
+    if let Some((fn_name, arg_val, arg_ty)) =
         pick_scalar_print(gen, block, print_arg, arg_val, arg_ty)?
     {
-        let result = call_scalar_print(gen, block, fn_name, arg_val, &arg_ty_str)?;
+        let result = call_scalar_print(gen, block, fn_name, arg_val, arg_ty)?;
         return Ok((result, gen.none_ty, block));
     }
 
     // A string is a pointer to its bytes: the `vx_print_str` helper, as `print!` uses.
-    if arg_ty.to_string() == "!llvm.ptr" {
-        let result = call_scalar_print(gen, block, "vx_print_str", arg_val, "!llvm.ptr")?;
+    if arg_ty == gen.ptr_ty {
+        let result = call_scalar_print(gen, block, "vx_print_str", arg_val, gen.ptr_ty)?;
         return Ok((result, gen.none_ty, block));
     }
 
-    let el_ty_str = extract_mlir_element_type(&arg_ty.to_string())?;
+    let el_ty_str = extract_mlir_element_type(arg_ty)?;
 
     let print_fn_name = match (el_ty_str, unsigned_tensor) {
         ("f32", _) => "printMemrefF32",
@@ -1717,7 +1672,9 @@ pub(crate) fn lower_print_call<'c>(
         _ => return Err(LowerError::UnsupportedElementType(el_ty_str.to_string())),
     };
 
-    if arg_ty.to_string().contains(", ") {
+    let placed = MemRefType::try_from(arg_ty)
+        .is_ok_and(|m| m.memory_space().is_some() || !m.affine_map().is_identity());
+    if placed {
         // Strip the space and nothing else -- `memref.memory_space_cast` cannot change the shape,
         // so naming a dynamic one here made the cast invalid for any statically shaped placed
         // tensor (Vx#429). Falls back to the old spelling where there is no space to strip.
@@ -1794,7 +1751,7 @@ pub(crate) fn pick_scalar_print<'c>(
     arg: &Expr,
     arg_val: Value<'c, 'c>,
     arg_ty: Type<'c>,
-) -> Result<Option<(&'static str, Value<'c, 'c>, String)>, LowerError> {
+) -> Result<Option<(&'static str, Value<'c, 'c>, Type<'c>)>, LowerError> {
     use crate::syntax::types::{ElementType, Type as VxType};
     let arg = match arg {
         Expr::Borrow(b) => &*b.expr,
@@ -1814,38 +1771,44 @@ pub(crate) fn pick_scalar_print<'c>(
         },
         _ => false,
     };
-    let ty_str = arg_ty.to_string();
-    let (fn_name, widen): (&'static str, Option<(&str, &str)>) = match (ty_str.as_str(), unsigned) {
-        ("i8", true) => ("vx_print_u8", None),
-        ("i16", true) => ("vx_print_u16", None),
-        ("i32", true) => ("vx_print_u32", None),
-        ("i64", true) => ("vx_print_u64", None),
-        ("i1", _) => ("vx_print_bool", Some(("arith.extui", "i32"))),
-        ("i8" | "i16", false) => ("vx_print_i32", Some(("arith.extsi", "i32"))),
-        ("i32", false) => ("vx_print_i32", None),
-        ("i64", false) => ("vx_print_i64", None),
-        ("i128", true) => ("vx_print_u128", None),
-        ("i128", false) => ("vx_print_i128", None),
+    let int_width = melior::ir::r#type::IntegerType::try_from(arg_ty)
+        .ok()
+        .filter(|int| int.is_signless())
+        .map(|int| int.width());
+    let narrow_float = arg_ty.is_float_4_e_2_m_1_fn()
+        || arg_ty.is_float8e4m3fn()
+        || arg_ty.is_float8e5m2()
+        || arg_ty.is_float8e8m0fnu()
+        || arg_ty.is_f16()
+        || arg_ty.is_bf16();
+    let (fn_name, widen): (&'static str, Option<(&str, Type<'c>)>) = match (int_width, unsigned) {
+        (Some(8), true) => ("vx_print_u8", None),
+        (Some(16), true) => ("vx_print_u16", None),
+        (Some(32), true) => ("vx_print_u32", None),
+        (Some(64), true) => ("vx_print_u64", None),
+        (Some(1), _) => ("vx_print_bool", Some(("arith.extui", gen.i32_ty))),
+        (Some(8 | 16), false) => ("vx_print_i32", Some(("arith.extsi", gen.i32_ty))),
+        (Some(32), false) => ("vx_print_i32", None),
+        (Some(64), false) => ("vx_print_i64", None),
+        (Some(128), true) => ("vx_print_u128", None),
+        (Some(128), false) => ("vx_print_i128", None),
+        (Some(_), _) => return Ok(None),
         // A `for` variable over a range is an `index` here.
-        ("index", _) => ("vx_print_i64", Some(("arith.index_cast", "i64"))),
-        ("f4E2M1FN" | "f8E4M3FN" | "f8E5M2" | "f8E8M0FNU" | "f16" | "bf16", _) => {
-            ("vx_print_f32", Some(("arith.extf", "f32")))
-        }
-        ("f32", _) => ("vx_print_f32", None),
-        ("f64", _) => ("vx_print_f64", None),
-        _ => return Ok(None),
+        (None, _) if arg_ty.is_index() => ("vx_print_i64", Some(("arith.index_cast", gen.i64_ty))),
+        (None, _) if narrow_float => ("vx_print_f32", Some(("arith.extf", gen.f32_ty))),
+        (None, _) if arg_ty.is_f32() => ("vx_print_f32", None),
+        (None, _) if arg_ty.is_f64() => ("vx_print_f64", None),
+        (None, _) => return Ok(None),
     };
-    let Some((op_name, wide_ty_str)) = widen else {
-        return Ok(Some((fn_name, arg_val, ty_str)));
+    let Some((op_name, wide_ty)) = widen else {
+        return Ok(Some((fn_name, arg_val, arg_ty)));
     };
-    let wide_ty = Type::parse(gen.context, wide_ty_str)
-        .ok_or_else(|| LowerError::ParseType(wide_ty_str.to_string()))?;
     let cast_op = OperationBuilder::new(op_name, gen.loc())
         .add_operands(&[arg_val])
         .add_results(&[wide_ty])
         .build()?;
     let wide_val = block.append_operation(cast_op).result(0)?.into();
-    Ok(Some((fn_name, wide_val, wide_ty_str.to_string())))
+    Ok(Some((fn_name, wide_val, wide_ty)))
 }
 
 /// Declares the runtime print helper `fn_name` on first use and calls it with `arg_val`.
@@ -1854,13 +1817,12 @@ pub(crate) fn call_scalar_print<'c>(
     block: melior::ir::BlockRef<'c, 'c>,
     fn_name: &str,
     arg_val: Value<'c, 'c>,
-    arg_ty_str: &str,
+    arg_ty: Type<'c>,
 ) -> Result<Value<'c, 'c>, LowerError> {
-    if arg_ty_str == "i128" {
+    let i128_ty: Type = melior::ir::r#type::IntegerType::new(gen.context, 128).into();
+    if arg_ty == i128_ty {
         // The helper takes the low and the high 64 bits, as two `i64`s.
         let i64_ty = gen.i64_ty;
-        let i128_ty =
-            Type::parse(gen.context, "i128").ok_or_else(|| LowerError::from("i128".to_string()))?;
         let op = |name: &str, operands: &[Value<'c, 'c>], ty: Type<'c>| {
             OperationBuilder::new(name, gen.loc())
                 .add_operands(operands)
@@ -1893,7 +1855,13 @@ pub(crate) fn call_scalar_print<'c>(
             .into();
         return call_runtime_fn(gen, block, fn_name, &[(low, "i64"), (high, "i64")], "i32");
     }
-    call_runtime_fn(gen, block, fn_name, &[(arg_val, arg_ty_str)], "i32")
+    call_runtime_fn(
+        gen,
+        block,
+        fn_name,
+        &[(arg_val, &arg_ty.to_string())],
+        "i32",
+    )
 }
 
 /// Call a runtime function, declaring it first if the module does not have it yet. The

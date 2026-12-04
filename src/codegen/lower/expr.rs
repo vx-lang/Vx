@@ -4501,8 +4501,7 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
             if expr_ty.to_string().contains('?') {
                 if let Some(syntax::Type::Tensor(_, dims, _)) = gen.infer_ast_type(&args[0]) {
                     let extents: Option<Vec<&str>> = dims.iter().map(|d| d.literal()).collect();
-                    let el = extract_mlir_element_type(&expr_ty.to_string())
-                        .unwrap_or_else(|e| panic!("{}", e));
+                    let el = extract_mlir_element_type(expr_ty).unwrap_or_else(|e| panic!("{}", e));
                     if let Some(extents) = extents {
                         let static_str = format!("memref<{}x{}>", extents.join("x"), el);
                         let static_ty = Type::parse(gen.context, &static_str)
@@ -4517,8 +4516,7 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
                 }
             }
             let expr_ty_str = expr_ty.to_string();
-            let el_ty_str =
-                extract_mlir_element_type(&expr_ty_str).unwrap_or_else(|e| panic!("{}", e));
+            let el_ty_str = extract_mlir_element_type(expr_ty).unwrap_or_else(|e| panic!("{}", e));
 
             // Static dimensions of the source, parsed from "memref<AxBx...xT>".
             let src_dims: Vec<i64> = expr_ty_str
@@ -6298,10 +6296,10 @@ impl<'c> LowerToMelior<'c> for syntax::expr::PrintExpr {
                 )?;
                 continue;
             }
-            if let Some((fn_name, arg_val, arg_ty_str)) =
+            if let Some((fn_name, arg_val, arg_ty)) =
                 super::pick_scalar_print(gen, block, arg, arg_val, arg_ty)?
             {
-                super::call_scalar_print(gen, block, fn_name, arg_val, &arg_ty_str)?;
+                super::call_scalar_print(gen, block, fn_name, arg_val, arg_ty)?;
                 continue;
             }
 
