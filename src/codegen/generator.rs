@@ -375,6 +375,12 @@ pub(crate) fn memref_shape(ty: Type<'_>) -> Vec<i64> {
         .collect()
 }
 
+/// Whether `ty` is a memref with a `strided<..>` layout, such as a row of a larger tensor.
+pub(crate) fn is_strided_memref(ty: Type<'_>) -> bool {
+    use melior::ir::attribute::AttributeLike;
+    MemRefType::try_from(ty).is_ok_and(|memref| memref.layout().is_strided_layout())
+}
+
 /// The memory space of a memref type: `1` in `memref<4xf32, 1>`. `None` for the default space
 /// and for any other type.
 pub(crate) fn memory_space(ty: Type<'_>) -> Option<melior::ir::Attribute<'_>> {
