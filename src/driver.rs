@@ -2376,6 +2376,9 @@ fn get_optimization_pipeline(
         // than declare a second one. See the pass.
         passes.push("vx-libc-externs-to-llvm".to_string());
         passes.push("convert-vx-to-standard".to_string());
+        // After the heap ops become calls of `malloc` and `free`, and before inlining, while each
+        // `drop` is still a call between `vx_cancel_off` and `vx_cancel_on`. See the pass.
+        passes.push("vx-remove-unseen-drop-scopes".to_string());
         // Before any optimization, so none can remove or move a division before it is checked.
         passes.push("vx-check-integer-division".to_string());
         // Before inlining, while each row of a tensor is still its own view.
