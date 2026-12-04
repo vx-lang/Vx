@@ -65,22 +65,55 @@ pub fn vector_gid(elem: &ElementType, lanes: usize) -> TypeId {
     TypeId::new(0, sym, 0, 0)
 }
 
-/// The element type and the count of lanes of the vector whose GID is `gid`, the inverse of
-/// `vector_gid`. A count of lanes is a power of two (the checker refuses any other), so it
-/// tries each scalar element with each count up to 1024. Only a slot, the result of an `mlir!`
-/// block, or a pointer to no other type asks, so the search costs little.
-pub fn vector_of_gid(gid: TypeId) -> Option<(ElementType, usize)> {
+/// The scalar element types that have a GID of their own.
+const SCALAR_ELEMENTS: [ElementType; 22] = {
     use ElementType::*;
-    let elems = [
+    [
         F16, F32, F64, BF16, F8E4M3, F8E5M2, F4E2M1, F8E8M0, I4, U4, I8, U8, I16, U16, I32, U32,
         I64, U64, I128, U128, USize, Bool,
-    ];
-    elems.into_iter().find_map(|e| {
-        (0..=10)
-            .map(|shift| 1usize << shift)
-            .find(|&lanes| vector_gid(&e, lanes) == gid)
-            .map(|lanes| (e.clone(), lanes))
-    })
+    ]
+};
+
+/// A scalar or vector type that a GID stands for.
+#[derive(Clone)]
+enum BuiltinValueTy {
+    Scalar(ElementType),
+    Vector(ElementType, usize),
+}
+
+/// Each scalar GID and each vector GID, with the type it stands for. A GID is a hash, so this
+/// table is the inverse of `scalar_gid` and `vector_gid`. The checker refuses a count of lanes
+/// that is not a power of two, and the table holds the counts up to 1024.
+static BUILTIN_VALUE_TYPES: std::sync::LazyLock<HashMap<TypeId, BuiltinValueTy>> =
+    std::sync::LazyLock::new(|| {
+        let mut types = HashMap::new();
+        for elem in SCALAR_ELEMENTS {
+            for lanes in (0..=10).map(|shift| 1usize << shift) {
+                types.insert(
+                    vector_gid(&elem, lanes),
+                    BuiltinValueTy::Vector(elem.clone(), lanes),
+                );
+            }
+            types.insert(scalar_gid(&elem), BuiltinValueTy::Scalar(elem));
+        }
+        types
+    });
+
+/// The element type of the scalar whose GID is `gid`, the inverse of `scalar_gid`.
+pub fn scalar_of_gid(gid: TypeId) -> Option<ElementType> {
+    match BUILTIN_VALUE_TYPES.get(&gid)? {
+        BuiltinValueTy::Scalar(elem) => Some(elem.clone()),
+        BuiltinValueTy::Vector(..) => None,
+    }
+}
+
+/// The element type and the count of lanes of the vector whose GID is `gid`, the inverse of
+/// `vector_gid`.
+pub fn vector_of_gid(gid: TypeId) -> Option<(ElementType, usize)> {
+    match BUILTIN_VALUE_TYPES.get(&gid)? {
+        BuiltinValueTy::Vector(elem, lanes) => Some((elem.clone(), *lanes)),
+        BuiltinValueTy::Scalar(_) => None,
+    }
 }
 
 /// The stable GID of a raw pointer type (`!llvm.ptr`): module 0 (builtin) + a content hash of a fixed
@@ -1515,10 +1548,17 @@ impl<'r> Lowerer<'r> {
         if needs_slot {
             // A materialized scalar needs an `llvm.alloca` (a real `!llvm.ptr`) so `&x` yields a
             // pointer, not a rank-0 `memref` (which cannot be `getelementptr`'d). Signalled to codegen
-            // by `imm = 1` on the `Alloca`; a memory-mode-but-never-borrowed scalar keeps the memref
-            // (`imm = 0`). This matches the AST codegen, which allocas every mutable scalar as `!llvm.ptr`.
+            // by `IMM_ADDRESS_TAKEN` on the `Alloca`; a memory-mode-but-never-borrowed scalar keeps
+            // the memref (`imm = 0`). This matches the AST codegen, which allocas every mutable scalar
+            // as `!llvm.ptr`.
             let slot = if materialized_value {
-                self.emit_typed(Opcode::Alloca, Register(0), Register(0), v.ty.clone(), 1)
+                self.emit_typed(
+                    Opcode::Alloca,
+                    Register(0),
+                    Register(0),
+                    v.ty.clone(),
+                    crate::bytecode::IMM_ADDRESS_TAKEN,
+                )
             } else {
                 self.emit_alloca(v.ty.clone())
             };
@@ -2459,7 +2499,11 @@ impl<'r> Lowerer<'r> {
                     // as for a struct above. A place (`&x`, `&p.f`, `&t[i]`) declines: a copy of
                     // it would lose a write through `&mut`, and give `&x` two addresses.
                     LoweredTy::Scalar(_) | LoweredTy::Ptr if !names_a_place(&b.expr) => {
-                        let address_taken = matches!(v.ty, LoweredTy::Scalar(_)) as u64;
+                        let address_taken = if matches!(v.ty, LoweredTy::Scalar(_)) {
+                            crate::bytecode::IMM_ADDRESS_TAKEN
+                        } else {
+                            0
+                        };
                         let slot = self.emit_typed(
                             Opcode::Alloca,
                             Register(0),

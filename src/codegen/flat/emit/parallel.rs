@@ -222,20 +222,16 @@ impl FnEmit<'_> {
     }
 
     /// `vx.take_at_spawn`: the task takes the value in a slot at its `spawn` (`TaskTakes`). Only
-    /// a slot that is an `!llvm.ptr` gets one: a struct, a pointer or a scalar whose address is
-    /// taken. The task can reach into such a slot by its address. A scalar in a rank-0 memref is
-    /// only loaded, and the lowering copies it anyway.
+    /// a slot that is an `!llvm.ptr` gets one: a struct's slot or a `Slot::Alloca`. The task can
+    /// reach into such a slot by its address. A value in a rank-0 memref is only loaded, and the
+    /// lowering copies it anyway.
     pub(crate) fn op_task_takes(&mut self, ins: &HirInstruction) -> Lowered<()> {
         let r = ins.operand1.0 as usize;
         let value_ty = if let Some(&Some(gid)) = self.agg_of.get(r) {
             let agg = self.ctx.aggs.get(&gid).ok_or(crate::emitter_gap!())?;
             agg.struct_ty.clone()
-        } else if self.pslot_of.get(r).copied().unwrap_or(false) {
-            "!llvm.ptr".to_string()
-        } else if let Some(e) = self.sslot_of.get(r).cloned().flatten() {
-            mlir_scalar(&e).ok_or(crate::emitter_gap!())?.to_string()
-        } else if let Some(v) = self.vpslot_of.get(r).cloned().flatten() {
-            v.to_string()
+        } else if let Some(Some(Slot::Alloca(value))) = self.slot_of.get(r) {
+            value.mlir()?
         } else {
             return Ok(());
         };

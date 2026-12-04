@@ -4,6 +4,7 @@ use crate::syntax::*;
 use melior::ir::{
     attribute::{DenseI32ArrayAttribute, IntegerAttribute, TypeAttribute},
     operation::OperationBuilder,
+    r#type::TypeLike,
     Identifier, Type,
 };
 
@@ -1157,7 +1158,7 @@ impl<'c> LowerToMelior<'c> for AssignStmt {
         // rank-1 memref aliasing `o`) and `vector.store` the result back into it.
         // A place of a vector type, such as `v`, `*r` or `b.pos`, takes the vector as one value.
         let to_a_vector_place = matches!(gen.infer_ast_type(lhs), Some(syntax::Type::Simd(..)));
-        if rhs_ty.to_string().starts_with("vector<") && !to_a_vector_place {
+        if rhs_ty.is_vector() && !to_a_vector_place {
             gen.place_indices = place_indices.take();
             let lowered = gen.generate_expr(lhs, block);
             gen.place_indices = None;
@@ -1426,10 +1427,7 @@ impl<'c> LowerToMelior<'c> for AssignStmt {
                 return Ok(Some(new_b));
             }
             // A `&mut` to a mutable local holds that local's scalar memref.
-            let ptr_ty_str = ptr_ty.to_string();
-            let op_name = if ptr_ty_str.starts_with("memref<")
-                && !crate::codegen::generator::has_extents(&ptr_ty_str)
-            {
+            let op_name = if crate::codegen::generator::one_value_memref_element(ptr_ty).is_some() {
                 "memref.store"
             } else {
                 "llvm.store"

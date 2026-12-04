@@ -347,18 +347,12 @@ pub(crate) fn returns_through_slot(ty_text: &str) -> bool {
     ty_text.starts_with("memref<") && !ty_text.contains('?') && !ty_text.contains(',')
 }
 
-/// Whether a type spelling has an `x` outside a vector type, as the extents of `memref<4xf32>`
-/// have. The slot of one vector, `memref<vector<4xf64>>`, holds one value, as `memref<f64>` does.
-pub(crate) fn has_extents(ty_text: &str) -> bool {
-    let mut rest = ty_text;
-    while let Some(start) = rest.find("vector<") {
-        if rest[..start].contains('x') {
-            return true;
-        }
-        rest = &rest[start..];
-        rest = &rest[rest.find('>').map_or(rest.len(), |end| end + 1)..];
-    }
-    rest.contains('x')
+/// The element of `ty` when `ty` is a memref of one value, such as `memref<f64>`,
+/// `memref<vector<4xf64>>` or `memref<memref<f64>>`. The slot of a local is one.
+pub(crate) fn one_value_memref_element(ty: Type<'_>) -> Option<Type<'_>> {
+    use melior::ir::r#type::{MemRefType, ShapedTypeLike};
+    let memref = MemRefType::try_from(ty).ok()?;
+    (memref.rank() == 0).then(|| memref.element())
 }
 
 /// The width in bits of a scalar MLIR type, so `i8` gives 8. `None` for anything with no
@@ -601,11 +595,11 @@ impl<'c> MeliorGenerator<'c> {
             })
     }
 
+    /// Whether `ty` is the slot of a local that holds a value, not a reference: a memref of one
+    /// value that is not a memref, such as `memref<f64>` or `memref<vector<4xf64>>`.
     pub fn is_scalar_memref(&self, ty: &Type<'c>) -> bool {
-        let ty_str = ty.to_string();
-        ty_str.starts_with("memref<")
-            && !has_extents(&ty_str)
-            && !ty_str.starts_with("memref<memref<")
+        use melior::ir::r#type::TypeLike;
+        one_value_memref_element(*ty).is_some_and(|elem| !elem.is_mem_ref())
     }
 
     /// Adapt a closure-literal environment struct (`Closure_N`, the by-value capture record) to a
@@ -985,11 +979,7 @@ impl<'c> MeliorGenerator<'c> {
         // bitcast of the multi-word descriptor to a single pointer produces an `unrealized_conversion_cast`
         // that fails LLVM translation. Extract the memref's aligned data pointer instead, matching how a
         // nested `&mut r` is lowered (#278) — the resulting `!llvm.ptr` aliases the same storage. (#273)
-        if to_ty == self.ptr_ty
-            && from_str.starts_with("memref<")
-            && !has_extents(&from_str)
-            && !from_str.starts_with("memref<memref<")
-        {
+        if to_ty == self.ptr_ty && self.is_scalar_memref(&from_ty) {
             let raw_idx = block
                 .append_operation(
                     melior::ir::operation::OperationBuilder::new(
@@ -1029,11 +1019,7 @@ impl<'c> MeliorGenerator<'c> {
         // The reverse: `&y` of a variable that is not `mut` is a bare `!llvm.ptr`, given where a
         // `memref<i32>` reference is kept, as in `let mut r = &x; r = &y`. The memref is a rank-0
         // descriptor whose two pointers are `val` and whose offset is 0.
-        if from_ty == self.ptr_ty
-            && to_str.starts_with("memref<")
-            && !has_extents(&to_str)
-            && !to_str.starts_with("memref<memref<")
-        {
+        if from_ty == self.ptr_ty && self.is_scalar_memref(&to_ty) {
             use melior::ir::operation::OperationBuilder;
             let desc_ty =
                 Type::parse(self.context, "!llvm.struct<(ptr, ptr, i64)>").ok_or_else(|| {
