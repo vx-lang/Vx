@@ -24,10 +24,8 @@ extern {
   pub fn vx_hash_map_new_i32_i32() -> *mut i8;
   /// Insert a value under a key, replacing whatever was there.
   pub fn vx_hash_map_insert_i32_i32(ptr : *mut i8, key : i32, val : i32) -> i32;
-  /// A pointer to the value under a key, or null when the key is absent.
-  ///
-  /// Vx cannot test a pointer against null (Vx#714), so `contains_key` is the way to ask
-  /// whether the key is there.
+  /// A pointer to the value under a key, or null when the key is absent. `is_null_mut` from
+  /// `core::ptr` tests for null.
   pub fn vx_hash_map_get_i32_i32(ptr : *mut i8, key : i32) -> *mut i8;
   /// Is the key present?
   pub fn vx_hash_map_contains_key_i32_i32(ptr : *mut i8, key : i32) -> Bool;
@@ -40,10 +38,8 @@ extern {
   pub fn vx_hash_map_new_i32_f32() -> *mut i8;
   /// Insert a value under a key, replacing whatever was there.
   pub fn vx_hash_map_insert_i32_f32(ptr : *mut i8, key : i32, val : f32) -> i32;
-  /// A pointer to the value under a key, or null when the key is absent.
-  ///
-  /// Vx cannot test a pointer against null (Vx#714), so `contains_key` is the way to ask
-  /// whether the key is there.
+  /// A pointer to the value under a key, or null when the key is absent. `is_null_mut` from
+  /// `core::ptr` tests for null.
   pub fn vx_hash_map_get_i32_f32(ptr : *mut i8, key : i32) -> *mut i8;
   /// Is the key present?
   pub fn vx_hash_map_contains_key_i32_f32(ptr : *mut i8, key : i32) -> Bool;
@@ -207,9 +203,9 @@ impl<K : Hash + Eq, V> HashMap<K, V> {
     while groups * 14 < n {
       groups = groups * 2;
     }
-    let ctrl : *mut u8 = vec_alloc(1, (groups as i64) * 16 + 16);
+    let ctrl : *mut u8 = vec_alloc(1, (groups as i64) * 16 + 16, vec_align());
     map_fill_empty(ctrl, groups);
-    let entries : *mut MapEntry<K, V> = vec_alloc(sizeof<MapEntry<K, V>>(), (groups as i64) * 16);
+    let entries : *mut MapEntry<K, V> = vec_alloc(sizeof<MapEntry<K, V>>(), (groups as i64) * 16, heap_align<MapEntry<K, V>>());
     return HashMap<K, V> {
       ctrl : ctrl,
       entries : entries,
@@ -485,7 +481,7 @@ impl<K, V> Drop for HashMap<K, V> {
     unsafe { dealloc(ctrl, vec_align()) };
     if sizeof<MapEntry<K, V>>() > 0 {
       let entries : *mut i8 = self.entries;
-      unsafe { dealloc(entries, vec_align()) };
+      unsafe { dealloc(entries, heap_align<MapEntry<K, V>>()) };
     }
   }
 }

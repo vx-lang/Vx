@@ -18,6 +18,15 @@
   </entry>
 
   <entry>
+    <title>A SPIR-V backend for Intel GPUs</title>
+    <link href="https://vxlang.org/blog/a-spirv-backend-for-intel-gpus.html"/>
+    <id>https://vxlang.org/blog/a-spirv-backend-for-intel-gpus.html</id>
+    <updated>2026-12-02T18:00:00Z</updated>
+    <author><name>Aditya Kumar</name></author>
+    <summary>Vx now compiles GPU kernels for arch: spirv64 to binary SPIR-V device images and runs them on Intel GPUs. The dispatch library loads each image through Level Zero and sends matrix products to oneMKL on a SYCL queue, sharing one context and device. Violet White built almost all of this backend as Vx's first community target: the Intel Arc A770 machine file, the address-space and dtypes checks, the length-prefixed binary payload, the SPIR-V compiler pipeline and tensor argument flattener, the Level Zero and SYCL runtime dispatch library, and the Arc A770 conformance suite. Together with the follow-up passes, Vx now runs block, subgroup and lane loops, Workgroup shared tiles, atomics, helper calls, bf16, fp8, fp4, 4-bit integers, OpenCL math functions and assert on SPIR-V. Along the way we hit five problems, including atomic loads lowered to plain loads, dirty upper bits in 4-bit and 3-bit integers, and a static map that gave later kernels duplicate SPIR-V ids. Every SPIR-V test program also runs on a plain CPU through PoCL.</summary>
+  </entry>
+
+  <entry>
     <title>Why Vx is easier to read than C++ and Rust</title>
     <link href="https://vxlang.org/blog/why-vx-is-easier-to-read-than-cpp-and-rust.html"/>
     <id>https://vxlang.org/blog/why-vx-is-easier-to-read-than-cpp-and-rust.html</id>

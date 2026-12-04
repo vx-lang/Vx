@@ -29,6 +29,7 @@
 #include "mlir/Dialect/Linalg/Transforms/Transforms.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/MemRef/Transforms/Transforms.h"
 #include "mlir/Dialect/NVGPU/IR/NVGPUDialect.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/UB/IR/UBOps.h"
@@ -42,6 +43,7 @@
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/InitAllPasses.h"
 #include "mlir/Interfaces/CallInterfaces.h"
+#include "mlir/Interfaces/FunctionInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Pass/PassRegistry.h"
@@ -7980,10 +7982,11 @@ static Operation *resultSlotStore(vx::SpawnOp task, Value &slot) {
 }
 
 /// The value that a load of the stack slot `capture` gives, when the task
-/// only loads it: a scalar local, the cell of a `let mut` tensor, or a struct
-/// that the task moves or copies. The task copies such a slot at its `spawn`
-/// (T4), because the variable may end, and its slot get a new value, before
-/// the task reads it. A null type for any other capture.
+/// only loads it: a scalar local, or the cell of a `let mut` tensor. The task
+/// copies such a slot at its `spawn` (T4), because the variable may end, and
+/// its slot get a new value, before the task reads it. A null type for any
+/// other capture. A slot that the task moves or copies and can reach by its
+/// address, such as a struct, has a `vx.take_at_spawn` instead.
 static Type copiedAtSpawn(Value capture, Region &body) {
   Type loaded;
   if (auto type = dyn_cast<MemRefType>(capture.getType())) {
@@ -8015,6 +8018,69 @@ static SmallVector<Operation *> loadsIn(Value slot, func::FuncOp fn) {
     if (isa<memref::LoadOp, LLVM::LoadOp>(user) && fn->isProperAncestor(user))
       loads.push_back(user);
   return loads;
+}
+
+/// The blocks of the region of `task` that are on a cycle through the block of
+/// `task`: the code of a loop around the `spawn`. Empty when no loop is around
+/// it in its region.
+static SmallPtrSet<Block *, 8> loopAroundSpawn(vx::SpawnOp task) {
+  Block *start = task->getBlock();
+  auto walk = [start](bool forward) {
+    SmallPtrSet<Block *, 8> seen;
+    SmallVector<Block *> work;
+    auto next = [&](Block *b) {
+      if (forward)
+        work.append(b->getSuccessors().begin(), b->getSuccessors().end());
+      else
+        work.append(b->getPredecessors().begin(), b->getPredecessors().end());
+    };
+    next(start);
+    while (!work.empty()) {
+      Block *b = work.pop_back_val();
+      if (seen.insert(b).second)
+        next(b);
+    }
+    return seen;
+  };
+  SmallPtrSet<Block *, 8> after = walk(true);
+  SmallPtrSet<Block *, 8> loop;
+  if (!after.contains(start))
+    return loop;
+  for (Block *b : walk(false))
+    if (after.contains(b))
+      loop.insert(b);
+  return loop;
+}
+
+/// Whether code outside `task`, in a block of `loop`, gives the stack slot
+/// `slot` a new value: a store to it or to a field of it, or a new start of its
+/// lifetime, as the `let` of a variable in a loop makes in each pass.
+static bool newValueOnLoop(Value slot, vx::SpawnOp task,
+                           const SmallPtrSet<Block *, 8> &loop) {
+  Region *region = task->getParentRegion();
+  SmallVector<Value> places = {slot};
+  while (!places.empty()) {
+    Value place = places.pop_back_val();
+    for (OpOperand &use : place.getUses()) {
+      Operation *user = use.getOwner();
+      if (task->isAncestor(user))
+        continue;
+      Block *block = region->findAncestorBlockInRegion(*user->getBlock());
+      if (!block || !loop.contains(block))
+        continue;
+      if (auto gep = dyn_cast<LLVM::GEPOp>(user)) {
+        places.push_back(gep.getResult());
+        continue;
+      }
+      auto store = dyn_cast<LLVM::StoreOp>(user);
+      auto cellStore = dyn_cast<memref::StoreOp>(user);
+      if ((store && store.getAddr() == place) ||
+          (cellStore && cellStore.getMemRef() == place) ||
+          isa<LLVM::LifetimeStartOp>(user))
+        return true;
+    }
+  }
+  return false;
 }
 
 /// Outlines `task` into a function that runs on a thread of `group`.
@@ -8055,19 +8121,61 @@ static LogicalResult lowerTask(vx::SpawnOp task, Value group, ModuleOp module,
   if (resultSlot)
     captures.insert(resultSlot);
 
+  // The slots that the task moves or copies, which the checker marked with
+  // `vx.take_at_spawn`. The `spawn` copies each one into the task, whatever the
+  // task does with it. Then the code around the task can give the slot a new
+  // value, as the next pass of a loop does, before the task reads it.
+  DenseMap<Value, Type> taken;
+  SmallVector<vx::TakeAtSpawnOp> takeOps;
+  body.walk([&](vx::TakeAtSpawnOp op) {
+    if (op->getParentOfType<vx::SpawnOp>() != task)
+      return;
+    takeOps.push_back(op);
+    Value slot = op.getSlot();
+    assert(captures.contains(slot) && "a task takes a slot from outside it");
+    assert(isa<LLVM::LLVMPointerType>(slot.getType()) &&
+           "a task takes a value from a place in memory");
+    auto [it, inserted] = taken.try_emplace(slot, op.getValueType());
+    assert((inserted || it->second == op.getValueType()) &&
+           "a task takes a slot with one type");
+    (void)it;
+    (void)inserted;
+  });
+
   // The environment: the header, then one field for each captured value, then
   // the result when no slot takes it.
   // A copied slot has the type of its value, and every other capture its own.
   SmallVector<Type> copied;
   SmallVector<Type> fieldTypes = {ptrTy, i64Ty};
   for (Value capture : captures) {
-    Type copy = capture != resultSlot ? copiedAtSpawn(capture, body) : Type();
+    Type copy;
+    if (auto it = taken.find(capture); it != taken.end())
+      copy = it->second;
+    else if (capture != resultSlot)
+      copy = copiedAtSpawn(capture, body);
     copied.push_back(copy);
     Type type = copy ? copy : capture.getType();
     Type field = converter.convertType(type);
     if (!field)
       return task.emitError("a task cannot take a value of type ") << type;
     fieldTypes.push_back(field);
+  }
+  // A task that nothing joins runs until its `tasks` block ends. When a loop
+  // around its `spawn` gives a slot a new value in each pass, the task must
+  // copy the slot: with the address, it can read the value of a later pass.
+  if (task.getNumResults() == 0) {
+    SmallPtrSet<Block *, 8> loop = loopAroundSpawn(task);
+    for (auto [i, capture] : llvm::enumerate(captures)) {
+      bool slot = capture.getDefiningOp<LLVM::AllocaOp>() ||
+                  capture.getDefiningOp<memref::AllocaOp>();
+      if (!copied[i] && slot && !loop.empty() &&
+          newValueOnLoop(capture, task, loop))
+        return task.emitError(
+            "the compiler gives this task the address of a variable, and the "
+            "loop around the `spawn` gives the variable a new value in each "
+            "pass. So the task can read the value of a later pass. This is a "
+            "bug in the compiler");
+    }
   }
   std::optional<unsigned> resultField;
   Type resultFieldType;
@@ -8116,13 +8224,22 @@ static LogicalResult lowerTask(vx::SpawnOp task, Value group, ModuleOp module,
         cast->setAttr("vx.task_takes", UnitAttr::get(ctx));
       v = cast.getResult(0);
     }
+    // A slot that the task takes: the task gets a slot of its own with the
+    // value, and each use in the task goes to that slot.
+    if (taken.contains(capture)) {
+      Value one = LLVM::ConstantOp::create(b, loc, b.getI32Type(),
+                                           b.getI32IntegerAttr(1));
+      Value own = LLVM::AllocaOp::create(b, loc, ptrTy, type, one);
+      LLVM::StoreOp::create(b, loc, v, own);
+      v = own;
+    }
     inTask.push_back(v);
   }
   Block *first = &body.front();
   fn.getBody().getBlocks().splice(fn.getBody().end(), body.getBlocks());
   cf::BranchOp::create(b, loc, first);
   for (auto [i, capture] : llvm::enumerate(captures)) {
-    if (copied[i]) {
+    if (copied[i] && !taken.contains(capture)) {
       for (Operation *load : loadsIn(capture, fn)) {
         load->getResult(0).replaceAllUsesWith(inTask[i]);
         load->erase();
@@ -8133,6 +8250,16 @@ static LogicalResult lowerTask(vx::SpawnOp task, Value group, ModuleOp module,
       return fn->isProperAncestor(use.getOwner());
     });
   }
+  for (vx::TakeAtSpawnOp op : takeOps)
+    op.erase();
+  // A copied capture has no use left in the task: the task never reads the
+  // slot outside it.
+  for (auto [i, capture] : llvm::enumerate(captures))
+    assert((!copied[i] || llvm::none_of(capture.getUsers(),
+                                        [&](Operation *user) {
+                                          return fn->isProperAncestor(user);
+                                        })) &&
+           "a task reads a slot outside it that it copied");
   Value slotInTask;
   if (resultSlot)
     slotInTask = inTask[llvm::find(captures, resultSlot) - captures.begin()];
@@ -14135,6 +14262,133 @@ struct RaiseLoopAccessesPass
   }
 };
 
+// Upstream's `expand-strided-metadata` with the same patterns, but with
+// `Normal` region simplification, not the default `Aggressive`, which merges
+// blocks. A merge of two blocks that differ only in which stack slot they use
+// makes one block that takes the slot as an argument, and LLVM then cannot keep
+// that slot in registers. Each `?` ends in such a block, so a merge left a
+// `Result`-returning function with many slots, too large for LLVM to inline.
+struct ExpandStridedMetadataPass
+    : public PassWrapper<ExpandStridedMetadataPass, OperationPass<>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ExpandStridedMetadataPass)
+
+  llvm::StringRef getArgument() const override {
+    return "vx-expand-strided-metadata";
+  }
+
+  llvm::StringRef getDescription() const override {
+    return "Upstream's expand-strided-metadata, without block merging";
+  }
+
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<affine::AffineDialect, arith::ArithDialect,
+                    memref::MemRefDialect>();
+  }
+
+  void runOnOperation() override {
+    RewritePatternSet patterns(&getContext());
+    memref::populateExpandStridedMetadataPatterns(patterns);
+    GreedyRewriteConfig config;
+    config.setRegionSimplificationLevel(GreedySimplifyRegionLevel::Normal);
+    if (failed(
+            applyPatternsGreedily(getOperation(), std::move(patterns), config)))
+      signalPassFailure();
+  }
+};
+
+// Runs `pipeline` on each function that has an op of `dialect`, and leaves
+// the other functions as they are. It is for an upstream pass that merges
+// blocks (see `ExpandStridedMetadataPass`) and has work to do in few
+// functions: `convert-vector-to-llvm` and `convert-linalg-to-loops`.
+struct OnFunctionsUsingPass
+    : public PassWrapper<OnFunctionsUsingPass, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(OnFunctionsUsingPass)
+
+  OnFunctionsUsingPass() = default;
+  OnFunctionsUsingPass(const OnFunctionsUsingPass &other)
+      : PassWrapper(other), nested(other.nested) {}
+
+  llvm::StringRef getArgument() const override {
+    return "vx-on-functions-using";
+  }
+
+  llvm::StringRef getDescription() const override {
+    return "Runs a pipeline on each function that has an op of a dialect";
+  }
+
+  LogicalResult initializeOptions(
+      StringRef options,
+      function_ref<LogicalResult(const Twine &)> errorHandler) override {
+    if (failed(Pass::initializeOptions(options, errorHandler)))
+      return failure();
+    nested = OpPassManager(OpPassManager::Nesting::Implicit);
+    if (failed(parsePassPipeline(pipeline, nested)))
+      return errorHandler("vx-on-functions-using: the pipeline `" + pipeline +
+                          "` does not parse");
+    return success();
+  }
+
+  void getDependentDialects(DialectRegistry &registry) const override {
+    nested.getDependentDialects(registry);
+  }
+
+  void runOnOperation() override {
+    if (dialect.empty() || pipeline.empty()) {
+      getOperation().emitError("vx-on-functions-using needs a dialect and a "
+                               "pipeline");
+      return signalPassFailure();
+    }
+    auto inDialect = [&](Operation *op) {
+      return op->getName().getDialectNamespace() == dialect;
+    };
+    // An op of the dialect outside every function would not be lowered.
+    WalkResult outside = getOperation()->walk([&](Operation *op) {
+      if (inDialect(op) && !op->getParentOfType<FunctionOpInterface>()) {
+        op->emitError("vx-on-functions-using: this op is outside every "
+                      "function, so `")
+            << pipeline << "` would not run on it";
+        return WalkResult::interrupt();
+      }
+      return WalkResult::advance();
+    });
+    if (outside.wasInterrupted())
+      return signalPassFailure();
+
+    SmallVector<FunctionOpInterface> users, others;
+    getOperation()->walk<WalkOrder::PreOrder>([&](FunctionOpInterface fn) {
+      if (fn->walk([&](Operation *op) {
+              return inDialect(op) ? WalkResult::interrupt()
+                                   : WalkResult::advance();
+            }).wasInterrupted())
+        users.push_back(fn);
+      else
+        others.push_back(fn);
+      return WalkResult::skip();
+    });
+    for (FunctionOpInterface fn : users)
+      if (failed(runPipeline(nested, fn)))
+        return signalPassFailure();
+    // The upstream pass would also fold and remove dead ops in the other
+    // functions, as its greedy driver does with no pattern to apply. Do the
+    // same, without the block merging. `convert-linalg-to-loops` also applies
+    // the canonicalization patterns of `memref.dim`, `tensor.dim` and
+    // `affine.apply` to every function. Those do not run here. This is
+    // probably harmless: `lower-affine` runs next, and the tests pass.
+    GreedyRewriteConfig config;
+    config.setRegionSimplificationLevel(GreedySimplifyRegionLevel::Normal);
+    FrozenRewritePatternSet noPatterns{RewritePatternSet(&getContext())};
+    for (FunctionOpInterface fn : others)
+      (void)applyPatternsGreedily(fn, noPatterns, config);
+  }
+
+  Option<std::string> dialect{*this, "dialect",
+                              llvm::cl::desc("The namespace of the dialect")};
+  Option<std::string> pipeline{
+      *this, "pipeline",
+      llvm::cl::desc("The pipeline to run on each function that uses it")};
+  OpPassManager nested{OpPassManager::Nesting::Implicit};
+};
+
 // Upstream's `convert-linalg-to-affine-loops` makes an `affine.for` for each
 // loop of a linalg op, with a size of an operand as its bound. A size that a
 // loop computes, such as that of a tensor made in the loop, is not an affine
@@ -14184,7 +14438,11 @@ struct LinalgToAffineLoopsPass
     patterns.add<Lower>(context);
     memref::DimOp::getCanonicalizationPatterns(patterns, context);
     affine::AffineApplyOp::getCanonicalizationPatterns(patterns, context);
-    (void)applyPatternsGreedily(getOperation(), std::move(patterns));
+    // `Normal`, not the default `Aggressive`, which merges blocks. See
+    // `ExpandStridedMetadataPass`.
+    GreedyRewriteConfig config;
+    config.setRegionSimplificationLevel(GreedySimplifyRegionLevel::Normal);
+    (void)applyPatternsGreedily(getOperation(), std::move(patterns), config);
   }
 };
 
@@ -15181,6 +15439,12 @@ void registerVxPasses() {
   });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return std::make_unique<UnrollLoopsPass>();
+  });
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+    return std::make_unique<ExpandStridedMetadataPass>();
+  });
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+    return std::make_unique<OnFunctionsUsingPass>();
   });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return std::make_unique<LinalgToAffineLoopsPass>();

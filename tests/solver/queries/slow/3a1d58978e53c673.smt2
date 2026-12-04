@@ -1,5 +1,5 @@
 (set-info :status unsat)
-(set-option :rlimit 520)
+(set-option :rlimit 234)
 (set-logic QF_LIA)
 (declare-const |col| Int)
 (assert (<= (- 2147483648) |col| (- 2147483648 1)))
