@@ -141,6 +141,7 @@ struct Access {
 struct Proof<'c> {
     /// The parameters with an `atomic` clause, for each function that has one.
     contracts: &'c HashMap<String, Vec<usize>>,
+    effects: &'c super::call_effects::CallEffects,
     /// The names of the generic functions.
     templates: &'c HashSet<String>,
     /// The shape of the tile of each `lanes::copy` out of shared memory, by the position of its
@@ -213,6 +214,7 @@ pub(crate) fn across_loop_race(
     f: &ForLoopStmt,
     level: &str,
     contracts: &HashMap<String, Vec<usize>>,
+    effects: &super::call_effects::CallEffects,
     templates: &HashSet<String>,
     copies_out: &HashMap<Span, Vec<u64>>,
     claims: &HashMap<String, (Claim, ElementType)>,
@@ -228,6 +230,7 @@ pub(crate) fn across_loop_race(
     let prove = |limits: HashMap<String, i128>| {
         let mut p = Proof {
             contracts,
+            effects,
             templates,
             copies_out,
             own: String::new(),
@@ -835,7 +838,7 @@ impl Proof<'_> {
                 // Making a tensor writes only the new tensor.
                 // A lane reduction reads its tensor and writes nothing. The type checker
                 // refuses a name after `lanes::` that is not one.
-                let pure = crate::hir::check::parallel::parallel_pure_call(&fc.name)
+                let pure = !self.effects.for_callee(&fc.name).may_write_memory
                     || is_tensor_alloc_call(fc)
                     || fc.name.as_ref().starts_with("lanes::");
                 // A call with an atomic contract changes only the tensors that it names.
@@ -986,20 +989,15 @@ impl Proof<'_> {
             ),
             // The rest hold only expressions.
             _ => {
-                let mut subs: Vec<Expr> = Vec::new();
-                crate::syntax::visit_expr(e, &mut |s| {
-                    if !std::ptr::eq(s, e) {
-                        subs.push(s.clone());
+                let mut operands: Vec<&Expr> = Vec::new();
+                crate::syntax::visit_expr_pruned(e, &mut |s| {
+                    if std::ptr::eq(s, e) {
+                        return true;
                     }
+                    operands.push(s);
+                    false
                 });
-                // Only the direct operands: `visit_expr` also yields what they hold.
-                let mut direct: Vec<Expr> = Vec::new();
-                for s in subs {
-                    if !direct.iter().any(|d| contains(d, &s)) {
-                        direct.push(s);
-                    }
-                }
-                for s in &direct {
+                for s in operands {
                     self.expr(s);
                 }
             }
@@ -1767,11 +1765,4 @@ fn what(e: &Expr) -> &'static str {
         Expr::ComptimeBlock(_) => "a `comptime` block",
         _ => "a derivative",
     }
-}
-
-/// Whether `inner` is inside `outer`.
-fn contains(outer: &Expr, inner: &Expr) -> bool {
-    let mut found = false;
-    crate::syntax::visit_expr(outer, &mut |e| found |= e == inner);
-    found
 }

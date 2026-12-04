@@ -54,6 +54,7 @@ fn test_ak_module_add_function() -> Result<(), String> {
         module_path: "core::test".into(),
         file: None,
         package: None,
+        standard_library: false,
         externs: vec![],
         structs: vec![],
         enums: vec![],
@@ -66,6 +67,7 @@ fn test_ak_module_add_function() -> Result<(), String> {
         memories: vec![],
         transfer_impls: Vec::new(),
         macro_call_sites: Vec::new(),
+        macro_homes: Vec::new(),
         no_trusted_code: None,
     };
 

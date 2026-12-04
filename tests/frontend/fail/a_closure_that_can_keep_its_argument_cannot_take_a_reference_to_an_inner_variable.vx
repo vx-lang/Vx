@@ -1,0 +1,79 @@
+//===- a_closure_that_can_keep_its_argument_cannot_take_a_reference_to_an_inner_variable.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// Each closure here can store its argument: in a variable it changes, or through a `&mut` that
+// it holds or that a struct it reads holds. The closure outlives the block, so it cannot take a
+// reference to a variable of the block.
+import std::vec;
+
+// CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+9]]:11: `keep` is given a value that points at a variable of an inner block
+fn sets_a_variable_it_changes() -> i32 {
+  let x : i64 = 1;
+  let mut r : &i64 = &x;
+  let keep = | s : &i64 | {
+    r = s;
+  };
+  if true {
+    let n : i64 = 3;
+    keep(&n);
+  }
+  keep(&x);
+  return 0;
+}
+
+// CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+8]]:11: `push` is given a value that points at a variable of an inner block
+fn pushes_to_a_vec_it_changes() -> i32 {
+  let mut v : Vec<&i64> = Vec::new();
+  let push = | s : &i64 | {
+    v.push(s);
+  };
+  if true {
+    let n : i64 = 3;
+    push(&n);
+  }
+  return 0;
+}
+
+// CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+9]]:10: `put` is given a value that points at a variable of an inner block
+fn pushes_through_a_held_mut() -> i32 {
+  let mut v : Vec<&i64> = Vec::new();
+  let w : &mut Vec<&i64> = &mut v;
+  let put = | s : &i64 | {
+    w.push(s);
+  };
+  if true {
+    let n : i64 = 3;
+    put(&n);
+  }
+  return 0;
+}
+
+struct Holder {
+  w : &mut Vec<&i64>,
+}
+
+// CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+11]]:10: `put` is given a value that points at a variable of an inner block
+fn pushes_through_a_mut_in_a_struct_it_reads() -> i32 {
+  let mut v : Vec<&i64> = Vec::new();
+  let h : Holder = Holder {
+    w : &mut v
+  };
+  let put = | s : &i64 | {
+    h.w.push(s);
+  };
+  if true {
+    let n : i64 = 3;
+    put(&n);
+  }
+  return 0;
+}
+
+fn main() -> i32 {
+  return 0;
+}

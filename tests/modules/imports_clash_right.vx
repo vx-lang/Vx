@@ -1,0 +1,17 @@
+//===- imports_clash_right.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Declares no `Point`, so it sees the one of clash_right.
+import tests::modules::clash_right;
+
+pub fn right_y() -> i32 {
+  let p = Point {
+    y : 4,
+    z : 0i64
+  };
+  return p.y;
+}
