@@ -374,7 +374,7 @@ pub(crate) fn extract_mlir_element_type(ty: Type<'_>) -> Result<&'static str, St
     if !(crate::codegen::generator::is_any_memref(ty) || ty.is_tensor()) {
         return Err(unsupported());
     }
-    let elem = unsafe { Type::from_raw(mlir_sys::mlirShapedTypeGetElementType(ty.to_raw())) };
+    let elem = crate::codegen::generator::shaped_element(ty).ok_or_else(unsupported)?;
     if let Ok(int) = melior::ir::r#type::IntegerType::try_from(elem) {
         return match (int.is_signless(), int.width()) {
             (true, 1) => Ok("i1"),
