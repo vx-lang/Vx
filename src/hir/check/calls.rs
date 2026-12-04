@@ -1253,10 +1253,24 @@ impl<'a> TypeChecker<'a> {
                 };
                 let held = args.len() > 1
                     && self.hold_for_the_arguments(None, false, before_operands.as_ref());
+                // The call uses the function, which can be a closure, and the values of its
+                // arguments after its arguments run.
+                let arg_names = if args.is_empty() || self.speculating {
+                    Vec::new()
+                } else {
+                    self.holders_in_each(args)
+                };
+                let mut held_names = std::iter::once(resolved_name.to_string()).collect();
+                let operands = !arg_names.is_empty()
+                    && self.start_the_operands(std::collections::HashSet::new());
                 for (i, arg) in args.iter_mut().enumerate() {
                     if i > 0 {
                         self.hold_the_borrows_of_the_operands(held, before_operands.as_ref());
                     }
+                    self.next_operand(
+                        operands,
+                        Self::used_after_operand(&held_names, &arg_names, i),
+                    );
                     // A `splat(x)` takes the vector type of its parameter.
                     let splat_ty = reborrow_plan
                         .callee_sig
@@ -1271,9 +1285,11 @@ impl<'a> TypeChecker<'a> {
                     } else {
                         self.check_expr_type_flag(arg, arg_consume)
                     };
+                    self.hold_the_value(&ty, arg_names.get(i), &mut held_names);
                     arg_types.push(ty);
                 }
                 self.release_the_arguments(held);
+                self.end_the_operands(operands);
                 if resolved_name == "Tensor".into() {
                     self.fold_shape_args(args);
                 }
@@ -4382,6 +4398,20 @@ impl<'a> TypeChecker<'a> {
                 } else {
                     self.borrows_before_the_operands()
                 };
+                // The arguments run after the receiver, and the call uses the receiver and the
+                // values of its arguments after its arguments run.
+                let arg_names = if args.is_empty() || self.speculating {
+                    Vec::new()
+                } else {
+                    self.holders_in_each(args)
+                };
+                let mut held_names = self
+                    .holders_in_each(std::slice::from_ref(&**obj))
+                    .pop()
+                    .filter(|_| !arg_names.is_empty())
+                    .unwrap_or_default();
+                let operands = !arg_names.is_empty()
+                    && self.start_the_operands(arg_names.iter().flatten().cloned().collect());
                 let mut base_ty = self.check_expr_type_flag(obj, receiver_is_a_call);
                 self.allow_cross_topology = prev_allow;
                 self.warn_wait_in_drop(&base_ty, _method, &method_span);
@@ -4443,27 +4473,33 @@ impl<'a> TypeChecker<'a> {
                     if i > 0 {
                         self.hold_the_borrows_of_the_operands(held, before_operands.as_ref());
                     }
+                    self.next_operand(
+                        operands,
+                        Self::used_after_operand(&held_names, &arg_names, i),
+                    );
                     // `reduce`'s start value gets an expected type here, and so does a
                     // `splat(x)` given to a method of a vector: the vector's type. Every other
                     // argument keeps the one it inherits.
                     let splat_ty = (is_bare_splat(arg) && matches!(receiver, Type::Simd(..)))
                         .then(|| receiver.clone());
-                    let Some(init_ty) = reduce_init_ty.clone().filter(|_| i == 0).or(splat_ty)
-                    else {
+                    let ty = match reduce_init_ty.clone().filter(|_| i == 0).or(splat_ty) {
                         // A method of a struct is written in Vx, as a function is.
-                        let ty = if of_a_struct {
+                        None if of_a_struct => {
                             self.check_whole_value(arg, |c, e| c.check_expr_type(e))
-                        } else {
-                            self.check_expr_type(arg)
-                        };
-                        checked_arg_types.push(ty);
-                        continue;
+                        }
+                        None => self.check_expr_type(arg),
+                        Some(init_ty) => {
+                            let prev = self.expected_type.replace(init_ty);
+                            let ty = self.check_expr_type(arg);
+                            self.expected_type = prev;
+                            ty
+                        }
                     };
-                    let prev = self.expected_type.replace(init_ty);
-                    checked_arg_types.push(self.check_expr_type(arg));
-                    self.expected_type = prev;
+                    self.hold_the_value(&ty, arg_names.get(i), &mut held_names);
+                    checked_arg_types.push(ty);
                 }
                 self.release_the_arguments(held);
+                self.end_the_operands(operands);
                 self.refuse_a_move_of_the_receiver(
                     receiver_place.as_ref(),
                     moved_before_args,

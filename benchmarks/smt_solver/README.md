@@ -1,8 +1,8 @@
 # The solver written in Vx against z3, on the obligations of seam.rs
 
-With `VX_SOLVER=vx`, `src/hir/seam.rs` sends each seam obligation to the solver of
-`std::algo::smt`, which vxc loads as the library `libvx_solver`. vxc then checks each answer. With
-no `VX_SOLVER`, it sends the obligations to a z3 process. This benchmark times both.
+By default, `src/hir/seam.rs` sends each seam obligation to the solver of `std::algo::smt`, which
+vxc loads as the library `libvx_solver`. vxc then checks each answer. With `VX_SOLVER=z3`, it
+sends the obligations to a z3 process. This benchmark times both.
 
 The ignored test `seam::tests::bench_vx_against_z3` measures three things:
 

@@ -2096,9 +2096,12 @@ impl CompilerDriver {
         // extern is not a function (not in `fn_map`), so it is skipped here and declared
         // `func.func private` at emit; the JIT links it. Decline (→ AST fallback) if any reachable
         // function is outside the flat subset — never a wrong result.
-        let mut worklist: Vec<crate::symbol::Symbol> = mods[0]
-            .functions
+        // An imported module's `extern fn` is a root too: C code linked into the program can call
+        // it when no Vx function does.
+        let mut worklist: Vec<crate::symbol::Symbol> = mods[1..]
             .iter()
+            .flat_map(|m| m.functions.iter().filter(|f| f.exported))
+            .chain(&mods[0].functions)
             .filter(|f| f.generics.is_empty())
             .map(|f| f.name.clone())
             .collect();
@@ -2173,11 +2176,21 @@ impl CompilerDriver {
             Vec<crate::gid::TypeId>,
         )> = Vec::new();
         // A library function's own calls are followed too: their bodies are in the interface as
-        // well, and nothing in this compile names them.
+        // well, and nothing in this compile names them. So is each `extern fn` of the library,
+        // which C code linked into the program can call.
+        let mut exported: Vec<crate::gid::TypeId> = session
+            .registry
+            .bodies
+            .iter()
+            .filter(|(_, body)| body.exported)
+            .map(|(gid, _)| *gid)
+            .collect();
+        exported.sort_by_key(|gid| gid.words);
         let mut pending: std::collections::VecDeque<crate::gid::TypeId> = lowered_names
             .iter()
             .filter(|name| !fn_map.contains_key(*name))
             .filter_map(|name| session.registry.fn_sigs.get(name).map(|sig| sig.gid))
+            .chain(exported)
             .collect();
         let mut linked = std::collections::HashSet::new();
         while let Some(gid) = pending.pop_front() {

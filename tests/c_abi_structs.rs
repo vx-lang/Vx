@@ -477,6 +477,9 @@ pub extern fn vx_lib_make_three(a : u64) -> Three {
 pub extern fn vx_lib_sum(i : Ints, t : Three) -> i64 {
   return (i.a as i64) * 1000 + (i.b as i64) * 100 + ((t.a + t.b + t.c) as i64);
 }
+pub extern fn vx_lib_only_c_calls(a : i64) -> i64 {
+  return a * 2;
+}
 "#;
 
 const LIBRARY_USER: &str = r#"
@@ -502,6 +505,7 @@ typedef struct { uint64_t a, b, c; } Three;
 Ints vx_lib_make_ints(int32_t a, int32_t b);
 Three vx_lib_make_three(uint64_t a);
 int64_t vx_lib_sum(Ints i, Three t);
+int64_t vx_lib_only_c_calls(int64_t a);
 void call_library(void) {
   Ints i = vx_lib_make_ints(-4, 5);
   printf("vx_lib_make_ints: %d %d\n", i.a, i.b);
@@ -511,6 +515,7 @@ void call_library(void) {
   Ints j = {6, 7};
   Three u = {1, 2, 3};
   printf("vx_lib_sum: %lld\n", (long long)vx_lib_sum(j, u));
+  printf("vx_lib_only_c_calls: %lld\n", (long long)vx_lib_only_c_calls(21));
 }
 "#;
 
@@ -527,6 +532,10 @@ const LIBRARY_EXPECTED: &[(&str, &str)] = &[
     (
         "vx_lib_sum: 6706",
         "C calls the library: a struct of more than 16 bytes goes in memory",
+    ),
+    (
+        "vx_lib_only_c_calls: 42",
+        "the program has an extern fn of the library that only C calls",
     ),
 ];
 
@@ -547,4 +556,26 @@ fn structs_pass_to_and_from_c_through_a_library_interface() -> Result<(), String
     let flags = ["--link-interface", interface.to_str().unwrap()];
     let output = build_and_run(dir.path(), LIBRARY_USER, LIBRARY_C_FUNCTIONS, &flags)?;
     check(&output, LIBRARY_EXPECTED, &flags)
+}
+
+// A library imported from source gives the program its `extern fn`s too, also the one that only C
+// calls.
+fn check_library_imported_from_source(vxc_flags: &[&str]) -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|e| format!("create a test directory: {e}"))?;
+    std::fs::write(dir.path().join("library.vx"), LIBRARY)
+        .map_err(|e| format!("write the library: {e}"))?;
+    let program = format!("import library;\n{LIBRARY_USER}");
+    let output = build_and_run(dir.path(), &program, LIBRARY_C_FUNCTIONS, vxc_flags)?;
+    check(&output, LIBRARY_EXPECTED, vxc_flags)
+}
+
+#[test]
+fn structs_pass_to_and_from_c_through_a_library_imported_from_source() -> Result<(), String> {
+    check_library_imported_from_source(&[])
+}
+
+#[test]
+fn structs_pass_to_and_from_c_through_a_library_imported_from_source_with_the_legacy_generator(
+) -> Result<(), String> {
+    check_library_imported_from_source(&["--legacy-codegen"])
 }

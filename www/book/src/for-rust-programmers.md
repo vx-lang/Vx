@@ -31,6 +31,8 @@ lists what to change. Each item shows the Rust form and the Vx form.
 - **Closure parameters have types.** `|x| x + 1` is `| x : i64 | x + 1`.
 - **No `async`, and no tokio.** A `tasks` block and `spawn` start tasks, and a function that waits
   is a normal function. [Writing parallel code](writing-parallel-code.md) maps tokio to Vx.
+- **A `Mutex` has no poisoning.** `m.lock().unwrap()` is `m.lock()`. A `panic` stops the program
+  and does not unwind, so no task sees a value that a panic left half changed.
 - **No `impl Trait` parameters.** `fn show(g : &impl Area)` is `fn show<T : Area>(g : &T)`.
 - **An impl is for the type itself.** `impl Area for &Rect` and `impl Area for *const Rect` are
   errors. Write `impl Area for Rect`.
