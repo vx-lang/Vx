@@ -56,6 +56,7 @@ pub(crate) struct BorrowCx {
     /// function; lets the return-escape analysis tell a caller-owned reference parameter apart from a
     /// local binding of the same reference type.
     pub(crate) current_params: HashMap<Symbol, Type>,
+    /// The moves and borrows recorded at the exits of each open loop, innermost last.
     pub(crate) loop_exits: Vec<LoopExits>,
     /// How many of `loop_exits` are around the closure being checked. A `break` or `continue`
     /// in the closure needs a loop inside the closure.
@@ -131,6 +132,7 @@ pub(crate) struct BlockUses {
     pub(crate) assigns: Vec<Option<Symbol>>,
 }
 
+/// The moves and borrows that leave a loop or reach its next pass.
 #[derive(Default)]
 pub(crate) struct LoopExits {
     pub(crate) at_break: Option<Vec<HashSet<String>>>,
@@ -143,15 +145,19 @@ pub(crate) struct LoopExits {
     /// `placement_order` when the loop starts. A task that a pass starts runs during the later
     /// passes too.
     pub(crate) order: usize,
+    /// The number of open scopes outside this loop's body.
     pub(crate) scopes_outside: usize,
+    /// The borrows recorded at each reachable `break`, `continue`, or end of the loop body.
     pub(crate) borrows: Vec<(LoopEdge, ScopedBorrow)>,
+    /// Each `(owner, holder)` pair that `carried_borrow_seeds` predicted for this loop. Read by
+    /// [`Self::borrows_after`] to tell seeded predictions from unseeded copies and calls.
     pub(crate) seeded_borrows: Vec<(Symbol, String)>,
 }
 
 #[derive(Clone, PartialEq)]
 enum BorrowOwner {
     Visible(Symbol),
-    Shadowed { shadow_slot: usize },
+    Shadowed { shadow_slot: usize, name: Symbol },
 }
 
 #[derive(Clone, PartialEq)]
@@ -182,6 +188,7 @@ pub(crate) enum LoopEdge {
 }
 
 impl LoopExits {
+    /// Returns the seeded `(owner, holder)` pairs whose carried borrow reached no `break`.
     fn seeds_missing_at_every_break(&self, loop_body_block: usize) -> HashSet<(&str, &str)> {
         let mut missing: HashSet<_> = self
             .seeded_borrows
@@ -198,6 +205,12 @@ impl LoopExits {
         missing
     }
 
+    /// Returns the borrows that can hold after the loop finishes.
+    ///
+    /// Every borrow recorded at a `break` leaves the loop, and a `for` loop (`can_exhaust_iterable`)
+    /// also keeps every end-of-pass borrow. For a `loop`, an end-of-pass borrow leaves only if
+    /// `carried_borrow_seeds` did not predict that `(owner, holder)` pair, or if its seed reached
+    /// some `break`. Borrows from copies or calls have no seed entry, so they always stay.
     pub(crate) fn borrows_after(
         &self,
         loop_body_block: usize,
@@ -432,6 +445,14 @@ impl BorrowCx {
             .any(|names| names.contains(name))
     }
 
+    /// The **only** way to read `base`'s borrow records for a conflict check. Sweeps dead borrows
+    /// first so no caller sees a stale borrow: removing a dead record can only remove an error,
+    /// never accept an unsound program.
+    ///
+    /// Dead records carried from a previous loop pass stay in `active_borrows` past the returned
+    /// slice so a later `break` still sees what each holder carried. Direct readers of
+    /// `active_borrows` (`scoped_borrows`, `copy_borrows`, and `added_since`) still see them,
+    /// which stays sound because an extra record can only add an error.
     pub(crate) fn live_borrows(&mut self, base: &str) -> &[BorrowRecord] {
         let Some(borrows) = self.active_borrows.get(base) else {
             return &[];
@@ -706,7 +727,10 @@ impl BorrowCx {
                         BorrowScopeView::LeavingToScopeDepth(outside) if *depth > outside => {
                             BorrowOwner::Visible(base.clone())
                         }
-                        _ => BorrowOwner::Shadowed { shadow_slot },
+                        _ => BorrowOwner::Shadowed {
+                            shadow_slot,
+                            name: base.clone(),
+                        },
                     };
                     (owner, records)
                 });
@@ -967,7 +991,13 @@ impl BorrowCx {
     fn records_of(&mut self, owner: BorrowOwner) -> &mut Vec<BorrowRecord> {
         match owner {
             BorrowOwner::Visible(base) => self.active_borrows.entry(base).or_default(),
-            BorrowOwner::Shadowed { shadow_slot } => &mut self.shadowed[shadow_slot].2,
+            BorrowOwner::Shadowed { shadow_slot, name } => {
+                assert_eq!(
+                    self.shadowed[shadow_slot].1, name,
+                    "shadow stack changed before restoring borrow snapshot"
+                );
+                &mut self.shadowed[shadow_slot].2
+            }
         }
     }
 

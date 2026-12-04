@@ -581,7 +581,7 @@ impl<'a> TypeChecker<'a> {
                             ..
                         }),
                     ..
-                })] if matches!(&**cond, Expr::Identifier(id) if id.name.as_ref() == "true") => {
+                })] if bool_literal(cond).as_deref() == Some("true") => {
                     !crate::syntax::expr::breaks_out_of_loop(then_block)
                 }
                 _ => self.branch_ends_early(std::slice::from_ref(s)),
@@ -790,6 +790,8 @@ impl<'a> TypeChecker<'a> {
         let named = then_name.is_some();
         self.pointer_branches.extend(then_name);
         self.push_releasing_scope();
+        // Intentionally checks only a literal `true` or `false` and ignores `taken`, so a
+        // `break` under a constant such as `const NEVER: bool = false` safely keeps its borrows.
         let literal_condition = bool_literal(&if_expr.cond).map(|s| s.as_ref() == "true");
         let mut then_ty = Type::Struct("void".into(), None);
         if !self.speculating && !if_expr.then_block.is_empty() {
@@ -1845,7 +1847,25 @@ impl<'a> TypeChecker<'a> {
                     None => match_ty = literal_ty,
                 }
                 self.restore_moved(joined.unwrap_or(marks_before));
-                if !match_has_only_non_bool_literal_arms(arms) {
+                let missing_cases = if has_wildcard {
+                    Some(Vec::new())
+                } else {
+                    let cases = if expr_ty == Type::Scalar(ElementType::Bool) {
+                        Some(vec!["true".into(), "false".into()])
+                    } else {
+                        self.enum_variants_of(&expr_ty)
+                    };
+                    cases.map(|all| {
+                        all.into_iter()
+                            .filter(|v| !covered.contains(v))
+                            .map(|v| v.to_string())
+                            .collect::<Vec<_>>()
+                    })
+                };
+                let can_miss_every_arm = missing_cases
+                    .as_ref()
+                    .is_none_or(|missing| !missing.is_empty());
+                if !can_miss_every_arm {
                     self.borrow.restore_scoped(&[]);
                 }
                 self.borrow.join_scoped(arm_borrows);
@@ -1880,30 +1900,19 @@ impl<'a> TypeChecker<'a> {
                 // fall-through edge would otherwise have no value to carry.
                 if !has_wildcard && !self.speculating {
                     let at = Some(crate::diagnostic::SourceSpan::from_ast_span(match_span));
-                    let cases = if expr_ty == Type::Scalar(ElementType::Bool) {
-                        Some(vec!["true".into(), "false".into()])
-                    } else {
-                        self.enum_variants_of(&expr_ty)
-                    };
-                    match cases {
-                        Some(all) => {
-                            let missing: Vec<String> = all
-                                .iter()
-                                .filter(|v| !covered.contains(v))
-                                .map(|v| v.to_string())
-                                .collect();
-                            if !missing.is_empty() {
-                                self.errors.error_with_code(
-                                    crate::diagnostic::DiagnosticCode::E3020,
-                                    format!(
-                                        "this `match` does not cover {}; add an arm for each, \
-                                         or a `_` arm",
-                                        missing.join(", ")
-                                    ),
-                                    at,
-                                );
-                            }
+                    match missing_cases {
+                        Some(missing) if !missing.is_empty() => {
+                            self.errors.error_with_code(
+                                crate::diagnostic::DiagnosticCode::E3020,
+                                format!(
+                                    "this `match` does not cover {}; add an arm for each, \
+                                     or a `_` arm",
+                                    missing.join(", ")
+                                ),
+                                at,
+                            );
                         }
+                        Some(_) => {}
                         None => {
                             if match_ty.is_some() {
                                 self.errors.error_with_code(
@@ -2717,6 +2726,8 @@ fn is_a_condition(e: &Expr) -> bool {
     }
 }
 
+/// Syntax-only check for [`TypeChecker::no_path_reaches_the_end`], which runs without the
+/// scrutinee's type. Relies on E3020 refusing an incomplete `match` on a `bool` or an enum.
 fn match_has_only_non_bool_literal_arms(arms: &[crate::syntax::MatchArm]) -> bool {
     arms.iter()
         .all(|arm| matches!(&arm.pattern, Pattern::Literal(lit) if bool_literal(lit).is_none()))

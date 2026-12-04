@@ -5,6 +5,8 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
+// `r = &y` gives `r` a new value, so `r` no longer borrows `x`, and `x` can change.
+// In a loop, the same holds when every reachable exit replaces `r` or reads it before `x` changes.
 
 struct W {
   r : &i32,
@@ -133,6 +135,37 @@ fn while_true_replaces_the_reference() -> i32 {
   return *r + x;
 }
 
+fn break_in_if_false_branch() -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let mut r = &x;
+  loop {
+    if false {
+      break;
+    }
+    r = &y;
+    break;
+  }
+  x = 5;
+  return *r + x;
+}
+
+fn break_in_else_of_if_true() -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let mut r = &x;
+  loop {
+    if true {
+      r = &y;
+      break;
+    } else {
+      break;
+    }
+  }
+  x = 5;
+  return *r + x;
+}
+
 fn main() -> i32 {
   print(reference() + struct_holding_a_reference());
   print(reassign_before_each_break(true));
@@ -140,5 +173,6 @@ fn main() -> i32 {
   print(borrow_ends_before_the_next_break(true));
   print(replace_a_copied_reference() + replace_a_reference_to_a_reference());
   print(unreachable_break() + while_true_replaces_the_reference());
+  print(break_in_if_false_branch() + break_in_else_of_if_true());
   return 0;
 }

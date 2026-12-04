@@ -6,7 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 // RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not='Warning[' --implicit-check-not='Error['
-// CHECK: 2 2 3 1 2
+// CHECK: 2 2 3 1 2 7 1 1
 //
 // After an `if` or a `match`, the prover knows the facts of one branch or the other. A branch
 // that does not assign a variable keeps its value from before.
@@ -70,9 +70,79 @@ ensures 1i64 <= return && return <= 2i64
   return r;
 }
 
+// The `then` branch never finishes (`while true`), so after the `if` the prover knows
+// `!(x < 0)` holds at `return x`.
+fn fact_after_while_true_branch(x : i64) -> i64
+ensures return >= 0i64
+{
+  if x < 0i64 {
+    while true {}
+  }
+  return x;
+}
+
+// The `then` branch breaks on every path inside a nested `if`, so after the outer `if` the known
+// value `n == 1` comes only from the `else` branch.
+fn known_value_after_nested_if_break(a : bool, b : bool) -> i64 {
+  loop {
+    let mut n = 0i64;
+    if a {
+      n = 2i64;
+      if b {
+        break;
+      } else {
+        break;
+      }
+    } else {
+      n = 1i64;
+    }
+    if comptime (n == 1i64) {
+      return 1i64;
+    }
+    return 0i64;
+  }
+  return 0i64;
+}
+
+// The `true` arm breaks on every path inside a nested `if`, so after the `match` the known value
+// `n == 1` comes only from the `_` arm.
+fn known_value_after_nested_match_break(a : bool, b : bool) -> i64 {
+  loop {
+    let mut n = 0i64;
+    match a {
+      true => {
+        n = 2i64;
+        if b {
+          break;
+        } else {
+          break;
+        }
+      }
+      _ => {
+        n = 1i64;
+      }
+    }
+    if comptime (n == 1i64) {
+      return 1i64;
+    }
+    return 0i64;
+  }
+  return 0i64;
+}
+
 fn main() -> i32 {
   let some = from_an_option(Option<i64>::Some(7i64));
   let none = from_an_option(Option<i64>::None());
-  println!("{} {} {} {} {}", select(5), one_or_two(false), grow(1i64, false), some, none);
+  println!(
+    "{} {} {} {} {} {} {} {}",
+    select(5),
+    one_or_two(false),
+    grow(1i64, false),
+    some,
+    none,
+    fact_after_while_true_branch(7i64),
+    known_value_after_nested_if_break(false, true),
+    known_value_after_nested_match_break(false, true)
+  );
   return 0;
 }

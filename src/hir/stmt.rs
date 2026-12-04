@@ -364,6 +364,9 @@ impl<'a> TypeChecker<'a> {
         self.borrow.exit_block();
     }
 
+    /// Predicts the borrows that one pass of a loop body may leave for the next: `r = &x` or
+    /// `r = x.get_ref(i)` anywhere in `body`, where `r` and `x` exist before the loop. A body
+    /// ending in `break` or `return` still has a next pass when it contains a `continue`.
     fn carried_borrow_seeds(
         &mut self,
         body: &[Statement],
@@ -465,6 +468,8 @@ impl<'a> TypeChecker<'a> {
         });
     }
 
+    /// Returns the number of loop exits to keep in a block when `stmt` ends every path.
+    /// The block later discards any exits recorded while checking dead code after `stmt`.
     pub(crate) fn exits_before_dead_code(&self, stmt: &Statement) -> Option<usize> {
         self.borrow
             .loop_exit_count()
@@ -1878,6 +1883,8 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Checks moves that reach another pass (E4001) and returns the borrows that can hold after
+    /// the loop. Set `can_exhaust_iterable` for a `for` loop, which can finish without a `break`.
     fn settle_loop_exits(
         &mut self,
         marks_before: Vec<std::collections::HashSet<String>>,
