@@ -111,15 +111,21 @@ fn lower_spawn_region<'c>(
     let spirv = gen.in_spirv_region();
     let mut outer_slots = Vec::new();
     if spirv || is_device {
-        let params: Vec<_> = gen
+        use melior::ir::r#type::{MemRefType, ShapedTypeLike, TypeLike};
+        // `gen.env` is a hash map, so its order changes from run to run. Sort the parameters by
+        // their position, so that the loads come out in the same order on every run.
+        let mut params: Vec<_> = gen
             .env
             .iter()
-            .filter(|(_, (v, t))| {
-                melior::ir::ValueLike::is_block_argument(v)
-                    && t.to_string().starts_with("memref<memref<")
+            .filter_map(|(name, (v, t))| {
+                let arg = melior::ir::block::BlockArgument::try_from(*v).ok()?;
+                let slot = MemRefType::try_from(*t).ok()?;
+                (slot.rank() == 0 && slot.element().is_mem_ref())
+                    .then(|| (arg.argument_number(), name.clone(), (*v, *t)))
             })
-            .map(|(name, entry)| (name.clone(), *entry))
             .collect();
+        params.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        let params = params.into_iter().map(|(_, name, entry)| (name, entry));
         for (name, (slot, slot_ty)) in params {
             let slot_memref = melior::ir::r#type::MemRefType::try_from(slot_ty)
                 .map_err(|_| LowerError::from(format!("not a memref: {slot_ty}")))?;
