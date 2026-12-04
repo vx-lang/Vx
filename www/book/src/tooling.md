@@ -61,7 +61,8 @@ other import in two places, in this order:
 1. The standard library. An installed toolchain keeps it in `stdlib/` beside `bin/`, and a
    development build uses the `stdlib/` of the source tree it was built from. `--std-path DIR`
    replaces it. Give the flag once for each directory.
-1. The directory of the file you compile, so `import helper;` reads the `helper.vx` beside it.
+1. The directory of the file you compile, so `import helper;` reads the `helper.vx` beside it. An
+   import that starts with `std` does not look here.
 
 `vxc` never searches the current directory, so a command gives the same result wherever you run it.
 
@@ -79,7 +80,8 @@ vxc --package textkit=../textkit main.vx
 `--no-trusted-code textkit` makes each use of `unsafe`, `mlir!`, `extern`, `extern impl` and
 `unsafe impl` in `textkit` an error (E5003), so the package cannot add code that the compiler does
 not check. A `requires` of an `extern fn` is an error too, because a call from C does not
-prove it.
+prove it. The flag checks each file in the directory of the package, whatever import path reads
+the file.
 
 ## Separate compilation
 

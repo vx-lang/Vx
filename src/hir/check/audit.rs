@@ -264,8 +264,9 @@ pub fn refused_trusted_code(program: &Program) -> Vec<crate::diagnostic::Diagnos
         .collect()
 }
 
-/// Mark each module of a package that `vxc --no-trusted-code` names. A name that is not a
-/// package of the compile is an error.
+/// Mark each module of a package that `vxc --no-trusted-code` names, by the package that the
+/// loader found from the folder of its file. A name that is not a package of the compile is an
+/// error.
 pub fn mark_refused_packages(
     programs: &mut [Program],
     refused: &[String],
@@ -280,21 +281,16 @@ pub fn mark_refused_packages(
         }
     }
     for p in programs {
-        let path = p.module_path.to_string();
-        let package = refused
-            .iter()
-            .find(|name| path == **name || path.starts_with(&format!("{name}::")));
-        p.no_trusted_code = package.map(|n| n.as_str().into());
+        let package = (p.package.as_ref()).filter(|n| refused.iter().any(|r| r == n.as_ref()));
+        p.no_trusted_code = package.cloned();
     }
     Ok(())
 }
 
-/// Whether `program` is a module of `core` or `std`.
+/// Whether `program` is a module of `core` or `std`: a file in their folders of the standard
+/// library, whatever path imports it.
 pub fn is_library(program: &Program) -> bool {
-    let path = program.module_path.as_ref();
-    ["core", "std"]
-        .iter()
-        .any(|l| path == *l || path.starts_with(&format!("{l}::")))
+    program.standard_library && matches!(program.package.as_deref(), Some("core" | "std"))
 }
 
 impl TypeChecker<'_> {

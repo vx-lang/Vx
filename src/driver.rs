@@ -336,8 +336,10 @@ fn parse_package(arg: &str) -> Result<(String, PathBuf), String> {
     if !is_name {
         return Err(format!("`{name}` is not a package name"));
     }
-    if name == "std" {
-        return Err("`std` is the standard library and cannot be a package".to_string());
+    if name == "std" || name == "core" {
+        return Err(format!(
+            "`{name}` is part of the standard library and cannot be a package"
+        ));
     }
     if !Path::new(dir).is_dir() {
         return Err(format!("`{dir}` is not a directory"));

@@ -166,7 +166,7 @@ pub struct GlobalAstEnv<'a> {
     /// For each file, by expansion id less 1: the file whose privileges the names of that
     /// expansion have, or `None` for the file itself. See `Program::macro_homes`.
     pub macro_homes: HashMap<crate::symbol::Symbol, Vec<Option<crate::symbol::Symbol>>>,
-    /// The files of the modules of `core` and `std`, which declare the built-in types.
+    /// The files in the folders of `core` and `std`, which declare the built-in types.
     pub library_files: std::collections::HashSet<crate::symbol::Symbol>,
 }
 
@@ -207,11 +207,7 @@ impl<'a> GlobalAstEnv<'a> {
         let mut macro_call_sites = HashMap::new();
         for module in modules {
             if let Some(file) = &module.file {
-                let path = module.module_path.as_ref();
-                let library = ["core", "std"]
-                    .iter()
-                    .any(|l| path == *l || path.starts_with(&format!("{l}::")));
-                if library {
+                if crate::hir::check::audit::is_library(module) {
                     env.library_files.insert(file.clone());
                 }
                 if module.macro_call_sites.iter().any(Option::is_some) {
