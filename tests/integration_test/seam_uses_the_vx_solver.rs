@@ -6,7 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// With VX_SOLVER=vx, the obligations of seam.rs go to the solver written in Vx, and vxc checks
+// The obligations of seam.rs go to the solver written in Vx, the default, and vxc checks
 // each answer. On each obligation, the verdict is the verdict of z3. A library that gives a false
 // answer does not make an obligation pass: vxc reports that the obligation was not verified.
 //
@@ -266,5 +266,29 @@ fn both_solvers_give_the_verdicts_of_z3_and_report_a_false_answer() {
         both.disagreements()[0].contains("seam.rs did not pass the check of vxc"),
         "{:?}",
         both.disagreements()
+    );
+}
+
+#[test]
+fn the_vx_solver_is_the_default_for_seams() {
+    // With no VX_SOLVER, the seam goes to the library in VX_SOLVER_LIB. This one answers unsat with
+    // a proof that does not pass, so the relaxed transfer of the fixture is not verified. z3 would
+    // give the transfer its warning instead.
+    let dir = tempfile::tempdir().expect("failed to make a folder");
+    let unsat = false_library(dir.path(), "unsat");
+    let out = Command::new(env!("CARGO_BIN_EXE_vxc"))
+        .current_dir(PathBuf::from(env!("CARGO_MANIFEST_DIR")))
+        .arg("tests/warnings/pass/w1027_relaxed_transfer_loses_visibility.vx")
+        .arg("--action")
+        .arg("emit-mlir")
+        .env_remove("VX_SOLVER")
+        .env("VX_SOLVER_LIB", &unsat)
+        .output()
+        .expect("failed to run vxc");
+    let printed =
+        String::from_utf8_lossy(&out.stderr).into_owned() + &String::from_utf8_lossy(&out.stdout);
+    assert!(
+        printed.contains("Error[E6024]") && printed.contains("was NOT verified"),
+        "{printed}"
     );
 }
