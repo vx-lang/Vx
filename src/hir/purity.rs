@@ -26,9 +26,47 @@
 
 use crate::hir::provenance::Decls;
 use crate::symbol::Symbol;
+use crate::syntax::expr::InlineMlirExpr;
 use crate::syntax::{ElementType, Expr, Function, Statement};
 use crate::syntax::{LetDeclStmt, Type};
 use std::collections::{HashMap, HashSet};
+
+/// Whether `ty` has a `Drop` impl. Dropping such a value runs code that neither walk can see,
+/// so neither a body proof nor a `writes_only()` contract may build one.
+pub(crate) fn has_a_drop_impl(ty: &Type, decls: &Decls) -> bool {
+    decls.has_drop(ty, 0)
+}
+
+/// Whether `e` builds a value whose type has a `Drop` impl: a struct or enum literal, or the
+/// value an `unsafe` or `comptime` block yields. The value is a temporary until something binds
+/// it, and dropping the temporary runs that impl.
+pub(crate) fn builds_a_dropped_value(e: &Expr, decls: &Decls) -> bool {
+    let ty = match e {
+        Expr::StructInit(s) => Type::Struct(s.name.clone(), s.type_id),
+        Expr::EnumVariant(v) => Type::Enum(v.enum_name.clone(), None),
+        Expr::UnsafeBlock(b) => {
+            return b
+                .ret
+                .as_ref()
+                .is_some_and(|value| builds_a_dropped_value(value, decls));
+        }
+        Expr::ComptimeBlock(b) => {
+            return b
+                .ret
+                .as_ref()
+                .is_some_and(|value| builds_a_dropped_value(value, decls));
+        }
+        _ => return false,
+    };
+    has_a_drop_impl(&ty, decls)
+}
+
+/// Whether an `mlir!` block says it returns a type with a `Drop` impl.
+pub(crate) fn mlir_returns_a_dropped_value(m: &InlineMlirExpr, decls: &Decls) -> bool {
+    m.returns
+        .as_ref()
+        .is_some_and(|ty| has_a_drop_impl(ty, decls))
+}
 
 /// Whether every parameter of `f` is a value that cannot reach memory, and its result is one
 /// too. A type parameter counts as reaching memory: at this point nothing says what it becomes.
@@ -37,9 +75,9 @@ use std::collections::{HashMap, HashSet};
 fn signature_is_pure(f: &Function, decls: &Decls) -> bool {
     f.params
         .iter()
-        .all(|(_, ty)| !decls.reaches_memory(ty, 0) && !decls.has_drop(ty, 0))
+        .all(|(_, ty)| !decls.reaches_memory(ty, 0) && !has_a_drop_impl(ty, decls))
         && !decls.reaches_memory(&f.return_type, 0)
-        && !decls.has_drop(&f.return_type, 0)
+        && !has_a_drop_impl(&f.return_type, decls)
 }
 
 /// Whether `f` writes only plain variables in its own frame, reads nothing it could share, and
@@ -169,18 +207,13 @@ impl Walk<'_> {
     fn binds_a_dropped_value(&self, l: &LetDeclStmt) -> bool {
         l.ty_ann
             .as_ref()
-            .is_some_and(|ty| self.decls.has_drop(ty, 0))
+            .is_some_and(|ty| has_a_drop_impl(ty, self.decls))
     }
 
     /// Whether `e` builds a value whose type has a `Drop` impl. The value is a temporary until
     /// something binds it, and dropping the temporary runs that impl.
     fn builds_a_dropped_value(&self, e: &Expr) -> bool {
-        let ty = match e {
-            Expr::StructInit(s) => Type::Struct(s.name.clone(), s.type_id),
-            Expr::EnumVariant(v) => Type::Enum(v.enum_name.clone(), None),
-            _ => return false,
-        };
-        self.decls.has_drop(&ty, 0)
+        builds_a_dropped_value(e, self.decls)
     }
 
     /// Whether an assignment writes a name of the function's own frame. An element, a field or
@@ -269,9 +302,10 @@ impl Walk<'_> {
                     && m.inputs
                         .iter()
                         .all(|(_, e, ty)| !mlir_input_reaches_memory(ty) && self.expr(e))
-                    && m.returns.as_ref().is_none_or(|ty| {
-                        !self.decls.reaches_memory(ty, 0) && !self.decls.has_drop(ty, 0)
-                    })
+                    && m.returns
+                        .as_ref()
+                        .is_none_or(|ty| !self.decls.reaches_memory(ty, 0))
+                    && !mlir_returns_a_dropped_value(m, self.decls)
             }
             // A method call has not been rewritten into a call by name at the freeze point. When
             // the receiver is a parameter of scalar type and no `let` of the body hides that
@@ -297,40 +331,50 @@ impl Walk<'_> {
     }
 }
 
-/// Every function that writes only its own frame, by name, from the syntax of `funcs`. `pure`
-/// starts empty and grows: a function joins only once every call in it already has, so a
+/// Every function that writes only its own frame, by the name a call site uses, with the
+/// package its body is written in. A body proof is trusted only inside that package: a change
+/// to a helper in one package must not decide a split or an error in another. `None` is a file
+/// that declares no package; two such files are in the same (nameless) package.
+///
+/// `pure` starts empty and grows: a function joins only once every call in it already has, so a
 /// recursive function never does. That is conservative and always sound.
 ///
-/// `builtin` accepts the scalar intrinsics that the compiler already trusts without reading a
-/// body, such as `f32::sqrt`.
+/// A callee counts when it is `builtin` (a scalar intrinsic the compiler already trusts), when
+/// it declares `ensures writes_only()` (`declared`), or when it is frozen pure in the caller's
+/// own package. A function may be passed under several names, which must all count.
 pub fn functions_writing_only_their_frame<'a>(
     funcs: impl Iterator<Item = (Symbol, &'a Function)>,
     decls: &Decls,
     builtin: &dyn Fn(&str) -> bool,
-) -> HashSet<Symbol> {
+    declared: &HashSet<Symbol>,
+) -> HashMap<Symbol, Option<Symbol>> {
     // Two functions may share a name. A name counts only when every function under it counts, so
     // a name that any of them fails never joins. The key is the name a call site uses, which is
     // the mangled one for a method.
-    let mut by_name: std::collections::HashMap<Symbol, Vec<&Function>> =
-        std::collections::HashMap::new();
+    let mut by_name: HashMap<Symbol, Vec<&Function>> = HashMap::new();
     for (key, f) in funcs {
         if !f.body.is_empty() {
             by_name.entry(key).or_default().push(f);
         }
     }
-    let mut pure: HashSet<Symbol> = HashSet::new();
+    let mut pure: HashMap<Symbol, Option<Symbol>> = HashMap::new();
     loop {
         let mut changed = false;
         for (name, group) in &by_name {
-            if pure.contains(name) {
+            if pure.contains_key(name) {
                 continue;
             }
-            let callee = |callee: &str| pure.contains(callee) || builtin(callee);
-            if group
-                .iter()
-                .all(|f| writes_only_its_frame(f, decls, &callee))
-            {
-                pure.insert(name.clone());
+            let ok = group.iter().all(|f| {
+                let callee = |callee: &str| {
+                    pure.get(callee)
+                        .is_some_and(|package| package.as_ref() == f.package.as_ref())
+                        || declared.contains(callee)
+                        || builtin(callee)
+                };
+                writes_only_its_frame(f, decls, &callee)
+            });
+            if ok {
+                pure.insert(name.clone(), group[0].package.clone());
                 changed = true;
             }
         }
@@ -368,7 +412,9 @@ mod tests {
             .iter()
             .map(|f| (f.name.clone(), f))
             .collect();
-        functions_writing_only_their_frame(funcs.into_iter(), &decls, &|_| false)
+        functions_writing_only_their_frame(funcs.into_iter(), &decls, &|_| false, &HashSet::new())
+            .into_keys()
+            .collect()
     }
 
     #[test]
@@ -500,7 +546,14 @@ mod tests {
             .iter()
             .map(|f| (f.name.clone(), f))
             .collect();
-        let pure = functions_writing_only_their_frame(funcs.into_iter(), &decls, &|_| false);
+        let pure = functions_writing_only_their_frame(
+            funcs.into_iter(),
+            &decls,
+            &|_| false,
+            &HashSet::new(),
+        )
+        .into_keys()
+        .collect::<HashSet<_>>();
         // Dropping `s` runs `drop`, which prints.
         assert!(!pure.contains("noisy"));
     }
@@ -539,7 +592,14 @@ mod tests {
             .iter()
             .map(|f| (f.name.clone(), f))
             .collect();
-        let pure = functions_writing_only_their_frame(funcs.into_iter(), &decls, &|_| false);
+        let pure = functions_writing_only_their_frame(
+            funcs.into_iter(),
+            &decls,
+            &|_| false,
+            &HashSet::new(),
+        )
+        .into_keys()
+        .collect::<HashSet<_>>();
         // Nothing binds the `Noisy`, and the drop at the end of the statement prints.
         assert!(!pure.contains("field"));
     }
@@ -559,7 +619,54 @@ mod tests {
             [(key.clone(), &program.functions[0]), (key, &second)].into_iter(),
             &decls,
             &|_| false,
+            &HashSet::new(),
         );
-        assert!(!pure.contains("f"));
+        assert!(!pure.contains_key("f"));
+    }
+
+    #[test]
+    fn a_body_proof_does_not_cross_a_package_boundary() {
+        let mut program = parse(
+            "fn helper(x : f32) -> f32 { return x + 1.0; }
+             fn caller(x : f32) -> f32 { return helper(x); }",
+        );
+        program.functions[0].package = Some("helpers".into());
+        program.functions[1].package = Some("the_program".into());
+        let decls = Decls::new(&program.structs, &program.enums);
+        let funcs: Vec<_> = program
+            .functions
+            .iter()
+            .map(|f| (f.name.clone(), f))
+            .collect();
+        let pure = functions_writing_only_their_frame(
+            funcs.into_iter(),
+            &decls,
+            &|_| false,
+            &HashSet::new(),
+        );
+        // The helper is pure where it is written; the caller may not read that body.
+        assert!(pure.contains_key("helper"));
+        assert!(!pure.contains_key("caller"));
+    }
+
+    #[test]
+    fn a_declared_writes_only_helper_counts_across_a_package_boundary() {
+        let mut program = parse(
+            "fn helper(x : f32) -> f32 ensures writes_only() { return x + 1.0; }
+             fn caller(x : f32) -> f32 { return helper(x); }",
+        );
+        program.functions[0].package = Some("helpers".into());
+        program.functions[1].package = Some("the_program".into());
+        let decls = Decls::new(&program.structs, &program.enums);
+        let declared: HashSet<Symbol> = ["helper".into()].into_iter().collect();
+        let funcs: Vec<_> = program
+            .functions
+            .iter()
+            .map(|f| (f.name.clone(), f))
+            .collect();
+        let pure =
+            functions_writing_only_their_frame(funcs.into_iter(), &decls, &|_| false, &declared);
+        // `writes_only()` is in the signature, so the caller may trust it.
+        assert!(pure.contains_key("caller"));
     }
 }

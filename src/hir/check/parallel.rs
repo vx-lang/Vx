@@ -53,8 +53,13 @@ impl crate::hir::TypeChecker<'_> {
     /// recorded under the receiver-first spelling, so every spelling of the name is asked about.
     /// That is sound because a source body whose parameter is a type parameter, or whose
     /// parameter reaches memory, is never in the set.
+    ///
+    /// A body proof belongs to the package the body is written in. A call site in another
+    /// package may trust it only when the callee says `ensures writes_only()` in its signature,
+    /// which does not depend on the body. The scalar intrinsics are trusted everywhere.
     pub(crate) fn spawn_pure_before_checking(&self, name: &str) -> bool {
         let base = name.split_once('$').map_or(name, |(base, _)| base);
+        let caller = self.current_package.as_ref();
         [
             name,
             base,
@@ -62,7 +67,15 @@ impl crate::hir::TypeChecker<'_> {
             &base.replace("::", "$"),
         ]
         .into_iter()
-        .any(|n| parallel_pure_call(n) || self.env.spawn_pure.contains(n))
+        .any(|n| {
+            parallel_pure_call(n)
+                || self.env.writes_only_declared.contains(n)
+                || self
+                    .env
+                    .spawn_pure
+                    .get(n)
+                    .is_some_and(|package| package.as_ref() == caller)
+        })
     }
 
     /// Record, on every `spawn` region of `body`, how its loop runs, and warn (W1033) for a
@@ -308,7 +321,9 @@ fn outer_for(stmts: &[Statement], explain: bool, pure: &dyn Fn(&str) -> bool) ->
             );
         }
         if !scan.declare(&d.name, d.span) {
-            return not_splittable("a name declared before the loop cannot be declared for the proof");
+            return not_splittable(
+                "a name declared before the loop cannot be declared for the proof",
+            );
         }
     }
     // A bound known only at run time is read once, before the loop, and every thread reads

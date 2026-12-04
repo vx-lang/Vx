@@ -144,9 +144,13 @@ pub struct GlobalAstEnv<'a> {
     /// The functions that write only plain variables in their own frame, so they may run in
     /// every pass of a `spawn` loop at once, and inside a `writes_only()` function. Read from
     /// the syntax of every body before any body is checked and frozen with the rest; see
-    /// `crate::hir::purity`. Filled from *present* bodies here, and refilled from the full
-    /// modules by [`Self::annotate_return_provenances`], as the return provenance is.
-    pub spawn_pure: HashSet<crate::symbol::Symbol>,
+    /// `crate::hir::purity`. Each entry also records the package the body is written in: the
+    /// proof is a fact about that body, so it is trusted only for a call site in the same
+    /// package. `None` is a file that declares no package.
+    pub spawn_pure: HashMap<crate::symbol::Symbol, Option<crate::symbol::Symbol>>,
+    /// The functions that declare `ensures writes_only()`, by the name a call site uses. The
+    /// clause is in the signature, so it is a fact a call site in another package can trust.
+    pub writes_only_declared: HashSet<crate::symbol::Symbol>,
     /// The parameters that each function says `!keeps` for, as bits. A function with none is
     /// absent.
     pub not_kept: HashMap<crate::symbol::Symbol, u32>,
@@ -176,27 +180,40 @@ pub struct GlobalAstEnv<'a> {
     pub library_files: std::collections::HashSet<crate::symbol::Symbol>,
 }
 
-/// The functions that write only their own frame, by the name a call site uses: `functions`
-/// and every impl method, whose key is the mangled name a checked call carries. Built from the
-/// syntax of the bodies, which is what lets it be frozen before any body is checked.
-fn spawn_pure_of<'a>(
+/// The functions that write only their own frame, by the name a call site uses, each with the
+/// package its body is written in; and the functions that declare `ensures writes_only()`.
+/// `functions` and every impl method, whose key is the mangled name a checked call carries.
+/// Built from the syntax of the bodies, which is what lets it be frozen before any body is
+/// checked.
+fn purity_facts_of<'a>(
     functions: impl Iterator<Item = &'a Function>,
     impls: impl Iterator<Item = &'a ImplBlock>,
     decls: &crate::hir::provenance::Decls<'_>,
-) -> HashSet<crate::symbol::Symbol> {
-    let free = functions.map(|f| (f.name.clone(), f));
-    let methods = impls.flat_map(|ib| {
+) -> (
+    HashMap<crate::symbol::Symbol, Option<crate::symbol::Symbol>>,
+    HashSet<crate::symbol::Symbol>,
+) {
+    let mut keyed: Vec<(crate::symbol::Symbol, &'a Function)> =
+        functions.map(|f| (f.name.clone(), f)).collect();
+    keyed.extend(impls.flat_map(|ib| {
         ib.methods.iter().map(move |m| {
             let key: crate::symbol::Symbol =
                 crate::hir::provenance::method_key(ib, m.name.as_ref()).into();
             (key, m)
         })
-    });
-    crate::hir::purity::functions_writing_only_their_frame(
-        free.chain(methods),
+    }));
+    let declared: HashSet<crate::symbol::Symbol> = keyed
+        .iter()
+        .filter(|(_, f)| crate::hir::check::atomic_contracts::writes_nothing(f))
+        .map(|(key, _)| key.clone())
+        .collect();
+    let pure = crate::hir::purity::functions_writing_only_their_frame(
+        keyed.into_iter(),
         decls,
         &crate::hir::check::parallel::parallel_pure_call,
-    )
+        &declared,
+    );
+    (pure, declared)
 }
 
 impl<'a> GlobalAstEnv<'a> {
@@ -224,7 +241,8 @@ impl<'a> GlobalAstEnv<'a> {
             externs: Vec::new(),
             return_provenances: HashMap::new(),
             method_provenances: HashMap::new(),
-            spawn_pure: HashSet::new(),
+            spawn_pure: HashMap::new(),
+            writes_only_declared: HashSet::new(),
             not_kept: HashMap::new(),
             not_freed: HashMap::new(),
             decls: Default::default(),
@@ -430,7 +448,7 @@ impl<'a> GlobalAstEnv<'a> {
         env.method_provenances = methods;
         // The functions that write only their own frame, read from the syntax of every body
         // before any body is checked and frozen with the rest (see `crate::hir::purity`).
-        env.spawn_pure = spawn_pure_of(
+        (env.spawn_pure, env.writes_only_declared) = purity_facts_of(
             env.syntax_functions
                 .values()
                 .copied()
@@ -547,8 +565,8 @@ impl<'a> GlobalAstEnv<'a> {
             .copied()
             .chain(self.generic_functions.values().map(|(f, _)| *f))
             .chain(funcs.iter().copied());
-        self.spawn_pure =
-            spawn_pure_of(bodies, self.impls.values().flatten().copied(), &self.decls);
+        (self.spawn_pure, self.writes_only_declared) =
+            purity_facts_of(bodies, self.impls.values().flatten().copied(), &self.decls);
         let plain: Vec<&Function> = funcs
             .iter()
             .copied()
@@ -843,6 +861,10 @@ pub struct TypeChecker<'a> {
     /// where it came from (a program may have several `spawn` regions in different
     /// functions). Saved and restored around `check_function` like `current_return_type`.
     pub(crate) current_function: String,
+    /// The package of the function being checked. A purity proof is a fact about a body, so
+    /// a call site may trust one only inside the same package. Saved and restored with
+    /// `current_function`.
+    pub(crate) current_package: Option<crate::symbol::Symbol>,
     pub(crate) current_assignment_target: Option<String>,
     /// Each `let` whose value is being checked, with the depth its variable will be held at. A
     /// borrow made in a block inside the value, `if c { &mut x } else { .. }`, outlives that block.
@@ -1008,6 +1030,7 @@ impl<'a> TypeChecker<'a> {
             next_id: 1,
             current_return_type: None,
             current_function: String::new(),
+            current_package: None,
             current_assignment_target: None,
             pending_lets: Vec::new(),
             used_vars: std::collections::HashSet::new(),
@@ -2368,6 +2391,7 @@ impl<'a> TypeChecker<'a> {
         let prev_ensures = std::mem::replace(&mut self.consteval.current_ensures, proved);
         let prev_ret_ty = self.current_return_type.clone();
         let prev_fn = std::mem::replace(&mut self.current_function, func.name.as_ref().to_string());
+        let prev_package = std::mem::replace(&mut self.current_package, func.package.clone());
         self.current_return_type = Some(func.return_type.clone());
         // A generic instantiation is checked from inside its caller's body, and the placement
         // walk is per-function: without a fresh slate the caller's tiles placed so far land in
@@ -2689,6 +2713,7 @@ impl<'a> TypeChecker<'a> {
         self.traffic.scope_releases = prev_scope_releases;
         self.current_return_type = prev_ret_ty;
         self.current_function = prev_fn;
+        self.current_package = prev_package;
         self.consteval.constraints = prev_constraints;
         self.proof_cache = prev_proof_cache;
         self.declared_names = prev_declared_names;
@@ -3262,18 +3287,18 @@ mod spawn_pure_freeze_tests {
         let modules = vec![package, entry.clone_signature()];
         let mut env = GlobalAstEnv::build(&modules);
         assert!(
-            env.spawn_pure.contains("device_exp"),
+            env.spawn_pure.contains_key("device_exp"),
             "build must prove the imported helper from the body it was given"
         );
 
         env.annotate_return_provenances(std::slice::from_ref(&entry));
 
         assert!(
-            env.spawn_pure.contains("device_exp"),
+            env.spawn_pure.contains_key("device_exp"),
             "the refill must not drop a helper imported from a package"
         );
         assert!(
-            env.spawn_pure.contains("call_it"),
+            env.spawn_pure.contains_key("call_it"),
             "the refill must add the entry module's bodies"
         );
     }

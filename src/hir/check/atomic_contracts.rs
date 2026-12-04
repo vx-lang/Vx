@@ -693,7 +693,18 @@ impl crate::hir::TypeChecker<'_> {
             );
         }
         let effects = self.call_effects();
+        let decls = &self.env.decls;
         let mut bad: Vec<(String, Span)> = Vec::new();
+        if crate::hir::purity::has_a_drop_impl(&f.return_type, decls) {
+            bad.push((
+                format!(
+                    "`{shown}` says `writes_only()`, but it returns `{}`, whose type has a \
+                     `Drop` impl: dropping the value runs code the contract cannot see",
+                    f.return_type
+                ),
+                at,
+            ));
+        }
         crate::syntax::visit_exprs(&f.body, &mut |e| match e {
             Expr::InlineMlir(m) if !m.ensures.iter().any(is_writes_nothing) => bad.push((
                 format!(
@@ -702,6 +713,30 @@ impl crate::hir::TypeChecker<'_> {
                 ),
                 m.span,
             )),
+            // A block that returns a value with a `Drop` impl, or a literal of one, is a
+            // temporary whose drop runs code this contract cannot see. Its type is checked by
+            // the same rule the body-purity walk uses.
+            Expr::InlineMlir(m) if crate::hir::purity::mlir_returns_a_dropped_value(m, decls) => {
+                bad.push((
+                    format!(
+                        "`{shown}` says `writes_only()`, but this `mlir!` block returns a value \
+                         whose type has a `Drop` impl: dropping it runs code the contract cannot \
+                         see"
+                    ),
+                    m.span,
+                ))
+            }
+            Expr::StructInit(_) | Expr::EnumVariant(_)
+                if crate::hir::purity::builds_a_dropped_value(e, decls) =>
+            {
+                bad.push((
+                    format!(
+                        "`{shown}` says `writes_only()`, but it builds a value whose type has a \
+                         `Drop` impl: dropping it runs code the contract cannot see"
+                    ),
+                    e.span(),
+                ))
+            }
             // A callee that says `writes_only()`, or one the checker proved writes only its own
             // frame, writes no memory that another pass can see.
             Expr::FunctionCall(fc)

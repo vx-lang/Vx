@@ -8,9 +8,9 @@
 //===----------------------------------------------------------------------===//
 // Each loop of a `spawn` region fills a row with negative infinity, one written as
 // `f32::neg_infinity()` and one as `-f32::infinity()`, and the same for `f64`. Every pass writes
-// its own row, so each loop splits across threads: the body of each of these four functions in
-// `core::num` is one `mlir!` block that returns a constant, so the compiler shows that it writes
-// only its own variables, and a call no longer keeps a loop on one thread.
+// its own row, so each loop splits across threads. The four functions in `core::num` that these
+// loops call say `ensures writes_only()`: each body is one `mlir!` block that returns a constant,
+// and the clause is in the signature, so a call in another package may trust it.
 //
 // The program also runs, so the checks are about the values as well as the IR: 64 rows of `-inf`
 // from the `f32` loop, and `-inf` from the `f64` one.

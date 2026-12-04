@@ -1175,7 +1175,10 @@ impl CompilerDriver {
         other_asts: &mut std::collections::HashMap<crate::symbol::Symbol, crate::syntax::Program>,
         filename: &str,
         interfaces: &[Vec<u8>],
-    ) -> Result<std::collections::HashSet<crate::symbol::Symbol>, String> {
+    ) -> Result<
+        std::collections::HashMap<crate::symbol::Symbol, Option<crate::symbol::Symbol>>,
+        String,
+    > {
         // Imported calls whose module resolved to a `.vxlib` (auto-loaded or `--link-interface`) are
         // never parsed; the session carries the merged interface registry so those calls resolve
         // against it. With no interfaces, an empty registry — the AST env resolves everything (#219).
@@ -1650,7 +1653,10 @@ impl CompilerDriver {
         main_file: &std::path::Path,
         mlir_args: &[String],
         interfaces: &[Vec<u8>],
-        spawn_pure: &std::collections::HashSet<crate::symbol::Symbol>,
+        spawn_pure: &std::collections::HashMap<
+            crate::symbol::Symbol,
+            Option<crate::symbol::Symbol>,
+        >,
     ) -> Result<(), String> {
         let host_arch = Self::host_arch_of(
             module_syntaxes
@@ -1941,7 +1947,10 @@ impl CompilerDriver {
         interfaces: &[Vec<u8>],
         describe_params: bool,
         auto_schedule_levels: bool,
-        spawn_pure: &std::collections::HashSet<crate::symbol::Symbol>,
+        spawn_pure: &std::collections::HashMap<
+            crate::symbol::Symbol,
+            Option<crate::symbol::Symbol>,
+        >,
     ) -> Result<Option<melior::ir::Module<'c>>, String> {
         // The main module first (its monomorphs win any name collision), then the imports; resolve
         // names so the registry freeze sees settled struct/enum GIDs.
@@ -2562,7 +2571,7 @@ mod flat_codegen_tests {
     /// it builds the same set the same way.
     fn spawn_pure_of_source(
         program: &crate::syntax::Program,
-    ) -> std::collections::HashSet<crate::symbol::Symbol> {
+    ) -> std::collections::HashMap<crate::symbol::Symbol, Option<crate::symbol::Symbol>> {
         GlobalAstEnv::build(std::slice::from_ref(program)).spawn_pure
     }
 
