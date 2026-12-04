@@ -525,7 +525,7 @@ fn declared_payload_ty(
     pattern_enum: &str,
     variant: &str,
     position: usize,
-    match_ty_text: &str,
+    match_ty: Type<'_>,
 ) -> Option<String> {
     let (base, params) = match pattern_enum.split_once('<') {
         Some((b, rest)) => (
@@ -550,7 +550,7 @@ fn declared_payload_ty(
 
     let mut mapping = std::collections::HashMap::new();
     if !params.is_empty() {
-        let quoted = match_ty_text.split('"').nth(1)?;
+        let quoted = crate::codegen::generator::llvm_struct_name(match_ty)?;
         let args: Vec<&str> = quoted
             .strip_prefix(&format!("{}_", base))?
             .split('_')
@@ -614,7 +614,6 @@ pub(crate) fn emit_variant_test<'c>(
     ty: melior::ir::Type<'c>,
     ordinal: i64,
 ) -> Result<Value<'c, 'c>, LowerError> {
-    let text = ty.to_string();
     let extract = |position: &[i64],
                    result: melior::ir::Type<'c>|
      -> Result<Value<'c, 'c>, LowerError> {
@@ -628,13 +627,14 @@ pub(crate) fn emit_variant_test<'c>(
             .build()?;
         Ok(block.append_operation(op).result(0)?.into())
     };
-    let (stored, expected, predicate) = match gen.tagless_null_variant(&text) {
+    let (stored, expected, predicate) = match gen.tagless_null_variant(ty) {
         Some(null) => {
             // The slot is the pointer, or a `Box` or a `NonNull` that holds it.
-            let slots = crate::codegen::lower::expr::enum_payload_slot_texts(&text);
-            let position: &[i64] = match slots.first().map(String::as_str) {
-                Some("ptr" | "!llvm.ptr") => &[0],
-                _ => &[0, 0],
+            let slots = crate::codegen::lower::expr::enum_payload_slots(ty);
+            let position: &[i64] = if slots.first() == Some(&gen.ptr_ty) {
+                &[0]
+            } else {
+                &[0, 0]
             };
             let pointer = extract(position, gen.ptr_ty)?;
             let zero = block
@@ -657,7 +657,7 @@ pub(crate) fn emit_variant_test<'c>(
                 .build()?;
             return Ok(block.append_operation(cmp).result(0)?.into());
         }
-        None if text == "i32" => (value, ordinal, 0),
+        None if ty == gen.i32_ty => (value, ordinal, 0),
         None => (extract(&[0], gen.i32_ty)?, ordinal, 0),
     };
     let expected = block
@@ -684,12 +684,12 @@ pub(crate) fn emit_variant_test<'c>(
 }
 
 /// The field of an enum's payload at `position`: after the tag, in an enum that has one.
-pub(crate) fn enum_payload_field(
-    gen: &MeliorGenerator<'_>,
-    enum_ty_text: &str,
+pub(crate) fn enum_payload_field<'c>(
+    gen: &MeliorGenerator<'c>,
+    enum_ty: Type<'c>,
     position: usize,
 ) -> usize {
-    position + usize::from(gen.tagless_null_variant(enum_ty_text).is_none())
+    position + usize::from(gen.tagless_null_variant(enum_ty).is_none())
 }
 
 /// A scalar type spelled plainly, so a mangled name can be split on `_` without guessing.
@@ -1059,8 +1059,7 @@ pub fn generate_match_chain<'c>(
     // position's slot. `_` binds nothing.
     let mut payload_tensors = Vec::new();
     if let Pattern::EnumVariant(en, vn, Some(payloads)) = &arm.pattern {
-        let opt_ty_str = _match_ty.to_string();
-        let slots = crate::codegen::lower::expr::enum_payload_slot_texts(&opt_ty_str);
+        let slots = crate::codegen::lower::expr::enum_payload_slots(_match_ty);
         for (position, pattern) in payloads.iter().enumerate() {
             let Pattern::Identifier(name) = pattern else {
                 continue;
@@ -1091,7 +1090,7 @@ pub fn generate_match_chain<'c>(
                             Identifier::new(gen.context, "rawConstantIndices"),
                             melior::ir::attribute::DenseI32ArrayAttribute::new(
                                 gen.context,
-                                &[0, enum_payload_field(gen, &opt_ty_str, position) as i32],
+                                &[0, enum_payload_field(gen, _match_ty, position) as i32],
                             )
                             .into(),
                         ),
@@ -1130,14 +1129,9 @@ pub fn generate_match_chain<'c>(
                 Some(ty) => gen.ast_env.insert(name.to_string().into(), ty),
                 None => gen.ast_env.remove(name.as_ref()),
             };
-            let Some(slot_text) = slots.get(position) else {
+            let Some(&payload_ty) = slots.get(position) else {
                 continue;
             };
-            let payload_ty_str = crate::codegen::lower::expr::full_llvm_type_text(slot_text);
-            let payload_ty =
-                melior::ir::Type::parse(gen.context, &payload_ty_str).ok_or_else(|| {
-                    crate::codegen::lower::LowerError::ParseType("Type::parse failed".to_string())
-                })?;
             let extract_payload_op = OperationBuilder::new("llvm.extractvalue", gen.loc())
                 .add_operands(&[match_val])
                 .add_results(&[payload_ty])
@@ -1145,7 +1139,7 @@ pub fn generate_match_chain<'c>(
                     Identifier::new(gen.context, "position"),
                     melior::ir::attribute::DenseI64ArrayAttribute::new(
                         gen.context,
-                        &[enum_payload_field(gen, &opt_ty_str, position) as i64],
+                        &[enum_payload_field(gen, _match_ty, position) as i64],
                     )
                     .into(),
                 )])
@@ -1167,7 +1161,7 @@ pub fn generate_match_chain<'c>(
                 .cloned();
             let declared = || {
                 recorded.clone().or_else(|| {
-                    declared_payload_ty(gen, en.as_ref(), vn.as_ref(), position, &opt_ty_str)
+                    declared_payload_ty(gen, en.as_ref(), vn.as_ref(), position, _match_ty)
                 })
             };
             // A tensor payload is its descriptor, which becomes the memref again.
@@ -1194,7 +1188,7 @@ pub fn generate_match_chain<'c>(
             };
 
             // A byte slot holds payloads of different kinds. Read it back as this variant's.
-            if payload_ty_str.starts_with("!llvm.array<") {
+            if gen.is_llvm_array(payload_ty) {
                 let declared = declared().ok_or_else(|| {
                     LowerError::from(format!(
                         "no payload type recorded for {en}::{vn} in the byte slot of \
@@ -1219,17 +1213,23 @@ pub fn generate_match_chain<'c>(
                 continue;
             }
 
+            // The declared type of this variant's payload, when the generator knows it.
+            let declared_ty =
+                declared().and_then(|text| melior::ir::Type::parse(gen.context, &text));
+            let int_bits = |t: Type<'c>| {
+                melior::ir::r#type::IntegerType::try_from(t)
+                    .ok()
+                    .filter(|int| int.is_signless())
+                    .map(|int| int.width())
+            };
             // The slot may be wider than this variant declares, so cut the value back
-            // to its own type before the arm body sees it.
-            let narrower = declared()
-                .filter(|text| crate::codegen::lower::expr::is_narrower_int(&payload_ty_str, text));
+            // to its own type before the arm body sees it. Floats are left out: reinterpreting
+            // one is the denormal hazard `enum_payload_per_variant.vx` records.
+            let narrower = declared_ty.filter(|&want| {
+                matches!((int_bits(payload_ty), int_bits(want)), (Some(s), Some(w)) if w < s)
+            });
             let (payload_val, payload_ty) = match narrower {
-                Some(text) => {
-                    let ty = melior::ir::Type::parse(gen.context, &text).ok_or_else(|| {
-                        crate::codegen::lower::LowerError::ParseType(
-                            "Type::parse failed".to_string(),
-                        )
-                    })?;
+                Some(ty) => {
                     let trunc = OperationBuilder::new("arith.trunci", gen.loc())
                         .add_operands(&[payload_val])
                         .add_results(&[ty])
@@ -1239,25 +1239,22 @@ pub fn generate_match_chain<'c>(
                 None => (payload_val, payload_ty),
             };
             // A float kept in an integer slot comes back out from its bits.
-            let declared_float = declared().filter(|text| {
-                crate::codegen::generator::is_float_text(text) && payload_ty_str.starts_with('i')
-            });
+            let slot_is_int = payload_ty.is_integer();
+            let declared_float = declared_ty.filter(|want| want.is_float() && slot_is_int);
             let (payload_val, payload_ty) = match declared_float {
-                Some(text) => {
-                    let bits = crate::codegen::generator::scalar_type_bits(&text)
-                        .ok_or_else(|| LowerError::from(format!("a float of no width: {text}")))?;
+                Some(ty) => {
+                    let bits = crate::codegen::generator::scalar_bits(ty)
+                        .ok_or_else(|| LowerError::from(format!("a float of no width: {ty}")))?;
                     let mut val = payload_val;
-                    if payload_ty.to_string() != format!("i{bits}") {
-                        let as_int = melior::ir::Type::parse(gen.context, &format!("i{bits}"))
-                            .ok_or_else(|| LowerError::ParseType("Type::parse failed".into()))?;
+                    let as_int: Type =
+                        melior::ir::r#type::IntegerType::new(gen.context, bits).into();
+                    if payload_ty != as_int {
                         let trunc = OperationBuilder::new("arith.trunci", gen.loc())
                             .add_operands(&[val])
                             .add_results(&[as_int])
                             .build()?;
                         val = then_block.append_operation(trunc).result(0)?.into();
                     }
-                    let ty = melior::ir::Type::parse(gen.context, &text)
-                        .ok_or_else(|| LowerError::ParseType("Type::parse failed".into()))?;
                     let cast = OperationBuilder::new("arith.bitcast", gen.loc())
                         .add_operands(&[val])
                         .add_results(&[ty])
