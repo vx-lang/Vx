@@ -17,7 +17,7 @@ the test suite has one, a program that triggers it.
 ## Contents
 
 - [Warnings](#warnings) — `W1001`–`W1039` (30 codes)
-- [Parser Errors](#parser-errors) — `E1001`–`E1013` (13 codes)
+- [Parser Errors](#parser-errors) — `E1001`–`E1014` (14 codes)
 - [Name Resolution Errors](#name-resolution-errors) — `E2001`–`E2007` (7 codes)
 - [Type Errors](#type-errors) — `E3001`–`E3074` (72 codes)
 - [Borrow/Ownership Errors](#borrowownership-errors) — `E4001`–`E4017` (17 codes)
@@ -82,6 +82,7 @@ Raised while turning source text into an AST. The program is not syntactically v
 | [`E1011`](/errors/E1011/) | Unknown memory space |
 | [`E1012`](/errors/E1012/) | Unknown element type |
 | [`E1013`](/errors/E1013/) | Invalid macro invocation syntax |
+| [`E1014`](/errors/E1014/) | Macro expansion went too far: macro calls nest more than 128 deep, each in the code that the call before it wrote, or the macro calls of one file write more than 1,000,000 tokens. A macro that calls itself with no end is the usual cause. |
 
 ## Name Resolution Errors
 
@@ -299,4 +300,4 @@ Raised when a `requires`, `ensures` or `invariant` clause cannot be discharged, 
 
 ______________________________________________________________________
 
-208 diagnostics.
+209 diagnostics.
