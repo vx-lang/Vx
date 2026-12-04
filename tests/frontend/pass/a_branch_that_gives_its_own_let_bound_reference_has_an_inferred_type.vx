@@ -8,13 +8,15 @@
 // A branch can bind a reference to its own variable and give it as its value. The flat path
 // must infer that type for the let that takes the branch, so a later read through the
 // reference does not decline. A name a let in the branch binds again must not take the type
-// of an outer variable of the same name. On main, a branch that gives the call itself also
-// declined on the flat path; this file covers that shape too.
+// of an outer variable of the same name. The same rule covers a name the pattern of a match
+// arm binds, including a match through a reference. On main, a branch that gives the call
+// itself also declined on the flat path; this file covers that shape too.
 //
 // RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=declined
 // RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
 // CHECK: {{^}}5{{$}}
 // CHECK-NEXT: {{^}}5{{$}}
+// CHECK-NEXT: {{^}}2.5{{$}}
 // CHECK-NEXT: {{^}}2.5{{$}}
 // CHECK-NEXT: {{^}}2.5{{$}}
 // CHECK-NEXT: {{^}}2.5{{$}}
@@ -107,11 +109,48 @@ fn shadowed_deref(c: bool) -> f64 {
   return *s;
 }
 
+struct Small {
+  z : i64,
+  y : i64,
+}
+
+struct Big {
+  y : f64,
+}
+
+enum Pick {
+  One(Big),
+  Nothing,
+}
+
+fn shadowed_match_pattern(k : &Pick, fallback : &Big) -> f64 {
+  let small = Small {
+    z: 1i64, y: 2i64
+  };
+  let p = &small;
+  let s = match k {
+    Pick::One(p) => {
+      p
+    }
+    Pick::Nothing => {
+      fallback
+    }
+  };
+  return s.y;
+}
+
 fn main() -> i32 {
   println!("{}", branch_binds_then_gives(true));
   println!("{}", branch_gives_the_call(true));
   println!("{}", shadowed_init(true));
   println!("{}", shadowed_match(true));
   println!("{}", shadowed_deref(true));
+  let k = Pick::One(Big {
+    y: 2.5
+  });
+  let f = Big {
+    y: 0.5
+  };
+  println!("{}", shadowed_match_pattern(&k, &f));
   return 0;
 }
