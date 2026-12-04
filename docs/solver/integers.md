@@ -267,7 +267,7 @@ know why the solver picked it.
 
 ## In the prover
 
-With `VX_SOLVER=vx`, `src/hir/prover.rs` sends each query to a new session of this solver. The
+`src/hir/prover.rs` sends each query to a new session of this solver, unless `VX_SOLVER=z3`. The
 limit is 10,000 steps for a `QF_LIA` query and 20,000 for a `QF_NIA` query. vxc checks each
 answer before it uses it:
 

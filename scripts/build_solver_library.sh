@@ -1,6 +1,6 @@
 #!/bin/bash
 # Builds libvx_solver, the library that vxc loads to answer SMT queries with std::algo::smt, and
-# puts it beside the vxc that it gets. vxc uses it when VX_SOLVER is `vx`.
+# puts it beside the vxc that it gets. vxc uses it unless VX_SOLVER is `z3`.
 #
 # Usage: scripts/build_solver_library.sh <vxc> [-O0|-O1|-O2]
 #

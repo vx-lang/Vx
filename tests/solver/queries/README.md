@@ -10,16 +10,16 @@ solver must be the answer of z3, and vxc and z3 must accept the values of each `
 
 ## Make a new sample
 
-`VX_SOLVER_QUERIES=<folder>` makes vxc write each query of the prover to `<folder>/<hash>.smt2`.
-It also adds one line for each call to `<folder>/calls.txt`: the hash, the answer of z3, and the
-microseconds that z3 took. With `VX_SOLVER=both`, the line also has the answer of the solver
-written in Vx and its microseconds. Its answer is `rejected` when it does not pass the check of
-vxc. With `VX_SOLVER=vx`, the solver written in Vx answers each query, so make the sample without
-it. A script then copies a sample of the `QF_LIA` queries to this folder,
-and a sample of the `QF_NIA` queries to its folder `nonlinear/`:
+`VX_SOLVER_QUERIES=<folder>` makes vxc write each query of the prover to `<folder>/<hash>.smt2`. It
+also adds one line for each call to `<folder>/calls.txt`: the hash, the answer of the solver, and
+the microseconds that it took. With `VX_SOLVER=both`, the line has the answer of z3 and its
+microseconds, and then those of the solver written in Vx. That answer is `rejected` when it does not
+pass the check of vxc. The first line of each query file is the answer of z3 with `VX_SOLVER=z3` or
+`both`, so make the sample with `VX_SOLVER=z3`. A script then copies a sample of the `QF_LIA`
+queries to this folder, and a sample of the `QF_NIA` queries to its folder `nonlinear/`:
 
 ```bash
-VX_SOLVER_QUERIES=/tmp/queries cargo test
+VX_SOLVER=z3 VX_SOLVER_QUERIES=/tmp/queries cargo test
 python3 scripts/tools/sample_solver_queries.py /tmp/queries tests/solver/queries
 python3 scripts/tools/sample_solver_queries.py /tmp/queries tests/solver/queries/nonlinear \
     --logic QF_NIA --per-answer 10
@@ -38,9 +38,15 @@ lemmas.
 
 ## Slow queries
 
-The folder `slow/` has 14 queries. The integer search of #4389 did not answer 13 of them within
-10 s. An early version of the splits from rows did not answer the last one, `47d691dd18154ec8`.
-With the splits from rows of `std::algo::simplex`, each needs from 14 to 923 steps. Each query has
+The folder `slow/` has 15 queries. The integer search of #4389 did not answer 13 of them within
+10 s. An early version of the splits from rows did not answer `47d691dd18154ec8`. With the splits
+from rows of `std::algo::simplex`, each of these 14 needs from 14 to 923 steps.
+
+The last query, `07649242af852e21`, is a `QF_NIA` query of `tests/backend/pass/llama2.vx`. It needs
+3578 steps. A version of the solver put the two sums of each product in a fixed order, in place of
+the order of the query. That version did not answer it in 5000 steps.
+
+Each query has
 a step limit of twice the steps that it needs, in place of the 1000000 of the prover. So a slower
 search answers `unknown`, and the test fails. Each step of a bad search can also get slower,
 because its numbers grow. So the test stops vxc after 10 minutes, and fails. Without the bound
