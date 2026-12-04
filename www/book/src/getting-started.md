@@ -59,17 +59,18 @@ On macOS, Homebrew's LLVM is keg-only, so it is deliberately not on your `PATH`.
 change that — the installer records where it found LLVM, and the `vxc` wrapper points the compiler
 at it directly.
 
-### z3
+### The solver
 
-The compiler runs `z3` to prove contracts: `requires`, `ensures`, `invariant` and `Verified<T>`.
-`--verify-seams` uses it too. Without z3, a program with a contract does not compile.
-
-The **binary** is executed, so installing `libz3-dev` alone is not enough.
+The compiler proves contracts (`requires`, `ensures`, `invariant` and `Verified<T>`) with its own
+SMT solver, the solver written in Vx. `--verify-seams` uses it too. A release has its library in
+`lib/`, so it needs nothing more. In a source checkout, build the library once after `cargo build`:
 
 ```bash
-brew install z3          # macOS
-sudo apt-get install z3  # Ubuntu / Debian
+scripts/build_solver_library.sh target/release/vxc
 ```
+
+`VX_SOLVER=z3` uses z3 in place of it. Then the **binary** of z3 must be on your `PATH`
+(`brew install z3`, or `sudo apt-get install z3`).
 
 ## Verify the install
 
