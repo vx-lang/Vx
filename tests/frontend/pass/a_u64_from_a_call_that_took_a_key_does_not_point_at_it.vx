@@ -1,0 +1,85 @@
+//===- a_u64_from_a_call_that_took_a_key_does_not_point_at_it.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc --action print-ast %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// A call that is given a reference to a key can return a u64. That result cannot
+// hold a reference, so it does not point at the key. After grow, put_new hashes
+// the key again and stores map_tag(h) as u8 through self. A map whose keys hold
+// a reference must still allow that store.
+
+import std::vec;
+
+struct Piece {
+  seq : &Vec<u8>,
+  at : i32,
+}
+
+struct Map<K, V> {
+  n : i32,
+  first : K,
+  seed0 : u64,
+  seed1 : u64,
+}
+
+fn map_tag(h : u64) -> u64 {
+  return h;
+}
+
+fn map_hash<K>(key : &K, seed0 : u64, seed1 : u64) -> u64 {
+  let _k = key;
+  return seed0 + seed1;
+}
+
+impl<K, V> Map<K, V> {
+  fn set_ctrl_byte(self : &mut Map<K, V>, i : i32, byte : u8) -> void {
+    self.n = i;
+    let _b = byte;
+  }
+
+  fn free_slot(self : &mut Map<K, V>, h : u64) -> i32 {
+    if h == 0u64 {
+      return 0;
+    }
+    return 0;
+  }
+
+  fn grow(self : &mut Map<K, V>) -> void {
+    self.seed0 = self.seed0 + 1u64;
+  }
+
+  fn put_new(self : &mut Map<K, V>, key : K, value : V, h0 : u64) -> i32 {
+    let _v = value;
+    let mut h = h0;
+    let mut i = self.free_slot(h);
+    if self.n == 0 {
+      self.grow();
+      h = map_hash(&key, self.seed0, self.seed1);
+      i = self.free_slot(h);
+    }
+    self.set_ctrl_byte(i, map_tag(h) as u8);
+    self.first = key;
+    return i;
+  }
+}
+
+fn main() -> i32 {
+  let mut bytes = Vec<u8>::new();
+  bytes.push(97u8);
+  let mut m = Map<Piece, i32> {
+    n : 0,
+    first : Piece {
+      seq : &bytes, at : 0
+    },
+    seed0 : 1u64,
+    seed1 : 2u64
+  };
+  let _x = m.put_new(Piece {
+    seq : &bytes, at : 0
+  }, 1, 3u64);
+  return 0;
+}

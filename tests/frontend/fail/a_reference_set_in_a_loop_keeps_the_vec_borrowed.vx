@@ -1,0 +1,64 @@
+//===- a_reference_set_in_a_loop_keeps_the_vec_borrowed.vx - Vx Compiler ---*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The body of a `for` loop may run no times, and a `loop` may `break` before the body sets the
+// reference. So a reference that the body sets to `w` can still point into `v` after the loop,
+// and `v` cannot change while the reference is used.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+import std::vec;
+
+fn one() -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(5i64);
+  return v;
+}
+
+fn over_a_range(n : i32) -> i64 {
+  let mut v = one();
+  let w = one();
+  let mut r = v.get_ref(0);
+  for i in 0..n {
+    r = w.get_ref(0);
+  }
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *r;
+}
+
+fn over_a_vec(items : &Vec<i64>) -> i64 {
+  let mut v = one();
+  let w = one();
+  let mut r = v.get_ref(0);
+  for x in items.iter() {
+    r = w.get_ref(0);
+  }
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *r;
+}
+
+fn a_loop_that_breaks_first(c : bool) -> i64 {
+  let mut v = one();
+  let w = one();
+  let mut r = v.get_ref(0);
+  loop {
+    if c {
+      break;
+    }
+    r = w.get_ref(0);
+    break;
+  }
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *r;
+}
+
+// CHECK: 3 error(s) emitted
+fn main() -> i32 {
+  return 0;
+}

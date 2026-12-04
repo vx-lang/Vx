@@ -1,0 +1,348 @@
+//===- let_in_an_expression_hides_an_outer_variable.vx - Vx --------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `let` inside an expression or block can use the same name as an outer
+// variable of the same or another type. Each branch must keep the inner
+// variable's type, and assignments or exits must drop only the outer variable
+// that owns memory.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=dropped
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=dropped
+// CHECK: {{^}}call_argument_if 4{{$}}
+// CHECK-NEXT: {{^}}method_argument_mut_shadow 4{{$}}
+// CHECK-NEXT: {{^}}let_initializer_if_mut_shadow 4{{$}}
+// CHECK-NEXT: {{^}}else_and_nested_if 15{{$}}
+// CHECK-NEXT: {{^}}match_arm_shadow 9{{$}}
+// CHECK-NEXT: {{^}}match_arm_same_type 12{{$}}
+// CHECK-NEXT: {{^}}if_same_type_field 13{{$}}
+// CHECK-NEXT: {{^}}unsafe_and_comptime 15{{$}}
+// CHECK-NEXT: {{^}}moved_argument_then_mut_shadow 18{{$}}
+// CHECK-NEXT: {{^}}return_hiding_vec 9{{$}}
+// CHECK-NEXT: {{^}}dropped 50{{$}}
+// CHECK-NEXT: {{^}}dropped 50{{$}}
+// CHECK-NEXT: {{^}}break_and_continue 7{{$}}
+// CHECK-NEXT: {{^}}dropped 7{{$}}
+// CHECK-NEXT: {{^}}dropped 6{{$}}
+// CHECK-NEXT: {{^}}return_moves_inner_drops_outer 7{{$}}
+// CHECK-NEXT: {{^}}same_block_tensor_shadow 7{{$}}
+// CHECK-NEXT: {{^}}tensor_op_shadow 3.5 3.5{{$}}
+// CHECK-NEXT: {{^}}spawn_shadow 5{{$}}
+// CHECK-NEXT: {{^}}escape_ref_shadow 42{{$}}
+// CHECK-NEXT: {{^}}matmul_in_branch 9{{$}}
+// CHECK-NEXT: {{^}}shadow_pointer_with_field 31{{$}}
+
+import core::ops;
+import core::option;
+import std::vec;
+
+struct Pair {
+  a : i64,
+  b : i64,
+}
+
+struct Loud {
+  id : i64,
+}
+
+impl Drop for Loud {
+  fn drop(self : &mut Loud) -> void {
+    println!("dropped {}", self.id);
+  }
+}
+
+struct Holder {
+  r : &mut i64,
+}
+
+impl Drop for Holder {
+  fn drop(self : &mut Holder) -> void {
+    *self.r = *self.r + 0i64;
+  }
+}
+
+struct BoxRef {
+  r : &mut i64,
+}
+
+fn add(a : i64, b : i64) -> i64 {
+  return a + b;
+}
+
+fn sum_vec_and_number(v : Vec<i64>, n : i64) -> i64 {
+  return v[0] + n;
+}
+
+fn take_loud(p : Loud) -> i64 {
+  return p.id;
+}
+
+fn call_argument_if() -> i64 {
+  let v = Vec<i64>::new();
+  return add(1i64, if true {
+    let v = 3i64;
+    v
+  } else {
+    0i64
+  });
+}
+
+fn method_argument_mut_shadow() -> i64 {
+  let mut v = Vec<i64>::new();
+  v.push(1i64);
+  v.push(if true {
+    let mut v = 3i64;
+    v = v + 1i64;
+    v
+  } else {
+    0i64
+  });
+  return v[1];
+}
+
+fn let_initializer_if_mut_shadow() -> i64 {
+  let mut v = Vec<i64>::new();
+  v.push(1i64);
+  let x = if true {
+    let mut v = 3i64;
+    v = v + 1i64;
+    v
+  } else {
+    0i64
+  };
+  v.push(x);
+  return v[1];
+}
+
+fn else_and_nested_if(c : bool) -> i64 {
+  let v = Vec<i64>::new();
+  let x = if c {
+    0i64
+  } else {
+    let v = 4i64;
+    let v = v + 1i64;
+    if true {
+      let v = v + 10i64;
+      v
+    } else {
+      v
+    }
+  };
+  return x;
+}
+
+fn match_arm_shadow(o : Option<i64>) -> i64 {
+  let v = Vec<i64>::new();
+  let x = match o {
+    Option<i64>::Some(v) => {
+      let v = 9i64;
+      v
+    }
+    Option<i64>::None => {
+      0i64
+    }
+  };
+  return x;
+}
+
+fn match_arm_same_type(o : Option<i64>) -> i64 {
+  let v = 10i64;
+  let x = match o {
+    Option<i64>::Some(w) => {
+      let v = v + w;
+      v
+    }
+    Option<i64>::None => {
+      let v = v - 1i64;
+      v
+    }
+  };
+  return x;
+}
+
+fn if_same_type_field(c : bool) -> i64 {
+  let p = Pair {
+    a : 13i64,
+    b : 20i64
+  };
+  let n = 1i64;
+  let x = if c {
+    let n = p.a;
+    n
+  } else {
+    let n = p.b;
+    n
+  };
+  return x;
+}
+
+fn unsafe_and_comptime() -> i64 {
+  let v = Vec<i64>::new();
+  let u = unsafe { let v = 7i64; v };
+  let k = comptime {
+    let v = 8i64;
+    v
+  };
+  return u + k;
+}
+
+fn moved_argument_then_mut_shadow() -> i64 {
+  let mut v = Vec<i64>::new();
+  v.push(11i64);
+  return sum_vec_and_number(v, if true {
+    let mut v = 5i64;
+    v = v + 2i64;
+    v
+  } else {
+    0i64
+  });
+}
+
+fn return_hiding_vec(c : bool) -> i64 {
+  let mut v = Vec<i64>::new();
+  v.push(1i64);
+  if c {
+    let v = 9i64;
+    return v;
+  }
+  return v[0];
+}
+
+fn break_and_continue() -> i64 {
+  let mut out = 0i64;
+  for i in 0..3 {
+    let p = Loud {
+      id : 50i64
+    };
+    if i == 0 {
+      let p = 3i64;
+      out = out + p;
+      continue;
+    }
+    if i == 1 {
+      let p = 4i64;
+      out = out + p;
+      break;
+    }
+  }
+  return out;
+}
+
+fn return_moves_inner_drops_outer(c : bool) -> i64 {
+  let p = Loud {
+    id : 6i64
+  };
+  if c {
+    let p = Loud {
+      id : 7i64
+    };
+    return take_loud(p);
+  }
+  return p.id;
+}
+
+fn same_block_tensor_shadow() -> i64 {
+  let v = Tensor<f32, [2]>::new();
+  let mut v = 6i64;
+  v = v + 1i64;
+  return v;
+}
+
+fn tensor_op_same_block() -> f32 {
+  let t = Tensor<f32, [2]>::fill(1.5);
+  let u = Tensor<f32, [2]>::fill(2.0);
+  let t = t + u;
+  return t[0];
+}
+
+fn tensor_op_in_if(c : bool) -> f32 {
+  let t = Tensor<f32, [2]>::fill(1.5);
+  let u = Tensor<f32, [2]>::fill(2.0);
+  let r = if c {
+    let t = t + u;
+    t
+  } else {
+    let t = t + u;
+    t
+  };
+  return r[0];
+}
+
+fn spawn_shadow() -> i64 {
+  let v = Vec<i64>::new();
+  let mut out = 0i64;
+  spawn on(Topology::CPU) {
+    let v = 5i64;
+    let y = v;
+    out = y;
+  };
+  return out;
+}
+
+fn return_shadowed_ref(x : &mut i64, b : &BoxRef) -> &i64 {
+  let h = Holder {
+    r : x
+  };
+  if true {
+    let h = b;
+    return &*h.r;
+  }
+  return &*b.r;
+}
+
+fn escape_ref_shadow() -> i64 {
+  let mut a = 1i64;
+  let mut b = 42i64;
+  let box_ref = BoxRef {
+    r : &mut b
+  };
+  let r = return_shadowed_ref(&mut a, &box_ref);
+  return *r;
+}
+
+fn matmul_in_branch() -> i32 {
+  let d = if true {
+    let a2 = Tensor<f32, [2, 3]>::fill(1.0);
+    let b2 = Tensor<f32, [3, 4]>::fill(3.0);
+    let e = a2 @ b2;
+    e
+  } else {
+    Tensor<f32, [2, 4]>::fill(0.0)
+  };
+  return d[1][3] as i32;
+}
+
+fn shadow_pointer_with_field() -> i64 {
+  let pair = Pair {
+    a : 31i64,
+    b : 40i64
+  };
+  let p : &Pair = &pair;
+  let p = (*p).a;
+  return p;
+}
+
+fn main() -> i32 {
+  println!("call_argument_if {}", call_argument_if());
+  println!("method_argument_mut_shadow {}", method_argument_mut_shadow());
+  println!("let_initializer_if_mut_shadow {}", let_initializer_if_mut_shadow());
+  println!("else_and_nested_if {}", else_and_nested_if(false));
+  println!("match_arm_shadow {}", match_arm_shadow(Option<i64>::Some(1i64)));
+  println!("match_arm_same_type {}", match_arm_same_type(Option<i64>::Some(2i64)));
+  println!("if_same_type_field {}", if_same_type_field(true));
+  println!("unsafe_and_comptime {}", unsafe_and_comptime());
+  println!("moved_argument_then_mut_shadow {}", moved_argument_then_mut_shadow());
+  println!("return_hiding_vec {}", return_hiding_vec(true));
+  println!("break_and_continue {}", break_and_continue());
+  println!("return_moves_inner_drops_outer {}", return_moves_inner_drops_outer(true));
+  println!("same_block_tensor_shadow {}", same_block_tensor_shadow());
+  println!("tensor_op_shadow {} {}", tensor_op_same_block(), tensor_op_in_if(true));
+  println!("spawn_shadow {}", spawn_shadow());
+  println!("escape_ref_shadow {}", escape_ref_shadow());
+  println!("matmul_in_branch {}", matmul_in_branch());
+  println!("shadow_pointer_with_field {}", shadow_pointer_with_field());
+  return 0;
+}
