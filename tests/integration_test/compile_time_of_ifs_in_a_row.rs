@@ -17,8 +17,12 @@ fn assert_type_checks_in_seconds(src: &str, what: &str) {
     let errors = dir.path().join("errors.txt");
 
     let start = Instant::now();
+    // These tests measure the facts that the type checker gives the prover. The solver written in
+    // Vx does not prove these contracts within its step limit yet: each `t + 1` of an i64 is a wrap
+    // by 2^64, and only an integer search shows that it does not wrap. So the tests use z3.
     let mut vxc = Command::new(env!("CARGO_BIN_EXE_vxc"))
         .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env("VX_SOLVER", "z3")
         .arg(&path)
         .args(["-j", "1", "--action", "print-ast"])
         .stdout(Stdio::null())
