@@ -1,80 +1,108 @@
 # Linking an object file into an executable
 
-`vxc -c hello.vx -o hello.o` writes an **object file**, not an executable. The object needs the
-Vx runtime libraries around it before anything can run it. This page shows the verified way to
-turn one into a program you can run or hand to someone else.
+`vxc -c hello.vx -o hello.o` writes an **object file**, not an executable. To get a program that
+you can run, link the object file with the libraries that it calls. `vxc --run` does this link
+step for you. This page shows how to do it yourself.
 
-## What `emit-obj` gives you
+## What `-c` gives you
 
-`-c` is the shorthand for `--action emit-obj`. It lowers your program through MLIR to a native
-object file, exactly as far as the toolchain goes on its own. An object file is not a program:
-it names the functions your code defines and the ones it calls, and something else has to fill
-the calls in.
+`-c` is the short form of `--action emit-obj`. It compiles your program through MLIR to a native
+object file, and then it stops. An object file contains the functions that your code defines. It
+also lists the functions that your code calls. The linker must find each called function that the
+object file does not define.
 
-A program compiled this way calls three kinds of function your object does not define:
+A compiled Vx program calls functions from three kinds of library:
 
-| Symbol | Comes from |
+| Functions | Library |
 | --- | --- |
-| `vx_init_signals`, `print_str`, and the rest of the Vx runtime | `libvx_std_core` (shipped in `lib/` next to the compiler) |
-| `printMemrefF32` and the other MLIR memref printers | `libmlir_runner_utils` and `libmlir_c_runner_utils` from LLVM 22 |
-| `vx_plugin_dispatch_async`, only in a program with `spawn on` | the dispatch backend named by `VX_DISPATCH_LIB` |
-
-An installed toolchain points the compiler at all of these through wrapper scripts, so the
-commands below work as written there. In a source checkout, `source config.local` first.
+| `vx_init_signals`, `vx_print_str` and the other functions of the Vx runtime | `libvx_std_core`, the Vx runtime library |
+| `printMemrefF32` and the other functions that print a tensor | `libmlir_runner_utils` and `libmlir_c_runner_utils`, the MLIR runner libraries from LLVM 22 |
+| `vx_plugin_dispatch_async` and the other `vx_plugin_` functions | the dispatch library, only for a program with `spawn on` |
 
 ## The link line
 
-`vxc --run` links a temporary object itself, and the same line works for one you made:
+First, set two variables to the folders that contain these libraries:
+
+- `VX_LIB` is the folder of the Vx runtime library. For an installed toolchain, use
+  `$HOME/.vx/current/lib`. In a source checkout, run `cargo build`, then use the absolute path of
+  `target/debug` (or of `target/release` after `cargo build --release`).
+- `LLVM_LIB` is the `lib` folder of LLVM 22. A toolchain that carries its own LLVM keeps it in
+  `$HOME/.vx/current/llvm/lib`. Otherwise, use the output of `llvm-config --libdir`. In a source
+  checkout, `source config.local` puts the correct `llvm-config` on `PATH`.
+
+Use absolute paths. The linker writes the two folders into the executable, and the program loads
+the libraries from them when it starts.
+
+Then compile and link:
 
 ```bash
 vxc -c hello.vx -O2 -o hello.o
-clang hello.o -o hello \
-    "$VX_RUNTIME_LIB_DIR/libvx_std_core.dylib" \
-    -L"$(dirname "$(llvm-config --libdir)")/../lib" \
-    -lmlir_runner_utils -lmlir_c_runner_utils \
-    -Wl,-rpath,"$(llvm-config --libdir)" \
-    -Wl,-rpath,"$VX_RUNTIME_LIB_DIR" \
+cc hello.o -o hello \
+    -L"$VX_LIB" -lvx_std_core \
+    -L"$LLVM_LIB" -lmlir_runner_utils -lmlir_c_runner_utils \
+    -Wl,-rpath,"$VX_LIB" -Wl,-rpath,"$LLVM_LIB" \
     -lm
 ./hello
 ```
 
-Two details matter and a plain `clang hello.o -o hello` gets both wrong:
+Each `-l` flag names a library without its file extension. So the same line works on macOS, where
+the files end in `.dylib`, and on Linux, where they end in `.so`.
 
-1. The MLIR runner libraries and the Vx runtime must be named at link time, not found later.
-   Without them the link fails on `printMemrefF32`, `print_str` or `vx_init_signals` — the
-   undefined references are the runtime the object expects, not a compiler bug.
-2. macOS records where a dynamic library was at link time, so pass `-rpath` for each directory
-   a library lives in. An executable that linked cleanly and then fails at startup with a
-   "library not loaded" message is missing an rpath, not a symbol.
+Two errors show that the line is not complete:
 
-On Linux, add `-rdynamic` if the program contains a non-CPU `spawn on`: the dispatch runtime
-finds outlined kernels in the executable's own symbol table, and ELF does not export those
-unless asked.
+1. The link fails with an undefined symbol, such as `vx_print_str` or `printMemrefF32`. The line
+   does not name the library of that symbol. The table above gives the library. This is not a
+   compiler bug.
+1. The link passes, but the program stops when it starts. macOS says "Library not loaded", and
+   Linux says "cannot open shared object file". The line does not give an `-rpath` for the folder
+   of that library.
 
-A program with `spawn on` on the GPU also needs the dispatch backend named at link time, the
-same file `VX_DISPATCH_LIB` names. See `gpu-norms/build.sh` in the Vx-starters repository for a
-working GPU link line.
+A program that does not print a tensor does not call the MLIR runner libraries. For such a program,
+the shorter line in [Your first program](first-program.md) is enough.
 
-## Asking the compiler to do it
+## A program with `spawn on`
 
-You do not have to write the link line. `vxc --run hello.vx` compiles and links exactly this way
-in a temporary directory and executes the result. It is the same pipeline:
+A program with `spawn on` also calls the dispatch library, and the dispatch library calls libffi.
+Add both to the link line:
 
-```
-MLIR  --mlir-translate-->  LLVM IR  --opt-->  --llc-->  object  --clang-->  executable
-```
+- An installed toolchain keeps the dispatch library in `$VX_LIB`. It is the file whose name ends in
+  `dispatch.dylib` or `dispatch.so`. On macOS, add `-lvx_npu_dispatch -lffi`.
+- In a source checkout, the build writes the dispatch library into a folder
+  `target/debug/build/vxc-*/out/`. Give the full path of the library, and add an `-rpath` for its
+  folder.
 
-`--run` stops at "executable" and runs it; `emit-obj` stops at "object" and hands the step to
-you. The bench harness in `benchmarks/stdlib` is a worked example of linking an `emit-obj`
-output against the same libraries `--run` uses — see `build_vx` in `src/bin/cargo-vx-bench.rs`.
+On Linux, also add `-rdynamic`. The dispatch library finds each kernel by its name in the running
+program. Linux makes those names visible only when the link asks for it. The
+[gpu-norms build script](https://github.com/vx-lang/Vx-starters/blob/main/gpu-norms/build.sh) in
+the Vx-starters repository links a GPU program on Linux.
 
-If your goal is a shared library rather than a program — calling Vx from C, or loading it from
-Python's `ctypes` — the object file is all you need:
+## A shared library
+
+To call Vx from C, or from Python's `ctypes`, link the object file into a shared library.
+[Unsafe and FFI](unsafe-and-ffi.md) says which functions the shared library exports.
 
 ```bash
 vxc add_one.vx --action emit-obj -o add_one.o
-cc -shared -o libadd_one.so add_one.o
+cc -shared -o libadd_one.so add_one.o -L"$VX_LIB" -lvx_std_core -Wl,-rpath,"$VX_LIB"
 ```
 
-That works because a shared library carries no `main` and resolves its callers' symbols when it
-is loaded. See [Unsafe and FFI](unsafe-and-ffi.md) for what to export and how.
+On macOS, name the file `libadd_one.dylib`.
+
+Code that calls the Vx runtime needs the Vx runtime library in the shared library. A `main`
+function calls the runtime, and so does `print`. Without the Vx runtime library, the link fails on
+macOS. On Linux, the link passes, but Python cannot load the shared library:
+`undefined symbol: vx_init_signals`. Code that calls no function from the table above needs no
+library, and `cc -shared -o libadd_one.so add_one.o` is enough.
+
+## Let the compiler do it
+
+`vxc --run hello.vx` compiles your program, links it in a temporary folder, and runs it. It uses
+the same steps:
+
+```
+MLIR --mlir-translate--> LLVM IR --opt--> LLVM IR --llc--> object file --clang--> executable
+```
+
+`--run` continues to the executable and runs it. `-c` stops at the object file. The benchmark
+harness in `benchmarks/stdlib` links an object file with the same libraries as `--run`. See
+`build_vx` in `src/bin/cargo-vx-bench.rs`.

@@ -56,10 +56,10 @@ cc hello.o -L ~/.vx/current/lib -lvx_std_core -Wl,-rpath,$HOME/.vx/current/lib -
 ./hello
 ```
 
-That writes an object file, not an executable. The object needs the Vx runtime and MLIR's
-runner libraries around it before anything can run it; see [Linking an object file into an
-executable](linking.md) for the verified way to finish the build, or just use `--run`, which
-does the whole pipeline including the link step for you.
+This line is enough for a program that prints numbers and text. A program that prints a tensor
+also needs two MLIR libraries, and a program with `spawn on` needs the dispatch library.
+[Linking an object file into an executable](linking.md) gives the full link line. `vxc --run` does
+the link step for you.
 
 `vxc --help` lists the other actions — `--emit-mlir` and `--emit-llvm` are the two you will reach
 for most when you want to see what the compiler did with your code.

@@ -7,7 +7,7 @@
 | Flag | What it does |
 | --- | --- |
 | `--run` | Compile and execute immediately. A program that returns a value other than 0 makes `vxc` exit with status 1 |
-| `-c` | Compile to an object file — it does not link; see [Linking](linking.md) for the executable step |
+| `-c` | Compile to an object file. [Linking an object file into an executable](linking.md) shows how to link it |
 | `--emit-mlir` | Emit the MLIR representation |
 | `--emit-llvm` | Emit LLVM IR |
 | `--print-ast` | Parse and typecheck, then print the AST |
