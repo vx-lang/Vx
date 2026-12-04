@@ -54,7 +54,11 @@ fn branch_binds_then_gives(c: bool) -> i64 {
 fn branch_gives_the_call(c: bool) -> i64 {
   let v = one();
   let w = one();
-  let s = if c { v.get_ref(0) } else { w.get_ref(0) };
+  let s = if c {
+    v.get_ref(0)
+  } else {
+    w.get_ref(0)
+  };
   return *s;
 }
 
