@@ -103,6 +103,16 @@ fn lower_spawn_region<'c>(
                 trip: *trip,
             }),
         ),
+        // A region with no recorded decision was never checked. That is a compiler bug, so a
+        // debug build stops; a release build runs the loop on one thread like the other answers
+        // that offer no split.
+        syntax::SpawnSplit::NotRecorded => {
+            debug_assert!(
+                false,
+                "a `spawn` region reached the code generator without a recorded split"
+            );
+            (None, None)
+        }
         syntax::SpawnSplit::NotOffered | syntax::SpawnSplit::Serial { .. } => (None, None),
     };
     let outer_plan = std::mem::take(&mut gen.two_level_plan);

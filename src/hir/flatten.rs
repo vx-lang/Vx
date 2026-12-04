@@ -4634,6 +4634,15 @@ impl<'r> Lowerer<'r> {
         ret: Option<&Expr>,
         want_value: bool,
     ) -> Lowered<Option<Val>> {
+        // The checker records how every region's loop runs before a code generator sees it. A
+        // region with no record was never checked, which is a compiler bug: stop in a debug
+        // build, and in a release build run it on one thread like any other answer with no split.
+        if matches!(split, crate::syntax::SpawnSplit::NotRecorded) {
+            debug_assert!(
+                false,
+                "a `spawn` region was lowered without the checker recording its split"
+            );
+        }
         let tail_slot = self.region_tail_slot.take();
         let cancels_on_err = self.region_cancels_on_err.take();
         let takes = std::mem::take(&mut self.region_takes);

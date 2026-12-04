@@ -705,7 +705,8 @@ impl crate::hir::TypeChecker<'_> {
             // A callee that says `writes_only()`, or one the checker proved writes only its own
             // frame, writes no memory that another pass can see.
             Expr::FunctionCall(fc)
-                if effects.for_callee(&fc.name).may_write_memory && !self.spawn_pure(&fc.name) =>
+                if effects.for_callee(&fc.name).may_write_memory
+                    && !self.spawn_pure_before_checking(&fc.name) =>
             {
                 bad.push((
                     format!(

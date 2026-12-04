@@ -149,11 +149,16 @@ impl StringLiteralExpr {
 /// and the program cannot disagree.
 #[derive(Debug, PartialEq, Clone, Default)]
 pub enum SpawnSplit {
+    /// No check has recorded how this region's loop runs. Parsing leaves the field at this value,
+    /// and the checker replaces it with one of the answers below. A code generator that meets it
+    /// has a region the checks never saw, so it refuses in a debug build rather than quietly
+    /// running the loop on one thread.
+    #[default]
+    NotRecorded,
     /// The region is not one loop that the compiler offers to the split proofs: it has no single
     /// loop over a known range, it maps its own work with `across` loops, or its passes write
     /// memory that another pass may write too. It runs on one thread, and there is nothing to
     /// warn about: the program asked for that shape.
-    #[default]
     NotOffered,
     /// The loop at statement `index` runs its `trip` passes on threads or host workers.
     Flat { index: usize, trip: u64 },
@@ -197,7 +202,7 @@ impl SpawnOnExpr {
             span,
             arrivals: None,
             max_registers: None,
-            split: SpawnSplit::NotOffered,
+            split: SpawnSplit::NotRecorded,
         }
     }
 }

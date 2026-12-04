@@ -1,0 +1,59 @@
+//===- a_method_called_in_an_expression_keeps_its_spawn_split.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The `Filler::fill` method is called inside `f.fill() + fill_plain()`. The left side makes the
+// checker work out the type of `+` from a speculative check, and that probe reads the method's
+// body for the first time. The body the probe reads is the body that code generation emits, so
+// its `spawn` loop must still be split. The plain function next to it is a control: its loop was
+// never read by a probe, and it split before this method did.
+//
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --check-prefix=SPLIT --implicit-check-not=Error --implicit-check-not=W1033
+// RUN: vxc %s --legacy-codegen --action emit-mlir 2>&1 | FileCheck %s --check-prefix=SPLIT --implicit-check-not=Error --implicit-check-not=W1033
+// RUN: vxc %s -j 2 --action emit-mlir 2>&1 | FileCheck %s --check-prefix=SPLIT --implicit-check-not=Error --implicit-check-not=W1033
+
+// SPLIT-LABEL: func.func @fill_plain
+// SPLIT: vx.spawn topology(500) {
+// SPLIT: } {arch = "nvptx64", topology_name = "GPU[0]", {{.*}}vx_parallel_trip = 64 : i64}
+
+// SPLIT-LABEL: func.func @Filler$fill
+// SPLIT: vx.spawn topology(500) {
+// SPLIT: } {arch = "nvptx64", topology_name = "GPU[0]", {{.*}}vx_parallel_trip = 64 : i64}
+
+struct Filler {
+  k : f32,
+}
+
+impl Filler {
+  fn fill(self : &Filler) -> f32 {
+    let mut o = Tensor<f32, [64, 1], Memory::GPU_HBM>::new();
+    let k = self.k;
+    spawn on(Topology::GPU) {
+      for r in 0..64 {
+        o[r][0] = k;
+      }
+    }
+    return transfer(o, Memory::CPU_DRAM)[0][0];
+  }
+}
+
+fn fill_plain() -> f32 {
+  let mut o = Tensor<f32, [64, 1], Memory::GPU_HBM>::new();
+  spawn on(Topology::GPU) {
+    for r in 0..64 {
+      o[r][0] = 3.0;
+    }
+  }
+  return transfer(o, Memory::CPU_DRAM)[0][0];
+}
+
+fn main() -> i32 {
+  let f = Filler {
+    k : 1.0
+  };
+  print(f.fill() + fill_plain());
+  return 0;
+}

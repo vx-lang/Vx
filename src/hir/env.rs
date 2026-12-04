@@ -789,10 +789,6 @@ pub struct TypeChecker<'a> {
     /// body that the probe checks for the first time. No later check repeats that body, so the
     /// checker keeps them.
     pub(crate) kept_from_probe: Option<Vec<crate::diagnostic::Diagnostic>>,
-    /// Set when the driver checks copies of the bodies a second time only to annotate them: the
-    /// `spawn` splits were recorded by the first check and the lowering reads those, so this
-    /// check must not decide them again from a different set of purity facts.
-    pub(crate) keep_recorded_splits: bool,
     /// The `for` loops around the expression being checked, innermost last.
     pub(crate) unroll_candidates: Vec<UnrollCandidate>,
     /// Identifiers already reported as unreadable from the active topology, so the indexing of
@@ -992,7 +988,6 @@ impl<'a> TypeChecker<'a> {
             borrow: crate::hir::borrow_cx::BorrowCx::default(),
             speculating: false,
             kept_from_probe: None,
-            keep_recorded_splits: false,
             unroll_candidates: Vec::new(),
             unreadable_reported: Default::default(),
             device_spawn: None,
@@ -2659,12 +2654,9 @@ impl<'a> TypeChecker<'a> {
         // once. Last, because that check rewrites the body it judges: the record must name the
         // body the lowering will see, down to the statement index of the loop.
         //
-        // A second check of a copy, which the driver runs only to annotate it, finds the record
-        // the first check wrote and leaves it alone: its own purity facts are not the same ones,
-        // and two answers would let the warning and the emitted code disagree.
-        if !self.speculating && !self.keep_recorded_splits {
-            self.record_spawn_splits(&mut func.body);
-        }
+        // This runs on every checked copy, a second annotation pass included: what it records
+        // is fixed before any body is checked, so the copies cannot disagree.
+        self.record_spawn_splits(&mut func.body);
 
         // A tile that the GPU keeps in registers takes no shared memory.
         self.leave_out_tiles_in_registers(&func.body);

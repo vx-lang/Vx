@@ -180,7 +180,7 @@ impl crate::hir::TypeChecker<'_> {
         // The purity fact is read, not computed here, so the walk only borrows the checker. The
         // tile field is written back after the borrow ends.
         let (mut errors, register_tiles) = {
-            let pure = |name: &str| self.spawn_pure(name);
+            let pure = |name: &str| self.spawn_pure_before_checking(name);
             let mut walk = Walk {
                 graph: self.transfer_cost_graph,
                 errors: Vec::new(),

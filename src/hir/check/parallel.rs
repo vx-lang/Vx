@@ -14,7 +14,7 @@
 
 use crate::hir::flatten::{is_tensor_alloc_call, tensor_alloc_placement, SPAWN_COOP};
 use crate::syntax::stmt::Statement;
-use crate::syntax::{BinaryOp, Expr, RelationalOp, Span, SpawnSplit, UnaryOp};
+use crate::syntax::{BinaryOp, ElementType, Expr, RelationalOp, Span, SpawnSplit, UnaryOp};
 use std::collections::{HashMap, HashSet};
 
 /// What stops the passes of a `spawn` loop from running at the same time, and where it is.
@@ -42,14 +42,6 @@ enum Verdict {
 }
 
 impl crate::hir::TypeChecker<'_> {
-    /// Whether `name` is a function the compiler has shown writes only its own frame: no
-    /// parameter can reach memory, the body writes only plain names in that frame, and every
-    /// call in it is to another such function. The scalar intrinsics that the compiler already
-    /// trusts without reading a body count too.
-    pub(crate) fn spawn_pure(&self, name: &str) -> bool {
-        self.mono.spawn_pure.contains(name) || self.spawn_pure_before_checking(name)
-    }
-
     /// The same question answered only from the facts frozen before any body was checked, plus
     /// the scalar intrinsics that need no body. A `spawn` split is decided from this answer: the
     /// bodies of a program can be checked in any order, and a decision that changed with that
@@ -79,6 +71,12 @@ impl crate::hir::TypeChecker<'_> {
     ///
     /// This is the one place that decides a split. The two code generators read the decision
     /// instead of deciding again, so the warning and the program cannot disagree.
+    ///
+    /// The decision is recorded on every checked copy, including a copy checked during a
+    /// speculative probe: the same instance may never be checked again, and that copy is the one
+    /// that is lowered. The decision reads only facts frozen before any body was checked, so the
+    /// copies cannot disagree. A speculative check warns nothing, because its diagnostics are
+    /// thrown away and a real call would then warn twice.
     pub(crate) fn record_spawn_splits(&mut self, body: &mut [Statement]) {
         let mut found = Vec::new();
         {
@@ -108,6 +106,9 @@ impl crate::hir::TypeChecker<'_> {
                 }
                 sp.split = split;
             });
+        }
+        if self.speculating {
+            return;
         }
         for (why, at, kernel) in found {
             let msg = if kernel {
@@ -255,10 +256,10 @@ fn outer_for(stmts: &[Statement], explain: bool, pure: &dyn Fn(&str) -> bool) ->
         return not_splittable("the region has no loop");
     };
     let S::ForLoop(f) = &stmts[idx] else {
-        return not_splittable("the loop is not a range");
+        return not_splittable("the region's loop is not a `for` loop");
     };
     let Expr::Range(r) = &*f.iterable else {
-        return not_splittable("something other than a drop follows the loop");
+        return not_splittable("the loop is not over a range");
     };
     let mut scan = ParallelScan::fresh(f.iter.clone(), pure);
     scan.explain = explain;
@@ -273,7 +274,7 @@ fn outer_for(stmts: &[Statement], explain: bool, pure: &dyn Fn(&str) -> bool) ->
     let bounds = parallel_int_literal(&r.start).zip(parallel_int_literal(&r.end));
     if let Some((lo, hi)) = bounds {
         if hi <= lo {
-            return not_splittable("the region does more than declare names before the loop");
+            return not_splittable("the loop's range is empty");
         }
     }
 
@@ -285,9 +286,7 @@ fn outer_for(stmts: &[Statement], explain: bool, pure: &dyn Fn(&str) -> bool) ->
                     s.span(),
                 )
             {
-                return not_splittable(
-                    "a name declared before the loop cannot be shown safe to copy into every pass",
-                );
+                return not_splittable("the region does more than declare names before the loop");
             }
             continue;
         };
@@ -303,17 +302,27 @@ fn outer_for(stmts: &[Statement], explain: bool, pure: &dyn Fn(&str) -> bool) ->
             }
             _ => scan.expr(&d.expr),
         };
-        if !init_ok || !scan.declare(&d.name, d.span) {
-            return not_splittable("a bound the compiler cannot read before the loop");
+        if !init_ok {
+            return not_splittable(
+                "a name declared before the loop has a value that cannot be copied into every pass",
+            );
+        }
+        if !scan.declare(&d.name, d.span) {
+            return not_splittable("a name declared before the loop cannot be declared for the proof");
         }
     }
     // A bound known only at run time is read once, before the loop, and every thread reads
     // the same value: the body cannot write a captured name, and a name declared before the
     // loop has a copy in each thread.
     if bounds.is_none() && !(scan.expr(&r.start) && scan.expr(&r.end)) {
+        return not_splittable(
+            "a bound known only at run time cannot be shown safe to read before the loop",
+        );
+    }
+    if !scan.declare(&f.iter, f.span) {
         return not_splittable("the loop's own variable cannot be declared for the proof");
     }
-    if !scan.declare(&f.iter, f.span) || !scan.split_body(&f.body) {
+    if !scan.split_body(&f.body) {
         return not_splittable("the loop body cannot be shown to write only memory of its own");
     }
     if scan.shared_write {
@@ -1126,37 +1135,120 @@ fn columns_apart(a: &[Option<i64>], b: &[Option<i64>]) -> bool {
 }
 
 /// An integer the compiler knows while compiling, for the flat walk's bounds: a literal, or
-/// exact arithmetic over such literals. The checker writes a module `const` out as its literal
-/// before a split is decided, so an imported constant times a number, `D * 16`, arrives here
-/// as `512 * 16` and has to fold like `512` alone did (#4563).
+/// exact arithmetic over such literals, in the integer type the expression is computed at. The
+/// checker writes a module `const` out as its literal before a split is decided, so an imported
+/// constant times a number, `D * 16`, arrives here as `512 * 16` and has to fold like `512`
+/// alone did.
 ///
-/// `None` for anything the program works out at run time, such as a function parameter. The
-/// arithmetic is checked and in `i64`; a value that does not fit has no compile-time trip
-/// count rather than a wrapped one.
+/// `None` for anything the program works out at run time, such as a function parameter, and for
+/// an arithmetic step whose result does not fit the expression's type or that divides by zero.
+/// The trip is then a run-time value and the columns an access reaches are unknown; neither is a
+/// guessed constant.
 fn parallel_int_literal(e: &Expr) -> Option<i64> {
+    let ty = integer_type_of(e).unwrap_or(ElementType::I32);
+    let value = fold_in_type(e, &ty)?;
+    i64::try_from(value).ok()
+}
+
+/// The integer type `e` is computed at. `None` when it is not an integer expression. An
+/// untyped number is the language's default, `i32`; the checker fills the rest in.
+fn integer_type_of(e: &Expr) -> Option<ElementType> {
     match e {
-        Expr::Number(n) => n.value.parse::<i64>().ok(),
-        Expr::UnaryOp(u) if u.op == UnaryOp::Neg => parallel_int_literal(&u.expr)?.checked_neg(),
-        Expr::BinaryOp(b) => {
-            let (l, r) = (parallel_int_literal(&b.lhs)?, parallel_int_literal(&b.rhs)?);
-            match b.op {
-                BinaryOp::Add => l.checked_add(r),
-                BinaryOp::Sub => l.checked_sub(r),
-                BinaryOp::Mul => l.checked_mul(r),
-                BinaryOp::Div => l.checked_div(r),
-                BinaryOp::Rem => l.checked_rem(r),
-                BinaryOp::BitAnd => Some(l & r),
-                BinaryOp::BitOr => Some(l | r),
-                BinaryOp::BitXor => Some(l ^ r),
-                // A count that is negative or at least the operand's width is undefined, so
-                // it is left unfolded rather than folded to something invented.
-                BinaryOp::Shl => u32::try_from(r).ok().and_then(|s| l.checked_shl(s)),
-                BinaryOp::Shr => u32::try_from(r).ok().and_then(|s| l.checked_shr(s)),
-                BinaryOp::MatMul => None,
-            }
-        }
+        Expr::Number(n) => Some(n.ty.clone().unwrap_or(ElementType::I32)),
+        Expr::AsCast(c) => match &c.target_ty {
+            crate::syntax::Type::Scalar(e) => Some(e.clone()),
+            _ => None,
+        },
+        Expr::UnaryOp(u) => integer_type_of(&u.expr),
+        Expr::BinaryOp(b) => b
+            .operand_ty
+            .clone()
+            .or_else(|| integer_type_of(&b.lhs))
+            .or_else(|| integer_type_of(&b.rhs)),
         _ => None,
     }
+}
+
+/// The values `ty` can hold.
+fn int_range(ty: &ElementType) -> Option<(i128, i128)> {
+    let bits = ty.int_bits()?;
+    if ty.is_signed_int() {
+        if bits >= 128 {
+            return Some((i128::MIN, i128::MAX));
+        }
+        let max = (1i128 << (bits - 1)) - 1;
+        Some((-max - 1, max))
+    } else if ty.is_unsigned_int() {
+        if bits >= 128 {
+            return Some((0, i128::MAX));
+        }
+        // `usize` holds 0 to `i64::MAX`, so its top bit is always clear.
+        let max = if *ty == ElementType::USize {
+            i64::MAX as i128
+        } else {
+            (1i128 << bits) - 1
+        };
+        Some((0, max))
+    } else {
+        None
+    }
+}
+
+/// Whether `value` fits `ty`; `None` when it does not.
+fn fits(value: i128, ty: &ElementType) -> Option<i128> {
+    let (lo, hi) = int_range(ty)?;
+    (lo <= value && value <= hi).then_some(value)
+}
+
+/// Fold `e` as arithmetic of type `ty`. Every step must stay inside `ty`, or the answer is
+/// `None`: the emitted arithmetic wraps, so a step that leaves the type is not one this can
+/// report as a compile-time value.
+fn fold_in_type(e: &Expr, ty: &ElementType) -> Option<i128> {
+    let value = match e {
+        Expr::Number(n) => n.value.parse::<i128>().ok()?,
+        Expr::UnaryOp(u) if u.op == UnaryOp::Neg => fold_in_type(&u.expr, ty)?.checked_neg()?,
+        Expr::AsCast(c) => {
+            let target = match &c.target_ty {
+                crate::syntax::Type::Scalar(e) => e,
+                _ => return None,
+            };
+            let inner_ty = integer_type_of(&c.expr).unwrap_or(ElementType::I32);
+            return fits(fold_in_type(&c.expr, &inner_ty)?, target);
+        }
+        Expr::BinaryOp(b) => {
+            let (l, r) = (fold_in_type(&b.lhs, ty)?, fold_in_type(&b.rhs, ty)?);
+            match b.op {
+                BinaryOp::Add => l.checked_add(r)?,
+                BinaryOp::Sub => l.checked_sub(r)?,
+                BinaryOp::Mul => l.checked_mul(r)?,
+                BinaryOp::Div if r != 0 => l.checked_div(r)?,
+                BinaryOp::Rem if r != 0 => l.checked_rem(r)?,
+                BinaryOp::Div | BinaryOp::Rem => return None,
+                BinaryOp::BitAnd => l & r,
+                BinaryOp::BitOr => l | r,
+                BinaryOp::BitXor => l ^ r,
+                // A shift counted in the operand's width or more is undefined, so it is left
+                // unfolded rather than folded to something invented.
+                BinaryOp::Shl => {
+                    let s = u32::try_from(r).ok()?;
+                    if s >= ty.int_bits()? {
+                        return None;
+                    }
+                    l.checked_shl(s)?
+                }
+                BinaryOp::Shr => {
+                    let s = u32::try_from(r).ok()?;
+                    if s >= ty.int_bits()? {
+                        return None;
+                    }
+                    l.checked_shr(s)?
+                }
+                BinaryOp::MatMul => return None,
+            }
+        }
+        _ => return None,
+    };
+    fits(value, ty)
 }
 
 /// `t.$extent[i]`, the read that the checker makes of `t.len()` and `t.extent(i)`: the tensor
@@ -2312,8 +2404,8 @@ mod tests {
     }
 
     /// A bound written as a `const` times a number folds to its value, so the loop gets a
-    /// compile-time trip count and can be split. Before #4563 only a bare literal folded and
-    /// this loop was `trip: 0`, as if the bound were known only at run time.
+    /// compile-time trip count and can be split. Before this folded, only a bare literal did,
+    /// and this loop was `trip: 0`, as if the bound were known only at run time.
     #[test]
     fn a_constant_times_a_number_gives_the_split_its_trip() {
         let input = r#"
@@ -2336,6 +2428,32 @@ fn product() -> f32 {
                 trip: 8192
             },
             "`D * 16` is 8192 at compile time, so the loop is split into 8192 passes"
+        );
+    }
+
+    /// A bound whose arithmetic does not fit the expression's type has no compile-time trip
+    /// count. The emitted `i32` multiply wraps, so the loop's end is a negative number and it
+    /// runs no passes; a trip of 3200000000 would size the launch for passes the loop never
+    /// makes. The trip is worked out at run time instead.
+    #[test]
+    fn an_overflowing_bound_leaves_the_trip_to_run_time() {
+        let input = r#"
+const D : i32 = 200000000;
+
+fn product() -> f32 {
+    let mut o = Tensor<f32, [8192, 1], Memory::GPU_HBM>::new();
+    spawn on(Topology::GPU) {
+        for r in 0..D * 16 {
+            o[r][0] = 1.0;
+        }
+    }
+    return o[0][0];
+}
+"#;
+        assert_eq!(
+            split_of_function(input, "product"),
+            SpawnSplit::Flat { index: 0, trip: 0 },
+            "`D * 16` does not fit `i32`, so the trip is worked out at run time"
         );
     }
 

@@ -32,13 +32,14 @@ use std::collections::{HashMap, HashSet};
 
 /// Whether every parameter of `f` is a value that cannot reach memory, and its result is one
 /// too. A type parameter counts as reaching memory: at this point nothing says what it becomes.
-/// A parameter whose type has a `Drop` impl does not count either: dropping it runs that impl,
-/// which is code this walk cannot see.
+/// A parameter or a result whose type has a `Drop` impl does not count either: dropping it runs
+/// that impl, which is code this walk cannot see.
 fn signature_is_pure(f: &Function, decls: &Decls) -> bool {
     f.params
         .iter()
         .all(|(_, ty)| !decls.reaches_memory(ty, 0) && !decls.has_drop(ty, 0))
         && !decls.reaches_memory(&f.return_type, 0)
+        && !decls.has_drop(&f.return_type, 0)
 }
 
 /// Whether `f` writes only plain variables in its own frame, reads nothing it could share, and
@@ -162,22 +163,24 @@ impl Walk<'_> {
         }
     }
 
-    /// Whether this `let` binds a value whose type has a `Drop` impl. Dropping it at the end of
+    /// Whether this `let` writes a type that has a `Drop` impl. Dropping the value at the end of
     /// the block runs that impl, which is code this walk cannot see. A `let` with no written type
-    /// is judged by what builds the value: a struct or an enum variant the declarations know.
+    /// is judged by its expression instead: `expr` refuses to build a value of such a type at all.
     fn binds_a_dropped_value(&self, l: &LetDeclStmt) -> bool {
-        if l.ty_ann
+        l.ty_ann
             .as_ref()
             .is_some_and(|ty| self.decls.has_drop(ty, 0))
-        {
-            return true;
-        }
-        let built = match &l.expr {
-            Expr::StructInit(s) => Some(Type::Struct(s.name.clone(), s.type_id)),
-            Expr::EnumVariant(v) => Some(Type::Enum(v.enum_name.clone(), None)),
-            _ => None,
+    }
+
+    /// Whether `e` builds a value whose type has a `Drop` impl. The value is a temporary until
+    /// something binds it, and dropping the temporary runs that impl.
+    fn builds_a_dropped_value(&self, e: &Expr) -> bool {
+        let ty = match e {
+            Expr::StructInit(s) => Type::Struct(s.name.clone(), s.type_id),
+            Expr::EnumVariant(v) => Type::Enum(v.enum_name.clone(), None),
+            _ => return false,
         };
-        built.is_some_and(|ty| self.decls.has_drop(&ty, 0))
+        self.decls.has_drop(&ty, 0)
     }
 
     /// Whether an assignment writes a name of the function's own frame. An element, a field or
@@ -217,9 +220,13 @@ impl Walk<'_> {
             | Expr::MemorySpace(_)
             | Expr::Topology(_)
             | Expr::SizeOf(_) => true,
-            Expr::EnumVariant(v) => v.payload.as_ref().is_none_or(|p| self.exprs(p)),
+            Expr::EnumVariant(v) => {
+                !self.builds_a_dropped_value(e) && v.payload.as_ref().is_none_or(|p| self.exprs(p))
+            }
             Expr::Array(a) => self.exprs(&a.elements),
-            Expr::StructInit(s) => s.fields.iter().all(|(_, e)| self.expr(e)),
+            Expr::StructInit(s) => {
+                !self.builds_a_dropped_value(e) && s.fields.iter().all(|(_, e)| self.expr(e))
+            }
             Expr::MemberAccess(m) => self.expr(&m.base),
             Expr::IndexAccess(i) => self.expr(&i.base) && self.expr(&i.index),
             Expr::BinaryOp(b) => self.expr(&b.lhs) && self.expr(&b.rhs),
@@ -236,12 +243,18 @@ impl Walk<'_> {
             Expr::Match(m) => self.expr(&m.expr) && m.arms.iter().all(|arm| self.stmts(&arm.body)),
             // A block is no more than its statements, and inside `unsafe { }` the walk knows that
             // an `mlir!` block there is not one the compiler verified (see `InlineMlir`).
-            Expr::UnsafeBlock(b) => Walk {
-                inside_unsafe: true,
-                ..*self
+            // The value a block yields can be a temporary too, so its last expression is part of
+            // the walk and not only the statements before it.
+            Expr::UnsafeBlock(b) => {
+                let inside = Walk {
+                    inside_unsafe: true,
+                    ..*self
+                };
+                inside.stmts(&b.stmts) && b.ret.as_ref().is_none_or(|e| inside.expr(e))
             }
-            .stmts(&b.stmts),
-            Expr::ComptimeBlock(b) => self.stmts(&b.stmts),
+            Expr::ComptimeBlock(b) => {
+                self.stmts(&b.stmts) && b.ret.as_ref().is_none_or(|e| self.expr(e))
+            }
             Expr::FunctionCall(fc) => (self.callee_pure)(fc.name.as_ref()) && self.exprs(&fc.args),
             // An `mlir!` block is opaque, but a block that takes no memory value and names no
             // clobber cannot write memory that a caller sees: the program has no globals. Inside
@@ -256,9 +269,9 @@ impl Walk<'_> {
                     && m.inputs
                         .iter()
                         .all(|(_, e, ty)| !mlir_input_reaches_memory(ty) && self.expr(e))
-                    && m.returns
-                        .as_ref()
-                        .is_none_or(|ty| !self.decls.reaches_memory(ty, 0))
+                    && m.returns.as_ref().is_none_or(|ty| {
+                        !self.decls.reaches_memory(ty, 0) && !self.decls.has_drop(ty, 0)
+                    })
             }
             // A method call has not been rewritten into a call by name at the freeze point. When
             // the receiver is a parameter of scalar type and no `let` of the body hides that
@@ -490,6 +503,45 @@ mod tests {
         let pure = functions_writing_only_their_frame(funcs.into_iter(), &decls, &|_| false);
         // Dropping `s` runs `drop`, which prints.
         assert!(!pure.contains("noisy"));
+    }
+
+    #[test]
+    fn a_result_whose_type_has_a_drop_does_not_count() {
+        let program = parse(
+            "struct Noisy { n : i32 }
+             impl Drop for Noisy { fn drop(self : &mut Noisy) -> void { println!(\"{}\", self.n); } }
+             fn pass_through(x : i32) -> Noisy { return Noisy { n : x }; }
+             fn double(x : i32) -> i32 { return x + x; }",
+        );
+        let decls = Decls::new(&program.structs, &program.enums).with_drop_impls(&program.impls);
+        let function = |name: &str| {
+            program
+                .functions
+                .iter()
+                .find(|f| f.name.as_ref() == name)
+                .expect("the function is in the program")
+        };
+        // Dropping the result runs `drop`, which prints.
+        assert!(!signature_is_pure(function("pass_through"), &decls));
+        assert!(signature_is_pure(function("double"), &decls));
+    }
+
+    #[test]
+    fn a_temporary_whose_type_has_a_drop_does_not_count() {
+        let program = parse(
+            "struct Noisy { n : i32 }
+             impl Drop for Noisy { fn drop(self : &mut Noisy) -> void { println!(\"{}\", self.n); } }
+             fn field(x : i32) -> i32 { let v = Noisy { n : x }.n; return v; }",
+        );
+        let decls = Decls::new(&program.structs, &program.enums).with_drop_impls(&program.impls);
+        let funcs: Vec<_> = program
+            .functions
+            .iter()
+            .map(|f| (f.name.clone(), f))
+            .collect();
+        let pure = functions_writing_only_their_frame(funcs.into_iter(), &decls, &|_| false);
+        // Nothing binds the `Noisy`, and the drop at the end of the statement prints.
+        assert!(!pure.contains("field"));
     }
 
     #[test]
