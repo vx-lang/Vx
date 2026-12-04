@@ -522,6 +522,11 @@ pub enum DiagnosticCode {
     /// does not know that for another pointer. For such a pointer, call `String::from_c_str` in
     /// `unsafe` code.
     E3074,
+    /// A struct or an enum that holds itself by value, such as `struct Node { next: Node }` or
+    /// `struct Node { next: Option<Node> }`. A value of it would hold another value of it, without
+    /// end, so its size is infinite. The chain can go through other structs, enum variants and
+    /// generic types. Hold the value through a pointer, for example `Box<Node>`.
+    E3075,
 
     // --- Borrow/Ownership Errors (E4xxx) ---
     /// Use of moved or consumed linear variable
