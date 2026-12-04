@@ -1,0 +1,35 @@
+//===- stdin_read_to_end_reads_all_of_the_input.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `Stdin::read_to_end` reads until the input ends and adds the bytes to the end of a Vec. The
+// Vec starts with one byte, `x`, which stays first. The first RUN line pipes the numbers 1 to
+// 40000, 228894 bytes, so the Vec grows several times. The second RUN line gives no input.
+// RUN: seq 1 40000 | vxc %s 2>&1 | FileCheck %s --check-prefix=MANY
+// RUN: vxc %s < /dev/null 2>&1 | FileCheck %s --check-prefix=EMPTY
+// MANY: {{^}}read 228894, length 228895, x first true, lines 40000, last byte 10{{$}}
+// EMPTY: {{^}}read 0, length 1, x first true, lines 0, last byte 120{{$}}
+
+import core::result;
+import std::io;
+import std::root;
+import std::vec;
+
+fn main(root : Root) -> i32 {
+  let mut input = root.stdin;
+  let mut buffer = Vec<u8>::new();
+  buffer.push(120u8);
+  let read = input.read_to_end(&mut buffer).unwrap();
+  let mut lines = 0;
+  for i in 0..buffer.len() {
+    if buffer[i] == 10u8 {
+      lines = lines + 1;
+    }
+  }
+  println!("read {}, length {}, x first {}, lines {}, last byte {}", read, buffer.len(),
+  buffer[0] == 120u8, lines, buffer[buffer.len() - 1]);
+  return 0;
+}

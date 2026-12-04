@@ -1,0 +1,165 @@
+//===- a_reset_sat_solver_solves_as_a_new_one.vx - Vx Compiler ----*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// After `Solver::reset`, a solver that solved one problem solves the next one exactly as a new
+// solver does: the same answer, the same number of conflicts, the same LRAT proof and the same
+// values. The problems put pigeons in holes, one clause for each pigeon and one for each pair of
+// pigeons in a hole. 8 pigeons in 7 holes take thousands of conflicts, so the search removes
+// learned clauses and compacts its clauses, after the reset as before it.
+//
+// The third problem adds 1500 clauses of new variables. Its removed clauses never fill half of
+// the clause store, so a new solver never compacts it. A reset that kept the count of removed
+// words from the problem before would compact it.
+//
+// EXPECT: first unsat | unsat 1 1 1 1 1 | unsat 1 1 1 0 | sat 1 1 1
+import std::algo::sat;
+import std::vec;
+
+// Each of `pigeons` pigeons sits in one of `holes` holes, and no hole has two.
+fn add_pigeons(s : &mut Solver, pigeons : i32, holes : i32) -> void {
+  for p in 0..pigeons {
+    let mut c = Vec<i32>::new();
+    for h in 0..holes {
+      c.push(p * holes + h + 1);
+    }
+    s.add_clause(&c);
+  }
+  for h in 0..holes {
+    for p in 0..pigeons {
+      for q in (p + 1)..pigeons {
+        let mut c = Vec<i32>::new();
+        c.push(-(p * holes + h + 1));
+        c.push(-(q * holes + h + 1));
+        s.add_clause(&c);
+      }
+    }
+  }
+}
+
+// `count` clauses of `width` new variables each, from variable `first`.
+fn add_padding(s : &mut Solver, first : i32, count : i32, width : i32) -> void {
+  for k in 0..count {
+    let mut c = Vec<i32>::new();
+    for i in 0..width {
+      c.push(first + k * width + i);
+    }
+    s.add_clause(&c);
+  }
+}
+
+fn show(a : Answer) -> void {
+  match a {
+    Answer::Sat => {
+      print!("sat");
+    },
+    Answer::Unsat => {
+      print!("unsat");
+    },
+    Answer::Unknown => {
+      print!("unknown");
+    }
+  }
+}
+
+// The text of the proof of `s`.
+fn proof(s : &Solver) -> Vec<u8> {
+  let mut out = Vec<u8>::new();
+  for k in 0..s.proof_len() {
+    s.write_lrat_step(k, &mut out);
+  }
+  return out;
+}
+
+fn same_bytes(a : &Vec<u8>, b : &Vec<u8>) -> bool {
+  if a.len() != b.len() {
+    return false;
+  }
+  for i in 0..a.len() {
+    if a.get(i) != b.get(i) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// 1 when `x` is true, else 0.
+fn one(x : bool) -> i32 {
+  if x {
+    return 1;
+  }
+  return 0;
+}
+
+fn main() -> i32 {
+  let mut used = Solver::new();
+  used.enable_proof();
+  add_pigeons(&mut used, 8, 7);
+  print!("first ");
+  show(used.solve());
+
+  // A second problem: on the solver that solved the first, and on a new one.
+  used.reset();
+  used.enable_proof();
+  add_pigeons(&mut used, 8, 7);
+  let mut fresh = Solver::new();
+  fresh.enable_proof();
+  add_pigeons(&mut fresh, 8, 7);
+  print!(" | ");
+  show(used.solve());
+  let _answer = fresh.solve();
+  print!(" ");
+  print(one(used.num_conflicts() == fresh.num_conflicts()));
+  print!(" ");
+  print(one(used.proof_len() == fresh.proof_len()));
+  print!(" ");
+  print(one(same_bytes(&proof(&used), &proof(&fresh))));
+  print!(" ");
+  print(one(used.num_reductions() == fresh.num_reductions() && fresh.num_reductions() > 0i64));
+  print!(" ");
+  print(one(used.num_collections() == fresh.num_collections() && fresh.num_collections() > 0i64));
+
+  // A third problem with a large input: the same search, and no compaction.
+  used.reset();
+  add_pigeons(&mut used, 8, 7);
+  add_padding(&mut used, 57, 1500, 30);
+  let mut fresh_large = Solver::new();
+  add_pigeons(&mut fresh_large, 8, 7);
+  add_padding(&mut fresh_large, 57, 1500, 30);
+  print!(" | ");
+  show(used.solve());
+  let _answer_large = fresh_large.solve();
+  print!(" ");
+  print(one(used.num_conflicts() == fresh_large.num_conflicts()));
+  print!(" ");
+  print(one(used.num_reductions() == fresh_large.num_reductions() && fresh_large.num_reductions() > 0i64));
+  print!(" ");
+  print(one(used.num_collections() == fresh_large.num_collections()));
+  print!(" ");
+  print(fresh_large.num_collections());
+
+  // A fourth problem with an answer: the same values.
+  used.reset();
+  add_pigeons(&mut used, 4, 4);
+  let mut fresh3 = Solver::new();
+  add_pigeons(&mut fresh3, 4, 4);
+  print!(" | ");
+  show(used.solve());
+  let _answer3 = fresh3.solve();
+  let mut values_same = true;
+  for v in 1..17 {
+    if used.value(v) != fresh3.value(v) {
+      values_same = false;
+    }
+  }
+  print!(" ");
+  print(one(used.num_conflicts() == fresh3.num_conflicts()));
+  print!(" ");
+  print(one(used.num_vars() == fresh3.num_vars()));
+  print!(" ");
+  print(one(values_same));
+  return 0;
+}

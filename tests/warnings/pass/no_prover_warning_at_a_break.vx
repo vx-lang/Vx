@@ -1,0 +1,37 @@
+// A `break` in a `while` loop makes the checker prove whether the loop condition still fails
+// after the loop. The program did not ask for that proof, so it gives no warning about the fact
+// `bit`, which the prover cannot express. The call to `get` needs a proof, and that proof still
+// warns about the same kind of fact.
+// WARN: .vx:29:5: the prover ignores a condition here: it cannot reason about the `Shr` operator
+// NO-WARN: .vx:18:
+
+fn get(i : i32) -> i32 requires i >= 0 {
+  return i;
+}
+
+// The position of the lowest set bit of `v`, or 10 when the low 10 bits are zero.
+fn lowest_bit(v : i32) -> i32 {
+  let mut i = 0;
+  while i < 10 {
+    let bit = (v >> i) & 1;
+    if bit == 1 {
+      break;
+    }
+    i += 1;
+  }
+  return i;
+}
+
+// Bit `i` of `v`, plus `i`. Gives 0 for a negative `i`.
+fn bit_plus_place(v : i32, i : i32) -> i32 {
+  let bit = (v >> i) & 1;
+  if i >= 0 {
+    return bit + get(i);
+  }
+  return 0;
+}
+
+fn main() -> i32 {
+  print(lowest_bit(12) + bit_plus_place(5, 2));
+  return 0;
+}

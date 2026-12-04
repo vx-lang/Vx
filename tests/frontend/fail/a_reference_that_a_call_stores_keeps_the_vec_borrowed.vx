@@ -1,0 +1,173 @@
+//===- a_reference_that_a_call_stores_keeps_the_vec_borrowed.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `keep` stores a reference to an element of `v` in `h`. A `push` can move the elements of `v`,
+// so `v` cannot change while `h` holds that reference. This is true when the call is in a
+// condition or under an operator, and when `h` or `v` is a `&mut` parameter.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+import std::vec;
+
+struct Holder {
+  r : &i64,
+}
+
+fn keep(h : &mut Holder, x : &i64) -> bool {
+  h.r = x;
+  return true;
+}
+
+impl Holder {
+  fn take(self : &mut Holder, x : &i64) -> bool {
+    self.r = x;
+    return true;
+  }
+}
+
+fn one() -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(5i64);
+  return v;
+}
+
+fn a_call_in_an_if_condition() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  if keep(&mut h, v.get_ref(0)) {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+  }
+  return *h.r;
+}
+
+fn a_method_call_in_an_if_condition() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  if h.take(v.get_ref(0)) {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+  }
+  return *h.r;
+}
+
+fn a_call_in_a_while_condition() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  while keep(&mut h, v.get_ref(0)) && v.len() < 3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+  }
+  return *h.r;
+}
+
+fn a_call_under_an_and() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  if v.len() > 0 && keep(&mut h, v.get_ref(0)) {
+    println!("kept");
+  }
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *h.r;
+}
+
+fn a_call_under_a_not() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let missed = !keep(&mut h, v.get_ref(0));
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  println!("{}", missed);
+  return *h.r;
+}
+
+fn a_call_under_a_comparison() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let same = keep(&mut h, v.get_ref(0)) == true;
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  println!("{}", same);
+  return *h.r;
+}
+
+fn a_call_under_a_sum() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let count = (keep(&mut h, v.get_ref(0)) as i32) + 1;
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  println!("{}", count);
+  return *h.r;
+}
+
+// The caller of this function can read `h.r` after the function returns. So `v` stays borrowed
+// to the end of the function, also when the function does not use `h` again.
+fn a_holder_parameter(h : &mut Holder, v : &mut Vec<i64>) -> void {
+  keep(h, v.get_ref(0));
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+}
+
+fn a_holder_parameter_in_an_if_condition(h : &mut Holder, v : &mut Vec<i64>) -> void {
+  if keep(h, v.get_ref(0)) {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+  }
+}
+
+fn a_holder_parameter_before_a_loop(h : &mut Holder, v : &mut Vec<i64>) -> void {
+  keep(h, v.get_ref(0));
+  for i in 0..2 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(i as i64);
+  }
+}
+
+fn a_holder_parameter_and_a_reference_from_a_let(h : &mut Holder, v : &mut Vec<i64>) -> void {
+  let r = v.get_ref(0);
+  keep(h, r);
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+}
+
+fn a_local_holder_and_a_vec_parameter(v : &mut Vec<i64>) -> i64 {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  keep(&mut h, v.get_ref(0));
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *h.r;
+}
+
+// CHECK: 12 error(s) emitted
+fn main() -> i32 {
+  return 0;
+}
