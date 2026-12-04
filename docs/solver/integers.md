@@ -330,6 +330,9 @@ the median needed 27 steps, and the most 9834. So the limit is twice that.
   clauses of "at most one", as a theory adds its facts, and it checks the proof of each `unsat`.
 - `tests/integration_test/solvers_agree_on_random_queries.rs` sends 300 random queries to z3 and
   to this solver. Each must get the answer of z3, also each `QF_NIA` query.
+- `tests/integration_test/compile_time_of_ifs_in_a_row.rs` checks contracts of programs with 30
+  `if` statements in a row, or 12 `match` statements, on an `i64`. Each `t + 1` is a wrap, so the
+  proofs need the rule that gives `q` the value 0, and vxc must check each program in 5 s.
 - `tests/integration_test/prover_uses_the_vx_solver.rs` checks a program with contracts with each
   solver, and the errors must be the same. Three of its contracts multiply or divide two unknowns.
   A library that gives a false answer proves nothing.
