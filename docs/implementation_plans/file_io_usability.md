@@ -10,6 +10,8 @@ SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 **Update (2026-11-23):** `File::open`, `File::read` and `File::write` are now safe. `open` takes the right to open files (a `&Files`, which `main` gets in its `Root`), a `String` path and an `OpenMode`, and gives a `Result<File, FileError>`. `read` and `write` take a `Vec<u8>` and give a `Result<u64, FileError>`. The raw-pointer methods are now `open_c_str`, `read_raw` and `write_raw`. The example below uses them.
 
+**Update (2026-11-24):** `OpenOptions` sets each choice on its own: read, write, append, create, truncate and create new. `OpenOptions::open` takes a `&Files` and a `String` path, like `File::open`. `File::seek_to(SeekFrom)` and `File::stream_position()` give a `Result<u64, FileError>`. `FileError` has two more cases, `AlreadyExists` and `InvalidInput`. Vx keeps `FileError` and does not add the `std::io::Error` that [the error contract](io_error_contract.md) proposed. `File` is `HostOnly`, so device code cannot use it.
+
 File I/O belongs in host `std`, not device-portable `core`. The purity rule in [the core library plan](core_library.md) forbids `extern` in `core`; host `std::fs` may call the operating system. The intended end state is for Vx to own the file API and its implementation above those operating-system calls, without the Rust file bridge. The [roadmap](../../ROADMAP.md) marks native file I/O complete, but that checkmark describes the basic host path, not an end-user file API.
 
 ## Current implementation status
@@ -59,7 +61,7 @@ On a valid Parquet file, the first four bytes are `PAR1`. A four-byte read is us
 
 The example uses one broad `unsafe` block for brevity. `File::open_c_str` takes a raw pointer to a NUL-terminated path, `File::read_raw` takes a raw pointer and a separately supplied byte count, and a raw pointer retained after `File` drops can dangle. `malloc` and `free` are declared locally only to provide a four-byte buffer: `std::fs` does not allocate one for the caller. The repository also exposes C allocation functions in `std::alloc`, but callers still have to manage the buffer. `print!` and `seek` do not themselves need an unsafe block.
 
-There is no reliable failure path in this example. `File::open_c_str` returns a `File` containing a null pointer when opening fails, but Vx cannot test that pointer for null (Vx#714). `read_raw` returns zero for end of file, a null file or buffer, and an I/O error. The Rust FFI currently converts a read error to zero with `unwrap_or(0)`. A short read is possible and must be handled separately when an exact number of bytes is required. The `File` handle now closes when dropped; the caller must still free the raw buffer on every exit path. See [`stdlib/std/fs.vx`](../../stdlib/std/fs.vx) and the Rust [file FFI](../../stdlib/rust_core/src/ffi/macros.rs).
+There is no reliable failure path in this example. `File::open_c_str` returns a `File` containing a null pointer when opening fails, and does not report the failure. `File::open` returns a `FileError` instead. `read_raw` returns zero for end of file, a null file or buffer, and an I/O error. The Rust FFI currently converts a read error to zero with `unwrap_or(0)`. A short read is possible and must be handled separately when an exact number of bytes is required. The `File` handle now closes when dropped; the caller must still free the raw buffer on every exit path. See [`stdlib/std/fs.vx`](../../stdlib/std/fs.vx) and the Rust [file FFI](../../stdlib/rust_core/src/ffi/macros.rs).
 
 ## Target caller experience
 
@@ -116,7 +118,7 @@ For this plan, assume three prerequisite fixes have merged: `vx_file_drop` has t
 - [ ] Define the accepted path type and its encoding policy. On Unix, preserve path bytes; reject embedded NUL rather than truncating. Define a separate policy for any future Windows backend.
 - [ ] Add a bounded borrowed byte view or an owned byte buffer with a checked length and capacity. A safe read must take the buffer's capacity from that value, not a caller-supplied raw pointer and unrelated count. Keep a clearly marked unsafe raw entry point for low-level use.
 - [ ] Make allocation failure and growth failure reportable for the owned byte buffer, with checked size conversions and an explicit maximum size. Today's `std::vec::Vec` has an `i32` length, requires manual `free`, and its Rust allocator aborts on allocation failure.
-- [ ] Resolve Vx raw-pointer null checks (Vx#714) where the native backend or native allocator needs them. Test empty buffers and zero-length calls without forming an invalid reference.
+- [ ] Use the raw-pointer null checks of `core::ptr` (`is_null`, `is_null_mut`) where the native backend or native allocator needs them. Test empty buffers and zero-length calls without forming an invalid reference.
 - [ ] If the goal is **no Rust bridge anywhere in this API**, use Vx-owned path and byte storage as well: today's `std::vec::Vec` allocator and `std::string::String` storage call Rust core functions.
 
 ### Make ownership and cleanup enforceable

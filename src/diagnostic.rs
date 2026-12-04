@@ -390,7 +390,9 @@ pub enum DiagnosticCode {
     /// read one number at a time, as `TABLE[i]`.
     E3044,
     /// An integer literal that does not fit its type, such as `300` for a `u8`. A `usize`
-    /// holds 0 up to the largest `i64`.
+    /// holds 0 up to the largest `i64`. A literal with no suffix is at most an `i64`, unless the
+    /// code around it gives it a type: write `0x8000_0000_0000_0000u64` for a `u64`. A literal
+    /// that needs more than 64 bits is not supported yet, unless its type is `i128` or `u128`.
     E3045,
     /// A `for` loop over a tensor that is not a variable or a flat array literal, such as one a
     /// function call returns, or a nested array literal. The loop reads the tensor by index, so
@@ -502,6 +504,24 @@ pub enum DiagnosticCode {
     /// A variable of the body with the name of an extent, or an assignment to an extent name.
     /// `?n` in the type of a parameter makes `n` a variable of the body that nothing changes.
     E3069,
+    /// A shape in `Tensor<T, [..]>::new([..])`, `::uninit([..])` or `::fill([..], v)` that does not match the type. The shape is a list in brackets with one extent for each dimension,
+    /// and a fixed dimension gets the extent of the type: `Tensor<f32, [?, 4]>::new([n, 4])`.
+    E3070,
+    /// Two `extern` declarations of one C function with different types. Both name one C
+    /// symbol, so only one of the types can be right. Declare the function once, or give each
+    /// declaration the same type. A raw pointer or a reference can point at any type.
+    E3072,
+    /// A C function with a struct parameter or result, used as a value, as in
+    /// `let f = c_function;`. C passes a struct in other registers than Vx does, and the type
+    /// of the value does not say which of the two the function is. So a call through the value
+    /// would pass the struct the wrong way. Call the C function by its name.
+    E3073,
+    /// A call of `String::from_literal` whose argument is not a string literal. The argument can
+    /// also be a `let` without `mut` whose value is a string literal. The call needs no `unsafe`
+    /// because the compiler makes each literal, so it knows that the bytes are a C string. It
+    /// does not know that for another pointer. For such a pointer, call `String::from_c_str` in
+    /// `unsafe` code.
+    E3074,
 
     // --- Borrow/Ownership Errors (E4xxx) ---
     /// Use of moved or consumed linear variable
@@ -520,7 +540,11 @@ pub enum DiagnosticCode {
     /// at a variable declared inside it. Nor can a variable keep a reference into a value with
     /// no name, such as `make_vec()` in `let r = &make_vec();`, when that value is dropped at
     /// the end of its statement. A closure cannot return a reference to its own parameter, or to
-    /// the copy it keeps of a variable it uses (`|| &x`): each call has its own frame.
+    /// the copy it keeps of a variable it uses (`|| &x`): each call has its own frame. A value
+    /// whose `drop` can read a reference cannot hold a reference to a variable that is declared
+    /// after it in the same block, when the type of that variable implements `Drop`. A block
+    /// drops its variables in reverse order of declaration, so that variable is dropped first.
+    /// Declare it before the value that holds the reference.
     E4005,
     /// An assignment through a shared reference: `*r = v`, `r.f = v` or `r[i] = v` where
     /// `r` is a `&T`. A shared reference only reads; writing needs a `&mut T`. The same for a
@@ -529,21 +553,25 @@ pub enum DiagnosticCode {
     /// closure that changes a value it captures is one too. Pass the closure by value or as `&mut`.
     E4006,
     /// A value moved while a borrow of it is still used afterwards: `let r = &a; let b = a;`
-    /// followed by a use of `r`. The borrow would point at a value that has moved away.
+    /// followed by a use of `r`. The borrow would point at a value that has moved away. A call
+    /// uses its receiver after its arguments run, so `v.push(take(v))` and `&mut v[take(v)]`
+    /// are such moves too.
     E4007,
     /// A value moved out from behind a reference: `let b = *r;` where `r` is a reference to a
     /// type that is not `Copy`. The reference does not own the value, so it cannot give it
     /// away. Copy or clone it instead. A method that takes `self` by value, called as `r.f()`,
     /// takes `*r` the same way, and so does a call through `f : &F` of a closure that moves a value
-    /// it captures. A `match` on a reference names parts of the value behind
-    /// it, so `match r { Holder::Full(n) => n }` cannot move `n` either. Through a raw pointer,
+    /// it captures. A `match` on a reference binds references to parts of the value behind it,
+    /// so `match r { Two::Both(p) => p.left }` cannot move `p.left` either. Through a raw pointer,
     /// `let b = *p;` and `let b = p[i];` are refused when the value has something to drop,
     /// since its owner drops it too. Only an `unsafe fn` such as `core::ptr::read(p)` may take
     /// it out.
     E4008,
     /// An assignment to a variable, or a field or element of it, while a `&` borrow of it is
     /// still used afterwards: `let r = &x; x = 2;` and then a use of `r`. The borrow would see
-    /// the value change under it.
+    /// the value change under it. A call uses its receiver, and what its earlier arguments
+    /// borrow, after its arguments run. So in `g[0].push(if c { g = h; 1 } else { 0 })`, the
+    /// argument must not assign `g`.
     E4009,
     /// A change to a variable declared without `mut`: assigning it, or a field or element of
     /// it, borrowing it `&mut`, or calling a method that takes `&mut self` on it. Declare it
@@ -602,9 +630,10 @@ pub enum DiagnosticCode {
     /// know that the value is still at the address. So is `assume`.
     E5002,
     /// Trusted code in a package that `vxc --no-trusted-code NAME` names: an `unsafe` block or
-    /// `unsafe fn`, an `mlir!` block, an `extern` function, an `extern impl` or an `unsafe impl`.
-    /// The program that uses the package gives the flag, so a new version of the package cannot
-    /// add trusted code without an error. `vxc --audit` lists the trusted code of a program.
+    /// `unsafe fn`, an `mlir!` block, an `extern` function, an `extern impl`, an `unsafe impl`, or
+    /// a `requires` of an `extern fn`, which a call from C does not prove. The program that uses
+    /// the package gives the flag, so a new version of the package cannot add trusted code
+    /// without an error. `vxc --audit` lists the trusted code of a program.
     E5003,
     /// A call of `main`, or `main` used as a value. Only the runtime starts `main`. A `main` that
     /// takes a `Root` makes the capabilities of the program, so a second start would give them to
@@ -812,11 +841,11 @@ pub enum DiagnosticCode {
     /// address space on the target. Declare the memory with `scope: device`, `sm`, `cta` or
     /// `thread`.
     E6037,
-    /// A `spawn on` body for a device that uses a channel end, a lock, or a value that holds one.
-    /// The standard library marks these types with the trait `HostOnly`. A wait on the device for
-    /// the host can wait forever, because a GPU does not promise that its threads make progress.
-    /// Send or receive before the `spawn on`, or after it. A `spawn on(Topology::CPU)` body runs on
-    /// the host, so it can use them.
+    /// A `spawn on` body for a device that uses a value of a `HostOnly` type, or a value that holds
+    /// one. A channel end, a lock and a semaphore are `HostOnly` because they can wait for the host.
+    /// A GPU does not promise that its threads make progress, so such a wait can wait forever. Use
+    /// the value before the `spawn on`, or after it. A `spawn on(Topology::CPU)` body runs on the
+    /// host, so it can use the value.
     E6038,
     /// A `spawn` in a loop of its `tasks` block, with a count of passes that is not known at compile
     /// time, and tasks that use a memory with a capacity. Each pass starts a task, and the tasks run
@@ -833,8 +862,12 @@ pub enum DiagnosticCode {
     E6041,
     /// Code on device 1 or a later device of a declared GPU (`arch: nvptx64` with `count:`). The
     /// CUDA runtime gets only device 0 of a declared GPU, and the memory of every device is on
-    /// GPU 0, so the code has no GPU to run on yet. Run it on device 0.
+    /// the GPU of device 0. So the code has no GPU to run on yet. Run it on device 0.
     E6042,
+    /// A register budget (`max_registers`) on a target that is not an NVIDIA GPU (`arch: nvptx64`).
+    E6043,
+    /// A register budget (`max_registers`) that is 0 or greater than 255.
+    E6044,
 
     // --- Tensor/Math Errors (E7xxx) ---
     /// Matmul dimension mismatch

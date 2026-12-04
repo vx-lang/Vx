@@ -113,7 +113,7 @@ Each operation on an atomic takes an `AtomicOrdering`. The orders are those of C
 - the read of a `Relaxed` read-modify-write (a `Release` one becomes `AcqRel`),
 - both the success and the failure read of a `Relaxed` compare-exchange.
 
-A `Relaxed` store stays relaxed. On x86 the change costs nothing, because each load there is already an acquire load. On AArch64 and on GPUs, a `Relaxed` read costs as much as an `Acquire` read. Metal atomics on the Apple GPU take only `memory_order_relaxed`, so there the read stays relaxed and an acquire fence follows it.
+A `Relaxed` store stays relaxed. On x86 the change costs nothing, because each load there is already an acquire load. On AArch64 and on GPUs, a `Relaxed` read costs as much as an `Acquire` read. Metal atomics on the Apple GPU take only `memory_order_relaxed`, so there the read stays relaxed and a fence follows it, with `memory_order_seq_cst` because Metal names `memory_order_acquire` from version 4.1 only.
 
 **`-fweak-relaxed-atomics`** keeps `Relaxed` reads relaxed, for the whole program. A program compiled with it may show load buffering (`formal/memory_model/tests/load_buffering_relaxed.litmus`). The default is `-fno-weak-relaxed-atomics`. When a command has both, the last one wins.
 
@@ -133,8 +133,9 @@ The model is `formal/memory_model/vx.cat`. [`formal/memory_model/README.md`](../
 
 When its owner goes away, a value is *dropped*: the drop releases what the value owns. A moved value is not dropped, because its new owner drops it. An assignment drops the old value of the variable. The checker writes each drop into the program, so both code generators drop a value at the same point.
 
-- A value that only holds memory, such as a tensor or a `Vec` of numbers, drops after its last use.
+- A value that only holds memory, such as a tensor, drops after its last use. The `drop` method of a value that holds a reference to it is a use. Thus it drops after that value, also when its declaration comes later.
 - A value whose type implements `Drop` waits for the end of its block. The values of one block drop in reverse order of declaration. The `drop` method of a value runs first, and then its fields drop in the order of their declaration. An enum drops the payload of the variant that it holds.
+- A value whose `drop` method can read a reference cannot hold a reference to a variable that is declared after it in the same block, when the type of that variable implements `Drop` (E4005). That variable drops first.
 - `core::mem::drop(x)` drops `x` at once.
 
 **A pattern that takes a value owns all of it.** At the end of its scope, the pattern drops the names that it binds. Then it drops the parts that it does not name, such as a `_` part.

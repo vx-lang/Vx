@@ -45,7 +45,7 @@ impl FnEmit<'_> {
         // A tensor value goes in as its descriptor. A rank the field does not have (a rank-0
         // `Tensor<f32>()` for a `[?, ?]` field, which the checker admits) has no descriptor the
         // field can hold, and no pass folds the cast, so the function declines.
-        // An enum's payload slot is plain bytes, so a tensor goes in as the descriptor of its
+        // An enum's payload slot uses integer storage, so a tensor goes in as the descriptor of its
         // own rank.
         let mut descriptor = None;
         let val = match self.mem_of.get(ins.operand2.0 as usize).cloned().flatten() {
@@ -100,10 +100,13 @@ impl FnEmit<'_> {
             .cloned()
             .flatten()
             .is_some();
+        let vector = self.vec_of.get(ins.operand2.0 as usize).cloned().flatten();
         let store_ty = if let Some(d) = descriptor {
             d
         } else if self.is_pointer_value(ins.operand2.0 as usize)? {
             "!llvm.ptr".to_string()
+        } else if let Some(v) = vector {
+            v.to_string()
         } else {
             match self.etypes.get(ins.operand2.0 as usize).cloned().flatten() {
                 Some(e) if !is_tensor => crate::mlir_ty::mlir_scalar(&e)
@@ -126,9 +129,10 @@ impl FnEmit<'_> {
         let agg = self.ctx.aggs.get(&gid).ok_or(crate::emitter_gap!())?;
         let payload_index = (ins.opcode == Opcode::EnumPayloadLoad)
             .then(|| crate::bytecode::EnumPayloadIndex::decode(ins.imm));
+        // A payload comes after the tag, in an enum that has one.
         let field_idx = match payload_index {
             Some(index) => (index.field as usize)
-                .checked_add(1)
+                .checked_add(usize::from(agg.null_variant.is_none()))
                 .ok_or(crate::emitter_gap!())?,
             None => agg.field_index(ins.imm)?,
         };
@@ -161,10 +165,12 @@ impl FnEmit<'_> {
             Some(payload) => payload.aggregate_id,
             None => agg.field_agg.get(field_idx).copied().flatten(),
         };
+        // A payload is a pointer when a struct field of its type would be one. A function is a
+        // pointer too, and a borrowed tensor is its descriptor.
         let pointer = match payload {
             Some(payload) => matches!(
-                payload.ty,
-                Type::Pointer(..) | Type::Borrow { .. } | Type::Ref(..)
+                crate::layout::structural_field_info(&payload.ty),
+                Some((_, _, crate::layout::FieldTy::Opaque))
             ),
             None => fty == "!llvm.ptr",
         };
@@ -198,8 +204,24 @@ impl FnEmit<'_> {
             Some((_, shape)) if payload.is_some() => memref_descriptor_ty(shape.len()),
             _ => fty,
         };
+        let vector = match payload.map(|p| crate::layout::structural_field_info(&p.ty)) {
+            Some(Some((_, _, crate::layout::FieldTy::Vector(e, lanes)))) => {
+                Some(VectorTy::new(&e, lanes).ok_or(crate::emitter_gap!())?)
+            }
+            // A struct field of a vector type.
+            None if fty.starts_with("vector<") => {
+                let gid = self.types.get(ins.type_idx.0 as usize).copied();
+                let (e, lanes) = gid
+                    .and_then(crate::hir::flatten::vector_of_gid)
+                    .ok_or(crate::emitter_gap!())?;
+                Some(VectorTy::new(&e, lanes).ok_or(crate::emitter_gap!())?)
+            }
+            _ => None,
+        };
         let load_ty = if pointer {
             "!llvm.ptr".to_string()
+        } else if let Some(v) = &vector {
+            v.to_string()
         } else if payload.is_some() && result_is_tensor {
             fty.clone()
         } else {
@@ -236,6 +258,8 @@ impl FnEmit<'_> {
         if pointer {
             self.ptr_of[idx] = true;
             self.agg_of[idx] = pointee;
+        } else if vector.is_some() {
+            self.vec_of[idx] = vector;
         } else if let Some(nested_gid) = nested {
             // A by-value nested-aggregate field load yields the whole `!llvm.struct` value,
             // tracked as an aggregate value so it can be re-stored / passed by value. (#242)
@@ -324,6 +348,7 @@ impl FnEmit<'_> {
             }
             None => None,
         };
+        let mut vector_e = None;
         let (et, scalar_e, agg_gid) = if elem_is_ptr {
             ("!llvm.ptr".to_string(), None, None)
         } else if let Some((_, shape)) = self.ctx.tensors.get(&gid) {
@@ -336,16 +361,28 @@ impl FnEmit<'_> {
             )
         } else if let Some(agg) = self.ctx.aggs.get(&gid) {
             (agg.struct_ty.clone(), None, Some(gid))
+        } else if let Some((e, lanes)) = crate::hir::flatten::vector_of_gid(gid) {
+            // A vector element (`&mut <4 x f64>`) is the whole vector.
+            let v = VectorTy::new(&e, lanes).ok_or(crate::emitter_gap!())?;
+            let et = v.to_string();
+            vector_e = Some(v);
+            (et, None, None)
         } else {
             return Err(crate::emitter_gap!());
         };
-        let imt = mlir_scalar(&self.elem_at(ins.operand2.0).ok_or(crate::emitter_gap!())?)
-            .ok_or(crate::emitter_gap!())?;
-        let iname = self
+        let ie = self.elem_at(ins.operand2.0).ok_or(crate::emitter_gap!())?;
+        let mut imt = mlir_scalar(&ie).ok_or(crate::emitter_gap!())?;
+        let mut iname = self
             .names
             .get(ins.operand2.0 as usize)
             .ok_or(crate::emitter_gap!())?
             .clone();
+        // `getelementptr` sign-extends a narrow index, so an unsigned one is widened first.
+        if ie.is_unsigned_int() && ie.bits().is_some_and(|b| b < 64) {
+            let wide = format!("%pgi{idx}");
+            self.body += &format!("  {wide} = arith.extui {iname} : {imt} to i64\n");
+            (iname, imt) = (wide, "i64");
+        }
         let p = format!("%pg{idx}");
         self.body += &format!(
             "  {p} = llvm.getelementptr {base}[{iname}] : (!llvm.ptr, {imt}) -> !llvm.ptr, {et}\n"
@@ -375,6 +412,7 @@ impl FnEmit<'_> {
             self.names[idx] = n;
             self.etypes[idx] = scalar_e;
             self.agg_val_of[idx] = agg_gid;
+            self.vec_of[idx] = vector_e;
             // The loaded value is a pointer (`*rr : &i32`): mark it so an outer deref treats it
             // as a `!llvm.ptr` base rather than a scalar. (#278)
             if elem_is_ptr {

@@ -1,0 +1,115 @@
+//===- a_borrow_in_the_value_a_match_tests_ends_before_the_arms.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: {{^}}number 2{{$}}
+// CHECK-NEXT: {{^}}bool 2{{$}}
+// CHECK-NEXT: {{^}}let 1 2{{$}}
+// CHECK-NEXT: {{^}}assign 1 2{{$}}
+// CHECK-NEXT: {{^}}drop 5{{$}}
+// CHECK-NEXT: {{^}}count 2{{$}}
+import std::vec;
+
+fn one() -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(5i64);
+  return v;
+}
+
+fn change_in_an_arm() -> void {
+  let mut v = one();
+  match *v.get_ref(0) {
+    5i64 => {
+      v.push(6i64);
+    }
+    _ => {}
+  }
+  println!("number {}", v.len());
+}
+
+fn change_in_an_arm_of_a_match_on_a_bool() -> void {
+  let mut v = one();
+  match *v.get_ref(0) > 0i64 {
+    true => {
+      v.push(6i64);
+    }
+    false => {}
+  }
+  println!("bool {}", v.len());
+}
+
+fn change_in_an_arm_that_gives_a_let_its_value() -> void {
+  let mut v = one();
+  let x = match *v.get_ref(0) {
+    5i64 => {
+      v.push(6i64);
+      1
+    }
+    _ => {
+      0
+    }
+  };
+  println!("let {} {}", x, v.len());
+}
+
+fn change_in_an_arm_that_gives_a_variable_its_value() -> void {
+  let mut v = one();
+  let mut x = 0;
+  x = match *v.get_ref(0) {
+    5i64 => {
+      v.push(6i64);
+      1
+    }
+    _ => {
+      0
+    }
+  };
+  println!("assign {} {}", x, v.len());
+}
+
+struct Count {
+  n : i64,
+}
+
+impl Drop for Count {
+  fn drop(self : &mut Count) -> void {
+    println!("drop {}", self.n);
+  }
+}
+
+impl Count {
+  fn get(self : &Count) -> i64 {
+    return self.n;
+  }
+}
+
+fn count(n : i64) -> Count {
+  return Count {
+    n : n
+  };
+}
+
+fn change_while_a_value_with_a_drop_is_alive() -> void {
+  let mut v = one();
+  match count(v.get_ref(0).clone()).get() {
+    5i64 => {
+      v.push(6i64);
+    }
+    _ => {}
+  }
+  println!("count {}", v.len());
+}
+
+fn main() -> i32 {
+  change_in_an_arm();
+  change_in_an_arm_of_a_match_on_a_bool();
+  change_in_an_arm_that_gives_a_let_its_value();
+  change_in_an_arm_that_gives_a_variable_its_value();
+  change_while_a_value_with_a_drop_is_alive();
+  return 0;
+}

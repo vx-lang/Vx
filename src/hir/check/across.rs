@@ -89,6 +89,7 @@ struct Walk<'g> {
     register_tiles: Vec<(String, Span, crate::syntax::Type)>,
     /// The parameters with an `atomic` clause, for each function that has one.
     contracts: HashMap<String, Vec<usize>>,
+    effects: super::call_effects::CallEffects,
     /// The names of the generic functions, to name an instance by its template in a message.
     templates: HashSet<String>,
     /// The size of the tensor of each lane reduction, from the type checker.
@@ -182,6 +183,7 @@ impl crate::hir::TypeChecker<'_> {
             registers,
             register_tiles: Vec::new(),
             contracts: self.atomic_contracts(),
+            effects: self.call_effects(),
             templates: self
                 .env
                 .generic_functions
@@ -227,7 +229,9 @@ fn bound_names(stmts: &[Statement]) -> HashSet<String> {
             _ => {}
         }
     }
-    fn walk(stmts: &[Statement], out: &mut HashSet<String>) {
+    // The names that the statements of one block bind, and the statements of its loops. It does
+    // not look into expressions: `visit_exprs` below reaches each nested block once.
+    fn statements(stmts: &[Statement], out: &mut HashSet<String>) {
         for s in stmts {
             match s {
                 Statement::LetDecl(l) => {
@@ -235,35 +239,35 @@ fn bound_names(stmts: &[Statement]) -> HashSet<String> {
                 }
                 Statement::ForLoop(f) => {
                     out.insert(f.iter.to_string());
-                    walk(&f.body, out);
+                    statements(&f.body, out);
                 }
-                Statement::Loop(l) => walk(&l.body, out),
+                Statement::Loop(l) => statements(&l.body, out),
                 _ => {}
             }
         }
-        crate::syntax::visit_exprs(stmts, &mut |e| match e {
-            Expr::If(i) => {
-                walk(&i.then_block, out);
-                if let Some(b) = &i.else_block {
-                    walk(b, out);
-                }
-            }
-            Expr::Match(m) => m.arms.iter().for_each(|a| {
-                pattern(&a.pattern, out);
-                walk(&a.body, out);
-            }),
-            Expr::UnsafeBlock(b) => walk(&b.stmts, out),
-            Expr::ComptimeBlock(b) => walk(&b.stmts, out),
-            Expr::SpawnOn(b) => walk(&b.stmts, out),
-            Expr::TaskBlock(b) => walk(&b.stmts, out),
-            Expr::Closure(c) => c.params.iter().for_each(|(n, _)| {
-                out.insert(n.as_ref().to_string());
-            }),
-            _ => {}
-        });
     }
     let mut out = HashSet::new();
-    walk(stmts, &mut out);
+    statements(stmts, &mut out);
+    crate::syntax::visit_exprs(stmts, &mut |e| match e {
+        Expr::If(i) => {
+            statements(&i.then_block, &mut out);
+            if let Some(b) = &i.else_block {
+                statements(b, &mut out);
+            }
+        }
+        Expr::Match(m) => m.arms.iter().for_each(|a| {
+            pattern(&a.pattern, &mut out);
+            statements(&a.body, &mut out);
+        }),
+        Expr::UnsafeBlock(b) => statements(&b.stmts, &mut out),
+        Expr::ComptimeBlock(b) => statements(&b.stmts, &mut out),
+        Expr::SpawnOn(b) => statements(&b.stmts, &mut out),
+        Expr::TaskBlock(b) => statements(&b.stmts, &mut out),
+        Expr::Closure(c) => c.params.iter().for_each(|(n, _)| {
+            out.insert(n.as_ref().to_string());
+        }),
+        _ => {}
+    });
     out
 }
 
@@ -757,19 +761,22 @@ impl Walk<'_> {
             }
             Expr::If(i) => {
                 self.expr(&i.cond, ctx);
-                let branches = || i.then_block.iter().chain(i.else_block.iter().flatten());
-                let around = branches().any(across_lanes::holds_across);
-                // An `if` that cannot jump lets every lane get to the barrier.
-                let mut jumps = false;
-                let stmts: Vec<Statement> = branches().cloned().collect();
-                across_lanes::visit_stmts(&stmts, &mut |s| {
-                    jumps |= matches!(
-                        s,
-                        Statement::Break(_) | Statement::Continue(_) | Statement::Return(_)
-                    );
-                });
-                if Self::stretch_level(ctx) && (around || (ctx.strict_ifs && jumps)) {
-                    self.uniform_around(&i.cond, "this condition", ctx);
+                if Self::stretch_level(ctx) {
+                    let branches = || std::iter::once(&i.then_block).chain(&i.else_block);
+                    let around = branches().flatten().any(across_lanes::holds_across);
+                    // An `if` that cannot jump lets every lane get to the barrier.
+                    let mut jumps = false;
+                    for b in branches() {
+                        across_lanes::visit_stmts(b, &mut |s| {
+                            jumps |= matches!(
+                                s,
+                                Statement::Break(_) | Statement::Continue(_) | Statement::Return(_)
+                            );
+                        });
+                    }
+                    if around || (ctx.strict_ifs && jumps) {
+                        self.uniform_around(&i.cond, "this condition", ctx);
+                    }
                 }
                 let inner = Self::inner(ctx);
                 self.stmts(&i.then_block, &inner);
@@ -806,20 +813,15 @@ impl Walk<'_> {
             // The other expressions hold no statements, but they can hold an expression that
             // does, such as `1 + if c { .. } else { .. }`.
             _ => {
-                let mut subs: Vec<Expr> = Vec::new();
-                crate::syntax::visit_expr(e, &mut |s| {
-                    if !std::ptr::eq(s, e) && holds_statements(s) {
-                        subs.push(s.clone());
+                let mut outermost: Vec<&Expr> = Vec::new();
+                crate::syntax::visit_expr_pruned(e, &mut |s| {
+                    if std::ptr::eq(s, e) || !holds_statements(s) {
+                        return true;
                     }
+                    outermost.push(s);
+                    false
                 });
-                // `visit_expr` also visits what a found expression holds; keep the outermost.
-                let mut seen: Vec<Expr> = Vec::new();
-                for s in subs {
-                    if !seen.iter().any(|o| contains(o, &s)) {
-                        seen.push(s);
-                    }
-                }
-                for s in &seen {
+                for s in outermost {
                     self.expr(s, ctx);
                 }
             }
@@ -1442,6 +1444,7 @@ impl Walk<'_> {
             f,
             kind_word(level.kind),
             &self.contracts,
+            &self.effects,
             &self.templates,
             &self.lane_copies_out,
             &self.claims,
@@ -1671,11 +1674,4 @@ fn holds_statements(e: &Expr) -> bool {
             | Expr::ComptimeBlock(_)
             | Expr::Closure(_)
     )
-}
-
-/// Whether `inner` is inside `outer`.
-fn contains(outer: &Expr, inner: &Expr) -> bool {
-    let mut found = false;
-    crate::syntax::visit_expr(outer, &mut |e| found |= e == inner);
-    found
 }

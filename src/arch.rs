@@ -469,6 +469,16 @@ fn topology_index(expr: &crate::syntax::Expr) -> i32 {
 pub const TASKS_BLOCK_DISPATCH_ID: i32 = 10;
 pub const TASK_DISPATCH_ID: i32 = 11;
 
+/// Whether a spawn with this dispatch id runs on a device: anything but the CPU, its two
+/// feature levels, and the two task ids.
+pub fn is_device_dispatch_id(id: i64) -> bool {
+    let host = [Topology::CPU, Topology::CpuAvx512, Topology::CpuNeon]
+        .iter()
+        .map(topology_dispatch_id)
+        .chain([TASKS_BLOCK_DISPATCH_ID, TASK_DISPATCH_ID]);
+    !host.map(i64::from).any(|h| h == id)
+}
+
 pub fn topology_dispatch_id(top: &Topology) -> i32 {
     match top {
         Topology::CPU | Topology::Current => 0,
@@ -569,7 +579,9 @@ pub fn memory_space_dispatch_id(mem: &MemorySpace) -> i32 {
 /// fleet/h100-sxm.vx is a GPU, and it allocated that memory on the host. The program sends
 /// these pairs to the backend at startup (`VX_CTRL_LOCAL_DEVICE`). Every declared GPU is device
 /// 0 of its arch's own band for now; a name the fleet manifest lists is still sent to its remote
-/// machine.
+/// machine. The CUDA library runs a declared GPU on the GPU whose context was current at its
+/// first use in the process, and on GPU 0 when no context was current
+/// (runtime/vx_declared_gpu.h).
 ///
 /// The second number is the arch's device id, not always the GPU band: `nvptx64` sends 500 and
 /// `spirv64` sends [`SPIRV_DISPATCH_ID`] -- see [`DeviceTarget::device_dispatch_id`]. The CUDA
@@ -914,6 +926,7 @@ fn first_device_of(kind: &crate::syntax::TopologyKind) -> Topology {
     use crate::syntax::TopologyKind as K;
     let zero = || {
         Box::new(crate::syntax::Expr::Number(crate::syntax::NumberExpr {
+            written: None,
             value: "0".into(),
             ty: None,
             span: crate::syntax::Span::default(),
