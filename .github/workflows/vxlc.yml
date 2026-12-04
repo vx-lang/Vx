@@ -1,21 +1,29 @@
 name: Lean frontend
 
-# Builds vxlc, the Lean frontend of Vx in frontends/lean (#4505), and runs its test runner. The
+# Builds vxlc, the Lean frontend of Vx in frontends/lean, and runs its test runner. The
 # runner builds each Lean test twice, with Lean's C backend and with vxlc and vxc, and compares
 # the two programs.
+# vxlc calls vxc to build a program, so a change anywhere in vxc or in the standard library can
+# break it: the parser can refuse the Vx that vxlc prints, and the checker or the code generator
+# can reject it or compile it wrongly. The run on main fills the cache of Lean for the pull
+# requests, and the weekly run catches a break that no path filter saw.
 on:
   pull_request:
     branches: [ main ]
-    # vxlc calls vxc to build a program, so a change of the driver or of the link step can
-    # break it too. A change of the lexer or of the parser can make vxc refuse the Vx that
-    # vxlc prints.
     paths:
       - 'frontends/lean/**'
-      - 'src/driver.rs'
-      - 'src/jit.rs'
-      - 'src/lexer.rs'
-      - 'src/parser/**'
+      - 'src/**'
+      - 'stdlib/**'
       - '.github/workflows/vxlc.yml'
+  push:
+    branches: [ main ]
+    paths:
+      - 'frontends/lean/**'
+      - 'src/**'
+      - 'stdlib/**'
+      - '.github/workflows/vxlc.yml'
+  schedule:
+    - cron: '0 7 * * 1'
   workflow_dispatch:
 
 jobs:
@@ -64,28 +72,28 @@ jobs:
 
       # vxc, vx-format, and the runtime library that the programs link.
       - name: Build vxc
-        run: cargo build --release --workspace
+        run: cargo build --release
 
+      # Only the Lean toolchain, keyed on its version. The package has no dependencies, so its
+      # build in .lake is short, and a key on the .lean files made a new entry for each change.
       - name: Cache Lean
         uses: actions/cache@v6
         with:
-          path: |
-            ~/.elan
-            frontends/lean/.lake
-          key: vxlc-lean-${{ hashFiles('frontends/lean/lean-toolchain', 'frontends/lean/lakefile.toml', 'frontends/lean/**/*.lean') }}
-          restore-keys: vxlc-lean-
+          path: ~/.elan
+          key: vxlc-elan-${{ hashFiles('frontends/lean/lean-toolchain') }}
 
-      # `lake -d` runs from the repository root, where elan finds no lean-toolchain file, so
-      # make that file's version the default.
+      # Install the pinned version, so that the build does not download it.
       - name: Install Lean
         run: |
           curl -sSfL https://elan.lean-lang.org/elan-init.sh |
             sh -s -- -y --default-toolchain "$(cat frontends/lean/lean-toolchain)"
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
 
-      # --wfail fails on warnings.
+      # In frontends/lean, elan uses the version that lean-toolchain pins. --wfail fails on
+      # warnings.
       - name: Build vxlc
-        run: lake -d frontends/lean build --wfail
+        working-directory: frontends/lean
+        run: lake build --wfail
 
       - name: Check the printed Vx against the Vx grammar
         run: python3 frontends/lean/tests/syntax_check.py

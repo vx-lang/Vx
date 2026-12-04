@@ -88,7 +88,7 @@ def findTools (vxcOverride : Option FilePath) : IO Tools := do
   let emitExe := (help.stdout.splitOn "emit-exe").length > 1
   return { vxc, vxFormat, runtime, emitExe }
 
-/-- Run a tool. Answers its exit code, and its standard output and error together. -/
+/-- Run a tool. Returns its exit code, and its standard output and error together. -/
 private def run (cmd : FilePath) (args : Array String) : IO (UInt32 × String) := do
   let out ← IO.Process.output { cmd := cmd.toString, args }
   return (out.exitCode, out.stdout ++ out.stderr)
@@ -103,7 +103,7 @@ private def sharedLibrary (name : String) : String :=
 
 /-- Link the object file `obj` into the program `out`, with the libraries that `run-jit` links.
 A Lean program has no `spawn on` and no half-precision floats, so it needs no dispatch library
-and no MLIR shims. Answers the exit code of `clang`, and its output. -/
+and no MLIR shims. Returns the exit code of `clang`, and its output. -/
 def linkObject (tools : Tools) (obj out : FilePath) : IO (UInt32 × String) := do
   let llvmConfig ← toolFromEnv "LLVM_CONFIG_PATH" "llvm-config"
   let libdirOut ← IO.Process.output { cmd := llvmConfig, args := #["--libdir"] }
@@ -131,7 +131,7 @@ def linkObject (tools : Tools) (obj out : FilePath) : IO (UInt32 × String) := d
   args := args.push "-lm"
   run (← toolFromEnv "CLANG_PATH" "clang") args
 
-/-- Write the module to `dir/main.vx`, and format it with `vx-format`. Answers the file. A
+/-- Write the module to `dir/main.vx`, and format it with `vx-format`. Returns the file. A
 failure of `vx-format` is a bug in vxlc: the printer wrote Vx that does not parse. -/
 def writeVx (tools : Tools) (m : IR.Module) (dir : FilePath) : IO FilePath := do
   IO.FS.createDirAll dir
@@ -152,13 +152,13 @@ def vxcArgs (tools : Tools) (opts : VxcOptions) (source out : FilePath) : Array 
   if let some n := opts.jobs then args := args.append #["-j", toString n]
   for pkg in ["lean_core", "lean_trusted"] do
     args := args.append #["--package", s!"{pkg}={tools.runtime / pkg}"]
-  -- Only `lean_trusted` may hold trusted code (#4510).
+  -- Only `lean_trusted` may hold trusted code.
   args := args.append #["--no-trusted-code", "lean_core"]
   return args.append #[source.toString, "-o", out.toString]
 
 /-- Write the module to a new temporary directory, and build it with `vxc` into `out`. The
 directory is removed when `vxc` succeeds. When `vxc` fails, vxlc keeps it and names it, so that
-the reader can look at the Vx. Answers vxlc's exit code. -/
+the reader can look at the Vx. Returns vxlc's exit code. -/
 def buildProgram (tools : Tools) (opts : VxcOptions) (m : IR.Module) (out : FilePath) :
     IO UInt32 := do
   let dir ← IO.FS.createTempDir

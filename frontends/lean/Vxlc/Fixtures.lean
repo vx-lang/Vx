@@ -7,7 +7,7 @@
 --===----------------------------------------------------------------------===--
 /-
 Syntax trees written by hand. They test the printer and the build before vxlc translates Lean
-code (#4508). Each one matches a test in `tests/corpus/m0_runner/`.
+code. Each one matches a test in `tests/corpus/m0_runner/`.
 -/
 import Vxlc.IR.VxAST
 

@@ -8,12 +8,21 @@ the specification. Read it and the issue of your step. Parts 1 to 3 of that file
 
 ## Build and test
 
+Run these from the root of the repository:
+
 ```bash
-lake -d frontends/lean build --wfail                       # vxlc and the test programs
-source config.local && cargo build --release --bin vxc --bin vx-format
+(cd frontends/lean && lake build --wfail)                  # vxlc and the test programs
+source config.local && cargo build --release               # vxc, vx-format and libvx_std_core
 venv/bin/python3 frontends/lean/tests/syntax_check.py       # the printed Vx parses
 venv/bin/python3 frontends/lean/tests/diff_runner.py        # the test runner
 ```
+
+- Run `lake` in `frontends/lean`. There, elan uses the version that `lean-toolchain` pins. From
+  the root, `lake -d frontends/lean` uses the default version of elan.
+- Build all of the workspace. `--bin vxc` does not build `libvx_std_core`, which each program
+  links.
+- Run the runners in the same shell as `source config.local`. They need `llvm-config` and
+  `clang` from it.
 
 When you add a constructor to `Vxlc/IR/VxAST.lean`, add a sample of it to
 `Vxlc/SyntaxSamples.lean`. `syntax_check.py` fails until you do.

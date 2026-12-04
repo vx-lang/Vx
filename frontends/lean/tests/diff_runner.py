@@ -6,7 +6,7 @@
 
 Run it with the Python of the repository's `venv`. It needs the Lean toolchain that
 `frontends/lean/lean-toolchain` names (through elan), the vxlc binaries
-(`lake -d frontends/lean build`), and `vxc` and `vx-format` (`cargo build --release`).
+(`cd frontends/lean && lake build`), and `vxc` and `vx-format` (`cargo build --release`).
 
 For each test, the runner compares the standard output, the standard error and the exit code of
 two programs:
@@ -18,7 +18,7 @@ two programs:
 A test can start with these lines:
 
     -- vxlc-fixture: NAME    The Vx side is the syntax tree NAME, written by hand, built with
-                             vxlc-fixture. vxlc does not translate Lean code yet (#4508).
+                             vxlc-fixture. vxlc does not translate Lean code yet.
     -- vxlc-expect: differ   The two programs must differ. This checks that the runner reports
                              a difference.
 
@@ -73,7 +73,7 @@ def step(what, args, cwd=None, env=None):
 
 
 def run_program(program):
-    """Run a program. Answers its standard output, its standard error and its exit code. The
+    """Run a program. Returns its standard output, its standard error and its exit code. The
     output stays bytes: text mode turns "\\r\\n" into "\\n", and the test would miss that change."""
     env = dict(os.environ, LEAN_BACKTRACE="0")
     try:
@@ -118,7 +118,7 @@ def differences(lean, vx):
 
 
 def run_test(test, vxc):
-    """Run one test. Answers None when it passes, and the reason when it fails."""
+    """Run one test. Returns None when it passes, and the reason when it fails."""
     work = OUT / test.relative_to(TESTS / "corpus").with_suffix("")
     work.mkdir(parents=True, exist_ok=True)
     try:
@@ -141,7 +141,7 @@ def main():
 
     for tool in ("vxlc", "vxlc-fixture"):
         if not (BIN / tool).exists():
-            sys.exit(f"{BIN / tool} is missing. Build it with: lake -d {FRONTEND} build")
+            sys.exit(f"{BIN / tool} is missing. Build it with: cd {FRONTEND} && lake build")
 
     roots = [p if p.is_absolute() else TESTS / p for p in args.tests] or [TESTS / "corpus"]
     tests = sorted(
