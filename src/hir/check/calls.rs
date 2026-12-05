@@ -3284,6 +3284,7 @@ impl<'a> TypeChecker<'a> {
                     | ElementType::U32
                     | ElementType::U64
                     | ElementType::U128
+                    | ElementType::U256
             ),
             Type::Tensor(e, _, _) => matches!(
                 e,

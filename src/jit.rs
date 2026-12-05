@@ -519,6 +519,10 @@ pub fn compile_mlir_to_object_with_codegen_level(
         "-mcpu=native",
         "-filetype=obj",
         "-relocation-model=pic",
+        // AArch64 has no library call for a conversion between a float and an `i256`, and llc
+        // stopped with "unsupported library call operation". This writes such a conversion as
+        // integer operations, as x86-64 does already.
+        "-expand-fp-convert-bits=128",
         &temp_opt_ll,
         "-o",
         &temp_obj,

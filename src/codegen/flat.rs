@@ -142,13 +142,14 @@ fn elem_from_mlir_scalar(s: &str) -> Option<ElementType> {
         "i32" => I32,
         "i64" => I64,
         "i128" => I128,
+        "i256" => I256,
         _ => return None,
     })
 }
 
 fn is_signed(e: &ElementType) -> bool {
     use ElementType::*;
-    matches!(e, I4 | I8 | I16 | I32 | I64 | I128)
+    matches!(e, I4 | I8 | I16 | I32 | I64 | I128 | I256)
 }
 
 fn int_bits(e: &ElementType) -> Option<u32> {
@@ -161,6 +162,7 @@ fn int_bits(e: &ElementType) -> Option<u32> {
         I32 | U32 => 32,
         I64 | U64 | USize => 64,
         I128 | U128 => 128,
+        I256 | U256 => 256,
         _ => return None,
     })
 }
@@ -1224,7 +1226,7 @@ pub struct SubspaceInfo {
 /// `func.func private` declaration prepended. Order is load-bearing — the emit records which of
 /// these a function called as a bitmask over this array's indices, so inserting in the middle
 /// renumbers existing entries.
-const RUNTIME_HELPERS: [(&str, &str); 29] = [
+const RUNTIME_HELPERS: [(&str, &str); 31] = [
     ("printMemrefF32", "(memref<*xf32>)"),
     ("printMemrefF64", "(memref<*xf64>)"),
     ("printMemrefI32", "(memref<*xi32>)"),
@@ -1254,6 +1256,8 @@ const RUNTIME_HELPERS: [(&str, &str); 29] = [
     ("vx_cancel_off", "(i64)"),
     ("vx_cancel_on", "()"),
     ("vx_print_f64_fixed", "(f64, i32) -> i32"),
+    ("vx_print_i256", "(i64, i64, i64, i64) -> i32"),
+    ("vx_print_u256", "(i64, i64, i64, i64) -> i32"),
 ];
 
 // The helper mask is a `u64`, so the table must not grow past 64 entries.

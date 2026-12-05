@@ -344,15 +344,16 @@ pub fn align_up(n: usize, align: usize) -> usize {
 }
 
 /// Size and alignment (bytes) of a scalar element type, with natural alignment
-/// (`align == size`). Returns `None` for a `Generic` type variable — it has no
+/// (`align == size`) up to 16 bytes. Returns `None` for a `Generic` type variable — it has no
 /// concrete layout until the enclosing type is monomorphized.
 pub fn scalar_size_align(et: &ElementType) -> Option<(usize, usize)> {
     // Byte size = the dense bit width rounded up to a whole byte (padded storage: a sub-byte `I4`
     // field occupies 1 byte). Derived from the single width source `ElementType::bits`, so this can no
-    // longer drift from `hir::memory::element_bits` (they disagreed on `I4` before — see `bits`). A
-    // scalar's alignment equals its size here (natural alignment for the modelled widths).
+    // longer drift from `hir::memory::element_bits` (they disagreed on `I4` before — see `bits`).
+    // The x86-64 and AArch64 data layouts align no integer to more than 16 bytes (`i128:128`), so
+    // LLVM puts an `i256` field at a multiple of 16.
     let bytes = (et.bits()? as usize).div_ceil(8);
-    Some((bytes, bytes))
+    Some((bytes, bytes.min(16)))
 }
 
 /// Size and alignment of `<N x T>`, in bytes.
@@ -984,6 +985,7 @@ mod tests {
         assert_eq!(scalar_size_align(&ElementType::I64), Some((8, 8)));
         assert_eq!(scalar_size_align(&ElementType::F64), Some((8, 8)));
         assert_eq!(scalar_size_align(&ElementType::I128), Some((16, 16)));
+        assert_eq!(scalar_size_align(&ElementType::U256), Some((32, 16)));
         // A generic type variable has no concrete layout.
         assert_eq!(scalar_size_align(&ElementType::Generic(sym("T"))), None);
     }
