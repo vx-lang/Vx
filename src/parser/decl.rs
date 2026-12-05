@@ -528,6 +528,8 @@ impl<'a> Parser<'a> {
         let mut offload = false;
         let mut levels: Option<Vec<crate::arch::Level>> = None;
         let mut count: Option<u64> = None;
+        let mut isa: Option<crate::symbol::Symbol> = None;
+        let mut features: Option<Vec<crate::symbol::Symbol>> = None;
 
         while !self.check(&TokenType::RightBrace) && !self.check(&TokenType::Eof) {
             // `transfer Memory::<From> -> Memory::<To> : <cost> [relaxed|sync]` -- a declared
@@ -697,6 +699,44 @@ impl<'a> Parser<'a> {
                         }
                     };
                 }
+                "isa" => {
+                    isa = Some(match &self.advance().kind {
+                        TokenType::Identifier(s) => crate::symbol::Symbol::from(&**s),
+                        other => {
+                            return Err(self
+                                .error(&format!(
+                            "`isa:` expects a profile or CPU name such as rva23u64, got {:?}", other
+                        )))
+                        }
+                    });
+                }
+
+                "features" => {
+                    self.consume(&TokenType::LeftBracket, "Expected '[' after 'features'")?;
+                    let mut listed: Vec<crate::symbol::Symbol> = Vec::new();
+                    while !self.check(&TokenType::RightBracket) && !self.check(&TokenType::Eof) {
+                        listed.push(match &self.advance().kind {
+                            TokenType::Identifier(s) => crate::symbol::Symbol::from(&**s),
+                            other => {
+                                return Err(self.error(&format!(
+                                "`features:` expects extension names such as v or zfh, got {:?}",
+                                other
+                            )))
+                            }
+                        });
+                        if !self.match_token(&TokenType::Comma) {
+                            break;
+                        }
+                    }
+                    self.consume(&TokenType::RightBracket, "Expected ']' after features list")?;
+                    if listed.is_empty() {
+                        return Err(self.error(
+                            "`features:` is empty, which says nothing; omit the field to leave it unstated",
+                        ));
+                    }
+                    features = Some(listed);
+                }
+
                 other => return Err(self.error(&format!("Unknown topology field '{}'", other))),
             }
             self.match_token(&TokenType::Comma);
@@ -741,6 +781,8 @@ impl<'a> Parser<'a> {
                 levels,
                 offload,
                 count,
+                isa,
+                features,
             },
         })
     }
