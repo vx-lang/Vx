@@ -76,8 +76,12 @@ pub(crate) fn infer_number_literal(s: &str) -> Result<(String, Option<ElementTyp
             s, prefix
         ));
     }
-    let value = u128::from_str_radix(&digits, base)
-        .map_err(|_| format!("'{}' does not fit in 128 bits", s))?;
+    // Each digit is valid in `base`: `split_number_literal` stops at the first that is not.
+    let value = num_bigint::BigUint::parse_bytes(digits.as_bytes(), base)
+        .expect("digits of the literal's base");
+    if value.bits() > 256 {
+        return Err(format!("'{}' does not fit in 256 bits", s));
+    }
     Ok((value.to_string(), el_ty))
 }
 
@@ -2490,13 +2494,21 @@ mod tests {
     }
 
     #[test]
-    fn a_hex_literal_wider_than_128_bits_is_an_error() {
-        let err = infer_number_literal("0x1_0000_0000_0000_0000_0000_0000_0000_0000").unwrap_err();
-        assert!(err.contains("128 bits"), "{err}");
-        // The largest value that does fit.
+    fn a_hex_literal_wider_than_256_bits_is_an_error() {
+        let err = infer_number_literal(&format!("0x1{}", "0".repeat(64))).unwrap_err();
+        assert!(err.contains("256 bits"), "{err}");
+        // The largest value that does fit, and the first value past 128 bits.
         assert_eq!(
-            infer_number_literal("0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF").unwrap(),
-            (u128::MAX.to_string(), None)
+            infer_number_literal(&format!("0x{}u256", "f".repeat(64))).unwrap(),
+            (
+                "115792089237316195423570985008687907853269984665640564039457584007913129639935"
+                    .to_string(),
+                Some(ElementType::U256)
+            )
+        );
+        assert_eq!(
+            infer_number_literal("0x1_0000_0000_0000_0000_0000_0000_0000_0000").unwrap(),
+            ("340282366920938463463374607431768211456".to_string(), None)
         );
     }
 

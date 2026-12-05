@@ -1763,6 +1763,7 @@ pub(crate) fn pick_scalar_print<'c>(
                     | ElementType::U32
                     | ElementType::U64
                     | ElementType::U128
+                    | ElementType::U256
             ),
             _ => false,
         },
@@ -1789,6 +1790,8 @@ pub(crate) fn pick_scalar_print<'c>(
         (Some(64), false) => ("vx_print_i64", None),
         (Some(128), true) => ("vx_print_u128", None),
         (Some(128), false) => ("vx_print_i128", None),
+        (Some(256), true) => ("vx_print_u256", None),
+        (Some(256), false) => ("vx_print_i256", None),
         (Some(_), _) => return Ok(None),
         // A `for` variable over a range is an `index` here.
         (None, _) if arg_ty.is_index() => ("vx_print_i64", Some(("arith.index_cast", gen.i64_ty))),
@@ -1816,9 +1819,12 @@ pub(crate) fn call_scalar_print<'c>(
     arg_val: Value<'c, 'c>,
     arg_ty: Type<'c>,
 ) -> Result<Value<'c, 'c>, LowerError> {
-    let i128_ty: Type = melior::ir::r#type::IntegerType::new(gen.context, 128).into();
-    if arg_ty == i128_ty {
-        // The helper takes the low and the high 64 bits, as two `i64`s.
+    let wide = melior::ir::r#type::IntegerType::try_from(arg_ty)
+        .ok()
+        .map(|int| int.width())
+        .filter(|width| *width == 128 || *width == 256);
+    if let Some(width) = wide {
+        // The helper takes the value as 64-bit parts, lowest first, each an `i64`.
         let i64_ty = gen.i64_ty;
         let op = |name: &str, operands: &[Value<'c, 'c>], ty: Type<'c>| {
             OperationBuilder::new(name, gen.loc())
@@ -1826,31 +1832,22 @@ pub(crate) fn call_scalar_print<'c>(
                 .add_results(&[ty])
                 .build()
         };
-        let low = block
-            .append_operation(op("arith.trunci", &[arg_val], i64_ty)?)
-            .result(0)?
-            .into();
-        let sixty_four = block
-            .append_operation(
-                OperationBuilder::new("arith.constant", gen.loc())
-                    .add_attributes(&[(
-                        Identifier::new(gen.context, "value"),
-                        IntegerAttribute::new(i128_ty, 64).into(),
-                    )])
-                    .add_results(&[i128_ty])
-                    .build()?,
-            )
-            .result(0)?
-            .into();
-        let shifted = block
-            .append_operation(op("arith.shrui", &[arg_val, sixty_four], i128_ty)?)
-            .result(0)?
-            .into();
-        let high = block
-            .append_operation(op("arith.trunci", &[shifted], i64_ty)?)
-            .result(0)?
-            .into();
-        return call_runtime_fn(gen, block, fn_name, &[(low, "i64"), (high, "i64")], "i32");
+        let mut parts = Vec::new();
+        for k in 0..width / 64 {
+            let shift_by = OperationBuilder::new("arith.constant", gen.loc())
+                .add_attributes(&[(
+                    Identifier::new(gen.context, "value"),
+                    IntegerAttribute::new(arg_ty, 64 * i64::from(k)).into(),
+                )])
+                .add_results(&[arg_ty])
+                .build()?;
+            let shift_by = block.append_operation(shift_by).result(0)?.into();
+            let shifted = op("arith.shrui", &[arg_val, shift_by], arg_ty)?;
+            let shifted = block.append_operation(shifted).result(0)?.into();
+            let part = op("arith.trunci", &[shifted], i64_ty)?;
+            parts.push((block.append_operation(part).result(0)?.into(), "i64"));
+        }
+        return call_runtime_fn(gen, block, fn_name, &parts, "i32");
     }
     call_runtime_fn(
         gen,

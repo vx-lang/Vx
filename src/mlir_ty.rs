@@ -30,6 +30,7 @@ pub fn mlir_scalar(elem: &ElementType) -> Option<&'static str> {
         I32 | U32 => "i32",
         I64 | U64 | USize => "i64",
         I128 | U128 => "i128",
+        I256 | U256 => "i256",
         Bool => "i1",
         // LLVM has no type for these. The `vx-expand-narrow-floats` pass writes their
         // conversions as integer operations.

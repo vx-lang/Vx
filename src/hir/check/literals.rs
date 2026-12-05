@@ -327,14 +327,12 @@ impl<'a> TypeChecker<'a> {
                 Some(ty) => ty.accepts_integer_literal(&value).is_some(),
                 None => !crate::parser::expr::is_float_literal_spelling(&value),
             };
-            // Both code generators hold an integer constant in 64 bits, or in 128 bits for an
-            // `i128` or a `u128`.
+            // Both code generators hold an integer constant in 64 bits. They build a constant of
+            // a wider type from 64-bit parts, so it fits whenever its type holds it.
             let magnitude = value.trim_start_matches('-');
             let too_wide = integer
                 && match ty {
-                    Some(ElementType::I128 | ElementType::U128) => {
-                        magnitude.parse::<u128>().is_err()
-                    }
+                    Some(ref t) if t.int_bits().is_some_and(|bits| bits > 64) => false,
                     _ => magnitude.parse::<u64>().is_err(),
                 };
             let mut notes = Vec::new();
@@ -349,10 +347,16 @@ impl<'a> TypeChecker<'a> {
                         format!("{text} does not fit `{ty}`")
                     }
                 }
-                _ if too_wide => format!(
-                    "{text} needs more than 64 bits, and an integer literal that wide is not \
-                     supported yet"
-                ),
+                _ if too_wide => {
+                    notes.push(
+                        "give it a type that holds it, such as `i128`, `u128`, `i256` or `u256`"
+                            .to_string(),
+                    );
+                    format!(
+                        "{text} needs more than 64 bits, and an integer literal with no type is \
+                         at most an `i64`"
+                    )
+                }
                 Some(_) => continue,
                 None if !integer || value.parse::<i64>().is_ok() => continue,
                 None => {

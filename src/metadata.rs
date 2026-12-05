@@ -237,6 +237,8 @@ fn write_element_type(w: &mut Writer, e: &ElementType) {
         F4E2M1 => 20,
         USize => 21,
         F8E8M0 => 22,
+        I256 => 23,
+        U256 => 24,
     };
     w.u8(tag);
     if let Generic(s) = e {
@@ -270,6 +272,8 @@ fn read_element_type(r: &mut Reader) -> Result<ElementType, String> {
         20 => F4E2M1,
         21 => USize,
         22 => F8E8M0,
+        23 => I256,
+        24 => U256,
         t => return Err(format!("vxlib: bad ElementType tag {t}")),
     })
 }
