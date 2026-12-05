@@ -3277,6 +3277,10 @@ impl<'r> Lowerer<'r> {
         let result_ty = match fty {
             FieldTy::Scalar(e) => LoweredTy::Scalar(e),
             FieldTy::Opaque => LoweredTy::Ptr,
+            // The code generator stores an enum with no payloads as its `i32` tag.
+            FieldTy::Nominal(n) if self.registry.is_payload_free_enum(n) => {
+                LoweredTy::Scalar(ElementType::I32)
+            }
             FieldTy::Nominal(nested_gid) => LoweredTy::Aggregate(nested_gid),
             FieldTy::Vector(elem, lanes) => LoweredTy::Vector { elem, lanes },
             // The layout holds the element and rank; the shape is in the declaration.

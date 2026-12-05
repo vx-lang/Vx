@@ -1,0 +1,144 @@
+//===- a_match_on_an_enum_field.vx - Vx Compiler -----------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `match` on a struct field whose type is an enum with no payloads. The struct is a local,
+// a reference, an element of a Vec, or a field of another struct. Both code generators
+// compile each function and give the same values.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: local: 2
+// CHECK: reference: 3
+// CHECK: vec element: 1 1
+// CHECK: nested: 1 2
+// CHECK: value: 300
+// CHECK: equal: different
+
+import std::vec;
+
+enum Role {
+  A,
+  B,
+  C,
+}
+
+impl Copy for Role {}
+
+struct Item {
+  role : Role,
+}
+
+struct Outer {
+  inner : Item,
+  role : Role,
+}
+
+fn code(r : Role) -> i32 {
+  match r {
+    Role::A() => {
+      return 1;
+    }
+    Role::B() => {
+      return 2;
+    }
+    Role::C() => {
+      return 3;
+    }
+  }
+  return 0;
+}
+
+fn match_through_a_reference(it : &Item) -> i32 {
+  match it.role {
+    Role::A() => {
+      return 1;
+    }
+    Role::B() => {
+      return 2;
+    }
+    Role::C() => {
+      return 3;
+    }
+  }
+  return 0;
+}
+
+fn match_a_vec_element(items : &Vec<Item>) -> i32 {
+  match items.get_ref(0).role {
+    Role::A() => {
+      return 1;
+    }
+    _ => {
+      return 0;
+    }
+  }
+  return 0;
+}
+
+fn match_a_copy_of_a_vec_element(items : &Vec<Item>) -> i32 {
+  let r = items.get_ref(0).role;
+  match r {
+    Role::A() => {
+      return 1;
+    }
+    _ => {
+      return 0;
+    }
+  }
+  return 0;
+}
+
+fn match_as_a_value(it : &Item) -> i32 {
+  return match it.role {
+    Role::A() => {
+      100
+    }
+    Role::B() => {
+      200
+    }
+    Role::C() => {
+      300
+    }
+  };
+}
+
+fn main() -> i32 {
+  let mut it = Item {
+    role: Role::B
+  };
+  match it.role {
+    Role::A() => {
+      println!("local: 1");
+    }
+    Role::B() => {
+      println!("local: 2");
+    }
+    Role::C() => {
+      println!("local: 3");
+    }
+  }
+  it.role = Role::C;
+  println!("reference: {}", match_through_a_reference(&it));
+  let mut items = Vec<Item>::new();
+  let _p = items.push(Item {
+    role: Role::A
+  });
+  println!("vec element: {} {}", match_a_vec_element(&items), match_a_copy_of_a_vec_element(&items));
+  let o = Outer {
+    inner: Item {
+      role: Role::A
+    }, role: Role::B
+  };
+  println!("nested: {} {}", code(o.inner.role), code(o.role));
+  println!("value: {}", match_as_a_value(&it));
+  if it.role == o.inner.role {
+    println!("equal: same");
+  } else {
+    println!("equal: different");
+  }
+  return 0;
+}
