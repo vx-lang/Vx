@@ -19,6 +19,13 @@ model at a small size, and CI runs it (`.github/workflows/formal.yml`).
   that stops gives each host an error. That is EOF for a process, or the link time limit for a
   lost machine or link.
 
+- `SpawnCapture.tla`: a loop in a `tasks` block starts a task in each pass, and the task takes
+  the local of its pass (`lowerTask` in `src/dialect/VxLowering.cpp`). The loop has one slot for
+  the local. It checks that each task sees the value of its own pass, that each value is dropped
+  once, and that a task that borrows the local and is joined in its pass writes the local itself.
+  The mistake `address_of_a_reused_slot` is the old lowering, which gave the task the address of
+  the slot.
+
 `run_tlc.py` runs each model. Then it puts each mistake of the list of the model into it, and
 checks that TLC reports the claim that the mistake breaks.
 

@@ -101,6 +101,9 @@ fn name(e : NetError) -> *const i8 {
     NetError::CannotBind(_n) => {
       return "CannotBind";
     }
+    NetError::CannotBindDevice(_n) => {
+      return "CannotBindDevice";
+    }
     NetError::Os(_n) => {
       return "Os";
     }

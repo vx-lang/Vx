@@ -176,6 +176,7 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "optimizations/pass/register_tensor_loops_are_unrolled.vx",           // needs --machine
         "optimizations/pass/gpu_kernel_stack_slots_keep_their_order.vx",      // needs --machine
         "optimizations/pass/across_loops_run_in_order_on_the_cpu.vx",         // needs --machine
+        "optimizations/pass/block_matmul.vx",                                 // needs --machine
         "optimizations/pass/a_multiple_of_fact_on_a_dimension_writes_the_values_it_states.vx", // needs --machine
         "optimizations/pass/both_code_generators_assume_the_multiple_of_fact_of_a_kernel.vx", // needs --machine
         "optimizations/pass/atomic_adds_in_across_loops.vx",                  // needs --machine
@@ -204,6 +205,8 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "optimizations/pass/lane_sorts_on_the_gpu.vx",                        // needs --machine
         "optimizations/pass/values_at_the_start_of_block_code_reach_every_lane.vx", // needs --machine
         "optimizations/pass/across_loop_calls_the_math_methods_of_f16_and_bf16.vx", // needs --machine
+        "optimizations/pass/float_classification_in_across_loops.vx", // needs --machine
+        "optimizations/pass/float_classification_in_parallel_kernels.vx", // needs --machine
         "optimizations/pass/lane_matmuls_on_the_cpu.vx",                      // needs --machine
         "optimizations/pass/lane_matmuls_on_the_gpu.vx",                      // needs --machine
         "optimizations/pass/matmul_tiles_in_shared_memory_avoid_bank_conflicts.vx", // needs --machine
@@ -229,6 +232,7 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "optimizations/pass/lane_copies_check_the_whole_tile_once.vx", // needs --machine
         "optimizations/pass/lane_matmul_sums_in_registers_take_no_shared_memory.vx", // needs --machine
         "optimizations/pass/lane_matmul_sums_in_simdgroup_matrices_take_no_threadgroup_memory.vx", // needs --machine
+        "optimizations/pass/block_matmul_that_accumulates_gives_each_sum_once.vx", // needs --machine
         "optimizations/pass/a_tile_copied_into_a_row_of_a_tensor_parameter.vx", // needs --machine
         "optimizations/pass/lane_stores_of_neighbouring_bf16_join_into_one.vx", // needs --machine
         "optimizations/pass/lane_matmul_result_goes_from_registers_to_the_tensor.vx", // needs --machine

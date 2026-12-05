@@ -516,6 +516,12 @@ pub enum DiagnosticCode {
     /// of the value does not say which of the two the function is. So a call through the value
     /// would pass the struct the wrong way. Call the C function by its name.
     E3073,
+    /// A call of `String::from_literal` whose argument is not a string literal. The argument can
+    /// also be a `let` without `mut` whose value is a string literal. The call needs no `unsafe`
+    /// because the compiler makes each literal, so it knows that the bytes are a C string. It
+    /// does not know that for another pointer. For such a pointer, call `String::from_c_str` in
+    /// `unsafe` code.
+    E3074,
 
     // --- Borrow/Ownership Errors (E4xxx) ---
     /// Use of moved or consumed linear variable
@@ -547,7 +553,9 @@ pub enum DiagnosticCode {
     /// closure that changes a value it captures is one too. Pass the closure by value or as `&mut`.
     E4006,
     /// A value moved while a borrow of it is still used afterwards: `let r = &a; let b = a;`
-    /// followed by a use of `r`. The borrow would point at a value that has moved away.
+    /// followed by a use of `r`. The borrow would point at a value that has moved away. A call
+    /// uses its receiver after its arguments run, so `v.push(take(v))` and `&mut v[take(v)]`
+    /// are such moves too.
     E4007,
     /// A value moved out from behind a reference: `let b = *r;` where `r` is a reference to a
     /// type that is not `Copy`. The reference does not own the value, so it cannot give it
@@ -561,7 +569,9 @@ pub enum DiagnosticCode {
     E4008,
     /// An assignment to a variable, or a field or element of it, while a `&` borrow of it is
     /// still used afterwards: `let r = &x; x = 2;` and then a use of `r`. The borrow would see
-    /// the value change under it.
+    /// the value change under it. A call uses its receiver, and what its earlier arguments
+    /// borrow, after its arguments run. So in `g[0].push(if c { g = h; 1 } else { 0 })`, the
+    /// argument must not assign `g`.
     E4009,
     /// A change to a variable declared without `mut`: assigning it, or a field or element of
     /// it, borrowing it `&mut`, or calling a method that takes `&mut self` on it. Declare it
@@ -852,7 +862,7 @@ pub enum DiagnosticCode {
     E6041,
     /// Code on device 1 or a later device of a declared GPU (`arch: nvptx64` with `count:`). The
     /// CUDA runtime gets only device 0 of a declared GPU, and the memory of every device is on
-    /// GPU 0, so the code has no GPU to run on yet. Run it on device 0.
+    /// the GPU of device 0. So the code has no GPU to run on yet. Run it on device 0.
     E6042,
     /// A register budget (`max_registers`) on a target that is not an NVIDIA GPU (`arch: nvptx64`).
     E6043,

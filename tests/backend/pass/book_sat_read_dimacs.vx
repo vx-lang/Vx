@@ -35,9 +35,7 @@ fn read(s : &mut Solver, text : &String) -> void {
 fn main() -> i32 {
   let mut s = Solver::new();
   // A comment, the header (2 variables, 2 clauses), then "x1 or x2" and "not x1".
-  let good = unsafe {
-    String::from_c_str("c an example\np cnf 2 2\n1 2 0\n-1 0\n")
-  };
+  let good = String::from_literal("c an example\np cnf 2 2\n1 2 0\n-1 0\n");
   read(&mut s, &good);
   match s.solve() {
     Answer::Sat => {
@@ -48,7 +46,7 @@ fn main() -> i32 {
     }
   }
   // The `x` at byte 12 is not a literal.
-  let bad = unsafe { String::from_c_str("p cnf 1 1\n1 x 0\n") };
+  let bad = String::from_literal("p cnf 1 1\n1 x 0\n");
   read(&mut s, &bad);
   return 0;
 }

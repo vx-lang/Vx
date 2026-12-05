@@ -662,10 +662,32 @@ fn lower_for_loop<'c>(
             // a tuple or a tensor literal that holds it then gets the type it expects.
             let iter_binding =
                 if start_ty != ty_index && melior::ir::r#type::TypeLike::is_integer(&start_ty) {
-                    let cast = OperationBuilder::new("arith.index_cast", gen.loc())
-                        .add_operands(&[current_idx])
-                        .add_results(&[start_ty])
-                        .build()?;
+                    let cast = if start_ty == gen.i32_ty && !range_is_unsigned(gen, for_loop) {
+                        // Both bounds are i32, so every counter value fits without signed overflow.
+                        let wide = body_block
+                            .append_operation(
+                                OperationBuilder::new("arith.index_cast", gen.loc())
+                                    .add_operands(&[current_idx])
+                                    .add_results(&[gen.i64_ty])
+                                    .build()?,
+                            )
+                            .result(0)?
+                            .into();
+                        OperationBuilder::new("arith.trunci", gen.loc())
+                            .add_operands(&[wide])
+                            .add_results(&[start_ty])
+                            .add_attributes(&[(
+                                Identifier::new(gen.context, "overflowFlags"),
+                                melior::ir::Attribute::parse(gen.context, "#arith.overflow<nsw>")
+                                    .expect("valid signed overflow flag"),
+                            )])
+                            .build()?
+                    } else {
+                        OperationBuilder::new("arith.index_cast", gen.loc())
+                            .add_operands(&[current_idx])
+                            .add_results(&[start_ty])
+                            .build()?
+                    };
                     (
                         body_block.append_operation(cast).result(0)?.into(),
                         start_ty,
@@ -1016,22 +1038,10 @@ fn lower_for_loop<'c>(
                 .build()?,
         );
 
-        let opt_ty_str = opt_ty.to_string();
-        let mut payload_ty_str = crate::codegen::lower::expr::enum_payload_slot_texts(&opt_ty_str)
+        let payload_ty = crate::codegen::lower::expr::enum_payload_slots(opt_ty)
             .into_iter()
             .next()
-            .unwrap_or_else(|| "i32".to_string());
-        // A struct payload prints inside the option's type without its dialect prefix, and
-        // parses only with it, as `match` lowering also finds.
-        if ["struct", "ptr", "array"]
-            .iter()
-            .any(|p| payload_ty_str.starts_with(p))
-        {
-            payload_ty_str = format!("!llvm.{payload_ty_str}");
-        }
-        let payload_ty = Type::parse(gen.context, &payload_ty_str).ok_or_else(|| {
-            crate::codegen::lower::LowerError::ParseType("Type::parse failed".to_string())
-        })?;
+            .unwrap_or(gen.i32_ty);
 
         let extract_payload_op = OperationBuilder::new("llvm.extractvalue", gen.loc())
             .add_operands(&[opt_val])
@@ -1040,7 +1050,7 @@ fn lower_for_loop<'c>(
                 Identifier::new(gen.context, "position"),
                 melior::ir::attribute::DenseI64ArrayAttribute::new(
                     gen.context,
-                    &[crate::codegen::lower::enum_payload_field(gen, &opt_ty_str, 0) as i64],
+                    &[crate::codegen::lower::enum_payload_field(gen, opt_ty, 0) as i64],
                 )
                 .into(),
             )])

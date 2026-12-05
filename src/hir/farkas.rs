@@ -25,94 +25,17 @@
 
 use std::collections::BTreeMap;
 
-/// A fraction in lowest terms with a positive denominator. The parts are `i128`, and each
-/// operation fails when a part does not fit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Rational {
-    num: i128,
-    den: i128,
-}
+use num_bigint::BigInt;
+use num_integer::Integer;
+use num_rational::BigRational;
+use num_traits::{One, Signed, Zero};
 
-impl Rational {
-    /// `num / den` in lowest terms, or `None` when `den` is 0 or a part does not fit.
-    pub fn new(num: i128, den: i128) -> Option<Rational> {
-        if den == 0 || num == i128::MIN || den == i128::MIN {
-            return None;
-        }
-        let g = gcd(num, den);
-        let (num, den) = (num / g, den / g);
-        if den < 0 {
-            Some(Rational {
-                num: -num,
-                den: -den,
-            })
-        } else {
-            Some(Rational { num, den })
-        }
-    }
+/// An exact fraction of big integers, in lowest terms with a positive denominator.
+pub type Rational = BigRational;
 
-    /// The integer `n`.
-    pub fn integer(n: i64) -> Rational {
-        Rational {
-            num: n as i128,
-            den: 1,
-        }
-    }
-
-    pub fn is_zero(self) -> bool {
-        self.num == 0
-    }
-
-    pub fn is_positive(self) -> bool {
-        self.num > 0
-    }
-
-    pub fn is_integer(self) -> bool {
-        self.den == 1
-    }
-
-    // The largest integer at most `self`. The parts are never i128::MIN, so it fits.
-    fn floor(self) -> Rational {
-        Rational {
-            num: self.num.div_euclid(self.den),
-            den: 1,
-        }
-    }
-
-    // The smallest integer at least `self`.
-    fn ceil(self) -> Rational {
-        self.negate().floor().negate()
-    }
-
-    fn checked_add(self, other: Rational) -> Option<Rational> {
-        let a = self.num.checked_mul(other.den)?;
-        let b = other.num.checked_mul(self.den)?;
-        Rational::new(a.checked_add(b)?, self.den.checked_mul(other.den)?)
-    }
-
-    fn checked_mul(self, other: Rational) -> Option<Rational> {
-        Rational::new(
-            self.num.checked_mul(other.num)?,
-            self.den.checked_mul(other.den)?,
-        )
-    }
-
-    fn negate(self) -> Rational {
-        // The parts are never i128::MIN, so the negation fits.
-        Rational {
-            num: -self.num,
-            den: self.den,
-        }
-    }
-}
-
-// The greatest common divisor, which is positive. Neither number is i128::MIN.
-fn gcd(a: i128, b: i128) -> i128 {
-    let (mut a, mut b) = (a.abs(), b.abs());
-    while b != 0 {
-        (a, b) = (b, a % b);
-    }
-    a.max(1)
+/// The integer `n` as a fraction.
+pub fn integer(n: impl Into<BigInt>) -> Rational {
+    Rational::from_integer(n.into())
 }
 
 /// How the sum of a fact compares with its bound.
@@ -142,7 +65,7 @@ pub enum Side {
 }
 
 /// One fact of a certificate, by its place in the list of facts, with its side and weight.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Entry {
     pub fact: usize,
     pub side: Side,
@@ -166,9 +89,6 @@ pub enum CheckError {
     /// The weighted sum says `c <= 0` for a `c` that is zero or below zero, or `c < 0` for a `c`
     /// below zero. That is not a contradiction.
     NotAContradiction,
-    /// A number of the sum does not fit in an `i128` fraction. The certificate may be valid, but
-    /// this checker cannot tell.
-    TooLarge,
 }
 
 /// Checks that `certificate` shows that `facts` have no solution over the rationals.
@@ -181,24 +101,21 @@ pub fn check(facts: &[Fact], certificate: &[Entry]) -> Result<(), CheckError> {
 fn integer_sum(terms: &[(usize, Rational)], integer: &[bool]) -> bool {
     terms
         .iter()
-        .all(|&(var, a)| a.is_integer() && integer.get(var) == Some(&true))
+        .all(|(var, a)| a.is_integer() && integer.get(*var) == Some(&true))
 }
 
 // The largest `g` for which `a / g` is an integer for each coefficient `a` of `terms`, or 1 when
-// each coefficient is zero. `None` when it does not fit.
-fn coefficient_gcd(terms: &[(usize, Rational)]) -> Option<Rational> {
-    let mut num = 0;
-    let mut den = 1;
-    for &(_, a) in terms.iter().filter(|(_, a)| !a.is_zero()) {
-        num = if num == 0 {
-            a.num.abs()
-        } else {
-            gcd(num, a.num)
-        };
-        den = (den / gcd(den, a.den)).checked_mul(a.den)?;
+// each coefficient is zero. For fractions in lowest terms, it is the GCD of the numerators over
+// the LCM of the denominators.
+fn coefficient_gcd(terms: &[(usize, Rational)]) -> Rational {
+    let mut num = BigInt::zero();
+    let mut den = BigInt::one();
+    for (_, a) in terms.iter().filter(|(_, a)| !a.is_zero()) {
+        num = num.gcd(a.numer());
+        den = den.lcm(a.denom());
     }
-    if num == 0 {
-        return Some(Rational::integer(1));
+    if num.is_zero() {
+        return Rational::one();
     }
     Rational::new(num, den)
 }
@@ -207,27 +124,24 @@ fn coefficient_gcd(terms: &[(usize, Rational)]) -> Option<Rational> {
 // multiples of `g`, the GCD of its coefficients. So its bound is rounded to such a multiple, and
 // it is not strict: `sum < b` is `sum <= g * (ceil(b / g) - 1)`, and `sum <= b` is
 // `sum <= g * floor(b / g)`.
-fn side_bound(fact: &Fact, side: Side, integer: &[bool]) -> Result<(Rational, bool), CheckError> {
+fn side_bound(fact: &Fact, side: Side, integer: &[bool]) -> (Rational, bool) {
     let strict = matches!(fact.relation, Relation::Lt | Relation::Gt);
     if !fact
         .terms
         .iter()
-        .all(|&(var, _)| integer.get(var) == Some(&true))
+        .all(|(var, _)| integer.get(*var) == Some(&true))
     {
-        return Ok((fact.bound, strict));
+        return (fact.bound.clone(), strict);
     }
-    let rounded = || {
-        let g = coefficient_gcd(&fact.terms)?;
-        let b = fact.bound.checked_mul(Rational::new(g.den, g.num)?)?;
-        let n = match (side, strict) {
-            (Side::Upper, true) => b.ceil().checked_add(Rational::integer(-1))?,
-            (Side::Upper, false) => b.floor(),
-            (Side::Lower, true) => b.floor().checked_add(Rational::integer(1))?,
-            (Side::Lower, false) => b.ceil(),
-        };
-        n.checked_mul(g)
+    let g = coefficient_gcd(&fact.terms);
+    let b = &fact.bound / &g;
+    let n = match (side, strict) {
+        (Side::Upper, true) => b.ceil() - Rational::one(),
+        (Side::Upper, false) => b.floor(),
+        (Side::Lower, true) => b.floor() + Rational::one(),
+        (Side::Lower, false) => b.ceil(),
     };
-    Ok((rounded().ok_or(CheckError::TooLarge)?, false))
+    (n * g, false)
 }
 
 // Checks one Farkas certificate. Entry `fact` names `facts[fact]`, or `path[fact - facts.len()]`
@@ -242,7 +156,7 @@ fn check_leaf(
         return Err(CheckError::Empty);
     }
     let mut sums: BTreeMap<usize, Rational> = BTreeMap::new();
-    let mut constant = Rational::integer(0);
+    let mut constant = Rational::zero();
     let mut strict = false;
     for (i, entry) in certificate.iter().enumerate() {
         let fact = match entry.fact.checked_sub(facts.len()) {
@@ -260,20 +174,17 @@ fn check_leaf(
         if !entry.weight.is_positive() {
             return Err(CheckError::WeightNotPositive { entry: i });
         }
-        let (bound, strict_side) = side_bound(fact, entry.side, integer)?;
+        let (bound, strict_side) = side_bound(fact, entry.side, integer);
         strict |= strict_side;
         // Upper: sum - bound <= 0. Lower: bound - sum <= 0.
         let w = match entry.side {
-            Side::Upper => entry.weight,
-            Side::Lower => entry.weight.negate(),
+            Side::Upper => entry.weight.clone(),
+            Side::Lower => -&entry.weight,
         };
-        for &(var, a) in &fact.terms {
-            let term = w.checked_mul(a).ok_or(CheckError::TooLarge)?;
-            let sum = sums.entry(var).or_insert(Rational::integer(0));
-            *sum = sum.checked_add(term).ok_or(CheckError::TooLarge)?;
+        for (var, a) in &fact.terms {
+            *sums.entry(*var).or_insert_with(Rational::zero) += &w * a;
         }
-        let part = w.checked_mul(bound.negate()).ok_or(CheckError::TooLarge)?;
-        constant = constant.checked_add(part).ok_or(CheckError::TooLarge)?;
+        constant -= &w * &bound;
     }
     if let Some((&var, _)) = sums.iter().find(|(_, s)| !s.is_zero()) {
         return Err(CheckError::VariableLeft { var });
@@ -315,8 +226,6 @@ pub enum TreeError {
     /// Split node `node` is an integer split, but its bound is not an integer, or its sum can
     /// take a value that is not an integer.
     NotAnIntegerSplit { node: usize },
-    /// The bound `bound + 1` of split node `node` does not fit in an `i128` fraction.
-    TooLarge { node: usize },
     /// The Farkas certificate of leaf `node` is not valid.
     Leaf { node: usize, error: CheckError },
 }
@@ -358,21 +267,19 @@ pub fn check_tree(facts: &[Fact], integer: &[bool], tree: &[Node]) -> Result<(),
                 let upper = Fact {
                     terms: terms.clone(),
                     relation: Relation::Le,
-                    bound: *bound,
+                    bound: bound.clone(),
                 };
                 let lower = if *integer_split {
                     Fact {
                         terms: terms.clone(),
                         relation: Relation::Ge,
-                        bound: bound
-                            .checked_add(Rational::integer(1))
-                            .ok_or(TreeError::TooLarge { node: n })?,
+                        bound: bound + Rational::one(),
                     }
                 } else {
                     Fact {
                         terms: terms.clone(),
                         relation: Relation::Gt,
-                        bound: *bound,
+                        bound: bound.clone(),
                     }
                 };
                 stack.push((*above, depth + 1, Some(lower)));
@@ -388,7 +295,11 @@ mod tests {
     use super::*;
 
     fn q(n: i64) -> Rational {
-        Rational::integer(n)
+        integer(n)
+    }
+
+    fn r(n: i64, d: i64) -> Rational {
+        Rational::new(n.into(), d.into())
     }
 
     fn fact(terms: &[(usize, i64)], relation: Relation, bound: i64) -> Fact {
@@ -558,12 +469,9 @@ mod tests {
         // x/3 + y/6 <= 1/2 and 2x + y >= 4: 6 (x/3 + y/6 - 1/2) + (4 - 2x - y) = 1.
         let facts = vec![
             Fact {
-                terms: vec![
-                    (0, Rational::new(1, 3).unwrap()),
-                    (1, Rational::new(1, 6).unwrap()),
-                ],
+                terms: vec![(0, r(1, 3)), (1, r(1, 6))],
                 relation: Relation::Le,
-                bound: Rational::new(1, 2).unwrap(),
+                bound: r(1, 2),
             },
             fact(&[(0, 2), (1, 1)], Relation::Ge, 4),
         ];
@@ -571,59 +479,78 @@ mod tests {
         assert_eq!(check(&facts, &c), Ok(()));
     }
 
-    #[test]
-    fn a_number_too_large_is_reported() {
-        let big = Rational::new(i128::MAX / 2, 1).unwrap();
-        let facts = vec![
-            Fact {
-                terms: vec![(0, big)],
-                relation: Relation::Le,
-                bound: q(0),
-            },
-            fact(&[(0, 1)], Relation::Ge, 1),
-        ];
-        let c = vec![entry(0, Side::Upper, 4), entry(1, Side::Lower, 1)];
-        assert_eq!(check(&facts, &c), Err(CheckError::TooLarge));
+    // `2^bits`.
+    fn power_of_two(bits: u32) -> BigInt {
+        BigInt::one() << bits
     }
 
     #[test]
-    fn a_sum_too_large_is_reported() {
-        // x <= 2^100 / 3^20 and x >= 1 / 5^40. The sum of the two numbers needs 2^100 * 5^40,
-        // about 2^193.
+    fn numbers_beyond_i128_are_exact() {
+        // 2^128 x <= 2^128 - 1 and x >= 1: (2^128 x - (2^128 - 1)) + 2^128 (1 - x) = 1.
+        let big = Rational::from_integer(power_of_two(128));
         let facts = vec![
             Fact {
-                terms: vec![(0, q(1))],
+                terms: vec![(0, big.clone())],
                 relation: Relation::Le,
-                bound: Rational::new(1 << 100, 3i128.pow(20)).unwrap(),
+                bound: &big - Rational::one(),
             },
-            Fact {
-                terms: vec![(0, q(1))],
-                relation: Relation::Ge,
-                bound: Rational::new(1, 5i128.pow(40)).unwrap(),
-            },
+            fact(&[(0, 1)], Relation::Ge, 1),
         ];
+        let c = |weight: Rational| {
+            vec![
+                entry(0, Side::Upper, 1),
+                Entry {
+                    fact: 1,
+                    side: Side::Lower,
+                    weight,
+                },
+            ]
+        };
+        assert_eq!(check(&facts, &c(big.clone())), Ok(()));
+        // One less in the weight leaves `x`.
+        assert_eq!(
+            check(&facts, &c(&big - Rational::one())),
+            Err(CheckError::VariableLeft { var: 0 })
+        );
+    }
+
+    #[test]
+    fn a_sum_of_large_fractions_is_exact() {
+        // x <= 1 / 5^40 and x >= 2^100 / 3^20. The sum is 2^100 / 3^20 - 1 / 5^40, which needs
+        // about 193 bits, and it is above zero.
+        let small = Rational::new(BigInt::one(), BigInt::from(5).pow(40));
+        let large = Rational::new(power_of_two(100), BigInt::from(3).pow(20));
+        let x = |relation, bound| Fact {
+            terms: vec![(0, q(1))],
+            relation,
+            bound,
+        };
         let c = vec![entry(0, Side::Upper, 1), entry(1, Side::Lower, 1)];
-        assert_eq!(check(&facts, &c), Err(CheckError::TooLarge));
+        let facts = vec![
+            x(Relation::Le, small.clone()),
+            x(Relation::Ge, large.clone()),
+        ];
+        assert_eq!(check(&facts, &c), Ok(()));
+        // With the two bounds the other way, x = 1 / 5^40 is a solution.
+        let facts = vec![x(Relation::Le, large), x(Relation::Ge, small)];
+        assert_eq!(check(&facts, &c), Err(CheckError::NotAContradiction));
     }
 
     #[test]
     fn a_fraction_is_in_lowest_terms_with_a_positive_denominator() {
-        assert_eq!(Rational::new(2, -4), Rational::new(-1, 2));
-        assert_eq!(Rational::new(0, -5), Some(q(0)));
-        assert_eq!(Rational::new(1, 0), None);
-        assert_eq!(Rational::new(i128::MIN, 1), None);
+        assert_eq!(r(2, -4), r(-1, 2));
+        assert_eq!(r(0, -5), q(0));
     }
 
     #[test]
     fn floor_and_ceil_round_toward_the_right_side() {
-        let r = |n, d| Rational::new(n, d).unwrap();
         assert_eq!((r(5, 2).floor(), r(5, 2).ceil()), (q(2), q(3)));
         assert_eq!((r(-5, 2).floor(), r(-5, 2).ceil()), (q(-3), q(-2)));
         assert_eq!((q(4).floor(), q(4).ceil()), (q(4), q(4)));
     }
 
     fn half() -> Rational {
-        Rational::new(1, 2).unwrap()
+        r(1, 2)
     }
 
     fn split(terms: &[(usize, i64)], bound: i64, below: usize, above: usize) -> Node {
@@ -778,26 +705,14 @@ mod tests {
     }
 
     #[test]
-    fn a_split_bound_too_large_is_reported() {
-        let mut tree = two_x_is_one_tree();
-        if let Node::Split { bound, .. } = &mut tree[0] {
-            *bound = Rational::new(i128::MAX, 1).unwrap();
-        }
-        assert_eq!(
-            check_tree(&two_x_is_one(), &[true], &tree),
-            Err(TreeError::TooLarge { node: 0 })
-        );
-    }
-
-    #[test]
     fn a_bound_on_an_integer_sum_is_rounded() {
         // x <= 5/2 and x >= 5/2 are x <= 2 and x >= 3 on an integer: (x - 2) + (3 - x) = 1.
-        let five_halves = Rational::new(5, 2).unwrap();
+        let five_halves = r(5, 2);
         let facts = vec![
             Fact {
                 terms: vec![(0, q(1))],
                 relation: Relation::Le,
-                bound: five_halves,
+                bound: five_halves.clone(),
             },
             Fact {
                 terms: vec![(0, q(1))],
@@ -845,7 +760,6 @@ mod tests {
     #[test]
     fn a_strict_bound_between_two_integers_is_rounded() {
         // x < 5/2 is x <= 2, and x > 1/2 is x >= 1, on an integer.
-        let r = |n, d| Rational::new(n, d).unwrap();
         let x = |relation, bound| Fact {
             terms: vec![(0, q(1))],
             relation,
@@ -912,12 +826,12 @@ mod tests {
     fn a_sum_with_a_fraction_is_rounded_to_a_multiple_of_the_fraction() {
         // On an integer x, x / 2 takes only multiples of 1/2. So x / 2 = 1/4 is x / 2 <= 0 and
         // x / 2 >= 1/2: (x/2 - 0) + (1/2 - x/2) = 1/2.
-        let quarter = Rational::new(1, 4).unwrap();
+        let quarter = r(1, 4);
         let facts = vec![
             Fact {
                 terms: vec![(0, half())],
                 relation: Relation::Le,
-                bound: quarter,
+                bound: quarter.clone(),
             },
             Fact {
                 terms: vec![(0, half())],
@@ -1036,37 +950,60 @@ mod tests {
 
     #[test]
     fn the_gcd_of_fractions_is_a_fraction() {
-        let r = |n, d| Rational::new(n, d).unwrap();
         let gcd_of = |coefficients: &[Rational]| {
-            let terms: Vec<(usize, Rational)> = coefficients.iter().map(|&a| (0, a)).collect();
+            let terms: Vec<(usize, Rational)> =
+                coefficients.iter().map(|a| (0, a.clone())).collect();
             coefficient_gcd(&terms)
         };
-        assert_eq!(gcd_of(&[q(4), q(-6)]), Some(q(2)));
-        assert_eq!(gcd_of(&[q(-4), q(6)]), Some(q(2)));
-        assert_eq!(gcd_of(&[q(-4)]), Some(q(4)));
-        assert_eq!(gcd_of(&[r(2, 3), r(4, 9)]), Some(r(2, 9)));
-        assert_eq!(gcd_of(&[r(1, 2), q(0), r(1, 3)]), Some(r(1, 6)));
-        assert_eq!(gcd_of(&[q(0)]), Some(q(1)));
-        assert_eq!(gcd_of(&[]), Some(q(1)));
-        assert_eq!(gcd_of(&[r(1, 1 << 100), r(1, (1 << 100) + 1)]), None);
+        assert_eq!(gcd_of(&[q(4), q(-6)]), q(2));
+        assert_eq!(gcd_of(&[q(-4), q(6)]), q(2));
+        assert_eq!(gcd_of(&[q(-4)]), q(4));
+        assert_eq!(gcd_of(&[r(2, 3), r(4, 9)]), r(2, 9));
+        assert_eq!(gcd_of(&[r(1, 2), q(0), r(1, 3)]), r(1, 6));
+        assert_eq!(gcd_of(&[q(0)]), q(1));
+        assert_eq!(gcd_of(&[]), q(1));
+        // 2^100 and 2^100 + 1 have no common divisor, so the LCM is their product.
+        let a = power_of_two(100);
+        let b = &a + BigInt::one();
+        assert_eq!(
+            gcd_of(&[
+                Rational::new(BigInt::one(), a.clone()),
+                Rational::new(BigInt::one(), b.clone())
+            ]),
+            Rational::new(BigInt::one(), a * b)
+        );
     }
 
     #[test]
-    fn a_rounded_bound_too_large_is_reported() {
-        // ceil(-(2^127 - 1)) - 1 is -2^127, which no fraction here can hold.
-        let facts = vec![Fact {
-            terms: vec![(0, q(1))],
-            relation: Relation::Lt,
-            bound: Rational::new(-i128::MAX, 1).unwrap(),
-        }];
-        let leaf = vec![Node::Leaf(vec![entry(0, Side::Upper, 1)])];
+    fn a_bound_below_i128_is_rounded_exactly() {
+        // On an integer, x < -2^127 + 1 is x <= -2^127. With x >= -2^127, x = -2^127 is a
+        // solution. With x >= -2^127 + 1, there is none.
+        let edge = -Rational::from_integer(power_of_two(127));
+        let facts = vec![
+            Fact {
+                terms: vec![(0, q(1))],
+                relation: Relation::Lt,
+                bound: &edge + Rational::one(),
+            },
+            Fact {
+                terms: vec![(0, q(1))],
+                relation: Relation::Ge,
+                bound: edge.clone(),
+            },
+            Fact {
+                terms: vec![(0, q(1))],
+                relation: Relation::Ge,
+                bound: &edge + Rational::one(),
+            },
+        ];
         assert_eq!(
-            check_tree(&facts, &[true], &leaf),
+            check_tree(&facts, &[true], &upper_and_lower(0, 1)),
             Err(TreeError::Leaf {
                 node: 0,
-                error: CheckError::TooLarge
+                error: CheckError::NotAContradiction
             })
         );
+        assert_eq!(check_tree(&facts, &[true], &upper_and_lower(0, 2)), Ok(()));
     }
 
     #[test]

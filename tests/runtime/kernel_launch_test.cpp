@@ -26,6 +26,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "../../runtime/vx_declared_gpu.h"
 #include "../../runtime/vx_kernel_launch.h"
 #include "../../runtime/vx_stream_policy.h"
 
@@ -401,6 +402,22 @@ void caller_streams() {
         "a recording refuses a free that needs a wait");
 }
 
+/* The first use of a declared GPU in a process takes the GPU of the current
+   context, or GPU 0. Every later use keeps it, on a thread with another context
+   or with none. */
+void declared_gpus() {
+  check(vx_declared_gpu_for(-1, 3, 0) == 3,
+        "the first use takes the GPU of the current context");
+  check(vx_declared_gpu_for(-1, -1, 0) == 0,
+        "the first use with no context current takes GPU 0");
+  check(vx_declared_gpu_for(3, -1, 0) == 3,
+        "a thread with no context keeps the first choice");
+  check(vx_declared_gpu_for(3, 5, 0) == 3,
+        "a thread with another GPU current keeps the first choice");
+  check(vx_declared_gpu_for(3, 5, 2) == 2,
+        "a declared GPU that stands for GPU 2 is GPU 2");
+}
+
 /// The words of a NUL-terminated SPIR-V string literal, padded to a whole word,
 /// as `OpName` and `OpEntryPoint` both spell their name.
 static std::vector<uint32_t> name_literal(const std::string &text_in) {
@@ -635,6 +652,7 @@ int main() {
   launch_shapes();
   launch_trips();
   caller_streams();
+  declared_gpus();
   assert_flags();
   kernel_labels();
 

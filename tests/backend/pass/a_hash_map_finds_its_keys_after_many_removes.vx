@@ -11,7 +11,7 @@
 //   ones. After each round, the 400 keys are found with their values, and the 100 removed ones
 //   are not. Then `get_or_insert` adds 1 to each of the 400 values. The map still has 400 keys,
 //   so it put no key in twice.
-// - drops: 20 values go in, so the table grows twice. A growing table moves the values and does
+// - drops: 20 values go in, so the table grows once. A growing table moves the values and does
 //   not drop them. Then each `remove` gives back one value, which drops at once.
 //
 // EXPECT: churn 400 0 0 400 0 | drops grown 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 end

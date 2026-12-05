@@ -41,6 +41,8 @@ pub enum Action {
     RunJit,
     /// Compile to an object file
     EmitObj,
+    /// Compile and link a program that runs on this machine: the program that run-jit runs
+    EmitExe,
     /// Parse, typecheck, emit MLIR, lower to LLVM dialect, and translate to LLVM IR
     EmitLlvm,
     /// Serialize this module's import interface (frozen registry + flat-HIR bodies) to a `.vxlib`
@@ -334,8 +336,10 @@ fn parse_package(arg: &str) -> Result<(String, PathBuf), String> {
     if !is_name {
         return Err(format!("`{name}` is not a package name"));
     }
-    if name == "std" {
-        return Err("`std` is the standard library and cannot be a package".to_string());
+    if name == "std" || name == "core" {
+        return Err(format!(
+            "`{name}` is part of the standard library and cannot be a package"
+        ));
     }
     if !Path::new(dir).is_dir() {
         return Err(format!("`{dir}` is not a directory"));
@@ -410,11 +414,20 @@ impl CompilerDriver {
                 return Err(format!(
                     "-o '{}' has no effect with run-jit, the default action. \
                      run-jit runs the program and writes no file. \
+                     To write the program, use --action emit-exe. \
                      To write an object file, use --action emit-obj. \
                      To run the program, remove -o.",
                     out.display()
                 ));
             }
+        }
+        let output = if self.options.inputs.len() == 1 {
+            None
+        } else {
+            self.output_dir_for_several_inputs()?
+        };
+        if self.options.action == Action::EmitExe {
+            self.refuse_a_program_that_replaces_an_input(&output)?;
         }
         if self.options.inputs.len() == 1 {
             return self.execute_one();
@@ -425,15 +438,11 @@ impl CompilerDriver {
         // `import`, so a module that is both given here and imported by another input is
         // compiled twice, once as each unit. Every input is compiled even when an earlier one
         // fails: one run reports every error, and the exit status says how many inputs failed.
-        let output = self.output_dir_for_several_inputs()?;
         let mut failed: Vec<String> = Vec::new();
         for input in &self.options.inputs {
             let mut options = self.options.clone();
             options.inputs = vec![input.clone()];
-            options.output = output.as_ref().map(|(dir, extension)| {
-                dir.join(input.file_name().unwrap_or_default())
-                    .with_extension(extension)
-            });
+            options.output = Self::output_in_dir(input, &output);
             if let Err(e) = (CompilerDriver { options }).execute_one() {
                 eprintln!("{e}");
                 failed.push(input.to_string_lossy().into_owned());
@@ -450,6 +459,58 @@ impl CompilerDriver {
         ))
     }
 
+    /// Where `--action emit-exe` writes the program: `-o`, or else the input without its
+    /// extension, so `hello.vx` gives `hello`.
+    fn program_path(&self, main_file: &std::path::Path) -> PathBuf {
+        match &self.options.output {
+            Some(out) => out.clone(),
+            None => main_file.with_extension(""),
+        }
+    }
+
+    /// With several inputs and `-o <dir>`, the output of `input`: its own name in `dir`, with
+    /// the extension of the action.
+    fn output_in_dir(input: &std::path::Path, dir: &Option<(PathBuf, &str)>) -> Option<PathBuf> {
+        dir.as_ref().map(|(dir, extension)| {
+            dir.join(input.file_name().unwrap_or_default())
+                .with_extension(extension)
+        })
+    }
+
+    /// `--action emit-exe` must not write a program over an input. An input with no extension,
+    /// `-o` that names an input, or `-o .` with an input `prog` would each replace a source.
+    /// `./prog` and `prog` name the same file, so the check compares canonical paths.
+    fn refuse_a_program_that_replaces_an_input(
+        &self,
+        several: &Option<(PathBuf, &str)>,
+    ) -> Result<(), String> {
+        let sources: Vec<PathBuf> = self
+            .options
+            .inputs
+            .iter()
+            .filter_map(|input| input.canonicalize().ok())
+            .collect();
+        for input in &self.options.inputs {
+            let program = match Self::output_in_dir(input, several) {
+                Some(path) => path,
+                None => self.program_path(input),
+            };
+            // A path that does not exist yet is not an input.
+            let Ok(canonical) = program.canonicalize() else {
+                continue;
+            };
+            if sources.contains(&canonical) {
+                return Err(format!(
+                    "the program of '{}' would replace the input '{}'. \
+                     Give the program another name with -o.",
+                    input.display(),
+                    program.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// With several inputs, `-o` names a directory for the actions that write a file, and each
     /// input's output goes there under the input's own name with the action's extension. One
     /// file path cannot hold two outputs, so it is refused. The actions that print ignore `-o`,
@@ -458,20 +519,27 @@ impl CompilerDriver {
         let Some(out) = &self.options.output else {
             return Ok(None);
         };
+        // A program has no extension: `hello.vx` gives `hello`.
         let extension = match self.options.action {
             Action::EmitObj => "o",
+            Action::EmitExe => "",
             Action::EmitInterface => "vxlib",
             Action::EmitPtx => "ptx",
             Action::EmitMsl => "metal",
             _ => return Ok(None),
         };
         if !out.is_dir() {
+            let output = if extension.is_empty() {
+                "program".to_string()
+            } else {
+                format!(".{extension}")
+            };
             return Err(format!(
-                "-o '{}' names one file, but {} inputs were given and each writes its own .{}; \
+                "-o '{}' names one file, but {} inputs were given and each writes its own {}; \
                  give a directory and each input's output is written there under its own name",
                 out.display(),
                 self.options.inputs.len(),
-                extension
+                output
             ));
         }
         Ok(Some((out.clone(), extension)))
@@ -505,7 +573,11 @@ impl CompilerDriver {
             let jobs = jobs as usize;
             let compiles = matches!(
                 self.options.action,
-                Action::EmitMlir | Action::EmitLlvm | Action::EmitObj | Action::RunJit
+                Action::EmitMlir
+                    | Action::EmitLlvm
+                    | Action::EmitObj
+                    | Action::EmitExe
+                    | Action::RunJit
             );
             if compiles {
                 if self
@@ -747,6 +819,15 @@ impl CompilerDriver {
             .map_err(|e| e.to_string())?;
             print_program_output(&out);
             return Ok(());
+        }
+
+        if self.options.action == Action::EmitExe {
+            return crate::jit::build_program(
+                &mlir_src,
+                &self.program_path(main_file),
+                self.options.opt_level,
+                self.options.disable_llvm_optimizations,
+            );
         }
 
         Err(format!(
@@ -1742,7 +1823,12 @@ impl CompilerDriver {
 
         let llvm_lower = matches!(
             self.options.action,
-            Action::EmitLlvm | Action::RunJit | Action::EmitObj | Action::EmitPtx | Action::EmitMsl
+            Action::EmitLlvm
+                | Action::RunJit
+                | Action::EmitObj
+                | Action::EmitExe
+                | Action::EmitPtx
+                | Action::EmitMsl
         );
         let pipeline_str = get_optimization_pipeline(
             self.options.opt_level,
@@ -1816,7 +1902,8 @@ impl CompilerDriver {
                 // has no notion of.
                 if self.options.action == Action::EmitLlvm {
                     if let Some(arch) = host_arch.as_deref() {
-                        let Some((triple, datalayout)) = arch_triple_and_datalayout(arch) else {
+                        let Some((triple, datalayout, _, _)) = crate::arch::base_for_arch(arch)
+                        else {
                             // An architecture with no LLVM target is refused rather than
                             // defaulted to the native one. `applegpu` is the live example:
                             // real hardware, no backend, reached through a vendor library --
@@ -1905,10 +1992,20 @@ impl CompilerDriver {
                     Some(self.options.opt_level.max(2)),
                     self.options.disable_llvm_optimizations,
                     false,
+                    true,
                 )?;
                 std::fs::copy(&obj, &output_path)
                     .map_err(|e| format!("could not write '{}': {e}", output_path.display()))?;
                 crate::jit::set_macos_minimum_version(output_path.to_str().unwrap())?;
+            }
+            Action::EmitExe => {
+                let mlir_str = module_text_with_locations(&module)?;
+                crate::jit::build_program(
+                    &mlir_str,
+                    &self.program_path(main_file),
+                    self.options.opt_level,
+                    self.options.disable_llvm_optimizations,
+                )?;
             }
             _ => {}
         }
@@ -2002,9 +2099,12 @@ impl CompilerDriver {
         // extern is not a function (not in `fn_map`), so it is skipped here and declared
         // `func.func private` at emit; the JIT links it. Decline (→ AST fallback) if any reachable
         // function is outside the flat subset — never a wrong result.
-        let mut worklist: Vec<crate::symbol::Symbol> = mods[0]
-            .functions
+        // An imported module's `extern fn` is a root too: C code linked into the program can call
+        // it when no Vx function does.
+        let mut worklist: Vec<crate::symbol::Symbol> = mods[1..]
             .iter()
+            .flat_map(|m| m.functions.iter().filter(|f| f.exported))
+            .chain(&mods[0].functions)
             .filter(|f| f.generics.is_empty())
             .map(|f| f.name.clone())
             .collect();
@@ -2079,11 +2179,21 @@ impl CompilerDriver {
             Vec<crate::gid::TypeId>,
         )> = Vec::new();
         // A library function's own calls are followed too: their bodies are in the interface as
-        // well, and nothing in this compile names them.
+        // well, and nothing in this compile names them. So is each `extern fn` of the library,
+        // which C code linked into the program can call.
+        let mut exported: Vec<crate::gid::TypeId> = session
+            .registry
+            .bodies
+            .iter()
+            .filter(|(_, body)| body.exported)
+            .map(|(gid, _)| *gid)
+            .collect();
+        exported.sort_by_key(|gid| gid.words);
         let mut pending: std::collections::VecDeque<crate::gid::TypeId> = lowered_names
             .iter()
             .filter(|name| !fn_map.contains_key(*name))
             .filter_map(|name| session.registry.fn_sigs.get(name).map(|sig| sig.gid))
+            .chain(exported)
             .collect();
         let mut linked = std::collections::HashSet::new();
         while let Some(gid) = pending.pop_front() {
@@ -2109,7 +2219,7 @@ impl CompilerDriver {
             let synth = crate::syntax::Function {
                 is_unsafe: false,
                 visibility: crate::gid::Visibility::Private,
-                exported: false,
+                exported: body.exported,
                 name: body.name.clone(),
                 generics: vec![],
                 params: body
@@ -2243,6 +2353,13 @@ fn module_text_with_locations(module: &melior::ir::Module) -> Result<String, Str
         .map_err(|e| format!("could not print the MLIR module: {e}"))
 }
 
+/// Upstream's `convert-linalg-to-loops` and `convert-vector-to-llvm` merge blocks, so they run
+/// only on the functions that have a linalg or a vector op. Shared with src/codegen/mod.rs.
+pub(crate) const LINALG_TO_LOOPS: &str =
+    "vx-on-functions-using{dialect=linalg pipeline=convert-linalg-to-loops}";
+pub(crate) const VECTOR_TO_LLVM: &str =
+    "vx-on-functions-using{dialect=vector pipeline=convert-vector-to-llvm}";
+
 fn get_optimization_pipeline(
     opt_level: u8,
     llvm_lower: bool,
@@ -2279,11 +2396,12 @@ fn get_optimization_pipeline(
         // makes their loads and stores affine.
         // Fusion and tiling run only where no two buffers can alias; see the pass. Only small
         // functions are inlined, so deeply nested calls do not multiply the code.
+        // `vx-unroll-loops` unrolls only the loops with a constant trip count.
         passes.push("vx-inline".to_string());
         passes.push("canonicalize".to_string());
         passes.push("cse".to_string());
         passes.push(
-            "func.func(vx-linalg-to-affine-loops,vx-raise-loop-accesses,vx-fuse-and-tile-loops,affine-loop-unroll,affine-scalrep)"
+            "func.func(vx-linalg-to-affine-loops,vx-raise-loop-accesses,vx-fuse-and-tile-loops,vx-unroll-loops,affine-scalrep)"
                 .to_string(),
         );
         passes.push("lower-affine".to_string());
@@ -2303,9 +2421,12 @@ fn get_optimization_pipeline(
         // `vx-to-llvm` expands a lane matmul on the CPU, which converts fp8 tiles to f32.
         passes.push("vx-expand-narrow-floats".to_string());
         passes.push("arith-expand{include-bf16=true}".to_string());
-        passes.push("func.func(convert-linalg-to-loops,lower-affine)".to_string());
+        // No pass from here on merges blocks, except in a function with a linalg or a vector
+        // op. See `ExpandStridedMetadataPass` in src/dialect/VxLowering.cpp.
+        passes.push(LINALG_TO_LOOPS.to_string());
+        passes.push("func.func(lower-affine)".to_string());
         passes.push("convert-scf-to-cf".to_string());
-        passes.push("expand-strided-metadata".to_string());
+        passes.push("vx-expand-strided-metadata".to_string());
         // A buffer that does not escape its function and is small enough belongs on the stack,
         // not in a `malloc` nothing frees (#641). The limit is per buffer: a program's tensors
         // run to megabytes and the default stack is 8 MiB, so only the small ones -- array
@@ -2329,7 +2450,7 @@ fn get_optimization_pipeline(
         // Keep in sync with the pipeline in src/codegen/mod.rs.
         passes.push("symbol-dce".to_string());
         passes.push("finalize-memref-to-llvm".to_string());
-        passes.push("convert-vector-to-llvm".to_string());
+        passes.push(VECTOR_TO_LLVM.to_string());
         // A math op with no LLVM intrinsic becomes a libm call, declared as a `func.func`, so
         // both math conversions run before `convert-func-to-llvm`.
         passes.push("convert-func-to-llvm".to_string());
@@ -2477,28 +2598,6 @@ pub fn translate_to_llvm_ir(
         ));
     }
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
-}
-
-/// The LLVM triple and data layout for a declared `arch:`.
-///
-/// Keyed on what a machine model declares rather than on a flag, so the module cannot be
-/// tagged with a target that disagrees with the machine it was admitted against (#342).
-///
-/// `None` for an architecture Vx does not emit code for. That is a real answer rather than a
-/// gap: `applegpu` names hardware reached through CoreML behind the plugin ABI, and a machine
-/// dispatched to rather than compiled for has no triple to give.
-fn arch_triple_and_datalayout(arch: &str) -> Option<(&'static str, &'static str)> {
-    match arch {
-        "x86_64" | "x86-64" | "x86" => Some((
-            "x86_64-unknown-linux-gnu",
-            "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128",
-        )),
-        "aarch64" | "arm64" => Some((
-            "aarch64-unknown-linux-gnu",
-            "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128",
-        )),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
@@ -2692,6 +2791,11 @@ mod tests {
         assert!(
             err.contains("not_written.bin"),
             "error should name the path: {err}"
+        );
+        // A reader who wanted a program learns which action writes one.
+        assert!(
+            err.contains("--action emit-exe"),
+            "error should name the action that writes a program: {err}"
         );
     }
 

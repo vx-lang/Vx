@@ -45,7 +45,7 @@ impl FnEmit<'_> {
         // A tensor value goes in as its descriptor. A rank the field does not have (a rank-0
         // `Tensor<f32>()` for a `[?, ?]` field, which the checker admits) has no descriptor the
         // field can hold, and no pass folds the cast, so the function declines.
-        // An enum's payload slot is plain bytes, so a tensor goes in as the descriptor of its
+        // An enum's payload slot uses integer storage, so a tensor goes in as the descriptor of its
         // own rank.
         let mut descriptor = None;
         let val = match self.mem_of.get(ins.operand2.0 as usize).cloned().flatten() {
@@ -208,7 +208,17 @@ impl FnEmit<'_> {
             Some(Some((_, _, crate::layout::FieldTy::Vector(e, lanes)))) => {
                 Some(VectorTy::new(&e, lanes).ok_or(crate::emitter_gap!())?)
             }
-            _ => None,
+            Some(_) => None,
+            // A struct field of a vector type: the type of the result says so.
+            None => match self
+                .types
+                .get(ins.type_idx.0 as usize)
+                .copied()
+                .and_then(crate::hir::flatten::vector_of_gid)
+            {
+                Some((e, lanes)) => Some(VectorTy::new(&e, lanes).ok_or(crate::emitter_gap!())?),
+                None => None,
+            },
         };
         let load_ty = if pointer {
             "!llvm.ptr".to_string()
@@ -340,6 +350,7 @@ impl FnEmit<'_> {
             }
             None => None,
         };
+        let mut vector_e = None;
         let (et, scalar_e, agg_gid) = if elem_is_ptr {
             ("!llvm.ptr".to_string(), None, None)
         } else if let Some((_, shape)) = self.ctx.tensors.get(&gid) {
@@ -352,6 +363,12 @@ impl FnEmit<'_> {
             )
         } else if let Some(agg) = self.ctx.aggs.get(&gid) {
             (agg.struct_ty.clone(), None, Some(gid))
+        } else if let Some((e, lanes)) = crate::hir::flatten::vector_of_gid(gid) {
+            // A vector element (`&mut <4 x f64>`) is the whole vector.
+            let v = VectorTy::new(&e, lanes).ok_or(crate::emitter_gap!())?;
+            let et = v.to_string();
+            vector_e = Some(v);
+            (et, None, None)
         } else {
             return Err(crate::emitter_gap!());
         };
@@ -397,6 +414,7 @@ impl FnEmit<'_> {
             self.names[idx] = n;
             self.etypes[idx] = scalar_e;
             self.agg_val_of[idx] = agg_gid;
+            self.vec_of[idx] = vector_e;
             // The loaded value is a pointer (`*rr : &i32`): mark it so an outer deref treats it
             // as a `!llvm.ptr` base rather than a scalar. (#278)
             if elem_is_ptr {

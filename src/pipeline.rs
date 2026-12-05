@@ -1286,6 +1286,7 @@ fn harvest_bodies(
                     name: func.name.clone(),
                     params: func.params.iter().map(|(_, t)| t.clone()).collect(),
                     ret_ty: func.return_type.clone(),
+                    exported: func.exported,
                     hir: worker.local_hir_stream,
                     types: worker.local_type_stream,
                 },

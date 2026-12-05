@@ -22,10 +22,11 @@
 //
 // For the boxes, the first line counts the systems with and without a solution. For the free
 // variables, the lines count the answers of all checks. `unsat_with_cut` counts the `unsat`
-// answers whose tree has a cut, which the `unsat` count leaves out.
+// answers whose tree has a cut, which the `unsat` count leaves out. `branches` counts the splits
+// from rows too.
 //
-// EXPECT: boxes: sat=77 unsat=223 bad=0 branches=11 cuts=39 unsat_with_cut=2
-// EXPECT: free, with cuts: sat=1101 unsat=682 unsat_with_cut=9 unknown=0 bad=0
+// EXPECT: boxes: sat=77 unsat=223 bad=0 branches=36 cuts=21 unsat_with_cut=0
+// EXPECT: free, with cuts: sat=1101 unsat=685 unsat_with_cut=6 unknown=0 bad=0
 // EXPECT: free, without cuts: sat=1100 unsat=691 unknown=1 bad=0
 import core::convert;
 import std::algo::sat;

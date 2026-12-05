@@ -1,0 +1,54 @@
+//===- an_outer_reference_hidden_by_a_variable_of_a_block_keeps_its_borrow.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A variable of a block can have the name of an outer variable. What the outer `r` points at
+// stays borrowed after the block: here the outer `r` points into `v`, so `v` cannot change while
+// the outer `r` is used.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+import std::vec;
+
+fn one() -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(5i64);
+  return v;
+}
+
+// The outer `r` points into `v` before the inner `r` hides it.
+fn set_before_the_inner_r(c : bool) -> i64 {
+  let mut v = one();
+  let w = one();
+  let mut r = w.get_ref(0);
+  if c {
+    r = v.get_ref(0);
+    let r = w.get_ref(0);
+    let _x = *r;
+  }
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *r;
+}
+
+// The inner `r` is the value of the `if`, so the outer `r` points into `v`.
+fn the_value_of_the_block(c : bool) -> i64 {
+  let mut v = one();
+  let w = one();
+  let r = if c {
+    let r = v.get_ref(0);
+    r
+  } else {
+    w.get_ref(0)
+  };
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *r;
+}
+
+// CHECK: 2 error(s) emitted
+fn main() -> i32 {
+  return 0;
+}

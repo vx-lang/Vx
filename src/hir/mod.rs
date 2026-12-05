@@ -13,7 +13,6 @@
 use crate::syntax::*;
 
 pub mod borrow_cx;
-pub mod bv_check;
 pub mod check;
 pub mod check_state;
 mod comptime_interpreter;
@@ -29,6 +28,7 @@ pub mod places;
 pub mod provenance;
 pub mod prover;
 pub mod seam;
+pub mod smt_check;
 pub mod solver;
 pub mod stmt;
 pub mod vx_solver;

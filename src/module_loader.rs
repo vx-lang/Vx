@@ -250,12 +250,16 @@ impl ModuleLoader {
         Ok(())
     }
 
-    /// Give each module its package: the `--package` that its import path starts with, `std` or
-    /// the first name of the import path for a module of the standard library, or the empty
-    /// name for a file of the program itself. A module whose file is not known gets none, so a
-    /// `pkg fn` in it is visible only to its own file.
+    /// Give each module its package. The `--package` folder that holds its file comes first, and
+    /// the deepest such folder wins. Next comes the package that its import path names, then the
+    /// library of the standard library that holds the file. A file of the program gets the empty
+    /// name. A file that `vxc` compiles is never in a package by its folder. A module whose file
+    /// is not known gets none, so a `pkg fn` in it is visible only to its own file.
     fn name_packages(&self, programs: &mut [Program]) {
         let canonical = |p: &Path| fs::canonicalize(p).ok();
+        let packages: Vec<(&str, PathBuf)> = (self.packages.iter())
+            .filter_map(|(name, dir)| Some((name.as_str(), canonical(dir)?)))
+            .collect();
         let std_roots: Vec<(PathBuf, bool)> = (self.std_roots.iter())
             .filter_map(|r| Some((canonical(r)?, r.file_name() == Some("std".as_ref()))))
             .collect();
@@ -266,22 +270,38 @@ impl ModuleLoader {
                 program.package = None;
                 continue;
             };
+            let is_root = self.roots.contains(&program.module_path);
+            let in_folder = (packages.iter())
+                .filter(|(_, dir)| !is_root && file.starts_with(dir))
+                .max_by_key(|(_, dir)| dir.components().count());
+            // The import path still counts, for a file that a link in the package folder names.
             let path: Vec<&str> = program.module_path.as_ref().split("::").collect();
             let in_package =
                 path.len() > 1 && self.packages.iter().any(|(name, _)| name == path[0]);
-            let package = if in_package {
-                path[0]
-            } else if let Some((_, is_std)) = std_roots.iter().find(|(r, _)| file.starts_with(r)) {
+            let package = if let Some((name, _)) = in_folder {
+                name.to_string()
+            } else if in_package {
+                path[0].to_string()
+            } else if let Some((root, is_std)) = std_roots.iter().find(|(r, _)| file.starts_with(r))
+            {
                 program.standard_library = true;
-                if *is_std {
-                    "std"
-                } else {
-                    path[0]
-                }
+                Self::library_of(&file, root, *is_std)
             } else {
-                ""
+                String::new()
             };
-            program.package = Some(package.into());
+            program.package = Some(package.as_str().into());
+        }
+    }
+
+    /// The library of `file`, a file under the standard library root `root`: `std` when the
+    /// root is the `std` folder, or else the first folder under the root, as `core` for
+    /// `stdlib/core/ops.vx`. A file directly in the root is in `std`.
+    fn library_of(file: &Path, root: &Path, root_is_std: bool) -> String {
+        let below = file.strip_prefix(root).expect("the root holds the file");
+        let mut folders = below.components();
+        match (root_is_std, folders.next(), folders.next()) {
+            (false, Some(first), Some(_)) => first.as_os_str().to_string_lossy().into_owned(),
+            _ => "std".to_string(),
         }
     }
 
@@ -434,9 +454,12 @@ impl ModuleLoader {
                 return current_path.exists().then_some(current_path);
             }
         }
-        for search_path in self.std_roots.iter().chain(&self.entry_dirs) {
+        // An import that starts with `std` reads the standard library only.
+        let is_std = !path.is_empty() && *path[0] == *"std";
+        let entry_dirs = self.entry_dirs.iter().filter(|_| !is_std);
+        for search_path in self.std_roots.iter().chain(entry_dirs) {
             let mut current_path = search_path.clone();
-            if !path.is_empty() && *path[0] == *"std" {
+            if is_std {
                 for component in &path[1..] {
                     current_path.push(component.as_ref());
                 }

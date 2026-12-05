@@ -223,6 +223,7 @@ fn main() {
     println!("cargo:rerun-if-changed=runtime/vx_device_pool.h");
     println!("cargo:rerun-if-changed=runtime/vx_dispatch_plan.h");
     println!("cargo:rerun-if-changed=runtime/vx_host_call.h");
+    println!("cargo:rerun-if-changed=runtime/vx_declared_gpu.h");
     println!("cargo:rerun-if-changed=include/vx_hardware_runtime.h");
 
     // Check if we're on macOS
