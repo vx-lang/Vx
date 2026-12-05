@@ -89,7 +89,7 @@ fn main() -> i32 {
   // same clauses, so the numbers must match. The rest of the proof above has no line `unsat`.
   // CHECK: {{^}}unsat{{$}}
   // CHECK-NEXT: {{^}}(proof{{$}}
-  // CHECK-NEXT: {{^}}(product 16 {{.*}}{{$}}
+  // CHECK-NEXT: {{^}}({{lemma|product}} 16 {{.*}}{{$}}
   run(&mut s, "(push 1)
 (assert (<= (- 10) x 10))
 (assert (= (* x x) 2))

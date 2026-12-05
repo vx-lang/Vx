@@ -226,6 +226,9 @@ struct Simplex {
   cuts : i64,
   use_cuts : bool,
   use_row_splits : bool,
+  // Whether `check` searches for integer values. Without it, values over the rationals answer
+  // `Sat`.
+  use_integers : bool,
   // The most steps that one `check` may make, or -1 for no limit.
   step_limit : i64,
 }
@@ -280,6 +283,7 @@ impl Simplex {
       cuts : 0i64,
       use_cuts : true,
       use_row_splits : true,
+      use_integers : true,
       step_limit : -1i64,
     };
   }
@@ -504,6 +508,14 @@ impl Simplex {
   /// Each child of such a split that breaks it has no values over the rationals, so it is a leaf.
   pub fn set_row_splits(self : &mut Simplex, allowed : bool) -> void {
     self.use_row_splits = allowed;
+  }
+
+  /// Whether `check` searches for integer values of the integer variables. It does unless this
+  /// turns it off. Then `check` answers `Sat` when values over the rationals exist, and each
+  /// `Unsat` holds over the rationals, so also over the integers. Such a `Sat` does not keep its
+  /// values, so `value` reads those of the last `Sat` with integers.
+  pub fn set_integers(self : &mut Simplex, allowed : bool) -> void {
+    self.use_integers = allowed;
   }
 
   /// The number of pivots in all checks so far.
@@ -814,6 +826,9 @@ impl Simplex {
       Answer::Unknown => {
         return FOUND_UNKNOWN;
       }
+    }
+    if !self.use_integers {
+      return FOUND_SAT;
     }
     // Of the integer variables whose value is not an integer, the one with the smallest range
     // between its bounds, and of those the one with the smallest number. A variable without both
@@ -1302,7 +1317,9 @@ impl Simplex {
         }
       }
       if out < 0 {
-        self.save_model();
+        if self.use_integers {
+          self.save_model();
+        }
         return Answer::Sat;
       }
       if self.step_limit >= 0i64 && self.steps() - start >= self.step_limit {

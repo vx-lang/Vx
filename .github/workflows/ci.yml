@@ -169,7 +169,7 @@ jobs:
       - name: Build
         run: cargo build --release --workspace --verbose
 
-      # The library of the solver written in Vx, which vxc loads when VX_SOLVER is `vx`. A build
+      # The library of the solver written in Vx, which vxc loads unless VX_SOLVER is `z3`. A build
       # script of cargo runs before vxc exists, so this step builds it with the vxc above.
       - name: Build the solver library
         run: scripts/build_solver_library.sh target/release/vxc

@@ -54,6 +54,10 @@ struct ReborrowPlan {
     /// (arg index, base) for each raw pointer passed by value. It borrows nothing; the result
     /// holds what it holds.
     ptr_args: Vec<(usize, String)>,
+    /// (arg index, base) for each argument whose parameter type names a type parameter that the
+    /// result type names too: `t` of `fn vid<T>(t : T) -> T`. When the argument can hold a
+    /// reference, the result can be it.
+    generic_args: Vec<(usize, String)>,
     /// The callee is an `extern`, whose body the checker cannot see.
     is_extern: bool,
 }
@@ -538,6 +542,11 @@ impl<'a> TypeChecker<'a> {
         let mut borrowed_before = std::collections::HashSet::new();
         let mut held_args = Vec::new();
         let mut ptr_args = Vec::new();
+        let mut generic_args = Vec::new();
+        let ret_params = callee_sig
+            .as_ref()
+            .map(|(_, ret)| ret.generic_params())
+            .unwrap_or_default();
         let is_extern = self
             .env
             .externs
@@ -590,6 +599,11 @@ impl<'a> TypeChecker<'a> {
                             held_args.push((i, id.name.to_string()));
                         }
                     }
+                    Some(pty) if pty.generic_params().iter().any(|p| ret_params.contains(p)) => {
+                        if let Some((base, _)) = Self::arg_reborrow_base(arg) {
+                            generic_args.push((i, base));
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -607,6 +621,7 @@ impl<'a> TypeChecker<'a> {
             borrowed_before,
             held_args,
             ptr_args,
+            generic_args,
             is_extern,
         }
     }
@@ -896,6 +911,17 @@ impl<'a> TypeChecker<'a> {
                 "an extern's result must hold what each of its pointer arguments holds"
             );
             if holds(*i) {
+                if let Some(target) = self.current_assignment_target.clone() {
+                    let base_depth = self.holder_scope_depth(base);
+                    self.borrow
+                        .copy_borrows_through(base, base_depth, &target.name, target.depth);
+                }
+            }
+        }
+        // `let g = vid(f)` with `fn vid<T>(t : T) -> T`: when `f` is a reference or a closure
+        // that holds one, `g` can be `f`, so it holds what `f` holds.
+        for (i, base) in &plan.generic_args {
+            if self.type_can_hold_reference(&arg_types[*i]) {
                 if let Some(target) = self.current_assignment_target.clone() {
                     let base_depth = self.holder_scope_depth(base);
                     self.borrow
@@ -2428,10 +2454,15 @@ impl<'a> TypeChecker<'a> {
                 self.report_comptime_loop_limit(&loop_span);
                 return;
             }
+            if observed.call_limit_reached {
+                self.report_comptime_call_limit(span);
+                return;
+            }
         }
         let folded = (observed.escaping_write.is_none()
             && observed.check_problems.is_empty()
             && !observed.call_depth_exceeded
+            && !observed.call_limit_reached
             && !outcome.requires_refusal
             && outcome.support.is_supported())
         .then_some(outcome.value.concrete.as_ref())
@@ -3296,6 +3327,7 @@ impl<'a> TypeChecker<'a> {
                     | ElementType::U32
                     | ElementType::U64
                     | ElementType::U128
+                    | ElementType::U256
             ),
             Type::Tensor(e, _, _) => matches!(
                 e,

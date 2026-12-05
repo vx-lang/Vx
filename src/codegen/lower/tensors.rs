@@ -111,15 +111,21 @@ fn lower_spawn_region<'c>(
     let spirv = gen.in_spirv_region();
     let mut outer_slots = Vec::new();
     if spirv || is_device {
-        let params: Vec<_> = gen
+        use melior::ir::r#type::{MemRefType, ShapedTypeLike, TypeLike};
+        // `gen.env` is a hash map, so its order changes from run to run. Sort the parameters by
+        // their position, so that the loads come out in the same order on every run.
+        let mut params: Vec<_> = gen
             .env
             .iter()
-            .filter(|(_, (v, t))| {
-                melior::ir::ValueLike::is_block_argument(v)
-                    && t.to_string().starts_with("memref<memref<")
+            .filter_map(|(name, (v, t))| {
+                let arg = melior::ir::block::BlockArgument::try_from(*v).ok()?;
+                let slot = MemRefType::try_from(*t).ok()?;
+                (slot.rank() == 0 && slot.element().is_mem_ref())
+                    .then(|| (arg.argument_number(), name.clone(), (*v, *t)))
             })
-            .map(|(name, entry)| (name.clone(), *entry))
             .collect();
+        params.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        let params = params.into_iter().map(|(_, name, entry)| (name, entry));
         for (name, (slot, slot_ty)) in params {
             let slot_memref = melior::ir::r#type::MemRefType::try_from(slot_ty)
                 .map_err(|_| LowerError::from(format!("not a memref: {slot_ty}")))?;
@@ -425,17 +431,10 @@ impl<'c> LowerToMelior<'c> for syntax::TransferExpr {
             .map_or(0, |ty| crate::arch::source_topology_id(&ty));
 
         use melior::ir::operation::OperationLike;
-        let mut target_ty = src_ty;
-        let src_ty_str = src_ty.to_string();
-        if src_ty_str.starts_with("memref<") && src_ty_str.ends_with(">") {
-            let inner_str = if src_ty_str.contains(", ") {
-                src_ty_str[7..src_ty_str.rfind(", ").unwrap()].to_string()
-            } else {
-                src_ty_str[7..src_ty_str.len() - 1].to_string()
-            };
-            let target_ty_str = format!("memref<{}>", inner_str);
-            target_ty = Type::parse(gen.context, &target_ty_str).unwrap_or(src_ty);
-        }
+        // The source's type in the default memory space.
+        let mut target_ty = crate::codegen::generator::memory_space(src_ty)
+            .and(crate::codegen::generator::memref_in_space(src_ty, None))
+            .unwrap_or(src_ty);
         // The result is the placed TILE, and the tile's shape is a static fact of the
         // AST type even though this path's memrefs are dynamically shaped (`?x?`). A
         // static result type is what makes the SMEM alloca static downstream, and a
@@ -855,10 +854,7 @@ impl<'c> LowerToMelior<'c> for VjpExpr {
         let (c_val, _, current_b) = gen.generate_expr(cotangent, current_b)?;
 
         // Multiply grad by cotangent
-        let is_float = ret_ty.to_string().contains("f32")
-            || ret_ty.to_string().contains("f64")
-            || ret_ty.to_string().contains("f16")
-            || ret_ty.to_string().contains("bf16");
+        let is_float = super::expr::is_float_arith(ret_ty);
         let op_name = if is_float { "arith.mulf" } else { "arith.muli" };
         let mul_op = OperationBuilder::new(op_name, gen.loc())
             .add_operands(&[grad_val, c_val])

@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use num_bigint::BigInt;
 use num_integer::Integer;
 use num_traits::{One, Signed, Zero};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::hir::farkas;
 use crate::hir::lrat;
@@ -822,9 +822,10 @@ impl Query {
             self.conjuncts(a, &mut conjuncts);
         }
         let mut fixed: Vec<Option<Vec<i32>>> = vec![None; self.names.len()];
+        let mut defs: Vec<Option<usize>> = vec![None; self.names.len()];
         let fixes: Vec<bool> = conjuncts
             .iter()
-            .map(|&c| self.try_fix(c, &mut fixed))
+            .map(|&c| self.try_fix(c, &mut fixed) || self.try_define(c, &mut defs))
             .collect();
         let mut b = Blaster {
             clauses: vec![vec![TRUE]],
@@ -833,6 +834,7 @@ impl Query {
             xors: FxHashMap::default(),
             memo: vec![None; self.terms.len()],
             fixed,
+            defs,
             name_var: vec![None; self.names.len()],
             sums: vec![None; self.terms.len()],
             lia: Vec::new(),
@@ -906,6 +908,48 @@ impl Query {
         }
         fixed[name] = Some(value);
         true
+    }
+
+    /// Whether conjunct `t` defines an Int name, by the rules at the top of stdlib/std/algo/smt.vx:
+    /// `(= x t)` or `(= t x)`, `x` first, with a name `x` that has no definition yet, and a term `t`
+    /// that does not mention `x`, also through the definitions of the names in `t`.
+    fn try_define(&self, t: usize, defs: &mut [Option<usize>]) -> bool {
+        let term = &self.terms[t];
+        if term.op != Op::Eq || self.width(term.args[0]) != INT {
+            return false;
+        }
+        let (a, b) = (term.args[0], term.args[1]);
+        self.define(a, b, defs) || self.define(b, a, defs)
+    }
+
+    /// Defines the name of term `name` as the term `t`, when it has no definition yet and `t` does
+    /// not mention it.
+    fn define(&self, name: usize, t: usize, defs: &mut [Option<usize>]) -> bool {
+        let Op::Name(n) = self.terms[name].op else {
+            return false;
+        };
+        if defs[n].is_some() || self.mentions(t, n, defs) {
+            return false;
+        }
+        defs[n] = Some(t);
+        true
+    }
+
+    /// Whether term `t` mentions the name `n`, also through the definitions `defs`.
+    fn mentions(&self, t: usize, n: usize, defs: &[Option<usize>]) -> bool {
+        let mut seen = FxHashSet::default();
+        let mut stack = vec![t];
+        while let Some(u) = stack.pop() {
+            if !seen.insert(u) {
+                continue;
+            }
+            match self.terms[u].op {
+                Op::Name(m) if m == n => return true,
+                Op::Name(m) => stack.extend(defs[m]),
+                _ => stack.extend(&self.terms[u].args),
+            }
+        }
+        false
     }
 
     /// Whether each assertion holds with the values `model`. Each name of the assertions needs a
@@ -1138,6 +1182,8 @@ struct Blaster {
     fixed: Vec<Option<Vec<i32>>>,
     /// The variable of the simplex of each Int name, once the translation meets it.
     name_var: Vec<Option<usize>>,
+    /// The term that defines each Int name, or None. A defined name has the sum of its term.
+    defs: Vec<Option<usize>>,
     /// The sum of each Int term, once the translation meets it.
     sums: Vec<Option<Sum>>,
     /// The variables of the simplex, from 0: None for an integer variable, else the terms of a
@@ -1162,8 +1208,8 @@ struct Blaster {
 
 /// A sum of integer variables of the simplex plus a constant. The variables are in order, and no
 /// coefficient is 0.
-/// The order of `Ord` is the order of the two sums of a product: the terms one by one, a sum that
-/// is the start of the other first, and then the constants.
+/// The order of `Ord` is the order of the two sums in the key of a product: the terms one by one, a
+/// sum that is the start of the other first, and then the constants.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct Sum {
     terms: Vec<(usize, BigInt)>,
@@ -1366,17 +1412,15 @@ impl Blaster {
                 terms: Vec::new(),
                 constant: c.clone(),
             },
-            Op::Name(i) => {
-                let v = match self.name_var[*i] {
-                    Some(v) => v,
-                    None => {
-                        let v = self.new_int_var();
-                        self.name_var[*i] = Some(v);
-                        v
-                    }
-                };
-                var_sum(v)
-            }
+            Op::Name(i) => match (self.defs[*i], self.name_var[*i]) {
+                (Some(d), _) => self.linear(q, d),
+                (None, Some(v)) => var_sum(v),
+                (None, None) => {
+                    let v = self.new_int_var();
+                    self.name_var[*i] = Some(v);
+                    var_sum(v)
+                }
+            },
             Op::Add => {
                 let a = self.linear(q, term.args[0]);
                 let b = self.linear(q, term.args[1]);
@@ -1455,20 +1499,36 @@ impl Blaster {
         self.clauses.push(vec![-below]);
         let negative = self.le_literal(&var_sum(r), &minus_one);
         self.clauses.push(vec![-negative]);
-        let small = self.le_literal(&var_sum(r), &(k.abs() - &one));
+        let most = k.abs() - &one;
+        let small = self.le_literal(&var_sum(r), &most);
         self.clauses.push(vec![small]);
+        // `q` is 0 when `t` is from 0 to `|k| - 1`.
+        let below_zero = self.le_literal(a, &minus_one);
+        let in_range = self.le_literal(a, &most);
+        let q_most = self.le_literal(&var_sum(q), &BigInt::zero());
+        self.clauses.push(vec![below_zero, -in_range, q_most]);
+        let q_below = self.le_literal(&var_sum(q), &minus_one);
+        self.clauses.push(vec![below_zero, -in_range, -q_below]);
         q
     }
 
-    /// The variable `p` of the product of the sums `x` and `y`, as `Session::product` makes it.
-    fn product(&mut self, x: Sum, y: Sum) -> usize {
-        let key = if y < x { (y, x) } else { (x, y) };
+    /// The variable `p` of the product of the sums `a` and `b`, as `Session::product` makes it. A
+    /// new product keeps `a` and `b` in this order.
+    fn product(&mut self, a: Sum, b: Sum) -> usize {
+        let swap = b < a;
+        let key = if swap { (b, a) } else { (a, b) };
         if let Some(&p) = self.products.get(&key) {
             return p;
         }
         let p = self.new_int_var();
         self.products.insert(key.clone(), p);
-        self.product_of.insert(p, key);
+        let (first, second) = key;
+        let sums = if swap {
+            (second, first)
+        } else {
+            (first, second)
+        };
+        self.product_of.insert(p, sums);
         p
     }
 
@@ -2691,19 +2751,44 @@ mod tests {
                            (assert (= (mod x 3) (ite p 1 2)))\n(assert (= (mod x 3) 0))\n";
 
     const MOD_ITE_PROOF: &str = "\
-(lemma 18 11 -13 7
- (leaf (1 -11) (1 13) (1 -7)))
-(lemma 19 11 -13 8
- (leaf (1 -11) (1 13) (1 -8)))
-20 -11 0 13 10 0
-21 10 0 13 11 0
-22 14 -13 0 4 16 0
-23 13 0 17 15 0
-24 7 0 20 23 18 0
-25 6 0 24 9 0
-26 -8 0 25 7 0
-27 0 20 23 26 19 0
+(lemma 20 15 -17 11
+ (leaf (1 -15) (1 17) (1 -11)))
+(lemma 21 15 -17 12
+ (leaf (1 -15) (1 17) (1 -12)))
+22 -15 0 15 12 0
+23 14 0 15 13 0
+24 18 -17 0 4 18 0
+25 17 0 19 17 0
+26 11 0 22 25 20 0
+27 10 0 26 11 0
+28 -12 0 27 9 0
+29 0 22 25 28 21 0
 ";
+
+    #[test]
+    fn a_defined_name_gives_the_clauses_and_the_variables_of_its_term() {
+        let translate = |asserts: &str| {
+            let text = format!("(declare-const x Int)\n(declare-const y Int)\n{asserts}");
+            let b = Query::parse(&text).unwrap().translate();
+            (b.clauses, b.lia)
+        };
+        // `(= x (+ y 1))` defines `x`, so it adds no clause, and `x` has no variable.
+        assert_eq!(
+            translate("(assert (= x (+ y 1)))\n(assert (<= x 3))\n"),
+            translate("(assert (<= (+ y 1) 3))\n")
+        );
+        // `(= y (- x 1))` would define `y` with a term that mentions `y` through `x`, so it stays
+        // an assertion.
+        assert_eq!(
+            translate("(assert (= x (+ y 1)))\n(assert (= y (- x 1)))\n(assert (<= x 3))\n"),
+            translate("(assert (= y (- (+ y 1) 1)))\n(assert (<= (+ y 1) 3))\n")
+        );
+        // `(= (+ y 1) x)` defines `x` too. A second equality of `x` stays an assertion.
+        assert_eq!(
+            translate("(assert (= (+ y 1) x))\n(assert (= x (* 2 y)))\n(assert (<= x 3))\n"),
+            translate("(assert (= (+ y 1) (* 2 y)))\n(assert (<= (+ y 1) 3))\n")
+        );
+    }
 
     #[test]
     fn the_integer_clauses_follow_the_rules_of_std_algo_smt() {
@@ -2732,11 +2817,12 @@ mod tests {
             vec![None, None, Some(vec![(0, big(3)), (1, big(5))])]
         );
         // `(mod x 3)` adds `q` and `r`, and four unit clauses: the atoms `x - 3q - r <= 0` (2),
-        // `x - 3q - r <= -1` (3), `r <= -1` (4) and `r <= 2` (5). `(ite p 1 2)` adds `v`, after
-        // `p` gets the variable 6. Its clauses use the atoms `v <= 1` (7), `v <= 0` (8) and
-        // `v <= 2` (9). `=` is the AND gate 12 of `r - v <= 0` (10) and `r - v <= -1` (11). The
-        // second `(mod x 3)` has the same `q` and `r`, and `r = 0` is the AND gate 14 of the new
-        // atom `r <= 0` (13) and `r <= -1`.
+        // `x - 3q - r <= -1` (3), `r <= -1` (4) and `r <= 2` (5). Then `q` is 0 when `x` is from 0
+        // to 2: the atoms `x <= -1` (6), `x <= 2` (7), `q <= 0` (8) and `q <= -1` (9). `(ite p 1
+        // 2)` adds `v`, after `p` gets the variable 10. Its clauses use the atoms `v <= 1` (11),
+        // `v <= 0` (12) and `v <= 2` (13). `=` is the AND gate 16 of `r - v <= 0` (14) and
+        // `r - v <= -1` (15). The second `(mod x 3)` has the same `q` and `r`, and no more
+        // clauses. `r = 0` is the AND gate 18 of the new atom `r <= 0` (17) and `r <= -1`.
         assert_eq!(
             Query::parse(MOD_ITE).unwrap().clauses(),
             vec![
@@ -2745,18 +2831,20 @@ mod tests {
                 vec![-3],
                 vec![-4],
                 vec![5],
-                vec![-6, 7],
-                vec![-6, -8],
-                vec![6, 9],
-                vec![6, -7],
-                vec![-12, -11],
-                vec![-12, 10],
-                vec![12, 11, -10],
-                vec![12],
-                vec![-14, -4],
-                vec![-14, 13],
-                vec![14, 4, -13],
-                vec![14]
+                vec![6, -7, 8],
+                vec![6, -7, -9],
+                vec![-10, 11],
+                vec![-10, -12],
+                vec![10, 13],
+                vec![10, -11],
+                vec![-16, -15],
+                vec![-16, 14],
+                vec![16, 15, -14],
+                vec![16],
+                vec![-18, -4],
+                vec![-18, 17],
+                vec![18, 4, -17],
+                vec![18]
             ]
         );
         // `2x <= 5` is `x <= 2` after the division by the GCD 2, and `6 <= 4x` is `-x <= -2`,
@@ -2772,9 +2860,9 @@ mod tests {
         );
         // An `ite` takes the literal of its condition before the sums of its branches. So `y` is
         // variable 0 of the simplex, and `y <= 0` is the Boolean variable 2. Then `(mod x 2)` adds
-        // `x`, `q`, `r` and the row `x - 2q - r`, with the atoms 3 to 6. `v` is variable 5. Its
-        // clauses use the row `r - v`, variable 6, as `v - r <= 0` is the negation of
-        // `r - v <= -1` (7).
+        // `x`, `q`, `r` and the row `x - 2q - r`, with the atoms 3 to 6, and the atoms 7 to 10 of
+        // `q = 0` when `x` is 0 or 1. `v` is variable 5. Its clauses use the row `r - v`, variable
+        // 6, as `v - r <= 0` is the negation of `r - v <= -1` (11).
         let q = Query::parse(
             "(declare-const x Int)\n(declare-const y Int)\n\
              (assert (= (ite (<= y 0) (mod x 2) 0) 1))\n",
@@ -2788,14 +2876,16 @@ mod tests {
                 vec![-4],
                 vec![-5],
                 vec![6],
-                vec![-2, -7],
-                vec![-2, 8],
-                vec![2, 9],
-                vec![2, -10],
-                vec![-12, -9],
-                vec![-12, 11],
-                vec![12, 9, -11],
-                vec![12]
+                vec![7, -8, 9],
+                vec![7, -8, -10],
+                vec![-2, -11],
+                vec![-2, 12],
+                vec![2, 13],
+                vec![2, -14],
+                vec![-16, -13],
+                vec![-16, 15],
+                vec![16, 13, -15],
+                vec![16]
             ]
         );
         assert_eq!(
@@ -3103,6 +3193,33 @@ mod tests {
         );
     }
 
+    /// The proof of std::algo::smt for `PRODUCT` with `(* y x)`. The product keeps `y` as its first
+    /// sum, so atom 5 is `y <= -1`, and lemma 9, form 3 at (0, 0), is `(y <= -1) (x >= 1) (p <= 0)`.
+    const PRODUCT_Y_X_PROOF: &str = "(product 5 5 6 -7\n (tangent 2 0 0 1))\n\
+                                     (product 6 3 2 8\n (tangent 2 1 1 1))\n\
+                                     (product 7 -3 -2 -7\n (tangent 2 0 0 2))\n\
+                                     (product 8 -9 -10 8\n (tangent 2 1 1 2))\n\
+                                     (product 9 5 -2 4\n (tangent 2 0 0 3))\n\
+                                     (product 10 3 -10 -11\n (tangent 2 1 1 3))\n\
+                                     (product 11 -3 6 4\n (tangent 2 0 0 4))\n\
+                                     (product 12 -9 2 -11\n (tangent 2 1 1 4))\n\
+                                     (lemma 13 -8 10 9 -4\n (leaf (1 8) (1 -10) (1 -9) (1 4)))\n\
+                                     (lemma 14 -8 2 9 -4\n (leaf (1 8) (1 -2) (1 -9) (1 4)))\n\
+                                     (lemma 15 -8 2 3 -4\n (leaf (1 8) (1 -2) (1 -3) (1 4)))\n\
+                                     16 8 0 3 2 6 0\n\
+                                     17 -10 -11 0 3 10 0\n\
+                                     18 -9 -11 0 2 12 0\n\
+                                     19 10 9 0 16 4 13 0\n\
+                                     20 9 0 16 2 4 14 0\n\
+                                     21 -11 0 20 18 0\n\
+                                     22 0 16 2 3 4 15 0\n";
+
+    #[test]
+    fn a_product_keeps_its_sums_in_the_order_of_the_query() {
+        let query = PRODUCT.replace("(* x y)", "(* y x)");
+        assert_eq!(check_unsat(&query, PRODUCT_Y_X_PROOF), Ok(()));
+    }
+
     #[test]
     fn the_lrat_steps_need_the_lemmas() {
         // Without the lemma, step 13 names clause 10, which does not exist.
@@ -3116,7 +3233,7 @@ mod tests {
         );
         // The LRAT steps of MOD_ITE need its second lemma too.
         let one_lemma =
-            MOD_ITE_PROOF.replace("(lemma 19 11 -13 8\n (leaf (1 -11) (1 13) (1 -8)))\n", "");
+            MOD_ITE_PROOF.replace("(lemma 21 15 -17 12\n (leaf (1 -15) (1 17) (1 -12)))\n", "");
         assert!(matches!(
             check_unsat(MOD_ITE, &one_lemma),
             Err(Rejected::Proof(_))
