@@ -135,7 +135,7 @@ machine file describes the Intel Arc A770: 16 GiB of GDDR6, a 16 MiB L2 cache, 6
 memory, and 32-lane subgroups:</p>
 
 <figure>
-<svg class="diagram" viewBox="0 0 440 376" role="img" aria-label="An Intel Arc A770 node as fleet/arc-a770.vx describes it. Host DRAM joins the card over PCIe 4.0 x16 at 31.5 GB/s each way. Inside the GPU, 16 GiB of GDDR6 HBM holds 16 MiB of L2 cache, which feeds 64 KiB workgroup shared memories for blocks of 32-lane subgroups. f64 is absent from dtypes and fails with E6026.">
+<svg class="diagram" viewBox="0 0 440 376" role="img" aria-label="An Intel Arc A770 node as fleet/arc-a770.vx describes it. Host DRAM joins the card over PCIe 4.0 x16 at 31.5 GB/s each way. Inside the GPU, 16 GiB of GDDR6 HBM holds 16 MiB of L2 cache. The L2 cache feeds 64 KiB workgroup shared memories for blocks of 32-lane subgroups. f64 is absent from dtypes and fails with E6026.">
   <defs>
     <marker id="fig1-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="d-head" d="M0 0L10 5L0 10z"/></marker>
   </defs>
@@ -331,7 +331,7 @@ slots, <code>memref.reinterpret_cast</code> row views, and tiles in shared memor
 
 <figure>
 <div class="fig-panels">
-<svg class="diagram" viewBox="0 0 400 296" role="img" aria-label="Without flattening, memref lowers to a 5-field LLVM struct whose pointer fields get i8* while the kernel stores float*, so spirv-val rejects the module.">
+<svg class="diagram" viewBox="0 0 400 296" role="img" aria-label="Without flattening, memref lowers to a 5-field LLVM struct. Its pointer fields get i8*, but the kernel stores float*, so spirv-val rejects the module.">
   <defs><marker id="fig3-arrow-l" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="d-head" d="M0 0L10 5L0 10z"/></marker></defs>
   <text class="d-title" x="200" y="18" text-anchor="middle">Memref struct</text>
   <rect class="d-box" x="64" y="30" width="272" height="34" rx="4"/>
@@ -357,7 +357,7 @@ slots, <code>memref.reinterpret_cast</code> row views, and tiles in shared memor
   <text class="d-danger" x="200" y="254" text-anchor="middle">OpCompositeInsert mismatches types</text>
   <text class="d-danger" x="200" y="274" text-anchor="middle">spirv-val rejects the module</text>
 </svg>
-<svg class="diagram" viewBox="0 0 400 296" role="img" aria-label="With SpirvKernelArgs, memref expands to 7 flat arguments matching the host launch ABI, with i64 index math and typed float* GEP, so spirv-val accepts the module.">
+<svg class="diagram" viewBox="0 0 400 296" role="img" aria-label="With SpirvKernelArgs, memref expands to 7 flat arguments that match the host launch ABI. Index math is in i64, and the GEP has the type float*, so spirv-val accepts the module.">
   <defs><marker id="fig3-arrow-r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="d-head" d="M0 0L10 5L0 10z"/></marker></defs>
   <text class="d-title" x="200" y="18" text-anchor="middle">SpirvKernelArgs</text>
   <rect class="d-box" x="64" y="30" width="272" height="34" rx="4"/>
@@ -461,8 +461,11 @@ backend on both forms shows the difference:</p>
       OpStore %flag %one Aligned 4          // plain store: no scope, no Release
 
 // after: atomicrmw or 0 + atomicrmw xchg
-%20 = OpAtomicOr %uint %flag %dev %acq %zero
-%21 = OpAtomicExchange %uint %flag %dev %rel %one</code></pre>
+%20 = OpAtomicOr %uint %flag %crossdevice %acq %zero
+%21 = OpAtomicExchange %uint %flag %crossdevice %rel %one</code></pre>
+
+<p>The rewrite keeps the scope of each atomic. Vx's atomics name no scope, so both instructions
+get LLVM's default scope, which the SPIR-V backend writes as <code>CrossDevice</code>.</p>
 
 <p><strong>2. Narrow integers kept dirty upper bits &mdash; even in <code>f32</code>
 kernels.</strong> SPIR-V has no 4-bit integer type. LLVM 22's SPIR-V backend holds an
@@ -491,8 +494,12 @@ wrong columns.</p>
 <p><code>vxc</code> now runs the SPIR-V target machine with LLVM's codegen optimizations off,
 leaving optimization to the GPU driver. Before serialization, <code>computeInBytes</code> widens
 every 2-to-7-bit integer operation to 8 bits with explicit masks and sign shifts
-(<a href="https://github.com/vx-lang/Vx/pull/3604">#3604</a>). On PoCL, 24 of 39 <code>i4</code>
-and <code>u4</code> test programs gave wrong answers before this pass. All 39 match the CPU now.</p>
+(<a href="https://github.com/vx-lang/Vx/pull/3604">#3604</a>). For that change, a check on PoCL ran
+39 small programs, one for each operation on <code>i4</code> and <code>u4</code>. Before the pass,
+24 of them gave wrong answers. Now all 39 match the CPU. The test suite keeps one program for
+this, <code>tests/backend/pass/spirv_device_image_four_bit_integers.vx</code>. It compares
+<code>i4</code> values, converts them to <code>i32</code>, and adds <code>u4</code> values so that
+the sum wraps.</p>
 
 <p><strong>3. A static map in LLVM 22 gave later kernels duplicate SPIR-V ids.</strong>
 <code>vxc</code> compiles each kernel in a SPIR-V module of its own. That keeps one kernel's shared
@@ -552,7 +559,7 @@ only when the program dispatches to a device. It also exports only the kernel en
 SPIR-V specification. They cannot check whether the image computes the right numbers.</p>
 
 <figure>
-<svg class="diagram" viewBox="0 0 460 244" role="img" aria-label="Differential testing of SPIR-V images. One compiled Vx program holds both a host copy and a SPIR-V image. Its output on the host CPU is compared word for word against PoCL on any CPU and against Level Zero plus oneMKL on an Intel Arc A770.">
+<svg class="diagram" viewBox="0 0 460 244" role="img" aria-label="Differential testing of SPIR-V images. One compiled Vx program holds both a host copy and a SPIR-V image. The test compares its output on the host CPU word for word with PoCL on any CPU. On an Intel Arc A770, the test also compares that output with Level Zero plus oneMKL.">
   <defs>
     <marker id="fig4-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="d-head" d="M0 0L10 5L0 10z"/></marker>
   </defs>
@@ -587,7 +594,7 @@ SPIR-V specification. They cannot check whether the image computes the right num
   <text class="d-small" x="400" y="124" text-anchor="middle">exact ints</text>
   <text class="d-small d-mono" x="400" y="142" text-anchor="middle">&lt;= 1e-6 f32</text>
 
-  <text class="d-small" x="230" y="228" text-anchor="middle">0 SPIR-V kernels may run their host copy</text>
+  <text class="d-small" x="230" y="228" text-anchor="middle">On PoCL, no kernel with an image may run its host copy</text>
 </svg>
 <figcaption>Differential execution. Any machine with PoCL checks the middle path against the host
 path. An Intel Arc machine checks the bottom path against the host path too.</figcaption>
@@ -595,15 +602,18 @@ path. An Intel Arc machine checks the bottom path against the host path too.</fi
 
 <p>On the Arc A770, <code>scripts/tools/vx_xpu_conformance.sh</code> runs the same compiled Vx
 binaries against <code>libvx_xpu_dispatch</code> on the GPU and <code>libvx_x86_dispatch</code> on
-the CPU. It checks all 14 element types of <code>fleet/arc-a770.vx</code>, reductions, strided
-transposes, and passing and failing <code>assert</code>s. It also checks 1024&times;1024 and
+the CPU. It checks 13 of the 14 element types of <code>fleet/arc-a770.vx</code> (all but
+<code>bf16</code>), reductions, strided transposes, and passing and failing <code>assert</code>s.
+In the run of the whole elementwise program, every kernel must report that it ran from its own
+image. It also checks 1024&times;1024 and
 8192&times;8192 matrix products through oneMKL, plus eight threads dispatching at once under
 ThreadSanitizer. More cases check the library's own decisions. For example, two libraries name
 their kernel <code>vx_npu_kernel_0</code>, and each call must reach its own kernel.</p>
 
 <p>A second tool, <code>scripts/tools/vx_spirv_run_image.cpp</code>, breaks a launch on purpose. It
-flips a byte in a stride constant, moves a tensor's base pointer, and passes the wrong parameter
-count. Each break must make the check fail. Level Zero does not check how many parameters a caller
+flips a byte in a stride constant, moves a tensor's base pointer, passes the wrong parameter
+count, and gives the image a wrong <code>format=</code> string. Each break must make the check
+fail. Level Zero does not check how many parameters a caller
 sets before a launch. So the runtime walks the SPIR-V words of each new image once and counts its
 <code>OpFunctionParameter</code> instructions.</p>
 
