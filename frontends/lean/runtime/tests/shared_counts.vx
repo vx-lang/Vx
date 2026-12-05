@@ -13,7 +13,9 @@
 //   same address. An allocation counter can.
 // - `take_unique` and `try_unique` with two owners,
 // - a value that is never freed (count 0),
-// - four tasks that each clone and drop the value 1000 times, and a last drop in another task,
+// - four tasks that each clone and drop the value 1000 times, and a last drop in another task.
+//   The count ends right. This does not show that the operations are atomic: plain operations
+//   rarely lose an update in so short a run, so they would most likely pass too.
 // - `Unique::into_value`, and a `Shared` inside a `Shared`.
 import core::option;
 import core::ptr;

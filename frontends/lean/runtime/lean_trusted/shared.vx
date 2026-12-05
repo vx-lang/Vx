@@ -36,6 +36,10 @@ import std::alloc;
 struct Shared<T> {
   block : *mut i64,
   value : PhantomData<T>,
+
+  // Only this file can build a `Shared`. Other code could copy `block` into a second owner and
+  // leave the count at 1.
+  invariant true,
 }
 
 /// The value of a `Shared<T>` whose count was 1. Only its owner can reach the value, so it can
@@ -43,6 +47,9 @@ struct Shared<T> {
 struct Unique<T> {
   block : *mut i64,
   value : PhantomData<T>,
+
+  // Only this file can build a `Unique`, for the same reason.
+  invariant true,
 }
 
 // Each owner gives `&T` to the task that holds it, and the last drop can be in any task, as with
@@ -79,6 +86,8 @@ fn shared_value<T>(block : *mut i64) -> *mut T {
 
 /// A new block that holds `v`, with the count `count`.
 fn shared_alloc<T>(v : T, count : i64) -> *mut i64 {
+  // The value starts at byte 16 of a block aligned to 16, so it needs an alignment of 16 or less.
+  assert(heap_align<T>() == 16, "Shared: the value needs an alignment of more than 16 bytes");
   let block : *mut i64 = alloc(shared_value_offset() + sizeof<T>(), 16);
   if is_null_mut(block) {
     panic("Shared: out of memory");

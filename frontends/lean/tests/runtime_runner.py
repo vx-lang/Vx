@@ -18,8 +18,12 @@ checks its standard output in one of two ways:
   code must be 0, or the number of a `// EXIT: ` line. A negative number is the signal that
   stopped the program: a Vx `panic` gives -6 (SIGABRT).
 
-It also runs `vxc --audit` on each test. The audit must list trusted code in the frontend only in
-`lean_trusted`.
+A test with `// ERROR: ` lines must not compile. The output of vxc must contain the text of each
+`// ERROR: ` line.
+
+It also runs `vxc --audit` on each test that compiles. The audit must list trusted code in the
+frontend only in `lean_trusted`. When the test imports `lean_trusted`, directly or through a
+module of `lean_core`, the audit must list at least one line in `lean_trusted`.
 
 The runner writes the programs to `frontends/lean/tests/out/runtime/`. It exits with 1 when a test
 fails.
@@ -30,6 +34,7 @@ SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 """
 
 import argparse
+import functools
 import os
 import re
 import subprocess
@@ -49,6 +54,8 @@ RUN_SECONDS = 120
 
 EXPECT = re.compile(r"^// EXPECT: ?(.*)$")
 EXIT = re.compile(r"^// EXIT: (-?\d+)$")
+ERROR = re.compile(r"^// ERROR: (.*)$")
+IMPORT = re.compile(r"^import (lean_core|lean_trusted)::(\w+);", re.MULTILINE)
 # A line of the audit: the file, the line and the column of one trusted fact.
 AUDIT_LINE = re.compile(r"^(\S+):\d+:\d+: ")
 
@@ -67,8 +74,10 @@ def step(what, args, cwd=None):
 
 def run_program(program):
     """Run a program. Answers its standard output, its standard error and its exit code."""
+    # A Lean program that panics prints a backtrace to stderr, and the Vx program does not.
+    env = dict(os.environ, LEAN_BACKTRACE="0")
     try:
-        done = subprocess.run([str(program)], capture_output=True, timeout=RUN_SECONDS)
+        done = subprocess.run([str(program)], capture_output=True, timeout=RUN_SECONDS, env=env)
     except subprocess.TimeoutExpired:
         raise Failure(f"{program} ran longer than {RUN_SECONDS} seconds")
     return done.stdout, done.stderr, done.returncode
@@ -82,6 +91,7 @@ def package_args():
     ]
 
 
+@functools.cache
 def has_emit_exe(vxc):
     """Whether this vxc can link a program itself (`--action emit-exe`)."""
     done = subprocess.run([str(vxc), "--help"], capture_output=True, text=True)
@@ -93,11 +103,17 @@ def shared_library(name):
     return f"lib{name}{'.dylib' if sys.platform == 'darwin' else '.so'}"
 
 
+@functools.cache
+def llvm_libdir():
+    """The directory of the LLVM and MLIR libraries."""
+    llvm_config = os.environ.get("LLVM_CONFIG_PATH", "llvm-config")
+    return step("llvm-config --libdir", [llvm_config, "--libdir"]).strip()
+
+
 def link(vxc, obj, program):
     """Link an object file from `vxc --action emit-obj` with the libraries that `run-jit` links.
     It is the link step of vxlc (`linkObject` in Vxlc/Build.lean), for a vxc without emit-exe."""
-    llvm_config = os.environ.get("LLVM_CONFIG_PATH", "llvm-config")
-    llvm_lib = step("llvm-config --libdir", [llvm_config, "--libdir"]).strip()
+    llvm_lib = llvm_libdir()
     named = [Path(os.environ["VX_RUNTIME_LIB_DIR"])] if "VX_RUNTIME_LIB_DIR" in os.environ else []
     candidates = [d / shared_library("vx_std_core") for d in named + [vxc.parent / ".." / "lib", vxc.parent]]
     runtime_lib = next((c for c in candidates if c.exists()), None)
@@ -116,17 +132,44 @@ def link(vxc, obj, program):
     step("clang", args + ["-lm"])
 
 
+def vxc_args(test, target, vxc):
+    """The vxc command that builds the test with both packages, and refuses trusted code in
+    lean_core, as vxlc does."""
+    return [str(vxc), "--action", "emit-exe" if has_emit_exe(vxc) else "emit-obj", "-O2",
+            *package_args(), "--no-trusted-code", "lean_core", str(test), "-o", str(target)]
+
+
 def build_vx(test, work, vxc):
-    """Build the test with both packages, and refuse trusted code in lean_core, as vxlc does."""
+    """Build the test into a program."""
     program = work / "vx_program"
-    emit_exe = has_emit_exe(vxc)
-    target = program if emit_exe else work / "vx_program.o"
-    step("vxc", [str(vxc), "--action", "emit-exe" if emit_exe else "emit-obj", "-O2",
-                 *package_args(), "--no-trusted-code", "lean_core", str(test),
-                 "-o", str(target)], cwd=REPO)
-    if not emit_exe:
+    target = program if has_emit_exe(vxc) else work / "vx_program.o"
+    step("vxc", vxc_args(test, target, vxc), cwd=REPO)
+    if not has_emit_exe(vxc):
         link(vxc, target, program)
     return program
+
+
+def check_errors(test, work, vxc, errors):
+    """vxc must refuse the test, and its output must contain the text of each error."""
+    done = subprocess.run(vxc_args(test, work / "vx_program", vxc), cwd=REPO,
+                          capture_output=True, text=True)
+    output = done.stdout + done.stderr
+    if done.returncode == 0:
+        raise Failure("vxc compiled the test, but the test has `// ERROR:` lines")
+    missing = [e for e in errors if e not in output]
+    if missing:
+        raise Failure(f"vxc did not report {missing[0]!r}. Its output:\n{output}")
+
+
+def uses_trusted(test):
+    """Whether the test imports lean_trusted, directly or through a module of lean_core."""
+    for package, module in IMPORT.findall(test.read_text()):
+        if package == "lean_trusted":
+            return True
+        source = RUNTIME / "lean_core" / f"{module}.vx"
+        if source.exists() and "import lean_trusted::" in source.read_text():
+            return True
+    return False
 
 
 def build_lean(test, work):
@@ -142,13 +185,22 @@ def build_lean(test, work):
 def check_audit(test, vxc):
     """The audit may list trusted code in the frontend only in lean_trusted."""
     output = step("vxc --audit", [str(vxc), "--audit", *package_args(), str(test)], cwd=REPO)
+    in_trusted = 0
     for line in output.splitlines():
         match = AUDIT_LINE.match(line)
         if not match:
             continue
         place = (REPO / match.group(1)).resolve()
-        if place.is_relative_to(FRONTEND) and not place.is_relative_to(TRUSTED):
+        # A path that does not exist means that the runner no longer reads the audit right.
+        if not place.exists():
+            raise Failure(f"the audit names a file that does not exist:\n  {line}")
+        if place.is_relative_to(TRUSTED):
+            in_trusted += 1
+        elif place.is_relative_to(FRONTEND):
             raise Failure(f"the audit lists trusted code outside lean_trusted:\n  {line}")
+    # Without this, a change in the form of the audit would let every test pass.
+    if in_trusted == 0 and uses_trusted(test):
+        raise Failure(f"the test uses lean_trusted, but the audit lists no line in it:\n{output}")
 
 
 def first_difference(expected, actual):
@@ -177,6 +229,10 @@ def run_test(test, vxc):
     work = OUT / test.stem
     work.mkdir(parents=True, exist_ok=True)
     try:
+        errors = [m.group(1) for m in map(ERROR.match, test.read_text().splitlines()) if m]
+        if errors:
+            check_errors(test, work, vxc, errors)
+            return None
         check_audit(test, vxc)
         actual = run_program(build_vx(test, work, vxc))
         lean_file = test.with_suffix(".lean")
