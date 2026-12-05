@@ -353,6 +353,19 @@ pub(crate) fn cell_of(ty: Type<'_>) -> Type<'_> {
     MemRefType::new(ty, &[], None, None).into()
 }
 
+/// A memref of any rank, `memref<*xf32>` for the element `f32`.
+pub(crate) fn unranked_memref(element: Type<'_>) -> Type<'_> {
+    let no_space = mlir_sys::MlirAttribute {
+        ptr: std::ptr::null(),
+    };
+    unsafe {
+        Type::from_raw(mlir_sys::mlirUnrankedMemRefTypeGet(
+            element.to_raw(),
+            no_space,
+        ))
+    }
+}
+
 /// A memref of `rank` whose extents are known only when the program runs, `memref<?x?xf32>`.
 pub(crate) fn dynamic_memref(element: Type<'_>, rank: usize) -> Type<'_> {
     MemRefType::new(element, &vec![i64::MIN; rank], None, None).into()
@@ -1307,8 +1320,7 @@ impl<'c> MeliorGenerator<'c> {
         let mut tables: Vec<_> = self.const_tables.values().collect();
         tables.sort_by(|a, b| a.name.cmp(&b.name));
         for table in tables {
-            let memty = Type::parse(self.context, &table.memref_type())
-                .expect("a table's memref type parses");
+            let memty = self.table_type(table)?;
             let elem = crate::mlir_ty::mlir_scalar(&table.elem)
                 .expect("a table's element has an MLIR type");
             let init = format!(
@@ -3306,6 +3318,32 @@ impl<'c> MeliorGenerator<'c> {
         let name = element_mlir(el_ty)?;
         Type::parse(self.context, name)
             .ok_or_else(|| LowerError::from(format!("failed to parse MLIR element type `{name}`")))
+    }
+
+    /// The MLIR type of a tensor element that a transfer or a `raw::` primitive can move: an
+    /// integer of 8 to 64 bits, `f16`, `bf16`, `f32` or `f64`. `None` for any other element.
+    pub(crate) fn movable_element_type(&self, el_ty: &ElementType) -> Option<Type<'c>> {
+        let int = |bits| Some(melior::ir::r#type::IntegerType::new(self.context, bits).into());
+        match el_ty {
+            ElementType::F16 => Some(self.f16_ty),
+            ElementType::F32 => Some(self.f32_ty),
+            ElementType::F64 => Some(self.f64_ty),
+            ElementType::BF16 => Some(self.bf16_ty),
+            ElementType::I8 | ElementType::U8 => int(8),
+            ElementType::I16 | ElementType::U16 => int(16),
+            ElementType::I32 | ElementType::U32 => Some(self.i32_ty),
+            ElementType::I64 | ElementType::U64 | ElementType::USize => Some(self.i64_ty),
+            _ => None,
+        }
+    }
+
+    /// The type of a `const` table, `memref<64xf64>`.
+    pub(crate) fn table_type(
+        &self,
+        table: &crate::registry::ConstTable,
+    ) -> Result<Type<'c>, LowerError> {
+        let element = self.element_type(&table.elem)?;
+        Ok(MemRefType::new(element, &[table.len as i64], None, None).into())
     }
 
     pub fn infer_ast_type(&self, expr: &Expr) -> Option<syntax::Type> {
