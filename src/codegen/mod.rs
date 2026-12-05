@@ -217,7 +217,7 @@ pub fn lower_to_llvm<'c>(context: &'c Context, module: &mut Module<'c>) -> Resul
     // the note on the copy of this pipeline in src/driver.rs. `vx-expand-narrow-floats` also runs
     // first, before a pass folds a conversion of a constant with MLIR's own rounding.
     let mut pipeline =
-        "builtin.module(vx-expand-narrow-floats,vx-count-callbacks,vx-libc-externs-to-llvm,convert-vx-to-standard,vx-check-integer-division,vx-reorderable-reductions,vx-expand-narrow-floats,arith-expand{include-f8e8m0=true},vx-to-llvm,arith-expand{include-bf16=true},".to_string();
+        "builtin.module(vx-expand-narrow-floats,vx-count-callbacks,vx-libc-externs-to-llvm,vx-check-tensor-allocs,convert-vx-to-standard,vx-check-integer-division,vx-reorderable-reductions,vx-expand-narrow-floats,arith-expand{include-f8e8m0=true},vx-to-llvm,arith-expand{include-bf16=true},".to_string();
     // `vx-libc-externs-to-llvm` makes a program's `malloc` and `free` the `llvm.func` that
     // the task lowering and finalize-memref-to-llvm reuse, so neither declares a second one.
     // symbol-dce drops the declarations that nothing calls.
@@ -240,4 +240,42 @@ pub fn lower_to_llvm<'c>(context: &'c Context, module: &mut Module<'c>) -> Resul
         .map_err(|e| format!("Failed to lower MLIR module to LLVM: {}", e))?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use melior::dialect::DialectRegistry;
+    use melior::utility::register_all_dialects;
+
+    #[test]
+    fn lower_to_llvm_checks_dynamic_tensor_allocs() {
+        let context = Context::new();
+        let registry = DialectRegistry::new();
+        register_all_dialects(&registry);
+        context.append_dialect_registry(&registry);
+        context.load_all_available_dialects();
+        register_vx_dialect(&context);
+
+        let src = r#"
+module {
+  func.func @make(%n: i64) -> memref<?xi64> {
+    %i = arith.index_cast %n : i64 to index
+    %a = memref.alloc(%i) : memref<?xi64>
+    return %a : memref<?xi64>
+  }
+}
+"#;
+        let mut module = Module::parse(&context, src).expect("parse MLIR");
+        lower_to_llvm(&context, &mut module).expect("lower_to_llvm");
+        let ir = module.as_operation().to_string();
+        assert!(
+            ir.contains("tensor allocation failed: an extent is negative"),
+            "missing negative-extent check in lowered IR:\n{ir}"
+        );
+        assert!(
+            ir.contains("tensor allocation failed: the size is more than 2^63 - 1 bytes"),
+            "missing overflow check in lowered IR:\n{ir}"
+        );
+    }
 }
