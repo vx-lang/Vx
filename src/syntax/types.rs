@@ -1181,6 +1181,38 @@ impl Type {
         }
     }
 
+    /// The type parameters still in the type: `T` for `Vec<T>` or `&T`.
+    pub fn generic_params(&self) -> Vec<Symbol> {
+        let mut names = Vec::new();
+        self.add_generic_params(&mut names);
+        names
+    }
+
+    fn add_generic_params(&self, names: &mut Vec<Symbol>) {
+        match self {
+            Type::Generic(name, _)
+            | Type::Scalar(ElementType::Generic(name))
+            | Type::Tensor(ElementType::Generic(name), ..)
+            | Type::Simd(ElementType::Generic(name), _) => names.push(name.clone()),
+            Type::GenericInstance(base, args) => {
+                base.add_generic_params(names);
+                args.iter().for_each(|a| a.add_generic_params(names));
+            }
+            Type::Borrow { inner, .. }
+            | Type::Ref(inner, _)
+            | Type::Pointer(inner, ..)
+            | Type::Verified(inner)
+            | Type::Distinct(inner)
+            | Type::DisjointRanges(inner)
+            | Type::Pinned(inner, _) => inner.add_generic_params(names),
+            Type::Function(params, ret, _) | Type::Closure(params, ret) => {
+                params.iter().for_each(|p| p.add_generic_params(names));
+                ret.add_generic_params(names);
+            }
+            _ => {}
+        }
+    }
+
     pub fn mentions_tensor(&self) -> bool {
         match self {
             Type::Tensor(..) => true,
