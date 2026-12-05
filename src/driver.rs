@@ -2412,7 +2412,9 @@ fn get_optimization_pipeline(
         // Fusion and tiling run only where no two buffers can alias; see the pass. Only small
         // functions are inlined, so deeply nested calls do not multiply the code.
         // `vx-unroll-loops` unrolls only the loops with a constant trip count.
+        // `vx-inline-recursion` copies a small function into its calls to itself, as GCC does.
         passes.push("vx-inline".to_string());
+        passes.push("vx-inline-recursion".to_string());
         passes.push("canonicalize".to_string());
         passes.push("cse".to_string());
         passes.push(
