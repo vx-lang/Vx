@@ -210,7 +210,7 @@ impl LoopExits {
     /// Every borrow recorded at a `break` leaves the loop, and a `for` loop (`can_exhaust_iterable`)
     /// also keeps every end-of-pass borrow. For a `loop`, an end-of-pass borrow leaves only if
     /// `carried_borrow_seeds` did not predict that `(owner, holder)` pair, or if its seed reached
-    /// some `break`. Borrows from copies or calls have no seed entry, so they always stay.
+    /// some `break`. A pair that `carried_borrow_seeds` did not predict always stays.
     pub(crate) fn borrows_after(
         &self,
         loop_body_block: usize,

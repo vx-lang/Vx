@@ -5,8 +5,8 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// Regression guards for borrows copied from another variable or stored through a call during a
-// loop. Each function already fails before loop-exit filtering and guards against dropping them.
+// Checks that borrows copied from another variable or stored through a call during a loop
+// stay active after the loop. Each function already fails on main and guards against regressions.
 // RUN: not vxc %s --print-ast 2>&1 | FileCheck %s
 
 import std::vec;
@@ -34,8 +34,8 @@ fn copy_back_the_reference_from_the_previous_pass(v : &mut Vec<i64>) -> i64 {
       r = saved;
       break;
     }
-    // Give `r` a seeded borrow of `other` and consume it before `r = p`, so `r` has a seed
-    // for `other` while carrying the unseeded borrow of `v` through `saved` to the next pass.
+    // Point `r` at `other` and read it before `r = p`, so `r` has a borrow of `other`
+    // that ends before the copy carries the borrow of `v` through `saved` to the next pass.
     r = &other;
     let _ = *r;
     r = p;

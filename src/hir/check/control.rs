@@ -791,7 +791,7 @@ impl<'a> TypeChecker<'a> {
         self.pointer_branches.extend(then_name);
         self.push_releasing_scope();
         // Intentionally checks only a literal `true` or `false` and ignores `taken`, so a
-        // `break` under a constant such as `const NEVER: bool = false` safely keeps its borrows.
+        // `break` under a constant expression such as `if 1 > 2 { break; }` safely keeps its borrows.
         let literal_condition = bool_literal(&if_expr.cond).map(|s| s.as_ref() == "true");
         let mut then_ty = Type::Struct("void".into(), None);
         if !self.speculating && !if_expr.then_block.is_empty() {

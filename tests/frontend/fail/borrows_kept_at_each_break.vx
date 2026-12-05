@@ -49,8 +49,8 @@ fn break_on_the_next_pass(repeat : bool) -> i32 {
   let mut r = other;
   let mut done = false;
   loop {
-    // Reading `x` runs the liveness sweep on `x` before `if done { break; }`.
-    // The borrow of `x` carried from the previous pass must still reach that `break`.
+    // Reading `x` here makes the checker look at the borrows of `x` before the `break`.
+    // The borrow of `x` from the previous pass must still reach that `break`.
     let _ = x;
     if done {
       break;
