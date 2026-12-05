@@ -1045,12 +1045,13 @@ impl<'a> Parser<'a> {
                 span: star_span,
             }));
         } else if self.check(&TokenType::Unsafe) {
-            // The `unsafe` token, so a warning about the block points at it.
+            // The `unsafe` token, so a warning about the block points at it. Its own expansion
+            // id, so `--no-trusted-code` finds the file that wrote it.
             let unsafe_span = crate::syntax::Span {
                 line: self.peek().line,
                 column: self.peek().column,
                 length: self.peek().length,
-                expansion: self.expansion(),
+                expansion: self.peek().expansion,
             };
             self.advance();
             self.consume(&TokenType::LeftBrace, "Expected '{' after unsafe")?;

@@ -851,10 +851,7 @@ impl CompilerDriver {
             &self.options.no_trusted_code,
             &self.options.packages,
         )?;
-        let refused: Vec<_> = program_arr
-            .iter()
-            .flat_map(crate::hir::check::audit::refused_trusted_code)
-            .collect();
+        let refused = crate::hir::check::audit::refused_trusted_code(&program_arr);
         if !refused.is_empty() {
             for d in &refused {
                 eprintln!("{d}");
@@ -1034,6 +1031,7 @@ impl CompilerDriver {
             transfer_impls: Vec::new(),
             macro_call_sites: Vec::new(),
             macro_homes: Vec::new(),
+            macro_written_at: Vec::new(),
             no_trusted_code: None,
             topologies: vec![crate::arch::TopologyDecl {
                 name: crate::symbol::Symbol::from("Host"),
@@ -1244,6 +1242,7 @@ impl CompilerDriver {
             transfer_impls: Vec::new(),
             macro_call_sites: Vec::new(),
             macro_homes: Vec::new(),
+            macro_written_at: Vec::new(),
             no_trusted_code: None,
         })
     }
@@ -1303,15 +1302,16 @@ impl CompilerDriver {
         // The trusted code of each module, read before the check moves the body of each closure
         // into a function of its own. `--no-trusted-code` reads the modules at this point too.
         let trusted_code: Vec<_> = match self.options.action {
-            Action::Audit => std::iter::once(&*ast)
-                .chain(other_asts.values())
-                .flat_map(|p| {
-                    let library = crate::hir::check::audit::is_library(p);
-                    crate::hir::check::audit::trusted_code(p)
-                        .into_iter()
-                        .map(move |(kind, item)| (library, kind, item))
-                })
-                .collect(),
+            Action::Audit => {
+                use crate::hir::check::audit;
+                let programs = || std::iter::once(&*ast).chain(other_asts.values());
+                let modules = audit::modules(programs());
+                // Code is the library's when a module of the library wrote it.
+                programs()
+                    .flat_map(|p| audit::trusted_code(p, &modules))
+                    .map(|(kind, item, writer)| (audit::is_library(writer), kind, item))
+                    .collect()
+            }
             _ => Vec::new(),
         };
 
@@ -1546,8 +1546,10 @@ impl CompilerDriver {
         if let Some(mut trusted) = checker.trusted.take() {
             use crate::hir::check::audit;
             let mut library = std::collections::BTreeMap::new();
-            for p in std::iter::once(&*ast).chain(other_asts.values()) {
-                trusted.extend(audit::trusted_declarations(p));
+            let programs = || std::iter::once(&*ast).chain(other_asts.values());
+            let modules = audit::modules(programs());
+            for p in programs() {
+                trusted.extend(audit::trusted_declarations(p, &modules));
             }
             for (in_library, kind, item) in trusted_code {
                 if in_library && !self.options.audit_library {
