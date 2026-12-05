@@ -12,7 +12,9 @@
 // The code that faulted can hold any lock, also the lock of the allocator. So the handler must
 // not allocate, and it cannot read symbol tables or DWARF itself. `prepare` runs when the program
 // starts. It finds `llvm-symbolizer` and the loaded images. The handler then starts the
-// symbolizer with `fork` and `execve`, which are safe in a signal handler, and numbers its lines.
+// symbolizer with `_Fork` and `execve`, which are safe in a signal handler, and numbers its lines.
+// `fork` is not safe there: in a program with threads, it takes the lock of each malloc arena,
+// and the code that faulted can hold one.
 // A frame that the symbolizer cannot name gets the line of `backtrace_symbols_fd`.
 //
 //===----------------------------------------------------------------------===//
@@ -354,6 +356,13 @@ impl Input {
     }
 }
 
+#[cfg(target_os = "linux")]
+extern "C" {
+    /// `fork` with no `pthread_atfork` handlers and no malloc locks (glibc 2.34). `man 7
+    /// signal-safety` lists it, and not `fork`.
+    fn _Fork() -> libc::pid_t;
+}
+
 /// Starts the symbolizer and writes one request for each frame in `requests`. Gives the process
 /// and the file descriptor of its output.
 unsafe fn start_symbolizer(
@@ -373,6 +382,9 @@ unsafe fn start_symbolizer(
     }
     let argv = [symbolizer.as_ptr(), c"--pretty-print".as_ptr(), ptr::null()];
     let envp: [*const c_char; 1] = [ptr::null()];
+    #[cfg(target_os = "linux")]
+    let pid = _Fork();
+    #[cfg(not(target_os = "linux"))]
     let pid = libc::fork();
     if pid == 0 {
         libc::dup2(input[0], 0);
