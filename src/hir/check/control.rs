@@ -501,6 +501,61 @@ impl<'a> TypeChecker<'a> {
         None
     }
 
+    /// Reports a `match` that can end, when its value is used and no arm gives a value: the code
+    /// that uses the `match` would read a value that nothing wrote. Such a `match` ends when no
+    /// arm takes the value (E3020). An arm also ends when a `match` in it has no arm for the value
+    /// (E3028), and `arm_that_can_end` is the first such arm.
+    fn refuse_a_used_match_that_can_end(
+        &mut self,
+        arms: &[crate::syntax::MatchArm],
+        matched: &Type,
+        span: &Span,
+        arm_that_can_end: Option<Span>,
+    ) {
+        // The `match` takes the type that a `return` gives. In a `void` function, and in a closure
+        // before its first `return`, that is no value, so nothing reads one. A `let` in a function
+        // that never returns does read one, and `is_void_ty` is true for `!` too.
+        let read = self.current_return_type.as_ref().is_some_and(|ty| {
+            *ty != Type::Unknown
+                && (!crate::syntax::is_void_ty(ty) || crate::syntax::is_never_ty(ty))
+        });
+        if self.speculating || !read {
+            return;
+        }
+        if !crate::syntax::arms_cover_every_value(arms) {
+            self.errors.error_with_code(
+                crate::diagnostic::DiagnosticCode::E3020,
+                format!(
+                    "this `match` has no arm for some values of type `{matched}`, so it can \
+                     end with no value. Add a `_` arm."
+                ),
+                Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
+            );
+        }
+        if let Some(arm) = arm_that_can_end {
+            // An arm that the compiler wrote has no place in the source.
+            let at = if arm == Span::default() { *span } else { arm };
+            self.errors.error_with_code(
+                crate::diagnostic::DiagnosticCode::E3028,
+                "the last `match` in this arm has no `_` arm, so the arm can end with no value \
+                 and no `return`. The `match` that this arm belongs to must give a value. Add the `_` \
+                 arm, or a `return` at the end of this arm."
+                    .to_string(),
+                Some(crate::diagnostic::SourceSpan::from_ast_span(&at)),
+            );
+        }
+    }
+
+    /// Whether `stmts`, the body of a `match` arm, can end only because a `match` in its last
+    /// statement has no arm for some values. Any other arm that can end is not reported: it can
+    /// end in a way that this check does not see, such as a call to a method that never returns.
+    fn ends_only_past_a_match_with_no_default_arm(&self, stmts: &[Statement]) -> bool {
+        stmts.last().is_some_and(|last| {
+            self.no_path_reaches_the_end(std::slice::from_ref(last), true)
+                && !self.no_path_reaches_the_end(stmts, false)
+        })
+    }
+
     /// Ends the scope of a branch whose value is the last expression of `block`. A variable of the
     /// branch that the value names gives its borrows to the variable that takes the value, as in
     /// `let s = if c { let q = v.get_ref(0); q } else { .. }`. So its borrows stay after the scope,
@@ -561,8 +616,11 @@ impl<'a> TypeChecker<'a> {
 
     /// Whether no path reaches the end of `stmts`. This is `branch_ends_early`, but it also looks
     /// for a `break` or a `continue` in each `if`, `match` and `unsafe` block, and it knows
-    /// `while true`.
-    fn no_path_reaches_the_end(&self, stmts: &[Statement]) -> bool {
+    /// `while true`. With `every_value_has_an_arm`, each `match` counts as if one of its arms ran
+    /// for every value.
+    fn no_path_reaches_the_end(&self, stmts: &[Statement], every_value_has_an_arm: bool) -> bool {
+        let ends =
+            |block: &[Statement]| self.no_path_reaches_the_end(block, every_value_has_an_arm);
         stmts.iter().any(|s| match s {
             Statement::ExprStmt(ExprStmtStmt {
                 expr:
@@ -572,19 +630,22 @@ impl<'a> TypeChecker<'a> {
                         ..
                     }),
                 ..
-            }) => {
-                self.no_path_reaches_the_end(then_block) && self.no_path_reaches_the_end(else_block)
-            }
+            }) => ends(then_block) && ends(else_block),
             Statement::ExprStmt(ExprStmtStmt {
                 expr: Expr::Match(m),
                 ..
             }) => {
-                !m.arms.is_empty() && m.arms.iter().all(|a| self.no_path_reaches_the_end(&a.body))
+                let covered = if every_value_has_an_arm {
+                    !m.arms.is_empty()
+                } else {
+                    crate::syntax::arms_cover_every_value(&m.arms)
+                };
+                covered && m.arms.iter().all(|arm| ends(&arm.body))
             }
             Statement::ExprStmt(ExprStmtStmt {
                 expr: Expr::UnsafeBlock(u),
                 ..
-            }) => self.no_path_reaches_the_end(&u.stmts),
+            }) => ends(&u.stmts),
             // The parser writes `while true { .. }` as `loop { if true { .. } else { break } }`.
             Statement::Loop(l) => match l.body.as_slice() {
                 [Statement::ExprStmt(ExprStmtStmt {
@@ -1325,6 +1386,18 @@ impl<'a> TypeChecker<'a> {
         while let Type::Borrow { inner, .. } = matched {
             matched = inner;
         }
+        // A number has no variants. So this arm is not a case that the coverage check counts.
+        if let Type::Scalar(_) = matched {
+            self.errors.error_with_code(
+                crate::diagnostic::DiagnosticCode::E3051,
+                format!(
+                    "this pattern is a variant of `{pattern_enum}`, but the value matched has \
+                     the type `{expr_ty}`"
+                ),
+                at,
+            );
+            return;
+        }
         let matched_enum = match matched {
             Type::Enum(n, _) | Type::Struct(n, _) => base(n),
             Type::GenericInstance(inner, _) => match &**inner {
@@ -1699,6 +1772,8 @@ impl<'a> TypeChecker<'a> {
                 let matched_number = (integer && crate::hir::prover::is_modelled(match_expr))
                     .then(|| (**match_expr).clone());
                 let mut literals_above: Vec<Expr> = Vec::new();
+                // The first arm that can end because a `match` in it has no arm for some values.
+                let mut arm_that_can_end: Option<Span> = None;
                 // The arms that can end with no value and no `return`.
                 let mut arms_that_can_end: Vec<Span> = Vec::new();
                 let uncertain = (arms.len() > 1) as u32;
@@ -1786,7 +1861,7 @@ impl<'a> TypeChecker<'a> {
 
                     // The check keeps one branch of an `if comptime` and empties the other one,
                     // so this looks at the arm before the check too.
-                    let ends_before_check = self.no_path_reaches_the_end(&arm.body);
+                    let ends_before_check = self.no_path_reaches_the_end(&arm.body, true);
                     let errors_before_arm = self.errors.error_count();
                     let (arm_ty, never_statement) = if !self.speculating {
                         self.value_unused = unused;
@@ -1797,11 +1872,17 @@ impl<'a> TypeChecker<'a> {
                     } else {
                         (Type::Struct("void".into(), None), false)
                     };
-                    // An arm with an error of its own gets no second error for its end.
+                    // An arm that has an error of its own gets no second error for its end.
+                    if arm_that_can_end.is_none()
+                        && self.errors.error_count() == errors_before_arm
+                        && self.ends_only_past_a_match_with_no_default_arm(&arm.body)
+                    {
+                        arm_that_can_end = Some(arm.span);
+                    }
                     if !ends_before_check
                         && !never_statement
                         && self.errors.error_count() == errors_before_arm
-                        && !self.no_path_reaches_the_end(&arm.body)
+                        && !self.no_path_reaches_the_end(&arm.body, true)
                     {
                         arms_that_can_end.push(arm.span);
                     }
@@ -1872,7 +1953,8 @@ impl<'a> TypeChecker<'a> {
                         learned: Vec::new(),
                     });
                 }
-                if every_arm_ends {
+                // A value that matches no arm reaches the code after the `match`.
+                if every_arm_ends && crate::syntax::arms_cover_every_value(arms) {
                     ends_after.clear();
                 }
                 self.consteval.constraints =
@@ -1922,6 +2004,17 @@ impl<'a> TypeChecker<'a> {
                             }
                         }
                     }
+                }
+                // No arm gives a value, but the value of the `match` is used, as in
+                // `return match ..`. The parser also writes that for a `match` at the end of
+                // a function.
+                if !unused && match_ty.is_none() {
+                    self.refuse_a_used_match_that_can_end(
+                        arms,
+                        &expr_ty,
+                        match_span,
+                        arm_that_can_end,
+                    );
                 }
 
                 // When no arm yields a value the match sits in diverging/statement
