@@ -54,6 +54,7 @@
 #include "mlir/Transforms/DialectConversion.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "mlir/Transforms/Inliner.h"
+#include "mlir/Transforms/InliningUtils.h"
 #include "mlir/Transforms/Mem2Reg.h"
 #include "mlir/Transforms/Passes.h"
 #include "mlir/Transforms/RegionUtils.h"
@@ -16119,6 +16120,85 @@ struct BoundedInlinerPass
   }
 };
 
+// LLVM's inliner and `vx-inline` never inline a function into itself. GCC
+// does, and in a function that walks a tree that removes most calls: half the
+// nodes of a full binary tree are leaves.
+//
+// This pass copies the body of a small function into each call that it makes
+// to itself, and then into each call in the copies, `kLevels` times. The
+// copies come from the body as it was before the pass. A function with two
+// such calls then holds 1 + 2 + 4 copies of its body and makes 8 calls, each
+// `kLevels + 1` levels further down. The pass stops before the function grows
+// past `kMaxGrownOps` operations.
+struct RecursionInlinerPass
+    : public PassWrapper<RecursionInlinerPass, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(RecursionInlinerPass)
+
+  static constexpr unsigned kLevels = 2;
+  static constexpr unsigned kMaxOps = 100;
+  static constexpr unsigned kMaxGrownOps = 800;
+
+  llvm::StringRef getArgument() const override { return "vx-inline-recursion"; }
+
+  llvm::StringRef getDescription() const override {
+    return "Inlines a small function into the calls it makes to itself, two "
+           "levels deep";
+  }
+
+  static unsigned countOps(Region &body) {
+    unsigned ops = 0;
+    body.walk([&](Operation *) { ++ops; });
+    return ops;
+  }
+
+  static SmallVector<func::CallOp> callsToItself(func::FuncOp f) {
+    SmallVector<func::CallOp> calls;
+    f.walk([&](func::CallOp call) {
+      if (call.getCallee() == f.getSymName())
+        calls.push_back(call);
+    });
+    return calls;
+  }
+
+  // The checks of `BoundedInlinerPass::worthInlining`, and the size limit.
+  static bool mayCopy(func::FuncOp f) {
+    if (f.isExternal())
+      return false;
+    Region &body = f.getBody();
+    if (body.hasOneBlock() &&
+        (body.front().empty() || !isa<func::ReturnOp>(body.front().back())))
+      return false;
+    if (auto passthrough = f->getAttrOfType<ArrayAttr>("passthrough"))
+      for (Attribute a : passthrough)
+        if (auto name = dyn_cast<StringAttr>(a);
+            name && name.getValue() == "noinline")
+          return false;
+    return countOps(body) <= kMaxOps;
+  }
+
+  void runOnOperation() override {
+    InlinerInterface interface(&getContext());
+    InlinerConfig config;
+    for (auto f : getOperation().getOps<func::FuncOp>()) {
+      if (!mayCopy(f) || callsToItself(f).empty())
+        continue;
+      func::FuncOp original = f.clone();
+      unsigned originalOps = countOps(original.getBody());
+      for (unsigned level = 0; level < kLevels; ++level) {
+        SmallVector<func::CallOp> calls = callsToItself(f);
+        if (calls.empty() ||
+            countOps(f.getBody()) + calls.size() * originalOps > kMaxGrownOps)
+          break;
+        for (func::CallOp call : calls)
+          if (succeeded(inlineCall(interface, config.getCloneCallback(), call,
+                                   original, &original.getBody())))
+            call.erase();
+      }
+      original.erase();
+    }
+  }
+};
+
 } // namespace
 
 namespace mlir {
@@ -16195,6 +16275,9 @@ void registerVxPasses() {
   });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return std::make_unique<BoundedInlinerPass>();
+  });
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+    return std::make_unique<RecursionInlinerPass>();
   });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return createFlattenSpirvKernelArgsPass();
