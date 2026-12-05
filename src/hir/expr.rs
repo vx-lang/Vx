@@ -163,6 +163,7 @@ impl<'a> TypeChecker<'a> {
         let mut terminated_at = None;
         let mut type_at_end = None;
         let mut state_at_end = None;
+        let mut live_exits = None;
         let mut never_statement = false;
         let last = stmts.len().saturating_sub(1);
         // An `if` or `match` arm is a block of its own: what it declares is dropped inside it,
@@ -249,6 +250,7 @@ impl<'a> TypeChecker<'a> {
                 self.check_statement(s, &expected_ret, consume);
             }
             self.current_assignment_target = target;
+            live_exits = live_exits.or_else(|| self.exits_before_dead_code(s));
 
             match s {
                 Statement::Return(_) | Statement::Break(_) | Statement::Continue(_)
@@ -286,6 +288,7 @@ impl<'a> TypeChecker<'a> {
         if let Some(state) = state_at_end {
             self.restore_flow_state(state);
         }
+        self.borrow.truncate_loop_exits(live_exits);
         self.drops_exit_block(
             stmts,
             value_expr,

@@ -6,6 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 // `r = &y` gives `r` a new value, so `r` no longer borrows `x`, and `x` can change.
+// In a loop, the same holds when every reachable exit replaces `r` or reads it before `x` changes.
 
 struct W {
   r : &i32,
@@ -33,7 +34,145 @@ fn struct_holding_a_reference() -> i32 {
   return *outer.r + x;
 }
 
+fn reassign_before_each_break(early : bool) -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let z = 3;
+  let mut r = &x;
+  loop {
+    if early {
+      r = &y;
+      let r = &x;
+      let _ = *r;
+      break;
+    }
+    r = &z;
+    break;
+  }
+  x = 5;
+  return *r + x;
+}
+
+fn last_read_before_x_changes(early : bool) -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let mut r = &x;
+  loop {
+    if early {
+      break;
+    }
+    r = &y;
+    break;
+  }
+  let value = *r;
+  x = 5;
+  return value + x;
+}
+
+fn borrow_ends_before_the_next_break(repeat : bool) -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let mut again = repeat;
+  let mut r = &y;
+  loop {
+    r = &y;
+    if again {
+      r = &x;
+      again = false;
+      continue;
+    }
+    break;
+  }
+  x = 3;
+  return *r + x;
+}
+
+fn replace_a_copied_reference() -> i32 {
+  let x = 1;
+  let mut y = 2;
+  let z = 3;
+  let mut r = &x;
+  let p = &y;
+  r = p;
+  r = &z;
+  y = 5;
+  return *r + y;
+}
+
+fn replace_a_reference_to_a_reference() -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let first = &x;
+  let second = &y;
+  let mut r = &first;
+  r = &second;
+  x = 5;
+  return **r + x;
+}
+
+fn unreachable_break() -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let mut r = &y;
+  loop {
+    break;
+    r = &x;
+    break;
+  }
+  x = 5;
+  return *r + x;
+}
+
+fn while_true_replaces_the_reference() -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let mut r = &x;
+  while true {
+    r = &y;
+    break;
+  }
+  x = 5;
+  return *r + x;
+}
+
+fn break_in_if_false_branch() -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let mut r = &x;
+  loop {
+    if false {
+      break;
+    }
+    r = &y;
+    break;
+  }
+  x = 5;
+  return *r + x;
+}
+
+fn break_in_else_of_if_true() -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let mut r = &x;
+  loop {
+    if true {
+      r = &y;
+      break;
+    } else {
+      break;
+    }
+  }
+  x = 5;
+  return *r + x;
+}
+
 fn main() -> i32 {
   print(reference() + struct_holding_a_reference());
+  print(reassign_before_each_break(true));
+  print(last_read_before_x_changes(false));
+  print(borrow_ends_before_the_next_break(true));
+  print(replace_a_copied_reference() + replace_a_reference_to_a_reference());
+  print(unreachable_break() + while_true_replaces_the_reference());
+  print(break_in_if_false_branch() + break_in_else_of_if_true());
   return 0;
 }

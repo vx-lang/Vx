@@ -42,8 +42,30 @@ fn assign_in_a_later_arm(k : i32) -> i32 {
   return *r;
 }
 
-fn main() -> i32 {
-  return (push_in_the_else_branch(false) as i32) + assign_in_a_later_arm(1);
+fn number_matches_neither_arm(borrow_x : bool, number : i32) -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let mut r = &y;
+  if borrow_x {
+    r = &x;
+    match number {
+      0 => {
+        r = &y;
+        return *r;
+      }
+      1 => {
+        r = &y;
+        return *r;
+      }
+    }
+  }
+  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:3: `x` is assigned while it is borrowed
+  x = 5;
+  return *r;
 }
 
-// CHECK: 2 error(s) emitted
+fn main() -> i32 {
+  return (push_in_the_else_branch(false) as i32) + assign_in_a_later_arm(1) + number_matches_neither_arm(true, 2);
+}
+
+// CHECK: 3 error(s) emitted
