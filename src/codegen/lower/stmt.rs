@@ -1,7 +1,7 @@
 use super::*;
 use crate::codegen::generator::{
-    is_any_memref, is_strided_memref, memory_space, memref_in_cell, memref_in_space,
-    one_value_memref_element, shaped_element,
+    is_any_memref, is_strided_memref, memory_space, memref_dims, memref_in_cell, memref_in_space,
+    one_value_memref_element, shaped_element, vector_shape,
 };
 use crate::syntax;
 use crate::syntax::*;
@@ -478,14 +478,12 @@ fn copy_into_new_buffer<'c>(
     val: Value<'c, 'c>,
     ty: Type<'c>,
 ) -> Result<Value<'c, 'c>, LowerError> {
-    let ty_str = ty.to_string();
-    let extents = ty_str
-        .strip_prefix("memref<")
-        .ok_or_else(|| LowerError::from(format!("not a memref: {ty_str}")))?
-        .split('x');
+    if !ty.is_mem_ref() {
+        return Err(LowerError::from(format!("not a memref: {ty}")));
+    }
     let mut dynamic = Vec::new();
-    for (axis, extent) in extents.enumerate() {
-        if extent != "?" {
+    for (axis, extent) in memref_dims(ty).into_iter().enumerate() {
+        if extent.is_some() {
             continue;
         }
         let axis_val = block
@@ -844,13 +842,12 @@ fn store_vector_in_a_new_buffer<'c>(
     val: Value<'c, 'c>,
     ty: Type<'c>,
 ) -> Result<Value<'c, 'c>, LowerError> {
-    let ty_str = ty.to_string();
-    let shape = ty_str
-        .strip_prefix("vector<")
-        .and_then(|s| s.strip_suffix('>'))
-        .ok_or_else(|| LowerError::from(format!("a vector type with no shape: {ty_str}")))?;
-    let buffer_ty = Type::parse(gen.context, &format!("memref<{shape}>"))
-        .ok_or_else(|| LowerError::ParseType(format!("memref<{shape}>")))?;
+    let (Some(shape), Some(element)) = (vector_shape(ty), shaped_element(ty)) else {
+        return Err(LowerError::from(format!(
+            "a vector type with no shape: {ty}"
+        )));
+    };
+    let buffer_ty: Type = MemRefType::new(element, &shape, None, None).into();
     let alloc = OperationBuilder::new("memref.alloc", gen.loc())
         .add_attributes(&[(
             Identifier::new(gen.context, "operandSegmentSizes"),
