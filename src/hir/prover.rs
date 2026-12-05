@@ -125,23 +125,37 @@ impl SmtProver {
         self.prove_and_save(folder.as_deref().map(std::path::Path::new))
     }
 
-    /// `prove`, which also writes the query to `folder` when there is one.
-    fn prove_and_save(&self, folder: Option<&std::path::Path>) -> Result<bool, String> {
+    /// The declarations and the assertions of the query. Each numbered name gets the number of
+    /// `renumbering`, and the declarations are in the order of their names.
+    fn script_body(&self) -> Result<String, String> {
         let sorts = self.resolve_sorts()?;
+        let names = renumbering(&self.declarations, &self.assertions);
+        let mut declarations: Vec<(String, &String)> = self
+            .declarations
+            .iter()
+            .map(|d| (names.get(d).cloned().unwrap_or_else(|| d.clone()), d))
+            .collect();
+        declarations.sort();
         let mut body = String::new();
-        for decl in &self.declarations {
-            if sorts.get(decl) == Some(&Sort::Bool) {
+        for (decl, old) in &declarations {
+            if sorts.get(*old) == Some(&Sort::Bool) {
                 body.push_str(&format!("(declare-const {decl} Bool)\n"));
                 continue;
             }
             body.push_str(&format!("(declare-const {} Int)\n", decl));
-            if let Some((lo, hi)) = self.ranges.get(decl).and_then(int_range) {
+            if let Some((lo, hi)) = self.ranges.get(*old).and_then(int_range) {
                 body.push_str(&format!("(assert (<= {lo} {decl} {hi}))\n"));
             }
         }
         for assertion in &self.assertions {
-            body.push_str(&format!("(assert {})\n", assertion));
+            body.push_str(&format!("(assert {})\n", rename(assertion, &names)));
         }
+        Ok(body)
+    }
+
+    /// `prove`, which also writes the query to `folder` when there is one.
+    fn prove_and_save(&self, folder: Option<&std::path::Path>) -> Result<bool, String> {
+        let body = self.script_body()?;
 
         use crate::hir::vx_solver::{Answer, Choice};
         let logic = if self.nonlinear { "QF_NIA" } else { "QF_LIA" };
@@ -498,6 +512,86 @@ impl SmtProver {
             _ => Err(format!("a `{}` expression", kind_name(expr))),
         }
     }
+}
+
+/// The prefixes of the names that vxc makes from a counter, such as `$end_3` for the end of a
+/// `for` range, or `cast.undefined.7` for the value of a cast that does not fit. One question that a
+/// function asks in two places can have other numbers in each.
+const NUMBERED_NAMES: &[&str] = &[
+    "$end_",
+    "$exit_",
+    "$body_",
+    "$call_",
+    "$old_",
+    "discarded.",
+    "overflow.undefined.",
+    "remainder.undefined.",
+    "cast.undefined.",
+];
+
+/// The prefix of `name`, a symbol such as `|$end_3|`, when it is a prefix of `NUMBERED_NAMES`
+/// followed by a number.
+fn numbered_prefix(name: &str) -> Option<&'static str> {
+    let inner = name.strip_prefix('|')?.strip_suffix('|')?;
+    NUMBERED_NAMES.iter().copied().find(|p| {
+        inner
+            .strip_prefix(p)
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+/// The symbols `|...|` of an SMT-LIB term, with their bars, in order.
+fn quoted_symbols(text: &str) -> Vec<&str> {
+    let mut symbols = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find('|') {
+        let Some(len) = rest[start + 1..].find('|') else {
+            break;
+        };
+        symbols.push(&rest[start..start + len + 2]);
+        rest = &rest[start + len + 2..];
+    }
+    symbols
+}
+
+/// New names for the numbered names of a query. The names of each prefix count from 0, in the order
+/// in which the assertions first use them, and then in the order of the declarations. So one
+/// question has one text, and one key in the cache of the solver, wherever a function asks it.
+fn renumbering(
+    declarations: &std::collections::BTreeSet<String>,
+    assertions: &[String],
+) -> std::collections::HashMap<String, String> {
+    let mut names = std::collections::HashMap::new();
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let used = assertions.iter().flat_map(|a| quoted_symbols(a));
+    for name in used.chain(declarations.iter().map(String::as_str)) {
+        if names.contains_key(name) {
+            continue;
+        }
+        if let Some(prefix) = numbered_prefix(name) {
+            let count = counts.entry(prefix).or_insert(0);
+            names.insert(name.to_string(), format!("|{prefix}{count}|"));
+            *count += 1;
+        }
+    }
+    names
+}
+
+/// `text` with each symbol of `names` replaced by its new name.
+fn rename(text: &str, names: &std::collections::HashMap<String, String>) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('|') {
+        let Some(len) = rest[start + 1..].find('|') else {
+            break;
+        };
+        let symbol = &rest[start..start + len + 2];
+        out.push_str(&rest[..start]);
+        out.push_str(names.get(symbol).map_or(symbol, String::as_str));
+        rest = &rest[start + len + 2..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn is_bool_literal(name: &str) -> bool {
@@ -1342,6 +1436,33 @@ mod tests {
         assert_eq!(solver_result(&format!("{error}\nsat"), false), Ok(true));
         assert!(solver_result(&format!("{error}\nunknown"), false).is_err());
         assert!(solver_result(error, false).is_err());
+    }
+
+    #[test]
+    fn one_question_has_one_text_whatever_the_counters_gave_its_made_up_names() {
+        // The question of a function at two places, where the counters were at other numbers.
+        let ask = |first: usize, second: usize, cast: usize| {
+            let mut p = SmtProver::new();
+            let a = p.name(&format!("$end_{first}"), Some(Sort::Int)).unwrap();
+            let b = p.name(&format!("$end_{second}"), Some(Sort::Int)).unwrap();
+            let c = p
+                .name(&format!("cast.undefined.{cast}"), Some(Sort::Int))
+                .unwrap();
+            let i = p.name("i", Some(Sort::Int)).unwrap();
+            p.add_smt(format!("(< {i} {a})"));
+            p.add_smt(format!("(< {a} {b})"));
+            p.add_smt(format!("(= {c} (+ {i} 1))"));
+            p.script_body().unwrap()
+        };
+        // `$end_10` sorts before `$end_9`, and `$end_1` before `$end_2`, so the order of the
+        // declarations differed too.
+        let text = "(declare-const |$end_0| Int)\n(declare-const |$end_1| Int)\n\
+                    (declare-const |cast.undefined.0| Int)\n(declare-const |i| Int)\n\
+                    (assert (< |i| |$end_0|))\n(assert (< |$end_0| |$end_1|))\n\
+                    (assert (= |cast.undefined.0| (+ |i| 1)))\n";
+        assert_eq!(ask(10, 9, 41), text);
+        assert_eq!(ask(2, 1, 3), text);
+        assert_eq!(ask(0, 1, 0), text);
     }
 
     #[test]
