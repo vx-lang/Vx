@@ -168,8 +168,7 @@ impl<'c> LowerToMelior<'c> for IdentifierExpr {
             Ok((cast_ref.result(0)?.into(), ptr_ty, block))
         } else if let Some(table) = gen.const_tables.get(name) {
             // A `const` table: its read-only global, which `generate_module` added.
-            let memty = Type::parse(gen.context, &table.memref_type())
-                .expect("a table's memref type parses");
+            let memty = gen.table_type(table)?;
             let get = OperationBuilder::new("memref.get_global", gen.loc())
                 .add_attributes(&[(
                     Identifier::new(gen.context, "name"),
@@ -638,8 +637,10 @@ impl<'c> LowerToMelior<'c> for StringLiteralExpr {
         gen.string_counter += 1;
 
         let module_body = gen.module.body();
-        let array_ty =
-            Type::parse(gen.context, &format!("!llvm.array<{} x i8>", str_val.len())).unwrap();
+        let array_ty = gen.llvm_array(
+            melior::ir::r#type::IntegerType::new(gen.context, 8).into(),
+            str_val.len() as u32,
+        );
         let ptr_ty = gen.ptr_ty;
 
         let global_op = OperationBuilder::new("llvm.mlir.global", gen.loc())
@@ -877,7 +878,7 @@ impl<'c> LowerToMelior<'c> for syntax::IndexAccessExpr {
             .flatten_indices(&syntax::Expr::IndexAccess(self.clone()), block)
             .expect("Failed to flatten indices for IndexAccess");
 
-        let base_ty_str = base_ty.to_string();
+        let base_memref = base_ty;
         let is_ptr = base_ty.is_llvm_pointer_type();
 
         // A lane of a vector, `v[2]`. The checker made sure that the index is a number below the
@@ -973,7 +974,6 @@ impl<'c> LowerToMelior<'c> for syntax::IndexAccessExpr {
             Ok((loaded, inner_ty, block))
         } else {
             let inner_ty = MemRefType::try_from(base_ty).map_or(gen.f32_ty, |m| m.element());
-            let inner_ty_str = inner_ty.to_string();
             let memref_extents = memref_dims(base_ty);
 
             // Slice indexing (S1): fewer indices than the tensor's rank -> a rank-reduced view
@@ -1086,28 +1086,6 @@ impl<'c> LowerToMelior<'c> for syntax::IndexAccessExpr {
 
                 let kept = indices.len()..rank;
                 let dynamic = i64::MIN; // ShapedType::kDynamic marker
-                let text = |v: Option<i64>| v.map_or("?".to_string(), |n| n.to_string());
-                let dims_str = kept
-                    .clone()
-                    .map(|d| text(base_dims[d]))
-                    .collect::<Vec<_>>()
-                    .join("x");
-                let strides_str = kept
-                    .clone()
-                    .map(|d| text(strides[d].0))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                // A row of a tile in shared memory is in shared memory too.
-                let space = crate::codegen::lower::memref_space(&base_ty_str)
-                    .map(|s| format!(", {s}"))
-                    .unwrap_or_default();
-                let result_ty_str = format!(
-                    "memref<{}x{}, strided<[{}], offset: ?>{}>",
-                    dims_str, inner_ty_str, strides_str, space
-                );
-                let result_ty = Type::parse(gen.context, &result_ty_str).ok_or_else(|| {
-                    crate::codegen::lower::LowerError::ParseType(result_ty_str.clone())
-                })?;
                 let static_sizes: Vec<i64> = kept
                     .clone()
                     .map(|d| base_dims[d].unwrap_or(dynamic))
@@ -1116,6 +1094,15 @@ impl<'c> LowerToMelior<'c> for syntax::IndexAccessExpr {
                     .clone()
                     .map(|d| strides[d].0.unwrap_or(dynamic))
                     .collect();
+                // The offset of the row is known only when the program runs. A row of a tile in
+                // shared memory is in shared memory too.
+                let result_ty: Type = MemRefType::new(
+                    inner_ty,
+                    &static_sizes,
+                    Some(strided_layout(gen.context, dynamic, &static_strides)),
+                    crate::codegen::generator::memory_space(base_memref),
+                )
+                .into();
                 let mut dynamic_sizes: Vec<Value<'c, 'c>> = Vec::new();
                 for d in kept.clone().filter(|d| base_dims[*d].is_none()) {
                     let axis = constant(&block, d as i64)?;
@@ -3601,10 +3588,8 @@ fn tensor_in_a_slot<'c>(
     src_ty: Type<'c>,
     to: Type<'c>,
 ) -> Result<Value<'c, 'c>, LowerError> {
-    let to_str = to.to_string();
-    let dst_str = &to_str["memref<".len()..to_str.len() - 1];
-    let dst_ty =
-        Type::parse(gen.context, dst_str).ok_or_else(|| LowerError::ParseType(dst_str.into()))?;
+    let dst_ty = memref_in_cell(to)
+        .ok_or_else(|| LowerError::from(format!("a slot for a tensor, not {to}")))?;
     let mut desc = desc;
     if src_ty != dst_ty {
         // A row, or a parameter that names a memory: `&mut d` of a placed local into
@@ -3945,7 +3930,7 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
                 gen,
                 block,
                 "vx_cancel_off",
-                &[(limit, "i64")],
+                &[(limit, gen.i64_ty)],
             )?;
             return cancel_call_value(gen, block);
         }
@@ -5858,7 +5843,8 @@ fn switch_print_stream<'c>(
         )])
         .build()?;
     let on = block.append_operation(on).result(0)?.into();
-    super::call_runtime_fn(gen, block, "vx_print_to_stderr", &[(on, "i32")], "i32")?;
+    let i32_ty = gen.i32_ty;
+    super::call_runtime_fn(gen, block, "vx_print_to_stderr", &[(on, i32_ty)], i32_ty)?;
     Ok(())
 }
 
@@ -5924,8 +5910,8 @@ impl<'c> LowerToMelior<'c> for syntax::expr::PrintExpr {
                     gen,
                     block,
                     "vx_print_f64_fixed",
-                    &[(wide, "f64"), (digits, "i32")],
-                    "i32",
+                    &[(wide, gen.f64_ty), (digits, gen.i32_ty)],
+                    gen.i32_ty,
                 )?;
                 continue;
             }
@@ -5978,16 +5964,17 @@ impl<'c> LowerToMelior<'c> for syntax::expr::PrintExpr {
                     gen,
                     block,
                     "vx_string_as_c_str",
-                    &[(handle, "!llvm.ptr")],
-                    "!llvm.ptr",
+                    &[(handle, gen.ptr_ty)],
+                    gen.ptr_ty,
                 )?;
-                super::call_runtime_fn(gen, block, "vx_print_str", &[(c_str, "!llvm.ptr")], "i32")?;
+                let (ptr_ty, i32_ty) = (gen.ptr_ty, gen.i32_ty);
+                super::call_runtime_fn(gen, block, "vx_print_str", &[(c_str, ptr_ty)], i32_ty)?;
                 super::call_runtime_fn(
                     gen,
                     block,
                     "vx_string_free_c_str",
-                    &[(c_str, "!llvm.ptr")],
-                    "i32",
+                    &[(c_str, ptr_ty)],
+                    i32_ty,
                 )?;
                 continue;
             }
@@ -5996,7 +5983,8 @@ impl<'c> LowerToMelior<'c> for syntax::expr::PrintExpr {
                     "print cannot print a value of type {arg_ty}"
                 )));
             }
-            super::call_runtime_fn(gen, block, "vx_print_str", &[(arg_val, "!llvm.ptr")], "i32")?;
+            let (ptr_ty, i32_ty) = (gen.ptr_ty, gen.i32_ty);
+            super::call_runtime_fn(gen, block, "vx_print_str", &[(arg_val, ptr_ty)], i32_ty)?;
         }
         if self.to_stderr {
             switch_print_stream(gen, block, false)?;
