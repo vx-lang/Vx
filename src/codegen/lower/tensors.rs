@@ -139,10 +139,8 @@ fn lower_spawn_region<'c>(
                 )
                 .result(0)?
                 .into();
-            let plain_str = memref_in_space_of(&inner.to_string(), "memref<f32>")
+            let plain = crate::codegen::generator::memref_in_space(inner, None)
                 .ok_or_else(|| LowerError::from(format!("not a memref: {inner}")))?;
-            let plain = Type::parse(gen.context, &plain_str)
-                .ok_or_else(|| LowerError::ParseType(plain_str.clone()))?;
             let (loaded, ty) = if spirv {
                 (cast_memref(gen, &block, loaded, inner, plain)?, plain)
             } else {
@@ -459,29 +457,11 @@ impl<'c> LowerToMelior<'c> for syntax::TransferExpr {
                     .filter_map(|d| d.literal().and_then(|v| v.parse().ok()))
                     .collect();
                 if static_dims.len() == dims.len() && !dims.is_empty() {
-                    let elem = match e {
-                        ElementType::F16 => Some("f16"),
-                        ElementType::F32 => Some("f32"),
-                        ElementType::F64 => Some("f64"),
-                        ElementType::BF16 => Some("bf16"),
-                        ElementType::I8 | ElementType::U8 => Some("i8"),
-                        ElementType::I16 | ElementType::U16 => Some("i16"),
-                        ElementType::I32 | ElementType::U32 => Some("i32"),
-                        ElementType::I64 | ElementType::U64 | ElementType::USize => Some("i64"),
-                        _ => None,
-                    };
-                    if let Some(elem) = elem {
-                        let shape = static_dims
-                            .iter()
-                            .map(|d| d.to_string())
-                            .collect::<Vec<_>>()
-                            .join("x");
-                        if let Some(t) =
-                            Type::parse(gen.context, &format!("memref<{shape}x{elem}>"))
-                        {
-                            target_ty = t;
-                            static_target = Some(t);
-                        }
+                    if let Some(elem) = gen.movable_element_type(&e) {
+                        let shape: Vec<i64> = static_dims.iter().map(|&d| d as i64).collect();
+                        let t = MemRefType::new(elem, &shape, None, None).into();
+                        target_ty = t;
+                        static_target = Some(t);
                     }
                 }
             }
