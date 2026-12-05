@@ -227,11 +227,19 @@ pub(crate) fn erase_memref_extents(s: &str) -> String {
 /// does.
 pub(crate) fn memref_without_extents(ty: Type<'_>) -> Type<'_> {
     match MemRefType::try_from(ty) {
-        Ok(m) if m.memory_space().is_none() && m.affine_map().is_identity() => {
+        Ok(m) if m.memory_space().is_none() && has_default_layout(ty) => {
             MemRefType::new(m.element(), &vec![i64::MIN; m.rank()], None, None).into()
         }
         _ => ty,
     }
+}
+
+/// Whether `ty` is a memref with no layout of its own, so its elements follow one another in
+/// row-major order. `strided<[1]>` is a layout, although it leaves each index as it is.
+pub(crate) fn has_default_layout(ty: Type<'_>) -> bool {
+    use melior::ir::attribute::AttributeLike;
+    MemRefType::try_from(ty)
+        .is_ok_and(|m| m.layout().is_affine_map() && m.affine_map().is_identity())
 }
 
 /// The layout `strided<[strides], offset: offset>` of a memref. `i64::MIN` in either is a `?`.
@@ -825,7 +833,7 @@ impl<'c> MeliorGenerator<'c> {
             let fills = MemRefType::try_from(to_ty).is_ok_and(|m| {
                 m.has_static_shape()
                     && m.memory_space().is_none()
-                    && m.affine_map().is_identity()
+                    && has_default_layout(to_ty)
                     && m.element() == from_ty
             });
             if fills {
@@ -3975,7 +3983,45 @@ pub(crate) fn on_chip(space: Option<crate::arch::AddressSpace>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::llvm_type_size_align;
+    use super::{has_default_layout, llvm_type_size_align, memref_without_extents, strided_layout};
+    use melior::ir::r#type::MemRefType;
+    use melior::ir::Type;
+
+    fn context() -> melior::Context {
+        let registry = melior::dialect::DialectRegistry::new();
+        melior::utility::register_all_dialects(&registry);
+        let context = melior::Context::new();
+        context.append_dialect_registry(&registry);
+        context.load_all_available_dialects();
+        context
+    }
+
+    /// `memref<4xf32>` has the default layout. `memref<4xf32, strided<[1]>>` has a layout of its
+    /// own, although that layout leaves each index as it is.
+    #[test]
+    fn a_strided_layout_is_not_the_default_layout() {
+        let context = context();
+        let f32_ty = Type::float32(&context);
+        let plain: Type = MemRefType::new(f32_ty, &[4], None, None).into();
+        let layout = strided_layout(&context, 0, &[1]);
+        let strided: Type = MemRefType::new(f32_ty, &[4], Some(layout), None).into();
+        assert!(has_default_layout(plain));
+        assert!(!has_default_layout(strided));
+    }
+
+    /// A memref with the default layout loses its extents. A memref with a layout of its own
+    /// keeps them.
+    #[test]
+    fn only_a_memref_with_the_default_layout_loses_its_extents() {
+        let context = context();
+        let f32_ty = Type::float32(&context);
+        let plain: Type = MemRefType::new(f32_ty, &[4], None, None).into();
+        let unknown: Type = MemRefType::new(f32_ty, &[i64::MIN], None, None).into();
+        let layout = strided_layout(&context, 0, &[1]);
+        let strided: Type = MemRefType::new(f32_ty, &[4], Some(layout), None).into();
+        assert_eq!(memref_without_extents(plain), unknown);
+        assert_eq!(memref_without_extents(strided), strided);
+    }
 
     /// An enum whose variants carry one kind of payload lowers to a tag and that payload. The tag
     /// is padded to the alignment of the payload.

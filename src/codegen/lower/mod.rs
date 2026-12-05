@@ -1659,8 +1659,9 @@ pub(crate) fn lower_print_call<'c>(
         _ => return Err(LowerError::UnsupportedElementType(el_ty_str.to_string())),
     };
 
-    let placed = MemRefType::try_from(arg_ty)
-        .is_ok_and(|m| m.memory_space().is_some() || !m.affine_map().is_identity());
+    let placed = MemRefType::try_from(arg_ty).is_ok_and(|m| {
+        m.memory_space().is_some() || !crate::codegen::generator::has_default_layout(arg_ty)
+    });
     if placed {
         // Strip the space and nothing else -- `memref.memory_space_cast` cannot change the shape,
         // so naming a dynamic one here made the cast invalid for any statically shaped placed
