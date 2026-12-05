@@ -542,10 +542,16 @@ fn numbered_prefix(name: &str) -> Option<&'static str> {
 
 /// The symbols `|...|` of an SMT-LIB term, with their bars, in order.
 fn quoted_symbols(text: &str) -> Vec<&str> {
-    let bars: Vec<usize> = text.match_indices('|').map(|(i, _)| i).collect();
-    bars.chunks_exact(2)
-        .map(|pair| &text[pair[0]..=pair[1]])
-        .collect()
+    let mut symbols = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find('|') {
+        let Some(len) = rest[start + 1..].find('|') else {
+            break;
+        };
+        symbols.push(&rest[start..start + len + 2]);
+        rest = &rest[start + len + 2..];
+    }
+    symbols
 }
 
 /// New names for the numbered names of a query. The names of each prefix count from 0, in the order
