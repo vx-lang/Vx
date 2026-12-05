@@ -9576,13 +9576,15 @@ struct ConvertVxToStandardPass
       // the clone serial rather than half-strided: correctness does not
       // depend on this transform firing.
       if (kernel->getAttrOfType<IntegerAttr>("vx_parallel_trip")) {
-        SmallVector<Operation *> inits, steps;
+        SmallVector<Operation *> inits, steps, bounds;
         SmallVector<Operation *> binits, bsteps, tinits, tsteps;
         gpuFunc.walk([&](Operation *op) {
           if (op->hasAttr("vx.parallel_init"))
             inits.push_back(op);
           if (op->hasAttr("vx.parallel_step"))
             steps.push_back(op);
+          if (op->hasAttr("vx.parallel_bound"))
+            bounds.push_back(op);
           if (op->hasAttr("vx.parallel_binit"))
             binits.push_back(op);
           if (op->hasAttr("vx.parallel_bstep"))
@@ -9657,7 +9659,69 @@ struct ConvertVxToStandardPass
           Operation *init = inits.front();
           Operation *step = steps.front();
           Type ivTy = init->getOperand(0).getType();
-          if (ivTy.isIntOrIndex() && !isa<IndexType>(ivTy)) {
+          if (isa<IntegerType>(ivTy) && ivTy.getIntOrFloatBitWidth() < 32) {
+            // A counter of 8 or 16 bits cannot hold the grid stride, and
+            // `iv + stride` can wrap past the end back to a value below it.
+            // So compute the next value in 64 bits, and store the end when
+            // the next value reaches it. The loop test `iv < end` then stops.
+            assert(bounds.size() == 1 &&
+                   "a grid-strided loop must have one bound store");
+            Value end = bounds.front()->getOperand(0);
+            assert(end.getType() == ivTy &&
+                   "the loop bound must have the counter's type");
+            assert(DominanceInfo(gpuFunc).properlyDominates(end, init) &&
+                   "the loop bound must be known before the loop starts");
+            bool isUnsigned = init->hasAttr("vx.parallel_unsigned");
+            Type i64Ty = IntegerType::get(gpuFunc.getContext(), 64);
+            auto widen = [&](OpBuilder &b, Location loc, Value v) -> Value {
+              if (isUnsigned)
+                return b.create<arith::ExtUIOp>(loc, i64Ty, v);
+              return b.create<arith::ExtSIOp>(loc, i64Ty, v);
+            };
+            auto stopAtEnd = [&](OpBuilder &b, Location loc,
+                                 Value wide) -> Value {
+              Value pastEnd = b.create<arith::CmpIOp>(
+                  loc,
+                  isUnsigned ? arith::CmpIPredicate::uge
+                             : arith::CmpIPredicate::sge,
+                  wide, widen(b, loc, end));
+              Value narrow = b.create<arith::TruncIOp>(loc, ivTy, wide);
+              return b.create<arith::SelectOp>(loc, pastEnd, end, narrow);
+            };
+            {
+              OpBuilder b(init);
+              Location loc = init->getLoc();
+              Type idx = b.getIndexType();
+              Value bdim =
+                  b.create<gpu::BlockDimOp>(loc, idx, gpu::Dimension::x);
+              Value bid = b.create<gpu::BlockIdOp>(loc, idx, gpu::Dimension::x);
+              Value tid =
+                  b.create<gpu::ThreadIdOp>(loc, idx, gpu::Dimension::x);
+              Value lin = b.create<arith::AddIOp>(
+                  loc, b.create<arith::MulIOp>(loc, bid, bdim), tid);
+              Value gtid = b.create<arith::IndexCastUIOp>(loc, i64Ty, lin);
+              Value first = b.create<arith::AddIOp>(
+                  loc, widen(b, loc, init->getOperand(0)), gtid);
+              init->setOperand(0, stopAtEnd(b, loc, first));
+            }
+            {
+              OpBuilder b(step);
+              Location loc = step->getLoc();
+              Type idx = b.getIndexType();
+              Value bdim =
+                  b.create<gpu::BlockDimOp>(loc, idx, gpu::Dimension::x);
+              Value gdim =
+                  b.create<gpu::GridDimOp>(loc, idx, gpu::Dimension::x);
+              Value stride = b.create<arith::IndexCastUIOp>(
+                  loc, i64Ty, b.create<arith::MulIOp>(loc, gdim, bdim));
+              Value wideStep = b.create<arith::MulIOp>(
+                  loc, widen(b, loc, step->getOperand(1)), stride);
+              Value next = b.create<arith::AddIOp>(
+                  loc, widen(b, loc, step->getOperand(0)), wideStep);
+              step->getResult(0).replaceAllUsesWith(stopAtEnd(b, loc, next));
+              step->erase();
+            }
+          } else if (ivTy.isIntOrIndex() && !isa<IndexType>(ivTy)) {
             {
               OpBuilder b(init);
               Location loc = init->getLoc();
