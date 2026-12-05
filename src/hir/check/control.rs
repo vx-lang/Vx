@@ -1423,32 +1423,17 @@ impl<'a> TypeChecker<'a> {
             } else {
                 let depth = self.scopes.len();
                 let mut made = Vec::new();
-                let mut vars = Vec::new();
                 crate::syntax::visit_expr_pruned(scrutinee, &mut |e| {
-                    if matches!(
-                        e,
-                        Expr::BinaryOp(_)
-                            | Expr::UnaryOp(_)
-                            | Expr::RelationalOp(_)
-                            | Expr::LogicalOp(_)
-                    ) || (matches!(e, Expr::FunctionCall(_) | Expr::MethodCall(_))
-                        && !self.type_can_hold_reference(&self.check_expr_type_probe(e)))
-                    {
+                    if self.gives_a_value_with_no_reference(e) {
                         return false;
                     }
-                    match e {
-                        Expr::Borrow(b) => made.push(((*b.expr).clone(), b.is_mut)),
-                        Expr::Identifier(id)
-                            if self
-                                .lookup(id.name.as_ref())
-                                .is_some_and(|(t, _)| self.type_can_hold_reference(t)) =>
-                        {
-                            vars.push(id.name.to_string());
-                        }
-                        _ => {}
+                    if let Expr::Borrow(b) = e {
+                        made.push(((*b.expr).clone(), b.is_mut));
                     }
                     true
                 });
+                let mut vars = Vec::new();
+                self.collect_passed_on_vars(scrutinee, &mut vars);
                 for (place, is_mut) in made {
                     let Some((base, path)) = Self::extract_base_and_path(&place) else {
                         continue;
