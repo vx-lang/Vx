@@ -1460,7 +1460,7 @@ pub(crate) fn lower_reduce_call<'c>(
     };
     let el_ty = memref.element();
     let rank = memref.rank();
-    let acc_ty: Type = MemRefType::new(el_ty, &[], None, None).into();
+    let acc_ty = crate::codegen::generator::cell_of(el_ty);
 
     let (init_val, _, block) = gen.generate_expr(&args[1], block)?;
     let alloca_acc = OperationBuilder::new("memref.alloca", gen.loc())

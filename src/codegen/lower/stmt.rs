@@ -298,10 +298,7 @@ impl<'c> LowerToMelior<'c> for LetDeclStmt {
         // scalar the initializer produced is stored into one.
         let (val, ty) = match ty_ann {
             Some(syntax::Type::Tensor(_, dims, _)) if dims.is_empty() && !gen.is_memref(&ty) => {
-                let buffer_ty =
-                    Type::parse(gen.context, &format!("memref<{ty}>")).ok_or_else(|| {
-                        crate::codegen::lower::LowerError::ParseType(format!("memref<{ty}>"))
-                    })?;
+                let buffer_ty = crate::codegen::generator::cell_of(ty);
                 let alloc = OperationBuilder::new("memref.alloc", gen.loc())
                     .add_attributes(&[(
                         Identifier::new(gen.context, "operandSegmentSizes"),
@@ -377,10 +374,9 @@ impl<'c> LowerToMelior<'c> for LetDeclStmt {
                 } else {
                     val
                 };
-                let parsed_memref_ty: Type =
-                    melior::ir::r#type::MemRefType::new(ty, &[], None, None).into();
-                let mut alloca_op = OperationBuilder::new("memref.alloca", gen.loc())
-                    .add_results(&[parsed_memref_ty]);
+                let slot_ty = crate::codegen::generator::cell_of(ty);
+                let mut alloca_op =
+                    OperationBuilder::new("memref.alloca", gen.loc()).add_results(&[slot_ty]);
                 // A vector's loads and stores use its own alignment, up to 64 bytes, which is
                 // more than the default alignment of the slot.
                 if ty.is_vector() {
@@ -398,7 +394,7 @@ impl<'c> LowerToMelior<'c> for LetDeclStmt {
                     .build()?;
                 block.append_operation(store_op);
                 gen.env
-                    .insert(name.to_string().into(), (alloca_val, parsed_memref_ty));
+                    .insert(name.to_string().into(), (alloca_val, slot_ty));
                 gen.allocs.insert(name.to_string());
             }
         } else {
@@ -412,7 +408,7 @@ impl<'c> LowerToMelior<'c> for LetDeclStmt {
             );
             let (val, ty) = if tensor_reference && is_any_memref(ty) && memref_in_cell(ty).is_none()
             {
-                let cell_ty: Type = melior::ir::r#type::MemRefType::new(ty, &[], None, None).into();
+                let cell_ty = crate::codegen::generator::cell_of(ty);
                 let cell: Value = block
                     .append_operation(
                         OperationBuilder::new("memref.alloca", gen.loc())

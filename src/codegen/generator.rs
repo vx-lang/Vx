@@ -338,9 +338,24 @@ fn keep_reached_functions<'c>(
 /// -- every fixture runs on both back ends against one set of CHECK lines, and a caller on one
 /// path can link a body compiled by the other. A `?` extent gives the caller no size to reserve,
 /// and a memory space means the buffer is not the caller's to allocate, so both keep returning a
-/// descriptor. (#643)
-pub(crate) fn returns_through_slot(ty_text: &str) -> bool {
-    ty_text.starts_with("memref<") && !ty_text.contains('?') && !ty_text.contains(',')
+/// descriptor. A cell that holds a descriptor is a reference, which also comes back by value.
+pub(crate) fn returns_through_slot(ty: Type<'_>) -> bool {
+    MemRefType::try_from(ty).is_ok_and(|m| {
+        m.memory_space().is_none()
+            && has_default_layout(ty)
+            && !is_any_memref(m.element())
+            && memref_dims(ty).iter().all(Option::is_some)
+    })
+}
+
+/// The memref that holds one value of `ty`, `memref<ty>`.
+pub(crate) fn cell_of(ty: Type<'_>) -> Type<'_> {
+    MemRefType::new(ty, &[], None, None).into()
+}
+
+/// A memref of `rank` whose extents are known only when the program runs, `memref<?x?xf32>`.
+pub(crate) fn dynamic_memref(element: Type<'_>, rank: usize) -> Type<'_> {
+    MemRefType::new(element, &vec![i64::MIN; rank], None, None).into()
 }
 
 /// The element of `ty` when `ty` is a memref of one value, such as `memref<f64>`,
@@ -614,7 +629,7 @@ impl<'c> MeliorGenerator<'c> {
     /// Whether a call to `name` passes a buffer for the result. A reference names a tensor that
     /// already exists, so it comes back as the result.
     pub(crate) fn uses_return_slot(&self, name: &str, ret_ty: Type<'c>) -> bool {
-        returns_through_slot(&ret_ty.to_string()) && !self.returns_reference(name)
+        returns_through_slot(ret_ty) && !self.returns_reference(name)
     }
 
     pub fn is_memref(&self, ty: &Type<'c>) -> bool {
@@ -1560,7 +1575,7 @@ impl<'c> MeliorGenerator<'c> {
             // an aggregate from C today, and guessing at the platform's rule for one would
             // produce a call that links and is wrong.
             assert!(
-                !returns_through_slot(&ret_ty.to_string()),
+                !returns_through_slot(*ret_ty),
                 "extern '{name}' returns a tensor by value; the C return convention for an \
                  aggregate is not modelled (#643)"
             );
@@ -2911,11 +2926,24 @@ impl<'c> MeliorGenerator<'c> {
     /// The LLVM struct a memref of `rank` lowers to: allocated and aligned pointers, offset,
     /// sizes and strides.
     pub(crate) fn tensor_descriptor_ty(&self, rank: usize) -> Type<'c> {
-        let mut fields = vec![self.ptr_ty, self.ptr_ty, self.i64_ty];
+        self.spaced_descriptor_ty(rank, 0)
+    }
+
+    /// The fields of the descriptor of a memref of `rank` in address space `space`: its two
+    /// pointers are in that space.
+    pub(crate) fn descriptor_fields(&self, rank: usize, space: u32) -> Vec<Type<'c>> {
+        let ptr = melior::dialect::llvm::r#type::pointer(self.context, space);
+        let mut fields = vec![ptr, ptr, self.i64_ty];
         if rank > 0 {
             let sizes = self.llvm_array(self.i64_ty, rank as u32);
             fields.extend([sizes, sizes]);
         }
+        fields
+    }
+
+    /// The descriptor of a memref of `rank` in address space `space`.
+    pub(crate) fn spaced_descriptor_ty(&self, rank: usize, space: u32) -> Type<'c> {
+        let fields = self.descriptor_fields(rank, space);
         melior::dialect::llvm::r#type::r#struct(self.context, &fields, false)
     }
 
@@ -3186,7 +3214,8 @@ impl<'c> MeliorGenerator<'c> {
         }
     }
 
-    pub(crate) fn lower_type_str(
+    /// A type argument as text, for the name of a generic struct: `type_args_name` joins these.
+    fn lower_type_str(
         &self,
         ty: &syntax::Type,
     ) -> Result<String, crate::codegen::lower::LowerError> {
@@ -3839,16 +3868,6 @@ fn unmappable_space_message(mem: &syntax::MemorySpace) -> String {
     )
 }
 
-/// The LLVM struct a memref of `rank` lowers to: allocated and aligned pointers, offset, sizes
-/// and strides.
-pub(crate) fn tensor_descriptor_str(rank: usize) -> String {
-    if rank == 0 {
-        "!llvm.struct<(ptr, ptr, i64)>".to_string()
-    } else {
-        format!("!llvm.struct<(ptr, ptr, i64, array<{rank} x i64>, array<{rank} x i64>)>")
-    }
-}
-
 /// The rank of a tensor a struct field holds as a descriptor, or `None` for any other type. A
 /// reference to a tensor is held as the descriptor too, as on the flat code generator: a pointer
 /// to the cell that holds the descriptor would dangle after the function that made the cell
@@ -3973,9 +3992,13 @@ pub(crate) fn on_chip(space: Option<crate::arch::AddressSpace>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{has_default_layout, memref_without_extents, strided_layout, MeliorGenerator};
+    use super::{
+        cell_of, has_default_layout, memref_without_extents, returns_through_slot, strided_layout,
+        MeliorGenerator,
+    };
     use melior::dialect::llvm::r#type::r#struct;
-    use melior::ir::r#type::MemRefType;
+    use melior::ir::attribute::IntegerAttribute;
+    use melior::ir::r#type::{IntegerType, MemRefType};
     use melior::ir::Type;
 
     fn context() -> melior::Context {
@@ -4012,6 +4035,26 @@ mod tests {
         let strided: Type = MemRefType::new(f32_ty, &[4], Some(layout), None).into();
         assert_eq!(memref_without_extents(plain), unknown);
         assert_eq!(memref_without_extents(strided), strided);
+    }
+
+    /// A function returns a tensor through a buffer that the caller makes only when the caller
+    /// knows the size of the tensor and can put the buffer in its own memory.
+    #[test]
+    fn only_a_tensor_with_known_extents_returns_through_a_slot() {
+        let context = context();
+        let f32_ty = Type::float32(&context);
+        let space = IntegerAttribute::new(IntegerType::new(&context, 64).into(), 1).into();
+        let known: Type = MemRefType::new(f32_ty, &[4], None, None).into();
+        let unknown: Type = MemRefType::new(f32_ty, &[i64::MIN], None, None).into();
+        let spaced: Type = MemRefType::new(f32_ty, &[4], None, Some(space)).into();
+        let layout = strided_layout(&context, 0, &[1]);
+        let strided: Type = MemRefType::new(f32_ty, &[4], Some(layout), None).into();
+        assert!(returns_through_slot(known));
+        assert!(!returns_through_slot(unknown));
+        assert!(!returns_through_slot(spaced));
+        assert!(!returns_through_slot(strided));
+        assert!(!returns_through_slot(cell_of(known)));
+        assert!(!returns_through_slot(f32_ty));
     }
 
     /// An enum whose variants carry one kind of payload lowers to a tag and that payload. The tag
