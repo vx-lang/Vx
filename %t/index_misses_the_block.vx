@@ -1,0 +1,27 @@
+pub fn k(out : &mut Tensor<i32, [?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for b in 0..4 across blocks {
+      for l in 0..32 across lanes(32) {
+        let _w = unsafe { mlir!( inputs : (%o = out : memref<?xi32>, %b = b : i32, %l = l : i32), returns : i32, dialects : ["arith", "memref"], ensures : [writes_only(out[l])]) {
+            %c32 = arith.constant 32 : i32
+            %r = arith.muli %b, %c32 : i32
+            %i = arith.addi %r, %l : i32
+            %v = arith.addi %i, %i : i32
+            %k = arith.index_cast %i : i32 to index
+            memref.store %v, %o[%k] : memref<?xi32>
+            macro.yield %v : i32
+          } };
+      }
+    }
+  }
+  return;
+}
+
+fn main() -> i32 {
+  let mut out = transfer(Tensor<i32>([128]), Memory::HBM);
+  k(&mut out);
+  let h = transfer(&out, Memory::CPU_DRAM);
+  println!("{} {} {}", h[0], h[33], h[127]);
+  return 0;
+}
+

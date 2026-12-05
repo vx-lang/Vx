@@ -4157,10 +4157,22 @@ fn reads_of_the_own_row_and_of_unwritten_tensors_still_stride() {
     );
 }
 
+/// A body lowered straight from the parser has not been through the checker, so its `spawn`
+/// carries `SpawnSplit::NotRecorded`, and the code generator asserts that a lowered body has a
+/// recorded decision. These tests are about the lowering, not the decision, so they say so.
+fn mark_splits_recorded(f: &mut crate::syntax::Function) {
+    crate::syntax::visit_exprs_mut(&mut f.body, &mut |e| {
+        if let crate::syntax::Expr::SpawnOn(sp) = e {
+            sp.split = crate::syntax::SpawnSplit::NotOffered;
+        }
+    });
+}
+
 #[test]
 fn spawn_wraps_body_in_region_markers() {
-    let f =
+    let mut f =
         parse_fn("fn k(a: i32) -> i32 { spawn on (Topology::GPU) { let x = a + 1; } return a; }");
+    mark_splits_recorded(&mut f);
     let mut w = worker();
     lower_function_to_hir(&f, &mut w).expect("lowers");
     assert_eq!(count(&w, Opcode::Spawn), 1);
@@ -4188,7 +4200,8 @@ fn value_producing_spawn_yields_through_its_end() {
     // A spawn that yields a value (no trailing `;`): the region's tail is lowered inside
     // it, the `SpawnEnd` carries the value as `operand1` and is typed with it, and that
     // instruction's register is what the function returns.
-    let f = parse_fn("fn k(a: i32) -> i32 { spawn on (Topology::GPU) { a + 1 } }");
+    let mut f = parse_fn("fn k(a: i32) -> i32 { spawn on (Topology::GPU) { a + 1 } }");
+    mark_splits_recorded(&mut f);
     let mut w = worker();
     lower_function_to_hir(&f, &mut w).expect("a value-producing spawn lowers");
     let end = w

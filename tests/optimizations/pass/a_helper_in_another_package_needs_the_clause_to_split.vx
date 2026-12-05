@@ -1,0 +1,87 @@
+//===- a_helper_in_another_package_needs_the_clause_to_split.vx ---*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `spawn` loop may trust a helper's body only when the helper is in the same package. The
+// loop that calls `adds_one_here` in this file splits. The loop that calls `adds_one_quietly`
+// splits too, because that helper says `ensures writes_only()`, which is in its signature. The
+// loop that calls `adds_one` does not split, even though the compiler can read that body: the
+// helper is in another package, and a change to that body must not decide this file's loop.
+//
+// REQUIRES: package
+// RUN: vxc %s --package helpers=tests/modules/purity_across_package --action emit-mlir 2>&1 | FileCheck %s --check-prefix=FLAT --implicit-check-not=Error
+// RUN: vxc %s --package helpers=tests/modules/purity_across_package --legacy-codegen --action emit-mlir 2>&1 | FileCheck %s --check-prefix=LEGACY --implicit-check-not=Error
+//
+// FLAT: this `spawn` loop runs on one thread: it calls `adds_one`, which the compiler cannot show writes nothing
+// FLAT-LABEL: func.func @fill_with_a_same_package_helper
+// FLAT: vx.spawn topology(500) {
+// FLAT: func.call @adds_one_here(
+// FLAT: vx_parallel_trip = 64 : i64
+// FLAT-LABEL: func.func @fill_with_a_declared_helper
+// FLAT: vx.spawn topology(500) {
+// FLAT: func.call @adds_one_quietly(
+// FLAT: vx_parallel_trip = 64 : i64
+// FLAT-LABEL: func.func @fill_with_a_body_only_helper
+// FLAT: vx.spawn topology(500) {
+// FLAT: func.call @adds_one(
+// FLAT-NOT: vx_parallel_trip
+//
+// LEGACY: this `spawn` loop runs on one thread: it calls `adds_one`, which the compiler cannot show writes nothing
+// LEGACY-LABEL: func.func @fill_with_a_same_package_helper
+// LEGACY: vx.spawn topology(500) {
+// LEGACY: func.call @adds_one_here(
+// LEGACY: vx_parallel_trip = 64 : i64
+// LEGACY-LABEL: func.func @fill_with_a_declared_helper
+// LEGACY: vx.spawn topology(500) {
+// LEGACY: func.call @adds_one_quietly(
+// LEGACY: vx_parallel_trip = 64 : i64
+// LEGACY-LABEL: func.func @fill_with_a_body_only_helper
+// LEGACY: vx.spawn topology(500) {
+// LEGACY: func.call @adds_one(
+// LEGACY-NOT: vx_parallel_trip
+import core::num;
+import helpers::helper;
+
+fn adds_one_here(x : f32) on Topology::GPU -> f32 {
+  return x + 1.0;
+}
+
+fn fill_with_a_same_package_helper() -> f32 {
+  let mut o = Tensor<f32, [64, 1], Memory::GPU_HBM>::new();
+  spawn on(Topology::GPU) {
+    for r in 0..64 {
+      o[r][0] = adds_one_here(o[r][0]);
+    }
+  }
+  return transfer(o, Memory::CPU_DRAM)[0][0];
+}
+
+fn fill_with_a_declared_helper() -> f32 {
+  let mut o = Tensor<f32, [64, 1], Memory::GPU_HBM>::new();
+  spawn on(Topology::GPU) {
+    for r in 0..64 {
+      o[r][0] = adds_one_quietly(o[r][0]);
+    }
+  }
+  return transfer(o, Memory::CPU_DRAM)[0][0];
+}
+
+fn fill_with_a_body_only_helper() -> f32 {
+  let mut o = Tensor<f32, [64, 1], Memory::GPU_HBM>::new();
+  spawn on(Topology::GPU) {
+    for r in 0..64 {
+      o[r][0] = adds_one(o[r][0]);
+    }
+  }
+  return transfer(o, Memory::CPU_DRAM)[0][0];
+}
+
+fn main() -> i32 {
+  print(fill_with_a_same_package_helper());
+  print(fill_with_a_declared_helper());
+  print(fill_with_a_body_only_helper());
+  return 0;
+}

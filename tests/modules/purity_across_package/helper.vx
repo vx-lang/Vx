@@ -1,0 +1,20 @@
+//===- helper.vx - Vx Compiler -------------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Two helpers for a `spawn` loop in another package. `adds_one` writes only its own frame, but
+// nothing in its signature says so. `adds_one_quietly` says `writes_only()`, and that clause is
+// a fact a call site in another package can trust.
+
+pub fn adds_one(x : f32) on Topology::GPU -> f32 {
+  return x + 1.0;
+}
+
+pub fn adds_one_quietly(x : f32) on Topology::GPU -> f32
+ensures writes_only()
+{
+  return x + 1.0;
+}
