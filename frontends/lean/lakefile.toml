@@ -8,7 +8,7 @@
 name = "vxlc"
 defaultTargets = ["vxlc", "vxlc-fixture", "vxlc-syntax-samples"]
 
-# The translator from Lean to Vx (#4505).
+# The translator from Lean to Vx.
 [[lean_lib]]
 name = "Vxlc"
 
@@ -18,7 +18,7 @@ name = "vxlc"
 root = "Main"
 
 # Builds a program from a syntax tree written by hand, for the tests of the printer and of the
-# build. It goes away when vxlc translates Lean code (#4508).
+# build. It goes away when vxlc translates Lean code.
 [[lean_exe]]
 name = "vxlc-fixture"
 root = "FixtureMain"

@@ -83,8 +83,10 @@ partial def printExpr : Expr → String
   | .binary op a b => s!"({printExpr a} {printBinOp op} {printExpr b})"
   | .cast e t => s!"({printExpr e} as {printTy t})"
   | .call f args => s!"{f.name}({sepBy ", " (args.map printExpr)})"
+  -- After a tuple field, the lexer reads `0.x` as the start of a number, so `t.0.x` does not
+  -- parse. A tuple field gets parentheses before any other field: `(t.0).x` and `(t.0).1`.
+  | .field e@(.tupleField _ _) n => s!"({printExpr e}).{n.name}"
   | .field e n => s!"{printExpr e}.{n.name}"
-  -- `t.0.1` would read as `t.` and the float `0.1`, so the inner field gets parentheses.
   | .tupleField e@(.tupleField _ _) i => s!"({printExpr e}).{i}"
   | .tupleField e i => s!"{printExpr e}.{i}"
   | .tuple es => s!"({sepBy ", " (es.elems.map printExpr)})"

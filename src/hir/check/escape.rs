@@ -177,7 +177,7 @@ impl<'a> TypeChecker<'a> {
         let Expr::Identifier(holder) = part else {
             return;
         };
-        if !through_mut || !self.borrow.drops.drop_reads_borrows(holder.name.as_ref()) {
+        if !through_mut || !self.drops_owner_reads_borrows(holder.name.as_ref()) {
             return;
         }
         self.errors.error_with_code(

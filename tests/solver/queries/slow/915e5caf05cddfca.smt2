@@ -1,5 +1,5 @@
 (set-info :status unsat)
-(set-option :rlimit 302)
+(set-option :rlimit 68)
 (set-logic QF_LIA)
 (declare-const |$body_0| Int)
 (declare-const |$end_0| Int)

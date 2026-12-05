@@ -84,8 +84,9 @@ fn compile_file(src: &str, extra: &[&str], solver: bool, allow_unverified: bool)
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_vxc"));
     cmd.current_dir(&root).args([src, "--action", "print-ast"]);
     cmd.args(extra);
-    // These tests are about z3. The solver written in Vx needs no z3, so it must not be chosen.
-    cmd.env_remove("VX_SOLVER");
+    // These tests are about z3. The solver written in Vx is the default, and it needs no z3, so
+    // the tests choose z3.
+    cmd.env("VX_SOLVER", "z3");
     if solver {
         // The inherited PATH, which the suite's own environment provides.
         cmd.env("PATH", std::env::var("PATH").unwrap_or_default());
@@ -289,7 +290,7 @@ fn a_contract_without_z3_does_not_advertise_the_transfer_opt_out() {
         .args([CONTRACTS, "--action", "run-jit"])
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env_remove("VX_ALLOW_UNVERIFIED")
-        .env_remove("VX_SOLVER")
+        .env("VX_SOLVER", "z3")
         .output()
         .expect("failed to run vxc");
     let stdout = format!(

@@ -43,6 +43,25 @@
 
   <ul class="posts">
     <li>
+      <a href="/blog/supply-chain-safety-in-the-compiler.html">Supply-chain safety in the compiler</a>
+      <time datetime="2026-12-03">3 December 2026</time>
+      <p>Adding a package in C++, Rust or Python lets its build scripts run native code on your
+      machine, and even <code>#![forbid(unsafe_code)]</code> leaves files, sockets, secrets and
+      child processes open at run time. In Vx, <code>comptime</code> and macros run inside
+      <code>vxc</code> with no OS access, capabilities narrow from <code>Root</code> down to one
+      <code>Folder</code> or one <code>PendingFile</code>, and <code>--audit</code> and
+      <code>--no-trusted-code</code> check or refuse every unproved assumption in a dependency.</p>
+    </li>
+    <li>
+      <a href="/blog/a-spirv-backend-for-intel-gpus.html">A SPIR-V backend for Intel GPUs</a>
+      <time datetime="2026-12-02">2 December 2026</time>
+      <p>Vx now compiles GPU kernels for <code>arch: spirv64</code> to binary SPIR-V images, runs
+      them on Intel Arc GPUs through Level Zero, and sends matrix products to oneMKL on a SYCL
+      queue. Violet White built almost all of this backend as Vx's first community target. How flat
+      arguments satisfy SPIR-V's typed pointers, five problems along the way, and running
+      every image on a CPU with PoCL.</p>
+    </li>
+    <li>
       <a href="/blog/why-vx-is-easier-to-read-than-cpp-and-rust.html">Why Vx is easier to read than C++ and Rust</a>
       <time datetime="2026-11-27">27 November 2026</time>
       <p>Vx keeps the parts of C++ and Rust that read well, and leaves out the turbofish, async

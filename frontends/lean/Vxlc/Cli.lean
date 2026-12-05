@@ -59,7 +59,7 @@ partial def parse (args : List String) (cfg : Config := {}) : Except String Conf
       | some first => .error s!"one input only, but got '{first}' and '{arg}'"
 
 /-- Run `act` on the parsed configuration, after the checks that every command shares. Prints
-`usage` for `--help`, and an error for a missing input or output. Answers the exit code. -/
+`usage` for `--help`, and an error for a missing input or output. Returns the exit code. -/
 def withConfig (name usage : String) (args : List String)
     (act : Config → String → FilePath → IO UInt32) : IO UInt32 := do
   match parse args with

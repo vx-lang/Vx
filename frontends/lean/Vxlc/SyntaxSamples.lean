@@ -84,6 +84,7 @@ def module : Except String Module := do
     .field (.var p) x,
     .tupleField (.var t) 0,
     .tupleField (.tupleField (.var t) 0) 1,
+    .field (.tupleField (.var t) 0) x,
     pointLit,
     .variant shape [] empty [],
     .variant shape [] circle [.lit (.f64 0)],
@@ -263,7 +264,7 @@ def missing (m : Module) : List Lean.Name :=
   treeTypes.flatMap fun (type, ctors) =>
     ctors.zipIdx.filterMap fun (ctor, i) => if used.contains (type, i) then none else some ctor
 
-/-- The checked constructors must refuse what Vx refuses. Answers each one that does not. -/
+/-- The checked constructors must refuse what Vx refuses. Returns each one that does not. -/
 def wrongRefusals : List String :=
   let names := reservedWords.filter (Ident.ofString? · |>.isSome)
   let sizes := [0, 1, 7].filter fun n => (Tuple.of? (List.replicate n ())).isSome

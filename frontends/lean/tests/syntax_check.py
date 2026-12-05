@@ -14,7 +14,7 @@ grammar that breaks vxlc fails here:
 3. Every keyword of the Vx lexer (`KEYWORDS` in `src/lexer.rs`) must be in `reservedWords` of
    `Vxlc/IR/VxAST.lean`. Otherwise vxlc can give a name that Vx reads as a keyword.
 
-It needs the vxlc binaries (`lake -d frontends/lean build`) and `vxc` (`cargo build --release`).
+It needs the vxlc binaries (`cd frontends/lean && lake build`) and `vxc` (`cargo build --release`).
 It exits with 1 when a check fails.
 
 Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -49,7 +49,7 @@ def find_vxc(named):
 
 
 def check_samples(vxc):
-    """Write the sample file, and parse it with vxc. Answers the failures."""
+    """Write the sample file, and parse it with vxc. Returns the failures."""
     OUT.mkdir(parents=True, exist_ok=True)
     file = OUT / "samples.vx"
     done = subprocess.run([str(SAMPLES), str(file)], capture_output=True, text=True)
@@ -65,7 +65,7 @@ def check_samples(vxc):
 
 
 def check_keywords():
-    """Each keyword of the lexer must be a reserved word of vxlc. Answers the failures."""
+    """Each keyword of the lexer must be a reserved word of vxlc. Returns the failures."""
     lexer_words = KEYWORD.findall(LEXER.read_text())
     if not lexer_words:
         return [f"found no keywords in {LEXER}. Its KEYWORDS table changed, so fix KEYWORD here."]
@@ -86,7 +86,7 @@ def main():
     args = parser.parse_args()
 
     if not SAMPLES.exists():
-        sys.exit(f"{SAMPLES} is missing. Build it with: lake -d {FRONTEND} build")
+        sys.exit(f"{SAMPLES} is missing. Build it with: cd {FRONTEND} && lake build")
     failures = check_samples(find_vxc(args.vxc)) + check_keywords()
     for f in failures:
         print(f"FAIL {f}")

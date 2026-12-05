@@ -14,9 +14,14 @@
 //===----------------------------------------------------------------------===//
 
 use super::super::*;
+use super::old_values::{OldValues, Place};
+use super::raw::expr_mentions;
 use crate::hir::check_state::{
     ComptimeCheck, ComptimeCheckProblem, ComptimeCheckProblemKind, ComptimeEvalFlow,
 };
+use crate::hir::prover::substitute_names;
+use crate::symbol::Symbol;
+use crate::syntax::expr::visit_expr;
 use std::collections::HashMap;
 
 /// What running a `comptime` block produced.
@@ -107,6 +112,10 @@ impl<'a> TypeChecker<'a> {
         }
         if interpretation.call_depth_exceeded {
             self.report_comptime_depth_exceeded(&span);
+            return ComptimeFold::Refused;
+        }
+        if interpretation.call_limit_reached {
+            self.report_comptime_call_limit(&span);
             return ComptimeFold::Refused;
         }
         if let Some(loop_span) = interpretation.loop_limit_reached_at {
@@ -256,6 +265,23 @@ impl<'a> TypeChecker<'a> {
                 "compile-time evaluation ran more than {} loop iterations and was stopped. A \
                  loop whose end condition is never reached is the usual cause.",
                 crate::hir::check_state::MAX_LOOP_STEPS
+            ),
+            Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
+        );
+    }
+
+    /// E8017, for a block or an assert that made more calls than the limit.
+    pub(crate) fn report_comptime_call_limit(&mut self, span: &Span) {
+        if self.speculating || self.consteval.closure_body_depth > 0 {
+            return;
+        }
+        self.errors.error_with_code(
+            crate::diagnostic::DiagnosticCode::E8017,
+            format!(
+                "compile-time evaluation made more than {} calls here, so the compiler \
+                 stopped it. Usually a function calls itself two or more times, so its calls \
+                 grow at each level.",
+                crate::hir::check_state::MAX_COMPTIME_CALLS
             ),
             Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
         );
@@ -754,8 +780,11 @@ impl<'a> TypeChecker<'a> {
         let borrows_before = self.borrow.snapshot();
         // The prover's facts follow the paths: the `then` branch knows the condition and the
         // `else` branch its negation, and what a branch learns ends with it.
-        let facts_before = self.consteval.constraints.len();
-        let prefix_before = self.consteval.constraints.clone();
+        let start = BranchStart {
+            facts: self.consteval.constraints.clone(),
+            old_value_count: self.old_values.len(),
+        };
+        let facts_before = start.facts.len();
         let pointers_before = self.pointer_facts.clone();
         let cond_fact = (!if_expr.is_comptime && crate::hir::prover::is_modelled(&if_expr.cond))
             .then(|| (*if_expr.cond).clone());
@@ -791,7 +820,7 @@ impl<'a> TypeChecker<'a> {
         let then_facts = self.consteval.constraints.split_off(facts_before);
         // An assignment in the `then` branch renames the facts from before the `if` in place, so
         // the `else` branch starts from a copy of them.
-        let then_prefix = std::mem::replace(&mut self.consteval.constraints, prefix_before.clone());
+        let then_prefix = std::mem::replace(&mut self.consteval.constraints, start.facts.clone());
         let pointers_then = std::mem::replace(&mut self.pointer_facts, pointers_before);
         if let Some(c) = &cond_fact {
             self.consteval
@@ -932,7 +961,7 @@ impl<'a> TypeChecker<'a> {
             .filter(|(_, ends_early)| !ends_early)
             .map(|(end, _)| end)
             .collect();
-        self.consteval.constraints = facts_after_branches(prefix_before, reaching);
+        self.consteval.constraints = facts_after_branches(start, reaching, &self.old_values);
         let joined = match (marks_after_then, marks_after_else) {
             (Some(a), Some(b)) => Self::union_moved(a, b),
             (Some(a), None) | (None, Some(a)) => a,
@@ -1647,8 +1676,11 @@ impl<'a> TypeChecker<'a> {
                 let mut arm_borrows = Vec::new();
                 let mut joined: Option<Vec<std::collections::HashSet<String>>> = None;
                 // Each arm starts from the facts before the `match`, and the arms join after it.
-                let facts_before = self.consteval.constraints.len();
-                let prefix_before = self.consteval.constraints.clone();
+                let start = BranchStart {
+                    facts: self.consteval.constraints.clone(),
+                    old_value_count: self.old_values.len(),
+                };
+                let facts_before = start.facts.len();
                 let mut ends_after = Vec::new();
                 let mut every_arm_ends = !arms.is_empty();
                 let values_before = self.consteval.env.clone();
@@ -1677,7 +1709,7 @@ impl<'a> TypeChecker<'a> {
                     self.pointer_facts = pointers_before.clone();
                     // An arm renames the facts from before the `match` in place, so each arm
                     // starts from a copy of them.
-                    self.consteval.constraints = prefix_before.clone();
+                    self.consteval.constraints = start.facts.clone();
                     self.restore_moved(marks_before.clone());
                     if i > 0 {
                         arm_borrows.extend(self.borrow.next_branch(&borrows_before));
@@ -1836,14 +1868,15 @@ impl<'a> TypeChecker<'a> {
                 // With no `_` arm, the code after the `match` can come from before it.
                 if !has_wildcard {
                     ends_after.push(BranchEnd {
-                        before: prefix_before.clone(),
+                        before: start.facts.clone(),
                         learned: Vec::new(),
                     });
                 }
                 if every_arm_ends {
                     ends_after.clear();
                 }
-                self.consteval.constraints = facts_after_branches(prefix_before, ends_after);
+                self.consteval.constraints =
+                    facts_after_branches(start, ends_after, &self.old_values);
 
                 // Coverage. An enum or a `bool` can be enumerated, so a missing case is a fact
                 // about the match wherever it sits: the uncovered value falls through, and if
@@ -2379,6 +2412,11 @@ impl<'a> TypeChecker<'a> {
     }
 }
 
+struct BranchStart {
+    facts: Vec<Expr>,
+    old_value_count: usize,
+}
+
 /// What the prover knows where a branch reaches the code after the branches.
 struct BranchEnd {
     /// The facts from before the branches, as the branch changed them.
@@ -2387,12 +2425,26 @@ struct BranchEnd {
     learned: Vec<Expr>,
 }
 
-/// The prover's facts after branches. `before` holds the facts from before the branches, and
-/// `reaching` the branches that reach the code after them.
-fn facts_after_branches(before: Vec<Expr>, mut reaching: Vec<BranchEnd>) -> Vec<Expr> {
+struct BranchOldValues<'a> {
+    start: &'a BranchStart,
+    old_values: &'a OldValues,
+    firsts: Vec<HashMap<Place, Symbol>>,
+    names: HashMap<Place, Symbol>,
+}
+
+struct UnifiedFact {
+    fact: Expr,
+    kept_by_branch: Vec<Vec<Place>>,
+}
+
+fn facts_after_branches(
+    start: BranchStart,
+    mut reaching: Vec<BranchEnd>,
+    old_values: &OldValues,
+) -> Vec<Expr> {
     match reaching.len() {
         0 => {
-            let mut facts = before;
+            let mut facts = start.facts;
             facts.push(crate::hir::prover::unreachable_fact());
             facts
         }
@@ -2402,40 +2454,195 @@ fn facts_after_branches(before: Vec<Expr>, mut reaching: Vec<BranchEnd>) -> Vec<
             facts.extend(end.learned);
             facts
         }
-        _ => join_facts_of_branches(&before, reaching),
+        _ => join_facts_of_branches(&start, reaching, old_values),
     }
 }
 
-/// The prover's facts after branches that reach the code after them, `ends`. `before` holds the
-/// facts from before the branches. A branch changes such a fact in place when it changes a
-/// variable of the fact: an assignment renames the old value to `$old_N`, and any other change
-/// ends the fact.
+fn prefer_last_branch_name(firsts: &[HashMap<Place, Symbol>]) -> HashMap<Place, Symbol> {
+    let mut names = HashMap::new();
+    for first in firsts {
+        names.extend(
+            first
+                .iter()
+                .map(|(place, name)| (place.clone(), name.clone())),
+        );
+    }
+    names
+}
+
+/// Gives each place's old value before the branches one shared `$old_N` name across all branches.
+/// Picks the last branch's name so an inner `else if` chain moves its learned facts without a copy.
+fn unify_branch_old_values<'a>(
+    start: &'a BranchStart,
+    ends: &mut [BranchEnd],
+    old_values: &'a OldValues,
+) -> BranchOldValues<'a> {
+    let mut firsts = Vec::with_capacity(ends.len());
+    for end in ends.iter() {
+        let mut first = HashMap::new();
+        for (fact, before) in end.before.iter().zip(&start.facts) {
+            if fact != before {
+                visit_new_old_values(fact, start, old_values, |place, name| {
+                    if let Some(previous) = first.insert(place, name.clone()) {
+                        assert_eq!(
+                            previous, *name,
+                            "a branch gives the old value of a place one name"
+                        );
+                    }
+                });
+            }
+        }
+        firsts.push(first);
+    }
+    let names = prefer_last_branch_name(&firsts);
+    for (end, first) in ends.iter_mut().zip(&firsts) {
+        let mut renames = HashMap::new();
+        for (place, old_name) in first {
+            let name = &names[place];
+            if name != old_name {
+                assert_eq!(
+                    old_values.type_of(old_name),
+                    old_values.type_of(name),
+                    "the old values of one place have one type"
+                );
+                renames.insert(old_name.clone(), ident(name));
+            }
+        }
+        if renames.is_empty() {
+            continue;
+        }
+        let mentions_renamed = |fact: &Expr| renames.keys().any(|name| expr_mentions(fact, name));
+        for (fact, before) in end.before.iter_mut().zip(&start.facts) {
+            if fact != before && mentions_renamed(fact) {
+                *fact = substitute_names(fact, &renames);
+            }
+        }
+        for fact in &mut end.learned {
+            if mentions_renamed(fact) {
+                *fact = substitute_names(fact, &renames);
+            }
+        }
+    }
+    BranchOldValues {
+        start,
+        old_values,
+        firsts,
+        names,
+    }
+}
+
+impl BranchOldValues<'_> {
+    fn unify_prior_fact(
+        &self,
+        slot: usize,
+        ends: &[BranchEnd],
+        no_fact: &Expr,
+    ) -> Option<UnifiedFact> {
+        if ends.iter().any(|end| end.before[slot] == *no_fact) {
+            return None;
+        }
+        let mut places = Vec::new();
+        for end in ends {
+            visit_new_old_values(
+                &end.before[slot],
+                self.start,
+                self.old_values,
+                |place, _| {
+                    if !places.contains(&place) {
+                        places.push(place);
+                    }
+                },
+            );
+        }
+        if places.is_empty() {
+            return None;
+        }
+        fn with_names<'a>(
+            e: &'a Expr,
+            ps: &[Place],
+            names: &HashMap<Place, Symbol>,
+        ) -> std::borrow::Cow<'a, Expr> {
+            let Some((first_place, rest)) = ps.split_first() else {
+                return std::borrow::Cow::Borrowed(e);
+            };
+            let mut acc = first_place.replace_in(e, &ident(&names[first_place]));
+            for p in rest {
+                acc = p.replace_in(&acc, &ident(&names[p]));
+            }
+            std::borrow::Cow::Owned(acc)
+        }
+        let fact = with_names(&self.start.facts[slot], &places, &self.names).into_owned();
+        let mut kept_by_branch = Vec::with_capacity(ends.len());
+        for (end, first) in ends.iter().zip(&self.firsts) {
+            let kept: Vec<Place> = places
+                .iter()
+                .filter(|p| !first.contains_key(*p))
+                .cloned()
+                .collect();
+            if *with_names(&end.before[slot], &kept, &self.names) != fact {
+                return None;
+            }
+            kept_by_branch.push(kept);
+        }
+        Some(UnifiedFact {
+            fact,
+            kept_by_branch,
+        })
+    }
+}
+
+/// Joins the prover's facts from branches that reach the code after them.
 ///
-/// - A fact that no branch changed holds after the branches.
-/// - A fact that one branch changed takes the version of that branch. It names the old values,
-///   and the other branches changed no variable of it. Those branches also keep the fact as it was.
-/// - The other facts hold only in their branch. So the code after the branches knows "the facts
-///   of the first branch, or the facts of the second".
-fn join_facts_of_branches(before: &[Expr], ends: Vec<BranchEnd>) -> Vec<Expr> {
+/// - A fact that no branch changed, or that every branch renamed to the same `$old_N`, stays as one
+///   top-level fact.
+/// - A fact that some branches renamed and others kept stays as one renamed fact, and each keeping
+///   branch adds `place == $old_N`.
+/// - When a branch ends a fact (for example through `&mut`), a fact changed in one branch keeps
+///   that version at the top level and the original in other branches. A fact changed in several
+///   branches moves into each branch's disjunct.
+/// - Facts learned inside each branch combine into one `or` fact ("one branch or another").
+fn join_facts_of_branches(
+    start: &BranchStart,
+    mut ends: Vec<BranchEnd>,
+    old_values: &OldValues,
+) -> Vec<Expr> {
     assert!(
-        ends.iter().all(|e| e.before.len() == before.len()),
+        ends.iter().all(|e| e.before.len() == start.facts.len()),
         "a branch keeps the facts before it"
     );
+    let unified = unify_branch_old_values(start, &mut ends, old_values);
+
     let no_fact = crate::hir::check::raw::no_fact();
-    let mut joined = Vec::with_capacity(before.len());
+    let moved = ident(&Symbol::from(""));
+    let mut joined = Vec::with_capacity(start.facts.len());
     let mut either: Vec<Vec<Expr>> = vec![Vec::new(); ends.len()];
+    let mut kept: Vec<Vec<Place>> = vec![Vec::new(); ends.len()];
     let is_worth_keeping = |fact: &Expr| *fact != no_fact && is_a_condition(fact);
     let keep = |facts: &mut Vec<Expr>, fact: &Expr| {
         if is_worth_keeping(fact) {
             facts.push(fact.clone());
         }
     };
-    for (k, fact) in before.iter().enumerate() {
+    for (k, fact) in start.facts.iter().enumerate() {
+        if ends[1..].iter().all(|e| e.before[k] == ends[0].before[k]) {
+            joined.push(std::mem::replace(&mut ends[0].before[k], moved.clone()));
+            continue;
+        }
+        if let Some(u) = unified.unify_prior_fact(k, &ends, &no_fact) {
+            joined.push(u.fact);
+            for (branch_kept, places) in kept.iter_mut().zip(u.kept_by_branch) {
+                for p in places {
+                    if !branch_kept.contains(&p) {
+                        branch_kept.push(p);
+                    }
+                }
+            }
+            continue;
+        }
         let changed: Vec<usize> = (0..ends.len())
             .filter(|&j| ends[j].before[k] != *fact)
             .collect();
         match changed[..] {
-            [] => joined.push(fact.clone()),
             [one] => {
                 joined.push(ends[one].before[k].clone());
                 for (j, facts) in either.iter_mut().enumerate() {
@@ -2452,9 +2659,6 @@ fn join_facts_of_branches(before: &[Expr], ends: Vec<BranchEnd>) -> Vec<Expr> {
             }
         }
     }
-    // Move the learned facts, do not copy them. In an `else if` chain, the fact that an inner `if`
-    // joined holds the facts of all the `if`s inside it. With a copy at each link, the time grows
-    // with the cube of the length of the chain.
     for (j, end) in ends.into_iter().enumerate() {
         for fact in end.learned {
             // A marker is a note for a later error, and the prover skips it.
@@ -2463,6 +2667,18 @@ fn join_facts_of_branches(before: &[Expr], ends: Vec<BranchEnd>) -> Vec<Expr> {
             } else if is_worth_keeping(&fact) {
                 either[j].push(fact);
             }
+        }
+    }
+    for (facts, places) in either.iter_mut().zip(kept) {
+        for p in places {
+            let name = &unified.names[&p];
+            facts.push(Expr::RelationalOp(RelationalOpExpr {
+                lhs: Box::new(old_values.place_of(name).clone()),
+                op: RelationalOp::Eq,
+                rhs: Box::new(ident(name)),
+                span: Span::default(),
+                operand_ty: None,
+            }));
         }
     }
     // A branch that knows nothing new makes "one branch or another" say nothing.
@@ -2474,6 +2690,25 @@ fn join_facts_of_branches(before: &[Expr], ends: Vec<BranchEnd>) -> Vec<Expr> {
         ));
     }
     joined
+}
+
+fn ident(name: &Symbol) -> Expr {
+    Expr::Identifier(IdentifierExpr::new(name.clone(), Span::default()))
+}
+
+fn visit_new_old_values(
+    fact: &Expr,
+    start: &BranchStart,
+    old_values: &OldValues,
+    mut visit: impl FnMut(Place, &Symbol),
+) {
+    visit_expr(fact, &mut |expr| {
+        if let Expr::Identifier(id) = expr {
+            if let Some(place) = old_values.place_if_new(&id.name, start.old_value_count) {
+                visit(Place::of(place).expect("old value place"), &id.name);
+            }
+        }
+    });
 }
 
 /// Whether the prover can read the fact `e` as true or false. It knows only numbers, so a `bool`
@@ -2651,12 +2886,10 @@ fn is_struct_like(ty: &Type) -> bool {
 mod tests {
     use super::*;
 
-    /// `t < k`
-    fn t_less_than(k: &str) -> Expr {
-        let t = IdentifierExpr::new("t".into(), Span::default());
+    fn less_than(value: Expr, k: &str) -> Expr {
         let k = NumberExpr::new(k.into(), None, Span::default());
         Expr::RelationalOp(RelationalOpExpr::new(
-            Box::new(Expr::Identifier(t)),
+            Box::new(value),
             RelationalOp::Lt,
             Box::new(Expr::Number(k)),
             Span::default(),
@@ -2676,7 +2909,8 @@ mod tests {
     /// after it, so a copy at each link made the check slow.
     #[test]
     fn join_moves_the_learned_facts_of_each_branch() {
-        let (then_fact, else_fact) = (t_less_than("1"), t_less_than("2"));
+        let t = ident(&"t".into());
+        let (then_fact, else_fact) = (less_than(t.clone(), "1"), less_than(t.clone(), "2"));
         let then_number: *const Expr = right_side(&then_fact);
         let else_number: *const Expr = right_side(&else_fact);
         let branches = vec![
@@ -2689,8 +2923,15 @@ mod tests {
                 learned: vec![else_fact],
             },
         ];
-        let joined = join_facts_of_branches(&[], branches);
-        let expected = join_with(vec![t_less_than("1"), t_less_than("2")], LogicalOp::Or);
+        let start = BranchStart {
+            facts: Vec::new(),
+            old_value_count: 0,
+        };
+        let joined = join_facts_of_branches(&start, branches, &OldValues::default());
+        let expected = join_with(
+            vec![less_than(t.clone(), "1"), less_than(t, "2")],
+            LogicalOp::Or,
+        );
         assert_eq!(joined, [expected], "the join gives `t < 1 || t < 2`");
         let Expr::LogicalOp(or) = &joined[0] else {
             unreachable!("the joined fact is `t < 1 || t < 2`")
@@ -2700,5 +2941,181 @@ mod tests {
                 && std::ptr::eq(right_side(&or.rhs), else_number),
             "the joined fact holds the facts of the branches, not copies of them"
         );
+    }
+
+    #[test]
+    fn join_gives_one_name_to_an_old_value_that_both_branches_name() {
+        let t = ident(&"t".into());
+        let start = BranchStart {
+            facts: vec![less_than(t.clone(), "20")],
+            old_value_count: 0,
+        };
+        let mut old_values = OldValues::default();
+        let first = old_values.new_name(&ElementType::I32, &t);
+        let last = old_values.new_name(&ElementType::I32, &t);
+        let branches = [first, last.clone()].map(|name| BranchEnd {
+            before: vec![less_than(name, "20")],
+            learned: Vec::new(),
+        });
+
+        let joined = join_facts_of_branches(&start, Vec::from(branches), &old_values);
+
+        assert_eq!(joined, [less_than(last, "20")]);
+    }
+
+    #[test]
+    fn join_says_a_branch_kept_the_value_that_another_branch_changed() {
+        let field = Expr::MemberAccess(MemberAccessExpr::new(
+            Box::new(ident(&"c".into())),
+            "n".into(),
+            Span::default(),
+        ));
+        let start = BranchStart {
+            facts: vec![
+                less_than(field.clone(), "20"),
+                less_than(field.clone(), "10"),
+            ],
+            old_value_count: 0,
+        };
+        let mut old_values = OldValues::default();
+        let old = old_values.new_name(&ElementType::I32, &field);
+        let learned = less_than(field.clone(), "2");
+        let branches = vec![
+            BranchEnd {
+                before: vec![less_than(old.clone(), "20"), less_than(old.clone(), "10")],
+                learned: vec![learned.clone()],
+            },
+            BranchEnd {
+                before: start.facts.clone(),
+                learned: Vec::new(),
+            },
+        ];
+        let kept = Expr::RelationalOp(RelationalOpExpr::new(
+            Box::new(field),
+            RelationalOp::Eq,
+            Box::new(old.clone()),
+            Span::default(),
+        ));
+
+        let joined = join_facts_of_branches(&start, branches, &old_values);
+
+        assert_eq!(
+            joined,
+            [
+                less_than(old.clone(), "20"),
+                less_than(old, "10"),
+                join_with(vec![learned, kept], LogicalOp::Or),
+            ]
+        );
+    }
+
+    #[test]
+    fn join_keeps_a_fact_that_one_branch_ended_only_in_the_other_branches() {
+        let t = ident(&"t".into());
+        let original = less_than(t.clone(), "20");
+        let start = BranchStart {
+            facts: vec![original.clone()],
+            old_value_count: 0,
+        };
+        let mut old_values = OldValues::default();
+        let old = old_values.new_name(&ElementType::I32, &t);
+        let renamed = less_than(old, "20");
+        let learned = less_than(t, "1");
+        let no_fact = crate::hir::check::raw::no_fact();
+        let branches = vec![
+            BranchEnd {
+                before: vec![no_fact.clone()],
+                learned: vec![learned.clone()],
+            },
+            BranchEnd {
+                before: vec![renamed.clone()],
+                learned: Vec::new(),
+            },
+            BranchEnd {
+                before: start.facts.clone(),
+                learned: Vec::new(),
+            },
+        ];
+
+        let joined = join_facts_of_branches(&start, branches, &old_values);
+
+        assert_eq!(
+            joined,
+            [
+                no_fact,
+                join_with(vec![learned, renamed, original], LogicalOp::Or),
+            ]
+        );
+    }
+
+    #[test]
+    fn join_moves_the_facts_of_the_last_branch_when_it_renames_the_first() {
+        let t = ident(&"t".into());
+        let start = BranchStart {
+            facts: vec![less_than(t.clone(), "20")],
+            old_value_count: 0,
+        };
+        let mut old_values = OldValues::default();
+        let first = old_values.new_name(&ElementType::I32, &t);
+        let last = old_values.new_name(&ElementType::I32, &t);
+        let last_learned = less_than(last.clone(), "2");
+        let last_number: *const Expr = right_side(&last_learned);
+        let branches = vec![
+            BranchEnd {
+                before: vec![less_than(first.clone(), "20")],
+                learned: vec![less_than(first, "1")],
+            },
+            BranchEnd {
+                before: vec![less_than(last.clone(), "20")],
+                learned: vec![last_learned],
+            },
+        ];
+
+        let joined = join_facts_of_branches(&start, branches, &old_values);
+
+        let expected = join_with(
+            vec![less_than(last.clone(), "1"), less_than(last.clone(), "2")],
+            LogicalOp::Or,
+        );
+        assert_eq!(joined, [less_than(last, "20"), expected]);
+        let Expr::LogicalOp(or) = &joined[1] else {
+            unreachable!("the joined fact holds the facts learned in both branches")
+        };
+        assert!(
+            std::ptr::eq(right_side(&or.rhs), last_number),
+            "the join keeps the last branch's fact without a copy"
+        );
+    }
+
+    #[test]
+    fn join_keeps_facts_linear_over_sequential_branches() {
+        let t = ident(&"t".into());
+        let mut facts = vec![less_than(t.clone(), "20")];
+        let mut old_values = OldValues::default();
+        for i in 0..32 {
+            let start = BranchStart {
+                facts,
+                old_value_count: old_values.len(),
+            };
+            let branches = ["9", "10"].map(|bound| {
+                let old = old_values.new_name(&ElementType::I32, &t);
+                let names = HashMap::from([("t".into(), old)]);
+                BranchEnd {
+                    before: start
+                        .facts
+                        .iter()
+                        .map(|fact| substitute_names(fact, &names))
+                        .collect(),
+                    learned: vec![less_than(t.clone(), bound)],
+                }
+            });
+            facts = join_facts_of_branches(&start, Vec::from(branches), &old_values);
+            assert_eq!(facts.len(), i + 2);
+            let mut nodes = 0;
+            for fact in &facts {
+                visit_expr(fact, &mut |_| nodes += 1);
+            }
+            assert!(nodes <= 3 + 7 * (i + 1), "too many fact nodes: {nodes}");
+        }
     }
 }

@@ -28,38 +28,39 @@ pub fn vec_bytes(cap : i64, elem_size : i64) -> i64 {
   return cap * elem_size;
 }
 
-/// The alignment of a buffer: 16 bytes, the most any Vx scalar type needs, until Vx has
-/// `alignof<T>()`.
+/// The least alignment of a buffer, 16 bytes. An element type can need more: `heap_align<T>()`
+/// gives the alignment for a buffer of `T`.
 pub fn vec_align() -> i64 {
   return 16;
 }
 
-/// A buffer for `cap` elements of `elem_size` bytes. For zero bytes it allocates nothing and
-/// gives the address `vec_align()`, which is aligned and not null.
-pub fn vec_alloc(elem_size : i64, cap : i64) -> *mut i8 {
+/// A buffer for `cap` elements of `elem_size` bytes at `align`. For zero bytes it allocates
+/// nothing and gives the address `vec_align()`, which is not null.
+pub fn vec_alloc(elem_size : i64, cap : i64, align : i64) -> *mut i8 {
   let bytes = vec_bytes(cap, elem_size);
   if bytes == 0 {
     return unsafe { vec_align() as *mut i8 };
   }
-  let p = alloc(bytes, vec_align());
+  let p = alloc(bytes, align);
   if is_null_mut(p) {
     panic("Vec: out of memory");
   }
   return p;
 }
 
-/// The buffer of `old_cap` elements resized to `new_cap`, keeping its contents. A buffer of zero
-/// bytes is not allocated, so it gets a new one. `ptr` is invalid afterwards.
-fn vec_grow(ptr : *mut i8, old_cap : i64, new_cap : i64, elem_size : i64) -> *mut i8 {
+/// The buffer of `old_cap` elements resized to `new_cap`, keeping its contents and its alignment
+/// `align`. A buffer of zero bytes is not allocated, so it gets a new one. `ptr` is invalid
+/// afterwards.
+fn vec_grow(ptr : *mut i8, old_cap : i64, new_cap : i64, elem_size : i64, align : i64) -> *mut i8 {
   let bytes = vec_bytes(new_cap, elem_size);
   if bytes == 0 {
     return ptr;
   }
   let old_bytes = vec_bytes(old_cap, elem_size);
   if old_bytes == 0 {
-    return vec_alloc(elem_size, new_cap);
+    return vec_alloc(elem_size, new_cap, align);
   }
-  let p = unsafe { grow(ptr, old_bytes, bytes, vec_align()) };
+  let p = unsafe { grow(ptr, old_bytes, bytes, align) };
   if is_null_mut(p) {
     panic("Vec: out of memory");
   }
@@ -117,7 +118,7 @@ Vec<T> {
 
   /// An empty vector with room for `capacity` elements before it has to grow.
   pub fn with_capacity(capacity : i32) -> Vec<T> {
-    let ptr : *mut T = vec_alloc(sizeof<T>(), capacity as i64);
+    let ptr : *mut T = vec_alloc(sizeof<T>(), capacity as i64, heap_align<T>());
     return Vec<T> {
       data : ptr, len : 0, capacity : capacity
     };
@@ -178,7 +179,7 @@ Vec<T> {
         new_cap = self.capacity * 2;
       }
       let ptr : *mut i8 = self.data;
-      self.data = vec_grow(ptr, self.capacity as i64, new_cap as i64, sizeof<T>());
+      self.data = vec_grow(ptr, self.capacity as i64, new_cap as i64, sizeof<T>(), heap_align<T>());
       self.capacity = new_cap;
     }
     unsafe { self.data[self.len] = val; }
@@ -215,7 +216,7 @@ Vec<T> {
         new_cap = doubled;
       }
       let ptr : *mut i8 = self.data;
-      self.data = vec_grow(ptr, self.capacity as i64, new_cap, sizeof<T>());
+      self.data = vec_grow(ptr, self.capacity as i64, new_cap, sizeof<T>(), heap_align<T>());
       self.capacity = new_cap as i32;
     }
     unsafe {
@@ -287,7 +288,7 @@ Vec<T> {
         new_cap = doubled;
       }
       let ptr : *mut i8 = self.data;
-      self.data = vec_grow(ptr, self.capacity as i64, new_cap, sizeof<T>());
+      self.data = vec_grow(ptr, self.capacity as i64, new_cap, sizeof<T>(), heap_align<T>());
       self.capacity = new_cap as i32;
     }
   }
@@ -430,7 +431,7 @@ impl<T> Drop for Vec<T> {
     // A buffer of zero bytes was not allocated.
     if self.capacity > 0 && sizeof<T>() > 0 {
       let ptr_i8 : *mut i8 = self.data;
-      unsafe { dealloc(ptr_i8, vec_align()) };
+      unsafe { dealloc(ptr_i8, heap_align<T>()) };
     }
   }
 }
