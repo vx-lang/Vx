@@ -498,7 +498,7 @@ impl<'a> TypeChecker<'a> {
         &mut self,
         root: usize,
         body_before: Vec<Statement>,
-        state_before: crate::hir::checker_snapshot::CheckerSnapshot,
+        state_before: Box<crate::hir::checker_snapshot::CheckerSnapshot>,
         first: LoopPassEnd,
         return_type: &Type,
         header: crate::hir::stmt::LoopHeader,
@@ -533,12 +533,12 @@ impl<'a> TypeChecker<'a> {
             }
             let (_, held_until_return) = after_first.get_or_insert_with(|| {
                 (
-                    self.snapshot_since(&state_before),
+                    Box::new(self.snapshot_since(&state_before)),
                     self.borrow.held_until_return.clone(),
                 )
             });
             let held_until_return = held_until_return.clone();
-            self.restore(state_before.clone());
+            self.restore((*state_before).clone());
             self.borrow.held_until_return.extend(held_until_return);
             for (base, record) in &carried {
                 self.borrow.record_again(base.as_ref(), record.clone());
@@ -565,7 +565,7 @@ impl<'a> TypeChecker<'a> {
         let Some((state_after_first, _)) = after_first else {
             return;
         };
-        self.restore(state_after_first);
+        self.restore(*state_after_first);
         for error in errors {
             if !self.errors.inner.iter().any(|e| same(e, &error)) {
                 self.errors.inner.push(error);
