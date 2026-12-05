@@ -1,0 +1,90 @@
+//===- prim.vx - Vx Lean frontend ---------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Division, remainder and shifts on Lean's fixed-width integers, with Lean's answers.
+//
+// Each function has the name of the C function in Lean's `lean.h` that it replaces. vxlc calls it
+// where Lean calls that function. Vx stops the program on a division by zero and on the minimum
+// value divided by -1, and Lean does not:
+//
+// - `x / 0 == 0` and `x % 0 == x`.
+// - For a signed type, `MIN / -1 == MIN` and `MIN % -1 == 0`. Signed division rounds toward zero.
+// - A shift takes the amount modulo the width: `1 <<< 65 == 2` on `UInt64`. On a signed type,
+//   Lean takes the amount with `smod`, which is never negative, so `-1` shifts by `width - 1`.
+//   A right shift of a signed value copies the sign bit.
+//===----------------------------------------------------------------------===//
+
+macro_rules lean_unsigned_ops {
+  ($t : ident , $bits : expr , $div : ident , $mod : ident , $shl : ident , $shr : ident) => {
+    pub fn $div(a : $t, b : $t) -> $t {
+      if b == 0 {
+        return 0;
+      }
+      return a / b;
+    }
+
+    pub fn $mod(a : $t, b : $t) -> $t {
+      if b == 0 {
+        return a;
+      }
+      return a % b;
+    }
+
+    pub fn $shl(a : $t, b : $t) -> $t {
+      return a << (b % $bits);
+    }
+
+    pub fn $shr(a : $t, b : $t) -> $t {
+      return a >> (b % $bits);
+    }
+  };
+}
+
+// `b & (bits - 1)` is `b smod bits`, because the width is a power of two.
+macro_rules lean_signed_ops {
+  ($t : ident , $bits : expr , $div : ident , $mod : ident , $shl : ident , $shr : ident) => {
+    pub fn $div(a : $t, b : $t) -> $t {
+      if b == 0 {
+        return 0;
+      }
+      if b == -1 {
+        // Vx wraps a subtraction, so `0 - MIN == MIN`.
+        return 0 - a;
+      }
+      return a / b;
+    }
+
+    pub fn $mod(a : $t, b : $t) -> $t {
+      if b == 0 {
+        return a;
+      }
+      if b == -1 {
+        return 0;
+      }
+      return a % b;
+    }
+
+    pub fn $shl(a : $t, b : $t) -> $t {
+      return a << (b & ($bits - 1));
+    }
+
+    pub fn $shr(a : $t, b : $t) -> $t {
+      return a >> (b & ($bits - 1));
+    }
+  };
+}
+
+// Lean's `USize` is a `u64` in the generated code, so it uses the `u64` functions.
+lean_unsigned_ops!(u8, 8, lean_uint8_div, lean_uint8_mod, lean_uint8_shift_left, lean_uint8_shift_right);
+lean_unsigned_ops!(u16, 16, lean_uint16_div, lean_uint16_mod, lean_uint16_shift_left, lean_uint16_shift_right);
+lean_unsigned_ops!(u32, 32, lean_uint32_div, lean_uint32_mod, lean_uint32_shift_left, lean_uint32_shift_right);
+lean_unsigned_ops!(u64, 64, lean_uint64_div, lean_uint64_mod, lean_uint64_shift_left, lean_uint64_shift_right);
+
+lean_signed_ops!(i8, 8, lean_int8_div, lean_int8_mod, lean_int8_shift_left, lean_int8_shift_right);
+lean_signed_ops!(i16, 16, lean_int16_div, lean_int16_mod, lean_int16_shift_left, lean_int16_shift_right);
+lean_signed_ops!(i32, 32, lean_int32_div, lean_int32_mod, lean_int32_shift_left, lean_int32_shift_right);
+lean_signed_ops!(i64, 64, lean_int64_div, lean_int64_mod, lean_int64_shift_left, lean_int64_shift_right);
