@@ -134,6 +134,10 @@ pub(crate) struct BlockUses {
     /// variable it gives a new value without reading it (`r = &y`, `let r = ..`).
     pub(crate) reads: Vec<HashSet<Symbol>>,
     pub(crate) assigns: Vec<Option<Symbol>>,
+    /// For each of the same: whether a `break` in it can leave the loop around the block, and
+    /// whether a `continue` in it can start the next pass of that loop.
+    pub(crate) breaks: Vec<bool>,
+    pub(crate) continues: Vec<bool>,
 }
 
 /// What a loop's `break`s carry out of it and its `continue`s carry into its next pass: the
@@ -157,6 +161,15 @@ pub(crate) struct LoopExits {
     /// `placement_order` when the loop starts. A task that a pass starts runs during the later
     /// passes too.
     pub(crate) order: usize,
+}
+
+/// How many borrows the `break` and `continue` statements gave the innermost loop so far.
+#[derive(Clone, Copy)]
+pub(crate) struct LoopExitBorrowCount {
+    /// The count of loops that are open.
+    loops: usize,
+    at_break: usize,
+    at_continue: usize,
 }
 
 impl Default for BorrowCx {
@@ -270,7 +283,8 @@ impl BorrowCx {
     /// Whether the borrow that the previous pass of the loop with body block `root` left in
     /// `name` may still be read. It is, unless `name` gets a new value before any read: later
     /// in this pass, or in the next pass before the statement being checked. A statement that
-    /// reads `name` anywhere counts as a read, so a branch is never missed.
+    /// reads `name` anywhere counts as a read, so a branch is never missed. A `break` or a
+    /// `continue` before the new value skips it, so the code that the jump goes to counts too.
     fn carried_borrow_live(&self, name: &str, root: usize) -> bool {
         if self.is_running_task(name)
             || self.held_until_return.contains(name)
@@ -278,23 +292,24 @@ impl BorrowCx {
         {
             return true;
         }
-        let decide = |block: &BlockUses, from: usize, to: usize| -> Option<bool> {
-            for i in from..to {
-                if block.reads.get(i).is_some_and(|r| r.contains(name)) {
-                    return Some(true);
-                }
-                if block
-                    .assigns
-                    .get(i)
-                    .is_some_and(|a| a.as_deref() == Some(name))
-                {
-                    return Some(false);
-                }
-            }
-            None
-        };
+        self.carried_borrow_read_after(name, root, self.block_liveness.len() - 1, false)
+    }
+
+    /// [`Self::carried_borrow_live`] for the code that runs after the statement being checked
+    /// of block `from`. With `left_by_break`, that statement is a loop that a `break` left, so
+    /// the reads in that loop do not count.
+    fn carried_borrow_read_after(
+        &self,
+        name: &str,
+        root: usize,
+        from: usize,
+        left_by_break: bool,
+    ) -> bool {
+        // The walk came out of the condition of an `if` or the value of a `match`. Its branches
+        // run after it, so a jump in the statement being checked of the next block counts.
+        let mut in_head = false;
         // This pass, from the statement being checked out to the end of the loop body.
-        for b in (root..self.block_liveness.len()).rev() {
+        for b in (root..=from).rev() {
             let block = &self.block_liveness[b];
             let at = self.current_stmt_idx[b];
             if block.reads.is_empty() {
@@ -302,22 +317,122 @@ impl BorrowCx {
                 if block.last_use.get(name).is_some_and(|&u| u >= at) {
                     return true;
                 }
-            } else if block.reads.get(at).is_some_and(|r| r.contains(name)) {
-                return true;
-            } else if let Some(live) = decide(block, at + 1, block.reads.len()) {
-                return live;
+                in_head = true;
+            } else {
+                let in_the_loop_that_ended = left_by_break && b == from;
+                if !in_the_loop_that_ended && block.reads.get(at).is_some_and(|r| r.contains(name))
+                {
+                    return true;
+                }
+                // The statement being checked of the innermost block can hold a jump after the
+                // place of the check, such as a `break` in a later argument of a call.
+                let innermost = b + 1 == self.block_liveness.len();
+                let first = if std::mem::take(&mut in_head) || innermost {
+                    at
+                } else {
+                    at + 1
+                };
+                // Each `break` of this block goes to the same code, and so does each `continue`.
+                // So the walk follows the first of each.
+                let (mut saw_break, mut saw_continue) = (false, false);
+                for i in first..block.reads.len() {
+                    if i > at && block.reads[i].contains(name) {
+                        return true;
+                    }
+                    let breaks = block.breaks[i] && !std::mem::replace(&mut saw_break, true);
+                    let continues =
+                        block.continues[i] && !std::mem::replace(&mut saw_continue, true);
+                    if self.carried_borrow_read_after_jump(name, root, b, breaks, continues) {
+                        return true;
+                    }
+                    if i > at && block.assigns[i].as_deref() == Some(name) {
+                        return false;
+                    }
+                }
             }
             if b != root && block.declared.contains(name) {
                 return false;
             }
         }
+        self.carried_borrow_read_after_pass(name, root)
+    }
+
+    /// Whether a `break` (with `breaks`) or a `continue` (with `continues`) in a statement of
+    /// block `b` goes to code that may read the borrow that `name` holds.
+    fn carried_borrow_read_after_jump(
+        &self,
+        name: &str,
+        root: usize,
+        b: usize,
+        breaks: bool,
+        continues: bool,
+    ) -> bool {
+        if !breaks && !continues {
+            return false;
+        }
+        // The jump is of the innermost loop around the statement.
+        let body = (root..=b)
+            .rev()
+            .find(|&k| self.block_liveness[k].is_loop)
+            .expect("the block `root` is a loop body");
+        if body == root {
+            (breaks && self.used_after_in(name, root))
+                || (continues && self.carried_borrow_read_after_pass(name, root))
+        } else {
+            // The inner loop is the statement being checked of the block around its body. A
+            // `break` goes to the code after that statement, and a `continue` runs it again.
+            (breaks && self.carried_borrow_read_after(name, root, body - 1, true))
+                || (continues && self.carried_borrow_read_after(name, root, body - 1, false))
+        }
+    }
+
+    /// Whether code that runs after the end of a pass of the loop `root` may read the borrow
+    /// that `name` holds.
+    fn carried_borrow_read_after_pass(&self, name: &str, root: usize) -> bool {
         // The loop may end here, and code after it read the borrow.
         if self.used_after_in(name, root) {
             return true;
         }
         // The next pass, up to the statement being checked.
-        let at = self.current_stmt_idx[root];
-        decide(&self.block_liveness[root], 0, at + 1).unwrap_or(false)
+        let block = &self.block_liveness[root];
+        for i in 0..=self.current_stmt_idx[root] {
+            if block.reads.get(i).is_some_and(|r| r.contains(name)) {
+                return true;
+            }
+            if block
+                .assigns
+                .get(i)
+                .is_some_and(|a| a.as_deref() == Some(name))
+            {
+                return false;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn loop_exit_borrow_count(&self) -> LoopExitBorrowCount {
+        let (at_break, at_continue) = self.loop_exits.last().map_or((0, 0), |l| {
+            (l.borrows_at_break.len(), l.borrows_at_continue.len())
+        });
+        LoopExitBorrowCount {
+            loops: self.loop_exits.len(),
+            at_break,
+            at_continue,
+        }
+    }
+
+    /// Forgets the borrows that the `break` and `continue` statements gave the innermost loop
+    /// since `count`. The code that was checked since then never runs.
+    pub(crate) fn forget_loop_exit_borrows_since(&mut self, count: LoopExitBorrowCount) {
+        assert_eq!(
+            self.loop_exits.len(),
+            count.loops,
+            "the code closed each loop that it opened"
+        );
+        if let Some(exits) = self.loop_exits.last_mut() {
+            exits.borrows_at_break.truncate(count.at_break);
+            exits.borrows_at_continue.truncate(count.at_continue);
+        }
     }
 
     /// The number of blocks open now. The innermost is `self.block_count() - 1`.

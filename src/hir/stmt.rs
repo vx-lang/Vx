@@ -44,6 +44,7 @@ pub(crate) struct FlowState {
     moved: Vec<HashSet<String>>,
     borrows: HashMap<crate::symbol::Symbol, Vec<crate::hir::env::BorrowRecord>>,
     drops: crate::hir::check::drops::DropFrames,
+    loop_exit_borrows: crate::hir::borrow_cx::LoopExitBorrowCount,
 }
 use crate::hir::check_state::ComptimeEvalContext;
 use crate::hir::comptime_interpreter::{
@@ -399,12 +400,14 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// What the checks after a `return`, `break` or `continue` change, but code that runs
-    /// must not see: moves, borrows and drop points.
+    /// must not see: moves, borrows, drop points, and the borrows that a `break` or a `continue`
+    /// takes out of a pass of the loop.
     pub(crate) fn save_flow_state(&self) -> FlowState {
         FlowState {
             moved: self.moved_snapshot(),
             borrows: self.borrow.snapshot(),
             drops: self.drops_save(),
+            loop_exit_borrows: self.borrow.loop_exit_borrow_count(),
         }
     }
 
@@ -412,6 +415,8 @@ impl<'a> TypeChecker<'a> {
         self.restore_moved(state.moved);
         self.borrow.restore(state.borrows);
         self.drops_restore(state.drops);
+        self.borrow
+            .forget_loop_exit_borrows_since(state.loop_exit_borrows);
     }
 
     /// W1005: `stmt` is a `let` of a name its block already declared, so the earlier value can no
@@ -480,11 +485,22 @@ impl<'a> TypeChecker<'a> {
             .collect();
         let (mut reads, mut assigns): (Vec<_>, Vec<_>) =
             body.iter().map(Self::reads_and_assigns).unzip();
+        let one = std::slice::from_ref;
+        let mut breaks: Vec<bool> = body
+            .iter()
+            .map(|s| syntax::expr::breaks_out_of_loop(one(s)))
+            .collect();
+        let mut continues: Vec<bool> = body
+            .iter()
+            .map(|s| syntax::expr::continues_loop(one(s)))
+            .collect();
         if let Some(tail) = tail {
             let mut names = HashSet::new();
             Self::extract_uses_expr(tail, &mut names);
             reads.push(names.into_iter().map(Into::into).collect());
             assigns.push(None);
+            breaks.push(syntax::expr::expr_breaks_out_of_loop(tail));
+            continues.push(syntax::expr::expr_continues_loop(tail));
         }
         BlockUses {
             last_use,
@@ -492,6 +508,8 @@ impl<'a> TypeChecker<'a> {
             is_loop: false,
             reads,
             assigns,
+            breaks,
+            continues,
         }
     }
 
@@ -2113,27 +2131,6 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// A `break` ends the innermost loop. Each borrow that a variable from before the loop holds
-    /// here reaches the code after the loop.
-    fn note_borrows_at_break(&mut self) {
-        let Some(outer_depth) = self.borrow.loop_exits.last().map(|l| l.outer_depth) else {
-            return;
-        };
-        let held: Vec<_> = self
-            .borrow
-            .added_since(&HashMap::new())
-            .into_iter()
-            .filter(|(_, r)| {
-                r.borrower_name.as_deref().is_some_and(|n| {
-                    Self::holder_depth(&self.scopes, &self.pending_lets, n)
-                        .is_some_and(|d| d <= outer_depth)
-                })
-            })
-            .collect();
-        let exits = self.borrow.loop_exits.last_mut().expect("checked above");
-        exits.borrows_at_break.extend(held);
-    }
-
     /// A `break` ends the innermost loop. A fact of the loop that may not hold here gives no fact
     /// after the loop. This is not an error, because no pass starts after the `break`.
     fn note_exit_facts_at_break(&mut self, at: Span) {
@@ -2693,12 +2690,25 @@ impl<'a> TypeChecker<'a> {
             });
             let held_until_return = self.borrow.held_until_return.contains(id.name.as_ref());
             if !reads_target && !held_until_return && !self.speculating {
+                // An outer variable that `r` hides keeps its borrows. The `let` of `r` moved
+                // them to the depth of that variable.
+                let hidden_depth = self
+                    .scopes
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .filter(|(_, s)| s.contains_key(&id.name))
+                    .nth(1)
+                    .map(|(i, _)| i + 1);
                 let held: Vec<_> = self
                     .borrow
                     .snapshot()
                     .into_iter()
                     .flat_map(|(base, records)| records.into_iter().map(move |r| (base.clone(), r)))
-                    .filter(|(_, r)| r.borrower_name.as_deref() == Some(id.name.as_ref()))
+                    .filter(|(_, r)| {
+                        r.borrower_name.as_deref() == Some(id.name.as_ref())
+                            && hidden_depth.is_none_or(|d| r.scope_depth > d)
+                    })
                     .collect();
                 self.borrow.forget(&held);
                 self.record_loop_kill_holder(id.name.as_ref());
