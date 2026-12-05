@@ -197,6 +197,10 @@ pub enum DiagnosticCode {
     E1012,
     /// Invalid macro invocation syntax
     E1013,
+    /// Macro expansion went too far: macro calls nest more than 128 deep, each in the code that
+    /// the call before it wrote, or the macro calls of one file write more than 1,000,000 tokens.
+    /// A macro that calls itself with no end is the usual cause.
+    E1014,
 
     // --- Name Resolution Errors (E2xxx) ---
     /// Undefined variable
