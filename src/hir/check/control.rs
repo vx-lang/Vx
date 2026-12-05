@@ -404,9 +404,8 @@ impl<'a> TypeChecker<'a> {
                 }
                 let before = self.consteval_snapshot();
                 self.push_scope();
-                // Each block has its own loop and call budgets, as in the `comptime` interpreter.
+                // Each block has its own loop budget, as in the `comptime` interpreter.
                 let outer_steps = self.consteval.loop_steps.replace(0);
-                let outer_calls = self.consteval.calls.replace(0);
                 self.consteval.comptime_depth += 1;
                 self.value_unused = unused;
                 let mut ret_ty = self.check_expr_block(stmts, ret.as_deref(), consume);
@@ -415,7 +414,6 @@ impl<'a> TypeChecker<'a> {
                 }
                 self.consteval.comptime_depth -= 1;
                 self.consteval.loop_steps.set(outer_steps);
-                self.consteval.calls.set(outer_calls);
                 self.pop_scope();
                 let folded = self.fold_comptime_block(
                     stmts,

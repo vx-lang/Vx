@@ -3373,9 +3373,8 @@ impl<'a> TypeChecker<'a> {
                 tmp_env.insert(k.clone(), v.clone());
             }
         }
-        // Each assert has its own loop and call budgets.
+        // Each assert has its own loop budget. Each evaluation has its own call budget.
         let outer_steps = self.consteval.loop_steps.replace(0);
-        let outer_calls = self.consteval.calls.replace(0);
         let eval_res = self.eval_expr(expr, &tmp_env);
         self.report_depth_exceeded(span);
         self.report_steps_exceeded(span);
@@ -3383,7 +3382,6 @@ impl<'a> TypeChecker<'a> {
             self.report_comptime_call_limit(span);
         }
         self.consteval.loop_steps.set(outer_steps);
-        self.consteval.calls.set(outer_calls);
 
         if let Some(Value::Bool(b)) = eval_res {
             if !b {
@@ -3934,7 +3932,28 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Run `eval` as one evaluation. Each evaluation that the checker starts counts its calls
+    /// from 0, so that the calls of earlier code, in this function or in another, do not count.
+    fn evaluation<T>(&self, eval: impl FnOnce() -> T) -> T {
+        let nesting = self.consteval.nesting.get();
+        if nesting == 0 {
+            self.consteval.calls.set(0);
+        }
+        self.consteval.nesting.set(nesting + 1);
+        let result = eval();
+        self.consteval.nesting.set(nesting);
+        result
+    }
+
     pub(crate) fn eval_expr(
+        &self,
+        expr: &Expr,
+        env: &HashMap<crate::symbol::Symbol, Value>,
+    ) -> Option<Value> {
+        self.evaluation(|| self.eval_expr_in_evaluation(expr, env))
+    }
+
+    fn eval_expr_in_evaluation(
         &self,
         expr: &Expr,
         env: &HashMap<crate::symbol::Symbol, Value>,
@@ -4304,6 +4323,14 @@ impl<'a> TypeChecker<'a> {
     /// be run -- in which case the caller must drop those values rather than keep the ones
     /// from before the call, which the callee has by now overwritten.
     pub(crate) fn eval_call_effects(
+        &self,
+        call: &FunctionCallExpr,
+        env: &HashMap<crate::symbol::Symbol, Value>,
+    ) -> Option<Vec<(crate::symbol::Symbol, Value)>> {
+        self.evaluation(|| self.eval_call_effects_in_evaluation(call, env))
+    }
+
+    fn eval_call_effects_in_evaluation(
         &self,
         call: &FunctionCallExpr,
         env: &HashMap<crate::symbol::Symbol, Value>,

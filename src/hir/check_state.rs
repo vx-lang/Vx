@@ -107,6 +107,8 @@ pub struct ConstEvalState {
     /// How many calls the current evaluation tried. More than `MAX_COMPTIME_CALLS` means that
     /// it stopped at the limit.
     pub calls: std::cell::Cell<u64>,
+    /// How many evaluations are open. An evaluation that starts at 0 sets `calls` to 0.
+    pub nesting: std::cell::Cell<u32>,
     /// How many closure bodies are open around the statement being checked.
     ///
     /// A `comptime` block that is a closure's body is that closure's body, not a request to
@@ -735,6 +737,7 @@ impl Default for ConstEvalState {
             loop_steps: std::cell::Cell::new(0),
             steps_exceeded: std::cell::Cell::new(false),
             calls: std::cell::Cell::new(0),
+            nesting: std::cell::Cell::new(0),
             comptime_depth: 0,
             comptime_return_is_value: false,
             closure_body_depth: 0,
