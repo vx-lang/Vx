@@ -2665,15 +2665,24 @@ impl<'c> MeliorGenerator<'c> {
                 };
                 let mut lowered = self.lower_type_str(&ty)?;
                 // A tensor is its descriptor, as in a struct field, so its shape travels with it.
-                if let (syntax::Type::Tensor(_, dims, _), true) =
-                    (&ty, lowered.starts_with("memref<"))
+                // A `&Tensor`/`&mut Tensor` is the descriptor of the tensor it borrows, also as
+                // in a struct field (`tensor_field_rank`): a bare pointer would carry no shape,
+                // and the match arm would read raw memory through it. The arm reads the
+                // descriptor back as the tensor itself, not as the cell a borrow of it is, so
+                // what the variant records is the tensor's own memref, dynamically shaped as
+                // every tensor this backend allocates is.
+                if let Some(tensor_ty) =
+                    tensor_payload_of(&ty).filter(|_| lowered.starts_with("memref<"))
                 {
+                    let rank = tensor_field_rank(&ty).expect("a tensor payload has a rank");
+                    let tensor_memref = erase_memref_extents(&self.lower_type_str(tensor_ty)?);
+                    let space = crate::codegen::lower::expr::memref_space_text(&tensor_memref);
                     self.enum_tensor_payloads
                         .borrow_mut()
                         .entry(struct_name.to_string())
                         .or_default()
-                        .insert((v_name.to_string(), position), lowered);
-                    lowered = tensor_descriptor_str(dims.len());
+                        .insert((v_name.to_string(), position), tensor_memref.clone());
+                    lowered = crate::codegen::lower::expr::spaced_descriptor_str(rank, space);
                 } else if lowered.starts_with("memref<") {
                     lowered = "!llvm.ptr".to_string();
                 }
@@ -2721,7 +2730,15 @@ impl<'c> MeliorGenerator<'c> {
         ty: &syntax::Type,
     ) -> Result<String, crate::codegen::lower::LowerError> {
         if let Some(rank) = tensor_field_rank(ty) {
-            return Ok(tensor_descriptor_str(rank));
+            // The field holds the tensor's descriptor in the tensor's own address space, as
+            // the value that a write to the field builds.
+            let tensor_ty =
+                tensor_payload_of(ty).expect("a tensor field has a tensor under its wrappers");
+            let tensor_memref = erase_memref_extents(&self.lower_type_str(tensor_ty)?);
+            let space = crate::codegen::lower::expr::memref_space_text(&tensor_memref);
+            return Ok(crate::codegen::lower::expr::spaced_descriptor_str(
+                rank, space,
+            ));
         }
         let lowered = self.lower_type_str(ty)?;
         Ok(if lowered.starts_with("memref<") {
@@ -2855,17 +2872,6 @@ impl<'c> MeliorGenerator<'c> {
     pub(crate) fn is_llvm_array(&self, ty: Type<'c>) -> bool {
         let i8_ty = melior::ir::r#type::IntegerType::new(self.context, 8).into();
         ty.id() == melior::dialect::llvm::r#type::array(i8_ty, 1).id()
-    }
-
-    /// The LLVM struct type of a tensor's descriptor, as `tensor_descriptor_str` spells it.
-    pub(crate) fn tensor_descriptor_ty(&self, rank: usize) -> Type<'c> {
-        use melior::dialect::llvm::r#type as llvm;
-        let mut fields = vec![self.ptr_ty, self.ptr_ty, self.i64_ty];
-        if rank > 0 {
-            let sizes = llvm::array(self.i64_ty, rank as u32);
-            fields.extend([sizes, sizes]);
-        }
-        llvm::r#struct(self.context, &fields, false)
     }
 
     fn generic_enum_type(
@@ -3850,6 +3856,23 @@ pub(crate) fn tensor_field_rank(ty: &syntax::Type) -> Option<usize> {
         | syntax::Type::DisjointRanges(inner) => tensor_field_rank(inner),
         syntax::Type::Borrow { inner, .. } if matches!(**inner, syntax::Type::Tensor(..)) => {
             tensor_field_rank(inner)
+        }
+        _ => None,
+    }
+}
+
+/// The tensor a payload holds, through the wrappers a payload may name. A `&Tensor` is the
+/// descriptor of the tensor it borrows, as a struct field is, so a match arm reads its
+/// binding back as the tensor itself, not as the cell a borrow of it is.
+pub(crate) fn tensor_payload_of(ty: &syntax::Type) -> Option<&syntax::Type> {
+    match ty {
+        syntax::Type::Tensor(..) => Some(ty),
+        syntax::Type::Pinned(inner, _)
+        | syntax::Type::Verified(inner)
+        | syntax::Type::Distinct(inner)
+        | syntax::Type::DisjointRanges(inner) => tensor_payload_of(inner),
+        syntax::Type::Borrow { inner, .. } if matches!(**inner, syntax::Type::Tensor(..)) => {
+            tensor_payload_of(inner)
         }
         _ => None,
     }
