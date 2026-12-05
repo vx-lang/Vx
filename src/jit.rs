@@ -457,6 +457,7 @@ pub fn compile_mlir_to_object(
 /// `llvm-config --host-target` and `-mcpu=native`. A declared target replaces both
 /// (#4308): the triple, the CPU, the features and the ABI all come from the
 /// declaration, and the machine running vxc is not consulted.
+#[allow(clippy::too_many_arguments)]
 pub fn compile_mlir_to_object_with_codegen_level(
     mlir_src: &str,
     temp_dir: &std::path::Path,
