@@ -12,8 +12,8 @@
 // In the last function, the name `a` points at a field of `n1`. It holds no borrow of the
 // reference variable `p`, so `p` can get a new value in the arm.
 //
-// The test stops after the type check, because the code generator cannot compile a `match`
-// that gives a name to a reference yet.
+// Each arm reads the reference with `value_of`. The code generator cannot compile `*r` yet when
+// a `match` gives the name `r`.
 //
 // RUN: vxc %s --action print-ast 2>&1 | FileCheck %s --implicit-check-not=Error
 // CHECK: Function: a_match_on_a_call_with_a_computed_number
@@ -41,7 +41,7 @@ fn a_match_on_a_call_with_a_computed_number() -> i64 {
   match first(&zero, *rx + 1i64) {
     r => {
       x = 5i64;
-      total = total + *r;
+      total = total + value_of(r);
     }
   }
   return total + x;
@@ -56,7 +56,7 @@ fn a_match_on_a_call_with_a_number_from_a_function() -> i64 {
   match first(&zero, value_of(rx)) {
     r => {
       x = 5i64;
-      total = total + *r;
+      total = total + value_of(r);
     }
   }
   return total + x;
@@ -74,7 +74,7 @@ fn a_match_on_a_field_behind_a_reference_variable() -> i64 {
   match &p.n {
     a => {
       p = &n2;
-      total = total + *a + p.n;
+      total = total + value_of(a) + p.n;
     }
   }
   return total;
