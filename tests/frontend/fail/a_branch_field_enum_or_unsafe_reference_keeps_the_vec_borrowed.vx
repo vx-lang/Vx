@@ -1,0 +1,248 @@
+//===- a_branch_field_enum_or_unsafe_reference_keeps_the_vec_borrowed.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+import std::vec;
+
+struct Hold {
+  r : &i64,
+}
+
+struct BoxMaybe {
+  m : Maybe,
+}
+
+enum Maybe {
+  Some(&i64),
+  None,
+}
+
+enum Two {
+  A(i64),
+  B(i64),
+}
+
+fn id(r : &i64) -> &i64 {
+  return r;
+}
+
+fn one() -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(5i64);
+  return v;
+}
+
+fn from_a_struct_field(c : bool) -> i64 {
+  let mut v = one();
+  let w = one();
+  let s = if c {
+    let h = Hold {
+      r : v.get_ref(0)
+    };
+    h.r
+  } else {
+    w.get_ref(0)
+  };
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *s;
+}
+
+fn in_a_field_assignment(c : bool) -> i64 {
+  let mut v = one();
+  let w = one();
+  let mut h = Hold {
+    r : w.get_ref(0)
+  };
+  h.r = if c {
+    let q = v.get_ref(0);
+    q
+  } else {
+    w.get_ref(0)
+  };
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *h.r;
+}
+
+fn in_an_enum_variant(c : bool) -> i64 {
+  let mut v = one();
+  let w = one();
+  let s = if c {
+    let q = v.get_ref(0);
+    Maybe::Some(q)
+  } else {
+    Maybe::Some(w.get_ref(0))
+  };
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  match s {
+    Maybe::Some(r) => {
+      return *r;
+    }
+    Maybe::None => {
+      return 0i64;
+    }
+  }
+}
+
+fn in_an_unsafe_block() -> i64 {
+  let mut v = one();
+  let s = unsafe { let q = v.get_ref(0); q };
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *s;
+}
+
+fn by_value_match_arm() -> i64 {
+  let mut v = one();
+  let w = one();
+  let m = Maybe::Some(v.get_ref(0));
+  let s = match m {
+    Maybe::Some(r) => {
+      r
+    }
+    Maybe::None => {
+      w.get_ref(0)
+    }
+  };
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *s;
+}
+
+fn branch_shadows_borrowed_vec(c : bool) -> i64 {
+  let mut v = one();
+  let w = one();
+  let s = if c {
+    let v = v.get_ref(0);
+    v
+  } else {
+    w.get_ref(0)
+  };
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *s;
+}
+
+fn for_variable_named_like_a_borrowed_vec() -> i64 {
+  let mut i = one();
+  let r = i.get_ref(0);
+  let mut sum = 0i64;
+  for i in 0..2 {
+    sum = sum + 1i64;
+  }
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'i' as mutable
+  i.push(6i64);
+  return sum + *r;
+}
+
+fn closure_param_named_like_a_borrowed_vec() -> i64 {
+  let mut x = one();
+  let r = x.get_ref(0);
+  let f = |x : i64| x + 1i64;
+  let n = f(2i64);
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'x' as mutable
+  x.push(6i64);
+  return n + *r;
+}
+
+fn match_arms_named_like_a_borrowed_vec(c : bool) -> i64 {
+  let mut x = one();
+  let r = x.get_ref(0);
+  let m = if c {
+    Two::A(1i64)
+  } else {
+    Two::B(2i64)
+  };
+  let n = match m {
+    Two::A(x) => {
+      x
+    }
+    Two::B(x) => {
+      x
+    }
+  };
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'x' as mutable
+  x.push(6i64);
+  return n + *r;
+}
+
+fn by_value_match_field() -> i64 {
+  let mut v = one();
+  let w = one();
+  let b = BoxMaybe {
+    m : Maybe::Some(v.get_ref(0))
+  };
+  let s = match b.m {
+    Maybe::Some(r) => {
+      r
+    }
+    Maybe::None => {
+      w.get_ref(0)
+    }
+  };
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *s;
+}
+
+fn match_arm_name_hides_vec_at_break(c : bool) -> i64 {
+  let mut v = one();
+  let w = one();
+  let mut r = w.get_ref(0);
+  let m = if c {
+    Two::A(1i64)
+  } else {
+    Two::B(2i64)
+  };
+  loop {
+    r = v.get_ref(0);
+    match m {
+      Two::A(v) => {
+        break;
+      }
+      Two::B(k) => {}
+    }
+    r = w.get_ref(0);
+    break;
+  }
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *r;
+}
+
+fn reborrow_while_for_variable_hides_vec() -> i64 {
+  let mut v = one();
+  let w = one();
+  let r = v.get_ref(0);
+  let mut s = w.get_ref(0);
+  for v in 0..1 {
+    s = &*r;
+  }
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *s;
+}
+
+fn call_reborrow_while_for_variable_hides_vec() -> i64 {
+  let mut v = one();
+  let w = one();
+  let r = v.get_ref(0);
+  let mut s = w.get_ref(0);
+  for v in 0..1 {
+    s = id(r);
+  }
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *s;
+}
+
+// CHECK: 13 error(s) emitted
+fn main() -> i32 {
+  return 0;
+}

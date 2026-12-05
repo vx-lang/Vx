@@ -937,11 +937,11 @@ impl<'a> TypeChecker<'a> {
                 "@{}:{}:{}:{}",
                 span.line, span.column, span.length, span.expansion
             )
-        } else if let Some(name) = &self.current_assignment_target {
+        } else if let Some(target) = &self.current_assignment_target {
             // A synthesized placement carrying no position: fall back to the binding, which is
             // what this keyed on before and is stable across the second visit. Two shadowed
             // placements that *both* lack a position still collapse, exactly as they did before.
-            name.clone()
+            target.name.clone()
         } else {
             self.traffic.placement_site += 1;
             format!("@site{}", self.traffic.placement_site)
@@ -954,7 +954,7 @@ impl<'a> TypeChecker<'a> {
         // placement has this chain as a prefix, so no later peak counts it.
         let never_read = !self.traffic.consumed_by_transfer
             && match &self.current_assignment_target {
-                Some(name) => !self.borrow.is_variable_ever_read(name),
+                Some(target) => !self.borrow.is_variable_ever_read(&target.name),
                 None => false,
             };
         let mut scope = self.traffic.scope_chain.clone();
@@ -2408,7 +2408,7 @@ impl<'a> TypeChecker<'a> {
         let asserted_val = self
             .current_assignment_target
             .as_ref()
-            .and_then(|tgt| self.seam.contracts.get(tgt).copied());
+            .and_then(|tgt| self.seam.contracts.get(&tgt.name).copied());
         let known_val = asserted_val.or_else(|| self.const_value_of(&buffer));
         // A hop over a *declared* `relaxed` edge is relaxed too, not just the caller's
         // `*_relaxed` intrinsic escape hatch: route it through the same seam obligation so a

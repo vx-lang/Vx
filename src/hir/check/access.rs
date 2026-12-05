@@ -423,7 +423,8 @@ impl<'a> TypeChecker<'a> {
                     // NLL: a borrow whose borrower is dead past this access no longer conflicts, so a
                     // semantically dead `&mut x` does not spuriously block reading `x` (#276). `live_borrows`
                     // sweeps first; the `!self.speculating` gate keeps speculative checks from mutating borrow state.
-                    for b in &self.borrow.live_borrows(name.as_ref()).to_vec() {
+                    let name_depth = self.holder_scope_depth(name.as_ref());
+                    for b in &self.borrow.live_borrows(name.as_ref(), name_depth).to_vec() {
                         if b.is_mut {
                             self.errors.error_with_code(
                                 crate::diagnostic::DiagnosticCode::E4002,
@@ -785,8 +786,12 @@ impl<'a> TypeChecker<'a> {
                             && !self.speculating
                             && !self.refuse_move_behind_ref(name.as_ref(), name.as_ref(), &span)
                         {
+                            let name_depth = self.holder_scope_depth(name.as_ref());
                             if !self.borrow.skip_borrow_check
-                                && !self.borrow.live_borrows(name.as_ref()).is_empty()
+                                && !self
+                                    .borrow
+                                    .live_borrows(name.as_ref(), name_depth)
+                                    .is_empty()
                             {
                                 self.errors.error_with_code(
                                     crate::diagnostic::DiagnosticCode::E4007,
@@ -1008,7 +1013,8 @@ impl<'a> TypeChecker<'a> {
                         // NLL: `live_borrows` sweeps dead borrows of the base before testing path overlap,
                         // so reading a field after its `&mut p.x` borrow is dead is accepted — Example B's
                         // `return p.x` after `*r = 42` (#276). Gated on `!self.speculating` like the identifier arm.
-                        for b in &self.borrow.live_borrows(&name).to_vec() {
+                        let name_depth = self.holder_scope_depth(&name);
+                        for b in &self.borrow.live_borrows(&name, name_depth).to_vec() {
                             if b.is_mut && crate::hir::places::paths_may_alias(&path, &b.path) {
                                 self.errors.error_with_code(
                                     crate::diagnostic::DiagnosticCode::E4002,
@@ -1730,7 +1736,8 @@ impl<'a> TypeChecker<'a> {
                             &mut path,
                             crate::hir::places::index_element(idx),
                         );
-                        let live = self.borrow.live_borrows(&name).to_vec();
+                        let name_depth = self.holder_scope_depth(&name);
+                        let live = self.borrow.live_borrows(&name, name_depth).to_vec();
                         let conflict = live.iter().find(|b| {
                             b.is_mut && crate::hir::places::paths_may_alias(&path, &b.path)
                         });
@@ -2048,24 +2055,28 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// `holder` gets a copy of the `&mut` in `from`, as in `let b = a` or `H { r : a }`. That
-    /// reborrows `*from`, so `from` cannot be used while `holder` is.
-    pub(crate) fn reborrow_mut_variable(&mut self, from: &str, holder: &str) {
-        if self.speculating
-            || from == holder
-            || !matches!(
-                self.lookup(from),
-                Some((Type::Borrow { is_mut: true, .. }, _))
-            )
-        {
+    pub(crate) fn reborrow_mut_variable(
+        &mut self,
+        from: &str,
+        from_depth: usize,
+        holder: &str,
+        holder_depth: usize,
+    ) {
+        let is_mut_ref = self
+            .scopes
+            .get(from_depth.saturating_sub(1))
+            .and_then(|s| s.get(from))
+            .is_some_and(|(ty, _)| matches!(ty, Type::Borrow { is_mut: true, .. }));
+        if self.speculating || (from, from_depth) == (holder, holder_depth) || !is_mut_ref {
             return;
         }
         self.borrow.record(
             from,
+            from_depth,
             BorrowRecord {
                 carried_from: None,
                 is_mut: true,
-                scope_depth: self.scopes.len(),
+                scope_depth: holder_depth,
                 borrower_name: Some(holder.to_string()),
                 path: Vec::new(),
             },
@@ -2157,21 +2168,24 @@ impl<'a> TypeChecker<'a> {
                     }
                     self.check_borrow_conflicts(&name, &path, *is_mut, span);
                     if !self.speculating {
+                        let (borrower_name, scope_depth) = self.current_borrow_holder();
+                        let name_depth = self.holder_scope_depth(&name);
                         // `&*rq` points at what `rq` points at, and keeps it borrowed after
                         // `rq`'s last use. Conflicts are checked on `rq`, which already holds
                         // its own borrow of it.
                         if is_reborrow {
                             // What `rq` only borrows shared, `&mut *rq` cannot change either.
-                            for (owner, owner_path, owner_mut) in
-                                self.borrow.borrowed_by_with_mutability(&name)
+                            for (owner, owner_depth, owner_path, owner_mut) in
+                                self.borrow.borrowed_by_with_mutability(&name, name_depth)
                             {
                                 self.borrow.record(
                                     &owner,
+                                    owner_depth,
                                     BorrowRecord {
                                         carried_from: None,
                                         is_mut: *is_mut && owner_mut,
-                                        scope_depth: self.scopes.len(),
-                                        borrower_name: self.current_assignment_target.clone(),
+                                        scope_depth,
+                                        borrower_name: borrower_name.clone(),
                                         path: owner_path,
                                     },
                                 );
@@ -2179,11 +2193,12 @@ impl<'a> TypeChecker<'a> {
                         }
                         self.borrow.record(
                             &name,
+                            name_depth,
                             BorrowRecord {
                                 carried_from: None,
                                 is_mut: *is_mut,
-                                scope_depth: self.scopes.len(),
-                                borrower_name: self.current_assignment_target.clone(),
+                                scope_depth,
+                                borrower_name,
                                 path,
                             },
                         );
@@ -2266,7 +2281,8 @@ impl<'a> TypeChecker<'a> {
             })
             .map(|(t, ..)| t.as_ref().to_string())
             .collect();
-        let other_element = self.borrow.live_borrows(name).iter().any(|b| {
+        let name_depth = self.holder_scope_depth(name);
+        let other_element = self.borrow.live_borrows(name, name_depth).iter().any(|b| {
             // Overlapping borrows are refused by `check_borrow_conflicts` already.
             b.is_mut
                 && !b
@@ -2302,13 +2318,25 @@ impl<'a> TypeChecker<'a> {
         is_mut: bool,
         span: &crate::syntax::Span,
     ) {
+        let name_depth = self.holder_scope_depth(name);
+        self.check_borrow_conflicts_at(name, name_depth, path, is_mut, span);
+    }
+
+    pub(crate) fn check_borrow_conflicts_at(
+        &mut self,
+        name: &str,
+        name_depth: usize,
+        path: &[String],
+        is_mut: bool,
+        span: &crate::syntax::Span,
+    ) {
         if self.speculating {
             return;
         }
         // NLL: `live_borrows` sweeps dead borrows first, so a borrow whose borrower is no longer
         // used does not block a new one (#276).
         let mut conflict_reported = false;
-        for b in &self.borrow.live_borrows(name).to_vec() {
+        for b in &self.borrow.live_borrows(name, name_depth).to_vec() {
             // Split borrows: skip a record whose path is disjoint from this borrow's.
             if !crate::hir::places::paths_may_alias(path, &b.path) {
                 continue;
@@ -2594,10 +2622,6 @@ impl<'a> TypeChecker<'a> {
         self.scopes.len().saturating_sub(1)
     }
 
-    /// The depth of the scope `name` was declared in. Vx has no globals, so a name that is
-    /// not open any more was declared in a block that has already ended, deeper than here.
-    /// Whether no variable named `name` hides another one. The borrow table names variables, so
-    /// two variables of one name share their records.
     pub(crate) fn declared_once(&self, name: &str) -> bool {
         self.scopes.iter().filter(|s| s.contains_key(name)).count() == 1
     }
@@ -2946,8 +2970,12 @@ impl<'a> TypeChecker<'a> {
     /// [`Self::hold_for_the_arguments`]. `None` when speculating.
     pub(crate) fn borrows_before_the_operands(
         &self,
-    ) -> Option<std::collections::HashMap<crate::symbol::Symbol, Vec<crate::hir::env::BorrowRecord>>>
-    {
+    ) -> Option<
+        std::collections::HashMap<
+            crate::hir::borrow_cx::BorrowKey,
+            Vec<crate::hir::env::BorrowRecord>,
+        >,
+    > {
         (!self.speculating).then(|| self.borrow.snapshot())
     }
 
@@ -2960,7 +2988,10 @@ impl<'a> TypeChecker<'a> {
         receiver: Option<&(String, Vec<String>, crate::syntax::Span)>,
         is_index: bool,
         before: Option<
-            &std::collections::HashMap<crate::symbol::Symbol, Vec<crate::hir::env::BorrowRecord>>,
+            &std::collections::HashMap<
+                crate::hir::borrow_cx::BorrowKey,
+                Vec<crate::hir::env::BorrowRecord>,
+            >,
         >,
     ) -> bool {
         if self.speculating {
@@ -2985,7 +3016,10 @@ impl<'a> TypeChecker<'a> {
         &mut self,
         held: bool,
         before: Option<
-            &std::collections::HashMap<crate::symbol::Symbol, Vec<crate::hir::env::BorrowRecord>>,
+            &std::collections::HashMap<
+                crate::hir::borrow_cx::BorrowKey,
+                Vec<crate::hir::env::BorrowRecord>,
+            >,
         >,
     ) {
         let (true, Some(before)) = (held, before) else {
@@ -2995,7 +3029,9 @@ impl<'a> TypeChecker<'a> {
             .borrow
             .temporaries_since(before)
             .into_iter()
-            .filter_map(|(base, path)| Some((base.to_string(), self.scope_of(&base)?, path)))
+            .filter_map(|(base, base_depth, path)| {
+                Some((base.to_string(), base_depth.checked_sub(1)?, path))
+            })
             .collect();
         if let Some(call) = self.borrow.held_by_calls.last_mut() {
             call.borrows = borrows;
@@ -3224,7 +3260,8 @@ impl<'a> TypeChecker<'a> {
         // NLL: `live_borrows` drops records whose borrower is no longer used past this point (the same
         // sweep the access checks run, #276) before the shared-XOR-mutable conflict check.
         let mut mutable_conflict = false;
-        for b in &self.borrow.live_borrows(base).to_vec() {
+        let base_depth = self.holder_scope_depth(base);
+        for b in &self.borrow.live_borrows(base, base_depth).to_vec() {
             // Overlapping-path conflict, shared with `check_borrow_expr` (#275 §16.2).
             if !crate::hir::places::paths_may_alias(&path, &b.path) {
                 continue;
@@ -3256,13 +3293,15 @@ impl<'a> TypeChecker<'a> {
             self.drop_access_error_for(base, span);
         }
         if persist {
+            let (borrower_name, scope_depth) = self.current_borrow_holder();
             self.borrow.record(
                 base,
+                base_depth,
                 BorrowRecord {
                     carried_from: None,
                     is_mut: record_is_mut,
-                    scope_depth: self.scopes.len(),
-                    borrower_name: self.current_assignment_target.clone(),
+                    scope_depth,
+                    borrower_name,
                     path,
                 },
             );

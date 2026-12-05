@@ -1553,7 +1553,8 @@ impl crate::hir::TypeChecker<'_> {
         // The copy ends at the wait, so the borrow of its tile ends there, even when the variable
         // of the token gets another copy later, as in a pipeline.
         if let (Some(Expr::Identifier(token)), false) = (args.first(), self.speculating) {
-            self.borrow.forget_borrows_of(token.name.as_ref());
+            let depth = self.holder_scope_depth(token.name.as_ref());
+            self.borrow.forget_borrows_of(token.name.as_ref(), depth);
         }
         void
     }

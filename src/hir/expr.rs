@@ -126,7 +126,16 @@ impl<'a> TypeChecker<'a> {
         tail: Option<&Expr>,
         consume: bool,
     ) -> Type {
-        self.check_block_and_value(stmts, tail, None, consume)
+        self.check_block_and_value(stmts, tail, None, &[], consume)
+    }
+
+    pub(crate) fn check_expr_block_with_bindings(
+        &mut self,
+        stmts: &mut Vec<Statement>,
+        pre_declared: &[crate::symbol::Symbol],
+        consume: bool,
+    ) -> Type {
+        self.check_block_and_value(stmts, None, None, pre_declared, consume)
     }
 
     /// A block with a separate value, `v` in `unsafe { ..; v }`. The value is checked inside
@@ -139,7 +148,7 @@ impl<'a> TypeChecker<'a> {
         unused: bool,
         consume: bool,
     ) -> Type {
-        self.check_block_and_value(stmts, None, Some((value, unused)), consume)
+        self.check_block_and_value(stmts, None, Some((value, unused)), &[], consume)
     }
 
     /// `tail` is a separate value checked after the block closes, and `value` one checked
@@ -149,6 +158,7 @@ impl<'a> TypeChecker<'a> {
         stmts: &mut Vec<Statement>,
         tail: Option<&Expr>,
         value: Option<(&mut Expr, bool)>,
+        pre_declared: &[crate::symbol::Symbol],
         consume: bool,
     ) -> Type {
         let has_value = value.is_some();
@@ -168,7 +178,12 @@ impl<'a> TypeChecker<'a> {
         // An `if` or `match` arm is a block of its own: what it declares is dropped inside it,
         // and a borrow made in it ends at its last use there.
         self.drops_enter_block(stmts, tail);
-        self.borrow.enter_block(Self::block_uses(stmts, tail));
+        self.borrow.enter_block(Self::block_uses(
+            stmts,
+            tail,
+            pre_declared,
+            crate::hir::borrow_cx::BlockScope::Lexical(self.scopes.len()),
+        ));
 
         let mut declared = std::collections::HashMap::new();
         for (i, s) in stmts.iter_mut().enumerate() {
@@ -227,16 +242,12 @@ impl<'a> TypeChecker<'a> {
                     }
                     ret_ty = ty;
                 }
-                // The value of the block can be a variable of an inner branch that is out of
-                // scope now, as `q` in `if d { let q = &v; q } else { .. }`. Its borrows stay
-                // for the variable that takes the value.
-                let given = if !*has_semi && i == last && tail.is_none() {
-                    self.borrows_held_by(&Self::value_variables(expr))
-                } else {
-                    Vec::new()
-                };
+                if is_value {
+                    if let Some(holder) = self.current_assignment_target.clone() {
+                        self.transfer_value_borrows(&holder.name, holder.depth, expr, &ret_ty);
+                    }
+                }
                 self.restore_borrows_keeping_held(saved_borrows);
-                self.borrow.add_back(given);
                 self.settle_mut_borrow_call(expr, &before, &scopes);
                 // `check_statement` asks this of every other statement.
                 self.check_frame_escape(s);
@@ -273,6 +284,11 @@ impl<'a> TypeChecker<'a> {
                 self.expected_type = Some(t);
             }
             let ty = self.check_expr_type_flag(value, consume);
+            if !unused {
+                if let Some(holder) = self.current_assignment_target.clone() {
+                    self.transfer_value_borrows(&holder.name, holder.depth, value, &ty);
+                }
+            }
             self.expected_type = outer;
             value_expr = Some((value, ty.clone()));
             ty
