@@ -286,7 +286,8 @@ impl<'a> TypeChecker<'a> {
         // checked from a copy of both, as they are now.
         let root = self.borrow.block_count();
         let body_before = body.clone();
-        let state_before = self.snapshot();
+        // On the heap: a loop in a loop holds one copy for each level, and the stack is small.
+        let state_before = Box::new(self.snapshot());
         if let Some(first) = self.check_block_once(body, return_type, Some(header)) {
             self.check_the_later_passes(
                 root,
