@@ -2020,7 +2020,8 @@ static bool mayWriteThroughSlot(Value slot) {
 // function that passes one on to them. Drops the mark from each parameter that
 // code can write through, until no mark changes: a call keeps a mark only when
 // the callee's parameter has it. A slot parameter has the mark as
-// `vx.tensor_access = "readonly"`.
+// `vx.tensor_access = "readonly"`. A `&` that is not a tensor is also
+// `llvm.noalias`, which goes with `llvm.readonly`.
 static void dropReadonlyOfWrittenParameters(ModuleOp module) {
   for (bool changed = true; changed;) {
     changed = false;
@@ -2031,6 +2032,7 @@ static void dropReadonlyOfWrittenParameters(ModuleOp module) {
         if (f.getArgAttr(i, "llvm.readonly") &&
             mayWriteThrough(f.getArgument(i))) {
           f.removeArgAttr(i, "llvm.readonly");
+          f.removeArgAttr(i, "llvm.noalias");
           changed = true;
         }
         auto access = f.getArgAttrOfType<StringAttr>(i, "vx.tensor_access");
