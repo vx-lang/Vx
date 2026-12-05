@@ -5472,25 +5472,6 @@ pub(crate) fn enum_payload_slots(enum_ty: Type<'_>) -> Vec<Type<'_>> {
     slots
 }
 
-/// Splits a list of types at the commas that are not inside a nested type.
-pub(crate) fn split_top_level(text: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let (mut depth, mut from) = (0i32, 0);
-    for (i, c) in text.char_indices() {
-        match c {
-            '<' | '(' => depth += 1,
-            '>' | ')' => depth -= 1,
-            ',' if depth == 0 => {
-                parts.push(text[from..i].trim().to_string());
-                from = i + 1;
-            }
-            _ => {}
-        }
-    }
-    parts.push(text[from..].trim().to_string());
-    parts
-}
-
 /// Reads the bits of `val` back as type `to`, through a stack slot of type `slot`. `slot` is
 /// an enum's byte slot, which is at least as large as either type. The stack slot goes at the
 /// start of the region being lowered, so a loop does not make a new one on each pass.
@@ -5639,7 +5620,7 @@ impl<'c> LowerToMelior<'c> for EnumVariantExpr {
         } = self;
 
         let mut tag_val = 0;
-        let mut enum_ty_str = "i32".to_string();
+        let mut enum_ty = gen.i32_ty;
         let mut has_payload = false;
 
         let actual_enum_name = if let Some(idx) = enum_name.find('<') {
@@ -5666,12 +5647,12 @@ impl<'c> LowerToMelior<'c> for EnumVariantExpr {
             // comes back out through the type parser.
             if enum_name.contains('<') {
                 if let Some(t) = crate::parser::types::parse_type_text(enum_name) {
-                    enum_ty_str = gen.lower_type_str(&t)?;
+                    enum_ty = gen.lower_type(&t)?;
                 }
                 has_payload = true;
-            } else if let Some(ty) = gen.enum_payload_type_str(actual_enum_name) {
+            } else if let Some(ty) = gen.enum_payload_type(actual_enum_name) {
                 // A non-generic enum with a payload has the same `{tag, payload}` shape.
-                enum_ty_str = ty;
+                enum_ty = ty;
                 has_payload = true;
             }
         }
@@ -5692,9 +5673,7 @@ impl<'c> LowerToMelior<'c> for EnumVariantExpr {
         }
 
         // We have an Option<T> struct
-        let struct_ty = Type::parse(gen.context, &enum_ty_str).ok_or_else(|| {
-            crate::codegen::lower::LowerError::ParseType("Type::parse failed".to_string())
-        })?;
+        let struct_ty = enum_ty;
         // An enum with no tag is a null pointer for one variant, and its payload for the other.
         let null_variant = gen.tagless_null_variant(struct_ty);
         let start = match null_variant {
