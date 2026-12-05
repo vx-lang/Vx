@@ -230,7 +230,7 @@ pub fn lower_to_llvm<'c>(context: &'c Context, module: &mut Module<'c>) -> Resul
     pipeline.push_str(crate::driver::LINALG_TO_LOOPS);
     pipeline.push_str(",func.func(lower-affine),convert-scf-to-cf,vx-expand-strided-metadata,func.func(vx-promote-buffers-to-stack),func.func(vx-normalize-stack-buffers),func.func(lower-affine),");
     pipeline.push_str(crate::driver::VECTOR_TO_LLVM);
-    pipeline.push_str(",finalize-memref-to-llvm,convert-func-to-llvm,convert-index-to-llvm,convert-math-to-llvm,convert-math-to-libm,convert-func-to-llvm,vx-lower-host-asserts,convert-cf-to-llvm,convert-arith-to-llvm,convert-ub-to-llvm,reconcile-unrealized-casts,vx-c-abi,vx-lifetime-markers-on-allocas,vx-hide-program-symbols,vx-probe-stack,vx-order-relaxed-reads)");
+    pipeline.push_str(",vx-check-heap-allocs,finalize-memref-to-llvm,convert-func-to-llvm,convert-index-to-llvm,convert-math-to-llvm,convert-math-to-libm,convert-func-to-llvm,vx-lower-host-asserts,convert-cf-to-llvm,convert-arith-to-llvm,convert-ub-to-llvm,reconcile-unrealized-casts,vx-c-abi,vx-lifetime-markers-on-allocas,vx-hide-program-symbols,vx-probe-stack,vx-order-relaxed-reads)");
 
     melior::utility::parse_pass_pipeline(pass_manager.as_operation_pass_manager(), &pipeline)
         .map_err(|e| format!("Failed to parse pass pipeline: {}", e))?;

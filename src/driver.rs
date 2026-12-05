@@ -2464,6 +2464,9 @@ fn get_optimization_pipeline(
         // program's `malloc` and `free` the `llvm.func` that finalize-memref-to-llvm reuses.
         // Keep in sync with the pipeline in src/codegen/mod.rs.
         passes.push("symbol-dce".to_string());
+        // Stops the program when a tensor's `malloc` gives null. After the buffer passes, so
+        // only what stays on the heap gets the check.
+        passes.push("vx-check-heap-allocs".to_string());
         passes.push("finalize-memref-to-llvm".to_string());
         passes.push(VECTOR_TO_LLVM.to_string());
         // A math op with no LLVM intrinsic becomes a libm call, declared as a `func.func`, so

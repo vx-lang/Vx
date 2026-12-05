@@ -15415,6 +15415,62 @@ struct CheckTensorAllocsPass
   }
 };
 
+// The heap allocation of a tensor gives a null pointer when the system has no
+// memory for it, and an index into the tensor then writes near the index times
+// the element size. So the program stops at a null buffer. The pass runs just
+// before finalize-memref-to-llvm, after the small buffers moved to the stack,
+// so it checks only what becomes a `malloc`. A buffer with no element can be
+// null.
+struct CheckHeapAllocsPass
+    : public PassWrapper<CheckHeapAllocsPass, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(CheckHeapAllocsPass)
+
+  llvm::StringRef getArgument() const override {
+    return "vx-check-heap-allocs";
+  }
+
+  llvm::StringRef getDescription() const override {
+    return "Traps on a tensor allocation that gives a null pointer";
+  }
+
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<cf::ControlFlowDialect, arith::ArithDialect,
+                    memref::MemRefDialect>();
+  }
+
+  static constexpr const char *kMessage =
+      "tensor allocation failed: out of memory";
+
+  static void check(memref::AllocOp alloc) {
+    MemRefType ty = alloc.getType();
+    if (ty.hasStaticShape() && ty.getNumElements() == 0)
+      return;
+    OpBuilder b(alloc->getContext());
+    b.setInsertionPointAfter(alloc);
+    Location loc = alloc.getLoc();
+    Value address = b.create<memref::ExtractAlignedPointerAsIndexOp>(
+        loc, alloc.getResult());
+    Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+    Value ok =
+        b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, address, zero);
+    for (Value size : alloc.getDynamicSizes())
+      ok = b.create<arith::OrIOp>(
+          loc, ok,
+          b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, size, zero));
+    b.create<cf::AssertOp>(loc, ok, kMessage);
+  }
+
+  void runOnOperation() override {
+    SmallVector<memref::AllocOp> allocs;
+    getOperation().walk([&](memref::AllocOp op) {
+      if (op->getParentOfType<gpu::GPUModuleOp>() == nullptr)
+        allocs.push_back(op);
+    });
+    for (memref::AllocOp alloc : allocs)
+      check(alloc);
+  }
+};
+
 // A task that parks can continue on another thread. Foreign code that calls a
 // Vx function can keep state that belongs to its thread, so the task must stay
 // on its thread until the Vx function returns
@@ -15775,6 +15831,13 @@ struct LowerHostAssertsPass
         !named || (declared && declared.isExternal() &&
                    declared.getFunctionType() ==
                        LLVM::LLVMFunctionType::get(i64, {i32, ptr, i64}));
+    // A program can define its own `abort` too. Then a failed assert traps.
+    Operation *namedAbort = module.lookupSymbol("abort");
+    auto declaredAbort = dyn_cast_or_null<LLVM::LLVMFuncOp>(namedAbort);
+    const bool libcAbort =
+        !namedAbort || (declaredAbort && declaredAbort.isExternal() &&
+                        declaredAbort.getFunctionType() ==
+                            LLVM::LLVMFunctionType::get(none, {}));
     unsigned count = 0;
     for (cf::AssertOp op : asserts) {
       Location loc = op.getLoc();
@@ -15806,9 +15869,13 @@ struct LowerHostAssertsPass
           LLVM::CallOp::create(b, loc, *write, ValueRange{text, size});
         }
       }
-      auto abortFn = LLVM::lookupOrCreateFn(b, module, "abort", {}, none);
-      assert(succeeded(abortFn) && "C's abort has one declaration");
-      LLVM::CallOp::create(b, loc, *abortFn, ValueRange{});
+      if (libcAbort) {
+        auto abortFn = LLVM::lookupOrCreateFn(b, module, "abort", {}, none);
+        assert(succeeded(abortFn) && "C's abort has one declaration");
+        LLVM::CallOp::create(b, loc, *abortFn, ValueRange{});
+      } else {
+        LLVM::Trap::create(b, loc);
+      }
       LLVM::UnreachableOp::create(b, loc);
       b.setInsertionPointToEnd(before);
       cf::CondBranchOp::create(b, loc, op.getArg(), after, fail);
@@ -16091,6 +16158,9 @@ void registerVxPasses() {
   });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return std::make_unique<CheckTensorAllocsPass>();
+  });
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+    return std::make_unique<CheckHeapAllocsPass>();
   });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return std::make_unique<HideProgramSymbolsPass>();
