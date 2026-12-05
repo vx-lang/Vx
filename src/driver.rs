@@ -1156,15 +1156,9 @@ impl CompilerDriver {
         let Some(path) = &self.options.link_interface else {
             return Ok(None);
         };
-        let buf = std::fs::read(path).map_err(|e| {
-            format!(
-                "Failed to read --link-interface '{}': {}",
-                path.display(),
-                e
-            )
-        })?;
-        let meta = crate::metadata::VxMetadata::load_from_buffer(&buf);
-        Ok(Some(meta.interface_data.to_vec()))
+        crate::metadata::read_interface_file(path)
+            .map(Some)
+            .map_err(|e| format!("--link-interface: {e}"))
     }
 
     fn prepare_semantic_analysis(
