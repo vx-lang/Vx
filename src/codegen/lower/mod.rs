@@ -520,13 +520,13 @@ fn lower_match_arm_body<'c>(
 /// come out as the expected number of plain scalar types. Anything else -- a nested
 /// generic, a struct whose own name has an underscore -- returns `None`, and the caller
 /// keeps the slot type it used before.
-fn declared_payload_ty(
-    gen: &MeliorGenerator<'_>,
+fn declared_payload_ty<'c>(
+    gen: &MeliorGenerator<'c>,
     pattern_enum: &str,
     variant: &str,
     position: usize,
-    match_ty: Type<'_>,
-) -> Option<String> {
+    match_ty: Type<'c>,
+) -> Option<Type<'c>> {
     let (base, params) = match pattern_enum.split_once('<') {
         Some((b, rest)) => (
             b,
@@ -566,7 +566,7 @@ fn declared_payload_ty(
         }
     }
 
-    gen.lower_type_str(&declared.substitute(&mapping)).ok()
+    gen.lower_type(&declared.substitute(&mapping)).ok()
 }
 
 /// The tag of `variant` in the enum that a pattern names. Two enums can have a variant of
@@ -1158,9 +1158,9 @@ pub fn generate_match_chain<'c>(
                 .borrow()
                 .get(&struct_name)
                 .and_then(|m| m.get(&(vn.to_string(), position)))
-                .cloned();
+                .copied();
             let declared = || {
-                recorded.clone().or_else(|| {
+                recorded.or_else(|| {
                     declared_payload_ty(gen, en.as_ref(), vn.as_ref(), position, _match_ty)
                 })
             };
@@ -1170,7 +1170,7 @@ pub fn generate_match_chain<'c>(
                 .borrow()
                 .get(&struct_name)
                 .and_then(|m| m.get(&(vn.to_string(), position)))
-                .cloned();
+                .copied();
             let as_tensor = |gen: &mut MeliorGenerator<'c>,
                              val: melior::ir::Value<'c, 'c>,
                              ty: melior::ir::Type<'c>|
@@ -1178,25 +1178,21 @@ pub fn generate_match_chain<'c>(
                 (melior::ir::Value<'c, 'c>, melior::ir::Type<'c>),
                 LowerError,
             > {
-                let Some(text) = &tensor else {
+                let Some(memref) = tensor else {
                     return Ok((val, ty));
                 };
-                let memref = melior::ir::Type::parse(gen.context, text)
-                    .ok_or_else(|| LowerError::ParseType(text.clone()))?;
                 let val = crate::codegen::lower::expr::memref_of(gen, &then_block, val, memref)?;
                 Ok((val, memref))
             };
 
             // A byte slot holds payloads of different kinds. Read it back as this variant's.
             if gen.is_llvm_array(payload_ty) {
-                let declared = declared().ok_or_else(|| {
+                let ty = declared().ok_or_else(|| {
                     LowerError::from(format!(
                         "no payload type recorded for {en}::{vn} in the byte slot of \
                          {struct_name}"
                     ))
                 })?;
-                let ty = melior::ir::Type::parse(gen.context, &declared)
-                    .ok_or_else(|| LowerError::ParseType("Type::parse failed".to_string()))?;
                 let val = crate::codegen::lower::expr::reinterpret_through_memory(
                     gen,
                     then_block,
@@ -1214,8 +1210,7 @@ pub fn generate_match_chain<'c>(
             }
 
             // The declared type of this variant's payload, when the generator knows it.
-            let declared_ty =
-                declared().and_then(|text| melior::ir::Type::parse(gen.context, &text));
+            let declared_ty = declared();
             let int_bits = |t: Type<'c>| {
                 melior::ir::r#type::IntegerType::try_from(t)
                     .ok()
