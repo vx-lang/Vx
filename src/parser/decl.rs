@@ -354,6 +354,9 @@ impl<'a> Parser<'a> {
             }
         }
         let start = self.pos;
+        // The expansion id of `unsafe` or `fn`, so `--no-trusted-code` finds the file that
+        // wrote it.
+        let first = self.peek().expansion;
         let is_unsafe = self.match_token(&TokenType::Unsafe);
         self.consume(&TokenType::Fn, "Expected 'fn'")?;
 
@@ -362,7 +365,7 @@ impl<'a> Parser<'a> {
             line: name_token.line,
             column: name_token.column,
             length: name_token.length,
-            expansion: self.expansion(),
+            expansion: first,
         };
         let name = self.expect_identifier("Expected function name")?;
 
@@ -1543,6 +1546,8 @@ impl<'a> Parser<'a> {
 
     pub(crate) fn parse_extern_block(&mut self) -> ParseResult<'a, Vec<ExternDecl>> {
         let block_start = self.pos;
+        // The expansion id of `extern`, so `--no-trusted-code` finds the file that wrote it.
+        let first = self.peek().expansion;
         self.consume(&TokenType::Extern, "Expected 'extern'")?;
 
         // Optional "C" ABI string literal (we ignore it for now but parse it if it exists)
@@ -1629,7 +1634,7 @@ impl<'a> Parser<'a> {
                     line: decl_line,
                     column: decl_column,
                     length: 0,
-                    expansion: self.expansion(),
+                    expansion: first,
                 },
                 file: None,
                 package: None,
@@ -1761,7 +1766,11 @@ impl<'a> Parser<'a> {
 
     pub(crate) fn parse_impl_block(&mut self) -> ParseResult<'a, ImplBlock> {
         let block_start = self.pos;
-        let place_span = self.next_span();
+        // The expansion id of `impl`, so `--no-trusted-code` finds the file that wrote it.
+        let place_span = Span {
+            expansion: self.peek().expansion,
+            ..self.next_span()
+        };
         self.consume(&TokenType::Impl, "Expected 'impl'")?;
 
         // `impl <4 x f64> { .. }`: a number after the `<` starts a vector type, not the list of
@@ -2336,6 +2345,7 @@ impl<'a> Parser<'a> {
             transfer_impls,
             macro_call_sites: Vec::new(),
             macro_homes: Vec::new(),
+            macro_written_at: Vec::new(),
             no_trusted_code: None,
         })
     }

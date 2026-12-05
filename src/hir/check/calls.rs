@@ -2411,10 +2411,15 @@ impl<'a> TypeChecker<'a> {
                 self.report_comptime_loop_limit(&loop_span);
                 return;
             }
+            if observed.call_limit_reached {
+                self.report_comptime_call_limit(span);
+                return;
+            }
         }
         let folded = (observed.escaping_write.is_none()
             && observed.check_problems.is_empty()
             && !observed.call_depth_exceeded
+            && !observed.call_limit_reached
             && !outcome.requires_refusal
             && outcome.support.is_supported())
         .then_some(outcome.value.concrete.as_ref())
@@ -3279,6 +3284,7 @@ impl<'a> TypeChecker<'a> {
                     | ElementType::U32
                     | ElementType::U64
                     | ElementType::U128
+                    | ElementType::U256
             ),
             Type::Tensor(e, _, _) => matches!(
                 e,

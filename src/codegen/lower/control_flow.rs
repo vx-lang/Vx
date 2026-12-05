@@ -80,7 +80,7 @@ impl<'c> LowerToMelior<'c> for IfExpr {
             }
 
             let ret_ty = gen.expected_type.unwrap_or(gen.f32_ty);
-            let dummy_op = if ret_ty.to_string() == "f32" {
+            let dummy_op = if ret_ty == gen.f32_ty {
                 OperationBuilder::new("arith.constant", gen.loc())
                     .add_attributes(&[(
                         Identifier::new(gen.context, "value"),
@@ -88,7 +88,7 @@ impl<'c> LowerToMelior<'c> for IfExpr {
                     )])
                     .add_results(&[ret_ty])
                     .build()?
-            } else if ret_ty.to_string() == "i1" {
+            } else if ret_ty == gen.i1_ty {
                 OperationBuilder::new("arith.constant", gen.loc())
                     .add_attributes(&[(
                         Identifier::new(gen.context, "value"),
@@ -741,9 +741,7 @@ fn lower_for_loop<'c>(
         }
 
         let (iter_val, iter_ty, block) = gen.generate_expr(iterable, block)?;
-        let iter_ty_str = iter_ty.to_string();
-
-        if iter_ty_str.starts_with("tensor<") {
+        if iter_ty.is_tensor() {
             let ty_index = gen.index_ty;
             let start_idx = block
                 .append_operation(
@@ -758,14 +756,11 @@ fn lower_for_loop<'c>(
                 .result(0)?
                 .into();
 
-            let len_str = iter_ty_str
-                .split('x')
-                .next()
-                .unwrap()
-                .split('<')
-                .nth(1)
-                .unwrap();
-            let len: i64 = len_str.parse().unwrap();
+            use melior::ir::r#type::{DimSize, RankedTensorType, ShapedTypeLike};
+            let len = match RankedTensorType::try_from(iter_ty).map(|t| t.dim_size(0)) {
+                Ok(Ok(DimSize::Static(n))) => n as i64,
+                _ => panic!("a loop over a tensor with no first extent: {iter_ty}"),
+            };
 
             let end_idx = block
                 .append_operation(
@@ -841,10 +836,15 @@ fn lower_for_loop<'c>(
                     .build()?,
             );
 
-            let el_ty_str = iter_ty_str.split('x').nth(1).unwrap().trim_end_matches('>');
-            let el_ty = Type::parse(gen.context, el_ty_str).ok_or_else(|| {
-                crate::codegen::lower::LowerError::ParseType("Type::parse failed".to_string())
-            })?;
+            let el_ty = RankedTensorType::try_from(iter_ty)
+                .ok()
+                .filter(|t| t.rank() == 1)
+                .map(|t| t.element())
+                .ok_or_else(|| {
+                    crate::codegen::lower::LowerError::ParseType(format!(
+                        "a loop over a tensor that is not a row: {iter_ty}"
+                    ))
+                })?;
 
             let extract_op = OperationBuilder::new("tensor.extract", gen.loc())
                 .add_operands(&[iter_val, current_idx])
@@ -905,14 +905,8 @@ fn lower_for_loop<'c>(
         // `Function next not found` panic). Prefer a `next` whose name shares the iterator's struct-name
         // prefix (from its MLIR type `!llvm.struct<"VecIter_i32", …>` -> `VecIter`), so the right
         // iterator's `next` is chosen when several are in scope. (#242)
-        let iter_base: String = iter_ty_str
-            .find('"')
-            .and_then(|q| {
-                iter_ty_str[q + 1..]
-                    .find('"')
-                    .map(|e| &iter_ty_str[q + 1..q + 1 + e])
-            })
-            .unwrap_or("")
+        let iter_base: String = crate::codegen::generator::llvm_struct_name(iter_ty)
+            .unwrap_or_default()
             .chars()
             .take_while(|c| c.is_alphabetic())
             .collect();
@@ -1038,22 +1032,10 @@ fn lower_for_loop<'c>(
                 .build()?,
         );
 
-        let opt_ty_str = opt_ty.to_string();
-        let mut payload_ty_str = crate::codegen::lower::expr::enum_payload_slot_texts(&opt_ty_str)
+        let payload_ty = crate::codegen::lower::expr::enum_payload_slots(opt_ty)
             .into_iter()
             .next()
-            .unwrap_or_else(|| "i32".to_string());
-        // A struct payload prints inside the option's type without its dialect prefix, and
-        // parses only with it, as `match` lowering also finds.
-        if ["struct", "ptr", "array"]
-            .iter()
-            .any(|p| payload_ty_str.starts_with(p))
-        {
-            payload_ty_str = format!("!llvm.{payload_ty_str}");
-        }
-        let payload_ty = Type::parse(gen.context, &payload_ty_str).ok_or_else(|| {
-            crate::codegen::lower::LowerError::ParseType("Type::parse failed".to_string())
-        })?;
+            .unwrap_or(gen.i32_ty);
 
         let extract_payload_op = OperationBuilder::new("llvm.extractvalue", gen.loc())
             .add_operands(&[opt_val])
@@ -1062,7 +1044,7 @@ fn lower_for_loop<'c>(
                 Identifier::new(gen.context, "position"),
                 melior::ir::attribute::DenseI64ArrayAttribute::new(
                     gen.context,
-                    &[crate::codegen::lower::enum_payload_field(gen, &opt_ty_str, 0) as i64],
+                    &[crate::codegen::lower::enum_payload_field(gen, opt_ty, 0) as i64],
                 )
                 .into(),
             )])

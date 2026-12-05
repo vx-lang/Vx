@@ -132,7 +132,7 @@ cargo build --release
 ./target/release/vxc examples/docker_smoke.vx
 
 # Build and run against a declared NVIDIA H100 machine. This works on any host.
-# run-jit writes no file, so do not pass -o. To write an object file, use --action emit-obj.
+# run-jit writes no file, so do not pass -o. To write the program, use --action emit-exe.
 ./target/release/vxc --host default --machine fleet/h100-sxm.vx examples/docker_smoke.vx
 
 # Inspect capacity admission and routing costs as JSON

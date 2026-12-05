@@ -444,12 +444,13 @@ pub fn compile_mlir_to_object(
         None,
         disable_llvm_optimizations,
         thread_sanitizer,
+        true,
         target,
     )
 }
 
 /// As `compile_mlir_to_object`, with `llc` at `codegen_level` when it is given, and at
-/// `opt_level` when it is not.
+/// `opt_level` when it is not. With `progress`, it prints a `[JIT]` line before each step.
 ///
 /// `target` is the machine a host file declares. `None` is `--host default`: the
 /// object is built for the machine running vxc, the way it always was, from
@@ -463,6 +464,7 @@ pub fn compile_mlir_to_object_with_codegen_level(
     codegen_level: Option<u8>,
     disable_llvm_optimizations: bool,
     thread_sanitizer: bool,
+    progress: bool,
     target: Option<&crate::arch::TargetSpec>,
 ) -> Result<String, String> {
     let temp_mlir = temp_dir.join("input.mlir").to_string_lossy().into_owned();
@@ -478,7 +480,9 @@ pub fn compile_mlir_to_object_with_codegen_level(
 
     let mlir_translate_path =
         std::env::var("MLIR_TRANSLATE_PATH").unwrap_or_else(|_| "mlir-translate".to_string());
-    println!("[JIT] Translating to LLVM IR...");
+    if progress {
+        println!("[JIT] Translating to LLVM IR...");
+    }
     let mut mlir_translate_cmd = Command::new(&mlir_translate_path);
     mlir_translate_cmd.args(["--mlir-to-llvmir", &temp_mlir]);
     let mlir_translate_out = run_cmd(mlir_translate_cmd, "mlir-translate")?;
@@ -552,7 +556,9 @@ pub fn compile_mlir_to_object_with_codegen_level(
     opt_args.push(temp_opt_ll.clone());
 
     let opt_path = std::env::var("OPT_PATH").unwrap_or_else(|_| "opt".to_string());
-    println!("[JIT] Optimizing LLVM IR (-O{})...", actual_opt_level);
+    if progress {
+        println!("[JIT] Optimizing LLVM IR (-O{})...", actual_opt_level);
+    }
     let mut opt_cmd = Command::new(&opt_path);
     opt_cmd.args(&opt_args);
     run_cmd(opt_cmd, "opt")?;
@@ -562,7 +568,9 @@ pub fn compile_mlir_to_object_with_codegen_level(
         Some(level) if !disable_llvm_optimizations => level,
         _ => actual_opt_level,
     };
-    println!("[JIT] Compiling to native object (-O{})...", llc_level);
+    if progress {
+        println!("[JIT] Compiling to native object (-O{})...", llc_level);
+    }
     let temp_obj = temp_dir.join("opt.o").to_string_lossy().into_owned();
     let mut llc_cmd = Command::new(&llc_path);
     llc_cmd.arg(format!("-O={}", llc_level));
@@ -577,6 +585,10 @@ pub fn compile_mlir_to_object_with_codegen_level(
             llc_cmd.arg(format!("-target-abi={abi}"));
         }
     }
+    // AArch64 has no library call for a conversion between a float and an `i256`, and llc
+    // stopped with "unsupported library call operation". This writes such a conversion as
+    // integer operations, as x86-64 does already.
+    llc_cmd.arg("-expand-fp-convert-bits=128");
     llc_cmd.args(["-filetype=obj", "-relocation-model=pic"]);
     llc_cmd.arg(&temp_opt_ll);
     llc_cmd.arg("-o");
@@ -586,67 +598,47 @@ pub fn compile_mlir_to_object_with_codegen_level(
     Ok(temp_obj)
 }
 
-/// Compile and run a program. The program reads its standard input from `stdin`.
-///
-/// As in `compile_mlir_to_object`, `target` is the machine a host file declares, `None`
-/// the machine running vxc. A declared target this machine cannot run is a refusal
-/// rather than a wrong answer: linking a program for another machine needs a
-/// cross-built runtime and sysroot, and running one needs an emulator -- #4309 and
-/// #4310, not here.
-pub fn execute_mlir_streams(
+/// Compile MLIR text and write the program to `exe`. It is the program that `run-jit` builds
+/// and runs. It prints no `[JIT]` lines, because it runs nothing.
+pub fn build_program(
     mlir_src: &str,
-    program_args: Vec<std::ffi::OsString>,
+    exe: &std::path::Path,
     opt_level: u8,
     disable_llvm_optimizations: bool,
-    thread_sanitizer: bool,
-    stdin: Stdio,
-    target: Option<&crate::arch::TargetSpec>,
-) -> Result<ProgramOutput, String> {
+) -> Result<(), String> {
     let temp_dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-
-    if let Some(spec) = target {
-        let native = host_target_triple()?;
-        // The arch and the OS both decide: an aarch64 host file names a machine whose
-        // first component an Apple Silicon Mac shares after `arm64` is read as
-        // `aarch64`, and an Intel Mac shares the arch of a declared x86_64 host -- but
-        // both name an OS the Mac does not run, and a program built for it cannot be
-        // linked or run here.
-        let (declared_arch, declared_os) = triple_arch_and_os(spec.triple);
-        let (native_arch, native_os) = triple_arch_and_os(&native);
-        if declared_arch != native_arch || declared_os != native_os {
-            return Err(format!(
-                "the host file declares a machine for '{}', but vxc runs on '{}'. Vx cannot \
-                 build a program for another machine yet: it cannot link one for a \
-                 different system, or run one under an emulator. Name a host file that \
-                 describes this machine, or omit --host.",
-                spec.triple, native
-            ));
-        }
-    }
-
-    let temp_obj = compile_mlir_to_object(
+    let obj = compile_mlir_to_object_with_codegen_level(
         mlir_src,
         temp_dir.path(),
         opt_level,
+        None,
         disable_llvm_optimizations,
-        thread_sanitizer,
-        target,
+        false,
+        false,
+        None,
     )?;
+    let exe = exe
+        .to_str()
+        .ok_or_else(|| format!("the path '{}' is not UTF-8", exe.display()))?;
+    link_program(&obj, exe, temp_dir.path(), false, false)?;
+    Ok(())
+}
 
+/// Link the object file `obj` into the program `exe`, with the libraries that a Vx program
+/// needs. `scratch` holds files that only the link reads. With `progress`, it prints a `[JIT]`
+/// line first. Answers LLVM's library directory.
+fn link_program(
+    obj: &str,
+    exe: &str,
+    scratch: &std::path::Path,
+    thread_sanitizer: bool,
+    progress: bool,
+) -> Result<String, String> {
     let lib_npu = dispatch_library_path();
 
-    println!("[JIT] Linking native executable...");
-    let temp_exe = temp_dir
-        .path()
-        .join("temp.out")
-        .to_string_lossy()
-        .into_owned();
-    let current_dir = std::env::current_dir().unwrap();
-    let profile_dir = if cfg!(debug_assertions) {
-        "debug"
-    } else {
-        "release"
-    };
+    if progress {
+        println!("[JIT] Linking native executable...");
+    }
 
     // Resolve through PATH by default (config.local puts the intended LLVM
     // first), matching how build.rs locates the toolchain. Hardcoding a
@@ -691,19 +683,13 @@ pub fn execute_mlir_streams(
     clang_cmd.args([
         &format!("-Wl,-rpath,{}", llvm_libdir),
         &format!("-Wl,-rpath,{}", parent_of(&runtime_lib)),
-        &format!(
-            "-Wl,-rpath,{}/target/{}",
-            current_dir.display(),
-            profile_dir
-        ),
-        // No longer need target/jit in rpath
     ]);
     if !shims.is_empty() {
         clang_cmd.arg(format!("-Wl,-rpath,{}", parent_of(&shims)));
     }
 
     // Input obj and output exe
-    clang_cmd.args([&temp_obj, "-o", &temp_exe]);
+    clang_cmd.args([obj, "-o", exe]);
 
     // Libraries
     clang_cmd.args([
@@ -771,7 +757,7 @@ pub fn execute_mlir_streams(
         // ThreadSanitizer's interceptors live in it.
         clang_cmd.args(outlined_kernel_link_args(
             std::env::consts::OS,
-            temp_dir.path(),
+            scratch,
             thread_sanitizer,
         )?);
 
@@ -794,6 +780,69 @@ pub fn execute_mlir_streams(
     }
 
     run_cmd(clang_cmd, "clang")?;
+
+    Ok(llvm_libdir)
+}
+
+/// Compile and run a program. The program reads its standard input from `stdin`.
+///
+/// As in `compile_mlir_to_object`, `target` is the machine a host file declares, `None`
+/// the machine running vxc. A declared target this machine cannot run is a refusal
+/// rather than a wrong answer: linking a program for another machine needs a
+/// cross-built runtime and sysroot, and running one needs an emulator -- #4309 and
+/// #4310, not here.
+pub fn execute_mlir_streams(
+    mlir_src: &str,
+    program_args: Vec<std::ffi::OsString>,
+    opt_level: u8,
+    disable_llvm_optimizations: bool,
+    thread_sanitizer: bool,
+    stdin: Stdio,
+    target: Option<&crate::arch::TargetSpec>,
+) -> Result<ProgramOutput, String> {
+    let temp_dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+
+    if let Some(spec) = target {
+        let native = host_target_triple()?;
+        // The arch and the OS both decide: an aarch64 host file names a machine whose
+        // first component an Apple Silicon Mac shares after `arm64` is read as
+        // `aarch64`, and an Intel Mac shares the arch of a declared x86_64 host -- but
+        // both name an OS the Mac does not run, and a program built for it cannot be
+        // linked or run here.
+        let (declared_arch, declared_os) = triple_arch_and_os(spec.triple);
+        let (native_arch, native_os) = triple_arch_and_os(&native);
+        if declared_arch != native_arch || declared_os != native_os {
+            return Err(format!(
+                "the host file declares a machine for '{}', but vxc runs on '{}'. Vx cannot \
+                 build a program for another machine yet: it cannot link one for a \
+                 different system, or run one under an emulator. Name a host file that \
+                 describes this machine, or omit --host.",
+                spec.triple, native
+            ));
+        }
+    }
+
+    let temp_obj = compile_mlir_to_object(
+        mlir_src,
+        temp_dir.path(),
+        opt_level,
+        disable_llvm_optimizations,
+        thread_sanitizer,
+        target,
+    )?;
+
+    let temp_exe = temp_dir
+        .path()
+        .join("temp.out")
+        .to_string_lossy()
+        .into_owned();
+    let llvm_libdir = link_program(
+        &temp_obj,
+        &temp_exe,
+        temp_dir.path(),
+        thread_sanitizer,
+        true,
+    )?;
 
     println!("[JIT] Executing native binary...");
     let mut exe_cmd = Command::new(&temp_exe);

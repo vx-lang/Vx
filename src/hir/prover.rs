@@ -247,7 +247,7 @@ impl SmtProver {
                 // A negative constant, such as the value of `const MISSING : i32 = -1`, has a sign.
                 let digits = n.value.strip_prefix('-');
                 if n.ty.as_ref().is_some_and(|t| t.is_float())
-                    || (digits.unwrap_or(&n.value).parse::<u128>().is_err()
+                    || (!is_decimal_digits(digits.unwrap_or(&n.value))
                         && n.value.parse::<f64>().is_ok())
                 {
                     return Err("a float number".to_string());
@@ -733,7 +733,7 @@ pub(crate) fn int_type(e: &Expr, type_of: IntTypeOf) -> Option<ElementType> {
 
 fn untyped_integer_literal(e: &Expr) -> bool {
     match e {
-        Expr::Number(n) => n.ty.is_none() && n.value.parse::<u128>().is_ok(),
+        Expr::Number(n) => n.ty.is_none() && is_decimal_digits(&n.value),
         Expr::UnaryOp(u) if u.op == UnaryOp::Neg => untyped_integer_literal(&u.expr),
         _ => false,
     }
@@ -893,11 +893,13 @@ pub fn without_borrow(e: &Expr) -> &Expr {
 
 /// `2^bits`, in decimal.
 fn pow2(bits: u32) -> String {
-    match bits {
-        0..=127 => (1u128 << bits).to_string(),
-        128 => "340282366920938463463374607431768211456".to_string(),
-        _ => panic!("no integer type is wider than 128 bits"),
-    }
+    assert!(bits <= 256, "no integer type is wider than 256 bits");
+    (num_bigint::BigUint::from(1u32) << bits).to_string()
+}
+
+/// Whether `text` is a whole number with no sign, such as `42`: the text of an integer literal.
+fn is_decimal_digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// The smallest and largest value of an integer type, as SMT terms. `usize` holds 0 to

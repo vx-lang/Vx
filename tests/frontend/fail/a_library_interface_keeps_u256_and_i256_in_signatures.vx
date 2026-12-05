@@ -1,0 +1,25 @@
+//===- a_library_interface_keeps_u256_and_i256_in_signatures.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A library interface (`.vxlib`) keeps the `u256` and `i256` types of its functions. This program
+// gives the `u256` result of `square_minus_one` to a `u128`, so it gets a type error. A second
+// program calls both functions of the library and prints their results.
+//
+// RUN: mkdir -p %t.d
+// RUN: printf 'pub fn square_minus_one(x : u128) -> u256 {\n  return (x as u256) * (x as u256) - 1u256;\n}\n\npub fn negate(x : i256) -> i256 {\n  return 0i256 - x;\n}\n' > %t.d/lib.vx
+// RUN: vxc %t.d/lib.vx --action emit-interface -o %t.d/lib.vxlib
+// RUN: not vxc --link-interface %t.d/lib.vxlib %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: printf 'fn main() -> i32 {\n  let w = square_minus_one(340282366920938463463374607431768211455u128);\n  println!("{}", w);\n  println!("{}", negate(w as i256));\n  return 0;\n}\n' > %t.d/app.vx
+// RUN: vxc --link-interface %t.d/lib.vxlib %t.d/app.vx --run 2>&1 | FileCheck %s --check-prefix=CALLS --implicit-check-not=Error
+// CALLS: {{^}}115792089237316195423570985008687907852589419931798687112530834793049593217024{{$}}
+// CALLS-NEXT: {{^}}680564733841876926926749214863536422912{{$}}
+
+fn main() -> i32 {
+  // CHECK: Error[E3001] at {{.*}}.vx:[[@LINE+1]]:3: 'w' is declared u128 but its initializer is u256
+  let w : u128 = square_minus_one(5u128);
+  return w as i32;
+}

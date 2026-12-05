@@ -877,10 +877,6 @@ impl TargetSpec {
             // machine the ABI was written for, and LLVM would then silently ignore the
             // ABI (`lp64d` without `+d`) and pass doubles in the wrong registers. A
             // negative of a base feature is a different host file, not a tweak.
-            // The base features are what the ABI presupposes: removing one changes the
-            // machine the ABI was written for, and LLVM would then silently ignore the
-            // ABI (`lp64d` without `+d`) and pass doubles in the wrong registers. A
-            // negative of a base feature is a different host file, not a tweak.
             if let (Some(abi_name), Some(stripped)) = (abi, feat.strip_prefix('-')) {
                 // The base entries carry their `+`: "+d", not "d".
                 let negated = format!("+{stripped}");

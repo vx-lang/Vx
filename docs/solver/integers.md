@@ -124,7 +124,9 @@ Two operators add variables and clauses:
 
 - `(mod t k)` and `(div t k)` add the variables `q` and `r`, with `t == k*q + r` and
   `0 <= r <= |k| - 1`. These are four unit clauses of atoms. `(mod t k)` is `r`, and
-  `(div t k)` is `q`. Two such terms with the same `t` and `k` share `q` and `r`.
+  `(div t k)` is `q`. Two such terms with the same `t` and `k` share `q` and `r`. Two more
+  clauses make `q` 0 when `t` is from 0 to `|k| - 1`. So a wrap of a sum that stays in its range
+  is that sum, with no search for an integer `q`. The search tries this case first.
 - `(ite c a b)` of Ints adds a variable `v`, with the clauses `c => v == a` and
   `(not c) => v == b`.
 
@@ -172,9 +174,9 @@ answer is `unsat`.
 
 ### Checks during the search
 
-The loop is different for a query with a product `a * b`, where `a` or `b` is `c*x + k`, and the
-conjuncts give the name `x` a range of at most 256 values, such as `(<= (- 20) x 20)`. Then the SAT
-solver stops each time an atom gets a value, and the simplex checks the atoms that have one:
+The steps above check the atoms when each has a value. The simplex also checks them during the
+search: the SAT solver stops each time an atom gets a value, and the simplex checks the atoms that
+have one:
 
 - The check is over the rationals. A conflict becomes a lemma at once, and the SAT solver goes back
   to the highest level of the lemma. So it does not set the other atoms first.
@@ -185,10 +187,10 @@ solver stops each time an atom gets a value, and the simplex checks the atoms th
 - When each atom has a value, the simplex searches for integer values as in the loop above, and
   the product lemmas follow.
 
-The two random queries of `tests/solver/queries/slow/` need 6688 and 25258 steps this way, and
-134583 and 263347 steps with the loop above. On the queries of the prover with wrapped products,
-these checks found few conflicts, and the branch-and-bound searches at the end got harder. So the
-other queries keep the loop above.
+Two random queries of `tests/solver/queries/slow/` need 3623 and 29596 steps this way, and
+134583 and 263347 steps with checks only when each atom has a value. On the queries of the prover
+with wrapped products, these checks found few conflicts, until the rule for `q` of a wrap made
+each wrap that stays in its range a linear sum.
 
 ## The proof
 
@@ -315,7 +317,7 @@ the median needed 27 steps, and the most 9834. So the limit is twice that.
   the rules. They also change a proof of the solver in one place for each check of a lemma, and
   vxc must not accept it.
 - `tests/integration_test/smt_integer_queries_agree_with_z3.rs` runs the 45 queries of
-  `tests/solver/queries/`, the 17 of its folder `slow/` and the 13 of its folder `nonlinear/`.
+  `tests/solver/queries/`, the 18 of its folder `slow/` and the 13 of its folder `nonlinear/`.
   The prover sent them to z3 in a run of the test suite. Each answer must be the answer of z3.
   For each `sat` answer, vxc and z3 must accept the values of `get-value`. For each `unsat`
   answer, vxc must accept the proof.
@@ -328,16 +330,14 @@ the median needed 27 steps, and the most 9834. So the limit is twice that.
   clauses of "at most one", as a theory adds its facts, and it checks the proof of each `unsat`.
 - `tests/integration_test/solvers_agree_on_random_queries.rs` sends 300 random queries to z3 and
   to this solver. Each must get the answer of z3, also each `QF_NIA` query.
+- `tests/integration_test/compile_time_of_ifs_in_a_row.rs` checks contracts of programs with 30
+  `if` statements in a row, or 12 `match` statements, on an `i64`. Each `t + 1` is a wrap, so the
+  proofs need the rule that gives `q` the value 0, and vxc must check each program in 5 s.
 - `tests/integration_test/prover_uses_the_vx_solver.rs` checks a program with contracts with each
   solver, and the errors must be the same. Three of its contracts multiply or divide two unknowns.
   A library that gives a false answer proves nothing.
 
 ## Not yet
 
-- **Speed.** For most queries, the simplex sees the atoms only after the SAT solver sets all of
-  them. The checks during the search help only the queries with a product of a small range, so far.
-  #4392 tracks bounds that follow through the rows, and a faster search.
-- **Products of wrapped values.** In the query that z3 answers and this solver does not, the
-  simplex keeps each remainder of a wrap at its lower bound 0. So each wrapped value starts at
-  -2^31, the points of the lemmas are near 2^31, and the branch-and-bound search on their rows
-  does not end within the limit. #4488 tracks it.
+- **Bounds through rows.** A check during the search finds a value of an atom from the bounds of
+  its own sum only. #4392 tracks bounds that follow through the rows of the simplex.

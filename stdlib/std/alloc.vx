@@ -44,6 +44,23 @@ pub unsafe fn grow(p : *mut i8, old_bytes : i64, new_bytes : i64, align : i64) -
     } };
 }
 
+/// One byte, then a `T`, for `heap_align`.
+struct AlignProbe<T> {
+  byte : u8,
+  value : T,
+}
+
+/// The alignment for a heap block of `T` values: the alignment of `T`, and at least 16, which
+/// `malloc` gives anyway. `value` starts at the first multiple of that alignment after `byte`,
+/// so `AlignProbe<T>` is larger than `T` by the alignment.
+pub fn heap_align<T>() -> i64 {
+  let align = sizeof<AlignProbe<T>>() - sizeof<T>();
+  if align > 16 {
+    return align;
+  }
+  return 16;
+}
+
 /// Gives back a block from `alloc` or `grow`, with the alignment it was made with. Null is a
 /// no-op. Unsafe because a second free of one block, or a free of other memory, breaks the heap.
 pub unsafe fn dealloc(p : *mut i8, align : i64) -> void {
