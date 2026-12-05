@@ -33,9 +33,10 @@ pub struct SmtProver {
     sorts: std::collections::HashMap<String, Sort>,
     /// Pairs of names that `==` or `!=` compares, so that they have the same sort.
     same_sort: Vec<(String, String)>,
-    /// The name of the unknown value of each `usize` operation that can overflow, by the text
-    /// of the operation.
-    overflow_names: std::collections::HashMap<String, String>,
+    /// The name of the unknown value of each operation that has no value for some operands, by
+    /// the kind and the text of the operation: a `usize` operation that overflows, a cast to
+    /// `usize` that does not fit, and a remainder by 0.
+    undefined_names: std::collections::HashMap<String, String>,
 }
 
 /// The SMT sort of a term. A name that no fact uses as a condition is an `Int`.
@@ -71,7 +72,7 @@ impl SmtProver {
             nonlinear: false,
             sorts: std::collections::HashMap::new(),
             same_sort: Vec::new(),
-            overflow_names: std::collections::HashMap::new(),
+            undefined_names: std::collections::HashMap::new(),
         }
     }
 
@@ -212,23 +213,29 @@ impl SmtProver {
 
     /// `exact`, an integer `+`, `-` or `*`, with the result the machine gives. A `usize` operation
     /// stops the program on overflow, so then it has no value. It becomes a name with no facts.
-    /// One operation on the same operands has one name, so that it has one value in a query:
-    /// the fact `a + b < n` proves the goal `a + b < n`. Each other integer type wraps.
+    /// Each other integer type wraps.
     fn machine_result(&mut self, exact: String, ty: Option<ElementType>) -> Result<String, String> {
         if ty != Some(ElementType::USize) {
             return wrap(exact, ty);
         }
         let (lo, hi) = int_range(&ElementType::USize).expect("the range of usize");
+        let undefined = self.undefined_value("overflow", &exact)?;
+        Ok(format!("(ite (<= {lo} {exact} {hi}) {exact} {undefined})"))
+    }
+
+    /// The name of the unknown value of the operation `text` of the kind `kind`: `overflow`,
+    /// `cast` or `remainder`. One operation on the same operands has one name, so that it has one
+    /// value in a query: the fact `a + b < n` proves the goal `a + b < n`.
+    fn undefined_value(&mut self, kind: &str, text: &str) -> Result<String, String> {
         // The name is short. A name that held the text of the operation made the text three
         // times as long at each step of a chain such as `a + b + c`.
-        let count = self.overflow_names.len();
-        let undefined = self
-            .overflow_names
-            .entry(exact.clone())
-            .or_insert_with(|| format!("overflow.undefined.{count}"))
+        let count = self.undefined_names.len();
+        let name = self
+            .undefined_names
+            .entry(format!("{kind} {text}"))
+            .or_insert_with(|| format!("{kind}.undefined.{count}"))
             .clone();
-        let undefined = self.name(&undefined, Some(Sort::Int))?;
-        Ok(format!("(ite (<= {lo} {exact} {hi}) {exact} {undefined})"))
+        self.name(&name, Some(Sort::Int))
     }
 
     /// `expected` supplies context for literal arithmetic. Remainder requires its own operand type.
@@ -295,10 +302,8 @@ impl SmtProver {
                         .filter(|t| t.int_bits().is_some() && *t != ElementType::Bool)
                         .ok_or("a remainder whose integer type is not known")?;
                     // Leave undefined operations unconstrained instead of assuming they cannot occur.
-                    let undefined = self.name(
-                        &format!("remainder.undefined.{}", self.declarations.len()),
-                        Some(Sort::Int),
-                    )?;
+                    let undefined =
+                        self.undefined_value("remainder", &format!("{lhs} {rhs} {ty:?}"))?;
                     // A remainder by a constant stays linear, so that z3 can use its fast logic.
                     let divisor = match smt_constant_magnitude(&rhs) {
                         Some("0") => return Ok(undefined),
@@ -486,10 +491,7 @@ impl SmtProver {
                     // A cast to usize stops the program on a value out of range, so that cast has
                     // no value. Like a remainder by zero, it becomes a name with no facts.
                     let (lo, hi) = int_range(&to).expect("the range of usize");
-                    let undefined = self.name(
-                        &format!("cast.undefined.{}", self.declarations.len()),
-                        Some(Sort::Int),
-                    )?;
+                    let undefined = self.undefined_value("cast", &value)?;
                     Ok(format!("(ite (<= {lo} {value} {hi}) {value} {undefined})"))
                 } else {
                     wrap(value, Some(to))
