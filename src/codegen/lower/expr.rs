@@ -4477,7 +4477,12 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
             // that buffer (#643).
             let ret_slot = if gen.uses_return_slot(name, ret_ty) {
                 // A large result goes on the heap, as a large local does.
-                let op = if crate::codegen::fits_on_the_stack(&ret_ty.to_string()) {
+                // An element with no width of its own counts as 8 bytes.
+                let elem_bytes = crate::codegen::generator::shaped_element(ret_ty)
+                    .and_then(crate::codegen::generator::scalar_bits)
+                    .map_or(8, |bits| u64::from(bits).div_ceil(8));
+                let dims = crate::codegen::generator::memref_dims(ret_ty);
+                let op = if crate::codegen::fits_on_the_stack(&dims, elem_bytes) {
                     "memref.alloca"
                 } else {
                     "memref.alloc"

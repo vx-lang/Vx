@@ -50,7 +50,7 @@ impl FnEmit<'_> {
         let mut descriptor = None;
         let val = match self.mem_of.get(ins.operand2.0 as usize).cloned().flatten() {
             Some(memty) => {
-                let rank = memref_rank(&memty).ok_or(crate::emitter_gap!())?;
+                let rank = memty.rank();
                 let fty = match descriptor_rank(&fty) {
                     Some(r) if r == rank => fty.clone(),
                     None if !agg.variant_payloads.is_empty() => memref_descriptor_ty(rank),
@@ -61,10 +61,9 @@ impl FnEmit<'_> {
                 // field is read back as a plain memref, whose type says the offset is 0, so the
                 // offset would be lost and the read would land in row 0. Move the data pointer
                 // to the row first.
-                let (val, memty) = if memty.contains("strided<") {
-                    let (dims_x, et) =
-                        memref_lead_dims_and_elem(&memty).ok_or(crate::emitter_gap!())?;
-                    let plain = format!("memref<{dims_x}{et}>");
+                let (val, memty) = if memty.layout().is_some() {
+                    // The same extents and element, in host memory with no layout.
+                    let plain = MemrefTy::new(memty.dims().to_vec(), memty.elem());
                     let v = self.cast_memref_value(&format!("fv{idx}"), &val, &memty, &plain)?;
                     (v, plain)
                 } else {
@@ -478,13 +477,6 @@ impl FnEmit<'_> {
         self.body += &format!("  llvm.store {val}, {place}{attrs} : {et}, !llvm.ptr\n");
         Ok(())
     }
-}
-
-/// The rank a memref type spells: its `x`-separated extents before the element.
-pub(super) fn memref_rank(memty: &str) -> Option<usize> {
-    let inner = memty.strip_prefix("memref<")?;
-    let inner = inner.split(',').next()?;
-    Some(inner.matches('x').count())
 }
 
 /// The rank a descriptor struct type spells: `array<N x i64>` for rank N, none for rank 0.

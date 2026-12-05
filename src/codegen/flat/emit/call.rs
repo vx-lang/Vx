@@ -46,7 +46,7 @@ impl FnEmit<'_> {
                 .struct_ty
                 .clone()
         } else if let Some(mt) = &callee.ret_tensor {
-            mt.clone() // a `?`-shaped tensor return: the result is a memref value the callee made
+            mt.to_string() // a `?`-shaped tensor return: the result is a memref value the callee made
         } else if callee.ret_ptr {
             "!llvm.ptr".to_string() // an FFI pointer-returning callee (#235)
         } else if let Some(v) = &callee.ret_vec {
@@ -65,6 +65,8 @@ impl FnEmit<'_> {
         let args = self.pending_args.split_off(self.pending_args.len() - n);
         let mut arg_names = Vec::with_capacity(n);
         let mut arg_types: Vec<String> = Vec::with_capacity(n);
+        // The memref type of each tensor argument, `None` for any other argument.
+        let mut arg_memrefs: Vec<Option<MemrefTy>> = Vec::with_capacity(n);
         for a in &args {
             arg_names.push(
                 self.names
@@ -91,31 +93,34 @@ impl FnEmit<'_> {
             } else if let Some(v) = self.vec_of.get(*a as usize).cloned().flatten() {
                 v.to_string()
             } else {
-                self.mem_of
+                let m = self
+                    .mem_of
                     .get(*a as usize)
                     .ok_or(crate::emitter_gap!())?
                     .clone()
-                    .ok_or(crate::emitter_gap!())?
+                    .ok_or(crate::emitter_gap!())?;
+                arg_types.push(m.to_string());
+                arg_memrefs.push(Some(m));
+                continue;
             };
+            arg_memrefs.push(None);
             arg_types.push(at);
         }
         // A row is a strided view, and the callee takes a plain memref: pass the same memory
         // under the callee's spelling.
         let param_tensors = callee.param_tensors.clone();
         for (k, declared) in param_tensors.iter().enumerate().take(n) {
-            if let Some(declared) = declared {
+            if let (Some(declared), Some(actual)) = (declared, &arg_memrefs[k]) {
                 // A tensor in shared memory: the callee's header has the same memory space.
-                let shared = declared
-                    .strip_suffix('>')
-                    .is_some_and(|d| arg_types[k] == format!("{d}, {}>", self.shared_addrspace()));
-                if arg_types[k].starts_with("memref<") && arg_types[k] != *declared && !shared {
+                let shared = *actual == declared.clone().in_space(Some(self.shared_addrspace()));
+                if actual != declared && !shared {
                     arg_names[k] = self.cast_memref_value(
                         &format!("pc{idx}_{k}"),
                         &arg_names[k],
-                        &arg_types[k],
+                        actual,
                         declared,
                     )?;
-                    arg_types[k] = declared.clone();
+                    arg_types[k] = declared.to_string();
                 }
             }
         }
@@ -126,11 +131,12 @@ impl FnEmit<'_> {
         let ret_slot_ty = callee
             .ret_tensor
             .as_ref()
-            .filter(|mt| !mt.contains(DYN_DIM) && !callee.ret_placed && !callee.ret_reference)
+            .filter(|mt| mt.has_static_shape() && !callee.ret_placed && !callee.ret_reference)
             .cloned();
         if let Some(slot_ty) = &ret_slot_ty {
             let slot = format!("%rs{idx}");
-            if crate::codegen::fits_on_the_stack(slot_ty) {
+            let elem_bytes = u64::from(slot_ty.elem().bits().div_ceil(8));
+            if crate::codegen::fits_on_the_stack(slot_ty.dims(), elem_bytes) {
                 self.emit_slot(&format!("  {slot} = memref.alloca() : {slot_ty}\n"));
             } else {
                 // A large result goes on the heap, as a large local does: 50 MB on the stack
@@ -139,7 +145,7 @@ impl FnEmit<'_> {
                 self.body += &format!("  {slot} = memref.alloc() : {slot_ty}\n");
             }
             arg_names.insert(0, slot.clone());
-            arg_types.insert(0, slot_ty.clone());
+            arg_types.insert(0, slot_ty.to_string());
             self.names[idx] = slot;
             self.mem_of[idx] = Some(slot_ty.clone()); // downstream ops index the buffer
         }
@@ -259,34 +265,45 @@ impl FnEmit<'_> {
         for (k, (a, (_, declared))) in args.iter().zip(&blk.inputs).enumerate() {
             let r = *a as usize;
             let name = self.names.get(r).ok_or(crate::emitter_gap!())?.clone();
-            let actual = if let Some(e) = self.elem_at(*a) {
-                mlir_scalar(&e).ok_or(crate::emitter_gap!())?.to_string()
+            // Only a tensor is cast to the type that the block declares.
+            let tensor = if self.elem_at(*a).is_some() {
+                None
             } else if let Some(Some(m)) = self.mem_of.get(r) {
-                m.clone()
-            } else if let Some(Some(v)) = self.vec_of.get(r) {
-                v.to_string()
-            } else if self.is_pointer_value(r)? {
-                "!llvm.ptr".to_string()
+                Some(m.clone())
+            } else if matches!(self.vec_of.get(r), Some(Some(_))) || self.is_pointer_value(r)? {
+                None
             } else {
                 return Err(crate::emitter_gap!());
             };
-            let same = actual.replace(' ', "") == declared.replace(' ', "");
-            if !same && actual.starts_with("memref<") {
-                // The comments let `parse_emitted_module` name this input when the cast fails.
-                let input = &blk.inputs[k].0;
-                self.body += &format!(
-                    "{}{} {} input {input} | {actual} | {declared}\n",
-                    crate::codegen::flat::MLIR_BLOCK_START,
-                    blk.line,
-                    blk.column
-                );
-                let c =
-                    self.cast_memref_value(&format!("imc{idx}_{k}"), &name, &actual, declared)?;
-                self.body += &format!("{}\n", crate::codegen::flat::MLIR_BLOCK_END);
-                operands.push(c);
-            } else {
+            let Some(actual) = tensor else {
                 operands.push(name);
+                continue;
+            };
+            let written = MemrefTy::from_program_text(declared);
+            if written.as_ref() == Some(&actual) {
+                operands.push(name);
+                continue;
             }
+            // The comments let `parse_emitted_module` name this input when the cast fails.
+            let input = &blk.inputs[k].0;
+            self.body += &format!(
+                "{}{} {} input {input} | {actual} | {declared}\n",
+                crate::codegen::flat::MLIR_BLOCK_START,
+                blk.line,
+                blk.column
+            );
+            let tag = format!("imc{idx}_{k}");
+            let c = match written {
+                Some(written) => self.cast_memref_value(&tag, &name, &actual, &written)?,
+                // A type that `MemrefTy` cannot hold: MLIR checks the cast.
+                None => {
+                    let c = format!("%{tag}");
+                    self.body += &format!("  {c} = memref.cast {name} : {actual} to {declared}\n");
+                    c
+                }
+            };
+            self.body += &format!("{}\n", crate::codegen::flat::MLIR_BLOCK_END);
+            operands.push(c);
         }
         let prefix = &self.ctx.mlir_wrapper_prefix;
         assert!(
@@ -313,8 +330,9 @@ impl FnEmit<'_> {
                 Some(t)
             } else if let Some((e, shape)) = self.ctx.tensors.get(&gid) {
                 let t = tensor_memref_ty(e, shape).ok_or(crate::emitter_gap!())?;
-                self.mem_of[idx] = Some(t.clone());
-                Some(t)
+                let text = t.to_string();
+                self.mem_of[idx] = Some(t);
+                Some(text)
             } else if let Some(agg) = self.ctx.aggs.get(&gid) {
                 self.agg_val_of[idx] = Some(gid);
                 Some(agg.struct_ty.clone())
@@ -526,8 +544,9 @@ impl FnEmit<'_> {
                 self.mem_of
                     .get(*a as usize)
                     .ok_or(crate::emitter_gap!())?
-                    .clone()
+                    .as_ref()
                     .ok_or(crate::emitter_gap!())?
+                    .to_string()
             };
             arg_types.push(at);
         }
