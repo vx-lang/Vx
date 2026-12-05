@@ -15987,11 +15987,19 @@ static std::unique_ptr<Pass> createLifetimeMarkersOnAllocasPass() {
 // so a callee is measured after its own calls were inlined, and every inlined
 // call adds at most that many operations. LLVM's inliner still runs
 // afterwards, at -O1 and above, and weighs the remaining calls itself.
+//
+// A callee of more than `kMaxCallingOps` operations that still makes calls is
+// also left to LLVM. Such a callee is often the slow path of a fast path,
+// such as the part of `RefArena::alloc` that allocates a chunk. Inlined here,
+// it makes the fast path too large for anything to inline. A callee that makes
+// no calls, such as the hash of a key, is inlined here: it folds with the
+// values of its caller, which LLVM's inliner does not see in its measure.
 struct BoundedInlinerPass
     : public PassWrapper<BoundedInlinerPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(BoundedInlinerPass)
 
   static constexpr unsigned kMaxInlinedOps = 200;
+  static constexpr unsigned kMaxCallingOps = 50;
 
   llvm::StringRef getArgument() const override { return "vx-inline"; }
 
@@ -16024,8 +16032,12 @@ struct BoundedInlinerPass
             name && name.getValue() == "noinline")
           return false;
     unsigned ops = 0;
-    body->walk([&](Operation *) { ++ops; });
-    return ops <= kMaxInlinedOps;
+    bool calls = false;
+    body->walk([&](Operation *op) {
+      ++ops;
+      calls |= isa<CallOpInterface>(op);
+    });
+    return ops <= kMaxInlinedOps && (ops <= kMaxCallingOps || !calls);
   }
 
   void runOnOperation() override {
