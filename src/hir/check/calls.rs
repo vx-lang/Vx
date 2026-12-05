@@ -789,8 +789,7 @@ impl<'a> TypeChecker<'a> {
             }
             if summary.holds(slot) {
                 if let Some(target) = &target {
-                    self.borrow
-                        .copy_borrows_through(&base, target, self.scopes.len());
+                    self.copy_borrows_through_tracked(&base, target, self.scopes.len());
                 }
             }
         }
@@ -871,8 +870,7 @@ impl<'a> TypeChecker<'a> {
             // holds.
             if holds(*i) {
                 if let Some(target) = self.current_assignment_target.clone() {
-                    self.borrow
-                        .copy_borrows_through(base, &target, self.scopes.len());
+                    self.copy_borrows_through_tracked(base, &target, self.scopes.len());
                 }
             }
         }
@@ -886,8 +884,7 @@ impl<'a> TypeChecker<'a> {
             );
             if holds(*i) {
                 if let Some(target) = self.current_assignment_target.clone() {
-                    self.borrow
-                        .copy_borrows_through(base, &target, self.scopes.len());
+                    self.copy_borrows_through_tracked(base, &target, self.scopes.len());
                 }
             }
         }
@@ -895,8 +892,7 @@ impl<'a> TypeChecker<'a> {
         for (i, var) in &plan.held_args {
             if holds(*i) {
                 if let Some(target) = self.current_assignment_target.clone() {
-                    self.borrow
-                        .copy_borrows_through(var, &target, self.scopes.len());
+                    self.copy_borrows_through_tracked(var, &target, self.scopes.len());
                 }
             }
         }
@@ -4870,8 +4866,11 @@ impl<'a> TypeChecker<'a> {
                             Self::arg_reborrow_base(obj),
                             self.current_assignment_target.clone(),
                         ) {
-                            self.borrow
-                                .copy_borrows_through(&receiver, &target, self.scopes.len());
+                            self.copy_borrows_through_tracked(
+                                &receiver,
+                                &target,
+                                self.scopes.len(),
+                            );
                         }
                     }
                     if returns_ref && !self.speculating {

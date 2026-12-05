@@ -36,6 +36,7 @@ pub mod host_waits;
 pub mod imported_errors;
 pub mod lanes;
 pub mod literals;
+pub mod loop_borrows;
 pub mod mlir_dialects;
 pub mod old_values;
 pub mod operators;

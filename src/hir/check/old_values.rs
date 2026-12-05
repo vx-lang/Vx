@@ -33,12 +33,13 @@ impl Place {
     }
 }
 
+#[derive(Clone)]
 struct OldValue {
     ty: ElementType,
     place: Expr,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct OldValues(Vec<OldValue>);
 
 impl OldValues {

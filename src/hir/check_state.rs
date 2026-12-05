@@ -82,6 +82,7 @@ pub struct HeldE6009 {
     pub facts: crate::diagnostic::DiagnosticFacts,
 }
 
+#[derive(Clone)]
 pub struct ConstEvalState {
     /// Scoped constant bindings, innermost last.
     pub env: Vec<HashMap<Symbol, Value>>,
@@ -748,7 +749,7 @@ impl Default for ConstEvalState {
 
 /// Monomorphization: the instantiations produced while checking, and the deduction state that
 /// produces them.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct MonoState {
     /// Method names for diagnostics, indexed by the names used for generated functions.
     pub method_display_names: HashMap<Symbol, String>,
@@ -858,9 +859,26 @@ pub struct SeamState {
     pub lowering_params: HashSet<Symbol>,
 }
 
+/// A copy has no solver: the solver is a process, and the copy does not start a second one.
+impl Clone for SeamState {
+    fn clone(&self) -> Self {
+        Self {
+            verify: self.verify,
+            solver: None,
+            contracts: self.contracts.clone(),
+            checks: self.checks,
+            check_time: self.check_time,
+            init_time: self.init_time,
+            pending_relaxed: self.pending_relaxed,
+            lowering_edge: self.lowering_edge.clone(),
+            lowering_params: self.lowering_params.clone(),
+        }
+    }
+}
+
 /// What an admitted program implies about traffic and capacity: the routes it takes, what it
 /// keeps resident, and what it places where.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct TrafficState {
     /// Every staging route this compilation resolved, in source order: the hops a `transfer`
     /// lowered to and their per-edge costs. An *admitted* program emits no diagnostics, so this
@@ -929,6 +947,7 @@ pub struct TrafficState {
 
 /// A resolved call, recorded where the checker resolves it: who is called, from inside which
 /// open blocks, and where it sits in program order relative to the placements around it.
+#[derive(Clone)]
 pub struct CallSite {
     pub callee: String,
     pub scope: Vec<u32>,
