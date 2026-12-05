@@ -399,3 +399,75 @@ impl TypeChecker<'_> {
         }
     }
 }
+
+/// E5003 for each `.vxlib` file that vxc reads for a module of a package that
+/// `vxc --no-trusted-code` names. The checks for trusted code cannot read the compiled code in a
+/// `.vxlib`. A module is in the package when its name starts with the name of the package, or
+/// when its file is in the directory of the package.
+pub fn refused_interfaces(
+    interfaces: &[(crate::symbol::Symbol, std::path::PathBuf)],
+    refused: &[String],
+    packages: &[(String, std::path::PathBuf)],
+) -> Vec<crate::diagnostic::Diagnostic> {
+    let canonical = |p: &std::path::Path| std::fs::canonicalize(p).ok();
+    let mut found = Vec::new();
+    for (module, file) in interfaces {
+        let path = module.as_ref();
+        let file_canonical = canonical(file);
+        let in_directory = |name: &str| {
+            let dirs = packages.iter().filter(|(p, _)| p == name);
+            dirs.filter_map(|(_, dir)| canonical(dir))
+                .any(|dir| file_canonical.as_ref().is_some_and(|f| f.starts_with(&dir)))
+        };
+        let Some(package) = refused.iter().find(|name| {
+            path == name.as_str() || path.starts_with(&format!("{name}::")) || in_directory(name)
+        }) else {
+            continue;
+        };
+        let mut d = crate::diagnostic::Diagnostic::error(format!(
+            "`--no-trusted-code {package}` refuses trusted code in the package `{package}`, and \
+             this is a `.vxlib` file. vxc cannot check the code in a `.vxlib`. To compile \
+             `{module}` from its source, remove the file"
+        ));
+        d.code = Some(crate::diagnostic::DiagnosticCode::E5003);
+        d.file = Some(file.to_string_lossy().as_ref().into());
+        found.push(d);
+    }
+    found
+}
+
+/// The line of `vxc --audit` for a `.vxlib` file that the program uses. The audit cannot read the
+/// compiled code in the file.
+pub fn not_audited(file: &std::path::Path) -> String {
+    format!(
+        "{}: the audit cannot read the code in this `.vxlib`. A `.vxlib` holds compiled function \
+         bodies and no source. Compile the module from its source to audit it",
+        file.display()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `.vxlib` file is in the package `pkg` when the name of its module starts with `pkg::`,
+    /// or when the file is in the directory of `pkg`. `--no-trusted-code pkg` refuses it then.
+    #[rstest::rstest]
+    #[case::named_in_the_package("pkg::evil", false, true)]
+    #[case::in_the_directory_of_the_package("evil", true, true)]
+    #[case::neither("evil", false, false)]
+    fn no_trusted_code_refuses_the_vxlib_files_of_its_package(
+        #[case] module: &str,
+        #[case] in_directory: bool,
+        #[case] refused: bool,
+    ) {
+        let package = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let dir = if in_directory { &package } else { &elsewhere };
+        let file = dir.path().join("evil.vxlib");
+        std::fs::write(&file, "").unwrap();
+        let packages = [("pkg".to_string(), package.path().to_path_buf())];
+        let errors = refused_interfaces(&[(module.into(), file)], &["pkg".to_string()], &packages);
+        assert_eq!(errors.len(), usize::from(refused), "{errors:?}");
+    }
+}

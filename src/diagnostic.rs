@@ -633,8 +633,9 @@ pub enum DiagnosticCode {
     /// `unsafe fn`, an `mlir!` block, an `extern` function, an `extern impl`, an `unsafe impl`, or
     /// a `requires` of an `extern fn`, which a call from C does not prove. Code that a macro of the
     /// package writes into another file is in the package too. So is code that a macro of another
-    /// package writes into a file of the package. The program that uses the package gives the
-    /// flag, so a new version of the package cannot add trusted code without an error.
+    /// package writes into a file of the package. A `.vxlib` file of the package is an error too,
+    /// because vxc cannot check the compiled code in it. The program that uses the package gives
+    /// the flag, so a new version of the package cannot add trusted code without an error.
     /// `vxc --audit` lists the trusted code of a program.
     E5003,
     /// A call of `main`, or `main` used as a value. Only the runtime starts `main`. A `main` that

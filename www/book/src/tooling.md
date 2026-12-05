@@ -80,8 +80,8 @@ vxc --package textkit=../textkit main.vx
 `--no-trusted-code textkit` makes each use of `unsafe`, `mlir!`, `extern`, `extern impl` and
 `unsafe impl` in `textkit` an error (E5003), so the package cannot add code that the compiler does
 not check. A `requires` of an `extern fn` is an error too, because a call from C does not
-prove it. The flag checks each file in the directory of the package, whatever import path reads
-the file.
+prove it. So is a `.vxlib` file in `textkit`, because vxc cannot check the compiled code in it.
+The flag checks each file in the directory of the package, whatever import path reads the file.
 
 ## Separate compilation
 
@@ -95,6 +95,9 @@ compile.
 vxc --emit-interface lib.vx -o lib.vxlib
 vxc --link-interface lib.vxlib main.vx
 ```
+
+An import also reads a `.vxlib` that sits where the `.vx` file would be, in place of the source.
+`vxc --audit` cannot read the code in a `.vxlib`, so it prints a line that names each one.
 
 The `.vxlib` format carries a version tag, and a compiler rejects artifacts written by a different
 one. Regenerate them when you upgrade the toolchain rather than keeping them in a cache.

@@ -259,8 +259,10 @@ their uses too.
 To keep trusted code out of a package, give `--no-trusted-code NAME` with `--package NAME=DIR`.
 Each use of trusted code in the package is then an error (E5003). Code that a macro of the package
 writes into another file is in the package too. So is code that a macro of another package writes
-into a file of the package. The program that uses the package gives the flag, so a new version of
-the package cannot add trusted code without an error.
+into a file of the package. A `.vxlib` file in the package is an error too, because the compiler
+cannot check the compiled code in it. The program that uses the package gives the flag, so a new
+version of the package cannot add trusted code without an error. `vxc --audit` prints a line for
+each `.vxlib` that the program uses, because it cannot list the trusted code in one.
 
 Each line starts with the file, the line and the column, and the lines are in that order. So a
 review can compare the audit of two versions of a program. The audit lists the code that a macro
