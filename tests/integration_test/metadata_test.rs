@@ -41,7 +41,7 @@ fn test_zero_copy_metadata_serialization() -> Result<(), String> {
 
     // 4. Load from file (Zero Copy)
     let buffer = fs::read(&file_path).expect("Failed to read metadata");
-    let loaded_metadata = VxMetadata::load_from_buffer(&buffer);
+    let loaded_metadata = VxMetadata::load_from_buffer(&buffer)?;
 
     // 5. Verify integrity
     if loaded_metadata.type_dictionary.len() != original_dict.len() {

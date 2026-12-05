@@ -34,7 +34,7 @@ impl<T>
 Box<T> {
   /// Move a value to the heap. Stops the program when there is no memory.
   pub fn new (val : T)->Box<T> {
-    let p : *mut T = alloc(sizeof<T>(), 16);
+    let p : *mut T = alloc(sizeof<T>(), heap_align<T>());
     if is_null_mut(p) {
       box_out_of_memory();
     }
@@ -58,7 +58,7 @@ Box<T> {
   pub fn into_inner(self : Box<T>) -> T {
     let value : T = unsafe { read(self.ptr as *const T) };
     let ptr_i8 : *mut i8 = self.ptr;
-    unsafe { dealloc(ptr_i8, 16) };
+    unsafe { dealloc(ptr_i8, heap_align<T>()) };
     forget(self);
     return value;
   }
@@ -85,6 +85,6 @@ impl<T> Drop for Box<T> {
     let value : T = unsafe { read(self.ptr as *const T) };
     drop(value);
     let ptr_i8 : *mut i8 = self.ptr;
-    unsafe { dealloc(ptr_i8, 16) };
+    unsafe { dealloc(ptr_i8, heap_align<T>()) };
   }
 }

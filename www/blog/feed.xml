@@ -5,8 +5,26 @@
   <link href="https://vxlang.org/blog/feed.xml" rel="self"/>
   <link href="https://vxlang.org/blog/"/>
   <id>https://vxlang.org/blog/</id>
-  <updated>2026-11-27T18:00:00Z</updated>
+  <updated>2026-12-03T18:00:00Z</updated>
   <author><name>Aditya Kumar</name></author>
+
+  <entry>
+    <title>Supply-chain safety in the compiler</title>
+    <link href="https://vxlang.org/blog/supply-chain-safety-in-the-compiler.html"/>
+    <id>https://vxlang.org/blog/supply-chain-safety-in-the-compiler.html</id>
+    <updated>2026-12-03T18:00:00Z</updated>
+    <author><name>Aditya Kumar</name></author>
+    <summary>Adding a third-party package in C++, Rust, Go or Python hands that package power at run time, and in C++, Rust and Python at build time too. Build scripts and procedural macros run native code on your machine during compilation, and at run time even safe Rust with #[forbid(unsafe_code)] can read environment secrets, open files, connect sockets, and start child processes. Vx closes both paths inside the compiler. Token macros keep their own file's privileges (#4214), and comptime runs inside vxc's interpreter with no files, network, environment variables, or C calls. At run time, only main receives Root, and std::fs narrows a file capability to one Folder (opened with openat and O_NOFOLLOW) or one single-use PendingFile (#4156). From the command line, vxc --no-trusted-code NAME refuses unsafe, extern, unproved mlir!, extern impl, unsafe impl, and exported extern fn preconditions (#4151) in package NAME, while vxc --audit prints every trusted line in a program. The last section lists what remains open: ambient print!, clocks and CPU loops, lockfiles, and bugs inside core and std.</summary>
+  </entry>
+
+  <entry>
+    <title>A SPIR-V backend for Intel GPUs</title>
+    <link href="https://vxlang.org/blog/a-spirv-backend-for-intel-gpus.html"/>
+    <id>https://vxlang.org/blog/a-spirv-backend-for-intel-gpus.html</id>
+    <updated>2026-12-02T18:00:00Z</updated>
+    <author><name>Aditya Kumar</name></author>
+    <summary>Vx now compiles GPU kernels for arch: spirv64 to binary SPIR-V device images and runs them on Intel GPUs. The dispatch library loads each image through Level Zero and sends matrix products to oneMKL on a SYCL queue, sharing one context and device. Violet White built almost all of this backend as Vx's first community target: the Intel Arc A770 machine file, the address-space and dtypes checks, the length-prefixed binary payload, the SPIR-V compiler pipeline and tensor argument flattener, the Level Zero and SYCL runtime dispatch library, and the Arc A770 conformance suite. Together with the follow-up passes, Vx now runs block, subgroup and lane loops, Workgroup shared tiles, atomics, helper calls, bf16, fp8, fp4, 4-bit integers, OpenCL math functions and assert on SPIR-V. Along the way we hit five problems, including atomic loads lowered to plain loads, dirty upper bits in 4-bit and 3-bit integers, and a static map that gave later kernels duplicate SPIR-V ids. Every SPIR-V test program also runs on a plain CPU through PoCL.</summary>
+  </entry>
 
   <entry>
     <title>Why Vx is easier to read than C++ and Rust</title>

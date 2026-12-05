@@ -592,8 +592,8 @@ says the same thing.
 - A cancel loses no data. A cancelled `send` gives its value back (M2), and a `drop` runs with
   cancellation off (F6). Rust's futures that are not safe to cancel in `select!` have no
   counterpart.
-- No unwinding (T6). No code sees state that a panic left half-changed, a `Mutex` needs no
-  poisoning, and the binary has no unwind tables.
+- No unwinding (T6). No code sees state that a panic left half-changed, and a `Mutex` needs no
+  poisoning.
 - Memory with a limit: each channel has one (M1), and admission (section 5) gives a verdict when
   the counts are known.
 - A stack overflow faults on the guard page (W3) and does not change memory.

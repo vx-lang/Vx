@@ -28,6 +28,15 @@ def Vx_SpawnOp : Vx_Op<"spawn"> {
     let assemblyFormat = "`topology` `(` $topology `)` $body attr-dict (`:` type($results)^)?";
 }
 
+// At the start of a task: the task takes the value of type `value_type` in
+// `slot` at its `spawn`, because it moves or copies the variable. The lowering
+// of the task copies the value into the task, and the task then uses a slot of
+// its own. The op declares no memory effects, so no pass deletes it first.
+def Vx_TakeAtSpawnOp : Vx_Op<"take_at_spawn"> {
+    let summary = "A task takes the value in a slot at its spawn.";
+    let arguments = (ins AnyType:$slot, TypeAttr:$value_type);
+}
+
 // A transfer operation to move memory/execution context between topologies
 // It reads the source and allocates the copy. The general write is the copy
 // into the target's memory, and keeps an unused transfer from being deleted.
@@ -314,7 +323,7 @@ def Vx_LaneMatmulOp : Vx_Op<"lane_matmul", [MemoryEffects<[MemRead, MemWrite]>,
         DeclareOpInterfaceMethods<Vx_LaneOpInterface>]> {
     let summary = "A matmul of tiles with the lanes of a subgroup.";
     let arguments = (ins AnyMemRef:$acc, AnyMemRef:$lhs, AnyMemRef:$rhs,
-                     UnitAttr:$accumulate, UnitAttr:$subgroup,
+                     I64Attr:$lanes, UnitAttr:$accumulate, UnitAttr:$subgroup,
                      UnitAttr:$serial, UnitAttr:$subgroup_row);
 }
 

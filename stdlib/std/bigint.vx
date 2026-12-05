@@ -166,6 +166,10 @@ impl BigInt {
 
   /// `self * other`.
   pub fn mul(self : &BigInt, other : &BigInt) -> BigInt {
+    // The product of two numbers of one limb each fits in a `u64`.
+    if self.limbs.len() <= 1 && other.limbs.len() <= 1 {
+      return signed_u64(self.negative != other.negative, limbs_u64(&self.limbs) * limbs_u64(&other.limbs));
+    }
     return BigInt::make(self.negative != other.negative, mul_limbs(&self.limbs, &other.limbs));
   }
 
@@ -174,6 +178,12 @@ impl BigInt {
   pub fn div_rem(self : &BigInt, other : &BigInt) -> (BigInt, BigInt) {
     if other.is_zero() {
       panic("BigInt::div_rem: division by zero");
+    }
+    // Numbers of at most two limbs each divide in a `u64`.
+    if self.limbs.len() <= 2 && other.limbs.len() <= 2 {
+      let a = limbs_u64(&self.limbs);
+      let b = limbs_u64(&other.limbs);
+      return (signed_u64(self.negative != other.negative, a / b), signed_u64(self.negative, a % b));
     }
     let (q, r) = div_rem_limbs(&self.limbs, &other.limbs);
     return (BigInt::make(self.negative != other.negative, q), BigInt::make(self.negative, r));
@@ -204,6 +214,17 @@ impl BigInt {
 
   /// The greatest common divisor, which is never negative. The divisor of 0 and 0 is 0.
   pub fn gcd(self : &BigInt, other : &BigInt) -> BigInt {
+    // For numbers of at most two limbs each, Euclid's algorithm runs in a `u64`.
+    if self.limbs.len() <= 2 && other.limbs.len() <= 2 {
+      let mut a = limbs_u64(&self.limbs);
+      let mut b = limbs_u64(&other.limbs);
+      while b != 0u64 {
+        let r = a % b;
+        a = b;
+        b = r;
+      }
+      return BigInt::from_u64(a);
+    }
     let mut a = copy_limbs(&self.limbs);
     let mut b = copy_limbs(&other.limbs);
     while b.len() > 0 {
@@ -311,6 +332,12 @@ impl Rational {
     if denominator.is_zero() {
       panic("Rational::new: the denominator is zero");
     }
+    // A denominator of 1 needs no GCD.
+    if is_one(denominator) {
+      return Rational {
+        numerator : numerator.clone(), denominator : denominator.clone()
+      };
+    }
     let g = numerator.gcd(denominator);
     let (n, _n_rest) = numerator.div_rem(&g);
     let (d, _d_rest) = denominator.div_rem(&g);
@@ -349,7 +376,7 @@ impl Rational {
 
   /// Whether the denominator is 1.
   pub fn is_integer(self : &Rational) -> bool {
-    return self.denominator.limbs.len() == 1 && self.denominator.limbs.get(0) == 1u32;
+    return is_one(&self.denominator);
   }
 
   /// `-self`.
@@ -368,6 +395,12 @@ impl Rational {
 
   /// `self + other`.
   pub fn add(self : &Rational, other : &Rational) -> Rational {
+    // The sum of two whole numbers needs no GCD.
+    if self.is_integer() && other.is_integer() {
+      return Rational {
+        numerator : self.numerator.add(&other.numerator), denominator : BigInt::from_u64(1u64)
+      };
+    }
     let top = self.numerator.mul(&other.denominator).add(&other.numerator.mul(&self.denominator));
     return Rational::new(&top, &self.denominator.mul(&other.denominator));
   }
@@ -379,6 +412,12 @@ impl Rational {
 
   /// `self * other`.
   pub fn mul(self : &Rational, other : &Rational) -> Rational {
+    // The product of two whole numbers needs no GCD.
+    if self.is_integer() && other.is_integer() {
+      return Rational {
+        numerator : self.numerator.mul(&other.numerator), denominator : BigInt::from_u64(1u64)
+      };
+    }
     return Rational::new(&self.numerator.mul(&other.numerator), &self.denominator.mul(&other.denominator));
   }
 
@@ -443,13 +482,52 @@ impl Eq for Rational {}
 
 impl Ord for Rational {
   fn cmp(self : &Rational, other : &Rational) -> Ordering {
+    if self.is_integer() && other.is_integer() {
+      return self.numerator.cmp(&other.numerator);
+    }
     // Both denominators are positive, so a/b < c/d exactly when a*d < c*b.
     return self.numerator.mul(&other.denominator).cmp(&other.numerator.mul(&self.denominator));
   }
 }
 
-// a + b, where each number is a sign and a magnitude.
+// Whether `n` is 1.
+fn is_one(n : &BigInt) -> bool {
+  return !n.negative && n.limbs.len() == 1 && n.limbs.get(0) == 1u32;
+}
+
+// A magnitude of at most two limbs as a `u64`.
+fn limbs_u64(a : &Vec<u32>) -> u64 {
+  let mut m : u64 = 0u64;
+  if a.len() > 0 {
+    m = u64::from(a.get(0));
+  }
+  if a.len() > 1 {
+    m = m | (u64::from(a.get(1)) << LIMB_BITS);
+  }
+  return m;
+}
+
+// The number with the sign `negative` and the magnitude `m`. Zero is never negative.
+fn signed_u64(negative : bool, m : u64) -> BigInt {
+  let mut n = BigInt::from_u64(m);
+  n.negative = negative && m != 0u64;
+  return n;
+}
+
+// a + b, where each number is a sign and a magnitude. Numbers of at most one limb each add in a
+// `u64`, with no loop over the limbs.
 fn add_signed(a_negative : bool, a : &Vec<u32>, b_negative : bool, b : &Vec<u32>) -> BigInt {
+  if a.len() <= 1 && b.len() <= 1 {
+    let x = limbs_u64(a);
+    let y = limbs_u64(b);
+    if a_negative == b_negative {
+      return signed_u64(a_negative, x + y);
+    }
+    if x < y {
+      return signed_u64(b_negative, y - x);
+    }
+    return signed_u64(a_negative, x - y);
+  }
   if a_negative == b_negative {
     return BigInt::make(a_negative, add_limbs(a, b));
   }

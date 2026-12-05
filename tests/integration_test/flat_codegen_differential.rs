@@ -1528,12 +1528,12 @@ fn flat_matches_ast_for_a_closure_payload_after_another_payload_in_the_first_var
 
 #[test]
 fn flat_matches_ast_for_an_enum_with_a_closure_payload_inside_distinct() {
-    // `Distinct` does not change how a value is stored, so the payload has the closure's layout.
+    // `Distinct` does not change how a value is stored, so the payload `d` has the closure's layout.
     assert_parity(
         "enum Outer { Number(i32), Nested(Distinct<|i32| -> i32>) }\n\
          fn main() -> i32 { let value = Outer::Number(42); match value { \
            Outer::Number(n) => { return n; } \
-           Outer::Nested(_) => { return 0; } } }",
+           Outer::Nested(d) => { return 0; } } }",
         42,
     );
 }
@@ -2614,7 +2614,8 @@ fn indexed_fields_survive_imports(#[case] jobs: Option<usize>, #[case] artifact_
             String::from_utf8_lossy(&export.stderr)
         );
         let bytes = std::fs::read(&artifact).expect("read exported interface");
-        let metadata = vxc::metadata::VxMetadata::load_from_buffer(&bytes);
+        let metadata =
+            vxc::metadata::VxMetadata::load_from_buffer(&bytes).expect("read the exported file");
         let registry = vxc::metadata::deserialize_registry_interface(metadata.interface_data)
             .expect("read exported function bodies");
         for (name, opcode) in [

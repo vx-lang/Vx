@@ -154,10 +154,7 @@ fn run_frontend_on(
     })?;
     // Trusted code in a package that `--no-trusted-code` names. After expansion, so the code
     // that a macro writes counts too.
-    let refused: Vec<_> = modules
-        .iter()
-        .flat_map(crate::hir::check::audit::refused_trusted_code)
-        .collect();
+    let refused = crate::hir::check::audit::refused_trusted_code(&modules);
     if !refused.is_empty() {
         for d in &refused {
             eprintln!("{d}");

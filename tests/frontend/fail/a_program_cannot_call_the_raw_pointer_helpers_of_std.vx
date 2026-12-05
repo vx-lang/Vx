@@ -18,7 +18,7 @@ fn main() -> i32 {
   let v : Vec<i64> = Vec::new();
   let data : *mut i8 = v.data;
   // CHECK: Error[E5005] at {{.*}}.vx:[[@LINE+1]]:11: `vec_grow` is private to `vec.vx`. Write `pub fn vec_grow` there, so that other files can call it
-  let p = vec_grow(data, 0, 4, 8);
+  let p = vec_grow(data, 0, 4, 8, 16);
   // CHECK: Error[E5005] at {{.*}}.vx:[[@LINE+1]]:12: `c_str_equals` is private to `c_str.vx`. Write `pub fn c_str_equals` there, so that other files can call it
   let eq = c_str_equals("a", "b", 2);
   if eq && is_null_mut(p) {
