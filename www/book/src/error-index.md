@@ -24,7 +24,7 @@ the test suite has one, a program that triggers it.
 - [Safety Errors](#safety-errors) — `E5001`–`E5005` (5 codes)
 - [Topology/Hardware Errors](#topologyhardware-errors) — `E6001`–`E6044` (44 codes)
 - [Tensor/Math Errors](#tensormath-errors) — `E7001`–`E7004` (4 codes)
-- [Contract/Verification Errors](#contractverification-errors) — `E8001`–`E8016` (16 codes)
+- [Contract/Verification Errors](#contractverification-errors) — `E8001`–`E8017` (17 codes)
 
 ## Warnings
 
@@ -297,7 +297,8 @@ Raised when a `requires`, `ensures` or `invariant` clause cannot be discharged, 
 | [`E8014`](/errors/E8014/) | Code outside the module of a type with an invariant changes a field of the type. Only the module (the `.vx` file) that declares the type can write a field, take a `&mut` to a field, call a method that takes `&mut self` on a field, move a field out of the value, or make a value of the type with a struct literal or an `mlir!` block. Other code calls a function of the module to change a value of the type. Then the invariant holds for each value of the type outside its module. |
 | [`E8015`](/errors/E8015/) | A `safe` extern function that returns a value of a type with an invariant, or takes a `&mut` or a `*mut` to such a value. C code does not keep the invariant, and a call of a `safe` function needs no `unsafe`. So C code could return or change such a value with no mark in the program. Remove `safe`, so that each call is in an `unsafe` block. |
 | [`E8016`](/errors/E8016/) | An `mlir!` block outside `unsafe` that the compiler cannot verify as safe. The compiler verifies a block whose operations are on a list of `arith` and `math` operations that give a defined result for every input, with no `overflow` or `fastmath` flags, and that takes and gives only numbers. Any other block goes in `unsafe { }`, because the compiler does not verify what its operations do. |
+| [`E8017`](/errors/E8017/) | A `comptime` block, or an assert that the compiler runs while compiling, that makes more than 200,000 calls in all, on every path that it tries. A function that calls itself two or more times at each level is the usual cause. |
 
 ______________________________________________________________________
 
-209 diagnostics.
+210 diagnostics.
