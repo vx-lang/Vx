@@ -740,6 +740,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/dialect/NarrowFloats.cpp");
     println!("cargo:rerun-if-changed=src/dialect/MetalImage.cpp");
     println!("cargo:rerun-if-changed=src/dialect/CAbi.cpp");
+    println!("cargo:rerun-if-changed=src/dialect/DropScopes.cpp");
 
     // Compile the dialect
     let dialect_obj_path = PathBuf::from(&out_dir).join("VxDialect.o");
@@ -749,6 +750,7 @@ fn main() {
     let narrow_floats_obj_path = PathBuf::from(&out_dir).join("NarrowFloats.o");
     let metal_image_obj_path = PathBuf::from(&out_dir).join("MetalImage.o");
     let c_abi_obj_path = PathBuf::from(&out_dir).join("CAbi.o");
+    let drop_scopes_obj_path = PathBuf::from(&out_dir).join("DropScopes.o");
     let dialect_lib_path = PathBuf::from(&out_dir).join("libvx_dialect.a");
 
     let mut dialect_cmd = Command::new(&cxx);
@@ -866,6 +868,23 @@ fn main() {
     let status = c_abi_cmd.status().expect("Failed to execute cxx for CAbi");
     assert!(status.success(), "clang++ compilation failed for CAbi");
 
+    let mut drop_scopes_cmd = Command::new(&cxx);
+    drop_scopes_cmd.args([
+        "-c",
+        "src/dialect/DropScopes.cpp",
+        "-o",
+        drop_scopes_obj_path.to_str().unwrap(),
+        "-std=c++17",
+    ]);
+    drop_scopes_cmd.args(&llvm_cxxflags_vec);
+    let status = drop_scopes_cmd
+        .status()
+        .expect("Failed to execute cxx for DropScopes");
+    assert!(
+        status.success(),
+        "clang++ compilation failed for DropScopes"
+    );
+
     let mut metal_image_cmd = Command::new(&cxx);
     metal_image_cmd.args([
         "-c",
@@ -894,6 +913,7 @@ fn main() {
         narrow_floats_obj_path.to_str().unwrap(),
         metal_image_obj_path.to_str().unwrap(),
         c_abi_obj_path.to_str().unwrap(),
+        drop_scopes_obj_path.to_str().unwrap(),
     ]);
     let status = ar_cmd.status().expect("Failed to archive libvx_dialect.a");
     assert!(status.success(), "ar failed for libvx_dialect");
