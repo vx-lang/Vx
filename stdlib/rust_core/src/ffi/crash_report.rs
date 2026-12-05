@@ -34,6 +34,7 @@ const SIGNAL_STACK_BYTES: usize = 64 * 1024;
 
 /// A fault this close to the stack pointer is a stack overflow. The stack probes of each
 /// function touch the stack one page at a time, so an overflow faults within a page of it.
+#[cfg(target_os = "linux")]
 const OVERFLOW_DISTANCE: usize = 64 * 1024;
 
 /// A file that was loaded when the program started: the program or a shared library.
@@ -257,6 +258,7 @@ fn loaded_images() -> Vec<Image> {
 
 /// The program counter of the code that faulted, or 0 when it is not known.
 /// The stack pointer of the code that faulted, or 0 when the target is not known.
+#[cfg(target_os = "linux")]
 unsafe fn faulting_sp(context: *mut c_void) -> usize {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
