@@ -25,7 +25,7 @@ use crate::syntax::{Span, TaskBlockExpr, TaskBlockKind};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// What the checker knows about the `tasks` blocks and tasks around the code it checks.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct TaskCx {
     /// The open `tasks` blocks and task bodies, innermost last.
     frames: Vec<Frame>,
@@ -55,11 +55,13 @@ pub(crate) struct TaskCx {
     ended: HashMap<usize, usize>,
 }
 
+#[derive(Clone)]
 struct TaskSite {
     spawn: Span,
     used_at: BTreeMap<crate::symbol::Symbol, Span>,
 }
 
+#[derive(Clone)]
 enum Frame {
     Tasks {
         block: usize,
@@ -119,6 +121,7 @@ impl TaskCx {
     }
 }
 
+#[derive(Clone)]
 struct Handle {
     name: crate::symbol::Symbol,
     /// The scope of the `let`, so that a later variable of the same name is not the handle.
@@ -130,6 +133,7 @@ struct Handle {
 }
 
 /// A task that can fail, in its `tasks` block.
+#[derive(Clone)]
 struct Failure {
     handle: crate::symbol::Symbol,
     err: Type,
@@ -188,6 +192,7 @@ pub(crate) struct TaskRun {
     pub(crate) spawn: Span,
 }
 
+#[derive(Clone)]
 struct LoopTask {
     task: String,
     /// The loops around the `spawn`, counted as `loop_exits.len()`.

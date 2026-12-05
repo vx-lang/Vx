@@ -1,0 +1,139 @@
+//===- a_reference_that_a_call_stores_in_a_loop_keeps_the_vec_borrowed.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// In one pass of a loop, a call stores a reference to an element of `v` in `h`. A statement earlier
+// in the loop body changes `v` in the next pass, while `h` still holds that reference. So the
+// change is an error. `a_call_in_the_first_pass` and `a_method_call_in_the_first_pass` show this
+// case in its plain form. Each other function changes one detail of the call.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+import std::vec;
+
+struct Holder {
+  r : &i64,
+}
+
+// Stores the reference `x` in the holder `h`.
+fn keep(h : &mut Holder, x : &i64) -> bool {
+  h.r = x;
+  return true;
+}
+
+impl Holder {
+  // Stores the reference `x` in this holder.
+  fn take(self : &mut Holder, x : &i64) -> bool {
+    self.r = x;
+    return true;
+  }
+}
+
+fn one() -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(5i64);
+  return v;
+}
+
+// The plain case. The call in the first pass stores the reference, and the next `push` is an error.
+fn a_call_in_the_first_pass() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      keep(&mut h, v.get_ref(0));
+    }
+  }
+  return *h.r;
+}
+
+// The same loop, with the method `take` in place of the function `keep`.
+fn a_method_call_in_the_first_pass() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      h.take(v.get_ref(0));
+    }
+  }
+  return *h.r;
+}
+
+// `refs.push` is a method of the standard library. It stores the reference in the `Vec` `refs`.
+fn a_push_into_a_vec_of_references() -> i64 {
+  let mut v = one();
+  let mut refs = Vec<&i64>::new();
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      refs.push(v.get_ref(0));
+    }
+  }
+  return *refs.get(0);
+}
+
+// The call that stores the reference is part of an `if` condition, after `&&`.
+fn a_call_in_an_if_condition() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 && keep(&mut h, v.get_ref(0)) {
+      println!("kept");
+    }
+  }
+  return *h.r;
+}
+
+// The call runs in every pass. `keep` can read `h.r` before it stores the new reference.
+fn a_call_on_every_pass() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    keep(&mut h, v.get_ref(0));
+  }
+  return *h.r;
+}
+
+// The call stores `&x`, a reference to a number. The next pass assigns to `x`, which is the error.
+fn a_borrow_of_a_variable() -> i64 {
+  let zero = 0i64;
+  let mut x = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:5: `x` is assigned while it is borrowed
+    x = 7i64;
+    if i == 0 {
+      keep(&mut h, &x);
+    }
+  }
+  return *h.r;
+}
+
+fn main() -> i32 {
+  return 0;
+}

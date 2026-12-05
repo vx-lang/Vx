@@ -23,7 +23,9 @@ mod integration_test {
     mod codegen_determinism;
     mod collective_test;
     mod compile_test;
+    mod compile_time_of_copies_in_a_loop;
     mod compile_time_of_ifs_in_a_row;
+    mod compile_time_of_loops_with_generics;
     mod compile_time_of_nested_ifs;
     mod compile_time_of_string_literals;
     mod compile_time_of_vec_calls;
