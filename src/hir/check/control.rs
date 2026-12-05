@@ -1382,8 +1382,8 @@ impl<'a> TypeChecker<'a> {
         );
     }
 
-    /// The names of `pattern`, in a `match` on the reference `scrutinee`, are references into
-    /// the same value. So each one holds what `scrutinee` holds, as after `let x = scrutinee`.
+    /// A name of `pattern`, in a `match` on `scrutinee`, can be a reference that `scrutinee`
+    /// holds or makes. So each such name holds those borrows, as after `let x = scrutinee`.
     fn hold_what_the_matched_reference_holds(&mut self, pattern: &Pattern, scrutinee: &Expr) {
         if self.speculating {
             return;
@@ -1393,10 +1393,68 @@ impl<'a> TypeChecker<'a> {
         let provenance = self.ref_provenance_of(scrutinee);
         let store_target = self.store_target_of(scrutinee);
         for name in bound {
+            if !self
+                .lookup(name.as_ref())
+                .is_some_and(|(t, _)| self.type_can_hold_reference(t))
+            {
+                continue;
+            }
             if let Expr::Identifier(from) = scrutinee {
                 self.borrow
                     .copy_borrows(from.name.as_ref(), name.as_ref(), self.scopes.len());
                 self.reborrow_mut_variable(from.name.as_ref(), name.as_ref());
+            } else {
+                let depth = self.scopes.len();
+                let mut made = Vec::new();
+                let mut vars = Vec::new();
+                crate::syntax::visit_expr_pruned(scrutinee, &mut |e| {
+                    if matches!(
+                        e,
+                        Expr::BinaryOp(_)
+                            | Expr::UnaryOp(_)
+                            | Expr::RelationalOp(_)
+                            | Expr::LogicalOp(_)
+                    ) || (matches!(e, Expr::FunctionCall(_) | Expr::MethodCall(_))
+                        && !self.type_can_hold_reference(&self.check_expr_type_probe(e)))
+                    {
+                        return false;
+                    }
+                    match e {
+                        Expr::Borrow(b) => made.push(((*b.expr).clone(), b.is_mut)),
+                        Expr::Identifier(id)
+                            if self
+                                .lookup(id.name.as_ref())
+                                .is_some_and(|(t, _)| self.type_can_hold_reference(t)) =>
+                        {
+                            vars.push(id.name.to_string());
+                        }
+                        _ => {}
+                    }
+                    true
+                });
+                for (place, is_mut) in made {
+                    let Some((base, path)) = Self::extract_base_and_path(&place) else {
+                        continue;
+                    };
+                    if self.is_reference_variable(&base.as_str().into()) {
+                        continue;
+                    }
+                    self.borrow.record(
+                        &base,
+                        crate::hir::env::BorrowRecord {
+                            carried_from: None,
+                            is_mut,
+                            scope_depth: depth,
+                            borrower_name: Some(name.to_string()),
+                            path,
+                        },
+                    );
+                }
+                for var in vars {
+                    if var != name.as_ref() {
+                        self.borrow.copy_borrows(&var, name.as_ref(), depth);
+                    }
+                }
             }
             match provenance {
                 Some(p) => self.borrow.ref_provenance.insert(name.clone(), p),
@@ -1764,6 +1822,9 @@ impl<'a> TypeChecker<'a> {
                         // `match *p` takes nothing: through a reference the move is refused
                         // (E4008), and through a raw pointer the value stays with its owner.
                         takes_value = matches!(**match_expr, Expr::Identifier(_));
+                    }
+                    if !*binds_references && self.type_can_hold_reference(&expr_ty) {
+                        self.hold_what_the_matched_reference_holds(&arm.pattern, match_expr);
                     }
                     if takes_value && !self.speculating {
                         if self.drops_rewriting() {

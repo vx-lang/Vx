@@ -2501,17 +2501,58 @@ impl<'a> TypeChecker<'a> {
 
     /// `holder = h.r`, `holder.f = h.r` or `Holder { f : h.r }`: the value copies a reference
     /// out of the variable `h`, so `holder` holds the borrows that `h` holds. `ty` is the type
-    /// of the value.
+    /// of the value. An `if`, a `match` or an `unsafe` block can give the value: then `holder`
+    /// holds the borrows of each field read or variable that a branch ends with.
     pub(crate) fn hold_borrows_of_a_field_read(&mut self, holder: &str, value: &Expr, ty: &Type) {
-        if self.speculating || !matches!(value, Expr::MemberAccess(_)) {
+        if self.speculating || !self.type_can_hold_reference(ty) {
             return;
         }
-        let Some((root, _)) = Self::extract_base_and_path(value) else {
-            return;
-        };
-        if root != holder && self.type_can_hold_reference(ty) {
-            let depth = self.scope_depth_of(holder);
-            self.borrow.copy_borrows(&root, holder, depth);
+        fn collect_sources(expr: &Expr, out: &mut Vec<String>) {
+            let mut add_block = |stmts: &[Statement]| {
+                if let Some(Statement::ExprStmt(e)) = stmts.last() {
+                    if !e.has_semi {
+                        collect_sources(&e.expr, out);
+                    }
+                }
+            };
+            match expr {
+                Expr::Identifier(id) => out.push(id.name.to_string()),
+                Expr::MemberAccess(_) => {
+                    if let Some((root, _)) = TypeChecker::extract_base_and_path(expr) {
+                        out.push(root);
+                    }
+                }
+                Expr::If(i) => {
+                    add_block(&i.then_block);
+                    if let Some(else_b) = &i.else_block {
+                        add_block(else_b);
+                    }
+                }
+                Expr::Match(m) => {
+                    for arm in &m.arms {
+                        add_block(&arm.body);
+                    }
+                }
+                Expr::UnsafeBlock(u) => {
+                    if let Some(ret) = &u.ret {
+                        collect_sources(ret, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut sources = Vec::new();
+        match value {
+            Expr::MemberAccess(_) | Expr::If(_) | Expr::Match(_) | Expr::UnsafeBlock(_) => {
+                collect_sources(value, &mut sources);
+            }
+            _ => return,
+        }
+        let depth = self.borrow_scope_depth(Some(holder));
+        for root in sources {
+            if root != holder {
+                self.borrow.copy_borrows(&root, holder, depth);
+            }
         }
     }
 
@@ -2674,6 +2715,14 @@ impl<'a> TypeChecker<'a> {
             }
             if let Expr::Identifier(id) = base {
                 self.current_assignment_target = Some(id.name.to_string());
+            } else {
+                let mut wrapped = Vec::new();
+                self.wrapped_mutable_references(base, &mut wrapped);
+                if let Some((expr, _)) = wrapped.first() {
+                    if let Some((root, _)) = Self::place_root_through(expr) {
+                        self.current_assignment_target = Some(root.to_string());
+                    }
+                }
             }
         } else if let Some(var) = self.store_target_var_of(lhs) {
             // `*r = &mut y`, with `r` bound to `&mut x`: `x` holds the new borrow.
@@ -2752,7 +2801,7 @@ impl<'a> TypeChecker<'a> {
         if let (Some(var), Expr::Dereference(d)) = (self.store_target_var_of(lhs), &*lhs) {
             if let Expr::Identifier(r) = &*d.expr {
                 if !self.speculating {
-                    let depth = self.scope_depth_of(&r.name);
+                    let depth = self.borrow_scope_depth(Some(r.name.as_ref()));
                     self.borrow
                         .copy_borrows(var.as_ref(), r.name.as_ref(), depth);
                 }
@@ -2779,7 +2828,7 @@ impl<'a> TypeChecker<'a> {
                 self.unconsume(id.name.as_ref());
                 self.borrow.views.remove(id.name.as_ref());
                 if !self.speculating {
-                    let depth = self.scope_depth_of(&id.name);
+                    let depth = self.borrow_scope_depth(Some(id.name.as_ref()));
                     for from in Self::value_variables(rhs) {
                         self.borrow
                             .copy_borrows(from.as_ref(), id.name.as_ref(), depth);
@@ -2788,7 +2837,7 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
                 self.hold_borrows_of_a_field_read(id.name.as_ref(), rhs, &lhs_ty);
-                let depth = self.scope_depth_of(&id.name);
+                let depth = self.borrow_scope_depth(Some(id.name.as_ref()));
                 self.reach_borrows_of(&id.name, rhs, depth);
             } else {
                 if let Some((root, path)) = Self::extract_base_and_path(lhs) {
@@ -2796,7 +2845,7 @@ impl<'a> TypeChecker<'a> {
                     // `p.r = rb` stores what `rb` holds in `p`, so `p` holds its borrows too.
                     if let (Expr::Identifier(from), false) = (&*rhs, self.speculating) {
                         if self.type_can_hold_reference(&lhs_ty) {
-                            let depth = self.scope_depth_of(&root);
+                            let depth = self.borrow_scope_depth(Some(&root));
                             self.borrow.copy_borrows(from.name.as_ref(), &root, depth);
                         }
                     }
