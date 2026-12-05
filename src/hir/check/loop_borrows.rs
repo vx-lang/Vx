@@ -531,8 +531,12 @@ impl<'a> TypeChecker<'a> {
                 record.carried_from = Some(root);
                 carried.push((base, record));
             }
-            let (_, held_until_return) = after_first
-                .get_or_insert_with(|| (self.snapshot(), self.borrow.held_until_return.clone()));
+            let (_, held_until_return) = after_first.get_or_insert_with(|| {
+                (
+                    self.snapshot_since(&state_before),
+                    self.borrow.held_until_return.clone(),
+                )
+            });
             let held_until_return = held_until_return.clone();
             self.restore(state_before.clone());
             self.borrow.held_until_return.extend(held_until_return);
