@@ -808,38 +808,66 @@ pub fn statement_always_exits(stmt: &Statement, never: &dyn Fn(&str) -> bool) ->
 /// Whether a `break` in `stmts`, the body of a loop, can leave that loop. A `break` in an inner
 /// loop leaves the inner loop only. A `break` deep inside another expression counts, to be safe.
 pub fn breaks_out_of_loop(stmts: &[Statement]) -> bool {
+    holds_a_jump(stmts, |s| matches!(s, Statement::Break(_)))
+}
+
+/// Whether a `continue` in `stmts`, the body of a loop, can start the next pass of that loop.
+/// It counts the same statements as [`breaks_out_of_loop`].
+pub fn continues_loop(stmts: &[Statement]) -> bool {
+    holds_a_jump(stmts, |s| matches!(s, Statement::Continue(_)))
+}
+
+/// Whether a `break` in the expression `e` can leave the loop around it.
+pub fn expr_breaks_out_of_loop(e: &Expr) -> bool {
+    expr_holds_a_jump(e, |s| matches!(s, Statement::Break(_)))
+}
+
+/// Whether a `continue` in the expression `e` can start the next pass of the loop around it.
+pub fn expr_continues_loop(e: &Expr) -> bool {
+    expr_holds_a_jump(e, |s| matches!(s, Statement::Continue(_)))
+}
+
+/// Whether `stmts`, the body of a loop, holds a statement that `is_jump` accepts and that is
+/// not in an inner loop.
+fn holds_a_jump(stmts: &[Statement], is_jump: fn(&Statement) -> bool) -> bool {
     stmts.iter().any(|s| match s {
-        Statement::Break(_) => true,
+        s if is_jump(s) => true,
         Statement::Loop(_) => false,
-        Statement::ForLoop(f) => holds_a_break(&f.iterable),
+        Statement::ForLoop(f) => expr_holds_a_jump(&f.iterable, is_jump),
         Statement::ExprStmt(ExprStmtStmt { expr, .. }) => match expr {
             Expr::If(i) => {
-                holds_a_break(&i.cond)
-                    || breaks_out_of_loop(&i.then_block)
-                    || i.else_block.as_deref().is_some_and(breaks_out_of_loop)
+                expr_holds_a_jump(&i.cond, is_jump)
+                    || holds_a_jump(&i.then_block, is_jump)
+                    || i.else_block
+                        .as_deref()
+                        .is_some_and(|b| holds_a_jump(b, is_jump))
             }
             Expr::Match(m) => {
-                holds_a_break(&m.expr) || m.arms.iter().any(|a| breaks_out_of_loop(&a.body))
+                expr_holds_a_jump(&m.expr, is_jump)
+                    || m.arms.iter().any(|a| holds_a_jump(&a.body, is_jump))
             }
             Expr::UnsafeBlock(UnsafeBlockExpr { stmts, ret, .. })
             | Expr::TaskBlock(TaskBlockExpr { stmts, ret, .. }) => {
-                breaks_out_of_loop(stmts) || ret.as_deref().is_some_and(holds_a_break)
+                holds_a_jump(stmts, is_jump)
+                    || ret
+                        .as_deref()
+                        .is_some_and(|e| expr_holds_a_jump(e, is_jump))
             }
-            e => holds_a_break(e),
+            e => expr_holds_a_jump(e, is_jump),
         },
         other => {
             let mut found = false;
             visit_exprs(std::slice::from_ref(other), &mut |e| {
-                found |= holds_a_break(e)
+                found |= expr_holds_a_jump(e, is_jump)
             });
             found
         }
     })
 }
 
-/// Whether a block inside `e` holds a `break`, at any depth. This also counts a `break` of an
-/// inner loop, so it may say yes when no `break` leaves the loop around `e`.
-fn holds_a_break(e: &Expr) -> bool {
+/// Whether a block inside `e` holds a statement that `is_jump` accepts, at any depth. This also
+/// counts a jump of an inner loop, so it may say yes when no jump is of the loop around `e`.
+fn expr_holds_a_jump(e: &Expr, is_jump: fn(&Statement) -> bool) -> bool {
     let mut found = false;
     visit_expr(e, &mut |e| {
         let blocks: Vec<&[Statement]> = match e {
@@ -853,9 +881,7 @@ fn holds_a_break(e: &Expr) -> bool {
             Expr::SpawnOn(b) => vec![&b.stmts],
             _ => Vec::new(),
         };
-        found |= blocks
-            .iter()
-            .any(|b| b.iter().any(|s| matches!(s, Statement::Break(_))));
+        found |= blocks.iter().any(|b| b.iter().any(is_jump));
     });
     found
 }
@@ -1571,6 +1597,26 @@ pub fn visit_exprs_pruned<'a>(stmts: &'a [Statement], f: &mut dyn FnMut(&'a Expr
 }
 
 /// [`visit_expr`], but it skips the expressions inside an expression for which `f` returns false.
+/// The value that each branch of an `if`, a `match` or an `unsafe` block ends with. `None` for
+/// each other kind of expression. A branch whose last statement gives no value adds nothing.
+pub fn branch_values(e: &Expr) -> Option<Vec<&Expr>> {
+    fn tail(stmts: &[Statement]) -> Option<&Expr> {
+        match stmts.last() {
+            Some(Statement::ExprStmt(e)) if !e.has_semi => Some(&e.expr),
+            _ => None,
+        }
+    }
+    Some(match e {
+        Expr::If(i) => tail(&i.then_block)
+            .into_iter()
+            .chain(i.else_block.as_deref().and_then(tail))
+            .collect(),
+        Expr::Match(m) => m.arms.iter().filter_map(|a| tail(&a.body)).collect(),
+        Expr::UnsafeBlock(u) => u.ret.as_deref().into_iter().collect(),
+        _ => return None,
+    })
+}
+
 pub fn visit_expr_pruned<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr) -> bool) {
     if !f(e) {
         return;

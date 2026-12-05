@@ -1,0 +1,204 @@
+//===- a_jump_before_a_new_value_keeps_the_borrow_from_the_pass_before.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// In each function, a pass of the loop starts while `r` holds a reference to `x` from the pass
+// before. A later statement of the body gives `r` a new value. But a `break` or a `continue`
+// before that statement can skip it, and code after the jump reads `r`. So the body cannot
+// change `x` before the jump.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+
+// The `continue` skips `r = &y`. The next pass can run the `break`, and the `return` then reads
+// `r`.
+fn a_continue_before_the_new_value(c : bool) -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let mut r = &y;
+  let mut k = 0;
+  loop {
+    if k == 2 {
+      break;
+    }
+    k = k + 1;
+    // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:5: `x` is assigned while it is borrowed
+    x = 5;
+    if c {
+      continue;
+    }
+    r = &y;
+    r = &x;
+  }
+  return *r;
+}
+
+// The `break` of the inner loop skips `r = &y`. The statement after the inner loop reads `r`.
+fn a_break_of_an_inner_loop_before_the_new_value(c : bool) -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let mut r = &y;
+  let mut k = 0;
+  loop {
+    if k == 3 {
+      break;
+    }
+    k = k + 1;
+    loop {
+      // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:7: `x` is assigned while it is borrowed
+      x = 5;
+      if c {
+        break;
+      }
+      r = &y;
+      break;
+    }
+    let _ = *r;
+    r = &x;
+  }
+  return *r;
+}
+
+// The `continue` of the inner loop skips `r = &y`. The next pass of the inner loop reads `r`.
+fn a_continue_of_an_inner_loop_before_the_new_value(c : bool) -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let mut r = &y;
+  let mut total = 0;
+  let mut k = 0;
+  loop {
+    if k == 3 {
+      break;
+    }
+    k = k + 1;
+    loop {
+      total = total + *r;
+      // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:7: `x` is assigned while it is borrowed
+      x = 5;
+      if c {
+        continue;
+      }
+      r = &y;
+      break;
+    }
+    r = &y;
+    let _ = *r;
+    r = &x;
+  }
+  return total;
+}
+
+// Adds 1 to the number that `x` points at, and returns the sum.
+fn add_one(x : &mut i32) -> i32 {
+  *x = *x + 1;
+  return *x;
+}
+
+// Returns the larger of `a` and `b`.
+fn max(a : i32, b : i32) -> i32 {
+  if a > b {
+    return a;
+  }
+  return b;
+}
+
+// The condition of the `if` changes `x`. The `break` in that `if` runs after the condition, and
+// the `return` then reads `r`.
+fn a_break_in_the_if_whose_condition_changes_the_variable() -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let mut r = &y;
+  loop {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:16: Cannot borrow 'x' as mutable
+    if add_one(&mut x) == 7 {
+      break;
+    }
+    r = &y;
+    let _ = *r;
+    r = &x;
+  }
+  return *r;
+}
+
+// The first argument of the call to `max` changes `x`. The `break` in the second argument runs
+// after it, and the `return` then reads `r`.
+fn a_break_in_a_later_argument_of_the_call_that_changes_the_variable(c : bool) -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let mut r = &y;
+  loop {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:25: Cannot borrow 'x' as mutable
+    let _ = max(add_one(&mut x), if c {
+      break;
+    } else {
+      1
+    });
+    r = &y;
+    let _ = *r;
+    r = &x;
+  }
+  return *r;
+}
+
+// The `break` is in the last expression of the `unsafe` block. It runs after `x = 5`, and the
+// `return` then reads `r`.
+fn a_break_in_the_last_expression_of_an_unsafe_block(d : bool) -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let mut r = &y;
+  loop {
+    let n = unsafe {
+      // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:7: `x` is assigned while it is borrowed
+      x = 5;
+      if d {
+        break;
+      } else {
+        1
+      }
+    };
+    r = &y;
+    let _ = *r + n;
+    r = &x;
+  }
+  return *r;
+}
+
+// The same with a `continue`. The next pass can run the `break`, and the `return` then reads `r`.
+fn a_continue_in_the_last_expression_of_an_unsafe_block(d : bool) -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let mut r = &y;
+  let mut k = 0;
+  loop {
+    if k == 2 {
+      break;
+    }
+    k = k + 1;
+    let n = unsafe {
+      // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:7: `x` is assigned while it is borrowed
+      x = 5;
+      if d {
+        continue;
+      } else {
+        1
+      }
+    };
+    r = &y;
+    let _ = *r + n;
+    r = &x;
+  }
+  return *r;
+}
+
+fn main() -> i32 {
+  println!("{}", a_continue_before_the_new_value(true));
+  println!("{}", a_break_of_an_inner_loop_before_the_new_value(true));
+  println!("{}", a_continue_of_an_inner_loop_before_the_new_value(false));
+  println!("{}", a_break_in_the_if_whose_condition_changes_the_variable());
+  println!("{}", a_break_in_a_later_argument_of_the_call_that_changes_the_variable(true));
+  println!("{}", a_break_in_the_last_expression_of_an_unsafe_block(true));
+  println!("{}", a_continue_in_the_last_expression_of_an_unsafe_block(true));
+  return 0;
+}

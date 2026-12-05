@@ -1,0 +1,206 @@
+//===- a_borrow_held_at_a_break_still_holds_after_the_loop.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `break` skips the rest of the loop body. So a reference keeps the borrow that it holds at the
+// `break`, also when a later statement of the body gives the reference a new value. The code
+// after the loop cannot change a variable that the reference still borrows.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+import std::vec;
+
+// `r` holds a different reference at each of the first three `break` statements. So `v`, `middle`
+// and `last` all stay borrowed after the loop.
+fn a_different_borrow_at_each_break(keep_first : bool, keep_middle : bool, keep_last : bool) -> i64 {
+  let mut v = Vec<i64>::with_capacity(2);
+  v.push(1i64);
+  let mut middle = 2i64;
+  let mut last = 3i64;
+  let other = 4i64;
+  let mut r = v.get_ref(0);
+  loop {
+    if keep_first {
+      break;
+    }
+    r = &middle;
+    if keep_middle {
+      break;
+    }
+    match keep_last {
+      true => {
+        r = &last;
+        break;
+      }
+      false => {}
+    }
+    r = &other;
+    break;
+  }
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(4i64);
+  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:3: `middle` is assigned while it is borrowed
+  middle = 5i64;
+  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:3: `last` is assigned while it is borrowed
+  last = 6i64;
+  return *r;
+}
+
+// The first pass gives `r` a reference to `x` and runs the `continue`. The second pass runs the
+// `break` before `r` gets a new value. So `r` still holds the reference to `x` after the loop.
+// The read of `x` at the start of the body does not end that borrow.
+fn a_break_in_the_pass_after_a_continue(repeat : bool) -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let other = &y;
+  let mut r = other;
+  let mut done = false;
+  loop {
+    let _ = x;
+    if done {
+      break;
+    }
+    r = &x;
+    if repeat {
+      done = true;
+      continue;
+    }
+    r = other;
+    break;
+  }
+  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:3: `x` is assigned while it is borrowed
+  x = 3;
+  return *r;
+}
+
+// A `for` loop. The `break` leaves the loop before `r` gets a new value. `r` holds no reference to
+// `v` before the loop, and none at the end of the loop body.
+fn a_for_loop_with_a_break_before_the_new_value(v : &mut Vec<i64>, stop : bool) -> i64 {
+  let other = 0i64;
+  let mut r = &other;
+  for _ in 0..2 {
+    r = v.get_ref(0);
+    if stop {
+      break;
+    }
+    r = &other;
+  }
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *r;
+}
+
+// The first `break` leaves the inner loop while `r` holds the reference to `x`. The `break` of
+// the outer loop then leaves that loop with the same reference.
+fn an_inner_loop_that_breaks_with_a_borrow(stop : bool) -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let mut r = &y;
+  loop {
+    loop {
+      r = &x;
+      if stop {
+        break;
+      }
+      r = &y;
+      break;
+    }
+    break;
+  }
+  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:3: `x` is assigned while it is borrowed
+  x = 3;
+  return *r;
+}
+
+// The loop body declares its own `r`, and `r = &z` gives that `r` a new value. The `r` from
+// before the loop keeps its reference to `x`.
+fn a_new_value_for_a_variable_of_the_body_with_the_name_of_the_reference() -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let z = 3;
+  let r = &x;
+  loop {
+    let mut r = &y;
+    r = &z;
+    let _ = *r;
+    break;
+  }
+  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:3: `x` is assigned while it is borrowed
+  x = 5;
+  return *r;
+}
+
+// The same, but the body first gives the `r` from before the loop a reference to `x`.
+fn a_new_value_for_the_reference_and_then_for_a_variable_with_its_name() -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let z = 3;
+  let w = 4;
+  let mut r = &w;
+  loop {
+    r = &x;
+    let mut r = &y;
+    r = &z;
+    let _ = *r;
+    break;
+  }
+  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:3: `x` is assigned while it is borrowed
+  x = 5;
+  return *r;
+}
+
+// The first `break` is in a block that declares its own `r`. The `r` from before the loop still
+// holds its reference to `x` at that `break`.
+fn a_break_in_a_block_that_declares_a_variable_with_the_name_of_the_reference(c : bool) -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let mut r = &x;
+  loop {
+    if c {
+      let r = &y;
+      let _ = *r;
+      break;
+    }
+    r = &y;
+    break;
+  }
+  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:3: `x` is assigned while it is borrowed
+  x = 5;
+  return *r;
+}
+
+// The first `break` is in a block that declares its own `x`. The `x` from before the loop is
+// still borrowed at that `break`.
+fn a_break_in_a_block_that_declares_a_variable_with_the_name_of_the_borrowed_one(c : bool) -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let mut r = &x;
+  loop {
+    if c {
+      let x = 9;
+      let _ = x;
+      break;
+    }
+    r = &y;
+    break;
+  }
+  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:3: `x` is assigned while it is borrowed
+  x = 5;
+  return *r;
+}
+
+fn main() -> i32 {
+  let mut v = Vec<i64>::with_capacity(1);
+  v.push(1i64);
+  println!("{}", a_different_borrow_at_each_break(true, false, false));
+  println!("{}", a_break_in_the_pass_after_a_continue(true));
+  println!("{}", a_for_loop_with_a_break_before_the_new_value(&mut v, true));
+  println!("{}", an_inner_loop_that_breaks_with_a_borrow(true));
+  println!("{}", a_new_value_for_a_variable_of_the_body_with_the_name_of_the_reference());
+  println!("{}", a_new_value_for_the_reference_and_then_for_a_variable_with_its_name());
+  println!("{}", a_break_in_a_block_that_declares_a_variable_with_the_name_of_the_reference(true));
+  println!("{}", a_break_in_a_block_that_declares_a_variable_with_the_name_of_the_borrowed_one(true));
+  return 0;
+}

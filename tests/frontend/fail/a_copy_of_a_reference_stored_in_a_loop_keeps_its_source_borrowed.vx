@@ -1,0 +1,224 @@
+//===- a_copy_of_a_reference_stored_in_a_loop_keeps_its_source_borrowed.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Each loop below copies a stored reference to a second variable. A later statement gives one of
+// the two variables a new value, but a copy is still in use when `v` or `x` changes. So that change
+// is an error.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+import std::vec;
+
+struct Holder {
+  r : &i64,
+}
+
+// Stores the reference `x` in the holder `h`.
+fn keep(h : &mut Holder, x : &i64) -> bool {
+  h.r = x;
+  return true;
+}
+
+fn use_ref(r : &i64) -> i64 {
+  return *r;
+}
+
+fn one() -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(5i64);
+  return v;
+}
+
+// `g` gets a new value at the end of the pass, but `h.r = g.r` copied the reference first.
+fn a_reference_copied_out_before_the_holder_gets_a_new_value() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut g = Holder {
+    r : &zero
+  };
+  let mut total = 0i64;
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    total = total + *h.r;
+    g.r = v.get_ref(0);
+    h.r = g.r;
+    g = Holder {
+      r : &zero
+    };
+  }
+  return total;
+}
+
+// The same loop, with two calls to `keep` in place of the two assignments.
+fn a_reference_a_call_copies_out_before_the_holder_gets_a_new_value() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut g = Holder {
+    r : &zero
+  };
+  let mut total = 0i64;
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    total = total + *h.r;
+    keep(&mut g, v.get_ref(0));
+    keep(&mut h, g.r);
+    g = Holder {
+      r : &zero
+    };
+  }
+  return total;
+}
+
+// The `if` block stores the reference in `g` and copies it into `h`, before `g` gets a new value.
+fn a_reference_copied_out_in_the_same_if() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut g = Holder {
+    r : &zero
+  };
+  let mut total = 0i64;
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    total = total + *h.r;
+    if i == 0 {
+      g.r = v.get_ref(0);
+      h.r = g.r;
+    }
+    g = Holder {
+      r : &zero
+    };
+  }
+  return total;
+}
+
+// The same loop, with two calls to `keep` in place of the two assignments in the `if` block.
+fn a_reference_a_call_copies_out_in_the_same_if() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut g = Holder {
+    r : &zero
+  };
+  let mut total = 0i64;
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    total = total + *h.r;
+    if i == 0 {
+      keep(&mut g, v.get_ref(0));
+      keep(&mut h, g.r);
+    }
+    g = Holder {
+      r : &zero
+    };
+  }
+  return total;
+}
+
+// `h` gets a new value at the end of the pass, but that value holds `t`, a copy of the reference.
+fn a_reference_copied_into_a_local_before_the_holder_gets_a_new_value() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    keep(&mut h, v.get_ref(0));
+    let t = h.r;
+    h = Holder {
+      r : t
+    };
+  }
+  return *h.r;
+}
+
+// `t` copies `g.r` before `g` gets the reference, but the `else` block reads `g.r` after that.
+fn a_local_holder_read_before_and_after_it_gets_a_reference() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    let mut g = Holder {
+      r : &zero
+    };
+    let t = g.r;
+    g.r = v.get_ref(0);
+    h.r = if i == 0 {
+      t
+    } else {
+      g.r
+    };
+  }
+  return *h.r;
+}
+
+// `t` copies `g.r` before `g` gets a new value, and the pass reads `t` after the `push`.
+fn a_local_copy_used_after_the_holder_is_reset() -> i64 {
+  let zero = 0i64;
+  let mut v = one();
+  let mut g = Holder {
+    r : &zero
+  };
+  let mut s = 0i64;
+  for i in 0..3 {
+    let t = g.r;
+    g = Holder {
+      r : &zero
+    };
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    s = s + use_ref(t);
+    if i == 0 {
+      g.r = v.get_ref(0);
+    }
+  }
+  return s;
+}
+
+// In the second pass, `b = a` copies `&x`, and the `break` leaves the loop before `b = &zero`. So
+// `b` still points at `x` after the loop. An earlier compiler crashed on this function with an
+// index out of bounds in the borrow checker, and did not report the error.
+fn a_copied_borrow_that_exits_at_break_stays_borrowed() -> i64 {
+  let zero = 0i64;
+  let mut x = 5i64;
+  let mut a = &zero;
+  let mut b = &zero;
+  for i in 0..3 {
+    b = a;
+    if i == 1 {
+      break;
+    }
+    b = &zero;
+    a = &x;
+  }
+  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:3: `x` is assigned while it is borrowed
+  x = 1i64;
+  return *b;
+}
+
+fn main() -> i32 {
+  return 0;
+}

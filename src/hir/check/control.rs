@@ -579,7 +579,8 @@ impl<'a> TypeChecker<'a> {
                 expr: Expr::Match(m),
                 ..
             }) => {
-                !m.arms.is_empty() && m.arms.iter().all(|a| self.no_path_reaches_the_end(&a.body))
+                !can_match_no_arm(&m.arms)
+                    && m.arms.iter().all(|a| self.no_path_reaches_the_end(&a.body))
             }
             Statement::ExprStmt(ExprStmtStmt {
                 expr: Expr::UnsafeBlock(u),
@@ -804,16 +805,26 @@ impl<'a> TypeChecker<'a> {
         let (then_name, else_name) = Self::pointer_branch_names(if_expr).unzip();
         let named = then_name.is_some();
         self.pointer_branches.extend(then_name);
+        self.record_loop_branch_start();
         self.push_releasing_scope();
+        // The block of `if false` and the `else` block of `if true` never run. So a `break` or
+        // a `continue` in them takes no borrow out of a pass of the loop.
+        let literal_cond = bool_literal(&if_expr.cond).map(|c| c.as_ref() == "true");
         let mut then_ty = Type::Struct("void".into(), None);
         if !self.speculating && !if_expr.then_block.is_empty() {
             self.value_unused = unused;
             let uncertain = (taken != Some(true)) as u32;
             self.consteval.uncertain_branch_depth += uncertain;
+            let exit_borrows = self.borrow.loop_exit_borrow_count();
             then_ty = self.check_expr_block(&mut if_expr.then_block, None, consume);
+            if literal_cond == Some(false) {
+                self.borrow.forget_loop_exit_borrows_since(exit_borrows);
+            }
             self.consteval.uncertain_branch_depth -= uncertain;
         }
         self.pop_branch_scope(&if_expr.then_block);
+        let then_ends = self.no_path_reaches_the_end(&if_expr.then_block);
+        self.record_loop_branch_next(then_ends);
         if named {
             self.pointer_branches.pop();
         }
@@ -842,7 +853,11 @@ impl<'a> TypeChecker<'a> {
                     self.value_unused = unused;
                     let uncertain = (taken != Some(false)) as u32;
                     self.consteval.uncertain_branch_depth += uncertain;
+                    let exit_borrows = self.borrow.loop_exit_borrow_count();
                     else_ty = self.check_expr_block(else_b, None, consume);
+                    if literal_cond == Some(true) {
+                        self.borrow.forget_loop_exit_borrows_since(exit_borrows);
+                    }
                     self.consteval.uncertain_branch_depth -= uncertain;
                 }
                 self.pop_branch_scope(else_b);
@@ -927,11 +942,10 @@ impl<'a> TypeChecker<'a> {
         let pointers_else = std::mem::take(&mut self.pointer_facts);
         // When one branch ends early, the code after the `if` is reached only through the other,
         // so what that branch knew at its end still holds. When both end early, it is not reached.
-        let then_ends = self.branch_ends_early(&if_expr.then_block);
         let else_ends = if_expr
             .else_block
             .as_ref()
-            .is_some_and(|b| self.branch_ends_early(b));
+            .is_some_and(|b| self.no_path_reaches_the_end(b));
         let values_after_else = std::mem::take(&mut self.consteval.env);
         self.consteval.env = match (taken, then_ends, else_ends) {
             (Some(true), _, _) | (None, false, true) => values_after_then,
@@ -968,14 +982,18 @@ impl<'a> TypeChecker<'a> {
             (None, None) => marks_before,
         };
         self.restore_moved(joined);
-        // A `then` branch that returns leaves no borrow for the code after the `if`. One that
-        // ends in `break` or `continue` does: the loop's next pass, or the code after the loop.
-        let then_returns = if_expr
-            .then_block
-            .iter()
-            .any(|s| matches!(s, Statement::Return(_)));
-        if !then_returns {
-            self.borrow.add_back(then_borrows);
+        self.record_loop_branch_end(else_ends);
+        // A branch that ends in `return`, `break` or `continue` leaves no borrow for the code
+        // after the `if`. The loop keeps what a `break` or a `continue` holds.
+        match (then_ends, else_ends) {
+            (false, false) => self.borrow.add_back(then_borrows),
+            (false, true) => {
+                self.borrow.restore(HashMap::new());
+                self.borrow.add_back(then_borrows);
+            }
+            (true, false) => {}
+            // No path reaches the code after the `if`, or the end of a loop body after it.
+            (true, true) => self.borrow.restore(HashMap::new()),
         }
 
         // If it was comptime evaluated to false, the return type should just be the else block type
@@ -1382,8 +1400,8 @@ impl<'a> TypeChecker<'a> {
         );
     }
 
-    /// The names of `pattern`, in a `match` on the reference `scrutinee`, are references into
-    /// the same value. So each one holds what `scrutinee` holds, as after `let x = scrutinee`.
+    /// A name of `pattern`, in a `match` on `scrutinee`, can be a reference that `scrutinee`
+    /// holds or makes. So each such name holds those borrows, as after `let x = scrutinee`.
     fn hold_what_the_matched_reference_holds(&mut self, pattern: &Pattern, scrutinee: &Expr) {
         if self.speculating {
             return;
@@ -1393,10 +1411,52 @@ impl<'a> TypeChecker<'a> {
         let provenance = self.ref_provenance_of(scrutinee);
         let store_target = self.store_target_of(scrutinee);
         for name in bound {
+            if !self
+                .lookup(name.as_ref())
+                .is_some_and(|(t, _)| self.type_can_hold_reference(t))
+            {
+                continue;
+            }
             if let Expr::Identifier(from) = scrutinee {
-                self.borrow
-                    .copy_borrows(from.name.as_ref(), name.as_ref(), self.scopes.len());
+                self.copy_borrows_tracked(from.name.as_ref(), name.as_ref(), self.scopes.len());
                 self.reborrow_mut_variable(from.name.as_ref(), name.as_ref());
+            } else {
+                let depth = self.scopes.len();
+                let mut made = Vec::new();
+                crate::syntax::visit_expr_pruned(scrutinee, &mut |e| {
+                    if self.gives_a_value_with_no_reference(e) {
+                        return false;
+                    }
+                    if let Expr::Borrow(b) = e {
+                        made.push(((*b.expr).clone(), b.is_mut));
+                    }
+                    true
+                });
+                let mut vars = Vec::new();
+                self.collect_passed_on_vars(scrutinee, &mut vars);
+                for (place, is_mut) in made {
+                    let Some((base, path)) = Self::extract_base_and_path(&place) else {
+                        continue;
+                    };
+                    if self.is_reference_variable(&base.as_str().into()) {
+                        continue;
+                    }
+                    self.borrow.record(
+                        &base,
+                        crate::hir::env::BorrowRecord {
+                            carried_from: None,
+                            is_mut,
+                            scope_depth: depth,
+                            borrower_name: Some(name.to_string()),
+                            path,
+                        },
+                    );
+                }
+                for var in vars {
+                    if var != name.as_ref() {
+                        self.copy_borrows_tracked(&var, name.as_ref(), depth);
+                    }
+                }
             }
             match provenance {
                 Some(p) => self.borrow.ref_provenance.insert(name.clone(), p),
@@ -1702,6 +1762,10 @@ impl<'a> TypeChecker<'a> {
                 // The arms that can end with no value and no `return`.
                 let mut arms_that_can_end: Vec<Span> = Vec::new();
                 let uncertain = (arms.len() > 1) as u32;
+                let mut prev_arm_ended_early = false;
+                if !arms.is_empty() {
+                    self.record_loop_branch_start();
+                }
                 for (i, arm) in arms.iter_mut().enumerate() {
                     let literal_arm = self.expected_type.is_none()
                         && unsuffixed_number_tail(&mut arm.body).is_some_and(|n| n.ty.is_none());
@@ -1712,7 +1776,11 @@ impl<'a> TypeChecker<'a> {
                     self.consteval.constraints = start.facts.clone();
                     self.restore_moved(marks_before.clone());
                     if i > 0 {
-                        arm_borrows.extend(self.borrow.next_branch(&borrows_before));
+                        self.record_loop_branch_next(prev_arm_ended_early);
+                        let prev = self.borrow.next_branch(&borrows_before);
+                        if !prev_arm_ended_early {
+                            arm_borrows.extend(prev);
+                        }
                     }
                     match &arm.pattern {
                         Pattern::Wildcard | Pattern::Identifier(_) => has_wildcard = true,
@@ -1765,6 +1833,9 @@ impl<'a> TypeChecker<'a> {
                         // (E4008), and through a raw pointer the value stays with its owner.
                         takes_value = matches!(**match_expr, Expr::Identifier(_));
                     }
+                    if !*binds_references && self.type_can_hold_reference(&expr_ty) {
+                        self.hold_what_the_matched_reference_holds(&arm.pattern, match_expr);
+                    }
                     if takes_value && !self.speculating {
                         if self.drops_rewriting() {
                             self.name_the_parts_to_drop(&mut arm.pattern, &expr_ty);
@@ -1807,8 +1878,9 @@ impl<'a> TypeChecker<'a> {
                     }
                     self.pop_branch_scope(&arm.body);
                     self.pointer_branches.pop();
-                    every_arm_ends &= self.branch_ends_early(&arm.body);
-                    if !self.branch_ends_early(&arm.body) {
+                    prev_arm_ended_early = self.no_path_reaches_the_end(&arm.body);
+                    every_arm_ends &= prev_arm_ended_early;
+                    if !prev_arm_ended_early {
                         values_after_arms.push(self.consteval.env.clone());
                         let mut before = std::mem::take(&mut self.consteval.constraints);
                         let learned = before.split_off(facts_before);
@@ -1854,6 +1926,28 @@ impl<'a> TypeChecker<'a> {
                     None => match_ty = literal_ty,
                 }
                 self.restore_moved(joined.unwrap_or(marks_before));
+                // The values of an enum or a `bool`. No other type has a list of its values.
+                let cases = if expr_ty == Type::Scalar(ElementType::Bool) {
+                    Some(vec!["true".into(), "false".into()])
+                } else {
+                    self.enum_variants_of(&expr_ty)
+                };
+                if !arms.is_empty() {
+                    // One of the arms always runs: the borrows before the `match` reach the
+                    // code after it only through an arm.
+                    let an_arm_always_runs = has_wildcard
+                        || cases
+                            .as_ref()
+                            .is_some_and(|all| all.iter().all(|v| covered.contains(v)));
+                    self.record_loop_branch_end(prev_arm_ended_early);
+                    let last = self.borrow.next_branch(&borrows_before);
+                    if !prev_arm_ended_early {
+                        arm_borrows.extend(last);
+                    }
+                    if an_arm_always_runs {
+                        self.borrow.restore(HashMap::new());
+                    }
+                }
                 self.borrow.add_back(arm_borrows);
                 // With no `_` arm, the value may match no arm at all.
                 if !has_wildcard || values_after_arms.is_empty() {
@@ -1886,11 +1980,6 @@ impl<'a> TypeChecker<'a> {
                 // fall-through edge would otherwise have no value to carry.
                 if !has_wildcard && !self.speculating {
                     let at = Some(crate::diagnostic::SourceSpan::from_ast_span(match_span));
-                    let cases = if expr_ty == Type::Scalar(ElementType::Bool) {
-                        Some(vec!["true".into(), "false".into()])
-                    } else {
-                        self.enum_variants_of(&expr_ty)
-                    };
                     match cases {
                         Some(all) => {
                             let missing: Vec<String> = all
@@ -2067,6 +2156,7 @@ impl<'a> TypeChecker<'a> {
                     &mut self.borrow.loops_outside_the_closure,
                     self.borrow.loop_exits.len(),
                 );
+                let outer_loop_logs = std::mem::take(&mut self.borrow.loop_logs);
                 self.traffic.closure_depth += 1;
                 self.consteval.comptime_return_is_value = matches!(*b, Expr::ComptimeBlock(_));
                 // The body runs when a call runs it, so it starts with no fact of its parent.
@@ -2088,6 +2178,7 @@ impl<'a> TypeChecker<'a> {
                 self.consteval.comptime_return_is_value = false;
                 self.traffic.closure_depth -= 1;
                 self.borrow.loops_outside_the_closure = outer_loops;
+                self.borrow.loop_logs = outer_loop_logs;
                 self.drops_exit_function();
                 self.consteval.closure_body_depth -= 1;
                 self.consteval.comptime_depth = outer_comptime;
@@ -2721,6 +2812,14 @@ fn is_a_condition(e: &Expr) -> bool {
         Expr::UnaryOp(u) if matches!(u.op, UnaryOp::Not) => is_a_condition(&u.expr),
         _ => false,
     }
+}
+
+/// Whether a value can match no arm of `arms`, so that the code after the `match` runs with no
+/// arm before it. This is so when each arm is a number or a string. The checker refuses a `match`
+/// on a `bool` or an enum that does not cover each case (E3020).
+fn can_match_no_arm(arms: &[crate::syntax::MatchArm]) -> bool {
+    arms.iter()
+        .all(|arm| matches!(&arm.pattern, Pattern::Literal(lit) if bool_literal(lit).is_none()))
 }
 
 /// `true` or `false`, when the literal of a pattern is one of them.
