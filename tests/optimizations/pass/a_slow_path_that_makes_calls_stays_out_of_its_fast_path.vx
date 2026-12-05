@@ -114,7 +114,9 @@ fn use_mix(x : i64) -> i64 {
 }
 
 fn main() -> i32 {
-  let mut pool = Pool { next : 0, end : 0, refills : 0 };
+  let mut pool = Pool {
+    next : 0, end : 0, refills : 0
+  };
   let first = three(&mut pool as *mut Pool);
   let second = three(&mut pool as *mut Pool);
   println!("{} {} {} {}", first, second, pool.refills, use_mix(5));
