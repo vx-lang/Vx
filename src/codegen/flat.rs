@@ -299,7 +299,8 @@ pub(crate) fn returns_through_slot(ty: &Type) -> Option<String> {
         return None;
     }
     let memty = tensor_memref_of_type(ty)?;
-    crate::codegen::generator::returns_through_slot(&memty).then_some(memty)
+    // A `?` is an extent known only when the program runs.
+    (!memty.contains('?')).then_some(memty)
 }
 
 /// The stream position of the instruction whose result buffer can be the return slot itself, so

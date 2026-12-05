@@ -396,8 +396,7 @@ pub(super) fn lower_marked_range_loop<'c>(
             .into(),
         None => start,
     };
-    let slot_ty = Type::parse(gen.context, &format!("memref<{ty}>"))
-        .ok_or_else(|| LowerError::ParseType(format!("memref<{ty}>")))?;
+    let slot_ty = crate::codegen::generator::cell_of(ty);
     let slot_of = |gen: &MeliorGenerator<'c>, value: Value<'c, 'c>, marks: &[&str]| {
         let slot: Value<'c, 'c> = block
             .append_operation(
