@@ -825,15 +825,7 @@ impl<'a> TypeChecker<'a> {
                 // store a reference to what `v` points at.
                 let mut read: Vec<String> = Vec::new();
                 crate::syntax::visit_expr_pruned(other, &mut |e| {
-                    if matches!(
-                        e,
-                        Expr::BinaryOp(_)
-                            | Expr::UnaryOp(_)
-                            | Expr::RelationalOp(_)
-                            | Expr::LogicalOp(_)
-                    ) || (matches!(e, Expr::FunctionCall(_) | Expr::MethodCall(_))
-                        && !self.type_can_hold_reference(&self.check_expr_type_probe(e)))
-                    {
+                    if self.gives_a_value_with_no_reference(e) {
                         return false;
                     }
                     match e {
@@ -906,16 +898,17 @@ impl<'a> TypeChecker<'a> {
     ///   hold no reference
     /// - an `if`, a `match` or an `unsafe` block: the value of each branch, so
     ///   `if c { r } else { s }` gives `r` and `s`
-    /// - a call of a function, a closure or a method: each argument that can hold a reference,
-    ///   so `pick(r, 1)` gives `r`
-    fn collect_passed_on_vars(&self, expr: &Expr, out: &mut Vec<String>) {
-        let mut add_block = |stmts: &[Statement]| {
-            if let Some(Statement::ExprStmt(e)) = stmts.last() {
-                if !e.has_semi {
-                    self.collect_passed_on_vars(&e.expr, out);
-                }
+    /// - a call of a function or a closure: each argument that can hold a reference, so
+    ///   `pick(r, 1)` gives `r`
+    /// - a borrow: `&s` gives `s`. The call of a method of a struct borrows its receiver, so
+    ///   `s.get()` gives `s`
+    pub(crate) fn collect_passed_on_vars(&self, expr: &Expr, out: &mut Vec<String>) {
+        if let Some(values) = crate::syntax::branch_values(expr) {
+            for value in values {
+                self.collect_passed_on_vars(value, out);
             }
-        };
+            return;
+        }
         match expr {
             Expr::Identifier(id) => {
                 if self.type_can_hold_reference(&self.check_expr_type_probe(expr)) {
@@ -930,6 +923,7 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             Expr::Dereference(d) => self.collect_passed_on_vars(&d.expr, out),
+            Expr::Borrow(b) => self.collect_passed_on_vars(&b.expr, out),
             Expr::StructInit(s) => {
                 for (_, f) in &s.fields {
                     if self.type_can_hold_reference(&self.check_expr_type_probe(f)) {
@@ -944,22 +938,6 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
             }
-            Expr::If(i) => {
-                add_block(&i.then_block);
-                if let Some(else_b) = &i.else_block {
-                    add_block(else_b);
-                }
-            }
-            Expr::Match(m) => {
-                for arm in &m.arms {
-                    add_block(&arm.body);
-                }
-            }
-            Expr::UnsafeBlock(u) => {
-                if let Some(ret) = &u.ret {
-                    self.collect_passed_on_vars(ret, out);
-                }
-            }
             Expr::FunctionCall(c) => {
                 for a in &c.args {
                     if self.type_can_hold_reference(&self.check_expr_type_probe(a)) {
@@ -971,30 +949,31 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Whether `e` is an operator, or a call whose result can hold no reference. The value of
+    /// such an expression is a number or the like, so it passes no borrow on.
+    pub(crate) fn gives_a_value_with_no_reference(&self, e: &Expr) -> bool {
+        matches!(
+            e,
+            Expr::BinaryOp(_) | Expr::UnaryOp(_) | Expr::RelationalOp(_) | Expr::LogicalOp(_)
+        ) || (matches!(e, Expr::FunctionCall(_) | Expr::MethodCall(_))
+            && !self.type_can_hold_reference(&self.check_expr_type_probe(e)))
+    }
+
     pub(crate) fn wrapped_mutable_references<'e>(
         &self,
         expr: &'e Expr,
         out: &mut Vec<(&'e Expr, Type)>,
     ) {
         let gives_mut = || self.mutable_reference_target(expr, false).is_some();
-        let block_tail = |stmts: &'e [Statement]| -> Option<&'e Expr> {
-            match stmts.last() {
-                Some(Statement::ExprStmt(e)) if !e.has_semi => Some(&e.expr),
-                _ => None,
-            }
-        };
         let parts: Vec<&Expr> = match expr {
+            Expr::If(_) | Expr::Match(_) | Expr::UnsafeBlock(_) => {
+                crate::syntax::branch_values(expr).unwrap_or_default()
+            }
             Expr::StructInit(s) => s.fields.iter().map(|(_, e)| e).collect(),
             Expr::EnumVariant(v) => v.payload.iter().flatten().collect(),
             Expr::Array(a) => a.elements.iter().collect(),
             Expr::Borrow(b) if b.is_mut => vec![&*b.expr],
             Expr::Dereference(d) => vec![&*d.expr],
-            Expr::If(i) => block_tail(&i.then_block)
-                .into_iter()
-                .chain(i.else_block.as_deref().and_then(block_tail))
-                .collect(),
-            Expr::Match(m) => m.arms.iter().filter_map(|a| block_tail(&a.body)).collect(),
-            Expr::UnsafeBlock(u) => u.ret.as_deref().into_iter().collect(),
             Expr::FunctionCall(c) if gives_mut() => c.args.iter().collect(),
             Expr::MethodCall(c) if gives_mut() => {
                 std::iter::once(&*c.base).chain(c.args.iter()).collect()

@@ -2441,34 +2441,17 @@ impl<'a> TypeChecker<'a> {
             return;
         }
         fn collect_sources(expr: &Expr, out: &mut Vec<String>) {
-            let mut add_block = |stmts: &[Statement]| {
-                if let Some(Statement::ExprStmt(e)) = stmts.last() {
-                    if !e.has_semi {
-                        collect_sources(&e.expr, out);
-                    }
+            if let Some(values) = crate::syntax::branch_values(expr) {
+                for value in values {
+                    collect_sources(value, out);
                 }
-            };
+                return;
+            }
             match expr {
                 Expr::Identifier(id) => out.push(id.name.to_string()),
                 Expr::MemberAccess(_) => {
                     if let Some((root, _)) = TypeChecker::extract_base_and_path(expr) {
                         out.push(root);
-                    }
-                }
-                Expr::If(i) => {
-                    add_block(&i.then_block);
-                    if let Some(else_b) = &i.else_block {
-                        add_block(else_b);
-                    }
-                }
-                Expr::Match(m) => {
-                    for arm in &m.arms {
-                        add_block(&arm.body);
-                    }
-                }
-                Expr::UnsafeBlock(u) => {
-                    if let Some(ret) = &u.ret {
-                        collect_sources(ret, out);
                     }
                 }
                 _ => {}
