@@ -1071,8 +1071,7 @@ impl<'c> LowerToMelior<'c> for AssignStmt {
                 let el_ty = shaped_element(dst_ty)
                     .filter(|_| is_any_memref(dst_ty))
                     .ok_or_else(|| LowerError::from(format!("not a memref: {dst_ty}")))?;
-                let el_ty_str = el_ty.to_string();
-                super::expr::emit_matmul_into(gen, &block, a_val, b_val, dst_val, &el_ty_str)?;
+                super::expr::emit_matmul_into(gen, &block, a_val, b_val, dst_val, el_ty)?;
                 return Ok(Some(block));
             }
         }
