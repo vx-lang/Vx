@@ -747,12 +747,224 @@ impl Default for ConstEvalState {
     }
 }
 
+/// A map that records its writes in a log, so a snapshot keeps only the log length instead of
+/// copying the whole map.
+#[derive(Clone)]
+pub struct TrackedMap<K, V> {
+    map: HashMap<K, V>,
+    /// Each write in order: the key and the value it held before the write.
+    history: Vec<(K, Option<V>)>,
+}
+
+/// The saved state of a [`TrackedMap`]: a log length `base`, and for a snapshot after the first
+/// check of a loop body, the values that check wrote past `base`.
+#[derive(Clone)]
+pub(crate) struct TrackedMapSnapshot<K, V> {
+    base: usize,
+    added: Vec<(K, V)>,
+}
+
+impl<K, V> Default for TrackedMap<K, V> {
+    fn default() -> Self {
+        Self {
+            map: HashMap::new(),
+            history: Vec::new(),
+        }
+    }
+}
+
+impl<K, V> TrackedMap<K, V> {
+    pub fn get<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: std::borrow::Borrow<Q> + Eq + std::hash::Hash,
+        Q: ?Sized + Eq + std::hash::Hash,
+    {
+        self.map.get(key)
+    }
+
+    pub fn insert(&mut self, key: K, value: V)
+    where
+        K: Eq + std::hash::Hash + Clone,
+        V: PartialEq,
+    {
+        if self.map.get(&key).is_some_and(|cur| cur == &value) {
+            return;
+        }
+        let prev = self.map.insert(key.clone(), value);
+        self.history.push((key, prev));
+    }
+
+    pub(crate) fn snapshot(
+        &self,
+        before: Option<&TrackedMapSnapshot<K, V>>,
+    ) -> TrackedMapSnapshot<K, V>
+    where
+        K: Eq + std::hash::Hash + Clone,
+        V: Clone,
+    {
+        match before {
+            None => TrackedMapSnapshot {
+                base: self.history.len(),
+                added: Vec::new(),
+            },
+            Some(before) => {
+                assert!(
+                    before.added.is_empty(),
+                    "a before-loop map snapshot must not hold added entries"
+                );
+                assert!(
+                    self.history.len() >= before.base,
+                    "a tracked map shrank from {} to {} during a loop check",
+                    before.base,
+                    self.history.len()
+                );
+                let mut seen = HashSet::new();
+                let mut added = Vec::new();
+                for (k, _) in &self.history[before.base..] {
+                    if seen.insert(k.clone()) {
+                        let v = self
+                            .map
+                            .get(k)
+                            .expect("a tracked map only removes keys on restore");
+                        added.push((k.clone(), v.clone()));
+                    }
+                }
+                TrackedMapSnapshot {
+                    base: before.base,
+                    added,
+                }
+            }
+        }
+    }
+
+    pub(crate) fn restore(&mut self, snapshot: TrackedMapSnapshot<K, V>)
+    where
+        K: Eq + std::hash::Hash + Clone,
+        V: PartialEq,
+    {
+        assert!(
+            self.history.len() >= snapshot.base,
+            "a tracked map shrank from {} to {} before restore",
+            snapshot.base,
+            self.history.len()
+        );
+        while self.history.len() > snapshot.base {
+            let (k, prev) = self.history.pop().expect("checked above");
+            match prev {
+                Some(v) => {
+                    self.map.insert(k, v);
+                }
+                None => {
+                    self.map.remove(&k);
+                }
+            }
+        }
+        for (k, v) in snapshot.added {
+            self.insert(k, v);
+        }
+    }
+}
+
+/// A set that records its new items in a log, so a snapshot keeps only the log length instead of
+/// copying the whole set.
+#[derive(Clone)]
+pub struct TrackedSet<K> {
+    set: HashSet<K>,
+    history: Vec<K>,
+}
+
+/// The saved state of a [`TrackedSet`]: a log length `base`, and for a snapshot after the first
+/// check of a loop body, the items that check added past `base`.
+#[derive(Clone)]
+pub(crate) struct TrackedSetSnapshot<K> {
+    base: usize,
+    added: Vec<K>,
+}
+
+impl<K> Default for TrackedSet<K> {
+    fn default() -> Self {
+        Self {
+            set: HashSet::new(),
+            history: Vec::new(),
+        }
+    }
+}
+
+impl<K> TrackedSet<K> {
+    pub fn contains<Q>(&self, key: &Q) -> bool
+    where
+        K: std::borrow::Borrow<Q> + Eq + std::hash::Hash,
+        Q: ?Sized + Eq + std::hash::Hash,
+    {
+        self.set.contains(key)
+    }
+
+    pub fn insert(&mut self, key: K) -> bool
+    where
+        K: Eq + std::hash::Hash + Clone,
+    {
+        if self.set.insert(key.clone()) {
+            self.history.push(key);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn snapshot(&self, before: Option<&TrackedSetSnapshot<K>>) -> TrackedSetSnapshot<K>
+    where
+        K: Clone,
+    {
+        match before {
+            None => TrackedSetSnapshot {
+                base: self.history.len(),
+                added: Vec::new(),
+            },
+            Some(before) => {
+                assert!(
+                    before.added.is_empty(),
+                    "a before-loop set snapshot must not hold added entries"
+                );
+                assert!(
+                    self.history.len() >= before.base,
+                    "a tracked set shrank from {} to {} during a loop check",
+                    before.base,
+                    self.history.len()
+                );
+                TrackedSetSnapshot {
+                    base: before.base,
+                    added: self.history[before.base..].to_vec(),
+                }
+            }
+        }
+    }
+
+    pub(crate) fn restore(&mut self, snapshot: TrackedSetSnapshot<K>)
+    where
+        K: Eq + std::hash::Hash + Clone,
+    {
+        assert!(
+            self.history.len() >= snapshot.base,
+            "a tracked set shrank from {} to {} before restore",
+            snapshot.base,
+            self.history.len()
+        );
+        while self.history.len() > snapshot.base {
+            let k = self.history.pop().expect("checked above");
+            self.set.remove(&k);
+        }
+        for k in snapshot.added {
+            self.insert(k);
+        }
+    }
+}
+
 /// Monomorphization: the instantiations produced while checking, and the deduction state that
 /// produces them.
 #[derive(Default, Clone)]
 pub struct MonoState {
     /// Method names for diagnostics, indexed by the names used for generated functions.
-    pub method_display_names: HashMap<Symbol, String>,
+    pub method_display_names: TrackedMap<Symbol, String>,
     /// Concrete instantiations produced during checking, with the hash of the arguments.
     pub functions: Vec<(Function, u64)>,
     /// Structs synthesized during checking (closure environments, instantiated generics).
@@ -771,13 +983,13 @@ pub struct MonoState {
     /// `(param types, return type)`. A closure expression checks to `Struct("Closure_N")`, which
     /// erases the call signature, so unifying it against a `ClosureK<Args.., Ret>` parameter needs
     /// this side table to recover the args/ret and bind the method's generics.
-    pub closure_signatures: HashMap<Symbol, (Vec<Type>, Type)>,
+    pub closure_signatures: TrackedMap<Symbol, (Vec<Type>, Type)>,
     /// The closures that run at most once, by their `Closure_N` struct name, each with a
     /// captured value that its body moves. A call uses up such a closure.
-    pub closures_that_run_once: HashMap<Symbol, Symbol>,
+    pub closures_that_run_once: TrackedMap<Symbol, Symbol>,
     /// The closures whose body changes a value that they capture, by their `Closure_N` struct
     /// name, each with one such value.
-    pub closures_that_change_captures: HashMap<Symbol, Symbol>,
+    pub closures_that_change_captures: TrackedMap<Symbol, Symbol>,
     /// Nesting depth of each open closure literal, innermost last.
     pub closure_depths: Vec<usize>,
     /// Variables each open closure literal captured, innermost last.
@@ -798,19 +1010,19 @@ pub struct MonoState {
     /// checking its own body again, without end.
     pub being_checked: HashSet<Symbol>,
     /// Instances that a `Type::method(..)` call made, such as `f32::from_bits`.
-    pub static_method_instances: HashSet<Symbol>,
+    pub static_method_instances: TrackedSet<Symbol>,
     /// The warnings already given in each generic function's body, keyed by
     /// `TypeChecker::generic_body_key`. Every instance checks the same body, so a later
     /// instance's copy of a warning is dropped.
     pub warnings_given: HashMap<String, HashSet<crate::diagnostic::WarningKey>>,
     /// The return-provenance summary of each checked instance, by its name. In a checked body a
     /// method call is a call by name, so the summary can follow it.
-    pub return_provenances: HashMap<Symbol, crate::hir::provenance::ReturnProvenance>,
+    pub return_provenances: TrackedMap<Symbol, crate::hir::provenance::ReturnProvenance>,
     /// The parameters that each checked instance says `!keeps` for, as bits, by its name.
-    pub not_kept: HashMap<Symbol, u32>,
+    pub not_kept: TrackedMap<Symbol, u32>,
     /// The parameters that each checked instance says `!frees` for, or that the walk of its
     /// body proves, as bits, by its name.
-    pub not_freed: HashMap<Symbol, u32>,
+    pub not_freed: TrackedMap<Symbol, u32>,
 }
 
 /// How deep a chain of generic instantiations the checker will follow before giving up.
