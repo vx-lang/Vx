@@ -413,7 +413,10 @@ fn main() {
         let cxx = env::var("CXX").unwrap_or_else(|_| "clang++".to_string());
         let cxxflags_env =
             env::var("CXXFLAGS").unwrap_or_else(|_| "-O3 -Wno-deprecated-declarations".to_string());
-        let cxxflags: Vec<&str> = cxxflags_env.split_whitespace().collect();
+        // The Metal runtime uses macOS 15 APIs. Without this flag, clang can pick a
+        // newer macOS, and then the library does not load on macOS 15.
+        let mut cxxflags = vec!["-mmacosx-version-min=15.0"];
+        cxxflags.extend(cxxflags_env.split_whitespace());
 
         // Compile the Objective-C++ runtime file for AOT (Static Archive)
         let mut clang_cmd = Command::new(&cxx);
