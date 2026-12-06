@@ -565,6 +565,7 @@ pub unsafe extern "C" fn vx_task_start_at(
     let started = thread::Builder::new()
         .stack_size(TASK_STACK_BYTES)
         .spawn(move || {
+            crate::ffi::wait::this_is_a_task_thread();
             crate::ffi::crash_report::give_this_thread_a_signal_stack();
             let task_env = task_env;
             let mut site = site;
