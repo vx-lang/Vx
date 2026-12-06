@@ -345,7 +345,8 @@ impl MemrefTy {
     }
 }
 
-/// The MLIR type of a field of a struct or an enum. It prints as its MLIR spelling.
+/// An MLIR type that the flat code generator writes: the type of a field, an argument or a
+/// result. It prints as its MLIR spelling.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MlirTy {
     /// A number, such as `i32` or `f32`.
@@ -354,6 +355,10 @@ pub enum MlirTy {
     Ptr,
     /// `vector<4xf32>`.
     Vector { lanes: usize, elem: ScalarTy },
+    /// A tensor, `memref<4xf32>`.
+    Memref(MemrefTy),
+    /// A function, `(i32) -> f32`.
+    Function(Box<FunctionTy>),
     /// The descriptor of a memref of this rank, as the LLVM dialect makes it:
     /// `!llvm.struct<(ptr, ptr, i64, array<R x i64>, array<R x i64>)>`.
     Descriptor(usize),
@@ -367,6 +372,37 @@ impl MlirTy {
     /// Whether the type is an LLVM struct. A memref descriptor is one.
     pub fn is_struct(&self) -> bool {
         matches!(self, Self::Struct(_) | Self::Descriptor(_))
+    }
+}
+
+/// The type of a function: the types of its parameters, and the type of its result or `None`
+/// when it returns nothing. It prints as `(i32, !llvm.ptr) -> f32`, or `(i32) -> ()`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FunctionTy {
+    pub params: Vec<MlirTy>,
+    pub ret: Option<MlirTy>,
+}
+
+impl FunctionTy {
+    /// The parameter types, separated by commas, as a call or a declaration lists them.
+    pub fn params_text(&self) -> String {
+        let params: Vec<String> = self.params.iter().map(ToString::to_string).collect();
+        params.join(", ")
+    }
+
+    /// Whether a parameter or the result is an LLVM struct.
+    pub fn has_struct(&self) -> bool {
+        self.params.iter().chain(&self.ret).any(MlirTy::is_struct)
+    }
+}
+
+impl std::fmt::Display for FunctionTy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "({}) -> ", self.params_text())?;
+        match &self.ret {
+            Some(ret) => write!(f, "{ret}"),
+            None => f.write_str("()"),
+        }
     }
 }
 
@@ -385,6 +421,8 @@ impl std::fmt::Display for MlirTy {
             Self::Scalar(s) => write!(f, "{s}"),
             Self::Ptr => f.write_str("!llvm.ptr"),
             Self::Vector { lanes, elem } => write!(f, "vector<{lanes}x{elem}>"),
+            Self::Memref(m) => write!(f, "{m}"),
+            Self::Function(sig) => write!(f, "{sig}"),
             Self::Descriptor(0) => f.write_str("!llvm.struct<(ptr, ptr, i64)>"),
             Self::Descriptor(r) => write!(
                 f,
@@ -527,6 +565,40 @@ mod tests {
         assert!(!MlirTy::Ptr.is_struct());
         assert!(!MlirTy::Array(2, Box::new(MlirTy::Ptr)).is_struct());
         assert!(!MlirTy::Scalar(ScalarTy::F32).is_struct());
+    }
+
+    #[test]
+    fn a_function_type_prints_as_mlir_spells_it() {
+        let i32_ty = MlirTy::Scalar(ScalarTy::Int(32));
+        let sig = FunctionTy {
+            params: vec![i32_ty.clone(), MlirTy::Ptr],
+            ret: Some(MlirTy::Scalar(ScalarTy::F32)),
+        };
+        assert_eq!(sig.to_string(), "(i32, !llvm.ptr) -> f32");
+        let void = FunctionTy {
+            params: vec![i32_ty],
+            ret: None,
+        };
+        assert_eq!(void.to_string(), "(i32) -> ()");
+        let tensor = MlirTy::Memref(MemrefTy::new(vec![Some(4)], ScalarTy::F32));
+        let takes_a_function = FunctionTy {
+            params: vec![MlirTy::Function(Box::new(void)), tensor],
+            ret: None,
+        };
+        assert_eq!(takes_a_function.params_text(), "(i32) -> (), memref<4xf32>");
+    }
+
+    #[test]
+    fn a_function_with_a_struct_parameter_or_result_has_a_struct() {
+        let pair = MlirTy::Struct(vec![MlirTy::Ptr, MlirTy::Ptr]);
+        let i64_ty = MlirTy::Scalar(ScalarTy::Int(64));
+        let sig = |params: Vec<MlirTy>, ret: Option<MlirTy>| FunctionTy { params, ret };
+        assert!(sig(vec![i64_ty.clone(), pair.clone()], None).has_struct());
+        assert!(sig(vec![i64_ty.clone()], Some(pair)).has_struct());
+        assert!(!sig(vec![i64_ty.clone(), MlirTy::Ptr], Some(i64_ty)).has_struct());
+        // A tensor goes in as a memref, not as the struct of its descriptor.
+        let tensor = MlirTy::Memref(MemrefTy::new(vec![None], ScalarTy::F32));
+        assert!(!sig(vec![tensor], None).has_struct());
     }
 
     #[test]

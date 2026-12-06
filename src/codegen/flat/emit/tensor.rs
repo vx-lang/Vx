@@ -589,12 +589,13 @@ impl FnEmit<'_> {
             .callees
             .get(&callee_gid)
             .ok_or(crate::emitter_gap!())?;
-        let (params, ret) = self
+        let sig = self
             .ctx
             .func_sigs
             .get(&callee_gid)
-            .ok_or(crate::emitter_gap!())?;
-        let (name, params, ret) = (callee.name.clone(), params.join(", "), ret.clone());
+            .ok_or(crate::emitter_gap!())?
+            .clone();
+        let name = callee.name.clone();
         let mut sizes: Vec<String> = Vec::new();
         for (k, d) in shape.iter().enumerate() {
             if d == DYN_DIM {
@@ -623,7 +624,7 @@ impl FnEmit<'_> {
         );
         self.body += &format!("  ^bb0(%tmi{idx}: {el}, %tmo{idx}: {el}):\n");
         self.body += &format!(
-            "    %tmr{idx} = func.call {}({env}, %tmi{idx}) : ({params}) -> {ret}\n",
+            "    %tmr{idx} = func.call {}({env}, %tmi{idx}) : {sig}\n",
             sym_ref(&name)
         );
         self.body += &format!("    linalg.yield %tmr{idx} : {el}\n  }}\n");
@@ -756,12 +757,13 @@ impl FnEmit<'_> {
             .callees
             .get(&callee_gid)
             .ok_or(crate::emitter_gap!())?;
-        let (params, ret) = self
+        let sig = self
             .ctx
             .func_sigs
             .get(&callee_gid)
-            .ok_or(crate::emitter_gap!())?;
-        let (name, params, ret) = (callee.name.clone(), params.join(", "), ret.clone());
+            .ok_or(crate::emitter_gap!())?
+            .clone();
+        let name = callee.name.clone();
         let acc = format!("%tra{idx}");
         self.body += &format!("  {acc} = memref.alloca() : memref<{el}>\n");
         self.body += &format!("  memref.store {init}, {acc}[] : memref<{el}>\n");
@@ -775,7 +777,7 @@ impl FnEmit<'_> {
         );
         self.body += &format!("  ^bb0(%tri{idx}: {el}, %tro{idx}: {el}):\n");
         self.body += &format!(
-            "    %trr{idx} = func.call {}({env}, %tro{idx}, %tri{idx}) : ({params}) -> {ret}\n",
+            "    %trr{idx} = func.call {}({env}, %tro{idx}, %tri{idx}) : {sig}\n",
             sym_ref(&name)
         );
         self.body += &format!("    linalg.yield %trr{idx} : {el}\n  }}\n");
