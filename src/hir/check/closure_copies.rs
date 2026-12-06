@@ -19,6 +19,8 @@ use super::super::*;
 pub(crate) struct ClosureCopy {
     /// The variable that holds the closure.
     closure: String,
+    /// The 1-based scope depth of the variable that holds the closure.
+    closure_depth: usize,
     name: String,
     /// The scope that declares the copied variable.
     depth: usize,
@@ -31,6 +33,7 @@ impl TypeChecker<'_> {
     pub(crate) fn note_closure_copies(
         &mut self,
         closure: String,
+        closure_depth: usize,
         copied: &[String],
         at: &crate::syntax::Span,
     ) {
@@ -38,6 +41,7 @@ impl TypeChecker<'_> {
             if let Some((_, _, depth)) = self.lookup_with_depth(name) {
                 self.closure_copies.push(ClosureCopy {
                     closure: closure.clone(),
+                    closure_depth,
                     name: name.clone(),
                     depth,
                     line: at.line,
@@ -55,7 +59,11 @@ impl TypeChecker<'_> {
             return;
         };
         let Some(c) = self.closure_copies.iter().find(|c| {
-            c.name == name && c.depth == depth && self.borrow.is_variable_used_after(&c.closure)
+            c.name == name
+                && c.depth == depth
+                && self
+                    .borrow
+                    .is_variable_used_after(&c.closure, c.closure_depth)
         }) else {
             return;
         };

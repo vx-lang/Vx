@@ -951,17 +951,18 @@ impl TypeChecker<'_> {
             }
             if take == Take::Copies {
                 // A copied reference keeps what it points at borrowed until the task ends.
-                for (base, _) in self.borrow.borrowed_by(name) {
-                    let base_depth = self.lookup_with_depth(&base).map(|(_, _, d)| d);
-                    if base_depth.is_some_and(|d| d + 1 > tasks_scope_len) && !ended_by_join {
+                for (base, base_depth, _) in self.borrow.borrowed_by(name, var_depth + 1) {
+                    if base_depth > tasks_scope_len && !ended_by_join {
                         self.report_ends_before_task(name, Some(&base), &span);
                     }
                 }
-                self.borrow.copy_borrows(name, &id, tasks_scope_len);
+                self.borrow
+                    .copy_borrows(name, var_depth + 1, &id, tasks_scope_len);
                 // The code around the task must not write the variable until the task ends, so
                 // the copy is always the current value. The variable may end first.
                 self.borrow.record(
                     name,
+                    var_depth + 1,
                     crate::hir::env::BorrowRecord {
                         carried_from: None,
                         is_mut: false,
@@ -981,6 +982,7 @@ impl TypeChecker<'_> {
             }
             self.borrow.record(
                 name,
+                var_depth + 1,
                 crate::hir::env::BorrowRecord {
                     carried_from: None,
                     is_mut: writes,
