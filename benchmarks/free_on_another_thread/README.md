@@ -22,13 +22,15 @@ The program checks the sum of all the numbers, and prints the messages per secon
 
 ```bash
 source config.local
+cargo build --release --bin vxc
 cargo build --release -p vx_std_core
 benchmarks/free_on_another_thread/run.sh target/release/vxc target/release 5 /tmp/frees \
   jemalloc=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2 \
   mimalloc=/usr/lib/x86_64-linux-gnu/libmimalloc.so.2
 ```
 
-On Ubuntu, the packages `libjemalloc2` and `libmimalloc2.0` give these libraries. On macOS, put
+On Ubuntu, the package `libjemalloc2` gives jemalloc. mimalloc is in `libmimalloc2.0`, or in
+`libmimalloc3` on newer releases, where the file is `libmimalloc.so.3`. On macOS, put
 `caffeinate -dims` before the command, and name `.dylib` files.
 
 `run.sh` compiles the program once at `-O2`. It runs it with the C library's `malloc` and with

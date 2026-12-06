@@ -55,11 +55,14 @@ for a in "$@"; do
   allocators+=("$a")
 done
 
+# The program is built in a temporary folder, so the output folder holds only text.
+build=$(mktemp -d "${TMPDIR:-/tmp}/free_on_another_thread.XXXXXX")
+trap 'rm -rf "$build"' EXIT
 libdir=$(llvm-config --libdir)
 suffix=$([ "$(uname)" = Darwin ] && echo dylib || echo so)
 linux_flags=$([ "$(uname)" = Linux ] && echo "-Wl,--allow-shlib-undefined" || true)
-"$vxc" -O2 "$here/messages.vx" --action emit-obj -o "$out/messages.o" > "$out/logs/compile.txt" 2>&1
-clang "$out/messages.o" -o "$out/messages" -Wl,-rpath,"$libdir" -Wl,-rpath,"$runtime" \
+"$vxc" -O2 "$here/messages.vx" --action emit-obj -o "$build/messages.o" > "$out/logs/compile.txt" 2>&1
+clang "$build/messages.o" -o "$build/messages" -Wl,-rpath,"$libdir" -Wl,-rpath,"$runtime" \
   "$libdir/libmlir_c_runner_utils.$suffix" "$libdir/libmlir_runner_utils.$suffix" \
   "$runtime/libvx_std_core.$suffix" $linux_flags -lm
 
@@ -79,7 +82,7 @@ run_one() {
     runtime_env=("VX_TASK_RUNTIME=shared")
   fi
   env "${preload[@]}" "${runtime_env[@]}" MODE="$mode" TASKS="$tasks" MESSAGES="$messages" \
-    NODES="$nodes" "$out/messages"
+    NODES="$nodes" "$build/messages"
 }
 
 {
