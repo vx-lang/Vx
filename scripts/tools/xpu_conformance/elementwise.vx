@@ -16,11 +16,11 @@
 // the two lines covers every declared type -- including i4, u4 and bool, whose
 // four-bit and one-bit elements no hand-built descriptor can address.
 //
-// The runner (scripts/tools/vx_xpu_conformance.sh) also drives the first eleven
-// types one at a time through the dispatch ABI, element by element.
+// The runner (scripts/tools/vx_xpu_conformance.sh) also drives every type one
+// at a time through the dispatch ABI, element by element.
 //
 // The regions are in this order, and the runner pairs the dispatch order with
-// it: f32 f16 i8 u8 i16 u16 i32 u32 i64 u64 i4 u4 bool.
+// it: f32 f16 i8 u8 i16 u16 i32 u32 i64 u64 i4 u4 bool bf16.
 
 Memory CPU_DRAM {}
 Memory DEV_HBM {
@@ -558,6 +558,46 @@ fn main() -> i32 {
     }
   }
   print(sum12);
+  print!(" ");
+
+  let mut a13 = unsafe { Tensor<bf16, [32, 32]>::uninit() };
+  let mut b13 = unsafe { Tensor<bf16, [32, 32]>::uninit() };
+  let mut c13 = unsafe { Tensor<bf16, [32, 32]>::uninit() };
+  let mut o13 = unsafe { Tensor<bf16, [32, 32]>::uninit() };
+  for i in 0..32 {
+    for j in 0..32 {
+      a13[i][j] = ((i + j) % 4) as bf16;
+      b13[i][j] = 2 as bf16;
+      c13[i][j] = 1 as bf16;
+      o13[i][j] = 0 as bf16;
+    }
+  }
+  let ga13 = transfer(a13, Memory::DEV_HBM);
+  let gb13 = transfer(b13, Memory::DEV_HBM);
+  let gc13 = transfer(c13, Memory::DEV_HBM);
+  let mut go13 = transfer(o13, Memory::DEV_HBM);
+  spawn on(Topology::Dev) {
+    for i in 0..32 {
+      let ar = ga13[i];
+      let br = gb13[i];
+      let cr = gc13[i];
+      let mut orow = go13[i];
+      for j in 0..32 {
+        orow[j] = ar[j] * br[j] + cr[j];
+      }
+    }
+  }
+  let back13 = transfer(go13, Memory::CPU_DRAM);
+
+  // The whole result as a single exact integer, so one printed number covers
+  // every element of this type's tensor.
+  let mut sum13 = 0;
+  for i in 0..32 {
+    for j in 0..32 {
+      sum13 = sum13 + (back13[i][j] as i32);
+    }
+  }
+  print(sum13);
   print!(" ");
 
   return 0;
