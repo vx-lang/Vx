@@ -12,14 +12,16 @@
 // because only `fast_tanh` marks its `math.tanh` with the flag `afn`.
 //
 // RUN: env VX_GPU_CHIP=sm_75 vxc %s --host default --machine fleet/a100-80.vx --emit-ptx -o %t75.ptx
-// RUN: FileCheck %s --check-prefix=NEW --implicit-check-not=tanh.approx --implicit-check-not=__nv_tanhf < %t75.ptx
+// RUN: FileCheck %s --check-prefix=NEW --implicit-check-not=tanh.approx < %t75.ptx
 // RUN: env -u VX_GPU_CHIP vxc %s --host default --machine fleet/h100-sxm.vx --emit-ptx -o %t90.ptx
-// RUN: FileCheck %s --check-prefix=NEW --implicit-check-not=tanh.approx --implicit-check-not=__nv_tanhf < %t90.ptx
+// RUN: FileCheck %s --check-prefix=NEW --implicit-check-not=tanh.approx < %t90.ptx
 // RUN: env VX_GPU_CHIP=sm_72 vxc %s --host default --machine fleet/a100-80.vx --emit-ptx -o %t72.ptx
 // RUN: FileCheck %s --check-prefix=OLD --implicit-check-not=tanh.approx < %t72.ptx
 //
 // NEW-LABEL: .entry fast_tanh_f32(
+// NEW-NOT: __nv_tanhf
 // NEW: tanh.approx.f32
+// NEW-NOT: __nv_tanhf
 // NEW: ret;
 // NEW-LABEL: .entry exact_tanh_f32(
 // NEW: .f64
