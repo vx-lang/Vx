@@ -79,18 +79,6 @@ impl std::fmt::Display for VectorTy {
     }
 }
 
-/// The float element type an MLIR spelling names. Floats only.
-pub fn float_elem_of_mlir(spelling: &str) -> Option<ElementType> {
-    use ElementType::*;
-    Some(match spelling {
-        "f16" => F16,
-        "f32" => F32,
-        "f64" => F64,
-        "bf16" => BF16,
-        _ => return None,
-    })
-}
-
 /// A scalar MLIR type. An MLIR integer has no sign, so `u32` and `i32` are both `i32`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScalarTy {
