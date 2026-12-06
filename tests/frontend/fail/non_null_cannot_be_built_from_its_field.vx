@@ -12,7 +12,7 @@
 import core::ptr;
 
 fn main() -> i32 {
-  // CHECK: Error[E8014] at {{.*}}.vx:[[@LINE+1]]:15: this struct literal builds a `NonNull`. `NonNull` has an invariant, so only code in `ptr.vx` can build it from its fields{{$}}
+  // CHECK: Error[E8014] at {{.*}}.vx:[[@LINE+1]]:15: this struct literal builds the type `NonNull`. `NonNull` has an invariant, so only code in `ptr.vx` can build it from its fields{{$}}
   let mut n = NonNull<f32> {
     ptr : null_mut<f32>()
   };

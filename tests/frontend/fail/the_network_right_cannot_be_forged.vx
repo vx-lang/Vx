@@ -37,6 +37,6 @@ fn main() -> i32 {
 }
 
 // CHECK: Error[E3066] at {{.*}}.vx:20:1: `impl Copy for Network` is in `the_network_right_cannot_be_forged.vx`, and `net.vx` declares `Network`
-// CHECK: Error[E8014] at {{.*}}.vx:23:10: this struct literal builds a `Network`. `Network` has an invariant, so only code in `net.vx` can build it
+// CHECK: Error[E8014] at {{.*}}.vx:23:10: this struct literal builds the type `Network`. `Network` has an invariant, so only code in `net.vx` can build it
 // CHECK: Error[E5005] at {{.*}}.vx:27:19: `network_of_the_program` is `pkg` in `net.vx`, so only the package `std` can call it
 // CHECK: Error[E3010] at {{.*}}.vx:31:17: Function 'TcpStream::connect' expects 2 arguments, got 1

@@ -30,5 +30,5 @@ fn main() -> i32 {
 }
 
 // CHECK: Error[E3066] at {{.*}}.vx:18:1: `impl Copy for Processes` is in `the_process_right_cannot_be_forged.vx`, and `process.vx` declares `Processes`
-// CHECK: Error[E8014] at {{.*}}.vx:21:10: this struct literal builds a `Processes`. `Processes` has an invariant, so only code in `process.vx` can build it
+// CHECK: Error[E8014] at {{.*}}.vx:21:10: this struct literal builds the type `Processes`. `Processes` has an invariant, so only code in `process.vx` can build it
 // CHECK: Error[E5005] at {{.*}}.vx:25:19: `processes_of_the_program` is `pkg` in `process.vx`, so only the package `std` can call it

@@ -258,7 +258,7 @@ folder. <code>File::open</code> takes <code>&amp;Files</code>, and
 
 <p>The compiler rejects that struct literal:</p>
 
-<pre><code>Error[E8014] at forge_files.vx:6:15: this struct literal builds a `Files`.
+<pre><code>Error[E8014] at forge_files.vx:6:15: this struct literal builds the type `Files`.
 `Files` has an invariant, so only code in `fs.vx` can build it from its fields</code></pre>
 
 <p><code>unsafe</code> code can always forge a value by reading from any address. Rust has the same

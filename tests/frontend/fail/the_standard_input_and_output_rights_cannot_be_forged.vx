@@ -31,5 +31,5 @@ fn main() -> i32 {
 }
 
 // CHECK: Error[E3066] at {{.*}}.vx:19:1: `impl Copy for Stdin` is in `the_standard_input_and_output_rights_cannot_be_forged.vx`, and `io.vx` declares `Stdin`
-// CHECK: Error[E8014] at {{.*}}.vx:22:10: this struct literal builds a `Stdout`. `Stdout` has an invariant, so only code in `io.vx` can build it
+// CHECK: Error[E8014] at {{.*}}.vx:22:10: this struct literal builds the type `Stdout`. `Stdout` has an invariant, so only code in `io.vx` can build it
 // CHECK: Error[E5005] at {{.*}}.vx:26:19: `stderr_of_the_program` is `pkg` in `io.vx`, so only the package `std` can call it
