@@ -29,7 +29,7 @@ extern {
   pub fn vx_string_try_as_c_str(ptr : *mut i8) -> *const i8;
   /// The Rust core behind `String::free_c_str`. It releases what `vx_string_as_c_str` or
   /// `vx_string_try_as_c_str` returned.
-  pub fn vx_string_free_c_str(ptr : *const i8) -> i32;
+  pub fn vx_string_free_c_str(ptr : *const i8) -> void;
   /// The Rust core behind `String::drop`.
   pub fn vx_string_drop(ptr : *mut i8) -> i32;
   /// A string of `len` NUL bytes, for `to_string` to overwrite with digits.
@@ -100,6 +100,9 @@ impl String {
   /// `String::free_c_str` when you no longer use it. A copy that you do not release stays
   /// allocated until the program ends. The copy does not change when the string changes or
   /// drops, so it stays valid until you release it.
+  ///
+  /// A C string ends at its first NUL byte, so a string that holds a NUL byte has no copy.
+  /// For such a string, the Rust core panics, and the program stops.
   pub fn as_c_str(self : &String) -> *const i8 {
     return unsafe { vx_string_as_c_str(self.ptr) };
   }
@@ -109,7 +112,7 @@ impl String {
   /// Unsafe because nothing here checks that `c_str` came from `as_c_str`, or that it is not
   /// released yet. After this call, do not read through `c_str`.
   pub unsafe fn free_c_str(c_str : *const i8) -> void {
-    let _released = unsafe { vx_string_free_c_str(c_str) };
+    unsafe { vx_string_free_c_str(c_str) };
   }
 }
 

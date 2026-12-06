@@ -131,7 +131,7 @@ impl CPath {
 impl Drop for CPath {
   /// Release the copy.
   fn drop(self : &mut CPath) -> void {
-    let _freed = unsafe { vx_string_free_c_str(self.ptr) };
+    unsafe { vx_string_free_c_str(self.ptr) };
   }
 }
 

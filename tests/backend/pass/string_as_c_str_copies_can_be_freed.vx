@@ -8,6 +8,10 @@
 // `String::as_c_str` returns a copy that the caller owns, and `String::free_c_str` releases
 // it. A copy stays valid after its string drops, until the caller releases it.
 //
+// The checks show that `main` calls `free_c_str` on each copy, and that `free_c_str` calls
+// `vx_string_free_c_str`. They do not show that the memory is released, because no RUN line
+// runs a leak checker.
+//
 // RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s
 // RUN: vxc %s --action emit-mlir --legacy-codegen 2>&1 | FileCheck %s
 // RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --check-prefix=FREES
@@ -33,7 +37,7 @@ fn main() -> i32 {
     unsafe { s.push_c_str("0123456789") };
     i = i + 1;
   }
-  // Each copy is released with `free_c_str`.
+  // Each copy goes to `free_c_str`.
   let mut n = 0;
   let mut nines = 0;
   while n < 1000 {
