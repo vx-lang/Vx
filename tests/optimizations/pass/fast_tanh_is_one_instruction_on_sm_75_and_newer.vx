@@ -8,7 +8,8 @@
 // On an NVIDIA GPU of `sm_75` or newer, `fast_tanh` on `f32` is the one PTX instruction
 // `tanh.approx.f32`. An `sm_72` GPU has no such instruction, so there it calls libdevice's
 // `__nv_tanhf`, which linking libdevice replaces with `ex2.approx` and more. The exact `tanh` and
-// `fast_tanh` on `f64` do not change on any chip.
+// `fast_tanh` on `f64` do not change on any chip. Neither does a `math.tanh` in an `mlir!` block,
+// because only `fast_tanh` marks its `math.tanh` with the flag `afn`.
 //
 // RUN: env VX_GPU_CHIP=sm_75 vxc %s --host default --machine fleet/a100-80.vx --emit-ptx -o %t75.ptx
 // RUN: FileCheck %s --check-prefix=NEW --implicit-check-not=tanh.approx --implicit-check-not=__nv_tanhf < %t75.ptx
@@ -25,6 +26,9 @@
 // NEW: ret;
 // NEW-LABEL: .entry fast_tanh_f64(
 // NEW: {{__nv_tanh,|(add|mul|fma)\.rn\.f64}}
+// NEW-LABEL: .entry mlir_tanh_f32(
+// NEW: {{__nv_tanhf|ex2.approx}}
+// NEW: ret;
 //
 // OLD-LABEL: .entry fast_tanh_f32(
 // OLD: {{__nv_tanhf|ex2.approx}}
@@ -34,6 +38,9 @@
 // OLD: ret;
 // OLD-LABEL: .entry fast_tanh_f64(
 // OLD: {{__nv_tanh,|(add|mul|fma)\.rn\.f64}}
+// OLD-LABEL: .entry mlir_tanh_f32(
+// OLD: {{__nv_tanhf|ex2.approx}}
+// OLD: ret;
 
 import core::num;
 
@@ -64,6 +71,27 @@ pub fn fast_tanh_f64(out : &mut Tensor<f64, [256], Memory::HBM>, x : &Tensor<f64
     for b in 0..1 across blocks {
       for l in 0..256 across lanes {
         out[l] = x[l].fast_tanh();
+      }
+    }
+  }
+  return;
+}
+
+// A `math.tanh` that a program writes itself has no `afn` flag, so it stays exact.
+fn tanh_by_hand(a : f32) on Topology::Any -> f32
+ensures writes_only()
+{
+  return unsafe { mlir!( inputs : (%a = a : f32), returns : f32, dialects : ["math"], ensures : [writes_only()]) {
+      %r = math.tanh %a : f32
+      macro.yield %r : f32
+    } };
+}
+
+pub fn mlir_tanh_f32(out : &mut Tensor<f32, [256], Memory::HBM>, x : &Tensor<f32, [256], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for b in 0..1 across blocks {
+      for l in 0..256 across lanes {
+        out[l] = tanh_by_hand(x[l]);
       }
     }
   }

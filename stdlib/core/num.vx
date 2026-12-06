@@ -1847,12 +1847,14 @@ macro_rules stamp_float {
 
       /// The hyperbolic tangent, by the target's own `tanh`, as `fast_exp` is to `exp`. On an
       /// NVIDIA GPU of `sm_75` or newer, for `f32` it is the instruction `tanh.approx.f32`,
-      /// with a relative error of at most 2^-11.
+      /// with a relative error of at most 2^-11. The flag `afn` marks it as approximate. It is
+      /// in `unsafe`, because the checker of `mlir!` blocks refuses every `fastmath` flag, but
+      /// `afn` cannot give poison.
       pub fn fast_tanh(self : $t) -> $t {
-        return mlir!( inputs : (%a = self : $t), returns : $t, dialects : ["math"]) {
-          %r = math.tanh %a : $t
-          macro.yield %r : $t
-        };
+        return unsafe { mlir!( inputs : (%a = self : $t), returns : $t, dialects : ["math"]) {
+            %r = math.tanh %a fastmath<afn> : $t
+            macro.yield %r : $t
+          } };
       }
 
 

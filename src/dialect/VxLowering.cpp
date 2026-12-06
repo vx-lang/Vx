@@ -608,33 +608,33 @@ static StringRef libmSymbolBehind(StringRef callee, ModuleOp module) {
 // means the generated wrapper can be called whatever it likes.
 //
 // Bounded, so a recursive wrapper cannot spin here.
-static StringRef mathOpBehind(StringRef callee, ModuleOp module) {
+static Operation *mathOpBehind(StringRef callee, ModuleOp module) {
   StringRef name = callee;
   for (int depth = 0; depth < 4; ++depth) {
     auto fn = module.lookupSymbol<func::FuncOp>(name);
     if (!fn || fn.isExternal())
-      return StringRef();
+      return nullptr;
     Region &body = fn.getBody();
     if (!body.hasOneBlock())
-      return StringRef();
+      return nullptr;
     Block &blk = body.front();
     auto ops = blk.without_terminator();
     if (!llvm::hasSingleElement(ops))
-      return StringRef();
+      return nullptr;
     Operation *inner = &*ops.begin();
     auto ret = dyn_cast<func::ReturnOp>(blk.getTerminator());
     if (!ret || ret->getOperands() != inner->getResults())
-      return StringRef();
+      return nullptr;
     if (inner->getOperands() != ValueRange(blk.getArguments()))
-      return StringRef();
+      return nullptr;
     if (auto innerCall = dyn_cast<func::CallOp>(inner)) {
       name = innerCall.getCallee();
       continue;
     }
-    StringRef opName = inner->getName().getStringRef();
-    return opName.starts_with("math.") ? opName : StringRef();
+    return inner->getName().getStringRef().starts_with("math.") ? inner
+                                                                : nullptr;
   }
-  return StringRef();
+  return nullptr;
 }
 
 // Rewrite host libm calls in an outlined kernel to `math` ops.
@@ -645,8 +645,14 @@ static void useDeviceMathIn(Region &kernel, ModuleOp module,
   for (func::CallOp call : calls) {
     StringRef libm = libmSymbolBehind(call.getCallee(), module);
     StringRef mathName = libm.empty() ? StringRef() : mathOpForLibm(libm);
-    if (mathName.empty())
-      mathName = mathOpBehind(call.getCallee(), module);
+    // The op behind a wrapper keeps its attributes, such as the `afn` flag of
+    // `fast_tanh`.
+    Operation *behind = nullptr;
+    if (mathName.empty()) {
+      behind = mathOpBehind(call.getCallee(), module);
+      if (behind)
+        mathName = behind->getName().getStringRef();
+    }
     if (mathName.empty())
       continue;
     OpBuilder::InsertionGuard guard(rewriter);
@@ -654,6 +660,8 @@ static void useDeviceMathIn(Region &kernel, ModuleOp module,
     OperationState state(call.getLoc(), mathName);
     state.addOperands(call.getOperands());
     state.addTypes(call.getResultTypes());
+    if (behind)
+      state.addAttributes(behind->getAttrs());
     Operation *mathOp = rewriter.create(state);
     rewriter.replaceOp(call, mathOp->getResults());
   }
@@ -11267,16 +11275,19 @@ static DeviceImage deviceImageOf(gpu::GPUModuleOp gpuModule,
     }
   }
 
-  // `fast_tanh` is `math.tanh`, the target's own tanh, which promises only an
-  // approximate result. The exact `tanh` is Vx code and has no `math.tanh`. On
-  // `sm_75` and newer, an `f32` one becomes the single instruction
-  // `tanh.approx.f32`, which NVPTX selects for `llvm.tanh` with `afn`. An older
-  // chip has no such instruction, so it keeps libdevice's `__nv_tanhf`. NVPTX
-  // cannot select `llvm.tanh` without `afn` or for a type other than `f32`.
+  // `fast_tanh` is a `math.tanh` with the fast-math flag `afn`, which allows an
+  // approximate result. A `math.tanh` without `afn`, such as one a program
+  // writes in an `mlir!` block, stays exact. On `sm_75` and newer, an `f32`
+  // one with `afn` becomes the single instruction `tanh.approx.f32`, which
+  // NVPTX selects for `llvm.tanh` with `afn`. An older chip has no such
+  // instruction, so it keeps libdevice's `__nv_tanhf`. NVPTX cannot select
+  // `llvm.tanh` without `afn` or for a type other than `f32`.
   if (chipNumber(attach.chip) >= 75) {
     SmallVector<math::TanhOp> tanhs;
     device->walk([&](math::TanhOp op) {
-      if (op.getOperand().getType().isF32())
+      if (op.getOperand().getType().isF32() &&
+          arith::bitEnumContainsAll(op.getFastmath(),
+                                    arith::FastMathFlags::afn))
         tanhs.push_back(op);
     });
     for (math::TanhOp op : tanhs) {

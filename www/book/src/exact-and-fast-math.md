@@ -47,18 +47,21 @@ This program computes the GELU of 1024 numbers in two kernels, one with `tanh` a
 {{#include ../../../tests/optimizations/pass/book_gpu_exact_and_fast_tanh.vx:program}}
 ```
 
-It prints:
+On a CPU, it prints:
 
 ```text
 gelu(1) = 0.841192
 the two kernels differ by less than 0.002: true
+they differ by less than 1e-6: true
 ```
 
 The GPU code of `gelu_exact` has `f64` instructions, and the GPU code of `gelu_fast` has none. The
 error of `tanh.approx.f32` is at most 0.0005, and the size of `0.5 * v` is at most 2 here, so the
-two kernels differ by at most 0.001 on a GPU. On an A100, the GELU kernel of llm.c ran about 1.25
-times as fast with `fast_tanh` as with `tanh`. That number came from the code before `fast_tanh`
-used `tanh.approx.f32`.
+two kernels differ by at most 0.001 on a GPU. So on a GPU of `sm_75` or newer, the last line can
+print `false`.
+
+`fast_tanh` uses `tanh.approx.f32` because it is marked with the fast-math flag `afn`. A
+`math.tanh` that you write yourself in an `mlir!` block has no such flag, so it stays exact.
 
 ## Which one to use
 
