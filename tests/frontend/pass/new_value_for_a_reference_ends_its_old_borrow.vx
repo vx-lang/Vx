@@ -166,6 +166,55 @@ fn break_in_else_of_if_true() -> i32 {
   return *r + x;
 }
 
+fn unreachable_break_in_if_branch(c : bool) -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let mut r = &x;
+  loop {
+    if c {
+      r = &y;
+      break;
+      r = &x;
+      break;
+    }
+    r = &y;
+    break;
+  }
+  x = 5;
+  return *r + x;
+}
+
+fn unreachable_break_after_return(early : bool) -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let mut r = &x;
+  loop {
+    if early {
+      return 0;
+      break;
+    }
+    r = &y;
+    break;
+  }
+  x = 5;
+  return *r + x;
+}
+
+fn hidden_variable_after_dead_assignment_in_for_loop() -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let mut r = &y;
+  for _ in 0..1 {
+    if false {
+      r = &x;
+    }
+    let x = 0;
+    let _ = x;
+  }
+  x = 5;
+  return *r + x;
+}
+
 fn main() -> i32 {
   print(reference() + struct_holding_a_reference());
   print(reassign_before_each_break(true));
@@ -174,5 +223,7 @@ fn main() -> i32 {
   print(replace_a_copied_reference() + replace_a_reference_to_a_reference());
   print(unreachable_break() + while_true_replaces_the_reference());
   print(break_in_if_false_branch() + break_in_else_of_if_true());
+  print(unreachable_break_in_if_branch(true) + unreachable_break_after_return(false));
+  print(hidden_variable_after_dead_assignment_in_for_loop());
   return 0;
 }

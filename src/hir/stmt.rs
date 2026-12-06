@@ -300,7 +300,7 @@ impl<'a> TypeChecker<'a> {
         let carried_root = (!is_function_body).then(|| self.borrow.block_count() - 1);
         if let Some(root) = carried_root {
             let seeds = self.carried_borrow_seeds(body, root);
-            self.borrow.seed_carried(seeds);
+            self.borrow.seed_carried(root, seeds);
         }
         self.drops_enter_block(body, None);
 
@@ -1898,7 +1898,7 @@ impl<'a> TypeChecker<'a> {
         }
         let end = self.branch_end(body);
         let exits = self.borrow.loop_exits.pop().expect("pushed by the loop");
-        let borrows = exits.borrows_after(self.borrow.block_count(), can_exhaust_iterable);
+        let borrows = exits.borrows_after(can_exhaust_iterable);
         let changed_in_loop = std::mem::replace(&mut self.changed_vars, exits.changed_before);
         self.changed_vars.extend(changed_in_loop.iter().cloned());
         self.check_tasks_in_loop(outer_depth, &changed_in_loop, span);

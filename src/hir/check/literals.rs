@@ -936,6 +936,9 @@ impl<'a> TypeChecker<'a> {
                             self.reborrow_mut_variable(id.name.as_ref(), &holder);
                         }
                         if let Some(holder) = self.current_assignment_target.clone() {
+                            // `self.scopes.len()` is the borrow depth of a new `let` binding, and
+                            // is provisional for an assignment until `note_stored` lowers it to
+                            // `borrow_holder_depth(&holder)`.
                             self.hold_borrows_of_a_field_read(
                                 &holder,
                                 f_expr,

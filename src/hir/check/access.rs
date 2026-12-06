@@ -2608,6 +2608,8 @@ impl<'a> TypeChecker<'a> {
         self.scopes.iter().filter(|s| s.contains_key(name)).count() == 1
     }
 
+    /// The 0-based index of the innermost scope that declares `name`, or one past the current
+    /// scope when `name` is no longer in scope.
     pub(crate) fn scope_depth_of(&self, name: &str) -> usize {
         self.scopes
             .iter()
@@ -2615,6 +2617,8 @@ impl<'a> TypeChecker<'a> {
             .unwrap_or(self.current_scope_depth() + 1)
     }
 
+    /// The 1-based borrow scope depth of `holder` (`scope_depth_of(holder) + 1`), matching the
+    /// open-scope count stored in `BorrowRecord::scope_depth`.
     pub(crate) fn borrow_holder_depth(&self, holder: &str) -> usize {
         self.scope_depth_of(holder) + 1
     }
