@@ -2442,8 +2442,8 @@ fn get_optimization_pipeline(
         // `vx-to-llvm` expands a lane matmul on the CPU, which converts fp8 tiles to f32.
         passes.push("vx-expand-narrow-floats".to_string());
         passes.push("arith-expand{include-bf16=true}".to_string());
-        // No pass from here on merges blocks, except in a function with a linalg or a vector
-        // op. See `ExpandStridedMetadataPass` in src/dialect/VxLowering.cpp.
+        // No pass from here on merges blocks, except in a function with a vector op. See
+        // `ExpandStridedMetadataPass` in src/dialect/VxLowering.cpp.
         passes.push(LINALG_TO_LOOPS.to_string());
         passes.push("func.func(lower-affine)".to_string());
         passes.push("convert-scf-to-cf".to_string());
