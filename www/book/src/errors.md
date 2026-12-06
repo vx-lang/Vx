@@ -201,6 +201,7 @@ Backtrace:
 - The first line gives the type of crash: `Segmentation Fault`, `Bus Error` or `Stack Overflow`.
 - The report reads the call stack, but it does not change it. So it also works after a stack
   overflow.
+- The report does not call `malloc`. So it also works after a crash inside `malloc`.
 - The first crash stops the program. When another task crashes at the same time, that task prints
   no report.
 - The report gets the names of the functions from `llvm-symbolizer`. When the tool is not on the
