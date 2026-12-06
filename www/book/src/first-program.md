@@ -63,7 +63,8 @@ can copy to another machine:
 
 Without `-o`, the program takes the name of the source without its extension: `hello.vx` gives
 `hello`. To link Vx code into a program in another language, write an object file with `-c`
-instead (see [unsafe and FFI](unsafe-and-ffi.md)).
+instead. [Linking an object file into an executable](linking.md) shows how to link it, and
+[unsafe and FFI](unsafe-and-ffi.md) shows how to call it.
 
 `vxc --help` lists the other actions — `--emit-mlir` and `--emit-llvm` are the two you will reach
 for most when you want to see what the compiler did with your code.

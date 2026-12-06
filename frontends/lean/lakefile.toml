@@ -1,0 +1,30 @@
+#===- lakefile.toml - Vx Lean frontend --------------------------*- TOML -*-===#
+#
+# Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+# See LICENSE for license information.
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+#
+#===------------------------------------------------------------------------===#
+name = "vxlc"
+defaultTargets = ["vxlc", "vxlc-fixture", "vxlc-syntax-samples"]
+
+# The translator from Lean to Vx.
+[[lean_lib]]
+name = "Vxlc"
+
+# vxlc Main.lean -o main, and vxlc --emit-vx Main.lean -o <dir>.
+[[lean_exe]]
+name = "vxlc"
+root = "Main"
+
+# Builds a program from a syntax tree written by hand, for the tests of the printer and of the
+# build. It goes away when vxlc translates Lean code.
+[[lean_exe]]
+name = "vxlc-fixture"
+root = "FixtureMain"
+
+# Writes a Vx file that uses every constructor of the syntax tree. tests/syntax_check.py checks
+# that vxc parses it.
+[[lean_exe]]
+name = "vxlc-syntax-samples"
+root = "SyntaxSamplesMain"

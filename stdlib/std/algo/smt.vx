@@ -23,6 +23,9 @@
 //   name `x` fixes `x` to true, and `(not x)` fixes it to false. Only the first such conjunct of a
 //   name fixes it. A fixed name has the bits of its constant, and the conjunct that fixed it adds
 //   no clause.
+// - A conjunct `(= x t)` or `(= t x)` of Ints, with a name `x`, *defines* `x` as `t` when no
+//   conjunct before it defined `x`, and `t` does not mention `x`, also through the definitions of
+//   the names in `t`. `(= x t)` tries `x` first. The conjunct that defines a name adds no clause.
 // - Each other conjunct, in order, adds one clause: the literals of its disjuncts, after their
 //   gates. `(or a b)` has the disjuncts of `a` and then of `b`, and `(=> a b)` those of `(not a)`
 //   and then of `b`. `(not (not a))` has those of `a`, and `(not (and a b))` those of `(not a)`
@@ -43,7 +46,9 @@
 //   that it picks. A `mod` or `div` by 0 stays.
 // - Each Int term is a linear sum of integer variables plus a constant, made from its arguments
 //   left to right. A sum has no term with the coefficient 0, and its variables are in order.
-//   An Int name gets a new variable when the translation first meets it. The integer variables
+//   An Int name gets a new variable when the translation first meets it. A defined name has no
+//   variable: its sum is the sum of its term, made when the translation first meets the name. The
+//   integer variables
 //   and the rows of the simplex are its variables, from 0, in the order they are made.
 // - `(mod t k)` and `(div t k)` with the same `k` and the same sum `t` share the variables `q`
 //   and `r` of `t == k*q + r`, new when first met, `q` first. For a `k` that is not 0, four unit
@@ -233,6 +238,11 @@ struct Session {
   memo : Vec<i32>,
   // For each name: the term of the constant that fixes it, FIXED_TRUE, FIXED_FALSE, or -1.
   fixed : Vec<i32>,
+  // For each Int name: the term that defines it, or -1. `mentions` marks each term that it visited
+  // with `seen_mark` in `seen`.
+  def_of : Vec<i32>,
+  seen : Vec<i32>,
+  seen_mark : i32,
   // The conjuncts of the last `check-sat`, whether each fixes a name, and the literals of the
   // clause being made. Each `check-sat` reuses them.
   conjuncts : Vec<i32>,
@@ -526,6 +536,9 @@ impl Session {
       bits : Vec<i32>::new(),
       memo : Vec<i32>::new(),
       fixed : Vec<i32>::new(),
+      def_of : Vec<i32>::new(),
+      seen : Vec<i32>::new(),
+      seen_mark : 0,
       conjuncts : Vec<i32>::new(),
       fixes : Vec<bool>::new(),
       lits : Vec<i32>::new(),
@@ -2160,13 +2173,15 @@ impl Session {
       self.add_conjuncts(assertion);
     }
     self.fixed.clear();
+    self.def_of.clear();
     for _n in 0..self.name_term.len() {
       self.fixed.push(-1);
+      self.def_of.push(-1);
     }
     self.fixes.clear();
     for i in 0..self.conjuncts.len() {
       let c = self.conjuncts.get(i);
-      let f = self.try_fix(c);
+      let f = self.try_fix(c) || self.try_define(c);
       self.fixes.push(f);
     }
     let _true_var = self.sat.new_var();
@@ -2595,6 +2610,8 @@ impl Session {
     if k == T_NUM {
       let c = self.num(t);
       s = self.const_sum(c);
+    } else if k == T_NAME && self.definition(t) >= 0 {
+      s = self.linear(self.definition(t));
     } else if k == T_NAME {
       let n = self.param(t, 0);
       let mut v = self.name_var.get(n);
@@ -2949,15 +2966,7 @@ impl Session {
   // answer, even when the simplex gives a product a wrong value. A term that this does not
   // compute, such as a bit-vector, or a `div` or `mod` by 0, makes the answer false.
   fn names_are_an_answer(self : &mut Session) -> bool {
-    self.eval_done.clear();
-    self.eval_ints.clear();
-    self.eval_bools.clear();
-    for _t in 0..(self.nodes.len() / NODE) {
-      self.eval_done.push(false);
-      self.eval_ints.push(BigInt::zero());
-      self.eval_bools.push(false);
-    }
-    self.eval_failed = false;
+    self.start_eval();
     self.lia_model_ok = true;
     let mut holds = true;
     for i in 0..self.conjuncts.len() {
@@ -2971,7 +2980,21 @@ impl Session {
     return holds;
   }
 
-  // The value of the Int term `t` for `names_are_an_answer`.
+  // Forgets the values of the last evaluation.
+  fn start_eval(self : &mut Session) -> void {
+    self.eval_done.clear();
+    self.eval_ints.clear();
+    self.eval_bools.clear();
+    for _t in 0..(self.nodes.len() / NODE) {
+      self.eval_done.push(false);
+      self.eval_ints.push(BigInt::zero());
+      self.eval_bools.push(false);
+    }
+    self.eval_failed = false;
+  }
+
+  // The value of the Int term `t` with the values of the names, for `names_are_an_answer` and
+  // `get-value`. A defined name has the value of its term.
   fn eval_int(self : &mut Session, t : i32) -> BigInt {
     if self.eval_done.get(t) {
       return self.eval_ints.get_ref(t).clone();
@@ -2980,6 +3003,8 @@ impl Session {
     let mut v = BigInt::zero();
     if k == T_NUM {
       v = self.num(t);
+    } else if k == T_NAME && self.definition(t) >= 0 {
+      v = self.eval_int(self.definition(t));
     } else if k == T_NAME {
       v = self.int_value(t);
     } else if k == T_ADD {
@@ -3563,6 +3588,66 @@ impl Session {
     return false;
   }
 
+  // Whether conjunct `t` defines an Int name, by the rules at the top of this file.
+  fn try_define(self : &mut Session, t : i32) -> bool {
+    if self.kind(t) != T_EQ || self.width(self.arg(t, 0)) != INT {
+      return false;
+    }
+    let a = self.arg(t, 0);
+    let b = self.arg(t, 1);
+    return self.define(a, b) || self.define(b, a);
+  }
+
+  // Defines the name of term `name` as the term `t`, when `name` is a name with no definition yet
+  // and `t` does not mention it.
+  fn define(self : &mut Session, name : i32, t : i32) -> bool {
+    if self.kind(name) != T_NAME {
+      return false;
+    }
+    let n = self.param(name, 0);
+    if self.def_of.get(n) != -1 || self.mentions(t, n) {
+      return false;
+    }
+    self.def_of.set(n, t);
+    return true;
+  }
+
+  // The term that defines the name of term `t`, or -1.
+  fn definition(self : &Session, t : i32) -> i32 {
+    let n = self.param(t, 0);
+    if n < self.def_of.len() {
+      return self.def_of.get(n);
+    }
+    return -1;
+  }
+
+  // Whether term `t` mentions the name `n`, also through the definitions of the names in it.
+  fn mentions(self : &mut Session, t : i32, n : i32) -> bool {
+    while self.seen.len() < self.nodes.len() / NODE {
+      self.seen.push(0);
+    }
+    self.seen_mark += 1;
+    return self.mentions_from(t, n);
+  }
+
+  fn mentions_from(self : &mut Session, t : i32, n : i32) -> bool {
+    if self.seen.get(t) == self.seen_mark {
+      return false;
+    }
+    self.seen.set(t, self.seen_mark);
+    if self.kind(t) == T_NAME {
+      let m = self.param(t, 0);
+      return m == n || (self.def_of.get(m) >= 0 && self.mentions_from(self.def_of.get(m), n));
+    }
+    for i in 0..3 {
+      let a = self.arg(t, i);
+      if a >= 0 && self.mentions_from(a, n) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   // Bit `i` of the constant `f` that fixes a name: a term, FIXED_TRUE or FIXED_FALSE.
   fn fixed_bit(self : &Session, f : i32, i : i32) -> bool {
     if f == FIXED_TRUE {
@@ -3577,8 +3662,10 @@ impl Session {
     return self.const_bits.get(self.param(f, 0) + i) == 1i8;
   }
 
-  // Writes `((name value) ...)` for the names `terms`, with the values of the last `sat`.
-  fn write_values(self : &Session, terms : &Vec<i32>, out : &mut Vec<u8>) -> void {
+  // Writes `((name value) ...)` for the names `terms`, with the values of the last `sat`. A defined
+  // name has the value of its term.
+  fn write_values(self : &mut Session, terms : &Vec<i32>, out : &mut Vec<u8>) -> void {
+    self.start_eval();
     out.push(40u8);
     for i in 0..terms.len() {
       let t = terms.get(i);
@@ -3607,7 +3694,7 @@ impl Session {
       out.push(32u8);
       let w = self.width(t);
       if w == INT {
-        let v = self.int_value(t);
+        let v = self.eval_int(t);
         if v.is_negative() {
           put(out, "(- ");
           put_string(out, &v.negate().to_string());
