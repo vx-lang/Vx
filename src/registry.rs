@@ -520,13 +520,19 @@ impl ImmutableGlobalRegistry {
         // `toposort` returns an error if a cycle exists in a directed graph.
         if let Err(cycle_err) = toposort(&graph, None) {
             let cyclic_type_id = graph[cycle_err.node_id()];
+            // The same words as E3076, so a normal compile and a parallel compile agree.
             if let Some(cyclic_def) = layouts.get(&cyclic_type_id) {
                 return Err(format!(
-                    "Infinite-sized recursive layout detected in struct '{}'. Recursive fields must be wrapped in a Box or Pointer.",
+                    "Error[E3076]: `{0}` holds itself by value, so its size is infinite. Hold \
+                     the value through a pointer, for example `Box<{0}>`",
                     cyclic_def.name
                 ));
             }
-            return Err("Infinite-sized recursive layout detected.".to_string());
+            return Err(
+                "Error[E3076]: a type holds itself by value, so its size is infinite. Hold the \
+                 value through a pointer, for example a `Box`"
+                    .to_string(),
+            );
         }
 
         let layout_by_base_name = LayoutNameIndex::build(&layouts);
@@ -984,11 +990,7 @@ mod tests {
         let result = ImmutableGlobalRegistry::build_and_validate(vec![a, b]);
         assert!(result.is_err());
         let err = result.unwrap_err();
-        assert!(
-            err.contains("Infinite-sized recursive layout"),
-            "Got: {}",
-            err
-        );
+        assert!(err.contains("holds itself by value"), "Got: {}", err);
     }
 
     #[test]
@@ -999,7 +1001,7 @@ mod tests {
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert!(
-            err.contains("Infinite-sized recursive layout detected in struct 'SelfRef'"),
+            err.contains("`SelfRef` holds itself by value"),
             "Got: {}",
             err
         );

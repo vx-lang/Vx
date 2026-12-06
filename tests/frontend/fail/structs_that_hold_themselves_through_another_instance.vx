@@ -1,0 +1,30 @@
+//===- structs_that_hold_themselves_through_another_instance.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A struct can hold itself through an instance with other arguments: `List<T>` holds
+// `Option<List<i32>>`, and `List<i32>` holds it again. A chain of instances that grows
+// forever, such as `G<Option<T>>` inside `G<T>`, has no finite size either.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+// RUN: not vxc -j 2 %s 2>&1 | FileCheck %s
+// CHECK: Error[E3076] at {{.*}}structs_that_hold_themselves_through_another_instance.vx:{{[0-9]+}}:8: `List<T>` holds itself by value, so its size is infinite: field `tail` of `List<T>` holds `Option<List<i32>>`, variant `Some` of `Option<List<i32>>` holds `List<i32>`. Hold the value through a pointer, for example `Box<List<T>>`
+// CHECK: Error[E3076] at {{.*}}structs_that_hold_themselves_through_another_instance.vx:{{[0-9]+}}:8: `G<T>` holds itself by value
+
+import core::option;
+
+struct List<T> {
+  head: T,
+  tail: Option<List<i32>>
+}
+
+struct G<T> {
+  x: G<Option<T>>
+}
+
+fn main() -> i32 {
+  return 0;
+}

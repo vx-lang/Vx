@@ -104,11 +104,12 @@ impl TypeChecker<'_> {
         seen: &mut HashSet<String>,
         depth: usize,
     ) -> bool {
-        // A generic struct can name a larger instance of itself in a field, such as
-        // `G<Option<T>>`, without a cycle of names. Such a chain is not followed to its end.
-        if depth > 64 {
-            return false;
-        }
+        // A path holds each declaration at most once: a second instance of one declaration
+        // closes the chain below. So the depth cannot pass the number of declared types.
+        assert!(
+            depth <= self.env.structs.len() + self.env.enums.len() + 1,
+            "the sized-type walk did not end"
+        );
         let (name, args): (&crate::symbol::Symbol, &[Type]) = match ty {
             Type::Struct(name, _) | Type::Enum(name, _) => (name, &[]),
             Type::GenericInstance(base, args) => match base.as_ref() {
@@ -125,7 +126,12 @@ impl TypeChecker<'_> {
             _ => return false,
         };
         let written = ty.to_string();
-        if depth > 0 && written == target {
+        // A chain closes when it reaches an instance of a declaration already on the path:
+        // the same instance, such as `List<i32>` inside `Option<List<i32>>`, or a larger
+        // one, such as `G<Option<T>>` inside `G<T>`, which holds a larger one again,
+        // without end. Distinct declarations can nest by value to any depth.
+        let base = base_name(name);
+        if depth > 0 && (written == target || chain.iter().any(|s| base_name(&s.owner) == base)) {
             return true;
         }
         if !seen.insert(written) {

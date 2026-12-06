@@ -159,7 +159,7 @@ impl TypeChecker<'_> {
             let wide = |ty: &crate::syntax::Type| matches!(ty, crate::syntax::Type::Scalar(e) if e.int_bits() == Some(256));
             for (name, ty) in ext.params.iter().filter(|(_, ty)| wide(ty)) {
                 self.errors.error_with_code(
-                    crate::diagnostic::DiagnosticCode::E3076,
+                    crate::diagnostic::DiagnosticCode::E3075,
                     format!(
                         "parameter `{name}` of the C function `{}` is `{ty}`, and this compiler \
                          cannot pass a 256-bit integer to C. Pass a pointer to it",
@@ -170,7 +170,7 @@ impl TypeChecker<'_> {
             }
             if wide(&ext.return_type) {
                 self.errors.error_with_code(
-                    crate::diagnostic::DiagnosticCode::E3076,
+                    crate::diagnostic::DiagnosticCode::E3075,
                     format!(
                         "the C function `{}` returns `{}`, and this compiler cannot get a 256-bit \
                          integer from C. Return it through a pointer",
