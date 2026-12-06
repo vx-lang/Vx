@@ -12,7 +12,8 @@
 // `/` and `%`: -7 by 2 gives -4 and 1, where `/` and `%` give -3 and -1. The smallest
 // value by -1 is the one division that overflows. The checked forms give nothing there,
 // and the wrapping forms give the smallest value and 0. The smallest value by -2 and the
-// largest value by -1 must still give an answer, so a test of only one operand fails.
+// largest value by -1 must still give an answer. So a check that looks at only one operand
+// fails these cases.
 // The smallest value is also used as a divisor. A zero divisor gives nothing in the
 // checked forms.
 //
