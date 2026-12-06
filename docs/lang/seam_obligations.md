@@ -40,6 +40,7 @@ Two contract forms are extracted automatically, in priority order:
 1. **Value contract** — when the compiler knows two numbers, the obligation compares
    them, and a violation yields a value-level counterexample. The two numbers come
    from two different places:
+
    - the **producer's** number is the premise. It is the whole-number literal in the
      `let` that declares the buffer, as in `let a : Tensor<i32, []> = 0;`. A float
      literal such as `42.0` is a whole number too, when the element type holds it
@@ -50,6 +51,7 @@ Two contract forms are extracted automatically, in priority order:
    A synchronizing transfer keeps the producer's number. The obligation holds only
    when the two numbers are equal. A relaxed transfer can give the consumer any
    number, so the obligation does not hold.
+
 1. **Visibility contract** — when the compiler does not know both numbers (e.g. a
    call gives the buffer its value), the obligation falls back to the coarsest sound
    abstraction: the buffer must be *definite* (not `TOP`) after the transfer. This
