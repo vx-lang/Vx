@@ -359,6 +359,10 @@ jobs:
       - name: Build
         run: cargo build --release --workspace --verbose
 
+      # Programs with contracts, such as the socket tests, need the solver library.
+      - name: Build the solver library
+        run: scripts/build_solver_library.sh target/release/vxc
+
       # Each test of tasks again, under other orders of its tasks: 3 seeds on each run, and 20
       # on every 10th run. "1 passed" fails the step if the test was renamed or did not run.
       - name: Run the tests of tasks under many schedules
