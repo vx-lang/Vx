@@ -55,8 +55,10 @@ The script writes these files into the output folder:
 
 Compare the allocators in one row: the same runtime, mode and task count. A row with `same` and a
 row with `cross` do different work on each thread, so their speeds do not compare directly. If
-glibc falls behind the others only in the `cross` rows, Vx programs have the problem of the post.
+glibc falls behind the others in the `cross` rows, Vx programs have the problem of the post. The
+`same` rows show the cost of the allocator when one thread allocates and frees each block.
 
 ## Results
 
-None yet.
+- [results/2026-12-06-m8id.4xlarge](results/2026-12-06-m8id.4xlarge/README.md): glibc, glibc with
+  a larger cache, jemalloc and mimalloc on an AWS m8id.4xlarge with Ubuntu 26.04.
