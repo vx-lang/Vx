@@ -211,6 +211,26 @@ fn mlir_input_reaches_memory(ty: &str) -> bool {
     ty.contains("memref") || ty.contains("tensor<") || ty.contains("ptr") || ty.starts_with('!')
 }
 
+/// The `mlir!` blocks in `body` that sit inside `unsafe { }`, where the compiler does not check
+/// the operations a block names. The pointers identify the parsed expressions, so a later walk of
+/// the same body can ask whether the block it is looking at is one of these.
+pub(crate) fn mlir_blocks_inside_unsafe(body: &[Statement]) -> HashSet<*const InlineMlirExpr> {
+    let mut inside = HashSet::new();
+    crate::syntax::visit_exprs(body, &mut |e| {
+        let Expr::UnsafeBlock(b) = e else { return };
+        let mut collect = |e: &Expr| {
+            if let Expr::InlineMlir(m) = e {
+                inside.insert(m as *const InlineMlirExpr);
+            }
+        };
+        crate::syntax::visit_exprs(&b.stmts, &mut collect);
+        if let Some(ret) = &b.ret {
+            crate::syntax::visit_expr(ret, &mut collect);
+        }
+    });
+    inside
+}
+
 /// Whether an `mlir!` block cannot write memory that a caller sees: it names no clobber, takes
 /// no value that reaches memory and yields none. The program has no globals, so such a block can
 /// only compute values. The body-purity walk and the `writes_only()` contract both use this rule,
