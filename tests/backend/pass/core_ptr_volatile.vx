@@ -8,9 +8,9 @@
 // The volatile loads and stores of `core::ptr`, for `u32` and `u64`, with LLVM's optimizer on.
 //
 // `main` writes 1 and then 2 to one address with `write_volatile_u32`. Both stores must stay,
-// as two stores to a device register must. As a control, a plain `write` of 3 and then 7 to the
-// next address keeps only the store of 7, so the optimizer did run. `main` also reads one `u64`
-// twice with `read_volatile_u64`. Both loads must stay.
+// because the optimizer never removes a volatile store. As a control, a plain `write` of 3 and
+// then 7 to the next address keeps only the store of 7, so the optimizer did run. `main` also
+// reads one `u64` twice with `read_volatile_u64`. Both loads must stay.
 //
 // RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 // RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
@@ -30,8 +30,10 @@ import core::ptr;
 import std::alloc;
 
 fn main() -> i32 {
-  let p : *mut u32 = alloc(8, 8);
-  let q : *mut u64 = alloc(16, 8);
+  let p_bytes = alloc(8, 8);
+  let q_bytes = alloc(16, 8);
+  let p : *mut u32 = p_bytes;
+  let q : *mut u64 = q_bytes;
   unsafe {
     write_volatile_u32(p, 1u32);
     write_volatile_u32(p, 2u32);
@@ -42,6 +44,8 @@ fn main() -> i32 {
     write_volatile_u64(q, 4294967301u64);
     write(add_mut(q, 1usize), read_volatile_u64(q as *const u64));
     println!("u64: {} {}", read_volatile_u64(q as *const u64), read(add(q as *const u64, 1usize)));
+    dealloc(p_bytes, 8);
+    dealloc(q_bytes, 8);
   }
   return 0;
 }
