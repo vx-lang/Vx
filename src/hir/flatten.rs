@@ -3067,6 +3067,10 @@ impl<'r> Lowerer<'r> {
                 self.infer_ast_block_in(&iff.then_block, locals)
                     .or_else(|| self.infer_ast_block_in(iff.else_block.as_deref()?, locals))
             }
+            // A value match: the type of an arm's trailing expression, using the
+            // names the arm's pattern and lets bind. A name those bind again must
+            // not take the type of an outer variable of the same name.
+            Expr::Match(m) => self.infer_ast_type_match(m, locals),
             Expr::AsCast(c) => Some(c.target_ty.clone()),
             // `&e` has a borrow type over `e`'s type (`&x` where `x : i32` -> `&i32`), so an
             // unannotated `let r = &x` types `r` as `&i32` and a later `*r` recovers `i32`. (#230)
@@ -3114,6 +3118,100 @@ impl<'r> Lowerer<'r> {
                     }
                 }),
             _ => None,
+        }
+    }
+
+    /// The type of a match: the first arm whose trailing value has a type.
+    /// Each arm's pattern binds its names first, so a payload name does not
+    /// take the type of an outer variable of the same name.
+    fn infer_ast_type_match(
+        &self,
+        m: &crate::syntax::MatchExpr,
+        locals: &mut InferLocals,
+    ) -> Option<Type> {
+        let subj_ast = self.infer_ast_type_in(&m.expr, locals);
+        for arm in &m.arms {
+            let mark = locals.mark();
+            self.infer_bind_pattern_ast(
+                &arm.pattern,
+                m.binds_references,
+                subj_ast.as_ref(),
+                locals,
+            );
+            let ty = self.infer_ast_block_in(&arm.body, locals);
+            locals.truncate(mark);
+            if ty.is_some() {
+                return ty;
+            }
+        }
+        None
+    }
+
+    /// Bind the names of a match arm's pattern in `locals`. A name with no type
+    /// still hides an outer variable, as `push_unknown_pattern_bindings` does.
+    fn infer_bind_pattern_ast(
+        &self,
+        pattern: &crate::syntax::Pattern,
+        binds_references: bool,
+        subj_ast: Option<&Type>,
+        locals: &mut InferLocals,
+    ) {
+        match pattern {
+            crate::syntax::Pattern::Wildcard
+            | crate::syntax::Pattern::Literal(_)
+            | crate::syntax::Pattern::EnumVariant(_, _, None) => {}
+            crate::syntax::Pattern::Identifier(n) => {
+                locals.push(n.clone(), None, subj_ast.cloned());
+            }
+            crate::syntax::Pattern::EnumVariant(pattern_en, variant, Some(pats)) => {
+                let enum_ty = subj_ast
+                    .cloned()
+                    .unwrap_or_else(|| Type::Enum(pattern_en.to_string().into(), None));
+                let payload_types: Option<Vec<Type>> = (|| {
+                    let (name, mut args) = nominal_name_and_args(deref_to_pointee(&enum_ty))?;
+                    if args.is_empty() {
+                        args = parse_struct_instance(name.as_ref()).1;
+                    }
+                    let data = self.registry.enum_data.get(base_name(name.as_ref()))?;
+                    let (_, payload) = data
+                        .variants
+                        .iter()
+                        .find(|(n, _)| n.as_ref() == variant.as_ref())?;
+                    Some(
+                        payload
+                            .iter()
+                            .map(|p| substitute_generics(p, &data.generics, &args))
+                            .collect(),
+                    )
+                })();
+                for (idx, pat) in pats.iter().enumerate() {
+                    let crate::syntax::Pattern::Identifier(n) = pat else {
+                        push_unknown_pattern_bindings(pat, locals);
+                        continue;
+                    };
+                    let raw_ast = payload_types.as_ref().and_then(|ps| ps.get(idx)).cloned();
+                    let payload_ast = if binds_references {
+                        let (mem_space, is_mut, region_id) = match subj_ast {
+                            Some(Type::Borrow {
+                                mem_space,
+                                is_mut,
+                                region_id,
+                                ..
+                            }) => (mem_space.clone(), *is_mut, *region_id),
+                            _ => (None, false, 0),
+                        };
+                        raw_ast.map(|inner| Type::Borrow {
+                            inner: Box::new(inner),
+                            mem_space,
+                            is_mut,
+                            region_id,
+                        })
+                    } else {
+                        raw_ast
+                    };
+                    locals.push(n.clone(), None, payload_ast);
+                }
+            }
         }
     }
 
