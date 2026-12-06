@@ -2482,6 +2482,42 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Whether `value`, in `target = value`, is an `if` that reads `target` only to keep it, as
+    /// in `r = if c { v } else { r }`. A branch that does not keep `target` can then use what
+    /// `target` borrowed, because `target` gets a new value there. `held` has the borrows of
+    /// `target`. The condition runs while `target` can still keep them, so it must not name a
+    /// variable that `target` borrowed.
+    fn only_keeps_the_target_in_a_branch(
+        value: &Expr,
+        target: &str,
+        held: &[(crate::symbol::Symbol, crate::hir::env::BorrowRecord)],
+    ) -> bool {
+        let Expr::If(i) = value else {
+            return false;
+        };
+        let Some(else_block) = &i.else_block else {
+            return false;
+        };
+        let is_target = |e: &Expr| matches!(e, Expr::Identifier(id) if id.name.as_ref() == target);
+        let mut condition_is_apart = true;
+        crate::syntax::visit_expr(&i.cond, &mut |e| {
+            if let Expr::Identifier(id) = e {
+                condition_is_apart &=
+                    id.name.as_ref() != target && !held.iter().any(|(base, _)| *base == id.name);
+            }
+        });
+        let keeps_or_does_not_read = |block: &[Statement]| {
+            let keeps =
+                matches!(block, [Statement::ExprStmt(s)] if !s.has_semi && is_target(&s.expr));
+            let mut reads = false;
+            crate::syntax::visit_exprs(block, &mut |e| reads |= is_target(e));
+            keeps || !reads
+        };
+        condition_is_apart
+            && keeps_or_does_not_read(&i.then_block)
+            && keeps_or_does_not_read(else_block)
+    }
+
     /// Refuse writing to a variable, or a field or element of it, while a `&` borrow of that
     /// part is still used afterwards (E4009): the borrow would see the value change under it.
     /// A live `&mut` borrow is already refused as a use of the variable (E4002).
@@ -2667,33 +2703,41 @@ impl<'a> TypeChecker<'a> {
         self.restore_moved(moved_before);
         // `r = v` gives `r` a new value, so the borrows `r` held end, unless `v` reads `r`. A
         // reference that a call stored through a parameter `r` stays where the caller can read it.
+        let mut kept_in_a_branch = Vec::new();
         if let (None, Expr::Identifier(id)) = (op, &*lhs) {
             let mut reads_target = false;
             crate::syntax::visit_expr(rhs, &mut |e| {
                 reads_target |= matches!(e, Expr::Identifier(i) if i.name == id.name);
             });
             let held_until_return = self.borrow.held_until_return.contains(id.name.as_ref());
-            if !reads_target && !held_until_return && !self.speculating {
-                // An outer variable that `r` hides keeps its borrows. The `let` of `r` moved
-                // them to the depth of that variable.
-                let hidden_depth = self
-                    .scopes
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .filter(|(_, s)| s.contains_key(&id.name))
-                    .nth(1)
-                    .map(|(i, _)| i + 1);
-                let held: Vec<_> = self
-                    .borrow
-                    .snapshot()
-                    .into_iter()
-                    .flat_map(|(base, records)| records.into_iter().map(move |r| (base.clone(), r)))
-                    .filter(|(_, r)| {
-                        r.borrower_name.as_deref() == Some(id.name.as_ref())
-                            && hidden_depth.is_none_or(|d| r.scope_depth > d)
-                    })
-                    .collect();
+            // An outer variable that `r` hides keeps its borrows. The `let` of `r` moved
+            // them to the depth of that variable.
+            let hidden_depth = self
+                .scopes
+                .iter()
+                .enumerate()
+                .rev()
+                .filter(|(_, s)| s.contains_key(&id.name))
+                .nth(1)
+                .map(|(i, _)| i + 1);
+            let held: Vec<_> = self
+                .borrow
+                .snapshot()
+                .into_iter()
+                .flat_map(|(base, records)| records.into_iter().map(move |r| (base.clone(), r)))
+                .filter(|(_, r)| {
+                    r.borrower_name.as_deref() == Some(id.name.as_ref())
+                        && hidden_depth.is_none_or(|d| r.scope_depth > d)
+                })
+                .collect();
+            if reads_target
+                && !held_until_return
+                && !self.speculating
+                && Self::only_keeps_the_target_in_a_branch(rhs, id.name.as_ref(), &held)
+            {
+                self.borrow.forget(&held);
+                kept_in_a_branch = held;
+            } else if !reads_target && !held_until_return && !self.speculating {
                 self.borrow.forget(&held);
                 self.record_loop_kill_holder(id.name.as_ref());
                 // A hidden variable of the same name keeps its borrows after the statement.
@@ -2724,6 +2768,7 @@ impl<'a> TypeChecker<'a> {
                 .collect();
             self.borrow.note_stored(stored);
         }
+        self.borrow.add_back(kept_in_a_branch);
         // `*r = &mut y`, with `r` bound to `&mut x`: `r` reaches the borrows `x` now holds.
         if let (Some(var), Expr::Dereference(d)) = (self.store_target_var_of(lhs), &*lhs) {
             if let Expr::Identifier(r) = &*d.expr {
