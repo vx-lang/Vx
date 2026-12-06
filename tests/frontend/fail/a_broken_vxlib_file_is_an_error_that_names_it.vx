@@ -1,0 +1,37 @@
+//===- a_broken_vxlib_file_is_an_error_that_names_it.vx ---------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// vxc reads `d/lib.vxlib` in place of `d/lib.vx` when both exist. A `.vxlib` that is empty, cut
+// short, from another compiler version, or plain text is an error that names the file.
+// The last RUN line uses the whole file, which loads and runs. Only the default code generator
+// links a `.vxlib`, so that line says `# flat-codegen`.
+//
+// RUN: rm -rf %t.d && mkdir -p %t.d/d
+// RUN: printf 'pub fn one() -> i32 {\n  return 1;\n}\n' > %t.d/d/lib.vx
+// RUN: vxc %t.d/d/lib.vx --emit-interface -o %t.d/whole.vxlib
+// RUN: : > %t.d/d/lib.vxlib
+// RUN: not vxc --package d=%t.d/d %s --action print-ast 2>&1 | FileCheck %s --check-prefix=EMPTY
+// RUN: head -c 40 %t.d/whole.vxlib > %t.d/d/lib.vxlib
+// RUN: not vxc --package d=%t.d/d %s --action print-ast 2>&1 | FileCheck %s --check-prefix=CUT
+// RUN: { head -c 12 %t.d/whole.vxlib; printf 'XXXXXXXX'; tail -c +21 %t.d/whole.vxlib; } > %t.d/d/lib.vxlib
+// RUN: not vxc --package d=%t.d/d %s --action print-ast 2>&1 | FileCheck %s --check-prefix=VERSION
+// RUN: printf 'this is not a module interface' > %t.d/d/lib.vxlib
+// RUN: not vxc --package d=%t.d/d %s --action print-ast 2>&1 | FileCheck %s --check-prefix=TEXT
+// RUN: cp %t.d/whole.vxlib %t.d/d/lib.vxlib
+// RUN: not vxc --package d=%t.d/d %s --run 2>&1 | FileCheck %s --check-prefix=WHOLE # flat-codegen
+
+import d::lib;
+
+fn main() -> i32 {
+  return one() + 41;
+}
+
+// EMPTY: {{.*}}/d/lib.vxlib is not a valid module interface: the file has 0 bytes, and its header alone needs 8. Remove the file, or write it again with `vxc --emit-interface`
+// CUT: {{.*}}/d/lib.vxlib is not a valid module interface: unexpected end of buffer (need {{[0-9]+}} at {{[0-9]+}}). Remove the file, or write it again with `vxc --emit-interface`
+// VERSION: {{.*}}/d/lib.vxlib is not a valid module interface: format version mismatch (stale or incompatible artifact). Remove the file, or write it again with `vxc --emit-interface`
+// TEXT: {{.*}}/d/lib.vxlib is not a valid module interface: the file is too short for the {{[0-9]+}} types that it counts. Remove the file, or write it again with `vxc --emit-interface`
+// WHOLE: Program exited with non-zero code: 42

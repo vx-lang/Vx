@@ -1,0 +1,53 @@
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// The prover proves contracts on `u256` and `i256` values, also with numbers above the largest
+// `u128`. It knows that `+` and `*` wrap at 2^256.
+// CHECK: func.func @main
+
+fn add_one(x : u256) -> u256
+requires x < 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+ensures return == x + 1 && return > x {
+  return x + 1;
+}
+
+fn above_u128(x : u256) -> u256
+requires x > 340282366920938463463374607431768211455
+requires x < 1000000000000000000000000000000000000000000000000000000000000000000000000000
+ensures return > 340282366920938463463374607431768211456 {
+  return x + 1;
+}
+
+fn largest_plus_one_wraps_to_zero(x : u256) -> u256
+requires x == 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+ensures return == 0 {
+  return x + 1;
+}
+
+fn smallest_times_minus_one_wraps(x : i256) -> i256
+requires x == -57896044618658097711785492504343953926634992332820282019728792003956564819968
+ensures return == x {
+  return x * -1;
+}
+
+fn widen(x : u128) -> u256
+ensures return == x && return < 340282366920938463463374607431768211456 {
+  return x as u256;
+}
+
+fn remainder_is_below_the_divisor(x : u256) -> u256
+ensures return < 10 {
+  return x % 10;
+}
+
+fn main() -> i32 {
+  let a = add_one(5u256);
+  let b = above_u128(340282366920938463463374607431768211457u256);
+  let c = largest_plus_one_wraps_to_zero(0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffu256);
+  let d = smallest_times_minus_one_wraps(-57896044618658097711785492504343953926634992332820282019728792003956564819968i256);
+  let e = widen(7u128);
+  let f = remainder_is_below_the_divisor(b);
+  if a + b + c + e + f == 0u256 && d == 0i256 {
+    return 1;
+  }
+  return 0;
+}

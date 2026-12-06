@@ -3,7 +3,8 @@
 A function can fail to give an answer. A search can find nothing, and a parse can meet a bad
 character. Vx has no exceptions. A function that can fail says so in its return type, with
 `Option` or `Result`. This chapter shows how to make these values, how to read them, and how to
-pass an error up to the caller. It also shows what a `panic` does, and why it does not unwind.
+pass an error up to the caller. It also shows what a `panic` and a crash do, and why they do not
+unwind.
 
 Each program in this chapter is also a test of the compiler. You can find it under
 `tests/backend/pass/` with the name that its section gives.
@@ -182,6 +183,29 @@ Other languages catch a panic for these jobs. Vx does them in a different way:
   this yet. [Vx#4573](https://github.com/vx-lang/Vx/issues/4573) proposes a panic hook.
 - A Vx library that C code calls must not stop the C program. Return an error code, and do not
   panic. A panic stops the C program too.
+
+## A crash prints a backtrace
+
+A bad memory access in `unsafe` code, or a function that calls itself with no end, crashes the
+program. A crash is like a panic: it does not unwind, and no drop runs. The program prints a report
+and stops with an error status. This report comes from a function that fills the stack:
+
+```text
+Caught SIGSEGV: Stack Overflow!
+Backtrace:
+#0 0x00006199ac5d1189 in down at ??:0:0
+#1 0x00006199ac5d11a5 in down at ??:0:0
+#2 0x00006199ac5d11a5 in down at ??:0:0
+```
+
+- The first line gives the type of crash: `Segmentation Fault`, `Bus Error` or `Stack Overflow`.
+- The report reads the call stack, but it does not change it. So it also works after a stack
+  overflow.
+- The first crash stops the program. When another task crashes at the same time, that task prints
+  no report.
+- The report gets the names of the functions from `llvm-symbolizer`. When the tool is not on the
+  `PATH`, set `LLVM_SYMBOLIZER_PATH` to its path. An empty `LLVM_SYMBOLIZER_PATH` turns it off.
+- On macOS, a crash stops the program with no report for now.
 
 ## More methods
 

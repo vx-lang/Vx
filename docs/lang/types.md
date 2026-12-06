@@ -475,8 +475,8 @@ fn main() -> i32 {
 
 Vx provides a comprehensive set of primitive types:
 
-- **Signed Integers**: `i4`, `i8`, `i16`, `i32`, `i64`, `i128`
-- **Unsigned Integers**: `u4`, `u8`, `u16`, `u32`, `u64`, `u128`
+- **Signed Integers**: `i4`, `i8`, `i16`, `i32`, `i64`, `i128`, `i256`
+- **Unsigned Integers**: `u4`, `u8`, `u16`, `u32`, `u64`, `u128`, `u256`
 - **Size**: `usize`, which holds 0 up to `i64::MAX`
 - **Floating Point**: `f16`, `bf16`, `f32`, `f64`
 - **Boolean**: `bool`
@@ -538,8 +538,8 @@ let c = a;  // Error[E4001]: Use of moved or consumed linear variable: a
 
 | Type | Example |
 |------|---------|
-| `i4`, `i8`, `i16`, `i32`, `i64`, `i128` | `let x = 42;` |
-| `u4`, `u8`, `u16`, `u32`, `u64`, `u128` | `let y : u32 = 10;` |
+| `i4`, `i8`, `i16`, `i32`, `i64`, `i128`, `i256` | `let x = 42;` |
+| `u4`, `u8`, `u16`, `u32`, `u64`, `u128`, `u256` | `let y : u32 = 10;` |
 | `f16`, `bf16`, `f32`, `f64` | `let pi = 3.14;` |
 | `bool` | `let flag = true;` |
 

@@ -6,13 +6,13 @@
 //
 //===----------------------------------------------------------------------===//
 // `add_one` writes through a shared reference to a `SharedCell`, so the compiler must not tell
-// LLVM that the reference is read-only (`llvm.readonly`). `read` takes a plain `&i32` and keeps
-// the mark.
+// LLVM that the reference is read-only (`llvm.readonly`) or that nothing else writes its value
+// (`llvm.noalias`). `read` takes a plain `&i32` and keeps both marks.
 //
 // RUN: vxc %s --emit-mlir 2>&1 | FileCheck %s # flat-codegen
 // EXPECT: 43
 
-// CHECK-DAG: func.func @read(%arg0: !llvm.ptr {llvm.readonly}) -> i32 {
+// CHECK-DAG: func.func @read(%arg0: !llvm.ptr {llvm.noalias, llvm.readonly}) -> i32 {
 // CHECK-DAG: func.func @add_one(%arg0: !llvm.ptr) {
 
 import core::cell;
