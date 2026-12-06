@@ -24,7 +24,7 @@
 // CHECK: call @i32$to_string(
 // CHECK: %[[COPY:.*]] = call @String$as_c_str(
 // CHECK: call @String$drop(
-// CHECK: call @print_str(%[[COPY]])
+// CHECK: call @vx_print_str(%[[COPY]])
 // CHECK: call @"String::free_c_str"(%[[COPY]])
 // CHECK-LABEL: func.func @"String::free_c_str"(
 // CHECK-NEXT: call @vx_string_free_c_str(%arg0)
