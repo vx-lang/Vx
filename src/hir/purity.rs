@@ -211,6 +211,20 @@ fn mlir_input_reaches_memory(ty: &str) -> bool {
     ty.contains("memref") || ty.contains("tensor<") || ty.contains("ptr") || ty.starts_with('!')
 }
 
+/// Whether an `mlir!` block cannot write memory that a caller sees: it names no clobber, takes
+/// no value that reaches memory and yields none. The program has no globals, so such a block can
+/// only compute values. The body-purity walk and the `writes_only()` contract both use this rule,
+/// so they cannot disagree about a checked block.
+pub(crate) fn mlir_cannot_write_memory(m: &InlineMlirExpr, decls: &Decls) -> bool {
+    m.clobbers.is_empty()
+        && m.inputs
+            .iter()
+            .all(|(_, _, ty)| !mlir_input_reaches_memory(ty))
+        && m.returns
+            .as_ref()
+            .is_none_or(|ty| !decls.reaches_memory(ty, 0))
+}
+
 #[derive(Clone, Copy)]
 struct Walk<'a> {
     decls: &'a Decls<'a>,
@@ -344,13 +358,8 @@ impl Walk<'_> {
                     || m.ensures
                         .iter()
                         .any(crate::hir::check::atomic_contracts::is_writes_nothing))
-                    && m.clobbers.is_empty()
-                    && m.inputs
-                        .iter()
-                        .all(|(_, e, ty)| !mlir_input_reaches_memory(ty) && self.expr(e))
-                    && m.returns
-                        .as_ref()
-                        .is_none_or(|ty| !self.decls.reaches_memory(ty, 0))
+                    && mlir_cannot_write_memory(m, self.decls)
+                    && m.inputs.iter().all(|(_, e, _)| self.expr(e))
                     && !mlir_returns_a_dropped_value(m, self.decls)
             }
             // A method call has not been rewritten into a call by name at the freeze point. When

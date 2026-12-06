@@ -679,9 +679,9 @@ impl crate::hir::TypeChecker<'_> {
     }
 
     /// E8007 for a function `f` that says `writes_only()`. It takes nothing that reaches the
-    /// caller's memory, each `mlir!` block in it says `writes_only()`, and each call in it is to a
-    /// function that says it too. With no globals in the language, it then writes no memory that
-    /// another pass can see.
+    /// caller's memory, each `mlir!` block in it that can reach memory says `writes_only()`, and
+    /// each call in it is to a function that says it too. With no globals in the language, it then
+    /// writes no memory that another pass can see.
     fn check_writes_nothing(&mut self, f: &Function, shown: &str, at: Span) {
         for (p, ty) in f.params.iter().filter(|(_, ty)| reaches_memory(ty)) {
             self.atomic_error(
@@ -706,13 +706,6 @@ impl crate::hir::TypeChecker<'_> {
             ));
         }
         crate::syntax::visit_exprs(&f.body, &mut |e| match e {
-            Expr::InlineMlir(m) if !m.ensures.iter().any(is_writes_nothing) => bad.push((
-                format!(
-                    "`{shown}` says `writes_only()`, so each `mlir!` block in it must say \
-                     `ensures : [writes_only()]`"
-                ),
-                m.span,
-            )),
             // A block that returns a value with a `Drop` impl, or a literal of one, is a
             // temporary whose drop runs code this contract cannot see. Its type is checked by
             // the same rule the body-purity walk uses.
@@ -722,6 +715,23 @@ impl crate::hir::TypeChecker<'_> {
                         "`{shown}` says `writes_only()`, but this `mlir!` block returns a value \
                          whose type has a `Drop` impl: dropping it runs code the contract cannot \
                          see"
+                    ),
+                    m.span,
+                ))
+            }
+            // A block that takes a tensor, pointer or reference, or names a clobber, can write
+            // memory the caller sees, so it must say it writes nothing. One that takes none can
+            // only compute values (the program has no globals), and needs no clause: the same
+            // rule the body-purity walk applies.
+            Expr::InlineMlir(m)
+                if !m.ensures.iter().any(is_writes_nothing)
+                    && !crate::hir::purity::mlir_cannot_write_memory(m, decls) =>
+            {
+                bad.push((
+                    format!(
+                        "`{shown}` says `writes_only()`, so each `mlir!` block in it that takes \
+                         a tensor, pointer or reference, or names a clobber, must say \
+                         `ensures : [writes_only()]`"
                     ),
                     m.span,
                 ))
