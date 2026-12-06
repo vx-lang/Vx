@@ -13,6 +13,7 @@ use super::*;
 use melior::ir::r#type::{MemRefType, ShapedTypeLike, TypeLike};
 
 use crate::codegen::lower::{LowerError, LowerToMelior};
+use crate::mlir_ty::ScalarTy;
 use crate::syntax;
 
 type AstLocals = Vec<(crate::symbol::Symbol, Option<syntax::Type>)>;
@@ -3299,9 +3300,7 @@ impl<'c> MeliorGenerator<'c> {
 
     /// The MLIR type of a tensor's element or of a number, such as `f32` or `i1`.
     fn element_type(&self, el_ty: &ElementType) -> Result<Type<'c>, LowerError> {
-        let name = element_mlir(el_ty)?;
-        Type::parse(self.context, name)
-            .ok_or_else(|| LowerError::from(format!("failed to parse MLIR element type `{name}`")))
+        Ok(scalar_type(self.context, element_scalar(el_ty)?))
     }
 
     /// The MLIR type of a tensor element that a transfer or a `raw::` primitive can move: an
@@ -3910,10 +3909,10 @@ pub(crate) fn tensor_field_rank(ty: &syntax::Type) -> Option<usize> {
     }
 }
 
-/// The MLIR name of an element type, with an error for the ones codegen cannot lower.
-fn element_mlir(el_ty: &ElementType) -> Result<&'static str, LowerError> {
-    if let Some(name) = crate::mlir_ty::mlir_scalar(el_ty) {
-        return Ok(name);
+/// The MLIR scalar type of an element type, with an error for the ones codegen cannot lower.
+fn element_scalar(el_ty: &ElementType) -> Result<ScalarTy, LowerError> {
+    if let Some(scalar) = ScalarTy::of(el_ty) {
+        return Ok(scalar);
     }
     Err(LowerError::from(match el_ty {
         ElementType::Generic(_) => "internal: generic element type reached codegen \
@@ -3923,6 +3922,21 @@ fn element_mlir(el_ty: &ElementType) -> Result<&'static str, LowerError> {
               their codegen is not implemented"
             .to_string(),
     }))
+}
+
+/// The MLIR type of a scalar.
+fn scalar_type(context: &Context, scalar: ScalarTy) -> Type<'_> {
+    match scalar {
+        ScalarTy::Int(bits) => melior::ir::r#type::IntegerType::new(context, bits).into(),
+        ScalarTy::F16 => Type::float16(context),
+        ScalarTy::BF16 => Type::bfloat16(context),
+        ScalarTy::F32 => Type::float32(context),
+        ScalarTy::F64 => Type::float64(context),
+        ScalarTy::F8E4M3FN => Type::float8_e4m3fn(context),
+        ScalarTy::F8E5M2 => Type::float8_e5m2(context),
+        ScalarTy::F4E2M1FN => Type::float4_e2m1fn(context),
+        ScalarTy::F8E8M0FNU => Type::float8_e8m0fnu(context),
+    }
 }
 
 /// Whether some variant of the enum carries a payload, so its values need room for it.
@@ -4015,8 +4029,8 @@ pub(crate) fn on_chip(space: Option<crate::arch::AddressSpace>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        cell_of, has_default_layout, memref_without_extents, returns_through_slot, strided_layout,
-        MeliorGenerator,
+        cell_of, has_default_layout, memref_without_extents, returns_through_slot, scalar_type,
+        strided_layout, MeliorGenerator, ScalarTy,
     };
     use melior::dialect::llvm::r#type::r#struct;
     use melior::ir::attribute::IntegerAttribute;
@@ -4030,6 +4044,27 @@ mod tests {
         context.append_dialect_registry(&registry);
         context.load_all_available_dialects();
         context
+    }
+
+    /// Each scalar type that the generator builds is the type that MLIR reads from its spelling.
+    #[test]
+    fn a_built_scalar_type_is_the_type_its_spelling_names() {
+        let context = context();
+        let ints = [1, 4, 8, 16, 32, 64, 128, 256].map(ScalarTy::Int);
+        let floats = [
+            ScalarTy::F16,
+            ScalarTy::BF16,
+            ScalarTy::F32,
+            ScalarTy::F64,
+            ScalarTy::F8E4M3FN,
+            ScalarTy::F8E5M2,
+            ScalarTy::F4E2M1FN,
+            ScalarTy::F8E8M0FNU,
+        ];
+        for scalar in ints.into_iter().chain(floats) {
+            let parsed = Type::parse(&context, scalar.spelling()).unwrap();
+            assert_eq!(scalar_type(&context, scalar), parsed, "{scalar:?}");
+        }
     }
 
     /// `memref<4xf32>` has the default layout. `memref<4xf32, strided<[1]>>` has a layout of its
