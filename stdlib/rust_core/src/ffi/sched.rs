@@ -418,6 +418,10 @@ impl Scheduler {
 }
 
 fn start_thread(name: String, run: impl FnOnce() + Send + 'static) {
+    let run = move || {
+        crate::ffi::crash_report::give_this_thread_a_signal_stack();
+        run()
+    };
     if let Err(e) = std::thread::Builder::new().name(name).spawn(run) {
         eprintln!("vx: the system could not start a thread for the tasks: {e}");
         std::process::abort();
@@ -607,6 +611,13 @@ pub(crate) fn wake(FiberRef(fiber): FiberRef) {
             other => unreachable!("a wake of a fiber in state {other}"),
         }
     }
+}
+
+/// How many CPUs the program can run on: the CPUs of its affinity mask, and fewer when a cgroup
+/// gives it less CPU time. At least 1.
+#[no_mangle]
+pub extern "C" fn vx_available_parallelism() -> i64 {
+    std::thread::available_parallelism().map_or(1, |n| n.get() as i64)
 }
 
 #[cfg(test)]

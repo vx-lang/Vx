@@ -1,0 +1,52 @@
+//===- a_raw_pointer_from_a_local_still_points_at_it.vx --*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+//
+// A raw pointer made from a local still points at that local. Casting through
+// *mut i32, which cannot hold a reference of its own, must not drop that
+// provenance. The same is true after the pointer is stored in a variable.
+// Returning the dereference, or the result of a call that took the pointer,
+// is still a frame escape.
+
+fn through_a_cast() -> &mut i32 {
+  let mut x = 5;
+  // CHECK-DAG: Error[E4005] at {{.*}}a_raw_pointer_from_a_local_still_points_at_it.vx:[[@LINE+1]]:3: this returns a value that points into this function's stack frame
+  return unsafe { &mut *(&mut x as *mut i32) };
+}
+
+fn deref_it(p : *mut i32) -> &mut i32 {
+  return unsafe { &mut *p };
+}
+
+fn through_a_call() -> &mut i32 {
+  let mut x = 5;
+  // CHECK-DAG: Error[E4005] at {{.*}}a_raw_pointer_from_a_local_still_points_at_it.vx:[[@LINE+1]]:3: this returns a value that points into this function's stack frame
+  return deref_it(&mut x as *mut i32);
+}
+
+fn through_an_assignment() -> &mut i32 {
+  let mut x = 5;
+  let mut y = 6;
+  let mut p = &mut y as *mut i32;
+  p = &mut x as *mut i32;
+  // CHECK-DAG: Error[E4005] at {{.*}}a_raw_pointer_from_a_local_still_points_at_it.vx:[[@LINE+1]]:3: this returns a value that points into this function's stack frame
+  return unsafe { &mut *p };
+}
+
+fn through_an_assignment_and_a_call() -> &mut i32 {
+  let mut x = 5;
+  let mut y = 6;
+  let mut p = &mut y as *mut i32;
+  p = &mut x as *mut i32;
+  // CHECK-DAG: Error[E4005] at {{.*}}a_raw_pointer_from_a_local_still_points_at_it.vx:[[@LINE+1]]:3: this returns a value that points into this function's stack frame
+  return deref_it(p);
+}
+
+fn main() -> i32 {
+  return 0;
+}

@@ -1,0 +1,73 @@
+//===- a_stream_connects_on_a_chosen_network_device.vx - Vx Compiler ------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `TcpStream::try_connect_on` binds the socket to a network device before it connects, as
+// curl's `--interface` does. The loopback device is `lo` on Linux and `lo0` on macOS. A connect
+// on it reaches a listener on 127.0.0.1, with no local address and from a chosen one. A device
+// that does not exist fails before the bind to the chosen address, so the failure has no local
+// address.
+//
+// EXPECT: on the loopback device: connected
+// EXPECT: on the loopback device from 127.0.0.1: connected from 127.0.0.1
+// EXPECT: on a device that does not exist: CannotBindDevice with an error number, local ''
+
+import core::result;
+import std::net;
+import std::root;
+import std::string;
+
+fn text(s : *const i8) -> String {
+  return unsafe { String::from_c_str(s) };
+}
+
+fn show(label : *const i8, result : Result<TcpStream, ConnectFailure>) -> void {
+  match result {
+    Result::Ok(stream) => {
+      // The system chose the port, so only the address is printed.
+      let local = stream.local_addr().unwrap();
+      println!("{}: connected from {}", label, local.byte_range(0, 9).unwrap());
+    }
+    Result::Err(failure) => {
+      let mut error = "another error";
+      match failure.error {
+        NetError::CannotBindDevice(n) => {
+          if n > 0 {
+            error = "CannotBindDevice with an error number";
+          } else {
+            error = "CannotBindDevice with no error number";
+          }
+        }
+        _ => {}
+      }
+      println!("{}: {}, local '{}'", label, error, failure.local);
+    }
+  }
+}
+
+fn main(root : Root) -> i32 {
+  let network = &root.network;
+  let _listener = TcpListener::bind(network, &text("127.0.0.1:21798")).unwrap();
+  let addr = text("127.0.0.1:21798");
+  let mut loopback = text("lo");
+  let none = text("");
+  if TcpStream::try_connect_on(network, &addr, &loopback, &none).is_err() {
+    loopback = text("lo0");
+  }
+  match TcpStream::try_connect_on(network, &addr, &loopback, &none) {
+    Result::Ok(_stream) => {
+      println!("on the loopback device: connected");
+    }
+    Result::Err(failure) => {
+      println!("on the loopback device: failed, local '{}'", failure.local);
+    }
+  }
+  show("on the loopback device from 127.0.0.1", TcpStream::try_connect_on(network, &addr,
+  &loopback, &text("127.0.0.1:0")));
+  show("on a device that does not exist", TcpStream::try_connect_on(network, &addr,
+  &text("vx-no-such0"), &text("127.0.0.1:0")));
+  return 0;
+}

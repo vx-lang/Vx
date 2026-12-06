@@ -1,0 +1,179 @@
+//===- facts_after_ifs_in_a_row_that_do_not_hold.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+
+struct Pair {
+  a : i64,
+  b : i64,
+}
+
+fn equal(a : i64, b : i64) -> i64
+requires a == b
+{
+  return 0i64;
+}
+
+fn down(x : &mut i64) -> i64 {
+  *x = *x - 1i64;
+  return 0i64;
+}
+
+fn twelve_if_else_off_by_one(x : i64) -> i64
+requires x >= 0i64 && x <= 100i64
+ensures return >= x + 13i64
+{
+  let mut t : i64 = x;
+  if t < 400i64 {
+    t = t + 1i64;
+  } else {
+    t = t + 2i64;
+  }
+  if t < 400i64 {
+    t = t + 1i64;
+  } else {
+    t = t + 2i64;
+  }
+  if t < 400i64 {
+    t = t + 1i64;
+  } else {
+    t = t + 2i64;
+  }
+  if t < 400i64 {
+    t = t + 1i64;
+  } else {
+    t = t + 2i64;
+  }
+  if t < 400i64 {
+    t = t + 1i64;
+  } else {
+    t = t + 2i64;
+  }
+  if t < 400i64 {
+    t = t + 1i64;
+  } else {
+    t = t + 2i64;
+  }
+  if t < 400i64 {
+    t = t + 1i64;
+  } else {
+    t = t + 2i64;
+  }
+  if t < 400i64 {
+    t = t + 1i64;
+  } else {
+    t = t + 2i64;
+  }
+  if t < 400i64 {
+    t = t + 1i64;
+  } else {
+    t = t + 2i64;
+  }
+  if t < 400i64 {
+    t = t + 1i64;
+  } else {
+    t = t + 2i64;
+  }
+  if t < 400i64 {
+    t = t + 1i64;
+  } else {
+    t = t + 2i64;
+  }
+  if t < 400i64 {
+    t = t + 1i64;
+  } else {
+    t = t + 2i64;
+  }
+  // CHECK: Error[E8001] at {{.*}}.vx:[[@LINE+1]]:3: Function 'twelve_if_else_off_by_one' cannot prove postcondition
+  return t;
+}
+
+fn field_sum_from_before(n : i64, flag : bool) -> i64
+requires 0i64 < n && n <= 100i64
+{
+  let mut p = Pair {
+    a: n, b: n
+  };
+  let s = p.a + p.b;
+  if flag {
+    p.a = 0i64;
+  } else {
+    p.b = 0i64;
+  }
+  // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+1]]:10: this call to 'equal'
+  return equal(s, p.b + n) + p.a;
+}
+
+fn match_without_wildcard_keeps_initial_value(k : i64) -> i64
+ensures return == 1i64
+{
+  let mut r : i64 = 0i64;
+  match k {
+    1i64 => {
+      r = 1i64;
+    }
+    2i64 => {
+      r = 1i64;
+    }
+  }
+  // CHECK: Error[E8001] at {{.*}}.vx:[[@LINE+1]]:3: Function 'match_without_wildcard_keeps_initial_value' cannot prove postcondition
+  return r;
+}
+
+fn one_sided_ifs_may_skip(x : i64, flag : bool) -> i64
+requires x >= 0i64 && x <= 100i64
+ensures return >= x + 1i64
+{
+  let mut t : i64 = x;
+  if flag {
+    t = t + 1i64;
+  }
+  if flag {
+    t = t + 1i64;
+  }
+  // CHECK: Error[E8001] at {{.*}}.vx:[[@LINE+1]]:3: Function 'one_sided_ifs_may_skip' cannot prove postcondition
+  return t;
+}
+
+fn match_with_mut_call_arm(n : i64, k : i64) -> i64
+requires 0i64 <= n && n <= 100i64
+ensures return >= n
+{
+  let mut x : i64 = n;
+  match k {
+    0i64 => {
+      x = x + 1i64;
+    }
+    1i64 => {
+      x = x + 2i64;
+    }
+    _ => {
+      down(&mut x);
+    }
+  }
+  // CHECK: Error[E8001] at {{.*}}.vx:[[@LINE+1]]:3: Function 'match_with_mut_call_arm' cannot prove postcondition
+  return x;
+}
+
+fn shadowing_let_in_a_branch(x : i64, flag : bool) -> i64
+requires x >= 0i64 && x <= 100i64
+ensures return >= x + 1i64
+{
+  let mut t : i64 = x;
+  if flag {
+    let mut t : i32 = 5i32;
+    t = t + 1i32;
+  } else {
+    t = t + 1i64;
+  }
+  // CHECK: Error[E8001] at {{.*}}.vx:[[@LINE+1]]:3: Function 'shadowing_let_in_a_branch' cannot prove postcondition
+  return t;
+}
+
+fn main() -> i32 {
+  return 0;
+}

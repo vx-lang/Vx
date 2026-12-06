@@ -1,0 +1,84 @@
+//===- a_gpu_loop_over_an_unsigned_range_runs_every_step.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The loop of a `spawn on(Topology::GPU)` region is split over the CPU workers when the machine
+// runs the CPU copy of the kernel. The trip of `0u8..200u8` is 200, but it is -56 as a signed
+// `i8`, and then every worker got an empty range. Each sum counts the elements that the loop set
+// to 1.0, so it is the number of steps that ran.
+//
+// `0u8..255u8` checks that the split cannot overflow: `trip + workers - 1` is above 255. The end
+// known only at run time takes another path, which computes the trip before the region.
+// VX_HOST_THREADS sets the number of workers. The last two RUN lines use the legacy code
+// generator.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: env VX_HOST_THREADS=1 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: env VX_HOST_THREADS=3 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: env VX_HOST_THREADS=3 vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}0u8..200u8 ran 200 steps{{$}}
+// CHECK-NEXT: {{^}}0u8..255u8 ran 255 steps{{$}}
+// CHECK-NEXT: {{^}}0u8..end with end 200 ran 200 steps{{$}}
+// CHECK-NEXT: {{^}}0u8..end with end 0 ran 0 steps{{$}}
+
+/// The number of elements of `o` that are 1.0.
+fn count(o : Tensor<f32, [256], Memory::GPU_HBM>) -> f32 {
+  let back = transfer(o, Memory::CPU_DRAM);
+  let mut s = 0.0;
+  for i in 0..256 {
+    s = s + back[i];
+  }
+  return s;
+}
+
+fn zeros() -> Tensor<f32, [256], Memory::GPU_HBM> {
+  let mut o = unsafe { Tensor<f32, [256], Memory::GPU_HBM>::uninit() };
+  spawn on(Topology::GPU) {
+    for i in 0..256 {
+      o[i] = 0.0;
+    }
+  }
+  return o;
+}
+
+fn to_200() -> f32 {
+  let mut o = zeros();
+  spawn on(Topology::GPU) {
+    for k in 0u8..200u8 {
+      o[k] = 1.0;
+    }
+  }
+  return count(o);
+}
+
+fn to_255() -> f32 {
+  let mut o = zeros();
+  spawn on(Topology::GPU) {
+    for k in 0u8..255u8 {
+      o[k] = 1.0;
+    }
+  }
+  return count(o);
+}
+
+fn to_end(end : u8) -> f32 {
+  let mut o = zeros();
+  spawn on(Topology::GPU) {
+    for k in 0u8..end {
+      o[k] = 1.0;
+    }
+  }
+  return count(o);
+}
+
+fn main() -> i32 {
+  println!("0u8..200u8 ran {} steps", to_200());
+  println!("0u8..255u8 ran {} steps", to_255());
+  println!("0u8..end with end 200 ran {} steps", to_end(200u8));
+  println!("0u8..end with end 0 ran {} steps", to_end(0u8));
+  return 0;
+}

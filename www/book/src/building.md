@@ -18,8 +18,12 @@ Plus `cmake`, `ninja`, `pkg-config`, `python3` and a C++ compiler.
 
 ## macOS (Apple Silicon)
 
+Vx needs macOS 15 or later, and the macOS 15 SDK or later. Xcode 16 and its command line tools have
+that SDK.
+
 ```bash
 xcode-select --install
+xcrun --show-sdk-version    # expect 15.0 or later
 
 brew install llvm z3 cmake ninja pkg-config python3 rustup
 rustup-init -y --default-toolchain stable
@@ -122,7 +126,7 @@ to force it off. The toolkit alone is enough to build; a GPU is only needed to r
 To produce a redistributable tarball from a source build:
 
 ```bash
-./scripts/release/package.sh v0.0.5
+./scripts/release/package.sh v0.0.6
 ```
 
 That stages the compiler, its runtime library, the standard library and the machine files under

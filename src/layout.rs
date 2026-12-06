@@ -26,6 +26,7 @@ pub mod identity;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::gid::TypeId;
+use crate::mlir_ty::{MlirTy, ScalarTy};
 use crate::symbol::Symbol;
 use crate::syntax::{ElementType, EnumDecl, StructDecl, Type};
 
@@ -41,6 +42,9 @@ pub struct GeneratedAggregateLayout {
     /// Actual payload types and metadata in declaration order for each enum variant.
     /// Struct layouts have no variants.
     pub variant_payloads: Vec<Vec<GeneratedPayloadLayout>>,
+    /// An enum with this set has no tag. Its only field holds the payload of its other variant,
+    /// a pointer that is never null, and a null pointer there means this variant.
+    pub null_variant: Option<u32>,
 }
 
 /// One generated field, in LLVM struct field order.
@@ -48,7 +52,7 @@ pub struct GeneratedAggregateLayout {
 #[derive(Debug, Clone, PartialEq)]
 pub struct GeneratedFieldLayout {
     pub layout: FieldLayout,
-    pub mlir_type: String,
+    pub mlir_type: crate::mlir_ty::MlirTy,
     pub aggregate_id: Option<TypeId>,
     pub pointer_target_id: Option<TypeId>,
 }
@@ -65,6 +69,7 @@ impl GeneratedAggregateLayout {
             && self.size_bytes == other.size_bytes
             && self.align_bytes == other.align_bytes
             && self.fields == other.fields
+            && self.null_variant == other.null_variant
             && self.variant_payloads.len() == other.variant_payloads.len()
             && self
                 .variant_payloads
@@ -81,6 +86,11 @@ impl GeneratedAggregateLayout {
                                 )
                         })
                 })
+    }
+
+    /// The storage field of an enum payload, which comes after the tag when there is one.
+    pub fn payload_field(&self, payload: usize) -> usize {
+        payload + usize::from(self.null_variant.is_none())
     }
 
     pub fn field_offsets(&self) -> Vec<u64> {
@@ -113,6 +123,30 @@ impl GeneratedAggregateLayout {
                 })
                 .collect(),
         }
+    }
+}
+
+/// The layout of a closure value (`|i32| -> i32`): the pair `{ env, func }` of two pointers.
+pub fn closure_pair_layout() -> GeneratedAggregateLayout {
+    let field = |name: &str, offset| GeneratedFieldLayout {
+        layout: FieldLayout {
+            name: name.into(),
+            offset,
+            size: 8,
+            ty: FieldTy::Opaque,
+        },
+        mlir_type: crate::mlir_ty::MlirTy::Ptr,
+        aggregate_id: None,
+        pointer_target_id: None,
+    };
+    GeneratedAggregateLayout {
+        type_id: crate::hir::flatten::closure_pair_gid(),
+        name: "closure".to_string(),
+        size_bytes: 16,
+        align_bytes: 8,
+        fields: vec![field("env", 0), field("func", 8)],
+        variant_payloads: Vec::new(),
+        null_variant: None,
     }
 }
 
@@ -163,12 +197,16 @@ pub(crate) fn structural_field_info(ty: &Type) -> Option<(usize, usize, FieldTy)
             structural_field_info(inner)
         }
         // Pointer-like fields, all a pointer-sized opaque word: raw pointers, borrows, and a
-        // function/closure type (a function pointer, e.g. `Closure1`'s `func` field). (#242)
-        Type::Pointer(..)
-        | Type::Ref(..)
-        | Type::Borrow { .. }
-        | Type::Function(..)
-        | Type::Closure(..) => Some((8, 8, FieldTy::Opaque)),
+        // function type (a function pointer, e.g. `Closure1`'s `func` field).
+        Type::Pointer(..) | Type::Ref(..) | Type::Borrow { .. } | Type::Function(..) => {
+            Some((8, 8, FieldTy::Opaque))
+        }
+        // A closure value is the pair `{ env, func }` of two pointers.
+        Type::Closure(..) => Some((
+            16,
+            8,
+            FieldTy::Nominal(crate::hir::flatten::closure_pair_gid()),
+        )),
         // A tensor field is its memref descriptor by value, 8-aligned: two pointers, an
         // offset, and a size and a stride per rank. A generic element has no descriptor yet.
         Type::Tensor(elem, dims, _) => {
@@ -267,28 +305,29 @@ pub fn enum_storage_layout(variants: &[Vec<(u64, u64)>]) -> Option<EnumStorageLa
 
 /// One physical field supplies both the slot's alignment and its padded capacity.
 /// Integer storage preserves bits during whole-enum copies.
-pub fn enum_slot_storage(slot: &EnumPayloadSlot) -> Option<String> {
+/// The rest of the slot is words of the slot's alignment, not bytes. LLVM splits a byte array
+/// into one value per byte, and a function that returns the enum then stores each byte.
+pub fn enum_slot_storage(slot: &EnumPayloadSlot) -> Option<MlirTy> {
     let anchor = match slot.align {
-        1 => "i8",
-        2 => "i16",
-        4 => "i32",
-        8 => "i64",
-        16 => "vector<2xi64>",
+        1 | 2 | 4 | 8 => MlirTy::Scalar(ScalarTy::Int(u32::try_from(slot.align * 8).ok()?)),
+        16 => MlirTy::Vector {
+            lanes: 2,
+            elem: ScalarTy::Int(64),
+        },
         _ => return None,
     };
     if slot.size == 0 {
-        return Some(format!("!llvm.array<0 x {anchor}>"));
+        return Some(MlirTy::Array(0, Box::new(anchor)));
     }
     if !slot.size.is_multiple_of(slot.align) {
         return None;
     }
     if slot.size == slot.align {
-        return Some(anchor.into());
+        return Some(anchor);
     }
     let tail = slot.size.checked_sub(slot.align)?;
-    Some(format!(
-        "!llvm.struct<({anchor}, !llvm.array<{tail} x i8>)>"
-    ))
+    let rest = MlirTy::Array(tail / slot.align, Box::new(anchor.clone()));
+    Some(MlirTy::Struct(vec![anchor, rest]))
 }
 
 /// Round `n` up to the next multiple of `align` (a power of two, `>= 1`).
@@ -304,15 +343,16 @@ pub fn align_up(n: usize, align: usize) -> usize {
 }
 
 /// Size and alignment (bytes) of a scalar element type, with natural alignment
-/// (`align == size`). Returns `None` for a `Generic` type variable — it has no
+/// (`align == size`) up to 16 bytes. Returns `None` for a `Generic` type variable — it has no
 /// concrete layout until the enclosing type is monomorphized.
 pub fn scalar_size_align(et: &ElementType) -> Option<(usize, usize)> {
     // Byte size = the dense bit width rounded up to a whole byte (padded storage: a sub-byte `I4`
     // field occupies 1 byte). Derived from the single width source `ElementType::bits`, so this can no
-    // longer drift from `hir::memory::element_bits` (they disagreed on `I4` before — see `bits`). A
-    // scalar's alignment equals its size here (natural alignment for the modelled widths).
+    // longer drift from `hir::memory::element_bits` (they disagreed on `I4` before — see `bits`).
+    // The x86-64 and AArch64 data layouts align no integer to more than 16 bytes (`i128:128`), so
+    // LLVM puts an `i256` field at a multiple of 16.
     let bytes = (et.bits()? as usize).div_ceil(8);
-    Some((bytes, bytes))
+    Some((bytes, bytes.min(16)))
 }
 
 /// Size and alignment of `<N x T>`, in bytes.
@@ -643,7 +683,7 @@ mod tests {
                     size: 8,
                     ty: FieldTy::Opaque,
                 },
-                mlir_type: "!llvm.ptr".into(),
+                mlir_type: MlirTy::Ptr,
                 aggregate_id: None,
                 pointer_target_id: Some(node),
             }],
@@ -657,6 +697,7 @@ mod tests {
                 aggregate_id: None,
                 pointer_target_id: Some(node),
             }]],
+            null_variant: None,
         };
         (record, identities)
     }
@@ -774,7 +815,7 @@ mod tests {
             "field_offset" => second.fields[0].layout.offset += 8,
             "field_size" => second.fields[0].layout.size += 8,
             "field_type" => second.fields[0].layout.ty = FieldTy::Scalar(ElementType::I64),
-            "mlir_type" => second.fields[0].mlir_type = "i64".into(),
+            "mlir_type" => second.fields[0].mlir_type = MlirTy::Scalar(ScalarTy::Int(64)),
             "field_aggregate" => second.fields[0].aggregate_id = Some(other),
             "field_pointer_target" => second.fields[0].pointer_target_id = Some(other),
             "variant_count" => second.variant_payloads.push(vec![]),
@@ -943,6 +984,7 @@ mod tests {
         assert_eq!(scalar_size_align(&ElementType::I64), Some((8, 8)));
         assert_eq!(scalar_size_align(&ElementType::F64), Some((8, 8)));
         assert_eq!(scalar_size_align(&ElementType::I128), Some((16, 16)));
+        assert_eq!(scalar_size_align(&ElementType::U256), Some((32, 16)));
         // A generic type variable has no concrete layout.
         assert_eq!(scalar_size_align(&ElementType::Generic(sym("T"))), None);
     }

@@ -248,7 +248,7 @@ result can be read. A clause that does not hold is undefined behavior, as a wron
 - each `assume`
 - each pointer clause that a call in `unsafe` code trusts, because the compiler cannot prove it
 - each `ensures` of an `extern` function
-- each pointer `requires` of an `extern fn`, because a call from C proves nothing
+- each `requires` of an `extern fn`, because a call from C proves nothing
 
 It also lists each use of trusted code, which the compiler does not check: each `unsafe` block and
 `unsafe fn` that the program writes, each `mlir!` block that the compiler does not verify, each
@@ -257,11 +257,16 @@ value that only one module can build. For `core` and `std`, a last line gives on
 their uses too.
 
 To keep trusted code out of a package, give `--no-trusted-code NAME` with `--package NAME=DIR`.
-Each use of trusted code in the package is then an error (E5003). The program that uses the package
-gives the flag, so a new version of the package cannot add trusted code without an error.
+Each use of trusted code in the package is then an error (E5003). Code that a macro of the package
+writes into another file is in the package too. So is code that a macro of another package writes
+into a file of the package. A `.vxlib` file in the package is an error too, because the compiler
+cannot check the compiled code in it. The program that uses the package gives the flag, so a new
+version of the package cannot add trusted code without an error. `vxc --audit` prints a line for
+each `.vxlib` that the program uses, because it cannot list the trusted code in one.
 
 Each line starts with the file, the line and the column, and the lines are in that order. So a
-review can compare the audit of two versions of a program.
+review can compare the audit of two versions of a program. The audit lists the code that a macro
+writes in the file of the macro, and the code that a call gives to a macro at the call.
 
 ## Calling C
 
