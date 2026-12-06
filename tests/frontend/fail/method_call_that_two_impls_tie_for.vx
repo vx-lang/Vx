@@ -12,8 +12,8 @@
 //
 // A call on a value that only one of the impls applies to has no error.
 //
-// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=E3035
-// RUN: not vxc %s -j 2 2>&1 | FileCheck %s --implicit-check-not=E3035
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=E3035 --implicit-check-not="not found"
+// RUN: not vxc %s -j 2 2>&1 | FileCheck %s --implicit-check-not=E3035 --implicit-check-not="not found"
 
 // Neither `Two<i32, T>` nor `Two<T, i32>` is more specific: each has one type that the other
 // leaves open.

@@ -4780,7 +4780,10 @@ impl<'a> TypeChecker<'a> {
 
                 // Dynamic Method Resolution
                 let mut mapping = HashMap::new();
+                let errors_before = self.errors.error_count();
                 let found_method = self.resolve_method_in_impls(&base_ty, _method, &mut mapping);
+                // Two impls that tie for the call get E3035, and no second error.
+                let tie_reported = self.errors.error_count() > errors_before;
                 if let Some((generic_method, ib)) = found_method {
                     if ib.trait_name.is_none() {
                         let shown = format!("{}::{}", impl_type_name(&ib.target_type), _method);
@@ -5162,7 +5165,7 @@ impl<'a> TypeChecker<'a> {
                             ));
                         }
                         base_ty = Type::Scalar(ElementType::Bool);
-                    } else if !self.speculating {
+                    } else if !self.speculating && !tie_reported {
                         self.errors.push(format!(
                             "Method '{}' not found on type {}",
                             _method, base_ty

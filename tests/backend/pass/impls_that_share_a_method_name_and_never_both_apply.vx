@@ -6,8 +6,9 @@
 //
 //===----------------------------------------------------------------------===//
 // Two impls with no trait define one method, and at most one of them applies to each value.
-// There is nothing to choose, so each call compiles. These calls gave the same answers before
-// the compiler chose the impl for the most specific type. This file checks that they still do.
+// There is nothing to choose, so each call compiles. These calls compile on `main` too, with
+// the same answers. So this file is a control: it does not test the choice of the most specific
+// impl. It checks that the change keeps these answers.
 //
 // Each method returns a number that names its impl.
 //
