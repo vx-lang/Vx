@@ -16,30 +16,42 @@ use crate::symbol::Symbol;
 use crate::syntax::Type;
 use std::collections::{HashMap, HashSet};
 
+/// A variable identified by its name and 1-based lexical scope depth.
 pub(crate) type BorrowKey = (Symbol, usize);
 
+/// The variable that holds borrows created by the current initializer or right-hand side.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BorrowTarget {
+    /// Name of the target variable.
     pub(crate) name: String,
+    /// 1-based lexical scope depth of the target variable.
     pub(crate) depth: usize,
 }
 
+/// Where a block binds a variable of a given name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DeclSite {
+    /// Bound before statement 0, such as a `for` loop variable or `match` pattern binding.
     BeforeBlock,
+    /// Declared by the `let` statement at this index.
     AtStmt(usize),
 }
 
+/// Whether a liveness frame belongs to a lexical scope or a branch header.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum BlockScope {
+    /// Uses kept live while checking an `if` condition or `match` scrutinee.
     #[default]
     BranchHead,
+    /// A lexical block at this 1-based scope depth.
     Lexical(usize),
 }
 
 /// The active borrow table plus the NLL liveness that keeps it honest, and the rest of the frontend's
 /// borrow/move-checking state (moves, reference provenance, current parameters). See the module docs.
 pub(crate) struct BorrowCx {
+    /// `(variable, scope_depth) -> its borrow records`. **Private**: readable for a conflict check
+    /// only via [`Self::live_borrows`], which sweeps dead borrows before returning.
     active_borrows: HashMap<BorrowKey, Vec<BorrowRecord>>,
     /// The borrow table from before each expression statement around this point, innermost
     /// last. The end of each statement puts its table back.
@@ -92,9 +104,14 @@ pub(crate) struct BorrowCx {
     /// The tasks that have started and that nothing has joined yet. A task holds its borrows
     /// until then, also where no statement names it. See `check/tasks.rs`.
     running_tasks: HashSet<String>,
+    /// The reference parameters (name and 1-based scope depth) through which a call stored a
+    /// borrow. The caller can read the stored reference after the function returns, so their
+    /// borrows never end. Reset per function.
     pub(crate) held_until_return: HashSet<BorrowKey>,
     /// The borrows that `r = v` ended, because `r` took a new value. Reset per function.
     pub(crate) ended_by_assignment: Vec<(BorrowKey, BorrowRecord)>,
+    /// What each view variable (`let r = q[i]`, keyed by name and 1-based scope depth) borrows.
+    /// Reset per function.
     pub(crate) views: HashMap<BorrowKey, crate::hir::check::views::View>,
     /// The variables bound to a view of memory from a raw pointer (`tensor_view_1d`,
     /// `tensor_view_2d`), with where
@@ -134,8 +151,12 @@ pub(crate) struct HeldByCall {
 pub(crate) struct BlockUses {
     /// The index of the last statement in the block that names each variable.
     pub(crate) last_use: HashMap<Symbol, usize>,
+    /// Each variable the block declares and where its binding starts.
     pub(crate) decl_at: HashMap<Symbol, DeclSite>,
+    /// For a variable declared in this block, the last statement before its declaration that names
+    /// the outer variable of the same name.
     pub(crate) last_use_before_decl: HashMap<Symbol, usize>,
+    /// Lexical scope depth of this block, or `BranchHead` for an `if` condition or `match` value.
     pub(crate) scope: BlockScope,
     /// A loop body runs again after its last statement.
     pub(crate) is_loop: bool,
@@ -235,11 +256,19 @@ impl BorrowCx {
         }
     }
 
+    /// Whether `name` at `holder_depth` stays borrowed until the enclosing function returns.
     pub(crate) fn is_held_until_return(&self, name: &str, holder_depth: usize) -> bool {
         self.held_until_return
             .contains(&(name.into(), holder_depth))
     }
 
+    /// Whether `name` (declared at 1-based scope depth `holder_depth`) is still used after the
+    /// statement being checked. The NLL predicate the dead-borrow sweep turns on.
+    ///
+    /// The search starts at the block for `holder_depth` and walks inward. Once an inner block
+    /// declares its own variable of the same name before the current statement, deeper blocks name
+    /// that inner variable, so the search stops there. A loop body that names the outer variable
+    /// before declaring its own answers yes because the next pass reads it.
     pub(crate) fn is_variable_used_after(&self, name: &str, holder_depth: usize) -> bool {
         if self.is_running_task(name)
             || self.is_held_until_return(name, holder_depth)
@@ -252,6 +281,7 @@ impl BorrowCx {
 
     /// [`Self::is_variable_used_after`], asking only the outermost `blocks` blocks.
     fn used_after_in(&self, name: &str, holder_depth: usize, blocks: usize) -> bool {
+        // Find the innermost block whose scope depth is `holder_depth`, or the first block inside it.
         let mut start = blocks;
         while start > 0 {
             match self.block_liveness[start - 1].scope {
@@ -328,6 +358,7 @@ impl BorrowCx {
             }
             None
         };
+        // Ignore blocks deeper than an inner block that has already shadowed `name`.
         let mut limit = self.block_liveness.len();
         for b in root..self.block_liveness.len() {
             let block = &self.block_liveness[b];
@@ -391,6 +422,7 @@ impl BorrowCx {
         if self.used_after_in(name, holder_depth, root) {
             return true;
         }
+        // The next pass up to the current statement, stopping at any shadowing declaration in `root`.
         let root_block = &self.block_liveness[root];
         let at = self.current_stmt_idx[root];
         if matches!(root_block.scope, BlockScope::Lexical(d) if d > holder_depth) {
@@ -475,6 +507,7 @@ impl BorrowCx {
             .any(|names| names.contains(name))
     }
 
+    /// NLL dead-borrow cleanup for `key`. Private -- folded into `live_borrows` so it is never skipped.
     fn sweep(&mut self, key: &BorrowKey) {
         let Some(borrows) = self.active_borrows.get(key) else {
             return;
@@ -499,6 +532,8 @@ impl BorrowCx {
         }
     }
 
+    /// Each variable `(name, scope_depth)` that `borrower` at `depth` holds a borrow of, with the
+    /// path inside it: what `rq` points at after `let rq = &q.f`.
     pub(crate) fn borrowed_by(
         &self,
         borrower: &str,
@@ -528,6 +563,9 @@ impl BorrowCx {
         found
     }
 
+    /// Each variable `(name, scope_depth)` that `borrower` at `depth` holds a `&mut` borrow of:
+    /// `h` after `let r = &mut h`. After `r = &mut a` in one branch of an `if` and `r = &mut b`
+    /// in the other, both `a` and `b`.
     pub(crate) fn mut_borrowed_by(&self, borrower: &str, depth: usize) -> Vec<(String, usize)> {
         let mut found: Vec<(String, usize)> = self
             .active_borrows
@@ -545,6 +583,8 @@ impl BorrowCx {
         found
     }
 
+    /// Ends every borrow that `holder` at `depth` holds, also in the tables that the statements
+    /// around this point put back when they end: the wait of a copy token, which ends the copy.
     pub(crate) fn forget_borrows_of(&mut self, holder: &str, depth: usize) {
         let held =
             |r: &BorrowRecord| r.borrower_name.as_deref() == Some(holder) && r.scope_depth == depth;
@@ -556,6 +596,8 @@ impl BorrowCx {
         }
     }
 
+    /// Ends one borrow of `base` at `base_depth` that no variable holds: the borrow of a closure
+    /// literal whose call ended.
     pub(crate) fn forget_unheld_borrow(&mut self, base: &str, base_depth: usize, is_mut: bool) {
         let key: BorrowKey = (base.into(), base_depth);
         let list = self.active_borrows.get_mut(&key);
@@ -702,6 +744,7 @@ impl BorrowCx {
         self.borrowers_ever = saved;
     }
 
+    /// Whether `borrower` at `depth` holds a borrow of `base` at `base_depth` now.
     pub(crate) fn holds_borrow(
         &self,
         base: &str,
@@ -718,6 +761,7 @@ impl BorrowCx {
             })
     }
 
+    /// Record a new borrow of `base` at `base_depth`.
     pub(crate) fn record(&mut self, base: &str, base_depth: usize, record: BorrowRecord) {
         if let Some(b) = &record.borrower_name {
             self.drops.note_given(base, b);
@@ -725,6 +769,9 @@ impl BorrowCx {
         self.record_again(base, base_depth, record);
     }
 
+    /// Put back a borrow of `base` at `base_depth` that an earlier statement or a branch made. It
+    /// is not a new borrow: the code that made it is checked, and the names in it can mean other
+    /// variables by now.
     pub(crate) fn record_again(&mut self, base: &str, base_depth: usize, record: BorrowRecord) {
         if let Some(b) = &record.borrower_name {
             self.borrowers_ever
@@ -738,6 +785,9 @@ impl BorrowCx {
             .push(record);
     }
 
+    /// Lexical-lifetime cleanup at scope exit: drop every borrowed variable declared at `depth`
+    /// or deeper, and every borrow record whose holder (or unheld borrow) belongs to a scope at
+    /// `depth` or deeper, except running tasks.
     pub(crate) fn retain_scope(&mut self, depth: usize) {
         let running = &self.running_tasks;
         self.active_borrows.retain(|(_, base_depth), borrows| {
@@ -756,10 +806,12 @@ impl BorrowCx {
         self.views.retain(|(_, view_depth), _| *view_depth < depth);
     }
 
+    /// Drop every borrow of `(name, depth)` when a new declaration in the same scope replaces it.
     pub(crate) fn drop_redeclared_in_same_scope(&mut self, name: &str, depth: usize) {
         self.active_borrows.remove(&(name.into(), depth));
     }
 
+    /// Take and clear the block-liveness stack while checking an instantiated callee.
     pub(crate) fn take_liveness(&mut self) -> (Vec<BlockUses>, Vec<usize>) {
         (
             std::mem::take(&mut self.block_liveness),
@@ -767,6 +819,7 @@ impl BorrowCx {
         )
     }
 
+    /// Reinstate the caller's block-liveness stack after checking an instantiated callee.
     pub(crate) fn restore_liveness(&mut self, saved: (Vec<BlockUses>, Vec<usize>)) {
         self.block_liveness = saved.0;
         self.current_stmt_idx = saved.1;
@@ -806,6 +859,8 @@ impl BorrowCx {
         self.active_borrows = table;
     }
 
+    /// Clone just `base`'s pre-call records at `base_depth` so call reborrow checking can revert
+    /// non-deriving arguments selectively.
     pub(crate) fn snapshot_base(&self, base: &str, base_depth: usize) -> Option<Vec<BorrowRecord>> {
         self.active_borrows.get(&(base.into(), base_depth)).cloned()
     }

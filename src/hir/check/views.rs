@@ -20,6 +20,9 @@ use super::super::*;
 use crate::hir::env::RefProvenance;
 use std::collections::HashMap;
 
+/// What a view borrows: each tensor it may point into (with its 1-based scope depth and path
+/// inside it), and where those tensors live (`None` when the checker cannot tell). A view chosen
+/// by an `if` or a `match` may point into any of several tensors.
 #[derive(Clone)]
 pub(crate) struct View {
     pub(crate) owners: Vec<(String, usize, Vec<String>)>,
@@ -172,6 +175,8 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Returns the 1-based scope depth of each variable captured by a closure struct initializer
+    /// before a same-name `let` shadows it.
     pub(crate) fn closure_capture_depths(
         &self,
         expr: &Expr,
@@ -197,6 +202,11 @@ impl<'a> TypeChecker<'a> {
         depths
     }
 
+    /// `let name = expr`: when `expr` is a view, record that `name` borrows each tensor it
+    /// may point into, mutably when `name` is declared `mut`. A closure that uses a view
+    /// borrows what the view borrows, for as long as the closure is used. `pre_view` and
+    /// `capture_depths` are computed before `self.insert` so same-name bindings resolve their
+    /// source to the outer variable.
     pub(crate) fn bind_view(
         &mut self,
         name: &str,

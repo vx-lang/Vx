@@ -1384,6 +1384,8 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Copies borrows from `scrutinee` into each by-value `match` pattern binding that can hold a
+    /// reference.
     fn hold_matched_value_borrows(&mut self, pattern: &Pattern, scrutinee: &Expr) {
         if self.speculating {
             return;

@@ -2055,6 +2055,8 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// `holder` gets a copy of the `&mut` in `from` (at `from_depth`), as in `let b = a` or
+    /// `H { r : a }`. That reborrows `*from`, so `from` cannot be used while `holder` is.
     pub(crate) fn reborrow_mut_variable(
         &mut self,
         from: &str,
@@ -2322,6 +2324,7 @@ impl<'a> TypeChecker<'a> {
         self.check_borrow_conflicts_at(name, name_depth, path, is_mut, span);
     }
 
+    /// Like [`Self::check_borrow_conflicts`], checking `name` at 1-based scope depth `name_depth`.
     pub(crate) fn check_borrow_conflicts_at(
         &mut self,
         name: &str,
@@ -2622,10 +2625,13 @@ impl<'a> TypeChecker<'a> {
         self.scopes.len().saturating_sub(1)
     }
 
+    /// Whether exactly one open scope declares `name`.
     pub(crate) fn declared_once(&self, name: &str) -> bool {
         self.scopes.iter().filter(|s| s.contains_key(name)).count() == 1
     }
 
+    /// The 0-based depth of the scope `name` was declared in. Vx has no globals, so a name that
+    /// is not open any more was declared in a block that has already ended, deeper than here.
     pub(crate) fn scope_depth_of(&self, name: &str) -> usize {
         self.scopes
             .iter()

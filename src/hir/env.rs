@@ -1054,10 +1054,14 @@ impl<'a> TypeChecker<'a> {
         self.borrow.retain_scope(depth);
     }
 
+    /// Returns the 1-based lexical scope depth of the innermost variable named `name`, or the
+    /// current scope depth if `name` is not declared yet.
     pub(crate) fn holder_scope_depth(&self, name: &str) -> usize {
         self.holder_scope_depth_at(name, self.scopes.len())
     }
 
+    /// Returns the 1-based lexical scope depth of the innermost variable named `name` visible at
+    /// or outside `max_depth`, or `max_depth` if none is declared there.
     pub(crate) fn holder_scope_depth_at(&self, name: &str, max_depth: usize) -> usize {
         let len = max_depth.min(self.scopes.len());
         self.scopes[..len]
@@ -1066,6 +1070,9 @@ impl<'a> TypeChecker<'a> {
             .map_or(max_depth, |i| i + 1)
     }
 
+    /// Returns the holder name and 1-based scope depth for a borrow created in the current
+    /// expression: the current assignment or `let` target if any, otherwise an unheld borrow at
+    /// the current scope depth.
     pub(crate) fn current_borrow_holder(&self) -> (Option<String>, usize) {
         match &self.current_assignment_target {
             Some(target) => (Some(target.name.clone()), target.depth),
@@ -1174,6 +1181,7 @@ impl<'a> TypeChecker<'a> {
         Self::extract_uses_block_with(stmts, tail, &[], uses);
     }
 
+    /// Like [`Self::extract_uses_block`], excluding names already bound before statement 0.
     fn extract_uses_block_with(
         stmts: &[Statement],
         tail: Option<&Expr>,

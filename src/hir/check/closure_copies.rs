@@ -19,6 +19,7 @@ use super::super::*;
 pub(crate) struct ClosureCopy {
     /// The variable that holds the closure.
     closure: String,
+    /// The 1-based scope depth of the variable that holds the closure.
     closure_depth: usize,
     name: String,
     /// The scope that declares the copied variable.

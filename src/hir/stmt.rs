@@ -462,6 +462,8 @@ impl<'a> TypeChecker<'a> {
         seeds
     }
 
+    /// Calls `f` on each `lhs = rhs` in `stmts`, inside nested blocks and loops too, passing the
+    /// names already declared inside the loop body before that assignment.
     fn each_assignment(
         stmts: &[Statement],
         outer_declared: &HashSet<String>,
@@ -506,6 +508,7 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Walks sub-expressions of `e` for assignments while tracking inner declarations.
     fn each_assignment_in_expr(
         e: &Expr,
         declared: &HashSet<String>,
@@ -628,6 +631,11 @@ impl<'a> TypeChecker<'a> {
         body.retain(|stmt| !Self::binds_a_comptime_lambda(stmt));
     }
 
+    /// What the borrow checker needs to know about `body` before checking it: the last statement
+    /// that names each variable, and the variables `body` declares. `tail` is a value the block
+    /// ends with after its statements, such as an `unsafe` block's result; it counts as one more
+    /// statement. `pre_declared` lists names bound before statement 0, and `scope` gives the
+    /// block's lexical scope depth.
     pub(crate) fn block_uses(
         body: &[Statement],
         tail: Option<&Expr>,
@@ -2608,6 +2616,8 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Returns the 1-based scope depth of the source variable that `value` reads before a
+    /// same-name `let` shadows it.
     fn value_source_depth(&self, value: &Expr) -> Option<usize> {
         match value {
             Expr::Identifier(id) => Some(self.holder_scope_depth(id.name.as_ref())),
@@ -2623,6 +2633,8 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Copies the borrows held by `value` (a variable, field read, or cast) into `holder` at
+    /// `holder_depth`, reborrowing `&mut` sources so they cannot be used while `holder` is.
     pub(crate) fn transfer_value_borrows(
         &mut self,
         holder: &str,
@@ -2633,6 +2645,8 @@ impl<'a> TypeChecker<'a> {
         self.transfer_value_borrows_from(holder, holder_depth, value, ty, None);
     }
 
+    /// Like [`Self::transfer_value_borrows`], using `source_depth` when the source variable was
+    /// looked up before a same-name binding shadowed it.
     fn transfer_value_borrows_from(
         &mut self,
         holder: &str,

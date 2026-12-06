@@ -129,6 +129,7 @@ impl<'a> TypeChecker<'a> {
         self.check_block_and_value(stmts, tail, None, &[], consume)
     }
 
+    /// Checks a block whose scope already holds `pre_declared` bindings before statement 0.
     pub(crate) fn check_expr_block_with_bindings(
         &mut self,
         stmts: &mut Vec<Statement>,
