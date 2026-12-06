@@ -26,6 +26,7 @@ pub mod identity;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::gid::TypeId;
+use crate::mlir_ty::{MlirTy, ScalarTy};
 use crate::symbol::Symbol;
 use crate::syntax::{ElementType, EnumDecl, StructDecl, Type};
 
@@ -51,7 +52,7 @@ pub struct GeneratedAggregateLayout {
 #[derive(Debug, Clone, PartialEq)]
 pub struct GeneratedFieldLayout {
     pub layout: FieldLayout,
-    pub mlir_type: String,
+    pub mlir_type: crate::mlir_ty::MlirTy,
     pub aggregate_id: Option<TypeId>,
     pub pointer_target_id: Option<TypeId>,
 }
@@ -134,7 +135,7 @@ pub fn closure_pair_layout() -> GeneratedAggregateLayout {
             size: 8,
             ty: FieldTy::Opaque,
         },
-        mlir_type: "!llvm.ptr".to_string(),
+        mlir_type: crate::mlir_ty::MlirTy::Ptr,
         aggregate_id: None,
         pointer_target_id: None,
     };
@@ -306,29 +307,27 @@ pub fn enum_storage_layout(variants: &[Vec<(u64, u64)>]) -> Option<EnumStorageLa
 /// Integer storage preserves bits during whole-enum copies.
 /// The rest of the slot is words of the slot's alignment, not bytes. LLVM splits a byte array
 /// into one value per byte, and a function that returns the enum then stores each byte.
-pub fn enum_slot_storage(slot: &EnumPayloadSlot) -> Option<String> {
+pub fn enum_slot_storage(slot: &EnumPayloadSlot) -> Option<MlirTy> {
     let anchor = match slot.align {
-        1 => "i8",
-        2 => "i16",
-        4 => "i32",
-        8 => "i64",
-        16 => "vector<2xi64>",
+        1 | 2 | 4 | 8 => MlirTy::Scalar(ScalarTy::Int(u32::try_from(slot.align * 8).ok()?)),
+        16 => MlirTy::Vector {
+            lanes: 2,
+            elem: ScalarTy::Int(64),
+        },
         _ => return None,
     };
     if slot.size == 0 {
-        return Some(format!("!llvm.array<0 x {anchor}>"));
+        return Some(MlirTy::Array(0, Box::new(anchor)));
     }
     if !slot.size.is_multiple_of(slot.align) {
         return None;
     }
     if slot.size == slot.align {
-        return Some(anchor.into());
+        return Some(anchor);
     }
     let tail = slot.size.checked_sub(slot.align)?;
-    Some(format!(
-        "!llvm.struct<({anchor}, !llvm.array<{} x {anchor}>)>",
-        tail / slot.align
-    ))
+    let rest = MlirTy::Array(tail / slot.align, Box::new(anchor.clone()));
+    Some(MlirTy::Struct(vec![anchor, rest]))
 }
 
 /// Round `n` up to the next multiple of `align` (a power of two, `>= 1`).
@@ -684,7 +683,7 @@ mod tests {
                     size: 8,
                     ty: FieldTy::Opaque,
                 },
-                mlir_type: "!llvm.ptr".into(),
+                mlir_type: MlirTy::Ptr,
                 aggregate_id: None,
                 pointer_target_id: Some(node),
             }],
@@ -816,7 +815,7 @@ mod tests {
             "field_offset" => second.fields[0].layout.offset += 8,
             "field_size" => second.fields[0].layout.size += 8,
             "field_type" => second.fields[0].layout.ty = FieldTy::Scalar(ElementType::I64),
-            "mlir_type" => second.fields[0].mlir_type = "i64".into(),
+            "mlir_type" => second.fields[0].mlir_type = MlirTy::Scalar(ScalarTy::Int(64)),
             "field_aggregate" => second.fields[0].aggregate_id = Some(other),
             "field_pointer_target" => second.fields[0].pointer_target_id = Some(other),
             "variant_count" => second.variant_payloads.push(vec![]),

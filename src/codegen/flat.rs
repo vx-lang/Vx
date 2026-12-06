@@ -30,7 +30,7 @@ use crate::bytecode::{HirInstruction, Opcode, AFFINE_FOR_BRANCHES};
 use crate::decline::{Decline, Lowered};
 use crate::gid::TypeId;
 use crate::hir::flatten::{ptr_gid, tensor_gid_of, DYN_DIM};
-use crate::mlir_ty::{mlir_scalar, mlir_vector, MemrefTy, ScalarTy, VectorTy};
+use crate::mlir_ty::{mlir_scalar, mlir_vector, MemrefTy, MlirTy, ScalarTy, VectorTy};
 use crate::registry::ImmutableGlobalRegistry;
 use crate::syntax::scalar_of;
 use crate::syntax::{is_void_ty, Dim, ElementType, Function, Type};
@@ -118,33 +118,6 @@ fn mlir_float_literal(value: f64, elem: &ElementType) -> String {
         Some((mantissa, exponent)) if !mantissa.contains('.') => format!("{mantissa}.0e{exponent}"),
         _ => text,
     }
-}
-
-/// The inverse of [`mlir_scalar`]: recover an [`ElementType`] from an MLIR scalar type string.
-/// Integers map to the signed variant (`mlir_scalar` is many-to-one on signedness); that is enough
-/// for choosing a conversion op, since sign-extension keys off the *source* type. Used to coerce a
-/// stored value to a tensor's element type at a `memref.store`.
-fn elem_from_mlir_scalar(s: &str) -> Option<ElementType> {
-    use ElementType::*;
-    Some(match s {
-        "f16" => F16,
-        "bf16" => BF16,
-        "f32" => F32,
-        "f64" => F64,
-        "f8E4M3FN" => F8E4M3,
-        "f8E5M2" => F8E5M2,
-        "f4E2M1FN" => F4E2M1,
-        "f8E8M0FNU" => F8E8M0,
-        "i1" => Bool,
-        "i4" => I4,
-        "i8" => I8,
-        "i16" => I16,
-        "i32" => I32,
-        "i64" => I64,
-        "i128" => I128,
-        "i256" => I256,
-        _ => return None,
-    })
 }
 
 fn is_signed(e: &ElementType) -> bool {
@@ -867,10 +840,10 @@ pub fn build_callee_map(
 /// `!llvm.struct<(...)>` type and each field's MLIR type in declaration order.
 /// Field instructions select fields by index.
 pub struct AggLayout {
-    pub struct_ty: String,
-    /// Each field's MLIR type (`"i32"`, `"!llvm.ptr"`, …) in declaration order, index-aligned with
+    pub struct_ty: MlirTy,
+    /// Each field's MLIR type (`i32`, `!llvm.ptr`, …) in declaration order, index-aligned with
     /// the other field metadata. A field op uses `field_tys[field_idx]`.
-    pub field_tys: Vec<String>,
+    pub field_tys: Vec<MlirTy>,
     /// For each pointer field, the layout GID of the aggregate it points *to*, when that pointee's
     /// layout is instance-independent (`VecIter`'s `vec : *const Vec<T>` -> the `Vec` layout GID, the
     /// same for any `T`). `None` for a scalar field or a pointer to a scalar/unmodelled type. A
@@ -889,9 +862,8 @@ pub struct AggLayout {
 }
 
 /// Build an LLVM struct type from the generated fields in declaration order.
-pub(crate) fn generated_storage_type(layout: &crate::layout::GeneratedAggregateLayout) -> String {
-    let types: Vec<&str> = layout.fields.iter().map(|f| f.mlir_type.as_str()).collect();
-    format!("!llvm.struct<({})>", types.join(", "))
+pub(crate) fn generated_storage_type(layout: &crate::layout::GeneratedAggregateLayout) -> MlirTy {
+    MlirTy::Struct(layout.fields.iter().map(|f| f.mlir_type.clone()).collect())
 }
 
 impl AggLayout {
@@ -947,7 +919,7 @@ pub fn build_agg_map(registry: &ImmutableGlobalRegistry, sched: crate::config::S
             return Some((
                 *gid,
                 AggLayout {
-                    struct_ty: "!llvm.struct<()>".to_string(),
+                    struct_ty: MlirTy::Struct(Vec::new()),
                     field_tys: Vec::new(),
                     field_pointee: Vec::new(),
                     field_agg: Vec::new(),
@@ -966,9 +938,9 @@ pub fn build_agg_map(registry: &ImmutableGlobalRegistry, sched: crate::config::S
         let mut modelled = true;
         for (fi, f) in def.fields.iter().enumerate() {
             match &f.ty {
-                FieldTy::Scalar(e) => match mlir_scalar(e) {
+                FieldTy::Scalar(e) => match ScalarTy::of(e) {
                     Some(mt) => {
-                        field_tys.push(mt.to_string());
+                        field_tys.push(MlirTy::Scalar(mt));
                         field_pointee.push(None);
                         field_agg.push(None);
                     }
@@ -977,9 +949,9 @@ pub fn build_agg_map(registry: &ImmutableGlobalRegistry, sched: crate::config::S
                         break;
                     }
                 },
-                FieldTy::Vector(e, lanes) => match mlir_vector(e, *lanes) {
+                FieldTy::Vector(e, lanes) => match VectorTy::new(e, *lanes) {
                     Some(mt) => {
-                        field_tys.push(mt);
+                        field_tys.push(MlirTy::from(&mt));
                         field_pointee.push(None);
                         field_agg.push(None);
                     }
@@ -992,7 +964,7 @@ pub fn build_agg_map(registry: &ImmutableGlobalRegistry, sched: crate::config::S
                 // — the shape of `Vec`'s `data` field (#242). Recover its pointee aggregate (if any)
                 // from the declared field type so a chained field access through it resolves.
                 FieldTy::Opaque => {
-                    field_tys.push("!llvm.ptr".to_string());
+                    field_tys.push(MlirTy::Ptr);
                     let pointee = decl_fields
                         .and_then(|sf| sf.fields.get(fi))
                         .and_then(|(_, ft)| pointer_pointee_layout(ft, registry, identities));
@@ -1005,12 +977,12 @@ pub fn build_agg_map(registry: &ImmutableGlobalRegistry, sched: crate::config::S
                 // whole enclosing struct declines. (#242)
                 // A tensor field is its memref descriptor by value, one shape per rank.
                 FieldTy::Tensor(_, rank) => {
-                    field_tys.push(memref_descriptor_ty(*rank));
+                    field_tys.push(MlirTy::Descriptor(*rank));
                     field_pointee.push(None);
                     field_agg.push(None);
                 }
                 FieldTy::Nominal(nested_gid) if registry.is_payload_free_enum(*nested_gid) => {
-                    field_tys.push("i32".to_string());
+                    field_tys.push(MlirTy::Scalar(ScalarTy::Int(32)));
                     field_pointee.push(None);
                     field_agg.push(None);
                 }
@@ -1035,7 +1007,7 @@ pub fn build_agg_map(registry: &ImmutableGlobalRegistry, sched: crate::config::S
         Some((
             *gid,
             AggLayout {
-                struct_ty: format!("!llvm.struct<({})>", field_tys.join(", ")),
+                struct_ty: MlirTy::Struct(field_tys.clone()),
                 field_tys,
                 field_pointee,
                 field_agg,
@@ -1059,7 +1031,7 @@ pub(crate) fn agg_struct_ty_of(
     gid: TypeId,
     registry: &ImmutableGlobalRegistry,
     visiting: &mut Vec<TypeId>,
-) -> Lowered<String> {
+) -> Lowered<MlirTy> {
     if visiting.contains(&gid) {
         return Err(Decline::TypeNotModelled {
             what: "an aggregate whose layout is cyclic",
@@ -1069,7 +1041,7 @@ pub(crate) fn agg_struct_ty_of(
     // A field of an empty struct, `PhantomData<T>`, takes no space, as an empty struct does on
     // its own.
     if def.align_bytes != 0 && def.fields.is_empty() && registry.structs.contains_key(&gid) {
-        return Ok("!llvm.struct<()>".to_string());
+        return Ok(MlirTy::Struct(Vec::new()));
     }
     if def.align_bytes == 0 || def.fields.is_empty() {
         return Err(Decline::TypeNotModelled {
@@ -1083,7 +1055,7 @@ pub(crate) fn agg_struct_ty_of(
         field_tys.push(ft);
     }
     visiting.pop();
-    Ok(format!("!llvm.struct<({})>", field_tys.join(", ")))
+    Ok(MlirTy::Struct(field_tys))
 }
 
 /// Recover a registry field's storage type without reinterpreting its declared source type.
@@ -1091,15 +1063,19 @@ pub(crate) fn registry_field_storage_type(
     field: &crate::layout::FieldTy,
     registry: &ImmutableGlobalRegistry,
     visiting: &mut Vec<TypeId>,
-) -> Lowered<String> {
+) -> Lowered<MlirTy> {
     use crate::layout::FieldTy;
     Ok(match field {
-        FieldTy::Scalar(e) => mlir_scalar(e).ok_or(crate::emitter_gap!())?.to_string(),
-        FieldTy::Opaque => "!llvm.ptr".to_string(),
-        FieldTy::Tensor(_, rank) => memref_descriptor_ty(*rank),
-        FieldTy::Nominal(n) if registry.is_payload_free_enum(*n) => "i32".to_string(),
+        FieldTy::Scalar(e) => MlirTy::Scalar(ScalarTy::of(e).ok_or(crate::emitter_gap!())?),
+        FieldTy::Opaque => MlirTy::Ptr,
+        FieldTy::Tensor(_, rank) => MlirTy::Descriptor(*rank),
+        FieldTy::Nominal(n) if registry.is_payload_free_enum(*n) => {
+            MlirTy::Scalar(ScalarTy::Int(32))
+        }
         FieldTy::Nominal(n) => agg_struct_ty_of(*n, registry, visiting)?,
-        FieldTy::Vector(e, lanes) => mlir_vector(e, *lanes).ok_or(crate::emitter_gap!())?,
+        FieldTy::Vector(e, lanes) => {
+            MlirTy::from(&VectorTy::new(e, *lanes).ok_or(crate::emitter_gap!())?)
+        }
     })
 }
 
@@ -1617,7 +1593,7 @@ pub(crate) fn ty_mlir(ty: &Type, ctx: &EmitCtx) -> Lowered<String> {
                 what: "an aggregate with no struct type",
             })?
             .struct_ty
-            .clone())
+            .to_string())
     } else {
         Err(Decline::TypeNotModelled {
             what: "a type with no MLIR spelling",
@@ -2359,13 +2335,6 @@ fn join_i64(xs: &[i64]) -> String {
 /// The LLVM form of a rank-`rank` memref descriptor: the allocated and aligned pointers, an
 /// offset, and a size and a stride per rank. `finalize-memref-to-llvm` gives a memref value this
 /// shape, so a `builtin.unrealized_conversion_cast` between the two reconciles to nothing.
-pub(crate) fn memref_descriptor_ty(rank: usize) -> String {
-    if rank == 0 {
-        return "!llvm.struct<(ptr, ptr, i64)>".to_string();
-    }
-    format!("!llvm.struct<(ptr, ptr, i64, array<{rank} x i64>, array<{rank} x i64>)>")
-}
-
 fn tensor_memref_ty(elem: &ElementType, shape: &[String]) -> Option<MemrefTy> {
     let dims = shape.iter().map(|d| d.parse::<i64>().ok()).collect();
     Some(MemrefTy::new(dims, ScalarTy::of(elem)?))
@@ -2496,7 +2465,7 @@ pub(crate) struct FnEmit<'a> {
     /// element's MLIR type, so the following `PtrStore` prints
     /// `llvm.store %v, %place : {elem}, !llvm.ptr`. The place register itself already holds the
     /// GEP'd element pointer (in `names`).
-    pub(crate) pptr_elem: Vec<Option<String>>,
+    pub(crate) pptr_elem: Vec<Option<MlirTy>>,
     /// The vector type of each register holding an elementwise (slice) result, so a row
     /// `TensorStore` `vector.store`s it and a further elementwise passes it through.
     pub(crate) vec_of: Vec<Option<VectorTy>>,
@@ -2960,7 +2929,7 @@ pub fn emit_function_mlir(
                 .get(&gid)
                 .ok_or(crate::emitter_gap!())?
                 .struct_ty
-                .clone(),
+                .to_string(),
         )
     } else if let Type::Simd(elem, lanes) = peel_wrappers(&func.return_type) {
         Some(mlir_vector(elem, *lanes).ok_or(Decline::TypeNotModelled {
@@ -3284,7 +3253,7 @@ mod tests {
                 "generated enum metadata must retain maximum size and maximum alignment"
             );
             assert_eq!(
-                llvm_storage_layout(&generated_storage_type(layout), "e-i64:64"),
+                llvm_storage_layout(&generated_storage_type(layout).to_string(), "e-i64:64"),
                 (24, 8, vec![0, 8]),
                 "generated LLVM storage must supply the promised capacity and alignment"
             );
@@ -3642,17 +3611,18 @@ mod tests {
     }
 
     fn fields_with_empty_values_and_padding() -> AggLayout {
+        let empty = MlirTy::Struct(Vec::new());
+        let i8_ty = MlirTy::Scalar(ScalarTy::Int(8));
+        let fields = vec![
+            empty.clone(),
+            empty,
+            i8_ty.clone(),
+            MlirTy::Array(7, Box::new(i8_ty)),
+            MlirTy::Scalar(ScalarTy::Int(64)),
+        ];
         AggLayout {
-            struct_ty:
-                "!llvm.struct<(!llvm.struct<()>, !llvm.struct<()>, i8, !llvm.array<7 x i8>, i64)>"
-                    .into(),
-            field_tys: vec![
-                "!llvm.struct<()>".into(),
-                "!llvm.struct<()>".into(),
-                "i8".into(),
-                "!llvm.array<7 x i8>".into(),
-                "i64".into(),
-            ],
+            struct_ty: MlirTy::Struct(fields.clone()),
+            field_tys: fields,
             field_pointee: vec![None; 5],
             field_agg: vec![None; 5],
             variant_payloads: vec![],
@@ -4021,7 +3991,7 @@ mod tests {
             "field_offset" => layout.fields[1].layout.offset += 8,
             "field_size" => layout.fields[1].layout.size += 8,
             "field_kind" => layout.fields[0].layout.ty = crate::layout::FieldTy::Opaque,
-            "llvm_type" => layout.fields[1].mlir_type = "i64".into(),
+            "llvm_type" => layout.fields[1].mlir_type = MlirTy::Scalar(ScalarTy::Int(64)),
             "missing_aggregate" => layout.fields[2].aggregate_id = None,
             "different_aggregate" => layout.fields[2].aggregate_id = Some(layout.type_id),
             "unexpected_aggregate" => layout.fields[0].aggregate_id = Some(layout.type_id),
@@ -4218,7 +4188,7 @@ mod tests {
                 layout.size_bytes = 24;
                 layout.fields[1].layout.size = 8;
                 layout.fields[1].layout.ty = crate::layout::FieldTy::Opaque;
-                layout.fields[1].mlir_type = "!llvm.ptr".into();
+                layout.fields[1].mlir_type = MlirTy::Ptr;
                 layout.fields[2].layout.offset = 16;
             },
         );
@@ -4422,7 +4392,7 @@ mod tests {
             align_bytes: 4,
             fields: vec![crate::layout::GeneratedFieldLayout {
                 layout: def.fields[0].clone(),
-                mlir_type: "i32".into(),
+                mlir_type: MlirTy::Scalar(ScalarTy::Int(32)),
                 aggregate_id: None,
                 pointer_target_id: None,
             }],

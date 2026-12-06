@@ -84,7 +84,7 @@ impl FnEmit<'_> {
             expect = expect.zip(dims[k]).map(|(e, d)| e * d);
         }
         let et = src_ty.elem();
-        let desc = memref_descriptor_ty(dims.len());
+        let desc = MlirTy::Descriptor(dims.len());
         let plain = src_ty.without_layout();
         let d = format!("%{tag}_d");
         let al = format!("%{tag}_al");

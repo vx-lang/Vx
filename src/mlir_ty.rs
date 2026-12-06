@@ -345,6 +345,66 @@ impl MemrefTy {
     }
 }
 
+/// The MLIR type of a field of a struct or an enum. It prints as its MLIR spelling.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MlirTy {
+    /// A number, such as `i32` or `f32`.
+    Scalar(ScalarTy),
+    /// `!llvm.ptr`.
+    Ptr,
+    /// `vector<4xf32>`.
+    Vector { lanes: usize, elem: ScalarTy },
+    /// The descriptor of a memref of this rank, as the LLVM dialect makes it:
+    /// `!llvm.struct<(ptr, ptr, i64, array<R x i64>, array<R x i64>)>`.
+    Descriptor(usize),
+    /// `!llvm.struct<(i32, !llvm.ptr)>`.
+    Struct(Vec<MlirTy>),
+    /// `!llvm.array<7 x i8>`.
+    Array(u64, Box<MlirTy>),
+}
+
+impl MlirTy {
+    /// Whether the type is an LLVM struct. A memref descriptor is one.
+    pub fn is_struct(&self) -> bool {
+        matches!(self, Self::Struct(_) | Self::Descriptor(_))
+    }
+}
+
+impl From<&VectorTy> for MlirTy {
+    fn from(v: &VectorTy) -> Self {
+        Self::Vector {
+            lanes: v.lanes(),
+            elem: ScalarTy::of(v.elem()).expect("VectorTy::new takes only a spellable element"),
+        }
+    }
+}
+
+impl std::fmt::Display for MlirTy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Scalar(s) => write!(f, "{s}"),
+            Self::Ptr => f.write_str("!llvm.ptr"),
+            Self::Vector { lanes, elem } => write!(f, "vector<{lanes}x{elem}>"),
+            Self::Descriptor(0) => f.write_str("!llvm.struct<(ptr, ptr, i64)>"),
+            Self::Descriptor(r) => write!(
+                f,
+                "!llvm.struct<(ptr, ptr, i64, array<{r} x i64>, array<{r} x i64>)>"
+            ),
+            Self::Struct(fields) => {
+                f.write_str("!llvm.struct<(")?;
+                for (k, field) in fields.iter().enumerate() {
+                    if k > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{field}")?;
+                }
+                f.write_str(")>")
+            }
+            Self::Array(n, elem) => write!(f, "!llvm.array<{n} x {elem}>"),
+        }
+    }
+}
+
 /// A number, or `?` for a value known only when the program runs. `None` for any other text.
 fn read_extent(text: &str) -> Option<Option<i64>> {
     match text {
@@ -432,6 +492,41 @@ mod tests {
                 .to_string(),
             "memref<4x?xf32, strided<[?, 1], offset: ?>, 3>"
         );
+    }
+
+    #[test]
+    fn a_field_type_prints_as_mlir_spells_it() {
+        let i64_ty = MlirTy::Scalar(ScalarTy::Int(64));
+        assert_eq!(MlirTy::Scalar(ScalarTy::F16).to_string(), "f16");
+        assert_eq!(MlirTy::Ptr.to_string(), "!llvm.ptr");
+        let v = VectorTy::new(&ElementType::U32, 4).unwrap();
+        assert_eq!(MlirTy::from(&v).to_string(), "vector<4xi32>");
+        assert_eq!(
+            MlirTy::Descriptor(0).to_string(),
+            "!llvm.struct<(ptr, ptr, i64)>"
+        );
+        assert_eq!(
+            MlirTy::Descriptor(2).to_string(),
+            "!llvm.struct<(ptr, ptr, i64, array<2 x i64>, array<2 x i64>)>"
+        );
+        assert_eq!(MlirTy::Struct(Vec::new()).to_string(), "!llvm.struct<()>");
+        let slot = MlirTy::Struct(vec![
+            i64_ty.clone(),
+            MlirTy::Array(3, Box::new(i64_ty.clone())),
+        ]);
+        assert_eq!(
+            MlirTy::Struct(vec![MlirTy::Ptr, slot]).to_string(),
+            "!llvm.struct<(!llvm.ptr, !llvm.struct<(i64, !llvm.array<3 x i64>)>)>"
+        );
+    }
+
+    #[test]
+    fn a_memref_descriptor_is_an_llvm_struct_and_a_pointer_is_not() {
+        assert!(MlirTy::Descriptor(1).is_struct());
+        assert!(MlirTy::Struct(Vec::new()).is_struct());
+        assert!(!MlirTy::Ptr.is_struct());
+        assert!(!MlirTy::Array(2, Box::new(MlirTy::Ptr)).is_struct());
+        assert!(!MlirTy::Scalar(ScalarTy::F32).is_struct());
     }
 
     #[test]
