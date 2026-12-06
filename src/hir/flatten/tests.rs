@@ -637,7 +637,7 @@ fn generated_struct_layout_records_nested_values_and_pointer_targets() {
                         size: 1,
                         ty: FieldTy::Scalar(ElementType::I8)
                     },
-                    mlir_type: "i8".into(),
+                    mlir_type: crate::mlir_ty::MlirTy::Scalar(crate::mlir_ty::ScalarTy::Int(8)),
                     aggregate_id: None,
                     pointer_target_id: None,
                 },
@@ -648,7 +648,9 @@ fn generated_struct_layout_records_nested_values_and_pointer_targets() {
                         size: 8,
                         ty: FieldTy::Nominal(inner)
                     },
-                    mlir_type: "!llvm.struct<(i64)>".into(),
+                    mlir_type: crate::mlir_ty::MlirTy::Struct(vec![
+                        crate::mlir_ty::MlirTy::Scalar(crate::mlir_ty::ScalarTy::Int(64))
+                    ]),
                     aggregate_id: Some(inner),
                     pointer_target_id: None,
                 },
@@ -659,7 +661,7 @@ fn generated_struct_layout_records_nested_values_and_pointer_targets() {
                         size: 8,
                         ty: FieldTy::Opaque
                     },
-                    mlir_type: "!llvm.ptr".into(),
+                    mlir_type: crate::mlir_ty::MlirTy::Ptr,
                     aggregate_id: None,
                     pointer_target_id: Some(inner),
                 },
@@ -983,7 +985,7 @@ fn generic_struct_borrowed_tensor_storage_matches_the_registry(#[case] precomput
     );
     assert_eq!(
         record.fields[1].mlir_type,
-        crate::codegen::flat::memref_descriptor_ty(1),
+        crate::mlir_ty::MlirTy::Descriptor(1),
         "borrowed tensor storage uses the descriptor LLVM type"
     );
     if let Some(expected) = registry.layouts.get(&gid) {
@@ -1223,7 +1225,8 @@ fn payload_free_enum_fields_retain_scalar_metadata() {
         "a payload-free enum tag must not become an aggregate value"
     );
     assert_eq!(
-        field.mlir_type, "i32",
+        field.mlir_type,
+        crate::mlir_ty::MlirTy::Scalar(crate::mlir_ty::ScalarTy::Int(32)),
         "a payload-free enum retains integer storage"
     );
 }
@@ -1786,7 +1789,7 @@ fn generated_enum_layout_keeps_variant_types_separate_from_storage() {
                         size: 4,
                         ty: FieldTy::Scalar(ElementType::I32)
                     },
-                    mlir_type: "i32".into(),
+                    mlir_type: crate::mlir_ty::MlirTy::Scalar(crate::mlir_ty::ScalarTy::Int(32)),
                     aggregate_id: None,
                     pointer_target_id: None,
                 },
@@ -1797,7 +1800,7 @@ fn generated_enum_layout_keeps_variant_types_separate_from_storage() {
                         size: 8,
                         ty: FieldTy::Opaque
                     },
-                    mlir_type: "i64".into(),
+                    mlir_type: crate::mlir_ty::MlirTy::Scalar(crate::mlir_ty::ScalarTy::Int(64)),
                     aggregate_id: None,
                     pointer_target_id: None,
                 },

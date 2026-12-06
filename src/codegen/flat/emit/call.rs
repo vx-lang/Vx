@@ -44,7 +44,7 @@ impl FnEmit<'_> {
                 .get(&agg_gid)
                 .ok_or(crate::emitter_gap!())?
                 .struct_ty
-                .clone()
+                .to_string()
         } else if let Some(mt) = &callee.ret_tensor {
             mt.to_string() // a `?`-shaped tensor return: the result is a memref value the callee made
         } else if callee.ret_ptr {
@@ -87,7 +87,7 @@ impl FnEmit<'_> {
                     .get(&agg_gid)
                     .ok_or(crate::emitter_gap!())?
                     .struct_ty
-                    .clone()
+                    .to_string()
             } else if self.is_pointer_value(*a as usize)? {
                 "!llvm.ptr".to_string()
             } else if let Some(v) = self.vec_of.get(*a as usize).cloned().flatten() {
@@ -335,7 +335,7 @@ impl FnEmit<'_> {
                 Some(text)
             } else if let Some(agg) = self.ctx.aggs.get(&gid) {
                 self.agg_val_of[idx] = Some(gid);
-                Some(agg.struct_ty.clone())
+                Some(agg.struct_ty.to_string())
             } else if gid == ptr_gid() {
                 self.ptr_of[idx] = true;
                 Some("!llvm.ptr".to_string())
@@ -455,7 +455,7 @@ impl FnEmit<'_> {
             // A struct is passed by value, as in a call. It is not differentiated.
             if let Some(agg_gid) = self.agg_val_of.get(*a as usize).copied().flatten() {
                 let agg = self.ctx.aggs.get(&agg_gid).ok_or(crate::emitter_gap!())?;
-                arg_types.push(agg.struct_ty.clone());
+                arg_types.push(agg.struct_ty.to_string());
                 continue;
             }
             let e = self.elem_at(*a).ok_or(Decline::TypeNotModelled {
@@ -509,7 +509,7 @@ impl FnEmit<'_> {
                 .get(&gid)
                 .ok_or(crate::emitter_gap!())?
                 .struct_ty
-                .clone(),
+                .to_string(),
             (None, None) if ret_ptr => "!llvm.ptr".to_string(),
             (None, None) => return Err(crate::emitter_gap!()),
         };
@@ -535,7 +535,7 @@ impl FnEmit<'_> {
                     .get(&agg_gid)
                     .ok_or(crate::emitter_gap!())?
                     .struct_ty
-                    .clone()
+                    .to_string()
             } else if self.is_pointer_value(*a as usize)? {
                 "!llvm.ptr".to_string()
             } else if let Some(v) = self.vec_of.get(*a as usize).cloned().flatten() {

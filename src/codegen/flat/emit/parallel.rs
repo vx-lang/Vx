@@ -232,7 +232,7 @@ impl FnEmit<'_> {
         let r = ins.operand1.0 as usize;
         let value_ty = if let Some(&Some(gid)) = self.agg_of.get(r) {
             let agg = self.ctx.aggs.get(&gid).ok_or(crate::emitter_gap!())?;
-            agg.struct_ty.clone()
+            agg.struct_ty.to_string()
         } else if let Some(Some(Slot::Alloca(value))) = self.slot_of.get(r) {
             value.mlir()?
         } else {
@@ -259,7 +259,7 @@ impl FnEmit<'_> {
         }
         let by_value = self.agg_val_of.get(r).copied().flatten();
         if let Some(a) = by_value.and_then(|g| self.ctx.aggs.get(&g)) {
-            return Ok(a.struct_ty.clone());
+            return Ok(a.struct_ty.to_string());
         }
         let elem = self.elem_at(r as u32).ok_or(crate::emitter_gap!())?;
         Ok(mlir_scalar(&elem).ok_or(crate::emitter_gap!())?.to_string())
@@ -276,7 +276,7 @@ impl FnEmit<'_> {
         let mut v = self.names.get(r).ok_or(crate::emitter_gap!())?.clone();
         let struct_of = |gid: Option<TypeId>| {
             gid.and_then(|g| self.ctx.aggs.get(&g))
-                .map(|a| (gid.unwrap(), a.struct_ty.clone()))
+                .map(|a| (gid.unwrap(), a.struct_ty.to_string()))
         };
         let in_slot = struct_of(self.agg_of.get(r).copied().flatten());
         let by_value = struct_of(self.agg_val_of.get(r).copied().flatten());
