@@ -786,7 +786,7 @@ impl DeviceTarget {
 /// the arch needs, and the `-target-abi` to pass, if any.
 ///
 /// Keyed on what a machine model declares rather than on a flag, so a module cannot
-/// carry a target that disagrees with the machine it was admitted against (#342).
+/// carry a target that disagrees with the machine it was admitted against.
 /// `None` for an architecture Vx does not emit code for. That is a real answer rather
 /// than a gap: `applegpu` names hardware reached through CoreML behind the plugin ABI,
 /// and a machine dispatched to rather than compiled for has no triple to give. The
@@ -794,8 +794,8 @@ impl DeviceTarget {
 /// (docs/lang/hosts_and_machines.md).
 ///
 /// The data layout strings are literals because the LLVM build is pinned; a test in
-/// this module pins them so a change is deliberate, and the strings are re-checked
-/// against the pinned LLVM on every LLVM bump (#4308).
+/// this module pins them so a change is deliberate, and a test re-checks them
+/// against the pinned LLVM on every LLVM bump.
 pub fn base_for_arch(
     arch: &str,
 ) -> Option<(
@@ -831,26 +831,24 @@ pub fn base_for_arch(
 /// `--host` file declares — not from the machine running vxc.
 ///
 /// Keyed on what a machine model declares rather than on a flag, so a module cannot
-/// carry a target that disagrees with the machine it was admitted against (#342).
+/// carry a target that disagrees with the machine it was admitted against.
 /// An `arch:` naming no machine Vx emits code for is a refusal in [`TargetSpec::from_declared`]
 /// — never a silent default downstream (docs/lang/hosts_and_machines.md).
 ///
 /// `--host default` is not a `TargetSpec` at all: that path keeps today's native
-/// behavior (`llvm-config --host-target` and `-mcpu=native`), which is what
-/// #4305's decision 3 asks for.
+/// behavior (`llvm-config --host-target` and `-mcpu=native`), as it always has.
 #[derive(Debug)]
 pub struct TargetSpec {
     /// The full LLVM triple, e.g. "riscv64-unknown-linux-gnu".
     pub triple: &'static str,
     /// The data layout of the pinned LLVM (22.1.8) for this triple. The tests in this
-    /// module pin the string of every arch, and #4308 re-checks each against the LLVM
+    /// module pin the string of every arch, and a test re-checks each against the LLVM
     /// being linked, so an LLVM bump cannot rot it silently.
     pub data_layout: &'static str,
     /// The `-mcpu` to pass, if any. `None` means the flag is omitted: LLVM's default
-    /// (generic) applies, which keeps a declared build reproducible. A profile name
-    /// from the host file's `isa:` field lands here (`rva23u64` is a valid CPU name
-    /// in LLVM). `-mcpu=native` never comes from a declaration: it is the native
-    /// path's alone (#4305 decision 3).
+    /// (generic) applies, which keeps a declared build reproducible. A CPU name from
+    /// the host file's `isa:` field lands here (for example `sifive-u74`).
+    /// `-mcpu=native` never comes from a declaration: the native path uses it alone.
     pub cpu: Option<String>,
     /// The `-mattr` value, base features merged with whatever the host file declares.
     /// `None` means no `-mattr` at all — the behavior for declared x86_64/aarch64.
@@ -902,10 +900,10 @@ impl TargetSpec {
     }
 
     /// The spec of the machine a host file declares: its `arch:`, an optional `isa:`
-    /// (a profile, becoming `-mcpu`) and optional `features:` (becoming `-mattr`).
+    /// (a CPU name, becoming `-mcpu`) and optional `features:` (becoming `-mattr`).
     ///
     /// riscv64 always carries the base `+m,+a,+f,+d,+c`: without them a weak feature
-    /// set gives soft-float code that does not link with glibc (#4308). The error for
+    /// set gives soft-float code that does not link with glibc. The error for
     /// an arch no target has is the emit-llvm refusal, word for word, so every action
     /// that builds for a declared host refuses the same way.
     pub fn from_declared(
@@ -2107,7 +2105,7 @@ mod tests {
     }
 
     /// riscv64 always carries the base `+m,+a,+f,+d,+c`: a weak feature set gives
-    /// soft-float code that does not link with glibc (#4308). The declared features
+    /// soft-float code that does not link with glibc. The declared features
     /// ride along, deduplicated, and the ABI is `lp64d` without anyone asking.
     #[test]
     fn base_for_arch_answers_riscv64() {
@@ -2120,7 +2118,7 @@ mod tests {
 
     /// A declared riscv64 host with no `isa:` and no `features:` carries the base
     /// features and the ABI, and names no CPU: a generic build is a reproducible one,
-    /// and `-mcpu=native` is the native path's alone (#4305 decision 3).
+    /// and `-mcpu=native` belongs to the native path alone.
     #[test]
     fn from_declared_riscv64_without_isa_or_features() {
         let spec = TargetSpec::from_declared("riscv64", None, &[]).expect("riscv64 is declared");
@@ -2130,17 +2128,17 @@ mod tests {
         assert_eq!(spec.abi, Some("lp64d"));
     }
 
-    /// `isa:` names the CPU (`rva23u64` is a valid CPU name in LLVM), and declared
+    /// `isa:` names the CPU (`sifive-u74` is a CPU name with a hyphen), and declared
     /// features merge onto the base ones.
     #[test]
     fn from_declared_riscv64_with_isa_and_features() {
         let spec = TargetSpec::from_declared(
             "riscv64",
-            Some("rva23u64"),
+            Some("sifive-u74"),
             &["v".to_string(), "zfh".to_string(), "a".to_string()],
         )
         .expect("riscv64 is declared");
-        assert_eq!(spec.cpu.as_deref(), Some("rva23u64"));
+        assert_eq!(spec.cpu.as_deref(), Some("sifive-u74"));
         assert_eq!(spec.features.as_deref(), Some("+m,+a,+f,+d,+c,+v,+zfh"));
     }
 

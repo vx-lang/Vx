@@ -296,7 +296,7 @@ pub struct DriverOptions {
 }
 
 /// What a host declares, reduced from its `TopologyDescriptor`: the arch, the
-/// profile and the extensions, in the shape `TargetSpec::from_declared` consumes.
+/// CPU and the extensions, in the shape `TargetSpec::from_declared` consumes.
 #[derive(Debug, PartialEq, Eq)]
 struct HostDecl {
     arch: String,
@@ -840,6 +840,7 @@ impl CompilerDriver {
                 &self.program_path(main_file),
                 self.options.opt_level,
                 self.options.disable_llvm_optimizations,
+                None,
             );
         }
 
@@ -1631,10 +1632,10 @@ impl CompilerDriver {
     /// `host_decl` can also name a topology the *program* declares -- `host_decl_of`
     /// prefers a declared host over the synthesised native one, and a program that
     /// declares a `spirv64` device answers it. That derivation exists for the triple
-    /// `emit-llvm` stamps (#342), not for machine code: without a `--host` file naming
+    /// `emit-llvm` stamps, not for machine code: without a `--host` file naming
     /// one, there is no declaration to build for, so run and object build for the
     /// machine vxc runs on, as they always have. `--host default` is not a declaration
-    /// either: the native path in jit.rs keeps today's behavior for it (#4308).
+    /// either: the native path in jit.rs keeps today's behavior for it.
     fn declared_build_target(
         &self,
         host_decl: Option<&HostDecl>,
@@ -2144,11 +2145,13 @@ impl CompilerDriver {
             }
             Action::EmitExe => {
                 let mlir_str = module_text_with_locations(&module)?;
+                let target = self.declared_build_target(host_decl)?;
                 crate::jit::build_program(
                     &mlir_str,
                     &self.program_path(main_file),
                     self.options.opt_level,
                     self.options.disable_llvm_optimizations,
+                    target.as_ref(),
                 )?;
             }
             _ => {}

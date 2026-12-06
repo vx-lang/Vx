@@ -700,15 +700,30 @@ impl<'a> Parser<'a> {
                     };
                 }
                 "isa" => {
-                    isa = Some(match &self.advance().kind {
-                        TokenType::Identifier(s) => crate::symbol::Symbol::from(&**s),
+                    let mut name = match &self.advance().kind {
+                        TokenType::Identifier(s) => String::from(&**s),
                         other => {
-                            return Err(self
-                                .error(&format!(
-                            "`isa:` expects a profile or CPU name such as rva23u64, got {:?}", other
-                        )))
+                            return Err(self.error(&format!(
+                                "`isa:` expects a CPU name such as sifive-u74, got {:?}",
+                                other
+                            )))
                         }
-                    });
+                    };
+                    while self.match_token(&TokenType::Minus) {
+                        match &self.advance().kind {
+                            TokenType::Identifier(s) => {
+                                name.push('-');
+                                name.push_str(s);
+                            }
+                            other => {
+                                return Err(self.error(&format!(
+                                    "`isa:` expects a name after '-', got {:?}",
+                                    other
+                                )))
+                            }
+                        }
+                    }
+                    isa = Some(crate::symbol::Symbol::from(name.as_str()));
                 }
 
                 "features" => {

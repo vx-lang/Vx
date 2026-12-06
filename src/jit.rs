@@ -53,6 +53,90 @@ fn host_target_triple() -> Result<String, String> {
     Ok(triple)
 }
 
+/// Refuse a declared target whose machine this one cannot build for.
+///
+/// The arch and the OS both decide, as `triple_arch_and_os` reads them: an Apple
+/// Silicon Mac and a declared aarch64 Linux host share an arch under two spellings,
+/// but they name an OS the Mac does not run. `None` is the native path, which has
+/// nothing to refuse.
+fn refuse_foreign_target(target: Option<&crate::arch::TargetSpec>) -> Result<(), String> {
+    let Some(spec) = target else {
+        return Ok(());
+    };
+    let native = host_target_triple()?;
+    let (declared_arch, declared_os) = triple_arch_and_os(spec.triple);
+    let (native_arch, native_os) = triple_arch_and_os(&native);
+    if declared_arch == native_arch && declared_os == native_os {
+        return Ok(());
+    }
+    Err(format!(
+        "the host file declares a machine for '{}', but vxc runs on '{}'. Vx cannot \
+         build a program for another machine yet: it cannot link one for a different \
+         system, or run one under an emulator. Name a host file that describes this \
+         machine, or omit --host.",
+        spec.triple, native
+    ))
+}
+
+/// Ask `llc` which CPUs it knows for `triple`, and refuse `cpu` if it is not one.
+///
+/// `llc` takes a CPU name as `-mcpu`, but a profile such as `rva23u64` is not a CPU.
+/// Checking the list before the compile gives a clear error instead of `llc`'s
+/// "not a recognized processor" warning and a later failure.
+fn ensure_llc_knows_cpu(llc_path: &str, triple: &str, cpu: &str) -> Result<(), String> {
+    let out = Command::new(llc_path)
+        .arg(format!("-mtriple={triple}"))
+        .arg("-mcpu=help")
+        .output()
+        .map_err(|e| format!("could not ask '{llc_path}' which CPUs it knows: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "'{llc_path} -mtriple={triple} -mcpu=help' failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut known: Vec<&str> = Vec::new();
+    let mut in_cpu_section = false;
+    for line in text.lines() {
+        if line.starts_with("Available CPUs for this target:") {
+            in_cpu_section = true;
+            continue;
+        }
+        if line.starts_with("Available features for this target:") {
+            break;
+        }
+        if !in_cpu_section {
+            continue;
+        }
+        if let Some(name) = line.split_whitespace().next() {
+            known.push(name);
+        }
+    }
+    if known.contains(&cpu) {
+        return Ok(());
+    }
+    let examples: Vec<String> = known
+        .iter()
+        .filter(|name| name.contains('-'))
+        .take(3)
+        .map(|name| format!("'{name}'"))
+        .collect();
+    let examples = if examples.is_empty() {
+        String::new()
+    } else {
+        format!(" The CPUs it knows include {}.", examples.join(", "))
+    };
+    Err(format!(
+        "the host file names the CPU '{cpu}', but llc does not know it for '{triple}'.{examples} \
+         If '{cpu}' is a profile, write its extensions in `features:` instead."
+    ))
+}
+
 /// The oldest macOS that an object needs, as `LC_BUILD_VERSION` writes it: the major version in
 /// the high 16 bits, then the minor and the patch in 8 bits each. It is `MACOSX_DEPLOYMENT_TARGET`,
 /// as for clang, or else the major and minor version of the running macOS, which clang links for.
@@ -454,9 +538,9 @@ pub fn compile_mlir_to_object(
 ///
 /// `target` is the machine a host file declares. `None` is `--host default`: the
 /// object is built for the machine running vxc, the way it always was, from
-/// `llvm-config --host-target` and `-mcpu=native`. A declared target replaces both
-/// (#4308): the triple, the CPU, the features and the ABI all come from the
-/// declaration, and the machine running vxc is not consulted.
+/// `llvm-config --host-target` and `-mcpu=native`. A declared target replaces both:
+/// the triple, the CPU, the features and the ABI all come from the declaration, and
+/// the machine running vxc is not consulted.
 #[allow(clippy::too_many_arguments)]
 pub fn compile_mlir_to_object_with_codegen_level(
     mlir_src: &str,
@@ -507,10 +591,14 @@ pub fn compile_mlir_to_object_with_codegen_level(
     // vectorizer sees no vector registers and leaves every loop scalar.
     //
     // A declared target names the triple, and the CPU, features and ABI come from it;
-    // `-mcpu=native` is the native path's alone (#4305 decision 3). The bf16 rules ride
-    // along either way: they are properties of the triple, not of who declared it.
+    // `-mcpu=native` belongs to the native path alone. The bf16 rules ride along either
+    // way: they are properties of the triple, not of who declared it.
+    let llc_path = std::env::var("LLC_PATH").unwrap_or_else(|_| "llc".to_string());
     let (triple, mcpu, mattr) = match target {
         Some(spec) => {
+            if let Some(cpu) = spec.cpu.as_deref() {
+                ensure_llc_knows_cpu(&llc_path, spec.triple, cpu)?;
+            }
             let mut parts: Vec<String> = spec
                 .features
                 .iter()
@@ -564,7 +652,6 @@ pub fn compile_mlir_to_object_with_codegen_level(
     opt_cmd.args(&opt_args);
     run_cmd(opt_cmd, "opt")?;
 
-    let llc_path = std::env::var("LLC_PATH").unwrap_or_else(|_| "llc".to_string());
     let llc_level = match codegen_level {
         Some(level) if !disable_llvm_optimizations => level,
         _ => actual_opt_level,
@@ -579,8 +666,8 @@ pub fn compile_mlir_to_object_with_codegen_level(
     llc_cmd.args(mcpu);
     // The ABI is a property of the declared target's code generation: without
     // `-target-abi=lp64d`, a riscv64 object's calling convention can disagree with the
-    // C library it links against (#4308). The native path names no ABI, as clang's
-    // default for the running machine has always been the right one there.
+    // C library it links against. The native path names no ABI, as clang's default for
+    // the running machine has always been the right one there.
     if let Some(spec) = target {
         if let Some(abi) = spec.abi {
             llc_cmd.arg(format!("-target-abi={abi}"));
@@ -601,12 +688,17 @@ pub fn compile_mlir_to_object_with_codegen_level(
 
 /// Compile MLIR text and write the program to `exe`. It is the program that `run-jit` builds
 /// and runs. It prints no `[JIT]` lines, because it runs nothing.
+///
+/// `target` is the machine a host file declares. A declared target this machine
+/// cannot link for is a refusal, as it is for `run-jit`; `None` is the native path.
 pub fn build_program(
     mlir_src: &str,
     exe: &std::path::Path,
     opt_level: u8,
     disable_llvm_optimizations: bool,
+    target: Option<&crate::arch::TargetSpec>,
 ) -> Result<(), String> {
+    refuse_foreign_target(target)?;
     let temp_dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let obj = compile_mlir_to_object_with_codegen_level(
         mlir_src,
@@ -790,8 +882,8 @@ fn link_program(
 /// As in `compile_mlir_to_object`, `target` is the machine a host file declares, `None`
 /// the machine running vxc. A declared target this machine cannot run is a refusal
 /// rather than a wrong answer: linking a program for another machine needs a
-/// cross-built runtime and sysroot, and running one needs an emulator -- #4309 and
-/// #4310, not here.
+/// cross-built runtime and sysroot, and running one needs an emulator. Neither is
+/// part of this change.
 pub fn execute_mlir_streams(
     mlir_src: &str,
     program_args: Vec<std::ffi::OsString>,
@@ -803,25 +895,7 @@ pub fn execute_mlir_streams(
 ) -> Result<ProgramOutput, String> {
     let temp_dir = tempfile::tempdir().map_err(|e| e.to_string())?;
 
-    if let Some(spec) = target {
-        let native = host_target_triple()?;
-        // The arch and the OS both decide: an aarch64 host file names a machine whose
-        // first component an Apple Silicon Mac shares after `arm64` is read as
-        // `aarch64`, and an Intel Mac shares the arch of a declared x86_64 host -- but
-        // both name an OS the Mac does not run, and a program built for it cannot be
-        // linked or run here.
-        let (declared_arch, declared_os) = triple_arch_and_os(spec.triple);
-        let (native_arch, native_os) = triple_arch_and_os(&native);
-        if declared_arch != native_arch || declared_os != native_os {
-            return Err(format!(
-                "the host file declares a machine for '{}', but vxc runs on '{}'. Vx cannot \
-                 build a program for another machine yet: it cannot link one for a \
-                 different system, or run one under an emulator. Name a host file that \
-                 describes this machine, or omit --host.",
-                spec.triple, native
-            ));
-        }
-    }
+    refuse_foreign_target(target)?;
 
     let temp_obj = compile_mlir_to_object(
         mlir_src,
@@ -1030,6 +1104,20 @@ mod tests {
         let (arch, os) = triple_arch_and_os("x86_64-apple-macosx15.0");
         assert_eq!(arch, "x86_64");
         assert_eq!(os, "darwin");
+    }
+
+    /// `llc` knows CPUs by name, and a profile such as `rva23u64` is not one. The
+    /// check refuses a name `llc` would only warn about, and accepts a CPU name with
+    /// a hyphen, which the host file writes as `isa:`.
+    #[test]
+    fn llc_refuses_a_name_that_is_not_a_cpu() {
+        let llc = std::env::var("LLC_PATH").unwrap_or_else(|_| "llc".to_string());
+        ensure_llc_knows_cpu(&llc, "riscv64-unknown-linux-gnu", "sifive-u74")
+            .expect("sifive-u74 is a CPU");
+        let err = ensure_llc_knows_cpu(&llc, "riscv64-unknown-linux-gnu", "rva23u64")
+            .expect_err("a profile is not a CPU");
+        assert!(err.contains("rva23u64"), "{err}");
+        assert!(err.contains("features:"), "{err}");
     }
 
     /// Without the shared library every test that runs a program fails, and each one reports
