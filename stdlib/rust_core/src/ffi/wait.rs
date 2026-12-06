@@ -873,13 +873,7 @@ mod timer {
                 }),
                 cond: Condvar::new(),
             }));
-            std::thread::Builder::new()
-                .name("vx-timer".into())
-                .spawn(move || {
-                    crate::ffi::crash_report::give_this_thread_a_signal_stack();
-                    crate::ffi::sched::unpin_runtime_thread();
-                    run(t)
-                })
+            crate::ffi::sched::spawn_runtime_thread("vx-timer".into(), move || run(t))
                 .expect("the system could not start the timer thread");
             t
         })
@@ -1284,13 +1278,7 @@ mod deadlock {
             return;
         }
         WATCHER.call_once(|| {
-            let started = std::thread::Builder::new()
-                .name("vx-deadlock".into())
-                .spawn(|| {
-                    crate::ffi::crash_report::give_this_thread_a_signal_stack();
-                    crate::ffi::sched::unpin_runtime_thread();
-                    run()
-                });
+            let started = crate::ffi::sched::spawn_runtime_thread("vx-deadlock".into(), run);
             if let Err(e) = started {
                 eprintln!("vx: the system could not start the deadlock watcher: {e}");
                 std::process::abort();

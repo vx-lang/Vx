@@ -40,7 +40,9 @@ impl Copy for PinError {}
 /// thread: the code after the `tasks` block and the other tasks keep their CPUs. A task that
 /// this task spawns later starts on the same CPUs. The threads of the runtime, such as the
 /// deadlock watcher, do not stay on these CPUs. In code outside a task, the call pins the thread
-/// that runs that code, for example the main thread, and the tasks that it spawns later.
+/// that runs that code, for example the main thread. In the default runtime, the tasks that this
+/// code spawns later start on the same CPUs. The shared runtime runs them on its worker threads,
+/// which keep their CPUs.
 ///
 /// A dispatch of a kernel whose data is on a NUMA node keeps the CPUs that this call chose. It
 /// does not move the thread to the CPUs of that node.

@@ -445,6 +445,10 @@ A task that the pinned task spawns later starts on the same CPUs. The threads of
 itself, such as the deadlock watcher, do not stay on these CPUs. A dispatch
 of a kernel whose data is on a NUMA node does not move a pinned thread to the CPUs of that node.
 
+Code outside a task, such as `main`, can pin its own thread too. In the default runtime, the tasks
+that this code spawns later start on the same CPUs. The shared runtime runs them on its worker
+threads, which keep their CPUs.
+
 The call gives an error, and changes nothing, in these cases:
 
 - `PinError::Unsupported`: the system is not Linux, or the task runs in the shared runtime or with

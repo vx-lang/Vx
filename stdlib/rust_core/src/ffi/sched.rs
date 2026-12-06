@@ -420,15 +420,25 @@ impl Scheduler {
 }
 
 fn start_thread(name: String, run: impl FnOnce() + Send + 'static) {
-    let run = move || {
-        crate::ffi::crash_report::give_this_thread_a_signal_stack();
-        unpin_runtime_thread();
-        run()
-    };
-    if let Err(e) = std::thread::Builder::new().name(name).spawn(run) {
+    if let Err(e) = spawn_runtime_thread(name, run) {
         eprintln!("vx: the system could not start a thread for the tasks: {e}");
         std::process::abort();
     }
+}
+
+/// Starts a thread of the runtime itself: a worker, the monitor, the timer, the deadlock
+/// watcher, a thread of the I/O poller or a copy thread of `std::numa`. Every such thread starts
+/// here. It gets a signal stack for the crash report, and the CPUs from before the first
+/// `pin_current` (`unpin_runtime_thread`). So it does not run on the CPUs that a task chose.
+pub(crate) fn spawn_runtime_thread<T: Send + 'static>(
+    name: String,
+    run: impl FnOnce() -> T + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<T>> {
+    std::thread::Builder::new().name(name).spawn(move || {
+        crate::ffi::crash_report::give_this_thread_a_signal_stack();
+        unpin_runtime_thread();
+        run()
+    })
 }
 
 /// The count that the environment variable `name` gives, or `default`.
@@ -720,11 +730,11 @@ unsafe fn pin_this_thread(_cpus: &[i32], _bad: &mut i32) -> i32 {
     PIN_UNSUPPORTED
 }
 
-/// Gives a thread of the runtime (a worker, the monitor, the timer, the deadlock watcher or a
-/// thread of the I/O poller) the CPUs that threads had before the first `pin_current`. Call it
-/// first in the thread. Such a thread starts from the thread that first needs it, and that can be
-/// a task that pinned itself to a CPU of its own. A new thread is never marked as pinned.
-pub(crate) fn unpin_runtime_thread() {
+/// Gives a thread of the runtime the CPUs that threads had before the first `pin_current`.
+/// `spawn_runtime_thread` calls it first in each such thread. Such a thread starts from the
+/// thread that first needs it, and that can be a task that pinned itself to a CPU of its own. A
+/// new thread is never marked as pinned.
+fn unpin_runtime_thread() {
     #[cfg(target_os = "linux")]
     if let Some(before) = CPUS_BEFORE_THE_FIRST_PIN.get() {
         // When the system refuses, the thread stays on the pinned CPUs. It is slower, not wrong.
@@ -849,31 +859,36 @@ mod tests {
             .collect()
     }
 
-    /// A thread pins itself to CPU 0, and then starts a thread of the runtime and a plain
-    /// thread. The plain thread gets CPU 0 from the OS. The thread of the runtime gets the CPUs
-    /// from before the pin, so it does not run on the CPU that the task wants for itself.
+    /// A thread pins itself to its first CPU, and then starts a thread of the runtime and a
+    /// plain thread. The plain thread gets the CPU of the pin from the OS. The thread of the
+    /// runtime gets all the CPUs from before the pin, so it does not run on the CPU that the
+    /// task wants for itself. Every thread of the runtime starts through `spawn_runtime_thread`.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_thread_of_the_runtime_does_not_keep_the_cpus_of_a_pinned_task() {
         let _watchdog =
             Watchdog::new("a_thread_of_the_runtime_does_not_keep_the_cpus_of_a_pinned_task");
-        let (before, plain, runtime) = std::thread::spawn(|| {
+        let (before, cpu, plain, runtime) = std::thread::spawn(|| {
             let before = cpus_of_this_thread();
+            // Under `taskset`, CPU 0 need not be one of the CPUs of the process.
+            let cpu = before[0];
             let mut bad = 0;
-            let status = unsafe { vx_task_pin_current([0].as_ptr(), 1, &mut bad) };
-            assert_eq!(status, 0, "the pin to CPU 0 did not work");
+            let status = unsafe { vx_task_pin_current([cpu as i32].as_ptr(), 1, &mut bad) };
+            assert_eq!(status, 0, "the pin to CPU {cpu} did not work");
             let plain = std::thread::spawn(cpus_of_this_thread).join().unwrap();
-            let (tx, rx) = std::sync::mpsc::channel();
-            start_thread("vx-test".to_string(), move || {
-                tx.send((cpus_of_this_thread(), vx_task_pinned())).unwrap();
-            });
-            (before, plain, rx.recv().unwrap())
+            let runtime = spawn_runtime_thread("vx-test".to_string(), || {
+                (cpus_of_this_thread(), vx_task_pinned())
+            })
+            .expect("the test could not start a thread")
+            .join()
+            .unwrap();
+            (before, cpu, plain, runtime)
         })
         .join()
         .unwrap();
         assert_eq!(
             plain,
-            vec![0],
+            vec![cpu],
             "a plain thread did not get the CPU of the pin"
         );
         assert_eq!(

@@ -865,13 +865,7 @@ impl Helpers {
         // A thread that waits counts until it takes the lock again. So more calls than such
         // threads means that one call has no thread.
         if s.0.len() > s.1 {
-            std::thread::Builder::new()
-                .name("vx-helper".into())
-                .spawn(move || {
-                    crate::ffi::crash_report::give_this_thread_a_signal_stack();
-                    crate::ffi::sched::unpin_runtime_thread();
-                    self.serve()
-                })
+            crate::ffi::sched::spawn_runtime_thread("vx-helper".into(), move || self.serve())
                 .expect("the system could not start a helper thread");
         }
         drop(s);
@@ -917,13 +911,7 @@ fn poller() -> &'static Poller {
             waiting: Mutex::new(Vec::new()),
             wake_write: pipe[1],
         }));
-        std::thread::Builder::new()
-            .name("vx-io".into())
-            .spawn(move || {
-                crate::ffi::crash_report::give_this_thread_a_signal_stack();
-                crate::ffi::sched::unpin_runtime_thread();
-                run(p, pipe[0])
-            })
+        crate::ffi::sched::spawn_runtime_thread("vx-io".into(), move || run(p, pipe[0]))
             .expect("the system could not start the I/O poller thread");
         p
     })

@@ -52,6 +52,23 @@ fn has_thread_sanitizer() -> bool {
     })
 }
 
+/// Whether the dispatch library of this build runs kernels on the CPU: the x86, the arm64 or the
+/// portable one. Only these pin a dispatch to a NUMA node. A machine with the CUDA toolkit or
+/// oneAPI builds another library. A test that checks the NUMA pin says
+/// `// REQUIRES: cpu-dispatch`.
+fn has_cpu_dispatch() -> bool {
+    let library = env!("NPU_SHARED_LIB_PATH");
+    ["vx_x86_dispatch", "vx_arm64_dispatch", "vx_host_dispatch"]
+        .iter()
+        .any(|stem| library.contains(stem))
+}
+
+/// Whether the process may run on two CPUs or more. `taskset` or a container can give it fewer.
+/// A test that pins tasks to two CPUs says `// REQUIRES: two-cpus`.
+fn has_two_cpus() -> bool {
+    std::thread::available_parallelism().is_ok_and(|n| n.get() >= 2)
+}
+
 /// `s` as one word for bash, in single quotes.
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
@@ -987,6 +1004,12 @@ fn run_lit_test_with_env(path: &Path, env: &[(&str, String)]) -> Result<(), Stri
         return Ok(());
     }
     if source.contains("// REQUIRES: nvidia-gpu") && !has_nvidia_gpu() {
+        return Ok(());
+    }
+    if source.contains("// REQUIRES: cpu-dispatch") && !has_cpu_dispatch() {
+        return Ok(());
+    }
+    if source.contains("// REQUIRES: two-cpus") && !has_two_cpus() {
         return Ok(());
     }
     if source.contains("// REQUIRES: thread-sanitizer") && !has_thread_sanitizer() {

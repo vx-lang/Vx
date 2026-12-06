@@ -5,47 +5,64 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// A task pins itself to CPU 1 with `pin_current`, and the system then reports only CPU 1 for
-// it. The pin stays after a kernel dispatch with data on NUMA node 0, which pins an unpinned
-// thread to all the CPUs of the node. A task that the pinned task spawns starts on CPU 1 too,
-// and keeps it after a dispatch. A pin to the list 0, 1 gives exactly CPUs 0 and 1.
-// CPU 100000 and CPU -1 give `NoSuchCpu` and keep the pin. The machine needs at least CPUs 0
-// and 1. The code outside a task can pin its own thread too.
+// A task pins itself to the first CPU that the process may use, with `pin_current`, and the
+// system then reports only that CPU for it. The pin stays after a kernel dispatch with data on
+// NUMA node 0, which pins an unpinned thread to all the CPUs of the node. A task that the pinned
+// task spawns starts on that CPU too, and keeps it after a dispatch. A pin to the first two CPUs
+// gives exactly these two. CPU 100000 and CPU -1 give `NoSuchCpu` and keep the pin. The code
+// outside a task can pin its own thread too, and a task that it spawns later starts on the same
+// CPU.
+//
+// The test takes its CPUs from the ones that the process may use, so it also runs under
+// `taskset` or in a container. It needs two of them (`two-cpus`). The NUMA lines come from the
+// dispatch library for the CPU (`cpu-dispatch`). A build on a machine with the CUDA toolkit or
+// oneAPI uses another library, which does not pin a dispatch to a NUMA node.
 //
 // The controls: the code after the `tasks` block keeps all its CPUs until it pins itself, and
 // the dispatch of a task that did not pin itself still pins to the node (the NUMA lines).
 //
 // In the shared runtime, and with a seed (`VX_TASK_SEED`), a task has no OS thread of its own.
-// So the call gives `Unsupported`. The other RUN lines name the default runtime, so the sweep
-// over task runtimes does not run them again. No test makes the system refuse a pin
-// (`Denied`), because that needs a cpuset of a container.
+// So the call in a task gives `Unsupported`. The code outside a task can still pin its own
+// thread. The shared runtime runs a task that this code spawns later on one of its worker
+// threads, and the worker keeps its CPUs (`WORKER`). With a seed, every task runs on the thread
+// that started the first `tasks` block, here the main thread. So that task has the CPU of the
+// pin (`SEED`). The other RUN lines name the default runtime, so the sweep over task runtimes
+// does not run them again. No test makes the system refuse a pin (`Denied`), because that needs
+// a cpuset of a container.
 //
 // REQUIRES: linux
+// REQUIRES: cpu-dispatch
+// REQUIRES: two-cpus
 // RUN: env VX_TASK_RUNTIME=threads vxc %s --host default --machine fleet/xeon-8275cl.vx 2>/dev/null | FileCheck %s
 // RUN: env VX_TASK_RUNTIME=threads vxc %s --legacy-codegen --host default --machine fleet/xeon-8275cl.vx 2>/dev/null | FileCheck %s
 // RUN: env VX_TASK_RUNTIME=threads VX_DISPATCH_VERBOSE=1 vxc %s --host default --machine fleet/xeon-8275cl.vx 2>&1 >/dev/null | FileCheck %s --check-prefix=NUMA --implicit-check-not='NUMA node 0 for this dispatch'
-// RUN: env VX_TASK_RUNTIME=shared vxc %s --host default --machine fleet/xeon-8275cl.vx 2>/dev/null | FileCheck %s --check-prefix=SHARED
-// RUN: env VX_TASK_SEED=1 vxc %s --host default --machine fleet/xeon-8275cl.vx 2>/dev/null | FileCheck %s --check-prefix=SHARED
+// RUN: env VX_TASK_RUNTIME=shared vxc %s --host default --machine fleet/xeon-8275cl.vx 2>/dev/null | FileCheck %s --check-prefixes=SHARED,WORKER
+// RUN: env VX_TASK_SEED=1 vxc %s --host default --machine fleet/xeon-8275cl.vx 2>/dev/null | FileCheck %s --check-prefixes=SHARED,SEED
 //
-// CHECK: {{^}}pin to cpu 1: pinned{{$}}
-// CHECK-NEXT: {{^}}only cpu 1 after the pin: true{{$}}
-// CHECK-NEXT: {{^}}only cpu 1 after the dispatch: true{{$}}
-// CHECK-NEXT: {{^}}only cpu 1 in a task that it spawned: true{{$}}
-// CHECK-NEXT: {{^}}only cpu 1 after a dispatch in that task: true{{$}}
-// CHECK-NEXT: {{^}}pin to cpus 0 and 1: pinned{{$}}
-// CHECK-NEXT: {{^}}only cpus 0 and 1 after the pin: true{{$}}
+// CHECK: {{^}}pin to cpu [[CPU:[0-9]+]]: pinned{{$}}
+// CHECK-NEXT: {{^}}only the first cpu after the pin: true{{$}}
+// CHECK-NEXT: {{^}}only the first cpu after the dispatch: true{{$}}
+// CHECK-NEXT: {{^}}only the first cpu in a task that it spawned: true{{$}}
+// CHECK-NEXT: {{^}}only the first cpu after a dispatch in that task: true{{$}}
+// CHECK-NEXT: {{^}}pin to the first two cpus: pinned{{$}}
+// CHECK-NEXT: {{^}}only the first two cpus after the pin: true{{$}}
 // CHECK-NEXT: {{^}}pin to cpu 100000: no such cpu 100000{{$}}
 // CHECK-NEXT: {{^}}pin to cpu -1: no such cpu -1{{$}}
-// CHECK-NEXT: {{^}}only cpus 0 and 1 after the pins that failed: true{{$}}
+// CHECK-NEXT: {{^}}only the first two cpus after the pins that failed: true{{$}}
 // CHECK-NEXT: {{^}}the code after the block kept its cpus: true{{$}}
-// CHECK-NEXT: {{^}}pin to cpu 1: pinned{{$}}
-// CHECK-NEXT: {{^}}only cpu 1 in the code after the block: true{{$}}
+// CHECK-NEXT: {{^}}pin to cpu [[CPU]]: pinned{{$}}
+// CHECK-NEXT: {{^}}only the first cpu in the code after the block: true{{$}}
+// CHECK-NEXT: {{^}}only the first cpu in a task that the code after the block spawned: true{{$}}
 //
 // NUMA: kept the CPUs that pin_current chose, and did not pin to NUMA node 0
 // NUMA: kept the CPUs that pin_current chose, and did not pin to NUMA node 0
 // NUMA: pinned to NUMA node 0 for this dispatch
 //
-// SHARED: {{^}}pin to cpu 1: unsupported{{$}}
+// SHARED: {{^}}pin to cpu [[CPU:[0-9]+]]: unsupported{{$}}
+// SHARED: {{^}}pin to cpu [[CPU]]: pinned{{$}}
+// SHARED-NEXT: {{^}}only the first cpu in the code after the block: true{{$}}
+// WORKER-NEXT: {{^}}only the first cpu in a task that the code after the block spawned: false{{$}}
+// SEED-NEXT: {{^}}only the first cpu in a task that the code after the block spawned: true{{$}}
 
 import std::task;
 import std::vec;
@@ -54,11 +71,50 @@ extern {
   fn sched_getaffinity(pid : i32, size : i64, mask : *mut u64) -> i32;
 }
 
-/// The CPUs that this thread may run on: bit N is CPU N, for CPUs 0 to 63.
-fn cpus_now() -> u64 {
+/// The CPUs that this thread may run on: bit N of word N / 64 is CPU N, for CPUs 0 to 1023.
+fn cpus_now() -> Vec<u64> {
   let mask : Vec<u64> = unsafe { Vec<u64>::zeroed(16) };
   let _ = unsafe { sched_getaffinity(0, 128, mask.as_mut_ptr()) };
-  return mask.get(0);
+  return mask;
+}
+
+/// Whether `cpu` is one of the CPUs in `mask`.
+fn has(mask : &Vec<u64>, cpu : i32) -> bool {
+  return ((mask.get(cpu / 64) >> ((cpu % 64) as u64)) & 1u64) == 1u64;
+}
+
+/// The first CPU in `mask` after `cpu`, or -1.
+fn next_cpu(mask : &Vec<u64>, cpu : i32) -> i32 {
+  let start = cpu + 1;
+  for c in start..1024 {
+    if has(mask, c) {
+      return c;
+    }
+  }
+  return -1;
+}
+
+/// Whether this thread may run on `a` and `b`, and on no other CPU. For one CPU, give it twice.
+fn only(a : i32, b : i32) -> bool {
+  let mask = cpus_now();
+  for c in 0..1024 {
+    let wanted = c == a || c == b;
+    if has(&mask, c) != wanted {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// Whether this thread may run on exactly the CPUs in `before`.
+fn kept(before : &Vec<u64>) -> bool {
+  let mask = cpus_now();
+  for w in 0..16 {
+    if mask.get(w) != before.get(w) {
+      return false;
+    }
+  }
+  return true;
 }
 
 fn say(what : i32, r : Result<void, PinError>) -> void {
@@ -88,16 +144,16 @@ fn pin_to(cpu : i32) -> void {
   say(cpu, pin_current(&cpus));
 }
 
-fn pin_to_0_and_1() -> void {
+fn pin_to_both(a : i32, b : i32) -> void {
   let mut cpus : Vec<i32> = Vec<i32>::new();
-  cpus.push(0);
-  cpus.push(1);
+  cpus.push(a);
+  cpus.push(b);
   match pin_current(&cpus) {
     Result<void, PinError>::Ok() => {
-      println!("pin to cpus 0 and 1: pinned");
+      println!("pin to the first two cpus: pinned");
     }
     Result<void, PinError>::Err(_e) => {
-      println!("pin to cpus 0 and 1: failed");
+      println!("pin to the first two cpus: failed");
     }
   }
 }
@@ -120,25 +176,32 @@ fn dispatch_on_node_0() -> void {
 
 fn main() -> i32 {
   let before = cpus_now();
+  // The first two CPUs that the process may use. Under `taskset`, they need not be 0 and 1.
+  let first = next_cpu(&before, -1);
+  let second = next_cpu(&before, first);
+  if second < 0 {
+    println!("the test needs two cpus that the process may use");
+    return 1;
+  }
   tasks {
     let pinned = spawn {
-      pin_to(1);
-      println!("only cpu 1 after the pin: {}", cpus_now() == 2);
+      pin_to(first);
+      println!("only the first cpu after the pin: {}", only(first, first));
       dispatch_on_node_0();
-      println!("only cpu 1 after the dispatch: {}", cpus_now() == 2);
+      println!("only the first cpu after the dispatch: {}", only(first, first));
       tasks {
         let inner = spawn {
-          println!("only cpu 1 in a task that it spawned: {}", cpus_now() == 2);
+          println!("only the first cpu in a task that it spawned: {}", only(first, first));
           dispatch_on_node_0();
-          println!("only cpu 1 after a dispatch in that task: {}", cpus_now() == 2);
+          println!("only the first cpu after a dispatch in that task: {}", only(first, first));
         };
         inner.join();
       }
-      pin_to_0_and_1();
-      println!("only cpus 0 and 1 after the pin: {}", cpus_now() == 3);
+      pin_to_both(first, second);
+      println!("only the first two cpus after the pin: {}", only(first, second));
       pin_to(100000);
       pin_to(-1);
-      println!("only cpus 0 and 1 after the pins that failed: {}", cpus_now() == 3);
+      println!("only the first two cpus after the pins that failed: {}", only(first, second));
     };
     pinned.join();
     let unpinned = spawn {
@@ -146,8 +209,14 @@ fn main() -> i32 {
     };
     unpinned.join();
   }
-  println!("the code after the block kept its cpus: {}", cpus_now() == before);
-  pin_to(1);
-  println!("only cpu 1 in the code after the block: {}", cpus_now() == 2);
+  println!("the code after the block kept its cpus: {}", kept(&before));
+  pin_to(first);
+  println!("only the first cpu in the code after the block: {}", only(first, first));
+  tasks {
+    let later = spawn {
+      println!("only the first cpu in a task that the code after the block spawned: {}", only(first, first));
+    };
+    later.join();
+  }
   return 0;
 }
