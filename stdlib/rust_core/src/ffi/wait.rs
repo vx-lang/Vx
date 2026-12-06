@@ -41,8 +41,8 @@ struct Bucket {
 struct Waiters {
     /// The fibers that park on a word of this bucket.
     fibers: Vec<Parked>,
-    /// The threads that sleep here with no time limit, which the deadlock watcher counts.
-    sleepers: Vec<std::thread::ThreadId>,
+    /// The threads that sleep here with no time limit.
+    sleepers: Vec<Sleeper>,
     /// The scheduler of each fiber that sleeps here on its worker's thread, under a callback.
     /// The scheduler counts it as blocked, not the watcher.
     blocked: Vec<&'static sched::Scheduler>,
@@ -51,6 +51,15 @@ struct Waiters {
     /// What each thread and fiber above waits for, for the deadlock report. A timed sleep of a
     /// thread has no note: it cannot be part of a deadlock.
     notes: Vec<Note>,
+}
+
+/// A thread that sleeps on a word with no time limit.
+struct Sleeper {
+    thread: std::thread::ThreadId,
+    /// Whether the deadlock watcher counts the thread, and so counts its sleep as a wait. A
+    /// thread that foreign code started is not in the count of threads, so its sleep must not
+    /// be in the count of waits either.
+    counted: bool,
 }
 
 /// A fiber that parks on a word.
@@ -507,8 +516,14 @@ unsafe fn wait(word: *const i64, value: i64, or_cancel: bool, deadline_ns: Optio
                     s.blocked();
                 }
                 if thread_waits {
-                    waiters.sleepers.push(std::thread::current().id());
-                    deadlock::sleep_started();
+                    let counted = deadlock::counts_this_thread();
+                    waiters.sleepers.push(Sleeper {
+                        thread: std::thread::current().id(),
+                        counted,
+                    });
+                    if counted {
+                        deadlock::sleep_started();
+                    }
                 }
                 let me = this_thread();
                 waiters.notes.push(note(me));
@@ -535,10 +550,11 @@ unsafe fn wait(word: *const i64, value: i64, or_cancel: bool, deadline_ns: Optio
                         let i = waiters
                             .sleepers
                             .iter()
-                            .position(|&t| t == me)
+                            .position(|s| s.thread == me)
                             .expect("a sleeping thread is on the list of its bucket");
-                        waiters.sleepers.swap_remove(i);
-                        deadlock::sleep_ended(1);
+                        if waiters.sleepers.swap_remove(i).counted {
+                            deadlock::sleep_ended(1);
+                        }
                     }
                 }
             }
@@ -813,7 +829,11 @@ fn wake(b: &Bucket, which: Fibers) {
 fn wake_under_the_lock(waiters: &mut Waiters, which: Fibers) -> Vec<FiberRef> {
     let fibers = take_fibers(waiters, which);
     keep_the_notes_of_parked_fibers(waiters);
-    deadlock::sleep_ended(std::mem::take(&mut waiters.sleepers).len() as i64);
+    let counted = std::mem::take(&mut waiters.sleepers)
+        .iter()
+        .filter(|s| s.counted)
+        .count();
+    deadlock::sleep_ended(counted as i64);
     for s in std::mem::take(&mut waiters.blocked) {
         s.unblocked();
     }
@@ -1250,8 +1270,26 @@ mod deadlock {
 
     const TICK: Duration = Duration::from_millis(100);
 
+    thread_local! {
+        /// Whether this thread is a task thread that `thread_started` counted.
+        static TASK_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Counts a thread that is about to start. The new thread calls `this_is_a_task_thread`
+    /// first.
     pub(crate) fn thread_started() {
         THREADS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The thread that runs this is the task thread that `thread_started` counted.
+    pub(crate) fn this_is_a_task_thread() {
+        TASK_THREAD.set(true);
+    }
+
+    /// Whether `THREADS` counts the thread that runs this: the main thread, or a task thread. A
+    /// thread that foreign code started can call a wait too, and the count does not have it.
+    pub(super) fn counts_this_thread() -> bool {
+        TASK_THREAD.get() || super::on_the_main_thread()
     }
 
     pub(crate) fn thread_ended() {
@@ -1378,7 +1416,7 @@ mod deadlock {
     }
 }
 
-pub(crate) use deadlock::{thread_ended, thread_started};
+pub(crate) use deadlock::{this_is_a_task_thread, thread_ended, thread_started};
 
 /// The watch list of `select` (docs/discussions/select_on_channels_sockets_timers_and_tokens.md,
 /// section 5): for each key, the waiter words of the `select` calls that watch it. A key is the
@@ -1588,7 +1626,7 @@ mod tests {
             .unwrap()
             .sleepers
             .iter()
-            .filter(|&&x| x == t)
+            .filter(|s| s.thread == t)
             .count()
     }
 
@@ -1662,6 +1700,57 @@ mod tests {
         let counted = sleeps(b, me);
         sleeper.join().unwrap();
         assert_eq!(counted, 0, "a woken thread still counts as waiting");
+    }
+
+    /// Whether the sleep of the thread `t` on `b` counts as a wait for the deadlock watcher, or
+    /// None while `t` does not sleep there.
+    fn sleep_counted(b: &Bucket, t: ThreadId) -> Option<bool> {
+        b.lock
+            .lock()
+            .unwrap()
+            .sleepers
+            .iter()
+            .find(|s| s.thread == t)
+            .map(|s| s.counted)
+    }
+
+    /// Sleeps a thread on a new word, and returns whether its sleep counted as a wait. The
+    /// thread first calls `this_is_a_task_thread` when `task_thread` is true.
+    fn sleep_of_a_thread_counts(task_thread: bool) -> bool {
+        let word: &'static AtomicI64 = Box::leak(Box::new(AtomicI64::new(0)));
+        let sleeper = std::thread::spawn(move || {
+            if task_thread {
+                deadlock::this_is_a_task_thread();
+            }
+            while word.load(Ordering::SeqCst) == 0 {
+                unsafe { vx_wait_while(word.as_ptr(), 0) };
+            }
+        });
+        let me = sleeper.thread().id();
+        let b = bucket(word.as_ptr());
+        let counted = loop {
+            if let Some(counted) = sleep_counted(b, me) {
+                break counted;
+            }
+            std::thread::yield_now();
+        };
+        word.store(1, Ordering::SeqCst);
+        wake(b, Fibers::None);
+        sleeper.join().unwrap();
+        counted
+    }
+
+    // A thread that foreign code started is not in the watcher's count of threads. If its wait
+    // counted, the count of waits could equal the count of threads while the main thread still
+    // works, and the watcher would stop a program that makes progress.
+    #[test]
+    fn the_sleep_of_a_thread_that_foreign_code_started_is_not_a_counted_wait() {
+        assert!(!sleep_of_a_thread_counts(false));
+    }
+
+    #[test]
+    fn the_sleep_of_a_task_thread_is_a_counted_wait() {
+        assert!(sleep_of_a_thread_counts(true));
     }
 
     #[test]
