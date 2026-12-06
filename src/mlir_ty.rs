@@ -17,29 +17,10 @@
 use crate::syntax::ElementType;
 
 /// The MLIR spelling of a scalar element type, or `None` when the flat path has no lowering for it.
+/// LLVM has no type for the fp8 and fp4 types. The `vx-expand-narrow-floats` pass writes their
+/// conversions as integer operations.
 pub fn mlir_scalar(elem: &ElementType) -> Option<&'static str> {
-    use ElementType::*;
-    Some(match elem {
-        F16 => "f16",
-        F32 => "f32",
-        F64 => "f64",
-        BF16 => "bf16",
-        I4 | U4 => "i4",
-        I8 | U8 => "i8",
-        I16 | U16 => "i16",
-        I32 | U32 => "i32",
-        I64 | U64 | USize => "i64",
-        I128 | U128 => "i128",
-        I256 | U256 => "i256",
-        Bool => "i1",
-        // LLVM has no type for these. The `vx-expand-narrow-floats` pass writes their
-        // conversions as integer operations.
-        F8E4M3 => "f8E4M3FN",
-        F8E5M2 => "f8E5M2",
-        F4E2M1 => "f4E2M1FN",
-        F8E8M0 => "f8E8M0FNU",
-        Generic(_) => return None,
-    })
+    ScalarTy::of(elem).map(ScalarTy::spelling)
 }
 
 /// The operation that turns an integer of type `elem` into an `index`. An unsigned integer needs
@@ -108,4 +89,384 @@ pub fn float_elem_of_mlir(spelling: &str) -> Option<ElementType> {
         "bf16" => BF16,
         _ => return None,
     })
+}
+
+/// A scalar MLIR type. An MLIR integer has no sign, so `u32` and `i32` are both `i32`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScalarTy {
+    /// An integer of this many bits: 1, 4, 8, 16, 32, 64, 128 or 256. `ScalarTy::of` makes it.
+    Int(u32),
+    F16,
+    BF16,
+    F32,
+    F64,
+    F8E4M3FN,
+    F8E5M2,
+    F4E2M1FN,
+    F8E8M0FNU,
+}
+
+impl ScalarTy {
+    /// The MLIR type of a scalar element type. `None` for a generic.
+    pub fn of(elem: &ElementType) -> Option<Self> {
+        use ElementType::*;
+        Some(match elem {
+            F16 => Self::F16,
+            F32 => Self::F32,
+            F64 => Self::F64,
+            BF16 => Self::BF16,
+            Bool => Self::Int(1),
+            I4 | U4 => Self::Int(4),
+            I8 | U8 => Self::Int(8),
+            I16 | U16 => Self::Int(16),
+            I32 | U32 => Self::Int(32),
+            I64 | U64 | USize => Self::Int(64),
+            I128 | U128 => Self::Int(128),
+            I256 | U256 => Self::Int(256),
+            F8E4M3 => Self::F8E4M3FN,
+            F8E5M2 => Self::F8E5M2,
+            F4E2M1 => Self::F4E2M1FN,
+            F8E8M0 => Self::F8E8M0FNU,
+            Generic(_) => return None,
+        })
+    }
+
+    /// The element type that this MLIR type holds. An integer gives its signed type, and `i1`
+    /// gives `bool`.
+    pub fn element(self) -> ElementType {
+        use ElementType::*;
+        match self {
+            Self::Int(1) => Bool,
+            Self::Int(4) => I4,
+            Self::Int(8) => I8,
+            Self::Int(16) => I16,
+            Self::Int(32) => I32,
+            Self::Int(64) => I64,
+            Self::Int(128) => I128,
+            Self::Int(256) => I256,
+            Self::Int(bits) => panic!("no element type has {bits} bits"),
+            Self::F16 => F16,
+            Self::BF16 => BF16,
+            Self::F32 => F32,
+            Self::F64 => F64,
+            Self::F8E4M3FN => F8E4M3,
+            Self::F8E5M2 => F8E5M2,
+            Self::F4E2M1FN => F4E2M1,
+            Self::F8E8M0FNU => F8E8M0,
+        }
+    }
+
+    /// The size of the type in bits.
+    pub fn bits(self) -> u32 {
+        match self {
+            Self::Int(bits) => bits,
+            Self::F4E2M1FN => 4,
+            Self::F8E4M3FN | Self::F8E5M2 | Self::F8E8M0FNU => 8,
+            Self::F16 | Self::BF16 => 16,
+            Self::F32 => 32,
+            Self::F64 => 64,
+        }
+    }
+
+    pub fn is_float(self) -> bool {
+        !matches!(self, Self::Int(_))
+    }
+
+    /// The scalar type that a program wrote, such as `f32` in an `mlir!` block.
+    pub fn from_program_text(text: &str) -> Option<Self> {
+        Some(match text {
+            "i1" => Self::Int(1),
+            "i4" => Self::Int(4),
+            "i8" => Self::Int(8),
+            "i16" => Self::Int(16),
+            "i32" => Self::Int(32),
+            "i64" => Self::Int(64),
+            "i128" => Self::Int(128),
+            "i256" => Self::Int(256),
+            "f16" => Self::F16,
+            "bf16" => Self::BF16,
+            "f32" => Self::F32,
+            "f64" => Self::F64,
+            "f8E4M3FN" => Self::F8E4M3FN,
+            "f8E5M2" => Self::F8E5M2,
+            "f4E2M1FN" => Self::F4E2M1FN,
+            "f8E8M0FNU" => Self::F8E8M0FNU,
+            _ => return None,
+        })
+    }
+
+    /// The MLIR spelling, such as `i32` or `f8E4M3FN`.
+    pub fn spelling(self) -> &'static str {
+        match self {
+            Self::Int(1) => "i1",
+            Self::Int(4) => "i4",
+            Self::Int(8) => "i8",
+            Self::Int(16) => "i16",
+            Self::Int(32) => "i32",
+            Self::Int(64) => "i64",
+            Self::Int(128) => "i128",
+            Self::Int(256) => "i256",
+            Self::Int(bits) => panic!("no element type has {bits} bits"),
+            Self::F16 => "f16",
+            Self::BF16 => "bf16",
+            Self::F32 => "f32",
+            Self::F64 => "f64",
+            Self::F8E4M3FN => "f8E4M3FN",
+            Self::F8E5M2 => "f8E5M2",
+            Self::F4E2M1FN => "f4E2M1FN",
+            Self::F8E8M0FNU => "f8E8M0FNU",
+        }
+    }
+}
+
+impl std::fmt::Display for ScalarTy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.spelling())
+    }
+}
+
+/// A strided layout: the stride of each dimension and the offset of the first element. `None`
+/// is a value that is known only when the program runs, which MLIR spells `?`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Strided {
+    pub strides: Vec<Option<i64>>,
+    pub offset: Option<i64>,
+}
+
+/// The type of a tensor in the flat code generator: a memref with its extents, its element, an
+/// optional strided layout and an optional memory space. `None` is an extent known only when
+/// the program runs. It prints as its MLIR spelling, such as
+/// `memref<4x?xf32, strided<[?, 1], offset: ?>, 3>`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MemrefTy {
+    dims: Vec<Option<i64>>,
+    elem: ScalarTy,
+    layout: Option<Strided>,
+    space: Option<i32>,
+}
+
+impl MemrefTy {
+    /// A memref in host memory with no layout, so its strides are those of a row-major array.
+    pub fn new(dims: Vec<Option<i64>>, elem: ScalarTy) -> Self {
+        Self {
+            dims,
+            elem,
+            layout: None,
+            space: None,
+        }
+    }
+
+    /// The same memref with a strided layout, one stride for each dimension.
+    pub fn strided(self, strides: Vec<Option<i64>>, offset: Option<i64>) -> Self {
+        assert_eq!(
+            strides.len(),
+            self.dims.len(),
+            "one stride for each dimension"
+        );
+        Self {
+            layout: Some(Strided { strides, offset }),
+            ..self
+        }
+    }
+
+    /// The same memref in memory space `space`, or in host memory for `None`.
+    pub fn in_space(self, space: Option<i32>) -> Self {
+        Self { space, ..self }
+    }
+
+    /// The same memref with no layout.
+    pub fn without_layout(&self) -> Self {
+        Self {
+            layout: None,
+            ..self.clone()
+        }
+    }
+
+    pub fn dims(&self) -> &[Option<i64>] {
+        &self.dims
+    }
+
+    pub fn rank(&self) -> usize {
+        self.dims.len()
+    }
+
+    pub fn elem(&self) -> ScalarTy {
+        self.elem
+    }
+
+    pub fn layout(&self) -> Option<&Strided> {
+        self.layout.as_ref()
+    }
+
+    pub fn space(&self) -> Option<i32> {
+        self.space
+    }
+
+    /// Whether every extent is known at compile time.
+    pub fn has_static_shape(&self) -> bool {
+        self.dims.iter().all(Option::is_some)
+    }
+
+    /// The memref type that a program wrote in an `mlir!` block, such as `memref<? x 4 x f32, 3>`.
+    /// The flat code generator has no MLIR context to parse it with. This reads only the forms
+    /// that `MemrefTy` prints, and gives `None` for any other text.
+    pub fn from_program_text(text: &str) -> Option<Self> {
+        let text: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        let body = text.strip_prefix("memref<")?.strip_suffix('>')?;
+        let (shape, mut rest) = match body.split_once(',') {
+            Some((shape, rest)) => (shape, Some(rest)),
+            None => (body, None),
+        };
+        let mut parts: Vec<&str> = shape.split('x').collect();
+        let elem = ScalarTy::from_program_text(parts.pop()?)?;
+        let dims = parts.into_iter().map(read_extent).collect::<Option<_>>()?;
+        let mut ty = Self::new(dims, elem);
+        if let Some(layout) = rest.and_then(|r| r.strip_prefix("strided<[")) {
+            let (strides, after) = layout.split_once("],offset:")?;
+            let (offset, after) = after.split_once('>')?;
+            let strides: Vec<Option<i64>> = if strides.is_empty() {
+                Vec::new()
+            } else {
+                strides.split(',').map(read_extent).collect::<Option<_>>()?
+            };
+            if strides.len() != ty.rank() {
+                return None;
+            }
+            ty = ty.strided(strides, read_extent(offset)?);
+            rest = match after {
+                "" => None,
+                after => Some(after.strip_prefix(',')?),
+            };
+        }
+        if let Some(space) = rest {
+            ty = ty.in_space(Some(space.parse().ok()?));
+        }
+        Some(ty)
+    }
+}
+
+/// A number, or `?` for a value known only when the program runs. `None` for any other text.
+fn read_extent(text: &str) -> Option<Option<i64>> {
+    match text {
+        "?" => Some(None),
+        n => n.parse().ok().map(Some),
+    }
+}
+
+/// `n`, or `?` for a value known only when the program runs.
+fn write_extent(f: &mut std::fmt::Formatter<'_>, n: Option<i64>) -> std::fmt::Result {
+    match n {
+        Some(n) => write!(f, "{n}"),
+        None => f.write_str("?"),
+    }
+}
+
+impl std::fmt::Display for MemrefTy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("memref<")?;
+        for &d in &self.dims {
+            write_extent(f, d)?;
+            f.write_str("x")?;
+        }
+        write!(f, "{}", self.elem)?;
+        if let Some(Strided { strides, offset }) = &self.layout {
+            f.write_str(", strided<[")?;
+            for (k, &s) in strides.iter().enumerate() {
+                if k > 0 {
+                    f.write_str(", ")?;
+                }
+                write_extent(f, s)?;
+            }
+            f.write_str("], offset: ")?;
+            write_extent(f, *offset)?;
+            f.write_str(">")?;
+        }
+        if let Some(space) = self.space {
+            write!(f, ", {space}")?;
+        }
+        f.write_str(">")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_scalar_type_keeps_its_width_and_loses_its_sign() {
+        let u32_ty = ScalarTy::of(&ElementType::U32).unwrap();
+        assert_eq!(u32_ty, ScalarTy::Int(32));
+        assert_eq!(u32_ty.element(), ElementType::I32);
+        assert_eq!(ScalarTy::of(&ElementType::Bool).unwrap().to_string(), "i1");
+        let fp8 = ScalarTy::of(&ElementType::F8E4M3).unwrap();
+        assert_eq!((fp8.to_string().as_str(), fp8.bits()), ("f8E4M3FN", 8));
+        assert_eq!(ScalarTy::F4E2M1FN.bits(), 4);
+        assert!(ScalarTy::BF16.is_float() && !ScalarTy::Int(8).is_float());
+    }
+
+    #[test]
+    fn a_memref_type_prints_as_mlir_spells_it() {
+        let f32_ty = ScalarTy::F32;
+        assert_eq!(
+            MemrefTy::new(vec![Some(2), Some(3)], f32_ty).to_string(),
+            "memref<2x3xf32>"
+        );
+        assert_eq!(
+            MemrefTy::new(Vec::new(), ScalarTy::Int(32)).to_string(),
+            "memref<i32>"
+        );
+        assert_eq!(
+            MemrefTy::new(vec![None, Some(4)], ScalarTy::F16).to_string(),
+            "memref<?x4xf16>"
+        );
+        assert_eq!(
+            MemrefTy::new(vec![Some(4)], f32_ty)
+                .strided(vec![Some(1)], Some(0))
+                .to_string(),
+            "memref<4xf32, strided<[1], offset: 0>>"
+        );
+        assert_eq!(
+            MemrefTy::new(vec![Some(4), None], f32_ty)
+                .strided(vec![None, Some(1)], None)
+                .in_space(Some(3))
+                .to_string(),
+            "memref<4x?xf32, strided<[?, 1], offset: ?>, 3>"
+        );
+    }
+
+    #[test]
+    fn a_memref_type_that_a_program_wrote_reads_back() {
+        let read = |text: &str| MemrefTy::from_program_text(text);
+        assert_eq!(
+            read("memref<? x ? x f32>"),
+            Some(MemrefTy::new(vec![None, None], ScalarTy::F32))
+        );
+        assert_eq!(
+            read("memref<32xi32, 3>"),
+            Some(MemrefTy::new(vec![Some(32)], ScalarTy::Int(32)).in_space(Some(3)))
+        );
+        assert_eq!(
+            read("memref<?x?xf16, strided<[?, 1], offset: ?>>"),
+            Some(MemrefTy::new(vec![None, None], ScalarTy::F16).strided(vec![None, Some(1)], None))
+        );
+        assert_eq!(
+            read("memref<i1>"),
+            Some(MemrefTy::new(Vec::new(), ScalarTy::Int(1)))
+        );
+        let spaced_view = MemrefTy::new(vec![Some(4), None], ScalarTy::BF16)
+            .strided(vec![None, Some(1)], Some(0))
+            .in_space(Some(3));
+        assert_eq!(read(&spaced_view.to_string()), Some(spaced_view));
+    }
+
+    #[test]
+    fn a_written_type_that_memref_ty_cannot_hold_reads_as_none() {
+        let read = |text: &str| MemrefTy::from_program_text(text);
+        assert_eq!(read("memref<?xindex>"), None);
+        assert_eq!(read("memref<4xvector<4xf32>>"), None);
+        assert_eq!(read("memref<4xf32, strided<[1]>>"), None);
+        assert_eq!(read("memref<4xf32, strided<[1, 1], offset: 0>>"), None);
+        assert_eq!(read("memref<4xf32, #gpu.address_space<workgroup>>"), None);
+        assert_eq!(read("tensor<4xf32>"), None);
+    }
 }

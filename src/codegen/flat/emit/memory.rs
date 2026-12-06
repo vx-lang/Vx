@@ -38,7 +38,7 @@ impl FnEmit<'_> {
                 .func
                 .params
                 .get(ins.imm as usize)
-                .and_then(|(_, ty)| crate::codegen::flat::ty_mlir(ty, self.ctx).ok())
+                .and_then(|(_, ty)| crate::codegen::flat::ty_memref(ty, self.ctx))
                 .or_else(|| tensor_memref_ty(elem, shape));
         } else if self.ctx.aggs.contains_key(&gid) {
             // A by-value aggregate parameter (`self : Option<i32>` in `Option::unwrap`, a

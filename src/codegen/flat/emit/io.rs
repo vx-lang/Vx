@@ -21,7 +21,7 @@ impl FnEmit<'_> {
             .ok_or(crate::emitter_gap!())?
             .clone()
         {
-            let et = memref_elem(&memty).ok_or(crate::emitter_gap!())?;
+            let et = memty.elem();
             // MLIR integers carry no sign, so the tensor's own element type says whether an
             // `i8` memref holds `u8`s.
             let unsigned = self
@@ -35,17 +35,17 @@ impl FnEmit<'_> {
                     )
                 });
             let helper = match (et, unsigned) {
-                ("f32", _) => "printMemrefF32",
-                ("f64", _) => "printMemrefF64",
-                ("i32", true) => "printMemrefU32",
-                ("i64", true) => "printMemrefU64",
-                ("i32", false) => "printMemrefI32",
-                ("i64", false) => "printMemrefI64",
-                ("bf16", _) => "printMemrefBF16",
-                ("i8", true) => "printMemrefU8",
-                ("i16", true) => "printMemrefU16",
-                ("i8", false) => "printMemrefI8",
-                ("i16", false) => "printMemrefI16",
+                (ScalarTy::F32, _) => "printMemrefF32",
+                (ScalarTy::F64, _) => "printMemrefF64",
+                (ScalarTy::Int(32), true) => "printMemrefU32",
+                (ScalarTy::Int(64), true) => "printMemrefU64",
+                (ScalarTy::Int(32), false) => "printMemrefI32",
+                (ScalarTy::Int(64), false) => "printMemrefI64",
+                (ScalarTy::BF16, _) => "printMemrefBF16",
+                (ScalarTy::Int(8), true) => "printMemrefU8",
+                (ScalarTy::Int(16), true) => "printMemrefU16",
+                (ScalarTy::Int(8), false) => "printMemrefI8",
+                (ScalarTy::Int(16), false) => "printMemrefI16",
                 _ => return Err(crate::emitter_gap!()),
             };
             let c = format!("%pc{idx}");

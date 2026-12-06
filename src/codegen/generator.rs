@@ -489,22 +489,6 @@ pub(crate) fn scalar_bits(ty: Type<'_>) -> Option<u32> {
         .then(|| unsafe { mlir_sys::mlirFloatTypeGetWidth(ty.to_raw()) })
 }
 
-/// The width in bits of a scalar MLIR type, so `i8` gives 8. `None` for anything with no
-/// width of its own, such as a pointer or an aggregate.
-pub(crate) fn scalar_type_bits(ty_text: &str) -> Option<u32> {
-    if let Some(bits) = ty_text.strip_prefix('i').and_then(|r| r.parse().ok()) {
-        return Some(bits);
-    }
-    match ty_text {
-        "f4E2M1FN" => Some(4),
-        "f8E4M3FN" | "f8E5M2" | "f8E8M0FNU" => Some(8),
-        "f16" | "bf16" => Some(16),
-        "f32" => Some(32),
-        "f64" => Some(64),
-        _ => None,
-    }
-}
-
 /// The lowered payload type of each enum variant: by the enum's struct name, then by the
 /// variant and the position.
 pub(crate) type EnumPayloads<'c> =

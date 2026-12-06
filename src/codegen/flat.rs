@@ -30,7 +30,7 @@ use crate::bytecode::{HirInstruction, Opcode, AFFINE_FOR_BRANCHES};
 use crate::decline::{Decline, Lowered};
 use crate::gid::TypeId;
 use crate::hir::flatten::{ptr_gid, tensor_gid_of, DYN_DIM};
-use crate::mlir_ty::{mlir_scalar, mlir_vector, VectorTy};
+use crate::mlir_ty::{mlir_scalar, mlir_vector, MemrefTy, ScalarTy, VectorTy};
 use crate::registry::ImmutableGlobalRegistry;
 use crate::syntax::scalar_of;
 use crate::syntax::{is_void_ty, Dim, ElementType, Function, Type};
@@ -260,17 +260,17 @@ fn peel_wrappers(ty: &Type) -> &Type {
 /// `None` for a non-tensor, or for a `Tensor` dimension that is not a literal. A shaped value
 /// reaching a dynamic position is cast to it rather than spelled as one, so a signature written
 /// here never contradicts what the body produces.
-fn tensor_memref_of_type(ty: &Type) -> Option<String> {
+fn tensor_memref_of_type(ty: &Type) -> Option<MemrefTy> {
     match peel_wrappers(ty) {
         Type::Tensor(elem, dims, _) => {
             let mut shape = Vec::with_capacity(dims.len());
             for d in dims {
                 shape.push(match d {
-                    Dim::Dyn(_) => DYN_DIM.to_string(),
-                    _ => d.literal()?.parse::<i64>().ok()?.to_string(),
+                    Dim::Dyn(_) => None,
+                    _ => Some(d.literal()?.parse::<i64>().ok()?),
                 });
             }
-            tensor_memref_ty(elem, &shape)
+            Some(MemrefTy::new(shape, ScalarTy::of(elem)?))
         }
         _ => None,
     }
@@ -278,7 +278,7 @@ fn tensor_memref_of_type(ty: &Type) -> Option<String> {
 
 /// The memref of the tensor that a `&Tensor` or `&mut Tensor` names. A function that returns
 /// such a reference returns the memref, as a parameter of that type is the memref.
-pub(crate) fn borrowed_tensor_memref(ty: &Type) -> Option<String> {
+pub(crate) fn borrowed_tensor_memref(ty: &Type) -> Option<MemrefTy> {
     match peel_wrappers(ty) {
         Type::Borrow { inner, .. } => tensor_memref_of_type(inner),
         _ => None,
@@ -294,15 +294,14 @@ pub(crate) fn borrowed_tensor_memref(ty: &Type) -> Option<String> {
 /// The AST path applies the same rule in `generator::returns_through_slot`, and the two have to
 /// agree: every fixture runs on both back ends against one set of CHECK lines, and a caller on one
 /// path can link a body compiled by the other.
-pub(crate) fn returns_through_slot(ty: &Type) -> Option<String> {
+pub(crate) fn returns_through_slot(ty: &Type) -> Option<MemrefTy> {
     // A placed tensor stays where it was placed: the callee hands back its buffer, which the
     // caller frees through its plugin, rather than copying it into a slot on the caller's stack.
     if crate::codegen::generator::written_placement(ty).is_some() {
         return None;
     }
     let memty = tensor_memref_of_type(ty)?;
-    // A `?` is an extent known only when the program runs.
-    (!memty.contains('?')).then_some(memty)
+    memty.has_static_shape().then_some(memty)
 }
 
 /// The stream position of the instruction whose result buffer can be the return slot itself, so
@@ -686,7 +685,7 @@ pub struct Callee {
     pub ret_void: bool,
     /// The memref spelling when the callee returns a statically shaped tensor (wrappers peeled) --
     /// the call's result is then a memref value tracked in `mem_of`.
-    pub ret_tensor: Option<String>,
+    pub ret_tensor: Option<MemrefTy>,
     /// The vector type a callee returning `<N x T>` gives back.
     pub ret_vec: Option<VectorTy>,
     /// Whether the returned tensor is placed in another memory. Such a result is handed back
@@ -697,7 +696,7 @@ pub struct Callee {
     pub ret_reference: bool,
     /// The memref spelling of each tensor parameter, by value or by reference; `None` for any
     /// other parameter. A row passed in is a strided view, and is cast to this at the call.
-    pub param_tensors: Vec<Option<String>>,
+    pub param_tensors: Vec<Option<MemrefTy>>,
     /// For `ensures valid(return, n)`: the length `n` and the size of an element in bytes. After
     /// the call, an `llvm.intr.assume` says that `n` elements at the result can be read.
     pub ret_valid: Option<(crate::hir::check::pointer_clauses::Length, u64)>,
@@ -1185,7 +1184,7 @@ pub struct EmitCtx {
     pub topo_archs: HashMap<i64, DeclaredArch>,
     /// The program's `const` tables as (global name, memref type), in the registry's order, which
     /// is what a `ConstTable` instruction's `imm` counts in.
-    pub const_tables: Vec<(String, String)>,
+    pub const_tables: Vec<(String, MemrefTy)>,
     /// The mangled types, among those that a parameter's `&` points to, that hold a
     /// `SharedCell`. A `&` to one of them is not `llvm.readonly`.
     pub shared_cell_types: std::collections::HashSet<String>,
@@ -1593,16 +1592,7 @@ pub(crate) fn ty_mlir(ty: &Type, ctx: &EmitCtx) -> Lowered<String> {
     if let Some(inner) = crate::syntax::types::transfer_token_inner(ty) {
         return ty_mlir(inner, ctx);
     }
-    let ty = peel_wrappers(ty); // Verified/Ref/Pinned spell as their runtime inner type
-                                // A borrowed tensor is spelled as the tensor. A memref is already a reference, and a call
-                                // site hands over the memref itself; `!llvm.ptr` gave the signature a type nothing passes
-                                // (Vx#417).
-    let ty = match ty {
-        Type::Borrow { inner, .. } if crate::hir::flatten::tensor_gid_of(inner).is_some() => {
-            peel_wrappers(inner)
-        }
-        other => other,
-    };
+    let ty = runtime_ty(ty);
     if let Some(e) = scalar_of(ty) {
         Ok(mlir_scalar(&e)
             .ok_or(Decline::TypeNotModelled {
@@ -1618,28 +1608,7 @@ pub(crate) fn ty_mlir(ty: &Type, ctx: &EmitCtx) -> Lowered<String> {
             what: "a vector element with no MLIR spelling",
         })
     } else if let Some(gid) = tensor_gid_of(ty) {
-        let (elem, shape) = ctx.tensors.get(&gid).ok_or(Decline::TypeNotModelled {
-            what: "a tensor with no recorded shape",
-        })?;
-        let memty = tensor_memref_ty(elem, shape).ok_or(Decline::TypeNotModelled {
-            what: "a tensor with no memref spelling",
-        })?;
-        // A tensor in a `scope: sm` space is in shared memory, as where it is made, so a
-        // function can take it.
-        let shared = ty
-            .placement()
-            .map(|p| crate::arch::memory_space_dispatch_id(&p.space) as u64)
-            .and_then(|id| ctx.subspaces.get(&id))
-            .and_then(|s| s.scope.as_deref())
-            == Some("sm");
-        if !shared {
-            return Ok(memty);
-        }
-        let space = crate::arch::address_space_for_arch(None, crate::arch::AddressSpace::Workgroup);
-        Ok(format!(
-            "{}, {space}>",
-            memty.strip_suffix('>').ok_or(crate::emitter_gap!())?
-        ))
+        Ok(signature_memref(ty, gid, ctx)?.to_string())
     } else if let Some(gid) = ctx.agg_gid(ty) {
         Ok(ctx
             .aggs
@@ -1654,6 +1623,53 @@ pub(crate) fn ty_mlir(ty: &Type, ctx: &EmitCtx) -> Lowered<String> {
             what: "a type with no MLIR spelling",
         })
     }
+}
+
+/// The type that a value of type `ty` has when the program runs: `Verified`, `Ref` and `Pinned`
+/// are their inner type, and a borrowed tensor is the tensor. A memref is already a reference,
+/// and a call site hands over the memref itself. `!llvm.ptr` gave the signature a type that
+/// nothing passes (Vx#417).
+fn runtime_ty(ty: &Type) -> &Type {
+    match peel_wrappers(ty) {
+        Type::Borrow { inner, .. } if tensor_gid_of(inner).is_some() => peel_wrappers(inner),
+        other => other,
+    }
+}
+
+/// The memref type of the tensor `ty`, whose type id is `gid`, in a function signature.
+fn signature_memref(ty: &Type, gid: TypeId, ctx: &EmitCtx) -> Lowered<MemrefTy> {
+    let (elem, shape) = ctx.tensors.get(&gid).ok_or(Decline::TypeNotModelled {
+        what: "a tensor with no recorded shape",
+    })?;
+    let memty = tensor_memref_ty(elem, shape).ok_or(Decline::TypeNotModelled {
+        what: "a tensor with no memref spelling",
+    })?;
+    // A tensor in a `scope: sm` space is in shared memory, as where it is made, so a function
+    // can take it.
+    let shared = ty
+        .placement()
+        .map(|p| crate::arch::memory_space_dispatch_id(&p.space) as u64)
+        .and_then(|id| ctx.subspaces.get(&id))
+        .and_then(|s| s.scope.as_deref())
+        == Some("sm");
+    if !shared {
+        return Ok(memty);
+    }
+    let space = crate::arch::address_space_for_arch(None, crate::arch::AddressSpace::Workgroup);
+    Ok(memty.in_space(Some(space)))
+}
+
+/// The memref type of a tensor in a signature position, as `ty_mlir` spells it. `None` when
+/// `ty` is not a tensor.
+pub(crate) fn ty_memref(ty: &Type, ctx: &EmitCtx) -> Option<MemrefTy> {
+    if crate::syntax::types::is_copy_token(ty) {
+        return None;
+    }
+    if let Some(inner) = crate::syntax::types::transfer_token_inner(ty) {
+        return ty_memref(inner, ctx);
+    }
+    let ty = runtime_ty(ty);
+    signature_memref(ty, tensor_gid_of(ty)?, ctx).ok()
 }
 
 /// The comment before the wrapper of an `mlir!` block, followed by the block's line and column.
@@ -2194,46 +2210,6 @@ fn mlir_escape_bytes(bytes: &[u8]) -> String {
     out
 }
 
-/// The element type of a memref type string, e.g. `memref<2x4xf32> -> "f32"`,
-/// `memref<4xf32, strided<…>> -> "f32"`.
-fn memref_elem(memty: &str) -> Option<&str> {
-    memref_lead_dims_and_elem(memty).map(|(_, e)| e)
-}
-
-/// The element type of a memref type string. An integer reads as its signed type, as in
-/// [`elem_from_mlir_scalar`].
-fn memref_elem_type(memty: &str) -> Option<ElementType> {
-    memref_elem(memty).and_then(elem_from_mlir_scalar)
-}
-
-/// The dims prefix (`2x4x`) and element (`f32`) of a memref type string. `memref<2x4xf32> ->
-/// ("2x4x", "f32")`; a layout suffix (`, strided<…>`) is dropped.
-pub(crate) fn memref_lead_dims_and_elem(memty: &str) -> Option<(&str, &str)> {
-    let inner = memty.strip_prefix("memref<")?;
-    let inner = inner.split(',').next()?.trim_end_matches('>');
-    let elem_start = inner.rfind('x').map(|i| i + 1).unwrap_or(0);
-    Some((&inner[..elem_start], &inner[elem_start..]))
-}
-
-/// The static length of a **rank-1** memref, e.g. `memref<4xf32, strided<…>> -> 4`. This is the
-/// width of the `vector<Nx…>` a reduction loads the slice into.
-///
-/// `None` for any higher rank, matching the AST path's `slice_vec_len`. The load addresses a
-/// single index, so a rank-2 operand would be read with one index too few and MLIR rejects the op.
-/// Taking the leading dimension without checking the rank answered `memref<4x4xf32>` with 4 and
-/// left the caller no way to tell.
-fn memref_lead_dim(memty: &str) -> Option<i64> {
-    let inner = memty.strip_prefix("memref<")?;
-    // The shape is the text before any `, strided<…>` layout, e.g. `4xf32`; exactly one `x`
-    // separating a dimension from the element type is rank 1.
-    let shape = inner.split(',').next()?.trim_end_matches('>');
-    let parts: Vec<&str> = shape.split('x').collect();
-    if parts.len() != 2 {
-        return None;
-    }
-    parts[0].parse::<i64>().ok()
-}
-
 /// ` {alignment = 16 : i64}` when a whole-row vector access is provably 16-byte aligned, else
 /// nothing. Without it the memref lowering stamps the element's alignment (4 for f32), NVPTX
 /// cannot fuse the access, and a `vector.load` of a row arrives on the device as N scalar
@@ -2271,7 +2247,7 @@ fn coerce_vector(
     op_reg: u32,
     want: &VectorTy,
     names: &[String],
-    mem_of: &[Option<String>],
+    mem_of: &[Option<MemrefTy>],
     vec_of: &[Option<VectorTy>],
     etypes: &[Option<ElementType>],
 ) -> Lowered<String> {
@@ -2318,7 +2294,7 @@ fn coerce_vector(
         let c0 = format!("%vc{tag}");
         let v = format!("%vl{tag}");
         body.push_str(&format!("  {c0} = arith.constant 0 : index\n"));
-        let row_elem = memref_elem_type(&m).ok_or(crate::emitter_gap!())?;
+        let row_elem = m.elem().element();
         // Half-precision STORAGE widens on load (Vx#320): load the narrow vector and
         // `arith.extf` it wide. The narrow row still earns the alignment attribute on its own
         // terms (64 halves are 128 bytes -- v8 packs).
@@ -2390,20 +2366,9 @@ pub(crate) fn memref_descriptor_ty(rank: usize) -> String {
     format!("!llvm.struct<(ptr, ptr, i64, array<{rank} x i64>, array<{rank} x i64>)>")
 }
 
-fn tensor_memref_ty(elem: &ElementType, shape: &[String]) -> Option<String> {
-    let et = mlir_scalar(elem)?;
-    let dims: String = shape
-        .iter()
-        .map(|d| {
-            let d = if d.parse::<i64>().is_ok() {
-                d.as_str()
-            } else {
-                "?"
-            };
-            format!("{d}x")
-        })
-        .collect();
-    Some(format!("memref<{dims}{et}>"))
+fn tensor_memref_ty(elem: &ElementType, shape: &[String]) -> Option<MemrefTy> {
+    let dims = shape.iter().map(|d| d.parse::<i64>().ok()).collect();
+    Some(MemrefTy::new(dims, ScalarTy::of(elem)?))
 }
 
 /// The slot of a local: the memory that holds its value. A `Store` writes the value and a
@@ -2425,7 +2390,7 @@ pub(crate) enum SlotValue {
     /// A pointer, `!llvm.ptr`.
     Pointer,
     /// A tensor: its memref type.
-    Tensor(String),
+    Tensor(MemrefTy),
 }
 
 impl SlotValue {
@@ -2435,7 +2400,7 @@ impl SlotValue {
             SlotValue::Scalar(e) => mlir_scalar(e).ok_or(crate::emitter_gap!())?.to_string(),
             SlotValue::Vector(v) => v.to_string(),
             SlotValue::Pointer => "!llvm.ptr".to_string(),
-            SlotValue::Tensor(mt) => mt.clone(),
+            SlotValue::Tensor(mt) => mt.to_string(),
         })
     }
 }
@@ -2469,7 +2434,7 @@ pub(crate) struct FnEmit<'a> {
     /// its SSA name and memref type. The function then returns nothing and writes its result
     /// into this buffer, which the caller owns. `None` for every other return type, which still
     /// returns by value. See `returns_through_slot`.
-    pub(crate) ret_slot: Option<(String, String)>,
+    pub(crate) ret_slot: Option<(String, MemrefTy)>,
     /// How far the declared parameters are shifted in the MLIR signature. The return slot is the
     /// first parameter when there is one, so `fn f(a, b)` becomes `@f(%ret, %arg1, %arg2)` and a
     /// `Load` of declared parameter `i` names `%arg{i + 1}`.
@@ -2522,11 +2487,11 @@ pub(crate) struct FnEmit<'a> {
     pub(crate) agg_val_of: Vec<Option<TypeId>>,
     /// The memref type string for each register that holds a tensor (from `TensorAlloc`), so a
     /// `TensorIndex`/`TensorStore` on it prints the right `memref<...>`.
-    pub(crate) mem_of: Vec<Option<String>>,
+    pub(crate) mem_of: Vec<Option<MemrefTy>>,
     /// For a scalar-element *place* register (a `TensorIndex` with `imm = 1`): the base memref
     /// name, an `index`-typed index SSA name, and the base memref type — everything the following
     /// `TensorStore` needs to emit `memref.store %v, %base[%idx]`.
-    pub(crate) place_of: Vec<Option<(String, String, String)>>,
+    pub(crate) place_of: Vec<Option<(String, String, MemrefTy)>>,
     /// For a raw-pointer element *place* register (a `PtrIndex` with `imm = 1`): the pointee
     /// element's MLIR type, so the following `PtrStore` prints
     /// `llvm.store %v, %place : {elem}, !llvm.ptr`. The place register itself already holds the
@@ -2615,7 +2580,7 @@ impl<'a> FnEmit<'a> {
     /// `Some` means it should build into the slot and allocate nothing, which is what turns
     /// `return <a tensor this function computed>` into a write straight to the caller's memory.
     /// The shape check is what keeps a differently shaped intermediate out of the slot.
-    pub(crate) fn nrvo_slot(&self, idx: usize, memty: &str) -> Option<String> {
+    pub(crate) fn nrvo_slot(&self, idx: usize, memty: &MemrefTy) -> Option<String> {
         if self.nrvo_alloc != Some(idx) {
             return None;
         }
@@ -2986,7 +2951,7 @@ pub fn emit_function_mlir(
     } else if let Some(et) = enum_scalar(&func.return_type, ctx) {
         Some(et.to_string())
     } else if let Some(mt) = borrowed_tensor_memref(&func.return_type) {
-        Some(mt)
+        Some(mt.to_string())
     } else if is_ptr_ty(&func.return_type) {
         Some("!llvm.ptr".to_string()) // a pointer-returning function (#235)
     } else if let Some(gid) = ctx.agg_gid(&func.return_type) {
@@ -3005,7 +2970,7 @@ pub fn emit_function_mlir(
         // A `?`-shaped tensor return, wrappers peeled (Vx#383). The statically shaped ones went
         // through the slot above; this is the case where the caller cannot size a buffer, so the
         // callee allocates one and hands back the descriptor.
-        Some(mt)
+        Some(mt.to_string())
     } else if crate::syntax::is_void_ty(&func.return_type) {
         None
     } else {
@@ -3339,23 +3304,6 @@ mod tests {
             (align, align, vec![0, 0]),
             "zero-sized integer carriers must retain alignment and field identity"
         );
-    }
-
-    #[test]
-    fn memref_lead_dim_answers_only_for_rank_one() {
-        // The reduction loads a slice with a single-index `vector.load`, so anything but rank 1
-        // has to come back `None`. Taking the leading dimension without checking the rank
-        // answered `memref<4x4xf32>` with 4, and the caller emitted an op MLIR rejects.
-        assert_eq!(memref_lead_dim("memref<4xf32>"), Some(4));
-        assert_eq!(
-            memref_lead_dim("memref<4xf32, strided<[1], offset: ?>>"),
-            Some(4)
-        );
-        assert_eq!(memref_lead_dim("memref<8xf16>"), Some(8));
-        assert_eq!(memref_lead_dim("memref<4x4xf32>"), None);
-        assert_eq!(memref_lead_dim("memref<2x3x4xf32>"), None);
-        // A dynamic extent has no static width either.
-        assert_eq!(memref_lead_dim("memref<?xf32>"), None);
     }
 
     fn parse_fn(src: &str) -> Function {

@@ -23,10 +23,10 @@ impl FnEmit<'_> {
             .clone();
         // A scalar operand: the op restates its type, and lowering folds it to the operand.
         // A tensor: the result is the transferred tile's memref.
-        let (srcty, dstty, elem, shape) = if let Some(e) = self.elem_at(ins.operand1.0) {
+        let (srcty, dstty, elem, shape, dst_mem) = if let Some(e) = self.elem_at(ins.operand1.0) {
             let t = mlir_scalar(&e).ok_or(crate::emitter_gap!())?.to_string();
             self.etypes[idx] = Some(e);
-            (t.clone(), t, None, None)
+            (t.clone(), t, None, None, None)
         } else {
             let result_gid = *self
                 .types
@@ -44,7 +44,13 @@ impl FnEmit<'_> {
                 .ok_or(crate::emitter_gap!())?
                 .clone()
                 .ok_or(crate::emitter_gap!())?;
-            (srcty, dstty, Some(elem.clone()), Some(shape.clone()))
+            (
+                srcty.to_string(),
+                dstty.to_string(),
+                Some(elem.clone()),
+                Some(shape.clone()),
+                Some(dstty),
+            )
         };
         let n = format!("%v{idx}");
         let space_id = ins.imm & 0xffff_ffff;
@@ -136,8 +142,8 @@ impl FnEmit<'_> {
         self.body +=
             &format!("  {n} = \"vx.transfer\"({src}) {{{attrs}}} : ({srcty}) -> {dstty}\n");
         self.names[idx] = n;
-        if elem.is_some() {
-            self.mem_of[idx] = Some(dstty);
+        if let Some(m) = dst_mem {
+            self.mem_of[idx] = Some(m);
         }
         Ok(())
     }
@@ -196,12 +202,9 @@ impl FnEmit<'_> {
             if mults.is_empty() {
                 continue;
             }
-            let Ok(memty) = ty_mlir(ty, self.ctx) else {
+            let Some(memty) = ty_memref(ty, self.ctx) else {
                 continue;
             };
-            if !memty.starts_with("memref<") || memty.contains("memref<memref<") {
-                continue;
-            }
             let arg = format!("%arg{}", i as u32 + self.arg_offset);
             let start = self.body.len();
             for (k, n) in mults {
@@ -248,7 +251,7 @@ impl FnEmit<'_> {
     /// The MLIR type of register `r`: a pointer for a slot, or the type of the value.
     pub(crate) fn value_mlir_ty(&self, r: usize) -> Lowered<String> {
         if let Some(Some(m)) = self.mem_of.get(r) {
-            return Ok(m.clone());
+            return Ok(m.to_string());
         }
         let in_slot = self.agg_of.get(r).copied().flatten().is_some();
         if in_slot || self.ptr_of.get(r).copied().unwrap_or(false) {
@@ -278,7 +281,7 @@ impl FnEmit<'_> {
         let in_slot = struct_of(self.agg_of.get(r).copied().flatten());
         let by_value = struct_of(self.agg_val_of.get(r).copied().flatten());
         let (ty, gid) = if let Some(Some(m)) = self.mem_of.get(r) {
-            (m.clone(), None)
+            (m.to_string(), None)
         } else if let Some((gid, sty)) = in_slot.or(by_value.clone()) {
             if by_value.is_none() && !self.terminated {
                 let loaded = format!("%v{idx}_value");
@@ -359,8 +362,8 @@ impl FnEmit<'_> {
             let n = format!("%v{idx}");
             self.body.insert_str(open_at + 2, &format!("{n} = "));
             self.names[idx] = n;
-            if self.mem_of.get(r).is_some_and(|m| m.is_some()) {
-                self.mem_of[idx] = Some(ty.clone());
+            if let Some(m) = self.mem_of.get(r).cloned().flatten() {
+                self.mem_of[idx] = Some(m);
             } else if self.agg_val_of[idx].is_none() {
                 self.etypes[idx] = self.elem_at(ins.operand1.0);
             }
@@ -485,7 +488,8 @@ impl FnEmit<'_> {
                     .get(r)
                     .cloned()
                     .flatten()
-                    .ok_or(crate::emitter_gap!())?,
+                    .ok_or(crate::emitter_gap!())?
+                    .to_string(),
                 LaneArg::I32 => "i32".to_string(),
                 _ => {
                     let e = self
