@@ -935,8 +935,7 @@ impl<'a> TypeChecker<'a> {
                         if let (Expr::Identifier(id), Some(holder)) =
                             (&*f_expr, self.current_assignment_target.clone())
                         {
-                            self.borrow
-                                .copy_borrows(id.name.as_ref(), &holder, self.scopes.len());
+                            self.copy_borrows_tracked(id.name.as_ref(), &holder, self.scopes.len());
                             self.reborrow_mut_variable(id.name.as_ref(), &holder);
                         }
                         if let Some(holder) = self.current_assignment_target.clone() {

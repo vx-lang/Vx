@@ -15,6 +15,7 @@ use crate::syntax::*;
 pub mod borrow_cx;
 pub mod check;
 pub mod check_state;
+mod checker_snapshot;
 mod comptime_interpreter;
 pub mod decl_check;
 pub mod env;

@@ -33,15 +33,60 @@ impl Place {
     }
 }
 
+#[derive(Clone)]
 struct OldValue {
     ty: ElementType,
     place: Expr,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct OldValues(Vec<OldValue>);
 
+/// The saved state of [`OldValues`]: a length `base`, and for a snapshot after the first check
+/// of a loop body, the entries that check added past `base`.
+#[derive(Clone)]
+pub(crate) struct OldValuesSnapshot {
+    base: usize,
+    added: Vec<OldValue>,
+}
+
 impl OldValues {
+    pub(crate) fn snapshot(&self, before: Option<&OldValuesSnapshot>) -> OldValuesSnapshot {
+        match before {
+            None => OldValuesSnapshot {
+                base: self.0.len(),
+                added: Vec::new(),
+            },
+            Some(before) => {
+                assert!(
+                    before.added.is_empty(),
+                    "a before-loop old-values snapshot must not hold added entries"
+                );
+                assert!(
+                    self.0.len() >= before.base,
+                    "old_values shrank from {} to {} during a loop check",
+                    before.base,
+                    self.0.len()
+                );
+                OldValuesSnapshot {
+                    base: before.base,
+                    added: self.0[before.base..].to_vec(),
+                }
+            }
+        }
+    }
+
+    pub(crate) fn restore(&mut self, snapshot: OldValuesSnapshot) {
+        assert!(
+            self.0.len() >= snapshot.base,
+            "old_values shrank from {} to {} before restore",
+            snapshot.base,
+            self.0.len()
+        );
+        self.0.truncate(snapshot.base);
+        self.0.extend(snapshot.added);
+    }
+
     pub(crate) fn new_name(&mut self, ty: &ElementType, place: &Expr) -> Expr {
         let old = Expr::Identifier(IdentifierExpr {
             name: format!("$old_{}", self.0.len()).into(),
