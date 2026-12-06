@@ -44,6 +44,8 @@ fn _save(w : &mut W, r : &i64) -> void {
   w.r = r;
 }
 
+// Writing the scalar field `w.n` evaluates a call that stores a borrow of `a` into `w.r`, so
+// `w` keeps borrowing `a` after the scalar assignment finishes.
 fn _a_call_in_the_number_field_writes_the_reference_field(a : &mut Vec<i64>, initial : &i64, save : bool) -> void {
   let mut w = W {
     n : 0, r : initial

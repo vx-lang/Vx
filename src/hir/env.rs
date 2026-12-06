@@ -634,15 +634,23 @@ pub struct BorrowRecord {
     pub carried_from: Option<usize>,
 }
 
+/// Where the expression currently being checked will store its value, so borrows attach to the
+/// right holder and scope depth.
 #[derive(Clone, Default)]
 pub(crate) enum AssignmentTarget {
+    /// Not stored into a binding or match scrutinee (for example, a standalone expression).
     #[default]
     None,
+    /// A binding or place root that can hold a reference, with the scope depth of that holder.
     BorrowHolder {
         name: crate::symbol::Symbol,
         depth: usize,
     },
+    /// A binding or place root whose type cannot hold a reference (such as a scalar), keeping its
+    /// name for placement tracking without attaching borrows to it.
     ValueOnly(crate::symbol::Symbol),
+    /// A `match` scrutinee expression, keeping unheld borrows alive at its scope depth until the
+    /// match arms copy them onto pattern bindings.
     Scrutinee(usize),
 }
 

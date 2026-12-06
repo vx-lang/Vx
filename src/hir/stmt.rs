@@ -894,6 +894,7 @@ impl<'a> TypeChecker<'a> {
         let memory_already_recorded =
             matches!(expr, Expr::Transfer(_)) || self.view_of(expr, &ty).is_some();
         let context = format!("variable '{}'", name);
+        let prepared_view = self.prepare_view(expr, ty_ann.as_ref().unwrap_or(&ty), *_is_mut, span);
         let binding_ty = if let Some(ann) = ty_ann {
             let ty = self.closure_literal_as_value(expr, ann).unwrap_or(ty);
             // `Unknown` is the poison type of an already-reported failure (an unresolved call, a
@@ -1002,7 +1003,7 @@ impl<'a> TypeChecker<'a> {
             self.check_type_element_types_in_active_region(&binding_ty, &context, span, span);
         }
 
-        self.bind_view(name.as_ref(), *_is_mut, expr, &binding_ty, span);
+        self.bind_view(name.as_ref(), *_is_mut, expr, prepared_view, span);
         if !self.borrow.views.contains_key(name.as_ref()) {
             self.check_spawn_capture_moved(expr);
         }
@@ -2509,6 +2510,9 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// `holder = h.r`, `holder.f = h.r` or `Holder { f : h.r }`: the value copies a reference
+    /// out of the variable `h`, so `holder` holds the borrows that `h` holds. `ty` is the type
+    /// of the value.
     pub(crate) fn hold_borrows_of_a_field_read(&mut self, holder: &str, value: &Expr, ty: &Type) {
         self.hold_borrows_of_a_field_read_to(Some(holder), value, ty);
     }
@@ -2527,10 +2531,10 @@ impl<'a> TypeChecker<'a> {
         else {
             return;
         };
-        if holder != Some(root.as_str()) && self.type_can_hold_reference(ty) {
+        if self.type_can_hold_reference(ty) {
             let depth = self.target_borrow_depth(holder);
             self.borrow.copy_borrows_through_to(&root, holder, depth);
-            if matches!(ty, Type::Borrow { is_mut: true, .. }) {
+            if holder != Some(root.as_str()) && matches!(ty, Type::Borrow { is_mut: true, .. }) {
                 self.borrow.record(
                     &root,
                     crate::hir::env::BorrowRecord {
@@ -2545,6 +2549,8 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Copy the borrows held by a value being stored into `holder` (a local variable, field, or
+    /// dereference).
     pub(crate) fn hold_borrows_of_stored_value(&mut self, holder: &str, value: &Expr, ty: &Type) {
         self.hold_borrows_of_stored_value_to(Some(holder), value, ty);
     }
@@ -2557,13 +2563,14 @@ impl<'a> TypeChecker<'a> {
     ) {
         if let Expr::Identifier(from) = value {
             if !self.speculating
-                && holder != Some(from.name.as_ref())
                 && (self.type_can_hold_reference(ty) || matches!(ty, Type::Pointer(..)))
             {
                 let depth = self.target_borrow_depth(holder);
                 self.borrow
                     .copy_borrows_through_to(&from.name, holder, depth);
-                self.reborrow_mut_variable_to(&from.name, holder);
+                if holder != Some(from.name.as_ref()) {
+                    self.reborrow_mut_variable_to(&from.name, holder);
+                }
             }
         } else {
             self.hold_borrows_of_a_field_read_to(holder, value, ty);
@@ -2621,7 +2628,7 @@ impl<'a> TypeChecker<'a> {
     fn reach_borrows_of(&mut self, name: &crate::symbol::Symbol, value: &Expr, depth: usize) {
         if let Expr::Borrow(b) = value {
             if let Expr::Identifier(v) = &*b.expr {
-                if v.name != *name && !self.speculating {
+                if !self.speculating {
                     self.borrow
                         .copy_borrows(v.name.as_ref(), name.as_ref(), depth);
                 }

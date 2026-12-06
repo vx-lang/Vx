@@ -1,4 +1,14 @@
+//===- shadowed_holders_and_loop_aliases_keep_borrows.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
 // RUN: not vxc --emit-mlir %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// Shadowed bindings, loop-carried alias retargeting, scalar initializers with side-effect
+// stores, and same-name inner bindings that read outer holders must all preserve active borrows.
 
 import std::vec;
 
@@ -20,6 +30,8 @@ fn pick_second(a : &mut Holder, b : &mut Holder) -> &mut Holder {
   b
 }
 
+// Storing `v.get_ref(0)` through `dest = &mut h` after shadowing `h` in a loop body must keep
+// `v` borrowed because the next iteration reads outer `*h.r`.
 fn _loop_shadow_keeps_alias_write_for_next_pass(v : &mut Vec<i64>, fallback : &i64) -> void {
   let mut h = Holder {
     r : fallback
@@ -38,6 +50,8 @@ fn _loop_shadow_keeps_alias_write_for_next_pass(v : &mut Vec<i64>, fallback : &i
   }
 }
 
+// Writing `h.r = v.get_ref(0)` before shadowing `h` in a loop body must keep `v` borrowed for
+// the next iteration's read of outer `*h.r`.
 fn _loop_shadow_keeps_direct_write_for_next_pass(v : &mut Vec<i64>, fallback : &i64) -> void {
   let mut h = Holder {
     r : fallback
@@ -54,6 +68,8 @@ fn _loop_shadow_keeps_direct_write_for_next_pass(v : &mut Vec<i64>, fallback : &
   }
 }
 
+// A typed scalar `let h : i64` whose initializer writes `dest.r` into outer `h` must not drop
+// outer `h`'s borrow of `v`.
 fn _scalar_let_initializer_keeps_outer_alias_write(v : &mut Vec<i64>, fallback : &i64, enter : bool, flag : bool) -> void {
   let mut h = Holder {
     r : fallback
@@ -73,6 +89,8 @@ fn _scalar_let_initializer_keeps_outer_alias_write(v : &mut Vec<i64>, fallback :
   let _outer = *h.r;
 }
 
+// An untyped scalar `let h` whose initializer writes `dest.r` into outer `h` must not drop
+// outer `h`'s borrow of `v`.
 fn _inferred_scalar_let_initializer_keeps_outer_alias_write(v : &mut Vec<i64>, fallback : &i64, enter : bool, flag : bool) -> void {
   let mut h = Holder {
     r : fallback
@@ -92,6 +110,8 @@ fn _inferred_scalar_let_initializer_keeps_outer_alias_write(v : &mut Vec<i64>, f
   let _outer = *h.r;
 }
 
+// Assigning a scalar expression that writes `dest.r` into inner scalar `h` must keep outer
+// `h`'s borrow of `v`.
 fn _scalar_assignment_keeps_outer_alias_write(v : &mut Vec<i64>, fallback : &i64, enter : bool, flag : bool) -> void {
   let mut h = Holder {
     r : fallback
@@ -112,6 +132,8 @@ fn _scalar_assignment_keeps_outer_alias_write(v : &mut Vec<i64>, fallback : &i64
   let _outer = *h.r;
 }
 
+// A shadowing `let h` whose initializer writes outer `h.r = v.get_ref(0)` must keep `v` borrowed
+// for outer `h` after the inner block exits.
 fn _shadowing_let_initializer_writes_outer_holder(v : &mut Vec<i64>, fallback : &i64, enter : bool, flag : bool) -> void {
   let mut h = Holder {
     r : fallback
@@ -134,6 +156,8 @@ fn _shadowing_let_initializer_writes_outer_holder(v : &mut Vec<i64>, fallback : 
   let _outer = *h.r;
 }
 
+// Retargeting `dest` to caller parameter `out` via an `if` means the second loop pass stores
+// into `out`, keeping `v` borrowed after the loop.
 fn _loop_retarget_through_if_keeps_caller_borrow(v : &mut Vec<i64>, out : &mut Holder, fallback : &i64) -> void {
   let mut first = Holder {
     r : fallback
@@ -151,6 +175,8 @@ fn _loop_retarget_through_if_keeps_caller_borrow(v : &mut Vec<i64>, out : &mut H
   v.push(6i64);
 }
 
+// Retargeting `dest` to caller parameter `out` via a `match` means the second loop pass stores
+// into `out`, keeping `v` borrowed after the loop.
 fn _loop_retarget_through_match_keeps_caller_borrow(v : &mut Vec<i64>, out : &mut Holder, fallback : &i64) -> void {
   let mut first = Holder {
     r : fallback
@@ -171,6 +197,8 @@ fn _loop_retarget_through_match_keeps_caller_borrow(v : &mut Vec<i64>, out : &mu
   v.push(6i64);
 }
 
+// Retargeting `dest` to `pair.other` on pass 0 means pass 1 writes `second.r`, keeping `v`
+// borrowed while `*second.r` is read after the loop.
 fn _loop_retarget_through_reference_field_keeps_borrow(v : &mut Vec<i64>, fallback : &i64) -> void {
   let mut first = Holder {
     r : fallback
@@ -193,6 +221,8 @@ fn _loop_retarget_through_reference_field_keeps_borrow(v : &mut Vec<i64>, fallba
   let _saved = *second.r;
 }
 
+// Retargeting `dest` to `&mut *pair.other` on pass 0 means pass 1 writes `second.r`, keeping
+// `v` borrowed while `*second.r` is read after the loop.
 fn _loop_retarget_through_deref_field_keeps_borrow(v : &mut Vec<i64>, fallback : &i64) -> void {
   let mut first = Holder {
     r : fallback
@@ -215,6 +245,8 @@ fn _loop_retarget_through_deref_field_keeps_borrow(v : &mut Vec<i64>, fallback :
   let _saved = *second.r;
 }
 
+// Shadowing `h` inside a `for` body whose bound reads `*h.r` must keep `v` borrowed for the
+// loop header check.
 fn _for_loop_header_shadowed_in_body(v : &mut Vec<i64>) -> void {
   let h = Holder {
     r : v.get_ref(0)
@@ -227,6 +259,8 @@ fn _for_loop_header_shadowed_in_body(v : &mut Vec<i64>) -> void {
   }
 }
 
+// Overwriting `dest` with a call that still passes `dest` in a later argument must keep `v`
+// borrowed during earlier argument branches.
 fn _branch_in_call_arg_keeps_target_borrowed_before_read(v : &mut Vec<i64>, fallback : &i64, cond : bool) -> void {
   let mut first = Holder {
     r : fallback
@@ -249,6 +283,8 @@ fn _branch_in_call_arg_keeps_target_borrowed_before_read(v : &mut Vec<i64>, fall
   let _saved = *dest.r;
 }
 
+// Reassigning `p` to a struct literal that reads `p.r` in a later field must keep `v` borrowed
+// while earlier field branches evaluate.
 fn _branch_in_struct_field_keeps_target_borrowed_before_read(v : &mut Vec<i64>, cond : bool) -> void {
   let mut p = TaggedHolder {
     tag : 0i64,
@@ -267,7 +303,104 @@ fn _branch_in_struct_field_keeps_target_borrowed_before_read(v : &mut Vec<i64>, 
   let _sum = *p.r + p.tag;
 }
 
-// CHECK: 13 error(s) emitted
+// A closure that shadows a ref-holding struct `h` and reads `*h.r` must keep `v` borrowed until
+// the closure stops being called.
+fn _closure_shadowing_struct_keeps_vec_borrowed(v : &mut Vec<i64>, enter : bool) -> i64 {
+  let h = Holder {
+    r : v.get_ref(0)
+  };
+  let mut out = 0i64;
+  if enter {
+    let h = |k : i64| k + *h.r;
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    out = out + h(1i64);
+  }
+  return out;
+}
+
+// A tensor view `let rq = rq[1]` that shadows the reference `rq = &q` must keep `q` borrowed
+// until the inner view is done being read.
+fn _view_shadowing_tensor_ref_keeps_tensor_borrowed(enter : bool) -> f32 {
+  let mut q = Tensor<f32, [2, 4]>::new();
+  let rq = &q;
+  let mut out = 0.0f32;
+  if enter {
+    let rq = rq[1];
+    // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:9: `q[1][0]` is assigned while it is borrowed
+    q[1][0] = 5.0f32;
+    out = rq[0];
+  }
+  return out;
+}
+
+// Shadowing a ref-holding struct `h` with a field read `let h = h.r` must transfer `v`'s borrow
+// onto the inner reference `h`.
+fn _field_read_shadowing_holder_keeps_vec_borrowed(v : &mut Vec<i64>, enter : bool) -> i64 {
+  let h = Holder {
+    r : v.get_ref(0)
+  };
+  let mut out = 0i64;
+  if enter {
+    let h = h.r;
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    out = out + *h;
+  }
+  return out;
+}
+
+// Shadowing a reference `r` with a struct literal `let r = Holder { r : r }` must transfer
+// `v`'s borrow onto the inner struct `r`.
+fn _struct_init_shadowing_ref_keeps_vec_borrowed(v : &mut Vec<i64>, enter : bool) -> i64 {
+  let r = v.get_ref(0);
+  let mut out = 0i64;
+  if enter {
+    let r = Holder {
+      r : r
+    };
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    out = out + *r.r;
+  }
+  return out;
+}
+
+// Shadowing a ref-holding struct `h` with `let h = &h` must transfer `v`'s borrow onto the
+// inner reference `h`.
+fn _ref_borrow_shadowing_holder_keeps_vec_borrowed(v : &mut Vec<i64>, enter : bool) -> i64 {
+  let h = Holder {
+    r : v.get_ref(0)
+  };
+  let mut out = 0i64;
+  if enter {
+    let h = &h;
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    out = out + *(*h).r;
+  }
+  return out;
+}
+
+// A closure that shadows a mutable tensor view `v` and writes through it must keep `q` mutably
+// borrowed while the closure is live.
+fn _closure_shadowing_mut_view_keeps_mut_borrow(enter : bool) -> f32 {
+  let mut q = Tensor<f32, [4, 4]>::fill(1.0);
+  let mut v = q[1];
+  let mut out = 0.0f32;
+  if enter {
+    let mut v = |k : f32| {
+      v[0] = k;
+      v[0]
+    };
+    // CHECK: Error[E4002] at {{.*}}.vx:[[@LINE+1]]:13: Cannot access 'q' because it is mutably borrowed
+    let x = q[1][0];
+    out = out + v(x);
+  }
+  return out;
+}
+
+// CHECK: 19 error(s) emitted
 fn main() -> i32 {
   return 0;
 }

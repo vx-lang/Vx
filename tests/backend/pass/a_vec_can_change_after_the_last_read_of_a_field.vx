@@ -1,6 +1,16 @@
+//===- a_vec_can_change_after_the_last_read_of_a_field.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
 // RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
 // CHECK: {{^}}first=5 old=0 len=2{{$}}
 // CHECK-NEXT: {{^}}first=5 other=0 len=3{{$}}
+//
+// A vector borrowed through a field write can grow once the target field is done being read,
+// even when an older target or a sibling holder field is still read afterward.
 
 import std::vec;
 
@@ -13,6 +23,8 @@ struct Pair {
   other : &mut Holder,
 }
 
+// Reassigning `dest` from `old` to `h` ends `dest`'s borrow of `old`, so storing into `dest.r`
+// only borrows `v` for `h` and `v.push` works while `old.r` is still read later.
 fn read_then_push(v : &mut Vec<i64>) -> void {
   let zero = 0i64;
   let mut old = Holder {
@@ -29,6 +41,8 @@ fn read_then_push(v : &mut Vec<i64>) -> void {
   println!("first={} old={} len={}", first, *old.r, v.len());
 }
 
+// Storing a reference into `dest.r` borrows `v` only for `pair.r`, not for the separate
+// `other` holder referenced by `pair.other`, so `v.push` works while `other.r` is read later.
 fn write_one_field(v : &mut Vec<i64>) -> void {
   let zero = 0i64;
   let mut other = Holder {

@@ -1,4 +1,14 @@
+//===- a_field_write_through_a_reference_keeps_the_vec_borrowed.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
 // RUN: not vxc --emit-mlir %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// Writing a vector reference into a struct field through a `&mut` reference must keep the
+// vector borrowed until the underlying holder stops being read.
 
 import std::vec;
 
@@ -6,6 +16,8 @@ struct Holder {
   r : &i64,
 }
 
+// Writing `hr.r = v.get_ref(0)` borrows `v` for `h`, so `v.push` inside the loop is refused
+// while `h.r` is read after the loop.
 fn _write_through_a_local(v : &mut Vec<i64>) -> void {
   let zero = 0i64;
   let mut h = Holder {
@@ -20,6 +32,8 @@ fn _write_through_a_local(v : &mut Vec<i64>) -> void {
   let _saved = h.r;
 }
 
+// When `dest` can point to `left` or `right`, writing `dest.r` keeps `v` borrowed on both
+// paths because each branch reads its holder after `v.push`.
 fn _write_to_either_holder(v : &mut Vec<i64>, choose_left : bool) -> void {
   let zero = 0i64;
   let mut left = Holder {
@@ -45,6 +59,7 @@ fn _write_to_either_holder(v : &mut Vec<i64>, choose_left : bool) -> void {
   }
 }
 
+// Copying `source.r` into `(*dest).r` through a reborrow `&mut *hr` keeps `v` borrowed for `h`.
 fn _copy_a_field_through_a_reborrow(v : &mut Vec<i64>) -> void {
   let zero = 0i64;
   let mut h = Holder {
@@ -61,6 +76,8 @@ fn _copy_a_field_through_a_reborrow(v : &mut Vec<i64>) -> void {
   let _saved = h.r;
 }
 
+// Writing `dest.r` through a reborrow of caller parameter `h` keeps `v` borrowed for the rest
+// of the function.
 fn _write_to_the_callers_holder(h : &mut Holder, v : &mut Vec<i64>) -> void {
   let dest = &mut *h;
   dest.r = v.get_ref(0);
@@ -68,6 +85,7 @@ fn _write_to_the_callers_holder(h : &mut Holder, v : &mut Vec<i64>) -> void {
   v.push(6i64);
 }
 
+// Storing a reference returned by an `if` branch into `dest.r` keeps `v` borrowed for `h`.
 fn _write_a_reference_chosen_in_a_branch(v : &mut Vec<i64>, fallback : &i64, choose_first : bool) -> void {
   let zero = 0i64;
   let mut h = Holder {
@@ -94,6 +112,8 @@ struct Table {
   entry : Entry,
 }
 
+// Storing a nested struct literal containing `v.get_ref(0)` into `dest.entry` keeps `v`
+// borrowed while `table.entry.r` is read.
 fn _write_an_entry(v : &mut Vec<i64>) -> void {
   let zero = 0i64;
   let mut table = Table {
@@ -114,6 +134,8 @@ fn _same_reference(value : &i64) -> &i64 {
   return value;
 }
 
+// Passing `source.r` through a reference-returning helper into `dest.r` must record the borrow
+// on `second` even when `first` already holds a borrow of `v`.
 fn _both_holders_can_borrow_the_same_vec(v : &mut Vec<i64>, choose_second : bool) -> void {
   let zero = 0i64;
   let mut first = Holder {

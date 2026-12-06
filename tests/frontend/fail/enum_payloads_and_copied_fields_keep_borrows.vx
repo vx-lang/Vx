@@ -1,4 +1,14 @@
+//===- enum_payloads_and_copied_fields_keep_borrows.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
 // RUN: not vxc --emit-mlir %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// References carried inside enum payloads, matched by value, or copied out of struct fields
+// through references must keep their borrowed vector alive until the new holder stops reading.
 
 import std::vec;
 
@@ -31,6 +41,8 @@ fn keep(h : &mut Holder, r : &i64) -> void {
   h.r = r;
 }
 
+// Storing an enum constructed from a named reference `r` into `dest.slot` keeps `v` borrowed
+// while `h.slot` is later matched.
 fn _enum_field_stores_named_reference(v : &mut Vec<i64>) -> void {
   let mut h = SlotHolder {
     slot : MaybeRef::None
@@ -48,6 +60,8 @@ fn _enum_field_stores_named_reference(v : &mut Vec<i64>) -> void {
   }
 }
 
+// Storing an enum constructed from a field reference `src.r` into `dest.slot` keeps `v`
+// borrowed for `h`.
 fn _enum_field_stores_field_reference(v : &mut Vec<i64>) -> void {
   let src = Holder {
     r : v.get_ref(0)
@@ -67,6 +81,7 @@ fn _enum_field_stores_field_reference(v : &mut Vec<i64>) -> void {
   }
 }
 
+// Binding a local enum from a named reference `r` transfers `r`'s borrow of `v` onto `e`.
 fn _enum_local_stores_named_reference(v : &mut Vec<i64>) -> void {
   let r = v.get_ref(0);
   let e = MaybeRef::Has(r);
@@ -80,6 +95,8 @@ fn _enum_local_stores_named_reference(v : &mut Vec<i64>) -> void {
   }
 }
 
+// Matching an enum local by value and storing the bound payload into `dest.r` keeps `v`
+// borrowed for `h`.
 fn _by_value_match_keeps_enum_borrow(v : &mut Vec<i64>, fallback : &i64) -> void {
   let mut h = Holder {
     r : fallback
@@ -97,6 +114,8 @@ fn _by_value_match_keeps_enum_borrow(v : &mut Vec<i64>, fallback : &i64) -> void
   let _saved = *h.r;
 }
 
+// Matching an enum stored in a struct field `sh.slot` and copying its payload into `dest.r`
+// keeps `v` borrowed for `h`.
 fn _by_value_match_on_field_keeps_enum_borrow(v : &mut Vec<i64>, fallback : &i64) -> void {
   let mut h = Holder {
     r : fallback
@@ -116,6 +135,7 @@ fn _by_value_match_on_field_keeps_enum_borrow(v : &mut Vec<i64>, fallback : &i64
   let _saved = *h.r;
 }
 
+// Copying `er.r` through `&table.entry` into `h.r` keeps `v` borrowed while `*h.r` is read.
 fn _copy_field_from_entry_reference_into_field(v : &mut Vec<i64>, fallback : &i64) -> void {
   let table = Table {
     entry : Entry {
@@ -132,6 +152,7 @@ fn _copy_field_from_entry_reference_into_field(v : &mut Vec<i64>, fallback : &i6
   let _saved = *h.r;
 }
 
+// Copying `er.r` through `&table.entry` into a local `r` keeps `v` borrowed while `*r` is read.
 fn _copy_field_from_entry_reference_into_local(v : &mut Vec<i64>) -> void {
   let table = Table {
     entry : Entry {
@@ -145,6 +166,7 @@ fn _copy_field_from_entry_reference_into_local(v : &mut Vec<i64>) -> void {
   let _saved = *r;
 }
 
+// Choosing `er.r` in an `if` branch assigned to `h.r` keeps `v` borrowed for `h`.
 fn _copy_field_from_entry_reference_in_branch(v : &mut Vec<i64>, fallback : &i64, cond : bool) -> void {
   let table = Table {
     entry : Entry {
@@ -165,6 +187,8 @@ fn _copy_field_from_entry_reference_in_branch(v : &mut Vec<i64>, fallback : &i64
   let _saved = *h.r;
 }
 
+// Reading `sr.r` when `sr` was chosen between `&a` and `&b` by an `if` keeps `v` borrowed for
+// `h` because `a` holds a borrow of `v`.
 fn _copy_field_from_branch_selected_reference(v : &mut Vec<i64>, fallback : &i64, cond : bool) -> void {
   let a = Entry {
     r : v.get_ref(0)
@@ -186,6 +210,8 @@ fn _copy_field_from_branch_selected_reference(v : &mut Vec<i64>, fallback : &i64
   let _saved = *h.r;
 }
 
+// Copying `pair.other.r` through a `&mut Holder` field transfers `second`'s borrow of `v` onto
+// `h`.
 fn _copy_field_through_reference_field(v : &mut Vec<i64>, fallback : &i64) -> void {
   let mut second = Holder {
     r : v.get_ref(0)
@@ -202,6 +228,7 @@ fn _copy_field_through_reference_field(v : &mut Vec<i64>, fallback : &i64) -> vo
   let _saved = *h.r;
 }
 
+// Reading `(*hr).r` through an explicit dereference of `&h` keeps `v` borrowed for local `r`.
 fn _copy_field_through_dereferenced_reference_into_local(v : &mut Vec<i64>) -> void {
   let h = Holder {
     r : v.get_ref(0)
@@ -213,6 +240,8 @@ fn _copy_field_through_dereferenced_reference_into_local(v : &mut Vec<i64>) -> v
   let _saved = *r;
 }
 
+// Copying the whole ref-holding struct `table.entry` into `e` keeps `v` borrowed while `*e.r`
+// is read.
 fn _copy_struct_holding_reference_into_local(v : &mut Vec<i64>) -> void {
   let table = Table {
     entry : Entry {
@@ -225,6 +254,7 @@ fn _copy_struct_holding_reference_into_local(v : &mut Vec<i64>) -> void {
   let _saved = *e.r;
 }
 
+// Passing `er.r` into a helper that stores it in `&mut h` keeps `v` borrowed for `h`.
 fn _call_stores_field_copied_through_reference(v : &mut Vec<i64>, fallback : &i64) -> void {
   let table = Table {
     entry : Entry {
@@ -241,6 +271,8 @@ fn _call_stores_field_copied_through_reference(v : &mut Vec<i64>, fallback : &i6
   let _saved = *h.r;
 }
 
+// An untyped `let tag = match ...` whose arm stores the enum payload into `dest.r` must keep
+// `v` borrowed for `h` even though `tag` itself is a scalar.
 fn _untyped_scalar_let_match_scrutinee_keeps_borrow(v : &mut Vec<i64>, fallback : &i64) -> void {
   let mut h = Holder {
     r : fallback
@@ -260,6 +292,8 @@ fn _untyped_scalar_let_match_scrutinee_keeps_borrow(v : &mut Vec<i64>, fallback 
   let _sum = *h.r + tag;
 }
 
+// Matching an inline `MaybeRef::Has(r0)` literal and storing its payload into `dest.r` keeps
+// `v` borrowed for `h`.
 fn _match_enum_literal_with_named_reference_keeps_borrow(v : &mut Vec<i64>, fallback : &i64) -> void {
   let mut h = Holder {
     r : fallback
@@ -277,6 +311,8 @@ fn _match_enum_literal_with_named_reference_keeps_borrow(v : &mut Vec<i64>, fall
   let _saved = *h.r;
 }
 
+// Matching an inline `MaybeRef::Has(src.r)` literal and storing its payload into `dest.r`
+// keeps `v` borrowed for `h`.
 fn _match_enum_literal_with_field_reference_keeps_borrow(v : &mut Vec<i64>, fallback : &i64) -> void {
   let src = Holder {
     r : v.get_ref(0)
@@ -296,6 +332,8 @@ fn _match_enum_literal_with_field_reference_keeps_borrow(v : &mut Vec<i64>, fall
   let _saved = *h.r;
 }
 
+// Matching an `if` expression that produces `MaybeRef::Has(r0)` on one arm and storing the
+// payload into `dest.r` keeps `v` borrowed for `h`.
 fn _match_branching_enum_scrutinee_keeps_borrow(v : &mut Vec<i64>, fallback : &i64, cond : bool) -> void {
   let mut h = Holder {
     r : fallback

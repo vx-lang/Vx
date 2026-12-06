@@ -146,7 +146,11 @@ pub(crate) struct ShadowedBorrows {
 pub(crate) struct BlockUses {
     /// The index of the last statement in the block that names each variable.
     pub(crate) last_use: HashMap<Symbol, usize>,
+    /// The variables the block declares, mapped to the first statement index where each name
+    /// refers to the new variable rather than an outer one. Nothing outside the block can name
+    /// them.
     pub(crate) declared_from: HashMap<Symbol, usize>,
+    /// Variables read in a loop header (such as a `while` condition) before each pass.
     pub(crate) header_reads: HashSet<Symbol>,
     /// A loop body runs again after its last statement.
     pub(crate) is_loop: bool,
@@ -582,16 +586,25 @@ impl BorrowCx {
             if base.as_ref() == to {
                 continue;
             }
-            let copies: Vec<BorrowRecord> = records
+            let mut copies: Vec<BorrowRecord> = Vec::new();
+            for r in records
                 .iter()
                 .filter(|r| r.borrower_name.as_deref() == Some(from))
-                .map(|r| BorrowRecord {
+            {
+                if from == to && r.scope_depth >= scope_depth {
+                    continue;
+                }
+                let copy = BorrowRecord {
                     borrower_name: Some(to.to_string()),
                     scope_depth,
                     carried_from: None,
                     ..r.clone()
-                })
-                .collect();
+                };
+                if from == to && (records.contains(&copy) || copies.contains(&copy)) {
+                    continue;
+                }
+                copies.push(copy);
+            }
             if !copies.is_empty() {
                 self.drops.note_given(base, to);
             }
@@ -621,7 +634,7 @@ impl BorrowCx {
         let mut reached: Vec<String> = Vec::new();
         let mut pending = vec![from.to_string()];
         while let Some(var) = pending.pop() {
-            if to.is_some_and(|name| var == name) || reached.contains(&var) {
+            if reached.contains(&var) {
                 continue;
             }
             pending.extend(self.borrowed_by(&var).into_iter().map(|(base, _)| base));
@@ -640,6 +653,7 @@ impl BorrowCx {
             r.borrower_name
                 .as_deref()
                 .is_some_and(|b| reached.iter().any(|v| v == b))
+                && !(r.borrower_name.as_deref() == to && r.scope_depth >= scope_depth)
         };
         for (base, records) in &mut self.active_borrows {
             if to.is_some_and(|name| base.as_ref() == name) {
@@ -648,7 +662,10 @@ impl BorrowCx {
             let mut copies: Vec<BorrowRecord> = Vec::new();
             for r in records.iter().filter(|r| held_by_reached(r)) {
                 let same = |c: &BorrowRecord| {
-                    c.borrower_name.as_deref() == to && c.is_mut == r.is_mut && c.path == r.path
+                    c.borrower_name.as_deref() == to
+                        && c.scope_depth == scope_depth
+                        && c.is_mut == r.is_mut
+                        && c.path == r.path
                 };
                 if (field_value || !records.iter().any(same)) && !copies.iter().any(same) {
                     copies.push(BorrowRecord {
@@ -797,11 +814,10 @@ impl BorrowCx {
     pub(crate) fn unshadow(&mut self, depth: usize) {
         while self.shadowed.last().is_some_and(|s| s.hidden_at >= depth) {
             let shadow = self.shadowed.pop().expect("checked above");
-            if !shadow.records.is_empty() {
-                self.active_borrows
-                    .entry(shadow.name)
-                    .or_default()
-                    .extend(shadow.records);
+            if shadow.records.is_empty() {
+                self.active_borrows.remove(&shadow.name);
+            } else {
+                self.active_borrows.insert(shadow.name, shadow.records);
             }
         }
     }
@@ -979,12 +995,15 @@ impl BorrowCx {
         shared
     }
 
+    /// Add back every borrow in `branch` beyond what is in the table now: the borrows one
+    /// branch made, joined with the other branches'.
     pub(crate) fn add_back(&mut self, branch: HashMap<Symbol, Vec<BorrowRecord>>) {
         for (base, record) in Self::added_copies(&self.active_borrows, &branch) {
             self.record_again(&base, record);
         }
     }
 
+    /// Add back each of `records` that is not in the table now.
     pub(crate) fn add_back_records(&mut self, records: Vec<(Symbol, BorrowRecord)>) {
         for (base, record) in records {
             let present = self
@@ -1037,6 +1056,9 @@ impl BorrowCx {
         });
     }
 
+    /// Ends the borrows that `holder` took at or below `depth` since `before`, except any borrow
+    /// stored into it. A variable of a number type holds no borrow, so in `let x = q[0].a` the
+    /// borrow of `q` ends with the read.
     pub(crate) fn forget_new_borrows_of(
         &mut self,
         holder: &str,
