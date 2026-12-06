@@ -702,6 +702,9 @@ pub enum ElementType {
     U64,
     I128,
     U128,
+    /// The 256-bit integers. Every word of the EVM is 256 bits.
+    I256,
+    U256,
     /// The size type: 64 bits, from 0 to `i64::MAX`, so its top bit is always clear. See
     /// `docs/discussions/size_type.md`.
     USize,
@@ -1181,6 +1184,38 @@ impl Type {
         }
     }
 
+    /// The type parameters still in the type: `T` for `Vec<T>` or `&T`.
+    pub fn generic_params(&self) -> Vec<Symbol> {
+        let mut names = Vec::new();
+        self.add_generic_params(&mut names);
+        names
+    }
+
+    fn add_generic_params(&self, names: &mut Vec<Symbol>) {
+        match self {
+            Type::Generic(name, _)
+            | Type::Scalar(ElementType::Generic(name))
+            | Type::Tensor(ElementType::Generic(name), ..)
+            | Type::Simd(ElementType::Generic(name), _) => names.push(name.clone()),
+            Type::GenericInstance(base, args) => {
+                base.add_generic_params(names);
+                args.iter().for_each(|a| a.add_generic_params(names));
+            }
+            Type::Borrow { inner, .. }
+            | Type::Ref(inner, _)
+            | Type::Pointer(inner, ..)
+            | Type::Verified(inner)
+            | Type::Distinct(inner)
+            | Type::DisjointRanges(inner)
+            | Type::Pinned(inner, _) => inner.add_generic_params(names),
+            Type::Function(params, ret, _) | Type::Closure(params, ret) => {
+                params.iter().for_each(|p| p.add_generic_params(names));
+                ret.add_generic_params(names);
+            }
+            _ => {}
+        }
+    }
+
     pub fn mentions_tensor(&self) -> bool {
         match self {
             Type::Tensor(..) => true,
@@ -1362,6 +1397,7 @@ impl ElementType {
             I32 | U32 => 32,
             I64 | U64 | USize => 64,
             I128 | U128 => 128,
+            I256 | U256 => 256,
             _ => return None,
         })
     }
@@ -1370,13 +1406,13 @@ impl ElementType {
     /// `is_float` about the floating-point ones.
     pub fn is_signed_int(&self) -> bool {
         use ElementType::*;
-        matches!(self, I4 | I8 | I16 | I32 | I64 | I128)
+        matches!(self, I4 | I8 | I16 | I32 | I64 | I128 | I256)
     }
 
     /// Whether this is an unsigned integer, `usize` included. `bool` is not.
     pub fn is_unsigned_int(&self) -> bool {
         use ElementType::*;
-        matches!(self, U4 | U8 | U16 | U32 | U64 | U128 | USize)
+        matches!(self, U4 | U8 | U16 | U32 | U64 | U128 | U256 | USize)
     }
 
     /// Whether this and `other` are integers with the same number of bits, as `i8` and `u8`.
@@ -1471,6 +1507,7 @@ impl ElementType {
             ElementType::F32 | ElementType::I32 | ElementType::U32 => 32,
             ElementType::F64 | ElementType::I64 | ElementType::U64 | ElementType::USize => 64,
             ElementType::I128 | ElementType::U128 => 128,
+            ElementType::I256 | ElementType::U256 => 256,
             ElementType::Generic(_) => return None,
         })
     }
@@ -1488,34 +1525,22 @@ impl ElementType {
             return Some(text.parse::<u64>().is_ok_and(|v| v <= i64::MAX as u64));
         }
         let bits = self.bits()?;
-        let signed = match self {
-            ElementType::I4
-            | ElementType::I8
-            | ElementType::I16
-            | ElementType::I32
-            | ElementType::I64
-            | ElementType::I128 => true,
-            ElementType::U4
-            | ElementType::U8
-            | ElementType::U16
-            | ElementType::U32
-            | ElementType::U64
-            | ElementType::U128 => false,
-            _ => return None,
-        };
-        Some(if signed {
-            match text.parse::<i128>() {
-                // 128 bits is the widest we can hold, so a successful parse is in range.
-                Ok(_) if bits >= 128 => true,
-                Ok(v) => v >= -(1i128 << (bits - 1)) && v < (1i128 << (bits - 1)),
-                Err(_) => false,
-            }
+        if !self.is_signed_int() && !self.is_unsigned_int() {
+            return None;
+        }
+        // The text is plain decimal, with a `-` for a negative number: the parser has
+        // already turned hex, octal and binary into decimal and taken out each `_`.
+        let digits = text.strip_prefix('-').unwrap_or(text);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(false);
+        }
+        let value: num_bigint::BigInt = text.parse().expect("decimal digits");
+        let one = num_bigint::BigInt::from(1);
+        Some(if self.is_signed_int() {
+            let half = &one << (bits - 1);
+            -&half <= value && value < half
         } else {
-            match text.parse::<u128>() {
-                Ok(_) if bits >= 128 => true,
-                Ok(v) => v < (1u128 << bits),
-                Err(_) => false,
-            }
+            num_bigint::BigInt::from(0) <= value && value < (one << bits)
         })
     }
 }
@@ -1564,6 +1589,8 @@ impl std::fmt::Display for ElementType {
             ElementType::U64 => write!(f, "u64"),
             ElementType::I128 => write!(f, "i128"),
             ElementType::U128 => write!(f, "u128"),
+            ElementType::I256 => write!(f, "i256"),
+            ElementType::U256 => write!(f, "u256"),
             ElementType::USize => write!(f, "usize"),
             // The surface spelling, which is what `from_str` reads and what a machine
             // file or a type annotation writes. Debug still renders the variant.
@@ -1604,6 +1631,8 @@ impl std::str::FromStr for ElementType {
             "u64" => Ok(ElementType::U64),
             "i128" => Ok(ElementType::I128),
             "u128" => Ok(ElementType::U128),
+            "i256" => Ok(ElementType::I256),
+            "u256" => Ok(ElementType::U256),
             "usize" => Ok(ElementType::USize),
             "bool" | "Bool" => Ok(ElementType::Bool),
             _ => Err(format!("Unknown element type '{}'", s)),
@@ -1871,6 +1900,48 @@ mod tests {
             Some(false)
         );
         assert_eq!(u.accepts_integer_literal("-1"), Some(false));
+    }
+
+    /// `u256` holds 0 up to 2^256 - 1 and `i256` holds -2^255 up to 2^255 - 1, past what a
+    /// `u128` holds.
+    #[test]
+    fn the_256_bit_integers_hold_literals_up_to_their_largest_value() {
+        let (u, i): (ElementType, ElementType) = ("u256".parse().unwrap(), "i256".parse().unwrap());
+        assert_eq!(
+            (u.to_string(), i.to_string()),
+            ("u256".into(), "i256".into())
+        );
+        assert_eq!((u.int_bits(), i.int_bits()), (Some(256), Some(256)));
+        assert!(u.is_unsigned_int() && i.is_signed_int());
+        let two_to_256 =
+            "115792089237316195423570985008687907853269984665640564039457584007913129639936";
+        let largest_u256 =
+            "115792089237316195423570985008687907853269984665640564039457584007913129639935";
+        let two_to_255 =
+            "57896044618658097711785492504343953926634992332820282019728792003956564819968";
+        let largest_i256 =
+            "57896044618658097711785492504343953926634992332820282019728792003956564819967";
+        assert_eq!(u.accepts_integer_literal(largest_u256), Some(true));
+        assert_eq!(u.accepts_integer_literal(two_to_256), Some(false));
+        assert_eq!(u.accepts_integer_literal("-1"), Some(false));
+        assert_eq!(i.accepts_integer_literal(largest_i256), Some(true));
+        assert_eq!(i.accepts_integer_literal(two_to_255), Some(false));
+        assert_eq!(
+            i.accepts_integer_literal(&format!("-{two_to_255}")),
+            Some(true)
+        );
+        assert_eq!(
+            i.accepts_integer_literal(&format!("-{largest_u256}")),
+            Some(false)
+        );
+        // The narrower types keep their ranges.
+        let i8: ElementType = "i8".parse().unwrap();
+        assert_eq!(i8.accepts_integer_literal("-128"), Some(true));
+        assert_eq!(i8.accepts_integer_literal("128"), Some(false));
+        assert_eq!(
+            ElementType::U128.accepts_integer_literal(largest_u256),
+            Some(false)
+        );
     }
 
     /// `mentions_tensor` is the gate in front of the placement checks, so it has to be true

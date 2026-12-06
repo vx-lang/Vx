@@ -1,7 +1,7 @@
 use super::*;
 use crate::codegen::generator::{
-    is_any_memref, memref_dims, memref_in_cell, memref_shape, one_value_memref_element,
-    shaped_element,
+    cell_of, dynamic_memref, is_any_memref, memref_dims, memref_in_cell, memref_shape,
+    memref_without_extents, one_value_memref_element, shaped_element, strided_layout,
 };
 use crate::syntax;
 use crate::syntax::*;
@@ -168,8 +168,7 @@ impl<'c> LowerToMelior<'c> for IdentifierExpr {
             Ok((cast_ref.result(0)?.into(), ptr_ty, block))
         } else if let Some(table) = gen.const_tables.get(name) {
             // A `const` table: its read-only global, which `generate_module` added.
-            let memty = Type::parse(gen.context, &table.memref_type())
-                .expect("a table's memref type parses");
+            let memty = gen.table_type(table)?;
             let get = OperationBuilder::new("memref.get_global", gen.loc())
                 .add_attributes(&[(
                     Identifier::new(gen.context, "name"),
@@ -297,7 +296,7 @@ fn tensor_element_pointer<'c>(
         )));
     }
     let index_ty = Type::index(gen.context);
-    let buf_ty: Type = MemRefType::new(elem, &[], None, None).into();
+    let buf_ty = cell_of(elem);
     let rank = indices.len();
     let mut result_tys = vec![buf_ty];
     result_tys.extend(std::iter::repeat_n(index_ty, 1 + 2 * rank));
@@ -506,13 +505,9 @@ impl<'c> LowerToMelior<'c> for BorrowExpr {
                         Expr::Identifier(id) => gen
                             .env
                             .get(&*id.name)
-                            .map(|(_, t)| t.to_string())
-                            .and_then(|t| {
-                                let t = t.strip_prefix("memref<memref<")?;
-                                let dims = t.split([',', '>']).next()?;
-                                Some(dims.split('x').count() - 1 == indices)
-                            })
-                            .unwrap_or(false),
+                            .and_then(|(_, t)| memref_in_cell(*t))
+                            .and_then(|row| MemRefType::try_from(row).ok())
+                            .is_some_and(|row| row.rank() == indices),
                         _ => false,
                     },
                     _ => false,
@@ -558,11 +553,7 @@ impl<'c> LowerToMelior<'c> for BorrowExpr {
         };
         if ty == ptr_ty {
             if let Some(field_ty @ syntax::Type::Tensor(..)) = stored_tensor {
-                let tensor_ty = gen.lower_type(&field_ty)?;
-                let box_ty =
-                    Type::parse(gen.context, &format!("memref<{tensor_ty}>")).ok_or_else(|| {
-                        LowerError::from("a borrowed tensor field's type".to_string())
-                    })?;
+                let box_ty = cell_of(gen.lower_type(&field_ty)?);
                 return Ok((field_borrow(gen, block, val, box_ty)?, box_ty, block));
             }
         }
@@ -584,9 +575,10 @@ impl<'c> LowerToMelior<'c> for BorrowExpr {
             };
         if gen.is_memref(&ty) {
             // Allocate a pointer to the memref
+            let cell_ty = cell_of(ty);
             let alloca_op = block.append_operation(
                 OperationBuilder::new("memref.alloca", gen.loc())
-                    .add_results(&[Type::parse(gen.context, &format!("memref<{}>", ty)).unwrap()])
+                    .add_results(&[cell_ty])
                     .build()?,
             );
             let ptr = alloca_op.result(0)?.into();
@@ -596,11 +588,7 @@ impl<'c> LowerToMelior<'c> for BorrowExpr {
                     .add_operands(&[val, ptr])
                     .build()?,
             );
-            return Ok((
-                ptr,
-                Type::parse(gen.context, &format!("memref<{}>", ty)).unwrap(),
-                block,
-            ));
+            return Ok((ptr, cell_ty, block));
         }
 
         let i32_ty = gen.i32_ty;
@@ -649,8 +637,10 @@ impl<'c> LowerToMelior<'c> for StringLiteralExpr {
         gen.string_counter += 1;
 
         let module_body = gen.module.body();
-        let array_ty =
-            Type::parse(gen.context, &format!("!llvm.array<{} x i8>", str_val.len())).unwrap();
+        let array_ty = gen.llvm_array(
+            melior::ir::r#type::IntegerType::new(gen.context, 8).into(),
+            str_val.len() as u32,
+        );
         let ptr_ty = gen.ptr_ty;
 
         let global_op = OperationBuilder::new("llvm.mlir.global", gen.loc())
@@ -888,7 +878,7 @@ impl<'c> LowerToMelior<'c> for syntax::IndexAccessExpr {
             .flatten_indices(&syntax::Expr::IndexAccess(self.clone()), block)
             .expect("Failed to flatten indices for IndexAccess");
 
-        let base_ty_str = base_ty.to_string();
+        let base_memref = base_ty;
         let is_ptr = base_ty.is_llvm_pointer_type();
 
         // A lane of a vector, `v[2]`. The checker made sure that the index is a number below the
@@ -915,7 +905,7 @@ impl<'c> LowerToMelior<'c> for syntax::IndexAccessExpr {
         }
 
         if is_ptr {
-            let mut inferred_el_ty_str = None;
+            let mut inferred_el_ty = None;
             // A buffer of tensors holds the descriptor of each one.
             let mut tensor = None;
             if let Some(
@@ -924,25 +914,22 @@ impl<'c> LowerToMelior<'c> for syntax::IndexAccessExpr {
                 | syntax::Type::Ref(inner, _),
             ) = gen.infer_ast_type(self.base.as_ref())
             {
-                let el = gen.lower_type_str(&inner)?;
+                let el = gen.lower_type(&inner)?;
                 if let syntax::Type::Tensor(_, dims, _) = &*inner {
-                    tensor = Some(el.clone());
-                    inferred_el_ty_str =
-                        Some(crate::codegen::generator::tensor_descriptor_str(dims.len()));
+                    tensor = Some(el);
+                    inferred_el_ty = Some(gen.tensor_descriptor_ty(dims.len()));
                 } else {
-                    inferred_el_ty_str = Some(el);
+                    inferred_el_ty = Some(el);
                 }
             }
 
             // An LLVM pointer has no element type, so it comes from the Vx type.
-            let inner_ty_str = inferred_el_ty_str.ok_or_else(|| {
+            let inner_ty = inferred_el_ty.ok_or_else(|| {
                 LowerError::from(
                     "internal compiler error: cannot determine the pointer element type for indexing"
                         .to_string(),
                 )
             })?;
-            let inner_ty = Type::parse(gen.context, &inner_ty_str)
-                .unwrap_or_else(|| panic!("Failed to parse inner ptr type: {}", inner_ty_str));
 
             let i64_ty = gen.i64_ty;
             let cast_op = OperationBuilder::new("arith.index_cast", gen.loc())
@@ -981,15 +968,12 @@ impl<'c> LowerToMelior<'c> for syntax::IndexAccessExpr {
 
             let load_ref = block.append_operation(load_op);
             let loaded: Value = load_ref.result(0)?.into();
-            if let Some(text) = tensor {
-                let memref =
-                    Type::parse(gen.context, &text).ok_or(LowerError::ParseType(text.clone()))?;
+            if let Some(memref) = tensor {
                 return Ok((memref_of(gen, &block, loaded, memref)?, memref, block));
             }
             Ok((loaded, inner_ty, block))
         } else {
             let inner_ty = MemRefType::try_from(base_ty).map_or(gen.f32_ty, |m| m.element());
-            let inner_ty_str = inner_ty.to_string();
             let memref_extents = memref_dims(base_ty);
 
             // Slice indexing (S1): fewer indices than the tensor's rank -> a rank-reduced view
@@ -1102,28 +1086,6 @@ impl<'c> LowerToMelior<'c> for syntax::IndexAccessExpr {
 
                 let kept = indices.len()..rank;
                 let dynamic = i64::MIN; // ShapedType::kDynamic marker
-                let text = |v: Option<i64>| v.map_or("?".to_string(), |n| n.to_string());
-                let dims_str = kept
-                    .clone()
-                    .map(|d| text(base_dims[d]))
-                    .collect::<Vec<_>>()
-                    .join("x");
-                let strides_str = kept
-                    .clone()
-                    .map(|d| text(strides[d].0))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                // A row of a tile in shared memory is in shared memory too.
-                let space = crate::codegen::lower::memref_space(&base_ty_str)
-                    .map(|s| format!(", {s}"))
-                    .unwrap_or_default();
-                let result_ty_str = format!(
-                    "memref<{}x{}, strided<[{}], offset: ?>{}>",
-                    dims_str, inner_ty_str, strides_str, space
-                );
-                let result_ty = Type::parse(gen.context, &result_ty_str).ok_or_else(|| {
-                    crate::codegen::lower::LowerError::ParseType(result_ty_str.clone())
-                })?;
                 let static_sizes: Vec<i64> = kept
                     .clone()
                     .map(|d| base_dims[d].unwrap_or(dynamic))
@@ -1132,6 +1094,15 @@ impl<'c> LowerToMelior<'c> for syntax::IndexAccessExpr {
                     .clone()
                     .map(|d| strides[d].0.unwrap_or(dynamic))
                     .collect();
+                // The offset of the row is known only when the program runs. A row of a tile in
+                // shared memory is in shared memory too.
+                let result_ty: Type = MemRefType::new(
+                    inner_ty,
+                    &static_sizes,
+                    Some(strided_layout(gen.context, dynamic, &static_strides)),
+                    crate::codegen::generator::memory_space(base_memref),
+                )
+                .into();
                 let mut dynamic_sizes: Vec<Value<'c, 'c>> = Vec::new();
                 for d in kept.clone().filter(|d| base_dims[*d].is_none()) {
                     let axis = constant(&block, d as i64)?;
@@ -2353,10 +2324,8 @@ fn make_value_slot<'c>(
     if !gen.is_memref(&ty) {
         return llvm_slot(gen, block, ty);
     }
-    let desc = format!("memref<{ty}>");
-    let cell = Type::parse(gen.context, &desc).ok_or(LowerError::ParseType(desc))?;
     let op = OperationBuilder::new("memref.alloca", gen.loc())
-        .add_results(&[cell])
+        .add_results(&[cell_of(ty)])
         .add_attributes(&[(
             Identifier::new(gen.context, "operandSegmentSizes"),
             melior::ir::attribute::DenseI32ArrayAttribute::new(gen.context, &[0, 0]).into(),
@@ -2531,11 +2500,8 @@ fn lower_tasks_block_with_exits<'c>(
     value_slot: ValueSlot<'c>,
 ) -> Result<(Value<'c, 'c>, Type<'c>, melior::ir::BlockRef<'c, 'c>), LowerError> {
     let alloca = |gen: &MeliorGenerator<'c>, ty: Type<'c>| -> Result<Value<'c, 'c>, LowerError> {
-        let memref_ty = format!("memref<{ty}>");
-        let memref_ty = Type::parse(gen.context, &memref_ty)
-            .ok_or_else(|| LowerError::ParseType(memref_ty.clone()))?;
         let op = OperationBuilder::new("memref.alloca", gen.loc())
-            .add_results(&[memref_ty])
+            .add_results(&[cell_of(ty)])
             .build()?;
         Ok(block.append_operation(op).result(0)?.into())
     };
@@ -2550,13 +2516,7 @@ fn lower_tasks_block_with_exits<'c>(
     // returns through the caller's buffer has written it already.
     let ret = match gen.current_return_type {
         Some(t) if t != gen.none_ty && gen.current_return_slot.is_none() => {
-            let stored = match buffer_rank(t) {
-                Some(rank) => {
-                    let desc = crate::codegen::generator::tensor_descriptor_str(rank);
-                    Type::parse(gen.context, &desc).ok_or(LowerError::ParseType(desc))?
-                }
-                None => t,
-            };
+            let stored = buffer_rank(t).map_or(t, |rank| gen.tensor_descriptor_ty(rank));
             Some((llvm_slot(gen, block, stored)?, stored))
         }
         _ => None,
@@ -3118,7 +3078,7 @@ impl<'c> LowerToMelior<'c> for MemberAccessExpr {
 /// the dynamic `memref<?x..xT>` type (with constant sizes) that the rest of codegen expects.
 fn lower_tensor_initializer<'c>(
     gen: &mut MeliorGenerator<'c>,
-    elem_ty_str: Option<&str>,
+    elem_ty: Option<Type<'c>>,
     shape: &[usize],
     arr: &ArrayExpr,
     block: melior::ir::BlockRef<'c, 'c>,
@@ -3130,10 +3090,8 @@ fn lower_tensor_initializer<'c>(
     let values = arr.initializer_values();
     let mut cur = block;
     let mut first = None;
-    let elem_ty = match elem_ty_str {
-        Some(s) => {
-            Type::parse(gen.context, s).ok_or_else(|| LowerError::ParseType(s.to_string()))?
-        }
+    let elem_ty = match elem_ty {
+        Some(t) => t,
         None => {
             let leaf = values.first().ok_or_else(|| {
                 LowerError::from("a nested array literal with no values".to_string())
@@ -3144,7 +3102,6 @@ fn lower_tensor_initializer<'c>(
             vty
         }
     };
-    let elem_ty_str = elem_ty.to_string();
 
     let a_const = |gen: &mut MeliorGenerator<'c>, b: melior::ir::BlockRef<'c, 'c>, n: usize| {
         let op = OperationBuilder::new("arith.constant", gen.loc())
@@ -3159,10 +3116,8 @@ fn lower_tensor_initializer<'c>(
 
     // A dynamic `memref<?x..xT>` sized by constants -- matches how plain `Tensor<T>([n, m])`
     // buffers are typed, so transfers / slices downstream are unaffected.
-    let ty_str = format!("memref<{}{}>", "?x".repeat(rank), elem_ty_str);
     let block = cur;
-    let tensor_ty =
-        Type::parse(gen.context, &ty_str).ok_or_else(|| LowerError::ParseType(ty_str.clone()))?;
+    let tensor_ty = dynamic_memref(elem_ty, rank);
     let mut size_vals = Vec::with_capacity(rank);
     for &d in shape {
         size_vals.push(a_const(gen, block, d)?);
@@ -3256,10 +3211,8 @@ pub(super) fn emit_zero_fill<'c>(
     gen: &mut MeliorGenerator<'c>,
     block: &melior::ir::BlockRef<'c, 'c>,
     dst_val: Value<'c, 'c>,
-    el_ty_str: &str,
+    el_ty: Type<'c>,
 ) -> Result<(), LowerError> {
-    let el_ty = Type::parse(gen.context, el_ty_str)
-        .ok_or_else(|| LowerError::ParseType(el_ty_str.to_string()))?;
     let is_float = el_ty.is_float();
 
     let zero_attr: melior::ir::Attribute = if is_float {
@@ -3272,7 +3225,7 @@ pub(super) fn emit_zero_fill<'c>(
         .add_attributes(&[(Identifier::new(gen.context, "value"), zero_attr)])
         .build()?;
     let zero_val: Value = block.append_operation(zero_op).result(0)?.into();
-    emit_value_fill(gen, block, dst_val, zero_val, el_ty_str)
+    emit_value_fill(gen, block, dst_val, zero_val, el_ty)
 }
 
 /// Emit `linalg.fill(v)` over a whole buffer.
@@ -3284,10 +3237,8 @@ pub(super) fn emit_value_fill<'c>(
     block: &melior::ir::BlockRef<'c, 'c>,
     dst_val: Value<'c, 'c>,
     fill_val: Value<'c, 'c>,
-    el_ty_str: &str,
+    el_ty: Type<'c>,
 ) -> Result<(), LowerError> {
-    let el_ty = Type::parse(gen.context, el_ty_str)
-        .ok_or_else(|| LowerError::ParseType(el_ty_str.to_string()))?;
     let zero_val = fill_val;
 
     // linalg.fill: one block argument (the value), yielded straight out.
@@ -3326,13 +3277,11 @@ pub(super) fn emit_matmul_into<'c>(
     lhs_val: Value<'c, 'c>,
     rhs_val: Value<'c, 'c>,
     dst_val: Value<'c, 'c>,
-    el_ty_str: &str,
+    el_ty: Type<'c>,
 ) -> Result<(), LowerError> {
-    let el_ty = Type::parse(gen.context, el_ty_str)
-        .ok_or_else(|| LowerError::ParseType(el_ty_str.to_string()))?;
     let is_float = el_ty.is_float();
 
-    emit_zero_fill(gen, block, dst_val, el_ty_str)?;
+    emit_zero_fill(gen, block, dst_val, el_ty)?;
 
     // linalg.matmul: acc = acc + lhs * rhs, per element.
     let region_matmul = Region::new();
@@ -3409,15 +3358,11 @@ fn lower_matmul_into<'c>(
     let lhs_val = load_tensor_slot(gen, &block, lhs_val, &mut lhs_ty)?;
     let rhs_val = load_tensor_slot(gen, &block, rhs_val, &mut rhs_ty)?;
 
-    let dst_ty_str = dst_ty.to_string();
-    let el_ty_str = dst_ty_str
-        .rsplit('x')
-        .next()
-        .and_then(|s| s.strip_suffix('>'))
-        .ok_or_else(|| LowerError::from(format!("matmul_into: not a memref: {dst_ty_str}")))?
-        .to_string();
+    let el_ty = shaped_element(dst_ty)
+        .filter(|_| is_any_memref(dst_ty))
+        .ok_or_else(|| LowerError::from(format!("matmul_into: not a memref: {dst_ty}")))?;
 
-    emit_matmul_into(gen, &block, lhs_val, rhs_val, dst_val, &el_ty_str)?;
+    emit_matmul_into(gen, &block, lhs_val, rhs_val, dst_val, el_ty)?;
 
     // Writes in place, so there is no value to hand back. The unit stand-in
     // matches what other void builtins return here.
@@ -3459,22 +3404,21 @@ fn lower_tensor_view<'c>(
         )));
     }
 
-    let elem_str = match type_args {
-        Some(tys) if !tys.is_empty() => gen.lower_type_str(&tys[0])?,
+    let elem = match type_args {
+        Some(tys) if !tys.is_empty() => gen.lower_type(&tys[0])?,
         _ => match gen.infer_ast_type(&args[0]) {
             Some(syntax::Type::Pointer(inner, _, _))
                 if matches!(*inner, syntax::Type::Scalar(_)) =>
             {
-                gen.lower_type_str(&inner)?
+                gen.lower_type(&inner)?
             }
-            _ => "f32".to_string(),
+            _ => gen.f32_ty,
         },
     };
 
     let (ptr_val, _ptr_ty, mut block) = gen.generate_expr(&args[0], block)?;
 
-    let i64_ty =
-        Type::parse(gen.context, "i64").ok_or_else(|| LowerError::ParseType("i64".to_string()))?;
+    let i64_ty = gen.i64_ty;
     let mut dims: Vec<Value<'c, 'c>> = Vec::with_capacity(rank);
     for a in &args[1..rank + 1] {
         let (v, t, b) = gen.generate_expr(a, block)?;
@@ -3506,10 +3450,7 @@ fn lower_tensor_view<'c>(
     let zero = const_i64(gen, 0, &block)?;
     let one = const_i64(gen, 1, &block)?;
 
-    let desc_ty_str =
-        format!("!llvm.struct<(ptr, ptr, i64, array<{rank} x i64>, array<{rank} x i64>)>");
-    let desc_ty = Type::parse(gen.context, &desc_ty_str)
-        .ok_or_else(|| LowerError::ParseType(desc_ty_str.clone()))?;
+    let desc_ty = gen.tensor_descriptor_ty(rank);
 
     let undef = OperationBuilder::new("llvm.mlir.undef", gen.loc())
         .add_results(&[desc_ty])
@@ -3537,9 +3478,7 @@ fn lower_tensor_view<'c>(
         desc = block.append_operation(insert).result(0)?.into();
     }
 
-    let memref_ty_str = format!("memref<{}{}>", "?x".repeat(rank), elem_str);
-    let memref_ty = Type::parse(gen.context, &memref_ty_str)
-        .ok_or_else(|| LowerError::ParseType(memref_ty_str.clone()))?;
+    let memref_ty = dynamic_memref(elem, rank);
     let cast = OperationBuilder::new("builtin.unrealized_conversion_cast", gen.loc())
         .add_operands(&[desc])
         .add_results(&[memref_ty])
@@ -3595,17 +3534,16 @@ pub(super) fn slot_with_other_sizes<'c>(
     from: Type<'c>,
     to: Type<'c>,
 ) -> Result<Option<Value<'c, 'c>>, LowerError> {
-    let inner = |ty: Type<'c>| {
-        let s = ty.to_string();
-        s.strip_prefix("memref<memref<")
-            .map(|_| s["memref<".len()..s.len() - 1].to_string())
+    // The slot's type with the extents of the tensor in it made `?`.
+    let without_extents = |slot: Type<'c>| -> Option<Type<'c>> {
+        let tensor = memref_in_cell(slot)?;
+        let slot = MemRefType::try_from(slot).ok()?;
+        let tensor = memref_without_extents(tensor);
+        Some(MemRefType::new(tensor, &[], Some(slot.layout()), slot.memory_space()).into())
     };
-    let (Some(a), Some(b)) = (inner(from), inner(to)) else {
-        return Ok(None);
-    };
-    use crate::codegen::generator::erase_memref_extents;
-    if erase_memref_extents(&a) != erase_memref_extents(&b) {
-        return Ok(None);
+    match (without_extents(from), without_extents(to)) {
+        (Some(a), Some(b)) if a == b => {}
+        _ => return Ok(None),
     }
     let desc_ty = Type::parse(gen.context, "!llvm.struct<(ptr, ptr, i64)>")
         .ok_or_else(|| LowerError::from("a rank-0 memref descriptor".to_string()))?;
@@ -3650,10 +3588,8 @@ fn tensor_in_a_slot<'c>(
     src_ty: Type<'c>,
     to: Type<'c>,
 ) -> Result<Value<'c, 'c>, LowerError> {
-    let to_str = to.to_string();
-    let dst_str = &to_str["memref<".len()..to_str.len() - 1];
-    let dst_ty =
-        Type::parse(gen.context, dst_str).ok_or_else(|| LowerError::ParseType(dst_str.into()))?;
+    let dst_ty = memref_in_cell(to)
+        .ok_or_else(|| LowerError::from(format!("a slot for a tensor, not {to}")))?;
     let mut desc = desc;
     if src_ty != dst_ty {
         // A row, or a parameter that names a memory: `&mut d` of a placed local into
@@ -3715,21 +3651,10 @@ pub(super) fn move_view_pointer<'c>(
     view_ty: Type<'c>,
     plain: Type<'c>,
 ) -> Result<Value<'c, 'c>, LowerError> {
-    let view_str = view_ty.to_string();
-    let shape = view_str
-        .strip_prefix("memref<")
-        .and_then(|s| s.split(',').next())
-        .ok_or_else(|| LowerError::ParseType(view_str.clone()))?;
-    let (dims, elem) = shape.rsplit_once('x').unwrap_or(("", shape));
-    let rank = if dims.is_empty() {
-        0
-    } else {
-        dims.split('x').count()
-    };
-    let desc_str = crate::codegen::flat::memref_descriptor_ty(rank);
-    let desc_ty = Type::parse(gen.context, &desc_str).ok_or(LowerError::ParseType(desc_str))?;
-    let elem_ty =
-        Type::parse(gen.context, elem).ok_or_else(|| LowerError::ParseType(elem.into()))?;
+    let view_memref = MemRefType::try_from(view_ty)
+        .map_err(|_| LowerError::from(format!("a view that is not a memref: {view_ty}")))?;
+    let desc_ty = gen.tensor_descriptor_ty(view_memref.rank());
+    let elem_ty = view_memref.element();
     let op = |b: OperationBuilder<'c>| -> Result<Value<'c, 'c>, LowerError> {
         Ok(block.append_operation(b.build()?).result(0)?.into())
     };
@@ -3866,11 +3791,11 @@ fn to_vector<'c>(
 /// threads of a block share, a static shape in a `scope: sm` memory, or a tensor in registers, a
 /// static shape in a `scope: thread` memory. The alignment is at least 16 bytes, the `alignment:`
 /// of the memory, and the `aligned(N)` of the type. The bool says that the tile is in registers.
-fn shared_tile(
-    gen: &MeliorGenerator<'_>,
+fn shared_tile<'c>(
+    gen: &MeliorGenerator<'c>,
     written: Option<&syntax::Type>,
-    elem: &str,
-) -> Option<(String, u64, bool)> {
+    elem: Type<'c>,
+) -> Option<(Type<'c>, u64, bool)> {
     let syntax::Type::Tensor(_, dims, Some(p)) = written? else {
         return None;
     };
@@ -3880,20 +3805,31 @@ fn shared_tile(
         Some(syntax::Scope::Thread) => true,
         _ => return None,
     };
-    let extents: Vec<&str> = dims.iter().map(|d| d.literal()).collect::<Option<_>>()?;
+    let extents: Vec<i64> = dims
+        .iter()
+        .map(|d| d.literal()?.parse().ok())
+        .collect::<Option<_>>()?;
     let align = decl
         .alignment
         .map_or(0, |a| a.0)
         .max(p.alignment.unwrap_or(0))
         .max(16);
-    let shape = extents.iter().map(|e| format!("{e}x")).collect::<String>();
     if registers {
-        return Some((format!("memref<{shape}{elem}>"), align, true));
+        return Some((
+            MemRefType::new(elem, &extents, None, None).into(),
+            align,
+            true,
+        ));
     }
     let arch = gen.spawn_arches.last().cloned().flatten();
     let space =
         crate::arch::address_space_for_arch(arch.as_deref(), crate::arch::AddressSpace::Workgroup);
-    Some((format!("memref<{shape}{elem}, {space}>"), align, false))
+    let space = IntegerAttribute::new(gen.i64_ty, space.into()).into();
+    Some((
+        MemRefType::new(elem, &extents, None, Some(space)).into(),
+        align,
+        false,
+    ))
 }
 
 impl<'c> LowerToMelior<'c> for FunctionCallExpr {
@@ -3956,9 +3892,7 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
             args.as_slice(),
         ) {
             let (x, _, block) = gen.generate_expr(arg, block)?;
-            let vec_ty_str = gen.lower_type_str(&syntax::Type::Simd(elem.clone(), *lanes))?;
-            let vec_ty = Type::parse(gen.context, &vec_ty_str)
-                .ok_or_else(|| LowerError::ParseType(vec_ty_str.clone()))?;
+            let vec_ty = gen.lower_type(&syntax::Type::Simd(elem.clone(), *lanes))?;
             let op = OperationBuilder::new("vector.broadcast", gen.loc())
                 .add_operands(&[x])
                 .add_results(&[vec_ty])
@@ -3996,7 +3930,7 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
                 gen,
                 block,
                 "vx_cancel_off",
-                &[(limit, "i64")],
+                &[(limit, gen.i64_ty)],
             )?;
             return cancel_call_value(gen, block);
         }
@@ -4061,18 +3995,16 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
                 Some(scalar) => (scalar.clone(), args.to_vec()),
                 None => panic!("Tensor initialization requires an explicit generic type argument"),
             };
-            let mlir_ty_str = gen.lower_type_str(&elem)?;
+            let elem_ty = gen.lower_type(&elem)?;
             let args: &[Expr] = &shape_args;
             // Initializer list: `Tensor<T>([[..],[..]])` allocates a shaped buffer and stores the
             // constant values in place, so no fill loop is needed.
             if let Some(Expr::Array(arr)) = args.first() {
                 if let Some(shape) = arr.initializer_shape() {
-                    return lower_tensor_initializer(gen, Some(&mlir_ty_str), &shape, arr, block);
+                    return lower_tensor_initializer(gen, Some(elem_ty), &shape, arr, block);
                 }
             }
-            if let Some((tile_str, align, registers)) = shared_tile(gen, written, &mlir_ty_str) {
-                let tile_ty = Type::parse(gen.context, &tile_str)
-                    .ok_or_else(|| LowerError::ParseType(tile_str.clone()))?;
+            if let Some((tile_ty, align, registers)) = shared_tile(gen, written, elem_ty) {
                 let mut attrs = vec![(
                     Identifier::new(gen.context, "alignment"),
                     IntegerAttribute::new(gen.i64_ty, align as i64).into(),
@@ -4100,11 +4032,11 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
                 .result(0)?
                 .into();
                 if name.as_ref().ends_with("::new") || name.as_ref() == "Tensor" {
-                    emit_zero_fill(gen, &block, tile, &mlir_ty_str)?;
+                    emit_zero_fill(gen, &block, tile, elem_ty)?;
                 }
                 let block = if let Some(fe) = &fill_expr {
                     let (fill_val, _, block) = gen.generate_expr(fe, block)?;
-                    emit_value_fill(gen, &block, tile, fill_val, &mlir_ty_str)?;
+                    emit_value_fill(gen, &block, tile, fill_val, elem_ty)?;
                     block
                 } else {
                     block
@@ -4152,14 +4084,7 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
                 }
             }
 
-            let mut shape_str = String::new();
-            for _ in 0..dims_count {
-                shape_str.push_str("?x");
-            }
-            let tensor_ty_str = format!("memref<{}{}>", shape_str, mlir_ty_str);
-            let tensor_ty = Type::parse(gen.context, &tensor_ty_str).ok_or_else(|| {
-                crate::codegen::lower::LowerError::ParseType("Type::parse failed".to_string())
-            })?;
+            let tensor_ty = dynamic_memref(elem_ty, dims_count);
             // In a spawn region, a tensor whose sizes are all numbers gets a buffer of a fixed
             // size, as the flat code generator gives it. A kernel can keep such a buffer on its
             // stack, and not in memory from device `malloc`.
@@ -4174,17 +4099,9 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
                     _ => None,
                 })
                 .collect();
-            let fixed_ty = match fixed {
+            let fixed_ty: Option<Type> = match fixed {
                 Some(dims) if !dims.is_empty() && !gen.spawn_arches.is_empty() => {
-                    let text = format!(
-                        "memref<{}x{}>",
-                        dims.iter()
-                            .map(|d| d.to_string())
-                            .collect::<Vec<_>>()
-                            .join("x"),
-                        mlir_ty_str
-                    );
-                    Some(Type::parse(gen.context, &text).ok_or(LowerError::ParseType(text))?)
+                    Some(MemRefType::new(elem_ty, &dims, None, None).into())
                 }
                 _ => None,
             };
@@ -4250,11 +4167,11 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
             // The same fill a matmul emits before it accumulates, so there is one answer to what
             // zero is per element.
             if name.as_ref().ends_with("::new") || name.as_ref() == "Tensor" {
-                emit_zero_fill(gen, &block, alloc_val, &mlir_ty_str)?;
+                emit_zero_fill(gen, &block, alloc_val, elem_ty)?;
             }
             let block = if let Some(fe) = &fill_expr {
                 let (fill_val, _fill_ty, block) = gen.generate_expr(fe, block)?;
-                emit_value_fill(gen, &block, alloc_val, fill_val, &mlir_ty_str)?;
+                emit_value_fill(gen, &block, alloc_val, fill_val, elem_ty)?;
                 block
             } else {
                 block
@@ -4292,11 +4209,15 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
             if memref_has_unknown_size(expr_ty) {
                 if let Some(syntax::Type::Tensor(_, dims, _)) = gen.infer_ast_type(&args[0]) {
                     let extents: Option<Vec<&str>> = dims.iter().map(|d| d.literal()).collect();
-                    let el = extract_mlir_element_type(expr_ty).unwrap_or_else(|e| panic!("{}", e));
+                    extract_mlir_element_type(expr_ty).unwrap_or_else(|e| panic!("{}", e));
+                    let el = shaped_element(expr_ty).expect("a memref has an element type");
                     if let Some(extents) = extents {
-                        let static_str = format!("memref<{}x{}>", extents.join("x"), el);
-                        let static_ty = Type::parse(gen.context, &static_str)
-                            .ok_or_else(|| LowerError::ParseType(static_str.clone()))?;
+                        let extents = extents
+                            .iter()
+                            .map(|e| e.parse::<i64>())
+                            .collect::<Result<Vec<i64>, _>>()
+                            .map_err(|_| LowerError::ParseType(extents.join("x")))?;
+                        let static_ty: Type = MemRefType::new(el, &extents, None, None).into();
                         let cast = OperationBuilder::new("memref.cast", gen.loc())
                             .add_operands(&[arg_val])
                             .add_results(&[static_ty])
@@ -4306,15 +4227,12 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
                     }
                 }
             }
-            let expr_ty_str = expr_ty.to_string();
-            let el_ty_str = extract_mlir_element_type(expr_ty).unwrap_or_else(|e| panic!("{}", e));
+            // Only a number is supported as the element.
+            extract_mlir_element_type(expr_ty).unwrap_or_else(|e| panic!("{}", e));
+            let el_ty = shaped_element(expr_ty).expect("a memref has an element type");
 
-            // Static dimensions of the source, parsed from "memref<AxBx...xT>".
-            let src_dims: Vec<i64> = expr_ty_str
-                .trim_start_matches("memref<")
-                .split('x')
-                .map_while(|t| t.parse::<i64>().ok())
-                .collect();
+            // The extents of the source known at compile time, up to the first unknown one.
+            let src_dims: Vec<i64> = memref_dims(expr_ty).into_iter().map_while(|d| d).collect();
 
             // Row-major (contiguous) strides for a shape.
             let contiguous = |dims: &[i64]| -> Vec<i64> {
@@ -4339,21 +4257,8 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
                 _ => Vec::new(),
             };
 
-            let dims_str = |dims: &[i64]| -> String {
-                let mut s = String::new();
-                for d in dims {
-                    s.push_str(&d.to_string());
-                    s.push('x');
-                }
-                s.push_str(el_ty_str);
-                s
-            };
-            let i64_list = |v: &[i64]| -> String {
-                v.iter()
-                    .map(|x| x.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
+            let plain_ty =
+                |dims: &[i64]| -> Type<'c> { MemRefType::new(el_ty, dims, None, None).into() };
             let reinterpret = |src: Value<'c, 'c>,
                                sizes: &[i64],
                                strides: &[i64],
@@ -4395,19 +4300,11 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
                 let view_strides: Vec<i64> =
                     idx_vals.iter().map(|&p| src_strides[p as usize]).collect();
 
-                let view_ty = Type::parse(
-                    gen.context,
-                    &format!(
-                        "memref<{}, strided<[{}], offset: 0>>",
-                        dims_str(&view_dims),
-                        i64_list(&view_strides)
-                    ),
-                )
-                .unwrap();
+                let layout = strided_layout(gen.context, 0, &view_strides);
+                let view_ty: Type = MemRefType::new(el_ty, &view_dims, Some(layout), None).into();
                 let view_val = reinterpret(arg_val, &view_dims, &view_strides, view_ty, block);
 
-                let dst_ty =
-                    Type::parse(gen.context, &format!("memref<{}>", dims_str(&view_dims))).unwrap();
+                let dst_ty = plain_ty(&view_dims);
                 let alloc = OperationBuilder::new("memref.alloc", gen.loc())
                     .add_attributes(&[(
                         Identifier::new(gen.context, "operandSegmentSizes"),
@@ -4426,16 +4323,15 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
             }
 
             if **name == *"pad" {
-                return lower_padded_copy(gen, block, arg_val, &expr_ty_str, &idx_vals, true);
+                return lower_padded_copy(gen, block, arg_val, expr_ty, &idx_vals, true);
             }
 
             // reshape
             let tgt_dims = idx_vals;
             let tgt_strides = contiguous(&tgt_dims);
-            let tgt_ty =
-                Type::parse(gen.context, &format!("memref<{}>", dims_str(&tgt_dims))).unwrap();
+            let tgt_ty = plain_ty(&tgt_dims);
             if args.get(2).is_some_and(crate::syntax::is_pad_mode_pad) {
-                return lower_padded_copy(gen, block, arg_val, &expr_ty_str, &tgt_dims, false);
+                return lower_padded_copy(gen, block, arg_val, expr_ty, &tgt_dims, false);
             }
             let out_val = reinterpret(arg_val, &tgt_dims, &tgt_strides, tgt_ty, block);
             return Ok((out_val, tgt_ty, block));
@@ -5433,10 +5329,8 @@ impl<'c> LowerToMelior<'c> for MatchExpr {
         // operation can produce -- and a void caller has nothing to receive anyway, so the
         // placeholder below is the right answer there.
         if let Some(ty) = outer_expected.filter(|t| !t.is_none()) {
-            let text = ty.to_string();
-            let is_integer = text
-                .strip_prefix('i')
-                .is_some_and(|bits| bits.parse::<u32>().is_ok());
+            let is_integer =
+                melior::ir::r#type::IntegerType::try_from(ty).is_ok_and(|int| int.is_signless());
             let op = if is_integer {
                 OperationBuilder::new("arith.constant", gen.loc())
                     .add_results(&[ty])
@@ -5445,7 +5339,7 @@ impl<'c> LowerToMelior<'c> for MatchExpr {
                         IntegerAttribute::new(ty, 0).into(),
                     )])
                     .build()?
-            } else if crate::codegen::generator::is_float_text(&text) {
+            } else if ty.is_float() {
                 OperationBuilder::new("arith.constant", gen.loc())
                     .add_results(&[ty])
                     .add_attributes(&[(
@@ -5453,7 +5347,7 @@ impl<'c> LowerToMelior<'c> for MatchExpr {
                         FloatAttribute::new(gen.context, ty, 0.0).into(),
                     )])
                     .build()?
-            } else if text == "!llvm.ptr" {
+            } else if ty == gen.ptr_ty {
                 OperationBuilder::new("llvm.mlir.zero", gen.loc())
                     .add_results(&[ty])
                     .build()?
@@ -5514,25 +5408,6 @@ pub(crate) fn enum_payload_slots(enum_ty: Type<'_>) -> Vec<Type<'_>> {
         slots.remove(0);
     }
     slots
-}
-
-/// Splits a list of types at the commas that are not inside a nested type.
-pub(crate) fn split_top_level(text: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let (mut depth, mut from) = (0i32, 0);
-    for (i, c) in text.char_indices() {
-        match c {
-            '<' | '(' => depth += 1,
-            '>' | ')' => depth -= 1,
-            ',' if depth == 0 => {
-                parts.push(text[from..i].trim().to_string());
-                from = i + 1;
-            }
-            _ => {}
-        }
-    }
-    parts.push(text[from..].trim().to_string());
-    parts
 }
 
 /// Reads the bits of `val` back as type `to`, through a stack slot of type `slot`. `slot` is
@@ -5683,7 +5558,7 @@ impl<'c> LowerToMelior<'c> for EnumVariantExpr {
         } = self;
 
         let mut tag_val = 0;
-        let mut enum_ty_str = "i32".to_string();
+        let mut enum_ty = gen.i32_ty;
         let mut has_payload = false;
 
         let actual_enum_name = if let Some(idx) = enum_name.find('<') {
@@ -5710,12 +5585,12 @@ impl<'c> LowerToMelior<'c> for EnumVariantExpr {
             // comes back out through the type parser.
             if enum_name.contains('<') {
                 if let Some(t) = crate::parser::types::parse_type_text(enum_name) {
-                    enum_ty_str = gen.lower_type_str(&t)?;
+                    enum_ty = gen.lower_type(&t)?;
                 }
                 has_payload = true;
-            } else if let Some(ty) = gen.enum_payload_type_str(actual_enum_name) {
+            } else if let Some(ty) = gen.enum_payload_type(actual_enum_name) {
                 // A non-generic enum with a payload has the same `{tag, payload}` shape.
-                enum_ty_str = ty;
+                enum_ty = ty;
                 has_payload = true;
             }
         }
@@ -5736,9 +5611,7 @@ impl<'c> LowerToMelior<'c> for EnumVariantExpr {
         }
 
         // We have an Option<T> struct
-        let struct_ty = Type::parse(gen.context, &enum_ty_str).ok_or_else(|| {
-            crate::codegen::lower::LowerError::ParseType("Type::parse failed".to_string())
-        })?;
+        let struct_ty = enum_ty;
         // An enum with no tag is a null pointer for one variant, and its payload for the other.
         let null_variant = gen.tagless_null_variant(struct_ty);
         let start = match null_variant {
@@ -5970,7 +5843,8 @@ fn switch_print_stream<'c>(
         )])
         .build()?;
     let on = block.append_operation(on).result(0)?.into();
-    super::call_runtime_fn(gen, block, "vx_print_to_stderr", &[(on, "i32")], "i32")?;
+    let i32_ty = gen.i32_ty;
+    super::call_runtime_fn(gen, block, "vx_print_to_stderr", &[(on, i32_ty)], i32_ty)?;
     Ok(())
 }
 
@@ -6036,8 +5910,8 @@ impl<'c> LowerToMelior<'c> for syntax::expr::PrintExpr {
                     gen,
                     block,
                     "vx_print_f64_fixed",
-                    &[(wide, "f64"), (digits, "i32")],
-                    "i32",
+                    &[(wide, gen.f64_ty), (digits, gen.i32_ty)],
+                    gen.i32_ty,
                 )?;
                 continue;
             }
@@ -6090,16 +5964,17 @@ impl<'c> LowerToMelior<'c> for syntax::expr::PrintExpr {
                     gen,
                     block,
                     "vx_string_as_c_str",
-                    &[(handle, "!llvm.ptr")],
-                    "!llvm.ptr",
+                    &[(handle, gen.ptr_ty)],
+                    gen.ptr_ty,
                 )?;
-                super::call_runtime_fn(gen, block, "vx_print_str", &[(c_str, "!llvm.ptr")], "i32")?;
+                let (ptr_ty, i32_ty) = (gen.ptr_ty, gen.i32_ty);
+                super::call_runtime_fn(gen, block, "vx_print_str", &[(c_str, ptr_ty)], i32_ty)?;
                 super::call_runtime_fn(
                     gen,
                     block,
                     "vx_string_free_c_str",
-                    &[(c_str, "!llvm.ptr")],
-                    "i32",
+                    &[(c_str, ptr_ty)],
+                    i32_ty,
                 )?;
                 continue;
             }
@@ -6108,7 +5983,8 @@ impl<'c> LowerToMelior<'c> for syntax::expr::PrintExpr {
                     "print cannot print a value of type {arg_ty}"
                 )));
             }
-            super::call_runtime_fn(gen, block, "vx_print_str", &[(arg_val, "!llvm.ptr")], "i32")?;
+            let (ptr_ty, i32_ty) = (gen.ptr_ty, gen.i32_ty);
+            super::call_runtime_fn(gen, block, "vx_print_str", &[(arg_val, ptr_ty)], i32_ty)?;
         }
         if self.to_stderr {
             switch_print_stream(gen, block, false)?;
@@ -6523,26 +6399,19 @@ fn index_const<'c>(
     Ok(block.append_operation(op).result(0)?.into())
 }
 
-/// The sizes and element type of the tensor `src`, whose type is `src_str`
-/// ("memref<2x?xf32, ..>"). Each `?` is read with `memref.dim`.
+/// The sizes and element type of the tensor `src` of type `src_ty`, such as
+/// `memref<2x?xf32, ..>`. Each `?` is read with `memref.dim`.
 fn tensor_sizes<'c>(
     gen: &MeliorGenerator<'c>,
     block: &melior::ir::BlockRef<'c, 'c>,
     src: Value<'c, 'c>,
-    src_str: &str,
-) -> Result<(Vec<Size<'c>>, String), LowerError> {
-    let inner = src_str
-        .strip_prefix("memref<")
-        .and_then(|s| s.split([',', '>']).next())
-        .ok_or_else(|| format!("sizes of something that is not a tensor: {src_str}"))?;
-    let mut parts: Vec<&str> = inner.split('x').collect();
-    let elem = parts
-        .pop()
-        .ok_or_else(|| format!("a tensor with no element type: {src_str}"))?
-        .to_string();
+    src_ty: Type<'c>,
+) -> Result<(Vec<Size<'c>>, Type<'c>), LowerError> {
+    let src_memref = MemRefType::try_from(src_ty)
+        .map_err(|_| format!("sizes of something that is not a tensor: {src_ty}"))?;
     let mut sizes = Vec::new();
-    for (k, d) in parts.iter().enumerate() {
-        if *d == "?" {
+    for (k, d) in memref_dims(src_ty).into_iter().enumerate() {
+        if d.is_none() {
             let c = index_const(gen, block, k as i64)?;
             let dim = OperationBuilder::new("memref.dim", gen.loc())
                 .add_operands(&[src, c])
@@ -6551,14 +6420,11 @@ fn tensor_sizes<'c>(
             sizes.push(Size::AtRunTime(
                 block.append_operation(dim).result(0)?.into(),
             ));
-        } else {
-            let n = d
-                .parse()
-                .map_err(|_| format!("a tensor size that is not a number: {src_str}"))?;
+        } else if let Some(n) = d {
             sizes.push(Size::Known(n));
         }
     }
-    Ok((sizes, elem))
+    Ok((sizes, src_memref.element()))
 }
 
 /// The number of elements of a tensor with these sizes.
@@ -6607,24 +6473,18 @@ fn reinterpret_with_sizes<'c>(
     src: Value<'c, 'c>,
     sizes: &[Size<'c>],
     strides: &[i64],
-    elem: &str,
+    elem: Type<'c>,
 ) -> Result<(Value<'c, 'c>, Type<'c>), LowerError> {
-    let dims: Vec<String> = sizes
+    let dims: Vec<i64> = sizes
         .iter()
         .map(|s| match s {
-            Size::Known(n) => n.to_string(),
-            Size::AtRunTime(_) => "?".to_string(),
+            Size::Known(n) => *n,
+            Size::AtRunTime(_) => i64::MIN,
         })
         .collect();
     let contiguous = sizes.len() == 1 && strides == [1];
-    let layout = if contiguous {
-        String::new()
-    } else {
-        let s: Vec<String> = strides.iter().map(|x| x.to_string()).collect();
-        format!(", strided<[{}], offset: 0>", s.join(", "))
-    };
-    let ty_str = format!("memref<{}x{elem}{layout}>", dims.join("x"));
-    let ty = Type::parse(gen.context, &ty_str).ok_or(LowerError::ParseType(ty_str))?;
+    let layout = (!contiguous).then(|| strided_layout(gen.context, 0, strides));
+    let ty: Type = MemRefType::new(elem, &dims, layout, None).into();
     let dynamic: Vec<Value> = sizes
         .iter()
         .filter_map(|s| match s {
@@ -6677,14 +6537,12 @@ fn lower_padded_copy<'c>(
     gen: &mut MeliorGenerator<'c>,
     block: melior::ir::BlockRef<'c, 'c>,
     src: Value<'c, 'c>,
-    src_str: &str,
+    src_ty: Type<'c>,
     tgt_dims: &[i64],
     each_axis: bool,
 ) -> Result<(Value<'c, 'c>, Type<'c>, melior::ir::BlockRef<'c, 'c>), LowerError> {
-    let (src_sizes, elem) = tensor_sizes(gen, &block, src, src_str)?;
-    let dims: Vec<String> = tgt_dims.iter().map(|d| d.to_string()).collect();
-    let tgt_str = format!("memref<{}x{elem}>", dims.join("x"));
-    let tgt_ty = Type::parse(gen.context, &tgt_str).ok_or(LowerError::ParseType(tgt_str))?;
+    let (src_sizes, elem) = tensor_sizes(gen, &block, src, src_ty)?;
+    let tgt_ty: Type = MemRefType::new(elem, tgt_dims, None, None).into();
     let alloc = OperationBuilder::new("memref.alloc", gen.loc())
         .add_attributes(&[(
             Identifier::new(gen.context, "operandSegmentSizes"),
@@ -6703,8 +6561,8 @@ fn lower_padded_copy<'c>(
         for i in (0..tgt_dims.len().saturating_sub(1)).rev() {
             strides[i] = strides[i + 1] * tgt_dims[i + 1];
         }
-        let (corner, _) = reinterpret_with_sizes(gen, &block, dst, &src_sizes, &strides, &elem)?;
-        emit_zero_fill(gen, &block, dst, &elem)?;
+        let (corner, _) = reinterpret_with_sizes(gen, &block, dst, &src_sizes, &strides, elem)?;
+        emit_zero_fill(gen, &block, dst, elem)?;
         let copy = OperationBuilder::new("memref.copy", gen.loc())
             .add_operands(&[src, corner])
             .build()?;
@@ -6718,9 +6576,9 @@ fn lower_padded_copy<'c>(
             "the checker refuses PadMode::Pad to a smaller shape"
         );
     }
-    let (src_flat, _) = reinterpret_with_sizes(gen, &block, src, &[n], &[1], &elem)?;
-    let (dst_prefix, _) = reinterpret_with_sizes(gen, &block, dst, &[n], &[1], &elem)?;
-    emit_zero_fill(gen, &block, dst, &elem)?;
+    let (src_flat, _) = reinterpret_with_sizes(gen, &block, src, &[n], &[1], elem)?;
+    let (dst_prefix, _) = reinterpret_with_sizes(gen, &block, dst, &[n], &[1], elem)?;
+    emit_zero_fill(gen, &block, dst, elem)?;
     let copy = OperationBuilder::new("memref.copy", gen.loc())
         .add_operands(&[src_flat, dst_prefix])
         .build()?;
@@ -6737,20 +6595,12 @@ fn lower_clone_call<'c>(
     // nothing inside it claims the buffer.
     let nrvo_slot = gen.nrvo_slot.take();
     let (src, src_ty, block) = gen.generate_expr(src_expr, block)?;
-    let src_str = src_ty.to_string();
-    // "memref<2x?xf32, strided<..>>" -> sizes ["2", "?"] and element "f32".
-    let inner = src_str
-        .strip_prefix("memref<")
-        .and_then(|s| s.split([',', '>']).next())
-        .ok_or_else(|| format!("clone of something that is not a tensor: {src_str}"))?;
-    let mut parts: Vec<&str> = inner.split('x').collect();
-    let elem = parts
-        .pop()
-        .ok_or_else(|| format!("clone of a tensor with no element type: {src_str}"))?;
+    let src_memref = MemRefType::try_from(src_ty)
+        .map_err(|_| format!("clone of something that is not a tensor: {src_ty}"))?;
     let index_ty = Type::index(gen.context);
     let mut sizes = Vec::new();
-    for (k, d) in parts.iter().enumerate() {
-        if *d == "?" {
+    for (k, d) in memref_dims(src_ty).into_iter().enumerate() {
+        if d.is_none() {
             let attr = IntegerAttribute::new(index_ty, k as i64).into();
             let c = OperationBuilder::new("arith.constant", gen.loc())
                 .add_results(&[index_ty])
@@ -6764,9 +6614,9 @@ fn lower_clone_call<'c>(
             sizes.push(block.append_operation(dim).result(0)?.into());
         }
     }
-    let dims: String = parts.iter().map(|d| format!("{d}x")).collect();
-    let dst_ty = Type::parse(gen.context, &format!("memref<{dims}{elem}>"))
-        .ok_or_else(|| format!("clone of a tensor with no memref type: {src_str}"))?;
+    // The same extents and element, without the source's layout and memory space.
+    let dst_ty: Type =
+        MemRefType::new(src_memref.element(), &memref_shape(src_ty), None, None).into();
     if let Some(slot) = nrvo_slot.filter(|s| s.r#type() == dst_ty) {
         let copy = OperationBuilder::new("memref.copy", gen.loc())
             .add_operands(&[src, slot])
@@ -6796,13 +6646,8 @@ fn field_storage_ty<'c>(
     ty: &syntax::Type,
     field_ty: Type<'c>,
 ) -> Result<Type<'c>, LowerError> {
-    match crate::codegen::generator::tensor_field_rank(ty) {
-        Some(rank) => {
-            let desc = crate::codegen::generator::tensor_descriptor_str(rank);
-            Ok(Type::parse(gen.context, &desc).ok_or(LowerError::ParseType(desc))?)
-        }
-        None => Ok(field_ty),
-    }
+    Ok(crate::codegen::generator::tensor_field_rank(ty)
+        .map_or(field_ty, |rank| gen.tensor_descriptor_ty(rank)))
 }
 
 /// A tensor going into a struct field: a row is rebased to a plain memref first, so its
@@ -6847,15 +6692,6 @@ fn memref_space(ty: Type<'_>) -> u32 {
         .unwrap_or(0)
 }
 
-/// The descriptor of a memref in memory space `space`, whose two pointers are in that space.
-fn spaced_descriptor_str(rank: usize, space: u32) -> String {
-    let plain = crate::codegen::generator::tensor_descriptor_str(rank);
-    if space == 0 {
-        return plain;
-    }
-    plain.replacen("(ptr, ptr", &format!("(ptr<{space}>, ptr<{space}>"), 1)
-}
-
 /// The descriptor `from`, of a tensor of `rank`, with its two pointers cast from address space
 /// `from_space` to `to_space`. A slot, such as a struct field, holds the descriptor with plain
 /// pointers, in any memory.
@@ -6867,21 +6703,9 @@ fn recast_descriptor<'c>(
     from_space: u32,
     to_space: u32,
 ) -> Result<Value<'c, 'c>, LowerError> {
-    let parse = |gen: &MeliorGenerator<'c>, text: String| {
-        Type::parse(gen.context, &text).ok_or(LowerError::ParseType(text))
-    };
-    let to = parse(gen, spaced_descriptor_str(rank, to_space))?;
-    let pointer = |space: u32| match space {
-        0 => "!llvm.ptr".to_string(),
-        n => format!("!llvm.ptr<{n}>"),
-    };
-    let from_ptr = parse(gen, pointer(from_space))?;
-    let to_ptr = parse(gen, pointer(to_space))?;
-    let mut fields = vec![from_ptr, from_ptr, gen.i64_ty];
-    if rank > 0 {
-        let array = parse(gen, format!("!llvm.array<{rank} x i64>"))?;
-        fields.extend([array, array]);
-    }
+    let to = gen.spaced_descriptor_ty(rank, to_space);
+    let to_ptr = melior::dialect::llvm::r#type::pointer(gen.context, to_space);
+    let fields = gen.descriptor_fields(rank, from_space);
     let undef = OperationBuilder::new("llvm.mlir.undef", gen.loc())
         .add_results(&[to])
         .build()?;
@@ -6928,8 +6752,7 @@ pub(crate) fn descriptor_of<'c>(
     rank: usize,
 ) -> Result<Value<'c, 'c>, LowerError> {
     let space = memref_space(memref);
-    let own = spaced_descriptor_str(rank, space);
-    let own_ty = Type::parse(gen.context, &own).ok_or(LowerError::ParseType(own))?;
+    let own_ty = gen.spaced_descriptor_ty(rank, space);
     let cast = OperationBuilder::new("builtin.unrealized_conversion_cast", gen.loc())
         .add_operands(&[val])
         .add_results(&[own_ty])

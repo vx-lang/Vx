@@ -478,6 +478,10 @@ pub fn compile_mlir_to_object_with_codegen_level(
     opt_args.push("-mcpu=native".to_string());
     let mattr = no_bf16_convert(&triple);
     opt_args.extend(mattr.clone());
+    // LLVM 22's IndVarSimplify can move the exit test of an outer loop past an inner loop that
+    // never ends, and the program then returns a value instead of hanging. The rewrite of
+    // read-only loops that does it stays off until Vx moves to an LLVM release with the fix.
+    opt_args.push("--indvars-predicate-loops=false".to_string());
 
     let mut passes = format!("default<O{}>", actual_opt_level);
 
@@ -519,6 +523,10 @@ pub fn compile_mlir_to_object_with_codegen_level(
         "-mcpu=native",
         "-filetype=obj",
         "-relocation-model=pic",
+        // AArch64 has no library call for a conversion between a float and an `i256`, and llc
+        // stopped with "unsupported library call operation". This writes such a conversion as
+        // integer operations, as x86-64 does already.
+        "-expand-fp-convert-bits=128",
         &temp_opt_ll,
         "-o",
         &temp_obj,
@@ -1052,6 +1060,28 @@ mod tests {
             checked += 1;
         }
         assert!(checked > 0, "no shipped library was checked");
+    }
+
+    /// The Mac dispatch library uses Metal APIs from macOS 15. If the build machine runs a
+    /// newer macOS, clang can build the library for that macOS, and macOS 15 cannot load it.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_mac_dispatch_library_is_built_for_macos_15() {
+        let lib = std::env!("NPU_SHARED_LIB_PATH");
+        let out = Command::new("otool")
+            .args(["-l", lib])
+            .output()
+            .expect("otool should be present on macOS");
+        let text = String::from_utf8_lossy(&out.stdout);
+        let minos: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("minos "))
+            .collect();
+        assert_eq!(
+            minos,
+            ["15.0"],
+            "{lib} needs macOS {minos:?}, not 15.0. So macOS 15 cannot load it."
+        );
     }
 
     const ENZYME: &str = "/toolchain/lib/enzyme/LLVMEnzyme-22.dylib";

@@ -4062,7 +4062,7 @@ impl<'a> TypeChecker<'a> {
                     let (a, b) = (*a, *b);
                     let range = operand_ty
                         .as_ref()
-                        .and_then(ComptimeInterpreter::integer_range)
+                        .and_then(ComptimeInterpreter::arithmetic_range)
                         .unwrap_or(crate::hir::comptime_interpreter::I64_RANGE);
                     return match op {
                         BinaryOp::Add

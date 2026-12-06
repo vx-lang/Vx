@@ -142,13 +142,14 @@ fn elem_from_mlir_scalar(s: &str) -> Option<ElementType> {
         "i32" => I32,
         "i64" => I64,
         "i128" => I128,
+        "i256" => I256,
         _ => return None,
     })
 }
 
 fn is_signed(e: &ElementType) -> bool {
     use ElementType::*;
-    matches!(e, I4 | I8 | I16 | I32 | I64 | I128)
+    matches!(e, I4 | I8 | I16 | I32 | I64 | I128 | I256)
 }
 
 fn int_bits(e: &ElementType) -> Option<u32> {
@@ -161,6 +162,7 @@ fn int_bits(e: &ElementType) -> Option<u32> {
         I32 | U32 => 32,
         I64 | U64 | USize => 64,
         I128 | U128 => 128,
+        I256 | U256 => 256,
         _ => return None,
     })
 }
@@ -299,7 +301,8 @@ pub(crate) fn returns_through_slot(ty: &Type) -> Option<String> {
         return None;
     }
     let memty = tensor_memref_of_type(ty)?;
-    crate::codegen::generator::returns_through_slot(&memty).then_some(memty)
+    // A `?` is an extent known only when the program runs.
+    (!memty.contains('?')).then_some(memty)
 }
 
 /// The stream position of the instruction whose result buffer can be the return slot itself, so
@@ -336,18 +339,6 @@ fn is_ptr_ty(ty: &Type) -> bool {
     )
 }
 
-/// The MLIR argument-attribute suffix carrying the borrow checker's aliasing guarantee into the
-/// function signature (#275, §5.4) — the disjointness LLVM cannot re-derive on its own. A `&mut T`
-/// parameter is an *exclusive* borrow (the borrow checker forbids any other reference to the same
-/// memory for its duration), so it earns `llvm.noalias`. A `&T` shared reference cannot be written
-/// *through* (type-guaranteed), so it earns `llvm.readonly` — but *not* `noalias`, since two `&T` may
-/// legitimately alias and only the no-write guarantee is sound. Raw `*mut`/`*const` pointers carry no
-/// such guarantee and get nothing.
-///
-/// This is the guarantee an `-O0` differential cannot see (attributes only bite under optimization), so
-/// it rests on the borrow checker's soundness rather than on a runtime oracle — hence the deliberately
-/// conservative choice above (exactly what rustc emits for `&mut`/`&`). Rendered with a leading space
-/// for direct concatenation after the param type, or `""` for none.
 /// The `vx.placed` mark of a placed parameter or result. On-chip memory, by its built-in kind or
 /// its declared scope, is scratch nothing frees.
 fn placed_attr(p: &crate::syntax::Placement, ctx: &EmitCtx) -> String {
@@ -478,10 +469,29 @@ fn param_alias_attrs(ty: &Type, ctx: &EmitCtx) -> String {
     }
 }
 
+/// Whether `ty` is a tensor, also inside `Verified`, `Distinct`, `DisjointRanges` or `Pinned`.
+fn is_tensor(ty: &Type) -> bool {
+    match ty {
+        Type::Tensor(..) => true,
+        Type::Verified(inner)
+        | Type::Distinct(inner)
+        | Type::DisjointRanges(inner)
+        | Type::Pinned(inner, _) => is_tensor(inner),
+        _ => false,
+    }
+}
+
+/// The marks that tell LLVM what the borrow checker proved about a parameter (#275), with a leading
+/// space, or `""` for none. During the call, nothing else uses the value of a `&mut T`, so it is
+/// `llvm.noalias`. Nothing writes the value of a `&T`, so it is `llvm.noalias` and `llvm.readonly`,
+/// as Rust marks it. Two `&T` can point to one value, because `noalias` applies only to memory
+/// that something writes during the call. A `SharedCell` in T lets code write through the `&`, so
+/// such a `&T` gets no mark. A `&Tensor` is only `llvm.readonly`: the element atomics of
+/// `core::sync::atomic` change a tensor through a `&`, so another task can change it during the
+/// call. A raw pointer gets no mark.
 fn borrow_alias_attr(ty: &Type, ctx: &EmitCtx) -> String {
     match ty {
         Type::Borrow { is_mut: true, .. } => " {llvm.noalias}".to_string(),
-        // A `SharedCell` in the value lets code write through the `&`.
         Type::Borrow {
             is_mut: false,
             inner,
@@ -492,7 +502,12 @@ fn borrow_alias_attr(ty: &Type, ctx: &EmitCtx) -> String {
         {
             String::new()
         }
-        Type::Borrow { is_mut: false, .. } => " {llvm.readonly}".to_string(),
+        Type::Borrow {
+            is_mut: false,
+            inner,
+            ..
+        } if is_tensor(inner) => " {llvm.readonly}".to_string(),
+        Type::Borrow { is_mut: false, .. } => " {llvm.noalias, llvm.readonly}".to_string(),
         // A tensor taken by value belongs to the function, which frees it. One placed in
         // another memory names the topology its plugin frees it on.
         _ => match crate::codegen::generator::owned_tensor(ty) {
@@ -1224,7 +1239,7 @@ pub struct SubspaceInfo {
 /// `func.func private` declaration prepended. Order is load-bearing — the emit records which of
 /// these a function called as a bitmask over this array's indices, so inserting in the middle
 /// renumbers existing entries.
-const RUNTIME_HELPERS: [(&str, &str); 29] = [
+const RUNTIME_HELPERS: [(&str, &str); 31] = [
     ("printMemrefF32", "(memref<*xf32>)"),
     ("printMemrefF64", "(memref<*xf64>)"),
     ("printMemrefI32", "(memref<*xi32>)"),
@@ -1254,6 +1269,8 @@ const RUNTIME_HELPERS: [(&str, &str); 29] = [
     ("vx_cancel_off", "(i64)"),
     ("vx_cancel_on", "()"),
     ("vx_print_f64_fixed", "(f64, i32) -> i32"),
+    ("vx_print_i256", "(i64, i64, i64, i64) -> i32"),
+    ("vx_print_u256", "(i64, i64, i64, i64) -> i32"),
 ];
 
 // The helper mask is a `u64`, so the table must not grow past 64 entries.

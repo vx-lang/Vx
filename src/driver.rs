@@ -2394,6 +2394,9 @@ fn get_optimization_pipeline(
         // `index_cast` into a constant before the pass checks it.
         passes.push("vx-check-tensor-allocs".to_string());
         passes.push("convert-vx-to-standard".to_string());
+        // After the heap ops become calls of `malloc` and `free`, and before inlining, while each
+        // `drop` is still a call between `vx_cancel_off` and `vx_cancel_on`. See the pass.
+        passes.push("vx-remove-unseen-drop-scopes".to_string());
         // Before any optimization, so none can remove or move a division before it is checked.
         passes.push("vx-check-integer-division".to_string());
         // Before inlining, while each row of a tensor is still its own view.
@@ -2412,7 +2415,9 @@ fn get_optimization_pipeline(
         // Fusion and tiling run only where no two buffers can alias; see the pass. Only small
         // functions are inlined, so deeply nested calls do not multiply the code.
         // `vx-unroll-loops` unrolls only the loops with a constant trip count.
+        // `vx-inline-recursion` copies a small function into its calls to itself, as GCC does.
         passes.push("vx-inline".to_string());
+        passes.push("vx-inline-recursion".to_string());
         passes.push("canonicalize".to_string());
         passes.push("cse".to_string());
         passes.push(
@@ -2464,6 +2469,9 @@ fn get_optimization_pipeline(
         // program's `malloc` and `free` the `llvm.func` that finalize-memref-to-llvm reuses.
         // Keep in sync with the pipeline in src/codegen/mod.rs.
         passes.push("symbol-dce".to_string());
+        // Stops the program when a tensor's `malloc` gives null. After the buffer passes, so
+        // only what stays on the heap gets the check.
+        passes.push("vx-check-heap-allocs".to_string());
         passes.push("finalize-memref-to-llvm".to_string());
         passes.push(VECTOR_TO_LLVM.to_string());
         // A math op with no LLVM intrinsic becomes a libm call, declared as a `func.func`, so

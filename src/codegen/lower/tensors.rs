@@ -139,10 +139,8 @@ fn lower_spawn_region<'c>(
                 )
                 .result(0)?
                 .into();
-            let plain_str = memref_in_space_of(&inner.to_string(), "memref<f32>")
+            let plain = crate::codegen::generator::memref_in_space(inner, None)
                 .ok_or_else(|| LowerError::from(format!("not a memref: {inner}")))?;
-            let plain = Type::parse(gen.context, &plain_str)
-                .ok_or_else(|| LowerError::ParseType(plain_str.clone()))?;
             let (loaded, ty) = if spirv {
                 (cast_memref(gen, &block, loaded, inner, plain)?, plain)
             } else {
@@ -431,17 +429,10 @@ impl<'c> LowerToMelior<'c> for syntax::TransferExpr {
             .map_or(0, |ty| crate::arch::source_topology_id(&ty));
 
         use melior::ir::operation::OperationLike;
-        let mut target_ty = src_ty;
-        let src_ty_str = src_ty.to_string();
-        if src_ty_str.starts_with("memref<") && src_ty_str.ends_with(">") {
-            let inner_str = if src_ty_str.contains(", ") {
-                src_ty_str[7..src_ty_str.rfind(", ").unwrap()].to_string()
-            } else {
-                src_ty_str[7..src_ty_str.len() - 1].to_string()
-            };
-            let target_ty_str = format!("memref<{}>", inner_str);
-            target_ty = Type::parse(gen.context, &target_ty_str).unwrap_or(src_ty);
-        }
+        // The source's type in the default memory space.
+        let mut target_ty = crate::codegen::generator::memory_space(src_ty)
+            .and(crate::codegen::generator::memref_in_space(src_ty, None))
+            .unwrap_or(src_ty);
         // The result is the placed TILE, and the tile's shape is a static fact of the
         // AST type even though this path's memrefs are dynamically shaped (`?x?`). A
         // static result type is what makes the SMEM alloca static downstream, and a
@@ -466,29 +457,11 @@ impl<'c> LowerToMelior<'c> for syntax::TransferExpr {
                     .filter_map(|d| d.literal().and_then(|v| v.parse().ok()))
                     .collect();
                 if static_dims.len() == dims.len() && !dims.is_empty() {
-                    let elem = match e {
-                        ElementType::F16 => Some("f16"),
-                        ElementType::F32 => Some("f32"),
-                        ElementType::F64 => Some("f64"),
-                        ElementType::BF16 => Some("bf16"),
-                        ElementType::I8 | ElementType::U8 => Some("i8"),
-                        ElementType::I16 | ElementType::U16 => Some("i16"),
-                        ElementType::I32 | ElementType::U32 => Some("i32"),
-                        ElementType::I64 | ElementType::U64 | ElementType::USize => Some("i64"),
-                        _ => None,
-                    };
-                    if let Some(elem) = elem {
-                        let shape = static_dims
-                            .iter()
-                            .map(|d| d.to_string())
-                            .collect::<Vec<_>>()
-                            .join("x");
-                        if let Some(t) =
-                            Type::parse(gen.context, &format!("memref<{shape}x{elem}>"))
-                        {
-                            target_ty = t;
-                            static_target = Some(t);
-                        }
+                    if let Some(elem) = gen.movable_element_type(&e) {
+                        let shape: Vec<i64> = static_dims.iter().map(|&d| d as i64).collect();
+                        let t = MemRefType::new(elem, &shape, None, None).into();
+                        target_ty = t;
+                        static_target = Some(t);
                     }
                 }
             }
@@ -861,10 +834,7 @@ impl<'c> LowerToMelior<'c> for VjpExpr {
         let (c_val, _, current_b) = gen.generate_expr(cotangent, current_b)?;
 
         // Multiply grad by cotangent
-        let is_float = ret_ty.to_string().contains("f32")
-            || ret_ty.to_string().contains("f64")
-            || ret_ty.to_string().contains("f16")
-            || ret_ty.to_string().contains("bf16");
+        let is_float = super::expr::is_float_arith(ret_ty);
         let op_name = if is_float { "arith.mulf" } else { "arith.muli" };
         let mul_op = OperationBuilder::new(op_name, gen.loc())
             .add_operands(&[grad_val, c_val])
