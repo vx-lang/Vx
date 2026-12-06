@@ -1,0 +1,279 @@
+//===- linalg_to_loops_guards_empty_inner_extents.mlr -----------*- MLIR -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A linalg op becomes a loop nest. The outer loop runs to its end even when an
+// inner loop has no iteration, so a buffer of shape [2^62, 0] did not finish.
+// Where an inner extent can be zero at run time, an `scf.if` now skips the
+// nest. Where an extent is a constant zero, the op becomes no loops. A nest
+// whose inner extents are constants above zero gets no `scf.if`.
+//
+// RUN: vx-opt %s --pass-pipeline="builtin.module(func.func(vx-linalg-to-loops))" | FileCheck %s --check-prefixes=CHECK,LOOPS
+// RUN: vx-opt %s --pass-pipeline="builtin.module(func.func(vx-linalg-to-affine-loops))" | FileCheck %s --check-prefixes=CHECK,AFFINE
+// RUN: vx-opt %s --pass-pipeline="builtin.module(func.func(vx-linalg-to-affine-loops,vx-raise-loop-accesses,vx-fuse-and-tile-loops,vx-unroll-loops,affine-scalrep),lower-affine,canonicalize,cse)" | FileCheck %s --check-prefix=OPT
+// RUN: vx-opt %s --pass-pipeline="builtin.module(convert-vx-to-standard)" | FileCheck %s --check-prefix=DEVICE
+
+module {
+  // Only the column count is compared. The row count is the outer loop bound.
+  // CHECK-LABEL: func.func @fill_2d(
+  // CHECK-SAME: %[[M:[^:]+]]: memref<?x?xi64>
+  // CHECK-DAG: %[[C0:.*]] = arith.constant 0 : index
+  // CHECK-DAG: %[[C1:.*]] = arith.constant 1 : index
+  // CHECK: %[[COLS:.*]] = memref.dim %[[M]], %[[C1]]
+  // CHECK: %[[HAS_COLS:.*]] = arith.cmpi sgt, %[[COLS]], %[[C0]] : index
+  // CHECK-NEXT: scf.if %[[HAS_COLS]] {
+  // LOOPS-NEXT: scf.for
+  // LOOPS-NEXT: scf.for
+  // AFFINE-NEXT: affine.for
+  // AFFINE-NEXT: affine.for
+  // CHECK: return
+  func.func @fill_2d(%m: memref<?x?xi64>, %v: i64) {
+    linalg.fill ins(%v : i64) outs(%m : memref<?x?xi64>)
+    return
+  }
+
+  // CHECK-LABEL: func.func @fill_3d(
+  // CHECK-SAME: %[[M:[^:]+]]: memref<?x?x?xi64>
+  // CHECK-DAG: %[[C0:.*]] = arith.constant 0 : index
+  // CHECK-DAG: %[[C1:.*]] = arith.constant 1 : index
+  // CHECK-DAG: %[[C2:.*]] = arith.constant 2 : index
+  // CHECK-DAG: %[[D1:.*]] = memref.dim %[[M]], %[[C1]]
+  // CHECK-DAG: %[[D2:.*]] = memref.dim %[[M]], %[[C2]]
+  // CHECK: %[[HAS_D1:.*]] = arith.cmpi sgt, %[[D1]], %[[C0]] : index
+  // CHECK-NEXT: %[[HAS_D2:.*]] = arith.cmpi sgt, %[[D2]], %[[C0]] : index
+  // CHECK-NEXT: %[[BOTH:.*]] = arith.andi %[[HAS_D1]], %[[HAS_D2]] : i1
+  // CHECK-NEXT: scf.if %[[BOTH]] {
+  // LOOPS-NEXT: scf.for
+  // LOOPS-NEXT: scf.for
+  // LOOPS-NEXT: scf.for
+  // AFFINE-NEXT: affine.for
+  // AFFINE-NEXT: affine.for
+  // AFFINE-NEXT: affine.for
+  // CHECK: return
+  func.func @fill_3d(%m: memref<?x?x?xi64>, %v: i64) {
+    linalg.fill ins(%v : i64) outs(%m : memref<?x?x?xi64>)
+    return
+  }
+
+  // The matmul loops are rows of `a`, columns of `b`, and columns of `a`.
+  // The last two are compared.
+  // CHECK-LABEL: func.func @matmul_2d(
+  // CHECK-SAME: %[[A:[^:]+]]: memref<?x?xf32> {llvm.readonly}, %[[B:[^:]+]]: memref<?x?xf32> {llvm.readonly}, %[[C:[^:]+]]: memref<?x?xf32>
+  // CHECK-DAG: %[[C0:.*]] = arith.constant 0 : index
+  // CHECK-DAG: %[[C1:.*]] = arith.constant 1 : index
+  // CHECK: %[[C_COLS:.*]] = memref.dim %[[C]], %[[C1]]
+  // CHECK: %[[FILL_GUARD:.*]] = arith.cmpi sgt, %[[C_COLS]], %[[C0]] : index
+  // CHECK-NEXT: scf.if %[[FILL_GUARD]] {
+  // CHECK: %[[A_COLS:.*]] = memref.dim %[[A]], %[[C1]]
+  // CHECK-NEXT: %[[B_COLS:.*]] = memref.dim %[[B]], %[[C1]]
+  // CHECK: %[[HAS_B_COLS:.*]] = arith.cmpi sgt, %[[B_COLS]], %[[C0]] : index
+  // CHECK-NEXT: %[[HAS_A_COLS:.*]] = arith.cmpi sgt, %[[A_COLS]], %[[C0]] : index
+  // CHECK-NEXT: %[[BOTH:.*]] = arith.andi %[[HAS_B_COLS]], %[[HAS_A_COLS]] : i1
+  // CHECK-NEXT: scf.if %[[BOTH]] {
+  // LOOPS-NEXT: scf.for
+  // LOOPS-NEXT: scf.for
+  // LOOPS-NEXT: scf.for
+  // AFFINE-NEXT: affine.for
+  // AFFINE-NEXT: affine.for
+  // AFFINE-NEXT: affine.for
+  // CHECK: return
+  //
+  // The guarded nests keep their `scf.if` through the -O1 and -O2 passes.
+  // OPT-LABEL: func.func @matmul_2d(
+  // OPT: scf.if
+  // OPT-NEXT: scf.for
+  // OPT-NEXT: scf.for
+  // OPT: scf.if
+  // OPT-NEXT: scf.for
+  // OPT-NEXT: scf.for
+  // OPT-NEXT: scf.for
+  // OPT: return
+  func.func @matmul_2d(%a: memref<?x?xf32> {llvm.readonly}, %b: memref<?x?xf32> {llvm.readonly}, %c: memref<?x?xf32> {llvm.noalias}) {
+    %zero = arith.constant 0.0 : f32
+    linalg.fill ins(%zero : f32) outs(%c : memref<?x?xf32>)
+    linalg.matmul ins(%a, %b : memref<?x?xf32>, memref<?x?xf32>) outs(%c : memref<?x?xf32>)
+    return
+  }
+
+  // A buffer type with a zero size makes no loops.
+  // CHECK-LABEL: func.func @static_zero(
+  // CHECK-NEXT: return
+  func.func @static_zero(%m: memref<?x0xi64>, %v: i64) {
+    linalg.fill ins(%v : i64) outs(%m : memref<?x0xi64>)
+    return
+  }
+
+  // A size that is a constant zero makes no loops too.
+  // CHECK-LABEL: func.func @constant_zero_size(
+  // CHECK: %[[ALLOC:.*]] = memref.alloc
+  // CHECK-NEXT: memref.dealloc %[[ALLOC]]
+  func.func @constant_zero_size(%n: index, %v: i64) {
+    %c0 = arith.constant 0 : index
+    %m = memref.alloc(%n, %c0) : memref<?x?xi64>
+    linalg.fill ins(%v : i64) outs(%m : memref<?x?xi64>)
+    memref.dealloc %m : memref<?x?xi64>
+    return
+  }
+
+  // A single loop has no inner loop to compare.
+  // CHECK-LABEL: func.func @fill_1d(
+  // CHECK-NOT: scf.if
+  // LOOPS: scf.for
+  // AFFINE: affine.for
+  // CHECK-NOT: scf.if
+  // CHECK: return
+  func.func @fill_1d(%m: memref<?xi64>, %v: i64) {
+    linalg.fill ins(%v : i64) outs(%m : memref<?xi64>)
+    return
+  }
+
+  // CHECK-LABEL: func.func @fill_0d(
+  // CHECK-NOT: scf.if
+  // LOOPS: memref.store
+  // AFFINE: affine.store
+  // CHECK-NOT: scf.if
+  // CHECK: return
+  func.func @fill_0d(%m: memref<i64>, %v: i64) {
+    linalg.fill ins(%v : i64) outs(%m : memref<i64>)
+    return
+  }
+
+  // CHECK-LABEL: func.func @static_positive(
+  // CHECK-NOT: arith.cmpi
+  // CHECK-NOT: scf.if
+  // LOOPS: scf.for
+  // LOOPS-NEXT: scf.for
+  // AFFINE: affine.for
+  // AFFINE-NEXT: affine.for
+  // CHECK-NOT: scf.if
+  // CHECK: return
+  func.func @static_positive(%m: memref<4x8xf32>, %v: f32) {
+    linalg.fill ins(%v : f32) outs(%m : memref<4x8xf32>)
+    return
+  }
+
+  // CHECK-LABEL: func.func @dynamic_rows_static_columns(
+  // CHECK-NOT: arith.cmpi
+  // CHECK-NOT: scf.if
+  // LOOPS: scf.for
+  // LOOPS-NEXT: scf.for
+  // AFFINE: affine.for
+  // AFFINE-NEXT: affine.for
+  // CHECK-NOT: scf.if
+  // CHECK: return
+  func.func @dynamic_rows_static_columns(%m: memref<?x4xf32>, %v: f32) {
+    linalg.fill ins(%v : f32) outs(%m : memref<?x4xf32>)
+    return
+  }
+
+  // An affine loop nest in an `scf.if` in an `affine.for` is valid, and the
+  // -O1 and -O2 passes keep the `scf.if`.
+  // CHECK-LABEL: func.func @fill_in_affine_loop(
+  // CHECK: affine.for
+  // CHECK: arith.cmpi sgt
+  // CHECK-NEXT: scf.if
+  // LOOPS-NEXT: scf.for
+  // LOOPS-NEXT: scf.for
+  // AFFINE-NEXT: affine.for
+  // AFFINE-NEXT: affine.for
+  // CHECK: return
+  // OPT-LABEL: func.func @fill_in_affine_loop(
+  // OPT: scf.for
+  // OPT: arith.cmpi sgt
+  // OPT-NEXT: scf.if
+  // OPT-NEXT: scf.for
+  // OPT-NEXT: scf.for
+  // OPT: return
+  func.func @fill_in_affine_loop(%m: memref<?x?xi64> {llvm.noalias}, %n: index, %v: i64) {
+    affine.for %i = 0 to %n {
+      linalg.fill ins(%v : i64) outs(%m : memref<?x?xi64>)
+    }
+    return
+  }
+
+  // A fill in a GPU kernel becomes loops when `convert-vx-to-standard` makes
+  // the device copy. The kernel and its `gpu.func` copy get the same guard.
+  // DEVICE-LABEL: vx.kernel @device_fill_2d(
+  // DEVICE: %[[COLS:.*]] = memref.dim %{{.*}}, %c1{{[_0-9]*}} :
+  // DEVICE: %[[HAS_COLS:.*]] = arith.cmpi sgt, %[[COLS]], %{{.*}} : index
+  // DEVICE-NEXT: scf.if %[[HAS_COLS]] {
+  // DEVICE-NEXT: scf.for
+  // DEVICE-NEXT: scf.for
+  // DEVICE-NEXT: memref.store
+  // DEVICE: vx.return
+  vx.kernel @device_fill_2d(100) {arch = "nvptx64"} : (memref<?x?xi64>, i64) -> () {
+  ^bb0(%m: memref<?x?xi64>, %v: i64):
+    linalg.fill ins(%v : i64) outs(%m : memref<?x?xi64>)
+    vx.return
+  }
+
+  // DEVICE-LABEL: vx.kernel @device_fill_1d(
+  // DEVICE-NOT: scf.if
+  // DEVICE: scf.for
+  // DEVICE-NEXT: memref.store
+  // DEVICE-NOT: scf.if
+  // DEVICE: vx.return
+  vx.kernel @device_fill_1d(100) {arch = "nvptx64"} : (memref<?xi64>, i64) -> () {
+  ^bb0(%m: memref<?xi64>, %v: i64):
+    linalg.fill ins(%v : i64) outs(%m : memref<?xi64>)
+    vx.return
+  }
+
+  // Every thread must reach the barrier after a shared-memory fill, so the
+  // barrier is after the `scf.if`, not in it.
+  // DEVICE-LABEL: vx.kernel @device_fill_shared_2d(
+  // DEVICE: scf.if
+  // DEVICE-NEXT: scf.for
+  // DEVICE-NEXT: scf.for
+  // DEVICE-NEXT: memref.store
+  // DEVICE-NEXT: }
+  // DEVICE-NEXT: }
+  // DEVICE-NEXT: }
+  // DEVICE-NEXT: vx.barrier
+  // DEVICE-NEXT: vx.return
+  vx.kernel @device_fill_shared_2d(100) {arch = "nvptx64"} : (memref<?x?xi64, 3>, i64) -> () {
+  ^bb0(%m: memref<?x?xi64, 3>, %v: i64):
+    linalg.fill ins(%v : i64) outs(%m : memref<?x?xi64, 3>)
+    vx.return
+  }
+
+  // DEVICE-LABEL: vx.kernel @device_fill_0d(
+  // DEVICE-NOT: scf.if
+  // DEVICE-NOT: scf.for
+  // DEVICE: memref.store
+  // DEVICE-NEXT: vx.return
+  vx.kernel @device_fill_0d(100) {arch = "nvptx64"} : (memref<i64>, i64) -> () {
+  ^bb0(%m: memref<i64>, %v: i64):
+    linalg.fill ins(%v : i64) outs(%m : memref<i64>)
+    vx.return
+  }
+
+  // DEVICE-LABEL: vx.kernel @device_fill_static_zero(
+  // DEVICE-NOT: memref.dim
+  // DEVICE-NOT: scf.for
+  // DEVICE-NOT: memref.store
+  // DEVICE: vx.return
+  vx.kernel @device_fill_static_zero(100) {arch = "nvptx64"} : (memref<?x0xi64>, i64) -> () {
+  ^bb0(%m: memref<?x0xi64>, %v: i64):
+    linalg.fill ins(%v : i64) outs(%m : memref<?x0xi64>)
+    vx.return
+  }
+
+  // DEVICE-LABEL: gpu.func @device_fill_2d(
+  // DEVICE: arith.cmpi sgt
+  // DEVICE-NEXT: scf.if
+  // DEVICE-NEXT: scf.for
+  // DEVICE-NEXT: scf.for
+  // DEVICE: gpu.return
+  // DEVICE-LABEL: gpu.func @device_fill_shared_2d(
+  // DEVICE: scf.if
+  // DEVICE: memref.store
+  // DEVICE-NEXT: }
+  // DEVICE-NEXT: }
+  // DEVICE-NEXT: }
+  // DEVICE-NEXT: gpu.barrier
+  // DEVICE-NEXT: gpu.return
+}

@@ -2445,6 +2445,46 @@ static LogicalResult diagnoseUnrunnableSpawns(Operation *root) {
 /// someone has decided what that op means on a GPU. The other direction fails
 /// late and quietly -- an image that compiles but cannot load, blamed at the
 /// far end on whatever the worker says last.
+// True if a shape or loop-range list has a static extent of zero or less.
+static bool hasNonPositiveStaticExtent(ArrayRef<int64_t> extents) {
+  return llvm::any_of(extents, [](int64_t size) {
+    return !ShapedType::isDynamic(size) && size <= 0;
+  });
+}
+
+// True if a loop nest with these extents runs no iteration because one
+// extent is a constant zero or less.
+static bool hasNonPositiveConstantExtent(ArrayRef<OpFoldResult> extents) {
+  return llvm::any_of(extents, [](OpFoldResult extent) {
+    std::optional<int64_t> c = getConstantIntValue(extent);
+    return c && *c <= 0;
+  });
+}
+
+// A condition that is true when every extent after the first is above zero,
+// or a null value when no such extent can be zero. A loop nest runs its outer
+// loop to the end even when an inner loop has no iteration. For a tensor of
+// shape [2^62, 0], that outer loop does not end in practice.
+static Value buildPositiveInnerExtentsGuard(OpBuilder &b, Location loc,
+                                            ArrayRef<OpFoldResult> extents) {
+  if (extents.size() <= 1)
+    return Value();
+  Value zero;
+  Value guard;
+  for (OpFoldResult extent : llvm::drop_begin(extents)) {
+    std::optional<int64_t> c = getConstantIntValue(extent);
+    if (c && *c > 0)
+      continue;
+    if (!zero)
+      zero = b.create<arith::ConstantIndexOp>(loc, 0);
+    Value positive = b.create<arith::CmpIOp>(
+        loc, arith::CmpIPredicate::sgt,
+        getValueOrCreateConstantIndexOp(b, loc, extent), zero);
+    guard = guard ? b.create<arith::AndIOp>(loc, guard, positive) : positive;
+  }
+  return guard;
+}
+
 /// A `linalg.fill` of a buffer, as loops over its dimensions storing the value
 /// in each element, in the `scf` and `memref` a device kernel can hold. A fill
 /// of a buffer with no dimensions is one store.
@@ -2490,19 +2530,43 @@ static void fillToDeviceLoops(linalg::FillOp fill) {
     fill.erase();
     return;
   }
-  SmallVector<Value> lower, upper, step;
+  auto finish = [&]() {
+    // The barrier stays outside any guard, so every thread reaches it.
+    if (sync)
+      b.create<vx::BarrierOp>(loc);
+    fill.erase();
+  };
+  if (hasNonPositiveStaticExtent(type.getShape())) {
+    finish();
+    return;
+  }
+  SmallVector<Value> upper;
+  SmallVector<OpFoldResult> extents;
+  for (int64_t d = 0; d < type.getRank(); ++d) {
+    upper.push_back(b.createOrFold<memref::DimOp>(loc, buffer, d));
+    extents.push_back(upper.back());
+  }
+  if (hasNonPositiveConstantExtent(extents)) {
+    finish();
+    return;
+  }
+  SmallVector<Value> lower, step;
   for (int64_t d = 0; d < type.getRank(); ++d) {
     lower.push_back(b.create<arith::ConstantIndexOp>(loc, 0));
-    upper.push_back(b.createOrFold<memref::DimOp>(loc, buffer, d));
     step.push_back(b.create<arith::ConstantIndexOp>(loc, 1));
   }
-  scf::buildLoopNest(b, loc, lower, upper, step,
-                     [&](OpBuilder &nested, Location at, ValueRange ivs) {
-                       nested.create<memref::StoreOp>(at, value, buffer, ivs);
-                     });
-  if (sync)
-    b.create<vx::BarrierOp>(loc);
-  fill.erase();
+  {
+    OpBuilder::InsertionGuard insertion(b);
+    if (Value guard = buildPositiveInnerExtentsGuard(b, loc, extents)) {
+      auto ifOp = b.create<scf::IfOp>(loc, guard, /*withElseRegion=*/false);
+      b.setInsertionPointToStart(ifOp.thenBlock());
+    }
+    scf::buildLoopNest(b, loc, lower, upper, step,
+                       [&](OpBuilder &nested, Location at, ValueRange ivs) {
+                         nested.create<memref::StoreOp>(at, value, buffer, ivs);
+                       });
+  }
+  finish();
 }
 
 //===----------------------------------------------------------------------===//
@@ -14721,9 +14785,9 @@ struct ExpandStridedMetadataPass
 };
 
 // Runs `pipeline` on each function that has an op of `dialect`, and leaves
-// the other functions as they are. It is for an upstream pass that merges
-// blocks (see `ExpandStridedMetadataPass`) and has work to do in few
-// functions: `convert-vector-to-llvm` and `convert-linalg-to-loops`.
+// the other functions as they are. It is for a pass that has work to do in few
+// functions: `vx-linalg-to-loops`, and `convert-vector-to-llvm`, which also
+// merges blocks (see `ExpandStridedMetadataPass`).
 struct OnFunctionsUsingPass
     : public PassWrapper<OnFunctionsUsingPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(OnFunctionsUsingPass)
@@ -14794,10 +14858,10 @@ struct OnFunctionsUsingPass
         return signalPassFailure();
     // The upstream pass would also fold and remove dead ops in the other
     // functions, as its greedy driver does with no pattern to apply. Do the
-    // same, without the block merging. `convert-linalg-to-loops` also applies
-    // the canonicalization patterns of `memref.dim`, `tensor.dim` and
-    // `affine.apply` to every function. Those do not run here. This is
-    // probably harmless: `lower-affine` runs next, and the tests pass.
+    // same, without the block merging. `vx-linalg-to-loops` also applies the
+    // canonicalization patterns of `memref.dim` and `affine.apply`. Those do
+    // not run here. This is probably harmless: `lower-affine` runs next, and
+    // the tests pass.
     GreedyRewriteConfig config;
     config.setRegionSimplificationLevel(GreedySimplifyRegionLevel::Normal);
     FrozenRewritePatternSet noPatterns{RewritePatternSet(&getContext())};
@@ -14813,11 +14877,106 @@ struct OnFunctionsUsingPass
   OpPassManager nested{OpPassManager::Nesting::Implicit};
 };
 
+// Lowers a linalg op on buffers to a loop nest, and erases the op. With
+// `preferAffine`, the loops are `affine.for` where every bound is an affine
+// dimension, and `scf.for` otherwise. An op with a zero extent becomes no
+// loops. Where an inner extent can be zero at run time, an `scf.if` around the
+// nest skips the outer loop.
+static LogicalResult lowerLinalgOpToLoops(PatternRewriter &rewriter,
+                                          linalg::LinalgOp op,
+                                          bool preferAffine) {
+  if (!op.hasPureBufferSemantics())
+    return failure();
+  if (hasNonPositiveStaticExtent(op.getStaticLoopRanges())) {
+    rewriter.eraseOp(op);
+    return success();
+  }
+  Location loc = op.getLoc();
+  SmallVector<OpFoldResult> extents;
+  bool affine = preferAffine;
+  for (Range range : op.createLoopRanges(rewriter, loc)) {
+    assert(isZeroInteger(range.offset) && isOneInteger(range.stride) &&
+           "a linalg loop starts at 0 and steps by 1");
+    extents.push_back(range.size);
+    if (Value size = dyn_cast<Value>(range.size))
+      affine = affine && affine::isValidDim(size);
+  }
+  if (hasNonPositiveConstantExtent(extents)) {
+    rewriter.eraseOp(op);
+    return success();
+  }
+  FailureOr<linalg::LinalgLoops> loops =
+      affine ? linalg::linalgOpToAffineLoops(rewriter, op)
+             : linalg::linalgOpToLoops(rewriter, op);
+  if (failed(loops))
+    return failure();
+  if (!loops->empty()) {
+    Operation *outer = (*loops)[0];
+    assert(outer->getNumResults() == 0 && "a loop on buffers has no result");
+    assert(llvm::all_of(llvm::drop_begin(*loops),
+                        [&](Operation *loop) {
+                          return outer->isProperAncestor(loop);
+                        }) &&
+           "the first loop holds the others");
+    OpBuilder::InsertionGuard insertion(rewriter);
+    rewriter.setInsertionPoint(outer);
+    if (Value guard = buildPositiveInnerExtentsGuard(rewriter, loc, extents)) {
+      auto ifOp =
+          rewriter.create<scf::IfOp>(loc, guard, /*withElseRegion=*/false);
+      rewriter.moveOpBefore(outer, ifOp.thenBlock(), ifOp.thenBlock()->begin());
+    }
+  }
+  rewriter.eraseOp(op);
+  return success();
+}
+
+// Upstream's `convert-linalg-to-loops`, but an empty inner loop does not make
+// the outer loop run. See `lowerLinalgOpToLoops`.
+struct LinalgToLoopsPass
+    : public PassWrapper<LinalgToLoopsPass, OperationPass<>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(LinalgToLoopsPass)
+
+  llvm::StringRef getArgument() const override { return "vx-linalg-to-loops"; }
+
+  llvm::StringRef getDescription() const override {
+    return "Lowers linalg ops to scf loops, and skips the loops when an inner "
+           "extent is zero";
+  }
+
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<affine::AffineDialect, arith::ArithDialect,
+                    memref::MemRefDialect, scf::SCFDialect>();
+  }
+
+  struct Lower : public OpInterfaceRewritePattern<linalg::LinalgOp> {
+    using OpInterfaceRewritePattern::OpInterfaceRewritePattern;
+
+    LogicalResult matchAndRewrite(linalg::LinalgOp op,
+                                  PatternRewriter &rewriter) const override {
+      return lowerLinalgOpToLoops(rewriter, op, /*preferAffine=*/false);
+    }
+  };
+
+  void runOnOperation() override {
+    MLIRContext *context = &getContext();
+    RewritePatternSet patterns(context);
+    patterns.add<Lower>(context);
+    memref::DimOp::getCanonicalizationPatterns(patterns, context);
+    affine::AffineApplyOp::getCanonicalizationPatterns(patterns, context);
+    // `Normal`, not the default `Aggressive`, which merges blocks. See
+    // `ExpandStridedMetadataPass`.
+    GreedyRewriteConfig config;
+    config.setRegionSimplificationLevel(GreedySimplifyRegionLevel::Normal);
+    (void)applyPatternsGreedily(getOperation(), std::move(patterns), config);
+  }
+};
+
 // Upstream's `convert-linalg-to-affine-loops` makes an `affine.for` for each
 // loop of a linalg op, with a size of an operand as its bound. A size that a
 // loop computes, such as that of a tensor made in the loop, is not an affine
 // dimension there, and the `affine.for` does not verify. This pass lowers such
-// an op to `scf.for` loops instead, and every other op as upstream does.
+// an op to `scf.for` loops instead, and every other op as upstream does. See
+// `lowerLinalgOpToLoops` for an extent that is zero.
 struct LinalgToAffineLoopsPass
     : public PassWrapper<LinalgToAffineLoopsPass, OperationPass<func::FuncOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(LinalgToAffineLoopsPass)
@@ -14832,8 +14991,8 @@ struct LinalgToAffineLoopsPass
   }
 
   void getDependentDialects(DialectRegistry &registry) const override {
-    registry.insert<affine::AffineDialect, memref::MemRefDialect,
-                    scf::SCFDialect>();
+    registry.insert<affine::AffineDialect, arith::ArithDialect,
+                    memref::MemRefDialect, scf::SCFDialect>();
   }
 
   struct Lower : public OpInterfaceRewritePattern<linalg::LinalgOp> {
@@ -14841,18 +15000,7 @@ struct LinalgToAffineLoopsPass
 
     LogicalResult matchAndRewrite(linalg::LinalgOp op,
                                   PatternRewriter &rewriter) const override {
-      if (!op.hasPureBufferSemantics())
-        return failure();
-      bool affine = true;
-      for (Range range : op.createLoopRanges(rewriter, op.getLoc()))
-        for (OpFoldResult bound : {range.offset, range.size, range.stride})
-          if (Value value = llvm::dyn_cast_if_present<Value>(bound))
-            affine = affine && affine::isValidDim(value);
-      if (failed(affine ? linalg::linalgOpToAffineLoops(rewriter, op)
-                        : linalg::linalgOpToLoops(rewriter, op)))
-        return failure();
-      rewriter.eraseOp(op);
-      return success();
+      return lowerLinalgOpToLoops(rewriter, op, /*preferAffine=*/true);
     }
   };
 
@@ -16306,6 +16454,9 @@ void registerVxPasses() {
   });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return std::make_unique<LinalgToAffineLoopsPass>();
+  });
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+    return std::make_unique<LinalgToLoopsPass>();
   });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return std::make_unique<ReorderableReductionsPass>();

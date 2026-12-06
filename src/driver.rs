@@ -2365,10 +2365,11 @@ fn module_text_with_locations(module: &melior::ir::Module) -> Result<String, Str
         .map_err(|e| format!("could not print the MLIR module: {e}"))
 }
 
-/// Upstream's `convert-linalg-to-loops` and `convert-vector-to-llvm` merge blocks, so they run
-/// only on the functions that have a linalg or a vector op. Shared with src/codegen/mod.rs.
+/// `vx-linalg-to-loops` and `convert-vector-to-llvm` run only on the functions that have a
+/// linalg or a vector op. `convert-vector-to-llvm` merges blocks, and the other functions keep
+/// their blocks. Shared with src/codegen/mod.rs.
 pub(crate) const LINALG_TO_LOOPS: &str =
-    "vx-on-functions-using{dialect=linalg pipeline=convert-linalg-to-loops}";
+    "vx-on-functions-using{dialect=linalg pipeline=vx-linalg-to-loops}";
 pub(crate) const VECTOR_TO_LLVM: &str =
     "vx-on-functions-using{dialect=vector pipeline=convert-vector-to-llvm}";
 

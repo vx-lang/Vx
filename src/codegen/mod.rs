@@ -260,4 +260,52 @@ module {
             "missing overflow check in lowered IR:\n{ir}"
         );
     }
+
+    /// The text of one `llvm.func` in `ir`, up to the next function.
+    fn function_text<'a>(ir: &'a str, name: &str) -> &'a str {
+        let start = ir
+            .find(&format!("@{name}("))
+            .unwrap_or_else(|| panic!("no function @{name} in lowered IR:\n{ir}"));
+        let rest = &ir[start..];
+        let end = rest[1..].find("llvm.func ").map_or(rest.len(), |i| i + 1);
+        &rest[..end]
+    }
+
+    #[test]
+    fn lower_to_llvm_skips_fill_loops_when_an_inner_extent_is_zero() {
+        let context = Context::new();
+        let registry = DialectRegistry::new();
+        register_all_dialects(&registry);
+        context.append_dialect_registry(&registry);
+        context.load_all_available_dialects();
+        register_vx_dialect(&context);
+
+        let src = r#"
+module {
+  func.func @fill_2d(%m: memref<?x?xi64>, %v: i64) {
+    linalg.fill ins(%v : i64) outs(%m : memref<?x?xi64>)
+    return
+  }
+  func.func @fill_no_columns(%m: memref<?x0xi64>, %v: i64) {
+    linalg.fill ins(%v : i64) outs(%m : memref<?x0xi64>)
+    return
+  }
+}
+"#;
+        let mut module = Module::parse(&context, src).expect("parse MLIR");
+        lower_to_llvm(&context, &mut module).expect("lower_to_llvm");
+        let ir = module.as_operation().to_string();
+        // The loops compare the counter with the bound by `slt`. Only the check
+        // that the column count is above zero uses `sgt`.
+        let fill_2d = function_text(&ir, "fill_2d");
+        assert!(
+            fill_2d.contains("llvm.icmp \"sgt\"") && fill_2d.contains("llvm.store"),
+            "fill_2d does not check its column count before its loops:\n{fill_2d}"
+        );
+        let fill_no_columns = function_text(&ir, "fill_no_columns");
+        assert!(
+            !fill_no_columns.contains("llvm.store") && !fill_no_columns.contains("llvm.cond_br"),
+            "fill_no_columns has loops, but its buffer has no elements:\n{fill_no_columns}"
+        );
+    }
 }
