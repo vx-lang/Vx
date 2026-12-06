@@ -7,12 +7,14 @@
 //===----------------------------------------------------------------------===//
 // A struct can hold itself through an instance with other arguments: `List<T>` holds
 // `Option<List<i32>>`, and `List<i32>` holds it again. A chain of instances that grows
-// forever, such as `G<Option<T>>` inside `G<T>`, has no finite size either.
+// forever, such as `G<Option<T>>` inside `G<T>`, has no finite size either. `E` and `X` each
+// have a size, but `S` holds `E<X<S>>`, and `X<S>` holds `S` again.
 //
 // RUN: not vxc %s 2>&1 | FileCheck %s
 // RUN: not vxc -j 2 %s 2>&1 | FileCheck %s
 // CHECK: Error[E3076] at {{.*}}structs_that_hold_themselves_through_another_instance.vx:{{[0-9]+}}:8: `List<T>` holds itself by value, so its size is infinite: field `tail` of `List<T>` holds `Option<List<i32>>`, variant `Some` of `Option<List<i32>>` holds `List<i32>`. Hold the value through a pointer, for example `Box<List<T>>`
 // CHECK: Error[E3076] at {{.*}}structs_that_hold_themselves_through_another_instance.vx:{{[0-9]+}}:8: `G<T>` holds itself by value
+// CHECK: Error[E3076] at {{.*}}structs_that_hold_themselves_through_another_instance.vx:{{[0-9]+}}:8: `S` holds itself by value, so its size is infinite: field `e` of `S` holds `E<X<S>>`, field `t` of `E<X<S>>` holds `X<S>`, field `e` of `X<S>` holds `S`. Hold the value through a pointer, for example `Box<S>`
 
 import core::option;
 
@@ -23,6 +25,18 @@ struct List<T> {
 
 struct G<T> {
   x: G<Option<T>>
+}
+
+struct E<T> {
+  t: T
+}
+
+struct X<U> {
+  e: E<Option<U>>
+}
+
+struct S {
+  e: E<X<S>>
 }
 
 fn main() -> i32 {
