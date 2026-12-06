@@ -1596,7 +1596,6 @@ pub fn visit_exprs_pruned<'a>(stmts: &'a [Statement], f: &mut dyn FnMut(&'a Expr
     }
 }
 
-/// [`visit_expr`], but it skips the expressions inside an expression for which `f` returns false.
 /// The value that each branch of an `if`, a `match` or an `unsafe` block ends with. `None` for
 /// each other kind of expression. A branch whose last statement gives no value adds nothing.
 pub fn branch_values(e: &Expr) -> Option<Vec<&Expr>> {
@@ -1617,6 +1616,7 @@ pub fn branch_values(e: &Expr) -> Option<Vec<&Expr>> {
     })
 }
 
+/// [`visit_expr`], but it skips the expressions inside an expression for which `f` returns false.
 pub fn visit_expr_pruned<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr) -> bool) {
     if !f(e) {
         return;
