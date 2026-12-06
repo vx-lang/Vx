@@ -1843,9 +1843,15 @@ impl<'a> TypeChecker<'a> {
                         match_ty = Some(arm_ty);
                     } else if yields_value && !unused && !crate::syntax::is_never_ty(&arm_ty) {
                         // The value of the `match` has one type, so every arm must give it.
-                        let first = match_ty.as_ref().expect("an earlier arm gave a value");
-                        if *first != arm_ty {
-                            let first = first.clone();
+                        let first = match_ty
+                            .as_ref()
+                            .expect("an earlier arm gave a value")
+                            .clone();
+                        // Two spellings can name one type, such as the enum `Shape` from a
+                        // variant and from a call. The arms agree when each accepts the other.
+                        let one_type = self.is_assignable(&first, &arm_ty)
+                            && self.is_assignable(&arm_ty, &first);
+                        if !one_type {
                             self.report_match_arm_type(&arm.span, &arm_ty, &first);
                         }
                     }
@@ -1986,8 +1992,6 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// The end of a closure with a block body, whose `return` or written type gives `returned`:
-    /// its last value, of type `ty`, must have that type, and it must not end with no value.
     /// E3071: the arm at `span` gives a `got`, but the `match` gives a `want`.
     fn report_match_arm_type(&mut self, span: &Span, got: &Type, want: &Type) {
         self.errors.error_with_code(
@@ -2000,6 +2004,8 @@ impl<'a> TypeChecker<'a> {
         );
     }
 
+    /// The end of a closure with a block body, whose `return` or written type gives `returned`:
+    /// its last value, of type `ty`, must have that type, and it must not end with no value.
     fn check_closure_end(&mut self, body: &Expr, ty: &Type, returned: &Type, span: &Span) {
         if *ty == Type::Unknown || crate::syntax::is_never_ty(ty) {
             return;

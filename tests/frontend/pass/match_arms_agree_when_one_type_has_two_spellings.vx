@@ -1,0 +1,64 @@
+//===- match_arms_agree_when_one_type_has_two_spellings.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// One arm gives `Shape` from a variant, and the other gives `Shape` from a call. The two
+// spellings name one type, so the `match` compiles. A `match` whose value no code uses may
+// also mix the types of its arms.
+//
+// RUN: vxc %s --run 2>&1 | FileCheck %s
+
+enum Shape {
+  Circle,
+  Square,
+}
+
+fn make_square() -> Shape {
+  return Shape::Square;
+}
+
+fn pick(k : i32) -> i32 {
+  let s = match k {
+    0 => {
+      Shape::Circle
+    }
+    _ => {
+      make_square()
+    }
+  };
+  match s {
+    Shape::Circle => {
+      return 1;
+    }
+    Shape::Square => {
+      return 2;
+    }
+  }
+}
+
+fn ignore_the_value(k : i32) -> i32 {
+  // The value of this `match` is not used, so one arm may give an `i32` and the other an
+  // `f64`.
+  match k {
+    0 => {
+      1
+    }
+    _ => {
+      2.5
+    }
+  };
+  return 3;
+}
+
+fn main() -> i32 {
+  // CHECK: 1
+  print(pick(0));
+  // CHECK: 2
+  print(pick(7));
+  // CHECK: 3
+  print(ignore_the_value(0));
+  return 0;
+}
