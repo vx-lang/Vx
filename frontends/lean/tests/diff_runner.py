@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""Run each Lean test twice, and compare: once built by Lean, once built by vxlc and vxc.
+
+    venv/bin/python3 frontends/lean/tests/diff_runner.py              # every test of the corpus
+    venv/bin/python3 frontends/lean/tests/diff_runner.py corpus/m0_runner/fib.lean
+
+Run it with the Python of the repository's `venv`. It needs the Lean toolchain that
+`frontends/lean/lean-toolchain` names (through elan), the vxlc binaries
+(`cd frontends/lean && lake build`), and `vxc` and `vx-format` (`cargo build --release`).
+
+For each test, the runner compares the standard output, the standard error and the exit code of
+two programs:
+
+- Lean's own program, built with Lean's C backend: `lean -c`, then `leanc -O3 -DNDEBUG`.
+  `lean --run` is Lean's interpreter, so it is not the reference.
+- The program that `vxlc` builds, with `vxc -O2`.
+
+A test can start with these lines:
+
+    -- vxlc-fixture: NAME    The Vx side is the syntax tree NAME, written by hand, built with
+                             vxlc-fixture. vxlc does not translate Lean code yet.
+    -- vxlc-expect: differ   The two programs must differ. This checks that the runner reports
+                             a difference.
+
+The runner writes the programs to `frontends/lean/tests/out/`. It exits with 1 when a test fails.
+
+Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+See LICENSE for license information.
+SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+"""
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+TESTS = Path(__file__).resolve().parent
+FRONTEND = TESTS.parent
+BIN = FRONTEND / ".lake" / "build" / "bin"
+OUT = TESTS / "out"
+
+# A program that runs longer than this is stopped, and its test fails.
+RUN_SECONDS = 120
+
+DIRECTIVE = re.compile(r"^--\s*vxlc-(fixture|expect):\s*(\S+)\s*$")
+
+
+class Failure(Exception):
+    """A step of a test failed. The message says which step, and shows its output."""
+
+
+def directives(test):
+    """The `-- vxlc-...` lines at the start of the test."""
+    found = {}
+    for line in test.read_text().splitlines():
+        if not line.startswith("--"):
+            break
+        match = DIRECTIVE.match(line)
+        if match:
+            found[match.group(1)] = match.group(2)
+    if found.get("expect", "same") not in ("same", "differ"):
+        raise Failure(f"'-- vxlc-expect: {found['expect']}' must be 'same' or 'differ'")
+    return found
+
+
+def step(what, args, cwd=None, env=None):
+    """Run one step of a build. A step that fails stops the test."""
+    done = subprocess.run(args, cwd=cwd, env=env, capture_output=True, text=True)
+    if done.returncode != 0:
+        raise Failure(f"{what} failed (exit {done.returncode}):\n{done.stdout}{done.stderr}")
+
+
+def run_program(program):
+    """Run a program. Returns its standard output, its standard error and its exit code. The
+    output stays bytes: text mode turns "\\r\\n" into "\\n", and the test would miss that change."""
+    env = dict(os.environ, LEAN_BACKTRACE="0")
+    try:
+        done = subprocess.run([str(program)], capture_output=True, timeout=RUN_SECONDS, env=env)
+    except subprocess.TimeoutExpired:
+        raise Failure(f"{program} ran longer than {RUN_SECONDS} seconds")
+    return done.stdout, done.stderr, done.returncode
+
+
+def build_lean(test, work):
+    """Build the test with Lean's C backend. elan takes the Lean version from the lean-toolchain
+    file of the frontend, because the tools run in that directory."""
+    c_file = work / "lean.c"
+    program = work / "lean_program"
+    step("lean -c", ["lean", "-c", str(c_file), str(test)], cwd=FRONTEND)
+    step("leanc", ["leanc", "-O3", "-DNDEBUG", str(c_file), "-o", str(program)], cwd=FRONTEND)
+    return program
+
+
+def build_vx(test, work, found, vxc):
+    """Build the test with vxlc, or with vxlc-fixture when the test names a fixture."""
+    program = work / "vx_program"
+    if "fixture" in found:
+        args = [str(BIN / "vxlc-fixture"), found["fixture"]]
+    else:
+        args = [str(BIN / "vxlc"), str(test)]
+    args += ["-O2", "-o", str(program)]
+    if vxc:
+        args += ["--vxc", str(vxc)]
+    step("vxlc", args)
+    return program
+
+
+def differences(lean, vx):
+    """The parts of the two results that differ, each with both values."""
+    names = ("stdout", "stderr", "exit code")
+    return [
+        f"  {name}:\n    Lean: {a!r}\n    Vx:   {b!r}"
+        for name, a, b in zip(names, lean, vx)
+        if a != b
+    ]
+
+
+def run_test(test, vxc):
+    """Run one test. Returns None when it passes, and the reason when it fails."""
+    work = OUT / test.relative_to(TESTS / "corpus").with_suffix("")
+    work.mkdir(parents=True, exist_ok=True)
+    try:
+        found = directives(test)
+        lean = run_program(build_lean(test, work))
+        vx = run_program(build_vx(test, work, found, vxc))
+    except Failure as e:
+        return str(e)
+    diff = differences(lean, vx)
+    if found.get("expect", "same") == "differ":
+        return None if diff else "the two programs agree, but the test expects them to differ"
+    return "\n".join(["the two programs differ:"] + diff) if diff else None
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("tests", nargs="*", type=Path, help="tests or directories to run")
+    parser.add_argument("--vxc", type=Path, help="the vxc to use (default: vxlc finds it)")
+    args = parser.parse_args()
+
+    for tool in ("vxlc", "vxlc-fixture"):
+        if not (BIN / tool).exists():
+            sys.exit(f"{BIN / tool} is missing. Build it with: cd {FRONTEND} && lake build")
+
+    roots = [p if p.is_absolute() else TESTS / p for p in args.tests] or [TESTS / "corpus"]
+    tests = sorted(
+        t for root in roots for t in ([root] if root.is_file() else root.rglob("*.lean"))
+    )
+    if not tests:
+        sys.exit("no tests found")
+
+    failed = 0
+    for test in tests:
+        name = test.relative_to(TESTS / "corpus")
+        reason = run_test(test, args.vxc)
+        if reason is None:
+            print(f"PASS {name}")
+        else:
+            failed += 1
+            print(f"FAIL {name}: {reason}")
+    print(f"{len(tests) - failed} passed, {failed} failed")
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

@@ -533,6 +533,11 @@ pub struct Program {
     /// macro whose body wrote the tokens, or `None` for this module. A name has the privileges
     /// of that module (docs/lang/visibility.md, section 4, rule 3).
     pub macro_homes: Vec<Option<Symbol>>,
+    /// For each macro expansion in this module, by its id less 1: a place in the file of the
+    /// module in `macro_homes` that holds the tokens. A macro moves the tokens of an argument to
+    /// where its body uses them, so their place is the macro call that holds them. `None` keeps
+    /// the places in the tokens.
+    pub macro_written_at: Vec<Option<crate::syntax::Span>>,
     /// The package of this module, when `vxc --no-trusted-code` names it. Trusted code in the
     /// module is then an error.
     pub no_trusted_code: Option<Symbol>,
@@ -622,6 +627,7 @@ impl Program {
                 .collect(),
             macro_call_sites: self.macro_call_sites.clone(),
             macro_homes: self.macro_homes.clone(),
+            macro_written_at: self.macro_written_at.clone(),
             no_trusted_code: self.no_trusted_code.clone(),
         }
     }

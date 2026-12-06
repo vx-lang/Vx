@@ -80,6 +80,7 @@ impl FnEmit<'_> {
                 ElementType::U32 => Some("vx_print_u32"),
                 ElementType::U64 => Some("vx_print_u64"),
                 ElementType::U128 => Some("vx_print_u128"),
+                ElementType::U256 => Some("vx_print_u256"),
                 _ => None,
             };
             // The narrow *signed* scalars have none, so they widen to one that does -- the same
@@ -113,6 +114,7 @@ impl FnEmit<'_> {
                     "i32" => "vx_print_i32",
                     "i64" => "vx_print_i64",
                     "i128" => "vx_print_i128",
+                    "i256" => "vx_print_i256",
                     _ => {
                         return Err(Decline::TypeNotModelled {
                             what: "a print of an element type with no helper",
@@ -121,19 +123,25 @@ impl FnEmit<'_> {
                 },
             };
             let n = format!("%v{idx}");
-            if et == "i128" {
-                // The helper takes the low and the high 64 bits, as two `i64`s.
-                let (lo, sh, hi) = (
-                    format!("%plo{idx}"),
-                    format!("%psh{idx}"),
-                    format!("%phi{idx}"),
+            if et == "i128" || et == "i256" {
+                // The helper takes the value as 64-bit parts, lowest first, each an `i64`.
+                let parts: Vec<String> = (0..if et == "i128" { 2 } else { 4 })
+                    .map(|k| {
+                        let part = format!("%ppart{idx}_{k}");
+                        let shifted = format!("%pshift{idx}_{k}");
+                        self.body +=
+                            &format!("  {shifted}_by = arith.constant {} : {et}\n", 64 * k);
+                        self.body +=
+                            &format!("  {shifted} = arith.shrui {arg}, {shifted}_by : {et}\n");
+                        self.body += &format!("  {part} = arith.trunci {shifted} : {et} to i64\n");
+                        part
+                    })
+                    .collect();
+                let types = vec!["i64"; parts.len()].join(", ");
+                self.body += &format!(
+                    "  {n} = func.call @{helper}({}) : ({types}) -> i32\n",
+                    parts.join(", ")
                 );
-                self.body += &format!("  {lo} = arith.trunci {arg} : i128 to i64\n");
-                self.body += &format!("  %p64_{idx} = arith.constant 64 : i128\n");
-                self.body += &format!("  {sh} = arith.shrui {arg}, %p64_{idx} : i128\n");
-                self.body += &format!("  {hi} = arith.trunci {sh} : i128 to i64\n");
-                self.body +=
-                    &format!("  {n} = func.call @{helper}({lo}, {hi}) : (i64, i64) -> i32\n");
                 return Ok(());
             }
             self.body += &format!("  {n} = func.call @{helper}({arg}) : ({et}) -> i32\n");

@@ -520,13 +520,13 @@ fn lower_match_arm_body<'c>(
 /// come out as the expected number of plain scalar types. Anything else -- a nested
 /// generic, a struct whose own name has an underscore -- returns `None`, and the caller
 /// keeps the slot type it used before.
-fn declared_payload_ty(
-    gen: &MeliorGenerator<'_>,
+fn declared_payload_ty<'c>(
+    gen: &MeliorGenerator<'c>,
     pattern_enum: &str,
     variant: &str,
     position: usize,
-    match_ty: Type<'_>,
-) -> Option<String> {
+    match_ty: Type<'c>,
+) -> Option<Type<'c>> {
     let (base, params) = match pattern_enum.split_once('<') {
         Some((b, rest)) => (
             b,
@@ -566,7 +566,7 @@ fn declared_payload_ty(
         }
     }
 
-    gen.lower_type_str(&declared.substitute(&mapping)).ok()
+    gen.lower_type(&declared.substitute(&mapping)).ok()
 }
 
 /// The tag of `variant` in the enum that a pattern names. Two enums can have a variant of
@@ -1158,9 +1158,9 @@ pub fn generate_match_chain<'c>(
                 .borrow()
                 .get(&struct_name)
                 .and_then(|m| m.get(&(vn.to_string(), position)))
-                .cloned();
+                .copied();
             let declared = || {
-                recorded.clone().or_else(|| {
+                recorded.or_else(|| {
                     declared_payload_ty(gen, en.as_ref(), vn.as_ref(), position, _match_ty)
                 })
             };
@@ -1170,7 +1170,7 @@ pub fn generate_match_chain<'c>(
                 .borrow()
                 .get(&struct_name)
                 .and_then(|m| m.get(&(vn.to_string(), position)))
-                .cloned();
+                .copied();
             let as_tensor = |gen: &mut MeliorGenerator<'c>,
                              val: melior::ir::Value<'c, 'c>,
                              ty: melior::ir::Type<'c>|
@@ -1178,25 +1178,21 @@ pub fn generate_match_chain<'c>(
                 (melior::ir::Value<'c, 'c>, melior::ir::Type<'c>),
                 LowerError,
             > {
-                let Some(text) = &tensor else {
+                let Some(memref) = tensor else {
                     return Ok((val, ty));
                 };
-                let memref = melior::ir::Type::parse(gen.context, text)
-                    .ok_or_else(|| LowerError::ParseType(text.clone()))?;
                 let val = crate::codegen::lower::expr::memref_of(gen, &then_block, val, memref)?;
                 Ok((val, memref))
             };
 
             // A byte slot holds payloads of different kinds. Read it back as this variant's.
             if gen.is_llvm_array(payload_ty) {
-                let declared = declared().ok_or_else(|| {
+                let ty = declared().ok_or_else(|| {
                     LowerError::from(format!(
                         "no payload type recorded for {en}::{vn} in the byte slot of \
                          {struct_name}"
                     ))
                 })?;
-                let ty = melior::ir::Type::parse(gen.context, &declared)
-                    .ok_or_else(|| LowerError::ParseType("Type::parse failed".to_string()))?;
                 let val = crate::codegen::lower::expr::reinterpret_through_memory(
                     gen,
                     then_block,
@@ -1214,8 +1210,7 @@ pub fn generate_match_chain<'c>(
             }
 
             // The declared type of this variant's payload, when the generator knows it.
-            let declared_ty =
-                declared().and_then(|text| melior::ir::Type::parse(gen.context, &text));
+            let declared_ty = declared();
             let int_bits = |t: Type<'c>| {
                 melior::ir::r#type::IntegerType::try_from(t)
                     .ok()
@@ -1372,13 +1367,8 @@ pub(crate) fn lower_map_call<'c>(
         block.append_operation(store_op);
 
         // Extract invoke method name
-        let ty_str = closure_ty.to_string();
-        let struct_name = ty_str
-            .strip_prefix("!llvm.struct<\"")
-            .unwrap_or(&ty_str)
-            .split("\"")
-            .next()
-            .unwrap();
+        let struct_name = crate::codegen::generator::llvm_struct_name(closure_ty)
+            .unwrap_or_else(|| closure_ty.to_string());
         let invoke_method = format!("{}_call", struct_name);
 
         let call_op = OperationBuilder::new("func.call", gen.loc())
@@ -1470,7 +1460,7 @@ pub(crate) fn lower_reduce_call<'c>(
     };
     let el_ty = memref.element();
     let rank = memref.rank();
-    let acc_ty: Type = MemRefType::new(el_ty, &[], None, None).into();
+    let acc_ty = crate::codegen::generator::cell_of(el_ty);
 
     let (init_val, _, block) = gen.generate_expr(&args[1], block)?;
     let alloca_acc = OperationBuilder::new("memref.alloca", gen.loc())
@@ -1510,13 +1500,8 @@ pub(crate) fn lower_reduce_call<'c>(
         .add_operands(&[closure_val, env_ptr])
         .build()?;
     block.append_operation(store_op);
-    let ty_str = closure_ty.to_string();
-    let struct_name = ty_str
-        .strip_prefix("!llvm.struct<\"")
-        .unwrap_or(&ty_str)
-        .split('"')
-        .next()
-        .unwrap();
+    let struct_name = crate::codegen::generator::llvm_struct_name(closure_ty)
+        .unwrap_or_else(|| closure_ty.to_string());
     let invoke_method = format!("{}_call", struct_name);
 
     // The body: `acc = closure(env, acc, x)` for each element `x`.
@@ -1669,16 +1654,21 @@ pub(crate) fn lower_print_call<'c>(
         _ => return Err(LowerError::UnsupportedElementType(el_ty_str.to_string())),
     };
 
-    let placed = MemRefType::try_from(arg_ty)
-        .is_ok_and(|m| m.memory_space().is_some() || !m.affine_map().is_identity());
+    let placed = MemRefType::try_from(arg_ty).is_ok_and(|m| {
+        m.memory_space().is_some() || !crate::codegen::generator::has_default_layout(arg_ty)
+    });
     if placed {
         // Strip the space and nothing else -- `memref.memory_space_cast` cannot change the shape,
         // so naming a dynamic one here made the cast invalid for any statically shaped placed
         // tensor (Vx#429). Falls back to the old spelling where there is no space to strip.
-        let stripped = crate::codegen::generator::strip_memref_space(&arg_ty.to_string())
-            .unwrap_or_else(|| format!("memref<?x?x{}>", el_ty_str));
-        let stripped_ty = Type::parse(gen.context, &stripped)
-            .ok_or_else(|| LowerError::ParseType(stripped.clone()))?;
+        use crate::codegen::generator::{memory_space, memref_in_space, shaped_element};
+        let stripped_ty = match memory_space(arg_ty).and(memref_in_space(arg_ty, None)) {
+            Some(ty) => ty,
+            None => {
+                let el_ty = shaped_element(arg_ty).expect("a memref has an element type");
+                MemRefType::new(el_ty, &[i64::MIN, i64::MIN], None, None).into()
+            }
+        };
         let mcast_op = block.append_operation(
             OperationBuilder::new("memref.memory_space_cast", gen.loc())
                 .add_operands(&[arg_val])
@@ -1763,6 +1753,7 @@ pub(crate) fn pick_scalar_print<'c>(
                     | ElementType::U32
                     | ElementType::U64
                     | ElementType::U128
+                    | ElementType::U256
             ),
             _ => false,
         },
@@ -1789,6 +1780,8 @@ pub(crate) fn pick_scalar_print<'c>(
         (Some(64), false) => ("vx_print_i64", None),
         (Some(128), true) => ("vx_print_u128", None),
         (Some(128), false) => ("vx_print_i128", None),
+        (Some(256), true) => ("vx_print_u256", None),
+        (Some(256), false) => ("vx_print_i256", None),
         (Some(_), _) => return Ok(None),
         // A `for` variable over a range is an `index` here.
         (None, _) if arg_ty.is_index() => ("vx_print_i64", Some(("arith.index_cast", gen.i64_ty))),
@@ -1816,9 +1809,12 @@ pub(crate) fn call_scalar_print<'c>(
     arg_val: Value<'c, 'c>,
     arg_ty: Type<'c>,
 ) -> Result<Value<'c, 'c>, LowerError> {
-    let i128_ty: Type = melior::ir::r#type::IntegerType::new(gen.context, 128).into();
-    if arg_ty == i128_ty {
-        // The helper takes the low and the high 64 bits, as two `i64`s.
+    let wide = melior::ir::r#type::IntegerType::try_from(arg_ty)
+        .ok()
+        .map(|int| int.width())
+        .filter(|width| *width == 128 || *width == 256);
+    if let Some(width) = wide {
+        // The helper takes the value as 64-bit parts, lowest first, each an `i64`.
         let i64_ty = gen.i64_ty;
         let op = |name: &str, operands: &[Value<'c, 'c>], ty: Type<'c>| {
             OperationBuilder::new(name, gen.loc())
@@ -1826,31 +1822,22 @@ pub(crate) fn call_scalar_print<'c>(
                 .add_results(&[ty])
                 .build()
         };
-        let low = block
-            .append_operation(op("arith.trunci", &[arg_val], i64_ty)?)
-            .result(0)?
-            .into();
-        let sixty_four = block
-            .append_operation(
-                OperationBuilder::new("arith.constant", gen.loc())
-                    .add_attributes(&[(
-                        Identifier::new(gen.context, "value"),
-                        IntegerAttribute::new(i128_ty, 64).into(),
-                    )])
-                    .add_results(&[i128_ty])
-                    .build()?,
-            )
-            .result(0)?
-            .into();
-        let shifted = block
-            .append_operation(op("arith.shrui", &[arg_val, sixty_four], i128_ty)?)
-            .result(0)?
-            .into();
-        let high = block
-            .append_operation(op("arith.trunci", &[shifted], i64_ty)?)
-            .result(0)?
-            .into();
-        return call_runtime_fn(gen, block, fn_name, &[(low, "i64"), (high, "i64")], "i32");
+        let mut parts = Vec::new();
+        for k in 0..width / 64 {
+            let shift_by = OperationBuilder::new("arith.constant", gen.loc())
+                .add_attributes(&[(
+                    Identifier::new(gen.context, "value"),
+                    IntegerAttribute::new(arg_ty, 64 * i64::from(k)).into(),
+                )])
+                .add_results(&[arg_ty])
+                .build()?;
+            let shift_by = block.append_operation(shift_by).result(0)?.into();
+            let shifted = op("arith.shrui", &[arg_val, shift_by], arg_ty)?;
+            let shifted = block.append_operation(shifted).result(0)?.into();
+            let part = op("arith.trunci", &[shifted], i64_ty)?;
+            parts.push((block.append_operation(part).result(0)?.into(), "i64"));
+        }
+        return call_runtime_fn(gen, block, fn_name, &parts, "i32");
     }
     call_runtime_fn(
         gen,

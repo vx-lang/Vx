@@ -1,7 +1,7 @@
 use super::*;
 use crate::codegen::generator::{
-    is_any_memref, is_strided_memref, memory_space, memref_in_cell, memref_in_space,
-    one_value_memref_element, shaped_element,
+    is_any_memref, is_strided_memref, memory_space, memref_dims, memref_in_cell, memref_in_space,
+    one_value_memref_element, shaped_element, vector_shape,
 };
 use crate::syntax;
 use crate::syntax::*;
@@ -298,10 +298,7 @@ impl<'c> LowerToMelior<'c> for LetDeclStmt {
         // scalar the initializer produced is stored into one.
         let (val, ty) = match ty_ann {
             Some(syntax::Type::Tensor(_, dims, _)) if dims.is_empty() && !gen.is_memref(&ty) => {
-                let buffer_ty =
-                    Type::parse(gen.context, &format!("memref<{ty}>")).ok_or_else(|| {
-                        crate::codegen::lower::LowerError::ParseType(format!("memref<{ty}>"))
-                    })?;
+                let buffer_ty = crate::codegen::generator::cell_of(ty);
                 let alloc = OperationBuilder::new("memref.alloc", gen.loc())
                     .add_attributes(&[(
                         Identifier::new(gen.context, "operandSegmentSizes"),
@@ -377,10 +374,9 @@ impl<'c> LowerToMelior<'c> for LetDeclStmt {
                 } else {
                     val
                 };
-                let parsed_memref_ty: Type =
-                    melior::ir::r#type::MemRefType::new(ty, &[], None, None).into();
-                let mut alloca_op = OperationBuilder::new("memref.alloca", gen.loc())
-                    .add_results(&[parsed_memref_ty]);
+                let slot_ty = crate::codegen::generator::cell_of(ty);
+                let mut alloca_op =
+                    OperationBuilder::new("memref.alloca", gen.loc()).add_results(&[slot_ty]);
                 // A vector's loads and stores use its own alignment, up to 64 bytes, which is
                 // more than the default alignment of the slot.
                 if ty.is_vector() {
@@ -398,7 +394,7 @@ impl<'c> LowerToMelior<'c> for LetDeclStmt {
                     .build()?;
                 block.append_operation(store_op);
                 gen.env
-                    .insert(name.to_string().into(), (alloca_val, parsed_memref_ty));
+                    .insert(name.to_string().into(), (alloca_val, slot_ty));
                 gen.allocs.insert(name.to_string());
             }
         } else {
@@ -412,7 +408,7 @@ impl<'c> LowerToMelior<'c> for LetDeclStmt {
             );
             let (val, ty) = if tensor_reference && is_any_memref(ty) && memref_in_cell(ty).is_none()
             {
-                let cell_ty: Type = melior::ir::r#type::MemRefType::new(ty, &[], None, None).into();
+                let cell_ty = crate::codegen::generator::cell_of(ty);
                 let cell: Value = block
                     .append_operation(
                         OperationBuilder::new("memref.alloca", gen.loc())
@@ -478,14 +474,12 @@ fn copy_into_new_buffer<'c>(
     val: Value<'c, 'c>,
     ty: Type<'c>,
 ) -> Result<Value<'c, 'c>, LowerError> {
-    let ty_str = ty.to_string();
-    let extents = ty_str
-        .strip_prefix("memref<")
-        .ok_or_else(|| LowerError::from(format!("not a memref: {ty_str}")))?
-        .split('x');
+    if !ty.is_mem_ref() {
+        return Err(LowerError::from(format!("not a memref: {ty}")));
+    }
     let mut dynamic = Vec::new();
-    for (axis, extent) in extents.enumerate() {
-        if extent != "?" {
+    for (axis, extent) in memref_dims(ty).into_iter().enumerate() {
+        if extent.is_some() {
             continue;
         }
         let axis_val = block
@@ -844,13 +838,12 @@ fn store_vector_in_a_new_buffer<'c>(
     val: Value<'c, 'c>,
     ty: Type<'c>,
 ) -> Result<Value<'c, 'c>, LowerError> {
-    let ty_str = ty.to_string();
-    let shape = ty_str
-        .strip_prefix("vector<")
-        .and_then(|s| s.strip_suffix('>'))
-        .ok_or_else(|| LowerError::from(format!("a vector type with no shape: {ty_str}")))?;
-    let buffer_ty = Type::parse(gen.context, &format!("memref<{shape}>"))
-        .ok_or_else(|| LowerError::ParseType(format!("memref<{shape}>")))?;
+    let (Some(shape), Some(element)) = (vector_shape(ty), shaped_element(ty)) else {
+        return Err(LowerError::from(format!(
+            "a vector type with no shape: {ty}"
+        )));
+    };
+    let buffer_ty: Type = MemRefType::new(element, &shape, None, None).into();
     let alloc = OperationBuilder::new("memref.alloc", gen.loc())
         .add_attributes(&[(
             Identifier::new(gen.context, "operandSegmentSizes"),
@@ -1074,8 +1067,7 @@ impl<'c> LowerToMelior<'c> for AssignStmt {
                 let el_ty = shaped_element(dst_ty)
                     .filter(|_| is_any_memref(dst_ty))
                     .ok_or_else(|| LowerError::from(format!("not a memref: {dst_ty}")))?;
-                let el_ty_str = el_ty.to_string();
-                super::expr::emit_matmul_into(gen, &block, a_val, b_val, dst_val, &el_ty_str)?;
+                super::expr::emit_matmul_into(gen, &block, a_val, b_val, dst_val, el_ty)?;
                 return Ok(Some(block));
             }
         }

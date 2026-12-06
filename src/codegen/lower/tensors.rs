@@ -431,17 +431,10 @@ impl<'c> LowerToMelior<'c> for syntax::TransferExpr {
             .map_or(0, |ty| crate::arch::source_topology_id(&ty));
 
         use melior::ir::operation::OperationLike;
-        let mut target_ty = src_ty;
-        let src_ty_str = src_ty.to_string();
-        if src_ty_str.starts_with("memref<") && src_ty_str.ends_with(">") {
-            let inner_str = if src_ty_str.contains(", ") {
-                src_ty_str[7..src_ty_str.rfind(", ").unwrap()].to_string()
-            } else {
-                src_ty_str[7..src_ty_str.len() - 1].to_string()
-            };
-            let target_ty_str = format!("memref<{}>", inner_str);
-            target_ty = Type::parse(gen.context, &target_ty_str).unwrap_or(src_ty);
-        }
+        // The source's type in the default memory space.
+        let mut target_ty = crate::codegen::generator::memory_space(src_ty)
+            .and(crate::codegen::generator::memref_in_space(src_ty, None))
+            .unwrap_or(src_ty);
         // The result is the placed TILE, and the tile's shape is a static fact of the
         // AST type even though this path's memrefs are dynamically shaped (`?x?`). A
         // static result type is what makes the SMEM alloca static downstream, and a
@@ -861,10 +854,7 @@ impl<'c> LowerToMelior<'c> for VjpExpr {
         let (c_val, _, current_b) = gen.generate_expr(cotangent, current_b)?;
 
         // Multiply grad by cotangent
-        let is_float = ret_ty.to_string().contains("f32")
-            || ret_ty.to_string().contains("f64")
-            || ret_ty.to_string().contains("f16")
-            || ret_ty.to_string().contains("bf16");
+        let is_float = super::expr::is_float_arith(ret_ty);
         let op_name = if is_float { "arith.mulf" } else { "arith.muli" };
         let mul_op = OperationBuilder::new(op_name, gen.loc())
             .add_operands(&[grad_val, c_val])
