@@ -20,7 +20,7 @@
 //
 // RUN: env VX_NO_AST_FALLBACK=1 vxc --package tests=tests %s 2>&1 | FileCheck %s --check-prefix=OUT --implicit-check-not=Error
 // RUN: vxc --package tests=tests %s --legacy-codegen 2>&1 | FileCheck %s --check-prefix=OUT --implicit-check-not=Error
-// RUN: vxc --package tests=tests %s --action emit-mlir 2>&1 | FileCheck %s
+// RUN: env VX_NO_AST_FALLBACK=1 vxc --package tests=tests %s --action emit-mlir 2>&1 | FileCheck %s
 // RUN: vxc --package tests=tests %s --legacy-codegen --action emit-mlir 2>&1 | FileCheck %s
 //
 // OUT: 42 41 -9223372036854775808 18446744073709551615 0.30000000000000004 -2.5 on 200 7 79 80 83 8 16 12 11

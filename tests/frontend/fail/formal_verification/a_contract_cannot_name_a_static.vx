@@ -5,15 +5,20 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// A `requires` or an `ensures` cannot name a `static`. A caller proves these clauses with its
-// own names. In `caller`, the local `LIMIT` is 100, so `below(50)` would pass, but the
-// `static` is 2. `under` is correct: its `LIMIT` is a parameter.
+// A `requires` or an `ensures` cannot name a `static`. An `invariant` cannot either: it can
+// name only the fields of its struct (E8013), so a `static` in one is already refused. A
+// caller proves these clauses with its own names. In `caller`, the local `LIMIT` is 100, so
+// `below(50)` would pass, but the `static` is 2. `under` is correct: its `LIMIT` is a
+// parameter.
 //
 // The prover does not know the value of a `static`. So a clause that needs the value is not
 // proved: a false one (`forty_one`), a true one (`two`), and one that a local with the name
 // of the `static` would make pass (`shadowed`, which returns 2).
 //
 // RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+
+// The invariant of `Bounded`, at the end of this file, is refused first.
+// CHECK: Error[E8013] at {{.*}}a_contract_cannot_name_a_static.vx:{{[0-9]+}}:{{[0-9]+}}: this invariant of `Bounded` is not well formed: it names `LIMIT`, and an invariant can name only the fields of `Bounded`
 
 static LIMIT : i32 = 2;
 
@@ -62,6 +67,14 @@ ensures return == 5 {
   return a + LIMIT - LIMIT;
 }
 
+struct Bounded {
+  value : i32,
+  invariant value < LIMIT
+}
+
 fn main() -> i32 {
-  return caller() + forty_one() + two() + shadowed();
+  let b = Bounded {
+    value : 1
+  };
+  return caller() + forty_one() + two() + shadowed() + b.value;
 }

@@ -528,6 +528,20 @@ impl<'a> TypeChecker<'a> {
                             // A `static` that holds one value stays a name too. The program
                             // reads the value from the global when it runs.
                             Ok(Some(table)) if table.len.is_none() => {
+                                // The global lives in the host program, and no code copies
+                                // it to a device. A `const` is put in place, so it is safe.
+                                if self.device_spawn.is_some() && !self.speculating {
+                                    self.errors.error_with_code(
+                                        crate::diagnostic::DiagnosticCode::E3044,
+                                        format!(
+                                            "static '{name}' cannot be read on {} yet: its \
+                                             global lives in the host program. Read it into \
+                                             a `let` before the `spawn`",
+                                            self.active_topology.display_name()
+                                        ),
+                                        Some(crate::diagnostic::SourceSpan::from_ast_span(&span)),
+                                    );
+                                }
                                 return decl.ty.clone();
                             }
                             Ok(Some(_)) if self.indexed_name.as_ref() == Some(&name) => {
