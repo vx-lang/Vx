@@ -30,7 +30,7 @@ use crate::bytecode::{HirInstruction, Opcode, AFFINE_FOR_BRANCHES};
 use crate::decline::{Decline, Lowered};
 use crate::gid::TypeId;
 use crate::hir::flatten::{ptr_gid, tensor_gid_of, DYN_DIM};
-use crate::mlir_ty::{mlir_scalar, mlir_vector, MemrefTy, MlirTy, ScalarTy, VectorTy};
+use crate::mlir_ty::{mlir_scalar, FunctionTy, MemrefTy, MlirTy, ScalarTy, VectorTy};
 use crate::registry::ImmutableGlobalRegistry;
 use crate::syntax::scalar_of;
 use crate::syntax::{is_void_ty, Dim, ElementType, Function, Type};
@@ -1147,7 +1147,7 @@ pub struct EmitCtx {
     /// pointer to a named function: `func.constant @name : (params)->ret` needs the target's exact
     /// signature. Populated from the module's own function list (`emit_module_mlir`), since the frozen
     /// `fn_sigs` carries only the return type. (#242)
-    pub func_sigs: HashMap<TypeId, (Vec<String>, String)>,
+    pub func_sigs: HashMap<TypeId, FunctionTy>,
     /// Memory-space dispatch id → its declared sub-space descriptor, so an `Opcode::Transfer` (whose
     /// `imm` is that dispatch id) can re-attach the scheduling attributes (`space`/`within`/`granule`/
     /// `capacity`/`scope` + the bump-allocated `offset`/`slots`) the AST path emits. The frozen registry
@@ -1528,13 +1528,13 @@ impl EmitCtx {
 /// The MLIR scalar type of a payload-free enum (a bare `i32` discriminant), if `ty` names one in
 /// `ctx.enums`. The resolver may spell an enum as `Type::Enum` or `Type::Struct`, so match on the
 /// name. `None` for anything else.
-fn enum_scalar(ty: &Type, ctx: &EmitCtx) -> Option<&'static str> {
+fn enum_scalar(ty: &Type, ctx: &EmitCtx) -> Option<ScalarTy> {
     let name = match ty {
         Type::Enum(name, _) | Type::Struct(name, _) => name.as_ref(),
         _ => return None,
     };
     if ctx.enums.contains(name) {
-        Some("i32")
+        Some(ScalarTy::Int(32))
     } else {
         None
     }
@@ -1560,31 +1560,32 @@ fn static_tile_bytes(elem: &ElementType, shape: &[String]) -> Option<u64> {
 /// tensor's memref, or a by-value aggregate's `!llvm.struct`. `None` for a void / unmodelled type.
 /// The single source of truth shared by the `func.func` header and a `FuncConst`'s `func.constant`
 /// signature, so a materialized function pointer's type matches its callee's header exactly. (#242)
-pub(crate) fn ty_mlir(ty: &Type, ctx: &EmitCtx) -> Lowered<String> {
+pub(crate) fn ty_mlir(ty: &Type, ctx: &EmitCtx) -> Lowered<MlirTy> {
     // A token of `transfer_async` is spelled as its tensor, and a token of a lane copy as `i32`.
     if crate::syntax::types::is_copy_token(ty) {
-        return Ok("i32".to_string());
+        return Ok(MlirTy::Scalar(ScalarTy::Int(32)));
     }
     if let Some(inner) = crate::syntax::types::transfer_token_inner(ty) {
         return ty_mlir(inner, ctx);
     }
     let ty = runtime_ty(ty);
     if let Some(e) = scalar_of(ty) {
-        Ok(mlir_scalar(&e)
-            .ok_or(Decline::TypeNotModelled {
+        Ok(MlirTy::Scalar(ScalarTy::of(&e).ok_or(
+            Decline::TypeNotModelled {
                 what: "a scalar with no MLIR spelling",
-            })?
-            .to_string())
+            },
+        )?))
     } else if let Some(et) = enum_scalar(ty, ctx) {
-        Ok(et.to_string())
+        Ok(MlirTy::Scalar(et))
     } else if is_ptr_ty(ty) {
-        Ok("!llvm.ptr".to_string())
+        Ok(MlirTy::Ptr)
     } else if let Type::Simd(elem, lanes) = ty {
-        mlir_vector(elem, *lanes).ok_or(Decline::TypeNotModelled {
+        let v = VectorTy::new(elem, *lanes).ok_or(Decline::TypeNotModelled {
             what: "a vector element with no MLIR spelling",
-        })
+        })?;
+        Ok(MlirTy::from(&v))
     } else if let Some(gid) = tensor_gid_of(ty) {
-        Ok(signature_memref(ty, gid, ctx)?.to_string())
+        Ok(MlirTy::Memref(signature_memref(ty, gid, ctx)?))
     } else if let Some(gid) = ctx.agg_gid(ty) {
         Ok(ctx
             .aggs
@@ -1593,7 +1594,7 @@ pub(crate) fn ty_mlir(ty: &Type, ctx: &EmitCtx) -> Lowered<String> {
                 what: "an aggregate with no struct type",
             })?
             .struct_ty
-            .to_string())
+            .clone())
     } else {
         Err(Decline::TypeNotModelled {
             what: "a type with no MLIR spelling",
@@ -1732,7 +1733,7 @@ fn mlir_block_error(text: &str, location: &str, message: &str) -> Option<String>
 
 /// One function's emitted text, the calls it makes, and the runtime-helper bitmask over
 /// `RUNTIME_HELPERS`.
-type FnEmission = (String, Vec<(String, Vec<String>, String)>, u64);
+type FnEmission = (String, Vec<(String, FunctionTy)>, u64);
 
 /// `why`, naming the function it was found in.
 ///
@@ -1852,22 +1853,22 @@ pub fn emit_module_mlir(
     // that a race.
     let compute_sig = |(func, _, _): &(&Function, &[HirInstruction], &[TypeId])| {
         let sig = registry.fn_sigs.get(func.name.as_ref())?;
-        let params: Option<Vec<String>> = func
+        let params: Option<Vec<MlirTy>> = func
             .params
             .iter()
             .map(|(_, t)| ty_mlir(t, &ctx).ok())
             .collect();
+        // A return type with no MLIR spelling is void here.
         let ret = match &func.return_type {
             Type::Scalar(ElementType::Generic(_)) => None,
-            t => Some(ty_mlir(t, &ctx).unwrap_or_else(|_| "()".to_string())),
+            t => Some(ty_mlir(t, &ctx).ok()),
         };
         match (params, ret) {
-            (Some(params), Some(ret)) => Some((sig.gid, (params, ret))),
+            (Some(params), Some(ret)) => Some((sig.gid, FunctionTy { params, ret })),
             _ => None,
         }
     };
-    let sigs: Vec<(TypeId, (Vec<String>, String))> = if sched == crate::config::Schedule::Sequential
-    {
+    let sigs: Vec<(TypeId, FunctionTy)> = if sched == crate::config::Schedule::Sequential {
         funcs.iter().filter_map(compute_sig).collect()
     } else {
         funcs.par_iter().filter_map(compute_sig).collect()
@@ -1880,11 +1881,11 @@ pub fn emit_module_mlir(
         if !sig.is_extern(name) || ctx.func_sigs.contains_key(&sig.gid) {
             continue;
         }
-        let params: Option<Vec<String>> =
+        let params: Option<Vec<MlirTy>> =
             sig.params.iter().map(|t| ty_mlir(t, &ctx).ok()).collect();
-        let ret = ty_mlir(&sig.ret_ty, &ctx).unwrap_or_else(|_| "()".to_string());
+        let ret = ty_mlir(&sig.ret_ty, &ctx).ok();
         if let Some(params) = params {
-            ctx.func_sigs.insert(sig.gid, (params, ret));
+            ctx.func_sigs.insert(sig.gid, FunctionTy { params, ret });
         }
     }
     // Two module-wide numbering schemes are threaded through the per-function emit:
@@ -1983,7 +1984,7 @@ pub fn emit_module_mlir(
         .filter_map(|e| e.as_ref().ok().map(|(t, _, _)| t.len()))
         .sum();
     let mut globals = String::new();
-    let mut calls: Vec<(String, Vec<String>, String)> = Vec::new();
+    let mut calls: Vec<(String, FunctionTy)> = Vec::new();
     // First pass gathers only what the *header* needs -- the callee list, the runtime-helper union
     // and the string globals. The bodies are deliberately not touched yet.
     //
@@ -2049,25 +2050,20 @@ pub fn emit_module_mlir(
     // tens of thousands of `String` allocations to record facts about strings that are already in
     // memory and outlive the loop.
     let mut declared: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    for (name, arg_types, ret) in &calls {
+    for (name, call_sig) in &calls {
         if defined.contains(name.as_str()) || !declared.insert(name.as_str()) {
             continue;
         }
-        let ret_sig = if ret.is_empty() {
-            String::new()
-        } else {
-            format!(" -> {ret}")
+        let ret_sig = match &call_sig.ret {
+            Some(ret) => format!(" -> {ret}"),
+            None => String::new(),
         };
         // `vx.c_abi`: `vx-c-abi` passes the struct arguments and results of an `extern` as C does.
         let sig = registry.fn_sigs.get(name.as_str());
         let device = sig.is_some_and(|sig| {
             crate::codegen::generator::gets_device_pointer(sig.params.iter().map(peel_wrappers))
         });
-        let structs = arg_types
-            .iter()
-            .chain([ret])
-            .any(|t| t.starts_with("!llvm.struct"));
-        let c_abi = structs && sig.is_some_and(|sig| sig.is_extern(name));
+        let c_abi = call_sig.has_struct() && sig.is_some_and(|sig| sig.is_extern(name));
         let mark = match (device, c_abi) {
             (true, true) => " attributes {vx.c_abi, vx.gets_device_pointer}",
             (true, false) => " attributes {vx.gets_device_pointer}",
@@ -2077,7 +2073,7 @@ pub fn emit_module_mlir(
         decls += &format!(
             "  func.func private {}({}){ret_sig}{mark}\n",
             sym_ref(name),
-            arg_types.join(", ")
+            call_sig.params_text()
         );
     }
     // One buffer, one copy of each body, exact capacity, wrapper included.
@@ -2421,7 +2417,7 @@ pub(crate) struct FnEmit<'a> {
     /// `SpawnEnd`, which prunes the marks for parameters the region body never reads.
     pub(crate) mult_of_marks: Vec<Vec<(usize, usize, String)>>,
     /// Callees this function reaches, collected so the module can declare them.
-    pub(crate) calls: &'a mut Vec<(String, Vec<String>, String)>,
+    pub(crate) calls: &'a mut Vec<(String, FunctionTy)>,
     /// The SSA name each register carries.
     pub(crate) names: Vec<String>,
     /// The scalar element type each register carries, indexed by register (= instruction position
@@ -2857,7 +2853,7 @@ pub fn emit_function_mlir(
     hir: &[HirInstruction],
     types: &[TypeId],
     ctx: &EmitCtx,
-    calls: &mut Vec<(String, Vec<String>, String)>,
+    calls: &mut Vec<(String, FunctionTy)>,
     str_base: usize,
     // This function's string side table, indexed by an instruction's `imm`. `PrintStr` and
     // `StringConst` reach their bytes through a module-level global; `Abort` needs the text
@@ -2882,8 +2878,11 @@ pub fn emit_function_mlir(
     let ret_slot = returns_through_slot(&func.return_type).map(|mt| ("%arg0".to_string(), mt));
     let arg_offset = u32::from(ret_slot.is_some());
     let mut params = Vec::new();
+    // The type of each parameter, for the C ABI check below.
+    let mut param_tys = Vec::new();
     if let Some((slot, memty)) = &ret_slot {
         params.push(format!("{slot}: {memty}"));
+        param_tys.push(MlirTy::Memref(memty.clone()));
     }
     // `requires valid(p, n)`: a call in safe code proves it, and the author of `unsafe` code keeps
     // the promise.
@@ -2899,6 +2898,7 @@ pub fn emit_function_mlir(
             param_alias_attrs(ty, ctx)
         };
         params.push(format!("%arg{n}: {pty}{attrs}"));
+        param_tys.push(pty);
     }
     // A `Pinned<i32, ..>` return is the scalar it wraps, as at a call site.
     let ret_elem = match peel_wrappers(&func.return_type) {
@@ -2913,33 +2913,36 @@ pub fn emit_function_mlir(
     // The MLIR return type: a scalar, a payload-free enum's `i32` (#227), an `!llvm.struct` (a
     // by-value struct return, #215), or `None` for void. A struct return whose layout isn't modelled
     // declines the whole function.
-    let ret_mlir: Option<String> = if ret_slot.is_some() {
+    let ret_mlir: Option<MlirTy> = if ret_slot.is_some() {
         None // the result is the caller's buffer, passed in as a parameter above
     } else if let Some(e) = &ret_elem {
-        Some(mlir_scalar(e).ok_or(crate::emitter_gap!())?.to_string())
+        Some(MlirTy::Scalar(
+            ScalarTy::of(e).ok_or(crate::emitter_gap!())?,
+        ))
     } else if let Some(et) = enum_scalar(&func.return_type, ctx) {
-        Some(et.to_string())
+        Some(MlirTy::Scalar(et))
     } else if let Some(mt) = borrowed_tensor_memref(&func.return_type) {
-        Some(mt.to_string())
+        Some(MlirTy::Memref(mt))
     } else if is_ptr_ty(&func.return_type) {
-        Some("!llvm.ptr".to_string()) // a pointer-returning function (#235)
+        Some(MlirTy::Ptr) // a pointer-returning function (#235)
     } else if let Some(gid) = ctx.agg_gid(&func.return_type) {
         Some(
             ctx.aggs
                 .get(&gid)
                 .ok_or(crate::emitter_gap!())?
                 .struct_ty
-                .to_string(),
+                .clone(),
         )
     } else if let Type::Simd(elem, lanes) = peel_wrappers(&func.return_type) {
-        Some(mlir_vector(elem, *lanes).ok_or(Decline::TypeNotModelled {
+        let v = VectorTy::new(elem, *lanes).ok_or(Decline::TypeNotModelled {
             what: "a vector element with no MLIR spelling",
-        })?)
+        })?;
+        Some(MlirTy::from(&v))
     } else if let Some(mt) = tensor_memref_of_type(&func.return_type) {
         // A `?`-shaped tensor return, wrappers peeled (Vx#383). The statically shaped ones went
         // through the slot above; this is the case where the caller cannot size a buffer, so the
         // callee allocates one and hands back the descriptor.
-        Some(mt.to_string())
+        Some(MlirTy::Memref(mt))
     } else if crate::syntax::is_void_ty(&func.return_type) {
         None
     } else {
@@ -3073,11 +3076,11 @@ pub fn emit_function_mlir(
     if func.exported {
         attrs.push("vx.pub".to_string());
         // `vx-c-abi` takes the struct parameters and result as a C caller passes them.
-        let structs = params
-            .iter()
-            .chain(&ret_mlir)
-            .any(|p| p.contains("!llvm.struct"));
-        if structs {
+        let header = FunctionTy {
+            params: param_tys,
+            ret: ret_mlir.clone(),
+        };
+        if header.has_struct() {
             attrs.push("vx.c_abi".to_string());
         }
     }

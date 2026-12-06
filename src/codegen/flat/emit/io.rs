@@ -52,13 +52,13 @@ impl FnEmit<'_> {
             self.body += &format!("  {c} = memref.cast {arg} : {memty} to memref<*x{et}>\n");
             self.body += &format!("  func.call @{helper}({c}) : (memref<*x{et}>) -> ()\n");
         } else if let Some(e) = self.elem_at(ins.operand1.0) {
-            let et = mlir_scalar(&e).ok_or(crate::emitter_gap!())?;
+            let et = ScalarTy::of(&e).ok_or(crate::emitter_gap!())?;
             if ins.imm > 0 {
                 // `{:.N}`: the runtime prints the float with `imm - 1` decimals. An `f32` widens
                 // to `f64` with no change of value, so one helper prints both.
                 let wide = match et {
-                    "f64" => arg,
-                    "f32" => {
+                    ScalarTy::F64 => arg,
+                    ScalarTy::F32 => {
                         let w = format!("%pw{idx}");
                         self.body += &format!("  {w} = arith.extf {arg} : f32 to f64\n");
                         w
@@ -87,34 +87,39 @@ impl FnEmit<'_> {
             // widening the AST path applies, so a program prints the same text either way.
             let (arg, et) = match et {
                 // A `bool` goes to `vx_print_bool` as an `i32`, the width C passes reliably.
-                "i1" => {
+                ScalarTy::Int(1) => {
                     let w = format!("%pw{idx}");
                     self.body += &format!("  {w} = arith.extui {arg} : i1 to i32\n");
                     let n = format!("%v{idx}");
                     self.body += &format!("  {n} = func.call @vx_print_bool({w}) : (i32) -> i32\n");
                     return Ok(());
                 }
-                "f4E2M1FN" | "f8E4M3FN" | "f8E5M2" | "f8E8M0FNU" | "f16" | "bf16" => {
+                ScalarTy::F4E2M1FN
+                | ScalarTy::F8E4M3FN
+                | ScalarTy::F8E5M2
+                | ScalarTy::F8E8M0FNU
+                | ScalarTy::F16
+                | ScalarTy::BF16 => {
                     let w = format!("%pw{idx}");
                     self.body += &format!("  {w} = arith.extf {arg} : {et} to f32\n");
-                    (w, "f32")
+                    (w, ScalarTy::F32)
                 }
-                "i8" | "i16" if unsigned_helper.is_none() => {
+                ScalarTy::Int(8 | 16) if unsigned_helper.is_none() => {
                     let w = format!("%pw{idx}");
                     self.body += &format!("  {w} = arith.extsi {arg} : {et} to i32\n");
-                    (w, "i32")
+                    (w, ScalarTy::Int(32))
                 }
                 _ => (arg, et),
             };
             let helper = match unsigned_helper {
                 Some(h) => h,
                 None => match et {
-                    "f32" => "vx_print_f32",
-                    "f64" => "vx_print_f64",
-                    "i32" => "vx_print_i32",
-                    "i64" => "vx_print_i64",
-                    "i128" => "vx_print_i128",
-                    "i256" => "vx_print_i256",
+                    ScalarTy::F32 => "vx_print_f32",
+                    ScalarTy::F64 => "vx_print_f64",
+                    ScalarTy::Int(32) => "vx_print_i32",
+                    ScalarTy::Int(64) => "vx_print_i64",
+                    ScalarTy::Int(128) => "vx_print_i128",
+                    ScalarTy::Int(256) => "vx_print_i256",
                     _ => {
                         return Err(Decline::TypeNotModelled {
                             what: "a print of an element type with no helper",
@@ -123,9 +128,9 @@ impl FnEmit<'_> {
                 },
             };
             let n = format!("%v{idx}");
-            if et == "i128" || et == "i256" {
+            if let ScalarTy::Int(bits @ (128 | 256)) = et {
                 // The helper takes the value as 64-bit parts, lowest first, each an `i64`.
-                let parts: Vec<String> = (0..if et == "i128" { 2 } else { 4 })
+                let parts: Vec<String> = (0..bits / 64)
                     .map(|k| {
                         let part = format!("%ppart{idx}_{k}");
                         let shifted = format!("%pshift{idx}_{k}");
