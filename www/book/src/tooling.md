@@ -7,8 +7,8 @@
 | Flag | What it does |
 | --- | --- |
 | `--run` | Compile and execute immediately. A program that returns a value other than 0 makes `vxc` exit with status 1 |
+| `-c` | Compile to an object file. [Linking an object file into an executable](linking.md) shows how to link it |
 | `--action emit-exe` | Write the program to a file. It is the program that `--run` runs. Without `-o`, `hello.vx` gives `hello` |
-| `-c` | Compile to an object file |
 | `--emit-mlir` | Emit the MLIR representation |
 | `--emit-llvm` | Emit LLVM IR |
 | `--print-ast` | Parse and typecheck, then print the AST |
@@ -61,7 +61,8 @@ other import in two places, in this order:
 1. The standard library. An installed toolchain keeps it in `stdlib/` beside `bin/`, and a
    development build uses the `stdlib/` of the source tree it was built from. `--std-path DIR`
    replaces it. Give the flag once for each directory.
-1. The directory of the file you compile, so `import helper;` reads the `helper.vx` beside it.
+1. The directory of the file you compile, so `import helper;` reads the `helper.vx` beside it. An
+   import that starts with `std` does not look here.
 
 `vxc` never searches the current directory, so a command gives the same result wherever you run it.
 
@@ -79,7 +80,8 @@ vxc --package textkit=../textkit main.vx
 `--no-trusted-code textkit` makes each use of `unsafe`, `mlir!`, `extern`, `extern impl` and
 `unsafe impl` in `textkit` an error (E5003), so the package cannot add code that the compiler does
 not check. A `requires` of an `extern fn` is an error too, because a call from C does not
-prove it.
+prove it. So is a `.vxlib` file in `textkit`, because vxc cannot check the compiled code in it.
+The flag checks each file in the directory of the package, whatever import path reads the file.
 
 ## Separate compilation
 
@@ -93,6 +95,9 @@ compile.
 vxc --emit-interface lib.vx -o lib.vxlib
 vxc --link-interface lib.vxlib main.vx
 ```
+
+An import also reads a `.vxlib` that sits where the `.vx` file would be, in place of the source.
+`vxc --audit` cannot read the code in a `.vxlib`, so it prints a line that names each one.
 
 The `.vxlib` format carries a version tag, and a compiler rejects artifacts written by a different
 one. Regenerate them when you upgrade the toolchain rather than keeping them in a cache.

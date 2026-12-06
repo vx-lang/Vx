@@ -3,6 +3,7 @@
 // solve it and the counts of the search. After `sat`, it checks the values against each clause
 // of the file. After `unsat`, it writes an LRAT proof to the file named in VX_SAT_LRAT, when that
 // variable is set. The exit code is 10 for sat and 20 for unsat, as in the SAT Competition.
+// When VX_SAT_STEPS holds a number, the search stops after that many steps, with `unknown`.
 
 import core::convert;
 import core::result;
@@ -125,12 +126,26 @@ fn main(root : Root) -> i32 {
     },
     Result<String, EnvError>::Err(_e) => {}
   }
+  // The most steps of the search, or 0 for no limit.
+  let mut steps = 0i64;
+  match root.env.var(&String::from_literal("VX_SAT_STEPS")) {
+    Result<String, EnvError>::Ok(t) => {
+      for k in 0..t.len() {
+        if !is_digit(t.byte(k)) {
+          eprint!("VX_SAT_STEPS must be a number\n");
+          return 1;
+        }
+        steps = steps * 10i64 + i64::from(t.byte(k) - 48u8);
+      }
+    },
+    Result<String, EnvError>::Err(_e) => {}
+  }
   let mut code = 1;
   match root.env.var(&name) {
     Result<String, EnvError>::Ok(path) => {
       match map_file(&root.files, &path) {
         Option<Mapping>::Some(m) => {
-          code = run(&m, &root.files, &proof_path);
+          code = run(&m, &root.files, &proof_path, steps);
         },
         Option<Mapping>::None() => {
           eprint!("cannot read the file in VX_SAT_CNF\n");
@@ -145,14 +160,18 @@ fn main(root : Root) -> i32 {
 }
 
 // Solves the formula in `m`, prints the result line, and returns the exit code. After `unsat`,
-// it writes the proof to `proof_path` when that name is not empty.
-fn run(m : &Mapping, files : &Files, proof_path : &String) -> i32 {
+// it writes the proof to `proof_path` when that name is not empty. A `steps` above 0 limits the
+// search.
+fn run(m : &Mapping, files : &Files, proof_path : &String, steps : i64) -> i32 {
   let text = m.as_ptr();
   let len = m.len();
   let start = Instant::now();
   let mut s = Solver::new();
   if proof_path.len() > 0 {
     s.enable_proof();
+  }
+  if steps > 0i64 {
+    s.set_step_limit(steps);
   }
   match unsafe { s.add_dimacs_bytes(text, len) } {
     Result<i32, i64>::Ok(_clauses) => {},

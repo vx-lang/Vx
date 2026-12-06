@@ -1,0 +1,70 @@
+// RUN: vxc %s -x mlir --action emit-mlir -X mlir=--pass-pipeline="builtin.module(vx-check-tensor-allocs)" 2>&1 | FileCheck %s
+
+// CHECK-LABEL: func.func @checks_vx_alloc
+// CHECK: cf.assert {{.*}}, "tensor allocation failed: an extent is negative"
+// CHECK: arith.constant 1152921504606846975 : i64
+// CHECK: cf.assert {{.*}}, "tensor allocation failed: the size is more than 2^63 - 1 bytes"
+// CHECK: vx.alloc
+//
+// CHECK-LABEL: func.func @checks_aligned_alloc
+// CHECK: cf.assert {{.*}}, "tensor allocation failed: an extent is negative"
+// CHECK: arith.constant 9223372036854775743 : i64
+// CHECK: cf.assert {{.*}}, "tensor allocation failed: the size is more than 2^63 - 1 bytes"
+// CHECK: memref.alloc
+//
+// CHECK-LABEL: func.func @skips_valid_static_alloc
+// CHECK-NOT: cf.assert
+// CHECK: memref.alloc() : memref<4x8xf32>
+//
+// CHECK-LABEL: func.func @allows_memref_element_type
+// CHECK-NOT: cf.assert
+// CHECK: memref.alloc() : memref<memref<4xf32>>
+//
+// CHECK-LABEL: func.func @checks_dynamic_memref_element_type
+// CHECK: cf.assert {{.*}}, "tensor allocation failed: an extent is negative"
+// CHECK: arith.constant 230584300921369395 : i64
+// CHECK: cf.assert {{.*}}, "tensor allocation failed: the size is more than 2^63 - 1 bytes"
+// CHECK: memref.alloc(%{{.*}}) : memref<?xmemref<4xf32>>
+//
+// CHECK-LABEL: func.func @checks_negative_constant_extent
+// CHECK-NOT: arith.cmpi
+// CHECK: %[[FALSE:.*]] = arith.constant false
+// CHECK: cf.assert %[[FALSE]], "tensor allocation failed: an extent is negative"
+// CHECK: memref.alloc(%{{.*}}) : memref<?xi64>
+
+module {
+  func.func @checks_vx_alloc(%n: i64) -> memref<?xi64> {
+    %i = arith.index_cast %n : i64 to index
+    %a = vx.alloc(%i) {target_topology = 1 : i32} : memref<?xi64>
+    return %a : memref<?xi64>
+  }
+
+  func.func @checks_aligned_alloc(%n: i64) -> memref<?xi8> {
+    %i = arith.index_cast %n : i64 to index
+    %a = memref.alloc(%i) {alignment = 64 : i64} : memref<?xi8>
+    return %a : memref<?xi8>
+  }
+
+  func.func @skips_valid_static_alloc() -> memref<4x8xf32> {
+    %a = memref.alloc() : memref<4x8xf32>
+    return %a : memref<4x8xf32>
+  }
+
+  func.func @allows_memref_element_type() -> memref<memref<4xf32>> {
+    %a = memref.alloc() : memref<memref<4xf32>>
+    return %a : memref<memref<4xf32>>
+  }
+
+  func.func @checks_dynamic_memref_element_type(%n: i64) -> memref<?xmemref<4xf32>> {
+    %i = arith.index_cast %n : i64 to index
+    %a = memref.alloc(%i) : memref<?xmemref<4xf32>>
+    return %a : memref<?xmemref<4xf32>>
+  }
+
+  func.func @checks_negative_constant_extent() -> memref<?xi64> {
+    %c = arith.constant -1 : i64
+    %i = arith.index_cast %c : i64 to index
+    %a = memref.alloc(%i) : memref<?xi64>
+    return %a : memref<?xi64>
+  }
+}

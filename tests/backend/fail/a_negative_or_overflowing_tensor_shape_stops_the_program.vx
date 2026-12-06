@@ -1,0 +1,220 @@
+//===- a_negative_or_overflowing_tensor_shape_stops_the_program.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Each program creates a tensor whose run-time shape has a negative extent or a byte size above
+// 2^63 - 1. Every case must stop the program before allocating the buffer.
+//
+// - `overflow_fill`: `2^61 + 2` elements of `i64` wraps to 16 bytes.
+// - `overflow_2d`: two dynamic extents whose product overflows 64 bits.
+// - `overflow_2d_sign_bit`: `[2^32, 2^31]` of `i8` is `2^63` bytes (top bit set, high word 0).
+// - `overflow_mixed_static`: a dynamic extent times a fixed extent and `i64` element size overflows.
+// - `overflow_mixed_i8`: a dynamic extent times a fixed extent of 4 with 1-byte elements overflows.
+// - `negative_extent`: `[0, -1]` has a negative extent beside a zero extent.
+// - `negative_literal`: a negative literal `-1i64` written directly in the constructor.
+// - `overflow_u64`: a `u64` extent of `2^63` does not fit in `2^63 - 1` bytes.
+// - `overflow_i128`: an `i128` extent of `2^64 + 2` must not truncate to 2.
+// - `overflow_u128`: a `u128` extent of `2^64 + 2` must not truncate to 2.
+// - `negative_i128`: a negative `i128` extent stops as a negative extent.
+// - `overflow_literal_i128`: a literal `i128` extent of `2^64 + 2` directly in the constructor.
+// - `overflow_literal_u64`: a literal `u64` extent of `2^63` directly in the constructor.
+// - `overflow_stride_with_zero`: `[0, 2^32, 2^32]` overflows the inner slice size `2^32 * 2^32`.
+//
+// RUN: split-file %s %t
+// RUN: not vxc %t/overflow_fill.vx -- x 2>&1 | FileCheck %s --check-prefix=FILL --implicit-check-not="sum of v"
+// RUN: not vxc %t/overflow_fill.vx --legacy-codegen -- x 2>&1 | FileCheck %s --check-prefix=FILL --implicit-check-not="sum of v"
+// RUN: not vxc %t/overflow_fill.vx -O2 -fbounds-checks -- x 2>&1 | FileCheck %s --check-prefix=FILL --implicit-check-not="sum of v"
+// RUN: not vxc %t/overflow_2d.vx 2>&1 | FileCheck %s --check-prefix=OVERFLOW --implicit-check-not=allocated
+// RUN: not vxc %t/overflow_2d.vx --legacy-codegen 2>&1 | FileCheck %s --check-prefix=OVERFLOW --implicit-check-not=allocated
+// RUN: not vxc %t/overflow_2d.vx -O2 2>&1 | FileCheck %s --check-prefix=OVERFLOW --implicit-check-not=allocated
+// RUN: not vxc %t/overflow_2d_sign_bit.vx 2>&1 | FileCheck %s --check-prefix=OVERFLOW --implicit-check-not=allocated
+// RUN: not vxc %t/overflow_2d_sign_bit.vx --legacy-codegen 2>&1 | FileCheck %s --check-prefix=OVERFLOW --implicit-check-not=allocated
+// RUN: not vxc %t/overflow_mixed_static.vx 2>&1 | FileCheck %s --check-prefix=OVERFLOW --implicit-check-not=allocated
+// RUN: not vxc %t/overflow_mixed_static.vx --legacy-codegen 2>&1 | FileCheck %s --check-prefix=OVERFLOW --implicit-check-not=allocated
+// RUN: not vxc %t/overflow_mixed_i8.vx 2>&1 | FileCheck %s --check-prefix=OVERFLOW --implicit-check-not=allocated
+// RUN: not vxc %t/overflow_mixed_i8.vx --legacy-codegen 2>&1 | FileCheck %s --check-prefix=OVERFLOW --implicit-check-not=allocated
+// RUN: not vxc %t/negative_extent.vx 2>&1 | FileCheck %s --check-prefix=NEGATIVE --implicit-check-not=allocated
+// RUN: not vxc %t/negative_extent.vx --legacy-codegen 2>&1 | FileCheck %s --check-prefix=NEGATIVE --implicit-check-not=allocated
+// RUN: not vxc %t/negative_extent.vx -O2 2>&1 | FileCheck %s --check-prefix=NEGATIVE --implicit-check-not=allocated
+// RUN: not vxc %t/negative_literal.vx 2>&1 | FileCheck %s --check-prefix=NEGATIVE --implicit-check-not=allocated
+// RUN: not vxc %t/negative_literal.vx --legacy-codegen 2>&1 | FileCheck %s --check-prefix=NEGATIVE --implicit-check-not=allocated
+// RUN: not vxc %t/overflow_u64.vx 2>&1 | FileCheck %s --check-prefix=OVERFLOW --implicit-check-not=allocated
+// RUN: not vxc %t/overflow_u64.vx --legacy-codegen 2>&1 | FileCheck %s --check-prefix=OVERFLOW --implicit-check-not=allocated
+// RUN: not vxc %t/overflow_i128.vx 2>&1 | FileCheck %s --check-prefix=OVERFLOW --implicit-check-not=allocated
+// RUN: not vxc %t/overflow_i128.vx --legacy-codegen 2>&1 | FileCheck %s --check-prefix=OVERFLOW --implicit-check-not=allocated
+// RUN: not vxc %t/overflow_u128.vx 2>&1 | FileCheck %s --check-prefix=OVERFLOW --implicit-check-not=allocated
+// RUN: not vxc %t/overflow_u128.vx --legacy-codegen 2>&1 | FileCheck %s --check-prefix=OVERFLOW --implicit-check-not=allocated
+// RUN: not vxc %t/negative_i128.vx 2>&1 | FileCheck %s --check-prefix=NEGATIVE --implicit-check-not=allocated
+// RUN: not vxc %t/negative_i128.vx --legacy-codegen 2>&1 | FileCheck %s --check-prefix=NEGATIVE --implicit-check-not=allocated
+// RUN: not vxc %t/overflow_literal_i128.vx 2>&1 | FileCheck %s --check-prefix=OVERFLOW --implicit-check-not=allocated
+// RUN: not vxc %t/overflow_literal_i128.vx --legacy-codegen 2>&1 | FileCheck %s --check-prefix=OVERFLOW --implicit-check-not=allocated
+// RUN: not vxc %t/overflow_literal_u64.vx 2>&1 | FileCheck %s --check-prefix=OVERFLOW --implicit-check-not=allocated
+// RUN: not vxc %t/overflow_literal_u64.vx --legacy-codegen 2>&1 | FileCheck %s --check-prefix=OVERFLOW --implicit-check-not=allocated
+// RUN: not vxc %t/overflow_stride_with_zero.vx 2>&1 | FileCheck %s --check-prefix=OVERFLOW --implicit-check-not=allocated
+// RUN: not vxc %t/overflow_stride_with_zero.vx --legacy-codegen 2>&1 | FileCheck %s --check-prefix=OVERFLOW --implicit-check-not=allocated
+//
+// FILL: {{^}}tensor allocation failed: the size is more than 2^63 - 1 bytes{{$}}
+// OVERFLOW: {{^}}tensor allocation failed: the size is more than 2^63 - 1 bytes{{$}}
+// NEGATIVE: {{^}}tensor allocation failed: an extent is negative{{$}}
+
+//--- overflow_fill.vx
+import std::vec;
+
+fn main(_root : Root, args : Vec<String>) -> i32 {
+  let n : i64 = 2305843009213693952i64 + i64::from(args.len());
+  let mut t = Tensor<i64, [?]>::fill([n], 0i64);
+  let mut v = Vec<i64>::new();
+  for i in 0..8 {
+    v.push(100i64);
+  }
+  tasks {
+    let h = spawn {
+      for k in 2..64 {
+        t[k] = 7i64;
+      }
+    };
+    h.join();
+  };
+  let seen = tasks {
+    let h = spawn {
+      v[0] + v[1] + v[2] + v[3] + v[4] + v[5] + v[6] + v[7]
+    };
+    h.join()
+  };
+  println!("sum of v = {} (800 expected)", seen);
+  return 0;
+}
+
+//--- overflow_2d.vx
+fn make_tensor(a : i64, b : i64) -> i32 {
+  let _t = Tensor<i32, [?, ?]>::new([a, b]);
+  println!("allocated");
+  return 0;
+}
+
+fn main() -> i32 {
+  return make_tensor(4294967296i64, 4294967296i64);
+}
+
+//--- overflow_2d_sign_bit.vx
+fn make_tensor(a : i64, b : i64) -> i32 {
+  let _t = Tensor<i8, [?, ?]>::new([a, b]);
+  println!("allocated");
+  return 0;
+}
+
+fn main() -> i32 {
+  return make_tensor(4294967296i64, 2147483648i64);
+}
+
+//--- overflow_mixed_static.vx
+fn make_tensor(n : i64) -> i32 {
+  let _t = Tensor<i64, [?, 4]>::new([n, 4]);
+  println!("allocated");
+  return 0;
+}
+
+fn main() -> i32 {
+  return make_tensor(576460752303423489i64);
+}
+
+//--- overflow_mixed_i8.vx
+fn make_tensor(n : i64) -> i32 {
+  let _t = Tensor<i8, [?, 4]>::new([n, 4]);
+  println!("allocated");
+  return 0;
+}
+
+fn main() -> i32 {
+  return make_tensor(2305843009213693952i64);
+}
+
+//--- negative_extent.vx
+fn make_tensor(rows : i64, cols : i64) -> i32 {
+  let _t = Tensor<i64, [?, ?]>::new([rows, cols]);
+  println!("allocated");
+  return 0;
+}
+
+fn main() -> i32 {
+  return make_tensor(0i64, -1i64);
+}
+
+//--- negative_literal.vx
+fn main() -> i32 {
+  let _t = Tensor<i64, [?]>::new([-1i64]);
+  println!("allocated");
+  return 0;
+}
+
+//--- overflow_u64.vx
+fn make_tensor(n : u64) -> i32 {
+  let _t = Tensor<i8, [?]>::new([n]);
+  println!("allocated");
+  return 0;
+}
+
+fn main() -> i32 {
+  return make_tensor(9223372036854775808u64);
+}
+
+//--- overflow_i128.vx
+fn make_tensor(n : i128) -> i32 {
+  let t = Tensor<i64, [?]>::fill([n], 7i64);
+  println!("allocated {}", t[0]);
+  return 0;
+}
+
+fn main() -> i32 {
+  return make_tensor(18446744073709551618i128);
+}
+
+//--- overflow_u128.vx
+fn make_tensor(n : u128) -> i32 {
+  let t = Tensor<i64, [?]>::fill([n], 7i64);
+  println!("allocated {}", t[0]);
+  return 0;
+}
+
+fn main() -> i32 {
+  return make_tensor(18446744073709551618u128);
+}
+
+//--- negative_i128.vx
+fn make_tensor(n : i128) -> i32 {
+  let _t = Tensor<i64, [?]>::new([n]);
+  println!("allocated");
+  return 0;
+}
+
+fn main() -> i32 {
+  return make_tensor(-1i128);
+}
+
+//--- overflow_literal_i128.vx
+fn main() -> i32 {
+  let t = Tensor<i64, [?]>::fill([18446744073709551618i128], 7i64);
+  println!("allocated {}", t[0]);
+  return 0;
+}
+
+//--- overflow_literal_u64.vx
+fn main() -> i32 {
+  let _t = Tensor<i8, [?]>::new([9223372036854775808u64]);
+  println!("allocated");
+  return 0;
+}
+
+//--- overflow_stride_with_zero.vx
+fn make_tensor(a : i64, b : i64, c : i64) -> i32 {
+  let _t = Tensor<i8, [?, ?, ?]>::new([a, b, c]);
+  println!("allocated");
+  return 0;
+}
+
+fn main() -> i32 {
+  return make_tensor(0i64, 4294967296i64, 4294967296i64);
+}

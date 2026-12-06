@@ -359,10 +359,11 @@ impl ConstTable {
     }
 
     /// The MLIR type of the table, `memref<64xf64>`.
-    pub fn memref_type(&self) -> String {
+    pub fn memref_type(&self) -> crate::mlir_ty::MemrefTy {
         let elem =
-            crate::mlir_ty::mlir_scalar(&self.elem).expect("a table's element has an MLIR type");
-        format!("memref<{}x{}>", self.len, elem)
+            crate::mlir_ty::ScalarTy::of(&self.elem).expect("a table's element has an MLIR type");
+        let len = i64::try_from(self.len).expect("a table's length fits in an i64");
+        crate::mlir_ty::MemrefTy::new(vec![Some(len)], elem)
     }
 
     /// The table's read-only global, one line of MLIR.

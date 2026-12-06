@@ -451,6 +451,11 @@ the deadline of the `drop`. `wait_limit` runs before cancellation is off, so it 
 a number and not to wait. W1036 warns about a `send` or `recv` in it too. It becomes a constant
 when traits have constants.
 
+Only the runtime reads the state that `vx_cancel_off` sets. So a `drop` that cannot reach the
+runtime, such as the `drop` of a `Vec`, cannot see it. The compiler leaves out `vx_cancel_off` and
+`vx_cancel_on` around such a `drop`. It finds them with an analysis of the call graph that only
+changes the generated code, as W3 does (`src/dialect/DropScopes.cpp`).
+
 The default is a constant, 10 seconds, and not a setting of the program. `Drop` is in `core::ops`,
 which cannot call `std` or the runtime, and a setting would be state that every `drop` reads. A
 program that wants shorter limits everywhere puts its code in a `within` block. A type whose
@@ -592,8 +597,8 @@ says the same thing.
 - A cancel loses no data. A cancelled `send` gives its value back (M2), and a `drop` runs with
   cancellation off (F6). Rust's futures that are not safe to cancel in `select!` have no
   counterpart.
-- No unwinding (T6). No code sees state that a panic left half-changed, a `Mutex` needs no
-  poisoning, and the binary has no unwind tables.
+- No unwinding (T6). No code sees state that a panic left half-changed, and a `Mutex` needs no
+  poisoning.
 - Memory with a limit: each channel has one (M1), and admission (section 5) gives a verdict when
   the counts are known.
 - A stack overflow faults on the guard page (W3) and does not change memory.
