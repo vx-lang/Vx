@@ -1472,6 +1472,8 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn bind_pattern_variables(&mut self, pattern: &Pattern, expr_ty: &Type) {
         match pattern {
             Pattern::Identifier(name) => {
+                // As for a `let`: the borrows of an older variable of this name wait.
+                self.shadow_borrows(name);
                 self.insert(name.to_string(), expr_ty.clone());
             }
             Pattern::EnumVariant(enum_name, variant_name, Some(payloads)) => {
