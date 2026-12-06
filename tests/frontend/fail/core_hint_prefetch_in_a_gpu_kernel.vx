@@ -5,9 +5,11 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// `prefetch_read` and `prefetch_write` are for CPU code only. A GPU kernel that calls one is
-// an error. The error comes from the rule that a function with no `on` clause runs on the CPU
-// only. The same call on the host compiles: see tests/backend/pass/core_hint_prefetch.vx.
+// A GPU kernel cannot call `prefetch_read` or `prefetch_write`. Nothing in these two functions
+// causes the error. It comes from the general rule that a function with no `on` clause runs on
+// the CPU only, so any such function, for example `must_use`, gives the same error here. This
+// test only shows that the rule also covers the two prefetch functions. The same calls on the
+// host compile: see tests/backend/pass/core_hint_prefetch.vx.
 //
 // RUN: not vxc %s 2>&1 | FileCheck %s
 // CHECK: E6001] at {{.*}}core_hint_prefetch_in_a_gpu_kernel.vx:[[@LINE+21]]:5: Type error: Function 'prefetch_read' requires topology 'CPU', but is called from 'Dev'
