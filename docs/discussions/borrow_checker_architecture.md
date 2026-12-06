@@ -76,14 +76,30 @@ This approach handles local variable lifetimes without the overhead of tracking 
 Before a block is checked, `block_uses` (`src/hir/stmt.rs`) records, for every variable, the index
 of the last statement in the block that names it, which variables the block declares, and whether
 the block is a loop body. A borrow belongs to a borrower variable, and `BorrowCx::live_borrows`
-drops it once `is_variable_used_after(borrower)` is false. That searches the blocks from the
-innermost out:
+drops dead non-carried borrows once `is_variable_used_after(borrower)` is false. Dead borrows
+carried from an earlier loop pass (`carried_from.is_some()`) stay in `active_borrows` past the
+returned live slice so a later `break` still sees what each holder carried. Direct readers of
+`active_borrows` (`scoped_borrows`, `copy_borrows`, and `added_since`) still see them, which is
+sound because an extra record can only add an error. `is_variable_used_after` searches the blocks
+from the innermost out:
 
 - a later statement in the block names the borrower: still in use;
 - the block declares the borrower: not in use, since no block around it can see that variable;
 - the block is a loop body and names the borrower anywhere: still in use, because the next pass
   names it again. The names a loop header uses, such as a `for` loop's iterator, count as named on
   every pass.
+
+Giving a reference variable a new value (`r = &y`) ends its old borrows at or deeper than
+`borrow_holder_depth(r)` when the assignment does not read `r` and `r` is not held until return.
+Borrows held by a shadowed outer variable of the same name have a shallower depth and stay intact.
+
+Inside a loop, each reachable `break`, `continue`, and end of the body records the borrows whose
+holders survive outside the loop in `LoopExits`. When the loop ends:
+
+- A `for` loop keeps borrows from before the body (since it may run zero times) joined with the
+  borrows from every `break`, `continue`, and end of the body.
+- A `loop` clears the body's table and keeps the borrows recorded at each `break`, plus any
+  end-of-pass borrow that `carried_borrow_seeds` did not predict or whose seed reached some `break`.
 
 A call ends the borrows of its arguments when it returns, unless its result can hold a reference;
 then the variable that takes the result keeps them. A copy of a reference carries its borrows (§4).
@@ -92,9 +108,6 @@ then the variable that takes the result keeps them. A copy of a reference carrie
 
 What it does not model:
 
-- **A use is any statement that names the borrower.** Giving a reference a new value does not end
-  its old borrow: after `let mut r = &x; r = &y;`, `x` stays borrowed for as long as `r` is used.
-  Sound, and stricter than Rust.
 - **A loop body counts every outer variable it names as used again**, even on its last pass.
 - **Moves are tracked per variable**, not per field (#1507, #1512).
 - **`q[i]` and `q[j]` overlap** unless both indices are constants (#1513).
