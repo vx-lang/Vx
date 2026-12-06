@@ -1,0 +1,33 @@
+// RUN: not vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// Each `ensures` here is false for some value, because `+` and `*` on a `u256` or an `i256`
+// wrap at 2^256. The prover finds each one, also with numbers above the largest `u128`.
+
+fn wrong_after_the_largest(x : u256) -> u256
+requires x == 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+ensures return > x {
+  // CHECK: Error[E8001]
+  // CHECK-SAME: Function 'wrong_after_the_largest' cannot prove postcondition
+  return x + 1;
+}
+
+fn wrong_product(x : u256) -> u256
+requires x > 340282366920938463463374607431768211455
+ensures return > x {
+  // CHECK: Error[E8001]
+  // CHECK-SAME: Function 'wrong_product' cannot prove postcondition
+  return x * x;
+}
+
+fn wrong_negation(x : i256) -> i256
+requires x == -57896044618658097711785492504343953926634992332820282019728792003956564819968
+ensures return > 0 {
+  // CHECK: Error[E8001]
+  // CHECK-SAME: Function 'wrong_negation' cannot prove postcondition
+  return x * -1;
+}
+
+fn main() -> i32 {
+  return 0;
+}
+// CHECK: 3 error(s) emitted

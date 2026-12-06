@@ -1,0 +1,30 @@
+//===- a_comptime_function_call_that_makes_too_many_calls.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+//
+// `grow` is a comptime function: its body is one `comptime` block, and the compiler runs it
+// at each call. `grow(60)` makes about 3 to the power 60 calls of `f`. The compiler stops the
+// call with an error after 200,000 calls.
+
+fn f(n : i32) -> i32 {
+  if n == 0 {
+    return 1;
+  }
+  return f(n - 1) + f(n - 1) - f(n - 1);
+}
+
+fn grow(n : i32) -> i32 {
+  return comptime {
+    f(n)
+  };
+}
+
+fn main() -> i32 {
+  // CHECK: Error[E8017] at {{.*}}a_comptime_function_call_that_makes_too_many_calls.vx:[[@LINE+1]]:10: compile-time evaluation made more than 200000 calls here, so the compiler stopped it.
+  return grow(60);
+}

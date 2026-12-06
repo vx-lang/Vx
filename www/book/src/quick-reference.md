@@ -34,8 +34,9 @@ when writing Vx with Rust habits.
 
 ## Types
 
-- Integers `i4` `i8` `i16` `i32` `i64`, `u4` `u8` `u16` `u32` `u64`, `usize`; floats `f16` `bf16`
-  `f32` `f64`; `bool`. The fp8 and fp4 types are in [Low-precision numbers](low-precision-numbers.md).
+- Integers `i4` `i8` `i16` `i32` `i64` `i128` `i256`, `u4` `u8` `u16` `u32` `u64` `u128` `u256`,
+  `usize`; floats `f16` `bf16` `f32` `f64`; `bool`. The fp8 and fp4 types are in
+  [Low-precision numbers](low-precision-numbers.md).
   Nothing converts by itself: write `x as i64`. An integer variable with no written type is `i32`.
 - An `as` cast to a narrower integer type wraps: `300 as u8` is 44. A `usize` holds 0 up to the
   largest `i64`. A cast to `usize` never wraps. It stops the program when the value does not fit,
@@ -46,6 +47,8 @@ when writing Vx with Rust habits.
 - `Tensor<f32, [2, 3]>`: the shape is part of the type. `?` is a size known only at run time,
   `Tensor<f32, [?, ?]>`, read with `t.extent(0)`. A third argument names the memory it lives in:
   `Tensor<f32, [4], Memory::NPU_HBM>`. Arrays are tensors: `let a : Tensor<f32, [3]> = [1.0, 2.0, 3.0];`.
+- `?n` names a run-time extent of a parameter: in `fn f(t : &Tensor<f32, [?n]>) -> usize requires n % 4 == 0`, the body and the contracts read `n` as a `usize`. Each `?n` of a function is one
+  extent, and a call must show the `requires`.
 - `Option<T>` and `Result<T, E>` (`import core::option;`, `import core::result;`), `Vec<T>`
   (`import std::vec;`), `Box<T>` (`import std::box;`).
 - A function that never returns has the type `-> !`, like `panic("..")`.
@@ -72,8 +75,11 @@ when writing Vx with Rust habits.
 ## Printing and stopping
 
 - `print(x)` prints one value. `print!("text")` prints text. `println!("{} and {}", a, b)` puts
-  each value in place of a `{}` and ends the line.
+  each value in place of a `{}` and ends the line. `{:.3}` prints a float with 3 decimals, as in
+  Rust.
 - `eprint!` and `eprintln!` do the same on standard error.
+- `print_s!(out, ..)` and `println_s!(out, ..)` do the same, but take the right to print first: a
+  `Stdout` or a `Stderr` from `root`, or a reference to one.
 - `panic("message")` stops the program with a message on standard error, and `abort()` without
   one.
 
@@ -106,6 +112,9 @@ fn main() -> i32 {
 - `core::option`, `core::result`, `core::cmp`, `core::clone`, `core::convert`, `core::panic`.
 - `std::vec` (`Vec<T>`: `push`, `pop`, `get`, `set`, `len`, `iter`), `std::box`, `std::io`,
   `std::fs`, `std::tensor`.
+- `std::hash_map` (`HashMap<K, V>`: `insert`, `get`, `get_mut`, `get_or_insert`, `remove`,
+  `contains_key`, `len`, `keys`, `values`) and `std::hash_set` (`HashSet<T>`: `insert`,
+  `contains`, `remove`, `len`, `iter`). A key needs `Hash` and `Eq`.
 
 ## Three programs
 

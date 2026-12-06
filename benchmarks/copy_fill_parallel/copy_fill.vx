@@ -1,0 +1,118 @@
+//===- copy_fill.vx - Vx Benchmarks -------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `copy_parallel` and `fill_parallel` from `std::numa` against one `memcpy` and one `memset`
+// (`copy_nonoverlapping` and `write_bytes` of `core::ptr`), on 2 MiB to 512 MiB.
+//
+// `copy` and `fill` use memory that the program wrote before, so its pages are in memory.
+// `fresh fill` fills memory from a new `mmap` each time, so the fill also puts each page in memory.
+//
+// It prints one line for each size, round and routine: `bytes,round,routine,GB/s`. Each round
+// runs the routines in the other order.
+
+import core::ptr;
+import std::libc;
+import std::mmap;
+import std::numa;
+
+extern {
+  fn vx_clock_ns() -> i64;
+}
+
+fn routine_name(which : i64) -> *const i8 {
+  if which == 0 {
+    return "memcpy";
+  }
+  if which == 1 {
+    return "copy_parallel";
+  }
+  if which == 2 {
+    return "memset";
+  }
+  if which == 3 {
+    return "fill_parallel";
+  }
+  if which == 4 {
+    return "fresh_memset";
+  }
+  return "fresh_fill_parallel";
+}
+
+/// Bytes a nanosecond, which is GB/s, of one routine over `reps` calls on `n` bytes.
+fn rate(which : i64, a : *mut u8, b : *mut u8, n : i64, reps : i64) -> f64 {
+  let mut total = 0i64;
+  for r in 0..reps {
+    if which >= 4 {
+      // 3 and 34 are PROT_READ | PROT_WRITE and MAP_PRIVATE | MAP_ANONYMOUS on Linux.
+      let fresh = unsafe { mmap(null_mut<i8>(), n, 3, 34, -1, 0) } as *mut u8;
+      let t0 = unsafe { vx_clock_ns() };
+      if which == 4 {
+        unsafe { write_bytes(fresh, 7u8, n as usize) };
+      } else {
+        unsafe { fill_parallel(fresh, 7u8, n as usize) };
+      }
+      total = total + unsafe { vx_clock_ns() } - t0;
+      if unsafe { fresh[n - 1] } != 7u8 {
+        println!("{}: wrong result", routine_name(which));
+      }
+      let _gone = unsafe { munmap(fresh as *mut i8, n) };
+    } else {
+      let t0 = unsafe { vx_clock_ns() };
+      if which == 0 {
+        unsafe { copy_nonoverlapping(a as *const u8, b, n as usize) };
+      } else if which == 1 {
+        unsafe { copy_parallel(a as *const u8, b, n as usize) };
+      } else if which == 2 {
+        unsafe { write_bytes(b, (r % 200) as u8, n as usize) };
+      } else {
+        unsafe { fill_parallel(b, (r % 200) as u8, n as usize) };
+      }
+      total = total + unsafe { vx_clock_ns() } - t0;
+      let want = if which < 2 {
+        unsafe { a[n - 1] }
+      } else {
+        (r % 200) as u8
+      };
+      if unsafe { b[n - 1] } != want {
+        println!("{}: wrong result", routine_name(which));
+      }
+    }
+  }
+  return ((n * reps) as f64) / (total as f64);
+}
+
+fn main() -> i32 {
+  let big = 536870912i64;
+  let a = unsafe { aligned_alloc(4096usize, big as usize) } as *mut u8;
+  let b = unsafe { aligned_alloc(4096usize, big as usize) } as *mut u8;
+  for i in 0..big {
+    unsafe { a[i] = (i % 251) as u8; }
+  }
+  unsafe { write_bytes(b, 0u8, big as usize) };
+  let sizes : Tensor<i64, [5]> = [2097152i64, 8388608i64, 33554432i64, 134217728i64, 536870912i64];
+  println!("bytes,round,routine,gb_per_s");
+  for k in 0..5 {
+    let n = sizes[k];
+    // About 4 GB for each routine, and at least 4 calls.
+    let mut reps = 4294967296i64 / n;
+    if reps < 4 {
+      reps = 4;
+    }
+    for round in 0..3i64 {
+      for j in 0..6i64 {
+        let which = if round % 2 == 0 {
+          j
+        } else {
+          5 - j
+        };
+        let gbs = rate(which, a, b, n, reps);
+        println!("{},{},{},{}", n, round, routine_name(which), gbs);
+      }
+    }
+  }
+  return 0;
+}

@@ -1,0 +1,102 @@
+name: Lean frontend
+
+# Builds vxlc, the Lean frontend of Vx in frontends/lean, and runs its test runner. The
+# runner builds each Lean test twice, with Lean's C backend and with vxlc and vxc, and compares
+# the two programs.
+# vxlc calls vxc to build a program, so a change anywhere in vxc or in the standard library can
+# break it: the parser can refuse the Vx that vxlc prints, and the checker or the code generator
+# can reject it or compile it wrongly. The run on main fills the cache of Lean for the pull
+# requests, and the weekly run catches a break that no path filter saw.
+on:
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'frontends/lean/**'
+      - 'src/**'
+      - 'stdlib/**'
+      - '.github/workflows/vxlc.yml'
+  push:
+    branches: [ main ]
+    paths:
+      - 'frontends/lean/**'
+      - 'src/**'
+      - 'stdlib/**'
+      - '.github/workflows/vxlc.yml'
+  schedule:
+    - cron: '0 7 * * 1'
+  workflow_dispatch:
+
+jobs:
+  # The same LLVM as ci.yml, from the same cache.
+  llvm:
+    name: Build LLVM
+    runs-on: ubuntu-26.04
+    timeout-minutes: 360
+    outputs:
+      key: ${{ steps.llvm.outputs.key }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Build LLVM if the cache does not have it
+        id: llvm
+        uses: ./.github/actions/build-own-llvm
+        with:
+          restore: 'false'
+
+  vxlc:
+    name: Build vxlc and run the test runner
+    needs: llvm
+    runs-on: ubuntu-26.04
+    timeout-minutes: 120
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ needs.llvm.outputs.key }}
+
+      - name: Use our own LLVM
+        uses: ./.github/actions/use-own-llvm
+        with:
+          key: ${{ needs.llvm.outputs.key }}
+
+      # vxc, vx-format, and the runtime library that the programs link.
+      - name: Build vxc
+        run: cargo build --release
+
+      # Only the Lean toolchain, keyed on its version. The package has no dependencies, so its
+      # build in .lake is short, and a key on the .lean files made a new entry for each change.
+      - name: Cache Lean
+        uses: actions/cache@v6
+        with:
+          path: ~/.elan
+          key: vxlc-elan-${{ hashFiles('frontends/lean/lean-toolchain') }}
+
+      # Install the pinned version, so that the build does not download it.
+      - name: Install Lean
+        run: |
+          curl -sSfL https://elan.lean-lang.org/elan-init.sh |
+            sh -s -- -y --default-toolchain "$(cat frontends/lean/lean-toolchain)"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      # In frontends/lean, elan uses the version that lean-toolchain pins. --wfail fails on
+      # warnings.
+      - name: Build vxlc
+        working-directory: frontends/lean
+        run: lake build --wfail
+
+      - name: Check the printed Vx against the Vx grammar
+        run: python3 frontends/lean/tests/syntax_check.py
+
+      - name: Run the test runner
+        run: python3 frontends/lean/tests/diff_runner.py

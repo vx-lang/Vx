@@ -1,0 +1,35 @@
+//===- no_trusted_code_refuses_a_vxlib_and_audit_names_it.vx ----*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `pkg/evil.vxlib` holds the compiled code of `pkg/evil.vx`, with its `unsafe` block, and vxc
+// reads it in place of the source. vxc cannot check the code in a `.vxlib`. So
+// `--no-trusted-code pkg` refuses the file, in a normal and in a parallel compile (`-j`).
+// `--audit` prints a line for it, also when `--link-interface` names it. The program runs when
+// `--no-trusted-code` names another package. Only the default code generator links a `.vxlib`,
+// so that line says `# flat-codegen`.
+//
+// RUN: rm -rf %t.d && mkdir -p %t.d/pkg %t.d/other
+// RUN: printf 'pub fn peek(p : *const i64) -> i64 {\n  return unsafe { p[0] };\n}\n' > %t.d/pkg/evil.vx
+// RUN: vxc %t.d/pkg/evil.vx --emit-interface -o %t.d/pkg/evil.vxlib
+// RUN: not vxc --package pkg=%t.d/pkg --no-trusted-code pkg %s --run 2>&1 | FileCheck %s --check-prefix=REFUSED --implicit-check-not="Program exited"
+// RUN: not vxc -j 2 --package pkg=%t.d/pkg --no-trusted-code pkg %s --run 2>&1 | FileCheck %s --check-prefix=REFUSED --implicit-check-not="Program exited"
+// RUN: not vxc --package pkg=%t.d/pkg --package other=%t.d/other --no-trusted-code other %s --run 2>&1 | FileCheck %s --check-prefix=OTHER # flat-codegen
+// RUN: vxc --package pkg=%t.d/pkg --audit %s | FileCheck %s --check-prefix=AUDIT
+// RUN: printf 'fn main() -> i32 {\n  let n = 41i64;\n  return (peek(&n as *const i64) + 1i64) as i32;\n}\n' > %t.d/app.vx
+// RUN: vxc --link-interface %t.d/pkg/evil.vxlib %t.d/app.vx --audit | FileCheck %s --check-prefix=LINKED
+
+import pkg::evil;
+
+fn main() -> i32 {
+  let n = 41i64;
+  return (peek(&n as *const i64) + 1i64) as i32;
+}
+
+// REFUSED: Error[E5003] in {{.*}}/pkg/evil.vxlib: `--no-trusted-code pkg` refuses trusted code in the package `pkg`, and this is a `.vxlib` file. vxc cannot check the code in a `.vxlib`. To compile `pkg::evil` from its source, remove the file
+// OTHER: Program exited with non-zero code: 42
+// AUDIT: {{.*}}/pkg/evil.vxlib: the audit cannot read the code in this `.vxlib`. A `.vxlib` holds compiled function bodies and no source. Compile the module from its source to audit it
+// LINKED: {{.*}}/pkg/evil.vxlib: the audit cannot read the code in this `.vxlib`. A `.vxlib` holds compiled function bodies and no source. Compile the module from its source to audit it

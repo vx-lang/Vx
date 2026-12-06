@@ -23,7 +23,7 @@
 // The arithmetic is checked in the order it has to happen, because the ORDER is
 // the claim:
 //
-//   trip  = ub - lb
+//   trip  = max(ub - lb, 0)
 //   chunk = (trip + workers - 1) / workers     -- rounded UP
 //   start = min(id * chunk, trip)              -- clamped
 //   end   = min((id + 1) * chunk, trip)
@@ -40,6 +40,9 @@
 // is 0 and end is trip, so the loop is exactly the serial one. That is why this
 // change alters no results while the runtime still answers "1 worker", which
 // the backend tests in tests/backend/pass confirm by running programs.
+//
+// The arithmetic is in i64, so `trip + workers - 1` cannot overflow the i32 of
+// the loop. Only the two new ends are narrowed back to i32.
 //
 // The two stores keep their markers after the rewrite, which is what the last
 // two checks pin. A rewrite that moved the start and left the bound alone would
@@ -59,25 +62,28 @@
 // FLAT: func.func @vx_npu_kernel_0(%arg0: memref<4x8xf32>) attributes {llvm.emit_c_interface}
 // AST: func.func @vx_npu_kernel_0(%arg0: memref<?x?xf32>) attributes {llvm.emit_c_interface}
 
-// Both queries are asked, and narrowed to the induction variable's width.
-// CHECK: %[[IDW:.*]] = call @vx_host_worker_id() : () -> i64
-// CHECK: %[[ID:.*]] = arith.trunci %[[IDW]] : i64 to i32
-// CHECK: %[[CNTW:.*]] = call @vx_host_worker_count() : () -> i64
-// CHECK: %[[CNT:.*]] = arith.trunci %[[CNTW]] : i64 to i32
+// Both queries are asked, and both ends of the loop are widened to i64.
+// CHECK: %[[ID:.*]] = call @vx_host_worker_id() : () -> i64
+// CHECK: %[[CNT:.*]] = call @vx_host_worker_count() : () -> i64
+// CHECK: %[[LBW:.*]] = arith.extsi %c0_i32 : i32 to i64
+// CHECK: %[[UBW:.*]] = arith.extsi %c4_i32 : i32 to i64
 
-// trip = ub - lb, then chunk = (trip + count - 1) / count. The divide takes the
-// SUM, which is what makes it round up.
-// CHECK: %[[TRIP:.*]] = arith.subi %c4_i32, %c0_i32 : i32
-// CHECK: %[[CM1:.*]] = arith.subi %[[CNT]], %{{.*}} : i32
-// CHECK: %[[NUM:.*]] = arith.addi %[[TRIP]], %[[CM1]] : i32
-// CHECK: %[[CHUNK:.*]] = arith.divsi %[[NUM]], %[[CNT]] : i32
+// trip = max(ub - lb, 0), then chunk = (trip + count - 1) / count. The divide
+// takes the SUM, which is what makes it round up.
+// CHECK: %[[DIFF:.*]] = arith.subi %[[UBW]], %[[LBW]] : i64
+// CHECK: %[[TRIP:.*]] = arith.maxsi %[[DIFF]], %{{.*}} : i64
+// CHECK: %[[CM1:.*]] = arith.subi %[[CNT]], %{{.*}} : i64
+// CHECK: %[[NUM:.*]] = arith.addi %[[TRIP]], %[[CM1]] : i64
+// CHECK: %[[CHUNK:.*]] = arith.divsi %[[NUM]], %[[CNT]] : i64
 
-// Both ends are clamped to the trip, against the SAME chunk.
-// CHECK: %[[SOFF:.*]] = arith.muli %[[ID]], %[[CHUNK]] : i32
-// CHECK: %[[IDP1:.*]] = arith.addi %[[ID]], %{{.*}} : i32
-// CHECK: %[[EOFF:.*]] = arith.muli %[[IDP1]], %[[CHUNK]] : i32
-// CHECK: %[[SCL:.*]] = arith.minsi %[[SOFF]], %[[TRIP]] : i32
-// CHECK: %[[ECL:.*]] = arith.minsi %[[EOFF]], %[[TRIP]] : i32
+// Both ends are clamped to the trip, against the SAME chunk, and narrowed.
+// CHECK: %[[SOFF:.*]] = arith.muli %[[ID]], %[[CHUNK]] : i64
+// CHECK: %[[IDP1:.*]] = arith.addi %[[ID]], %{{.*}} : i64
+// CHECK: %[[EOFF:.*]] = arith.muli %[[IDP1]], %[[CHUNK]] : i64
+// CHECK: %[[SCLW:.*]] = arith.minsi %[[SOFF]], %[[TRIP]] : i64
+// CHECK: %[[SCL:.*]] = arith.trunci %[[SCLW]] : i64 to i32
+// CHECK: %[[ECLW:.*]] = arith.minsi %[[EOFF]], %[[TRIP]] : i64
+// CHECK: %[[ECL:.*]] = arith.trunci %[[ECLW]] : i64 to i32
 
 // Both ends move, and each lands on the store that carries its own marker.
 // CHECK: %[[LB:.*]] = arith.addi %c0_i32, %[[SCL]] : i32

@@ -5,8 +5,44 @@
   <link href="https://vxlang.org/blog/feed.xml" rel="self"/>
   <link href="https://vxlang.org/blog/"/>
   <id>https://vxlang.org/blog/</id>
-  <updated>2026-11-20T18:00:00Z</updated>
+  <updated>2026-12-03T18:00:00Z</updated>
   <author><name>Aditya Kumar</name></author>
+
+  <entry>
+    <title>Supply-chain safety in the compiler</title>
+    <link href="https://vxlang.org/blog/supply-chain-safety-in-the-compiler.html"/>
+    <id>https://vxlang.org/blog/supply-chain-safety-in-the-compiler.html</id>
+    <updated>2026-12-03T18:00:00Z</updated>
+    <author><name>Aditya Kumar</name></author>
+    <summary>Adding a third-party package in C++, Rust, Go or Python hands that package power at run time, and in C++, Rust and Python at build time too. Build scripts and procedural macros run native code on your machine during compilation, and at run time even safe Rust with #[forbid(unsafe_code)] can read environment secrets, open files, connect sockets, and start child processes. Vx closes both paths inside the compiler. Token macros keep their own file's privileges (#4214), and comptime runs inside vxc's interpreter with no files, network, environment variables, or C calls. At run time, only main receives Root, and std::fs narrows a file capability to one Folder (opened with openat and O_NOFOLLOW) or one single-use PendingFile (#4156). From the command line, vxc --no-trusted-code NAME refuses unsafe, extern, unproved mlir!, extern impl, unsafe impl, and exported extern fn preconditions (#4151) in package NAME, while vxc --audit prints every trusted line in a program. The last section lists what remains open: ambient print!, clocks and CPU loops, lockfiles, and bugs inside core and std.</summary>
+  </entry>
+
+  <entry>
+    <title>A SPIR-V backend for Intel GPUs</title>
+    <link href="https://vxlang.org/blog/a-spirv-backend-for-intel-gpus.html"/>
+    <id>https://vxlang.org/blog/a-spirv-backend-for-intel-gpus.html</id>
+    <updated>2026-12-02T18:00:00Z</updated>
+    <author><name>Aditya Kumar</name></author>
+    <summary>Vx now compiles GPU kernels for arch: spirv64 to binary SPIR-V device images and runs them on Intel GPUs. The dispatch library loads each image through Level Zero and sends matrix products to oneMKL on a SYCL queue, sharing one context and device. Violet White built almost all of this backend as Vx's first community target: the Intel Arc A770 machine file, the address-space and dtypes checks, the length-prefixed binary payload, the SPIR-V compiler pipeline and tensor argument flattener, the Level Zero and SYCL runtime dispatch library, and the Arc A770 conformance suite. Together with the follow-up passes, Vx now runs block, subgroup and lane loops, Workgroup shared tiles, atomics, helper calls, bf16, fp8, fp4, 4-bit integers, OpenCL math functions and assert on SPIR-V. Along the way we hit five problems, including atomic loads lowered to plain loads, dirty upper bits in 4-bit and 3-bit integers, and a static map that gave later kernels duplicate SPIR-V ids. Every SPIR-V test program also runs on a plain CPU through PoCL.</summary>
+  </entry>
+
+  <entry>
+    <title>Why Vx is easier to read than C++ and Rust</title>
+    <link href="https://vxlang.org/blog/why-vx-is-easier-to-read-than-cpp-and-rust.html"/>
+    <id>https://vxlang.org/blog/why-vx-is-easier-to-read-than-cpp-and-rust.html</id>
+    <updated>2026-11-27T18:00:00Z</updated>
+    <author><name>Aditya Kumar</name></author>
+    <summary>Vx keeps the parts of C++ and Rust that read well: types after names, trait bounds, and macros that match tokens. It leaves out the turbofish, async functions, lifetime markers, the constraint strings of inline assembly, #[cfg] attributes and the C preprocessor. Parallel code is a loop with across blocks and across lanes, and requires and ensures say what a function needs and gives, which z3 proves at compile time. Each section shows the same code in C++, Rust and Vx, and the last section says what each choice costs.</summary>
+  </entry>
+
+  <entry>
+    <title>How main got its parameters</title>
+    <link href="https://vxlang.org/blog/how-main-got-its-parameters.html"/>
+    <id>https://vxlang.org/blog/how-main-got-its-parameters.html</id>
+    <updated>2026-11-25T18:00:00Z</updated>
+    <author><name>Aditya Kumar</name></author>
+    <summary>In Vx, main is where a program gets its rights to use the operating system. A library can open a file only when its caller gives it the right to, and at the start only main has the rights. In six months, main went from returning any type, to returning an i32 exit code, to main(root : Root), and then to main(root : Root, args : Vec&lt;String&gt;). For two months the code generator ignored the return of main, and a test passed because its loop body never ran. C, C++, Rust, Go and Java give every function the rights of the process. Zig 0.16 moved the command line from globals into a parameter of main, and Pony and Austral pass a root capability. PwnKit shows that the caller of a program chooses every word of argv, the first one too. A review of root.args found four problems, and the words became a second parameter of main. An argument that is not UTF-8 now stops the program before main runs, as Rust's std::env::args does. The post says what that costs on Linux, Windows and WASI.</summary>
+  </entry>
 
   <entry>
     <title>Let Vx handle Lean proofs for you</title>

@@ -1,0 +1,59 @@
+//===- vx_solver.vx - Vx Compiler ------------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The library that vxc loads to answer SMT queries with std::algo::smt, unless VX_SOLVER is `z3`.
+// scripts/build_solver_library.sh builds it beside vxc, and src/hir/vx_solver.rs loads it. Each
+// function is `extern`, so the library exports it with the C calling convention.
+//===----------------------------------------------------------------------===//
+
+import core::convert;
+import std::algo::smt;
+import std::box;
+import std::string;
+import std::vec;
+
+// A session, and the text of the answers of its last commands.
+struct Handle {
+  session : Session,
+  out : Vec<u8>,
+}
+
+/// A new session with no names and no assertions. `vx_solver_free` frees it.
+extern fn vx_solver_new() -> *mut Handle {
+  let h = Box<Handle>::new(Handle {
+    session : Session::new(),
+    out : Vec<u8>::new()
+  });
+  return h.into_raw();
+}
+
+/// Runs the `len` bytes of SMT-LIB commands at `text` in session `h`. Returns the number of bytes
+/// of the answers, which start at `vx_solver_output(h)`.
+extern fn vx_solver_run(h : *mut Handle, text : *const u8, len : i64) -> i64 {
+  let handle = unsafe { &mut *h };
+  // The commands go straight into the buffer that the session reads.
+  let input = handle.session.input();
+  input.clear();
+  if len > 0i64 {
+    let _copied = unsafe { input.extend_from_raw(text, len as i32) };
+  }
+  handle.out.clear();
+  handle.session.run_input(&mut handle.out);
+  return i64::from(handle.out.len());
+}
+
+/// The answers of the last `vx_solver_run` of session `h`. They stay until the next call with
+/// `h`.
+extern fn vx_solver_output(h : *mut Handle) -> *const u8 {
+  let handle = unsafe { &*h };
+  return handle.out.as_mut_ptr() as *const u8;
+}
+
+/// Frees session `h`, which `vx_solver_new` gave.
+extern fn vx_solver_free(h : *mut Handle) -> void {
+  let _handle = unsafe { Box<Handle>::from_raw(h) };
+}
