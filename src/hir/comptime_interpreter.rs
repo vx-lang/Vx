@@ -25,12 +25,21 @@ use crate::syntax::*;
 // in both profiles rather than making a valid program overflow only for a debug compiler.
 const COMPTIME_RECURSION_STACK_SIZE: usize = 64 * 1024 * 1024;
 
+thread_local! {
+    /// The calls that the block on this worker made so far, on every path that it tried. Both
+    /// paths of an `if` start from a copy of the interpreter. A count in the interpreter would
+    /// give each path the whole limit again.
+    static CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// The result of interpreting one `comptime` block.
 #[derive(Clone, PartialEq)]
 pub(crate) struct ComptimeObservation {
     pub outcome: ComptimeEvalOutcome,
     pub escaping_write: Option<Symbol>,
     pub call_depth_exceeded: bool,
+    /// Whether the block made more calls than `MAX_COMPTIME_CALLS`.
+    pub call_limit_reached: bool,
     pub check_problems: Vec<ComptimeCheckProblem>,
     /// The loop that was running when the block used its whole loop budget.
     pub loop_limit_reached_at: Option<Span>,
@@ -203,6 +212,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
                     outcome: ComptimeEvalOutcome::refusal(),
                     escaping_write: None,
                     call_depth_exceeded: false,
+                    call_limit_reached: false,
                     check_problems: Vec::new(),
                     loop_limit_reached_at: None,
                 },
@@ -215,6 +225,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
         stmts: &[Statement],
         tail: Option<&Expr>,
     ) -> ComptimeObservation {
+        CALLS.set(0);
         let mut outcome = self.block_with_tail(stmts, tail);
         // A pointer cannot outlive the block, but the text it points at can, as a constant.
         // A pointer whose bytes have no NUL stays a pointer, which has no constant form.
@@ -227,6 +238,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
             outcome,
             escaping_write: self.context.escaping_write().cloned(),
             call_depth_exceeded: self.context.call_depth_exceeded(),
+            call_limit_reached: CALLS.get() > crate::hir::check_state::MAX_COMPTIME_CALLS,
             check_problems: self.context.check_problems().to_vec(),
             loop_limit_reached_at: self.context.loop_limit_reached_at(),
         }
@@ -1171,7 +1183,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
             .or_else(|| lhs.value.ty.clone())
             .or_else(|| rhs.value.ty.clone());
         let operand_ty = ty.as_ref();
-        let range = operand_ty.and_then(Self::integer_range);
+        let range = operand_ty.and_then(Self::arithmetic_range);
         if matches!(op, BinaryOp::Div | BinaryOp::Rem)
             && !operand_ty.is_some_and(|ty| ty.is_float())
         {
@@ -1233,7 +1245,8 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
         }
     }
 
-    /// The values an integer type holds, or `None` for a type that is not an integer.
+    /// The values an integer type holds, or `None` for a type that is not an integer. A 256-bit
+    /// type has `None` too, because an `i128` cannot hold its range.
     pub(crate) fn integer_range(ty: &ElementType) -> Option<(i128, i128)> {
         use ElementType::*;
         let bits = match ty {
@@ -1252,6 +1265,18 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
         } else {
             (0, (1i128 << bits) - 1)
         })
+    }
+
+    /// The range that [`Self::integer_op`] works in for the type `ty`. It is the range of the type,
+    /// and for a 256-bit type the part of it that an `i128` holds. A value here is an `i64`, so
+    /// the result of one operation fits an `i128`, and a result in this part is exact in 256 bits
+    /// too. A result outside it has no value.
+    pub(crate) fn arithmetic_range(ty: &ElementType) -> Option<(i128, i128)> {
+        match ty {
+            ElementType::I256 => Some((i128::MIN, i128::MAX)),
+            ElementType::U256 => Some((0, i128::MAX)),
+            _ => Self::integer_range(ty),
+        }
     }
 
     /// `a op b` for integers of the type whose values are `min..=max`. A result outside the
@@ -1507,6 +1532,10 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
             || (!writebacks.is_empty() && writebacks.len() != args.len())
             || mutable_reference_params.len() != function.params.len()
         {
+            return self.unsupported_after(args);
+        }
+        CALLS.set(CALLS.get() + 1);
+        if CALLS.get() > crate::hir::check_state::MAX_COMPTIME_CALLS {
             return self.unsupported_after(args);
         }
         if !self.context.push_call() {
@@ -2547,7 +2576,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
                 outcome.value.concrete = match (&inner.value.concrete, &op.op) {
                     (Some(Value::Bool(value)), UnaryOp::Not) => Some(Value::Bool(!value)),
                     (Some(Value::Int(value)), UnaryOp::Neg) => {
-                        let range = inner.value.ty.as_ref().and_then(Self::integer_range);
+                        let range = inner.value.ty.as_ref().and_then(Self::arithmetic_range);
                         Self::integer_op(0, *value, &BinaryOp::Sub, range.unwrap_or(I64_RANGE))
                             .map(Value::Int)
                     }

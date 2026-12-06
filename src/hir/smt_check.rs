@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use num_bigint::BigInt;
 use num_integer::Integer;
 use num_traits::{One, Signed, Zero};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::hir::farkas;
 use crate::hir::lrat;
@@ -822,9 +822,10 @@ impl Query {
             self.conjuncts(a, &mut conjuncts);
         }
         let mut fixed: Vec<Option<Vec<i32>>> = vec![None; self.names.len()];
+        let mut defs: Vec<Option<usize>> = vec![None; self.names.len()];
         let fixes: Vec<bool> = conjuncts
             .iter()
-            .map(|&c| self.try_fix(c, &mut fixed))
+            .map(|&c| self.try_fix(c, &mut fixed) || self.try_define(c, &mut defs))
             .collect();
         let mut b = Blaster {
             clauses: vec![vec![TRUE]],
@@ -833,6 +834,7 @@ impl Query {
             xors: FxHashMap::default(),
             memo: vec![None; self.terms.len()],
             fixed,
+            defs,
             name_var: vec![None; self.names.len()],
             sums: vec![None; self.terms.len()],
             lia: Vec::new(),
@@ -906,6 +908,48 @@ impl Query {
         }
         fixed[name] = Some(value);
         true
+    }
+
+    /// Whether conjunct `t` defines an Int name, by the rules at the top of stdlib/std/algo/smt.vx:
+    /// `(= x t)` or `(= t x)`, `x` first, with a name `x` that has no definition yet, and a term `t`
+    /// that does not mention `x`, also through the definitions of the names in `t`.
+    fn try_define(&self, t: usize, defs: &mut [Option<usize>]) -> bool {
+        let term = &self.terms[t];
+        if term.op != Op::Eq || self.width(term.args[0]) != INT {
+            return false;
+        }
+        let (a, b) = (term.args[0], term.args[1]);
+        self.define(a, b, defs) || self.define(b, a, defs)
+    }
+
+    /// Defines the name of term `name` as the term `t`, when it has no definition yet and `t` does
+    /// not mention it.
+    fn define(&self, name: usize, t: usize, defs: &mut [Option<usize>]) -> bool {
+        let Op::Name(n) = self.terms[name].op else {
+            return false;
+        };
+        if defs[n].is_some() || self.mentions(t, n, defs) {
+            return false;
+        }
+        defs[n] = Some(t);
+        true
+    }
+
+    /// Whether term `t` mentions the name `n`, also through the definitions `defs`.
+    fn mentions(&self, t: usize, n: usize, defs: &[Option<usize>]) -> bool {
+        let mut seen = FxHashSet::default();
+        let mut stack = vec![t];
+        while let Some(u) = stack.pop() {
+            if !seen.insert(u) {
+                continue;
+            }
+            match self.terms[u].op {
+                Op::Name(m) if m == n => return true,
+                Op::Name(m) => stack.extend(defs[m]),
+                _ => stack.extend(&self.terms[u].args),
+            }
+        }
+        false
     }
 
     /// Whether each assertion holds with the values `model`. Each name of the assertions needs a
@@ -1138,6 +1182,8 @@ struct Blaster {
     fixed: Vec<Option<Vec<i32>>>,
     /// The variable of the simplex of each Int name, once the translation meets it.
     name_var: Vec<Option<usize>>,
+    /// The term that defines each Int name, or None. A defined name has the sum of its term.
+    defs: Vec<Option<usize>>,
     /// The sum of each Int term, once the translation meets it.
     sums: Vec<Option<Sum>>,
     /// The variables of the simplex, from 0: None for an integer variable, else the terms of a
@@ -1366,17 +1412,15 @@ impl Blaster {
                 terms: Vec::new(),
                 constant: c.clone(),
             },
-            Op::Name(i) => {
-                let v = match self.name_var[*i] {
-                    Some(v) => v,
-                    None => {
-                        let v = self.new_int_var();
-                        self.name_var[*i] = Some(v);
-                        v
-                    }
-                };
-                var_sum(v)
-            }
+            Op::Name(i) => match (self.defs[*i], self.name_var[*i]) {
+                (Some(d), _) => self.linear(q, d),
+                (None, Some(v)) => var_sum(v),
+                (None, None) => {
+                    let v = self.new_int_var();
+                    self.name_var[*i] = Some(v);
+                    var_sum(v)
+                }
+            },
             Op::Add => {
                 let a = self.linear(q, term.args[0]);
                 let b = self.linear(q, term.args[1]);
@@ -2720,6 +2764,31 @@ mod tests {
 28 -12 0 27 9 0
 29 0 22 25 28 21 0
 ";
+
+    #[test]
+    fn a_defined_name_gives_the_clauses_and_the_variables_of_its_term() {
+        let translate = |asserts: &str| {
+            let text = format!("(declare-const x Int)\n(declare-const y Int)\n{asserts}");
+            let b = Query::parse(&text).unwrap().translate();
+            (b.clauses, b.lia)
+        };
+        // `(= x (+ y 1))` defines `x`, so it adds no clause, and `x` has no variable.
+        assert_eq!(
+            translate("(assert (= x (+ y 1)))\n(assert (<= x 3))\n"),
+            translate("(assert (<= (+ y 1) 3))\n")
+        );
+        // `(= y (- x 1))` would define `y` with a term that mentions `y` through `x`, so it stays
+        // an assertion.
+        assert_eq!(
+            translate("(assert (= x (+ y 1)))\n(assert (= y (- x 1)))\n(assert (<= x 3))\n"),
+            translate("(assert (= y (- (+ y 1) 1)))\n(assert (<= (+ y 1) 3))\n")
+        );
+        // `(= (+ y 1) x)` defines `x` too. A second equality of `x` stays an assertion.
+        assert_eq!(
+            translate("(assert (= (+ y 1) x))\n(assert (= x (* 2 y)))\n(assert (<= x 3))\n"),
+            translate("(assert (= (+ y 1) (* 2 y)))\n(assert (<= (+ y 1) 3))\n")
+        );
+    }
 
     #[test]
     fn the_integer_clauses_follow_the_rules_of_std_algo_smt() {
