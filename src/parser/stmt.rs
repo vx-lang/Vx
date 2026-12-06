@@ -378,11 +378,16 @@ impl<'a> Parser<'a> {
                         &TokenType::Semicolon,
                         "Expected ';' after the fact of `assume`",
                     )?;
+                    // The expansion id of `assume`, so `--audit` finds the file that wrote it.
+                    let at = Span {
+                        expansion: token.expansion,
+                        ..token_span
+                    };
                     let call = Expr::FunctionCall(FunctionCallExpr::new(
                         crate::syntax::stmt::ASSUME.into(),
                         None,
                         vec![fact],
-                        token_span,
+                        at,
                     ));
                     return Ok(Statement::ExprStmt(ExprStmtStmt::new(
                         call, true, token_span,

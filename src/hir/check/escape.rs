@@ -1114,6 +1114,8 @@ impl<'a> TypeChecker<'a> {
             };
             match expr {
                 Expr::Identifier(id) => found.push(id.name.clone()),
+                // `f as || -> i64` is `f`, with the type written out.
+                Expr::AsCast(c) => add(&c.expr, found),
                 Expr::If(i) => {
                     add_block(&i.then_block);
                     add_block(i.else_block.as_deref().unwrap_or_default());

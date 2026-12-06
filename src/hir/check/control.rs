@@ -114,6 +114,10 @@ impl<'a> TypeChecker<'a> {
             self.report_comptime_depth_exceeded(&span);
             return ComptimeFold::Refused;
         }
+        if interpretation.call_limit_reached {
+            self.report_comptime_call_limit(&span);
+            return ComptimeFold::Refused;
+        }
         if let Some(loop_span) = interpretation.loop_limit_reached_at {
             self.report_comptime_loop_limit(&loop_span);
             return ComptimeFold::Refused;
@@ -261,6 +265,23 @@ impl<'a> TypeChecker<'a> {
                 "compile-time evaluation ran more than {} loop iterations and was stopped. A \
                  loop whose end condition is never reached is the usual cause.",
                 crate::hir::check_state::MAX_LOOP_STEPS
+            ),
+            Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
+        );
+    }
+
+    /// E8017, for a block or an assert that made more calls than the limit.
+    pub(crate) fn report_comptime_call_limit(&mut self, span: &Span) {
+        if self.speculating || self.consteval.closure_body_depth > 0 {
+            return;
+        }
+        self.errors.error_with_code(
+            crate::diagnostic::DiagnosticCode::E8017,
+            format!(
+                "compile-time evaluation made more than {} calls here, so the compiler \
+                 stopped it. Usually a function calls itself two or more times, so its calls \
+                 grow at each level.",
+                crate::hir::check_state::MAX_COMPTIME_CALLS
             ),
             Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
         );

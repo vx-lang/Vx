@@ -14,7 +14,7 @@
 // An `mlir!` block names one MLIR type, so the macros below write an `impl` for each count of
 // lanes and each element type. `sum`, `any`, `all`, `to_bitmask`, `reverse`, `lookup` and
 // `lookup_or_zero` use the `vector`, `llvm` and `vx` dialects, which the checker does not verify, so
-// each one is in an `unsafe` block. Each gives a value for each input. `core::slice` reads a vector from a `Slice`, and
+// each one is in an `unsafe` block. So is the shift in `rsqrt_approx`. Each gives a value for each input. `core::slice` reads a vector from a `Slice`, and
 // `std::vec` from a `Vec`.
 
 macro_rules stamp_float_vector {
@@ -70,6 +70,80 @@ macro_rules stamp_float_vector {
             %z = arith.constant -0.0 : $t
             %r = vector.reduction <add>, %a, %z fastmath<reassoc> : vector<$n x $t> into $t
             macro.yield %r : $t
+          }
+        };
+      }
+    }
+  };
+}
+
+// `$i` is the MLIR integer type as wide as `$t`. `$magic` gives the first guess of `1 / sqrt(x)`
+// from the bits of `x`. `$least` and `$largest` are the bits of the smallest positive normal value
+// and of the largest finite value.
+macro_rules stamp_rsqrt_approx {
+  ($n : expr , $t : ident , $i : ident , $magic : expr , $least : expr , $largest : expr) => {
+    impl <$n x $t> {
+      /// An approximation of `1 / sqrt` of each lane. The relative error is below 3e-12 for
+      /// `f64` lanes and below 1e-7 for `f32` lanes. Each target gives the same bits, because
+      /// each step rounds the same way on every target. Many independent calls run faster than
+      /// `sqrt` and a division. A chain of calls, where each call needs the last result, can run
+      /// slower. A lane that is 0, subnormal, negative, infinite or NaN gets `1 / x.sqrt()`.
+      pub fn rsqrt_approx(self : <$n x $t>) -> <$n x $t> {
+        let y = self.rsqrt_two_steps();
+        let normal = self >= self.least_normal();
+        let finite = self <= self.largest_finite();
+        if normal.all() && finite.all() {
+          return y;
+        }
+        let one : $t = 1.0;
+        let exact : <$n x $t> = splat(one) / self.sqrt();
+        return normal.select(finite.select(y, exact), exact);
+      }
+
+      // A vector type has no static methods, so these two take a `self` they do not read.
+      // Each lane is the smallest positive normal value.
+      fn least_normal(self : <$n x $t>) -> <$n x $t> {
+        return mlir!( inputs : (), returns : <$n x $t>, dialects : ["arith"]) {
+          %r = arith.constant dense<$least> : vector<$n x $t>
+          macro.yield %r : vector<$n x $t>
+        };
+      }
+
+      // Each lane is the largest finite value.
+      fn largest_finite(self : <$n x $t>) -> <$n x $t> {
+        return mlir!( inputs : (), returns : <$n x $t>, dialects : ["arith"]) {
+          %r = arith.constant dense<$largest> : vector<$n x $t>
+          macro.yield %r : vector<$n x $t>
+        };
+      }
+
+      // The first guess comes from the bits, with a relative error of up to 3.5%. Each of the
+      // two steps `y + y * e * (1 / 2 + 3 * e / 8)`, with `e = 1 - x * y * y`, cubes the error.
+      fn rsqrt_two_steps(self : <$n x $t>) -> <$n x $t> {
+        return unsafe {
+          mlir!( inputs : (%x = self : vector<$n x $t>), returns : <$n x $t>, dialects : ["arith", "math"]) {
+            %one_bit = arith.constant dense<1> : vector<$n x $i>
+            %magic = arith.constant dense<$magic> : vector<$n x $i>
+            %one = arith.constant dense<1.0> : vector<$n x $t>
+            %half = arith.constant dense<0.5> : vector<$n x $t>
+            %three_eighths = arith.constant dense<0.375> : vector<$n x $t>
+            %b = arith.bitcast %x : vector<$n x $t> to vector<$n x $i>
+            %h = arith.shrui %b, %one_bit : vector<$n x $i>
+            %g = arith.subi %magic, %h : vector<$n x $i>
+            %y0 = arith.bitcast %g : vector<$n x $i> to vector<$n x $t>
+            %xy0 = arith.mulf %x, %y0 : vector<$n x $t>
+            %nxy0 = arith.negf %xy0 : vector<$n x $t>
+            %e0 = math.fma %nxy0, %y0, %one : vector<$n x $t>
+            %q0 = math.fma %e0, %three_eighths, %half : vector<$n x $t>
+            %ye0 = arith.mulf %y0, %e0 : vector<$n x $t>
+            %y1 = math.fma %ye0, %q0, %y0 : vector<$n x $t>
+            %xy1 = arith.mulf %x, %y1 : vector<$n x $t>
+            %nxy1 = arith.negf %xy1 : vector<$n x $t>
+            %e1 = math.fma %nxy1, %y1, %one : vector<$n x $t>
+            %q1 = math.fma %e1, %three_eighths, %half : vector<$n x $t>
+            %ye1 = arith.mulf %y1, %e1 : vector<$n x $t>
+            %y2 = math.fma %ye1, %q1, %y1 : vector<$n x $t>
+            macro.yield %y2 : vector<$n x $t>
           }
         };
       }
@@ -211,6 +285,14 @@ stamp_float_vector!(8, f64);
 stamp_float_vector!(4, f32);
 stamp_float_vector!(8, f32);
 stamp_float_vector!(16, f32);
+
+// The first guesses: 0x5FE6EB50C7B537A9 for f64 and 0x5F375A86 for f32.
+stamp_rsqrt_approx!(2, f64, i64, 6910469410427058089, 0x0010000000000000, 0x7FEFFFFFFFFFFFFF);
+stamp_rsqrt_approx!(4, f64, i64, 6910469410427058089, 0x0010000000000000, 0x7FEFFFFFFFFFFFFF);
+stamp_rsqrt_approx!(8, f64, i64, 6910469410427058089, 0x0010000000000000, 0x7FEFFFFFFFFFFFFF);
+stamp_rsqrt_approx!(4, f32, i32, 1597463174, 0x00800000, 0x7F7FFFFF);
+stamp_rsqrt_approx!(8, f32, i32, 1597463174, 0x00800000, 0x7F7FFFFF);
+stamp_rsqrt_approx!(16, f32, i32, 1597463174, 0x00800000, 0x7F7FFFFF);
 
 stamp_lanes!(2, f64, f64);
 stamp_lanes!(4, f64, f64);

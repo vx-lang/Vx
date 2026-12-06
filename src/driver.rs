@@ -336,8 +336,10 @@ fn parse_package(arg: &str) -> Result<(String, PathBuf), String> {
     if !is_name {
         return Err(format!("`{name}` is not a package name"));
     }
-    if name == "std" {
-        return Err("`std` is the standard library and cannot be a package".to_string());
+    if name == "std" || name == "core" {
+        return Err(format!(
+            "`{name}` is part of the standard library and cannot be a package"
+        ));
     }
     if !Path::new(dir).is_dir() {
         return Err(format!("`{dir}` is not a directory"));
@@ -775,12 +777,11 @@ impl CompilerDriver {
         // message.
         let mut programs = crate::intern_mode::timed("parse", || loader.load_all(&roots, sched))
             .map_err(|e| format!("Frontend failed to load '{}': {}", filename, e))?;
-        let mut auto: Vec<(crate::symbol::Symbol, Vec<u8>)> =
-            std::mem::take(&mut loader.loaded_interfaces)
-                .into_iter()
-                .collect();
+        let mut auto: Vec<_> = std::mem::take(&mut loader.loaded_interfaces)
+            .into_iter()
+            .collect();
         auto.sort_by(|a, b| a.0.cmp(&b.0));
-        let auto_interfaces: Vec<Vec<u8>> = auto.into_iter().map(|(_, b)| b).collect();
+        let auto_interfaces: Vec<Vec<u8>> = auto.into_iter().map(|(_, i)| i.bytes).collect();
         if self.options.host.as_deref() == Some("default") {
             programs.push(Self::native_host_program());
         }
@@ -844,15 +845,20 @@ impl CompilerDriver {
         // per-compilation by `GlobalAstEnv`, so there is no process-global state to reset --
         // declarations cannot leak between compilations by construction.
         let (mut program_arr, auto_interfaces) = self.load_and_expand(filename)?;
+        let interface_files: Vec<_> = (auto_interfaces.iter())
+            .map(|(module, i)| (module.clone(), i.path.clone()))
+            .collect();
         crate::hir::check::audit::mark_refused_packages(
             &mut program_arr,
             &self.options.no_trusted_code,
             &self.options.packages,
         )?;
-        let refused: Vec<_> = program_arr
-            .iter()
-            .flat_map(crate::hir::check::audit::refused_trusted_code)
-            .collect();
+        let mut refused = crate::hir::check::audit::refused_trusted_code(&program_arr);
+        refused.extend(crate::hir::check::audit::refused_interfaces(
+            &interface_files,
+            &self.options.no_trusted_code,
+            &self.options.packages,
+        ));
         if !refused.is_empty() {
             for d in &refused {
                 eprintln!("{d}");
@@ -870,7 +876,8 @@ impl CompilerDriver {
 
         // Interfaces to merge into the registry: `.vxlib` imports auto-loaded above, plus an explicit
         // `--link-interface`. Both the frontend session and the flat codegen consume this set (#219).
-        let interfaces = self.all_interface_bytes(auto_interfaces)?;
+        let interfaces =
+            self.all_interface_bytes(auto_interfaces.into_iter().map(|(_, i)| i.bytes).collect())?;
 
         let (mut main_ast, mut other_asts) =
             self.prepare_semantic_analysis(&mut program_arr, filename)?;
@@ -891,6 +898,10 @@ impl CompilerDriver {
             return Ok(());
         }
         if self.options.action == Action::Audit {
+            let linked = self.options.link_interface.iter().cloned();
+            for file in interface_files.into_iter().map(|(_, f)| f).chain(linked) {
+                println!("{}", crate::hir::check::audit::not_audited(&file));
+            }
             return Ok(());
         }
 
@@ -917,13 +928,19 @@ impl CompilerDriver {
         loader
     }
 
-    /// Load + macro-expand the entry module and its imports. Returns the parsed modules plus the
-    /// serialized interface bytes of any import that resolved to a precompiled `.vxlib` (#219) — those
-    /// modules are never parsed; their interfaces are merged into the registry instead.
+    /// Load + macro-expand the entry module and its imports. Returns the parsed modules plus each
+    /// import that resolved to a precompiled `.vxlib`, with its module name. The loader never
+    /// parses those modules. The driver merges their interfaces into the registry.
     fn load_and_expand(
         &self,
         filename: &str,
-    ) -> Result<(Vec<crate::syntax::Program>, Vec<Vec<u8>>), String> {
+    ) -> Result<
+        (
+            Vec<crate::syntax::Program>,
+            crate::module_loader::InterfaceFiles,
+        ),
+        String,
+    > {
         let mut loader = self.module_loader();
         // The machine model loads first, so its declarations are in the unit before the program's
         // own module. It is a peer module, not an import: the program never names it, which is the
@@ -957,12 +974,10 @@ impl CompilerDriver {
         // Sorted by module name: `merge_from` is order-independent since #291, but a deterministic
         // merge order additionally keeps diagnostics and artifacts byte-stable across runs (the
         // `HashMap` iteration order here used to decide name collisions by coin flip).
-        let mut auto: Vec<(crate::symbol::Symbol, Vec<u8>)> =
-            std::mem::take(&mut loader.loaded_interfaces)
-                .into_iter()
-                .collect();
-        auto.sort_by(|a, b| a.0.cmp(&b.0));
-        let auto_interfaces: Vec<Vec<u8>> = auto.into_iter().map(|(_, b)| b).collect();
+        let mut auto_interfaces: Vec<_> = std::mem::take(&mut loader.loaded_interfaces)
+            .into_iter()
+            .collect();
+        auto_interfaces.sort_by(|a, b| a.0.cmp(&b.0));
         let mut program_arr = loader
             .into_programs()
             .map_err(|e| format!("Frontend failed to parse '{}': {}", filename, e))?;
@@ -1032,6 +1047,7 @@ impl CompilerDriver {
             transfer_impls: Vec::new(),
             macro_call_sites: Vec::new(),
             macro_homes: Vec::new(),
+            macro_written_at: Vec::new(),
             no_trusted_code: None,
             topologies: vec![crate::arch::TopologyDecl {
                 name: crate::symbol::Symbol::from("Host"),
@@ -1156,15 +1172,9 @@ impl CompilerDriver {
         let Some(path) = &self.options.link_interface else {
             return Ok(None);
         };
-        let buf = std::fs::read(path).map_err(|e| {
-            format!(
-                "Failed to read --link-interface '{}': {}",
-                path.display(),
-                e
-            )
-        })?;
-        let meta = crate::metadata::VxMetadata::load_from_buffer(&buf);
-        Ok(Some(meta.interface_data.to_vec()))
+        crate::metadata::read_interface_file(path)
+            .map(Some)
+            .map_err(|e| format!("--link-interface: {e}"))
     }
 
     fn prepare_semantic_analysis(
@@ -1242,6 +1252,7 @@ impl CompilerDriver {
             transfer_impls: Vec::new(),
             macro_call_sites: Vec::new(),
             macro_homes: Vec::new(),
+            macro_written_at: Vec::new(),
             no_trusted_code: None,
         })
     }
@@ -1301,15 +1312,16 @@ impl CompilerDriver {
         // The trusted code of each module, read before the check moves the body of each closure
         // into a function of its own. `--no-trusted-code` reads the modules at this point too.
         let trusted_code: Vec<_> = match self.options.action {
-            Action::Audit => std::iter::once(&*ast)
-                .chain(other_asts.values())
-                .flat_map(|p| {
-                    let library = crate::hir::check::audit::is_library(p);
-                    crate::hir::check::audit::trusted_code(p)
-                        .into_iter()
-                        .map(move |(kind, item)| (library, kind, item))
-                })
-                .collect(),
+            Action::Audit => {
+                use crate::hir::check::audit;
+                let programs = || std::iter::once(&*ast).chain(other_asts.values());
+                let modules = audit::modules(programs());
+                // Code is the library's when a module of the library wrote it.
+                programs()
+                    .flat_map(|p| audit::trusted_code(p, &modules))
+                    .map(|(kind, item, writer)| (audit::is_library(writer), kind, item))
+                    .collect()
+            }
             _ => Vec::new(),
         };
 
@@ -1330,7 +1342,7 @@ impl CompilerDriver {
         if checker
             .errors
             .iter()
-            .any(|d| d.code == Some(crate::diagnostic::DiagnosticCode::E3075))
+            .any(|d| d.code == Some(crate::diagnostic::DiagnosticCode::E3076))
         {
             for diag in checker.errors.iter() {
                 eprintln!("{}", diag);
@@ -1560,8 +1572,10 @@ impl CompilerDriver {
         if let Some(mut trusted) = checker.trusted.take() {
             use crate::hir::check::audit;
             let mut library = std::collections::BTreeMap::new();
-            for p in std::iter::once(&*ast).chain(other_asts.values()) {
-                trusted.extend(audit::trusted_declarations(p));
+            let programs = || std::iter::once(&*ast).chain(other_asts.values());
+            let modules = audit::modules(programs());
+            for p in programs() {
+                trusted.extend(audit::trusted_declarations(p, &modules));
             }
             for (in_library, kind, item) in trusted_code {
                 if in_library && !self.options.audit_library {
@@ -1916,7 +1930,8 @@ impl CompilerDriver {
                 // has no notion of.
                 if self.options.action == Action::EmitLlvm {
                     if let Some(arch) = host_arch.as_deref() {
-                        let Some((triple, datalayout)) = arch_triple_and_datalayout(arch) else {
+                        let Some((triple, datalayout, _, _)) = crate::arch::base_for_arch(arch)
+                        else {
                             // An architecture with no LLVM target is refused rather than
                             // defaulted to the native one. `applegpu` is the live example:
                             // real hardware, no backend, reached through a vendor library --
@@ -2391,7 +2406,13 @@ fn get_optimization_pipeline(
         // Before the lowerings, so that they reuse a program's own `malloc` and `free` rather
         // than declare a second one. See the pass.
         passes.push("vx-libc-externs-to-llvm".to_string());
+        // Before `convert-vx-to-standard`, so pattern folding does not truncate a wide
+        // `index_cast` into a constant before the pass checks it.
+        passes.push("vx-check-tensor-allocs".to_string());
         passes.push("convert-vx-to-standard".to_string());
+        // After the heap ops become calls of `malloc` and `free`, and before inlining, while each
+        // `drop` is still a call between `vx_cancel_off` and `vx_cancel_on`. See the pass.
+        passes.push("vx-remove-unseen-drop-scopes".to_string());
         // Before any optimization, so none can remove or move a division before it is checked.
         passes.push("vx-check-integer-division".to_string());
         // Before inlining, while each row of a tensor is still its own view.
@@ -2410,7 +2431,9 @@ fn get_optimization_pipeline(
         // Fusion and tiling run only where no two buffers can alias; see the pass. Only small
         // functions are inlined, so deeply nested calls do not multiply the code.
         // `vx-unroll-loops` unrolls only the loops with a constant trip count.
+        // `vx-inline-recursion` copies a small function into its calls to itself, as GCC does.
         passes.push("vx-inline".to_string());
+        passes.push("vx-inline-recursion".to_string());
         passes.push("canonicalize".to_string());
         passes.push("cse".to_string());
         passes.push(
@@ -2462,6 +2485,9 @@ fn get_optimization_pipeline(
         // program's `malloc` and `free` the `llvm.func` that finalize-memref-to-llvm reuses.
         // Keep in sync with the pipeline in src/codegen/mod.rs.
         passes.push("symbol-dce".to_string());
+        // Stops the program when a tensor's `malloc` gives null. After the buffer passes, so
+        // only what stays on the heap gets the check.
+        passes.push("vx-check-heap-allocs".to_string());
         passes.push("finalize-memref-to-llvm".to_string());
         passes.push(VECTOR_TO_LLVM.to_string());
         // A math op with no LLVM intrinsic becomes a libm call, declared as a `func.func`, so
@@ -2611,28 +2637,6 @@ pub fn translate_to_llvm_ir(
         ));
     }
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
-}
-
-/// The LLVM triple and data layout for a declared `arch:`.
-///
-/// Keyed on what a machine model declares rather than on a flag, so the module cannot be
-/// tagged with a target that disagrees with the machine it was admitted against (#342).
-///
-/// `None` for an architecture Vx does not emit code for. That is a real answer rather than a
-/// gap: `applegpu` names hardware reached through CoreML behind the plugin ABI, and a machine
-/// dispatched to rather than compiled for has no triple to give.
-fn arch_triple_and_datalayout(arch: &str) -> Option<(&'static str, &'static str)> {
-    match arch {
-        "x86_64" | "x86-64" | "x86" => Some((
-            "x86_64-unknown-linux-gnu",
-            "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128",
-        )),
-        "aarch64" | "arm64" => Some((
-            "aarch64-unknown-linux-gnu",
-            "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128",
-        )),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

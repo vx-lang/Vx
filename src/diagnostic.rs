@@ -197,6 +197,10 @@ pub enum DiagnosticCode {
     E1012,
     /// Invalid macro invocation syntax
     E1013,
+    /// Macro expansion went too far: macro calls nest more than 128 deep, each in the code that
+    /// the call before it wrote, or the macro calls of one file write more than 1,000,000 tokens.
+    /// A macro that calls itself with no end is the usual cause.
+    E1014,
 
     // --- Name Resolution Errors (E2xxx) ---
     /// Undefined variable
@@ -392,7 +396,7 @@ pub enum DiagnosticCode {
     /// An integer literal that does not fit its type, such as `300` for a `u8`. A `usize`
     /// holds 0 up to the largest `i64`. A literal with no suffix is at most an `i64`, unless the
     /// code around it gives it a type: write `0x8000_0000_0000_0000u64` for a `u64`. A literal
-    /// that needs more than 64 bits is not supported yet, unless its type is `i128` or `u128`.
+    /// that needs more than 64 bits needs a type that holds it, such as `u128` or `u256`.
     E3045,
     /// A `for` loop over a tensor that is not a variable or a flat array literal, such as one a
     /// function call returns, or a nested array literal. The loop reads the tensor by index, so
@@ -522,11 +526,15 @@ pub enum DiagnosticCode {
     /// does not know that for another pointer. For such a pointer, call `String::from_c_str` in
     /// `unsafe` code.
     E3074,
+    /// A C function, declared in an `extern` block, that takes or returns an `i256` or a `u256`.
+    /// C passes a 256-bit `_BitInt` in memory, but this compiler passes a 256-bit integer in
+    /// registers, so C would read a wrong value. Pass a pointer to the value.
+    E3075,
     /// A struct or an enum that holds itself by value, such as `struct Node { next: Node }` or
     /// `struct Node { next: Option<Node> }`. A value of it would hold another value of it, without
     /// end, so its size is infinite. The chain can go through other structs, enum variants and
     /// generic types. Hold the value through a pointer, for example `Box<Node>`.
-    E3075,
+    E3076,
 
     // --- Borrow/Ownership Errors (E4xxx) ---
     /// Use of moved or consumed linear variable
@@ -636,9 +644,12 @@ pub enum DiagnosticCode {
     E5002,
     /// Trusted code in a package that `vxc --no-trusted-code NAME` names: an `unsafe` block or
     /// `unsafe fn`, an `mlir!` block, an `extern` function, an `extern impl`, an `unsafe impl`, or
-    /// a `requires` of an `extern fn`, which a call from C does not prove. The program that uses
-    /// the package gives the flag, so a new version of the package cannot add trusted code
-    /// without an error. `vxc --audit` lists the trusted code of a program.
+    /// a `requires` of an `extern fn`, which a call from C does not prove. Code that a macro of the
+    /// package writes into another file is in the package too. So is code that a macro of another
+    /// package writes into a file of the package. A `.vxlib` file of the package is an error too,
+    /// because vxc cannot check the compiled code in it. The program that uses the package gives
+    /// the flag, so a new version of the package cannot add trusted code without an error.
+    /// `vxc --audit` lists the trusted code of a program.
     E5003,
     /// A call of `main`, or `main` used as a value. Only the runtime starts `main`. A `main` that
     /// takes a `Root` makes the capabilities of the program, so a second start would give them to
@@ -950,6 +961,10 @@ pub enum DiagnosticCode {
     /// and gives only numbers. Any other block goes in `unsafe { }`, because the compiler does not
     /// verify what its operations do.
     E8016,
+    /// A `comptime` block, or an assert that the compiler runs while compiling, that makes more
+    /// than 200,000 calls in all, on every path that it tries. A function that calls itself two or
+    /// more times at each level is the usual cause.
+    E8017,
 }
 
 impl std::fmt::Display for DiagnosticCode {
