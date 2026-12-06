@@ -885,6 +885,11 @@ pub enum DiagnosticCode {
     /// and a call of a method does not check it. Write a parameter (`<D : Topology>`) or a
     /// topology such as `Topology::CPU`, on a function that is not a method.
     E6045,
+    /// An unsatisfied `where Reachable<A, B>` clause whose two sides are fixed topologies: the
+    /// cost graph has no transfer path from A's default memory to B's. The compiler checks such
+    /// a clause at the declaration, because no call can change its sides. Add a `transfer` edge
+    /// to the topology, or remove the clause.
+    E6046,
 
     // --- Tensor/Math Errors (E7xxx) ---
     /// Matmul dimension mismatch

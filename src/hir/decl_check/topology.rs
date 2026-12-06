@@ -606,12 +606,16 @@ impl TypeChecker<'_> {
                     let ma = self.transfer_cost_graph.default_memory_for(&a.topology);
                     let mb = self.transfer_cost_graph.default_memory_for(&b.topology);
                     if self.transfer_cost_graph.transfer_path(&ma, &mb).is_none() {
-                        self.errors.push(format!(
-                            "unsatisfied `{clause}` on '{}': no transfer path from {} to {}",
-                            f.name,
-                            a.topology.display_name(),
-                            b.topology.display_name()
-                        ));
+                        self.errors.error_with_code(
+                            crate::diagnostic::DiagnosticCode::E6046,
+                            format!(
+                                "unsatisfied `{clause}` on '{}': no transfer path from {} to {}",
+                                f.name,
+                                a.topology.display_name(),
+                                b.topology.display_name()
+                            ),
+                            None,
+                        );
                     }
                 }
             }
