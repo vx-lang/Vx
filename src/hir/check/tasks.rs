@@ -298,12 +298,14 @@ impl TypeChecker<'_> {
             return task;
         };
         match self.lookup(holder) {
-            Some((Type::Struct(name, _), _)) if name.starts_with("Closure_") => format!(
-                " The closure '{holder}' {} it, so it holds it until the last use of '{holder}'.",
-                if b.is_mut { "changes" } else { "reads" }
-            ),
-            _ => String::new(),
+            Some((Type::Struct(name, _), _)) if name.starts_with("Closure_") => {}
+            Some((Type::Closure(..), _)) => {}
+            _ => return String::new(),
         }
+        format!(
+            " The closure '{holder}' {} it, so it holds it until the last use of '{holder}'.",
+            if b.is_mut { "changes" } else { "reads" }
+        )
     }
 
     fn task_ends_here(&mut self, task: &str) {

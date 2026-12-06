@@ -1023,9 +1023,7 @@ fn keep_in_a_slot<'c>(
     let branch = before
         .terminator()
         .ok_or_else(|| LowerError::from("the block before a guard has no branch".to_string()))?;
-    let elem = value.r#type();
-    let slot_ty = Type::parse(gen.context, &format!("memref<{elem}>"))
-        .ok_or_else(|| LowerError::ParseType(format!("memref<{elem}>")))?;
+    let slot_ty = crate::codegen::generator::cell_of(value.r#type());
     let slot: Value = before
         .insert_operation_before(
             branch,

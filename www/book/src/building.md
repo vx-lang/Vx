@@ -18,8 +18,12 @@ Plus `cmake`, `ninja`, `pkg-config`, `python3` and a C++ compiler.
 
 ## macOS (Apple Silicon)
 
+Vx needs macOS 15 or later, and the macOS 15 SDK or later. Xcode 16 and its command line tools have
+that SDK.
+
 ```bash
 xcode-select --install
+xcrun --show-sdk-version    # expect 15.0 or later
 
 brew install llvm z3 cmake ninja pkg-config python3 rustup
 rustup-init -y --default-toolchain stable

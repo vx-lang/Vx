@@ -21,7 +21,7 @@ Add that line to `~/.zshrc` or `~/.bashrc` to make it permanent.
 
 | Platform | Status |
 | --- | --- |
-| macOS on Apple Silicon (M1–M4) | Supported. Apple accelerator dispatch available. |
+| macOS 15 or later on Apple Silicon (M1–M4) | Supported. Apple accelerator dispatch available. |
 | Linux x86_64 (glibc 2.35+) | Supported. CUDA dispatch needs the NVIDIA driver and CUDA 12. |
 | Intel macOS | Not supported — the runtime assumes Apple Silicon. |
 | Linux arm64, Windows | No prebuilt toolchain. [Build from source](building.md). |
