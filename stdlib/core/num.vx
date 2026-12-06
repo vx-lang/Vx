@@ -1971,7 +1971,9 @@ impl usize {
   }
 
   /// Nothing when `rhs` is 64 or more. Only the amount is checked: bits shifted out at the
-  /// top, including into the top place, are lost.
+  /// top, including into the top place, are lost. This is Rust's rule for `checked_shl`.
+  /// So `checked_shl(1, 63)` gives `Some(0)`, but `checked_mul` and the other `checked_*`
+  /// methods of `usize` give nothing for a result of 2^63 or more.
   pub fn checked_shl(self : usize, rhs : usize) -> Option<usize> {
     if rhs >= self.bits() {
       return Option<usize>::None();
