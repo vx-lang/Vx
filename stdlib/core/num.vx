@@ -2510,7 +2510,9 @@ stamp_float!(bf16 , 1.0 , 0.0 , 180.0);
 impl f64 {
   /// One over the square root, correctly rounded, from a double-double square root (LLVM libc
   /// has no double-precision `rsqrt`). Infinite at zero and NaN below it.
-  pub fn rsqrt(self : f64) -> f64 {
+  pub fn rsqrt(self : f64) -> f64
+  ensures writes_only()
+  {
     return libm_rsqrt(self);
   }
 }
@@ -2523,7 +2525,9 @@ impl f32 {
 
   /// One over the square root (LLVM libc's `rsqrtf`, the double result rounded to f32).
   /// Infinite at zero and NaN below it.
-  pub fn rsqrt(self : f32) -> f32 {
+  pub fn rsqrt(self : f32) -> f32
+  ensures writes_only()
+  {
     return libm_rsqrtf(self);
   }
 }
@@ -2536,7 +2540,9 @@ impl f16 {
 
   /// One over the square root, correctly rounded (LLVM libc's `rsqrtf16`). Infinite at zero and
   /// NaN below it.
-  pub fn rsqrt(self : f16) -> f16 {
+  pub fn rsqrt(self : f16) -> f16
+  ensures writes_only()
+  {
     return libm_rsqrtf16(self);
   }
 }
@@ -2550,7 +2556,9 @@ impl bf16 {
 
   /// One over the square root: the double result rounded once to bf16. Infinite at zero and NaN
   /// below it.
-  pub fn rsqrt(self : bf16) -> bf16 {
+  pub fn rsqrt(self : bf16) -> bf16
+  ensures writes_only()
+  {
     return libm_rsqrt_bf16(self);
   }
 }
@@ -3092,19 +3100,23 @@ impl f64 {
   }
 
   /// Positive infinity.
-  pub fn infinity() -> f64 {
-    return mlir!( inputs : (), returns : f64, dialects : ["arith"]) {
+  pub fn infinity() -> f64
+  ensures writes_only()
+  {
+    return unsafe { mlir!( inputs : (), returns : f64, dialects : ["arith"], ensures : [writes_only()]) {
       %r = arith.constant 0x7FF0000000000000 : f64
       macro.yield %r : f64
-    };
+    } };
   }
 
   /// Negative infinity.
-  pub fn neg_infinity() -> f64 {
-    return mlir!( inputs : (), returns : f64, dialects : ["arith"]) {
+  pub fn neg_infinity() -> f64
+  ensures writes_only()
+  {
+    return unsafe { mlir!( inputs : (), returns : f64, dialects : ["arith"], ensures : [writes_only()]) {
       %r = arith.constant 0xFFF0000000000000 : f64
       macro.yield %r : f64
-    };
+    } };
   }
 
   /// A quiet NaN.
@@ -3150,19 +3162,23 @@ impl f32 {
   }
 
   /// Positive infinity.
-  pub fn infinity() -> f32 {
-    return mlir!( inputs : (), returns : f32, dialects : ["arith"]) {
+  pub fn infinity() -> f32
+  ensures writes_only()
+  {
+    return unsafe { mlir!( inputs : (), returns : f32, dialects : ["arith"], ensures : [writes_only()]) {
       %r = arith.constant 0x7F800000 : f32
       macro.yield %r : f32
-    };
+    } };
   }
 
   /// Negative infinity.
-  pub fn neg_infinity() -> f32 {
-    return mlir!( inputs : (), returns : f32, dialects : ["arith"]) {
+  pub fn neg_infinity() -> f32
+  ensures writes_only()
+  {
+    return unsafe { mlir!( inputs : (), returns : f32, dialects : ["arith"], ensures : [writes_only()]) {
       %r = arith.constant 0xFF800000 : f32
       macro.yield %r : f32
-    };
+    } };
   }
 
   /// A quiet NaN.
@@ -3209,19 +3225,23 @@ impl f16 {
   }
 
   /// Positive infinity.
-  pub fn infinity() -> f16 {
-    return mlir!( inputs : (), returns : f16, dialects : ["arith"]) {
+  pub fn infinity() -> f16
+  ensures writes_only()
+  {
+    return unsafe { mlir!( inputs : (), returns : f16, dialects : ["arith"], ensures : [writes_only()]) {
       %r = arith.constant 0x7C00 : f16
       macro.yield %r : f16
-    };
+    } };
   }
 
   /// Negative infinity.
-  pub fn neg_infinity() -> f16 {
-    return mlir!( inputs : (), returns : f16, dialects : ["arith"]) {
+  pub fn neg_infinity() -> f16
+  ensures writes_only()
+  {
+    return unsafe { mlir!( inputs : (), returns : f16, dialects : ["arith"], ensures : [writes_only()]) {
       %r = arith.constant 0xFC00 : f16
       macro.yield %r : f16
-    };
+    } };
   }
 
   /// A quiet NaN.
@@ -3268,19 +3288,23 @@ impl bf16 {
   }
 
   /// Positive infinity.
-  pub fn infinity() -> bf16 {
-    return mlir!( inputs : (), returns : bf16, dialects : ["arith"]) {
+  pub fn infinity() -> bf16
+  ensures writes_only()
+  {
+    return unsafe { mlir!( inputs : (), returns : bf16, dialects : ["arith"], ensures : [writes_only()]) {
       %r = arith.constant 0x7F80 : bf16
       macro.yield %r : bf16
-    };
+    } };
   }
 
   /// Negative infinity.
-  pub fn neg_infinity() -> bf16 {
-    return mlir!( inputs : (), returns : bf16, dialects : ["arith"]) {
+  pub fn neg_infinity() -> bf16
+  ensures writes_only()
+  {
+    return unsafe { mlir!( inputs : (), returns : bf16, dialects : ["arith"], ensures : [writes_only()]) {
       %r = arith.constant 0xFF80 : bf16
       macro.yield %r : bf16
-    };
+    } };
   }
 
   /// A quiet NaN.
