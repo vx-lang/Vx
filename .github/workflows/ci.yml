@@ -313,6 +313,11 @@ jobs:
       - name: Build
         run: cargo build --release --workspace --verbose
 
+      # The prover tests and the fixtures with contracts need the solver library, as in the
+      # `test` job.
+      - name: Build the solver library
+        run: scripts/build_solver_library.sh target/release/vxc
+
       - name: Run this part of the integration tests
         run: |
           set -euo pipefail
