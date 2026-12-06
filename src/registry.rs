@@ -420,8 +420,16 @@ impl ConstTable {
 
     /// The MLIR type of the global: `memref<64xf64>` for a table, and `memref<i32>` for a
     /// `static` that holds one value.
-    pub fn memref_type(&self) -> String {
-        format!("memref<{}>", self.shape_and_element())
+    pub fn memref_type(&self) -> crate::mlir_ty::MemrefTy {
+        let elem =
+            crate::mlir_ty::ScalarTy::of(&self.elem).expect("a table's element has an MLIR type");
+        let dims = match self.len {
+            Some(len) => vec![Some(
+                i64::try_from(len).expect("a table's length fits in an i64"),
+            )],
+            None => vec![],
+        };
+        crate::mlir_ty::MemrefTy::new(dims, elem)
     }
 
     /// The type of the value that `initial_value` writes, `tensor<64xf64>` or `tensor<i32>`.

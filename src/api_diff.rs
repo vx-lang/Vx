@@ -79,18 +79,8 @@ pub const NOT_COMPARED: &str =
 /// Read the interface that `vxc --emit-interface` wrote to `path`.
 pub fn read_interface(path: &Path) -> Result<ImmutableGlobalRegistry, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    // The file starts with a count of 32-byte entries. Check it here, because the decoder
-    // trusts it and would panic on a short file.
-    let fits = bytes.len() >= 8 && {
-        let count = u64::from_le_bytes(bytes[..8].try_into().unwrap());
-        count
-            .checked_mul(std::mem::size_of::<TypeId>() as u64)
-            .is_some_and(|size| size <= (bytes.len() - 8) as u64)
-    };
-    if !fits {
-        return Err(format!("{} is not a .vxlib file", path.display()));
-    }
-    let metadata = crate::metadata::VxMetadata::load_from_buffer(&bytes);
+    let metadata = crate::metadata::VxMetadata::load_from_buffer(&bytes)
+        .map_err(|e| format!("{} is not a .vxlib file: {e}", path.display()))?;
     crate::metadata::deserialize_registry_interface(metadata.interface_data)
         .map_err(|e| format!("{}: {e}", path.display()))
 }
@@ -155,11 +145,11 @@ fn type_name(r: &ImmutableGlobalRegistry, id: TypeId) -> String {
 }
 
 /// The scalar types a method can be declared on. A scalar missing here prints as its GID.
-fn scalars() -> [ElementType; 22] {
+fn scalars() -> [ElementType; 24] {
     use ElementType::*;
     [
         F16, F32, F64, BF16, F8E4M3, F8E5M2, F4E2M1, F8E8M0, I4, U4, I8, U8, I16, U16, I32, U32,
-        I64, U64, I128, U128, USize, Bool,
+        I64, U64, I128, U128, I256, U256, USize, Bool,
     ]
 }
 

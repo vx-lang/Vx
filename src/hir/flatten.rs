@@ -65,22 +65,55 @@ pub fn vector_gid(elem: &ElementType, lanes: usize) -> TypeId {
     TypeId::new(0, sym, 0, 0)
 }
 
-/// The element type and the count of lanes of the vector whose GID is `gid`, the inverse of
-/// `vector_gid`. A count of lanes is a power of two (the checker refuses any other), so it
-/// tries each scalar element with each count up to 1024. Only a slot, the result of an `mlir!`
-/// block, or a pointer to no other type asks, so the search costs little.
-pub fn vector_of_gid(gid: TypeId) -> Option<(ElementType, usize)> {
+/// The scalar element types that have a GID of their own.
+const SCALAR_ELEMENTS: [ElementType; 24] = {
     use ElementType::*;
-    let elems = [
+    [
         F16, F32, F64, BF16, F8E4M3, F8E5M2, F4E2M1, F8E8M0, I4, U4, I8, U8, I16, U16, I32, U32,
-        I64, U64, I128, U128, USize, Bool,
-    ];
-    elems.into_iter().find_map(|e| {
-        (0..=10)
-            .map(|shift| 1usize << shift)
-            .find(|&lanes| vector_gid(&e, lanes) == gid)
-            .map(|lanes| (e.clone(), lanes))
-    })
+        I64, U64, I128, U128, I256, U256, USize, Bool,
+    ]
+};
+
+/// A scalar or vector type that a GID stands for.
+#[derive(Clone)]
+enum BuiltinValueTy {
+    Scalar(ElementType),
+    Vector(ElementType, usize),
+}
+
+/// Each scalar GID and each vector GID, with the type it stands for. A GID is a hash, so this
+/// table is the inverse of `scalar_gid` and `vector_gid`. The checker refuses a count of lanes
+/// that is not a power of two, and the table holds the counts up to 1024.
+static BUILTIN_VALUE_TYPES: std::sync::LazyLock<HashMap<TypeId, BuiltinValueTy>> =
+    std::sync::LazyLock::new(|| {
+        let mut types = HashMap::new();
+        for elem in SCALAR_ELEMENTS {
+            for lanes in (0..=10).map(|shift| 1usize << shift) {
+                types.insert(
+                    vector_gid(&elem, lanes),
+                    BuiltinValueTy::Vector(elem.clone(), lanes),
+                );
+            }
+            types.insert(scalar_gid(&elem), BuiltinValueTy::Scalar(elem));
+        }
+        types
+    });
+
+/// The element type of the scalar whose GID is `gid`, the inverse of `scalar_gid`.
+pub fn scalar_of_gid(gid: TypeId) -> Option<ElementType> {
+    match BUILTIN_VALUE_TYPES.get(&gid)? {
+        BuiltinValueTy::Scalar(elem) => Some(elem.clone()),
+        BuiltinValueTy::Vector(..) => None,
+    }
+}
+
+/// The element type and the count of lanes of the vector whose GID is `gid`, the inverse of
+/// `vector_gid`.
+pub fn vector_of_gid(gid: TypeId) -> Option<(ElementType, usize)> {
+    match BUILTIN_VALUE_TYPES.get(&gid)? {
+        BuiltinValueTy::Vector(elem, lanes) => Some((elem.clone(), *lanes)),
+        BuiltinValueTy::Scalar(_) => None,
+    }
 }
 
 /// The stable GID of a raw pointer type (`!llvm.ptr`): module 0 (builtin) + a content hash of a fixed
@@ -1515,10 +1548,17 @@ impl<'r> Lowerer<'r> {
         if needs_slot {
             // A materialized scalar needs an `llvm.alloca` (a real `!llvm.ptr`) so `&x` yields a
             // pointer, not a rank-0 `memref` (which cannot be `getelementptr`'d). Signalled to codegen
-            // by `imm = 1` on the `Alloca`; a memory-mode-but-never-borrowed scalar keeps the memref
-            // (`imm = 0`). This matches the AST codegen, which allocas every mutable scalar as `!llvm.ptr`.
+            // by `IMM_ADDRESS_TAKEN` on the `Alloca`; a memory-mode-but-never-borrowed scalar keeps
+            // the memref (`imm = 0`). This matches the AST codegen, which allocas every mutable scalar
+            // as `!llvm.ptr`.
             let slot = if materialized_value {
-                self.emit_typed(Opcode::Alloca, Register(0), Register(0), v.ty.clone(), 1)
+                self.emit_typed(
+                    Opcode::Alloca,
+                    Register(0),
+                    Register(0),
+                    v.ty.clone(),
+                    crate::bytecode::IMM_ADDRESS_TAKEN,
+                )
             } else {
                 self.emit_alloca(v.ty.clone())
             };
@@ -1606,40 +1646,58 @@ impl<'r> Lowerer<'r> {
         }
     }
 
-    /// A number literal of type `elem`. A constant holds 64 bits, so an `i128` outside the
-    /// range of `i64`, or a `u128` above `u64::MAX`, is built as `(high << 64) | low`.
+    /// A number literal of type `elem`. A constant holds 64 bits, so a wider value, such as an
+    /// `i128` outside the range of `i64`, is built from 64-bit parts: `(high << 64) | low`.
     fn lower_number_literal(&mut self, text: &str, elem: &ElementType) -> Lowered<Val> {
-        let declined = || Decline::TypeNotModelled {
-            what: "a literal that does not encode",
-        };
         if let Some(imm) = encode_imm(text, elem) {
             return Ok(self.emit_value(Opcode::Const, Register(0), Register(0), elem.clone(), imm));
         }
-        if elem.int_bits() != Some(128) {
-            return Err(declined());
+        let unsigned = match elem.int_bits() {
+            Some(128) => ElementType::U128,
+            Some(256) => ElementType::U256,
+            _ => {
+                return Err(Decline::TypeNotModelled {
+                    what: "a literal that does not encode",
+                })
+            }
+        };
+        let bits = unsigned.int_bits().expect("an integer type");
+        let mut value: num_bigint::BigInt = text.parse().map_err(|_| Decline::TypeNotModelled {
+            what: "a literal that does not encode",
+        })?;
+        // The checker refuses a literal that its type cannot hold.
+        let two_to_bits = num_bigint::BigInt::from(1) << bits;
+        let lowest: num_bigint::BigInt = -(&two_to_bits >> 1u32);
+        assert!(
+            lowest <= value && value < two_to_bits,
+            "the literal {text} does not fit `{elem}`"
+        );
+        if value.sign() == num_bigint::Sign::Minus {
+            value += two_to_bits;
         }
-        let bits = text
-            .parse::<i128>()
-            .map(|v| v as u128)
-            .or_else(|_| text.parse::<u128>())
-            .map_err(|_| declined())?;
-        // A `u128` constant fills its upper 64 bits with zeroes.
-        let mut half = |imm: u64| {
-            self.emit_value(
+        // The parts, lowest first. An unsigned constant fills its upper bits with zeroes.
+        let (_, parts) = value.to_u64_digits();
+        let part = |i: usize| parts.get(i).copied().unwrap_or(0);
+        let emit_part = |this: &mut Self, imm: u64| {
+            this.emit_value(
                 Opcode::Const,
                 Register(0),
                 Register(0),
-                ElementType::U128,
+                unsigned.clone(),
                 imm,
             )
         };
-        let low = half(bits as u64);
-        let high = half((bits >> 64) as u64);
-        let shift = half(64);
-        let high = self.emit_value(Opcode::Shl, high.reg, shift.reg, ElementType::U128, 0);
-        let value = self.emit_value(Opcode::BitOr, high.reg, low.reg, ElementType::U128, 0);
-        // A `u128` and an `i128` are the same MLIR type, so this cast writes no code.
-        Ok(self.emit_value(Opcode::Cast, value.reg, Register(0), elem.clone(), 0))
+        let count = (bits / 64) as usize;
+        let mut result = emit_part(self, part(count - 1));
+        for i in (0..count - 1).rev() {
+            let shift = emit_part(self, 64);
+            let low = emit_part(self, part(i));
+            let high = self.emit_value(Opcode::Shl, result.reg, shift.reg, unsigned.clone(), 0);
+            result = self.emit_value(Opcode::BitOr, high.reg, low.reg, unsigned.clone(), 0);
+        }
+        // A signed and an unsigned type of one width are the same MLIR type, so this cast writes
+        // no code.
+        Ok(self.emit_value(Opcode::Cast, result.reg, Register(0), elem.clone(), 0))
     }
 
     /// Lower an expression to the register holding its result (emitting instructions as needed).
@@ -2249,8 +2307,8 @@ impl<'r> Lowerer<'r> {
             // (`8` vs the real `16`) and write structs out of bounds (UB that only "works" by heap
             // slack). So for `Vec<struct>` the flat path is deliberately *more correct* than the
             // oracle and is validated **standalone** (the oracle can't be a reference for a construct
-            // it mis-sizes). Any other unmodelled non-scalar (a tensor, `i128`) still falls back to
-            // `8`, matching the oracle where it isn't demonstrably broken. (#242)
+            // it mis-sizes). Any other unmodelled non-scalar still falls back to `8`, matching the
+            // oracle where it isn't demonstrably broken. (#242)
             Expr::SizeOf(s) => {
                 // The checker refuses a call that leaves a type parameter unbound, so one here
                 // is an instance that slipped through; its size has no right answer.
@@ -2461,7 +2519,11 @@ impl<'r> Lowerer<'r> {
                     // as for a struct above. A place (`&x`, `&p.f`, `&t[i]`) declines: a copy of
                     // it would lose a write through `&mut`, and give `&x` two addresses.
                     LoweredTy::Scalar(_) | LoweredTy::Ptr if !names_a_place(&b.expr) => {
-                        let address_taken = matches!(v.ty, LoweredTy::Scalar(_)) as u64;
+                        let address_taken = if matches!(v.ty, LoweredTy::Scalar(_)) {
+                            crate::bytecode::IMM_ADDRESS_TAKEN
+                        } else {
+                            0
+                        };
                         let slot = self.emit_typed(
                             Opcode::Alloca,
                             Register(0),
@@ -3468,8 +3530,15 @@ impl<'r> Lowerer<'r> {
                 crate::syntax::Pattern::Literal(lit) => {
                     let mut lit_v = match &**lit {
                         // A number arm of a float `match` has the float's type: `0.1` read as
-                        // an `f32` and then widened is not the `f64` 0.1.
-                        Expr::Number(n) if subj_elem.is_float() => {
+                        // an `f32` and then widened is not the `f64` 0.1. A number with no
+                        // suffix has the type of the integer it is compared with: `2^127` read
+                        // as an `i128` and then widened to a `u256` would turn negative.
+                        Expr::Number(n)
+                            if subj_elem.is_float()
+                                || (n.ty.is_none()
+                                    && subj_elem.int_bits().is_some()
+                                    && subj_elem != ElementType::Bool) =>
+                        {
                             self.lower_number_literal(n.value.as_ref(), &subj_elem)?
                         }
                         _ => self.lower_expr(lit)?,
@@ -5860,7 +5929,9 @@ impl<'r> Lowerer<'r> {
             } else {
                 let (sz, al, mlir, kind) = match &fty {
                     _ if self.is_tag_only_enum(&fty) => {
-                        (4, 4, "i32".to_string(), FieldTy::Scalar(ElementType::I32))
+                        let i32_ty =
+                            crate::mlir_ty::MlirTy::Scalar(crate::mlir_ty::ScalarTy::Int(32));
+                        (4, 4, i32_ty, FieldTy::Scalar(ElementType::I32))
                     }
                     // A struct or an enum instance held by value, `Peek<T> { peeked : Option<T> }`.
                     // The type may spell an enum as a struct, so the layout is found by name.
@@ -5928,7 +5999,7 @@ impl<'r> Lowerer<'r> {
 
     /// The size, alignment and MLIR storage type of a completed aggregate: the layout this worker
     /// built, else the registry's. The registry's layout counts only if each field has an MLIR type.
-    fn aggregate_storage(&self, gid: TypeId) -> Option<(u64, u64, String)> {
+    fn aggregate_storage(&self, gid: TypeId) -> Option<(u64, u64, crate::mlir_ty::MlirTy)> {
         if let Some(layout) = self.generated_layout(gid) {
             return Some((
                 layout.size_bytes,
@@ -5984,7 +6055,10 @@ impl<'r> Lowerer<'r> {
     /// The size, alignment, MLIR storage type and field type of a value whose type has no
     /// declaration: a number, a pointer, a function, a closure, a tensor or a vector. A struct
     /// field and an enum payload store such a value in the same way.
-    fn undeclared_storage(&mut self, ty: &Type) -> Option<(u64, u64, String, FieldTy)> {
+    fn undeclared_storage(
+        &mut self,
+        ty: &Type,
+    ) -> Option<(u64, u64, crate::mlir_ty::MlirTy, FieldTy)> {
         let (size, align, kind) = crate::layout::structural_field_info(ty)?;
         // The registry has the closure pair only when a declared type holds a closure, not for
         // an instance such as `Option<|i32| -> i32>`.
@@ -6089,7 +6163,7 @@ impl<'r> Lowerer<'r> {
                 size: 4,
                 ty: FieldTy::Scalar(ElementType::I32),
             },
-            mlir_type: "i32".to_string(),
+            mlir_type: crate::mlir_ty::MlirTy::Scalar(crate::mlir_ty::ScalarTy::Int(32)),
             aggregate_id: None,
             pointer_target_id: None,
         });
@@ -8304,7 +8378,9 @@ impl<'r> Lowerer<'r> {
                 Ok(())
             }
             Statement::Assign(a) => {
-                if self.across.level == Some(across::AcrossLevel::Subgroup) {
+                if self.across.level == Some(across::AcrossLevel::Subgroup)
+                    || self.across.level == Some(across::AcrossLevel::Block)
+                {
                     if let Some(m) = crate::hir::check::lanes::lane_matmul(a) {
                         return self.lower_lane_matmul(&m);
                     }
@@ -9678,15 +9754,12 @@ fn pack_targets(then_b: u32, else_b: u32) -> u64 {
 }
 
 /// The byte size a `sizeof<T>()` folds to, matching the AST codegen (`SizeOfExpr`) for the scalar and
-/// pointer types they agree on. Returns `None` for anything else (struct/enum/tensor/`i128`), so the
+/// pointer types they agree on. Returns `None` for anything else (struct/enum/tensor), so the
 /// enclosing `comptime` block declines to the AST path rather than risk a divergent size. (#228)
 fn sizeof_bytes(ty: &Type) -> Option<u64> {
-    use ElementType::*;
     Some(match ty {
-        Type::Scalar(F32 | I32 | U32) => 4,
-        Type::Scalar(F64 | I64 | U64 | USize) => 8,
-        Type::Scalar(I8 | U8 | Bool) => 1,
-        Type::Scalar(I16 | U16 | BF16 | F16) => 2,
+        // The AST code generator reads the same table.
+        Type::Scalar(e) => crate::layout::scalar_size_align(e)?.0 as u64,
         Type::Pointer(..) | Type::Borrow { .. } | Type::Ref(..) => 8,
         // A tensor is held as its memref descriptor. A rank-0 tensor is a plain number.
         Type::Tensor(_, dims, _) if !dims.is_empty() => {

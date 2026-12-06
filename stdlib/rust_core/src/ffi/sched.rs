@@ -418,6 +418,10 @@ impl Scheduler {
 }
 
 fn start_thread(name: String, run: impl FnOnce() + Send + 'static) {
+    let run = move || {
+        crate::ffi::crash_report::give_this_thread_a_signal_stack();
+        run()
+    };
     if let Err(e) = std::thread::Builder::new().name(name).spawn(run) {
         eprintln!("vx: the system could not start a thread for the tasks: {e}");
         std::process::abort();
