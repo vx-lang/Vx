@@ -1786,7 +1786,7 @@ impl<'a> Parser<'a> {
                             expr = Expr::MemberAccess(MemberAccessExpr {
                                 base: Box::new(expr),
                                 member: format!("_{part}").into(),
-                                struct_name: None,
+                                struct_ty: None,
                                 span: name_span,
                             });
                         }
@@ -1816,7 +1816,7 @@ impl<'a> Parser<'a> {
                     expr = Expr::MemberAccess(MemberAccessExpr {
                         base: Box::new(expr),
                         member: ident.into(),
-                        struct_name: None,
+                        struct_ty: None,
                         span: name_span,
                     });
                 }
