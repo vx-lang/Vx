@@ -1,0 +1,227 @@
+//===- a_loop_that_stores_into_a_holder_from_another_expression_keeps_the_vec_borrowed.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Each loop below stores a reference to an element of `v` in a holder, so the next `push` is an
+// error. A function, a method, an `if` expression or an `unsafe` block gives the call its `&mut`
+// reference to the holder. The last two functions call through a function value and call a method
+// of a generic struct.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+import std::vec;
+
+struct Holder {
+  r : &i64,
+}
+
+struct Pair {
+  first : Holder,
+  second : Holder,
+}
+
+struct Boxed<T> {
+  val : T,
+}
+
+impl Holder {
+  // Stores the reference `r` in this holder.
+  fn take(self : &mut Holder, r : &i64) -> void {
+    self.r = r;
+  }
+}
+
+impl Pair {
+  fn first_mut(self : &mut Pair) -> &mut Holder {
+    return &mut self.first;
+  }
+}
+
+impl<T> Boxed<T> {
+  // Stores `x` in the box. `x` is a reference when `T` is a reference type.
+  fn put(self : &mut Boxed<T>, x : T) -> void {
+    self.val = x;
+  }
+}
+
+// Stores the reference `r` in the holder `h`.
+fn keep(h : &mut Holder, r : &i64) -> void {
+  h.r = r;
+}
+
+fn pick(h : &mut Holder) -> &mut Holder {
+  return h;
+}
+
+fn get_cb() -> fn(&mut Holder, &i64) -> void {
+  return keep;
+}
+
+fn one() -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(5i64);
+  return v;
+}
+
+// `pick(&mut h)` returns its argument, so the call stores the reference in `h`.
+fn a_target_returned_by_a_call() -> i64 {
+  let zero = 0i64;
+  let mut v = one();
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      keep(pick(&mut h), v.get_ref(0));
+    }
+  }
+  return *h.r;
+}
+
+// `pair.first_mut()` returns a reference to the field `first` of `pair`, and the call stores there.
+fn a_target_returned_by_a_method() -> i64 {
+  let zero = 0i64;
+  let mut v = one();
+  let mut pair = Pair {
+    first : Holder {
+      r : &zero
+    },
+    second : Holder {
+      r : &zero
+    }
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      keep(pair.first_mut(), v.get_ref(0));
+    }
+  }
+  return *pair.first.r;
+}
+
+// The method `take` stores the reference in the holder that `pair.first_mut()` returns.
+fn a_method_call_on_a_returned_target() -> i64 {
+  let zero = 0i64;
+  let mut v = one();
+  let mut pair = Pair {
+    first : Holder {
+      r : &zero
+    },
+    second : Holder {
+      r : &zero
+    }
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      pair.first_mut().take(v.get_ref(0));
+    }
+  }
+  return *pair.first.r;
+}
+
+// An assignment, not a call, writes the field `r` of the holder that `pair.first_mut()` returns.
+fn a_field_write_on_a_returned_target(v : &mut Vec<i64>) -> i64 {
+  let zero = 0i64;
+  let mut pair = Pair {
+    first : Holder {
+      r : &zero
+    },
+    second : Holder {
+      r : &zero
+    }
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      pair.first_mut().r = v.get_ref(0);
+    }
+  }
+  return *pair.first.r;
+}
+
+// An `if` expression picks the holder that the call stores into, `h` or `h2`.
+fn a_target_picked_by_an_if() -> i64 {
+  let zero = 0i64;
+  let mut v = one();
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut h2 = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      keep(if i == 0 {
+        &mut h
+      } else {
+        &mut h2
+      }, v.get_ref(0));
+    }
+  }
+  return *h.r + *h2.r;
+}
+
+// `p` gets `&mut h` from an `unsafe` block, and the call stores through `p`.
+fn an_unsafe_target_binding(v : &mut Vec<i64>) -> i64 {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      let p = unsafe { &mut h };
+      keep(p, v.get_ref(0));
+    }
+  }
+  return *h.r;
+}
+
+// `get_cb()` returns the function `keep` as a value, and the loop calls that value.
+fn an_indirect_call() -> i64 {
+  let zero = 0i64;
+  let mut v = one();
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      get_cb()(&mut h, v.get_ref(0));
+    }
+  }
+  return *h.r;
+}
+
+// `T` of `Boxed<T>` is `&i64` here, so the generic method `put` stores the reference in `b`.
+fn a_generic_method_that_stores_a_reference() -> i64 {
+  let zero = 0i64;
+  let mut v = one();
+  let mut b = Boxed {
+    val : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      b.put(v.get_ref(0));
+    }
+  }
+  return *b.val;
+}
+
+fn main() -> i32 {
+  return 0;
+}

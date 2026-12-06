@@ -88,6 +88,7 @@ pub(crate) struct WrittenCall {
 }
 
 /// The facts at the `break`s of a loop that the checker is in.
+#[derive(Clone)]
 pub(crate) struct LoopExit {
     /// The number of scopes outside the loop body.
     depth: usize,

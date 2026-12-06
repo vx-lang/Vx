@@ -90,6 +90,45 @@ then the variable that takes the result keeps them. A copy of a reference carrie
 
 `tests/frontend/fail/borrow_rule_*_in_every_block.vx` tries each rule in each kind of block.
 
+#### Borrows that one pass of a loop leaves for the next
+
+The checker checks a loop body one time. That is not enough for this loop:
+
+```vx
+for i in 0..3 {
+  v.push(i as i64); // an error in the second pass: `r` still points into `v`
+  total = total + *r;
+  r = v.get_ref(0);
+}
+```
+
+So the checker checks the body again, with the borrows that the pass before left. The code is in
+`src/hir/check/loop_borrows.rs`.
+
+1. Before the first check, the checker copies the body and its own state
+   (`src/hir/checker_snapshot.rs`). The first check changes both.
+1. The first check tells which borrows a variable from before the loop holds at the end of the
+   body and at each `continue`. The next pass starts with these borrows.
+1. The checker puts the copied state back, adds those borrows, and checks a copy of the body
+   again. It keeps the borrow errors of this check and nothing else.
+1. It repeats the last step while a check leaves a borrow that no check before it left. A borrow
+   that is still held at a `break`, or at the end of the range of a `for` loop, is also held after
+   the loop.
+
+Each check uses the same borrow rules, so there is one copy of them.
+
+A copy such as `b = a` can move a borrow one variable along in each pass. One more check for each
+step of a chain of copies is too slow: a body with 800 such copies took 160 s to check that way
+on a release build, and 0.2 s with no loop. So the first check also writes a log of the copies, the
+assignments that end the borrows of a variable, the `continue` statements, and the branches and
+inner loops. A walk over that log finds where the copies can move a borrow. The walk
+applies no borrow rule and reports no error. It only tells which borrows the next check starts
+with.
+
+The cost doubles with each level of nested loops when each level leaves a borrow. A later check
+of an outer loop checks each inner loop again, including the later checks of that inner loop.
+Where each level leaves a borrow, depths 2, 6, 8 and 10 took 0.27 s, 0.73 s, 2.15 s and 8.45 s.
+
 What it does not model:
 
 - **A use is any statement that names the borrower.** Giving a reference a new value does not end
