@@ -276,10 +276,11 @@ macro_rules! instantiate_string_ffi {
         }
 
         #[no_mangle]
-        pub extern "C" fn vx_string_free_c_str(c_str: *mut std::ffi::c_char) {
+        pub extern "C" fn vx_string_free_c_str(c_str: *mut std::ffi::c_char) -> i32 {
             if !c_str.is_null() {
                 let _ = unsafe { std::ffi::CString::from_raw(c_str) };
             }
+            0
         }
 
         #[no_mangle]

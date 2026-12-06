@@ -152,7 +152,7 @@ impl CAddress {
 impl Drop for CAddress {
   /// Release the copy.
   fn drop(self : &mut CAddress) -> void {
-    unsafe { vx_string_free_c_str(self.ptr) };
+    let _freed = unsafe { vx_string_free_c_str(self.ptr) };
   }
 }
 
