@@ -338,7 +338,7 @@ fn keep_reached_functions<'c>(
 /// -- every fixture runs on both back ends against one set of CHECK lines, and a caller on one
 /// path can link a body compiled by the other. A `?` extent gives the caller no size to reserve,
 /// and a memory space means the buffer is not the caller's to allocate, so both keep returning a
-/// descriptor. (#643)
+/// descriptor.
 pub(crate) fn returns_through_slot(ty_text: &str) -> bool {
     ty_text.starts_with("memref<") && !ty_text.contains('?') && !ty_text.contains(',')
 }
