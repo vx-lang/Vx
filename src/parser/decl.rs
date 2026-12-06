@@ -3056,7 +3056,7 @@ fn distributed_matmul(a: Ref<Tensor<f32, [?, ?]>, Memory::CPU_DRAM>, b: Ref<Tens
                 if let Expr::MemberAccess(MemberAccessExpr {
                     base: inner_obj,
                     member,
-                    struct_name: _,
+                    struct_ty: _,
                     span: _,
                 }) = &**obj
                 {

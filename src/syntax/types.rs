@@ -1000,6 +1000,19 @@ pub fn mangle_method(
 }
 
 impl Type {
+    /// The name of the struct or enum that this type names, and its type arguments: `Vec` and
+    /// `[i32]` for `Vec<i32>`. `None` for any other type.
+    pub fn nominal_with_args(&self) -> Option<(&Symbol, &[Type])> {
+        match self {
+            Type::Struct(name, _) | Type::Enum(name, _) => Some((name, &[])),
+            Type::GenericInstance(base, args) => match &**base {
+                Type::Struct(name, _) | Type::Enum(name, _) => Some((name, args)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// Each name that `?n` gives an extent anywhere in this type, also in a type inside it.
     pub fn all_extent_names(&self, out: &mut Vec<Symbol>) {
         match self {
@@ -1883,6 +1896,44 @@ pub fn is_copy_token(ty: &Type) -> bool {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    /// A struct or an enum gives its name and no type arguments. An instance of a generic one
+    /// gives the name of the generic and its type arguments. Any other type gives nothing.
+    #[test]
+    fn a_struct_type_gives_its_name_and_its_type_arguments() {
+        let i32_ty = Type::Scalar(ElementType::I32);
+        let point = Type::Struct("Point".into(), None);
+        let vec_i32 = Type::GenericInstance(
+            Box::new(Type::Struct("Vec".into(), None)),
+            vec![i32_ty.clone()],
+        );
+        let option_i32 = Type::GenericInstance(
+            Box::new(Type::Enum("Option".into(), None)),
+            vec![i32_ty.clone()],
+        );
+        let name_and_args = |ty: &Type| {
+            ty.nominal_with_args()
+                .map(|(name, args)| (name.to_string(), args.to_vec()))
+        };
+        assert_eq!(name_and_args(&point), Some(("Point".into(), vec![])));
+        assert_eq!(
+            name_and_args(&Type::Enum("Color".into(), None)),
+            Some(("Color".into(), vec![]))
+        );
+        assert_eq!(
+            name_and_args(&vec_i32),
+            Some(("Vec".into(), vec![i32_ty.clone()]))
+        );
+        assert_eq!(
+            name_and_args(&option_i32),
+            Some(("Option".into(), vec![i32_ty.clone()]))
+        );
+        assert_eq!(name_and_args(&i32_ty), None);
+        assert_eq!(
+            name_and_args(&Type::Pointer(Box::new(point), None, false)),
+            None
+        );
+    }
 
     /// `usize` is 64 bits and unsigned, reads and prints as `usize`, and holds a literal up to
     /// the largest `i64` and no further.
