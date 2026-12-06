@@ -129,11 +129,16 @@ pub extern "C" fn vx_unix_timestamp() -> f64 {
 }
 
 /// The CPU's counter that ticks at a constant rate: the time stamp counter on x86-64. The rate
-/// is constant only on a CPU with an invariant TSC.
+/// is constant only on a CPU with an invariant TSC. Without the `lfence`, the CPU can read the
+/// counter before the instructions before it finish, so a later reading can be smaller than an
+/// earlier one. Linux puts the same `lfence` before its own read, in `rdtsc_ordered`.
 #[cfg(target_arch = "x86_64")]
 #[no_mangle]
 pub extern "C" fn vx_cycles() -> u64 {
-    unsafe { core::arch::x86_64::_rdtsc() }
+    unsafe {
+        core::arch::x86_64::_mm_lfence();
+        core::arch::x86_64::_rdtsc()
+    }
 }
 
 /// The CPU's counter that ticks at a constant rate: the virtual count of the generic timer on
@@ -202,7 +207,13 @@ fn cycles_per_second() -> u64 {
 /// `cycles` ticks of `vx_cycles` in nanoseconds, or -1 when the answer does not fit in an `i64`.
 #[no_mangle]
 pub extern "C" fn vx_cycles_to_ns(cycles: u64) -> i64 {
-    let ns = cycles as u128 * 1_000_000_000 / cycles_per_second() as u128;
+    ticks_to_ns(cycles, cycles_per_second())
+}
+
+/// `ticks` of a counter with `rate` ticks in one second, in nanoseconds, or -1 when the answer
+/// does not fit in an `i64`.
+fn ticks_to_ns(ticks: u64, rate: u64) -> i64 {
+    let ns = ticks as u128 * 1_000_000_000 / rate as u128;
     i64::try_from(ns).unwrap_or(-1)
 }
 
@@ -275,7 +286,7 @@ pub extern "C-unwind" fn vx_catch_unwind(f: extern "C-unwind" fn() -> i32) -> i3
 
 #[cfg(test)]
 mod cycle_counter_tests {
-    use super::{cycles_per_second, vx_cycles, vx_cycles_to_ns};
+    use super::{cycles_per_second, ticks_to_ns, vx_cycles, vx_cycles_to_ns};
     use crate::ffi::wait::vx_clock_ns;
 
     #[test]
@@ -291,6 +302,9 @@ mod cycle_counter_tests {
         assert!(vx_cycles() > start, "the counter did not move in 1 ms");
     }
 
+    // This checks only the arithmetic: it passes for any rate. A wrong rate fails
+    // `ticks_in_nanoseconds_agree_with_the_clock` and the Vx test, which compare with the clock.
+    // A rate twice too high gives half the nanoseconds there.
     #[test]
     fn one_second_of_ticks_is_one_billion_nanoseconds() {
         assert_eq!(vx_cycles_to_ns(0), 0);
@@ -298,15 +312,19 @@ mod cycle_counter_tests {
         assert_eq!(vx_cycles_to_ns(3 * cycles_per_second()), 3_000_000_000);
     }
 
-    // Only a counter slower than about 2 GHz has a `u64` of ticks that is too many nanoseconds
-    // for an `i64`. On a faster counter there is nothing to check.
+    // Fixed rates, so the test does not depend on the counter of the machine. Only a counter
+    // slower than about 2 GHz has a `u64` of ticks that is too many nanoseconds for an `i64`.
     #[test]
     fn ticks_that_do_not_fit_in_an_i64_of_nanoseconds_give_minus_one() {
-        let rate = cycles_per_second() as u128;
-        let too_many = ((i64::MAX as u128 + 1) * rate).div_ceil(1_000_000_000);
-        if let Ok(too_many) = u64::try_from(too_many) {
-            assert_eq!(vx_cycles_to_ns(too_many), -1);
-            assert!(vx_cycles_to_ns(too_many - 1) > i64::MAX - 1_000_000_000);
+        for rate in [24_000_000u64, 1_000_000_000, 3_000_000_000] {
+            let too_many = ((i64::MAX as u128 + 1) * rate as u128).div_ceil(1_000_000_000);
+            match u64::try_from(too_many) {
+                Ok(too_many) => {
+                    assert_eq!(ticks_to_ns(too_many, rate), -1, "at {rate} ticks a second");
+                    assert!(ticks_to_ns(too_many - 1, rate) > i64::MAX - 1_000_000_000);
+                }
+                Err(_) => assert!(ticks_to_ns(u64::MAX, rate) > 0, "at {rate} ticks a second"),
+            }
         }
     }
 

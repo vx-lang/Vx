@@ -192,7 +192,7 @@ impl Interval {
 
 /// A reading of the CPU's counter that ticks at a constant rate: `rdtsc` on x86-64 and
 /// `cntvct_el0` on aarch64. A reading is one function call to the runtime with no system call, so
-/// it costs less than `Instant::now` and it can stamp each packet or message.
+/// it can stamp each packet or message.
 ///
 /// The unit is one tick of that counter, not a nanosecond, and the rate depends on the machine.
 /// On x86-64 the rate is constant only on a CPU with an invariant TSC.
