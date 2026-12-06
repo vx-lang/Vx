@@ -1,0 +1,314 @@
+//===- simd.vx - Vx Standard Library -------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Methods of the vector types `<N x T>`: math on each lane, the sum of the lanes, the lanes in
+// the opposite order, a choice between two vectors, a table lookup in each lane, and tests and
+// bits of the lanes of a `<N x bool>`. Each method is an `mlir!` block, so both code generators
+// make the same vector operation. LLVM makes one instruction for all the lanes where the target
+// has one.
+//
+// An `mlir!` block names one MLIR type, so the macros below write an `impl` for each count of
+// lanes and each element type. `sum`, `any`, `all`, `to_bitmask`, `reverse`, `lookup` and
+// `lookup_or_zero` use the `vector`, `llvm` and `vx` dialects, which the checker does not verify, so
+// each one is in an `unsafe` block. So is the shift in `rsqrt_approx`. Each gives a value for each input. `core::slice` reads a vector from a `Slice`, and
+// `std::vec` from a `Vec`.
+
+macro_rules stamp_float_vector {
+  ($n : expr , $t : ident) => {
+    impl <$n x $t> {
+      /// The square root of each lane. NaN for a lane below 0.
+      pub fn sqrt(self : <$n x $t>) -> <$n x $t> {
+        return mlir!( inputs : (%a = self : vector<$n x $t>), returns : <$n x $t>, dialects : ["math"]) {
+          %r = math.sqrt %a : vector<$n x $t>
+          macro.yield %r : vector<$n x $t>
+        };
+      }
+
+      /// The absolute value of each lane.
+      pub fn abs(self : <$n x $t>) -> <$n x $t> {
+        return mlir!( inputs : (%a = self : vector<$n x $t>), returns : <$n x $t>, dialects : ["math"]) {
+          %r = math.absf %a : vector<$n x $t>
+          macro.yield %r : vector<$n x $t>
+        };
+      }
+
+      /// The smaller of the two values in each lane. NaN when either one is NaN.
+      pub fn min(self : <$n x $t>, other : <$n x $t>) -> <$n x $t> {
+        return mlir!( inputs : (%a = self : vector<$n x $t>, %b = other : vector<$n x $t>), returns : <$n x $t>, dialects : ["arith"]) {
+          %r = arith.minimumf %a, %b : vector<$n x $t>
+          macro.yield %r : vector<$n x $t>
+        };
+      }
+
+      /// The larger of the two values in each lane. NaN when either one is NaN.
+      pub fn max(self : <$n x $t>, other : <$n x $t>) -> <$n x $t> {
+        return mlir!( inputs : (%a = self : vector<$n x $t>, %b = other : vector<$n x $t>), returns : <$n x $t>, dialects : ["arith"]) {
+          %r = arith.maximumf %a, %b : vector<$n x $t>
+          macro.yield %r : vector<$n x $t>
+        };
+      }
+
+      /// `self * a + b` in each lane, rounded once.
+      pub fn mul_add(self : <$n x $t>, a : <$n x $t>, b : <$n x $t>) -> <$n x $t> {
+        return mlir!( inputs : (%x = self : vector<$n x $t>, %a = a : vector<$n x $t>, %b = b : vector<$n x $t>), returns : <$n x $t>, dialects : ["math"]) {
+          %r = math.fma %x, %a, %b : vector<$n x $t>
+          macro.yield %r : vector<$n x $t>
+        };
+      }
+
+      /// The sum of the lanes. It adds them in an order that it chooses, so the last bits can
+      /// differ from a sum that adds the lanes one after the other.
+      pub fn sum(self : <$n x $t>) -> $t {
+        // The sum starts at -0.0, because `x + -0.0` is `x` for each `x`. So the sum of lanes
+        // that are all -0.0 is -0.0, and LLVM can remove the first add.
+        return unsafe {
+          mlir!( inputs : (%a = self : vector<$n x $t>), returns : $t, dialects : ["vector", "arith"]) {
+            %z = arith.constant -0.0 : $t
+            %r = vector.reduction <add>, %a, %z fastmath<reassoc> : vector<$n x $t> into $t
+            macro.yield %r : $t
+          }
+        };
+      }
+    }
+  };
+}
+
+// `$i` is the MLIR integer type as wide as `$t`. `$magic` gives the first guess of `1 / sqrt(x)`
+// from the bits of `x`. `$least` and `$largest` are the bits of the smallest positive normal value
+// and of the largest finite value.
+macro_rules stamp_rsqrt_approx {
+  ($n : expr , $t : ident , $i : ident , $magic : expr , $least : expr , $largest : expr) => {
+    impl <$n x $t> {
+      /// An approximation of `1 / sqrt` of each lane. The relative error is below 3e-12 for
+      /// `f64` lanes and below 1e-7 for `f32` lanes. Each target gives the same bits, because
+      /// each step rounds the same way on every target. Many independent calls run faster than
+      /// `sqrt` and a division. A chain of calls, where each call needs the last result, can run
+      /// slower. A lane that is 0, subnormal, negative, infinite or NaN gets `1 / x.sqrt()`.
+      pub fn rsqrt_approx(self : <$n x $t>) -> <$n x $t> {
+        let y = self.rsqrt_two_steps();
+        let normal = self >= self.least_normal();
+        let finite = self <= self.largest_finite();
+        if normal.all() && finite.all() {
+          return y;
+        }
+        let one : $t = 1.0;
+        let exact : <$n x $t> = splat(one) / self.sqrt();
+        return normal.select(finite.select(y, exact), exact);
+      }
+
+      // A vector type has no static methods, so these two take a `self` they do not read.
+      // Each lane is the smallest positive normal value.
+      fn least_normal(self : <$n x $t>) -> <$n x $t> {
+        return mlir!( inputs : (), returns : <$n x $t>, dialects : ["arith"]) {
+          %r = arith.constant dense<$least> : vector<$n x $t>
+          macro.yield %r : vector<$n x $t>
+        };
+      }
+
+      // Each lane is the largest finite value.
+      fn largest_finite(self : <$n x $t>) -> <$n x $t> {
+        return mlir!( inputs : (), returns : <$n x $t>, dialects : ["arith"]) {
+          %r = arith.constant dense<$largest> : vector<$n x $t>
+          macro.yield %r : vector<$n x $t>
+        };
+      }
+
+      // The first guess comes from the bits, with a relative error of up to 3.5%. Each of the
+      // two steps `y + y * e * (1 / 2 + 3 * e / 8)`, with `e = 1 - x * y * y`, cubes the error.
+      fn rsqrt_two_steps(self : <$n x $t>) -> <$n x $t> {
+        return unsafe {
+          mlir!( inputs : (%x = self : vector<$n x $t>), returns : <$n x $t>, dialects : ["arith", "math"]) {
+            %one_bit = arith.constant dense<1> : vector<$n x $i>
+            %magic = arith.constant dense<$magic> : vector<$n x $i>
+            %one = arith.constant dense<1.0> : vector<$n x $t>
+            %half = arith.constant dense<0.5> : vector<$n x $t>
+            %three_eighths = arith.constant dense<0.375> : vector<$n x $t>
+            %b = arith.bitcast %x : vector<$n x $t> to vector<$n x $i>
+            %h = arith.shrui %b, %one_bit : vector<$n x $i>
+            %g = arith.subi %magic, %h : vector<$n x $i>
+            %y0 = arith.bitcast %g : vector<$n x $i> to vector<$n x $t>
+            %xy0 = arith.mulf %x, %y0 : vector<$n x $t>
+            %nxy0 = arith.negf %xy0 : vector<$n x $t>
+            %e0 = math.fma %nxy0, %y0, %one : vector<$n x $t>
+            %q0 = math.fma %e0, %three_eighths, %half : vector<$n x $t>
+            %ye0 = arith.mulf %y0, %e0 : vector<$n x $t>
+            %y1 = math.fma %ye0, %q0, %y0 : vector<$n x $t>
+            %xy1 = arith.mulf %x, %y1 : vector<$n x $t>
+            %nxy1 = arith.negf %xy1 : vector<$n x $t>
+            %e1 = math.fma %nxy1, %y1, %one : vector<$n x $t>
+            %q1 = math.fma %e1, %three_eighths, %half : vector<$n x $t>
+            %ye1 = arith.mulf %y1, %e1 : vector<$n x $t>
+            %y2 = math.fma %ye1, %q1, %y1 : vector<$n x $t>
+            macro.yield %y2 : vector<$n x $t>
+          }
+        };
+      }
+    }
+  };
+}
+
+/// A vector type whose lanes a mask `M` with the same count of lanes can choose. A mask calls it
+/// in `m.select(a, b)`.
+trait Choose<M> {
+  /// Lane `k` of `self` where lane `k` of `m` is true, and lane `k` of `other` where it is false.
+  fn choose(self : Self, m : M, other : Self) -> Self;
+}
+
+// Methods for every element type. `$e` is the MLIR type of an element: `u8` is `i8` in MLIR.
+macro_rules stamp_lanes {
+  ($n : expr , $t : ident , $e : ident) => {
+    impl <$n x $t> {
+      /// The lanes in the opposite order: lane `k` of the result is lane `N - 1 - k` of `self`.
+      pub fn reverse(self : <$n x $t>) -> <$n x $t> {
+        return unsafe {
+          mlir!( inputs : (%a = self : vector<$n x $e>), returns : <$n x $t>, dialects : ["llvm"]) {
+            %r = llvm.call_intrinsic "llvm.vector.reverse"(%a) : (vector<$n x $e>) -> vector<$n x $e>
+            macro.yield %r : vector<$n x $e>
+          }
+        };
+      }
+    }
+
+    impl Choose<<$n x bool>> for <$n x $t> {
+      fn choose(self : <$n x $t>, m : <$n x bool>, other : <$n x $t>) -> <$n x $t> {
+        return mlir!( inputs : (%m = m : vector<$n x i1>, %a = self : vector<$n x $e>, %b = other : vector<$n x $e>), returns : <$n x $t>, dialects : ["arith"]) {
+          %r = arith.select %m, %a, %b : vector<$n x i1>, vector<$n x $e>
+          macro.yield %r : vector<$n x $e>
+        };
+      }
+    }
+  };
+}
+
+// `$bits` is the MLIR integer type with one bit for each lane.
+macro_rules stamp_mask {
+  ($n : expr , $bits : ident) => {
+    impl <$n x bool> {
+      /// Whether at least one lane is true.
+      pub fn any(self : <$n x bool>) -> bool {
+        return unsafe {
+          mlir!( inputs : (%a = self : vector<$n x i1>), returns : bool, dialects : ["vector"]) {
+            %r = vector.reduction <or>, %a : vector<$n x i1> into i1
+            macro.yield %r : i1
+          }
+        };
+      }
+
+      /// Whether each lane is true.
+      pub fn all(self : <$n x bool>) -> bool {
+        return unsafe {
+          mlir!( inputs : (%a = self : vector<$n x i1>), returns : bool, dialects : ["vector"]) {
+            %r = vector.reduction <and>, %a : vector<$n x i1> into i1
+            macro.yield %r : i1
+          }
+        };
+      }
+
+      /// The lanes as the bits of a number: bit `k` is 1 when lane `k` is true. The other bits
+      /// are 0.
+      pub fn to_bitmask(self : <$n x bool>) -> u64 {
+        return unsafe {
+          mlir!( inputs : (%a = self : vector<$n x i1>), returns : u64, dialects : ["llvm"]) {
+            %b = llvm.bitcast %a : vector<$n x i1> to $bits
+            %r = llvm.zext %b : $bits to i64
+            macro.yield %r : i64
+          }
+        };
+      }
+
+      /// Lane `k` of `a` where lane `k` of the mask is true, and lane `k` of `b` where it is
+      /// false.
+      pub fn select<V : Choose<<$n x bool>>>(self : <$n x bool>, a : V, b : V) -> V {
+        return a.choose(self, b);
+      }
+    }
+  };
+}
+
+impl <16 x u8> {
+  /// A lookup in a table of 16 bytes for each lane, as `lookup` does, but lane `k` of the
+  /// result is 0 when `idx[k]` is 128 or more. On x86-64 with SSSE3 it is one `pshufb`, and on
+  /// AArch64 one `tbl` after an `&`. So it is faster than `lookup` on x86-64.
+  pub fn lookup_or_zero(self : <16 x u8>, idx : <16 x u8>) -> <16 x u8> {
+    return unsafe {
+      mlir!( inputs : (%t = self : vector<16 x i8>, %i = idx : vector<16 x i8>), returns : <16 x u8>, dialects : ["vx"]) {
+        %r = vx.lookup_or_zero %t, %i : vector<16 x i8>
+        macro.yield %r : vector<16 x i8>
+      }
+    };
+  }
+
+  /// A lookup in a table of 16 bytes for each lane. Lane `k` of the result is lane
+  /// `idx[k] & 15` of `self`. On x86-64 with SSSE3 it is one `pshufb` after the `& 15`, and on
+  /// AArch64 one `tbl`.
+  pub fn lookup(self : <16 x u8>, idx : <16 x u8>) -> <16 x u8> {
+    let i = idx & splat(15u8);
+    let mut r : <16 x u8> = splat(0u8);
+    r[0] = self.lane_at(i[0]);
+    r[1] = self.lane_at(i[1]);
+    r[2] = self.lane_at(i[2]);
+    r[3] = self.lane_at(i[3]);
+    r[4] = self.lane_at(i[4]);
+    r[5] = self.lane_at(i[5]);
+    r[6] = self.lane_at(i[6]);
+    r[7] = self.lane_at(i[7]);
+    r[8] = self.lane_at(i[8]);
+    r[9] = self.lane_at(i[9]);
+    r[10] = self.lane_at(i[10]);
+    r[11] = self.lane_at(i[11]);
+    r[12] = self.lane_at(i[12]);
+    r[13] = self.lane_at(i[13]);
+    r[14] = self.lane_at(i[14]);
+    r[15] = self.lane_at(i[15]);
+    return r;
+  }
+
+  // Lane `i` of `self`, for an `i` from 0 to 15 that is known only when the program runs.
+  fn lane_at(self : <16 x u8>, i : u8) -> u8 {
+    return unsafe {
+      mlir!( inputs : (%a = self : vector<16 x i8>, %i = i : i8), returns : u8, dialects : ["arith", "vector"]) {
+        %k = arith.index_castui %i : i8 to index
+        %r = vector.extract %a[%k] : i8 from vector<16 x i8>
+        macro.yield %r : i8
+      }
+    };
+  }
+}
+
+stamp_float_vector!(2, f64);
+stamp_float_vector!(4, f64);
+stamp_float_vector!(8, f64);
+stamp_float_vector!(4, f32);
+stamp_float_vector!(8, f32);
+stamp_float_vector!(16, f32);
+
+// The first guesses: 0x5FE6EB50C7B537A9 for f64 and 0x5F375A86 for f32.
+stamp_rsqrt_approx!(2, f64, i64, 6910469410427058089, 0x0010000000000000, 0x7FEFFFFFFFFFFFFF);
+stamp_rsqrt_approx!(4, f64, i64, 6910469410427058089, 0x0010000000000000, 0x7FEFFFFFFFFFFFFF);
+stamp_rsqrt_approx!(8, f64, i64, 6910469410427058089, 0x0010000000000000, 0x7FEFFFFFFFFFFFFF);
+stamp_rsqrt_approx!(4, f32, i32, 1597463174, 0x00800000, 0x7F7FFFFF);
+stamp_rsqrt_approx!(8, f32, i32, 1597463174, 0x00800000, 0x7F7FFFFF);
+stamp_rsqrt_approx!(16, f32, i32, 1597463174, 0x00800000, 0x7F7FFFFF);
+
+stamp_lanes!(2, f64, f64);
+stamp_lanes!(4, f64, f64);
+stamp_lanes!(8, f64, f64);
+stamp_lanes!(4, f32, f32);
+stamp_lanes!(8, f32, f32);
+stamp_lanes!(16, f32, f32);
+stamp_lanes!(2, i64, i64);
+stamp_lanes!(4, i64, i64);
+stamp_lanes!(8, i64, i64);
+stamp_lanes!(4, i32, i32);
+stamp_lanes!(8, i32, i32);
+stamp_lanes!(16, i32, i32);
+stamp_lanes!(16, u8, i8);
+
+stamp_mask!(2, i2);
+stamp_mask!(4, i4);
+stamp_mask!(8, i8);
+stamp_mask!(16, i16);

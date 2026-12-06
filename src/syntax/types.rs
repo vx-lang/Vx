@@ -702,6 +702,9 @@ pub enum ElementType {
     U64,
     I128,
     U128,
+    /// The 256-bit integers. Every word of the EVM is 256 bits.
+    I256,
+    U256,
     /// The size type: 64 bits, from 0 to `i64::MAX`, so its top bit is always clear. See
     /// `docs/discussions/size_type.md`.
     USize,
@@ -716,13 +719,26 @@ pub enum ElementType {
 /// `Static` is the common case and `Dyn` the exception, so boxing the expression would cost
 /// an allocation per dimension of every tensor type to shrink the rare `?`.
 #[allow(clippy::large_enum_variant)]
-#[derive(Debug, PartialEq, Clone)]
+#[derive(Debug, Clone)]
 pub enum Dim {
     /// `[2, 3]`, `[N, M]`, `[BATCH * CTX]`: a literal, a const-generic name, or an expression
     /// the checker folds. Everything a dimension could be before `?` existed.
     Static(Expr),
-    /// `?`: the extent is a run-time value. Carries nothing; the rank is the list's length.
-    Dyn,
+    /// `?`: the extent is a run-time value; the rank is the list's length. `?n` also gives the
+    /// extent a name that the function's body and contracts read (`docs/lang/types.md`).
+    Dyn(Option<Symbol>),
+}
+
+/// The name of a run-time extent is not part of its type: `Tensor<f32, [?n]>` is the type
+/// `Tensor<f32, [?]>`, so a tensor of either type fits where the other is asked.
+impl PartialEq for Dim {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Dim::Static(a), Dim::Static(b)) => a == b,
+            (Dim::Dyn(_), Dim::Dyn(_)) => true,
+            _ => false,
+        }
+    }
 }
 
 impl Dim {
@@ -730,7 +746,15 @@ impl Dim {
     pub fn as_static(&self) -> Option<&Expr> {
         match self {
             Dim::Static(e) => Some(e),
-            Dim::Dyn => None,
+            Dim::Dyn(_) => None,
+        }
+    }
+
+    /// The name that `?n` gives a run-time extent.
+    pub fn extent_name(&self) -> Option<&Symbol> {
+        match self {
+            Dim::Dyn(name) => name.as_ref(),
+            Dim::Static(_) => None,
         }
     }
 
@@ -745,9 +769,26 @@ impl Dim {
     pub fn substitute(&self, mapping: &std::collections::HashMap<Symbol, Type>) -> Dim {
         match self {
             Dim::Static(e) => Dim::Static(e.substitute(mapping)),
-            Dim::Dyn => Dim::Dyn,
+            Dim::Dyn(name) => Dim::Dyn(name.clone()),
         }
     }
+}
+
+/// Each `?n` in the tensor types of `params`, in order: the name, the index of the parameter,
+/// and the axis. A parameter's tensor can be behind `&` or `&mut`; the parser refuses a name
+/// anywhere else.
+pub fn extent_names(params: &[(Symbol, Type)]) -> Vec<(Symbol, usize, usize)> {
+    let mut out = Vec::new();
+    for (p, (_, ty)) in params.iter().enumerate() {
+        if let Type::Tensor(_, dims, _) = ty.behind_refs() {
+            for (axis, d) in dims.iter().enumerate() {
+                if let Some(name) = d.extent_name() {
+                    out.push((name.clone(), p, axis));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Split a type-argument list on the commas that separate ARGUMENTS, ignoring those inside a
@@ -959,6 +1000,46 @@ pub fn mangle_method(
 }
 
 impl Type {
+    /// Each name that `?n` gives an extent anywhere in this type, also in a type inside it.
+    pub fn all_extent_names(&self, out: &mut Vec<Symbol>) {
+        match self {
+            Type::Tensor(_, dims, _) => {
+                out.extend(dims.iter().filter_map(Dim::extent_name).cloned())
+            }
+            Type::Ref(inner, _)
+            | Type::Borrow { inner, .. }
+            | Type::Pointer(inner, ..)
+            | Type::Verified(inner)
+            | Type::Distinct(inner)
+            | Type::DisjointRanges(inner)
+            | Type::Pinned(inner, _) => inner.all_extent_names(out),
+            Type::GenericInstance(base, args) => {
+                base.all_extent_names(out);
+                args.iter().for_each(|a| a.all_extent_names(out));
+            }
+            Type::Function(params, ret, _) | Type::Closure(params, ret) => {
+                params.iter().for_each(|p| p.all_extent_names(out));
+                ret.all_extent_names(out);
+            }
+            Type::Module(_, symbols) => symbols.values().for_each(|t| t.all_extent_names(out)),
+            Type::Scalar(_)
+            | Type::Struct(..)
+            | Type::Enum(..)
+            | Type::Generic(..)
+            | Type::Simd(..)
+            | Type::Const(_)
+            | Type::Unknown => {}
+        }
+    }
+
+    /// The type that `&` and `&mut` layers refer to.
+    pub fn behind_refs(&self) -> &Type {
+        match self {
+            Type::Ref(inner, _) | Type::Borrow { inner, .. } => inner.behind_refs(),
+            other => other,
+        }
+    }
+
     pub fn is_linear(&self) -> bool {
         match self {
             Type::Ref(_, _)
@@ -1100,6 +1181,38 @@ impl Type {
                 params.iter().any(Type::has_generic_params) || ret.has_generic_params()
             }
             _ => false,
+        }
+    }
+
+    /// The type parameters still in the type: `T` for `Vec<T>` or `&T`.
+    pub fn generic_params(&self) -> Vec<Symbol> {
+        let mut names = Vec::new();
+        self.add_generic_params(&mut names);
+        names
+    }
+
+    fn add_generic_params(&self, names: &mut Vec<Symbol>) {
+        match self {
+            Type::Generic(name, _)
+            | Type::Scalar(ElementType::Generic(name))
+            | Type::Tensor(ElementType::Generic(name), ..)
+            | Type::Simd(ElementType::Generic(name), _) => names.push(name.clone()),
+            Type::GenericInstance(base, args) => {
+                base.add_generic_params(names);
+                args.iter().for_each(|a| a.add_generic_params(names));
+            }
+            Type::Borrow { inner, .. }
+            | Type::Ref(inner, _)
+            | Type::Pointer(inner, ..)
+            | Type::Verified(inner)
+            | Type::Distinct(inner)
+            | Type::DisjointRanges(inner)
+            | Type::Pinned(inner, _) => inner.add_generic_params(names),
+            Type::Function(params, ret, _) | Type::Closure(params, ret) => {
+                params.iter().for_each(|p| p.add_generic_params(names));
+                ret.add_generic_params(names);
+            }
+            _ => {}
         }
     }
 
@@ -1284,6 +1397,7 @@ impl ElementType {
             I32 | U32 => 32,
             I64 | U64 | USize => 64,
             I128 | U128 => 128,
+            I256 | U256 => 256,
             _ => return None,
         })
     }
@@ -1292,13 +1406,19 @@ impl ElementType {
     /// `is_float` about the floating-point ones.
     pub fn is_signed_int(&self) -> bool {
         use ElementType::*;
-        matches!(self, I4 | I8 | I16 | I32 | I64 | I128)
+        matches!(self, I4 | I8 | I16 | I32 | I64 | I128 | I256)
     }
 
     /// Whether this is an unsigned integer, `usize` included. `bool` is not.
     pub fn is_unsigned_int(&self) -> bool {
         use ElementType::*;
-        matches!(self, U4 | U8 | U16 | U32 | U64 | U128 | USize)
+        matches!(self, U4 | U8 | U16 | U32 | U64 | U128 | U256 | USize)
+    }
+
+    /// Whether this and `other` are integers with the same number of bits, as `i8` and `u8`.
+    pub fn is_int_of_the_same_width(&self, other: &ElementType) -> bool {
+        let int = |e: &ElementType| e.is_signed_int() || e.is_unsigned_int();
+        int(self) && int(other) && self.bits() == other.bits()
     }
 
     /// Whether this is a floating-point element type (`f16`/`f32`/`f64`/`bf16`/`f8e4m3`/`f8e5m2`).
@@ -1387,6 +1507,7 @@ impl ElementType {
             ElementType::F32 | ElementType::I32 | ElementType::U32 => 32,
             ElementType::F64 | ElementType::I64 | ElementType::U64 | ElementType::USize => 64,
             ElementType::I128 | ElementType::U128 => 128,
+            ElementType::I256 | ElementType::U256 => 256,
             ElementType::Generic(_) => return None,
         })
     }
@@ -1404,34 +1525,22 @@ impl ElementType {
             return Some(text.parse::<u64>().is_ok_and(|v| v <= i64::MAX as u64));
         }
         let bits = self.bits()?;
-        let signed = match self {
-            ElementType::I4
-            | ElementType::I8
-            | ElementType::I16
-            | ElementType::I32
-            | ElementType::I64
-            | ElementType::I128 => true,
-            ElementType::U4
-            | ElementType::U8
-            | ElementType::U16
-            | ElementType::U32
-            | ElementType::U64
-            | ElementType::U128 => false,
-            _ => return None,
-        };
-        Some(if signed {
-            match text.parse::<i128>() {
-                // 128 bits is the widest we can hold, so a successful parse is in range.
-                Ok(_) if bits >= 128 => true,
-                Ok(v) => v >= -(1i128 << (bits - 1)) && v < (1i128 << (bits - 1)),
-                Err(_) => false,
-            }
+        if !self.is_signed_int() && !self.is_unsigned_int() {
+            return None;
+        }
+        // The text is plain decimal, with a `-` for a negative number: the parser has
+        // already turned hex, octal and binary into decimal and taken out each `_`.
+        let digits = text.strip_prefix('-').unwrap_or(text);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(false);
+        }
+        let value: num_bigint::BigInt = text.parse().expect("decimal digits");
+        let one = num_bigint::BigInt::from(1);
+        Some(if self.is_signed_int() {
+            let half = &one << (bits - 1);
+            -&half <= value && value < half
         } else {
-            match text.parse::<u128>() {
-                Ok(_) if bits >= 128 => true,
-                Ok(v) => v < (1u128 << bits),
-                Err(_) => false,
-            }
+            num_bigint::BigInt::from(0) <= value && value < (one << bits)
         })
     }
 }
@@ -1480,6 +1589,8 @@ impl std::fmt::Display for ElementType {
             ElementType::U64 => write!(f, "u64"),
             ElementType::I128 => write!(f, "i128"),
             ElementType::U128 => write!(f, "u128"),
+            ElementType::I256 => write!(f, "i256"),
+            ElementType::U256 => write!(f, "u256"),
             ElementType::USize => write!(f, "usize"),
             // The surface spelling, which is what `from_str` reads and what a machine
             // file or a type annotation writes. Debug still renders the variant.
@@ -1520,6 +1631,8 @@ impl std::str::FromStr for ElementType {
             "u64" => Ok(ElementType::U64),
             "i128" => Ok(ElementType::I128),
             "u128" => Ok(ElementType::U128),
+            "i256" => Ok(ElementType::I256),
+            "u256" => Ok(ElementType::U256),
             "usize" => Ok(ElementType::USize),
             "bool" | "Bool" => Ok(ElementType::Bool),
             _ => Err(format!("Unknown element type '{}'", s)),
@@ -1584,7 +1697,8 @@ impl std::fmt::Display for Type {
                             write!(f, "{}", id.name)?
                         }
                         Dim::Static(_) => write!(f, "{{..}}")?,
-                        Dim::Dyn => write!(f, "?")?,
+                        Dim::Dyn(None) => write!(f, "?")?,
+                        Dim::Dyn(Some(name)) => write!(f, "?{name}")?,
                     }
                 }
                 write!(f, "]")?;
@@ -1674,7 +1788,7 @@ impl Mangle for Type {
                         Dim::Static(Expr::Number(n)) => write!(w, "{}", n.value)?,
                         Dim::Static(Expr::Identifier(id)) => write!(w, "{}", id.name)?,
                         Dim::Static(_) => write!(w, "d")?,
-                        Dim::Dyn => write!(w, "_")?,
+                        Dim::Dyn(_) => write!(w, "_")?,
                     }
                 }
                 Ok(())
@@ -1690,8 +1804,22 @@ impl Mangle for Type {
                 }
                 Ok(())
             }
-            Type::Function(..) => write!(w, "fn"),
-            Type::Closure(_, _) => write!(w, "closure"),
+            // The signature is part of the identity: a generic called with `fn(i64) -> i64` and
+            // with `fn(i64) -> f64` needs two symbols. The count keeps the parameters apart from
+            // the return type.
+            Type::Function(params, ret, _) | Type::Closure(params, ret) => {
+                let kind = if matches!(self, Type::Function(..)) {
+                    "fn"
+                } else {
+                    "closure"
+                };
+                write!(w, "{kind}{}", params.len())?;
+                for p in params.iter().chain(std::iter::once(&**ret)) {
+                    write!(w, "$")?;
+                    p.mangle_to(w)?;
+                }
+                Ok(())
+            }
             Type::Verified(inner) => {
                 write!(w, "Verified$")?;
                 inner.mangle_to(w)
@@ -1774,6 +1902,48 @@ mod tests {
         assert_eq!(u.accepts_integer_literal("-1"), Some(false));
     }
 
+    /// `u256` holds 0 up to 2^256 - 1 and `i256` holds -2^255 up to 2^255 - 1, past what a
+    /// `u128` holds.
+    #[test]
+    fn the_256_bit_integers_hold_literals_up_to_their_largest_value() {
+        let (u, i): (ElementType, ElementType) = ("u256".parse().unwrap(), "i256".parse().unwrap());
+        assert_eq!(
+            (u.to_string(), i.to_string()),
+            ("u256".into(), "i256".into())
+        );
+        assert_eq!((u.int_bits(), i.int_bits()), (Some(256), Some(256)));
+        assert!(u.is_unsigned_int() && i.is_signed_int());
+        let two_to_256 =
+            "115792089237316195423570985008687907853269984665640564039457584007913129639936";
+        let largest_u256 =
+            "115792089237316195423570985008687907853269984665640564039457584007913129639935";
+        let two_to_255 =
+            "57896044618658097711785492504343953926634992332820282019728792003956564819968";
+        let largest_i256 =
+            "57896044618658097711785492504343953926634992332820282019728792003956564819967";
+        assert_eq!(u.accepts_integer_literal(largest_u256), Some(true));
+        assert_eq!(u.accepts_integer_literal(two_to_256), Some(false));
+        assert_eq!(u.accepts_integer_literal("-1"), Some(false));
+        assert_eq!(i.accepts_integer_literal(largest_i256), Some(true));
+        assert_eq!(i.accepts_integer_literal(two_to_255), Some(false));
+        assert_eq!(
+            i.accepts_integer_literal(&format!("-{two_to_255}")),
+            Some(true)
+        );
+        assert_eq!(
+            i.accepts_integer_literal(&format!("-{largest_u256}")),
+            Some(false)
+        );
+        // The narrower types keep their ranges.
+        let i8: ElementType = "i8".parse().unwrap();
+        assert_eq!(i8.accepts_integer_literal("-128"), Some(true));
+        assert_eq!(i8.accepts_integer_literal("128"), Some(false));
+        assert_eq!(
+            ElementType::U128.accepts_integer_literal(largest_u256),
+            Some(false)
+        );
+    }
+
     /// `mentions_tensor` is the gate in front of the placement checks, so it has to be true
     /// wherever a placement or a location-stating wrapper could sit: a tensor at the top, under
     /// a wrapper, as a generic argument, in a function type's parameters or return. Each
@@ -1784,6 +1954,7 @@ mod tests {
             Type::Tensor(
                 ElementType::F32,
                 vec![Dim::Static(Expr::Number(NumberExpr {
+                    written: None,
                     value: "4".into(),
                     ty: None,
                     span: Span::default(),

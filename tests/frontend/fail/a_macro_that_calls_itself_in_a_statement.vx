@@ -1,0 +1,26 @@
+//===- a_macro_that_calls_itself_in_a_statement.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+//
+// The body of `count_down` is two statements, and the second one calls `count_down` again,
+// so the calls never end. The compiler stops with an error when the calls nest 128 deep. It
+// must not run out of stack.
+//
+// CHECK: Error[E1014] in a_macro_that_calls_itself_in_a_statement.vx: a call of macro `count_down` is inside 128 other macro calls, and 128 is the limit.
+
+macro_rules count_down {
+  ($v : expr) => {
+    let next = $v - 1;
+    count_down!(next);
+  };
+}
+
+fn main() -> i32 {
+  count_down!(10);
+  return 0;
+}

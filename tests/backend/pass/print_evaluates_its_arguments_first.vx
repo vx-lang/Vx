@@ -27,7 +27,7 @@ fn main() -> i32 {
   println!("a={} b={}", note(1, 10), note(2, 20));
   print!("c={} ", note(3, 30));
   println!("");
-  let s = unsafe { String::from_c_str("text") };
+  let s = String::from_literal("text");
   println!("s={} {}", s, note(4, 40));
   return 0;
 }

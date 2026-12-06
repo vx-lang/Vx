@@ -1,0 +1,144 @@
+//===- std_algo_smt_scopes_and_errors.vx - Vx Compiler ------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The commands of `std::algo::smt` around the terms:
+// - `pop` removes the names and the assertions of its scope, and `let` hides a name only in its
+//   body.
+// - A command with an error gives `(error "line N: ...")`, and the next command runs.
+// - `get-proof` gives the LRAT proof of an `unsat` answer, which ends with the empty clause.
+// - Two sessions give the same output for the same commands, although each map in them has its
+//   own random seeds.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s
+import std::algo::smt;
+import std::string;
+import std::vec;
+
+// The bytes of the C string `s`, without its NUL.
+fn bytes_of(s : *const i8) -> Vec<u8> {
+  let mut out = Vec<u8>::new();
+  let mut i = 0;
+  loop {
+    let b = unsafe { s[i] };
+    if b == 0i8 {
+      break;
+    }
+    out.push(b as u8);
+    i += 1;
+  }
+  return out;
+}
+
+// Runs `text` in `s` and prints the answers.
+fn run(s : &mut Session, text : *const i8) -> void {
+  let mut out = String::new();
+  s.run(&bytes_of(text), &mut out);
+  print!("{}", &out);
+}
+
+// The output of `text` in a new session.
+fn output(text : *const i8) -> String {
+  let mut s = Session::new();
+  let mut out = String::new();
+  s.run(&bytes_of(text), &mut out);
+  return out;
+}
+
+fn main() -> i32 {
+  let mut s = Session::new();
+  run(&mut s, "(declare-const a (_ BitVec 8))
+(push 1)
+(declare-const b (_ BitVec 8))
+(assert (= a b))
+(assert (= b #x05))
+(check-sat)
+(get-value (a b))
+(pop 1)
+(get-value (a))
+(assert (= b #x01))
+(check-sat)
+(define-fun five () (_ BitVec 8) #x05)
+(assert (bvult a five))
+(assert (let ((a #x07) (c a)) (and (= a #x07) (= c #x04))))
+(check-sat)
+(get-value (a))
+(get-value (five))
+");
+  // CHECK: {{^}}sat{{$}}
+  // CHECK-NEXT: {{^}}((a #x05){{$}}
+  // CHECK-NEXT: {{^}} (b #x05)){{$}}
+  // CHECK-NEXT: {{^}}(error "line 9: get-value needs a check-sat that answered sat"){{$}}
+  // CHECK-NEXT: {{^}}(error "line 10: unknown name b"){{$}}
+  // After the `pop`, no assertion is left, so `a` can be any value.
+  // CHECK-NEXT: {{^}}sat{{$}}
+  // In the `let`, `a` is 0x07, and `c` is the `a` outside it.
+  // CHECK-NEXT: {{^}}sat{{$}}
+  // CHECK-NEXT: {{^}}((a #x04)){{$}}
+  // CHECK-NEXT: {{^}}(error "line 17: get-value supports declared names only"){{$}}
+
+  run(&mut s, "(push 2)
+(declare-const |two words| Bool)
+(declare-const seven (_ BitVec 7))
+(assert |two words|)
+(assert (= seven #b1010101))
+(check-sat)
+(get-value (|two words| seven))
+(pop 2)
+(pop 1)
+(assert seven)
+(assert (= a true))
+(assert (bvudiv a a))
+(frobnicate)
+(declare-const a Bool)
+(set-logic QF_LRA)
+(echo \"still running\")
+(exit)
+(echo \"not reached\")
+");
+  // CHECK-NEXT: {{^}}sat{{$}}
+  // CHECK-NEXT: {{^}}((|two words| true){{$}}
+  // CHECK-NEXT: {{^}} (seven #b1010101)){{$}}
+  // CHECK-NEXT: {{^}}(error "line 9: pop of more scopes than push made"){{$}}
+  // CHECK-NEXT: {{^}}(error "line 10: unknown name seven"){{$}}
+  // CHECK-NEXT: {{^}}(error "line 11: an argument has the wrong sort"){{$}}
+  // CHECK-NEXT: {{^}}(error "line 12: unknown operator bvudiv"){{$}}
+  // CHECK-NEXT: {{^}}(error "line 13: unknown command frobnicate"){{$}}
+  // CHECK-NEXT: {{^}}(error "line 14: already declared: a"){{$}}
+  // CHECK-NEXT: {{^}}(error "line 15: unsupported logic QF_LRA"){{$}}
+  // CHECK-NEXT: {{^}}"still running"{{$}}
+  // CHECK-NOT: not reached
+
+  let mut p = Session::new();
+  run(&mut p, "(declare-const u (_ BitVec 8))
+(assert (bvult u #x00))
+(check-sat)
+(get-proof)
+(set-option :produce-proofs true)
+(check-sat)
+(get-proof)
+");
+  // CHECK: {{^}}unsat{{$}}
+  // CHECK-NEXT: {{^}}(error "line 4: get-proof needs :produce-proofs and a check-sat that answered unsat"){{$}}
+  // CHECK-NEXT: {{^}}unsat{{$}}
+  // CHECK-NEXT: {{^}}(proof{{$}}
+  // CHECK: {{^}}{{[0-9]+}} 0 {{[0-9 ]+}} 0{{$}}
+  // CHECK-NEXT: {{^}}){{$}}
+
+  let script = "(declare-const x (_ BitVec 16))
+(declare-const y (_ BitVec 16))
+(assert (= (bvmul x y) #x0abc))
+(assert (bvugt x #x0002))
+(check-sat)
+(get-value (x y))
+";
+  let first = output(script);
+  let second = output(script);
+  // CHECK: {{^}}same output: true{{$}}
+  println!("same output: {}", first == second);
+  return 0;
+}

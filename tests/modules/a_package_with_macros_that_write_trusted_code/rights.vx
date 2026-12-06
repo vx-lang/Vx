@@ -1,0 +1,16 @@
+//===- rights.vx - Vx Compiler ------------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `main` gets every right of the program. This macro gives them to the function that calls it.
+
+import std::root;
+
+macro_rules all_rights {
+  () => {
+    unsafe { root_of_the_program() }
+  };
+}

@@ -80,7 +80,7 @@ impl<'c> LowerToMelior<'c> for IfExpr {
             }
 
             let ret_ty = gen.expected_type.unwrap_or(gen.f32_ty);
-            let dummy_op = if ret_ty.to_string() == "f32" {
+            let dummy_op = if ret_ty == gen.f32_ty {
                 OperationBuilder::new("arith.constant", gen.loc())
                     .add_attributes(&[(
                         Identifier::new(gen.context, "value"),
@@ -88,7 +88,7 @@ impl<'c> LowerToMelior<'c> for IfExpr {
                     )])
                     .add_results(&[ret_ty])
                     .build()?
-            } else if ret_ty.to_string() == "i1" {
+            } else if ret_ty == gen.i1_ty {
                 OperationBuilder::new("arith.constant", gen.loc())
                     .add_attributes(&[(
                         Identifier::new(gen.context, "value"),
@@ -118,10 +118,7 @@ impl<'c> LowerToMelior<'c> for IfExpr {
         let cond = gen.generate_expr(cond, block);
         gen.expected_type = expected;
         let (cond_val, _, block) = cond?;
-        let has_ret = expected.is_none_or(|t| {
-            let t = t.to_string();
-            t != "none" && t != "void"
-        });
+        let has_ret = expected.is_none_or(|t| t != gen.none_ty);
         let parent_region = block.parent_region().unwrap();
         let then_b = parent_region.append_block(melior::ir::Block::new(&[]));
         let else_b = parent_region.append_block(melior::ir::Block::new(&[]));
@@ -289,6 +286,13 @@ impl<'c> LowerToMelior<'c> for ForLoopStmt {
         let depth = gen.open_block();
         gen.note_shadow(self.iter.as_str());
         gen.allocs.remove(self.iter.as_str());
+        // A range's variable has the range's type, so an index `t[k]` of a `u8` range is
+        // widened as an unsigned number.
+        if let Some(ty) = range_type(gen, self) {
+            gen.ast_env.insert(self.iter.clone().into(), ty);
+        } else {
+            gen.ast_env.remove(self.iter.as_str());
+        }
         let kind = self.across.as_ref().and_then(|a| a.kind);
         gen.across_kinds.extend(kind);
         let result = lower_for_loop(self, gen, block);
@@ -333,6 +337,35 @@ fn loop_marks(for_loop: &ForLoopStmt, gen: &mut MeliorGenerator<'_>) -> Option<L
     }
 }
 
+/// The type of the range of `for_loop`, as the checker gives it to a bound. Both bounds have
+/// the same type.
+fn range_type(gen: &MeliorGenerator<'_>, for_loop: &ForLoopStmt) -> Option<syntax::Type> {
+    let Expr::Range(range) = &*for_loop.iterable else {
+        return None;
+    };
+    gen.infer_ast_type(&range.start)
+        .or_else(|| gen.infer_ast_type(&range.end))
+}
+
+/// Whether the range of `for_loop` has an unsigned type. An MLIR integer has no sign, so the
+/// checker's type of a bound decides.
+fn range_is_unsigned(gen: &MeliorGenerator<'_>, for_loop: &ForLoopStmt) -> bool {
+    matches!(range_type(gen, for_loop), Some(syntax::Type::Scalar(e)) if e.is_unsigned_int())
+}
+
+/// The compare that keeps a loop over the range of `for_loop` going: `ult` for an unsigned
+/// range, else `slt`.
+fn range_less_than(
+    gen: &MeliorGenerator<'_>,
+    for_loop: &ForLoopStmt,
+) -> melior::dialect::arith::CmpiPredicate {
+    if range_is_unsigned(gen, for_loop) {
+        melior::dialect::arith::CmpiPredicate::Ult
+    } else {
+        melior::dialect::arith::CmpiPredicate::Slt
+    }
+}
+
 /// A loop over `start..end` whose counter is an integer in a stack slot, as the flat code
 /// generator makes it. A later pass reads the marks, when there are any, on the two stores and
 /// the step. The SPIR-V conversion needs this form, because it cannot take a block argument of
@@ -360,9 +393,8 @@ pub(super) fn lower_marked_range_loop<'c>(
             .into(),
         None => start,
     };
-    let slot_ty = Type::parse(gen.context, &format!("memref<{ty}>"))
-        .ok_or_else(|| LowerError::ParseType(format!("memref<{ty}>")))?;
-    let slot_of = |gen: &MeliorGenerator<'c>, value: Value<'c, 'c>, mark: Option<&str>| {
+    let slot_ty = crate::codegen::generator::cell_of(ty);
+    let slot_of = |gen: &MeliorGenerator<'c>, value: Value<'c, 'c>, marks: &[&str]| {
         let slot: Value<'c, 'c> = block
             .append_operation(
                 OperationBuilder::new("memref.alloca", gen.loc())
@@ -373,14 +405,20 @@ pub(super) fn lower_marked_range_loop<'c>(
             .into();
         let mut store =
             OperationBuilder::new("memref.store", gen.loc()).add_operands(&[value, slot]);
-        if let Some(mark) = mark {
+        for mark in marks {
             store = store.add_attributes(&[(Identifier::new(gen.context, mark), unit)]);
         }
         block.append_operation(store.build()?);
         Ok::<_, LowerError>(slot)
     };
-    let counter = slot_of(gen, start, marks.as_ref().map(|m| m.init))?;
-    let bound = slot_of(gen, end, marks.as_ref().and_then(|m| m.bound))?;
+    // `vx.parallel_unsigned` says that the loop counts in an unsigned type, so the trip and the
+    // split over the workers use unsigned arithmetic.
+    let mut init_marks: Vec<&str> = marks.as_ref().map(|m| m.init).into_iter().collect();
+    if init_marks == ["vx.parallel_init"] && range_is_unsigned(gen, for_loop) {
+        init_marks.push("vx.parallel_unsigned");
+    }
+    let counter = slot_of(gen, start, &init_marks)?;
+    let bound = slot_of(gen, end, marks.as_ref().and_then(|m| m.bound).as_slice())?;
 
     let region = block.parent_region().unwrap();
     let cond_block = region.append_block(melior::ir::Block::new(&[]));
@@ -421,11 +459,7 @@ pub(super) fn lower_marked_range_loop<'c>(
                 .add_results(&[gen.i1_ty])
                 .add_attributes(&[(
                     Identifier::new(gen.context, "predicate"),
-                    IntegerAttribute::new(
-                        gen.i64_ty,
-                        melior::dialect::arith::CmpiPredicate::Slt as i64,
-                    )
-                    .into(),
+                    IntegerAttribute::new(gen.i64_ty, range_less_than(gen, for_loop) as i64).into(),
                 )])
                 .build()?,
         )
@@ -537,11 +571,17 @@ fn lower_for_loop<'c>(
             }
 
             let ty_index = gen.index_ty;
+            // An unsigned bound widens with zeros, so 130u8 stays 130 and not -126.
+            let to_index = if range_is_unsigned(gen, for_loop) {
+                "arith.index_castui"
+            } else {
+                "arith.index_cast"
+            };
 
             let start_idx = if start_ty == ty_index {
                 start_val
             } else {
-                let cast_start_op = OperationBuilder::new("arith.index_cast", gen.loc())
+                let cast_start_op = OperationBuilder::new(to_index, gen.loc())
                     .add_operands(&[start_val])
                     .add_results(&[ty_index])
                     .build()?;
@@ -551,7 +591,7 @@ fn lower_for_loop<'c>(
             let end_idx = if end_ty == ty_index {
                 end_val
             } else {
-                let cast_end_op = OperationBuilder::new("arith.index_cast", gen.loc())
+                let cast_end_op = OperationBuilder::new(to_index, gen.loc())
                     .add_operands(&[end_val])
                     .add_results(&[ty_index])
                     .build()?;
@@ -595,11 +635,8 @@ fn lower_for_loop<'c>(
                     .add_results(&[gen.i1_ty])
                     .add_attributes(&[(
                         Identifier::new(gen.context, "predicate"),
-                        IntegerAttribute::new(
-                            gen.i64_ty,
-                            melior::dialect::arith::CmpiPredicate::Slt as i64,
-                        )
-                        .into(),
+                        IntegerAttribute::new(gen.i64_ty, range_less_than(gen, for_loop) as i64)
+                            .into(),
                     )])
                     .build()?,
             );
@@ -617,7 +654,44 @@ fn lower_for_loop<'c>(
                     .build()?,
             );
 
-            gen.env.insert(iter.clone().into(), (current_idx, ty_index));
+            // The variable has the type of the range, as the checker gives it. A struct field,
+            // a tuple or a tensor literal that holds it then gets the type it expects.
+            let iter_binding =
+                if start_ty != ty_index && melior::ir::r#type::TypeLike::is_integer(&start_ty) {
+                    let cast = if start_ty == gen.i32_ty && !range_is_unsigned(gen, for_loop) {
+                        // Both bounds are i32, so every counter value fits without signed overflow.
+                        let wide = body_block
+                            .append_operation(
+                                OperationBuilder::new("arith.index_cast", gen.loc())
+                                    .add_operands(&[current_idx])
+                                    .add_results(&[gen.i64_ty])
+                                    .build()?,
+                            )
+                            .result(0)?
+                            .into();
+                        OperationBuilder::new("arith.trunci", gen.loc())
+                            .add_operands(&[wide])
+                            .add_results(&[start_ty])
+                            .add_attributes(&[(
+                                Identifier::new(gen.context, "overflowFlags"),
+                                melior::ir::Attribute::parse(gen.context, "#arith.overflow<nsw>")
+                                    .expect("valid signed overflow flag"),
+                            )])
+                            .build()?
+                    } else {
+                        OperationBuilder::new("arith.index_cast", gen.loc())
+                            .add_operands(&[current_idx])
+                            .add_results(&[start_ty])
+                            .build()?
+                    };
+                    (
+                        body_block.append_operation(cast).result(0)?.into(),
+                        start_ty,
+                    )
+                } else {
+                    (current_idx, ty_index)
+                };
+            gen.env.insert(iter.clone().into(), iter_binding);
             // `continue` must still advance the loop index, so it targets a
             // dedicated latch block rather than branching to the condition
             // block directly (which would skip the increment and, since the
@@ -663,9 +737,7 @@ fn lower_for_loop<'c>(
         }
 
         let (iter_val, iter_ty, block) = gen.generate_expr(iterable, block)?;
-        let iter_ty_str = iter_ty.to_string();
-
-        if iter_ty_str.starts_with("tensor<") {
+        if iter_ty.is_tensor() {
             let ty_index = gen.index_ty;
             let start_idx = block
                 .append_operation(
@@ -680,14 +752,11 @@ fn lower_for_loop<'c>(
                 .result(0)?
                 .into();
 
-            let len_str = iter_ty_str
-                .split('x')
-                .next()
-                .unwrap()
-                .split('<')
-                .nth(1)
-                .unwrap();
-            let len: i64 = len_str.parse().unwrap();
+            use melior::ir::r#type::{DimSize, RankedTensorType, ShapedTypeLike};
+            let len = match RankedTensorType::try_from(iter_ty).map(|t| t.dim_size(0)) {
+                Ok(Ok(DimSize::Static(n))) => n as i64,
+                _ => panic!("a loop over a tensor with no first extent: {iter_ty}"),
+            };
 
             let end_idx = block
                 .append_operation(
@@ -763,10 +832,15 @@ fn lower_for_loop<'c>(
                     .build()?,
             );
 
-            let el_ty_str = iter_ty_str.split('x').nth(1).unwrap().trim_end_matches('>');
-            let el_ty = Type::parse(gen.context, el_ty_str).ok_or_else(|| {
-                crate::codegen::lower::LowerError::ParseType("Type::parse failed".to_string())
-            })?;
+            let el_ty = RankedTensorType::try_from(iter_ty)
+                .ok()
+                .filter(|t| t.rank() == 1)
+                .map(|t| t.element())
+                .ok_or_else(|| {
+                    crate::codegen::lower::LowerError::ParseType(format!(
+                        "a loop over a tensor that is not a row: {iter_ty}"
+                    ))
+                })?;
 
             let extract_op = OperationBuilder::new("tensor.extract", gen.loc())
                 .add_operands(&[iter_val, current_idx])
@@ -827,14 +901,8 @@ fn lower_for_loop<'c>(
         // `Function next not found` panic). Prefer a `next` whose name shares the iterator's struct-name
         // prefix (from its MLIR type `!llvm.struct<"VecIter_i32", …>` -> `VecIter`), so the right
         // iterator's `next` is chosen when several are in scope. (#242)
-        let iter_base: String = iter_ty_str
-            .find('"')
-            .and_then(|q| {
-                iter_ty_str[q + 1..]
-                    .find('"')
-                    .map(|e| &iter_ty_str[q + 1..q + 1 + e])
-            })
-            .unwrap_or("")
+        let iter_base: String = crate::codegen::generator::llvm_struct_name(iter_ty)
+            .unwrap_or_default()
             .chars()
             .take_while(|c| c.is_alphabetic())
             .collect();
@@ -944,45 +1012,9 @@ fn lower_for_loop<'c>(
 
         let (opt_val, opt_ty, cond_block_end) = gen.generate_expr(&next_call, cond_block)?;
 
-        let extract_tag_op = OperationBuilder::new("llvm.extractvalue", gen.loc())
-            .add_operands(&[opt_val])
-            .add_results(&[i32_ty])
-            .add_attributes(&[(
-                Identifier::new(gen.context, "position"),
-                melior::ir::attribute::DenseI64ArrayAttribute::new(gen.context, &[0]).into(),
-            )])
-            .build()?;
-        let tag_val = cond_block_end
-            .append_operation(extract_tag_op)
-            .result(0)?
-            .into();
-
-        let c1_op = cond_block_end.append_operation(
-            OperationBuilder::new("arith.constant", gen.loc())
-                .add_results(&[i32_ty])
-                .add_attributes(&[(
-                    Identifier::new(gen.context, "value"),
-                    IntegerAttribute::new(i32_ty, 0).into(),
-                )])
-                .build()?,
-        );
-        let c1_val = c1_op.result(0)?.into();
-
-        let cmpi_op = cond_block_end.append_operation(
-            OperationBuilder::new("arith.cmpi", gen.loc())
-                .add_operands(&[tag_val, c1_val])
-                .add_results(&[gen.i1_ty])
-                .add_attributes(&[(
-                    Identifier::new(gen.context, "predicate"),
-                    IntegerAttribute::new(
-                        gen.i64_ty,
-                        melior::dialect::arith::CmpiPredicate::Eq as i64,
-                    )
-                    .into(),
-                )])
-                .build()?,
-        );
-        let cond_val = cmpi_op.result(0)?.into();
+        // `Option` declares `Some` first.
+        let cond_val =
+            crate::codegen::lower::emit_variant_test(gen, &cond_block_end, opt_val, opt_ty, 0)?;
 
         cond_block_end.append_operation(
             OperationBuilder::new("cf.cond_br", gen.loc())
@@ -996,32 +1028,21 @@ fn lower_for_loop<'c>(
                 .build()?,
         );
 
-        let opt_ty_str = opt_ty.to_string();
-        let mut payload_ty_str = if opt_ty_str.contains("(i32, ") {
-            let start = opt_ty_str.find("(i32, ").unwrap() + 6;
-            let end = opt_ty_str.rfind(')').unwrap();
-            opt_ty_str[start..end].to_string()
-        } else {
-            "i32".to_string()
-        };
-        // A struct payload prints inside the option's type without its dialect prefix, and
-        // parses only with it, as `match` lowering also finds.
-        if ["struct", "ptr", "array"]
-            .iter()
-            .any(|p| payload_ty_str.starts_with(p))
-        {
-            payload_ty_str = format!("!llvm.{payload_ty_str}");
-        }
-        let payload_ty = Type::parse(gen.context, &payload_ty_str).ok_or_else(|| {
-            crate::codegen::lower::LowerError::ParseType("Type::parse failed".to_string())
-        })?;
+        let payload_ty = crate::codegen::lower::expr::enum_payload_slots(opt_ty)
+            .into_iter()
+            .next()
+            .unwrap_or(gen.i32_ty);
 
         let extract_payload_op = OperationBuilder::new("llvm.extractvalue", gen.loc())
             .add_operands(&[opt_val])
             .add_results(&[payload_ty])
             .add_attributes(&[(
                 Identifier::new(gen.context, "position"),
-                melior::ir::attribute::DenseI64ArrayAttribute::new(gen.context, &[1]).into(),
+                melior::ir::attribute::DenseI64ArrayAttribute::new(
+                    gen.context,
+                    &[crate::codegen::lower::enum_payload_field(gen, opt_ty, 0) as i64],
+                )
+                .into(),
             )])
             .build()?;
         let payload_val = body_block

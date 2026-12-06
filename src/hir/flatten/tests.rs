@@ -637,7 +637,7 @@ fn generated_struct_layout_records_nested_values_and_pointer_targets() {
                         size: 1,
                         ty: FieldTy::Scalar(ElementType::I8)
                     },
-                    mlir_type: "i8".into(),
+                    mlir_type: crate::mlir_ty::MlirTy::Scalar(crate::mlir_ty::ScalarTy::Int(8)),
                     aggregate_id: None,
                     pointer_target_id: None,
                 },
@@ -648,7 +648,9 @@ fn generated_struct_layout_records_nested_values_and_pointer_targets() {
                         size: 8,
                         ty: FieldTy::Nominal(inner)
                     },
-                    mlir_type: "!llvm.struct<(i64)>".into(),
+                    mlir_type: crate::mlir_ty::MlirTy::Struct(vec![
+                        crate::mlir_ty::MlirTy::Scalar(crate::mlir_ty::ScalarTy::Int(64))
+                    ]),
                     aggregate_id: Some(inner),
                     pointer_target_id: None,
                 },
@@ -659,12 +661,13 @@ fn generated_struct_layout_records_nested_values_and_pointer_targets() {
                         size: 8,
                         ty: FieldTy::Opaque
                     },
-                    mlir_type: "!llvm.ptr".into(),
+                    mlir_type: crate::mlir_ty::MlirTy::Ptr,
                     aggregate_id: None,
                     pointer_target_id: Some(inner),
                 },
             ],
             variant_payloads: vec![],
+            null_variant: None,
         },
         "the worker must retain the struct's complete generated layout"
     );
@@ -982,7 +985,7 @@ fn generic_struct_borrowed_tensor_storage_matches_the_registry(#[case] precomput
     );
     assert_eq!(
         record.fields[1].mlir_type,
-        crate::codegen::flat::memref_descriptor_ty(1),
+        crate::mlir_ty::MlirTy::Descriptor(1),
         "borrowed tensor storage uses the descriptor LLVM type"
     );
     if let Some(expected) = registry.layouts.get(&gid) {
@@ -1222,7 +1225,8 @@ fn payload_free_enum_fields_retain_scalar_metadata() {
         "a payload-free enum tag must not become an aggregate value"
     );
     assert_eq!(
-        field.mlir_type, "i32",
+        field.mlir_type,
+        crate::mlir_ty::MlirTy::Scalar(crate::mlir_ty::ScalarTy::Int(32)),
         "a payload-free enum retains integer storage"
     );
 }
@@ -1785,7 +1789,7 @@ fn generated_enum_layout_keeps_variant_types_separate_from_storage() {
                         size: 4,
                         ty: FieldTy::Scalar(ElementType::I32)
                     },
-                    mlir_type: "i32".into(),
+                    mlir_type: crate::mlir_ty::MlirTy::Scalar(crate::mlir_ty::ScalarTy::Int(32)),
                     aggregate_id: None,
                     pointer_target_id: None,
                 },
@@ -1796,7 +1800,7 @@ fn generated_enum_layout_keeps_variant_types_separate_from_storage() {
                         size: 8,
                         ty: FieldTy::Opaque
                     },
-                    mlir_type: "i64".into(),
+                    mlir_type: crate::mlir_ty::MlirTy::Scalar(crate::mlir_ty::ScalarTy::Int(64)),
                     aggregate_id: None,
                     pointer_target_id: None,
                 },
@@ -1806,6 +1810,7 @@ fn generated_enum_layout_keeps_variant_types_separate_from_storage() {
                 vec![payload(ElementType::U64)],
                 vec![]
             ],
+            null_variant: None,
         },
         "a shared i64 slot must retain the actual i8 and u64 variant types"
     );
@@ -1846,6 +1851,37 @@ fn generated_enum_layout_keeps_each_variants_pointer_target() {
         layout.variant_payloads,
         vec![vec![payload("Left", left)], vec![payload("Right", right)]],
         "variants sharing a pointer slot must retain distinct pointer targets"
+    );
+}
+
+#[test]
+fn an_enum_of_a_reference_or_nothing_has_no_tag() {
+    // A reference is never null, so `None` of `Maybe<&i32>` is a null pointer, with no tag. A
+    // raw pointer can be null. This module's `Box` is not the standard one, so it can be null too.
+    let (did, worker) = lower_with_registry(
+        "struct Box<T> { ptr: *mut T }\n\
+         enum Maybe<T> { None, Some(T) }\n\
+         fn inspect(a: Maybe<&i32>, b: Maybe<*const i32>, c: Maybe<Box<i32>>) -> void {}",
+        "inspect",
+    );
+    assert!(did, "the function with three Maybe parameters must lower");
+    let mut layouts: Vec<String> = worker
+        .local_agg_layouts
+        .iter()
+        .filter(|l| l.name == "Maybe")
+        .map(|l| {
+            let payload = match &l.variant_payloads[1][0].ty {
+                Type::Borrow { .. } => "reference",
+                Type::Pointer(..) => "raw pointer",
+                _ => "box",
+            };
+            format!("{payload} {} {:?}", l.size_bytes, l.null_variant)
+        })
+        .collect();
+    layouts.sort();
+    assert_eq!(
+        layouts,
+        ["box 16 None", "raw pointer 16 None", "reference 8 Some(0)"]
     );
 }
 
@@ -2809,7 +2845,11 @@ fn escaping_borrow_materializes_a_flagged_slot() {
         .iter()
         .find(|i| i.opcode == Opcode::Alloca)
         .expect("the escaping base gets a materialized slot");
-    assert_eq!(alloca.imm, 1, "an addressable `llvm.alloca`, not a memref");
+    assert_eq!(
+        alloca.imm,
+        crate::bytecode::IMM_ADDRESS_TAKEN,
+        "an addressable `llvm.alloca`, not a memref"
+    );
 }
 
 #[test]
@@ -2827,7 +2867,7 @@ fn borrow_inside_a_struct_literal_materializes_its_base() {
     let addressable = w
         .local_hir_stream
         .iter()
-        .any(|i| i.opcode == Opcode::Alloca && i.imm == 1);
+        .any(|i| i.opcode == Opcode::Alloca && i.imm == crate::bytecode::IMM_ADDRESS_TAKEN);
     assert!(
         addressable,
         "`&x` inside the struct literal materializes `x` as an addressable slot"
@@ -3006,7 +3046,11 @@ fn void_call_lowers_and_mutates_through_a_reference() {
         .iter()
         .find(|i| i.opcode == Opcode::Alloca)
         .expect("the address-taken `x` gets a slot");
-    assert_eq!(alloca.imm, 1, "x is an address-taken llvm.alloca slot");
+    assert_eq!(
+        alloca.imm,
+        crate::bytecode::IMM_ADDRESS_TAKEN,
+        "x is an address-taken llvm.alloca slot"
+    );
 }
 
 #[test]
@@ -4347,9 +4391,10 @@ fn enum_payload_loads_keep_indices_out_of_register_operands() {
         .filter(|ins| ins.opcode == Opcode::FieldLoad)
         .map(|ins| (ins.operand2.0, ins.imm))
         .collect();
+    // Two loads: the last arm, `Value::Empty`, is the only variant left, so it tests no tag.
     assert_eq!(
         tags,
-        vec![(0, encode_field_index(0)); 3],
+        vec![(0, encode_field_index(0)); 2],
         "enum tags use an explicit field index without a second register"
     );
     verify_hir_stream(&worker);

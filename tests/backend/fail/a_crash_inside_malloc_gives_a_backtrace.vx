@@ -1,0 +1,38 @@
+//===- a_crash_inside_malloc_gives_a_backtrace.vx - Vx Compiler -----*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A program with a second thread crashes inside `malloc`, while `malloc` holds the lock of its
+// heap. The crash report still prints the backtrace: it starts the symbolizer in a way that
+// does not wait for that lock.
+//
+// REQUIRES: linux
+// RUN: not vxc %s 2>&1 | FileCheck %s
+// CHECK: Caught SIGSEGV: Segmentation Fault!
+// CHECK-NEXT: Backtrace:
+// CHECK-NEXT: #0 0x
+
+extern "C" {
+  fn malloc(size : i64) -> *mut i64;
+  fn free(p : *mut i64) -> void;
+}
+
+fn main() -> i32 {
+  // A task starts a second thread. From then on, malloc takes the lock of its heap.
+  tasks {
+    spawn {
+      print!("");
+    };
+  }
+  let a : *mut i64 = unsafe { malloc(2000) };
+  let _b : *mut i64 = unsafe { malloc(2000) };
+  unsafe { free(a); }
+  // `a` is now in the list of free blocks that malloc reads next. Word 1 is a link.
+  unsafe { a[1] = 65536; }
+  // malloc follows the bad link while it holds the lock, and faults.
+  let _c : *mut i64 = unsafe { malloc(3000) };
+  return 0;
+}

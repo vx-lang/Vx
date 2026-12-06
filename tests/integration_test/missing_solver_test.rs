@@ -84,6 +84,9 @@ fn compile_file(src: &str, extra: &[&str], solver: bool, allow_unverified: bool)
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_vxc"));
     cmd.current_dir(&root).args([src, "--action", "print-ast"]);
     cmd.args(extra);
+    // These tests are about z3. The solver written in Vx is the default, and it needs no z3, so
+    // the tests choose z3.
+    cmd.env("VX_SOLVER", "z3");
     if solver {
         // The inherited PATH, which the suite's own environment provides.
         cmd.env("PATH", std::env::var("PATH").unwrap_or_default());
@@ -287,6 +290,7 @@ fn a_contract_without_z3_does_not_advertise_the_transfer_opt_out() {
         .args([CONTRACTS, "--action", "run-jit"])
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env_remove("VX_ALLOW_UNVERIFIED")
+        .env("VX_SOLVER", "z3")
         .output()
         .expect("failed to run vxc");
     let stdout = format!(
@@ -324,6 +328,26 @@ fn a_program_that_uses_vec_needs_no_solver() {
     assert!(
         !none.stdout.contains("no SMT solver available"),
         "the proofs of `Vec` must not need the solver:\n{}",
+        none.stdout
+    );
+}
+
+/// A `while` loop that ends at a `break`, in a program with no contracts.
+const BREAK_IN_A_WHILE_LOOP: &str = "tests/frontend/pass/break_at_the_lowest_set_bit.vx";
+
+#[test]
+fn a_break_in_a_while_loop_needs_no_solver() {
+    // At a `break`, the checker proves whether the loop condition still fails. The program did
+    // not ask for that proof, so without z3 it must build with no warning about the solver.
+    let none = compile_file(BREAK_IN_A_WHILE_LOOP, &[], false, false);
+    assert!(
+        none.ok,
+        "without z3, a program with no contracts must build:\n{}",
+        none.stdout
+    );
+    assert!(
+        !none.stdout.contains("SMT solver"),
+        "the proof at a `break` must not warn about the solver:\n{}",
         none.stdout
     );
 }
