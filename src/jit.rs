@@ -1062,6 +1062,28 @@ mod tests {
         assert!(checked > 0, "no shipped library was checked");
     }
 
+    /// The Mac dispatch library uses Metal APIs from macOS 15. If the build machine runs a
+    /// newer macOS, clang can build the library for that macOS, and macOS 15 cannot load it.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_mac_dispatch_library_is_built_for_macos_15() {
+        let lib = std::env!("NPU_SHARED_LIB_PATH");
+        let out = Command::new("otool")
+            .args(["-l", lib])
+            .output()
+            .expect("otool should be present on macOS");
+        let text = String::from_utf8_lossy(&out.stdout);
+        let minos: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("minos "))
+            .collect();
+        assert_eq!(
+            minos,
+            ["15.0"],
+            "{lib} needs macOS {minos:?}, not 15.0. So macOS 15 cannot load it."
+        );
+    }
+
     const ENZYME: &str = "/toolchain/lib/enzyme/LLVMEnzyme-22.dylib";
     const USES_GRAD: &[u8] = b"declare double @__enzyme_autodiff_grad_square(ptr, double)\n";
 

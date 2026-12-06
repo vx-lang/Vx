@@ -18,7 +18,7 @@
 // CHECK: %[[JUST:.*]] = arith.cmpi eq, %[[TAG]], %{{.*}} : i32
 // CHECK: cf.cond_br %[[JUST]], ^bb1, ^bb2
 // CHECK-LABEL: func.func @make_pair(%arg0: i32, %arg1: i32) -> !llvm.struct<(i32, i32)>
-// CHECK-LABEL: func.func @Pair$i32$sum(%arg0: !llvm.ptr {llvm.readonly}) -> i32
+// CHECK-LABEL: func.func @Pair$i32$sum(%arg0: !llvm.ptr {llvm.noalias, llvm.readonly}) -> i32
 // CHECK: llvm.load %{{.*}} : !llvm.ptr -> i32
 // CHECK: llvm.load %{{.*}} : !llvm.ptr -> i32
 // CHECK: arith.addi
