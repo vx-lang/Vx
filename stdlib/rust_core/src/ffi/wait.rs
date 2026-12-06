@@ -762,6 +762,11 @@ pub unsafe extern "C" fn vx_wake_all(word: *const i64) {
 /// The waiter that it wakes must use the change, or wake the next waiter. `vx_wake_all` wakes
 /// each waiter, so its caller needs no such rule.
 ///
+/// In the shared runtime, the waiter that it wakes can be a parked fiber, and only a worker
+/// runs a fiber. A thread that sleeps on the same word can hold a worker. When such threads
+/// hold every worker, the fiber runs only after the monitor adds a worker. At
+/// `VX_TASK_MAX_WORKERS` the monitor adds none, so the program hangs.
+///
 /// # Safety
 ///
 /// As for `vx_wake_all`.
