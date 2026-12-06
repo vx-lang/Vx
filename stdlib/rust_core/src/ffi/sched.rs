@@ -421,6 +421,7 @@ impl Scheduler {
 
 fn start_thread(name: String, run: impl FnOnce() + Send + 'static) {
     let run = move || {
+        crate::ffi::crash_report::give_this_thread_a_signal_stack();
         unpin_runtime_thread();
         run()
     };

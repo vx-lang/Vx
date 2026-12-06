@@ -868,6 +868,7 @@ impl Helpers {
             std::thread::Builder::new()
                 .name("vx-helper".into())
                 .spawn(move || {
+                    crate::ffi::crash_report::give_this_thread_a_signal_stack();
                     crate::ffi::sched::unpin_runtime_thread();
                     self.serve()
                 })
@@ -919,6 +920,7 @@ fn poller() -> &'static Poller {
         std::thread::Builder::new()
             .name("vx-io".into())
             .spawn(move || {
+                crate::ffi::crash_report::give_this_thread_a_signal_stack();
                 crate::ffi::sched::unpin_runtime_thread();
                 run(p, pipe[0])
             })

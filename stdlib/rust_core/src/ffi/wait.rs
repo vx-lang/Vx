@@ -876,6 +876,7 @@ mod timer {
             std::thread::Builder::new()
                 .name("vx-timer".into())
                 .spawn(move || {
+                    crate::ffi::crash_report::give_this_thread_a_signal_stack();
                     crate::ffi::sched::unpin_runtime_thread();
                     run(t)
                 })
@@ -1286,6 +1287,7 @@ mod deadlock {
             let started = std::thread::Builder::new()
                 .name("vx-deadlock".into())
                 .spawn(|| {
+                    crate::ffi::crash_report::give_this_thread_a_signal_stack();
                     crate::ffi::sched::unpin_runtime_thread();
                     run()
                 });

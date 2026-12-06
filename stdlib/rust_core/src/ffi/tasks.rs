@@ -570,8 +570,10 @@ pub unsafe extern "C" fn vx_task_start_at(
             let task_env = task_env;
             let mut site = site;
             sched::set_pinned(pinned);
-            CURRENT.with(|c| *c.borrow_mut() = Some(mark));
-            PUT_ASIDE.with(|p| *p.borrow_mut() = put_aside);
+            marks(|m| {
+                m.current = Some(mark);
+                m.put_aside = put_aside;
+            });
             swap_site(&mut site);
             run(task_env.0);
             lines::task_ended();
