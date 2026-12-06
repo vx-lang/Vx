@@ -1271,8 +1271,9 @@ mod deadlock {
     const TICK: Duration = Duration::from_millis(100);
 
     thread_local! {
-        /// Whether this thread is a task thread that `thread_started` counted.
-        static TASK_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Whether `THREADS` counts this thread: the main thread, or a task thread that
+        /// `thread_started` counted.
+        static COUNTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     /// Counts a thread that is about to start. The new thread calls `this_is_a_task_thread`
@@ -1283,13 +1284,20 @@ mod deadlock {
 
     /// The thread that runs this is the task thread that `thread_started` counted.
     pub(crate) fn this_is_a_task_thread() {
-        TASK_THREAD.set(true);
+        COUNTED.set(true);
+    }
+
+    /// The thread that runs this is the main thread. The generated `main` calls
+    /// `vx_init_signals` first, and that function calls this. A mark works on each system, and
+    /// a check of the thread id does not.
+    pub(crate) fn this_is_the_main_thread() {
+        COUNTED.set(true);
     }
 
     /// Whether `THREADS` counts the thread that runs this: the main thread, or a task thread. A
     /// thread that foreign code started can call a wait too, and the count does not have it.
     pub(super) fn counts_this_thread() -> bool {
-        TASK_THREAD.get() || super::on_the_main_thread()
+        COUNTED.get()
     }
 
     pub(crate) fn thread_ended() {
@@ -1416,7 +1424,9 @@ mod deadlock {
     }
 }
 
-pub(crate) use deadlock::{this_is_a_task_thread, thread_ended, thread_started};
+pub(crate) use deadlock::{
+    this_is_a_task_thread, this_is_the_main_thread, thread_ended, thread_started,
+};
 
 /// The watch list of `select` (docs/discussions/select_on_channels_sockets_timers_and_tokens.md,
 /// section 5): for each key, the waiter words of the `select` calls that watch it. A key is the
@@ -1715,12 +1725,12 @@ mod tests {
     }
 
     /// Sleeps a thread on a new word, and returns whether its sleep counted as a wait. The
-    /// thread first calls `this_is_a_task_thread` when `task_thread` is true.
-    fn sleep_of_a_thread_counts(task_thread: bool) -> bool {
+    /// thread first calls `mark` when it is given.
+    fn sleep_of_a_thread_counts(mark: Option<fn()>) -> bool {
         let word: &'static AtomicI64 = Box::leak(Box::new(AtomicI64::new(0)));
         let sleeper = std::thread::spawn(move || {
-            if task_thread {
-                deadlock::this_is_a_task_thread();
+            if let Some(mark) = mark {
+                mark();
             }
             while word.load(Ordering::SeqCst) == 0 {
                 unsafe { vx_wait_while(word.as_ptr(), 0) };
@@ -1745,12 +1755,23 @@ mod tests {
     // works, and the watcher would stop a program that makes progress.
     #[test]
     fn the_sleep_of_a_thread_that_foreign_code_started_is_not_a_counted_wait() {
-        assert!(!sleep_of_a_thread_counts(false));
+        assert!(!sleep_of_a_thread_counts(None));
     }
 
     #[test]
     fn the_sleep_of_a_task_thread_is_a_counted_wait() {
-        assert!(sleep_of_a_thread_counts(true));
+        assert!(sleep_of_a_thread_counts(Some(
+            deadlock::this_is_a_task_thread
+        )));
+    }
+
+    // The test runs on a thread that is not the main thread of the process. So the sleep counts
+    // only because of the mark, and not because of the id of the thread.
+    #[test]
+    fn the_sleep_of_the_thread_that_marked_itself_as_main_is_a_counted_wait() {
+        assert!(sleep_of_a_thread_counts(Some(
+            deadlock::this_is_the_main_thread
+        )));
     }
 
     #[test]
