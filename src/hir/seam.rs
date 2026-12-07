@@ -306,6 +306,8 @@ pub fn check_seam_buffers(
 /// startup time. If the solver cannot start, each obligation reports that it was not verified.
 pub struct Solver {
     backend: Backend,
+    /// With both solvers: each disagreement of the two, as `vx_solver::disagreement` says.
+    disagreements: Vec<String>,
 }
 
 enum Backend {
@@ -313,6 +315,8 @@ enum Backend {
     Z3(Option<Pipe>),
     /// A session of the solver written in Vx, or why it could not start.
     Vx(Result<crate::hir::vx_solver::Session, String>),
+    /// Both. The verdict is the one of z3.
+    Both(Option<Pipe>, Result<crate::hir::vx_solver::Session, String>),
 }
 
 struct Pipe {
@@ -328,22 +332,31 @@ const SENTINEL: &str = "<<SEAM-DONE>>";
 const VX_PREAMBLE: &str = "(set-option :produce-proofs true)\n";
 
 impl Solver {
-    /// The solver that `VX_SOLVER` chooses: the one written in Vx for `vx`, else z3. Never fails
-    /// here: if the solver cannot be started, `query` reports each obligation as undischarged
-    /// rather than certifying it (Vx#374).
+    /// The solver that `VX_SOLVER` chooses: the one written in Vx for `vx`, both for `both`,
+    /// else z3. Never fails here: if the solver cannot be started, `query` reports each obligation
+    /// as undischarged rather than certifying it (Vx#374).
     pub fn new() -> Self {
-        if crate::hir::vx_solver::chosen() {
-            Self::vx()
-        } else {
-            Self::z3()
+        use crate::hir::vx_solver::Choice;
+        match crate::hir::vx_solver::choice() {
+            Choice::Z3 => Self::z3(),
+            Choice::Vx => Self::vx(),
+            Choice::Both => Solver::with(Backend::Both(
+                Self::start().ok(),
+                crate::hir::vx_solver::library_path().and_then(|p| Self::session_at(&p)),
+            )),
+        }
+    }
+
+    fn with(backend: Backend) -> Self {
+        Solver {
+            backend,
+            disagreements: Vec::new(),
         }
     }
 
     /// A z3 process, whatever `VX_SOLVER` says.
     pub fn z3() -> Self {
-        Solver {
-            backend: Backend::Z3(Self::start().ok()),
-        }
+        Solver::with(Backend::Z3(Self::start().ok()))
     }
 
     /// A session of the solver written in Vx, whatever `VX_SOLVER` says. vxc checks each of its
@@ -351,25 +364,35 @@ impl Solver {
     pub fn vx() -> Self {
         match crate::hir::vx_solver::library_path() {
             Ok(path) => Self::vx_at(&path),
-            Err(e) => Solver {
-                backend: Backend::Vx(Err(e)),
-            },
+            Err(e) => Solver::with(Backend::Vx(Err(e))),
         }
     }
 
     /// A session of the solver written in Vx, from the library at `path`.
     pub fn vx_at(path: &std::path::Path) -> Self {
-        let session = crate::hir::vx_solver::Session::open_at(path).and_then(|mut s| {
+        Solver::with(Backend::Vx(Self::session_at(path)))
+    }
+
+    /// z3 and a session of the solver written in Vx from the library at `path`, as for
+    /// `VX_SOLVER=both`. The verdict is the one of z3.
+    pub fn both_at(path: &std::path::Path) -> Self {
+        Solver::with(Backend::Both(Self::start().ok(), Self::session_at(path)))
+    }
+
+    /// The disagreements of the two solvers so far, when this has both.
+    pub fn disagreements(&self) -> &[String] {
+        &self.disagreements
+    }
+
+    fn session_at(path: &std::path::Path) -> Result<crate::hir::vx_solver::Session, String> {
+        crate::hir::vx_solver::Session::open_at(path).and_then(|mut s| {
             let reply = s.run(&format!("{PREAMBLE}{VX_PREAMBLE}"));
             if reply.is_empty() {
                 Ok(s)
             } else {
                 Err(format!("the solver did not take the preamble: {reply}"))
             }
-        });
-        Solver {
-            backend: Backend::Vx(session),
-        }
+        })
     }
 
     fn start() -> Result<Pipe, String> {
@@ -399,6 +422,19 @@ impl Solver {
             Backend::Z3(pipe) => Self::query_z3(pipe, body),
             Backend::Vx(Ok(session)) => Self::query_vx(session, body),
             Backend::Vx(Err(e)) => Err(crate::hir::solver::vx_missing_message(e)),
+            Backend::Both(pipe, session) => {
+                let from_z3 = Self::query_z3(pipe, body);
+                let from_vx = match session {
+                    Ok(session) => Self::ask_vx(session, body),
+                    Err(e) => Err(crate::hir::solver::vx_missing_message(e)),
+                };
+                let z3 = from_z3.as_ref().ok().map(|(violable, _)| *violable);
+                if let Some(report) = crate::hir::vx_solver::disagreement("seam.rs", z3, &from_vx) {
+                    crate::hir::vx_solver::report_disagreement(&report, body);
+                    self.disagreements.push(report);
+                }
+                from_z3
+            }
         }
     }
 
@@ -452,72 +488,34 @@ impl Solver {
         }
     }
 
-    /// The solver written in Vx answers the commands of `body` before its `check-sat`. vxc then
-    /// checks the answer: for `sat`, the values of every name in scope, and for `unsat`, the LRAT
-    /// proof against the clauses of its own bit-blaster. An answer that does not pass is an
-    /// error, so the obligation is reported as not verified.
-    ///
-    /// One call sends the obligation, `check-sat`, `get-value` of every name, `get-proof` and
-    /// `pop`. One of `get-value` and `get-proof` gives an error, because it does not fit the
-    /// answer.
+    /// The solver written in Vx answers the commands of `body` before its `check-sat`, and vxc
+    /// checks the answer (`vx_solver::Session::check`). An answer that does not pass is an error,
+    /// so the obligation is reported as not verified.
     fn query_vx(
         session: &mut crate::hir::vx_solver::Session,
         body: &str,
     ) -> Result<(bool, String), String> {
-        use crate::hir::smt_check;
+        use crate::hir::vx_solver::Answer;
+        match Self::ask_vx(session, body)? {
+            Answer::Sat(values) => {
+                let model: Vec<&str> = values.lines().map(str::trim).collect();
+                Ok((true, model.join(" ")))
+            }
+            Answer::Unsat => Ok((false, String::new())),
+            Answer::Unknown => Err("the solver written in Vx answered unknown".into()),
+        }
+    }
+
+    /// The answer of the solver written in Vx to the commands of `body` before its `check-sat`,
+    /// after vxc checked it, or why the check did not pass.
+    fn ask_vx(
+        session: &mut crate::hir::vx_solver::Session,
+        body: &str,
+    ) -> Result<crate::hir::vx_solver::Answer, String> {
         let Some((commands, _)) = body.split_once("(check-sat)") else {
             return Err("a seam obligation has no check-sat".into());
         };
-        // The commands in the session, as the checker reads them.
-        let in_scope = format!("{PREAMBLE}{VX_PREAMBLE}(push 1)\n{commands}");
-        let query = smt_check::Query::parse(&in_scope)
-            .map_err(|e| format!("vxc could not read its own query: {e}"))?;
-        let names: Vec<&str> = query.names().collect();
-        let reply = session.run(&format!(
-            "(push 1)\n{commands}(check-sat)\n(get-value ({}))\n(get-proof)\n(pop 1)\n",
-            names.join(" ")
-        ));
-        let blocks = reply_blocks(&reply);
-        let [answer, values, proof] = blocks.as_slice() else {
-            return Err(format!(
-                "the solver written in Vx gave an unexpected reply: {reply}"
-            ));
-        };
-        match *answer {
-            "sat\n" => query
-                .check_values(values)
-                .map_err(|e| {
-                    format!(
-                        "the solver written in Vx answered sat, and its values do not pass the \
-                         check of vxc: {e:?}"
-                    )
-                })
-                .map(|()| {
-                    let model: Vec<&str> = values.lines().map(str::trim).collect();
-                    (true, model.join(" "))
-                }),
-            "unsat\n" => {
-                let steps = proof
-                    .strip_prefix("(proof\n")
-                    .and_then(|p| p.strip_suffix(")\n"))
-                    .ok_or_else(|| {
-                        format!("the solver written in Vx answered unsat, with no proof: {proof}")
-                    })?;
-                query
-                    .check_proof(steps)
-                    .map_err(|e| {
-                        format!(
-                            "the solver written in Vx answered unsat, and its proof does not \
-                             pass the check of vxc: {e:?}"
-                        )
-                    })
-                    .map(|()| (false, String::new()))
-            }
-            other => Err(format!(
-                "the solver written in Vx answered {}",
-                other.trim()
-            )),
-        }
+        session.check(&format!("{PREAMBLE}{VX_PREAMBLE}"), commands)
     }
 
     /// Persistent-solver counterpart of [`check_seam`].
@@ -590,38 +588,6 @@ impl Solver {
     }
 }
 
-/// The replies in `text`, one for each command that gives one: `sat`, `unsat` or `unknown` on a
-/// line, or the lines up to the one where the parentheses close. A parenthesis in a string, as in
-/// the message of an error, does not count.
-fn reply_blocks(text: &str) -> Vec<&str> {
-    let mut blocks = Vec::new();
-    let mut start = 0;
-    let mut depth = 0i32;
-    let mut in_string = false;
-    for (i, b) in text.bytes().enumerate() {
-        match b {
-            b'"' => in_string = !in_string,
-            _ if in_string => {}
-            b'(' => depth += 1,
-            b')' => depth -= 1,
-            b'\n' if depth <= 0 => {
-                if text[start..i].trim().is_empty() {
-                    start = i + 1;
-                } else {
-                    blocks.push(&text[start..=i]);
-                    start = i + 1;
-                }
-                depth = 0;
-            }
-            _ => {}
-        }
-    }
-    if !text[start..].trim().is_empty() {
-        blocks.push(&text[start..]);
-    }
-    blocks
-}
-
 impl Default for Solver {
     fn default() -> Self {
         Self::new()
@@ -630,7 +596,7 @@ impl Default for Solver {
 
 impl Drop for Solver {
     fn drop(&mut self) {
-        if let Backend::Z3(Some(pipe)) = &mut self.backend {
+        if let Backend::Z3(Some(pipe)) | Backend::Both(Some(pipe), _) = &mut self.backend {
             use std::io::Write;
             // Best-effort clean shutdown; ignore errors (process may already be gone).
             let _ = pipe.stdin.write_all(b"(exit)\n");
@@ -948,7 +914,7 @@ mod tests {
                     names.join(" ")
                 ));
                 let t2 = std::time::Instant::now();
-                let blocks = reply_blocks(&reply);
+                let blocks = crate::hir::vx_solver::reply_blocks(&reply);
                 if blocks[0] == "sat\n" {
                     q.check_values(blocks[1]).unwrap();
                 } else {
@@ -981,23 +947,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn a_reply_splits_into_one_block_for_each_command() {
-        let reply = "sat\n((tag_x #b11)\n (val_x #x00))\n(error \"line 4: expected (\")\n";
-        assert_eq!(
-            reply_blocks(reply),
-            vec![
-                "sat\n",
-                "((tag_x #b11)\n (val_x #x00))\n",
-                "(error \"line 4: expected (\")\n"
-            ]
-        );
-        let reply = "unsat\n(error \"line 3: get-value needs a check-sat that answered sat\")\n\
-                     (proof\n3 0 1 2 0\n)\n";
-        assert_eq!(reply_blocks(reply).len(), 3);
-        assert_eq!(reply_blocks(reply)[2], "(proof\n3 0 1 2 0\n)\n");
     }
 
     #[test]

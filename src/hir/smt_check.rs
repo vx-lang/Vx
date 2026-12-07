@@ -7,13 +7,13 @@
 //===----------------------------------------------------------------------===//
 //
 // A checker for the answers of std::algo::smt, for bit-vector queries (QF_BV) and for integer
-// queries (QF_LIA). vxc reads the same SMT-LIB commands that it sends to the solver:
+// queries (QF_LIA and QF_NIA). vxc reads the same SMT-LIB commands that it sends to the solver:
 //
-// - For `sat`, it evaluates each assertion with the values that `get-value` gave. It knows the
-//   values of bit-vectors and Bools only.
-// - For `unsat`, it makes the clauses of the assertions itself. Each lemma of `get-proof` must
-//   follow from its certificate, a tree of Farkas certificates that src/hir/farkas.rs checks.
-//   Then the LRAT proof of `get-proof` must refute the clauses and the lemmas.
+// - For `sat`, it evaluates each assertion with the values that `get-value` gave.
+// - For `unsat`, it makes the clauses of the assertions itself. Each lemma of the simplex in
+//   `get-proof` must follow from its certificate, a tree of Farkas certificates that
+//   src/hir/farkas.rs checks. Each product lemma must be the clause of a tangent plane of a
+//   product. Then the LRAT proof of `get-proof` must refute the clauses and the lemmas.
 //
 // So a bug in the solver can make a check fail, but it cannot make vxc accept a false answer. The
 // translation follows the rules at the top of stdlib/std/algo/smt.vx, so that the clauses and
@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use num_bigint::BigInt;
 use num_integer::Integer;
 use num_traits::{One, Signed, Zero};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::hir::farkas;
 use crate::hir::lrat;
@@ -78,7 +78,9 @@ enum Op {
     Neg,
     /// The constant of the first argument times the second argument.
     Mul,
-    /// `(mod a k)` and `(div a k)`, with an Int constant `k` as the second argument.
+    /// `a * b` of two Ints. Neither is a constant.
+    Prod,
+    /// `(mod a d)` and `(div a d)` of two Ints.
     Mod,
     Div,
     /// `a <= b` and `a < b` of two Ints.
@@ -111,8 +113,16 @@ pub struct Query {
     assertions: Vec<usize>,
 }
 
-/// A value from `get-value`: the bits of a bit-vector, lowest first, or one bit for a Bool.
-pub type Model = HashMap<String, Vec<bool>>;
+/// A value from `get-value`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Value {
+    /// The bits of a bit-vector, lowest first, or one bit for a Bool.
+    Bits(Vec<bool>),
+    Int(BigInt),
+}
+
+/// The value of each name, from `get-value`.
+pub type Model = HashMap<String, Value>;
 
 #[derive(Clone, Debug, PartialEq)]
 enum Sexp<'a> {
@@ -338,8 +348,8 @@ impl Query {
                     }
                 }
                 "set-logic" => {
-                    if c.len() != 2 || !matches!(atom(&c[1])?, "QF_BV" | "QF_LIA") {
-                        return Err("only the logics QF_BV and QF_LIA are supported".into());
+                    if c.len() != 2 || !matches!(atom(&c[1])?, "QF_BV" | "QF_LIA" | "QF_NIA") {
+                        return Err("only the logics QF_BV, QF_LIA and QF_NIA are supported".into());
                     }
                 }
                 "check-sat" | "get-value" | "get-proof" | "echo" | "set-info" | "set-option"
@@ -552,13 +562,13 @@ impl Query {
         self.add(Op::Neg, INT, vec![a])
     }
 
-    /// `a * b`, where one of the two is a constant. The constant becomes the first argument.
-    fn mul_term(&mut self, a: usize, b: usize) -> Result<usize, String> {
+    /// `a * b`. A constant becomes the first argument.
+    fn mul_term(&mut self, a: usize, b: usize) -> usize {
         match (self.num(a), self.num(b)) {
-            (Some(x), Some(y)) => Ok(self.num_term(x * y)),
-            (Some(_), None) => Ok(self.add(Op::Mul, INT, vec![a, b])),
-            (None, Some(_)) => Ok(self.add(Op::Mul, INT, vec![b, a])),
-            (None, None) => Err("a product needs a constant on one side".into()),
+            (Some(x), Some(y)) => self.num_term(x * y),
+            (Some(_), None) => self.add(Op::Mul, INT, vec![a, b]),
+            (None, Some(_)) => self.add(Op::Mul, INT, vec![b, a]),
+            (None, None) => self.add(Op::Prod, INT, vec![a, b]),
         }
     }
 
@@ -680,7 +690,7 @@ impl Query {
                             let nb = self.neg_term(b);
                             self.add_term(r, nb)
                         }
-                        _ => self.mul_term(r, b)?,
+                        _ => self.mul_term(r, b),
                     };
                 }
                 Ok(r)
@@ -711,10 +721,7 @@ impl Query {
                 Self::exactly(args, 2)?;
                 self.all_have_width(args, INT)?;
                 let (a, k) = (args[0], args[1]);
-                let Some(kv) = self.num(k) else {
-                    return Err("mod and div need a constant divisor".into());
-                };
-                if let Some(av) = self.num(a) {
+                if let (Some(av), Some(kv)) = (self.num(a), self.num(k)) {
                     if !kv.is_zero() {
                         let (q, r) = div_mod_euclid(av, kv);
                         return Ok(self.num_term(if op == "mod" { r } else { q }));
@@ -815,9 +822,10 @@ impl Query {
             self.conjuncts(a, &mut conjuncts);
         }
         let mut fixed: Vec<Option<Vec<i32>>> = vec![None; self.names.len()];
+        let mut defs: Vec<Option<usize>> = vec![None; self.names.len()];
         let fixes: Vec<bool> = conjuncts
             .iter()
-            .map(|&c| self.try_fix(c, &mut fixed))
+            .map(|&c| self.try_fix(c, &mut fixed) || self.try_define(c, &mut defs))
             .collect();
         let mut b = Blaster {
             clauses: vec![vec![TRUE]],
@@ -826,6 +834,7 @@ impl Query {
             xors: FxHashMap::default(),
             memo: vec![None; self.terms.len()],
             fixed,
+            defs,
             name_var: vec![None; self.names.len()],
             sums: vec![None; self.terms.len()],
             lia: Vec::new(),
@@ -834,6 +843,9 @@ impl Query {
             atom_table: FxHashMap::default(),
             atom_of: FxHashMap::default(),
             quotients: FxHashMap::default(),
+            divisions: FxHashMap::default(),
+            products: FxHashMap::default(),
+            product_of: FxHashMap::default(),
         };
         for (&c, fixes) in conjuncts.iter().zip(fixes) {
             if !fixes {
@@ -898,10 +910,55 @@ impl Query {
         true
     }
 
+    /// Whether conjunct `t` defines an Int name, by the rules at the top of stdlib/std/algo/smt.vx:
+    /// `(= x t)` or `(= t x)`, `x` first, with a name `x` that has no definition yet, and a term `t`
+    /// that does not mention `x`, also through the definitions of the names in `t`.
+    fn try_define(&self, t: usize, defs: &mut [Option<usize>]) -> bool {
+        let term = &self.terms[t];
+        if term.op != Op::Eq || self.width(term.args[0]) != INT {
+            return false;
+        }
+        let (a, b) = (term.args[0], term.args[1]);
+        self.define(a, b, defs) || self.define(b, a, defs)
+    }
+
+    /// Defines the name of term `name` as the term `t`, when it has no definition yet and `t` does
+    /// not mention it.
+    fn define(&self, name: usize, t: usize, defs: &mut [Option<usize>]) -> bool {
+        let Op::Name(n) = self.terms[name].op else {
+            return false;
+        };
+        if defs[n].is_some() || self.mentions(t, n, defs) {
+            return false;
+        }
+        defs[n] = Some(t);
+        true
+    }
+
+    /// Whether term `t` mentions the name `n`, also through the definitions `defs`.
+    fn mentions(&self, t: usize, n: usize, defs: &[Option<usize>]) -> bool {
+        let mut seen = FxHashSet::default();
+        let mut stack = vec![t];
+        while let Some(u) = stack.pop() {
+            if !seen.insert(u) {
+                continue;
+            }
+            match self.terms[u].op {
+                Op::Name(m) if m == n => return true,
+                Op::Name(m) => stack.extend(defs[m]),
+                _ => stack.extend(&self.terms[u].args),
+            }
+        }
+        false
+    }
+
     /// Whether each assertion holds with the values `model`. Each name of the assertions needs a
-    /// value of its width.
+    /// value of its sort.
     pub fn holds(&self, model: &Model) -> Result<bool, String> {
-        let mut memo = vec![None; self.terms.len()];
+        let mut memo = Memo {
+            bits: vec![None; self.terms.len()],
+            ints: vec![None; self.terms.len()],
+        };
         for &a in &self.assertions {
             if !self.eval(a, model, &mut memo)?[0] {
                 return Ok(false);
@@ -910,19 +967,75 @@ impl Query {
         Ok(true)
     }
 
-    /// The value of term `t`, lowest bit first.
-    fn eval(
-        &self,
-        t: usize,
-        model: &Model,
-        memo: &mut Vec<Option<Vec<bool>>>,
-    ) -> Result<Vec<bool>, String> {
-        if let Some(v) = &memo[t] {
+    /// The value of the Int term `t`.
+    fn eval_int(&self, t: usize, model: &Model, memo: &mut Memo) -> Result<BigInt, String> {
+        if let Some(v) = &memo.ints[t] {
             return Ok(v.clone());
         }
         let term = &self.terms[t];
-        if term.width == INT || matches!(term.op, Op::Le | Op::Lt) {
-            return Err("vxc does not check the values of Int terms".into());
+        assert_eq!(term.width, INT, "eval_int of a term that is not an Int");
+        let int = |memo: &mut Memo, i: usize| self.eval_int(term.args[i], model, memo);
+        let v = match &term.op {
+            Op::Name(i) => {
+                let (name, _) = &self.names[*i];
+                match model.get(name) {
+                    Some(Value::Int(v)) => v.clone(),
+                    Some(Value::Bits(_)) => {
+                        return Err(format!("the value of {name} is not an Int"))
+                    }
+                    None => return Err(format!("the model has no value for {name}")),
+                }
+            }
+            Op::Num(v) => v.clone(),
+            Op::Add => int(memo, 0)? + int(memo, 1)?,
+            Op::Neg => -int(memo, 0)?,
+            Op::Mul | Op::Prod => int(memo, 0)? * int(memo, 1)?,
+            Op::Mod | Op::Div => {
+                let k = int(memo, 1)?;
+                // SMT-LIB gives no value to a division by 0, so no model can show that it holds.
+                if k.is_zero() {
+                    return Err("a div or mod by 0 has no value".into());
+                }
+                let (q, r) = div_mod_euclid(&int(memo, 0)?, &k);
+                if term.op == Op::Mod {
+                    r
+                } else {
+                    q
+                }
+            }
+            Op::Ite => {
+                if self.eval(term.args[0], model, memo)?[0] {
+                    int(memo, 1)?
+                } else {
+                    int(memo, 2)?
+                }
+            }
+            other => unreachable!("{other:?} is not an Int term"),
+        };
+        memo.ints[t] = Some(v.clone());
+        Ok(v)
+    }
+
+    /// The value of the Bool or bit-vector term `t`, lowest bit first.
+    fn eval(&self, t: usize, model: &Model, memo: &mut Memo) -> Result<Vec<bool>, String> {
+        if let Some(v) = &memo.bits[t] {
+            return Ok(v.clone());
+        }
+        let term = &self.terms[t];
+        assert_ne!(term.width, INT, "eval of an Int term");
+        // A comparison of Ints, or an `=` of Ints.
+        let ints = matches!(term.op, Op::Le | Op::Lt)
+            || (term.op == Op::Eq && self.terms[term.args[0]].width == INT);
+        if ints {
+            let x = self.eval_int(term.args[0], model, memo)?;
+            let y = self.eval_int(term.args[1], model, memo)?;
+            let v = vec![match term.op {
+                Op::Le => x <= y,
+                Op::Lt => x < y,
+                _ => x == y,
+            }];
+            memo.bits[t] = Some(v.clone());
+            return Ok(v);
         }
         let mut a = Vec::new();
         for &x in &term.args {
@@ -932,9 +1045,11 @@ impl Query {
         let v = match &term.op {
             Op::Name(i) => {
                 let (name, _) = &self.names[*i];
-                let v = model
-                    .get(name)
-                    .ok_or_else(|| format!("the model has no value for {name}"))?;
+                let v = match model.get(name) {
+                    Some(Value::Bits(v)) => v,
+                    Some(Value::Int(_)) => return Err(format!("the value of {name} is an Int")),
+                    None => return Err(format!("the model has no value for {name}")),
+                };
                 if v.len() != w.max(1) {
                     return Err(format!("the value of {name} has the wrong width"));
                 }
@@ -1003,13 +1118,27 @@ impl Query {
             Op::RotateLeft(k) => (0..w).map(|i| a[0][(i + w - *k as usize) % w]).collect(),
             Op::RotateRight(k) => (0..w).map(|i| a[0][(i + *k as usize) % w]).collect(),
             Op::BvComp => vec![a[0] == a[1]],
-            Op::Num(_) | Op::Add | Op::Neg | Op::Mul | Op::Mod | Op::Div | Op::Le | Op::Lt => {
+            Op::Num(_)
+            | Op::Add
+            | Op::Neg
+            | Op::Mul
+            | Op::Prod
+            | Op::Mod
+            | Op::Div
+            | Op::Le
+            | Op::Lt => {
                 unreachable!("an Int term returned above")
             }
         };
-        memo[t] = Some(v.clone());
+        memo.bits[t] = Some(v.clone());
         Ok(v)
     }
+}
+
+/// The values of the terms that `Query::eval` and `Query::eval_int` found.
+struct Memo {
+    bits: Vec<Option<Vec<bool>>>,
+    ints: Vec<Option<BigInt>>,
 }
 
 fn not(x: &[bool]) -> Vec<bool> {
@@ -1053,6 +1182,8 @@ struct Blaster {
     fixed: Vec<Option<Vec<i32>>>,
     /// The variable of the simplex of each Int name, once the translation meets it.
     name_var: Vec<Option<usize>>,
+    /// The term that defines each Int name, or None. A defined name has the sum of its term.
+    defs: Vec<Option<usize>>,
     /// The sum of each Int term, once the translation meets it.
     sums: Vec<Option<Sum>>,
     /// The variables of the simplex, from 0: None for an integer variable, else the terms of a
@@ -1067,11 +1198,19 @@ struct Blaster {
     atom_of: FxHashMap<i32, usize>,
     /// The variable `q` of `(div t k)`, by the sum `t` and `k`. The `r` of `(mod t k)` is `q + 1`.
     quotients: FxHashMap<(Sum, BigInt), usize>,
+    /// The variable `q` of `(div t d)`, by the sums `t` and `d`, for a `d` with variables.
+    divisions: FxHashMap<(Sum, Sum), usize>,
+    /// The variable `p` of each product, by its two sums.
+    products: FxHashMap<(Sum, Sum), usize>,
+    /// The two sums of each product, by its variable `p`.
+    product_of: FxHashMap<usize, (Sum, Sum)>,
 }
 
 /// A sum of integer variables of the simplex plus a constant. The variables are in order, and no
 /// coefficient is 0.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// The order of `Ord` is the order of the two sums in the key of a product: the terms one by one, a
+/// sum that is the start of the other first, and then the constants.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct Sum {
     terms: Vec<(usize, BigInt)>,
     constant: BigInt,
@@ -1273,17 +1412,15 @@ impl Blaster {
                 terms: Vec::new(),
                 constant: c.clone(),
             },
-            Op::Name(i) => {
-                let v = match self.name_var[*i] {
-                    Some(v) => v,
-                    None => {
-                        let v = self.new_int_var();
-                        self.name_var[*i] = Some(v);
-                        v
-                    }
-                };
-                var_sum(v)
-            }
+            Op::Name(i) => match (self.defs[*i], self.name_var[*i]) {
+                (Some(d), _) => self.linear(q, d),
+                (None, Some(v)) => var_sum(v),
+                (None, None) => {
+                    let v = self.new_int_var();
+                    self.name_var[*i] = Some(v);
+                    var_sum(v)
+                }
+            },
             Op::Add => {
                 let a = self.linear(q, term.args[0]);
                 let b = self.linear(q, term.args[1]);
@@ -1300,12 +1437,33 @@ impl Blaster {
                 let b = self.linear(q, term.args[1]);
                 combine(&b, c, None)
             }
-            Op::Mod | Op::Div => {
-                let k = q
-                    .num(term.args[1])
-                    .expect("mod and div have a constant divisor");
+            Op::Prod => {
                 let a = self.linear(q, term.args[0]);
-                let quotient = self.quotient(&a, k);
+                let b = self.linear(q, term.args[1]);
+                if a.terms.is_empty() {
+                    combine(&b, &a.constant, None)
+                } else if b.terms.is_empty() {
+                    combine(&a, &b.constant, None)
+                } else {
+                    var_sum(self.product(a, b))
+                }
+            }
+            Op::Mod | Op::Div => {
+                let quotient = match q.num(term.args[1]) {
+                    Some(k) => {
+                        let a = self.linear(q, term.args[0]);
+                        self.quotient(&a, k)
+                    }
+                    None => {
+                        let a = self.linear(q, term.args[0]);
+                        let d = self.linear(q, term.args[1]);
+                        if d.terms.is_empty() {
+                            self.quotient(&a, &d.constant)
+                        } else {
+                            self.quotient_by_sum(a, d)
+                        }
+                    }
+                };
                 var_sum(if term.op == Op::Div {
                     quotient
                 } else {
@@ -1341,9 +1499,111 @@ impl Blaster {
         self.clauses.push(vec![-below]);
         let negative = self.le_literal(&var_sum(r), &minus_one);
         self.clauses.push(vec![-negative]);
-        let small = self.le_literal(&var_sum(r), &(k.abs() - &one));
+        let most = k.abs() - &one;
+        let small = self.le_literal(&var_sum(r), &most);
         self.clauses.push(vec![small]);
+        // `q` is 0 when `t` is from 0 to `|k| - 1`.
+        let below_zero = self.le_literal(a, &minus_one);
+        let in_range = self.le_literal(a, &most);
+        let q_most = self.le_literal(&var_sum(q), &BigInt::zero());
+        self.clauses.push(vec![below_zero, -in_range, q_most]);
+        let q_below = self.le_literal(&var_sum(q), &minus_one);
+        self.clauses.push(vec![below_zero, -in_range, -q_below]);
         q
+    }
+
+    /// The variable `p` of the product of the sums `a` and `b`, as `Session::product` makes it. A
+    /// new product keeps `a` and `b` in this order.
+    fn product(&mut self, a: Sum, b: Sum) -> usize {
+        let swap = b < a;
+        let key = if swap { (b, a) } else { (a, b) };
+        if let Some(&p) = self.products.get(&key) {
+            return p;
+        }
+        let p = self.new_int_var();
+        self.products.insert(key.clone(), p);
+        let (first, second) = key;
+        let sums = if swap {
+            (second, first)
+        } else {
+            (first, second)
+        };
+        self.product_of.insert(p, sums);
+        p
+    }
+
+    /// The variable `q` of `(div t d)` for the sums `a` of `t` and `d`, as
+    /// `Session::quotient_by_sum` makes it.
+    fn quotient_by_sum(&mut self, a: Sum, d: Sum) -> usize {
+        let key = (a, d);
+        if let Some(&q) = self.divisions.get(&key) {
+            return q;
+        }
+        let q = self.new_int_var();
+        let r = self.new_int_var();
+        self.divisions.insert(key.clone(), q);
+        let (a, d) = key;
+        let p = self.product(d.clone(), var_sum(q));
+        let one = BigInt::one();
+        let minus_one = -&one;
+        let zero = BigInt::zero();
+        let not_negative = -self.le_literal(&d, &minus_one);
+        let not_positive = self.le_literal(&d, &zero);
+        let p_r = combine(&var_sum(p), &one, Some((&var_sum(r), &one)));
+        let rest = combine(&a, &one, Some((&p_r, &minus_one)));
+        let at_most = self.le_literal(&rest, &zero);
+        self.clauses.push(vec![not_negative, at_most]);
+        self.clauses.push(vec![not_positive, at_most]);
+        let under = self.le_literal(&rest, &minus_one);
+        self.clauses.push(vec![not_negative, -under]);
+        self.clauses.push(vec![not_positive, -under]);
+        let negative = self.le_literal(&var_sum(r), &minus_one);
+        self.clauses.push(vec![not_negative, -negative]);
+        self.clauses.push(vec![not_positive, -negative]);
+        let r_minus_d = combine(&var_sum(r), &one, Some((&d, &minus_one)));
+        let small = self.le_literal(&r_minus_d, &minus_one);
+        self.clauses.push(vec![not_positive, small]);
+        let r_plus_d = combine(&var_sum(r), &one, Some((&d, &one)));
+        let small_too = self.le_literal(&r_plus_d, &minus_one);
+        self.clauses.push(vec![not_negative, small_too]);
+        q
+    }
+
+    /// The clause of the product lemma of form `form`, from 1 to 4, of the product with the
+    /// variable `p` at the point `(s, t)`, as `Session::add_tangent` makes it. Makes the atoms
+    /// that the solver made for it.
+    fn tangent_clause(
+        &mut self,
+        p: usize,
+        s: &BigInt,
+        t: &BigInt,
+        form: u8,
+    ) -> Result<Vec<i32>, LemmaError> {
+        let (a, b) = self
+            .product_of
+            .get(&p)
+            .cloned()
+            .ok_or(LemmaError::NotAProduct { var: p })?;
+        let one = BigInt::one();
+        let p_ta = combine(&var_sum(p), &one, Some((&a, &-t)));
+        let e = combine(&p_ta, &one, Some((&b, &-s)));
+        let c = -(s * t);
+        let la = if form == 1 || form == 3 {
+            self.le_literal(&a, &(s - &one))
+        } else {
+            -self.le_literal(&a, s)
+        };
+        let lb = if form == 1 || form == 4 {
+            self.le_literal(&b, &(t - &one))
+        } else {
+            -self.le_literal(&b, t)
+        };
+        let le = if form <= 2 {
+            -self.le_literal(&e, &(&c - &one))
+        } else {
+            self.le_literal(&e, &c)
+        };
+        Ok(vec![la, lb, le])
     }
 
     /// The sum of the Int term `(ite c a b)` at `t`, as `Session::int_ite` makes it.
@@ -1585,7 +1845,15 @@ impl Blaster {
             Op::RotateLeft(k) => (0..w).map(|i| a[0][(i + w - *k as usize) % w]).collect(),
             Op::RotateRight(k) => (0..w).map(|i| a[0][(i + *k as usize) % w]).collect(),
             Op::BvComp => vec![self.equal_bits(&a[0], &a[1])],
-            Op::Num(_) | Op::Add | Op::Neg | Op::Mul | Op::Mod | Op::Div | Op::Le | Op::Lt => {
+            Op::Num(_)
+            | Op::Add
+            | Op::Neg
+            | Op::Mul
+            | Op::Prod
+            | Op::Mod
+            | Op::Div
+            | Op::Le
+            | Op::Lt => {
                 unreachable!("an Int term or comparison returned above")
             }
         };
@@ -1595,7 +1863,7 @@ impl Blaster {
 }
 
 /// Reads the answer of `get-value`: `((name value) ...)`, with values such as `#x2a`, `#b101`,
-/// `true` and `false`.
+/// `true`, `false`, `42` and `(- 42)`.
 pub fn parse_values(text: &str) -> Result<Model, String> {
     let mut model = Model::new();
     for s in parse_sexps(text)? {
@@ -1609,16 +1877,28 @@ pub fn parse_values(text: &str) -> Result<Model, String> {
             if pair.len() != 2 {
                 return Err("expected (name value)".into());
             }
-            let value = atom(&pair[1])?;
-            let bits = match value {
-                "true" => vec![true],
-                "false" => vec![false],
-                _ => literal_bits(value)?,
+            let value = match &pair[1] {
+                Sexp::List(minus) => match minus.as_slice() {
+                    [Sexp::Atom("-"), Sexp::Atom(digits)] => Value::Int(-natural(digits)?),
+                    _ => return Err("expected a value".into()),
+                },
+                Sexp::Atom("true") => Value::Bits(vec![true]),
+                Sexp::Atom("false") => Value::Bits(vec![false]),
+                Sexp::Atom(a) if a.starts_with('#') => Value::Bits(literal_bits(a)?),
+                Sexp::Atom(digits) => Value::Int(natural(digits)?),
             };
-            model.insert(atom(&pair[0])?.to_string(), bits);
+            model.insert(atom(&pair[0])?.to_string(), value);
         }
     }
     Ok(model)
+}
+
+/// The number of `digits`, decimal digits only.
+fn natural(digits: &str) -> Result<BigInt, String> {
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("not a number: {digits}"));
+    }
+    Ok(digits.parse().expect("decimal digits are a number"))
 }
 
 /// Why vxc did not accept an answer of the solver.
@@ -1657,6 +1937,10 @@ pub enum LemmaError {
     UnknownVariable { var: usize },
     /// The tree of certificates is not valid.
     Tree(farkas::TreeError),
+    /// A product lemma names variable `var`, which is not the variable of a product.
+    NotAProduct { var: usize },
+    /// The literals of a product lemma are not `expected`, the clause of its form at its point.
+    NotTheTangent { expected: Vec<i32> },
 }
 
 /// A lemma of `get-proof`: a clause from the simplex, with the tree of certificates that shows
@@ -1666,6 +1950,39 @@ struct Lemma {
     id: usize,
     clause: Vec<i32>,
     nodes: Vec<CertNode>,
+}
+
+/// A clause of `get-proof` after the clauses of the assertions.
+#[derive(Debug)]
+enum ProofLemma {
+    /// `(lemma <id> <literals> <nodes>)`, a lemma of the simplex.
+    Simplex(Lemma),
+    /// `(product <id> <literals> (tangent <p> <s> <t> <form>))`: the product lemma of form `form`
+    /// of the product with the variable `p` at the point `(s, t)`.
+    Product {
+        id: usize,
+        clause: Vec<i32>,
+        p: usize,
+        s: BigInt,
+        t: BigInt,
+        form: u8,
+    },
+}
+
+impl ProofLemma {
+    fn id(&self) -> usize {
+        match self {
+            ProofLemma::Simplex(l) => l.id,
+            ProofLemma::Product { id, .. } => *id,
+        }
+    }
+
+    fn clause(&self) -> &[i32] {
+        match self {
+            ProofLemma::Simplex(l) => &l.clause,
+            ProofLemma::Product { clause, .. } => clause,
+        }
+    }
 }
 
 /// A node of the tree of a lemma, as `Session::write_lemma` writes it.
@@ -1728,11 +2045,58 @@ fn parse_literal(s: &Sexp<'_>) -> Result<i32, String> {
     }
 }
 
-/// Reads one `(lemma <id> <literals> <nodes>)`.
-fn parse_lemma(s: &Sexp<'_>) -> Result<Lemma, String> {
+/// Reads an integer such as `-7`.
+fn parse_integer(s: &Sexp<'_>) -> Result<BigInt, String> {
+    let a = atom(s)?;
+    let digits = a.strip_prefix('-').unwrap_or(a);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("not an integer: {a}"));
+    }
+    a.parse().map_err(|_| format!("not an integer: {a}"))
+}
+
+/// Reads one `(product <id> <literals> (tangent <p> <s> <t> <form>))`.
+fn parse_product(l: &[Sexp<'_>]) -> Result<ProofLemma, String> {
+    let id = parse_index(l.get(1).ok_or("expected (product <id>")?)?;
+    let mut clause = Vec::new();
+    let mut i = 2;
+    while let Some(lit @ Sexp::Atom(_)) = l.get(i) {
+        clause.push(parse_literal(lit)?);
+        i += 1;
+    }
+    let (Some(Sexp::List(t)), None) = (l.get(i), l.get(i + 1)) else {
+        return Err(format!("product lemma {id} needs one (tangent"));
+    };
+    let [Sexp::Atom("tangent"), p, s, t, form] = t.as_slice() else {
+        return Err(format!(
+            "product lemma {id}: expected (tangent <p> <s> <t> <form>)"
+        ));
+    };
+    let form = match atom(form)? {
+        "1" => 1,
+        "2" => 2,
+        "3" => 3,
+        "4" => 4,
+        other => return Err(format!("product lemma {id}: no form {other}")),
+    };
+    Ok(ProofLemma::Product {
+        id,
+        clause,
+        p: parse_index(p)?,
+        s: parse_integer(s)?,
+        t: parse_integer(t)?,
+        form,
+    })
+}
+
+/// Reads one `(lemma <id> <literals> <nodes>)` or one `(product ...)`.
+fn parse_lemma(s: &Sexp<'_>) -> Result<ProofLemma, String> {
     let Sexp::List(l) = s else {
         return Err("expected (lemma".into());
     };
+    if l.first() == Some(&Sexp::Atom("product")) {
+        return parse_product(l);
+    }
     if l.first() != Some(&Sexp::Atom("lemma")) || l.len() < 2 {
         return Err("expected (lemma <id>".into());
     }
@@ -1794,11 +2158,11 @@ fn parse_lemma(s: &Sexp<'_>) -> Result<Lemma, String> {
     if nodes.is_empty() {
         return Err(format!("lemma {id} has no certificate"));
     }
-    Ok(Lemma { id, clause, nodes })
+    Ok(ProofLemma::Simplex(Lemma { id, clause, nodes }))
 }
 
 /// Splits the text of `get-proof` into its lemmas and the LRAT steps after them.
-fn parse_lemmas(proof: &str) -> Result<(Vec<Lemma>, &str), String> {
+fn parse_lemmas(proof: &str) -> Result<(Vec<ProofLemma>, &str), String> {
     let mut lemmas = Vec::new();
     let mut rest = proof.trim_start();
     while rest.starts_with('(') {
@@ -2013,29 +2377,44 @@ impl Query {
 
     /// Checks an `unsat` answer of this query with `proof`, the text of `get-proof`:
     ///
-    /// - Each lemma follows from its tree of certificates.
+    /// - Each lemma of the simplex follows from its tree of certificates.
+    /// - Each product lemma is the clause of its form at its point.
     /// - The LRAT steps after the lemmas show that the clauses of the assertions and the lemmas
     ///   have no solution. The lemmas are input clauses, after the clauses of the assertions.
     pub fn check_proof(&self, proof: &str) -> Result<(), Rejected> {
         let (lemmas, steps) = parse_lemmas(proof).map_err(Rejected::LemmaFormat)?;
         let steps = lrat::parse_lrat(steps).map_err(Rejected::ProofFormat)?;
-        let b = self.translate();
+        let mut b = self.translate();
         let mut clauses = b.clauses.clone();
         for lemma in &lemmas {
-            let error = if lemma.id != clauses.len() + 1 {
+            let error = if lemma.id() != clauses.len() + 1 {
                 Some(LemmaError::WrongId {
                     expected: clauses.len() + 1,
                 })
             } else {
-                b.check_lemma(lemma).err()
+                match lemma {
+                    ProofLemma::Simplex(l) => b.check_lemma(l).err(),
+                    ProofLemma::Product {
+                        clause,
+                        p,
+                        s,
+                        t,
+                        form,
+                        ..
+                    } => match b.tangent_clause(*p, s, t, *form) {
+                        Ok(expected) if expected == *clause => None,
+                        Ok(expected) => Some(LemmaError::NotTheTangent { expected }),
+                        Err(e) => Some(e),
+                    },
+                }
             };
             if let Some(error) = error {
                 return Err(Rejected::Lemma {
-                    id: lemma.id,
+                    id: lemma.id(),
                     error,
                 });
             }
-            clauses.push(lemma.clause.clone());
+            clauses.push(lemma.clause().to_vec());
         }
         lrat::check(&clauses, &steps).map_err(Rejected::Proof)
     }
@@ -2150,9 +2529,9 @@ mod tests {
         )
         .unwrap();
         let mut model = Model::new();
-        model.insert("x".into(), bits(0x0f, 8));
-        model.insert("y".into(), bits(0x3c, 8));
-        model.insert("z".into(), bits(0b110110, 6));
+        model.insert("x".into(), Value::Bits(bits(0x0f, 8)));
+        model.insert("y".into(), Value::Bits(bits(0x3c, 8)));
+        model.insert("z".into(), Value::Bits(bits(0b110110, 6)));
         let cases: &[(&str, u64, usize)] = &[
             ("(bvnot x)", 0xf0, 8),
             ("(bvand x y)", 0x0c, 8),
@@ -2186,7 +2565,10 @@ mod tests {
             let t = q2
                 .term(&parse_sexps(term).unwrap()[0], &mut symbols)
                 .unwrap();
-            let mut memo = vec![None; q2.terms.len()];
+            let mut memo = Memo {
+                bits: vec![None; q2.terms.len()],
+                ints: vec![None; q2.terms.len()],
+            };
             assert_eq!(
                 q2.eval(t, &model, &mut memo).unwrap(),
                 bits(*value, *w),
@@ -2241,6 +2623,69 @@ mod tests {
     }
 
     #[test]
+    fn a_model_of_ints_is_checked_with_the_smt_lib_meaning_of_each_operator() {
+        let q = "(declare-const x Int)\n(declare-const y Int)\n(assert (<= 0 x 10))\n\
+                 (assert (= (+ x (* 2 y)) 7))\n(assert (= (mod x 3) 1))\n(assert (> y (- 5)))\n";
+        assert_eq!(check_sat(q, "((x 1) (y 3))"), Ok(()));
+        assert_eq!(check_sat(q, "((x 7) (y 0))"), Ok(()));
+        assert_eq!(check_sat(q, "((x 4) (y 3))"), Err(Rejected::False));
+        assert_eq!(check_sat(q, "((x (- 5)) (y 6))"), Err(Rejected::False));
+        // SMT-LIB rounds `div` so that `mod` is never below 0, also for a divisor below 0.
+        for (term, holds) in [
+            ("(= (mod x 3) 1)", true),
+            ("(= (div x 3) (- 1))", true),
+            ("(= (mod x (- 3)) 1)", true),
+            ("(= (div x (- 3)) 1)", true),
+            ("(= (ite (< x 0) (- x) x) 2)", true),
+            ("(= (ite (> x 0) x (- x)) 2)", true),
+            ("(distinct x (- 2))", false),
+            ("(>= x (- 2))", true),
+            ("(< x (- 2))", false),
+        ] {
+            let q = format!("(declare-const x Int)\n(assert {term})\n");
+            let want = if holds { Ok(()) } else { Err(Rejected::False) };
+            assert_eq!(check_sat(&q, "((x (- 2)))"), want, "{term}");
+        }
+        // A product of two names, and `mod` and `div` by a name, as in QF_NIA. With `x = -2` and
+        // `y = -3`, `x * y` is 6, and `-2 = -3 * 1 + 1`.
+        for (term, holds) in [
+            ("(= (* x y) 6)", true),
+            ("(= (* x y x) (- 12))", true),
+            ("(= (* x y) (- 6))", false),
+            ("(= (mod x y) 1)", true),
+            ("(= (div x y) 1)", true),
+            ("(= (mod y x) 1)", true),
+            ("(= (div y x) 2)", true),
+            ("(= (div y x) 1)", false),
+        ] {
+            let q = format!(
+                "(set-logic QF_NIA)\n(declare-const x Int)\n(declare-const y Int)\n\
+                 (assert {term})\n"
+            );
+            let want = if holds { Ok(()) } else { Err(Rejected::False) };
+            assert_eq!(check_sat(&q, "((x (- 2)) (y (- 3)))"), want, "{term}");
+        }
+        let q = "(declare-const x Int)\n(assert (= (mod x 0) 1))\n";
+        assert!(matches!(check_sat(q, "((x 1))"), Err(Rejected::Values(_))));
+        let q = "(declare-const x Int)\n(declare-const y Int)\n(assert (= (div x y) 1))\n";
+        assert!(matches!(
+            check_sat(q, "((x 1) (y 0))"),
+            Err(Rejected::Values(_))
+        ));
+        let q = "(declare-const x Int)\n(assert (<= x 1))\n";
+        for values in ["((x #x1))", "((x -1))", "((x (- (- 1))))", "((y 1))"] {
+            assert!(
+                matches!(check_sat(q, values), Err(Rejected::Values(_))),
+                "{values}"
+            );
+        }
+        assert_eq!(
+            check_sat(q, "((x 100000000000000000000000))"),
+            Err(Rejected::False)
+        );
+    }
+
+    #[test]
     fn commands_outside_the_subset_are_reported() {
         for (text, why) in [
             ("(assert (bvudiv a a))", "unknown name a"),
@@ -2255,16 +2700,8 @@ mod tests {
             ("(pop 1)", "pop of more scopes than push made"),
             ("(assert (or))", "wrong number of arguments"),
             (
-                "(set-logic QF_NIA)",
-                "only the logics QF_BV and QF_LIA are supported",
-            ),
-            (
-                "(declare-const x Int)\n(assert (= (* x x) 1))",
-                "a product needs a constant on one side",
-            ),
-            (
-                "(declare-const x Int)\n(assert (= (mod 7 x) 1))",
-                "mod and div need a constant divisor",
+                "(set-logic QF_LRA)",
+                "only the logics QF_BV, QF_LIA and QF_NIA are supported",
             ),
             (
                 "(declare-const x Int)\n(assert (bvult x x))",
@@ -2314,19 +2751,44 @@ mod tests {
                            (assert (= (mod x 3) (ite p 1 2)))\n(assert (= (mod x 3) 0))\n";
 
     const MOD_ITE_PROOF: &str = "\
-(lemma 18 11 -13 7
- (leaf (1 -11) (1 13) (1 -7)))
-(lemma 19 11 -13 8
- (leaf (1 -11) (1 13) (1 -8)))
-20 -11 0 13 10 0
-21 10 0 13 11 0
-22 14 -13 0 4 16 0
-23 13 0 17 15 0
-24 7 0 20 23 18 0
-25 6 0 24 9 0
-26 -8 0 25 7 0
-27 0 20 23 26 19 0
+(lemma 20 15 -17 11
+ (leaf (1 -15) (1 17) (1 -11)))
+(lemma 21 15 -17 12
+ (leaf (1 -15) (1 17) (1 -12)))
+22 -15 0 15 12 0
+23 14 0 15 13 0
+24 18 -17 0 4 18 0
+25 17 0 19 17 0
+26 11 0 22 25 20 0
+27 10 0 26 11 0
+28 -12 0 27 9 0
+29 0 22 25 28 21 0
 ";
+
+    #[test]
+    fn a_defined_name_gives_the_clauses_and_the_variables_of_its_term() {
+        let translate = |asserts: &str| {
+            let text = format!("(declare-const x Int)\n(declare-const y Int)\n{asserts}");
+            let b = Query::parse(&text).unwrap().translate();
+            (b.clauses, b.lia)
+        };
+        // `(= x (+ y 1))` defines `x`, so it adds no clause, and `x` has no variable.
+        assert_eq!(
+            translate("(assert (= x (+ y 1)))\n(assert (<= x 3))\n"),
+            translate("(assert (<= (+ y 1) 3))\n")
+        );
+        // `(= y (- x 1))` would define `y` with a term that mentions `y` through `x`, so it stays
+        // an assertion.
+        assert_eq!(
+            translate("(assert (= x (+ y 1)))\n(assert (= y (- x 1)))\n(assert (<= x 3))\n"),
+            translate("(assert (= y (- (+ y 1) 1)))\n(assert (<= (+ y 1) 3))\n")
+        );
+        // `(= (+ y 1) x)` defines `x` too. A second equality of `x` stays an assertion.
+        assert_eq!(
+            translate("(assert (= (+ y 1) x))\n(assert (= x (* 2 y)))\n(assert (<= x 3))\n"),
+            translate("(assert (= (+ y 1) (* 2 y)))\n(assert (<= (+ y 1) 3))\n")
+        );
+    }
 
     #[test]
     fn the_integer_clauses_follow_the_rules_of_std_algo_smt() {
@@ -2355,11 +2817,12 @@ mod tests {
             vec![None, None, Some(vec![(0, big(3)), (1, big(5))])]
         );
         // `(mod x 3)` adds `q` and `r`, and four unit clauses: the atoms `x - 3q - r <= 0` (2),
-        // `x - 3q - r <= -1` (3), `r <= -1` (4) and `r <= 2` (5). `(ite p 1 2)` adds `v`, after
-        // `p` gets the variable 6. Its clauses use the atoms `v <= 1` (7), `v <= 0` (8) and
-        // `v <= 2` (9). `=` is the AND gate 12 of `r - v <= 0` (10) and `r - v <= -1` (11). The
-        // second `(mod x 3)` has the same `q` and `r`, and `r = 0` is the AND gate 14 of the new
-        // atom `r <= 0` (13) and `r <= -1`.
+        // `x - 3q - r <= -1` (3), `r <= -1` (4) and `r <= 2` (5). Then `q` is 0 when `x` is from 0
+        // to 2: the atoms `x <= -1` (6), `x <= 2` (7), `q <= 0` (8) and `q <= -1` (9). `(ite p 1
+        // 2)` adds `v`, after `p` gets the variable 10. Its clauses use the atoms `v <= 1` (11),
+        // `v <= 0` (12) and `v <= 2` (13). `=` is the AND gate 16 of `r - v <= 0` (14) and
+        // `r - v <= -1` (15). The second `(mod x 3)` has the same `q` and `r`, and no more
+        // clauses. `r = 0` is the AND gate 18 of the new atom `r <= 0` (17) and `r <= -1`.
         assert_eq!(
             Query::parse(MOD_ITE).unwrap().clauses(),
             vec![
@@ -2368,18 +2831,20 @@ mod tests {
                 vec![-3],
                 vec![-4],
                 vec![5],
-                vec![-6, 7],
-                vec![-6, -8],
-                vec![6, 9],
-                vec![6, -7],
-                vec![-12, -11],
-                vec![-12, 10],
-                vec![12, 11, -10],
-                vec![12],
-                vec![-14, -4],
-                vec![-14, 13],
-                vec![14, 4, -13],
-                vec![14]
+                vec![6, -7, 8],
+                vec![6, -7, -9],
+                vec![-10, 11],
+                vec![-10, -12],
+                vec![10, 13],
+                vec![10, -11],
+                vec![-16, -15],
+                vec![-16, 14],
+                vec![16, 15, -14],
+                vec![16],
+                vec![-18, -4],
+                vec![-18, 17],
+                vec![18, 4, -17],
+                vec![18]
             ]
         );
         // `2x <= 5` is `x <= 2` after the division by the GCD 2, and `6 <= 4x` is `-x <= -2`,
@@ -2395,9 +2860,9 @@ mod tests {
         );
         // An `ite` takes the literal of its condition before the sums of its branches. So `y` is
         // variable 0 of the simplex, and `y <= 0` is the Boolean variable 2. Then `(mod x 2)` adds
-        // `x`, `q`, `r` and the row `x - 2q - r`, with the atoms 3 to 6. `v` is variable 5. Its
-        // clauses use the row `r - v`, variable 6, as `v - r <= 0` is the negation of
-        // `r - v <= -1` (7).
+        // `x`, `q`, `r` and the row `x - 2q - r`, with the atoms 3 to 6, and the atoms 7 to 10 of
+        // `q = 0` when `x` is 0 or 1. `v` is variable 5. Its clauses use the row `r - v`, variable
+        // 6, as `v - r <= 0` is the negation of `r - v <= -1` (11).
         let q = Query::parse(
             "(declare-const x Int)\n(declare-const y Int)\n\
              (assert (= (ite (<= y 0) (mod x 2) 0) 1))\n",
@@ -2411,14 +2876,16 @@ mod tests {
                 vec![-4],
                 vec![-5],
                 vec![6],
-                vec![-2, -7],
-                vec![-2, 8],
-                vec![2, 9],
-                vec![2, -10],
-                vec![-12, -9],
-                vec![-12, 11],
-                vec![12, 9, -11],
-                vec![12]
+                vec![7, -8, 9],
+                vec![7, -8, -10],
+                vec![-2, -11],
+                vec![-2, 12],
+                vec![2, 13],
+                vec![2, -14],
+                vec![-16, -13],
+                vec![-16, 15],
+                vec![16, 13, -15],
+                vec![16]
             ]
         );
         assert_eq!(
@@ -2433,6 +2900,88 @@ mod tests {
                 Some(vec![(3, big(1)), (5, big(-1))])
             ]
         );
+    }
+
+    #[test]
+    fn the_clauses_of_products_follow_the_rules_of_std_algo_smt() {
+        // `(* x y)` is the product `p`, variable 2 of the simplex. `p <= 6` (2) and `p <= 5` (3)
+        // make the AND gate 4 of `=`.
+        //
+        // `(mod x y)` adds `q` (3) and `r` (4), and the product `p'` (5) of `y` and `q`. Then
+        // `y <= -1` (5) and `y <= 0` (6) give the literals -5 for `y >= 0` and 6 for `y <= 0`.
+        // Each of `x - p' - r <= 0` (7), `x - p' - r >= 0` (the negation of 8) and `r >= 0` (the
+        // negation of 9) has a clause with each of the two. `r - y <= -1` is the negation of
+        // `y - r <= 0` (10), and `r + y <= -1` is 11. Last, `r = 1` is the AND gate 14 of
+        // `r <= 1` (12) and `r <= 0` (13).
+        let q = Query::parse(
+            "(set-logic QF_NIA)\n(declare-const x Int)\n(declare-const y Int)\n\
+             (assert (= (* x y) 6))\n(assert (= (mod x y) 1))\n",
+        )
+        .unwrap();
+        assert_eq!(
+            q.clauses(),
+            vec![
+                vec![1],
+                vec![-4, -3],
+                vec![-4, 2],
+                vec![4, 3, -2],
+                vec![4],
+                vec![-5, 7],
+                vec![6, 7],
+                vec![-5, -8],
+                vec![6, -8],
+                vec![-5, -9],
+                vec![6, -9],
+                vec![6, -10],
+                vec![-5, 11],
+                vec![-14, -13],
+                vec![-14, 12],
+                vec![14, 13, -12],
+                vec![14]
+            ]
+        );
+        let big = |n: i32| BigInt::from(n);
+        assert_eq!(
+            q.translate().lia,
+            vec![
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(vec![(0, big(1)), (4, big(-1)), (5, big(-1))]),
+                Some(vec![(1, big(1)), (4, big(-1))]),
+                Some(vec![(1, big(1)), (4, big(1))])
+            ]
+        );
+        // A product with a side whose sum has no variables is linear. `(- x x)` is 0, so the
+        // product is 0 and the assertion is false. A `mod` by such a sum is a `mod` by a constant,
+        // with the variables `x`, `y`, `q`, `r` and the row `y - 3q - r`, and no product.
+        let q = Query::parse(
+            "(declare-const x Int)\n(declare-const y Int)\n\
+             (assert (= (* (- x x) y) 1))\n(assert (= (mod y (+ x 3 (- x))) 1))\n",
+        )
+        .unwrap();
+        assert_eq!(q.translate().lia.len(), 5);
+        assert!(q.translate().products.is_empty());
+        assert_eq!(q.clauses()[1], vec![-1]);
+        // Two products of the same sums are one variable, in either order, and so are two `mod` of
+        // the same sums. So each comparison is of a sum with itself, which is true with no atom.
+        for term in [
+            "(<= (* x y) (* x y))",
+            "(<= (* x y) (* y x))",
+            "(<= (* (+ y 1) x) (* x (+ y 1)))",
+            "(= (mod x y) (mod x y))",
+            "(= (div (+ x 1) y) (div (+ x 1) y))",
+        ] {
+            let q = Query::parse(&format!(
+                "(declare-const x Int)\n(declare-const y Int)\n(assert {term})\n"
+            ))
+            .unwrap();
+            assert_eq!(q.clauses().last(), Some(&vec![1]), "{term}");
+            assert_eq!(q.translate().products.len(), 1, "{term}");
+        }
     }
 
     #[test]
@@ -2556,6 +3105,121 @@ mod tests {
         );
     }
 
+    /// `x >= 1`, `y >= 1` and `x * y < 1`, and the proof of std::algo::smt that no values fit.
+    /// The atoms `x <= 0`, `y <= 0` and `p <= 0` are 2 to 4, and the product `p` is variable 2 of
+    /// the simplex. The product lemmas 5 to 12 are the four forms at (0, 0) and at (1, 1).
+    const PRODUCT: &str = "(set-logic QF_NIA)\n(declare-const x Int)\n(declare-const y Int)\n\
+                           (assert (>= x 1))\n(assert (>= y 1))\n(assert (< (* x y) 1))\n";
+    const PRODUCT_PROOF: &str = "(product 5 5 6 -7\n (tangent 2 0 0 1))\n\
+                                 (product 6 2 3 8\n (tangent 2 1 1 1))\n\
+                                 (product 7 -2 -3 -7\n (tangent 2 0 0 2))\n\
+                                 (product 8 -9 -10 8\n (tangent 2 1 1 2))\n\
+                                 (product 9 5 -3 4\n (tangent 2 0 0 3))\n\
+                                 (product 10 2 -10 -11\n (tangent 2 1 1 3))\n\
+                                 (product 11 -2 6 4\n (tangent 2 0 0 4))\n\
+                                 (product 12 -9 3 -11\n (tangent 2 1 1 4))\n\
+                                 (lemma 13 -8 9 10 -4\n (leaf (1 8) (1 -9) (1 -10) (1 4)))\n\
+                                 (lemma 14 -8 9 3 -4\n (leaf (1 8) (1 -9) (1 -3) (1 4)))\n\
+                                 (lemma 15 -8 2 3 -4\n (leaf (1 8) (1 -2) (1 -3) (1 4)))\n\
+                                 16 8 0 2 3 6 0\n\
+                                 17 -10 -11 0 2 10 0\n\
+                                 18 -9 -11 0 3 12 0\n\
+                                 19 9 10 0 16 4 13 0\n\
+                                 20 9 0 16 3 4 14 0\n\
+                                 21 -11 0 20 18 0\n\
+                                 22 0 16 2 3 4 15 0\n";
+
+    /// The answer of the checker for `PRODUCT_PROOF` with `from` replaced by `to`.
+    fn product_with(from: &str, to: &str) -> Result<(), Rejected> {
+        assert!(PRODUCT_PROOF.contains(from), "{from}");
+        check_unsat(PRODUCT, &PRODUCT_PROOF.replacen(from, to, 1))
+    }
+
+    #[test]
+    fn a_proof_with_product_lemmas_passes() {
+        assert_eq!(check_unsat(PRODUCT, PRODUCT_PROOF), Ok(()));
+    }
+
+    #[test]
+    fn each_wrong_product_lemma_is_rejected() {
+        let lemma_6 = |error| Err(Rejected::Lemma { id: 6, error });
+        // At (1, 1), form 1 is `(x <= 0) (y <= 0) (p - x - y >= -1)`. Its last literal is the
+        // negation of the new atom `x + y - p <= 1`, 8. Lemma 6 must be that clause.
+        assert_eq!(
+            product_with("(product 6 2 3 8", "(product 6 2 3 -8"),
+            lemma_6(LemmaError::NotTheTangent {
+                expected: vec![2, 3, 8]
+            })
+        );
+        // At (2, 1), form 1 needs the new atoms `x <= 1` (8) and `x + 2y - p <= 2` (9).
+        assert_eq!(
+            product_with("(tangent 2 1 1 1)", "(tangent 2 2 1 1)"),
+            lemma_6(LemmaError::NotTheTangent {
+                expected: vec![8, 3, 9]
+            })
+        );
+        // Form 2 at (1, 1) is `(x >= 2) (y >= 2) (p - x - y >= -1)`.
+        assert_eq!(
+            product_with("(tangent 2 1 1 1)", "(tangent 2 1 1 2)"),
+            lemma_6(LemmaError::NotTheTangent {
+                expected: vec![-8, -9, 10]
+            })
+        );
+        // Variable 1 of the simplex is `y`, not a product.
+        assert_eq!(
+            product_with("(tangent 2 1 1 1)", "(tangent 1 1 1 1)"),
+            lemma_6(LemmaError::NotAProduct { var: 1 })
+        );
+        // The first lemma is clause 5, after the four clauses of the assertions.
+        assert_eq!(
+            product_with("(product 5 ", "(product 6 "),
+            Err(Rejected::Lemma {
+                id: 6,
+                error: LemmaError::WrongId { expected: 5 }
+            })
+        );
+        assert_eq!(
+            product_with("(tangent 2 0 0 1)", "(tangent 2 0 0 5)"),
+            Err(Rejected::LemmaFormat("product lemma 5: no form 5".into()))
+        );
+        // Without the product lemmas, the lemmas of the simplex do not have the next ids.
+        let without = &PRODUCT_PROOF[PRODUCT_PROOF.find("(lemma 13").unwrap()..];
+        assert_eq!(
+            check_unsat(PRODUCT, without),
+            Err(Rejected::Lemma {
+                id: 13,
+                error: LemmaError::WrongId { expected: 5 }
+            })
+        );
+    }
+
+    /// The proof of std::algo::smt for `PRODUCT` with `(* y x)`. The product keeps `y` as its first
+    /// sum, so atom 5 is `y <= -1`, and lemma 9, form 3 at (0, 0), is `(y <= -1) (x >= 1) (p <= 0)`.
+    const PRODUCT_Y_X_PROOF: &str = "(product 5 5 6 -7\n (tangent 2 0 0 1))\n\
+                                     (product 6 3 2 8\n (tangent 2 1 1 1))\n\
+                                     (product 7 -3 -2 -7\n (tangent 2 0 0 2))\n\
+                                     (product 8 -9 -10 8\n (tangent 2 1 1 2))\n\
+                                     (product 9 5 -2 4\n (tangent 2 0 0 3))\n\
+                                     (product 10 3 -10 -11\n (tangent 2 1 1 3))\n\
+                                     (product 11 -3 6 4\n (tangent 2 0 0 4))\n\
+                                     (product 12 -9 2 -11\n (tangent 2 1 1 4))\n\
+                                     (lemma 13 -8 10 9 -4\n (leaf (1 8) (1 -10) (1 -9) (1 4)))\n\
+                                     (lemma 14 -8 2 9 -4\n (leaf (1 8) (1 -2) (1 -9) (1 4)))\n\
+                                     (lemma 15 -8 2 3 -4\n (leaf (1 8) (1 -2) (1 -3) (1 4)))\n\
+                                     16 8 0 3 2 6 0\n\
+                                     17 -10 -11 0 3 10 0\n\
+                                     18 -9 -11 0 2 12 0\n\
+                                     19 10 9 0 16 4 13 0\n\
+                                     20 9 0 16 2 4 14 0\n\
+                                     21 -11 0 20 18 0\n\
+                                     22 0 16 2 3 4 15 0\n";
+
+    #[test]
+    fn a_product_keeps_its_sums_in_the_order_of_the_query() {
+        let query = PRODUCT.replace("(* x y)", "(* y x)");
+        assert_eq!(check_unsat(&query, PRODUCT_Y_X_PROOF), Ok(()));
+    }
+
     #[test]
     fn the_lrat_steps_need_the_lemmas() {
         // Without the lemma, step 13 names clause 10, which does not exist.
@@ -2569,7 +3233,7 @@ mod tests {
         );
         // The LRAT steps of MOD_ITE need its second lemma too.
         let one_lemma =
-            MOD_ITE_PROOF.replace("(lemma 19 11 -13 8\n (leaf (1 -11) (1 13) (1 -8)))\n", "");
+            MOD_ITE_PROOF.replace("(lemma 21 15 -17 12\n (leaf (1 -15) (1 17) (1 -12)))\n", "");
         assert!(matches!(
             check_unsat(MOD_ITE, &one_lemma),
             Err(Rejected::Proof(_))

@@ -95,7 +95,7 @@ fn main() -> i32 {
 (assert (bvudiv a a))
 (frobnicate)
 (declare-const a Bool)
-(set-logic QF_NIA)
+(set-logic QF_LRA)
 (echo \"still running\")
 (exit)
 (echo \"not reached\")
@@ -109,7 +109,7 @@ fn main() -> i32 {
   // CHECK-NEXT: {{^}}(error "line 12: unknown operator bvudiv"){{$}}
   // CHECK-NEXT: {{^}}(error "line 13: unknown command frobnicate"){{$}}
   // CHECK-NEXT: {{^}}(error "line 14: already declared: a"){{$}}
-  // CHECK-NEXT: {{^}}(error "line 15: unsupported logic QF_NIA"){{$}}
+  // CHECK-NEXT: {{^}}(error "line 15: unsupported logic QF_LRA"){{$}}
   // CHECK-NEXT: {{^}}"still running"{{$}}
   // CHECK-NOT: not reached
 

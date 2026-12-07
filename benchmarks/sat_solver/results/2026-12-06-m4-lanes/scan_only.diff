@@ -1,0 +1,39 @@
+--- a/stdlib/std/algo/sat.vx
++++ b/stdlib/std/algo/sat.vx
+@@ -164,6 +164,7 @@
+   // a variable got a value.
+   theory : Vec<bool>,
+   theory_values : i64,
++  scanned : i64,
+ }
+
+ impl Solver {
+@@ -215,7 +216,8 @@
+       stopped_at : 0i64,
+       pending : NONE,
+       theory : Vec<bool>::new(),
+-      theory_values : 0i64
++      theory_values : 0i64,
++      scanned : 0i64
+     };
+   }
+
+@@ -978,15 +980,16 @@
+     if LANE_PF_CAP > 0 && m > LANE_PF_CAP {
+       m = LANE_PF_CAP;
+     }
+-    let arena = self.arena.as_mut_ptr() as *const i32;
++    let mut open = 0i64;
+     let mut t = 0;
+     while t < m {
+       let w = self.watches[false_lit].get(t);
+       if self.values.get(watch_blocker(w)) != TRUE {
+-        prefetch_read(offset(arena, watch_clause(w) as i64));
++        open += watch_clause(w) as i64;
+       }
+       t += 1;
+     }
++    self.scanned += open;
+   }
+
+   // Propagates each literal of the trail that is not propagated yet: a clause whose other

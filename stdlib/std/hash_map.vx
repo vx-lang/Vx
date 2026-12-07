@@ -24,10 +24,8 @@ extern {
   pub fn vx_hash_map_new_i32_i32() -> *mut i8;
   /// Insert a value under a key, replacing whatever was there.
   pub fn vx_hash_map_insert_i32_i32(ptr : *mut i8, key : i32, val : i32) -> i32;
-  /// A pointer to the value under a key, or null when the key is absent.
-  ///
-  /// Vx cannot test a pointer against null (Vx#714), so `contains_key` is the way to ask
-  /// whether the key is there.
+  /// A pointer to the value under a key, or null when the key is absent. `is_null_mut` from
+  /// `core::ptr` tests for null.
   pub fn vx_hash_map_get_i32_i32(ptr : *mut i8, key : i32) -> *mut i8;
   /// Is the key present?
   pub fn vx_hash_map_contains_key_i32_i32(ptr : *mut i8, key : i32) -> Bool;
@@ -40,10 +38,8 @@ extern {
   pub fn vx_hash_map_new_i32_f32() -> *mut i8;
   /// Insert a value under a key, replacing whatever was there.
   pub fn vx_hash_map_insert_i32_f32(ptr : *mut i8, key : i32, val : f32) -> i32;
-  /// A pointer to the value under a key, or null when the key is absent.
-  ///
-  /// Vx cannot test a pointer against null (Vx#714), so `contains_key` is the way to ask
-  /// whether the key is there.
+  /// A pointer to the value under a key, or null when the key is absent. `is_null_mut` from
+  /// `core::ptr` tests for null.
   pub fn vx_hash_map_get_i32_f32(ptr : *mut i8, key : i32) -> *mut i8;
   /// Is the key present?
   pub fn vx_hash_map_contains_key_i32_f32(ptr : *mut i8, key : i32) -> Bool;
@@ -57,8 +53,9 @@ extern {
 }
 
 // Each slot has a control byte. A slot that never held a key has `MAP_EMPTY`, and a search stops
-// at a group that has one. A slot whose key was removed has `MAP_DELETED`, and a search goes on
-// past it. A slot with a key has the top 7 bits of the hash of the key, so its top bit is 0.
+// at a window of 16 slots that has one. A slot whose key was removed has `MAP_DELETED`, and a
+// search goes on past it. A slot with a key has the top 7 bits of the hash of the key, so its top
+// bit is 0.
 const MAP_EMPTY : u8 = 255u8;
 const MAP_DELETED : u8 = 128u8;
 
@@ -70,33 +67,38 @@ struct MapEntry<K, V> {
 
 /// A map from keys to values, as Rust's `HashMap`. A key type needs `Hash` and `Eq`.
 ///
-/// The table has a power-of-2 number of groups of 16 slots. Each slot has a control byte, which
+/// The table has a power-of-2 number of slots, at least 16. Each slot has a control byte, which
 /// tells if the slot has a key. For a slot with a key, it also holds the top 7 bits of the hash of
-/// the key. A search compares the 7 bits with the 16 control bytes of a group in one vector
-/// compare, and compares a key only where its 7 bits match. A search starts at the group that the
-/// low bits of the hash give. It stops at the key, or at a group with a slot that never held a
-/// key. When 7 of each 8 slots hold a key or held one, the table grows to twice as many slots.
-/// When removes left it at most half full, it is rebuilt at the same size instead.
+/// the key. A search starts at the slot that the low bits of the hash give. It compares the 7 bits
+/// with the control bytes of the 16 slots from there in one vector compare, and compares a key
+/// only where its 7 bits match. It stops at the key, or at a window of 16 slots with a slot that
+/// never held a key. A new key goes in the first free slot of its search, so a search usually
+/// meets the key at its first match of 7 bits, as in Rust's hashbrown. When 7 of each 8 slots
+/// hold a key or held one, the table grows to twice as many slots. When removes left it at most
+/// half full, it is rebuilt at the same size instead.
 ///
 /// The hash is `FoldHasher`, with two random seeds for each map. So a program cannot know in
 /// advance which keys get the same hash, and keys from a source it does not trust cannot make
 /// the map slow. The order of `keys` and `values` differs from one map to the next.
 ///
 /// With some seeds, keys that are close together, as small integers are, get the same 7 bits in
-/// one group, and each search for them compares more keys. A map counts the keys that went into
-/// a group with a key of the same 7 bits, or past the first group of their search. When more
+/// one window, and each search for them compares more keys. A map counts the keys that went into
+/// a window with a key of the same 7 bits, or past the first window of their search. When more
 /// than 1 key in 8 did, the map takes new seeds and puts each key in its new place.
 struct HashMap<K, V> {
-  // The control bytes, one for each slot.
+  // The control bytes, one for each slot, and then a copy of the first 16, so that a window of
+  // 16 slots that starts near the end can be read in one load.
   ctrl : *mut u8,
   // `groups * 16` slots. Only a slot whose control byte has a top bit of 0 holds a value.
   entries : *mut MapEntry<K, V>,
   groups : i32,
+  // `groups * 16 - 1`: the slot number of a hash is the hash `&` this.
+  mask : u32,
   len : i32,
   // How many keys can go in slots that never held one, before the table grows.
   growth_left : i32,
-  // How many keys went into a group with a key of the same tag, or past the first group of their
-  // search, since the keys last moved to a new table.
+  // How many keys went into a window with a key of the same tag, or past the first window of
+  // their search, since the keys last moved to a new table.
   crowded : i32,
   seed0 : u64,
   seed1 : u64,
@@ -118,6 +120,20 @@ fn map_group(ctrl : *mut u8, g : i32) -> <16 x u8> {
     mlir!( inputs : (%p = p : !llvm.ptr), returns : <16 x u8>, dialects : ["llvm"]) {
       %r = llvm.load %p {
         alignment = 16 : i64
+      } : !llvm.ptr -> vector<16 x i8>
+      macro.yield %r : vector<16 x i8>
+    }
+  };
+}
+
+// The control bytes of the 16 slots from slot `at` on. A window that starts in the last 15 slots
+// goes on into the copy of the first 16 control bytes.
+fn map_window(ctrl : *mut u8, at : u32) -> <16 x u8> {
+  let p = add(ctrl as *const u8, at as usize);
+  return unsafe {
+    mlir!( inputs : (%p = p : !llvm.ptr), returns : <16 x u8>, dialects : ["llvm"]) {
+      %r = llvm.load %p {
+        alignment = 1 : i64
       } : !llvm.ptr -> vector<16 x i8>
       macro.yield %r : vector<16 x i8>
     }
@@ -148,9 +164,10 @@ fn map_match_full(group : <16 x u8>) -> u64 {
   return (group < deleted).to_bitmask();
 }
 
-// Marks each of the `groups * 16` slots as one that never held a key.
+// Marks each of the `groups * 16` slots, and the copy of the first 16, as slots that never held a
+// key.
 fn map_fill_empty(ctrl : *mut u8, groups : i32) -> void {
-  for i in 0..groups * 16 {
+  for i in 0..groups * 16 + 16 {
     unsafe { ctrl[i] = MAP_EMPTY; }
   }
 }
@@ -186,13 +203,14 @@ impl<K : Hash + Eq, V> HashMap<K, V> {
     while groups * 14 < n {
       groups = groups * 2;
     }
-    let ctrl : *mut u8 = vec_alloc(1, (groups as i64) * 16);
+    let ctrl : *mut u8 = vec_alloc(1, (groups as i64) * 16 + 16, vec_align());
     map_fill_empty(ctrl, groups);
-    let entries : *mut MapEntry<K, V> = vec_alloc(sizeof<MapEntry<K, V>>(), (groups as i64) * 16);
+    let entries : *mut MapEntry<K, V> = vec_alloc(sizeof<MapEntry<K, V>>(), (groups as i64) * 16, heap_align<MapEntry<K, V>>());
     return HashMap<K, V> {
       ctrl : ctrl,
       entries : entries,
       groups : groups,
+      mask : (groups as u32) * 16u32 - 1u32,
       len : 0,
       growth_left : groups * 14,
       crowded : 0,
@@ -216,53 +234,60 @@ impl<K : Hash + Eq, V> HashMap<K, V> {
     return unsafe { self.ctrl[i] };
   }
 
+  // Sets the control byte of slot `i`, and its copy when `i` is one of the first 16. For a later
+  // slot, the second store writes the same byte again, as in hashbrown.
   fn set_ctrl_byte(self : &mut HashMap<K, V>, i : i32, byte : u8) -> void {
+    let mask = self.mask;
+    let copy = (((i as u32) - 16u32) & mask) + 16u32;
     unsafe { self.ctrl[i] = byte; }
+    unsafe { self.ctrl[copy] = byte; }
   }
 
-  // The slot that holds `key`, or -1.
+  // The slot that holds `key`, or -1. The slot numbers are u32, whose cast to usize needs no
+  // check.
   fn find(self : &HashMap<K, V>, key : &K, h : u64) -> i32 {
-    let mask = self.groups - 1;
+    let mask = self.mask;
     let tag = map_tag(h);
-    let mut g = (h as i32) & mask;
-    let mut stride = 0;
+    let mut at = (h as u32) & mask;
+    let mut stride = 0u32;
     loop {
-      let group = map_group(self.ctrl, g);
-      let mut m = map_match_tag(group, tag);
+      let window = map_window(self.ctrl, at);
+      let mut m = map_match_tag(window, tag);
       while m != 0u64 {
-        let i = g * 16 + map_lowest(m);
+        let i = (at + (m.trailing_zeros() as u32)) & mask;
         if unsafe { self.entries[i].key.eq(key) } {
-          return i;
+          return i as i32;
         }
         m = m & (m - 1u64);
       }
-      if map_match_empty(group) != 0u64 {
+      if map_match_empty(window) != 0u64 {
         return -1;
       }
-      // Groups 1, 2, 3, .. apart. With a power-of-2 number of groups, this visits each group.
-      stride = stride + 1;
-      g = (g + stride) & mask;
+      // Windows 16, 32, 48, .. slots apart. With a power-of-2 number of slots, the windows cover
+      // each slot.
+      stride = stride + 16u32;
+      at = (at + stride) & mask;
     }
   }
 
   // The first slot on the search path of `h` that holds no key, for a new key. The key is
-  // crowded when the slot is past the first group of the path, or when its group has a key with
-  // the same tag.
+  // crowded when the slot is past the first window of the path, or when that window has a key
+  // with the same tag.
   fn free_slot(self : &mut HashMap<K, V>, h : u64) -> i32 {
-    let mask = self.groups - 1;
-    let mut g = (h as i32) & mask;
-    let mut stride = 0;
-    let group = map_group(self.ctrl, g);
-    let mut f = map_match_free(group);
-    if f == 0u64 || map_match_tag(group, map_tag(h)) != 0u64 {
+    let mask = self.mask;
+    let mut at = (h as u32) & mask;
+    let mut stride = 0u32;
+    let window = map_window(self.ctrl, at);
+    let mut f = map_match_free(window);
+    if f == 0u64 || map_match_tag(window, map_tag(h)) != 0u64 {
       self.crowded = self.crowded + 1;
     }
     while f == 0u64 {
-      stride = stride + 1;
-      g = (g + stride) & mask;
-      f = map_match_free(map_group(self.ctrl, g));
+      stride = stride + 16u32;
+      at = (at + stride) & mask;
+      f = map_match_free(map_window(self.ctrl, at));
     }
-    return g * 16 + map_lowest(f);
+    return ((at + (f.trailing_zeros() as u32)) & mask) as i32;
   }
 
   // Moves each key to a new table of `groups` groups with the seeds `seed0` and `seed1`. Gives
@@ -396,10 +421,22 @@ impl<K : Hash + Eq, V> HashMap<K, V> {
     if i < 0 {
       return Option<V>::None();
     }
-    // A search stops at the first group with a slot that never held a key, so no search goes
-    // past a group that has one. In such a group, the slot can be one that never held a key.
-    // In a full group, a search for a key after it must go on, so the slot is marked.
-    if map_match_empty(map_group(self.ctrl, i >> 4)) != 0u64 {
+    // A search stops at the first window of 16 slots with a slot that never held a key. So slot
+    // `i` can become such a slot only when each window that has `i` has one too: when fewer than
+    // 16 slots in a row around `i` hold or held a key, as hashbrown counts them. Otherwise a
+    // search for a later key goes on past `i`, so the slot is marked.
+    let mask = self.mask;
+    let before = map_match_empty(map_window(self.ctrl, ((i as u32) - 16u32) & mask));
+    let after = map_match_empty(map_window(self.ctrl, i as u32));
+    let mut used_before = 16u64;
+    if before != 0u64 {
+      used_before = before.leading_zeros() - 48u64;
+    }
+    let mut used_after = 16u64;
+    if after != 0u64 {
+      used_after = after.trailing_zeros();
+    }
+    if used_before + used_after < 16u64 {
       self.set_ctrl_byte(i, MAP_EMPTY);
       self.growth_left = self.growth_left + 1;
     } else {
@@ -444,7 +481,7 @@ impl<K, V> Drop for HashMap<K, V> {
     unsafe { dealloc(ctrl, vec_align()) };
     if sizeof<MapEntry<K, V>>() > 0 {
       let entries : *mut i8 = self.entries;
-      unsafe { dealloc(entries, vec_align()) };
+      unsafe { dealloc(entries, heap_align<MapEntry<K, V>>()) };
     }
   }
 }

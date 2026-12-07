@@ -1,0 +1,7 @@
+(set-info :status sat)
+(set-option :rlimit 20000)
+(set-logic QF_NIA)
+(declare-const |n| Int)
+(assert (<= (- 2147483648) |n| (- 2147483648 1)))
+(assert (not (> (- (mod (+ (* (- (mod (+ (+ |n| |n|) 2147483648) 4294967296) 2147483648) |n|) 2147483648) 4294967296) 2147483648) 0)))
+(check-sat)

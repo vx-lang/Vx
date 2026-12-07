@@ -141,11 +141,16 @@ struct Access {
 struct Proof<'c> {
     /// The parameters with an `atomic` clause, for each function that has one.
     contracts: &'c HashMap<String, Vec<usize>>,
+    effects: &'c super::call_effects::CallEffects,
     /// The names of the generic functions.
     templates: &'c HashSet<String>,
     /// The shape of the tile of each `lanes::copy` out of shared memory, by the position of its
     /// call.
     copies_out: &'c HashMap<Span, Vec<u64>>,
+    /// Whether a call to this function writes only the callee's own frame. The checker froze
+    /// this before it checked any body, so a call the compiler has shown writes only its own
+    /// variables writes nothing that a pass may race with.
+    pure: &'c dyn Fn(&str) -> bool,
     /// The key of the loop's own variable.
     own: String,
     /// The values from outside the loop that are factors of its end, by key.
@@ -209,13 +214,16 @@ pub(crate) type LargestEnd = (Span, i128, ElementType);
 /// loop. If it then holds, the loops get the most passes that it allows, and the program checks
 /// each one at launch. Fewer passes only let more arithmetic fit its type: two indices that are
 /// the same in two passes stay the same, so a race stays an error.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn across_loop_race(
     f: &ForLoopStmt,
     level: &str,
     contracts: &HashMap<String, Vec<usize>>,
+    effects: &super::call_effects::CallEffects,
     templates: &HashSet<String>,
     copies_out: &HashMap<Span, Vec<u64>>,
     claims: &HashMap<String, (Claim, ElementType)>,
+    pure: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<LargestEnd>, (String, Span)> {
     let range = match &*f.iterable {
         Expr::Range(r) => int(&r.start).zip(int(&r.end)),
@@ -228,8 +236,10 @@ pub(crate) fn across_loop_race(
     let prove = |limits: HashMap<String, i128>| {
         let mut p = Proof {
             contracts,
+            effects,
             templates,
             copies_out,
+            pure,
             own: String::new(),
             end_factors: match &*f.iterable {
                 Expr::Range(r) => factors(&r.end),
@@ -835,11 +845,15 @@ impl Proof<'_> {
                 // Making a tensor writes only the new tensor.
                 // A lane reduction reads its tensor and writes nothing. The type checker
                 // refuses a name after `lanes::` that is not one.
-                let pure = crate::hir::check::parallel::parallel_pure_call(&fc.name)
+                // Main's call effects prove a callee writes nothing through a `writes_only()`
+                // contract; the purity fact proves it from the body. Either answer lets the
+                // call run in every pass of the loop.
+                let writes_nothing = (self.pure)(&fc.name)
+                    || !self.effects.for_callee(&fc.name).may_write_memory
                     || is_tensor_alloc_call(fc)
                     || fc.name.as_ref().starts_with("lanes::");
                 // A call with an atomic contract changes only the tensors that it names.
-                if let Some(params) = (!pure)
+                if let Some(params) = (!writes_nothing)
                     .then(|| self.contracts.get(fc.name.as_ref()))
                     .flatten()
                 {
@@ -853,7 +867,7 @@ impl Proof<'_> {
                     }
                     return;
                 }
-                if !pure {
+                if !writes_nothing {
                     let why = if fc.name.as_ref() == "barrier" {
                         "`barrier()` may not be in an `across` loop: the end of a lane loop is \
                          the barrier"
@@ -864,10 +878,11 @@ impl Proof<'_> {
                                 self.templates.contains(t)
                             });
                         format!(
-                            "the call to `{name}` may write through an argument, and the checker \
-                             does not read its body. If `{name}` writes no memory, give it \
-                             `ensures writes_only()`. If it only reads a tensor parameter `t`, \
-                             give it `ensures reads_only(t)`. Or write its work in the loop"
+                            "the call to `{name}` writes memory that another pass can see, or the \
+                             compiler cannot show that it writes only its own variables. If \
+                             `{name}` writes no memory, give it `ensures writes_only()`. If it \
+                             only reads a tensor parameter `t`, give it `ensures reads_only(t)`. \
+                             Or write its work in the loop"
                         )
                     };
                     self.fail(why, fc.span);

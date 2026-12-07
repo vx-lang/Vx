@@ -1,0 +1,61 @@
+//===- for_loop_over_an_empty_range.vx - Vx Compiler -----------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `for` loop over an empty range, such as `2..1`, runs no times. At -O2 the compiler unrolled a
+// loop with bounds known only at run time. The loop that it added for the last iterations started
+// below the start of the range, so `2..1` ran for -2, -1 and 0. The loop of `count_to_six` has
+// constant bounds. The compiler still unrolls it, and its numbers must not change.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run 2>&1 | FileCheck %s
+// RUN: vxc %s --run -O2 2>&1 | FileCheck %s
+// CHECK: count 2..1: seen=0
+// CHECK-NEXT: 2 3 4 5 6 7
+// CHECK-NEXT: count 2..8: seen=6
+// CHECK-NEXT: 0 1 2 3 4 5
+// CHECK-NEXT: count_to_six: seen=6
+import std::vec;
+
+// Prints each number from `lo` up to `hi`, and returns how many it printed. The `if` after the
+// loop reads `seen`, so the compiler does not tile the loop.
+fn count(lo : i32, hi : i32) -> i32 {
+  let mut seen = 0;
+  for p in lo..hi {
+    print!("{} ", p);
+    seen += 1;
+  }
+  if seen > 0 {
+    println!("");
+  }
+  return seen;
+}
+
+// Prints each number from 0 up to 6, and returns how many it printed. The loop runs 6 times,
+// which is not a multiple of 4.
+fn count_to_six() -> i32 {
+  let mut seen = 0;
+  for p in 0..6 {
+    print!("{} ", p);
+    seen += 1;
+  }
+  if seen > 0 {
+    println!("");
+  }
+  return seen;
+}
+
+fn main() -> i32 {
+  // The bounds come from a Vec, so that the compiler does not know them.
+  let mut bounds = Vec<i32>::new();
+  bounds.push(2);
+  bounds.push(1);
+  bounds.push(8);
+  let lo = bounds.get(0);
+  println!("count 2..1: seen={}", count(lo, bounds.get(1)));
+  println!("count 2..8: seen={}", count(lo, bounds.get(2)));
+  println!("count_to_six: seen={}", count_to_six());
+  return 0;
+}
