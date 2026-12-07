@@ -1,7 +1,7 @@
 # Post-quantum cryptography and proofs in Vx
 
 Status: proposed, for review. Tracking issue: #4700.
-Date: 2026-12-04
+Date: 2026-12-04. Updated 2026-12-07 with section 2.1.
 
 ## 1. Summary
 
@@ -52,6 +52,19 @@ Vx already holds most of the pieces needed to unify these layers in one compiler
 | Lean 4 proofs in CI | `formal/memory_model/lean/`, `.github/workflows/formal.yml` | CI already builds and checks the Lean 4 proofs of the memory model. The ring proofs of `vx_pqc` use the same setup. |
 
 One piece is not built yet. `vx.eq`, a checker that proves an optimized kernel equal to its plain reference, is a separate proposal in `docs/discussions/design-verified-kernels.md`. Section 6.2 and Workstream E depend on it.
+
+### 2.1 Lattice risk and replacing a scheme
+
+On 30 November 2026, Anthropic published quantum algorithms for some lattice problems (reference 35). One algorithm runs in quasi-polynomial time, between polynomial and exponential time, on some versions of the Ring-LWE and Module-LWE problems. The security of `ML-KEM` and `ML-DSA` depends on those problems. The algorithm beats earlier attacks only when each polynomial has far more than 256 coefficients. `ML-KEM` and `ML-DSA` both use 256. The Cryptography Incident Review Group (CIRG) called the scale of the attack "galactic", far too large to run in practice (reference 36). CIRG estimated that the attack costs far more than `2^1000` quantum operations against `ML-KEM-512` and `ML-DSA-44`. Anthropic reported no faster attack against any mainstream lattice scheme that runs on a classical (non-quantum) computer.
+
+CIRG expects the attack to improve. It recommends that systems continue the move to post-quantum cryptography, at the highest security level each application can support. CIRG also recommends hybrid schemes that combine different kinds of math, and systems that can replace a scheme quickly. This design answers each point:
+
+- **Every security level.** `vx_pqc` implements all three levels of `ML-KEM` and `ML-DSA`. Open question 7 asks which security level the documentation should recommend.
+- **Hybrids.** `hybrid.vx` combines `ML-KEM-768` with X25519. If an attack breaks `ML-KEM-768`, X25519 still protects the shared key against a classical computer.
+- **Schemes without lattices.** `SLH-DSA` needs only a hash function, and `HQC` uses error-correcting codes. After Gate B, Workstream D can start both without waiting for Workstream C to finish the lattice standards.
+- **Replacing a scheme.** Open question 8 asks whether all key encapsulation mechanisms (KEMs) should share one interface, and all signature schemes another.
+
+On 2 December 2026, the NSA advised an immediate transition to post-quantum cryptography for US national security systems (reference 38). On 4 December 2026, the Rust Foundation published a guide for Rust users (reference 39). The guide shows a trap for libraries. The `rustls` crate, a Rust TLS library, enabled post-quantum key exchange by default through a Cargo feature, a build option. Many crates disabled the default features of `rustls`. Their authors did not know that this also removed post-quantum key exchange. Therefore, the default key exchange in `vx_pqc` is the hybrid. A program uses a key exchange without `ML-KEM` only when the program names that scheme.
 
 ______________________________________________________________________
 
@@ -420,6 +433,8 @@ ______________________________________________________________________
 1. **Benchmark hardware:** Should the Gate C CPU baselines run on Apple M4 and Intel Xeon like `benchmarks/smt_solver/`?
 1. **Range facts:** Section 5.2 puts the bound of each NTT layer in the coefficient type. The fallback is a `forall` over a constant range, such as `0..256`, that the prover expands into one fact per lane. Which one costs less proof time, and which one also covers the lanes of a SIMD vector?
 1. **Constant-time select:** When a released LLVM that Vx uses has `llvm.ct.select`, should `vx.ct_select` move to it and drop its own inline assembly?
+1. **Recommended security level:** CIRG recommends the highest level that each application can support (section 2.1). Should the documentation and examples use `ML-KEM-1024` and `ML-DSA-87` by default, and use `ML-KEM-768` only inside the TLS hybrid?
+1. **One interface for each kind of scheme:** Should all KEMs implement one shared interface, and all signature schemes implement another? A program could then replace a scheme by changing one type. Both interfaces must follow section 5.5, so neither can depend on trait specialization.
 
 ______________________________________________________________________
 
@@ -434,7 +449,7 @@ ______________________________________________________________________
 1. **Draft FIPS 206** — *FFT Over NTRU-Lattice-Based Digital Signature Standard (`FN-DSA` / FALCON)*. Project page: <https://csrc.nist.gov/projects/post-quantum-cryptography> and specification <https://falcon-sign.info/>
 1. **NIST IR 8545** — *Status Report on the Fourth Round of the NIST Post-Quantum Cryptography Standardization Process* (March 2025, selecting `HQC`). DOI: <https://doi.org/10.6028/NIST.IR.8545> and HQC spec <https://pqc-hqc.org/>
 1. **NIST SP 800-208** — *Recommendation for Stateful Hash-Based Signature Schemes (`LMS`, `XMSS`)* (October 2020). DOI: <https://doi.org/10.6028/NIST.SP.800-208>
-1. **NIST IR 8547** — *Transition to Post-Quantum Cryptography Standards*. DOI: <https://doi.org/10.6028/NIST.IR.8547.ipd>
+1. **NIST IR 8547** — *Transition to Post-Quantum Cryptography Standards* (final, 27 October 2026). It deprecates RSA and elliptic-curve cryptography after 2030 and disallows both after 2035: <https://csrc.nist.gov/pubs/ir/8547/final>
 
 ### 11.2 IETF hybrid and protocol specifications
 
@@ -477,7 +492,15 @@ ______________________________________________________________________
 01. **`dudect`** — Reparaz, Balasch, Verbauwhede, *dude, is my code constant time?* (DATE 2017): <https://github.com/oreparaz/dudect>
 01. **NVIDIA `cuPQC` SDK** — GPU warp-cooperative NTT, SHA-3/SHAKE, `ML-KEM`, and `ML-DSA` kernels for batch throughput comparisons: <https://docs.nvidia.com/cuda/cupqc/>
 
-### 11.7 Vx codebase starting points
+### 11.7 Recent cryptanalysis and migration guidance
+
+35. **Anthropic lattice papers** — Four papers on lattice problems, with machine-checked Lean 4 proofs of their main theorems (30 November 2026). Paper 1 is *Galactic quasi-polynomial quantum algorithms for integral and module lattices*: <https://github.com/anthropics/formal-math/tree/main/lattices>
+01. **CIRG assessment** — Cryptography Incident Review Group, *Initial Assessment of Anthropic's Findings on Lattice Cryptography* (30 November 2026): <https://cirg.org/statements/1/>
+01. **Trail of Bits FAQ** — Keegan Ryan, *Answering your questions about Anthropic's lattice cryptography results* (1 December 2026): <https://blog.trailofbits.com/2026/12/01/answering-your-questions-about-anthropics-lattice-cryptography-results/>
+01. **NSA advisory** — *NSA Advises Immediate Transition to Post-Quantum Cryptography to Protect National Security Systems* (2 December 2026): <https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/>
+01. **Rust Foundation guide** — Adam Harvey and Walter Pearce, *Rust, Post-Quantum Cryptography, and You* (4 December 2026): <https://rustfoundation.org/media/rust-post-quantum-cryptography-and-you/>
+
+### 11.8 Vx codebase starting points
 
 - **Vx SMT solver & proof checkers:** [`stdlib/std/algo/smt.vx`](../../stdlib/std/algo/smt.vx), [`stdlib/std/algo/sat.vx`](../../stdlib/std/algo/sat.vx), [`stdlib/std/algo/simplex.vx`](../../stdlib/std/algo/simplex.vx), [`src/hir/smt_check.rs`](../../src/hir/smt_check.rs), [`src/hir/lrat.rs`](../../src/hir/lrat.rs), [`src/hir/farkas.rs`](../../src/hir/farkas.rs), [`docs/solver/README.md`](../solver/README.md).
 - **Contract & invariant lowering:** [`src/hir/prover.rs`](../../src/hir/prover.rs), [`src/hir/seam.rs`](../../src/hir/seam.rs), [`src/hir/check/type_invariants.rs`](../../src/hir/check/type_invariants.rs), [`src/hir/check/audit.rs`](../../src/hir/check/audit.rs).
