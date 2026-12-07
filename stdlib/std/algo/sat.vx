@@ -613,6 +613,10 @@ impl Solver {
     loop {
       let mut conflict = self.pending;
       self.pending = NONE;
+      // After a return to a lower level, a clause of `add_clause_now` can be false no more.
+      if conflict != NONE && !self.all_false(conflict) {
+        conflict = NONE;
+      }
       if conflict == NONE {
         conflict = self.propagate();
       }
@@ -764,6 +768,16 @@ impl Solver {
       self.cancel_until(top);
       self.pending = c;
     }
+  }
+
+  // Whether each literal of clause `c` is false.
+  fn all_false(self : &Solver, c : i32) -> bool {
+    for k in 0..self.arena.get(c) {
+      if self.values.get(self.arena.get(c + HEADER + k)) != FALSE {
+        return false;
+      }
+    }
+    return true;
   }
 
   // The order of literal `l` in a clause that `add_clause_now` adds: a literal that is not false
