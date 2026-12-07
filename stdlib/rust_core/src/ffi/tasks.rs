@@ -433,6 +433,7 @@ fn wait(task: &mut Task) {
 /// The start of a `tasks` block.
 #[no_mangle]
 pub extern "C" fn vx_tasks_begin() -> *mut VxTaskGroup {
+    crate::ffi::wait::this_thread_starts_tasks();
     tasks_begin(sched::program_scheduler())
 }
 
@@ -557,6 +558,7 @@ pub unsafe extern "C" fn vx_task_start_at(
     crate::ffi::wait::thread_started();
     let started = TASK_THREADS.run(
         Box::new(move |ready: &dyn Fn()| {
+            crate::ffi::wait::this_is_a_task_thread();
             let task_env = task_env;
             // The task starts with values of its own, and the thread gets its own back at the
             // end, as at the start of a new thread.
