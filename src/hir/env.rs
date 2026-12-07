@@ -1202,6 +1202,14 @@ impl<'a> TypeChecker<'a> {
         if already_bound {
             self.forget_value_facts_about(&name);
         }
+        debug_assert!(
+            already_bound || {
+                let new = std::collections::HashSet::from([name.as_str().into()]);
+                let names_it = |fact| crate::hir::check::raw::expr_mentions_any(fact, &new);
+                !self.consteval.constraints.iter().any(names_it)
+            },
+            "a fact names `{name}` before its `let`, so it could prove a false bound"
+        );
         let current_top = self.active_topology.clone();
         if let Some(scope) = self.scopes.last_mut() {
             scope.insert(name.into(), (ty, current_top));

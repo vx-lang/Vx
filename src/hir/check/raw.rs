@@ -1810,8 +1810,13 @@ fn neutral_fact() -> Expr {
     })
 }
 
-/// Whether `e` names any of `names`. The batch form of `expr_mentions`, for the end of a scope,
-/// which checks the facts of the function once against the scope's variables.
+/// Whether `e` names any of `names`. The end of a scope calls this once for each fact, with all
+/// the variables of the scope.
+///
+/// `expr_mentions` answers true for a kind of expression that it does not list, such as a method
+/// call. This function looks inside every kind, so the end of a scope keeps a fact with a method
+/// call that names no variable of the scope. This is sound, because `visit_expr` reaches every
+/// name that a fact can hold.
 pub(crate) fn expr_mentions_any(
     e: &Expr,
     names: &std::collections::HashSet<crate::symbol::Symbol>,
