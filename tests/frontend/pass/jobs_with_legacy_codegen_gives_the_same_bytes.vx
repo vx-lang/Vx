@@ -10,8 +10,8 @@
 // compile. The program has generic instances made by two functions, a comptime function, `Vec`
 // from std and two imported modules, because a parallel check can change their order. The
 // comptime function `eleven` folds, so it is not in the MLIR. Two functions use `?` and one
-// uses `vec!`. The checker names their values with a counter, but the names stay in one
-// function, so the compile takes the parallel path.
+// uses `vec!`. The checker names their values with a counter, so the names can differ from a
+// normal compile. They are not in the MLIR, so the compile takes the parallel path.
 //
 // RUN: vxc --package tests=tests --legacy-codegen --emit-mlir %s > %t.seq
 // RUN: vxc --package tests=tests -j 1 --legacy-codegen --emit-mlir %s > %t.j1 2> %t.err1

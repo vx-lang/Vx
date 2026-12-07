@@ -489,8 +489,8 @@ pub type CheckedModules = (
 /// `Ok(None)` when the program has a closure. The checker names a closure with a counter, as in
 /// `Closure_1`, and the name is in the MLIR. Each check starts the counter again, so the names
 /// are not the ones the sequential driver gives. The other names from counters, such as those
-/// of `?` and `vec!`, are local to one function, and the sequential driver also gives them again
-/// in each function.
+/// of `?` and `vec!`, can also differ from the sequential driver's names, because its counters
+/// do not start again in each function. But they name local values, and they are not in the MLIR.
 pub fn check_modules_for_ast_codegen(
     modules: Vec<VxModule>,
     sched: Schedule,
@@ -537,11 +537,17 @@ pub fn check_modules_for_ast_codegen(
         .collect();
 
     // A generic instance is made once in the sequential driver, the first time a check needs
-    // it. Here each check makes its own, so the first one by name is kept.
+    // it. Here each check makes its own, so the first one by name is kept. The sequential driver
+    // also keeps the instances of an unused imported function with an error.
     let mut seen = std::collections::HashSet::new();
     let mut functions: Vec<syntax::Function> = in_order
         .iter()
-        .flat_map(|c| c.monomorphs.iter().map(|(f, _)| f))
+        .flat_map(|c| {
+            c.monomorphs
+                .iter()
+                .chain(&c.dropped_monomorphs)
+                .map(|(f, _)| f)
+        })
         .filter(|f| seen.insert(f.name.clone()))
         .cloned()
         .collect();
@@ -699,6 +705,9 @@ struct FunctionCheck {
     function: String,
     diagnostics: crate::diagnostic::DiagnosticsVec,
     monomorphs: Vec<(syntax::Function, u64)>,
+    /// The generic instances of an unused imported function with an error. The flat code
+    /// generator drops them. The AST code generator keeps them, as the sequential driver does.
+    dropped_monomorphs: Vec<(syntax::Function, u64)>,
     worker: LocalWorkerState,
     module_idx: usize,
     generated_structs: Vec<syntax::StructDecl>,
@@ -1466,6 +1475,7 @@ fn check_one_function(
         function,
         diagnostics: errors,
         monomorphs: monos,
+        dropped_monomorphs: Vec::new(),
         worker,
         module_idx,
         generated_structs: gen_structs,
@@ -1537,9 +1547,9 @@ pub fn report_warnings(warnings: &[crate::diagnostic::Diagnostic]) {
 
 /// The errors to report from the imported modules' functions: all of them for a module outside
 /// the standard library, and those of the functions the program uses for a module of the
-/// standard library. An unused function with an error is removed from `modules`, together with
-/// the generic instances checking it created, because the code generator cannot compile it. See
-/// `imported_errors`.
+/// standard library. An unused function with an error is removed from `modules`, because the code
+/// generator cannot compile it. The generic instances that its check made move to
+/// `dropped_monomorphs`. See `imported_errors`.
 fn imported_errors_to_report(
     modules: &mut [VxModule],
     checks: &mut [FunctionCheck],
@@ -1584,7 +1594,7 @@ fn imported_errors_to_report(
                 is_used,
             ));
         } else {
-            c.monomorphs.clear();
+            c.dropped_monomorphs = std::mem::take(&mut c.monomorphs);
         }
     }
     errors.sort_by(|a, b| a.message.cmp(&b.message));
@@ -2343,6 +2353,7 @@ mod gid_stream_tests {
                 function: "main".to_string(),
                 diagnostics: crate::diagnostic::DiagnosticsVec::new(),
                 monomorphs: Vec::new(),
+                dropped_monomorphs: Vec::new(),
                 worker,
                 module_idx: 0,
                 generated_structs: Vec::new(),
