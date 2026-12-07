@@ -11072,6 +11072,104 @@ struct LookupOrZeroOpLowering : public OpRewritePattern<vx::LookupOrZeroOp> {
   }
 };
 
+/// `vx.rsqrt_estimate` as the estimate instruction of the target:
+///
+/// - x86-64 with AVX-512: `vrsqrt14ps` or `vrsqrt14pd`, with a relative error
+///   below 2^-14. A vector of 128 or 256 bits also needs AVX512VL.
+/// - other x86-64: `rsqrtps` for 4 `f32` lanes, and for 8 with AVX, with a
+///   relative error below 1.5 * 2^-12.
+/// - AArch64: `frsqrte` and one step of `frsqrts` for a vector of 128 bits.
+///   `frsqrts(a, b)` is `(3 - a * b) / 2`, so `y * frsqrts(x * y, y)` is one
+///   step of Newton's method, and the relative error is below 2^-12.
+///
+/// Any other target or vector gets `1 / sqrt(x)`, which has no error.
+///
+/// The module attribute `vx.cpu_features`, a list of feature names, gives the
+/// features of an x86-64 target. Without it, they are the features of the
+/// machine that runs the compiler, because `llc` gets `-mcpu=native`.
+struct RsqrtEstimateOpLowering : public OpRewritePattern<vx::RsqrtEstimateOp> {
+  using OpRewritePattern<vx::RsqrtEstimateOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(vx::RsqrtEstimateOp op,
+                                PatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    Value x = op.getX();
+    auto type = cast<VectorType>(op.getType());
+    Type element = type.getElementType();
+    bool f32 = element.isF32();
+    int64_t lanes = type.getNumElements();
+    int64_t bits = lanes * (f32 ? 32 : 64);
+    auto module = op->getParentOfType<ModuleOp>();
+    auto call = [&](const Twine &name, ValueRange args) -> Value {
+      return LLVM::CallIntrinsicOp::create(rewriter, loc, type,
+                                           rewriter.getStringAttr(name), args)
+          .getResult(0);
+    };
+
+    llvm::Triple target = targetOf(module);
+    if (target.getArch() == llvm::Triple::x86_64) {
+      auto has = [&](StringRef feature) { return cpuHas(module, feature); };
+      if ((bits == 512 && has("avx512f")) ||
+          ((bits == 128 || bits == 256) && has("avx512f") && has("avx512vl"))) {
+        // The other two operands are the lanes to keep and a mask: all ones
+        // keeps none of them.
+        Type maskType = rewriter.getIntegerType(lanes > 8 ? 16 : 8);
+        Value all = LLVM::ConstantOp::create(
+            rewriter, loc, maskType, rewriter.getIntegerAttr(maskType, -1));
+        rewriter.replaceOp(op, call(Twine("llvm.x86.avx512.rsqrt14.") +
+                                        (f32 ? "ps." : "pd.") + Twine(bits),
+                                    {x, x, all}));
+        return success();
+      }
+      if (f32 && bits == 128) {
+        rewriter.replaceOp(op, call("llvm.x86.sse.rsqrt.ps", {x}));
+        return success();
+      }
+      if (f32 && bits == 256 && has("avx")) {
+        rewriter.replaceOp(op, call("llvm.x86.avx.rsqrt.ps.256", {x}));
+        return success();
+      }
+    }
+    if (target.getArch() == llvm::Triple::aarch64 && bits == 128) {
+      StringRef suffix = f32 ? "v4f32" : "v2f64";
+      Value y = call(Twine("llvm.aarch64.neon.frsqrte.") + suffix, {x});
+      Value xy = LLVM::FMulOp::create(rewriter, loc, x, y);
+      Value step = call(Twine("llvm.aarch64.neon.frsqrts.") + suffix, {xy, y});
+      rewriter.replaceOpWithNewOp<LLVM::FMulOp>(op, y, step);
+      return success();
+    }
+    Value one = LLVM::ConstantOp::create(
+        rewriter, loc, type,
+        DenseElementsAttr::get(type, rewriter.getFloatAttr(element, 1.0)));
+    Value root = LLVM::SqrtOp::create(rewriter, loc, x);
+    rewriter.replaceOpWithNewOp<LLVM::FDivOp>(op, one, root);
+    return success();
+  }
+
+  /// The triple of the module, or else the machine that runs the compiler.
+  static llvm::Triple targetOf(ModuleOp module) {
+    if (auto name = module ? module->getAttrOfType<StringAttr>(
+                                 LLVM::LLVMDialect::getTargetTripleAttrName())
+                           : nullptr)
+      return llvm::Triple(name.getValue());
+    return llvm::Triple(llvm::sys::getProcessTriple());
+  }
+
+  static bool cpuHas(ModuleOp module, StringRef feature) {
+    if (auto list = module ? module->getAttrOfType<ArrayAttr>("vx.cpu_features")
+                           : nullptr)
+      return llvm::any_of(list, [&](Attribute a) {
+        auto name = dyn_cast<StringAttr>(a);
+        return name && name.getValue() == feature;
+      });
+    if (llvm::Triple(llvm::sys::getProcessTriple()).getArch() !=
+        llvm::Triple::x86_64)
+      return false;
+    static const llvm::StringMap<bool> host = llvm::sys::getHostCPUFeatures();
+    return host.lookup(feature);
+  }
+};
+
 //===----------------------------------------------------------------------===//
 // The two expansions of each lane op (`LaneOpInterface`)
 //===----------------------------------------------------------------------===//
@@ -14304,6 +14402,7 @@ struct ConvertVxToLLVMPass
     target.addIllegalOp<vx::BarrierOp>();
     target.addIllegalOp<vx::SubgroupScheduleBarrierOp>();
     target.addIllegalOp<vx::LookupOrZeroOp>();
+    target.addIllegalOp<vx::RsqrtEstimateOp>();
 
     LLVMTypeConverter typeConverter(&getContext());
     RewritePatternSet patterns(&getContext());
@@ -14317,6 +14416,7 @@ struct ConvertVxToLLVMPass
     patterns.add<BarrierOpLowering>(&getContext());
     patterns.add<SubgroupScheduleBarrierOpLowering>(&getContext());
     patterns.add<LookupOrZeroOpLowering>(&getContext());
+    patterns.add<RsqrtEstimateOpLowering>(&getContext());
     patterns.add<LaneOpLowering>(&getContext());
 
     adoptDeclaredRuntimeFns(getOperation());
@@ -16265,6 +16365,155 @@ struct RecursionInlinerPass
   }
 };
 
+// A loop that computes a variable from its own value, as `s = (s * A + B) % C`,
+// waits for each remainder before it starts the next one. LLVM computes a
+// remainder by a constant as `x - (x * magic >> k) * C`, three multiplications
+// in a row. When `s * A + B` stays below 2^32, the same remainder is the high
+// half of `(s * (A * M) + B * M) * C`, with `M = 2^64 / C + 1` and the first
+// products taken modulo 2^64 (Lemire, Kaser and Kurz, "Faster Remainder by
+// Direct Computation", 2019). That is two multiplications in a row.
+//
+// The pass rewrites an `i32` `arith.remui` by a constant that is not a power
+// of two, when the remainder goes back to a local variable and its dividend is
+// `s * A + B` for a load `s` of the same variable. Each value stored to the
+// variable must be a constant or a remainder by a constant, and the largest
+// one must keep `s * A + B` below 2^32. Only such a chain changes: no
+// vectorizer can vectorize it, and LLVM's own form vectorizes better.
+struct RemainderByMultiplyPass
+    : public PassWrapper<RemainderByMultiplyPass, OperationPass<func::FuncOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(RemainderByMultiplyPass)
+
+  llvm::StringRef getArgument() const override {
+    return "vx-remainder-by-multiply";
+  }
+
+  llvm::StringRef getDescription() const override {
+    return "Computes a remainder by a constant that a loop feeds back to its "
+           "own variable as the high half of a product";
+  }
+
+  // `rem` becomes the high half of `(s * a * m + b * m) * c`.
+  struct Rewrite {
+    arith::RemUIOp rem;
+    Value s;
+    uint64_t a;
+    uint64_t b;
+    uint64_t c;
+  };
+
+  static std::optional<uint64_t> constantOf(Value v) {
+    APInt value;
+    if (!matchPattern(v, m_ConstantInt(&value)) || value.getActiveBits() > 64)
+      return std::nullopt;
+    return value.getZExtValue();
+  }
+
+  // The largest value of `variable`, when only loads and stores use it and
+  // each stored value is a constant or a remainder by a constant.
+  static std::optional<uint64_t> largestValue(memref::AllocaOp variable) {
+    uint64_t largest = 0;
+    for (Operation *user : variable->getUsers()) {
+      if (isa<memref::LoadOp>(user))
+        continue;
+      auto store = dyn_cast<memref::StoreOp>(user);
+      if (!store || store.getMemRef() != variable.getResult())
+        return std::nullopt;
+      Value stored = store.getValueToStore();
+      std::optional<uint64_t> bound;
+      if (auto rem = stored.getDefiningOp<arith::RemUIOp>()) {
+        if (std::optional<uint64_t> c = constantOf(rem.getRhs()); c && *c > 0)
+          bound = *c - 1;
+      } else {
+        bound = constantOf(stored);
+      }
+      if (!bound)
+        return std::nullopt;
+      largest = std::max(largest, *bound);
+    }
+    return largest;
+  }
+
+  // `x` as `s * a + b` for a load `s`, with `a` and `b` constants. The
+  // canonicalizer puts the constant on the right of `+` and `*`.
+  static std::optional<std::tuple<memref::LoadOp, uint64_t, uint64_t>>
+  loadTimesPlus(Value x) {
+    uint64_t a = 1;
+    uint64_t b = 0;
+    if (auto add = x.getDefiningOp<arith::AddIOp>()) {
+      std::optional<uint64_t> k = constantOf(add.getRhs());
+      if (!k)
+        return std::nullopt;
+      b = *k;
+      x = add.getLhs();
+    }
+    if (auto mul = x.getDefiningOp<arith::MulIOp>()) {
+      std::optional<uint64_t> k = constantOf(mul.getRhs());
+      if (!k)
+        return std::nullopt;
+      a = *k;
+      x = mul.getLhs();
+    }
+    auto load = x.getDefiningOp<memref::LoadOp>();
+    if (!load || a == 0)
+      return std::nullopt;
+    return std::make_tuple(load, a, b);
+  }
+
+  void runOnOperation() override {
+    SmallVector<Rewrite> rewrites;
+    getOperation().walk([&](arith::RemUIOp rem) {
+      if (!rem.getType().isInteger(32))
+        return;
+      std::optional<uint64_t> c = constantOf(rem.getRhs());
+      if (!c || *c < 2 || llvm::isPowerOf2_64(*c))
+        return;
+      auto parts = loadTimesPlus(rem.getLhs());
+      if (!parts)
+        return;
+      auto [load, a, b] = *parts;
+      auto variable = load.getMemRef().getDefiningOp<memref::AllocaOp>();
+      if (!variable || variable.getType().getRank() != 0)
+        return;
+      bool storedBack = llvm::any_of(rem->getUsers(), [&](Operation *user) {
+        auto store = dyn_cast<memref::StoreOp>(user);
+        return store && store.getMemRef() == variable.getResult() &&
+               store.getValueToStore() == rem.getResult();
+      });
+      if (!storedBack)
+        return;
+      std::optional<uint64_t> largest = largestValue(variable);
+      if (!largest || b > UINT32_MAX || *largest > (UINT32_MAX - b) / a)
+        return;
+      rewrites.push_back({rem, load.getResult(), a, b, *c});
+    });
+
+    for (Rewrite &r : rewrites) {
+      OpBuilder b(r.rem);
+      Location loc = r.rem.getLoc();
+      Type i64 = b.getI64Type();
+      Type i128 = b.getIntegerType(128);
+      uint64_t m = UINT64_MAX / r.c + 1;
+      Value t =
+          b.create<arith::MulIOp>(loc, b.create<arith::ExtUIOp>(loc, i64, r.s),
+                                  b.create<arith::ConstantIntOp>(
+                                      loc, i64, static_cast<int64_t>(r.a * m)));
+      if (r.b != 0)
+        t = b.create<arith::AddIOp>(
+            loc, t,
+            b.create<arith::ConstantIntOp>(loc, i64,
+                                           static_cast<int64_t>(r.b * m)));
+      Value product = b.create<arith::MulIOp>(
+          loc, b.create<arith::ExtUIOp>(loc, i128, t),
+          b.create<arith::ConstantIntOp>(loc, i128, static_cast<int64_t>(r.c)));
+      Value high = b.create<arith::ShRUIOp>(
+          loc, product, b.create<arith::ConstantIntOp>(loc, i128, 64));
+      Value remainder = b.create<arith::TruncIOp>(loc, r.rem.getType(), high);
+      r.rem.replaceAllUsesWith(remainder);
+      r.rem.erase();
+    }
+  }
+};
+
 } // namespace
 
 namespace mlir {
@@ -16346,6 +16595,9 @@ void registerVxPasses() {
   });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return std::make_unique<RecursionInlinerPass>();
+  });
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+    return std::make_unique<RemainderByMultiplyPass>();
   });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return createFlattenSpirvKernelArgsPass();

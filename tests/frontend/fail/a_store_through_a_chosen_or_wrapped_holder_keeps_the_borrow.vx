@@ -1,0 +1,143 @@
+//===- a_store_through_a_chosen_or_wrapped_holder_keeps_the_borrow.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A call or an assignment stores a reference in a holder. The code does not name the holder as
+// `&mut h`: a struct has the `&mut` reference to it, or a function, an `if`, a `match` or an
+// `unsafe` block gives the reference. The holder still keeps the borrow. No function here has a
+// loop.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+import std::vec;
+
+struct Holder {
+  r : &i64,
+}
+
+struct Wrap {
+  h : &mut Holder,
+}
+
+struct Number {
+  n : i64,
+}
+
+fn keep(h : &mut Holder, x : &i64) -> void {
+  h.r = x;
+}
+
+// Stores the reference `x` in the holder that `w.h` points at.
+fn keep_through(mut w : Wrap, x : &i64) -> void {
+  w.h.r = x;
+}
+
+fn first(a : &mut Holder, b : &mut Holder) -> &mut Holder {
+  return a;
+}
+
+fn one() -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(5i64);
+  return v;
+}
+
+// `w` has the `&mut` reference to `h`, so the call stores in `h`.
+fn a_struct_that_has_the_mut_reference_to_the_holder() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let w = Wrap {
+    h : &mut h
+  };
+  let r = v.get_ref(0);
+  keep_through(w, r);
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *h.r;
+}
+
+// `first` returns a reference to `h1`, and `&mut *` makes a new reference to the same holder.
+fn a_reborrow_of_the_result_of_a_function() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h1 = Holder {
+    r : &zero
+  };
+  let mut h2 = Holder {
+    r : &zero
+  };
+  keep(&mut *first(&mut h1, &mut h2), v.get_ref(0));
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *h1.r;
+}
+
+fn a_holder_that_an_if_chooses(c : bool) -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h1 = Holder {
+    r : &zero
+  };
+  let mut h2 = Holder {
+    r : &zero
+  };
+  keep(if c {
+    &mut h1
+  } else {
+    &mut h2
+  }, v.get_ref(0));
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *h1.r;
+}
+
+fn a_holder_that_a_match_chooses(n : i64) -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h1 = Holder {
+    r : &zero
+  };
+  let mut h2 = Holder {
+    r : &zero
+  };
+  keep(match n {
+    0 => {
+      &mut h1
+    }
+    _ => {
+      &mut h2
+    }
+  }, v.get_ref(0));
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *h1.r;
+}
+
+fn a_holder_from_an_unsafe_block() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  keep(unsafe { &mut h }, v.get_ref(0));
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *h.r;
+}
+
+// `(*p).r = &x.n` stores in the holder that `p` points at, so `p` holds a borrow of `x.n`.
+fn a_field_assigned_through_a_dereference(p : &mut Holder, x : &mut Number) -> i64 {
+  (*p).r = &x.n;
+  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:5: `x.n` is assigned while it is borrowed
+  x.n = 5i64;
+  return *p.r;
+}
+
+fn main() -> i32 {
+  return 0;
+}

@@ -417,6 +417,27 @@ macro_rules stamp_signed_int {
         return self.rotate_left(self.bits() - k);
       }
 
+      /// The value in big-endian order. Vx cannot ask for the target's byte order yet,
+      /// so this assumes a little-endian target and swaps the bytes.
+      pub fn to_be(self : $t) -> $t {
+        return self.swap_bytes();
+      }
+
+      /// The value in little-endian order. On a little-endian target nothing changes.
+      pub fn to_le(self : $t) -> $t {
+        return self;
+      }
+
+      /// Reads a big-endian value. On a little-endian target the bytes are swapped.
+      pub fn from_be(self : $t) -> $t {
+        return self.swap_bytes();
+      }
+
+      /// Reads a little-endian value. On a little-endian target nothing changes.
+      pub fn from_le(self : $t) -> $t {
+        return self;
+      }
+
       /// The bits reversed. The hardware instruction.
       pub fn reverse_bits(self : $t) -> $t {
         return unsafe { mlir!( inputs : (%a = self : $t), returns : $t, dialects : ["llvm"]) {
@@ -951,6 +972,27 @@ macro_rules stamp_unsigned_int {
         return self.rotate_left(self.bits() - k);
       }
 
+      /// The value in big-endian order. Vx cannot ask for the target's byte order yet,
+      /// so this assumes a little-endian target and swaps the bytes.
+      pub fn to_be(self : $t) -> $t {
+        return self.swap_bytes();
+      }
+
+      /// The value in little-endian order. On a little-endian target nothing changes.
+      pub fn to_le(self : $t) -> $t {
+        return self;
+      }
+
+      /// Reads a big-endian value. On a little-endian target the bytes are swapped.
+      pub fn from_be(self : $t) -> $t {
+        return self.swap_bytes();
+      }
+
+      /// Reads a little-endian value. On a little-endian target nothing changes.
+      pub fn from_le(self : $t) -> $t {
+        return self;
+      }
+
       /// The bits reversed. The hardware instruction.
       pub fn reverse_bits(self : $t) -> $t {
         return unsafe { mlir!( inputs : (%a = self : $mlir), returns : $t, dialects : ["llvm"]) {
@@ -1120,6 +1162,305 @@ impl u8 {
     return self;
   }
 }
+
+// The bytes of an integer, and an integer from its bytes, as `Tensor<u8, [N]>`: a Vx array is
+// a tensor. Each macro stamps one width, because the number of bytes is part of the type.
+// The signed width converts through its unsigned twin, since a cast between the two keeps
+// the bits. Vx cannot ask for the target's byte order yet, so the `ne` forms assume a
+// little-endian target, as `to_le` does.
+
+/// Stamps the byte conversions for `u8` and `i8`.
+macro_rules stamp_int_bytes_1 {
+  ($u : ident , $s : ident) => {
+    impl $u {
+      /// The one byte of this value.
+      pub fn to_le_bytes(self : $u) -> Tensor<u8, [1]> {
+        return [self as u8];
+      }
+
+      /// The one byte of this value.
+      pub fn to_be_bytes(self : $u) -> Tensor<u8, [1]> {
+        return [self as u8];
+      }
+
+      /// The one byte of this value.
+      pub fn to_ne_bytes(self : $u) -> Tensor<u8, [1]> {
+        return [self as u8];
+      }
+
+      /// The value of the byte `b[0]`. Static: `u8::from_le_bytes(b)`.
+      pub fn from_le_bytes(b : Tensor<u8, [1]>) -> $u {
+        return b[0] as $u;
+      }
+
+      /// The value of the byte `b[0]`. Static.
+      pub fn from_be_bytes(b : Tensor<u8, [1]>) -> $u {
+        return b[0] as $u;
+      }
+
+      /// The value of the byte `b[0]`. Static.
+      pub fn from_ne_bytes(b : Tensor<u8, [1]>) -> $u {
+        return b[0] as $u;
+      }
+    }
+
+    impl $s {
+      /// The one byte of this value.
+      pub fn to_le_bytes(self : $s) -> Tensor<u8, [1]> {
+        return [self as u8];
+      }
+
+      /// The one byte of this value.
+      pub fn to_be_bytes(self : $s) -> Tensor<u8, [1]> {
+        return [self as u8];
+      }
+
+      /// The one byte of this value.
+      pub fn to_ne_bytes(self : $s) -> Tensor<u8, [1]> {
+        return [self as u8];
+      }
+
+      /// The value of the byte `b[0]`. Static: `i8::from_le_bytes(b)`.
+      pub fn from_le_bytes(b : Tensor<u8, [1]>) -> $s {
+        return b[0] as $s;
+      }
+
+      /// The value of the byte `b[0]`. Static.
+      pub fn from_be_bytes(b : Tensor<u8, [1]>) -> $s {
+        return b[0] as $s;
+      }
+
+      /// The value of the byte `b[0]`. Static.
+      pub fn from_ne_bytes(b : Tensor<u8, [1]>) -> $s {
+        return b[0] as $s;
+      }
+    }
+  };
+}
+
+/// Stamps the byte conversions for `u16` and `i16`.
+macro_rules stamp_int_bytes_2 {
+  ($u : ident , $s : ident) => {
+    impl $u {
+      /// The 2 bytes of this value, the least significant byte first.
+      pub fn to_le_bytes(self : $u) -> Tensor<u8, [2]> {
+        return [self as u8, (self >> 8) as u8];
+      }
+
+      /// The 2 bytes of this value, the most significant byte first.
+      pub fn to_be_bytes(self : $u) -> Tensor<u8, [2]> {
+        return [(self >> 8) as u8, self as u8];
+      }
+
+      /// The 2 bytes of this value in the target's byte order (little-endian).
+      pub fn to_ne_bytes(self : $u) -> Tensor<u8, [2]> {
+        return self.to_le_bytes();
+      }
+
+      /// The value whose bytes, the least significant first, are `b`. Static:
+      /// `u16::from_le_bytes(b)`.
+      pub fn from_le_bytes(b : Tensor<u8, [2]>) -> $u {
+        return (b[0] as $u) | ((b[1] as $u) << 8);
+      }
+
+      /// The value whose bytes, the most significant first, are `b`. Static.
+      pub fn from_be_bytes(b : Tensor<u8, [2]>) -> $u {
+        return (b[1] as $u) | ((b[0] as $u) << 8);
+      }
+
+      /// The value whose bytes, in the target's byte order (little-endian), are `b`. Static.
+      pub fn from_ne_bytes(b : Tensor<u8, [2]>) -> $u {
+        return $u::from_le_bytes(b);
+      }
+    }
+
+    impl $s {
+      /// The 2 bytes of this value, the least significant byte first.
+      pub fn to_le_bytes(self : $s) -> Tensor<u8, [2]> {
+        return (self as $u).to_le_bytes();
+      }
+
+      /// The 2 bytes of this value, the most significant byte first.
+      pub fn to_be_bytes(self : $s) -> Tensor<u8, [2]> {
+        return (self as $u).to_be_bytes();
+      }
+
+      /// The 2 bytes of this value in the target's byte order (little-endian).
+      pub fn to_ne_bytes(self : $s) -> Tensor<u8, [2]> {
+        return (self as $u).to_ne_bytes();
+      }
+
+      /// The value whose bytes, the least significant first, are `b`. Static:
+      /// `i16::from_le_bytes(b)`.
+      pub fn from_le_bytes(b : Tensor<u8, [2]>) -> $s {
+        return $u::from_le_bytes(b) as $s;
+      }
+
+      /// The value whose bytes, the most significant first, are `b`. Static.
+      pub fn from_be_bytes(b : Tensor<u8, [2]>) -> $s {
+        return $u::from_be_bytes(b) as $s;
+      }
+
+      /// The value whose bytes, in the target's byte order (little-endian), are `b`. Static.
+      pub fn from_ne_bytes(b : Tensor<u8, [2]>) -> $s {
+        return $u::from_ne_bytes(b) as $s;
+      }
+    }
+  };
+}
+
+/// Stamps the byte conversions for `u32` and `i32`.
+macro_rules stamp_int_bytes_4 {
+  ($u : ident , $s : ident) => {
+    impl $u {
+      /// The 4 bytes of this value, the least significant byte first.
+      pub fn to_le_bytes(self : $u) -> Tensor<u8, [4]> {
+        return [self as u8, (self >> 8) as u8, (self >> 16) as u8, (self >> 24) as u8];
+      }
+
+      /// The 4 bytes of this value, the most significant byte first.
+      pub fn to_be_bytes(self : $u) -> Tensor<u8, [4]> {
+        return [(self >> 24) as u8, (self >> 16) as u8, (self >> 8) as u8, self as u8];
+      }
+
+      /// The 4 bytes of this value in the target's byte order (little-endian).
+      pub fn to_ne_bytes(self : $u) -> Tensor<u8, [4]> {
+        return self.to_le_bytes();
+      }
+
+      /// The value whose bytes, the least significant first, are `b`. Static:
+      /// `u32::from_le_bytes(b)`.
+      pub fn from_le_bytes(b : Tensor<u8, [4]>) -> $u {
+        return (b[0] as $u) | ((b[1] as $u) << 8) | ((b[2] as $u) << 16) | ((b[3] as $u) << 24);
+      }
+
+      /// The value whose bytes, the most significant first, are `b`. Static.
+      pub fn from_be_bytes(b : Tensor<u8, [4]>) -> $u {
+        return (b[3] as $u) | ((b[2] as $u) << 8) | ((b[1] as $u) << 16) | ((b[0] as $u) << 24);
+      }
+
+      /// The value whose bytes, in the target's byte order (little-endian), are `b`. Static.
+      pub fn from_ne_bytes(b : Tensor<u8, [4]>) -> $u {
+        return $u::from_le_bytes(b);
+      }
+    }
+
+    impl $s {
+      /// The 4 bytes of this value, the least significant byte first.
+      pub fn to_le_bytes(self : $s) -> Tensor<u8, [4]> {
+        return (self as $u).to_le_bytes();
+      }
+
+      /// The 4 bytes of this value, the most significant byte first.
+      pub fn to_be_bytes(self : $s) -> Tensor<u8, [4]> {
+        return (self as $u).to_be_bytes();
+      }
+
+      /// The 4 bytes of this value in the target's byte order (little-endian).
+      pub fn to_ne_bytes(self : $s) -> Tensor<u8, [4]> {
+        return (self as $u).to_ne_bytes();
+      }
+
+      /// The value whose bytes, the least significant first, are `b`. Static:
+      /// `i32::from_le_bytes(b)`.
+      pub fn from_le_bytes(b : Tensor<u8, [4]>) -> $s {
+        return $u::from_le_bytes(b) as $s;
+      }
+
+      /// The value whose bytes, the most significant first, are `b`. Static.
+      pub fn from_be_bytes(b : Tensor<u8, [4]>) -> $s {
+        return $u::from_be_bytes(b) as $s;
+      }
+
+      /// The value whose bytes, in the target's byte order (little-endian), are `b`. Static.
+      pub fn from_ne_bytes(b : Tensor<u8, [4]>) -> $s {
+        return $u::from_ne_bytes(b) as $s;
+      }
+    }
+  };
+}
+
+/// Stamps the byte conversions for `u64` and `i64`.
+macro_rules stamp_int_bytes_8 {
+  ($u : ident , $s : ident) => {
+    impl $u {
+      /// The 8 bytes of this value, the least significant byte first.
+      pub fn to_le_bytes(self : $u) -> Tensor<u8, [8]> {
+        return [self as u8, (self >> 8) as u8, (self >> 16) as u8, (self >> 24) as u8,
+        (self >> 32) as u8, (self >> 40) as u8, (self >> 48) as u8, (self >> 56) as u8];
+      }
+
+      /// The 8 bytes of this value, the most significant byte first.
+      pub fn to_be_bytes(self : $u) -> Tensor<u8, [8]> {
+        return [(self >> 56) as u8, (self >> 48) as u8, (self >> 40) as u8, (self >> 32) as u8,
+        (self >> 24) as u8, (self >> 16) as u8, (self >> 8) as u8, self as u8];
+      }
+
+      /// The 8 bytes of this value in the target's byte order (little-endian).
+      pub fn to_ne_bytes(self : $u) -> Tensor<u8, [8]> {
+        return self.to_le_bytes();
+      }
+
+      /// The value whose bytes, the least significant first, are `b`. Static:
+      /// `u64::from_le_bytes(b)`.
+      pub fn from_le_bytes(b : Tensor<u8, [8]>) -> $u {
+        return (b[0] as $u) | ((b[1] as $u) << 8) | ((b[2] as $u) << 16) | ((b[3] as $u) << 24)
+        | ((b[4] as $u) << 32) | ((b[5] as $u) << 40) | ((b[6] as $u) << 48)
+        | ((b[7] as $u) << 56);
+      }
+
+      /// The value whose bytes, the most significant first, are `b`. Static.
+      pub fn from_be_bytes(b : Tensor<u8, [8]>) -> $u {
+        return (b[7] as $u) | ((b[6] as $u) << 8) | ((b[5] as $u) << 16) | ((b[4] as $u) << 24)
+        | ((b[3] as $u) << 32) | ((b[2] as $u) << 40) | ((b[1] as $u) << 48)
+        | ((b[0] as $u) << 56);
+      }
+
+      /// The value whose bytes, in the target's byte order (little-endian), are `b`. Static.
+      pub fn from_ne_bytes(b : Tensor<u8, [8]>) -> $u {
+        return $u::from_le_bytes(b);
+      }
+    }
+
+    impl $s {
+      /// The 8 bytes of this value, the least significant byte first.
+      pub fn to_le_bytes(self : $s) -> Tensor<u8, [8]> {
+        return (self as $u).to_le_bytes();
+      }
+
+      /// The 8 bytes of this value, the most significant byte first.
+      pub fn to_be_bytes(self : $s) -> Tensor<u8, [8]> {
+        return (self as $u).to_be_bytes();
+      }
+
+      /// The 8 bytes of this value in the target's byte order (little-endian).
+      pub fn to_ne_bytes(self : $s) -> Tensor<u8, [8]> {
+        return (self as $u).to_ne_bytes();
+      }
+
+      /// The value whose bytes, the least significant first, are `b`. Static:
+      /// `i64::from_le_bytes(b)`.
+      pub fn from_le_bytes(b : Tensor<u8, [8]>) -> $s {
+        return $u::from_le_bytes(b) as $s;
+      }
+
+      /// The value whose bytes, the most significant first, are `b`. Static.
+      pub fn from_be_bytes(b : Tensor<u8, [8]>) -> $s {
+        return $u::from_be_bytes(b) as $s;
+      }
+
+      /// The value whose bytes, in the target's byte order (little-endian), are `b`. Static.
+      pub fn from_ne_bytes(b : Tensor<u8, [8]>) -> $s {
+        return $u::from_ne_bytes(b) as $s;
+      }
+    }
+  };
+}
+
+stamp_int_bytes_1!(u8 , i8);
+stamp_int_bytes_2!(u16 , i16);
+stamp_int_bytes_4!(u32 , i32);
+stamp_int_bytes_8!(u64 , i64);
 
 /// The integer methods for `usize`, written out rather than stamped.
 ///
@@ -2169,7 +2510,9 @@ stamp_float!(bf16 , 1.0 , 0.0 , 180.0);
 impl f64 {
   /// One over the square root, correctly rounded, from a double-double square root (LLVM libc
   /// has no double-precision `rsqrt`). Infinite at zero and NaN below it.
-  pub fn rsqrt(self : f64) -> f64 {
+  pub fn rsqrt(self : f64) -> f64
+  ensures writes_only()
+  {
     return libm_rsqrt(self);
   }
 }
@@ -2182,7 +2525,9 @@ impl f32 {
 
   /// One over the square root (LLVM libc's `rsqrtf`, the double result rounded to f32).
   /// Infinite at zero and NaN below it.
-  pub fn rsqrt(self : f32) -> f32 {
+  pub fn rsqrt(self : f32) -> f32
+  ensures writes_only()
+  {
     return libm_rsqrtf(self);
   }
 }
@@ -2195,7 +2540,9 @@ impl f16 {
 
   /// One over the square root, correctly rounded (LLVM libc's `rsqrtf16`). Infinite at zero and
   /// NaN below it.
-  pub fn rsqrt(self : f16) -> f16 {
+  pub fn rsqrt(self : f16) -> f16
+  ensures writes_only()
+  {
     return libm_rsqrtf16(self);
   }
 }
@@ -2209,7 +2556,9 @@ impl bf16 {
 
   /// One over the square root: the double result rounded once to bf16. Infinite at zero and NaN
   /// below it.
-  pub fn rsqrt(self : bf16) -> bf16 {
+  pub fn rsqrt(self : bf16) -> bf16
+  ensures writes_only()
+  {
     return libm_rsqrt_bf16(self);
   }
 }
@@ -2751,7 +3100,9 @@ impl f64 {
   }
 
   /// Positive infinity.
-  pub fn infinity() -> f64 {
+  pub fn infinity() -> f64
+  ensures writes_only()
+  {
     return mlir!( inputs : (), returns : f64, dialects : ["arith"]) {
       %r = arith.constant 0x7FF0000000000000 : f64
       macro.yield %r : f64
@@ -2759,7 +3110,9 @@ impl f64 {
   }
 
   /// Negative infinity.
-  pub fn neg_infinity() -> f64 {
+  pub fn neg_infinity() -> f64
+  ensures writes_only()
+  {
     return mlir!( inputs : (), returns : f64, dialects : ["arith"]) {
       %r = arith.constant 0xFFF0000000000000 : f64
       macro.yield %r : f64
@@ -2809,7 +3162,9 @@ impl f32 {
   }
 
   /// Positive infinity.
-  pub fn infinity() -> f32 {
+  pub fn infinity() -> f32
+  ensures writes_only()
+  {
     return mlir!( inputs : (), returns : f32, dialects : ["arith"]) {
       %r = arith.constant 0x7F800000 : f32
       macro.yield %r : f32
@@ -2817,7 +3172,9 @@ impl f32 {
   }
 
   /// Negative infinity.
-  pub fn neg_infinity() -> f32 {
+  pub fn neg_infinity() -> f32
+  ensures writes_only()
+  {
     return mlir!( inputs : (), returns : f32, dialects : ["arith"]) {
       %r = arith.constant 0xFF800000 : f32
       macro.yield %r : f32
@@ -2868,7 +3225,9 @@ impl f16 {
   }
 
   /// Positive infinity.
-  pub fn infinity() -> f16 {
+  pub fn infinity() -> f16
+  ensures writes_only()
+  {
     return mlir!( inputs : (), returns : f16, dialects : ["arith"]) {
       %r = arith.constant 0x7C00 : f16
       macro.yield %r : f16
@@ -2876,7 +3235,9 @@ impl f16 {
   }
 
   /// Negative infinity.
-  pub fn neg_infinity() -> f16 {
+  pub fn neg_infinity() -> f16
+  ensures writes_only()
+  {
     return mlir!( inputs : (), returns : f16, dialects : ["arith"]) {
       %r = arith.constant 0xFC00 : f16
       macro.yield %r : f16
@@ -2927,7 +3288,9 @@ impl bf16 {
   }
 
   /// Positive infinity.
-  pub fn infinity() -> bf16 {
+  pub fn infinity() -> bf16
+  ensures writes_only()
+  {
     return mlir!( inputs : (), returns : bf16, dialects : ["arith"]) {
       %r = arith.constant 0x7F80 : bf16
       macro.yield %r : bf16
@@ -2935,7 +3298,9 @@ impl bf16 {
   }
 
   /// Negative infinity.
-  pub fn neg_infinity() -> bf16 {
+  pub fn neg_infinity() -> bf16
+  ensures writes_only()
+  {
     return mlir!( inputs : (), returns : bf16, dialects : ["arith"]) {
       %r = arith.constant 0xFF80 : bf16
       macro.yield %r : bf16

@@ -36,30 +36,12 @@ use crate::syntax::*;
 /// limit that `promoteOwnedBuffers` in `src/dialect/VxLowering.cpp` uses for a local tensor.
 pub const STACK_TENSOR_BYTES: u64 = 4096;
 
-/// Whether a buffer of the static memref type `memty`, such as `memref<4x8xf32>`, is at most
-/// `STACK_TENSOR_BYTES`. An element type that is not a number counts as 8 bytes.
-pub fn fits_on_the_stack(memty: &str) -> bool {
-    let Some(shape) = memty
-        .strip_prefix("memref<")
-        .and_then(|b| b.split([',', '>']).next())
-    else {
-        return false;
-    };
-    let mut parts: Vec<&str> = shape.split('x').collect();
-    let Some(elem) = parts.pop() else {
-        return false;
-    };
-    let bytes: u64 = match elem {
-        "f16" | "bf16" => 2,
-        "f32" => 4,
-        "f64" => 8,
-        e if e.starts_with('i') => e[1..].parse::<u64>().map_or(8, |bits| bits.div_ceil(8)),
-        e if e.starts_with("f8") || e.starts_with("f4") => 1,
-        _ => 8,
-    };
-    let mut total = bytes;
-    for d in parts {
-        let Ok(n) = d.parse::<u64>() else {
+/// Whether a buffer with the extents `dims`, each element `elem_bytes` bytes, is at most
+/// `STACK_TENSOR_BYTES`. An extent known only when the program runs does not fit.
+pub fn fits_on_the_stack(dims: &[Option<i64>], elem_bytes: u64) -> bool {
+    let mut total = elem_bytes;
+    for d in dims {
+        let Some(n) = d.and_then(|n| u64::try_from(n).ok()) else {
             return false;
         };
         total = total.saturating_mul(n);

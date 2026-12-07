@@ -146,7 +146,7 @@ impl AggregateIdentities {
                 Expr::MemberAccess(expr) => {
                     normalize_constant(&mut expr.base);
                     expr.span = Span::default();
-                    expr.struct_name = None;
+                    expr.struct_ty = None;
                 }
                 Expr::IndexAccess(expr) => {
                     normalize_constant(&mut expr.base);
