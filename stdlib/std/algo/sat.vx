@@ -613,6 +613,11 @@ impl Solver {
     loop {
       let mut conflict = self.pending;
       self.pending = NONE;
+      // A later add_clause_now can go back to a lower level, where the pending clause is no
+      // longer false. Then the clause is an ordinary clause, and propagation handles it.
+      if conflict != NONE && !self.is_false_clause(conflict) {
+        conflict = NONE;
+      }
       if conflict == NONE {
         conflict = self.propagate();
       }
@@ -1345,6 +1350,17 @@ impl Solver {
   // Whether clause `c` is deleted.
   fn is_deleted(self : &Solver, c : i32) -> bool {
     return (self.arena.get(c + 1) & DELETED) != 0;
+  }
+
+  // Whether each literal of clause `c` is false under the values now.
+  fn is_false_clause(self : &Solver, c : i32) -> bool {
+    let size = self.arena.get(c);
+    for i in 0..size {
+      if self.values.get(self.arena.get(c + HEADER + i)) != FALSE {
+        return false;
+      }
+    }
+    return true;
   }
 
   // Whether learned clause `c` is the reason of a value now, so it must stay.

@@ -28,6 +28,7 @@
 // EXPECT: models: 7;
 // EXPECT: in_parts: unsat units=true; sat ones=1 holds=true units=true; unsat units=true;
 // EXPECT: in_parts_lazy: unsat;
+// EXPECT: stale_pending: first 1=-1 2=1 full 1=1 3=1;
 // EXPECT: proofs: checked=88 valid=88;
 import core::option;
 import std::algo::sat;
@@ -740,6 +741,62 @@ fn main() -> i32 {
   lazy.add(clause2(3, 4));
   at_most_one_in_parts(&mut lazy, 4, false, &mut proofs);
   print!(";\n");
+
+  // (1 2), (1 -2) and (3) have a solution: 1 and 3 true. The search stops when variable 1 gets a
+  // value, with 1 false and 2 true. The clause (1 -2) is then false, and the unit clause (3) makes
+  // the solver go back to level 0. The next search must not treat (1 -2) as a conflict, and must
+  // not answer Unsat.
+  let mut stale = Solver::new();
+  stale.add_clause(&clause2(1, 2));
+  stale.watch_value(1);
+  stale.start_search();
+  let mut parts = 0;
+  while stale.current(1) == 0 && parts < 5 {
+    let _stop = stale.search();
+    parts += 1;
+  }
+  print!("stale_pending: first 1=");
+  print(stale.current(1));
+  print!(" 2=");
+  print(stale.current(2));
+  stale.add_clause_now(&clause2(1, -2));
+  stale.add_clause_now(&clause1(3));
+  let mut stop = stale.search();
+  let mut more = 0;
+  loop {
+    match stop {
+      Stop::Partial => {
+        if more >= 16 {
+          print!(" too many stops");
+          break;
+        }
+        more += 1;
+        stop = stale.search();
+      },
+      _ => {
+        break;
+      }
+    }
+  }
+  match stop {
+    Stop::Full => {
+      print!(" full 1=");
+      print(stale.current(1));
+      print!(" 3=");
+      print(stale.current(3));
+    },
+    Stop::Partial => {
+      print!(" partial");
+    },
+    Stop::Unsat => {
+      print!(" unsat");
+    },
+    Stop::Unknown => {
+      print!(" unknown");
+    }
+  }
+  print!(";\n");
+
   print!("proofs: checked=");
   print(proofs.checked);
   print!(" valid=");
