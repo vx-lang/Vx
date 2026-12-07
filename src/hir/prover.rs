@@ -488,10 +488,7 @@ impl SmtProver {
             }
             Expr::EnumVariant(e) => {
                 expect(want, Sort::Int)?;
-                self.name(
-                    &format!("{}_{}", e.enum_name, e.variant_name),
-                    Some(Sort::Int),
-                )
+                self.name(&format!("{}_{}", e.ty(), e.variant_name), Some(Sort::Int))
             }
             Expr::AsCast(c) => {
                 let (from, to) = cast_int_types(c, type_of)

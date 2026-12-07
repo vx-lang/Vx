@@ -67,8 +67,9 @@ impl IdentifierExpr {
 
 #[derive(Debug, PartialEq, Clone)]
 pub struct EnumVariantExpr {
+    /// The name of the enum, with no type arguments: `Option` in `Option<i32>::Some(5)`.
     pub enum_name: Symbol,
-    /// Parsed type arguments, retained through checking and substitution.
+    /// The type arguments that the program writes, such as `[i32]`.
     pub type_args: Option<Vec<Type>>,
     pub variant_name: Symbol,
     pub payload: Option<Vec<Expr>>,
@@ -87,6 +88,18 @@ impl EnumVariantExpr {
             variant_name,
             payload,
             span,
+        }
+    }
+
+    /// The type of the enum that the program writes: `Option<i32>`, or `Option` with no type
+    /// arguments.
+    pub fn ty(&self) -> Type {
+        match self.type_args.as_deref() {
+            Some(args) if !args.is_empty() => Type::GenericInstance(
+                Box::new(Type::Struct(self.enum_name.clone(), None)),
+                args.to_vec(),
+            ),
+            _ => Type::Enum(self.enum_name.clone(), None),
         }
     }
 }
@@ -972,13 +985,13 @@ pub fn task_join_handle(e: &Expr) -> Option<&Expr> {
 }
 
 /// `Err(value)` of the type `Result<U, E>` of a `tasks` block that can fail, as the parser and
-/// the checker write a construction: the type in the name, and its arguments apart.
+/// the checker write a construction: the name of the enum, and its type arguments apart.
 pub fn failure_of(result: &Type, value: Expr, span: Span) -> EnumVariantExpr {
-    let Type::GenericInstance(_, args) = result else {
+    let Type::GenericInstance(base, args) = result else {
         panic!("a tasks block that can fail gives a Result<U, E>, not {result}");
     };
     let mut ev = EnumVariantExpr::new(
-        result.to_string().into(),
+        base.to_string().into(),
         "Err".into(),
         Some(vec![value]),
         span,
@@ -2136,25 +2149,19 @@ impl Expr {
                 }
                 self.clone()
             }
-            Expr::EnumVariant(e) => {
-                let mut new_name = e.enum_name.clone();
-                if new_name.contains('<') {
-                    new_name = crate::syntax::substitute_type_name(&new_name, mapping).into();
-                }
-                Expr::EnumVariant(EnumVariantExpr {
-                    enum_name: new_name,
-                    type_args: e
-                        .type_args
-                        .as_ref()
-                        .map(|args| args.iter().map(|ty| ty.substitute(mapping)).collect()),
-                    variant_name: e.variant_name.clone(),
-                    payload: e
-                        .payload
-                        .as_ref()
-                        .map(|p| p.iter().map(|ex| ex.substitute(mapping)).collect()),
-                    span: e.span,
-                })
-            }
+            Expr::EnumVariant(e) => Expr::EnumVariant(EnumVariantExpr {
+                enum_name: e.enum_name.clone(),
+                type_args: e
+                    .type_args
+                    .as_ref()
+                    .map(|args| args.iter().map(|ty| ty.substitute(mapping)).collect()),
+                variant_name: e.variant_name.clone(),
+                payload: e
+                    .payload
+                    .as_ref()
+                    .map(|p| p.iter().map(|ex| ex.substitute(mapping)).collect()),
+                span: e.span,
+            }),
             Expr::VecMacro(e) => Expr::VecMacro(VecMacroExpr {
                 elements: e.elements.iter().map(|ex| ex.substitute(mapping)).collect(),
                 span: e.span,

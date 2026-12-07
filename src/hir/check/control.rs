@@ -673,7 +673,7 @@ impl<'a> TypeChecker<'a> {
             Expr::FunctionCall(_) | Expr::StructInit(_) => {
                 made.push(self.check_expr_type_probe(e));
             }
-            Expr::EnumVariant(v) => made.push(Type::Enum(v.enum_name.clone(), None)),
+            Expr::EnumVariant(v) => made.push(v.ty()),
             _ => {}
         });
         made.iter().any(|t| {

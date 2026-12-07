@@ -5521,41 +5521,26 @@ impl<'c> LowerToMelior<'c> for EnumVariantExpr {
             variant_name,
             payload,
             span: _,
-            type_args: _,
+            type_args,
         } = self;
 
         let mut tag_val = 0;
         let mut enum_ty = gen.i32_ty;
         let mut has_payload = false;
 
-        let actual_enum_name = if let Some(idx) = enum_name.find('<') {
-            &enum_name[0..idx]
-        } else {
-            enum_name
-        };
-
-        if let Some(enum_def) = gen.enums.get(actual_enum_name) {
+        if let Some(enum_def) = gen.enums.get(enum_name) {
             for (i, v) in enum_def.iter().enumerate() {
                 if *v.0 == **variant_name {
                     tag_val = i as i64;
                     break;
                 }
             }
-            // An instantiated generic enum lowers to a `{tag, payload}` struct, and is told
-            // apart by its name carrying the arguments it was instantiated with. This used to
-            // read `starts_with("Option<")` -- recognising one enum by name. Every other
-            // generic enum fell through to the bare-tag branch below and lost its payload; the
-            // `i32` then reached whatever wanted the struct, which coerced it with an
-            // unrealized conversion cast: valid MLIR that no backend can translate.
-            //
-            // The turbofish arguments arrive re-serialized into the name, so the payload type
-            // comes back out through the type parser.
-            if enum_name.contains('<') {
-                if let Some(t) = crate::parser::types::parse_type_text(enum_name) {
-                    enum_ty = gen.lower_type(&t)?;
-                }
+            // An instance of a generic enum, such as `Option<i32>`, lowers to a
+            // `{tag, payload}` struct.
+            if type_args.as_ref().is_some_and(|args| !args.is_empty()) {
+                enum_ty = gen.lower_type(&self.ty())?;
                 has_payload = true;
-            } else if let Some(ty) = gen.enum_payload_type(actual_enum_name) {
+            } else if let Some(ty) = gen.enum_payload_type(enum_name) {
                 // A non-generic enum with a payload has the same `{tag, payload}` shape.
                 enum_ty = ty;
                 has_payload = true;

@@ -511,7 +511,7 @@ impl FreesWalk<'_> {
                 for p in v.payload.iter().flatten() {
                     let (bits, _) = self.value(p);
                     self.stop(bits, p.span(), || {
-                        format!("it puts {} in a value of `{}`", shown(p), v.enum_name)
+                        format!("it puts {} in a value of `{}`", shown(p), v.ty())
                     });
                 }
                 (0, None)
