@@ -146,6 +146,7 @@ struct DriverApi {
   /// Null on a driver older than CUDA 12. Only `VX_CUDA_PDL=1` needs it.
   decltype(&cuLaunchKernelEx) LaunchKernelEx;
   decltype(&cuFuncSetAttribute) FuncSetAttribute;
+  decltype(&cuFuncGetAttribute) FuncGetAttribute;
   decltype(&cuCtxGetCurrent) CtxGetCurrent;
   decltype(&cuCtxGetDevice) CtxGetDevice;
   decltype(&cuDevicePrimaryCtxRetain) DevicePrimaryCtxRetain;
@@ -180,6 +181,7 @@ const DriverApi *load_driver_api() {
          "cuOccupancyMaxActiveBlocksPerMultiprocessor");
     find(d.LaunchKernel, "cuLaunchKernel");
     find(d.FuncSetAttribute, "cuFuncSetAttribute");
+    find(d.FuncGetAttribute, "cuFuncGetAttribute");
     find(d.CtxGetCurrent, "cuCtxGetCurrent");
     find(d.CtxGetDevice, "cuCtxGetDevice");
     find(d.DevicePrimaryCtxRetain, "cuDevicePrimaryCtxRetain");
@@ -222,7 +224,8 @@ static bool sync_each_launch() {
   return sync;
 }
 
-/// Whether `VX_TIME_KERNEL` asks for the device time of each kernel.
+/// Whether `VX_TIME_KERNEL` asks for the device time of each kernel. It is
+/// read once, on the first launch.
 static bool time_each_kernel() {
   static const bool on = getenv("VX_TIME_KERNEL") != nullptr;
   return on;
@@ -771,9 +774,10 @@ LocalDevice local_devices[64];
 std::atomic<size_t> local_device_count{0};
 std::mutex local_devices_mutex;
 
-/// Counts the resets of the GPUs by VX_CTRL_SHUTDOWN. A reset destroys every
-/// context with its modules and functions, so a cache entry of an earlier
-/// epoch is never used again.
+/// Counts the resets by VX_CTRL_SHUTDOWN. `cudaDeviceReset()` destroys the
+/// primary context of the current GPU, with its modules and functions. A new
+/// epoch drops the cached kernels and context checks of every GPU, so no entry
+/// from before the reset is used again.
 std::atomic<uint64_t> reset_epoch{0};
 
 /// The GPU whose context is current on the calling thread, or -1 when no
@@ -879,13 +883,20 @@ static void require_primary_context(const char *why) {
   verified_epoch = epoch;
 }
 
-/// The number of GPUs, asked once.
+/// The number of GPUs. Only the answer of a successful call is kept, so after
+/// a failed call the next use asks the driver again.
 static int device_count() {
-  static const int count = [] {
-    int n = 0;
-    return cudaGetDeviceCount(&n) == cudaSuccess ? n : 0;
-  }();
-  return count;
+  static std::atomic<int> cached{-1};
+  int count = cached.load(std::memory_order_relaxed);
+  if (count >= 0) {
+    return count;
+  }
+  int n = 0;
+  if (cudaGetDeviceCount(&n) != cudaSuccess) {
+    return 0;
+  }
+  cached.store(n, std::memory_order_relaxed);
+  return n;
 }
 
 bool select_device(int32_t topology_id, const char *why) {
@@ -1980,9 +1991,10 @@ struct LoadedModule {
   CUmodule mod;
 };
 
-/* Tasks (#1863) can dispatch from several threads at once. */
+/* Tasks can dispatch from several threads at once. */
 static std::mutex loaded_mutex;
-/* The dynamic shared memory that each kernel may use with no permission. */
+/* The dynamic shared memory that a kernel may use with no permission, when
+   the driver cannot say. Static shared memory lowers the real limit. */
 static constexpr unsigned kDefaultDynamicShared = 48u * 1024u;
 /* The modules, by the hash of their PTX. */
 static std::unordered_map<size_t, std::vector<LoadedModule>> modules;
@@ -2141,10 +2153,18 @@ static const LoadedKernel &kernel_for(const PayloadMeta &meta,
     std::vector<long> align(declared > 0 ? declared : 0, 0);
     vx_launch_param_aligns(meta.image, kernel_name, align.data(),
                            (int)align.size());
-    std::atomic<unsigned> *max_shared =
-        &fn_shared_limits
-             .try_emplace(std::make_pair(epoch, fn), kDefaultDynamicShared)
-             .first->second;
+    auto [slot, added] =
+        fn_shared_limits.try_emplace(std::make_pair(epoch, fn), 0u);
+    if (added) {
+      int limit = 0;
+      CUresult got = driver().FuncGetAttribute(
+          &limit, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, fn);
+      slot->second.store(got == CUDA_SUCCESS && limit >= 0
+                             ? (unsigned)limit
+                             : kDefaultDynamicShared,
+                         std::memory_order_relaxed);
+    }
+    std::atomic<unsigned> *max_shared = &slot->second;
     auto made = std::make_unique<LoadedKernel>(
         LoadedKernel{fn, declared, std::move(align), label, max_shared});
     kernel = made.get();
@@ -2161,7 +2181,7 @@ static const LoadedKernel &kernel_for(const PayloadMeta &meta,
 }
 
 /// Lets `kernel` use the dynamic shared memory that `meta` asks for. Dynamic
-/// shared memory over 48 KiB needs the permission of the kernel (#1984).
+/// shared memory over the limit of the function needs its permission.
 static void ensure_dynamic_shared(const LoadedKernel &kernel,
                                   const PayloadMeta &meta, int device) {
   if (meta.shared <= kernel.max_shared->load(std::memory_order_acquire)) {
@@ -2192,7 +2212,7 @@ static void ensure_dynamic_shared(const LoadedKernel &kernel,
 /// Run the kernel the payload carries, on this device.
 ///
 /// The compiler compiles every self-contained device region to PTX and puts it
-/// in the dispatch payload (#251), so a region no vendor library can stand in
+/// in the dispatch payload, so a region no vendor library can stand in
 /// for is no longer a region this backend has to refuse. `kind=matmul` still
 /// goes to cuBLAS -- it is measured faster than anything emitted here, and this
 /// is only reached once that route has declined.
@@ -2209,7 +2229,7 @@ bool run_device_image(const PayloadMeta &meta, VerifiedEntry *verified,
   }
   const int device = current_device();
   const LoadedKernel &kernel = kernel_for(meta, verified, device);
-  if (meta.shared > kDefaultDynamicShared) {
+  if (meta.shared > 0) {
     ensure_dynamic_shared(kernel, meta, device);
   }
   const int declared = kernel.params;

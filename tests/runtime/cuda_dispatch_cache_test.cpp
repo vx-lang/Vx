@@ -28,6 +28,11 @@
 //   library must not lower the shared memory limit of the first.
 // - shared-memory-raise: a buffer gets a kernel with 1 KiB of dynamic shared
 //   memory, and then the same kernel with 64 KiB. The second launch must work.
+// - shared-memory-with-static: a kernel with 16 KiB of static shared memory
+//   asks for 40000 bytes of dynamic shared memory. The launch must work.
+//
+// A reload check is skipped when the loader puts the second library at
+// another address, because then it tests nothing.
 //
 // Built with -DKERNEL_LIBRARY=<name>, this file is one of those kernel
 // libraries instead. Driven by
@@ -112,6 +117,35 @@
 #define SHARED_MEMORY_PAYLOAD(BYTES)                                           \
   "with_shared_memory\0topo=500\0format=ptx\0shared=" BYTES                    \
   "\0image=" SHARED_MEMORY_PTX
+
+/// The kernel above, with 16 KiB of static shared memory as well. It moves 1.0
+/// from the static to the dynamic shared memory, and then to element 0.
+#define STATIC_SHARED_MEMORY_PTX                                               \
+  PTX_HEADER                                                                   \
+  ".shared .align 16 .b8 static_shared[16384];\n"                              \
+  ".extern .shared .align 16 .b8 dynamic_shared[];\n"                          \
+  ".visible .entry with_static_shared_memory(\n"                               \
+  "  .param .u64 allocated,\n"                                                 \
+  "  .param .u64 aligned,\n"                                                   \
+  "  .param .u64 offset,\n"                                                    \
+  "  .param .u64 size,\n"                                                      \
+  "  .param .u64 stride\n"                                                     \
+  ")\n"                                                                        \
+  "{\n"                                                                        \
+  "  .reg .b64 %rd<5>;\n"                                                      \
+  "  .reg .f32 %f<2>;\n"                                                       \
+  "  ld.param.u64 %rd1, [aligned];\n"                                          \
+  "  cvta.to.global.u64 %rd2, %rd1;\n"                                         \
+  "  mov.u64 %rd3, static_shared;\n"                                           \
+  "  mov.u64 %rd4, dynamic_shared;\n"                                          \
+  "  mov.f32 %f1, 0f3F800000;\n"                                               \
+  "  st.shared.f32 [%rd3+16380], %f1;\n"                                       \
+  "  ld.shared.f32 %f1, [%rd3+16380];\n"                                       \
+  "  st.shared.f32 [%rd4+39996], %f1;\n"                                       \
+  "  ld.shared.f32 %f1, [%rd4+39996];\n"                                       \
+  "  st.global.f32 [%rd2], %f1;\n"                                             \
+  "  ret;\n"                                                                   \
+  "}\n"
 
 /// 1.0 and 2.0 as PTX writes a float. Both have the same length, so two
 /// payloads that differ only in the value have the same size.
@@ -225,6 +259,9 @@ float run(const void *payload, size_t payload_size) {
 
 int failures = 0;
 
+/// Why the check tested nothing, or null.
+const char *skipped = nullptr;
+
 void check(bool ok, const char *what) {
   if (!ok) {
     fprintf(stderr, "FAIL: %s\n", what);
@@ -306,13 +343,18 @@ Library load(const char *path) {
   return library;
 }
 
-/// The check tests nothing when the second payload is at another address or
-/// has another size.
-void check_same_place(const Library &first, const Library &second) {
+/// Whether the second payload is where the first one was. Two sizes are a
+/// mistake in this file. Another address is the choice of the loader, so then
+/// this unloads the second library and skips the check.
+bool check_same_place(const Library &first, const Library &second) {
   check(first.payload_size == second.payload_size,
         "the payloads of the two libraries have the same size");
-  check(first.payload == second.payload,
-        "the second library loaded at the address of the first library");
+  if (first.payload != second.payload) {
+    dlclose(second.handle);
+    skipped = "the second library loaded at another address";
+    return false;
+  }
+  return true;
 }
 
 /// One thread runs the kernel of `first`, unloads `first`, and then runs the
@@ -323,7 +365,9 @@ void reload(const char *first_path, const char *second_path) {
         "the kernel of the first library writes 1");
   dlclose(first.handle);
   Library second = load(second_path);
-  check_same_place(first, second);
+  if (!check_same_place(first, second)) {
+    return;
+  }
   check(run(second.payload, second.payload_size) == 2.0f,
         "after the first library is unloaded, the kernel of the second "
         "library at the same address runs and writes 2");
@@ -344,7 +388,9 @@ void reload_on_new_thread(const char *first_path, const char *second_path) {
         "writes [1, 0, 0, 0]");
   dlclose(first.handle);
   Library second = load(second_path);
-  check_same_place(first, second);
+  if (!check_same_place(first, second)) {
+    return;
+  }
   Four got_second = {};
   std::thread([&] {
     got_second = run_all(second.payload, second.payload_size);
@@ -419,11 +465,26 @@ void shared_memory_raise() {
         "writes 1");
 }
 
+/// A payload of a kernel with 16 KiB of static shared memory that asks for
+/// 40000 bytes of dynamic shared memory. Static shared memory lowers the
+/// dynamic shared memory that a launch may use with no permission, from 48 KiB
+/// to 32 KiB. The library must ask the driver for that limit, and raise it.
+const char static_and_dynamic[] =
+    "with_static_shared_memory\0topo=500\0format=ptx\0shared=40000"
+    "\0image=" STATIC_SHARED_MEMORY_PTX;
+
+void shared_memory_with_static() {
+  check(run(static_and_dynamic, sizeof static_and_dynamic) == 1.0f,
+        "the kernel with 16 KiB of static and 40000 bytes of dynamic shared "
+        "memory writes 1");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
   const char *usage =
-      "usage: %s routing|rewritten-buffer|shared-ptx|shared-memory-raise\n"
+      "usage: %s routing|rewritten-buffer|shared-ptx|shared-memory-raise|"
+      "shared-memory-with-static\n"
       "       %s reload-other-name|reload-same-name|"
       "reload-on-new-thread <first.so> <second.so>\n"
       "       %s shared-memory-limit <64k.so> <50k.so>\n";
@@ -449,6 +510,8 @@ int main(int argc, char **argv) {
     shared_ptx();
   } else if (strcmp(argv[1], "shared-memory-raise") == 0) {
     shared_memory_raise();
+  } else if (strcmp(argv[1], "shared-memory-with-static") == 0) {
+    shared_memory_with_static();
   } else if (two_libraries && (strcmp(argv[1], "reload-other-name") == 0 ||
                                strcmp(argv[1], "reload-same-name") == 0)) {
     reload(argv[2], argv[3]);
@@ -463,6 +526,10 @@ int main(int argc, char **argv) {
   if (failures != 0) {
     fprintf(stderr, "%d check(s) failed\n", failures);
     return 1;
+  }
+  if (skipped) {
+    printf("%s: skipped, %s\n", argv[1], skipped);
+    return 0;
   }
   printf("%s: all checks passed\n", argv[1]);
   return 0;

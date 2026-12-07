@@ -199,3 +199,15 @@ fn a_kernel_that_asks_for_more_shared_memory_later_gets_it() {
     }
     run_check("shared-memory-raise");
 }
+
+/// A kernel with 16 KiB of static shared memory asks for 40000 bytes of dynamic
+/// shared memory. That is below 48 KiB, but above the 32 KiB that the static
+/// shared memory leaves. The kernel runs.
+#[test]
+fn a_kernel_with_static_shared_memory_gets_the_dynamic_shared_memory_it_asks_for() {
+    if !has_cuda_gpu() {
+        eprintln!("skipped: no CUDA dispatch library or no NVIDIA GPU");
+        return;
+    }
+    run_check("shared-memory-with-static");
+}

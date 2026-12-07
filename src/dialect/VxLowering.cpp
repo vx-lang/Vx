@@ -12106,6 +12106,13 @@ static llvm::StringMap<DeviceImage> nvptxImagesOf(gpu::GPUModuleOp gpuModule,
     return f && f.isExternal() && !f.getSymName().starts_with("llvm.") &&
            f.getSymName() != "vprintf";
   };
+  // Walk every kernel before serializing any image, so that a refusal
+  // costs no serializer work.
+  SmallVector<llvm::SmallPtrSet<Operation *, 16>> keptOf;
+  // A mutable global outside shared memory lives once per device image. Two
+  // kernels in two images would each write their own copy, so they cannot
+  // share one.
+  llvm::DenseMap<Operation *, StringRef> mutableGlobalUser;
   for (gpu::GPUFuncOp kernel : kernels) {
     Operation *root = symbols.lookup(kernel.getName());
     if (!root) {
@@ -12113,13 +12120,18 @@ static llvm::StringMap<DeviceImage> nvptxImagesOf(gpu::GPUModuleOp gpuModule,
       return {};
     }
     // The kernel and every symbol that it uses, directly or through another.
-    llvm::SmallPtrSet<Operation *, 16> kept{root};
+    llvm::SmallPtrSet<Operation *, 16> &kept = keptOf.emplace_back();
+    kept.insert(root);
     SmallVector<Operation *> work{root};
     while (!work.empty()) {
       Operation *op = work.pop_back_val();
       std::optional<SymbolTable::UseRange> uses =
           SymbolTable::getSymbolUses(op);
-      assert(uses && "a lowered device op has symbol uses that MLIR can walk");
+      if (!uses) {
+        error = "cannot split device images: cannot walk symbol uses of " +
+                op->getName().getStringRef().str();
+        return {};
+      }
       for (const SymbolTable::SymbolUse &use : *uses) {
         Operation *used =
             symbols.lookup(use.getSymbolRef().getRootReference().getValue());
@@ -12127,7 +12139,20 @@ static llvm::StringMap<DeviceImage> nvptxImagesOf(gpu::GPUModuleOp gpuModule,
           work.push_back(used);
       }
     }
+    for (auto g : lowered.getOps<LLVM::GlobalOp>()) {
+      if (g.getConstant() || g.getAddrSpace() == 3 || !kept.contains(g))
+        continue;
+      auto [it, first] = mutableGlobalUser.try_emplace(g, kernel.getName());
+      if (!first) {
+        error = "cannot split device images: the kernels " + it->second.str() +
+                " and " + kernel.getName().str() +
+                " share the mutable global " + g.getSymName().str();
+        return {};
+      }
+    }
+  }
 
+  for (auto [kernel, kept] : llvm::zip_equal(kernels, keptOf)) {
     OwningOpRef<ModuleOp> own = ModuleOp::create(lowered.getLoc());
     auto ownModule = cast<gpu::GPUModuleOp>(lowered->cloneWithoutRegions());
     own->getBody()->push_back(ownModule);

@@ -473,8 +473,8 @@ static inline long vx_launch_trip(const void *payload, size_t payload_size,
 }
 
 /* The launch shape of a region, from the text of the payload's `grid=` and
-   `block=` entries, which the `across` loops give (#252). Either text is NULL
-   when the payload has no such entry. `grid_loops` is 1 when the payload has
+   `block=` entries, which the `across` loops give. Either text is NULL when
+   the payload has no such entry. `grid_loops` is 1 when the payload has
    a `grid_loops=` entry. Returns 1 and fills `grid` and `block`, 0 when the
    payload has no shape, or -1 with the reason in `why` when a size is not one
    a GPU can launch. A smaller launch would skip work, so the caller stops the

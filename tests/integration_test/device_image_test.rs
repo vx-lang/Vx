@@ -345,6 +345,47 @@ fn two_kernels_on_one_architecture_each_get_their_own_image() {
     assert_each_payload_holds_only_its_kernel(&ir, ".visible .entry ");
 }
 
+/// Two kernels call `ln`, and so read the same constant tables of `core::libm`.
+/// A constant table can be copied into each image, so each kernel still gets
+/// its own image. Only a global that a kernel can write must not be copied.
+#[test]
+fn two_kernels_that_read_one_constant_table_each_get_their_own_image() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("two_kernels_call_ln.vx");
+    std::fs::write(
+        &source,
+        "import core::num;
+
+fn main() -> i32 {
+  let mut a = transfer(unsafe { Tensor<f32, [4]>::uninit() }, Memory::GPU_HBM);
+  let mut b = transfer(unsafe { Tensor<f32, [4]>::uninit() }, Memory::GPU_HBM);
+  spawn on(Topology::GPU) {
+    for i in 0..4 {
+      a[i] = ((i + 1) as f32).ln();
+    }
+  }
+  spawn on(Topology::GPU) {
+    for i in 0..4 {
+      b[i] = ((i + 2) as f32).ln();
+    }
+  }
+  print(transfer(a, Memory::CPU_DRAM));
+  print(transfer(b, Memory::CPU_DRAM));
+  return 0;
+}
+",
+    )
+    .unwrap();
+    let ir = emit_llvm_of(&source);
+    assert_each_payload_holds_only_its_kernel(&ir, ".visible .entry ");
+    for kernel in ["vx_npu_kernel_0", "vx_npu_kernel_1"] {
+        assert!(
+            payload_image(&ir, kernel).contains("__vx_const_LIBM_COMMON_R"),
+            "the image of {kernel} does not hold the table that `logf` reads"
+        );
+    }
+}
+
 /// Two kernels for one GPU: one averages rows of floats, one brightens bytes.
 const TWO_KERNELS: &str = "
 pub fn blur_rows(dst : &mut Tensor<f32, [?, ?], Memory::HBM>, src : &Tensor<f32, [?, ?], Memory::HBM>, h : i32, w : i32) -> void {
