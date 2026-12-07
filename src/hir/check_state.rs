@@ -104,6 +104,11 @@ pub struct ConstEvalState {
     /// Set when evaluation stopped because it ran past `MAX_LOOP_STEPS`. Whoever asked for
     /// the value reports it, since the evaluator itself cannot reach the diagnostics.
     pub steps_exceeded: std::cell::Cell<bool>,
+    /// How many calls the current evaluation tried. More than `MAX_COMPTIME_CALLS` means that
+    /// it stopped at the limit.
+    pub calls: std::cell::Cell<u64>,
+    /// How many evaluations are open. An evaluation that starts at 0 sets `calls` to 0.
+    pub nesting: std::cell::Cell<u32>,
     /// How many closure bodies are open around the statement being checked.
     ///
     /// A `comptime` block that is a closure's body is that closure's body, not a request to
@@ -713,6 +718,11 @@ pub const MAX_CALL_DEPTH: u32 = 256;
 /// diagnostic. High enough that ordinary compile-time work never reaches it.
 pub const MAX_LOOP_STEPS: u64 = 1_000_000;
 
+/// How many calls one `comptime` block or one assert can make in all, on every path that it
+/// tries. A function that calls itself two or more times at each level can run for years with no
+/// deep recursion and no loop. High enough that ordinary compile-time work never reaches it.
+pub const MAX_COMPTIME_CALLS: u64 = 200_000;
+
 impl Default for ConstEvalState {
     fn default() -> Self {
         Self {
@@ -726,6 +736,8 @@ impl Default for ConstEvalState {
             unsupported_stmt: std::cell::Cell::new(false),
             loop_steps: std::cell::Cell::new(0),
             steps_exceeded: std::cell::Cell::new(false),
+            calls: std::cell::Cell::new(0),
+            nesting: std::cell::Cell::new(0),
             comptime_depth: 0,
             comptime_return_is_value: false,
             closure_body_depth: 0,
@@ -738,6 +750,8 @@ impl Default for ConstEvalState {
 /// produces them.
 #[derive(Default)]
 pub struct MonoState {
+    /// Method names for diagnostics, indexed by the names used for generated functions.
+    pub method_display_names: HashMap<Symbol, String>,
     /// Concrete instantiations produced during checking, with the hash of the arguments.
     pub functions: Vec<(Function, u64)>,
     /// Structs synthesized during checking (closure environments, instantiated generics).

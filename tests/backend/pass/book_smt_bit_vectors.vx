@@ -34,8 +34,7 @@ fn run(s : &mut Session, text : &String) -> void {
 fn main() -> i32 {
   let mut s = Session::new();
   // Two numbers above 1 whose product is 143. Below 256, the 16-bit product cannot wrap.
-  let factor = unsafe {
-    String::from_c_str("(set-logic QF_BV)
+  let factor = String::from_literal("(set-logic QF_BV)
 (declare-const x (_ BitVec 16))
 (declare-const y (_ BitVec 16))
 (push 1)
@@ -45,12 +44,10 @@ fn main() -> i32 {
 (assert (bvult y #x0100))
 (check-sat)
 (get-value (x y))
-(pop 1)")
-  };
+(pop 1)");
   run(&mut s, &factor);
   // To prove a fact for each value, ask for a value where it is false. `unsat` means none exists.
-  let identities = unsafe {
-    String::from_c_str("(declare-const a (_ BitVec 32))
+  let identities = String::from_literal("(declare-const a (_ BitVec 32))
 (declare-const b (_ BitVec 32))
 (push 1)
 (assert (not (= (bvadd a b) (bvadd (bvor a b) (bvand a b)))))
@@ -60,8 +57,7 @@ fn main() -> i32 {
 (assert (not (= (bvadd a b) (bvxor a b))))
 (check-sat)
 (get-value (a b))
-(pop 1)")
-  };
+(pop 1)");
   run(&mut s, &identities);
   return 0;
 }

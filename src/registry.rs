@@ -66,6 +66,24 @@ pub struct FnSig {
     pub file: Option<crate::symbol::Symbol>,
 }
 
+/// The GID of the `extern` function `name`. An `extern` names a global symbol that links by name,
+/// so its GID is the name alone, in module 0.
+pub fn extern_gid(name: &str) -> TypeId {
+    TypeId::new(
+        0,
+        crate::hash::DefPath::Named(name).compute_symbol_hash(),
+        0,
+        0,
+    )
+}
+
+impl FnSig {
+    /// A function of an `extern` block, which follows the C ABI.
+    pub fn is_extern(&self, name: &str) -> bool {
+        self.gid == extern_gid(name)
+    }
+}
+
 /// The name of the file `path`, with no folder. An interface keeps only this name, so that it
 /// does not depend on the folder of the build.
 pub fn file_name_only(path: &crate::symbol::Symbol) -> crate::symbol::Symbol {
@@ -112,6 +130,8 @@ pub struct FnBody {
     pub name: crate::symbol::Symbol,
     pub params: Vec<crate::syntax::Type>,
     pub ret_ty: crate::syntax::Type,
+    /// An `extern fn`: C calls it by its name, so a copy in another compile follows the C ABI too.
+    pub exported: bool,
     pub hir: Vec<crate::bytecode::HirInstruction>,
     /// The body's type stream (global GIDs), indexed by each instruction's `type_idx`.
     pub types: Vec<TypeId>,
@@ -339,10 +359,11 @@ impl ConstTable {
     }
 
     /// The MLIR type of the table, `memref<64xf64>`.
-    pub fn memref_type(&self) -> String {
+    pub fn memref_type(&self) -> crate::mlir_ty::MemrefTy {
         let elem =
-            crate::mlir_ty::mlir_scalar(&self.elem).expect("a table's element has an MLIR type");
-        format!("memref<{}x{}>", self.len, elem)
+            crate::mlir_ty::ScalarTy::of(&self.elem).expect("a table's element has an MLIR type");
+        let len = i64::try_from(self.len).expect("a table's length fits in an i64");
+        crate::mlir_ty::MemrefTy::new(vec![Some(len)], elem)
     }
 
     /// The table's read-only global, one line of MLIR.

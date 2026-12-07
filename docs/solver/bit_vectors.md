@@ -7,7 +7,8 @@ with [`std::algo::sat`](sat.md). The source is `stdlib/std/algo/smt.vx`.
 
 ## What it reads
 
-The SMT-LIB logic is `QF_BV`: bit-vectors, with no quantifiers.
+The SMT-LIB logic is `QF_BV`: bit-vectors, with no quantifiers. The same session also reads
+integer queries, `QF_LIA`, which [integers.md](integers.md) describes.
 
 - **Commands:** `declare-const`, `declare-fun` and `define-fun` with no parameters, `assert`,
   `push`, `pop`, `check-sat`, `get-value` of names, `get-proof`, `set-logic`, `set-option`,
@@ -311,7 +312,7 @@ clauses. The SAT solver gives each free bit the value false, so `val_data` is 0.
 
 ## How vxc checks an answer
 
-`src/hir/bv_check.rs` reads the same commands that vxc sends, with their `push` and `pop`. It keeps
+`src/hir/smt_check.rs` reads the same commands that vxc sends, with their `push` and `pop`. It keeps
 the assertions in scope at the `check-sat`.
 
 - **`sat`:** it reads the values of `get-value`. Then it computes each assertion with those values,

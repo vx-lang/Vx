@@ -65,6 +65,35 @@ fn reads_only_name(e: &Expr) -> Option<&str> {
     }
 }
 
+/// Every function that a checker knows by name: the plain ones, the generic templates, and
+/// `instances`, the ones that the checker made so far.
+pub(crate) fn known_functions<'f>(
+    env: &'f crate::hir::GlobalAstEnv<'f>,
+    instances: &'f [(Function, u64)],
+) -> impl Iterator<Item = (&'f crate::symbol::Symbol, &'f Function)> {
+    let syntax = env.syntax_functions.iter().map(|(n, f)| (n, *f));
+    let templates = env.generic_functions.iter().map(|(n, (f, _))| (n, *f));
+    let instances = instances.iter().map(|(f, _)| (&f.name, f));
+    syntax.chain(templates).chain(instances)
+}
+
+/// The parameters with an atomic clause, for each of `functions` that has one. A call to a
+/// generic function names the template before its body is checked and the instance after, so
+/// both are here.
+/// A function that says `writes_only()` or `reads_only(t)` is here too. The proof reads each
+/// argument that is not atomic as a read.
+pub(crate) fn atomic_contracts_of<'f>(
+    functions: impl Iterator<Item = (&'f crate::symbol::Symbol, &'f Function)>,
+) -> HashMap<String, Vec<usize>> {
+    functions
+        .filter_map(|(name, f)| {
+            let params = atomic_params(f);
+            (!params.is_empty() || writes_nothing(f) || f.ensures.iter().any(is_reads_only))
+                .then(|| (name.as_ref().to_string(), params))
+        })
+        .collect()
+}
+
 /// The parameters of `f` that a `reads_only` clause names, by position.
 fn reads_only_params(f: &Function) -> Vec<usize> {
     let names: HashSet<&str> = f.ensures.iter().filter_map(reads_only_name).collect();
@@ -306,9 +335,7 @@ impl crate::hir::TypeChecker<'_> {
         }
         let shown = shown_function(&f.name, |t| self.env.generic_functions.contains_key(t));
         for clause in f.ensures.iter().filter(|e| is_writes_only(e)) {
-            if is_writes_nothing(clause) {
-                self.check_writes_nothing(f, shown, clause.span());
-            } else {
+            if !is_writes_nothing(clause) {
                 self.atomic_error(
                     format!(
                         "`writes_only` takes no arguments here: `writes_only()` says that \
@@ -503,28 +530,35 @@ impl crate::hir::TypeChecker<'_> {
         }
     }
 
-    /// The parameters with an atomic clause, for each function that has one. A call to a generic
-    /// function names the template before its body is checked and the instance after, so both
-    /// are here.
-    /// A function that says `writes_only()` or `reads_only(t)` is here too. The proof reads
-    /// each argument that is not atomic as a read.
+    /// The parameters with an atomic clause, for each function that has one. See
+    /// `atomic_contracts_of`.
     pub(crate) fn atomic_contracts(&self) -> HashMap<String, Vec<usize>> {
-        self.known_functions()
-            .filter_map(|(name, f)| {
-                let params = atomic_params(f);
-                (!params.is_empty() || writes_nothing(f) || f.ensures.iter().any(is_reads_only))
-                    .then(|| (name.as_ref().to_string(), params))
-            })
-            .collect()
+        atomic_contracts_of(self.known_functions())
     }
 
-    /// Every function the checker knows by name: the plain ones, the generic templates and the
-    /// instances made so far.
+    /// The declared effects of the visible functions.
+    pub(crate) fn call_effects(&self) -> super::call_effects::CallEffects {
+        super::call_effects::CallEffects::from_functions(self.known_functions())
+    }
+
+    /// Methods are resolved to ordinary calls before this local body check.
+    pub(crate) fn check_no_write_contract(&mut self, f: &Function) {
+        let shown = self
+            .mono
+            .method_display_names
+            .get(&f.name)
+            .cloned()
+            .unwrap_or_else(|| {
+                shown_function(&f.name, |t| self.env.generic_functions.contains_key(t)).to_string()
+            });
+        for clause in f.ensures.iter().filter(|e| is_writes_nothing(e)) {
+            self.check_writes_nothing(f, &shown, clause.span());
+        }
+    }
+
+    /// Every function the checker knows by name. See the free function `known_functions`.
     fn known_functions(&self) -> impl Iterator<Item = (&crate::symbol::Symbol, &Function)> {
-        let syntax = self.env.syntax_functions.iter().map(|(n, f)| (n, *f));
-        let templates = self.env.generic_functions.iter().map(|(n, (f, _))| (n, *f));
-        let instances = self.mono.functions.iter().map(|(f, _)| (&f.name, f));
-        syntax.chain(templates).chain(instances)
+        known_functions(self.env, &self.mono.functions)
     }
 
     /// E8007 for the `reads_only` clauses of `f`. Each one names a `&` tensor parameter. The
@@ -674,11 +708,7 @@ impl crate::hir::TypeChecker<'_> {
                 at,
             );
         }
-        let callees: HashSet<String> = self
-            .known_functions()
-            .filter(|(_, g)| writes_nothing(g))
-            .map(|(n, _)| n.as_ref().to_string())
-            .collect();
+        let effects = self.call_effects();
         let mut bad: Vec<(String, Span)> = Vec::new();
         crate::syntax::visit_exprs(&f.body, &mut |e| match e {
             Expr::InlineMlir(m) if !m.ensures.iter().any(is_writes_nothing) => bad.push((
@@ -688,21 +718,23 @@ impl crate::hir::TypeChecker<'_> {
                 ),
                 m.span,
             )),
-            Expr::FunctionCall(fc)
-                if !callees.contains(fc.name.as_ref())
-                    && !crate::hir::check::parallel::parallel_pure_call(&fc.name) =>
-            {
-                bad.push((
-                    format!(
-                        "`{shown}` says `writes_only()`, so it may call only a function that says \
-                         it too, but `{}` does not",
-                        fc.name
-                    ),
-                    fc.span,
-                ))
-            }
+            Expr::FunctionCall(fc) if effects.for_callee(&fc.name).may_write_memory => bad.push((
+                format!(
+                    "`{shown}` says `writes_only()`, so it may call only a function that says \
+                     it too, but `{}` does not",
+                    self.mono
+                        .method_display_names
+                        .get(&fc.name)
+                        .map(String::as_str)
+                        .unwrap_or(&fc.name)
+                ),
+                fc.span,
+            )),
             Expr::MethodCall(mc) => bad.push((
-                format!("`{shown}` says `writes_only()`, so it may call no method"),
+                format!(
+                    "`{shown}` says `writes_only()`, but the checker cannot establish that \
+                     this method writes no memory"
+                ),
                 mc.span,
             )),
             _ => {}

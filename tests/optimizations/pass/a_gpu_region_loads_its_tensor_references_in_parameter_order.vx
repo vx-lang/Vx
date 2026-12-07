@@ -1,0 +1,52 @@
+//===- a_gpu_region_loads_its_tensor_references_in_parameter_order.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Before a GPU region, the AST code generator (`--legacy-codegen`) loads each tensor that a
+// reference parameter points to. It must load them in parameter order, so that the compiler
+// gives the same MLIR on every run. A random order of four loads is correct in 1 run of 24.
+//
+// `Device` is a small GPU-like machine declared below, with its own memory `HBM`.
+//
+// RUN: vxc %s --legacy-codegen --action emit-mlir 2>&1 | FileCheck %s
+
+Memory CPU_DRAM {}
+
+Memory HBM {
+  scope: device, managed: explicit
+}
+
+Topology Device {
+  memory: Memory::HBM,
+  visible: [Memory::HBM],
+  transfer Memory::CPU_DRAM -> Memory::HBM : 10 GB/s,
+  transfer Memory::HBM -> Memory::CPU_DRAM : 10 GB/s
+}
+
+fn add_three(out : &mut Tensor<f32, [64], Memory::HBM>, a : &Tensor<f32, [64], Memory::HBM>, b : &Tensor<f32, [64], Memory::HBM>, c : &Tensor<f32, [64], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for i in 0..64 {
+      out[i] = a[i] + b[i] + c[i];
+    }
+  }
+  return;
+}
+
+fn main() -> i32 {
+  let a = transfer(Tensor<f32>([64]), Memory::HBM);
+  let b = transfer(Tensor<f32>([64]), Memory::HBM);
+  let c = transfer(Tensor<f32>([64]), Memory::HBM);
+  let mut o = transfer(Tensor<f32>([64]), Memory::HBM);
+  add_three(&mut o, &a, &b, &c);
+  return 0;
+}
+
+// CHECK-LABEL: func.func @add_three(
+// CHECK-NEXT:    memref.load %arg0[] : memref<memref<64xf32, 1>>
+// CHECK-NEXT:    memref.load %arg1[] : memref<memref<64xf32, 1>>
+// CHECK-NEXT:    memref.load %arg2[] : memref<memref<64xf32, 1>>
+// CHECK-NEXT:    memref.load %arg3[] : memref<memref<64xf32, 1>>
+// CHECK-NEXT:    vx.spawn

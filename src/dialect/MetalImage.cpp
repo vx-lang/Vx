@@ -755,6 +755,15 @@ bool Printer::op(Operation *o) {
 // value, and each 8 columns of the left tile add one product to it. The GPU
 // adds in an order of its own, so the last bits can differ from the CPU copy.
 bool Printer::laneMatmul(Operation *o) {
+  // A matmul in the code of a subgroup loop runs on the lanes of one
+  // SIMD-group. In the code of a loop of blocks, each SIMD-group of the block
+  // would compute the whole tile, and with `accumulate` two of them would read
+  // and write the same accumulator: a race. Apple GPU lowering does not split
+  // block-level tile matmuls across SIMD-groups, so `laneMatmul` fails the
+  // kernel here.
+  if (!o->hasAttr("subgroup"))
+    return fail(o, "a tile matmul in the code of a loop of blocks, which the "
+                   "SIMD-groups of an Apple GPU cannot split");
   View tiles[3];
   std::string matrix[3], stride[3];
   for (unsigned k = 0; k < 3; ++k) {
@@ -1381,16 +1390,18 @@ bool Printer::atomicAt(Operation *o, Value ptr, Type t, Address &out) {
 
 // A Relaxed read is an Acquire read in Vx (docs/lang/semantics.md, section
 // 2.5). Metal atomics take only `memory_order_relaxed`, so a fence after the
-// read gives the Acquire.
+// read gives the Acquire. Metal names `memory_order_acquire` from version 4.1
+// only, so the fence takes `memory_order_seq_cst`, which every Metal with
+// fences has and which is at least as strong as an acquire fence.
 void Printer::acquireFence(const Address &a) {
   if (weakRelaxed)
     return;
   if (a.space == "threadgroup")
     line() << "atomic_thread_fence(mem_flags::mem_threadgroup, "
-              "memory_order_acquire, thread_scope_threadgroup);\n";
+              "memory_order_seq_cst, thread_scope_threadgroup);\n";
   else
     line() << "atomic_thread_fence(mem_flags::mem_device, "
-              "memory_order_acquire, thread_scope_device);\n";
+              "memory_order_seq_cst, thread_scope_device);\n";
 }
 
 bool Printer::atomicOp(Operation *o) {

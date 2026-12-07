@@ -66,13 +66,32 @@ impl<'a> VxMetadata<'a> {
     /// Load the Type Dictionary directly from disk using a Zero-Copy memory cast.
     /// This requires the caller to own the `[u8]` backing buffer, returning
     /// a struct containing slice references mapped over that buffer.
-    pub fn load_from_buffer(buffer: &'a [u8]) -> Self {
-        let (type_dictionary, interface_data) = deserialize_metadata_symbols(buffer);
-        Self {
+    pub fn load_from_buffer(buffer: &'a [u8]) -> Result<Self, String> {
+        let (type_dictionary, interface_data) = deserialize_metadata_symbols(buffer)?;
+        Ok(Self {
             type_dictionary,
             interface_data,
-        }
+        })
     }
+}
+
+/// Read the `.vxlib` file at `path` and return its module interface, after a check that the
+/// interface decodes. A file that is not a valid interface is an error that names the file.
+pub fn read_interface_file(path: &Path) -> Result<Vec<u8>, String> {
+    let file = path.display();
+    let buffer = fs::read(path).map_err(|e| format!("cannot read {file}: {e}"))?;
+    let check = |buffer: &[u8]| -> Result<Vec<u8>, String> {
+        let interface = VxMetadata::load_from_buffer(buffer)?.interface_data;
+        deserialize_registry_interface(interface)?;
+        Ok(interface.to_vec())
+    };
+    check(&buffer).map_err(|reason| {
+        let reason = reason.strip_prefix("vxlib: ").unwrap_or(&reason);
+        format!(
+            "{file} is not a valid module interface: {reason}. Remove the file, or write it \
+             again with `vxc --emit-interface`"
+        )
+    })
 }
 
 // ---- Module interface serialization (the `.vxlib` payload) ---------------------------------------
@@ -95,7 +114,7 @@ impl<'a> VxMetadata<'a> {
 const VXLIB_MAGIC: &[u8; 4] = b"VXLB";
 /// Format tag folded into an FNV-1a stamp (`src/hash.rs`) written after the magic. A codec change
 /// bumps this string, so a stale artifact is *detected* (version mismatch on load) rather than misread.
-const VXLIB_FORMAT_TAG: &str = "vxlib-interface-v21";
+const VXLIB_FORMAT_TAG: &str = "vxlib-interface-v22";
 
 /// Append-only little-endian byte writer for the interface codec.
 struct Writer {
@@ -131,11 +150,31 @@ impl Writer {
 struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,
+    /// How many types `read_type` is inside now.
+    depth: usize,
 }
+
+/// The deepest type that `read_type` reads. A deeper one in a file is an error, so a file cannot
+/// make the decoder recurse until the stack overflows.
+const MAX_TYPE_DEPTH: usize = 256;
 
 impl<'a> Reader<'a> {
     fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
+        Self {
+            buf,
+            pos: 0,
+            depth: 0,
+        }
+    }
+    /// A count of the items that follow. Each item takes at least one byte, so a count larger
+    /// than the bytes left is an error. Then a vector can reserve the count without risk.
+    fn count(&mut self) -> Result<usize, String> {
+        let n = self.u64()?;
+        let left = self.buf.len() - self.pos;
+        usize::try_from(n)
+            .ok()
+            .filter(|&n| n <= left)
+            .ok_or_else(|| format!("vxlib: a count of {n} items, with {left} bytes left"))
     }
     fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
         let end = self
@@ -198,6 +237,8 @@ fn write_element_type(w: &mut Writer, e: &ElementType) {
         F4E2M1 => 20,
         USize => 21,
         F8E8M0 => 22,
+        I256 => 23,
+        U256 => 24,
     };
     w.u8(tag);
     if let Generic(s) = e {
@@ -231,6 +272,8 @@ fn read_element_type(r: &mut Reader) -> Result<ElementType, String> {
         20 => F4E2M1,
         21 => USize,
         22 => F8E8M0,
+        23 => I256,
+        24 => U256,
         t => return Err(format!("vxlib: bad ElementType tag {t}")),
     })
 }
@@ -299,7 +342,7 @@ fn read_type_definition(r: &mut Reader) -> Result<TypeDefinition, String> {
     let name = r.sym()?.to_string();
     let size_bytes = r.u64()? as usize;
     let align_bytes = r.u64()? as usize;
-    let n_fields = r.u64()? as usize;
+    let n_fields = r.count()?;
     let mut fields = Vec::with_capacity(n_fields);
     for _ in 0..n_fields {
         let fname = r.sym()?;
@@ -313,7 +356,7 @@ fn read_type_definition(r: &mut Reader) -> Result<TypeDefinition, String> {
             ty,
         });
     }
-    let n_deps = r.u64()? as usize;
+    let n_deps = r.count()?;
     let mut by_value_dependencies = Vec::with_capacity(n_deps);
     for _ in 0..n_deps {
         by_value_dependencies.push(r.typeid()?);
@@ -619,6 +662,18 @@ fn write_type(w: &mut Writer, ty: &Type) -> Result<(), String> {
 }
 
 fn read_type(r: &mut Reader) -> Result<Type, String> {
+    if r.depth == MAX_TYPE_DEPTH {
+        return Err(format!(
+            "vxlib: a type nested more than {MAX_TYPE_DEPTH} deep"
+        ));
+    }
+    r.depth += 1;
+    let ty = read_type_at_this_depth(r);
+    r.depth -= 1;
+    ty
+}
+
+fn read_type_at_this_depth(r: &mut Reader) -> Result<Type, String> {
     use Type::*;
     Ok(match r.u8()? {
         0 => Scalar(read_element_type(r)?),
@@ -654,7 +709,7 @@ fn read_type(r: &mut Reader) -> Result<Type, String> {
         8 => Verified(Box::new(read_type(r)?)),
         9 => {
             let base = Box::new(read_type(r)?);
-            let n = r.u64()? as usize;
+            let n = r.count()?;
             let mut args = Vec::with_capacity(n);
             for _ in 0..n {
                 args.push(read_type(r)?);
@@ -663,7 +718,7 @@ fn read_type(r: &mut Reader) -> Result<Type, String> {
         }
         10 => {
             let unsafe_fn = r.u8()? != 0;
-            let n = r.u64()? as usize;
+            let n = r.count()?;
             let mut params = Vec::with_capacity(n);
             for _ in 0..n {
                 params.push(read_type(r)?);
@@ -672,7 +727,7 @@ fn read_type(r: &mut Reader) -> Result<Type, String> {
             Function(params, ret, unsafe_fn)
         }
         11 => {
-            let n = r.u64()? as usize;
+            let n = r.count()?;
             let mut params = Vec::with_capacity(n);
             for _ in 0..n {
                 params.push(read_type(r)?);
@@ -686,7 +741,7 @@ fn read_type(r: &mut Reader) -> Result<Type, String> {
         15 => {
             let e = read_element_type(r)?;
             let top = read_opt_placement(r)?;
-            let n = r.u64()? as usize;
+            let n = r.count()?;
             let mut dims = Vec::with_capacity(n);
             for _ in 0..n {
                 dims.push(match r.u8()? {
@@ -754,6 +809,7 @@ fn write_fn_body(w: &mut Writer, gid: &TypeId, body: &FnBody) -> Result<(), Stri
     w.u64(body.params.len() as u64);
     w.buf.extend_from_slice(&params.buf);
     w.buf.extend_from_slice(&sig.buf);
+    w.u8(u8::from(body.exported));
     w.u64(body.hir.len() as u64);
     for ins in &body.hir {
         write_hir_instruction(w, ins);
@@ -768,18 +824,19 @@ fn write_fn_body(w: &mut Writer, gid: &TypeId, body: &FnBody) -> Result<(), Stri
 fn read_fn_body(r: &mut Reader) -> Result<(TypeId, FnBody), String> {
     let gid = r.typeid()?;
     let name = r.sym()?;
-    let n_params = r.u64()? as usize;
+    let n_params = r.count()?;
     let mut params = Vec::with_capacity(n_params);
     for _ in 0..n_params {
         params.push(read_type(r)?);
     }
     let ret_ty = read_type(r)?;
-    let n_hir = r.u64()? as usize;
+    let exported = r.u8()? != 0;
+    let n_hir = r.count()?;
     let mut hir = Vec::with_capacity(n_hir);
     for _ in 0..n_hir {
         hir.push(read_hir_instruction(r)?);
     }
-    let n_types = r.u64()? as usize;
+    let n_types = r.count()?;
     let mut types = Vec::with_capacity(n_types);
     for _ in 0..n_types {
         types.push(r.typeid()?);
@@ -790,6 +847,7 @@ fn read_fn_body(r: &mut Reader) -> Result<(TypeId, FnBody), String> {
             name,
             params,
             ret_ty,
+            exported,
             hir,
             types,
         },
@@ -841,7 +899,7 @@ fn encode_sig_record(sig: &FnSig) -> Result<Vec<u8>, String> {
 /// Decode the payload written by [`encode_sig_record`] into the signature of the function `gid`.
 /// The caller reads the name/gid/receiver that precede it.
 fn read_sig_record(r: &mut Reader, gid: TypeId) -> Result<FnSig, String> {
-    let n_params = r.u64()? as usize;
+    let n_params = r.count()?;
     let mut params = Vec::new();
     for _ in 0..n_params {
         params.push(read_type(r)?);
@@ -1213,12 +1271,12 @@ pub fn deserialize_registry_interface(bytes: &[u8]) -> Result<ImmutableGlobalReg
     let n_structs = r.u64()?;
     for _ in 0..n_structs {
         let gid = r.typeid()?;
-        let n_generics = r.u64()? as usize;
+        let n_generics = r.count()?;
         let mut generics = Vec::new();
         for _ in 0..n_generics {
             generics.push(r.sym()?);
         }
-        let n_fields = r.u64()? as usize;
+        let n_fields = r.count()?;
         let mut fields = Vec::new();
         for _ in 0..n_fields {
             let fname = r.sym()?;
@@ -1232,7 +1290,7 @@ pub fn deserialize_registry_interface(bytes: &[u8]) -> Result<ImmutableGlobalReg
     let n_enums = r.u64()?;
     for _ in 0..n_enums {
         let name = r.sym()?;
-        let n_variants = r.u64()? as usize;
+        let n_variants = r.count()?;
         let mut variants = vec![None; n_variants];
         for _ in 0..n_variants {
             let v = r.sym()?;
@@ -1497,7 +1555,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("vx_iface_{}.vxlib", std::process::id()));
         VxMetadata::save_with_interface(&dict, &bytes, &path).expect("save");
         let buffer = fs::read(&path).expect("read");
-        let loaded = VxMetadata::load_from_buffer(&buffer);
+        let loaded = VxMetadata::load_from_buffer(&buffer).expect("load");
         assert_eq!(loaded.interface_data, bytes.as_slice());
         let round = deserialize_registry_interface(loaded.interface_data).expect("deserialize");
         let _ = fs::remove_file(&path);
@@ -1724,6 +1782,7 @@ mod tests {
             name: func.name.clone(),
             params: func.params.iter().map(|(_, t)| t.clone()).collect(),
             ret_ty: func.return_type.clone(),
+            exported: false,
             hir: worker.local_hir_stream.clone(),
             types: worker.local_type_stream.clone(),
         };
@@ -1761,6 +1820,7 @@ mod tests {
                 name: Symbol::from("add"),
                 params: vec![Type::Scalar(ElementType::I32)],
                 ret_ty: Type::Scalar(ElementType::I32),
+                exported: false,
                 hir: Vec::new(),
                 types: vec![deferred],
             },
@@ -1791,6 +1851,51 @@ mod tests {
 
         // Truncated mid-stream: a bounds-checked read fails rather than panicking.
         assert!(deserialize_registry_interface(&good[..good.len() - 4]).is_err());
+    }
+
+    /// An interface with no modules, layouts, functions or methods, and one body that starts
+    /// with the name `f` and continues with `rest`.
+    fn interface_with_one_body(rest: &[u8]) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.buf.extend_from_slice(VXLIB_MAGIC);
+        w.u64(crate::hash::compute_module_hash(VXLIB_FORMAT_TAG));
+        for _ in 0..4 {
+            w.u64(0);
+        }
+        w.u64(1);
+        w.typeid(&TypeId::new(1, 1, 0, 0));
+        w.sym("f");
+        w.buf.extend_from_slice(rest);
+        w.buf
+    }
+
+    /// A short file, a count larger than the file, and a type nested too deep are errors. The
+    /// decoder does not slice past the end, reserve memory for the count, or overflow the stack.
+    #[rstest::rstest]
+    #[case::empty_file(Vec::new(), "its header alone needs 8")]
+    #[case::header_counts_too_many_types(
+        u64::MAX.to_le_bytes().to_vec(),
+        "too short for the 18446744073709551615 types"
+    )]
+    #[case::body_counts_too_many_parameters(
+        [0u64.to_le_bytes().to_vec(), interface_with_one_body(&u64::MAX.to_le_bytes())].concat(),
+        "a count of 18446744073709551615 items"
+    )]
+    #[case::type_nested_too_deep(
+        [
+            0u64.to_le_bytes().to_vec(),
+            interface_with_one_body(&[1u64.to_le_bytes().to_vec(), vec![8u8; 100_000]].concat()),
+        ]
+        .concat(),
+        "a type nested more than 256 deep"
+    )]
+    fn a_broken_file_is_an_error(#[case] file: Vec<u8>, #[case] expected: &str) {
+        let decoded = VxMetadata::load_from_buffer(&file)
+            .and_then(|m| deserialize_registry_interface(m.interface_data));
+        let Err(error) = decoded else {
+            panic!("a broken file decoded");
+        };
+        assert!(error.contains(expected), "unexpected error: {error}");
     }
 
     /// The #292 acceptance: a deliberately unencodable signature is skipped from the artifact AND

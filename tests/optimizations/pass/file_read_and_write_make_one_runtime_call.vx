@@ -13,7 +13,8 @@
 //
 // - one call of the runtime (`_vx_file_try_read` or `_vx_file_try_write`)
 // - 3 stores that set the outputs of the runtime call (count, code and flag) before the call
-// - 1 store that makes the `FileError` after a failure
+//
+// The `FileError` after a failure is made in registers, with no store.
 //
 // A new call or store in these functions, such as an allocation, makes this test fail. Then
 // measure the cost, and update the checks if the new code is needed.
@@ -24,12 +25,10 @@
 // READ: call i32 @_vx_file_try_read
 // READ-NEXT: store i1
 // READ-NEXT: store i32
-// READ-NEXT: store i32
 // READ-NEXT: store i64
 
 // WRITE: call i32 @_vx_file_try_write
 // WRITE-NEXT: store i1
-// WRITE-NEXT: store i32
 // WRITE-NEXT: store i32
 // WRITE-NEXT: store i64
 
@@ -39,9 +38,7 @@ import std::string;
 import std::vec;
 
 fn main(root : Root) -> i32 {
-  let path = unsafe {
-    String::from_c_str("/tmp/vx_file_read_and_write_codegen.txt")
-  };
+  let path = String::from_literal("/tmp/vx_file_read_and_write_codegen.txt");
   let mut file = File::open(&root.files, &path, OpenMode::ReadWriteCreate()).unwrap();
   let mut bytes = Vec<u8>::new();
   bytes.push(65u8);

@@ -15,18 +15,19 @@ compiles and runs it, and checks that it prints the text below it.
 | SAT solver | `stdlib/std/algo/sat.vx` | Finds values for Boolean variables that make each clause true, or writes a proof that no such values exist. | [sat.md](sat.md) |
 | Proof checker | `src/hir/lrat.rs` | Checks the proofs of the SAT solver, in vxc. | [sat.md](sat.md#how-vxc-checks-a-proof) |
 | Bit-vector solver | `stdlib/std/algo/smt.vx` | Reads SMT-LIB, makes one Boolean variable for each bit, and solves the clauses with the SAT solver. | [bit_vectors.md](bit_vectors.md) |
-| Answer checker | `src/hir/bv_check.rs` | Checks each answer of the bit-vector solver, in vxc. | [bit_vectors.md](bit_vectors.md#how-vxc-checks-an-answer) |
+| Answer checker | `src/hir/smt_check.rs` | Checks each answer of the bit-vector solver, and each `unsat` answer of the integer solver, in vxc. | [bit_vectors.md](bit_vectors.md#how-vxc-checks-an-answer), [integers.md](integers.md#how-vxc-checks-the-proof) |
 | Big numbers | `stdlib/std/bigint.vx` | Integers and fractions of any size, for the arithmetic of the next steps. | [bigint.md](bigint.md) |
-| Simplex | `stdlib/std/algo/simplex.vx` | Decides whether linear bounds over the rationals have a solution, or gives a Farkas certificate that shows why not. | [simplex.md](simplex.md) |
-| Certificate checker | `src/hir/farkas.rs` | Checks the Farkas certificates of the simplex, in vxc. | [simplex.md](simplex.md#farkas-certificates) |
+| Simplex | `stdlib/std/algo/simplex.vx` | Decides whether linear bounds over the rationals have a solution, or gives a Farkas certificate that shows why not. With integer variables, it searches with branch-and-bound and Gomory cuts, and the certificate is a tree. | [simplex.md](simplex.md) |
+| Certificate checker | `src/hir/farkas.rs` | Checks the Farkas certificates of the simplex, and their trees for integers, in vxc. | [simplex.md](simplex.md#farkas-certificates) |
+| Integer solver | `stdlib/std/algo/smt.vx` | Reads integer queries (`QF_LIA` and `QF_NIA`), makes one Boolean variable for each comparison, and joins the SAT solver and the simplex. A product of two unknowns gets lemmas of tangent planes. | [integers.md](integers.md) |
 
-`runtime/vx_solver.vx` makes the bit-vector solver a library with four C functions.
+`runtime/vx_solver.vx` makes the solver a library with four C functions.
 `scripts/build_solver_library.sh` builds the library beside vxc, and `src/hir/vx_solver.rs` loads
 it.
 
-Today `src/hir/seam.rs` can use the solver, with `VX_SOLVER=vx`. `src/hir/prover.rs` still uses
-z3. It sends integer arithmetic, which needs simplex, branch-and-bound, and a connection between
-simplex and the SAT solver (steps 5 to 7 of #4268). Simplex is in, and nothing uses it yet.
+vxc uses this solver by default: `src/hir/seam.rs` sends its bit-vector queries to it, and
+`src/hir/prover.rs` sends its integer queries (`QF_LIA` and `QF_NIA`). vxc checks each answer of
+the solver. `VX_SOLVER=z3` chooses z3.
 
 ## vxc checks every answer
 
@@ -105,11 +106,60 @@ An `unsat` answer means that the program is correct at that seam. A correct prog
 source config.local
 cargo build --release
 scripts/build_solver_library.sh target/release/vxc
-VX_SOLVER=vx target/release/vxc tests/warnings/pass/w1027_relaxed_transfer_loses_visibility.vx
+target/release/vxc tests/warnings/pass/w1027_relaxed_transfer_loses_visibility.vx
 ```
 
-`VX_SOLVER_LIB` gives the path of the library when it is not beside vxc. Without `VX_SOLVER`, vxc
-uses z3.
+`VX_SOLVER_LIB` gives the path of the library when it is not beside vxc. A release of Vx has the
+library in `lib/`. With `VX_SOLVER=z3`, vxc uses z3, and needs no library.
+
+## The cache of answers
+
+Each worker of vxc keeps each answer of the solver written in Vx that passed the check of vxc. For
+the same query, the same commands before it and the same library, the worker gives the answer
+again, with no new search. The prover can ask one query more than once in a compile. The key is
+the whole text of the query, so two queries never share an answer. Each worker has its own answers,
+so no worker waits for another, and a parallel compile (`-j`) gets the same answers as a normal
+one.
+
+With `VX_SOLVER_CACHE=<folder>`, the answers go to that folder too, one file for each query, named
+by a hash of the query. A file has the answer and its certificate: the values for `sat`, and the
+proof for `unsat`. A file can be old, or changed by hand, so vxc checks the certificate again before
+it uses an answer from the folder. An answer that fails the check is not used, and the solver
+answers the query again. An `unknown` has no certificate, so vxc uses it as it is. It proves
+nothing, so it cannot make vxc accept a false fact.
+
+A new build of the library is a new version: the key has a hash of the file of the library. So a new
+solver does not get the answers of an old one.
+
+## Compare the two solvers
+
+With `VX_SOLVER=both`, each query of `seam.rs` and `prover.rs` goes to z3 and to the solver written
+in Vx, and vxc uses the answer of z3. vxc prints a warning when the two disagree:
+
+- One answers `sat` and the other `unsat`. vxc checked the answer of the solver written in Vx, so
+  z3 or the checker of vxc is wrong.
+- The answer of the solver written in Vx does not pass the check of vxc. Then that solver is wrong.
+
+An `unknown` from either solver is not a disagreement. Most tests keep the output of vxc to
+themselves, so set `VX_SOLVER_QUERIES` too. Then vxc also appends each disagreement, with its
+query, to `disagreements.txt` in that folder:
+
+```bash
+VX_SOLVER=both VX_SOLVER_QUERIES=/tmp/queries cargo test
+cat /tmp/queries/disagreements.txt
+```
+
+With `VX_SOLVER_QUERIES`, each line of `calls.txt` also has the answer of the solver written in Vx
+and its time. `tests/integration_test/solvers_agree_on_random_queries.rs` sends small random
+queries to both solvers in the same way, as a fuzzer.
+
+## The queries of prover.rs
+
+`VX_SOLVER_QUERIES=<folder>` makes vxc write each query that `prover.rs` sends to that folder, with
+the answer of the solver. `tests/solver/queries/` keeps a sample of the `QF_LIA` queries from one
+run of the test suite, and its folder `nonlinear/` a sample of the `QF_NIA` queries. The
+[integer solver](integers.md#tests) must give the answer of z3 on each. Its
+[README](../../tests/solver/queries/README.md) says how to make a new sample.
 
 ## Speed
 

@@ -756,21 +756,21 @@ fn flat_marks_mut_ref_param_noalias() {
     );
 }
 
-/// A `&T` shared reference cannot be written *through* (type-guaranteed) → `llvm.readonly`; but two
-/// `&T` may alias, so it is deliberately *not* `noalias`. Structural + parity.
+/// Nothing writes the value of a `&T` during the call, so a `&T` parameter is `llvm.noalias` and
+/// `llvm.readonly`, as Rust marks it. Two `&T` can point to one value, because `noalias` applies
+/// only to memory that something writes during the call. Structural + parity.
 #[test]
-fn flat_marks_shared_ref_param_readonly() {
-    let src = "fn rd(x : &i32) -> i32 { return *x; }\n\
-               fn main() -> i32 { let a = 7; let r = &a; return rd(r); }";
-    assert_parity(src, 7);
+fn flat_marks_shared_ref_param_noalias_and_readonly() {
+    let src = "fn both(x : &i32, y : &i32) -> i32 { return *x + *y; }\n\
+               fn main() -> i32 { let a = 7; let r = &a; return both(r, r); }";
+    assert_parity(src, 14);
     let mlir = flat_module_mlir(src).expect("lowers on the flat path");
     assert!(
-        mlir.contains("!llvm.ptr {llvm.readonly}"),
-        "the `&i32` param should carry llvm.readonly:\n{mlir}"
-    );
-    assert!(
-        !mlir.contains("noalias"),
-        "a shared reference must not be marked noalias (two `&T` may alias):\n{mlir}"
+        mlir.contains(
+            "@both(%arg0: !llvm.ptr {llvm.noalias, llvm.readonly}, \
+             %arg1: !llvm.ptr {llvm.noalias, llvm.readonly})"
+        ),
+        "each `&i32` param should carry llvm.noalias and llvm.readonly:\n{mlir}"
     );
 }
 
@@ -1528,12 +1528,12 @@ fn flat_matches_ast_for_a_closure_payload_after_another_payload_in_the_first_var
 
 #[test]
 fn flat_matches_ast_for_an_enum_with_a_closure_payload_inside_distinct() {
-    // `Distinct` does not change how a value is stored, so the payload has the closure's layout.
+    // `Distinct` does not change how a value is stored, so the payload `d` has the closure's layout.
     assert_parity(
         "enum Outer { Number(i32), Nested(Distinct<|i32| -> i32>) }\n\
          fn main() -> i32 { let value = Outer::Number(42); match value { \
            Outer::Number(n) => { return n; } \
-           Outer::Nested(_) => { return 0; } } }",
+           Outer::Nested(d) => { return 0; } } }",
         42,
     );
 }
@@ -2614,7 +2614,8 @@ fn indexed_fields_survive_imports(#[case] jobs: Option<usize>, #[case] artifact_
             String::from_utf8_lossy(&export.stderr)
         );
         let bytes = std::fs::read(&artifact).expect("read exported interface");
-        let metadata = vxc::metadata::VxMetadata::load_from_buffer(&bytes);
+        let metadata =
+            vxc::metadata::VxMetadata::load_from_buffer(&bytes).expect("read the exported file");
         let registry = vxc::metadata::deserialize_registry_interface(metadata.interface_data)
             .expect("read exported function bodies");
         for (name, opcode) in [

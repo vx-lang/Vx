@@ -1,0 +1,43 @@
+//===- u256_and_i256_literals_that_do_not_fit.vx - Vx Compiler -----*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `u256` holds 0 up to 2^256 - 1, and an `i256` holds -2^255 up to 2^255 - 1. A literal outside
+// its type is an error, as for the narrower types. The second and third RUN lines check a hex
+// literal with 65 digits, which needs more than 256 bits.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: printf 'fn main() -> i32 {\n  let x = 0x10000000000000000000000000000000000000000000000000000000000000000;\n  return 0;\n}\n' > %t.vx
+// RUN: not vxc %t.vx 2>&1 | FileCheck %s --check-prefix=WIDE
+// WIDE: '0x10000000000000000000000000000000000000000000000000000000000000000' does not fit in 256 bits
+
+const TOO_BIG : u256 = 115792089237316195423570985008687907853269984665640564039457584007913129639936;
+
+fn main() -> i32 {
+  // CHECK: Error[E3044] at {{.*}}.vx:17:1: const 'TOO_BIG' has a value that does not fit its declared type
+  // The largest values that fit.
+  let largest : u256 = 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff;
+  let _smallest : i256 = -57896044618658097711785492504343953926634992332820282019728792003956564819968;
+  match largest {
+    // CHECK: Error[E3019] at {{.*}}.vx:[[@LINE+1]]:5: match arm literal '115792089237316195423570985008687907853269984665640564039457584007913129639936' is not representable in the scrutinee's type 'u256'
+    115792089237316195423570985008687907853269984665640564039457584007913129639936 => {
+      print(1);
+    },
+    _ => {
+      print(0);
+    },
+  }
+  // CHECK: Error[E3045] at {{.*}}.vx:[[@LINE+1]]:27: 115792089237316195423570985008687907853269984665640564039457584007913129639936 does not fit `u256`
+  let _past_u256 : u256 = 115792089237316195423570985008687907853269984665640564039457584007913129639936;
+  // CHECK: Error[E3045] at {{.*}}.vx:[[@LINE+1]]:27: 57896044618658097711785492504343953926634992332820282019728792003956564819968 does not fit `i256`
+  let _past_i256 : i256 = 57896044618658097711785492504343953926634992332820282019728792003956564819968;
+  // CHECK: Error[E3045] at {{.*}}.vx:[[@LINE+1]]:28: -57896044618658097711785492504343953926634992332820282019728792003956564819969 does not fit `i256`
+  let _below_i256 : i256 = -57896044618658097711785492504343953926634992332820282019728792003956564819969;
+  // CHECK: Error[E3045] at {{.*}}.vx:[[@LINE+1]]:26: -1 does not fit `u256`
+  let _negative : u256 = -1;
+  return 0;
+}
+// CHECK: 6 error(s) emitted
