@@ -345,7 +345,9 @@ impl ArrayExpr {
 pub struct MemberAccessExpr {
     pub base: Box<Expr>,
     pub member: Symbol,
-    pub struct_name: Option<Symbol>,
+    /// The type of the struct that holds `member`, such as `Point` or `Vec<i32>`. The checker
+    /// sets it.
+    pub struct_ty: Option<Type>,
     pub span: Span,
 }
 impl MemberAccessExpr {
@@ -353,7 +355,7 @@ impl MemberAccessExpr {
         Self {
             base,
             member,
-            struct_name: None,
+            struct_ty: None,
             span,
         }
     }
@@ -627,7 +629,11 @@ impl ComptimeBlockExpr {
 
 #[derive(Debug, PartialEq, Clone)]
 pub struct StructInitExpr {
+    /// The name of the struct, with no type arguments: `Pair` for `Pair<i64, bool> { .. }`.
     pub name: Symbol,
+    /// The type arguments of a generic struct, `[i64, bool]` for `Pair<i64, bool> { .. }`. The
+    /// parser keeps the ones the program writes, and the checker adds the ones it infers.
+    pub type_args: Vec<Type>,
     pub fields: Vec<(Symbol, Expr)>,
     /// The resolved GID of the struct being initialized, attached by the type checker
     /// (`check_structinit_expr`). `None` until type-checked, or for a monomorphized/generated struct
@@ -643,10 +649,22 @@ impl StructInitExpr {
     pub fn new(name: Symbol, fields: Vec<(Symbol, Expr)>, span: Span) -> Self {
         Self {
             name,
+            type_args: Vec::new(),
             fields,
             type_id: None,
             made_by_the_compiler: false,
             span,
+        }
+    }
+
+    /// The type of the literal, as the checker gives it: `Pair<i64, bool>` for a generic
+    /// struct.
+    pub fn ty(&self) -> Type {
+        let base = Type::Struct(self.name.clone(), None);
+        if self.type_args.is_empty() {
+            base
+        } else {
+            Type::GenericInstance(Box::new(base), self.type_args.clone())
         }
     }
 }
@@ -1948,7 +1966,7 @@ impl Expr {
             Expr::MemberAccess(e) => Expr::MemberAccess(MemberAccessExpr {
                 base: Box::new(e.base.substitute(mapping)),
                 member: e.member.clone(),
-                struct_name: e.struct_name.clone(),
+                struct_ty: e.struct_ty.as_ref().map(|t| t.substitute(mapping)),
                 span: e.span,
             }),
             Expr::IndexAccess(e) => Expr::IndexAccess(IndexAccessExpr {
@@ -2016,23 +2034,18 @@ impl Expr {
                 closure_body: e.closure_body,
                 takes: e.takes.clone(),
             }),
-            Expr::StructInit(e) => {
-                let mut new_name = e.name.clone();
-                if new_name.contains('<') {
-                    new_name = crate::syntax::substitute_type_name(&new_name, mapping).into();
-                }
-                Expr::StructInit(StructInitExpr {
-                    name: new_name,
-                    fields: e
-                        .fields
-                        .iter()
-                        .map(|(n, ex)| (n.clone(), ex.substitute(mapping)))
-                        .collect(),
-                    type_id: e.type_id,
-                    made_by_the_compiler: e.made_by_the_compiler,
-                    span: e.span,
-                })
-            }
+            Expr::StructInit(e) => Expr::StructInit(StructInitExpr {
+                name: e.name.clone(),
+                type_args: e.type_args.iter().map(|t| t.substitute(mapping)).collect(),
+                fields: e
+                    .fields
+                    .iter()
+                    .map(|(n, ex)| (n.clone(), ex.substitute(mapping)))
+                    .collect(),
+                type_id: e.type_id,
+                made_by_the_compiler: e.made_by_the_compiler,
+                span: e.span,
+            }),
             Expr::AsCast(e) => Expr::AsCast(AsCastExpr {
                 expr: Box::new(e.expr.substitute(mapping)),
                 target_ty: e.target_ty.substitute(mapping),

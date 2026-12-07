@@ -118,10 +118,7 @@ impl<'c> LowerToMelior<'c> for IfExpr {
         let cond = gen.generate_expr(cond, block);
         gen.expected_type = expected;
         let (cond_val, _, block) = cond?;
-        let has_ret = expected.is_none_or(|t| {
-            let t = t.to_string();
-            t != "none" && t != "void"
-        });
+        let has_ret = expected.is_none_or(|t| t != gen.none_ty);
         let parent_region = block.parent_region().unwrap();
         let then_b = parent_region.append_block(melior::ir::Block::new(&[]));
         let else_b = parent_region.append_block(melior::ir::Block::new(&[]));

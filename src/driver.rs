@@ -2560,6 +2560,9 @@ fn get_optimization_pipeline(
                 .to_string(),
         );
         passes.push("lower-affine".to_string());
+        // A remainder by a constant that a loop feeds back to its own variable, as in a random
+        // number generator, becomes two multiplications in a row in place of three.
+        passes.push("func.func(vx-remainder-by-multiply)".to_string());
         passes.push("canonicalize".to_string());
         passes.push("cse".to_string());
     }

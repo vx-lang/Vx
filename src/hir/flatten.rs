@@ -2728,7 +2728,7 @@ impl<'r> Lowerer<'r> {
             Expr::UnaryOp(u) => self.infer_expr_ty_in(&u.expr, locals),
             Expr::RelationalOp(_) => Some(LoweredTy::Scalar(ElementType::Bool)),
             Expr::LogicalOp(_) => Some(LoweredTy::Scalar(ElementType::Bool)),
-            Expr::StructInit(si) => self.lower_ty_synth(&Type::Struct(si.name.clone(), si.type_id)),
+            Expr::StructInit(si) => self.lower_ty_synth(&struct_literal_ty(si)),
             Expr::Topology(_) => Some(LoweredTy::Scalar(ElementType::I32)),
             Expr::AsCast(c) => Some(LoweredTy::Scalar(scalar_of(&c.target_ty)?)),
             Expr::FunctionCall(fc) => match crate::syntax::task_join_handle(e) {
@@ -3055,7 +3055,7 @@ impl<'r> Lowerer<'r> {
             }
             // A struct literal has its named type (`let adder = |x| ..` -> the generated
             // `Closure_N` struct), so a closure local passed to `.map` is recognized as a closure. (#242)
-            Expr::StructInit(si) => Some(Type::Struct(si.name.clone(), si.type_id)),
+            Expr::StructInit(si) => Some(struct_literal_ty(si)),
             Expr::UnsafeBlock(u) => self.infer_ast_tail_in(&u.stmts, u.ret.as_deref(), locals),
             Expr::ComptimeBlock(cb) => self.infer_ast_tail_in(&cb.stmts, cb.ret.as_deref(), locals),
             // The value of a `spawn` region is its tail.
@@ -5927,7 +5927,9 @@ impl<'r> Lowerer<'r> {
             } else {
                 let (sz, al, mlir, kind) = match &fty {
                     _ if self.is_tag_only_enum(&fty) => {
-                        (4, 4, "i32".to_string(), FieldTy::Scalar(ElementType::I32))
+                        let i32_ty =
+                            crate::mlir_ty::MlirTy::Scalar(crate::mlir_ty::ScalarTy::Int(32));
+                        (4, 4, i32_ty, FieldTy::Scalar(ElementType::I32))
                     }
                     // A struct or an enum instance held by value, `Peek<T> { peeked : Option<T> }`.
                     // The type may spell an enum as a struct, so the layout is found by name.
@@ -5995,7 +5997,7 @@ impl<'r> Lowerer<'r> {
 
     /// The size, alignment and MLIR storage type of a completed aggregate: the layout this worker
     /// built, else the registry's. The registry's layout counts only if each field has an MLIR type.
-    fn aggregate_storage(&self, gid: TypeId) -> Option<(u64, u64, String)> {
+    fn aggregate_storage(&self, gid: TypeId) -> Option<(u64, u64, crate::mlir_ty::MlirTy)> {
         if let Some(layout) = self.generated_layout(gid) {
             return Some((
                 layout.size_bytes,
@@ -6051,7 +6053,10 @@ impl<'r> Lowerer<'r> {
     /// The size, alignment, MLIR storage type and field type of a value whose type has no
     /// declaration: a number, a pointer, a function, a closure, a tensor or a vector. A struct
     /// field and an enum payload store such a value in the same way.
-    fn undeclared_storage(&mut self, ty: &Type) -> Option<(u64, u64, String, FieldTy)> {
+    fn undeclared_storage(
+        &mut self,
+        ty: &Type,
+    ) -> Option<(u64, u64, crate::mlir_ty::MlirTy, FieldTy)> {
         let (size, align, kind) = crate::layout::structural_field_info(ty)?;
         // The registry has the closure pair only when a declared type holds a closure, not for
         // an instance such as `Option<|i32| -> i32>`.
@@ -6156,7 +6161,7 @@ impl<'r> Lowerer<'r> {
                 size: 4,
                 ty: FieldTy::Scalar(ElementType::I32),
             },
-            mlir_type: "i32".to_string(),
+            mlir_type: crate::mlir_ty::MlirTy::Scalar(crate::mlir_ty::ScalarTy::Int(32)),
             aggregate_id: None,
             pointer_target_id: None,
         });
@@ -6255,15 +6260,12 @@ impl<'r> Lowerer<'r> {
             None => match self.struct_gid_by_name(&si.name) {
                 Some(g) => g,
                 // A generic struct whose layout depends on its arguments: the base is a stub,
-                // and the name carries the instance's arguments, so its layout is synthesized.
-                None => {
-                    let (base, args) = parse_struct_instance(si.name.as_ref());
-                    self.struct_instance_layout_of(base.as_str(), &args).ok_or(
-                        Decline::TypeNotModelled {
-                            what: "a struct with no GID",
-                        },
-                    )?
-                }
+                // so the layout of the instance is synthesized from the literal's arguments.
+                None => self
+                    .struct_instance_layout_of(si.name.as_ref(), &si.type_args)
+                    .ok_or(Decline::TypeNotModelled {
+                        what: "a struct with no GID",
+                    })?,
             },
         };
         // Zero alignment marks an incomplete layout that this worker must resolve before construction.
@@ -9638,6 +9640,15 @@ fn deref_to_pointee(ty: &Type) -> &Type {
     match ty {
         Type::Borrow { inner, .. } | Type::Pointer(inner, ..) | Type::Ref(inner, ..) => inner,
         other => other,
+    }
+}
+
+/// The type of a struct literal, with the ID of the struct when the checker found one.
+fn struct_literal_ty(si: &crate::syntax::StructInitExpr) -> Type {
+    if si.type_args.is_empty() {
+        Type::Struct(si.name.clone(), si.type_id)
+    } else {
+        si.ty()
     }
 }
 

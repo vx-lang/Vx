@@ -805,21 +805,6 @@ pub(crate) fn lower_usize_checked<'c>(
     Ok(Some(result))
 }
 
-/// One type argument of a monomorphized name, `usize` in `Vec<usize>`: a number is a
-/// const-generic argument, and anything else is read by the type parser.
-pub(crate) fn parse_type_arg(text: &str) -> syntax::Type {
-    let text = text.trim();
-    if !text.is_empty() && text.chars().all(|c| c.is_ascii_digit()) {
-        return syntax::Type::Const(Box::new(syntax::Expr::Number(
-            syntax::expr::NumberExpr::new(text.to_string(), None, syntax::Span::default()),
-        )));
-    }
-    let tokens = crate::lexer::Lexer::new(text).tokenize();
-    crate::parser::Parser::new(&tokens, text)
-        .parse_type()
-        .unwrap_or_else(|_| syntax::Type::Struct(text.to_string().into(), None))
-}
-
 /// The value of an integer constant of type `ty`, from its decimal text. MLIR reads the text at
 /// the width of `ty`: a `u64` above `i64::MAX` keeps its 64 bits, and an `i128` keeps its value.
 /// The checker refuses a value that `ty` cannot hold, so such a value is a compiler bug.
@@ -2135,28 +2120,6 @@ pub(crate) fn lower_raw_primitive<'c>(
             "raw::{other} has no lowering; the checker should have refused it"
         ))),
     }
-}
-
-/// The memory space a memref type's text ends with, `1` in `memref<4xf32, 1>`; `None` for host
-/// memory, which carries none.
-pub(crate) fn memref_space(ty: &str) -> Option<&str> {
-    let body = ty.strip_prefix("memref<")?.strip_suffix('>')?;
-    let last = body.rsplit(", ").next()?;
-    (last != body && last.chars().all(|c| c.is_ascii_digit())).then_some(last)
-}
-
-/// The memref type `ty` in the memory space of `like`: `memref<4xf32, 3>` for
-/// `memref<4xf32>` and `memref<?xf32, 3>`.
-pub(crate) fn memref_in_space_of(ty: &str, like: &str) -> Option<String> {
-    let body = ty.strip_prefix("memref<")?.strip_suffix('>')?;
-    let body = match memref_space(ty) {
-        Some(space) => &body[..body.len() - space.len() - 2],
-        None => body,
-    };
-    Some(match memref_space(like) {
-        Some(space) => format!("memref<{body}, {space}>"),
-        None => format!("memref<{body}>"),
-    })
 }
 
 /// `memref.cast` from `from` to `to`, through a `memref.memory_space_cast` when the two are in

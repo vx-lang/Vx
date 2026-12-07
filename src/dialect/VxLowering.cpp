@@ -16265,6 +16265,155 @@ struct RecursionInlinerPass
   }
 };
 
+// A loop that computes a variable from its own value, as `s = (s * A + B) % C`,
+// waits for each remainder before it starts the next one. LLVM computes a
+// remainder by a constant as `x - (x * magic >> k) * C`, three multiplications
+// in a row. When `s * A + B` stays below 2^32, the same remainder is the high
+// half of `(s * (A * M) + B * M) * C`, with `M = 2^64 / C + 1` and the first
+// products taken modulo 2^64 (Lemire, Kaser and Kurz, "Faster Remainder by
+// Direct Computation", 2019). That is two multiplications in a row.
+//
+// The pass rewrites an `i32` `arith.remui` by a constant that is not a power
+// of two, when the remainder goes back to a local variable and its dividend is
+// `s * A + B` for a load `s` of the same variable. Each value stored to the
+// variable must be a constant or a remainder by a constant, and the largest
+// one must keep `s * A + B` below 2^32. Only such a chain changes: no
+// vectorizer can vectorize it, and LLVM's own form vectorizes better.
+struct RemainderByMultiplyPass
+    : public PassWrapper<RemainderByMultiplyPass, OperationPass<func::FuncOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(RemainderByMultiplyPass)
+
+  llvm::StringRef getArgument() const override {
+    return "vx-remainder-by-multiply";
+  }
+
+  llvm::StringRef getDescription() const override {
+    return "Computes a remainder by a constant that a loop feeds back to its "
+           "own variable as the high half of a product";
+  }
+
+  // `rem` becomes the high half of `(s * a * m + b * m) * c`.
+  struct Rewrite {
+    arith::RemUIOp rem;
+    Value s;
+    uint64_t a;
+    uint64_t b;
+    uint64_t c;
+  };
+
+  static std::optional<uint64_t> constantOf(Value v) {
+    APInt value;
+    if (!matchPattern(v, m_ConstantInt(&value)) || value.getActiveBits() > 64)
+      return std::nullopt;
+    return value.getZExtValue();
+  }
+
+  // The largest value of `variable`, when only loads and stores use it and
+  // each stored value is a constant or a remainder by a constant.
+  static std::optional<uint64_t> largestValue(memref::AllocaOp variable) {
+    uint64_t largest = 0;
+    for (Operation *user : variable->getUsers()) {
+      if (isa<memref::LoadOp>(user))
+        continue;
+      auto store = dyn_cast<memref::StoreOp>(user);
+      if (!store || store.getMemRef() != variable.getResult())
+        return std::nullopt;
+      Value stored = store.getValueToStore();
+      std::optional<uint64_t> bound;
+      if (auto rem = stored.getDefiningOp<arith::RemUIOp>()) {
+        if (std::optional<uint64_t> c = constantOf(rem.getRhs()); c && *c > 0)
+          bound = *c - 1;
+      } else {
+        bound = constantOf(stored);
+      }
+      if (!bound)
+        return std::nullopt;
+      largest = std::max(largest, *bound);
+    }
+    return largest;
+  }
+
+  // `x` as `s * a + b` for a load `s`, with `a` and `b` constants. The
+  // canonicalizer puts the constant on the right of `+` and `*`.
+  static std::optional<std::tuple<memref::LoadOp, uint64_t, uint64_t>>
+  loadTimesPlus(Value x) {
+    uint64_t a = 1;
+    uint64_t b = 0;
+    if (auto add = x.getDefiningOp<arith::AddIOp>()) {
+      std::optional<uint64_t> k = constantOf(add.getRhs());
+      if (!k)
+        return std::nullopt;
+      b = *k;
+      x = add.getLhs();
+    }
+    if (auto mul = x.getDefiningOp<arith::MulIOp>()) {
+      std::optional<uint64_t> k = constantOf(mul.getRhs());
+      if (!k)
+        return std::nullopt;
+      a = *k;
+      x = mul.getLhs();
+    }
+    auto load = x.getDefiningOp<memref::LoadOp>();
+    if (!load || a == 0)
+      return std::nullopt;
+    return std::make_tuple(load, a, b);
+  }
+
+  void runOnOperation() override {
+    SmallVector<Rewrite> rewrites;
+    getOperation().walk([&](arith::RemUIOp rem) {
+      if (!rem.getType().isInteger(32))
+        return;
+      std::optional<uint64_t> c = constantOf(rem.getRhs());
+      if (!c || *c < 2 || llvm::isPowerOf2_64(*c))
+        return;
+      auto parts = loadTimesPlus(rem.getLhs());
+      if (!parts)
+        return;
+      auto [load, a, b] = *parts;
+      auto variable = load.getMemRef().getDefiningOp<memref::AllocaOp>();
+      if (!variable || variable.getType().getRank() != 0)
+        return;
+      bool storedBack = llvm::any_of(rem->getUsers(), [&](Operation *user) {
+        auto store = dyn_cast<memref::StoreOp>(user);
+        return store && store.getMemRef() == variable.getResult() &&
+               store.getValueToStore() == rem.getResult();
+      });
+      if (!storedBack)
+        return;
+      std::optional<uint64_t> largest = largestValue(variable);
+      if (!largest || b > UINT32_MAX || *largest > (UINT32_MAX - b) / a)
+        return;
+      rewrites.push_back({rem, load.getResult(), a, b, *c});
+    });
+
+    for (Rewrite &r : rewrites) {
+      OpBuilder b(r.rem);
+      Location loc = r.rem.getLoc();
+      Type i64 = b.getI64Type();
+      Type i128 = b.getIntegerType(128);
+      uint64_t m = UINT64_MAX / r.c + 1;
+      Value t =
+          b.create<arith::MulIOp>(loc, b.create<arith::ExtUIOp>(loc, i64, r.s),
+                                  b.create<arith::ConstantIntOp>(
+                                      loc, i64, static_cast<int64_t>(r.a * m)));
+      if (r.b != 0)
+        t = b.create<arith::AddIOp>(
+            loc, t,
+            b.create<arith::ConstantIntOp>(loc, i64,
+                                           static_cast<int64_t>(r.b * m)));
+      Value product = b.create<arith::MulIOp>(
+          loc, b.create<arith::ExtUIOp>(loc, i128, t),
+          b.create<arith::ConstantIntOp>(loc, i128, static_cast<int64_t>(r.c)));
+      Value high = b.create<arith::ShRUIOp>(
+          loc, product, b.create<arith::ConstantIntOp>(loc, i128, 64));
+      Value remainder = b.create<arith::TruncIOp>(loc, r.rem.getType(), high);
+      r.rem.replaceAllUsesWith(remainder);
+      r.rem.erase();
+    }
+  }
+};
+
 } // namespace
 
 namespace mlir {
@@ -16346,6 +16495,9 @@ void registerVxPasses() {
   });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return std::make_unique<RecursionInlinerPass>();
+  });
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+    return std::make_unique<RemainderByMultiplyPass>();
   });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return createFlattenSpirvKernelArgsPass();

@@ -2696,7 +2696,7 @@ impl<'a> TypeChecker<'a> {
         Type::Unknown
     }
 
-    fn resolve_parsed_type(&self, ty: Type) -> Type {
+    pub(crate) fn resolve_parsed_type(&self, ty: Type) -> Type {
         match ty {
             Type::Struct(name, id) => {
                 // A nominal type name is a struct *or* an enum (both are represented

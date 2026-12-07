@@ -2295,7 +2295,7 @@ impl<'a> TypeChecker<'a> {
                             e.span,
                         ))),
                         member: cap_name.clone(),
-                        struct_name: Some(struct_name.clone().into()),
+                        struct_ty: Some(Type::Struct(struct_name.clone().into(), None)),
                         span: e.span,
                     });
                     // Only a moved capture that the body changes needs `mut`: a tensor. The
@@ -2390,6 +2390,7 @@ impl<'a> TypeChecker<'a> {
 
                 *expr = Expr::StructInit(StructInitExpr {
                     name: struct_name.clone().into(),
+                    type_args: Vec::new(),
                     fields,
                     type_id: None,
                     made_by_the_compiler: true,

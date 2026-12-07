@@ -836,9 +836,9 @@ impl<'a> Parser<'a> {
                 }
                 self.consume(&TokenType::RightBrace, "Expected '}'")?;
                 self.record(RecordedKind::StructLiteral, start);
-                Self::apply_type_args(&mut call_name, parsed_type_args);
                 Ok(Expr::StructInit(StructInitExpr {
                     name: call_name.into(),
+                    type_args: parsed_type_args.unwrap_or_default(),
                     fields,
                     type_id: None,
                     made_by_the_compiler: false,
@@ -1434,6 +1434,7 @@ impl<'a> Parser<'a> {
                             let name = self.tuple_struct(elems.len())?;
                             Expr::StructInit(StructInitExpr {
                                 name: name.into(),
+                                type_args: Vec::new(),
                                 fields: elems
                                     .into_iter()
                                     .enumerate()
@@ -1786,7 +1787,7 @@ impl<'a> Parser<'a> {
                             expr = Expr::MemberAccess(MemberAccessExpr {
                                 base: Box::new(expr),
                                 member: format!("_{part}").into(),
-                                struct_name: None,
+                                struct_ty: None,
                                 span: name_span,
                             });
                         }
@@ -1816,7 +1817,7 @@ impl<'a> Parser<'a> {
                     expr = Expr::MemberAccess(MemberAccessExpr {
                         base: Box::new(expr),
                         member: ident.into(),
-                        struct_name: None,
+                        struct_ty: None,
                         span: name_span,
                     });
                 }
@@ -2179,6 +2180,37 @@ mod tests {
         } else {
             panic!("Expected FunctionCall, got {:?}", expr);
         }
+    }
+
+    #[test]
+    fn a_struct_literal_keeps_its_type_arguments_out_of_its_name() {
+        let expr = parse_expr("Pair<Grid<4>, i64> { a : g, b : 1i64 }");
+        let Expr::StructInit(literal) = expr else {
+            panic!("expected a struct literal, got {expr:?}");
+        };
+        assert_eq!(literal.name.as_ref(), "Pair");
+        assert_eq!(literal.type_args.len(), 2);
+        assert_eq!(literal.type_args[0].to_string(), "Grid<4>");
+        assert_eq!(literal.type_args[1], Type::Scalar(ElementType::I64));
+        assert_eq!(literal.ty().to_string(), "Pair<Grid<4>, i64>");
+    }
+
+    #[test]
+    fn a_self_struct_literal_gets_the_type_arguments_of_the_impl() {
+        let input = "Self { a : x }";
+        let tokens = Lexer::new(input).tokenize();
+        let mut parser = Parser::new(&tokens, input);
+        let t = Type::Generic("T".into(), None);
+        parser.impl_self = Some(Type::GenericInstance(
+            Box::new(Type::Struct("Pair".into(), None)),
+            vec![t.clone()],
+        ));
+        let expr = parser.parse_expr().expect("a struct literal");
+        let Expr::StructInit(literal) = expr else {
+            panic!("expected a struct literal, got {expr:?}");
+        };
+        assert_eq!(literal.name.as_ref(), "Pair");
+        assert_eq!(literal.type_args, vec![t]);
     }
 
     #[test]

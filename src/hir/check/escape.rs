@@ -994,11 +994,7 @@ impl<'a> TypeChecker<'a> {
                 self.struct_field_type(&name, &args, &m.member)
                     .unwrap_or(Type::Unknown)
             }
-            Expr::StructInit(s) => {
-                let base: crate::symbol::Symbol =
-                    s.name.split('<').next().unwrap_or(&s.name).into();
-                Type::Struct(base, None)
-            }
+            Expr::StructInit(s) => Type::Struct(s.name.clone(), None),
             // An element of a tensor is a number, and `out[g]` of a tensor with more dimensions
             // is a tensor of the rest. Neither holds a reference, so a store into one, such as
             // `y[r] = lanes::sum(&part, 256)` or `lanes::copy(&mut out[g], &acc[w], ..)`, keeps
