@@ -219,6 +219,34 @@ fn a_copied_borrow_that_exits_at_break_stays_borrowed() -> i64 {
   return *b;
 }
 
+// The second pass stores a reference into `v` in `out`, which the caller reads after `return`.
+// So `v.push` after the loop is an error.
+fn a_store_through_a_parameter_in_a_later_pass(out : &mut Holder, v : &mut Vec<i64>, p : &i64) -> i64 {
+  let mut a = p;
+  for i in 0..2 {
+    keep(out, a);
+    a = v.get_ref(0);
+  }
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(1i64);
+  return 0;
+}
+
+// The same store through a parameter in a `loop` that exits with `break`.
+fn a_store_through_a_parameter_before_a_break_in_a_later_pass(out : &mut Holder, v : &mut Vec<i64>, p : &i64, c : bool) -> i64 {
+  let mut a = p;
+  loop {
+    keep(out, a);
+    if c {
+      break;
+    }
+    a = v.get_ref(0);
+  }
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(1i64);
+  return 0;
+}
+
 fn main() -> i32 {
   return 0;
 }

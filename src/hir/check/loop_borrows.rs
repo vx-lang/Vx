@@ -145,8 +145,9 @@ fn merge_active_branches(branches: Vec<ActiveCarried>) -> ActiveCarried {
 /// them to another holder, and a group of branches joins what its branches leave.
 ///
 /// The walk must not find a borrow that no pass can leave, because the next check starts with
-/// what it finds. It can miss one: a later check of the body then finds it. So the walk does
-/// not follow the copies in an inner loop, and goes on after that loop with nothing active.
+/// what it finds. It can miss one: a later check of the body then finds it. Inside an inner
+/// loop, the walk skips copies and branches, and still drops each holder that an assignment
+/// kills. Untouched holders keep their borrows across the inner loop.
 ///
 /// `at_continue` gets what is active at each `continue` of the loop that owns the log. Returns
 /// what is active at the end of the body.
@@ -166,12 +167,11 @@ fn walk_loop_events(
                     "the loop log ends an inner loop that is not open"
                 );
                 inner_loops -= 1;
-                active.clear();
             }
-            _ if inner_loops > 0 => {}
             LoopEvent::KillHolder(key) => {
                 active.remove(key);
             }
+            _ if inner_loops > 0 => {}
             LoopEvent::Copy { from, to } => {
                 if let Some(items) = active.get(from).cloned() {
                     let entry = active.entry(to.clone()).or_default();
@@ -218,20 +218,74 @@ fn walk_loop_events(
     active
 }
 
-/// Adds to `out` each borrow in `active` that a variable from before the loop holds.
-fn collect_outer_borrows(
-    active: &ActiveCarried,
-    outer_depth: usize,
-    out: &mut Vec<(Symbol, BorrowRecord)>,
-) {
-    for ((_, depth), items) in active {
-        if *depth <= outer_depth {
-            out.extend(items.iter().cloned());
+impl<'a> TypeChecker<'a> {
+    /// Adds to `out` each borrow in `active` that a variable from before the loop holds, and
+    /// whose type can hold a reference.
+    fn collect_outer_borrows(
+        &self,
+        active: &ActiveCarried,
+        outer_depth: usize,
+        out: &mut Vec<(Symbol, BorrowRecord)>,
+    ) {
+        for ((name, depth), items) in active {
+            if *depth <= outer_depth
+                && self
+                    .outer_type_of(name.as_ref(), outer_depth)
+                    .is_some_and(|t| self.type_can_hold_reference(t))
+            {
+                out.extend(items.iter().cloned());
+            }
         }
     }
-}
 
-impl<'a> TypeChecker<'a> {
+    /// The length of each open loop log now, for [`Self::forget_new_borrows_of_tracked`].
+    pub(crate) fn loop_log_mark(&self) -> Vec<usize> {
+        if self.speculating || self.borrow.loop_logs.is_empty() {
+            return Vec::new();
+        }
+        self.borrow
+            .loop_logs
+            .iter()
+            .map(|log| log.events.len())
+            .collect()
+    }
+
+    /// `BorrowCx::forget_new_borrows_of`, and removes copies to `holder` logged since `mark`.
+    pub(crate) fn forget_new_borrows_of_tracked(
+        &mut self,
+        holder: &str,
+        before: &HashMap<Symbol, Vec<BorrowRecord>>,
+        mark: &[usize],
+    ) {
+        self.borrow.forget_new_borrows_of(holder, before);
+        if self.speculating || mark.is_empty() {
+            return;
+        }
+        let Some(depth) = Self::holder_depth(&self.scopes, &self.pending_lets, holder) else {
+            return;
+        };
+        let key: HolderKey = (holder.into(), depth);
+        for (log, &start) in self.borrow.loop_logs.iter_mut().zip(mark.iter()) {
+            if start >= log.events.len() {
+                continue;
+            }
+            let before_len = log.events.len();
+            let mut idx = 0usize;
+            log.events.retain(|event| {
+                let keep =
+                    idx < start || !matches!(event, LoopEvent::Copy { to, .. } if to == &key);
+                idx += 1;
+                keep
+            });
+            if log.events.len() != before_len {
+                log.has_copies = log
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, LoopEvent::Copy { .. }));
+            }
+        }
+    }
+
     /// Opens the log of the loop whose body the checker enters. Returns false when the checker
     /// is not in a loop that it tracks, and then opens none.
     pub(crate) fn start_loop_borrow_log(&mut self) -> bool {
@@ -275,6 +329,20 @@ impl<'a> TypeChecker<'a> {
         };
         let to_depth =
             Self::holder_depth(&self.scopes, &self.pending_lets, to).unwrap_or(self.scopes.len());
+        let is_pending = self
+            .pending_lets
+            .iter()
+            .any(|(n, d)| n == to && *d == to_depth);
+        if !is_pending
+            && to_depth > 0
+            && self
+                .scopes
+                .get(to_depth - 1)
+                .and_then(|s| s.get(to))
+                .is_some_and(|(t, _)| !self.type_can_hold_reference(t))
+        {
+            return;
+        }
         let from_key: HolderKey = (from.into(), from_depth);
         let to_key: HolderKey = (to.into(), to_depth);
         for log in &mut self.borrow.loop_logs {
@@ -511,9 +579,11 @@ impl<'a> TypeChecker<'a> {
         let mut carried: Vec<(Symbol, BorrowRecord)> = Vec::new();
         let mut errors: Vec<Diagnostic> = Vec::new();
         let mut leaving: Vec<(Symbol, BorrowRecord)> = Vec::new();
-        // The state after the first check, and the variables through which a call stored a
-        // borrow in memory of the caller. The caller holds such a borrow in each later pass.
+        // The state after the first check, and the variables through which a call in any pass
+        // stored a borrow in memory of the caller. The caller holds such a borrow in each later
+        // pass and after the loop.
         let mut after_first = None;
+        let mut held_until_return = self.borrow.held_until_return.clone();
         let mut pass = first;
         loop {
             let mut left = std::mem::take(&mut pass.left);
@@ -531,15 +601,11 @@ impl<'a> TypeChecker<'a> {
                 record.carried_from = Some(root);
                 carried.push((base, record));
             }
-            let (_, held_until_return) = after_first.get_or_insert_with(|| {
-                (
-                    Box::new(self.snapshot_since(&state_before)),
-                    self.borrow.held_until_return.clone(),
-                )
-            });
-            let held_until_return = held_until_return.clone();
+            after_first.get_or_insert_with(|| Box::new(self.snapshot_since(&state_before)));
             self.restore((*state_before).clone());
-            self.borrow.held_until_return.extend(held_until_return);
+            self.borrow
+                .held_until_return
+                .extend(held_until_return.iter().cloned());
             for (base, record) in &carried {
                 self.borrow.record_again(base.as_ref(), record.clone());
             }
@@ -549,6 +615,7 @@ impl<'a> TypeChecker<'a> {
                 break;
             };
             pass = next;
+            held_until_return.extend(self.borrow.held_until_return.iter().cloned());
             for error in self.errors.inner.drain(checked..) {
                 let is_a_borrow_error = matches!(
                     error.code,
@@ -562,10 +629,11 @@ impl<'a> TypeChecker<'a> {
                 leaving.extend(exits.borrows_at_break.iter().cloned());
             }
         }
-        let Some((state_after_first, _)) = after_first else {
+        let Some(state_after_first) = after_first else {
             return;
         };
         self.restore(*state_after_first);
+        self.borrow.held_until_return.extend(held_until_return);
         for error in errors {
             if !self.errors.inner.iter().any(|e| same(e, &error)) {
                 self.errors.inner.push(error);
@@ -602,10 +670,10 @@ impl<'a> TypeChecker<'a> {
             let seed = self.seed_active_from_list(&added, outer_depth);
             let mut found: Vec<(Symbol, BorrowRecord)> = Vec::new();
             let at_end = walk_loop_events(&pass.log.events, seed, |active| {
-                collect_outer_borrows(active, outer_depth, &mut found)
+                self.collect_outer_borrows(active, outer_depth, &mut found)
             });
             if !pass.terminated {
-                collect_outer_borrows(&at_end, outer_depth, &mut found);
+                self.collect_outer_borrows(&at_end, outer_depth, &mut found);
             }
             found.retain(|(base, record)| known.insert(carried_key(base, record)));
             all.extend(found.iter().cloned());

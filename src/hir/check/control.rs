@@ -688,6 +688,7 @@ impl<'a> TypeChecker<'a> {
         tested: &Expr,
         ty: &Type,
         before: &HashMap<crate::symbol::Symbol, Vec<crate::hir::env::BorrowRecord>>,
+        log_mark: &[usize],
     ) {
         if !Self::is_concrete_scalar(ty) || self.has_borrowing_temporary_drop(tested) {
             return;
@@ -697,7 +698,7 @@ impl<'a> TypeChecker<'a> {
                 .lookup(&target)
                 .is_some_and(|(t, _)| self.type_can_hold_reference(t))
             {
-                self.borrow.forget_new_borrows_of(&target, before);
+                self.forget_new_borrows_of_tracked(&target, before, log_mark);
             }
         }
         self.end_unheld_borrows_since(before);
@@ -992,7 +993,7 @@ impl<'a> TypeChecker<'a> {
                 self.borrow.add_back(then_borrows);
             }
             (true, false) => {}
-            // No path reaches the code after the `if`, or the end of a loop body after it.
+            // Neither branch reaches the code after the `if`, so neither adds a borrow after it.
             (true, true) => self.borrow.restore(HashMap::new()),
         }
 
@@ -1700,6 +1701,7 @@ impl<'a> TypeChecker<'a> {
                     arm_uses.extend(uses);
                 }
                 let borrows_before_head = self.borrow.snapshot();
+                let log_mark = self.loop_log_mark();
                 let expr_ty = self.check_head_of_branches(arm_uses, |c| {
                     if place {
                         c.check_expr_type_flag(match_expr, false)
@@ -1708,7 +1710,12 @@ impl<'a> TypeChecker<'a> {
                     }
                 });
                 self.check_frame_escape_of_branch_head(match_expr);
-                self.end_borrows_of_a_tested_value(match_expr, &expr_ty, &borrows_before_head);
+                self.end_borrows_of_a_tested_value(
+                    match_expr,
+                    &expr_ty,
+                    &borrows_before_head,
+                    &log_mark,
+                );
                 // A `match` on a reference moves nothing. Its names are parts of a value that
                 // someone else owns, and so are the names of a `match` on one of them.
                 self.warn_wait_again_after_cancel(&expr_ty, arms);

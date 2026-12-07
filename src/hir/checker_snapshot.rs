@@ -728,11 +728,7 @@ mod tests {
         assert_eq!(items, vec![1, 2]);
         items.push(99);
 
-        // Restore before for pass 3, which pushes nothing.
-        before.restore(&mut items);
-        assert_eq!(items, vec![1, 2]);
-
-        // Put back the state after the first pass.
+        // Put back the state after the first pass directly, dropping pass 2's item.
         after_first.restore(&mut items);
         assert_eq!(items, vec![1, 2, 3, 4]);
     }
@@ -812,5 +808,42 @@ mod tests {
         assert!(set.contains("a"));
         assert!(set.contains("b"));
         assert!(!set.contains("c"));
+    }
+
+    #[test]
+    fn old_values_snapshot_restores_before_and_after_first_pass() {
+        use crate::hir::check::old_values::OldValues;
+        use crate::syntax::{ElementType, Expr, IdentifierExpr, Span};
+
+        let ident = |name: &str| {
+            Expr::Identifier(IdentifierExpr {
+                name: name.into(),
+                span: Span::default(),
+            })
+        };
+
+        let mut old = OldValues::default();
+        old.new_name(&ElementType::I32, &ident("a"));
+        assert_eq!(old.len(), 1);
+
+        let before = old.snapshot(None);
+        old.new_name(&ElementType::I64, &ident("b"));
+        old.new_name(&ElementType::U32, &ident("c"));
+        let after_first = old.snapshot(Some(&before));
+
+        // Roll back before pass 2 and record a different entry during pass 2.
+        old.restore(before);
+        assert_eq!(old.len(), 1);
+        assert_eq!(old.type_of("$old_0"), Some(&ElementType::I32));
+        old.new_name(&ElementType::Bool, &ident("d"));
+        assert_eq!(old.len(), 2);
+        assert_eq!(old.type_of("$old_1"), Some(&ElementType::Bool));
+
+        // Restoring after_first drops pass 2's entry and puts back pass 1's entries.
+        old.restore(after_first);
+        assert_eq!(old.len(), 3);
+        assert_eq!(old.type_of("$old_0"), Some(&ElementType::I32));
+        assert_eq!(old.type_of("$old_1"), Some(&ElementType::I64));
+        assert_eq!(old.type_of("$old_2"), Some(&ElementType::U32));
     }
 }

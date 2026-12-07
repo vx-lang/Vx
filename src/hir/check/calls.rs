@@ -4485,7 +4485,7 @@ impl<'a> TypeChecker<'a> {
                         .then(|| receiver.clone());
                     let before_arg = (self.current_assignment_target.is_some()
                         && !self.speculating)
-                        .then(|| self.borrow.snapshot());
+                        .then(|| (self.borrow.snapshot(), self.loop_log_mark()));
                     let ty = match reduce_init_ty.clone().filter(|_| i == 0).or(splat_ty) {
                         // A method of a struct is written in Vx, as a function is.
                         None if of_a_struct => {
@@ -4499,11 +4499,11 @@ impl<'a> TypeChecker<'a> {
                             ty
                         }
                     };
-                    if let (Some(before), Some(target)) =
-                        (&before_arg, self.current_assignment_target.as_deref())
+                    if let (Some((before, mark)), Some(target)) =
+                        (&before_arg, self.current_assignment_target.clone())
                     {
                         if !self.type_can_hold_reference(&ty) {
-                            self.borrow.forget_new_borrows_of(target, before);
+                            self.forget_new_borrows_of_tracked(&target, before, mark);
                         }
                     }
                     self.hold_the_value(&ty, arg_names.get(i), &mut held_names);

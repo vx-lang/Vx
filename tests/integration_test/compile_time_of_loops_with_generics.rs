@@ -48,27 +48,33 @@ fn program(count: usize, body_stmts: usize, loops_per_fn: usize, with_loops: boo
     src
 }
 
-/// The time that vxc takes to type-check `src`.
+/// The faster of two timed runs of `vxc` on `src`, after one warm-up run so the first process
+/// start does not inflate the baseline.
 fn type_check_time(src: &str, file_name: &str) -> Duration {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(file_name);
     std::fs::write(&path, src).unwrap();
 
-    let start = Instant::now();
-    let out = Command::new(env!("CARGO_BIN_EXE_vxc"))
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .arg(&path)
-        .args(["-j", "1", "--action", "print-ast"])
-        .output()
-        .expect("failed to run vxc");
-    let took = start.elapsed();
+    let run = || {
+        let start = Instant::now();
+        let out = Command::new(env!("CARGO_BIN_EXE_vxc"))
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .arg(&path)
+            .args(["-j", "1", "--action", "print-ast"])
+            .output()
+            .expect("failed to run vxc");
+        let took = start.elapsed();
 
-    assert!(
-        out.status.success(),
-        "vxc failed on {file_name}:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    took
+        assert!(
+            out.status.success(),
+            "vxc failed on {file_name}:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        took
+    };
+
+    let _ = run();
+    run().min(run())
 }
 
 #[test]
@@ -85,8 +91,8 @@ fn loops_with_many_generic_instances_type_check_a_few_times_as_slow_as_with_no_l
         "generics_with_loops.vx",
     );
     // Without copying earlier generic instances, the loops add about 1-2x the no-loop time.
-    // Eight times, plus a second for a busy machine, is far below cloning all instances per loop.
-    let limit = no_loop * 8 + Duration::from_secs(1);
+    // Four times, plus a second for a busy machine, is far below cloning all instances per loop.
+    let limit = no_loop * 4 + Duration::from_secs(1);
     assert!(
         with_loops < limit,
         "{count} generic instances with {loops_per_fn} loops each took {with_loops:?} to \

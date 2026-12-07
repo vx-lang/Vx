@@ -22,8 +22,20 @@
 // CHECK-NEXT: {{^}}a loop statement that stores only before break: 1{{$}}
 // CHECK-NEXT: {{^}}a local copy used before the holder resets: 5{{$}}
 // CHECK-NEXT: {{^}}a copied reference overwritten before the pass ends: 1{{$}}
+// CHECK-NEXT: {{^}}a number from a call in a compound assignment keeps no borrow: 14{{$}}
+// CHECK-NEXT: {{^}}a number argument to a method keeps no borrow in a loop: 5{{$}}
 struct Holder {
   r : &i64,
+}
+
+impl Holder {
+  fn mine(self : &Holder, _n : i64) -> &i64 {
+    return self.r;
+  }
+}
+
+fn pick(a : &i64) -> &i64 {
+  return a;
 }
 
 struct Plain {
@@ -252,6 +264,43 @@ fn a_copied_reference_overwritten_before_the_pass_ends() -> i64 {
   return *b + x;
 }
 
+// `n` is a number, so `n += *pick(a)` leaves no borrow of `x` in `n` for the next pass.
+fn a_number_from_a_call_in_a_compound_assignment_keeps_no_borrow() -> i64 {
+  let mut x = 1i64;
+  let zero = 0i64;
+  let mut a = &zero;
+  let mut n = 0i64;
+  for i in 0..4 {
+    n += *pick(a);
+    a = &zero;
+    x = x + 1i64;
+    a = &x;
+  }
+  return n + x;
+}
+
+// `*pick(a)` is a number argument to `h.mine`, so `k` gets no borrow of `x` from `a`.
+fn a_number_argument_to_a_method_keeps_no_borrow_in_a_loop() -> i64 {
+  let mut x = 1i64;
+  let zero = 0i64;
+  let h = Holder {
+    r : &zero
+  };
+  let mut a = &zero;
+  let mut k = &zero;
+  let mut total = 0i64;
+  for i in 0..4 {
+    if i == 1 {
+      k = h.mine(*pick(a));
+    }
+    a = &zero;
+    x = x + 1i64;
+    total = total + *k;
+    a = &x;
+  }
+  return total + x;
+}
+
 fn main() -> i32 {
   println!("a number made from a reference: {}", a_number_made_from_a_reference());
   println!("a holder that gets a new value later in the pass: {}", a_holder_that_gets_a_new_value_later_in_the_pass());
@@ -264,5 +313,7 @@ fn main() -> i32 {
   println!("a loop statement that stores only before break: {}", a_loop_statement_that_stores_only_before_break());
   println!("a local copy used before the holder resets: {}", a_local_copy_used_before_the_holder_resets());
   println!("a copied reference overwritten before the pass ends: {}", a_copied_reference_overwritten_before_the_pass_ends());
+  println!("a number from a call in a compound assignment keeps no borrow: {}", a_number_from_a_call_in_a_compound_assignment_keeps_no_borrow());
+  println!("a number argument to a method keeps no borrow in a loop: {}", a_number_argument_to_a_method_keeps_no_borrow_in_a_loop());
   return 0;
 }
