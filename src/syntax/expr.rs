@@ -67,8 +67,9 @@ impl IdentifierExpr {
 
 #[derive(Debug, PartialEq, Clone)]
 pub struct EnumVariantExpr {
+    /// The name of the enum, with no type arguments: `Option` in `Option<i32>::Some(5)`.
     pub enum_name: Symbol,
-    /// Parsed type arguments, retained through checking and substitution.
+    /// The type arguments that the program writes, such as `[i32]`.
     pub type_args: Option<Vec<Type>>,
     pub variant_name: Symbol,
     pub payload: Option<Vec<Expr>>,
@@ -87,6 +88,18 @@ impl EnumVariantExpr {
             variant_name,
             payload,
             span,
+        }
+    }
+
+    /// The type of the enum that the program writes: `Option<i32>`, or `Option` with no type
+    /// arguments.
+    pub fn ty(&self) -> Type {
+        match self.type_args.as_deref() {
+            Some(args) if !args.is_empty() => Type::GenericInstance(
+                Box::new(Type::Struct(self.enum_name.clone(), None)),
+                args.to_vec(),
+            ),
+            _ => Type::Enum(self.enum_name.clone(), None),
         }
     }
 }
@@ -144,6 +157,37 @@ impl StringLiteralExpr {
     }
 }
 
+/// How the loop of a `spawn` region runs, decided once by the checker and recorded on the
+/// statement. Both code generators read this instead of deciding again, so the W1033 warning
+/// and the program cannot disagree.
+#[derive(Debug, PartialEq, Clone, Default)]
+pub enum SpawnSplit {
+    /// No check has recorded how this region's loop runs. Parsing leaves the field at this value,
+    /// and the checker replaces it with one of the answers below. A code generator that meets it
+    /// has a region the checks never saw, so it refuses in a debug build rather than quietly
+    /// running the loop on one thread.
+    #[default]
+    NotRecorded,
+    /// The region is not one loop that the compiler offers to the split proofs: it has no single
+    /// loop over a known range, it maps its own work with `across` loops, or its passes write
+    /// memory that another pass may write too. It runs on one thread, and there is nothing to
+    /// warn about: the program asked for that shape.
+    NotOffered,
+    /// The loop at statement `index` runs its `trip` passes on threads or host workers.
+    Flat { index: usize, trip: u64 },
+    /// The region is a loop of blocks, at `block`, that holds loops of threads, at `threads`.
+    /// `trip` packs the block count, the thread count and the barrier flag as the lowering
+    /// encodes them.
+    TwoLevel {
+        block: Span,
+        threads: Vec<Span>,
+        trip: u64,
+    },
+    /// Every pass writes only memory of its own, and something else stops the split. The loop
+    /// runs on one thread, and W1033 says why.
+    Serial { why: String, span: Span },
+}
+
 #[derive(Debug, PartialEq, Clone)]
 pub struct SpawnOnExpr {
     pub top: Topology,
@@ -158,6 +202,9 @@ pub struct SpawnOnExpr {
         Option<crate::syntax::MemorySpace>,
     )>,
     pub max_registers: Option<u64>,
+    /// How the region's loop runs, set by the checker. Both code generators read it, and neither
+    /// decides again: one authority, so the W1033 warning and the emitted code agree.
+    pub split: SpawnSplit,
 }
 impl SpawnOnExpr {
     pub fn new(top: Topology, stmts: Vec<Statement>, ret: Option<Box<Expr>>, span: Span) -> Self {
@@ -168,6 +215,7 @@ impl SpawnOnExpr {
             span,
             arrivals: None,
             max_registers: None,
+            split: SpawnSplit::NotRecorded,
         }
     }
 }
@@ -345,7 +393,9 @@ impl ArrayExpr {
 pub struct MemberAccessExpr {
     pub base: Box<Expr>,
     pub member: Symbol,
-    pub struct_name: Option<Symbol>,
+    /// The type of the struct that holds `member`, such as `Point` or `Vec<i32>`. The checker
+    /// sets it.
+    pub struct_ty: Option<Type>,
     pub span: Span,
 }
 impl MemberAccessExpr {
@@ -353,7 +403,7 @@ impl MemberAccessExpr {
         Self {
             base,
             member,
-            struct_name: None,
+            struct_ty: None,
             span,
         }
     }
@@ -627,7 +677,11 @@ impl ComptimeBlockExpr {
 
 #[derive(Debug, PartialEq, Clone)]
 pub struct StructInitExpr {
+    /// The name of the struct, with no type arguments: `Pair` for `Pair<i64, bool> { .. }`.
     pub name: Symbol,
+    /// The type arguments of a generic struct, `[i64, bool]` for `Pair<i64, bool> { .. }`. The
+    /// parser keeps the ones the program writes, and the checker adds the ones it infers.
+    pub type_args: Vec<Type>,
     pub fields: Vec<(Symbol, Expr)>,
     /// The resolved GID of the struct being initialized, attached by the type checker
     /// (`check_structinit_expr`). `None` until type-checked, or for a monomorphized/generated struct
@@ -643,10 +697,22 @@ impl StructInitExpr {
     pub fn new(name: Symbol, fields: Vec<(Symbol, Expr)>, span: Span) -> Self {
         Self {
             name,
+            type_args: Vec::new(),
             fields,
             type_id: None,
             made_by_the_compiler: false,
             span,
+        }
+    }
+
+    /// The type of the literal, as the checker gives it: `Pair<i64, bool>` for a generic
+    /// struct.
+    pub fn ty(&self) -> Type {
+        let base = Type::Struct(self.name.clone(), None);
+        if self.type_args.is_empty() {
+            base
+        } else {
+            Type::GenericInstance(Box::new(base), self.type_args.clone())
         }
     }
 }
@@ -980,13 +1046,13 @@ pub fn task_join_handle(e: &Expr) -> Option<&Expr> {
 }
 
 /// `Err(value)` of the type `Result<U, E>` of a `tasks` block that can fail, as the parser and
-/// the checker write a construction: the type in the name, and its arguments apart.
+/// the checker write a construction: the name of the enum, and its type arguments apart.
 pub fn failure_of(result: &Type, value: Expr, span: Span) -> EnumVariantExpr {
-    let Type::GenericInstance(_, args) = result else {
+    let Type::GenericInstance(base, args) = result else {
         panic!("a tasks block that can fail gives a Result<U, E>, not {result}");
     };
     let mut ev = EnumVariantExpr::new(
-        result.to_string().into(),
+        base.to_string().into(),
         "Err".into(),
         Some(vec![value]),
         span,
@@ -1994,7 +2060,7 @@ impl Expr {
             Expr::MemberAccess(e) => Expr::MemberAccess(MemberAccessExpr {
                 base: Box::new(e.base.substitute(mapping)),
                 member: e.member.clone(),
-                struct_name: e.struct_name.clone(),
+                struct_ty: e.struct_ty.as_ref().map(|t| t.substitute(mapping)),
                 span: e.span,
             }),
             Expr::IndexAccess(e) => Expr::IndexAccess(IndexAccessExpr {
@@ -2062,23 +2128,18 @@ impl Expr {
                 closure_body: e.closure_body,
                 takes: e.takes.clone(),
             }),
-            Expr::StructInit(e) => {
-                let mut new_name = e.name.clone();
-                if new_name.contains('<') {
-                    new_name = crate::syntax::substitute_type_name(&new_name, mapping).into();
-                }
-                Expr::StructInit(StructInitExpr {
-                    name: new_name,
-                    fields: e
-                        .fields
-                        .iter()
-                        .map(|(n, ex)| (n.clone(), ex.substitute(mapping)))
-                        .collect(),
-                    type_id: e.type_id,
-                    made_by_the_compiler: e.made_by_the_compiler,
-                    span: e.span,
-                })
-            }
+            Expr::StructInit(e) => Expr::StructInit(StructInitExpr {
+                name: e.name.clone(),
+                type_args: e.type_args.iter().map(|t| t.substitute(mapping)).collect(),
+                fields: e
+                    .fields
+                    .iter()
+                    .map(|(n, ex)| (n.clone(), ex.substitute(mapping)))
+                    .collect(),
+                type_id: e.type_id,
+                made_by_the_compiler: e.made_by_the_compiler,
+                span: e.span,
+            }),
             Expr::AsCast(e) => Expr::AsCast(AsCastExpr {
                 expr: Box::new(e.expr.substitute(mapping)),
                 target_ty: e.target_ty.substitute(mapping),
@@ -2140,6 +2201,7 @@ impl Expr {
                 span: e.span,
                 arrivals: e.arrivals.clone(),
                 max_registers: e.max_registers,
+                split: e.split.clone(),
             }),
             Expr::TaskBlock(e) => Expr::TaskBlock(TaskBlockExpr {
                 kind: e.kind,
@@ -2169,25 +2231,19 @@ impl Expr {
                 }
                 self.clone()
             }
-            Expr::EnumVariant(e) => {
-                let mut new_name = e.enum_name.clone();
-                if new_name.contains('<') {
-                    new_name = crate::syntax::substitute_type_name(&new_name, mapping).into();
-                }
-                Expr::EnumVariant(EnumVariantExpr {
-                    enum_name: new_name,
-                    type_args: e
-                        .type_args
-                        .as_ref()
-                        .map(|args| args.iter().map(|ty| ty.substitute(mapping)).collect()),
-                    variant_name: e.variant_name.clone(),
-                    payload: e
-                        .payload
-                        .as_ref()
-                        .map(|p| p.iter().map(|ex| ex.substitute(mapping)).collect()),
-                    span: e.span,
-                })
-            }
+            Expr::EnumVariant(e) => Expr::EnumVariant(EnumVariantExpr {
+                enum_name: e.enum_name.clone(),
+                type_args: e
+                    .type_args
+                    .as_ref()
+                    .map(|args| args.iter().map(|ty| ty.substitute(mapping)).collect()),
+                variant_name: e.variant_name.clone(),
+                payload: e
+                    .payload
+                    .as_ref()
+                    .map(|p| p.iter().map(|ex| ex.substitute(mapping)).collect()),
+                span: e.span,
+            }),
             Expr::VecMacro(e) => Expr::VecMacro(VecMacroExpr {
                 elements: e.elements.iter().map(|ex| ex.substitute(mapping)).collect(),
                 span: e.span,

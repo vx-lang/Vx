@@ -1,0 +1,136 @@
+//===- rsqrt_estimate_is_the_estimate_instruction_of_the_target.mlr -*- MLIR -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `vx.rsqrt_estimate` gives an estimate of `1 / sqrt` of each lane. `vx-to-llvm` writes the
+// estimate instruction of the target that the module names, with the CPU features that
+// `vx.cpu_features` lists:
+//
+// - x86-64 with AVX-512: `rsqrt14` for 512 bits, and for 128 or 256 bits with AVX512VL too.
+//   Its mask of all ones gives every lane.
+// - x86-64 without AVX-512: `rsqrt.ps` for 4 `f32` lanes, and `rsqrt.ps.256` for 8 with AVX.
+// - AArch64: `frsqrte` and one step of `frsqrts`, for 128 bits.
+// - Any other vector or target, here riscv64: `1 / sqrt(x)`.
+//
+// RUN: vx-opt %s --split-input-file --pass-pipeline="builtin.module(vx-to-llvm)" | FileCheck %s
+
+module attributes {llvm.target_triple = "x86_64-unknown-linux-gnu", vx.cpu_features = ["avx512f", "avx512vl"]} {
+// CHECK-LABEL: func.func @avx512vl_f64x4
+// CHECK-SAME: (%[[X:.*]]: vector<4xf64>)
+// CHECK: %[[ALL:.*]] = llvm.mlir.constant(-1 : i8) : i8
+// CHECK-NEXT: %[[R:.*]] = llvm.call_intrinsic "llvm.x86.avx512.rsqrt14.pd.256"(%[[X]], %[[X]], %[[ALL]])
+// CHECK-NEXT: return %[[R]]
+  func.func @avx512vl_f64x4(%x: vector<4xf64>) -> vector<4xf64> {
+    %r = vx.rsqrt_estimate %x : vector<4xf64>
+    return %r : vector<4xf64>
+  }
+// CHECK-LABEL: func.func @avx512vl_f32x16
+// CHECK-SAME: (%[[X:.*]]: vector<16xf32>)
+// CHECK: %[[ALL:.*]] = llvm.mlir.constant(-1 : i16) : i16
+// CHECK-NEXT: %[[R:.*]] = llvm.call_intrinsic "llvm.x86.avx512.rsqrt14.ps.512"(%[[X]], %[[X]], %[[ALL]])
+// CHECK-NEXT: return %[[R]]
+  func.func @avx512vl_f32x16(%x: vector<16xf32>) -> vector<16xf32> {
+    %r = vx.rsqrt_estimate %x : vector<16xf32>
+    return %r : vector<16xf32>
+  }
+}
+
+// -----
+
+module attributes {llvm.target_triple = "x86_64-unknown-linux-gnu", vx.cpu_features = ["avx512f", "avx"]} {
+// CHECK-LABEL: func.func @avx512f_f64x8
+// CHECK-SAME: (%[[X:.*]]: vector<8xf64>)
+// CHECK: %[[ALL:.*]] = llvm.mlir.constant(-1 : i8) : i8
+// CHECK-NEXT: %[[R:.*]] = llvm.call_intrinsic "llvm.x86.avx512.rsqrt14.pd.512"(%[[X]], %[[X]], %[[ALL]])
+// CHECK-NEXT: return %[[R]]
+  func.func @avx512f_f64x8(%x: vector<8xf64>) -> vector<8xf64> {
+    %r = vx.rsqrt_estimate %x : vector<8xf64>
+    return %r : vector<8xf64>
+  }
+// CHECK-LABEL: func.func @avx512f_f64x4
+// CHECK-SAME: (%[[X:.*]]: vector<4xf64>)
+// CHECK: %[[ONE:.*]] = llvm.mlir.constant(dense<1.000000e+00> : vector<4xf64>)
+// CHECK-NEXT: %[[ROOT:.*]] = llvm.intr.sqrt(%[[X]])
+// CHECK-NEXT: %[[R:.*]] = llvm.fdiv %[[ONE]], %[[ROOT]]
+// CHECK-NEXT: return %[[R]]
+  func.func @avx512f_f64x4(%x: vector<4xf64>) -> vector<4xf64> {
+    %r = vx.rsqrt_estimate %x : vector<4xf64>
+    return %r : vector<4xf64>
+  }
+// CHECK-LABEL: func.func @avx_f32x8
+// CHECK-SAME: (%[[X:.*]]: vector<8xf32>)
+// CHECK: %[[R:.*]] = llvm.call_intrinsic "llvm.x86.avx.rsqrt.ps.256"(%[[X]])
+// CHECK-NEXT: return %[[R]]
+  func.func @avx_f32x8(%x: vector<8xf32>) -> vector<8xf32> {
+    %r = vx.rsqrt_estimate %x : vector<8xf32>
+    return %r : vector<8xf32>
+  }
+}
+
+// -----
+
+module attributes {llvm.target_triple = "x86_64-unknown-linux-gnu", vx.cpu_features = []} {
+// CHECK-LABEL: func.func @sse_f32x4
+// CHECK-SAME: (%[[X:.*]]: vector<4xf32>)
+// CHECK: %[[R:.*]] = llvm.call_intrinsic "llvm.x86.sse.rsqrt.ps"(%[[X]])
+// CHECK-NEXT: return %[[R]]
+  func.func @sse_f32x4(%x: vector<4xf32>) -> vector<4xf32> {
+    %r = vx.rsqrt_estimate %x : vector<4xf32>
+    return %r : vector<4xf32>
+  }
+// CHECK-LABEL: func.func @sse_f32x8
+// CHECK-SAME: (%[[X:.*]]: vector<8xf32>)
+// CHECK: %[[ONE:.*]] = llvm.mlir.constant(dense<1.000000e+00> : vector<8xf32>)
+// CHECK-NEXT: %[[ROOT:.*]] = llvm.intr.sqrt(%[[X]])
+// CHECK-NEXT: %[[R:.*]] = llvm.fdiv %[[ONE]], %[[ROOT]]
+// CHECK-NEXT: return %[[R]]
+  func.func @sse_f32x8(%x: vector<8xf32>) -> vector<8xf32> {
+    %r = vx.rsqrt_estimate %x : vector<8xf32>
+    return %r : vector<8xf32>
+  }
+}
+
+// -----
+
+module attributes {llvm.target_triple = "aarch64-unknown-linux-gnu"} {
+// CHECK-LABEL: func.func @aarch64_f64x2
+// CHECK-SAME: (%[[X:.*]]: vector<2xf64>)
+// CHECK: %[[Y:.*]] = llvm.call_intrinsic "llvm.aarch64.neon.frsqrte.v2f64"(%[[X]])
+// CHECK-NEXT: %[[XY:.*]] = llvm.fmul %[[X]], %[[Y]]
+// CHECK-NEXT: %[[STEP:.*]] = llvm.call_intrinsic "llvm.aarch64.neon.frsqrts.v2f64"(%[[XY]], %[[Y]])
+// CHECK-NEXT: %[[R:.*]] = llvm.fmul %[[Y]], %[[STEP]]
+// CHECK-NEXT: return %[[R]]
+  func.func @aarch64_f64x2(%x: vector<2xf64>) -> vector<2xf64> {
+    %r = vx.rsqrt_estimate %x : vector<2xf64>
+    return %r : vector<2xf64>
+  }
+// CHECK-LABEL: func.func @aarch64_f32x8
+// CHECK-SAME: (%[[X:.*]]: vector<8xf32>)
+// CHECK: %[[ONE:.*]] = llvm.mlir.constant(dense<1.000000e+00> : vector<8xf32>)
+// CHECK-NEXT: %[[ROOT:.*]] = llvm.intr.sqrt(%[[X]])
+// CHECK-NEXT: %[[R:.*]] = llvm.fdiv %[[ONE]], %[[ROOT]]
+// CHECK-NEXT: return %[[R]]
+  func.func @aarch64_f32x8(%x: vector<8xf32>) -> vector<8xf32> {
+    %r = vx.rsqrt_estimate %x : vector<8xf32>
+    return %r : vector<8xf32>
+  }
+}
+
+// -----
+
+module attributes {llvm.target_triple = "riscv64-unknown-linux-gnu"} {
+// CHECK-LABEL: func.func @riscv64_f32x4
+// CHECK-SAME: (%[[X:.*]]: vector<4xf32>)
+// CHECK: %[[ONE:.*]] = llvm.mlir.constant(dense<1.000000e+00> : vector<4xf32>)
+// CHECK-NEXT: %[[ROOT:.*]] = llvm.intr.sqrt(%[[X]])
+// CHECK-NEXT: %[[R:.*]] = llvm.fdiv %[[ONE]], %[[ROOT]]
+// CHECK-NEXT: return %[[R]]
+  func.func @riscv64_f32x4(%x: vector<4xf32>) -> vector<4xf32> {
+    %r = vx.rsqrt_estimate %x : vector<4xf32>
+    return %r : vector<4xf32>
+  }
+}
+

@@ -1,7 +1,7 @@
 use super::*;
 use crate::codegen::generator::{
-    is_any_memref, is_strided_memref, memory_space, memref_in_cell, memref_in_space,
-    one_value_memref_element, shaped_element,
+    is_any_memref, is_strided_memref, memory_space, memref_dims, memref_in_cell, memref_in_space,
+    one_value_memref_element, shaped_element, vector_shape,
 };
 use crate::syntax;
 use crate::syntax::*;
@@ -298,10 +298,7 @@ impl<'c> LowerToMelior<'c> for LetDeclStmt {
         // scalar the initializer produced is stored into one.
         let (val, ty) = match ty_ann {
             Some(syntax::Type::Tensor(_, dims, _)) if dims.is_empty() && !gen.is_memref(&ty) => {
-                let buffer_ty =
-                    Type::parse(gen.context, &format!("memref<{ty}>")).ok_or_else(|| {
-                        crate::codegen::lower::LowerError::ParseType(format!("memref<{ty}>"))
-                    })?;
+                let buffer_ty = crate::codegen::generator::cell_of(ty);
                 let alloc = OperationBuilder::new("memref.alloc", gen.loc())
                     .add_attributes(&[(
                         Identifier::new(gen.context, "operandSegmentSizes"),
@@ -377,10 +374,9 @@ impl<'c> LowerToMelior<'c> for LetDeclStmt {
                 } else {
                     val
                 };
-                let parsed_memref_ty: Type =
-                    melior::ir::r#type::MemRefType::new(ty, &[], None, None).into();
-                let mut alloca_op = OperationBuilder::new("memref.alloca", gen.loc())
-                    .add_results(&[parsed_memref_ty]);
+                let slot_ty = crate::codegen::generator::cell_of(ty);
+                let mut alloca_op =
+                    OperationBuilder::new("memref.alloca", gen.loc()).add_results(&[slot_ty]);
                 // A vector's loads and stores use its own alignment, up to 64 bytes, which is
                 // more than the default alignment of the slot.
                 if ty.is_vector() {
@@ -398,7 +394,7 @@ impl<'c> LowerToMelior<'c> for LetDeclStmt {
                     .build()?;
                 block.append_operation(store_op);
                 gen.env
-                    .insert(name.to_string().into(), (alloca_val, parsed_memref_ty));
+                    .insert(name.to_string().into(), (alloca_val, slot_ty));
                 gen.allocs.insert(name.to_string());
             }
         } else {
@@ -412,7 +408,7 @@ impl<'c> LowerToMelior<'c> for LetDeclStmt {
             );
             let (val, ty) = if tensor_reference && is_any_memref(ty) && memref_in_cell(ty).is_none()
             {
-                let cell_ty: Type = melior::ir::r#type::MemRefType::new(ty, &[], None, None).into();
+                let cell_ty = crate::codegen::generator::cell_of(ty);
                 let cell: Value = block
                     .append_operation(
                         OperationBuilder::new("memref.alloca", gen.loc())
@@ -466,10 +462,6 @@ fn return_reference<'c>(
     Ok(None)
 }
 
-/// The nominal struct/enum name a type ultimately names, peeling reference/pointer wrappers and
-/// generic instantiation. `&Vec<i32>` -> `Vec`. Used to recover a struct name for field assignment
-/// when the base lowers to a bare `!llvm.ptr` (which carries no struct identity) and sema did not
-/// stamp `struct_name` on the assignment target (#205).
 /// A new buffer of type `ty` holding a copy of `val`, a view with the same extents in another
 /// layout. A `?` extent of `ty` is read off `val`.
 fn copy_into_new_buffer<'c>(
@@ -478,14 +470,12 @@ fn copy_into_new_buffer<'c>(
     val: Value<'c, 'c>,
     ty: Type<'c>,
 ) -> Result<Value<'c, 'c>, LowerError> {
-    let ty_str = ty.to_string();
-    let extents = ty_str
-        .strip_prefix("memref<")
-        .ok_or_else(|| LowerError::from(format!("not a memref: {ty_str}")))?
-        .split('x');
+    if !ty.is_mem_ref() {
+        return Err(LowerError::from(format!("not a memref: {ty}")));
+    }
     let mut dynamic = Vec::new();
-    for (axis, extent) in extents.enumerate() {
-        if extent != "?" {
+    for (axis, extent) in memref_dims(ty).into_iter().enumerate() {
+        if extent.is_some() {
             continue;
         }
         let axis_val = block
@@ -536,20 +526,28 @@ fn copy_into_new_buffer<'c>(
     Ok(buffer)
 }
 
-fn nominal_struct_name(ty: &syntax::Type) -> Option<crate::symbol::Symbol> {
+/// The struct or enum type that `ty` names, behind any references and pointers: `Vec<i32>` for
+/// `&Vec<i32>`.
+fn nominal_type(ty: &syntax::Type) -> Option<&syntax::Type> {
     use syntax::Type;
     match ty {
-        Type::Struct(n, _) | Type::Enum(n, _) => Some(n.clone()),
-        Type::GenericInstance(base, _) => nominal_struct_name(base),
+        Type::Struct(..) | Type::Enum(..) | Type::GenericInstance(..) => Some(ty),
         Type::Ref(inner, _)
         | Type::Pointer(inner, _, _)
         | Type::Verified(inner)
         | Type::Distinct(inner)
         | Type::DisjointRanges(inner)
-        | Type::Pinned(inner, _) => nominal_struct_name(inner),
-        Type::Borrow { inner, .. } => nominal_struct_name(inner),
+        | Type::Pinned(inner, _) => nominal_type(inner),
+        Type::Borrow { inner, .. } => nominal_type(inner),
         _ => None,
     }
+}
+
+/// The name of the struct or enum that `ty` names, behind any references and pointers: `Vec` for
+/// `&Vec<i32>`.
+fn nominal_struct_name(ty: &syntax::Type) -> Option<crate::symbol::Symbol> {
+    let (name, _) = nominal_type(ty)?.nominal_with_args()?;
+    Some(name.clone())
 }
 
 /// For `place.member = rhs` where `place` is itself a field (`a.b`), a struct literal that
@@ -572,19 +570,10 @@ fn struct_with_one_field_replaced(
     if !matches!(root, Expr::Identifier(_)) {
         return None;
     }
-    // `name` is the type as written, `Holder<i64>` for a generic struct. `base` is `Holder`.
     let ty = gen.infer_ast_type(place)?;
-    let base = match &ty {
-        syntax::Type::Struct(name, _) => name.as_ref().split('<').next()?.to_string(),
-        syntax::Type::GenericInstance(base, _) => match &**base {
-            syntax::Type::Struct(name, _) => name.to_string(),
-            _ => return None,
-        },
-        _ => return None,
-    };
-    let name: crate::symbol::Symbol = ty.to_string().into();
-    let decl = gen.structs.get(base.as_str())?;
-    if !decl.generics.is_empty() && !name.contains('<') {
+    let (name, args) = ty.nominal_with_args()?;
+    let decl = gen.structs.get(name)?;
+    if decl.generics.len() != args.len() {
         return None;
     }
     let fields = decl
@@ -597,47 +586,29 @@ fn struct_with_one_field_replaced(
                 Expr::MemberAccess(MemberAccessExpr {
                     base: Box::new(place.clone()),
                     member: field.clone(),
-                    struct_name: Some(name.clone()),
+                    struct_ty: Some(ty.clone()),
                     span: place.span(),
                 })
             };
             (field.clone(), value)
         })
         .collect();
-    Some(Expr::StructInit(syntax::StructInitExpr::new(
-        name,
-        fields,
-        place.span(),
-    )))
+    let mut literal = syntax::StructInitExpr::new(name.clone(), fields, place.span());
+    literal.type_args = args.to_vec();
+    Some(Expr::StructInit(literal))
 }
 
-/// Substitution `struct generic param -> concrete type arg`, parsed from a monomorphized struct name
-/// like `Vec<i32>` and the struct's declared generics. Mirrors the read-path logic so a generic
-/// field type (`data: *mut T`) lowers correctly on the *assignment* path (#205), instead of a raw
-/// `T` reaching codegen.
-fn generic_arg_mapping(
-    resolved_struct_name: &str,
+/// The type argument of each generic parameter of a struct, `T -> i32` for `Vec<i32>`, so that a
+/// generic field type such as `data: *mut T` lowers.
+pub(crate) fn generic_arg_mapping(
+    args: &[syntax::Type],
     generics: &[syntax::GenericParam],
 ) -> std::collections::HashMap<crate::symbol::Symbol, syntax::Type> {
-    use syntax::Type;
-    let mut mapping = std::collections::HashMap::new();
-    let (Some(lt), true) = (
-        resolved_struct_name.find('<'),
-        resolved_struct_name.ends_with('>'),
-    ) else {
-        return mapping;
-    };
-    let inner = &resolved_struct_name[lt + 1..resolved_struct_name.len() - 1];
-    let inner_tys: Vec<Type> = crate::syntax::split_type_args(inner)
-        .into_iter()
-        .map(crate::codegen::lower::parse_type_arg)
-        .collect();
-    for (i, param) in generics.iter().enumerate() {
-        if let Some(ty) = inner_tys.get(i) {
-            mapping.insert(param.name().into(), ty.clone());
-        }
-    }
-    mapping
+    generics
+        .iter()
+        .zip(args)
+        .map(|(param, arg)| (param.name().into(), arg.clone()))
+        .collect()
 }
 
 /// The LLVM type of struct `base` instantiated by `mapping`, under the name every other use of
@@ -775,15 +746,16 @@ fn field_address<'c>(
     let Some(base_struct) = nominal_struct_name(ty) else {
         return Ok(None);
     };
-    let base_struct: crate::symbol::Symbol =
-        base_struct.split('<').next().unwrap_or(&base_struct).into();
     let Some(decl) = gen.structs.get(&base_struct).cloned() else {
         return Ok(None);
     };
     let Some(field_idx) = decl.fields.iter().position(|(n, _)| n == member) else {
         return Ok(None);
     };
-    let mapping = generic_arg_mapping(&ty.to_string(), &decl.generics);
+    let args = nominal_type(ty)
+        .and_then(syntax::Type::nominal_with_args)
+        .map_or(&[][..], |(_, args)| args);
+    let mapping = generic_arg_mapping(args, &decl.generics);
     let struct_ty = struct_instance_ty(gen, &base_struct, &decl, &mapping)?;
     let field_ptr: melior::ir::Value = block
         .append_operation(
@@ -844,13 +816,12 @@ fn store_vector_in_a_new_buffer<'c>(
     val: Value<'c, 'c>,
     ty: Type<'c>,
 ) -> Result<Value<'c, 'c>, LowerError> {
-    let ty_str = ty.to_string();
-    let shape = ty_str
-        .strip_prefix("vector<")
-        .and_then(|s| s.strip_suffix('>'))
-        .ok_or_else(|| LowerError::from(format!("a vector type with no shape: {ty_str}")))?;
-    let buffer_ty = Type::parse(gen.context, &format!("memref<{shape}>"))
-        .ok_or_else(|| LowerError::ParseType(format!("memref<{shape}>")))?;
+    let (Some(shape), Some(element)) = (vector_shape(ty), shaped_element(ty)) else {
+        return Err(LowerError::from(format!(
+            "a vector type with no shape: {ty}"
+        )));
+    };
+    let buffer_ty: Type = MemRefType::new(element, &shape, None, None).into();
     let alloc = OperationBuilder::new("memref.alloc", gen.loc())
         .add_attributes(&[(
             Identifier::new(gen.context, "operandSegmentSizes"),
@@ -1074,8 +1045,7 @@ impl<'c> LowerToMelior<'c> for AssignStmt {
                 let el_ty = shaped_element(dst_ty)
                     .filter(|_| is_any_memref(dst_ty))
                     .ok_or_else(|| LowerError::from(format!("not a memref: {dst_ty}")))?;
-                let el_ty_str = el_ty.to_string();
-                super::expr::emit_matmul_into(gen, &block, a_val, b_val, dst_val, &el_ty_str)?;
+                super::expr::emit_matmul_into(gen, &block, a_val, b_val, dst_val, el_ty)?;
                 return Ok(Some(block));
             }
         }
@@ -1397,7 +1367,7 @@ impl<'c> LowerToMelior<'c> for AssignStmt {
         } else if let Expr::MemberAccess(MemberAccessExpr {
             base,
             member,
-            struct_name,
+            struct_ty,
             span: _,
         }) = lhs
         {
@@ -1407,42 +1377,36 @@ impl<'c> LowerToMelior<'c> for AssignStmt {
             }) = &**base
             {
                 let (base_val, base_ty, new_b) = gen.generate_expr(base, block)?;
-                let mut struct_name_opt = struct_name.clone().or_else(|| {
-                    crate::codegen::generator::llvm_struct_name(base_ty).map(Into::into)
+                let mut struct_ty = struct_ty.clone().or_else(|| {
+                    crate::codegen::generator::llvm_struct_name(base_ty)
+                        .map(|name| syntax::Type::Struct(name.into(), None))
                 });
                 // #205: a `&Struct` base lowers to a bare `!llvm.ptr` with no embedded struct name,
-                // and sema does not always stamp `struct_name` on an assignment target. Without the
+                // and sema does not always stamp `struct_ty` on an assignment target. Without the
                 // name we cannot find the field to store to, and the write is silently dropped (the
                 // bug that broke `Vec::push`'s `self.len = self.len + 1`). Recover it from the base's
                 // AST type.
-                if struct_name_opt.is_none() {
+                if struct_ty.is_none() {
                     if let Some(ast_ty) = gen.ast_env.get(base_name) {
-                        struct_name_opt = nominal_struct_name(ast_ty);
+                        struct_ty = nominal_struct_name(ast_ty)
+                            .map(|name| syntax::Type::Struct(name, None));
                     }
                 }
 
                 let is_ptr = base_ty.is_llvm_pointer_type();
 
-                if let Some(resolved_struct_name) = struct_name_opt {
-                    // A monomorphized generic carries its instantiation in the name ("Vec<i32>"),
-                    // but `gen.structs` and the emitted LLVM struct type are keyed by the *base*
-                    // name ("Vec"). Strip the args before looking the declaration up — without this
-                    // the lookup missed and the field store was silently dropped (#205, e.g.
-                    // `Vec::push`'s `self.len = self.len + 1`). The field order (hence offset) is the
-                    // same for every instantiation, so the generic declaration is the right one.
-                    let base_struct: crate::symbol::Symbol = resolved_struct_name
-                        .split('<')
-                        .next()
-                        .unwrap_or(resolved_struct_name.as_ref())
-                        .into();
-                    if let Some(struct_decl) = gen.structs.get(&base_struct).cloned() {
+                if let Some((base_struct, args)) =
+                    struct_ty.as_ref().and_then(syntax::Type::nominal_with_args)
+                {
+                    // Every instance of a generic struct has the field order of its declaration, so
+                    // the declaration gives the offset of the field.
+                    if let Some(struct_decl) = gen.structs.get(base_struct).cloned() {
                         if let Some(field_idx) =
                             struct_decl.fields.iter().position(|(n, _)| n == member)
                         {
                             // Substitute the struct's generic params (T -> i32, …) so a generic field
                             // type like `data: *mut T` lowers instead of a raw `T` reaching codegen.
-                            let mapping =
-                                generic_arg_mapping(&resolved_struct_name, &struct_decl.generics);
+                            let mapping = generic_arg_mapping(args, &struct_decl.generics);
                             let field_ty = gen.lower_type(
                                 &struct_decl.fields[field_idx].1.substitute(&mapping),
                             )?;
@@ -1473,7 +1437,7 @@ impl<'c> LowerToMelior<'c> for AssignStmt {
                             if is_ptr {
                                 let ptr_ty = gen.ptr_ty;
                                 let struct_llvm_ty =
-                                    struct_instance_ty(gen, &base_struct, &struct_decl, &mapping)?;
+                                    struct_instance_ty(gen, base_struct, &struct_decl, &mapping)?;
 
                                 let gep_op = OperationBuilder::new("llvm.getelementptr", gen.loc())
                                     .add_attributes(&[

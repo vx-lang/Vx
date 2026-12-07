@@ -1,0 +1,48 @@
+//===- writes_only_contract_that_builds_a_dropped_value.vx --------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `ensures writes_only()` says that a function writes no memory. Dropping a value runs the
+// code of its `Drop` impl, which the contract cannot see, so a function with the clause must
+// not return such a value or build one in its body (E8007).
+
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc %s -j 2 2>&1 | FileCheck %s --implicit-check-not=Error
+import core::ops;
+
+struct Noisy {
+  n : i32,
+}
+
+impl Drop for Noisy {
+  fn drop(self : &mut Noisy) -> void {
+    print(self.n);
+  }
+}
+
+fn returns_a_dropped_value() -> Noisy
+ensures writes_only()
+{
+  // CHECK: Error[E8007] at {{.*}}writes_only_contract_that_builds_a_dropped_value.vx:[[@LINE-2]]:{{[0-9]+}}: `returns_a_dropped_value` says `writes_only()`, but it returns `Noisy`, whose type has a `Drop` impl: dropping the value runs code the contract cannot see
+  // CHECK: Error[E8007] at {{.*}}writes_only_contract_that_builds_a_dropped_value.vx:[[@LINE+1]]:{{[0-9]+}}: `returns_a_dropped_value` says `writes_only()`, but it builds a value whose type has a `Drop` impl: dropping it runs code the contract cannot see
+  return Noisy {
+    n : 1
+  };
+}
+
+fn builds_a_dropped_value() -> i32
+ensures writes_only()
+{
+  // CHECK: Error[E8007] at {{.*}}writes_only_contract_that_builds_a_dropped_value.vx:[[@LINE+1]]:{{[0-9]+}}: `builds_a_dropped_value` says `writes_only()`, but it builds a value whose type has a `Drop` impl: dropping it runs code the contract cannot see
+  let n = Noisy {
+    n : 1
+  };
+  return n.n;
+}
+
+fn main() -> i32 {
+  return 0;
+}

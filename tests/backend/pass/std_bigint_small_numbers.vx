@@ -1,0 +1,106 @@
+//===- std_bigint_small_numbers.vx - Vx Compiler -------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `std::bigint` computes numbers of one or two limbs in a `u64`, and whole fractions with no
+// GCD. This test runs each operation on each pair of 17 numbers at the edges of a limb and of a
+// `u64`, with both signs. It computes each answer a second time with a number of four limbs on
+// the way, which takes the code for large numbers, and counts the pairs whose answers differ.
+// A division must give `q * b + r == a`, `|r| < |b|`, and `r` with the sign of `a`.
+//
+// EXPECT: pairs=289 add=0 sub=0 mul=0 gcd=0 div_rem=0;
+// EXPECT: fractions: pairs=289 add=0 mul=0 cmp=0 new=0;
+import core::cmp;
+import std::bigint;
+import std::vec;
+
+// 0, 1, 2, 2^32 - 1, 2^32, 2^32 + 1, 2^63 - 1, 2^63 and 2^64 - 1, and the negative of each but 0.
+fn edge_numbers() -> Vec<BigInt> {
+  let mut magnitudes = Vec<u64>::new();
+  magnitudes.push(0u64);
+  magnitudes.push(1u64);
+  magnitudes.push(2u64);
+  magnitudes.push(4294967295u64);
+  magnitudes.push(4294967296u64);
+  magnitudes.push(4294967297u64);
+  magnitudes.push(9223372036854775807u64);
+  magnitudes.push(9223372036854775808u64);
+  magnitudes.push(18446744073709551615u64);
+  let mut numbers = Vec<BigInt>::new();
+  for i in 0..magnitudes.len() {
+    let n = BigInt::from_u64(magnitudes.get(i));
+    if !n.is_zero() {
+      numbers.push(n.negate());
+    }
+    numbers.push(n);
+  }
+  return numbers;
+}
+
+fn count_if(wrong : &mut i32, differ : bool) -> void {
+  if differ {
+    *wrong += 1;
+  }
+}
+
+fn main() -> i32 {
+  let numbers = edge_numbers();
+  // 2^96, a number of four limbs.
+  let limb = BigInt::from_u64(4294967296u64);
+  let big = limb.mul(&limb).mul(&limb);
+  let two = BigInt::from_i64(2i64);
+  let three = BigInt::from_i64(3i64);
+  let one = BigInt::from_i64(1i64);
+  let mut pairs = 0;
+  let mut add = 0;
+  let mut sub = 0;
+  let mut mul = 0;
+  let mut gcd = 0;
+  let mut div_rem = 0;
+  let mut f_add = 0;
+  let mut f_mul = 0;
+  let mut f_cmp = 0;
+  let mut f_new = 0;
+  for i in 0..numbers.len() {
+    for j in 0..numbers.len() {
+      let a = numbers.get_ref(i);
+      let b = numbers.get_ref(j);
+      pairs += 1;
+      count_if(&mut add, !a.add(b).eq(&a.add(&big).add(b).sub(&big)));
+      count_if(&mut sub, !a.sub(b).eq(&a.add(&big).sub(b).sub(&big)));
+      count_if(&mut mul, !a.mul(b).eq(&a.add(&big).mul(b).sub(&big.mul(b))));
+      // gcd(a, b) is gcd(a + 2^96 * b, b). With b == 0 it is |a|.
+      let g = if b.is_zero() {
+        a.abs()
+      } else {
+        a.add(&big.mul(b)).gcd(b)
+      };
+      count_if(&mut gcd, !a.gcd(b).eq(&g));
+      if !b.is_zero() {
+        let (q, r) = a.div_rem(b);
+        let product = q.add(&big).mul(b).sub(&big.mul(b));
+        let sums_back = product.add(&r).eq(a);
+        let smaller = r.abs().cmp(&b.abs()) == Ordering::Less;
+        let sign = r.is_zero() || r.is_negative() == a.is_negative();
+        count_if(&mut div_rem, !(sums_back && smaller && sign));
+      }
+      // A fraction with the denominator 2 or 3 takes the code with a GCD.
+      let x = Rational::from_bigint(a);
+      let y = Rational::from_bigint(b);
+      let sum = Rational::new(&a.mul(&two).add(&b.mul(&two)), &two);
+      count_if(&mut f_add, !x.add(&y).eq(&sum));
+      let product = Rational::new(&a.mul(b).mul(&two), &two);
+      count_if(&mut f_mul, !x.mul(&y).eq(&product));
+      let x_half = Rational::new(&a.mul(&two).add(&one), &two);
+      let y_half = Rational::new(&b.mul(&two).add(&one), &two);
+      count_if(&mut f_cmp, x.cmp(&y) != x_half.cmp(&y_half));
+      count_if(&mut f_new, !Rational::new(a, &one).eq(&Rational::new(&a.mul(&three), &three)));
+    }
+  }
+  print!("pairs={} add={} sub={} mul={} gcd={} div_rem={};\n", pairs, add, sub, mul, gcd, div_rem);
+  print!("fractions: pairs={} add={} mul={} cmp={} new={};\n", pairs, f_add, f_mul, f_cmp, f_new);
+  return 0;
+}

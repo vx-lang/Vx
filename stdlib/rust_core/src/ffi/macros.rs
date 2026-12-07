@@ -15,7 +15,7 @@
 #[macro_export]
 macro_rules! instantiate_option_ffi {
     ($type_name:ident, $type:ty) => {
-        paste::paste! {
+        pastey::paste! {
             #[no_mangle]
             pub extern "C" fn [<vx_option_new_some_ $type_name>](val: $type) -> *mut std::ffi::c_void {
                 let opt: Box<Option<$type>> = Box::new(Some(val));
@@ -62,7 +62,7 @@ macro_rules! instantiate_option_ffi {
 #[macro_export]
 macro_rules! instantiate_hash_map_ffi {
     ($name:ident, $k:ty, $v:ty) => {
-        paste::paste! {
+        pastey::paste! {
             #[no_mangle]
             pub extern "C" fn [<vx_hash_map_new_ $name>]() -> *mut std::ffi::c_void {
                 let map: Box<std::collections::HashMap<$k, $v>> = Box::new(std::collections::HashMap::new());
@@ -113,7 +113,7 @@ macro_rules! instantiate_hash_map_ffi {
 #[macro_export]
 macro_rules! instantiate_hash_set_ffi {
     ($name:ident, $t:ty) => {
-        paste::paste! {
+        pastey::paste! {
             #[no_mangle]
             pub extern "C" fn [<vx_hash_set_new_ $name>]() -> *mut std::ffi::c_void {
                 let set: Box<std::collections::HashSet<$t>> = Box::new(std::collections::HashSet::new());

@@ -8,6 +8,8 @@
 // `main` writes two plain `i64`s, and each of two tasks multiplies one of them by 11 through a raw
 // pointer. `main` reads both after the `tasks` block. No atomic or lock orders these accesses.
 // Only the start and the end of each task do, so ThreadSanitizer must see both, and report no race.
+// A second block does the same again. Its tasks can run on the threads of the first block's tasks,
+// which wait for the next task.
 //
 // Each RUN line uses one task runtime: a thread for each task, the shared runtime, and the
 // shared runtime on one thread with a seed.
@@ -17,6 +19,7 @@
 // RUN: env VX_TASK_RUNTIME=shared vxc --sanitize=thread %s 2>&1 | FileCheck %s --implicit-check-not=ThreadSanitizer
 // RUN: env VX_TASK_SEED=3 vxc --sanitize=thread %s 2>&1 | FileCheck %s --implicit-check-not=ThreadSanitizer
 // CHECK: {{^}}a 11 b 22{{$}}
+// CHECK: {{^}}a 33 b 44{{$}}
 
 import core::marker;
 
@@ -42,6 +45,16 @@ fn main() -> i32 {
     p : (&mut b) as *mut i64
   };
   unsafe { *sa.p = 1; *sb.p = 2; }
+  tasks {
+    spawn {
+      multiply_by_eleven(&sa);
+    };
+    spawn {
+      multiply_by_eleven(&sb);
+    };
+  };
+  unsafe { println!("a {} b {}", *sa.p, *sb.p); }
+  unsafe { *sa.p = 3; *sb.p = 4; }
   tasks {
     spawn {
       multiply_by_eleven(&sa);
