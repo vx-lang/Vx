@@ -3934,21 +3934,6 @@ pub(crate) fn tensor_payload_of(ty: &syntax::Type) -> Option<&syntax::Type> {
     }
 }
 
-/// The MLIR name of an element type, with an error for the ones codegen cannot lower.
-fn element_mlir(el_ty: &ElementType) -> Result<&'static str, LowerError> {
-    if let Some(name) = crate::mlir_ty::mlir_scalar(el_ty) {
-        return Ok(name);
-    }
-    Err(LowerError::from(match el_ty {
-        ElementType::Generic(_) => "internal: generic element type reached codegen \
-                                    (monomorphization should have instantiated it)"
-            .to_string(),
-        _ => "sub-8-bit float element types are capacity/declaration-only; \
-              their codegen is not implemented"
-            .to_string(),
-    }))
-}
-
 /// The MLIR scalar type of an element type, with an error for the ones codegen cannot lower.
 fn element_scalar(el_ty: &ElementType) -> Result<ScalarTy, LowerError> {
     if let Some(scalar) = ScalarTy::of(el_ty) {
