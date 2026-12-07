@@ -11,11 +11,15 @@
 // pigeons in a hole. 8 pigeons in 7 holes take thousands of conflicts, so the search removes
 // learned clauses and compacts its clauses, after the reset as before it.
 //
+// The first and the fourth problem simplify the clauses before the search, as a new solver does.
+// So the second problem also checks that a reset forgets the variables that the simplification
+// eliminated. The second and the third problem turn the simplification off.
+//
 // The third problem adds 1500 clauses of new variables. Its removed clauses never fill half of
 // the clause store, so a new solver never compacts it. A reset that kept the count of removed
 // words from the problem before would compact it.
 //
-// EXPECT: first unsat | unsat 1 1 1 1 1 | unsat 1 1 1 0 | sat 1 1 1
+// EXPECT: first unsat | unsat 1 1 1 1 1 1 | unsat 1 1 1 0 | sat 1 1 1
 import std::algo::sat;
 import std::vec;
 
@@ -104,9 +108,11 @@ fn main() -> i32 {
   // A second problem: on the solver that solved the first, and on a new one.
   used.reset();
   used.enable_proof();
+  used.set_simplify(false);
   add_pigeons(&mut used, 8, 7);
   let mut fresh = Solver::new();
   fresh.enable_proof();
+  fresh.set_simplify(false);
   add_pigeons(&mut fresh, 8, 7);
   print!(" | ");
   show(used.solve());
@@ -121,12 +127,16 @@ fn main() -> i32 {
   print(one(used.num_reductions() == fresh.num_reductions() && fresh.num_reductions() > 0i64));
   print!(" ");
   print(one(used.num_collections() == fresh.num_collections() && fresh.num_collections() > 0i64));
+  print!(" ");
+  print(one(used.num_eliminated() == fresh.num_eliminated()));
 
   // A third problem with a large input: the same search, and no compaction.
   used.reset();
+  used.set_simplify(false);
   add_pigeons(&mut used, 8, 7);
   add_padding(&mut used, 57, 1500, 30);
   let mut fresh_large = Solver::new();
+  fresh_large.set_simplify(false);
   add_pigeons(&mut fresh_large, 8, 7);
   add_padding(&mut fresh_large, 57, 1500, 30);
   print!(" | ");
