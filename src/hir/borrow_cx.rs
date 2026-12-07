@@ -134,10 +134,13 @@ pub(crate) struct BlockUses {
     /// variable it gives a new value without reading it (`r = &y`, `let r = ..`).
     pub(crate) reads: Vec<HashSet<Symbol>>,
     pub(crate) assigns: Vec<Option<Symbol>>,
-    /// For each of the same: whether a `break` in it can leave the loop around the block, and
-    /// whether a `continue` in it can start the next pass of that loop.
+    /// For each of the same: whether a `break` in it can leave the loop around the block, whether
+    /// a `continue` in it can start the next pass of that loop, and whether the statement is a
+    /// bare block or branch (`if`, `match`, `unsafe`, `tasks`, or a loop) with no expression that
+    /// runs after one of its child blocks ends.
     pub(crate) breaks: Vec<bool>,
     pub(crate) continues: Vec<bool>,
+    pub(crate) bare_block: Vec<bool>,
 }
 
 /// What a loop's `break`s carry out of it and its `continue`s carry into its next pass: the
@@ -324,14 +327,15 @@ impl BorrowCx {
                 {
                     return true;
                 }
-                // The statement being checked of the innermost block can hold a jump after the
-                // place of the check, such as a `break` in a later argument of a call.
+                // The statement being checked can hold a jump after the place of the check, such
+                // as a `break` in a later argument of a call. Skip it when `left_by_break` left
+                // that loop, or when the walk came out of one branch of a bare `if` or `match`.
                 let innermost = b + 1 == self.block_liveness.len();
-                let first = if std::mem::take(&mut in_head) || innermost {
-                    at
-                } else {
-                    at + 1
-                };
+                let check_current_jumps = !in_the_loop_that_ended
+                    && (std::mem::take(&mut in_head)
+                        || innermost
+                        || !block.bare_block.get(at).copied().unwrap_or(false));
+                let first = if check_current_jumps { at } else { at + 1 };
                 // Each `break` of this block goes to the same code, and so does each `continue`.
                 // So the walk follows the first of each.
                 let (mut saw_break, mut saw_continue) = (false, false);

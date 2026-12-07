@@ -192,6 +192,63 @@ fn a_continue_in_the_last_expression_of_an_unsafe_block(d : bool) -> i32 {
   return *r;
 }
 
+// The `break` in the second argument of `max` runs after `x = 5` in an inner block of the first
+// argument, and skips `r = &y`.
+fn a_break_later_in_the_same_statement(c : bool, d : bool) -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let mut r = &y;
+  let mut k = 0;
+  loop {
+    if k == 2 {
+      break;
+    }
+    k = k + 1;
+    let _ = max(if d {
+      // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:7: `x` is assigned while it is borrowed
+      x = 5;
+      0
+    } else {
+      0
+    }, if c {
+      break;
+    } else {
+      1
+    });
+    r = &y;
+    r = &x;
+  }
+  return *r;
+}
+
+// The same with a `continue` in the second argument of `max`.
+fn a_continue_later_in_the_same_statement(c : bool, d : bool) -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let mut r = &y;
+  let mut k = 0;
+  loop {
+    if k == 2 {
+      break;
+    }
+    k = k + 1;
+    let _ = max(if d {
+      // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:7: `x` is assigned while it is borrowed
+      x = 5;
+      0
+    } else {
+      0
+    }, if c {
+      continue;
+    } else {
+      1
+    });
+    r = &y;
+    r = &x;
+  }
+  return *r;
+}
+
 fn main() -> i32 {
   println!("{}", a_continue_before_the_new_value(true));
   println!("{}", a_break_of_an_inner_loop_before_the_new_value(true));
@@ -200,5 +257,7 @@ fn main() -> i32 {
   println!("{}", a_break_in_a_later_argument_of_the_call_that_changes_the_variable(true));
   println!("{}", a_break_in_the_last_expression_of_an_unsafe_block(true));
   println!("{}", a_continue_in_the_last_expression_of_an_unsafe_block(true));
+  println!("{}", a_break_later_in_the_same_statement(true, true));
+  println!("{}", a_continue_later_in_the_same_statement(true, true));
   return 0;
 }
