@@ -433,6 +433,7 @@ fn wait(task: &mut Task) {
 /// The start of a `tasks` block.
 #[no_mangle]
 pub extern "C" fn vx_tasks_begin() -> *mut VxTaskGroup {
+    crate::ffi::wait::this_thread_starts_tasks();
     tasks_begin(sched::program_scheduler())
 }
 

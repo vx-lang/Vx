@@ -1255,7 +1255,8 @@ fn cycles(next: &[Option<usize>]) -> Vec<Vec<usize>> {
 /// A thread in a foreign call or in I/O is not in a wait here, so it never looks stuck. When
 /// two ticks in a row see all of this, the program stops with a report.
 mod deadlock {
-    use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
     use std::sync::Once;
     use std::time::Duration;
 
@@ -1270,10 +1271,14 @@ mod deadlock {
 
     const TICK: Duration = Duration::from_millis(100);
 
+    /// Whether a thread took the place that `THREADS` keeps for the main thread. The unit tests
+    /// run on threads that the count does not know, so there the place is taken from the start.
+    static MAIN_TAKEN: AtomicBool = AtomicBool::new(cfg!(test));
+
     thread_local! {
         /// Whether `THREADS` counts this thread: the main thread, or a task thread that
         /// `thread_started` counted.
-        static COUNTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static COUNTED: Cell<bool> = const { Cell::new(false) };
     }
 
     /// Counts a thread that is about to start. The new thread calls `this_is_a_task_thread`
@@ -1287,11 +1292,32 @@ mod deadlock {
         COUNTED.set(true);
     }
 
-    /// The thread that runs this is the main thread. The generated `main` calls
-    /// `vx_init_signals` first, and that function calls this. A mark works on each system, and
-    /// a check of the thread id does not.
+    /// The thread that runs this takes the place of the main thread in `THREADS`. The generated
+    /// `main` calls `vx_init_signals` first, and that function calls this. A mark works on each
+    /// system, and a check of the thread id does not.
     pub(crate) fn this_is_the_main_thread() {
+        MAIN_TAKEN.store(true, Ordering::SeqCst);
         COUNTED.set(true);
+    }
+
+    /// The thread that runs this starts a `tasks` block. A program with no Vx `main`, such as a
+    /// Vx library that C calls, has no thread in the place of the main thread. There the first
+    /// thread that starts a block takes that place. So its join of a task counts as a wait, and
+    /// a deadlock with the task is reported. A foreign thread that only waits does not count.
+    pub(crate) fn this_thread_starts_tasks() {
+        COUNTED.with(|counted| take_the_main_place_if_free(counted, &MAIN_TAKEN));
+    }
+
+    /// Returns whether the thread with the mark `counted` counts after this.
+    fn take_the_main_place_if_free(counted: &Cell<bool>, main_taken: &AtomicBool) -> bool {
+        if !counted.get()
+            && main_taken
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            counted.set(true);
+        }
+        counted.get()
     }
 
     /// Whether `THREADS` counts the thread that runs this: the main thread, or a task thread. A
@@ -1300,9 +1326,18 @@ mod deadlock {
         COUNTED.get()
     }
 
+    /// The task thread that runs this is no longer in `THREADS`. A later wait on this thread,
+    /// for example in a destructor, must not count either.
     pub(crate) fn thread_ended() {
+        COUNTED.set(false);
         THREADS.fetch_sub(1, Ordering::SeqCst);
         progress();
+    }
+
+    /// The number of threads that wait with no time limit.
+    #[cfg(test)]
+    pub(super) fn waiting() -> i64 {
+        WAITING.load(Ordering::SeqCst)
     }
 
     pub(crate) fn progress() {
@@ -1378,7 +1413,35 @@ mod deadlock {
 
     #[cfg(test)]
     mod tests {
-        use super::check_once;
+        use super::{check_once, take_the_main_place_if_free as take};
+        use std::cell::Cell;
+        use std::sync::atomic::AtomicBool;
+
+        /// With no Vx `main`, the first thread that starts a `tasks` block takes the place of the
+        /// main thread, and a second thread does not.
+        #[test]
+        fn with_no_vx_main_the_first_thread_that_starts_tasks_takes_the_place_of_the_main_thread() {
+            let main_taken = AtomicBool::new(false);
+            let (first, second) = (Cell::new(false), Cell::new(false));
+            assert!(take(&first, &main_taken), "the first thread does not count");
+            assert!(!take(&second, &main_taken), "a second thread counts");
+            assert!(
+                take(&first, &main_taken),
+                "the first thread stopped counting"
+            );
+        }
+
+        /// A task thread has a place of its own, so it does not take the place of the main thread.
+        #[test]
+        fn a_task_thread_does_not_take_the_place_of_the_main_thread() {
+            let main_taken = AtomicBool::new(false);
+            let task = Cell::new(true);
+            assert!(take(&task, &main_taken));
+            assert!(
+                !main_taken.into_inner(),
+                "a task thread took the main place"
+            );
+        }
 
         /// Runs the checks of the watcher in order, each a pair (stuck, progress). Returns the
         /// number of the check that reports, if one does.
@@ -1425,7 +1488,8 @@ mod deadlock {
 }
 
 pub(crate) use deadlock::{
-    this_is_a_task_thread, this_is_the_main_thread, thread_ended, thread_started,
+    this_is_a_task_thread, this_is_the_main_thread, this_thread_starts_tasks, thread_ended,
+    thread_started,
 };
 
 /// The watch list of `select` (docs/discussions/select_on_channels_sockets_timers_and_tokens.md,
@@ -1724,9 +1788,16 @@ mod tests {
             .map(|s| s.counted)
     }
 
+    /// The tests that change or read the count of waiting threads run one at a time.
+    fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+        static WAITING_COUNT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        WAITING_COUNT.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Sleeps a thread on a new word, and returns whether its sleep counted as a wait. The
     /// thread first calls `mark` when it is given.
     fn sleep_of_a_thread_counts(mark: Option<fn()>) -> bool {
+        let _one = one_at_a_time();
         let word: &'static AtomicI64 = Box::leak(Box::new(AtomicI64::new(0)));
         let sleeper = std::thread::spawn(move || {
             if let Some(mark) = mark {
@@ -1772,6 +1843,80 @@ mod tests {
         assert!(sleep_of_a_thread_counts(Some(
             deadlock::this_is_the_main_thread
         )));
+    }
+
+    // The sleep of a thread that foreign code started never went into the count of waits. So
+    // its wake must not take one out of the count.
+    #[test]
+    fn a_wake_of_a_thread_that_foreign_code_started_leaves_the_count_of_waits_as_it_was() {
+        let _one = one_at_a_time();
+        let before = deadlock::waiting();
+        let word = Arc::new(AtomicI64::new(0));
+        let rounds = Arc::new(AtomicI64::new(0));
+        let sleeper = sleeper(&word, &rounds);
+        let me = sleeper.thread().id();
+        let b = bucket(word.as_ptr());
+        while sleeps(b, me) == 0 {
+            std::thread::yield_now();
+        }
+        assert_eq!(deadlock::waiting(), before, "the sleep went into the count");
+        word.store(1, Ordering::SeqCst);
+        wake(b, Fibers::None);
+        sleeper.join().unwrap();
+        assert_eq!(
+            deadlock::waiting(),
+            before,
+            "the wake took a wait out of the count"
+        );
+    }
+
+    // The same for a sleep of such a thread that ends with no wake.
+    #[test]
+    fn a_return_with_no_wake_of_a_thread_that_foreign_code_started_leaves_the_count_of_waits_as_it_was(
+    ) {
+        let _one = one_at_a_time();
+        let before = deadlock::waiting();
+        let word = Arc::new(AtomicI64::new(0));
+        let rounds = Arc::new(AtomicI64::new(0));
+        let sleeper = sleeper(&word, &rounds);
+        let me = sleeper.thread().id();
+        let b = bucket(word.as_ptr());
+        let asleep_in_round = |n| {
+            while rounds.load(Ordering::SeqCst) < n || sleeps(b, me) == 0 {
+                std::thread::yield_now();
+            }
+        };
+        asleep_in_round(1);
+        // A return of the condition variable with no wake, as the system may give.
+        drop(b.lock.lock().unwrap());
+        b.cond.notify_all();
+        asleep_in_round(2);
+        let after_the_return = deadlock::waiting();
+        word.store(1, Ordering::SeqCst);
+        wake(b, Fibers::None);
+        sleeper.join().unwrap();
+        assert_eq!(
+            after_the_return, before,
+            "the return with no wake took a wait out of the count"
+        );
+    }
+
+    // A task thread is out of the count of threads after `thread_ended`. A wait after that, for
+    // example in a destructor, must not go into the count of waits.
+    #[test]
+    fn a_task_thread_does_not_count_after_its_end() {
+        std::thread::spawn(|| {
+            deadlock::thread_started();
+            deadlock::this_is_a_task_thread();
+            assert!(deadlock::counts_this_thread());
+            deadlock::thread_ended();
+            assert!(
+                !deadlock::counts_this_thread(),
+                "an ended task thread counts"
+            );
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
