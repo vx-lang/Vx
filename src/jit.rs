@@ -78,6 +78,76 @@ fn host_target_triple() -> Result<String, String> {
     Ok(triple)
 }
 
+/// The data layout that LLVM gives `triple`. `opt` prints it at the top of an empty module.
+fn target_data_layout(opt_path: &str, triple: &str) -> Result<String, String> {
+    let out = Command::new(opt_path)
+        .arg(format!("-mtriple={triple}"))
+        .args(["-passes=no-op-module", "-S"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("could not run '{opt_path}': {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "'{opt_path} -mtriple={triple}' failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("target datalayout = \"")?
+                .strip_suffix('"')
+        })
+        .filter(|layout| !layout.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| format!("'{opt_path} -mtriple={triple}' gave no data layout"))
+}
+
+/// `mlir_src` with `llvm.target_triple` and `llvm.data_layout` set on its module.
+///
+/// `mlir-translate` computes the size of a type from the module's data layout. Without one,
+/// LLVM aligns an `i64` to 4 bytes, and `malloc` gets a size too small for x86-64.
+fn stamp_mlir_target(mlir_src: &str, triple: &str, data_layout: &str) -> Result<String, String> {
+    use melior::ir::attribute::StringAttribute;
+    use melior::ir::operation::{OperationLike, OperationMutLike, OperationPrintingFlags};
+
+    let registry = melior::dialect::DialectRegistry::new();
+    melior::utility::register_all_dialects(&registry);
+    let context = melior::Context::new();
+    context.append_dialect_registry(&registry);
+    context.load_all_available_dialects();
+    crate::codegen::register_vx_dialect(&context);
+
+    let errors = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = errors.clone();
+    let handler = context.attach_diagnostic_handler(move |d| {
+        seen.borrow_mut().push(d.to_string());
+        true
+    });
+    let parsed = melior::ir::Module::parse(&context, mlir_src);
+    context.detach_diagnostic_handler(handler);
+    let mut module = parsed.ok_or_else(|| {
+        format!(
+            "could not parse the MLIR module to set its target: {}",
+            errors.borrow().join("\n")
+        )
+    })?;
+
+    let mut module_op = module.as_operation_mut();
+    module_op.set_attribute(
+        "llvm.target_triple",
+        StringAttribute::new(&context, triple).into(),
+    );
+    module_op.set_attribute(
+        "llvm.data_layout",
+        StringAttribute::new(&context, data_layout).into(),
+    );
+    module
+        .as_operation()
+        .to_string_with_flags(OperationPrintingFlags::new().enable_debug_info(true, false))
+        .map_err(|e| format!("could not print the MLIR module: {e}"))
+}
+
 /// Refuse a declared target whose machine this one cannot build for.
 ///
 /// The arch and the OS both decide, as `triple_arch_and_os` reads them: an Apple
@@ -580,10 +650,53 @@ pub fn compile_mlir_to_object_with_codegen_level(
     let temp_mlir = temp_dir.join("input.mlir").to_string_lossy().into_owned();
     let temp_ll = temp_dir.join("input.ll").to_string_lossy().into_owned();
 
+    // The target comes first, because `mlir-translate` needs its data layout to compute sizes.
+    // Without a target, `opt` also has no target machine, so its vectorizer sees no vector
+    // registers and leaves every loop scalar.
+    //
+    // A declared target names the triple, and the CPU, features and ABI come from it;
+    // `-mcpu=native` belongs to the native path alone. The bf16 rules ride along either
+    // way: they are properties of the triple, not of who declared it.
+    let llc_path = std::env::var("LLC_PATH").unwrap_or_else(|_| "llc".to_string());
+    let opt_path = std::env::var("OPT_PATH").unwrap_or_else(|_| "opt".to_string());
+    let (triple, data_layout, mcpu, mattr) = match target {
+        Some(spec) => {
+            if let Some(cpu) = spec.cpu.as_deref() {
+                ensure_llc_knows_cpu(&llc_path, spec.triple, cpu)?;
+            }
+            let mut parts: Vec<String> = spec
+                .features
+                .iter()
+                .flat_map(|f| f.split(',').map(str::to_string))
+                .collect();
+            if let Some(negative) = no_bf16_convert(spec.triple) {
+                parts.extend(
+                    negative
+                        .trim_start_matches("-mattr=")
+                        .split(',')
+                        .map(str::to_string),
+                );
+            }
+            (
+                spec.triple.to_string(),
+                spec.data_layout.to_string(),
+                spec.cpu.as_ref().map(|c| format!("-mcpu={c}")),
+                (!parts.is_empty()).then(|| format!("-mattr={}", parts.join(","))),
+            )
+        }
+        None => {
+            let triple = host_target_triple()?;
+            let data_layout = target_data_layout(&opt_path, &triple)?;
+            let mattr = no_bf16_convert(&triple);
+            (triple, data_layout, Some("-mcpu=native".to_string()), mattr)
+        }
+    };
+
     // 1. Write MLIR to temp file
+    let stamped = stamp_mlir_target(mlir_src, &triple, &data_layout)?;
     let mut mlir_file = File::create(&temp_mlir).map_err(|e| e.to_string())?;
     mlir_file
-        .write_all(mlir_src.as_bytes())
+        .write_all(stamped.as_bytes())
         .map_err(|e| e.to_string())?;
 
     // Runtime functions are now loaded via libvx_std_core.dylib
@@ -612,43 +725,6 @@ pub fn compile_mlir_to_object_with_codegen_level(
         opt_level
     };
 
-    // The translated module names no target. Without one, `opt` has no target machine, so its
-    // vectorizer sees no vector registers and leaves every loop scalar.
-    //
-    // A declared target names the triple, and the CPU, features and ABI come from it;
-    // `-mcpu=native` belongs to the native path alone. The bf16 rules ride along either
-    // way: they are properties of the triple, not of who declared it.
-    let llc_path = std::env::var("LLC_PATH").unwrap_or_else(|_| "llc".to_string());
-    let (triple, mcpu, mattr) = match target {
-        Some(spec) => {
-            if let Some(cpu) = spec.cpu.as_deref() {
-                ensure_llc_knows_cpu(&llc_path, spec.triple, cpu)?;
-            }
-            let mut parts: Vec<String> = spec
-                .features
-                .iter()
-                .flat_map(|f| f.split(',').map(str::to_string))
-                .collect();
-            if let Some(negative) = no_bf16_convert(spec.triple) {
-                parts.extend(
-                    negative
-                        .trim_start_matches("-mattr=")
-                        .split(',')
-                        .map(str::to_string),
-                );
-            }
-            (
-                spec.triple.to_string(),
-                spec.cpu.as_ref().map(|c| format!("-mcpu={c}")),
-                (!parts.is_empty()).then(|| format!("-mattr={}", parts.join(","))),
-            )
-        }
-        None => {
-            let triple = host_target_triple()?;
-            let mattr = no_bf16_convert(&triple);
-            (triple, Some("-mcpu=native".to_string()), mattr)
-        }
-    };
     opt_args.push(format!("-mtriple={triple}"));
     opt_args.extend(mcpu.clone());
     opt_args.extend(mattr.clone());
@@ -673,7 +749,6 @@ pub fn compile_mlir_to_object_with_codegen_level(
     opt_args.push("-o".to_string());
     opt_args.push(temp_opt_ll.clone());
 
-    let opt_path = std::env::var("OPT_PATH").unwrap_or_else(|_| "opt".to_string());
     if progress {
         println!("[JIT] Optimizing LLVM IR (-O{})...", actual_opt_level);
     }
@@ -737,7 +812,7 @@ pub fn build_program(
         disable_llvm_optimizations,
         false,
         false,
-        None,
+        target,
     )?;
     let exe = exe
         .to_str()
@@ -1374,5 +1449,134 @@ mod tests {
             err.contains("grad, vjp or jvp") && err.contains("ENZYME_LIB"),
             "{err}"
         );
+    }
+
+    const X86_TRIPLE: &str = "x86_64-unknown-linux-gnu";
+
+    fn x86_layout() -> &'static str {
+        crate::arch::base_for_arch("x86_64").unwrap().1
+    }
+
+    /// A task's block: a `getelementptr` one past a null pointer gives the size of its struct.
+    /// On x86-64 the struct is 80 bytes. LLVM's default layout aligns an `i64` to 4 and gives 72.
+    const TASK_BLOCK_SIZE: &str = r#"module {
+  llvm.func @size() -> i64 {
+    %0 = llvm.mlir.zero : !llvm.ptr
+    %1 = llvm.getelementptr %0[1] : (!llvm.ptr) -> !llvm.ptr, !llvm.struct<(ptr, i64, struct<(ptr, ptr, i64, struct<(ptr, i32, i32)>)>, struct<(i1, i64, i32)>)>
+    %2 = llvm.ptrtoint %1 : !llvm.ptr to i64
+    llvm.return %2 : i64
+  }
+}
+"#;
+
+    /// The LLVM IR that `mlir-translate` makes from `mlir`.
+    fn translate(mlir: &str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("input.mlir");
+        std::fs::write(&path, mlir).unwrap();
+        let out = Command::new("mlir-translate")
+            .arg("--mlir-to-llvmir")
+            .arg(&path)
+            .output()
+            .expect("mlir-translate did not start");
+        assert!(
+            out.status.success(),
+            "mlir-translate failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// The data layouts that `arch::base_for_arch` pins are the ones that LLVM gives each triple.
+    #[test]
+    fn target_data_layout_is_the_layout_llvm_gives_the_triple() {
+        for arch in ["x86_64", "aarch64", "riscv64"] {
+            let (triple, layout, _, _) = crate::arch::base_for_arch(arch).unwrap();
+            assert_eq!(
+                target_data_layout("opt", triple).as_deref(),
+                Ok(layout),
+                "{triple}"
+            );
+        }
+    }
+
+    /// The machine that runs the tests gets a data layout. On Linux, it is the one Vx pins.
+    #[test]
+    fn target_data_layout_answers_the_host_triple() {
+        let triple = host_target_triple().unwrap();
+        let layout = target_data_layout("opt", &triple).unwrap();
+        if cfg!(target_os = "linux") {
+            let pinned = crate::arch::base_for_arch(std::env::consts::ARCH)
+                .unwrap()
+                .1;
+            assert_eq!(layout, pinned, "{triple}");
+        }
+    }
+
+    #[test]
+    fn target_data_layout_refuses_a_triple_llvm_does_not_know() {
+        let err = target_data_layout("opt", "nonsense-unknown-linux-gnu").unwrap_err();
+        assert!(err.contains("nonsense-unknown-linux-gnu"), "{err}");
+    }
+
+    /// This is the size that `malloc` gets for a task that takes `{ bool, i64, i32 }`.
+    #[test]
+    fn with_the_target_a_struct_with_padding_gets_its_x86_64_size() {
+        assert!(
+            translate(TASK_BLOCK_SIZE).contains("ret i64 72"),
+            "without a data layout, LLVM no longer gives the size that caused the bug"
+        );
+        let stamped = stamp_mlir_target(TASK_BLOCK_SIZE, X86_TRIPLE, x86_layout()).unwrap();
+        let ir = translate(&stamped);
+        assert!(ir.contains("ret i64 80"), "{ir}");
+        assert!(
+            ir.contains(&format!("target datalayout = \"{}\"", x86_layout())),
+            "{ir}"
+        );
+        assert!(
+            ir.contains(&format!("target triple = \"{X86_TRIPLE}\"")),
+            "{ir}"
+        );
+    }
+
+    /// The module attributes of Vx stay, and a target that the module names already is replaced.
+    #[test]
+    fn stamp_mlir_target_keeps_other_attributes_and_replaces_an_old_target() {
+        let src = r#"module attributes {llvm.data_layout = "e", llvm.target_triple = "riscv64-unknown-linux-gnu", vx.drops, vx.source = "main.vx"} {
+}
+"#;
+        let out = stamp_mlir_target(src, X86_TRIPLE, x86_layout()).unwrap();
+        assert!(out.contains("vx.drops"), "{out}");
+        assert!(out.contains("vx.source = \"main.vx\""), "{out}");
+        assert_eq!(out.matches("llvm.target_triple").count(), 1, "{out}");
+        assert_eq!(out.matches("llvm.data_layout").count(), 1, "{out}");
+        assert!(
+            out.contains(&format!("llvm.target_triple = \"{X86_TRIPLE}\"")),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!("llvm.data_layout = \"{}\"", x86_layout())),
+            "{out}"
+        );
+    }
+
+    /// `mlir-translate` makes DWARF from the source locations, so they must stay in the text.
+    #[test]
+    fn stamp_mlir_target_keeps_source_locations() {
+        let src = r#"module {
+  llvm.func @zero() -> i64 {
+    %0 = llvm.mlir.constant(0 : i64) : i64 loc("prog.vx":3:5)
+    llvm.return %0 : i64
+  }
+}
+"#;
+        let out = stamp_mlir_target(src, X86_TRIPLE, x86_layout()).unwrap();
+        assert!(out.contains("\"prog.vx\":3:5"), "{out}");
+    }
+
+    #[test]
+    fn stamp_mlir_target_reports_text_that_is_not_mlir() {
+        let err = stamp_mlir_target("module {", X86_TRIPLE, x86_layout()).unwrap_err();
+        assert!(err.contains("could not parse the MLIR module"), "{err}");
     }
 }
