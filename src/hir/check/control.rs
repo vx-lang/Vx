@@ -2390,6 +2390,7 @@ impl<'a> TypeChecker<'a> {
 
                 *expr = Expr::StructInit(StructInitExpr {
                     name: struct_name.clone().into(),
+                    type_args: Vec::new(),
                     fields,
                     type_id: None,
                     made_by_the_compiler: true,

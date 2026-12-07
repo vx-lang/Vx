@@ -1868,44 +1868,25 @@ impl<'c> LowerToMelior<'c> for StructInitExpr {
     ) -> Self::Output {
         let StructInitExpr {
             name,
+            type_args,
             fields,
             type_id: _,
             made_by_the_compiler: _,
             span: _,
         } = self;
-        let base_name = name.split('<').next().unwrap_or(name).to_string();
         let struct_decl = gen
             .structs
-            .get(base_name.as_str())
+            .get(name.as_ref())
             .unwrap_or_else(|| {
                 panic!(
                     "Struct {} not found in gen.structs! Available: {:?}",
-                    base_name,
+                    name,
                     gen.structs.keys().collect::<Vec<_>>()
                 )
             })
             .clone();
-
-        let mut mapping = std::collections::HashMap::new();
-        let struct_ty = if name.contains('<') && name.ends_with('>') {
-            let inner_ty_str = &name[name.find('<').unwrap() + 1..name.len() - 1];
-            let mut inner_tys = Vec::new();
-            for ty_arg in crate::syntax::split_type_args(inner_ty_str) {
-                inner_tys.push(crate::codegen::lower::parse_type_arg(ty_arg));
-            }
-            for (i, param) in struct_decl.generics.iter().enumerate() {
-                if i < inner_tys.len() {
-                    mapping.insert(param.name().into(), inner_tys[i].clone());
-                }
-            }
-
-            gen.lower_type(&syntax::Type::GenericInstance(
-                Box::new(syntax::Type::Struct(base_name.clone().into(), None)),
-                inner_tys,
-            ))?
-        } else {
-            gen.lower_type(&syntax::Type::Struct(name.clone(), None))?
-        };
+        let mapping = super::stmt::generic_arg_mapping(type_args, &struct_decl.generics);
+        let struct_ty = gen.lower_type(&self.ty())?;
 
         let undef_op = OperationBuilder::new("llvm.mlir.undef", gen.loc())
             .add_results(&[struct_ty])
