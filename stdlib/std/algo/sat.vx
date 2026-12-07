@@ -61,6 +61,11 @@ const NONE : i32 = -1;
 // Learned clauses with an LBD this low stay. Higher LBDs above 64 count as 64.
 const KEEP_LBD : i32 = 2;
 const MAX_LBD : i32 = 64;
+// Limits of the simplification: the longest clause that subsumption checks, the most clauses of
+// a variable that elimination removes, and the longest resolvent that it adds.
+const SUBSUME_SIZE_LIMIT : i32 = 100;
+const ELIM_OCC_LIMIT : i32 = 100;
+const ELIM_CLAUSE_LIMIT : i32 = 20;
 
 // Appends the decimal digits of `v` to `out`, after a `-` when `v` is negative.
 fn push_decimal(out : &mut Vec<u8>, v : i64) -> void {
@@ -162,6 +167,33 @@ struct Solver {
   // a variable got a value.
   theory : Vec<bool>,
   theory_values : i64,
+  // Whether the first search simplifies the clauses, and whether a simplification ran.
+  simplify_on : bool,
+  simplified : bool,
+  // For each variable: whether the simplification eliminated it, and where its removed clauses
+  // start and end in `elim_clauses`.
+  eliminated : Vec<bool>,
+  elim_begin : Vec<i32>,
+  elim_end : Vec<i32>,
+  // The eliminated variables, in the order of their elimination.
+  elim_order : Vec<i32>,
+  // The clauses that eliminations removed. Each is its size, its id, and its literals, with the
+  // literal of the eliminated variable first.
+  elim_clauses : Vec<i32>,
+  // Counts of the simplification.
+  num_elim : i64,
+  num_subsumed : i64,
+  num_strengthened : i64,
+  // Only during a simplification: for each literal, the clauses that contain it, the clauses to
+  // check for subsumption, the variables whose clauses changed, the next literal of the trail to
+  // apply to the clauses, the work that is left, and the literals of the last resolvent.
+  occs : Vec<Vec<i32>>,
+  sub_queue : Vec<i32>,
+  touched : Vec<bool>,
+  touched_vars : Vec<i32>,
+  simp_head : i32,
+  simp_budget : i64,
+  res_lits : Vec<i32>,
 }
 
 impl Solver {
@@ -213,7 +245,24 @@ impl Solver {
       stopped_at : 0i64,
       pending : NONE,
       theory : Vec<bool>::new(),
-      theory_values : 0i64
+      theory_values : 0i64,
+      simplify_on : true,
+      simplified : false,
+      eliminated : Vec<bool>::new(),
+      elim_begin : Vec<i32>::new(),
+      elim_end : Vec<i32>::new(),
+      elim_order : Vec<i32>::new(),
+      elim_clauses : Vec<i32>::new(),
+      num_elim : 0i64,
+      num_subsumed : 0i64,
+      num_strengthened : 0i64,
+      occs : Vec<Vec<i32>>::new(),
+      sub_queue : Vec<i32>::new(),
+      touched : Vec<bool>::new(),
+      touched_vars : Vec<i32>::new(),
+      simp_head : 0,
+      simp_budget : 0i64,
+      res_lits : Vec<i32>::new()
     };
   }
 
@@ -234,6 +283,9 @@ impl Solver {
     self.heap_index.push(-1);
     self.model.push(UNSET);
     self.theory.push(false);
+    self.eliminated.push(false);
+    self.elim_begin.push(0);
+    self.elim_end.push(0);
     // A list that `reset` emptied stays, with its memory.
     let l = self.values.len() - 2;
     if self.watches.len() <= l {
@@ -262,11 +314,7 @@ impl Solver {
     if !self.ok {
       return;
     }
-    self.stamp += 1i64;
-    let mark = self.stamp;
-    let mut clause = Vec<i32>::new();
-    // The literals left out because they are false at level 0. A proof cites their unit clauses.
-    let mut dropped = Vec<i32>::new();
+    let mut raw = Vec<i32>::new();
     for i in 0..lits.len() {
       let x = lits.get(i);
       if x == 0 {
@@ -280,7 +328,26 @@ impl Solver {
       while self.num_vars() < v {
         let _added = self.new_var();
       }
-      let l = to_lit(x);
+      // A clause on an eliminated variable brings back the clauses that its elimination removed.
+      self.restore(v - 1);
+      raw.push(to_lit(x));
+    }
+    self.insert_clause(&raw, id);
+  }
+
+  // Adds the clause `lits` with the id `id` at level 0. Its variables exist, and none is
+  // eliminated.
+  fn insert_clause(self : &mut Solver, lits : &Vec<i32>, id : i32) -> void {
+    if !self.ok {
+      return;
+    }
+    self.stamp += 1i64;
+    let mark = self.stamp;
+    let mut clause = Vec<i32>::new();
+    // The literals left out because they are false at level 0. A proof cites their unit clauses.
+    let mut dropped = Vec<i32>::new();
+    for i in 0..lits.len() {
+      let l = lits.get(i);
       // A clause with a true literal, or with a literal and its negation, always holds.
       if self.values.get(l) == TRUE || self.lit_stamp.get(negate(l)) == mark {
         return;
@@ -542,6 +609,16 @@ impl Solver {
     self.pending = NONE;
     self.theory.clear();
     self.theory_values = 0i64;
+    self.simplify_on = true;
+    self.simplified = false;
+    self.eliminated.clear();
+    self.elim_begin.clear();
+    self.elim_end.clear();
+    self.elim_order.clear();
+    self.elim_clauses.clear();
+    self.num_elim = 0i64;
+    self.num_subsumed = 0i64;
+    self.num_strengthened = 0i64;
   }
 
   /// The most steps that one `solve` may take before it answers `Unknown`, or -1 for no limit.
@@ -583,12 +660,57 @@ impl Solver {
   /// Makes `search` stop when variable `v` gets a value. Without such variables, it stops only
   /// when each variable has a value.
   pub fn watch_value(self : &mut Solver, v : i32) -> void {
+    if self.eliminated.get(v - 1) {
+      self.cancel_until(0);
+      self.restore(v - 1);
+    }
     self.theory.set(v - 1, true);
+  }
+
+  /// Whether the first search simplifies the clauses before it starts. On by default. See
+  /// `simplify`.
+  pub fn set_simplify(self : &mut Solver, enabled : bool) -> void {
+    self.simplify_on = enabled;
+  }
+
+  /// Simplifies the clauses now, as SatELite does, instead of at the start of the first search.
+  /// It removes each clause that contains all the literals of another clause. It removes a
+  /// literal from a clause when a resolvent of the clause has all its other literals. It
+  /// eliminates a variable by resolution when that does not add clauses. It eliminates no
+  /// variable of `watch_value`. After `Sat`, `value` gives each eliminated variable a value that
+  /// makes its removed clauses hold. A clause that `add_clause` adds later on an eliminated
+  /// variable brings its removed clauses back. A second call does nothing.
+  pub fn simplify(self : &mut Solver) -> void {
+    if self.simplified {
+      return;
+    }
+    self.simplified = true;
+    if self.ok && self.trail_lim.len() == 0 {
+      self.simplify_now();
+    }
+  }
+
+  /// The number of variables that the simplification eliminated and no later clause brought back.
+  pub fn num_eliminated(self : &Solver) -> i64 {
+    return self.num_elim;
+  }
+
+  /// The number of clauses that the simplification removed because another clause subsumed them.
+  pub fn num_subsumed(self : &Solver) -> i64 {
+    return self.num_subsumed;
+  }
+
+  /// The number of literals that the simplification removed by self-subsuming resolution.
+  pub fn num_strengthened(self : &Solver) -> i64 {
+    return self.num_strengthened;
   }
 
   /// Starts a search that `search` makes in parts. Between the parts, the caller can read the
   /// values with `current` and add clauses with `add_clause_now`.
   pub fn start_search(self : &mut Solver) -> void {
+    if self.simplify_on {
+      self.simplify();
+    }
     self.restarts = 0;
     self.until_restart = 100i64 * luby(0);
     self.next_reduce = self.conflicts + 2000i64;
@@ -656,6 +778,7 @@ impl Solver {
           let value = self.values.get(2 * v);
           self.model.set(v, value);
         }
+        self.extend_model();
         return Stop::Full;
       }
       let start = self.trail.len();
@@ -698,6 +821,19 @@ impl Solver {
   /// literal its value. When they make each literal false, the search goes back to the highest
   /// level of the clause, and the next `search` starts from this conflict.
   pub fn add_clause_now(self : &mut Solver, lits : &Vec<i32>) -> void {
+    // A clause on an eliminated variable needs level 0, where `add_clause` brings the removed
+    // clauses back.
+    for i in 0..lits.len() {
+      let x = lits.get(i);
+      let v = if x > 0 {
+        x
+      } else {
+        -x
+      };
+      if v >= 1 && v <= self.num_vars() && self.eliminated.get(v - 1) {
+        self.cancel_until(0);
+      }
+    }
     if self.trail_lim.len() == 0 {
       self.add_clause(lits);
       return;
@@ -1258,7 +1394,7 @@ impl Solver {
   fn pick_branch(self : &mut Solver) -> i32 {
     while self.heap.len() > 0 {
       let v = self.heap_pop();
-      if self.values.get(2 * v) == UNSET {
+      if self.values.get(2 * v) == UNSET && !self.eliminated.get(v) {
         if self.phase.get(v) == TRUE {
           return 2 * v;
         }
@@ -1354,6 +1490,536 @@ impl Solver {
     }
     self.heap.set(i, v);
     self.heap_index.set(v, i);
+  }
+
+  // The simplification of `simplify`, as in SatELite (Eén and Biere, 2005). It works on lists of
+  // the clauses of each literal instead of the watches, and rebuilds the watches at its end.
+  fn simplify_now(self : &mut Solver) -> void {
+    let nv = self.num_vars();
+    // A value of level 0 needs no reason: the analysis skips it, and a proof cites its unit
+    // clause. Learned clauses go, because they can name a variable that an elimination removes.
+    for i in 0..self.trail.len() {
+      self.reason.set(var_of(self.trail.get(i)), NONE);
+    }
+    for i in 0..self.learnts.len() {
+      self.remove_clause(self.learnts.get(i));
+    }
+    self.learnts.clear();
+    while self.occs.len() < 2 * nv {
+      self.occs.push(Vec<i32>::new());
+    }
+    for _v in 0..nv {
+      self.touched.push(false);
+    }
+    self.simp_budget = 10i64 * i64::from(self.arena.len()) + 1000000i64;
+    // Each clause with a true literal goes, and each false literal leaves its clause. The other
+    // clauses go to the lists.
+    self.simp_head = self.trail.len();
+    let end = self.arena.len();
+    let mut c = 0;
+    while c < end && self.ok {
+      let size = self.arena.get(c);
+      if !self.is_deleted(c) {
+        self.rewrite(c, NONE, NONE);
+      }
+      c += HEADER + size;
+    }
+    self.apply_units();
+    let mut round = 0;
+    while self.ok && round < 8 && self.simp_budget > 0i64 {
+      self.subsume_queued();
+      if !self.ok || !self.eliminate_round() {
+        break;
+      }
+      round += 1;
+    }
+    if self.ok {
+      self.subsume_queued();
+    }
+    self.occs = Vec<Vec<i32>>::new();
+    self.sub_queue.clear();
+    self.touched.clear();
+    self.touched_vars.clear();
+    if self.ok {
+      self.collect();
+    }
+  }
+
+  // Replaces clause `c` with a new clause of its literals but `drop` and the literals that are
+  // false at level 0, or removes `c` when a literal is true. In a proof, the new clause follows
+  // from the unit clauses of the false literals, then clause `first` when it is not NONE, then
+  // `c`. A clause of one literal gives that literal its value at level 0.
+  fn rewrite(self : &mut Solver, c : i32, drop : i32, first : i32) -> void {
+    let size = self.arena.get(c);
+    let mut lits = Vec<i32>::new();
+    let mut hints = Vec<i32>::new();
+    self.stamp += 1i64;
+    let mark = self.stamp;
+    let mut dropped = false;
+    for k in 0..size {
+      let l = self.arena.get(c + HEADER + k);
+      if l == drop {
+        dropped = true;
+        continue;
+      }
+      let x = self.values.get(l);
+      if x == TRUE {
+        self.remove_clause(c);
+        return;
+      }
+      if x == FALSE {
+        if self.proof_on {
+          self.add_unit_hint(var_of(l), &mut hints, mark);
+        }
+        continue;
+      }
+      lits.push(l);
+    }
+    if drop != NONE {
+      if !dropped {
+        panic("Solver::rewrite: the clause lacks the literal to remove. This is a bug in std::algo::sat.");
+      }
+      self.num_strengthened += 1i64;
+    }
+    if lits.len() == size {
+      // Nothing to remove: the clause goes to the lists as it is.
+      self.add_occs(c);
+      return;
+    }
+    let mut id = 0;
+    if self.proof_on {
+      if first != NONE {
+        hints.push(self.arena.get(first + 3));
+      }
+      hints.push(self.arena.get(c + 3));
+      id = self.add_step(&lits, &hints);
+    }
+    self.remove_clause(c);
+    if lits.len() == 0 {
+      self.ok = false;
+      return;
+    }
+    if lits.len() == 1 {
+      self.add_unit(lits.get(0), id);
+      return;
+    }
+    let d = self.alloc(&lits, false, 0, id);
+    self.add_occs(d);
+  }
+
+  // Gives literal `l` the value true at level 0, because of the unit clause with the id `id`.
+  fn add_unit(self : &mut Solver, l : i32, id : i32) -> void {
+    let x = self.values.get(l);
+    if x == TRUE {
+      return;
+    }
+    if x == FALSE {
+      if self.proof_on {
+        let mut hints = Vec<i32>::new();
+        hints.push(self.unit_id.get(var_of(l)));
+        hints.push(id);
+        let empty = Vec<i32>::new();
+        let _id = self.add_step(&empty, &hints);
+      }
+      self.ok = false;
+      return;
+    }
+    self.enqueue(l, NONE, id);
+  }
+
+  // Applies each value of the trail from `simp_head` to the clauses in the lists: a clause with
+  // the true literal goes, and a clause with the false literal loses it.
+  fn apply_units(self : &mut Solver) -> void {
+    while self.ok && self.simp_head < self.trail.len() {
+      let x = self.trail.get(self.simp_head);
+      self.simp_head += 1;
+      for i in 0..self.occs[x].len() {
+        let c = self.occs[x].get(i);
+        if !self.is_deleted(c) {
+          self.remove_clause(c);
+        }
+      }
+      let nx = negate(x);
+      let n = self.occs[nx].len();
+      let mut i = 0;
+      while i < n && self.ok {
+        let c = self.occs[nx].get(i);
+        if !self.is_deleted(c) {
+          self.rewrite(c, NONE, NONE);
+        }
+        i += 1;
+      }
+      self.occs[x].clear();
+      self.occs[nx].clear();
+    }
+  }
+
+  // Marks clause `c` deleted, and its variables as changed.
+  fn remove_clause(self : &mut Solver, c : i32) -> void {
+    let flags = self.arena.get(c + 1) | DELETED;
+    self.arena.set(c + 1, flags);
+    let size = self.arena.get(c);
+    self.wasted += HEADER + size;
+    if self.touched.len() > 0 {
+      for k in 0..size {
+        self.touch(var_of(self.arena.get(c + HEADER + k)));
+      }
+    }
+  }
+
+  fn touch(self : &mut Solver, v : i32) -> void {
+    if !self.touched.get(v) {
+      self.touched.set(v, true);
+      self.touched_vars.push(v);
+    }
+  }
+
+  // Puts clause `c` in the list of each of its literals and in the queue of subsumption. Its LBD
+  // word holds its signature: bit `v % 32` for each variable `v`, so that a clause whose signature
+  // has a bit that another's lacks cannot be in that clause.
+  fn add_occs(self : &mut Solver, c : i32) -> void {
+    let size = self.arena.get(c);
+    let mut sig = 0;
+    for k in 0..size {
+      let l = self.arena.get(c + HEADER + k);
+      sig = sig | (1 << (var_of(l) & 31));
+      self.occs[l].push(c);
+      self.touch(var_of(l));
+    }
+    self.arena.set(c + 2, sig);
+    self.sub_queue.push(c);
+  }
+
+  // Whether clause `c` is in clause `d`: -1 when each literal of `c` is in `d`, the literal `l`
+  // of `c` when only `l` is missing and its negation is in `d`, and -2 for neither.
+  fn subset(self : &mut Solver, c : i32, d : i32) -> i32 {
+    self.stamp += 1i64;
+    let mark = self.stamp;
+    let dn = self.arena.get(d);
+    for k in 0..dn {
+      self.lit_stamp.set(self.arena.get(d + HEADER + k), mark);
+    }
+    let cn = self.arena.get(c);
+    self.simp_budget -= i64::from(cn + dn);
+    let mut flip = -1;
+    for k in 0..cn {
+      let l = self.arena.get(c + HEADER + k);
+      if self.lit_stamp.get(l) == mark {
+        continue;
+      }
+      if flip == -1 && self.lit_stamp.get(negate(l)) == mark {
+        flip = l;
+        continue;
+      }
+      return -2;
+    }
+    return flip;
+  }
+
+  // Checks each clause of the queue against the clauses of its variable with the fewest clauses.
+  // A clause that contains it goes. A clause that contains it with one literal negated loses
+  // that literal, because the resolvent of the two is the clause without it.
+  fn subsume_queued(self : &mut Solver) -> void {
+    let mut q = 0;
+    while q < self.sub_queue.len() && self.ok && self.simp_budget > 0i64 {
+      let c = self.sub_queue.get(q);
+      q += 1;
+      let cn = self.arena.get(c);
+      if self.is_deleted(c) || cn > SUBSUME_SIZE_LIMIT {
+        continue;
+      }
+      let mut best = self.arena.get(c + HEADER);
+      let mut best_count = self.occs[best].len() + self.occs[negate(best)].len();
+      for k in 1..cn {
+        let l = self.arena.get(c + HEADER + k);
+        let count = self.occs[l].len() + self.occs[negate(l)].len();
+        if count < best_count {
+          best = l;
+          best_count = count;
+        }
+      }
+      let sig = self.arena.get(c + 2);
+      for side in 0..2 {
+        let l = if side == 0 {
+          best
+        } else {
+          negate(best)
+        };
+        let n = self.occs[l].len();
+        let mut i = 0;
+        while i < n && self.ok && !self.is_deleted(c) {
+          let d = self.occs[l].get(i);
+          i += 1;
+          if d == c || self.is_deleted(d) || self.arena.get(d) < cn {
+            continue;
+          }
+          if (sig & self.arena.get(d + 2)) != sig {
+            continue;
+          }
+          let found = self.subset(c, d);
+          if found == -1 {
+            self.remove_clause(d);
+            self.num_subsumed += 1i64;
+          } else if found >= 0 {
+            self.rewrite(d, negate(found), c);
+            self.apply_units();
+          }
+        }
+      }
+    }
+    self.sub_queue.clear();
+  }
+
+  // Tries to eliminate each variable whose clauses changed, those with fewer clauses first.
+  // Returns whether it eliminated one.
+  fn eliminate_round(self : &mut Solver) -> bool {
+    let candidates = replace(&mut self.touched_vars, Vec<i32>::new());
+    let mut buckets = Vec<Vec<i32>>::new();
+    for _b in 0..(ELIM_OCC_LIMIT + 2) {
+      buckets.push(Vec<i32>::new());
+    }
+    for i in 0..candidates.len() {
+      let v = candidates.get(i);
+      self.touched.set(v, false);
+      let mut count = self.occs[2 * v].len() + self.occs[2 * v + 1].len();
+      if count > ELIM_OCC_LIMIT {
+        count = ELIM_OCC_LIMIT + 1;
+      }
+      buckets[count].push(v);
+    }
+    let mut any = false;
+    for b in 0..buckets.len() {
+      for i in 0..buckets[b].len() {
+        if !self.ok || self.simp_budget <= 0i64 {
+          return any;
+        }
+        if self.try_eliminate(buckets[b].get(i)) {
+          any = true;
+        }
+      }
+    }
+    return any;
+  }
+
+  // The clauses of the list of literal `l` that are not deleted. The list keeps only them.
+  fn live_occs(self : &mut Solver, l : i32) -> Vec<i32> {
+    let mut live = Vec<i32>::new();
+    for i in 0..self.occs[l].len() {
+      let c = self.occs[l].get(i);
+      if !self.is_deleted(c) {
+        live.push(c);
+      }
+    }
+    self.occs[l].clear();
+    for i in 0..live.len() {
+      self.occs[l].push(live.get(i));
+    }
+    return live;
+  }
+
+  // The resolvent of clause `a`, which contains variable `v`, and clause `b`, which contains its
+  // negation, in `res_lits`. Returns its size, or -1 when it has a literal and its negation.
+  fn resolve(self : &mut Solver, a : i32, b : i32, v : i32) -> i32 {
+    self.res_lits.clear();
+    self.stamp += 1i64;
+    let mark = self.stamp;
+    let an = self.arena.get(a);
+    for k in 0..an {
+      let l = self.arena.get(a + HEADER + k);
+      if var_of(l) != v {
+        self.lit_stamp.set(l, mark);
+        self.res_lits.push(l);
+      }
+    }
+    let bn = self.arena.get(b);
+    self.simp_budget -= i64::from(an + bn);
+    for k in 0..bn {
+      let l = self.arena.get(b + HEADER + k);
+      if var_of(l) == v {
+        continue;
+      }
+      if self.lit_stamp.get(negate(l)) == mark {
+        return -1;
+      }
+      if self.lit_stamp.get(l) != mark {
+        self.res_lits.push(l);
+      }
+    }
+    return self.res_lits.len();
+  }
+
+  // Eliminates variable `v` when the resolvents of its clauses are no more than its clauses, and
+  // each has at most ELIM_CLAUSE_LIMIT literals. The resolvents replace the clauses, which stay in
+  // `elim_clauses` for the model and for `restore`. Returns whether it eliminated `v`.
+  fn try_eliminate(self : &mut Solver, v : i32) -> bool {
+    if self.theory.get(v) || self.eliminated.get(v) || self.values.get(2 * v) != UNSET {
+      return false;
+    }
+    let p = 2 * v;
+    let n = p + 1;
+    let pos = self.live_occs(p);
+    let neg = self.live_occs(n);
+    let total = pos.len() + neg.len();
+    if total == 0 {
+      return false;
+    }
+    if pos.len() > 0 && neg.len() > 0 {
+      if total > ELIM_OCC_LIMIT {
+        return false;
+      }
+      let mut count = 0;
+      for i in 0..pos.len() {
+        for j in 0..neg.len() {
+          let size = self.resolve(pos.get(i), neg.get(j), v);
+          if size >= 0 {
+            count += 1;
+            if count > total || size > ELIM_CLAUSE_LIMIT {
+              return false;
+            }
+          }
+        }
+      }
+    }
+    self.eliminated.set(v, true);
+    self.elim_order.push(v);
+    self.elim_begin.set(v, self.elim_clauses.len());
+    for i in 0..pos.len() {
+      self.keep_removed(pos.get(i), p);
+    }
+    for i in 0..neg.len() {
+      self.keep_removed(neg.get(i), n);
+    }
+    self.elim_end.set(v, self.elim_clauses.len());
+    let mut units = Vec<i32>::new();
+    let mut unit_ids = Vec<i32>::new();
+    for i in 0..pos.len() {
+      for j in 0..neg.len() {
+        let a = pos.get(i);
+        let b = neg.get(j);
+        if self.resolve(a, b, v) < 0 {
+          continue;
+        }
+        let lits = replace(&mut self.res_lits, Vec<i32>::new());
+        let mut id = 0;
+        if self.proof_on {
+          let mut hints = Vec<i32>::new();
+          hints.push(self.arena.get(a + 3));
+          hints.push(self.arena.get(b + 3));
+          id = self.add_step(&lits, &hints);
+        }
+        if lits.len() == 1 {
+          units.push(lits.get(0));
+          unit_ids.push(id);
+        } else {
+          let d = self.alloc(&lits, false, 0, id);
+          self.add_occs(d);
+        }
+      }
+    }
+    for i in 0..pos.len() {
+      self.remove_clause(pos.get(i));
+    }
+    for i in 0..neg.len() {
+      self.remove_clause(neg.get(i));
+    }
+    self.occs[p].clear();
+    self.occs[n].clear();
+    self.num_elim += 1i64;
+    for i in 0..units.len() {
+      self.add_unit(units.get(i), unit_ids.get(i));
+    }
+    self.apply_units();
+    return true;
+  }
+
+  // Appends clause `c` to `elim_clauses`: its size, its id, the literal `pivot`, and its other
+  // literals.
+  fn keep_removed(self : &mut Solver, c : i32, pivot : i32) -> void {
+    let size = self.arena.get(c);
+    self.elim_clauses.push(size);
+    self.elim_clauses.push(self.arena.get(c + 3));
+    self.elim_clauses.push(pivot);
+    for k in 0..size {
+      let l = self.arena.get(c + HEADER + k);
+      if l != pivot {
+        self.elim_clauses.push(l);
+      }
+    }
+  }
+
+  // Gives each eliminated variable a value in `model`, the last eliminated first. A removed clause
+  // whose other literals are all false makes its first literal true. A variable that no clause
+  // decides is false.
+  fn extend_model(self : &mut Solver) -> void {
+    let mut k = self.elim_order.len() - 1;
+    while k >= 0 {
+      let v = self.elim_order.get(k);
+      k -= 1;
+      if !self.eliminated.get(v) {
+        continue;
+      }
+      let mut at = self.elim_begin.get(v);
+      let end = self.elim_end.get(v);
+      while at < end {
+        let size = self.elim_clauses.get(at);
+        let first = at + 2;
+        let mut others_false = true;
+        for j in 1..size {
+          if self.model_lit(self.elim_clauses.get(first + j)) != FALSE {
+            others_false = false;
+            break;
+          }
+        }
+        if others_false {
+          let pivot = self.elim_clauses.get(first);
+          self.model.set(v, if (pivot & 1) == 0 {
+            TRUE
+          } else {
+            FALSE
+          });
+        }
+        at = first + size;
+      }
+      if self.model.get(v) == UNSET {
+        self.model.set(v, FALSE);
+      }
+    }
+  }
+
+  // The value of literal `l` in `model`.
+  fn model_lit(self : &Solver, l : i32) -> i8 {
+    let x = self.model.get(var_of(l));
+    if (l & 1) == 0 || x == UNSET {
+      return x;
+    }
+    return -x;
+  }
+
+  // Brings back the clauses that the elimination of variable `v` removed, with their ids, when
+  // `v` is eliminated. Their eliminated variables come back first.
+  fn restore(self : &mut Solver, v : i32) -> void {
+    if !self.eliminated.get(v) {
+      return;
+    }
+    self.eliminated.set(v, false);
+    self.num_elim -= 1i64;
+    if self.heap_index.get(v) < 0 {
+      self.heap_insert(v);
+    }
+    let mut at = self.elim_begin.get(v);
+    let end = self.elim_end.get(v);
+    while at < end {
+      let size = self.elim_clauses.get(at);
+      let id = self.elim_clauses.get(at + 1);
+      let mut lits = Vec<i32>::new();
+      for j in 0..size {
+        let l = self.elim_clauses.get(at + 2 + j);
+        self.restore(var_of(l));
+        lits.push(l);
+      }
+      self.insert_clause(&lits, id);
+      at += 2 + size;
+    }
   }
 
   // Whether clause `c` is deleted.
