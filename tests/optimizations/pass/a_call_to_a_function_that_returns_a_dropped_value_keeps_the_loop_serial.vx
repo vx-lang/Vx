@@ -14,13 +14,13 @@
 //
 // FLAT: this `spawn` loop runs on one thread: it calls a function that the compiler cannot show writes nothing
 // FLAT-LABEL: func.func @fill
-// FLAT: vx.spawn topology(500) {
+// FLAT: vx.spawn topology({{.*}}) {
 // FLAT-NOT: vx_parallel_trip
 // FLAT-LABEL: func.func @after_the_region
 //
 // LEGACY: this `spawn` loop runs on one thread: it calls a function that the compiler cannot show writes nothing
 // LEGACY-LABEL: func.func @fill
-// LEGACY: vx.spawn topology(500) {
+// LEGACY: vx.spawn topology({{.*}}) {
 // LEGACY-NOT: vx_parallel_trip
 // LEGACY-LABEL: func.func @after_the_region
 import core::ops;

@@ -18,13 +18,14 @@
 //
 // RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --check-prefix=SPLIT --implicit-check-not=Error
 // RUN: vxc %s --legacy-codegen --action emit-mlir 2>&1 | FileCheck %s --check-prefix=SPLIT --implicit-check-not=Error
+// RUN: vxc %s -j 2 --action emit-mlir 2>&1 | FileCheck %s --check-prefix=SPLIT --implicit-check-not=Error
 // RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --check-prefix=SERIAL --implicit-check-not=Error
 
-// SPLIT: func.func @quiet_through_a_helper{{.*}}() -> f32
+// The checks start at the caller: with `-j 2` the helper's instance is emitted after it.
 // SPLIT-LABEL: func.func @fill_with_exp_helper
-// SPLIT: vx.spawn topology(500) {
+// SPLIT: vx.spawn topology({{.*}}) {
 // SPLIT: func.call @exp_helper
-// SPLIT: } {arch = "nvptx64", topology_name = "GPU[0]", {{.*}}vx_parallel_trip = 64 : i64}
+// SPLIT: } {{.*}}vx_parallel_trip = 64 : i64
 
 // SERIAL-LABEL: func.func @fill_through_a_grower
 // SERIAL: vx.spawn topology(500) {

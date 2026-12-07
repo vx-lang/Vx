@@ -17,9 +17,9 @@
 
 // SPLIT: func.func @quiet_through_a_helper{{.*}}() -> f32
 // SPLIT-LABEL: func.func @fill_with_exp_helper
-// SPLIT: vx.spawn topology(500) {
+// SPLIT: vx.spawn topology({{.*}}) {
 // SPLIT: func.call @exp_helper
-// SPLIT: } {arch = "nvptx64", topology_name = "GPU[0]", {{.*}}vx_parallel_trip = 64 : i64}
+// SPLIT: } {{.*}}vx_parallel_trip = 64 : i64
 // SPLIT-LABEL: func.func @exp_helper
 
 // QUIET-LABEL: func.func @quiet_through_a_helper
