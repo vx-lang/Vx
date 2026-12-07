@@ -3138,7 +3138,7 @@ impl<'a> TypeChecker<'a> {
             }
             Expr::StructInit(si) => {
                 self.drops_scan_operands(si.fields.iter_mut().map(|(_, f)| f).collect(), scan);
-                Some(self.drops_struct_literal_type(&si.name))
+                Some(si.ty())
             }
             // The type of an enum value is not needed here: nothing after it moves out.
             Expr::EnumVariant(v) => {
@@ -3347,19 +3347,10 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn drops_frees_borrowed_temporary(&mut self, e: &Expr) -> bool {
         let ty = match e {
             Expr::FunctionCall(fc) => self.drops_return_type(&fc.name),
-            Expr::StructInit(si) => Some(self.drops_struct_literal_type(&si.name)),
+            Expr::StructInit(si) => Some(si.ty()),
             _ => None,
         };
         ty.is_some_and(|t| !matches!(t, Type::Tensor(..)) && !self.drops_glue(&t).is_empty())
-    }
-
-    /// The type of a struct literal whose name is `name`. The checker names a literal of a
-    /// generic struct `Pair<i64>`, and its type arguments decide the types of its fields.
-    fn drops_struct_literal_type(&self, name: &crate::symbol::Symbol) -> Type {
-        match self.parse_ty_str(name) {
-            instance @ Type::GenericInstance(..) => instance,
-            _ => Type::Struct(name.clone(), None),
-        }
     }
 
     /// The declared return type of the function `name`, once the checker has resolved it.

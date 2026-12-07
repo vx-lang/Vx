@@ -2728,7 +2728,7 @@ impl<'r> Lowerer<'r> {
             Expr::UnaryOp(u) => self.infer_expr_ty_in(&u.expr, locals),
             Expr::RelationalOp(_) => Some(LoweredTy::Scalar(ElementType::Bool)),
             Expr::LogicalOp(_) => Some(LoweredTy::Scalar(ElementType::Bool)),
-            Expr::StructInit(si) => self.lower_ty_synth(&Type::Struct(si.name.clone(), si.type_id)),
+            Expr::StructInit(si) => self.lower_ty_synth(&struct_literal_ty(si)),
             Expr::Topology(_) => Some(LoweredTy::Scalar(ElementType::I32)),
             Expr::AsCast(c) => Some(LoweredTy::Scalar(scalar_of(&c.target_ty)?)),
             Expr::FunctionCall(fc) => match crate::syntax::task_join_handle(e) {
@@ -3055,7 +3055,7 @@ impl<'r> Lowerer<'r> {
             }
             // A struct literal has its named type (`let adder = |x| ..` -> the generated
             // `Closure_N` struct), so a closure local passed to `.map` is recognized as a closure. (#242)
-            Expr::StructInit(si) => Some(Type::Struct(si.name.clone(), si.type_id)),
+            Expr::StructInit(si) => Some(struct_literal_ty(si)),
             Expr::UnsafeBlock(u) => self.infer_ast_tail_in(&u.stmts, u.ret.as_deref(), locals),
             Expr::ComptimeBlock(cb) => self.infer_ast_tail_in(&cb.stmts, cb.ret.as_deref(), locals),
             // The value of a `spawn` region is its tail.
@@ -6260,15 +6260,12 @@ impl<'r> Lowerer<'r> {
             None => match self.struct_gid_by_name(&si.name) {
                 Some(g) => g,
                 // A generic struct whose layout depends on its arguments: the base is a stub,
-                // and the name carries the instance's arguments, so its layout is synthesized.
-                None => {
-                    let (base, args) = parse_struct_instance(si.name.as_ref());
-                    self.struct_instance_layout_of(base.as_str(), &args).ok_or(
-                        Decline::TypeNotModelled {
-                            what: "a struct with no GID",
-                        },
-                    )?
-                }
+                // so the layout of the instance is synthesized from the literal's arguments.
+                None => self
+                    .struct_instance_layout_of(si.name.as_ref(), &si.type_args)
+                    .ok_or(Decline::TypeNotModelled {
+                        what: "a struct with no GID",
+                    })?,
             },
         };
         // Zero alignment marks an incomplete layout that this worker must resolve before construction.
@@ -9643,6 +9640,15 @@ fn deref_to_pointee(ty: &Type) -> &Type {
     match ty {
         Type::Borrow { inner, .. } | Type::Pointer(inner, ..) | Type::Ref(inner, ..) => inner,
         other => other,
+    }
+}
+
+/// The type of a struct literal, with the ID of the struct when the checker found one.
+fn struct_literal_ty(si: &crate::syntax::StructInitExpr) -> Type {
+    if si.type_args.is_empty() {
+        Type::Struct(si.name.clone(), si.type_id)
+    } else {
+        si.ty()
     }
 }
 

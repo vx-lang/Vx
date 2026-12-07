@@ -502,10 +502,10 @@ impl FreesWalk<'_> {
                 for (_, v) in &s.fields {
                     let (bits, _) = self.value(v);
                     self.stop(bits, v.span(), || {
-                        format!("it puts {} in a value of `{}`", shown(v), s.name)
+                        format!("it puts {} in a value of `{}`", shown(v), s.ty())
                     });
                 }
-                (0, Some(Type::Struct(s.name.clone(), None)))
+                (0, Some(s.ty()))
             }
             Expr::EnumVariant(v) => {
                 for p in v.payload.iter().flatten() {

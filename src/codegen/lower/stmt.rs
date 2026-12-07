@@ -570,19 +570,10 @@ fn struct_with_one_field_replaced(
     if !matches!(root, Expr::Identifier(_)) {
         return None;
     }
-    // `name` is the type as written, `Holder<i64>` for a generic struct. `base` is `Holder`.
     let ty = gen.infer_ast_type(place)?;
-    let base = match &ty {
-        syntax::Type::Struct(name, _) => name.as_ref().split('<').next()?.to_string(),
-        syntax::Type::GenericInstance(base, _) => match &**base {
-            syntax::Type::Struct(name, _) => name.to_string(),
-            _ => return None,
-        },
-        _ => return None,
-    };
-    let name: crate::symbol::Symbol = ty.to_string().into();
-    let decl = gen.structs.get(base.as_str())?;
-    if !decl.generics.is_empty() && !name.contains('<') {
+    let (name, args) = ty.nominal_with_args()?;
+    let decl = gen.structs.get(name)?;
+    if decl.generics.len() != args.len() {
         return None;
     }
     let fields = decl
@@ -602,11 +593,9 @@ fn struct_with_one_field_replaced(
             (field.clone(), value)
         })
         .collect();
-    Some(Expr::StructInit(syntax::StructInitExpr::new(
-        name,
-        fields,
-        place.span(),
-    )))
+    let mut literal = syntax::StructInitExpr::new(name.clone(), fields, place.span());
+    literal.type_args = args.to_vec();
+    Some(Expr::StructInit(literal))
 }
 
 /// The type argument of each generic parameter of a struct, `T -> i32` for `Vec<i32>`, so that a
