@@ -25,13 +25,31 @@ fn main() {
 
     let options = DriverOptions::parse();
 
+    // A compile without `-j` still runs parts of the compile on rayon's global pool, so its
+    // workers get the same stack as the compiler thread. These errors come from the system, for
+    // example from a low `ulimit -v`, so they are not compiler bugs.
+    let stack_mb = COMPILER_STACK_SIZE / (1024 * 1024);
+    if let Err(e) = rayon::ThreadPoolBuilder::new()
+        .stack_size(COMPILER_STACK_SIZE)
+        .build_global()
+    {
+        eprintln!("could not start the compiler threads with a stack of {stack_mb} MB: {e}");
+        process::exit(1);
+    }
+
     // The operating system sets the stack size of the main thread, so the compile runs on a
     // thread with a stack of COMPILER_STACK_SIZE.
-    let compile = thread::Builder::new()
+    let compile = match thread::Builder::new()
         .name("vxc".into())
         .stack_size(COMPILER_STACK_SIZE)
         .spawn(move || CompilerDriver::new(options).execute())
-        .expect("could not start the compiler thread");
+    {
+        Ok(compile) => compile,
+        Err(e) => {
+            eprintln!("could not start the compiler thread with a stack of {stack_mb} MB: {e}");
+            process::exit(1);
+        }
+    };
 
     match compile.join() {
         Ok(Ok(())) => {}
