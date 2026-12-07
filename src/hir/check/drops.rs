@@ -3161,6 +3161,10 @@ impl<'a> TypeChecker<'a> {
                 return self.drops_scan_temps(&mut r.rhs, false, scan);
             }
             Expr::UnaryOp(u) => return self.drops_scan_temps(&mut u.expr, false, scan),
+            // An `as` conversion reads its operand, like a unary operator. Walk into it so a
+            // temporary there, as in `make(1).n as f32`, is dropped after the statement
+            // (`edits.after`), as the `println!` comment below it says.
+            Expr::AsCast(c) => return self.drops_scan_temps(&mut c.expr, false, scan),
             Expr::Identifier(_) | Expr::Number(_) | Expr::StringLiteral(_) => return,
             // `print!` and `println!` only read what they print. So a value that a call gives
             // them, as in `println!("{}", make())`, is dropped after the statement, as the value
