@@ -1,0 +1,23 @@
+//===- a_macro_that_doubles_its_argument_at_each_call.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+//
+// Each call of `grow` calls `grow` again with its argument written twice, so the argument
+// doubles at each level. The compiler stops with an error when the macro calls of the file
+// write more than 1,000,000 tokens. That happens long before the calls nest 128 deep.
+//
+// CHECK: Error[E1014] in a_macro_that_doubles_its_argument_at_each_call.vx: the macro calls in this file wrote more than 1000000 tokens, and that is the limit. The last call was of macro `grow`.
+
+macro_rules grow {
+  ($v : expr) => { grow!($v + $v) };
+}
+
+fn main() -> i32 {
+  let x = grow!(1);
+  return x;
+}

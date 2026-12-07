@@ -9,7 +9,8 @@
 // OS threads for `tasks { .. }` and `spawn { .. }`
 // (docs/discussions/cpu_tasks_send_sync_and_shared_atomics.md, T1 to T7).
 //
-// A `tasks` block is a group. Each `spawn` starts one OS thread that calls `run(env)`. The
+// A `tasks` block is a group. Each `spawn` runs `run(env)` on an OS thread of its own: a thread
+// of an earlier task that waits for the next one (task_threads.rs), or else a new thread. The
 // compiled code makes `env` with `malloc`: it holds what the task copied at its `spawn`, and a
 // slot for the result. After `vx_task_join`, the compiled code reads the result from `env`. At
 // the end of the block, `vx_tasks_end` joins each task that is not joined yet, and frees each
@@ -25,13 +26,13 @@
 //
 //===----------------------------------------------------------------------===//
 
-use crate::ffi::sched::{self, Fiber, Scheduler};
+use crate::ffi::sched::{self, Fiber, Scheduler, TaskLocals};
+use crate::ffi::task_threads::TASK_THREADS;
 use crate::io::lines;
 use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, CStr};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
-use std::thread::{self, JoinHandle};
 
 /// The function that a task runs.
 pub type VxTaskFn = extern "C" fn(*mut u8);
@@ -46,9 +47,8 @@ struct Env(*mut u8);
 unsafe impl Send for Env {}
 
 struct Task {
-    /// `None` when the task ended and was joined, or when it is a fiber.
-    thread: Option<JoinHandle<()>>,
-    /// Set to 1, with a wake, as the last step of the task's thread.
+    /// Set to 1, with a wake, as the last step of the task on its thread. `None` when the task
+    /// was joined, or when it is a fiber.
     thread_done: Option<Arc<AtomicI64>>,
     /// The task in the shared runtime.
     fiber: Option<Box<Fiber>>,
@@ -95,6 +95,43 @@ pub(crate) struct Deadline {
 /// The scopes with a deadline that this task runs in, innermost last.
 pub(crate) type PutAside = Vec<Deadline>;
 
+/// The cancel state of the code that this thread runs, but for the scope in `OUTER_DROP`.
+struct Marks {
+    /// The mark of the innermost block whose task or code this thread runs.
+    current: Option<Arc<CancelMark>>,
+    put_aside: PutAside,
+}
+
+/// The scope of the outermost `drop` on a thread whose `Marks` has no mark and no scope, which is
+/// the common case. Here, the drop needs no `Vec`, and the drops in it that share its scope
+/// need only a count. `marks` moves the scope into `Marks` before another call reads or changes
+/// them.
+struct OuterDrop {
+    /// `Marks` has no mark and no scope.
+    plain: Cell<bool>,
+    /// The number of drops in the scope here, with the outermost. 0 when it has no scope.
+    drops: Cell<u32>,
+    /// The `coarse_reading` at the start of the outermost drop.
+    start: Cell<i64>,
+    limit: Cell<i64>,
+}
+
+impl Marks {
+    /// Starts a scope with a deadline `limit_ns` after `now`. It keeps the deadline of the scope
+    /// around it when that is earlier.
+    fn push(&mut self, mark: Option<Arc<CancelMark>>, now: i64, limit_ns: i64, drop: bool) {
+        let at = now.saturating_add(limit_ns);
+        let at = self.put_aside.last().map_or(at, |outer| outer.at.min(at));
+        self.put_aside.push(Deadline {
+            mark,
+            at,
+            drop,
+            limit: limit_ns,
+            inner_drops: 0,
+        });
+    }
+}
+
 /// Where the task that runs now started: one line for its `spawn`, and then one line for the
 /// `spawn` of each task around it. An abort in a task prints it (F9).
 pub(crate) type Site = Arc<[u8]>;
@@ -107,9 +144,55 @@ thread_local! {
     static SITE_BYTES: Cell<(*const u8, usize)> = const { Cell::new((std::ptr::null(), 0)) };
     /// How many times `vx_cancelled` gave 1 to the task that this thread runs.
     static CANCELS: Cell<u32> = const { Cell::new(0) };
-    /// The mark of the innermost block whose task or code this thread runs.
-    static CURRENT: RefCell<Option<Arc<CancelMark>>> = const { RefCell::new(None) };
-    static PUT_ASIDE: RefCell<PutAside> = const { RefCell::new(Vec::new()) };
+    /// Only `marks` reads and changes it.
+    static MARKS: RefCell<Marks> = const {
+        RefCell::new(Marks {
+            current: None,
+            put_aside: Vec::new(),
+        })
+    };
+    /// It has no destructor, so a read of it is cheaper than a read of `MARKS`.
+    static OUTER_DROP: OuterDrop = const {
+        OuterDrop {
+            plain: Cell::new(true),
+            drops: Cell::new(0),
+            start: Cell::new(0),
+            limit: Cell::new(0),
+        }
+    };
+}
+
+/// Runs `f` on the cancel state of this thread, after it moves the scope of `OUTER_DROP` into it.
+fn marks<R>(f: impl FnOnce(&mut Marks) -> R) -> R {
+    OUTER_DROP.with(|outer| {
+        MARKS.with(|m| {
+            let mut m = m.borrow_mut();
+            let drops = outer.drops.replace(0);
+            if drops > 0 {
+                let limit = outer.limit.get();
+                m.put_aside.push(Deadline {
+                    mark: None,
+                    at: drop_start_ns(outer.start.get()).saturating_add(limit),
+                    drop: true,
+                    limit,
+                    inner_drops: drops - 1,
+                });
+            }
+            let result = f(&mut m);
+            let plain = m.current.is_none() && m.put_aside.is_empty();
+            outer.plain.set(plain);
+            result
+        })
+    })
+}
+
+/// The mark of the innermost block whose task or code this thread runs.
+fn current_mark() -> Option<Arc<CancelMark>> {
+    marks(|m| m.current.clone())
+}
+
+fn set_current_mark(mark: Option<Arc<CancelMark>>) {
+    marks(|m| m.current = mark);
 }
 
 /// `VX_DROP_WAIT_SECONDS`, in nanoseconds: a cap on the time limit of each `drop`, for tests and
@@ -138,7 +221,7 @@ fn seconds_to_ns(seconds: f64) -> i64 {
 /// The earliest deadline of the `drop`s and the calls of `within` that this thread runs in, if it
 /// runs in one. After it, each wait that can be cancelled gives up, as in a cancelled block.
 pub(crate) fn drop_deadline() -> Option<i64> {
-    PUT_ASIDE.with(|p| p.borrow().last().map(|d| d.at))
+    marks(|m| m.put_aside.last().map(|d| d.at))
 }
 
 /// The deadlines that a new task starts with: the earliest deadline of the code that spawns it.
@@ -156,20 +239,13 @@ pub(crate) fn deadlines_for_a_task() -> PutAside {
     .collect()
 }
 
-/// Starts a scope with a deadline `limit_ns` from now. It keeps the deadline of the scope
-/// around it when that is earlier.
-fn push_deadline(mark: Option<Arc<CancelMark>>, limit_ns: i64, drop: bool) {
-    let at = crate::ffi::wait::vx_clock_ns().saturating_add(limit_ns);
-    let at = drop_deadline().map_or(at, |outer| outer.min(at));
-    PUT_ASIDE.with(|p| {
-        p.borrow_mut().push(Deadline {
-            mark,
-            at,
-            drop,
-            limit: limit_ns,
-            inner_drops: 0,
-        })
-    });
+/// The start of a `drop`'s scope, from the `coarse_reading` at its start. A drop reads the coarse
+/// clock, because each drop of a value with a `Drop` impl starts a scope, and the precise clock
+/// costs more. The start adds the most that the coarse clock can be behind. So a deadline is never
+/// earlier than its limit from the start, and at most a few milliseconds later.
+fn drop_start_ns(reading: i64) -> i64 {
+    let lag = crate::ffi::wait::clock::coarse_lag_ns();
+    crate::ffi::wait::coarse_clock_ns_of(reading).saturating_add(lag)
 }
 
 /// Before a `drop`: this thread runs with no mark until `vx_cancel_on`, so no wait gives
@@ -181,46 +257,61 @@ fn push_deadline(mark: Option<Arc<CancelMark>>, limit_ns: i64, drop: bool) {
 pub extern "C" fn vx_cancel_off(limit_ns: i64) {
     let limit_ns = limit_ns.max(0);
     let limit_ns = drop_wait_cap_ns().map_or(limit_ns, |cap| cap.min(limit_ns));
-    // In a `drop` with no mark current, a `drop` whose limit is not shorter gets the same
-    // deadline and no mark. So it shares that scope, with no clock read. A tree drops this way.
-    let no_mark = CURRENT.with(|c| c.borrow().is_none());
-    let shared = no_mark
-        && PUT_ASIDE.with(|p| match p.borrow_mut().last_mut() {
-            Some(top) if top.drop && limit_ns >= top.limit => {
-                top.inner_drops += 1;
-                true
-            }
-            _ => false,
-        });
-    if !shared {
-        let mark = CURRENT.with(|c| c.borrow_mut().take());
-        push_deadline(mark, limit_ns, true);
+    let in_outer_drop = OUTER_DROP.with(|outer| {
+        if !outer.plain.get() {
+            return false;
+        }
+        let drops = outer.drops.get();
+        if drops == 0 {
+            outer.start.set(crate::ffi::wait::coarse_reading());
+            outer.limit.set(limit_ns);
+        } else if limit_ns < outer.limit.get() {
+            return false;
+        }
+        outer.drops.set(drops + 1);
+        true
+    });
+    if in_outer_drop {
+        return;
     }
+    marks(|m| {
+        // In a `drop` with no mark current, a `drop` whose limit is not shorter gets the same
+        // deadline and no mark. So it shares that scope, with no clock read. A tree drops this way.
+        if m.current.is_none() {
+            let top = m.put_aside.last_mut();
+            if let Some(top) = top.filter(|top| top.drop && limit_ns >= top.limit) {
+                top.inner_drops += 1;
+                return;
+            }
+        }
+        let mark = m.current.take();
+        let start = drop_start_ns(crate::ffi::wait::coarse_reading());
+        m.push(mark, start, limit_ns, true);
+    });
 }
 
 /// After a `drop`: the mark that `vx_cancel_off` put aside comes back.
 #[no_mangle]
 pub extern "C" fn vx_cancel_on() {
-    let shared = PUT_ASIDE.with(|p| match p.borrow_mut().last_mut() {
-        Some(top) if top.drop && top.inner_drops > 0 => {
-            top.inner_drops -= 1;
-            true
-        }
-        _ => false,
+    let in_outer_drop = OUTER_DROP.with(|outer| {
+        let drops = outer.drops.get();
+        outer.drops.set(drops.saturating_sub(1));
+        drops > 0
     });
-    if shared {
-        assert!(
-            CURRENT.with(|c| c.borrow().is_none()),
-            "a tasks block in a drop did not end"
-        );
+    if in_outer_drop {
         return;
     }
-    let scope = PUT_ASIDE.with(|p| p.borrow_mut().pop());
-    let scope = scope.expect("vx_cancel_on comes after vx_cancel_off");
-    assert!(scope.drop, "a call of `within` in a drop did not end");
-    CURRENT.with(|c| {
-        assert!(c.borrow().is_none(), "a tasks block in a drop did not end");
-        *c.borrow_mut() = scope.mark;
+    marks(|m| {
+        assert!(m.current.is_none(), "a tasks block in a drop did not end");
+        let top = m.put_aside.last_mut();
+        let top = top.expect("vx_cancel_on comes after vx_cancel_off");
+        assert!(top.drop, "a call of `within` in a drop did not end");
+        if top.inner_drops > 0 {
+            top.inner_drops -= 1;
+            return;
+        }
+        let scope = m.put_aside.pop().expect("the scope of the drop is there");
+        m.current = scope.mark;
     });
 }
 
@@ -230,13 +321,14 @@ pub extern "C" fn vx_cancel_on() {
 /// shorten it.
 #[no_mangle]
 pub extern "C" fn vx_within_start(limit_ns: i64) {
-    push_deadline(None, limit_ns.max(0), false);
+    let now = crate::ffi::wait::vx_clock_ns();
+    marks(|m| m.push(None, now, limit_ns.max(0), false));
 }
 
 /// The end of a call of `within`, after `body` returns.
 #[no_mangle]
 pub extern "C" fn vx_within_end() {
-    let scope = PUT_ASIDE.with(|p| p.borrow_mut().pop());
+    let scope = marks(|m| m.put_aside.pop());
     let scope = scope.expect("vx_within_end comes after vx_within_start");
     assert!(!scope.drop, "a drop in a call of `within` did not end");
 }
@@ -244,8 +336,10 @@ pub extern "C" fn vx_within_end() {
 /// Swaps the current mark and the marks put aside of this thread with these. The shared runtime
 /// gives each fiber its own.
 pub(crate) fn swap_marks(mark: &mut Option<Arc<CancelMark>>, put_aside: &mut PutAside) {
-    CURRENT.with(|c| std::mem::swap(&mut *c.borrow_mut(), mark));
-    PUT_ASIDE.with(|p| std::mem::swap(&mut *p.borrow_mut(), put_aside));
+    marks(|m| {
+        std::mem::swap(&mut m.current, mark);
+        std::mem::swap(&mut m.put_aside, put_aside);
+    });
 }
 
 /// Swaps the site of this thread with `site`. The shared runtime gives each fiber its own.
@@ -322,23 +416,17 @@ fn wait(task: &mut Task) {
         }
         crate::ffi::tsan::acquire(&fiber.done);
     }
-    if let Some(thread) = task.thread.take() {
+    if let Some(thread_done) = task.thread_done.take() {
         // The wait goes through `wait.rs`, so the deadlock watcher stops counting this thread
         // as waiting at the wake, not when the OS runs it again.
-        let thread_done = task
-            .thread_done
-            .as_ref()
-            .expect("a task thread has a done word");
-        let done = Arc::as_ptr(thread_done) as *const i64;
+        let done = Arc::as_ptr(&thread_done) as *const i64;
         while thread_done.load(Ordering::SeqCst) == 0 {
             crate::ffi::wait::waiting_for_join(task.site.clone());
             unsafe { crate::ffi::wait::vx_wait_while(done, 0) };
         }
-        // A Vx panic stops the program (T6). A Rust panic in a task is a bug of the runtime.
-        if thread.join().is_err() {
-            eprintln!("vx: a task stopped with a panic of the runtime");
-            std::process::abort();
-        }
+        // The thread of the task goes on to the next task, so no join of the thread orders the
+        // task before this code for ThreadSanitizer.
+        crate::ffi::tsan::acquire(&*thread_done);
     }
 }
 
@@ -352,12 +440,12 @@ pub(crate) fn tasks_begin(sched: Option<&'static Scheduler>) -> *mut VxTaskGroup
     if let Some(sched) = sched {
         sched.take_home();
     }
-    let outer = CURRENT.with(|c| c.borrow().clone());
+    let outer = current_mark();
     let mark = Arc::new(CancelMark {
         set: AtomicBool::new(false),
         parent: outer.clone(),
     });
-    CURRENT.with(|c| *c.borrow_mut() = Some(mark.clone()));
+    set_current_mark(Some(mark.clone()));
     Box::into_raw(Box::new(VxTaskGroup {
         tasks: Vec::new(),
         sched,
@@ -384,7 +472,7 @@ pub extern "C" fn vx_cancelled() -> i32 {
 /// `file` is null or points to a C string.
 #[no_mangle]
 pub unsafe extern "C" fn vx_cancelled_at(file: *const c_char, line: i32) -> i32 {
-    let set = CURRENT.with(|c| c.borrow().as_ref().is_some_and(|m| m.is_set()));
+    let set = marks(|m| m.current.as_ref().is_some_and(|m| m.is_set()));
     if set && CANCELS.with(|n| n.replace(n.get() + 1) + 1) == CANCELS_TO_WARN {
         let wait = if file.is_null() {
             String::new()
@@ -415,7 +503,7 @@ pub(crate) fn swap_cancels(count: &mut u32) {
 /// A task or the code of a block failed: cancel its block (F3).
 #[no_mangle]
 pub extern "C" fn vx_task_failed() {
-    if let Some(mark) = CURRENT.with(|c| c.borrow().clone()) {
+    if let Some(mark) = current_mark() {
         mark.cancel();
     }
 }
@@ -454,7 +542,6 @@ pub unsafe extern "C" fn vx_task_start_at(
     lines::task_started();
     if let Some(sched) = group.sched {
         group.tasks.push(Task {
-            thread: None,
             thread_done: None,
             fiber: Some(sched.spawn_at(run, env, Some(mark), site.clone())),
             env,
@@ -468,34 +555,42 @@ pub unsafe extern "C" fn vx_task_start_at(
     let thread_done = Arc::new(AtomicI64::new(0));
     let done = thread_done.clone();
     crate::ffi::wait::thread_started();
-    let started = thread::Builder::new()
-        .stack_size(TASK_STACK_BYTES)
-        .spawn(move || {
+    let started = TASK_THREADS.run(
+        Box::new(move |ready: &dyn Fn()| {
             let task_env = task_env;
-            let mut site = site;
-            CURRENT.with(|c| *c.borrow_mut() = Some(mark));
-            PUT_ASIDE.with(|p| *p.borrow_mut() = put_aside);
-            swap_site(&mut site);
+            // The task starts with values of its own, and the thread gets its own back at the
+            // end, as at the start of a new thread.
+            let mut locals = TaskLocals {
+                mark: Some(mark),
+                put_aside,
+                site,
+                ..TaskLocals::default()
+            };
+            locals.swap_with_thread();
             run(task_env.0);
             lines::task_ended();
             crate::ffi::wait::task_ended();
+            locals.swap_with_thread();
+            drop(locals);
+            // The thread is ready for the next task before the join sees the end, so a `spawn`
+            // right after the join finds it.
+            ready();
+            crate::ffi::tsan::release(&*done);
             // The wake comes before the count of threads goes down. So the joining thread
             // never counts as waiting for a thread that the count no longer has.
             done.store(1, Ordering::SeqCst);
             unsafe { crate::ffi::wait::vx_wake_all(Arc::as_ptr(&done) as *const i64) };
             crate::ffi::wait::thread_ended();
-        });
+        }),
+        TASK_STACK_BYTES,
+    );
     // A task that waits for a later task, on a channel or a lock, would wait forever if it ran
     // here. So with no thread, the program stops (W6 in waiting_tasks_channels_and_task_errors.md).
-    let thread = match started {
-        Ok(thread) => thread,
-        Err(e) => {
-            eprintln!("vx: the system could not start a thread for a task: {e}");
-            std::process::abort();
-        }
-    };
+    if let Err(e) = started {
+        eprintln!("vx: the system could not start a thread for a task: {e}");
+        std::process::abort();
+    }
     group.tasks.push(Task {
-        thread: Some(thread),
         thread_done: Some(thread_done),
         fiber: None,
         env,
@@ -568,7 +663,7 @@ pub unsafe extern "C" fn vx_tasks_end(group: *mut VxTaskGroup) {
         libc::free(task.env as *mut libc::c_void);
     }
     let outer = group.outer.take();
-    CURRENT.with(|c| *c.borrow_mut() = outer);
+    set_current_mark(outer);
     lines::flush();
 }
 
@@ -593,7 +688,7 @@ mod tests {
                 if Instant::now() > end {
                     return false;
                 }
-                thread::yield_now();
+                std::thread::yield_now();
             }
             true
         }
@@ -669,10 +764,25 @@ mod tests {
 
     /// The deadline and the count of inner drops of each scope on this thread, innermost last.
     fn scopes() -> Vec<(i64, u32)> {
-        PUT_ASIDE.with(|p| p.borrow().iter().map(|d| (d.at, d.inner_drops)).collect())
+        marks(|m| m.put_aside.iter().map(|d| (d.at, d.inner_drops)).collect())
     }
 
     const SECOND: i64 = 1_000_000_000;
+
+    #[test]
+    fn the_deadline_of_a_drop_is_its_limit_from_now_or_a_little_later() {
+        // The coarse clock can be up to date at one drop, so the test makes many.
+        let lag = crate::ffi::wait::clock::coarse_lag_ns();
+        for _ in 0..10_000 {
+            let before = crate::ffi::wait::vx_clock_ns();
+            vx_cancel_off(SECOND);
+            let at = scopes()[0].0;
+            let after = crate::ffi::wait::vx_clock_ns();
+            vx_cancel_on();
+            assert!(at >= before + SECOND, "the deadline is before the limit");
+            assert!(at <= after + SECOND + lag, "the deadline is too late");
+        }
+    }
 
     #[test]
     fn a_drop_in_a_drop_with_a_limit_that_is_not_shorter_shares_its_scope() {
@@ -707,15 +817,68 @@ mod tests {
             set: AtomicBool::new(false),
             parent: None,
         });
-        CURRENT.with(|c| *c.borrow_mut() = Some(mark));
+        set_current_mark(Some(mark));
         vx_cancel_off(SECOND);
         assert_eq!(scopes().len(), 2);
-        assert!(CURRENT.with(|c| c.borrow().is_none()));
+        assert!(current_mark().is_none());
         vx_cancel_on();
-        assert!(CURRENT.with(|c| c.borrow().is_some()));
-        CURRENT.with(|c| *c.borrow_mut() = None);
+        assert!(current_mark().is_some());
+        set_current_mark(None);
         vx_cancel_on();
         assert_eq!(scopes(), vec![]);
+    }
+
+    /// The number of drops in the scope of `OUTER_DROP`, and the number of scopes in `MARKS`. It
+    /// does not move the scope of `OUTER_DROP`.
+    fn outer_drop_and_marks() -> (u32, usize) {
+        let drops = OUTER_DROP.with(|o| o.drops.get());
+        (drops, MARKS.with(|m| m.borrow().put_aside.len()))
+    }
+
+    #[test]
+    fn drops_in_the_outermost_drop_share_its_scope_with_no_scope_in_marks() {
+        vx_cancel_off(SECOND);
+        vx_cancel_off(SECOND);
+        vx_cancel_off(5 * SECOND);
+        assert_eq!(outer_drop_and_marks(), (3, 0));
+        vx_cancel_on();
+        vx_cancel_on();
+        vx_cancel_on();
+        assert_eq!(outer_drop_and_marks(), (0, 0));
+    }
+
+    #[test]
+    fn a_read_of_the_deadline_moves_the_scope_of_the_outermost_drop_into_marks() {
+        vx_cancel_off(SECOND);
+        vx_cancel_off(SECOND);
+        let at = drop_deadline().expect("the drop has a deadline");
+        assert_eq!(outer_drop_and_marks(), (0, 1));
+        assert_eq!(scopes(), vec![(at, 1)]);
+        vx_cancel_on();
+        vx_cancel_on();
+        assert_eq!(outer_drop_and_marks(), (0, 0));
+        // With no scope left, the next drop keeps its scope out of `MARKS` again.
+        vx_cancel_off(SECOND);
+        assert_eq!(outer_drop_and_marks(), (1, 0));
+        vx_cancel_on();
+    }
+
+    #[test]
+    fn a_drop_in_a_tasks_block_puts_the_mark_aside_in_marks() {
+        let mark = Arc::new(CancelMark {
+            set: AtomicBool::new(false),
+            parent: None,
+        });
+        set_current_mark(Some(mark));
+        vx_cancel_off(SECOND);
+        assert_eq!(outer_drop_and_marks(), (0, 1));
+        assert!(current_mark().is_none());
+        vx_cancel_on();
+        assert!(current_mark().is_some());
+        set_current_mark(None);
+        vx_cancel_off(SECOND);
+        assert_eq!(outer_drop_and_marks(), (1, 0));
+        vx_cancel_on();
     }
 
     #[test]
@@ -773,6 +936,61 @@ mod tests {
             vx_tasks_end(group);
         }
         assert_eq!(ended.load(Ordering::SeqCst), 1);
+    }
+
+    /// What a task saw of the state of its thread when it started.
+    #[repr(C)]
+    struct StateEnv {
+        cancels: u32,
+        marked: bool,
+        thread: i32,
+    }
+
+    /// Records the state of its thread, then asks 5 times whether its block was cancelled.
+    extern "C" fn see_state_and_ask(env: *mut u8) {
+        let e = unsafe { &mut *(env as *mut StateEnv) };
+        e.cancels = CANCELS.with(|n| n.get());
+        e.marked = current_mark().is_some_and(|m| m.is_set());
+        e.thread = unsafe { libc::gettid() };
+        for _ in 0..5 {
+            vx_cancelled();
+        }
+    }
+
+    /// Runs `see_state_and_ask` as the one task of a block, which is cancelled when `cancel`.
+    fn state_of_a_task(cancel: bool) -> StateEnv {
+        unsafe {
+            let e = libc::malloc(std::mem::size_of::<StateEnv>()) as *mut StateEnv;
+            e.write(StateEnv {
+                cancels: u32::MAX,
+                marked: true,
+                thread: 0,
+            });
+            let group = vx_tasks_begin();
+            if cancel {
+                (*group).mark.cancel();
+            }
+            let task = vx_task_start(group, see_state_and_ask, e as *mut u8);
+            vx_task_join(group, task);
+            let seen = e.read();
+            vx_tasks_end(group);
+            seen
+        }
+    }
+
+    #[test]
+    fn a_task_on_the_thread_of_an_earlier_task_does_not_get_its_cancel_count() {
+        // The first task counts 5 cancels. Its thread then waits for the next task, so the
+        // second task most likely runs on it.
+        let first = state_of_a_task(true);
+        assert!(first.marked);
+        let second = state_of_a_task(false);
+        assert_eq!(
+            second.cancels,
+            0,
+            "same thread: {}",
+            second.thread == first.thread
+        );
     }
 
     #[test]

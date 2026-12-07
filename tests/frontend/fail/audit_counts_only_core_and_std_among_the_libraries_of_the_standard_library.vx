@@ -1,0 +1,42 @@
+//===- audit_counts_only_core_and_std_among_the_libraries_of_the_standard_library.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: split-file %s %t
+// RUN: vxc --std-path %t/stdlib --audit %t/main.vx 2>&1 | FileCheck %s
+//
+// `--std-path DIR` makes DIR the standard library. Its folder `core` holds `core`, and a file
+// directly in DIR is in `std`. Each other folder is another library, here `extra`. `--audit`
+// counts the trusted code of `core` and `std` in one line. It lists the trusted code of `extra`.
+
+// CHECK: {{.*}}stdlib/extra/peek_extra.vx:2:10: trusted code: an `unsafe` block
+// CHECK-NEXT: core and std: 2 `unsafe` blocks in the modules that this program uses, not listed. `--audit-library` lists them
+
+//--- stdlib/core/peek_core.vx
+pub fn peek_core(p : *const i64) -> i64 {
+  return unsafe { p[0] };
+}
+
+//--- stdlib/peek_std.vx
+pub fn peek_std(p : *const i64) -> i64 {
+  return unsafe { p[0] };
+}
+
+//--- stdlib/extra/peek_extra.vx
+pub fn peek_extra(p : *const i64) -> i64 {
+  return unsafe { p[0] };
+}
+
+//--- main.vx
+import core::peek_core;
+import std::peek_std;
+import extra::peek_extra;
+
+fn main() -> i32 {
+  let n = 14i64;
+  let p = &n as *const i64;
+  return (peek_core(p) + peek_std(p) + peek_extra(p)) as i32;
+}

@@ -6,7 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 // Each line of the VX_PIPELINE_PHASES table gives the phase's time in milliseconds and then the
-// peak memory of the compiler in MB when the phase ended. A phase that ran never reports 0 MB.
+// peak memory of the compiler in MiB when the phase ended. A phase that ran never reports 0 MiB.
 // RUN: (VX_PIPELINE_PHASES=1 vxc -j 2 --emit-mlir %s 2>&1 >/dev/null) | FileCheck %s
 
 fn add_one(n : i64) -> i64 {

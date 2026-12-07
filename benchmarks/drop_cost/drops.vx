@@ -1,0 +1,28 @@
+//===- drops.vx - Vx Compiler ---------------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Makes a `Vec` with one element and drops it, 10 million times, and prints the nanoseconds of
+// one round. Each drop of a value with a `Drop` impl calls `vx_cancel_off` and `vx_cancel_on` of
+// the runtime.
+import core::convert;
+import core::time;
+import std::time;
+import std::vec;
+
+fn main() -> i32 {
+  let rounds = 10000000;
+  let mut total : i64 = 0i64;
+  let start = Instant::now();
+  for i in 0..rounds {
+    let mut v = Vec<i64>::new();
+    v.push(i64::from(i));
+    total += v.get(0);
+  }
+  let ns = start.elapsed().as_secs_f64() * 1000000000.0;
+  println!("sum={} ns_per_round={}", total, ns / 10000000.0);
+  return 0;
+}

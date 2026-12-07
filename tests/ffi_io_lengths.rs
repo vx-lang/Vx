@@ -34,6 +34,15 @@ fn connect_from_and_block(
     std::net::TcpStream::connect(addr)
 }
 
+fn connect_on_and_block(
+    addr: &str,
+    _device: &std::ffi::CStr,
+    _local: Option<&str>,
+    _failed_from: &mut Option<std::net::SocketAddr>,
+) -> std::io::Result<std::net::TcpStream> {
+    std::net::TcpStream::connect(addr)
+}
+
 fn no_bind_error(_e: &std::io::Error) -> Option<i32> {
     None
 }
@@ -90,6 +99,7 @@ mod tcp {
         super::call_once,
         super::connect_and_block,
         super::connect_from_and_block,
+        super::connect_on_and_block,
         super::no_bind_error,
         super::status
     );
