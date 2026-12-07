@@ -103,14 +103,33 @@ fn target_data_layout(opt_path: &str, triple: &str) -> Result<String, String> {
         .ok_or_else(|| format!("'{opt_path} -mtriple={triple}' gave no data layout"))
 }
 
+/// The MLIR a compile starts from: text, or a module that the driver built already.
+enum MlirInput<'a, 'c> {
+    Text(&'a str),
+    Module(&'c melior::Context, &'a mut melior::ir::Module<'c>),
+}
+
+/// The text of `input` with `llvm.target_triple` and `llvm.data_layout` set on its module.
+/// A module is changed in place and printed once. Only text is parsed.
+fn stamp_mlir_input(
+    input: MlirInput<'_, '_>,
+    triple: &str,
+    data_layout: &str,
+) -> Result<String, String> {
+    match input {
+        MlirInput::Text(mlir_src) => stamp_mlir_target(mlir_src, triple, data_layout),
+        MlirInput::Module(context, module) => {
+            set_module_target(context, module, triple, data_layout);
+            module_text_with_locations(module)
+        }
+    }
+}
+
 /// `mlir_src` with `llvm.target_triple` and `llvm.data_layout` set on its module.
 ///
 /// `mlir-translate` computes the size of a type from the module's data layout. Without one,
 /// LLVM aligns an `i64` to 4 bytes, and `malloc` gets a size too small for x86-64.
 fn stamp_mlir_target(mlir_src: &str, triple: &str, data_layout: &str) -> Result<String, String> {
-    use melior::ir::attribute::StringAttribute;
-    use melior::ir::operation::{OperationLike, OperationMutLike, OperationPrintingFlags};
-
     let registry = melior::dialect::DialectRegistry::new();
     melior::utility::register_all_dialects(&registry);
     let context = melior::Context::new();
@@ -133,15 +152,34 @@ fn stamp_mlir_target(mlir_src: &str, triple: &str, data_layout: &str) -> Result<
         )
     })?;
 
+    set_module_target(&context, &mut module, triple, data_layout);
+    module_text_with_locations(&module)
+}
+
+/// Set `llvm.target_triple` and `llvm.data_layout` on `module`, in place of any it has.
+fn set_module_target<'c>(
+    context: &'c melior::Context,
+    module: &mut melior::ir::Module<'c>,
+    triple: &str,
+    data_layout: &str,
+) {
+    use melior::ir::attribute::StringAttribute;
+    use melior::ir::operation::OperationMutLike;
+
     let mut module_op = module.as_operation_mut();
     module_op.set_attribute(
         "llvm.target_triple",
-        StringAttribute::new(&context, triple).into(),
+        StringAttribute::new(context, triple).into(),
     );
     module_op.set_attribute(
         "llvm.data_layout",
-        StringAttribute::new(&context, data_layout).into(),
+        StringAttribute::new(context, data_layout).into(),
     );
+}
+
+/// The module as text with its source locations, so that `mlir-translate` can make DWARF.
+fn module_text_with_locations(module: &melior::ir::Module) -> Result<String, String> {
+    use melior::ir::operation::{OperationLike, OperationPrintingFlags};
     module
         .as_operation()
         .to_string_with_flags(OperationPrintingFlags::new().enable_debug_info(true, false))
@@ -647,6 +685,55 @@ pub fn compile_mlir_to_object_with_codegen_level(
     progress: bool,
     target: Option<&crate::arch::TargetSpec>,
 ) -> Result<String, String> {
+    compile_to_object(
+        MlirInput::Text(mlir_src),
+        temp_dir,
+        opt_level,
+        codegen_level,
+        disable_llvm_optimizations,
+        thread_sanitizer,
+        progress,
+        target,
+    )
+}
+
+/// As `compile_mlir_to_object_with_codegen_level`, from a module that the driver built.
+/// The target is set on `module` in place, so it is not printed and parsed again.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_mlir_module_to_object_with_codegen_level<'c>(
+    context: &'c melior::Context,
+    module: &mut melior::ir::Module<'c>,
+    temp_dir: &std::path::Path,
+    opt_level: u8,
+    codegen_level: Option<u8>,
+    disable_llvm_optimizations: bool,
+    thread_sanitizer: bool,
+    progress: bool,
+    target: Option<&crate::arch::TargetSpec>,
+) -> Result<String, String> {
+    compile_to_object(
+        MlirInput::Module(context, module),
+        temp_dir,
+        opt_level,
+        codegen_level,
+        disable_llvm_optimizations,
+        thread_sanitizer,
+        progress,
+        target,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_to_object(
+    input: MlirInput<'_, '_>,
+    temp_dir: &std::path::Path,
+    opt_level: u8,
+    codegen_level: Option<u8>,
+    disable_llvm_optimizations: bool,
+    thread_sanitizer: bool,
+    progress: bool,
+    target: Option<&crate::arch::TargetSpec>,
+) -> Result<String, String> {
     let temp_mlir = temp_dir.join("input.mlir").to_string_lossy().into_owned();
     let temp_ll = temp_dir.join("input.ll").to_string_lossy().into_owned();
 
@@ -693,7 +780,7 @@ pub fn compile_mlir_to_object_with_codegen_level(
     };
 
     // 1. Write MLIR to temp file
-    let stamped = stamp_mlir_target(mlir_src, &triple, &data_layout)?;
+    let stamped = stamp_mlir_input(input, &triple, &data_layout)?;
     let mut mlir_file = File::create(&temp_mlir).map_err(|e| e.to_string())?;
     mlir_file
         .write_all(stamped.as_bytes())
@@ -802,10 +889,44 @@ pub fn build_program(
     disable_llvm_optimizations: bool,
     target: Option<&crate::arch::TargetSpec>,
 ) -> Result<(), String> {
+    build_program_from(
+        MlirInput::Text(mlir_src),
+        exe,
+        opt_level,
+        disable_llvm_optimizations,
+        target,
+    )
+}
+
+/// As `build_program`, from a module that the driver built. The target is set on `module`.
+pub(crate) fn build_program_from_module<'c>(
+    context: &'c melior::Context,
+    module: &mut melior::ir::Module<'c>,
+    exe: &std::path::Path,
+    opt_level: u8,
+    disable_llvm_optimizations: bool,
+    target: Option<&crate::arch::TargetSpec>,
+) -> Result<(), String> {
+    build_program_from(
+        MlirInput::Module(context, module),
+        exe,
+        opt_level,
+        disable_llvm_optimizations,
+        target,
+    )
+}
+
+fn build_program_from(
+    input: MlirInput<'_, '_>,
+    exe: &std::path::Path,
+    opt_level: u8,
+    disable_llvm_optimizations: bool,
+    target: Option<&crate::arch::TargetSpec>,
+) -> Result<(), String> {
     refuse_foreign_target(target)?;
     let temp_dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let obj = compile_mlir_to_object_with_codegen_level(
-        mlir_src,
+    let obj = compile_to_object(
+        input,
         temp_dir.path(),
         opt_level,
         None,
@@ -997,16 +1118,61 @@ pub fn execute_mlir_streams(
     stdin: Stdio,
     target: Option<&crate::arch::TargetSpec>,
 ) -> Result<ProgramOutput, String> {
+    execute_streams(
+        MlirInput::Text(mlir_src),
+        program_args,
+        opt_level,
+        disable_llvm_optimizations,
+        thread_sanitizer,
+        stdin,
+        target,
+    )
+}
+
+/// As `execute_mlir_streams`, from a module that the driver built. The target is set on `module`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_mlir_module_streams<'c>(
+    context: &'c melior::Context,
+    module: &mut melior::ir::Module<'c>,
+    program_args: Vec<std::ffi::OsString>,
+    opt_level: u8,
+    disable_llvm_optimizations: bool,
+    thread_sanitizer: bool,
+    stdin: Stdio,
+    target: Option<&crate::arch::TargetSpec>,
+) -> Result<ProgramOutput, String> {
+    execute_streams(
+        MlirInput::Module(context, module),
+        program_args,
+        opt_level,
+        disable_llvm_optimizations,
+        thread_sanitizer,
+        stdin,
+        target,
+    )
+}
+
+fn execute_streams(
+    input: MlirInput<'_, '_>,
+    program_args: Vec<std::ffi::OsString>,
+    opt_level: u8,
+    disable_llvm_optimizations: bool,
+    thread_sanitizer: bool,
+    stdin: Stdio,
+    target: Option<&crate::arch::TargetSpec>,
+) -> Result<ProgramOutput, String> {
     let temp_dir = tempfile::tempdir().map_err(|e| e.to_string())?;
 
     refuse_foreign_target(target)?;
 
-    let temp_obj = compile_mlir_to_object(
-        mlir_src,
+    let temp_obj = compile_to_object(
+        input,
         temp_dir.path(),
         opt_level,
+        None,
         disable_llvm_optimizations,
         thread_sanitizer,
+        true,
         target,
     )?;
 
@@ -1581,6 +1747,52 @@ mod tests {
 "#;
         let out = stamp_mlir_target(src, X86_TRIPLE, x86_layout()).unwrap();
         assert!(out.contains("\"prog.vx\":3:5"), "{out}");
+    }
+
+    /// The driver passes the module it built. The target is set on that module, with no parse.
+    #[test]
+    fn a_module_from_the_driver_gets_the_target_in_place() {
+        use melior::ir::operation::OperationLike;
+
+        let context = melior::Context::new();
+        let registry = melior::dialect::DialectRegistry::new();
+        melior::utility::register_all_dialects(&registry);
+        context.append_dialect_registry(&registry);
+        context.load_all_available_dialects();
+        let src = TASK_BLOCK_SIZE.replacen(
+            "module {",
+            r#"module attributes {llvm.data_layout = "e", llvm.target_triple = "riscv64-unknown-linux-gnu", vx.source = "main.vx"} {"#,
+            1,
+        );
+        let src = src.replacen(
+            "llvm.return %2 : i64",
+            r#"llvm.return %2 : i64 loc("prog.vx":3:5)"#,
+            1,
+        );
+        let mut module = melior::ir::Module::parse(&context, &src).unwrap();
+
+        let out = stamp_mlir_input(
+            MlirInput::Module(&context, &mut module),
+            X86_TRIPLE,
+            x86_layout(),
+        )
+        .unwrap();
+
+        let triple = module
+            .as_operation()
+            .attribute("llvm.target_triple")
+            .unwrap();
+        assert_eq!(triple.to_string(), format!("\"{X86_TRIPLE}\""));
+        assert!(out.contains("vx.source = \"main.vx\""), "{out}");
+        assert!(out.contains("\"prog.vx\":3:5"), "{out}");
+        assert_eq!(out.matches("llvm.target_triple").count(), 1, "{out}");
+        assert_eq!(out.matches("llvm.data_layout").count(), 1, "{out}");
+        let ir = translate(&out);
+        assert!(ir.contains("ret i64 80"), "{ir}");
+        assert!(
+            ir.contains(&format!("target triple = \"{X86_TRIPLE}\"")),
+            "{ir}"
+        );
     }
 
     #[test]
