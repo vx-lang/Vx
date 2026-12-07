@@ -53,7 +53,7 @@ This table gives only the proposed enforcement.
 
 | Stage or notice | Proposed enforcement |
 | --- | --- |
-| Internal | The name starts with `_` until the committee decides on visibility (#489). Report other reachable items as a known gap. |
+| Internal | The item is not `pub` ([visibility](../lang/visibility.md)). The compiler already refuses a call from outside the item's file or package (E5005). Structs, enums, traits and constants have no level yet, so report them as a known gap. |
 | Incubating | Require an explicit named feature opt-in across the supported library boundary. |
 | Stable | Reject unreviewed incompatible API changes in the release comparison. Build that comparison on `vx-api diff`. |
 | Deprecated notice | Warn on use and show deprecation metadata in the reference. |
@@ -76,10 +76,11 @@ Check resolved definitions and every exposed path.
 An import alias, re-export, generic instance, or function reference must not bypass a gate.
 Reject stable signatures that expose gated types without an approved policy.
 
-Vx has no item visibility today (#489).
-Until the committee decides on visibility, an item whose name starts with `_` is internal, as the RFC says.
-Every other item is public, and the API inventory treats it as public.
-The compiler does not enforce the `_` convention, so the inventory reports this limitation.
+Functions have the `pub` and `pkg` levels ([visibility](../lang/visibility.md), [discussion #1849](https://github.com/vx-lang/Vx/discussions/1849)).
+The API inventory treats a `pub` function as public.
+A function with no level, or with `pkg`, is internal.
+Structs, enums, traits and constants have no level yet.
+The inventory treats each of them as public, and reports this limitation.
 
 ### Compiler implementation
 
@@ -133,11 +134,11 @@ The following record illustrates the proposed metadata model. It is not implemen
 
 ```json
 {
-  "item": "std::io::Error::from_raw_os_error",
+  "item": "core::slice::Slice::split_at",
   "introduced": "<the release that first ships it>",
   "stability": "incubating",
-  "feature": "file_io_errors",
-  "tracking_issue": "https://github.com/vx-lang/Vx/issues/1341",
+  "feature": "slice",
+  "tracking_issue": "https://github.com/vx-lang/Vx/issues/534",
   "stable_since": null,
   "deprecated_since": null
 }

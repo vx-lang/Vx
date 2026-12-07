@@ -54,8 +54,8 @@ The last section lists open questions for the committee.
 
 1. **Applications need a floor that does not exist yet.** The core library plan (#451) follows
    the module order of Rust's `core`. The modules that applications need first are in its later
-   phases: slices (#534), `str` (#532), a `Vec` with large lengths (#3271), `String` as a Vx
-   struct (#846) and a hash map written in Vx (#2152).
+   phases: slices (#534), `str` (#532), a `Vec` with large lengths (#3271) and `String` as a Vx
+   struct (#846). The hash map written in Vx (#2152) already landed.
 1. **The old design is out of date.** `docs/std_library_design.md` proposed to wrap Rust's
    standard library for collections, strings and even cryptography. Issue #2144 reversed that:
    plain code moves from the Rust runtime into Vx. No document records the new direction.
@@ -142,7 +142,8 @@ What the standard library will not contain:
 - **A4. A programmer error panics.** An index out of range and a broken invariant are programmer
   errors. The doc comment has a "Panics" line that says when.
 - **A5. A checked form first, an unchecked form second.** `get` checks the index. `get_unchecked`
-  is `unsafe` and states its precondition as a contract where the language can express it.
+  is `unsafe`, and its doc comment gives its precondition in a "Safety" section (D4). Only the
+  proven form of C3 states a precondition as a `requires`.
 - **A6. Host containers use 64-bit sizes and indices.** A new API in the allocation layer or the
   OS layer does not use `i32` for a length, a capacity or an index. Device code is different. On
   a GPU, 64-bit index arithmetic costs registers and instructions. The indices of `across` loops
@@ -209,13 +210,13 @@ This replaces the "ecosystem delegation" plan of `docs/std_library_design.md`.
 
 **What Vx does today.**
 
-- The prover (Z3) proves `requires`, `ensures` and loop `invariant` clauses at compile time.
+- The prover proves `requires`, `ensures` and loop `invariant` clauses at compile time. By
+  default, the prover is the solver written in Vx (`std::algo::smt`). `VX_SOLVER=z3` chooses Z3.
   When it cannot prove a clause, compilation fails (E8001, E8006). It never turns a clause into a
   run-time check.
 - So a contract costs nothing at run time, at every `-O` level. No optimization level and no
   build mode adds or removes anything for a contract.
-- The compiler needs Z3. Without it, each contract that must be proved is a compile error. Contracts
-  have no opt-out.
+- Contracts have no opt-out. Each contract that the prover cannot prove is a compile error.
 - A struct `invariant` stops other modules from changing the fields (E8014). The prover does not
   check the invariant yet, and it does not use it as a fact (#2832).
 - Contracts give the optimizer little today. Only `valid(p, n)` reaches LLVM, as an
@@ -285,9 +286,11 @@ This replaces the "ecosystem delegation" plan of `docs/std_library_design.md`.
 library has an example. `standard_library_docs_lifecycle_and_testing.md` in this directory
 proposes the tools that enforce these rules.
 
-Until Vx has `pub` (#489), "public" means every item whose name does not start with `_`. The doc
-rules apply to new and changed items at once. The existing modules meet them before they become
-stable.
+"Public" means a function with the `pub` level (`docs/lang/visibility.md`). A function with no
+level is private to its file, and a `pkg` function is private to its package. Structs, enums,
+traits and constants have no level yet (visibility.md, section 7). Until they get one, the doc
+rules treat each of them as public. The doc rules apply to new and changed items at once. The
+existing modules meet them before they become stable.
 
 ## 2. Layout
 
@@ -348,7 +351,7 @@ Each row gives the direction for one module. The tracking issues will hold the d
 | `option`, `result` | Exist. Add the methods that return references, and `inspect`. |
 | `num` | Exists. Add parsing from text, byte-order conversion (`to_le_bytes`, `from_le_bytes`) and generic number traits for numeric code. |
 | `iter` | Exists. Close the gaps in the core library plan's Appendix A. |
-| `slice` | New. `Slice<T>` and `SliceMut<T>`: `len`, `get`, `split_at`, `chunks`, `windows`, `copy_from_slice`, `sort_unstable`, `binary_search`. The `&[T]` syntax comes later (#534). |
+| `slice` | Exists. `Slice<T>` is a library type until the `&[T]` syntax comes (#534). Add `SliceMut<T>` and the rest of `len`, `get`, `split_at`, `chunks`, `windows`, `copy_from_slice`, `sort_unstable` and `binary_search`. |
 | `str`, `char` | New. `str` is UTF-8 bytes plus a length: search, split, trim and parse. `char` starts with ASCII and Latin-1 (#532). |
 | `ascii` | Exists. Add the byte iterators. |
 | `hash` | Exists. Add `BuildHasher`, hashing of byte slices, and generated `Hash` impls (Q4 covers derive). |
@@ -357,6 +360,7 @@ Each row gives the direction for one module. The tracking issues will hold the d
 | `sync::atomic` | Exists. Atomics on scalars and on tensor elements, with scoped fences. |
 | `time` | Exists. `Duration`. Add its operators once #528 lands. |
 | `panic` | Exists. Add `assert_eq` and `assert_ne`. Define what a panic does on a device (Q15). |
+| `c_str`, `libm`, `simd`, `distinct` | Exist. C strings, math functions written in Vx (`core::num` calls them), the methods of the vector types `<N x T>`, and the checks behind `Distinct::check`. |
 | `device` | New. The device vocabulary of Section 4.2. |
 | `target` | New. Compile-time facts about the target: pointer width, byte order, SIMD width and subgroup width. |
 
@@ -368,7 +372,8 @@ Each row gives the direction for one module. The tracking issues will hold the d
 | `std::box` | Exists. `Box<T>`. |
 | `std::vec` | Exists. 64-bit lengths, `reserve`, `set_len`, `resize`, `extend_from_slice` and `clear` (#3271). `as_slice` returns a `Slice`. |
 | `std::string` | Exists as a wrapper over Rust. It becomes a Vx struct over bytes (#846): `push_str`, `from_utf8` and `as_str`. |
-| `std::hash_map`, `std::hash_set` | Exist as wrappers over Rust for three type pairs. They become generic Vx code with SwissTable control bytes (#2152). |
+| `std::hash_map`, `std::hash_set` | Exist. Generic `HashMap<K, V>` and `HashSet<T>` written in Vx, with SwissTable control bytes (#2152). |
+| `std::arena`, `std::bigint` | Exist. `Arena<T>`, and integers and fractions of any size. |
 | New containers | `VecDeque`, `BinaryHeap` and `BitSet`, then an ordered map. Each new container gets a path in the same style as the existing ones (Q7). |
 | `std::sync::arc` | Exists. It needs atomics and an allocator, and never the operating system. |
 
@@ -380,13 +385,15 @@ imports nothing from the OS layer. The path does not change when it joins.
 | Module | Direction |
 |---|---|
 | `io` | The `Read`, `Write`, `Seek` and `BufRead` traits, plus `BufReader`, `BufWriter`, stdin, stdout and stderr. One error type with a kind. |
-| `fs` | `File::open` returns a `Result` (#1341). Add metadata, directories, and an owning memory map that unmaps on drop (today `std::mmap`). |
+| `fs` | Exists. `File::open` returns `Result<File, FileError>`. Add an owning memory map that unmaps on drop (today `std::mmap`). |
 | `path` | `Path` and `PathBuf` over bytes. |
 | `net` | Exists. TCP listener, TCP stream, UDP socket and addresses. Blocking first. |
-| `env`, `process` | Program arguments, environment variables, exit, and starting a child process and waiting for it. |
+| `env`, `process` | Exist. Program arguments, environment variables, exit, and starting a child process and waiting for it. |
+| `root` | Exists. The capabilities of a program: `main` gets a `Root`, and passes on the right to use the operating system. |
+| `numa` | Exists. NUMA nodes, and the copy and the fill of a large range on many threads. |
 | `time` | Exists. `Instant` for a monotonic clock and `SystemTime` for wall time. `now()` returns an `Instant`, not seconds as `f32`. Add a cycle counter (#3371). |
 | `task` | The language has `tasks` and `spawn`. The library adds the number of CPUs, pinning a task to CPUs (#3370) and task-local data. |
-| `sync` | Exists. `Mutex`, channels and waits. Add `Semaphore`, `Barrier` and `Once`. |
+| `sync` | Exists. `Mutex`, channels, waits, `select`, a semaphore, `broadcast`, `oneshot`, `watch`, `work_queue` and `run_jobs`. Add `Barrier` and `Once`. |
 | `device` | New. A run-time query of the devices that are present (Section 4.2). |
 | `rand` | Exists. Add random bytes from the operating system. The existing seeded generator stays. |
 | `ffi` | `CStr` and `CString`. `std::libc` becomes internal. |
@@ -509,12 +516,12 @@ The rules below apply to every public item in the library.
 
 ## 6. The life cycle of an API
 
-Vx is at version 0.0.4. Before version 1.0, an API can change. But users still need to know which
-APIs will stay and how a change reaches them.
+Vx is before version 1.0, so an API can change. But users still need to know which APIs will
+stay and how a change reaches them.
 
 | Stage | Meaning | How a user sees it |
 |---|---|---|
-| Internal | Not for users. It can change at any time. | The name starts with `_` until item visibility exists (#489). |
+| Internal | Not for users. It can change at any time. | The item is not `pub`. With no level, or with `pkg`, code outside its package cannot name it (`docs/lang/visibility.md`). |
 | Incubating | Open for trial. It can change or disappear in any release. It has a tracking issue. | The compiler refuses a use unless the program turns on the feature by name. The error says how to turn it on. |
 | Stable | The API shape stays. A change goes through deprecation. | No marker. |
 | Removed | Gone. | The release notes list it with its replacement. |
@@ -541,8 +548,10 @@ turns on for itself must not turn on for the programs that use that library.
 
 **Deprecation:**
 
-- Before 1.0, a deprecated item stays for at least one release. After 1.0, it stays for at least
-  two releases.
+- Before 1.0, a deprecated stable item stays for at least one release. After 1.0, it stays for
+  at least two releases.
+- A deprecated incubating item can still disappear in any release. For an incubating item, the
+  incubating rule wins over the deprecation rule.
 - The deprecation note names the replacement. Where possible, a tool rewrites the call.
 - A removal is in the release notes, with a short migration note.
 - `vx-api diff OLD.vxlib NEW.vxlib` already compares the interfaces of two library versions and
@@ -552,10 +561,11 @@ turns on for itself must not turn on for the programs that use that library.
   The old path must keep working during the deprecation. Vx needs a re-export feature for this
   (Q7), so no stable path moves before that feature exists.
 
-**What the language must add.** Vx has no item attributes and no visibility today. The stages
-above need both: something like `#[deprecated(since = "0.0.5", note = "use Slice::get")]`,
-`#[incubating(feature = "slice", issue = 534)]`, and `pub`. Until they exist, a doc comment
-tag such as `/// @incubating slice #534`, checked by a lint, is a possible interim step (Q10).
+**What the language must add.** Vx has the `pub` and `pkg` levels for functions today
+(`docs/lang/visibility.md`), but no item attributes. The stages above need attributes, something
+like `#[deprecated(since = "0.1.0", note = "use Slice::get")]` and
+`#[incubating(feature = "slice", issue = 534)]`. Until they exist, a doc comment tag such as
+`/// @incubating slice #534`, checked by a lint, is a possible interim step (Q10).
 `standard_library_docs_lifecycle_and_testing.md` proposes the fields that this metadata holds and
 how the compiler enforces it.
 
@@ -598,15 +608,22 @@ code. A GPU batch hash, such as SHA-256 over many blocks, could be a distinctive
 
 | Today | Proposed place | Note |
 |---|---|---|
-| `core::*` | `core` | No change. |
-| `std::vec`, `std::string`, `std::box`, `std::hash_map`, `std::hash_set`, `std::alloc` | Same path, allocation layer | Each joins the layer when it stops calling the OS layer and the Rust runtime. |
+The table lists every module under `stdlib/` on 7 December 2026.
+
+| Today | Proposed place | Note |
+|---|---|---|
+| `core::{ascii, c_str, cell, clone, cmp, convert, default, distinct, fmt, hash, hint, iter, libm, marker, mem, num, ops, option, panic, ptr, result, slice, sync::atomic, time, tuple}` | `core` | No change. |
+| `core::simd` | `core` | No change. Q5 decides on `std::simd`. |
+| `std::vec`, `std::box`, `std::alloc`, `std::hash_map`, `std::hash_set`, `std::arena`, `std::bigint` | Same path, allocation layer | `HashMap` and `HashSet` are Vx code (#2152). Each module joins the layer when it stops calling the OS layer and the Rust runtime. |
+| `std::string`, `std::unicode` | Same path, allocation layer | `String` still wraps a Rust string. It becomes a Vx struct over bytes (#846). |
 | `std::sync::arc` | Same path, allocation layer | Needs atomics and an allocator. |
-| `std::io`, `std::fs`, `std::net`, `std::time`, `std::rand` | Same path, OS layer | Each gets a `Result`-based API. |
+| `std::io`, `std::fs`, `std::net`, `std::time`, `std::rand`, `std::env`, `std::process`, `std::root`, `std::numa` | Same path, OS layer | `std::fs` already returns a `Result`. The others get a `Result`-based API where they report a failure. |
 | `std::mmap` | `std::fs` | Becomes an owning map type. |
-| `std::libc` | internal to `std` | Not a public API. |
-| `std::sync::{mutex, channel, wait}` | `std::sync` | No change. |
+| `std::libc` | Internal to `std` | Not a public API. |
+| `std::sync::{mutex, channel, wait, select, semaphore, broadcast, oneshot, watch, work_queue, jobs}` | `std::sync` | No change. |
 | `std::googletest` | `std::testing` or tools | Q17. |
-| `std::tensor`, `std::simd`, `std::collective` | undecided | Q5. |
+| `std::tensor`, `std::simd`, `std::collective` | Undecided | Q5. |
+| `std::algo::{sat, simplex, smt}` | Undecided | `vxc` uses `std::algo::smt` as its default prover. Under S4 a solver is a domain library, but the compiler needs it. Q6 decides. |
 | `std::nn`, `std::llama`, `std::bulk_hash`, `stdlib/graph` | `libs/nn`, `libs/llama`, `libs/bulk_hash`, `libs/graph` | Packages, imported with `--package` (Q6). |
 
 ## 9. How the library changes
@@ -675,7 +692,7 @@ code. A GPU batch hash, such as SHA-256 over many blocks, could be a distinctive
   impls (`derive`) for `Clone`, `Hash`, `PartialEq` and debug output? Both are language decisions,
   but the library API depends on them.
 - **Q11. Size type.** Are lengths and indices of host containers `usize` or `i64`? Vx's `usize`
-  traps on overflow and wraps at 2^63. Which index type does device code use? Today the indices
+  traps on overflow, and its range is 0 to 2^63 - 1. Which index type does device code use? Today the indices
   of `across` loops and of the atomic tensor functions are `i32`. Before a kernel starts, the
   host checks the size, so that these indices do not overflow (A6).
 - **Q14. Allocation failure.** Does a failed allocation abort, as in Rust, or return an error, as
@@ -702,18 +719,21 @@ code. A GPU batch hash, such as SHA-256 over many blocks, could be a distinctive
   LLVM as an `llvm.intr.assume`? Then `-O3` could remove the matching run-time check. An assume
   is only as sound as the prover. Too many assumes can also slow LLVM's optimizations. Or should
   the compiler remove the checks itself, as #1142 plans for `usize`?
-- **Q19. The cost of proofs.** Under C1, only a call to a proven form asks the prover for a
-  proof. Contracts make Z3 a hard requirement for a program that makes such a call. Each compile
-  also checks the library's bodies again, until the library ships precompiled (#220). I did not
-  measure this cost. Is it acceptable, and what is the limit?
+- **Q19. The cost of proofs.** Under C1, a call to a proven form asks the prover for a proof.
+  Public functions also state `ensures` clauses, and the prover checks them. So every program
+  that imports such a module needs the prover. The default prover is the solver written in Vx
+  (`std::algo::smt`), and Z3 is optional. Each compile also checks the library's bodies again,
+  until the library ships precompiled (#220). I did not measure this cost. Is it acceptable, and
+  what is the limit?
 - **Q20. The proven form of an access.** The proven form in C3 has its own name. What is that
   name, for example `at`? Does every container have one?
 
 **Process**
 
-- **Q10. Stability markers.** Do item attributes and `pub` visibility (#489) come first, or does a
-  doc comment tag with a lint come first as an interim step? What is the spelling of the opt-in
-  for an incubating feature? What is the schema of the attributes?
+- **Q10. Stability markers.** Do item attributes come first, or does a doc comment tag with a lint
+  come first as an interim step? Functions already have `pub` and `pkg`
+  (`docs/lang/visibility.md`). What is the spelling of the opt-in for an incubating feature?
+  What is the schema of the attributes?
 
 ## References
 
@@ -723,6 +743,8 @@ code. A GPU batch hash, such as SHA-256 over many blocks, could be a distinctive
 - `docs/language_rules_for_a_parallel_compiler.md`: why a signature must state where a function
   runs.
 - `docs/lane_reductions.md` and issue #3468: the lane routines.
+- `docs/lang/visibility.md` and discussion
+  [#1849](https://github.com/vx-lang/Vx/discussions/1849): the `pub` and `pkg` levels.
 - Rust: the `core`, `alloc` and `std` split, the stability attributes, and RFC 1105 (API
   evolution).
 - Zig: explicit allocators, no hidden allocation, and `std.crypto`.
