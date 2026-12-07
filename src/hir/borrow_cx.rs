@@ -15,9 +15,11 @@ use crate::hir::env::{BorrowRecord, RefProvenance};
 use crate::symbol::Symbol;
 use crate::syntax::Type;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 /// The active borrow table plus the NLL liveness that keeps it honest, and the rest of the frontend's
 /// borrow/move-checking state (moves, reference provenance, current parameters). See the module docs.
+#[derive(Clone)]
 pub(crate) struct BorrowCx {
     /// `variable -> its borrow records`. **Private**: readable for a conflict check only via
     /// [`Self::live_borrows`], which sweeps dead borrows before returning.
@@ -26,7 +28,7 @@ pub(crate) struct BorrowCx {
     /// last. The end of each statement puts its table back.
     pub(crate) before_statements: Vec<HashMap<Symbol, Vec<BorrowRecord>>>,
     /// What each open block names and declares (NLL). The innermost block is `.last()`.
-    block_liveness: Vec<BlockUses>,
+    block_liveness: Vec<Rc<BlockUses>>,
     /// The statement index currently being checked, one entry per open block. Innermost is `.last()`.
     current_stmt_idx: Vec<usize>,
     /// Whether borrow-conflict checks are suppressed (e.g. while typing a member-access receiver,
@@ -58,6 +60,8 @@ pub(crate) struct BorrowCx {
     pub(crate) current_params: HashMap<Symbol, Type>,
     /// The moves at each `break` and `continue` of the loops being checked, innermost last.
     pub(crate) loop_exits: Vec<LoopExits>,
+    /// The log of each loop body being checked, innermost last. See `check/loop_borrows.rs`.
+    pub(crate) loop_logs: Vec<crate::hir::check::loop_borrows::LoopBorrowLog>,
     /// How many of `loop_exits` are around the closure being checked. A `break` or `continue`
     /// in the closure needs a loop inside the closure.
     pub(crate) loops_outside_the_closure: usize,
@@ -104,7 +108,7 @@ pub(crate) struct BorrowCx {
 
 /// What a call uses after its arguments run, so an argument must not assign it. Each place is
 /// a variable, the index of its scope in `TypeChecker::scopes`, and a path in it.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct HeldByCall {
     /// The place that the call runs on: `g[0]` in `g[0].push(..)`. For the index of a tensor,
     /// the tensor.
@@ -134,12 +138,14 @@ pub(crate) struct BlockUses {
 
 /// What a loop's `break`s carry out of it and its `continue`s carry into its next pass: the
 /// moved marks, joined over every such statement.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct LoopExits {
     pub(crate) at_break: Option<Vec<HashSet<String>>>,
     /// The borrows at each `break` that a variable from before the loop holds. They reach the
     /// code after the loop, even when the rest of the body ends them.
     pub(crate) borrows_at_break: Vec<(Symbol, BorrowRecord)>,
+    /// The same at each `continue`. The next pass of the loop starts with them.
+    pub(crate) borrows_at_continue: Vec<(Symbol, BorrowRecord)>,
     /// The count of scopes outside the loop.
     pub(crate) outer_depth: usize,
     pub(crate) at_continue: Option<Vec<HashSet<String>>>,
@@ -170,6 +176,7 @@ impl Default for BorrowCx {
             store_target_vars: HashMap::new(),
             current_params: HashMap::new(),
             loop_exits: Vec::new(),
+            loop_logs: Vec::new(),
             loops_outside_the_closure: 0,
             views: HashMap::new(),
             foreign_views: HashMap::new(),
@@ -193,7 +200,7 @@ impl BorrowCx {
 
     /// Enter a block: install what it names and declares, and start at statement 0.
     pub(crate) fn enter_block(&mut self, uses: BlockUses) {
-        self.block_liveness.push(uses);
+        self.block_liveness.push(Rc::new(uses));
         self.current_stmt_idx.push(0);
     }
 
@@ -265,7 +272,10 @@ impl BorrowCx {
     /// in this pass, or in the next pass before the statement being checked. A statement that
     /// reads `name` anywhere counts as a read, so a branch is never missed.
     fn carried_borrow_live(&self, name: &str, root: usize) -> bool {
-        if self.is_running_task(name) {
+        if self.is_running_task(name)
+            || self.held_until_return.contains(name)
+            || self.drops.drop_reads_borrows(name)
+        {
             return true;
         }
         let decide = |block: &BlockUses, from: usize, to: usize| -> Option<bool> {
@@ -313,21 +323,6 @@ impl BorrowCx {
     /// The number of blocks open now. The innermost is `self.block_count() - 1`.
     pub(crate) fn block_count(&self) -> usize {
         self.block_liveness.len()
-    }
-
-    /// Record `seeds`, the borrows that the previous pass of a loop may have left.
-    pub(crate) fn seed_carried(&mut self, seeds: Vec<(Symbol, BorrowRecord)>) {
-        for (base, record) in seeds {
-            self.active_borrows.entry(base).or_default().push(record);
-        }
-    }
-
-    /// Forget the borrows seeded for the loop with body block `root`, at the end of its body.
-    pub(crate) fn forget_carried(&mut self, root: usize) {
-        for list in self.active_borrows.values_mut() {
-            list.retain(|r| r.carried_from != Some(root));
-        }
-        self.active_borrows.retain(|_, list| !list.is_empty());
     }
 
     /// A task started, and holds its borrows until [`Self::end_task`].
@@ -466,6 +461,10 @@ impl BorrowCx {
     /// borrowed.
     pub(crate) fn copy_borrows(&mut self, from: &str, to: &str, scope_depth: usize) {
         for (base, records) in &mut self.active_borrows {
+            // A variable does not hold a borrow of itself.
+            if base.as_ref() == to {
+                continue;
+            }
             let copies: Vec<BorrowRecord> = records
                 .iter()
                 .filter(|r| r.borrower_name.as_deref() == Some(from))
@@ -480,8 +479,8 @@ impl BorrowCx {
             }
             records.extend(copies);
         }
-        for borrowers in self.borrowers_ever.values_mut() {
-            if borrowers.contains(from) {
+        for (base, borrowers) in &mut self.borrowers_ever {
+            if base != to && borrowers.contains(from) {
                 borrowers.insert(to.to_string());
             }
         }
@@ -490,7 +489,12 @@ impl BorrowCx {
     /// `to` may point where anything that `from` reaches points: `to` holds every borrow that
     /// `from` holds, and every borrow that a variable `from` borrows holds, and so on. After
     /// `let x = it.next()`, `x` holds the borrow of the vector that `it` holds.
-    pub(crate) fn copy_borrows_through(&mut self, from: &str, to: &str, scope_depth: usize) {
+    pub(crate) fn copy_borrows_through(
+        &mut self,
+        from: &str,
+        to: &str,
+        scope_depth: usize,
+    ) -> Vec<String> {
         let mut reached: Vec<String> = Vec::new();
         let mut pending = vec![from.to_string()];
         while let Some(var) = pending.pop() {
@@ -506,6 +510,9 @@ impl BorrowCx {
                 .is_some_and(|b| reached.iter().any(|v| v == b))
         };
         for (base, records) in &mut self.active_borrows {
+            if base.as_ref() == to {
+                continue;
+            }
             // Two variables `from` reaches can hold one borrow. `to` gets one copy of it.
             let mut copies: Vec<BorrowRecord> = Vec::new();
             for r in records.iter().filter(|r| held_by_reached(r)) {
@@ -532,6 +539,7 @@ impl BorrowCx {
                 borrowers.insert(to.to_string());
             }
         }
+        reached
     }
 
     /// Every variable that has borrowed `base` in this function.
@@ -661,6 +669,34 @@ impl BorrowCx {
         self.shadowed = shadowed;
     }
 
+    /// Each borrow of a variable that the innermost loop body does not declare. For a name
+    /// that the body declares too, `inner_shadow_depth` gives the depth of that declaration, and
+    /// the borrows of the variable that it hides count.
+    pub(crate) fn outer_borrows_for_depth(
+        &self,
+        inner_shadow_depth: impl Fn(&str) -> Option<usize>,
+    ) -> Vec<(Symbol, BorrowRecord)> {
+        let mut out = Vec::new();
+        for (base, records) in &self.active_borrows {
+            if inner_shadow_depth(base.as_ref()).is_none() {
+                for r in records {
+                    out.push((base.clone(), r.clone()));
+                }
+            }
+        }
+        let mut seen_shadowed: HashSet<Symbol> = HashSet::new();
+        for (depth, base, records) in &self.shadowed {
+            if inner_shadow_depth(base.as_ref()) == Some(*depth)
+                && seen_shadowed.insert(base.clone())
+            {
+                for r in records {
+                    out.push((base.clone(), r.clone()));
+                }
+            }
+        }
+        out
+    }
+
     /// Clone the whole borrow table (a speculative/expression check restores it afterwards).
     pub(crate) fn snapshot(&self) -> HashMap<Symbol, Vec<BorrowRecord>> {
         self.active_borrows.clone()
@@ -752,13 +788,15 @@ impl BorrowCx {
     ) -> Vec<(Symbol, BorrowRecord)> {
         let mut added = Vec::new();
         for (base, list) in &self.active_borrows {
-            let mut old: Vec<&BorrowRecord> = before.get(base).into_iter().flatten().collect();
+            // How many copies of each record `before` has that this loop did not match yet.
+            let mut old: HashMap<&BorrowRecord, usize> = HashMap::new();
+            for r in before.get(base).into_iter().flatten() {
+                *old.entry(r).or_default() += 1;
+            }
             for r in list {
-                match old.iter().position(|o| *o == r) {
-                    Some(i) => {
-                        old.swap_remove(i);
-                    }
-                    None => added.push((base.clone(), r.clone())),
+                match old.get_mut(r) {
+                    Some(copies) if *copies > 0 => *copies -= 1,
+                    _ => added.push((base.clone(), r.clone())),
                 }
             }
         }
@@ -782,7 +820,7 @@ impl BorrowCx {
     ) -> Vec<(Symbol, BorrowRecord)> {
         let mut added = Vec::new();
         for (base, list) in &self.active_borrows {
-            let old = before.get(base).map(Vec::as_slice).unwrap_or(&[]);
+            let old: HashSet<&BorrowRecord> = before.get(base).into_iter().flatten().collect();
             for r in list.iter().filter(|r| !old.contains(r)) {
                 added.push((base.clone(), r.clone()));
             }

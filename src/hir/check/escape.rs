@@ -880,7 +880,7 @@ impl<'a> TypeChecker<'a> {
                 }
                 for var in passed_on {
                     if var != holder.as_ref() {
-                        self.borrow.copy_borrows(&var, holder.as_ref(), depth);
+                        self.copy_borrows_tracked(&var, holder.as_ref(), depth);
                     }
                 }
             }
