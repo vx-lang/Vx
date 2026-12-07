@@ -2929,7 +2929,7 @@ impl<'c> LowerToMelior<'c> for MemberAccessExpr {
         let MemberAccessExpr {
             base,
             member,
-            struct_name,
+            struct_ty,
             span: _,
         } = self;
         // The field of a reference is in the value that it points to. As a place, a `let mut`
@@ -2952,34 +2952,24 @@ impl<'c> LowerToMelior<'c> for MemberAccessExpr {
         let lowered = gen.generate_expr(base, block);
         gen.is_lvalue_context = prev_lvalue;
         let (base_val, base_ty, block) = lowered?;
-        let struct_name_opt = struct_name
-            .clone()
-            .or_else(|| crate::codegen::generator::llvm_struct_name(base_ty).map(Into::into));
+        // With no type from the checker, the LLVM struct type of the base names the struct.
+        let struct_ty = struct_ty.clone().or_else(|| {
+            crate::codegen::generator::llvm_struct_name(base_ty)
+                .map(|name| syntax::Type::Struct(name.into(), None))
+        });
 
         let is_ptr = base_ty.is_llvm_pointer_type();
 
-        if let Some(ref resolved_struct_name) = struct_name_opt {
-            let base_name = resolved_struct_name
-                .split('<')
-                .next()
-                .unwrap_or(resolved_struct_name.as_ref())
-                .to_string();
-            let mut mapping = std::collections::HashMap::new();
-            if resolved_struct_name.contains('<') && resolved_struct_name.ends_with('>') {
-                let inner_ty_str = &resolved_struct_name
-                    [resolved_struct_name.find('<').unwrap() + 1..resolved_struct_name.len() - 1];
-                let mut inner_tys = Vec::new();
-                for ty_arg in crate::syntax::split_type_args(inner_ty_str) {
-                    inner_tys.push(crate::codegen::lower::parse_type_arg(ty_arg));
-                }
-                if let Some(struct_decl) = gen.structs.get(base_name.as_str()) {
-                    for (i, param) in struct_decl.generics.iter().enumerate() {
-                        if i < inner_tys.len() {
-                            mapping.insert(param.name().into(), inner_tys[i].clone());
-                        }
-                    }
-                }
-            }
+        if let Some((base_name, args)) =
+            struct_ty.as_ref().and_then(syntax::Type::nominal_with_args)
+        {
+            let base_name = base_name.to_string();
+            let mapping = gen
+                .structs
+                .get(base_name.as_str())
+                .map_or_else(Default::default, |decl| {
+                    crate::codegen::lower::stmt::generic_arg_mapping(args, &decl.generics)
+                });
 
             if let Some(struct_decl) = gen.structs.get(base_name.as_str()).cloned() {
                 if let Some(field_idx) = struct_decl.fields.iter().position(|(n, _)| n == member) {
@@ -3057,19 +3047,9 @@ impl<'c> LowerToMelior<'c> for MemberAccessExpr {
                 }
             }
         }
-        println!(
-            "DEBUG PANIC: member={}, struct_name_opt={:?}, base_ty={}, base_val={:?}",
-            member, struct_name_opt, base_ty, base_val
+        panic!(
+            "no field `{member}` in the struct type {struct_ty:?}, with the MLIR type {base_ty}"
         );
-        if let Some(name) = &struct_name_opt {
-            let base_name = name.split('<').next().unwrap_or(name);
-            println!(
-                "DEBUG PANIC: gen.structs.get({:?}) = {:?}",
-                base_name,
-                gen.structs.get(base_name)
-            );
-        }
-        panic!("Cannot resolve member access {}", member);
     }
 }
 
