@@ -127,7 +127,8 @@ with.
 
 The cost doubles with each level of nested loops when each level leaves a borrow. A later check
 of an outer loop checks each inner loop again, including the later checks of that inner loop.
-Where each level leaves a borrow, depths 2, 6, 8 and 10 took 0.27 s, 0.73 s, 2.15 s and 8.45 s.
+Where each level leaves a borrow, depths 2, 6, 8 and 10 took 0.27 s, 0.73 s, 2.15 s and 8.45 s
+(debug builds, Apple M4, one run each).
 
 What it does not model:
 

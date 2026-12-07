@@ -145,13 +145,16 @@ fn a_copy_after_an_inner_loop_that_ends_the_borrow() -> i64 {
   return sum + *b + x;
 }
 
-// Each branch of the `if` leaves the loop, so no pass starts after the first one.
+// Each branch of the `if` leaves the loop, so neither branch leaves its borrow of `x` for a
+// later pass.
 fn each_branch_of_an_if_leaves_the_loop(c : bool) -> i64 {
   let zero = 0i64;
   let mut x = 1i64;
   let mut r = &zero;
+  let mut sum = 0i64;
   loop {
     x = 7i64;
+    sum = sum + *r;
     if c {
       r = &x;
       break;
@@ -160,7 +163,7 @@ fn each_branch_of_an_if_leaves_the_loop(c : bool) -> i64 {
       break;
     }
   }
-  return *r;
+  return sum + *r;
 }
 
 fn main() -> i32 {
