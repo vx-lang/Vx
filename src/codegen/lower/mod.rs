@@ -805,21 +805,6 @@ pub(crate) fn lower_usize_checked<'c>(
     Ok(Some(result))
 }
 
-/// One type argument of a monomorphized name, `usize` in `Vec<usize>`: a number is a
-/// const-generic argument, and anything else is read by the type parser.
-pub(crate) fn parse_type_arg(text: &str) -> syntax::Type {
-    let text = text.trim();
-    if !text.is_empty() && text.chars().all(|c| c.is_ascii_digit()) {
-        return syntax::Type::Const(Box::new(syntax::Expr::Number(
-            syntax::expr::NumberExpr::new(text.to_string(), None, syntax::Span::default()),
-        )));
-    }
-    let tokens = crate::lexer::Lexer::new(text).tokenize();
-    crate::parser::Parser::new(&tokens, text)
-        .parse_type()
-        .unwrap_or_else(|_| syntax::Type::Struct(text.to_string().into(), None))
-}
-
 /// The value of an integer constant of type `ty`, from its decimal text. MLIR reads the text at
 /// the width of `ty`: a `u64` above `i64::MAX` keeps its 64 bits, and an `i128` keeps its value.
 /// The checker refuses a value that `ty` cannot hold, so such a value is a compiler bug.

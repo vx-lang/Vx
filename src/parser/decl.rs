@@ -528,6 +528,8 @@ impl<'a> Parser<'a> {
         let mut offload = false;
         let mut levels: Option<Vec<crate::arch::Level>> = None;
         let mut count: Option<u64> = None;
+        let mut isa: Option<crate::symbol::Symbol> = None;
+        let mut features: Option<Vec<crate::symbol::Symbol>> = None;
 
         while !self.check(&TokenType::RightBrace) && !self.check(&TokenType::Eof) {
             // `transfer Memory::<From> -> Memory::<To> : <cost> [relaxed|sync]` -- a declared
@@ -697,6 +699,59 @@ impl<'a> Parser<'a> {
                         }
                     };
                 }
+                "isa" => {
+                    let mut name = match &self.advance().kind {
+                        TokenType::Identifier(s) => String::from(&**s),
+                        other => {
+                            return Err(self.error(&format!(
+                                "`isa:` expects a CPU name such as sifive-u74, got {:?}",
+                                other
+                            )))
+                        }
+                    };
+                    while self.match_token(&TokenType::Minus) {
+                        match &self.advance().kind {
+                            TokenType::Identifier(s) => {
+                                name.push('-');
+                                name.push_str(s);
+                            }
+                            other => {
+                                return Err(self.error(&format!(
+                                    "`isa:` expects a name after '-', got {:?}",
+                                    other
+                                )))
+                            }
+                        }
+                    }
+                    isa = Some(crate::symbol::Symbol::from(name.as_str()));
+                }
+
+                "features" => {
+                    self.consume(&TokenType::LeftBracket, "Expected '[' after 'features'")?;
+                    let mut listed: Vec<crate::symbol::Symbol> = Vec::new();
+                    while !self.check(&TokenType::RightBracket) && !self.check(&TokenType::Eof) {
+                        listed.push(match &self.advance().kind {
+                            TokenType::Identifier(s) => crate::symbol::Symbol::from(&**s),
+                            other => {
+                                return Err(self.error(&format!(
+                                "`features:` expects extension names such as v or zfh, got {:?}",
+                                other
+                            )))
+                            }
+                        });
+                        if !self.match_token(&TokenType::Comma) {
+                            break;
+                        }
+                    }
+                    self.consume(&TokenType::RightBracket, "Expected ']' after features list")?;
+                    if listed.is_empty() {
+                        return Err(self.error(
+                            "`features:` is empty, which says nothing; omit the field to leave it unstated",
+                        ));
+                    }
+                    features = Some(listed);
+                }
+
                 other => return Err(self.error(&format!("Unknown topology field '{}'", other))),
             }
             self.match_token(&TokenType::Comma);
@@ -741,6 +796,8 @@ impl<'a> Parser<'a> {
                 levels,
                 offload,
                 count,
+                isa,
+                features,
             },
         })
     }
@@ -3056,7 +3113,7 @@ fn distributed_matmul(a: Ref<Tensor<f32, [?, ?]>, Memory::CPU_DRAM>, b: Ref<Tens
                 if let Expr::MemberAccess(MemberAccessExpr {
                     base: inner_obj,
                     member,
-                    struct_name: _,
+                    struct_ty: _,
                     span: _,
                 }) = &**obj
                 {

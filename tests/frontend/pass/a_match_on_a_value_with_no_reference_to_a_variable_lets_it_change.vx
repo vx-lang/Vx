@@ -1,0 +1,135 @@
+//===- a_match_on_a_value_with_no_reference_to_a_variable_lets_it_change.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// In the first five functions, a `match` gives the name `r` to the result of `first`, which is
+// `&zero`. The other argument of `first` is a number that the code reads from a variable.
+// A number holds no reference, so `r` holds no borrow of that variable, and it can change in
+// the arm.
+//
+// In the last function, the name `a` points at a field of `n1`. It holds no borrow of the
+// reference variable `p`, so `p` can get a new value in the arm.
+//
+// Each arm reads the reference with `value_of`. The code generator cannot compile `*r` yet when
+// a `match` gives the name `r`.
+//
+// RUN: vxc %s --action print-ast 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: Function: a_match_on_a_call_with_a_computed_number
+// CHECK: Function: a_match_on_a_call_with_a_number_from_a_function
+// CHECK: Function: a_match_on_a_call_with_a_number_from_a_borrow
+// CHECK: Function: a_match_on_a_call_with_a_dereference
+// CHECK: Function: a_match_on_a_call_with_a_field_read
+// CHECK: Function: a_match_on_a_field_behind_a_reference_variable
+
+struct Number {
+  n : i64,
+}
+
+fn first(a : &i64, n : i64) -> &i64 {
+  return a;
+}
+
+fn value_of(a : &i64) -> i64 {
+  return *a;
+}
+
+// `*rx + 1i64` is a number.
+fn a_match_on_a_call_with_a_computed_number() -> i64 {
+  let zero = 0i64;
+  let mut x = 1i64;
+  let mut total = 0i64;
+  let rx = &x;
+  match first(&zero, *rx + 1i64) {
+    r => {
+      x = 5i64;
+      total = total + value_of(r);
+    }
+  }
+  return total + x;
+}
+
+// `value_of(rx)` returns a number.
+fn a_match_on_a_call_with_a_number_from_a_function() -> i64 {
+  let zero = 0i64;
+  let mut x = 1i64;
+  let mut total = 0i64;
+  let rx = &x;
+  match first(&zero, value_of(rx)) {
+    r => {
+      x = 5i64;
+      total = total + value_of(r);
+    }
+  }
+  return total + x;
+}
+
+// `value_of(&x)` returns a number, so the `&x` in it gives `r` no borrow.
+fn a_match_on_a_call_with_a_number_from_a_borrow() -> i64 {
+  let zero = 0i64;
+  let mut x = 1i64;
+  let mut total = 0i64;
+  match first(&zero, value_of(&x)) {
+    r => {
+      x = 5i64;
+      total = total + value_of(r);
+    }
+  }
+  return total + x;
+}
+
+// `*rx` is a number.
+fn a_match_on_a_call_with_a_dereference() -> i64 {
+  let zero = 0i64;
+  let mut x = 1i64;
+  let mut total = 0i64;
+  let rx = &x;
+  match first(&zero, *rx) {
+    r => {
+      x = 5i64;
+      total = total + value_of(r);
+    }
+  }
+  return total + x;
+}
+
+// `p.n` is a number.
+fn a_match_on_a_call_with_a_field_read() -> i64 {
+  let zero = 0i64;
+  let mut a = Number {
+    n : 1i64
+  };
+  let mut total = 0i64;
+  let p = &a;
+  match first(&zero, p.n) {
+    r => {
+      a.n = 5i64;
+      total = total + value_of(r);
+    }
+  }
+  return total + a.n;
+}
+
+fn a_match_on_a_field_behind_a_reference_variable() -> i64 {
+  let n1 = Number {
+    n : 1i64
+  };
+  let n2 = Number {
+    n : 2i64
+  };
+  let mut total = 0i64;
+  let mut p = &n1;
+  match &p.n {
+    a => {
+      p = &n2;
+      total = total + value_of(a) + p.n;
+    }
+  }
+  return total;
+}
+
+fn main() -> i32 {
+  return 0;
+}

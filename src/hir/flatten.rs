@@ -2675,7 +2675,7 @@ impl<'r> Lowerer<'r> {
     fn infer_expr_ty_in(&mut self, e: &Expr, locals: &mut InferLocals) -> Option<LoweredTy> {
         match e {
             Expr::Number(n) => Some(LoweredTy::Scalar(number_elem(n)?)),
-            Expr::EnumVariant(ev) => self.lower_ty_synth(&enum_construct_type(ev)?),
+            Expr::EnumVariant(ev) => self.lower_ty_synth(&ev.ty()),
             Expr::Identifier(id) if matches!(id.name.as_ref(), "true" | "false") => {
                 Some(LoweredTy::Scalar(ElementType::Bool))
             }
@@ -2728,7 +2728,7 @@ impl<'r> Lowerer<'r> {
             Expr::UnaryOp(u) => self.infer_expr_ty_in(&u.expr, locals),
             Expr::RelationalOp(_) => Some(LoweredTy::Scalar(ElementType::Bool)),
             Expr::LogicalOp(_) => Some(LoweredTy::Scalar(ElementType::Bool)),
-            Expr::StructInit(si) => self.lower_ty_synth(&Type::Struct(si.name.clone(), si.type_id)),
+            Expr::StructInit(si) => self.lower_ty_synth(&struct_literal_ty(si)),
             Expr::Topology(_) => Some(LoweredTy::Scalar(ElementType::I32)),
             Expr::AsCast(c) => Some(LoweredTy::Scalar(scalar_of(&c.target_ty)?)),
             Expr::FunctionCall(fc) => match crate::syntax::task_join_handle(e) {
@@ -2992,7 +2992,7 @@ impl<'r> Lowerer<'r> {
                 None,
                 false,
             )),
-            Expr::EnumVariant(ev) => enum_construct_type(ev),
+            Expr::EnumVariant(ev) => Some(ev.ty()),
             // A numeric literal's own scalar type (`let x = 5` -> `i32`), so an unannotated `let`
             // records its type in `ast_types` and a later chain resolves — `&x : &i32`, `&&x : &&i32`,
             // and a nested `**rr` can recover the pointee element. Without this the chain breaks at the
@@ -3055,7 +3055,7 @@ impl<'r> Lowerer<'r> {
             }
             // A struct literal has its named type (`let adder = |x| ..` -> the generated
             // `Closure_N` struct), so a closure local passed to `.map` is recognized as a closure. (#242)
-            Expr::StructInit(si) => Some(Type::Struct(si.name.clone(), si.type_id)),
+            Expr::StructInit(si) => Some(struct_literal_ty(si)),
             Expr::UnsafeBlock(u) => self.infer_ast_tail_in(&u.stmts, u.ret.as_deref(), locals),
             Expr::ComptimeBlock(cb) => self.infer_ast_tail_in(&cb.stmts, cb.ret.as_deref(), locals),
             // The value of a `spawn` region is its tail.
@@ -5222,7 +5222,7 @@ impl<'r> Lowerer<'r> {
         ev: &crate::syntax::EnumVariantExpr,
         starts_lifetime: bool,
     ) -> Lowered<Val> {
-        let base = base_name(&ev.enum_name);
+        let base = ev.enum_name.as_ref();
         let data = self
             .registry
             .enum_data
@@ -5237,9 +5237,7 @@ impl<'r> Lowerer<'r> {
             .ok_or(Decline::TypeNotModelled {
                 what: "a variant not in the enum",
             })? as u64;
-        let ty = enum_construct_type(ev).ok_or(Decline::TypeNotModelled {
-            what: "an enum construction with no concrete type arguments",
-        })?;
+        let ty = ev.ty();
         let (_, args) =
             nominal_name_and_args(&ty).expect("an enum construction has a nominal type");
         // The declared payload types, as the `match` side and the layout see them.
@@ -6260,15 +6258,12 @@ impl<'r> Lowerer<'r> {
             None => match self.struct_gid_by_name(&si.name) {
                 Some(g) => g,
                 // A generic struct whose layout depends on its arguments: the base is a stub,
-                // and the name carries the instance's arguments, so its layout is synthesized.
-                None => {
-                    let (base, args) = parse_struct_instance(si.name.as_ref());
-                    self.struct_instance_layout_of(base.as_str(), &args).ok_or(
-                        Decline::TypeNotModelled {
-                            what: "a struct with no GID",
-                        },
-                    )?
-                }
+                // so the layout of the instance is synthesized from the literal's arguments.
+                None => self
+                    .struct_instance_layout_of(si.name.as_ref(), &si.type_args)
+                    .ok_or(Decline::TypeNotModelled {
+                        what: "a struct with no GID",
+                    })?,
             },
         };
         // Zero alignment marks an incomplete layout that this worker must resolve before construction.
@@ -8082,7 +8077,7 @@ impl<'r> Lowerer<'r> {
                 // re-`Alloca` and store the slot *pointer*, not the value). A payload-free variant is a
                 // scalar and falls through to the general path. (#242)
                 if let Expr::EnumVariant(ev) = &l.expr {
-                    let base = base_name(&ev.enum_name);
+                    let base = ev.enum_name.as_ref();
                     let is_data = self
                         .registry
                         .enum_data
@@ -9522,19 +9517,6 @@ fn named_without_side_effects(e: &Expr) -> bool {
     }
 }
 
-/// Recover an enum construction's type without parsing its printed name.
-fn enum_construct_type(ev: &crate::syntax::EnumVariantExpr) -> Option<Type> {
-    let name = base_name(&ev.enum_name);
-    match &ev.type_args {
-        Some(args) if !args.is_empty() => Some(Type::GenericInstance(
-            Box::new(Type::Struct(name.into(), None)),
-            args.clone(),
-        )),
-        _ if !ev.enum_name.contains('<') => Some(Type::Enum(name.into(), None)),
-        _ => None,
-    }
-}
-
 /// The name before the type arguments: `"Option<i32>"` -> `"Option"`.
 ///
 /// Deliberately not a type parse. Most callers want the enum's own name to look up its registered
@@ -9643,6 +9625,15 @@ fn deref_to_pointee(ty: &Type) -> &Type {
     match ty {
         Type::Borrow { inner, .. } | Type::Pointer(inner, ..) | Type::Ref(inner, ..) => inner,
         other => other,
+    }
+}
+
+/// The type of a struct literal, with the ID of the struct when the checker found one.
+fn struct_literal_ty(si: &crate::syntax::StructInitExpr) -> Type {
+    if si.type_args.is_empty() {
+        Type::Struct(si.name.clone(), si.type_id)
+    } else {
+        si.ty()
     }
 }
 
