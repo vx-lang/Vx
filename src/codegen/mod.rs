@@ -36,30 +36,12 @@ use crate::syntax::*;
 /// limit that `promoteOwnedBuffers` in `src/dialect/VxLowering.cpp` uses for a local tensor.
 pub const STACK_TENSOR_BYTES: u64 = 4096;
 
-/// Whether a buffer of the static memref type `memty`, such as `memref<4x8xf32>`, is at most
-/// `STACK_TENSOR_BYTES`. An element type that is not a number counts as 8 bytes.
-pub fn fits_on_the_stack(memty: &str) -> bool {
-    let Some(shape) = memty
-        .strip_prefix("memref<")
-        .and_then(|b| b.split([',', '>']).next())
-    else {
-        return false;
-    };
-    let mut parts: Vec<&str> = shape.split('x').collect();
-    let Some(elem) = parts.pop() else {
-        return false;
-    };
-    let bytes: u64 = match elem {
-        "f16" | "bf16" => 2,
-        "f32" => 4,
-        "f64" => 8,
-        e if e.starts_with('i') => e[1..].parse::<u64>().map_or(8, |bits| bits.div_ceil(8)),
-        e if e.starts_with("f8") || e.starts_with("f4") => 1,
-        _ => 8,
-    };
-    let mut total = bytes;
-    for d in parts {
-        let Ok(n) = d.parse::<u64>() else {
+/// Whether a buffer with the extents `dims`, each element `elem_bytes` bytes, is at most
+/// `STACK_TENSOR_BYTES`. An extent known only when the program runs does not fit.
+pub fn fits_on_the_stack(dims: &[Option<i64>], elem_bytes: u64) -> bool {
+    let mut total = elem_bytes;
+    for d in dims {
+        let Some(n) = d.and_then(|n| u64::try_from(n).ok()) else {
             return false;
         };
         total = total.saturating_mul(n);
@@ -217,7 +199,7 @@ pub fn lower_to_llvm<'c>(context: &'c Context, module: &mut Module<'c>) -> Resul
     // the note on the copy of this pipeline in src/driver.rs. `vx-expand-narrow-floats` also runs
     // first, before a pass folds a conversion of a constant with MLIR's own rounding.
     let mut pipeline =
-        "builtin.module(vx-expand-narrow-floats,vx-count-callbacks,vx-libc-externs-to-llvm,vx-check-tensor-allocs,convert-vx-to-standard,vx-check-integer-division,vx-reorderable-reductions,vx-expand-narrow-floats,arith-expand{include-f8e8m0=true},vx-to-llvm,arith-expand{include-bf16=true},".to_string();
+        "builtin.module(vx-expand-narrow-floats,vx-count-callbacks,vx-libc-externs-to-llvm,vx-check-tensor-allocs,convert-vx-to-standard,vx-remove-unseen-drop-scopes,vx-check-integer-division,vx-reorderable-reductions,vx-expand-narrow-floats,arith-expand{include-f8e8m0=true},vx-to-llvm,arith-expand{include-bf16=true},".to_string();
     // `vx-libc-externs-to-llvm` makes a program's `malloc` and `free` the `llvm.func` that
     // the task lowering and finalize-memref-to-llvm reuse, so neither declares a second one.
     // symbol-dce drops the declarations that nothing calls.
@@ -230,7 +212,7 @@ pub fn lower_to_llvm<'c>(context: &'c Context, module: &mut Module<'c>) -> Resul
     pipeline.push_str(crate::driver::LINALG_TO_LOOPS);
     pipeline.push_str(",func.func(lower-affine),convert-scf-to-cf,vx-expand-strided-metadata,func.func(vx-promote-buffers-to-stack),func.func(vx-normalize-stack-buffers),func.func(lower-affine),");
     pipeline.push_str(crate::driver::VECTOR_TO_LLVM);
-    pipeline.push_str(",finalize-memref-to-llvm,convert-func-to-llvm,convert-index-to-llvm,convert-math-to-llvm,convert-math-to-libm,convert-func-to-llvm,vx-lower-host-asserts,convert-cf-to-llvm,convert-arith-to-llvm,convert-ub-to-llvm,reconcile-unrealized-casts,vx-c-abi,vx-lifetime-markers-on-allocas,vx-hide-program-symbols,vx-probe-stack,vx-order-relaxed-reads)");
+    pipeline.push_str(",vx-check-heap-allocs,finalize-memref-to-llvm,convert-func-to-llvm,convert-index-to-llvm,convert-math-to-llvm,convert-math-to-libm,convert-func-to-llvm,vx-lower-host-asserts,convert-cf-to-llvm,convert-arith-to-llvm,convert-ub-to-llvm,reconcile-unrealized-casts,vx-c-abi,vx-lifetime-markers-on-allocas,vx-hide-program-symbols,vx-probe-stack,vx-order-relaxed-reads)");
 
     melior::utility::parse_pass_pipeline(pass_manager.as_operation_pass_manager(), &pipeline)
         .map_err(|e| format!("Failed to parse pass pipeline: {}", e))?;

@@ -582,15 +582,22 @@ pub extern "C" fn vx_clock_ns() -> i64 {
     clock::precise() - start
 }
 
-/// The clock of `vx_clock_ns`, read the cheap way. It is never ahead of `vx_clock_ns`, and at
-/// most `clock::coarse_lag_ns()` behind it. Just after the start, the coarse clock can be behind
-/// the start, so the reading is 0 then.
-pub(crate) fn coarse_clock_ns() -> i64 {
-    let start = clock_start();
-    (clock::coarse() - start).max(0)
+/// A reading of the coarse clock, in the units of the system. A `drop` keeps it, and only a `drop`
+/// that needs its deadline gives it to `coarse_clock_ns_of`.
+pub(crate) fn coarse_reading() -> i64 {
+    // The start first, as in `vx_clock_ns`.
+    clock_start();
+    clock::coarse_ticks()
 }
 
-/// The reading of `clock::precise` at the first call of `vx_clock_ns` or `coarse_clock_ns`.
+/// The clock of `vx_clock_ns` at the reading `reading` of `coarse_reading`. It is never ahead of
+/// `vx_clock_ns`, and at most `clock::coarse_lag_ns()` behind it. Just after the start, the
+/// coarse clock can be behind the start, so the result is 0 then.
+pub(crate) fn coarse_clock_ns_of(reading: i64) -> i64 {
+    (clock::ticks_ns(reading) - clock_start()).max(0)
+}
+
+/// The reading of `clock::precise` at the first call of `vx_clock_ns` or `coarse_reading`.
 fn clock_start() -> i64 {
     static START: OnceLock<i64> = OnceLock::new();
     *START.get_or_init(clock::precise)
@@ -601,19 +608,47 @@ fn clock_start() -> i64 {
 /// at least every few milliseconds.
 #[cfg(target_os = "macos")]
 pub(crate) mod clock {
+    use std::sync::OnceLock;
+
+    #[repr(C)]
+    struct Timebase {
+        numer: u32,
+        denom: u32,
+    }
+
     extern "C" {
-        fn clock_gettime_nsec_np(clock_id: libc::clockid_t) -> u64;
+        fn mach_absolute_time() -> u64;
+        fn mach_approximate_time() -> u64;
+        fn mach_timebase_info(info: *mut Timebase) -> libc::c_int;
+    }
+
+    /// `ticks` of `mach_absolute_time` in nanoseconds, as `CLOCK_UPTIME_RAW` gives them. The
+    /// ratio is read once: `clock_gettime_nsec_np` asks for it at each call.
+    pub(crate) fn ticks_ns(ticks: i64) -> i64 {
+        let ticks = ticks as u64;
+        static RATIO: OnceLock<(u64, u64)> = OnceLock::new();
+        let (numer, denom) = *RATIO.get_or_init(|| {
+            let mut base = Timebase { numer: 0, denom: 0 };
+            let status = unsafe { mach_timebase_info(&mut base) };
+            assert!(status == 0 && base.denom != 0, "mach_timebase_info failed");
+            (u64::from(base.numer), u64::from(base.denom))
+        });
+        let ns = match ticks.checked_mul(numer) {
+            Some(product) => u128::from(product / denom),
+            None => u128::from(ticks) * u128::from(numer) / u128::from(denom),
+        };
+        i64::try_from(ns).unwrap_or(i64::MAX)
     }
 
     pub(crate) fn precise() -> i64 {
-        unsafe { clock_gettime_nsec_np(libc::CLOCK_UPTIME_RAW) as i64 }
+        ticks_ns(unsafe { mach_absolute_time() } as i64)
     }
 
-    pub(crate) fn coarse() -> i64 {
-        unsafe { clock_gettime_nsec_np(libc::CLOCK_UPTIME_RAW_APPROX) as i64 }
+    pub(crate) fn coarse_ticks() -> i64 {
+        unsafe { mach_approximate_time() as i64 }
     }
 
-    /// The most that `coarse` can be behind `precise`. On an M4, it was 2.2 ms behind in a busy
+    /// The most that `coarse_ticks` can be behind `precise`. On an M4, it was 2.2 ms behind in a busy
     /// loop.
     pub(crate) fn coarse_lag_ns() -> i64 {
         10_000_000
@@ -641,8 +676,13 @@ pub(crate) mod clock {
         read(libc::CLOCK_MONOTONIC)
     }
 
-    pub(crate) fn coarse() -> i64 {
+    pub(crate) fn coarse_ticks() -> i64 {
         read(libc::CLOCK_MONOTONIC_COARSE)
+    }
+
+    /// The ticks of `coarse_ticks` are nanoseconds.
+    pub(crate) fn ticks_ns(ticks: i64) -> i64 {
+        ticks
     }
 
     /// Two ticks of the coarse clock, which `clock_getres` gives. The kernel can move it on a
@@ -670,8 +710,12 @@ pub(crate) mod clock {
         ANCHOR.get_or_init(Instant::now).elapsed().as_nanos() as i64
     }
 
-    pub(crate) fn coarse() -> i64 {
+    pub(crate) fn coarse_ticks() -> i64 {
         precise()
+    }
+
+    pub(crate) fn ticks_ns(ticks: i64) -> i64 {
+        ticks
     }
 
     pub(crate) fn coarse_lag_ns() -> i64 {
@@ -831,7 +875,10 @@ mod timer {
             }));
             std::thread::Builder::new()
                 .name("vx-timer".into())
-                .spawn(move || run(t))
+                .spawn(move || {
+                    crate::ffi::crash_report::give_this_thread_a_signal_stack();
+                    run(t)
+                })
                 .expect("the system could not start the timer thread");
             t
         })
@@ -1238,7 +1285,10 @@ mod deadlock {
         WATCHER.call_once(|| {
             let started = std::thread::Builder::new()
                 .name("vx-deadlock".into())
-                .spawn(run);
+                .spawn(|| {
+                    crate::ffi::crash_report::give_this_thread_a_signal_stack();
+                    run()
+                });
             if let Err(e) = started {
                 eprintln!("vx: the system could not start the deadlock watcher: {e}");
                 std::process::abort();
@@ -1950,7 +2000,7 @@ mod tests {
     fn the_coarse_clock_is_never_ahead_and_never_behind_by_more_than_its_lag() {
         for _ in 0..100_000 {
             let before = vx_clock_ns();
-            let coarse = coarse_clock_ns();
+            let coarse = coarse_clock_ns_of(coarse_reading());
             let after = vx_clock_ns();
             assert!(coarse >= 0, "the coarse clock is below 0");
             assert!(coarse <= after, "the coarse clock is ahead");

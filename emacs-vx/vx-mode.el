@@ -46,8 +46,8 @@ The default matches the output of `vx-format'."
   "Type names that the Vx lexer treats as keywords.")
 
 (defconst vx-primitive-types
-  '("i4" "i8" "i16" "i32" "i64" "i128"
-    "u4" "u8" "u16" "u32" "u64" "u128"
+  '("i4" "i8" "i16" "i32" "i64" "i128" "i256"
+    "u4" "u8" "u16" "u32" "u64" "u128" "u256"
     "f16" "bf16" "f32" "f64" "bool" "usize" "isize")
   "Built-in number and boolean types.")
 

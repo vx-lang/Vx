@@ -356,6 +356,7 @@ pub(crate) struct CheckerSnapshot {
     next_id: u32,
     current_return_type: Option<Type>,
     current_function: String,
+    current_package: Option<crate::symbol::Symbol>,
     current_assignment_target: Option<String>,
     pending_lets: Vec<(String, usize)>,
     used_vars: std::collections::HashSet<crate::symbol::Symbol>,
@@ -449,6 +450,7 @@ impl<'a> TypeChecker<'a> {
             next_id,
             current_return_type,
             current_function,
+            current_package,
             current_assignment_target,
             pending_lets,
             used_vars,
@@ -522,6 +524,7 @@ impl<'a> TypeChecker<'a> {
             next_id: *next_id,
             current_return_type: current_return_type.clone(),
             current_function: current_function.clone(),
+            current_package: current_package.clone(),
             current_assignment_target: current_assignment_target.clone(),
             pending_lets: pending_lets.clone(),
             used_vars: used_vars.clone(),
@@ -599,6 +602,7 @@ impl<'a> TypeChecker<'a> {
             next_id,
             current_return_type,
             current_function,
+            current_package,
             current_assignment_target,
             pending_lets,
             used_vars,
@@ -672,6 +676,7 @@ impl<'a> TypeChecker<'a> {
         self.next_id = next_id;
         self.current_return_type = current_return_type;
         self.current_function = current_function;
+        self.current_package = current_package;
         self.current_assignment_target = current_assignment_target;
         self.pending_lets = pending_lets;
         self.used_vars = used_vars;

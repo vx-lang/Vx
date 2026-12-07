@@ -10,8 +10,8 @@
 //
 // A literal with no suffix, where nothing around it gives it a type, is at most an `i64`. A
 // literal from 2^63 up to 2^64 - 1 is an error that suggests a `u64` suffix. It used to crash
-// the code generator. A literal that needs more than 64 bits is an error, unless its type is
-// `i128` or `u128`.
+// the code generator. A literal that needs more than 64 bits is an error, unless it has a type
+// that holds it, such as `i128` or `u256`.
 
 fn id<T>(x : T) -> T {
   return x;
@@ -39,7 +39,8 @@ fn main() -> i32 {
   // An `i128` holds it.
   // CHECK-NOT: Error[E3045] at {{.*}}.vx:[[@LINE+1]]:
   let huge : i128 = 0x1_0000_0000_0000_0000;
-  // CHECK: Error[E3045] at {{.*}}.vx:[[@LINE+1]]:14: 0x1_0000_0000_0000_0000 needs more than 64 bits
+  // CHECK: Error[E3045] at {{.*}}.vx:[[@LINE+2]]:14: 0x1_0000_0000_0000_0000 needs more than 64 bits
+  // CHECK-NEXT: note: give it a type that holds it, such as `i128`, `u128`, `i256` or `u256`
   let wide = 0x1_0000_0000_0000_0000;
   return 0;
 }

@@ -673,7 +673,7 @@ impl<'a> TypeChecker<'a> {
             Expr::FunctionCall(_) | Expr::StructInit(_) => {
                 made.push(self.check_expr_type_probe(e));
             }
-            Expr::EnumVariant(v) => made.push(Type::Enum(v.enum_name.clone(), None)),
+            Expr::EnumVariant(v) => made.push(v.ty()),
             _ => {}
         });
         made.iter().any(|t| {
@@ -2382,7 +2382,7 @@ impl<'a> TypeChecker<'a> {
                             e.span,
                         ))),
                         member: cap_name.clone(),
-                        struct_name: Some(struct_name.clone().into()),
+                        struct_ty: Some(Type::Struct(struct_name.clone().into(), None)),
                         span: e.span,
                     });
                     // Only a moved capture that the body changes needs `mut`: a tensor. The
@@ -2477,6 +2477,7 @@ impl<'a> TypeChecker<'a> {
 
                 *expr = Expr::StructInit(StructInitExpr {
                     name: struct_name.clone().into(),
+                    type_args: Vec::new(),
                     fields,
                     type_id: None,
                     made_by_the_compiler: true,
