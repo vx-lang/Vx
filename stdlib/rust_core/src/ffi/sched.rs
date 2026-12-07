@@ -66,7 +66,7 @@ pub(crate) struct TaskLocals {
 
 impl TaskLocals {
     /// Swaps these values with the values of this thread.
-    fn swap_with_thread(&mut self) {
+    pub(crate) fn swap_with_thread(&mut self) {
         crate::ffi::tasks::swap_marks(&mut self.mark, &mut self.put_aside);
         lines::swap_with_thread(&mut self.line, &mut self.to_stderr);
         crate::ffi::tasks::swap_site(&mut self.site);

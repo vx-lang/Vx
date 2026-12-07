@@ -18,20 +18,6 @@ use crate::hir::expr::expected_numeric_elem;
 use std::collections::HashMap;
 
 impl<'a> TypeChecker<'a> {
-    /// Recover arguments for compiler-generated enum expressions that carry only a name.
-    /// Parsed enum expressions retain structural arguments instead.
-    fn enum_name_as_type(&self, enum_name: &str) -> Option<Type> {
-        match crate::parser::types::parse_type_text(enum_name)? {
-            Type::GenericInstance(base, args) => Some(Type::GenericInstance(
-                base,
-                args.into_iter()
-                    .map(|a| self.as_scoped_generic(a))
-                    .collect(),
-            )),
-            _ => None,
-        }
-    }
-
     /// A bare name that is not a declared nominal is a generic parameter still in scope, not a
     /// struct: `Option<T>::Some(v: T)` has to match its own `Generic("T")` payload (#242).
     /// `void` is built in, so it is never declared, and stays `void`.
@@ -57,19 +43,15 @@ impl<'a> TypeChecker<'a> {
                 payload,
                 span,
             }) => {
-                let args =
-                    type_args.get_or_insert_with(|| match self.enum_name_as_type(enum_name) {
-                        Some(Type::GenericInstance(_, args)) => args,
-                        _ => Vec::new(),
-                    });
+                assert!(
+                    !enum_name.contains('<'),
+                    "the enum value `{enum_name}::{variant}` has its type arguments in its name"
+                );
+                let args = type_args.get_or_insert_with(Vec::new);
                 for arg in args.iter_mut() {
                     *arg = self.as_scoped_generic(arg.clone());
                 }
-                let actual_enum_name = if let Some(idx) = enum_name.find('<') {
-                    &enum_name[..idx]
-                } else {
-                    enum_name.as_ref()
-                };
+                let actual_enum_name = enum_name.as_ref();
 
                 if let Some(enum_decl) = self.env.enums.get(actual_enum_name) {
                     if let Some((_, expected_payload)) =
@@ -211,12 +193,21 @@ impl<'a> TypeChecker<'a> {
                         if poisoned {
                             crate::registry::ambiguous_import_message("Enum", enum_name)
                         } else {
-                            let base = enum_name.split('<').next().unwrap_or(enum_name);
-                            let hint = self.missing_import_hint(base);
-                            if hint.is_empty() {
-                                format!("Unknown enum {}", enum_name)
+                            // The enum as the program wrote it, such as `Maybe<i32>`.
+                            let written = if args.is_empty() {
+                                enum_name.to_string()
                             } else {
-                                format!("Unknown enum {}.{}", enum_name, hint)
+                                Type::GenericInstance(
+                                    Box::new(Type::Struct(enum_name.clone(), None)),
+                                    args.clone(),
+                                )
+                                .to_string()
+                            };
+                            let hint = self.missing_import_hint(enum_name);
+                            if hint.is_empty() {
+                                format!("Unknown enum {}", written)
+                            } else {
+                                format!("Unknown enum {}.{}", written, hint)
                             }
                         },
                         Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
@@ -749,22 +740,33 @@ impl<'a> TypeChecker<'a> {
         match expr {
             Expr::StructInit(StructInitExpr {
                 name,
+                type_args,
                 fields,
                 type_id,
                 made_by_the_compiler,
                 span: literal_span,
             }) => {
                 let literal_span = *literal_span;
-                let resolved_name = name.clone();
-                let mut base_name = resolved_name.clone();
-                let mut generic_args = Vec::new();
-
-                if let Type::GenericInstance(inner, args) = self.parse_ty_str(&resolved_name) {
-                    if let Type::Struct(s, _) = *inner {
-                        base_name = s;
-                    }
-                    generic_args = args;
-                }
+                assert!(
+                    !name.contains('<'),
+                    "the struct literal `{name}` has its type arguments in its name"
+                );
+                let base_name = name.clone();
+                let mut generic_args: Vec<Type> = type_args
+                    .iter()
+                    .map(|t| self.resolve_parsed_type(t.clone()))
+                    .collect();
+                // The struct as the program wrote it, `Pair<i64>`, for the messages.
+                let written_name: crate::symbol::Symbol = if type_args.is_empty() {
+                    name.clone()
+                } else {
+                    Type::GenericInstance(
+                        Box::new(Type::Struct(name.clone(), None)),
+                        type_args.clone(),
+                    )
+                    .to_string()
+                    .into()
+                };
                 if !*made_by_the_compiler {
                     self.check_struct_literal_module(base_name.as_ref(), &literal_span);
                 }
@@ -865,9 +867,7 @@ impl<'a> TypeChecker<'a> {
                                 .iter()
                                 .map(|g| inferred[g.as_str()].clone())
                                 .collect();
-                            let spelled: Vec<String> =
-                                generic_args.iter().map(|t| t.to_string()).collect();
-                            *name = format!("{}<{}>", base_name, spelled.join(", ")).into();
+                            *type_args = generic_args.iter().map(const_extent).collect();
                             *type_id = None;
                         }
                     }
@@ -887,7 +887,7 @@ impl<'a> TypeChecker<'a> {
                             if !self.speculating {
                                 self.errors.push(format!(
                                     "Struct '{}' has no field '{}'",
-                                    resolved_name, f_name
+                                    written_name, f_name
                                 ));
                             }
                             self.check_expr_type_flag(f_expr, consume); // evaluate to find errors
@@ -956,7 +956,7 @@ impl<'a> TypeChecker<'a> {
                         if !fields.iter().any(|(n, _)| n == expected_name) && !self.speculating {
                             self.errors.push(format!(
                                 "Missing field '{}' in initialization of struct '{}'",
-                                expected_name, resolved_name
+                                expected_name, written_name
                             ));
                         }
                     }
@@ -968,11 +968,11 @@ impl<'a> TypeChecker<'a> {
                         if self.worker.global.registry.is_ambiguous_nominal(&base_name) {
                             self.errors.push(crate::registry::ambiguous_import_message(
                                 "Struct",
-                                &resolved_name,
+                                &written_name,
                             ));
                         } else {
                             self.errors
-                                .push(format!("Unknown struct {} (expr.rs:2175)", resolved_name));
+                                .push(format!("Unknown struct {} (expr.rs:2175)", written_name));
                         }
                     }
                     for (_, f_expr) in fields.iter_mut() {
@@ -986,7 +986,7 @@ impl<'a> TypeChecker<'a> {
                     // The *returned* type keeps GID `None` (as before) so struct type-identity
                     // comparisons are unchanged; the resolved GID rides on the `type_id` field for
                     // the flat-HIR lowerer to consume (#199).
-                    Type::Struct(resolved_name, None)
+                    Type::Struct(base_name, None)
                 }
             }
             _ => panic!("Expected IndexAccess, got {:?}", expr),
@@ -1055,5 +1055,23 @@ impl<'a> TypeChecker<'a> {
             }
             _ => panic!("Expected IndexAccess, got {:?}", expr),
         }
+    }
+}
+
+/// The argument of a `const` parameter that unification found from a tensor extent: it spells
+/// the extent `4` as `Generic("4")`. A literal keeps it as the constant `4`, as the parser reads
+/// `Grid<4>`.
+fn const_extent(ty: &Type) -> Type {
+    match ty {
+        Type::Generic(name, None)
+            if !name.is_empty() && name.chars().all(|c| c.is_ascii_digit()) =>
+        {
+            Type::Const(Box::new(Expr::Number(crate::syntax::NumberExpr::new(
+                name.to_string(),
+                None,
+                crate::syntax::Span::default(),
+            ))))
+        }
+        other => other.clone(),
     }
 }
