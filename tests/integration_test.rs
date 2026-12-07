@@ -23,6 +23,7 @@ mod integration_test {
     mod codegen_determinism;
     mod collective_test;
     mod compile_test;
+    mod compile_time_of_ifs_in_a_row;
     mod compile_time_of_nested_ifs;
     mod compile_time_of_string_literals;
     mod compile_time_of_vec_calls;
@@ -32,6 +33,7 @@ mod integration_test {
     mod device_pool_test;
     mod differential_pairs_hold;
     mod editor_modes_have_lexer_keywords;
+    mod emit_exe_writes_a_program;
     mod emit_obj_produces_objects;
     mod entry_block_allocas_test;
     mod flat_codegen_differential;

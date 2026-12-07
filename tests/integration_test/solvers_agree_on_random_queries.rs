@@ -9,11 +9,12 @@
 // z3 and the solver written in Vx answer small random queries: linear integer queries (QF_LIA),
 // nonlinear ones (QF_NIA) and bit-vector ones (QF_BV). vxc checks each answer of the solver written
 // in Vx, and no answer may be `sat` from one solver and `unsat` from the other. The solver written in
-// Vx must answer each QF_LIA and QF_BV query. Nonlinear integer arithmetic has no method that always
-// answers, so the test prints each QF_NIA query that gets `unknown`.
+// Vx must answer each QF_LIA and QF_BV query, and each QF_NIA query of the fixed seed.
 //
 // The queries come from a fixed seed, so each run asks the same ones. For a longer search, set
-// VX_FUZZ_SEED and VX_FUZZ_COUNT, for example VX_FUZZ_SEED=7 VX_FUZZ_COUNT=5000.
+// VX_FUZZ_SEED and VX_FUZZ_COUNT, for example VX_FUZZ_SEED=7 VX_FUZZ_COUNT=5000. Nonlinear integer
+// arithmetic has no method that always answers, so such a run prints each QF_NIA query that gets
+// `unknown`.
 //
 //===----------------------------------------------------------------------===//
 
@@ -194,6 +195,7 @@ fn z3_and_the_vx_solver_agree_on_random_queries() {
     let count: usize = std::env::var("VX_FUZZ_COUNT")
         .map(|s| s.parse().expect("VX_FUZZ_COUNT is a number"))
         .unwrap_or(300);
+    let fixed_seed = std::env::var("VX_FUZZ_SEED").is_err();
     let mut r = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
 
     let mut z3 = Command::new("z3")
@@ -237,11 +239,13 @@ fn z3_and_the_vx_solver_agree_on_random_queries() {
     let _ = writeln!(z3_in, "(exit)");
     let _ = z3.wait();
     if !nonlinear_unknown.is_empty() {
-        eprintln!(
+        let report = format!(
             "the solver written in Vx answered unknown to {} QF_NIA queries:\n{}",
             nonlinear_unknown.len(),
             nonlinear_unknown.join("\n")
         );
+        assert!(!fixed_seed, "{report}");
+        eprintln!("{report}");
     }
     // Each QF_LIA and QF_BV query is small, so each has an answer. Both answers occur, so vxc checks
     // values and proofs.

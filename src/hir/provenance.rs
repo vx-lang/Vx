@@ -786,7 +786,7 @@ impl<'a> ProvWalk<'a> {
             }
             Expr::StructInit(s) => {
                 let v = self.join_all(s.fields.iter().map(|(_, f)| f));
-                (v, Some(Type::Struct(s.name.clone(), None)))
+                (v, Some(s.ty()))
             }
             Expr::EnumVariant(v) => (self.join_all(v.payload.iter().flatten()), None),
             Expr::Array(a) => (self.join_all(&a.elements), None),

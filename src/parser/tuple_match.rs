@@ -362,7 +362,7 @@ fn element(value: &Expr, i: usize) -> Expr {
     Expr::MemberAccess(MemberAccessExpr {
         base: Box::new(value.clone()),
         member: format!("_{i}").into(),
-        struct_name: None,
+        struct_ty: None,
         span: Span::default(),
     })
 }

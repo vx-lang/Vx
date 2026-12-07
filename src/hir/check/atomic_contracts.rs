@@ -65,6 +65,35 @@ fn reads_only_name(e: &Expr) -> Option<&str> {
     }
 }
 
+/// Every function that a checker knows by name: the plain ones, the generic templates, and
+/// `instances`, the ones that the checker made so far.
+pub(crate) fn known_functions<'f>(
+    env: &'f crate::hir::GlobalAstEnv<'f>,
+    instances: &'f [(Function, u64)],
+) -> impl Iterator<Item = (&'f crate::symbol::Symbol, &'f Function)> {
+    let syntax = env.syntax_functions.iter().map(|(n, f)| (n, *f));
+    let templates = env.generic_functions.iter().map(|(n, (f, _))| (n, *f));
+    let instances = instances.iter().map(|(f, _)| (&f.name, f));
+    syntax.chain(templates).chain(instances)
+}
+
+/// The parameters with an atomic clause, for each of `functions` that has one. A call to a
+/// generic function names the template before its body is checked and the instance after, so
+/// both are here.
+/// A function that says `writes_only()` or `reads_only(t)` is here too. The proof reads each
+/// argument that is not atomic as a read.
+pub(crate) fn atomic_contracts_of<'f>(
+    functions: impl Iterator<Item = (&'f crate::symbol::Symbol, &'f Function)>,
+) -> HashMap<String, Vec<usize>> {
+    functions
+        .filter_map(|(name, f)| {
+            let params = atomic_params(f);
+            (!params.is_empty() || writes_nothing(f) || f.ensures.iter().any(is_reads_only))
+                .then(|| (name.as_ref().to_string(), params))
+        })
+        .collect()
+}
+
 /// The parameters of `f` that a `reads_only` clause names, by position.
 fn reads_only_params(f: &Function) -> Vec<usize> {
     let names: HashSet<&str> = f.ensures.iter().filter_map(reads_only_name).collect();
@@ -501,19 +530,10 @@ impl crate::hir::TypeChecker<'_> {
         }
     }
 
-    /// The parameters with an atomic clause, for each function that has one. A call to a generic
-    /// function names the template before its body is checked and the instance after, so both
-    /// are here.
-    /// A function that says `writes_only()` or `reads_only(t)` is here too. The proof reads
-    /// each argument that is not atomic as a read.
+    /// The parameters with an atomic clause, for each function that has one. See
+    /// `atomic_contracts_of`.
     pub(crate) fn atomic_contracts(&self) -> HashMap<String, Vec<usize>> {
-        self.known_functions()
-            .filter_map(|(name, f)| {
-                let params = atomic_params(f);
-                (!params.is_empty() || writes_nothing(f) || f.ensures.iter().any(is_reads_only))
-                    .then(|| (name.as_ref().to_string(), params))
-            })
-            .collect()
+        atomic_contracts_of(self.known_functions())
     }
 
     /// The declared effects of the visible functions.
@@ -536,13 +556,9 @@ impl crate::hir::TypeChecker<'_> {
         }
     }
 
-    /// Every function the checker knows by name: the plain ones, the generic templates and the
-    /// instances made so far.
+    /// Every function the checker knows by name. See the free function `known_functions`.
     fn known_functions(&self) -> impl Iterator<Item = (&crate::symbol::Symbol, &Function)> {
-        let syntax = self.env.syntax_functions.iter().map(|(n, f)| (n, *f));
-        let templates = self.env.generic_functions.iter().map(|(n, (f, _))| (n, *f));
-        let instances = self.mono.functions.iter().map(|(f, _)| (&f.name, f));
-        syntax.chain(templates).chain(instances)
+        known_functions(self.env, &self.mono.functions)
     }
 
     /// E8007 for the `reads_only` clauses of `f`. Each one names a `&` tensor parameter. The

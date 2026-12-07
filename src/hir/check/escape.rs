@@ -177,7 +177,7 @@ impl<'a> TypeChecker<'a> {
         let Expr::Identifier(holder) = part else {
             return;
         };
-        if !through_mut || !self.borrow.drops.drop_reads_borrows(holder.name.as_ref()) {
+        if !through_mut || !self.drops_owner_reads_borrows(holder.name.as_ref()) {
             return;
         }
         self.errors.error_with_code(
@@ -994,11 +994,7 @@ impl<'a> TypeChecker<'a> {
                 self.struct_field_type(&name, &args, &m.member)
                     .unwrap_or(Type::Unknown)
             }
-            Expr::StructInit(s) => {
-                let base: crate::symbol::Symbol =
-                    s.name.split('<').next().unwrap_or(&s.name).into();
-                Type::Struct(base, None)
-            }
+            Expr::StructInit(s) => Type::Struct(s.name.clone(), None),
             // An element of a tensor is a number, and `out[g]` of a tensor with more dimensions
             // is a tensor of the rest. Neither holds a reference, so a store into one, such as
             // `y[r] = lanes::sum(&part, 256)` or `lanes::copy(&mut out[g], &acc[w], ..)`, keeps
@@ -1114,6 +1110,8 @@ impl<'a> TypeChecker<'a> {
             };
             match expr {
                 Expr::Identifier(id) => found.push(id.name.clone()),
+                // `f as || -> i64` is `f`, with the type written out.
+                Expr::AsCast(c) => add(&c.expr, found),
                 Expr::If(i) => {
                     add_block(&i.then_block);
                     add_block(i.else_block.as_deref().unwrap_or_default());

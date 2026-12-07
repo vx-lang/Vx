@@ -76,8 +76,12 @@ pub(crate) fn infer_number_literal(s: &str) -> Result<(String, Option<ElementTyp
             s, prefix
         ));
     }
-    let value = u128::from_str_radix(&digits, base)
-        .map_err(|_| format!("'{}' does not fit in 128 bits", s))?;
+    // Each digit is valid in `base`: `split_number_literal` stops at the first that is not.
+    let value = num_bigint::BigUint::parse_bytes(digits.as_bytes(), base)
+        .expect("digits of the literal's base");
+    if value.bits() > 256 {
+        return Err(format!("'{}' does not fit in 256 bits", s));
+    }
     Ok((value.to_string(), el_ty))
 }
 
@@ -832,9 +836,9 @@ impl<'a> Parser<'a> {
                 }
                 self.consume(&TokenType::RightBrace, "Expected '}'")?;
                 self.record(RecordedKind::StructLiteral, start);
-                Self::apply_type_args(&mut call_name, parsed_type_args);
                 Ok(Expr::StructInit(StructInitExpr {
                     name: call_name.into(),
+                    type_args: parsed_type_args.unwrap_or_default(),
                     fields,
                     type_id: None,
                     made_by_the_compiler: false,
@@ -1045,12 +1049,13 @@ impl<'a> Parser<'a> {
                 span: star_span,
             }));
         } else if self.check(&TokenType::Unsafe) {
-            // The `unsafe` token, so a warning about the block points at it.
+            // The `unsafe` token, so a warning about the block points at it. Its own expansion
+            // id, so `--no-trusted-code` finds the file that wrote it.
             let unsafe_span = crate::syntax::Span {
                 line: self.peek().line,
                 column: self.peek().column,
                 length: self.peek().length,
-                expansion: self.expansion(),
+                expansion: self.peek().expansion,
             };
             self.advance();
             self.consume(&TokenType::LeftBrace, "Expected '{' after unsafe")?;
@@ -1429,6 +1434,7 @@ impl<'a> Parser<'a> {
                             let name = self.tuple_struct(elems.len())?;
                             Expr::StructInit(StructInitExpr {
                                 name: name.into(),
+                                type_args: Vec::new(),
                                 fields: elems
                                     .into_iter()
                                     .enumerate()
@@ -1781,7 +1787,7 @@ impl<'a> Parser<'a> {
                             expr = Expr::MemberAccess(MemberAccessExpr {
                                 base: Box::new(expr),
                                 member: format!("_{part}").into(),
-                                struct_name: None,
+                                struct_ty: None,
                                 span: name_span,
                             });
                         }
@@ -1811,7 +1817,7 @@ impl<'a> Parser<'a> {
                     expr = Expr::MemberAccess(MemberAccessExpr {
                         base: Box::new(expr),
                         member: ident.into(),
-                        struct_name: None,
+                        struct_ty: None,
                         span: name_span,
                     });
                 }
@@ -2177,6 +2183,37 @@ mod tests {
     }
 
     #[test]
+    fn a_struct_literal_keeps_its_type_arguments_out_of_its_name() {
+        let expr = parse_expr("Pair<Grid<4>, i64> { a : g, b : 1i64 }");
+        let Expr::StructInit(literal) = expr else {
+            panic!("expected a struct literal, got {expr:?}");
+        };
+        assert_eq!(literal.name.as_ref(), "Pair");
+        assert_eq!(literal.type_args.len(), 2);
+        assert_eq!(literal.type_args[0].to_string(), "Grid<4>");
+        assert_eq!(literal.type_args[1], Type::Scalar(ElementType::I64));
+        assert_eq!(literal.ty().to_string(), "Pair<Grid<4>, i64>");
+    }
+
+    #[test]
+    fn a_self_struct_literal_gets_the_type_arguments_of_the_impl() {
+        let input = "Self { a : x }";
+        let tokens = Lexer::new(input).tokenize();
+        let mut parser = Parser::new(&tokens, input);
+        let t = Type::Generic("T".into(), None);
+        parser.impl_self = Some(Type::GenericInstance(
+            Box::new(Type::Struct("Pair".into(), None)),
+            vec![t.clone()],
+        ));
+        let expr = parser.parse_expr().expect("a struct literal");
+        let Expr::StructInit(literal) = expr else {
+            panic!("expected a struct literal, got {expr:?}");
+        };
+        assert_eq!(literal.name.as_ref(), "Pair");
+        assert_eq!(literal.type_args, vec![t]);
+    }
+
+    #[test]
     fn test_parse_generic_vector() {
         let input = "Vec<i32>::new()";
         let expr = parse_expr(input);
@@ -2489,13 +2526,21 @@ mod tests {
     }
 
     #[test]
-    fn a_hex_literal_wider_than_128_bits_is_an_error() {
-        let err = infer_number_literal("0x1_0000_0000_0000_0000_0000_0000_0000_0000").unwrap_err();
-        assert!(err.contains("128 bits"), "{err}");
-        // The largest value that does fit.
+    fn a_hex_literal_wider_than_256_bits_is_an_error() {
+        let err = infer_number_literal(&format!("0x1{}", "0".repeat(64))).unwrap_err();
+        assert!(err.contains("256 bits"), "{err}");
+        // The largest value that does fit, and the first value past 128 bits.
         assert_eq!(
-            infer_number_literal("0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF").unwrap(),
-            (u128::MAX.to_string(), None)
+            infer_number_literal(&format!("0x{}u256", "f".repeat(64))).unwrap(),
+            (
+                "115792089237316195423570985008687907853269984665640564039457584007913129639935"
+                    .to_string(),
+                Some(ElementType::U256)
+            )
+        );
+        assert_eq!(
+            infer_number_literal("0x1_0000_0000_0000_0000_0000_0000_0000_0000").unwrap(),
+            ("340282366920938463463374607431768211456".to_string(), None)
         );
     }
 
