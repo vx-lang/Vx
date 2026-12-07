@@ -26,3 +26,4 @@ fn main() -> i32 {
 
 // EXPECT: last 12
 // EXIT: -6
+// STDERR: panic: SliceBuf: index out of range

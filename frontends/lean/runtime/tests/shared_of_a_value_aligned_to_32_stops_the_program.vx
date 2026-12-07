@@ -20,3 +20,4 @@ fn main() -> i32 {
 
 // EXPECT: before new
 // EXIT: -6
+// STDERR: Shared: the value needs an alignment of more than 16 bytes
