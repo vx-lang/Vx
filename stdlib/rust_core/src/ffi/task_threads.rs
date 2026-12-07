@@ -224,12 +224,21 @@ impl ThreadCache {
     fn next_job(&self, me: &Arc<Idle>) -> Option<Job> {
         let start = Instant::now();
         let most = (self.most_spinning)();
-        let spins = self
-            .spinning
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                (n < most).then_some(n + 1)
-            })
-            .is_ok();
+        let mut now = self.spinning.load(Ordering::Relaxed);
+        let spins = loop {
+            if now >= most {
+                break false;
+            }
+            match self.spinning.compare_exchange_weak(
+                now,
+                now + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break true,
+                Err(seen) => now = seen,
+            }
+        };
         if spins {
             while !me.has_job.load(Ordering::Acquire) && start.elapsed() < self.spin {
                 // Another thread that can run gets the CPU, for example the one that will start
