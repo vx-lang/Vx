@@ -27,6 +27,7 @@ jobs:
     runs-on: ubuntu-26.04
     outputs:
       mode: ${{ steps.mode.outputs.mode }}
+      doc_example_files: ${{ steps.mode.outputs.doc_example_files }}
 
     steps:
       # The merge commit of a pull request and its two parents: main and the pull request.
@@ -43,6 +44,7 @@ jobs:
             python3 scripts/tools/classify_ci_changes.py --github-output "$GITHUB_OUTPUT"
           else
             echo "mode=full" >> "$GITHUB_OUTPUT"
+            echo "doc_example_files=[]" >> "$GITHUB_OUTPUT"
           fi
 
   # The checks of the documentation that need only python3, mdformat and the checkout. They run on
@@ -112,19 +114,19 @@ jobs:
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
 
     steps:
-      # Two commits, so the script finds the changed files again.
       - name: Checkout code
         uses: actions/checkout@v7
-        with:
-          fetch-depth: 2
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
+      # Restore the release cache saved by `test` on main. Never save a cache here, so
+      # documentation pull requests do not add entries against the 10 GB repository limit.
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ needs.llvm.outputs.key }}
+          shared-key: ${{ needs.llvm.outputs.key }}-test
+          save-if: 'false'
 
       - name: Use our own LLVM
         uses: ./.github/actions/use-own-llvm
@@ -142,11 +144,16 @@ jobs:
           scripts/build_solver_library.sh target/release/vxc
 
       - name: Check changed documentation examples
+        env:
+          DOC_EXAMPLE_FILES: ${{ needs.changes.outputs.doc_example_files }}
         run: |
-          set -euo pipefail
-          mapfile -d '' files < <(python3 scripts/tools/classify_ci_changes.py --doc-example-files)
-          test "${#files[@]}" -gt 0
-          python3 scripts/tools/check_doc_examples.py "${files[@]}"
+          python3 -c '
+          import json, os, subprocess, sys
+          files = json.loads(os.environ["DOC_EXAMPLE_FILES"])
+          if not files:
+              raise SystemExit("error: DOC_EXAMPLE_FILES is empty")
+          sys.exit(subprocess.call([sys.executable, "scripts/tools/check_doc_examples.py", *files]))
+          '
 
   # build.rs compiles runtime/cuda_dispatch.cpp only on a machine with a CUDA toolkit, and the
   # test jobs have none. So this job installs the toolkit and compiles the plugin. It needs no GPU.
@@ -199,10 +206,12 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       # mlir-sys remembers where LLVM was when it was built, so a new LLVM needs a new cache.
+      # shared-key drops the automatic job id so doc-examples can restore this release cache; the
+      # `-test` suffix keeps the same key prefix that `test` already used.
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ needs.llvm.outputs.key }}
+          shared-key: ${{ needs.llvm.outputs.key }}-test
 
       - name: Use our own LLVM
         uses: ./.github/actions/use-own-llvm

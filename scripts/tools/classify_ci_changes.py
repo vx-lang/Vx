@@ -7,7 +7,6 @@ must build vxc to check them, and a `run` example also needs the runtime library
 
     python3 scripts/tools/classify_ci_changes.py                          # print the mode
     python3 scripts/tools/classify_ci_changes.py --github-output "$GITHUB_OUTPUT"
-    python3 scripts/tools/classify_ci_changes.py --doc-example-files      # NUL-separated paths
 
 The mode is one of:
 
@@ -16,10 +15,14 @@ The mode is one of:
     docs-run    only documentation changed, and a changed page has a `vx-doctest: run` example
     full        anything else, so CI runs every job
 
+With --github-output, the script writes `mode=<mode>` and `doc_example_files=<json list>` to the
+given file.
+
 Without --base, the script reads the merge commit that GitHub checks out for a pull request:
 HEAD^1 is main and HEAD^2 is the pull request. It needs `fetch-depth: 2`. If either parent is
-missing, or git fails, the mode is `full`. With --base, it compares that commit to the checked-out
-HEAD, since the file contents come from the working tree. Run it from the repository root.
+missing, git fails, or scanning a changed page fails, the mode is `full`. With --base, it compares
+that commit to the checked-out HEAD, since the file contents come from the working tree. Run it
+from the repository root.
 
 Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
 See LICENSE for license information.
@@ -27,6 +30,7 @@ SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 """
 
 import argparse
+import json
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -88,8 +92,15 @@ def classify(repo_root: Path, paths: list[str]) -> Classification:
         if not is_doc_example_path(path) or not full_path.is_file():
             continue
         has_checked_block = False
-        # blocks() exits with an error when a `run` example has no ```text block after it.
-        for _line, lang, body, skipped, expected in check_doc_examples.blocks(full_path):
+        # blocks() raises SystemExit when a `run` example has no ```text block after it, and
+        # read_text() can raise UnicodeDecodeError. Fall back to `full` so the `test` job reports
+        # the broken page in its usual step instead of stopping CI during classification.
+        try:
+            file_blocks = list(check_doc_examples.blocks(full_path))
+        except (SystemExit, UnicodeDecodeError) as err:
+            print(f"warning: could not scan {path} ({err}); falling back to full", file=sys.stderr)
+            return Classification(Mode.FULL, ())
+        for _line, lang, body, skipped, expected in file_blocks:
             if check_doc_examples.classify(body, lang, skipped) is None:
                 has_checked_block = True
                 has_run = has_run or expected is not None
@@ -129,14 +140,19 @@ def changed_files_from_git(repo_root: Path, base: str | None) -> list[str] | Non
     return [p for p in decoded.split("\0") if p]
 
 
+def safe_doc_example_paths(paths: tuple[str, ...]) -> list[str]:
+    # check_doc_examples.py drops arguments that start with `--`. Prefix those with `./` so it
+    # still checks a root-level page whose name begins with `--`.
+    return [f"./{p}" if p.startswith("--") else p for p in paths]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--base", help="compare this commit to the checked-out HEAD (default: HEAD^1)")
-    parser.add_argument("--github-output", metavar="PATH", help="append mode=<mode> to this file")
     parser.add_argument(
-        "--doc-example-files",
-        action="store_true",
-        help="print the changed files with Vx examples, each followed by a NUL byte",
+        "--github-output",
+        metavar="PATH",
+        help="append mode=<mode> and doc_example_files=<json list> to this file",
     )
     args = parser.parse_args()
 
@@ -144,22 +160,11 @@ def main() -> int:
     paths = changed_files_from_git(root, args.base)
     result = classify(root, paths) if paths is not None else Classification(Mode.FULL, ())
 
-    if args.doc_example_files:
-        if result.mode is Mode.FULL or not result.doc_example_files:
-            print(
-                f"error: the mode is {result.mode.value}, so there are no changed documentation "
-                "examples to check",
-                file=sys.stderr,
-            )
-            return 1
-        # Prefix leading-dash paths with ./ so check_doc_examples.py does not drop them as flags.
-        safe_paths = (f"./{p}" if p.startswith("-") else p for p in result.doc_example_files)
-        sys.stdout.write("".join(f"{p}\0" for p in safe_paths))
-        return 0
-
     if args.github_output:
+        example_files = safe_doc_example_paths(result.doc_example_files)
         with open(args.github_output, "a") as out:
             out.write(f"mode={result.mode.value}\n")
+            out.write(f"doc_example_files={json.dumps(example_files)}\n")
     print(result.mode.value)
     return 0
 

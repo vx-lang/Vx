@@ -6,6 +6,7 @@ Each test builds a small git repository in a temporary directory and runs the sc
 does. They need only python3 and git.
 """
 
+import json
 import os
 import subprocess
 import sys
@@ -79,49 +80,76 @@ def run(repo, *args):
     )
 
 
+def parse_github_output(path):
+    entries = {}
+    for line in Path(path).read_text().splitlines():
+        key, value = line.split("=", 1)
+        entries[key] = value
+    return entries
+
+
 class OnePullRequestCommit(unittest.TestCase):
     """The pull request is one commit on top of a base commit. The script compares the two."""
 
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.repo = self.tmp.name
-
-    def tearDown(self):
-        self.tmp.cleanup()
-
-    def mode_after(self, changes, base_files=None):
-        new_repo(self.repo, base_files or {})
-        commit(self.repo, changes)
-        result = run(self.repo, "--base", "HEAD~1")
-        self.assertEqual(result.returncode, 0, result.stderr.decode())
-        return result.stdout.decode().strip()
-
-    def example_files(self):
-        return run(self.repo, "--base", "HEAD~1", "--doc-example-files")
+    def classify_after(self, changes, base_files=None):
+        """Run the classifier in a fresh temporary repository and return (mode, doc_example_files)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            output = Path(tmp) / "github_output"
+            new_repo(repo, base_files or {})
+            commit(repo, changes)
+            result = run(repo, "--base", "HEAD~1", "--github-output", str(output))
+            self.assertEqual(result.returncode, 0, result.stderr.decode())
+            mode = result.stdout.decode().strip()
+            outputs = parse_github_output(output)
+            self.assertEqual(outputs["mode"], mode)
+            return mode, json.loads(outputs["doc_example_files"])
 
     def test_prose_is_docs(self):
-        self.assertEqual(self.mode_after({"docs/guide.md": PROSE, "README.md": PROSE + "More.\n"}), "docs")
+        mode, files = self.classify_after({"docs/guide.md": PROSE, "README.md": PROSE + "More.\n"})
+        self.assertEqual((mode, files), ("docs", []))
 
     def test_skipped_examples_and_fragments_are_docs(self):
-        self.assertEqual(self.mode_after({"docs/guide.md": SKIPPED_AND_FRAGMENTS}), "docs")
+        mode, files = self.classify_after({"docs/guide.md": SKIPPED_AND_FRAGMENTS})
+        self.assertEqual((mode, files), ("docs", []))
 
     def test_an_example_to_parse_is_docs_parse_and_names_its_file(self):
-        self.assertEqual(self.mode_after({"docs/guide.md": PARSED_EXAMPLE}), "docs-parse")
-        result = self.example_files()
-        self.assertEqual(result.returncode, 0, result.stderr.decode())
-        self.assertEqual(result.stdout, b"docs/guide.md\0")
+        mode, files = self.classify_after({"docs/guide.md": PARSED_EXAMPLE})
+        self.assertEqual((mode, files), ("docs-parse", ["docs/guide.md"]))
 
     def test_an_example_to_run_is_docs_run(self):
         changes = {"docs/guide.md": RUN_EXAMPLE, "docs/other.md": PARSED_EXAMPLE}
-        self.assertEqual(self.mode_after(changes), "docs-run")
-        self.assertEqual(self.example_files().stdout, b"docs/guide.md\0docs/other.md\0")
+        mode, files = self.classify_after(changes)
+        self.assertEqual((mode, files), ("docs-run", ["docs/guide.md", "docs/other.md"]))
 
-    def test_a_run_example_without_its_output_fails(self):
-        new_repo(self.repo, {})
-        commit(self.repo, {"docs/guide.md": RUN_EXAMPLE_WITHOUT_OUTPUT})
-        result = run(self.repo, "--base", "HEAD~1")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn(b"a `run` block needs a ```text block after it", result.stderr)
+    def test_a_run_example_without_its_output_falls_back_to_full(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            output = Path(tmp) / "github_output"
+            new_repo(repo, {})
+            commit(repo, {"docs/guide.md": RUN_EXAMPLE_WITHOUT_OUTPUT})
+            result = run(repo, "--base", "HEAD~1", "--github-output", str(output))
+            self.assertEqual(result.returncode, 0, result.stderr.decode())
+            self.assertEqual(result.stdout.decode().strip(), "full")
+            self.assertIn(b"a `run` block needs a ```text block after it", result.stderr)
+            outputs = parse_github_output(output)
+            self.assertEqual(outputs["mode"], "full")
+            self.assertEqual(json.loads(outputs["doc_example_files"]), [])
+
+    def test_non_utf8_doc_contents_fall_back_to_full(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            new_repo(repo, {})
+            (repo / "docs").mkdir()
+            (repo / "docs/bad.md").write_bytes(b"# Bad\n\xff\xfe\n")
+            git(repo, "add", "--all")
+            git(repo, "commit", "--quiet", "-m", "bad utf8")
+            result = run(repo, "--base", "HEAD~1")
+            self.assertEqual(result.returncode, 0, result.stderr.decode())
+            self.assertEqual(result.stdout.decode().strip(), "full")
 
     def test_blog_pages_without_examples_are_docs(self):
         changes = {
@@ -129,43 +157,44 @@ class OnePullRequestCommit(unittest.TestCase):
             "www/blog/index.html": HTML_WITHOUT_EXAMPLE,
             "www/blog/feed.xml": "<rss></rss>\n",
         }
-        self.assertEqual(self.mode_after(changes), "docs")
+        mode, files = self.classify_after(changes)
+        self.assertEqual((mode, files), ("docs", []))
 
     def test_web_pages_with_an_example_are_docs_parse(self):
         changes = {
             "www/blog/post.html": HTML_WITH_EXAMPLE,
             "www/manifesto/index.html": HTML_WITH_EXAMPLE,
         }
-        self.assertEqual(self.mode_after(changes), "docs-parse")
-        self.assertEqual(self.example_files().stdout, b"www/blog/post.html\0www/manifesto/index.html\0")
+        mode, files = self.classify_after(changes)
+        self.assertEqual((mode, files), ("docs-parse", ["www/blog/post.html", "www/manifesto/index.html"]))
 
     def test_a_deleted_page_is_docs(self):
-        mode = self.mode_after({"docs/old.md": None}, base_files={"docs/old.md": PARSED_EXAMPLE})
-        self.assertEqual(mode, "docs")
+        mode, files = self.classify_after({"docs/old.md": None}, base_files={"docs/old.md": PARSED_EXAMPLE})
+        self.assertEqual((mode, files), ("docs", []))
 
     def test_code_moved_into_docs_is_full(self):
         code = "fn foo() {}\n" * 20
-        new_repo(self.repo, {"src/foo.rs": code})
-        commit(self.repo, {"src/foo.rs": None, "docs/foo.md": code})
-        # git sees a rename, which `git diff` without --no-renames lists as docs/foo.md alone.
-        self.assertEqual(git(self.repo, "diff", "--name-only", "HEAD~1", "HEAD"), "docs/foo.md")
-        result = run(self.repo, "--base", "HEAD~1")
-        self.assertEqual(result.stdout.decode().strip(), "full")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            new_repo(repo, {"src/foo.rs": code})
+            commit(repo, {"src/foo.rs": None, "docs/foo.md": code})
+            # git sees a rename, which `git diff` without --no-renames lists as docs/foo.md alone.
+            self.assertEqual(git(repo, "diff", "--name-only", "HEAD~1", "HEAD"), "docs/foo.md")
+            result = run(repo, "--base", "HEAD~1")
+            self.assertEqual(result.stdout.decode().strip(), "full")
 
     def test_programs_and_scripts_under_docs_or_www_are_full(self):
         for path in ("www/install.sh", "docs/demo.vx", "docs/script.py"):
             with self.subTest(path=path):
-                self.assertEqual(self.mode_after({path: "x\n"}), "full")
-                self.tearDown()
-                self.setUp()
+                mode, files = self.classify_after({path: "x\n"})
+                self.assertEqual((mode, files), ("full", []))
 
     def test_site_file_types_outside_docs_and_www_are_full(self):
         # A test reads benchmarks/manifest.txt, so a .txt file there is not documentation.
         for path in ("benchmarks/manifest.txt", "stdlib/logo.svg"):
             with self.subTest(path=path):
-                self.assertEqual(self.mode_after({path: "x\n"}), "full")
-                self.tearDown()
-                self.setUp()
+                mode, files = self.classify_after({path: "x\n"})
+                self.assertEqual((mode, files), ("full", []))
 
     def test_markdown_in_tested_directories_is_full(self):
         # ci.yml greps every file under src/, and differential_pairs_hold.rs requires pair.env in
@@ -175,76 +204,94 @@ class OnePullRequestCommit(unittest.TestCase):
             "utils/differential/pairs/new_pair/notes.md",
         ):
             with self.subTest(path=path):
-                self.assertEqual(self.mode_after({path: PROSE}), "full")
-                self.tearDown()
-                self.setUp()
+                mode, files = self.classify_after({path: PROSE})
+                self.assertEqual((mode, files), ("full", []))
 
     def test_docs_and_code_together_are_full(self):
-        mode = self.mode_after({"docs/a.md": PROSE, "src/main.rs": "fn main() { }\n"})
-        self.assertEqual(mode, "full")
+        mode, files = self.classify_after({"docs/a.md": PROSE, "src/main.rs": "fn main() { }\n"})
+        self.assertEqual((mode, files), ("full", []))
 
     def test_workflows_and_scripts_are_full(self):
         for path in (".github/workflows/ci.yml", "scripts/tools/classify_ci_changes.py"):
             with self.subTest(path=path):
-                self.assertEqual(self.mode_after({path: "x\n"}), "full")
-                self.tearDown()
-                self.setUp()
+                mode, files = self.classify_after({path: "x\n"})
+                self.assertEqual((mode, files), ("full", []))
 
     def test_an_empty_change_is_full(self):
-        self.assertEqual(self.mode_after({}), "full")
+        mode, files = self.classify_after({})
+        self.assertEqual((mode, files), ("full", []))
 
     def test_a_path_with_spaces_is_kept_whole(self):
-        self.assertEqual(self.mode_after({"docs/my page.md": PARSED_EXAMPLE}), "docs-parse")
-        self.assertEqual(self.example_files().stdout, b"docs/my page.md\0")
+        mode, files = self.classify_after({"docs/my page.md": PARSED_EXAMPLE})
+        self.assertEqual((mode, files), ("docs-parse", ["docs/my page.md"]))
 
-    def test_a_leading_dash_doc_path_is_not_dropped_by_check_doc_examples(self):
-        self.assertEqual(
-            self.mode_after({"--guide.md": PARSED_EXAMPLE, "docs/ok.md": PARSED_EXAMPLE}),
-            "docs-parse",
-        )
-        result = self.example_files()
-        self.assertEqual(result.returncode, 0, result.stderr.decode())
-        self.assertEqual(result.stdout, b"./--guide.md\0docs/ok.md\0")
-        paths = [p for p in result.stdout.decode().split("\0") if p]
-        listed = subprocess.run(
-            [sys.executable, str(CHECK_DOC_EXAMPLES), "--list", *paths],
-            cwd=self.repo,
-            env=GIT_ENV,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        self.assertIn("CHECK --guide.md:", listed.stdout)
-        self.assertIn("CHECK docs/ok.md:", listed.stdout)
+    def test_special_doc_paths_survive_github_output_and_check_doc_examples(self):
+        changes = {
+            "--guide.md": PARSED_EXAMPLE,
+            "-single.md": PARSED_EXAMPLE,
+            "docs/my page.md": PARSED_EXAMPLE,
+            "docs/line\nbreak.md": PARSED_EXAMPLE,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            output = Path(tmp) / "github_output"
+            new_repo(repo, {})
+            commit(repo, changes)
+            result = run(repo, "--base", "HEAD~1", "--github-output", str(output))
+            self.assertEqual(result.returncode, 0, result.stderr.decode())
+            self.assertEqual(result.stdout.decode().strip(), "docs-parse")
+            outputs = parse_github_output(output)
+            paths = json.loads(outputs["doc_example_files"])
+            self.assertEqual(
+                paths,
+                ["./--guide.md", "-single.md", "docs/line\nbreak.md", "docs/my page.md"],
+            )
+            listed = subprocess.run(
+                [sys.executable, str(CHECK_DOC_EXAMPLES), "--list", *paths],
+                cwd=repo,
+                env=GIT_ENV,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("CHECK --guide.md:", listed.stdout)
+            self.assertIn("CHECK -single.md:", listed.stdout)
+            self.assertIn("CHECK docs/my page.md:", listed.stdout)
+            self.assertIn("CHECK docs/line\nbreak.md:", listed.stdout)
 
     def test_non_utf8_filename_falls_back_to_full(self):
-        new_repo(self.repo, {})
-        raw_path = os.fsencode(Path(self.repo) / "src") + b"/caf\xe9.rs"
-        with open(raw_path, "wb") as fh:
-            fh.write(b"fn x() {}\n")
-        git(self.repo, "add", "--all")
-        git(self.repo, "commit", "--quiet", "-m", "non-utf8 path")
-        output = Path(self.repo) / "github_output"
-        result = run(self.repo, "--base", "HEAD~1", "--github-output", str(output))
-        self.assertEqual(result.returncode, 0, result.stderr.decode())
-        self.assertEqual(result.stdout.decode().strip(), "full")
-        self.assertEqual(output.read_text(), "mode=full\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            output = Path(tmp) / "github_output"
+            new_repo(repo, {})
+            raw_path = os.fsencode(repo / "src") + b"/caf\xe9.rs"
+            with open(raw_path, "wb") as fh:
+                fh.write(b"fn x() {}\n")
+            git(repo, "add", "--all")
+            git(repo, "commit", "--quiet", "-m", "non-utf8 path")
+            result = run(repo, "--base", "HEAD~1", "--github-output", str(output))
+            self.assertEqual(result.returncode, 0, result.stderr.decode())
+            self.assertEqual(result.stdout.decode().strip(), "full")
+            outputs = parse_github_output(output)
+            self.assertEqual(outputs["mode"], "full")
+            self.assertEqual(json.loads(outputs["doc_example_files"]), [])
 
-    def test_doc_example_files_fails_when_there_are_none(self):
-        self.mode_after({"docs/guide.md": PROSE})
-        result = self.example_files()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(result.stdout, b"")
-        self.assertIn(b"the mode is docs", result.stderr)
-
-    def test_github_output_gets_the_mode(self):
-        new_repo(self.repo, {})
-        commit(self.repo, {"docs/guide.md": PARSED_EXAMPLE})
-        output = Path(self.repo) / "github_output"
-        output.write_text("other=1\n")
-        result = run(self.repo, "--base", "HEAD~1", "--github-output", str(output))
-        self.assertEqual(result.returncode, 0, result.stderr.decode())
-        self.assertEqual(output.read_text(), "other=1\nmode=docs-parse\n")
+    def test_github_output_appends_mode_and_doc_example_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            output = Path(tmp) / "github_output"
+            output.write_text("other=1\n")
+            new_repo(repo, {})
+            commit(repo, {"docs/guide.md": PARSED_EXAMPLE})
+            result = run(repo, "--base", "HEAD~1", "--github-output", str(output))
+            self.assertEqual(result.returncode, 0, result.stderr.decode())
+            self.assertEqual(
+                output.read_text(),
+                'other=1\nmode=docs-parse\ndoc_example_files=["docs/guide.md"]\n',
+            )
 
 
 class MergeCommitOfAPullRequest(unittest.TestCase):
