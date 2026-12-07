@@ -288,15 +288,9 @@ impl AstPrinter {
                     Self::print_expr(w, item, &new_indent, i == items.len() - 1)?;
                 }
             }
-            Expr::EnumVariant(EnumVariantExpr {
-                enum_name,
-                variant_name: variant,
-                payload: _,
-                span: _,
-                type_args: _,
-            }) => {
+            Expr::EnumVariant(ev) => {
                 indent.print(w)?;
-                writeln!(w, "{}Enum({}::{})", prefix, enum_name, variant)?;
+                writeln!(w, "{}Enum({}::{})", prefix, ev.ty(), ev.variant_name)?;
             }
 
             Expr::ComptimeBlock(ComptimeBlockExpr {

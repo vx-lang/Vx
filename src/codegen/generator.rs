@@ -3562,7 +3562,7 @@ impl<'c> MeliorGenerator<'c> {
             // A variant has the type the checker gives it. Without this, a `match &h` on an
             // unannotated `let h = Holder::Full(..)` could not find the enum behind `&h`.
             Expr::EnumVariant(e) => {
-                let base = e.enum_name.split('<').next()?;
+                let base = e.enum_name.as_ref();
                 if !self.enums.contains_key(base) {
                     return None;
                 }

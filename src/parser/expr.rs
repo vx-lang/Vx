@@ -845,7 +845,7 @@ impl<'a> Parser<'a> {
                     span,
                 }))
             } else if self.match_token(&TokenType::DoubleColon) {
-                self.parse_enum_variant_expr(&mut call_name, parsed_type_args)
+                self.parse_enum_variant_expr(call_name, parsed_type_args)
             } else {
                 Self::apply_type_args(&mut call_name, parsed_type_args);
                 Ok(Expr::Identifier(IdentifierExpr {
@@ -854,7 +854,7 @@ impl<'a> Parser<'a> {
                 }))
             }
         } else if self.match_token(&TokenType::DoubleColon) {
-            self.parse_enum_variant_expr(&mut call_name, parsed_type_args)
+            self.parse_enum_variant_expr(call_name, parsed_type_args)
         } else {
             Self::apply_type_args(&mut call_name, parsed_type_args);
             Ok(Expr::Identifier(IdentifierExpr {
@@ -920,7 +920,7 @@ impl<'a> Parser<'a> {
     /// Expects `VariantName` optionally followed by `(args...)`.
     fn parse_enum_variant_expr(
         &mut self,
-        call_name: &mut String,
+        call_name: String,
         parsed_type_args: Option<Vec<Type>>,
     ) -> ParseResult<'a, Expr> {
         if self.check(&TokenType::LeftAngle) {
@@ -949,9 +949,8 @@ impl<'a> Parser<'a> {
             self.consume(&TokenType::RightParen, "Expected ')' after enum payload")?;
             payload = Some(args);
         }
-        Self::apply_type_args(call_name, parsed_type_args.clone());
         Ok(Expr::EnumVariant(EnumVariantExpr {
-            enum_name: call_name.clone().into(),
+            enum_name: call_name.into(),
             type_args: parsed_type_args,
             variant_name: variant.to_string().into(),
             payload,
@@ -2211,6 +2210,38 @@ mod tests {
         };
         assert_eq!(literal.name.as_ref(), "Pair");
         assert_eq!(literal.type_args, vec![t]);
+    }
+
+    #[test]
+    fn an_enum_value_keeps_its_type_arguments_out_of_its_name() {
+        let expr = parse_expr("Choice<Grid<4>, i64>::Neither");
+        let Expr::EnumVariant(value) = expr else {
+            panic!("expected an enum value, got {expr:?}");
+        };
+        assert_eq!(value.enum_name.as_ref(), "Choice");
+        let args = value.type_args.as_deref().expect("the type arguments");
+        assert_eq!(args.len(), 2);
+        assert_eq!(args[0].to_string(), "Grid<4>");
+        assert_eq!(args[1], Type::Scalar(ElementType::I64));
+        assert_eq!(value.ty().to_string(), "Choice<Grid<4>, i64>");
+    }
+
+    #[test]
+    fn a_self_enum_value_gets_the_type_arguments_of_the_impl() {
+        let input = "Self::None";
+        let tokens = Lexer::new(input).tokenize();
+        let mut parser = Parser::new(&tokens, input);
+        let t = Type::Generic("T".into(), None);
+        parser.impl_self = Some(Type::GenericInstance(
+            Box::new(Type::Struct("Option".into(), None)),
+            vec![t.clone()],
+        ));
+        let expr = parser.parse_expr().expect("an enum value");
+        let Expr::EnumVariant(value) = expr else {
+            panic!("expected an enum value, got {expr:?}");
+        };
+        assert_eq!(value.enum_name.as_ref(), "Option");
+        assert_eq!(value.type_args, Some(vec![t]));
     }
 
     #[test]
