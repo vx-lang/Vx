@@ -706,6 +706,12 @@ pub fn compile_mlir_to_object_with_codegen_level(
     // stopped with "unsupported library call operation". This writes such a conversion as
     // integer operations, as x86-64 does already.
     llc_cmd.arg("-expand-fp-convert-bits=128");
+    // On x86-64, a small loop that crosses a 64-byte line can take more cycles than the same loop
+    // inside one line. The flip loop of fannkuch-redux took 7% more. So each loop starts a line,
+    // and its speed does not depend on where the linker puts it.
+    if triple.starts_with("x86_64") {
+        llc_cmd.arg("-align-loops=64");
+    }
     llc_cmd.args(["-filetype=obj", "-relocation-model=pic"]);
     llc_cmd.arg(&temp_opt_ll);
     llc_cmd.arg("-o");
