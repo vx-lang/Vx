@@ -7,14 +7,16 @@
 //===----------------------------------------------------------------------===//
 // A `match` on a struct field whose type is an enum with no payloads. The struct is a local,
 // a reference, an element of a Vec, or a field of another struct. Both code generators
-// compile each function and give the same values.
+// compile each function and give the same values. The first RUN line turns off the fallback
+// to the AST code generator, so it fails when the flat code generator declines a function.
 //
-// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 // RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
 // CHECK: local: 2
 // CHECK: reference: 3
 // CHECK: vec element: 1 1
 // CHECK: nested: 1 2
+// CHECK: nested match: 1
 // CHECK: value: 300
 // CHECK: equal: different
 
@@ -134,6 +136,17 @@ fn main() -> i32 {
     }, role: Role::B
   };
   println!("nested: {} {}", code(o.inner.role), code(o.role));
+  match o.inner.role {
+    Role::A() => {
+      println!("nested match: 1");
+    }
+    Role::B() => {
+      println!("nested match: 2");
+    }
+    Role::C() => {
+      println!("nested match: 3");
+    }
+  }
   println!("value: {}", match_as_a_value(&it));
   if it.role == o.inner.role {
     println!("equal: same");

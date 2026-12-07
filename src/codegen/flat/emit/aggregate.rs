@@ -277,12 +277,13 @@ impl FnEmit<'_> {
             // The instruction's own type keeps the field's signedness, which its MLIR spelling
             // does not (`i64` is both `i64` and `u64`): a comparison reads it from here.
             let declared = gid_res.and_then(elem_of_gid);
-            // A field stored as a number must be read as a number. If the flattener gave another
-            // type, the two parts disagree about the field, and a later check may decline.
+            // Here the field is not a pointer, a vector, a struct or a tensor, so the flattener
+            // must give the read a scalar type. If the flattener and the struct layout disagree,
+            // stop here. A later check would only decline, with no reason.
             assert!(
                 payload.is_some() || declared.is_some(),
-                "the flat code generator read the field {field_idx} of a struct as a type that is \
-                 not a number, but the struct stores that field as {fty}"
+                "the flattener gave the read of field {field_idx} of a struct a type that is not a \
+                 scalar, but the struct layout stores that field as {fty}"
             );
             self.etypes[idx] = declared.or(match fty {
                 MlirTy::Scalar(s) => Some(s.element()),
