@@ -212,3 +212,5 @@ Backtrace:
 `core/option.vx` and `core/result.vx` in the standard library have more methods, each with a
 comment. Some of them are `map`, `and_then`, `or`, `filter`, `ok`, `err`, `unwrap_err` and
 `unwrap_or_else`.
+
+<!-- Temporary verification edit for #4760. Do not merge. -->
