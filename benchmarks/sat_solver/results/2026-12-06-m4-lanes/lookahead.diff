@@ -1,0 +1,57 @@
+--- a/stdlib/std/algo/sat.vx
++++ b/stdlib/std/algo/sat.vx
+@@ -58,6 +58,8 @@
+ const UNSET : i8 = 0i8;
+ // No clause: the reason of a decision, and the result of `propagate` without a conflict.
+ const NONE : i32 = -1;
++const LANE_PF : i32 = 2;
++const LANE_PF_CAP : i32 = 0;
+ // Learned clauses with an LBD this low stay. Higher LBDs above 64 count as 64.
+ const KEEP_LBD : i32 = 2;
+ const MAX_LBD : i32 = 64;
+@@ -969,6 +971,22 @@
+     let b = self.arena.get(c + HEADER + 1);
+     self.watches[a].push(watch(c, b));
+     self.watches[b].push(watch(c, a));
++  }
++
++  fn prefetch_clauses(self : &mut Solver, false_lit : i32) -> void {
++    let mut m = self.watches[false_lit].len();
++    if LANE_PF_CAP > 0 && m > LANE_PF_CAP {
++      m = LANE_PF_CAP;
++    }
++    let arena = self.arena.as_mut_ptr() as *const i32;
++    let mut t = 0;
++    while t < m {
++      let w = self.watches[false_lit].get(t);
++      if self.values.get(watch_blocker(w)) != TRUE {
++        prefetch_read(offset(arena, watch_clause(w) as i64));
++      }
++      t += 1;
++    }
+   }
+
+   // Propagates each literal of the trail that is not propagated yet: a clause whose other
+@@ -976,10 +994,22 @@
+   // false, or NONE.
+   fn propagate(self : &mut Solver) -> i32 {
+     let mut conflict = NONE;
++    let mut pf = self.qhead;
+     while self.qhead < self.trail.len() && conflict == NONE {
+       let p = self.trail.get(self.qhead);
+       self.qhead += 1;
+       self.propagations += 1i64;
++      if pf < self.qhead {
++        pf = self.qhead;
++      }
++      let mut pf_end = self.qhead + LANE_PF;
++      if pf_end > self.trail.len() {
++        pf_end = self.trail.len();
++      }
++      while pf < pf_end {
++        self.prefetch_clauses(negate(self.trail.get(pf)));
++        pf += 1;
++      }
+       // Prefetch the watches of the next literal on the trail, which the next pass reads.
+       if self.qhead < self.trail.len() {
+         let next = negate(self.trail.get(self.qhead));
