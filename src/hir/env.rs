@@ -23,7 +23,7 @@
 //
 //===----------------------------------------------------------------------===//
 use crate::syntax::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -94,6 +94,9 @@ pub struct GlobalAstEnv<'a> {
     pub functions:
         HashMap<crate::symbol::Symbol, (Type, bool, Vec<Type>, Topology, Vec<Expr>, Vec<Expr>)>,
     pub syntax_functions: HashMap<crate::symbol::Symbol, &'a Function>,
+    /// The package of each file, from the items written in it. A `pkg fn` is visible to
+    /// the files of its package.
+    pub file_packages: HashMap<crate::symbol::Symbol, crate::symbol::Symbol>,
     /// Bodies the compile-time evaluator can run, owned rather than borrowed.
     ///
     /// The resolution env is built from signature-stripped modules, so a non-generic function
@@ -138,6 +141,16 @@ pub struct GlobalAstEnv<'a> {
         HashMap<crate::symbol::Symbol, crate::hir::provenance::ReturnProvenance>,
     /// The same summary for each method, under [`crate::hir::provenance::method_key`].
     pub method_provenances: HashMap<String, crate::hir::provenance::ReturnProvenance>,
+    /// The functions that write only plain variables in their own frame, so they may run in
+    /// every pass of a `spawn` loop at once, and inside a `writes_only()` function. Read from
+    /// the syntax of every body before any body is checked and frozen with the rest; see
+    /// `crate::hir::purity`. Each entry also records the package the body is written in: the
+    /// proof is a fact about that body, so it is trusted only for a call site in the same
+    /// package. `None` is a file that declares no package.
+    pub spawn_pure: HashMap<crate::symbol::Symbol, Option<crate::symbol::Symbol>>,
+    /// The functions that declare `ensures writes_only()`, by the name a call site uses. The
+    /// clause is in the signature, so it is a fact a call site in another package can trust.
+    pub writes_only_declared: HashSet<crate::symbol::Symbol>,
     /// The parameters that each function says `!keeps` for, as bits. A function with none is
     /// absent.
     pub not_kept: HashMap<crate::symbol::Symbol, u32>,
@@ -158,6 +171,52 @@ pub struct GlobalAstEnv<'a> {
     /// Top-level `const` items of every module, by name. A use of one is replaced by its value
     /// where the checker resolves the name.
     pub consts: HashMap<crate::symbol::Symbol, &'a crate::syntax::ConstDecl>,
+    /// Where to report the code that a macro of another file wrote, by the file of the call.
+    pub macro_call_sites: crate::diagnostic::MacroCallSites,
+    /// For each file, by expansion id less 1: the file whose privileges the names of that
+    /// expansion have, or `None` for the file itself. See `Program::macro_homes`.
+    pub macro_homes: HashMap<crate::symbol::Symbol, Vec<Option<crate::symbol::Symbol>>>,
+    /// For each file, by expansion id less 1: a place in the file of `macro_homes` that holds
+    /// the tokens of that expansion. See `Program::macro_written_at`.
+    pub macro_written_at: HashMap<crate::symbol::Symbol, Vec<Option<crate::syntax::Span>>>,
+    /// The files in the folders of `core` and `std`, which declare the built-in types.
+    pub library_files: std::collections::HashSet<crate::symbol::Symbol>,
+}
+
+/// The functions that write only their own frame, by the name a call site uses, each with the
+/// package its body is written in; and the functions that declare `ensures writes_only()`.
+/// `functions` and every impl method, whose key is the mangled name a checked call carries.
+/// Built from the syntax of the bodies, which is what lets it be frozen before any body is
+/// checked.
+fn purity_facts_of<'a>(
+    functions: impl Iterator<Item = &'a Function>,
+    impls: impl Iterator<Item = &'a ImplBlock>,
+    decls: &crate::hir::provenance::Decls<'_>,
+) -> (
+    HashMap<crate::symbol::Symbol, Option<crate::symbol::Symbol>>,
+    HashSet<crate::symbol::Symbol>,
+) {
+    let mut keyed: Vec<(crate::symbol::Symbol, &'a Function)> =
+        functions.map(|f| (f.name.clone(), f)).collect();
+    keyed.extend(impls.flat_map(|ib| {
+        ib.methods.iter().map(move |m| {
+            let key: crate::symbol::Symbol =
+                crate::hir::provenance::method_key(ib, m.name.as_ref()).into();
+            (key, m)
+        })
+    }));
+    let declared: HashSet<crate::symbol::Symbol> = keyed
+        .iter()
+        .filter(|(_, f)| crate::hir::check::atomic_contracts::writes_nothing(f))
+        .map(|(key, _)| key.clone())
+        .collect();
+    let pure = crate::hir::purity::functions_writing_only_their_frame(
+        keyed.into_iter(),
+        decls,
+        &crate::hir::check::parallel::parallel_pure_call,
+        &declared,
+    );
+    (pure, declared)
 }
 
 impl<'a> GlobalAstEnv<'a> {
@@ -174,6 +233,7 @@ impl<'a> GlobalAstEnv<'a> {
             impls: HashMap::new(),
             functions: HashMap::new(),
             syntax_functions: HashMap::new(),
+            file_packages: HashMap::new(),
             comptime_bodies: HashMap::new(),
             generic_functions: HashMap::new(),
             memories: HashMap::new(),
@@ -184,12 +244,63 @@ impl<'a> GlobalAstEnv<'a> {
             externs: Vec::new(),
             return_provenances: HashMap::new(),
             method_provenances: HashMap::new(),
+            spawn_pure: HashMap::new(),
+            writes_only_declared: HashSet::new(),
             not_kept: HashMap::new(),
             not_freed: HashMap::new(),
             decls: Default::default(),
             transfer_cost_graph: crate::arch::TransferCostGraph::default(),
             consts: HashMap::new(),
+            macro_call_sites: Default::default(),
+            macro_homes: HashMap::new(),
+            macro_written_at: HashMap::new(),
+            library_files: Default::default(),
         };
+        let mut macro_call_sites = HashMap::new();
+        for module in modules {
+            if let Some(file) = &module.file {
+                if crate::hir::check::audit::is_library(module) {
+                    env.library_files.insert(file.clone());
+                }
+                if module.macro_call_sites.iter().any(Option::is_some) {
+                    macro_call_sites.insert(file.clone(), module.macro_call_sites.clone());
+                }
+            }
+        }
+        let files: HashMap<&crate::symbol::Symbol, &crate::symbol::Symbol> = (modules.iter())
+            .filter_map(|m| Some((&m.module_path, m.file.as_ref()?)))
+            .collect();
+        for module in modules {
+            let Some(file) = &module.file else {
+                continue;
+            };
+            if module.macro_homes.iter().any(Option::is_some) {
+                let homes = module.macro_homes.iter();
+                let homes =
+                    homes.map(|h| h.as_ref().and_then(|m| files.get(m)).map(|f| (*f).clone()));
+                env.macro_homes.insert(file.clone(), homes.collect());
+            }
+            if module.macro_written_at.iter().any(Option::is_some) {
+                let places = module.macro_written_at.clone();
+                env.macro_written_at.insert(file.clone(), places);
+            }
+            // A module with no functions can still define a macro that calls a `pkg` function.
+            if let Some(package) = &module.package {
+                env.file_packages.insert(file.clone(), package.clone());
+            }
+        }
+        for module in modules {
+            let methods = module.impls.iter().flat_map(|i| i.methods.iter());
+            let functions = module.functions.iter().chain(methods);
+            let places = functions.map(|f| (&f.file, &f.package));
+            let places = places.chain(module.externs.iter().map(|e| (&e.file, &e.package)));
+            for (file, package) in places {
+                if let (Some(file), Some(package)) = (file, package) {
+                    env.file_packages.insert(file.clone(), package.clone());
+                }
+            }
+        }
+        env.macro_call_sites = std::sync::Arc::new(macro_call_sites);
 
         // Where each trait impl was first written, to report a second one for the same type.
         let mut impl_modules: HashMap<String, (crate::symbol::Symbol, &ImplBlock)> = HashMap::new();
@@ -339,6 +450,16 @@ impl<'a> GlobalAstEnv<'a> {
         );
         env.return_provenances = functions;
         env.method_provenances = methods;
+        // The functions that write only their own frame, read from the syntax of every body
+        // before any body is checked and frozen with the rest (see `crate::hir::purity`).
+        (env.spawn_pure, env.writes_only_declared) = purity_facts_of(
+            env.syntax_functions
+                .values()
+                .copied()
+                .chain(env.generic_functions.values().map(|(f, _)| *f)),
+            env.impls.values().flatten().copied(),
+            &env.decls,
+        );
         // A `!keeps` clause is in the signature, so a body that was stripped still has it. The
         // walk adds what it proves from each body that is present.
         let written = env
@@ -432,6 +553,24 @@ impl<'a> GlobalAstEnv<'a> {
             &self.decls,
             &self.return_provenances,
         );
+        // The full bodies are here now, so the freeze of what writes only its own frame is
+        // computed again over every body the environment and the refill can see. Computing it
+        // over only the refill's modules drops the imported free functions `build` proved: the
+        // driver hands `build` the imported modules with bodies and refills only the entry
+        // module, so a `spawn` loop calling a pure helper from a package stopped splitting. One
+        // fixpoint over both lets a call in either direction count -- an entry function calling
+        // an imported helper, and an imported function calling one from the entry module.
+        // Signature clones keep empty bodies, and the walk skips those, so the same function
+        // seen twice is judged once, from its body; the answer cannot depend on which copy a
+        // caller hands in.
+        let bodies = self
+            .syntax_functions
+            .values()
+            .copied()
+            .chain(self.generic_functions.values().map(|(f, _)| *f))
+            .chain(funcs.iter().copied());
+        (self.spawn_pure, self.writes_only_declared) =
+            purity_facts_of(bodies, self.impls.values().flatten().copied(), &self.decls);
         let plain: Vec<&Function> = funcs
             .iter()
             .copied()
@@ -635,6 +774,9 @@ pub struct TypeChecker<'a> {
     /// type that a `return` of the closure gave, after the statements, which reset
     /// `expected_type`.
     pub(crate) closure_body_next: bool,
+    /// Whether a statement of the block that the checker finished last has the type `!`, as a
+    /// call of a `-> !` method has. No path reaches the end of such a block.
+    pub(crate) last_block_has_a_never_statement: bool,
     /// Inside the body of an `unsafe fn`, whose caller keeps the promises the body cannot check.
     pub(crate) in_unsafe_fn: bool,
     /// Inside an `unsafe` block someone wrote, not only one the compiler made for `vec![..]`.
@@ -642,11 +784,11 @@ pub struct TypeChecker<'a> {
     /// Something that needs `unsafe` was checked since the innermost written `unsafe` block
     /// began. If it stays false, that block warns (W1010).
     pub(crate) unsafe_op_seen: bool,
+    /// The device the code being checked runs on. Change it with `set_active_topology`.
     pub(crate) active_topology: Topology,
-    pub(crate) active_memory: MemorySpace,
-    /// Whether the device that owns `active_memory` declares `dtypes:`. Set whenever the
-    /// space changes, so the per-expression check costs a bool read outside a region.
-    pub(crate) active_space_declares_dtypes: bool,
+    /// Whether `active_topology` declares `dtypes:`, so that the check of each expression
+    /// costs one bool read outside a region.
+    pub(crate) active_device_declares_dtypes: bool,
     /// Statements already reported for an element type inside a device region, as
     /// `(line, column, element type)`.
     pub(crate) region_element_reports:
@@ -665,6 +807,10 @@ pub struct TypeChecker<'a> {
     /// "fresh check" entry points (`check_expr_type`, `check_block`) force it back off, so the
     /// field's dynamic scope reproduces the old parameter's exactly.
     pub(crate) speculating: bool,
+    /// While a probe runs whose diagnostics the checker drops: the diagnostics of each function
+    /// body that the probe checks for the first time. No later check repeats that body, so the
+    /// checker keeps them.
+    pub(crate) kept_from_probe: Option<Vec<crate::diagnostic::Diagnostic>>,
     /// The `for` loops around the expression being checked, innermost last.
     pub(crate) unroll_candidates: Vec<UnrollCandidate>,
     /// Identifiers already reported as unreadable from the active topology, so the indexing of
@@ -686,6 +832,9 @@ pub struct TypeChecker<'a> {
     /// on every pass. Otherwise the variables that the condition reads: an arm that changes one
     /// can end the loop.
     pub(crate) cancel_loops: Vec<Option<Vec<String>>>,
+    /// The names that `?n` gives the run-time extents of the parameters of the function being
+    /// checked: for each, the parameter whose extent it is first, and the axis.
+    pub(crate) extent_homes: HashMap<crate::symbol::Symbol, (crate::symbol::Symbol, usize)>,
     /// The function being checked is the `drop` of a `Drop` impl, for W1036.
     pub(crate) in_drop: bool,
     /// The function being checked is the `wait_limit` of a `Drop` impl, for W1036.
@@ -716,6 +865,10 @@ pub struct TypeChecker<'a> {
     /// where it came from (a program may have several `spawn` regions in different
     /// functions). Saved and restored around `check_function` like `current_return_type`.
     pub(crate) current_function: String,
+    /// The package of the function being checked. A purity proof is a fact about a body, so
+    /// a call site may trust one only inside the same package. Saved and restored with
+    /// `current_function`.
+    pub(crate) current_package: Option<crate::symbol::Symbol>,
     pub(crate) current_assignment_target: Option<String>,
     /// Each `let` whose value is being checked, with the depth its variable will be held at. A
     /// borrow made in a block inside the value, `if c { &mut x } else { .. }`, outlives that block.
@@ -724,12 +877,18 @@ pub struct TypeChecker<'a> {
     pub(crate) used_vars: std::collections::HashSet<crate::symbol::Symbol>,
     /// Tracks declared variables with their spans (for unused variable warnings).
     pub(crate) declared_vars: Vec<(crate::symbol::Symbol, crate::syntax::Span)>,
+    /// Names of all `let` bindings in this function, including bindings outside the current scope.
+    pub(crate) declared_names: std::collections::HashSet<crate::symbol::Symbol>,
+    pub(crate) proof_cache: Option<super::stmt::ProofCache>,
     /// The current function's `let mut` bindings, for the warning about a `mut` never needed.
     pub(crate) declared_mut_vars: Vec<(crate::symbol::Symbol, crate::syntax::Span)>,
     /// The `let`s with no type whose value is a bare number literal, by name, with the depth of
     /// their scope. Such a variable gets the literal's default type, and a type error on it
     /// says to write the type.
     pub(crate) literal_typed_lets: std::collections::HashMap<String, usize>,
+    /// The `let`s with no `mut` whose value is a string literal, by name, with the depth of
+    /// their scope and the length of the text. `==` on such a name compares the text.
+    pub(crate) string_literal_lets: std::collections::HashMap<String, (usize, usize)>,
     /// The variables the current function changes: assigns, borrows `&mut`, or calls a
     /// `&mut self` method on.
     pub(crate) changed_vars: std::collections::HashSet<String>,
@@ -737,12 +896,14 @@ pub struct TypeChecker<'a> {
     /// prover facts end after the call, because its `requires` is proved before it runs.
     /// `true` marks a variable whose pointer value stays: only the memory behind it changes.
     pub(crate) fact_change_frames: Vec<Vec<(String, bool)>>,
-    /// The integer type of each old value that the prover's facts named, as `$old_N` in
-    /// `x = x + 1`. Each name is new, so the facts about two old values of `x` do not meet.
-    pub(crate) old_values: Vec<ElementType>,
+    /// The type and place for each old value that the prover names, such as `$old_N`.
+    pub(crate) old_values: crate::hir::check::old_values::OldValues,
     /// The integer type of each value of the variable of a `for` loop where the loop ends, as
     /// `$exit_N`. Each loop gets its own name, so the facts of two loops over `i` do not meet.
     pub(crate) exit_values: Vec<ElementType>,
+    /// The integer type of the end of each `for` loop over a range, as `$end_N`. A loop reads its
+    /// end once, so the name holds that value also after the body changes the variables of `b`.
+    pub(crate) end_values: Vec<ElementType>,
     /// The raw-pointer facts of the body being checked.
     pub(crate) pointer_facts: crate::hir::check::pointer_facts::PointerFacts,
     /// The last id given to a base or a fact. Never saved or restored, so that two branches
@@ -778,8 +939,41 @@ pub struct TypeChecker<'a> {
     /// The shape of the tile of each `lanes::copy` out of shared memory, by the position of its
     /// call.
     pub(crate) lane_copies_out: HashMap<crate::syntax::Span, Vec<u64>>,
+    /// The tensors in a `scope: thread` space that the code of a block makes outside its lane
+    /// loops, with the position of each `let` and the type of the tensor. Each one must be a tile
+    /// of sums that stays in the registers of the subgroups (check/subgroup_registers.rs).
+    pub(crate) block_register_tiles: Vec<(String, crate::syntax::Span, crate::syntax::Type)>,
+    /// Each index into a register tensor with the variable of an `across` loop: the tensor, the
+    /// variable and the position of the index.
+    pub(crate) across_register_indices: Vec<(String, String, crate::syntax::Span)>,
 }
 
+/// The keys of `mapping` in the order that `generics` declares them, as the program writes the
+/// arguments: `fn pair<B, A>` gives `B`, then `A`. A key that `generics` does not declare comes
+/// after them, in sorted order, so that the name is the same in each run. `T::Item` follows from
+/// `T`, so it adds nothing to the name.
+fn in_declared_order<'m, V>(
+    generics: &[crate::syntax::decl::GenericParam],
+    mapping: &'m std::collections::HashMap<crate::symbol::Symbol, V>,
+) -> Vec<&'m crate::symbol::Symbol> {
+    use crate::syntax::decl::GenericParam;
+    let mut keys: Vec<&crate::symbol::Symbol> = generics
+        .iter()
+        .filter_map(|g| match g {
+            GenericParam::Type { name, .. } | GenericParam::Const { name, .. } => {
+                mapping.get_key_value(name).map(|(k, _)| k)
+            }
+        })
+        .filter(|k| !k.as_ref().contains("::"))
+        .collect();
+    let mut rest: Vec<&crate::symbol::Symbol> = mapping
+        .keys()
+        .filter(|k| !k.as_ref().contains("::") && !keys.contains(k))
+        .collect();
+    rest.sort();
+    keys.extend(rest);
+    keys
+}
 impl<'a> TypeChecker<'a> {
     pub fn new(
         env: &'a GlobalAstEnv<'a>,
@@ -790,21 +984,21 @@ impl<'a> TypeChecker<'a> {
         // descriptors and transfer edges. No global registry -- the graph is the per-compilation,
         // lock-free carrier the parallel pipeline shares by `&`.
         let transfer_cost_graph = &env.transfer_cost_graph;
-        let active_memory = transfer_cost_graph.default_memory_for(&Topology::CPU);
-        let active_space_declares_dtypes = transfer_cost_graph
-            .owning_topology(&active_memory)
-            .ok()
-            .and_then(|top| transfer_cost_graph.descriptor(&top.kind()))
-            .and_then(|desc| desc.dtypes.as_ref())
-            .is_some();
+        let active_device_declares_dtypes = transfer_cost_graph
+            .descriptor(&Topology::CPU.kind())
+            .is_some_and(|desc| desc.dtypes.is_some());
         Self {
             env,
             worker,
             scopes: vec![HashMap::new()],
-            errors: crate::diagnostic::DiagnosticsVec::new(),
+            errors: crate::diagnostic::DiagnosticsVec {
+                macro_call_sites: env.macro_call_sites.clone(),
+                ..crate::diagnostic::DiagnosticsVec::new()
+            },
             in_unsafe_block: false,
             tokens: Vec::new(),
             closure_body_next: false,
+            last_block_has_a_never_statement: false,
             in_unsafe_fn: false,
             in_written_unsafe_block: false,
             unsafe_op_seen: false,
@@ -813,18 +1007,19 @@ impl<'a> TypeChecker<'a> {
             trusted: None,
             borrow_clause_errors: std::collections::HashSet::new(),
             active_topology: Topology::CPU,
-            active_memory,
-            active_space_declares_dtypes,
+            active_device_declares_dtypes,
             region_element_reports: std::collections::HashSet::new(),
             transfer_cost_graph,
             borrow: crate::hir::borrow_cx::BorrowCx::default(),
             speculating: false,
+            kept_from_probe: None,
             unroll_candidates: Vec::new(),
             unreadable_reported: Default::default(),
             device_spawn: None,
             indexed_name: None,
             value_unused: false,
             cancel_loops: Vec::new(),
+            extent_homes: HashMap::new(),
             in_drop: false,
             in_wait_limit: false,
             within_depth: 0,
@@ -838,16 +1033,21 @@ impl<'a> TypeChecker<'a> {
             next_id: 1,
             current_return_type: None,
             current_function: String::new(),
+            current_package: None,
             current_assignment_target: None,
             pending_lets: Vec::new(),
             used_vars: std::collections::HashSet::new(),
             declared_vars: Vec::new(),
+            declared_names: std::collections::HashSet::new(),
+            proof_cache: None,
             declared_mut_vars: Vec::new(),
             literal_typed_lets: std::collections::HashMap::new(),
+            string_literal_lets: std::collections::HashMap::new(),
             changed_vars: std::collections::HashSet::new(),
             fact_change_frames: Vec::new(),
-            old_values: Vec::new(),
+            old_values: crate::hir::check::old_values::OldValues::default(),
             exit_values: Vec::new(),
+            end_values: Vec::new(),
             pointer_facts: Default::default(),
             pointer_fact_ids: 0,
             method_call_written: None,
@@ -863,14 +1063,15 @@ impl<'a> TypeChecker<'a> {
             traffic: Default::default(),
             lane_reductions: HashMap::new(),
             lane_copies_out: HashMap::new(),
+            block_register_tiles: Vec::new(),
+            across_register_indices: Vec::new(),
         }
     }
 
-    /// Change the space the code being checked runs in, keeping the derived `dtypes:` flag
-    /// in step with it.
-    pub(crate) fn set_active_memory(&mut self, space: MemorySpace) {
-        self.active_space_declares_dtypes = self.space_declares_dtypes(&space);
-        self.active_memory = space;
+    /// Change the device the code being checked runs on, and keep the `dtypes:` flag in step.
+    pub(crate) fn set_active_topology(&mut self, device: Topology) {
+        self.active_device_declares_dtypes = self.declared_dtypes(&device).is_some();
+        self.active_topology = device;
     }
 
     pub fn push_scope(&mut self) {
@@ -922,31 +1123,39 @@ impl<'a> TypeChecker<'a> {
             self.traffic.scope_chain.pop();
         }
         let depth = self.scopes.len();
+        let mut declared_here = std::collections::HashSet::new();
         if let Some(vars) = self.scopes.pop() {
             self.pointer_facts_end_scope(&vars);
             // After the scope, the name is an outer variable, or no variable.
             for name in vars.keys() {
                 self.forget_value_facts_about(name.as_ref());
             }
+            declared_here = vars.into_keys().collect();
         }
         self.borrow.moved_vars.pop();
         self.borrow.mutable_vars.pop();
         self.borrow.bound_behind_ref.pop();
         self.consteval.env.pop();
         self.literal_typed_lets.retain(|_, d| *d + 1 < depth);
+        self.string_literal_lets.retain(|_, (d, _)| *d + 1 < depth);
         self.borrow.unshadow(depth);
 
         // Lexical Lifetime cleanup: Remove borrows originating in this scope. A borrow
         // recorded at depth `d` was made when `scopes.len()` was `d`, so a variable of scope
-        // `i` is held at depth `i + 1`.
+        // `i` is held at depth `i + 1`. A borrow that a variable of this scope holds ends with it,
+        // even when an outer variable has the same name.
         let (scopes, pending) = (&self.scopes, &self.pending_lets);
-        self.borrow
-            .retain_scope(depth, |name| Self::holder_depth(scopes, pending, name));
+        self.borrow.retain_scope(depth, |name| {
+            if declared_here.contains(name) {
+                return None;
+            }
+            Self::holder_depth(scopes, pending, name)
+        });
     }
 
     /// The depth to which a borrow held by `name` lasts: one past the innermost scope that
     /// declares `name`, or the depth of a `let` that declares it once its value is checked.
-    fn holder_depth(
+    pub(crate) fn holder_depth(
         scopes: &[HashMap<crate::symbol::Symbol, (Type, Topology)>],
         pending_lets: &[(String, usize)],
         name: &str,
@@ -961,6 +1170,14 @@ impl<'a> TypeChecker<'a> {
             .find(|(n, _)| n == name)
             .map(|(_, d)| *d);
         declared.max(pending)
+    }
+
+    /// The depth to record for a borrow that `holder` holds: the depth of `holder`, or the
+    /// depth of the code being checked when no variable in scope has that name.
+    pub(crate) fn borrow_scope_depth(&self, holder: Option<&str>) -> usize {
+        holder
+            .and_then(|n| Self::holder_depth(&self.scopes, &self.pending_lets, n))
+            .unwrap_or(self.scopes.len())
     }
 
     /// Before an expression statement: keeps the borrow table to put back after it, for
@@ -988,6 +1205,7 @@ impl<'a> TypeChecker<'a> {
             .pop()
             .expect("a table per statement");
         let added = self.borrow.added_since(&saved);
+        let saved = self.borrow.without_ended_by_assignment(saved);
         self.borrow.restore(saved);
         for (base, mut record) in added {
             // A task's borrows last until its join, past the statement that starts it.
@@ -996,7 +1214,7 @@ impl<'a> TypeChecker<'a> {
                 .as_deref()
                 .is_some_and(|n| self.borrow.is_running_task(n))
             {
-                self.borrow.record(&base, record);
+                self.borrow.record_again(&base, record);
                 continue;
             }
             let Some(held_at) = record
@@ -1007,8 +1225,27 @@ impl<'a> TypeChecker<'a> {
                 continue;
             };
             record.scope_depth = record.scope_depth.min(held_at);
-            self.borrow.record(&base, record);
+            self.borrow.record_again(&base, record);
         }
+    }
+
+    /// Ends each borrow made since `before` that no variable in scope holds. Unlike
+    /// `restore_borrows_keeping_held`, a borrow that ended since `before` stays ended.
+    pub(crate) fn end_unheld_borrows_since(
+        &mut self,
+        before: &HashMap<crate::symbol::Symbol, Vec<BorrowRecord>>,
+    ) {
+        let held = |n: &str| {
+            self.borrow.is_running_task(n)
+                || Self::holder_depth(&self.scopes, &self.pending_lets, n).is_some()
+        };
+        let unheld: Vec<_> = self
+            .borrow
+            .added_copies_since(before)
+            .into_iter()
+            .filter(|(_, r)| !r.borrower_name.as_deref().is_some_and(held))
+            .collect();
+        self.borrow.forget_one_copy_each(unheld);
     }
 
     /// A `let` declares a new variable `name`. The borrows of an older variable of that name are
@@ -1018,6 +1255,7 @@ impl<'a> TypeChecker<'a> {
     }
 
     pub fn insert(&mut self, name: String, ty: Type) {
+        self.refuse_a_variable_with_an_extent_name(&name);
         // A new variable of this name: a move of the old one, or of its fields, says nothing
         // about it.
         if let Some(moved) = self.borrow.moved_vars.last_mut() {
@@ -1389,7 +1627,7 @@ impl<'a> TypeChecker<'a> {
 
     /// The innermost scope binding `name`. `moved_vars` is pushed and popped alongside
     /// `scopes`, so the index means the same thing in both.
-    fn scope_of(&self, name: &str) -> Option<usize> {
+    pub(crate) fn scope_of(&self, name: &str) -> Option<usize> {
         self.scopes
             .iter()
             .rposition(|scope| scope.contains_key(name))
@@ -1583,7 +1821,7 @@ impl<'a> TypeChecker<'a> {
                 }
                 for (dim1, dim2) in d1.iter().zip(d2.iter()) {
                     match (dim1, dim2) {
-                        (Dim::Dyn, _) => {}
+                        (Dim::Dyn(_), _) => {}
                         (Dim::Static(Expr::Identifier(id)), Dim::Static(Expr::Number(n))) => {
                             let extent = Type::Generic(n.value.clone(), None);
                             if !Self::bind_dim(&id.name, extent, mapping) {
@@ -1596,7 +1834,7 @@ impl<'a> TypeChecker<'a> {
                                 return false;
                             }
                         }
-                        (Dim::Static(Expr::Identifier(_)), Dim::Dyn) => return false,
+                        (Dim::Static(Expr::Identifier(_)), Dim::Dyn(_)) => return false,
                         _ if dim1 != dim2 => return false,
                         _ => {}
                     }
@@ -1902,13 +2140,7 @@ impl<'a> TypeChecker<'a> {
         topo_mapping: &std::collections::HashMap<crate::symbol::Symbol, Topology>,
     ) -> Option<Function> {
         let mut mangled_name = generic_func.name.to_string();
-        // `T::Item` follows from `T`, so it adds nothing to the name.
-        let mut sorted_keys: Vec<&crate::symbol::Symbol> = mapping
-            .keys()
-            .filter(|k| !k.as_ref().contains("::"))
-            .collect();
-        sorted_keys.sort();
-        for g_name in sorted_keys {
+        for g_name in in_declared_order(&generic_func.generics, mapping) {
             if let Some(ty) = mapping.get(g_name) {
                 let Some(type_name) = crate::syntax::identity::specialization_type_name(ty) else {
                     if !self.speculating {
@@ -1923,9 +2155,7 @@ impl<'a> TypeChecker<'a> {
             }
         }
         // Device indices and slice bounds also distinguish topology instantiations.
-        let mut topo_keys: Vec<&crate::symbol::Symbol> = topo_mapping.keys().collect();
-        topo_keys.sort();
-        for g_name in topo_keys {
+        for g_name in in_declared_order(&generic_func.generics, topo_mapping) {
             if let Some(top) = topo_mapping.get(g_name) {
                 let Some(key) = crate::syntax::identity::topology_key(top) else {
                     if !self.speculating {
@@ -1971,7 +2201,8 @@ impl<'a> TypeChecker<'a> {
 
         Some(Function {
             is_unsafe: generic_func.is_unsafe,
-            is_pub: generic_func.is_pub,
+            visibility: generic_func.visibility,
+            exported: generic_func.exported,
             name: mangled_name.into(),
             generics: Vec::new(),
             params: new_params,
@@ -1994,6 +2225,7 @@ impl<'a> TypeChecker<'a> {
             doc_comment: generic_func.doc_comment.clone(),
             span: generic_func.span,
             file: generic_func.file.clone(),
+            package: generic_func.package.clone(),
         })
     }
 
@@ -2001,7 +2233,42 @@ impl<'a> TypeChecker<'a> {
         path.replace("/", "_").replace(".", "_")
     }
 
+    /// The names that the tensor dimensions in `t` use.
+    fn dimension_names(t: &Type, out: &mut Vec<crate::symbol::Symbol>) {
+        match t {
+            Type::Tensor(_, dims, _) => {
+                for d in dims.iter().filter_map(|d| d.as_static()) {
+                    crate::syntax::expr::visit_expr(d, &mut |e| {
+                        if let Expr::Identifier(id) = e {
+                            out.push(id.name.clone());
+                        }
+                    });
+                }
+            }
+            Type::Pointer(i, ..)
+            | Type::Ref(i, _)
+            | Type::Pinned(i, _)
+            | Type::Verified(i)
+            | Type::Distinct(i)
+            | Type::DisjointRanges(i)
+            | Type::Borrow { inner: i, .. } => Self::dimension_names(i, out),
+            Type::GenericInstance(b, args) => {
+                Self::dimension_names(b, out);
+                args.iter().for_each(|a| Self::dimension_names(a, out));
+            }
+            Type::Function(ps, r, _) | Type::Closure(ps, r) => {
+                ps.iter().for_each(|a| Self::dimension_names(a, out));
+                Self::dimension_names(r, out);
+            }
+            _ => {}
+        }
+    }
+
     pub fn check_function(&mut self, func: &mut Function) {
+        // Before the return for a generic function: its instances have no const parameters.
+        let file = std::mem::replace(&mut self.errors.file, func.file.clone());
+        self.warn_extent_names_that_hide(&func.params, &func.generics, func.span);
+        self.errors.file = file;
         if !func.generics.is_empty() {
             return;
         }
@@ -2036,6 +2303,8 @@ impl<'a> TypeChecker<'a> {
                     | Type::Ref(i, _)
                     | Type::Pinned(i, _)
                     | Type::Verified(i)
+                    | Type::Distinct(i)
+                    | Type::DisjointRanges(i)
                     | Type::Borrow { inner: i, .. } => walk(i, out),
                     Type::GenericInstance(b, args) => {
                         walk(b, out);
@@ -2118,6 +2387,8 @@ impl<'a> TypeChecker<'a> {
         // inside its caller, and the caller's facts are about the caller's variables. So are the
         // changes that the caller's calls wait to apply.
         let prev_constraints = std::mem::take(&mut self.consteval.constraints);
+        let prev_proof_cache = self.proof_cache.take();
+        let prev_declared_names = std::mem::take(&mut self.declared_names);
         let prev_fact_change_frames = std::mem::take(&mut self.fact_change_frames);
         let prev_pointer_state = self.pointer_facts_enter_body();
         self.check_atomic_contract(func);
@@ -2131,6 +2402,7 @@ impl<'a> TypeChecker<'a> {
         let prev_ensures = std::mem::replace(&mut self.consteval.current_ensures, proved);
         let prev_ret_ty = self.current_return_type.clone();
         let prev_fn = std::mem::replace(&mut self.current_function, func.name.as_ref().to_string());
+        let prev_package = std::mem::replace(&mut self.current_package, func.package.clone());
         self.current_return_type = Some(func.return_type.clone());
         // A generic instantiation is checked from inside its caller's body, and the placement
         // walk is per-function: without a fresh slate the caller's tiles placed so far land in
@@ -2154,6 +2426,7 @@ impl<'a> TypeChecker<'a> {
         let prev_declared_vars = std::mem::take(&mut self.declared_vars);
         let prev_declared_mut_vars = std::mem::take(&mut self.declared_mut_vars);
         let prev_literal_typed_lets = std::mem::take(&mut self.literal_typed_lets);
+        let prev_string_literal_lets = std::mem::take(&mut self.string_literal_lets);
         let prev_changed_vars = std::mem::take(&mut self.changed_vars);
         // The same for `unsafe`: a generic body is checked at the call that needs it, which may
         // be inside the caller's `unsafe` block, but the body is not inside that block.
@@ -2161,15 +2434,46 @@ impl<'a> TypeChecker<'a> {
         let prev_in_unsafe_fn = std::mem::replace(&mut self.in_unsafe_fn, func.is_unsafe);
         let prev_written_unsafe = std::mem::take(&mut self.in_written_unsafe_block);
         let prev_unsafe_op_seen = std::mem::take(&mut self.unsafe_op_seen);
+        // A generic body is checked at its first call, inside the caller's scopes. The body must
+        // not see the caller's variables, so only the base scope stays.
+        let outer_scopes = self.scopes.split_off(1);
+        let outer_moved = self.borrow.moved_vars.split_off(1);
+        let outer_mutable = self.borrow.mutable_vars.split_off(1);
+        let outer_bound = self.borrow.bound_behind_ref.split_off(1);
+        let outer_consteval = self.consteval.env.split_off(1);
+        // Nor is the body inside a closure of the caller, so its variables are not captures.
+        let outer_closure_depths = std::mem::take(&mut self.mono.closure_depths);
+        let outer_captures = std::mem::take(&mut self.mono.closure_captures_stack);
+        let outer_capture_uses = std::mem::take(&mut self.mono.closure_capture_uses);
+        // The transfer tokens of the caller are waited in the caller. The body starts again at
+        // the depth of the base scope, so the end of one of its scopes could look like theirs.
+        let outer_tokens = std::mem::take(&mut self.tokens);
         self.push_scope();
+        // A dimension in the signature can name a variable of the caller, as `n` in
+        // `Tensor<f32, [n, m]>`. The body sees that variable, and what is known about its value.
+        let mut dims = Vec::new();
+        for (_, t) in &func.params {
+            Self::dimension_names(t, &mut dims);
+        }
+        Self::dimension_names(&func.return_type, &mut dims);
+        for name in dims {
+            if let Some(v) = outer_scopes.iter().rev().find_map(|s| s.get(&name)) {
+                self.scopes
+                    .last_mut()
+                    .unwrap()
+                    .insert(name.clone(), v.clone());
+            }
+            if let Some(v) = outer_consteval.iter().rev().find_map(|s| s.get(&name)) {
+                self.consteval
+                    .env
+                    .last_mut()
+                    .unwrap()
+                    .insert(name, v.clone());
+            }
+        }
 
         let prev_top = self.active_topology.clone();
-        let prev_mem = self.active_memory.clone();
-        self.active_topology = func.topology.clone();
-        let mem = self
-            .transfer_cost_graph
-            .default_memory_for(&self.active_topology);
-        self.set_active_memory(mem);
+        self.set_active_topology(func.topology.clone());
 
         // Record the parameter set and clear per-function provenance state for the
         // return-escape analysis (#243). Saved/restored so nested checks (closures) don't
@@ -2177,6 +2481,8 @@ impl<'a> TypeChecker<'a> {
         let prev_params = std::mem::take(&mut self.borrow.current_params);
         let prev_provenance = std::mem::take(&mut self.borrow.ref_provenance);
         let prev_store_targets = std::mem::take(&mut self.borrow.store_targets);
+        let prev_held_until_return = std::mem::take(&mut self.borrow.held_until_return);
+        let prev_ended_by_assignment = std::mem::take(&mut self.borrow.ended_by_assignment);
         let prev_store_target_vars = std::mem::take(&mut self.borrow.store_target_vars);
         let prev_views = std::mem::take(&mut self.borrow.views);
         let prev_foreign_views = std::mem::take(&mut self.borrow.foreign_views);
@@ -2188,6 +2494,8 @@ impl<'a> TypeChecker<'a> {
         // make the callee's uses conflict with the caller's live borrows, reported in the
         // callee's source.
         let prev_borrows = self.borrow.take();
+        let prev_held_by_calls = std::mem::take(&mut self.borrow.held_by_calls);
+        let prev_used_later_by_calls = std::mem::take(&mut self.borrow.used_later_by_calls);
         let prev_shadowed = self.borrow.take_shadowed();
         let prev_closure_copies = std::mem::take(&mut self.closure_copies);
         let prev_cancel_loops = std::mem::take(&mut self.cancel_loops);
@@ -2203,6 +2511,8 @@ impl<'a> TypeChecker<'a> {
         // The drop frames too, so that a raw pointer in a generic callee does not make the
         // caller count as a function that uses raw pointers.
         let prev_drops = std::mem::take(&mut self.borrow.drops);
+        // The extent names of a caller do not reach the body of a function that it calls.
+        let prev_extent_homes = std::mem::take(&mut self.extent_homes);
         for (name, ty) in &func.params {
             self.insert(name.to_string(), ty.clone());
             // A token that the caller passes must be waited by the function.
@@ -2210,6 +2520,7 @@ impl<'a> TypeChecker<'a> {
             self.borrow.current_params.insert(name.clone(), ty.clone());
             self.set_mutable(name.as_ref(), func.mut_params.contains(name));
         }
+        self.declare_extent_names(&func.params);
         // Inside a transfer lowering, the raw:: primitives may only touch tiles the
         // transfer was given -- record the parameter names they are allowed to name.
         if self.seam.lowering_edge.is_some() {
@@ -2261,6 +2572,7 @@ impl<'a> TypeChecker<'a> {
         // made during a probe is not checked again.
         let speculating = std::mem::replace(&mut self.speculating, false);
         self.check_integer_literals_fit(&func.body);
+        self.check_no_write_contract(func);
         self.check_borrow_clauses(func);
         self.check_pointer_clauses(func);
         self.print_proved_borrow_clauses(func);
@@ -2300,6 +2612,12 @@ impl<'a> TypeChecker<'a> {
                     in_contracts.push(id.name.clone());
                 }
             });
+        }
+        // A contract about an extent, `n` of `?n`, is about the parameter of the extent.
+        for (extent, p, _) in crate::syntax::types::extent_names(&func.params) {
+            if in_contracts.contains(&extent) {
+                in_contracts.push(func.params[p].0.clone());
+            }
         }
         for (param_name, _) in &func.params {
             let name_str: &str = param_name.as_ref();
@@ -2359,21 +2677,44 @@ impl<'a> TypeChecker<'a> {
             }
         }
 
-        // W1033: a `spawn` loop that runs on one thread although its passes could run at once.
-        if !self.speculating {
-            self.warn_serial_spawn_loops(&func.body);
-        }
+        // The code generators read the extent where the body names it.
+        self.rewrite_extent_names(&mut func.body);
+        self.extent_homes = prev_extent_homes;
         // E6032: an `across` loop in a place or with a size that it may not have.
         if !self.speculating {
             self.check_across_loops(&func.params, &mut func.body);
         }
+        // Record how each `spawn` region's loop runs, which both code generators read, and
+        // warn (W1033) for a loop that runs on one thread although its passes could run at
+        // once. Last, because that check rewrites the body it judges: the record must name the
+        // body the lowering will see, down to the statement index of the loop.
+        //
+        // This runs on every checked copy, a second annotation pass included: what it records
+        // is fixed before any body is checked, so the copies cannot disagree.
+        self.record_spawn_splits(&mut func.body);
 
+        // A tile that the GPU keeps in registers takes no shared memory.
+        self.leave_out_tiles_in_registers(&func.body);
         // The whole function has been checked; verify the working set of each memory space
         // it places tiles into fits (or is `overcommit`). Clears the per-function placement map.
         self.check_cumulative_capacity();
         self.refuse_a_returned_channel_end(&func.return_type);
 
         self.pop_scope();
+        assert_eq!(self.scopes.len(), 1, "a function body left a scope open");
+        self.scopes.extend(outer_scopes);
+        self.borrow.moved_vars.extend(outer_moved);
+        self.borrow.mutable_vars.extend(outer_mutable);
+        self.borrow.bound_behind_ref.extend(outer_bound);
+        self.consteval.env.extend(outer_consteval);
+        self.mono.closure_depths = outer_closure_depths;
+        self.mono.closure_captures_stack = outer_captures;
+        self.mono.closure_capture_uses = outer_capture_uses;
+        assert!(
+            self.tokens.is_empty(),
+            "a function body left a transfer token in the list"
+        );
+        self.tokens = outer_tokens;
         self.traffic.memory_placements = prev_placements;
         self.traffic.call_sites = prev_call_sites;
         self.traffic.channel_rooms = prev_channel_rooms;
@@ -2383,20 +2724,26 @@ impl<'a> TypeChecker<'a> {
         self.traffic.scope_releases = prev_scope_releases;
         self.current_return_type = prev_ret_ty;
         self.current_function = prev_fn;
+        self.current_package = prev_package;
         self.consteval.constraints = prev_constraints;
+        self.proof_cache = prev_proof_cache;
+        self.declared_names = prev_declared_names;
         self.fact_change_frames = prev_fact_change_frames;
         self.pointer_facts_leave_body(prev_pointer_state);
-        self.active_topology = prev_top;
-        self.set_active_memory(prev_mem);
+        self.set_active_topology(prev_top);
         self.borrow.current_params = prev_params;
         self.borrow.ref_provenance = prev_provenance;
         self.borrow.store_targets = prev_store_targets;
+        self.borrow.held_until_return = prev_held_until_return;
+        self.borrow.ended_by_assignment = prev_ended_by_assignment;
         self.borrow.store_target_vars = prev_store_target_vars;
         self.borrow.views = prev_views;
         self.borrow.foreign_views = prev_foreign_views;
         self.borrow.const_views = prev_const_views;
         self.borrow.view_owners_by_let = prev_view_owners;
         self.borrow.restore(prev_borrows);
+        self.borrow.held_by_calls = prev_held_by_calls;
+        self.borrow.used_later_by_calls = prev_used_later_by_calls;
         self.borrow.restore_shadowed(prev_shadowed);
         self.closure_copies = prev_closure_copies;
         self.cancel_loops = prev_cancel_loops;
@@ -2411,6 +2758,7 @@ impl<'a> TypeChecker<'a> {
         self.declared_vars = prev_declared_vars;
         self.declared_mut_vars = prev_declared_mut_vars;
         self.literal_typed_lets = prev_literal_typed_lets;
+        self.string_literal_lets = prev_string_literal_lets;
         self.changed_vars = prev_changed_vars;
         self.tasks.exit_function(prev_tasks);
         self.in_unsafe_block = prev_in_unsafe;
@@ -2442,7 +2790,7 @@ impl<'a> TypeChecker<'a> {
         Type::Unknown
     }
 
-    fn resolve_parsed_type(&self, ty: Type) -> Type {
+    pub(crate) fn resolve_parsed_type(&self, ty: Type) -> Type {
         match ty {
             Type::Struct(name, id) => {
                 // A nominal type name is a struct *or* an enum (both are represented
@@ -2922,5 +3270,47 @@ mod specialization_identity_tests {
             Type::Const(c) => assert!(matches!(*c, Expr::AsCast(_))),
             other => panic!("expected Type::Const(AsCast), got {:?}", other),
         }
+    }
+}
+
+#[cfg(test)]
+mod spawn_pure_freeze_tests {
+    use super::*;
+
+    fn parse(src: &str) -> crate::syntax::Program {
+        let mut lexer = crate::lexer::Lexer::new(src);
+        let tokens = lexer.tokenize();
+        let mut parser = crate::parser::Parser::new(&tokens, src);
+        parser.parse().expect("the source must parse")
+    }
+
+    /// The driver builds the environment from the imported modules with their bodies and the
+    /// entry module with only its signatures, then refills from the entry module alone. The
+    /// freeze of what writes only its own frame must keep the imported functions `build`
+    /// already proved. Replacing the freeze with the refill dropped them, so a `spawn` loop
+    /// that called a pure helper imported from a package was left on one thread.
+    #[test]
+    fn a_refill_keeps_the_imported_functions_that_build_froze() {
+        let package = parse("fn device_exp(x : f32) -> f32 { return x.exp(); }");
+        let entry = parse("fn call_it(x : f32) -> f32 { return device_exp(x); }");
+        // What the driver hands `build`: imported modules with bodies, then the entry module
+        // stripped to its signatures.
+        let modules = vec![package, entry.clone_signature()];
+        let mut env = GlobalAstEnv::build(&modules);
+        assert!(
+            env.spawn_pure.contains_key("device_exp"),
+            "build must prove the imported helper from the body it was given"
+        );
+
+        env.annotate_return_provenances(std::slice::from_ref(&entry));
+
+        assert!(
+            env.spawn_pure.contains_key("device_exp"),
+            "the refill must not drop a helper imported from a package"
+        );
+        assert!(
+            env.spawn_pure.contains_key("call_it"),
+            "the refill must add the entry module's bodies"
+        );
     }
 }

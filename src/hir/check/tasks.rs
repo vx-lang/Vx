@@ -298,12 +298,14 @@ impl TypeChecker<'_> {
             return task;
         };
         match self.lookup(holder) {
-            Some((Type::Struct(name, _), _)) if name.starts_with("Closure_") => format!(
-                " The closure '{holder}' {} it, so it holds it until the last use of '{holder}'.",
-                if b.is_mut { "changes" } else { "reads" }
-            ),
-            _ => String::new(),
+            Some((Type::Struct(name, _), _)) if name.starts_with("Closure_") => {}
+            Some((Type::Closure(..), _)) => {}
+            _ => return String::new(),
         }
+        format!(
+            " The closure '{holder}' {} it, so it holds it until the last use of '{holder}'.",
+            if b.is_mut { "changes" } else { "reads" }
+        )
     }
 
     fn task_ends_here(&mut self, task: &str) {
@@ -477,10 +479,12 @@ impl TypeChecker<'_> {
             cancels_on_err,
             value_ty,
             closure_body: false,
+            takes: Vec::new(),
         });
     }
 
     fn check_tasks_block(&mut self, expr: &mut Expr, consume: bool) -> Type {
+        let unused = self.value_unused;
         if let Expr::TaskBlock(tb) = &*expr {
             find_ending_joins(
                 &tb.stmts,
@@ -524,6 +528,17 @@ impl TypeChecker<'_> {
         self.tasks.handles.retain(|h| h.depth < scope_len - 1);
         self.pop_scope();
         let fails_as = self.check_block_failures(&failures, &passed_up, &ty, &expr.span());
+        if unused && fails_as.is_some() && !self.speculating {
+            self.errors.warn(
+                DiagnosticCode::W1038,
+                format!(
+                    "this `tasks` block can fail, but nothing uses its value, a '{ty}'. When the \
+                     block fails, the code after it goes on, and nothing sees the error. Use the \
+                     value, as in `let r = tasks {{ .. }};`"
+                ),
+                Some(crate::diagnostic::SourceSpan::from_ast_span(&expr.span())),
+            );
+        }
         let has_value = matches!(&*expr, Expr::TaskBlock(tb) if tb.ret.is_some())
             && !crate::syntax::types::is_void_ty(&ty);
         let value_ty = has_value.then(|| ty.clone());
@@ -557,7 +572,10 @@ impl TypeChecker<'_> {
         }
         let block_err = result_parts(block_ty).map(|(_, e)| e);
         for f in failures {
-            if block_err.as_ref() != Some(&f.err) {
+            if !block_err
+                .as_ref()
+                .is_some_and(|e| self.is_assignable(e, &f.err))
+            {
                 self.task_error(
                     DiagnosticCode::E3060,
                     format!(
@@ -571,7 +589,10 @@ impl TypeChecker<'_> {
             }
         }
         for (err, at) in passed_up {
-            if block_err.as_ref() != Some(err) {
+            if !block_err
+                .as_ref()
+                .is_some_and(|e| self.is_assignable(e, err))
+            {
                 self.task_error(
                     DiagnosticCode::E3063,
                     format!(
@@ -597,9 +618,7 @@ impl TypeChecker<'_> {
             unreachable!("only `?` reaches here")
         };
         let span = *span;
-        let errors = self.errors.len();
-        let inner_ty = self.operand_type(inner);
-        self.errors.inner.truncate(errors);
+        let inner_ty = self.operand_type_without_diagnostics(inner);
         let Some((ok_ty, err_ty)) = result_parts(&inner_ty) else {
             let Expr::UnaryOp(UnaryOpExpr { expr: inner, .. }) = expr else {
                 unreachable!("matched above")
@@ -636,7 +655,9 @@ impl TypeChecker<'_> {
                      `|..| -> Result<T, {err_ty}> {{ .. }}`"
                 ),
             )),
-            None if result_parts(&fn_ret).is_some_and(|(_, e)| e == err_ty) => None,
+            None if result_parts(&fn_ret).is_some_and(|(_, e)| self.is_assignable(&e, &err_ty)) => {
+                None
+            }
             None => Some((
                 DiagnosticCode::E3063,
                 format!(
@@ -777,14 +798,12 @@ impl TypeChecker<'_> {
             // block. The type of a tail that names a variable of the task is not known here, and
             // the probe can report that variable as undefined. The check of the body below
             // reports each real error of the tail, so the errors of the probe are dropped.
-            let errors = self.errors.len();
             let tail_ty = match &*expr {
                 Expr::TaskBlock(TaskBlockExpr {
                     ret: Some(tail), ..
-                }) => Some(self.operand_type(tail)),
+                }) => Some(self.operand_type_without_diagnostics(tail)),
                 _ => None,
             };
-            self.errors.inner.truncate(errors);
             if let Some((_, err)) = tail_ty.as_ref().and_then(result_parts) {
                 self.task_error(
                     DiagnosticCode::E3060,
@@ -896,6 +915,9 @@ impl TypeChecker<'_> {
         }
 
         let mut uses = Vec::new();
+        // What the task moves or copies. The code generator copies each one into the task at
+        // its `spawn`, so the task never reads a slot that the code around it can change.
+        let mut takes = Vec::new();
         for (name, var_ty) in &used {
             let Some(var_depth) = self.lookup_with_depth(name).map(|(_, _, d)| d) else {
                 continue;
@@ -918,6 +940,12 @@ impl TypeChecker<'_> {
                 Take::Reads
             };
             self.check_task_takes(name, var_ty, take, &span);
+            // A reference is the address of what it borrows: the task copies the address, and
+            // must not copy what it points to.
+            if matches!(take, Take::Moves | Take::Copies) && !matches!(var_ty, Type::Borrow { .. })
+            {
+                takes.push(name.clone());
+            }
             if take == Take::Moves {
                 continue;
             }
@@ -992,6 +1020,9 @@ impl TypeChecker<'_> {
         // The type of the value of a task with a handle, for an exit that gives it early.
         let value_ty = (place == Some(SpawnPlace::Let)).then(|| ty.clone());
         self.task_block_to_plain_block(expr, ret, None, cancels_on_err, value_ty);
+        if let Expr::UnsafeBlock(block) = expr {
+            block.takes = takes;
+        }
         ty
     }
 
@@ -1041,7 +1072,11 @@ impl TypeChecker<'_> {
         }
         let task_err = result_parts(ty).map(|(_, e)| e);
         for (err, at) in passed_up {
-            if *ty != Type::Unknown && task_err.as_ref() != Some(err) {
+            if *ty != Type::Unknown
+                && !task_err
+                    .as_ref()
+                    .is_some_and(|e| self.is_assignable(e, err))
+            {
                 self.task_error(
                     DiagnosticCode::E3063,
                     format!(

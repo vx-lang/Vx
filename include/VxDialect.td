@@ -28,6 +28,15 @@ def Vx_SpawnOp : Vx_Op<"spawn"> {
     let assemblyFormat = "`topology` `(` $topology `)` $body attr-dict (`:` type($results)^)?";
 }
 
+// At the start of a task: the task takes the value of type `value_type` in
+// `slot` at its `spawn`, because it moves or copies the variable. The lowering
+// of the task copies the value into the task, and the task then uses a slot of
+// its own. The op declares no memory effects, so no pass deletes it first.
+def Vx_TakeAtSpawnOp : Vx_Op<"take_at_spawn"> {
+    let summary = "A task takes the value in a slot at its spawn.";
+    let arguments = (ins AnyType:$slot, TypeAttr:$value_type);
+}
+
 // A transfer operation to move memory/execution context between topologies
 // It reads the source and allocates the copy. The general write is the copy
 // into the target's memory, and keeps an unused transfer from being deleted.
@@ -212,6 +221,43 @@ def Vx_BarrierOp : Vx_Op<"barrier", [MemoryEffects<[MemRead, MemWrite]>]> {
     let assemblyFormat = "attr-dict";
 }
 
+// A hint for the scheduler of the Apple GPU, which an `mlir!` block can write
+// between its simdgroup loads and its multiplies. It orders no memory. NOT
+// Pure, so that nothing moves or removes it before the Metal printer.
+def Vx_SubgroupScheduleBarrierOp : Vx_Op<"subgroup_schedule_barrier",
+                                         [MemoryEffects<[MemRead, MemWrite]>]> {
+    let summary = "The threads of a subgroup meet here. No memory is ordered.";
+    let description = [{
+        The Metal printer writes `simdgroup_barrier(mem_flags::mem_none)`. Every
+        other code generator drops the op. Every thread of the subgroup must
+        reach it.
+    }];
+    let assemblyFormat = "attr-dict";
+}
+
+// `<16 x u8>.lookup_or_zero`: lane `k` of the result is lane `idx[k] & 15` of
+// `table`, or 0 when `idx[k]` is 128 or more. `vx-to-llvm` writes the
+// instruction of the target that does exactly this.
+def Vx_LookupOrZeroOp : Vx_Op<"lookup_or_zero", [Pure,
+        AllTypesMatch<["table", "idx", "result"]>]> {
+    let summary = "A lookup in a table of 16 bytes for each lane, or 0.";
+    let arguments = (ins VectorOfLengthAndType<[16], [I8]>:$table,
+                         VectorOfLengthAndType<[16], [I8]>:$idx);
+    let results = (outs VectorOfLengthAndType<[16], [I8]>:$result);
+    let assemblyFormat = "$table `,` $idx attr-dict `:` type($result)";
+}
+
+// `rsqrt_estimate` of a vector of `f32` or `f64`: an estimate of `1 / sqrt` of
+// each lane. `vx-to-llvm` writes the estimate instruction of the target, or
+// `1 / sqrt(x)` on a target that has none.
+def Vx_RsqrtEstimateOp : Vx_Op<"rsqrt_estimate", [Pure,
+        AllTypesMatch<["x", "result"]>]> {
+    let summary = "An estimate of 1 / sqrt of each lane.";
+    let arguments = (ins VectorOfRankAndType<[1], [F32, F64]>:$x);
+    let results = (outs VectorOfRankAndType<[1], [F32, F64]>:$result);
+    let assemblyFormat = "$x attr-dict `:` type($result)";
+}
+
 // The op of a lane routine. Each one has two expansions, and each expansion
 // writes its code before the op. The caller then erases the op.
 def Vx_LaneOpInterface : OpInterface<"LaneOpInterface"> {
@@ -288,8 +334,26 @@ def Vx_LaneMatmulOp : Vx_Op<"lane_matmul", [MemoryEffects<[MemRead, MemWrite]>,
         DeclareOpInterfaceMethods<Vx_LaneOpInterface>]> {
     let summary = "A matmul of tiles with the lanes of a subgroup.";
     let arguments = (ins AnyMemRef:$acc, AnyMemRef:$lhs, AnyMemRef:$rhs,
-                     UnitAttr:$accumulate, UnitAttr:$subgroup,
+                     I64Attr:$lanes, UnitAttr:$accumulate, UnitAttr:$subgroup,
                      UnitAttr:$serial, UnitAttr:$subgroup_row);
+}
+
+// `lanes::matmul_scaled` in the code of a subgroup, or of a block of `lanes` lanes.
+// `acc` is an `f32` matrix, `lhs` and `rhs` are `f4E2M1FN` matrices, and
+// `lhs_scale` and `rhs_scale` hold the scale of each block of k: both `f8E4M3FN`
+// (NVFP4) or both `f8E8M0FNU` (MXFP4). Each element (i, j) of `acc` gets the sum
+// over k of lhs[i][k] * lhs_scale[i][k / B] * rhs[k][j] * rhs_scale[k / B][j],
+// from 0 and in the order of k, and then its old value. B is the k size of `lhs`
+// over the k size of `lhs_scale`. An `f8E4M3FN` scale counts without its sign
+// bit, as the tensor core reads it. The device clone gives the elements to the
+// lanes of the subgroup or the block, and the host lowering and `serial`
+// compute them in loops.
+def Vx_LaneMatmulScaledOp : Vx_Op<"lane_matmul_scaled", [MemoryEffects<[MemRead, MemWrite]>,
+        DeclareOpInterfaceMethods<Vx_LaneOpInterface, ["expandInKernel"]>]> {
+    let summary = "A matmul of tiles with block scales, with the lanes of a block or a subgroup.";
+    let arguments = (ins AnyMemRef:$acc, AnyMemRef:$lhs, AnyMemRef:$lhs_scale,
+                     AnyMemRef:$rhs, AnyMemRef:$rhs_scale, I64Attr:$lanes,
+                     UnitAttr:$subgroup, UnitAttr:$serial, UnitAttr:$subgroup_row);
 }
 
 // `lanes::copy_async`: the lanes of a block copy the tile of `source` at `place`
@@ -371,6 +435,18 @@ def Vx_LaneScaleRowsOp : Vx_Op<"lane_scale_rows", [MemoryEffects<[MemRead, MemWr
     let arguments = (ins AnyMemRef:$tile, AnyMemRef:$scale, I64Attr:$lanes,
                      UnitAttr:$serial, UnitAttr:$subgroup,
                      UnitAttr:$subgroup_row);
+}
+
+// `lanes::prefetch`: the lanes of a block, or of the subgroup with `subgroup`,
+// ask for a part of `source` to come into the L2 cache. `bounds` is the place of
+// the part and then its shape, each with one number for each dimension of
+// `source`. It reads no value. The write effect keeps the folder from erasing it.
+def Vx_LanePrefetchOp : Vx_Op<"lane_prefetch", [MemoryEffects<[MemRead, MemWrite]>,
+        DeclareOpInterfaceMethods<Vx_LaneOpInterface>]> {
+    let summary = "Ask for a part of a tensor to come into the L2 cache.";
+    let arguments = (ins AnyMemRef:$source,
+                     Variadic<AnySignlessInteger>:$bounds, I64Attr:$lanes,
+                     UnitAttr:$serial, UnitAttr:$subgroup);
 }
 
 // Waits until the copy of `token` ends, and then for every lane of the block,

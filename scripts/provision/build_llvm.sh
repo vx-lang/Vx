@@ -71,8 +71,7 @@ echo "Fetching Enzyme $ENZYME_TAG..."
 fetch "$SRC/enzyme" https://github.com/EnzymeAD/Enzyme.git "$ENZYME_COMMIT"
 
 case "$(uname -m)" in
-    x86_64) HOST_TARGET=X86 ;;
-    arm64 | aarch64) HOST_TARGET=AArch64 ;;
+    x86_64 | arm64 | aarch64 | riscv64) ;;
     *) echo "Unsupported CPU: $(uname -m)" >&2; exit 1 ;;
 esac
 
@@ -81,6 +80,10 @@ esac
 # user's machine would then need too. SPIRV is its own target name in LLVM, and leaving it out
 # takes the SPIR-V device image with it: the compiler then builds, but every SPIR-V test reports
 # that the LLVM it links has no SPIR-V target.
+# X86, AArch64 and RISCV are on every machine: a program declares any of the three as its host
+# (#4305), so the backend must exist where vxc runs, not only where the program runs. An x86
+# runner builds the aarch64 leg of an object test, and a machine of any of the three builds for
+# a card that carries another.
 # Of compiler-rt, only the ThreadSanitizer runtime is built.
 echo "Building LLVM, MLIR and clang with $JOBS jobs (log: $BUILD/llvm.log)..."
 mkdir -p "$BUILD/llvm"
@@ -101,7 +104,7 @@ cmake -S "$SRC/llvm-project/llvm" -B "$BUILD/llvm" -G Ninja \
     -DCOMPILER_RT_BUILD_ORC=OFF \
     -DCOMPILER_RT_BUILD_GWP_ASAN=OFF \
     -DCOMPILER_RT_INCLUDE_TESTS=OFF \
-    -DLLVM_TARGETS_TO_BUILD="$HOST_TARGET;NVPTX;SPIRV" \
+    -DLLVM_TARGETS_TO_BUILD="X86;AArch64;RISCV;NVPTX;SPIRV" \
     -DLLVM_INCLUDE_TESTS=OFF \
     -DLLVM_INCLUDE_EXAMPLES=OFF \
     -DLLVM_INCLUDE_BENCHMARKS=OFF \

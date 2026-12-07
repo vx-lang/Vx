@@ -637,7 +637,7 @@ fn generated_struct_layout_records_nested_values_and_pointer_targets() {
                         size: 1,
                         ty: FieldTy::Scalar(ElementType::I8)
                     },
-                    mlir_type: "i8".into(),
+                    mlir_type: crate::mlir_ty::MlirTy::Scalar(crate::mlir_ty::ScalarTy::Int(8)),
                     aggregate_id: None,
                     pointer_target_id: None,
                 },
@@ -648,7 +648,9 @@ fn generated_struct_layout_records_nested_values_and_pointer_targets() {
                         size: 8,
                         ty: FieldTy::Nominal(inner)
                     },
-                    mlir_type: "!llvm.struct<(i64)>".into(),
+                    mlir_type: crate::mlir_ty::MlirTy::Struct(vec![
+                        crate::mlir_ty::MlirTy::Scalar(crate::mlir_ty::ScalarTy::Int(64))
+                    ]),
                     aggregate_id: Some(inner),
                     pointer_target_id: None,
                 },
@@ -659,12 +661,13 @@ fn generated_struct_layout_records_nested_values_and_pointer_targets() {
                         size: 8,
                         ty: FieldTy::Opaque
                     },
-                    mlir_type: "!llvm.ptr".into(),
+                    mlir_type: crate::mlir_ty::MlirTy::Ptr,
                     aggregate_id: None,
                     pointer_target_id: Some(inner),
                 },
             ],
             variant_payloads: vec![],
+            null_variant: None,
         },
         "the worker must retain the struct's complete generated layout"
     );
@@ -982,7 +985,7 @@ fn generic_struct_borrowed_tensor_storage_matches_the_registry(#[case] precomput
     );
     assert_eq!(
         record.fields[1].mlir_type,
-        crate::codegen::flat::memref_descriptor_ty(1),
+        crate::mlir_ty::MlirTy::Descriptor(1),
         "borrowed tensor storage uses the descriptor LLVM type"
     );
     if let Some(expected) = registry.layouts.get(&gid) {
@@ -1222,7 +1225,8 @@ fn payload_free_enum_fields_retain_scalar_metadata() {
         "a payload-free enum tag must not become an aggregate value"
     );
     assert_eq!(
-        field.mlir_type, "i32",
+        field.mlir_type,
+        crate::mlir_ty::MlirTy::Scalar(crate::mlir_ty::ScalarTy::Int(32)),
         "a payload-free enum retains integer storage"
     );
 }
@@ -1785,7 +1789,7 @@ fn generated_enum_layout_keeps_variant_types_separate_from_storage() {
                         size: 4,
                         ty: FieldTy::Scalar(ElementType::I32)
                     },
-                    mlir_type: "i32".into(),
+                    mlir_type: crate::mlir_ty::MlirTy::Scalar(crate::mlir_ty::ScalarTy::Int(32)),
                     aggregate_id: None,
                     pointer_target_id: None,
                 },
@@ -1796,7 +1800,7 @@ fn generated_enum_layout_keeps_variant_types_separate_from_storage() {
                         size: 8,
                         ty: FieldTy::Opaque
                     },
-                    mlir_type: "i64".into(),
+                    mlir_type: crate::mlir_ty::MlirTy::Scalar(crate::mlir_ty::ScalarTy::Int(64)),
                     aggregate_id: None,
                     pointer_target_id: None,
                 },
@@ -1806,6 +1810,7 @@ fn generated_enum_layout_keeps_variant_types_separate_from_storage() {
                 vec![payload(ElementType::U64)],
                 vec![]
             ],
+            null_variant: None,
         },
         "a shared i64 slot must retain the actual i8 and u64 variant types"
     );
@@ -1846,6 +1851,37 @@ fn generated_enum_layout_keeps_each_variants_pointer_target() {
         layout.variant_payloads,
         vec![vec![payload("Left", left)], vec![payload("Right", right)]],
         "variants sharing a pointer slot must retain distinct pointer targets"
+    );
+}
+
+#[test]
+fn an_enum_of_a_reference_or_nothing_has_no_tag() {
+    // A reference is never null, so `None` of `Maybe<&i32>` is a null pointer, with no tag. A
+    // raw pointer can be null. This module's `Box` is not the standard one, so it can be null too.
+    let (did, worker) = lower_with_registry(
+        "struct Box<T> { ptr: *mut T }\n\
+         enum Maybe<T> { None, Some(T) }\n\
+         fn inspect(a: Maybe<&i32>, b: Maybe<*const i32>, c: Maybe<Box<i32>>) -> void {}",
+        "inspect",
+    );
+    assert!(did, "the function with three Maybe parameters must lower");
+    let mut layouts: Vec<String> = worker
+        .local_agg_layouts
+        .iter()
+        .filter(|l| l.name == "Maybe")
+        .map(|l| {
+            let payload = match &l.variant_payloads[1][0].ty {
+                Type::Borrow { .. } => "reference",
+                Type::Pointer(..) => "raw pointer",
+                _ => "box",
+            };
+            format!("{payload} {} {:?}", l.size_bytes, l.null_variant)
+        })
+        .collect();
+    layouts.sort();
+    assert_eq!(
+        layouts,
+        ["box 16 None", "raw pointer 16 None", "reference 8 Some(0)"]
     );
 }
 
@@ -2809,7 +2845,11 @@ fn escaping_borrow_materializes_a_flagged_slot() {
         .iter()
         .find(|i| i.opcode == Opcode::Alloca)
         .expect("the escaping base gets a materialized slot");
-    assert_eq!(alloca.imm, 1, "an addressable `llvm.alloca`, not a memref");
+    assert_eq!(
+        alloca.imm,
+        crate::bytecode::IMM_ADDRESS_TAKEN,
+        "an addressable `llvm.alloca`, not a memref"
+    );
 }
 
 #[test]
@@ -2827,7 +2867,7 @@ fn borrow_inside_a_struct_literal_materializes_its_base() {
     let addressable = w
         .local_hir_stream
         .iter()
-        .any(|i| i.opcode == Opcode::Alloca && i.imm == 1);
+        .any(|i| i.opcode == Opcode::Alloca && i.imm == crate::bytecode::IMM_ADDRESS_TAKEN);
     assert!(
         addressable,
         "`&x` inside the struct literal materializes `x` as an addressable slot"
@@ -3006,7 +3046,11 @@ fn void_call_lowers_and_mutates_through_a_reference() {
         .iter()
         .find(|i| i.opcode == Opcode::Alloca)
         .expect("the address-taken `x` gets a slot");
-    assert_eq!(alloca.imm, 1, "x is an address-taken llvm.alloca slot");
+    assert_eq!(
+        alloca.imm,
+        crate::bytecode::IMM_ADDRESS_TAKEN,
+        "x is an address-taken llvm.alloca slot"
+    );
 }
 
 #[test]
@@ -3413,6 +3457,99 @@ fn a_register_accumulator_coop_region_gets_the_plan() {
         (end.imm >> 32) & 0xffff,
         2,
         "the coop trip is the launch width"
+    );
+}
+
+#[test]
+fn a_coop_region_with_a_barrier_in_a_match_arm_stays_serial() {
+    // The region above, with its first barrier in a `match` arm. The threads of a block may
+    // take different arms, so some may never reach the barrier, and the others wait forever.
+    let (did, w) = lower_with_registry(
+        "fn main() -> i32 {\n\
+               let mut q = Tensor<f32>([8, 4]);\n\
+               let mut k = Tensor<f32>([6, 4]);\n\
+               let mut o = Tensor<f32>([8, 4]);\n\
+               spawn on (Topology::GPU) {\n\
+                 let mut kt = Tensor<f32, [2, 4], Memory::SMEM>::uninit();\n\
+                 let mut acc = Tensor<f32>([1, 4]);\n\
+                 for bq in 0..4 {\n\
+                   for qi in 0..2 {\n\
+                     acc[0] = q[bq * 2 + qi] * 0.0;\n\
+                     for t in 0..3 {\n\
+                       kt[qi] = k[t * 2 + qi] * 1.0;\n\
+                       match qi {\n\
+                         0 => { barrier(); }\n\
+                         _ => {}\n\
+                       }\n\
+                       for jj in 0..2 {\n\
+                         acc[0] = acc[0] + kt[jj] * 1.0;\n\
+                       }\n\
+                       barrier();\n\
+                     }\n\
+                     o[bq * 2 + qi] = acc[0] * 1.0;\n\
+                   }\n\
+                 }\n\
+               };\n\
+               return 0;\n\
+             }",
+        "main",
+    );
+    assert!(did, "still lowers -- serially");
+    let end = w
+        .local_hir_stream
+        .iter()
+        .find(|i| i.opcode == Opcode::SpawnEnd)
+        .expect("a SpawnEnd");
+    assert_eq!(
+        end.imm & SPAWN_TWO_LEVEL,
+        0,
+        "no two-level bit: imm={:#x}",
+        end.imm
+    );
+}
+
+#[test]
+fn a_coop_region_that_writes_through_another_name_stays_serial() {
+    // The register-accumulator region, but each thread writes `o[0]` through `r`, another name
+    // for `o`. The threads race on that element.
+    let (did, w) = lower_with_registry(
+        "fn f(o : &mut Tensor<f32, [8, 4]>) -> i32 {\n\
+               let mut q = Tensor<f32>([8, 4]);\n\
+               let mut k = Tensor<f32>([6, 4]);\n\
+               spawn on (Topology::GPU) {\n\
+                 let mut kt = Tensor<f32, [2, 4], Memory::SMEM>::uninit();\n\
+                 let mut acc = Tensor<f32>([1, 4]);\n\
+                 for bq in 0..4 {\n\
+                   for qi in 0..2 {\n\
+                     acc[0] = q[bq * 2 + qi] * 0.0;\n\
+                     for t in 0..3 {\n\
+                       kt[qi] = k[t * 2 + qi] * 1.0;\n\
+                       barrier();\n\
+                       for jj in 0..2 {\n\
+                         acc[0] = acc[0] + kt[jj] * 1.0;\n\
+                       }\n\
+                       barrier();\n\
+                     }\n\
+                     let r = o;\n\
+                     r[0] = acc[0] * 1.0;\n\
+                   }\n\
+                 }\n\
+               };\n\
+               return 0;\n\
+             }",
+        "f",
+    );
+    assert!(did, "still lowers -- serially");
+    let end = w
+        .local_hir_stream
+        .iter()
+        .find(|i| i.opcode == Opcode::SpawnEnd)
+        .expect("a SpawnEnd");
+    assert_eq!(
+        end.imm & SPAWN_TWO_LEVEL,
+        0,
+        "no two-level bit: imm={:#x}",
+        end.imm
     );
 }
 
@@ -4023,10 +4160,22 @@ fn reads_of_the_own_row_and_of_unwritten_tensors_still_stride() {
     );
 }
 
+/// A body lowered straight from the parser has not been through the checker, so its `spawn`
+/// carries `SpawnSplit::NotRecorded`, and the code generator asserts that a lowered body has a
+/// recorded decision. These tests are about the lowering, not the decision, so they say so.
+fn mark_splits_recorded(f: &mut crate::syntax::Function) {
+    crate::syntax::visit_exprs_mut(&mut f.body, &mut |e| {
+        if let crate::syntax::Expr::SpawnOn(sp) = e {
+            sp.split = crate::syntax::SpawnSplit::NotOffered;
+        }
+    });
+}
+
 #[test]
 fn spawn_wraps_body_in_region_markers() {
-    let f =
+    let mut f =
         parse_fn("fn k(a: i32) -> i32 { spawn on (Topology::GPU) { let x = a + 1; } return a; }");
+    mark_splits_recorded(&mut f);
     let mut w = worker();
     lower_function_to_hir(&f, &mut w).expect("lowers");
     assert_eq!(count(&w, Opcode::Spawn), 1);
@@ -4054,7 +4203,8 @@ fn value_producing_spawn_yields_through_its_end() {
     // A spawn that yields a value (no trailing `;`): the region's tail is lowered inside
     // it, the `SpawnEnd` carries the value as `operand1` and is typed with it, and that
     // instruction's register is what the function returns.
-    let f = parse_fn("fn k(a: i32) -> i32 { spawn on (Topology::GPU) { a + 1 } }");
+    let mut f = parse_fn("fn k(a: i32) -> i32 { spawn on (Topology::GPU) { a + 1 } }");
+    mark_splits_recorded(&mut f);
     let mut w = worker();
     lower_function_to_hir(&f, &mut w).expect("a value-producing spawn lowers");
     let end = w
@@ -4254,9 +4404,10 @@ fn enum_payload_loads_keep_indices_out_of_register_operands() {
         .filter(|ins| ins.opcode == Opcode::FieldLoad)
         .map(|ins| (ins.operand2.0, ins.imm))
         .collect();
+    // Two loads: the last arm, `Value::Empty`, is the only variant left, so it tests no tag.
     assert_eq!(
         tags,
-        vec![(0, encode_field_index(0)); 3],
+        vec![(0, encode_field_index(0)); 2],
         "enum tags use an explicit field index without a second register"
     );
     verify_hir_stream(&worker);

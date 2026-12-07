@@ -1,0 +1,90 @@
+//===- rsqrt_approx_of_vector_lanes.vx - Vx Compiler -------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `rsqrt_approx()` gives an approximation of `1 / sqrt` of each lane. Both code generators
+// print the same bits. Over 100,000 values from 1 to 4, the relative error stays below 3e-12
+// for `f64` lanes and below 1e-7 for `f32` lanes. A lane that is 0, subnormal, negative,
+// infinite or NaN gets `1 / x.sqrt()`.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s
+// RUN: vxc --legacy-codegen %s 2>&1 | FileCheck %s
+// The flat code generator compiles it, with no fall back to the legacy one.
+// CHECK-NOT: declined
+// CHECK: f64 0.4999999999989652 0.7071067811865478 1.9999999999958609 0.0009999999999979162
+// CHECK-NEXT: f32 0.33333334 0.5
+// CHECK-NEXT: special inf NaN 0 -inf true
+// CHECK-NEXT: f64 error below 3e-12: true
+// CHECK-NEXT: f32 error below 1e-7: true
+
+import core::convert;
+import core::num;
+import core::simd;
+
+// How far `y * sqrt(x)` is from 1: the relative error of `y` as `1 / sqrt(x)`.
+fn error_of(x : f64, y : f64) -> f64 {
+  return (y * x.sqrt() - 1.0f64).abs();
+}
+
+fn main() -> i32 {
+  let mut v : <4 x f64> = splat(4.0f64);
+  v[1] = 2.0f64;
+  v[2] = 0.25f64;
+  v[3] = 1000000.0f64;
+  let r = v.rsqrt_approx();
+  println!("f64 {} {} {} {}", r[0], r[1], r[2], r[3]);
+
+  let mut f : <8 x f32> = splat(9.0f32);
+  f[7] = 4.0f32;
+  let g = f.rsqrt_approx();
+  println!("f32 {} {}", g[0], g[7]);
+
+  // `tiny` is 2^-1024, a subnormal value.
+  let mut s : <2 x f64> = splat(0.0f64);
+  s[1] = 1.0f64 / 0.0f64;
+  let mut t : <2 x f64> = splat(-1.0f64);
+  t[1] = -0.0f64;
+  let mut tiny = 1.0f64;
+  let mut k = 0;
+  while k < 1024 {
+    tiny = tiny / 2.0f64;
+    k = k + 1;
+  }
+  let u : <2 x f64> = splat(tiny);
+  let sr = s.rsqrt_approx();
+  let tr = t.rsqrt_approx();
+  let ur = u.rsqrt_approx();
+  println!("special {} {} {} {} {}", sr[0], tr[0], sr[1], tr[1], ur[0] == 1.0f64 / tiny.sqrt());
+
+  let mut worst64 = 0.0f64;
+  let mut worst32 = 0.0f64;
+  let mut i = 0;
+  while i < 25000 {
+    let b = f64::from(4 * i);
+    let mut x : <4 x f64> = splat(1.0f64);
+    x[0] = 1.0f64 + 3.0f64 * b / 100000.0f64;
+    x[1] = 1.0f64 + 3.0f64 * (b + 1.0f64) / 100000.0f64;
+    x[2] = 1.0f64 + 3.0f64 * (b + 2.0f64) / 100000.0f64;
+    x[3] = 1.0f64 + 3.0f64 * (b + 3.0f64) / 100000.0f64;
+    let y = x.rsqrt_approx();
+    let mut x32 : <16 x f32> = splat(1.0f32);
+    x32[0] = x[0] as f32;
+    x32[1] = x[1] as f32;
+    x32[2] = x[2] as f32;
+    x32[3] = x[3] as f32;
+    let y32 = x32.rsqrt_approx();
+    worst64 = worst64.max(error_of(x[0], y[0])).max(error_of(x[1], y[1]));
+    worst64 = worst64.max(error_of(x[2], y[2])).max(error_of(x[3], y[3]));
+    worst32 = worst32.max(error_of(f64::from(x32[0]), f64::from(y32[0])));
+    worst32 = worst32.max(error_of(f64::from(x32[1]), f64::from(y32[1])));
+    worst32 = worst32.max(error_of(f64::from(x32[2]), f64::from(y32[2])));
+    worst32 = worst32.max(error_of(f64::from(x32[3]), f64::from(y32[3])));
+    i = i + 1;
+  }
+  println!("f64 error below 3e-12: {}", worst64 < 0.000000000003f64);
+  println!("f32 error below 1e-7: {}", worst32 < 0.0000001f64);
+  return 0;
+}

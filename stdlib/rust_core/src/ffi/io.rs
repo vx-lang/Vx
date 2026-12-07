@@ -13,7 +13,8 @@
 // until the socket is ready, and then tries the call again. The caller puts its socket on the
 // list of one poller thread, and waits on a word of its stack (wait.rs): a fiber parks, and a
 // thread sleeps. The poller calls poll(2) on the sockets of the list. When one is ready, it
-// sets the word and wakes the caller. A connect starts on a non-blocking socket, and waits
+// adds 1 to the word and wakes the caller. A `select` puts each of its sockets on the list with
+// the word of its waiter. A connect starts on a non-blocking socket, and waits
 // until the socket is ready to write.
 //
 // A cancel stops the wait (F4). The caller takes its socket off the list before it returns,
@@ -46,6 +47,16 @@ struct Cancelled;
 #[derive(Debug)]
 struct BadAddress;
 
+/// The error of a bind to a chosen local address before a connect, with the error number of
+/// the system.
+#[derive(Debug)]
+pub struct CannotBind(pub i32);
+
+/// The error of a bind to a network device, such as `eth0`, before a connect, with the error
+/// number of the system.
+#[derive(Debug)]
+pub struct CannotBindDevice(pub i32);
+
 impl std::fmt::Display for Cancelled {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("the wait was cancelled")
@@ -58,8 +69,39 @@ impl std::fmt::Display for BadAddress {
     }
 }
 
+impl std::fmt::Display for CannotBind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the bind to the local address failed with error {}",
+            self.0
+        )
+    }
+}
+
+impl std::fmt::Display for CannotBindDevice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the bind to the network device failed with error {}",
+            self.0
+        )
+    }
+}
+
 impl std::error::Error for Cancelled {}
 impl std::error::Error for BadAddress {}
+impl std::error::Error for CannotBind {}
+impl std::error::Error for CannotBindDevice {}
+
+/// The error number of a failed bind, when `e` is a `CannotBind` or a `CannotBindDevice`.
+pub fn bind_error(e: &std::io::Error) -> Option<i32> {
+    let inner = e.get_ref()?;
+    inner
+        .downcast_ref::<CannotBind>()
+        .map(|b| b.0)
+        .or_else(|| inner.downcast_ref::<CannotBindDevice>().map(|b| b.0))
+}
 
 /// The status that a network call of `std/net.vx` gives for `e`: a number below 0 for each
 /// error that `NetError` names, or the error number of the system. `std/net.vx` reads the same
@@ -72,6 +114,12 @@ pub fn net_status(e: &std::io::Error) -> i32 {
     }
     if inner.is_some_and(|x| x.is::<BadAddress>()) {
         return -2;
+    }
+    if inner.is_some_and(|x| x.is::<CannotBind>()) {
+        return -7;
+    }
+    if inner.is_some_and(|x| x.is::<CannotBindDevice>()) {
+        return -8;
     }
     match e.kind() {
         K::ConnectionRefused => -3,
@@ -108,7 +156,7 @@ fn wait_ready(fd: RawFd, write: bool) -> bool {
     let events = if write { libc::POLLOUT } else { libc::POLLIN };
     let ready = AtomicI64::new(0);
     let p = poller();
-    p.add(fd, events, &ready);
+    p.add(fd, events, ready.as_ptr() as usize);
     while ready.load(Ordering::SeqCst) == 0 {
         if crate::ffi::tasks::vx_cancelled() != 0 && p.remove(&ready) {
             return false;
@@ -116,6 +164,17 @@ fn wait_ready(fd: RawFd, write: bool) -> bool {
         unsafe { wait::vx_wait_while_or_cancel(ready.as_ptr(), 0) };
     }
     true
+}
+
+/// Whether `fd` can be read now with no wait, from a `poll` with a time limit of 0. A regular
+/// file can always be read, and so can a pipe that holds bytes or whose writer closed it.
+fn readable_now(fd: RawFd) -> bool {
+    let mut p = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    (unsafe { libc::poll(&mut p, 1, 0) }) == 1
 }
 
 /// The addresses of `addr`, written as `host:port`. A fiber looks up the host on a helper
@@ -134,20 +193,136 @@ pub fn lookup(addr: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
     })
 }
 
+/// The IP addresses of `host`, a name or an address with no port, as for `lookup`.
+fn lookup_host(host: &str) -> std::io::Result<Vec<std::net::IpAddr>> {
+    off_the_worker(|| {
+        let addrs: Vec<_> = std::net::ToSocketAddrs::to_socket_addrs(&(host, 0u16))
+            .map_err(|_| std::io::Error::other(BadAddress))?
+            .map(|a| a.ip())
+            .collect();
+        if addrs.is_empty() {
+            return Err(std::io::Error::other(BadAddress));
+        }
+        Ok(addrs)
+    })
+}
+
+/// Look up the IP addresses of the C string `host`, for `std::net::lookup`. Each address goes
+/// into `out` as one byte with its length, 4 or 16, and then its bytes in network order. It
+/// writes the addresses that fit in `cap` bytes, and puts their number in `*count`. 0, or a
+/// status of `net_status`.
+///
+/// # Safety
+/// `host` must be a C string, `out` must have room for `cap` bytes, and `count` must point at a
+/// `u64`.
+#[no_mangle]
+pub unsafe extern "C" fn vx_net_lookup_host(
+    host: *const std::ffi::c_char,
+    out: *mut u8,
+    cap: u64,
+    count: *mut u64,
+) -> i32 {
+    assert!(!host.is_null() && !out.is_null() && !count.is_null());
+    unsafe { *count = 0 };
+    let host = unsafe { std::ffi::CStr::from_ptr(host) }.to_string_lossy();
+    let addrs = match lookup_host(&host) {
+        Ok(addrs) => addrs,
+        Err(e) => return net_status(&e),
+    };
+    let out = unsafe { std::slice::from_raw_parts_mut(out, cap as usize) };
+    let mut at = 0;
+    for a in addrs {
+        let bytes = match a {
+            std::net::IpAddr::V4(v4) => v4.octets().to_vec(),
+            std::net::IpAddr::V6(v6) => v6.octets().to_vec(),
+        };
+        if at + 1 + bytes.len() > out.len() {
+            break;
+        }
+        out[at] = bytes.len() as u8;
+        out[at + 1..at + 1 + bytes.len()].copy_from_slice(&bytes);
+        at += 1 + bytes.len();
+        unsafe { *count += 1 };
+    }
+    0
+}
+
 /// Connects to `addr`, written as `host:port`, and tries each address of the host in turn. The
-/// wait for each connection is as for `when_ready`.
-pub fn connect(addr: &str) -> std::io::Result<std::net::TcpStream> {
-    let mut last = std::io::Error::other(BadAddress);
+/// wait for each connection is as for `when_ready`. After a failure, `failed_from` holds the
+/// local address of the last try, when its socket had one.
+pub fn connect(
+    addr: &str,
+    failed_from: &mut Option<std::net::SocketAddr>,
+) -> std::io::Result<std::net::TcpStream> {
+    connect_through(addr, None, None, failed_from)
+}
+
+/// Connects to `addr` as `connect` does, from the local address `local`, written as `ip:port`.
+/// Port 0 lets the system choose the port. It tries each address of `addr` with each address of
+/// `local` of the same family. A failed bind gives a `CannotBind`, and so does an `addr` with no
+/// address of the family of `local`. `failed_from` is as for `connect`.
+pub fn connect_from(
+    addr: &str,
+    local: &str,
+    failed_from: &mut Option<std::net::SocketAddr>,
+) -> std::io::Result<std::net::TcpStream> {
+    connect_through(addr, Some(local), None, failed_from)
+}
+
+/// Connects to `addr` as `connect_from` does, or as `connect` does when `local` is `None`. Each
+/// socket is bound to the network device `device`, such as `eth0`, before its connect. A failed
+/// device bind gives a `CannotBindDevice` at once, before any connect.
+pub fn connect_on(
+    addr: &str,
+    device: &std::ffi::CStr,
+    local: Option<&str>,
+    failed_from: &mut Option<std::net::SocketAddr>,
+) -> std::io::Result<std::net::TcpStream> {
+    connect_through(addr, local, Some(device), failed_from)
+}
+
+/// Tries each address of `addr` with each address of `local` of the same family, or with no
+/// local address when `local` is `None`.
+fn connect_through(
+    addr: &str,
+    local: Option<&str>,
+    device: Option<&std::ffi::CStr>,
+    failed_from: &mut Option<std::net::SocketAddr>,
+) -> std::io::Result<std::net::TcpStream> {
+    let (locals, mut last) = match local {
+        Some(local) => (
+            lookup(local)?.into_iter().map(Some).collect(),
+            std::io::Error::other(CannotBind(libc::EAFNOSUPPORT)),
+        ),
+        None => (vec![None], std::io::Error::other(BadAddress)),
+    };
     for a in lookup(addr)? {
-        match connect_to(a) {
-            Ok(stream) => return Ok(stream),
-            Err(e) => last = e,
+        for l in locals
+            .iter()
+            .filter(|l| l.is_none_or(|l| l.is_ipv4() == a.is_ipv4()))
+        {
+            match connect_to(a, *l, device, failed_from) {
+                Ok(stream) => return Ok(stream),
+                Err(e) if e.get_ref().is_some_and(|x| x.is::<CannotBindDevice>()) => {
+                    return Err(e);
+                }
+                Err(e) => last = e,
+            }
         }
     }
     Err(last)
 }
 
-fn connect_to(addr: std::net::SocketAddr) -> std::io::Result<std::net::TcpStream> {
+/// Connects one socket to `addr`, from `local` when it is `Some`. After a failure,
+/// `failed_from` holds the local address of the socket, as `getsockname` gives it before the
+/// socket closes. It is `None` when the socket had no address yet.
+fn connect_to(
+    addr: std::net::SocketAddr,
+    local: Option<std::net::SocketAddr>,
+    device: Option<&std::ffi::CStr>,
+    failed_from: &mut Option<std::net::SocketAddr>,
+) -> std::io::Result<std::net::TcpStream> {
+    *failed_from = None;
     let (family, storage, len) = socket_address(addr);
     let fd = unsafe { libc::socket(family, libc::SOCK_STREAM, 0) };
     if fd < 0 {
@@ -156,10 +331,100 @@ fn connect_to(addr: std::net::SocketAddr) -> std::io::Result<std::net::TcpStream
     // The stream closes the socket on each error below.
     let stream = unsafe { <std::net::TcpStream as std::os::fd::FromRawFd>::from_raw_fd(fd) };
     unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    if let Some(device) = device {
+        bind_to_device(fd, device, addr.is_ipv6())?;
+    }
+    let result = start_and_wait(&stream, local, &storage, len);
+    if result.is_err() {
+        // An unbound socket gives the unspecified address with port 0.
+        *failed_from = stream.local_addr().ok().filter(|a| a.port() != 0);
+    }
+    result.map(|()| stream)
+}
+
+/// Binds the socket `fd` to the network device `device`, so that its traffic goes only through
+/// that device.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn bind_to_device(fd: RawFd, device: &std::ffi::CStr, _ipv6: bool) -> std::io::Result<()> {
+    let name = device.to_bytes_with_nul();
+    let set = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_BINDTODEVICE,
+            name.as_ptr().cast(),
+            name.len() as libc::socklen_t,
+        )
+    };
+    if set != 0 {
+        return Err(cannot_bind_device());
+    }
+    Ok(())
+}
+
+/// Binds the socket `fd` to the network device `device`, by the index of the device.
+#[cfg(target_vendor = "apple")]
+fn bind_to_device(fd: RawFd, device: &std::ffi::CStr, ipv6: bool) -> std::io::Result<()> {
+    let index = unsafe { libc::if_nametoindex(device.as_ptr()) };
+    if index == 0 {
+        return Err(cannot_bind_device());
+    }
+    let (level, option) = if ipv6 {
+        (libc::IPPROTO_IPV6, libc::IPV6_BOUND_IF)
+    } else {
+        (libc::IPPROTO_IP, libc::IP_BOUND_IF)
+    };
+    let set = unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            option,
+            (&raw const index).cast(),
+            std::mem::size_of_val(&index) as libc::socklen_t,
+        )
+    };
+    if set != 0 {
+        return Err(cannot_bind_device());
+    }
+    Ok(())
+}
+
+/// No device bind on this system.
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+fn bind_to_device(_fd: RawFd, _device: &std::ffi::CStr, _ipv6: bool) -> std::io::Result<()> {
+    Err(std::io::Error::other(CannotBindDevice(libc::EOPNOTSUPP)))
+}
+
+/// A `CannotBindDevice` with the error number of the last system call.
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn cannot_bind_device() -> std::io::Error {
+    let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    std::io::Error::other(CannotBindDevice(errno))
+}
+
+/// Binds `stream` to `local` when it is `Some`, connects it to the address that `storage` and
+/// `len` hold, and waits for the connection.
+fn start_and_wait(
+    stream: &std::net::TcpStream,
+    local: Option<std::net::SocketAddr>,
+    storage: &libc::sockaddr_storage,
+    len: libc::socklen_t,
+) -> std::io::Result<()> {
+    let fd = std::os::fd::AsRawFd::as_raw_fd(stream);
     stream.set_nonblocking(true)?;
-    let started = unsafe { libc::connect(fd, (&raw const storage).cast(), len) };
+    if let Some(local) = local {
+        let (_, local_storage, local_len) = socket_address(local);
+        if unsafe { libc::bind(fd, (&raw const local_storage).cast(), local_len) } != 0 {
+            let e = std::io::Error::last_os_error();
+            return Err(std::io::Error::other(CannotBind(
+                e.raw_os_error().unwrap_or(0),
+            )));
+        }
+    }
+    let started =
+        unsafe { libc::connect(fd, (storage as *const libc::sockaddr_storage).cast(), len) };
     if started == 0 {
-        return Ok(stream);
+        return Ok(());
     }
     let e = std::io::Error::last_os_error();
     // After EINTR, the connection goes on as after EINPROGRESS.
@@ -178,7 +443,7 @@ fn connect_to(addr: std::net::SocketAddr) -> std::io::Result<std::net::TcpStream
         }
         // A wait can return early. The connection is made once the socket has a peer.
         if stream.peer_addr().is_ok() {
-            return Ok(stream);
+            return Ok(());
         }
     }
 }
@@ -235,8 +500,8 @@ impl Poller {
         self.waiting.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn add(&self, fd: RawFd, events: i16, word: &AtomicI64) {
-        self.waiting().push((fd, events, word.as_ptr() as usize));
+    fn add(&self, fd: RawFd, events: i16, word: usize) {
+        self.waiting().push((fd, events, word));
         // A full pipe already wakes the poller, so a write that fails loses nothing.
         let byte = 1u8;
         unsafe { libc::write(self.wake_write, (&raw const byte).cast(), 1) };
@@ -250,6 +515,282 @@ impl Poller {
         waiting.retain(|&(_, _, w)| w != word.as_ptr() as usize);
         waiting.len() < before
     }
+
+    /// Takes one entry of `fd` and `word` off the list, if the poller did not take it first.
+    fn remove_one(&self, fd: RawFd, word: usize) {
+        let mut waiting = self.waiting();
+        if let Some(i) = waiting.iter().position(|&(f, _, w)| f == fd && w == word) {
+            waiting.swap_remove(i);
+        }
+    }
+}
+
+/// The status that a call of `std/io.vx` gives for `e`: -1 for a cancel, -2 when the reader of
+/// the output closed it, or the error number of the system. `std/io.vx` reads the same numbers.
+fn stdio_status(e: &std::io::Error) -> i32 {
+    if e.get_ref().is_some_and(|x| x.is::<Cancelled>()) {
+        return -1;
+    }
+    if e.kind() == std::io::ErrorKind::BrokenPipe {
+        return -2;
+    }
+    e.raw_os_error().filter(|&n| n > 0).unwrap_or(libc::EIO)
+}
+
+/// Read up to `len` bytes of standard input into `buffer`, and put how many arrived in `*out`.
+/// 0 bytes means that the input ended. A task parks until standard input can be read, so a
+/// cancel stops the wait. The read goes to the file itself, with no buffer in between, so a
+/// `select` on standard input sees every byte that a read can take.
+///
+/// # Safety
+/// `buffer` must have room for `len` bytes, and `out` must point at a `u64`.
+#[no_mangle]
+pub unsafe extern "C" fn vx_stdin_read_some(buffer: *mut u8, len: u64, out: *mut u64) -> i32 {
+    assert!(!buffer.is_null() && !out.is_null() && len <= isize::MAX as u64);
+    unsafe { *out = 0 };
+    if len == 0 {
+        return 0;
+    }
+    loop {
+        // Input that can be read now needs no wait, so the read does not go through the poller
+        // thread. A cancelled task gets `Cancelled` in both cases, as from the wait.
+        if crate::ffi::tasks::vx_cancelled() != 0
+            || (!readable_now(libc::STDIN_FILENO) && !wait_ready(libc::STDIN_FILENO, false))
+        {
+            return stdio_status(&std::io::Error::other(Cancelled));
+        }
+        let n = unsafe { libc::read(libc::STDIN_FILENO, buffer.cast(), len as usize) };
+        if n >= 0 {
+            unsafe { *out = n as u64 };
+            return 0;
+        }
+        let e = std::io::Error::last_os_error();
+        if !matches!(
+            e.kind(),
+            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+        ) {
+            return stdio_status(&e);
+        }
+    }
+}
+
+/// Write all `len` bytes of `buffer` to standard error when `to_stderr` is 1, else to standard
+/// output, and flush them. It writes through the same buffer as `print!`, so the two keep their
+/// order.
+///
+/// # Safety
+/// `buffer` must have `len` bytes to read.
+#[no_mangle]
+pub unsafe extern "C" fn vx_stdio_write_all(to_stderr: i32, buffer: *const u8, len: u64) -> i32 {
+    assert!(!buffer.is_null() && len <= isize::MAX as u64);
+    let bytes = unsafe { std::slice::from_raw_parts(buffer, len as usize) };
+    let written = if to_stderr == 1 {
+        let mut err = std::io::stderr().lock();
+        std::io::Write::write_all(&mut err, bytes).and_then(|()| std::io::Write::flush(&mut err))
+    } else {
+        let mut out = std::io::stdout().lock();
+        std::io::Write::write_all(&mut out, bytes).and_then(|()| std::io::Write::flush(&mut out))
+    };
+    match written {
+        Ok(()) => 0,
+        Err(e) => stdio_status(&e),
+    }
+}
+
+/// Connect to the Unix-domain socket at the path `c_path`, for `UnixStream::connect`. A fiber
+/// connects on a helper thread, as for `off_the_worker`, and the stream is non-blocking after.
+/// 0 and a stream in `*out`, or a status of `net_status`.
+///
+/// # Safety
+/// `c_path` must be a C string, and `out` must point at a pointer.
+#[no_mangle]
+pub unsafe extern "C" fn vx_unix_stream_connect(
+    c_path: *const std::ffi::c_char,
+    out: *mut *mut std::ffi::c_void,
+) -> i32 {
+    assert!(!c_path.is_null() && !out.is_null());
+    let path = unsafe { std::ffi::CStr::from_ptr(c_path) }
+        .to_string_lossy()
+        .into_owned();
+    match off_the_worker(|| std::os::unix::net::UnixStream::connect(&path))
+        .and_then(|s| s.set_nonblocking(true).map(|()| s))
+    {
+        Ok(stream) => {
+            unsafe { *out = Box::into_raw(Box::new(stream)).cast() };
+            0
+        }
+        Err(e) => net_status(&e),
+    }
+}
+
+/// Read up to `len` bytes of the stream into `buffer`, and put their number in `*out`. A task
+/// parks until the stream can be read. 0, or a status of `net_status`.
+///
+/// # Safety
+/// `ptr` must be a stream of `vx_unix_stream_connect` or `vx_unix_listener_accept`, `buffer`
+/// must have room for `len` bytes, and `out` must point at a `u64`.
+#[no_mangle]
+pub unsafe extern "C" fn vx_unix_stream_read(
+    ptr: *mut std::ffi::c_void,
+    buffer: *mut u8,
+    len: u64,
+    out: *mut u64,
+) -> i32 {
+    assert!(!ptr.is_null() && !buffer.is_null() && !out.is_null() && len <= isize::MAX as u64);
+    unsafe { *out = 0 };
+    if len == 0 {
+        return 0;
+    }
+    let stream = unsafe { &mut *(ptr as *mut std::os::unix::net::UnixStream) };
+    let bytes = unsafe { std::slice::from_raw_parts_mut(buffer, len as usize) };
+    let fd = std::os::fd::AsRawFd::as_raw_fd(stream);
+    match when_ready(fd, false, || std::io::Read::read(stream, bytes)) {
+        Ok(n) => {
+            unsafe { *out = n as u64 };
+            0
+        }
+        Err(e) => net_status(&e),
+    }
+}
+
+/// Write up to `len` bytes of `buffer` to the stream, and put how many it took in `*out`. A
+/// task parks until the stream can take bytes. 0, or a status of `net_status`.
+///
+/// # Safety
+/// As for `vx_unix_stream_read`, with `len` bytes to read in `buffer`.
+#[no_mangle]
+pub unsafe extern "C" fn vx_unix_stream_write(
+    ptr: *mut std::ffi::c_void,
+    buffer: *const u8,
+    len: u64,
+    out: *mut u64,
+) -> i32 {
+    assert!(!ptr.is_null() && !buffer.is_null() && !out.is_null() && len <= isize::MAX as u64);
+    unsafe { *out = 0 };
+    if len == 0 {
+        return 0;
+    }
+    let stream = unsafe { &mut *(ptr as *mut std::os::unix::net::UnixStream) };
+    let bytes = unsafe { std::slice::from_raw_parts(buffer, len as usize) };
+    let fd = std::os::fd::AsRawFd::as_raw_fd(stream);
+    match when_ready(fd, true, || std::io::Write::write(stream, bytes)) {
+        Ok(n) => {
+            unsafe { *out = n as u64 };
+            0
+        }
+        Err(e) => net_status(&e),
+    }
+}
+
+/// The file descriptor of the stream.
+///
+/// # Safety
+/// `ptr` must be a stream that is not dropped.
+#[no_mangle]
+pub unsafe extern "C" fn vx_unix_stream_fd(ptr: *mut std::ffi::c_void) -> i32 {
+    assert!(!ptr.is_null());
+    std::os::fd::AsRawFd::as_raw_fd(unsafe { &*(ptr as *const std::os::unix::net::UnixStream) })
+}
+
+/// Close the stream and release it.
+///
+/// # Safety
+/// `ptr` must be a stream that is not dropped, and nothing may use it after.
+#[no_mangle]
+pub unsafe extern "C" fn vx_unix_stream_drop(ptr: *mut std::ffi::c_void) {
+    if !ptr.is_null() {
+        drop(unsafe { Box::from_raw(ptr as *mut std::os::unix::net::UnixStream) });
+    }
+}
+
+/// Make a Unix-domain socket at the path `c_path` and listen on it, for `UnixListener::bind`.
+/// 0 and a listener in `*out`, or a status of `net_status`.
+///
+/// # Safety
+/// `c_path` must be a C string, and `out` must point at a pointer.
+#[no_mangle]
+pub unsafe extern "C" fn vx_unix_listener_bind(
+    c_path: *const std::ffi::c_char,
+    out: *mut *mut std::ffi::c_void,
+) -> i32 {
+    assert!(!c_path.is_null() && !out.is_null());
+    let path = unsafe { std::ffi::CStr::from_ptr(c_path) }
+        .to_string_lossy()
+        .into_owned();
+    match std::os::unix::net::UnixListener::bind(&path)
+        .and_then(|l| l.set_nonblocking(true).map(|()| l))
+    {
+        Ok(listener) => {
+            unsafe { *out = Box::into_raw(Box::new(listener)).cast() };
+            0
+        }
+        Err(e) => net_status(&e),
+    }
+}
+
+/// Take the next connection of the listener. A task parks until one comes. 0 and a stream in
+/// `*out`, or a status of `net_status`.
+///
+/// # Safety
+/// `ptr` must be a listener of `vx_unix_listener_bind`, and `out` must point at a pointer.
+#[no_mangle]
+pub unsafe extern "C" fn vx_unix_listener_accept(
+    ptr: *mut std::ffi::c_void,
+    out: *mut *mut std::ffi::c_void,
+) -> i32 {
+    assert!(!ptr.is_null() && !out.is_null());
+    let listener = unsafe { &mut *(ptr as *mut std::os::unix::net::UnixListener) };
+    let fd = std::os::fd::AsRawFd::as_raw_fd(listener);
+    // A stream from `accept` does not keep the flag of the listener.
+    match when_ready(fd, false, || listener.accept())
+        .and_then(|(s, _)| s.set_nonblocking(true).map(|()| s))
+    {
+        Ok(stream) => {
+            unsafe { *out = Box::into_raw(Box::new(stream)).cast() };
+            0
+        }
+        Err(e) => net_status(&e),
+    }
+}
+
+/// Close the listener and release it. The socket file stays.
+///
+/// # Safety
+/// `ptr` must be a listener that is not dropped, and nothing may use it after.
+#[no_mangle]
+pub unsafe extern "C" fn vx_unix_listener_drop(ptr: *mut std::ffi::c_void) {
+    if !ptr.is_null() {
+        drop(unsafe { Box::from_raw(ptr as *mut std::os::unix::net::UnixListener) });
+    }
+}
+
+/// 1 when a read of `fd` does not wait: bytes or a connection arrived, or the peer closed the
+/// socket, or it has an error. Else 0.
+#[no_mangle]
+pub extern "C" fn vx_fd_can_read(fd: i32) -> i32 {
+    let mut p = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    (unsafe { libc::poll(&mut p, 1, 0) } > 0 && p.revents != 0) as i32
+}
+
+/// Until `vx_unwatch_fd`, the poller adds 1 to `waiter` and wakes it when a read of `fd` does
+/// not wait. The poller then takes the entry off its list.
+///
+/// # Safety
+/// `waiter` must stay valid until `vx_unwatch_fd` of the same pair returns.
+#[no_mangle]
+pub unsafe extern "C" fn vx_watch_fd(fd: i32, waiter: *mut i64) {
+    poller().add(fd, libc::POLLIN, waiter as usize);
+}
+
+/// Undo one `vx_watch_fd` of the same pair. After it returns, the poller does not touch
+/// `waiter`.
+#[no_mangle]
+pub extern "C" fn vx_unwatch_fd(fd: i32, waiter: *mut i64) {
+    poller().remove_one(fd, waiter as usize);
 }
 
 /// Runs `call`. A fiber runs it on a helper thread, and parks until it ends, so that its worker
@@ -326,7 +867,10 @@ impl Helpers {
         if s.0.len() > s.1 {
             std::thread::Builder::new()
                 .name("vx-helper".into())
-                .spawn(move || self.serve())
+                .spawn(move || {
+                    crate::ffi::crash_report::give_this_thread_a_signal_stack();
+                    self.serve()
+                })
                 .expect("the system could not start a helper thread");
         }
         drop(s);
@@ -374,7 +918,10 @@ fn poller() -> &'static Poller {
         }));
         std::thread::Builder::new()
             .name("vx-io".into())
-            .spawn(move || run(p, pipe[0]))
+            .spawn(move || {
+                crate::ffi::crash_report::give_this_thread_a_signal_stack();
+                run(p, pipe[0])
+            })
             .expect("the system could not start the I/O poller thread");
         p
     })
@@ -406,23 +953,24 @@ fn run(p: &'static Poller, wake_read: RawFd) {
             let mut bytes = [0u8; 64];
             while unsafe { libc::read(wake_read, bytes.as_mut_ptr().cast(), bytes.len()) } > 0 {}
         }
-        let fired: Vec<usize> = (0..words.len())
+        let fired: Vec<(RawFd, usize)> = (0..words.len())
             .filter(|&i| fds[i + 1].revents != 0)
-            .map(|i| words[i])
+            .map(|i| (fds[i + 1].fd, words[i]))
             .collect();
         if fired.is_empty() {
             continue;
         }
         // A cancelled caller can take its entry off the list during the poll, and then its
         // word is gone. So only an entry that is still on the list gets its word set, under
-        // the lock. A new entry at the same address gets a spurious wake, and tries again.
+        // the lock. A new entry at the same address gets a spurious wake, and tries again. A
+        // `select` has one entry for each socket, all with one word, so the poller adds 1.
         let mut woken = Vec::new();
         let mut waiting = p.waiting();
-        waiting.retain(|&(_, _, word)| {
-            if !fired.contains(&word) {
+        waiting.retain(|&(fd, _, word)| {
+            if !fired.contains(&(fd, word)) {
                 return true;
             }
-            unsafe { (*(word as *const AtomicI64)).store(1, Ordering::SeqCst) };
+            unsafe { (*(word as *const AtomicI64)).fetch_add(1, Ordering::SeqCst) };
             woken.push(word);
             false
         });
@@ -573,6 +1121,34 @@ mod tests {
         }
     }
 
+    /// A read of standard input skips the poller thread when `readable_now` gives true. An empty
+    /// pipe must give false, so that the read waits. A pipe with a byte, and a pipe whose writer
+    /// closed it, must give true, because a read of them does not block.
+    #[test]
+    fn readable_now_is_true_for_a_pipe_with_a_byte_or_with_no_writer() {
+        let mut fds: [std::os::fd::RawFd; 2] = [0; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let (reader, writer) = (fds[0], fds[1]);
+        assert!(!super::readable_now(reader), "an empty pipe was readable");
+        let byte = 1u8;
+        assert_eq!(
+            unsafe { libc::write(writer, (&raw const byte).cast(), 1) },
+            1
+        );
+        assert!(
+            super::readable_now(reader),
+            "a pipe with a byte was not readable"
+        );
+        let mut got = 0u8;
+        assert_eq!(unsafe { libc::read(reader, (&raw mut got).cast(), 1) }, 1);
+        unsafe { libc::close(writer) };
+        assert!(
+            super::readable_now(reader),
+            "a pipe with no writer was not readable"
+        );
+        unsafe { libc::close(reader) };
+    }
+
     #[test]
     fn a_task_that_waits_for_a_socket_lets_another_task_run_on_its_worker() {
         let _watchdog =
@@ -698,6 +1274,168 @@ mod tests {
     #[test]
     fn a_cancel_stops_a_task_thread_that_waits_for_a_socket() {
         a_cancel_stops_a_read("a_cancel_stops_a_task_thread_that_waits_for_a_socket", None);
+    }
+
+    /// On Linux, a refused connect still has the local port that the system chose for it, and
+    /// `vx_tcp_stream_try_connect` gives it, as curl's `-v` prints it. The port of a listener that
+    /// closed is free, so nothing listens there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refused_connect_gives_the_local_port_that_the_system_chose() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let addr = CString::new(format!("127.0.0.1:{port}")).unwrap();
+        let mut stream = std::ptr::null_mut();
+        let mut bind_errno = 0;
+        let mut local = [0u8; 64];
+        let mut len = 0u64;
+        let status = crate::net::vx_tcp_stream_try_connect(
+            addr.as_ptr(),
+            std::ptr::null(),
+            &mut stream,
+            &mut bind_errno,
+            local.as_mut_ptr(),
+            local.len() as u64,
+            &mut len,
+        );
+        assert_eq!(status, -3, "the connect is refused");
+        let local: std::net::SocketAddr = std::str::from_utf8(&local[..len as usize])
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(local.ip().to_string(), "127.0.0.1");
+        assert_ne!(local.port(), 0, "the system chose a port");
+    }
+
+    /// The device that the socket of `stream` is bound to, as `SO_BINDTODEVICE` gives it, or
+    /// `None` when the system cannot read the option back. QEMU's user mode cannot, and gives
+    /// `EINVAL`.
+    #[cfg(target_os = "linux")]
+    fn bound_device(stream: &std::net::TcpStream) -> Option<String> {
+        let mut name = [0u8; 64];
+        let mut len = name.len() as libc::socklen_t;
+        let got = unsafe {
+            libc::getsockopt(
+                std::os::fd::AsRawFd::as_raw_fd(stream),
+                libc::SOL_SOCKET,
+                libc::SO_BINDTODEVICE,
+                name.as_mut_ptr().cast(),
+                &mut len,
+            )
+        };
+        if got != 0 {
+            let e = std::io::Error::last_os_error();
+            assert!(
+                e.raw_os_error() == Some(libc::EINVAL),
+                "getsockopt of SO_BINDTODEVICE: {e}"
+            );
+            return None;
+        }
+        let name = &name[..len as usize];
+        Some(String::from_utf8(name.split(|&b| b == 0).next().unwrap().to_vec()).unwrap())
+    }
+
+    /// `vx_tcp_stream_try_connect_on` binds the socket to the device before the connect, with
+    /// and with no local address. A device that does not exist gives -8 and its error number.
+    /// The device bind comes before the bind to the local address, so that socket has no local
+    /// address.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_connect_on_a_device_binds_the_socket_to_it() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = CString::new(listener.local_addr().unwrap().to_string()).unwrap();
+        let try_on = |device: &str, local: Option<&str>| {
+            let device = CString::new(device).unwrap();
+            let local = local.map(|l| CString::new(l).unwrap());
+            let mut stream = std::ptr::null_mut();
+            let mut bind_errno = 0;
+            let mut local_out = [0u8; 64];
+            let mut len = 0u64;
+            let status = crate::net::vx_tcp_stream_try_connect_on(
+                addr.as_ptr(),
+                device.as_ptr(),
+                local.as_ref().map_or(std::ptr::null(), |l| l.as_ptr()),
+                &mut stream,
+                &mut bind_errno,
+                local_out.as_mut_ptr(),
+                local_out.len() as u64,
+                &mut len,
+            );
+            (status, stream, bind_errno, len)
+        };
+        for (local, from) in [(None, "127.0.0.1"), (Some("127.0.0.2:0"), "127.0.0.2")] {
+            let (status, stream, _, _) = try_on("lo", local);
+            assert_eq!(status, 0, "a connect on lo from {local:?}");
+            let stream = unsafe { Box::from_raw(stream.cast::<std::net::TcpStream>()) };
+            if let Some(device) = bound_device(&stream) {
+                assert_eq!(device, "lo", "from {local:?}");
+            }
+            assert_eq!(stream.local_addr().unwrap().ip().to_string(), from);
+            listener.accept().unwrap();
+        }
+        let (status, stream, bind_errno, len) = try_on("vx-no-such0", Some("127.0.0.1:0"));
+        assert_eq!(status, -8, "a device that does not exist");
+        assert!(stream.is_null());
+        assert_eq!(bind_errno, libc::ENODEV);
+        assert_eq!(len, 0, "the socket had no local address");
+    }
+
+    /// A connected pair of sockets: the client, and the non-blocking server end.
+    fn socket_pair() -> (std::net::TcpStream, std::net::TcpStream) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let server = listener.accept().unwrap().0;
+        server.set_nonblocking(true).unwrap();
+        (client, server)
+    }
+
+    #[test]
+    fn a_select_that_watches_two_sockets_gets_1_added_for_the_one_that_is_ready() {
+        use super::{vx_fd_can_read, vx_unwatch_fd, vx_watch_fd};
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        let _watchdog = Watchdog::new(
+            "a_select_that_watches_two_sockets_gets_1_added_for_the_one_that_is_ready",
+        );
+        let (mut client_a, server_a) = socket_pair();
+        let (_client_b, server_b) = socket_pair();
+        let (a, b) = (server_a.as_raw_fd(), server_b.as_raw_fd());
+        let waiter = AtomicI64::new(5);
+        assert_eq!(vx_fd_can_read(a), 0, "a socket with no bytes is ready");
+        unsafe {
+            vx_watch_fd(a, waiter.as_ptr());
+            vx_watch_fd(b, waiter.as_ptr());
+        }
+        assert!(
+            waits_for(a) && waits_for(b),
+            "the poller does not watch both sockets"
+        );
+        client_a.write_all(&[7]).unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        while waiter.load(Ordering::SeqCst) == 5 {
+            assert!(Instant::now() < end, "the poller did not wake the waiter");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            waits_for(b),
+            "the poller forgot the socket that did not get ready"
+        );
+        assert_eq!(
+            waiter.load(Ordering::SeqCst),
+            6,
+            "the poller did not add 1 to the waiter"
+        );
+        assert_eq!(vx_fd_can_read(a), 1, "a socket with a byte is not ready");
+        assert!(
+            !waits_for(a),
+            "the poller still watches the socket that got ready"
+        );
+        vx_unwatch_fd(a, waiter.as_ptr());
+        vx_unwatch_fd(b, waiter.as_ptr());
+        assert!(!waits_for(b), "the unwatch left the socket on the list");
     }
 
     #[cfg(target_os = "linux")]

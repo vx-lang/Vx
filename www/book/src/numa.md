@@ -58,7 +58,7 @@ Memory PEER_HBM {
 The space's name cannot carry this. A declared name reaches the runtime as an FNV hash, by design,
 and a hash cannot be turned back into a node number — while `mbind` needs exactly that. So a space
 declaring a node is given a banded dispatch id instead (`arch::NUMA_DISPATCH_BASE + N`, in the
-1000..1999 range), and the backend decodes it.
+1100..1999 range), and the backend decodes it.
 
 Two consequences follow, and both are visible:
 
@@ -170,6 +170,43 @@ A binding that cannot be honoured — an offline node, a kernel without NUMA sup
 is not Linux — warns once and leaves the memory unplaced. The program is correct in every one of
 those cases and only slower, so it is not an error; but a run expected to be placed should not
 quietly read as one that was.
+
+## Copies and fills on every node
+
+`std::numa` needs no machine file. `copy_parallel` and `fill_parallel` do what `copy_nonoverlapping`
+and `write_bytes` do, for a large range: the runtime splits the range into parts and runs them on a
+pool of threads. On a machine with two or more nodes, a thread on the node that holds a part runs
+it. A part that is not in memory yet goes to a node by its place in the range. So a
+`fill_parallel` of new memory puts the first block of its pages on the first node, the next block
+on the next node, and so on. `node_count()` gives the number of nodes, and `node_of(p)` gives the
+node of the page at `p`.
+
+<!-- vx-doctest: run -->
+
+```rust
+import std::libc;
+import std::numa;
+
+fn main() -> i32 {
+    let n = 67108864i64;
+    let src = unsafe { malloc(n as usize) } as *mut u8;
+    let dst = unsafe { malloc(n as usize) } as *mut u8;
+    unsafe { fill_parallel(src, 7u8, n as usize) };
+    unsafe { copy_parallel(src as *const u8, dst, n as usize) };
+    println!("the last byte is {}", unsafe { dst[n - 1] });
+    return 0;
+}
+```
+
+It prints:
+
+```text
+the last byte is 7
+```
+
+A copy of less than 2 MiB, or a fill of less than 4 MiB, runs on the calling thread.
+`VX_COPY_THREADS=n` sets the number of threads. The placement on two or more nodes is not measured
+yet ([#4253](https://github.com/vx-lang/Vx/issues/4253)).
 
 ## Where to next
 

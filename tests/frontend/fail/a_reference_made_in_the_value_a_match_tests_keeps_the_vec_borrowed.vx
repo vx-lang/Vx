@@ -1,0 +1,382 @@
+//===- a_reference_made_in_the_value_a_match_tests_keeps_the_vec_borrowed.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+import std::vec;
+
+struct Holder {
+  r : &i64,
+}
+
+fn keep(h : &mut Holder, x : &i64) -> bool {
+  h.r = x;
+  return true;
+}
+
+enum Kept {
+  R(&i64),
+  Nothing,
+}
+
+fn keep_and_give(h : &mut Holder, x : &i64) -> Kept {
+  h.r = x;
+  return Kept::R(x);
+}
+
+fn first(v : &Vec<i64>) -> Kept {
+  return Kept::R(v.get_ref(0));
+}
+
+struct Guard {
+  r : &Vec<i64>,
+}
+
+impl Drop for Guard {
+  fn drop(self : &mut Guard) -> void {
+    println!("{}", self.r.len());
+  }
+}
+
+impl Guard {
+  fn first(self : &Guard) -> i64 {
+    return *self.r.get_ref(0);
+  }
+}
+
+fn make(v : &Vec<i64>) -> Guard {
+  return Guard {
+    r : v
+  };
+}
+
+fn one() -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(5i64);
+  return v;
+}
+
+fn a_call_that_stores_a_reference() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  match keep(&mut h, v.get_ref(0)) {
+    true => {}
+    false => {}
+  }
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *h.r;
+}
+
+fn a_call_that_stores_a_reference_and_a_change_in_an_arm() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  match keep(&mut h, v.get_ref(0)) {
+    true => {
+      // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:9: Cannot borrow 'v' as mutable
+      v.push(6i64);
+    }
+    false => {}
+  }
+  return *h.r;
+}
+
+fn a_call_that_stores_a_reference_and_gives_one() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  match keep_and_give(&mut h, v.get_ref(0)) {
+    Kept::R(r) => {
+      println!("{}", *r);
+    }
+    Kept::Nothing => {}
+  }
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *h.r;
+}
+
+fn an_arm_that_uses_the_reference_in_the_value() -> i64 {
+  let mut v = one();
+  match first(&v) {
+    Kept::R(r) => {
+      // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:9: Cannot borrow 'v' as mutable
+      v.push(6i64);
+      return *r;
+    }
+    Kept::Nothing => {
+      return 0i64;
+    }
+  }
+}
+
+fn a_guard_that_is_dropped_after_the_arms() -> void {
+  let mut v = one();
+  match make(&v).first() {
+    5i64 => {
+      // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:9: Cannot borrow 'v' as mutable
+      v.push(6i64);
+    }
+    _ => {}
+  }
+}
+
+fn a_guard_written_as_a_struct_literal() -> void {
+  let mut v = one();
+  match Guard {
+    r : &v
+  }.first() {
+    5i64 => {
+      // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:9: Cannot borrow 'v' as mutable
+      v.push(6i64);
+    }
+    _ => {}
+  }
+}
+
+fn a_variable_that_the_tested_value_points_into_the_vec() -> i64 {
+  let mut v = one();
+  let other = one();
+  let mut x = other.get_ref(0);
+  x = match (if v.len() > 0 {
+    x = v.get_ref(0);
+    1
+  } else {
+    2
+  }) {
+    1 => {
+      // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:9: Cannot borrow 'v' as mutable
+      v.push(7i64);
+      x
+    }
+    _ => {
+      x
+    }
+  };
+  return *x;
+}
+
+fn change(_t : &mut Tensor<i32, [2, 2]>) -> void {}
+
+fn view(t : &Tensor<i32, [2, 2]>) -> &Tensor<i32, [2, 2]> {
+  return t;
+}
+
+fn a_row_of_a_tensor() -> i32 {
+  let mut t = Tensor<i32, [2, 2]>::new();
+  match view(&t)[0] {
+    row => {
+      // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:14: Cannot borrow 't' as mutable
+      change(&mut t);
+      return row[0];
+    }
+  }
+}
+
+struct Wrap<T> {
+  value : T,
+}
+
+struct Pair {
+  number : Wrap<i32>,
+  reference : Wrap<&i64>,
+}
+
+fn keep_in_pair(p : &mut Pair, x : &i64) -> bool {
+  p.reference.value = x;
+  return true;
+}
+
+fn a_call_that_stores_a_reference_in_a_generic_struct() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut p = Pair {
+    number : Wrap<i32> {
+      value : 1
+    },
+    reference : Wrap<&i64> {
+      value : &zero
+    }
+  };
+  match keep_in_pair(&mut p, v.get_ref(0)) {
+    true => {
+      // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:9: Cannot borrow 'v' as mutable
+      v.push(6i64);
+    }
+    false => {}
+  }
+  return *p.reference.value;
+}
+
+struct Sink {
+  destination : &mut Holder,
+}
+
+fn keep_through_a_sink(mut s : Sink, x : &i64) -> bool {
+  s.destination.r = x;
+  return true;
+}
+
+fn a_call_that_stores_a_reference_through_a_struct_argument() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  match keep_through_a_sink(Sink {
+    destination : &mut h
+  }, v.get_ref(0)) {
+    true => {
+      // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:9: Cannot borrow 'v' as mutable
+      v.push(6i64);
+    }
+    false => {}
+  }
+  return *h.r;
+}
+
+fn same_holder(h : &mut Holder) -> &mut Holder {
+  return h;
+}
+
+fn a_call_that_stores_a_reference_in_a_holder_that_a_call_gives() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  match keep(same_holder(&mut h), v.get_ref(0)) {
+    true => {
+      // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:9: Cannot borrow 'v' as mutable
+      v.push(6i64);
+    }
+    false => {}
+  }
+  return *h.r;
+}
+
+fn keep_and_give_an_index(h : &mut Holder, x : &i64) -> i32 {
+  h.r = x;
+  return 0;
+}
+
+fn a_call_in_an_index_that_stores_a_reference() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let numbers = [11, 22];
+  match numbers[keep_and_give_an_index(&mut h, v.get_ref(0))] {
+    _ => {
+      // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:9: Cannot borrow 'v' as mutable
+      v.push(6i64);
+    }
+  }
+  return *h.r;
+}
+
+enum Reader {
+  Read(&i64),
+}
+
+impl Drop for Reader {
+  fn drop(self : &mut Reader) -> void {
+    match self {
+      Reader::Read(r) => {
+        println!("{}", **r);
+      }
+    }
+  }
+}
+
+impl Reader {
+  fn flag(self : &Reader) -> i32 {
+    return 1;
+  }
+}
+
+fn an_enum_that_is_dropped_after_the_arms() -> void {
+  let mut v = one();
+  match Reader::Read(v.get_ref(0)).flag() {
+    _ => {
+      // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:9: Cannot borrow 'v' as mutable
+      v.push(6i64);
+    }
+  }
+}
+
+struct PairGuard {
+  pair : Pair,
+  flag : i32,
+}
+
+impl Drop for PairGuard {
+  fn drop(self : &mut PairGuard) -> void {
+    println!("{}", *self.pair.reference.value);
+  }
+}
+
+fn make_pair_guard(x : &i64) -> PairGuard {
+  return PairGuard {
+    pair : Pair {
+      number : Wrap<i32> {
+        value : 1
+      },
+      reference : Wrap<&i64> {
+        value : x
+      }
+    },
+    flag : 1
+  };
+}
+
+fn a_guard_of_generic_structs_that_is_dropped_after_the_arms() -> void {
+  let mut v = one();
+  match make_pair_guard(v.get_ref(0)).flag {
+    _ => {
+      // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:9: Cannot borrow 'v' as mutable
+      v.push(6i64);
+    }
+  }
+}
+
+struct RowGuard {
+  row : Tensor<i32, [2]>,
+  flag : i32,
+}
+
+impl Drop for RowGuard {
+  fn drop(self : &mut RowGuard) -> void {
+    println!("{}", self.row[0]);
+  }
+}
+
+fn a_guard_with_a_row_that_is_dropped_after_the_arms() -> void {
+  let mut t = Tensor<i32, [2, 2]>::new();
+  match (RowGuard {
+    row : view(&t)[0],
+    flag : 1
+  }).flag {
+    _ => {
+      // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:14: Cannot borrow 't' as mutable
+      change(&mut t);
+    }
+  }
+}
+
+// CHECK: 15 error(s) emitted
+fn main() -> i32 {
+  return 0;
+}

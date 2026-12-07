@@ -14,7 +14,7 @@
 
 use crate::hir::flatten::{is_tensor_alloc_call, tensor_alloc_placement, SPAWN_COOP};
 use crate::syntax::stmt::Statement;
-use crate::syntax::{BinaryOp, Expr, RelationalOp, Span};
+use crate::syntax::{BinaryOp, ElementType, Expr, RelationalOp, Span, SpawnSplit, UnaryOp};
 use std::collections::{HashMap, HashSet};
 
 /// What stops the passes of a `spawn` loop from running at the same time, and where it is.
@@ -26,8 +26,13 @@ pub(crate) struct Blocker {
 }
 
 /// What `outer_for` found out about a region.
+/// The trip count of a parallel loop whose bounds are known only at run time. A loop with
+/// literal bounds has at least one pass, so 0 is free to mean this.
+pub(crate) const RUN_TIME_TRIP: u64 = 0;
+
 enum Verdict {
-    /// The loop at this statement index runs in parallel, with this many passes.
+    /// The loop at this statement index runs in parallel, with this many passes, or with
+    /// `RUN_TIME_TRIP`.
     Parallel(usize, u64),
     /// The region is not one loop meant to be split: it has no single loop over a range, or
     /// its passes write memory another pass may write too.
@@ -37,32 +42,87 @@ enum Verdict {
 }
 
 impl crate::hir::TypeChecker<'_> {
-    /// W1033 for each `spawn` region in `body` whose loop runs on one thread although every pass
-    /// writes only memory of its own. Run on the checked body, which is what the lowering splits,
-    /// so the warning names what keeps the loop serial there.
-    pub(crate) fn warn_serial_spawn_loops(&mut self, body: &[Statement]) {
+    /// The same question answered only from the facts frozen before any body was checked, plus
+    /// the scalar intrinsics that need no body. A `spawn` split is decided from this answer: the
+    /// bodies of a program can be checked in any order, and a decision that changed with that
+    /// order would let one code generator disagree with the warning.
+    ///
+    /// A checked body names an instance with a `$` and the types or topologies it was made for
+    /// (`exp_helper$topology$...`), and a method with the receiver first (`f32$neg_infinity`),
+    /// while the program may write the same method as a path (`f32::neg_infinity`). The fact is
+    /// recorded under the receiver-first spelling, so every spelling of the name is asked about.
+    /// That is sound because a source body whose parameter is a type parameter, or whose
+    /// parameter reaches memory, is never in the set.
+    ///
+    /// A body proof belongs to the package the body is written in. A call site in another
+    /// package may trust it only when the callee says `ensures writes_only()` in its signature,
+    /// which does not depend on the body. The scalar intrinsics are trusted everywhere.
+    pub(crate) fn spawn_pure_before_checking(&self, name: &str) -> bool {
+        let base = name.split_once('$').map_or(name, |(base, _)| base);
+        let caller = self.current_package.as_ref();
+        [
+            name,
+            base,
+            &name.replace("::", "$"),
+            &base.replace("::", "$"),
+        ]
+        .into_iter()
+        .any(|n| {
+            parallel_pure_call(n)
+                || self.env.writes_only_declared.contains(n)
+                || self
+                    .env
+                    .spawn_pure
+                    .get(n)
+                    .is_some_and(|package| package.as_ref() == caller)
+        })
+    }
+
+    /// Record, on every `spawn` region of `body`, how its loop runs, and warn (W1033) for a
+    /// region that could have split but did not. Run on the checked body, which is the body both
+    /// code generators lower, so the recorded decision and the warning name the same thing.
+    ///
+    /// This is the one place that decides a split. The two code generators read the decision
+    /// instead of deciding again, so the warning and the program cannot disagree.
+    ///
+    /// The decision is recorded on every checked copy, including a copy checked during a
+    /// speculative probe: the same instance may never be checked again, and that copy is the one
+    /// that is lowered. The decision reads only facts frozen before any body was checked, so the
+    /// copies cannot disagree. A speculative check warns nothing, because its diagnostics are
+    /// thrown away and a real call would then warn twice.
+    pub(crate) fn record_spawn_splits(&mut self, body: &mut [Statement]) {
         let mut found = Vec::new();
-        crate::syntax::visit_exprs(body, &mut |e| {
-            // A region with `across` loops maps its work to threads itself.
-            if let Expr::SpawnOn(sp) = e {
-                if sp
-                    .stmts
-                    .iter()
-                    .any(crate::hir::check::across_lanes::holds_across)
-                {
+        {
+            // The purity fact is frozen before any body is checked, so this only reads it, and
+            // reads nothing that grows as bodies are checked: the driver checks some bodies a
+            // second time and the answer has to be the same both times.
+            let pure = |name: &str| self.spawn_pure_before_checking(name);
+            crate::syntax::visit_exprs_mut(body, &mut |e| {
+                let Expr::SpawnOn(sp) = e else {
                     return;
+                };
+                if std::env::var_os("VX_SPLIT_DEBUG").is_some() {
+                    eprintln!("[split] ---- line {} ----", sp.span.line);
                 }
-                if let Some(b) = serial_loop_blocker(&sp.stmts) {
+                let split = decide_spawn_split(&sp.stmts, &pure);
+                if std::env::var_os("VX_SPLIT_DEBUG").is_some() {
+                    eprintln!("[split] line {} {:?}", sp.span.line, split);
+                }
+                if let SpawnSplit::Serial { why, span } = &split {
                     // An expression the compiler made may have no position of its own.
-                    let at = if b.span == Span::default() {
+                    let at = if *span == Span::default() {
                         sp.span
                     } else {
-                        b.span
+                        *span
                     };
-                    found.push((b.why, at, contains_barrier(&sp.stmts)));
+                    found.push((why.clone(), at, contains_barrier(&sp.stmts)));
                 }
-            }
-        });
+                sp.split = split;
+            });
+        }
+        if self.speculating {
+            return;
+        }
         for (why, at, kernel) in found {
             let msg = if kernel {
                 format!(
@@ -85,21 +145,55 @@ impl crate::hir::TypeChecker<'_> {
     }
 }
 
-/// Why the loop of a `spawn` region runs on one thread, when every pass writes only memory of
-/// its own and something else stops the split. `None` when the loop runs in parallel, and when
-/// it is not a loop meant to be split. A region with a `barrier()` is always meant to be split
-/// into blocks and threads, so for one that runs on one thread this names the first thing that
-/// stopped the split.
-pub(crate) fn serial_loop_blocker(stmts: &[Statement]) -> Option<Blocker> {
-    if contains_barrier(stmts) {
-        if parallel_outer_for(stmts).is_some() {
-            return None;
-        }
-        return two_level(stmts).err();
+/// How one `spawn` region's loop runs, from the same two proofs the lowering applies, in the same
+/// order: one loop whose passes run on threads or host workers, else a loop of blocks with loops
+/// of threads in it, else one thread.
+fn decide_spawn_split(stmts: &[Statement], pure: &dyn Fn(&str) -> bool) -> SpawnSplit {
+    // A region with `across` loops of blocks maps its work to blocks and lanes itself; the
+    // lowering does not offer it to these proofs.
+    if crate::hir::flatten::across::across_block_lanes(stmts).is_some() {
+        return SpawnSplit::NotOffered;
     }
-    match outer_for(stmts, true) {
-        Verdict::Blocked(b) if parallel_two_level(stmts).is_none() => Some(b),
-        _ => None,
+    // A region with `across` loops of its own runs its passes its own way, so a loop that stays
+    // serial there is not one to warn about.
+    let quiet = stmts
+        .iter()
+        .any(crate::hir::check::across_lanes::holds_across);
+    let serial = |why: String, span: Span| {
+        if quiet {
+            SpawnSplit::NotOffered
+        } else {
+            SpawnSplit::Serial { why, span }
+        }
+    };
+    // A region with `barrier()` is meant to be split into blocks and threads, and nothing else:
+    // the flat walk refuses the barrier, because every thread would meet it on its own stripe.
+    if contains_barrier(stmts) {
+        return match two_level(stmts, pure) {
+            Ok(plan) => SpawnSplit::TwoLevel {
+                block: plan.block,
+                threads: plan.threads,
+                trip: plan.trip,
+            },
+            Err(b) => serial(b.why, b.span),
+        };
+    }
+    match outer_for(stmts, false, pure) {
+        Verdict::Parallel(index, trip) => SpawnSplit::Flat { index, trip },
+        Verdict::NotSplittable | Verdict::Blocked(_) => match two_level(stmts, pure) {
+            Ok(plan) => SpawnSplit::TwoLevel {
+                block: plan.block,
+                threads: plan.threads,
+                trip: plan.trip,
+            },
+            // Not a loop of blocks and threads either. Warn when the flat walk refused for a
+            // reason that is not a shared write: a loop whose passes share memory asked for the
+            // shape it got.
+            Err(_) => match outer_for(stmts, true, pure) {
+                Verdict::Blocked(b) => serial(b.why, b.span),
+                Verdict::Parallel(..) | Verdict::NotSplittable => SpawnSplit::NotOffered,
+            },
+        },
     }
 }
 
@@ -124,8 +218,9 @@ fn only_scratch_drops_after(stmts: &[Statement], idx: usize) -> bool {
 /// depot). The region's pre-loop declarations replicate too, but one thread keeps its copy for
 /// all of its passes. So the rule this walker enforces, conservatively and syntactically, is:
 ///
-/// - the region is `[zero or more local declarations] for iv in lo..hi { body }` and nothing else,
-///   with literal integer bounds (the trip count sizes the launch);
+/// - the region is `[zero or more local declarations] for iv in lo..hi { body }` and nothing else.
+///   Literal bounds give the trip count that sizes the launch. Other bounds must pass the same
+///   no-side-door walk as a read in the body, and the trip is then `RUN_TIME_TRIP`;
 /// - every write in the body lands either in a name declared inside the region, or in a captured
 ///   tensor indexed **first by `iv`** — each iteration then owns row `iv` and no other;
 /// - a pass reads a name declared before the loop that the body writes only after it set that
@@ -145,42 +240,43 @@ fn only_scratch_drops_after(stmts: &[Statement], idx: usize) -> bool {
 /// Returns the index of the `for` statement and the trip count, or `None` — and `None` costs
 /// nothing: the region lowers exactly as it always did and runs serially.
 ///
+/// The refusal above, with the check that made it, when `VX_SPLIT_DEBUG` is set.
+fn not_splittable(which: &str) -> Verdict {
+    if std::env::var_os("VX_SPLIT_DEBUG").is_some() {
+        eprintln!("[split] not splittable: {which}");
+    }
+    Verdict::NotSplittable
+}
+
 /// The declared/used-captured distinction is tracked in program order, so the walker is immune to
 /// shadowing tricks without needing scopes: a declaration is only accepted while its name has
 /// never been read as captured.
-pub(crate) fn parallel_outer_for(stmts: &[Statement]) -> Option<(usize, u64)> {
-    match outer_for(stmts, false) {
-        Verdict::Parallel(idx, trip) => Some((idx, trip)),
-        _ => None,
-    }
-}
-
-/// `parallel_outer_for`, and why not. With `explain` the walk goes on past the first thing
-/// that stops the split, to tell a loop that writes shared memory from one stopped by
-/// something else; without it, it stops there, as the lowering needs.
-fn outer_for(stmts: &[Statement], explain: bool) -> Verdict {
+/// With `explain` the walk goes on past the first thing that stops the split, to tell a loop
+/// that writes shared memory from one stopped by something else; without it, it stops there.
+fn outer_for(stmts: &[Statement], explain: bool, pure: &dyn Fn(&str) -> bool) -> Verdict {
     use crate::syntax::stmt::Statement as S;
 
     let mut for_idx: Option<usize> = None;
     for (i, s) in stmts.iter().enumerate() {
         if matches!(s, S::ForLoop(_)) {
             if for_idx.is_some() {
-                return Verdict::NotSplittable; // two top-level loops: neither owns the region
+                return not_splittable("the region holds two loops, so neither owns it");
             }
             for_idx = Some(i);
         }
     }
     let Some(idx) = for_idx else {
-        return Verdict::NotSplittable;
+        return not_splittable("the region has no loop");
     };
     let S::ForLoop(f) = &stmts[idx] else {
-        return Verdict::NotSplittable;
+        return not_splittable("the region's loop is not a `for` loop");
     };
     let Expr::Range(r) = &*f.iterable else {
-        return Verdict::NotSplittable;
+        return not_splittable("the loop is not over a range");
     };
-    let mut scan = ParallelScan::fresh(f.iter.clone());
+    let mut scan = ParallelScan::fresh(f.iter.clone(), pure);
     scan.explain = explain;
+    (scan.outside, scan.rows) = outside_memory(stmts);
     // A statement the compiler added, such as a drop, is not the program's to change.
     if !only_scratch_drops_after(stmts, idx) {
         match stmts[idx + 1..].iter().find(|s| !matches!(s, S::Drop(_))) {
@@ -191,13 +287,8 @@ fn outer_for(stmts: &[Statement], explain: bool) -> Verdict {
     let bounds = parallel_int_literal(&r.start).zip(parallel_int_literal(&r.end));
     if let Some((lo, hi)) = bounds {
         if hi <= lo {
-            return Verdict::NotSplittable;
+            return not_splittable("the loop's range is empty");
         }
-    } else if !scan.refuse(
-        "its bounds are not numbers known when compiling",
-        f.iterable.span(),
-    ) {
-        return Verdict::NotSplittable;
     }
 
     for s in &stmts[..idx] {
@@ -208,7 +299,7 @@ fn outer_for(stmts: &[Statement], explain: bool) -> Verdict {
                     s.span(),
                 )
             {
-                return Verdict::NotSplittable;
+                return not_splittable("the region does more than declare names before the loop");
             }
             continue;
         };
@@ -224,15 +315,33 @@ fn outer_for(stmts: &[Statement], explain: bool) -> Verdict {
             }
             _ => scan.expr(&d.expr),
         };
-        if !init_ok || !scan.declare(&d.name, d.span) {
-            return Verdict::NotSplittable;
+        if !init_ok {
+            return not_splittable(
+                "a name declared before the loop has a value that cannot be copied into every pass",
+            );
+        }
+        if !scan.declare(&d.name, d.span) {
+            return not_splittable(
+                "a name declared before the loop cannot be declared for the proof",
+            );
         }
     }
-    if !scan.declare(&f.iter, f.span) || !scan.split_body(&f.body) {
-        return Verdict::NotSplittable;
+    // A bound known only at run time is read once, before the loop, and every thread reads
+    // the same value: the body cannot write a captured name, and a name declared before the
+    // loop has a copy in each thread.
+    if bounds.is_none() && !(scan.expr(&r.start) && scan.expr(&r.end)) {
+        return not_splittable(
+            "a bound known only at run time cannot be shown safe to read before the loop",
+        );
+    }
+    if !scan.declare(&f.iter, f.span) {
+        return not_splittable("the loop's own variable cannot be declared for the proof");
+    }
+    if !scan.split_body(&f.body) {
+        return not_splittable("the loop body cannot be shown to write only memory of its own");
     }
     if scan.shared_write {
-        return Verdict::NotSplittable;
+        return not_splittable("a pass writes memory that another pass may write");
     }
     if let Some(b) = scan.blocker {
         return Verdict::Blocked(b);
@@ -243,15 +352,18 @@ fn outer_for(stmts: &[Statement], explain: bool) -> Verdict {
             span,
         }),
         (None, Some((lo, hi))) => Verdict::Parallel(idx, (hi - lo) as u64),
-        (None, None) => Verdict::NotSplittable,
+        (None, None) => Verdict::Parallel(idx, RUN_TIME_TRIP),
     }
 }
 
-/// What `parallel_two_level` proved: which loop is block-mapped and which are thread-mapped,
-/// addressed by AST node identity (stable for the duration of lowering).
+/// What the two-level proof found: which loop is block-mapped and which are thread-mapped,
+/// named by source position so the plan survives the copies the driver makes of the functions,
+/// and the trip the launch is sized from.
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TwoLevelPlan {
-    pub block: usize,
-    pub threads: Vec<usize>,
+    pub block: Span,
+    pub threads: Vec<Span>,
+    pub trip: u64,
 }
 
 /// Is this spawn region a sound two-level (block/thread) kernel (Vx#379)?
@@ -285,13 +397,9 @@ pub(crate) struct TwoLevelPlan {
 /// The degeneracy that keeps every existing guarantee: at a 1x1x1 launch, block and thread
 /// strides are both 1 and offsets both 0, so the kernel IS the serial nest -- the host path and
 /// the launcher's EXPECT check hold by construction, not by re-verification.
-pub(crate) fn parallel_two_level(stmts: &[Statement]) -> Option<(u64, TwoLevelPlan)> {
-    two_level(stmts).ok()
-}
-
-/// `parallel_two_level`, and why not: the first thing that stopped the split, with where it is.
+/// The two-level proof, and why not: the first thing that stopped the split, with where it is.
 /// A reason with no position of its own uses the default span.
-fn two_level(stmts: &[Statement]) -> Result<(u64, TwoLevelPlan), Blocker> {
+fn two_level(stmts: &[Statement], pure: &dyn Fn(&str) -> bool) -> Result<TwoLevelPlan, Blocker> {
     use crate::syntax::stmt::Statement as S;
     let no = |why: &str, span: Span| {
         Err(Blocker {
@@ -339,8 +447,9 @@ fn two_level(stmts: &[Statement]) -> Result<(u64, TwoLevelPlan), Blocker> {
 
     // A region with no thread loop or no barrier is not a cooperative kernel; let the flat
     // grid-stride path have it (it maps the same work with less machinery).
-    let mut scan = ParallelScan::fresh(f.iter.clone());
-    let why_not = |scan: ParallelScan, why: &str, span: Span| {
+    let mut scan = ParallelScan::fresh(f.iter.clone(), pure);
+    (scan.outside, scan.rows) = outside_memory(stmts);
+    let why_not = |scan: ParallelScan<'_>, why: &str, span: Span| {
         Err(scan.refusal.unwrap_or(Blocker {
             why: why.to_string(),
             span,
@@ -410,30 +519,44 @@ fn two_level(stmts: &[Statement]) -> Result<(u64, TwoLevelPlan), Blocker> {
     }
     // The walks above ran twice (sequences twice per pass), so the plan vector carries
     // duplicates; membership is all `lower_for` asks of it.
-    walker.threads.sort_unstable();
+    walker
+        .threads
+        .sort_by_key(|s| (s.line, s.column, s.length, s.expansion));
     walker.threads.dedup();
+    // The code generator names a loop by comparing its span with the plan's, so a loop that
+    // shares a span with another would take that loop's marks too: a `Span::default()` from a
+    // span the compiler made, or one span for two loops a macro produced. Nothing here can tell
+    // those loops apart, so the region keeps the serial shape rather than guess.
+    let mut plan_spans = walker.threads.clone();
+    plan_spans.push(f.span);
+    if plan_spans.contains(&Span::default())
+        || plan_spans.iter().filter(|s| **s == f.span).count() > 1
+    {
+        return Err(Blocker {
+            why: "two loops of this region have the same source position, so the plan cannot \
+                  name them apart"
+                .to_string(),
+            span: f.span,
+        });
+    }
     let coop = if walker.coop_trips.is_empty() {
         0
     } else {
         SPAWN_COOP
     };
-    Ok((
-        (hi - lo) as u64 | (threads << 32) | coop,
-        TwoLevelPlan {
-            // The address of the ForLoopStmt itself, because that is what `lower_for` is
-            // handed -- the enum wrapper's address would never match.
-            block: f as *const crate::syntax::ForLoopStmt as usize,
-            threads: walker.threads,
-        },
-    ))
+    Ok(TwoLevelPlan {
+        block: f.span,
+        threads: walker.threads,
+        trip: (hi - lo) as u64 | (threads << 32) | coop,
+    })
 }
 
-/// The block-body grammar walk behind `parallel_two_level`. Wraps the single-level
+/// The block-body grammar walk behind `two_level`. Wraps the single-level
 /// `ParallelScan` for expression legality and adds the item grammar around it.
-struct TwoLevelWalk {
-    scan: ParallelScan,
+struct TwoLevelWalk<'p> {
+    scan: ParallelScan<'p>,
     block_iv: String,
-    threads: Vec<usize>,
+    threads: Vec<Span>,
     saw_thread_loop: bool,
     /// The widest thread-loop trip: the block shape the launch should use, so a TQ=64 kernel
     /// gets 64 threads instead of 64 working and 64 idling (Vx#379).
@@ -444,7 +567,7 @@ struct TwoLevelWalk {
     coop_trips: Vec<i64>,
 }
 
-impl TwoLevelWalk {
+impl TwoLevelWalk<'_> {
     fn items(&mut self, stmts: &[Statement]) -> bool {
         use crate::syntax::stmt::Statement as S;
         let is_barrier = |s: &Statement| {
@@ -594,11 +717,11 @@ impl TwoLevelWalk {
         if ok {
             self.saw_thread_loop = true;
             self.max_thread_trip = self.max_thread_trip.max(hi - lo);
-            let addr = match node {
-                Statement::ForLoop(fl) => fl as *const crate::syntax::ForLoopStmt as usize,
+            let at = match node {
+                Statement::ForLoop(fl) => fl.span,
                 _ => return false,
             };
-            self.threads.push(addr);
+            self.threads.push(at);
         }
         ok
     }
@@ -608,7 +731,7 @@ impl TwoLevelWalk {
     /// accumulator, own-row tile fill, barrier, consume, barrier -- is a single loop body,
     /// and the accumulator lives in registers instead of a shared tensor with per-tile
     /// spills. Soundness needs one fact the plain thread rule does not: every thread must
-    /// meet every barrier the same number of times. `parallel_two_level` pins the launch to
+    /// meet every barrier the same number of times. `two_level` pins the launch to
     /// `threads == trip` (each thread runs the body exactly once), and the scan keeps
     /// barriers out of divergent positions -- conditionals, variable-bound loops, loops a
     /// `break` could leave early.
@@ -653,17 +776,18 @@ impl TwoLevelWalk {
         self.saw_thread_loop = true;
         self.max_thread_trip = self.max_thread_trip.max(trip);
         self.coop_trips.push(trip);
-        let addr = match node {
-            Statement::ForLoop(fl) => fl as *const crate::syntax::ForLoopStmt as usize,
+        let at = match node {
+            Statement::ForLoop(fl) => fl.span,
             _ => return false,
         };
-        self.threads.push(addr);
+        self.threads.push(at);
         true
     }
 }
 
 /// The names that `body` gives a value to: by `let`, by assignment to them or to an element of
-/// them, or as a loop variable.
+/// them, as a loop variable, or as a name in a `match` pattern. This includes the blocks of an
+/// `if` or a `match` anywhere in an expression, such as `let v = match c { .. };`.
 fn names_set(body: &[Statement], out: &mut HashSet<String>) {
     use crate::syntax::stmt::Statement as S;
     fn base(e: &Expr) -> Option<&str> {
@@ -674,25 +798,286 @@ fn names_set(body: &[Statement], out: &mut HashSet<String>) {
             _ => None,
         }
     }
-    for s in body {
+    // The statements of `stmts` and of the loops in them. `visit_exprs` below reaches each
+    // block inside an expression once, so this does not go into those blocks.
+    fn statements(stmts: &[Statement], out: &mut HashSet<String>) {
+        for s in stmts {
+            match s {
+                S::LetDecl(d) => {
+                    out.insert(d.name.to_string());
+                }
+                S::Assign(a) => out.extend(base(&a.lhs).map(str::to_string)),
+                S::CompoundAssign(a) => out.extend(base(&a.lhs).map(str::to_string)),
+                S::ForLoop(f) => {
+                    out.insert(f.iter.to_string());
+                    statements(&f.body, out);
+                }
+                S::Loop(l) => statements(&l.body, out),
+                _ => {}
+            }
+        }
+    }
+    statements(body, out);
+    crate::syntax::expr::visit_exprs(body, &mut |e| match e {
+        Expr::If(i) => {
+            statements(&i.then_block, out);
+            statements(i.else_block.as_deref().unwrap_or_default(), out);
+        }
+        Expr::Match(m) => {
+            for arm in &m.arms {
+                let mut bound = Vec::new();
+                crate::hir::check::control::pattern_names(&arm.pattern, &mut bound);
+                out.extend(bound.iter().map(|n| n.to_string()));
+                statements(&arm.body, out);
+            }
+        }
+        _ => {}
+    });
+}
+
+/// For each name that a region gives a value to, the names from outside the region whose memory
+/// that value may be: `out` for `let t = out;`, `let r = out[0];` or `let t = if c { out } else
+/// { u };`. A new tensor, such as `Tensor<f32>([8])`, gives none.
+///
+/// A name keeps what each of its `let`s and assignments gives it, also one that comes later in
+/// the loop: the next pass sees that value.
+///
+/// Also answers the locals that are a row of such a tensor, as `r` in `let r = out[i];`. Each
+/// has one `let`, no assignment, and indices whose names keep their values.
+#[allow(clippy::type_complexity)]
+fn outside_memory(
+    stmts: &[Statement],
+) -> (
+    HashMap<String, HashSet<String>>,
+    HashMap<String, (String, Vec<Expr>)>,
+) {
+    let mut walk = OutsideMemory::default();
+    loop {
+        walk.changed = false;
+        walk.lets.clear();
+        walk.assigned.clear();
+        walk.rows.clear();
+        walk.block(stmts);
+        if !walk.changed {
+            break;
+        }
+    }
+    let fixed = |n: &str| walk.lets.get(n).is_none_or(|&k| k == 1) && !walk.assigned.contains(n);
+    let rows = walk
+        .rows
+        .iter()
+        .filter(|(name, (_, prefix))| {
+            fixed(name)
+                && prefix.iter().all(|e| {
+                    let mut ok = true;
+                    crate::syntax::expr::visit_expr(e, &mut |e| {
+                        if let Expr::Identifier(id) = e {
+                            ok &= fixed(&id.name);
+                        }
+                    });
+                    ok
+                })
+        })
+        .map(|(name, row)| (name.clone(), row.clone()))
+        .collect();
+    (walk.of, rows)
+}
+
+#[derive(Default)]
+struct OutsideMemory {
+    of: HashMap<String, HashSet<String>>,
+    /// The names that the region declares and that are in scope here.
+    scope: Vec<String>,
+    changed: bool,
+    /// How many times the region declares each name.
+    lets: HashMap<String, usize>,
+    /// The names that an assignment gives a new value.
+    assigned: HashSet<String>,
+    /// For a `let t = out[e1]..[en];`, `t` and `(out, [e1, .., en])`.
+    rows: HashMap<String, (String, Vec<Expr>)>,
+}
+
+impl OutsideMemory {
+    /// Walks a block in a scope of its own. Answers what the block's value may be.
+    fn block(&mut self, stmts: &[Statement]) -> HashSet<String> {
+        let len = self.scope.len();
+        let mut value = HashSet::new();
+        for s in stmts {
+            value.extend(self.stmt(s));
+        }
+        self.scope.truncate(len);
+        value
+    }
+
+    fn stmt(&mut self, s: &Statement) -> HashSet<String> {
+        use crate::syntax::stmt::Statement as S;
         match s {
             S::LetDecl(d) => {
-                out.insert(d.name.to_string());
+                let v = self.value(&d.expr);
+                self.give(&d.name, v);
+                if let Some(row) = self.row(&d.expr) {
+                    self.rows.insert(d.name.to_string(), row);
+                }
+                self.declare(&d.name);
             }
-            S::Assign(a) => out.extend(base(&a.lhs).map(str::to_string)),
-            S::CompoundAssign(a) => out.extend(base(&a.lhs).map(str::to_string)),
+            S::Assign(a) => {
+                let v = self.value(&a.rhs);
+                self.assign(&a.lhs, v);
+            }
+            S::CompoundAssign(a) => {
+                let v = self.value(&a.rhs);
+                self.assign(&a.lhs, v);
+            }
             S::ForLoop(f) => {
-                out.insert(f.iter.to_string());
-                names_set(&f.body, out);
+                self.value(&f.iterable);
+                let len = self.scope.len();
+                self.declare(&f.iter);
+                self.block(&f.body);
+                self.scope.truncate(len);
             }
-            S::Loop(l) => names_set(&l.body, out),
-            S::ExprStmt(e) => {
-                if let Expr::If(i) = &e.expr {
-                    names_set(&i.then_block, out);
-                    names_set(i.else_block.as_deref().unwrap_or_default(), out);
+            S::Loop(l) => {
+                self.block(&l.body);
+            }
+            S::ExprStmt(e) => return self.value(&e.expr),
+            S::Assert(a) => {
+                self.value(&a.expr);
+            }
+            S::Return(r) => {
+                if let Some(e) = &r.expr {
+                    self.value(e);
                 }
             }
-            _ => {}
+            S::Break(_) | S::Continue(_) | S::MacroCall(_) | S::Drop(_) | S::Error(_) => {}
+        }
+        HashSet::new()
+    }
+
+    fn declare(&mut self, name: &str) {
+        *self.lets.entry(name.to_string()).or_default() += 1;
+        self.scope.push(name.to_string());
+    }
+
+    /// `out` and `[e1, .., en]` when `e` is `out[e1]..[en]` and `out` is from outside the region.
+    fn row(&self, e: &Expr) -> Option<(String, Vec<Expr>)> {
+        let mut prefix = Vec::new();
+        let mut cur = crate::syntax::bare_unsafe_value(e);
+        while let Expr::IndexAccess(ix) = cur {
+            prefix.push((*ix.index).clone());
+            cur = &ix.base;
+        }
+        let Expr::Identifier(id) = cur else {
+            return None;
+        };
+        if prefix.is_empty() || self.scope.iter().any(|n| *n == *id.name) {
+            return None;
+        }
+        prefix.reverse();
+        Some((id.name.to_string(), prefix))
+    }
+
+    /// `lhs = v`: a name gets `v`. A write to an element does not change what its base is.
+    fn assign(&mut self, lhs: &Expr, v: HashSet<String>) {
+        match lhs {
+            Expr::Identifier(id) => {
+                self.assigned.insert(id.name.to_string());
+                self.give(&id.name, v)
+            }
+            _ => {
+                self.value(lhs);
+            }
+        }
+    }
+
+    fn give(&mut self, name: &str, v: HashSet<String>) {
+        if v.is_empty() {
+            return;
+        }
+        let names = self.of.entry(name.to_string()).or_default();
+        for n in v {
+            self.changed |= names.insert(n);
+        }
+    }
+
+    /// A name of the region gives what it was given. Any other name is from outside it.
+    fn name(&self, name: &str) -> HashSet<String> {
+        if self.scope.iter().any(|n| n == name) {
+            self.of.get(name).cloned().unwrap_or_default()
+        } else {
+            HashSet::from([name.to_string()])
+        }
+    }
+
+    fn values<'e>(&mut self, es: impl IntoIterator<Item = &'e Expr>) -> HashSet<String> {
+        let mut v = HashSet::new();
+        for e in es {
+            v.extend(self.value(e));
+        }
+        v
+    }
+
+    /// The names from outside the region whose memory the value of `e` may be.
+    fn value(&mut self, e: &Expr) -> HashSet<String> {
+        match crate::syntax::bare_unsafe_value(e) {
+            Expr::Identifier(id) => self.name(&id.name),
+            Expr::Number(_) | Expr::StringLiteral(_) | Expr::SizeOf(_) => HashSet::new(),
+            // The index is a number, not memory.
+            Expr::IndexAccess(ix) => {
+                self.value(&ix.index);
+                self.value(&ix.base)
+            }
+            Expr::FunctionCall(fc) if is_tensor_alloc_call(fc) => {
+                self.values(&fc.args);
+                HashSet::new()
+            }
+            Expr::FunctionCall(fc) => self.values(&fc.args),
+            Expr::MethodCall(mc) => {
+                let mut v = self.value(&mc.base);
+                v.extend(self.values(&mc.args));
+                v
+            }
+            Expr::EnumVariant(ev) => self.values(ev.payload.iter().flatten()),
+            Expr::BinaryOp(b) => self.values([&*b.lhs, &*b.rhs]),
+            Expr::RelationalOp(b) => self.values([&*b.lhs, &*b.rhs]),
+            Expr::LogicalOp(b) => self.values([&*b.lhs, &*b.rhs]),
+            Expr::Range(r) => self.values([&*r.start, &*r.end]),
+            Expr::UnaryOp(u) => self.value(&u.expr),
+            Expr::AsCast(c) => self.value(&c.expr),
+            Expr::Borrow(b) => self.value(&b.expr),
+            Expr::MemberAccess(m) => self.value(&m.base),
+            Expr::Array(a) => self.values(&a.elements),
+            Expr::StructInit(s) => self.values(s.fields.iter().map(|(_, e)| e)),
+            Expr::If(i) => {
+                self.value(&i.cond);
+                let mut v = self.block(&i.then_block);
+                v.extend(self.block(i.else_block.as_deref().unwrap_or_default()));
+                v
+            }
+            Expr::Match(m) => {
+                let tested = self.value(&m.expr);
+                let mut v = HashSet::new();
+                for arm in &m.arms {
+                    let mut bound = Vec::new();
+                    crate::hir::check::control::pattern_names(&arm.pattern, &mut bound);
+                    let len = self.scope.len();
+                    for n in &bound {
+                        self.give(n, tested.clone());
+                        self.declare(n);
+                    }
+                    v.extend(self.block(&arm.body));
+                    self.scope.truncate(len);
+                }
+                v
+            }
+            // The proof refuses any other expression. Each name in it counts.
+            other => {
+                let mut names = Vec::new();
+                crate::syntax::expr::visit_expr(other, &mut |e| {
+                    if let Expr::Identifier(id) = e {
+                        names.push(id.name.to_string());
+                    }
+                });
+                names.iter().flat_map(|n| self.name(n)).collect()
+            }
         }
     }
 }
@@ -764,52 +1149,140 @@ fn columns_apart(a: &[Option<i64>], b: &[Option<i64>]) -> bool {
             .any(|(x, y)| matches!((x, y), (Some(x), Some(y)) if x != y))
 }
 
-/// A non-negative integer literal, for `parallel_outer_for`'s bounds.
+/// An integer the compiler knows while compiling, for the flat walk's bounds: a literal, or
+/// exact arithmetic over such literals, in the integer type the expression is computed at. The
+/// checker writes a module `const` out as its literal before a split is decided, so an imported
+/// constant times a number, `D * 16`, arrives here as `512 * 16` and has to fold like `512`
+/// alone did.
+///
+/// `None` for anything the program works out at run time, such as a function parameter, and for
+/// an arithmetic step whose result does not fit the expression's type or that divides by zero.
+/// The trip is then a run-time value and the columns an access reaches are unknown; neither is a
+/// guessed constant.
 fn parallel_int_literal(e: &Expr) -> Option<i64> {
-    let Expr::Number(n) = e else {
-        return None;
-    };
-    n.value.parse::<i64>().ok()
+    let ty = integer_type_of(e).unwrap_or(ElementType::I32);
+    let value = fold_in_type(e, &ty)?;
+    i64::try_from(value).ok()
 }
 
-/// Scalar math the walk may trust. By the time `parallel_outer_for` runs, the checker has
-/// rewritten every method call into a mangled free call — `(x).exp()` arrives as
-/// `f32$exp(x)` — so a syntactic walk meets no `MethodCall`, only calls whose names carry the
-/// receiver type. A call written with the type's path, `f32::sqrt(x)` or `f32::from_bits(b)`,
-/// keeps its `::`. These are the stdlib's scalar intrinsics: value in, value out,
-/// nothing written anywhere, which is exactly what the disjointness proof needs from a call.
-/// Anything not on this list rejects the region — a name here is a purity claim.
-pub(crate) fn parallel_pure_call(name: &str) -> bool {
-    let Some((ty, method)) = name.split_once('$').or_else(|| name.split_once("::")) else {
-        return false;
+/// The integer type `e` is computed at. `None` when it is not an integer expression. An
+/// untyped number is the language's default, `i32`; the checker fills the rest in.
+fn integer_type_of(e: &Expr) -> Option<ElementType> {
+    match e {
+        Expr::Number(n) => Some(n.ty.clone().unwrap_or(ElementType::I32)),
+        Expr::AsCast(c) => match &c.target_ty {
+            crate::syntax::Type::Scalar(e) => Some(e.clone()),
+            _ => None,
+        },
+        Expr::UnaryOp(u) => integer_type_of(&u.expr),
+        Expr::BinaryOp(b) => b
+            .operand_ty
+            .clone()
+            .or_else(|| integer_type_of(&b.lhs))
+            .or_else(|| integer_type_of(&b.rhs)),
+        _ => None,
+    }
+}
+
+/// The values `ty` can hold.
+fn int_range(ty: &ElementType) -> Option<(i128, i128)> {
+    let bits = ty.int_bits()?;
+    if ty.is_signed_int() {
+        if bits >= 128 {
+            return Some((i128::MIN, i128::MAX));
+        }
+        let max = (1i128 << (bits - 1)) - 1;
+        Some((-max - 1, max))
+    } else if ty.is_unsigned_int() {
+        if bits >= 128 {
+            return Some((0, i128::MAX));
+        }
+        // `usize` holds 0 to `i64::MAX`, so its top bit is always clear.
+        let max = if *ty == ElementType::USize {
+            i64::MAX as i128
+        } else {
+            (1i128 << bits) - 1
+        };
+        Some((0, max))
+    } else {
+        None
+    }
+}
+
+/// Whether `value` fits `ty`; `None` when it does not.
+fn fits(value: i128, ty: &ElementType) -> Option<i128> {
+    let (lo, hi) = int_range(ty)?;
+    (lo <= value && value <= hi).then_some(value)
+}
+
+/// Fold `e` as arithmetic of type `ty`. Every step must stay inside `ty`, or the answer is
+/// `None`: the emitted arithmetic wraps, so a step that leaves the type is not one this can
+/// report as a compile-time value.
+fn fold_in_type(e: &Expr, ty: &ElementType) -> Option<i128> {
+    let value = match e {
+        Expr::Number(n) => n.value.parse::<i128>().ok()?,
+        Expr::UnaryOp(u) if u.op == UnaryOp::Neg => fold_in_type(&u.expr, ty)?.checked_neg()?,
+        Expr::AsCast(c) => {
+            let target = match &c.target_ty {
+                crate::syntax::Type::Scalar(e) => e,
+                _ => return None,
+            };
+            let inner_ty = integer_type_of(&c.expr).unwrap_or(ElementType::I32);
+            return fits(fold_in_type(&c.expr, &inner_ty)?, target);
+        }
+        Expr::BinaryOp(b) => {
+            let (l, r) = (fold_in_type(&b.lhs, ty)?, fold_in_type(&b.rhs, ty)?);
+            match b.op {
+                BinaryOp::Add => l.checked_add(r)?,
+                BinaryOp::Sub => l.checked_sub(r)?,
+                BinaryOp::Mul => l.checked_mul(r)?,
+                BinaryOp::Div if r != 0 => l.checked_div(r)?,
+                BinaryOp::Rem if r != 0 => l.checked_rem(r)?,
+                BinaryOp::Div | BinaryOp::Rem => return None,
+                BinaryOp::BitAnd => l & r,
+                BinaryOp::BitOr => l | r,
+                BinaryOp::BitXor => l ^ r,
+                // A shift counted in the operand's width or more is undefined, so it is left
+                // unfolded rather than folded to something invented.
+                BinaryOp::Shl => {
+                    let s = u32::try_from(r).ok()?;
+                    if s >= ty.int_bits()? {
+                        return None;
+                    }
+                    l.checked_shl(s)?
+                }
+                BinaryOp::Shr => {
+                    let s = u32::try_from(r).ok()?;
+                    if s >= ty.int_bits()? {
+                        return None;
+                    }
+                    l.checked_shr(s)?
+                }
+                BinaryOp::MatMul => return None,
+            }
+        }
+        _ => return None,
     };
-    matches!(ty, "f32" | "f64" | "i32" | "i64")
-        && matches!(
-            method,
-            "exp"
-                | "fast_exp"
-                | "exp2"
-                | "sqrt"
-                | "abs"
-                | "ln"
-                | "log2"
-                | "log10"
-                | "sin"
-                | "cos"
-                | "tan"
-                | "tanh"
-                | "fast_tanh"
-                | "floor"
-                | "ceil"
-                | "round"
-                | "min"
-                | "max"
-                | "pow"
-                | "powi"
-                | "recip"
-                | "to_bits"
-                | "from_bits"
-        )
+    fits(value, ty)
+}
+
+/// `t.$extent[i]`, the read that the checker makes of `t.len()` and `t.extent(i)`: the tensor
+/// `t` and the axis `i`.
+pub(crate) fn extent_read(e: &Expr) -> Option<(&Expr, &Expr)> {
+    let Expr::IndexAccess(ix) = e else {
+        return None;
+    };
+    let Expr::MemberAccess(m) = &*ix.base else {
+        return None;
+    };
+    (m.member.as_ref() == "$extent").then_some((&*m.base, &*ix.index))
+}
+
+/// Known scalar intrinsics return the same value for identical, lane-uniform arguments.
+/// Resolved methods use `f32$exp` names. Calls written with a type path keep `f32::exp`.
+/// A no-write contract alone does not establish this result property.
+pub(crate) fn parallel_pure_call(name: &str) -> bool {
+    super::call_effects::intrinsic_effects(name).uniform_for_uniform_args
 }
 
 /// An index expression written out without spans, with the operands of `+` and `*` in a fixed
@@ -838,13 +1311,19 @@ fn index_key(e: &Expr, iv: &str) -> Option<String> {
     }
 }
 
-/// The disjointness walk behind `parallel_outer_for`: what each iteration writes, and what it reads
+/// The disjointness walk behind `outer_for`: what each iteration writes, and what it reads
 /// of what is written. `declared` and `used_captured` grow in program order; every `false` means
 /// "reject the region", never an error.
-struct ParallelScan {
+struct ParallelScan<'p> {
     iv: String,
     declared: HashSet<String>,
     used_captured: HashSet<String>,
+    /// For each name that the region gives a value to, the names from outside the region whose
+    /// memory that value may be (see `outside_memory`). A write through such a local is not the
+    /// pass's own.
+    outside: HashMap<String, HashSet<String>>,
+    /// The locals that are a row of a tensor from outside the region (see `OutsideMemory::rows`).
+    rows: HashMap<String, (String, Vec<Expr>)>,
     /// Set while scanning a THREAD loop of a two-level region (Vx#379): `(block_iv, K)` where `K`
     /// is the thread loop's trip. Widens the captured-write rule to accept the affine first index
     /// `block_iv * K + iv` -- the (block, thread-iteration) pair's own row.
@@ -901,6 +1380,9 @@ struct ParallelScan {
     /// For each tensor from outside the region, where a pass first reaches a row another pass
     /// may own: a read of another row, or a second first index (see `row_keys`).
     other_row_at: HashMap<String, Span>,
+    /// Whether a call to this function writes only the callee's own frame. The checker froze
+    /// this fact before any body was checked; see `crate::hir::purity`.
+    pure: &'p dyn Fn(&str) -> bool,
     /// The names of the region that the loop split across threads sees from before it. A thread
     /// runs many passes of that loop with one copy of each such name.
     before_split: HashSet<String>,
@@ -935,12 +1417,14 @@ struct Turn {
     written: HashSet<String>,
 }
 
-impl ParallelScan {
-    fn fresh(iv: String) -> Self {
+impl<'p> ParallelScan<'p> {
+    fn fresh(iv: String, pure: &'p dyn Fn(&str) -> bool) -> Self {
         ParallelScan {
             iv,
             declared: HashSet::new(),
             used_captured: HashSet::new(),
+            outside: HashMap::new(),
+            rows: HashMap::new(),
             affine: None,
             smem: HashSet::new(),
             smem_written: HashSet::new(),
@@ -966,6 +1450,7 @@ impl ParallelScan {
             turns: Vec::new(),
             pending_element: None,
             branch_depth: 0,
+            pure,
         }
     }
 
@@ -1143,6 +1628,23 @@ impl ParallelScan {
         }
     }
 
+    /// The tensor from outside the region and the indices, outermost first, that the local
+    /// `name` is a row of.
+    fn row_of(&self, name: &str) -> Option<(String, Vec<Expr>)> {
+        if !self.declared.contains(name) {
+            return None;
+        }
+        self.rows.get(name).cloned()
+    }
+
+    /// A name from outside the region whose memory the local `name` may be, if there is one.
+    fn outside_of(&self, name: &str) -> Option<&str> {
+        if !self.declared.contains(name) {
+            return None;
+        }
+        self.outside.get(name)?.iter().min().map(String::as_str)
+    }
+
     /// A `let` (or loop IV) introduces a local — unless the name was already read as captured, or
     /// shadows the outer IV, either of which would let one spelling mean two memories.
     fn declare(&mut self, name: &str, span: Span) -> bool {
@@ -1283,11 +1785,14 @@ impl ParallelScan {
                 }
                 self.expr(&e.expr)
             }
-            // Return, assert, macro calls, parse errors: none of these have stridable semantics.
+            // Return, macro calls, parse errors: none of these have stridable semantics.
             // Frees nothing yet; a drop in a parallel region is decided with phase 5.
             S::Drop(_) => true,
             S::Return(r) => self.refuse("it can `return`", r.span),
-            S::Assert(a) => self.refuse("it holds an `assert`", a.span),
+            // Each pass checks its own assert. A failed one stops the program on every target,
+            // also when several threads fail at once: the host aborts, an NVIDIA kernel traps, and
+            // a SPIR-V or Metal kernel sets a flag that the runtime reads after the launch.
+            S::Assert(a) => self.expr(&a.expr),
             S::MacroCall(_) | S::Error(_) => false,
         }
     }
@@ -1318,8 +1823,8 @@ impl ParallelScan {
                     )
             }
             // An index chain `a[e0][e1]..`: peel to the base. A local base is thread-private
-            // regardless of indices; a captured base must be indexed first by the IV, giving each
-            // iteration its own row.
+            // regardless of indices, unless it may be memory from outside the region. A captured
+            // base must be indexed first by the IV, giving each iteration its own row.
             Expr::IndexAccess(_) => {
                 let mut indices = Vec::new();
                 let mut cur = lhs;
@@ -1340,6 +1845,22 @@ impl ParallelScan {
                 };
                 if !indices.iter().all(|e| self.expr(e)) {
                     return false;
+                }
+                // `t` in `let t = out[i];` is a row of `out`, so a write through it writes `out`.
+                if let Some((base, prefix)) = self.row_of(&id.name) {
+                    let mut all = indices.clone();
+                    all.extend(prefix.iter().rev());
+                    return self.captured_write(&base, &all, lhs.span());
+                }
+                if let Some(from) = self.outside_of(&id.name) {
+                    return self.refuse_write(
+                        &format!(
+                            "a pass writes through `{}`, which may be `{from}` from outside the \
+                             region",
+                            id.name
+                        ),
+                        lhs.span(),
+                    );
                 }
                 if self.declared.contains(&*id.name) {
                     if !self.smem.contains(&*id.name) {
@@ -1395,33 +1916,53 @@ impl ParallelScan {
                             lhs.span(),
                         );
                 }
-                self.note(&id.name);
-                self.captured_written.insert(id.name.to_string());
-                if !self.owns_row(&indices) {
-                    return self.refuse_write(
-                        &format!(
-                            "the compiler cannot show that each pass of the loop over `{}` \
-                             writes a different element of `{}`",
-                            self.iv, id.name
-                        ),
-                        lhs.span(),
-                    );
-                }
-                self.record_row(&id.name, first, lhs.span());
-                self.captured_write_columns
-                    .entry(id.name.to_string())
-                    .or_default()
-                    .push(columns(&indices));
-                true
+                self.captured_write(&id.name, &indices, lhs.span())
             }
             // A write through a pointer, a field or anything else may reach any memory.
             _ => self.refuse_write("it writes through a pointer or a field", lhs.span()),
         }
     }
 
+    /// A write to the element `indices` (outermost last) of `name`, a tensor from outside the
+    /// region.
+    fn captured_write(&mut self, name: &str, indices: &[&Expr], at: Span) -> bool {
+        self.note(name);
+        self.captured_written.insert(name.to_string());
+        if !self.owns_row(indices) {
+            let iv = &self.iv;
+            let why = match (&self.affine, indices.last()) {
+                (Some((bq, k)), Some(first)) if self.pass_row(first) => format!(
+                    "each block runs the loop over `{iv}`, so all blocks write the same rows of \
+                     `{name}`. A row such as `{bq} * {k} + {iv}` is different in each block"
+                ),
+                _ => format!(
+                    "the compiler cannot show that each pass of the loop over `{iv}` writes a \
+                     different element of `{name}`"
+                ),
+            };
+            return self.refuse_write(&why, at);
+        }
+        self.record_row(name, indices, at);
+        self.captured_write_columns
+            .entry(name.to_string())
+            .or_default()
+            .push(columns(indices));
+        true
+    }
+
     /// Note which row of `name` an access the current pass owns goes to; see `row_keys`.
-    fn record_row(&mut self, name: &str, first: &Expr, at: Span) {
-        if let Some(key) = index_key(first, &self.iv) {
+    fn record_row(&mut self, name: &str, indices: &[&Expr], at: Span) {
+        let Some(first) = indices.last() else {
+            return;
+        };
+        if let Some(mut key) = index_key(first, &self.iv) {
+            // `c[j][i][2]` and `c[j][3][i]` keep the blocks apart in different places. Block 3
+            // and block 2 both reach `c[j][3][2]`, so the two accesses get different keys.
+            if !self.affine_first(first) && !self.block_row_write(indices) {
+                if let Some(pos) = self.block_column(indices) {
+                    key = format!("{key}@{pos}");
+                }
+            }
             let keys = self.row_keys.entry(name.to_string()).or_default();
             keys.insert(key);
             if keys.len() > 1 {
@@ -1487,16 +2028,38 @@ impl ParallelScan {
     }
 
     /// Whether the index chain `indices` (outermost-last, as `target` collects it) names a row
-    /// the current iteration owns: first index the IV, or one of the two-level ownership forms.
+    /// the current iteration owns. In a loop of threads, the row must also depend on the block.
     fn owns_row(&self, indices: &[&Expr]) -> bool {
         let Some(first) = indices.last() else {
             return false;
         };
+        if self.affine.is_some() {
+            // Each block runs the loop of threads, so a row that only `iv` picks is a row of
+            // every block. A later index that is the variable of the loop over blocks, as in
+            // `c[j][i]`, keeps the blocks apart.
+            return self.affine_first(first)
+                || self.block_row_write(indices)
+                || (self.pass_row(first) && self.block_column(indices).is_some());
+        }
+        self.pass_row(first)
+    }
+
+    /// In a loop of threads, the position (0 for the row) of the first index after the row that
+    /// is the variable of the loop over blocks.
+    fn block_column(&self, indices: &[&Expr]) -> Option<usize> {
+        let (bq, _) = self.affine.as_ref()?;
+        let row = indices.len().checked_sub(1)?;
+        (0..row)
+            .rev()
+            .find(|&k| matches!(indices[k], Expr::Identifier(id) if *id.name == **bq))
+            .map(|k| row - k)
+    }
+
+    /// Whether `first`, the first index, is a different row on each pass of the loop over `iv`.
+    fn pass_row(&self, first: &Expr) -> bool {
         matches!(first, Expr::Identifier(fid) if *fid.name == *self.iv)
             || self.offset_first(first)
             || self.group_first(first)
-            || self.affine_first(first)
-            || self.block_row_write(indices)
     }
 
     /// A tensor from outside the region that the loop writes and that a pass reaches at a row
@@ -1577,7 +2140,7 @@ impl ParallelScan {
     }
 
     /// The two-level widening of the first-index rule (Vx#379): `block_iv * K + iv` in either
-    /// operand order, with `K` exactly the thread loop's trip -- see `parallel_two_level` for why
+    /// operand order, with `K` exactly the thread loop's trip -- see `two_level` for why
     /// the multiplier must equal the trip.
     fn affine_first(&self, e: &Expr) -> bool {
         let Some((bq, k)) = &self.affine else {
@@ -1606,6 +2169,20 @@ impl ParallelScan {
     /// A read-position expression: allowed unless it could hide a write (a call, a print, a
     /// transfer) or is a construct this walk has no sound story for.
     fn expr(&mut self, e: &Expr) -> bool {
+        // `t.len()` and `t.extent(i)` read the shape of `t`, and no pass writes a shape.
+        if let Some((of, axis)) = extent_read(e) {
+            let mut root = of;
+            let mut indices = vec![axis];
+            while let Expr::IndexAccess(step) = root {
+                indices.push(&*step.index);
+                root = &step.base;
+            }
+            let Expr::Identifier(id) = root else {
+                return self.expr(of) && self.expr(axis);
+            };
+            self.note(&id.name);
+            return self.read_ok(&id.name, id.span) && indices.iter().all(|i| self.expr(i));
+        }
         match e {
             // A name read whole may read every row of it.
             Expr::Identifier(id) => {
@@ -1624,9 +2201,9 @@ impl ParallelScan {
                 }
                 true
             }
-            Expr::Number(_) | Expr::StringLiteral(_) | Expr::SizeOf(_) | Expr::EnumVariant(_) => {
-                true
-            }
+            Expr::Number(_) | Expr::StringLiteral(_) | Expr::SizeOf(_) => true,
+            // A `match` arm can name the payload, so the payload is a read.
+            Expr::EnumVariant(ev) => ev.payload.iter().flatten().all(|e| self.expr(e)),
             Expr::BinaryOp(b) => self.expr(&b.lhs) && self.expr(&b.rhs),
             Expr::RelationalOp(b) => self.expr(&b.lhs) && self.expr(&b.rhs),
             Expr::LogicalOp(b) => self.expr(&b.lhs) && self.expr(&b.rhs),
@@ -1671,9 +2248,7 @@ impl ParallelScan {
                 // A row of a tensor from outside the region that this iteration may not own.
                 if !self.declared.contains(&*id.name) {
                     if self.owns_row(&indices) {
-                        if let Some(first) = indices.last() {
-                            self.record_row(&id.name, first, e.span());
-                        }
+                        self.record_row(&id.name, &indices, e.span());
                     } else {
                         self.captured_nonown_read
                             .entry(id.name.to_string())
@@ -1696,8 +2271,7 @@ impl ParallelScan {
             // pass; any other call could write through an argument and rejects the region. A
             // `Borrow` shows up when such an intrinsic takes `&self` — harmless only immutably.
             Expr::FunctionCall(fc) => {
-                let pure =
-                    parallel_pure_call(&fc.name) || self.refuse(&call_blocker(&fc.name), fc.span);
+                let pure = (self.pure)(&fc.name) || self.refuse(&call_blocker(&fc.name), fc.span);
                 pure && fc.args.iter().all(|a| self.expr(a))
             }
             // A `&mut` borrow may be written through, anywhere.
@@ -1706,15 +2280,16 @@ impl ParallelScan {
                     && self.expr(&b.expr)
             }
             // Belt for the pre-rewrite spelling, should this walk ever run on an unchecked AST: a
-            // method rooted at a captured name is refused (`&mut self` mutation is a write this
-            // walk cannot see); on a local or a computed scalar it is thread-private either way.
+            // method rooted at a captured name, or at a local that may be one, is refused (`&mut
+            // self` mutation is a write this walk cannot see). On any other local or a computed
+            // scalar it is thread-private.
             Expr::MethodCall(mc) => {
                 let mut root = &*mc.base;
                 while let Expr::IndexAccess(ix) = root {
                     root = &ix.base;
                 }
                 if let Expr::Identifier(id) = root {
-                    if !self.declared.contains(&*id.name)
+                    if (!self.declared.contains(&*id.name) || self.outside_of(&id.name).is_some())
                         && !self.refuse_write(
                             &format!("it calls a method on `{}`, which may change it", id.name),
                             mc.span,
@@ -1744,9 +2319,37 @@ impl ParallelScan {
                 self.barrier_ok = saved;
                 ok
             }
+            // Each arm is like a block of an `if`. A name in its pattern is a local of the arm,
+            // like a `let`.
+            Expr::Match(m) => {
+                let depth = self.depth;
+                let saved = self.barrier_ok;
+                self.barrier_ok = false;
+                self.branch_depth += 1;
+                let ok = self.expr(&m.expr)
+                    && m.arms.iter().all(|arm| {
+                        let mut bound = Vec::new();
+                        crate::hir::check::control::pattern_names(&arm.pattern, &mut bound);
+                        let at = if arm.span == Span::default() {
+                            m.span
+                        } else {
+                            arm.span
+                        };
+                        let outer = self.declared.clone();
+                        let ok = bound.iter().all(|n| self.declare(n, at))
+                            && self.stmts(&arm.body, depth);
+                        self.declared = outer;
+                        ok
+                    });
+                self.branch_depth -= 1;
+                self.barrier_ok = saved;
+                ok
+            }
+            // A struct or a tuple value is a local of the pass. Its fields are reads.
+            Expr::StructInit(s) => s.fields.iter().all(|(_, e)| self.expr(e)),
             // Everything else — calls, prints, transfers, spawns, closures, borrows, raw pointers,
-            // inline MLIR, autodiff, matches, struct construction — is either a possible write or
-            // a construct with no sound striding story. Reject; the loop stays serial.
+            // inline MLIR, autodiff — is either a possible write or a construct with no sound
+            // striding story. Reject; the loop stays serial.
             other => self.refuse(&format!("it holds {}", construct(other)), other.span()),
         }
     }
@@ -1771,10 +2374,123 @@ fn construct(e: &Expr) -> &'static str {
         Expr::Transfer(_) => "a `transfer`",
         Expr::SpawnOn(_) => "a `spawn` of its own",
         Expr::Closure(_) => "a closure",
-        Expr::Match(_) => "a `match`",
         Expr::UnsafeBlock(_) => "an `unsafe` block",
         Expr::IndirectCall(_) => "a call through a function value",
         Expr::Dereference(_) => "a read through `*`",
         _ => "an expression that is not split across threads",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lexer::Lexer;
+    use crate::parser::Parser;
+
+    /// The split the checker records on the one `spawn` region of function `name`.
+    fn split_of_function(input: &str, name: &str) -> SpawnSplit {
+        let mut lexer = Lexer::new(input);
+        let tokens = lexer.tokenize();
+        let mut parser = Parser::new(&tokens, input);
+        let mut program = parser.parse().expect("the test program parses");
+
+        let program_arr = [program.clone()];
+        let env = crate::hir::env::GlobalAstEnv::build(&program_arr);
+        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
+            crate::session::GlobalSession::new(1),
+        ));
+        let mut checker = crate::hir::TypeChecker::new(&env, &mut worker);
+        for f in &mut program.functions {
+            checker.check_function(f);
+        }
+
+        let func = program
+            .functions
+            .iter()
+            .find(|f| f.name.as_ref() == name)
+            .unwrap_or_else(|| panic!("the test program declares `{name}`"));
+        let mut found = None;
+        crate::syntax::visit_exprs(&func.body, &mut |e| {
+            if let Expr::SpawnOn(sp) = e {
+                found = Some(sp.split.clone());
+            }
+        });
+        found.unwrap_or_else(|| panic!("`{name}` holds a `spawn` region"))
+    }
+
+    /// A bound written as a `const` times a number folds to its value, so the loop gets a
+    /// compile-time trip count and can be split. Before this folded, only a bare literal did,
+    /// and this loop was `trip: 0`, as if the bound were known only at run time.
+    #[test]
+    fn a_constant_times_a_number_gives_the_split_its_trip() {
+        let input = r#"
+const D : i32 = 512;
+
+fn product() -> f32 {
+    let mut o = Tensor<f32, [8192, 1], Memory::GPU_HBM>::new();
+    spawn on(Topology::GPU) {
+        for r in 0..D * 16 {
+            o[r][0] = 1.0;
+        }
+    }
+    return o[0][0];
+}
+"#;
+        assert_eq!(
+            split_of_function(input, "product"),
+            SpawnSplit::Flat {
+                index: 0,
+                trip: 8192
+            },
+            "`D * 16` is 8192 at compile time, so the loop is split into 8192 passes"
+        );
+    }
+
+    /// A bound whose arithmetic does not fit the expression's type has no compile-time trip
+    /// count. The emitted `i32` multiply wraps, so the loop's end is a negative number and it
+    /// runs no passes; a trip of 3200000000 would size the launch for passes the loop never
+    /// makes. The trip is worked out at run time instead.
+    #[test]
+    fn an_overflowing_bound_leaves_the_trip_to_run_time() {
+        let input = r#"
+const D : i32 = 200000000;
+
+fn product() -> f32 {
+    let mut o = Tensor<f32, [8192, 1], Memory::GPU_HBM>::new();
+    spawn on(Topology::GPU) {
+        for r in 0..D * 16 {
+            o[r][0] = 1.0;
+        }
+    }
+    return o[0][0];
+}
+"#;
+        assert_eq!(
+            split_of_function(input, "product"),
+            SpawnSplit::Flat { index: 0, trip: 0 },
+            "`D * 16` does not fit `i32`, so the trip is worked out at run time"
+        );
+    }
+
+    /// A bound that is a function parameter is still a run-time value: it has no compile-time
+    /// trip count, and the launch computes the trip instead.
+    #[test]
+    fn a_parameter_bound_leaves_the_trip_to_run_time() {
+        let input = r#"
+fn fill(n : i32) -> f32 {
+    let mut o = Tensor<f32, [8192, 1], Memory::GPU_HBM>::new();
+    spawn on(Topology::GPU) {
+        for r in 0..n {
+            o[r][0] = 1.0;
+        }
+    }
+    return o[0][0];
+}
+"#;
+        assert_eq!(
+            split_of_function(input, "fill"),
+            SpawnSplit::Flat { index: 0, trip: 0 },
+            "`n` is known only at run time, so the trip is `RUN_TIME_TRIP`"
+        );
     }
 }

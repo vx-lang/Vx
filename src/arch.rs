@@ -230,6 +230,8 @@ pub struct TopologyDescriptor {
     /// device `i`. `None` is one device. The built-in topologies have none, and their own index
     /// rules.
     pub count: Option<u64>,
+    pub isa: Option<crate::symbol::Symbol>,
+    pub features: Option<Vec<crate::symbol::Symbol>>,
 }
 
 /// The largest `count:` a topology can declare.
@@ -339,9 +341,20 @@ fn fnv32(s: &str) -> u32 {
 }
 
 /// The lowest id a declared name can be given. Everything below is spoken for: the built-in
-/// topologies and their canonical memory spaces occupy 0..999 in hundred-wide bands, NUMA
-/// domains occupy 1000..1999, and slices occupy 2000..2999.
+/// topologies and their canonical memory spaces occupy 0..999 in hundred-wide bands, `spirv64`'s
+/// own device occupies 1000, NUMA domains occupy the bands above that, and slices occupy
+/// 2000..2999.
 pub const CUSTOM_DISPATCH_ID_BASE: i32 = 3000;
+
+/// The dispatch id of the device a `spirv64` topology's `arch:` names. One band of its own, at the
+/// bottom of the space below the NUMA band, mirroring `VX_TOPO_SPIRV_BASE` in
+/// include/vx_hardware_runtime.h.
+///
+/// A backend has to know which accelerator an id is for, and 500 says NVIDIA's GPU: the CUDA
+/// library applies every pair it is given (`runtime/cuda_dispatch.cpp`), so a SPIR-V topology
+/// aliased to 500 would have its tensors allocated with `cudaMalloc` while its kernels ran on the
+/// host. Giving this device its own id is what lets both backends read one map.
+pub const SPIRV_DISPATCH_ID: i32 = 1000;
 
 /// The band a memory space declaring `node: N` is given, so a backend can decode WHICH node it
 /// is rather than only which space.
@@ -351,13 +364,14 @@ pub const CUSTOM_DISPATCH_ID_BASE: i32 = 3000;
 /// nowhere else for it to come from. A name cannot carry it -- names reach the backend as an
 /// FNV hash by design, and two domains of one machine are otherwise indistinguishable.
 ///
-/// 1000..1999 was the old declared-name band, vacated when that moved to 3000 because 1000
-/// slots collided constantly. A node number needs three digits and will not.
-pub const NUMA_DISPATCH_BASE: i32 = 1000;
+/// 1000 is `spirv64`'s device, so the node band starts at the next one. It used to start at 1000
+/// and take all of 1000..1999.
+pub const NUMA_DISPATCH_BASE: i32 = 1100;
 
-/// The largest node number the band can carry. Machines with more than 1000 NUMA domains do
-/// not exist; if one ever does, this refuses rather than aliasing onto a slice id.
-pub const NUMA_DISPATCH_MAX_NODE: u64 = 999;
+/// The largest node number the band can carry without reaching the slice band at 2000. Machines
+/// with more than 900 NUMA domains do not exist; if one ever does, this refuses rather than
+/// aliasing onto a slice id.
+pub const NUMA_DISPATCH_MAX_NODE: u64 = 899;
 
 /// The dispatch id for a space on NUMA node `node`, or `None` when the node is out of band.
 pub fn numa_dispatch_id(node: u64) -> Option<i32> {
@@ -457,6 +471,16 @@ fn topology_index(expr: &crate::syntax::Expr) -> i32 {
 pub const TASKS_BLOCK_DISPATCH_ID: i32 = 10;
 pub const TASK_DISPATCH_ID: i32 = 11;
 
+/// Whether a spawn with this dispatch id runs on a device: anything but the CPU, its two
+/// feature levels, and the two task ids.
+pub fn is_device_dispatch_id(id: i64) -> bool {
+    let host = [Topology::CPU, Topology::CpuAvx512, Topology::CpuNeon]
+        .iter()
+        .map(topology_dispatch_id)
+        .chain([TASKS_BLOCK_DISPATCH_ID, TASK_DISPATCH_ID]);
+    !host.map(i64::from).any(|h| h == id)
+}
+
 pub fn topology_dispatch_id(top: &Topology) -> i32 {
     match top {
         Topology::CPU | Topology::Current => 0,
@@ -551,30 +575,41 @@ pub fn memory_space_dispatch_id(mem: &MemorySpace) -> i32 {
 }
 
 /// Which local device each declared GPU topology, and the memory it declares as its own, is:
-/// `(declared id, built-in id)` pairs, sorted.
+/// `(declared id, the id of the device it stands for)` pairs, sorted.
 ///
 /// A declared id is a hash of the name, so a backend cannot tell from it that `Device` in
 /// fleet/h100-sxm.vx is a GPU, and it allocated that memory on the host. The program sends
-/// these pairs to the backend at startup (`VX_CTRL_LOCAL_DEVICE`). Every declared GPU is GPU 0
-/// for now; a name the fleet manifest lists is still sent to its remote machine.
+/// these pairs to the backend at startup (`VX_CTRL_LOCAL_DEVICE`). Every declared GPU is device
+/// 0 of its arch's own band for now; a name the fleet manifest lists is still sent to its remote
+/// machine. The CUDA library runs a declared GPU on the GPU whose context was current at its
+/// first use in the process, and on GPU 0 when no context was current
+/// (runtime/vx_declared_gpu.h).
+///
+/// The second number is the arch's device id, not always the GPU band: `nvptx64` sends 500 and
+/// `spirv64` sends [`SPIRV_DISPATCH_ID`] -- see [`DeviceTarget::device_dispatch_id`]. The CUDA
+/// library applies every pair it is given, so a SPIR-V topology has to carry an id CUDA reads as
+/// host memory.
 ///
 /// Only device 0 of a topology with `count:` is sent, because the memory of every device is on
-/// GPU 0. Code on a later device is E6042.
+/// device 0. Code on a later device is E6042.
 pub fn local_device_aliases<'a>(
     decls: impl Iterator<Item = (&'a crate::symbol::Symbol, &'a TopologyDescriptor)>,
 ) -> Vec<(i32, i32)> {
-    let gpu0 = topology_dispatch_id(&Topology::gpu(0));
     let mut out = Vec::new();
     for (name, desc) in decls {
-        if desc.arch.as_ref().map(|a| a.as_ref()) != Some("nvptx64") {
+        let arch = desc
+            .arch
+            .as_ref()
+            .and_then(|a| DeviceTarget::from_arch(a.as_ref()));
+        let Some(device) = arch.and_then(DeviceTarget::device_dispatch_id) else {
             continue;
-        }
+        };
         out.push((
             topology_dispatch_id(&Topology::Custom(name.clone(), None)),
-            gpu0,
+            device,
         ));
         if matches!(desc.default_space, MemorySpace::Custom(_)) {
-            out.push((memory_space_dispatch_id(&desc.default_space), gpu0));
+            out.push((memory_space_dispatch_id(&desc.default_space), device));
         }
     }
     out.sort_unstable();
@@ -671,6 +706,31 @@ pub enum DeviceTarget {
 }
 
 impl DeviceTarget {
+    /// The dispatch id of the device this target's memory is on, or `None` when placement on it
+    /// is not a device a program has to name to its backend.
+    ///
+    /// `nvptx64` is device 0 of the GPU band, the id a `Memory::GPU_HBM` transfer carries.
+    /// `spirv64` has a band of its own, [`SPIRV_DISPATCH_ID`], because the CUDA library applies
+    /// every pair the program sends it (`runtime/cuda_dispatch.cpp`): a SPIR-V topology aliased
+    /// to 500 would get `cudaMalloc` memory while its kernels ran on the host. `spirv64` is the
+    /// Intel Arc's machine file.
+    ///
+    /// `applegpu` answers `None`, because an Apple GPU shares the host's memory (`managed:
+    /// cached` in fleet/m4-uma.vx) and its tensors need no alias to be allocated somewhere else.
+    /// So does `appleane`, which sits beside it on the same memory. So does a target with no
+    /// device-image pipeline, whose kernels run on the host.
+    pub fn device_dispatch_id(self) -> Option<i32> {
+        match self {
+            DeviceTarget::Nvptx64 => Some(topology_dispatch_id(&Topology::gpu(0))),
+            DeviceTarget::Spirv64 => Some(SPIRV_DISPATCH_ID),
+            DeviceTarget::X86_64
+            | DeviceTarget::Aarch64
+            | DeviceTarget::AmdGcn
+            | DeviceTarget::AppleGpu
+            | DeviceTarget::AppleAne => None,
+        }
+    }
+
     /// The target an `arch:` declaration names, `None` for a name no target has: this compiler
     /// has no address-space numbering for such a name, and [`address_space_for_arch`] refuses
     /// it rather than answering with NVPTX's.
@@ -695,10 +755,10 @@ impl DeviceTarget {
             // spec: Metal Feature Set Tables: at most 1024 threads in a threadgroup, and a
             // SIMD-group of 32 threads on Apple GPUs.
             DeviceTarget::AppleGpu => Some((1024, 32)),
-            DeviceTarget::X86_64
-            | DeviceTarget::Aarch64
-            | DeviceTarget::AmdGcn
-            | DeviceTarget::Spirv64 => None,
+            // An Intel GPU has subgroups of 8, 16 or 32 lanes, and each SPIR-V kernel asks for
+            // 32 (`SubgroupSize 32`).
+            DeviceTarget::Spirv64 => Some((1024, 32)),
+            DeviceTarget::X86_64 | DeviceTarget::Aarch64 | DeviceTarget::AmdGcn => None,
             DeviceTarget::AppleAne => None,
         }
     }
@@ -718,6 +778,153 @@ impl DeviceTarget {
             | DeviceTarget::Spirv64
             | DeviceTarget::AppleAne => space.nvptx_addrspace(),
         }
+    }
+}
+
+/// The base codegen facts of a declared `arch:`: the LLVM triple, the data layout of
+/// the pinned LLVM (22.1.8) for that triple, the base features every program built for
+/// the arch needs, and the `-target-abi` to pass, if any.
+///
+/// Keyed on what a machine model declares rather than on a flag, so a module cannot
+/// carry a target that disagrees with the machine it was admitted against.
+/// `None` for an architecture Vx does not emit code for. That is a real answer rather
+/// than a gap: `applegpu` names hardware reached through CoreML behind the plugin ABI,
+/// and a machine dispatched to rather than compiled for has no triple to give. The
+/// caller refuses such an arch loudly instead of defaulting to the native one
+/// (docs/lang/hosts_and_machines.md).
+///
+/// The data layout strings are literals because the LLVM build is pinned; a test in
+/// this module pins them so a change is deliberate, and a test re-checks them
+/// against the pinned LLVM on every LLVM bump.
+pub fn base_for_arch(
+    arch: &str,
+) -> Option<(
+    &'static str,
+    &'static str,
+    &'static [&'static str],
+    Option<&'static str>,
+)> {
+    match arch {
+        "x86_64" | "x86-64" | "x86" => Some((
+            "x86_64-unknown-linux-gnu",
+            "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
+            &[],
+            None,
+        )),
+        "aarch64" | "arm64" => Some((
+            "aarch64-unknown-linux-gnu",
+            "e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32",
+            &[],
+            None,
+        )),
+        "riscv64" => Some((
+            "riscv64-unknown-linux-gnu",
+            "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128",
+            &["+m", "+a", "+f", "+d", "+c"],
+            Some("lp64d"),
+        )),
+        _ => None,
+    }
+}
+
+/// The codegen facts of the machine a program is built for, derived from what the
+/// `--host` file declares — not from the machine running vxc.
+///
+/// Keyed on what a machine model declares rather than on a flag, so a module cannot
+/// carry a target that disagrees with the machine it was admitted against.
+/// An `arch:` naming no machine Vx emits code for is a refusal in [`TargetSpec::from_declared`]
+/// — never a silent default downstream (docs/lang/hosts_and_machines.md).
+///
+/// `--host default` is not a `TargetSpec` at all: that path keeps today's native
+/// behavior (`llvm-config --host-target` and `-mcpu=native`), as it always has.
+#[derive(Debug)]
+pub struct TargetSpec {
+    /// The full LLVM triple, e.g. "riscv64-unknown-linux-gnu".
+    pub triple: &'static str,
+    /// The data layout of the pinned LLVM (22.1.8) for this triple. The tests in this
+    /// module pin the string of every arch, and a test re-checks each against the LLVM
+    /// being linked, so an LLVM bump cannot rot it silently.
+    pub data_layout: &'static str,
+    /// The `-mcpu` to pass, if any. `None` means the flag is omitted: LLVM's default
+    /// (generic) applies, which keeps a declared build reproducible. A CPU name from
+    /// the host file's `isa:` field lands here (for example `sifive-u74`).
+    /// `-mcpu=native` never comes from a declaration: the native path uses it alone.
+    pub cpu: Option<String>,
+    /// The `-mattr` value, base features merged with whatever the host file declares.
+    /// `None` means no `-mattr` at all — the behavior for declared x86_64/aarch64.
+    pub features: Option<String>,
+    /// The `-target-abi` to pass, if any. riscv64 always names `lp64d`: a weak CPU or
+    /// feature set can otherwise yield soft-float code that does not link with glibc.
+    pub abi: Option<&'static str>,
+}
+
+impl TargetSpec {
+    /// The base features joined with the declared ones, or `None` when there are none.
+    ///
+    /// A feature the user wrote bare becomes `+f`; one already carrying `+` goes
+    /// through unchanged. A negative goes through too, unless it names a base
+    /// feature of an arch that carries an ABI: there the refusal is the point.
+    fn merge_features(
+        base: &[&str],
+        declared: &[String],
+        abi: Option<&'static str>,
+    ) -> Result<Option<String>, String> {
+        let mut combined: Vec<String> = base.iter().map(|s| (*s).to_string()).collect();
+        for feat in declared {
+            // The base features are what the ABI presupposes: removing one changes the
+            // machine the ABI was written for, and LLVM would then silently ignore the
+            // ABI (`lp64d` without `+d`) and pass doubles in the wrong registers. A
+            // negative of a base feature is a different host file, not a tweak.
+            if let (Some(abi_name), Some(stripped)) = (abi, feat.strip_prefix('-')) {
+                // The base entries carry their `+`: "+d", not "d".
+                let negated = format!("+{stripped}");
+                if base.contains(&negated.as_str()) {
+                    return Err(format!(
+                        "`features:` refuses '{feat}': the declared host builds for the \
+                         {abi_name} ABI, which presupposes the base features {}; a machine \
+                         without {stripped} is not the host this file declares",
+                        base.join(","),
+                    ));
+                }
+            }
+            let normalized = if feat.starts_with('+') || feat.starts_with('-') {
+                feat.clone()
+            } else {
+                format!("+{feat}")
+            };
+            if !combined.contains(&normalized) {
+                combined.push(normalized);
+            }
+        }
+        Ok((!combined.is_empty()).then(|| combined.join(",")))
+    }
+
+    /// The spec of the machine a host file declares: its `arch:`, an optional `isa:`
+    /// (a CPU name, becoming `-mcpu`) and optional `features:` (becoming `-mattr`).
+    ///
+    /// riscv64 always carries the base `+m,+a,+f,+d,+c`: without them a weak feature
+    /// set gives soft-float code that does not link with glibc. The error for
+    /// an arch no target has is the emit-llvm refusal, word for word, so every action
+    /// that builds for a declared host refuses the same way.
+    pub fn from_declared(
+        arch: &str,
+        isa: Option<&str>,
+        features: &[String],
+    ) -> Result<TargetSpec, String> {
+        let Some((triple, data_layout, base_features, abi)) = base_for_arch(arch) else {
+            return Err(format!(
+                "no LLVM target for architecture '{arch}', declared by the host model. Vx \
+                 emits no code for it -- if the machine is reached through a plugin rather \
+                 than compiled for, it has no triple."
+            ));
+        };
+        Ok(TargetSpec {
+            triple,
+            data_layout,
+            cpu: isa.map(String::from),
+            features: Self::merge_features(base_features, features, abi)?,
+            abi,
+        })
     }
 }
 
@@ -868,6 +1075,7 @@ fn first_device_of(kind: &crate::syntax::TopologyKind) -> Topology {
     use crate::syntax::TopologyKind as K;
     let zero = || {
         Box::new(crate::syntax::Expr::Number(crate::syntax::NumberExpr {
+            written: None,
             value: "0".into(),
             ty: None,
             span: crate::syntax::Span::default(),
@@ -975,6 +1183,8 @@ pub(crate) fn builtin_descriptors() -> HashMap<crate::syntax::TopologyKind, Topo
             levels: None,
             offload,
             count: None,
+            isa: None,
+            features: None,
         }
     };
 
@@ -1010,6 +1220,27 @@ pub fn can_patch_builtin_dtypes(kind: &crate::syntax::TopologyKind) -> bool {
     } else {
         false
     }
+}
+
+/// The capacity in bytes of the shared memory of a GPU topology: the one memory it can see that
+/// is private to a part of the device (`scope: sm` or `cta`), when that memory has a `capacity:`
+/// and is not `overcommit`. The lowering refuses a kernel that needs more.
+pub fn shared_memory_capacity<'a>(
+    desc: &TopologyDescriptor,
+    memories: impl IntoIterator<Item = &'a crate::syntax::MemoryDecl>,
+) -> Option<u64> {
+    use crate::syntax::Scope;
+    let mut shared = memories.into_iter().filter(|m| {
+        matches!(m.scope, Some(Scope::Sm | Scope::Cta))
+            && desc
+                .visibility
+                .contains(&crate::syntax::MemorySpace::from_name(m.name.as_ref()))
+    });
+    let one = shared.next()?;
+    if shared.next().is_some() || one.overcommit {
+        return None;
+    }
+    one.capacity.map(|c| c.0)
 }
 
 /// The declared arch, chip, and offload for a topology.
@@ -1456,7 +1687,9 @@ impl TransferCostGraph {
     fn passed_by_value(ty: &Type) -> bool {
         match ty {
             Type::Scalar(_) | Type::Pointer(..) | Type::Simd(..) | Type::Function(..) => true,
-            Type::Verified(inner) => Self::passed_by_value(inner),
+            Type::Verified(inner) | Type::Distinct(inner) | Type::DisjointRanges(inner) => {
+                Self::passed_by_value(inner)
+            }
             _ => false,
         }
     }
@@ -1836,6 +2069,131 @@ mod tests {
         assert_eq!(builtin_kind_from_dispatch_id(800), None);
     }
 
+    /// Every arm of `base_for_arch` answers the triple and data layout checked against the
+    /// pinned LLVM (22.1.8) on this machine. This test pins the strings, so a change is a
+    /// deliberate edit rather than rot; a run that cross-checks them against the LLVM being
+    /// linked comes with #4308's toolchain plumbing.
+    #[test]
+    fn base_for_arch_matches_the_pinned_llvm() {
+        let (x86_triple, x86_layout, x86_features, x86_abi) =
+            base_for_arch("x86_64").expect("x86_64 is a supported arch");
+        assert_eq!(x86_triple, "x86_64-unknown-linux-gnu");
+        assert_eq!(
+            x86_layout,
+            "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+        );
+        assert!(x86_features.is_empty());
+        assert_eq!(x86_abi, None);
+
+        let (arm_triple, arm_layout, arm_features, arm_abi) =
+            base_for_arch("aarch64").expect("aarch64 is a supported arch");
+        assert_eq!(arm_triple, "aarch64-unknown-linux-gnu");
+        assert_eq!(
+            arm_layout,
+            "e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32"
+        );
+        assert!(arm_features.is_empty());
+        assert_eq!(arm_abi, None);
+    }
+
+    /// An `arch:` naming no machine Vx emits code for is `None`, which the caller turns
+    /// into a loud refusal -- never a panic and never a native default. `applegpu` is the
+    /// live example: real hardware, reached through a plugin, with no triple to give.
+    #[test]
+    fn base_for_arch_refuses_an_unknown_arch() {
+        assert_eq!(base_for_arch("applegpu"), None);
+    }
+
+    /// riscv64 always carries the base `+m,+a,+f,+d,+c`: a weak feature set gives
+    /// soft-float code that does not link with glibc. The declared features
+    /// ride along, deduplicated, and the ABI is `lp64d` without anyone asking.
+    #[test]
+    fn base_for_arch_answers_riscv64() {
+        let (triple, layout, features, abi) = base_for_arch("riscv64").expect("riscv64 arm");
+        assert_eq!(triple, "riscv64-unknown-linux-gnu");
+        assert_eq!(layout, "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128");
+        assert_eq!(features, &["+m", "+a", "+f", "+d", "+c"]);
+        assert_eq!(abi, Some("lp64d"));
+    }
+
+    /// A declared riscv64 host with no `isa:` and no `features:` carries the base
+    /// features and the ABI, and names no CPU: a generic build is a reproducible one,
+    /// and `-mcpu=native` belongs to the native path alone.
+    #[test]
+    fn from_declared_riscv64_without_isa_or_features() {
+        let spec = TargetSpec::from_declared("riscv64", None, &[]).expect("riscv64 is declared");
+        assert_eq!(spec.triple, "riscv64-unknown-linux-gnu");
+        assert_eq!(spec.cpu, None);
+        assert_eq!(spec.features.as_deref(), Some("+m,+a,+f,+d,+c"));
+        assert_eq!(spec.abi, Some("lp64d"));
+    }
+
+    /// `isa:` names the CPU (`sifive-u74` is a CPU name with a hyphen), and declared
+    /// features merge onto the base ones.
+    #[test]
+    fn from_declared_riscv64_with_isa_and_features() {
+        let spec = TargetSpec::from_declared(
+            "riscv64",
+            Some("sifive-u74"),
+            &["v".to_string(), "zfh".to_string(), "a".to_string()],
+        )
+        .expect("riscv64 is declared");
+        assert_eq!(spec.cpu.as_deref(), Some("sifive-u74"));
+        assert_eq!(spec.features.as_deref(), Some("+m,+a,+f,+d,+c,+v,+zfh"));
+    }
+
+    /// A negative of a base feature is a different machine, not a tweak: LLVM would
+    /// silently ignore the lp64d ABI it cannot honor and pass doubles in the wrong
+    /// registers. The refusal names the ABI, which is what presupposes the feature.
+    #[test]
+    fn from_declared_refuses_a_negative_base_feature() {
+        let err = TargetSpec::from_declared("riscv64", None, &["-d".to_string()])
+            .expect_err("-d is a base feature of riscv64");
+        assert!(err.contains("lp64d"), "{err}");
+        assert!(err.contains("'-d'"), "{err}");
+    }
+
+    /// A negative of an extension is a weaker machine of the same family, and stays
+    /// legal: RV64GC without V is a real one.
+    #[test]
+    fn from_declared_passes_a_negative_extension_through() {
+        let spec = TargetSpec::from_declared("riscv64", None, &["-v".to_string()])
+            .expect("-v is not a base feature of riscv64");
+        assert_eq!(spec.features.as_deref(), Some("+m,+a,+f,+d,+c,-v"));
+    }
+
+    /// x86_64 and aarch64 name no ABI, so their declared features carry no gate: a
+    /// negative goes through, as it always has.
+    #[test]
+    fn from_declared_passes_a_negative_on_an_arch_without_an_abi() {
+        let spec = TargetSpec::from_declared("x86_64", None, &["-avx512bf16".to_string()])
+            .expect("x86_64 has no ABI gate");
+        assert_eq!(spec.features.as_deref(), Some("-avx512bf16"));
+    }
+
+    /// Declared x86_64 and aarch64 carry nothing extra: no CPU, no features, no ABI,
+    /// which keeps `-mattr` out of the toolchain invocation entirely.
+    #[test]
+    fn from_declared_known_arches_carry_nothing_extra() {
+        for arch in ["x86_64", "aarch64"] {
+            let spec = TargetSpec::from_declared(arch, None, &[]).expect("known arch");
+            assert_eq!(spec.cpu, None);
+            assert_eq!(spec.features, None);
+            assert_eq!(spec.abi, None);
+        }
+    }
+
+    /// An arch no target has is the emit-llvm refusal, word for word, so every action
+    /// that builds for a declared host refuses the same way.
+    #[test]
+    fn from_declared_refuses_an_unknown_arch() {
+        let err = TargetSpec::from_declared("applegpu", None, &[]).expect_err("applegpu refuses");
+        assert!(
+            err.contains("no LLVM target for architecture 'applegpu'"),
+            "{err}"
+        );
+    }
+
     #[test]
     fn test_can_patch_builtin_dtypes() {
         use crate::syntax::TopologyKind::*;
@@ -1883,11 +2241,43 @@ mod tests {
             levels: None,
             offload: false,
             count: Some(2),
+            isa: None,
+            features: None,
         };
         let ids = declared_dispatch_ids(&name, Some(2));
         let gpu = |i| topology_dispatch_id(&Topology::gpu(i));
         let hbm = memory_space_dispatch_id(&MemorySpace::Custom("HBM".into()));
         let mut want = vec![(ids[0], gpu(0)), (hbm, gpu(0))];
+        want.sort_unstable();
+        assert_eq!(local_device_aliases(std::iter::once((&name, &desc))), want);
+    }
+
+    /// A declared SPIR-V topology, and the space it declares as its own, both stand for the SPIR-V
+    /// device: 1000, not the NVIDIA GPU band's 500. The CUDA library applies every pair it is
+    /// given, so 500 here would put this topology's tensors in `cudaMalloc` memory while its
+    /// kernels ran on the host.
+    #[test]
+    fn a_declared_spirv64_topology_and_its_memory_are_the_spirv_device() {
+        let name = crate::symbol::Symbol::from("Dev");
+        let desc = TopologyDescriptor {
+            default_space: MemorySpace::Custom("HBM".into()),
+            visibility: vec![MemorySpace::Custom("HBM".into())],
+            transfers: Vec::new(),
+            arch: Some("spirv64".into()),
+            dtypes: None,
+            chip: None,
+            levels: None,
+            offload: false,
+            count: Some(2),
+            isa: None,
+            features: None,
+        };
+        // `VX_TOPO_SPIRV_BASE` in include/vx_hardware_runtime.h, pinned here so moving this device
+        // is a decision rather than a side effect of the NUMA band moving.
+        let spirv = 1000;
+        let id = declared_dispatch_ids(&name, Some(2))[0];
+        let hbm = memory_space_dispatch_id(&MemorySpace::Custom("HBM".into()));
+        let mut want = vec![(id, spirv), (hbm, spirv)];
         want.sort_unstable();
         assert_eq!(local_device_aliases(std::iter::once((&name, &desc))), want);
     }
@@ -2344,6 +2734,8 @@ mod tests {
             levels: None,
             offload: false,
             count: None,
+            isa: None,
+            features: None,
         };
         let mut g = TransferCostGraph::default();
         g.apply_descriptor_edges(&desc);
@@ -2381,6 +2773,8 @@ mod tests {
             levels: None,
             offload: false,
             count: None,
+            isa: None,
+            features: None,
         };
         let mut g = TransferCostGraph::default();
         g.apply_descriptor_edges(&desc);
@@ -2423,6 +2817,8 @@ mod tests {
             levels: None,
             offload: false,
             count: None,
+            isa: None,
+            features: None,
         };
         let mut g = TransferCostGraph::default();
         g.apply_descriptor_edges(&desc);
@@ -2676,6 +3072,8 @@ mod tests {
                 levels: None,
                 offload: false,
                 count: None,
+                isa: None,
+                features: None,
             },
             place: Default::default(),
         }
@@ -2762,6 +3160,8 @@ mod tests {
             levels: None,
             offload: false,
             count: None,
+            isa: None,
+            features: None,
         };
         graph.apply_descriptor_edges(&desc);
         graph.precompute_costs();
@@ -2797,6 +3197,8 @@ mod tests {
             levels: None,
             offload: false,
             count: None,
+            isa: None,
+            features: None,
         };
         graph.apply_descriptor_edges(&desc);
         graph.precompute_costs();
@@ -2820,6 +3222,8 @@ mod tests {
             levels: None,
             offload: false,
             count: None,
+            isa: None,
+            features: None,
         };
         assert!(
             descriptor_coherence(&bad, &graph).contains(&CoherenceIssue::MemoryUnreachableFromHost)
@@ -2836,6 +3240,8 @@ mod tests {
             levels: None,
             offload: false,
             count: None,
+            isa: None,
+            features: None,
         };
         assert!(descriptor_coherence(&bad2, &graph).contains(&CoherenceIssue::DefaultNotVisible));
 
@@ -2850,6 +3256,8 @@ mod tests {
             levels: None,
             offload: false,
             count: None,
+            isa: None,
+            features: None,
         };
         assert!(descriptor_coherence(&good, &graph).is_empty());
     }
@@ -2957,6 +3365,8 @@ mod tests {
                     levels: None,
                     offload: false,
                     count: None,
+                    isa: None,
+                    features: None,
                 },
             );
         }
@@ -2990,6 +3400,8 @@ mod tests {
                 levels: None,
                 offload: false,
                 count: None,
+                isa: None,
+                features: None,
             },
         };
 

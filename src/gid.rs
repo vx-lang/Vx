@@ -325,11 +325,15 @@ impl TypeId {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+/// Which files can call a function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Visibility {
+    /// No `pub`: only the file that declares it.
     Private,
-    CratePublic,
-    FullyPublic,
+    /// `pkg`: any file of the same package.
+    Package,
+    /// `pub`: any file.
+    Public,
 }
 
 impl TypeId {
@@ -339,8 +343,8 @@ impl TypeId {
         let vis_bits = (self.words[3] & VISIBILITY_MASK) >> 60;
         match vis_bits {
             0 => Visibility::Private,
-            1 => Visibility::CratePublic,
-            2 => Visibility::FullyPublic,
+            1 => Visibility::Package,
+            2 => Visibility::Public,
             _ => {
                 #[cfg(debug_assertions)]
                 panic!("Invalid visibility bits: {:b}", vis_bits);
@@ -376,8 +380,8 @@ impl TypeId {
         self.words[3] &= !VISIBILITY_MASK;
         let vis_bits = match vis {
             Visibility::Private => 0,
-            Visibility::CratePublic => 1,
-            Visibility::FullyPublic => 2,
+            Visibility::Package => 1,
+            Visibility::Public => 2,
         };
         self.words[3] |= vis_bits << 60;
     }
@@ -399,17 +403,26 @@ pub fn serialize_metadata_symbols<W: std::io::Write>(
 }
 
 /// Instantly maps a byte array back into a slice of `TypeId`s without allocating
-/// new memory or chasing pointers.
-pub fn deserialize_metadata_symbols(bytes: &[u8]) -> (&[TypeId], &[u8]) {
-    let (len_bytes, remaining) = bytes.split_at(8);
-    let len = u64::from_le_bytes(len_bytes.try_into().unwrap()) as usize;
-
-    let byte_len = len * std::mem::size_of::<TypeId>();
+/// new memory or chasing pointers. The bytes come from a file, so a short file is an error.
+pub fn deserialize_metadata_symbols(bytes: &[u8]) -> Result<(&[TypeId], &[u8]), String> {
+    let Some((len_bytes, remaining)) = bytes.split_first_chunk::<8>() else {
+        return Err(format!(
+            "the file has {} bytes, and its header alone needs 8",
+            bytes.len()
+        ));
+    };
+    let len = u64::from_le_bytes(*len_bytes);
+    let byte_len = usize::try_from(len)
+        .ok()
+        .and_then(|n| n.checked_mul(std::mem::size_of::<TypeId>()))
+        .filter(|&n| n <= remaining.len())
+        .ok_or_else(|| format!("the file is too short for the {len} types that it counts"))?;
     let (dict_bytes, rest) = remaining.split_at(byte_len);
 
     // Cast raw file bytes straight into a Rust slice with zero overhead
-    let types: &[TypeId] = bytemuck::cast_slice(dict_bytes);
-    (types, rest)
+    let types: &[TypeId] = bytemuck::try_cast_slice(dict_bytes)
+        .map_err(|e| format!("the types of the file cannot be read in place: {e}"))?;
+    Ok((types, rest))
 }
 
 #[cfg(test)]
@@ -503,11 +516,11 @@ mod tests {
         let mut tid = TypeId::new(0, 0, 0, 0);
         assert_eq!(tid.visibility(), Visibility::Private);
 
-        tid.with_visibility(Visibility::CratePublic);
-        assert_eq!(tid.visibility(), Visibility::CratePublic);
+        tid.with_visibility(Visibility::Package);
+        assert_eq!(tid.visibility(), Visibility::Package);
 
-        tid.with_visibility(Visibility::FullyPublic);
-        assert_eq!(tid.visibility(), Visibility::FullyPublic);
+        tid.with_visibility(Visibility::Public);
+        assert_eq!(tid.visibility(), Visibility::Public);
     }
 
     #[test]
@@ -649,7 +662,7 @@ mod tests {
         let mut t1 = TypeId::new(1, 2, 3, 0);
         t1.with_flags(TYPE_IS_POD);
         let mut t2 = TypeId::new(4, 5, 6, 0);
-        t2.with_visibility(Visibility::FullyPublic);
+        t2.with_visibility(Visibility::Public);
 
         let dict = vec![t1, t2];
         let mut buffer = Vec::new();
@@ -658,7 +671,7 @@ mod tests {
         // The length header is 8 bytes, plus 2 TypeIds (32 bytes each) = 72 bytes total.
         assert_eq!(buffer.len(), 72);
 
-        let (deserialized, remaining) = deserialize_metadata_symbols(&buffer);
+        let (deserialized, remaining) = deserialize_metadata_symbols(&buffer).unwrap();
         assert_eq!(remaining.len(), 0);
         assert_eq!(deserialized.len(), 2);
 
@@ -666,7 +679,7 @@ mod tests {
         assert!(deserialized[0].is_trivially_copyable());
 
         assert_eq!(deserialized[1], t2);
-        assert_eq!(deserialized[1].visibility(), Visibility::FullyPublic);
+        assert_eq!(deserialized[1].visibility(), Visibility::Public);
     }
 
     /// The slot-0 return-provenance code round-trips through set/extract for every legal value (#265).

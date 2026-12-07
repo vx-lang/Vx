@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// Hints to the optimizer.
+// Hints to the optimizer and to the CPU.
 //
 // Not here yet: `black_box` needs an opaque operation over any type, which `mlir!` cannot
 // name for a type parameter; `spin_loop` is `pause` on x86 and `yield` on ARM, and `core`
@@ -13,21 +13,30 @@
 
 /// Tells the optimizer that `cond` is true, so it may drop checks that follow from it.
 /// Nothing checks it: if `cond` is false, the program's behaviour is undefined.
-unsafe fn assert_unchecked(cond : bool) -> void {
+pub unsafe fn assert_unchecked(cond : bool) -> void {
   let _kept : bool = mlir!( inputs : (%c = cond : i1), returns : bool, dialects : ["llvm"]) {
     llvm.intr.assume %c : i1
     macro.yield %c : i1
   };
 }
 
+/// Asks the CPU to load the memory at `p` into its caches, because the program reads it soon.
+/// It changes no value, and a pointer that is not valid does no harm.
+pub fn prefetch_read<T>(p : *const T) -> void {
+  let _kept : *const T = unsafe { mlir!( inputs : (%p = p : !llvm.ptr), returns : *const T, dialects : ["llvm"]) {
+      "llvm.intr.prefetch"(%p) <{cache = 1 : i32, hint = 3 : i32, rw = 0 : i32}> : (!llvm.ptr) -> ()
+      macro.yield %p : !llvm.ptr
+    } };
+}
+
 /// Returns `value` unchanged, marking a value that should not be ignored.
-fn must_use<T>(value : T) -> T {
+pub fn must_use<T>(value : T) -> T {
   return value;
 }
 
 /// `true_val` if `condition` holds, otherwise `false_val`. Both are already computed, so
 /// the answer can be a select rather than a branch the processor must predict.
-fn select_unpredictable<T>(condition : bool, true_val : T, false_val : T) -> T {
+pub fn select_unpredictable<T>(condition : bool, true_val : T, false_val : T) -> T {
   if condition {
     return true_val;
   }

@@ -16,21 +16,42 @@ use crate::syntax::stmt::Statement;
 use crate::syntax::{Expr, Span};
 use std::collections::HashSet;
 
-/// Whether `s` holds an `across` loop, a lane reduction, a lane copy or a lane matmul at any
-/// depth. Every lane of the block or the subgroup must get to each of them.
+/// The `mlir!` block with `threads : N` that `s` is, as `let x = mlir!(..)` or a statement of its
+/// own, alone or in an `unsafe` block. Every thread of the threadgroup runs it.
+pub(crate) fn threadgroup_block(s: &Statement) -> Option<&crate::syntax::expr::InlineMlirExpr> {
+    let e = match s {
+        Statement::LetDecl(l) => &l.expr,
+        Statement::ExprStmt(e) => &e.expr,
+        _ => return None,
+    };
+    match e {
+        Expr::InlineMlir(m) if m.threads.is_some() => Some(m),
+        Expr::UnsafeBlock(b) => match (b.stmts.as_slice(), b.ret.as_deref()) {
+            ([], Some(Expr::InlineMlir(m))) if m.threads.is_some() => Some(m),
+            ([only], None) => threadgroup_block(only),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether `s` holds an `across` loop, a lane reduction, a lane copy, a lane matmul or an `mlir!`
+/// block with `threads` at any depth. Every lane of the block or the subgroup must get to each of
+/// them.
 pub(crate) fn holds_across(s: &Statement) -> bool {
     use crate::hir::check::lanes;
     let mut found = false;
     visit_stmts(std::slice::from_ref(s), &mut |s| {
-        found |= match s {
-            Statement::ForLoop(f) => f.across.is_some(),
-            Statement::LetDecl(l) => lanes::bare_lanes_call(&l.expr).is_some(),
-            Statement::ExprStmt(e) => lanes::bare_lane_statement(&e.expr).is_some(),
-            Statement::Assign(a) => {
-                lanes::lane_matmul(a).is_some() || lanes::next_copy(a).is_some()
-            }
-            _ => false,
-        };
+        found |= threadgroup_block(s).is_some()
+            || match s {
+                Statement::ForLoop(f) => f.across.is_some(),
+                Statement::LetDecl(l) => lanes::bare_lanes_call(&l.expr).is_some(),
+                Statement::ExprStmt(e) => lanes::bare_lane_statement(&e.expr).is_some(),
+                Statement::Assign(a) => {
+                    lanes::lane_matmul(a).is_some() || lanes::next_copy(a).is_some()
+                }
+                _ => false,
+            };
     });
     found
 }
@@ -44,33 +65,49 @@ pub(crate) fn visit_stmts(stmts: &[Statement], f: &mut dyn FnMut(&Statement)) {
             Statement::Loop(l) => visit_stmts(&l.body, f),
             _ => {}
         }
-        for b in &expr_blocks(s) {
+        for b in expr_blocks(s) {
             visit_stmts(b, f);
         }
     }
 }
 
-/// The blocks of the `if`, `match` and `unsafe` expressions in `s`, a `let` or an expression
-/// statement, at any depth.
-fn expr_blocks(s: &Statement) -> Vec<Vec<Statement>> {
-    let mut blocks: Vec<Vec<Statement>> = Vec::new();
-    let mut each = |e: &Expr| match e {
-        Expr::If(i) => {
-            blocks.push(i.then_block.clone());
-            if let Some(b) = &i.else_block {
-                blocks.push(b.clone());
-            }
-        }
-        Expr::Match(m) => m.arms.iter().for_each(|a| blocks.push(a.body.clone())),
-        Expr::UnsafeBlock(b) => blocks.push(b.stmts.clone()),
-        _ => {}
-    };
+/// The blocks of the outermost `if`, `match` and `unsafe` expressions in `s`, a `let` or an
+/// expression statement. A walk of each block finds the blocks inside it.
+fn expr_blocks(s: &Statement) -> Vec<&[Statement]> {
+    let mut blocks = Vec::new();
     match s {
-        Statement::LetDecl(l) => crate::syntax::visit_expr(&l.expr, &mut each),
-        Statement::ExprStmt(e) => crate::syntax::visit_expr(&e.expr, &mut each),
+        Statement::LetDecl(l) => outer_blocks(&l.expr, &mut blocks),
+        Statement::ExprStmt(e) => outer_blocks(&e.expr, &mut blocks),
         _ => {}
     }
     blocks
+}
+
+/// Adds the blocks of the outermost `if`, `match` and `unsafe` expressions in `e` to `blocks`.
+/// The condition of an `if`, the value that a `match` tests and the last value of an `unsafe` block
+/// are not statements of a block, so the walk looks for blocks in them too.
+fn outer_blocks<'a>(e: &'a Expr, blocks: &mut Vec<&'a [Statement]>) {
+    crate::syntax::visit_expr_pruned(e, &mut |e| match e {
+        Expr::If(i) => {
+            outer_blocks(&i.cond, blocks);
+            blocks.push(&i.then_block);
+            blocks.extend(i.else_block.as_deref());
+            false
+        }
+        Expr::Match(m) => {
+            outer_blocks(&m.expr, blocks);
+            blocks.extend(m.arms.iter().map(|a| a.body.as_slice()));
+            false
+        }
+        Expr::UnsafeBlock(b) => {
+            blocks.push(&b.stmts);
+            if let Some(r) = &b.ret {
+                outer_blocks(r, blocks);
+            }
+            false
+        }
+        _ => true,
+    });
 }
 
 /// Every expression in `stmts`, at any depth.
@@ -168,14 +205,13 @@ pub(crate) struct Stretch {
     pub assigned: HashSet<String>,
 }
 
-pub(crate) fn stretch(stmts: &[&Statement]) -> Stretch {
-    let owned: Vec<Statement> = stmts.iter().map(|s| (*s).clone()).collect();
+pub(crate) fn stretch(stmts: &[Statement]) -> Stretch {
     let mut declared = HashSet::new();
     let mut values = HashSet::new();
     let mut tensors = HashSet::new();
     let mut writes = false;
     let mut assigned = HashSet::new();
-    visit_stmts(&owned, &mut |s| match s {
+    visit_stmts(stmts, &mut |s| match s {
         Statement::LetDecl(l) => {
             let name = l.name.as_ref().to_string();
             match crate::syntax::bare_unsafe_value(&l.expr) {
@@ -208,7 +244,7 @@ pub(crate) fn stretch(stmts: &[&Statement]) -> Stretch {
     values.retain(|v| top.contains(v));
     writes |= assigned.iter().any(|a| !declared.contains(a));
     // A call that is not pure, a print or an `mlir!` block may write, so lane 0 runs it once.
-    visit_all_exprs(&owned, &mut |e| match e {
+    visit_all_exprs(stmts, &mut |e| match e {
         Expr::FunctionCall(fc) => {
             writes |= !crate::hir::check::parallel::parallel_pure_call(&fc.name)
                 && !is_tensor_alloc_call(fc)
@@ -233,8 +269,7 @@ pub(crate) fn stretch(stmts: &[&Statement]) -> Stretch {
 /// `lane0`, which only lane 0 has. Then `lane0` gains the names that the stretch sets. When every
 /// lane runs it, each name that it declares is a new value, which every lane has.
 pub(crate) fn runs_on_lane0(part: &[Statement], lane0: &mut HashSet<String>) -> bool {
-    let refs: Vec<&Statement> = part.iter().collect();
-    let st = stretch(&refs);
+    let st = stretch(part);
     let on_lane0 = st.writes || reads_any(part, lane0).is_some();
     if on_lane0 {
         lane0.extend(st.values);
@@ -243,6 +278,29 @@ pub(crate) fn runs_on_lane0(part: &[Statement], lane0: &mut HashSet<String>) -> 
         lane0.retain(|n| !st.values.contains(n));
     }
     on_lane0
+}
+
+/// Where the stretch of `stmts` that starts at `start` ends: before the next statement that holds
+/// an `across` loop. The `let`s at the start of a stretch that are not `mut`, write nothing and
+/// read no name in `lane0` make a stretch of their own. So every lane has their values, even when
+/// the code after them writes memory and runs on lane 0.
+pub(crate) fn stretch_end(stmts: &[Statement], start: usize, lane0: &HashSet<String>) -> usize {
+    let every_lane = |s: &Statement| {
+        matches!(s, Statement::LetDecl(l) if !l.is_mut)
+            && !holds_across(s)
+            && !runs_on_lane0(std::slice::from_ref(s), &mut lane0.clone())
+    };
+    let mut i = start;
+    while i < stmts.len() && every_lane(&stmts[i]) {
+        i += 1;
+    }
+    if i > start {
+        return i;
+    }
+    while i < stmts.len() && !holds_across(&stmts[i]) {
+        i += 1;
+    }
+    i
 }
 
 /// The names that only lane 0 has after `stmts` in the code of a level, which start as `lane0`.
@@ -255,9 +313,7 @@ fn lane0_after(stmts: &[Statement], lane0: &mut HashSet<String>) {
             continue;
         }
         let start = i;
-        while i < stmts.len() && !holds_across(&stmts[i]) {
-            i += 1;
-        }
+        i = stretch_end(stmts, start, lane0);
         runs_on_lane0(&stmts[start..i], lane0);
     }
 }
@@ -270,10 +326,9 @@ pub(crate) fn lane0_after_holder(s: &Statement, lane0: &mut HashSet<String>) {
         Statement::ForLoop(f) => *lane0 = lane0_in_loop(&f.body, lane0),
         Statement::Loop(l) => *lane0 = lane0_in_loop(&l.body, lane0),
         _ => {
-            // Any one of the blocks may run. `expr_blocks` also gives each block inside another
-            // one, and its walk from `before` can only add names.
+            // Any one of the blocks may run.
             let before = lane0.clone();
-            for b in &expr_blocks(s) {
+            for b in expr_blocks(s) {
                 let mut after = before.clone();
                 lane0_after(b, &mut after);
                 lane0.extend(after);

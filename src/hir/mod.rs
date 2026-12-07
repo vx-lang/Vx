@@ -19,15 +19,20 @@ mod comptime_interpreter;
 pub mod decl_check;
 pub mod env;
 pub mod expr;
+pub mod farkas;
 pub mod flatten;
 pub mod frees;
+pub mod lrat;
 pub mod memory;
 pub mod places;
 pub mod provenance;
 pub mod prover;
+pub mod purity;
 pub mod seam;
+pub mod smt_check;
 pub mod solver;
 pub mod stmt;
+pub mod vx_solver;
 
 pub use env::*;
 #[cfg(test)]
@@ -888,6 +893,7 @@ fn f(a: Tensor<i32, [?, ?]>) -> Pinned<Tensor<i32, [?, ?]>, Topology::NPU[0]> {
                     returns: None,
                     dialects: vec![],
                     ensures: vec![],
+                    threads: None,
                     block_str: String::new(),
                     span,
                 }),
@@ -900,6 +906,7 @@ fn f(a: Tensor<i32, [?, ?]>) -> Pinned<Tensor<i32, [?, ?]>, Topology::NPU[0]> {
                     returns: None,
                     dialects: vec![],
                     ensures: vec![],
+                    threads: None,
                     block_str: String::new(),
                     span,
                 }),

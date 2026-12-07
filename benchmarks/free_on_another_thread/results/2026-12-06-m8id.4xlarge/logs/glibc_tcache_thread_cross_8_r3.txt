@@ -1,0 +1,1 @@
+mode=cross tasks=8 messages=960000 nodes=64 seconds=3.554269636 messages_per_second=270097.6848454274

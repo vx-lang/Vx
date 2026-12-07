@@ -14,94 +14,53 @@
 //===----------------------------------------------------------------------===//
 use std::fs::File;
 use std::io::Write;
-use std::process::Command;
+use std::path::Path;
+use std::process::{Command, Stdio};
 
-/// Where `libvx_std_core` sits for the profile this compiler was built with.
+/// The arch and the OS of a triple, as the comparison of a declared target with the
+/// machine running vxc sees them.
 ///
-/// Its absence is worth its own message: `cargo test` never emits the shared library, because a
-/// dependency edge only asks for an rlib, so a checkout that has only been tested reaches the
-/// An MLIR execution engine that emits an object file, holding its own handle.
-///
-/// Not `melior::ExecutionEngine`, because of how MLIR's C API reads the library list.
-/// `mlirExecutionEngineCreate` takes an `MlirStringRef` per shared library, but builds its
-/// `StringRef` from the pointer alone -- `libPaths.push_back(sharedLibPaths[i].data)` -- so it
-/// calls `strlen` and throws away the length it was handed. A Rust `&str` is not NUL-terminated,
-/// so every path ran off its end into whatever heap bytes followed it, giving
-/// `libmlir_runner_utils.so\xfc\x7f` and a different overrun on each run. Every library then
-/// failed to load, the module could not be materialized, and `emit-obj` wrote nothing.
-///
-/// `CString` is correct whichever the C++ side reads, which matters because it reads the pointer
-/// today and the fix upstream would make it read the length.
-pub struct ObjectEmitter {
-    raw: mlir_sys::MlirExecutionEngine,
+/// `arm64` and `aarch64` name one machine, and an OS is what its spelling begins
+/// with: `darwin` covers `darwin27` and `macosx`, `linux` covers `linux-gnu`.
+fn triple_arch_and_os(triple: &str) -> (&str, &str) {
+    let mut parts = triple.split('-');
+    let arch = parts.next().unwrap_or("");
+    let arch = if arch == "arm64" { "aarch64" } else { arch };
+    // The OS is the third component, after the arch and the vendor.
+    let os = parts.nth(1).unwrap_or("");
+    let os = if os.starts_with("darwin") || os.starts_with("macosx") {
+        "darwin"
+    } else if os.starts_with("linux") {
+        "linux"
+    } else {
+        os
+    };
+    (arch, os)
 }
 
-impl ObjectEmitter {
-    /// Build an engine over `module`, loading the runtime libraries `shared_library_paths` resolves.
-    pub fn new(module: &melior::ir::Module, opt_level: usize) -> Result<Self, String> {
-        let paths = shared_library_paths()?;
-        let owned: Vec<std::ffi::CString> = paths
-            .iter()
-            .map(|p| std::ffi::CString::new(p.as_str()))
-            .collect::<Result<_, _>>()
-            .map_err(|e| format!("a shared-library path contains an interior NUL byte: {e}"))?;
-        let refs: Vec<mlir_sys::MlirStringRef> = owned
-            .iter()
-            .map(|c| mlir_sys::MlirStringRef {
-                data: c.as_ptr(),
-                length: c.as_bytes().len(),
-            })
-            .collect();
-
-        // SAFETY: `owned` backs every pointer in `refs`, and both outlive the call below.
-        let raw = unsafe {
-            mlir_sys::mlirExecutionEngineCreate(
-                module.to_raw(),
-                opt_level as i32,
-                refs.len() as i32,
-                refs.as_ptr(),
-                true,
-                true,
-            )
-        };
-
-        // A null handle is how MLIR reports that it could not build an engine. melior does not
-        // check, which is how a module the verifier rejected became a SIGSEGV instead of a
-        // diagnostic.
-        if raw.ptr.is_null() {
-            return Err(
-                "could not create an MLIR execution engine for this module; \
-                 the diagnostics above say why"
-                    .to_string(),
-            );
-        }
-        Ok(Self { raw })
-    }
-
-    /// Write the compiled module to `path`.
-    pub fn dump_to_object_file(&self, path: &str) -> Result<(), String> {
-        let name = std::ffi::CString::new(path)
-            .map_err(|e| format!("output path contains an interior NUL byte: {e}"))?;
-        // SAFETY: `name` outlives the call. This entry point does honour the length.
-        unsafe {
-            mlir_sys::mlirExecutionEngineDumpToObjectFile(
-                self.raw,
-                mlir_sys::MlirStringRef {
-                    data: name.as_ptr(),
-                    length: name.as_bytes().len(),
-                },
-            )
-        }
-        Ok(())
-    }
+/// The command `VX_RUN_WITH` names, as words: its program, then its arguments.
+///
+/// `VX_RUN_WITH="qemu-riscv64 -L /usr/riscv64-linux-gnu"` runs a program through
+/// QEMU's RISC-V user mode with the glibc sysroot of the cross toolchain. The
+/// command runs the compiled program as its argument, so wrappers such as
+/// `valgrind`, `env`, or a logger work the same way.
+///
+/// Split on whitespace, with no quoting and no shell words: a path with a space
+/// names itself through a wrapper script. `None` when the variable is unset or
+/// blank, which runs the program directly, as before.
+fn parse_run_with(value: &str) -> Option<Vec<String>> {
+    let words: Vec<String> = value.split_whitespace().map(str::to_string).collect();
+    (!words.is_empty()).then_some(words)
 }
 
-impl Drop for ObjectEmitter {
-    fn drop(&mut self) {
-        // SAFETY: `self.raw` was returned non-null by `mlirExecutionEngineCreate` and is destroyed
-        // exactly once.
-        unsafe { mlir_sys::mlirExecutionEngineDestroy(self.raw) }
-    }
+fn run_with_command() -> Result<Option<Vec<String>>, String> {
+    let Some(value) = std::env::var_os("VX_RUN_WITH") else {
+        return Ok(None);
+    };
+    let value = value
+        .into_string()
+        .map_err(|value| format!("VX_RUN_WITH is not valid UTF-8: {value:?}"))?;
+    Ok(parse_run_with(&value))
 }
 
 /// The target triple of the machine running the compiler, from `llvm-config --host-target`.
@@ -117,6 +76,90 @@ fn host_target_triple() -> Result<String, String> {
         return Err(format!("{llvm_config_path} --host-target gave no triple"));
     }
     Ok(triple)
+}
+
+/// Refuse a declared target whose machine this one cannot build for.
+///
+/// The arch and the OS both decide, as `triple_arch_and_os` reads them: an Apple
+/// Silicon Mac and a declared aarch64 Linux host share an arch under two spellings,
+/// but they name an OS the Mac does not run. `None` is the native path, which has
+/// nothing to refuse.
+fn refuse_foreign_target(target: Option<&crate::arch::TargetSpec>) -> Result<(), String> {
+    let Some(spec) = target else {
+        return Ok(());
+    };
+    let native = host_target_triple()?;
+    let (declared_arch, declared_os) = triple_arch_and_os(spec.triple);
+    let (native_arch, native_os) = triple_arch_and_os(&native);
+    if declared_arch == native_arch && declared_os == native_os {
+        return Ok(());
+    }
+    Err(format!(
+        "the host file declares a machine for '{}', but vxc runs on '{}'. Vx cannot \
+         build a program for another machine yet: it cannot link one for a different \
+         system, or run one under an emulator. Name a host file that describes this \
+         machine, or omit --host.",
+        spec.triple, native
+    ))
+}
+
+/// Ask `llc` which CPUs it knows for `triple`, and refuse `cpu` if it is not one.
+///
+/// `llc` takes a CPU name as `-mcpu`, but a profile such as `rva23u64` is not a CPU.
+/// Checking the list before the compile gives a clear error instead of `llc`'s
+/// "not a recognized processor" warning and a later failure.
+fn ensure_llc_knows_cpu(llc_path: &str, triple: &str, cpu: &str) -> Result<(), String> {
+    let out = Command::new(llc_path)
+        .arg(format!("-mtriple={triple}"))
+        .arg("-mcpu=help")
+        .output()
+        .map_err(|e| format!("could not ask '{llc_path}' which CPUs it knows: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "'{llc_path} -mtriple={triple} -mcpu=help' failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut known: Vec<&str> = Vec::new();
+    let mut in_cpu_section = false;
+    for line in text.lines() {
+        if line.starts_with("Available CPUs for this target:") {
+            in_cpu_section = true;
+            continue;
+        }
+        if line.starts_with("Available features for this target:") {
+            break;
+        }
+        if !in_cpu_section {
+            continue;
+        }
+        if let Some(name) = line.split_whitespace().next() {
+            known.push(name);
+        }
+    }
+    if known.contains(&cpu) {
+        return Ok(());
+    }
+    let examples: Vec<String> = known
+        .iter()
+        .filter(|name| name.contains('-'))
+        .take(3)
+        .map(|name| format!("'{name}'"))
+        .collect();
+    let examples = if examples.is_empty() {
+        String::new()
+    } else {
+        format!(" The CPUs it knows include {}.", examples.join(", "))
+    };
+    Err(format!(
+        "the host file names the CPU '{cpu}', but llc does not know it for '{triple}'.{examples} \
+         If '{cpu}' is a profile, write its extensions in `features:` instead."
+    ))
 }
 
 /// The oldest macOS that an object needs, as `LC_BUILD_VERSION` writes it: the major version in
@@ -449,10 +492,11 @@ pub struct ProgramOutput {
 /// Run a program and return its streams concatenated, stdout first.
 ///
 /// Kept for callers that only want "what did it print" and do not care which stream it came from,
-/// notably the fixture harnesses whose EXPECT lines match against either.
+/// notably the fixture harnesses whose EXPECT lines match against either. The program reads its
+/// standard input from `/dev/null`, so a test never waits for input.
 pub fn execute_mlir(
     mlir_src: &str,
-    program_args: Vec<String>,
+    program_args: Vec<std::ffi::OsString>,
     opt_level: u8,
     disable_llvm_optimizations: bool,
 ) -> Result<String, String> {
@@ -462,6 +506,8 @@ pub fn execute_mlir(
         opt_level,
         disable_llvm_optimizations,
         false,
+        Stdio::null(),
+        None,
     )?;
     Ok(format!("{}{}", out.stdout, out.stderr))
 }
@@ -474,8 +520,12 @@ fn mark_for_thread_sanitizer(llvmir: &[u8]) -> Vec<u8> {
     for line in text.lines() {
         match line.strip_suffix(" {") {
             Some(head) if line.starts_with("define ") => {
-                out.push_str(head);
-                out.push_str(" sanitize_thread {");
+                // An attribute comes before the debug information of the function.
+                let (attributes, debug) = head.split_at(head.find(" !dbg ").unwrap_or(head.len()));
+                out.push_str(attributes);
+                out.push_str(" sanitize_thread");
+                out.push_str(debug);
+                out.push_str(" {");
             }
             _ => out.push_str(line),
         }
@@ -494,6 +544,38 @@ pub fn compile_mlir_to_object(
     opt_level: u8,
     disable_llvm_optimizations: bool,
     thread_sanitizer: bool,
+    target: Option<&crate::arch::TargetSpec>,
+) -> Result<String, String> {
+    compile_mlir_to_object_with_codegen_level(
+        mlir_src,
+        temp_dir,
+        opt_level,
+        None,
+        disable_llvm_optimizations,
+        thread_sanitizer,
+        true,
+        target,
+    )
+}
+
+/// As `compile_mlir_to_object`, with `llc` at `codegen_level` when it is given, and at
+/// `opt_level` when it is not. With `progress`, it prints a `[JIT]` line before each step.
+///
+/// `target` is the machine a host file declares. `None` is `--host default`: the
+/// object is built for the machine running vxc, the way it always was, from
+/// `llvm-config --host-target` and `-mcpu=native`. A declared target replaces both:
+/// the triple, the CPU, the features and the ABI all come from the declaration, and
+/// the machine running vxc is not consulted.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_mlir_to_object_with_codegen_level(
+    mlir_src: &str,
+    temp_dir: &std::path::Path,
+    opt_level: u8,
+    codegen_level: Option<u8>,
+    disable_llvm_optimizations: bool,
+    thread_sanitizer: bool,
+    progress: bool,
+    target: Option<&crate::arch::TargetSpec>,
 ) -> Result<String, String> {
     let temp_mlir = temp_dir.join("input.mlir").to_string_lossy().into_owned();
     let temp_ll = temp_dir.join("input.ll").to_string_lossy().into_owned();
@@ -508,7 +590,9 @@ pub fn compile_mlir_to_object(
 
     let mlir_translate_path =
         std::env::var("MLIR_TRANSLATE_PATH").unwrap_or_else(|_| "mlir-translate".to_string());
-    println!("[JIT] Translating to LLVM IR...");
+    if progress {
+        println!("[JIT] Translating to LLVM IR...");
+    }
     let mut mlir_translate_cmd = Command::new(&mlir_translate_path);
     mlir_translate_cmd.args(["--mlir-to-llvmir", &temp_mlir]);
     let mlir_translate_out = run_cmd(mlir_translate_cmd, "mlir-translate")?;
@@ -530,11 +614,48 @@ pub fn compile_mlir_to_object(
 
     // The translated module names no target. Without one, `opt` has no target machine, so its
     // vectorizer sees no vector registers and leaves every loop scalar.
-    let triple = host_target_triple()?;
+    //
+    // A declared target names the triple, and the CPU, features and ABI come from it;
+    // `-mcpu=native` belongs to the native path alone. The bf16 rules ride along either
+    // way: they are properties of the triple, not of who declared it.
+    let llc_path = std::env::var("LLC_PATH").unwrap_or_else(|_| "llc".to_string());
+    let (triple, mcpu, mattr) = match target {
+        Some(spec) => {
+            if let Some(cpu) = spec.cpu.as_deref() {
+                ensure_llc_knows_cpu(&llc_path, spec.triple, cpu)?;
+            }
+            let mut parts: Vec<String> = spec
+                .features
+                .iter()
+                .flat_map(|f| f.split(',').map(str::to_string))
+                .collect();
+            if let Some(negative) = no_bf16_convert(spec.triple) {
+                parts.extend(
+                    negative
+                        .trim_start_matches("-mattr=")
+                        .split(',')
+                        .map(str::to_string),
+                );
+            }
+            (
+                spec.triple.to_string(),
+                spec.cpu.as_ref().map(|c| format!("-mcpu={c}")),
+                (!parts.is_empty()).then(|| format!("-mattr={}", parts.join(","))),
+            )
+        }
+        None => {
+            let triple = host_target_triple()?;
+            let mattr = no_bf16_convert(&triple);
+            (triple, Some("-mcpu=native".to_string()), mattr)
+        }
+    };
     opt_args.push(format!("-mtriple={triple}"));
-    opt_args.push("-mcpu=native".to_string());
-    let mattr = no_bf16_convert(&triple);
+    opt_args.extend(mcpu.clone());
     opt_args.extend(mattr.clone());
+    // LLVM 22's IndVarSimplify can move the exit test of an outer loop past an inner loop that
+    // never ends, and the program then returns a value instead of hanging. The rewrite of
+    // read-only loops that does it stays off until Vx moves to an LLVM release with the fix.
+    opt_args.push("--indvars-predicate-loops=false".to_string());
 
     let mut passes = format!("default<O{}>", actual_opt_level);
 
@@ -553,64 +674,99 @@ pub fn compile_mlir_to_object(
     opt_args.push(temp_opt_ll.clone());
 
     let opt_path = std::env::var("OPT_PATH").unwrap_or_else(|_| "opt".to_string());
-    println!("[JIT] Optimizing LLVM IR (-O{})...", actual_opt_level);
+    if progress {
+        println!("[JIT] Optimizing LLVM IR (-O{})...", actual_opt_level);
+    }
     let mut opt_cmd = Command::new(&opt_path);
     opt_cmd.args(&opt_args);
     run_cmd(opt_cmd, "opt")?;
 
-    let llc_path = std::env::var("LLC_PATH").unwrap_or_else(|_| "llc".to_string());
-    println!(
-        "[JIT] Compiling to native object (-O{})...",
-        actual_opt_level
-    );
+    let llc_level = match codegen_level {
+        Some(level) if !disable_llvm_optimizations => level,
+        _ => actual_opt_level,
+    };
+    if progress {
+        println!("[JIT] Compiling to native object (-O{})...", llc_level);
+    }
     let temp_obj = temp_dir.join("opt.o").to_string_lossy().into_owned();
     let mut llc_cmd = Command::new(&llc_path);
-    llc_cmd.args([
-        &format!("-O={}", actual_opt_level),
-        &format!("-mtriple={triple}"),
-        "-mcpu=native",
-        "-filetype=obj",
-        "-relocation-model=pic",
-        &temp_opt_ll,
-        "-o",
-        &temp_obj,
-    ]);
-    llc_cmd.args(&mattr);
+    llc_cmd.arg(format!("-O={}", llc_level));
+    llc_cmd.arg(format!("-mtriple={triple}"));
+    llc_cmd.args(mcpu);
+    // The ABI is a property of the declared target's code generation: without
+    // `-target-abi=lp64d`, a riscv64 object's calling convention can disagree with the
+    // C library it links against. The native path names no ABI, as clang's default for
+    // the running machine has always been the right one there.
+    if let Some(spec) = target {
+        if let Some(abi) = spec.abi {
+            llc_cmd.arg(format!("-target-abi={abi}"));
+        }
+    }
+    // AArch64 has no library call for a conversion between a float and an `i256`, and llc
+    // stopped with "unsupported library call operation". This writes such a conversion as
+    // integer operations, as x86-64 does already.
+    llc_cmd.arg("-expand-fp-convert-bits=128");
+    // On x86-64, a small loop that crosses a 64-byte line can take more cycles than the same loop
+    // inside one line. The flip loop of fannkuch-redux took 7% more. So each loop starts a line,
+    // and its speed does not depend on where the linker puts it.
+    if triple.starts_with("x86_64") {
+        llc_cmd.arg("-align-loops=64");
+    }
+    llc_cmd.args(["-filetype=obj", "-relocation-model=pic"]);
+    llc_cmd.arg(&temp_opt_ll);
+    llc_cmd.arg("-o");
+    llc_cmd.arg(&temp_obj);
+    llc_cmd.args(mattr);
     run_cmd(llc_cmd, "llc")?;
     Ok(temp_obj)
 }
 
-pub fn execute_mlir_streams(
+/// Compile MLIR text and write the program to `exe`. It is the program that `run-jit` builds
+/// and runs. It prints no `[JIT]` lines, because it runs nothing.
+///
+/// `target` is the machine a host file declares. A declared target this machine
+/// cannot link for is a refusal, as it is for `run-jit`; `None` is the native path.
+pub fn build_program(
     mlir_src: &str,
-    program_args: Vec<String>,
+    exe: &std::path::Path,
     opt_level: u8,
     disable_llvm_optimizations: bool,
-    thread_sanitizer: bool,
-) -> Result<ProgramOutput, String> {
+    target: Option<&crate::arch::TargetSpec>,
+) -> Result<(), String> {
+    refuse_foreign_target(target)?;
     let temp_dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-
-    let temp_obj = compile_mlir_to_object(
+    let obj = compile_mlir_to_object_with_codegen_level(
         mlir_src,
         temp_dir.path(),
         opt_level,
+        None,
         disable_llvm_optimizations,
-        thread_sanitizer,
+        false,
+        false,
+        None,
     )?;
+    let exe = exe
+        .to_str()
+        .ok_or_else(|| format!("the path '{}' is not UTF-8", exe.display()))?;
+    link_program(&obj, exe, temp_dir.path(), false, false)?;
+    Ok(())
+}
 
+/// Link the object file `obj` into the program `exe`, with the libraries that a Vx program
+/// needs. `scratch` holds files that only the link reads. With `progress`, it prints a `[JIT]`
+/// line first. Answers LLVM's library directory.
+fn link_program(
+    obj: &str,
+    exe: &str,
+    scratch: &std::path::Path,
+    thread_sanitizer: bool,
+    progress: bool,
+) -> Result<String, String> {
     let lib_npu = dispatch_library_path();
 
-    println!("[JIT] Linking native executable...");
-    let temp_exe = temp_dir
-        .path()
-        .join("temp.out")
-        .to_string_lossy()
-        .into_owned();
-    let current_dir = std::env::current_dir().unwrap();
-    let profile_dir = if cfg!(debug_assertions) {
-        "debug"
-    } else {
-        "release"
-    };
+    if progress {
+        println!("[JIT] Linking native executable...");
+    }
 
     // Resolve through PATH by default (config.local puts the intended LLVM
     // first), matching how build.rs locates the toolchain. Hardcoding a
@@ -655,19 +811,13 @@ pub fn execute_mlir_streams(
     clang_cmd.args([
         &format!("-Wl,-rpath,{}", llvm_libdir),
         &format!("-Wl,-rpath,{}", parent_of(&runtime_lib)),
-        &format!(
-            "-Wl,-rpath,{}/target/{}",
-            current_dir.display(),
-            profile_dir
-        ),
-        // No longer need target/jit in rpath
     ]);
     if !shims.is_empty() {
         clang_cmd.arg(format!("-Wl,-rpath,{}", parent_of(&shims)));
     }
 
     // Input obj and output exe
-    clang_cmd.args([&temp_obj, "-o", &temp_exe]);
+    clang_cmd.args([obj, "-o", exe]);
 
     // Libraries
     clang_cmd.args([
@@ -708,17 +858,36 @@ pub fn execute_mlir_streams(
     // resolution in `shared_library_paths` has always checked this; the link path had not.
     if !lib_npu.is_empty() && std::path::Path::new(&lib_npu).exists() {
         clang_cmd.arg(format!("-Wl,-rpath,{}", parent_of(&lib_npu)));
-        clang_cmd.args([&lib_npu]);
+        // Linked only if the program actually uses it. A program with no
+        // `spawn on` never calls the plugin, and a dispatch backend linked
+        // anyway drags its whole vendor runtime into every binary -- which is
+        // not free. libsycl's initializer calls `read`, and a Vx program that
+        // happens to define a function named `read` exports that name from the
+        // executable, interposes libc's `read` for the whole process, and the
+        // initializer then reads with garbage arguments before `main` runs.
+        // Keeping an unused backend out of the link is the backend's job, and
+        // the flag that does it is the linker's, so it differs by platform.
+        // `dispatch_backend_link_args` holds that difference where a test can
+        // read it back on a machine that is not the one being linked for.
+        clang_cmd.args(dispatch_backend_link_args(
+            std::env::consts::OS,
+            lib_npu.as_str(),
+        ));
         clang_cmd.arg("-lffi");
 
         // The dispatcher resolves the outlined kernel with
         // dlsym(RTLD_DEFAULT, "_vx_ciface_..."), which searches the running
         // executable's dynamic symbol table. Mach-O exports those symbols
-        // anyway; ELF does not unless asked, so without this the lookup fails
-        // at run time on Linux.
-        if cfg!(target_os = "linux") {
-            clang_cmd.arg("-rdynamic");
-        }
+        // anyway; ELF does not unless asked, so Linux asks for exactly them.
+        // The helper holds the version script that keeps every other symbol
+        // out, and a test reads both flags back on any machine. A sanitized
+        // program is the exception and keeps the whole table, because
+        // ThreadSanitizer's interceptors live in it.
+        clang_cmd.args(outlined_kernel_link_args(
+            std::env::consts::OS,
+            scratch,
+            thread_sanitizer,
+        )?);
 
         // With the CUDA plugin, a program's own `extern` block may call cuBLAS or the CUDA
         // runtime directly, passing device pointers it took with `as_ptr()`. The plugin links
@@ -740,11 +909,77 @@ pub fn execute_mlir_streams(
 
     run_cmd(clang_cmd, "clang")?;
 
-    println!("[JIT] Executing native binary...");
-    let mut exe_cmd = Command::new(&temp_exe);
+    Ok(llvm_libdir)
+}
+
+/// Compile and run a program. The program reads its standard input from `stdin`.
+///
+/// As in `compile_mlir_to_object`, `target` is the machine a host file declares, `None`
+/// the machine running vxc. A declared target this machine cannot run is a refusal
+/// rather than a wrong answer: linking a program for another machine needs a
+/// cross-built runtime and sysroot, and running one needs an emulator. Neither is
+/// part of this change.
+pub fn execute_mlir_streams(
+    mlir_src: &str,
+    program_args: Vec<std::ffi::OsString>,
+    opt_level: u8,
+    disable_llvm_optimizations: bool,
+    thread_sanitizer: bool,
+    stdin: Stdio,
+    target: Option<&crate::arch::TargetSpec>,
+) -> Result<ProgramOutput, String> {
+    let temp_dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+
+    refuse_foreign_target(target)?;
+
+    let temp_obj = compile_mlir_to_object(
+        mlir_src,
+        temp_dir.path(),
+        opt_level,
+        disable_llvm_optimizations,
+        thread_sanitizer,
+        target,
+    )?;
+
+    let temp_exe = temp_dir
+        .path()
+        .join("temp.out")
+        .to_string_lossy()
+        .into_owned();
+    let llvm_libdir = link_program(
+        &temp_obj,
+        &temp_exe,
+        temp_dir.path(),
+        thread_sanitizer,
+        true,
+    )?;
+
+    let with = run_with_command()?;
+    match &with {
+        Some(with) => println!(
+            "[JIT] Executing native binary through '{}'...",
+            with.join(" ")
+        ),
+        None => println!("[JIT] Executing native binary..."),
+    }
+    let mut exe_cmd = match &with {
+        Some(with) => {
+            let (program, args) = with.split_first().expect("run_with_command gives a word");
+            let mut cmd = Command::new(program);
+            cmd.args(args);
+            cmd.arg(&temp_exe);
+            cmd
+        }
+        None => Command::new(&temp_exe),
+    };
     exe_cmd.args(program_args);
     if std::env::var("RUST_BACKTRACE").is_err() {
         exe_cmd.env("RUST_BACKTRACE", "1");
+    }
+    // The crash report of the runtime names its frames with this program.
+    let symbolizer = std::path::Path::new(&llvm_libdir).with_file_name("bin/llvm-symbolizer");
+    if std::env::var_os("LLVM_SYMBOLIZER_PATH").is_none() && symbolizer.exists() {
+        exe_cmd.env("LLVM_SYMBOLIZER_PATH", &symbolizer);
     }
     if thread_sanitizer {
         // The Rust runtime has no checks of ThreadSanitizer, and orders its own memory with locks
@@ -757,7 +992,15 @@ pub fn execute_mlir_streams(
         );
     }
 
-    let exe_out = exe_cmd.output().map_err(|e| e.to_string())?;
+    // Without this, `output()` gives the program `/dev/null` as its standard input.
+    exe_cmd.stdin(stdin);
+    let exe_out = exe_cmd.output().map_err(|e| match &with {
+        Some(with) => format!(
+            "Failed to start wrapper command '{}' from VX_RUN_WITH: {e}",
+            with[0]
+        ),
+        None => format!("Failed to start native program: {e}"),
+    })?;
 
     if !exe_out.status.success() {
         let err_str = String::from_utf8_lossy(&exe_out.stderr);
@@ -804,6 +1047,72 @@ pub fn execute_mlir_streams(
     })
 }
 
+/// The arguments that put the dispatch backend on the link line.
+///
+/// Only Linux links libsycl, so only Linux needs `--as-needed` to keep an
+/// unused backend's initializer out of a program that defines `read`. macOS
+/// takes no flag: the Apple linker knows no `--as-needed`, and
+/// `-dead_strip_dylibs` would also drop the runner utils the shims call into.
+fn dispatch_backend_link_args(target_os: &str, lib_npu: &str) -> Vec<String> {
+    if target_os == "linux" {
+        vec![
+            "-Wl,--as-needed".to_string(),
+            lib_npu.to_string(),
+            "-Wl,--no-as-needed".to_string(),
+        ]
+    } else {
+        vec![lib_npu.to_string()]
+    }
+}
+
+/// The version script `outlined_kernel_link_args` writes, read by GNU ld.
+///
+/// Only the outlined kernels stay in the dynamic symbol table; `global: *`
+/// would be `-rdynamic` again.
+const KERNEL_EXPORT_RULES: &str = "{\n  global: _vx_ciface_*;\n  local: *;\n};\n";
+
+/// The linker arguments that export the outlined kernels and nothing else.
+///
+/// The dispatcher finds a kernel with `dlsym(RTLD_DEFAULT, "_vx_ciface_...")`,
+/// which reads the running executable's dynamic symbol table. Mach-O exports
+/// those symbols already, so macOS takes no flag.
+///
+/// On ELF, `--export-dynamic-symbol` adds `_vx_ciface_*` to that table but is
+/// not a whitelist: GNU ld also exports an executable's definition of a symbol
+/// a linked shared library refers to. libsycl and `libvx_std_core` both call
+/// `read`, so a program's `pub fn read` reached libsycl's initializer in place
+/// of libc's even before `-rdynamic` was used. The version script is what makes
+/// every other symbol local, `read` included.
+///
+/// `dir` must outlive the link and the run -- the caller passes the JIT's
+/// temporary directory, which it keeps until the program has exited.
+///
+/// A sanitizer build is the exception. ThreadSanitizer's interceptors have to
+/// stay in the dynamic symbol table, and a version script making every other
+/// symbol local made it crash inside its own `__tsan_func_entry`, before it
+/// could report anything. So a sanitized program keeps the old `-rdynamic` and
+/// gives up the interposition fix: a diagnostic that cannot run is worth less
+/// than a program that runs.
+pub fn outlined_kernel_link_args(
+    target_os: &str,
+    dir: &Path,
+    sanitized: bool,
+) -> Result<Vec<String>, String> {
+    if target_os != "linux" {
+        return Ok(Vec::new());
+    }
+    if sanitized {
+        return Ok(vec!["-rdynamic".to_string()]);
+    }
+    let map = dir.join("vx_kernel_exports.map");
+    std::fs::write(&map, KERNEL_EXPORT_RULES)
+        .map_err(|e| format!("cannot write {}: {e}", map.display()))?;
+    Ok(vec![
+        "-Wl,--export-dynamic-symbol=_vx_ciface_*".to_string(),
+        format!("-Wl,--version-script={}", map.display()),
+    ])
+}
+
 /// The signal that killed a run, in words, or `None` for an ordinary exit.
 ///
 /// A signal is not an exit code: `ExitStatus::code` answers `None` for one, so
@@ -835,6 +1144,52 @@ fn killed_by_signal(status: &std::process::ExitStatus) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// The wrapper command splits into words, and a blank value runs nothing extra.
+    #[test]
+    fn vx_run_with_splits_into_a_command() {
+        let with = parse_run_with("qemu-riscv64 -L /usr/riscv64-linux-gnu")
+            .expect("the command is not blank");
+        assert_eq!(
+            with,
+            ["qemu-riscv64", "-L", "/usr/riscv64-linux-gnu"],
+            "the command splits on whitespace, in order"
+        );
+        assert!(parse_run_with("   ").is_none(), "blank is unset");
+    }
+
+    /// The cross-run check compares what a triple *names*, not how it spells it: an
+    /// Apple Silicon Mac and a declared aarch64 Linux host share an arch under two
+    /// spellings, and `darwin27` and `darwin` share an OS.
+    #[test]
+    fn triple_arch_and_os_names_the_machine_a_triple_names() {
+        let (arch, os) = triple_arch_and_os("arm64-apple-darwin27.4.0");
+        assert_eq!(arch, "aarch64");
+        assert_eq!(os, "darwin");
+        let (arch, os) = triple_arch_and_os("aarch64-unknown-linux-gnu");
+        assert_eq!(arch, "aarch64");
+        assert_eq!(os, "linux");
+        let (arch, os) = triple_arch_and_os("x86_64-unknown-linux-gnu");
+        assert_eq!(arch, "x86_64");
+        assert_eq!(os, "linux");
+        let (arch, os) = triple_arch_and_os("x86_64-apple-macosx15.0");
+        assert_eq!(arch, "x86_64");
+        assert_eq!(os, "darwin");
+    }
+
+    /// `llc` knows CPUs by name, and a profile such as `rva23u64` is not one. The
+    /// check refuses a name `llc` would only warn about, and accepts a CPU name with
+    /// a hyphen, which the host file writes as `isa:`.
+    #[test]
+    fn llc_refuses_a_name_that_is_not_a_cpu() {
+        let llc = std::env::var("LLC_PATH").unwrap_or_else(|_| "llc".to_string());
+        ensure_llc_knows_cpu(&llc, "riscv64-unknown-linux-gnu", "sifive-u74")
+            .expect("sifive-u74 is a CPU");
+        let err = ensure_llc_knows_cpu(&llc, "riscv64-unknown-linux-gnu", "rva23u64")
+            .expect_err("a profile is not a CPU");
+        assert!(err.contains("rva23u64"), "{err}");
+        assert!(err.contains("features:"), "{err}");
+    }
+
     /// Without the shared library every test that runs a program fails, and each one reports
     /// only a clang error naming a file it has never heard of. This one names the cause.
     /// A toolchain unpacked anywhere, `bin/vxc` and `lib/<dispatch library>`, finds its own
@@ -865,6 +1220,78 @@ mod tests {
         if let Err(why) = runtime_library_path() {
             panic!("{why}");
         }
+    }
+
+    /// libsycl is what needs `--as-needed`, and only Linux links it. macOS must get the plain
+    /// path: the Apple linker does not know that flag, and `-dead_strip_dylibs` also drops
+    /// `libmlir_c_runner_utils`, which `libvx_mlir_shims` calls into without listing it as a
+    /// dependency. The fixture that would catch that is
+    /// `tests/backend/pass/tensor_print_narrow.vx`, which aborts in the runner's printer.
+    #[test]
+    fn macos_links_the_dispatch_backend_with_no_linker_flag() {
+        assert_eq!(
+            dispatch_backend_link_args("macos", "/lib/libvx_dispatch.dylib"),
+            ["/lib/libvx_dispatch.dylib"]
+        );
+    }
+
+    /// The other side of the same branch: a change that drops `--as-needed` on Linux is a
+    /// program that defines `read` dying before `main`, because libsycl's initializer calls it.
+    #[test]
+    fn linux_links_the_dispatch_backend_only_as_needed() {
+        assert_eq!(
+            dispatch_backend_link_args("linux", "/lib/libvx_dispatch.so"),
+            [
+                "-Wl,--as-needed",
+                "/lib/libvx_dispatch.so",
+                "-Wl,--no-as-needed"
+            ]
+        );
+    }
+
+    /// The dispatcher finds a kernel through the executable's dynamic symbol table, so
+    /// `_vx_ciface_*` has to be there. Nothing else does: a program's `pub fn read` in that
+    /// table is called by libsycl's initializer with libc's arguments, and aborts before
+    /// `main`. `--export-dynamic-symbol` alone leaves `read` there, because GNU ld also
+    /// exports a definition a linked shared library refers to; the version script is what
+    /// removes it.
+    #[test]
+    fn linux_exports_only_the_outlined_kernels() {
+        let dir = std::env::temp_dir().join(format!("vx-kernel-exports-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let map = dir.join("vx_kernel_exports.map");
+        assert_eq!(
+            outlined_kernel_link_args("linux", &dir, false).unwrap(),
+            [
+                "-Wl,--export-dynamic-symbol=_vx_ciface_*".to_string(),
+                format!("-Wl,--version-script={}", map.display()),
+            ]
+        );
+        assert_eq!(std::fs::read_to_string(&map).unwrap(), KERNEL_EXPORT_RULES);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A sanitizer keeps the dynamic symbol table it needs. ThreadSanitizer's interceptors have
+    /// to stay visible, and a version script making everything else local crashed it inside its
+    /// own `__tsan_func_entry` before it could report anything, so a sanitized program gets the
+    /// old `-rdynamic` and no script.
+    #[test]
+    fn linux_exports_everything_when_the_program_is_sanitized() {
+        let dir = std::env::temp_dir().join(format!("vx-tsan-exports-{}", std::process::id()));
+        assert_eq!(
+            outlined_kernel_link_args("linux", &dir, true).unwrap(),
+            ["-rdynamic".to_string()]
+        );
+        assert!(!dir.join("vx_kernel_exports.map").exists());
+    }
+
+    /// Mach-O exports the kernel entry point already, and the Apple linker knows neither
+    /// `--export-dynamic-symbol` nor `--version-script`.
+    #[test]
+    fn macos_exports_the_outlined_kernels_with_no_linker_flag() {
+        assert!(outlined_kernel_link_args("macos", Path::new("/tmp"), false)
+            .unwrap()
+            .is_empty());
     }
 
     /// A macOS dylib records the path it expects to be found at, and every program the JIT
@@ -902,6 +1329,28 @@ mod tests {
             checked += 1;
         }
         assert!(checked > 0, "no shipped library was checked");
+    }
+
+    /// The Mac dispatch library uses Metal APIs from macOS 15. If the build machine runs a
+    /// newer macOS, clang can build the library for that macOS, and macOS 15 cannot load it.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_mac_dispatch_library_is_built_for_macos_15() {
+        let lib = std::env!("NPU_SHARED_LIB_PATH");
+        let out = Command::new("otool")
+            .args(["-l", lib])
+            .output()
+            .expect("otool should be present on macOS");
+        let text = String::from_utf8_lossy(&out.stdout);
+        let minos: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("minos "))
+            .collect();
+        assert_eq!(
+            minos,
+            ["15.0"],
+            "{lib} needs macOS {minos:?}, not 15.0. So macOS 15 cannot load it."
+        );
     }
 
     const ENZYME: &str = "/toolchain/lib/enzyme/LLVMEnzyme-22.dylib";

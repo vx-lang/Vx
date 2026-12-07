@@ -152,6 +152,18 @@ fn run_frontend_on(
     timed("macro_expand", || {
         macro_expansion_phase(&mut modules, sched)
     })?;
+    // Trusted code in a package that `--no-trusted-code` names. After expansion, so the code
+    // that a macro writes counts too.
+    let refused = crate::hir::check::audit::refused_trusted_code(&modules);
+    if !refused.is_empty() {
+        for d in &refused {
+            eprintln!("{d}");
+        }
+        return Err(PipelineError::Failed {
+            count: refused.len(),
+            in_declarations: true,
+        });
+    }
     // Every function names its file, so a diagnostic found while checking it names the file
     // too, wherever the check runs from. A struct names its file, because only that file can
     // change the fields of a type with an invariant. After expansion, which adds functions.
@@ -535,21 +547,16 @@ fn macro_expansion_phase(
     sched: Schedule,
 ) -> Result<(), PipelineError> {
     // Collecting the macro table stays serial: it is one pass over macro *declarations*, which are
-    // few, and it must complete before any expansion since a macro defined in one module is visible
-    // to all.
-    let mut global_macros = std::collections::HashMap::new();
-    for m in parsed_modules.iter() {
-        for mac in &m.macros {
-            global_macros.insert(mac.name.clone(), mac.rules.clone());
-        }
-    }
+    // few, and it must complete before any expansion since a module can call the macros of the
+    // modules it imports.
+    let macros = crate::parser::MacroTable::new(parsed_modules.iter());
     // Expansion is per-module and shares nothing. Each module gets its own expander, because
     // an expander counts the expansions it makes.
     // Collected here for the same reason the macro table is: both have to be complete before
     // any module is expanded, because a trait and an impl of it need not share a module.
     let trait_defaults = crate::resolver::collect_trait_defaults(parsed_modules.iter());
     let expand = |m: &mut VxModule| {
-        MacroExpander::new(&global_macros, &trait_defaults)
+        MacroExpander::new(&macros, &trait_defaults)
             .expand_module(m)
             .map_err(PipelineError::Parse)
     };
@@ -660,6 +667,8 @@ fn emit_type_gid(ty: &syntax::Type, worker: &mut LocalWorkerState) {
         | Type::Borrow { inner, .. }
         | Type::Pointer(inner, _, _)
         | Type::Verified(inner)
+        | Type::Distinct(inner)
+        | Type::DisjointRanges(inner)
         | Type::Pinned(inner, _) => emit_type_gid(inner, worker),
         Type::Function(args, ret, _) | Type::Closure(args, ret) => {
             for a in args {
@@ -687,6 +696,8 @@ fn nominal_gid(ty: &syntax::Type) -> Option<crate::gid::TypeId> {
         | Type::Borrow { inner, .. }
         | Type::Pointer(inner, _, _)
         | Type::Verified(inner)
+        | Type::Distinct(inner)
+        | Type::DisjointRanges(inner)
         | Type::Pinned(inner, _) => nominal_gid(inner),
         // A *nested* instantiation is identified by its base plus a content digest of its own
         // arguments, computed recursively (#305). It cannot be an arena index: the inner
@@ -1039,12 +1050,7 @@ pub fn build_frozen_registry_with(
         // one GID and is not a spurious "ambiguous" pair. A genuine conflict — the same name with a
         // different signature — is still flagged ambiguous (its GID collides but the `FnSig` differs).
         for ext in &module.externs {
-            let gid = crate::gid::TypeId::new(
-                0,
-                crate::hash::DefPath::Named(ext.name.as_ref()).compute_symbol_hash(),
-                0,
-                0,
-            );
+            let gid = crate::registry::extern_gid(ext.name.as_ref());
             match registry.fn_sigs.get(&ext.name) {
                 Some(existing) if existing.gid != gid || existing.ret_ty != ext.return_type => {
                     ambiguous_fns.insert(ext.name.clone());
@@ -1062,6 +1068,8 @@ pub fn build_frozen_registry_with(
                                 &crate::hir::provenance::ReturnProvenance::AnyParam,
                             ),
                             is_unsafe: !ext.is_safe,
+                            visibility: ext.visibility,
+                            file: ext.file.as_ref().map(crate::registry::file_name_only),
                             ret_valid: crate::hir::check::pointer_clauses::valid_result_length(
                                 &ext.params,
                                 &ext.return_type,
@@ -1126,6 +1134,14 @@ pub fn build_frozen_registry_with(
                                     &m.return_type,
                                     &m.ensures,
                                 ),
+                                // A method of a trait impl has the level of the trait, and
+                                // each trait is public.
+                                visibility: if imp.trait_name.is_some() {
+                                    crate::gid::Visibility::Public
+                                } else {
+                                    m.visibility
+                                },
+                                file: m.file.as_ref().map(crate::registry::file_name_only),
                             },
                         );
                     }
@@ -1165,6 +1181,8 @@ pub fn fn_sig_of(module_hash: u64, f: &syntax::Function) -> crate::registry::FnS
             &f.return_type,
             &f.ensures,
         ),
+        visibility: f.visibility,
+        file: f.file.as_ref().map(crate::registry::file_name_only),
     }
 }
 
@@ -1265,6 +1283,7 @@ fn harvest_bodies(
                     name: func.name.clone(),
                     params: func.params.iter().map(|(_, t)| t.clone()).collect(),
                     ret_ty: func.return_type.clone(),
+                    exported: func.exported,
                     hir: worker.local_hir_stream,
                     types: worker.local_type_stream,
                 },
@@ -1282,7 +1301,12 @@ fn by_value_nominal_gid(ty: &syntax::Type) -> Option<crate::gid::TypeId> {
     use syntax::Type;
     match ty {
         Type::Struct(_, id) | Type::Enum(_, id) => *id,
-        Type::Pinned(inner, _) | Type::Verified(inner) => by_value_nominal_gid(inner),
+        // A closure value is the pair `{ env, func }`, held by value.
+        Type::Closure(..) => Some(crate::hir::flatten::closure_pair_gid()),
+        Type::Pinned(inner, _)
+        | Type::Verified(inner)
+        | Type::Distinct(inner)
+        | Type::DisjointRanges(inner) => by_value_nominal_gid(inner),
         _ => None,
     }
 }
@@ -1399,9 +1423,10 @@ pub fn report_warnings(warnings: &[crate::diagnostic::Diagnostic]) {
     }
 }
 
-/// The errors to report from the imported modules' functions: those of the functions the
-/// program uses. An unused function with an error is removed from `modules`, together with the
-/// generic instances checking it created, because the code generator cannot compile it. See
+/// The errors to report from the imported modules' functions: all of them for a module outside
+/// the standard library, and those of the functions the program uses for a module of the
+/// standard library. An unused function with an error is removed from `modules`, together with
+/// the generic instances checking it created, because the code generator cannot compile it. See
 /// `imported_errors`.
 fn imported_errors_to_report(
     modules: &mut [VxModule],
@@ -1435,12 +1460,16 @@ fn imported_errors_to_report(
         .iter_mut()
         .filter(|c| with_errors.contains(&c.function))
     {
-        let module = modules[c.module_idx].module_path.to_string();
-        if used.contains(&c.function) {
+        let module = &modules[c.module_idx];
+        let is_used = used.contains(&c.function);
+        let reported = is_used || !module.standard_library;
+        let module = module.module_path.to_string();
+        if reported {
             errors.extend(crate::hir::check::imported_errors::errors_to_report(
                 c.diagnostics.inner.clone(),
                 &module,
                 &c.function,
+                is_used,
             ));
         } else {
             c.monomorphs.clear();
@@ -2613,7 +2642,7 @@ mod gid_stream_tests {
         // interface. `pick` exists ONLY here and in the resulting registry — never in the consumer.
         let lib = parse_and_resolve(
             "crate::lib",
-            "fn pick(a: &i32, b: &i32) -> &i32 { return b; }",
+            "pub fn pick(a: &i32, b: &i32) -> &i32 { return b; }",
         );
         let lib_reg = build_frozen_registry(std::slice::from_ref(&lib)).expect("acyclic");
         let imported = deserialize_registry_interface(&serialize_registry_interface(&lib_reg))
@@ -3097,7 +3126,7 @@ fn main() -> i32 { return 0; }
             .collect()
     }
 
-    /// A parse error names its file once, in the `Error at FILE:LINE:COL:` header.
+    /// A parse error names its file once, in the `Error[E1001] at FILE:LINE:COL:` header.
     #[test]
     fn a_parse_error_names_its_file_once() {
         let bad = scratch_modules(
@@ -3107,7 +3136,7 @@ fn main() -> i32 { return 0; }
         let err = compile_pipeline_mlir(&bad).expect_err("a missing `;` must be refused");
         let text = err.to_string();
         assert!(
-            text.contains("Error at ") && text.contains("bad.vx:1:"),
+            text.contains("Error[E1001] at ") && text.contains("bad.vx:1:"),
             "{text}"
         );
         assert_eq!(text.matches("bad.vx").count(), 1, "{text}");

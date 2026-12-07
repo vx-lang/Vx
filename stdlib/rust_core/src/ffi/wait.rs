@@ -27,9 +27,9 @@
 
 use crate::ffi::sched::{self, FiberRef};
 use crate::ffi::tsan;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const BUCKETS: usize = 64;
 
@@ -73,6 +73,8 @@ enum What {
     /// A `lock`, with the address of the holder word of its `Mutex`, or 0 when it is not known.
     Lock(usize),
     Select,
+    /// An `acquire` on a `Semaphore`.
+    Acquire,
     /// The join of the task with this site, or of a task with no site.
     Join(Option<crate::ffi::tasks::Site>),
 }
@@ -276,8 +278,8 @@ thread_local! {
     static WHAT: std::cell::RefCell<Waiting> = const { std::cell::RefCell::new(NOT_SAID) };
 }
 
-/// Says what the next wait of this thread is for: 1 for a `send`, 2 for a `recv` and 4 for a
-/// `select`. The deadlock report prints it, with the line of the wait at `at_file:at_line`, and
+/// Says what the next wait of this thread is for: 1 for a `send`, 2 for a `recv`, 4 for a
+/// `select` and 8 for an `acquire`. The deadlock report prints it, with the line of the wait at `at_file:at_line`, and
 /// the line that made the channel at `made_file:made_line`. A null file means that the line is
 /// not known. For a `send` and a `recv`, `channel` is the words of the channel, and the report
 /// counts the ends of the channel there. A `lock` uses `vx_waiting_for_lock`.
@@ -299,6 +301,7 @@ pub unsafe extern "C" fn vx_waiting_for(
         1 => What::Send(channel as usize),
         2 => What::Recv(channel as usize),
         4 => What::Select,
+        8 => What::Acquire,
         _ => What::Word,
     };
     let waiting = Waiting {
@@ -573,8 +576,151 @@ pub unsafe extern "C" fn vx_wait_while_or_cancel(word: *const i64, value: i64) {
 /// deadline on this clock.
 #[no_mangle]
 pub extern "C" fn vx_clock_ns() -> i64 {
-    static START: OnceLock<Instant> = OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_nanos() as i64
+    // The start first: a reading after it is never below it, also when another thread sets it.
+    // A reading below 0 made `Instant::checked_add` overflow, and a `sleep` never ended.
+    let start = clock_start();
+    clock::precise() - start
+}
+
+/// A reading of the coarse clock, in the units of the system. A `drop` keeps it, and only a `drop`
+/// that needs its deadline gives it to `coarse_clock_ns_of`.
+pub(crate) fn coarse_reading() -> i64 {
+    // The start first, as in `vx_clock_ns`.
+    clock_start();
+    clock::coarse_ticks()
+}
+
+/// The clock of `vx_clock_ns` at the reading `reading` of `coarse_reading`. It is never ahead of
+/// `vx_clock_ns`, and at most `clock::coarse_lag_ns()` behind it. Just after the start, the
+/// coarse clock can be behind the start, so the result is 0 then.
+pub(crate) fn coarse_clock_ns_of(reading: i64) -> i64 {
+    (clock::ticks_ns(reading) - clock_start()).max(0)
+}
+
+/// The reading of `clock::precise` at the first call of `vx_clock_ns` or `coarse_reading`.
+fn clock_start() -> i64 {
+    static START: OnceLock<i64> = OnceLock::new();
+    *START.get_or_init(clock::precise)
+}
+
+/// The monotonic clock of `Instant` in nanoseconds, from a start that does not matter, and the
+/// coarse form of the same clock. The coarse form costs less to read, and the system moves it on
+/// at least every few milliseconds.
+#[cfg(target_os = "macos")]
+pub(crate) mod clock {
+    use std::sync::OnceLock;
+
+    #[repr(C)]
+    struct Timebase {
+        numer: u32,
+        denom: u32,
+    }
+
+    extern "C" {
+        fn mach_absolute_time() -> u64;
+        fn mach_approximate_time() -> u64;
+        fn mach_timebase_info(info: *mut Timebase) -> libc::c_int;
+    }
+
+    /// `ticks` of `mach_absolute_time` in nanoseconds, as `CLOCK_UPTIME_RAW` gives them. The
+    /// ratio is read once: `clock_gettime_nsec_np` asks for it at each call.
+    pub(crate) fn ticks_ns(ticks: i64) -> i64 {
+        let ticks = ticks as u64;
+        static RATIO: OnceLock<(u64, u64)> = OnceLock::new();
+        let (numer, denom) = *RATIO.get_or_init(|| {
+            let mut base = Timebase { numer: 0, denom: 0 };
+            let status = unsafe { mach_timebase_info(&mut base) };
+            assert!(status == 0 && base.denom != 0, "mach_timebase_info failed");
+            (u64::from(base.numer), u64::from(base.denom))
+        });
+        let ns = match ticks.checked_mul(numer) {
+            Some(product) => u128::from(product / denom),
+            None => u128::from(ticks) * u128::from(numer) / u128::from(denom),
+        };
+        i64::try_from(ns).unwrap_or(i64::MAX)
+    }
+
+    pub(crate) fn precise() -> i64 {
+        ticks_ns(unsafe { mach_absolute_time() } as i64)
+    }
+
+    pub(crate) fn coarse_ticks() -> i64 {
+        unsafe { mach_approximate_time() as i64 }
+    }
+
+    /// The most that `coarse_ticks` can be behind `precise`. On an M4, it was 2.2 ms behind in a busy
+    /// loop.
+    pub(crate) fn coarse_lag_ns() -> i64 {
+        10_000_000
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) mod clock {
+    /// `ts` in nanoseconds. Its fields are `i64` on 64-bit Linux, and narrower on 32-bit Linux.
+    #[allow(clippy::unnecessary_cast)]
+    fn nanoseconds(ts: &libc::timespec) -> i64 {
+        ts.tv_sec as i64 * 1_000_000_000 + ts.tv_nsec as i64
+    }
+
+    fn read(id: libc::clockid_t) -> i64 {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        unsafe { libc::clock_gettime(id, &mut ts) };
+        nanoseconds(&ts)
+    }
+
+    pub(crate) fn precise() -> i64 {
+        read(libc::CLOCK_MONOTONIC)
+    }
+
+    pub(crate) fn coarse_ticks() -> i64 {
+        read(libc::CLOCK_MONOTONIC_COARSE)
+    }
+
+    /// The ticks of `coarse_ticks` are nanoseconds.
+    pub(crate) fn ticks_ns(ticks: i64) -> i64 {
+        ticks
+    }
+
+    /// Two ticks of the coarse clock, which `clock_getres` gives. The kernel can move it on a
+    /// little after a tick.
+    pub(crate) fn coarse_lag_ns() -> i64 {
+        static TICK: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+        *TICK.get_or_init(|| {
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            unsafe { libc::clock_getres(libc::CLOCK_MONOTONIC_COARSE, &mut ts) };
+            2 * nanoseconds(&ts)
+        })
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(crate) mod clock {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+
+    pub(crate) fn precise() -> i64 {
+        static ANCHOR: OnceLock<Instant> = OnceLock::new();
+        ANCHOR.get_or_init(Instant::now).elapsed().as_nanos() as i64
+    }
+
+    pub(crate) fn coarse_ticks() -> i64 {
+        precise()
+    }
+
+    pub(crate) fn ticks_ns(ticks: i64) -> i64 {
+        ticks
+    }
+
+    pub(crate) fn coarse_lag_ns() -> i64 {
+        0
+    }
 }
 
 /// `vx_wait_while`, or `vx_wait_while_or_cancel` when `or_cancel` is not 0, that also returns
@@ -729,7 +875,10 @@ mod timer {
             }));
             std::thread::Builder::new()
                 .name("vx-timer".into())
-                .spawn(move || run(t))
+                .spawn(move || {
+                    crate::ffi::crash_report::give_this_thread_a_signal_stack();
+                    run(t)
+                })
                 .expect("the system could not start the timer thread");
             t
         })
@@ -854,7 +1003,7 @@ fn report() -> String {
             _ => None,
         })
         .collect();
-    let (mut channels, mut locks) = (Vec::new(), Vec::new());
+    let (mut channels, mut locks, mut semaphores) = (Vec::new(), Vec::new(), Vec::new());
     let number = |list: &mut Vec<usize>, word: usize| match list.iter().position(|&w| w == word) {
         Some(i) => i + 1,
         None => {
@@ -868,6 +1017,8 @@ fn report() -> String {
             .map(|who| format!(", which only {} can {verb}", who.text()))
             .unwrap_or_default()
     };
+    // The channels that a stuck `select` watches, for the list of channels at the end.
+    let mut watched = Vec::new();
     let mut doing = Vec::new();
     for (i, (_, word, what, at, made)) in waits.iter().enumerate() {
         // ` at main.vx:15` and `, made at main.vx:11`, or nothing when the line is not known.
@@ -896,7 +1047,47 @@ fn report() -> String {
                     number(&mut locks, *word)
                 )
             }
-            What::Select => format!("waits in `select`{at}"),
+            What::Select => {
+                let mut on = Vec::new();
+                let mut others = 0;
+                for w in watched_by(*word) {
+                    let made = w
+                        .made
+                        .map(|p| format!(", made at {}", p.text()))
+                        .unwrap_or_default();
+                    match w.kind {
+                        SOURCE_CHANNEL => {
+                            on.push(format!("channel {}{made}", number(&mut channels, w.key)));
+                            watched.push(w);
+                        }
+                        SOURCE_SEMAPHORE => {
+                            on.push(format!(
+                                "semaphore {}{made}",
+                                number(&mut semaphores, w.key)
+                            ));
+                        }
+                        _ => others += 1,
+                    }
+                }
+                match others {
+                    0 => {}
+                    1 => on.push("1 other source".to_string()),
+                    n => on.push(format!("{n} other sources")),
+                }
+                match on.len() {
+                    0 => format!("waits in `select`{at}"),
+                    1 => format!("waits in `select`{at} on {}", on[0]),
+                    n => format!(
+                        "waits in `select`{at} on {}, and on {}",
+                        on[..n - 1].join(", on "),
+                        on[n - 1]
+                    ),
+                }
+            }
+            What::Acquire => format!(
+                "waits in `acquire`{at} on semaphore {}{made}",
+                number(&mut semaphores, *word)
+            ),
             What::Join(Some(task)) => format!(
                 "waits for the end of the task from the `spawn` at {}",
                 crate::ffi::tasks::spawn_line(task)
@@ -935,7 +1126,11 @@ fn report() -> String {
         out += "  the channels of these waits:\n";
     }
     for (i, &word) in channels.iter().enumerate() {
-        out += &format!("    channel {}{}\n", i + 1, channel_text(&waits, word));
+        out += &format!(
+            "    channel {}{}\n",
+            i + 1,
+            channel_text(&waits, &watched, word)
+        );
     }
     out
 }
@@ -944,11 +1139,14 @@ fn report() -> String {
 /// dropped, in the words of a channel, as stdlib/std/sync/channel.vx lays them out.
 const SENDERS: usize = 2;
 const RECEIVER: usize = 3;
+/// The index of the word that a wait on a channel sleeps on, and that a `select` watches.
+const WAKE: usize = 5;
 
-/// The waits on the channel whose waits sleep on `word`, and its `Sender`s that are not dropped:
-/// `, made at main.vx:43: 1 wait in `recv` and 0 in `send`. 1 `Sender` is not dropped.` A wait
-/// holds the `Receiver`, or waits only while it is not dropped, so the text does not name it.
-fn channel_text(waits: &[Wait], word: usize) -> String {
+/// The waits on the channel whose waits sleep on `word`, the `select` calls of `watched` that
+/// watch it, and its `Sender`s that are not dropped: `, made at main.vx:43: 1 wait in `recv` and
+/// 0 in `send`. 1 `select` watches it. 1 `Sender` is not dropped.` A wait holds the `Receiver`,
+/// or waits only while it is not dropped, so the text does not name it.
+fn channel_text(waits: &[Wait], watched: &[Watch], word: usize) -> String {
     let on_it = |w: &&Wait| w.1 == word;
     let recvs = (waits.iter().filter(on_it))
         .filter(|w| matches!(w.2, What::Recv(_)))
@@ -956,17 +1154,27 @@ fn channel_text(waits: &[Wait], word: usize) -> String {
     let sends = (waits.iter().filter(on_it))
         .filter(|w| matches!(w.2, What::Send(_)))
         .count();
+    let selects = watched.iter().filter(|w| w.key == word).count();
     let (words, made) = (waits.iter().filter(on_it))
         .find_map(|w| match w.2 {
             What::Send(words) | What::Recv(words) => Some((words, w.4)),
             _ => None,
         })
-        .expect("a channel of the report has a wait on it");
+        .or_else(|| {
+            let w = watched.iter().find(|w| w.key == word)?;
+            Some((word - WAKE * 8, w.made))
+        })
+        .expect("a channel of the report has a wait on it, or a select that watches it");
     let made = made
         .map(|p| format!(", made at {}", p.text()))
         .unwrap_or_default();
     let plural = if recvs == 1 { "wait" } else { "waits" };
     let mut text = format!("{made}: {recvs} {plural} in `recv` and {sends} in `send`.");
+    text += &match selects {
+        0 => String::new(),
+        1 => " 1 `select` watches it.".to_string(),
+        n => format!(" {n} `select` calls watch it."),
+    };
     if words != 0 {
         let senders = unsafe { &*(words as *const AtomicI64).add(SENDERS) };
         text += &match senders.load(Ordering::SeqCst) {
@@ -1077,7 +1285,10 @@ mod deadlock {
         WATCHER.call_once(|| {
             let started = std::thread::Builder::new()
                 .name("vx-deadlock".into())
-                .spawn(run);
+                .spawn(|| {
+                    crate::ffi::crash_report::give_this_thread_a_signal_stack();
+                    run()
+                });
             if let Err(e) = started {
                 eprintln!("vx: the system could not start the deadlock watcher: {e}");
                 std::process::abort();
@@ -1091,6 +1302,7 @@ mod deadlock {
             && WAITING.load(Ordering::SeqCst) == THREADS.load(Ordering::SeqCst)
             && !super::timer::pending()
             && !crate::ffi::io::pending()
+            && !crate::ffi::copies::pending()
     }
 
     /// One check of the watcher. `seen` is the progress count of the last check, if that check
@@ -1168,14 +1380,157 @@ mod deadlock {
 
 pub(crate) use deadlock::{thread_ended, thread_started};
 
-/// Two words for `select`, which waits on several channels at once. Each channel event adds 1 to
-/// the first word, and the second word counts the threads in a `select` that sleep on it.
-static ANY_CHANNEL: [AtomicI64; 2] = [AtomicI64::new(0), AtomicI64::new(0)];
+/// The watch list of `select` (docs/discussions/select_on_channels_sockets_timers_and_tokens.md,
+/// section 5): for each key, the waiter words of the `select` calls that watch it. A key is the
+/// address of a word that a source owns. A waiter changes only under the lock of its shard, so
+/// after `vx_unwatch` returns, no wake writes to the waiter.
+static WATCHES: [Mutex<Vec<Watch>>; BUCKETS] = [const { Mutex::new(Vec::new()) }; BUCKETS];
 
-/// The address of the two words for `select`.
+/// One watch of a key by a waiter. The deadlock report names the source by its kind and the line
+/// that made it, in the order of the watches of the `select`.
+#[derive(Clone, Copy)]
+struct Watch {
+    key: usize,
+    waiter: usize,
+    kind: i32,
+    made: Option<Place>,
+    order: u64,
+}
+
+/// The kinds of source that `vx_watch_source` knows. The key of a channel is its `WAKE` word, and
+/// the key of a semaphore is its word of free permits.
+const SOURCE_CHANNEL: i32 = 1;
+const SOURCE_SEMAPHORE: i32 = 2;
+
+static WATCH_ORDER: AtomicU64 = AtomicU64::new(0);
+
+fn watches(key: *const i64) -> std::sync::MutexGuard<'static, Vec<Watch>> {
+    WATCHES[(key as usize >> 3) % BUCKETS]
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Until `vx_unwatch` with the same pair, `vx_wake_watchers(key)` adds 1 to `waiter` and wakes it.
+/// A `select` can watch one key twice, when it has one source twice. The deadlock report does not
+/// name the source.
+///
+/// # Safety
+///
+/// `waiter` points to a live `i64` until the `vx_unwatch` of the pair.
 #[no_mangle]
-pub extern "C" fn vx_any_channel_words() -> *mut i64 {
-    ANY_CHANNEL.as_ptr() as *mut i64
+pub unsafe extern "C" fn vx_watch(key: *const i64, waiter: *mut i64) {
+    unsafe { vx_watch_source(key, waiter, 0, std::ptr::null(), 0) };
+}
+
+/// As `vx_watch`, for a source of the kind `kind` that the line `made_file:made_line` made. The
+/// deadlock report names it.
+///
+/// # Safety
+///
+/// As for `vx_watch`, and `made_file` is null or a C string that lives as long as the program.
+#[no_mangle]
+pub unsafe extern "C" fn vx_watch_source(
+    key: *const i64,
+    waiter: *mut i64,
+    kind: i32,
+    made_file: *const libc::c_char,
+    made_line: i32,
+) {
+    watches(key).push(Watch {
+        key: key as usize,
+        waiter: waiter as usize,
+        kind,
+        made: Place::new(made_file, made_line),
+        order: WATCH_ORDER.fetch_add(1, Ordering::Relaxed),
+    });
+}
+
+/// The sources that `waiter` watches, in the order of the watches, each key once.
+fn watched_by(waiter: usize) -> Vec<Watch> {
+    let mut found: Vec<Watch> = Vec::new();
+    for shard in &WATCHES {
+        let w = shard.lock().unwrap_or_else(|e| e.into_inner());
+        found.extend(w.iter().filter(|e| e.waiter == waiter));
+    }
+    found.sort_by_key(|e| e.order);
+    let mut seen = Vec::new();
+    found.retain(|e| {
+        let new = !seen.contains(&e.key);
+        seen.push(e.key);
+        new
+    });
+    found
+}
+
+/// Undoes one `vx_watch(key, waiter)`.
+#[no_mangle]
+pub extern "C" fn vx_unwatch(key: *const i64, waiter: *mut i64) {
+    let mut w = watches(key);
+    let i = (w
+        .iter()
+        .position(|e| (e.key, e.waiter) == (key as usize, waiter as usize)))
+    .expect("an unwatch of a waiter that does not watch the key");
+    w.swap_remove(i);
+}
+
+/// Adds 1 to each waiter that watches `key`, and wakes it. The wake comes after the lock, when a
+/// waiter can be gone, but `vx_wake_all` does not read its word.
+#[no_mangle]
+pub extern "C" fn vx_wake_watchers(key: *const i64) {
+    let woken: Vec<usize> = {
+        let w = watches(key);
+        (w.iter().filter(|e| e.key == key as usize))
+            .map(|&Watch { waiter, .. }| {
+                unsafe { &*(waiter as *const AtomicI64) }.fetch_add(1, Ordering::SeqCst);
+                waiter
+            })
+            .collect()
+    };
+    for waiter in woken {
+        unsafe { vx_wake_all(waiter as *const i64) };
+    }
+}
+
+/// For a test: VX_TEST_SELECT_PAUSE_MS holds a `select` between its first search and its watch,
+/// so that a send can come in between. The thread sleeps, so on the shared runtime the worker
+/// stops too.
+#[no_mangle]
+pub extern "C" fn vx_test_select_pause() {
+    static PAUSE: OnceLock<Option<Duration>> = OnceLock::new();
+    let pause = *PAUSE.get_or_init(|| {
+        let ms = std::env::var("VX_TEST_SELECT_PAUSE_MS").ok()?;
+        let Ok(ms) = ms.parse::<u64>() else {
+            eprintln!("vx: VX_TEST_SELECT_PAUSE_MS must be a number, not '{ms}'");
+            std::process::abort();
+        };
+        Some(Duration::from_millis(ms))
+    });
+    if let Some(pause) = pause {
+        std::thread::sleep(pause);
+    }
+}
+
+thread_local! {
+    /// Where the next `select` of the task that this thread runs starts its search: the index
+    /// after its last choice.
+    static SELECT_TURN: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+/// The index after the last choice of a `select` in this task.
+#[no_mangle]
+pub extern "C" fn vx_select_turn() -> i64 {
+    SELECT_TURN.with(|t| t.get())
+}
+
+/// A `select` of this task chose the index `next - 1`.
+#[no_mangle]
+pub extern "C" fn vx_select_chose(next: i64) {
+    SELECT_TURN.with(|t| t.set(next));
+}
+
+/// Swaps the turn of a task that does not run now with the turn of this thread.
+pub(crate) fn swap_select_turn(turn: &mut i64) {
+    SELECT_TURN.with(|t| *turn = t.replace(*turn));
 }
 
 /// The send numbers that a cancelled `send` left without a value, with the address of the words
@@ -1482,6 +1837,50 @@ mod tests {
         );
     }
 
+    /// A wake of a key adds 1 to each waiter that watches it, once for each watch, and to no other
+    /// waiter. After the unwatch, a wake does not touch the waiter.
+    #[test]
+    fn a_wake_of_a_key_adds_1_to_each_waiter_that_watches_it() {
+        let keys: [AtomicI64; 2] = std::array::from_fn(|_| AtomicI64::new(0));
+        let waiters: [AtomicI64; 3] = std::array::from_fn(|_| AtomicI64::new(0));
+        let (a, b) = (keys[0].as_ptr(), keys[1].as_ptr());
+        let w = |i: usize| waiters[i].as_ptr();
+        let counts = || {
+            waiters
+                .iter()
+                .map(|w| w.load(Ordering::SeqCst))
+                .collect::<Vec<_>>()
+        };
+        unsafe {
+            vx_watch(a, w(0));
+            vx_watch(a, w(1));
+            vx_watch(a, w(1));
+            vx_watch(b, w(2));
+        }
+        vx_wake_watchers(a);
+        assert_eq!(
+            counts(),
+            [1, 2, 0],
+            "a wake of a key did not add 1 for each watch of it"
+        );
+        vx_unwatch(a, w(1));
+        vx_wake_watchers(a);
+        assert_eq!(
+            counts(),
+            [2, 3, 0],
+            "an unwatch took more than one watch of a waiter"
+        );
+        vx_unwatch(a, w(0));
+        vx_unwatch(a, w(1));
+        vx_wake_watchers(a);
+        assert_eq!(
+            counts(),
+            [2, 3, 0],
+            "a wake touched a waiter after its unwatch"
+        );
+        vx_unwatch(b, w(2));
+    }
+
     struct Gate {
         rounds: AtomicI64,
         gate: AtomicI64,
@@ -1592,5 +1991,24 @@ mod tests {
         unsafe { crate::ffi::tasks::vx_tasks_end(group) };
         assert_eq!(entries, 1, "a task in a callback is on the list twice");
         assert!(parked, "a task in a callback counted as blocked twice");
+    }
+
+    // A precise reading before and after the coarse one. The thread can stop between two
+    // readings, so the test checks the lag against the reading before, and "ahead" against the
+    // reading after.
+    #[test]
+    fn the_coarse_clock_is_never_ahead_and_never_behind_by_more_than_its_lag() {
+        for _ in 0..100_000 {
+            let before = vx_clock_ns();
+            let coarse = coarse_clock_ns_of(coarse_reading());
+            let after = vx_clock_ns();
+            assert!(coarse >= 0, "the coarse clock is below 0");
+            assert!(coarse <= after, "the coarse clock is ahead");
+            assert!(
+                before - coarse <= clock::coarse_lag_ns(),
+                "the coarse clock is {} ns behind",
+                before - coarse
+            );
+        }
     }
 }

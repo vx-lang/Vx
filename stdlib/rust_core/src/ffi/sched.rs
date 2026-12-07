@@ -61,15 +61,17 @@ pub(crate) struct TaskLocals {
     pub(crate) to_stderr: bool,
     pub(crate) site: Option<crate::ffi::tasks::Site>,
     pub(crate) cancels: u32,
+    pub(crate) select_turn: i64,
 }
 
 impl TaskLocals {
     /// Swaps these values with the values of this thread.
-    fn swap_with_thread(&mut self) {
+    pub(crate) fn swap_with_thread(&mut self) {
         crate::ffi::tasks::swap_marks(&mut self.mark, &mut self.put_aside);
         lines::swap_with_thread(&mut self.line, &mut self.to_stderr);
         crate::ffi::tasks::swap_site(&mut self.site);
         crate::ffi::tasks::swap_cancels(&mut self.cancels);
+        crate::ffi::wait::swap_select_turn(&mut self.select_turn);
     }
 }
 
@@ -416,6 +418,10 @@ impl Scheduler {
 }
 
 fn start_thread(name: String, run: impl FnOnce() + Send + 'static) {
+    let run = move || {
+        crate::ffi::crash_report::give_this_thread_a_signal_stack();
+        run()
+    };
     if let Err(e) = std::thread::Builder::new().name(name).spawn(run) {
         eprintln!("vx: the system could not start a thread for the tasks: {e}");
         std::process::abort();
@@ -605,6 +611,13 @@ pub(crate) fn wake(FiberRef(fiber): FiberRef) {
             other => unreachable!("a wake of a fiber in state {other}"),
         }
     }
+}
+
+/// How many CPUs the program can run on: the CPUs of its affinity mask, and fewer when a cgroup
+/// gives it less CPU time. At least 1.
+#[no_mangle]
+pub extern "C" fn vx_available_parallelism() -> i64 {
+    std::thread::available_parallelism().map_or(1, |n| n.get() as i64)
 }
 
 #[cfg(test)]

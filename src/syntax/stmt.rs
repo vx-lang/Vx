@@ -123,10 +123,19 @@ pub struct AssignStmt {
     pub lhs: Expr,
     pub rhs: Expr,
     pub span: Span,
+    /// Set by the checker: `c = a @ b` or `c = a + b` on whole tensors writes the result into
+    /// the buffer that `c` holds, and the old value of `c` is not dropped. Both code generators
+    /// follow it.
+    pub in_place: bool,
 }
 impl AssignStmt {
     pub fn new(lhs: Expr, rhs: Expr, span: Span) -> Self {
-        Self { lhs, rhs, span }
+        Self {
+            lhs,
+            rhs,
+            span,
+            in_place: false,
+        }
     }
 }
 
@@ -237,6 +246,8 @@ pub struct MacroCallStmt {
     pub block_tree: Option<TokenTree>,
     pub has_semi: bool,
     pub span: Span,
+    /// The variables and parameters in scope at the call, as for `MacroCallExpr::locals`.
+    pub locals: Vec<Symbol>,
 }
 impl MacroCallStmt {
     pub fn new(
@@ -252,6 +263,7 @@ impl MacroCallStmt {
             block_tree,
             has_semi,
             span,
+            locals: Vec::new(),
         }
     }
 }
@@ -440,6 +452,7 @@ impl Statement {
                 lhs: e.lhs.substitute(mapping),
                 rhs: e.rhs.substitute(mapping),
                 span: e.span,
+                in_place: e.in_place,
             }),
             Statement::CompoundAssign(e) => Statement::CompoundAssign(CompoundAssignStmt {
                 lhs: e.lhs.substitute(mapping),
@@ -471,6 +484,7 @@ impl Statement {
                 block_tree: e.block_tree.clone(),
                 has_semi: e.has_semi,
                 span: e.span,
+                locals: e.locals.clone(),
             }),
             Statement::Drop(d) => Statement::Drop(d.clone()),
             Statement::Error(s) => Statement::Error(*s),

@@ -89,6 +89,10 @@ fn substitute_self(ty: &crate::syntax::Type, target: &crate::syntax::Type) -> cr
             *is_mut,
         ),
         Type::Verified(inner) => Type::Verified(Box::new(substitute_self(inner, target))),
+        Type::Distinct(inner) => Type::Distinct(Box::new(substitute_self(inner, target))),
+        Type::DisjointRanges(inner) => {
+            Type::DisjointRanges(Box::new(substitute_self(inner, target)))
+        }
         Type::Pinned(inner, topo) => {
             Type::Pinned(Box::new(substitute_self(inner, target)), topo.clone())
         }
@@ -343,11 +347,13 @@ pub fn fill_trait_defaults_in(program: &mut crate::syntax::Program, defaults: &T
                 ensures: signature.ensures.clone(),
                 where_transfers: Vec::new(),
                 is_unsafe: false,
-                is_pub: false,
+                visibility: crate::gid::Visibility::Private,
+                exported: false,
                 body,
                 doc_comment: None,
                 span: crate::syntax::Span::default(),
                 file: file.clone(),
+                package: None,
             });
         }
     }
@@ -475,9 +481,10 @@ fn const_int(
     let value = int_value(&decl.expr, decls, visiting);
     visiting.pop();
     let value = value?;
+    // An `i128` value fits every type of 128 bits or more that has a sign.
     let fits = match (elem.is_signed_int(), bits) {
-        (true, 128) => true,
-        (false, 128) => value >= 0,
+        (true, b) if b >= 128 => true,
+        (false, b) if b >= 128 => value >= 0,
         (true, b) => (-(1i128 << (b - 1))..(1i128 << (b - 1))).contains(&value),
         (false, b) => (0..(1i128 << b)).contains(&value),
     };
@@ -551,6 +558,8 @@ impl ConstExtents<'_> {
             | Type::Ref(inner, _)
             | Type::Borrow { inner, .. }
             | Type::Verified(inner)
+            | Type::Distinct(inner)
+            | Type::DisjointRanges(inner)
             | Type::Pinned(inner, _) => self.fold_type(inner),
             Type::GenericInstance(base, args) => {
                 self.fold_type(base);
@@ -618,6 +627,7 @@ impl ConstExtents<'_> {
 fn number(value: i128, span: Span, typed: bool) -> Expr {
     let value = value.to_string();
     Expr::Number(NumberExpr {
+        written: None,
         ty: typed.then(|| crate::parser::expr::default_number_elem(&value)),
         value: value.into(),
         span,

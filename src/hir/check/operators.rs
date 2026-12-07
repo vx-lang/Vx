@@ -358,6 +358,25 @@ impl<'a> TypeChecker<'a> {
             {
                 return target_ty;
             }
+            // A pointer to an integer to a pointer to an integer of the same width, as
+            // `"text" as *const u8`: the same bytes, read with the other sign.
+            (Type::Pointer(from, from_space, _), Type::Pointer(to, to_space, _))
+                if from_space == to_space
+                    && matches!(
+                        (from.as_ref(), to.as_ref()),
+                        (Type::Scalar(a), Type::Scalar(b)) if a.is_int_of_the_same_width(b)
+                    ) =>
+            {
+                return target_ty;
+            }
+            // Any pointer to `*const void` in the same memory: an address that no program can
+            // read through, as C's `void *`.
+            (Type::Pointer(_, from_space, _), Type::Pointer(to, to_space, _))
+                if matches!(to.as_ref(), Type::Struct(n, None) if n.as_ref() == "void")
+                    && from_space == to_space =>
+            {
+                return target_ty;
+            }
             (Type::Scalar(_), Type::Pointer(_, _, _)) => {
                 // Allow casting integers to pointers (e.g. 0 as *mut T)
                 if self.unsafe_is_missing() {
@@ -388,8 +407,11 @@ impl<'a> TypeChecker<'a> {
         rhs: &mut Expr,
         consume: bool,
     ) -> (Type, Type) {
-        let lhs_untyped_lit = crate::hir::expr::is_untyped_numeric_literal(lhs);
-        let rhs_untyped_lit = crate::hir::expr::is_untyped_numeric_literal(rhs);
+        // A `splat(x)` takes its vector type from the other operand, as a number with no
+        // written type does: `w - splat(2)`.
+        let is_splat = |e: &Expr| matches!(e, Expr::FunctionCall(fc) if fc.name.as_ref() == "splat" && fc.type_args.is_none());
+        let lhs_untyped_lit = crate::hir::expr::is_untyped_numeric_literal(lhs) || is_splat(lhs);
+        let rhs_untyped_lit = crate::hir::expr::is_untyped_numeric_literal(rhs) || is_splat(rhs);
         if rhs_untyped_lit && !lhs_untyped_lit {
             let lt = self.check_expr_type_flag(lhs, consume);
             let rt = self.check_expr_expecting(rhs, Some(lt.clone()), consume);
@@ -518,6 +540,22 @@ impl<'a> TypeChecker<'a> {
             Type::GenericInstance(base, _) => matches!(**base, Type::Struct(..) | Type::Enum(..)),
             _ => false,
         }
+    }
+
+    /// `operand_type` of `e`, with the diagnostics of the probe dropped. A function body that
+    /// the probe checks for the first time keeps its diagnostics, because no later check
+    /// repeats that body.
+    pub(crate) fn operand_type_without_diagnostics(&mut self, e: &Expr) -> Type {
+        let start = self.errors.len();
+        let outer = self.kept_from_probe.replace(Vec::new());
+        let ty = self.operand_type(e);
+        self.errors.inner.truncate(start);
+        let kept = std::mem::replace(&mut self.kept_from_probe, outer).expect("set above");
+        match &mut self.kept_from_probe {
+            Some(outer) => outer.extend(kept),
+            None => self.errors.inner.extend(kept),
+        }
+        ty
     }
 
     /// The type of an operator's left operand, worked out without checking it: the quick
@@ -658,7 +696,7 @@ impl<'a> TypeChecker<'a> {
                 // did not typecheck, and the stdlib `copy` is a copy-*into*
                 // rather than a duplication. That is enough for a test and never
                 // enough for a model, whose weights are read once per token.
-                if let (Some((el_ty_l, dims_l, top_l)), Some((el_ty_r, dims_r, _top_r))) = (
+                if let (Some((el_ty_l, dims_l, top_l)), Some((el_ty_r, dims_r, top_r))) = (
                     Self::as_tensor_operand(&lhs_ty),
                     Self::as_tensor_operand(&rhs_ty),
                 ) {
@@ -709,10 +747,40 @@ impl<'a> TypeChecker<'a> {
                                     return Type::Unknown;
                                 }
                             }
+                            // In a device region, the product goes to the memory that its
+                            // target names, such as registers for sums in `Memory::REG`. Tiles in
+                            // two memories, such as weights in HBM and activations in shared
+                            // memory, need such a target: a default would hide a copy.
+                            let target = self
+                                .expected_type
+                                .as_ref()
+                                .and_then(Self::as_tensor_operand)
+                                .and_then(|(_, _, t)| t.clone())
+                                .filter(|_| self.device_spawn.is_some());
+                            let top = match (top_l, top_r) {
+                                _ if target.is_some() => target,
+                                (Some(l), Some(r))
+                                    if l.space != r.space && self.device_spawn.is_some() =>
+                                {
+                                    self.errors.error_with_code(
+                                        crate::diagnostic::DiagnosticCode::E3004,
+                                        format!(
+                                            "the tiles of this `@` are in {} and in {}, so the \
+                                             product needs a target that names its memory; \
+                                             assign it to a tensor whose type names one",
+                                            l.as_written(),
+                                            r.as_written()
+                                        ),
+                                        Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
+                                    );
+                                    return Type::Unknown;
+                                }
+                                _ => top_l.clone(),
+                            };
                             return Type::Tensor(
                                 el_ty_l.clone(),
                                 vec![dims_l[0].clone(), dims_r[1].clone()],
-                                top_l.clone(),
+                                top,
                             );
                         }
                     }
@@ -723,23 +791,18 @@ impl<'a> TypeChecker<'a> {
                 // slice's shape (here `*` is elementwise; matmul is `@`/MatMul, handled above).
                 // These lower to vector ops (load/broadcast + arith.{mulf,addf,subf,divf}).
                 //
-                // Half-precision slices participate as STORAGE (Vx#320): they widen to f32 on
-                // load, so any op touching an f16/bf16 slice yields an F32 slice -- storage
-                // precision and arithmetic precision are separate decisions, and arithmetic is
-                // always f32. Narrowing back happens only at an explicit store into a half
-                // tensor, which the assignment rules govern.
+                // Two operands of one element type give that type, as scalars and tensors of
+                // rank 2 do: f16 + f16 is f16. Operands of two float types, such as an f16
+                // slice and an f32 scalar, give f32, which holds every f16 and bf16 value.
                 if matches!(
                     op,
                     BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div
                 ) {
-                    let l_half = Self::is_half_slice(&lhs_ty);
-                    let r_half = Self::is_half_slice(&rhs_ty);
-                    let l_slice = Self::is_f32_slice(&lhs_ty) || l_half;
-                    let r_slice = Self::is_f32_slice(&rhs_ty) || r_half;
+                    let l_slice = Self::is_f32_slice(&lhs_ty) || Self::is_half_slice(&lhs_ty);
+                    let r_slice = Self::is_f32_slice(&rhs_ty) || Self::is_half_slice(&rhs_ty);
                     // A half scalar is admitted alongside f32 for the same reason a half slice
-                    // is (Vx#320): it widens to f32 and the arithmetic happens there. Refusing
-                    // it here left `slice * f16_scalar` to fall through to the splat rule, which
-                    // typed it as a half slice and crashed the emitter.
+                    // is. Refusing it here left `slice * f16_scalar` to fall through to the
+                    // splat rule, which crashed the emitter.
                     let float_scalar = |t: &Type| {
                         matches!(
                             t,
@@ -750,14 +813,6 @@ impl<'a> TypeChecker<'a> {
                     };
                     let l_scalar = float_scalar(&lhs_ty);
                     let r_scalar = float_scalar(&rhs_ty);
-                    let l_half_scalar = matches!(
-                        lhs_ty,
-                        Type::Scalar(ElementType::F16) | Type::Scalar(ElementType::BF16)
-                    );
-                    let r_half_scalar = matches!(
-                        rhs_ty,
-                        Type::Scalar(ElementType::F16) | Type::Scalar(ElementType::BF16)
-                    );
                     // At least one slice operand; the other must be a slice or an f32 scalar.
                     let slice_op = match (l_slice, r_slice) {
                         (true, true) => true,      // slice OP slice
@@ -767,13 +822,19 @@ impl<'a> TypeChecker<'a> {
                     };
                     if slice_op {
                         let shape_side = if l_slice { &lhs_ty } else { &rhs_ty };
-                        if l_half || r_half || l_half_scalar || r_half_scalar {
-                            // The widened result: same shape and placement, f32 element.
-                            if let Type::Tensor(_, dims, top) = shape_side {
+                        let elem = |t: &Type| match t {
+                            Type::Scalar(e) => Some(e.clone()),
+                            other => Self::as_tensor_operand(other).map(|(e, _, _)| e.clone()),
+                        };
+                        let shape_elem = elem(shape_side);
+                        if elem(&lhs_ty) != elem(&rhs_ty) && shape_elem != Some(ElementType::F32) {
+                            // A half slice with another float type: the f32 result is a new
+                            // tensor of the same shape and placement, not a borrow.
+                            if let Some((_, dims, top)) = Self::as_tensor_operand(shape_side) {
                                 return Type::Tensor(ElementType::F32, dims.clone(), top.clone());
                             }
                         }
-                        return shape_side.clone();
+                        return Self::owned_tensor_result(shape_side);
                     }
                 }
 
@@ -820,9 +881,18 @@ impl<'a> TypeChecker<'a> {
                         Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
                     );
                 }
-                lhs_ty
+                Self::owned_tensor_result(&lhs_ty)
             }
             _ => panic!("Expected IndexAccess, got {:?}", expr),
+        }
+    }
+
+    /// The type of the result of an elementwise operation whose operand has type `operand`. The
+    /// result is a new tensor, also when the operand is a borrow of one, as in `&a + &a`.
+    fn owned_tensor_result(operand: &Type) -> Type {
+        match operand {
+            Type::Borrow { inner, .. } if matches!(**inner, Type::Tensor(..)) => (**inner).clone(),
+            other => other.clone(),
         }
     }
 
@@ -919,8 +989,9 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// The operand rule for `%`, the bitwise operators and the shifts: the three that have
-    /// no elementwise lowering and are not defined on every element type. Returns false,
-    /// having reported E3030, when the operands are outside what the operator accepts.
+    /// no elementwise lowering and are not defined on every element type. `+`, `-`, `*`
+    /// and `/` only refuse two bools. Returns false, having reported E3030, when the operands
+    /// are outside what the operator accepts.
     ///
     /// Shared by `a % b` and `a %= b` so the two cannot drift apart. Before this was
     /// shared, the compound form was checked by the plain assignment rule, which does not
@@ -944,13 +1015,53 @@ impl<'a> TypeChecker<'a> {
     ) -> bool {
         let bitwise = matches!(op, BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor);
         let shift = matches!(op, BinaryOp::Shl | BinaryOp::Shr);
+        // The other arithmetic operators take tensors too, so they refuse only two bools.
+        // As 1-bit integers, `true + true` would be `false`.
+        if matches!(
+            op,
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div
+        ) {
+            // A vector of bools, such as the result of `a < b` on vectors, is refused too.
+            let is_bool = |t: &Type| {
+                Self::scalar_elem(t) == Some(ElementType::Bool)
+                    || matches!(t, Type::Simd(ElementType::Bool, _))
+            };
+            // One `bool` and one number is a type mismatch, which the caller reports.
+            if !(is_bool(lhs_ty) && is_bool(rhs_ty)) {
+                return true;
+            }
+            // A shaped tensor has no `&`, `|` or `^` either, so the hint is for single values
+            // and vectors.
+            let has_bitwise =
+                |t: &Type| Self::single_value_elem(t).is_some() || matches!(t, Type::Simd(..));
+            let hint = if has_bitwise(lhs_ty) && has_bitwise(rhs_ty) {
+                ". For bools, use `&` (and), `|` (or) or `^` (xor)"
+            } else {
+                ""
+            };
+            self.errors.error_with_code(
+                crate::diagnostic::DiagnosticCode::E3030,
+                format!(
+                    "`{}` takes two numbers, got {} and {}{}",
+                    binary_op_symbol(op),
+                    lhs_ty,
+                    rhs_ty,
+                    hint
+                ),
+                Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
+            );
+            return false;
+        }
         if *op != BinaryOp::Rem && !bitwise && !shift {
             return true;
         }
-        let admissible = |t: &Type| match Self::single_value_elem(t) {
-            None => false,
-            Some(ElementType::Bool) => bitwise,
-            Some(e) => !((bitwise || shift) && e.is_float()),
+        // A vector takes `&`, `|` and `^` lane by lane, on lanes of integers or bools. It has
+        // no `%` and no shifts yet.
+        let admissible = |t: &Type| match (t, Self::single_value_elem(t)) {
+            (Type::Simd(e, _), _) => bitwise && !e.is_float(),
+            (_, None) => false,
+            (_, Some(ElementType::Bool)) => bitwise,
+            (_, Some(e)) => !((bitwise || shift) && e.is_float()),
         };
         if admissible(lhs_ty) && admissible(rhs_ty) {
             return true;
@@ -962,15 +1073,26 @@ impl<'a> TypeChecker<'a> {
         } else {
             "two numbers"
         };
-        self.errors.error_with_code(
-            crate::diagnostic::DiagnosticCode::E3030,
+        let is_vector = |t: &Type| matches!(t, Type::Simd(..));
+        let message = if !bitwise && (is_vector(lhs_ty) || is_vector(rhs_ty)) {
+            format!(
+                "`{}` does not take vectors yet, got {} and {}",
+                binary_op_symbol(op),
+                lhs_ty,
+                rhs_ty
+            )
+        } else {
             format!(
                 "`{}` takes {}, got {} and {}",
                 binary_op_symbol(op),
                 wanted,
                 lhs_ty,
                 rhs_ty
-            ),
+            )
+        };
+        self.errors.error_with_code(
+            crate::diagnostic::DiagnosticCode::E3030,
+            message,
             Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
         );
         false
@@ -991,31 +1113,41 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// The length of the text that `e` names: a string literal, or a `let` without `mut` whose
+    /// value is one.
+    pub(crate) fn text_len(&self, e: &Expr) -> Option<usize> {
+        match e {
+            Expr::StringLiteral(l) => Some(l.value.as_ref().len()),
+            Expr::Identifier(id) => {
+                let (depth, len) = self.string_literal_lets.get(id.name.as_ref())?;
+                (*depth == self.scope_depth_of(&id.name)).then_some(*len)
+            }
+            _ => None,
+        }
+    }
+
     /// `s == "hello"` as `c_str_equals(s, "hello", 6)`, and `!=` as its `!`. The bound is the
-    /// literal's length and its NUL. When both sides are literals, the call is in a `comptime`
-    /// block, so the comparison becomes `true` or `false` while compiling.
-    fn text_compare(expr: &Expr) -> Option<Expr> {
+    /// length of the text and its NUL. A name for a string literal counts as the literal. When
+    /// both sides are literals, the call is in a `comptime` block, so the comparison becomes
+    /// `true` or `false` while compiling.
+    fn text_compare(&self, expr: &Expr) -> Option<Expr> {
         let Expr::RelationalOp(RelationalOpExpr {
             lhs, op, rhs, span, ..
         }) = expr
         else {
             return None;
         };
-        let literal = match (&**lhs, &**rhs) {
-            (Expr::StringLiteral(l), _) | (_, Expr::StringLiteral(l)) => l,
-            _ => return None,
-        };
+        let len = self.text_len(lhs).or_else(|| self.text_len(rhs))?;
         if !matches!(op, RelationalOp::Eq | RelationalOp::NotEq) {
             return None;
         }
         let bound = Expr::Number(crate::syntax::NumberExpr::new(
-            (literal.value.as_ref().len() + 1).to_string(),
+            (len + 1).to_string(),
             Some(ElementType::I64),
             *span,
         ));
-        let mut compare = Expr::FunctionCall(crate::syntax::FunctionCallExpr::new(
+        let mut compare = Expr::FunctionCall(crate::syntax::FunctionCallExpr::by_the_compiler(
             "c_str_equals".into(),
-            None,
             vec![(**lhs).clone(), (**rhs).clone(), bound],
             *span,
         ));
@@ -1054,7 +1186,7 @@ impl<'a> TypeChecker<'a> {
         }
         // `==` or `!=` with a string literal compares the text: it is a call of `core::c_str`'s
         // `c_str_equals`, which the parser imports for such a program.
-        if let Some(call) = Self::text_compare(expr) {
+        if let Some(call) = self.text_compare(expr) {
             *expr = call;
             return self.check_expr_type_flag(expr, false);
         }
@@ -1136,6 +1268,7 @@ impl<'a> TypeChecker<'a> {
                     type_args: None,
                     args: vec![lhs_ref, rhs_ref],
                     span,
+                    by_the_compiler: false,
                 });
                 let ty = self.check_expr_type_flag(&mut call, false);
                 *expr = call;
@@ -1178,6 +1311,30 @@ impl<'a> TypeChecker<'a> {
                 {
                     return Type::Scalar(ElementType::Bool);
                 }
+                // `&a == &b` compares the values, as in Rust, but a reference does not compare
+                // with a value: `r < 6.0` with `r : &f32` needs `*r`.
+                // The number of `&` around a type, and the type inside them.
+                let borrows = |mut ty: &Type| {
+                    let mut depth = 0;
+                    while let Type::Borrow { inner, .. } = ty {
+                        depth += 1;
+                        ty = inner;
+                    }
+                    (depth, ty.clone())
+                };
+                let ((ld, li), (rd, ri)) = (borrows(&lhs_ty), borrows(&rhs_ty));
+                // An `Unknown` side already has its error, a name with no `let` say.
+                if ld != rd && li != Type::Unknown && ri != Type::Unknown {
+                    self.errors.error_with_code(
+                        crate::diagnostic::DiagnosticCode::E3005,
+                        format!(
+                            "`{symbol}` cannot compare {lhs_ty} with {rhs_ty}. Write `*` before \
+                             the reference to compare the value it points to"
+                        ),
+                        Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
+                    );
+                    return Type::Scalar(ElementType::Bool);
+                }
                 if self.is_struct_type(&lhs_ty) {
                     let at = if *span == crate::syntax::Span::default() {
                         lhs.span()
@@ -1192,6 +1349,13 @@ impl<'a> TypeChecker<'a> {
                 if let Type::Scalar(e) = &lhs_ty {
                     *operand_ty = Some(e.clone());
                 }
+                // Two vectors compare lane by lane, and give a vector of `bool`.
+                if let (Type::Simd(e, n), Type::Simd(re, rn)) = (&lhs_ty, &rhs_ty) {
+                    if e == re && n == rn {
+                        *operand_ty = Some(e.clone());
+                        return Type::Simd(ElementType::Bool, *n);
+                    }
+                }
                 // A relational compares element *values*, so wrapper differences
                 // (Pinned/Ref/Tensor vs a bare Scalar) are fine as long as the element
                 // types agree -- e.g. comparing a device-resident scalar to a constant.
@@ -1201,7 +1365,7 @@ impl<'a> TypeChecker<'a> {
                         (Some(a), Some(b)) if a == b
                     );
                 // An `Unknown` side already has its error, a use of a moved value say.
-                if !compatible && lhs_ty != Type::Unknown && rhs_ty != Type::Unknown {
+                if !compatible && li != Type::Unknown && ri != Type::Unknown {
                     self.errors.error_with_code(
                         crate::diagnostic::DiagnosticCode::E3005,
                         format!(
@@ -1219,13 +1383,15 @@ impl<'a> TypeChecker<'a> {
 
     pub(crate) fn check_logicalop_expr(&mut self, expr: &mut Expr) -> Type {
         match expr {
-            Expr::LogicalOp(LogicalOpExpr {
-                lhs,
-                op: _,
-                rhs,
-                span,
-            }) => {
+            Expr::LogicalOp(LogicalOpExpr { lhs, op, rhs, span }) => {
                 let (lhs_ty, rhs_ty) = self.check_operand_pair(lhs, rhs, false);
+                // `Unknown` is an error reported already.
+                let is_bool = |t: &Type| {
+                    matches!(
+                        t,
+                        Type::Scalar(ElementType::Bool) | Type::Generic(..) | Type::Unknown
+                    )
+                };
                 if !self.is_assignable(&lhs_ty, &rhs_ty) {
                     self.errors.error_with_code(
                         crate::diagnostic::DiagnosticCode::E3006,
@@ -1233,6 +1399,16 @@ impl<'a> TypeChecker<'a> {
                             "Type mismatch in logical operation: {} vs {}",
                             lhs_ty, rhs_ty
                         ),
+                        Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
+                    );
+                } else if !is_bool(&lhs_ty) || !is_bool(&rhs_ty) {
+                    let op = match op {
+                        LogicalOp::And => "&&",
+                        LogicalOp::Or => "||",
+                    };
+                    self.errors.error_with_code(
+                        crate::diagnostic::DiagnosticCode::E3006,
+                        format!("`{op}` takes two `bool` values, but both sides are {lhs_ty}"),
                         Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
                     );
                 }
@@ -1271,7 +1447,15 @@ impl<'a> TypeChecker<'a> {
                 expr: inner,
                 span,
             }) => {
-                let inner_ty = self.check_expr_type(inner);
+                let mut inner_ty = self.check_expr_type(inner);
+                // An untyped literal is past the largest `i64`, but `-9223372036854775808` is
+                // the smallest `i64`.
+                if let (UnaryOp::Neg, Expr::Number(n)) = (&*op, &mut **inner) {
+                    if n.ty.is_none() && format!("-{}", n.value).parse::<i64>().is_ok() {
+                        n.ty = Some(ElementType::I64);
+                        inner_ty = Type::Scalar(ElementType::I64);
+                    }
+                }
                 if let (UnaryOp::Neg, Expr::Number(n)) = (&*op, &**inner) {
                     if Self::scalar_elem(&inner_ty).is_some_and(|e| e.is_narrow_float()) {
                         let value = match n.value.as_ref().strip_prefix('-') {

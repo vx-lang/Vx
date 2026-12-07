@@ -1,0 +1,861 @@
+//===- bigint.vx - Vx Compiler ---------------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Integers and fractions of any size. The solver in
+// docs/discussions/a_solver_written_in_vx_that_replaces_z3.md uses them for exact arithmetic.
+//===----------------------------------------------------------------------===//
+
+import core::clone;
+import core::cmp;
+import core::convert;
+import core::num;
+import core::option;
+import core::panic;
+import std::string;
+import std::vec;
+
+// A limb is 32 bits, so the product of two limbs fits in a `u64`.
+const LIMB_BITS : u64 = 32u64;
+const LIMB_MASK : u64 = 4294967295u64;
+const LIMB_BASE : u64 = 4294967296u64;
+// The largest power of ten that fits in one limb.
+const DECIMAL_GROUP : u32 = 1000000000u32;
+
+/// An integer of any size.
+struct BigInt {
+  // True for a number below zero. Zero is never negative.
+  negative : bool,
+  // The magnitude in base 2^32, lowest limb first. The top limb is never zero, so zero has no
+  // limbs.
+  limbs : Vec<u32>,
+}
+
+impl BigInt {
+  /// The number 0.
+  pub fn zero() -> BigInt {
+    return BigInt {
+      negative : false, limbs : Vec<u32>::new()
+    };
+  }
+
+  /// The number `v`.
+  pub fn from_u64(v : u64) -> BigInt {
+    let mut limbs = Vec<u32>::with_capacity(2);
+    limbs.push((v & LIMB_MASK) as u32);
+    limbs.push((v >> LIMB_BITS) as u32);
+    return BigInt::make(false, limbs);
+  }
+
+  /// The number `v`.
+  pub fn from_i64(v : i64) -> BigInt {
+    if v < 0i64 {
+      // In two's complement, `0 - v` is the magnitude, also for the smallest `i64`.
+      let mut n = BigInt::from_u64(0u64 - (v as u64));
+      n.negative = true;
+      return n;
+    }
+    return BigInt::from_u64(v as u64);
+  }
+
+  /// The decimal number in `s`, such as `-42`. `None` when `s` is empty, or has a byte that is
+  /// not a digit after the optional `-`. Unsafe because `s` must end with a NUL byte.
+  pub unsafe fn from_c_str(s : *const i8) -> Option<BigInt> {
+    let mut i : i64 = 0i64;
+    let mut negative = false;
+    if unsafe { s[0i64] } == 45i8 {
+      negative = true;
+      i = 1i64;
+    }
+    let first_digit = i;
+    let mut limbs = Vec<u32>::new();
+    // The digits since the last group of nine, and 10 to the power of their count.
+    let mut group : u32 = 0u32;
+    let mut scale : u32 = 1u32;
+    loop {
+      let c = unsafe { s[i] };
+      if c == 0i8 {
+        break;
+      }
+      if c < 48i8 || c > 57i8 {
+        return Option<BigInt>::None();
+      }
+      group = group * 10u32 + ((c - 48i8) as u32);
+      scale = scale * 10u32;
+      if scale == DECIMAL_GROUP {
+        mul_add_limb(&mut limbs, scale, group);
+        group = 0u32;
+        scale = 1u32;
+      }
+      i += 1i64;
+    }
+    if i == first_digit {
+      return Option<BigInt>::None();
+    }
+    if scale > 1u32 {
+      mul_add_limb(&mut limbs, scale, group);
+    }
+    return Option<BigInt>::Some(BigInt::make(negative, limbs));
+  }
+
+  pub fn is_zero(self : &BigInt) -> bool {
+    return self.limbs.len() == 0;
+  }
+
+  pub fn is_negative(self : &BigInt) -> bool {
+    return self.negative;
+  }
+
+  /// -1, 0 or 1, by the sign of the number.
+  pub fn signum(self : &BigInt) -> i32 {
+    if self.negative {
+      return -1;
+    }
+    if self.is_zero() {
+      return 0;
+    }
+    return 1;
+  }
+
+  /// The number as an `i64`, or `None` when it does not fit.
+  pub fn to_i64(self : &BigInt) -> Option<i64> {
+    if self.limbs.len() > 2 {
+      return Option<i64>::None();
+    }
+    let mut m : u64 = 0u64;
+    if self.limbs.len() > 0 {
+      m = u64::from(self.limbs.get(0));
+    }
+    if self.limbs.len() > 1 {
+      m = m | (u64::from(self.limbs.get(1)) << LIMB_BITS);
+    }
+    if self.negative {
+      if m > 9223372036854775808u64 {
+        return Option<i64>::None();
+      }
+      return Option<i64>::Some((0u64 - m) as i64);
+    }
+    if m > 9223372036854775807u64 {
+      return Option<i64>::None();
+    }
+    return Option<i64>::Some(m as i64);
+  }
+
+  /// `-self`.
+  pub fn negate(self : &BigInt) -> BigInt {
+    return BigInt::make(!self.negative, copy_limbs(&self.limbs));
+  }
+
+  /// The number without its sign.
+  pub fn abs(self : &BigInt) -> BigInt {
+    return BigInt::make(false, copy_limbs(&self.limbs));
+  }
+
+  /// `self + other`.
+  pub fn add(self : &BigInt, other : &BigInt) -> BigInt {
+    return add_signed(self.negative, &self.limbs, other.negative, &other.limbs);
+  }
+
+  /// `self - other`.
+  pub fn sub(self : &BigInt, other : &BigInt) -> BigInt {
+    return add_signed(self.negative, &self.limbs, !other.negative, &other.limbs);
+  }
+
+  /// `self * other`.
+  pub fn mul(self : &BigInt, other : &BigInt) -> BigInt {
+    // The product of two numbers of one limb each fits in a `u64`.
+    if self.limbs.len() <= 1 && other.limbs.len() <= 1 {
+      return signed_u64(self.negative != other.negative, limbs_u64(&self.limbs) * limbs_u64(&other.limbs));
+    }
+    return BigInt::make(self.negative != other.negative, mul_limbs(&self.limbs, &other.limbs));
+  }
+
+  /// The quotient and the remainder of `self / other`, rounded toward zero like `/` and `%` on
+  /// `i64`. So the remainder has the sign of `self`. Stops the program when `other` is zero.
+  pub fn div_rem(self : &BigInt, other : &BigInt) -> (BigInt, BigInt) {
+    if other.is_zero() {
+      panic("BigInt::div_rem: division by zero");
+    }
+    // Numbers of at most two limbs each divide in a `u64`.
+    if self.limbs.len() <= 2 && other.limbs.len() <= 2 {
+      let a = limbs_u64(&self.limbs);
+      let b = limbs_u64(&other.limbs);
+      return (signed_u64(self.negative != other.negative, a / b), signed_u64(self.negative, a % b));
+    }
+    let (q, r) = div_rem_limbs(&self.limbs, &other.limbs);
+    return (BigInt::make(self.negative != other.negative, q), BigInt::make(self.negative, r));
+  }
+
+  /// The quotient for which the remainder is never negative, like `div` in SMT-LIB and
+  /// `i64::div_euclid`. Stops the program when `other` is zero.
+  pub fn div_euclid(self : &BigInt, other : &BigInt) -> BigInt {
+    let (q, r) = self.div_rem(other);
+    if !r.negative {
+      return q;
+    }
+    if other.negative {
+      return q.add(&BigInt::from_i64(1i64));
+    }
+    return q.sub(&BigInt::from_i64(1i64));
+  }
+
+  /// The remainder that is never negative, like `mod` in SMT-LIB and `i64::rem_euclid`. Stops
+  /// the program when `other` is zero.
+  pub fn rem_euclid(self : &BigInt, other : &BigInt) -> BigInt {
+    let (_q, r) = self.div_rem(other);
+    if !r.negative {
+      return r;
+    }
+    return r.add(&other.abs());
+  }
+
+  /// The greatest common divisor, which is never negative. The divisor of 0 and 0 is 0.
+  pub fn gcd(self : &BigInt, other : &BigInt) -> BigInt {
+    // For numbers of at most two limbs each, Euclid's algorithm runs in a `u64`.
+    if self.limbs.len() <= 2 && other.limbs.len() <= 2 {
+      let mut a = limbs_u64(&self.limbs);
+      let mut b = limbs_u64(&other.limbs);
+      while b != 0u64 {
+        let r = a % b;
+        a = b;
+        b = r;
+      }
+      return BigInt::from_u64(a);
+    }
+    let mut a = copy_limbs(&self.limbs);
+    let mut b = copy_limbs(&other.limbs);
+    while b.len() > 0 {
+      let (_q, r) = div_rem_limbs(&a, &b);
+      a = b;
+      b = r;
+    }
+    return BigInt::make(false, a);
+  }
+
+  /// The number in decimal, such as `-42`.
+  pub fn to_string(self : &BigInt) -> String {
+    let groups = decimal_groups(&self.limbs);
+    let ptr = unsafe { vx_string_with_len(text_len(&groups, self.negative)) };
+    let _written = unsafe {
+      write_text(&groups, self.negative, vx_string_as_mut_ptr(ptr), 0i64)
+    };
+    return unsafe { String::from_raw(ptr) };
+  }
+
+  // A number with the two rules of the type: no zero limb at the top, and no negative zero.
+  fn make(negative : bool, limbs : Vec<u32>) -> BigInt {
+    let mut l = limbs;
+    trim(&mut l);
+    let is_negative = negative && l.len() > 0;
+    return BigInt {
+      negative : is_negative, limbs : l
+    };
+  }
+}
+
+impl Clone for BigInt {
+  fn clone(self : &BigInt) -> BigInt {
+    return BigInt {
+      negative : self.negative, limbs : copy_limbs(&self.limbs)
+    };
+  }
+}
+
+impl PartialEq for BigInt {
+  fn eq(self : &BigInt, other : &BigInt) -> bool {
+    return self.negative == other.negative && compare_limbs(&self.limbs, &other.limbs) == Ordering::Equal;
+  }
+}
+
+impl Eq for BigInt {}
+
+impl Ord for BigInt {
+  fn cmp(self : &BigInt, other : &BigInt) -> Ordering {
+    if self.negative != other.negative {
+      return if self.negative {
+        Ordering::Less
+      } else {
+        Ordering::Greater
+      };
+    }
+    let magnitude = compare_limbs(&self.limbs, &other.limbs);
+    if !self.negative {
+      return magnitude;
+    }
+    // For two negative numbers, the larger magnitude is the smaller number.
+    match magnitude {
+      Ordering::Less => {
+        return Ordering::Greater;
+      },
+      Ordering::Greater => {
+        return Ordering::Less;
+      },
+      Ordering::Equal => {
+        return Ordering::Equal;
+      }
+    }
+  }
+}
+
+/// A fraction in lowest terms. The denominator is positive, so each number has one form.
+struct Rational {
+  numerator : BigInt,
+  // Positive, and shares no divisor with the numerator except 1.
+  denominator : BigInt,
+}
+
+impl Rational {
+  /// The number 0.
+  pub fn zero() -> Rational {
+    return Rational::from_i64(0i64);
+  }
+
+  /// The number `n`.
+  pub fn from_i64(n : i64) -> Rational {
+    return Rational {
+      numerator : BigInt::from_i64(n), denominator : BigInt::from_i64(1i64)
+    };
+  }
+
+  /// The number `n`.
+  pub fn from_bigint(n : &BigInt) -> Rational {
+    return Rational {
+      numerator : n.clone(), denominator : BigInt::from_i64(1i64)
+    };
+  }
+
+  /// `numerator / denominator` in lowest terms. Stops the program when `denominator` is zero.
+  pub fn new(numerator : &BigInt, denominator : &BigInt) -> Rational {
+    if denominator.is_zero() {
+      panic("Rational::new: the denominator is zero");
+    }
+    // A denominator of 1 needs no GCD.
+    if is_one(denominator) {
+      return Rational {
+        numerator : numerator.clone(), denominator : denominator.clone()
+      };
+    }
+    let g = numerator.gcd(denominator);
+    let (n, _n_rest) = numerator.div_rem(&g);
+    let (d, _d_rest) = denominator.div_rem(&g);
+    if d.negative {
+      return Rational {
+        numerator : n.negate(), denominator : d.negate()
+      };
+    }
+    return Rational {
+      numerator : n, denominator : d
+    };
+  }
+
+  /// The numerator, which has the sign of the number.
+  pub fn numerator(self : &Rational) -> BigInt {
+    return self.numerator.clone();
+  }
+
+  /// The denominator, which is always positive.
+  pub fn denominator(self : &Rational) -> BigInt {
+    return self.denominator.clone();
+  }
+
+  pub fn is_zero(self : &Rational) -> bool {
+    return self.numerator.is_zero();
+  }
+
+  pub fn is_negative(self : &Rational) -> bool {
+    return self.numerator.negative;
+  }
+
+  /// -1, 0 or 1, by the sign of the number.
+  pub fn signum(self : &Rational) -> i32 {
+    return self.numerator.signum();
+  }
+
+  /// Whether the denominator is 1.
+  pub fn is_integer(self : &Rational) -> bool {
+    return is_one(&self.denominator);
+  }
+
+  /// `-self`.
+  pub fn negate(self : &Rational) -> Rational {
+    return Rational {
+      numerator : self.numerator.negate(), denominator : self.denominator.clone()
+    };
+  }
+
+  /// The number without its sign.
+  pub fn abs(self : &Rational) -> Rational {
+    return Rational {
+      numerator : self.numerator.abs(), denominator : self.denominator.clone()
+    };
+  }
+
+  /// `self + other`.
+  pub fn add(self : &Rational, other : &Rational) -> Rational {
+    // The sum of two whole numbers needs no GCD.
+    if self.is_integer() && other.is_integer() {
+      return Rational {
+        numerator : self.numerator.add(&other.numerator), denominator : BigInt::from_u64(1u64)
+      };
+    }
+    let top = self.numerator.mul(&other.denominator).add(&other.numerator.mul(&self.denominator));
+    return Rational::new(&top, &self.denominator.mul(&other.denominator));
+  }
+
+  /// `self - other`.
+  pub fn sub(self : &Rational, other : &Rational) -> Rational {
+    return self.add(&other.negate());
+  }
+
+  /// `self * other`.
+  pub fn mul(self : &Rational, other : &Rational) -> Rational {
+    // The product of two whole numbers needs no GCD.
+    if self.is_integer() && other.is_integer() {
+      return Rational {
+        numerator : self.numerator.mul(&other.numerator), denominator : BigInt::from_u64(1u64)
+      };
+    }
+    return Rational::new(&self.numerator.mul(&other.numerator), &self.denominator.mul(&other.denominator));
+  }
+
+  /// `self / other`. Stops the program when `other` is zero.
+  pub fn div(self : &Rational, other : &Rational) -> Rational {
+    if other.is_zero() {
+      panic("Rational::div: division by zero");
+    }
+    return Rational::new(&self.numerator.mul(&other.denominator), &self.denominator.mul(&other.numerator));
+  }
+
+  /// The largest integer that is not above the number.
+  pub fn floor(self : &Rational) -> BigInt {
+    // The denominator is positive, so the Euclidean quotient rounds down.
+    return self.numerator.div_euclid(&self.denominator);
+  }
+
+  /// The smallest integer that is not below the number.
+  pub fn ceil(self : &Rational) -> BigInt {
+    return self.numerator.negate().div_euclid(&self.denominator).negate();
+  }
+
+  /// The number in decimal, such as `-7/2`, or `3` when the denominator is 1.
+  pub fn to_string(self : &Rational) -> String {
+    let top = decimal_groups(&self.numerator.limbs);
+    let mut len = text_len(&top, self.numerator.negative);
+    let integer = self.is_integer();
+    let bottom = decimal_groups(&self.denominator.limbs);
+    if !integer {
+      len += 1i64 + text_len(&bottom, false);
+    }
+    let ptr = unsafe { vx_string_with_len(len) };
+    let buf = unsafe { vx_string_as_mut_ptr(ptr) };
+    let mut at = unsafe {
+      write_text(&top, self.numerator.negative, buf, 0i64)
+    };
+    if !integer {
+      unsafe { buf[at] = 47i8; }
+      at += 1i64;
+      let _written = unsafe { write_text(&bottom, false, buf, at) };
+    }
+    return unsafe { String::from_raw(ptr) };
+  }
+}
+
+impl Clone for Rational {
+  fn clone(self : &Rational) -> Rational {
+    return Rational {
+      numerator : self.numerator.clone(), denominator : self.denominator.clone()
+    };
+  }
+}
+
+// Each number has one form, so equal numbers have equal parts.
+impl PartialEq for Rational {
+  fn eq(self : &Rational, other : &Rational) -> bool {
+    return self.numerator.eq(&other.numerator) && self.denominator.eq(&other.denominator);
+  }
+}
+
+impl Eq for Rational {}
+
+impl Ord for Rational {
+  fn cmp(self : &Rational, other : &Rational) -> Ordering {
+    if self.is_integer() && other.is_integer() {
+      return self.numerator.cmp(&other.numerator);
+    }
+    // Both denominators are positive, so a/b < c/d exactly when a*d < c*b.
+    return self.numerator.mul(&other.denominator).cmp(&other.numerator.mul(&self.denominator));
+  }
+}
+
+// Whether `n` is 1.
+fn is_one(n : &BigInt) -> bool {
+  return !n.negative && n.limbs.len() == 1 && n.limbs.get(0) == 1u32;
+}
+
+// A magnitude of at most two limbs as a `u64`.
+fn limbs_u64(a : &Vec<u32>) -> u64 {
+  let mut m : u64 = 0u64;
+  if a.len() > 0 {
+    m = u64::from(a.get(0));
+  }
+  if a.len() > 1 {
+    m = m | (u64::from(a.get(1)) << LIMB_BITS);
+  }
+  return m;
+}
+
+// The number with the sign `negative` and the magnitude `m`. Zero is never negative.
+fn signed_u64(negative : bool, m : u64) -> BigInt {
+  let mut n = BigInt::from_u64(m);
+  n.negative = negative && m != 0u64;
+  return n;
+}
+
+// a + b, where each number is a sign and a magnitude. Numbers of at most one limb each add in a
+// `u64`, with no loop over the limbs.
+fn add_signed(a_negative : bool, a : &Vec<u32>, b_negative : bool, b : &Vec<u32>) -> BigInt {
+  if a.len() <= 1 && b.len() <= 1 {
+    let x = limbs_u64(a);
+    let y = limbs_u64(b);
+    if a_negative == b_negative {
+      return signed_u64(a_negative, x + y);
+    }
+    if x < y {
+      return signed_u64(b_negative, y - x);
+    }
+    return signed_u64(a_negative, x - y);
+  }
+  if a_negative == b_negative {
+    return BigInt::make(a_negative, add_limbs(a, b));
+  }
+  match compare_limbs(a, b) {
+    Ordering::Less => {
+      return BigInt::make(b_negative, sub_limbs(b, a));
+    },
+    _ => {
+      return BigInt::make(a_negative, sub_limbs(a, b));
+    }
+  }
+}
+
+// A magnitude in groups of nine decimal digits, lowest group first. Zero is one group.
+fn decimal_groups(limbs : &Vec<u32>) -> Vec<u32> {
+  let mut groups = Vec<u32>::new();
+  let mut rest = copy_limbs(limbs);
+  while rest.len() > 0 {
+    let (q, r) = div_rem_limb(&rest, DECIMAL_GROUP);
+    groups.push(r);
+    rest = q;
+  }
+  if groups.len() == 0 {
+    groups.push(0u32);
+  }
+  return groups;
+}
+
+// The length of the decimal text of `groups`, with a `-` in front when `negative`.
+fn text_len(groups : &Vec<u32>, negative : bool) -> i64 {
+  let mut len : i64 = groups.get(groups.len() - 1).decimal_len() + 9i64 * i64::from(groups.len() - 1);
+  if negative {
+    len += 1i64;
+  }
+  return len;
+}
+
+// Writes the decimal text of `groups` to `buf[at..]`, and returns how many bytes that took.
+// Unsafe because nothing checks that the buffer has room for `text_len` bytes.
+unsafe fn write_text(groups : &Vec<u32>, negative : bool, buf : *mut i8, at : i64) -> i64 {
+  let mut pos = at;
+  if negative {
+    unsafe { buf[pos] = 45i8; }
+    pos += 1i64;
+  }
+  pos += unsafe { groups.get(groups.len() - 1).write_decimal(buf, pos) };
+  // Each lower group has nine digits, with zeros in front.
+  let mut g = groups.len() - 2;
+  while g >= 0 {
+    let mut x = groups.get(g);
+    let mut k : i64 = 8i64;
+    while k >= 0i64 {
+      unsafe { buf[pos + k] = (48u32 + x % 10u32) as i8; }
+      x = x / 10u32;
+      k -= 1i64;
+    }
+    pos += 9i64;
+    g -= 1;
+  }
+  return pos - at;
+}
+
+// Removes the zero limbs at the top.
+fn trim(limbs : &mut Vec<u32>) -> void {
+  while limbs.len() > 0 && limbs.get(limbs.len() - 1) == 0u32 {
+    let _top = limbs.pop();
+  }
+}
+
+fn copy_limbs(a : &Vec<u32>) -> Vec<u32> {
+  let mut out = Vec<u32>::with_capacity(a.len());
+  for i in 0..a.len() {
+    out.push(a.get(i));
+  }
+  return out;
+}
+
+// A vector of `n` zero limbs.
+fn zero_limbs(n : i32) -> Vec<u32> {
+  let mut out = Vec<u32>::with_capacity(n);
+  for _i in 0..n {
+    out.push(0u32);
+  }
+  return out;
+}
+
+fn compare_limbs(a : &Vec<u32>, b : &Vec<u32>) -> Ordering {
+  if a.len() != b.len() {
+    return if a.len() < b.len() {
+      Ordering::Less
+    } else {
+      Ordering::Greater
+    };
+  }
+  let mut i = a.len() - 1;
+  while i >= 0 {
+    let x = a.get(i);
+    let y = b.get(i);
+    if x != y {
+      return if x < y {
+        Ordering::Less
+      } else {
+        Ordering::Greater
+      };
+    }
+    i -= 1;
+  }
+  return Ordering::Equal;
+}
+
+fn add_limbs(a : &Vec<u32>, b : &Vec<u32>) -> Vec<u32> {
+  let n = if a.len() > b.len() {
+    a.len()
+  } else {
+    b.len()
+  };
+  let mut out = Vec<u32>::with_capacity(n + 1);
+  let mut carry : u64 = 0u64;
+  for i in 0..n {
+    let mut sum : u64 = carry;
+    if i < a.len() {
+      sum += u64::from(a.get(i));
+    }
+    if i < b.len() {
+      sum += u64::from(b.get(i));
+    }
+    out.push((sum & LIMB_MASK) as u32);
+    carry = sum >> LIMB_BITS;
+  }
+  if carry != 0u64 {
+    out.push(carry as u32);
+  }
+  return out;
+}
+
+// a - b, for a magnitude `a` that is at least `b`.
+fn sub_limbs(a : &Vec<u32>, b : &Vec<u32>) -> Vec<u32> {
+  let mut out = Vec<u32>::with_capacity(a.len());
+  let mut borrow : u64 = 0u64;
+  for i in 0..a.len() {
+    let have = u64::from(a.get(i));
+    let mut take : u64 = borrow;
+    if i < b.len() {
+      take += u64::from(b.get(i));
+    }
+    if have >= take {
+      out.push((have - take) as u32);
+      borrow = 0u64;
+    } else {
+      out.push((have + LIMB_BASE - take) as u32);
+      borrow = 1u64;
+    }
+  }
+  if borrow != 0u64 {
+    panic("BigInt: sub_limbs got a smaller first number. This is a bug in std::bigint.");
+  }
+  trim(&mut out);
+  return out;
+}
+
+fn mul_limbs(a : &Vec<u32>, b : &Vec<u32>) -> Vec<u32> {
+  if a.len() == 0 || b.len() == 0 {
+    return Vec<u32>::new();
+  }
+  let mut out = zero_limbs(a.len() + b.len());
+  for i in 0..a.len() {
+    let x = u64::from(a.get(i));
+    let mut carry : u64 = 0u64;
+    for j in 0..b.len() {
+      // At most (2^32 - 1)^2 + 2 * (2^32 - 1), which is 2^64 - 1.
+      let t = x * u64::from(b.get(j)) + u64::from(out.get(i + j)) + carry;
+      out.set(i + j, (t & LIMB_MASK) as u32);
+      carry = t >> LIMB_BITS;
+    }
+    out.set(i + b.len(), carry as u32);
+  }
+  trim(&mut out);
+  return out;
+}
+
+// limbs = limbs * m + a.
+fn mul_add_limb(limbs : &mut Vec<u32>, m : u32, a : u32) -> void {
+  let factor = u64::from(m);
+  let mut carry : u64 = u64::from(a);
+  for i in 0..limbs.len() {
+    let t = u64::from(limbs.get(i)) * factor + carry;
+    limbs.set(i, (t & LIMB_MASK) as u32);
+    carry = t >> LIMB_BITS;
+  }
+  if carry != 0u64 {
+    limbs.push(carry as u32);
+  }
+}
+
+// The quotient and the remainder of two magnitudes. `b` is not zero.
+fn div_rem_limbs(a : &Vec<u32>, b : &Vec<u32>) -> (Vec<u32>, Vec<u32>) {
+  if compare_limbs(a, b) == Ordering::Less {
+    return (Vec<u32>::new(), copy_limbs(a));
+  }
+  if b.len() == 1 {
+    let (q, r) = div_rem_limb(a, b.get(0));
+    let mut rest = Vec<u32>::new();
+    rest.push(r);
+    trim(&mut rest);
+    return (q, rest);
+  }
+  return div_rem_long(a, b);
+}
+
+// The quotient and the remainder of a magnitude divided by one limb `d`, which is not zero.
+fn div_rem_limb(a : &Vec<u32>, d : u32) -> (Vec<u32>, u32) {
+  let mut q = zero_limbs(a.len());
+  let divisor = u64::from(d);
+  let mut rem : u64 = 0u64;
+  let mut i = a.len() - 1;
+  while i >= 0 {
+    let cur = (rem << LIMB_BITS) | u64::from(a.get(i));
+    q.set(i, (cur / divisor) as u32);
+    rem = cur % divisor;
+    i -= 1;
+  }
+  trim(&mut q);
+  return (q, rem as u32);
+}
+
+// a * 2^shift, for a shift below 32. The result can have one more limb than `a`.
+fn shift_left_limbs(a : &Vec<u32>, shift : u64) -> Vec<u32> {
+  let mut out = Vec<u32>::with_capacity(a.len() + 1);
+  let mut carry : u64 = 0u64;
+  for i in 0..a.len() {
+    let t = (u64::from(a.get(i)) << shift) | carry;
+    out.push((t & LIMB_MASK) as u32);
+    carry = t >> LIMB_BITS;
+  }
+  if carry != 0u64 {
+    out.push(carry as u32);
+  }
+  return out;
+}
+
+// a / 2^shift, rounded down, for a shift below 32.
+fn shift_right_limbs(a : &Vec<u32>, shift : u64) -> Vec<u32> {
+  let mut out = zero_limbs(a.len());
+  // The bits that the limb above shifts down into this one.
+  let mut from_above : u64 = 0u64;
+  let mut i = a.len() - 1;
+  while i >= 0 {
+    let x = u64::from(a.get(i));
+    out.set(i, ((x >> shift) | from_above) as u32);
+    from_above = (x << (LIMB_BITS - shift)) & LIMB_MASK;
+    i -= 1;
+  }
+  trim(&mut out);
+  return out;
+}
+
+// Long division of a magnitude `a` by a magnitude `b` of two or more limbs, with `a >= b`.
+// Algorithm D of Knuth, The Art of Computer Programming, volume 2, section 4.3.1.
+fn div_rem_long(a : &Vec<u32>, b : &Vec<u32>) -> (Vec<u32>, Vec<u32>) {
+  let n = b.len();
+  let m = a.len() - n;
+  // Shift both numbers until the top bit of the divisor is set. Then the estimate of each
+  // quotient digit is at most 2 too large.
+  let shift = u64::from(b.get(n - 1).leading_zeros());
+  let v = shift_left_limbs(b, shift);
+  let mut u = shift_left_limbs(a, shift);
+  while u.len() < a.len() + 1 {
+    u.push(0u32);
+  }
+  let mut q = zero_limbs(m + 1);
+  let top = u64::from(v.get(n - 1));
+  let next = u64::from(v.get(n - 2));
+  let mut j = m;
+  while j >= 0 {
+    // Estimate the quotient digit from the top two limbs, and lower the estimate while the
+    // third limb shows that it is too large.
+    let num = (u64::from(u.get(j + n)) << LIMB_BITS) | u64::from(u.get(j + n - 1));
+    let mut qhat = num / top;
+    let mut rhat = num % top;
+    let mut lowered = 0;
+    while rhat < LIMB_BASE && (qhat >= LIMB_BASE || qhat * next > ((rhat << LIMB_BITS) | u64::from(u.get(j + n - 2)))) {
+      qhat -= 1u64;
+      rhat += top;
+      lowered += 1;
+      if lowered > 2 {
+        panic("BigInt: a quotient digit was more than 2 too large. This is a bug in std::bigint.");
+      }
+    }
+    // Subtract qhat * v from the limbs j to j + n of u.
+    let mut carry : u64 = 0u64;
+    let mut borrow : u64 = 0u64;
+    for i in 0..n {
+      let p = qhat * u64::from(v.get(i)) + carry;
+      carry = p >> LIMB_BITS;
+      let take = (p & LIMB_MASK) + borrow;
+      let have = u64::from(u.get(i + j));
+      if have >= take {
+        u.set(i + j, (have - take) as u32);
+        borrow = 0u64;
+      } else {
+        u.set(i + j, (have + LIMB_BASE - take) as u32);
+        borrow = 1u64;
+      }
+    }
+    let take = carry + borrow;
+    let have = u64::from(u.get(j + n));
+    if have >= take {
+      u.set(j + n, (have - take) as u32);
+      q.set(j, qhat as u32);
+    } else {
+      // The estimate was still one too large, so add v back once.
+      u.set(j + n, (have + LIMB_BASE - take) as u32);
+      q.set(j, (qhat - 1u64) as u32);
+      let mut c : u64 = 0u64;
+      for i in 0..n {
+        let t = u64::from(u.get(i + j)) + u64::from(v.get(i)) + c;
+        u.set(i + j, (t & LIMB_MASK) as u32);
+        c = t >> LIMB_BITS;
+      }
+      u.set(j + n, ((u64::from(u.get(j + n)) + c) & LIMB_MASK) as u32);
+    }
+    j -= 1;
+  }
+  trim(&mut q);
+  // The remainder is in the low n limbs of u, still shifted.
+  let mut low = Vec<u32>::with_capacity(n);
+  for i in 0..n {
+    low.push(u.get(i));
+  }
+  return (q, shift_right_limbs(&low, shift));
+}

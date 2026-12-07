@@ -14,6 +14,7 @@
 //===----------------------------------------------------------------------===//
 
 use crate::arch::{Level, LevelKind};
+use crate::hir::check::across_proof::Claim;
 use crate::hir::check::{across_lanes, lanes};
 use crate::syntax::stmt::{ForLoopStmt, Statement};
 use crate::syntax::{ElementType, Expr, RelationalOp, Span};
@@ -68,7 +69,7 @@ struct Ctx {
     strict_ifs: bool,
 }
 
-struct Walk<'g> {
+struct Walk<'g, 'p> {
     graph: &'g crate::arch::TransferCostGraph,
     errors: Vec<(String, Span)>,
     /// The level of each `across` loop, by the position of its clause, with the lanes of a
@@ -81,10 +82,17 @@ struct Walk<'g> {
     auto_schedule: bool,
     /// The memories with `scope: cta` or `scope: sm`, whose tensors the lanes of a block share.
     shared: HashSet<String>,
-    /// The parameters with an `atomic` clause, for each function that has one.
-    contracts: HashMap<String, Vec<usize>>,
-    /// The names of the generic functions, to name an instance by its template in a message.
-    templates: HashSet<String>,
+    /// The memories with `scope: thread`, the registers.
+    registers: HashSet<String>,
+    /// The tensors in `registers` that the code of a block makes, with the position of the `let`
+    /// and the type of the tensor.
+    register_tiles: Vec<(String, Span, crate::syntax::Type)>,
+    /// The functions of the program and the instances that the checker made, for `callees`.
+    env: &'g crate::hir::GlobalAstEnv<'g>,
+    instances: &'g [(crate::syntax::Function, u64)],
+    /// What the proof of an `across` loop reads about the functions that it calls. The walk
+    /// builds it at the first `across` loop, because that reads every function of the program.
+    callees: Option<Callees>,
     /// The size of the tensor of each lane reduction, from the type checker.
     lane_sizes: HashMap<Span, u64>,
     /// The shape of the tile of each `lanes::copy` out of shared memory, from the type checker.
@@ -95,6 +103,42 @@ struct Walk<'g> {
     lane_matmuls: HashSet<Span>,
     /// The parameters of the function that are `&` tensors, not `&mut`.
     read_only: HashSet<String>,
+    /// The parameters that are `Distinct` tensors or `DisjointRanges` tables, with the type of
+    /// their elements. A name that the body binds again is not here.
+    claims: HashMap<String, (Claim, ElementType)>,
+    /// Whether a call to this function writes only the callee's own frame, which the checker
+    /// froze before it checked any body. A call to such a function writes nothing a pass of the
+    /// loop may race with.
+    pure: &'p dyn Fn(&str) -> bool,
+}
+
+/// What the proof of an `across` loop reads about the functions that the program can call.
+struct Callees {
+    /// The parameters with an `atomic` clause, for each function that has one.
+    contracts: HashMap<String, Vec<usize>>,
+    effects: super::call_effects::CallEffects,
+    /// The names of the generic functions, to name an instance by its template in a message.
+    templates: HashSet<String>,
+}
+
+impl Callees {
+    fn of(
+        env: &crate::hir::GlobalAstEnv<'_>,
+        instances: &[(crate::syntax::Function, u64)],
+    ) -> Self {
+        use super::atomic_contracts::{atomic_contracts_of, known_functions};
+        Callees {
+            contracts: atomic_contracts_of(known_functions(env, instances)),
+            effects: super::call_effects::CallEffects::from_functions(known_functions(
+                env, instances,
+            )),
+            templates: env
+                .generic_functions
+                .keys()
+                .map(|k| k.as_ref().to_string())
+                .collect(),
+        }
+    }
 }
 
 /// A lane reduction in the code of a level.
@@ -122,6 +166,28 @@ impl crate::hir::TypeChecker<'_> {
             })
             .map(|(name, _)| name.as_ref().to_string())
             .collect();
+        let bound = bound_names(body);
+        let claims = params
+            .iter()
+            .filter(|(name, _)| !bound.contains(name.as_ref()))
+            .filter_map(|(name, ty)| {
+                let ty = match ty {
+                    crate::syntax::Type::Borrow { inner, .. } => inner,
+                    ty => ty,
+                };
+                let (claim, t) = match ty {
+                    crate::syntax::Type::Distinct(t) => (Claim::Distinct, t),
+                    crate::syntax::Type::DisjointRanges(t) => (Claim::DisjointRanges, t),
+                    _ => return None,
+                };
+                match &**t {
+                    crate::syntax::Type::Tensor(el, ..) => {
+                        Some((name.as_ref().to_string(), (claim, el.clone())))
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
         let shared = self
             .env
             .memories
@@ -134,35 +200,48 @@ impl crate::hir::TypeChecker<'_> {
             })
             .map(|d| d.name.as_ref().to_string())
             .collect();
-        let mut walk = Walk {
-            graph: self.transfer_cost_graph,
-            errors: Vec::new(),
-            found: HashMap::new(),
-            largest_ends: HashMap::new(),
-            auto_schedule: self.worker.global.auto_schedule_levels,
-            shared,
-            contracts: self.atomic_contracts(),
-            templates: self
-                .env
-                .generic_functions
-                .keys()
-                .map(|k| k.as_ref().to_string())
-                .collect(),
-            lane_sizes: self.lane_reductions.clone(),
-            lane_copies_out: self.lane_copies_out.clone(),
-            lane_calls: Vec::new(),
-            lane_matmuls: HashSet::new(),
-            read_only,
+        let registers = self
+            .env
+            .memories
+            .values()
+            .filter(|d| d.scope == Some(crate::syntax::Scope::Thread))
+            .map(|d| d.name.as_ref().to_string())
+            .collect();
+        // The purity fact is read, not computed here, so the walk only borrows the checker. The
+        // tile field is written back after the borrow ends.
+        let (mut errors, register_tiles) = {
+            let pure = |name: &str| self.spawn_pure_before_checking(name);
+            let mut walk = Walk {
+                graph: self.transfer_cost_graph,
+                errors: Vec::new(),
+                found: HashMap::new(),
+                largest_ends: HashMap::new(),
+                auto_schedule: self.worker.global.auto_schedule_levels,
+                shared,
+                registers,
+                register_tiles: Vec::new(),
+                env: self.env,
+                instances: &self.mono.functions,
+                callees: None,
+                lane_sizes: self.lane_reductions.clone(),
+                lane_copies_out: self.lane_copies_out.clone(),
+                lane_calls: Vec::new(),
+                lane_matmuls: HashSet::new(),
+                read_only,
+                claims,
+                pure: &pure,
+            };
+            walk.stmts(body, &Ctx::default());
+            mark_stmts(body, &walk.found);
+            check_sizes_at_launch(body, &walk.largest_ends, !walk.errors.is_empty());
+            walk.lane_reductions(body);
+            (walk.errors, std::mem::take(&mut walk.register_tiles))
         };
-        walk.stmts(body, &Ctx::default());
-        mark_stmts(body, &walk.found);
-        check_sizes_at_launch(body, &walk.largest_ends, !walk.errors.is_empty());
-        walk.lane_reductions(body);
+        self.block_register_tiles = register_tiles;
         // The proof of an outer loop also walks the inner loops, so one place can come twice.
         let mut seen = HashSet::new();
-        walk.errors
-            .retain(|(_, at)| seen.insert((at.line, at.column)));
-        for (msg, at) in walk.errors {
+        errors.retain(|(_, at)| seen.insert((at.line, at.column)));
+        for (msg, at) in errors {
             self.errors.error_with_code(
                 crate::diagnostic::DiagnosticCode::E6032,
                 msg,
@@ -170,6 +249,61 @@ impl crate::hir::TypeChecker<'_> {
             );
         }
     }
+}
+
+/// The names that a `let`, a loop, a closure or a `match` arm in `stmts` binds, at any depth.
+fn bound_names(stmts: &[Statement]) -> HashSet<String> {
+    fn pattern(p: &crate::syntax::expr::Pattern, out: &mut HashSet<String>) {
+        match p {
+            crate::syntax::expr::Pattern::Identifier(n) => {
+                out.insert(n.as_ref().to_string());
+            }
+            crate::syntax::expr::Pattern::EnumVariant(_, _, Some(ps)) => {
+                ps.iter().for_each(|p| pattern(p, out));
+            }
+            _ => {}
+        }
+    }
+    // The names that the statements of one block bind, and the statements of its loops. It does
+    // not look into expressions: `visit_exprs` below reaches each nested block once.
+    fn statements(stmts: &[Statement], out: &mut HashSet<String>) {
+        for s in stmts {
+            match s {
+                Statement::LetDecl(l) => {
+                    out.insert(l.name.as_ref().to_string());
+                }
+                Statement::ForLoop(f) => {
+                    out.insert(f.iter.to_string());
+                    statements(&f.body, out);
+                }
+                Statement::Loop(l) => statements(&l.body, out),
+                _ => {}
+            }
+        }
+    }
+    let mut out = HashSet::new();
+    statements(stmts, &mut out);
+    crate::syntax::visit_exprs(stmts, &mut |e| match e {
+        Expr::If(i) => {
+            statements(&i.then_block, &mut out);
+            if let Some(b) = &i.else_block {
+                statements(b, &mut out);
+            }
+        }
+        Expr::Match(m) => m.arms.iter().for_each(|a| {
+            pattern(&a.pattern, &mut out);
+            statements(&a.body, &mut out);
+        }),
+        Expr::UnsafeBlock(b) => statements(&b.stmts, &mut out),
+        Expr::ComptimeBlock(b) => statements(&b.stmts, &mut out),
+        Expr::SpawnOn(b) => statements(&b.stmts, &mut out),
+        Expr::TaskBlock(b) => statements(&b.stmts, &mut out),
+        Expr::Closure(c) => c.params.iter().for_each(|(n, _)| {
+            out.insert(n.as_ref().to_string());
+        }),
+        _ => {}
+    });
+    out
 }
 
 /// The integer that `e` is when it is a literal.
@@ -219,9 +353,37 @@ fn kind_word(kind: LevelKind) -> &'static str {
     }
 }
 
-impl Walk<'_> {
+impl<'g, 'p> Walk<'g, 'p> {
     fn error(&mut self, msg: String, at: Span) {
         self.errors.push((msg, at));
+    }
+
+    /// An `mlir!` block with `threads : N`. Every thread of the threadgroup runs it, so it is in
+    /// the code of a loop of blocks, and the block of the topology has `N` lanes.
+    fn threadgroup_block(&mut self, m: &crate::syntax::expr::InlineMlirExpr, ctx: &Ctx) {
+        if !ctx.axes.last().is_some_and(|a| a.kind == LevelKind::Blocks) {
+            self.error(
+                "an `mlir!` block with `threads` must be in the code of a loop of blocks, outside \
+                 its subgroup and lane loops, because every thread of the block runs it"
+                    .to_string(),
+                m.span,
+            );
+            return;
+        }
+        let n = u64::from(m.threads.unwrap_or(1));
+        let region = ctx.region.as_ref();
+        let max = region
+            .and_then(|r| r.levels.as_ref())
+            .and_then(|levels| levels.iter().find_map(|l| l.max_lanes));
+        if let (Some(max), Some(r)) = (max, region) {
+            if n > max {
+                let message = format!(
+                    "this `mlir!` block asks for {n} threads, but a block of `{}` has at most {max}",
+                    r.name
+                );
+                self.error(message, m.span);
+            }
+        }
     }
 
     fn stmts(&mut self, stmts: &[Statement], ctx: &Ctx) {
@@ -304,9 +466,7 @@ impl Walk<'_> {
                 continue;
             }
             let start = i;
-            while i < stmts.len() && !across_lanes::holds_across(&stmts[i]) {
-                i += 1;
-            }
+            i = across_lanes::stretch_end(stmts, start, &lane0);
             across_lanes::runs_on_lane0(&stmts[start..i], &mut lane0);
             after.extend(std::iter::repeat_n(lane0.clone(), i - start));
         }
@@ -331,10 +491,10 @@ impl Walk<'_> {
         for at in found {
             self.error(
                 "a region with `across` loops may have a matmul of whole tensors only as a \
-                 statement `c = c + a @ b` or `c = a @ b` in the code of a subgroup loop, outside \
-                 its lane loops. The code generator sends any other matmul to cuBLAS, which a GPU \
-                 kernel cannot call. Write its loops in the region, or do the matmul before the \
-                 region"
+                    statement `c = c + a @ b` or `c = a @ b` in the code of a loop of blocks or \
+                    subgroups, outside its lane loops. The code generator sends any other matmul to \
+                    cuBLAS, which a GPU kernel cannot call. Write its loops in the region, or do the \
+                    matmul before the region"
                     .to_string(),
                 at,
             );
@@ -361,11 +521,22 @@ impl Walk<'_> {
             return;
         }
         let space = crate::hir::flatten::tensor_alloc_placement(fc).map(|p| p.space.name());
+        // A tile in registers with a row for each subgroup. Whether the registers can hold it is
+        // decided at the end of the function, with its uses.
+        if let (true, Some(ty)) = (
+            space.as_ref().is_some_and(|s| self.registers.contains(s)),
+            fc.type_args.as_ref().and_then(|t| t.first()),
+        ) {
+            self.register_tiles
+                .push((l.name.to_string(), l.span, ty.clone()));
+            return;
+        }
         if !space.as_ref().is_some_and(|s| self.shared.contains(s)) {
             self.error(
                 "the lanes of a block share a tensor that the code of the block makes outside its \
                  lane loops, so it goes in a memory with `scope: cta` or `scope: sm`, such as \
-                 `Memory::SMEM`. A tensor for each lane is made inside a lane loop"
+                 `Memory::SMEM`, or in registers as a tile of sums for each subgroup. A tensor \
+                 for each lane is made inside a lane loop"
                     .to_string(),
                 l.span,
             );
@@ -403,6 +574,9 @@ impl Walk<'_> {
     }
 
     fn stmt(&mut self, s: &Statement, ctx: &Ctx) {
+        if let Some(m) = across_lanes::threadgroup_block(s) {
+            self.threadgroup_block(m, ctx);
+        }
         match s {
             Statement::ForLoop(f) => {
                 self.expr(&f.iterable, ctx);
@@ -553,7 +727,7 @@ impl Walk<'_> {
             ctx.region.clone(),
             ctx.axes.last(),
         ) {
-            if axis.kind != LevelKind::Subgroups {
+            if !matches!(axis.kind, LevelKind::Subgroups | LevelKind::Blocks) {
                 return;
             }
             self.reads_lane0(lanes::MATMUL, &[m.acc, m.lhs, m.rhs], ctx);
@@ -622,19 +796,22 @@ impl Walk<'_> {
             }
             Expr::If(i) => {
                 self.expr(&i.cond, ctx);
-                let branches = || i.then_block.iter().chain(i.else_block.iter().flatten());
-                let around = branches().any(across_lanes::holds_across);
-                // An `if` that cannot jump lets every lane get to the barrier.
-                let mut jumps = false;
-                let stmts: Vec<Statement> = branches().cloned().collect();
-                across_lanes::visit_stmts(&stmts, &mut |s| {
-                    jumps |= matches!(
-                        s,
-                        Statement::Break(_) | Statement::Continue(_) | Statement::Return(_)
-                    );
-                });
-                if Self::stretch_level(ctx) && (around || (ctx.strict_ifs && jumps)) {
-                    self.uniform_around(&i.cond, "this condition", ctx);
+                if Self::stretch_level(ctx) {
+                    let branches = || std::iter::once(&i.then_block).chain(&i.else_block);
+                    let around = branches().flatten().any(across_lanes::holds_across);
+                    // An `if` that cannot jump lets every lane get to the barrier.
+                    let mut jumps = false;
+                    for b in branches() {
+                        across_lanes::visit_stmts(b, &mut |s| {
+                            jumps |= matches!(
+                                s,
+                                Statement::Break(_) | Statement::Continue(_) | Statement::Return(_)
+                            );
+                        });
+                    }
+                    if around || (ctx.strict_ifs && jumps) {
+                        self.uniform_around(&i.cond, "this condition", ctx);
+                    }
                 }
                 let inner = Self::inner(ctx);
                 self.stmts(&i.then_block, &inner);
@@ -671,20 +848,15 @@ impl Walk<'_> {
             // The other expressions hold no statements, but they can hold an expression that
             // does, such as `1 + if c { .. } else { .. }`.
             _ => {
-                let mut subs: Vec<Expr> = Vec::new();
-                crate::syntax::visit_expr(e, &mut |s| {
-                    if !std::ptr::eq(s, e) && holds_statements(s) {
-                        subs.push(s.clone());
+                let mut outermost: Vec<&Expr> = Vec::new();
+                crate::syntax::visit_expr_pruned(e, &mut |s| {
+                    if std::ptr::eq(s, e) || !holds_statements(s) {
+                        return true;
                     }
+                    outermost.push(s);
+                    false
                 });
-                // `visit_expr` also visits what a found expression holds; keep the outermost.
-                let mut seen: Vec<Expr> = Vec::new();
-                for s in subs {
-                    if !seen.iter().any(|o| contains(o, &s)) {
-                        seen.push(s);
-                    }
-                }
-                for s in &seen {
+                for s in outermost {
                     self.expr(s, ctx);
                 }
             }
@@ -714,7 +886,7 @@ impl Walk<'_> {
             }
         });
         for (name, at) in elsewhere {
-            let place = if lanes::lane_routine(&name).is_some_and(|(op, _)| op.is_statement()) {
+            let place = if lanes::lane_routine(&name).is_some_and(|r| r.is_statement()) {
                 "a statement of its own"
             } else {
                 "the whole value of a `let`"
@@ -730,21 +902,30 @@ impl Walk<'_> {
         }
         let calls = std::mem::take(&mut self.lane_calls);
         for c in &calls {
-            let copy = lanes::lane_routine(&c.name).is_some_and(|(op, _)| {
+            // A scaled matmul in the code of a subgroup, like a matmul with `@`, runs on its 32
+            // lanes. In the code of a block, all the lanes of the block compute it.
+            if lanes::lane_routine(&c.name).is_some_and(|r| r.op == lanes::LaneOp::MatmulScaled) {
+                if c.scope == LevelKind::Subgroups {
+                    self.needs_subgroups_of_32(c);
+                }
+                continue;
+            }
+            let copy = lanes::lane_routine(&c.name).is_some_and(|r| {
                 matches!(
-                    op,
+                    r.op,
                     lanes::LaneOp::CopyAsync
                         | lanes::LaneOp::CopyWait
                         | lanes::LaneOp::Copy
                         | lanes::LaneOp::Fill
                         | lanes::LaneOp::ScaleRows
+                        | lanes::LaneOp::Prefetch
                 )
             });
             if copy {
                 // The copy reports the size, so its wait does not report it again.
-                let start = lanes::lane_routine(&c.name).is_some_and(|(op, _)| {
+                let start = lanes::lane_routine(&c.name).is_some_and(|r| {
                     matches!(
-                        op,
+                        r.op,
                         lanes::LaneOp::CopyAsync
                             | lanes::LaneOp::Copy
                             | lanes::LaneOp::Fill
@@ -759,7 +940,7 @@ impl Walk<'_> {
             let Some(&n) = self.lane_sizes.get(&c.at) else {
                 continue;
             };
-            if lanes::lane_routine(&c.name).is_some_and(|(op, _)| op.is_sort()) {
+            if lanes::lane_routine(&c.name).is_some_and(|r| r.op.is_sort()) {
                 self.lane_sort_sizes(c, n, &block_lanes);
                 continue;
             }
@@ -1294,12 +1475,18 @@ impl Walk<'_> {
             }
         }
         // L4: no pass may touch a place that another pass writes.
+        let callees = self
+            .callees
+            .get_or_insert_with(|| Callees::of(self.env, self.instances));
         match crate::hir::check::across_proof::across_loop_race(
             f,
             kind_word(level.kind),
-            &self.contracts,
-            &self.templates,
+            &callees.contracts,
+            &callees.effects,
+            &callees.templates,
             &self.lane_copies_out,
+            &self.claims,
+            self.pure,
         ) {
             Err((why, at)) => self.error(why, at),
             Ok(ends) => {
@@ -1526,11 +1713,4 @@ fn holds_statements(e: &Expr) -> bool {
             | Expr::ComptimeBlock(_)
             | Expr::Closure(_)
     )
-}
-
-/// Whether `inner` is inside `outer`.
-fn contains(outer: &Expr, inner: &Expr) -> bool {
-    let mut found = false;
-    crate::syntax::visit_expr(outer, &mut |e| found |= e == inner);
-    found
 }
