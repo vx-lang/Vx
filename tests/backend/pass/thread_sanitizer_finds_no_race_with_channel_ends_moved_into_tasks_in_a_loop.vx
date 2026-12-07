@@ -6,8 +6,9 @@
 //
 //===----------------------------------------------------------------------===//
 // In each pass of a loop, a task moves a struct that holds a channel end. The loop gives the
-// struct a new value in each pass. If a task read the struct from the loop's memory and not
-// from its own copy, ThreadSanitizer would report a race with the write of the next pass.
+// struct a new value in each pass. A task must read the struct from its own copy. A task that
+// read it from the memory of the loop would race with the write of the next pass. ThreadSanitizer
+// would report that race.
 //
 // - `receivers`: each task moves the `Receiver` of its own channel, and receives `100 + pass`.
 // - `senders`: each task moves a clone of one `Sender`, and sends `200 + pass`.

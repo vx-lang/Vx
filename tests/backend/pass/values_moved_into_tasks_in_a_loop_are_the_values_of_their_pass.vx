@@ -15,8 +15,7 @@
 // - `sender_two_fields_deep`: the `Sender` is in a struct in a struct.
 // - `one_field_moved`: each task moves one field of a struct and reads another.
 // - `field_read_before_the_whole_value`: each task reads the `id` of a struct, and then moves the
-//   whole struct. The struct holds no channel end, so the task reads it only where the code
-//   says so.
+//   whole struct. Both the read and the move must get the struct of the task's own pass.
 // - `copy_struct_read_by_field`: each task reads one field of a `Copy` struct.
 // - `borrow_joined_in_the_same_pass`: each task writes a field of a struct of its pass, and the
 //   pass joins the task. The task must write the struct itself, not a copy, so the main code

@@ -11,6 +11,10 @@
 // - `borrowed_counter`: a task writes a variable, and the code joins the task in the same pass.
 //   The `spawn` stores the address of the variable in the environment.
 //
+// The CHECK lines are written by hand. Do not run `utils/update_mlir_test_checks.rs` on this
+// file. It would write the whole module, about 1,600 lines, and it cannot run a RUN line that
+// pipes into `vx-opt`.
+//
 // REQUIRES: flat-codegen
 // RUN: vxc %s --emit-mlir --disable-mlir-optimizations | vx-opt --pass-pipeline="builtin.module(convert-vx-to-standard)" | FileCheck %s
 // CHECK-LABEL: func.func @moved_sender

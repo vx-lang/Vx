@@ -1700,10 +1700,11 @@ fn pattern_binds(p: &crate::syntax::Pattern, name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use crate::syntax::{visit_exprs, Expr};
+    use crate::syntax::{visit_exprs, Expr, TaskBlockKind};
 
     /// Checks the function `main` of `src`, and gives the names that its tasks take at their
-    /// `spawn`: the names that the task moves or copies.
+    /// `spawn`: the names that the task moves or copies. Fails when `main` has no task, so an
+    /// empty list always comes from a task that takes nothing.
     fn names_taken_at_spawn(src: &str) -> Vec<String> {
         let mut lexer = crate::lexer::Lexer::new(src);
         let tokens = lexer.tokenize();
@@ -1725,17 +1726,23 @@ mod tests {
             .find(|f| f.name.as_ref() == "main")
             .expect("the program has a `main`");
         checker.check_function(main);
-        assert!(
-            checker.errors.is_empty(),
+        assert_eq!(
+            checker.errors.error_count(),
+            0,
             "the program has errors: {:?}",
             checker.errors
         );
         let mut names = Vec::new();
+        let mut tasks = 0;
         visit_exprs(&main.body, &mut |e| {
             if let Expr::UnsafeBlock(block) = e {
+                if matches!(block.task, Some(TaskBlockKind::Spawn)) {
+                    tasks += 1;
+                }
                 names.extend(block.takes.iter().map(|n| n.to_string()));
             }
         });
+        assert!(tasks > 0, "the checker made no task from a `spawn`");
         names.sort();
         names
     }
@@ -1790,6 +1797,25 @@ mod tests {
                 t.join();
               }};
               show(h.id);
+              return 0;
+            }}"
+        );
+        assert_eq!(names_taken_at_spawn(&src), Vec::<String>::new());
+    }
+
+    // A `Copy` variable that the task writes. The task must write the variable outside, so the
+    // rule for a written variable wins over the rule for a `Copy` value.
+    #[test]
+    fn a_task_does_not_take_a_copy_variable_that_it_writes() {
+        let src = format!(
+            "{TYPES}
+            fn main() -> i32 {{
+              let mut n : i64 = 1;
+              tasks {{
+                let t = spawn {{ n = n + 1; }};
+                t.join();
+              }};
+              show(n);
               return 0;
             }}"
         );
