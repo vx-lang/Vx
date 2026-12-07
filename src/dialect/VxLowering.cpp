@@ -11072,6 +11072,104 @@ struct LookupOrZeroOpLowering : public OpRewritePattern<vx::LookupOrZeroOp> {
   }
 };
 
+/// `vx.rsqrt_estimate` as the estimate instruction of the target:
+///
+/// - x86-64 with AVX-512: `vrsqrt14ps` or `vrsqrt14pd`, with a relative error
+///   below 2^-14. A vector of 128 or 256 bits also needs AVX512VL.
+/// - other x86-64: `rsqrtps` for 4 `f32` lanes, and for 8 with AVX, with a
+///   relative error below 1.5 * 2^-12.
+/// - AArch64: `frsqrte` and one step of `frsqrts` for a vector of 128 bits.
+///   `frsqrts(a, b)` is `(3 - a * b) / 2`, so `y * frsqrts(x * y, y)` is one
+///   step of Newton's method, and the relative error is below 2^-12.
+///
+/// Any other target or vector gets `1 / sqrt(x)`, which has no error.
+///
+/// The module attribute `vx.cpu_features`, a list of feature names, gives the
+/// features of an x86-64 target. Without it, they are the features of the
+/// machine that runs the compiler, because `llc` gets `-mcpu=native`.
+struct RsqrtEstimateOpLowering : public OpRewritePattern<vx::RsqrtEstimateOp> {
+  using OpRewritePattern<vx::RsqrtEstimateOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(vx::RsqrtEstimateOp op,
+                                PatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    Value x = op.getX();
+    auto type = cast<VectorType>(op.getType());
+    Type element = type.getElementType();
+    bool f32 = element.isF32();
+    int64_t lanes = type.getNumElements();
+    int64_t bits = lanes * (f32 ? 32 : 64);
+    auto module = op->getParentOfType<ModuleOp>();
+    auto call = [&](const Twine &name, ValueRange args) -> Value {
+      return LLVM::CallIntrinsicOp::create(rewriter, loc, type,
+                                           rewriter.getStringAttr(name), args)
+          .getResult(0);
+    };
+
+    llvm::Triple target = targetOf(module);
+    if (target.getArch() == llvm::Triple::x86_64) {
+      auto has = [&](StringRef feature) { return cpuHas(module, feature); };
+      if ((bits == 512 && has("avx512f")) ||
+          ((bits == 128 || bits == 256) && has("avx512f") && has("avx512vl"))) {
+        // The other two operands are the lanes to keep and a mask: all ones
+        // keeps none of them.
+        Type maskType = rewriter.getIntegerType(lanes > 8 ? 16 : 8);
+        Value all = LLVM::ConstantOp::create(
+            rewriter, loc, maskType, rewriter.getIntegerAttr(maskType, -1));
+        rewriter.replaceOp(op, call(Twine("llvm.x86.avx512.rsqrt14.") +
+                                        (f32 ? "ps." : "pd.") + Twine(bits),
+                                    {x, x, all}));
+        return success();
+      }
+      if (f32 && bits == 128) {
+        rewriter.replaceOp(op, call("llvm.x86.sse.rsqrt.ps", {x}));
+        return success();
+      }
+      if (f32 && bits == 256 && has("avx")) {
+        rewriter.replaceOp(op, call("llvm.x86.avx.rsqrt.ps.256", {x}));
+        return success();
+      }
+    }
+    if (target.getArch() == llvm::Triple::aarch64 && bits == 128) {
+      StringRef suffix = f32 ? "v4f32" : "v2f64";
+      Value y = call(Twine("llvm.aarch64.neon.frsqrte.") + suffix, {x});
+      Value xy = LLVM::FMulOp::create(rewriter, loc, x, y);
+      Value step = call(Twine("llvm.aarch64.neon.frsqrts.") + suffix, {xy, y});
+      rewriter.replaceOpWithNewOp<LLVM::FMulOp>(op, y, step);
+      return success();
+    }
+    Value one = LLVM::ConstantOp::create(
+        rewriter, loc, type,
+        DenseElementsAttr::get(type, rewriter.getFloatAttr(element, 1.0)));
+    Value root = LLVM::SqrtOp::create(rewriter, loc, x);
+    rewriter.replaceOpWithNewOp<LLVM::FDivOp>(op, one, root);
+    return success();
+  }
+
+  /// The triple of the module, or else the machine that runs the compiler.
+  static llvm::Triple targetOf(ModuleOp module) {
+    if (auto name = module ? module->getAttrOfType<StringAttr>(
+                                 LLVM::LLVMDialect::getTargetTripleAttrName())
+                           : nullptr)
+      return llvm::Triple(name.getValue());
+    return llvm::Triple(llvm::sys::getProcessTriple());
+  }
+
+  static bool cpuHas(ModuleOp module, StringRef feature) {
+    if (auto list = module ? module->getAttrOfType<ArrayAttr>("vx.cpu_features")
+                           : nullptr)
+      return llvm::any_of(list, [&](Attribute a) {
+        auto name = dyn_cast<StringAttr>(a);
+        return name && name.getValue() == feature;
+      });
+    if (llvm::Triple(llvm::sys::getProcessTriple()).getArch() !=
+        llvm::Triple::x86_64)
+      return false;
+    static const llvm::StringMap<bool> host = llvm::sys::getHostCPUFeatures();
+    return host.lookup(feature);
+  }
+};
+
 //===----------------------------------------------------------------------===//
 // The two expansions of each lane op (`LaneOpInterface`)
 //===----------------------------------------------------------------------===//
@@ -14304,6 +14402,7 @@ struct ConvertVxToLLVMPass
     target.addIllegalOp<vx::BarrierOp>();
     target.addIllegalOp<vx::SubgroupScheduleBarrierOp>();
     target.addIllegalOp<vx::LookupOrZeroOp>();
+    target.addIllegalOp<vx::RsqrtEstimateOp>();
 
     LLVMTypeConverter typeConverter(&getContext());
     RewritePatternSet patterns(&getContext());
@@ -14317,6 +14416,7 @@ struct ConvertVxToLLVMPass
     patterns.add<BarrierOpLowering>(&getContext());
     patterns.add<SubgroupScheduleBarrierOpLowering>(&getContext());
     patterns.add<LookupOrZeroOpLowering>(&getContext());
+    patterns.add<RsqrtEstimateOpLowering>(&getContext());
     patterns.add<LaneOpLowering>(&getContext());
 
     adoptDeclaredRuntimeFns(getOperation());
