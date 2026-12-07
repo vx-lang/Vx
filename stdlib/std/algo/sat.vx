@@ -11,9 +11,11 @@
 //===----------------------------------------------------------------------===//
 
 import core::convert;
+import core::hint;
 import core::mem;
 import core::option;
 import core::panic;
+import core::ptr;
 import core::result;
 import std::string;
 import std::vec;
@@ -978,6 +980,11 @@ impl Solver {
       let p = self.trail.get(self.qhead);
       self.qhead += 1;
       self.propagations += 1i64;
+      // Prefetch the watches of the next literal on the trail, which the next pass reads.
+      if self.qhead < self.trail.len() {
+        let next = negate(self.trail.get(self.qhead));
+        prefetch_read(self.watches[next].as_mut_ptr() as *const i64);
+      }
       let false_lit = negate(p);
       // The watches of `false_lit` go to `spare`, and back after the loop. Each clause that moves
       // gets a watch on a literal that is not false, so no push reaches `watches[false_lit]`.
@@ -988,6 +995,11 @@ impl Solver {
       while i < n {
         let w = self.spare.get(i);
         i += 1;
+        // Prefetch the clause of the next watch, for the next pass.
+        if i < n {
+          let c_next = watch_clause(self.spare.get(i));
+          prefetch_read(offset(self.arena.as_mut_ptr() as *const i32, c_next as i64));
+        }
         let blocker = watch_blocker(w);
         if self.values.get(blocker) == TRUE {
           self.spare.set(j, w);

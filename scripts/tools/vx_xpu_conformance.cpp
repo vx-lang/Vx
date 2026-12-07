@@ -122,6 +122,7 @@ struct DType {
 // to a nibble.
 static const DType kDtypes[] = {
     {"f32", VX_DTYPE_F32, 4, true},  {"f16", VX_DTYPE_F16, 2, true},
+    {"bf16", VX_DTYPE_BF16, 2, true},
     {"i8", VX_DTYPE_I8, 1, false},   {"u8", VX_DTYPE_I8, 1, false},
     {"i16", VX_DTYPE_I16, 2, false}, {"u16", VX_DTYPE_I16, 2, false},
     {"i32", VX_DTYPE_I32, 4, false}, {"u32", VX_DTYPE_I32, 4, false},
@@ -197,6 +198,27 @@ static float floatOfHalf(uint16_t h) {
   return f;
 }
 
+/// fp32 to the nearest bf16, by round-to-nearest-even. A bf16 keeps the top
+/// 16 bits of an fp32, so the rounding is the one addition to the low half.
+/// Written out for the same reason as `halfOf`: the fill is then the same on
+/// any host.
+static uint16_t bf16Of(float value) {
+  uint32_t bits;
+  std::memcpy(&bits, &value, 4);
+  const uint32_t low = bits & 0xFFFF;
+  uint32_t high = bits >> 16;
+  if (low > 0x8000 || (low == 0x8000 && (high & 1)))
+    high += 1;
+  return (uint16_t)high;
+}
+
+static float floatOfBf16(uint16_t h) {
+  const uint32_t bits = (uint32_t)h << 16;
+  float f;
+  std::memcpy(&f, &bits, 4);
+  return f;
+}
+
 static void storeElem(std::vector<char> &raw, size_t index, const DType &dt,
                       double value) {
   char *p = raw.data() + index * dt.bytes;
@@ -208,6 +230,11 @@ static void storeElem(std::vector<char> &raw, size_t index, const DType &dt,
   }
   case VX_DTYPE_F16: {
     uint16_t h = halfOf((float)value);
+    std::memcpy(p, &h, 2);
+    break;
+  }
+  case VX_DTYPE_BF16: {
+    uint16_t h = bf16Of((float)value);
     std::memcpy(p, &h, 2);
     break;
   }
@@ -258,6 +285,11 @@ static double loadElem(const std::vector<char> &raw, size_t index,
     std::memcpy(&h, p, 2);
     return (double)floatOfHalf(h);
   }
+  case VX_DTYPE_BF16: {
+    uint16_t h;
+    std::memcpy(&h, p, 2);
+    return (double)floatOfBf16(h);
+  }
   case VX_DTYPE_I1:
     return *p != 0 ? 1.0 : 0.0;
   case VX_DTYPE_I8: {
@@ -303,6 +335,8 @@ static double storedValue(const DType &dt, double value) {
     return (double)(int64_t)value;
   case VX_DTYPE_F16:
     return (double)floatOfHalf(halfOf((float)value));
+  case VX_DTYPE_BF16:
+    return (double)floatOfBf16(bf16Of((float)value));
   case VX_DTYPE_F32:
     return (double)(float)value;
   default:

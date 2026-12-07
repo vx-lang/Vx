@@ -162,7 +162,7 @@ impl FnEmit<'_> {
             // its elements: one vector of a whole large tensor makes llc crash.
             let row = |r: u32| {
                 matches!(self.vec_of.get(r as usize), Some(Some(_)))
-                    || matches!(self.mem_of.get(r as usize), Some(Some(m)) if m.contains("strided<"))
+                    || matches!(self.mem_of.get(r as usize), Some(Some(m)) if m.layout().is_some())
             };
             if shape.len() != 1 || !(row(ins.operand1.0) || row(ins.operand2.0)) {
                 let (elem, shape) = (elem.clone(), shape.clone());
@@ -284,8 +284,7 @@ impl FnEmit<'_> {
                     .ok_or(crate::emitter_gap!())?
                     .clone();
                 if let Some(m) = self.mem_of.get(r as usize).cloned().flatten() {
-                    let e = memref_elem_type(&m).ok_or(crate::emitter_gap!())?;
-                    return Ok((name, m, e, true));
+                    return Ok((name, m.to_string(), m.elem().element(), true));
                 }
                 let e = self.etypes.get(r as usize).cloned().flatten().ok_or(
                     Decline::TypeNotModelled {
@@ -391,7 +390,7 @@ impl FnEmit<'_> {
             Some(Opcode::Div) => "linalg.div",
             _ => return Err(crate::emitter_gap!()),
         };
-        let operand = |r: usize| -> Lowered<(String, String)> {
+        let operand = |r: usize| -> Lowered<(String, MemrefTy)> {
             let name = self.names.get(r).ok_or(crate::emitter_gap!())?.clone();
             let ty = self
                 .mem_of
@@ -410,7 +409,7 @@ impl FnEmit<'_> {
 
     // `-t` on a tensor: a new tensor of each element negated. A float uses `arith.negf`, which
     // keeps the sign of zero right (`0 - x` would not); an integer is `0 - x`.
-    fn op_neg_tensor(&mut self, idx: usize, ins: &HirInstruction, ma: &str) -> Lowered<()> {
+    fn op_neg_tensor(&mut self, idx: usize, ins: &HirInstruction, ma: &MemrefTy) -> Lowered<()> {
         let gid = *self
             .types
             .get(ins.type_idx.0 as usize)
@@ -779,8 +778,8 @@ impl FnEmit<'_> {
             .ok_or(crate::emitter_gap!())?;
         // The tensor stays where it is: only its extents change.
         let dst_ty = tensor_memref_ty(elem, shape)
-            .and_then(|ty| crate::codegen::lower::memref_in_space_of(&ty, &src_ty))
-            .ok_or(crate::emitter_gap!())?;
+            .ok_or(crate::emitter_gap!())?
+            .in_space(src_ty.space());
         self.names[idx] = self.cast_memref_value(&format!("v{idx}"), &a, &src_ty, &dst_ty)?;
         self.mem_of[idx] = Some(dst_ty);
         Ok(())

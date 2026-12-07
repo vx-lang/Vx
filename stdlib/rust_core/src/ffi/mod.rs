@@ -20,6 +20,7 @@ pub mod numa;
 pub mod rt;
 pub mod sched;
 pub mod stack;
+pub(crate) mod task_threads;
 pub mod tasks;
 pub(crate) mod tsan;
 pub mod wait;

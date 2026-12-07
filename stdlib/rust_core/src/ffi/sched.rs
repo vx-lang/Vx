@@ -66,7 +66,7 @@ pub(crate) struct TaskLocals {
 
 impl TaskLocals {
     /// Swaps these values with the values of this thread.
-    fn swap_with_thread(&mut self) {
+    pub(crate) fn swap_with_thread(&mut self) {
         crate::ffi::tasks::swap_marks(&mut self.mark, &mut self.put_aside);
         lines::swap_with_thread(&mut self.line, &mut self.to_stderr);
         crate::ffi::tasks::swap_site(&mut self.site);
@@ -418,6 +418,10 @@ impl Scheduler {
 }
 
 fn start_thread(name: String, run: impl FnOnce() + Send + 'static) {
+    let run = move || {
+        crate::ffi::crash_report::give_this_thread_a_signal_stack();
+        run()
+    };
     if let Err(e) = std::thread::Builder::new().name(name).spawn(run) {
         eprintln!("vx: the system could not start a thread for the tasks: {e}");
         std::process::abort();

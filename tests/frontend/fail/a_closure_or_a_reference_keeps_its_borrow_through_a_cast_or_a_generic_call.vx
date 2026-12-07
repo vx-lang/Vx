@@ -1,0 +1,72 @@
+//===- a_closure_or_a_reference_keeps_its_borrow_through_a_cast_or_a_generic_call.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// `f` reads an element of `v`, so it borrows `v`. A cast `f as || -> i64` is still `f`, and
+// `same(f)` with `fn same<T>(t : T) -> T` can return `f`. So the new value keeps the borrow,
+// and a `push` that can move the buffer of `v` is an error. The same holds for a reference.
+
+import std::vec;
+
+fn same<T>(t : T) -> T {
+  return t;
+}
+
+fn some<T>(t : T) -> Option<T> {
+  return Option<T>::Some(t);
+}
+
+fn one() -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(1i64);
+  return v;
+}
+
+fn closure_cast() -> i64 {
+  let mut v = one();
+  let e = v.get_ref(0);
+  let f = || *e;
+  let g = f as || -> i64;
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable because it is also borrowed as immutable. The closure 'g' reads it
+  v.push(2i64);
+  return g();
+}
+
+fn closure_through_a_generic_call() -> i64 {
+  let mut v = one();
+  let e = v.get_ref(0);
+  let f = || *e;
+  let g = same(f);
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable because it is also borrowed as immutable. The closure 'g' reads it
+  v.push(2i64);
+  return g();
+}
+
+fn reference_through_a_generic_call() -> i64 {
+  let mut v = one();
+  let e = v.get_ref(0);
+  let r = same(e);
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable because it is also borrowed as immutable
+  v.push(2i64);
+  return *r;
+}
+
+fn reference_inside_a_generic_result() -> i64 {
+  let mut v = one();
+  let e = v.get_ref(0);
+  let r = some(e);
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable because it is also borrowed as immutable
+  v.push(2i64);
+  return *r.unwrap();
+}
+
+fn main() -> i32 {
+  let a = closure_cast() + closure_through_a_generic_call();
+  let b = reference_through_a_generic_call() + reference_inside_a_generic_result();
+  return (a + b) as i32;
+}
