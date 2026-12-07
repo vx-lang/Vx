@@ -46,7 +46,7 @@ fn forged_path(path : &String) -> i32 {
 }
 
 // CHECK: Error[E3066] at {{.*}}.vx:22:1: `impl Copy for Files` is in `the_file_right_cannot_be_forged.vx`, and `fs.vx` declares `Files`
-// CHECK: Error[E8014] at {{.*}}.vx:25:10: this struct literal builds the type `Files`. `Files` has an invariant, so only code in `fs.vx` can build it
+// CHECK: Error[E8014] at {{.*}}.vx:25:10: this struct literal builds a value of the type `Files`. `Files` has an invariant, so only code in `fs.vx` can build it
 // CHECK: Error[E5005] at {{.*}}.vx:29:19: `files_of_the_program` is `pkg` in `fs.vx`, so only the package `std` can call it
 // CHECK: Error[E3010] at {{.*}}.vx:33:15: Function 'File::open' expects 3 arguments, got 2
-// CHECK: Error[E8014] at {{.*}}.vx:42:12: this struct literal builds the type `CPath`. `CPath` has an invariant, so only code in `fs.vx` can build it
+// CHECK: Error[E8014] at {{.*}}.vx:42:12: this struct literal builds a value of the type `CPath`. `CPath` has an invariant, so only code in `fs.vx` can build it

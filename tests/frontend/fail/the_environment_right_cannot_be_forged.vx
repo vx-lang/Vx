@@ -30,5 +30,5 @@ fn main() -> i32 {
 }
 
 // CHECK: Error[E3066] at {{.*}}.vx:18:1: `impl Copy for Environment` is in `the_environment_right_cannot_be_forged.vx`, and `env.vx` declares `Environment`
-// CHECK: Error[E8014] at {{.*}}.vx:21:10: this struct literal builds the type `Environment`. `Environment` has an invariant, so only code in `env.vx` can build it
+// CHECK: Error[E8014] at {{.*}}.vx:21:10: this struct literal builds a value of the type `Environment`. `Environment` has an invariant, so only code in `env.vx` can build it
 // CHECK: Error[E5005] at {{.*}}.vx:25:19: `environment_of_the_program` is `pkg` in `env.vx`, so only the package `std` can call it

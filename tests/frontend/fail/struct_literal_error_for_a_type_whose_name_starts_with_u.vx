@@ -13,7 +13,7 @@
 import tests::modules::a_user_id_with_an_invariant;
 
 fn main() -> i32 {
-  // CHECK: Error[E8014] at {{.*}}.vx:[[@LINE+1]]:11: this struct literal builds the type `UserId`. `UserId` has an invariant, so only code in `a_user_id_with_an_invariant.vx` can build it from its fields{{$}}
+  // CHECK: Error[E8014] at {{.*}}.vx:[[@LINE+1]]:11: this struct literal builds a value of the type `UserId`. `UserId` has an invariant, so only code in `a_user_id_with_an_invariant.vx` can build it from its fields{{$}}
   let u = UserId {
     number : 1i64
   };

@@ -174,8 +174,8 @@ impl<'a> TypeChecker<'a> {
             return;
         }
         let message = format!(
-            "this struct literal builds the type `{name}`. `{name}` has an invariant, so only code \
-             in `{}` can build it from its fields",
+            "this struct literal builds a value of the type `{name}`. `{name}` has an invariant, \
+             so only code in `{}` can build it from its fields",
             Self::module_file_name(decl)
         );
         self.errors.error_with_code(
