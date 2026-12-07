@@ -4478,7 +4478,12 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
             // that buffer (#643).
             let ret_slot = if gen.uses_return_slot(name, ret_ty) {
                 // A large result goes on the heap, as a large local does.
-                let op = if crate::codegen::fits_on_the_stack(&ret_ty.to_string()) {
+                // An element with no width of its own counts as 8 bytes.
+                let elem_bytes = crate::codegen::generator::shaped_element(ret_ty)
+                    .and_then(crate::codegen::generator::scalar_bits)
+                    .map_or(8, |bits| u64::from(bits).div_ceil(8));
+                let dims = crate::codegen::generator::memref_dims(ret_ty);
+                let op = if crate::codegen::fits_on_the_stack(&dims, elem_bytes) {
                     "memref.alloca"
                 } else {
                     "memref.alloc"
@@ -5881,9 +5886,10 @@ impl<'c> LowerToMelior<'c> for syntax::expr::PrintExpr {
             if let Some(decimals) = self.precision(i) {
                 // `{:.N}`: the runtime prints the float with `N` decimals. An `f32` widens to
                 // `f64` with no change of value, so one helper prints both.
-                let wide = match arg_ty.to_string().as_str() {
-                    "f64" => arg_val,
-                    "f32" => block
+                let wide = if arg_ty.is_f64() {
+                    arg_val
+                } else if arg_ty.is_f32() {
+                    block
                         .append_operation(
                             OperationBuilder::new("arith.extf", gen.loc())
                                 .add_operands(&[arg_val])
@@ -5891,12 +5897,11 @@ impl<'c> LowerToMelior<'c> for syntax::expr::PrintExpr {
                                 .build()?,
                         )
                         .result(0)?
-                        .into(),
-                    other => {
-                        return Err(LowerError::from(format!(
-                            "`{{:.N}}` prints a float, not a value of type {other}"
-                        )))
-                    }
+                        .into()
+                } else {
+                    return Err(LowerError::from(format!(
+                        "`{{:.N}}` prints a float, not a value of type {arg_ty}"
+                    )));
                 };
                 let digits = block
                     .append_operation(

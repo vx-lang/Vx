@@ -2137,28 +2137,6 @@ pub(crate) fn lower_raw_primitive<'c>(
     }
 }
 
-/// The memory space a memref type's text ends with, `1` in `memref<4xf32, 1>`; `None` for host
-/// memory, which carries none.
-pub(crate) fn memref_space(ty: &str) -> Option<&str> {
-    let body = ty.strip_prefix("memref<")?.strip_suffix('>')?;
-    let last = body.rsplit(", ").next()?;
-    (last != body && last.chars().all(|c| c.is_ascii_digit())).then_some(last)
-}
-
-/// The memref type `ty` in the memory space of `like`: `memref<4xf32, 3>` for
-/// `memref<4xf32>` and `memref<?xf32, 3>`.
-pub(crate) fn memref_in_space_of(ty: &str, like: &str) -> Option<String> {
-    let body = ty.strip_prefix("memref<")?.strip_suffix('>')?;
-    let body = match memref_space(ty) {
-        Some(space) => &body[..body.len() - space.len() - 2],
-        None => body,
-    };
-    Some(match memref_space(like) {
-        Some(space) => format!("memref<{body}, {space}>"),
-        None => format!("memref<{body}>"),
-    })
-}
-
 /// `memref.cast` from `from` to `to`, through a `memref.memory_space_cast` when the two are in
 /// different memory spaces: a placed tensor in a type with its address space, and the same
 /// buffer where a plain memref is wanted. A plain cast cannot change the space.
