@@ -554,19 +554,18 @@ pub unsafe extern "C" fn vx_task_start_at(
     let put_aside = deadlines_for_a_task();
     let thread_done = Arc::new(AtomicI64::new(0));
     let done = thread_done.clone();
+    let pinned = sched::vx_task_pinned() != 0;
     crate::ffi::wait::thread_started();
     let started = TASK_THREADS.run(
         Box::new(move |ready: &dyn Fn()| {
             let task_env = task_env;
-            // The task starts with values of its own, and the thread gets its own back at the
-            // end, as at the start of a new thread.
-            let mut locals = TaskLocals {
-                mark: Some(mark),
-                put_aside,
-                site,
-                ..TaskLocals::default()
-            };
-            locals.swap_with_thread();
+            let mut site = site;
+            sched::set_pinned(pinned);
+            marks(|m| {
+                m.current = Some(mark);
+                m.put_aside = put_aside;
+            });
+            swap_site(&mut site);
             run(task_env.0);
             lines::task_ended();
             crate::ffi::wait::task_ended();

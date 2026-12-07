@@ -343,29 +343,27 @@ fn start_threads(pool: &'static Pool) {
     }
     for t in 0..pool.threads - 1 {
         let home = homes[t % homes.len()];
-        std::thread::Builder::new()
-            .name(format!("vx-copy-{t}"))
-            .spawn(move || {
-                crate::ffi::crash_report::give_this_thread_a_signal_stack();
-                if let Some(id) = home {
-                    if let Some(node) = machine().nodes.iter().find(|n| n.id == id) {
-                        stay_on(&node.cpus);
-                    }
+        // A pinned task can make the first copy. The copy threads do not keep its CPUs.
+        crate::ffi::sched::spawn_runtime_thread(format!("vx-copy-{t}"), move || {
+            if let Some(id) = home {
+                if let Some(node) = machine().nodes.iter().find(|n| n.id == id) {
+                    stay_on(&node.cpus);
                 }
-                loop {
-                    let part = {
-                        let mut q = pool.queue.lock().unwrap();
-                        loop {
-                            if let Some(p) = take(&mut q, None, home) {
-                                break p;
-                            }
-                            q = pool.work.wait(q).unwrap();
+            }
+            loop {
+                let part = {
+                    let mut q = pool.queue.lock().unwrap();
+                    loop {
+                        if let Some(p) = take(&mut q, None, home) {
+                            break p;
                         }
-                    };
-                    part.run();
-                }
-            })
-            .expect("vx: could not start a thread for copy_parallel");
+                        q = pool.work.wait(q).unwrap();
+                    }
+                };
+                part.run();
+            }
+        })
+        .expect("vx: could not start a thread for copy_parallel");
     }
 }
 
