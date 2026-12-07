@@ -896,7 +896,8 @@ impl CompilerDriver {
 
         let (mut main_ast, mut other_asts) =
             self.prepare_semantic_analysis(&mut program_arr, filename)?;
-        self.run_semantic_analysis(&mut main_ast, &mut other_asts, filename, &interfaces)?;
+        let spawn_pure =
+            self.run_semantic_analysis(&mut main_ast, &mut other_asts, filename, &interfaces)?;
 
         // A library is type-checked before it is saved: a number literal takes its type from
         // the checker, and a library with a type error is refused rather than written.
@@ -927,6 +928,7 @@ impl CompilerDriver {
             main_file,
             mlir_args,
             &interfaces,
+            &spawn_pure,
         )
     }
 
@@ -1280,7 +1282,10 @@ impl CompilerDriver {
         other_asts: &mut std::collections::HashMap<crate::symbol::Symbol, crate::syntax::Program>,
         filename: &str,
         interfaces: &[Vec<u8>],
-    ) -> Result<(), String> {
+    ) -> Result<
+        std::collections::HashMap<crate::symbol::Symbol, Option<crate::symbol::Symbol>>,
+        String,
+    > {
         // Imported calls whose module resolved to a `.vxlib` (auto-loaded or `--link-interface`) are
         // never parsed; the session carries the merged interface registry so those calls resolve
         // against it. With no interfaces, an empty registry — the AST env resolves everything (#219).
@@ -1316,6 +1321,12 @@ impl CompilerDriver {
         // entry module has no body in the env, so an `assert` calling one was left unevaluated
         // and quietly became a run-time check.
         env.annotate_comptime_bodies(std::slice::from_ref(ast));
+
+        // The functions that write only their own frame, read from the source bodies before any
+        // body was checked. Every later environment must use this set instead of walking the
+        // checked bodies again: a check rewrites a call such as `(0.0 - x).exp()` to its
+        // instance name, and a walk of the rewritten body can reach a different answer.
+        let spawn_pure = env.spawn_pure.clone();
 
         let mut worker = LocalWorkerState::new(global_session.clone());
         let mut checker = TypeChecker::new(&env, &mut worker);
@@ -1611,7 +1622,7 @@ impl CompilerDriver {
         ast.functions = new_functions;
         ast.structs.extend(checker.mono.generated_structs);
 
-        Ok(())
+        Ok(spawn_pure)
     }
 
     /// The architecture the module's code is for, taken from the host's declaration.
@@ -1790,6 +1801,7 @@ impl CompilerDriver {
             .map(Some)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_codegen(
         &self,
         monomorphized_ast: crate::syntax::Program,
@@ -1798,6 +1810,10 @@ impl CompilerDriver {
         main_file: &std::path::Path,
         mlir_args: &[String],
         interfaces: &[Vec<u8>],
+        spawn_pure: &std::collections::HashMap<
+            crate::symbol::Symbol,
+            Option<crate::symbol::Symbol>,
+        >,
     ) -> Result<(), String> {
         let host_decl = Self::host_decl_of(
             module_syntaxes
@@ -1820,6 +1836,7 @@ impl CompilerDriver {
                 interfaces,
                 matches!(self.options.action, Action::EmitPtx | Action::EmitMsl),
                 self.options.auto_schedule_levels(),
+                spawn_pure,
             )?
         };
 
@@ -2174,6 +2191,10 @@ impl CompilerDriver {
         interfaces: &[Vec<u8>],
         describe_params: bool,
         auto_schedule_levels: bool,
+        spawn_pure: &std::collections::HashMap<
+            crate::symbol::Symbol,
+            Option<crate::symbol::Symbol>,
+        >,
     ) -> Result<Option<melior::ir::Module<'c>>, String> {
         // The main module first (its monomorphs win any name collision), then the imports; resolve
         // names so the registry freeze sees settled struct/enum GIDs.
@@ -2216,7 +2237,13 @@ impl CompilerDriver {
         let local_devices: Vec<(i32, i32)>;
         {
             let env_mods = mods.clone();
-            let env = GlobalAstEnv::build(&env_mods);
+            let mut env = GlobalAstEnv::build(&env_mods);
+            // These bodies were checked before they reached this function, so a call in them may
+            // already be rewritten to its instance name (`f32$exp` for `x.exp()`). Walking them
+            // can then reach a different answer than the source walk did. The decision about
+            // which functions write only their own frame was frozen once, from the source, by
+            // `run_semantic_analysis`; reuse it so this pass and the checker cannot disagree.
+            env.spawn_pure = spawn_pure.clone();
             for m in &mut mods {
                 let mut scratch = LocalWorkerState::new(session.clone());
                 let mut checker = TypeChecker::new(&env, &mut scratch);
@@ -2785,6 +2812,15 @@ mod flat_codegen_tests {
         p
     }
 
+    /// The functions a source program writes only in their own frame. The driver freezes this set
+    /// once in `run_semantic_analysis`; a test that calls `build_flat_module` has only source, so
+    /// it builds the same set the same way.
+    fn spawn_pure_of_source(
+        program: &crate::syntax::Program,
+    ) -> std::collections::HashMap<crate::symbol::Symbol, Option<crate::symbol::Symbol>> {
+        GlobalAstEnv::build(std::slice::from_ref(program)).spawn_pure
+    }
+
     /// `--flat-codegen` produces a module for an in-subset program (scalar arithmetic, a scalar helper
     /// call, an extern call) and declines for one outside it, so the driver falls back to the AST path
     /// — never a wrong result (#201).
@@ -2798,22 +2834,34 @@ mod flat_codegen_tests {
             "fn add(a: i32, b: i32) -> i32 { return a + b; }\n\
              fn main() -> i32 { return add(3, 4) * 5; }",
         );
-        assert!(
-            CompilerDriver::build_flat_module(&context, &prog, &empty, &[], false, false)
-                .expect("no compiler error")
-                .is_some()
-        );
+        assert!(CompilerDriver::build_flat_module(
+            &context,
+            &prog,
+            &empty,
+            &[],
+            false,
+            false,
+            &spawn_pure_of_source(&prog),
+        )
+        .expect("no compiler error")
+        .is_some());
 
         // In subset: a libm extern call (declared `func.func private`, linked by the JIT).
         let ext = parse(
             "extern { safe fn sqrtf(x: f32) -> f32; }\n\
              fn main() -> i32 { print(sqrtf(16.0)); return 0; }",
         );
-        assert!(
-            CompilerDriver::build_flat_module(&context, &ext, &empty, &[], false, false)
-                .expect("no compiler error")
-                .is_some()
-        );
+        assert!(CompilerDriver::build_flat_module(
+            &context,
+            &ext,
+            &empty,
+            &[],
+            false,
+            false,
+            &spawn_pure_of_source(&ext),
+        )
+        .expect("no compiler error")
+        .is_some());
 
         // In subset: structs (including a struct return) now build through the flat path -- the flat
         // build runs a registry-backed type-check to annotate `StructInit` GIDs (#215).
@@ -2822,20 +2870,32 @@ mod flat_codegen_tests {
              fn mk() -> P { return P { x: 1, y: 2 }; }\n\
              fn main() -> i32 { let p = mk(); return p.x + p.y; }",
         );
-        assert!(
-            CompilerDriver::build_flat_module(&context, &strukt, &empty, &[], false, false)
-                .expect("no compiler error")
-                .is_some()
-        );
+        assert!(CompilerDriver::build_flat_module(
+            &context,
+            &strukt,
+            &empty,
+            &[],
+            false,
+            false,
+            &spawn_pure_of_source(&strukt),
+        )
+        .expect("no compiler error")
+        .is_some());
 
         // Outside the subset: a bare call to an *undefined* Vx function has no body to lower -> the
         // whole program declines -> AST fallback (never a wrong result).
         let unknown = parse("fn main() -> i32 { return mystery(1); }");
-        assert!(
-            CompilerDriver::build_flat_module(&context, &unknown, &empty, &[], false, false)
-                .expect("no compiler error")
-                .is_none()
-        );
+        assert!(CompilerDriver::build_flat_module(
+            &context,
+            &unknown,
+            &empty,
+            &[],
+            false,
+            false,
+            &spawn_pure_of_source(&unknown),
+        )
+        .expect("no compiler error")
+        .is_none());
     }
 }
 
