@@ -2983,10 +2983,7 @@ fn main() -> i32 { return 0; }
         }
 
         let run = |threads: usize| -> Vec<[u64; 4]> {
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .build()
-                .unwrap();
+            let pool = crate::config::compiler_thread_pool(threads).unwrap();
             pool.install(|| {
                 compile_pipeline_type_stream(&paths)
                     .expect("pipeline")
@@ -3245,10 +3242,7 @@ fn main() -> i32 { return 0; }
         }
 
         let run = |threads: usize| -> String {
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .build()
-                .unwrap();
+            let pool = crate::config::compiler_thread_pool(threads).unwrap();
             pool.install(|| {
                 compile_pipeline_mlir(&paths)
                     .expect("pipeline")
@@ -3371,10 +3365,7 @@ fn main() -> i32 { return 0; }
         }
 
         let run = |threads: usize| -> Vec<[u64; 4]> {
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .build()
-                .unwrap();
+            let pool = crate::config::compiler_thread_pool(threads).unwrap();
             pool.install(|| {
                 compile_pipeline_type_stream(&paths)
                     .expect("pipeline")
@@ -3533,10 +3524,7 @@ fn main() -> i32 { return 0; }
             ]
             };
         let run = |threads: usize| -> Vec<(Opcode, u32, u32, u64)> {
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .build()
-                .unwrap();
+            let pool = crate::config::compiler_thread_pool(threads).unwrap();
             pool.install(|| {
                 let mut modules = build();
                 name_resolution_phase(&mut modules, Schedule::Parallel);

@@ -29,6 +29,7 @@ mod integration_test {
     mod compile_time_of_vec_calls;
     mod comptime_twins;
     mod cross_call_capacity_test;
+    mod deep_programs_compile;
     mod device_image_test;
     mod device_pool_test;
     mod differential_pairs_hold;

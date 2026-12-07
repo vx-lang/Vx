@@ -36,3 +36,20 @@ impl Schedule {
         self == Schedule::Sequential
     }
 }
+
+/// The stack size of each thread that runs a compile: the thread that `vxc` starts in `main`, and
+/// each worker of `-j`. A walk of the syntax tree calls itself once for each level of the tree. In a
+/// debug build, a compile used about 280 KB of stack for each level of nested parentheses. The 8 MB
+/// main thread of macOS overflowed at 29 levels, and a 2 MB rayon worker at fewer. With 256 MB, a
+/// debug build compiles 949 levels. A thread takes memory only for the stack pages that it uses.
+pub const COMPILER_STACK_SIZE: usize = 256 * 1024 * 1024;
+
+/// A rayon pool of `threads` workers, each with a stack of [`COMPILER_STACK_SIZE`].
+pub fn compiler_thread_pool(
+    threads: usize,
+) -> Result<rayon::ThreadPool, rayon::ThreadPoolBuildError> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .stack_size(COMPILER_STACK_SIZE)
+        .build()
+}
