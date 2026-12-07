@@ -5,8 +5,8 @@
 # each run into <output folder>.
 #
 # Usage: run.sh <vxc A> <vxc B> <list of .vx files> <rounds> <output folder>
-# Run it from the root of a Vx checkout, after `source config.local`. Each vxc must be a release
-# build with libvx_std_core and libvx_solver beside it.
+# Run it from the root of a Vx checkout, after `source config.local`. Give A and B the same build
+# profile, release or debug. Each vxc needs libvx_std_core and libvx_solver beside it.
 #
 # Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
 # See LICENSE for license information.
