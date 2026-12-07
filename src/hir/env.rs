@@ -166,7 +166,10 @@ pub struct GlobalAstEnv<'a> {
     /// For each file, by expansion id less 1: the file whose privileges the names of that
     /// expansion have, or `None` for the file itself. See `Program::macro_homes`.
     pub macro_homes: HashMap<crate::symbol::Symbol, Vec<Option<crate::symbol::Symbol>>>,
-    /// The files of the modules of `core` and `std`, which declare the built-in types.
+    /// For each file, by expansion id less 1: a place in the file of `macro_homes` that holds
+    /// the tokens of that expansion. See `Program::macro_written_at`.
+    pub macro_written_at: HashMap<crate::symbol::Symbol, Vec<Option<crate::syntax::Span>>>,
+    /// The files in the folders of `core` and `std`, which declare the built-in types.
     pub library_files: std::collections::HashSet<crate::symbol::Symbol>,
 }
 
@@ -202,16 +205,13 @@ impl<'a> GlobalAstEnv<'a> {
             consts: HashMap::new(),
             macro_call_sites: Default::default(),
             macro_homes: HashMap::new(),
+            macro_written_at: HashMap::new(),
             library_files: Default::default(),
         };
         let mut macro_call_sites = HashMap::new();
         for module in modules {
             if let Some(file) = &module.file {
-                let path = module.module_path.as_ref();
-                let library = ["core", "std"]
-                    .iter()
-                    .any(|l| path == *l || path.starts_with(&format!("{l}::")));
-                if library {
+                if crate::hir::check::audit::is_library(module) {
                     env.library_files.insert(file.clone());
                 }
                 if module.macro_call_sites.iter().any(Option::is_some) {
@@ -231,6 +231,10 @@ impl<'a> GlobalAstEnv<'a> {
                 let homes =
                     homes.map(|h| h.as_ref().and_then(|m| files.get(m)).map(|f| (*f).clone()));
                 env.macro_homes.insert(file.clone(), homes.collect());
+            }
+            if module.macro_written_at.iter().any(Option::is_some) {
+                let places = module.macro_written_at.clone();
+                env.macro_written_at.insert(file.clone(), places);
             }
             // A module with no functions can still define a macro that calls a `pkg` function.
             if let Some(package) = &module.package {
@@ -1085,6 +1089,14 @@ impl<'a> TypeChecker<'a> {
             .find(|(n, _)| n == name)
             .map(|(_, d)| *d);
         declared.max(pending)
+    }
+
+    /// The depth to record for a borrow that `holder` holds: the depth of `holder`, or the
+    /// depth of the code being checked when no variable in scope has that name.
+    pub(crate) fn borrow_scope_depth(&self, holder: Option<&str>) -> usize {
+        holder
+            .and_then(|n| Self::holder_depth(&self.scopes, &self.pending_lets, n))
+            .unwrap_or(self.scopes.len())
     }
 
     /// Before an expression statement: keeps the borrow table to put back after it, for
@@ -2692,7 +2704,7 @@ impl<'a> TypeChecker<'a> {
         Type::Unknown
     }
 
-    fn resolve_parsed_type(&self, ty: Type) -> Type {
+    pub(crate) fn resolve_parsed_type(&self, ty: Type) -> Type {
         match ty {
             Type::Struct(name, id) => {
                 // A nominal type name is a struct *or* an enum (both are represented

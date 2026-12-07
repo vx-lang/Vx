@@ -481,9 +481,10 @@ fn const_int(
     let value = int_value(&decl.expr, decls, visiting);
     visiting.pop();
     let value = value?;
+    // An `i128` value fits every type of 128 bits or more that has a sign.
     let fits = match (elem.is_signed_int(), bits) {
-        (true, 128) => true,
-        (false, 128) => value >= 0,
+        (true, b) if b >= 128 => true,
+        (false, b) if b >= 128 => value >= 0,
         (true, b) => (-(1i128 << (b - 1))..(1i128 << (b - 1))).contains(&value),
         (false, b) => (0..(1i128 << b)).contains(&value),
     };

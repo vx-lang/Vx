@@ -2501,17 +2501,41 @@ impl<'a> TypeChecker<'a> {
 
     /// `holder = h.r`, `holder.f = h.r` or `Holder { f : h.r }`: the value copies a reference
     /// out of the variable `h`, so `holder` holds the borrows that `h` holds. `ty` is the type
-    /// of the value.
+    /// of the value. An `if`, a `match` or an `unsafe` block can give the value: then `holder`
+    /// holds the borrows of each field read or variable that a branch ends with.
     pub(crate) fn hold_borrows_of_a_field_read(&mut self, holder: &str, value: &Expr, ty: &Type) {
-        if self.speculating || !matches!(value, Expr::MemberAccess(_)) {
+        if self.speculating || !self.type_can_hold_reference(ty) {
             return;
         }
-        let Some((root, _)) = Self::extract_base_and_path(value) else {
-            return;
-        };
-        if root != holder && self.type_can_hold_reference(ty) {
-            let depth = self.scope_depth_of(holder);
-            self.borrow.copy_borrows(&root, holder, depth);
+        fn collect_sources(expr: &Expr, out: &mut Vec<String>) {
+            if let Some(values) = crate::syntax::branch_values(expr) {
+                for value in values {
+                    collect_sources(value, out);
+                }
+                return;
+            }
+            match expr {
+                Expr::Identifier(id) => out.push(id.name.to_string()),
+                Expr::MemberAccess(_) => {
+                    if let Some((root, _)) = TypeChecker::extract_base_and_path(expr) {
+                        out.push(root);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut sources = Vec::new();
+        match value {
+            Expr::MemberAccess(_) | Expr::If(_) | Expr::Match(_) | Expr::UnsafeBlock(_) => {
+                collect_sources(value, &mut sources);
+            }
+            _ => return,
+        }
+        let depth = self.borrow_scope_depth(Some(holder));
+        for root in sources {
+            if root != holder {
+                self.borrow.copy_borrows(&root, holder, depth);
+            }
         }
     }
 
@@ -2674,6 +2698,14 @@ impl<'a> TypeChecker<'a> {
             }
             if let Expr::Identifier(id) = base {
                 self.current_assignment_target = Some(id.name.to_string());
+            } else {
+                let mut wrapped = Vec::new();
+                self.wrapped_mutable_references(base, &mut wrapped);
+                if let Some((expr, _)) = wrapped.first() {
+                    if let Some((root, _)) = Self::place_root_through(expr) {
+                        self.current_assignment_target = Some(root.to_string());
+                    }
+                }
             }
         } else if let Some(var) = self.store_target_var_of(lhs) {
             // `*r = &mut y`, with `r` bound to `&mut x`: `x` holds the new borrow.
@@ -2752,7 +2784,7 @@ impl<'a> TypeChecker<'a> {
         if let (Some(var), Expr::Dereference(d)) = (self.store_target_var_of(lhs), &*lhs) {
             if let Expr::Identifier(r) = &*d.expr {
                 if !self.speculating {
-                    let depth = self.scope_depth_of(&r.name);
+                    let depth = self.borrow_scope_depth(Some(r.name.as_ref()));
                     self.borrow
                         .copy_borrows(var.as_ref(), r.name.as_ref(), depth);
                 }
@@ -2779,7 +2811,7 @@ impl<'a> TypeChecker<'a> {
                 self.unconsume(id.name.as_ref());
                 self.borrow.views.remove(id.name.as_ref());
                 if !self.speculating {
-                    let depth = self.scope_depth_of(&id.name);
+                    let depth = self.borrow_scope_depth(Some(id.name.as_ref()));
                     for from in Self::value_variables(rhs) {
                         self.borrow
                             .copy_borrows(from.as_ref(), id.name.as_ref(), depth);
@@ -2788,7 +2820,7 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
                 self.hold_borrows_of_a_field_read(id.name.as_ref(), rhs, &lhs_ty);
-                let depth = self.scope_depth_of(&id.name);
+                let depth = self.borrow_scope_depth(Some(id.name.as_ref()));
                 self.reach_borrows_of(&id.name, rhs, depth);
             } else {
                 if let Some((root, path)) = Self::extract_base_and_path(lhs) {
@@ -2796,7 +2828,7 @@ impl<'a> TypeChecker<'a> {
                     // `p.r = rb` stores what `rb` holds in `p`, so `p` holds its borrows too.
                     if let (Expr::Identifier(from), false) = (&*rhs, self.speculating) {
                         if self.type_can_hold_reference(&lhs_ty) {
-                            let depth = self.scope_depth_of(&root);
+                            let depth = self.borrow_scope_depth(Some(&root));
                             self.borrow.copy_borrows(from.name.as_ref(), &root, depth);
                         }
                     }
@@ -3373,11 +3405,14 @@ impl<'a> TypeChecker<'a> {
                 tmp_env.insert(k.clone(), v.clone());
             }
         }
-        // Each assert has its own loop budget.
+        // Each assert has its own loop budget. Each evaluation has its own call budget.
         let outer_steps = self.consteval.loop_steps.replace(0);
         let eval_res = self.eval_expr(expr, &tmp_env);
         self.report_depth_exceeded(span);
         self.report_steps_exceeded(span);
+        if self.consteval.calls.get() > crate::hir::check_state::MAX_COMPTIME_CALLS {
+            self.report_comptime_call_limit(span);
+        }
         self.consteval.loop_steps.set(outer_steps);
 
         if let Some(Value::Bool(b)) = eval_res {
@@ -3929,7 +3964,28 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Run `eval` as one evaluation. Each evaluation that the checker starts counts its calls
+    /// from 0, so that the calls of earlier code, in this function or in another, do not count.
+    fn evaluation<T>(&self, eval: impl FnOnce() -> T) -> T {
+        let nesting = self.consteval.nesting.get();
+        if nesting == 0 {
+            self.consteval.calls.set(0);
+        }
+        self.consteval.nesting.set(nesting + 1);
+        let result = eval();
+        self.consteval.nesting.set(nesting);
+        result
+    }
+
     pub(crate) fn eval_expr(
+        &self,
+        expr: &Expr,
+        env: &HashMap<crate::symbol::Symbol, Value>,
+    ) -> Option<Value> {
+        self.evaluation(|| self.eval_expr_in_evaluation(expr, env))
+    }
+
+    fn eval_expr_in_evaluation(
         &self,
         expr: &Expr,
         env: &HashMap<crate::symbol::Symbol, Value>,
@@ -4006,7 +4062,7 @@ impl<'a> TypeChecker<'a> {
                     let (a, b) = (*a, *b);
                     let range = operand_ty
                         .as_ref()
-                        .and_then(ComptimeInterpreter::integer_range)
+                        .and_then(ComptimeInterpreter::arithmetic_range)
                         .unwrap_or(crate::hir::comptime_interpreter::I64_RANGE);
                     return match op {
                         BinaryOp::Add
@@ -4303,6 +4359,14 @@ impl<'a> TypeChecker<'a> {
         call: &FunctionCallExpr,
         env: &HashMap<crate::symbol::Symbol, Value>,
     ) -> Option<Vec<(crate::symbol::Symbol, Value)>> {
+        self.evaluation(|| self.eval_call_effects_in_evaluation(call, env))
+    }
+
+    fn eval_call_effects_in_evaluation(
+        &self,
+        call: &FunctionCallExpr,
+        env: &HashMap<crate::symbol::Symbol, Value>,
+    ) -> Option<Vec<(crate::symbol::Symbol, Value)>> {
         let FunctionCallExpr {
             owner_type_args: _,
             name,
@@ -4448,6 +4512,11 @@ impl<'a> TypeChecker<'a> {
     /// Step one call deeper, or refuse. `None` stops the evaluation; whoever asked for the
     /// value reports it, since the evaluator cannot reach the diagnostics from `&self`.
     fn enter_call(&self) -> Option<()> {
+        let calls = self.consteval.calls.get() + 1;
+        self.consteval.calls.set(calls);
+        if calls > crate::hir::check_state::MAX_COMPTIME_CALLS {
+            return None;
+        }
         let depth = self.consteval.call_depth.get();
         if depth >= crate::hir::check_state::MAX_CALL_DEPTH {
             self.consteval.depth_exceeded.set(true);

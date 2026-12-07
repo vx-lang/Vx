@@ -5,7 +5,7 @@ the platform it documents.
 
 | Platform | Status |
 | --- | --- |
-| **macOS on Apple Silicon** (M1–M4) | Primary development target. ANE/AMX dispatch available. |
+| **macOS 15 or later on Apple Silicon** (M1–M4) | Primary development target. ANE/AMX dispatch available. |
 | **Linux x86_64** (Ubuntu 24.04) | Supported. Used for the GPU build boxes. No ANE. |
 
 Intel Macs are not supported: the ANE/AMX dispatch path and the `arm64` runtime assume Apple Silicon.
@@ -29,9 +29,14 @@ ______________________________________________________________________
 
 ## macOS (Apple Silicon)
 
+Vx needs macOS 15 or later, to build and to run. The Apple GPU runtime uses Metal APIs that came
+in macOS 15, so the build also needs the macOS 15 SDK or later. Xcode 16 and its command line tools
+have it.
+
 ```bash
-# 1. Xcode command line tools
+# 1. Xcode command line tools, version 16 or later
 xcode-select --install
+xcrun --show-sdk-version    # expect 15.0 or later
 
 # 2. Homebrew, if you do not have it
 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"

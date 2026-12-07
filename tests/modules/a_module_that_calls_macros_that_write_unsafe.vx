@@ -1,0 +1,21 @@
+//===- a_module_that_calls_macros_that_write_unsafe.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A module of the package `tests` that calls macros of the package `writer`. A macro of
+// `writer` writes an `unsafe` block into this file. A macro of this file writes an `unsafe`
+// block and gives it to a macro of `writer`.
+import writer::macros;
+
+pub fn first(p : *const i64) -> i64 {
+  return read_unchecked!(p[0]);
+}
+
+macro_rules read_twice {
+  ($p : expr) => {
+    twice!(unsafe { $p[0] })
+  };
+}

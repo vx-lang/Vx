@@ -114,6 +114,10 @@ impl<'a> TypeChecker<'a> {
             self.report_comptime_depth_exceeded(&span);
             return ComptimeFold::Refused;
         }
+        if interpretation.call_limit_reached {
+            self.report_comptime_call_limit(&span);
+            return ComptimeFold::Refused;
+        }
         if let Some(loop_span) = interpretation.loop_limit_reached_at {
             self.report_comptime_loop_limit(&loop_span);
             return ComptimeFold::Refused;
@@ -261,6 +265,23 @@ impl<'a> TypeChecker<'a> {
                 "compile-time evaluation ran more than {} loop iterations and was stopped. A \
                  loop whose end condition is never reached is the usual cause.",
                 crate::hir::check_state::MAX_LOOP_STEPS
+            ),
+            Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
+        );
+    }
+
+    /// E8017, for a block or an assert that made more calls than the limit.
+    pub(crate) fn report_comptime_call_limit(&mut self, span: &Span) {
+        if self.speculating || self.consteval.closure_body_depth > 0 {
+            return;
+        }
+        self.errors.error_with_code(
+            crate::diagnostic::DiagnosticCode::E8017,
+            format!(
+                "compile-time evaluation made more than {} calls here, so the compiler \
+                 stopped it. Usually a function calls itself two or more times, so its calls \
+                 grow at each level.",
+                crate::hir::check_state::MAX_COMPTIME_CALLS
             ),
             Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
         );
@@ -652,7 +673,7 @@ impl<'a> TypeChecker<'a> {
             Expr::FunctionCall(_) | Expr::StructInit(_) => {
                 made.push(self.check_expr_type_probe(e));
             }
-            Expr::EnumVariant(v) => made.push(Type::Enum(v.enum_name.clone(), None)),
+            Expr::EnumVariant(v) => made.push(v.ty()),
             _ => {}
         });
         made.iter().any(|t| {
@@ -1361,8 +1382,8 @@ impl<'a> TypeChecker<'a> {
         );
     }
 
-    /// The names of `pattern`, in a `match` on the reference `scrutinee`, are references into
-    /// the same value. So each one holds what `scrutinee` holds, as after `let x = scrutinee`.
+    /// A name of `pattern`, in a `match` on `scrutinee`, can be a reference that `scrutinee`
+    /// holds or makes. So each such name holds those borrows, as after `let x = scrutinee`.
     fn hold_what_the_matched_reference_holds(&mut self, pattern: &Pattern, scrutinee: &Expr) {
         if self.speculating {
             return;
@@ -1372,10 +1393,53 @@ impl<'a> TypeChecker<'a> {
         let provenance = self.ref_provenance_of(scrutinee);
         let store_target = self.store_target_of(scrutinee);
         for name in bound {
+            if !self
+                .lookup(name.as_ref())
+                .is_some_and(|(t, _)| self.type_can_hold_reference(t))
+            {
+                continue;
+            }
             if let Expr::Identifier(from) = scrutinee {
                 self.borrow
                     .copy_borrows(from.name.as_ref(), name.as_ref(), self.scopes.len());
                 self.reborrow_mut_variable(from.name.as_ref(), name.as_ref());
+            } else {
+                let depth = self.scopes.len();
+                let mut made = Vec::new();
+                crate::syntax::visit_expr_pruned(scrutinee, &mut |e| {
+                    if self.gives_a_value_with_no_reference(e) {
+                        return false;
+                    }
+                    if let Expr::Borrow(b) = e {
+                        made.push(((*b.expr).clone(), b.is_mut));
+                    }
+                    true
+                });
+                let mut vars = Vec::new();
+                self.collect_passed_on_vars(scrutinee, &mut vars);
+                for (place, is_mut) in made {
+                    let Some((base, path)) = Self::extract_base_and_path(&place) else {
+                        continue;
+                    };
+                    if self.is_reference_variable(&base.as_str().into()) {
+                        continue;
+                    }
+                    self.borrow.record(
+                        &base,
+                        crate::hir::env::BorrowRecord {
+                            carried_from: None,
+                            is_mut,
+                            scope_depth: depth,
+                            borrower_name: Some(name.to_string()),
+                            path,
+                        },
+                    );
+                }
+                for var in vars {
+                    if var != name.as_ref() {
+                        self.borrow.copy_borrows(&var, name.as_ref(), depth);
+                    }
+                }
             }
             match provenance {
                 Some(p) => self.borrow.ref_provenance.insert(name.clone(), p),
@@ -1743,6 +1807,9 @@ impl<'a> TypeChecker<'a> {
                         // `match *p` takes nothing: through a reference the move is refused
                         // (E4008), and through a raw pointer the value stays with its owner.
                         takes_value = matches!(**match_expr, Expr::Identifier(_));
+                    }
+                    if !*binds_references && self.type_can_hold_reference(&expr_ty) {
+                        self.hold_what_the_matched_reference_holds(&arm.pattern, match_expr);
                     }
                     if takes_value && !self.speculating {
                         if self.drops_rewriting() {
@@ -2274,7 +2341,7 @@ impl<'a> TypeChecker<'a> {
                             e.span,
                         ))),
                         member: cap_name.clone(),
-                        struct_name: Some(struct_name.clone().into()),
+                        struct_ty: Some(Type::Struct(struct_name.clone().into(), None)),
                         span: e.span,
                     });
                     // Only a moved capture that the body changes needs `mut`: a tensor. The
@@ -2369,6 +2436,7 @@ impl<'a> TypeChecker<'a> {
 
                 *expr = Expr::StructInit(StructInitExpr {
                     name: struct_name.clone().into(),
+                    type_args: Vec::new(),
                     fields,
                     type_id: None,
                     made_by_the_compiler: true,
