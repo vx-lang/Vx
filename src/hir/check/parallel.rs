@@ -1055,48 +1055,11 @@ pub(crate) fn extent_read(e: &Expr) -> Option<(&Expr, &Expr)> {
     (m.member.as_ref() == "$extent").then_some((&*m.base, &*ix.index))
 }
 
-/// Scalar math the walk may trust. By the time `parallel_outer_for` runs, the checker has
-/// rewritten every method call into a mangled free call — `(x).exp()` arrives as
-/// `f32$exp(x)` — so a syntactic walk meets no `MethodCall`, only calls whose names carry the
-/// receiver type. A call written with the type's path, `f32::sqrt(x)` or `f32::from_bits(b)`,
-/// keeps its `::`. These are the stdlib's scalar intrinsics: value in, value out,
-/// nothing written anywhere, which is exactly what the disjointness proof needs from a call.
-/// Anything not on this list rejects the region — a name here is a purity claim.
+/// Known scalar intrinsics return the same value for identical, lane-uniform arguments.
+/// Resolved methods use `f32$exp` names. Calls written with a type path keep `f32::exp`.
+/// A no-write contract alone does not establish this result property.
 pub(crate) fn parallel_pure_call(name: &str) -> bool {
-    let Some((ty, method)) = name.split_once('$').or_else(|| name.split_once("::")) else {
-        return false;
-    };
-    matches!(ty, "f16" | "bf16" | "f32" | "f64" | "i32" | "i64")
-        && matches!(
-            method,
-            "exp"
-                | "fast_exp"
-                | "exp2"
-                | "sqrt"
-                | "abs"
-                | "ln"
-                | "log2"
-                | "log10"
-                | "sin"
-                | "cos"
-                | "tan"
-                | "tanh"
-                | "fast_tanh"
-                | "floor"
-                | "ceil"
-                | "round"
-                | "trunc"
-                | "fract"
-                | "copysign"
-                | "mul_add"
-                | "min"
-                | "max"
-                | "pow"
-                | "powi"
-                | "recip"
-                | "to_bits"
-                | "from_bits"
-        )
+    super::call_effects::intrinsic_effects(name).uniform_for_uniform_args
 }
 
 /// An index expression written out without spans, with the operands of `+` and `*` in a fixed

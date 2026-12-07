@@ -5,10 +5,10 @@
 
 use super::super::*;
 
-/// Is this field a plain scalar, rather than a pointer or a memref descriptor? Only a
-/// scalar slot may be written and read at a type other than the one it was declared with.
-fn is_scalar_field(fty: &str) -> bool {
-    !fty.starts_with("!llvm.") && !fty.starts_with("memref<")
+/// Is this field a number or a vector, rather than a pointer, a struct or an array? Only such
+/// a slot may be written and read at a type other than the one it was declared with.
+fn is_scalar_field(fty: &MlirTy) -> bool {
+    matches!(fty, MlirTy::Scalar(_) | MlirTy::Vector { .. })
 }
 
 impl FnEmit<'_> {
@@ -45,15 +45,16 @@ impl FnEmit<'_> {
         // A tensor value goes in as its descriptor. A rank the field does not have (a rank-0
         // `Tensor<f32>()` for a `[?, ?]` field, which the checker admits) has no descriptor the
         // field can hold, and no pass folds the cast, so the function declines.
-        // An enum's payload slot is plain bytes, so a tensor goes in as the descriptor of its
+        // An enum's payload slot uses integer storage, so a tensor goes in as the descriptor of its
         // own rank.
         let mut descriptor = None;
         let val = match self.mem_of.get(ins.operand2.0 as usize).cloned().flatten() {
             Some(memty) => {
-                let rank = memref_rank(&memty).ok_or(crate::emitter_gap!())?;
-                let fty = match descriptor_rank(&fty) {
-                    Some(r) if r == rank => fty.clone(),
-                    None if !agg.variant_payloads.is_empty() => memref_descriptor_ty(rank),
+                let rank = memty.rank();
+                let fty = match fty {
+                    MlirTy::Descriptor(r) if r == rank => fty.clone(),
+                    MlirTy::Descriptor(_) => return Err(crate::emitter_gap!()),
+                    _ if !agg.variant_payloads.is_empty() => MlirTy::Descriptor(rank),
                     _ => return Err(crate::emitter_gap!()),
                 };
                 descriptor = Some(fty.clone());
@@ -61,10 +62,9 @@ impl FnEmit<'_> {
                 // field is read back as a plain memref, whose type says the offset is 0, so the
                 // offset would be lost and the read would land in row 0. Move the data pointer
                 // to the row first.
-                let (val, memty) = if memty.contains("strided<") {
-                    let (dims_x, et) =
-                        memref_lead_dims_and_elem(&memty).ok_or(crate::emitter_gap!())?;
-                    let plain = format!("memref<{dims_x}{et}>");
+                let (val, memty) = if memty.layout().is_some() {
+                    // The same extents and element, in host memory with no layout.
+                    let plain = MemrefTy::new(memty.dims().to_vec(), memty.elem());
                     let v = self.cast_memref_value(&format!("fv{idx}"), &val, &memty, &plain)?;
                     (v, plain)
                 } else {
@@ -91,7 +91,7 @@ impl FnEmit<'_> {
             .copied()
             .flatten()
             .and_then(|g| self.ctx.aggs.get(&g))
-            .map(|a| a.struct_ty.clone());
+            .map(|a| a.struct_ty.to_string());
         // A tensor goes in as its descriptor, which is a struct too, so only a value that is
         // not a tensor takes its own scalar type in a struct-shaped slot.
         let is_tensor = self
@@ -102,7 +102,7 @@ impl FnEmit<'_> {
             .is_some();
         let vector = self.vec_of.get(ins.operand2.0 as usize).cloned().flatten();
         let store_ty = if let Some(d) = descriptor {
-            d
+            d.to_string()
         } else if self.is_pointer_value(ins.operand2.0 as usize)? {
             "!llvm.ptr".to_string()
         } else if let Some(v) = vector {
@@ -112,7 +112,7 @@ impl FnEmit<'_> {
                 Some(e) if !is_tensor => crate::mlir_ty::mlir_scalar(&e)
                     .ok_or(crate::emitter_gap!())?
                     .to_string(),
-                _ => value_agg.unwrap_or_else(|| fty.clone()),
+                _ => value_agg.unwrap_or_else(|| fty.to_string()),
             }
         };
         self.body += &format!("  llvm.store {val}, {p}{attrs} : {store_ty}, !llvm.ptr\n");
@@ -129,9 +129,10 @@ impl FnEmit<'_> {
         let agg = self.ctx.aggs.get(&gid).ok_or(crate::emitter_gap!())?;
         let payload_index = (ins.opcode == Opcode::EnumPayloadLoad)
             .then(|| crate::bytecode::EnumPayloadIndex::decode(ins.imm));
+        // A payload comes after the tag, in an enum that has one.
         let field_idx = match payload_index {
             Some(index) => (index.field as usize)
-                .checked_add(1)
+                .checked_add(usize::from(agg.null_variant.is_none()))
                 .ok_or(crate::emitter_gap!())?,
             None => agg.field_index(ins.imm)?,
         };
@@ -171,7 +172,7 @@ impl FnEmit<'_> {
                 crate::layout::structural_field_info(&payload.ty),
                 Some((_, _, crate::layout::FieldTy::Opaque))
             ),
-            None => fty == "!llvm.ptr",
+            None => fty == MlirTy::Ptr,
         };
         let slot = self
             .names
@@ -189,7 +190,7 @@ impl FnEmit<'_> {
         let result_agg = nested
             .or_else(|| self.types.get(ins.type_idx.0 as usize).copied())
             .and_then(|g| self.ctx.aggs.get(&g))
-            .map(|a| a.struct_ty.clone());
+            .map(|a| a.struct_ty.to_string());
         let result_is_tensor = self
             .types
             .get(ins.type_idx.0 as usize)
@@ -200,21 +201,31 @@ impl FnEmit<'_> {
             .get(ins.type_idx.0 as usize)
             .and_then(|g| self.ctx.tensors.get(g))
         {
-            Some((_, shape)) if payload.is_some() => memref_descriptor_ty(shape.len()),
+            Some((_, shape)) if payload.is_some() => MlirTy::Descriptor(shape.len()),
             _ => fty,
         };
         let vector = match payload.map(|p| crate::layout::structural_field_info(&p.ty)) {
             Some(Some((_, _, crate::layout::FieldTy::Vector(e, lanes)))) => {
                 Some(VectorTy::new(&e, lanes).ok_or(crate::emitter_gap!())?)
             }
-            _ => None,
+            Some(_) => None,
+            // A struct field of a vector type: the type of the result says so.
+            None => match self
+                .types
+                .get(ins.type_idx.0 as usize)
+                .copied()
+                .and_then(crate::hir::flatten::vector_of_gid)
+            {
+                Some((e, lanes)) => Some(VectorTy::new(&e, lanes).ok_or(crate::emitter_gap!())?),
+                None => None,
+            },
         };
         let load_ty = if pointer {
             "!llvm.ptr".to_string()
         } else if let Some(v) = &vector {
             v.to_string()
         } else if payload.is_some() && result_is_tensor {
-            fty.clone()
+            fty.to_string()
         } else {
             match self
                 .types
@@ -225,11 +236,14 @@ impl FnEmit<'_> {
                 Some(e)
                     if payload.is_some()
                         || is_scalar_field(&fty)
-                        || (fty.starts_with("!llvm.struct") && !result_is_tensor) =>
+                        || (fty.is_struct() && !result_is_tensor) =>
                 {
-                    crate::mlir_ty::mlir_scalar(&e).unwrap_or(&fty).to_string()
+                    match crate::mlir_ty::mlir_scalar(&e) {
+                        Some(et) => et.to_string(),
+                        None => fty.to_string(),
+                    }
                 }
-                _ => result_agg.unwrap_or_else(|| fty.clone()),
+                _ => result_agg.unwrap_or_else(|| fty.to_string()),
             }
         };
         self.body += &format!("  {n} = llvm.load {p} : !llvm.ptr -> {load_ty}\n");
@@ -255,17 +269,17 @@ impl FnEmit<'_> {
             // A by-value nested-aggregate field load yields the whole `!llvm.struct` value,
             // tracked as an aggregate value so it can be re-stored / passed by value. (#242)
             self.agg_val_of[idx] = Some(nested_gid);
-        } else if let Some(g) =
-            gid_res.filter(|g| fty.starts_with("!llvm.struct") && self.ctx.aggs.contains_key(g))
+        } else if let Some(g) = gid_res.filter(|g| fty.is_struct() && self.ctx.aggs.contains_key(g))
         {
             // The result type can identify an aggregate when field metadata is unavailable.
             self.agg_val_of[idx] = Some(g);
         } else {
             // The instruction's own type keeps the field's signedness, which its MLIR spelling
             // does not (`i64` is both `i64` and `u64`): a comparison reads it from here.
-            self.etypes[idx] = gid_res
-                .and_then(elem_of_gid)
-                .or_else(|| elem_from_mlir_scalar(&fty));
+            self.etypes[idx] = gid_res.and_then(elem_of_gid).or(match fty {
+                MlirTy::Scalar(s) => Some(s.element()),
+                _ => None,
+            });
         }
         Ok(())
     }
@@ -339,28 +353,41 @@ impl FnEmit<'_> {
             }
             None => None,
         };
+        let mut vector_e = None;
         let (et, scalar_e, agg_gid) = if elem_is_ptr {
-            ("!llvm.ptr".to_string(), None, None)
+            (MlirTy::Ptr, None, None)
         } else if let Some((_, shape)) = self.ctx.tensors.get(&gid) {
-            (memref_descriptor_ty(shape.len()), None, None)
+            (MlirTy::Descriptor(shape.len()), None, None)
         } else if let Some(e) = elem_of_gid(gid) {
             (
-                mlir_scalar(&e).ok_or(crate::emitter_gap!())?.to_string(),
+                MlirTy::Scalar(ScalarTy::of(&e).ok_or(crate::emitter_gap!())?),
                 Some(e),
                 None,
             )
         } else if let Some(agg) = self.ctx.aggs.get(&gid) {
             (agg.struct_ty.clone(), None, Some(gid))
+        } else if let Some((e, lanes)) = crate::hir::flatten::vector_of_gid(gid) {
+            // A vector element (`&mut <4 x f64>`) is the whole vector.
+            let v = VectorTy::new(&e, lanes).ok_or(crate::emitter_gap!())?;
+            let et = MlirTy::from(&v);
+            vector_e = Some(v);
+            (et, None, None)
         } else {
             return Err(crate::emitter_gap!());
         };
-        let imt = mlir_scalar(&self.elem_at(ins.operand2.0).ok_or(crate::emitter_gap!())?)
-            .ok_or(crate::emitter_gap!())?;
-        let iname = self
+        let ie = self.elem_at(ins.operand2.0).ok_or(crate::emitter_gap!())?;
+        let mut imt = mlir_scalar(&ie).ok_or(crate::emitter_gap!())?;
+        let mut iname = self
             .names
             .get(ins.operand2.0 as usize)
             .ok_or(crate::emitter_gap!())?
             .clone();
+        // `getelementptr` sign-extends a narrow index, so an unsigned one is widened first.
+        if ie.is_unsigned_int() && ie.bits().is_some_and(|b| b < 64) {
+            let wide = format!("%pgi{idx}");
+            self.body += &format!("  {wide} = arith.extui {iname} : {imt} to i64\n");
+            (iname, imt) = (wide, "i64");
+        }
         let p = format!("%pg{idx}");
         self.body += &format!(
             "  {p} = llvm.getelementptr {base}[{iname}] : (!llvm.ptr, {imt}) -> !llvm.ptr, {et}\n"
@@ -390,6 +417,7 @@ impl FnEmit<'_> {
             self.names[idx] = n;
             self.etypes[idx] = scalar_e;
             self.agg_val_of[idx] = agg_gid;
+            self.vec_of[idx] = vector_e;
             // The loaded value is a pointer (`*rr : &i32`): mark it so an outer deref treats it
             // as a `!llvm.ptr` base rather than a scalar. (#278)
             if elem_is_ptr {
@@ -422,7 +450,7 @@ impl FnEmit<'_> {
         // A struct literal (`t[1] = Pair { .. }`) is a stack slot. Load the struct from it
         // first. A place that holds a pointer stores the slot's address itself.
         let slot_gid = self.agg_of.get(ins.operand2.0 as usize).copied().flatten();
-        if let (Some(gid), false) = (slot_gid, et == "!llvm.ptr") {
+        if let (Some(gid), false) = (slot_gid, et == MlirTy::Ptr) {
             let struct_ty = &self
                 .ctx
                 .aggs
@@ -452,23 +480,5 @@ impl FnEmit<'_> {
             .unwrap_or_default();
         self.body += &format!("  llvm.store {val}, {place}{attrs} : {et}, !llvm.ptr\n");
         Ok(())
-    }
-}
-
-/// The rank a memref type spells: its `x`-separated extents before the element.
-pub(super) fn memref_rank(memty: &str) -> Option<usize> {
-    let inner = memty.strip_prefix("memref<")?;
-    let inner = inner.split(',').next()?;
-    Some(inner.matches('x').count())
-}
-
-/// The rank a descriptor struct type spells: `array<N x i64>` for rank N, none for rank 0.
-fn descriptor_rank(fty: &str) -> Option<usize> {
-    if !fty.starts_with("!llvm.struct<(ptr, ptr, i64") {
-        return None;
-    }
-    match fty.split_once("array<") {
-        Some((_, rest)) => rest.split_once(' ')?.0.parse().ok(),
-        None => Some(0),
     }
 }

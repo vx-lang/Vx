@@ -17,8 +17,8 @@ Each complete program in this chapter is also a test of the compiler. You can fi
 `String` is a text that can grow. `String::new()` makes an empty string. `push_c_str` adds a
 string literal to the end. `len()` gives the length in bytes, not in characters.
 
-`to_string()` on an integer gives its decimal digits as a `String`. `String::from_c_str` copies a
-string literal. `==` on two strings compares their bytes. `parse_int` reads the digits at the
+`to_string()` on an integer gives its decimal digits as a `String`. `String::from_literal` copies
+a string literal. `==` on two strings compares their bytes. `parse_int` reads the digits at the
 start of a text as an `i32` (`book_io_build_a_string.vx`):
 
 ```rust
@@ -36,10 +36,15 @@ parsed 124
 `println!` moves a `String` argument ([Vx#3235](https://github.com/vx-lang/Vx/issues/3235)). So the
 program gets the length before it prints `greeting`.
 
+`String::from_literal("hello")` needs no `unsafe`, because the compiler makes each string literal
+and knows that it is a C string. Its argument must be a string literal, or a `let` without `mut`
+whose value is a string literal. The compiler refuses any other pointer (E3074). For such a
+pointer, `String::from_c_str` makes the copy, and that call is `unsafe`.
+
 A string literal is its bytes and a NUL at the end, and the compiler knows how many bytes it has.
 `"hello" as *const u8` gives those bytes as a `*const u8`, the type that `String::from_bytes`
-below takes. So `String::from_bytes("hello" as *const u8, 5)` makes a `String` with no `unsafe`. A length of
-6 would also copy the NUL, and the compiler refuses it (E8006).
+below takes. So `String::from_bytes("hello" as *const u8, 5)` also makes a `String` with no
+`unsafe`. A length of 6 would also copy the NUL, and the compiler refuses it (E8006).
 
 `String::from_utf8(&v)` copies the bytes of a `Vec<u8>`, and `String::from_bytes(p, n)` copies
 the `n` bytes at the raw pointer `p`. Neither one needs `unsafe`. But a call of `from_bytes` in
@@ -111,7 +116,7 @@ import std::string;
 
 // Reads `HOME`. A function needs a `&Environment` to read a variable.
 fn home(env : &Environment) -> String {
-  let name = unsafe { String::from_c_str("HOME") };
+  let name = String::from_literal("HOME");
   match env.var(&name) {
     Result<String, EnvError>::Ok(value) => {
       return value;
@@ -128,8 +133,7 @@ fn main(root : Root) -> i32 {
 }
 ```
 
-The `unsafe` block only makes a `String` from the literal, as [Networks](#networks) explains. The
-test is `a_program_reads_its_environment_variables.vx`.
+The test is `a_program_reads_its_environment_variables.vx`.
 
 ## Files
 
@@ -146,22 +150,32 @@ three values of `OpenMode`:
 - `OpenMode::ReadWriteCreate()` opens the file for both, and makes it if it does not exist. It
   keeps the bytes that the file has.
 
+For other ways to open a file, use `OpenOptions`. Start with `OpenOptions::new()`, and turn on
+each choice that you want: `read`, `write`, `append`, `create`, `truncate` or `create_new`. Then
+call `open(files, path)`. For example, `OpenOptions::new().append(true).create(true)` opens a log
+file and writes at its end.
+
 `write(bytes)` writes the bytes of a `Vec<u8>` and gives how many it wrote. `read(buffer)` reads
 up to `buffer.len()` bytes into a `Vec<u8>` and gives how many it read. 0 means the end of the
-file. `seek(offset, whence)` moves the position of the next read or write, and gives the new
-position. `whence` is 0 for the start of the file, 1 for the current position and 2 for the end.
+file. `seek_to(from)` moves the position of the next read or write, and gives the new position.
+`SeekFrom::Start(n)` counts from the start of the file, `SeekFrom::Current(n)` from the current
+position, and `SeekFrom::End(n)` from the end. `stream_position()` gives the position and does
+not move it.
 
-`open`, `read` and `write` give a `Result`. When a call does not work, its `Err` holds a
+`open`, `read`, `write` and `seek_to` give a `Result`. When a call does not work, its `Err` holds a
 `FileError`:
 
 - `NotFound`: no file has the path, or a folder of the path is missing.
 - `PermissionDenied`: the system does not let the program open the file in the mode.
 - `BadPath`: the path holds a zero byte.
 - `NotInFolder`: the name leads out of a `Folder`. The end of this section explains `Folder`.
+- `AlreadyExists`: the file exists, and `create_new` is on.
+- `InvalidInput`: the `OpenOptions` choices do not go together, or a seek goes before the start
+  of the file.
 - `Os(code)`: another failure, with the error number of the system.
 
 The `?` operator gives the error to the caller
-([Errors, Option and Result](errors.md)).
+([Error handling](errors.md)).
 
 `File` implements `Drop`, so a file closes at the end of its scope. You do not close it by hand.
 [Ownership and borrowing](ownership.md) explains `Drop`.
@@ -346,6 +360,21 @@ no other right.
 `IpAddress` holds 4 bytes for IPv4 or 16 bytes for IPv6, in network order. It takes the network
 right too, because the lookup can send the name to the network.
 
+`TcpStream::connect_from(&root.network, &addr, &local)` binds the socket to the local address
+`local` and then connects to `addr`. `local` is `ip:port`, and port 0 lets the system choose the
+port. `stream.local_addr()` and `stream.peer_addr()` give the two ends of a connection as text,
+for example `127.0.0.1:43210` or `[::1]:43210`.
+
+`TcpStream::try_connect` and `try_connect_from` connect in the same way. A failure gives a
+`ConnectFailure`: the `NetError` in `error`, and in `local` the local address that the system
+gave the socket, as `local_addr` writes it. curl's `-v` prints this address for each failed
+address. `local` is empty when the connect failed before the socket had an address, for example
+at a failed bind.
+
+`TcpStream::try_connect_on(&root.network, &addr, &device, &local)` binds the socket to the network
+device `device`, such as `eth0`, before the connect, as curl's `--interface` does. Then the
+connection goes only through that device. An empty `local` connects from no chosen address.
+
 `UnixStream::connect(&root.network, &path)` connects to a Unix-domain socket, whose address is
 the path of a socket file. `UnixListener::bind` makes one and `accept` takes its connections. A
 `UnixStream` has the same `read`, `write`, `read_exact` and `write_all` as a `TcpStream`. They
@@ -355,10 +384,8 @@ The methods of these types take a `String` address and a `Vec<u8>` buffer, and n
 The length of the vector is the size of the buffer. Each type also has methods that take raw
 pointers. Their names end in `_c_str` or `_raw`.
 
-A string literal is a raw pointer to its bytes. `String::from_c_str("..")` makes a `String` from
-it. That call is `unsafe`, because nothing checks that the pointer ends in a NUL byte. A literal
-always does, but Vx has no safe way yet to make a `String` or a `Vec<u8>` from a literal. So the
-examples below use `unsafe` only for that.
+A string literal is a raw pointer to its bytes. `String::from_literal("..")` makes a `String` from
+it, as [Strings](#strings) explains.
 
 Each call that can fail gives a `Result`. Its `Err` holds a `NetError`, which says why the call
 failed:
@@ -369,6 +396,10 @@ failed:
 - `Reset`: the other end reset the connection, or closed it while a write waited.
 - `Closed`: the other end closed the connection before `read_exact` got all its bytes.
 - `InUse`: another socket uses the address.
+- `CannotBind(code)`: `connect_from` could not bind the socket to its local address, with the
+  error number of the system.
+- `CannotBindDevice(code)`: `try_connect_on` could not bind the socket to its network device,
+  with the error number of the system.
 - `Cancelled`: the program cancelled the `tasks` block of the task while the call waited.
 - `Os(code)`: another failure, with the error number of the system.
 
@@ -473,9 +504,9 @@ import std::vec;
 
 // Runs `ls -l`. A function needs a `&Processes` to start a program.
 fn list(processes : &Processes) -> i32 {
-  let program = unsafe { String::from_c_str("ls") };
+  let program = String::from_literal("ls");
   let mut args : Vec<String> = Vec::new();
-  args.push(unsafe { String::from_c_str("-l") });
+  args.push(String::from_literal("-l"));
   match processes.run(&program, &args) {
     Result<i32, ProcessError>::Ok(code) => {
       return code;

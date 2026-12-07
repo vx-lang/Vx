@@ -1,0 +1,28 @@
+//===- a_tensor_too_large_for_memory_stops_the_program.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The tensor needs 128 TiB, so `malloc` gives a null pointer. The program must stop there.
+// An index inside the shape would otherwise write at an address near the index times 8, and
+// safe code could write any memory that way. The task makes the buffer leave `main`, so `-O2`
+// keeps the allocation.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not="t[1] =" --implicit-check-not=SIGSEGV
+// RUN: not vxc --legacy-codegen %s 2>&1 | FileCheck %s --implicit-check-not="t[1] =" --implicit-check-not=SIGSEGV
+// RUN: not vxc -O2 -fbounds-checks %s 2>&1 | FileCheck %s --implicit-check-not="t[1] =" --implicit-check-not=SIGSEGV
+// CHECK: {{^}}tensor allocation failed: out of memory{{$}}
+
+fn main() -> i32 {
+  let mut t : Tensor<i64, [17592186044416]> = Tensor<i64, [17592186044416]>::new();
+  tasks {
+    let h = spawn {
+      t[1] = 7i64;
+    };
+    h.join();
+  };
+  println!("t[1] = {}", t[1]);
+  return 0;
+}

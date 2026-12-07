@@ -17,14 +17,14 @@ the test suite has one, a program that triggers it.
 ## Contents
 
 - [Warnings](#warnings) — `W1001`–`W1039` (30 codes)
-- [Parser Errors](#parser-errors) — `E1001`–`E1013` (13 codes)
+- [Parser Errors](#parser-errors) — `E1001`–`E1014` (14 codes)
 - [Name Resolution Errors](#name-resolution-errors) — `E2001`–`E2007` (7 codes)
-- [Type Errors](#type-errors) — `E3001`–`E3072` (70 codes)
+- [Type Errors](#type-errors) — `E3001`–`E3075` (73 codes)
 - [Borrow/Ownership Errors](#borrowownership-errors) — `E4001`–`E4017` (17 codes)
 - [Safety Errors](#safety-errors) — `E5001`–`E5005` (5 codes)
-- [Topology/Hardware Errors](#topologyhardware-errors) — `E6001`–`E6042` (42 codes)
+- [Topology/Hardware Errors](#topologyhardware-errors) — `E6001`–`E6044` (44 codes)
 - [Tensor/Math Errors](#tensormath-errors) — `E7001`–`E7004` (4 codes)
-- [Contract/Verification Errors](#contractverification-errors) — `E8001`–`E8016` (16 codes)
+- [Contract/Verification Errors](#contractverification-errors) — `E8001`–`E8017` (17 codes)
 
 ## Warnings
 
@@ -82,6 +82,7 @@ Raised while turning source text into an AST. The program is not syntactically v
 | [`E1011`](/errors/E1011/) | Unknown memory space |
 | [`E1012`](/errors/E1012/) | Unknown element type |
 | [`E1013`](/errors/E1013/) | Invalid macro invocation syntax |
+| [`E1014`](/errors/E1014/) | Macro expansion went too far: macro calls nest more than 128 deep, each in the code that the call before it wrote, or the macro calls of one file write more than 1,000,000 tokens. A macro that calls itself with no end is the usual cause. |
 
 ## Name Resolution Errors
 
@@ -146,7 +147,7 @@ Raised by the type checker. Vx performs no implicit numeric conversion, so many 
 | [`E3042`](/errors/E3042/) | A bound on a type parameter, `T : Name`, where no trait called `Name` is declared or imported. Usually a misspelling or a missing `import`. |
 | [`E3043`](/errors/E3043/) | A `for` loop over a reference to a type with no method to iterate it by. The loop calls `iter()` for `for x in &c` and `iter_mut()` for `for x in &mut c`, as Rust's collections do, so the type needs the one the loop asks for. |
 | [`E3044`](/errors/E3044/) | A top-level `const` whose value is not known while compiling, or does not fit its declared type. A `const` holds a number or a `bool`: a literal, or arithmetic on literals and other `const`s. A `const` table holds a list of number literals, and is read one number at a time, as `TABLE[i]`. |
-| [`E3045`](/errors/E3045/) | An integer literal that does not fit its type, such as `300` for a `u8`. A `usize` holds 0 up to the largest `i64`. A literal with no suffix is at most an `i64`, unless the code around it gives it a type: write `0x8000_0000_0000_0000u64` for a `u64`. A literal that needs more than 64 bits is not supported yet, unless its type is `i128` or `u128`. |
+| [`E3045`](/errors/E3045/) | An integer literal that does not fit its type, such as `300` for a `u8`. A `usize` holds 0 up to the largest `i64`. A literal with no suffix is at most an `i64`, unless the code around it gives it a type: write `0x8000_0000_0000_0000u64` for a `u64`. A literal that needs more than 64 bits needs a type that holds it, such as `u128` or `u256`. |
 | [`E3046`](/errors/E3046/) | A `for` loop over a tensor that is not a variable or a flat array literal, such as one a function call returns, or a nested array literal. The loop reads the tensor by index, so it needs a name: bind the tensor with `let` first. Also a loop over `&mut t`: the loop gives copies of the elements, so it cannot change them. |
 | [`E3047`](/errors/E3047/) | A `reshape` call the compiler cannot check: the new shape has a different number of elements than the tensor (without `PadMode::Pad` or `PadMode::Trim`), a size is not known while compiling, or the arguments are not a shape such as `[4, 4]` and an optional `PadMode`. |
 | [`E3048`](/errors/E3048/) | An `if` with no `else` whose value is used, as in `let u = if c { .. };`. When the condition is false there is no branch to give a value. Add an `else`, or use the `if` as a statement. |
@@ -173,6 +174,9 @@ Raised by the type checker. Vx performs no implicit numeric conversion, so many 
 | [`E3069`](/errors/E3069/) | A variable of the body with the name of an extent, or an assignment to an extent name. `?n` in the type of a parameter makes `n` a variable of the body that nothing changes. |
 | [`E3070`](/errors/E3070/) | A shape in `Tensor<T, [..]>::new([..])`, `::uninit([..])` or `::fill([..], v)` that does not match the type. The shape is a list in brackets with one extent for each dimension, and a fixed dimension gets the extent of the type: `Tensor<f32, [?, 4]>::new([n, 4])`. |
 | [`E3072`](/errors/E3072/) | Two `extern` declarations of one C function with different types. Both name one C symbol, so only one of the types can be right. Declare the function once, or give each declaration the same type. A raw pointer or a reference can point at any type. |
+| [`E3073`](/errors/E3073/) | A C function with a struct parameter or result, used as a value, as in `let f = c_function;`. C passes a struct in other registers than Vx does, and the type of the value does not say which of the two the function is. So a call through the value would pass the struct the wrong way. Call the C function by its name. |
+| [`E3074`](/errors/E3074/) | A call of `String::from_literal` whose argument is not a string literal. The argument can also be a `let` without `mut` whose value is a string literal. The call needs no `unsafe` because the compiler makes each literal, so it knows that the bytes are a C string. It does not know that for another pointer. For such a pointer, call `String::from_c_str` in `unsafe` code. |
+| [`E3075`](/errors/E3075/) | A C function, declared in an `extern` block, that takes or returns an `i256` or a `u256`. C passes a 256-bit `_BitInt` in memory, but this compiler passes a 256-bit integer in registers, so C would read a wrong value. Pass a pointer to the value. |
 
 ## Borrow/Ownership Errors
 
@@ -186,9 +190,9 @@ Raised by the borrow checker and the linear-type rules. These rule out use-after
 | [`E4004`](/errors/E4004/) | Cannot borrow (already mutably borrowed) |
 | [`E4005`](/errors/E4005/) | A value that points into this function's stack frame would outlive the function: a reference to a local, or a closure that uses one, returned (on its own or inside a struct), stored through a reference, or passed to a call that could store it there. What it points at is gone once the function returns. The same holds inside a function for a block: a variable declared outside a block cannot be given a value that points at a variable declared inside it. Nor can a variable keep a reference into a value with no name, such as `make_vec()` in `let r = &make_vec();`, when that value is dropped at the end of its statement. A closure cannot return a reference to its own parameter, or to the copy it keeps of a variable it uses (`|| &x`): each call has its own frame. A value whose `drop` can read a reference cannot hold a reference to a variable that is declared after it in the same block, when the type of that variable implements `Drop`. A block drops its variables in reverse order of declaration, so that variable is dropped first. Declare it before the value that holds the reference. |
 | [`E4006`](/errors/E4006/) | An assignment through a shared reference: `*r = v`, `r.f = v` or `r[i] = v` where `r` is a `&T`. A shared reference only reads; writing needs a `&mut T`. The same for a `*const T` pointer and for a view of memory made from one: a write, a `&mut` borrow or a `&mut self` call through it. Writing needs a `*mut T`. A call through `f : &F` of a closure that changes a value it captures is one too. Pass the closure by value or as `&mut`. |
-| [`E4007`](/errors/E4007/) | A value moved while a borrow of it is still used afterwards: `let r = &a; let b = a;` followed by a use of `r`. The borrow would point at a value that has moved away. |
+| [`E4007`](/errors/E4007/) | A value moved while a borrow of it is still used afterwards: `let r = &a; let b = a;` followed by a use of `r`. The borrow would point at a value that has moved away. A call uses its receiver after its arguments run, so `v.push(take(v))` and `&mut v[take(v)]` are such moves too. |
 | [`E4008`](/errors/E4008/) | A value moved out from behind a reference: `let b = *r;` where `r` is a reference to a type that is not `Copy`. The reference does not own the value, so it cannot give it away. Copy or clone it instead. A method that takes `self` by value, called as `r.f()`, takes `*r` the same way, and so does a call through `f : &F` of a closure that moves a value it captures. A `match` on a reference binds references to parts of the value behind it, so `match r { Two::Both(p) => p.left }` cannot move `p.left` either. Through a raw pointer, `let b = *p;` and `let b = p[i];` are refused when the value has something to drop, since its owner drops it too. Only an `unsafe fn` such as `core::ptr::read(p)` may take it out. |
-| [`E4009`](/errors/E4009/) | An assignment to a variable, or a field or element of it, while a `&` borrow of it is still used afterwards: `let r = &x; x = 2;` and then a use of `r`. The borrow would see the value change under it. |
+| [`E4009`](/errors/E4009/) | An assignment to a variable, or a field or element of it, while a `&` borrow of it is still used afterwards: `let r = &x; x = 2;` and then a use of `r`. The borrow would see the value change under it. A call uses its receiver, and what its earlier arguments borrow, after its arguments run. So in `g[0].push(if c { g = h; 1 } else { 0 })`, the argument must not assign `g`. |
 | [`E4010`](/errors/E4010/) | A change to a variable declared without `mut`: assigning it, or a field or element of it, borrowing it `&mut`, or calling a method that takes `&mut self` on it. Declare it `let mut x`, or for a parameter `mut x : T`. |
 | [`E4011`](/errors/E4011/) | A view of a tensor (a row `q[i]` or a field `h.t`) used where a tensor of its own is held: stored in a variable that already exists (`t = q[i]`) or a struct field (`h.t = q[i]`, `Holder { t : q[i] }`), passed to a function that takes the tensor by value (`f(q[i])`), or returned from a function that returns a tensor by value (`return q[i]`). A view shares its owner's memory and is not a copy. Bind it to a new variable with `let`, pass `q[i].clone()`, take the parameter by reference, or return a reference (`-> &mut Tensor<..>`). |
 | [`E4012`](/errors/E4012/) | A call to the `drop` method of a `Drop` impl by hand: `x.drop()`. `drop` runs when the value is dropped, so calling it as well would run it twice. Write `drop(x)`, from `core::mem`, to drop a value early. |
@@ -206,7 +210,7 @@ Raised where an operation needs an `unsafe` context and does not have one.
 | --- | --- |
 | [`E5001`](/errors/E5001/) | Unsafe function call outside unsafe block. `Tensor<..>::uninit()` is one: its elements hold whatever the memory held, so the program says with `unsafe` that it writes each one before reading it. |
 | [`E5002`](/errors/E5002/) | An operation that only an `unsafe` block allows, outside one. An access through a raw pointer, `*p`, `p[i]`, `p.field` or a method call `p.f()`, is one: the compiler cannot know that the value is still at the address. So is `assume`. |
-| [`E5003`](/errors/E5003/) | Trusted code in a package that `vxc --no-trusted-code NAME` names: an `unsafe` block or `unsafe fn`, an `mlir!` block, an `extern` function, an `extern impl`, an `unsafe impl`, or a `requires` of an `extern fn`, which a call from C does not prove. The program that uses the package gives the flag, so a new version of the package cannot add trusted code without an error. `vxc --audit` lists the trusted code of a program. |
+| [`E5003`](/errors/E5003/) | Trusted code in a package that `vxc --no-trusted-code NAME` names: an `unsafe` block or `unsafe fn`, an `mlir!` block, an `extern` function, an `extern impl`, an `unsafe impl`, or a `requires` of an `extern fn`, which a call from C does not prove. Code that a macro of the package writes into another file is in the package too. So is code that a macro of another package writes into a file of the package. A `.vxlib` file of the package is an error too, because vxc cannot check the compiled code in it. The program that uses the package gives the flag, so a new version of the package cannot add trusted code without an error. `vxc --audit` lists the trusted code of a program. |
 | [`E5004`](/errors/E5004/) | A call of `main`, or `main` used as a value. Only the runtime starts `main`. A `main` that takes a `Root` makes the capabilities of the program, so a second start would give them to code that did not get them. |
 | [`E5005`](/errors/E5005/) | A call of a private function from another file, or such a function used as a value. A function, an associated function or a method with no `pub` is private to its file, as in Rust. A `pkg` function is visible to the files of its package only. So a library can keep a helper that only its own code may call, such as one that reads through a raw pointer. |
 
@@ -257,7 +261,9 @@ Raised by the placement and capacity rules — the checks that make Vx different
 | [`E6039`](/errors/E6039/) | A `spawn` in a loop of its `tasks` block, with a count of passes that is not known at compile time, and tasks that use a memory with a capacity. Each pass starts a task, and the tasks run at the same time, so their working set has no bound. Use a `for` loop over a constant range, or join each task in its pass. Downgraded to W1028 when the space is declared `overcommit`. |
 | [`E6040`](/errors/E6040/) | A channel of tensors in a memory with a capacity, with a room that is not known at compile time. The channel can hold that many tensors at once, so the working set has no bound. Downgraded to W1028 when the space is declared `overcommit`. |
 | [`E6041`](/errors/E6041/) | A function that makes a channel of tensors in a memory with a capacity, and returns an end of that channel. The room of the channel is counted in the function that calls `channel`, only until that function returns. |
-| [`E6042`](/errors/E6042/) | Code on device 1 or a later device of a declared GPU (`arch: nvptx64` with `count:`). The CUDA runtime gets only device 0 of a declared GPU, and the memory of every device is on GPU 0, so the code has no GPU to run on yet. Run it on device 0. |
+| [`E6042`](/errors/E6042/) | Code on device 1 or a later device of a declared GPU (`arch: nvptx64` with `count:`). The CUDA runtime gets only device 0 of a declared GPU, and the memory of every device is on the GPU of device 0. So the code has no GPU to run on yet. Run it on device 0. |
+| [`E6043`](/errors/E6043/) | A register budget (`max_registers`) on a target that is not an NVIDIA GPU (`arch: nvptx64`). |
+| [`E6044`](/errors/E6044/) | A register budget (`max_registers`) that is 0 or greater than 255. |
 
 ## Tensor/Math Errors
 
@@ -292,7 +298,8 @@ Raised when a `requires`, `ensures` or `invariant` clause cannot be discharged, 
 | [`E8014`](/errors/E8014/) | Code outside the module of a type with an invariant changes a field of the type. Only the module (the `.vx` file) that declares the type can write a field, take a `&mut` to a field, call a method that takes `&mut self` on a field, move a field out of the value, or make a value of the type with a struct literal or an `mlir!` block. Other code calls a function of the module to change a value of the type. Then the invariant holds for each value of the type outside its module. |
 | [`E8015`](/errors/E8015/) | A `safe` extern function that returns a value of a type with an invariant, or takes a `&mut` or a `*mut` to such a value. C code does not keep the invariant, and a call of a `safe` function needs no `unsafe`. So C code could return or change such a value with no mark in the program. Remove `safe`, so that each call is in an `unsafe` block. |
 | [`E8016`](/errors/E8016/) | An `mlir!` block outside `unsafe` that the compiler cannot verify as safe. The compiler verifies a block whose operations are on a list of `arith` and `math` operations that give a defined result for every input, with no `overflow` or `fastmath` flags, and that takes and gives only numbers. Any other block goes in `unsafe { }`, because the compiler does not verify what its operations do. |
+| [`E8017`](/errors/E8017/) | A `comptime` block, or an assert that the compiler runs while compiling, that makes more than 200,000 calls in all, on every path that it tries. A function that calls itself two or more times at each level is the usual cause. |
 
 ______________________________________________________________________
 
-204 diagnostics.
+211 diagnostics.

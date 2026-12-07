@@ -298,12 +298,14 @@ impl TypeChecker<'_> {
             return task;
         };
         match self.lookup(holder) {
-            Some((Type::Struct(name, _), _)) if name.starts_with("Closure_") => format!(
-                " The closure '{holder}' {} it, so it holds it until the last use of '{holder}'.",
-                if b.is_mut { "changes" } else { "reads" }
-            ),
-            _ => String::new(),
+            Some((Type::Struct(name, _), _)) if name.starts_with("Closure_") => {}
+            Some((Type::Closure(..), _)) => {}
+            _ => return String::new(),
         }
+        format!(
+            " The closure '{holder}' {} it, so it holds it until the last use of '{holder}'.",
+            if b.is_mut { "changes" } else { "reads" }
+        )
     }
 
     fn task_ends_here(&mut self, task: &str) {
@@ -477,6 +479,7 @@ impl TypeChecker<'_> {
             cancels_on_err,
             value_ty,
             closure_body: false,
+            takes: Vec::new(),
         });
     }
 
@@ -912,6 +915,9 @@ impl TypeChecker<'_> {
         }
 
         let mut uses = Vec::new();
+        // What the task moves or copies. The code generator copies each one into the task at
+        // its `spawn`, so the task never reads a slot that the code around it can change.
+        let mut takes = Vec::new();
         for (name, var_ty) in &used {
             let Some(var_depth) = self.lookup_with_depth(name).map(|(_, _, d)| d) else {
                 continue;
@@ -934,6 +940,12 @@ impl TypeChecker<'_> {
                 Take::Reads
             };
             self.check_task_takes(name, var_ty, take, &span);
+            // A reference is the address of what it borrows: the task copies the address, and
+            // must not copy what it points to.
+            if matches!(take, Take::Moves | Take::Copies) && !matches!(var_ty, Type::Borrow { .. })
+            {
+                takes.push(name.clone());
+            }
             if take == Take::Moves {
                 continue;
             }
@@ -1008,6 +1020,9 @@ impl TypeChecker<'_> {
         // The type of the value of a task with a handle, for an exit that gives it early.
         let value_ty = (place == Some(SpawnPlace::Let)).then(|| ty.clone());
         self.task_block_to_plain_block(expr, ret, None, cancels_on_err, value_ty);
+        if let Expr::UnsafeBlock(block) = expr {
+            block.takes = takes;
+        }
         ty
     }
 

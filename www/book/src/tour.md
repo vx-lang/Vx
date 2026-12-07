@@ -18,6 +18,29 @@ The primitive types are the ones you would expect: `i8` `i16` `i32` `i64`, `u8` 
 `f16` `f32` `f64`, and `bool`. For machine learning there are also `bf16`, the 4-bit integers `i4` and
 `u4`, and the fp8 and fp4 types in [Low-precision numbers](low-precision-numbers.md).
 
+The wide integers `i128` `u128` `i256` `u256` hold larger numbers. Code for the EVM uses `u256`,
+because each EVM word is 256 bits. As for the other integers, `+` and `*` wrap at the width of the
+type:
+
+<!-- vx-doctest: run -->
+
+```rust
+fn main() -> i32 {
+    let max : u256 = 0xffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff;
+    let price : u256 = 1_000_000_000_000_000_000_000_000_000_000_000_000_000;
+    println!("{}", max / price);
+    println!("{}", max + 1);
+    return 0;
+}
+```
+
+It prints:
+
+```text
+115792089237316195423570985008687907853
+0
+```
+
 **There are no implicit numeric conversions.** An `i32` does not become an `i64` because the context
 wants one; you write the conversion. Integer literals infer to the type the context requires, so
 `let n : i64 = 5;` is fine, but mixing two differently-typed values in one expression is an error.
@@ -332,8 +355,11 @@ directory. `--package` adds a library in another directory ([Tooling](tooling.md
 
 An import brings in everything the module declares, and everything it imports. A module's own
 declaration wins over an imported one with the same name, so declaring `struct Range` does not
-disturb the library code that uses `core::iter`'s. When two imports declare the same name, using
-it is an error, since nothing says which one is meant.
+disturb the library code that uses `core::iter`'s. Next, a declaration of a module that you import
+wins over a name that comes only through the imports of that module. So a new name in `core::ptr`,
+which `std::vec` imports, does not clash with a function of the same name in your own imported
+module. When two imports declare the same name, using it is an error, since nothing says which one
+is meant.
 
 ## Unsafe
 

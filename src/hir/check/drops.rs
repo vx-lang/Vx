@@ -54,7 +54,7 @@ const TASK_HOLDS_AN_END: &str = "vx_task_holds_an_end";
 
 /// A channel end in a value: the fields to it, each with the type of its struct, the type of the
 /// end, and whether it is a `Sender`.
-type ChannelEndPath = (Vec<(crate::symbol::Symbol, String)>, String, bool);
+type ChannelEndPath = (Vec<(crate::symbol::Symbol, Type)>, Type, bool);
 
 /// The default of `Drop::wait_limit` in `stdlib/core/ops.vx`, in seconds.
 pub(crate) const DEFAULT_WAIT_LIMIT_SECS: u64 = 10;
@@ -90,6 +90,8 @@ struct Owner {
     fields: Vec<FieldMove>,
     /// A struct or enum in a stack slot: its last drop also ends the lifetime of the slot.
     ends_lifetime: bool,
+    /// Hidden by a later `let` of the same name in its block.
+    hidden: bool,
     ty: Type,
 }
 
@@ -128,14 +130,15 @@ struct LateBorrow {
 /// A field's path, whether it was moved out, and the flag that says so when it may have been.
 pub(crate) type MovedField = (Vec<String>, Moved, Option<String>);
 
-/// An owner that the `let` at statement `at` of its block hid. Its new name is `to`.
+/// An owner renamed to `to` because a later `let` hides it. `at` is that `let`, or `None`
+/// when an inner block hides it.
 #[derive(Clone)]
 struct Hidden {
     from: String,
     to: String,
     /// The `let` that declares it, or `None` for a parameter or a name of a `match` arm.
     decl: Option<usize>,
-    at: usize,
+    at: Option<usize>,
     ty: Type,
 }
 
@@ -179,7 +182,7 @@ impl Owner {
 #[derive(Clone)]
 pub(crate) struct GluePart {
     /// Each field followed, with the type of the struct it is a field of.
-    path: Vec<(crate::symbol::Symbol, String)>,
+    path: Vec<(crate::symbol::Symbol, Type)>,
     call: Option<crate::symbol::Symbol>,
     /// With `call`: the mangled name of the type's `Drop::wait_limit_nanos`.
     limit: Option<crate::symbol::Symbol>,
@@ -315,6 +318,17 @@ pub(crate) enum ExitTo {
     TasksBlock,
 }
 
+/// Which enclosing frame ends the search for an owner in [`TypeChecker::drops_owner_pos_at`].
+#[derive(Clone, Copy)]
+enum OwnerBoundary {
+    /// Stops at a function boundary or a `spawn` region.
+    WithinRegion,
+    /// Stops only at a function boundary.
+    CrossSpawn,
+    /// Stops at a function boundary, a `tasks` block, or a task body.
+    Buffer,
+}
+
 #[derive(Clone)]
 enum FrameKind {
     Function {
@@ -407,28 +421,37 @@ impl BlockUseList {
     }
 }
 
-/// What the statement being checked moved: whole owners, and fields as `(owner, path)`.
+/// What the statement being checked moved: whole owners as `(name, scope)`, and fields as
+/// `(name, scope, path)`.
 #[derive(Clone, Default)]
 pub(crate) struct MovedNow {
-    owners: HashSet<String>,
-    fields: HashSet<(String, Vec<String>)>,
+    owners: HashSet<(String, usize)>,
+    fields: HashSet<(String, usize, Vec<String>)>,
 }
 
 impl MovedNow {
     /// `owner` with the fields that the statement moved marked as moved, so that its drop leaves
     /// them out.
     fn without_moved_fields<'o>(&self, owner: &'o Owner) -> std::borrow::Cow<'o, Owner> {
-        if !self.fields.iter().any(|(name, _)| *name == owner.name) {
+        if !self
+            .fields
+            .iter()
+            .any(|(name, scope, _)| *scope == owner.scope && *name == owner.name)
+        {
             return std::borrow::Cow::Borrowed(owner);
         }
         let mut owner = owner.clone();
-        for (name, path) in &self.fields {
-            if *name == owner.name {
+        for (name, scope, path) in &self.fields {
+            if *scope == owner.scope && *name == owner.name {
                 *owner.state(Some(path)).0 = Moved::Yes;
             }
         }
         std::borrow::Cow::Owned(owner)
     }
+}
+
+fn moved_now_has(moved_now: &HashSet<(String, usize)>, name: &str, scope: usize) -> bool {
+    moved_now.iter().any(|(n, s)| *s == scope && n == name)
 }
 
 /// The drop-point state of the function being checked: one frame per open block, loop and
@@ -469,20 +492,22 @@ struct CallMoves {
     /// depth waits for the call: a move in a block inside an argument happens in that block.
     frames: usize,
     scopes: usize,
-    /// Each moved owner, and the path of the moved field.
-    moves: Vec<(String, Option<Vec<String>>)>,
+    /// Each moved owner, its scope depth, and the path of the moved field.
+    moves: Vec<(String, usize, Option<Vec<String>>)>,
 }
 
 impl DropFrames {
     /// Whether `name` is a live value whose drop at the end of its block can read a reference
     /// it holds: that drop is a use of what it borrows.
+    /// Searches all open frames without scope depth for conservative borrow liveness.
+    /// [`TypeChecker::drops_owner_reads_borrows`] checks the current scope instead.
     pub(crate) fn drop_reads_borrows(&self, name: &str) -> bool {
         for f in self.frames.iter().rev() {
             match f {
                 FrameKind::Function { .. } | FrameKind::Spawn => return false,
                 FrameKind::Loop | FrameKind::Tasks | FrameKind::Task { .. } => {}
                 FrameKind::Block { owners, .. } => {
-                    if let Some(o) = owners.iter().rev().find(|o| o.name == name) {
+                    if let Some(o) = owners.iter().rev().find(|o| !o.hidden && o.name == name) {
                         return o.drop_reads_borrows && o.moved != Moved::Yes;
                     }
                 }
@@ -692,6 +717,48 @@ fn reroot_place(place: &mut Expr, reference: &str) {
     }
 }
 
+/// An owner that may have moved as a whole took its fields with it, so each place that sets
+/// its flag also sets the flags of its fields that may have moved on their own. The drop of
+/// such a field then needs only the field's flag, whichever path moved what.
+fn set_field_flags_with_owner(owner: &Owner, body: &mut Vec<Statement>, value: Option<&mut Expr>) {
+    let (Moved::Maybe, Some(owner_flag)) = (owner.moved, owner.flag.as_deref()) else {
+        return;
+    };
+    let field_flags: Vec<&str> = owner
+        .fields
+        .iter()
+        .filter(|f| f.moved == Moved::Maybe)
+        .filter_map(|f| f.flag.as_deref())
+        .collect();
+    if field_flags.is_empty() {
+        return;
+    }
+    let mut set_too = |stmts: &mut Vec<Statement>| {
+        let mut i = 0;
+        while i < stmts.len() {
+            if sets_flag(&stmts[i], owner_flag) {
+                let sets = field_flags.iter().map(|f| assign_stmt(f, ident("true")));
+                stmts.splice(i + 1..i + 1, sets);
+                i += field_flags.len();
+            }
+            i += 1;
+        }
+    };
+    blocks_in_list(body, &mut set_too);
+    if let Some(value) = value {
+        blocks_in_expr(value, &mut set_too);
+    }
+}
+
+/// Whether `s` is `flag = true`, which says that the owner of `flag` moved.
+fn sets_flag(s: &Statement, flag: &str) -> bool {
+    let Statement::Assign(a) = s else {
+        return false;
+    };
+    matches!(&a.lhs, Expr::Identifier(id) if id.name.as_ref() == flag)
+        && matches!(&a.rhs, Expr::Identifier(id) if id.name.as_ref() == "true")
+}
+
 /// A drop that runs once the statement it precedes has computed its value.
 fn after_value(mut s: Statement) -> Statement {
     if let Statement::Drop(d) = &mut s {
@@ -714,89 +781,160 @@ fn let_stmt(name: &str, is_mut: bool, ty: Type, value: Expr) -> Statement {
     })
 }
 
-/// Renames the variable `from` to `to` everywhere in `stmts`: each use, each `let`, each name
-/// that a pattern, a loop or a closure binds, and each drop. A nested `let from` gets the new
-/// name too, so it still hides the outer one.
-fn rename_in_stmts(stmts: &mut [Statement], from: &str, to: &str) {
-    crate::syntax::visit_exprs_mut(stmts, &mut |e| rename_in_node(e, from, to));
-    rename_stmt_names(stmts, from, to);
-}
-
-fn rename_in_expr(e: &mut Expr, from: &str, to: &str) {
-    crate::syntax::visit_expr_mut(e, &mut |e| rename_in_node(e, from, to));
-}
-
-/// The names that statements hold outside their expressions: a `let`, a `for` variable and a
-/// drop. The expressions of a drop are not visited by `visit_exprs_mut`.
-fn rename_stmt_names(stmts: &mut [Statement], from: &str, to: &str) {
+/// Renames free occurrences of `from` to `to` in `stmts`, stopping at a `let` that shadows
+/// `from`. Returns true if a top-level `let` in `stmts` shadowed `from`.
+fn rename_free_in_stmts(stmts: &mut [Statement], from: &str, to: &str) -> bool {
     for s in stmts {
         match s {
-            Statement::LetDecl(l) if l.name.as_ref() == from => l.name = to.into(),
-            Statement::ForLoop(l) => {
-                if l.iter == from {
-                    l.iter = to.to_string();
+            Statement::LetDecl(l) => {
+                rename_free_in_expr(&mut l.expr, from, to);
+                if l.name.as_ref() == from {
+                    return true;
                 }
-                rename_stmt_names(&mut l.body, from, to);
             }
-            Statement::Loop(l) => rename_stmt_names(&mut l.body, from, to),
+            Statement::Return(r) => {
+                if let Some(e) = &mut r.expr {
+                    rename_free_in_expr(e, from, to);
+                }
+            }
+            Statement::ExprStmt(e) => rename_free_in_expr(&mut e.expr, from, to),
+            Statement::ForLoop(l) => {
+                rename_free_in_expr(&mut l.iterable, from, to);
+                if l.iter != from {
+                    for e in &mut l.invariants {
+                        rename_free_in_expr(e, from, to);
+                    }
+                    rename_free_in_stmts(&mut l.body, from, to);
+                }
+            }
+            Statement::Loop(l) => {
+                for e in &mut l.invariants {
+                    rename_free_in_expr(e, from, to);
+                }
+                rename_free_in_stmts(&mut l.body, from, to);
+            }
+            Statement::Assign(a) => {
+                rename_free_in_expr(&mut a.lhs, from, to);
+                rename_free_in_expr(&mut a.rhs, from, to);
+            }
+            Statement::CompoundAssign(a) => {
+                rename_free_in_expr(&mut a.lhs, from, to);
+                rename_free_in_expr(&mut a.rhs, from, to);
+            }
+            Statement::Assert(a) => rename_free_in_expr(&mut a.expr, from, to),
             Statement::Drop(d) => {
                 if d.name.as_ref() == from {
                     d.name = to.into();
                 }
-                for e in d.expr.iter_mut().chain(d.limit.iter_mut()) {
-                    rename_in_expr(e, from, to);
+                if let Some(e) = &mut d.expr {
+                    rename_free_in_expr(e, from, to);
+                }
+                if let Some(e) = &mut d.limit {
+                    rename_free_in_expr(e, from, to);
                 }
             }
-            _ => {}
+            Statement::Break(b) => {
+                if let Some(e) = &mut b.tasks_value {
+                    rename_free_in_expr(e, from, to);
+                }
+            }
+            Statement::Continue(_) | Statement::MacroCall(_) | Statement::Error(_) => {}
         }
     }
+    false
 }
 
-/// One expression: a use of `from`, or the names that it binds and that its blocks hold.
-fn rename_in_node(e: &mut Expr, from: &str, to: &str) {
-    match e {
-        Expr::Identifier(id) if id.name.as_ref() == from => id.name = to.into(),
-        Expr::Closure(c) => {
-            for (n, _) in c.params.iter_mut().chain(c.captures.iter_mut()) {
-                if n.as_ref() == from {
-                    *n = to.into();
-                }
-            }
-        }
-        Expr::Match(m) => {
-            for arm in &mut m.arms {
-                rename_pattern(&mut arm.pattern, from, to);
-                rename_stmt_names(&mut arm.body, from, to);
-            }
+/// Renames free occurrences of `from` to `to` in `e`, leaving inner bindings of `from` intact.
+fn rename_free_in_expr(e: &mut Expr, from: &str, to: &str) {
+    crate::syntax::visit_expr_mut_pruned(e, &mut |x| match x {
+        Expr::Identifier(id) if id.name.as_ref() == from => {
+            id.name = to.into();
+            false
         }
         Expr::If(i) => {
-            rename_stmt_names(&mut i.then_block, from, to);
+            rename_free_in_expr(&mut i.cond, from, to);
+            rename_free_in_stmts(&mut i.then_block, from, to);
             if let Some(b) = &mut i.else_block {
-                rename_stmt_names(b, from, to);
+                rename_free_in_stmts(b, from, to);
             }
+            false
         }
-        Expr::UnsafeBlock(b) => rename_stmt_names(&mut b.stmts, from, to),
-        Expr::ComptimeBlock(b) => rename_stmt_names(&mut b.stmts, from, to),
-        Expr::SpawnOn(b) => rename_stmt_names(&mut b.stmts, from, to),
-        Expr::TaskBlock(b) => rename_stmt_names(&mut b.stmts, from, to),
-        _ => {}
-    }
+        Expr::Match(m) => {
+            rename_free_in_expr(&mut m.expr, from, to);
+            for arm in &mut m.arms {
+                if !pattern_binds(&arm.pattern, from) {
+                    rename_free_in_stmts(&mut arm.body, from, to);
+                }
+            }
+            false
+        }
+        Expr::Closure(c) => {
+            if !c.params.iter().any(|(n, _)| n.as_ref() == from) {
+                for (n, _) in &mut c.captures {
+                    if n.as_ref() == from {
+                        *n = to.into();
+                    }
+                }
+                rename_free_in_expr(&mut c.body, from, to);
+            }
+            false
+        }
+        Expr::UnsafeBlock(b) => {
+            for n in b.takes.iter_mut().filter(|n| n.as_ref() == from) {
+                *n = to.into();
+            }
+            if !rename_free_in_stmts(&mut b.stmts, from, to) {
+                if let Some(r) = &mut b.ret {
+                    rename_free_in_expr(r, from, to);
+                }
+            }
+            false
+        }
+        Expr::ComptimeBlock(b) => {
+            if !rename_free_in_stmts(&mut b.stmts, from, to) {
+                if let Some(r) = &mut b.ret {
+                    rename_free_in_expr(r, from, to);
+                }
+            }
+            false
+        }
+        Expr::SpawnOn(b) => {
+            if !rename_free_in_stmts(&mut b.stmts, from, to) {
+                if let Some(r) = &mut b.ret {
+                    rename_free_in_expr(r, from, to);
+                }
+            }
+            false
+        }
+        Expr::TaskBlock(b) => {
+            if !rename_free_in_stmts(&mut b.stmts, from, to) {
+                if let Some(r) = &mut b.ret {
+                    rename_free_in_expr(r, from, to);
+                }
+            }
+            false
+        }
+        _ => true,
+    });
 }
 
-fn rename_pattern(p: &mut Pattern, from: &str, to: &str) {
+fn pattern_binds(p: &Pattern, name: &str) -> bool {
     match p {
-        Pattern::Identifier(n) if n.as_ref() == from => *n = to.into(),
-        Pattern::EnumVariant(_, _, Some(parts)) => {
-            parts.iter_mut().for_each(|p| rename_pattern(p, from, to))
-        }
-        _ => {}
+        Pattern::Identifier(n) => n.as_ref() == name,
+        Pattern::EnumVariant(_, _, Some(parts)) => parts.iter().any(|p| pattern_binds(p, name)),
+        _ => false,
     }
 }
 
-/// Gives the owner `h` its new name in the code from where it is declared to the `let` that
-/// hides it, and in that `let`'s value, which still reads it. A parameter or a name of an arm
-/// is declared outside the block, so the `let` that moves it to its new name is returned.
-fn rename_hidden_owner(body: &mut [Statement], edits: &mut Edits, h: &Hidden) -> Option<Statement> {
+/// Gives the owner `h` its new name from where it is declared to `h.at`, or to the end of the
+/// block when `h.at` is `None`. A parameter or a name of an arm is declared outside the block,
+/// so the `let` that moves it to its new name is returned.
+fn rename_hidden_owner(
+    body: &mut [Statement],
+    edits: &mut Edits,
+    value: Option<&mut Expr>,
+    h: &Hidden,
+) -> Option<Statement> {
     let start = match h.decl {
         Some(d) => {
             let Statement::LetDecl(l) = &mut body[d] else {
@@ -808,28 +946,46 @@ fn rename_hidden_owner(body: &mut [Statement], edits: &mut Edits, h: &Hidden) ->
         }
         None => 0,
     };
-    rename_in_stmts(&mut body[start..h.at], &h.from, &h.to);
-    let Statement::LetDecl(l) = &mut body[h.at] else {
-        panic!("only a `let` hides an owner");
-    };
-    rename_in_expr(&mut l.expr, &h.from, &h.to);
-    let range = start..h.at;
+    let end = h.at.unwrap_or(body.len());
+    rename_free_in_stmts(&mut body[start..end], &h.from, &h.to);
+    if let Some(at) = h.at {
+        let Statement::LetDecl(l) = &mut body[at] else {
+            panic!("only a `let` hides an owner");
+        };
+        rename_free_in_expr(&mut l.expr, &h.from, &h.to);
+    } else if let Some(v) = value {
+        rename_free_in_expr(v, &h.from, &h.to);
+    }
+    let after_end = h.at.unwrap_or(body.len() + 1);
     for (_, stmts) in edits
         .lets
-        .range_mut(range.clone())
-        .chain(edits.before.range_mut(range.clone()))
-        .chain(edits.after.range_mut(range.clone()))
+        .range_mut(start..=end)
+        .chain(edits.before.range_mut(start..=end))
+        .chain(edits.after.range_mut(h.decl.unwrap_or(0)..after_end))
     {
-        rename_in_stmts(stmts, &h.from, &h.to);
+        rename_free_in_stmts(stmts, &h.from, &h.to);
     }
     for (k, (stmts, _)) in edits.assign.iter_mut() {
-        if range.contains(k) {
-            rename_in_stmts(stmts, &h.from, &h.to);
+        if (start..end).contains(k) {
+            rename_free_in_stmts(stmts, &h.from, &h.to);
         }
     }
     h.decl
         .is_none()
         .then(|| let_stmt(&h.to, true, h.ty.clone(), ident(&h.from)))
+}
+
+/// Returns `owner` under the name `rename_hidden_owner` gave it when an inner block hid it.
+fn owner_for_drop<'o>(owner: &'o Owner, hidden: &[Hidden]) -> std::borrow::Cow<'o, Owner> {
+    let Some(h) = hidden
+        .iter()
+        .find(|h| h.at.is_none() && h.decl == owner.decl && h.from == owner.name)
+    else {
+        return std::borrow::Cow::Borrowed(owner);
+    };
+    let mut renamed = owner.clone();
+    renamed.name = h.to.clone();
+    std::borrow::Cow::Owned(renamed)
 }
 
 /// `drop owner`, naming its flag when it may have been moved, and then the end of its slot's
@@ -848,9 +1004,13 @@ fn owner_drop(owner: &Owner, raw_pointers: bool) -> Vec<Statement> {
 }
 
 /// Whether the `drop` of the holder of `late` runs when the block is left now, and can then
-/// read the owner that it borrows. `moved_now` are the names the exit itself moves.
-fn holder_drop_reads(late: &LateBorrow, owners: &[Owner], moved_now: &HashSet<String>) -> bool {
-    let live = |o: &Owner| o.moved != Moved::Yes && !moved_now.contains(&o.name);
+/// read the owner that it borrows. `moved_now` are the owners the exit itself moves.
+fn holder_drop_reads(
+    late: &LateBorrow,
+    owners: &[Owner],
+    moved_now: &HashSet<(String, usize)>,
+) -> bool {
+    let live = |o: &Owner| o.moved != Moved::Yes && !moved_now_has(moved_now, &o.name, o.scope);
     live(&owners[late.holder]) && live(&owners[late.borrowed])
 }
 
@@ -861,7 +1021,7 @@ fn holder_drop_reads(late: &LateBorrow, owners: &[Owner], moved_now: &HashSet<St
 fn drop_order(
     owners: &[Owner],
     late_borrows: &[LateBorrow],
-    moved_now: &HashSet<String>,
+    moved_now: &HashSet<(String, usize)>,
 ) -> Vec<usize> {
     // For each owner that moves, the first holder that borrows it.
     let mut after: HashMap<usize, usize> = HashMap::new();
@@ -895,7 +1055,7 @@ fn drop_order(
 fn late_borrows_dropped_too_soon(
     owners: &[Owner],
     late_borrows: &[LateBorrow],
-    moved_now: &HashSet<String>,
+    moved_now: &HashSet<(String, usize)>,
 ) -> Vec<usize> {
     (0..late_borrows.len())
         .filter(|&k| {
@@ -994,7 +1154,7 @@ fn glue_drops_at(
             for (field, struct_ty) in &part.path {
                 let mut access =
                     MemberAccessExpr::new(Box::new(place), field.clone(), Span::default());
-                access.struct_name = Some(struct_ty.as_str().into());
+                access.struct_ty = Some(struct_ty.clone());
                 place = Expr::MemberAccess(access);
             }
             if let Some(payload) = &part.payload {
@@ -1165,7 +1325,7 @@ impl<'a> TypeChecker<'a> {
                         placement: None,
                     });
                 }
-                let struct_ty = ty.to_string();
+                let struct_ty = ty.clone();
                 for (field, field_ty) in fields {
                     for mut part in self.drops_glue_at(&field_ty, depth + 1) {
                         part.path.insert(0, (field.clone(), struct_ty.clone()));
@@ -1181,18 +1341,15 @@ impl<'a> TypeChecker<'a> {
     /// A task that takes `name`, an owner of the block of frame `k`, holds each channel end in
     /// it from its start. So the task tells the runtime at its start, for the deadlock report
     /// (docs/discussions/deadlock_report_cycle_of_waits.md, option B).
-    fn drops_task_holds_ends(&mut self, name: &str, k: usize, top: usize) {
+    fn drops_task_holds_ends(&mut self, name: &str, k: usize, idx: usize, top: usize) {
         let frames = &self.borrow.drops.frames;
         let Some(t) = (k + 1..top).find(|&i| matches!(frames[i], FrameKind::Task { .. })) else {
             return;
         };
-        let ty = match &frames[k] {
-            FrameKind::Block { owners, .. } => owners.iter().rev().find(|o| o.name == name),
-            _ => None,
-        }
-        .expect("a moved owner is in the block of its frame")
-        .ty
-        .clone();
+        let FrameKind::Block { owners, .. } = &frames[k] else {
+            unreachable!("a moved owner is in the block of its frame");
+        };
+        let ty = owners[idx].ty.clone();
         let mut paths = Vec::new();
         self.drops_channel_end_paths(&ty, &mut Vec::new(), &mut paths, 0);
         let frames = &mut self.borrow.drops.frames;
@@ -1207,11 +1364,11 @@ impl<'a> TypeChecker<'a> {
             let mut place = ident(name);
             for (field, struct_ty) in path {
                 let mut access = MemberAccessExpr::new(Box::new(place), field, Span::default());
-                access.struct_name = Some(struct_ty.as_str().into());
+                access.struct_ty = Some(struct_ty);
                 place = Expr::MemberAccess(access);
             }
             let mut words = MemberAccessExpr::new(Box::new(place), "words".into(), Span::default());
-            words.struct_name = Some(end_ty.as_str().into());
+            words.struct_ty = Some(end_ty);
             let kind = NumberExpr::new(
                 i32::from(sender).to_string(),
                 Some(ElementType::I32),
@@ -1236,7 +1393,7 @@ impl<'a> TypeChecker<'a> {
     fn drops_channel_end_paths(
         &mut self,
         ty: &Type,
-        path: &mut Vec<(crate::symbol::Symbol, String)>,
+        path: &mut Vec<(crate::symbol::Symbol, Type)>,
         found: &mut Vec<ChannelEndPath>,
         depth: usize,
     ) {
@@ -1252,12 +1409,12 @@ impl<'a> TypeChecker<'a> {
                 .iter()
                 .any(|ib| self.unify_types(&ib.target_type, ty, &mut HashMap::new()))
             {
-                found.push((path.clone(), ty.to_string(), sender));
+                found.push((path.clone(), ty.clone(), sender));
                 return;
             }
         }
         for (field, field_ty) in self.drops_struct_fields(ty).unwrap_or_default() {
-            path.push((field, ty.to_string()));
+            path.push((field, ty.clone()));
             self.drops_channel_end_paths(&field_ty, path, found, depth + 1);
             path.pop();
         }
@@ -1558,6 +1715,7 @@ impl<'a> TypeChecker<'a> {
                 glue,
                 fields: Vec::new(),
                 ends_lifetime: false,
+                hidden: false,
                 ty,
             })
             .collect();
@@ -1672,20 +1830,30 @@ impl<'a> TypeChecker<'a> {
                 glue,
                 fields: Vec::new(),
                 ends_lifetime,
+                hidden: false,
                 ty: ty.clone(),
             });
         }
     }
 
-    /// The owner that `name` means now: its frame, and its position in the `owners` of that
-    /// frame. `None` when a variable of an inner block has the name.
-    fn drops_owner_position(&self, name: &str) -> Option<(usize, usize)> {
-        let scope = self.scope_depth_of(name);
+    /// Finds the frame and index of the live owner `name` at `scope`, stopping at `boundary`.
+    fn drops_owner_pos_at(
+        &self,
+        name: &str,
+        scope: usize,
+        boundary: OwnerBoundary,
+    ) -> Option<(usize, usize)> {
         for (k, f) in self.borrow.drops.frames.iter().enumerate().rev() {
             match f {
                 FrameKind::Function { .. } => return None,
+                FrameKind::Spawn if matches!(boundary, OwnerBoundary::WithinRegion) => return None,
+                FrameKind::Tasks | FrameKind::Task { .. }
+                    if matches!(boundary, OwnerBoundary::Buffer) =>
+                {
+                    return None;
+                }
                 FrameKind::Block { owners, .. } => {
-                    if let Some(i) = owners.iter().rposition(|o| o.name == name) {
+                    if let Some(i) = owners.iter().rposition(|o| !o.hidden && o.name == name) {
                         return (owners[i].scope == scope).then_some((k, i));
                     }
                 }
@@ -1693,6 +1861,12 @@ impl<'a> TypeChecker<'a> {
             }
         }
         None
+    }
+
+    /// The owner that `name` means now: its frame, and its position in the `owners` of that
+    /// frame. `None` when a variable of an inner block has the name.
+    fn drops_owner_position(&self, name: &str) -> Option<(usize, usize)> {
+        self.drops_owner_pos_at(name, self.scope_depth_of(name), OwnerBoundary::CrossSpawn)
     }
 
     /// Run after each statement, and before the drops of a `return`. It reads the borrows
@@ -1782,18 +1956,35 @@ impl<'a> TypeChecker<'a> {
         );
     }
 
-    /// A `let name` hides an owner of the same block. A drop of the owner after the `let` would
-    /// name the new value: its drop at the end of the block, or its drop after the last use of
-    /// something that borrows it. So the owner gets a name of its own, and the end of the block
-    /// renames it in the code up to the `let`. An owner that something borrows waits for the end
-    /// of the block, since a borrow of it can be used after the `let`.
+    /// A `let name` hides an owner of the same block. Mark it hidden so later lookups of `name`
+    /// do not match it. When its drop can run after the `let` -- at the end of the block, or
+    /// after the last use of something that borrows it -- give it a name of its own, and rename
+    /// it in the code up to the `let` when the block ends.
     fn drops_hide_owner(&mut self, name: &str) {
         let borrowed = !self.borrow.borrowers_of(name).is_empty();
-        let hides =
-            |o: &Owner| o.name == name && o.moved != Moved::Yes && (o.to_block_end || borrowed);
-        let found = matches!(self.borrow.drops.frames.last(), Some(FrameKind::Block { owners, .. })
-            if owners.iter().any(hides));
-        if !found {
+        let Some(FrameKind::Block {
+            owners,
+            stmt,
+            hidden,
+            ..
+        }) = self.borrow.drops.frames.last_mut()
+        else {
+            return;
+        };
+        let Some(i) = owners.iter().rposition(|o| !o.hidden && o.name == name) else {
+            return;
+        };
+        owners[i].hidden = true;
+        if let Some(h) = hidden
+            .iter_mut()
+            .find(|h| h.at.is_none() && h.decl == owners[i].decl && h.from == name)
+        {
+            h.at = Some(*stmt);
+            owners[i].name = h.to.clone();
+            owners[i].to_block_end = true;
+            return;
+        }
+        if owners[i].moved == Moved::Yes || (!owners[i].to_block_end && !borrowed) {
             return;
         }
         let to = self.drops_fresh("hidden");
@@ -1806,16 +1997,12 @@ impl<'a> TypeChecker<'a> {
         else {
             unreachable!("checked above");
         };
-        let owner = owners
-            .iter_mut()
-            .rev()
-            .find(|o| hides(o))
-            .expect("checked above");
+        let owner = &mut owners[i];
         hidden.push(Hidden {
             from: name.to_string(),
             to: to.clone(),
             decl: owner.decl,
-            at: *stmt,
+            at: Some(*stmt),
             ty: owner.ty.clone(),
         });
         owner.name = to;
@@ -1855,12 +2042,14 @@ impl<'a> TypeChecker<'a> {
 
     /// `name` was moved, or (`again`) given a new value after a move.
     pub(crate) fn drops_note_move(&mut self, name: &str, again: bool) {
-        self.drops_note_move_at(name, None, again);
+        let owner_scope = self.scope_depth_of(name);
+        self.drops_note_move_at(name, owner_scope, None, again);
     }
 
     /// The field `name.path` was moved out, or (`again`) given a new value after that.
     pub(crate) fn drops_note_field_move(&mut self, name: &str, path: &[String], again: bool) {
-        self.drops_note_move_at(name, Some(path), again);
+        let owner_scope = self.scope_depth_of(name);
+        self.drops_note_move_at(name, owner_scope, Some(path), again);
     }
 
     /// A call, a struct literal or an enum variant starts. With `defers`, its arguments move
@@ -1881,13 +2070,19 @@ impl<'a> TypeChecker<'a> {
         // A call around this one takes the result, not these values. So the moves happen now,
         // also when that call is still being checked.
         let outer = std::mem::take(&mut self.borrow.drops.calls);
-        for (name, field) in call.moves {
-            self.drops_note_move_at(&name, field.as_deref(), false);
+        for (name, scope, field) in call.moves {
+            self.drops_note_move_at(&name, scope, field.as_deref(), false);
         }
         self.borrow.drops.calls = outer;
     }
 
-    fn drops_note_move_at(&mut self, name: &str, field: Option<&[String]>, again: bool) {
+    fn drops_note_move_at(
+        &mut self,
+        name: &str,
+        owner_scope: usize,
+        field: Option<&[String]>,
+        again: bool,
+    ) {
         // A speculative check only asks what a type is; it moves nothing.
         if self.speculating {
             return;
@@ -1897,7 +2092,7 @@ impl<'a> TypeChecker<'a> {
             if let Some(call) = self.borrow.drops.calls.last_mut() {
                 if call.defers && (call.frames, call.scopes) == (frames, scopes) {
                     call.moves
-                        .push((name.to_string(), field.map(<[String]>::to_vec)));
+                        .push((name.to_string(), owner_scope, field.map(<[String]>::to_vec)));
                     return;
                 }
             }
@@ -1907,7 +2102,7 @@ impl<'a> TypeChecker<'a> {
             let mut waiting = Vec::new();
             for call in self.borrow.drops.calls.iter_mut() {
                 call.moves.retain(|m| {
-                    let this = m.0 == name;
+                    let this = m.0 == name && m.1 == owner_scope;
                     if this {
                         waiting.push(m.clone());
                     }
@@ -1915,8 +2110,8 @@ impl<'a> TypeChecker<'a> {
                 });
             }
             let outer = std::mem::take(&mut self.borrow.drops.calls);
-            for (name, field) in waiting {
-                self.drops_note_move_at(&name, field.as_deref(), false);
+            for (name, scope, field) in waiting {
+                self.drops_note_move_at(&name, scope, field.as_deref(), false);
             }
             self.borrow.drops.calls = outer;
         }
@@ -1929,58 +2124,56 @@ impl<'a> TypeChecker<'a> {
         }
         let rewriting = self.drops_rewriting();
         let arm = self.borrow.drops.arm_takes;
+        let top = self.borrow.drops.frames.len();
+        let Some((k, idx)) =
+            self.drops_owner_pos_at(name, owner_scope, OwnerBoundary::WithinRegion)
+        else {
+            return;
+        };
         // The flag of an arm that takes the value is set at the arm's start, and the take must
         // not reach the other arms of the `match`.
         if !again && !arm {
             let now = &mut self.borrow.drops.moved_now;
             match field {
-                None => now.owners.insert(name.to_string()),
-                Some(path) => now.fields.insert((name.to_string(), path.to_vec())),
+                None => now.owners.insert((name.to_string(), owner_scope)),
+                Some(path) => now
+                    .fields
+                    .insert((name.to_string(), owner_scope, path.to_vec())),
             };
         }
-        let top = self.borrow.drops.frames.len();
-        let mut found = None;
-        for (k, f) in self.borrow.drops.frames.iter_mut().enumerate().rev() {
-            match f {
-                FrameKind::Function { .. } | FrameKind::Spawn => return,
-                FrameKind::Loop | FrameKind::Tasks | FrameKind::Task { .. } => {}
-                FrameKind::Block { owners, stmt, .. } => {
-                    if let Some(o) = owners.iter_mut().rev().find(|o| o.name == name) {
-                        let (scope, decl) = (o.scope, o.decl);
-                        let needs_no_flag = o.only_ends_lifetime();
-                        // `o.p = v` after `let y = o.p.a`: the new `o.p` holds an `a` of its own.
-                        if let (true, Some(path)) = (again && scope == here, field) {
-                            o.fields.retain(|f| {
-                                f.path.len() <= path.len() || !f.path.starts_with(path)
-                            });
-                        }
-                        let (moved, moved_at, flag) = o.state(field);
-                        // A value given in a nested block only reaches the paths through it:
-                        // a move before it stays possible.
-                        *moved = if again {
-                            if scope == here || *moved == Moved::No {
-                                Moved::No
-                            } else {
-                                Moved::Maybe
-                            }
-                        } else if scope == here && !arm {
-                            *moved_at = Some(*stmt);
-                            Moved::Yes
-                        } else {
-                            Moved::Maybe
-                        };
-                        found = Some((k, *moved, flag.clone(), decl, *moved_at, needs_no_flag));
-                        break;
-                    }
-                }
-            }
-        }
-        if let (Some((k, ..)), false, None, true) = (&found, again, field, rewriting) {
-            self.drops_task_holds_ends(name, *k, top);
-        }
-        let Some((k, Moved::Maybe, flag, decl, moved_at, needs_no_flag)) = found else {
-            return;
+        let FrameKind::Block { owners, stmt, .. } = &mut self.borrow.drops.frames[k] else {
+            unreachable!("an owner is in a block frame");
         };
+        let o = &mut owners[idx];
+        let (scope, decl) = (o.scope, o.decl);
+        let needs_no_flag = o.only_ends_lifetime();
+        // `o.p = v` after `let y = o.p.a`: the new `o.p` holds an `a` of its own.
+        if let (true, Some(path)) = (again && scope == here, field) {
+            o.fields
+                .retain(|f| f.path.len() <= path.len() || !f.path.starts_with(path));
+        }
+        let (moved, moved_at, flag) = o.state(field);
+        // A value given in a nested block only reaches the paths through it:
+        // a move before it stays possible.
+        *moved = if again {
+            if scope == here || *moved == Moved::No {
+                Moved::No
+            } else {
+                Moved::Maybe
+            }
+        } else if scope == here && !arm {
+            *moved_at = Some(*stmt);
+            Moved::Yes
+        } else {
+            Moved::Maybe
+        };
+        let (moved, flag, moved_at) = (*moved, flag.clone(), *moved_at);
+        if !again && field.is_none() && rewriting {
+            self.drops_task_holds_ends(name, k, idx, top);
+        }
+        if moved != Moved::Maybe {
+            return;
+        }
         // The end of a lifetime frees nothing, so it needs no flag (see `lifetime_end`).
         if !rewriting || (again && flag.is_some()) || needs_no_flag {
             return;
@@ -1992,9 +2185,7 @@ impl<'a> TypeChecker<'a> {
                 let f = self.drops_fresh("moved");
                 let declare = let_stmt(&f, true, Type::Scalar(ElementType::Bool), ident("false"));
                 if let FrameKind::Block { owners, edits, .. } = &mut self.borrow.drops.frames[k] {
-                    if let Some(o) = owners.iter_mut().rev().find(|o| o.name == name) {
-                        *o.state(field).2 = Some(f.clone());
-                    }
+                    *owners[idx].state(field).2 = Some(f.clone());
                     match decl {
                         Some(i) => edits.after.entry(i).or_default().push(declare),
                         None => edits.before.entry(0).or_default().insert(0, declare),
@@ -2072,24 +2263,17 @@ impl<'a> TypeChecker<'a> {
 
     /// Whether `name` is an owner from outside a `spawn` region that the code is in.
     fn drops_owner_outside_spawn(&self, name: &str) -> bool {
-        let mut crossed = false;
-        for f in self.borrow.drops.frames.iter().rev() {
-            match f {
-                FrameKind::Function { .. } => return false,
-                FrameKind::Spawn => crossed = true,
-                FrameKind::Loop | FrameKind::Tasks | FrameKind::Task { .. } => {}
-                FrameKind::Block { owners, .. } => {
-                    // A struct with nothing to drop is not dropped twice.
-                    if owners
-                        .iter()
-                        .any(|o| o.name == name && !o.only_ends_lifetime())
-                    {
-                        return crossed;
-                    }
-                }
-            }
-        }
-        false
+        let Some((k, i)) = self.drops_owner_position(name) else {
+            return false;
+        };
+        let FrameKind::Block { owners, .. } = &self.borrow.drops.frames[k] else {
+            unreachable!("an owner is in a block frame");
+        };
+        // A struct with nothing to drop is not dropped twice.
+        !owners[i].only_ends_lifetime()
+            && self.borrow.drops.frames[k + 1..]
+                .iter()
+                .any(|f| matches!(f, FrameKind::Spawn))
     }
 
     /// `obj.as_ptr()`: the owner behind `obj` now waits for the end of its block.
@@ -2113,7 +2297,10 @@ impl<'a> TypeChecker<'a> {
                 // A raw pointer taken inside a region still points into the owner outside it.
                 FrameKind::Loop | FrameKind::Spawn | FrameKind::Tasks | FrameKind::Task { .. } => {}
                 FrameKind::Block { owners, .. } => {
-                    for o in owners.iter_mut().filter(|o| names.contains(&o.name)) {
+                    for o in owners
+                        .iter_mut()
+                        .filter(|o| !o.hidden && names.contains(&o.name))
+                    {
                         o.to_block_end = true;
                     }
                 }
@@ -2165,19 +2352,20 @@ impl<'a> TypeChecker<'a> {
         self.drops_owner(name).map(|o| o.moved)
     }
 
+    pub(crate) fn drops_owner_reads_borrows(&self, name: &str) -> bool {
+        self.drops_owner(name)
+            .is_some_and(|o| o.drop_reads_borrows && o.moved != Moved::Yes)
+    }
+
     /// `name` holds a whole new value: none of its fields is moved out any more.
     fn drops_clear_fields(&mut self, name: &str) {
-        for f in self.borrow.drops.frames.iter_mut().rev() {
-            match f {
-                FrameKind::Function { .. } | FrameKind::Spawn => return,
-                FrameKind::Loop | FrameKind::Tasks | FrameKind::Task { .. } => {}
-                FrameKind::Block { owners, .. } => {
-                    if let Some(o) = owners.iter_mut().rev().find(|o| o.name == name) {
-                        o.fields.clear();
-                        return;
-                    }
-                }
-            }
+        let Some((k, i)) =
+            self.drops_owner_pos_at(name, self.scope_depth_of(name), OwnerBoundary::WithinRegion)
+        else {
+            return;
+        };
+        if let FrameKind::Block { owners, .. } = &mut self.borrow.drops.frames[k] {
+            owners[i].fields.clear();
         }
     }
 
@@ -2196,18 +2384,12 @@ impl<'a> TypeChecker<'a> {
     }
 
     fn drops_owner(&self, name: &str) -> Option<&Owner> {
-        for f in self.borrow.drops.frames.iter().rev() {
-            match f {
-                FrameKind::Function { .. } | FrameKind::Spawn => return None,
-                FrameKind::Loop | FrameKind::Tasks | FrameKind::Task { .. } => {}
-                FrameKind::Block { owners, .. } => {
-                    if let Some(o) = owners.iter().rev().find(|o| o.name == name) {
-                        return Some(o);
-                    }
-                }
-            }
-        }
-        None
+        let (k, i) =
+            self.drops_owner_pos_at(name, self.scope_depth_of(name), OwnerBoundary::WithinRegion)?;
+        let FrameKind::Block { owners, .. } = &self.borrow.drops.frames[k] else {
+            unreachable!("an owner is in a block frame");
+        };
+        Some(&owners[i])
     }
 
     /// Whether `name` holds a buffer of its own that no path to here moved out: an owner, not a
@@ -2218,20 +2400,8 @@ impl<'a> TypeChecker<'a> {
         if self.is_moved(name) {
             return false;
         }
-        for f in self.borrow.drops.frames.iter().rev() {
-            match f {
-                FrameKind::Function { .. } | FrameKind::Tasks | FrameKind::Task { .. } => {
-                    return false;
-                }
-                FrameKind::Spawn | FrameKind::Loop => {}
-                FrameKind::Block { owners, .. } => {
-                    if owners.iter().any(|o| o.name == name) {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
+        self.drops_owner_pos_at(name, self.scope_depth_of(name), OwnerBoundary::Buffer)
+            .is_some()
     }
 
     /// Whether `name = rhs` writes the value into the buffer that `name` holds, when it holds
@@ -2329,11 +2499,13 @@ impl<'a> TypeChecker<'a> {
         {
             return;
         }
+        let scope = self.scope_depth_of(name);
+        let moved_by_stmt = moved_now_has(&self.borrow.drops.moved_now.owners, name, scope);
         // `t = t + b` moved the old value into the operator, which queued its drop after the
         // statement, where it would free the new value. The drop moves before the store.
         let operand_drop = !self.speculating
             && self.drops_rewriting()
-            && self.borrow.drops.moved_now.owners.contains(name)
+            && moved_by_stmt
             && match self.borrow.drops.frames.last_mut() {
                 Some(FrameKind::Block { stmt, edits, .. }) => {
                     let queued = edits.after.entry(*stmt).or_default();
@@ -2344,9 +2516,7 @@ impl<'a> TypeChecker<'a> {
                 _ => false,
             };
         // `t = f(t)` moved the old value into the call; a flag still has to be cleared.
-        if !operand_drop
-            && (moved == Moved::Yes || self.borrow.drops.moved_now.owners.contains(name))
-        {
+        if !operand_drop && (moved == Moved::Yes || moved_by_stmt) {
             if self.speculating || !self.drops_rewriting() {
                 return;
             }
@@ -2515,26 +2685,27 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// The operands of a tensor operator, `a @ b`, `a + b` or `-a`, that it moved: dropped
-    /// right after it.
+    /// right after it. When the statement is a `let` of the same name, the drop runs before
+    /// the new binding, once the right-hand side has its value.
     pub(crate) fn drops_note_operands(&mut self, operands: &[(&Expr, &Type)]) {
         if self.speculating {
             return;
         }
         let rewriting = self.drops_rewriting();
-        let Some(FrameKind::Block { lines, stmt, .. }) = self.borrow.drops.frames.last() else {
+        let Some(FrameKind::Block {
+            lines, stmt, uses, ..
+        }) = self.borrow.drops.frames.last()
+        else {
             return;
         };
         let (line, at) = (lines.get(*stmt).copied().unwrap_or(0), *stmt);
-        let mut dropped = Vec::new();
+        let mut before = Vec::new();
+        let mut after = Vec::new();
         for &(e, ty) in operands {
             let Expr::Identifier(id) = e else { continue };
+            let scope = self.scope_depth_of(id.name.as_ref());
             if !matches!(ty, Type::Tensor(..))
-                || !self
-                    .borrow
-                    .drops
-                    .moved_now
-                    .owners
-                    .contains(id.name.as_ref())
+                || !moved_now_has(&self.borrow.drops.moved_now.owners, id.name.as_ref(), scope)
                 || self.drops_owner_state(id.name.as_ref()).is_none()
             {
                 continue;
@@ -2545,11 +2716,25 @@ impl<'a> TypeChecker<'a> {
                     self.current_function, id.name
                 );
             }
-            dropped.push(drop_stmt(id.name.as_ref(), None));
+            let drop = drop_stmt(id.name.as_ref(), None);
+            if uses
+                .lets
+                .get(id.name.as_ref())
+                .is_some_and(|ls| ls.contains(&at))
+            {
+                before.push(after_value(drop));
+            } else {
+                after.push(drop);
+            }
         }
         if rewriting {
             if let Some(FrameKind::Block { edits, .. }) = self.borrow.drops.frames.last_mut() {
-                edits.after.entry(at).or_default().extend(dropped);
+                if !before.is_empty() {
+                    edits.before.entry(at).or_default().extend(before);
+                }
+                if !after.is_empty() {
+                    edits.after.entry(at).or_default().extend(after);
+                }
             }
         }
     }
@@ -2658,7 +2843,8 @@ impl<'a> TypeChecker<'a> {
         let mut value_drops = Vec::new();
         if rewriting {
             for h in &hidden {
-                moves.extend(rename_hidden_owner(body, &mut edits, h));
+                let v = value.as_mut().map(|(v, _)| &mut **v);
+                moves.extend(rename_hidden_owner(body, &mut edits, v, h));
             }
             let mark = exit_mark_name(id);
             let marked = |i: usize| exits_in.contains(&i).then(|| mark.clone());
@@ -2699,7 +2885,7 @@ impl<'a> TypeChecker<'a> {
                     continue;
                 }
                 self.drops_print(owner, "once the tasks of its `tasks` block end".to_string());
-                after_tasks.extend(owner_drop(owner, raw_pointers));
+                after_tasks.extend(owner_drop(&owner_for_drop(owner, &hidden), raw_pointers));
                 continue;
             }
             let at = if waits_for_block_end(owner, raw_pointers) {
@@ -2722,7 +2908,9 @@ impl<'a> TypeChecker<'a> {
                                 lines[i]
                             ),
                         );
-                        let stmts = owner_drop(owner, raw_pointers).into_iter().map(after_value);
+                        let stmts = owner_drop(&owner_for_drop(owner, &hidden), raw_pointers)
+                            .into_iter()
+                            .map(after_value);
                         edits.before.entry(i).or_default().extend(stmts);
                         continue;
                     }
@@ -2752,7 +2940,7 @@ impl<'a> TypeChecker<'a> {
                     },
                 }
             };
-            let stmts = owner_drop(owner, raw_pointers);
+            let stmts = owner_drop(&owner_for_drop(owner, &hidden), raw_pointers);
             match at {
                 Some(i) => edits.after.entry(i).or_default().extend(stmts),
                 None => edits.before.entry(0).or_default().extend(stmts),
@@ -2785,6 +2973,10 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             body.extend(after_the_value.into_iter().map(after_value));
+            for owner in &owners {
+                let value = value.as_mut().map(|(v, _)| &mut **v);
+                set_field_flags_with_owner(&owner_for_drop(owner, &hidden), body, value);
+            }
         }
     }
 
@@ -2946,7 +3138,7 @@ impl<'a> TypeChecker<'a> {
             }
             Expr::StructInit(si) => {
                 self.drops_scan_operands(si.fields.iter_mut().map(|(_, f)| f).collect(), scan);
-                Some(Type::Struct(si.name.clone(), None))
+                Some(si.ty())
             }
             // The type of an enum value is not needed here: nothing after it moves out.
             Expr::EnumVariant(v) => {
@@ -3155,7 +3347,7 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn drops_frees_borrowed_temporary(&mut self, e: &Expr) -> bool {
         let ty = match e {
             Expr::FunctionCall(fc) => self.drops_return_type(&fc.name),
-            Expr::StructInit(si) => Some(Type::Struct(si.name.clone(), None)),
+            Expr::StructInit(si) => Some(si.ty()),
             _ => None,
         };
         ty.is_some_and(|t| !matches!(t, Type::Tensor(..)) && !self.drops_glue(&t).is_empty())
@@ -3245,6 +3437,37 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Gives an outer owner a name of its own across its block when an exit inside a nested
+    /// block that shadows its name drops it. Reuses the name if an earlier exit already did.
+    fn drops_hide_outer_owner(
+        &mut self,
+        frame: usize,
+        name: &str,
+        decl: Option<usize>,
+        ty: Type,
+    ) -> String {
+        if let FrameKind::Block { hidden, .. } = &self.borrow.drops.frames[frame] {
+            if let Some(h) = hidden
+                .iter()
+                .find(|h| h.at.is_none() && h.decl == decl && h.from == name)
+            {
+                return h.to.clone();
+            }
+        }
+        let to = self.drops_fresh("hidden");
+        let FrameKind::Block { hidden, .. } = &mut self.borrow.drops.frames[frame] else {
+            unreachable!("an owner is in a block frame");
+        };
+        hidden.push(Hidden {
+            from: name.to_string(),
+            to: to.clone(),
+            decl,
+            at: None,
+            ty,
+        });
+        to
+    }
+
     /// An exit at `span` to `to`: the owners it leaves that are still alive are dropped first.
     /// When it leaves a `tasks` block, it first waits for the tasks of that block, which can
     /// still use these owners.
@@ -3263,62 +3486,101 @@ impl<'a> TypeChecker<'a> {
         self.drops_note_borrows_of_holders(self.errors.at);
         // The frame of each late borrow that is an error at this exit, and its position.
         let mut too_soon = Vec::new();
-        let d = &self.borrow.drops;
-        let raw_pointers = d.uses_raw_pointers();
+        let raw_pointers = self.borrow.drops.uses_raw_pointers();
         // The blocks whose statement the exit leaves from inside, and that statement.
         let mut marked = Vec::new();
-        let innermost = d.frames.len().saturating_sub(1);
-        'frames: for (at, f) in d.frames.iter().enumerate().rev() {
-            match f {
+        let frame_count = self.borrow.drops.frames.len();
+        let innermost = frame_count.saturating_sub(1);
+        'frames: for at in (0..frame_count).rev() {
+            let (id, cur_stmt, order) = match &self.borrow.drops.frames[at] {
                 // A `return` inside a region leaves the region, not the function.
                 FrameKind::Function { .. } | FrameKind::Spawn | FrameKind::Task { .. } => {
-                    break 'frames
+                    break 'frames;
                 }
                 FrameKind::Loop if to == ExitTo::Loop => break 'frames,
-                FrameKind::Loop => {}
+                FrameKind::Loop => continue,
                 FrameKind::Tasks if to == ExitTo::TasksBlock => {
                     tasks_blocks += 1;
                     break 'frames;
                 }
-                FrameKind::Tasks => tasks_blocks += 1,
+                FrameKind::Tasks => {
+                    tasks_blocks += 1;
+                    continue;
+                }
                 FrameKind::Block {
                     owners,
-                    uses,
                     stmt,
                     late_borrows,
                     id,
                     ..
                 } => {
-                    if at != innermost {
-                        dropped.push(exit_mark(*id));
-                        marked.push((at, *stmt));
-                    }
-                    let moved_now = &d.moved_now.owners;
+                    let moved_now = &self.borrow.drops.moved_now.owners;
                     let late = late_borrows_dropped_too_soon(owners, late_borrows, moved_now);
                     too_soon.extend(late.into_iter().map(|k| (at, k)));
-                    for k in drop_order(owners, late_borrows, moved_now) {
-                        let owner = &owners[k];
-                        if owner.moved == Moved::Yes || moved_now.contains(&owner.name) {
-                            continue;
-                        }
-                        // Not used from this statement on, or never: dropped already.
-                        if !waits_for_block_end(owner, raw_pointers)
-                            && !self.drops_held_by_running_task(owner)
-                            && self.drops_last_use(owner, uses).is_none_or(|i| i < *stmt)
-                        {
-                            continue;
-                        }
-                        if owner.only_ends_lifetime() {
-                            lifetime_ends.extend(owner_drop(owner, raw_pointers));
-                            continue;
-                        }
+                    (*id, *stmt, drop_order(owners, late_borrows, moved_now))
+                }
+            };
+            if at != innermost {
+                dropped.push(exit_mark(id));
+                marked.push((at, cur_stmt));
+            }
+            for k in order {
+                let (only_lifetime, needs_rename, mut drop_owner) = {
+                    let FrameKind::Block { owners, uses, .. } = &self.borrow.drops.frames[at]
+                    else {
+                        unreachable!("an owner is in a block frame");
+                    };
+                    let owner = &owners[k];
+                    if owner.moved == Moved::Yes
+                        || moved_now_has(
+                            &self.borrow.drops.moved_now.owners,
+                            &owner.name,
+                            owner.scope,
+                        )
+                    {
+                        continue;
+                    }
+                    // Not used from this statement on, or never: dropped already.
+                    if !waits_for_block_end(owner, raw_pointers)
+                        && !self.drops_held_by_running_task(owner)
+                        && self
+                            .drops_last_use(owner, uses)
+                            .is_none_or(|i| i < cur_stmt)
+                    {
+                        continue;
+                    }
+                    let needs_rename = rewriting
+                        && at != innermost
+                        && !owner.hidden
+                        && self.scope_depth_of(&owner.name) != owner.scope;
+                    if owner.only_ends_lifetime() {
+                        (true, needs_rename, owner.clone())
+                    } else {
                         self.drops_print(owner, format!("before the {what} on line {line}"));
-                        let owner = d.moved_now.without_moved_fields(owner);
-                        dropped.extend(owner_drop(&owner, raw_pointers));
                         if tasks_blocks > 0 && outside_inner.is_none() {
                             outside_inner = Some(owner.name.clone());
                         }
+                        let drop_owner = self
+                            .borrow
+                            .drops
+                            .moved_now
+                            .without_moved_fields(owner)
+                            .into_owned();
+                        (false, needs_rename, drop_owner)
                     }
+                };
+                if needs_rename {
+                    drop_owner.name = self.drops_hide_outer_owner(
+                        at,
+                        &drop_owner.name,
+                        drop_owner.decl,
+                        drop_owner.ty.clone(),
+                    );
+                }
+                if only_lifetime {
+                    lifetime_ends.extend(owner_drop(&drop_owner, raw_pointers));
+                } else {
+                    dropped.extend(owner_drop(&drop_owner, raw_pointers));
                 }
             }
         }

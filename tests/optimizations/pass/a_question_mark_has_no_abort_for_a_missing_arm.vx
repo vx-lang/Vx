@@ -1,0 +1,58 @@
+//===- a_question_mark_has_no_abort_for_a_missing_arm.vx -----*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `x?` is a `match` with an `Ok` arm and an `Err` arm. The tag of a `Result` is always one of
+// the two, so the second arm needs no test of the tag. Before, each `?` and each `match` that
+// gives a value also had a path that aborts with "no match arm produced a value". That path
+// made a function larger, and LLVM then did not inline it.
+//
+// RUN: vxc %s --emit-mlir | FileCheck %s --implicit-check-not="no match arm produced a value" # flat-codegen
+// RUN: vxc %s --run | FileCheck %s --check-prefix=OUT
+// CHECK-LABEL: func.func @add_one(
+// CHECK-NOT: {{^  [}]$}}
+// CHECK: call @half(
+// CHECK-NOT: {{^  [}]$}}
+// CHECK: return
+//
+// OUT: {{^}}6{{$}}
+// OUT-NEXT: {{^}}-1{{$}}
+// OUT-NEXT: {{^}}20{{$}}
+// OUT-NEXT: {{^}}7{{$}}
+import core::result;
+
+fn half(x : i32) -> Result<i32, i32> {
+  if x % 2 != 0 {
+    return Result<i32, i32>::Err(-1);
+  }
+  return Result<i32, i32>::Ok(x / 2);
+}
+
+fn add_one(x : i32) -> Result<i32, i32> {
+  let h = half(x)?;
+  return Result<i32, i32>::Ok(h + 1);
+}
+
+// The arms in the other order: the `Ok` arm is the one with no test.
+fn value_or_error(r : Result<i32, i32>) -> i32 {
+  let v = match r {
+    Result<i32, i32>::Err(e) => {
+      e
+    }
+    Result<i32, i32>::Ok(v) => {
+      v * 10
+    }
+  };
+  return v;
+}
+
+fn main() -> i32 {
+  println!("{}", value_or_error(add_one(10)) / 10);
+  println!("{}", value_or_error(add_one(3)));
+  println!("{}", value_or_error(Result<i32, i32>::Ok(2)));
+  println!("{}", value_or_error(Result<i32, i32>::Err(7)));
+  return 0;
+}

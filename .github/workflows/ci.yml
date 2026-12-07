@@ -19,6 +19,66 @@ env:
   VX_VERSION_WITH_COMMIT: 1
 
 jobs:
+  # A pull request that changes only documentation skips the compiler tests, which take more than
+  # an hour. The mode is `docs`, `docs-parse`, `docs-run` or `full`, and
+  # scripts/tools/classify_ci_changes.py says what each one means. Every other event runs in full.
+  changes:
+    name: Classify changes
+    runs-on: ubuntu-26.04
+    outputs:
+      mode: ${{ steps.mode.outputs.mode }}
+      doc_example_files: ${{ steps.mode.outputs.doc_example_files }}
+
+    steps:
+      # The merge commit of a pull request and its two parents: main and the pull request.
+      - name: Checkout code
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+
+      - name: Classify the changed files
+        id: mode
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            python3 scripts/tools/classify_ci_changes.py --github-output "$GITHUB_OUTPUT"
+          else
+            echo "mode=full" >> "$GITHUB_OUTPUT"
+            echo "doc_example_files=[]" >> "$GITHUB_OUTPUT"
+          fi
+
+  # The checks of the documentation that need only python3, mdformat and the checkout. They run on
+  # every pull request, so a documentation change gets them without the compiler tests.
+  docs:
+    name: Check documentation
+    runs-on: ubuntu-26.04
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      # Blog section headings need a stable id and an in-page permalink so deep links
+      # keep working.
+      - name: Check blog headings have ids
+        run: python3 scripts/tools/check_blog_heading_ids.py
+
+      - name: Check Markdown Formatting (mdformat)
+        run: |
+          pipx install mdformat
+          mdformat --check docs/ README.md
+
+      # The diagnostic reference is generated from the source it describes. Regenerating and
+      # diffing catches the case where someone adds a diagnostic and the published reference
+      # silently stops being complete. The generator shells out to mdformat, from the step above,
+      # so its output is in the shape that step would demand.
+      #
+      # The stdlib reference is not committed: the site's deploy generates it. Running the
+      # generator here only checks that it still reads every module in stdlib/.
+      - name: Check generated references are current
+        run: |
+          python3 scripts/tools/gen_error_index.py --check
+          python3 scripts/tools/gen_stdlib_reference.py
+
   # Vx is built and tested against its own LLVM, from scripts/provision/build_llvm.sh, kept in
   # the GitHub Actions cache. This job builds it only when the cache does not have it; the test
   # jobs wait for it and restore it. The cache key names the Ubuntu release, so each job that
@@ -26,6 +86,8 @@ jobs:
   # run build LLVM again.
   llvm:
     name: Build LLVM
+    needs: changes
+    if: needs.changes.outputs.mode != 'docs'
     runs-on: ubuntu-26.04
     timeout-minutes: 360
     outputs:
@@ -41,10 +103,64 @@ jobs:
         with:
           restore: 'false'
 
+  # A documentation change with Vx examples needs vxc to check them, but not the tests. The
+  # `test` job checks every example when the mode is `full`.
+  doc-examples:
+    name: Check documentation examples
+    needs: [changes, llvm]
+    if: needs.changes.outputs.mode == 'docs-parse' || needs.changes.outputs.mode == 'docs-run'
+    runs-on: ubuntu-26.04
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      # Restore the release cache saved by `test` on main. Never save a cache here, so
+      # documentation pull requests do not add entries against the 10 GB repository limit.
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ needs.llvm.outputs.key }}-test
+          save-if: 'false'
+
+      - name: Use our own LLVM
+        uses: ./.github/actions/use-own-llvm
+        with:
+          key: ${{ needs.llvm.outputs.key }}
+
+      - name: Build vxc
+        run: cargo build --release --bin vxc
+
+      # A `vx-doctest: run` example runs its program, which needs the runtime and solver library.
+      - name: Build the runtime and solver library
+        if: needs.changes.outputs.mode == 'docs-run'
+        run: |
+          cargo build --release -p vx_std_core
+          scripts/build_solver_library.sh target/release/vxc
+
+      - name: Check changed documentation examples
+        env:
+          DOC_EXAMPLE_FILES: ${{ needs.changes.outputs.doc_example_files }}
+        run: |
+          python3 -c '
+          import json, os, subprocess, sys
+          files = json.loads(os.environ["DOC_EXAMPLE_FILES"])
+          if not files:
+              raise SystemExit("error: DOC_EXAMPLE_FILES is empty")
+          sys.exit(subprocess.call([sys.executable, "scripts/tools/check_doc_examples.py", *files]))
+          '
+
   # build.rs compiles runtime/cuda_dispatch.cpp only on a machine with a CUDA toolkit, and the
   # test jobs have none. So this job installs the toolkit and compiles the plugin. It needs no GPU.
   cuda-plugin:
     name: Compile the CUDA plugin
+    needs: changes
+    if: needs.changes.outputs.mode == 'full'
     runs-on: ubuntu-24.04
 
     steps:
@@ -74,7 +190,8 @@ jobs:
 
   test:
     name: Run Tests
-    needs: llvm
+    needs: [changes, llvm]
+    if: needs.changes.outputs.mode == 'full'
     runs-on: ubuntu-26.04 # Free Linux Tier
     env:
       # Link with lld (installed below) -- much faster than the default linker
@@ -89,10 +206,12 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       # mlir-sys remembers where LLVM was when it was built, so a new LLVM needs a new cache.
+      # shared-key drops the automatic job id so doc-examples can restore this release cache; the
+      # `-test` suffix keeps the same key prefix that `test` already used.
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ needs.llvm.outputs.key }}
+          shared-key: ${{ needs.llvm.outputs.key }}-test
 
       - name: Use our own LLVM
         uses: ./.github/actions/use-own-llvm
@@ -106,18 +225,14 @@ jobs:
             exit 1
           fi
 
-      # Blog section headings need a stable id and an in-page permalink so deep links
-      # keep working. Only needs python3 and the checkout.
-      - name: Check blog headings have ids
-        run: python3 scripts/tools/check_blog_heading_ids.py
-
       # The outcome classifier of the admission-matrix harness, against the pilot run's strings.
       # Only needs python3 and the checkout.
       - name: Test the admission matrix harness
         run: python3 -m unittest discover -s utils/campaign -p 'test_*.py'
 
-      # What the error index generator does when mdformat is missing. Only needs python3.
-      - name: Test the error index generator
+      # The tests of scripts/tools, such as the error index generator and the change classifier.
+      # Only needs python3 and git.
+      - name: Test the tool scripts
         run: python3 -m unittest discover -s scripts/tools -p 'test_*.py'
 
       # Process-global atomics are banned for the same reason as locks: a compilation must be
@@ -152,11 +267,6 @@ jobs:
           # Discover the same repository configuration as scripts/pre-commit.sh.
           find tests stdlib -name "*.vx" -exec ./target/release/vx-format --check {} +
 
-      - name: Check Markdown Formatting (mdformat)
-        run: |
-          pipx install mdformat
-          mdformat --check docs/ README.md
-
       # Clippy has gated commits through scripts/pre-commit.sh for a long time but never gated
       # CI, so a lint only failed for whoever had the hook installed. Same flags as the hook, so
       # the two cannot disagree about what is clean.
@@ -169,6 +279,11 @@ jobs:
       - name: Build
         run: cargo build --release --workspace --verbose
 
+      # The library of the solver written in Vx, which vxc loads unless VX_SOLVER is `z3`. A build
+      # script of cargo runs before vxc exists, so this step builds it with the vxc above.
+      - name: Build the solver library
+        run: scripts/build_solver_library.sh target/release/vxc
+
       # Documentation drifts silently, because nothing executes it. An audit found the README's
       # own headline example did not parse, a tutorial teaching a topology syntax that was never
       # implemented, and a grammar production admitting two types the parser rejects -- each of
@@ -177,19 +292,6 @@ jobs:
       # Runs here rather than in its own job because it needs the compiler this job just built.
       - name: Check documentation examples compile
         run: python3 scripts/tools/check_doc_examples.py
-
-      # The diagnostic reference is generated from the source it describes. Regenerating and
-      # diffing catches the case where someone adds a diagnostic and the published reference
-      # silently stops being complete. mdformat is already on PATH from the markdown-formatting
-      # step above; the generator shells out to it so its output is in the shape that step would
-      # demand.
-      #
-      # The stdlib reference is not committed: the site's deploy generates it. Running the
-      # generator here only checks that it still reads every module in stdlib/.
-      - name: Check generated references are current
-        run: |
-          python3 scripts/tools/gen_error_index.py --check
-          python3 scripts/tools/gen_stdlib_reference.py
 
       - name: Run tests
         env:
@@ -207,6 +309,8 @@ jobs:
 
       # The pipeline's claims -- same bytes at any thread count, isolated compilations,
       # parity with the AST oracle -- named so a gate silenced with #[ignore] fails the build.
+      # `--workspace` gives the dependencies the same features as in "Run tests". Without it,
+      # cargo builds the compiler again in release mode.
       - name: Parallel pipeline gates
         run: |
           set -euo pipefail
@@ -215,7 +319,7 @@ jobs:
             read -ra target_args <<< "$1"
             local name="$2"
             echo "== $name"
-            if ! out=$(cargo test --release "${target_args[@]}" -- --exact "$name" --nocapture 2>&1); then
+            if ! out=$(cargo test --release --workspace "${target_args[@]}" -- --exact "$name" --nocapture 2>&1); then
               echo "$out" 
               echo "GATE FAILED: $name"
               exit 1
@@ -254,7 +358,7 @@ jobs:
         run: |
           if [ $((GITHUB_RUN_NUMBER % 10)) -eq 0 ]; then
             echo "Running stress tests for run $GITHUB_RUN_NUMBER"
-            cargo test --release --test stress_test -- --ignored
+            cargo test --release --workspace --test stress_test -- --ignored
           else
             echo "Skipping stress tests. They run every 10th commit (current run: $GITHUB_RUN_NUMBER)."
           fi
@@ -266,7 +370,7 @@ jobs:
           seeds=3
           if [ $((GITHUB_RUN_NUMBER % 10)) -eq 0 ]; then seeds=20; fi
           echo "Running the tests of tasks with $seeds seeds"
-          out=$(VX_TEST_TASK_SEEDS=$seeds cargo test --release --test integration_test -- \
+          out=$(VX_TEST_TASK_SEEDS=$seeds cargo test --release --workspace --test integration_test -- \
             --ignored --exact integration_test::compile_test::test_tasks_under_many_schedules 2>&1) \
             || { echo "$out"; exit 1; }
           grep -q "1 passed" <<<"$out" || { echo "$out"; echo "The test did not run"; exit 1; }
@@ -289,7 +393,8 @@ jobs:
   # extending it, and gets its own build cache instead of evicting the release one.
   test-debug:
     name: Run Tests (debug profile)
-    needs: llvm
+    needs: [changes, llvm]
+    if: needs.changes.outputs.mode == 'full'
     runs-on: ubuntu-26.04
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
@@ -323,6 +428,9 @@ jobs:
       - name: Build
         run: cargo build --verbose
 
+      - name: Build the solver library
+        run: scripts/build_solver_library.sh target/debug/vxc
+
       # The C and C++ programs in tests/runtime/ get AddressSanitizer and UndefinedBehaviorSanitizer
       # here. Our LLVM has no sanitizer runtimes, so they use GCC.
       - name: Run tests (debug)
@@ -342,6 +450,8 @@ jobs:
   # docs/testing_shadow_stacks_with_qemu.md says more.
   rust-core-aarch64:
     name: Rust core tests on aarch64 (qemu)
+    needs: changes
+    if: needs.changes.outputs.mode == 'full'
     runs-on: ubuntu-latest
     env:
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc

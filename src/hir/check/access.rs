@@ -19,7 +19,17 @@ use std::collections::HashMap;
 /// The most passes of one loop that the compiler unrolls for a register tensor.
 const MAX_UNROLLED_PASSES: i64 = 1024;
 
+pub(crate) const MAX_TYPE_RECURSION_DEPTH: usize = 32;
+
 impl<'a> TypeChecker<'a> {
+    /// The lane that `v[i]` reads, when `i` is a whole number written in the program.
+    fn lane_index(idx: &Expr) -> Option<usize> {
+        match idx {
+            Expr::Number(n) => n.value.as_ref().parse::<usize>().ok(),
+            _ => None,
+        }
+    }
+
     /// Whether a type opts out of being moved by implementing `Copy`.
     ///
     /// `Copy` is an ordinary marker trait -- a trait with no methods -- rather than
@@ -30,9 +40,11 @@ impl<'a> TypeChecker<'a> {
     /// no special case. Duplicating placed data is still an explicit `transfer`.
     pub(crate) fn is_copy(&mut self, ty: &Type) -> bool {
         // The built-in kinds that are `Copy` whatever impls exist, as in Rust: numbers and
-        // `bool`, shared references, raw pointers and functions.
+        // `bool`, vectors of them, shared references, raw pointers and functions.
         match ty {
-            Type::Scalar(e) if !matches!(e, ElementType::Generic(_)) => return true,
+            Type::Scalar(e) | Type::Simd(e, _) if !matches!(e, ElementType::Generic(_)) => {
+                return true
+            }
             Type::Borrow { is_mut: false, .. } | Type::Pointer(..) | Type::Function(..) => {
                 return true;
             }
@@ -123,23 +135,13 @@ impl<'a> TypeChecker<'a> {
                 return report(self, "has a value whose type differs from the declared one");
             }
             if !float_literal && !is_float {
-                if let Some((min, max)) =
-                    crate::hir::comptime_interpreter::ComptimeInterpreter::integer_range(&elem)
-                {
-                    match n.value.parse::<i128>() {
-                        Ok(v) => {
-                            let v = if negative { -v } else { v };
-                            if v < min || v > max {
-                                return report(
-                                    self,
-                                    "has a value that does not fit its declared type",
-                                );
-                            }
-                        }
-                        Err(_) => {
-                            return report(self, "has a value that does not fit its declared type");
-                        }
-                    }
+                let value = if negative {
+                    format!("-{}", n.value)
+                } else {
+                    n.value.to_string()
+                };
+                if elem.accepts_integer_literal(&value) == Some(false) {
+                    return report(self, "has a value that does not fit its declared type");
                 }
             }
             let value = if negative {
@@ -557,11 +559,12 @@ impl<'a> TypeChecker<'a> {
                         self.refuse_a_use_of_main(&span);
                         return Type::Unknown;
                     }
-                    if let Some(place) = self.place_of_function(name.as_ref()) {
+                    if let Some(place) = self.place_of_function(name.as_ref(), &span) {
                         let shown = name.to_string();
                         self.refuse_a_private_function(&shown, &shown, &place, &span);
                     }
                     self.check_function_value(name.as_ref(), span);
+                    self.refuse_a_c_function_with_a_struct_as_a_value(name.as_ref(), span);
                     if let Some((ret_ty, is_unsafe, params, _, _, _)) =
                         self.env.functions.get(name.as_ref())
                     {
@@ -968,7 +971,7 @@ impl<'a> TypeChecker<'a> {
             Expr::MemberAccess(MemberAccessExpr {
                 base: obj,
                 member,
-                struct_name: struct_name_field,
+                struct_ty: struct_ty_field,
                 span: ma_span,
             }) => {
                 let ma_span = *ma_span;
@@ -1110,7 +1113,7 @@ impl<'a> TypeChecker<'a> {
                                     }
                                 }
                             }
-                            *struct_name_field = Some(base_ty.to_string().into());
+                            *struct_ty_field = Some(base_ty.clone());
                             for (f_name, f_type) in &fields {
                                 if f_name == member {
                                     return f_type.substitute(&mapping);
@@ -1124,7 +1127,7 @@ impl<'a> TypeChecker<'a> {
                 }
 
                 if let Some(decl) = struct_decl_opt {
-                    *struct_name_field = Some(base_ty.to_string().into());
+                    *struct_ty_field = Some(base_ty.clone());
                     for (f_name, f_type) in &decl.fields {
                         if f_name == member {
                             return f_type.substitute(&mapping);
@@ -1713,6 +1716,7 @@ impl<'a> TypeChecker<'a> {
                 // it is checked, and the indexed place is tested against live borrows below,
                 // as a field access does.
                 let place = Self::extract_base_and_path(obj);
+                let used_place = Self::place_used_after_arguments(obj);
                 let old_skip = self.borrow.skip_borrow_check;
                 if place.is_some() {
                     self.borrow.skip_borrow_check = true;
@@ -1830,7 +1834,17 @@ impl<'a> TypeChecker<'a> {
 
                 // The index of a write is a read: `idx[b]` in `y[idx[b]] = v` writes only `y`.
                 let lhs = std::mem::replace(&mut self.checking_assign_lhs, false);
+                let errors_before_index = self.errors.inner.len();
+                let moved_before_index = self.moved_marks_before_arguments(used_place.as_ref());
+                let held = self.hold_for_the_arguments(used_place.as_ref(), true, None);
                 self.check_expr_type(idx);
+                self.release_the_arguments(held);
+                self.refuse_a_move_of_the_receiver(
+                    used_place.as_ref(),
+                    moved_before_index,
+                    errors_before_index,
+                    true,
+                );
                 self.checking_assign_lhs = lhs;
 
                 // `p[i]` on a `&mut f32` reads the buffer that `p` points into, as a pointer does.
@@ -1949,6 +1963,26 @@ impl<'a> TypeChecker<'a> {
                     } else {
                         Type::Scalar(el_ty)
                     }
+                } else if let Type::Simd(el_ty, lanes) = &base {
+                    // A lane of a vector, `v[2]`. The index is a constant below the lane count,
+                    // so each read is a `vector.extract` with no check at run time.
+                    match Self::lane_index(idx) {
+                        Some(i) if i < *lanes => Type::Scalar(el_ty.clone()),
+                        _ => {
+                            if !self.speculating {
+                                self.errors.error_with_code(
+                                    crate::diagnostic::DiagnosticCode::E3004,
+                                    format!(
+                                        "the index of a lane of {base} must be a number from 0 \
+                                         to {}, written in the program",
+                                        lanes - 1
+                                    ),
+                                    Some(crate::diagnostic::SourceSpan::from_ast_span(&ix_span)),
+                                );
+                            }
+                            Type::Unknown
+                        }
+                    }
                 } else if let Some(elem) = self.container_element_type(&base) {
                     // A user container (`Vec<T>`): its element type, resolved from the backing
                     // `data` pointer. `v[i]` on a `Vec<i32>` is `i32`, not the `f32` this used to
@@ -2049,6 +2083,9 @@ impl<'a> TypeChecker<'a> {
                 // placement in its type, so each read through it is checked where it happens.
                 let borrows_placed = Self::extract_base_and_path(inner).is_some()
                     && self.check_expr_type_probe(inner).placement().is_some();
+                if *is_mut && !self.speculating {
+                    self.index_through_index_mut(inner);
+                }
                 if *is_mut {
                     self.record_change(inner);
                     self.note_a_change_to(inner);
@@ -2124,12 +2161,15 @@ impl<'a> TypeChecker<'a> {
                         // `rq`'s last use. Conflicts are checked on `rq`, which already holds
                         // its own borrow of it.
                         if is_reborrow {
-                            for (owner, owner_path) in self.borrow.borrowed_by(&name) {
+                            // What `rq` only borrows shared, `&mut *rq` cannot change either.
+                            for (owner, owner_path, owner_mut) in
+                                self.borrow.borrowed_by_with_mutability(&name)
+                            {
                                 self.borrow.record(
                                     &owner,
                                     BorrowRecord {
                                         carried_from: None,
-                                        is_mut: *is_mut,
+                                        is_mut: *is_mut && owner_mut,
                                         scope_depth: self.scopes.len(),
                                         borrower_name: self.current_assignment_target.clone(),
                                         path: owner_path,
@@ -2164,6 +2204,42 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             _ => panic!("Expected IndexAccess, got {:?}", expr),
+        }
+    }
+
+    /// In the place of a `&mut`, `a[i]` on a type with `IndexMut` becomes `*a.index_mut(i)`, as in
+    /// Rust, also inside `a[i][j]` and `a[i].f`. A read `a[i]` of a `Copy` element is a copy, so
+    /// a `&mut` of it pointed at the copy, and a write through it was lost.
+    fn index_through_index_mut(&mut self, place: &mut Expr) {
+        match place {
+            Expr::MemberAccess(m) => self.index_through_index_mut(&mut m.base),
+            Expr::IndexAccess(ix) => {
+                self.index_through_index_mut(&mut ix.base);
+                let ty = match self.operand_type(&ix.base) {
+                    Type::Borrow { inner, .. } => *inner,
+                    ty => ty,
+                };
+                let has_index_mut = Self::is_user_type(&ty)
+                    && self
+                        .resolve_method_in_impls(&ty, &"index_mut".into(), &mut HashMap::new())
+                        .is_some();
+                if has_index_mut {
+                    let span = ix.span;
+                    let call = Expr::MethodCall(crate::syntax::MethodCallExpr {
+                        base: ix.base.clone(),
+                        method_name: "index_mut".into(),
+                        type_args: None,
+                        args: vec![(*ix.index).clone()],
+                        span,
+                    });
+                    *place = Expr::Dereference(crate::syntax::expr::DereferenceExpr {
+                        expr: Box::new(call),
+                        ty: None,
+                        span,
+                    });
+                }
+            }
+            _ => {}
         }
     }
 
@@ -2520,6 +2596,12 @@ impl<'a> TypeChecker<'a> {
 
     /// The depth of the scope `name` was declared in. Vx has no globals, so a name that is
     /// not open any more was declared in a block that has already ended, deeper than here.
+    /// Whether no variable named `name` hides another one. The borrow table names variables, so
+    /// two variables of one name share their records.
+    pub(crate) fn declared_once(&self, name: &str) -> bool {
+        self.scopes.iter().filter(|s| s.contains_key(name)).count() == 1
+    }
+
     pub(crate) fn scope_depth_of(&self, name: &str) -> usize {
         self.scopes
             .iter()
@@ -2559,6 +2641,37 @@ impl<'a> TypeChecker<'a> {
         Self::join_provenances(self.block_value_provenance(stmts))
     }
 
+    /// True when the checker can see into `ty` well enough to decide whether it
+    /// holds a reference. A name it cannot find, such as an alias or `Self`, is
+    /// not visible; the escape gate should treat those as `Unknown`.
+    pub(crate) fn type_is_visible_for_escape(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Struct(name, _) | Type::Enum(name, _) => {
+                let base = name.split('<').next().unwrap_or(name);
+                name.starts_with("Closure")
+                    || self.env.structs.contains_key(base)
+                    || self
+                        .mono
+                        .generated_structs
+                        .iter()
+                        .any(|s| s.name.as_ref() == base)
+                    || self.env.enums.contains_key(base)
+            }
+            Type::GenericInstance(base, args) => {
+                self.type_is_visible_for_escape(base)
+                    && args.iter().all(|a| self.type_is_visible_for_escape(a))
+            }
+            Type::Pointer(inner, ..)
+            | Type::Pinned(inner, _)
+            | Type::Verified(inner)
+            | Type::Distinct(inner)
+            | Type::DisjointRanges(inner)
+            | Type::Ref(inner, _)
+            | Type::Borrow { inner, .. } => self.type_is_visible_for_escape(inner),
+            _ => true,
+        }
+    }
+
     /// Could a value of type `ty` hold a reference into a stack frame? This is the gate for
     /// the escape checks: a returned `View { r : &i32 }` needs looking at, a returned `i32`
     /// does not.
@@ -2567,13 +2680,14 @@ impl<'a> TypeChecker<'a> {
     /// one inside a `ClosureK`, which points at the frame that made the closure. A type this
     /// cannot see into, such as a type parameter, is assumed to.
     pub(crate) fn type_can_hold_reference(&self, ty: &Type) -> bool {
-        self.type_can_hold_reference_in(ty, &mut std::collections::HashSet::new())
+        self.type_can_hold_reference_in(ty, &mut std::collections::HashSet::new(), 0)
     }
 
     fn type_can_hold_reference_in(
         &self,
         ty: &Type,
         seen: &mut std::collections::HashSet<String>,
+        depth: usize,
     ) -> bool {
         let is_closure_k = |name: &str| {
             name.strip_prefix("Closure")
@@ -2598,30 +2712,33 @@ impl<'a> TypeChecker<'a> {
                 }
                 self.declared_part_types(name, &[])
                     .iter()
-                    .any(|t| self.type_can_hold_reference_in(t, seen))
+                    .any(|t| self.type_can_hold_reference_in(t, seen, depth))
             }
             // `PhantomData<&T>` stores nothing, and says the struct holding it borrows a `T`, as
             // in Rust: how a struct over a raw pointer borrows what it points into.
             Type::GenericInstance(base, args) if matches!(&**base, Type::Struct(name, _) if name.as_ref() == "PhantomData") => {
                 args.iter()
-                    .any(|a| self.type_can_hold_reference_in(a, seen))
+                    .any(|a| self.type_can_hold_reference_in(a, seen, depth))
             }
             // `Option<Ordering>` is asked about `Ordering`, not about the declared `T`,
             // which as a bare parameter would count as "could hold one".
             Type::GenericInstance(base, args) => match &**base {
                 Type::Struct(name, _) | Type::Enum(name, _) if !is_closure_k(name) => {
-                    if !seen.insert(format!("{name}<{}>", args.len())) {
+                    if depth > MAX_TYPE_RECURSION_DEPTH {
+                        return true;
+                    }
+                    if !seen.insert(ty.to_string()) {
                         return false;
                     }
                     self.declared_part_types(name, args)
                         .iter()
-                        .any(|t| self.type_can_hold_reference_in(t, seen))
+                        .any(|t| self.type_can_hold_reference_in(t, seen, depth + 1))
                 }
                 _ => {
-                    self.type_can_hold_reference_in(base, seen)
+                    self.type_can_hold_reference_in(base, seen, depth)
                         || args
                             .iter()
-                            .any(|a| self.type_can_hold_reference_in(a, seen))
+                            .any(|a| self.type_can_hold_reference_in(a, seen, depth))
                 }
             },
             // A raw pointer has no lifetime of its own, but what it points at may hold
@@ -2630,7 +2747,7 @@ impl<'a> TypeChecker<'a> {
             | Type::Pinned(inner, _)
             | Type::Verified(inner)
             | Type::Distinct(inner)
-            | Type::DisjointRanges(inner) => self.type_can_hold_reference_in(inner, seen),
+            | Type::DisjointRanges(inner) => self.type_can_hold_reference_in(inner, seen, depth),
             _ => false,
         }
     }
@@ -2726,6 +2843,314 @@ impl<'a> TypeChecker<'a> {
                 Some(Type::Borrow { .. } | Type::Pointer(..) | Type::Ref(..))
             );
         (!through_reference).then_some(root)
+    }
+
+    /// The place, and the span of its variable, that a call on `place` or an index into it
+    /// uses after its arguments run. Find it before the check rewrites `v[i]` into a call.
+    pub(crate) fn place_used_after_arguments(
+        place: &Expr,
+    ) -> Option<(String, Vec<String>, crate::syntax::Span)> {
+        let (root, path) = Self::extract_base_and_path(place)?;
+        let mut at = place;
+        while let Expr::IndexAccess(IndexAccessExpr { base, .. })
+        | Expr::MemberAccess(MemberAccessExpr { base, .. }) = at
+        {
+            at = base;
+        }
+        Some((root, path, at.span()))
+    }
+
+    /// The scope of the variable of `receiver`, and its moved marks before the arguments run.
+    pub(crate) fn moved_marks_before_arguments(
+        &self,
+        receiver: Option<&(String, Vec<String>, crate::syntax::Span)>,
+    ) -> Option<(usize, std::collections::HashSet<String>)> {
+        let (root, ..) = receiver?;
+        if self.speculating {
+            return None;
+        }
+        let scope = self
+            .scopes
+            .iter()
+            .rposition(|scope| scope.contains_key(root.as_str()))?;
+        Some((scope, self.borrow.moved_vars.get(scope)?.clone()))
+    }
+
+    /// E4007 when an argument moved the place that a call runs on: `v.push(take(v))`, or
+    /// `&mut v[take(v)]`. The call uses the place after its arguments run, so it would use a
+    /// value that is gone. `before` comes from [`Self::moved_marks_before_arguments`].
+    /// `is_index` is true for the index of a tensor, which is not a call.
+    pub(crate) fn refuse_a_move_of_the_receiver(
+        &mut self,
+        receiver: Option<&(String, Vec<String>, crate::syntax::Span)>,
+        before: Option<(usize, std::collections::HashSet<String>)>,
+        errors_before: usize,
+        is_index: bool,
+    ) {
+        let (Some((root, path, at)), Some((scope, was))) = (receiver, before) else {
+            return;
+        };
+        if self.speculating || self.borrow.skip_borrow_check {
+            return;
+        }
+        let whole = Self::field_place(root, path);
+        let Some(now) = self.borrow.moved_vars.get(scope) else {
+            return;
+        };
+        let Some(moved) = now
+            .iter()
+            .find(|m| {
+                !was.contains(*m)
+                    && (**m == whole
+                        || whole.starts_with(&format!("{m}."))
+                        || m.starts_with(&format!("{whole}.")))
+            })
+            .cloned()
+        else {
+            return;
+        };
+        // The move may have its own E4001 or E4007 already, from a borrow it broke.
+        let named = [format!("`{moved}`"), format!(": {moved}")];
+        let reported = self.errors.inner[errors_before..].iter().any(|d| {
+            matches!(
+                d.code,
+                Some(
+                    crate::diagnostic::DiagnosticCode::E4001
+                        | crate::diagnostic::DiagnosticCode::E4007
+                )
+            ) && named.iter().any(|n| d.message.contains(n.as_str()))
+        });
+        if reported {
+            return;
+        }
+        let what = crate::hir::places::display_place(root, path);
+        let message = if is_index {
+            format!(
+                "`{moved}` is moved by the index into `{what}`, and the index uses `{what}` \
+                 after the move"
+            )
+        } else {
+            format!(
+                "`{moved}` is moved by an argument of a call on `{what}`, and the call uses \
+                 `{what}` after the move"
+            )
+        };
+        self.errors.error_with_code(
+            crate::diagnostic::DiagnosticCode::E4007,
+            message,
+            Some(crate::diagnostic::SourceSpan::from_ast_span(at)),
+        );
+    }
+
+    /// The borrow table before the receiver and the arguments of a call run, for
+    /// [`Self::hold_for_the_arguments`]. `None` when speculating.
+    pub(crate) fn borrows_before_the_operands(
+        &self,
+    ) -> Option<std::collections::HashMap<crate::symbol::Symbol, Vec<crate::hir::env::BorrowRecord>>>
+    {
+        (!self.speculating).then(|| self.borrow.snapshot())
+    }
+
+    /// Start to check the arguments of a call, or the index of a tensor. Until
+    /// [`Self::release_the_arguments`], an assignment to `receiver`, or to a value that the
+    /// receiver borrows, is an error. `before` comes from [`Self::borrows_before_the_operands`].
+    /// Gives whether it started, which the release needs.
+    pub(crate) fn hold_for_the_arguments(
+        &mut self,
+        receiver: Option<&(String, Vec<String>, crate::syntax::Span)>,
+        is_index: bool,
+        before: Option<
+            &std::collections::HashMap<crate::symbol::Symbol, Vec<crate::hir::env::BorrowRecord>>,
+        >,
+    ) -> bool {
+        if self.speculating {
+            return false;
+        }
+        let receiver = receiver
+            .and_then(|(root, path, _)| Some((root.clone(), self.scope_of(root)?, path.clone())));
+        self.borrow
+            .held_by_calls
+            .push(crate::hir::borrow_cx::HeldByCall {
+                receiver,
+                is_index,
+                borrows: Vec::new(),
+            });
+        self.hold_the_borrows_of_the_operands(true, before);
+        true
+    }
+
+    /// Add what the operands checked so far borrow for the call, with no variable to hold the
+    /// borrow. Call it before each argument after the first.
+    pub(crate) fn hold_the_borrows_of_the_operands(
+        &mut self,
+        held: bool,
+        before: Option<
+            &std::collections::HashMap<crate::symbol::Symbol, Vec<crate::hir::env::BorrowRecord>>,
+        >,
+    ) {
+        let (true, Some(before)) = (held, before) else {
+            return;
+        };
+        let borrows = self
+            .borrow
+            .temporaries_since(before)
+            .into_iter()
+            .filter_map(|(base, path)| Some((base.to_string(), self.scope_of(&base)?, path)))
+            .collect();
+        if let Some(call) = self.borrow.held_by_calls.last_mut() {
+            call.borrows = borrows;
+        }
+    }
+
+    /// Whether a value of type `ty` can hold a borrow: a reference, a closure, or a struct or
+    /// enum with a part that can. A closure that captures a variable is a `Closure_` struct. A
+    /// struct with no such part, such as one from `v.get_ref(0).clone()`, can have a borrow on
+    /// record that it does not hold.
+    pub(crate) fn can_hold_a_borrow(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Function(..) => true,
+            Type::Struct(n, _) if n.starts_with("Closure_") => true,
+            ty => self.env.decls.can_hold_a_borrow(ty, &mut Vec::new()),
+        }
+    }
+
+    /// The variables that each of `operands` names and that can hold a borrow.
+    pub(crate) fn holders_in_each(
+        &self,
+        operands: &[Expr],
+    ) -> Vec<std::collections::HashSet<String>> {
+        operands
+            .iter()
+            .map(|e| {
+                let mut names = std::collections::HashSet::new();
+                Self::extract_uses_expr(e, &mut names);
+                names.retain(|name| {
+                    self.lookup(name)
+                        .is_some_and(|(ty, _)| self.can_hold_a_borrow(ty))
+                });
+                names
+            })
+            .collect()
+    }
+
+    /// The call holds the value of an argument until it runs. When the value, of type `ty`,
+    /// can hold a borrow, add the variables in the argument, `names`, to `held`. Then they stay
+    /// in use while the later arguments run.
+    pub(crate) fn hold_the_value(
+        &self,
+        ty: &Type,
+        names: Option<&std::collections::HashSet<String>>,
+        held: &mut std::collections::HashSet<String>,
+    ) {
+        if let Some(names) = names.filter(|_| self.can_hold_a_borrow(ty)) {
+            held.extend(names.iter().cloned());
+        }
+    }
+
+    /// Start to check the operands of a call. Until [`Self::end_the_operands`], a borrow that a
+    /// variable in `later` holds is still used. Gives whether it started, which the end needs.
+    pub(crate) fn start_the_operands(&mut self, later: std::collections::HashSet<String>) -> bool {
+        if self.speculating {
+            return false;
+        }
+        self.borrow.used_later_by_calls.push(later);
+        true
+    }
+
+    /// What a call uses after its argument `i`: `held`, and the names in the arguments after
+    /// `i`. `held` is the function or the receiver, and the earlier arguments that
+    /// [`Self::hold_the_value`] added. `arguments` comes from [`Self::holders_in_each`].
+    pub(crate) fn used_after_operand(
+        held: &std::collections::HashSet<String>,
+        arguments: &[std::collections::HashSet<String>],
+        i: usize,
+    ) -> std::collections::HashSet<String> {
+        let mut names = held.clone();
+        for later in arguments.iter().skip(i + 1) {
+            names.extend(later.iter().cloned());
+        }
+        names
+    }
+
+    /// The next operand of the call: the call uses the variables in `later` after it.
+    pub(crate) fn next_operand(&mut self, started: bool, later: std::collections::HashSet<String>) {
+        if let (true, Some(top)) = (started, self.borrow.used_later_by_calls.last_mut()) {
+            *top = later;
+        }
+    }
+
+    /// The checker checked the operands of the call. `started` comes from
+    /// [`Self::start_the_operands`].
+    pub(crate) fn end_the_operands(&mut self, started: bool) {
+        if started {
+            self.borrow.used_later_by_calls.pop();
+        }
+    }
+
+    /// The checker checked the arguments of the call. `held` comes from
+    /// [`Self::hold_for_the_arguments`].
+    pub(crate) fn release_the_arguments(&mut self, held: bool) {
+        if held {
+            self.borrow.held_by_calls.pop();
+        }
+    }
+
+    /// E4009 when an argument of a call assigns what the call uses after its arguments run: the
+    /// place that the call runs on, a value that holds it, or a value that an earlier argument
+    /// borrows. In `g[0].push(if c { g = h; 1 } else { 0 })`, `push` would write into the
+    /// vector that the assignment freed. The index of a tensor is the same. Gives whether it
+    /// reported.
+    pub(crate) fn refuse_assigning_what_a_call_holds(
+        &mut self,
+        root: &str,
+        path: &[String],
+        place: &str,
+        at: &crate::syntax::Span,
+    ) -> bool {
+        if self.speculating || self.borrow.skip_borrow_check || self.borrow.held_by_calls.is_empty()
+        {
+            return false;
+        }
+        let Some(scope) = self.scope_of(root) else {
+            return false;
+        };
+        let overlaps = |(name, s, p): &(String, usize, Vec<String>)| {
+            name == root && *s == scope && crate::hir::places::paths_may_alias(path, p)
+        };
+        let mut message = None;
+        for call in self.borrow.held_by_calls.iter().rev() {
+            if let Some((name, _, p)) = call.receiver.as_ref().filter(|r| overlaps(r)) {
+                let what = crate::hir::places::display_place(name, p);
+                message = Some(if call.is_index {
+                    format!(
+                        "`{place}` is assigned by the index into `{what}`, and the index uses \
+                         `{what}` after the assignment"
+                    )
+                } else {
+                    format!(
+                        "`{place}` is assigned by an argument of a call on `{what}`, and the \
+                         call uses `{what}` after the assignment"
+                    )
+                });
+                break;
+            }
+            if call.borrows.iter().any(overlaps) {
+                message = Some(format!(
+                    "`{place}` is assigned while an earlier argument of the call borrows it, \
+                     and the call uses the borrow after the assignment"
+                ));
+                break;
+            }
+        }
+        let Some(message) = message else {
+            return false;
+        };
+        self.errors.error_with_code(
+            crate::diagnostic::DiagnosticCode::E4009,
+            message,
+            Some(crate::diagnostic::SourceSpan::from_ast_span(at)),
+        );
+        true
     }
 
     /// Record that `place` changes, so its variable's `mut` is needed. Call it before `place`

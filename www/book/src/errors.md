@@ -1,9 +1,10 @@
-# Errors, Option and Result
+# Error handling
 
 A function can fail to give an answer. A search can find nothing, and a parse can meet a bad
 character. Vx has no exceptions. A function that can fail says so in its return type, with
 `Option` or `Result`. This chapter shows how to make these values, how to read them, and how to
-pass an error up to the caller.
+pass an error up to the caller. It also shows what a `panic` and a crash do, and why they do not
+unwind.
 
 Each program in this chapter is also a test of the compiler. You can find it under
 `tests/backend/pass/` with the name that its section gives.
@@ -141,6 +142,70 @@ panic: the divisor must not be zero
 
 `unwrap` and `expect` take the `Option` or `Result` by value. So call `is_ok` before them, as this
 program does, and not after.
+
+## A panic does not unwind
+
+In Rust, C++ and Java, a panic or an exception *unwinds*. It leaves each function on its way up the
+call stack, runs the drops of their values, and a `catch` can stop it. A `panic` in Vx does not
+unwind. It prints its message and stops the whole program, with all its tasks. No drop runs after
+the panic (`book_errors_a_panic_runs_no_drop.vx`):
+
+```rust
+{{#include ../../../tests/backend/pass/book_errors_a_panic_runs_no_drop.vx:program}}
+```
+
+It prints the lines below and ends with an error status. `drop outer` never appears.
+
+```text
+made inner
+drop inner
+before the panic
+panic: stop here
+  at book_errors_a_panic_runs_no_drop.vx:46
+```
+
+This rule has these results:
+
+- No code sees a value that a panic left half changed. So a [`Mutex`](tasks.md#mutex) has no
+  poisoning, and `lock()` gives the guard, not a `Result`.
+- A panic in a task stops the program. `join()` never reports a panic. A task that can fail returns
+  a `Result`, as [Tasks and channels](tasks.md) shows.
+- Vx has no `catch_unwind`. An error that the program can handle is a `Result`, and a panic is a
+  bug.
+
+Other languages catch a panic for these jobs. Vx does them in a different way:
+
+- A server must keep working after a bug in one request. Run the requests in worker processes, and
+  start a new worker when one stops. After a bug, the state of the process is not known, and a
+  catch in the same process keeps that state.
+- A test runner must run the other tests after one test panics. Run each test in its own process.
+- A program must do a last action before it stops, for example flush a log. Vx has no way to do
+  this yet. [Vx#4573](https://github.com/vx-lang/Vx/issues/4573) proposes a panic hook.
+- A Vx library that C code calls must not stop the C program. Return an error code, and do not
+  panic. A panic stops the C program too.
+
+## A crash prints a backtrace
+
+A bad memory access in `unsafe` code, or a function that calls itself with no end, crashes the
+program. A crash is like a panic: it does not unwind, and no drop runs. The program prints a report
+and stops with an error status. This report comes from a function that fills the stack:
+
+```text
+Caught SIGSEGV: Stack Overflow!
+Backtrace:
+#0 0x00006199ac5d1189 in down at ??:0:0
+#1 0x00006199ac5d11a5 in down at ??:0:0
+#2 0x00006199ac5d11a5 in down at ??:0:0
+```
+
+- The first line gives the type of crash: `Segmentation Fault`, `Bus Error` or `Stack Overflow`.
+- The report reads the call stack, but it does not change it. So it also works after a stack
+  overflow.
+- The first crash stops the program. When another task crashes at the same time, that task prints
+  no report.
+- The report gets the names of the functions from `llvm-symbolizer`. When the tool is not on the
+  `PATH`, set `LLVM_SYMBOLIZER_PATH` to its path. An empty `LLVM_SYMBOLIZER_PATH` turns it off.
+- On macOS, a crash stops the program with no report for now.
 
 ## More methods
 

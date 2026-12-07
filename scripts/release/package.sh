@@ -80,6 +80,11 @@ for required in vxc vx-format vx-opt; do
     }
 done
 
+# The library of the solver written in Vx, which vxc loads from lib/ unless VX_SOLVER is `z3`. Only
+# a built vxc can make it.
+echo "==> Building the solver library"
+scripts/build_solver_library.sh "$TARGET_DIR/vxc"
+
 # ------------------------------------------------------------------- stage --
 
 rm -rf "$STAGE"
@@ -95,6 +100,7 @@ for tool in vxc vx-format vx-opt vx-analyzer vx-api; do
 done
 
 cp "$TARGET_DIR/libvx_std_core.${DLL}" "$STAGE/lib/"
+cp "$TARGET_DIR/libvx_solver.${DLL}" "$STAGE/lib/"
 
 # The dispatch backend and the MLIR print shims are written by build.rs into its OUT_DIR, and the
 # compiler records their ABSOLUTE build-time paths. On the machine that built it those paths exist,
@@ -247,6 +253,13 @@ if [ "$os" = "Darwin" ]; then
         done
         codesign --force --sign - "$plugin"
     done
+    # The solver library finds libvx_std_core beside it, through @loader_path. Its other rpath
+    # names the target folder of this machine.
+    solver="$STAGE/lib/libvx_solver.dylib"
+    rpaths=$(otool -l "$solver" | awk '/cmd LC_RPATH/ {getline; getline; print $2}' | grep '^/' || true)
+    for rpath in $rpaths; do
+        install_name_tool -delete_rpath "$rpath" "$solver"
+    done
     # Re-sign: mutating a Mach-O invalidates the ad-hoc signature it was built with, and macOS
     # refuses to run a binary whose signature no longer matches its contents.
     for bin in "$STAGE"/libexec/* "$STAGE"/lib/*; do
@@ -258,6 +271,8 @@ elif [ "$os" = "Linux" ]; then
             [ -f "$bin" ] || continue
             patchelf --set-rpath '$ORIGIN/../lib' "$bin" || true
         done
+        # The solver library finds libvx_std_core beside it.
+        patchelf --set-rpath '$ORIGIN' "$STAGE/lib/libvx_solver.so"
     else
         echo "    warning: patchelf not installed; skipping RPATH rewrite."
         echo "             Install it so the toolchain finds its own libraries."

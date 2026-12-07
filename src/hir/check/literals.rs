@@ -136,6 +136,9 @@ impl<'a> TypeChecker<'a> {
                                                 )
                                             }
                                         });
+                                        let expr_ty = self
+                                            .closure_literal_as_value(expr, &expected_ty)
+                                            .unwrap_or(expr_ty);
                                         if Self::is_located_tensor_payload(&expected_ty) {
                                             if !self.speculating {
                                                 self.errors.error_with_code(
@@ -324,14 +327,12 @@ impl<'a> TypeChecker<'a> {
                 Some(ty) => ty.accepts_integer_literal(&value).is_some(),
                 None => !crate::parser::expr::is_float_literal_spelling(&value),
             };
-            // Both code generators hold an integer constant in 64 bits, or in 128 bits for an
-            // `i128` or a `u128`.
+            // Both code generators hold an integer constant in 64 bits. They build a constant of
+            // a wider type from 64-bit parts, so it fits whenever its type holds it.
             let magnitude = value.trim_start_matches('-');
             let too_wide = integer
                 && match ty {
-                    Some(ElementType::I128 | ElementType::U128) => {
-                        magnitude.parse::<u128>().is_err()
-                    }
+                    Some(ref t) if t.int_bits().is_some_and(|bits| bits > 64) => false,
                     _ => magnitude.parse::<u64>().is_err(),
                 };
             let mut notes = Vec::new();
@@ -346,10 +347,16 @@ impl<'a> TypeChecker<'a> {
                         format!("{text} does not fit `{ty}`")
                     }
                 }
-                _ if too_wide => format!(
-                    "{text} needs more than 64 bits, and an integer literal that wide is not \
-                     supported yet"
-                ),
+                _ if too_wide => {
+                    notes.push(
+                        "give it a type that holds it, such as `i128`, `u128`, `i256` or `u256`"
+                            .to_string(),
+                    );
+                    format!(
+                        "{text} needs more than 64 bits, and an integer literal with no type is \
+                         at most an `i64`"
+                    )
+                }
                 Some(_) => continue,
                 None if !integer || value.parse::<i64>().is_ok() => continue,
                 None => {
@@ -742,22 +749,33 @@ impl<'a> TypeChecker<'a> {
         match expr {
             Expr::StructInit(StructInitExpr {
                 name,
+                type_args,
                 fields,
                 type_id,
                 made_by_the_compiler,
                 span: literal_span,
             }) => {
                 let literal_span = *literal_span;
-                let resolved_name = name.clone();
-                let mut base_name = resolved_name.clone();
-                let mut generic_args = Vec::new();
-
-                if let Type::GenericInstance(inner, args) = self.parse_ty_str(&resolved_name) {
-                    if let Type::Struct(s, _) = *inner {
-                        base_name = s;
-                    }
-                    generic_args = args;
-                }
+                assert!(
+                    !name.contains('<'),
+                    "the struct literal `{name}` has its type arguments in its name"
+                );
+                let base_name = name.clone();
+                let mut generic_args: Vec<Type> = type_args
+                    .iter()
+                    .map(|t| self.resolve_parsed_type(t.clone()))
+                    .collect();
+                // The struct as the program wrote it, `Pair<i64>`, for the messages.
+                let written_name: crate::symbol::Symbol = if type_args.is_empty() {
+                    name.clone()
+                } else {
+                    Type::GenericInstance(
+                        Box::new(Type::Struct(name.clone(), None)),
+                        type_args.clone(),
+                    )
+                    .to_string()
+                    .into()
+                };
                 if !*made_by_the_compiler {
                     self.check_struct_literal_module(base_name.as_ref(), &literal_span);
                 }
@@ -858,9 +876,7 @@ impl<'a> TypeChecker<'a> {
                                 .iter()
                                 .map(|g| inferred[g.as_str()].clone())
                                 .collect();
-                            let spelled: Vec<String> =
-                                generic_args.iter().map(|t| t.to_string()).collect();
-                            *name = format!("{}<{}>", base_name, spelled.join(", ")).into();
+                            *type_args = generic_args.iter().map(const_extent).collect();
                             *type_id = None;
                         }
                     }
@@ -880,7 +896,7 @@ impl<'a> TypeChecker<'a> {
                             if !self.speculating {
                                 self.errors.push(format!(
                                     "Struct '{}' has no field '{}'",
-                                    resolved_name, f_name
+                                    written_name, f_name
                                 ));
                             }
                             self.check_expr_type_flag(f_expr, consume); // evaluate to find errors
@@ -921,6 +937,9 @@ impl<'a> TypeChecker<'a> {
                         let f_type = self.check_whole_value(f_expr, |c, e| {
                             c.check_expr_expecting(e, Some(expected_type.clone()), consume)
                         });
+                        let f_type = self
+                            .closure_literal_as_value(f_expr, expected_type)
+                            .unwrap_or(f_type);
                         self.check_view_stored(&format!("the field `{f_name}`"), f_expr, &f_type);
                         if let (Expr::Identifier(id), Some(holder)) =
                             (&*f_expr, self.current_assignment_target.clone())
@@ -946,7 +965,7 @@ impl<'a> TypeChecker<'a> {
                         if !fields.iter().any(|(n, _)| n == expected_name) && !self.speculating {
                             self.errors.push(format!(
                                 "Missing field '{}' in initialization of struct '{}'",
-                                expected_name, resolved_name
+                                expected_name, written_name
                             ));
                         }
                     }
@@ -958,11 +977,11 @@ impl<'a> TypeChecker<'a> {
                         if self.worker.global.registry.is_ambiguous_nominal(&base_name) {
                             self.errors.push(crate::registry::ambiguous_import_message(
                                 "Struct",
-                                &resolved_name,
+                                &written_name,
                             ));
                         } else {
                             self.errors
-                                .push(format!("Unknown struct {} (expr.rs:2175)", resolved_name));
+                                .push(format!("Unknown struct {} (expr.rs:2175)", written_name));
                         }
                     }
                     for (_, f_expr) in fields.iter_mut() {
@@ -976,7 +995,7 @@ impl<'a> TypeChecker<'a> {
                     // The *returned* type keeps GID `None` (as before) so struct type-identity
                     // comparisons are unchanged; the resolved GID rides on the `type_id` field for
                     // the flat-HIR lowerer to consume (#199).
-                    Type::Struct(resolved_name, None)
+                    Type::Struct(base_name, None)
                 }
             }
             _ => panic!("Expected IndexAccess, got {:?}", expr),
@@ -1045,5 +1064,23 @@ impl<'a> TypeChecker<'a> {
             }
             _ => panic!("Expected IndexAccess, got {:?}", expr),
         }
+    }
+}
+
+/// The argument of a `const` parameter that unification found from a tensor extent: it spells
+/// the extent `4` as `Generic("4")`. A literal keeps it as the constant `4`, as the parser reads
+/// `Grid<4>`.
+fn const_extent(ty: &Type) -> Type {
+    match ty {
+        Type::Generic(name, None)
+            if !name.is_empty() && name.chars().all(|c| c.is_ascii_digit()) =>
+        {
+            Type::Const(Box::new(Expr::Number(crate::syntax::NumberExpr::new(
+                name.to_string(),
+                None,
+                crate::syntax::Span::default(),
+            ))))
+        }
+        other => other.clone(),
     }
 }

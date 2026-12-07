@@ -29,8 +29,8 @@
 use crate::bytecode::{HirInstruction, Opcode, AFFINE_FOR_BRANCHES};
 use crate::decline::{Decline, Lowered};
 use crate::gid::TypeId;
-use crate::hir::flatten::{ptr_gid, scalar_gid, tensor_gid_of, DYN_DIM};
-use crate::mlir_ty::{mlir_scalar, mlir_vector, VectorTy};
+use crate::hir::flatten::{ptr_gid, tensor_gid_of, DYN_DIM};
+use crate::mlir_ty::{mlir_scalar, FunctionTy, MemrefTy, MlirTy, ScalarTy, VectorTy};
 use crate::registry::ImmutableGlobalRegistry;
 use crate::syntax::scalar_of;
 use crate::syntax::{is_void_ty, Dim, ElementType, Function, Type};
@@ -120,35 +120,9 @@ fn mlir_float_literal(value: f64, elem: &ElementType) -> String {
     }
 }
 
-/// The inverse of [`mlir_scalar`]: recover an [`ElementType`] from an MLIR scalar type string.
-/// Integers map to the signed variant (`mlir_scalar` is many-to-one on signedness); that is enough
-/// for choosing a conversion op, since sign-extension keys off the *source* type. Used to coerce a
-/// stored value to a tensor's element type at a `memref.store`.
-fn elem_from_mlir_scalar(s: &str) -> Option<ElementType> {
-    use ElementType::*;
-    Some(match s {
-        "f16" => F16,
-        "bf16" => BF16,
-        "f32" => F32,
-        "f64" => F64,
-        "f8E4M3FN" => F8E4M3,
-        "f8E5M2" => F8E5M2,
-        "f4E2M1FN" => F4E2M1,
-        "f8E8M0FNU" => F8E8M0,
-        "i1" => Bool,
-        "i4" => I4,
-        "i8" => I8,
-        "i16" => I16,
-        "i32" => I32,
-        "i64" => I64,
-        "i128" => I128,
-        _ => return None,
-    })
-}
-
 fn is_signed(e: &ElementType) -> bool {
     use ElementType::*;
-    matches!(e, I4 | I8 | I16 | I32 | I64 | I128)
+    matches!(e, I4 | I8 | I16 | I32 | I64 | I128 | I256)
 }
 
 fn int_bits(e: &ElementType) -> Option<u32> {
@@ -161,6 +135,7 @@ fn int_bits(e: &ElementType) -> Option<u32> {
         I32 | U32 => 32,
         I64 | U64 | USize => 64,
         I128 | U128 => 128,
+        I256 | U256 => 256,
         _ => return None,
     })
 }
@@ -216,17 +191,10 @@ fn cast_op(src: &ElementType, tgt: &ElementType) -> Option<&'static str> {
     }
 }
 
-/// Recover the element type a type-stream GID stands for. The stream stores content-hash GIDs
-/// (`scalar_gid`), so we invert by testing the finite set of scalar variants — the flat-driven
-/// counterpart of reading a scalar type off the AST.
+/// Recover the element type a type-stream GID stands for: the flat-driven counterpart of reading
+/// a scalar type off the AST.
 fn elem_of_gid(gid: TypeId) -> Option<ElementType> {
-    use ElementType::*;
-    [
-        F16, F32, F64, BF16, F8E4M3, F8E5M2, F4E2M1, F8E8M0, I4, U4, I8, U8, I16, U16, I32, U32,
-        I64, U64, I128, U128, USize, Bool,
-    ]
-    .into_iter()
-    .find(|e| scalar_gid(e) == gid)
+    crate::hir::flatten::scalar_of_gid(gid)
 }
 
 /// The layout GID of the aggregate a pointer/borrow points *to* (`self : &mut Vec<i32>` → the
@@ -265,17 +233,17 @@ fn peel_wrappers(ty: &Type) -> &Type {
 /// `None` for a non-tensor, or for a `Tensor` dimension that is not a literal. A shaped value
 /// reaching a dynamic position is cast to it rather than spelled as one, so a signature written
 /// here never contradicts what the body produces.
-fn tensor_memref_of_type(ty: &Type) -> Option<String> {
+fn tensor_memref_of_type(ty: &Type) -> Option<MemrefTy> {
     match peel_wrappers(ty) {
         Type::Tensor(elem, dims, _) => {
             let mut shape = Vec::with_capacity(dims.len());
             for d in dims {
                 shape.push(match d {
-                    Dim::Dyn(_) => DYN_DIM.to_string(),
-                    _ => d.literal()?.parse::<i64>().ok()?.to_string(),
+                    Dim::Dyn(_) => None,
+                    _ => Some(d.literal()?.parse::<i64>().ok()?),
                 });
             }
-            tensor_memref_ty(elem, &shape)
+            Some(MemrefTy::new(shape, ScalarTy::of(elem)?))
         }
         _ => None,
     }
@@ -283,7 +251,7 @@ fn tensor_memref_of_type(ty: &Type) -> Option<String> {
 
 /// The memref of the tensor that a `&Tensor` or `&mut Tensor` names. A function that returns
 /// such a reference returns the memref, as a parameter of that type is the memref.
-pub(crate) fn borrowed_tensor_memref(ty: &Type) -> Option<String> {
+pub(crate) fn borrowed_tensor_memref(ty: &Type) -> Option<MemrefTy> {
     match peel_wrappers(ty) {
         Type::Borrow { inner, .. } => tensor_memref_of_type(inner),
         _ => None,
@@ -299,14 +267,14 @@ pub(crate) fn borrowed_tensor_memref(ty: &Type) -> Option<String> {
 /// The AST path applies the same rule in `generator::returns_through_slot`, and the two have to
 /// agree: every fixture runs on both back ends against one set of CHECK lines, and a caller on one
 /// path can link a body compiled by the other.
-pub(crate) fn returns_through_slot(ty: &Type) -> Option<String> {
+pub(crate) fn returns_through_slot(ty: &Type) -> Option<MemrefTy> {
     // A placed tensor stays where it was placed: the callee hands back its buffer, which the
     // caller frees through its plugin, rather than copying it into a slot on the caller's stack.
     if crate::codegen::generator::written_placement(ty).is_some() {
         return None;
     }
     let memty = tensor_memref_of_type(ty)?;
-    crate::codegen::generator::returns_through_slot(&memty).then_some(memty)
+    memty.has_static_shape().then_some(memty)
 }
 
 /// The stream position of the instruction whose result buffer can be the return slot itself, so
@@ -343,18 +311,6 @@ fn is_ptr_ty(ty: &Type) -> bool {
     )
 }
 
-/// The MLIR argument-attribute suffix carrying the borrow checker's aliasing guarantee into the
-/// function signature (#275, §5.4) — the disjointness LLVM cannot re-derive on its own. A `&mut T`
-/// parameter is an *exclusive* borrow (the borrow checker forbids any other reference to the same
-/// memory for its duration), so it earns `llvm.noalias`. A `&T` shared reference cannot be written
-/// *through* (type-guaranteed), so it earns `llvm.readonly` — but *not* `noalias`, since two `&T` may
-/// legitimately alias and only the no-write guarantee is sound. Raw `*mut`/`*const` pointers carry no
-/// such guarantee and get nothing.
-///
-/// This is the guarantee an `-O0` differential cannot see (attributes only bite under optimization), so
-/// it rests on the borrow checker's soundness rather than on a runtime oracle — hence the deliberately
-/// conservative choice above (exactly what rustc emits for `&mut`/`&`). Rendered with a leading space
-/// for direct concatenation after the param type, or `""` for none.
 /// The `vx.placed` mark of a placed parameter or result. On-chip memory, by its built-in kind or
 /// its declared scope, is scratch nothing frees.
 fn placed_attr(p: &crate::syntax::Placement, ctx: &EmitCtx) -> String {
@@ -485,10 +441,29 @@ fn param_alias_attrs(ty: &Type, ctx: &EmitCtx) -> String {
     }
 }
 
+/// Whether `ty` is a tensor, also inside `Verified`, `Distinct`, `DisjointRanges` or `Pinned`.
+fn is_tensor(ty: &Type) -> bool {
+    match ty {
+        Type::Tensor(..) => true,
+        Type::Verified(inner)
+        | Type::Distinct(inner)
+        | Type::DisjointRanges(inner)
+        | Type::Pinned(inner, _) => is_tensor(inner),
+        _ => false,
+    }
+}
+
+/// The marks that tell LLVM what the borrow checker proved about a parameter (#275), with a leading
+/// space, or `""` for none. During the call, nothing else uses the value of a `&mut T`, so it is
+/// `llvm.noalias`. Nothing writes the value of a `&T`, so it is `llvm.noalias` and `llvm.readonly`,
+/// as Rust marks it. Two `&T` can point to one value, because `noalias` applies only to memory
+/// that something writes during the call. A `SharedCell` in T lets code write through the `&`, so
+/// such a `&T` gets no mark. A `&Tensor` is only `llvm.readonly`: the element atomics of
+/// `core::sync::atomic` change a tensor through a `&`, so another task can change it during the
+/// call. A raw pointer gets no mark.
 fn borrow_alias_attr(ty: &Type, ctx: &EmitCtx) -> String {
     match ty {
         Type::Borrow { is_mut: true, .. } => " {llvm.noalias}".to_string(),
-        // A `SharedCell` in the value lets code write through the `&`.
         Type::Borrow {
             is_mut: false,
             inner,
@@ -499,7 +474,12 @@ fn borrow_alias_attr(ty: &Type, ctx: &EmitCtx) -> String {
         {
             String::new()
         }
-        Type::Borrow { is_mut: false, .. } => " {llvm.readonly}".to_string(),
+        Type::Borrow {
+            is_mut: false,
+            inner,
+            ..
+        } if is_tensor(inner) => " {llvm.readonly}".to_string(),
+        Type::Borrow { is_mut: false, .. } => " {llvm.noalias, llvm.readonly}".to_string(),
         // A tensor taken by value belongs to the function, which frees it. One placed in
         // another memory names the topology its plugin frees it on.
         _ => match crate::codegen::generator::owned_tensor(ty) {
@@ -678,7 +658,7 @@ pub struct Callee {
     pub ret_void: bool,
     /// The memref spelling when the callee returns a statically shaped tensor (wrappers peeled) --
     /// the call's result is then a memref value tracked in `mem_of`.
-    pub ret_tensor: Option<String>,
+    pub ret_tensor: Option<MemrefTy>,
     /// The vector type a callee returning `<N x T>` gives back.
     pub ret_vec: Option<VectorTy>,
     /// Whether the returned tensor is placed in another memory. Such a result is handed back
@@ -689,7 +669,7 @@ pub struct Callee {
     pub ret_reference: bool,
     /// The memref spelling of each tensor parameter, by value or by reference; `None` for any
     /// other parameter. A row passed in is a strided view, and is cast to this at the call.
-    pub param_tensors: Vec<Option<String>>,
+    pub param_tensors: Vec<Option<MemrefTy>>,
     /// For `ensures valid(return, n)`: the length `n` and the size of an element in bytes. After
     /// the call, an `llvm.intr.assume` says that `n` elements at the result can be read.
     pub ret_valid: Option<(crate::hir::check::pointer_clauses::Length, u64)>,
@@ -860,10 +840,10 @@ pub fn build_callee_map(
 /// `!llvm.struct<(...)>` type and each field's MLIR type in declaration order.
 /// Field instructions select fields by index.
 pub struct AggLayout {
-    pub struct_ty: String,
-    /// Each field's MLIR type (`"i32"`, `"!llvm.ptr"`, …) in declaration order, index-aligned with
+    pub struct_ty: MlirTy,
+    /// Each field's MLIR type (`i32`, `!llvm.ptr`, …) in declaration order, index-aligned with
     /// the other field metadata. A field op uses `field_tys[field_idx]`.
-    pub field_tys: Vec<String>,
+    pub field_tys: Vec<MlirTy>,
     /// For each pointer field, the layout GID of the aggregate it points *to*, when that pointee's
     /// layout is instance-independent (`VecIter`'s `vec : *const Vec<T>` -> the `Vec` layout GID, the
     /// same for any `T`). `None` for a scalar field or a pointer to a scalar/unmodelled type. A
@@ -877,12 +857,13 @@ pub struct AggLayout {
     pub field_agg: Vec<Option<TypeId>>,
     /// Actual payload metadata for each variant, separate from shared storage fields.
     pub variant_payloads: Vec<Vec<crate::layout::GeneratedPayloadLayout>>,
+    /// The variant that a null pointer stands for in an enum with no tag.
+    pub null_variant: Option<u32>,
 }
 
 /// Build an LLVM struct type from the generated fields in declaration order.
-pub(crate) fn generated_storage_type(layout: &crate::layout::GeneratedAggregateLayout) -> String {
-    let types: Vec<&str> = layout.fields.iter().map(|f| f.mlir_type.as_str()).collect();
-    format!("!llvm.struct<({})>", types.join(", "))
+pub(crate) fn generated_storage_type(layout: &crate::layout::GeneratedAggregateLayout) -> MlirTy {
+    MlirTy::Struct(layout.fields.iter().map(|f| f.mlir_type.clone()).collect())
 }
 
 impl AggLayout {
@@ -905,6 +886,7 @@ impl AggLayout {
             field_pointee: layout.fields.iter().map(|f| f.pointer_target_id).collect(),
             field_agg: layout.fields.iter().map(|f| f.aggregate_id).collect(),
             variant_payloads: layout.variant_payloads.clone(),
+            null_variant: layout.null_variant,
         }
     }
 }
@@ -937,11 +919,12 @@ pub fn build_agg_map(registry: &ImmutableGlobalRegistry, sched: crate::config::S
             return Some((
                 *gid,
                 AggLayout {
-                    struct_ty: "!llvm.struct<()>".to_string(),
+                    struct_ty: MlirTy::Struct(Vec::new()),
                     field_tys: Vec::new(),
                     field_pointee: Vec::new(),
                     field_agg: Vec::new(),
                     variant_payloads: Vec::new(),
+                    null_variant: None,
                 },
             ));
         }
@@ -955,9 +938,9 @@ pub fn build_agg_map(registry: &ImmutableGlobalRegistry, sched: crate::config::S
         let mut modelled = true;
         for (fi, f) in def.fields.iter().enumerate() {
             match &f.ty {
-                FieldTy::Scalar(e) => match mlir_scalar(e) {
+                FieldTy::Scalar(e) => match ScalarTy::of(e) {
                     Some(mt) => {
-                        field_tys.push(mt.to_string());
+                        field_tys.push(MlirTy::Scalar(mt));
                         field_pointee.push(None);
                         field_agg.push(None);
                     }
@@ -966,9 +949,9 @@ pub fn build_agg_map(registry: &ImmutableGlobalRegistry, sched: crate::config::S
                         break;
                     }
                 },
-                FieldTy::Vector(e, lanes) => match mlir_vector(e, *lanes) {
+                FieldTy::Vector(e, lanes) => match VectorTy::new(e, *lanes) {
                     Some(mt) => {
-                        field_tys.push(mt);
+                        field_tys.push(MlirTy::from(&mt));
                         field_pointee.push(None);
                         field_agg.push(None);
                     }
@@ -981,7 +964,7 @@ pub fn build_agg_map(registry: &ImmutableGlobalRegistry, sched: crate::config::S
                 // — the shape of `Vec`'s `data` field (#242). Recover its pointee aggregate (if any)
                 // from the declared field type so a chained field access through it resolves.
                 FieldTy::Opaque => {
-                    field_tys.push("!llvm.ptr".to_string());
+                    field_tys.push(MlirTy::Ptr);
                     let pointee = decl_fields
                         .and_then(|sf| sf.fields.get(fi))
                         .and_then(|(_, ft)| pointer_pointee_layout(ft, registry, identities));
@@ -994,12 +977,12 @@ pub fn build_agg_map(registry: &ImmutableGlobalRegistry, sched: crate::config::S
                 // whole enclosing struct declines. (#242)
                 // A tensor field is its memref descriptor by value, one shape per rank.
                 FieldTy::Tensor(_, rank) => {
-                    field_tys.push(memref_descriptor_ty(*rank));
+                    field_tys.push(MlirTy::Descriptor(*rank));
                     field_pointee.push(None);
                     field_agg.push(None);
                 }
                 FieldTy::Nominal(nested_gid) if registry.is_payload_free_enum(*nested_gid) => {
-                    field_tys.push("i32".to_string());
+                    field_tys.push(MlirTy::Scalar(ScalarTy::Int(32)));
                     field_pointee.push(None);
                     field_agg.push(None);
                 }
@@ -1024,11 +1007,12 @@ pub fn build_agg_map(registry: &ImmutableGlobalRegistry, sched: crate::config::S
         Some((
             *gid,
             AggLayout {
-                struct_ty: format!("!llvm.struct<({})>", field_tys.join(", ")),
+                struct_ty: MlirTy::Struct(field_tys.clone()),
                 field_tys,
                 field_pointee,
                 field_agg,
                 variant_payloads: Vec::new(),
+                null_variant: None,
             },
         ))
     };
@@ -1047,7 +1031,7 @@ pub(crate) fn agg_struct_ty_of(
     gid: TypeId,
     registry: &ImmutableGlobalRegistry,
     visiting: &mut Vec<TypeId>,
-) -> Lowered<String> {
+) -> Lowered<MlirTy> {
     if visiting.contains(&gid) {
         return Err(Decline::TypeNotModelled {
             what: "an aggregate whose layout is cyclic",
@@ -1057,7 +1041,7 @@ pub(crate) fn agg_struct_ty_of(
     // A field of an empty struct, `PhantomData<T>`, takes no space, as an empty struct does on
     // its own.
     if def.align_bytes != 0 && def.fields.is_empty() && registry.structs.contains_key(&gid) {
-        return Ok("!llvm.struct<()>".to_string());
+        return Ok(MlirTy::Struct(Vec::new()));
     }
     if def.align_bytes == 0 || def.fields.is_empty() {
         return Err(Decline::TypeNotModelled {
@@ -1071,7 +1055,7 @@ pub(crate) fn agg_struct_ty_of(
         field_tys.push(ft);
     }
     visiting.pop();
-    Ok(format!("!llvm.struct<({})>", field_tys.join(", ")))
+    Ok(MlirTy::Struct(field_tys))
 }
 
 /// Recover a registry field's storage type without reinterpreting its declared source type.
@@ -1079,15 +1063,19 @@ pub(crate) fn registry_field_storage_type(
     field: &crate::layout::FieldTy,
     registry: &ImmutableGlobalRegistry,
     visiting: &mut Vec<TypeId>,
-) -> Lowered<String> {
+) -> Lowered<MlirTy> {
     use crate::layout::FieldTy;
     Ok(match field {
-        FieldTy::Scalar(e) => mlir_scalar(e).ok_or(crate::emitter_gap!())?.to_string(),
-        FieldTy::Opaque => "!llvm.ptr".to_string(),
-        FieldTy::Tensor(_, rank) => memref_descriptor_ty(*rank),
-        FieldTy::Nominal(n) if registry.is_payload_free_enum(*n) => "i32".to_string(),
+        FieldTy::Scalar(e) => MlirTy::Scalar(ScalarTy::of(e).ok_or(crate::emitter_gap!())?),
+        FieldTy::Opaque => MlirTy::Ptr,
+        FieldTy::Tensor(_, rank) => MlirTy::Descriptor(*rank),
+        FieldTy::Nominal(n) if registry.is_payload_free_enum(*n) => {
+            MlirTy::Scalar(ScalarTy::Int(32))
+        }
         FieldTy::Nominal(n) => agg_struct_ty_of(*n, registry, visiting)?,
-        FieldTy::Vector(e, lanes) => mlir_vector(e, *lanes).ok_or(crate::emitter_gap!())?,
+        FieldTy::Vector(e, lanes) => {
+            MlirTy::from(&VectorTy::new(e, *lanes).ok_or(crate::emitter_gap!())?)
+        }
     })
 }
 
@@ -1159,7 +1147,7 @@ pub struct EmitCtx {
     /// pointer to a named function: `func.constant @name : (params)->ret` needs the target's exact
     /// signature. Populated from the module's own function list (`emit_module_mlir`), since the frozen
     /// `fn_sigs` carries only the return type. (#242)
-    pub func_sigs: HashMap<TypeId, (Vec<String>, String)>,
+    pub func_sigs: HashMap<TypeId, FunctionTy>,
     /// Memory-space dispatch id → its declared sub-space descriptor, so an `Opcode::Transfer` (whose
     /// `imm` is that dispatch id) can re-attach the scheduling attributes (`space`/`within`/`granule`/
     /// `capacity`/`scope` + the bump-allocated `offset`/`slots`) the AST path emits. The frozen registry
@@ -1172,7 +1160,7 @@ pub struct EmitCtx {
     pub topo_archs: HashMap<i64, DeclaredArch>,
     /// The program's `const` tables as (global name, memref type), in the registry's order, which
     /// is what a `ConstTable` instruction's `imm` counts in.
-    pub const_tables: Vec<(String, String)>,
+    pub const_tables: Vec<(String, MemrefTy)>,
     /// The mangled types, among those that a parameter's `&` points to, that hold a
     /// `SharedCell`. A `&` to one of them is not `llvm.readonly`.
     pub shared_cell_types: std::collections::HashSet<String>,
@@ -1226,7 +1214,7 @@ pub struct SubspaceInfo {
 /// `func.func private` declaration prepended. Order is load-bearing — the emit records which of
 /// these a function called as a bitmask over this array's indices, so inserting in the middle
 /// renumbers existing entries.
-const RUNTIME_HELPERS: [(&str, &str); 28] = [
+const RUNTIME_HELPERS: [(&str, &str); 31] = [
     ("printMemrefF32", "(memref<*xf32>)"),
     ("printMemrefF64", "(memref<*xf64>)"),
     ("printMemrefI32", "(memref<*xi32>)"),
@@ -1255,6 +1243,9 @@ const RUNTIME_HELPERS: [(&str, &str); 28] = [
     ("vx_task_failed", "()"),
     ("vx_cancel_off", "(i64)"),
     ("vx_cancel_on", "()"),
+    ("vx_print_f64_fixed", "(f64, i32) -> i32"),
+    ("vx_print_i256", "(i64, i64, i64, i64) -> i32"),
+    ("vx_print_u256", "(i64, i64, i64, i64) -> i32"),
 ];
 
 // The helper mask is a `u64`, so the table must not grow past 64 entries.
@@ -1537,13 +1528,13 @@ impl EmitCtx {
 /// The MLIR scalar type of a payload-free enum (a bare `i32` discriminant), if `ty` names one in
 /// `ctx.enums`. The resolver may spell an enum as `Type::Enum` or `Type::Struct`, so match on the
 /// name. `None` for anything else.
-fn enum_scalar(ty: &Type, ctx: &EmitCtx) -> Option<&'static str> {
+fn enum_scalar(ty: &Type, ctx: &EmitCtx) -> Option<ScalarTy> {
     let name = match ty {
         Type::Enum(name, _) | Type::Struct(name, _) => name.as_ref(),
         _ => return None,
     };
     if ctx.enums.contains(name) {
-        Some("i32")
+        Some(ScalarTy::Int(32))
     } else {
         None
     }
@@ -1569,61 +1560,32 @@ fn static_tile_bytes(elem: &ElementType, shape: &[String]) -> Option<u64> {
 /// tensor's memref, or a by-value aggregate's `!llvm.struct`. `None` for a void / unmodelled type.
 /// The single source of truth shared by the `func.func` header and a `FuncConst`'s `func.constant`
 /// signature, so a materialized function pointer's type matches its callee's header exactly. (#242)
-pub(crate) fn ty_mlir(ty: &Type, ctx: &EmitCtx) -> Lowered<String> {
+pub(crate) fn ty_mlir(ty: &Type, ctx: &EmitCtx) -> Lowered<MlirTy> {
     // A token of `transfer_async` is spelled as its tensor, and a token of a lane copy as `i32`.
     if crate::syntax::types::is_copy_token(ty) {
-        return Ok("i32".to_string());
+        return Ok(MlirTy::Scalar(ScalarTy::Int(32)));
     }
     if let Some(inner) = crate::syntax::types::transfer_token_inner(ty) {
         return ty_mlir(inner, ctx);
     }
-    let ty = peel_wrappers(ty); // Verified/Ref/Pinned spell as their runtime inner type
-                                // A borrowed tensor is spelled as the tensor. A memref is already a reference, and a call
-                                // site hands over the memref itself; `!llvm.ptr` gave the signature a type nothing passes
-                                // (Vx#417).
-    let ty = match ty {
-        Type::Borrow { inner, .. } if crate::hir::flatten::tensor_gid_of(inner).is_some() => {
-            peel_wrappers(inner)
-        }
-        other => other,
-    };
+    let ty = runtime_ty(ty);
     if let Some(e) = scalar_of(ty) {
-        Ok(mlir_scalar(&e)
-            .ok_or(Decline::TypeNotModelled {
+        Ok(MlirTy::Scalar(ScalarTy::of(&e).ok_or(
+            Decline::TypeNotModelled {
                 what: "a scalar with no MLIR spelling",
-            })?
-            .to_string())
+            },
+        )?))
     } else if let Some(et) = enum_scalar(ty, ctx) {
-        Ok(et.to_string())
+        Ok(MlirTy::Scalar(et))
     } else if is_ptr_ty(ty) {
-        Ok("!llvm.ptr".to_string())
+        Ok(MlirTy::Ptr)
     } else if let Type::Simd(elem, lanes) = ty {
-        mlir_vector(elem, *lanes).ok_or(Decline::TypeNotModelled {
+        let v = VectorTy::new(elem, *lanes).ok_or(Decline::TypeNotModelled {
             what: "a vector element with no MLIR spelling",
-        })
+        })?;
+        Ok(MlirTy::from(&v))
     } else if let Some(gid) = tensor_gid_of(ty) {
-        let (elem, shape) = ctx.tensors.get(&gid).ok_or(Decline::TypeNotModelled {
-            what: "a tensor with no recorded shape",
-        })?;
-        let memty = tensor_memref_ty(elem, shape).ok_or(Decline::TypeNotModelled {
-            what: "a tensor with no memref spelling",
-        })?;
-        // A tensor in a `scope: sm` space is in shared memory, as where it is made, so a
-        // function can take it.
-        let shared = ty
-            .placement()
-            .map(|p| crate::arch::memory_space_dispatch_id(&p.space) as u64)
-            .and_then(|id| ctx.subspaces.get(&id))
-            .and_then(|s| s.scope.as_deref())
-            == Some("sm");
-        if !shared {
-            return Ok(memty);
-        }
-        let space = crate::arch::address_space_for_arch(None, crate::arch::AddressSpace::Workgroup);
-        Ok(format!(
-            "{}, {space}>",
-            memty.strip_suffix('>').ok_or(crate::emitter_gap!())?
-        ))
+        Ok(MlirTy::Memref(signature_memref(ty, gid, ctx)?))
     } else if let Some(gid) = ctx.agg_gid(ty) {
         Ok(ctx
             .aggs
@@ -1638,6 +1600,53 @@ pub(crate) fn ty_mlir(ty: &Type, ctx: &EmitCtx) -> Lowered<String> {
             what: "a type with no MLIR spelling",
         })
     }
+}
+
+/// The type that a value of type `ty` has when the program runs: `Verified`, `Ref` and `Pinned`
+/// are their inner type, and a borrowed tensor is the tensor. A memref is already a reference,
+/// and a call site hands over the memref itself. `!llvm.ptr` gave the signature a type that
+/// nothing passes (Vx#417).
+fn runtime_ty(ty: &Type) -> &Type {
+    match peel_wrappers(ty) {
+        Type::Borrow { inner, .. } if tensor_gid_of(inner).is_some() => peel_wrappers(inner),
+        other => other,
+    }
+}
+
+/// The memref type of the tensor `ty`, whose type id is `gid`, in a function signature.
+fn signature_memref(ty: &Type, gid: TypeId, ctx: &EmitCtx) -> Lowered<MemrefTy> {
+    let (elem, shape) = ctx.tensors.get(&gid).ok_or(Decline::TypeNotModelled {
+        what: "a tensor with no recorded shape",
+    })?;
+    let memty = tensor_memref_ty(elem, shape).ok_or(Decline::TypeNotModelled {
+        what: "a tensor with no memref spelling",
+    })?;
+    // A tensor in a `scope: sm` space is in shared memory, as where it is made, so a function
+    // can take it.
+    let shared = ty
+        .placement()
+        .map(|p| crate::arch::memory_space_dispatch_id(&p.space) as u64)
+        .and_then(|id| ctx.subspaces.get(&id))
+        .and_then(|s| s.scope.as_deref())
+        == Some("sm");
+    if !shared {
+        return Ok(memty);
+    }
+    let space = crate::arch::address_space_for_arch(None, crate::arch::AddressSpace::Workgroup);
+    Ok(memty.in_space(Some(space)))
+}
+
+/// The memref type of a tensor in a signature position, as `ty_mlir` spells it. `None` when
+/// `ty` is not a tensor.
+pub(crate) fn ty_memref(ty: &Type, ctx: &EmitCtx) -> Option<MemrefTy> {
+    if crate::syntax::types::is_copy_token(ty) {
+        return None;
+    }
+    if let Some(inner) = crate::syntax::types::transfer_token_inner(ty) {
+        return ty_memref(inner, ctx);
+    }
+    let ty = runtime_ty(ty);
+    signature_memref(ty, tensor_gid_of(ty)?, ctx).ok()
 }
 
 /// The comment before the wrapper of an `mlir!` block, followed by the block's line and column.
@@ -1724,14 +1733,12 @@ fn mlir_block_error(text: &str, location: &str, message: &str) -> Option<String>
 
 /// One function's emitted text, the calls it makes, and the runtime-helper bitmask over
 /// `RUNTIME_HELPERS`.
-type FnEmission = (String, Vec<(String, Vec<String>, String)>, u64);
+type FnEmission = (String, Vec<(String, FunctionTy)>, u64);
 
 /// `why`, naming the function it was found in.
 ///
-/// `$` is how the compiler joins the parts of a name it made: a generic instance's type
-/// arguments, a method's receiver. Such a name is the one the function is emitted under, not one
-/// the program's author wrote. The function record has no field holding the source spelling, so
-/// the message says the name is an instance rather than presenting it as a source name.
+/// A name with a `$` is one the compiler made (see `GapFunction`), so it is filled in as an
+/// instance rather than as a source name.
 fn name_the_gap(why: Decline, func: &Function) -> Decline {
     if func.name.contains('$') {
         why.in_instance(func.name.as_ref())
@@ -1846,28 +1853,40 @@ pub fn emit_module_mlir(
     // that a race.
     let compute_sig = |(func, _, _): &(&Function, &[HirInstruction], &[TypeId])| {
         let sig = registry.fn_sigs.get(func.name.as_ref())?;
-        let params: Option<Vec<String>> = func
+        let params: Option<Vec<MlirTy>> = func
             .params
             .iter()
             .map(|(_, t)| ty_mlir(t, &ctx).ok())
             .collect();
+        // A return type with no MLIR spelling is void here.
         let ret = match &func.return_type {
             Type::Scalar(ElementType::Generic(_)) => None,
-            t => Some(ty_mlir(t, &ctx).unwrap_or_else(|_| "()".to_string())),
+            t => Some(ty_mlir(t, &ctx).ok()),
         };
         match (params, ret) {
-            (Some(params), Some(ret)) => Some((sig.gid, (params, ret))),
+            (Some(params), Some(ret)) => Some((sig.gid, FunctionTy { params, ret })),
             _ => None,
         }
     };
-    let sigs: Vec<(TypeId, (Vec<String>, String))> = if sched == crate::config::Schedule::Sequential
-    {
+    let sigs: Vec<(TypeId, FunctionTy)> = if sched == crate::config::Schedule::Sequential {
         funcs.iter().filter_map(compute_sig).collect()
     } else {
         funcs.par_iter().filter_map(compute_sig).collect()
     };
     for (gid, s) in sigs {
         ctx.func_sigs.insert(gid, s);
+    }
+    // A C function used as a value: its `extern` declaration gives the signature.
+    for (name, sig) in &registry.fn_sigs {
+        if !sig.is_extern(name) || ctx.func_sigs.contains_key(&sig.gid) {
+            continue;
+        }
+        let params: Option<Vec<MlirTy>> =
+            sig.params.iter().map(|t| ty_mlir(t, &ctx).ok()).collect();
+        let ret = ty_mlir(&sig.ret_ty, &ctx).ok();
+        if let Some(params) = params {
+            ctx.func_sigs.insert(sig.gid, FunctionTy { params, ret });
+        }
     }
     // Two module-wide numbering schemes are threaded through the per-function emit:
     //
@@ -1965,7 +1984,7 @@ pub fn emit_module_mlir(
         .filter_map(|e| e.as_ref().ok().map(|(t, _, _)| t.len()))
         .sum();
     let mut globals = String::new();
-    let mut calls: Vec<(String, Vec<String>, String)> = Vec::new();
+    let mut calls: Vec<(String, FunctionTy)> = Vec::new();
     // First pass gathers only what the *header* needs -- the callee list, the runtime-helper union
     // and the string globals. The bodies are deliberately not touched yet.
     //
@@ -1996,10 +2015,15 @@ pub fn emit_module_mlir(
         // Only the strings the code takes the address of become globals: an assert message
         // or a spawn's topology name is written into the op itself.
         let strs = string_tables.get(fi).copied().unwrap_or(&[]);
+        if strs.is_empty() {
+            continue;
+        }
         let text = emission.as_ref().map(|(t, _, _)| t.as_str()).unwrap_or("");
+        // One scan of the text, not one search of it for each string.
+        let named = string_globals_named_in(text);
         for (li, s) in strs.iter().enumerate() {
             let n = str_bases[fi] + li;
-            if text.contains(&format!("@\".str.{n}\"")) {
+            if named.contains(&n) {
                 globals += &emit_string_global(n, s);
             }
         }
@@ -2026,29 +2050,30 @@ pub fn emit_module_mlir(
     // tens of thousands of `String` allocations to record facts about strings that are already in
     // memory and outlive the loop.
     let mut declared: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    for (name, arg_types, ret) in &calls {
+    for (name, call_sig) in &calls {
         if defined.contains(name.as_str()) || !declared.insert(name.as_str()) {
             continue;
         }
-        let ret_sig = if ret.is_empty() {
-            String::new()
-        } else {
-            format!(" -> {ret}")
+        let ret_sig = match &call_sig.ret {
+            Some(ret) => format!(" -> {ret}"),
+            None => String::new(),
         };
-        let mark = match registry.fn_sigs.get(name.as_str()) {
-            Some(sig)
-                if crate::codegen::generator::gets_device_pointer(
-                    sig.params.iter().map(peel_wrappers),
-                ) =>
-            {
-                " attributes {vx.gets_device_pointer}"
-            }
-            _ => "",
+        // `vx.c_abi`: `vx-c-abi` passes the struct arguments and results of an `extern` as C does.
+        let sig = registry.fn_sigs.get(name.as_str());
+        let device = sig.is_some_and(|sig| {
+            crate::codegen::generator::gets_device_pointer(sig.params.iter().map(peel_wrappers))
+        });
+        let c_abi = call_sig.has_struct() && sig.is_some_and(|sig| sig.is_extern(name));
+        let mark = match (device, c_abi) {
+            (true, true) => " attributes {vx.c_abi, vx.gets_device_pointer}",
+            (true, false) => " attributes {vx.gets_device_pointer}",
+            (false, true) => " attributes {vx.c_abi}",
+            (false, false) => "",
         };
         decls += &format!(
             "  func.func private {}({}){ret_sig}{mark}\n",
             sym_ref(name),
-            arg_types.join(", ")
+            call_sig.params_text()
         );
     }
     // One buffer, one copy of each body, exact capacity, wrapper included.
@@ -2090,6 +2115,24 @@ pub fn emit_module_mlir(
         calls.into_par_iter().for_each(drop);
     }
     Ok(module)
+}
+
+/// The numbers `n` of the string globals `@".str.<n>"` that `text` names.
+fn string_globals_named_in(text: &str) -> std::collections::HashSet<usize> {
+    const PREFIX: &str = "@\".str.";
+    let mut named = std::collections::HashSet::new();
+    for (at, _) in text.match_indices(PREFIX) {
+        let rest = &text[at + PREFIX.len()..];
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        // A whole name ends with its closing quote.
+        if digits > 0 && rest.as_bytes().get(digits) == Some(&b'"') {
+            // A number in inline MLIR can be too large for usize.
+            if let Ok(n) = rest[..digits].parse() {
+                named.insert(n);
+            }
+        }
+    }
+    named
 }
 
 /// Emit the module-level `llvm.mlir.global` for a string literal: an internal constant array holding
@@ -2139,46 +2182,6 @@ fn mlir_escape_bytes(bytes: &[u8]) -> String {
     out
 }
 
-/// The element type of a memref type string, e.g. `memref<2x4xf32> -> "f32"`,
-/// `memref<4xf32, strided<…>> -> "f32"`.
-fn memref_elem(memty: &str) -> Option<&str> {
-    memref_lead_dims_and_elem(memty).map(|(_, e)| e)
-}
-
-/// The element type of a memref type string. An integer reads as its signed type, as in
-/// [`elem_from_mlir_scalar`].
-fn memref_elem_type(memty: &str) -> Option<ElementType> {
-    memref_elem(memty).and_then(elem_from_mlir_scalar)
-}
-
-/// The dims prefix (`2x4x`) and element (`f32`) of a memref type string. `memref<2x4xf32> ->
-/// ("2x4x", "f32")`; a layout suffix (`, strided<…>`) is dropped.
-pub(crate) fn memref_lead_dims_and_elem(memty: &str) -> Option<(&str, &str)> {
-    let inner = memty.strip_prefix("memref<")?;
-    let inner = inner.split(',').next()?.trim_end_matches('>');
-    let elem_start = inner.rfind('x').map(|i| i + 1).unwrap_or(0);
-    Some((&inner[..elem_start], &inner[elem_start..]))
-}
-
-/// The static length of a **rank-1** memref, e.g. `memref<4xf32, strided<…>> -> 4`. This is the
-/// width of the `vector<Nx…>` a reduction loads the slice into.
-///
-/// `None` for any higher rank, matching the AST path's `slice_vec_len`. The load addresses a
-/// single index, so a rank-2 operand would be read with one index too few and MLIR rejects the op.
-/// Taking the leading dimension without checking the rank answered `memref<4x4xf32>` with 4 and
-/// left the caller no way to tell.
-fn memref_lead_dim(memty: &str) -> Option<i64> {
-    let inner = memty.strip_prefix("memref<")?;
-    // The shape is the text before any `, strided<…>` layout, e.g. `4xf32`; exactly one `x`
-    // separating a dimension from the element type is rank 1.
-    let shape = inner.split(',').next()?.trim_end_matches('>');
-    let parts: Vec<&str> = shape.split('x').collect();
-    if parts.len() != 2 {
-        return None;
-    }
-    parts[0].parse::<i64>().ok()
-}
-
 /// ` {alignment = 16 : i64}` when a whole-row vector access is provably 16-byte aligned, else
 /// nothing. Without it the memref lowering stamps the element's alignment (4 for f32), NVPTX
 /// cannot fuse the access, and a `vector.load` of a row arrives on the device as N scalar
@@ -2216,7 +2219,7 @@ fn coerce_vector(
     op_reg: u32,
     want: &VectorTy,
     names: &[String],
-    mem_of: &[Option<String>],
+    mem_of: &[Option<MemrefTy>],
     vec_of: &[Option<VectorTy>],
     etypes: &[Option<ElementType>],
 ) -> Lowered<String> {
@@ -2263,7 +2266,7 @@ fn coerce_vector(
         let c0 = format!("%vc{tag}");
         let v = format!("%vl{tag}");
         body.push_str(&format!("  {c0} = arith.constant 0 : index\n"));
-        let row_elem = memref_elem_type(&m).ok_or(crate::emitter_gap!())?;
+        let row_elem = m.elem().element();
         // Half-precision STORAGE widens on load (Vx#320): load the narrow vector and
         // `arith.extf` it wide. The narrow row still earns the alignment attribute on its own
         // terms (64 halves are 128 bytes -- v8 packs).
@@ -2328,27 +2331,43 @@ fn join_i64(xs: &[i64]) -> String {
 /// The LLVM form of a rank-`rank` memref descriptor: the allocated and aligned pointers, an
 /// offset, and a size and a stride per rank. `finalize-memref-to-llvm` gives a memref value this
 /// shape, so a `builtin.unrealized_conversion_cast` between the two reconciles to nothing.
-pub(crate) fn memref_descriptor_ty(rank: usize) -> String {
-    if rank == 0 {
-        return "!llvm.struct<(ptr, ptr, i64)>".to_string();
-    }
-    format!("!llvm.struct<(ptr, ptr, i64, array<{rank} x i64>, array<{rank} x i64>)>")
+fn tensor_memref_ty(elem: &ElementType, shape: &[String]) -> Option<MemrefTy> {
+    let dims = shape.iter().map(|d| d.parse::<i64>().ok()).collect();
+    Some(MemrefTy::new(dims, ScalarTy::of(elem)?))
 }
 
-fn tensor_memref_ty(elem: &ElementType, shape: &[String]) -> Option<String> {
-    let et = mlir_scalar(elem)?;
-    let dims: String = shape
-        .iter()
-        .map(|d| {
-            let d = if d.parse::<i64>().is_ok() {
-                d.as_str()
-            } else {
-                "?"
-            };
-            format!("{d}x")
+/// The slot of a local: the memory that holds its value. A `Store` writes the value and a
+/// `SlotLoad` reads it back, each with the operation that the kind of slot needs.
+#[derive(Clone, Debug)]
+pub(crate) enum Slot {
+    /// A rank-0 memref, `memref<T>`, which `memref.store` and `memref.load` reach.
+    Memref(SlotValue),
+    /// An `llvm.alloca` of one value, which `llvm.store` and `llvm.load` reach. The slot is a
+    /// `!llvm.ptr`, so `&x` can give it out.
+    Alloca(SlotValue),
+}
+
+/// The type of the value in a slot.
+#[derive(Clone, Debug)]
+pub(crate) enum SlotValue {
+    Scalar(ElementType),
+    Vector(VectorTy),
+    /// A pointer, `!llvm.ptr`.
+    Pointer,
+    /// A tensor: its memref type.
+    Tensor(MemrefTy),
+}
+
+impl SlotValue {
+    /// The MLIR type of the value.
+    pub(crate) fn mlir(&self) -> Lowered<String> {
+        Ok(match self {
+            SlotValue::Scalar(e) => mlir_scalar(e).ok_or(crate::emitter_gap!())?.to_string(),
+            SlotValue::Vector(v) => v.to_string(),
+            SlotValue::Pointer => "!llvm.ptr".to_string(),
+            SlotValue::Tensor(mt) => mt.to_string(),
         })
-        .collect();
-    Some(format!("memref<{dims}{et}>"))
+    }
 }
 
 /// Everything one function's instruction walk needs: the read-only context, the per-register
@@ -2380,7 +2399,7 @@ pub(crate) struct FnEmit<'a> {
     /// its SSA name and memref type. The function then returns nothing and writes its result
     /// into this buffer, which the caller owns. `None` for every other return type, which still
     /// returns by value. See `returns_through_slot`.
-    pub(crate) ret_slot: Option<(String, String)>,
+    pub(crate) ret_slot: Option<(String, MemrefTy)>,
     /// How far the declared parameters are shifted in the MLIR signature. The return slot is the
     /// first parameter when there is one, so `fn f(a, b)` becomes `@f(%ret, %arg1, %arg2)` and a
     /// `Load` of declared parameter `i` names `%arg{i + 1}`.
@@ -2398,7 +2417,7 @@ pub(crate) struct FnEmit<'a> {
     /// `SpawnEnd`, which prunes the marks for parameters the region body never reads.
     pub(crate) mult_of_marks: Vec<Vec<(usize, usize, String)>>,
     /// Callees this function reaches, collected so the module can declare them.
-    pub(crate) calls: &'a mut Vec<(String, Vec<String>, String)>,
+    pub(crate) calls: &'a mut Vec<(String, FunctionTy)>,
     /// The SSA name each register carries.
     pub(crate) names: Vec<String>,
     /// The scalar element type each register carries, indexed by register (= instruction position
@@ -2433,16 +2452,16 @@ pub(crate) struct FnEmit<'a> {
     pub(crate) agg_val_of: Vec<Option<TypeId>>,
     /// The memref type string for each register that holds a tensor (from `TensorAlloc`), so a
     /// `TensorIndex`/`TensorStore` on it prints the right `memref<...>`.
-    pub(crate) mem_of: Vec<Option<String>>,
+    pub(crate) mem_of: Vec<Option<MemrefTy>>,
     /// For a scalar-element *place* register (a `TensorIndex` with `imm = 1`): the base memref
     /// name, an `index`-typed index SSA name, and the base memref type — everything the following
     /// `TensorStore` needs to emit `memref.store %v, %base[%idx]`.
-    pub(crate) place_of: Vec<Option<(String, String, String)>>,
+    pub(crate) place_of: Vec<Option<(String, String, MemrefTy)>>,
     /// For a raw-pointer element *place* register (a `PtrIndex` with `imm = 1`): the pointee
     /// element's MLIR type, so the following `PtrStore` prints
     /// `llvm.store %v, %place : {elem}, !llvm.ptr`. The place register itself already holds the
     /// GEP'd element pointer (in `names`).
-    pub(crate) pptr_elem: Vec<Option<String>>,
+    pub(crate) pptr_elem: Vec<Option<MlirTy>>,
     /// The vector type of each register holding an elementwise (slice) result, so a row
     /// `TensorStore` `vector.store`s it and a further elementwise passes it through.
     pub(crate) vec_of: Vec<Option<VectorTy>>,
@@ -2450,19 +2469,9 @@ pub(crate) struct FnEmit<'a> {
     /// a pointer-returning call, or a load from a pointer slot) — so a `Call` arg / `func.return`
     /// types it as `!llvm.ptr`. The pointer analogue of `etypes`.
     pub(crate) ptr_of: Vec<bool>,
-    /// Whether each register is a pointer *slot* (an `llvm.alloca` of `!llvm.ptr`, a memory-mode
-    /// pointer local), so a `Store`/`SlotLoad` on it uses `llvm.store`/`llvm.load` rather than
-    /// `memref`.
-    pub(crate) pslot_of: Vec<bool>,
-    /// The element type of each register that is an *address-taken scalar slot* (an `llvm.alloca`
-    /// of a scalar, `imm = 1` on the `Alloca`) — so `&x` yields a real `!llvm.ptr` (the slot
-    /// register is also marked in `ptr_of`) and a `Store`/`SlotLoad` uses `llvm.store`/`llvm.load`
-    /// of the element type rather than the rank-0 `memref` a never-borrowed scalar local uses. The
-    /// scalar analogue of `pslot_of`, carrying the element so the load/store types match.
-    pub(crate) sslot_of: Vec<Option<ElementType>>,
-    /// The memref type a *tensor slot* holds (a `memref<memref<..>>` alloca), for a tensor local
-    /// given a new value in a branch.
-    pub(crate) tslot_of: Vec<Option<String>>,
+    /// The slot that each `Alloca` register is, other than the slot of a struct, which
+    /// `agg_of` gives.
+    pub(crate) slot_of: Vec<Option<Slot>>,
     /// The function body's MLIR text, appended to as the walk proceeds.
     /// The function's entry block, for allocations that must happen once.
     ///
@@ -2487,7 +2496,8 @@ pub(crate) struct FnEmit<'a> {
     /// stamp the `topology` attribute, and where in `body` its op begins, so a region with a
     /// value can be given its result name when the value is known. Empty outside a spawn.
     /// The third field is the spawn's name index, as its `imm` carries it.
-    pub(crate) spawn_stack: Vec<(i64, usize, u64)>,
+    /// The fourth field is max_registers (maxnreg).
+    pub(crate) spawn_stack: Vec<(i64, usize, u64, u64)>,
     /// For each open `vx.spawn`, where its stack slots go: the end of the slots in its first
     /// block for a region with `across` loops, and `None` for another region.
     pub(crate) region_slots: Vec<Option<usize>>,
@@ -2535,7 +2545,7 @@ impl<'a> FnEmit<'a> {
     /// `Some` means it should build into the slot and allocate nothing, which is what turns
     /// `return <a tensor this function computed>` into a write straight to the caller's memory.
     /// The shape check is what keeps a differently shaped intermediate out of the slot.
-    pub(crate) fn nrvo_slot(&self, idx: usize, memty: &str) -> Option<String> {
+    pub(crate) fn nrvo_slot(&self, idx: usize, memty: &MemrefTy) -> Option<String> {
         if self.nrvo_alloc != Some(idx) {
             return None;
         }
@@ -2573,7 +2583,7 @@ impl<'a> FnEmit<'a> {
             // lifted out of it stops being the kernel's own scratch and becomes
             // a value defined above it -- which outlining captures and passes
             // in, handing a device kernel a host stack pointer. Those stay.
-            Some((t, _, _)) if *t != 0 => self.body += text,
+            Some((t, ..)) if *t != 0 => self.body += text,
             // A host region is inlined where it was written, so its slots
             // belong to the enclosing function like any other.
             _ => self.entry += text,
@@ -2714,6 +2724,8 @@ impl<'a> FnEmit<'a> {
             Opcode::Matmul => self.op_matmul(idx, ins),
             Opcode::MatmulInto => self.op_matmul_into(idx, ins),
             Opcode::ElementwiseInto => self.op_elementwise_into(ins),
+            Opcode::VectorSplat => self.op_vector_splat(idx, ins),
+            Opcode::VectorInsert => self.op_vector_insert(idx, ins),
             // Store into a tensor place (no result). A scalar-element place (an `imm = 1`
             // `TensorIndex`) → `memref.store`; a row/sub-view place (an `imm = 0` `TensorIndex`, a row
             // memref in `mem_of`) takes an elementwise vector value → `vector.store`.
@@ -2741,6 +2753,7 @@ impl<'a> FnEmit<'a> {
             // terminator already ended it), stamp the `topology` attribute, and resume emitting into
             // the enclosing block (which the spawn op did not terminate).
             Opcode::SpawnEnd => self.op_spawn_end(idx, ins),
+            Opcode::TaskTakes => self.op_task_takes(ins),
             Opcode::TasksWait => {
                 let join = if ins.imm == 1 { " {join}" } else { "" };
                 self.body += &format!("  \"vx.tasks_wait\"(){join} : () -> ()\n");
@@ -2840,7 +2853,7 @@ pub fn emit_function_mlir(
     hir: &[HirInstruction],
     types: &[TypeId],
     ctx: &EmitCtx,
-    calls: &mut Vec<(String, Vec<String>, String)>,
+    calls: &mut Vec<(String, FunctionTy)>,
     str_base: usize,
     // This function's string side table, indexed by an instruction's `imm`. `PrintStr` and
     // `StringConst` reach their bytes through a module-level global; `Abort` needs the text
@@ -2865,8 +2878,11 @@ pub fn emit_function_mlir(
     let ret_slot = returns_through_slot(&func.return_type).map(|mt| ("%arg0".to_string(), mt));
     let arg_offset = u32::from(ret_slot.is_some());
     let mut params = Vec::new();
+    // The type of each parameter, for the C ABI check below.
+    let mut param_tys = Vec::new();
     if let Some((slot, memty)) = &ret_slot {
         params.push(format!("{slot}: {memty}"));
+        param_tys.push(MlirTy::Memref(memty.clone()));
     }
     // `requires valid(p, n)`: a call in safe code proves it, and the author of `unsafe` code keeps
     // the promise.
@@ -2882,6 +2898,7 @@ pub fn emit_function_mlir(
             param_alias_attrs(ty, ctx)
         };
         params.push(format!("%arg{n}: {pty}{attrs}"));
+        param_tys.push(pty);
     }
     // A `Pinned<i32, ..>` return is the scalar it wraps, as at a call site.
     let ret_elem = match peel_wrappers(&func.return_type) {
@@ -2896,16 +2913,18 @@ pub fn emit_function_mlir(
     // The MLIR return type: a scalar, a payload-free enum's `i32` (#227), an `!llvm.struct` (a
     // by-value struct return, #215), or `None` for void. A struct return whose layout isn't modelled
     // declines the whole function.
-    let ret_mlir: Option<String> = if ret_slot.is_some() {
+    let ret_mlir: Option<MlirTy> = if ret_slot.is_some() {
         None // the result is the caller's buffer, passed in as a parameter above
     } else if let Some(e) = &ret_elem {
-        Some(mlir_scalar(e).ok_or(crate::emitter_gap!())?.to_string())
+        Some(MlirTy::Scalar(
+            ScalarTy::of(e).ok_or(crate::emitter_gap!())?,
+        ))
     } else if let Some(et) = enum_scalar(&func.return_type, ctx) {
-        Some(et.to_string())
+        Some(MlirTy::Scalar(et))
     } else if let Some(mt) = borrowed_tensor_memref(&func.return_type) {
-        Some(mt)
+        Some(MlirTy::Memref(mt))
     } else if is_ptr_ty(&func.return_type) {
-        Some("!llvm.ptr".to_string()) // a pointer-returning function (#235)
+        Some(MlirTy::Ptr) // a pointer-returning function (#235)
     } else if let Some(gid) = ctx.agg_gid(&func.return_type) {
         Some(
             ctx.aggs
@@ -2915,14 +2934,15 @@ pub fn emit_function_mlir(
                 .clone(),
         )
     } else if let Type::Simd(elem, lanes) = peel_wrappers(&func.return_type) {
-        Some(mlir_vector(elem, *lanes).ok_or(Decline::TypeNotModelled {
+        let v = VectorTy::new(elem, *lanes).ok_or(Decline::TypeNotModelled {
             what: "a vector element with no MLIR spelling",
-        })?)
+        })?;
+        Some(MlirTy::from(&v))
     } else if let Some(mt) = tensor_memref_of_type(&func.return_type) {
         // A `?`-shaped tensor return, wrappers peeled (Vx#383). The statically shaped ones went
         // through the slot above; this is the case where the caller cannot size a buffer, so the
         // callee allocates one and hands back the descriptor.
-        Some(mt)
+        Some(MlirTy::Memref(mt))
     } else if crate::syntax::is_void_ty(&func.return_type) {
         None
     } else {
@@ -2986,9 +3006,7 @@ pub fn emit_function_mlir(
         pptr_elem: vec![None; hir.len()],
         vec_of: vec![None; hir.len()],
         ptr_of: vec![false; hir.len()],
-        pslot_of: vec![false; hir.len()],
-        sslot_of: vec![None; hir.len()],
-        tslot_of: vec![None; hir.len()],
+        slot_of: vec![None; hir.len()],
         entry: String::new(),
         body: String::new(),
         terminated: false,
@@ -3057,6 +3075,14 @@ pub fn emit_function_mlir(
     }
     if func.exported {
         attrs.push("vx.pub".to_string());
+        // `vx-c-abi` takes the struct parameters and result as a C caller passes them.
+        let header = FunctionTy {
+            params: param_tys,
+            ret: ret_mlir.clone(),
+        };
+        if header.has_struct() {
+            attrs.push("vx.c_abi".to_string());
+        }
     }
     // A function that holds a `spawn` keeps the Vx name and type of each parameter, so the
     // compiler can describe the parameters of a GPU kernel that `--emit-ptx` writes.
@@ -3097,6 +3123,20 @@ mod tests {
     use crate::hir::flatten::lower_function_to_hir;
     use crate::session::{GlobalSession, LocalWorkerState};
     use std::sync::Arc;
+
+    /// Only a whole name `@".str.<n>"` counts, with all of its digits and its closing quote.
+    /// The scan ignores numbers too large for usize.
+    #[test]
+    fn string_globals_named_in_reads_whole_names() {
+        let text = r#"@".str.99999999999999999999999"
+%a = llvm.mlir.addressof @".str.12" : !llvm.ptr
+%b = llvm.mlir.addressof @".str.3" : !llvm.ptr
+%c = llvm.mlir.addressof @".str.3" : !llvm.ptr
+@".str." @".str.x" @".str.7"#;
+        let mut named: Vec<usize> = string_globals_named_in(text).into_iter().collect();
+        named.sort();
+        assert_eq!(named, vec![3, 12]);
+    }
 
     /// The prefix for an `mlir!` block's function grows until no function starts with it.
     #[test]
@@ -3167,8 +3207,8 @@ mod tests {
         #[case] size: u64,
         #[case] align: u64,
         #[values(
-            "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128",
-            "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128"
+            "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
+            "e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32"
         )]
         target: &str,
     ) {
@@ -3216,7 +3256,7 @@ mod tests {
                 "generated enum metadata must retain maximum size and maximum alignment"
             );
             assert_eq!(
-                llvm_storage_layout(&generated_storage_type(layout), "e-i64:64"),
+                llvm_storage_layout(&generated_storage_type(layout).to_string(), "e-i64:64"),
                 (24, 8, vec![0, 8]),
                 "generated LLVM storage must supply the promised capacity and alignment"
             );
@@ -3236,23 +3276,6 @@ mod tests {
             (align, align, vec![0, 0]),
             "zero-sized integer carriers must retain alignment and field identity"
         );
-    }
-
-    #[test]
-    fn memref_lead_dim_answers_only_for_rank_one() {
-        // The reduction loads a slice with a single-index `vector.load`, so anything but rank 1
-        // has to come back `None`. Taking the leading dimension without checking the rank
-        // answered `memref<4x4xf32>` with 4, and the caller emitted an op MLIR rejects.
-        assert_eq!(memref_lead_dim("memref<4xf32>"), Some(4));
-        assert_eq!(
-            memref_lead_dim("memref<4xf32, strided<[1], offset: ?>>"),
-            Some(4)
-        );
-        assert_eq!(memref_lead_dim("memref<8xf16>"), Some(8));
-        assert_eq!(memref_lead_dim("memref<4x4xf32>"), None);
-        assert_eq!(memref_lead_dim("memref<2x3x4xf32>"), None);
-        // A dynamic extent has no static width either.
-        assert_eq!(memref_lead_dim("memref<?xf32>"), None);
     }
 
     fn parse_fn(src: &str) -> Function {
@@ -3342,7 +3365,7 @@ mod tests {
             HirInstruction::new(Opcode::FieldStore, Register(0), Register(0), TypeIdx(0), 0),
             HirInstruction::new(Opcode::Ret, Register(0), Register(0), TypeIdx(0), 0),
         ];
-        let types = [scalar_gid(&ElementType::I32)];
+        let types = [crate::hir::flatten::scalar_gid(&ElementType::I32)];
         let decline = emit_one(
             &f,
             &code,
@@ -3591,20 +3614,22 @@ mod tests {
     }
 
     fn fields_with_empty_values_and_padding() -> AggLayout {
+        let empty = MlirTy::Struct(Vec::new());
+        let i8_ty = MlirTy::Scalar(ScalarTy::Int(8));
+        let fields = vec![
+            empty.clone(),
+            empty,
+            i8_ty.clone(),
+            MlirTy::Array(7, Box::new(i8_ty)),
+            MlirTy::Scalar(ScalarTy::Int(64)),
+        ];
         AggLayout {
-            struct_ty:
-                "!llvm.struct<(!llvm.struct<()>, !llvm.struct<()>, i8, !llvm.array<7 x i8>, i64)>"
-                    .into(),
-            field_tys: vec![
-                "!llvm.struct<()>".into(),
-                "!llvm.struct<()>".into(),
-                "i8".into(),
-                "!llvm.array<7 x i8>".into(),
-                "i64".into(),
-            ],
+            struct_ty: MlirTy::Struct(fields.clone()),
+            field_tys: fields,
             field_pointee: vec![None; 5],
             field_agg: vec![None; 5],
             variant_payloads: vec![],
+            null_variant: None,
         }
     }
 
@@ -3660,7 +3685,10 @@ mod tests {
         context
             .aggs
             .insert(gid, fields_with_empty_values_and_padding());
-        let types = [ptr_gid(), scalar_gid(&ElementType::I64)];
+        let types = [
+            ptr_gid(),
+            crate::hir::flatten::scalar_gid(&ElementType::I64),
+        ];
         let mut code = vec![HirInstruction::new(
             Opcode::Load,
             Register(0),
@@ -3930,6 +3958,7 @@ mod tests {
                 })
                 .collect(),
             variant_payloads: vec![],
+            null_variant: None,
         };
         (registry, layout)
     }
@@ -3965,7 +3994,7 @@ mod tests {
             "field_offset" => layout.fields[1].layout.offset += 8,
             "field_size" => layout.fields[1].layout.size += 8,
             "field_kind" => layout.fields[0].layout.ty = crate::layout::FieldTy::Opaque,
-            "llvm_type" => layout.fields[1].mlir_type = "i64".into(),
+            "llvm_type" => layout.fields[1].mlir_type = MlirTy::Scalar(ScalarTy::Int(64)),
             "missing_aggregate" => layout.fields[2].aggregate_id = None,
             "different_aggregate" => layout.fields[2].aggregate_id = Some(layout.type_id),
             "unexpected_aggregate" => layout.fields[0].aggregate_id = Some(layout.type_id),
@@ -4162,7 +4191,7 @@ mod tests {
                 layout.size_bytes = 24;
                 layout.fields[1].layout.size = 8;
                 layout.fields[1].layout.ty = crate::layout::FieldTy::Opaque;
-                layout.fields[1].mlir_type = "!llvm.ptr".into();
+                layout.fields[1].mlir_type = MlirTy::Ptr;
                 layout.fields[2].layout.offset = 16;
             },
         );
@@ -4366,11 +4395,12 @@ mod tests {
             align_bytes: 4,
             fields: vec![crate::layout::GeneratedFieldLayout {
                 layout: def.fields[0].clone(),
-                mlir_type: "i32".into(),
+                mlir_type: MlirTy::Scalar(ScalarTy::Int(32)),
                 aggregate_id: None,
                 pointer_target_id: None,
             }],
             variant_payloads: vec![],
+            null_variant: None,
         };
         let mut ctx = EmitCtx::from_registry(&registry, crate::config::Schedule::Sequential);
         // Model a nominal layout that becomes complete only during function lowering.
@@ -4780,7 +4810,7 @@ mod tests {
     #[test]
     fn emits_verifiable_affine_for_loop() {
         // A signed range that nothing leaves is an `affine.for`. The bound `n` is cast to `index`
-        // before the loop, and the loop variable is cast back to `i32`.
+        // before the loop, and the loop variable becomes an i32 without signed overflow.
         let mlir = emit_and_verify(
             "fn sum(n: i32) -> i32 { let mut s = 0; for i in 0..n { s = s + i; } return s; }",
         );
@@ -4789,7 +4819,7 @@ mod tests {
             "{mlir}"
         );
         assert!(mlir.contains("affine.for "), "{mlir}");
-        assert!(mlir.contains(" : index to i32"), "{mlir}");
+        assert!(mlir.contains("overflow<nsw> : i64 to i32"), "{mlir}");
         assert!(!mlir.contains("cf.cond_br "), "{mlir}");
         assert!(!mlir.contains("scf.execute_region"), "{mlir}");
     }

@@ -1,0 +1,42 @@
+//===- u256_in_consts_struct_fields_and_vectors.vx - Vx Compiler ---*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `u256` is 32 bytes, aligned to 16 bytes as LLVM aligns it. So `Account` is 48 bytes. The
+// default code generator used to give `sizeof<i128>()` as 8, and a `const` of type `u128` above
+// the largest `i128` was an error.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+
+import std::vec;
+
+const ALL_ONES : u256 = 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff;
+const TOP_BIT_AND_ONE : u128 = 0x80000000000000000000000000000001;
+const SMALLEST : i256 = -57896044618658097711785492504343953926634992332820282019728792003956564819968;
+
+struct Account {
+  flags : u8,
+  balance : u256,
+}
+
+fn main() -> i32 {
+  // CHECK: {{^}}32 16 48{{$}}
+  println!("{} {} {}", sizeof<u256>(), sizeof<i128>(), sizeof<Account>());
+  // CHECK-NEXT: {{^}}170141183460469231731687303715884105729 -57896044618658097711785492504343953926634992332820282019728792003956564819968{{$}}
+  println!("{} {}", TOP_BIT_AND_ONE, SMALLEST);
+  let account = Account {
+    flags : 1u8, balance : ALL_ONES
+  };
+  // CHECK-NEXT: {{^}}1 115792089237316195423570985008687907853269984665640564039457584007913129639935{{$}}
+  println!("{} {}", account.flags, account.balance);
+  let mut balances = Vec<u256>::new();
+  balances.push(account.balance);
+  balances.push(5u256);
+  // CHECK-NEXT: {{^}}115792089237316195423570985008687907853269984665640564039457584007913129639935 5 2{{$}}
+  println!("{} {} {}", balances.get(0), balances.get(1), balances.len());
+  return 0;
+}

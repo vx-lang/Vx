@@ -141,6 +141,56 @@ impl Stdin {
     }
     return Result<u64, StdioError>::Ok(done);
   }
+
+  /// Read until the input ends, add the bytes to the end of `buffer`, and give how many there
+  /// were. Each read goes straight into the free room of `buffer`, so nothing is copied. After
+  /// an error, `buffer` keeps the bytes that arrived before it.
+  pub fn read_to_end(self : &mut Stdin, buffer : &mut Vec<u8>) -> Result<u64, StdioError> {
+    let start = buffer.len();
+    loop {
+      // Room for at least 64 KiB. When the buffer grows, its capacity at least doubles.
+      if buffer.capacity() - buffer.len() < 65536 {
+        buffer.reserve(65536);
+      }
+      let room = buffer.capacity() - buffer.len();
+      match self.read_append(buffer, room) {
+        Result<u64, StdioError>::Ok(count) => {
+          if count == 0 {
+            break;
+          }
+        },
+        Result<u64, StdioError>::Err(e) => {
+          return Result<u64, StdioError>::Err(e);
+        }
+      }
+    }
+    return Result<u64, StdioError>::Ok((buffer.len() - start) as u64);
+  }
+
+  /// Read at most `max` bytes, add them to the end of `buffer`, and give how many there were. 0
+  /// means that the input ended. A short read is normal. The read goes straight into the free
+  /// room of `buffer`, so nothing is copied. When `buffer` has less room than `max`, it grows
+  /// first, and its capacity then at least doubles. `max` must be at least 1.
+  pub fn read_append(self : &mut Stdin, buffer : &mut Vec<u8>, max : i32) -> Result<u64, StdioError> {
+    if max < 1 {
+      panic("Stdin::read_append: max must be at least 1");
+    }
+    if buffer.capacity() - buffer.len() < max {
+      buffer.reserve(max);
+    }
+    let len = buffer.len();
+    let mut count : u64 = 0;
+    let status = unsafe {
+      vx_stdin_read_some(add_mut(buffer.as_mut_ptr(), len as usize), max as u64,
+      (&mut count) as *mut u64)
+    };
+    if status != 0 {
+      return Result<u64, StdioError>::Err(stdio_error(status));
+    }
+    // The read wrote `count` bytes after the first `len`.
+    unsafe { buffer.set_len(len + count as i32); }
+    return Result<u64, StdioError>::Ok(count);
+  }
 }
 
 impl Stdout {

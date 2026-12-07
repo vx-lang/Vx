@@ -34,6 +34,25 @@ extern {
   pkg fn vx_net_lookup_host(host : *const i8, out : *mut u8, cap : u64, count : *mut u64) -> i32;
   /// The Rust core behind `TcpStream::connect_c_str`.
   pub fn vx_tcp_stream_connect(c_addr : *const i8, out : *mut *mut i8) -> i32;
+  /// The Rust core behind `TcpStream::connect_from`. After a failed bind, it gives -7 and
+  /// writes the error number of the system to `bind_errno`.
+  pkg fn vx_tcp_stream_connect_from(c_addr : *const i8, c_local : *const i8, out : *mut *mut i8,
+  bind_errno : *mut i32) -> i32;
+  /// The Rust core behind `TcpStream::try_connect` and `try_connect_from`. A null `c_local` is
+  /// a connect from no chosen address. After a failure, it writes the local address of the
+  /// socket into `local_out` and its length to `local_len`, as `vx_tcp_stream_local_addr` does.
+  /// The length is 0 when the socket had no local address.
+  pkg fn vx_tcp_stream_try_connect(c_addr : *const i8, c_local : *const i8, out : *mut *mut i8,
+  bind_errno : *mut i32, local_out : *mut u8, cap : u64, local_len : *mut u64) -> i32;
+  /// The Rust core behind `TcpStream::try_connect_on`. As `vx_tcp_stream_try_connect`, with the
+  /// socket bound to the network device `c_device` first. A failed device bind gives -8.
+  pkg fn vx_tcp_stream_try_connect_on(c_addr : *const i8, c_device : *const i8,
+  c_local : *const i8, out : *mut *mut i8, bind_errno : *mut i32, local_out : *mut u8, cap : u64,
+  local_len : *mut u64) -> i32;
+  /// The Rust core behind `TcpStream::local_addr` and `TcpStream::peer_addr`. Each writes the
+  /// address as text into `out` and its length to `len`.
+  pkg fn vx_tcp_stream_local_addr(ptr : *mut i8, out : *mut u8, cap : u64, len : *mut u64) -> i32;
+  pkg fn vx_tcp_stream_peer_addr(ptr : *mut i8, out : *mut u8, cap : u64, len : *mut u64) -> i32;
   /// The Rust core behind `TcpStream::read_raw`.
   pub fn vx_tcp_stream_read(ptr : *mut i8, buffer : *mut u8, len : u64, out : *mut u64) -> i32;
   /// The Rust core behind `TcpStream::write_raw`.
@@ -103,6 +122,13 @@ enum NetError {
   Closed,
   // Another socket uses the address already.
   InUse,
+  // `connect_from` could not bind the socket to its local address, with the error number of
+  // the system. For example, no interface of the machine has the address, or another socket
+  // uses the port.
+  CannotBind(i32),
+  // `try_connect_on` could not bind the socket to its network device, with the error number of
+  // the system. For example, the machine has no device of that name.
+  CannotBindDevice(i32),
   // Another failure, with the error number of the system, or 0 when it gave none.
   Os(i32),
 }
@@ -125,6 +151,12 @@ pub fn net_error(status : i32) -> NetError {
   }
   if status == -5 {
     return NetError::InUse;
+  }
+  if status == -7 {
+    return NetError::CannotBind(0);
+  }
+  if status == -8 {
+    return NetError::CannotBindDevice(0);
   }
   if status < 0 {
     return NetError::Os(0);
@@ -214,6 +246,102 @@ pub fn lookup(_network : &Network, host : &String) -> Result<Vec<IpAddress>, Net
     at = at + 1 + len;
   }
   return Result<Vec<IpAddress>, NetError>::Ok(addresses);
+}
+
+/// The most bytes of a socket address as text, such as `[::1]:80`.
+const ADDRESS_LIMIT : i32 = 64;
+
+/// The local address of the socket at `ptr`, or the address of its peer when `peer` is set.
+fn socket_address(ptr : *mut i8, peer : bool) -> Result<String, NetError> {
+  let buffer = unsafe { Vec<u8>::zeroed(ADDRESS_LIMIT) };
+  let mut len : u64 = 0;
+  let mut status = 0;
+  if peer {
+    status = unsafe {
+      vx_tcp_stream_peer_addr(ptr, buffer.as_mut_ptr(), ADDRESS_LIMIT as u64, (&mut len) as *mut u64)
+    };
+  } else {
+    status = unsafe {
+      vx_tcp_stream_local_addr(ptr, buffer.as_mut_ptr(), ADDRESS_LIMIT as u64, (&mut len) as *mut u64)
+    };
+  }
+  if status != 0 {
+    return Result<String, NetError>::Err(net_error(status));
+  }
+  let mut text = Vec<u8>::new();
+  for i in 0..len as i32 {
+    text.push(buffer.get(i));
+  }
+  return Result<String, NetError>::Ok(String::from_utf8(&text).unwrap());
+}
+
+/// Why a connect did not work, and the local address that the system gave the socket for it.
+struct ConnectFailure {
+  error : NetError,
+  // The local address, written as `TcpStream::local_addr` writes it, such as `127.0.0.1:43210`.
+  // It is empty when the connect failed before the socket had an address, for example at a
+  // failed bind.
+  local : String,
+}
+
+/// The text of the first `len` bytes of `buffer`.
+fn text_of(buffer : &Vec<u8>, len : u64) -> String {
+  let mut text = Vec<u8>::new();
+  for i in 0..len as i32 {
+    text.push(buffer.get(i));
+  }
+  return String::from_utf8(&text).unwrap();
+}
+
+/// A connect to `c_addr`, from `c_local` when it is not null, on the network device `c_device`
+/// when it is not null, for `TcpStream::try_connect`, `try_connect_from` and `try_connect_on`.
+///
+/// Unsafe because nothing checks that `c_addr`, `c_device` and `c_local` point at NUL-terminated
+/// strings.
+unsafe fn try_connect_c_str(c_addr : *const i8, c_device : *const i8, c_local : *const i8)
+-> Result<TcpStream, ConnectFailure> {
+  let mut ptr : *mut i8 = unsafe { 0 as *mut i8 };
+  let mut bind_errno : i32 = 0;
+  let buffer = unsafe { Vec<u8>::zeroed(ADDRESS_LIMIT) };
+  let mut len : u64 = 0;
+  let mut status : i32 = 0;
+  if is_null(c_device) {
+    status = unsafe {
+      vx_tcp_stream_try_connect(c_addr, c_local, (&mut ptr) as *mut *mut i8,
+      (&mut bind_errno) as *mut i32, buffer.as_mut_ptr(), ADDRESS_LIMIT as u64,
+      (&mut len) as *mut u64)
+    };
+  } else {
+    status = unsafe {
+      vx_tcp_stream_try_connect_on(c_addr, c_device, c_local, (&mut ptr) as *mut *mut i8,
+      (&mut bind_errno) as *mut i32, buffer.as_mut_ptr(), ADDRESS_LIMIT as u64,
+      (&mut len) as *mut u64)
+    };
+  }
+  if status == 0 {
+    return Result<TcpStream, ConnectFailure>::Ok(TcpStream {
+      ptr : ptr
+    });
+  }
+  let mut error = net_error(status);
+  if status == -7 {
+    error = NetError::CannotBind(bind_errno);
+  }
+  if status == -8 {
+    error = NetError::CannotBindDevice(bind_errno);
+  }
+  return Result<TcpStream, ConnectFailure>::Err(ConnectFailure {
+    error : error,
+    local : text_of(&buffer, len)
+  });
+}
+
+/// The `ConnectFailure` of an address that is not right, before any socket.
+fn failure_before_a_socket(error : NetError) -> Result<TcpStream, ConnectFailure> {
+  return Result<TcpStream, ConnectFailure>::Err(ConnectFailure {
+    error : error,
+    local : String::new()
+  });
 }
 
 /// A connected TCP socket, held by the Rust core behind an opaque pointer.
@@ -317,6 +445,118 @@ impl TcpStream {
   pub fn connect(_network : &Network, addr : &String) -> Result<TcpStream, NetError> {
     let c_addr = CAddress::of(addr)?;
     return unsafe { TcpStream::connect_c_str(c_addr.ptr) };
+  }
+
+  /// Connect to `addr` as `connect` does, from the local address `local`, written as `ip:port`.
+  /// Port 0 lets the system choose the port. A failed bind gives `CannotBind`, and so does an
+  /// `addr` with no address of the family of `local`, IPv4 or IPv6.
+  pub fn connect_from(_network : &Network, addr : &String, local : &String)
+  -> Result<TcpStream, NetError> {
+    let c_addr = CAddress::of(addr)?;
+    let c_local = CAddress::of(local)?;
+    let mut ptr : *mut i8 = unsafe { 0 as *mut i8 };
+    let mut bind_errno : i32 = 0;
+    let status = unsafe {
+      vx_tcp_stream_connect_from(c_addr.ptr, c_local.ptr, (&mut ptr) as *mut *mut i8,
+      (&mut bind_errno) as *mut i32)
+    };
+    if status == -7 {
+      return Result<TcpStream, NetError>::Err(NetError::CannotBind(bind_errno));
+    }
+    if status != 0 {
+      return Result<TcpStream, NetError>::Err(net_error(status));
+    }
+    return Result<TcpStream, NetError>::Ok(TcpStream {
+      ptr : ptr
+    });
+  }
+
+  /// Connect to `addr` as `connect` does. A failure also gives the local address that the
+  /// system gave the socket, which curl's `-v` prints. When `addr` names a host with several
+  /// addresses, it is the local address of the last try.
+  pub fn try_connect(_network : &Network, addr : &String) -> Result<TcpStream, ConnectFailure> {
+    match CAddress::of(addr) {
+      Result::Ok(c_addr) => {
+        return unsafe {
+          try_connect_c_str(c_addr.ptr, 0 as *const i8, 0 as *const i8)
+        };
+      }
+      Result::Err(e) => {
+        return failure_before_a_socket(e);
+      }
+    }
+  }
+
+  /// Connect to `addr` from `local` as `connect_from` does. A failure gives the local address
+  /// as `try_connect` does.
+  pub fn try_connect_from(_network : &Network, addr : &String, local : &String)
+  -> Result<TcpStream, ConnectFailure> {
+    match CAddress::of(addr) {
+      Result::Ok(c_addr) => {
+        match CAddress::of(local) {
+          Result::Ok(c_local) => {
+            return unsafe {
+              try_connect_c_str(c_addr.ptr, 0 as *const i8, c_local.ptr)
+            };
+          }
+          Result::Err(e) => {
+            return failure_before_a_socket(e);
+          }
+        }
+      }
+      Result::Err(e) => {
+        return failure_before_a_socket(e);
+      }
+    }
+  }
+
+  /// Connect to `addr` from `local` as `try_connect_from` does, or as `try_connect` does when
+  /// `local` is empty. Each socket is bound to the network device `device`, such as `eth0`,
+  /// before its connect, as curl's `--interface eth0` does. A failed device bind gives
+  /// `CannotBindDevice` at once, before any connect.
+  pub fn try_connect_on(_network : &Network, addr : &String, device : &String, local : &String)
+  -> Result<TcpStream, ConnectFailure> {
+    let c_addr = match CAddress::of(addr) {
+      Result::Ok(c) => {
+        c
+      }
+      Result::Err(e) => {
+        return failure_before_a_socket(e);
+      }
+    };
+    let c_device = match CAddress::of(device) {
+      Result::Ok(c) => {
+        c
+      }
+      Result::Err(e) => {
+        return failure_before_a_socket(e);
+      }
+    };
+    if local.len() == 0 {
+      return unsafe {
+        try_connect_c_str(c_addr.ptr, c_device.ptr, 0 as *const i8)
+      };
+    }
+    match CAddress::of(local) {
+      Result::Ok(c_local) => {
+        return unsafe {
+          try_connect_c_str(c_addr.ptr, c_device.ptr, c_local.ptr)
+        };
+      }
+      Result::Err(e) => {
+        return failure_before_a_socket(e);
+      }
+    }
+  }
+
+  /// The local address of the stream, such as `127.0.0.1:43210` or `[::1]:43210`.
+  pub fn local_addr(self : &TcpStream) -> Result<String, NetError> {
+    return socket_address(self.ptr, false);
+  }
+
+  /// The address of the peer of the stream, written as `local_addr` writes it.
+  pub fn peer_addr(self : &TcpStream) -> Result<String, NetError> {
+    return socket_address(self.ptr, true);
   }
 
   /// Read up to `buffer.len()` bytes into `buffer` and give how many arrived. 0 means that the

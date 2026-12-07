@@ -1394,11 +1394,7 @@ impl<'a> TypeChecker<'a> {
         if !self.fact_change_frames.is_empty() {
             return None;
         }
-        let old = Expr::Identifier(IdentifierExpr {
-            name: format!("$old_{}", self.old_values.len()).into(),
-            span: Span::default(),
-        });
-        self.old_values.push(int.clone());
+        let old = self.old_values.new_name(int, place);
         let x = id.name.as_ref();
         let names = std::collections::HashMap::from([(id.name.clone(), old)]);
         // Only a fact that names `x` changes, so a long run of assignments does not copy every
@@ -1436,11 +1432,7 @@ impl<'a> TypeChecker<'a> {
         {
             return None;
         }
-        let old = Expr::Identifier(IdentifierExpr {
-            name: format!("$old_{}", self.old_values.len()).into(),
-            span: Span::default(),
-        });
-        self.old_values.push(int.clone());
+        let old = self.old_values.new_name(int, place);
         for c in self.consteval.constraints.iter_mut() {
             if expr_mentions(c, root.as_ref()) {
                 *c = substitute_field(c, &root, &path, &old);
@@ -1712,7 +1704,7 @@ pub(crate) fn no_fact() -> Expr {
 /// neutralizes rather than preserves.
 /// `c.a.n` as the variable `c` and the fields `[a, n]`, and `c` as `c` and no fields. `None` for
 /// any other place.
-fn field_path(e: &Expr) -> Option<(crate::symbol::Symbol, Vec<crate::symbol::Symbol>)> {
+pub(crate) fn field_path(e: &Expr) -> Option<(crate::symbol::Symbol, Vec<crate::symbol::Symbol>)> {
     match e {
         Expr::Identifier(id) => Some((id.name.clone(), Vec::new())),
         Expr::MemberAccess(m) => {
@@ -1725,7 +1717,7 @@ fn field_path(e: &Expr) -> Option<(crate::symbol::Symbol, Vec<crate::symbol::Sym
 }
 
 /// `e` with `with` in place of each read of the field `path` of `root`.
-fn substitute_field(
+pub(crate) fn substitute_field(
     e: &Expr,
     root: &crate::symbol::Symbol,
     path: &[crate::symbol::Symbol],

@@ -1,0 +1,37 @@
+//===- std_alloc_alloc_zeroed_gives_zero_bytes.vx - Vx Compiler ---------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `alloc_zeroed` from `std::alloc` gives a block with each byte set to 0. A new block from the C
+// heap is often zero already. So the test first takes a block of the same size, fills it with
+// 0xFF bytes, and frees it. The next block likely reuses that memory, so a missing fill shows.
+// The test then counts the zero bytes, writes to the block, and frees it with `dealloc`.
+import core::ptr;
+import std::alloc;
+
+fn main() -> i32 {
+  let dirty : *mut i8 = alloc(64, 16);
+  unsafe { write_bytes(dirty, 255u8, 64usize); }
+  unsafe { dealloc(dirty, 16) };
+  let p : *mut u8 = alloc_zeroed(64, 16);
+  let mut zeros : i32 = 0;
+  let mut i : i64 = 0;
+  while i < 64 {
+    if (unsafe { p[i] }) as i32 == 0 {
+      zeros = zeros + 1;
+    }
+    i = i + 1;
+  }
+  print(zeros);
+  print!(" ");
+  unsafe { p[5] = 9u8; }
+  print((unsafe { p[5] }) as i32);
+  let p_i8 : *mut i8 = p;
+  unsafe { dealloc(p_i8, 16) };
+  return 0;
+}
+
+// EXPECT: 64 9

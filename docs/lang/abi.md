@@ -51,9 +51,20 @@ A Vx type maps to its natural C counterpart:
 | `*const T`, `*mut T` | pointer, GP register |
 | `*mut T in Memory::X` | the same pointer; the placement is erased at the C boundary |
 | `Tensor`, memref-backed values | passed as an MLIR memref descriptor (see §3) |
+| a struct, by value | as the C compiler passes the same C struct (see below) |
+
+A struct argument or result of an `extern` function goes where a C compiler puts the same C
+struct. This holds for a C function that Vx calls and for an `extern fn` that C calls. It also
+holds for an `extern fn` of a library that a program links through its `.vxlib`. The pass
+`vx-c-abi` (`src/dialect/CAbi.cpp`) does this for x86-64 (System V) and AArch64 (AAPCS64). A
+struct of more than 16 bytes goes in memory. A smaller struct goes in one or two registers. On
+another target, a struct by value in an `extern` signature is an error.
 
 Because Vx follows the platform convention, calling a C library function or
 being called from C requires no shims as long as the declared signature matches.
+
+A program gets each `extern fn` of a library that it imports, through its `.vxlib` or from
+source. It also gets one that no Vx function calls, because C code in the program can call it.
 
 A tensor cannot appear in an `extern` signature (E3022): its descriptor expands to
 seven C arguments no C source writes. A C library that takes a device buffer takes
@@ -354,6 +365,11 @@ CUDA backend (`runtime/cuda_dispatch.cpp`). These rules hold for such a call:
 - **Context.** Vx uses the primary context of each GPU, the one that the CUDA runtime API uses.
   Make it current (`cuDevicePrimaryCtxRetain`, then `cuCtxSetCurrent`) and allocate in it. Vx
   stops the program with a message when it finds another context current.
+- **GPU.** The first use of a GPU topology of a machine file (`arch: nvptx64`) in a process
+  chooses its GPU: the GPU whose context is current on the calling thread, or GPU 0 when no
+  context is current. Every later spawn and allocation on that topology uses the same GPU, on
+  every thread. So make the context of GPU r current before the first call to Vx.
+  `Topology::GPU[k]` always runs on GPU k.
 - **Stream.** By default, each Vx launch and copy goes on the legacy default stream, and a
   launch does not wait for the GPU (#25). Work of the host program on the legacy default stream,
   on the per-thread default stream, or on a blocking stream is ordered with Vx's. Work on a
@@ -388,7 +404,8 @@ CUDA backend (`runtime/cuda_dispatch.cpp`). These rules hold for such a call:
 ### 3.7 Collectives across GPUs
 
 A job runs one process per GPU, for example with `CUDA_VISIBLE_DEVICES=<rank>`. Each process
-is one rank. The dispatch library has these C functions (`runtime/vx_collective.h`):
+is one rank. When every process sees all the GPUs, rank r makes the primary context of GPU r
+current before its first call to Vx (§3.6). The dispatch library has these C functions (`runtime/vx_collective.h`):
 
 | Function | What it does |
 |---|---|

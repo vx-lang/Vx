@@ -85,10 +85,52 @@ pub(crate) struct Deadline {
     at: i64,
     /// A `drop`, not a call of `within`.
     drop: bool,
+    /// The time limit of a `drop`, in nanoseconds.
+    limit: i64,
+    /// How many `drop`s inside this one share its scope, because a scope of their own would
+    /// change nothing.
+    inner_drops: u32,
 }
 
 /// The scopes with a deadline that this task runs in, innermost last.
 pub(crate) type PutAside = Vec<Deadline>;
+
+/// The cancel state of the code that this thread runs, but for the scope in `OUTER_DROP`.
+struct Marks {
+    /// The mark of the innermost block whose task or code this thread runs.
+    current: Option<Arc<CancelMark>>,
+    put_aside: PutAside,
+}
+
+/// The scope of the outermost `drop` on a thread whose `Marks` has no mark and no scope, which is
+/// the common case. Here, the drop needs no `Vec`, and the drops in it that share its scope
+/// need only a count. `marks` moves the scope into `Marks` before another call reads or changes
+/// them.
+struct OuterDrop {
+    /// `Marks` has no mark and no scope.
+    plain: Cell<bool>,
+    /// The number of drops in the scope here, with the outermost. 0 when it has no scope.
+    drops: Cell<u32>,
+    /// The `coarse_reading` at the start of the outermost drop.
+    start: Cell<i64>,
+    limit: Cell<i64>,
+}
+
+impl Marks {
+    /// Starts a scope with a deadline `limit_ns` after `now`. It keeps the deadline of the scope
+    /// around it when that is earlier.
+    fn push(&mut self, mark: Option<Arc<CancelMark>>, now: i64, limit_ns: i64, drop: bool) {
+        let at = now.saturating_add(limit_ns);
+        let at = self.put_aside.last().map_or(at, |outer| outer.at.min(at));
+        self.put_aside.push(Deadline {
+            mark,
+            at,
+            drop,
+            limit: limit_ns,
+            inner_drops: 0,
+        });
+    }
+}
 
 /// Where the task that runs now started: one line for its `spawn`, and then one line for the
 /// `spawn` of each task around it. An abort in a task prints it (F9).
@@ -102,9 +144,55 @@ thread_local! {
     static SITE_BYTES: Cell<(*const u8, usize)> = const { Cell::new((std::ptr::null(), 0)) };
     /// How many times `vx_cancelled` gave 1 to the task that this thread runs.
     static CANCELS: Cell<u32> = const { Cell::new(0) };
-    /// The mark of the innermost block whose task or code this thread runs.
-    static CURRENT: RefCell<Option<Arc<CancelMark>>> = const { RefCell::new(None) };
-    static PUT_ASIDE: RefCell<PutAside> = const { RefCell::new(Vec::new()) };
+    /// Only `marks` reads and changes it.
+    static MARKS: RefCell<Marks> = const {
+        RefCell::new(Marks {
+            current: None,
+            put_aside: Vec::new(),
+        })
+    };
+    /// It has no destructor, so a read of it is cheaper than a read of `MARKS`.
+    static OUTER_DROP: OuterDrop = const {
+        OuterDrop {
+            plain: Cell::new(true),
+            drops: Cell::new(0),
+            start: Cell::new(0),
+            limit: Cell::new(0),
+        }
+    };
+}
+
+/// Runs `f` on the cancel state of this thread, after it moves the scope of `OUTER_DROP` into it.
+fn marks<R>(f: impl FnOnce(&mut Marks) -> R) -> R {
+    OUTER_DROP.with(|outer| {
+        MARKS.with(|m| {
+            let mut m = m.borrow_mut();
+            let drops = outer.drops.replace(0);
+            if drops > 0 {
+                let limit = outer.limit.get();
+                m.put_aside.push(Deadline {
+                    mark: None,
+                    at: drop_start_ns(outer.start.get()).saturating_add(limit),
+                    drop: true,
+                    limit,
+                    inner_drops: drops - 1,
+                });
+            }
+            let result = f(&mut m);
+            let plain = m.current.is_none() && m.put_aside.is_empty();
+            outer.plain.set(plain);
+            result
+        })
+    })
+}
+
+/// The mark of the innermost block whose task or code this thread runs.
+fn current_mark() -> Option<Arc<CancelMark>> {
+    marks(|m| m.current.clone())
+}
+
+fn set_current_mark(mark: Option<Arc<CancelMark>>) {
+    marks(|m| m.current = mark);
 }
 
 /// `VX_DROP_WAIT_SECONDS`, in nanoseconds: a cap on the time limit of each `drop`, for tests and
@@ -133,7 +221,7 @@ fn seconds_to_ns(seconds: f64) -> i64 {
 /// The earliest deadline of the `drop`s and the calls of `within` that this thread runs in, if it
 /// runs in one. After it, each wait that can be cancelled gives up, as in a cancelled block.
 pub(crate) fn drop_deadline() -> Option<i64> {
-    PUT_ASIDE.with(|p| p.borrow().last().map(|d| d.at))
+    marks(|m| m.put_aside.last().map(|d| d.at))
 }
 
 /// The deadlines that a new task starts with: the earliest deadline of the code that spawns it.
@@ -144,17 +232,20 @@ pub(crate) fn deadlines_for_a_task() -> PutAside {
         mark: None,
         at,
         drop: false,
+        limit: 0,
+        inner_drops: 0,
     })
     .into_iter()
     .collect()
 }
 
-/// Starts a scope with a deadline `limit_ns` from now. It keeps the deadline of the scope
-/// around it when that is earlier.
-fn push_deadline(mark: Option<Arc<CancelMark>>, limit_ns: i64, drop: bool) {
-    let at = crate::ffi::wait::vx_clock_ns().saturating_add(limit_ns);
-    let at = drop_deadline().map_or(at, |outer| outer.min(at));
-    PUT_ASIDE.with(|p| p.borrow_mut().push(Deadline { mark, at, drop }));
+/// The start of a `drop`'s scope, from the `coarse_reading` at its start. A drop reads the coarse
+/// clock, because each drop of a value with a `Drop` impl starts a scope, and the precise clock
+/// costs more. The start adds the most that the coarse clock can be behind. So a deadline is never
+/// earlier than its limit from the start, and at most a few milliseconds later.
+fn drop_start_ns(reading: i64) -> i64 {
+    let lag = crate::ffi::wait::clock::coarse_lag_ns();
+    crate::ffi::wait::coarse_clock_ns_of(reading).saturating_add(lag)
 }
 
 /// Before a `drop`: this thread runs with no mark until `vx_cancel_on`, so no wait gives
@@ -164,21 +255,63 @@ fn push_deadline(mark: Option<Arc<CancelMark>>, limit_ns: i64, drop: bool) {
 /// with no parent.
 #[no_mangle]
 pub extern "C" fn vx_cancel_off(limit_ns: i64) {
-    let mark = CURRENT.with(|c| c.borrow_mut().take());
     let limit_ns = limit_ns.max(0);
     let limit_ns = drop_wait_cap_ns().map_or(limit_ns, |cap| cap.min(limit_ns));
-    push_deadline(mark, limit_ns, true);
+    let in_outer_drop = OUTER_DROP.with(|outer| {
+        if !outer.plain.get() {
+            return false;
+        }
+        let drops = outer.drops.get();
+        if drops == 0 {
+            outer.start.set(crate::ffi::wait::coarse_reading());
+            outer.limit.set(limit_ns);
+        } else if limit_ns < outer.limit.get() {
+            return false;
+        }
+        outer.drops.set(drops + 1);
+        true
+    });
+    if in_outer_drop {
+        return;
+    }
+    marks(|m| {
+        // In a `drop` with no mark current, a `drop` whose limit is not shorter gets the same
+        // deadline and no mark. So it shares that scope, with no clock read. A tree drops this way.
+        if m.current.is_none() {
+            let top = m.put_aside.last_mut();
+            if let Some(top) = top.filter(|top| top.drop && limit_ns >= top.limit) {
+                top.inner_drops += 1;
+                return;
+            }
+        }
+        let mark = m.current.take();
+        let start = drop_start_ns(crate::ffi::wait::coarse_reading());
+        m.push(mark, start, limit_ns, true);
+    });
 }
 
 /// After a `drop`: the mark that `vx_cancel_off` put aside comes back.
 #[no_mangle]
 pub extern "C" fn vx_cancel_on() {
-    let scope = PUT_ASIDE.with(|p| p.borrow_mut().pop());
-    let scope = scope.expect("vx_cancel_on comes after vx_cancel_off");
-    assert!(scope.drop, "a call of `within` in a drop did not end");
-    CURRENT.with(|c| {
-        assert!(c.borrow().is_none(), "a tasks block in a drop did not end");
-        *c.borrow_mut() = scope.mark;
+    let in_outer_drop = OUTER_DROP.with(|outer| {
+        let drops = outer.drops.get();
+        outer.drops.set(drops.saturating_sub(1));
+        drops > 0
+    });
+    if in_outer_drop {
+        return;
+    }
+    marks(|m| {
+        assert!(m.current.is_none(), "a tasks block in a drop did not end");
+        let top = m.put_aside.last_mut();
+        let top = top.expect("vx_cancel_on comes after vx_cancel_off");
+        assert!(top.drop, "a call of `within` in a drop did not end");
+        if top.inner_drops > 0 {
+            top.inner_drops -= 1;
+            return;
+        }
+        let scope = m.put_aside.pop().expect("the scope of the drop is there");
+        m.current = scope.mark;
     });
 }
 
@@ -188,13 +321,14 @@ pub extern "C" fn vx_cancel_on() {
 /// shorten it.
 #[no_mangle]
 pub extern "C" fn vx_within_start(limit_ns: i64) {
-    push_deadline(None, limit_ns.max(0), false);
+    let now = crate::ffi::wait::vx_clock_ns();
+    marks(|m| m.push(None, now, limit_ns.max(0), false));
 }
 
 /// The end of a call of `within`, after `body` returns.
 #[no_mangle]
 pub extern "C" fn vx_within_end() {
-    let scope = PUT_ASIDE.with(|p| p.borrow_mut().pop());
+    let scope = marks(|m| m.put_aside.pop());
     let scope = scope.expect("vx_within_end comes after vx_within_start");
     assert!(!scope.drop, "a drop in a call of `within` did not end");
 }
@@ -202,8 +336,10 @@ pub extern "C" fn vx_within_end() {
 /// Swaps the current mark and the marks put aside of this thread with these. The shared runtime
 /// gives each fiber its own.
 pub(crate) fn swap_marks(mark: &mut Option<Arc<CancelMark>>, put_aside: &mut PutAside) {
-    CURRENT.with(|c| std::mem::swap(&mut *c.borrow_mut(), mark));
-    PUT_ASIDE.with(|p| std::mem::swap(&mut *p.borrow_mut(), put_aside));
+    marks(|m| {
+        std::mem::swap(&mut m.current, mark);
+        std::mem::swap(&mut m.put_aside, put_aside);
+    });
 }
 
 /// Swaps the site of this thread with `site`. The shared runtime gives each fiber its own.
@@ -310,12 +446,12 @@ pub(crate) fn tasks_begin(sched: Option<&'static Scheduler>) -> *mut VxTaskGroup
     if let Some(sched) = sched {
         sched.take_home();
     }
-    let outer = CURRENT.with(|c| c.borrow().clone());
+    let outer = current_mark();
     let mark = Arc::new(CancelMark {
         set: AtomicBool::new(false),
         parent: outer.clone(),
     });
-    CURRENT.with(|c| *c.borrow_mut() = Some(mark.clone()));
+    set_current_mark(Some(mark.clone()));
     Box::into_raw(Box::new(VxTaskGroup {
         tasks: Vec::new(),
         sched,
@@ -342,7 +478,7 @@ pub extern "C" fn vx_cancelled() -> i32 {
 /// `file` is null or points to a C string.
 #[no_mangle]
 pub unsafe extern "C" fn vx_cancelled_at(file: *const c_char, line: i32) -> i32 {
-    let set = CURRENT.with(|c| c.borrow().as_ref().is_some_and(|m| m.is_set()));
+    let set = marks(|m| m.current.as_ref().is_some_and(|m| m.is_set()));
     if set && CANCELS.with(|n| n.replace(n.get() + 1) + 1) == CANCELS_TO_WARN {
         let wait = if file.is_null() {
             String::new()
@@ -373,7 +509,7 @@ pub(crate) fn swap_cancels(count: &mut u32) {
 /// A task or the code of a block failed: cancel its block (F3).
 #[no_mangle]
 pub extern "C" fn vx_task_failed() {
-    if let Some(mark) = CURRENT.with(|c| c.borrow().clone()) {
+    if let Some(mark) = current_mark() {
         mark.cancel();
     }
 }
@@ -429,10 +565,13 @@ pub unsafe extern "C" fn vx_task_start_at(
     let started = thread::Builder::new()
         .stack_size(TASK_STACK_BYTES)
         .spawn(move || {
+            crate::ffi::crash_report::give_this_thread_a_signal_stack();
             let task_env = task_env;
             let mut site = site;
-            CURRENT.with(|c| *c.borrow_mut() = Some(mark));
-            PUT_ASIDE.with(|p| *p.borrow_mut() = put_aside);
+            marks(|m| {
+                m.current = Some(mark);
+                m.put_aside = put_aside;
+            });
             swap_site(&mut site);
             run(task_env.0);
             lines::task_ended();
@@ -526,7 +665,7 @@ pub unsafe extern "C" fn vx_tasks_end(group: *mut VxTaskGroup) {
         libc::free(task.env as *mut libc::c_void);
     }
     let outer = group.outer.take();
-    CURRENT.with(|c| *c.borrow_mut() = outer);
+    set_current_mark(outer);
     lines::flush();
 }
 
@@ -623,6 +762,137 @@ mod tests {
             vx_task_start_at(group, record_inner, e as *mut u8, c"b.vx".as_ptr(), 20);
             vx_tasks_end(group);
         }
+    }
+
+    /// The deadline and the count of inner drops of each scope on this thread, innermost last.
+    fn scopes() -> Vec<(i64, u32)> {
+        marks(|m| m.put_aside.iter().map(|d| (d.at, d.inner_drops)).collect())
+    }
+
+    const SECOND: i64 = 1_000_000_000;
+
+    #[test]
+    fn the_deadline_of_a_drop_is_its_limit_from_now_or_a_little_later() {
+        // The coarse clock can be up to date at one drop, so the test makes many.
+        let lag = crate::ffi::wait::clock::coarse_lag_ns();
+        for _ in 0..10_000 {
+            let before = crate::ffi::wait::vx_clock_ns();
+            vx_cancel_off(SECOND);
+            let at = scopes()[0].0;
+            let after = crate::ffi::wait::vx_clock_ns();
+            vx_cancel_on();
+            assert!(at >= before + SECOND, "the deadline is before the limit");
+            assert!(at <= after + SECOND + lag, "the deadline is too late");
+        }
+    }
+
+    #[test]
+    fn a_drop_in_a_drop_with_a_limit_that_is_not_shorter_shares_its_scope() {
+        vx_cancel_off(SECOND);
+        let outer = scopes()[0].0;
+        vx_cancel_off(SECOND);
+        vx_cancel_off(5 * SECOND);
+        assert_eq!(scopes(), vec![(outer, 2)]);
+        vx_cancel_on();
+        vx_cancel_on();
+        assert_eq!(scopes(), vec![(outer, 0)]);
+        vx_cancel_on();
+        assert_eq!(scopes(), vec![]);
+    }
+
+    #[test]
+    fn a_drop_in_a_drop_with_a_shorter_limit_gets_an_earlier_deadline() {
+        vx_cancel_off(10 * SECOND);
+        vx_cancel_off(SECOND / 1000);
+        let s = scopes();
+        assert_eq!(s.len(), 2);
+        assert!(s[1].0 < s[0].0);
+        vx_cancel_on();
+        vx_cancel_on();
+        assert_eq!(scopes(), vec![]);
+    }
+
+    #[test]
+    fn a_drop_in_a_tasks_block_in_a_drop_puts_the_mark_of_the_block_aside() {
+        vx_cancel_off(SECOND);
+        let mark = Arc::new(CancelMark {
+            set: AtomicBool::new(false),
+            parent: None,
+        });
+        set_current_mark(Some(mark));
+        vx_cancel_off(SECOND);
+        assert_eq!(scopes().len(), 2);
+        assert!(current_mark().is_none());
+        vx_cancel_on();
+        assert!(current_mark().is_some());
+        set_current_mark(None);
+        vx_cancel_on();
+        assert_eq!(scopes(), vec![]);
+    }
+
+    /// The number of drops in the scope of `OUTER_DROP`, and the number of scopes in `MARKS`. It
+    /// does not move the scope of `OUTER_DROP`.
+    fn outer_drop_and_marks() -> (u32, usize) {
+        let drops = OUTER_DROP.with(|o| o.drops.get());
+        (drops, MARKS.with(|m| m.borrow().put_aside.len()))
+    }
+
+    #[test]
+    fn drops_in_the_outermost_drop_share_its_scope_with_no_scope_in_marks() {
+        vx_cancel_off(SECOND);
+        vx_cancel_off(SECOND);
+        vx_cancel_off(5 * SECOND);
+        assert_eq!(outer_drop_and_marks(), (3, 0));
+        vx_cancel_on();
+        vx_cancel_on();
+        vx_cancel_on();
+        assert_eq!(outer_drop_and_marks(), (0, 0));
+    }
+
+    #[test]
+    fn a_read_of_the_deadline_moves_the_scope_of_the_outermost_drop_into_marks() {
+        vx_cancel_off(SECOND);
+        vx_cancel_off(SECOND);
+        let at = drop_deadline().expect("the drop has a deadline");
+        assert_eq!(outer_drop_and_marks(), (0, 1));
+        assert_eq!(scopes(), vec![(at, 1)]);
+        vx_cancel_on();
+        vx_cancel_on();
+        assert_eq!(outer_drop_and_marks(), (0, 0));
+        // With no scope left, the next drop keeps its scope out of `MARKS` again.
+        vx_cancel_off(SECOND);
+        assert_eq!(outer_drop_and_marks(), (1, 0));
+        vx_cancel_on();
+    }
+
+    #[test]
+    fn a_drop_in_a_tasks_block_puts_the_mark_aside_in_marks() {
+        let mark = Arc::new(CancelMark {
+            set: AtomicBool::new(false),
+            parent: None,
+        });
+        set_current_mark(Some(mark));
+        vx_cancel_off(SECOND);
+        assert_eq!(outer_drop_and_marks(), (0, 1));
+        assert!(current_mark().is_none());
+        vx_cancel_on();
+        assert!(current_mark().is_some());
+        set_current_mark(None);
+        vx_cancel_off(SECOND);
+        assert_eq!(outer_drop_and_marks(), (1, 0));
+        vx_cancel_on();
+    }
+
+    #[test]
+    fn a_drop_in_a_call_of_within_in_a_drop_gets_its_own_scope() {
+        vx_cancel_off(SECOND);
+        vx_within_start(SECOND);
+        vx_cancel_off(SECOND);
+        assert_eq!(scopes().len(), 3);
+        vx_cancel_on();
+        vx_within_end();
+        vx_cancel_on();
+        assert_eq!(scopes(), vec![]);
     }
 
     #[test]

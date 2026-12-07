@@ -1,0 +1,21 @@
+//===- a_call_through_a_c_function_value_needs_unsafe.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A C function used as a value has an `unsafe fn` type, so a call through the value needs an
+// `unsafe` block, as a call by its name does.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+
+extern {
+  fn labs(x : i64) -> i64;
+}
+
+fn main() -> i32 {
+  let f : unsafe fn(i64) -> i64 = labs;
+  // CHECK: E5001{{.*}}'f'
+  return f(-3) as i32;
+}

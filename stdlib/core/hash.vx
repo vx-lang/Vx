@@ -148,3 +148,108 @@ impl Hasher for SipHasher13 {
     return a5.v0 ^ a5.v1 ^ a5.v2 ^ a5.v3;
   }
 }
+
+/// The 128-bit product of `a` and `b`, with its two 64-bit halves joined by `^`. Each bit of the
+/// result depends on many bits of both inputs. Vx has no 128-bit integer, so the high half comes
+/// from `arith.mului_extended`, which is one multiply instruction on x86-64 and AArch64.
+pub fn folded_multiply(a : u64, b : u64) -> u64 {
+  let high : u64 = mlir!( inputs : (%a = a : i64, %b = b : i64), returns : u64, dialects : ["arith"]) {
+    %lo, %hi = arith.mului_extended %a, %b : i64
+    macro.yield %hi : i64
+  };
+  return a.wrapping_mul(b) ^ high;
+}
+
+/// A fast hasher with two secret seeds, in the way of Rust's foldhash. It mixes each 8 bytes into
+/// its state with one `folded_multiply` by a seed. A program that does not know the seeds cannot
+/// make many keys with the same hash. `std::hash_map` gives each map two random seeds.
+///
+/// The last full 8 bytes wait, and `finish` mixes them with the bytes after them in one multiply.
+/// So a `u64` key costs one multiply. Writing a `u64` gives the same hash as writing its 8 bytes,
+/// lowest first.
+struct FoldHasher {
+  acc : u64,
+  fold : u64,
+  // The last full 8 bytes, which are not mixed in yet, and whether there are any.
+  word : u64,
+  has_word : bool,
+  // The bytes after `word`, lowest first, and how many there are.
+  buf : u64,
+  nbuf : u64,
+  // How many bytes were written, offset by 248 so 8 bytes wraps the low byte to 0.
+  count : u64,
+}
+
+impl FoldHasher {
+  pub fn with_seeds(seed0 : u64, seed1 : u64) -> FoldHasher {
+    return FoldHasher {
+      acc : seed0, fold : seed1, word : 0u64, has_word : false, buf : 0u64, nbuf : 0u64,
+      count : 248u64
+    };
+  }
+
+  // Mixes in the word that waits, if there is one, and makes `w` the word that waits.
+  fn take_word(self : &mut FoldHasher, w : u64) -> void {
+    if self.has_word {
+      self.acc = folded_multiply(self.acc ^ self.word, self.fold);
+    }
+    self.word = w;
+    self.has_word = true;
+  }
+}
+
+impl Hasher for FoldHasher {
+  fn write_u8(self : &mut FoldHasher, b : u8) -> i32 {
+    self.buf = self.buf | ((b as u64) << (self.nbuf * 8u64));
+    self.nbuf = self.nbuf + 1u64;
+    self.count = self.count + 1u64;
+    if self.nbuf == 8u64 {
+      self.take_word(self.buf);
+      self.buf = 0u64;
+      self.nbuf = 0u64;
+    }
+    return 0;
+  }
+
+  fn write_u32(self : &mut FoldHasher, v : u32) -> i32 {
+    let shift = self.nbuf * 8u64;
+    let combined = self.buf | ((v as u64) << shift);
+    self.count = self.count + 4u64;
+    if self.nbuf < 4u64 {
+      self.buf = combined;
+      self.nbuf = self.nbuf + 4u64;
+      return 0;
+    }
+    self.take_word(combined);
+    if self.nbuf == 4u64 {
+      self.buf = 0u64;
+      self.nbuf = 0u64;
+    } else {
+      self.buf = (v as u64) >> (64u64 - shift);
+      self.nbuf = self.nbuf - 4u64;
+    }
+    return 0;
+  }
+
+  fn write_u64(self : &mut FoldHasher, v : u64) -> i32 {
+    if self.nbuf == 0u64 {
+      self.take_word(v);
+      self.count = self.count + 8u64;
+      return 0;
+    }
+    let mut x : u64 = v;
+    for _i in 0..8 {
+      let _byte = self.write_u8((x & 255u64) as u8);
+      x = x >> 8u64;
+    }
+    return 0;
+  }
+
+  fn finish(self : &FoldHasher) -> u64 {
+    // `count` starts at 248, so the top byte is 0 for an 8-byte key and `self.fold` goes into
+    // the multiply unchanged. Mixing `tail` into `self.fold` keeps shorter inputs distinct from
+    // 8-byte words and from inputs with trailing 0 bytes.
+    let tail = self.buf ^ ((self.count & 255u64) << 56u64);
+    return folded_multiply(self.acc ^ self.word, self.fold ^ tail);
+  }
+}

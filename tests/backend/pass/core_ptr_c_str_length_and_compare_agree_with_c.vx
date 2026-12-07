@@ -1,0 +1,220 @@
+//===- core_ptr_c_str_length_and_compare_agree_with_c.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `c_str_length` and `c_str_compare` from `core::ptr` give the same answers as C's `strlen` and
+// `strcmp`. They read past the NUL. Each string is in two pages that the program can read, with a
+// page that it cannot read before and after them. A read of either of those pages stops the
+// program.
+//
+// The test tries every length up to 600, and five longer strings. One string ends at the end of
+// the two pages, or starts at their start. The other string starts at the start of the pages, or
+// at one of 15 places just before the second page.
+// The bytes around the first string are NULs, and the bytes around the second are 238. A read of
+// a byte before a string or after its NUL then changes the answer.
+// The test compares each pair of strings as they are, then with a byte that differs, and with a
+// NUL in one of them. 250 against 100 is a byte that differs, and a signed compare gets its sign wrong.
+//
+// With -O2, LLVM puts `c_str_length` and the first block of `c_str_compare` in the caller. The
+// last check gives them strings in 3 bytes from `malloc`, which LLVM knows the size of.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run 2>&1 | FileCheck %s
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s
+// RUN: vxc %s --run -O2 2>&1 | FileCheck %s
+// CHECK: c_str_length: 0 wrong | c_str_compare: 0 wrong | 356823 cases
+// CHECK-NEXT: 3 bytes from malloc: ok
+
+import core::convert;
+import core::ptr;
+import std::libc;
+import std::mmap;
+
+extern {
+  fn strlen(s : *const i8) -> i64;
+  fn strcmp(a : *const i8, b : *const i8) -> i32;
+  fn mprotect(p : *mut i8, n : i64, prot : i32) -> i32;
+  fn getpagesize() -> i32;
+}
+
+/// The bytes 250 and 255, as an `i8` holds them.
+const BYTE_250 : i8 = -6i8;
+const BYTE_255 : i8 = -1i8;
+
+fn address(p : *mut i8) -> i64 {
+  return unsafe { mlir!( inputs : (%p = p : !llvm.ptr), returns : i64, dialects : ["llvm"]) {
+      %a = llvm.ptrtoint %p : !llvm.ptr to i64
+      macro.yield %a : i64
+    } };
+}
+
+fn sign(x : i32) -> i32 {
+  if x < 0 {
+    return -1;
+  }
+  if x > 0 {
+    return 1;
+  }
+  return 0;
+}
+
+/// Two pages that the program can read and write, with a page before and after them that it
+/// cannot read. The answer points to the first of the two pages. The page after them starts at an
+/// odd multiple of `page`, so a function that took pages to be twice as large would read it.
+fn guarded_pages(page : i64) -> *mut i8 {
+  // MAP_PRIVATE | MAP_ANONYMOUS is 34 on Linux and 4098 on macOS. Each fails on the other system.
+  let mut p = unsafe { mmap(null_mut<i8>(), 5 * page, 0, 34, -1, 0) };
+  if mapping_failed(p) {
+    p = unsafe { mmap(null_mut<i8>(), 5 * page, 0, 4098, -1, 0) };
+  }
+  if mapping_failed(p) {
+    println!("mmap failed");
+    return null_mut<i8>();
+  }
+  let mut first = offset_mut(p, page);
+  if (address(first) / page) % 2 == 0 {
+    first = offset_mut(p, 2 * page);
+  }
+  unsafe { mprotect(first, 2 * page, 3) };
+  return first;
+}
+
+/// The byte at place `k` of every string.
+fn letter(k : i64) -> i8 {
+  return (1 + (k * 37 + 11) % 255) as i8;
+}
+
+/// Fills both pages of `p` with `fill`, and puts a string of `n` letters and a NUL at `at`.
+fn place(p : *mut i8, size : i64, fill : u8, at : i64, n : i64) -> void {
+  unsafe { write_bytes(p, fill, size as usize) };
+  for k in 0..n {
+    unsafe { p[at + k] = letter(k); }
+  }
+  unsafe { p[at + n] = 0i8; }
+}
+
+/// 0 when `c_str_compare` of `a` and `b` gives the sign `want`, and so does `strcmp`.
+fn compare_is_wrong(a : *const i8, b : *const i8, want : i32) -> i32 {
+  let got = sign(unsafe { c_str_compare(a, b) });
+  let c = sign(unsafe { strcmp(a, b) });
+  if got == want && c == want {
+    return 0;
+  }
+  println!("c_str_compare gave {}, strcmp {}, expected {}", got, c, want);
+  return 1;
+}
+
+/// 0 when `c_str_length` of `s` is `want`, and so is `strlen`.
+fn length_is_wrong(s : *const i8, want : i64) -> i32 {
+  let got = i64::from(unsafe { c_str_length(s) });
+  let c = unsafe { strlen(s) };
+  if got == want && c == want {
+    return 0;
+  }
+  println!("c_str_length gave {}, strlen {}, expected {}", got, c, want);
+  return 1;
+}
+
+/// The string "h" and `second`, in 3 bytes from `malloc`. The test does not free them.
+fn three_bytes(second : i8) -> *mut i8 {
+  let p = unsafe { malloc(3usize) } as *mut i8;
+  unsafe { p[0] = 104i8; }
+  unsafe { p[1] = second; }
+  unsafe { p[2] = 0i8; }
+  return p;
+}
+
+fn main() -> i32 {
+  let page = i64::from(unsafe { getpagesize() });
+  let size = 2 * page;
+  let a = guarded_pages(page);
+  let b = guarded_pages(page);
+  if is_null_mut(a) || is_null_mut(b) {
+    return 1;
+  }
+  let last = size - 1;
+  // A string that starts `c` bytes before the second page crosses into it after `c` bytes.
+  let cs : Tensor<i64, [15]> = [1i64, 2i64, 31i64, 32i64, 33i64, 63i64, 64i64, 65i64, 127i64, 128i64, 129i64, 200i64, 255i64, 256i64, 257i64];
+  let mut wrong_lengths = 0i32;
+  let mut wrong_compares = 0i32;
+  let mut cases = 0i64;
+  // Every length up to 600, then strings that cross more than one multiple of 4096.
+  let long : Tensor<i64, [5]> = [1000i64, 4095i64, 4096i64, 4097i64, 5000i64];
+  for k in 0i64..607i64 {
+    let mut n = k;
+    if k > 600 && k < 606 {
+      n = long[k - 601];
+    } else if k == 606 {
+      n = last;
+    }
+    // The first string ends at the end of the pages in 16 pairs, and the second does in 16 more.
+    // In the last pair both start at the start of the pages. A long string uses only the three
+    // pairs that do not start it near the second page.
+    for pair in 0..33 {
+      if k > 600 && pair % 16 != 0 {
+        continue;
+      }
+      let mut sa = 0i64;
+      let mut sb = 0i64;
+      if pair < 16 {
+        sa = last - n;
+        if pair > 0 {
+          sb = page - cs[pair - 1];
+        }
+      } else if pair < 32 {
+        sb = last - n;
+        if pair > 16 {
+          sa = page - cs[pair - 17];
+        }
+      }
+      place(a, size, 0u8, sa, n);
+      place(b, size, 238u8, sb, n);
+      let x = offset(a as *const i8, sa);
+      let y = offset(b as *const i8, sb);
+      wrong_lengths = wrong_lengths + length_is_wrong(x, n) + length_is_wrong(y, n);
+      wrong_compares = wrong_compares + compare_is_wrong(x, y, 0);
+      cases = cases + 3;
+      if n > 0 {
+        // The first byte, the middle byte and the last byte.
+        for q in 0i64..3i64 {
+          let j = q * (n - 1) / 2;
+          let ja = sa + j;
+          let jb = sb + j;
+          unsafe { a[ja] = BYTE_250; }
+          unsafe { b[jb] = 100i8; }
+          wrong_compares = wrong_compares + compare_is_wrong(x, y, 1);
+          unsafe { b[jb] = BYTE_255; }
+          wrong_compares = wrong_compares + compare_is_wrong(x, y, -1);
+          unsafe { a[ja] = letter(j); }
+          unsafe { b[jb] = 0i8; }
+          wrong_compares = wrong_compares + compare_is_wrong(x, y, 1);
+          unsafe { b[jb] = letter(j); }
+          unsafe { a[ja] = 0i8; }
+          wrong_compares = wrong_compares + compare_is_wrong(x, y, -1);
+          wrong_lengths = wrong_lengths + length_is_wrong(x, j);
+          unsafe { a[ja] = letter(j); }
+          cases = cases + 5;
+        }
+      }
+    }
+  }
+  println!("c_str_length: {} wrong | c_str_compare: {} wrong | {} cases", wrong_lengths, wrong_compares, cases);
+
+  // Each function gets its own strings: a pointer that one of them hides is in memory, so LLVM
+  // keeps every write to the bytes it points to.
+  let length = unsafe { c_str_length(three_bytes(105i8) as *const i8) };
+  let same = unsafe {
+    c_str_compare(three_bytes(105i8) as *const i8, three_bytes(105i8) as *const i8)
+  };
+  let less = unsafe {
+    c_str_compare(three_bytes(105i8) as *const i8, three_bytes(106i8) as *const i8)
+  };
+  if length == 2usize && same == 0 && less < 0 {
+    println!("3 bytes from malloc: ok");
+  } else {
+    println!("3 bytes from malloc: length {}, compares {} and {}", length, same, less);
+  }
+  return 0;
+}

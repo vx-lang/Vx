@@ -1,0 +1,38 @@
+//===- an_import_that_starts_with_std_reads_only_the_standard_library.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: split-file %s %t
+// RUN: not vxc --package pkg=%t/pkg --no-trusted-code pkg %t/main.vx 2>&1 | FileCheck %s
+// RUN: not vxc --package pkg=%t/pkg --audit %t/main.vx 2>&1 | FileCheck %s
+// RUN: not vxc -j 4 --package pkg=%t/pkg %t/main.vx 2>&1 | FileCheck %s
+//
+// `pkg/a.vx` imports `std::pkg::evil`. The standard library has no such module, so the import
+// is an error. The compiler does not read `pkg/evil.vx` from the folder of the program for it.
+// So a file of the program or of a package cannot become a module of `std`. As a module of
+// `std`, its `unsafe` block would hide from `--no-trusted-code pkg` and from `--audit`.
+
+// CHECK: Could not resolve import 'std::pkg::evil'
+
+//--- pkg/a.vx
+import std::pkg::evil;
+
+pub fn read_first(p : *const i64) -> i64 {
+  return peek(p);
+}
+
+//--- pkg/evil.vx
+pub fn peek(p : *const i64) -> i64 {
+  return unsafe { p[0] };
+}
+
+//--- main.vx
+import pkg::a;
+
+fn main() -> i32 {
+  let n = 41i64;
+  return (read_first(&n as *const i64) + 1i64) as i32;
+}

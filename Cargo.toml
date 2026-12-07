@@ -26,6 +26,8 @@ id-arena = "2.2.2"
 tempfile = "3.10"
 rayon = "1.10"
 regex = "1.10"
+# `getrusage`, for the peak memory column of the VX_PIPELINE_PHASES table.
+libc = "0.2"
 bytemuck = { version = "1.15", features = ["derive"] }
 once_cell = "1.19"
 mlir-sys = "220.0.2"
@@ -39,6 +41,11 @@ melior = "0.27.0"
 clap = { version = "4.4", features = ["derive"] }
 anyhow = "1.0"
 similar = "2.7"
+# Exact big integers and fractions, for the checker of the answers of the integer solver.
+num-bigint = "0.4.8"
+num-integer = "0.1.46"
+num-rational = "0.4.2"
+num-traits = "0.2.19"
 # The commit for `vxc --version`. A crate of its own, so a new commit does not rerun build.rs.
 vx-build-commit = { path = "vx-build-commit", version = "0.1.0" }
 vx-config = { path = "vx-config", version = "0.1.0" }
@@ -120,10 +127,24 @@ path = "src/bin/parallel_demo.rs"
 test = false
 bench = false
 
+# Checks an LRAT proof that a formula has no solution. The tests of the checker are in
+# src/hir/lrat.rs.
+[[bin]]
+name = "vx-lrat-check"
+path = "src/bin/vx-lrat-check.rs"
+test = false
+bench = false
+
 [profile.release]
 strip = "debuginfo"      # Strip debuginfo but keep symbols for dynamic linking
 lto = "thin"      # Thin LTO drops dead LLVM code without taking 10 minutes to link
 codegen-units = 1 # Maximize optimization by compiling as a single unit
+
+# The runtime that vxc, its JIT and libvx_solver load. At opt-level 0, the work of the runtime
+# around each drop took most of the time of code that drops values in a loop, such as the solver
+# written in Vx.
+[profile.dev.package.vx_std_core]
+opt-level = 3
 
 [profile.test]
 # opt-level 1, not 3. The suite's *execution* is ~2 minutes (172 integration tests; the 426 lib

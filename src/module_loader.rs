@@ -28,6 +28,9 @@ pub enum ModuleError {
     /// The error names its file and position itself.
     Parse(crate::error::Error),
     Resolution(String),
+    /// A `.vxlib` that cannot be read, or that is not a valid module interface. The message
+    /// names the file.
+    Interface(String),
 }
 
 impl std::fmt::Display for ModuleError {
@@ -36,6 +39,7 @@ impl std::fmt::Display for ModuleError {
             ModuleError::IO(file, err) => write!(f, "Failed to open file '{}': {}", file, err),
             ModuleError::Parse(err) => write!(f, "{}", err),
             ModuleError::Resolution(err) => write!(f, "Resolution error: {}", err),
+            ModuleError::Interface(err) => write!(f, "{}", err),
         }
     }
 }
@@ -44,9 +48,19 @@ impl std::fmt::Display for ModuleError {
 enum Resolved {
     /// A `.vx` file, to be parsed in the next wave.
     Source(PathBuf),
-    /// The serialized interface of a precompiled `.vxlib`, never parsed.
-    Interface(Vec<u8>),
+    /// A precompiled `.vxlib`, never parsed.
+    Interface(InterfaceFile),
 }
+
+/// A `.vxlib` file that an import read in place of the `.vx` source, and the serialized module
+/// interface in it.
+pub struct InterfaceFile {
+    pub path: PathBuf,
+    pub bytes: Vec<u8>,
+}
+
+/// Each `.vxlib` that the imports read, with the name of its module.
+pub type InterfaceFiles = Vec<(Symbol, InterfaceFile)>;
 
 pub struct ModuleLoader {
     /// Where the standard library is: `--std-path`, or found from the compiler itself.
@@ -57,10 +71,10 @@ pub struct ModuleLoader {
     packages: Vec<(String, PathBuf)>,
     pub loaded_modules: HashMap<crate::symbol::Symbol, Program>,
     /// Imports resolved to a precompiled `.vxlib` **interface** instead of `.vx` source (#219): the
-    /// module's source is never parsed, and its serialized module-interface bytes are collected here
-    /// (keyed by module name) for the driver to deserialize + merge into the frozen registry. This is
-    /// the automatic form of `--link-interface`.
-    pub loaded_interfaces: HashMap<crate::symbol::Symbol, Vec<u8>>,
+    /// module's source is never parsed, and its file and serialized module-interface bytes are
+    /// collected here (keyed by module name) for the driver to deserialize + merge into the frozen
+    /// registry. This is the automatic form of `--link-interface`.
+    pub loaded_interfaces: HashMap<crate::symbol::Symbol, InterfaceFile>,
     /// Set by [`ModuleLoader::load_all`], which returns the modules it parsed rather than storing
     /// them here. Read by [`ModuleLoader::into_programs`], so that asking this loader for modules
     /// it never kept is a crash instead of an empty compile.
@@ -212,14 +226,14 @@ impl ModuleLoader {
             for ((module_name, _), found) in pending.into_iter().zip(resolved) {
                 match found? {
                     Resolved::Source(path) => wave.push((module_name, path)),
-                    Resolved::Interface(bytes) => {
-                        self.loaded_interfaces.insert(module_name, bytes);
+                    Resolved::Interface(file) => {
+                        self.loaded_interfaces.insert(module_name, file);
                     }
                 }
             }
         }
-        self.rename_clashes(&mut programs)?;
         self.name_packages(&mut programs);
+        self.rename_clashes(&mut programs)?;
         Ok(programs)
     }
 
@@ -250,12 +264,16 @@ impl ModuleLoader {
         Ok(())
     }
 
-    /// Give each module its package: the `--package` that its import path starts with, `std` or
-    /// the first name of the import path for a module of the standard library, or the empty
-    /// name for a file of the program itself. A module whose file is not known gets none, so a
-    /// `pkg fn` in it is visible only to its own file.
+    /// Give each module its package. The `--package` folder that holds its file comes first, and
+    /// the deepest such folder wins. Next comes the package that its import path names, then the
+    /// library of the standard library that holds the file. A file of the program gets the empty
+    /// name. A file that `vxc` compiles is never in a package by its folder. A module whose file
+    /// is not known gets none, so a `pkg fn` in it is visible only to its own file.
     fn name_packages(&self, programs: &mut [Program]) {
         let canonical = |p: &Path| fs::canonicalize(p).ok();
+        let packages: Vec<(&str, PathBuf)> = (self.packages.iter())
+            .filter_map(|(name, dir)| Some((name.as_str(), canonical(dir)?)))
+            .collect();
         let std_roots: Vec<(PathBuf, bool)> = (self.std_roots.iter())
             .filter_map(|r| Some((canonical(r)?, r.file_name() == Some("std".as_ref()))))
             .collect();
@@ -266,22 +284,38 @@ impl ModuleLoader {
                 program.package = None;
                 continue;
             };
+            let is_root = self.roots.contains(&program.module_path);
+            let in_folder = (packages.iter())
+                .filter(|(_, dir)| !is_root && file.starts_with(dir))
+                .max_by_key(|(_, dir)| dir.components().count());
+            // The import path still counts, for a file that a link in the package folder names.
             let path: Vec<&str> = program.module_path.as_ref().split("::").collect();
             let in_package =
                 path.len() > 1 && self.packages.iter().any(|(name, _)| name == path[0]);
-            let package = if in_package {
-                path[0]
-            } else if let Some((_, is_std)) = std_roots.iter().find(|(r, _)| file.starts_with(r)) {
+            let package = if let Some((name, _)) = in_folder {
+                name.to_string()
+            } else if in_package {
+                path[0].to_string()
+            } else if let Some((root, is_std)) = std_roots.iter().find(|(r, _)| file.starts_with(r))
+            {
                 program.standard_library = true;
-                if *is_std {
-                    "std"
-                } else {
-                    path[0]
-                }
+                Self::library_of(&file, root, *is_std)
             } else {
-                ""
+                String::new()
             };
-            program.package = Some(package.into());
+            program.package = Some(package.as_str().into());
+        }
+    }
+
+    /// The library of `file`, a file under the standard library root `root`: `std` when the
+    /// root is the `std` folder, or else the first folder under the root, as `core` for
+    /// `stdlib/core/ops.vx`. A file directly in the root is in `std`.
+    fn library_of(file: &Path, root: &Path, root_is_std: bool) -> String {
+        let below = file.strip_prefix(root).expect("the root holds the file");
+        let mut folders = below.components();
+        match (root_is_std, folders.next(), folders.next()) {
+            (false, Some(first), Some(_)) => first.as_os_str().to_string_lossy().into_owned(),
+            _ => "std".to_string(),
         }
     }
 
@@ -304,6 +338,8 @@ impl ModuleLoader {
                 "renaming a clashing name changed an import path"
             );
             renamed.file = program.file.clone();
+            renamed.package = program.package.clone();
+            renamed.standard_library = program.standard_library;
             *program = renamed;
         }
         Ok(())
@@ -314,10 +350,12 @@ impl ModuleLoader {
     /// resolution is left for the caller to do serially.
     fn resolve_import(&self, path: &[Symbol]) -> Result<Resolved, ModuleError> {
         if let Some(artifact) = self.resolve_artifact_path(path) {
-            let buf = fs::read(&artifact)
-                .map_err(|e| ModuleError::IO(artifact.to_string_lossy().into_owned(), e))?;
-            let meta = crate::metadata::VxMetadata::load_from_buffer(&buf);
-            return Ok(Resolved::Interface(meta.interface_data.to_vec()));
+            let bytes =
+                crate::metadata::read_interface_file(&artifact).map_err(ModuleError::Interface)?;
+            return Ok(Resolved::Interface(InterfaceFile {
+                path: artifact,
+                bytes,
+            }));
         }
         match self.resolve_module_path(path) {
             Some(p) => Ok(Resolved::Source(p)),
@@ -341,8 +379,8 @@ impl ModuleLoader {
              it for them would compile an empty program"
         );
         let mut programs: Vec<Program> = self.loaded_modules.values().cloned().collect();
-        self.rename_clashes(&mut programs)?;
         self.name_packages(&mut programs);
+        self.rename_clashes(&mut programs)?;
         Ok(programs)
     }
 
@@ -432,9 +470,12 @@ impl ModuleLoader {
                 return current_path.exists().then_some(current_path);
             }
         }
-        for search_path in self.std_roots.iter().chain(&self.entry_dirs) {
+        // An import that starts with `std` reads the standard library only.
+        let is_std = !path.is_empty() && *path[0] == *"std";
+        let entry_dirs = self.entry_dirs.iter().filter(|_| !is_std);
+        for search_path in self.std_roots.iter().chain(entry_dirs) {
             let mut current_path = search_path.clone();
-            if !path.is_empty() && *path[0] == *"std" {
+            if is_std {
                 for component in &path[1..] {
                     current_path.push(component.as_ref());
                 }
@@ -478,8 +519,8 @@ impl ModuleLoader {
         // Both loaders ask `resolve_import` rather than each probing for the artifact themselves,
         // so the two cannot come to different conclusions about which file an import leads to.
         let resolved_path = match self.resolve_import(path)? {
-            Resolved::Interface(bytes) => {
-                self.loaded_interfaces.insert(module_name, bytes);
+            Resolved::Interface(file) => {
+                self.loaded_interfaces.insert(module_name, file);
                 return Ok(());
             }
             Resolved::Source(p) => p,

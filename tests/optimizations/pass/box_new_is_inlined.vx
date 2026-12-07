@@ -1,0 +1,43 @@
+//===- box_new_is_inlined.vx - Vx Compiler ---------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// At -O3, `Box::new` is inlined into `make_tree`, which builds a binary tree. The code that prints
+// the message when there is no memory stays a call to `box_out_of_memory`. Before, that code was
+// inside `Box::new`, and it was too large for LLVM to inline here.
+//
+// RUN: vxc %s -O3 --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | opt -passes='default<O3>' -S | FileCheck %s
+// RUN: vxc %s -O3 --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | opt -passes='default<O3>' -S | FileCheck %s --check-prefix=COLD
+// CHECK-LABEL: define {{.*}} @make_tree(
+// CHECK-NOT: call {{.*}}Box::new
+// CHECK: {{^}}}
+// COLD-LABEL: define {{.*}} @make_tree(
+// COLD: call void @box_out_of_memory(
+import std::box;
+
+struct Node {
+  left : Option<Box<Node>>,
+  right : Option<Box<Node>>,
+  item : i64,
+}
+
+fn make_tree(item : i64, depth : i32) -> Box<Node> {
+  let mut n = Box<Node>::new(Node {
+    left : Option<Box<Node>>::None(), right : Option<Box<Node>>::None(), item : item
+  });
+  if depth > 0 {
+    let node = n.get_mut();
+    node.left = Option<Box<Node>>::Some(make_tree(2 * item + 1, depth - 1));
+    node.right = Option<Box<Node>>::Some(make_tree(2 * item + 2, depth - 1));
+  }
+  return n;
+}
+
+fn main() -> i32 {
+  let t = make_tree(0, 3);
+  print(t.get().item);
+  return 0;
+}

@@ -227,7 +227,16 @@ impl<'a> TypeChecker<'a> {
                     }
                     ret_ty = ty;
                 }
+                // The value of the block can be a variable of an inner branch that is out of
+                // scope now, as `q` in `if d { let q = &v; q } else { .. }`. Its borrows stay
+                // for the variable that takes the value.
+                let given = if !*has_semi && i == last && tail.is_none() {
+                    self.borrows_held_by(&Self::value_variables(expr))
+                } else {
+                    Vec::new()
+                };
                 self.restore_borrows_keeping_held(saved_borrows);
+                self.borrow.add_back(given);
                 self.settle_mut_borrow_call(expr, &before, &scopes);
                 // `check_statement` asks this of every other statement.
                 self.check_frame_escape(s);
@@ -388,6 +397,7 @@ impl<'a> TypeChecker<'a> {
                 let span = expr.span();
                 let ty = self
                     .check_a_call_that_can_change_facts(expr, |c, e| c.check_functioncall_expr(e));
+                self.check_from_literal_arg(expr, &ty);
                 // A comptime lambda runs while compiling, so its calls fold here. With every
                 // call folded the lambda is unused, and the `let` that bound it is dropped.
                 self.fold_comptime_lambda_call(expr, &span, &ty);
@@ -480,7 +490,8 @@ impl<'a> TypeChecker<'a> {
             // A printed place (a variable, a field, `*r` or `v[i]`) is only read, so it can be
             // printed again. Any other argument is checked as before, so `b.take()` still moves `b`.
             Expr::Print(p) => {
-                for arg in &mut p.args {
+                let precisions = p.precisions.clone();
+                for (i, arg) in p.args.iter_mut().enumerate() {
                     let read = matches!(
                         arg,
                         Expr::Identifier(_)
@@ -489,12 +500,16 @@ impl<'a> TypeChecker<'a> {
                             | Expr::IndexAccess(_)
                     );
                     let ty = self.check_expr_type_flag(arg, consume && !read);
+                    if precisions.get(i).copied().flatten().is_some() {
+                        self.check_print_precision_operand(arg, &ty);
+                    }
                     Self::prepare_print_operand(arg, &ty);
                 }
                 Type::Scalar(ElementType::I32) // Assuming print returns 0 as i32 for C compatibility
             }
             Expr::Println(p) => {
-                for arg in &mut p.args {
+                let precisions = p.precisions.clone();
+                for (i, arg) in p.args.iter_mut().enumerate() {
                     let read = matches!(
                         arg,
                         Expr::Identifier(_)
@@ -503,6 +518,9 @@ impl<'a> TypeChecker<'a> {
                             | Expr::IndexAccess(_)
                     );
                     let ty = self.check_expr_type_flag(arg, consume && !read);
+                    if precisions.get(i).copied().flatten().is_some() {
+                        self.check_print_precision_operand(arg, &ty);
+                    }
                     Self::prepare_print_operand(arg, &ty);
                 }
                 Type::Scalar(ElementType::I32)

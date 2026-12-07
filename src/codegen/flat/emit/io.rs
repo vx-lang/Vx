@@ -21,7 +21,7 @@ impl FnEmit<'_> {
             .ok_or(crate::emitter_gap!())?
             .clone()
         {
-            let et = memref_elem(&memty).ok_or(crate::emitter_gap!())?;
+            let et = memty.elem();
             // MLIR integers carry no sign, so the tensor's own element type says whether an
             // `i8` memref holds `u8`s.
             let unsigned = self
@@ -35,24 +35,43 @@ impl FnEmit<'_> {
                     )
                 });
             let helper = match (et, unsigned) {
-                ("f32", _) => "printMemrefF32",
-                ("f64", _) => "printMemrefF64",
-                ("i32", true) => "printMemrefU32",
-                ("i64", true) => "printMemrefU64",
-                ("i32", false) => "printMemrefI32",
-                ("i64", false) => "printMemrefI64",
-                ("bf16", _) => "printMemrefBF16",
-                ("i8", true) => "printMemrefU8",
-                ("i16", true) => "printMemrefU16",
-                ("i8", false) => "printMemrefI8",
-                ("i16", false) => "printMemrefI16",
+                (ScalarTy::F32, _) => "printMemrefF32",
+                (ScalarTy::F64, _) => "printMemrefF64",
+                (ScalarTy::Int(32), true) => "printMemrefU32",
+                (ScalarTy::Int(64), true) => "printMemrefU64",
+                (ScalarTy::Int(32), false) => "printMemrefI32",
+                (ScalarTy::Int(64), false) => "printMemrefI64",
+                (ScalarTy::BF16, _) => "printMemrefBF16",
+                (ScalarTy::Int(8), true) => "printMemrefU8",
+                (ScalarTy::Int(16), true) => "printMemrefU16",
+                (ScalarTy::Int(8), false) => "printMemrefI8",
+                (ScalarTy::Int(16), false) => "printMemrefI16",
                 _ => return Err(crate::emitter_gap!()),
             };
             let c = format!("%pc{idx}");
             self.body += &format!("  {c} = memref.cast {arg} : {memty} to memref<*x{et}>\n");
             self.body += &format!("  func.call @{helper}({c}) : (memref<*x{et}>) -> ()\n");
         } else if let Some(e) = self.elem_at(ins.operand1.0) {
-            let et = mlir_scalar(&e).ok_or(crate::emitter_gap!())?;
+            let et = ScalarTy::of(&e).ok_or(crate::emitter_gap!())?;
+            if ins.imm > 0 {
+                // `{:.N}`: the runtime prints the float with `imm - 1` decimals. An `f32` widens
+                // to `f64` with no change of value, so one helper prints both.
+                let wide = match et {
+                    ScalarTy::F64 => arg,
+                    ScalarTy::F32 => {
+                        let w = format!("%pw{idx}");
+                        self.body += &format!("  {w} = arith.extf {arg} : f32 to f64\n");
+                        w
+                    }
+                    _ => return Err(crate::emitter_gap!()),
+                };
+                let d = format!("%pd{idx}");
+                self.body += &format!("  {d} = arith.constant {} : i32\n", ins.imm - 1);
+                self.body += &format!(
+                    "  %v{idx} = func.call @vx_print_f64_fixed({wide}, {d}) : (f64, i32) -> i32\n"
+                );
+                return Ok(());
+            }
             // Each unsigned width has a helper of its own, so the element type alone decides
             // which one, and nothing has to reason about where a value still fits.
             let unsigned_helper = match e {
@@ -61,39 +80,46 @@ impl FnEmit<'_> {
                 ElementType::U32 => Some("vx_print_u32"),
                 ElementType::U64 => Some("vx_print_u64"),
                 ElementType::U128 => Some("vx_print_u128"),
+                ElementType::U256 => Some("vx_print_u256"),
                 _ => None,
             };
             // The narrow *signed* scalars have none, so they widen to one that does -- the same
             // widening the AST path applies, so a program prints the same text either way.
             let (arg, et) = match et {
                 // A `bool` goes to `vx_print_bool` as an `i32`, the width C passes reliably.
-                "i1" => {
+                ScalarTy::Int(1) => {
                     let w = format!("%pw{idx}");
                     self.body += &format!("  {w} = arith.extui {arg} : i1 to i32\n");
                     let n = format!("%v{idx}");
                     self.body += &format!("  {n} = func.call @vx_print_bool({w}) : (i32) -> i32\n");
                     return Ok(());
                 }
-                "f4E2M1FN" | "f8E4M3FN" | "f8E5M2" | "f8E8M0FNU" | "f16" | "bf16" => {
+                ScalarTy::F4E2M1FN
+                | ScalarTy::F8E4M3FN
+                | ScalarTy::F8E5M2
+                | ScalarTy::F8E8M0FNU
+                | ScalarTy::F16
+                | ScalarTy::BF16 => {
                     let w = format!("%pw{idx}");
                     self.body += &format!("  {w} = arith.extf {arg} : {et} to f32\n");
-                    (w, "f32")
+                    (w, ScalarTy::F32)
                 }
-                "i8" | "i16" if unsigned_helper.is_none() => {
+                ScalarTy::Int(8 | 16) if unsigned_helper.is_none() => {
                     let w = format!("%pw{idx}");
                     self.body += &format!("  {w} = arith.extsi {arg} : {et} to i32\n");
-                    (w, "i32")
+                    (w, ScalarTy::Int(32))
                 }
                 _ => (arg, et),
             };
             let helper = match unsigned_helper {
                 Some(h) => h,
                 None => match et {
-                    "f32" => "vx_print_f32",
-                    "f64" => "vx_print_f64",
-                    "i32" => "vx_print_i32",
-                    "i64" => "vx_print_i64",
-                    "i128" => "vx_print_i128",
+                    ScalarTy::F32 => "vx_print_f32",
+                    ScalarTy::F64 => "vx_print_f64",
+                    ScalarTy::Int(32) => "vx_print_i32",
+                    ScalarTy::Int(64) => "vx_print_i64",
+                    ScalarTy::Int(128) => "vx_print_i128",
+                    ScalarTy::Int(256) => "vx_print_i256",
                     _ => {
                         return Err(Decline::TypeNotModelled {
                             what: "a print of an element type with no helper",
@@ -102,19 +128,25 @@ impl FnEmit<'_> {
                 },
             };
             let n = format!("%v{idx}");
-            if et == "i128" {
-                // The helper takes the low and the high 64 bits, as two `i64`s.
-                let (lo, sh, hi) = (
-                    format!("%plo{idx}"),
-                    format!("%psh{idx}"),
-                    format!("%phi{idx}"),
+            if let ScalarTy::Int(bits @ (128 | 256)) = et {
+                // The helper takes the value as 64-bit parts, lowest first, each an `i64`.
+                let parts: Vec<String> = (0..bits / 64)
+                    .map(|k| {
+                        let part = format!("%ppart{idx}_{k}");
+                        let shifted = format!("%pshift{idx}_{k}");
+                        self.body +=
+                            &format!("  {shifted}_by = arith.constant {} : {et}\n", 64 * k);
+                        self.body +=
+                            &format!("  {shifted} = arith.shrui {arg}, {shifted}_by : {et}\n");
+                        self.body += &format!("  {part} = arith.trunci {shifted} : {et} to i64\n");
+                        part
+                    })
+                    .collect();
+                let types = vec!["i64"; parts.len()].join(", ");
+                self.body += &format!(
+                    "  {n} = func.call @{helper}({}) : ({types}) -> i32\n",
+                    parts.join(", ")
                 );
-                self.body += &format!("  {lo} = arith.trunci {arg} : i128 to i64\n");
-                self.body += &format!("  %p64_{idx} = arith.constant 64 : i128\n");
-                self.body += &format!("  {sh} = arith.shrui {arg}, %p64_{idx} : i128\n");
-                self.body += &format!("  {hi} = arith.trunci {sh} : i128 to i64\n");
-                self.body +=
-                    &format!("  {n} = func.call @{helper}({lo}, {hi}) : (i64, i64) -> i32\n");
                 return Ok(());
             }
             self.body += &format!("  {n} = func.call @{helper}({arg}) : ({et}) -> i32\n");

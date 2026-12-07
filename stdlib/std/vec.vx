@@ -13,6 +13,7 @@ import core::marker;
 import core::mem;
 import core::ops;
 import core::ptr;
+import core::slice;
 import std::alloc;
 
 /// The size in bytes of `cap` elements of `elem_size` bytes. Stops the program when the
@@ -27,38 +28,39 @@ pub fn vec_bytes(cap : i64, elem_size : i64) -> i64 {
   return cap * elem_size;
 }
 
-/// The alignment of a buffer: 16 bytes, the most any Vx scalar type needs, until Vx has
-/// `alignof<T>()`.
+/// The least alignment of a buffer, 16 bytes. An element type can need more: `heap_align<T>()`
+/// gives the alignment for a buffer of `T`.
 pub fn vec_align() -> i64 {
   return 16;
 }
 
-/// A buffer for `cap` elements of `elem_size` bytes. For zero bytes it allocates nothing and
-/// gives the address `vec_align()`, which is aligned and not null.
-pub fn vec_alloc(elem_size : i64, cap : i64) -> *mut i8 {
+/// A buffer for `cap` elements of `elem_size` bytes at `align`. For zero bytes it allocates
+/// nothing and gives the address `vec_align()`, which is not null.
+pub fn vec_alloc(elem_size : i64, cap : i64, align : i64) -> *mut i8 {
   let bytes = vec_bytes(cap, elem_size);
   if bytes == 0 {
     return unsafe { vec_align() as *mut i8 };
   }
-  let p = alloc(bytes, vec_align());
+  let p = alloc(bytes, align);
   if is_null_mut(p) {
     panic("Vec: out of memory");
   }
   return p;
 }
 
-/// The buffer of `old_cap` elements resized to `new_cap`, keeping its contents. A buffer of zero
-/// bytes is not allocated, so it gets a new one. `ptr` is invalid afterwards.
-fn vec_grow(ptr : *mut i8, old_cap : i64, new_cap : i64, elem_size : i64) -> *mut i8 {
+/// The buffer of `old_cap` elements resized to `new_cap`, keeping its contents and its alignment
+/// `align`. A buffer of zero bytes is not allocated, so it gets a new one. `ptr` is invalid
+/// afterwards.
+fn vec_grow(ptr : *mut i8, old_cap : i64, new_cap : i64, elem_size : i64, align : i64) -> *mut i8 {
   let bytes = vec_bytes(new_cap, elem_size);
   if bytes == 0 {
     return ptr;
   }
   let old_bytes = vec_bytes(old_cap, elem_size);
   if old_bytes == 0 {
-    return vec_alloc(elem_size, new_cap);
+    return vec_alloc(elem_size, new_cap, align);
   }
-  let p = unsafe { grow(ptr, old_bytes, bytes, vec_align()) };
+  let p = unsafe { grow(ptr, old_bytes, bytes, align) };
   if is_null_mut(p) {
     panic("Vec: out of memory");
   }
@@ -116,7 +118,7 @@ Vec<T> {
 
   /// An empty vector with room for `capacity` elements before it has to grow.
   pub fn with_capacity(capacity : i32) -> Vec<T> {
-    let ptr : *mut T = vec_alloc(sizeof<T>(), capacity as i64);
+    let ptr : *mut T = vec_alloc(sizeof<T>(), capacity as i64, heap_align<T>());
     return Vec<T> {
       data : ptr, len : 0, capacity : capacity
     };
@@ -177,7 +179,7 @@ Vec<T> {
         new_cap = self.capacity * 2;
       }
       let ptr : *mut i8 = self.data;
-      self.data = vec_grow(ptr, self.capacity as i64, new_cap as i64, sizeof<T>());
+      self.data = vec_grow(ptr, self.capacity as i64, new_cap as i64, sizeof<T>(), heap_align<T>());
       self.capacity = new_cap;
     }
     unsafe { self.data[self.len] = val; }
@@ -214,7 +216,7 @@ Vec<T> {
         new_cap = doubled;
       }
       let ptr : *mut i8 = self.data;
-      self.data = vec_grow(ptr, self.capacity as i64, new_cap, sizeof<T>());
+      self.data = vec_grow(ptr, self.capacity as i64, new_cap, sizeof<T>(), heap_align<T>());
       self.capacity = new_cap as i32;
     }
     unsafe {
@@ -260,6 +262,54 @@ Vec<T> {
     return self.len;
   }
 
+  /// How many elements the buffer has room for before it has to grow.
+  pub fn capacity(self : &Vec<T>) -> i32
+  ensures !frees(self)
+  {
+    return self.capacity;
+  }
+
+  /// Makes room for at least `extra` more elements, so that the next `extra` pushes do not grow
+  /// the buffer. When the buffer grows, its capacity at least doubles. Any raw pointer or
+  /// reference taken from this vector is invalidated by a growth.
+  ///
+  /// # Panics
+  ///
+  /// When `extra` is negative, or when the length would not fit in an `i32`.
+  pub fn reserve(self : &mut Vec<T>, extra : i32) -> void {
+    let needed = (self.len as i64) + (extra as i64);
+    if extra < 0 || needed > 2147483647i64 {
+      panic("Vec: reserve got a negative count, or a length that does not fit in an i32");
+    }
+    if needed > self.capacity as i64 {
+      let doubled = (self.capacity as i64) * 2;
+      let mut new_cap = needed;
+      if doubled > needed && doubled <= 2147483647i64 {
+        new_cap = doubled;
+      }
+      let ptr : *mut i8 = self.data;
+      self.data = vec_grow(ptr, self.capacity as i64, new_cap, sizeof<T>(), heap_align<T>());
+      self.capacity = new_cap as i32;
+    }
+  }
+
+  /// Sets the length to `len`, after the caller wrote the elements up to `len` into the buffer
+  /// through `as_mut_ptr`.
+  ///
+  /// Unsafe because each element below `len` must hold a value. A shorter length does not drop
+  /// the elements it leaves out.
+  ///
+  /// # Panics
+  ///
+  /// When `len` is negative or more than the capacity.
+  pub unsafe fn set_len(self : &mut Vec<T>, len : i32) -> void {
+    if len < 0 || len > self.capacity {
+      panic("Vec: set_len got a length below 0 or above the capacity");
+    }
+    unsafe { assume initialized(self.data, len as i64); }
+    self.len = len;
+  }
+
   /// Whether the vector has no elements.
   pub fn is_empty(self : &Vec<T>) -> bool
   ensures !frees(self)
@@ -277,6 +327,37 @@ Vec<T> {
     return Option<T>::Some(unsafe { vec_take(self.data, self.len) });
   }
 
+  /// Keeps the first `n` elements and drops the others, first to last. Does nothing when the vector
+  /// has `n` elements or fewer. The capacity stays, so a later `push` reuses the slots. Stops the
+  /// program when `n` is negative.
+  pub fn truncate(self : &mut Vec<T>, n : i32) -> void {
+    if n < 0 {
+      panic("Vec::truncate: the length is negative");
+    }
+    if n >= self.len {
+      return;
+    }
+    let old = self.len;
+    self.len = n;
+    if needs_drop<T>() {
+      for i in n..old {
+        let _dropped : T = unsafe { vec_take(self.data, i) };
+      }
+    }
+  }
+
+  /// Drops each element and leaves the vector empty. The capacity stays, so later pushes reuse
+  /// the buffer.
+  pub fn clear(self : &mut Vec<T>) -> void {
+    if needs_drop<T>() {
+      for i in 0..self.len {
+        let element : T = unsafe { vec_take(self.data, i) };
+        drop(element);
+      }
+    }
+    self.len = 0;
+  }
+
   /// An iterator over references to the elements, borrowing the vector rather than
   /// consuming it. `.copied()` turns it into one over copies.
   pub fn iter(self : &Vec<T>) -> VecIter<T> {
@@ -291,6 +372,20 @@ Vec<T> {
     let n = self.len;
     return VecIterMut<T> {
       vec : self, current : 0, back : n
+    };
+  }
+
+  /// The elements from `from` to `to`, without `to`, as `&v[from..to]` in Rust. The slice
+  /// borrows the vector, so the vector cannot change while the slice is in use.
+  ///
+  /// # Panics
+  ///
+  /// When `from` is negative, `from` is past `to`, or `to` is past `len`.
+  pub fn slice(self : &Vec<T>, from : i32, to : i32) -> Slice<T> {
+    slice_check_range(from, to, self.len);
+    let first : *const T = self.data;
+    return unsafe {
+      Slice<T>::from_raw_parts(add(first, from as usize), to - from)
     };
   }
 }
@@ -336,7 +431,7 @@ impl<T> Drop for Vec<T> {
     // A buffer of zero bytes was not allocated.
     if self.capacity > 0 && sizeof<T>() > 0 {
       let ptr_i8 : *mut i8 = self.data;
-      unsafe { dealloc(ptr_i8, vec_align()) };
+      unsafe { dealloc(ptr_i8, heap_align<T>()) };
     }
   }
 }
@@ -639,3 +734,71 @@ VecMap<T, NewItem> {
     return result;
   }
 }
+
+/// Stops the program for lanes that are not all in a vector. The message stays in this function,
+/// out of the methods below, so that LLVM can inline them.
+fn vec_lanes_out_of_bounds(i : i32, lanes : i32, len : i32) -> ! {
+  eprintln!("Vec: the {} values from index {} are not inside a length of {}", lanes, i, len);
+  panic("Vec: lanes out of bounds");
+}
+
+/// Stops the program unless the `lanes` values from `i` on are all in a vector of `len`.
+fn vec_check_lanes(i : i32, lanes : i32, len : i32) -> void {
+  if i < 0 || i > len - lanes {
+    vec_lanes_out_of_bounds(i, lanes, len);
+  }
+}
+
+// `$read(i)` and `$write(i, v)` on a `Vec<$t>`: values `i` to `i + $n - 1` as a `<$n x $t>`, as
+// `core::slice` reads them from a `Slice`. `$m` is the MLIR spelling of `$t`, which has no sign.
+macro_rules stamp_vec_lanes {
+  ($n : expr , $t : ident , $m : ident , $read : ident , $write : ident) => {
+    impl Vec<$t> {
+      /// The values from `i` on, as a vector: lane `k` is `self[i + k]`. Stops the program when
+      /// they are not all in the vector.
+      pub fn $read(self : &Vec<$t>, i : i32) -> <$n x $t> {
+        vec_check_lanes(i, $n, self.len);
+        let p = add(self.data as *const $t, i as usize);
+        return unsafe {
+          mlir!( inputs : (%p = p : !llvm.ptr), returns : <$n x $t>, dialects : ["llvm"]) {
+            %r = llvm.load %p {
+              alignment = 1 : i64
+            } : !llvm.ptr -> vector<$n x $m>
+            macro.yield %r : vector<$n x $m>
+          }
+        };
+      }
+
+      /// Writes the lanes of `v` to the values from `i` on: `self[i + k]` becomes lane `k`.
+      /// Stops the program when they are not all in the vector.
+      pub fn $write(self : &mut Vec<$t>, i : i32, v : <$n x $t>) -> void {
+        vec_check_lanes(i, $n, self.len);
+        let p = add_mut(self.data, i as usize);
+        unsafe {
+          mlir!( inputs : (%v = v : vector<$n x $m>, %p = p : !llvm.ptr), dialects : ["llvm"]) {
+            llvm.store %v, %p {
+              alignment = 1 : i64
+            } : vector<$n x $m>, !llvm.ptr
+            macro.yield
+          }
+        };
+      }
+    }
+  };
+}
+
+stamp_vec_lanes!(2, f64, f64, lanes2, set_lanes2);
+stamp_vec_lanes!(4, f64, f64, lanes4, set_lanes4);
+stamp_vec_lanes!(8, f64, f64, lanes8, set_lanes8);
+stamp_vec_lanes!(4, f32, f32, lanes4, set_lanes4);
+stamp_vec_lanes!(8, f32, f32, lanes8, set_lanes8);
+stamp_vec_lanes!(16, f32, f32, lanes16, set_lanes16);
+stamp_vec_lanes!(2, i64, i64, lanes2, set_lanes2);
+stamp_vec_lanes!(4, i64, i64, lanes4, set_lanes4);
+stamp_vec_lanes!(8, i64, i64, lanes8, set_lanes8);
+stamp_vec_lanes!(4, i32, i32, lanes4, set_lanes4);
+stamp_vec_lanes!(8, i32, i32, lanes8, set_lanes8);
+stamp_vec_lanes!(16, i32, i32, lanes16, set_lanes16);
+stamp_vec_lanes!(16, u8, i8, lanes16, set_lanes16);
+stamp_vec_lanes!(32, u8, i8, lanes32, set_lanes32);
+stamp_vec_lanes!(64, u8, i8, lanes64, set_lanes64);

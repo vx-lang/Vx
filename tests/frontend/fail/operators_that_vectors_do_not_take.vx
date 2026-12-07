@@ -1,0 +1,22 @@
+// RUN: not vxc %s 2>&1 | FileCheck %s
+//
+// The operators that a vector does not take. `+` on two vectors of bools would add 1-bit
+// integers, so `true + true` would be `false`, as for two bools. `&`, `|` and `^` take lanes
+// of integers or bools, not of floats. `%` and the shifts do not take vectors yet.
+
+fn main() -> i32 {
+  let a : <4 x i32> = splat(1);
+  let b : <4 x i32> = splat(2);
+  let m = a < b;
+  // CHECK: Error[E3030] at {{.*}}.vx:[[@LINE+1]]:14: `+` takes two numbers, got <4 x bool> and <4 x bool>. For bools, use `&` (and), `|` (or) or `^` (xor)
+  let _n = m + m;
+  let f : <4 x f32> = splat(1.5f32);
+  // CHECK: Error[E3030] at {{.*}}.vx:[[@LINE+1]]:14: `&` takes two integers or bools, got <4 x f32> and <4 x f32>
+  let _g = f & f;
+  // CHECK: Error[E3030] at {{.*}}.vx:[[@LINE+1]]:14: `%` does not take vectors yet, got <4 x i32> and <4 x i32>
+  let _r = a % b;
+  // CHECK: Error[E3030] at {{.*}}.vx:[[@LINE+1]]:14: `<<` does not take vectors yet, got <4 x i32> and <4 x i32>
+  let _s = a << b;
+  return 0;
+}
+// CHECK: 4 error(s) emitted

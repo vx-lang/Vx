@@ -1,0 +1,91 @@
+//===- book_sat_pigeons_and_holes.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A program of the book chapter on SAT (www/book/src/sat-solving.md): more pigeons than holes,
+// with at most one pigeon in a hole. For 3 pigeons and 2 holes, the solver answers `Unsat` and
+// prints its LRAT proof. For 10 pigeons and 9 holes, a step limit makes it answer `Unknown`.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}3 pigeons, 2 holes: unsat{{$}}
+// CHECK-NEXT: {{^}}9 clauses, 7 proof steps{{$}}
+// CHECK-NEXT: {{^}}10 -2 0 7 8 2 3 6 0{{$}}
+// CHECK-NEXT: {{^}}11 1 0 10 1 0{{$}}
+// CHECK-NEXT: {{^}}12 -3 0 11 4 0{{$}}
+// CHECK-NEXT: {{^}}13 -5 0 11 5 0{{$}}
+// CHECK-NEXT: {{^}}14 4 0 12 2 0{{$}}
+// CHECK-NEXT: {{^}}15 6 0 13 3 0{{$}}
+// CHECK-NEXT: {{^}}16 0 15 14 9 0{{$}}
+// CHECK-NEXT: {{^}}10 pigeons, 9 holes: unknown after 6154 conflicts{{$}}
+
+// ANCHOR: program
+import std::algo::sat;
+import std::string;
+import std::vec;
+
+// The variable that is true when pigeon `p` sits in hole `h`.
+fn sits(p : i32, h : i32, holes : i32) -> i32 {
+  return p * holes + h + 1;
+}
+
+// Adds the clauses: each pigeon sits in a hole, and no two pigeons sit in one hole.
+fn add_pigeons(s : &mut Solver, pigeons : i32, holes : i32) -> void {
+  for p in 0..pigeons {
+    let mut some_hole = Vec<i32>::new();
+    for h in 0..holes {
+      some_hole.push(sits(p, h, holes));
+    }
+    s.add_clause(&some_hole);
+  }
+  for h in 0..holes {
+    for p in 0..pigeons {
+      for q in (p + 1)..pigeons {
+        let mut not_both = Vec<i32>::new();
+        not_both.push(-sits(p, h, holes));
+        not_both.push(-sits(q, h, holes));
+        s.add_clause(&not_both);
+      }
+    }
+  }
+}
+
+fn name(a : Answer) -> String {
+  match a {
+    Answer::Sat => {
+      return String::from_literal("sat");
+    },
+    Answer::Unsat => {
+      return String::from_literal("unsat");
+    },
+    Answer::Unknown => {
+      return String::from_literal("unknown");
+    }
+  }
+}
+
+fn main() -> i32 {
+  let mut small = Solver::new();
+  small.enable_proof();
+  add_pigeons(&mut small, 3, 2);
+  let a = small.solve();
+  println!("3 pigeons, 2 holes: {}", name(a));
+  println!("{} clauses, {} proof steps", small.num_input_clauses(), small.proof_len());
+  let mut proof = Vec<u8>::new();
+  for k in 0..small.proof_len() {
+    small.write_lrat_step(k, &mut proof);
+  }
+  let text = String::from_utf8(&proof).unwrap();
+  print!("{}", text);
+
+  let mut large = Solver::new();
+  large.set_step_limit(100000i64);
+  add_pigeons(&mut large, 10, 9);
+  let b = large.solve();
+  println!("10 pigeons, 9 holes: {} after {} conflicts", name(b), large.num_conflicts());
+  return 0;
+}
+// ANCHOR_END: program

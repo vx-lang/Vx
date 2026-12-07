@@ -1,0 +1,46 @@
+//===- lanes_that_are_not_all_in_a_vec_stop_the_program.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A read of lanes checks the range once, before it reads. Lanes 8 to 11 of a `Vec` of 10, or of a
+// `Slice` of 10, are not all in it, so the program stops before the read.
+//
+// RUN: split-file %s %t
+// RUN: not vxc %t/vec.vx 2>&1 | FileCheck %s --check-prefix=VEC
+// RUN: not vxc %t/slice.vx 2>&1 | FileCheck %s --check-prefix=SLICE
+// VEC: Vec: the 4 values from index 8 are not inside a length of 10
+// VEC-NOT: unreachable
+// SLICE: Slice: the range 8 to 12 is not inside a length of 10
+// SLICE-NOT: unreachable
+
+//--- vec.vx
+import core::convert;
+import std::vec;
+
+fn main() -> i32 {
+  let mut v = Vec<f64>::new();
+  for i in 0..10 {
+    v.push(f64::from(i));
+  }
+  let lanes = v.lanes4(8);
+  println!("unreachable {}", lanes[0]);
+  return 0;
+}
+
+//--- slice.vx
+import core::convert;
+import core::slice;
+import std::vec;
+
+fn main() -> i32 {
+  let mut v = Vec<f64>::new();
+  for i in 0..10 {
+    v.push(f64::from(i));
+  }
+  let lanes = v.slice(0, 10).lanes4(8);
+  println!("unreachable {}", lanes[0]);
+  return 0;
+}

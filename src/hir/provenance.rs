@@ -261,6 +261,38 @@ impl<'d> Decls<'d> {
         }
     }
 
+    /// Whether a value of type `ty` can hold a reference, at any depth of its fields, enum
+    /// payloads and raw pointers. A type that the walk cannot look into, such as a type
+    /// parameter, counts as one that can. An unknown type comes from an earlier error, and
+    /// counts as one that cannot. `seen` holds the types that the walk is in, so a recursive
+    /// type ends.
+    pub(crate) fn can_hold_a_borrow(&self, ty: &Type, seen: &mut Vec<Type>) -> bool {
+        if holds_nothing(ty) || seen.contains(ty) {
+            return false;
+        }
+        if seen.len() > 8 {
+            return true;
+        }
+        match ty {
+            Type::Pointer(inner, ..)
+            | Type::Verified(inner)
+            | Type::Distinct(inner)
+            | Type::DisjointRanges(inner)
+            | Type::Pinned(inner, _) => self.can_hold_a_borrow(inner, seen),
+            Type::Struct(name, _) if name.as_ref() == "void" => false,
+            Type::Struct(..) | Type::Enum(..) | Type::GenericInstance(..) => {
+                seen.push(ty.clone());
+                let can = self
+                    .parts(ty)
+                    .is_none_or(|parts| parts.iter().any(|t| self.can_hold_a_borrow(t, seen)));
+                seen.pop();
+                can
+            }
+            Type::Module(..) | Type::Const(_) | Type::Unknown => false,
+            _ => true,
+        }
+    }
+
     /// Whether `ty` names a declared struct or enum. Any other name may be a type parameter.
     fn is_declared(&self, ty: &Type) -> bool {
         Self::type_name(ty).is_some_and(|name| {
@@ -729,7 +761,7 @@ impl<'a> ProvWalk<'a> {
             }
             Expr::StructInit(s) => {
                 let v = self.join_all(s.fields.iter().map(|(_, f)| f));
-                (v, Some(Type::Struct(s.name.clone(), None)))
+                (v, Some(s.ty()))
             }
             Expr::EnumVariant(v) => (self.join_all(v.payload.iter().flatten()), None),
             Expr::Array(a) => (self.join_all(&a.elements), None),

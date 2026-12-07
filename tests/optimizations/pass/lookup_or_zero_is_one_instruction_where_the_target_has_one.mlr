@@ -1,0 +1,51 @@
+//===- lookup_or_zero_is_one_instruction_where_the_target_has_one.mlr -*- MLIR -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `vx.lookup_or_zero` gives lane `idx[k] & 15` of a table of 16 bytes, or 0 when `idx[k]` is
+// 128 or more. `vx-to-llvm` writes it for the target that the module names:
+//
+// - AArch64: an `and` of the indices with 0x8F (-113 as `i8`), then one `tbl`, which gives 0
+//   for an index of 16 or more.
+// - A target with no such instruction, here riscv64: the indices `& 15`, 16 lane reads, and a
+//   `select` that gives 0 where an index is below 0 as `i8`, so 128 or more.
+//
+// vector_lookup_reverse_and_select_take_few_instructions_on_x86_64.vx checks the `pshufb` of
+// x86-64.
+//
+// RUN: vx-opt %s --split-input-file --pass-pipeline="builtin.module(vx-to-llvm)" | FileCheck %s
+
+// CHECK-LABEL: func.func @look_on_aarch64
+// CHECK-SAME: (%[[T:.*]]: vector<16xi8>, %[[I:.*]]: vector<16xi8>)
+// CHECK: %[[MASK:.*]] = llvm.mlir.constant(dense<-113> : vector<16xi8>)
+// CHECK-NEXT: %[[LOW:.*]] = llvm.and %[[I]], %[[MASK]]
+// CHECK-NEXT: %[[R:.*]] = llvm.call_intrinsic "llvm.aarch64.neon.tbl1"(%[[T]], %[[LOW]])
+// CHECK-NEXT: return %[[R]]
+module attributes {llvm.target_triple = "aarch64-unknown-linux-gnu"} {
+  func.func @look_on_aarch64(%t: vector<16xi8>, %i: vector<16xi8>) -> vector<16xi8> {
+    %r = vx.lookup_or_zero %t, %i : vector<16xi8>
+    return %r : vector<16xi8>
+  }
+}
+
+// -----
+
+// CHECK-LABEL: func.func @look_on_riscv64
+// CHECK-SAME: (%[[T:.*]]: vector<16xi8>, %[[I:.*]]: vector<16xi8>)
+// CHECK: %[[FIFTEEN:.*]] = llvm.mlir.constant(dense<15> : vector<16xi8>)
+// CHECK-NEXT: %[[LOW:.*]] = llvm.and %[[I]], %[[FIFTEEN]]
+// CHECK-COUNT-16: llvm.extractelement %[[T]][
+// CHECK: %[[LANES:.*]] = llvm.insertelement
+// CHECK-NEXT: %[[ZERO:.*]] = llvm.mlir.constant(dense<0> : vector<16xi8>)
+// CHECK-NEXT: %[[HIGH:.*]] = llvm.icmp "slt" %[[I]], %[[ZERO]]
+// CHECK-NEXT: %[[R:.*]] = llvm.select %[[HIGH]], %[[ZERO]], %[[LANES]]
+// CHECK-NEXT: return %[[R]]
+module attributes {llvm.target_triple = "riscv64-unknown-linux-gnu"} {
+  func.func @look_on_riscv64(%t: vector<16xi8>, %i: vector<16xi8>) -> vector<16xi8> {
+    %r = vx.lookup_or_zero %t, %i : vector<16xi8>
+    return %r : vector<16xi8>
+  }
+}
