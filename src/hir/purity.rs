@@ -231,18 +231,42 @@ pub(crate) fn mlir_blocks_inside_unsafe(body: &[Statement]) -> HashSet<*const In
     inside
 }
 
-/// Whether an `mlir!` block cannot write memory that a caller sees: it names no clobber, takes
-/// no value that reaches memory and yields none. The program has no globals, so such a block can
-/// only compute values. The body-purity walk and the `writes_only()` contract both use this rule,
-/// so they cannot disagree about a checked block.
+/// Why an `mlir!` block in a `writes_only()` body needs a clause of its own, in the words the
+/// error message uses. `None` when the block cannot write memory that a caller sees and the
+/// compiler checks the operations it names. The body-purity walk asks only whether this is
+/// `None`; the contract also needs the reason, so one list decides both.
+pub(crate) fn mlir_reason_for_the_clause(
+    m: &InlineMlirExpr,
+    decls: &Decls,
+    inside_unsafe: bool,
+) -> Option<String> {
+    if let Some((name, _, ty)) = m
+        .inputs
+        .iter()
+        .find(|(_, _, ty)| mlir_input_reaches_memory(ty))
+    {
+        return Some(format!("takes `{name}`, whose type `{ty}` reaches memory"));
+    }
+    if !m.clobbers.is_empty() {
+        return Some("names a clobber".to_string());
+    }
+    if let Some(ty) = m.returns.as_ref().filter(|ty| decls.reaches_memory(ty, 0)) {
+        return Some(format!("returns `{ty}`, which reaches memory"));
+    }
+    if inside_unsafe {
+        return Some(
+            "is inside `unsafe { }`, where the compiler does not check the operations it names"
+                .to_string(),
+        );
+    }
+    None
+}
+
+/// Whether an `mlir!` block cannot write memory that a caller sees, outside `unsafe { }`: it
+/// names no clobber, takes no value that reaches memory and yields none. The program has no
+/// globals, so such a block can only compute values.
 pub(crate) fn mlir_cannot_write_memory(m: &InlineMlirExpr, decls: &Decls) -> bool {
-    m.clobbers.is_empty()
-        && m.inputs
-            .iter()
-            .all(|(_, _, ty)| !mlir_input_reaches_memory(ty))
-        && m.returns
-            .as_ref()
-            .is_none_or(|ty| !decls.reaches_memory(ty, 0))
+    mlir_reason_for_the_clause(m, decls, false).is_none()
 }
 
 #[derive(Clone, Copy)]

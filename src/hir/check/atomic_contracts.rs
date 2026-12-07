@@ -736,24 +736,26 @@ impl crate::hir::TypeChecker<'_> {
                     m.span,
                 ))
             }
-            // A block that takes a tensor, pointer or reference, or names a clobber, can write
-            // memory the caller sees, so it must say it writes nothing. One inside `unsafe { }`
-            // must say it too: the compiler does not check the operations it names, so it cannot
-            // know what the block does. A checked block that takes none can only compute values
-            // (the program has no globals) and needs no clause: the same rule the body-purity walk
-            // applies.
-            Expr::InlineMlir(m)
-                if !m.ensures.iter().any(is_writes_nothing)
-                    && (inside_unsafe.contains(&(m as *const _))
-                        || !crate::hir::purity::mlir_cannot_write_memory(m, decls)) =>
-            {
-                bad.push((
-                    format!(
-                        "`{shown}` says `writes_only()`, so each `mlir!` block in it must say \
-                         `ensures : [writes_only()]`"
-                    ),
-                    m.span,
-                ))
+            // A block that takes a tensor, pointer or reference, names a clobber, or yields a
+            // value that reaches memory can write what the caller sees. One inside `unsafe { }`
+            // can too: the compiler does not check the operations it names. Any of them must say
+            // it writes nothing, and the message names which of these this block is. A checked
+            // block that takes none can only compute values (the program has no globals) and
+            // needs no clause: the same rule the body-purity walk applies.
+            Expr::InlineMlir(m) if !m.ensures.iter().any(is_writes_nothing) => {
+                if let Some(reason) = crate::hir::purity::mlir_reason_for_the_clause(
+                    m,
+                    decls,
+                    inside_unsafe.contains(&(m as *const _)),
+                ) {
+                    bad.push((
+                        format!(
+                            "`{shown}` says `writes_only()`, but this `mlir!` block {reason}, so \
+                             it must say `ensures : [writes_only()]`"
+                        ),
+                        m.span,
+                    ))
+                }
             }
             Expr::StructInit(_) | Expr::EnumVariant(_)
                 if crate::hir::purity::builds_a_dropped_value(e, decls) =>
