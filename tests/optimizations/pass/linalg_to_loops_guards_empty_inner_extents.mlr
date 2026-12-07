@@ -7,9 +7,11 @@
 //===----------------------------------------------------------------------===//
 // A linalg op becomes a loop nest. The outer loop runs to its end even when an
 // inner loop has no iteration, so a buffer of shape [2^62, 0] did not finish.
-// Where an inner extent can be zero at run time, an `scf.if` now skips the
-// nest. Where an extent is a constant zero, the op becomes no loops. A nest
-// whose inner extents are constants above zero gets no `scf.if`.
+// Where an inner extent can be zero at run time, the outer loop now runs to
+// `arith.select(inner extents > 0, outer extent, 0)`. Where an extent is a
+// constant zero, the op becomes no loops. A nest gets no check when its inner
+// extents are constants above zero, or when its outer loops run at most 64
+// times.
 //
 // RUN: vx-opt %s --pass-pipeline="builtin.module(func.func(vx-linalg-to-loops))" | FileCheck %s --check-prefixes=CHECK,LOOPS
 // RUN: vx-opt %s --pass-pipeline="builtin.module(func.func(vx-linalg-to-affine-loops))" | FileCheck %s --check-prefixes=CHECK,AFFINE
@@ -17,17 +19,19 @@
 // RUN: vx-opt %s --pass-pipeline="builtin.module(convert-vx-to-standard)" | FileCheck %s --check-prefix=DEVICE
 
 module {
-  // Only the column count is compared. The row count is the outer loop bound.
+  // The check tests only the column count. The row count is the outer loop bound.
   // CHECK-LABEL: func.func @fill_2d(
   // CHECK-SAME: %[[M:[^:]+]]: memref<?x?xi64>
   // CHECK-DAG: %[[C0:.*]] = arith.constant 0 : index
   // CHECK-DAG: %[[C1:.*]] = arith.constant 1 : index
-  // CHECK: %[[COLS:.*]] = memref.dim %[[M]], %[[C1]]
+  // CHECK-DAG: %[[ROWS:.*]] = memref.dim %[[M]], %[[C0]]
+  // CHECK-DAG: %[[COLS:.*]] = memref.dim %[[M]], %[[C1]]
   // CHECK: %[[HAS_COLS:.*]] = arith.cmpi sgt, %[[COLS]], %[[C0]] : index
-  // CHECK-NEXT: scf.if %[[HAS_COLS]] {
+  // CHECK-NEXT: %[[BOUND:.*]] = arith.select %[[HAS_COLS]], %[[ROWS]], %[[C0]] : index
+  // CHECK-NOT: scf.if
+  // LOOPS: scf.for %{{.*}} = %[[C0]] to %[[BOUND]] step %[[C1]] {
   // LOOPS-NEXT: scf.for
-  // LOOPS-NEXT: scf.for
-  // AFFINE-NEXT: affine.for
+  // AFFINE: affine.for %{{.*}} = 0 to %[[BOUND]] {
   // AFFINE-NEXT: affine.for
   // CHECK: return
   func.func @fill_2d(%m: memref<?x?xi64>, %v: i64) {
@@ -40,16 +44,18 @@ module {
   // CHECK-DAG: %[[C0:.*]] = arith.constant 0 : index
   // CHECK-DAG: %[[C1:.*]] = arith.constant 1 : index
   // CHECK-DAG: %[[C2:.*]] = arith.constant 2 : index
+  // CHECK-DAG: %[[D0:.*]] = memref.dim %[[M]], %[[C0]]
   // CHECK-DAG: %[[D1:.*]] = memref.dim %[[M]], %[[C1]]
   // CHECK-DAG: %[[D2:.*]] = memref.dim %[[M]], %[[C2]]
   // CHECK: %[[HAS_D1:.*]] = arith.cmpi sgt, %[[D1]], %[[C0]] : index
   // CHECK-NEXT: %[[HAS_D2:.*]] = arith.cmpi sgt, %[[D2]], %[[C0]] : index
   // CHECK-NEXT: %[[BOTH:.*]] = arith.andi %[[HAS_D1]], %[[HAS_D2]] : i1
-  // CHECK-NEXT: scf.if %[[BOTH]] {
+  // CHECK-NEXT: %[[BOUND:.*]] = arith.select %[[BOTH]], %[[D0]], %[[C0]] : index
+  // CHECK-NOT: scf.if
+  // LOOPS: scf.for %{{.*}} = %[[C0]] to %[[BOUND]] step
   // LOOPS-NEXT: scf.for
   // LOOPS-NEXT: scf.for
-  // LOOPS-NEXT: scf.for
-  // AFFINE-NEXT: affine.for
+  // AFFINE: affine.for %{{.*}} = 0 to %[[BOUND]] {
   // AFFINE-NEXT: affine.for
   // AFFINE-NEXT: affine.for
   // CHECK: return
@@ -59,37 +65,46 @@ module {
   }
 
   // The matmul loops are rows of `a`, columns of `b`, and columns of `a`.
-  // The last two are compared.
+  // The check tests the last two.
   // CHECK-LABEL: func.func @matmul_2d(
   // CHECK-SAME: %[[A:[^:]+]]: memref<?x?xf32> {llvm.readonly}, %[[B:[^:]+]]: memref<?x?xf32> {llvm.readonly}, %[[C:[^:]+]]: memref<?x?xf32>
   // CHECK-DAG: %[[C0:.*]] = arith.constant 0 : index
   // CHECK-DAG: %[[C1:.*]] = arith.constant 1 : index
-  // CHECK: %[[C_COLS:.*]] = memref.dim %[[C]], %[[C1]]
-  // CHECK: %[[FILL_GUARD:.*]] = arith.cmpi sgt, %[[C_COLS]], %[[C0]] : index
-  // CHECK-NEXT: scf.if %[[FILL_GUARD]] {
-  // CHECK: %[[A_COLS:.*]] = memref.dim %[[A]], %[[C1]]
+  // CHECK: %[[C_ROWS:.*]] = memref.dim %[[C]], %[[C0]]
+  // CHECK-NEXT: %[[C_COLS:.*]] = memref.dim %[[C]], %[[C1]]
+  // CHECK-NEXT: %[[HAS_C_COLS:.*]] = arith.cmpi sgt, %[[C_COLS]], %[[C0]] : index
+  // CHECK-NEXT: %[[FILL_BOUND:.*]] = arith.select %[[HAS_C_COLS]], %[[C_ROWS]], %[[C0]] : index
+  // LOOPS: scf.for %{{.*}} = %[[C0]] to %[[FILL_BOUND]] step
+  // AFFINE: affine.for %{{.*}} = 0 to %[[FILL_BOUND]] {
+  // CHECK: %[[A_ROWS:.*]] = memref.dim %[[A]], %[[C0]]
+  // CHECK-NEXT: %[[A_COLS:.*]] = memref.dim %[[A]], %[[C1]]
   // CHECK-NEXT: %[[B_COLS:.*]] = memref.dim %[[B]], %[[C1]]
-  // CHECK: %[[HAS_B_COLS:.*]] = arith.cmpi sgt, %[[B_COLS]], %[[C0]] : index
+  // CHECK-NEXT: %[[HAS_B_COLS:.*]] = arith.cmpi sgt, %[[B_COLS]], %[[C0]] : index
   // CHECK-NEXT: %[[HAS_A_COLS:.*]] = arith.cmpi sgt, %[[A_COLS]], %[[C0]] : index
   // CHECK-NEXT: %[[BOTH:.*]] = arith.andi %[[HAS_B_COLS]], %[[HAS_A_COLS]] : i1
-  // CHECK-NEXT: scf.if %[[BOTH]] {
+  // CHECK-NEXT: %[[MATMUL_BOUND:.*]] = arith.select %[[BOTH]], %[[A_ROWS]], %[[C0]] : index
+  // CHECK-NOT: scf.if
+  // LOOPS: scf.for %{{.*}} = %[[C0]] to %[[MATMUL_BOUND]] step
   // LOOPS-NEXT: scf.for
   // LOOPS-NEXT: scf.for
-  // LOOPS-NEXT: scf.for
-  // AFFINE-NEXT: affine.for
+  // AFFINE: affine.for %{{.*}} = 0 to %[[MATMUL_BOUND]] {
   // AFFINE-NEXT: affine.for
   // AFFINE-NEXT: affine.for
   // CHECK: return
   //
-  // The guarded nests keep their `scf.if` through the -O1 and -O2 passes.
+  // The -O1 and -O2 passes still cut the fill into 4x4 tiles and the matmul
+  // into 4x4x4 tiles.
   // OPT-LABEL: func.func @matmul_2d(
-  // OPT: scf.if
-  // OPT-NEXT: scf.for
-  // OPT-NEXT: scf.for
-  // OPT: scf.if
-  // OPT-NEXT: scf.for
-  // OPT-NEXT: scf.for
-  // OPT-NEXT: scf.for
+  // OPT-DAG: %[[C0:.*]] = arith.constant 0 : index
+  // OPT-DAG: %[[C4:.*]] = arith.constant 4 : index
+  // OPT: %[[FILL_BOUND:.*]] = arith.select
+  // OPT-NEXT: scf.for %{{.*}} = %[[C0]] to %[[FILL_BOUND]] step %[[C4]] {
+  // OPT-NEXT: scf.for %{{.*}} = %[[C0]] to %{{.*}} step %[[C4]] {
+  // OPT: %[[MATMUL_BOUND:.*]] = arith.select
+  // OPT-NEXT: scf.for %{{.*}} = %[[C0]] to %[[MATMUL_BOUND]] step %[[C4]] {
+  // OPT-NEXT: scf.for %{{.*}} = %[[C0]] to %{{.*}} step %[[C4]] {
+  // OPT-NEXT: scf.for %{{.*}} = %[[C0]] to %{{.*}} step %[[C4]] {
+  // OPT-NOT: scf.if
   // OPT: return
   func.func @matmul_2d(%a: memref<?x?xf32> {llvm.readonly}, %b: memref<?x?xf32> {llvm.readonly}, %c: memref<?x?xf32> {llvm.noalias}) {
     %zero = arith.constant 0.0 : f32
@@ -120,10 +135,10 @@ module {
 
   // A single loop has no inner loop to compare.
   // CHECK-LABEL: func.func @fill_1d(
-  // CHECK-NOT: scf.if
+  // CHECK-NOT: arith.select
   // LOOPS: scf.for
   // AFFINE: affine.for
-  // CHECK-NOT: scf.if
+  // CHECK-NOT: arith.select
   // CHECK: return
   func.func @fill_1d(%m: memref<?xi64>, %v: i64) {
     linalg.fill ins(%v : i64) outs(%m : memref<?xi64>)
@@ -131,10 +146,10 @@ module {
   }
 
   // CHECK-LABEL: func.func @fill_0d(
-  // CHECK-NOT: scf.if
+  // CHECK-NOT: arith.select
   // LOOPS: memref.store
   // AFFINE: affine.store
-  // CHECK-NOT: scf.if
+  // CHECK-NOT: arith.select
   // CHECK: return
   func.func @fill_0d(%m: memref<i64>, %v: i64) {
     linalg.fill ins(%v : i64) outs(%m : memref<i64>)
@@ -143,12 +158,11 @@ module {
 
   // CHECK-LABEL: func.func @static_positive(
   // CHECK-NOT: arith.cmpi
-  // CHECK-NOT: scf.if
+  // CHECK-NOT: arith.select
   // LOOPS: scf.for
   // LOOPS-NEXT: scf.for
   // AFFINE: affine.for
   // AFFINE-NEXT: affine.for
-  // CHECK-NOT: scf.if
   // CHECK: return
   func.func @static_positive(%m: memref<4x8xf32>, %v: f32) {
     linalg.fill ins(%v : f32) outs(%m : memref<4x8xf32>)
@@ -157,35 +171,150 @@ module {
 
   // CHECK-LABEL: func.func @dynamic_rows_static_columns(
   // CHECK-NOT: arith.cmpi
-  // CHECK-NOT: scf.if
+  // CHECK-NOT: arith.select
   // LOOPS: scf.for
   // LOOPS-NEXT: scf.for
   // AFFINE: affine.for
   // AFFINE-NEXT: affine.for
-  // CHECK-NOT: scf.if
   // CHECK: return
   func.func @dynamic_rows_static_columns(%m: memref<?x4xf32>, %v: f32) {
     linalg.fill ins(%v : f32) outs(%m : memref<?x4xf32>)
     return
   }
 
-  // An affine loop nest in an `scf.if` in an `affine.for` is valid, and the
-  // -O1 and -O2 passes keep the `scf.if`.
+  // The outer loops run at most 64 times, so a zero column count cannot make
+  // a long loop. These nests get no check.
+  // CHECK-LABEL: func.func @small_static_rows(
+  // CHECK-NOT: arith.cmpi
+  // CHECK-NOT: arith.select
+  // LOOPS: scf.for %{{.*}} = %{{.*}} to %c4 step
+  // AFFINE: affine.for %{{.*}} = 0 to 4 {
+  // CHECK: return
+  func.func @small_static_rows(%m: memref<4x?xi64>, %v: i64) {
+    linalg.fill ins(%v : i64) outs(%m : memref<4x?xi64>)
+    return
+  }
+
+  // CHECK-LABEL: func.func @small_static_rows_3d(
+  // CHECK-NOT: arith.cmpi
+  // CHECK-NOT: arith.select
+  // LOOPS: scf.for %{{.*}} = %{{.*}} to %c4 step
+  // LOOPS-NEXT: scf.for %{{.*}} = %{{.*}} to %c4 step
+  // AFFINE: affine.for %{{.*}} = 0 to 4 {
+  // AFFINE-NEXT: affine.for %{{.*}} = 0 to 4 {
+  // CHECK: return
+  func.func @small_static_rows_3d(%m: memref<4x4x?xi64>, %v: i64) {
+    linalg.fill ins(%v : i64) outs(%m : memref<4x4x?xi64>)
+    return
+  }
+
+  // The limit is 64 outer trips. 64 rows, or 8 x 8 outer trips, get no check.
+  // 65 rows, or 5 x 13 outer trips, get the check.
+  // CHECK-LABEL: func.func @rows_at_the_limit(
+  // CHECK-NOT: arith.select
+  // LOOPS: scf.for %{{.*}} = %{{.*}} to %c64 step
+  // AFFINE: affine.for %{{.*}} = 0 to 64 {
+  // CHECK: return
+  func.func @rows_at_the_limit(%m: memref<64x?xi64>, %v: i64) {
+    linalg.fill ins(%v : i64) outs(%m : memref<64x?xi64>)
+    return
+  }
+
+  // CHECK-LABEL: func.func @rows_above_the_limit(
+  // CHECK-DAG: %[[C65:.*]] = arith.constant 65 : index
+  // CHECK-DAG: %[[C0:.*]] = arith.constant 0 : index
+  // CHECK: %[[BOUND:.*]] = arith.select %{{.*}}, %[[C65]], %[[C0]] : index
+  // LOOPS: scf.for %{{.*}} = %[[C0]] to %[[BOUND]] step
+  // AFFINE: affine.for %{{.*}} = 0 to %[[BOUND]] {
+  // CHECK: return
+  func.func @rows_above_the_limit(%m: memref<65x?xi64>, %v: i64) {
+    linalg.fill ins(%v : i64) outs(%m : memref<65x?xi64>)
+    return
+  }
+
+  // CHECK-LABEL: func.func @outer_trips_at_the_limit_3d(
+  // CHECK-NOT: arith.select
+  // LOOPS: scf.for %{{.*}} = %{{.*}} to %c8 step
+  // LOOPS-NEXT: scf.for %{{.*}} = %{{.*}} to %c8 step
+  // AFFINE: affine.for %{{.*}} = 0 to 8 {
+  // AFFINE-NEXT: affine.for %{{.*}} = 0 to 8 {
+  // CHECK: return
+  func.func @outer_trips_at_the_limit_3d(%m: memref<8x8x?xi64>, %v: i64) {
+    linalg.fill ins(%v : i64) outs(%m : memref<8x8x?xi64>)
+    return
+  }
+
+  // CHECK-LABEL: func.func @outer_trips_above_the_limit_3d(
+  // CHECK-DAG: %[[C5:.*]] = arith.constant 5 : index
+  // CHECK-DAG: %[[C0:.*]] = arith.constant 0 : index
+  // CHECK: %[[BOUND:.*]] = arith.select %{{.*}}, %[[C5]], %[[C0]] : index
+  // LOOPS: scf.for %{{.*}} = %[[C0]] to %[[BOUND]] step
+  // LOOPS-NEXT: scf.for %{{.*}} = %{{.*}} to %c13 step
+  // AFFINE: affine.for %{{.*}} = 0 to %[[BOUND]] {
+  // AFFINE-NEXT: affine.for %{{.*}} = 0 to 13 {
+  // CHECK: return
+  func.func @outer_trips_above_the_limit_3d(%m: memref<5x13x?xi64>, %v: i64) {
+    linalg.fill ins(%v : i64) outs(%m : memref<5x13x?xi64>)
+    return
+  }
+
+  // 2^62 rows is a long loop, so this nest gets the check. The outer bound
+  // of the loop was the constant 2^62.
+  // CHECK-LABEL: func.func @large_static_rows(
+  // CHECK-SAME: %[[M:[^:]+]]: memref<4611686018427387904x?xi8>
+  // CHECK-DAG: %[[ROWS:.*]] = arith.constant 4611686018427387904 : index
+  // CHECK-DAG: %[[C0:.*]] = arith.constant 0 : index
+  // CHECK-DAG: %[[C1:.*]] = arith.constant 1 : index
+  // CHECK: %[[COLS:.*]] = memref.dim %[[M]], %[[C1]]
+  // CHECK-NEXT: %[[HAS_COLS:.*]] = arith.cmpi sgt, %[[COLS]], %[[C0]] : index
+  // CHECK-NEXT: %[[BOUND:.*]] = arith.select %[[HAS_COLS]], %[[ROWS]], %[[C0]] : index
+  // LOOPS: scf.for %{{.*}} = %[[C0]] to %[[BOUND]] step
+  // AFFINE: affine.for %{{.*}} = 0 to %[[BOUND]] {
+  // CHECK: return
+  func.func @large_static_rows(%m: memref<4611686018427387904x?xi8>, %v: i8) {
+    linalg.fill ins(%v : i8) outs(%m : memref<4611686018427387904x?xi8>)
+    return
+  }
+
+  // The middle extent is not a constant, so the outer loops can run long. The
+  // check covers the middle and the last extent.
+  // CHECK-LABEL: func.func @small_static_rows_dynamic_middle(
+  // CHECK-SAME: %[[M:[^:]+]]: memref<4x?x?xi64>
+  // CHECK-DAG: %[[C0:.*]] = arith.constant 0 : index
+  // CHECK-DAG: %[[C1:.*]] = arith.constant 1 : index
+  // CHECK-DAG: %[[C2:.*]] = arith.constant 2 : index
+  // CHECK-DAG: %[[C4:.*]] = arith.constant 4 : index
+  // CHECK-DAG: %[[D1:.*]] = memref.dim %[[M]], %[[C1]]
+  // CHECK-DAG: %[[D2:.*]] = memref.dim %[[M]], %[[C2]]
+  // CHECK: %[[HAS_D1:.*]] = arith.cmpi sgt, %[[D1]], %[[C0]] : index
+  // CHECK-NEXT: %[[HAS_D2:.*]] = arith.cmpi sgt, %[[D2]], %[[C0]] : index
+  // CHECK-NEXT: %[[BOTH:.*]] = arith.andi %[[HAS_D1]], %[[HAS_D2]] : i1
+  // CHECK-NEXT: %[[BOUND:.*]] = arith.select %[[BOTH]], %[[C4]], %[[C0]] : index
+  // LOOPS: scf.for %{{.*}} = %[[C0]] to %[[BOUND]] step
+  // AFFINE: affine.for %{{.*}} = 0 to %[[BOUND]] {
+  // CHECK: return
+  func.func @small_static_rows_dynamic_middle(%m: memref<4x?x?xi64>, %v: i64) {
+    linalg.fill ins(%v : i64) outs(%m : memref<4x?x?xi64>)
+    return
+  }
+
+  // The bound of an `affine.for` must be a value made outside every loop.
+  // The buffer exists before the outer loop, so the affine pass makes the
+  // bound there and keeps `affine.for` loops.
   // CHECK-LABEL: func.func @fill_in_affine_loop(
-  // CHECK: affine.for
-  // CHECK: arith.cmpi sgt
-  // CHECK-NEXT: scf.if
+  // LOOPS: affine.for
+  // LOOPS: %[[BOUND:.*]] = arith.select
+  // LOOPS: scf.for %{{.*}} = %{{.*}} to %[[BOUND]] step
   // LOOPS-NEXT: scf.for
-  // LOOPS-NEXT: scf.for
+  // AFFINE: %[[BOUND:.*]] = arith.select
   // AFFINE-NEXT: affine.for
+  // AFFINE: affine.for %{{.*}} = 0 to %[[BOUND]] {
   // AFFINE-NEXT: affine.for
   // CHECK: return
   // OPT-LABEL: func.func @fill_in_affine_loop(
-  // OPT: scf.for
-  // OPT: arith.cmpi sgt
-  // OPT-NEXT: scf.if
+  // OPT: %[[BOUND:.*]] = arith.select
   // OPT-NEXT: scf.for
-  // OPT-NEXT: scf.for
+  // OPT: scf.for %{{.*}} = %{{.*}} to %[[BOUND]] step
   // OPT: return
   func.func @fill_in_affine_loop(%m: memref<?x?xi64> {llvm.noalias}, %n: index, %v: i64) {
     affine.for %i = 0 to %n {
@@ -194,15 +323,262 @@ module {
     return
   }
 
+  // The loop makes the buffer, and its row count is the loop counter `%i`.
+  // So the `arith.select` bound must stay in the loop. A value made in a
+  // loop is not a valid bound for an `affine.for`, so the affine pass makes
+  // `scf.for` loops.
+  // CHECK-LABEL: func.func @fill_alloc_in_affine_loop(
+  // CHECK: affine.for %[[I:.*]] = 0 to
+  // CHECK-NEXT: memref.alloc(%[[I]],
+  // CHECK: %[[BOUND:.*]] = arith.select %{{.*}}, %[[I]], %{{.*}} : index
+  // CHECK-NEXT: scf.for %{{.*}} = %{{.*}} to %[[BOUND]] step
+  // CHECK-NEXT: scf.for
+  // CHECK: return
+  // OPT-LABEL: func.func @fill_alloc_in_affine_loop(
+  // OPT: memref.alloc(%[[ROWS:[^,]+]],
+  // OPT: %[[BOUND:.*]] = arith.select %{{.*}}, %[[ROWS]], %{{.*}} : index
+  // OPT-NEXT: scf.for %{{.*}} = %{{.*}} to %[[BOUND]] step
+  // OPT: return
+  func.func private @use(memref<?x?xi64>)
+  func.func @fill_alloc_in_affine_loop(%n: index, %v: i64) {
+    affine.for %i = 0 to %n {
+      %m = memref.alloc(%i, %n) : memref<?x?xi64>
+      linalg.fill ins(%v : i64) outs(%m : memref<?x?xi64>)
+      func.call @use(%m) : (memref<?x?xi64>) -> ()
+      memref.dealloc %m : memref<?x?xi64>
+    }
+    return
+  }
+
+  // The loop makes the buffer, but its sizes exist before the loop. So the
+  // affine pass makes the bound before the loop and keeps `affine.for` loops.
+  // After the -O1 passes, the bound is still before the loop, and the loop
+  // holds one `memref.alloc`.
+  // CHECK-LABEL: func.func @fill_alloc_in_affine_loop_invariant_sizes(
+  // CHECK-SAME: %[[N:[^:]+]]: index, %[[K:[^:]+]]: index
+  // LOOPS: affine.for
+  // LOOPS: %[[BOUND:.*]] = arith.select
+  // LOOPS: scf.for %{{.*}} = %{{.*}} to %[[BOUND]] step
+  // AFFINE: %[[BOUND:.*]] = arith.select %{{.*}}, %[[N]], %{{.*}} : index
+  // AFFINE-NEXT: affine.for %{{.*}} = 0 to %[[N]] {
+  // AFFINE-NEXT: %[[ALLOC:.*]] = memref.alloc(%[[N]], %[[K]])
+  // AFFINE-NEXT: affine.for %{{.*}} = 0 to %[[BOUND]] {
+  // AFFINE-NEXT: affine.for %{{.*}} = 0 to %[[K]] {
+  // AFFINE-NEXT: affine.store %{{.*}}, %[[ALLOC]]
+  // CHECK: return
+  // OPT-LABEL: func.func @fill_alloc_in_affine_loop_invariant_sizes(
+  // OPT: %[[BOUND:.*]] = arith.select
+  // OPT-NEXT: scf.for
+  // OPT: memref.alloc
+  // OPT-NOT: memref.alloc
+  // OPT: scf.for %{{.*}} = %{{.*}} to %[[BOUND]] step
+  // OPT-NOT: memref.alloc
+  // OPT: return
+  func.func @fill_alloc_in_affine_loop_invariant_sizes(%n: index, %k: index, %v: i64) {
+    affine.for %i = 0 to %n {
+      %m = memref.alloc(%n, %k) : memref<?x?xi64>
+      linalg.fill ins(%v : i64) outs(%m : memref<?x?xi64>)
+      func.call @use(%m) : (memref<?x?xi64>) -> ()
+      memref.dealloc %m : memref<?x?xi64>
+    }
+    return
+  }
+
+  // The loop makes the buffer `%c`. Its sizes are `memref.dim` ops in the
+  // loop, but they read `%a` and `%b`, which exist before the loop. So the
+  // affine pass makes both bounds before the loop. The fill and the matmul
+  // keep `affine.for` loops. After the -O1 passes, the bounds are still before
+  // the loop, and the passes cut the loop into tiles of 4.
+  // CHECK-LABEL: func.func @matmul_alloc_in_affine_loop(
+  // LOOPS: affine.for
+  // LOOPS: arith.select
+  // LOOPS-NEXT: scf.for
+  // AFFINE-DAG: %[[BOTH:.*]] = arith.andi
+  // AFFINE-DAG: %[[MATMUL_BOUND:.*]] = arith.select %[[BOTH]],
+  // AFFINE-DAG: %[[FILL_BOUND:.*]] = arith.select
+  // AFFINE: affine.for %{{.*}} = 0 to %{{.*}} {
+  // AFFINE: memref.alloc
+  // AFFINE-NEXT: affine.for %{{.*}} = 0 to %[[FILL_BOUND]] {
+  // AFFINE-NEXT: affine.for
+  // AFFINE-NEXT: affine.store
+  // AFFINE: affine.for %{{.*}} = 0 to %[[MATMUL_BOUND]] {
+  // AFFINE-NEXT: affine.for
+  // AFFINE-NEXT: affine.for
+  // CHECK: return
+  // OPT-LABEL: func.func @matmul_alloc_in_affine_loop(
+  // OPT-DAG: %[[C0:.*]] = arith.constant 0 : index
+  // OPT-DAG: %[[C4:.*]] = arith.constant 4 : index
+  // OPT-DAG: %[[BOTH:.*]] = arith.andi
+  // OPT-DAG: %[[MATMUL_BOUND:.*]] = arith.select %[[BOTH]],
+  // OPT-DAG: %[[FILL_BOUND:.*]] = arith.select
+  // OPT: scf.for %{{.*}} = %[[C0]] to %{{.*}} step %[[C4]] {
+  // OPT: memref.alloc
+  // OPT: scf.for %{{.*}} = %[[C0]] to %[[FILL_BOUND]] step
+  // OPT: scf.for %{{.*}} = %[[C0]] to %[[MATMUL_BOUND]] step
+  // OPT-NOT: arith.select
+  // OPT: return
+  func.func private @use_f32(memref<?x?xf32>)
+  func.func @matmul_alloc_in_affine_loop(%a: memref<?x?xf32> {llvm.readonly}, %b: memref<?x?xf32> {llvm.readonly}, %n: index) {
+    %zero = arith.constant 0.0 : f32
+    affine.for %i = 0 to %n {
+      %c0 = arith.constant 0 : index
+      %c1 = arith.constant 1 : index
+      %rows = memref.dim %a, %c0 : memref<?x?xf32>
+      %cols = memref.dim %b, %c1 : memref<?x?xf32>
+      %c = memref.alloc(%rows, %cols) : memref<?x?xf32>
+      linalg.fill ins(%zero : f32) outs(%c : memref<?x?xf32>)
+      linalg.matmul ins(%a, %b : memref<?x?xf32>, memref<?x?xf32>) outs(%c : memref<?x?xf32>)
+      func.call @use_f32(%c) : (memref<?x?xf32>) -> ()
+      memref.dealloc %c : memref<?x?xf32>
+    }
+    return
+  }
+
+  // The `memref.dim` reads size `%idx` of `%a` only when `%idx` is in range.
+  // So the affine pass must not move it before the `scf.if`. The bound stays
+  // in the `scf.if`, and the fill becomes `scf.for` loops.
+  // CHECK-LABEL: func.func @fill_dynamic_dim_in_scf_if(
+  // CHECK-SAME: %[[A:[^:]+]]: memref<?x?xf32> {llvm.readonly}, %[[IDX:[^:]+]]: index
+  // AFFINE-NOT: memref.dim %[[A]], %[[IDX]]
+  // AFFINE-NOT: arith.select
+  // AFFINE: scf.if
+  // AFFINE: memref.dim %[[A]], %[[IDX]]
+  // AFFINE: %[[BOUND:.*]] = arith.select
+  // AFFINE-NEXT: scf.for %{{.*}} = %{{.*}} to %[[BOUND]] step
+  // AFFINE-NEXT: scf.for
+  // CHECK: return
+  // OPT-LABEL: func.func @fill_dynamic_dim_in_scf_if(
+  // OPT: scf.if
+  // OPT: memref.dim
+  // OPT: arith.select
+  // OPT: return
+  func.func @fill_dynamic_dim_in_scf_if(%a: memref<?x?xf32> {llvm.readonly}, %idx: index) {
+    %zero = arith.constant 0.0 : f32
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    %in_range = arith.cmpi ult, %idx, %c2 : index
+    scf.if %in_range {
+      %rows = memref.dim %a, %idx : memref<?x?xf32>
+      %cols = memref.dim %a, %c1 : memref<?x?xf32>
+      %c = memref.alloc(%rows, %cols) : memref<?x?xf32>
+      linalg.fill ins(%zero : f32) outs(%c : memref<?x?xf32>)
+      func.call @use_f32(%c) : (memref<?x?xf32>) -> ()
+      memref.dealloc %c : memref<?x?xf32>
+    }
+    return
+  }
+
+  // The `memref.dim` ops read sizes 0 and 1 of `%u` only when `%u` has two
+  // sizes. Their indexes are constants, but the affine pass must not move
+  // them before the `scf.if` either.
+  // CHECK-LABEL: func.func @fill_unranked_dim_in_scf_if(
+  // CHECK-SAME: %[[U:[^:]+]]: memref<*xf32>
+  // AFFINE-NOT: memref.dim %[[U]]
+  // AFFINE-NOT: arith.select
+  // AFFINE: scf.if
+  // AFFINE: memref.dim %[[U]]
+  // AFFINE: %[[BOUND:.*]] = arith.select
+  // AFFINE-NEXT: scf.for %{{.*}} = %{{.*}} to %[[BOUND]] step
+  // AFFINE-NEXT: scf.for
+  // CHECK: return
+  // OPT-LABEL: func.func @fill_unranked_dim_in_scf_if(
+  // OPT: scf.if
+  // OPT: memref.dim
+  // OPT: arith.select
+  // OPT: return
+  func.func @fill_unranked_dim_in_scf_if(%u: memref<*xf32> {llvm.readonly}) {
+    %zero = arith.constant 0.0 : f32
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    %rank = memref.rank %u : memref<*xf32>
+    %is_2d = arith.cmpi eq, %rank, %c2 : index
+    scf.if %is_2d {
+      %rows = memref.dim %u, %c0 : memref<*xf32>
+      %cols = memref.dim %u, %c1 : memref<*xf32>
+      %c = memref.alloc(%rows, %cols) : memref<?x?xf32>
+      linalg.fill ins(%zero : f32) outs(%c : memref<?x?xf32>)
+      func.call @use_f32(%c) : (memref<?x?xf32>) -> ()
+      memref.dealloc %c : memref<?x?xf32>
+    }
+    return
+  }
+
+  // A constant index below zero is out of range for `memref.dim`. The affine
+  // pass must not move it before the `scf.if`.
+  // CHECK-LABEL: func.func @fill_negative_dim_in_scf_if(
+  // CHECK-SAME: %[[A:[^:]+]]: memref<?x?xf32>
+  // AFFINE-NOT: memref.dim %[[A]]
+  // AFFINE-NOT: arith.select
+  // AFFINE: scf.if
+  // AFFINE: memref.dim %[[A]]
+  // AFFINE: %[[BOUND:.*]] = arith.select
+  // AFFINE-NEXT: scf.for %{{.*}} = %{{.*}} to %[[BOUND]] step
+  // AFFINE-NEXT: scf.for
+  // CHECK: return
+  // OPT-LABEL: func.func @fill_negative_dim_in_scf_if(
+  // OPT: scf.if
+  // OPT: memref.dim
+  // OPT: arith.select
+  // OPT: return
+  func.func @fill_negative_dim_in_scf_if(%a: memref<?x?xf32> {llvm.readonly}, %cond: i1) {
+    %zero = arith.constant 0.0 : f32
+    %cneg = arith.constant -1 : index
+    %c1 = arith.constant 1 : index
+    scf.if %cond {
+      %rows = memref.dim %a, %cneg : memref<?x?xf32>
+      %cols = memref.dim %a, %c1 : memref<?x?xf32>
+      %c = memref.alloc(%rows, %cols) : memref<?x?xf32>
+      linalg.fill ins(%zero : f32) outs(%c : memref<?x?xf32>)
+      func.call @use_f32(%c) : (memref<?x?xf32>) -> ()
+      memref.dealloc %c : memref<?x?xf32>
+    }
+    return
+  }
+
+  // The loop makes the buffer `%c`. Its sizes are `memref.dim` ops of `%a`,
+  // and the first size of `%a` is zero. When the affine pass moves the sizes
+  // before the loop, the first size becomes the constant 0. So the fill
+  // becomes no loops.
+  // CHECK-LABEL: func.func @fill_hoisted_static_zero_dim_in_affine_loop(
+  // AFFINE-NOT: arith.select
+  // AFFINE: affine.for
+  // AFFINE: %[[ALLOC:.*]] = memref.alloc
+  // AFFINE-NOT: for
+  // AFFINE-NOT: store
+  // AFFINE: func.call @use_3d(%[[ALLOC]])
+  // AFFINE-NEXT: memref.dealloc %[[ALLOC]]
+  // AFFINE-NEXT: }
+  // CHECK: return
+  func.func private @use_3d(memref<?x?x?xf32>)
+  func.func @fill_hoisted_static_zero_dim_in_affine_loop(%a: memref<0x4x?xf32> {llvm.readonly}, %n: index) {
+    %zero = arith.constant 0.0 : f32
+    affine.for %i = 0 to %n {
+      %c0 = arith.constant 0 : index
+      %c1 = arith.constant 1 : index
+      %c2 = arith.constant 2 : index
+      %d0 = memref.dim %a, %c0 : memref<0x4x?xf32>
+      %d1 = memref.dim %a, %c1 : memref<0x4x?xf32>
+      %d2 = memref.dim %a, %c2 : memref<0x4x?xf32>
+      %c = memref.alloc(%d0, %d1, %d2) : memref<?x?x?xf32>
+      linalg.fill ins(%zero : f32) outs(%c : memref<?x?x?xf32>)
+      func.call @use_3d(%c) : (memref<?x?x?xf32>) -> ()
+      memref.dealloc %c : memref<?x?x?xf32>
+    }
+    return
+  }
+
   // A fill in a GPU kernel becomes loops when `convert-vx-to-standard` makes
-  // the device copy. The kernel and its `gpu.func` copy get the same guard.
+  // the device copy. The kernel and its `gpu.func` copy get the same check.
   // DEVICE-LABEL: vx.kernel @device_fill_2d(
+  // DEVICE: %[[ROWS:.*]] = memref.dim %{{.*}}, %c0{{[_0-9]*}} :
   // DEVICE: %[[COLS:.*]] = memref.dim %{{.*}}, %c1{{[_0-9]*}} :
-  // DEVICE: %[[HAS_COLS:.*]] = arith.cmpi sgt, %[[COLS]], %{{.*}} : index
-  // DEVICE-NEXT: scf.if %[[HAS_COLS]] {
-  // DEVICE-NEXT: scf.for
+  // DEVICE: %[[HAS_COLS:.*]] = arith.cmpi sgt, %[[COLS]], %[[ZERO:.*]] : index
+  // DEVICE-NEXT: %[[BOUND:.*]] = arith.select %[[HAS_COLS]], %[[ROWS]], %[[ZERO]] : index
+  // DEVICE-NEXT: scf.for %{{.*}} = %{{.*}} to %[[BOUND]] step
   // DEVICE-NEXT: scf.for
   // DEVICE-NEXT: memref.store
+  // DEVICE-NOT: scf.if
   // DEVICE: vx.return
   vx.kernel @device_fill_2d(100) {arch = "nvptx64"} : (memref<?x?xi64>, i64) -> () {
   ^bb0(%m: memref<?x?xi64>, %v: i64):
@@ -211,10 +587,10 @@ module {
   }
 
   // DEVICE-LABEL: vx.kernel @device_fill_1d(
-  // DEVICE-NOT: scf.if
+  // DEVICE-NOT: arith.select
   // DEVICE: scf.for
   // DEVICE-NEXT: memref.store
-  // DEVICE-NOT: scf.if
+  // DEVICE-NOT: arith.select
   // DEVICE: vx.return
   vx.kernel @device_fill_1d(100) {arch = "nvptx64"} : (memref<?xi64>, i64) -> () {
   ^bb0(%m: memref<?xi64>, %v: i64):
@@ -223,13 +599,12 @@ module {
   }
 
   // Every thread must reach the barrier after a shared-memory fill, so the
-  // barrier is after the `scf.if`, not in it.
+  // barrier is after the loops, not in them.
   // DEVICE-LABEL: vx.kernel @device_fill_shared_2d(
-  // DEVICE: scf.if
-  // DEVICE-NEXT: scf.for
+  // DEVICE: %[[BOUND:.*]] = arith.select
+  // DEVICE-NEXT: scf.for %{{.*}} = %{{.*}} to %[[BOUND]] step
   // DEVICE-NEXT: scf.for
   // DEVICE-NEXT: memref.store
-  // DEVICE-NEXT: }
   // DEVICE-NEXT: }
   // DEVICE-NEXT: }
   // DEVICE-NEXT: vx.barrier
@@ -241,7 +616,7 @@ module {
   }
 
   // DEVICE-LABEL: vx.kernel @device_fill_0d(
-  // DEVICE-NOT: scf.if
+  // DEVICE-NOT: arith.select
   // DEVICE-NOT: scf.for
   // DEVICE: memref.store
   // DEVICE-NEXT: vx.return
@@ -264,14 +639,13 @@ module {
 
   // DEVICE-LABEL: gpu.func @device_fill_2d(
   // DEVICE: arith.cmpi sgt
-  // DEVICE-NEXT: scf.if
-  // DEVICE-NEXT: scf.for
+  // DEVICE-NEXT: %[[BOUND:.*]] = arith.select
+  // DEVICE-NEXT: scf.for %{{.*}} = %{{.*}} to %[[BOUND]] step
   // DEVICE-NEXT: scf.for
   // DEVICE: gpu.return
   // DEVICE-LABEL: gpu.func @device_fill_shared_2d(
-  // DEVICE: scf.if
+  // DEVICE: arith.select
   // DEVICE: memref.store
-  // DEVICE-NEXT: }
   // DEVICE-NEXT: }
   // DEVICE-NEXT: }
   // DEVICE-NEXT: gpu.barrier

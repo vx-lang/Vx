@@ -296,10 +296,13 @@ module {
         lower_to_llvm(&context, &mut module).expect("lower_to_llvm");
         let ir = module.as_operation().to_string();
         // The loops compare the counter with the bound by `slt`. Only the check
-        // that the column count is above zero uses `sgt`.
+        // that the column count is above zero uses `sgt`. The select picks the
+        // row count or zero as the bound of the outer loop.
         let fill_2d = function_text(&ir, "fill_2d");
         assert!(
-            fill_2d.contains("llvm.icmp \"sgt\"") && fill_2d.contains("llvm.store"),
+            fill_2d.contains("llvm.icmp \"sgt\"")
+                && fill_2d.contains("llvm.select")
+                && fill_2d.contains("llvm.store"),
             "fill_2d does not check its column count before its loops:\n{fill_2d}"
         );
         let fill_no_columns = function_text(&ir, "fill_no_columns");

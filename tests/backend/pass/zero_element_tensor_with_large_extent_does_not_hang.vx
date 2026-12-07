@@ -8,8 +8,10 @@
 // A tensor of shape [2^62, 0] has no elements. Code that sets or reads each
 // element must not count to 2^62 in an outer loop when an inner loop has no
 // steps. Each `empty` function makes such a tensor, and the test passes only
-// if the program ends. Each `full` function uses a tensor that has elements,
-// and checks the values that the loops wrote.
+// if the program ends. Each one reads an element only if `zero` is above zero.
+// That never happens, but the optimizer cannot know it, so it keeps the loops.
+// Each `full` function uses a tensor that has elements, and checks the values
+// that the loops wrote.
 //
 // RUN: vxc %s 2>&1 | FileCheck %s
 // RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s
@@ -17,10 +19,9 @@
 // RUN: vxc %s -O2 2>&1 | FileCheck %s
 //
 // CHECK: {{^}}empty new and fill: 0 0{{$}}
-// CHECK-NEXT: {{^}}empty 3d: 0 0 0{{$}}
+// CHECK-NEXT: {{^}}empty 3d: 0 0 0 0{{$}}
 // CHECK-NEXT: {{^}}empty static outer: 0{{$}}
 // CHECK-NEXT: {{^}}empty add, map, matmul: 0 0 0{{$}}
-// CHECK-NEXT: {{^}}empty matmul with a run-time zero: 0{{$}}
 // CHECK-NEXT: {{^}}full new and fill: 0 7 7 7{{$}}
 // CHECK-NEXT: {{^}}full add and map: 10 12 8 9{{$}}
 // CHECK-NEXT: {{^}}full matmul: 0 0 0 0 0 0 19 22 43 50{{$}}
@@ -29,8 +30,8 @@ extern "C" {
   fn getpid() -> i32;
 }
 
-// A zero that only the running program knows, so `-O2` cannot remove the
-// loops that use it.
+// A zero that only the running program knows, so `-O1` and `-O2` cannot
+// remove the loops that use it.
 fn run_time_zero() -> i64 {
   if unsafe { getpid() } < 0 {
     return 1i64;
@@ -42,6 +43,9 @@ fn empty_new_and_fill(big : i64, zero : i64) -> i32 {
   let a = Tensor<i64, [?, ?]>::new([big, zero]);
   let b = Tensor<i64, [?, ?]>::fill([big, zero], 7i64);
   println!("empty new and fill: {} {}", a.extent(1), b.extent(1));
+  if zero > 0 {
+    println!("{} {}", a[0][0], b[0][0]);
+  }
   return 0;
 }
 
@@ -49,13 +53,20 @@ fn empty_3d(one : i64, big : i64, zero : i64) -> i32 {
   let a = Tensor<i64, [?, ?, ?]>::new([one, big, zero]);
   let b = Tensor<i64, [?, ?, ?]>::new([big, zero, one]);
   let c = Tensor<i64, [?, ?, ?]>::fill([zero, big, one], 7i64);
-  println!("empty 3d: {} {} {}", a.extent(2), b.extent(1), c.extent(0));
+  let d = Tensor<i64, [4, ?, ?]>::new([4i64, big, zero]);
+  println!("empty 3d: {} {} {} {}", a.extent(2), b.extent(1), c.extent(0), d.extent(2));
+  if zero > 0 {
+    println!("{} {} {} {}", a[0][0][0], b[0][0][0], c[0][0][0], d[0][0][0]);
+  }
   return 0;
 }
 
 fn empty_static_outer(zero : i64) -> i32 {
   let a = Tensor<i8, [4611686018427387904, ?]>::new([4611686018427387904i64, zero]);
   println!("empty static outer: {}", a.extent(1));
+  if zero > 0 {
+    println!("{}", a[0][0]);
+  }
   return 0;
 }
 
@@ -68,16 +79,9 @@ fn empty_add_map_matmul(big : i64, zero : i64) -> i32 {
   let rhs = Tensor<f32, [?, ?]>::new([zero, zero]);
   let product = &lhs @ &rhs;
   println!("empty add, map, matmul: {} {} {}", sum.extent(1), plus_one.extent(1), product.extent(1));
-  return 0;
-}
-
-fn empty_matmul_with_a_run_time_zero() -> i32 {
-  let b = run_time_zero();
-  let a = 4611686018427387904i64 + b;
-  let lhs = Tensor<f32, [?, ?]>::new([a, b]);
-  let rhs = Tensor<f32, [?, ?]>::new([b, b]);
-  let product = &lhs @ &rhs;
-  println!("empty matmul with a run-time zero: {}", product.extent(1));
+  if zero > 0 {
+    println!("{} {} {}", sum[0][0] as i64, plus_one[0][0] as i64, product[0][0] as i64);
+  }
   return 0;
 }
 
@@ -135,10 +139,12 @@ fn full_matmul() -> i32 {
 }
 
 fn main() -> i32 {
-  let big = 4611686018427387904i64;
-  let zero = 0i64;
-  let done = empty_new_and_fill(big, zero) + empty_3d(1i64, big, zero) + empty_static_outer(zero)
-  + empty_add_map_matmul(big, zero) + empty_matmul_with_a_run_time_zero() + full_new_and_fill()
-  + full_add_and_map() + full_matmul();
+  // At -O1 and -O2 the optimizer inlines the functions, so a constant zero here
+  // would remove their loops before the check for an empty inner extent.
+  let zero = run_time_zero();
+  let big = 4611686018427387904i64 + zero;
+  let one = 1i64 + zero;
+  let done = empty_new_and_fill(big, zero) + empty_3d(one, big, zero) + empty_static_outer(zero)
+  + empty_add_map_matmul(big, zero) + full_new_and_fill() + full_add_and_map() + full_matmul();
   return done;
 }

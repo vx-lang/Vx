@@ -2438,13 +2438,6 @@ static LogicalResult diagnoseUnrunnableSpawns(Operation *root) {
   return success(!failed);
 }
 
-/// Dialects the NVPTX pipeline in this file can lower to a device.
-///
-/// An allow-list, not a list of known-bad ops, and deliberately so: a kernel
-/// body that grows something new should stop getting a device copy until
-/// someone has decided what that op means on a GPU. The other direction fails
-/// late and quietly -- an image that compiles but cannot load, blamed at the
-/// far end on whatever the worker says last.
 // True if a shape or loop-range list has a static extent of zero or less.
 static bool hasNonPositiveStaticExtent(ArrayRef<int64_t> extents) {
   return llvm::any_of(extents, [](int64_t size) {
@@ -2461,30 +2454,58 @@ static bool hasNonPositiveConstantExtent(ArrayRef<OpFoldResult> extents) {
   });
 }
 
-// A condition that is true when every extent after the first is above zero,
-// or a null value when no such extent can be zero. A loop nest runs its outer
-// loop to the end even when an inner loop has no iteration. For a tensor of
-// shape [2^62, 0], that outer loop does not end in practice.
-static Value buildPositiveInnerExtentsGuard(OpBuilder &b, Location loc,
-                                            ArrayRef<OpFoldResult> extents) {
-  if (extents.size() <= 1)
-    return Value();
-  Value zero;
-  Value guard;
-  for (OpFoldResult extent : llvm::drop_begin(extents)) {
+// A loop nest runs its outer loop to the end even when an inner loop has no
+// iteration. For a tensor of shape [2^62, 0], that outer loop does not end in
+// practice. This returns the outer extent, or zero when an inner extent is
+// zero, as a bound for the outer loop. It returns a null value when no inner
+// extent can be zero, or when the loops outside it run at most 64 times. The
+// caller already removed a nest with a constant extent of zero or less.
+static Value clampOuterExtent(OpBuilder &b, Location loc,
+                              ArrayRef<OpFoldResult> extents) {
+  auto isPositiveConstant = [](OpFoldResult extent) {
     std::optional<int64_t> c = getConstantIntValue(extent);
-    if (c && *c > 0)
+    return c && *c > 0;
+  };
+  // The last extent after the first that can be zero.
+  int64_t last = static_cast<int64_t>(extents.size()) - 1;
+  while (last > 0 && isPositiveConstant(extents[last]))
+    --last;
+  if (last <= 0)
+    return Value();
+  constexpr int64_t kMaxUnguardedOuterTrips = 64;
+  int64_t outerTrips = 1;
+  bool outerLoopsAreShort =
+      llvm::all_of(extents.take_front(last), [&](OpFoldResult extent) {
+        std::optional<int64_t> c = getConstantIntValue(extent);
+        if (!c || *c > kMaxUnguardedOuterTrips / outerTrips)
+          return false;
+        assert(*c > 0 && "the caller removed a nest with an empty extent");
+        outerTrips *= *c;
+        return true;
+      });
+  if (outerLoopsAreShort)
+    return Value();
+  Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+  Value guard;
+  for (OpFoldResult extent : extents.slice(1, last)) {
+    if (isPositiveConstant(extent))
       continue;
-    if (!zero)
-      zero = b.create<arith::ConstantIndexOp>(loc, 0);
     Value positive = b.create<arith::CmpIOp>(
         loc, arith::CmpIPredicate::sgt,
         getValueOrCreateConstantIndexOp(b, loc, extent), zero);
     guard = guard ? b.create<arith::AndIOp>(loc, guard, positive) : positive;
   }
-  return guard;
+  return b.create<arith::SelectOp>(
+      loc, guard, getValueOrCreateConstantIndexOp(b, loc, extents[0]), zero);
 }
 
+/// Dialects the NVPTX pipeline in this file can lower to a device.
+///
+/// An allow-list, not a list of known-bad ops, and deliberately so: a kernel
+/// body that grows something new should stop getting a device copy until
+/// someone has decided what that op means on a GPU. The other direction fails
+/// late and quietly -- an image that compiles but cannot load, blamed at the
+/// far end on whatever the worker says last.
 /// A `linalg.fill` of a buffer, as loops over its dimensions storing the value
 /// in each element, in the `scf` and `memref` a device kernel can hold. A fill
 /// of a buffer with no dimensions is one store.
@@ -2530,43 +2551,31 @@ static void fillToDeviceLoops(linalg::FillOp fill) {
     fill.erase();
     return;
   }
-  auto finish = [&]() {
-    // The barrier stays outside any guard, so every thread reaches it.
+  if (hasNonPositiveStaticExtent(type.getShape())) {
     if (sync)
       b.create<vx::BarrierOp>(loc);
     fill.erase();
-  };
-  if (hasNonPositiveStaticExtent(type.getShape())) {
-    finish();
     return;
   }
-  SmallVector<Value> upper;
+  SmallVector<Value> lower, upper, step;
   SmallVector<OpFoldResult> extents;
   for (int64_t d = 0; d < type.getRank(); ++d) {
+    lower.push_back(b.create<arith::ConstantIndexOp>(loc, 0));
     upper.push_back(b.createOrFold<memref::DimOp>(loc, buffer, d));
+    step.push_back(b.create<arith::ConstantIndexOp>(loc, 1));
     extents.push_back(upper.back());
   }
-  if (hasNonPositiveConstantExtent(extents)) {
-    finish();
-    return;
-  }
-  SmallVector<Value> lower, step;
-  for (int64_t d = 0; d < type.getRank(); ++d) {
-    lower.push_back(b.create<arith::ConstantIndexOp>(loc, 0));
-    step.push_back(b.create<arith::ConstantIndexOp>(loc, 1));
-  }
-  {
-    OpBuilder::InsertionGuard insertion(b);
-    if (Value guard = buildPositiveInnerExtentsGuard(b, loc, extents)) {
-      auto ifOp = b.create<scf::IfOp>(loc, guard, /*withElseRegion=*/false);
-      b.setInsertionPointToStart(ifOp.thenBlock());
-    }
+  if (!hasNonPositiveConstantExtent(extents)) {
+    if (Value clamped = clampOuterExtent(b, loc, extents))
+      upper[0] = clamped;
     scf::buildLoopNest(b, loc, lower, upper, step,
                        [&](OpBuilder &nested, Location at, ValueRange ivs) {
                          nested.create<memref::StoreOp>(at, value, buffer, ivs);
                        });
   }
-  finish();
+  if (sync)
+    b.create<vx::BarrierOp>(loc);
+  fill.erase();
 }
 
 //===----------------------------------------------------------------------===//
@@ -14877,11 +14886,11 @@ struct OnFunctionsUsingPass
   OpPassManager nested{OpPassManager::Nesting::Implicit};
 };
 
-// Lowers a linalg op on buffers to a loop nest, and erases the op. With
+// Lowers a linalg op on buffers to a loop nest, and removes the op. With
 // `preferAffine`, the loops are `affine.for` where every bound is an affine
-// dimension, and `scf.for` otherwise. An op with a zero extent becomes no
-// loops. Where an inner extent can be zero at run time, an `scf.if` around the
-// nest skips the outer loop.
+// symbol or dimension, and `scf.for` otherwise. An op with a zero extent
+// becomes no loops. Where an inner extent can be zero at run time, the outer
+// loop runs to zero instead of to its extent. See `clampOuterExtent`.
 static LogicalResult lowerLinalgOpToLoops(PatternRewriter &rewriter,
                                           linalg::LinalgOp op,
                                           bool preferAffine) {
@@ -14890,6 +14899,33 @@ static LogicalResult lowerLinalgOpToLoops(PatternRewriter &rewriter,
   if (hasNonPositiveStaticExtent(op.getStaticLoopRanges())) {
     rewriter.eraseOp(op);
     return success();
+  }
+  // The bound of an `affine.for` must be an affine symbol. A value made in a
+  // loop is not one, so make the extents before the outermost loop around
+  // the op when its buffers exist there. A buffer made in the loop can have
+  // sizes that exist before it. It can also have sizes that are a
+  // `memref.dim` of a buffer that exists before it, with a constant index
+  // that is in range. Then only the clamped bound moves there.
+  OpBuilder::InsertionGuard insertion(rewriter);
+  Operation *anchor = nullptr;
+  std::optional<DominanceInfo> dominance;
+  bool hoisted = false;
+  if (preferAffine) {
+    if (Operation *scope = op->getParentWithTrait<OpTrait::AffineScope>()) {
+      Operation *outermost = op;
+      while (outermost->getParentOp() != scope)
+        outermost = outermost->getParentOp();
+      if (outermost != op) {
+        anchor = outermost;
+        dominance.emplace(scope);
+        hoisted = llvm::all_of(op->getOperands(), [&](Value operand) {
+          return !isa<ShapedType>(operand.getType()) ||
+                 dominance->properlyDominates(operand, anchor);
+        });
+        if (hoisted)
+          rewriter.setInsertionPoint(anchor);
+      }
+    }
   }
   Location loc = op.getLoc();
   SmallVector<OpFoldResult> extents;
@@ -14905,12 +14941,48 @@ static LogicalResult lowerLinalgOpToLoops(PatternRewriter &rewriter,
     rewriter.eraseOp(op);
     return success();
   }
+  auto existsBeforeAnchor = [&](OpFoldResult extent) {
+    Value size = dyn_cast<Value>(extent);
+    return !size || dominance->properlyDominates(size, anchor);
+  };
+  auto canHoistExtent = [&](OpFoldResult extent) {
+    if (existsBeforeAnchor(extent))
+      return true;
+    auto dim = cast<Value>(extent).getDefiningOp<memref::DimOp>();
+    if (!dim || !existsBeforeAnchor(dim.getSource()))
+      return false;
+    auto type = dyn_cast<MemRefType>(dim.getSource().getType());
+    std::optional<int64_t> index = getConstantIntValue(dim.getIndex());
+    return type && index && *index >= 0 && *index < type.getRank();
+  };
+  if (anchor && !hoisted && llvm::all_of(extents, canHoistExtent)) {
+    rewriter.setInsertionPoint(anchor);
+    for (OpFoldResult &extent : extents) {
+      if (existsBeforeAnchor(extent))
+        continue;
+      auto dim = cast<Value>(extent).getDefiningOp<memref::DimOp>();
+      int64_t index = *getConstantIntValue(dim.getIndex());
+      extent =
+          rewriter.createOrFold<memref::DimOp>(loc, dim.getSource(), index);
+    }
+    if (hasNonPositiveConstantExtent(extents)) {
+      rewriter.eraseOp(op);
+      return success();
+    }
+  }
+  Value clamped = clampOuterExtent(rewriter, loc, extents);
+  affine = affine && (!clamped || affine::isValidSymbol(clamped));
+  // The IR changed above, so the op must become loops from here on.
+  rewriter.setInsertionPoint(op);
   FailureOr<linalg::LinalgLoops> loops =
       affine ? linalg::linalgOpToAffineLoops(rewriter, op)
              : linalg::linalgOpToLoops(rewriter, op);
+  if (affine && failed(loops))
+    loops = linalg::linalgOpToLoops(rewriter, op);
   if (failed(loops))
-    return failure();
-  if (!loops->empty()) {
+    llvm::report_fatal_error("could not lower a linalg op on buffers to loops");
+  if (clamped) {
+    assert(!loops->empty() && "a nest with a clamped extent has loops");
     Operation *outer = (*loops)[0];
     assert(outer->getNumResults() == 0 && "a loop on buffers has no result");
     assert(llvm::all_of(llvm::drop_begin(*loops),
@@ -14918,13 +14990,14 @@ static LogicalResult lowerLinalgOpToLoops(PatternRewriter &rewriter,
                           return outer->isProperAncestor(loop);
                         }) &&
            "the first loop holds the others");
-    OpBuilder::InsertionGuard insertion(rewriter);
-    rewriter.setInsertionPoint(outer);
-    if (Value guard = buildPositiveInnerExtentsGuard(rewriter, loc, extents)) {
-      auto ifOp =
-          rewriter.create<scf::IfOp>(loc, guard, /*withElseRegion=*/false);
-      rewriter.moveOpBefore(outer, ifOp.thenBlock(), ifOp.thenBlock()->begin());
-    }
+    rewriter.modifyOpInPlace(outer, [&]() {
+      if (auto scfFor = dyn_cast<scf::ForOp>(outer)) {
+        scfFor.setUpperBound(clamped);
+        return;
+      }
+      cast<affine::AffineForOp>(outer).setUpperBound(
+          clamped, AffineMap::get(0, 1, rewriter.getAffineSymbolExpr(0)));
+    });
   }
   rewriter.eraseOp(op);
   return success();
