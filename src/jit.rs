@@ -121,7 +121,7 @@ fn stamp_mlir_target(mlir_src: &str, triple: &str, data_layout: &str) -> Result<
     let errors = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let seen = errors.clone();
     let handler = context.attach_diagnostic_handler(move |d| {
-        seen.borrow_mut().push(d.to_string());
+        seen.borrow_mut().push(format!("{}: {d}", d.location()));
         true
     });
     let parsed = melior::ir::Module::parse(&context, mlir_src);
@@ -1469,12 +1469,20 @@ mod tests {
 }
 "#;
 
+    fn opt_path() -> String {
+        std::env::var("OPT_PATH").unwrap_or_else(|_| "opt".to_string())
+    }
+
+    fn mlir_translate_path() -> String {
+        std::env::var("MLIR_TRANSLATE_PATH").unwrap_or_else(|_| "mlir-translate".to_string())
+    }
+
     /// The LLVM IR that `mlir-translate` makes from `mlir`.
     fn translate(mlir: &str) -> String {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("input.mlir");
         std::fs::write(&path, mlir).unwrap();
-        let out = Command::new("mlir-translate")
+        let out = Command::new(mlir_translate_path())
             .arg("--mlir-to-llvmir")
             .arg(&path)
             .output()
@@ -1490,10 +1498,11 @@ mod tests {
     /// The data layouts that `arch::base_for_arch` pins are the ones that LLVM gives each triple.
     #[test]
     fn target_data_layout_is_the_layout_llvm_gives_the_triple() {
+        let opt = opt_path();
         for arch in ["x86_64", "aarch64", "riscv64"] {
             let (triple, layout, _, _) = crate::arch::base_for_arch(arch).unwrap();
             assert_eq!(
-                target_data_layout("opt", triple).as_deref(),
+                target_data_layout(&opt, triple).as_deref(),
                 Ok(layout),
                 "{triple}"
             );
@@ -1504,7 +1513,7 @@ mod tests {
     #[test]
     fn target_data_layout_answers_the_host_triple() {
         let triple = host_target_triple().unwrap();
-        let layout = target_data_layout("opt", &triple).unwrap();
+        let layout = target_data_layout(&opt_path(), &triple).unwrap();
         if cfg!(target_os = "linux") {
             let pinned = crate::arch::base_for_arch(std::env::consts::ARCH)
                 .unwrap()
@@ -1515,7 +1524,7 @@ mod tests {
 
     #[test]
     fn target_data_layout_refuses_a_triple_llvm_does_not_know() {
-        let err = target_data_layout("opt", "nonsense-unknown-linux-gnu").unwrap_err();
+        let err = target_data_layout(&opt_path(), "nonsense-unknown-linux-gnu").unwrap_err();
         assert!(err.contains("nonsense-unknown-linux-gnu"), "{err}");
     }
 
@@ -1576,7 +1585,9 @@ mod tests {
 
     #[test]
     fn stamp_mlir_target_reports_text_that_is_not_mlir() {
-        let err = stamp_mlir_target("module {", X86_TRIPLE, x86_layout()).unwrap_err();
+        let bad = "module {\n  llvm.func @bad() -> i32 {\n    %0 = llvm.mlir.constant(1 : i32) : i32\n    %1 = llvm.add %0, %missing : i32\n    llvm.return %1 : i32\n  }\n}\n";
+        let err = stamp_mlir_target(bad, X86_TRIPLE, x86_layout()).unwrap_err();
         assert!(err.contains("could not parse the MLIR module"), "{err}");
+        assert!(err.contains(":4:23"), "{err}");
     }
 }
