@@ -1,0 +1,263 @@
+//===- a_loop_that_stores_a_reference_from_a_longer_expression_keeps_the_vec_borrowed.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// In one pass of a loop, a call stores a reference to an element of a `Vec` in a holder. Here a
+// longer expression than `v.get_ref(0)` makes the reference. Examples are a field of an element, an
+// `unsafe` block, a closure and a `match`. The `Vec` is still borrowed in the next pass, so the
+// line under each `CHECK` is an error.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+import std::vec;
+
+struct Holder {
+  r : &i64,
+}
+
+struct MutHolder {
+  r : &mut i64,
+}
+
+struct Sub {
+  val : i64,
+}
+
+struct Item {
+  at : i64,
+  sub : Sub,
+}
+
+enum Maybe {
+  Yes(&i64),
+  No
+}
+
+impl Sub {
+  fn as_ref(self : &Sub) -> &i64 {
+    return &self.val;
+  }
+}
+
+// Stores the reference `r` in the holder `h`.
+fn keep(h : &mut Holder, r : &i64) -> void {
+  h.r = r;
+}
+
+// Stores the `&mut` reference `r` in the holder `h`.
+fn keep_mut(h : &mut MutHolder, r : &mut i64) -> void {
+  h.r = r;
+}
+
+fn one() -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(5i64);
+  return v;
+}
+
+// `&*v.get_ref(0)` makes a new reference from the one that `get_ref` returns. It points into `v`.
+fn a_reborrow_of_get_ref() -> i64 {
+  let zero = 0i64;
+  let mut v = one();
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      keep(&mut h, &*v.get_ref(0));
+    }
+  }
+  return *h.r;
+}
+
+// The reference points into an inner `Vec`, an element of `vv`. The `push` to `vv` is the error.
+fn a_deref_of_a_nested_vec() -> i64 {
+  let zero = 0i64;
+  let mut vv = Vec<Vec<i64>>::new();
+  vv.push(one());
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:8: Cannot borrow 'vv' as mutable
+    vv.push(one());
+    if i == 0 {
+      keep(&mut h, (*vv.get_ref(0)).get_ref(0));
+    }
+  }
+  return *h.r;
+}
+
+// `r` gets the reference into `v` from an `unsafe` block, and the call stores `r`.
+fn a_local_bound_in_an_unsafe_block() -> i64 {
+  let zero = 0i64;
+  let mut v = one();
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      let r = unsafe { v.get_ref(0) };
+      keep(&mut h, r);
+    }
+  }
+  return *h.r;
+}
+
+// The argument of the call is an `unsafe` block that gives the reference into `v`.
+fn an_unsafe_expression_argument() -> i64 {
+  let zero = 0i64;
+  let mut v = one();
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      keep(&mut h, unsafe { v.get_ref(0) });
+    }
+  }
+  return *h.r;
+}
+
+// The closure `f` returns its argument, so `r` is a reference into `v`.
+fn a_closure_that_returns_the_reference() -> i64 {
+  let zero = 0i64;
+  let mut v = one();
+  let mut h = Holder {
+    r : &zero
+  };
+  let f = |r : &i64| -> &i64 {
+    r
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      let r = f(v.get_ref(0));
+      keep(&mut h, r);
+    }
+  }
+  return *h.r;
+}
+
+// A `match` takes the reference out of the enum value and names it `r`. The call stores `r`.
+fn a_reference_unpacked_by_a_match() -> i64 {
+  let zero = 0i64;
+  let mut v = one();
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      match Maybe::Yes(v.get_ref(0)) {
+        Maybe::Yes(r) => {
+          keep(&mut h, r);
+        }
+        Maybe::No => {}
+      }
+    }
+  }
+  return *h.r;
+}
+
+// `v.as_mut_slice()` returns a `&mut` reference to the first element, and `keep_mut` stores it. So
+// the next pass cannot read `v`, and cannot borrow `v` for the call again.
+fn a_mutable_element_reference_stored_by_a_call() -> i64 {
+  let mut zero = 0i64;
+  let mut v = one();
+  let mut h = MutHolder {
+    r : &mut zero
+  };
+  let mut s = 0i64;
+  for i in 0..3 {
+    // CHECK: Error[E4004] at {{.*}}.vx:[[@LINE+1]]:16: Cannot borrow 'v' because it is already borrowed as mutable
+    s = s + *v.get_ref(0);
+    if i == 0 {
+      // CHECK: Error[E4004] at {{.*}}.vx:[[@LINE+1]]:26: Cannot borrow 'v' because it is already borrowed as mutable
+      keep_mut(&mut h, v.as_mut_slice());
+    }
+  }
+  return s + *h.r;
+}
+
+// `&p.at` points at a field of an element of `items`. The compiler reports the call too, and
+// `CHECK-DAG` lets the two errors come in any order.
+fn a_field_of_a_local_element_reference(items : &mut Vec<Item>) -> i64 {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK-DAG: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:11: Cannot borrow 'items' as mutable
+    items.push(Item {
+      at : 6i64,
+      sub : Sub {
+        val : 8i64
+      }
+    });
+    if i == 0 {
+      let p = items.get_ref(0);
+      // CHECK-DAG: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:7: `h` is given a value that points at a variable of an inner block
+      keep(&mut h, &p.at);
+    }
+  }
+  return *h.r;
+}
+
+// The same field, but the call makes `&items.get_ref(0).at` without the local variable `p`.
+fn a_field_directly_on_get_ref(items : &mut Vec<Item>) -> i64 {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK-DAG: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:11: Cannot borrow 'items' as mutable
+    items.push(Item {
+      at : 6i64,
+      sub : Sub {
+        val : 8i64
+      }
+    });
+    if i == 0 {
+      // CHECK-DAG: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:7: `h` is given a value that points at a variable of an inner block
+      keep(&mut h, &items.get_ref(0).at);
+    }
+  }
+  return *h.r;
+}
+
+// The method `as_ref` returns a reference to a field of `sub`, and `sub` is a field of the element.
+fn a_method_on_a_field_of_get_ref(items : &mut Vec<Item>) -> i64 {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK-DAG: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:11: Cannot borrow 'items' as mutable
+    items.push(Item {
+      at : 6i64,
+      sub : Sub {
+        val : 8i64
+      }
+    });
+    if i == 0 {
+      // CHECK-DAG: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:7: `h` is given a value that points at a variable of an inner block
+      keep(&mut h, items.get_ref(0).sub.as_ref());
+    }
+  }
+  return *h.r;
+}
+
+fn main() -> i32 {
+  return 0;
+}
