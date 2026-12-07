@@ -1091,6 +1091,14 @@ impl<'a> TypeChecker<'a> {
         declared.max(pending)
     }
 
+    /// The depth to record for a borrow that `holder` holds: the depth of `holder`, or the
+    /// depth of the code being checked when no variable in scope has that name.
+    pub(crate) fn borrow_scope_depth(&self, holder: Option<&str>) -> usize {
+        holder
+            .and_then(|n| Self::holder_depth(&self.scopes, &self.pending_lets, n))
+            .unwrap_or(self.scopes.len())
+    }
+
     /// Before an expression statement: keeps the borrow table to put back after it, for
     /// `restore_borrows_keeping_held`. Gives the depth of the statement, which the restore
     /// checks.
