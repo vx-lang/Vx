@@ -357,8 +357,9 @@ pub(crate) struct CheckerSnapshot {
     current_return_type: Option<Type>,
     current_function: String,
     current_package: Option<crate::symbol::Symbol>,
-    current_assignment_target: Option<String>,
-    pending_lets: Vec<(String, usize)>,
+    current_assignment_target: Option<crate::hir::borrow_cx::BorrowKey>,
+    pending_lets: Vec<crate::hir::borrow_cx::BorrowKey>,
+    block_value_targets: Vec<Option<crate::hir::borrow_cx::BorrowKey>>,
     used_vars: std::collections::HashSet<crate::symbol::Symbol>,
     declared_vars: Vec<(crate::symbol::Symbol, crate::syntax::Span)>,
     declared_names: std::collections::HashSet<crate::symbol::Symbol>,
@@ -453,6 +454,7 @@ impl<'a> TypeChecker<'a> {
             current_package,
             current_assignment_target,
             pending_lets,
+            block_value_targets,
             used_vars,
             declared_vars,
             declared_names,
@@ -527,6 +529,7 @@ impl<'a> TypeChecker<'a> {
             current_package: current_package.clone(),
             current_assignment_target: current_assignment_target.clone(),
             pending_lets: pending_lets.clone(),
+            block_value_targets: block_value_targets.clone(),
             used_vars: used_vars.clone(),
             declared_vars: declared_vars.clone(),
             declared_names: declared_names.clone(),
@@ -605,6 +608,7 @@ impl<'a> TypeChecker<'a> {
             current_package,
             current_assignment_target,
             pending_lets,
+            block_value_targets,
             used_vars,
             declared_vars,
             declared_names,
@@ -679,6 +683,7 @@ impl<'a> TypeChecker<'a> {
         self.current_package = current_package;
         self.current_assignment_target = current_assignment_target;
         self.pending_lets = pending_lets;
+        self.block_value_targets = block_value_targets;
         self.used_vars = used_vars;
         self.declared_vars = declared_vars;
         self.declared_names = declared_names;

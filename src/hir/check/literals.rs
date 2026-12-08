@@ -932,14 +932,8 @@ impl<'a> TypeChecker<'a> {
                             .closure_literal_as_value(f_expr, expected_type)
                             .unwrap_or(f_type);
                         self.check_view_stored(&format!("the field `{f_name}`"), f_expr, &f_type);
-                        if let (Expr::Identifier(id), Some(holder)) =
-                            (&*f_expr, self.current_assignment_target.clone())
-                        {
-                            self.copy_borrows_tracked(id.name.as_ref(), &holder, self.scopes.len());
-                            self.reborrow_mut_variable(id.name.as_ref(), &holder);
-                        }
                         if let Some(holder) = self.current_assignment_target.clone() {
-                            self.hold_borrows_of_a_field_read(&holder, f_expr, expected_type);
+                            self.transfer_value_borrows(f_expr, expected_type, &holder, None);
                         }
                         if f_type != Type::Unknown
                             && !self.is_assignable(expected_type, &f_type)

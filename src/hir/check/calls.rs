@@ -62,6 +62,21 @@ struct ReborrowPlan {
     is_extern: bool,
 }
 
+impl ReborrowPlan {
+    fn slot_holds(&self, slot: usize) -> bool {
+        match self.imported_prov {
+            Some(code) => crate::hir::provenance::inline_prov_includes(code, slot),
+            None => self.return_prov.holds(slot),
+        }
+    }
+
+    fn has_generic_return(&self) -> bool {
+        self.callee_sig
+            .as_ref()
+            .is_some_and(|(_, ret)| ret.has_generic_params())
+    }
+}
+
 /// How an impl block is named in a diagnostic: the trait with its arguments, so two impls of
 /// one trait for one type (`From<i32>`, `From<u8>`) are told apart.
 /// Could this method take `arg_types` as written?
@@ -135,9 +150,25 @@ impl<'a> TypeChecker<'a> {
         );
         // As for a call by name: the arguments are moved whatever is done with the result.
         let mut arg_types = Vec::new();
+        let mut branch_borrows = self.hold_the_branch_values_of(callee, &callee_ty);
         for arg in args.iter_mut() {
-            arg_types.push(self.check_expr_type_flag(arg, true));
+            let ty = self.check_expr_type_flag(arg, true);
+            branch_borrows.extend(self.hold_the_branch_values_of(arg, &ty));
+            arg_types.push(ty);
         }
+        self.borrow.forget_one_copy_of_each_present(&branch_borrows);
+
+        let apply_indirect_branch_borrows = |this: &mut Self, ret_ty: &Type, args: &[Expr]| {
+            if this.speculating || !this.type_can_hold_borrow(ret_ty) {
+                return;
+            }
+            let Some(target) = this.current_assignment_target.clone() else {
+                return;
+            };
+            for arg in args {
+                this.apply_branch_values(arg, &target);
+            }
+        };
 
         if let Type::Struct(struct_name, _) = callee_ty {
             if struct_name.starts_with("Closure_") {
@@ -188,6 +219,7 @@ impl<'a> TypeChecker<'a> {
                         }
                     }
 
+                    apply_indirect_branch_borrows(self, &closure_ret, args);
                     let mut new_args = vec![Expr::Borrow(BorrowExpr {
                         expr: callee.clone(),
                         is_mut: true,
@@ -240,11 +272,13 @@ impl<'a> TypeChecker<'a> {
                 }
             }
 
+            let ret_ty = *ret_ty.clone();
+            apply_indirect_branch_borrows(self, &ret_ty, args);
             if let Expr::IndirectCall(ref mut ic) = expr {
                 ic.target_func_ty = Some(callee_ty.clone());
             }
 
-            return *ret_ty.clone();
+            return ret_ty;
         } else if let Type::Function(param_types, ret_ty, callee_unsafe) = &callee_ty {
             if *callee_unsafe && self.unsafe_is_missing() {
                 self.errors.error_with_code(
@@ -276,6 +310,7 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             let ret_ty = *ret_ty.clone();
+            apply_indirect_branch_borrows(self, &ret_ty, args);
             if let Expr::IndirectCall(ref mut ic) = expr {
                 ic.target_func_ty = Some(callee_ty.clone());
             }
@@ -397,6 +432,7 @@ impl<'a> TypeChecker<'a> {
             .remove(&name)
             .unwrap_or_default()
         {
+            let base = self.base_key(&base);
             self.borrow.forget_unheld_borrow(&base, is_mut);
         }
         Some(closure_ty)
@@ -576,11 +612,11 @@ impl<'a> TypeChecker<'a> {
                             continue;
                         }
                         if let Some((base, path)) = Self::arg_reborrow_base(arg) {
-                            base_snapshots
-                                .entry(base.clone())
-                                .or_insert_with(|| self.borrow.snapshot_base(base.as_str()));
+                            base_snapshots.entry(base.clone()).or_insert_with(|| {
+                                self.borrow.snapshot_base(&self.base_key(&base))
+                            });
                             if let Some(target) = &self.current_assignment_target {
-                                if self.borrow.has_borrowed(&base, target) {
+                                if self.borrow.has_borrowed(&base, target.name.as_ref()) {
                                     borrowed_before.insert(base.clone());
                                 }
                             }
@@ -754,6 +790,65 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// The `if`, `match` and `unsafe` blocks whose value `arg` passes on, as in
+    /// `f(if c { .. } else { .. })`. A call in `arg` gives its result the borrows of its own
+    /// arguments, so the walk does not look into it.
+    fn branch_values_in(&self, arg: &Expr) -> Vec<Span> {
+        let mut values = Vec::new();
+        crate::syntax::visit_expr_pruned(arg, &mut |e| match e {
+            Expr::If(_) | Expr::Match(_) | Expr::UnsafeBlock(_) => {
+                values.push(e.span());
+                false
+            }
+            Expr::FunctionCall(_) | Expr::MethodCall(_) | Expr::IndirectCall(_) => false,
+            e => !self.gives_a_value_with_no_reference(e),
+        });
+        values
+    }
+
+    /// Gives `target` the borrows of each `if`, `match` or `unsafe` block whose value `expr`
+    /// passes on.
+    pub(crate) fn apply_branch_values(
+        &mut self,
+        expr: &Expr,
+        target: &crate::hir::borrow_cx::BorrowKey,
+    ) {
+        for value in self.branch_values_in(expr) {
+            self.apply_expr_borrows(value, target);
+        }
+    }
+
+    /// The call holds the value of `arg` until it runs, and with it what each `if`, `match` or
+    /// `unsafe` block in it borrows: in `f(if c { v.get_ref(0) } else { &z }, &mut v)` the
+    /// second argument conflicts. Gives the borrows to end after the arguments.
+    fn hold_the_branch_values_of(
+        &mut self,
+        arg: &Expr,
+        ty: &Type,
+    ) -> Vec<(crate::hir::borrow_cx::BorrowKey, BorrowRecord)> {
+        if self.speculating || !self.type_can_hold_borrow(ty) {
+            return Vec::new();
+        }
+        let mut held = Vec::new();
+        for value in self.branch_values_in(arg) {
+            let Some(saved) = self.borrow.expr_borrows.get(&value).cloned() else {
+                continue;
+            };
+            for (base, path, is_mut, _) in saved.borrows {
+                let record = BorrowRecord {
+                    is_mut,
+                    scope_depth: self.scopes.len(),
+                    borrower_name: None,
+                    path,
+                    carried_from: None,
+                };
+                self.borrow.record_again(&base, record.clone());
+                held.push((base, record));
+            }
+        }
+        held
+    }
+
     /// The arguments of a method call after its receiver, as `commit_reference_arg_reborrows`
     /// handles a function call's: the result holds what an argument holds where `summary` says it
     /// can reach it, a bare reference that it points through stays borrowed, and the borrow of an
@@ -804,7 +899,15 @@ impl<'a> TypeChecker<'a> {
             }
             if summary.holds(slot) {
                 if let Some(target) = &target {
-                    self.copy_borrows_through_tracked(&base, target, self.scopes.len());
+                    let from = self.base_key(&base);
+                    self.copy_borrows_through_tracked(&from, target);
+                }
+            }
+        }
+        if let Some(target) = &target {
+            for (i, arg) in args.iter().enumerate() {
+                if summary.holds(i + 1) {
+                    self.apply_branch_values(arg, target);
                 }
             }
         }
@@ -818,7 +921,7 @@ impl<'a> TypeChecker<'a> {
             if let Some(snap) = snapshots.get(&base) {
                 let prev: &[BorrowRecord] = snap.as_deref().unwrap_or(&[]);
                 self.borrow
-                    .retain_present(base.as_str(), prev, target.as_deref());
+                    .retain_present(&self.base_key(&base), prev, target.as_ref());
             }
         }
     }
@@ -832,6 +935,7 @@ impl<'a> TypeChecker<'a> {
     fn commit_reference_arg_reborrows(
         &mut self,
         plan: &ReborrowPlan,
+        args: &[Expr],
         arg_types: &[Type],
         span: &Span,
     ) {
@@ -851,13 +955,7 @@ impl<'a> TypeChecker<'a> {
         };
         // The result may point where a reference that the argument holds points, so it holds
         // each borrow that the argument holds. An imported callee's code has no held set.
-        let holds = |i: usize| {
-            plan.ret_is_ref
-                && match plan.imported_prov {
-                    Some(code) => crate::hir::provenance::inline_prov_includes(code, i),
-                    None => plan.return_prov.holds(i),
-                }
-        };
+        let holds = |i: usize| plan.ret_is_ref && plan.slot_holds(i);
         // (a) Record reborrows for bare-reference arguments (`foo(m)`); `&x` literals
         //     were already recorded by `check_borrow_expr` during the arg loop. A
         //     non-deriving argument still runs the conflict check but records nothing —
@@ -885,7 +983,25 @@ impl<'a> TypeChecker<'a> {
             // holds.
             if holds(*i) {
                 if let Some(target) = self.current_assignment_target.clone() {
-                    self.copy_borrows_through_tracked(base, &target, self.scopes.len());
+                    let from = self.base_key(base);
+                    self.copy_borrows_through_tracked(&from, &target);
+                }
+            }
+        }
+        // `let s = first(if c { .. } else { .. }, ..)`: `s` holds what the value of the `if`
+        // borrows. Calls whose declared return type contains a type parameter are deferred to
+        // `apply_generic_branch_values` once the concrete return type is known.
+        let ret_holds_borrow = !plan.has_generic_return()
+            && (plan.ret_is_ref
+                || plan.callee_sig.as_ref().is_some_and(|(_, ret)| {
+                    *ret != Type::Unknown && self.type_can_hold_borrow(ret)
+                }));
+        if ret_holds_borrow {
+            if let Some(target) = self.current_assignment_target.clone() {
+                for (i, arg) in args.iter().enumerate() {
+                    if plan.slot_holds(i) {
+                        self.apply_branch_values(arg, &target);
+                    }
                 }
             }
         }
@@ -899,17 +1015,18 @@ impl<'a> TypeChecker<'a> {
             );
             if holds(*i) {
                 if let Some(target) = self.current_assignment_target.clone() {
-                    self.copy_borrows_through_tracked(base, &target, self.scopes.len());
+                    let from = self.base_key(base);
+                    self.copy_borrows_through_tracked(&from, &target);
                 }
             }
         }
         // `let g = vid(f)` with `fn vid<T>(t : T) -> T`: when `f` is a reference or a closure
         // that holds one, `g` can be `f`, so it holds what `f` holds.
         for (i, base) in &plan.generic_args {
-            if self.type_can_hold_reference(&arg_types[*i]) {
+            if self.type_can_hold_borrow(&arg_types[*i]) {
                 if let Some(target) = self.current_assignment_target.clone() {
-                    self.borrow
-                        .copy_borrows_through(base, &target, self.scopes.len());
+                    let from = self.base_key(base);
+                    self.borrow.copy_borrows_through(&from, &target);
                 }
             }
         }
@@ -917,7 +1034,8 @@ impl<'a> TypeChecker<'a> {
         for (i, var) in &plan.held_args {
             if holds(*i) {
                 if let Some(target) = self.current_assignment_target.clone() {
-                    self.copy_borrows_through_tracked(var, &target, self.scopes.len());
+                    let from = self.base_key(var);
+                    self.copy_borrows_through_tracked(&from, &target);
                 }
             }
         }
@@ -941,15 +1059,32 @@ impl<'a> TypeChecker<'a> {
             // spurious conflicts later.
             let prev: &[BorrowRecord] = snap.as_deref().unwrap_or(&[]);
             self.borrow.retain_present(
-                base.as_str(),
+                &self.base_key(base),
                 prev,
-                self.current_assignment_target.as_deref(),
+                self.current_assignment_target.as_ref(),
             );
             // A result that cannot hold a reference does not keep `base` alive.
             if !plan.ret_is_ref && !plan.borrowed_before.contains(base) {
                 if let Some(target) = &self.current_assignment_target {
-                    self.borrow.forget_borrower(base, target);
+                    self.borrow.forget_borrower(base, target.name.as_ref());
                 }
+            }
+        }
+    }
+
+    /// After a generic call is instantiated and its concrete return type `ret_ty` is known,
+    /// transfer branch borrows from any argument slot that can flow into the return value
+    /// whenever `ret_ty` can hold a borrow.
+    fn apply_generic_branch_values(&mut self, plan: &ReborrowPlan, args: &[Expr], ret_ty: &Type) {
+        if self.speculating || !plan.has_generic_return() || !self.type_can_hold_borrow(ret_ty) {
+            return;
+        }
+        let Some(target) = self.current_assignment_target.clone() else {
+            return;
+        };
+        for (i, arg) in args.iter().enumerate() {
+            if plan.slot_holds(i) {
+                self.apply_branch_values(arg, &target);
             }
         }
     }
@@ -1235,7 +1370,7 @@ impl<'a> TypeChecker<'a> {
                         args.iter()
                             .filter_map(Self::arg_reborrow_base)
                             .map(|(base, _)| {
-                                let snap = self.borrow.snapshot_base(&base);
+                                let snap = self.borrow.snapshot_base(&self.base_key(&base));
                                 (base, snap)
                             })
                             .collect()
@@ -1284,6 +1419,7 @@ impl<'a> TypeChecker<'a> {
                 let mut held_names = std::iter::once(resolved_name.to_string()).collect();
                 let operands = !arg_names.is_empty()
                     && self.start_the_operands(std::collections::HashSet::new());
+                let mut branch_borrows = Vec::new();
                 for (i, arg) in args.iter_mut().enumerate() {
                     if i > 0 {
                         self.hold_the_borrows_of_the_operands(held, before_operands.as_ref());
@@ -1307,10 +1443,12 @@ impl<'a> TypeChecker<'a> {
                         self.check_expr_type_flag(arg, arg_consume)
                     };
                     self.hold_the_value(&ty, arg_names.get(i), &mut held_names);
+                    branch_borrows.extend(self.hold_the_branch_values_of(arg, &ty));
                     arg_types.push(ty);
                 }
                 self.release_the_arguments(held);
                 self.end_the_operands(operands);
+                self.borrow.forget_one_copy_of_each_present(&branch_borrows);
                 if resolved_name == "Tensor".into() {
                     self.fold_shape_args(args);
                 }
@@ -1338,12 +1476,12 @@ impl<'a> TypeChecker<'a> {
                     let params = params.clone();
                     self.check_views_passed_by_value(resolved_name.as_ref(), &params, args);
                 }
-                self.commit_reference_arg_reborrows(&reborrow_plan, &arg_types, span);
+                self.commit_reference_arg_reborrows(&reborrow_plan, args, &arg_types, span);
                 for (base, snap) in &lane_bases {
                     self.borrow.retain_present(
-                        base,
+                        &self.base_key(base),
                         snap.as_deref().unwrap_or(&[]),
-                        self.current_assignment_target.as_deref(),
+                        self.current_assignment_target.as_ref(),
                     );
                 }
                 if resolved_name == "print".into() && args.len() == 1 {
@@ -1673,12 +1811,18 @@ impl<'a> TypeChecker<'a> {
                         span,
                     );
                     // `name` is the instance now, which has the `requires` of the template.
-                    if ret.is_some() {
+                    if let Some(ref ret_ty) = ret {
+                        self.apply_generic_branch_values(&reborrow_plan, args, ret_ty);
                         self.check_call_requires(name.as_ref(), &resolved_name, args, span);
                     }
                     ret.unwrap_or(declared_scalar)
                 } else if resolved_name.contains("::") {
-                    self.check_static_method_call(&resolved_name, name, args, &arg_types, span)
+                    let ret_ty =
+                        self.check_static_method_call(&resolved_name, name, args, &arg_types, span);
+                    if ret_ty != Type::Unknown {
+                        self.apply_generic_branch_values(&reborrow_plan, args, &ret_ty);
+                    }
+                    ret_ty
                 } else if let Some(sig) = self
                     .worker
                     .global
@@ -4481,7 +4625,7 @@ impl<'a> TypeChecker<'a> {
                     if let Some((base, _)) = Self::arg_reborrow_base(operand) {
                         borrowed_snapshots
                             .entry(base.clone())
-                            .or_insert_with(|| self.borrow.snapshot_base(base.as_str()));
+                            .or_insert_with(|| self.borrow.snapshot_base(&self.base_key(&base)));
                     }
                 }
                 let errors_before_args = self.errors.inner.len();
@@ -4498,6 +4642,7 @@ impl<'a> TypeChecker<'a> {
                         false,
                         before_operands.as_ref(),
                     );
+                let mut branch_borrows = self.hold_the_branch_values_of(obj, &base_ty);
                 for (i, arg) in args.iter_mut().enumerate() {
                     if i > 0 {
                         self.hold_the_borrows_of_the_operands(held, before_operands.as_ref());
@@ -4535,10 +4680,12 @@ impl<'a> TypeChecker<'a> {
                         }
                     }
                     self.hold_the_value(&ty, arg_names.get(i), &mut held_names);
+                    branch_borrows.extend(self.hold_the_branch_values_of(arg, &ty));
                     checked_arg_types.push(ty);
                 }
                 self.release_the_arguments(held);
                 self.end_the_operands(operands);
+                self.borrow.forget_one_copy_of_each_present(&branch_borrows);
                 self.refuse_a_move_of_the_receiver(
                     receiver_place.as_ref(),
                     moved_before_args,
@@ -4849,9 +4996,9 @@ impl<'a> TypeChecker<'a> {
                         for (base, snap) in &borrowed_snapshots {
                             let prev: &[BorrowRecord] = snap.as_deref().unwrap_or(&[]);
                             self.borrow.retain_present(
-                                base.as_str(),
+                                &self.base_key(base),
                                 prev,
-                                self.current_assignment_target.as_deref(),
+                                self.current_assignment_target.as_ref(),
                             );
                         }
                     }
@@ -4890,15 +5037,12 @@ impl<'a> TypeChecker<'a> {
                     // holds. After `let r = m.get_mut()` with `m : &mut S`, `r` holds every
                     // borrow `m` holds.
                     if returns_ref && summary.holds(0) && !self.speculating {
-                        if let (Some((receiver, _)), Some(target)) = (
-                            Self::arg_reborrow_base(obj),
-                            self.current_assignment_target.clone(),
-                        ) {
-                            self.copy_borrows_through_tracked(
-                                &receiver,
-                                &target,
-                                self.scopes.len(),
-                            );
+                        if let Some(target) = self.current_assignment_target.clone() {
+                            if let Some((receiver, _)) = Self::arg_reborrow_base(obj) {
+                                let from = self.base_key(&receiver);
+                                self.copy_borrows_through_tracked(&from, &target);
+                            }
+                            self.apply_branch_values(obj, &target);
                         }
                     }
                     if returns_ref && !self.speculating {
@@ -4911,6 +5055,20 @@ impl<'a> TypeChecker<'a> {
                             (Self::is_mut_ref(&ret_ty), holds_ref),
                             &method_span,
                         );
+                    } else if !self.speculating
+                        && !matches!(ret_ty, Type::Generic(..) | Type::Unknown)
+                        && self.type_can_hold_borrow(&ret_ty)
+                    {
+                        if let Some(target) = self.current_assignment_target.clone() {
+                            if summary.holds(0) {
+                                self.apply_branch_values(obj, &target);
+                            }
+                            for (i, arg) in args.iter().enumerate() {
+                                if summary.holds(i + 1) {
+                                    self.apply_branch_values(arg, &target);
+                                }
+                            }
+                        }
                     }
                     // The rewritten call is checked only speculatively, so its `requires` is
                     // proved here.

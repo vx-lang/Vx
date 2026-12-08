@@ -126,7 +126,18 @@ impl<'a> TypeChecker<'a> {
         tail: Option<&Expr>,
         consume: bool,
     ) -> Type {
-        self.check_block_and_value(stmts, tail, None, consume)
+        self.check_block_and_value(stmts, tail, None, &[], consume)
+    }
+
+    /// Checks the body of a `match` arm whose pattern declares `names`. In the body, each of
+    /// them means the arm's variable from the first statement on.
+    pub(crate) fn check_arm_block(
+        &mut self,
+        stmts: &mut Vec<Statement>,
+        names: &[crate::symbol::Symbol],
+        consume: bool,
+    ) -> Type {
+        self.check_block_and_value(stmts, None, None, names, consume)
     }
 
     /// A block with a separate value, `v` in `unsafe { ..; v }`. The value is checked inside
@@ -139,16 +150,18 @@ impl<'a> TypeChecker<'a> {
         unused: bool,
         consume: bool,
     ) -> Type {
-        self.check_block_and_value(stmts, None, Some((value, unused)), consume)
+        self.check_block_and_value(stmts, None, Some((value, unused)), &[], consume)
     }
 
     /// `tail` is a separate value checked after the block closes, and `value` one checked
-    /// inside it. A block has at most one of the two.
+    /// inside it. A block has at most one of the two. `headers` are the names that the block
+    /// declares before its first statement.
     fn check_block_and_value(
         &mut self,
         stmts: &mut Vec<Statement>,
         tail: Option<&Expr>,
         value: Option<(&mut Expr, bool)>,
+        headers: &[crate::symbol::Symbol],
         consume: bool,
     ) -> Type {
         let has_value = value.is_some();
@@ -168,7 +181,13 @@ impl<'a> TypeChecker<'a> {
         // An `if` or `match` arm is a block of its own: what it declares is dropped inside it,
         // and a borrow made in it ends at its last use there.
         self.drops_enter_block(stmts, tail);
-        self.borrow.enter_block(Self::block_uses(stmts, tail));
+        let mut uses = Self::block_uses(stmts, tail, self.scopes.len());
+        for name in headers {
+            uses.decl_at
+                .insert(name.clone(), crate::hir::borrow_cx::DeclSite::Header);
+            uses.last_use_before_decl.remove(name);
+        }
+        self.borrow.enter_block(uses);
 
         let mut declared = std::collections::HashMap::new();
         for (i, s) in stmts.iter_mut().enumerate() {
@@ -227,16 +246,7 @@ impl<'a> TypeChecker<'a> {
                     }
                     ret_ty = ty;
                 }
-                // The value of the block can be a variable of an inner branch that is out of
-                // scope now, as `q` in `if d { let q = &v; q } else { .. }`. Its borrows stay
-                // for the variable that takes the value.
-                let given = if !*has_semi && i == last && tail.is_none() {
-                    self.borrows_held_by(&Self::value_variables(expr))
-                } else {
-                    Vec::new()
-                };
                 self.restore_borrows_keeping_held(saved_borrows);
-                self.borrow.add_back(given);
                 self.settle_mut_borrow_call(expr, &before, &scopes);
                 // `check_statement` asks this of every other statement.
                 self.check_frame_escape(s);

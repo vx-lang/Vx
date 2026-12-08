@@ -19,7 +19,7 @@ use super::super::*;
 #[derive(Clone)]
 pub(crate) struct ClosureCopy {
     /// The variable that holds the closure.
-    closure: String,
+    closure: crate::hir::borrow_cx::BorrowKey,
     name: String,
     /// The scope that declares the copied variable.
     depth: usize,
@@ -31,7 +31,7 @@ impl TypeChecker<'_> {
     /// not move.
     pub(crate) fn note_closure_copies(
         &mut self,
-        closure: String,
+        closure: crate::hir::borrow_cx::BorrowKey,
         copied: &[String],
         at: &crate::syntax::Span,
     ) {
@@ -64,7 +64,7 @@ impl TypeChecker<'_> {
             "the closure in '{}' copied '{name}' on line {}, so the closure does not see this \
              write. A later release makes this an error. Write '{name}' before the closure, or \
              copy the value into a new variable for the closure",
-            c.closure, c.line
+            c.closure.name, c.line
         );
         self.errors.warn(
             crate::diagnostic::DiagnosticCode::W1034,
