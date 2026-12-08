@@ -1397,6 +1397,15 @@ pub(crate) fn const_value_text(e: &crate::syntax::Expr) -> Option<String> {
     })
 }
 
+/// Panics when the name of a struct or an enum holds type arguments, such as `Vec<i32>`. A
+/// generic instance keeps its arguments as types, in a `GenericInstance`.
+pub fn assert_no_type_args_in_name(name: &str) {
+    assert!(
+        !name.contains('<'),
+        "the type name `{name}` holds its type arguments as text"
+    );
+}
+
 impl ElementType {
     /// The width in bits of an integer element type. `None` for a float or anything that
     /// is not an integer.
