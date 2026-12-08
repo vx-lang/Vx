@@ -22,8 +22,32 @@
 //! directly into the final application.
 
 use std::env;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+/// One C++ file of the MLIR dialect, and the object file it compiles to.
+struct DialectUnit<'a> {
+    source: &'a str,
+    object: &'a str,
+    extra_args: &'a [&'a str],
+}
+
+/// How many dialect files to compile at the same time. It leaves two cores idle and
+/// stays within Cargo's job limit, so a small CI machine does not run out of memory.
+fn dialect_compile_jobs(unit_count: usize) -> usize {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let core_cap = cores.saturating_sub(2).max(1);
+    let cargo_cap = env::var("NUM_JOBS")
+        .ok()
+        .and_then(|jobs| jobs.parse::<usize>().ok())
+        .filter(|&jobs| jobs > 0)
+        .unwrap_or(usize::MAX);
+    core_cap.min(cargo_cap).min(unit_count).max(1)
+}
 
 /// Where a usable CUDA toolkit lives, as (root, library directory), or `None`
 /// to build the portable host shim instead.
@@ -694,7 +718,6 @@ fn main() {
     // --- Compile Vx MLIR Dialect ---
     println!("cargo:rerun-if-changed=include/VxDialect.td");
     println!("cargo:rerun-if-changed=include/VxDialect.h");
-    println!("cargo:rerun-if-changed=src/dialect/VxDialect.cpp");
 
     let llvm_bindir_out = Command::new("llvm-config")
         .arg("--bindir")
@@ -736,41 +759,7 @@ fn main() {
             .unwrap_or_else(|e| panic!("mlir-tblgen {generator} did not start: {e}"));
         assert!(status.success(), "mlir-tblgen {generator} failed");
     }
-    println!("cargo:rerun-if-changed=src/dialect/VxLowering.cpp");
-    println!("cargo:rerun-if-changed=src/dialect/SpirvKernelArgs.cpp");
     println!("cargo:rerun-if-changed=src/dialect/SpirvKernelArgs.h");
-    println!("cargo:rerun-if-changed=src/dialect/vx-opt.cpp");
-    println!("cargo:rerun-if-changed=src/dialect/NarrowFloats.cpp");
-    println!("cargo:rerun-if-changed=src/dialect/MetalImage.cpp");
-    println!("cargo:rerun-if-changed=src/dialect/CAbi.cpp");
-    println!("cargo:rerun-if-changed=src/dialect/DropScopes.cpp");
-
-    // Compile the dialect
-    let dialect_obj_path = PathBuf::from(&out_dir).join("VxDialect.o");
-    let lowering_obj_path = PathBuf::from(&out_dir).join("VxLowering.o");
-    let spirv_args_obj_path = PathBuf::from(&out_dir).join("SpirvKernelArgs.o");
-    let vx_opt_obj_path = PathBuf::from(&out_dir).join("vx-opt.o");
-    let narrow_floats_obj_path = PathBuf::from(&out_dir).join("NarrowFloats.o");
-    let metal_image_obj_path = PathBuf::from(&out_dir).join("MetalImage.o");
-    let c_abi_obj_path = PathBuf::from(&out_dir).join("CAbi.o");
-    let drop_scopes_obj_path = PathBuf::from(&out_dir).join("DropScopes.o");
-    let dialect_lib_path = PathBuf::from(&out_dir).join("libvx_dialect.a");
-
-    let mut dialect_cmd = Command::new(&cxx);
-    dialect_cmd.args([
-        "-c",
-        "src/dialect/VxDialect.cpp",
-        "-o",
-        dialect_obj_path.to_str().unwrap(),
-        "-std=c++17",
-        &format!("-I{}", out_dir), // to find the generated .inc files
-        "-Iinclude",               // to find VxDialect.h
-    ]);
-    dialect_cmd.args(&llvm_cxxflags_vec);
-    let status = dialect_cmd
-        .status()
-        .expect("Failed to execute cxx for VxDialect");
-    assert!(status.success(), "clang++ compilation failed for VxDialect");
 
     // The SPIR-V device image is written by LLVM's SPIR-V code generator, and the functions
     // that register it exist only in an LLVM built with that target. The LLVM that
@@ -784,140 +773,147 @@ fn main() {
         .unwrap_or_default();
     let llvm_has_spirv_target = llvm_targets_built.split_whitespace().any(|t| t == "SPIRV");
 
-    let mut lowering_cmd = Command::new(&cxx);
-    lowering_cmd.args([
-        "-c",
-        "src/dialect/VxLowering.cpp",
-        "-o",
-        lowering_obj_path.to_str().unwrap(),
-        "-std=c++17",
-        &format!("-I{}", out_dir), // to find the generated .inc files
-        "-Iinclude",               // to find VxDialect.h
-    ]);
+    // `-I<out_dir>` finds the generated .inc files, and `-Iinclude` finds VxDialect.h.
+    let out_dir_include = format!("-I{}", out_dir);
+    let mlir_args = [out_dir_include.as_str(), "-Iinclude"];
+    let spirv_args = [out_dir_include.as_str(), "-Iinclude", "-Isrc/dialect"];
+    let mut lowering_args = mlir_args.to_vec();
     if llvm_has_spirv_target {
-        lowering_cmd.arg("-DVX_LLVM_HAS_SPIRV_TARGET");
+        lowering_args.push("-DVX_LLVM_HAS_SPIRV_TARGET");
     }
-    lowering_cmd.args(&llvm_cxxflags_vec);
-    let status = lowering_cmd
-        .status()
-        .expect("Failed to execute cxx for VxLowering");
+
+    // The slowest files come first, so that they start first when fewer workers than files run.
+    let units = [
+        DialectUnit {
+            source: "src/dialect/VxLowering.cpp",
+            object: "VxLowering.o",
+            extra_args: &lowering_args,
+        },
+        DialectUnit {
+            source: "src/dialect/MetalImage.cpp",
+            object: "MetalImage.o",
+            extra_args: &[],
+        },
+        DialectUnit {
+            source: "src/dialect/VxDialect.cpp",
+            object: "VxDialect.o",
+            extra_args: &mlir_args,
+        },
+        DialectUnit {
+            source: "src/dialect/SpirvKernelArgs.cpp",
+            object: "SpirvKernelArgs.o",
+            extra_args: &spirv_args,
+        },
+        DialectUnit {
+            source: "src/dialect/CAbi.cpp",
+            object: "CAbi.o",
+            extra_args: &[],
+        },
+        DialectUnit {
+            source: "src/dialect/DropScopes.cpp",
+            object: "DropScopes.o",
+            extra_args: &[],
+        },
+        DialectUnit {
+            source: "src/dialect/NarrowFloats.cpp",
+            object: "NarrowFloats.o",
+            extra_args: &[],
+        },
+        DialectUnit {
+            source: "src/dialect/vx-opt.cpp",
+            object: "vx-opt.o",
+            extra_args: &mlir_args,
+        },
+    ];
+    for unit in &units {
+        println!("cargo:rerun-if-changed={}", unit.source);
+    }
+    let object_paths: Vec<PathBuf> = units
+        .iter()
+        .map(|unit| PathBuf::from(&out_dir).join(unit.object))
+        .collect();
+
+    // A debug build (OPT_LEVEL 0) compiles fast at -O0. Release and test builds get -O2.
+    // It comes after the llvm-config flags, so it wins over an -O0 in them.
+    let optimize = env::var("OPT_LEVEL").unwrap_or_else(|_| "0".to_string()) != "0";
+
+    // Each worker takes the next file until none remain or one compile fails.
+    let next_unit = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let mut outcomes: Vec<(usize, io::Result<Output>)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..dialect_compile_jobs(units.len()))
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    while !failed.load(Ordering::Relaxed) {
+                        let index = next_unit.fetch_add(1, Ordering::Relaxed);
+                        let Some(unit) = units.get(index) else {
+                            break;
+                        };
+                        let mut cmd = Command::new(&cxx);
+                        cmd.args(["-c", unit.source, "-o"])
+                            .arg(&object_paths[index])
+                            .arg("-std=c++17");
+                        cmd.args(unit.extra_args);
+                        cmd.args(&llvm_cxxflags_vec);
+                        if optimize {
+                            cmd.arg("-O2");
+                        }
+                        let result = cmd.output();
+                        if !matches!(&result, Ok(out) if out.status.success()) {
+                            failed.store(true, Ordering::Relaxed);
+                        }
+                        done.push((index, result));
+                    }
+                    done
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().unwrap())
+            .collect()
+    });
+    outcomes.sort_by_key(|(index, _)| *index);
+
+    // Cargo reads build script stdout for `cargo:` lines, so compiler messages go to stderr.
+    let mut failures = Vec::new();
+    {
+        let mut stderr = io::stderr().lock();
+        for (index, result) in &outcomes {
+            let source = units[*index].source;
+            match result {
+                Ok(out) => {
+                    let _ = stderr.write_all(&out.stdout);
+                    let _ = stderr.write_all(&out.stderr);
+                    if !out.status.success() {
+                        failures.push(format!("{source} ({})", out.status));
+                    }
+                }
+                Err(e) => failures.push(format!("{source} ({cxx} did not start: {e})")),
+            }
+        }
+    }
     assert!(
-        status.success(),
-        "clang++ compilation failed for VxLowering"
+        failures.is_empty(),
+        "{cxx} compilation failed for {}",
+        failures.join(", ")
     );
 
-    let mut spirv_args_cmd = Command::new(&cxx);
-    spirv_args_cmd.args([
-        "-c",
-        "src/dialect/SpirvKernelArgs.cpp",
-        "-o",
-        spirv_args_obj_path.to_str().unwrap(),
-        "-std=c++17",
-        &format!("-I{}", out_dir), // to find the generated .inc files
-        "-Iinclude",               // to find vx_hardware_runtime.h
-        "-Isrc/dialect",           // to find SpirvKernelArgs.h
-    ]);
-    spirv_args_cmd.args(&llvm_cxxflags_vec);
-    let status = spirv_args_cmd
-        .status()
-        .expect("Failed to execute cxx for SpirvKernelArgs");
-    assert!(
-        status.success(),
-        "clang++ compilation failed for SpirvKernelArgs"
-    );
-
-    let mut vxopt_cmd = Command::new(&cxx);
-    vxopt_cmd.args([
-        "-c",
-        "src/dialect/vx-opt.cpp",
-        "-o",
-        vx_opt_obj_path.to_str().unwrap(),
-        "-std=c++17",
-        &format!("-I{}", out_dir), // to find the generated .inc files
-        "-Iinclude",               // to find VxDialect.h
-    ]);
-    vxopt_cmd.args(&llvm_cxxflags_vec);
-    let status = vxopt_cmd
-        .status()
-        .expect("Failed to execute cxx for vx-opt");
-    assert!(status.success(), "clang++ compilation failed for vx-opt");
-
-    let mut narrow_floats_cmd = Command::new(&cxx);
-    narrow_floats_cmd.args([
-        "-c",
-        "src/dialect/NarrowFloats.cpp",
-        "-o",
-        narrow_floats_obj_path.to_str().unwrap(),
-        "-std=c++17",
-    ]);
-    narrow_floats_cmd.args(&llvm_cxxflags_vec);
-    let status = narrow_floats_cmd
-        .status()
-        .expect("Failed to execute cxx for NarrowFloats");
-    assert!(
-        status.success(),
-        "clang++ compilation failed for NarrowFloats"
-    );
-
-    let mut c_abi_cmd = Command::new(&cxx);
-    c_abi_cmd.args([
-        "-c",
-        "src/dialect/CAbi.cpp",
-        "-o",
-        c_abi_obj_path.to_str().unwrap(),
-        "-std=c++17",
-    ]);
-    c_abi_cmd.args(&llvm_cxxflags_vec);
-    let status = c_abi_cmd.status().expect("Failed to execute cxx for CAbi");
-    assert!(status.success(), "clang++ compilation failed for CAbi");
-
-    let mut drop_scopes_cmd = Command::new(&cxx);
-    drop_scopes_cmd.args([
-        "-c",
-        "src/dialect/DropScopes.cpp",
-        "-o",
-        drop_scopes_obj_path.to_str().unwrap(),
-        "-std=c++17",
-    ]);
-    drop_scopes_cmd.args(&llvm_cxxflags_vec);
-    let status = drop_scopes_cmd
-        .status()
-        .expect("Failed to execute cxx for DropScopes");
-    assert!(
-        status.success(),
-        "clang++ compilation failed for DropScopes"
-    );
-
-    let mut metal_image_cmd = Command::new(&cxx);
-    metal_image_cmd.args([
-        "-c",
-        "src/dialect/MetalImage.cpp",
-        "-o",
-        metal_image_obj_path.to_str().unwrap(),
-        "-std=c++17",
-    ]);
-    metal_image_cmd.args(&llvm_cxxflags_vec);
-    let status = metal_image_cmd
-        .status()
-        .expect("Failed to execute cxx for MetalImage");
-    assert!(
-        status.success(),
-        "clang++ compilation failed for MetalImage"
-    );
-
+    let dialect_lib_path = PathBuf::from(&out_dir).join("libvx_dialect.a");
+    // Remove an old archive so `ar rcs` writes members in the table order.
+    if let Err(e) = std::fs::remove_file(&dialect_lib_path) {
+        assert_eq!(
+            e.kind(),
+            io::ErrorKind::NotFound,
+            "Failed to remove {}: {e}",
+            dialect_lib_path.display()
+        );
+    }
     let mut ar_cmd = Command::new(&ar);
     ar_cmd.args(&arflags);
-    ar_cmd.args([
-        dialect_lib_path.to_str().unwrap(),
-        dialect_obj_path.to_str().unwrap(),
-        lowering_obj_path.to_str().unwrap(),
-        spirv_args_obj_path.to_str().unwrap(),
-        vx_opt_obj_path.to_str().unwrap(),
-        narrow_floats_obj_path.to_str().unwrap(),
-        metal_image_obj_path.to_str().unwrap(),
-        c_abi_obj_path.to_str().unwrap(),
-        drop_scopes_obj_path.to_str().unwrap(),
-    ]);
+    ar_cmd.arg(&dialect_lib_path);
+    ar_cmd.args(&object_paths);
     let status = ar_cmd.status().expect("Failed to archive libvx_dialect.a");
     assert!(status.success(), "ar failed for libvx_dialect");
 
