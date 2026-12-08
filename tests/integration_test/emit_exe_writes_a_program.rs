@@ -84,11 +84,9 @@ fn the_program_keeps_its_output_and_its_exit_code() {
     assert_eq!(ran.status.code(), Some(3));
 }
 
-/// A host file that names another machine is refused, as `--run` and `emit-obj`
-/// refuse it. Without the refusal, `emit-exe` writes a program for the machine
-/// running vxc and exits 0, which is the wrong answer.
+/// Cross-linking must name a sysroot instead of falling back to host link inputs.
 #[test]
-fn a_host_that_names_another_machine_is_refused() {
+fn a_foreign_host_requires_cross_link_configuration() {
     let dir = empty_dir("emit_exe_foreign_host");
     std::fs::write(dir.join("hello.vx"), PROGRAM).unwrap();
     std::fs::write(
@@ -96,19 +94,28 @@ fn a_host_that_names_another_machine_is_refused() {
         "Topology Host {\n  arch: riscv64,\n  memory: Memory::CPU_DRAM,\n  visible: [Memory::CPU_DRAM]\n}\n",
     )
     .unwrap();
-    let built = emit_exe(
-        &dir,
-        &["hello.vx"],
-        &["--host", "host_riscv64.vx", "-o", "hello"],
-    );
+    let built = Command::new(env!("CARGO_BIN_EXE_vxc"))
+        .current_dir(&dir)
+        .args([
+            "--action",
+            "emit-exe",
+            "hello.vx",
+            "--host",
+            "host_riscv64.vx",
+            "-o",
+            "hello",
+        ])
+        .env_remove("VX_SYSROOT")
+        .output()
+        .expect("failed to run vxc");
     assert!(
         !built.status.success(),
-        "emit-exe built for another machine"
+        "emit-exe cross-linked without a sysroot"
     );
     let stderr = String::from_utf8_lossy(&built.stderr);
     assert!(
-        stderr.contains("cannot build a program for another machine"),
-        "the refusal does not say what is missing: {stderr}"
+        stderr.contains("VX_SYSROOT is not set"),
+        "the cross-link error does not explain what's missing: {stderr}"
     );
     assert!(
         !dir.join("hello").exists(),

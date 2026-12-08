@@ -132,7 +132,7 @@ fn a_cross_target_refuses_even_with_a_wrapper() -> Result<(), String> {
         Err(text) => text,
         Ok(failure) => return Err(failure),
     };
-    if !err.contains("cannot link one for a different") {
+    if !err.contains("does not launch an emulator") {
         return Err(format!("the refusal does not say what is missing:\n{err}"));
     }
     Ok(())

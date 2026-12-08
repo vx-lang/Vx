@@ -123,6 +123,15 @@ whatever is on `PATH`.
 `--action emit-exe` runs the same chain and keeps the executable (`build_program` in
 `src/jit.rs`). `--action emit-obj` runs the chain up to `llc`, and runs `llc` at `-O2` or higher.
 
+For a foreign Linux target, `emit-exe` needs `VX_SYSROOT`, `VX_GCC_TOOLCHAIN`, and
+`VX_RUNTIME_LIB_DIR`. The latter must name a directory containing `libvx_std_core.so` built for
+the target. That runtime must also be installed in the target's loader search path to run the
+executable; `VX_RUNTIME_LIB_DIR` is used at link time and is not embedded as a runtime path. A
+Debian cross-GCC may report `/` from `-print-sysroot` while its target libraries live under
+`/usr/<triple>`; the sysroot and a QEMU `-L` loader prefix are separate settings. Foreign
+`emit-exe` currently omits MLIR runner, shim, and dispatch libraries, so programs using tensor
+printing or dispatch need target-built versions before they can link. `--run` remains native-only.
+
 ## What `vxc` can be asked to do
 
 `--action` selects the output:
