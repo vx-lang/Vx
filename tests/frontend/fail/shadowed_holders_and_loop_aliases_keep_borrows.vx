@@ -271,14 +271,14 @@ fn _branch_in_call_arg_keeps_target_borrowed_before_read(v : &mut Vec<i64>, fall
   let mut dest = &mut first;
   dest.r = v.get_ref(0);
   dest = pick_second(
-  if cond {
-    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
-    v.push(6i64);
-    &mut second
-  } else {
-    &mut second
-  },
-  dest
+    if cond {
+      // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:9: Cannot borrow 'v' as mutable
+      v.push(6i64);
+      &mut second
+    } else {
+      &mut second
+    },
+    dest
   );
   let _saved = *dest.r;
 }
