@@ -88,24 +88,36 @@ impl OldValues {
         self.0.extend(snapshot.added);
     }
 
+    /// A new name `$old_N` for the value of `place` before an assignment.
     pub(crate) fn new_name(&mut self, ty: &ElementType, place: &Expr) -> Expr {
-        let old = Expr::Identifier(IdentifierExpr {
-            name: format!("$old_{}", self.0.len()).into(),
+        self.push("$old_", ty, place)
+    }
+
+    /// A new name `$join_N` for the value of `place` after the branches that changed it. Unlike an
+    /// old value, the join of the branches around it does not give it another name.
+    pub(crate) fn new_join_name(&mut self, ty: &ElementType, place: &Expr) -> Expr {
+        self.push("$join_", ty, place)
+    }
+
+    fn push(&mut self, prefix: &str, ty: &ElementType, place: &Expr) -> Expr {
+        let name = Expr::Identifier(IdentifierExpr {
+            name: format!("{prefix}{}", self.0.len()).into(),
             span: Span::default(),
         });
         self.0.push(OldValue {
             ty: ty.clone(),
             place: place.clone(),
         });
-        old
+        name
     }
 
     fn index_of(name: &str) -> Option<usize> {
         name.strip_prefix("$old_")?.parse().ok()
     }
 
+    /// The type of an old value or of a value after a join.
     pub(crate) fn type_of(&self, name: &str) -> Option<&ElementType> {
-        let i = Self::index_of(name)?;
+        let i = Self::index_of(name).or_else(|| name.strip_prefix("$join_")?.parse().ok())?;
         Some(
             &self
                 .0
@@ -128,6 +140,12 @@ impl OldValues {
                 .expect("old value name has a recorded place")
                 .place
         })
+    }
+
+    /// Whether `name` is a `$join_N` that was made after the first `since` names.
+    pub(crate) fn is_new_join_name(&self, name: &str, since: usize) -> bool {
+        let i: Option<usize> = name.strip_prefix("$join_").and_then(|i| i.parse().ok());
+        i.is_some_and(|i| i >= since)
     }
 
     pub(crate) fn place_of(&self, name: &str) -> &Expr {
