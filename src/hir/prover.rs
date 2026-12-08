@@ -293,8 +293,62 @@ impl SmtProver {
         Ok(format!("(ite {invalid} {undefined} {value})"))
     }
 
+    /// `lhs << rhs` or `lhs >> rhs` of integers of type `ty`, for a constant `rhs`. `>>` is
+    /// arithmetic on a signed type and logical on an unsigned one, so it rounds down, as SMT `div`
+    /// by a positive number does. A shift by a negative count or by the width of the type or more
+    /// has no value.
+    fn shift(
+        &mut self,
+        op: &BinaryOp,
+        lhs: &str,
+        rhs: &str,
+        ty: Option<ElementType>,
+    ) -> Result<String, String> {
+        let ty = ty
+            .filter(|t| t.int_bits().is_some() && *t != ElementType::Bool)
+            .ok_or("a shift whose integer type is not known")?;
+        let Some(digits) = smt_constant_magnitude(rhs) else {
+            return Err("a shift by a value that is not a constant".to_string());
+        };
+        let bits = ty.int_bits().expect("the width of an integer type");
+        let count = digits.parse::<u32>().ok().filter(|_| !rhs.starts_with('('));
+        let Some(count) = count.filter(|c| *c < bits) else {
+            return self.undefined_value("shift", &format!("{lhs} {rhs} {ty:?}"));
+        };
+        let factor = pow2(count);
+        match op {
+            BinaryOp::Shl => self.machine_result(format!("(* {lhs} {factor})"), Some(ty)),
+            _ => Ok(format!("(div {lhs} {factor})")),
+        }
+    }
+
+    /// `lhs & rhs` of integers of type `ty`, when one side is a constant that keeps the low `k`
+    /// bits: `2^k - 1`, or `-1` for each bit. Then the result is the other side modulo `2^k`. SMT
+    /// `mod` gives the value of two's complement for a negative number too.
+    fn low_bits(&self, lhs: &str, rhs: &str, ty: Option<ElementType>) -> Result<String, String> {
+        let ty = ty
+            .filter(|t| t.int_bits().is_some() && *t != ElementType::Bool)
+            .ok_or("a `&` whose integer type is not known")?;
+        let (value, kept) = match (low_bit_mask(rhs), low_bit_mask(lhs)) {
+            (Some(k), _) => (lhs, k),
+            (None, Some(k)) => (rhs, k),
+            (None, None) => {
+                return Err(
+                    "a `&` with no constant of the form 2^k - 1, which keeps the low bits"
+                        .to_string(),
+                )
+            }
+        };
+        match kept {
+            Some(k) if k < ty.int_bits().expect("the width of an integer type") => {
+                Ok(format!("(mod {value} {})", pow2(k)))
+            }
+            _ => Ok(value.to_string()),
+        }
+    }
+
     /// The name of the unknown value of the operation `text` of the kind `kind`: `overflow`,
-    /// `cast`, `quotient` or `remainder`. One operation on the same operands has one name, so
+    /// `cast`, `quotient`, `remainder` or `shift`. One operation on the same operands has one name, so
     /// that it has one value in a query: the fact `a + b < n` proves the goal `a + b < n`.
     fn undefined_value(&mut self, kind: &str, text: &str) -> Result<String, String> {
         // The name is short. A name that held the text of the operation made the text three
@@ -369,6 +423,11 @@ impl SmtProver {
                 let rhs = self.lower_expr(&b.rhs, type_of, ty.clone(), Some(Sort::Int))?;
                 if is_division(&b.op) {
                     return self.division(&b.op, &lhs, &rhs, ty);
+                }
+                match b.op {
+                    BinaryOp::Shl | BinaryOp::Shr => return self.shift(&b.op, &lhs, &rhs, ty),
+                    BinaryOp::BitAnd => return self.low_bits(&lhs, &rhs, ty),
+                    _ => {}
                 }
                 let op = match b.op {
                     BinaryOp::Add => "+",
@@ -553,7 +612,9 @@ const NUMBERED_NAMES: &[&str] = &[
     "$old_",
     "discarded.",
     "overflow.undefined.",
+    "quotient.undefined.",
     "remainder.undefined.",
+    "shift.undefined.",
     "cast.undefined.",
 ];
 
@@ -823,6 +884,36 @@ fn smt_constant_magnitude(smt: &str) -> Option<&str> {
     (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then_some(digits)
 }
 
+/// When `smt` is a constant that keeps the low bits of the other side of a `&`, how many bits it
+/// keeps: `Some(k)` for `2^k - 1`, and `None` for `-1`, which keeps each bit.
+fn low_bit_mask(smt: &str) -> Option<Option<u32>> {
+    if smt == "(- 1)" {
+        return Some(None);
+    }
+    if !is_decimal_digits(smt) {
+        return None;
+    }
+    let next = num_bigint::BigUint::parse_bytes(smt.as_bytes(), 10)? + 1u32;
+    let k = next.trailing_zeros().expect("a number above 0");
+    (next.count_ones() == 1).then_some(Some(k as u32))
+}
+
+/// The SMT text of `e` when it is an integer literal, as `lower_expr` writes it: `5` or `(- 5)`.
+fn integer_literal(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Number(n) => match n.value.strip_prefix('-') {
+            Some(d) if is_decimal_digits(d) => Some(format!("(- {d})")),
+            None if is_decimal_digits(&n.value) => Some(n.value.to_string()),
+            _ => None,
+        },
+        Expr::UnaryOp(u) if u.op == UnaryOp::Neg => match &*u.expr {
+            Expr::Number(n) if is_decimal_digits(&n.value) => Some(format!("(- {})", n.value)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Recover an expression's own type without borrowing a comparison's operand type.
 pub(crate) fn int_type(e: &Expr, type_of: IntTypeOf) -> Option<ElementType> {
     if let Some((ty, _)) = type_of(e) {
@@ -1071,20 +1162,26 @@ fn wrap(exact: String, ty: Option<ElementType>) -> Result<String, String> {
     }
 }
 
-/// Whether the prover can model `e`: names, numbers, `+`, `-`, `*`, `/`, `%`, comparisons, `&&`,
-/// `||`, `!`, negation, field and element reads of those, integer casts, and calls with such
-/// arguments, or references to them, whose results are known through the callee's `ensures`.
+/// Whether the prover can model `e`: names, numbers, `+`, `-`, `*`, `/`, `%`, a shift by a literal,
+/// a `&` with a literal `2^k - 1` or `-1`, comparisons, `&&`, `||`, `!`, negation, field and
+/// element reads of those, integer casts, and calls with such arguments, or references to them,
+/// whose results are known through the callee's `ensures`.
 pub fn is_modelled(e: &Expr) -> bool {
     match e {
         Expr::Number(_) | Expr::Identifier(_) => true,
         Expr::FunctionCall(c) => c.args.iter().all(|a| is_modelled(without_borrow(a))),
         Expr::AsCast(c) => can_model_integer_cast(c) && is_modelled(&c.expr),
         Expr::BinaryOp(b) => {
-            matches!(
-                b.op,
-                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem
-            ) && is_modelled(&b.lhs)
-                && is_modelled(&b.rhs)
+            let mask = |e: &Expr| integer_literal(e).is_some_and(|c| low_bit_mask(&c).is_some());
+            let modelled = match b.op {
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
+                    true
+                }
+                BinaryOp::Shl | BinaryOp::Shr => integer_literal(&b.rhs).is_some(),
+                BinaryOp::BitAnd => mask(&b.lhs) || mask(&b.rhs),
+                _ => false,
+            };
+            modelled && is_modelled(&b.lhs) && is_modelled(&b.rhs)
         }
         Expr::RelationalOp(r) => is_modelled(&r.lhs) && is_modelled(&r.rhs),
         Expr::LogicalOp(l) => is_modelled(&l.lhs) && is_modelled(&l.rhs),
@@ -1343,8 +1440,13 @@ mod tests {
         }
     }
 
-    /// Lower `lhs op rhs` as a fact on i64 values and say whether z3 needs nonlinear arithmetic.
-    fn needs_nonlinear(lhs: &str, op: BinaryOp, rhs: &str) -> bool {
+    /// Adds the fact `lhs op rhs == 0` on i64 values.
+    fn add_i64_fact(
+        prover: &mut SmtProver,
+        lhs: &str,
+        op: BinaryOp,
+        rhs: &str,
+    ) -> Result<(), String> {
         let operand = |text: &str| match text.parse::<i64>() {
             Ok(_) => Expr::Number(NumberExpr::new(
                 text.into(),
@@ -1368,11 +1470,64 @@ mod tests {
             Expr::Identifier(_) => Some((ElementType::I64, true)),
             _ => None,
         };
+        prover.add_constraint(&fact, &i64_names)
+    }
+
+    /// Lower `lhs op rhs` as a fact on i64 values and say whether z3 needs nonlinear arithmetic.
+    fn needs_nonlinear(lhs: &str, op: BinaryOp, rhs: &str) -> bool {
         let mut prover = SmtProver::new();
-        prover
-            .add_constraint(&fact, &i64_names)
-            .expect("a fact the prover can model");
+        add_i64_fact(&mut prover, lhs, op, rhs).expect("a fact the prover can model");
         prover.nonlinear
+    }
+
+    #[test]
+    fn a_shift_by_a_constant_and_a_mask_of_low_bits_are_linear() {
+        assert!(!needs_nonlinear("x", BinaryOp::Shl, "3"));
+        assert!(!needs_nonlinear("x", BinaryOp::Shr, "3"));
+        assert!(!needs_nonlinear("x", BinaryOp::BitAnd, "255"));
+        assert!(!needs_nonlinear("255", BinaryOp::BitAnd, "x"));
+    }
+
+    #[test]
+    fn the_prover_says_which_shift_or_mask_it_cannot_read() {
+        let not_constant = "a shift by a value that is not a constant";
+        let not_low_bits = "a `&` with no constant of the form 2^k - 1, which keeps the low bits";
+        for (lhs, op, rhs, error) in [
+            ("x", BinaryOp::Shl, "y", not_constant),
+            ("x", BinaryOp::Shr, "y", not_constant),
+            ("x", BinaryOp::BitAnd, "254", not_low_bits),
+            ("x", BinaryOp::BitAnd, "y", not_low_bits),
+            ("x", BinaryOp::BitOr, "1", "the `BitOr` operator"),
+            ("x", BinaryOp::BitXor, "1", "the `BitXor` operator"),
+        ] {
+            let mut prover = SmtProver::new();
+            assert_eq!(
+                add_i64_fact(&mut prover, lhs, op.clone(), rhs),
+                Err(error.to_string()),
+                "{lhs} {op:?} {rhs}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_mask_keeps_the_low_bits_only_when_it_is_two_to_the_k_minus_one() {
+        assert_eq!(low_bit_mask("0"), Some(Some(0)));
+        assert_eq!(low_bit_mask("1"), Some(Some(1)));
+        assert_eq!(low_bit_mask("255"), Some(Some(8)));
+        assert_eq!(low_bit_mask("18446744073709551615"), Some(Some(64)));
+        assert_eq!(low_bit_mask("(- 1)"), Some(None));
+        assert_eq!(low_bit_mask("254"), None);
+        assert_eq!(low_bit_mask("256"), None);
+        assert_eq!(low_bit_mask("(- 2)"), None);
+    }
+
+    /// One question asked in two places has one text only when each name of an unknown value
+    /// gets a new number.
+    #[test]
+    fn the_unknown_values_of_a_quotient_and_a_shift_get_new_numbers() {
+        for prefix in ["quotient.undefined.", "shift.undefined."] {
+            assert_eq!(numbered_prefix(&format!("|{prefix}7|")), Some(prefix));
+        }
     }
 
     #[test]
