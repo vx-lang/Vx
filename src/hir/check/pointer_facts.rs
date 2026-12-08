@@ -119,6 +119,8 @@ pub(crate) struct PointerFunction {
     params_changed: std::collections::HashSet<String>,
     /// The local variables that can be owners (see `PointerFacts::owners`).
     owner_candidates: std::collections::HashSet<String>,
+    /// The element type of the pointer that the function returns.
+    returns: Option<Type>,
 }
 
 /// A pointer value: a base, and an offset in elements that is the exact sum of its terms.
@@ -139,9 +141,9 @@ pub(crate) struct PointerFacts {
     ranges: Vec<Range>,
     aparts: Vec<Apart>,
     ended: Vec<Ended>,
-    /// The value of each call result that a pointer `ensures` is about, by the line and the
-    /// column of the call.
-    results: HashMap<(usize, usize), PointerValue>,
+    /// The value of each call result that a pointer `ensures` is about, with its element type, by
+    /// the line and the column of the call.
+    results: HashMap<(usize, usize), (PointerValue, Option<Type>)>,
     /// The tasks that a `spawn` started and that no `join()` or end of a `tasks` block ended
     /// yet, by an id and the name of the handle. While one runs, it can free memory, so no fact
     /// about other memory starts.
@@ -294,6 +296,20 @@ const ADDRESS_FUNCTIONS: [&str; 11] = [
 fn plain_name(name: &str) -> &str {
     let name = name.split(['<', '$']).next().unwrap_or(name);
     name.rsplit("::").next().unwrap_or(name)
+}
+
+/// The element type of the pointer type `ty`.
+fn element_of(ty: &Type) -> Option<Type> {
+    match ty {
+        Type::Pointer(t, ..) => Some((**t).clone()),
+        _ => None,
+    }
+}
+
+/// The element type of the parameter type `ty`, when it is a pointer with no type parameter. A
+/// type parameter takes the element type of the argument, so the argument keeps its facts.
+fn concrete_element_of(ty: &Type) -> Option<Type> {
+    element_of(ty).filter(|t| !t.has_generic_params())
 }
 
 /// The parameters of a function, with their types.
@@ -646,6 +662,7 @@ impl<'a> TypeChecker<'a> {
             scope: self.scopes.len() - 1,
             params_changed: crate::hir::check::raw::names_a_body_writes(&func.body),
             owner_candidates: owner_candidates(&func.body, &func.params),
+            returns: element_of(&func.return_type),
         };
         for (name, ty) in &func.params {
             if matches!(ty, Type::Pointer(..)) {
@@ -719,7 +736,9 @@ impl<'a> TypeChecker<'a> {
                     .results
                     .contains_key(&(fc.span.line, fc.span.column)) =>
             {
-                self.pointer_facts.results[&(fc.span.line, fc.span.column)].clone()
+                self.pointer_facts.results[&(fc.span.line, fc.span.column)]
+                    .0
+                    .clone()
             }
             Expr::Identifier(id) => {
                 if let Some(v) = self.pointer_facts.entries.get(id.name.as_ref()) {
@@ -776,11 +795,7 @@ impl<'a> TypeChecker<'a> {
             // pointers to integers of the same width: the count of elements stays the same.
             Expr::AsCast(c) => match (&c.source_ty, &c.target_ty) {
                 (Some(Type::Pointer(from, ..)), Type::Pointer(to, ..))
-                    if from == to
-                        || matches!(
-                            (from.as_ref(), to.as_ref()),
-                            (Type::Scalar(a), Type::Scalar(b)) if a.is_int_of_the_same_width(b)
-                        ) =>
+                    if self.same_elements(from, to) =>
                 {
                     self.pointer_value(&c.expr, pointee)
                 }
@@ -788,6 +803,52 @@ impl<'a> TypeChecker<'a> {
             },
             Expr::Borrow(b) => self.pointer_to_a_local(&b.expr, pointee),
             _ => fresh(self),
+        }
+    }
+
+    /// Whether a pointer to `from` and a pointer to `to` count the same elements: the two types
+    /// are the same, or they are integers of the same width.
+    fn same_elements(&self, from: &Type, to: &Type) -> bool {
+        from == to
+            || (self.is_assignable(to, from) && self.is_assignable(from, to))
+            || matches!((from, to), (Type::Scalar(a), Type::Scalar(b)) if a.is_int_of_the_same_width(b))
+    }
+
+    /// The element type of the pointer `e`, for each value that `pointer_value` can keep.
+    fn element_type_of(&self, e: &Expr) -> Option<Type> {
+        match e {
+            Expr::FunctionCall(fc) => {
+                let at = (fc.span.line, fc.span.column);
+                match self.pointer_facts.results.get(&at) {
+                    Some((_, ty)) => ty.clone(),
+                    None if ADDRESS_FUNCTIONS.contains(&plain_name(fc.name.as_ref())) => {
+                        self.element_type_of(fc.args.first()?)
+                    }
+                    None => None,
+                }
+            }
+            Expr::Identifier(id) => element_of(&self.lookup(id.name.as_ref())?.0),
+            Expr::StringLiteral(_) => Some(Type::Scalar(ElementType::I8)),
+            Expr::AsCast(c) => element_of(&c.target_ty),
+            _ => None,
+        }
+    }
+
+    /// The value `v` of the pointer `e`, where the program uses `e` as a pointer to `to` with no
+    /// cast, as in `let f : *mut f32 = raw;`. When the element type changes, the facts would count
+    /// other elements. So the value gets a new base with no facts, in the same memory.
+    fn as_pointer_to(&mut self, e: &Expr, v: PointerValue, to: Option<&Type>) -> PointerValue {
+        let changes = match (self.element_type_of(e), to) {
+            (Some(from), Some(to)) => !self.same_elements(&from, to),
+            _ => false,
+        };
+        if !changes {
+            return v;
+        }
+        let memory = self.pointer_facts.memory.get(&v.base).cloned();
+        PointerValue {
+            base: self.new_base_in(memory.unwrap_or_else(|| vec![Memory::Other])),
+            offset: Vec::new(),
         }
     }
 
@@ -897,7 +958,10 @@ impl<'a> TypeChecker<'a> {
     /// the facts about `name` are dropped, because `init` can use the old value.
     pub(crate) fn pointer_value_for(&mut self, name: &str, init: &Expr) -> Option<PointerValue> {
         match self.lookup(name).map(|(t, _)| t.clone()) {
-            Some(Type::Pointer(pointee, ..)) => Some(self.pointer_value(init, Some(&pointee))),
+            Some(Type::Pointer(pointee, ..)) => {
+                let v = self.pointer_value(init, Some(&pointee));
+                Some(self.as_pointer_to(init, v, Some(&pointee)))
+            }
             _ => None,
         }
     }
@@ -1037,7 +1101,9 @@ impl<'a> TypeChecker<'a> {
         }
         let returned = match value {
             Some(v) if matches!(self.check_expr_type_probe(v), Type::Pointer(..)) => {
-                Some(self.pointer_value(v, None))
+                let value = self.pointer_value(v, None);
+                let to = self.pointer_function.returns.clone();
+                Some(self.as_pointer_to(v, value, to.as_ref()))
             }
             _ => None,
         };
@@ -2083,7 +2149,7 @@ impl<'a> TypeChecker<'a> {
         let every: Vec<&Expr> = callee.into_iter().chain(args).collect();
         self.owners_at_a_call(&every, result);
         if !self.speculating && !local_call && matches!(expr, Expr::FunctionCall(_)) {
-            self.add_facts_of_ensures(name, args, at);
+            self.add_facts_of_ensures(name, args, at, result);
         }
     }
 
@@ -2123,8 +2189,8 @@ impl<'a> TypeChecker<'a> {
 
     /// After the events of the call at `at` to `name`: the facts of its pointer `ensures`. In
     /// each clause, each parameter stands for its argument, and `return` for the result. The
-    /// result gets a new base.
-    fn add_facts_of_ensures(&mut self, name: &str, args: &[Expr], at: Span) {
+    /// result, of the type `result`, gets a new base.
+    fn add_facts_of_ensures(&mut self, name: &str, args: &[Expr], at: Span, result: &Type) {
         let Some((params, clauses)) = self.pointer_ensures_of(name) else {
             return;
         };
@@ -2150,15 +2216,15 @@ impl<'a> TypeChecker<'a> {
         let about_the_result = clauses
             .iter()
             .any(|c| read_clause(c).is_some_and(|(_, pointers, _)| pointers.iter().any(is_return)));
-        let result = if about_the_result {
+        let value = if about_the_result {
             self.call_result_value(args)
         } else {
             None
         };
-        if let Some(v) = &result {
+        if let Some(v) = &value {
             self.pointer_facts
                 .results
-                .insert((at.line, at.column), v.clone());
+                .insert((at.line, at.column), (v.clone(), element_of(result)));
         }
         for clause in &clauses {
             let Some((function, pointers, len)) = read_clause(clause) else {
@@ -2167,11 +2233,13 @@ impl<'a> TypeChecker<'a> {
             let values: Option<Vec<PointerValue>> = pointers
                 .iter()
                 .map(|p| match p {
-                    Expr::Identifier(id) if id.name.as_ref() == "return" => result.clone(),
+                    Expr::Identifier(id) if id.name.as_ref() == "return" => value.clone(),
                     Expr::Identifier(id) => {
                         let i = params.iter().position(|(n, _)| n == &id.name)?;
                         let arg = args.get(i)?.clone();
-                        Some(self.pointer_value(&arg, None))
+                        let v = self.pointer_value(&arg, None);
+                        let to = concrete_element_of(&params[i].1);
+                        Some(self.as_pointer_to(&arg, v, to.as_ref()))
                     }
                     _ => None,
                 })
@@ -2412,10 +2480,10 @@ impl<'a> TypeChecker<'a> {
             names.insert(param.clone(), value);
         }
         let arg_of = |p: &Expr| match p {
-            Expr::Identifier(id) => params
-                .iter()
-                .position(|(n, _)| n == &id.name)
-                .and_then(|i| args.get(i)),
+            Expr::Identifier(id) => {
+                let i = params.iter().position(|(n, _)| n == &id.name)?;
+                Some((args.get(i)?, &params[i].1))
+            }
             _ => None,
         };
         for clause in &clauses {
@@ -2424,7 +2492,11 @@ impl<'a> TypeChecker<'a> {
             };
             let Some(values): Option<Vec<PointerValue>> = pointers
                 .iter()
-                .map(|p| arg_of(p).map(|a| self.pointer_value(a, None)))
+                .map(|p| {
+                    let (a, param) = arg_of(p)?;
+                    let v = self.pointer_value(a, None);
+                    Some(self.as_pointer_to(a, v, concrete_element_of(param).as_ref()))
+                })
                 .collect()
             else {
                 continue;
