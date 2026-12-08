@@ -266,6 +266,23 @@ pub extern "C" fn vx_print_to_stderr(on: i32) -> i32 {
     0
 }
 
+/// Prints the sizes of a matrix product whose matrices do not fit, such as a 2x64 matrix times a
+/// 2x2 matrix. The check that calls it stops the program right after it.
+#[no_mangle]
+pub extern "C" fn vx_report_matmul_sizes(
+    left_rows: i64,
+    left_columns: i64,
+    right_rows: i64,
+    right_columns: i64,
+    result_rows: i64,
+    result_columns: i64,
+) {
+    eprintln!(
+        "matrix product: a {left_rows}x{left_columns} matrix times a \
+         {right_rows}x{right_columns} matrix, into a {result_rows}x{result_columns} matrix"
+    );
+}
+
 #[cfg(test)]
 mod decimal_tests {
     use super::{i256_to_decimal, u256_to_decimal};
@@ -293,21 +310,4 @@ mod decimal_tests {
             "57896044618658097711785492504343953926634992332820282019728792003956564819967"
         );
     }
-}
-
-/// Prints the sizes of a matrix product whose matrices do not fit, such as a 2x64 matrix times a
-/// 2x2 matrix. The check that calls it stops the program right after it.
-#[no_mangle]
-pub extern "C" fn vx_report_matmul_sizes(
-    left_rows: i64,
-    left_columns: i64,
-    right_rows: i64,
-    right_columns: i64,
-    result_rows: i64,
-    result_columns: i64,
-) {
-    eprintln!(
-        "matrix product: a {left_rows}x{left_columns} matrix times a \
-         {right_rows}x{right_columns} matrix, into a {result_rows}x{result_columns} matrix"
-    );
 }
