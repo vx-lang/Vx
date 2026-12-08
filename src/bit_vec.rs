@@ -56,14 +56,17 @@ impl BitVec {
             self.words.push(0);
         }
         self.len += 1;
-        self.set(self.len - 1, bit);
+        // The bits after the old length are zero, so only a `true` needs a write.
+        if bit {
+            self.set(self.len - 1);
+        }
     }
 
     /// Removes the last item and returns it, or returns `None` if the vector is empty.
     pub fn pop(&mut self) -> Option<bool> {
         let last = self.len.checked_sub(1)?;
         let bit = self.get(last);
-        self.set(last, false);
+        self.reset(last);
         self.len = last;
         if self.len.is_multiple_of(WORD_BITS) {
             self.words.pop();
@@ -85,24 +88,34 @@ impl BitVec {
         self.words[i / WORD_BITS] & (1 << (i % WORD_BITS)) != 0
     }
 
-    /// Sets item `i` to `bit`.
+    /// Sets item `i` to `true`.
     ///
     /// # Panics
     ///
     /// Panics if `i` is not less than `len()`.
-    pub fn set(&mut self, i: usize, bit: bool) {
+    pub fn set(&mut self, i: usize) {
+        let (word, mask) = self.word_and_mask(i);
+        *word |= mask;
+    }
+
+    /// Sets item `i` to `false`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `i` is not less than `len()`.
+    pub fn reset(&mut self, i: usize) {
+        let (word, mask) = self.word_and_mask(i);
+        *word &= !mask;
+    }
+
+    /// Returns the word that holds item `i`, and the mask of the item's bit in that word.
+    fn word_and_mask(&mut self, i: usize) -> (&mut u64, u64) {
         assert!(
             i < self.len,
             "bit {i} is out of range for a BitVec of length {}",
             self.len
         );
-        let mask = 1 << (i % WORD_BITS);
-        let word = &mut self.words[i / WORD_BITS];
-        if bit {
-            *word |= mask;
-        } else {
-            *word &= !mask;
-        }
+        (&mut self.words[i / WORD_BITS], 1 << (i % WORD_BITS))
     }
 
     pub fn iter(&self) -> Iter<'_> {
@@ -351,12 +364,16 @@ mod tests {
     }
 
     #[test]
-    fn set_changes_only_the_item_it_names() {
+    fn set_and_reset_change_only_the_item_they_name() {
         let mut model = pattern(130);
         let mut bits: BitVec = model.iter().copied().collect();
         for i in [0, 1, 62, 63, 64, 65, 127, 128, 129] {
-            for value in [true, false, true] {
-                bits.set(i, value);
+            for value in [true, true, false, false, true] {
+                if value {
+                    bits.set(i);
+                } else {
+                    bits.reset(i);
+                }
                 model[i] = value;
                 assert_same_items(&bits, &model);
             }
@@ -405,7 +422,14 @@ mod tests {
     #[test]
     #[should_panic(expected = "bit 100 is out of range for a BitVec of length 65")]
     fn set_after_the_length_in_the_last_word_panics() {
-        BitVec::with_len(65, false).set(100, true);
+        BitVec::with_len(65, false).set(100);
+    }
+
+    /// The last word has room for 128 items, but only 65 of them are in the vector.
+    #[test]
+    #[should_panic(expected = "bit 100 is out of range for a BitVec of length 65")]
+    fn reset_after_the_length_in_the_last_word_panics() {
+        BitVec::with_len(65, true).reset(100);
     }
 
     #[test]
@@ -424,7 +448,8 @@ mod tests {
     enum Step {
         Push(bool),
         Pop,
-        Set(usize, bool),
+        Set(usize),
+        Reset(usize),
         Not,
         And(Vec<bool>),
         Or(Vec<bool>),
@@ -433,13 +458,14 @@ mod tests {
     /// The longest vector a run can make: the start length plus one push for each step.
     const MAX_LEN: usize = 200 + 300;
 
-    /// The steps of one run. The run turns the index of `Set` into one in range. `And` and
+    /// The steps of one run. The run turns the index of `Set` and `Reset` into one in range. `And` and
     /// `Or` use the first `len()` of their bools.
     fn steps() -> impl Strategy<Value = Vec<Step>> {
         let step = prop_oneof![
             4 => any::<bool>().prop_map(Step::Push),
             2 => Just(Step::Pop),
-            2 => (any::<usize>(), any::<bool>()).prop_map(|(i, bit)| Step::Set(i, bit)),
+            1 => any::<usize>().prop_map(Step::Set),
+            1 => any::<usize>().prop_map(Step::Reset),
             1 => Just(Step::Not),
             1 => prop::collection::vec(any::<bool>(), MAX_LEN).prop_map(Step::And),
             1 => prop::collection::vec(any::<bool>(), MAX_LEN).prop_map(Step::Or),
@@ -465,11 +491,18 @@ mod tests {
                         model.push(bit);
                     }
                     Step::Pop => prop_assert_eq!(bits.pop(), model.pop()),
-                    Step::Set(i, bit) => {
+                    Step::Set(i) => {
                         if !model.is_empty() {
                             let i = i % model.len();
-                            bits.set(i, bit);
-                            model[i] = bit;
+                            bits.set(i);
+                            model[i] = true;
+                        }
+                    }
+                    Step::Reset(i) => {
+                        if !model.is_empty() {
+                            let i = i % model.len();
+                            bits.reset(i);
+                            model[i] = false;
                         }
                     }
                     Step::Not => {
