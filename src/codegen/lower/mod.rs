@@ -1286,7 +1286,7 @@ pub(crate) fn lower_map_call<'c>(
 
         // Extract invoke method name
         let struct_name = crate::codegen::generator::llvm_struct_name(closure_ty)
-            .unwrap_or_else(|| closure_ty.to_string());
+            .ok_or_else(|| LowerError::from(format!("map takes a closure, not a {closure_ty}")))?;
         let invoke_method = format!("{}_call", struct_name);
 
         let call_op = OperationBuilder::new("func.call", gen.loc())
@@ -1419,7 +1419,7 @@ pub(crate) fn lower_reduce_call<'c>(
         .build()?;
     block.append_operation(store_op);
     let struct_name = crate::codegen::generator::llvm_struct_name(closure_ty)
-        .unwrap_or_else(|| closure_ty.to_string());
+        .ok_or_else(|| LowerError::from(format!("reduce takes a closure, not a {closure_ty}")))?;
     let invoke_method = format!("{}_call", struct_name);
 
     // The body: `acc = closure(env, acc, x)` for each element `x`.
