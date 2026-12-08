@@ -25,6 +25,7 @@ type Current = unsafe extern "C" fn() -> *mut c_void;
 type Create = unsafe extern "C" fn(u32) -> *mut c_void;
 type Destroy = unsafe extern "C" fn(*mut c_void);
 type Switch = unsafe extern "C" fn(*mut c_void, u32);
+type Range = unsafe extern "C" fn(usize, usize);
 
 struct Hooks {
     acquire: Order,
@@ -33,6 +34,8 @@ struct Hooks {
     create_fiber: Create,
     destroy_fiber: Destroy,
     switch_to_fiber: Switch,
+    new_memory: Range,
+    free_memory: Range,
 }
 
 fn hooks() -> Option<&'static Hooks> {
@@ -47,6 +50,8 @@ fn hooks() -> Option<&'static Hooks> {
                 find(c"__tsan_create_fiber"),
                 find(c"__tsan_destroy_fiber"),
                 find(c"__tsan_switch_to_fiber"),
+                find(c"__tsan_java_alloc"),
+                find(c"__tsan_java_free"),
             ];
             if all.iter().any(|f| f.is_null()) {
                 return None;
@@ -59,6 +64,8 @@ fn hooks() -> Option<&'static Hooks> {
                     create_fiber: std::mem::transmute::<*mut c_void, Create>(all[3]),
                     destroy_fiber: std::mem::transmute::<*mut c_void, Destroy>(all[4]),
                     switch_to_fiber: std::mem::transmute::<*mut c_void, Switch>(all[5]),
+                    new_memory: std::mem::transmute::<*mut c_void, Range>(all[6]),
+                    free_memory: std::mem::transmute::<*mut c_void, Range>(all[7]),
                 })
             }
         })
@@ -128,5 +135,60 @@ impl TaskFiber {
     pub(crate) fn end(self) {
         switch_to_fiber(self.thread);
         destroy_fiber(self.task);
+    }
+}
+
+/// The lowest address of the stack of this thread, or `None` without ThreadSanitizer.
+pub(crate) fn stack_bottom() -> Option<usize> {
+    hooks()?;
+    stack_bottom_of_this_thread()
+}
+
+#[cfg(target_os = "macos")]
+fn stack_bottom_of_this_thread() -> Option<usize> {
+    let me = unsafe { libc::pthread_self() };
+    let top = unsafe { libc::pthread_get_stackaddr_np(me) } as usize;
+    Some(top - unsafe { libc::pthread_get_stacksize_np(me) })
+}
+
+#[cfg(target_os = "linux")]
+fn stack_bottom_of_this_thread() -> Option<usize> {
+    let mut attr: libc::pthread_attr_t = unsafe { std::mem::zeroed() };
+    if unsafe { libc::pthread_getattr_np(libc::pthread_self(), &mut attr) } != 0 {
+        return None;
+    }
+    let mut bottom = std::ptr::null_mut();
+    let mut size = 0;
+    let found = unsafe { libc::pthread_attr_getstack(&attr, &mut bottom, &mut size) } == 0;
+    unsafe { libc::pthread_attr_destroy(&mut attr) };
+    found.then_some(bottom as usize)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn stack_bottom_of_this_thread() -> Option<usize> {
+    None
+}
+
+/// ThreadSanitizer forgets each access to the stack of this thread from `bottom` up to `top`, as
+/// at the start of a new thread. A task that runs on a thread after another task uses the same
+/// stack, and without this, their local variables look like a race. Call `end_the_stack` with the
+/// same range at the end of the task.
+///
+/// `AnnotateNewMemory` does nothing in LLVM 22. `__tsan_java_alloc` clears the record of the
+/// range, as for a new allocation, and needs no other call of the Java interface.
+pub(crate) fn start_a_new_stack(bottom: usize, top: usize) {
+    if let Some(h) = hooks() {
+        if bottom < top {
+            unsafe { (h.new_memory)(bottom, top - bottom) };
+        }
+    }
+}
+
+/// Frees what `start_a_new_stack` kept for the range.
+pub(crate) fn end_the_stack(bottom: usize, top: usize) {
+    if let Some(h) = hooks() {
+        if bottom < top {
+            unsafe { (h.free_memory)(bottom, top - bottom) };
+        }
     }
 }
