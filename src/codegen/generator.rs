@@ -21,14 +21,17 @@ type AstLocals = Vec<(crate::symbol::Symbol, Option<syntax::Type>)>;
 fn push_unknown_pattern_ast(pat: &syntax::Pattern, locals: &mut AstLocals) {
     match pat {
         syntax::Pattern::Identifier(n) => locals.push((n.clone(), None)),
-        syntax::Pattern::EnumVariant(_, _, Some(pats)) => {
+        syntax::Pattern::EnumVariant {
+            payload: Some(pats),
+            ..
+        } => {
             for p in pats {
                 push_unknown_pattern_ast(p, locals);
             }
         }
         syntax::Pattern::Wildcard
         | syntax::Pattern::Literal(_)
-        | syntax::Pattern::EnumVariant(_, _, None) => {}
+        | syntax::Pattern::EnumVariant { payload: None, .. } => {}
     }
 }
 
@@ -483,11 +486,19 @@ pub(crate) fn llvm_struct_name(ty: Type<'_>) -> Option<String> {
 /// The width in bits of an integer or a float type, so `i8` gives 8 and `bf16` gives 16. `None`
 /// for anything with no width of its own, such as `index`, a pointer or an aggregate.
 pub(crate) fn scalar_bits(ty: Type<'_>) -> Option<u32> {
-    if let Ok(int) = melior::ir::r#type::IntegerType::try_from(ty) {
-        return int.is_signless().then(|| int.width());
-    }
-    ty.is_float()
-        .then(|| unsafe { mlir_sys::mlirFloatTypeGetWidth(ty.to_raw()) })
+    signless_int_bits(ty).or_else(|| {
+        ty.is_float()
+            .then(|| unsafe { mlir_sys::mlirFloatTypeGetWidth(ty.to_raw()) })
+    })
+}
+
+/// The width in bits of a signless integer type, so `i8` gives 8. `None` for any other type,
+/// `index` among them.
+pub(crate) fn signless_int_bits(ty: Type<'_>) -> Option<u32> {
+    melior::ir::r#type::IntegerType::try_from(ty)
+        .ok()
+        .filter(|int| int.is_signless())
+        .map(|int| int.width())
 }
 
 /// The lowered payload type of each enum variant: by the enum's struct name, then by the
@@ -974,11 +985,11 @@ impl<'c> MeliorGenerator<'c> {
             return Ok(block.append_operation(cast_op).result(0)?.into());
         }
 
-        let from_str = from_ty.to_string();
-        let to_str = to_ty.to_string();
+        let from_bits = signless_int_bits(from_ty);
+        let to_bits = signless_int_bits(to_ty);
 
-        if (from_ty == self.index_ty && (to_str.starts_with("i") || to_str.starts_with("u")))
-            || ((from_str.starts_with("i") || from_str.starts_with("u")) && to_ty == self.index_ty)
+        if (from_ty == self.index_ty && to_bits.is_some())
+            || (from_bits.is_some() && to_ty == self.index_ty)
         {
             let cast_op =
                 melior::ir::operation::OperationBuilder::new("arith.index_cast", self.loc())
@@ -989,25 +1000,19 @@ impl<'c> MeliorGenerator<'c> {
             return Ok(block.append_operation(cast_op).result(0)?.into());
         }
 
-        let is_int = |s: &str| s.starts_with("i") || s.starts_with("u");
-        if is_int(&from_str) && is_int(&to_str) {
-            let from_width: u32 = from_str[1..].parse().unwrap_or(0);
-            let to_width: u32 = to_str[1..].parse().unwrap_or(0);
-            if from_width > 0 && to_width > 0 {
-                let op_name = if from_width > to_width {
-                    "arith.trunci"
-                } else if from_str.starts_with("u") {
-                    "arith.extui"
-                } else {
-                    "arith.extsi"
-                };
-                let cast_op = melior::ir::operation::OperationBuilder::new(op_name, self.loc())
-                    .add_operands(&[val])
-                    .add_results(&[to_ty])
-                    .build()
-                    .unwrap();
-                return Ok(block.append_operation(cast_op).result(0)?.into());
-            }
+        // The two types differ, so the two widths differ.
+        if let (Some(from_bits), Some(to_bits)) = (from_bits, to_bits) {
+            let op_name = if from_bits > to_bits {
+                "arith.trunci"
+            } else {
+                "arith.extsi"
+            };
+            let cast_op = melior::ir::operation::OperationBuilder::new(op_name, self.loc())
+                .add_operands(&[val])
+                .add_results(&[to_ty])
+                .build()
+                .unwrap();
+            return Ok(block.append_operation(cast_op).result(0)?.into());
         }
 
         if val.r#type() == to_ty {
@@ -1117,9 +1122,7 @@ impl<'c> MeliorGenerator<'c> {
 
         if cfg!(debug_assertions) {
             println!(
-                "Warning: Falling back to bitcast from {} to {}\nBacktrace:\n{:?}",
-                from_str,
-                to_str,
+                "Warning: Falling back to bitcast from {from_ty} to {to_ty}\nBacktrace:\n{:?}",
                 std::backtrace::Backtrace::force_capture()
             );
         }
@@ -1621,6 +1624,31 @@ impl<'c> MeliorGenerator<'c> {
                     melior::ir::attribute::Attribute::unit(self.context),
                 )]);
             }
+            // A narrow number goes to and from C widened, as `c_widening` says.
+            let params = ext.params.iter().map(|(_, t)| t);
+            if params
+                .chain([&ext.return_type])
+                .any(|t| c_widening(t).is_some())
+            {
+                assert_eq!(
+                    arg_tys.len(),
+                    ext.params.len(),
+                    "each parameter of extern '{name}' is one MLIR parameter"
+                );
+                let mark =
+                    |t: &syntax::Type| c_widening(t).map_or("{}".into(), |m| format!("{{{m}}}"));
+                let args: Vec<String> = ext.params.iter().map(|(_, t)| mark(t)).collect();
+                let mut attrs = vec![("arg_attrs", format!("[{}]", args.join(", ")))];
+                if !actual_ret_tys.is_empty() {
+                    attrs.push(("res_attrs", format!("[{}]", mark(&ext.return_type))));
+                }
+                for (key, text) in attrs {
+                    let attr = melior::ir::Attribute::parse(self.context, &text)
+                        .ok_or_else(|| LowerError::from(format!("bad {key} {text}")))?;
+                    builder = builder
+                        .add_attributes(&[(melior::ir::Identifier::new(self.context, key), attr)]);
+                }
+            }
 
             let region = melior::ir::Region::new();
             let func_op = builder.add_regions([region]).build()?;
@@ -1876,7 +1904,11 @@ impl<'c> MeliorGenerator<'c> {
         per_arg.extend(func.params.iter().map(|(_, ty)| match owned_tensor(ty) {
             Some(None) => "{vx.owned}".to_string(),
             Some(Some(p)) => self.placed_attr(&p),
-            None => self.borrowed_tensor_attr(ty),
+            // C passes a narrow number to an `extern fn` widened.
+            None => match c_widening(ty).filter(|_| func.exported) {
+                Some(mark) => format!("{{{mark}}}"),
+                None => self.borrowed_tensor_attr(ty),
+            },
         }));
         let text = format!("[{}]", per_arg.join(", "));
         let attr = melior::ir::Attribute::parse(self.context, &text)
@@ -1886,6 +1918,8 @@ impl<'c> MeliorGenerator<'c> {
             (0, Some(Some(p))) => Some(self.placed_attr(&p)),
             // A returned reference names a tensor that the caller does not own.
             _ if self.returns_reference(&func.name) => Some("{vx.reference}".to_string()),
+            // An `extern fn` gives a narrow result back to C widened.
+            _ if func.exported => c_widening(&func.return_type).map(|m| format!("{{{m}}}")),
             _ => None,
         };
         if let Some(attr) = result_attr {
@@ -2524,19 +2558,8 @@ impl<'c> MeliorGenerator<'c> {
                     .collect();
                 self.fields_size_align(&fields, depth)
             }
-            // A generic instance stored by its name, such as `Holder<i64>`.
-            syntax::Type::Struct(name, _) if name.contains('<') => {
-                let mut lexer = crate::lexer::Lexer::new(name);
-                let tokens = lexer.tokenize();
-                let parsed = crate::parser::Parser::new(&tokens, name)
-                    .parse_type()
-                    .ok()?;
-                match parsed {
-                    syntax::Type::GenericInstance(..) => self.type_size_align(&parsed, depth),
-                    _ => None,
-                }
-            }
             syntax::Type::Struct(name, _) => {
+                syntax::types::assert_no_type_args_in_name(name);
                 let decl = self.structs.get(name)?;
                 let fields: Vec<_> = decl.fields.iter().map(|(_, t)| t.clone()).collect();
                 self.fields_size_align(&fields, depth)
@@ -2555,7 +2578,10 @@ impl<'c> MeliorGenerator<'c> {
                 syntax::Type::Struct(name, _) => name.to_string(),
                 _ => return None,
             },
-            syntax::Type::Struct(name, _) => name.split('<').next()?.to_string(),
+            syntax::Type::Struct(name, _) => {
+                syntax::types::assert_no_type_args_in_name(name);
+                name.to_string()
+            }
             _ => return None,
         };
         if !self.enums.contains_key(name.as_str()) {
@@ -3067,11 +3093,10 @@ impl<'c> MeliorGenerator<'c> {
                 ))
             }
             syntax::Type::Struct(name, _) => {
+                syntax::types::assert_no_type_args_in_name(name);
                 if let Some(enum_def) = self.enums.get(name) {
-                    // Any instantiated generic enum, and whichever of its variants carries
-                    // the payload -- not a type called `Option` with a variant called `Some`.
-                    // A non-generic enum with a payload has the same `{tag, payload}` shape.
-                    if name.contains('<') || enum_has_payload(enum_def) {
+                    // An enum with a payload is a `{tag, payload}`. Any other enum is its tag.
+                    if enum_has_payload(enum_def) {
                         return self.generic_enum_type(name, enum_def);
                     }
                     return Ok(self.i32_ty);
@@ -3085,20 +3110,6 @@ impl<'c> MeliorGenerator<'c> {
                     self.named_struct(name, &fields)
                 } else if syntax::is_void_ty(ty) {
                     Ok(self.none_ty)
-                } else if name.contains('<') {
-                    // A generic instance that was flattened to a bracketed nominal
-                    // name during monomorphization (e.g. "Vec<i32>", "Option<i32>")
-                    // — such names arise when a monomorphized value type is
-                    // stringified and re-stored as a plain `Struct`. Re-parse it
-                    // into a proper `GenericInstance` and lower that, which resolves
-                    // to the concrete monomorphized struct body.
-                    let mut lexer = crate::lexer::Lexer::new(name);
-                    let tokens = lexer.tokenize();
-                    let mut parser = crate::parser::Parser::new(&tokens, name);
-                    match parser.parse_type() {
-                        Ok(parsed @ syntax::Type::GenericInstance(..)) => self.lower_type(&parsed),
-                        _ => Ok(self.struct_named(name)),
-                    }
                 } else {
                     Ok(self.struct_named(name))
                 }
@@ -3193,9 +3204,10 @@ impl<'c> MeliorGenerator<'c> {
                 })
             }
             syntax::Type::Enum(name, _) => {
+                syntax::types::assert_no_type_args_in_name(name);
                 if let Some(enum_def) = self.enums.get(name) {
                     // As for a struct-spelled enum above.
-                    if name.contains('<') || enum_has_payload(enum_def) {
+                    if enum_has_payload(enum_def) {
                         return self.generic_enum_type(name, enum_def);
                     }
                 }
@@ -3232,6 +3244,15 @@ impl<'c> MeliorGenerator<'c> {
                 return Ok(n.value.to_string());
             } else if let syntax::Expr::StringLiteral(s) = &**expr {
                 return Ok(s.value.to_string());
+            } else if let Some(value) = crate::syntax::types::const_value_text(expr) {
+                // `8 / 2` and `4` are one type, so they get one name.
+                return Ok(value);
+            } else if let Some(key) = crate::syntax::identity::const_key(expr) {
+                // Without the places in the source, so `N + 1` written twice is one name.
+                return Ok(key
+                    .chars()
+                    .map(|c| if c.is_alphanumeric() { c } else { '_' })
+                    .collect());
             } else {
                 return Ok(format!("{:?}", expr)
                     .replace(" ", "_")
@@ -3404,11 +3425,16 @@ impl<'c> MeliorGenerator<'c> {
         match pattern {
             syntax::Pattern::Wildcard
             | syntax::Pattern::Literal(_)
-            | syntax::Pattern::EnumVariant(_, _, None) => {}
+            | syntax::Pattern::EnumVariant { payload: None, .. } => {}
             syntax::Pattern::Identifier(n) => {
                 locals.push((n.clone(), scrutinee.cloned()));
             }
-            syntax::Pattern::EnumVariant(en, vn, Some(pats)) => {
+            syntax::Pattern::EnumVariant {
+                enum_name: en,
+                type_args,
+                variant_name: vn,
+                payload: Some(pats),
+            } => {
                 for (position, pat) in pats.iter().enumerate() {
                     let syntax::Pattern::Identifier(n) = pat else {
                         push_unknown_pattern_ast(pat, locals);
@@ -3425,6 +3451,7 @@ impl<'c> MeliorGenerator<'c> {
                             crate::codegen::lower::expr::variant_payload_type(
                                 self,
                                 en,
+                                type_args.as_deref(),
                                 vn,
                                 position,
                                 Some(inner),
@@ -3437,7 +3464,12 @@ impl<'c> MeliorGenerator<'c> {
                             })
                         }
                         _ => crate::codegen::lower::expr::variant_payload_type(
-                            self, en, vn, position, scrutinee,
+                            self,
+                            en,
+                            type_args.as_deref(),
+                            vn,
+                            position,
+                            scrutinee,
                         ),
                     };
                     locals.push((n.clone(), ty));
@@ -4042,6 +4074,20 @@ pub(crate) fn gets_device_pointer<'a>(params: impl IntoIterator<Item = &'a synta
         matches!(t, syntax::Type::Pointer(_, Some(place), _)
             if place.space != syntax::MemorySpace::CPUDRAM)
     })
+}
+
+/// The mark of a parameter or a result of type `ty` of a C function. On x86-64, the C ABI widens a
+/// number narrower than 32 bits to 32 bits: a `u8`, `u16` or `bool` with zeros, and an `i8` or
+/// `i16` with its sign bit. clang marks such a number `zeroext` or `signext`, and a C function
+/// that clang builds reads all 32 bits. `vx-c-abi` removes the marks on a target whose C ABI does
+/// not widen.
+pub(crate) fn c_widening(ty: &syntax::Type) -> Option<&'static str> {
+    use syntax::ElementType::{Bool, I16, I8, U16, U8};
+    match ty {
+        syntax::Type::Scalar(U8 | U16 | Bool) => Some("llvm.zeroext"),
+        syntax::Type::Scalar(I8 | I16) => Some("llvm.signext"),
+        _ => None,
+    }
 }
 
 /// Whether an address space is on-chip scratch: shared memory or per-thread memory.

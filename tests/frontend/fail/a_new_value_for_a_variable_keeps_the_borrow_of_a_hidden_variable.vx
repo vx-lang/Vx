@@ -1,0 +1,49 @@
+//===- a_new_value_for_a_variable_keeps_the_borrow_of_a_hidden_variable.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// An inner block declares its own `r`, which hides the `r` from before the block. `r = &z` gives
+// the inner `r` a new value. The outer `r` keeps its reference to `x`, and the code after the
+// block reads it. So the inner block cannot change `x`.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+
+fn in_the_block_of_an_if(c : bool) -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let z = 3;
+  let r = &x;
+  if c {
+    let mut r = &y;
+    r = &z;
+    // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:5: `x` is assigned while it is borrowed
+    x = 5;
+    let _ = *r;
+  }
+  return *r;
+}
+
+fn in_the_body_of_a_loop() -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let z = 3;
+  let r = &x;
+  loop {
+    let mut r = &y;
+    r = &z;
+    // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:5: `x` is assigned while it is borrowed
+    x = 5;
+    let _ = *r;
+    break;
+  }
+  return *r;
+}
+
+fn main() -> i32 {
+  println!("{}", in_the_block_of_an_if(true));
+  println!("{}", in_the_body_of_a_loop());
+  return 0;
+}

@@ -2028,7 +2028,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
         match pattern {
             Pattern::Wildcard | Pattern::Identifier(_) => Some(true),
             Pattern::Literal(lit) => Self::literal_matches(lit, value),
-            Pattern::EnumVariant(..) => Some(false),
+            Pattern::EnumVariant { .. } => Some(false),
         }
     }
 
@@ -2071,7 +2071,10 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
     fn bind_pattern_facts(&mut self, pattern: &Pattern, facts: &ComptimeValueFacts) {
         match pattern {
             Pattern::Identifier(name) => self.context.declare(name.clone(), facts.clone()),
-            Pattern::EnumVariant(_, _, Some(payloads)) => {
+            Pattern::EnumVariant {
+                payload: Some(payloads),
+                ..
+            } => {
                 for payload in payloads {
                     // Aggregate field precision is an owner of its own. Until it is modelled,
                     // every payload binding receives the scrutinee's may-facts rather than
@@ -2079,19 +2082,26 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
                     self.bind_pattern_facts(payload, facts);
                 }
             }
-            Pattern::Wildcard | Pattern::Literal(_) | Pattern::EnumVariant(_, _, None) => {}
+            Pattern::Wildcard
+            | Pattern::Literal(_)
+            | Pattern::EnumVariant { payload: None, .. } => {}
         }
     }
 
     fn pattern_binding_names(pattern: &Pattern, names: &mut Vec<Symbol>) {
         match pattern {
             Pattern::Identifier(name) => names.push(name.clone()),
-            Pattern::EnumVariant(_, _, Some(payloads)) => {
+            Pattern::EnumVariant {
+                payload: Some(payloads),
+                ..
+            } => {
                 for payload in payloads {
                     Self::pattern_binding_names(payload, names);
                 }
             }
-            Pattern::Wildcard | Pattern::Literal(_) | Pattern::EnumVariant(_, _, None) => {}
+            Pattern::Wildcard
+            | Pattern::Literal(_)
+            | Pattern::EnumVariant { payload: None, .. } => {}
         }
     }
 

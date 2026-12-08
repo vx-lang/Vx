@@ -90,6 +90,8 @@ pub struct ConstEvalState {
     pub constraints: Vec<Expr>,
     /// The current function's `ensures`, which each `return` must satisfy.
     pub current_ensures: Vec<Expr>,
+    /// The parameters that variables in the open scopes hide, innermost last.
+    pub(crate) hidden_parameters: Vec<crate::hir::check::old_values::HiddenParameter>,
     /// How many calls deep the evaluator currently is. A `Cell` because evaluation runs
     /// behind `&self`, and the count has to rise and fall as it descends.
     pub call_depth: std::cell::Cell<u32>,
@@ -732,6 +734,7 @@ impl Default for ConstEvalState {
             env: vec![HashMap::new()],
             constraints: Vec::new(),
             current_ensures: Vec::new(),
+            hidden_parameters: Vec::new(),
             call_depth: std::cell::Cell::new(0),
             depth_exceeded: std::cell::Cell::new(false),
             unsupported_stmt: std::cell::Cell::new(false),

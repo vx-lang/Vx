@@ -1,8 +1,9 @@
 // Solves the DIMACS CNF file whose path is in the environment variable VX_SAT_CNF, with the solver
 // of std::algo::sat. It prints one line with the answer, the time to read the file, the time to
-// solve it and the counts of the search. After `sat`, it checks the values against each clause
-// of the file. After `unsat`, it writes an LRAT proof to the file named in VX_SAT_LRAT, when that
-// variable is set. The exit code is 10 for sat and 20 for unsat, as in the SAT Competition.
+// solve it, the part of that time that simplified the clauses (`Solver::simplify`), and the
+// counts. After `sat`, it checks the values against each clause of the file. After `unsat`, it
+// writes an LRAT proof to the file named in VX_SAT_LRAT, when that variable is set. The exit code
+// is 10 for sat and 20 for unsat, as in the SAT Competition.
 // When VX_SAT_STEPS holds a number, the search stops after that many steps, with `unknown`.
 
 import core::convert;
@@ -181,6 +182,8 @@ fn run(m : &Mapping, files : &Files, proof_path : &String, steps : i64) -> i32 {
     }
   }
   let read = Instant::now();
+  s.simplify();
+  let simplified = Instant::now();
   let answer = s.solve();
   let solved = Instant::now();
 
@@ -201,6 +204,8 @@ fn run(m : &Mapping, files : &Files, proof_path : &String, steps : i64) -> i32 {
   }
   print!(" read_s=");
   print(read.duration_since(&start).as_secs_f64());
+  print!(" simplify_s=");
+  print(simplified.duration_since(&read).as_secs_f64());
   print!(" solve_s=");
   print(solved.duration_since(&read).as_secs_f64());
   print!(" vars=");
@@ -211,6 +216,12 @@ fn run(m : &Mapping, files : &Files, proof_path : &String, steps : i64) -> i32 {
   print(s.num_decisions());
   print!(" propagations=");
   print(s.num_propagations());
+  print!(" eliminated=");
+  print(s.num_eliminated());
+  print!(" subsumed=");
+  print(s.num_subsumed());
+  print!(" strengthened=");
+  print(s.num_strengthened());
   if code == 10 {
     print!(" model=");
     if holds(&s, text, len) {

@@ -1371,19 +1371,21 @@ fn aggregate_identity_ignores_named_expression_source_locations() {
                 vec![Dim::Static(name(text, column))],
                 None,
             ),
-            Type::Const(Box::new(Expr::BinaryOp(crate::syntax::BinaryOpExpr::new(
-                Box::new(name(text, column)),
-                BinaryOp::Mul,
-                Box::new(Expr::Number(NumberExpr::new(
-                    "4".into(),
-                    None,
-                    Span::default(),
-                ))),
-                Span {
-                    column,
-                    ..Span::default()
-                },
-            )))),
+            Type::Const(crate::syntax::ConstArg::new(Expr::BinaryOp(
+                crate::syntax::BinaryOpExpr::new(
+                    Box::new(name(text, column)),
+                    BinaryOp::Mul,
+                    Box::new(Expr::Number(NumberExpr::new(
+                        "4".into(),
+                        None,
+                        Span::default(),
+                    ))),
+                    Span {
+                        column,
+                        ..Span::default()
+                    },
+                ),
+            ))),
             Type::Pointer(
                 Box::new(Type::Scalar(ElementType::I32)),
                 Some(Placement::on(Topology::GPU(Box::new(name(text, column))))),
@@ -1436,7 +1438,7 @@ fn aggregate_identity_ignores_named_expression_source_locations() {
 
 #[test]
 fn aggregate_identity_declines_unsupported_constant_expressions() {
-    let argument = Type::Const(Box::new(Expr::FunctionCall(
+    let argument = Type::Const(crate::syntax::ConstArg::new(Expr::FunctionCall(
         crate::syntax::FunctionCallExpr::new(
             "calculate".into(),
             None,
@@ -1522,7 +1524,7 @@ fn aggregate_identity_preserves_tensor_placement() {
 #[test]
 fn aggregate_identity_uses_constant_values() {
     let constant = |text: &str| {
-        Type::Const(Box::new(Expr::Number(NumberExpr::new(
+        Type::Const(crate::syntax::ConstArg::new(Expr::Number(NumberExpr::new(
             text.into(),
             None,
             crate::syntax::Span::default(),
@@ -1624,7 +1626,7 @@ fn enum_layouts_ignore_constant_argument_source_locations() {
         Type::Pointer(
             Box::new(Type::GenericInstance(
                 Box::new(Type::Struct("Grid".into(), None)),
-                vec![Type::Const(Box::new(Expr::Number(
+                vec![Type::Const(crate::syntax::ConstArg::new(Expr::Number(
                     crate::syntax::NumberExpr::new(
                         value.into(),
                         annotation,
