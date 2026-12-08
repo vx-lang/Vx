@@ -23,7 +23,7 @@ requires valid(p, n) {
 
 // Without the error, `poke` writes to the bytes of "hi", and the program stops with SIGSEGV.
 // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+5]]:10: this call to 'poke' may not meet its precondition `valid(p, n)`
-// CHECK-NEXT: note: this memory may be read-only, as a string literal is, and `valid` for a `*mut` pointer needs memory that the program can write
+// CHECK-NEXT: note: the compiler knows only that the program can read this memory, as for a string literal or `&x`. `valid` for a `*mut` pointer needs memory that the program can write
 fn literal() -> i32 {
   let q = "hi" as *const u8;
   let w = q as *mut u8;
@@ -42,7 +42,7 @@ fn literal_as_f32() -> i32 {
 }
 
 // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+4]]:10: this call to 'poke' may not meet its precondition `valid(p, n)`
-// CHECK-NEXT: note: this memory may be read-only
+// CHECK-NEXT: note: the compiler knows only that the program can read this memory
 fn const_parameter(p : *const u8, n : i64) -> i32
 requires valid(p, n) {
   return poke(p as *mut u8, n);
@@ -55,7 +55,7 @@ ensures valid(return, n) {
 }
 
 // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+5]]:10: this call to 'poke' may not meet its precondition `valid(p, n)`
-// CHECK-NEXT: note: this memory may be read-only
+// CHECK-NEXT: note: the compiler knows only that the program can read this memory
 fn const_result(p : *mut u8, n : i64) -> i32
 requires valid(p, n) {
   let q = as_const(p, n);
@@ -63,7 +63,7 @@ requires valid(p, n) {
 }
 
 // CHECK: Error[E8012] at {{.*}}.vx:[[@LINE+5]]:3: `const_to_mut` says `valid(return, n)`, but the compiler cannot prove it at this `return`
-// CHECK-NEXT: note: this memory may be read-only
+// CHECK-NEXT: note: the compiler knows only that the program can read this memory
 fn const_to_mut(p : *const u8, n : i64) -> *mut u8
 requires valid(p, n)
 ensures valid(return, n) {
@@ -71,7 +71,7 @@ ensures valid(return, n) {
 }
 
 // CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+4]]:10: this call to 'poke' may not meet its precondition `valid(p, n)`
-// CHECK-NEXT: note: this memory may be read-only
+// CHECK-NEXT: note: the compiler knows only that the program can read this memory
 fn assumed_const(p : *const u8) -> i32 {
   unsafe { assume valid(p, 1i64); }
   return poke(p as *mut u8, 1i64);
