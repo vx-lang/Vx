@@ -1,14 +1,15 @@
 name: CI
 
 # A pull request merges only after these tests pass, so main does not run them again after each
-# merge. A pull request can restore main's caches but not another pull request's. So main still
-# runs when the LLVM build changes, and once a week, to keep the LLVM and Rust caches current.
+# merge. A pull request restores main's caches and saves no cache except a new LLVM. So main still
+# runs when the LLVM build or Cargo.lock changes, and once a week, to keep the LLVM and Rust caches
+# current.
 on:
   pull_request:
     branches: [ main ]
   push:
     branches: [ main ]
-    paths: [ 'scripts/provision/build_llvm.sh', '.github/actions/build-own-llvm/**' ]
+    paths: [ 'scripts/provision/build_llvm.sh', '.github/actions/build-own-llvm/**', 'Cargo.lock' ]
   schedule:
     # Monday 06:00 UTC.
     - cron: '0 6 * * 1'
@@ -206,12 +207,13 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       # mlir-sys remembers where LLVM was when it was built, so a new LLVM needs a new cache.
-      # shared-key drops the automatic job id so doc-examples can restore this release cache; the
-      # `-test` suffix keeps the same key prefix that `test` already used.
+      # Only main saves this release cache. shared-key drops the automatic job id, so doc-examples,
+      # vxlc.yml, genmc.yml, tsan.yml and legacy-parity.yml can restore it without saving it.
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: ${{ needs.llvm.outputs.key }}-test
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Use our own LLVM
         uses: ./.github/actions/use-own-llvm
@@ -410,6 +412,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: ${{ needs.llvm.outputs.key }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Use our own LLVM
         uses: ./.github/actions/use-own-llvm
@@ -479,9 +482,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu
 
-      - name: Cache QEMU
+      - name: Restore QEMU cache
         id: qemu-cache
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: ~/qemu
           key: qemu-aarch64-linux-user-${{ env.VX_QEMU_RELEASE }}-${{ runner.os }}
@@ -495,6 +498,14 @@ jobs:
           cd "qemu-${VX_QEMU_RELEASE}"
           ./configure --target-list=aarch64-linux-user --prefix="$HOME/qemu" --disable-docs --disable-tools
           make -j"$(nproc)" install
+
+      # Only main saves the cache, so that pull requests restore main's entry.
+      - name: Save QEMU cache
+        if: github.ref == 'refs/heads/main' && steps.qemu-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/qemu
+          key: ${{ steps.qemu-cache.outputs.cache-primary-key }}
 
       - name: Use the built QEMU
         run: |

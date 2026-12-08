@@ -7,6 +7,14 @@ on:
     branches: [ main ]
     paths: [ 'formal/compiled/**', 'stdlib/core/sync/**', 'stdlib/std/sync/**',
              'src/dialect/VxLowering.cpp', '.github/workflows/genmc.yml' ]
+  # Only main saves the GenMC cache. A push refreshes it when the patch or pinned commit changes,
+  # and a twice-weekly run keeps it inside GitHub's 7-day expiry even when cron starts late.
+  push:
+    branches: [ main ]
+    paths: [ 'formal/compiled/genmc.patch', '.github/workflows/genmc.yml' ]
+  schedule:
+    # Monday and Thursday at 08:00 UTC.
+    - cron: '0 8 * * 1,4'
   workflow_dispatch:
 
 env:
@@ -53,9 +61,9 @@ jobs:
         id: genmc-key
         run: echo "key=genmc-$ImageOS-llvm22-$GENMC_COMMIT-${{ hashFiles('formal/compiled/genmc.patch') }}" >> "$GITHUB_OUTPUT"
 
-      - name: Cache GenMC
+      - name: Restore GenMC cache
         id: genmc-cache
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: ~/genmc
           key: ${{ steps.genmc-key.outputs.key }}
@@ -73,13 +81,22 @@ jobs:
           cmake --build build -j "$(nproc)"
           cmake --install build
 
+      - name: Save GenMC cache
+        if: github.ref == 'refs/heads/main' && steps.genmc-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/genmc
+          key: ${{ steps.genmc-key.outputs.key }}
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
+      # Restore the release cache saved by `test` in ci.yml on main. Never save a cache here.
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: genmc-${{ steps.llvm.outputs.key }}
+          shared-key: ${{ steps.llvm.outputs.key }}-test
+          save-if: 'false'
 
       - name: Build vxc
         run: cargo build --release --bin vxc
