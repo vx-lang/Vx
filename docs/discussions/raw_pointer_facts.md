@@ -78,6 +78,12 @@ holds the elements `lo` to `hi - 1`, counted from the base.
 | `Init(b, lo, hi)` | Each element of the range holds a value of its type. |
 | `Apart(b1, lo1, b2, lo2, len)` | The `len` elements from `lo1` at `b1` and the `len` elements from `lo2` at `b2` share no byte. |
 
+A `Valid` fact also says whether the program can write the memory. A `valid` clause about a
+`*mut` pointer gives a writable fact. A clause about a `*const` pointer gives a fact that is not
+writable, because a string literal can be its argument. The bytes of a string literal are
+read-only. The storage of a local variable is writable. No pointer to a `const` table gets a fact
+yet.
+
 **A fact is about values.** When the body assigns a pointer variable, the variable gets the entry
 of its new value. When a call can change a variable (#2620), the variable loses its entry. In both
 cases, the checker also drops each fact and each entry whose expressions name the variable. A
@@ -297,6 +303,10 @@ prover knows at the call, such as the conditions of the path.
 
 `valid(p, 0)` at the end of a range has `k == hi`. The goal accepts it, because the address one
 past the end of an allocation is not null and is aligned.
+
+`valid(p, m)` for a `*mut` pointer `p` uses only writable `Valid` facts. A cast from `*const T` to
+`*mut T` keeps the facts, and a fact that is not writable stays so. When only such a fact proves
+the clause, the error has a note that says that the memory may be read-only.
 
 Two facts of the same kind and base also prove `valid` or `initialized`. The first fact holds the
 start, and the second the end. For `Init(b, lo1, hi1)` and `Init(b, lo2, hi2)`, the goal is
