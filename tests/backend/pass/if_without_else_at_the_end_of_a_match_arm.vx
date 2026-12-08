@@ -1,0 +1,42 @@
+//===- if_without_else_at_the_end_of_a_match_arm.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `void` function ends with a `match`, and an arm of the `match` ends with an `if` that has
+// no `else`. Nothing reads a value of the arm, so the `if` needs no `else`. The compiler gave
+// error E3048 for it.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: last 1
+// CHECK-NEXT: returned 2
+
+fn last_match(a : i32) -> void {
+  match a {
+    1 => {
+      if a > 0 {
+        println!("last {}", a);
+      }
+    },
+    _ => {}
+  }
+}
+
+fn returned_match(a : i32) -> void {
+  return match a {
+    2 => {
+      if a > 0 {
+        println!("returned {}", a);
+      }
+    },
+    _ => {}
+  };
+}
+
+fn main() -> i32 {
+  last_match(1);
+  returned_match(2);
+  return 0;
+}
