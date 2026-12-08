@@ -34,7 +34,8 @@ is that a change to a body can change which callers compile.
 - **Whether a function writes only plain variables in its own frame** (`src/hir/purity.rs`). No
   parameter may reach memory, every write in the body must name a plain local, and every call
   must be to another function with the same property. A `spawn` loop may run its passes at once
-  when every call in it is to such a function, and a `writes_only()` function may call one.
+  when every call in it is to such a function, and a `writes_only()` function may call one. The
+  prover gives two calls of such a function with the same arguments one value.
 
 ## What breaking them costs
 

@@ -1320,6 +1320,38 @@ pub fn substitute_names(
     }
 }
 
+/// `e` without its place in the source, with the type of each literal, operator and cast. Two
+/// expressions with one key have one value. `None` for a kind of expression this does not write.
+pub(crate) fn value_key(e: &Expr) -> Option<String> {
+    Some(match e {
+        Expr::Number(n) => format!("{}:{:?}", n.value, n.ty),
+        Expr::Identifier(id) => id.name.to_string(),
+        Expr::BinaryOp(b) => format!(
+            "({:?} {:?} {} {})",
+            b.op,
+            b.operand_ty,
+            value_key(&b.lhs)?,
+            value_key(&b.rhs)?
+        ),
+        Expr::RelationalOp(r) => format!(
+            "({:?} {:?} {} {})",
+            r.op,
+            r.operand_ty,
+            value_key(&r.lhs)?,
+            value_key(&r.rhs)?
+        ),
+        Expr::LogicalOp(l) => format!("({:?} {} {})", l.op, value_key(&l.lhs)?, value_key(&l.rhs)?),
+        Expr::UnaryOp(u) => format!("({:?} {})", u.op, value_key(&u.expr)?),
+        Expr::AsCast(c) => format!(
+            "(as {:?} {:?} {})",
+            c.target_ty,
+            c.source_ty,
+            value_key(&c.expr)?
+        ),
+        _ => return None,
+    })
+}
+
 /// `e` as Vx source, for the kinds of expression `is_modelled` accepts, or `None` for any other.
 pub fn to_source(e: &Expr) -> Option<String> {
     Some(match e {
