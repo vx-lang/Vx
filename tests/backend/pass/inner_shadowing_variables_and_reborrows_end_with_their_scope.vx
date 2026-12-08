@@ -1,0 +1,555 @@
+//===- inner_shadowing_variables_and_reborrows_end_with_their_scope.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// An inner variable or reborrow that leaves a branch passes its borrow to the branch result only.
+// Once that result is dead, an outer variable with the same name does not keep the inner borrow.
+// Two-level nested shadowing and same-name inner tensor views also keep each scope separate.
+// A view taken through a reference to an outer tensor does not borrow an inner tensor of the
+// same name. The value of an `if` gives its borrows only to what holds that value: not to the
+// result of a call that does not return it, and not to a number. A name of a `match` arm, a
+// branch or a loop pass that hides a dead outer reference does not keep that reference alive.
+//
+// EXPECT: inner shadow leaves branch: 5
+// EXPECT: inner reborrow leaves branch: 10
+// EXPECT: inner mut reborrow leaves branch: 7
+// EXPECT: two level nested shadow: 15
+// EXPECT: two level nested shadow with assign: 15
+// EXPECT: inner tensor view leaves other tensor writable: 3
+// EXPECT: view through ref with shadowed owner: 4
+// EXPECT: call result holds no borrow of an if argument: 5
+// EXPECT: call result holds no borrow of a method in an if: 5
+// EXPECT: call returns its other argument: 0
+// EXPECT: number field assigned from a call on an if: 5
+// EXPECT: call on an unsafe block: 5
+// EXPECT: number from a match on an if: 5
+// EXPECT: match name hides a dead reference: 10
+// EXPECT: branch name hides a dead reference in a call: 10
+// EXPECT: branch name hides a dead reference in a match: 10
+// EXPECT: branch vector hides the outer vector: 0
+// EXPECT: loop variable copies a borrow from the last pass: 15
+// EXPECT: branch owned tensor hides a dead view: 3
+// EXPECT: branch ref view does not borrow a later same name tensor: 8
+// EXPECT: swap ref through mut ref to ref: 3
+// EXPECT: copy ref through shared ref to ref: 3
+// EXPECT: generic unbox of plain struct ends branch borrow: 10
+// EXPECT: branch view mixing outer and local ref: 1
+// EXPECT: generic ignore first drops unused branch borrow: 102
+// EXPECT: generic wrap of scalar drops branch borrow: 100
+import std::vec;
+
+struct Holder {
+  r : &i64,
+}
+
+struct Pair {
+  r : &i64,
+  n : i64,
+}
+
+enum Maybe {
+  Some(&i64),
+  None
+}
+
+fn copy_into_a_vec(x : &i64) -> Vec<i64> {
+  let mut out = Vec<i64>::new();
+  out.push(*x);
+  return out;
+}
+
+fn second(_a : &i64, b : &i64) -> &i64 {
+  return b;
+}
+
+fn read(x : &i64) -> i64 {
+  return *x;
+}
+
+fn keep(h : &mut Holder, x : &i64) -> void {
+  h.r = x;
+}
+
+struct PlainPair {
+  x : i64,
+  y : i64,
+}
+
+struct Box1<T> {
+  val : T,
+}
+
+fn unbox<T>(b : &Box1<T>) -> T {
+  return b.val;
+}
+
+fn ignore_first<T>(_first : &T, second : &T) -> &T {
+  return second;
+}
+
+fn clone_box<T>(r : &T) -> Box1<T> {
+  return Box1 {
+    val : *r
+  };
+}
+
+fn swap_ref(rr : &mut &i64, n : &i64) -> &i64 {
+  let old = *rr;
+  *rr = n;
+  return old;
+}
+
+fn one() -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(5i64);
+  return v;
+}
+
+fn inner_shadow_leaves_branch(c : bool) -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let q = &zero;
+  let s : &i64 = if c {
+    let q = v.get_ref(0);
+    q
+  } else {
+    &zero
+  };
+  let a = *s;
+  v.push(6i64);
+  return a + *q;
+}
+
+fn inner_reborrow_leaves_branch(c : bool) -> i64 {
+  let mut v = one();
+  let w = one();
+  let t = w.get_ref(0);
+  let s : &i64 = if c {
+    let q = v.get_ref(0);
+    let t = &*q;
+    t
+  } else {
+    w.get_ref(0)
+  };
+  let a = *s;
+  v.push(6i64);
+  return a + *t;
+}
+
+fn inner_mut_reborrow_leaves_branch(c : bool) -> i64 {
+  let mut x = 1i64;
+  let mut y = 2i64;
+  let z = 3i64;
+  let t = &z;
+  let s : &mut i64 = if c {
+    let q = &mut x;
+    let t = &mut *q;
+    t
+  } else {
+    let q = &mut y;
+    let t = &mut *q;
+    t
+  };
+  *s = 9i64;
+  let w = &mut x;
+  *w = 4i64;
+  return *t + x;
+}
+
+fn two_level_nested_shadow(c : bool, d : bool) -> i64 {
+  let mut v = one();
+  let mut u = one();
+  let w = one();
+  let r = w.get_ref(0);
+  let mut sum = 0i64;
+  if c {
+    let r = u.get_ref(0);
+    if d {
+      let r = v.get_ref(0);
+      sum = sum + *r;
+    }
+    v.push(6i64);
+    sum = sum + *r;
+  }
+  u.push(6i64);
+  return sum + *r;
+}
+
+fn two_level_nested_shadow_with_assign(c : bool, d : bool) -> i64 {
+  let mut v = one();
+  let mut u = one();
+  let w = one();
+  let r = w.get_ref(0);
+  let mut sum = 0i64;
+  if c {
+    let mut r = w.get_ref(0);
+    if d {
+      r = u.get_ref(0);
+      let r = v.get_ref(0);
+      sum = sum + *r;
+    }
+    v.push(6i64);
+    sum = sum + *r;
+  }
+  u.push(6i64);
+  return sum + *r;
+}
+
+fn inner_tensor_view_leaves_other_tensor_writable(c : bool) -> i64 {
+  let a = Tensor<i64, [2, 2, 2]>::fill(1i64);
+  let mut b = Tensor<i64, [2, 2, 2]>::fill(2i64);
+  let r = a[0];
+  let mut sum = 0i64;
+  if c {
+    let r = b[0];
+    sum = sum + r[0][0];
+  }
+  let u = r[0];
+  b[0][0][0] = 9i64;
+  return sum + u[0];
+}
+
+fn view_through_ref_with_shadowed_owner(c : bool) -> f32 {
+  let q = Tensor<f32, [2, 2]>::fill(1.0f32);
+  let rq = &q;
+  let mut sum = 0.0f32;
+  if c {
+    let mut q = Tensor<f32, [2, 2]>::fill(2.0f32);
+    let r = rq[0];
+    q[0][0] = 3.0f32;
+    sum = sum + r[0] + q[0][0];
+  }
+  return sum;
+}
+
+fn call_result_holds_no_borrow_of_an_if_argument(c : bool) -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let u = copy_into_a_vec(if c {
+    let q = v.get_ref(0);
+    q
+  } else {
+    &zero
+  });
+  v.push(6i64);
+  return *u.get_ref(0);
+}
+
+fn call_result_holds_no_borrow_of_a_method_in_an_if(c : bool) -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let u = copy_into_a_vec(if c {
+    v.get_ref(0)
+  } else {
+    &zero
+  });
+  v.push(6i64);
+  return *u.get_ref(0);
+}
+
+fn call_returns_its_other_argument(c : bool) -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let s = second(if c {
+    let q = v.get_ref(0);
+    q
+  } else {
+    &zero
+  }, &zero);
+  v.push(6i64);
+  return *s;
+}
+
+fn number_field_assigned_from_a_call_on_an_if(c : bool) -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Pair {
+    r : &zero,
+    n : 0i64
+  };
+  h.n = read(if c {
+    let q = v.get_ref(0);
+    q
+  } else {
+    &zero
+  });
+  v.push(6i64);
+  return h.n + *h.r;
+}
+
+fn call_on_an_unsafe_block() -> i64 {
+  let mut v = one();
+  let u = copy_into_a_vec(unsafe { let q = v.get_ref(0); q });
+  v.push(6i64);
+  return *u.get_ref(0);
+}
+
+fn number_from_a_match_on_an_if(c : bool) -> i64 {
+  let mut v = one();
+  let outer_r = v.get_ref(0);
+  let total = match (if c {
+    let q = outer_r;
+    Maybe::Some(q)
+  } else {
+    Maybe::None
+  }) {
+    Maybe::Some(r) => {
+      let value = *r;
+      v.push(6i64);
+      value
+    }
+    Maybe::None => {
+      0i64
+    }
+  };
+  return total;
+}
+
+fn match_name_hides_a_dead_reference() -> i64 {
+  let mut v = one();
+  let w = one();
+  let r = v.get_ref(0);
+  let a = *r;
+  let m = Maybe::Some(w.get_ref(0));
+  let mut total = 0i64;
+  match m {
+    Maybe::Some(r) => {
+      v.push(6i64);
+      total = *r;
+    }
+    Maybe::None => {}
+  }
+  return total + a;
+}
+
+fn branch_name_hides_a_dead_reference_in_a_call(c : bool) -> i64 {
+  let mut v = one();
+  let w = one();
+  let zero = 0i64;
+  let r = v.get_ref(0);
+  let a = *r;
+  let mut h = Holder {
+    r : &zero
+  };
+  keep(&mut h, if c {
+    let r = w.get_ref(0);
+    r
+  } else {
+    &zero
+  });
+  v.push(6i64);
+  return *h.r + a;
+}
+
+fn branch_name_hides_a_dead_reference_in_a_match(c : bool) -> i64 {
+  let mut v = one();
+  let w = one();
+  let r = v.get_ref(0);
+  let a = *r;
+  let mut total = 0i64;
+  match (if c {
+    let r = w.get_ref(0);
+    Maybe::Some(r)
+  } else {
+    Maybe::None
+  }) {
+    Maybe::Some(x) => {
+      v.push(6i64);
+      total = *x;
+    }
+    Maybe::None => {}
+  }
+  return total + a;
+}
+
+fn branch_vector_hides_the_outer_vector(c : bool) -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  keep(&mut h, if c {
+    let v = one();
+    let _x = *v.get_ref(0);
+    &zero
+  } else {
+    &zero
+  });
+  v.push(6i64);
+  return *h.r;
+}
+
+fn loop_variable_copies_a_borrow_from_the_last_pass() -> i64 {
+  let mut v = one();
+  let w = one();
+  let zero = 0i64;
+  let r = w.get_ref(0);
+  let mut p = &zero;
+  let mut sum = 0i64;
+  let mut i = 0i64;
+  loop {
+    if i >= 2i64 {
+      break;
+    }
+    sum = sum + *r;
+    let r = p;
+    sum = sum + *r;
+    p = &zero;
+    v.push(6i64);
+    p = v.get_ref(0);
+    i = i + 1i64;
+  }
+  return sum;
+}
+
+fn branch_owned_tensor_hides_a_dead_view(c : bool) -> f32 {
+  let mut a = Tensor<f32, [2, 2]>::fill(1.0f32);
+  let r = a[0];
+  let keep = r[0];
+  let s = if c {
+    let r = Tensor<f32, [2]>::fill(2.0f32);
+    r
+  } else {
+    Tensor<f32, [2]>::fill(0.0f32)
+  };
+  a[0][0] = 9.0f32;
+  return keep + s[0];
+}
+
+fn branch_ref_view_does_not_borrow_a_later_same_name_tensor(c : bool) -> f32 {
+  let q = Tensor<f32, [2, 2]>::fill(1.0f32);
+  let rq = 7.0f32;
+  let r = if c {
+    let rq = &q;
+    rq[0]
+  } else {
+    q[1]
+  };
+  if c {
+    let mut rq = Tensor<f32, [2]>::fill(0.0f32);
+    rq[0] = 1.0f32;
+  }
+  return r[0] + rq;
+}
+
+fn swap_ref_through_mut_ref_to_ref() -> i64 {
+  let a = 1i64;
+  let b = 2i64;
+  let mut cur = &a;
+  let old = swap_ref(&mut cur, &b);
+  return *old + *cur;
+}
+
+fn copy_ref_through_shared_ref_to_ref() -> i64 {
+  let a = 1i64;
+  let b = 2i64;
+  let mut cur = &a;
+  let rr = &cur;
+  let s = *rr;
+  cur = &b;
+  return *s + *cur;
+}
+
+fn generic_unbox_of_plain_struct_ends_branch_borrow(c : bool) -> i64 {
+  let mut b1 = Box1<PlainPair> {
+    val : PlainPair {
+      x : 1i64,
+      y : 2i64
+    }
+  };
+  let b2 = Box1<PlainPair> {
+    val : PlainPair {
+      x : 3i64,
+      y : 4i64
+    }
+  };
+  let p = unbox(if c {
+    &b1
+  } else {
+    &b2
+  });
+  b1 = Box1<PlainPair> {
+    val : PlainPair {
+      x : 9i64,
+      y : 9i64
+    }
+  };
+  return p.x + b1.val.x;
+}
+
+fn branch_view_mixing_outer_and_local_ref(c : bool) -> i64 {
+  let mut a = Tensor<i64, [2, 2, 2]>::fill(0i64);
+  let mut b = Tensor<i64, [2, 2, 2]>::fill(0i64);
+  let ra = &mut a;
+  let v1 = if c {
+    ra[0]
+  } else {
+    let r = &mut b;
+    r[0]
+  };
+  let mut w1 = v1[0];
+  w1[0] = 1i64;
+  return w1[0];
+}
+
+fn generic_ignore_first_drops_unused_branch_borrow(c : bool) -> i64 {
+  let mut a = 1i64;
+  let b = 2i64;
+  let x = 3i64;
+  let ra = &a;
+  let rb = &b;
+  let r = ignore_first(if c {
+    ra
+  } else {
+    rb
+  }, &x);
+  a = 99i64;
+  return *r + a;
+}
+
+fn generic_wrap_of_scalar_drops_branch_borrow(c : bool) -> i64 {
+  let mut a = 1i64;
+  let b = 2i64;
+  let ra = &a;
+  let rb = &b;
+  let w = clone_box(if c {
+    ra
+  } else {
+    rb
+  });
+  a = 99i64;
+  return w.val + a;
+}
+
+fn main() -> i32 {
+  println!("inner shadow leaves branch: {}", inner_shadow_leaves_branch(true));
+  println!("inner reborrow leaves branch: {}", inner_reborrow_leaves_branch(true));
+  println!("inner mut reborrow leaves branch: {}", inner_mut_reborrow_leaves_branch(true));
+  println!("two level nested shadow: {}", two_level_nested_shadow(true, true));
+  println!("two level nested shadow with assign: {}", two_level_nested_shadow_with_assign(true, true));
+  println!("inner tensor view leaves other tensor writable: {}", inner_tensor_view_leaves_other_tensor_writable(true));
+  println!("view through ref with shadowed owner: {}", view_through_ref_with_shadowed_owner(true));
+  println!("call result holds no borrow of an if argument: {}", call_result_holds_no_borrow_of_an_if_argument(true));
+  println!("call result holds no borrow of a method in an if: {}", call_result_holds_no_borrow_of_a_method_in_an_if(true));
+  println!("call returns its other argument: {}", call_returns_its_other_argument(true));
+  println!("number field assigned from a call on an if: {}", number_field_assigned_from_a_call_on_an_if(true));
+  println!("call on an unsafe block: {}", call_on_an_unsafe_block());
+  println!("number from a match on an if: {}", number_from_a_match_on_an_if(true));
+  println!("match name hides a dead reference: {}", match_name_hides_a_dead_reference());
+  println!("branch name hides a dead reference in a call: {}", branch_name_hides_a_dead_reference_in_a_call(true));
+  println!("branch name hides a dead reference in a match: {}", branch_name_hides_a_dead_reference_in_a_match(true));
+  println!("branch vector hides the outer vector: {}", branch_vector_hides_the_outer_vector(true));
+  println!("loop variable copies a borrow from the last pass: {}", loop_variable_copies_a_borrow_from_the_last_pass());
+  println!("branch owned tensor hides a dead view: {}", branch_owned_tensor_hides_a_dead_view(true));
+  println!("branch ref view does not borrow a later same name tensor: {}", branch_ref_view_does_not_borrow_a_later_same_name_tensor(true));
+  println!("swap ref through mut ref to ref: {}", swap_ref_through_mut_ref_to_ref());
+  println!("copy ref through shared ref to ref: {}", copy_ref_through_shared_ref_to_ref());
+  println!("generic unbox of plain struct ends branch borrow: {}", generic_unbox_of_plain_struct_ends_branch_borrow(true));
+  println!("branch view mixing outer and local ref: {}", branch_view_mixing_outer_and_local_ref(true));
+  println!("generic ignore first drops unused branch borrow: {}", generic_ignore_first_drops_unused_branch_borrow(true));
+  println!("generic wrap of scalar drops branch borrow: {}", generic_wrap_of_scalar_drops_branch_borrow(true));
+  return 0;
+}
