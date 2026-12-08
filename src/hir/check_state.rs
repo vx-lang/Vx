@@ -82,12 +82,76 @@ pub struct HeldE6009 {
     pub facts: crate::diagnostic::DiagnosticFacts,
 }
 
+/// One fact for the prover. Each `if` and each loop copies the list of facts, so a fact is
+/// shared: a copy of the list copies pointers, and a change makes a new fact.
+#[derive(Debug, Clone)]
+pub struct Fact(std::sync::Arc<FactParts>);
+
+#[derive(Debug, Clone)]
+struct FactParts {
+    expr: Expr,
+    /// The variables that the fact names, or `None` when `expr_mentions` counts it as naming
+    /// every variable. Each assignment asks each fact, so the answer is kept.
+    names: Option<Box<[Symbol]>>,
+}
+
+impl Fact {
+    pub fn new(expr: Expr) -> Self {
+        let names = crate::hir::check::raw::names_in_a_fact(&expr);
+        Self(std::sync::Arc::new(FactParts { expr, names }))
+    }
+
+    /// The expression, copied only when another list still shares it.
+    pub fn into_expr(self) -> Expr {
+        std::sync::Arc::unwrap_or_clone(self.0).expr
+    }
+
+    /// Whether the fact names the variable `name`. The answer is that of `expr_mentions`.
+    pub fn mentions(&self, name: &str) -> bool {
+        let mentions = self.mentions_any(|n| n == name);
+        debug_assert_eq!(
+            mentions,
+            crate::hir::check::raw::expr_mentions(&self.0.expr, name),
+            "the kept names of a fact give the answer of expr_mentions for `{name}`"
+        );
+        mentions
+    }
+
+    /// Whether the fact names a variable for which `is_one` is true.
+    pub fn mentions_any(&self, is_one: impl Fn(&str) -> bool) -> bool {
+        match &self.0.names {
+            Some(names) => names.iter().any(|n| is_one(n)),
+            None => true,
+        }
+    }
+}
+
+impl std::ops::Deref for Fact {
+    type Target = Expr;
+    fn deref(&self) -> &Expr {
+        &self.0.expr
+    }
+}
+
+impl PartialEq for Fact {
+    /// Two copies of a list hold the same shared facts, so most comparisons end at the pointer.
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0) || self.0.expr == other.0.expr
+    }
+}
+
+impl PartialEq<Expr> for Fact {
+    fn eq(&self, other: &Expr) -> bool {
+        self.0.expr == *other
+    }
+}
+
 #[derive(Clone)]
 pub struct ConstEvalState {
     /// Scoped constant bindings, innermost last.
     pub env: Vec<HashMap<Symbol, Value>>,
     /// Constraints collected while checking the current function.
-    pub constraints: Vec<Expr>,
+    pub constraints: Vec<Fact>,
     /// The current function's `ensures`, which each `return` must satisfy.
     pub current_ensures: Vec<Expr>,
     /// The parameters that variables in the open scopes hide, innermost last.
@@ -726,6 +790,18 @@ pub const MAX_LOOP_STEPS: u64 = 1_000_000;
 /// deep recursion and no loop. High enough that ordinary compile-time work never reaches it.
 pub const MAX_COMPTIME_CALLS: u64 = 200_000;
 
+impl ConstEvalState {
+    /// Adds one fact for the prover.
+    pub fn add_fact(&mut self, fact: Expr) {
+        self.constraints.push(Fact::new(fact));
+    }
+
+    /// Adds each fact for the prover.
+    pub fn add_facts(&mut self, facts: impl IntoIterator<Item = Expr>) {
+        self.constraints.extend(facts.into_iter().map(Fact::new));
+    }
+}
+
 impl Default for ConstEvalState {
     fn default() -> Self {
         Self {
@@ -1172,4 +1248,52 @@ pub struct CallSite {
     pub in_closure: bool,
     /// The `tasks` blocks and tasks that the call is in (`TaskCx::task_chain`).
     pub(crate) tasks: Vec<crate::hir::check::tasks::TaskLevel>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::syntax::{
+        IdentifierExpr, MemberAccessExpr, MethodCallExpr, RelationalOp, RelationalOpExpr,
+    };
+
+    fn name(n: &str) -> Expr {
+        Expr::Identifier(IdentifierExpr::new(n.into(), Span::default()))
+    }
+
+    fn less_than(lhs: Expr, rhs: Expr) -> Fact {
+        Fact::new(Expr::RelationalOp(RelationalOpExpr::new(
+            Box::new(lhs),
+            RelationalOp::Lt,
+            Box::new(rhs),
+            Span::default(),
+        )))
+    }
+
+    /// `a < c.n` names the variables `a` and `c`. The field `n` is no variable.
+    #[test]
+    fn a_fact_names_the_variables_in_it() {
+        let field = MemberAccessExpr::new(Box::new(name("c")), "n".into(), Span::default());
+        let fact = less_than(name("a"), Expr::MemberAccess(field));
+        for (variable, named) in [("a", true), ("c", true), ("n", false), ("b", false)] {
+            assert_eq!(fact.mentions(variable), named, "`a < c.n` and `{variable}`");
+        }
+    }
+
+    /// The facts of a variable end when it changes. A fact with a method call may read any
+    /// variable, so it names each one.
+    #[test]
+    fn a_fact_with_a_method_call_names_every_variable() {
+        let call = MethodCallExpr::new(
+            Box::new(name("v")),
+            "len".into(),
+            None,
+            vec![],
+            Span::default(),
+        );
+        let fact = less_than(name("a"), Expr::MethodCall(call));
+        for variable in ["a", "v", "b"] {
+            assert!(fact.mentions(variable), "`a < v.len()` and `{variable}`");
+        }
+    }
 }
