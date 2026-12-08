@@ -150,12 +150,20 @@ fn the_dispatcher_reports_the_device_coreml_chose() {
          which device it chose; the banner has to come from the compute plan"
     );
 
-    // The positive half needs the compiled primitive. Without it, the dispatcher still
-    // recognises the f16 GEMM, then runs it on the CPU and has no plan to report. That
-    // is a missing fixture, not a regression, so the model on disk decides whether the
-    // check runs. With the primitive present, a route that does not fire is a regression.
+    // The dispatcher recognises the f16 GEMM before it looks for the compiled primitive,
+    // so on macOS the route must fire with or without the primitive. On other systems
+    // the dispatcher does not run.
+    if cfg!(target_os = "macos") {
+        assert!(
+            log.contains("Recognised GEMM 512x512x512 f16"),
+            "the dispatcher did not recognise the f16 GEMM of {}:\n{log}",
+            program.display()
+        );
+    }
+
+    // The plan needs the compiled primitive. Without it, the dispatcher runs the GEMM on
+    // the CPU and has no plan to report. That is a missing fixture, not a regression.
     let primitive = root.join("ane-primitives/matmul_512x512_fp16.mlmodelc");
-    let fired = log.contains("Recognised GEMM 512x512x512 f16");
     if !primitive.is_dir() {
         eprintln!(
             "skipping the placement check: no {} was built",
@@ -163,12 +171,6 @@ fn the_dispatcher_reports_the_device_coreml_chose() {
         );
         return;
     }
-    assert!(
-        fired,
-        "{} exists, so the f16 GEMM route should have taken it; the dispatcher \
-         fell back instead:\n{log}",
-        primitive.display()
-    );
     assert!(
         log.contains("CoreML plans matmul_512x512_fp16.mlmodelc on the Neural Engine"),
         "the f16 512 primitive is the one CoreML puts on the Neural Engine, and \
