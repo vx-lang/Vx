@@ -6,8 +6,8 @@
 //
 //===----------------------------------------------------------------------===//
 //! Builds `tests/runtime/npu_affine_views_test.cpp` with the Mac dispatcher and
-//! runs it. It checks that the CoreML model `affine_4` gets only the views it
-//! can read, and that every view gives the right elements.
+//! runs it. It checks that each affine kernel runs on the CPU, also when the
+//! CoreML models are there, and that every view gives the right elements.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -15,16 +15,9 @@ use std::process::Command;
 use crate::integration_test::runtime_test_build;
 
 #[test]
-fn an_affine_kernel_on_a_view_gives_the_right_elements() {
+fn an_affine_kernel_runs_on_the_cpu_and_gives_the_right_elements() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let models = root.join("ane-primitives");
-    // Without the model, every case runs on the CPU, so the test cannot check
-    // which views the model gets.
-    let model = models.join("affine_4.mlmodelc");
-    if !model.is_dir() {
-        eprintln!("skipping: no {} was built", model.display());
-        return;
-    }
 
     let binary = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("npu_affine_views_test");
     let cxx = runtime_test_build::cxx();
