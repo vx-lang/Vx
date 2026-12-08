@@ -1,0 +1,43 @@
+//===- borrowed_tensor_sum_with_an_inner_block_operand.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `&a + &b` reads both tensors and makes a new one. It keeps no borrow, so it does not matter
+// that `b` is a variable of the inner `if` block and lives for less time than `a`. The checker
+// used to compare the two borrows with the rule for an assignment, which asks that the right
+// borrow lives at least as long as the left one, and refused `&a + &b` with E3004. `&b + &a`
+// compiled.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}2 2{{$}}
+// CHECK: {{^}}-1 2 0.5{{$}}
+// CHECK: {{^}}rank 3: 6 9{{$}}
+
+fn main() -> i32 {
+  let a = Tensor<f32, [2, 2]>::fill(1.0);
+  if a[0][0] > 0.0 {
+    let b = Tensor<f32, [2, 2]>::fill(1.0);
+    let c = &a + &b;
+    let d = &b + &a;
+    println!("{} {}", c[0][0], d[0][0]);
+
+    let e = Tensor<f32, [2, 2]>::fill(2.0);
+    let difference = &a - &e;
+    let product = &a * &e;
+    let quotient = &a / &e;
+    println!("{} {} {}", difference[0][0], product[0][0], quotient[0][0]);
+  }
+
+  let m = Tensor<f32, [2, 2, 2]>::fill(3.0);
+  if m[0][0][0] > 0.0 {
+    let n = Tensor<f32, [2, 2, 2]>::fill(3.0);
+    let sum = &m + &n;
+    let product = &n * &m;
+    println!("rank 3: {} {}", sum[0][0][0], product[0][0][0]);
+  }
+  return 0;
+}
