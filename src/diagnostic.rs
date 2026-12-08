@@ -396,7 +396,7 @@ pub enum DiagnosticCode {
     /// An integer literal that does not fit its type, such as `300` for a `u8`. A `usize`
     /// holds 0 up to the largest `i64`. A literal with no suffix is at most an `i64`, unless the
     /// code around it gives it a type: write `0x8000_0000_0000_0000u64` for a `u64`. A literal
-    /// that needs more than 64 bits is not supported yet, unless its type is `i128` or `u128`.
+    /// that needs more than 64 bits needs a type that holds it, such as `u128` or `u256`.
     E3045,
     /// A `for` loop over a tensor that is not a variable or a flat array literal, such as one a
     /// function call returns, or a nested array literal. The loop reads the tensor by index, so
@@ -526,6 +526,10 @@ pub enum DiagnosticCode {
     /// does not know that for another pointer. For such a pointer, call `String::from_c_str` in
     /// `unsafe` code.
     E3074,
+    /// A C function, declared in an `extern` block, that takes or returns an `i256` or a `u256`.
+    /// C passes a 256-bit `_BitInt` in memory, but this compiler passes a 256-bit integer in
+    /// registers, so C would read a wrong value. Pass a pointer to the value.
+    E3075,
 
     // --- Borrow/Ownership Errors (E4xxx) ---
     /// Use of moved or consumed linear variable

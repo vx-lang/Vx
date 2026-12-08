@@ -444,7 +444,7 @@ jobs:
 
             | Platform | Artifact |
             | --- | --- |
-            | macOS, Apple Silicon | `vx-<version>-aarch64-apple-darwin.tar.gz` |
+            | macOS 15+, Apple Silicon | `vx-<version>-aarch64-apple-darwin.tar.gz` |
             | Linux x86_64, glibc 2.35+ | `vx-<version>-x86_64-unknown-linux-gnu.tar.gz` |
 
             Verify a download against its `.sha256` before unpacking.

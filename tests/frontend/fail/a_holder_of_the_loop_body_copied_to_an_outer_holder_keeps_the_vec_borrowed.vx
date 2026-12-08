@@ -1,0 +1,122 @@
+//===- a_holder_of_the_loop_body_copied_to_an_outer_holder_keeps_the_vec_borrowed.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Each loop below puts a reference to an element of `v` in a holder that the loop body declares.
+// Then an assignment copies that holder into `h`, which the function declares before the loop. So
+// `h` holds the reference in the next pass, and the `push` there is an error.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+import std::vec;
+
+struct Holder {
+  r : &i64,
+}
+
+// Stores the reference `x` in the holder `h`.
+fn keep(h : &mut Holder, x : &i64) -> bool {
+  h.r = x;
+  return true;
+}
+
+impl Holder {
+  fn make(x : &i64) -> Holder {
+    return Holder {
+      r : x
+    };
+  }
+}
+
+fn one() -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(5i64);
+  return v;
+}
+
+// `Holder::make` returns a new holder with the reference in it. Then `h = w` copies it into `h`.
+fn a_holder_that_a_static_method_makes() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      let w = Holder::make(v.get_ref(0));
+      h = w;
+    }
+  }
+  return *h.r;
+}
+
+// A call stores the reference in `g`, a holder of the loop body. Then `h = g` copies `g`.
+fn a_holder_in_the_loop_that_a_call_fills() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      let mut g = Holder {
+        r : &zero
+      };
+      keep(&mut g, v.get_ref(0));
+      h = g;
+    }
+  }
+  return *h.r;
+}
+
+// An assignment to the field `g.r` stores the reference. Then `h = g` copies `g`.
+fn a_holder_in_the_loop_that_an_assignment_fills() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      let mut g = Holder {
+        r : &zero
+      };
+      g.r = v.get_ref(0);
+      h = g;
+    }
+  }
+  return *h.r;
+}
+
+// The call stores through `gr`, a reference to `g`. Then `h = g` copies `g`.
+fn a_holder_in_the_loop_that_a_call_fills_through_a_local_reference(v : &mut Vec<i64>) -> i64 {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      let mut g = Holder {
+        r : &zero
+      };
+      let gr = &mut g;
+      keep(gr, v.get_ref(0));
+      h = g;
+    }
+  }
+  return *h.r;
+}
+
+fn main() -> i32 {
+  return 0;
+}

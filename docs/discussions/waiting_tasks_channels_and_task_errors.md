@@ -451,6 +451,11 @@ the deadline of the `drop`. `wait_limit` runs before cancellation is off, so it 
 a number and not to wait. W1036 warns about a `send` or `recv` in it too. It becomes a constant
 when traits have constants.
 
+Only the runtime reads the state that `vx_cancel_off` sets. So a `drop` that cannot reach the
+runtime, such as the `drop` of a `Vec`, cannot see it. The compiler leaves out `vx_cancel_off` and
+`vx_cancel_on` around such a `drop`. It finds them with an analysis of the call graph that only
+changes the generated code, as W3 does (`src/dialect/DropScopes.cpp`).
+
 The default is a constant, 10 seconds, and not a setting of the program. `Drop` is in `core::ops`,
 which cannot call `std` or the runtime, and a setting would be state that every `drop` reads. A
 program that wants shorter limits everywhere puts its code in a `within` block. A type whose

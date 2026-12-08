@@ -1,0 +1,63 @@
+//===- a_match_with_an_arm_for_each_value_ends_the_borrow_that_every_arm_ends.vx - Vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The `match` has an arm for each value of the enum `Side`, and each arm gives `r` a new value.
+// So `r` holds no reference to `x` after the `match`, and the code there can change `x`.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}with no loop: 3{{$}}
+// CHECK-NEXT: {{^}}in a loop: 3{{$}}
+
+enum Side {
+  Left,
+  Right,
+}
+
+fn with_no_loop(s : Side) -> i64 {
+  let zero = 0i64;
+  let mut x = 1i64;
+  let mut r = &x;
+  match s {
+    Side::Left => {
+      r = &zero;
+    }
+    Side::Right => {
+      r = &zero;
+    }
+  }
+  x = 3i64;
+  return *r + x;
+}
+
+// Each pass ends with a reference to `x` in `r`. The `match` at the top of the next pass ends it.
+fn in_a_loop(s : Side) -> i64 {
+  let zero = 0i64;
+  let mut x = 1i64;
+  let mut r = &zero;
+  let mut sum = 0i64;
+  for i in 0..3 {
+    match s {
+      Side::Left => {
+        r = &zero;
+      }
+      Side::Right => {
+        r = &zero;
+      }
+    }
+    x = 3i64;
+    sum = sum + *r;
+    r = &x;
+  }
+  return sum + *r;
+}
+
+fn main() -> i32 {
+  println!("with no loop: {}", with_no_loop(Side::Left));
+  println!("in a loop: {}", in_a_loop(Side::Right));
+  return 0;
+}

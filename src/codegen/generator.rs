@@ -13,6 +13,7 @@ use super::*;
 use melior::ir::r#type::{MemRefType, ShapedTypeLike, TypeLike};
 
 use crate::codegen::lower::{LowerError, LowerToMelior};
+use crate::mlir_ty::ScalarTy;
 use crate::syntax;
 
 type AstLocals = Vec<(crate::symbol::Symbol, Option<syntax::Type>)>;
@@ -20,14 +21,17 @@ type AstLocals = Vec<(crate::symbol::Symbol, Option<syntax::Type>)>;
 fn push_unknown_pattern_ast(pat: &syntax::Pattern, locals: &mut AstLocals) {
     match pat {
         syntax::Pattern::Identifier(n) => locals.push((n.clone(), None)),
-        syntax::Pattern::EnumVariant(_, _, Some(pats)) => {
+        syntax::Pattern::EnumVariant {
+            payload: Some(pats),
+            ..
+        } => {
             for p in pats {
                 push_unknown_pattern_ast(p, locals);
             }
         }
         syntax::Pattern::Wildcard
         | syntax::Pattern::Literal(_)
-        | syntax::Pattern::EnumVariant(_, _, None) => {}
+        | syntax::Pattern::EnumVariant { payload: None, .. } => {}
     }
 }
 
@@ -115,11 +119,11 @@ pub struct MeliorGenerator<'c> {
     /// The blocks and lanes of a GPU region whose `across` loops run in parallel.
     pub(crate) across_map: Option<crate::codegen::lower::across::AcrossMap<'c>>,
     pub in_spawn: bool,
-    /// The next `for` loop is the one loop of a `spawn` region that `parallel_outer_for` proved.
-    /// It gets marks so that a later pass can run its passes on threads or host workers.
+    /// The next `for` loop is the one loop of a `spawn` region that the checker's recorded split
+    /// named. It gets marks so that a later pass can run its passes on threads or host workers.
     pub(crate) mark_next_for: bool,
-    /// The block loop and the thread loops that `parallel_two_level` proved, while their
-    /// `spawn` region is lowered.
+    /// The block loop and the thread loops that the checker's recorded two-level split named,
+    /// while their `spawn` region is lowered.
     pub(crate) two_level_plan: Option<crate::hir::check::parallel::TwoLevelPlan>,
     /// The declared `arch:` of each open `spawn` region, innermost last. `None` for a topology
     /// that declares none, such as every built-in one.
@@ -139,9 +143,12 @@ pub struct MeliorGenerator<'c> {
     /// The lowered type of each variant's payload, by the enum's struct name, then the variant
     /// and the position. A slot can be wider than a variant's payload, or a byte slot that
     /// holds payloads of different kinds, so a `match` reads the payload back as this type.
-    pub(crate) enum_payloads: std::cell::RefCell<EnumPayloads>,
+    pub(crate) enum_payloads: std::cell::RefCell<EnumPayloads<'c>>,
     /// The memref type of each tensor payload, by the same keys. The slot holds its descriptor.
-    pub(crate) enum_tensor_payloads: std::cell::RefCell<EnumPayloads>,
+    pub(crate) enum_tensor_payloads: std::cell::RefCell<EnumPayloads<'c>>,
+    /// The length of each LLVM array type that `llvm_array` made. The MLIR C API cannot read the
+    /// length back from the type, and `llvm_type_size_align` needs it.
+    pub(crate) llvm_array_lengths: std::cell::RefCell<HashMap<Type<'c>, u32>>,
     /// The enums with no tag, by struct name, and the variant that a null pointer stands for.
     /// Such an enum is its one slot, a pointer that its other variant never leaves null.
     pub(crate) tagless_enums: std::cell::RefCell<HashMap<String, usize>>,
@@ -199,39 +206,40 @@ pub struct MeliorGenerator<'c> {
     pub(crate) extent_mults: Vec<(crate::symbol::Symbol, Vec<(usize, u64)>)>,
 }
 
-/// `memref<2x3xf32>` -> `memref<?x?xf32>`, keeping the rank and element type.
-///
-/// Anything carrying a layout or memory space is returned unchanged: there is no shape to erase
+/// `memref<2x3xf32>` as `memref<?x?xf32>`, with the same rank and element type. A memref with a
+/// layout or a memory space, and any other type, is returned unchanged: there is no shape to erase
 /// there without losing the rest of the type with it.
-pub(crate) fn erase_memref_extents(s: &str) -> String {
-    let Some(inner) = s.strip_prefix("memref<").and_then(|t| t.strip_suffix('>')) else {
-        return s.to_string();
-    };
-    if inner.contains(',') {
-        return s.to_string();
+pub(crate) fn memref_without_extents(ty: Type<'_>) -> Type<'_> {
+    match MemRefType::try_from(ty) {
+        Ok(m) if m.memory_space().is_none() && has_default_layout(ty) => {
+            MemRefType::new(m.element(), &vec![i64::MIN; m.rank()], None, None).into()
+        }
+        _ => ty,
     }
-    let parts: Vec<&str> = inner.split('x').collect();
-    let Some((elem, dims)) = parts.split_last() else {
-        return s.to_string();
-    };
-    if dims.is_empty() || !dims.iter().all(|d| *d == "?" || d.parse::<i64>().is_ok()) {
-        return s.to_string();
-    }
-    let mut out = vec!["?"; dims.len()];
-    out.push(elem);
-    format!("memref<{}>", out.join("x"))
 }
 
-/// `memref<4x4xf64, 1>` -> `memref<4x4xf64>`, keeping the shape and element type.
-///
-/// `memref.memory_space_cast` changes the space and nothing else, so a cast that also has to
-/// change the shape needs the intermediate type this produces. Returns `None` where there is no
-/// space to strip, or where the trailing component is a layout rather than a space.
-pub(crate) fn strip_memref_space(s: &str) -> Option<String> {
-    let inner = s.strip_prefix("memref<")?.strip_suffix('>')?;
-    let (head, tail) = inner.rsplit_once(',')?;
-    tail.trim().parse::<u32>().ok()?;
-    Some(format!("memref<{head}>"))
+/// Whether `ty` is a memref with no layout of its own, so its elements follow one another in
+/// row-major order. `strided<[1]>` is a layout, although it leaves each index as it is.
+pub(crate) fn has_default_layout(ty: Type<'_>) -> bool {
+    use melior::ir::attribute::AttributeLike;
+    MemRefType::try_from(ty)
+        .is_ok_and(|m| m.layout().is_affine_map() && m.affine_map().is_identity())
+}
+
+/// The layout `strided<[strides], offset: offset>` of a memref. `i64::MIN` in either is a `?`.
+pub(crate) fn strided_layout<'c>(
+    context: &'c Context,
+    offset: i64,
+    strides: &[i64],
+) -> melior::ir::Attribute<'c> {
+    unsafe {
+        melior::ir::Attribute::from_raw(mlir_sys::mlirStridedLayoutAttrGet(
+            context.to_raw(),
+            offset,
+            strides.len() as isize,
+            strides.as_ptr(),
+        ))
+    }
 }
 
 /// The order the flat code generator emits the program's functions in, as indices into
@@ -334,9 +342,37 @@ fn keep_reached_functions<'c>(
 /// -- every fixture runs on both back ends against one set of CHECK lines, and a caller on one
 /// path can link a body compiled by the other. A `?` extent gives the caller no size to reserve,
 /// and a memory space means the buffer is not the caller's to allocate, so both keep returning a
-/// descriptor. (#643)
-pub(crate) fn returns_through_slot(ty_text: &str) -> bool {
-    ty_text.starts_with("memref<") && !ty_text.contains('?') && !ty_text.contains(',')
+/// descriptor. A cell that holds a descriptor is a reference, which also comes back by value.
+pub(crate) fn returns_through_slot(ty: Type<'_>) -> bool {
+    MemRefType::try_from(ty).is_ok_and(|m| {
+        m.memory_space().is_none()
+            && has_default_layout(ty)
+            && !is_any_memref(m.element())
+            && memref_dims(ty).iter().all(Option::is_some)
+    })
+}
+
+/// The memref that holds one value of `ty`, `memref<ty>`.
+pub(crate) fn cell_of(ty: Type<'_>) -> Type<'_> {
+    MemRefType::new(ty, &[], None, None).into()
+}
+
+/// A memref of any rank, `memref<*xf32>` for the element `f32`.
+pub(crate) fn unranked_memref(element: Type<'_>) -> Type<'_> {
+    let no_space = mlir_sys::MlirAttribute {
+        ptr: std::ptr::null(),
+    };
+    unsafe {
+        Type::from_raw(mlir_sys::mlirUnrankedMemRefTypeGet(
+            element.to_raw(),
+            no_space,
+        ))
+    }
+}
+
+/// A memref of `rank` whose extents are known only when the program runs, `memref<?x?xf32>`.
+pub(crate) fn dynamic_memref(element: Type<'_>, rank: usize) -> Type<'_> {
+    MemRefType::new(element, &vec![i64::MIN; rank], None, None).into()
 }
 
 /// The element of `ty` when `ty` is a memref of one value, such as `memref<f64>`,
@@ -373,6 +409,21 @@ pub(crate) fn memref_shape(ty: Type<'_>) -> Vec<i64> {
         .iter()
         .map(|d| d.unwrap_or(i64::MIN))
         .collect()
+}
+
+/// The extents of a vector type: `[2, 4]` for `vector<2x4xf32>`. `None` for any other type, and
+/// for a scalable vector, whose extents are only known when the program runs.
+pub(crate) fn vector_shape(ty: Type<'_>) -> Option<Vec<i64>> {
+    let raw = ty.to_raw();
+    if !ty.is_vector() || unsafe { mlir_sys::mlirVectorTypeIsScalable(raw) } {
+        return None;
+    }
+    let rank = unsafe { mlir_sys::mlirShapedTypeGetRank(raw) };
+    Some(
+        (0..rank as isize)
+            .map(|d| unsafe { mlir_sys::mlirShapedTypeGetDimSize(raw, d) })
+            .collect(),
+    )
 }
 
 /// Whether `ty` is a memref with a `strided<..>` layout, such as a row of a larger tensor.
@@ -435,93 +486,25 @@ pub(crate) fn llvm_struct_name(ty: Type<'_>) -> Option<String> {
 /// The width in bits of an integer or a float type, so `i8` gives 8 and `bf16` gives 16. `None`
 /// for anything with no width of its own, such as `index`, a pointer or an aggregate.
 pub(crate) fn scalar_bits(ty: Type<'_>) -> Option<u32> {
-    if let Ok(int) = melior::ir::r#type::IntegerType::try_from(ty) {
-        return int.is_signless().then(|| int.width());
-    }
-    ty.is_float()
-        .then(|| unsafe { mlir_sys::mlirFloatTypeGetWidth(ty.to_raw()) })
+    signless_int_bits(ty).or_else(|| {
+        ty.is_float()
+            .then(|| unsafe { mlir_sys::mlirFloatTypeGetWidth(ty.to_raw()) })
+    })
 }
 
-/// The width in bits of a scalar MLIR type, so `i8` gives 8. `None` for anything with no
-/// width of its own, such as a pointer or an aggregate.
-pub(crate) fn scalar_type_bits(ty_text: &str) -> Option<u32> {
-    if let Some(bits) = ty_text.strip_prefix('i').and_then(|r| r.parse().ok()) {
-        return Some(bits);
-    }
-    match ty_text {
-        "f4E2M1FN" => Some(4),
-        "f8E4M3FN" | "f8E5M2" | "f8E8M0FNU" => Some(8),
-        "f16" | "bf16" => Some(16),
-        "f32" => Some(32),
-        "f64" => Some(64),
-        _ => None,
-    }
-}
-
-/// Whether an MLIR type spelling is a float type.
-pub(crate) fn is_float_text(ty_text: &str) -> bool {
-    matches!(
-        ty_text,
-        "f4E2M1FN" | "f8E4M3FN" | "f8E5M2" | "f8E8M0FNU" | "f16" | "bf16" | "f32" | "f64"
-    )
+/// The width in bits of a signless integer type, so `i8` gives 8. `None` for any other type,
+/// `index` among them.
+pub(crate) fn signless_int_bits(ty: Type<'_>) -> Option<u32> {
+    melior::ir::r#type::IntegerType::try_from(ty)
+        .ok()
+        .filter(|int| int.is_signless())
+        .map(|int| int.width())
 }
 
 /// The lowered payload type of each enum variant: by the enum's struct name, then by the
 /// variant and the position.
-pub(crate) type EnumPayloads =
-    std::collections::HashMap<String, std::collections::HashMap<(String, usize), String>>;
-
-/// The byte size and alignment of a lowered LLVM type, laid out as C lays out a struct.
-/// `None` for a type this does not model.
-pub(crate) fn llvm_type_size_align(ty_text: &str) -> Option<(usize, usize)> {
-    let t = ty_text.trim();
-    let t = t.strip_prefix("!llvm.").unwrap_or(t);
-    if let Some(bits) = scalar_type_bits(t) {
-        let size = (bits as usize).div_ceil(8).next_power_of_two();
-        return Some((size, size));
-    }
-    if t == "index" || t == "ptr" || t.starts_with("ptr<") {
-        return Some((8, 8));
-    }
-    if let Some(inner) = t.strip_prefix("array<").and_then(|r| r.strip_suffix('>')) {
-        let (n, elem) = inner.split_once(" x ")?;
-        let (size, align) = llvm_type_size_align(elem)?;
-        return Some((n.trim().parse::<usize>().ok()? * size, align));
-    }
-    if t.starts_with("struct<") {
-        let open = t.find('(')?;
-        let fields = crate::codegen::lower::expr::split_top_level(&t[open + 1..t.rfind(')')?]);
-        let (mut offset, mut align) = (0usize, 1usize);
-        for f in fields.iter().filter(|f| !f.is_empty()) {
-            let (fsize, falign) = llvm_type_size_align(f)?;
-            offset = crate::layout::align_up(offset, falign) + fsize;
-            align = align.max(falign);
-        }
-        return Some((crate::layout::align_up(offset, align), align));
-    }
-    None
-}
-
-/// A slot of bytes that holds the payload of any of these variants, when their payloads are
-/// of different kinds: as large as the largest, and aligned as the most strictly aligned.
-fn enum_byte_slot(by_variant: &[(String, String)]) -> Result<String, LowerError> {
-    let (mut size, mut align) = (0usize, 1usize);
-    for (_, ty) in by_variant {
-        let (s, a) = llvm_type_size_align(ty).ok_or_else(|| {
-            LowerError::from(format!(
-                "the legacy code generator cannot put a payload of type {ty} in an enum whose \
-                 variants carry different kinds of payload"
-            ))
-        })?;
-        size = size.max(s);
-        align = align.max(a);
-    }
-    Ok(format!(
-        "!llvm.array<{} x i{}>",
-        crate::layout::align_up(size, align) / align,
-        align * 8
-    ))
-}
+pub(crate) type EnumPayloads<'c> =
+    std::collections::HashMap<String, std::collections::HashMap<(String, usize), Type<'c>>>;
 
 /// A drop waiting for the value of the statement it precedes.
 pub(crate) enum WaitingDrop<'c> {
@@ -655,7 +638,7 @@ impl<'c> MeliorGenerator<'c> {
     /// Whether a call to `name` passes a buffer for the result. A reference names a tensor that
     /// already exists, so it comes back as the result.
     pub(crate) fn uses_return_slot(&self, name: &str, ret_ty: Type<'c>) -> bool {
-        returns_through_slot(&ret_ty.to_string()) && !self.returns_reference(name)
+        returns_through_slot(ret_ty) && !self.returns_reference(name)
     }
 
     pub fn is_memref(&self, ty: &Type<'c>) -> bool {
@@ -809,7 +792,7 @@ impl<'c> MeliorGenerator<'c> {
             let fills = MemRefType::try_from(to_ty).is_ok_and(|m| {
                 m.has_static_shape()
                     && m.memory_space().is_none()
-                    && m.affine_map().is_identity()
+                    && has_default_layout(to_ty)
                     && m.element() == from_ty
             });
             if fills {
@@ -1002,11 +985,11 @@ impl<'c> MeliorGenerator<'c> {
             return Ok(block.append_operation(cast_op).result(0)?.into());
         }
 
-        let from_str = from_ty.to_string();
-        let to_str = to_ty.to_string();
+        let from_bits = signless_int_bits(from_ty);
+        let to_bits = signless_int_bits(to_ty);
 
-        if (from_ty == self.index_ty && (to_str.starts_with("i") || to_str.starts_with("u")))
-            || ((from_str.starts_with("i") || from_str.starts_with("u")) && to_ty == self.index_ty)
+        if (from_ty == self.index_ty && to_bits.is_some())
+            || (from_bits.is_some() && to_ty == self.index_ty)
         {
             let cast_op =
                 melior::ir::operation::OperationBuilder::new("arith.index_cast", self.loc())
@@ -1017,25 +1000,19 @@ impl<'c> MeliorGenerator<'c> {
             return Ok(block.append_operation(cast_op).result(0)?.into());
         }
 
-        let is_int = |s: &str| s.starts_with("i") || s.starts_with("u");
-        if is_int(&from_str) && is_int(&to_str) {
-            let from_width: u32 = from_str[1..].parse().unwrap_or(0);
-            let to_width: u32 = to_str[1..].parse().unwrap_or(0);
-            if from_width > 0 && to_width > 0 {
-                let op_name = if from_width > to_width {
-                    "arith.trunci"
-                } else if from_str.starts_with("u") {
-                    "arith.extui"
-                } else {
-                    "arith.extsi"
-                };
-                let cast_op = melior::ir::operation::OperationBuilder::new(op_name, self.loc())
-                    .add_operands(&[val])
-                    .add_results(&[to_ty])
-                    .build()
-                    .unwrap();
-                return Ok(block.append_operation(cast_op).result(0)?.into());
-            }
+        // The two types differ, so the two widths differ.
+        if let (Some(from_bits), Some(to_bits)) = (from_bits, to_bits) {
+            let op_name = if from_bits > to_bits {
+                "arith.trunci"
+            } else {
+                "arith.extsi"
+            };
+            let cast_op = melior::ir::operation::OperationBuilder::new(op_name, self.loc())
+                .add_operands(&[val])
+                .add_results(&[to_ty])
+                .build()
+                .unwrap();
+            return Ok(block.append_operation(cast_op).result(0)?.into());
         }
 
         if val.r#type() == to_ty {
@@ -1145,9 +1122,7 @@ impl<'c> MeliorGenerator<'c> {
 
         if cfg!(debug_assertions) {
             println!(
-                "Warning: Falling back to bitcast from {} to {}\nBacktrace:\n{:?}",
-                from_str,
-                to_str,
+                "Warning: Falling back to bitcast from {from_ty} to {to_ty}\nBacktrace:\n{:?}",
                 std::backtrace::Backtrace::force_capture()
             );
         }
@@ -1223,6 +1198,7 @@ impl<'c> MeliorGenerator<'c> {
             task_bodies: Vec::new(),
             enum_payloads: Default::default(),
             enum_tensor_payloads: Default::default(),
+            llvm_array_lengths: Default::default(),
             tagless_enums: Default::default(),
             never_null_structs: Default::default(),
             continue_blocks: Vec::new(),
@@ -1332,8 +1308,7 @@ impl<'c> MeliorGenerator<'c> {
         let mut tables: Vec<_> = self.const_tables.values().collect();
         tables.sort_by(|a, b| a.name.cmp(&b.name));
         for table in tables {
-            let memty = Type::parse(self.context, &table.memref_type())
-                .expect("a table's memref type parses");
+            let memty = self.table_type(table)?;
             let elem = crate::mlir_ty::mlir_scalar(&table.elem)
                 .expect("a table's element has an MLIR type");
             let init = format!(
@@ -1600,7 +1575,7 @@ impl<'c> MeliorGenerator<'c> {
             // an aggregate from C today, and guessing at the platform's rule for one would
             // produce a call that links and is wrong.
             assert!(
-                !returns_through_slot(&ret_ty.to_string()),
+                !returns_through_slot(*ret_ty),
                 "extern '{name}' returns a tensor by value; the C return convention for an \
                  aggregate is not modelled (#643)"
             );
@@ -1648,6 +1623,31 @@ impl<'c> MeliorGenerator<'c> {
                     melior::ir::Identifier::new(self.context, "vx.gets_device_pointer"),
                     melior::ir::attribute::Attribute::unit(self.context),
                 )]);
+            }
+            // A narrow number goes to and from C widened, as `c_widening` says.
+            let params = ext.params.iter().map(|(_, t)| t);
+            if params
+                .chain([&ext.return_type])
+                .any(|t| c_widening(t).is_some())
+            {
+                assert_eq!(
+                    arg_tys.len(),
+                    ext.params.len(),
+                    "each parameter of extern '{name}' is one MLIR parameter"
+                );
+                let mark =
+                    |t: &syntax::Type| c_widening(t).map_or("{}".into(), |m| format!("{{{m}}}"));
+                let args: Vec<String> = ext.params.iter().map(|(_, t)| mark(t)).collect();
+                let mut attrs = vec![("arg_attrs", format!("[{}]", args.join(", ")))];
+                if !actual_ret_tys.is_empty() {
+                    attrs.push(("res_attrs", format!("[{}]", mark(&ext.return_type))));
+                }
+                for (key, text) in attrs {
+                    let attr = melior::ir::Attribute::parse(self.context, &text)
+                        .ok_or_else(|| LowerError::from(format!("bad {key} {text}")))?;
+                    builder = builder
+                        .add_attributes(&[(melior::ir::Identifier::new(self.context, key), attr)]);
+                }
             }
 
             let region = melior::ir::Region::new();
@@ -1904,7 +1904,11 @@ impl<'c> MeliorGenerator<'c> {
         per_arg.extend(func.params.iter().map(|(_, ty)| match owned_tensor(ty) {
             Some(None) => "{vx.owned}".to_string(),
             Some(Some(p)) => self.placed_attr(&p),
-            None => self.borrowed_tensor_attr(ty),
+            // C passes a narrow number to an `extern fn` widened.
+            None => match c_widening(ty).filter(|_| func.exported) {
+                Some(mark) => format!("{{{mark}}}"),
+                None => self.borrowed_tensor_attr(ty),
+            },
         }));
         let text = format!("[{}]", per_arg.join(", "));
         let attr = melior::ir::Attribute::parse(self.context, &text)
@@ -1914,6 +1918,8 @@ impl<'c> MeliorGenerator<'c> {
             (0, Some(Some(p))) => Some(self.placed_attr(&p)),
             // A returned reference names a tensor that the caller does not own.
             _ if self.returns_reference(&func.name) => Some("{vx.reference}".to_string()),
+            // An `extern fn` gives a narrow result back to C widened.
+            _ if func.exported => c_widening(&func.return_type).map(|m| format!("{{{m}}}")),
             _ => None,
         };
         if let Some(attr) = result_attr {
@@ -2552,19 +2558,8 @@ impl<'c> MeliorGenerator<'c> {
                     .collect();
                 self.fields_size_align(&fields, depth)
             }
-            // A generic instance stored by its name, such as `Holder<i64>`.
-            syntax::Type::Struct(name, _) if name.contains('<') => {
-                let mut lexer = crate::lexer::Lexer::new(name);
-                let tokens = lexer.tokenize();
-                let parsed = crate::parser::Parser::new(&tokens, name)
-                    .parse_type()
-                    .ok()?;
-                match parsed {
-                    syntax::Type::GenericInstance(..) => self.type_size_align(&parsed, depth),
-                    _ => None,
-                }
-            }
             syntax::Type::Struct(name, _) => {
+                syntax::types::assert_no_type_args_in_name(name);
                 let decl = self.structs.get(name)?;
                 let fields: Vec<_> = decl.fields.iter().map(|(_, t)| t.clone()).collect();
                 self.fields_size_align(&fields, depth)
@@ -2583,16 +2578,19 @@ impl<'c> MeliorGenerator<'c> {
                 syntax::Type::Struct(name, _) => name.to_string(),
                 _ => return None,
             },
-            syntax::Type::Struct(name, _) => name.split('<').next()?.to_string(),
+            syntax::Type::Struct(name, _) => {
+                syntax::types::assert_no_type_args_in_name(name);
+                name.to_string()
+            }
             _ => return None,
         };
         if !self.enums.contains_key(name.as_str()) {
             return None;
         }
         let lowered = self
-            .lower_type_str(ty)
+            .lower_type(ty)
             .unwrap_or_else(|e| panic!("sizeof: the enum {name} does not lower: {e:?}"));
-        let size_align = llvm_type_size_align(&lowered);
+        let size_align = self.llvm_type_size_align(lowered);
         assert!(
             size_align.is_some(),
             "sizeof: the enum {name} lowers to {lowered}, which has no known size"
@@ -2629,7 +2627,7 @@ impl<'c> MeliorGenerator<'c> {
         struct_name: &str,
         enum_def: &[(crate::symbol::Symbol, Option<Vec<syntax::Type>>)],
         mapping: Option<&std::collections::HashMap<crate::symbol::Symbol, syntax::Type>>,
-    ) -> Result<String, LowerError> {
+    ) -> Result<Vec<Type<'c>>, LowerError> {
         // One slot per payload position, each holding what any variant puts there: numbers of
         // any width fit the widest, but a struct needs its slot to itself.
         let arity = enum_def
@@ -2638,16 +2636,17 @@ impl<'c> MeliorGenerator<'c> {
             .max()
             .unwrap_or(0);
         if arity == 0 {
-            return Ok("none".to_string());
+            return Ok(vec![self.none_ty]);
         }
         let mut slots = Vec::with_capacity(arity);
         for position in 0..arity {
-            let mut payload_ty_str = "none".to_string();
+            // `none` until a variant claims the slot.
+            let mut slot = self.none_ty;
             let mut widest = 0u32;
             // Numbers of different kinds, such as `i32` and `f32`, share an integer slot. A float
             // goes in as its bits; an integer in a float slot could read back as a denormal.
-            let mut scalars: Vec<String> = Vec::new();
-            let mut by_variant: Vec<(String, String)> = Vec::new();
+            let mut scalars: Vec<Type<'c>> = Vec::new();
+            let mut by_variant: Vec<(String, Type<'c>)> = Vec::new();
             let mut mixed = false;
             for (v_name, payload) in enum_def {
                 let Some(types) = payload else { continue };
@@ -2663,69 +2662,162 @@ impl<'c> MeliorGenerator<'c> {
                     syntax::Type::Distinct(inner) | syntax::Type::DisjointRanges(inner) => *inner,
                     ty => ty,
                 };
-                let mut lowered = self.lower_type_str(&ty)?;
+                let mut lowered = self.lower_type(&ty)?;
                 // A tensor is its descriptor, as in a struct field, so its shape travels with it.
-                if let (syntax::Type::Tensor(_, dims, _), true) =
-                    (&ty, lowered.starts_with("memref<"))
-                {
+                // A `&Tensor`/`&mut Tensor` is the descriptor of the tensor it borrows, also as
+                // in a struct field (`tensor_field_rank`): a bare pointer would carry no shape,
+                // and the match arm would read raw memory through it. The arm reads the
+                // descriptor back as the tensor itself, not as the cell a borrow of it is, so
+                // what the variant records is the tensor's own memref, dynamically shaped as
+                // every tensor this backend allocates is.
+                if let (Some(tensor_ty), true) = (tensor_payload_of(&ty), lowered.is_mem_ref()) {
+                    let rank = tensor_field_rank(&ty).expect("a tensor payload has a rank");
+                    let tensor_memref = memref_without_extents(self.lower_type(tensor_ty)?);
                     self.enum_tensor_payloads
                         .borrow_mut()
                         .entry(struct_name.to_string())
                         .or_default()
-                        .insert((v_name.to_string(), position), lowered);
-                    lowered = tensor_descriptor_str(dims.len());
-                } else if lowered.starts_with("memref<") {
-                    lowered = "!llvm.ptr".to_string();
+                        .insert((v_name.to_string(), position), tensor_memref);
+                    lowered = self.tensor_descriptor_ty(rank);
+                } else if lowered.is_mem_ref() {
+                    lowered = self.ptr_ty;
                 }
-                by_variant.push((v_name.to_string(), lowered.clone()));
-                let is_scalar = scalar_type_bits(&lowered).is_some();
-                if payload_ty_str != "none"
-                    && (is_scalar != scalar_type_bits(&payload_ty_str).is_some()
-                        || !is_scalar && payload_ty_str != lowered)
+                by_variant.push((v_name.to_string(), lowered));
+                let bits = scalar_bits(lowered);
+                if slot != self.none_ty
+                    && (bits.is_some() != scalar_bits(slot).is_some()
+                        || bits.is_none() && slot != lowered)
                 {
                     mixed = true;
                 }
-                if scalar_type_bits(&lowered).is_some() && !scalars.contains(&lowered) {
-                    scalars.push(lowered.clone());
+                if bits.is_some() && !scalars.contains(&lowered) {
+                    scalars.push(lowered);
                 }
-                match scalar_type_bits(&lowered) {
+                match bits {
                     Some(b) if b > widest => {
                         widest = b;
-                        payload_ty_str = lowered;
+                        slot = lowered;
                     }
-                    None if payload_ty_str == "none" => payload_ty_str = lowered,
+                    None if slot == self.none_ty => slot = lowered,
                     _ => {}
                 }
             }
             let mut payloads = self.enum_payloads.borrow_mut();
             let types = payloads.entry(struct_name.to_string()).or_default();
             for (variant, ty) in &by_variant {
-                types.insert((variant.clone(), position), ty.clone());
+                types.insert((variant.clone(), position), *ty);
             }
             drop(payloads);
             if mixed {
-                payload_ty_str = enum_byte_slot(&by_variant)?;
-            } else if scalars.len() > 1 && scalars.iter().any(|t| is_float_text(t)) {
-                payload_ty_str = format!("i{widest}");
+                slot = self.enum_byte_slot(&by_variant)?;
+            } else if scalars.len() > 1 && scalars.iter().any(|t| t.is_float()) {
+                slot = melior::ir::r#type::IntegerType::new(self.context, widest).into();
             }
-            slots.push(payload_ty_str);
+            slots.push(slot);
         }
-        Ok(slots.join(", "))
+        Ok(slots)
+    }
+
+    /// A slot of bytes that holds the payload of any of these variants, when their payloads are
+    /// of different kinds: as large as the largest, and aligned as the most strictly aligned.
+    fn enum_byte_slot(&self, by_variant: &[(String, Type<'c>)]) -> Result<Type<'c>, LowerError> {
+        let (mut size, mut align) = (0usize, 1usize);
+        for (_, ty) in by_variant {
+            let (s, a) = self.llvm_type_size_align(*ty).ok_or_else(|| {
+                LowerError::from(format!(
+                    "the legacy code generator cannot put a payload of type {ty} in an enum whose \
+                     variants carry different kinds of payload"
+                ))
+            })?;
+            size = size.max(s);
+            align = align.max(a);
+        }
+        let unit = melior::ir::r#type::IntegerType::new(self.context, (align * 8) as u32).into();
+        let len = crate::layout::align_up(size, align) / align;
+        Ok(self.llvm_array(unit, len as u32))
+    }
+
+    /// The byte size and alignment of a lowered type, laid out as C lays out a struct. `None` for
+    /// a type this does not model, such as a vector or a memref.
+    pub(crate) fn llvm_type_size_align(&self, ty: Type<'c>) -> Option<(usize, usize)> {
+        use crate::layout::align_up;
+        if let Some(bits) = scalar_bits(ty) {
+            let size = (bits as usize).div_ceil(8).next_power_of_two();
+            return Some((size, size));
+        }
+        if ty.is_index() || ty.is_llvm_pointer_type() {
+            return Some((8, 8));
+        }
+        if self.is_llvm_array(ty) {
+            let len = *self.llvm_array_lengths.borrow().get(&ty)?;
+            let element =
+                unsafe { Type::from_raw(mlir_sys::mlirLLVMArrayTypeGetElementType(ty.to_raw())) };
+            let (size, align) = self.llvm_type_size_align(element)?;
+            return Some((len as usize * size, align));
+        }
+        // A struct with no fields given yet has no size.
+        if !ty.is_llvm_struct_type() || unsafe { mlir_sys::mlirLLVMStructTypeIsOpaque(ty.to_raw()) }
+        {
+            return None;
+        }
+        let (mut offset, mut align) = (0usize, 1usize);
+        for field in llvm_struct_fields(ty) {
+            let (fsize, falign) = self.llvm_type_size_align(field)?;
+            offset = align_up(offset, falign) + fsize;
+            align = align.max(falign);
+        }
+        Some((align_up(offset, align), align))
+    }
+
+    /// The LLVM array of `len` values of type `element`.
+    pub(crate) fn llvm_array(&self, element: Type<'c>, len: u32) -> Type<'c> {
+        let ty = melior::dialect::llvm::r#type::array(element, len);
+        self.llvm_array_lengths.borrow_mut().insert(ty, len);
+        ty
+    }
+
+    /// The LLVM struct named `name`, as `!llvm.struct<"name">` is. It has the fields that it was
+    /// first given, or none yet.
+    fn struct_named(&self, name: &str) -> Type<'c> {
+        unsafe {
+            Type::from_raw(mlir_sys::mlirLLVMStructTypeIdentifiedGet(
+                self.context.to_raw(),
+                melior::StringRef::new(name).to_raw(),
+            ))
+        }
+    }
+
+    /// The LLVM struct named `name` with these fields, as `!llvm.struct<"name", (fields)>` is. An
+    /// error when the struct of that name already has other fields.
+    fn named_struct(&self, name: &str, fields: &[Type<'c>]) -> Result<Type<'c>, LowerError> {
+        let ty = self.struct_named(name);
+        let raw: Vec<_> = fields.iter().map(|field| field.to_raw()).collect();
+        let set = unsafe {
+            mlir_sys::mlirLLVMStructTypeSetBody(
+                ty.to_raw(),
+                raw.len() as isize,
+                raw.as_ptr(),
+                false,
+            )
+        };
+        if set.value == 0 {
+            return Err(LowerError::from(format!(
+                "the struct `{name}` already has the fields of {ty}"
+            )));
+        }
+        Ok(ty)
     }
 
     /// How a struct field of type `ty` is laid out. A tensor is its memref descriptor, the
     /// layout the default code generator uses too, so its shape and offset travel with it.
     /// Any other memref (a reference to a scalar) is a bare pointer.
-    pub(crate) fn field_type_str(
-        &self,
-        ty: &syntax::Type,
-    ) -> Result<String, crate::codegen::lower::LowerError> {
+    pub(crate) fn field_type(&self, ty: &syntax::Type) -> Result<Type<'c>, LowerError> {
         if let Some(rank) = tensor_field_rank(ty) {
-            return Ok(tensor_descriptor_str(rank));
+            return Ok(self.tensor_descriptor_ty(rank));
         }
-        let lowered = self.lower_type_str(ty)?;
-        Ok(if lowered.starts_with("memref<") {
-            "!llvm.ptr".to_string()
+        let lowered = self.lower_type(ty)?;
+        Ok(if lowered.is_mem_ref() {
+            self.ptr_ty
         } else {
             lowered
         })
@@ -2781,28 +2873,33 @@ impl<'c> MeliorGenerator<'c> {
         Some(crate::arch::memory_space_dispatch_id(&space))
     }
 
-    pub(crate) fn enum_payload_type_str(&self, name: &str) -> Option<String> {
+    pub(crate) fn enum_payload_type(&self, name: &str) -> Option<Type<'c>> {
         let enum_def = self.enums.get(name)?;
         if !enum_has_payload(enum_def) {
             return None;
         }
-        self.generic_enum_type(name, enum_def)
-            .ok()
-            .map(|t| t.to_string())
+        self.generic_enum_type(name, enum_def).ok()
     }
 
     /// The struct type of an enum with payloads: an `i32` tag and then the slots, or the one slot
     /// of an enum with no tag.
-    fn enum_struct_text(&self, name: &str, slots: &str, null_variant: Option<usize>) -> String {
+    fn enum_struct_type(
+        &self,
+        name: &str,
+        slots: &[Type<'c>],
+        null_variant: Option<usize>,
+    ) -> Result<Type<'c>, LowerError> {
+        let mut fields = Vec::with_capacity(slots.len() + 1);
         match null_variant {
             Some(null) => {
                 self.tagless_enums
                     .borrow_mut()
                     .insert(name.to_string(), null);
-                format!("!llvm.struct<\"{name}\", ({slots})>")
             }
-            None => format!("!llvm.struct<\"{name}\", (i32, {slots})>"),
+            None => fields.push(self.i32_ty),
         }
+        fields.extend_from_slice(slots);
+        self.named_struct(name, &fields)
     }
 
     /// The variant that a null pointer stands for, when an enum needs no tag. The enum has two
@@ -2857,15 +2954,28 @@ impl<'c> MeliorGenerator<'c> {
         ty.id() == melior::dialect::llvm::r#type::array(i8_ty, 1).id()
     }
 
-    /// The LLVM struct type of a tensor's descriptor, as `tensor_descriptor_str` spells it.
+    /// The LLVM struct a memref of `rank` lowers to: allocated and aligned pointers, offset,
+    /// sizes and strides.
     pub(crate) fn tensor_descriptor_ty(&self, rank: usize) -> Type<'c> {
-        use melior::dialect::llvm::r#type as llvm;
-        let mut fields = vec![self.ptr_ty, self.ptr_ty, self.i64_ty];
+        self.spaced_descriptor_ty(rank, 0)
+    }
+
+    /// The fields of the descriptor of a memref of `rank` in address space `space`: its two
+    /// pointers are in that space.
+    pub(crate) fn descriptor_fields(&self, rank: usize, space: u32) -> Vec<Type<'c>> {
+        let ptr = melior::dialect::llvm::r#type::pointer(self.context, space);
+        let mut fields = vec![ptr, ptr, self.i64_ty];
         if rank > 0 {
-            let sizes = llvm::array(self.i64_ty, rank as u32);
+            let sizes = self.llvm_array(self.i64_ty, rank as u32);
             fields.extend([sizes, sizes]);
         }
-        llvm::r#struct(self.context, &fields, false)
+        fields
+    }
+
+    /// The descriptor of a memref of `rank` in address space `space`.
+    pub(crate) fn spaced_descriptor_ty(&self, rank: usize, space: u32) -> Type<'c> {
+        let fields = self.descriptor_fields(rank, space);
+        melior::dialect::llvm::r#type::r#struct(self.context, &fields, false)
     }
 
     fn generic_enum_type(
@@ -2873,12 +2983,8 @@ impl<'c> MeliorGenerator<'c> {
         name: &str,
         enum_def: &[(crate::symbol::Symbol, Option<Vec<syntax::Type>>)],
     ) -> Result<Type<'c>, LowerError> {
-        let payload_ty_str = self.enum_payload_slot_ty(name, enum_def, None)?;
-        Type::parse(
-            self.context,
-            &self.enum_struct_text(name, &payload_ty_str, self.null_variant(enum_def, None)),
-        )
-        .ok_or_else(|| LowerError::from("failed to parse Option enum layout".to_string()))
+        let slots = self.enum_payload_slot_ty(name, enum_def, None)?;
+        self.enum_struct_type(name, &slots, self.null_variant(enum_def, None))
     }
 
     /// The type arguments of a generic instance, joined into a name that is safe inside a
@@ -2927,26 +3033,14 @@ impl<'c> MeliorGenerator<'c> {
         if let Some(inner) = syntax::types::transfer_token_inner(ty) {
             return self.lower_type(inner);
         }
-        let ty_str = match ty {
-            syntax::Type::Tensor(el_ty, dims, top) => {
-                return self.lower_tensor_type(el_ty, dims, top);
-            }
-            syntax::Type::Scalar(el_ty) => {
-                let name = element_mlir(el_ty)?;
-                return Type::parse(self.context, name).ok_or_else(|| {
-                    LowerError::from(format!("failed to parse MLIR element type `{name}`"))
-                });
-            }
-            syntax::Type::Ref(inner, _mem) => {
-                return self.lower_type(inner);
-            }
-            syntax::Type::Verified(inner)
+        match ty {
+            syntax::Type::Tensor(el_ty, dims, top) => self.lower_tensor_type(el_ty, dims, top),
+            syntax::Type::Scalar(el_ty) => self.element_type(el_ty),
+            syntax::Type::Ref(inner, _)
+            | syntax::Type::Pinned(inner, _)
+            | syntax::Type::Verified(inner)
             | syntax::Type::Distinct(inner)
-            | syntax::Type::DisjointRanges(inner) => return self.lower_type(inner),
-            syntax::Type::Pinned(inner, _top) => {
-                let inner_ty_str = self.lower_type(inner)?.to_string();
-                inner_ty_str
-            }
+            | syntax::Type::DisjointRanges(inner) => self.lower_type(inner),
             syntax::Type::Borrow { inner, .. } | syntax::Type::Pointer(inner, _, _) => {
                 // A raw pointer's placement is a fact for the type checker, not for the C ABI:
                 // a C function takes one pointer type whatever memory it addresses, so the
@@ -2968,191 +3062,177 @@ impl<'c> MeliorGenerator<'c> {
                         | syntax::Type::Enum(..)
                         | syntax::Type::GenericInstance(..)
                 );
-                let inner_str = if is_pointer || nominal {
-                    String::new()
+                let pointee = if is_pointer || nominal {
+                    None
                 } else {
-                    self.lower_type_str(inner)?
+                    Some(self.lower_type(inner)?)
                 };
-                if inner_str.starts_with("memref<") && !is_pointer {
+                if let Some(tensor) = pointee.filter(|t| t.is_mem_ref()) {
                     // A borrowed tensor is the slot holding its descriptor, and every tensor
                     // this backend allocates is dynamically shaped. Naming the static shape
                     // here left the call site casting between two memref element types, which
                     // `memref.cast` cannot do (Vx#417).
-                    format!("memref<{}>", erase_memref_extents(&inner_str))
-                } else {
-                    // A space with no honest target mapping (an undeclared custom space, or one
-                    // whose declaration gives no `scope:`) is an error, not a silent fallback --
-                    // the old code answered "4", NVPTX read-only constant memory (#258).
-                    let addr_space = match mem {
-                        None => crate::arch::AddressSpace::Host,
-                        Some(m) => crate::arch::declared_address_space(m, self.memories.get(m))
-                            .ok_or_else(|| LowerError::from(unmappable_space_message(m)))?,
-                    };
-                    // Placement is erased into the C ABI, so no `arch:` is in hand here: `None`
-                    // means nothing was declared, not a target this compiler does not know.
-                    format!(
-                        "!llvm.ptr<{}>",
-                        crate::arch::address_space_for_arch(None, addr_space)
-                    )
+                    return Ok(
+                        MemRefType::new(memref_without_extents(tensor), &[], None, None).into(),
+                    );
                 }
+                // A space with no honest target mapping (an undeclared custom space, or one
+                // whose declaration gives no `scope:`) is an error, not a silent fallback --
+                // the old code answered "4", NVPTX read-only constant memory (#258).
+                let addr_space = match mem {
+                    None => crate::arch::AddressSpace::Host,
+                    Some(m) => crate::arch::declared_address_space(m, self.memories.get(m))
+                        .ok_or_else(|| LowerError::from(unmappable_space_message(m)))?,
+                };
+                // Placement is erased into the C ABI, so no `arch:` is in hand here: `None`
+                // means nothing was declared, not a target this compiler does not know.
+                let space = crate::arch::address_space_for_arch(None, addr_space);
+                Ok(melior::dialect::llvm::r#type::pointer(
+                    self.context,
+                    space as u32,
+                ))
             }
             syntax::Type::Struct(name, _) => {
+                syntax::types::assert_no_type_args_in_name(name);
                 if let Some(enum_def) = self.enums.get(name) {
-                    // Any instantiated generic enum, and whichever of its variants carries
-                    // the payload -- not a type called `Option` with a variant called `Some`.
-                    // A non-generic enum with a payload has the same `{tag, payload}` shape.
-                    if name.contains('<') || enum_has_payload(enum_def) {
+                    // An enum with a payload is a `{tag, payload}`. Any other enum is its tag.
+                    if enum_has_payload(enum_def) {
                         return self.generic_enum_type(name, enum_def);
                     }
                     return Ok(self.i32_ty);
                 }
                 if let Some(decl) = self.structs.get(name).cloned() {
-                    let mut field_types = Vec::new();
-                    for (_, ty) in &decl.fields {
-                        field_types.push(self.field_type_str(ty)?);
-                    }
-                    format!("!llvm.struct<\"{}\", ({})>", name, field_types.join(","))
+                    let fields = decl
+                        .fields
+                        .iter()
+                        .map(|(_, ty)| self.field_type(ty))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    self.named_struct(name, &fields)
                 } else if syntax::is_void_ty(ty) {
-                    "none".to_string()
-                } else if name.contains('<') {
-                    // A generic instance that was flattened to a bracketed nominal
-                    // name during monomorphization (e.g. "Vec<i32>", "Option<i32>")
-                    // — such names arise when a monomorphized value type is
-                    // stringified and re-stored as a plain `Struct`. Re-parse it
-                    // into a proper `GenericInstance` and lower that, which resolves
-                    // to the concrete monomorphized struct body.
-                    let mut lexer = crate::lexer::Lexer::new(name);
-                    let tokens = lexer.tokenize();
-                    let mut parser = crate::parser::Parser::new(&tokens, name);
-                    match parser.parse_type() {
-                        Ok(parsed @ syntax::Type::GenericInstance(..)) => {
-                            return self.lower_type(&parsed);
-                        }
-                        _ => format!("!llvm.struct<\"{}\">", name),
-                    }
+                    Ok(self.none_ty)
                 } else {
-                    format!("!llvm.struct<\"{}\">", name)
+                    Ok(self.struct_named(name))
                 }
             }
             syntax::Type::GenericInstance(base, args) => {
-                if let syntax::Type::Struct(name, _) = &**base {
-                    if let Some(decl) = self.structs.get(name).cloned() {
-                        let mut field_types = Vec::new();
-                        let mut mapping: std::collections::HashMap<
-                            crate::symbol::Symbol,
-                            syntax::Type,
-                        > = std::collections::HashMap::new();
-                        for (i, param) in decl.generics.iter().enumerate() {
-                            if i >= args.len() {
-                                return Err(LowerError::from(format!(
-                                    "generic type `{}` expects {} type argument(s), got {}",
-                                    name,
-                                    decl.generics.len(),
-                                    args.len()
-                                )));
-                            }
-                            mapping.insert(param.name().into(), args[i].clone());
-                        }
-                        for (_, ty) in &decl.fields {
-                            field_types.push(self.field_type_str(&ty.substitute(&mapping))?);
-                        }
-                        let args_str = self.type_args_name(args)?;
-                        format!(
-                            "!llvm.struct<\"{}_{}\", ({})>",
-                            name,
-                            args_str,
-                            field_types.join(", ")
-                        )
-                    } else if let Some(enum_def) = self.enums.get(name).cloned() {
-                        let ty_arg = args.first().ok_or_else(|| {
-                            LowerError::from(format!(
-                                "generic enum `{}` used with no type argument",
-                                name
-                            ))
-                        })?;
-                        // Every parameter the declaration names, paired with the argument
-                        // in the same position. Binding only a parameter literally called
-                        // `T` left `Pair<T, E>`'s second one generic, and the payload of
-                        // whichever variant carried it reached codegen unsubstituted.
-                        let mut mapping: std::collections::HashMap<
-                            crate::symbol::Symbol,
-                            syntax::Type,
-                        > = std::collections::HashMap::new();
-                        match self.enum_generics.get(name) {
-                            Some(params) if !params.is_empty() => {
-                                for (p, a) in params.iter().zip(args.iter()) {
-                                    mapping.insert(p.clone(), a.clone());
-                                }
-                            }
-                            // A declaration this generator never saw: the old guess is
-                            // still better than nothing for the common one-parameter enum.
-                            _ => {
-                                mapping.insert("T".into(), ty_arg.clone());
-                            }
-                        }
-                        let args_str = self.type_args_name(args)?;
-                        // `&T` and `*mut T` have the same name here, but only an `Option` of
-                        // the first has no tag. So an enum with no tag gets a name of its own.
-                        let null_variant = self.null_variant(&enum_def, Some(&mapping));
-                        let struct_name = match null_variant {
-                            Some(_) => format!("{name}_{args_str}_nonnull"),
-                            None => format!("{name}_{args_str}"),
-                        };
-                        let payload_ty_str =
-                            self.enum_payload_slot_ty(&struct_name, &enum_def, Some(&mapping))?;
-                        self.enum_struct_text(&struct_name, &payload_ty_str, null_variant)
-                    } else {
-                        return Err(LowerError::from(format!(
-                            "generic struct or enum `{}` not found during codegen",
-                            name
-                        )));
-                    }
-                } else {
+                let syntax::Type::Struct(name, _) = &**base else {
                     return Err(LowerError::from(
                         "internal: generic-instance base is not a struct".to_string(),
                     ));
+                };
+                if let Some(decl) = self.structs.get(name).cloned() {
+                    let mut mapping: std::collections::HashMap<
+                        crate::symbol::Symbol,
+                        syntax::Type,
+                    > = std::collections::HashMap::new();
+                    for (i, param) in decl.generics.iter().enumerate() {
+                        if i >= args.len() {
+                            return Err(LowerError::from(format!(
+                                "generic type `{}` expects {} type argument(s), got {}",
+                                name,
+                                decl.generics.len(),
+                                args.len()
+                            )));
+                        }
+                        mapping.insert(param.name().into(), args[i].clone());
+                    }
+                    let fields = decl
+                        .fields
+                        .iter()
+                        .map(|(_, ty)| self.field_type(&ty.substitute(&mapping)))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let args_str = self.type_args_name(args)?;
+                    self.named_struct(&format!("{name}_{args_str}"), &fields)
+                } else if let Some(enum_def) = self.enums.get(name).cloned() {
+                    let ty_arg = args.first().ok_or_else(|| {
+                        LowerError::from(format!(
+                            "generic enum `{}` used with no type argument",
+                            name
+                        ))
+                    })?;
+                    // Every parameter the declaration names, paired with the argument
+                    // in the same position. Binding only a parameter literally called
+                    // `T` left `Pair<T, E>`'s second one generic, and the payload of
+                    // whichever variant carried it reached codegen unsubstituted.
+                    let mut mapping: std::collections::HashMap<
+                        crate::symbol::Symbol,
+                        syntax::Type,
+                    > = std::collections::HashMap::new();
+                    match self.enum_generics.get(name) {
+                        Some(params) if !params.is_empty() => {
+                            for (p, a) in params.iter().zip(args.iter()) {
+                                mapping.insert(p.clone(), a.clone());
+                            }
+                        }
+                        // A declaration this generator never saw: the old guess is
+                        // still better than nothing for the common one-parameter enum.
+                        _ => {
+                            mapping.insert("T".into(), ty_arg.clone());
+                        }
+                    }
+                    let args_str = self.type_args_name(args)?;
+                    // `&T` and `*mut T` have the same name here, but only an `Option` of
+                    // the first has no tag. So an enum with no tag gets a name of its own.
+                    let null_variant = self.null_variant(&enum_def, Some(&mapping));
+                    let struct_name = match null_variant {
+                        Some(_) => format!("{name}_{args_str}_nonnull"),
+                        None => format!("{name}_{args_str}"),
+                    };
+                    let slots =
+                        self.enum_payload_slot_ty(&struct_name, &enum_def, Some(&mapping))?;
+                    self.enum_struct_type(&struct_name, &slots, null_variant)
+                } else {
+                    Err(LowerError::from(format!(
+                        "generic struct or enum `{}` not found during codegen",
+                        name
+                    )))
                 }
             }
-            syntax::Type::Generic(_, _) => {
-                return Err(LowerError::from(format!(
-                    "internal: generic type reached codegen (should have been monomorphized): {:?}",
-                    ty
-                )));
-            }
+            syntax::Type::Generic(_, _) => Err(LowerError::from(format!(
+                "internal: generic type reached codegen (should have been monomorphized): {:?}",
+                ty
+            ))),
             syntax::Type::Simd(el_ty, n) => {
-                format!("vector<{}x{}>", n, element_mlir(el_ty)?)
+                let element = self.element_type(el_ty)?;
+                let shape = [*n as i64];
+                Ok(unsafe {
+                    Type::from_raw(mlir_sys::mlirVectorTypeGet(
+                        1,
+                        shape.as_ptr(),
+                        element.to_raw(),
+                    ))
+                })
             }
             syntax::Type::Enum(name, _) => {
+                syntax::types::assert_no_type_args_in_name(name);
                 if let Some(enum_def) = self.enums.get(name) {
                     // As for a struct-spelled enum above.
-                    if name.contains('<') || enum_has_payload(enum_def) {
+                    if enum_has_payload(enum_def) {
                         return self.generic_enum_type(name, enum_def);
                     }
                 }
-                "i32".to_string()
+                Ok(self.i32_ty)
             }
-            syntax::Type::Function(..) => {
-                return Ok(self.ptr_ty);
-            }
-            syntax::Type::Closure(_, _) => {
-                return Ok(Type::parse(self.context, "!llvm.struct<(ptr, ptr)>").unwrap());
-            }
-            syntax::Type::Module(..) => "none".to_string(),
-            syntax::Type::Const(expr) => {
-                return Err(LowerError::from(format!(
-                    "cannot lower a const generic argument to an MLIR type: {:?}",
-                    expr
-                )));
-            }
-            syntax::Type::Unknown => "unknown".to_string(),
-        };
-
-        Type::parse(self.context, &ty_str).ok_or_else(|| {
-            LowerError::from(format!("failed to parse lowered MLIR type `{}`", ty_str))
-        })
+            syntax::Type::Function(..) => Ok(self.ptr_ty),
+            syntax::Type::Closure(_, _) => Ok(melior::dialect::llvm::r#type::r#struct(
+                self.context,
+                &[self.ptr_ty, self.ptr_ty],
+                false,
+            )),
+            syntax::Type::Module(..) => Ok(self.none_ty),
+            syntax::Type::Const(expr) => Err(LowerError::from(format!(
+                "cannot lower a const generic argument to an MLIR type: {:?}",
+                expr
+            ))),
+            syntax::Type::Unknown => Err(LowerError::from(
+                "internal: a value whose type the checker did not infer reached codegen"
+                    .to_string(),
+            )),
+        }
     }
 
-    pub(crate) fn lower_type_str(
+    /// A type argument as text, for the name of a generic struct: `type_args_name` joins these.
+    fn lower_type_str(
         &self,
         ty: &syntax::Type,
     ) -> Result<String, crate::codegen::lower::LowerError> {
@@ -3164,6 +3244,15 @@ impl<'c> MeliorGenerator<'c> {
                 return Ok(n.value.to_string());
             } else if let syntax::Expr::StringLiteral(s) = &**expr {
                 return Ok(s.value.to_string());
+            } else if let Some(value) = crate::syntax::types::const_value_text(expr) {
+                // `8 / 2` and `4` are one type, so they get one name.
+                return Ok(value);
+            } else if let Some(key) = crate::syntax::identity::const_key(expr) {
+                // Without the places in the source, so `N + 1` written twice is one name.
+                return Ok(key
+                    .chars()
+                    .map(|c| if c.is_alphanumeric() { c } else { '_' })
+                    .collect());
             } else {
                 return Ok(format!("{:?}", expr)
                     .replace(" ", "_")
@@ -3183,36 +3272,21 @@ impl<'c> MeliorGenerator<'c> {
         dims: &[syntax::Dim],
         top: &Option<syntax::Placement>,
     ) -> Result<Type<'c>, crate::codegen::lower::LowerError> {
-        let ty_str = element_mlir(el_ty)?;
+        let element = self.element_type(el_ty)?;
 
         // Rank is the list's length: `Tensor<f32, []>` is `memref<f32>`, and a `?` dimension
         // is a `?` in the memref, so a rank-1 dynamic tensor is `memref<?xf32>` and not the
         // rank 2 every run-time shape used to be assumed to have (Vx#404).
-        let mut shape_str = String::new();
-        if !dims.is_empty() {
-            for (i, dim) in dims.iter().enumerate() {
-                if let syntax::Dim::Static(syntax::Expr::Number(NumberExpr {
-                    written: _,
-                    value: n_str,
-                    ty: _,
-                    span: _,
-                })) = dim
-                {
-                    if let Ok(n) = n_str.parse::<f64>() {
-                        shape_str.push_str(&format!("{}", n as i64));
-                    }
-                } else {
-                    shape_str.push('?');
-                }
-                if i < dims.len() - 1 {
-                    shape_str.push('x');
-                }
-            }
-        }
-
-        if !shape_str.is_empty() && !shape_str.ends_with('x') {
-            shape_str.push('x');
-        }
+        let shape = dims
+            .iter()
+            .map(|dim| match dim {
+                syntax::Dim::Static(syntax::Expr::Number(NumberExpr { value, .. })) => value
+                    .parse::<f64>()
+                    .map(|n| n as i64)
+                    .map_err(|_| LowerError::from(format!("a tensor extent of {value}"))),
+                _ => Ok(i64::MIN),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
 
         // Address space follows the topology's default memory space (single source of truth
         // in `arch`), so on-`Topology` and in-`MemorySpace` values of one buffer agree. A
@@ -3232,7 +3306,7 @@ impl<'c> MeliorGenerator<'c> {
             }
         };
 
-        let memref_str = if addr_space != crate::arch::AddressSpace::Host {
+        let space = (addr_space != crate::arch::AddressSpace::Host).then(|| {
             // The target is the placement's topology: its declared `arch:` when it has one.
             // Only a declared topology can have one, so a built-in placement names no target
             // and keeps today's numbering.
@@ -3247,22 +3321,41 @@ impl<'c> MeliorGenerator<'c> {
                 },
                 None => None,
             };
-            format!(
-                "memref<{}{}, {}>",
-                shape_str,
-                ty_str,
-                crate::arch::address_space_for_arch(arch, addr_space)
-            )
-        } else {
-            format!("memref<{}{}>", shape_str, ty_str)
-        };
+            let number = crate::arch::address_space_for_arch(arch, addr_space);
+            melior::ir::attribute::IntegerAttribute::new(self.i64_ty, number.into()).into()
+        });
+        Ok(MemRefType::new(element, &shape, None, space).into())
+    }
 
-        Type::parse(self.context, &memref_str).ok_or_else(|| {
-            LowerError::from(format!(
-                "failed to parse lowered memref type `{}`",
-                memref_str
-            ))
-        })
+    /// The MLIR type of a tensor's element or of a number, such as `f32` or `i1`.
+    fn element_type(&self, el_ty: &ElementType) -> Result<Type<'c>, LowerError> {
+        Ok(scalar_type(self.context, element_scalar(el_ty)?))
+    }
+
+    /// The MLIR type of a tensor element that a transfer or a `raw::` primitive can move: an
+    /// integer of 8 to 64 bits, `f16`, `bf16`, `f32` or `f64`. `None` for any other element.
+    pub(crate) fn movable_element_type(&self, el_ty: &ElementType) -> Option<Type<'c>> {
+        let int = |bits| Some(melior::ir::r#type::IntegerType::new(self.context, bits).into());
+        match el_ty {
+            ElementType::F16 => Some(self.f16_ty),
+            ElementType::F32 => Some(self.f32_ty),
+            ElementType::F64 => Some(self.f64_ty),
+            ElementType::BF16 => Some(self.bf16_ty),
+            ElementType::I8 | ElementType::U8 => int(8),
+            ElementType::I16 | ElementType::U16 => int(16),
+            ElementType::I32 | ElementType::U32 => Some(self.i32_ty),
+            ElementType::I64 | ElementType::U64 | ElementType::USize => Some(self.i64_ty),
+            _ => None,
+        }
+    }
+
+    /// The type of a `const` table, `memref<64xf64>`.
+    pub(crate) fn table_type(
+        &self,
+        table: &crate::registry::ConstTable,
+    ) -> Result<Type<'c>, LowerError> {
+        let element = self.element_type(&table.elem)?;
+        Ok(MemRefType::new(element, &[table.len as i64], None, None).into())
     }
 
     pub fn infer_ast_type(&self, expr: &Expr) -> Option<syntax::Type> {
@@ -3332,11 +3425,16 @@ impl<'c> MeliorGenerator<'c> {
         match pattern {
             syntax::Pattern::Wildcard
             | syntax::Pattern::Literal(_)
-            | syntax::Pattern::EnumVariant(_, _, None) => {}
+            | syntax::Pattern::EnumVariant { payload: None, .. } => {}
             syntax::Pattern::Identifier(n) => {
                 locals.push((n.clone(), scrutinee.cloned()));
             }
-            syntax::Pattern::EnumVariant(en, vn, Some(pats)) => {
+            syntax::Pattern::EnumVariant {
+                enum_name: en,
+                type_args,
+                variant_name: vn,
+                payload: Some(pats),
+            } => {
                 for (position, pat) in pats.iter().enumerate() {
                     let syntax::Pattern::Identifier(n) = pat else {
                         push_unknown_pattern_ast(pat, locals);
@@ -3353,6 +3451,7 @@ impl<'c> MeliorGenerator<'c> {
                             crate::codegen::lower::expr::variant_payload_type(
                                 self,
                                 en,
+                                type_args.as_deref(),
                                 vn,
                                 position,
                                 Some(inner),
@@ -3365,7 +3464,12 @@ impl<'c> MeliorGenerator<'c> {
                             })
                         }
                         _ => crate::codegen::lower::expr::variant_payload_type(
-                            self, en, vn, position, scrutinee,
+                            self,
+                            en,
+                            type_args.as_deref(),
+                            vn,
+                            position,
+                            scrutinee,
                         ),
                     };
                     locals.push((n.clone(), ty));
@@ -3479,8 +3583,9 @@ impl<'c> MeliorGenerator<'c> {
                 is_mut: b.is_mut,
                 region_id: syntax::REGION_UNSET as usize,
             }),
-            // A generic struct's literal does not spell its type arguments, so only a plain
-            // struct is known from the literal alone.
+            // Only a literal of a struct with no type parameters has a type here. With
+            // `s.ty()` for a generic one, a `let` of a tuple such as `(out, 1)` would keep
+            // its parts in memory.
             Expr::StructInit(s) => self
                 .structs
                 .get(&s.name)
@@ -3489,7 +3594,7 @@ impl<'c> MeliorGenerator<'c> {
             // A variant has the type the checker gives it. Without this, a `match &h` on an
             // unannotated `let h = Holder::Full(..)` could not find the enum behind `&h`.
             Expr::EnumVariant(e) => {
-                let base = e.enum_name.split('<').next()?;
+                let base = e.enum_name.as_ref();
                 if !self.enums.contains_key(base) {
                     return None;
                 }
@@ -3825,16 +3930,6 @@ fn unmappable_space_message(mem: &syntax::MemorySpace) -> String {
     )
 }
 
-/// The LLVM struct a memref of `rank` lowers to: allocated and aligned pointers, offset, sizes
-/// and strides.
-pub(crate) fn tensor_descriptor_str(rank: usize) -> String {
-    if rank == 0 {
-        "!llvm.struct<(ptr, ptr, i64)>".to_string()
-    } else {
-        format!("!llvm.struct<(ptr, ptr, i64, array<{rank} x i64>, array<{rank} x i64>)>")
-    }
-}
-
 /// The rank of a tensor a struct field holds as a descriptor, or `None` for any other type. A
 /// reference to a tensor is held as the descriptor too, as on the flat code generator: a pointer
 /// to the cell that holds the descriptor would dangle after the function that made the cell
@@ -3855,10 +3950,27 @@ pub(crate) fn tensor_field_rank(ty: &syntax::Type) -> Option<usize> {
     }
 }
 
-/// The MLIR name of an element type, with an error for the ones codegen cannot lower.
-fn element_mlir(el_ty: &ElementType) -> Result<&'static str, LowerError> {
-    if let Some(name) = crate::mlir_ty::mlir_scalar(el_ty) {
-        return Ok(name);
+/// The tensor a payload holds, through the wrappers a payload may name. A `&Tensor` is the
+/// descriptor of the tensor it borrows, as a struct field is, so a match arm reads its
+/// binding back as the tensor itself, not as the cell a borrow of it is.
+pub(crate) fn tensor_payload_of(ty: &syntax::Type) -> Option<&syntax::Type> {
+    match ty {
+        syntax::Type::Tensor(..) => Some(ty),
+        syntax::Type::Pinned(inner, _)
+        | syntax::Type::Verified(inner)
+        | syntax::Type::Distinct(inner)
+        | syntax::Type::DisjointRanges(inner) => tensor_payload_of(inner),
+        syntax::Type::Borrow { inner, .. } if matches!(**inner, syntax::Type::Tensor(..)) => {
+            tensor_payload_of(inner)
+        }
+        _ => None,
+    }
+}
+
+/// The MLIR scalar type of an element type, with an error for the ones codegen cannot lower.
+fn element_scalar(el_ty: &ElementType) -> Result<ScalarTy, LowerError> {
+    if let Some(scalar) = ScalarTy::of(el_ty) {
+        return Ok(scalar);
     }
     Err(LowerError::from(match el_ty {
         ElementType::Generic(_) => "internal: generic element type reached codegen \
@@ -3868,6 +3980,21 @@ fn element_mlir(el_ty: &ElementType) -> Result<&'static str, LowerError> {
               their codegen is not implemented"
             .to_string(),
     }))
+}
+
+/// The MLIR type of a scalar.
+fn scalar_type(context: &Context, scalar: ScalarTy) -> Type<'_> {
+    match scalar {
+        ScalarTy::Int(bits) => melior::ir::r#type::IntegerType::new(context, bits).into(),
+        ScalarTy::F16 => Type::float16(context),
+        ScalarTy::BF16 => Type::bfloat16(context),
+        ScalarTy::F32 => Type::float32(context),
+        ScalarTy::F64 => Type::float64(context),
+        ScalarTy::F8E4M3FN => Type::float8_e4m3fn(context),
+        ScalarTy::F8E5M2 => Type::float8_e5m2(context),
+        ScalarTy::F4E2M1FN => Type::float4_e2m1fn(context),
+        ScalarTy::F8E8M0FNU => Type::float8_e8m0fnu(context),
+    }
 }
 
 /// Whether some variant of the enum carries a payload, so its values need room for it.
@@ -3949,6 +4076,20 @@ pub(crate) fn gets_device_pointer<'a>(params: impl IntoIterator<Item = &'a synta
     })
 }
 
+/// The mark of a parameter or a result of type `ty` of a C function. On x86-64, the C ABI widens a
+/// number narrower than 32 bits to 32 bits: a `u8`, `u16` or `bool` with zeros, and an `i8` or
+/// `i16` with its sign bit. clang marks such a number `zeroext` or `signext`, and a C function
+/// that clang builds reads all 32 bits. `vx-c-abi` removes the marks on a target whose C ABI does
+/// not widen.
+pub(crate) fn c_widening(ty: &syntax::Type) -> Option<&'static str> {
+    use syntax::ElementType::{Bool, I16, I8, U16, U8};
+    match ty {
+        syntax::Type::Scalar(U8 | U16 | Bool) => Some("llvm.zeroext"),
+        syntax::Type::Scalar(I8 | I16) => Some("llvm.signext"),
+        _ => None,
+    }
+}
+
 /// Whether an address space is on-chip scratch: shared memory or per-thread memory.
 pub(crate) fn on_chip(space: Option<crate::arch::AddressSpace>) -> bool {
     matches!(
@@ -3959,25 +4100,113 @@ pub(crate) fn on_chip(space: Option<crate::arch::AddressSpace>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::llvm_type_size_align;
+    use super::{
+        cell_of, has_default_layout, memref_without_extents, returns_through_slot, scalar_type,
+        strided_layout, MeliorGenerator, ScalarTy,
+    };
+    use melior::dialect::llvm::r#type::r#struct;
+    use melior::ir::attribute::IntegerAttribute;
+    use melior::ir::r#type::{IntegerType, MemRefType};
+    use melior::ir::Type;
+
+    fn context() -> melior::Context {
+        let registry = melior::dialect::DialectRegistry::new();
+        melior::utility::register_all_dialects(&registry);
+        let context = melior::Context::new();
+        context.append_dialect_registry(&registry);
+        context.load_all_available_dialects();
+        context
+    }
+
+    /// Each scalar type that the generator builds is the type that MLIR reads from its spelling.
+    #[test]
+    fn a_built_scalar_type_is_the_type_its_spelling_names() {
+        let context = context();
+        let ints = [1, 4, 8, 16, 32, 64, 128, 256].map(ScalarTy::Int);
+        let floats = [
+            ScalarTy::F16,
+            ScalarTy::BF16,
+            ScalarTy::F32,
+            ScalarTy::F64,
+            ScalarTy::F8E4M3FN,
+            ScalarTy::F8E5M2,
+            ScalarTy::F4E2M1FN,
+            ScalarTy::F8E8M0FNU,
+        ];
+        for scalar in ints.into_iter().chain(floats) {
+            let parsed = Type::parse(&context, scalar.spelling()).unwrap();
+            assert_eq!(scalar_type(&context, scalar), parsed, "{scalar:?}");
+        }
+    }
+
+    /// `memref<4xf32>` has the default layout. `memref<4xf32, strided<[1]>>` has a layout of its
+    /// own, although that layout leaves each index as it is.
+    #[test]
+    fn a_strided_layout_is_not_the_default_layout() {
+        let context = context();
+        let f32_ty = Type::float32(&context);
+        let plain: Type = MemRefType::new(f32_ty, &[4], None, None).into();
+        let layout = strided_layout(&context, 0, &[1]);
+        let strided: Type = MemRefType::new(f32_ty, &[4], Some(layout), None).into();
+        assert!(has_default_layout(plain));
+        assert!(!has_default_layout(strided));
+    }
+
+    /// A memref with the default layout loses its extents. A memref with a layout of its own
+    /// keeps them.
+    #[test]
+    fn only_a_memref_with_the_default_layout_loses_its_extents() {
+        let context = context();
+        let f32_ty = Type::float32(&context);
+        let plain: Type = MemRefType::new(f32_ty, &[4], None, None).into();
+        let unknown: Type = MemRefType::new(f32_ty, &[i64::MIN], None, None).into();
+        let layout = strided_layout(&context, 0, &[1]);
+        let strided: Type = MemRefType::new(f32_ty, &[4], Some(layout), None).into();
+        assert_eq!(memref_without_extents(plain), unknown);
+        assert_eq!(memref_without_extents(strided), strided);
+    }
+
+    /// A function returns a tensor through a buffer that the caller makes only when the caller
+    /// knows the size of the tensor and can put the buffer in its own memory.
+    #[test]
+    fn only_a_tensor_with_known_extents_returns_through_a_slot() {
+        let context = context();
+        let f32_ty = Type::float32(&context);
+        let space = IntegerAttribute::new(IntegerType::new(&context, 64).into(), 1).into();
+        let known: Type = MemRefType::new(f32_ty, &[4], None, None).into();
+        let unknown: Type = MemRefType::new(f32_ty, &[i64::MIN], None, None).into();
+        let spaced: Type = MemRefType::new(f32_ty, &[4], None, Some(space)).into();
+        let layout = strided_layout(&context, 0, &[1]);
+        let strided: Type = MemRefType::new(f32_ty, &[4], Some(layout), None).into();
+        assert!(returns_through_slot(known));
+        assert!(!returns_through_slot(unknown));
+        assert!(!returns_through_slot(spaced));
+        assert!(!returns_through_slot(strided));
+        assert!(!returns_through_slot(cell_of(known)));
+        assert!(!returns_through_slot(f32_ty));
+    }
 
     /// An enum whose variants carry one kind of payload lowers to a tag and that payload. The tag
     /// is padded to the alignment of the payload.
     #[test]
     fn a_tag_and_one_payload_take_the_size_of_both() {
-        assert_eq!(
-            llvm_type_size_align("!llvm.struct<(i32, i64)>"),
-            Some((16, 8))
-        );
+        let context = context();
+        let gen = MeliorGenerator::new(&context, String::new());
+        let ty = r#struct(&context, &[gen.i32_ty, gen.i64_ty], false);
+        assert_eq!(gen.llvm_type_size_align(ty), Some((16, 8)));
     }
 
     /// An enum whose variants carry different kinds of payload lowers to a tag and a slot of
     /// bytes, written as an array of its most strictly aligned unit.
     #[test]
     fn a_tag_and_a_byte_slot_take_the_size_of_both() {
-        assert_eq!(
-            llvm_type_size_align("!llvm.struct<(i32, array<2 x i64>)>"),
-            Some((24, 8))
+        let context = context();
+        let gen = MeliorGenerator::new(&context, String::new());
+        let ty = r#struct(
+            &context,
+            &[gen.i32_ty, gen.llvm_array(gen.i64_ty, 2)],
+            false,
         );
+        assert_eq!(gen.llvm_type_size_align(ty), Some((24, 8)));
     }
 }
