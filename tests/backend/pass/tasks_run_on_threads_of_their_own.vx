@@ -6,7 +6,9 @@
 //
 //===----------------------------------------------------------------------===//
 // Each task runs on an OS thread of its own. `pthread_self` gives a task a thread that is not
-// the thread of `main`, and two tasks of one block get two threads.
+// the thread of `main`, and two tasks of one block get two threads. A thread whose task ended can
+// run the next task. So each of the two tasks waits until the other task starts, and the two
+// tasks run at the same time.
 //
 // A task copies `i` at its `spawn`, so each task prints the `i` of its own pass, although the
 // loop gives `i` a new value before the task reads it. The tasks run at the same time, so their
@@ -25,12 +27,25 @@
 // CHECK-DAG: {{^}}copy 6{{$}}
 // CHECK-DAG: {{^}}copy 7{{$}}
 
+import core::sync::atomic;
+import std::time;
+
 extern "C" {
   fn pthread_self() -> u64;
 }
 
 fn thread() -> u64 {
   return unsafe { pthread_self() };
+}
+
+// Waits until both tasks started, then gives the thread. After 10 seconds it stops waiting, so a
+// runtime that runs both tasks on one thread fails the second CHECK and does not hang.
+fn thread_after_the_other_task_starts(started : &AtomicI32) -> u64 {
+  started.fetch_add(1, AtomicOrdering::SeqCst);
+  let start = Instant::now();
+  while started.load(AtomicOrdering::SeqCst) < 2 && start.elapsed().as_secs() < 10 {
+  }
+  return thread();
 }
 
 fn main() -> i32 {
@@ -44,12 +59,13 @@ fn main() -> i32 {
   if other != me {
     println!("the task runs on another thread");
   }
+  let started = AtomicI32::new(0);
   let different = tasks {
     let x = spawn {
-      thread()
+      thread_after_the_other_task_starts(&started)
     };
     let y = spawn {
-      thread()
+      thread_after_the_other_task_starts(&started)
     };
     x.join() != y.join()
   };
