@@ -890,14 +890,20 @@ fn link_program(
         )?);
 
         // With the CUDA plugin, a program's own `extern` block may call cuBLAS or the CUDA
-        // runtime directly, passing device pointers it took with `as_ptr()`. The plugin links
-        // those libraries for itself, but the linker does not let an executable resolve its
-        // symbols through a library's dependencies, so they are named here as well.
+        // runtime directly, passing device pointers it took with `as_ptr()`. So the link names
+        // those libraries. `--as-needed` keeps them only for a program that calls them: the
+        // plugin itself opens the CUDA runtime of CUDA 13 or 12 with dlopen, so any other
+        // program runs on a machine with either version.
         if let Some(cuda_libdir) = option_env!("VX_CUDA_LIBDIR") {
             if lib_npu.contains("vx_cuda_dispatch") && !cuda_libdir.is_empty() {
                 clang_cmd.arg(format!("-L{cuda_libdir}"));
                 clang_cmd.arg(format!("-Wl,-rpath,{cuda_libdir}"));
-                clang_cmd.args(["-lcublas", "-lcudart"]);
+                clang_cmd.args([
+                    "-Wl,--as-needed",
+                    "-lcublas",
+                    "-lcudart",
+                    "-Wl,--no-as-needed",
+                ]);
             }
         }
     }

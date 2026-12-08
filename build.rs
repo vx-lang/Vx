@@ -635,9 +635,10 @@ fn main() {
             clang_shared_cmd.arg(format!("-I{}/include", root.display()));
             clang_shared_cmd.arg(format!("-L{}", libdir.display()));
             clang_shared_cmd.arg(format!("-Wl,-rpath,{}", libdir.display()));
-            // No `-lcuda`: the driver API comes from libcuda.so.1 through dlopen,
-            // because only a driver installs that library.
-            clang_shared_cmd.args(["-lcudart", "-lcublas", "-ldl"]);
+            // No `-lcuda`, `-lcudart` or `-lcublas`: the plugin opens these libraries with
+            // dlopen. Only a driver installs libcuda.so.1, and the runtime and cuBLAS can be
+            // those of CUDA 12 or of CUDA 13 (runtime/cuda_dispatch.cpp).
+            clang_shared_cmd.args(["-ldl"]);
         }
 
         let status = clang_shared_cmd

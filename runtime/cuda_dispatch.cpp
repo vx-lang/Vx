@@ -85,6 +85,212 @@
 #include <cuda_runtime.h>
 #include <dlfcn.h>
 
+// The CUDA runtime and cuBLAS come through dlopen, as the driver API does
+// below. A link would name the libraries of one CUDA version, such as
+// `libcudart.so.12`, and the plugin would not load on a machine that has only
+// CUDA 13. So this file defines each function of the two libraries that it
+// calls, with the name and type of the header, and each one calls the real
+// function in the library. The libraries are the pair of CUDA 13, else the pair
+// of CUDA 12.
+namespace {
+
+/// The CUDA runtime and cuBLAS of one CUDA version. Both are null when no
+/// version loads.
+struct CudaLibraries {
+  void *runtime = nullptr;
+  void *blas = nullptr;
+};
+
+const CudaLibraries &cuda_libraries() {
+  static const CudaLibraries libraries = [] {
+    for (const char *version : {"13", "12"}) {
+      std::string runtime = std::string("libcudart.so.") + version;
+      std::string blas = std::string("libcublas.so.") + version;
+      void *r = dlopen(runtime.c_str(), RTLD_NOW | RTLD_LOCAL);
+      if (!r)
+        continue;
+      if (void *b = dlopen(blas.c_str(), RTLD_NOW | RTLD_LOCAL))
+        return CudaLibraries{r, b};
+      dlclose(r);
+    }
+    return CudaLibraries{};
+  }();
+  return libraries;
+}
+
+/// The function `name` of cuBLAS, or of the CUDA runtime when `blas` is false.
+/// Call it only when the libraries loaded. A library of the right version has
+/// each function, so a missing one stops the program.
+void *cuda_function(bool blas, const char *name) {
+  void *library = blas ? cuda_libraries().blas : cuda_libraries().runtime;
+  void *function = library ? dlsym(library, name) : nullptr;
+  if (!function) {
+    fprintf(stderr, "[Vx CUDA] FATAL: the %s has no %s\n",
+            blas ? "cuBLAS library" : "CUDA runtime", name);
+    abort();
+  }
+  return function;
+}
+
+} // namespace
+
+#define VX_CUDA_HIDDEN __attribute__((visibility("hidden")))
+#define VX_CUDA_STRING(x) #x
+#define VX_CUDA_NAME(x) VX_CUDA_STRING(x)
+// A function of cuBLAS (`blas` true) or of the CUDA runtime. A name can be a
+// macro of the headers, as `cublasSgemm` is for `cublasSgemm_v2`. The
+// definition and the lookup both use the name that the macro gives. The plugin
+// does not export these functions, so a program that calls cuBLAS or the CUDA
+// runtime itself gets the real ones.
+//
+// With no CUDA runtime, the machine has no device, so each function gives the
+// error `missing`, as a runtime that finds no GPU does. The plugin then runs
+// kernels on the host.
+#define VX_CUDA_FUNCTION(blas, result, missing, name, params, args)            \
+  extern "C" VX_CUDA_HIDDEN result name params {                               \
+    if (!cuda_libraries().runtime)                                             \
+      return missing;                                                          \
+    static const auto real = reinterpret_cast<result(*) params>(               \
+        cuda_function(blas, VX_CUDA_NAME(name)));                              \
+    return real args;                                                          \
+  }
+#define VX_CUDART(result, name, params, args)                                  \
+  VX_CUDA_FUNCTION(false, result, cudaErrorNoDevice, name, params, args)
+#define VX_CUBLAS(name, params, args)                                          \
+  VX_CUDA_FUNCTION(true, cublasStatus_t, CUBLAS_STATUS_NOT_INITIALIZED, name,  \
+                   params, args)
+
+extern "C" VX_CUDA_HIDDEN cudaError_t cudaGetDeviceCount(int *count) {
+  if (!cuda_libraries().runtime) {
+    *count = 0;
+    return cudaErrorNoDevice;
+  }
+  static const auto real = reinterpret_cast<cudaError_t (*)(int *)>(
+      cuda_function(false, "cudaGetDeviceCount"));
+  return real(count);
+}
+extern "C" VX_CUDA_HIDDEN const char *cudaGetErrorString(cudaError_t error) {
+  if (!cuda_libraries().runtime)
+    return "no CUDA runtime: found neither libcudart.so.13 with "
+           "libcublas.so.13, nor libcudart.so.12 with libcublas.so.12";
+  static const auto real = reinterpret_cast<const char *(*)(cudaError_t)>(
+      cuda_function(false, "cudaGetErrorString"));
+  return real(error);
+}
+
+VX_CUDART(cudaError_t, cudaDeviceGetAttribute,
+          (int *value, enum cudaDeviceAttr attr, int device),
+          (value, attr, device))
+VX_CUDART(cudaError_t, cudaDeviceReset, (void), ())
+VX_CUDART(cudaError_t, cudaDeviceSynchronize, (void), ())
+VX_CUDART(cudaError_t, cudaEventCreate, (cudaEvent_t * event), (event))
+VX_CUDART(cudaError_t, cudaEventCreateWithFlags,
+          (cudaEvent_t * event, unsigned int flags), (event, flags))
+VX_CUDART(cudaError_t, cudaEventDestroy, (cudaEvent_t event), (event))
+VX_CUDART(cudaError_t, cudaEventElapsedTime,
+          (float *ms, cudaEvent_t start, cudaEvent_t end), (ms, start, end))
+VX_CUDART(cudaError_t, cudaEventQuery, (cudaEvent_t event), (event))
+VX_CUDART(cudaError_t, cudaEventRecord,
+          (cudaEvent_t event, cudaStream_t stream), (event, stream))
+VX_CUDART(cudaError_t, cudaEventSynchronize, (cudaEvent_t event), (event))
+VX_CUDART(cudaError_t, cudaFree, (void *devPtr), (devPtr))
+VX_CUDART(cudaError_t, cudaFreeAsync, (void *devPtr, cudaStream_t hStream),
+          (devPtr, hStream))
+VX_CUDART(cudaError_t, cudaFreeHost, (void *ptr), (ptr))
+VX_CUDART(cudaError_t, cudaGetDevice, (int *device), (device))
+VX_CUDART(cudaError_t, cudaGetLastError, (void), ())
+VX_CUDART(cudaError_t, cudaHostAlloc,
+          (void **pHost, size_t size, unsigned int flags), (pHost, size, flags))
+VX_CUDART(cudaError_t, cudaIpcCloseMemHandle, (void *devPtr), (devPtr))
+VX_CUDART(cudaError_t, cudaIpcGetMemHandle,
+          (cudaIpcMemHandle_t * handle, void *devPtr), (handle, devPtr))
+VX_CUDART(cudaError_t, cudaIpcOpenMemHandle,
+          (void **devPtr, cudaIpcMemHandle_t handle, unsigned int flags),
+          (devPtr, handle, flags))
+VX_CUDART(cudaError_t, cudaLaunchHostFunc,
+          (cudaStream_t stream, cudaHostFn_t fn, void *userData),
+          (stream, fn, userData))
+VX_CUDART(cudaError_t, cudaMalloc, (void **devPtr, size_t size), (devPtr, size))
+VX_CUDART(cudaError_t, cudaMallocAsync,
+          (void **devPtr, size_t size, cudaStream_t hStream),
+          (devPtr, size, hStream))
+VX_CUDART(cudaError_t, cudaMemcpy,
+          (void *dst, const void *src, size_t count, enum cudaMemcpyKind kind),
+          (dst, src, count, kind))
+VX_CUDART(cudaError_t, cudaMemcpy2D,
+          (void *dst, size_t dpitch, const void *src, size_t spitch,
+           size_t width, size_t height, enum cudaMemcpyKind kind),
+          (dst, dpitch, src, spitch, width, height, kind))
+VX_CUDART(cudaError_t, cudaMemcpy2DAsync,
+          (void *dst, size_t dpitch, const void *src, size_t spitch,
+           size_t width, size_t height, enum cudaMemcpyKind kind,
+           cudaStream_t stream),
+          (dst, dpitch, src, spitch, width, height, kind, stream))
+VX_CUDART(cudaError_t, cudaMemcpyAsync,
+          (void *dst, const void *src, size_t count, enum cudaMemcpyKind kind,
+           cudaStream_t stream),
+          (dst, src, count, kind, stream))
+VX_CUDART(cudaError_t, cudaMemcpyPeer,
+          (void *dst, int dstDevice, const void *src, int srcDevice,
+           size_t count),
+          (dst, dstDevice, src, srcDevice, count))
+VX_CUDART(cudaError_t, cudaMemcpyPeerAsync,
+          (void *dst, int dstDevice, const void *src, int srcDevice,
+           size_t count, cudaStream_t stream),
+          (dst, dstDevice, src, srcDevice, count, stream))
+VX_CUDART(cudaError_t, cudaMemset, (void *devPtr, int value, size_t count),
+          (devPtr, value, count))
+VX_CUDART(cudaError_t, cudaPointerGetAttributes,
+          (struct cudaPointerAttributes * attributes, const void *ptr),
+          (attributes, ptr))
+VX_CUDART(cudaError_t, cudaSetDevice, (int device), (device))
+VX_CUDART(cudaError_t, cudaStreamCreateWithFlags,
+          (cudaStream_t * pStream, unsigned int flags), (pStream, flags))
+VX_CUDART(cudaError_t, cudaStreamIsCapturing,
+          (cudaStream_t stream, enum cudaStreamCaptureStatus *pCaptureStatus),
+          (stream, pCaptureStatus))
+VX_CUDART(cudaError_t, cudaStreamSynchronize, (cudaStream_t stream), (stream))
+VX_CUDART(cudaError_t, cudaStreamWaitEvent,
+          (cudaStream_t stream, cudaEvent_t event, unsigned int flags),
+          (stream, event, flags))
+
+VX_CUBLAS(cublasCreate, (cublasHandle_t * handle), (handle))
+VX_CUBLAS(cublasSetStream, (cublasHandle_t handle, cudaStream_t streamId),
+          (handle, streamId))
+VX_CUBLAS(cublasSetWorkspace,
+          (cublasHandle_t handle, void *workspace, size_t workspaceSizeInBytes),
+          (handle, workspace, workspaceSizeInBytes))
+VX_CUBLAS(cublasSetMathMode, (cublasHandle_t handle, cublasMath_t mode),
+          (handle, mode))
+VX_CUBLAS(cublasSgemv,
+          (cublasHandle_t handle, cublasOperation_t trans, int m, int n,
+           const float *alpha, const float *A, int lda, const float *x,
+           int incx, const float *beta, float *y, int incy),
+          (handle, trans, m, n, alpha, A, lda, x, incx, beta, y, incy))
+VX_CUBLAS(cublasSgemm,
+          (cublasHandle_t handle, cublasOperation_t transa,
+           cublasOperation_t transb, int m, int n, int k, const float *alpha,
+           const float *A, int lda, const float *B, int ldb, const float *beta,
+           float *C, int ldc),
+          (handle, transa, transb, m, n, k, alpha, A, lda, B, ldb, beta, C,
+           ldc))
+VX_CUBLAS(cublasDgemm,
+          (cublasHandle_t handle, cublasOperation_t transa,
+           cublasOperation_t transb, int m, int n, int k, const double *alpha,
+           const double *A, int lda, const double *B, int ldb,
+           const double *beta, double *C, int ldc),
+          (handle, transa, transb, m, n, k, alpha, A, lda, B, ldb, beta, C,
+           ldc))
+VX_CUBLAS(cublasGemmEx,
+          (cublasHandle_t handle, cublasOperation_t transa,
+           cublasOperation_t transb, int m, int n, int k, const void *alpha,
+           const void *A, cudaDataType Atype, int lda, const void *B,
+           cudaDataType Btype, int ldb, const void *beta, void *C,
+           cudaDataType Ctype, int ldc, cublasComputeType_t computeType,
+           cublasGemmAlgo_t algo),
+          (handle, transa, transb, m, n, k, alpha, A, Atype, lda, B, Btype, ldb,
+           beta, C, Ctype, ldc, computeType, algo))
+
 namespace {
 
 // Diagnostics are opt-in: the backend test harness compares a program's stdout
