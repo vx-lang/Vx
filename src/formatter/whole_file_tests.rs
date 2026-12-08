@@ -609,3 +609,69 @@ fn a_short_unsafe_block_is_measured_from_the_start_of_its_line() {
     assert!(result.warnings.is_empty(), "{:?}", result.warnings);
     assert_eq!(result.text, input);
 }
+
+/// Formats `input` and checks that a second run changes nothing.
+fn formatted_twice(input: &str) -> String {
+    let result = checked(input, 100);
+    assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+    let repeated = checked(&result.text, 100);
+    assert!(repeated.warnings.is_empty(), "{:?}", repeated.warnings);
+    assert_eq!(repeated.text, result.text);
+    result.text
+}
+
+#[test]
+fn the_lines_inside_a_call_get_one_more_level() {
+    let input = "fn main() -> i32 {\nlet x = add(\n1, 2\n);\nlet y = add(x,\n3);\nreturn y;\n}";
+    assert_eq!(
+        formatted_twice(input),
+        "fn main() -> i32 {\n  let x = add(\n    1, 2\n  );\n  let y = add(x,\n    3);\n  return y;\n}"
+    );
+}
+
+#[test]
+fn a_line_that_opens_two_calls_adds_one_level() {
+    let input = "fn main() -> i32 {\npoints.push(point(\n1.0, 2.0\n));\nreturn 0;\n}";
+    assert_eq!(
+        formatted_twice(input),
+        "fn main() -> i32 {\n  points.push(point(\n    1.0, 2.0\n  ));\n  return 0;\n}"
+    );
+}
+
+#[test]
+fn a_line_after_an_inner_call_ends_is_inside_the_outer_call() {
+    let input = "fn main() -> i32 {\nlet y = add(add(1,\n2),\n3);\nreturn y;\n}";
+    assert_eq!(
+        formatted_twice(input),
+        "fn main() -> i32 {\n  let y = add(add(1,\n    2),\n    3);\n  return y;\n}"
+    );
+}
+
+#[test]
+fn a_line_break_in_a_struct_field_does_not_indent_the_call_around_the_struct() {
+    // The value of a field is formatted on its own, at the level of the field. Its line break
+    // must not give the `(` of `push` a level.
+    let input =
+        "fn main() -> i32 {\npoints.push(Point {\nx: 1.0 +\n2.0,\ny: 2.0,\n});\nreturn 0;\n}";
+    assert_eq!(
+        formatted_twice(input),
+        "fn main() -> i32 {\n  points.push(Point {\n    x: 1.0 +\n    2.0,\n    y: 2.0,\n  });\n  return 0;\n}"
+    );
+}
+
+#[test]
+fn a_call_in_code_with_formatting_off_still_counts_for_indentation() {
+    let input = "fn main() -> i32 {\n// vx-format-begin: OFF\nlet x = add(\n// vx-format-end: OFF\n1, 2);\nreturn x;\n}";
+    assert_eq!(
+        formatted_twice(input),
+        "fn main() -> i32 {\n// vx-format-begin: OFF\nlet x = add(\n    // vx-format-end: OFF\n    1, 2);\n  return x;\n}"
+    );
+}
+
+#[test]
+fn a_short_unsafe_block_inside_a_call_is_measured_at_the_level_of_its_line() {
+    // A short block goes on one line when the line fits in 80 columns with 2 to spare. On one
+    // line at this level, `1, unsafe { ... }` ends at column 79. One level less, it ends at 77.
+    let input = "fn main() -> i32 {\n  let x = add(\n    1, unsafe {\n      a_value_whose_long_name_fills_the_line_if_the_block_collapses\n    }\n  );\n  return x;\n}";
+    assert_eq!(formatted_twice(input), input);
+}
