@@ -1358,17 +1358,22 @@ impl<'a> TypeChecker<'a> {
     /// Overwrite each prover fact that names `name`, as `neutralize_facts_mentioning` does, but
     /// keep the pointer facts.
     pub(crate) fn forget_value_facts_about(&mut self, name: &str) {
-        self.forget_value_facts(|fact| fact.mentions(name));
+        let mut ended = None;
+        self.consteval.constraints.rewrite_naming(name, |fact| {
+            let ended = ended.get_or_insert_with(|| Fact::new(no_fact()));
+            fact.mentions(name).then(|| ended.clone())
+        });
     }
 
-    /// Overwrite each prover fact for which `ends` is true with `0 == 0`.
-    pub(crate) fn forget_value_facts(&mut self, ends: impl Fn(&Fact) -> bool) {
+    /// Overwrite each prover fact that names a variable for which `is_one` is true with `0 == 0`.
+    pub(crate) fn forget_value_facts_naming_any(&mut self, is_one: impl Fn(&str) -> bool) {
         let mut ended = None;
-        for c in self.consteval.constraints.iter_mut() {
-            if ends(c) {
-                *c = ended.get_or_insert_with(|| Fact::new(no_fact())).clone();
-            }
-        }
+        self.consteval
+            .constraints
+            .rewrite_naming_any(&is_one, |fact| {
+                let ended = ended.get_or_insert_with(|| Fact::new(no_fact()));
+                fact.mentions_any(&is_one).then(|| ended.clone())
+            });
     }
 
     /// Before an assignment to the integer variable `place`: gives the old value a new name,
@@ -1396,14 +1401,16 @@ impl<'a> TypeChecker<'a> {
         let names = std::collections::HashMap::from([(id.name.clone(), old)]);
         // Only a fact that names `x` changes, so a long run of assignments does not copy every
         // fact at each one.
-        for c in self.consteval.constraints.iter_mut() {
-            if c.mentions(x) {
-                *c = Fact::new(crate::hir::prover::substitute_names(c, &names));
-                if c.mentions(x) {
-                    *c = Fact::new(no_fact());
-                }
+        self.consteval.constraints.rewrite_naming(x, |c| {
+            if !c.mentions(x) {
+                return None;
             }
-        }
+            let renamed = Fact::new(crate::hir::prover::substitute_names(c, &names));
+            Some(match renamed.mentions(x) {
+                true => Fact::new(no_fact()),
+                false => renamed,
+            })
+        });
         Some(names)
     }
 
@@ -1430,14 +1437,16 @@ impl<'a> TypeChecker<'a> {
             return None;
         }
         let old = self.old_values.new_name(int, place);
-        for c in self.consteval.constraints.iter_mut() {
-            if c.mentions(root.as_ref()) {
-                *c = Fact::new(substitute_field(c, &root, &path, &old));
-                if names_more_than_other_fields(c, &root, &path) {
-                    *c = Fact::new(no_fact());
-                }
+        self.consteval.constraints.rewrite_naming(&root, |c| {
+            if !c.mentions(root.as_ref()) {
+                return None;
             }
-        }
+            let renamed = Fact::new(substitute_field(c, &root, &path, &old));
+            Some(match names_more_than_other_fields(&renamed, &root, &path) {
+                true => Fact::new(no_fact()),
+                false => renamed,
+            })
+        });
         self.pointer_facts.forget(root.as_ref());
         let fact = crate::hir::prover::is_modelled(value).then(|| {
             Expr::RelationalOp(RelationalOpExpr {
@@ -1734,35 +1743,39 @@ pub(crate) fn substitute_field(
         }
     }
     let sub = |x: &Expr| Box::new(substitute_field(x, root, path, with));
+    // Built from the new parts, as `substitute_names` does.
     match e {
-        Expr::BinaryOp(b) => {
-            let mut b = b.clone();
-            b.lhs = sub(&b.lhs);
-            b.rhs = sub(&b.rhs);
-            Expr::BinaryOp(b)
-        }
-        Expr::RelationalOp(r) => {
-            let mut r = r.clone();
-            r.lhs = sub(&r.lhs);
-            r.rhs = sub(&r.rhs);
-            Expr::RelationalOp(r)
-        }
-        Expr::LogicalOp(l) => {
-            let mut l = l.clone();
-            l.lhs = sub(&l.lhs);
-            l.rhs = sub(&l.rhs);
-            Expr::LogicalOp(l)
-        }
-        Expr::UnaryOp(u) => {
-            let mut u = u.clone();
-            u.expr = sub(&u.expr);
-            Expr::UnaryOp(u)
-        }
-        Expr::AsCast(c) => {
-            let mut c = c.clone();
-            c.expr = sub(&c.expr);
-            Expr::AsCast(c)
-        }
+        Expr::BinaryOp(b) => Expr::BinaryOp(BinaryOpExpr {
+            lhs: sub(&b.lhs),
+            op: b.op.clone(),
+            rhs: sub(&b.rhs),
+            span: b.span,
+            operand_ty: b.operand_ty.clone(),
+        }),
+        Expr::RelationalOp(r) => Expr::RelationalOp(RelationalOpExpr {
+            lhs: sub(&r.lhs),
+            op: r.op.clone(),
+            rhs: sub(&r.rhs),
+            span: r.span,
+            operand_ty: r.operand_ty.clone(),
+        }),
+        Expr::LogicalOp(l) => Expr::LogicalOp(LogicalOpExpr {
+            lhs: sub(&l.lhs),
+            op: l.op.clone(),
+            rhs: sub(&l.rhs),
+            span: l.span,
+        }),
+        Expr::UnaryOp(u) => Expr::UnaryOp(UnaryOpExpr {
+            op: u.op.clone(),
+            expr: sub(&u.expr),
+            span: u.span,
+        }),
+        Expr::AsCast(c) => Expr::AsCast(AsCastExpr {
+            expr: sub(&c.expr),
+            target_ty: c.target_ty.clone(),
+            source_ty: c.source_ty.clone(),
+            span: c.span,
+        }),
         _ => e.clone(),
     }
 }

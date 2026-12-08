@@ -26,7 +26,7 @@ pub(crate) struct ValuesBeforeACall {
 /// Facts lowered for the current function. Goals only modify a copy of the prover.
 #[derive(Clone)]
 pub(crate) struct ProofCache {
-    facts: Vec<Fact>,
+    facts: crate::hir::fact_list::FactList,
     types: Vec<(Expr, Option<(ElementType, bool)>)>,
     prover: hir::prover::SmtProver,
     calls: CallNames,
@@ -36,7 +36,7 @@ pub(crate) struct ProofCache {
 impl Default for ProofCache {
     fn default() -> Self {
         Self {
-            facts: Vec::new(),
+            facts: Default::default(),
             types: Vec::new(),
             prover: hir::prover::SmtProver::new(),
             calls: CallNames::default(),
@@ -849,10 +849,9 @@ impl<'a> TypeChecker<'a> {
         self.pending_lets.pop();
 
         if let Some(val) = self.eval_expr(expr, &self.consteval_values_for(expr)) {
+            let innermost = self.consteval.env.len() - 1;
             self.consteval
-                .env
-                .last_mut()
-                .unwrap()
+                .scope_values_mut(innermost)
                 .insert(name.to_string().into(), val);
         }
 
@@ -2045,15 +2044,19 @@ impl<'a> TypeChecker<'a> {
         };
         let var = lp.next.as_ref().map(|(var, _)| var.to_string());
         let facts = self.consteval.constraints.clone();
-        let mentions_renamed = |c: &Fact| c.mentions_any(|n| renamed.contains_key(n));
-        for c in self.consteval.constraints.iter_mut() {
-            if mentions_renamed(c) {
-                *c = Fact::new(crate::hir::prover::substitute_names(c, &renamed));
-                if mentions_renamed(c) {
-                    *c = Fact::new(crate::hir::check::raw::no_fact());
+        let is_renamed = |n: &str| renamed.contains_key(n);
+        self.consteval
+            .constraints
+            .rewrite_naming_any(is_renamed, |c| {
+                if !c.mentions_any(is_renamed) {
+                    return None;
                 }
-            }
-        }
+                let new = Fact::new(crate::hir::prover::substitute_names(c, &renamed));
+                Some(match new.mentions_any(is_renamed) {
+                    true => Fact::new(crate::hir::check::raw::no_fact()),
+                    false => new,
+                })
+            });
         self.consteval.add_facts(next_fact);
         for inv in &invariants {
             let holds = match is_pointer_clause(inv) {
@@ -3034,11 +3037,13 @@ impl<'a> TypeChecker<'a> {
             Expr::Identifier(IdentifierExpr { name, span: _ }) => {
                 let new_val = self.eval_expr(&assigned, &self.consteval_values_for(&assigned));
                 if let Some(scope) = self.consteval_scope_of(name.as_ref()) {
-                    let env = &mut self.consteval.env[scope];
                     match new_val {
-                        Some(val) => env.insert(name.to_string().into(), val),
-                        None => env.remove(name.as_ref()),
-                    };
+                        Some(val) => {
+                            let values = self.consteval.scope_values_mut(scope);
+                            values.insert(name.to_string().into(), val);
+                        }
+                        None => self.consteval.forget_value(scope, name.as_ref()),
+                    }
                 }
             }
             // `a[i] = v`: replace that one element. Anything unknown -- the index, the new
@@ -3066,7 +3071,7 @@ impl<'a> TypeChecker<'a> {
                         None
                     };
                     if let Some(scope) = self.consteval_scope_of(root.as_ref()) {
-                        let env = &mut self.consteval.env[scope];
+                        let env = self.consteval.scope_values_mut(scope);
                         let stored = match (index_val, new_val) {
                             (Some(index_val), Some(val)) => match env.get_mut(root.as_ref()) {
                                 Some(Value::Array(items)) => {
@@ -3115,8 +3120,8 @@ impl<'a> TypeChecker<'a> {
         for name in crate::hir::check::raw::names_a_body_writes(body) {
             // Every scope: the value of an outer variable of the same name must not show in
             // place of the dropped one.
-            for scope in &mut self.consteval.env {
-                scope.remove(name.as_str());
+            for scope in 0..self.consteval.env.len() {
+                self.consteval.forget_value(scope, name.as_str());
             }
         }
     }
@@ -3159,9 +3164,12 @@ impl<'a> TypeChecker<'a> {
                 continue;
             };
             match after.get(name.as_ref()).filter(|_| ran) {
-                Some(value) => self.consteval.env[scope].insert(name.clone(), value.clone()),
-                None => self.consteval.env[scope].remove(name.as_ref()),
-            };
+                Some(value) => {
+                    let values = self.consteval.scope_values_mut(scope);
+                    values.insert(name.clone(), value.clone());
+                }
+                None => self.consteval.forget_value(scope, name.as_ref()),
+            }
         }
     }
 
@@ -3225,7 +3233,7 @@ impl<'a> TypeChecker<'a> {
             // The name was dropped when the borrow was taken, so its scope has to come
             // from the reading made before that happened.
             if let Some(&scope) = before.scopes.get(place.as_ref()) {
-                self.consteval.env[scope].insert(place, value);
+                self.consteval.scope_values_mut(scope).insert(place, value);
             }
         }
     }
@@ -3263,7 +3271,7 @@ impl<'a> TypeChecker<'a> {
     /// evaluator cannot follow, so that it stops claiming to know what the variable holds.
     pub(crate) fn consteval_forget(&mut self, name: &str) {
         if let Some(scope) = self.consteval_scope_of(name) {
-            self.consteval.env[scope].remove(name);
+            self.consteval.forget_value(scope, name);
         }
     }
 
@@ -3451,7 +3459,7 @@ impl<'a> TypeChecker<'a> {
         }
         let mut tmp_env = HashMap::new();
         for env in &self.consteval.env {
-            for (k, v) in env {
+            for (k, v) in env.iter() {
                 tmp_env.insert(k.clone(), v.clone());
             }
         }
@@ -3818,12 +3826,7 @@ impl<'a> TypeChecker<'a> {
     /// Reuse the lowered prefix only while its expressions and type dependencies still agree.
     fn cached_proof_facts(&mut self, warn: bool) -> (hir::prover::SmtProver, CallNames) {
         let mut cache = self.proof_cache.take().unwrap_or_default();
-        let valid = cache.facts.len() <= self.consteval.constraints.len()
-            && cache
-                .facts
-                .iter()
-                .zip(&self.consteval.constraints)
-                .all(|(a, b)| a == b)
+        let valid = self.consteval.constraints.starts_with(&cache.facts)
             && cache
                 .types
                 .iter()
@@ -3831,7 +3834,7 @@ impl<'a> TypeChecker<'a> {
         if !valid {
             cache = ProofCache::default();
         }
-        for constraint in &self.consteval.constraints[cache.facts.len()..] {
+        for constraint in self.consteval.constraints.iter_from(cache.facts.len()) {
             cache.facts.push(constraint.clone());
             if read_lost_invariant(constraint).is_some() {
                 continue;
@@ -5198,7 +5201,10 @@ mod proof_cache_tests {
             assert_eq!(checker.proof_cache.as_ref().unwrap().warnings, ["marker"]);
             let b = prover.lower_term(&condition("b"), &|_| None).unwrap();
             assert!(prover.has_fact(&b), "the new fact must be lowered");
-            checker.consteval.constraints[0] = Fact::new(condition("c"));
+            checker
+                .consteval
+                .constraints
+                .set(0, Fact::new(condition("c")));
             let (mut prover, _) = checker.cached_proof_facts(false);
             let a = prover.lower_term(&condition("a"), &|_| None).unwrap();
             assert!(!prover.has_fact(&a), "a rewritten fact must be removed");
