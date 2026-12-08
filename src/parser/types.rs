@@ -449,7 +449,11 @@ impl<'a> Parser<'a> {
     /// a greater-than. That leaves arithmetic and the bitwise operators, which is what an
     /// argument in this position is for.
     fn parse_const_arg_expr(&mut self) -> ParseResult<'a, Expr> {
-        self.parse_binary_expr(CONST_ARG_PRECEDENCE)
+        let saved = self.closing_angles_end_const_arg;
+        self.closing_angles_end_const_arg = true;
+        let expr = self.parse_binary_expr(CONST_ARG_PRECEDENCE);
+        self.closing_angles_end_const_arg = saved;
+        expr
     }
 
     pub(crate) fn parse_generic_type_args(&mut self) -> ParseResult<'a, Vec<Type>> {

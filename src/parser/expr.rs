@@ -243,7 +243,11 @@ impl<'a> Parser<'a> {
         }
         match (&first.kind, &second.kind) {
             (TokenType::LeftAngle, TokenType::LeftAngle) => Some(BinaryOp::Shl),
-            (TokenType::RightAngle, TokenType::RightAngle) => Some(BinaryOp::Shr),
+            (TokenType::RightAngle, TokenType::RightAngle)
+                if !self.closing_angles_end_const_arg =>
+            {
+                Some(BinaryOp::Shr)
+            }
             _ => None,
         }
     }
@@ -1418,35 +1422,46 @@ impl<'a> Parser<'a> {
                 let token = self.advance().clone();
                 match token.kind {
                     TokenType::LeftParen => {
-                        let expr = self.parse_expr()?;
-                        if self.check(&TokenType::Comma) {
-                            // `(a, b)`: a tuple, which is the struct `core::tuple` declares for
-                            // its length, its type arguments inferred from `a` and `b`.
-                            let mut elems = vec![expr];
-                            while self.match_token(&TokenType::Comma) {
-                                if self.check(&TokenType::RightParen) {
-                                    break;
+                        // Parentheses are a fresh expression context, so a shift inside them
+                        // is a shift even when the parentheses sit in a constant generic argument.
+                        let saved_closing_angles = self.closing_angles_end_const_arg;
+                        self.closing_angles_end_const_arg = false;
+                        let grouped = (|| -> ParseResult<'a, Expr> {
+                            let expr = self.parse_expr()?;
+                            if self.check(&TokenType::Comma) {
+                                // `(a, b)`: a tuple, which is the struct `core::tuple` declares for
+                                // its length, its type arguments inferred from `a` and `b`.
+                                let mut elems = vec![expr];
+                                while self.match_token(&TokenType::Comma) {
+                                    if self.check(&TokenType::RightParen) {
+                                        break;
+                                    }
+                                    elems.push(self.parse_expr()?);
                                 }
-                                elems.push(self.parse_expr()?);
+                                self.consume(&TokenType::RightParen, "Expected ')' after a tuple")?;
+                                let name = self.tuple_struct(elems.len())?;
+                                Ok(Expr::StructInit(StructInitExpr {
+                                    name: name.into(),
+                                    type_args: Vec::new(),
+                                    fields: elems
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(i, e)| (format!("_{i}").into(), e))
+                                        .collect(),
+                                    type_id: None,
+                                    made_by_the_compiler: false,
+                                    span: Span::default(),
+                                }))
+                            } else {
+                                self.consume(
+                                    &TokenType::RightParen,
+                                    "Expected ')' after expression",
+                                )?;
+                                Ok(expr)
                             }
-                            self.consume(&TokenType::RightParen, "Expected ')' after a tuple")?;
-                            let name = self.tuple_struct(elems.len())?;
-                            Expr::StructInit(StructInitExpr {
-                                name: name.into(),
-                                type_args: Vec::new(),
-                                fields: elems
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(|(i, e)| (format!("_{i}").into(), e))
-                                    .collect(),
-                                type_id: None,
-                                made_by_the_compiler: false,
-                                span: Span::default(),
-                            })
-                        } else {
-                            self.consume(&TokenType::RightParen, "Expected ')' after expression")?;
-                            expr
-                        }
+                        })();
+                        self.closing_angles_end_const_arg = saved_closing_angles;
+                        grouped?
                     }
                     TokenType::Identifier(s) => {
                         let ident_line = token.line;
@@ -2179,6 +2194,35 @@ mod tests {
         } else {
             panic!("Expected FunctionCall, got {:?}", expr);
         }
+    }
+
+    #[test]
+    fn a_constant_argument_before_another_closing_angle_is_not_a_shift() {
+        for input in [
+            "Pair<i64, Grid<4>> { a : 1i64, b : g }",
+            "Pair<i64, Grid<4>>",
+        ] {
+            let expr = parse_expr(input);
+            let text = format!("{expr:?}");
+            assert!(
+                !text.contains("Shr"),
+                "{input} read the two closing angles as a shift: {text}"
+            );
+        }
+        let ty = crate::parser::types::parse_type_text("Pair<i64, Grid<4>>")
+            .expect("Pair<i64, Grid<4>> parses as a type");
+        assert_eq!(ty.to_string(), "Pair<i64, Grid<4>>");
+    }
+
+    #[test]
+    fn a_shift_in_parentheses_stays_a_shift_inside_a_constant_argument() {
+        let ty = crate::parser::types::parse_type_text("Grid<(8 >> 1)>")
+            .expect("a parenthesized shift is a constant argument");
+        let text = format!("{ty:?}");
+        assert!(
+            text.contains("Shr"),
+            "the parenthesized shift was lost: {text}"
+        );
     }
 
     #[test]

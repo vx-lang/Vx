@@ -127,6 +127,10 @@ pub struct Parser<'a> {
     /// The variables and parameters that the parser has read: the name, the token where its
     /// scope starts, and the depth of that scope. `a < b` after such a name is a comparison.
     locals: Vec<(String, usize, u32)>,
+    /// Set while a constant generic argument is parsed outside parentheses. Two adjacent `>`
+    /// then close the brackets of nested generics, as in `Pair<i64, Grid<4>>`, instead of
+    /// forming a shift. Inside parentheses a shift is still a shift: `Grid<(N >> 1)>`.
+    closing_angles_end_const_arg: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -160,6 +164,7 @@ impl<'a> Parser<'a> {
             extent_names_allowed: false,
             brace_depth: brace_depths(tokens),
             locals: Vec::new(),
+            closing_angles_end_const_arg: false,
         }
     }
 

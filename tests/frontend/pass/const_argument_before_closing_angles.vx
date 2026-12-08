@@ -1,0 +1,22 @@
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s
+// RUN: vxc %s --action emit-mlir --legacy-codegen 2>&1 | FileCheck %s
+
+// A number as the last constant argument, written right before another closing angle (#4780).
+// The two angles close Grid and Pair; they are not a shift.
+
+struct Grid<const S : i32> {
+  n : i32,
+}
+
+struct Pair<A, B> {
+  a : A,
+  b : B,
+}
+
+fn main() -> i32 {
+  let p : Pair<i64, Grid<4>> = Pair<i64, Grid<4>> { a : 1i64, b : Grid<4> { n : 2 } };
+  println!("{} {}", p.a, p.b.n);
+  return 0;
+}
+
+// CHECK-LABEL: func.func @main
