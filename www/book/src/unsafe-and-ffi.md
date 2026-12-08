@@ -103,7 +103,8 @@ fn main() -> i32 {
 For a `*mut` pointer, `valid(p, n)` also says that the program can write the memory. A string
 literal is in read-only memory, so it does not prove this clause, also after a cast to `*mut`. A
 `valid` clause about a `*const` pointer does not say that the memory is writable, because a string
-literal can be its argument.
+literal can be its argument. A pointer made from `&x` does not prove it either: only `&mut x` gives
+the right to write `x`.
 
 At a call in safe code, the compiler proves each clause from what it knows there: the clauses
 of the caller, a pointer made from `&x` for a local variable `x`, and the pointer functions

@@ -58,8 +58,8 @@ struct Range {
     /// when the other branch has them.
     merged: bool,
     /// Whether the program can write the memory. Only a `valid` clause about a `*mut` pointer
-    /// reads it. A string literal is in read-only memory, and a clause about a `*const` pointer
-    /// does not say that the memory is writable.
+    /// reads it. A string literal is in read-only memory. A clause about a `*const` pointer and a
+    /// pointer made from `&x` do not give the right to write.
     writable: bool,
 }
 
@@ -824,7 +824,7 @@ impl<'a> TypeChecker<'a> {
                 }
                 _ => fresh(self),
             },
-            Expr::Borrow(b) => self.pointer_to_a_local(&b.expr, pointee),
+            Expr::Borrow(b) => self.pointer_to_a_local(&b.expr, pointee, b.is_mut),
             _ => fresh(self),
         }
     }
@@ -875,10 +875,15 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// A pointer made from `&place`. When `place` is a local variable or a field of one, the
-    /// pointer points at its storage, which holds one value of the type: `Valid(b, 0, 1)` and
-    /// `Init(b, 0, 1)`.
-    fn pointer_to_a_local(&mut self, place: &Expr, pointee: Option<&Type>) -> PointerValue {
+    /// A pointer made from `&place`, or from `&mut place` for `is_mut`. When `place` is a local
+    /// variable or a field of one, the pointer points at its storage, which holds one value of the
+    /// type: `Valid(b, 0, 1)` and `Init(b, 0, 1)`. Only `&mut` gives the right to write it.
+    fn pointer_to_a_local(
+        &mut self,
+        place: &Expr,
+        pointee: Option<&Type>,
+        is_mut: bool,
+    ) -> PointerValue {
         fn root(e: &Expr) -> Option<&str> {
             match e {
                 Expr::Identifier(id) => Some(id.name.as_ref()),
@@ -906,8 +911,8 @@ impl<'a> TypeChecker<'a> {
             drops,
         };
         let base = self.new_base(memory);
-        self.add_range(Kind::Valid, base, Vec::new(), vec![one()], true);
-        self.add_range(Kind::Init, base, Vec::new(), vec![one()], true);
+        self.add_range(Kind::Valid, base, Vec::new(), vec![one()], is_mut);
+        self.add_range(Kind::Init, base, Vec::new(), vec![one()], is_mut);
         PointerValue {
             base,
             offset: Vec::new(),
@@ -2619,7 +2624,7 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// For an error about `valid` of a `*mut` pointer (`writable`): a note when the facts prove
-    /// the clause for memory that may be read-only.
+    /// the clause only for a read.
     fn read_only_note(
         &mut self,
         function: &str,
@@ -2632,8 +2637,9 @@ impl<'a> TypeChecker<'a> {
         }
         let goal = self.pointer_goal(function, values, m, None, false);
         self.prove_exact(&goal).then(|| crate::diagnostic::Note {
-            message: "this memory may be read-only, as a string literal is, and `valid` for a \
-                      `*mut` pointer needs memory that the program can write"
+            message: "the compiler knows only that the program can read this memory, as for a \
+                      string literal or `&x`. `valid` for a `*mut` pointer needs memory that the \
+                      program can write"
                 .into(),
             span: None,
         })
