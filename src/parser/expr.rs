@@ -244,12 +244,47 @@ impl<'a> Parser<'a> {
         match (&first.kind, &second.kind) {
             (TokenType::LeftAngle, TokenType::LeftAngle) => Some(BinaryOp::Shl),
             (TokenType::RightAngle, TokenType::RightAngle)
-                if !self.closing_angles_end_const_arg =>
+                if !self.closing_angles_end_const_arg || self.inside_brackets_of_const_arg() =>
             {
                 Some(BinaryOp::Shr)
             }
             _ => None,
         }
+    }
+
+    /// How many `(`, `[` and `{` are open in front of the next token.
+    pub(crate) fn bracket_depth_here(&self) -> u32 {
+        self.bracket_depth.get(self.pos).copied().unwrap_or(0)
+    }
+
+    /// Whether the next token is inside `( )`, `[ ]` or `{ }` that opened after the constant
+    /// generic argument being parsed started, such as the arguments of `twice(8 >> 2)` in
+    /// `Grid<twice(8 >> 2)>`. There two adjacent `>` are a shift.
+    fn inside_brackets_of_const_arg(&self) -> bool {
+        self.bracket_depth_here() > self.const_arg_bracket_depth
+    }
+
+    /// Two `>` written with nothing between them, at the next token.
+    pub(crate) fn adjacent_right_angles(&self) -> bool {
+        let first = self.peek();
+        let second = self.peek_n(1);
+        first.kind == TokenType::RightAngle
+            && second.kind == TokenType::RightAngle
+            && second.line == first.line
+            && second.column == first.column + first.length
+    }
+
+    /// Whether a value starts right after two adjacent `>`, so the two `>` were meant as a
+    /// shift: `8 >> 1`. A closing bracket, a comma or `{` after them means they close generics.
+    pub(crate) fn shift_operand_follows_two_right_angles(&self) -> bool {
+        matches!(
+            self.peek_n(2).kind,
+            TokenType::Number(_)
+                | TokenType::Identifier(_)
+                | TokenType::LeftParen
+                | TokenType::Minus
+                | TokenType::Bang
+        )
     }
 
     /// A shift-assignment written as two tokens: `<` then `<=`, or `>` then `>=`. The
@@ -718,12 +753,18 @@ impl<'a> Parser<'a> {
         if self.check(&TokenType::LeftAngle) && !self.is_local_in_scope(&call_name) {
             let saved_pos = self.pos;
             self.advance(); // consume '<'
-            if let Ok(type_args) = self.parse_generic_type_args() {
-                if !type_args.is_empty() {
-                    parsed_type_args = Some(type_args);
+            match self.parse_generic_type_args() {
+                Ok(type_args) => {
+                    if !type_args.is_empty() {
+                        parsed_type_args = Some(type_args);
+                    }
                 }
-            } else {
-                self.pos = saved_pos;
+                Err(e) if matches!(&e, crate::parser::ParserError::Custom { message, .. } if message.contains(crate::parser::SHIFT_IN_CONST_ARG)) => {
+                    return Err(e)
+                }
+                Err(_) => {
+                    self.pos = saved_pos;
+                }
             }
         }
         // `Self::Item::default()`, `I::Item::default()`: the associated type is the owner of the
@@ -2222,6 +2263,31 @@ mod tests {
         assert!(
             text.contains("Shr"),
             "the parenthesized shift was lost: {text}"
+        );
+    }
+
+    #[test]
+    fn a_shift_in_the_arguments_of_a_call_stays_a_shift_inside_a_constant_argument() {
+        for input in [
+            "Grid<twice(8 >> 2)> { n : 2 }",
+            "Grid<twice(8 >> 2)>",
+            "Grid<xs[8 >> 2]>",
+        ] {
+            let expr = parse_expr(input);
+            let text = format!("{expr:?}");
+            assert!(
+                text.contains("Shr"),
+                "{input} lost the shift inside the brackets: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_shift_without_parentheses_in_a_constant_argument_says_to_add_them() {
+        let message = parse_expr_err("Grid<8 >> 1> { n : 2 }");
+        assert!(
+            message.contains("a shift in a constant argument needs parentheses"),
+            "unexpected message: {message}"
         );
     }
 

@@ -450,10 +450,22 @@ impl<'a> Parser<'a> {
     /// argument in this position is for.
     fn parse_const_arg_expr(&mut self) -> ParseResult<'a, Expr> {
         let saved = self.closing_angles_end_const_arg;
+        let saved_depth = self.const_arg_bracket_depth;
         self.closing_angles_end_const_arg = true;
+        self.const_arg_bracket_depth = self.bracket_depth_here();
         let expr = self.parse_binary_expr(CONST_ARG_PRECEDENCE);
         self.closing_angles_end_const_arg = saved;
-        expr
+        self.const_arg_bracket_depth = saved_depth;
+        let expr = expr?;
+        // `Grid<8 >> 1>`: outside brackets, two adjacent `>` end the generic arguments, so the
+        // `1` is left over and the error pointed at the `{` after it. Say what to write instead.
+        if self.adjacent_right_angles() && self.shift_operand_follows_two_right_angles() {
+            return Err(self.error(&format!(
+                "{}, as in `Grid<(8 >> 1)>`",
+                crate::parser::SHIFT_IN_CONST_ARG
+            )));
+        }
+        Ok(expr)
     }
 
     pub(crate) fn parse_generic_type_args(&mut self) -> ParseResult<'a, Vec<Type>> {
