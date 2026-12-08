@@ -712,8 +712,8 @@ impl TypeChecker<'_> {
             })
         };
         let arm = |variant: &str, bind: &crate::symbol::Symbol, body: Statement| MatchArm {
-            pattern: Pattern::EnumVariant(
-                inner_ty.to_string().into(),
+            pattern: Pattern::variant_of(
+                &inner_ty,
                 variant.into(),
                 Some(vec![Pattern::Identifier(bind.clone())]),
             ),
@@ -1393,8 +1393,8 @@ impl TypeChecker<'_> {
             Expr::Identifier(IdentifierExpr::new(name.clone(), span))
         };
         let arm = |variant: &str, bind: &crate::symbol::Symbol, body: Statement| MatchArm {
-            pattern: Pattern::EnumVariant(
-                result.to_string().into(),
+            pattern: Pattern::variant_of(
+                result,
                 variant.into(),
                 Some(vec![Pattern::Identifier(bind.clone())]),
             ),
@@ -1700,7 +1700,9 @@ fn pattern_binds(p: &crate::syntax::Pattern, name: &str) -> bool {
     use crate::syntax::Pattern;
     match p {
         Pattern::Identifier(n) => n.as_ref() == name,
-        Pattern::EnumVariant(_, _, Some(ps)) => ps.iter().any(|p| pattern_binds(p, name)),
+        Pattern::EnumVariant {
+            payload: Some(ps), ..
+        } => ps.iter().any(|p| pattern_binds(p, name)),
         _ => false,
     }
 }

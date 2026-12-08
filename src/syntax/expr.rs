@@ -1175,7 +1175,32 @@ pub enum Pattern {
     Wildcard,
     Literal(Box<Expr>), // e.g. Number, StringLiteral
     Identifier(Symbol),
-    EnumVariant(Symbol, Symbol, Option<Vec<Pattern>>), // enum_name, variant_name, payload patterns
+    /// `Option<i32>::Some(x)`: a variant, and the patterns of its payload.
+    EnumVariant {
+        /// The name of the enum, with no type arguments: `Option`.
+        enum_name: Symbol,
+        /// The type arguments that the pattern writes, such as `[i32]`.
+        type_args: Option<Vec<Type>>,
+        variant_name: Symbol,
+        payload: Option<Vec<Pattern>>,
+    },
+}
+
+impl Pattern {
+    /// The pattern of the variant `variant_name` of the enum type `ty`. `Result<i32, E>` gives
+    /// the name `Result` and the type arguments `[i32, E]`.
+    pub fn variant_of(ty: &Type, variant_name: Symbol, payload: Option<Vec<Pattern>>) -> Pattern {
+        let (enum_name, type_args) = match ty {
+            Type::GenericInstance(base, args) => (base.to_string().into(), Some(args.clone())),
+            other => (other.to_string().into(), None),
+        };
+        Pattern::EnumVariant {
+            enum_name,
+            type_args,
+            variant_name,
+            payload,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -2141,7 +2166,8 @@ impl Expr {
                     .arms
                     .iter()
                     .map(|arm| MatchArm {
-                        pattern: arm.pattern.clone(), // Patterns don't currently have types to substitute
+                        // The type arguments of a pattern stay as the program wrote them.
+                        pattern: arm.pattern.clone(),
                         body: arm.body.iter().map(|s| s.substitute(mapping)).collect(),
                         span: arm.span,
                     })

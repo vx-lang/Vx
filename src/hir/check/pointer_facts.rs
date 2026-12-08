@@ -981,7 +981,10 @@ impl<'a> TypeChecker<'a> {
     /// The name of the `match` arm with the pattern `pattern`, for the note of E8006.
     pub(crate) fn pointer_arm_name(pattern: &Pattern) -> String {
         match pattern {
-            Pattern::EnumVariant(_, variant, _) => format!("in the arm for `{variant}`"),
+            Pattern::EnumVariant {
+                variant_name: variant,
+                ..
+            } => format!("in the arm for `{variant}`"),
             Pattern::Wildcard => "in the `_` arm of the `match`".to_string(),
             _ => "in an arm of the `match`".to_string(),
         }

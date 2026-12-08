@@ -21,14 +21,17 @@ type AstLocals = Vec<(crate::symbol::Symbol, Option<syntax::Type>)>;
 fn push_unknown_pattern_ast(pat: &syntax::Pattern, locals: &mut AstLocals) {
     match pat {
         syntax::Pattern::Identifier(n) => locals.push((n.clone(), None)),
-        syntax::Pattern::EnumVariant(_, _, Some(pats)) => {
+        syntax::Pattern::EnumVariant {
+            payload: Some(pats),
+            ..
+        } => {
             for p in pats {
                 push_unknown_pattern_ast(p, locals);
             }
         }
         syntax::Pattern::Wildcard
         | syntax::Pattern::Literal(_)
-        | syntax::Pattern::EnumVariant(_, _, None) => {}
+        | syntax::Pattern::EnumVariant { payload: None, .. } => {}
     }
 }
 
@@ -3404,11 +3407,16 @@ impl<'c> MeliorGenerator<'c> {
         match pattern {
             syntax::Pattern::Wildcard
             | syntax::Pattern::Literal(_)
-            | syntax::Pattern::EnumVariant(_, _, None) => {}
+            | syntax::Pattern::EnumVariant { payload: None, .. } => {}
             syntax::Pattern::Identifier(n) => {
                 locals.push((n.clone(), scrutinee.cloned()));
             }
-            syntax::Pattern::EnumVariant(en, vn, Some(pats)) => {
+            syntax::Pattern::EnumVariant {
+                enum_name: en,
+                type_args,
+                variant_name: vn,
+                payload: Some(pats),
+            } => {
                 for (position, pat) in pats.iter().enumerate() {
                     let syntax::Pattern::Identifier(n) = pat else {
                         push_unknown_pattern_ast(pat, locals);
@@ -3425,6 +3433,7 @@ impl<'c> MeliorGenerator<'c> {
                             crate::codegen::lower::expr::variant_payload_type(
                                 self,
                                 en,
+                                type_args.as_deref(),
                                 vn,
                                 position,
                                 Some(inner),
@@ -3437,7 +3446,12 @@ impl<'c> MeliorGenerator<'c> {
                             })
                         }
                         _ => crate::codegen::lower::expr::variant_payload_type(
-                            self, en, vn, position, scrutinee,
+                            self,
+                            en,
+                            type_args.as_deref(),
+                            vn,
+                            position,
+                            scrutinee,
                         ),
                     };
                     locals.push((n.clone(), ty));

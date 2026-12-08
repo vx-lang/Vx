@@ -39,7 +39,10 @@ enum ComptimeFold {
 pub(crate) fn pattern_names(pattern: &Pattern, out: &mut Vec<crate::symbol::Symbol>) {
     match pattern {
         Pattern::Identifier(n) => out.push(n.clone()),
-        Pattern::EnumVariant(_, _, Some(parts)) => {
+        Pattern::EnumVariant {
+            payload: Some(parts),
+            ..
+        } => {
             for part in parts {
                 pattern_names(part, out);
             }
@@ -1205,7 +1208,12 @@ impl<'a> TypeChecker<'a> {
     fn pattern_moves(&mut self, pattern: &Pattern, ty: &Type) -> bool {
         match pattern {
             Pattern::Identifier(_) => ty.is_linear() && !self.is_copy(ty),
-            Pattern::EnumVariant(enum_name, variant, Some(parts)) => self
+            Pattern::EnumVariant {
+                enum_name,
+                variant_name: variant,
+                payload: Some(parts),
+                ..
+            } => self
                 .payload_types(enum_name, variant, ty)
                 .is_some_and(|types| {
                     parts
@@ -1274,7 +1282,12 @@ impl<'a> TypeChecker<'a> {
     /// E3050: a pattern inside a variant's payload other than a name or `_`. Neither code
     /// generator tests it, so `Val(3)` was taken for every `Val`.
     fn refuse_payload_subpattern(&mut self, pattern: &Pattern, span: &Span) {
-        let Pattern::EnumVariant(_, variant, Some(parts)) = pattern else {
+        let Pattern::EnumVariant {
+            variant_name: variant,
+            payload: Some(parts),
+            ..
+        } = pattern
+        else {
             return;
         };
         let refutable = parts
@@ -1296,9 +1309,19 @@ impl<'a> TypeChecker<'a> {
     /// A variant pattern must name the matched value's enum and one of its variants. An arm
     /// is chosen by its variant name alone, so `Other::Red` was taken for a `Color::Red`.
     fn check_variant_pattern(&mut self, pattern: &Pattern, expr_ty: &Type, span: &Span) {
-        let Pattern::EnumVariant(enum_name, variant, _) = pattern else {
+        let Pattern::EnumVariant {
+            enum_name,
+            type_args,
+            variant_name: variant,
+            ..
+        } = pattern
+        else {
             return;
         };
+        assert!(
+            !enum_name.contains('<'),
+            "the pattern `{enum_name}::{variant}` has its type arguments in its name"
+        );
         if self.speculating {
             return;
         }
@@ -1306,7 +1329,7 @@ impl<'a> TypeChecker<'a> {
         let base = |name: &str| -> crate::symbol::Symbol {
             name.find('<').map_or(name, |i| &name[..i]).into()
         };
-        let pattern_enum = base(enum_name);
+        let pattern_enum = enum_name.clone();
         let Some(decl) = self.env.enums.get(pattern_enum.as_ref()) else {
             let poisoned = self.worker.global.registry.poisoned_reason(&pattern_enum)
                 == Some(crate::registry::PoisonKind::EnumVariant);
@@ -1315,7 +1338,15 @@ impl<'a> TypeChecker<'a> {
                 if poisoned {
                     crate::registry::ambiguous_import_message("Enum", &pattern_enum)
                 } else {
-                    format!("Unknown enum {}", enum_name)
+                    let written = match type_args.as_deref() {
+                        Some(args) if !args.is_empty() => Type::GenericInstance(
+                            Box::new(Type::Struct(enum_name.clone(), None)),
+                            args.to_vec(),
+                        )
+                        .to_string(),
+                        _ => enum_name.to_string(),
+                    };
+                    format!("Unknown enum {written}")
                 },
                 at,
             );
@@ -1464,11 +1495,13 @@ impl<'a> TypeChecker<'a> {
             Pattern::Identifier(name) => {
                 self.insert(name.to_string(), expr_ty.clone());
             }
-            Pattern::EnumVariant(enum_name, variant_name, Some(payloads)) => {
-                let base = enum_name
-                    .find('<')
-                    .map_or(enum_name.as_ref(), |i| &enum_name[..i]);
-                if self.env.enums.contains_key(base) {
+            Pattern::EnumVariant {
+                enum_name,
+                variant_name,
+                payload: Some(payloads),
+                ..
+            } => {
+                if self.env.enums.contains_key(enum_name.as_ref()) {
                     // A pattern inside a payload is refused (E3050), but its names are still
                     // bound, so that error is the only one.
                     let Some(types) = self.payload_types(enum_name, variant_name, expr_ty) else {
@@ -1513,10 +1546,7 @@ impl<'a> TypeChecker<'a> {
         variant_name: &crate::symbol::Symbol,
         expr_ty: &Type,
     ) -> Option<Vec<Type>> {
-        let base = enum_name
-            .find('<')
-            .map_or(enum_name.as_ref(), |i| &enum_name[..i]);
-        let enum_decl = self.env.enums.get(base)?;
+        let enum_decl = self.env.enums.get(enum_name.as_ref())?;
         let variant = enum_decl.variants.iter().find(|v| v.0 == *variant_name)?;
         let mut mapping = std::collections::HashMap::new();
         let matched = match expr_ty {
@@ -1547,7 +1577,12 @@ impl<'a> TypeChecker<'a> {
                 self.insert(name.clone(), expr_ty.clone());
                 *pattern = Pattern::Identifier(name.into());
             }
-            Pattern::EnumVariant(enum_name, variant, payloads) => {
+            Pattern::EnumVariant {
+                enum_name,
+                variant_name: variant,
+                payload: payloads,
+                ..
+            } => {
                 let Some(types) = self.payload_types(enum_name, variant, expr_ty) else {
                     return;
                 };
@@ -1634,7 +1669,7 @@ impl<'a> TypeChecker<'a> {
                         span,
                     ))]
                 }
-                Pattern::EnumVariant(..) => unreachable!("only string, `_` and name arms"),
+                Pattern::EnumVariant { .. } => unreachable!("only string, `_` and name arms"),
             });
         }
         // The first arm is a string literal, so `rest` is one `if`.
@@ -1712,7 +1747,7 @@ impl<'a> TypeChecker<'a> {
                 // Only a pattern with payload names binds a part of the value.
                 *binds_references = matches!(expr_ty, Type::Borrow { .. })
                     && arms.iter().any(|arm| {
-                        matches!(&arm.pattern, Pattern::EnumVariant(_, _, Some(parts)) if !parts.is_empty())
+                        matches!(&arm.pattern, Pattern::EnumVariant { payload: Some(parts), .. } if !parts.is_empty())
                     });
                 // When only some arms move a part, the value may still be there after the
                 // `match`, as after an `if` that moves it in one branch.
@@ -1780,14 +1815,17 @@ impl<'a> TypeChecker<'a> {
                     }
                     match &arm.pattern {
                         Pattern::Wildcard | Pattern::Identifier(_) => has_wildcard = true,
-                        Pattern::EnumVariant(_, variant, _) => covered.push(variant.clone()),
+                        Pattern::EnumVariant {
+                            variant_name: variant,
+                            ..
+                        } => covered.push(variant.clone()),
                         Pattern::Literal(lit) => covered.extend(bool_literal(lit)),
                     }
                     // `_ => {}` and an empty arm for an enum variant or a `bool` are there to make
                     // the match cover every case, so they stay quiet. Every arm the compiler
                     // writes is one of them.
                     if arm.body.is_empty()
-                        && !matches!(arm.pattern, Pattern::Wildcard | Pattern::EnumVariant(..))
+                        && !matches!(arm.pattern, Pattern::Wildcard | Pattern::EnumVariant { .. })
                         && !matches!(&arm.pattern, Pattern::Literal(l) if bool_literal(l).is_some())
                         && !self.speculating
                     {
