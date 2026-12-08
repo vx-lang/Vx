@@ -1,0 +1,51 @@
+//===- a_neural_engine_kernel_with_two_vectors_of_4_runs_its_own_code.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// On a Mac, a CoreML model of `c[i] = a[i] * s + t` took the place of each Neural Engine
+// kernel with two f32 vectors of 4 and two f32 numbers, whatever the kernel computed. The model
+// also wrote its result into `a`, not into `c`. Each kernel below has those arguments. Each must
+// give what its own code computes, and leave `a` unchanged.
+// EXPECT: mul_add c=12 a=1;
+// EXPECT: sub_mul c=-19 a=1;
+
+fn mul_add(s : f32, t : f32) -> void {
+  let a = transfer(Tensor<f32, [4]>::fill(1.0), Memory::NPU_HBM);
+  let mut c = Tensor<f32, [4], Memory::NPU_HBM>::new();
+  spawn on(Topology::NPU[0]) {
+    for i in 0..4 {
+      c[i] = a[i] * s + t;
+    }
+  }
+  let ch = transfer(c, Memory::CPU_DRAM);
+  let ah = transfer(a, Memory::CPU_DRAM);
+  println!("mul_add c={} a={};", ch[0], ah[0]);
+}
+
+fn sub_mul(s : f32, t : f32) -> void {
+  let a = transfer(Tensor<f32, [4]>::fill(1.0), Memory::NPU_HBM);
+  let mut c = Tensor<f32, [4], Memory::NPU_HBM>::new();
+  spawn on(Topology::NPU[0]) {
+    for i in 0..4 {
+      c[i] = a[i] - s * t;
+    }
+  }
+  let ch = transfer(c, Memory::CPU_DRAM);
+  let ah = transfer(a, Memory::CPU_DRAM);
+  println!("sub_mul c={} a={};", ch[0], ah[0]);
+}
+
+fn main() -> i32 {
+  // The loop gives `s` a value that the compiler does not fold into the kernels. So each kernel
+  // takes `s` and `t` as two f32 arguments.
+  let mut s : f32 = 1.0;
+  for _k in 0..1 {
+    s = s + 1.0;
+  }
+  mul_add(s, 10.0);
+  sub_mul(s, 10.0);
+  return 0;
+}
