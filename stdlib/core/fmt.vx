@@ -224,10 +224,10 @@ pub fn write_digits<W : Write>(w : &mut W, x : u64, radix : u64, upper : bool) -
 
 /// Write the sign, if any, and the `0b`/`0o`/`0x` prefix, if asked for.
 pub fn write_sign_and_prefix<W : Write>(
-w : &mut W,
-spec : &FormatSpec,
-negative : bool,
-radix : u64
+  w : &mut W,
+  spec : &FormatSpec,
+  negative : bool,
+  radix : u64
 ) -> Result<i32, Error> {
   if negative {
     let r = w.write_u8(45u8);
@@ -283,11 +283,11 @@ pub fn alignment_code(a : Alignment) -> u8 {
 /// Write an integer given as its sign and magnitude in base `radix` (2 to 36), padded as
 /// `spec` asks. This is Rust's `Formatter::pad_integral`, with the digits made here.
 pub fn write_integer<W : Write>(
-w : &mut W,
-spec : &FormatSpec,
-negative : bool,
-magnitude : u64,
-radix : u64
+  w : &mut W,
+  spec : &FormatSpec,
+  negative : bool,
+  magnitude : u64,
+  radix : u64
 ) -> Result<i32, Error> {
   assert(radix >= 2u64 && radix <= 36u64, "write_integer needs a radix from 2 to 36");
   let mut len : i64 = digit_count(magnitude, radix);

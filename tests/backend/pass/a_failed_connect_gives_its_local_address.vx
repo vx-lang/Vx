@@ -56,9 +56,9 @@ fn show(label : *const i8, result : Result<TcpStream, ConnectFailure>) -> void {
 fn main(root : Root) -> i32 {
   let network = &root.network;
   show("refused from a chosen port", TcpStream::try_connect_from(network,
-  &text("127.0.0.1:21795"), &text("127.0.0.1:21796")));
+    &text("127.0.0.1:21795"), &text("127.0.0.1:21796")));
   show("from 192.0.2.1", TcpStream::try_connect_from(network, &text("127.0.0.1:21795"),
-  &text("192.0.2.1:0")));
+    &text("192.0.2.1:0")));
   show("to an address with no port", TcpStream::try_connect(network, &text("127.0.0.1")));
   let _listener = TcpListener::bind(network, &text("127.0.0.1:21797")).unwrap();
   show("to a listener", TcpStream::try_connect(network, &text("127.0.0.1:21797")));
