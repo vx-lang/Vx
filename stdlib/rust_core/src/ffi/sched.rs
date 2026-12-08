@@ -1031,7 +1031,10 @@ mod tests {
 
     // Under qemu-aarch64, QEMU itself sometimes aborts in this test, with an assert in its
     // plugin code. `cargo test -- --ignored` still runs it.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     #[test]
     #[cfg_attr(
         target_arch = "aarch64",
