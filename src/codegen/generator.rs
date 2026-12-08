@@ -2527,19 +2527,8 @@ impl<'c> MeliorGenerator<'c> {
                     .collect();
                 self.fields_size_align(&fields, depth)
             }
-            // A generic instance stored by its name, such as `Holder<i64>`.
-            syntax::Type::Struct(name, _) if name.contains('<') => {
-                let mut lexer = crate::lexer::Lexer::new(name);
-                let tokens = lexer.tokenize();
-                let parsed = crate::parser::Parser::new(&tokens, name)
-                    .parse_type()
-                    .ok()?;
-                match parsed {
-                    syntax::Type::GenericInstance(..) => self.type_size_align(&parsed, depth),
-                    _ => None,
-                }
-            }
             syntax::Type::Struct(name, _) => {
+                syntax::types::assert_no_type_args_in_name(name);
                 let decl = self.structs.get(name)?;
                 let fields: Vec<_> = decl.fields.iter().map(|(_, t)| t.clone()).collect();
                 self.fields_size_align(&fields, depth)
@@ -2558,7 +2547,10 @@ impl<'c> MeliorGenerator<'c> {
                 syntax::Type::Struct(name, _) => name.to_string(),
                 _ => return None,
             },
-            syntax::Type::Struct(name, _) => name.split('<').next()?.to_string(),
+            syntax::Type::Struct(name, _) => {
+                syntax::types::assert_no_type_args_in_name(name);
+                name.to_string()
+            }
             _ => return None,
         };
         if !self.enums.contains_key(name.as_str()) {
@@ -3070,11 +3062,10 @@ impl<'c> MeliorGenerator<'c> {
                 ))
             }
             syntax::Type::Struct(name, _) => {
+                syntax::types::assert_no_type_args_in_name(name);
                 if let Some(enum_def) = self.enums.get(name) {
-                    // Any instantiated generic enum, and whichever of its variants carries
-                    // the payload -- not a type called `Option` with a variant called `Some`.
-                    // A non-generic enum with a payload has the same `{tag, payload}` shape.
-                    if name.contains('<') || enum_has_payload(enum_def) {
+                    // An enum with a payload is a `{tag, payload}`. Any other enum is its tag.
+                    if enum_has_payload(enum_def) {
                         return self.generic_enum_type(name, enum_def);
                     }
                     return Ok(self.i32_ty);
@@ -3088,20 +3079,6 @@ impl<'c> MeliorGenerator<'c> {
                     self.named_struct(name, &fields)
                 } else if syntax::is_void_ty(ty) {
                     Ok(self.none_ty)
-                } else if name.contains('<') {
-                    // A generic instance that was flattened to a bracketed nominal
-                    // name during monomorphization (e.g. "Vec<i32>", "Option<i32>")
-                    // — such names arise when a monomorphized value type is
-                    // stringified and re-stored as a plain `Struct`. Re-parse it
-                    // into a proper `GenericInstance` and lower that, which resolves
-                    // to the concrete monomorphized struct body.
-                    let mut lexer = crate::lexer::Lexer::new(name);
-                    let tokens = lexer.tokenize();
-                    let mut parser = crate::parser::Parser::new(&tokens, name);
-                    match parser.parse_type() {
-                        Ok(parsed @ syntax::Type::GenericInstance(..)) => self.lower_type(&parsed),
-                        _ => Ok(self.struct_named(name)),
-                    }
                 } else {
                     Ok(self.struct_named(name))
                 }
@@ -3196,9 +3173,10 @@ impl<'c> MeliorGenerator<'c> {
                 })
             }
             syntax::Type::Enum(name, _) => {
+                syntax::types::assert_no_type_args_in_name(name);
                 if let Some(enum_def) = self.enums.get(name) {
                     // As for a struct-spelled enum above.
-                    if name.contains('<') || enum_has_payload(enum_def) {
+                    if enum_has_payload(enum_def) {
                         return self.generic_enum_type(name, enum_def);
                     }
                 }
