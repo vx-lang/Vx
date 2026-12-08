@@ -100,6 +100,11 @@ fn main() -> i32 {
 - `initialized(p, n)`: each of the first `n` elements at `p` holds a value.
 - `!overlaps(p, q, n)`: the first `n` elements at `p` and at `q` share no byte.
 
+For a `*mut` pointer, `valid(p, n)` also says that the program can write the memory. A string
+literal is in read-only memory, so it does not prove this clause, also after a cast to `*mut`. A
+`valid` clause about a `*const` pointer does not say that the memory is writable, because a string
+literal can be its argument.
+
 At a call in safe code, the compiler proves each clause from what it knows there: the clauses
 of the caller, a pointer made from `&x` for a local variable `x`, and the pointer functions
 `offset`, `add` and `sub`. A write `p[k] = x` or `*p = x` in `unsafe` code gives that one element
