@@ -768,8 +768,12 @@ impl<'a> TypeChecker<'a> {
             let reads_a_reference = !matches!(arg, Expr::Borrow(_))
                 && (matches!(arg_ty, Type::Borrow { .. } | Type::Pointer(..))
                     || self.type_can_write_reference(&arg_ty));
+            // A call that gets `&mut c` can store through a field `h : &mut Holder` of `c`. So
+            // the store lands in `h` too, as for a reference read from `c`.
+            let writes_through_a_field = self.type_can_write_reference(&target);
             if !through_deref
                 && !reads_a_reference
+                && !writes_through_a_field
                 && (borrows_the_variable || !self.is_reference_variable(&root))
             {
                 let root_depth = self.holder_scope_depth(root.as_ref());

@@ -95,7 +95,7 @@
 // OFF-PAYLOAD-COUNT-3: host_blocks=1\00function={{[a-z_]+}}\00source={{[^\]*}}\00format=ptx
 
 pub fn normalize(o : &mut Tensor<f32, [?, ?], Memory::HBM>, x : &Tensor<f32, [?, ?], Memory::HBM>,
-rows : i32, cols : i32) -> void {
+  rows : i32, cols : i32) -> void {
   spawn on(Topology::Device) {
     for b in 0..rows across blocks {
       let mut part = unsafe { Tensor<f32, [256], Memory::SMEM>::uninit() };
@@ -124,7 +124,7 @@ ensures reads_only(x)
 }
 
 pub fn reversed_sums(o : &mut Tensor<f32, [?], Memory::HBM>, x : &Tensor<f32, [?, ?], Memory::HBM>,
-rows : i32) -> void {
+  rows : i32) -> void {
   spawn on(Topology::Device) {
     for b in 0..rows across blocks {
       let mut part = unsafe { Tensor<f32, [256], Memory::SMEM>::uninit() };
@@ -141,7 +141,7 @@ rows : i32) -> void {
 }
 
 pub fn add_firsts(y : &mut Tensor<f32, [?], Memory::HBM>, x : &Tensor<f32, [?], Memory::HBM>,
-z : &mut Tensor<f32, [?], Memory::HBM>, rows : i32) -> void {
+  z : &mut Tensor<f32, [?], Memory::HBM>, rows : i32) -> void {
   spawn on(Topology::Device) {
     for b in 0..rows across blocks {
       y[b] = x[0] + z[0];

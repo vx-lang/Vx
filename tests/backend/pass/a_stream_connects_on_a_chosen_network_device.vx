@@ -66,8 +66,8 @@ fn main(root : Root) -> i32 {
     }
   }
   show("on the loopback device from 127.0.0.1", TcpStream::try_connect_on(network, &addr,
-  &loopback, &text("127.0.0.1:0")));
+    &loopback, &text("127.0.0.1:0")));
   show("on a device that does not exist", TcpStream::try_connect_on(network, &addr,
-  &text("vx-no-such0"), &text("127.0.0.1:0")));
+    &text("vx-no-such0"), &text("127.0.0.1:0")));
   return 0;
 }

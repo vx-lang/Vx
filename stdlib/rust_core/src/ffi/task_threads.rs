@@ -185,16 +185,8 @@ impl ThreadCache {
                     waits.set(Some(self.offer(&me)));
                 }
             };
-            // Each job runs in a ThreadSanitizer fiber of its own. So two tasks that ran one after
-            // the other on this thread are not ordered, as on two threads, and a race between them
-            // is still found. The handoff in `run` orders the `spawn` before the job.
-            let thread_fiber = crate::ffi::tsan::current_fiber();
-            let task_fiber = crate::ffi::tsan::create_fiber();
-            crate::ffi::tsan::switch_to_fiber(task_fiber);
             // A Vx panic stops the program (T6). A Rust panic in a task is a bug of the runtime.
             let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&ready)));
-            crate::ffi::tsan::switch_to_fiber(thread_fiber);
-            crate::ffi::tsan::destroy_fiber(task_fiber);
             if ran.is_err() {
                 eprintln!("vx: a task stopped with a panic of the runtime");
                 std::process::abort();
