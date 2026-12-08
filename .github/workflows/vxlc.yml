@@ -58,7 +58,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: ./.github/actions/install-rust
 
       # Restore the release cache saved by `test` in ci.yml on main. Never save a cache here.
       - name: Rust Cache
