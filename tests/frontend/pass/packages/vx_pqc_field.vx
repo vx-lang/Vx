@@ -1,7 +1,7 @@
 // RUN: vxc --package vx_pqc=packages/vx_pqc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
 // RUN: vxc -j 2 --package vx_pqc=packages/vx_pqc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
 //
-// vxc proves each contract of `vx_pqc::field` for every input, and the three contracts below,
+// vxc proves each contract of `vx_pqc::field` for every input, and the contracts below,
 // which use those contracts. A contract that it cannot prove is an error. Then the program prints
 // values at the edges of the inputs. Python computed each value from FIPS 203 and FIPS 204.
 
@@ -24,6 +24,78 @@ fn round_trip_10(y : u32) -> u32
 requires y < 1024u32
 ensures return == y {
   return compress_10(decompress_10(y));
+}
+
+// Lemma 1 of the Dilithium paper, which FIPS 204 uses: when z is at most gamma2 in size, UseHint
+// with the hint of z recovers the high part of r + z. Each contract that the proof uses calls
+// `high_bits_88(r)`, and the prover knows that each call gives the same value.
+fn use_hint_recovers_the_high_bits_88(z : i32, r : i32) -> i32
+requires 0i32 <= r && r < 8380417i32 && -95232i32 <= z && z <= 95232i32
+ensures return == high_bits_88(add_mod_q(r, z)) {
+  return use_hint_88(make_hint_88(z, r), r);
+}
+
+fn use_hint_recovers_the_high_bits_32(z : i32, r : i32) -> i32
+requires 0i32 <= r && r < 8380417i32 && -261888i32 <= z && z <= 261888i32
+ensures return == high_bits_32(add_mod_q(r, z)) {
+  return use_hint_32(make_hint_32(z, r), r);
+}
+
+// The second statement of Lemma 1: UseHint(h, r) * 2 gamma2 is at most 2 gamma2 + 1 from r,
+// modulo q. The result is the difference, from -(q - 1) / 2 to (q - 1) / 2.
+fn _use_hint_is_close_to_r_88(h : i32, r : i32) -> i32
+requires 0i32 <= r && r < 8380417i32 && 0i32 <= h && h <= 1i32
+ensures -190465i32 <= return && return <= 190465i32 {
+  let d = r - use_hint_88(h, r) * 190464i32;
+  if d > 4190208i32 {
+    return d - 8380417i32;
+  }
+  if d < -4190208i32 {
+    return d + 8380417i32;
+  }
+  return d;
+}
+
+fn _use_hint_is_close_to_r_32(h : i32, r : i32) -> i32
+requires 0i32 <= r && r < 8380417i32 && 0i32 <= h && h <= 1i32
+ensures -523777i32 <= return && return <= 523777i32 {
+  let d = r - use_hint_32(h, r) * 523776i32;
+  if d > 4190208i32 {
+    return d - 8380417i32;
+  }
+  if d < -4190208i32 {
+    return d + 8380417i32;
+  }
+  return d;
+}
+
+// The third statement of Lemma 1: the two hints give two different results.
+fn _each_hint_gives_its_own_result_88(r : i32) -> i32
+requires 0i32 <= r && r < 8380417i32
+ensures return != 0i32 {
+  return use_hint_88(1i32, r) - use_hint_88(0i32, r);
+}
+
+fn _each_hint_gives_its_own_result_32(r : i32) -> i32
+requires 0i32 <= r && r < 8380417i32
+ensures return != 0i32 {
+  return use_hint_32(1i32, r) - use_hint_32(0i32, r);
+}
+
+// Lemma 2 of the Dilithium paper: when the low part of r is below gamma2 - beta in size, adding
+// an s of at most beta in size does not change the high part.
+fn _small_changes_keep_the_high_bits_88(s : i32, r : i32, beta : i32) -> i32
+requires 0i32 <= r && r < 8380417i32 && 0i32 <= beta && beta < 95232i32 && -beta <= s && s <= beta
+requires -(95232i32 - beta) < low_bits_88(r) && low_bits_88(r) < 95232i32 - beta
+ensures return == high_bits_88(r) {
+  return high_bits_88(add_mod_q(r, s));
+}
+
+fn _small_changes_keep_the_high_bits_32(s : i32, r : i32, beta : i32) -> i32
+requires 0i32 <= r && r < 8380417i32 && 0i32 <= beta && beta < 261888i32 && -beta <= s && s <= beta
+requires -(261888i32 - beta) < low_bits_32(r) && low_bits_32(r) < 261888i32 - beta
+ensures return == high_bits_32(r) {
+  return high_bits_32(add_mod_q(r, s));
 }
 
 fn main() -> i32 {
@@ -67,5 +139,25 @@ fn main() -> i32 {
   println!("low_bits_32 {} {} {} {} {} {} {} {}", low_bits_32(0), low_bits_32(4096),
            low_bits_32(4097), low_bits_32(95232), low_bits_32(95233), low_bits_32(4190208),
            low_bits_32(8285184), low_bits_32(8380416));
+  // CHECK-NEXT: add_mod_q 8380416 0 0 8380415 1
+  println!("add_mod_q {} {} {} {} {}", add_mod_q(0, -1), add_mod_q(8380416, 1), add_mod_q(5, -5),
+           add_mod_q(8380416, 8380416), add_mod_q(0, -8380416));
+  // Each pair is MakeHint(z, r), then UseHint of that hint and r.
+  // CHECK-NEXT: hints 88 1 1 0 0 1 43 1 0 0 22 1 0
+  println!("hints 88 {} {} {} {} {} {} {} {} {} {} {} {}", make_hint_88(1, 95232),
+           use_hint_recovers_the_high_bits_88(1, 95232), make_hint_88(-1, 0),
+           use_hint_recovers_the_high_bits_88(-1, 0), make_hint_88(-95232, 8380416),
+           use_hint_recovers_the_high_bits_88(-95232, 8380416), make_hint_88(95232, 8285184),
+           use_hint_recovers_the_high_bits_88(95232, 8285184), make_hint_88(0, 4190208),
+           use_hint_recovers_the_high_bits_88(0, 4190208), make_hint_88(-1, 95233),
+           use_hint_recovers_the_high_bits_88(-1, 95233));
+  // CHECK-NEXT: hints 32 1 1 0 0 1 15 1 0 0 8 1 0
+  println!("hints 32 {} {} {} {} {} {} {} {} {} {} {} {}", make_hint_32(1, 261888),
+           use_hint_recovers_the_high_bits_32(1, 261888), make_hint_32(-1, 0),
+           use_hint_recovers_the_high_bits_32(-1, 0), make_hint_32(-261888, 8380416),
+           use_hint_recovers_the_high_bits_32(-261888, 8380416), make_hint_32(261888, 8118528),
+           use_hint_recovers_the_high_bits_32(261888, 8118528), make_hint_32(0, 4190208),
+           use_hint_recovers_the_high_bits_32(0, 4190208), make_hint_32(-1, 261889),
+           use_hint_recovers_the_high_bits_32(-1, 261889));
   return 0;
 }
