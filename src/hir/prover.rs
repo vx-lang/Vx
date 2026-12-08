@@ -10,6 +10,8 @@
 //
 //===----------------------------------------------------------------------===//
 
+mod bits;
+
 use crate::hir::vx_solver::{fnv1a, QUERIES_FOLDER};
 use crate::syntax::*;
 use std::io::Write;
@@ -37,6 +39,15 @@ pub struct SmtProver {
     /// the kind and the text of the operation: a `usize` operation that overflows, a cast to
     /// `usize` that does not fit, and a division or a remainder by 0.
     undefined_names: std::collections::HashMap<String, String>,
+    /// The bit-vector form of each fact that has one.
+    bits: bits::BitFacts,
+    /// The goal has only a bit-vector form, so the query has the logic QF_BV.
+    bit_goal: bool,
+    /// A fact has only a bit-vector form. A goal that the integer query does not prove is then
+    /// asked again with the logic QF_BV.
+    bit_facts: bool,
+    /// The goal has a bit-vector form.
+    goal_has_bits: bool,
 }
 
 /// The SMT sort of a term. A name that no fact uses as a condition is an `Int`.
@@ -73,6 +84,10 @@ impl SmtProver {
             sorts: std::collections::HashMap::new(),
             same_sort: Vec::new(),
             undefined_names: std::collections::HashMap::new(),
+            bits: bits::BitFacts::default(),
+            bit_goal: false,
+            bit_facts: false,
+            goal_has_bits: false,
         }
     }
 
@@ -123,7 +138,18 @@ impl SmtProver {
 
     pub fn prove(&self) -> Result<bool, String> {
         let folder = std::env::var_os(QUERIES_FOLDER);
-        self.prove_and_save(folder.as_deref().map(std::path::Path::new))
+        let folder = folder.as_deref().map(std::path::Path::new);
+        if self.bit_goal {
+            return self.prove_and_save(folder, true);
+        }
+        let answer = self.prove_and_save(folder, false);
+        // The integer query left out each fact that has only a bit-vector form.
+        if self.bit_facts && self.goal_has_bits && answer != Ok(false) {
+            if let Ok(false) = self.prove_and_save(folder, true) {
+                return Ok(false);
+            }
+        }
+        answer
     }
 
     /// The declarations and the assertions of the query. Each numbered name gets the number of
@@ -155,11 +181,19 @@ impl SmtProver {
     }
 
     /// `prove`, which also writes the query to `folder` when there is one.
-    fn prove_and_save(&self, folder: Option<&std::path::Path>) -> Result<bool, String> {
-        let body = self.script_body()?;
+    fn prove_and_save(&self, folder: Option<&std::path::Path>, bits: bool) -> Result<bool, String> {
+        let body = if bits {
+            self.bits.body()
+        } else {
+            self.script_body()?
+        };
 
         use crate::hir::vx_solver::{Answer, Choice};
-        let logic = if self.nonlinear { "QF_NIA" } else { "QF_LIA" };
+        let logic = match (bits, self.nonlinear) {
+            (true, _) => "QF_BV",
+            (false, true) => "QF_NIA",
+            (false, false) => "QF_LIA",
+        };
         let z3_script = format!(
             "(set-option :rlimit {Z3_STEP_LIMIT})\n(set-logic {logic})\n{body}(check-sat)\n"
         );
@@ -205,9 +239,37 @@ impl SmtProver {
     /// Add `expr` as a fact. `type_of` gives an expression's integer type, so that the prover knows
     /// the width of an operation on it, and its range.
     pub fn add_constraint(&mut self, expr: &Expr, type_of: IntTypeOf) -> Result<(), String> {
-        let smt_expr = self.lower_expr(expr, type_of, None, Some(Sort::Bool))?;
-        self.assertions.push(smt_expr);
-        Ok(())
+        // A fact with no bit-vector form only stays out of the queries that have that logic.
+        let has_bits = self.bits.add(expr, type_of).is_ok();
+        match self.lower_expr(expr, type_of, None, Some(Sort::Bool)) {
+            Ok(smt_expr) => {
+                self.assertions.push(smt_expr);
+                Ok(())
+            }
+            Err(_) if has_bits => {
+                self.bit_facts = true;
+                Ok(())
+            }
+            Err(why) => Err(why),
+        }
+    }
+
+    /// Adds the condition `expr`, the negation of the goal of the proof. When it has no integer
+    /// form, but has a bit-vector form, the query has the logic QF_BV and the bit-vector form of
+    /// each fact. A goal with both forms gets the integer query first.
+    pub fn add_goal(&mut self, expr: &Expr, type_of: IntTypeOf) -> Result<(), String> {
+        self.goal_has_bits = self.bits.add(expr, type_of).is_ok();
+        match self.lower_expr(expr, type_of, None, Some(Sort::Bool)) {
+            Ok(smt_expr) => {
+                self.assertions.push(smt_expr);
+                Ok(())
+            }
+            Err(_) if self.goal_has_bits => {
+                self.bit_goal = true;
+                Ok(())
+            }
+            Err(why) => Err(why),
+        }
     }
 
     /// The SMT term of the value `expr`, for a goal that the caller builds.
@@ -616,6 +678,7 @@ const NUMBERED_NAMES: &[&str] = &[
     "remainder.undefined.",
     "shift.undefined.",
     "cast.undefined.",
+    "bits.undefined.",
 ];
 
 /// The prefix of `name`, a symbol such as `|$end_3|`, when it is a prefix of `NUMBERED_NAMES`
@@ -763,12 +826,14 @@ fn prove_with_z3(script: &str) -> Asked {
 /// conflict or a propagation of the SAT solver, a pivot, a branch or a cut of simplex, or a
 /// lemma of a product. It counts steps, not seconds, so the answer is the same on every machine.
 /// In a run of the test suite, each linear query (QF_LIA) needed at most 923 steps, and each
-/// nonlinear one (QF_NIA) that the solver answered at most 9834.
+/// nonlinear one (QF_NIA) that the solver answered at most 9834. A bit-vector query (QF_BV) counts
+/// each propagation on the bits of each value. A shift of a 32-bit value by a variable needed more
+/// than 100,000 steps, and took 0.12 s with 1,000,000.
 fn vx_step_limit(logic: &str) -> u64 {
-    if logic == "QF_NIA" {
-        20_000
-    } else {
-        10_000
+    match logic {
+        "QF_NIA" => 20_000,
+        "QF_BV" => 1_000_000,
+        _ => 10_000,
     }
 }
 
@@ -1440,13 +1505,8 @@ mod tests {
         }
     }
 
-    /// Adds the fact `lhs op rhs == 0` on i64 values.
-    fn add_i64_fact(
-        prover: &mut SmtProver,
-        lhs: &str,
-        op: BinaryOp,
-        rhs: &str,
-    ) -> Result<(), String> {
+    /// The fact `lhs op rhs == 0` on i64 values.
+    fn i64_fact(lhs: &str, op: BinaryOp, rhs: &str) -> Expr {
         let operand = |text: &str| match text.parse::<i64>() {
             Ok(_) => Expr::Number(NumberExpr::new(
                 text.into(),
@@ -1455,7 +1515,7 @@ mod tests {
             )),
             Err(_) => Expr::Identifier(IdentifierExpr::new(text.into(), Span::default())),
         };
-        let fact = Expr::RelationalOp(RelationalOpExpr::new(
+        Expr::RelationalOp(RelationalOpExpr::new(
             Box::new(Expr::BinaryOp(BinaryOpExpr::new(
                 Box::new(operand(lhs)),
                 op,
@@ -1465,12 +1525,50 @@ mod tests {
             RelationalOp::Eq,
             Box::new(operand("0")),
             Span::default(),
-        ));
-        let i64_names = |e: &Expr| match e {
+        ))
+    }
+
+    /// Each name of a test is an i64 whose range is a fact.
+    fn i64_names(e: &Expr) -> Option<(ElementType, bool)> {
+        match e {
             Expr::Identifier(_) => Some((ElementType::I64, true)),
             _ => None,
-        };
-        prover.add_constraint(&fact, &i64_names)
+        }
+    }
+
+    /// Lowers the fact `lhs op rhs == 0` on i64 values to its integer form.
+    fn add_i64_fact(
+        prover: &mut SmtProver,
+        lhs: &str,
+        op: BinaryOp,
+        rhs: &str,
+    ) -> Result<(), String> {
+        let fact = i64_fact(lhs, op, rhs);
+        prover
+            .lower_expr(&fact, &i64_names, None, Some(Sort::Bool))
+            .map(|_| ())
+    }
+
+    /// A fact with no integer form, but with a bit-vector form, is kept for a bit-vector query.
+    #[test]
+    fn a_fact_with_only_a_bit_vector_form_is_kept() {
+        let mut prover = SmtProver::new();
+        let fact = i64_fact("x", BinaryOp::BitXor, "y");
+        assert_eq!(prover.add_constraint(&fact, &i64_names), Ok(()));
+        assert!(
+            prover.bit_facts,
+            "the fact did not mark the facts for a bit-vector query"
+        );
+        assert!(prover.assertions.is_empty(), "the fact got an integer form");
+        // `/` has no bit-vector form, and `^` has no integer form.
+        let both = Expr::LogicalOp(LogicalOpExpr::new(
+            Box::new(i64_fact("x", BinaryOp::Div, "y")),
+            LogicalOp::And,
+            Box::new(i64_fact("x", BinaryOp::BitXor, "y")),
+            Span::default(),
+        ));
+        let mut prover = SmtProver::new();
+        assert!(prover.add_constraint(&both, &i64_names).is_err());
     }
 
     /// Lower `lhs op rhs` as a fact on i64 values and say whether z3 needs nonlinear arithmetic.
@@ -1711,7 +1809,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
         let mut prover = SmtProver::new();
         prover.add_smt("(< 2 1)".to_string());
-        assert_eq!(prover.prove_and_save(Some(&folder)), Ok(false));
+        assert_eq!(prover.prove_and_save(Some(&folder), false), Ok(false));
         let calls = std::fs::read_to_string(folder.join("calls.txt")).unwrap();
         let hash = calls.split(' ').next().unwrap();
         let query = std::fs::read_to_string(folder.join(format!("{hash}.smt2"))).unwrap();

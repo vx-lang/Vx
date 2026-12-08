@@ -3817,7 +3817,7 @@ impl<'a> TypeChecker<'a> {
             span: Span::default(),
         });
         if prover
-            .add_constraint(&negated_expr, &|n| self.prover_int_type(n))
+            .add_goal(&negated_expr, &|n| self.prover_int_type(n))
             .is_err()
         {
             return false;
