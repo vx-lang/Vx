@@ -1121,8 +1121,8 @@ impl BorrowCx {
     }
 
     /// Start the next branch of an `if` or a `match` from `before`, the borrows before its first
-    /// branch. Answers what the branch just checked left, for [`Self::add_back`] after the last
-    /// branch: a borrow that one branch ended still holds on the path through another.
+    /// branch. Answers what the branch just checked left, for [`Self::add_back_branch`] after the
+    /// last branch: a borrow that one branch ended still holds on the path through another.
     pub(crate) fn next_branch(
         &mut self,
         before: &HashMap<Symbol, Vec<BorrowRecord>>,
@@ -1151,14 +1151,14 @@ impl BorrowCx {
 
     /// Add back every borrow in `branch` beyond what is in the table now: the borrows one
     /// branch made, joined with the other branches'.
-    pub(crate) fn add_back(&mut self, branch: HashMap<Symbol, Vec<BorrowRecord>>) {
+    pub(crate) fn add_back_branch(&mut self, branch: HashMap<Symbol, Vec<BorrowRecord>>) {
         for (base, record) in Self::added_copies(&self.active_borrows, &branch) {
             self.record_again(&base, record);
         }
     }
 
     /// Add back each of `records` that is not in the table now.
-    pub(crate) fn add_back_records(&mut self, records: Vec<(Symbol, BorrowRecord)>) {
+    pub(crate) fn add_back(&mut self, records: Vec<(Symbol, BorrowRecord)>) {
         for (base, record) in records {
             let present = self
                 .active_borrows

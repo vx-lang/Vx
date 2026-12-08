@@ -1822,7 +1822,7 @@ impl<'a> TypeChecker<'a> {
         // The body may run no times, so a borrow from before the loop can still hold after it, as
         // after an `if` with no `else`: `r = &w` in the body does not end the borrow `r` held.
         let after_body = self.borrow.next_branch(&borrows_before_body);
-        self.borrow.add_back(after_body);
+        self.borrow.add_back_branch(after_body);
         let at_the_end = self.pointer_facts.clone();
         // The value of `i` where the loop ends gets a new name, so that a fact about it stays
         // after the end of the scope of `i`.
@@ -1869,7 +1869,7 @@ impl<'a> TypeChecker<'a> {
     ) {
         let end = self.branch_end(body);
         let exits = self.borrow.loop_exits.pop().expect("pushed by the loop");
-        self.borrow.add_back_records(exits.borrows_at_break);
+        self.borrow.add_back(exits.borrows_at_break);
         let changed_in_loop = std::mem::replace(&mut self.changed_vars, exits.changed_before);
         self.changed_vars.extend(changed_in_loop.iter().cloned());
         self.check_tasks_in_loop(outer_depth, &changed_in_loop, span);

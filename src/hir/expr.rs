@@ -239,7 +239,7 @@ impl<'a> TypeChecker<'a> {
                     Vec::new()
                 };
                 self.restore_borrows_keeping_held(saved_borrows);
-                self.borrow.add_back_records(given);
+                self.borrow.add_back(given);
                 self.settle_mut_borrow_call(expr, &before, &scopes);
                 // `check_statement` asks this of every other statement.
                 self.check_frame_escape(s);

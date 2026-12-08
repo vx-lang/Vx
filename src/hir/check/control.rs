@@ -523,7 +523,7 @@ impl<'a> TypeChecker<'a> {
                 (base, r)
             })
             .collect();
-        self.borrow.add_back_records(kept);
+        self.borrow.add_back(kept);
     }
 
     /// Each borrow that one of `names` holds.
@@ -980,10 +980,10 @@ impl<'a> TypeChecker<'a> {
         // A branch that ends in `return`, `break` or `continue` leaves no borrow for the code
         // after the `if`. The loop keeps what a `break` or a `continue` holds.
         match (then_ends, else_ends) {
-            (false, false) => self.borrow.add_back(then_borrows),
+            (false, false) => self.borrow.add_back_branch(then_borrows),
             (false, true) => {
                 self.borrow.restore(HashMap::new());
-                self.borrow.add_back(then_borrows);
+                self.borrow.add_back_branch(then_borrows);
             }
             (true, false) => {}
             // Neither branch reaches the code after the `if`, so neither adds a borrow after it.
@@ -2081,7 +2081,7 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
                 for arm in arm_borrows {
-                    self.borrow.add_back(arm);
+                    self.borrow.add_back_branch(arm);
                 }
                 // With no `_` arm, the value may match no arm at all.
                 if !has_wildcard || values_after_arms.is_empty() {

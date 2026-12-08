@@ -664,7 +664,7 @@ impl<'a> TypeChecker<'a> {
         for (_, record) in &mut leaving {
             record.carried_from = None;
         }
-        self.borrow.add_back_records(leaving);
+        self.borrow.add_back(leaving);
     }
 
     /// A pass that starts with a carried borrow in `a` can copy it to `b` (`b = a`), and `b`
