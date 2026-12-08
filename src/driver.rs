@@ -711,9 +711,7 @@ impl CompilerDriver {
         let compiled = if jobs == 1 {
             compile()
         } else {
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(jobs)
-                .build()
+            let pool = crate::config::compiler_thread_pool(jobs)
                 .map_err(|e| format!("could not start {jobs} compiler threads: {e}"))?;
             pool.install(compile)
         };

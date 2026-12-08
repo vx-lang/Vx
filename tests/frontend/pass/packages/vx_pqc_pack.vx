@@ -1,0 +1,46 @@
+// RUN: vxc --package vx_pqc=packages/vx_pqc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc -j 2 --package vx_pqc=packages/vx_pqc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// vxc proves each contract of `vx_pqc::pack`, and the two round trips below, which use those
+// contracts. Then the program prints the bytes of a few groups, their coefficients and the key
+// check. Python computed each value from FIPS 203.
+
+import vx_pqc::pack;
+
+// Decode after encode gives back each coefficient (FIPS 203).
+fn round_trip_first(c0 : u32, c1 : u32) -> u32
+requires c0 < 4096u32 && c1 < 4096u32
+ensures return == c0 {
+  return decode_12_first(encode_12_byte_0(c0, c1), encode_12_byte_1(c0, c1), encode_12_byte_2(c0, c1));
+}
+
+fn round_trip_second(c0 : u32, c1 : u32) -> u32
+requires c0 < 4096u32 && c1 < 4096u32
+ensures return == c1 {
+  return decode_12_second(encode_12_byte_0(c0, c1), encode_12_byte_1(c0, c1), encode_12_byte_2(c0, c1));
+}
+
+fn show(c0 : u32, c1 : u32) -> void
+requires c0 < 4096u32 && c1 < 4096u32 {
+  let b0 = encode_12_byte_0(c0, c1);
+  let b1 = encode_12_byte_1(c0, c1);
+  let b2 = encode_12_byte_2(c0, c1);
+  println!("{} {} -> {} {} {} -> {} {}, reduced {}", c0, c1, b0, b1, b2, decode_12_first(b0, b1, b2),
+           decode_12_second(b0, b1, b2), coefficients_are_reduced(b0, b1, b2));
+  return;
+}
+
+fn main() -> i32 {
+  // CHECK: 0 0 -> 0 0 0 -> 0 0, reduced 1
+  show(0u32, 0u32);
+  // CHECK-NEXT: 4095 1 -> 255 31 0 -> 4095 1, reduced 0
+  show(4095u32, 1u32);
+  // 3328 is q - 1, and 3329 is q.
+  // CHECK-NEXT: 3328 3329 -> 0 29 208 -> 3328 3329, reduced 0
+  show(3328u32, 3329u32);
+  // CHECK-NEXT: 2748 291 -> 188 58 18 -> 2748 291, reduced 1
+  show(2748u32, 291u32);
+  // CHECK-NEXT: round trip 4095 3328
+  println!("round trip {} {}", round_trip_first(4095u32, 1u32), round_trip_second(7u32, 3328u32));
+  return 0;
+}

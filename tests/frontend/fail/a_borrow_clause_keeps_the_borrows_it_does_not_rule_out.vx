@@ -97,7 +97,7 @@ fn the_result_keeps_what_it_points_into() -> i64 {
 
 fn main() -> i32 {
   return (found_keeps_the_vector() + an_item_holds_the_vector() + get_keeps_the_holder()
-  + the_result_keeps_what_it_points_into()) as i32;
+    + the_result_keeps_what_it_points_into()) as i32;
 }
 
 // CHECK: 4 error(s) emitted

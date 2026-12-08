@@ -1624,6 +1624,31 @@ impl<'c> MeliorGenerator<'c> {
                     melior::ir::attribute::Attribute::unit(self.context),
                 )]);
             }
+            // A narrow number goes to and from C widened, as `c_widening` says.
+            let params = ext.params.iter().map(|(_, t)| t);
+            if params
+                .chain([&ext.return_type])
+                .any(|t| c_widening(t).is_some())
+            {
+                assert_eq!(
+                    arg_tys.len(),
+                    ext.params.len(),
+                    "each parameter of extern '{name}' is one MLIR parameter"
+                );
+                let mark =
+                    |t: &syntax::Type| c_widening(t).map_or("{}".into(), |m| format!("{{{m}}}"));
+                let args: Vec<String> = ext.params.iter().map(|(_, t)| mark(t)).collect();
+                let mut attrs = vec![("arg_attrs", format!("[{}]", args.join(", ")))];
+                if !actual_ret_tys.is_empty() {
+                    attrs.push(("res_attrs", format!("[{}]", mark(&ext.return_type))));
+                }
+                for (key, text) in attrs {
+                    let attr = melior::ir::Attribute::parse(self.context, &text)
+                        .ok_or_else(|| LowerError::from(format!("bad {key} {text}")))?;
+                    builder = builder
+                        .add_attributes(&[(melior::ir::Identifier::new(self.context, key), attr)]);
+                }
+            }
 
             let region = melior::ir::Region::new();
             let func_op = builder.add_regions([region]).build()?;
@@ -1879,7 +1904,11 @@ impl<'c> MeliorGenerator<'c> {
         per_arg.extend(func.params.iter().map(|(_, ty)| match owned_tensor(ty) {
             Some(None) => "{vx.owned}".to_string(),
             Some(Some(p)) => self.placed_attr(&p),
-            None => self.borrowed_tensor_attr(ty),
+            // C passes a narrow number to an `extern fn` widened.
+            None => match c_widening(ty).filter(|_| func.exported) {
+                Some(mark) => format!("{{{mark}}}"),
+                None => self.borrowed_tensor_attr(ty),
+            },
         }));
         let text = format!("[{}]", per_arg.join(", "));
         let attr = melior::ir::Attribute::parse(self.context, &text)
@@ -1889,6 +1918,8 @@ impl<'c> MeliorGenerator<'c> {
             (0, Some(Some(p))) => Some(self.placed_attr(&p)),
             // A returned reference names a tensor that the caller does not own.
             _ if self.returns_reference(&func.name) => Some("{vx.reference}".to_string()),
+            // An `extern fn` gives a narrow result back to C widened.
+            _ if func.exported => c_widening(&func.return_type).map(|m| format!("{{{m}}}")),
             _ => None,
         };
         if let Some(attr) = result_attr {
@@ -3217,6 +3248,15 @@ impl<'c> MeliorGenerator<'c> {
                 return Ok(n.value.to_string());
             } else if let syntax::Expr::StringLiteral(s) = &**expr {
                 return Ok(s.value.to_string());
+            } else if let Some(value) = crate::syntax::types::const_value_text(expr) {
+                // `8 / 2` and `4` are one type, so they get one name.
+                return Ok(value);
+            } else if let Some(key) = crate::syntax::identity::const_key(expr) {
+                // Without the places in the source, so `N + 1` written twice is one name.
+                return Ok(key
+                    .chars()
+                    .map(|c| if c.is_alphanumeric() { c } else { '_' })
+                    .collect());
             } else {
                 return Ok(format!("{:?}", expr)
                     .replace(" ", "_")
@@ -4038,6 +4078,20 @@ pub(crate) fn gets_device_pointer<'a>(params: impl IntoIterator<Item = &'a synta
         matches!(t, syntax::Type::Pointer(_, Some(place), _)
             if place.space != syntax::MemorySpace::CPUDRAM)
     })
+}
+
+/// The mark of a parameter or a result of type `ty` of a C function. On x86-64, the C ABI widens a
+/// number narrower than 32 bits to 32 bits: a `u8`, `u16` or `bool` with zeros, and an `i8` or
+/// `i16` with its sign bit. clang marks such a number `zeroext` or `signext`, and a C function
+/// that clang builds reads all 32 bits. `vx-c-abi` removes the marks on a target whose C ABI does
+/// not widen.
+pub(crate) fn c_widening(ty: &syntax::Type) -> Option<&'static str> {
+    use syntax::ElementType::{Bool, I16, I8, U16, U8};
+    match ty {
+        syntax::Type::Scalar(U8 | U16 | Bool) => Some("llvm.zeroext"),
+        syntax::Type::Scalar(I8 | I16) => Some("llvm.signext"),
+        _ => None,
+    }
 }
 
 /// Whether an address space is on-chip scratch: shared memory or per-thread memory.

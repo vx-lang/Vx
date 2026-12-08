@@ -178,6 +178,11 @@ impl ThreadCache {
             woken: Condvar::new(),
         });
         let mut job = first;
+        // Each task uses the stack below this frame. ThreadSanitizer keeps its record of memory in
+        // cells of 8 bytes.
+        let here = 0u8;
+        let stack_top = (std::hint::black_box(&here) as *const u8 as usize) & !7;
+        let stack_bottom = crate::ffi::tsan::stack_bottom().unwrap_or(stack_top);
         loop {
             let waits = std::cell::Cell::new(None);
             let ready = || {
@@ -185,8 +190,12 @@ impl ThreadCache {
                     waits.set(Some(self.offer(&me)));
                 }
             };
+            // Each task starts on a new stack, as on a new thread. Else ThreadSanitizer takes the
+            // local variables of two tasks that ran here one after the other for a race.
+            crate::ffi::tsan::start_a_new_stack(stack_bottom, stack_top);
             // A Vx panic stops the program (T6). A Rust panic in a task is a bug of the runtime.
             let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&ready)));
+            crate::ffi::tsan::end_the_stack(stack_bottom, stack_top);
             if ran.is_err() {
                 eprintln!("vx: a task stopped with a panic of the runtime");
                 std::process::abort();
