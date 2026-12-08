@@ -143,7 +143,7 @@ What the standard library will not contain:
   errors. The doc comment has a "Panics" line that says when.
 - **A5. A checked form first, an unchecked form second.** `get` checks the index. `get_unchecked`
   is `unsafe`, and its doc comment gives its precondition in a "Safety" section (D4). Only the
-  proven form of C3 states a precondition as a `requires`.
+  proven form of C3, such as `get_proven`, states a precondition as a `requires`.
 - **A6. Host containers use 64-bit sizes and indices.** A new API in the allocation layer or the
   OS layer does not use `i32` for a length, a capacity or an index. Device code is different. On
   a GPU, 64-bit index arithmetic costs registers and instructions. The indices of `across` loops
@@ -241,10 +241,10 @@ This replaces the "ecosystem delegation" plan of `docs/std_library_design.md`.
 - **C3. An access has up to three forms.**
   - A checked form, such as `get`. It checks at run time and panics on a bad index. This is the
     default form. Its call asks the prover nothing.
-  - A proven form. It has a `requires`, such as `i < self.len()`, and no run-time check. It needs
-    no `unsafe`, because the caller's proof replaces the check. Rust, Zig and Mojo cannot offer
-    this form without `unsafe`. It has its own name, so that a call shows that it needs a proof.
-    Q20 asks for that name.
+  - A proven form, such as `get_proven`. It has a `requires`, such as `i < self.len()`, and no
+    run-time check. It needs no `unsafe`, because the caller's proof replaces the check. Rust,
+    Zig and Mojo cannot offer this form without `unsafe`. Its name ends in `_proven`, as the
+    `unsafe` form ends in `_unchecked` (A5). So a call shows that it needs a proof.
   - An `unsafe` form, such as `get_unchecked`, for a caller whose proof the prover cannot follow.
 - **C4. A contract is part of the API.** A stronger `requires` or a weaker `ensures` can break a
   caller. Such a change goes through deprecation (Section 6).
@@ -606,8 +606,6 @@ code. A GPU batch hash, such as SHA-256 over many blocks, could be a distinctive
 
 ## 8. Where today's modules go
 
-| Today | Proposed place | Note |
-|---|---|---|
 The table lists every module under `stdlib/` on 7 December 2026.
 
 | Today | Proposed place | Note |
@@ -660,7 +658,8 @@ The table lists every module under `stdlib/` on 7 December 2026.
   becomes a package in a `libs/` directory of this repository: `libs/nn`, `libs/llama`,
   `libs/bulk_hash` and `libs/graph`. CI builds and tests each one. A program asks for a package
   with the existing `--package` flag, and the import line names the package. For example,
-  `vxc app.vx --package nn=libs/nn` lets `app.vx` write `import nn::decoder;`. `libs/` is not a default search root, so a program that does not ask for `nn` cannot import it.
+  `vxc app.vx --package nn=libs/nn` lets `app.vx` write `import nn::decoder;`. `libs/` is not
+  a default search root, so a program that does not ask for `nn` cannot import it.
   Separate repositories must wait: Vx has no package manager yet (#1275), and two Vx objects
   cannot be linked into one library today (#3434). When a library moves to its own repository
   later, only the directory after `=` changes. The import line stays the same. The move is
@@ -692,9 +691,9 @@ The table lists every module under `stdlib/` on 7 December 2026.
   impls (`derive`) for `Clone`, `Hash`, `PartialEq` and debug output? Both are language decisions,
   but the library API depends on them.
 - **Q11. Size type.** Are lengths and indices of host containers `usize` or `i64`? Vx's `usize`
-  traps on overflow, and its range is 0 to 2^63 - 1. Which index type does device code use? Today the indices
-  of `across` loops and of the atomic tensor functions are `i32`. Before a kernel starts, the
-  host checks the size, so that these indices do not overflow (A6).
+  traps on overflow, and its range is 0 to 2^63 - 1. Which index type does device code use?
+  Today the indices of `across` loops and of the atomic tensor functions are `i32`. Before a
+  kernel starts, the host checks the size, so that these indices do not overflow (A6).
 - **Q14. Allocation failure.** Does a failed allocation abort, as in Rust, or return an error, as
   in Zig? A device with a fixed amount of memory may need the error.
 
@@ -725,8 +724,9 @@ The table lists every module under `stdlib/` on 7 December 2026.
   (`std::algo::smt`), and Z3 is optional. Each compile also checks the library's bodies again,
   until the library ships precompiled (#220). I did not measure this cost. Is it acceptable, and
   what is the limit?
-- **Q20. The proven form of an access.** The proven form in C3 has its own name. What is that
-  name, for example `at`? Does every container have one?
+- **Q20. The proven form of an access. Name closed.** The name of the proven form in C3 ends in
+  `_proven`, as in `get_proven`. The review agreed. One part stays open: does every container
+  have a proven form?
 
 **Process**
 
