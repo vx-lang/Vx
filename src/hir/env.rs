@@ -2588,7 +2588,7 @@ impl<'a> TypeChecker<'a> {
         // without one is checked here, from what is known at the end.
         if !exits && !self.speculating {
             self.prove_pointer_ensures(None, func.span, "at the end of the body");
-            // These name each hidden parameter by its new name.
+            // The `ensures` as each `return` reads them.
             for ens in self.consteval.current_ensures.clone() {
                 if !self.prove_expr(&ens) {
                     self.errors.error_with_code(
