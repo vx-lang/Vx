@@ -641,6 +641,15 @@ void *vx_plugin_alloc_and_transfer(size_t bytes, void *host_ptr,
   if (vx_routing_try_alloc(bytes, host_ptr, topology_id, &remote)) {
     return remote;
   }
+  // The program frees a tensor in CPU memory with `free`, so CPU memory comes
+  // from `malloc` and never from a Metal buffer.
+  if (topology_id == VX_TOPO_CPU) {
+    void *ptr = malloc(bytes);
+    if (ptr && host_ptr) {
+      memcpy(ptr, host_ptr, bytes);
+    }
+    return ptr;
+  }
   // A read-only mapping of a file, such as the weights of a model, needs no
   // copy.
   if (void *mapped = vx_metal_map_copy(host_ptr, bytes)) {
