@@ -3686,7 +3686,9 @@ impl<'a> TypeChecker<'a> {
                 _ => None,
             }
         }
-        hir::prover::with_integer_types(expr, &|e| match declared_type(
+        // A `const` in the contract is its value, not a variable of the caller with its name.
+        let expr = self.with_const_values(expr, params);
+        hir::prover::with_integer_types(&expr, &|e| match declared_type(
             self,
             e,
             params,
@@ -3697,6 +3699,50 @@ impl<'a> TypeChecker<'a> {
             }
             _ => None,
         })
+    }
+
+    /// `contract`, a `requires` or an `ensures` of a function with the parameters `params`, with
+    /// the value of each module `const` that it names. A parameter or an extent name with the
+    /// name of a `const` hides the `const`.
+    pub(crate) fn with_const_values(
+        &self,
+        contract: &Expr,
+        params: &[(crate::symbol::Symbol, Type)],
+    ) -> Expr {
+        let extents = crate::syntax::types::extent_names(params);
+        let mut values = HashMap::new();
+        crate::syntax::visit_expr(contract, &mut |e| {
+            let Expr::Identifier(id) = e else {
+                return;
+            };
+            let hidden = params.iter().any(|(p, _)| *p == id.name)
+                || extents.iter().any(|(n, _, _)| *n == id.name);
+            if !hidden {
+                if let Some(value) = self.module_const_literal(&id.name) {
+                    values.insert(id.name.clone(), value);
+                }
+            }
+        });
+        hir::prover::substitute_names(contract, &values)
+    }
+
+    /// At the start of the body of a function with the parameters `params`: gives each `const`
+    /// in its `requires`, which are the facts so far, and in its `ensures` its value. A call of
+    /// the function reads its contracts in the same way.
+    pub(crate) fn give_consts_their_values_in_the_contracts(
+        &mut self,
+        params: &[(crate::symbol::Symbol, Type)],
+    ) {
+        let requires = std::mem::take(&mut self.consteval.constraints);
+        self.consteval.constraints = requires
+            .iter()
+            .map(|e| self.with_const_values(e, params))
+            .collect();
+        let ensures = std::mem::take(&mut self.consteval.current_ensures);
+        self.consteval.current_ensures = ensures
+            .iter()
+            .map(|e| self.with_const_values(e, params))
+            .collect();
     }
 
     /// The integer type of an expression. Parameters and saved old values have range facts.

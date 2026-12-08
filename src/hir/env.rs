@@ -2537,6 +2537,7 @@ impl<'a> TypeChecker<'a> {
             self.consteval.constraints.push(req.clone());
         }
         self.start_pointer_facts(func);
+        self.give_consts_their_values_in_the_contracts(&func.params);
 
         // Pre-scan: gather the value contracts the consumer's asserts impose, so a
         // transfer seam (checked before the consumer's spawn body) can consult them.
@@ -2585,12 +2586,9 @@ impl<'a> TypeChecker<'a> {
         // without one is checked here, from what is known at the end.
         if !exits && !self.speculating {
             self.prove_pointer_ensures(None, func.span, "at the end of the body");
-            for ens in func
-                .ensures
-                .iter()
-                .filter(|e| crate::hir::check::atomic_contracts::is_prover_clause(e))
-            {
-                if !self.prove_expr(ens) {
+            // The `ensures` as each `return` reads them.
+            for ens in self.consteval.current_ensures.clone() {
+                if !self.prove_expr(&ens) {
                     self.errors.error_with_code(
                         crate::diagnostic::DiagnosticCode::E8001,
                         format!(
