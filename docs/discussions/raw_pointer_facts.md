@@ -61,7 +61,10 @@ new base for:
 The pointer functions of `core::ptr` keep the base. `offset(p, k)` and `offset_mut(p, k)` have the
 base of `p`, and the offset of `p` plus `k`. `add` and `sub` and their `_mut` forms add `k` or `-k`.
 A cast between `*const T` and `*mut T` keeps the base and the offset. A cast to another element
-type makes a new base.
+type makes a new base. So does a change of the element type with no cast, in a `let` with a type,
+an assignment, an argument or a `return`, as in `let f : *mut f32 = raw;` for `raw : *mut i8`.
+The new base has the memory of the old one. A change between integers of the same width, such as
+`i8` and `u8`, keeps the base, because the count of elements stays the same.
 
 The state maps each local variable of a raw pointer type to its base and offset. `let q = p;`
 copies the entry of `p`.

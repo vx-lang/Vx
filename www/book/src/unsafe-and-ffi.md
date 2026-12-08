@@ -113,6 +113,12 @@ the body ends the facts at the start of the body, because an earlier pass can ru
 clause cannot be a function value yet, because a call through the value would not prove the
 clause.
 
+A pointer to `i8` converts to a pointer to any type with no cast. But `n` bytes are not `n`
+values of a wider type. So after `let f : *mut f32 = raw;` for `raw : *mut i8`, the compiler
+knows nothing about `f`. The same is true for an assignment, an argument or a `return` that
+changes the element type. A change between integers of the same width, such as `i8` and `u8`,
+keeps what the compiler knows.
+
 `ensures !frees(p)` says that a call frees no memory that it reaches through `p`. Then a call
 keeps the facts about the memory of its argument, and the compiler checks the body against the
 clause. The compiler also finds `!frees(p)` itself when the body only reads and writes through
