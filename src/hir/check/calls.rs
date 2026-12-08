@@ -350,15 +350,16 @@ impl<'a> TypeChecker<'a> {
     /// parameter (when kind-compatible: an integer literal to an integer parameter, a float literal
     /// to a float parameter). A non-literal argument is returned unchanged, so a genuine typed-value
     /// mismatch (`f(some_i64)` into an `i32` parameter) is left for the caller's `is_assignable`
-    /// check to reject — the programmer writes an explicit `as`. Returns the argument's type after
-    /// refinement.
+    /// check to reject — the programmer writes an explicit `as`. A literal with a suffix, such as
+    /// `5u64`, keeps the type of its suffix. Returns the argument's type after refinement.
     pub(crate) fn refine_literal_arg(
         &mut self,
         arg: &mut Expr,
         param_ty: &Type,
         arg_ty: &Type,
     ) -> Type {
-        if let Some(n) = crate::hir::expr::numeric_literal_mut(arg) {
+        let literal = crate::hir::expr::numeric_literal_mut(arg).filter(|n| !n.has_suffix());
+        if let Some(n) = literal {
             if let Some(elem) = expected_numeric_elem(param_ty, &n.value) {
                 let was_usize = n.ty == Some(ElementType::USize);
                 n.ty = Some(elem.clone());
