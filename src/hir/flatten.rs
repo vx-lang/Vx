@@ -568,14 +568,17 @@ impl InferLocals {
 fn push_unknown_pattern_bindings(pat: &crate::syntax::Pattern, locals: &mut InferLocals) {
     match pat {
         crate::syntax::Pattern::Identifier(n) => locals.push(n.clone(), None, None),
-        crate::syntax::Pattern::EnumVariant(_, _, Some(pats)) => {
+        crate::syntax::Pattern::EnumVariant {
+            payload: Some(pats),
+            ..
+        } => {
             for p in pats {
                 push_unknown_pattern_bindings(p, locals);
             }
         }
         crate::syntax::Pattern::Wildcard
         | crate::syntax::Pattern::Literal(_)
-        | crate::syntax::Pattern::EnumVariant(_, _, None) => {}
+        | crate::syntax::Pattern::EnumVariant { payload: None, .. } => {}
     }
 }
 
@@ -2835,14 +2838,19 @@ impl<'r> Lowerer<'r> {
         match pattern {
             crate::syntax::Pattern::Wildcard
             | crate::syntax::Pattern::Literal(_)
-            | crate::syntax::Pattern::EnumVariant(_, _, None) => {}
+            | crate::syntax::Pattern::EnumVariant { payload: None, .. } => {}
             crate::syntax::Pattern::Identifier(n) => {
                 locals.push(n.clone(), subj_lty.cloned(), subj_ast.cloned());
             }
-            crate::syntax::Pattern::EnumVariant(pattern_en, variant, Some(pats)) => {
+            crate::syntax::Pattern::EnumVariant {
+                enum_name,
+                type_args,
+                variant_name: variant,
+                payload: Some(pats),
+            } => {
                 let enum_ty = subj_ast
                     .cloned()
-                    .unwrap_or_else(|| Type::Enum(pattern_en.to_string().into(), None));
+                    .unwrap_or_else(|| pattern_enum_type(enum_name, type_args));
                 let payload_types: Option<Vec<Type>> = (|| {
                     let (name, mut args) = nominal_name_and_args(deref_to_pointee(&enum_ty))?;
                     if args.is_empty() {
@@ -3159,14 +3167,19 @@ impl<'r> Lowerer<'r> {
         match pattern {
             crate::syntax::Pattern::Wildcard
             | crate::syntax::Pattern::Literal(_)
-            | crate::syntax::Pattern::EnumVariant(_, _, None) => {}
+            | crate::syntax::Pattern::EnumVariant { payload: None, .. } => {}
             crate::syntax::Pattern::Identifier(n) => {
                 locals.push(n.clone(), None, subj_ast.cloned());
             }
-            crate::syntax::Pattern::EnumVariant(pattern_en, variant, Some(pats)) => {
+            crate::syntax::Pattern::EnumVariant {
+                enum_name,
+                type_args,
+                variant_name: variant,
+                payload: Some(pats),
+            } => {
                 let enum_ty = subj_ast
                     .cloned()
-                    .unwrap_or_else(|| Type::Enum(pattern_en.to_string().into(), None));
+                    .unwrap_or_else(|| pattern_enum_type(enum_name, type_args));
                 let payload_types: Option<Vec<Type>> = (|| {
                     let (name, mut args) = nominal_name_and_args(deref_to_pointee(&enum_ty))?;
                     if args.is_empty() {
@@ -3516,29 +3529,24 @@ impl<'r> Lowerer<'r> {
         // A data-carrying enum match (`match o { Option<i32>::Some(v) => .. None => .. }`, #242): the
         // subject is a `{ tag, payload }` aggregate, dispatched on its tag field. Detected from the
         // first `EnumVariant` pattern naming an enum with a payload-carrying variant.
-        if let Some(pattern_en) = m.arms.iter().find_map(|a| match &a.pattern {
-            crate::syntax::Pattern::EnumVariant(en, _, _) => {
-                let base = base_name(en);
+        if let Some(pattern_ty) = m.arms.iter().find_map(|a| match &a.pattern {
+            crate::syntax::Pattern::EnumVariant {
+                enum_name,
+                type_args,
+                ..
+            } => {
                 let has_payload = self
                     .registry
                     .enum_data
-                    .get(base)
+                    .get(enum_name.as_ref())
                     .is_some_and(|d| d.variants.iter().any(|(_, p)| !p.is_empty()));
-                has_payload.then(|| en.to_string())
+                has_payload.then(|| pattern_enum_type(enum_name, type_args))
             }
             _ => None,
         }) {
             // The subject retains concrete type arguments even when patterns still name generic parameters.
-            // Else the pattern's own name, which can carry the arguments (`Option<i32>::None()`).
-            let enum_ty = self.infer_ast_type(&m.expr).unwrap_or_else(|| {
-                let (base, args) = parse_struct_instance(&pattern_en);
-                let nominal = Type::Enum(base.as_str().into(), None);
-                if args.is_empty() {
-                    nominal
-                } else {
-                    Type::GenericInstance(Box::new(nominal), args)
-                }
-            });
+            // Else the pattern's own type, which can carry the arguments (`Option<i32>::None()`).
+            let enum_ty = self.infer_ast_type(&m.expr).unwrap_or(pattern_ty);
             return self.lower_data_match(m, deref_to_pointee(&enum_ty), result);
         }
         let mut subj = self.lower_expr(&m.expr)?;
@@ -3589,7 +3597,12 @@ impl<'r> Lowerer<'r> {
             self.close_blocks_to(depth);
             self.open_block();
             match &arm.pattern {
-                crate::syntax::Pattern::EnumVariant(enum_name, variant, payload) => {
+                crate::syntax::Pattern::EnumVariant {
+                    enum_name,
+                    variant_name: variant,
+                    payload,
+                    ..
+                } => {
                     if payload.as_ref().is_some_and(|p| !p.is_empty()) {
                         return Err(Decline::Unsupported {
                             what: "a tagged-union payload binding",
@@ -3805,7 +3818,11 @@ impl<'r> Lowerer<'r> {
             self.close_blocks_to(depth);
             self.open_block();
             match &arm.pattern {
-                crate::syntax::Pattern::EnumVariant(_, variant, payload_pats) => {
+                crate::syntax::Pattern::EnumVariant {
+                    variant_name: variant,
+                    payload: payload_pats,
+                    ..
+                } => {
                     let ordinal = data
                         .variants
                         .iter()
@@ -9169,9 +9186,10 @@ pub(crate) fn binds_name(stmts: &[Statement], name: &Symbol) -> bool {
     fn in_pattern(p: &crate::syntax::Pattern, name: &Symbol) -> bool {
         match p {
             crate::syntax::Pattern::Identifier(n) => n == name,
-            crate::syntax::Pattern::EnumVariant(_, _, Some(parts)) => {
-                parts.iter().any(|p| in_pattern(p, name))
-            }
+            crate::syntax::Pattern::EnumVariant {
+                payload: Some(parts),
+                ..
+            } => parts.iter().any(|p| in_pattern(p, name)),
             _ => false,
         }
     }
@@ -9634,6 +9652,15 @@ fn named_without_side_effects(e: &Expr) -> bool {
 /// Deliberately not a type parse. Most callers want the enum's own name to look up its registered
 /// data, and parsing the arguments to a `Type` only to drop them invites the mistake of believing
 /// the round-trip preserved something.
+/// The enum type that a variant pattern names: `Option<i32>` for `Option<i32>::Some(x)`.
+fn pattern_enum_type(enum_name: &Symbol, type_args: &Option<Vec<Type>>) -> Type {
+    let nominal = Type::Enum(enum_name.clone(), None);
+    match type_args {
+        Some(args) if !args.is_empty() => Type::GenericInstance(Box::new(nominal), args.clone()),
+        _ => nominal,
+    }
+}
+
 fn base_name(name: &str) -> &str {
     name.split('<').next().unwrap_or(name)
 }

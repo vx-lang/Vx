@@ -195,8 +195,8 @@ pub(crate) struct GluePart {
 
 #[derive(Clone)]
 pub(crate) struct EnumGlue {
-    /// The enum's type as a pattern names it: `Opt<Noisy>`.
-    name: String,
+    /// The type of the enum: `Opt<Noisy>`.
+    ty: Type,
     /// The variants with something to drop: each payload element's glue, or `None`.
     arms: Vec<(crate::symbol::Symbol, Vec<Option<Vec<GluePart>>>)>,
 }
@@ -921,7 +921,10 @@ fn rename_free_in_expr(e: &mut Expr, from: &str, to: &str) {
 fn pattern_binds(p: &Pattern, name: &str) -> bool {
     match p {
         Pattern::Identifier(n) => n.as_ref() == name,
-        Pattern::EnumVariant(_, _, Some(parts)) => parts.iter().any(|p| pattern_binds(p, name)),
+        Pattern::EnumVariant {
+            payload: Some(parts),
+            ..
+        } => parts.iter().any(|p| pattern_binds(p, name)),
         _ => false,
     }
 }
@@ -1118,11 +1121,7 @@ fn payload_match(name: &str, place: Expr, payload: &EnumGlue) -> Expr {
             }
         }
         arms.push(MatchArm {
-            pattern: Pattern::EnumVariant(
-                payload.name.as_str().into(),
-                variant.clone(),
-                Some(patterns),
-            ),
+            pattern: Pattern::variant_of(&payload.ty, variant.clone(), Some(patterns)),
             body,
             span: Span::default(),
         });
@@ -1479,7 +1478,7 @@ impl<'a> TypeChecker<'a> {
                 call: None,
                 limit: None,
                 payload: Some(EnumGlue {
-                    name: ty.to_string(),
+                    ty: ty.clone(),
                     arms,
                 }),
                 placement: None,

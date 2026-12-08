@@ -5113,26 +5113,23 @@ impl<'c> LowerToMelior<'c> for NumberExpr {
     }
 }
 
-/// The type of the payload at `position` of the variant `vn` of `en`, with the type arguments
-/// that `en` names, such as `T` of `Result<T, E>::Ok`.
+/// The type of the payload at `position` of the variant `vn` of the enum `en`. The type
+/// arguments are the ones that the pattern writes, such as `T` of `Result<T, E>::Ok`, or else the
+/// ones of the matched value.
 pub(crate) fn variant_payload_type(
     gen: &MeliorGenerator<'_>,
     en: &str,
+    type_args: Option<&[syntax::Type]>,
     vn: &str,
     position: usize,
     scrutinee_ty: Option<&syntax::Type>,
 ) -> Option<syntax::Type> {
-    let (base, args) = match crate::parser::types::parse_type_text(en)? {
-        syntax::Type::GenericInstance(base, args) => (base.to_string(), args),
-        other => {
-            let args = match scrutinee_ty {
-                Some(syntax::Type::GenericInstance(_, args)) => args.clone(),
-                _ => Vec::new(),
-            };
-            (other.to_string(), args)
-        }
+    let args = match (type_args, scrutinee_ty) {
+        (Some(args), _) if !args.is_empty() => args.to_vec(),
+        (_, Some(syntax::Type::GenericInstance(_, args))) => args.clone(),
+        _ => Vec::new(),
     };
-    let base = crate::symbol::Symbol::from(base.split('<').next()?);
+    let base = crate::symbol::Symbol::from(en);
     let declared = gen
         .enums
         .get(&base)?

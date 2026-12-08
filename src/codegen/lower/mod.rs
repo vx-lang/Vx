@@ -515,12 +515,11 @@ fn variant_tag(
     enum_name: &str,
     variant: &str,
 ) -> Result<i64, LowerError> {
-    let base = enum_name.split('<').next().unwrap_or(enum_name);
     let position = |def: &[(crate::symbol::Symbol, Option<Vec<syntax::Type>>)]| {
         def.iter().position(|(v, _)| v.as_ref() == variant)
     };
-    let short = base.rsplit("::").next().unwrap_or(base);
-    for name in [base, short] {
+    let short = enum_name.rsplit("::").next().unwrap_or(enum_name);
+    for name in [enum_name, short] {
         if let Some(i) = gen
             .enums
             .get(&crate::symbol::Symbol::from(name))
@@ -891,7 +890,11 @@ pub fn generate_match_chain<'c>(
     let else_block = parent_region.append_block(melior::ir::Block::new(&[]));
 
     let cond_val = match &arm.pattern {
-        Pattern::EnumVariant(enum_name, variant_name, _) => {
+        Pattern::EnumVariant {
+            enum_name,
+            variant_name,
+            ..
+        } => {
             let tag_val = variant_tag(gen, enum_name, variant_name)?;
             emit_variant_test(gen, &block, match_val, _match_ty, tag_val)?
         }
@@ -966,7 +969,13 @@ pub fn generate_match_chain<'c>(
     // Each name in the pattern is bound to the payload value at its position, read from that
     // position's slot. `_` binds nothing.
     let mut payload_tensors = Vec::new();
-    if let Pattern::EnumVariant(en, vn, Some(payloads)) = &arm.pattern {
+    if let Pattern::EnumVariant {
+        enum_name: en,
+        type_args,
+        variant_name: vn,
+        payload: Some(payloads),
+    } = &arm.pattern
+    {
         let slots = crate::codegen::lower::expr::enum_payload_slots(_match_ty);
         for (position, pattern) in payloads.iter().enumerate() {
             let Pattern::Identifier(name) = pattern else {
@@ -985,6 +994,7 @@ pub fn generate_match_chain<'c>(
                 let payload = crate::codegen::lower::expr::variant_payload_type(
                     gen,
                     en,
+                    type_args.as_deref(),
                     vn,
                     position,
                     Some(enum_ty),
@@ -1032,7 +1042,12 @@ pub fn generate_match_chain<'c>(
                 other => other,
             };
             match crate::codegen::lower::expr::variant_payload_type(
-                gen, en, vn, position, matched_ty,
+                gen,
+                en,
+                type_args.as_deref(),
+                vn,
+                position,
+                matched_ty,
             ) {
                 Some(ty) => gen.ast_env.insert(name.to_string().into(), ty),
                 None => gen.ast_env.remove(name.as_ref()),
