@@ -303,6 +303,8 @@ fn matmul(a : Tensor<f32, [?, ?]>, b : Tensor<f32, [?, ?]>) -> Tensor<f32, [?, ?
 
 `.extent(n)` reads the size of dimension `n`. Shapes that *are* known statically get checked
 statically — a matmul whose inner dimensions disagree is a compile error rather than a runtime one.
+When a size is `?`, the program checks it when it runs. `a @ b` or `a + b` on tensors whose sizes
+do not fit stops the program with a message, before it reads past the end of a tensor.
 
 `m[i]` is row `i`, and a row has the size of the last dimension: for a `[2, 3]` tensor, `m[0][j]`
 needs `j < 3` and does not reach into the next row. An index the compiler can see is too large,

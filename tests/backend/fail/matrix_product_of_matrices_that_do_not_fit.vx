@@ -1,0 +1,37 @@
+//===- matrix_product_of_matrices_that_do_not_fit.vx - Vx Compiler ---------------------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The sizes of `?` matrices are known only when the program runs. A 2x64 matrix times a 2x2
+// matrix has no product, because the left matrix has 64 columns and the right one has 2 rows.
+// The program stops before the product, with a message that gives the sizes. Before, the
+// product read past the end of the right matrix and printed garbage.
+//
+// RUN: not env VX_NO_AST_FALLBACK=1 vxc %s --run 2>&1 | FileCheck %s
+// RUN: not vxc %s --run --legacy-codegen 2>&1 | FileCheck %s
+// CHECK: matrix product: a 2x64 matrix times a 2x2 matrix, into a 2x2 matrix
+// CHECK: matrix product: the sizes of the matrices do not fit
+// CHECK-NOT: product of
+
+fn make(rows : i64, columns : i64) -> Tensor<f32, [?, ?]> {
+  let mut t : Tensor<f32, [?, ?]> = unsafe {
+    Tensor<f32, [?, ?]>::uninit([rows, columns])
+  };
+  for i in 0..rows {
+    for j in 0..columns {
+      t[i][j] = 1.0;
+    }
+  }
+  return t;
+}
+
+fn main() -> i32 {
+  let a = make(2, 64);
+  let b = make(2, 2);
+  let c = &a @ &b;
+  println!("product of {} rows: {}", c.extent(0), c[0][0]);
+  return 0;
+}

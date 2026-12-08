@@ -15188,6 +15188,130 @@ struct CheckIntegerDivisionPass
   }
 };
 
+// A tensor operation stops the program when the sizes of its tensors do not
+// fit. Each loop of a `linalg` operation takes its size from the dimensions of
+// the tensors that its indexing maps give to it, and all of these dimensions
+// must have one size. For `a + b`, both tensors have the size of the result.
+// For a matrix product, the columns of the left matrix are the rows of the
+// right one. Without the check, an operation on tensors with `?` sizes reads
+// and writes past the ends of the tensors. For a matrix product, a runtime
+// function prints the sizes first. An operation whose sizes are all known
+// while it compiles is checked then. An operation inside a `linalg` region or
+// a GPU kernel is not checked, because `cf.assert` does not lower there.
+struct CheckTensorShapesPass
+    : public PassWrapper<CheckTensorShapesPass, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(CheckTensorShapesPass)
+
+  llvm::StringRef getArgument() const override {
+    return "vx-check-tensor-shapes";
+  }
+
+  llvm::StringRef getDescription() const override {
+    return "Traps on a tensor operation whose tensors do not fit";
+  }
+
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry
+        .insert<cf::ControlFlowDialect, arith::ArithDialect,
+                memref::MemRefDialect, scf::SCFDialect, func::FuncDialect>();
+  }
+
+  static constexpr const char *kMessage =
+      "tensor operation: the shapes of the tensors do not fit";
+  static constexpr const char *kMatmulMessage =
+      "matrix product: the sizes of the matrices do not fit";
+  static constexpr const char *kReport = "vx_report_matmul_sizes";
+
+  func::FuncOp report;
+
+  // The function that prints the sizes of a matrix product.
+  func::FuncOp reportFunction(ModuleOp module) {
+    if (report)
+      return report;
+    report = module.lookupSymbol<func::FuncOp>(kReport);
+    if (report)
+      return report;
+    OpBuilder top = OpBuilder::atBlockBegin(module.getBody());
+    SmallVector<Type> args(6, top.getI64Type());
+    report = func::FuncOp::create(top, UnknownLoc::get(&getContext()), kReport,
+                                  top.getFunctionType(args, {}));
+    report.setPrivate();
+    return report;
+  }
+
+  // Whether the dimensions of `op` that its indexing maps give to one loop all
+  // have one size. Null when each of them is known while it compiles.
+  static Value fits(OpBuilder &b, Location loc, linalg::LinalgOp op) {
+    // For each loop, the first dimension that it reads its size from.
+    DenseMap<unsigned, std::pair<Value, int64_t>> first;
+    Value all;
+    for (OpOperand &operand : op->getOpOperands()) {
+      auto ty = dyn_cast<MemRefType>(operand.get().getType());
+      if (!ty)
+        continue;
+      AffineMap map = op.getMatchingIndexingMap(&operand);
+      for (auto [k, expr] : llvm::enumerate(map.getResults())) {
+        auto loop = dyn_cast<AffineDimExpr>(expr);
+        if (!loop)
+          continue;
+        auto [it, isFirst] = first.try_emplace(
+            loop.getPosition(), std::make_pair(operand.get(), (int64_t)k));
+        if (isFirst)
+          continue;
+        auto [base, baseDim] = it->second;
+        auto baseTy = cast<MemRefType>(base.getType());
+        if (!ty.isDynamicDim(k) && !baseTy.isDynamicDim(baseDim))
+          continue;
+        Value same = b.create<arith::CmpIOp>(
+            loc, arith::CmpIPredicate::eq,
+            b.createOrFold<memref::DimOp>(loc, base, baseDim),
+            b.createOrFold<memref::DimOp>(loc, operand.get(), k));
+        all = all ? b.create<arith::AndIOp>(loc, all, same) : same;
+      }
+    }
+    return all;
+  }
+
+  void runOnOperation() override {
+    ModuleOp module = getOperation();
+    report = nullptr;
+    SmallVector<linalg::LinalgOp> ops;
+    module.walk([&](linalg::LinalgOp op) {
+      if (op.hasPureBufferSemantics() &&
+          op->getParentOfType<gpu::GPUModuleOp>() == nullptr &&
+          op->getParentOp()->getDialect()->getNamespace() != "linalg")
+        ops.push_back(op);
+    });
+    for (linalg::LinalgOp op : ops) {
+      OpBuilder b(op);
+      Location loc = op->getLoc();
+      Value ok = fits(b, loc, op);
+      if (!ok)
+        continue;
+      if (!isa<linalg::MatmulOp>(op.getOperation()) ||
+          op->getNumOperands() != 3) {
+        b.create<cf::AssertOp>(loc, ok, kMessage);
+        continue;
+      }
+      // The sizes of the left, the right and the result matrix, to print.
+      SmallVector<Value> sizes;
+      for (Value m : op->getOperands())
+        for (int64_t k : {0, 1})
+          sizes.push_back(b.createOrFold<memref::DimOp>(loc, m, k));
+      Value one = b.create<arith::ConstantIntOp>(loc, b.getI1Type(), 1);
+      Value differs = b.create<arith::XOrIOp>(loc, ok, one);
+      auto ifOp = b.create<scf::IfOp>(loc, differs, /*withElseRegion=*/false);
+      OpBuilder inside = ifOp.getThenBodyBuilder();
+      SmallVector<Value> wide;
+      for (Value size : sizes)
+        wide.push_back(
+            inside.create<arith::IndexCastOp>(loc, inside.getI64Type(), size));
+      inside.create<func::CallOp>(loc, reportFunction(module), wide);
+      b.create<cf::AssertOp>(loc, ok, kMatmulMessage);
+    }
+  }
+};
+
 // With `-fbounds-checks`, an index outside the shape of a tensor stops the
 // program. Each index of a `memref.load` and `memref.store` must be less than
 // its dimension. A row `t[i]` or a range of rows `t[a..b]` is a
@@ -16564,6 +16688,9 @@ void registerVxPasses() {
   });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return std::make_unique<CheckTensorIndicesPass>();
+  });
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+    return std::make_unique<CheckTensorShapesPass>();
   });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return std::make_unique<CheckTensorAllocsPass>();
