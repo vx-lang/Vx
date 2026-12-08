@@ -638,6 +638,7 @@ impl<'a> TypeChecker<'a> {
             Statement::Break(b) if b.tasks_value.is_some() => {
                 let value = b.tasks_value.as_mut().expect("matched above");
                 self.check_expr_type_flag(value, true);
+                self.note_borrows_at_tasks_exit();
                 self.drops_exit(
                     "join",
                     &b.span,
