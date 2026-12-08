@@ -67,8 +67,9 @@ impl IdentifierExpr {
 
 #[derive(Debug, PartialEq, Clone)]
 pub struct EnumVariantExpr {
+    /// The name of the enum, with no type arguments: `Option` in `Option<i32>::Some(5)`.
     pub enum_name: Symbol,
-    /// Parsed type arguments, retained through checking and substitution.
+    /// The type arguments that the program writes, such as `[i32]`.
     pub type_args: Option<Vec<Type>>,
     pub variant_name: Symbol,
     pub payload: Option<Vec<Expr>>,
@@ -87,6 +88,18 @@ impl EnumVariantExpr {
             variant_name,
             payload,
             span,
+        }
+    }
+
+    /// The type of the enum that the program writes: `Option<i32>`, or `Option` with no type
+    /// arguments.
+    pub fn ty(&self) -> Type {
+        match self.type_args.as_deref() {
+            Some(args) if !args.is_empty() => Type::GenericInstance(
+                Box::new(Type::Struct(self.enum_name.clone(), None)),
+                args.to_vec(),
+            ),
+            _ => Type::Enum(self.enum_name.clone(), None),
         }
     }
 }
@@ -144,6 +157,37 @@ impl StringLiteralExpr {
     }
 }
 
+/// How the loop of a `spawn` region runs, decided once by the checker and recorded on the
+/// statement. Both code generators read this instead of deciding again, so the W1033 warning
+/// and the program cannot disagree.
+#[derive(Debug, PartialEq, Clone, Default)]
+pub enum SpawnSplit {
+    /// No check has recorded how this region's loop runs. Parsing leaves the field at this value,
+    /// and the checker replaces it with one of the answers below. A code generator that meets it
+    /// has a region the checks never saw, so it refuses in a debug build rather than quietly
+    /// running the loop on one thread.
+    #[default]
+    NotRecorded,
+    /// The region is not one loop that the compiler offers to the split proofs: it has no single
+    /// loop over a known range, it maps its own work with `across` loops, or its passes write
+    /// memory that another pass may write too. It runs on one thread, and there is nothing to
+    /// warn about: the program asked for that shape.
+    NotOffered,
+    /// The loop at statement `index` runs its `trip` passes on threads or host workers.
+    Flat { index: usize, trip: u64 },
+    /// The region is a loop of blocks, at `block`, that holds loops of threads, at `threads`.
+    /// `trip` packs the block count, the thread count and the barrier flag as the lowering
+    /// encodes them.
+    TwoLevel {
+        block: Span,
+        threads: Vec<Span>,
+        trip: u64,
+    },
+    /// Every pass writes only memory of its own, and something else stops the split. The loop
+    /// runs on one thread, and W1033 says why.
+    Serial { why: String, span: Span },
+}
+
 #[derive(Debug, PartialEq, Clone)]
 pub struct SpawnOnExpr {
     pub top: Topology,
@@ -158,6 +202,9 @@ pub struct SpawnOnExpr {
         Option<crate::syntax::MemorySpace>,
     )>,
     pub max_registers: Option<u64>,
+    /// How the region's loop runs, set by the checker. Both code generators read it, and neither
+    /// decides again: one authority, so the W1033 warning and the emitted code agree.
+    pub split: SpawnSplit,
 }
 impl SpawnOnExpr {
     pub fn new(top: Topology, stmts: Vec<Statement>, ret: Option<Box<Expr>>, span: Span) -> Self {
@@ -168,6 +215,7 @@ impl SpawnOnExpr {
             span,
             arrivals: None,
             max_registers: None,
+            split: SpawnSplit::NotRecorded,
         }
     }
 }
@@ -345,7 +393,9 @@ impl ArrayExpr {
 pub struct MemberAccessExpr {
     pub base: Box<Expr>,
     pub member: Symbol,
-    pub struct_name: Option<Symbol>,
+    /// The type of the struct that holds `member`, such as `Point` or `Vec<i32>`. The checker
+    /// sets it.
+    pub struct_ty: Option<Type>,
     pub span: Span,
 }
 impl MemberAccessExpr {
@@ -353,7 +403,7 @@ impl MemberAccessExpr {
         Self {
             base,
             member,
-            struct_name: None,
+            struct_ty: None,
             span,
         }
     }
@@ -627,7 +677,11 @@ impl ComptimeBlockExpr {
 
 #[derive(Debug, PartialEq, Clone)]
 pub struct StructInitExpr {
+    /// The name of the struct, with no type arguments: `Pair` for `Pair<i64, bool> { .. }`.
     pub name: Symbol,
+    /// The type arguments of a generic struct, `[i64, bool]` for `Pair<i64, bool> { .. }`. The
+    /// parser keeps the ones the program writes, and the checker adds the ones it infers.
+    pub type_args: Vec<Type>,
     pub fields: Vec<(Symbol, Expr)>,
     /// The resolved GID of the struct being initialized, attached by the type checker
     /// (`check_structinit_expr`). `None` until type-checked, or for a monomorphized/generated struct
@@ -643,10 +697,22 @@ impl StructInitExpr {
     pub fn new(name: Symbol, fields: Vec<(Symbol, Expr)>, span: Span) -> Self {
         Self {
             name,
+            type_args: Vec::new(),
             fields,
             type_id: None,
             made_by_the_compiler: false,
             span,
+        }
+    }
+
+    /// The type of the literal, as the checker gives it: `Pair<i64, bool>` for a generic
+    /// struct.
+    pub fn ty(&self) -> Type {
+        let base = Type::Struct(self.name.clone(), None);
+        if self.type_args.is_empty() {
+            base
+        } else {
+            Type::GenericInstance(Box::new(base), self.type_args.clone())
         }
     }
 }
@@ -808,38 +874,66 @@ pub fn statement_always_exits(stmt: &Statement, never: &dyn Fn(&str) -> bool) ->
 /// Whether a `break` in `stmts`, the body of a loop, can leave that loop. A `break` in an inner
 /// loop leaves the inner loop only. A `break` deep inside another expression counts, to be safe.
 pub fn breaks_out_of_loop(stmts: &[Statement]) -> bool {
+    holds_a_jump(stmts, |s| matches!(s, Statement::Break(_)))
+}
+
+/// Whether a `continue` in `stmts`, the body of a loop, can start the next pass of that loop.
+/// It counts the same statements as [`breaks_out_of_loop`].
+pub fn continues_loop(stmts: &[Statement]) -> bool {
+    holds_a_jump(stmts, |s| matches!(s, Statement::Continue(_)))
+}
+
+/// Whether a `break` in the expression `e` can leave the loop around it.
+pub fn expr_breaks_out_of_loop(e: &Expr) -> bool {
+    expr_holds_a_jump(e, |s| matches!(s, Statement::Break(_)))
+}
+
+/// Whether a `continue` in the expression `e` can start the next pass of the loop around it.
+pub fn expr_continues_loop(e: &Expr) -> bool {
+    expr_holds_a_jump(e, |s| matches!(s, Statement::Continue(_)))
+}
+
+/// Whether `stmts`, the body of a loop, holds a statement that `is_jump` accepts and that is
+/// not in an inner loop.
+fn holds_a_jump(stmts: &[Statement], is_jump: fn(&Statement) -> bool) -> bool {
     stmts.iter().any(|s| match s {
-        Statement::Break(_) => true,
+        s if is_jump(s) => true,
         Statement::Loop(_) => false,
-        Statement::ForLoop(f) => holds_a_break(&f.iterable),
+        Statement::ForLoop(f) => expr_holds_a_jump(&f.iterable, is_jump),
         Statement::ExprStmt(ExprStmtStmt { expr, .. }) => match expr {
             Expr::If(i) => {
-                holds_a_break(&i.cond)
-                    || breaks_out_of_loop(&i.then_block)
-                    || i.else_block.as_deref().is_some_and(breaks_out_of_loop)
+                expr_holds_a_jump(&i.cond, is_jump)
+                    || holds_a_jump(&i.then_block, is_jump)
+                    || i.else_block
+                        .as_deref()
+                        .is_some_and(|b| holds_a_jump(b, is_jump))
             }
             Expr::Match(m) => {
-                holds_a_break(&m.expr) || m.arms.iter().any(|a| breaks_out_of_loop(&a.body))
+                expr_holds_a_jump(&m.expr, is_jump)
+                    || m.arms.iter().any(|a| holds_a_jump(&a.body, is_jump))
             }
             Expr::UnsafeBlock(UnsafeBlockExpr { stmts, ret, .. })
             | Expr::TaskBlock(TaskBlockExpr { stmts, ret, .. }) => {
-                breaks_out_of_loop(stmts) || ret.as_deref().is_some_and(holds_a_break)
+                holds_a_jump(stmts, is_jump)
+                    || ret
+                        .as_deref()
+                        .is_some_and(|e| expr_holds_a_jump(e, is_jump))
             }
-            e => holds_a_break(e),
+            e => expr_holds_a_jump(e, is_jump),
         },
         other => {
             let mut found = false;
             visit_exprs(std::slice::from_ref(other), &mut |e| {
-                found |= holds_a_break(e)
+                found |= expr_holds_a_jump(e, is_jump)
             });
             found
         }
     })
 }
 
-/// Whether a block inside `e` holds a `break`, at any depth. This also counts a `break` of an
-/// inner loop, so it may say yes when no `break` leaves the loop around `e`.
-fn holds_a_break(e: &Expr) -> bool {
+/// Whether a block inside `e` holds a statement that `is_jump` accepts, at any depth. This also
+/// counts a jump of an inner loop, so it may say yes when no jump is of the loop around `e`.
+fn expr_holds_a_jump(e: &Expr, is_jump: fn(&Statement) -> bool) -> bool {
     let mut found = false;
     visit_expr(e, &mut |e| {
         let blocks: Vec<&[Statement]> = match e {
@@ -853,9 +947,7 @@ fn holds_a_break(e: &Expr) -> bool {
             Expr::SpawnOn(b) => vec![&b.stmts],
             _ => Vec::new(),
         };
-        found |= blocks
-            .iter()
-            .any(|b| b.iter().any(|s| matches!(s, Statement::Break(_))));
+        found |= blocks.iter().any(|b| b.iter().any(is_jump));
     });
     found
 }
@@ -954,13 +1046,13 @@ pub fn task_join_handle(e: &Expr) -> Option<&Expr> {
 }
 
 /// `Err(value)` of the type `Result<U, E>` of a `tasks` block that can fail, as the parser and
-/// the checker write a construction: the type in the name, and its arguments apart.
+/// the checker write a construction: the name of the enum, and its type arguments apart.
 pub fn failure_of(result: &Type, value: Expr, span: Span) -> EnumVariantExpr {
-    let Type::GenericInstance(_, args) = result else {
+    let Type::GenericInstance(base, args) = result else {
         panic!("a tasks block that can fail gives a Result<U, E>, not {result}");
     };
     let mut ev = EnumVariantExpr::new(
-        result.to_string().into(),
+        base.to_string().into(),
         "Err".into(),
         Some(vec![value]),
         span,
@@ -1109,7 +1201,32 @@ pub enum Pattern {
     Wildcard,
     Literal(Box<Expr>), // e.g. Number, StringLiteral
     Identifier(Symbol),
-    EnumVariant(Symbol, Symbol, Option<Vec<Pattern>>), // enum_name, variant_name, payload patterns
+    /// `Option<i32>::Some(x)`: a variant, and the patterns of its payload.
+    EnumVariant {
+        /// The name of the enum, with no type arguments: `Option`.
+        enum_name: Symbol,
+        /// The type arguments that the pattern writes, such as `[i32]`.
+        type_args: Option<Vec<Type>>,
+        variant_name: Symbol,
+        payload: Option<Vec<Pattern>>,
+    },
+}
+
+impl Pattern {
+    /// The pattern of the variant `variant_name` of the enum type `ty`. `Result<i32, E>` gives
+    /// the name `Result` and the type arguments `[i32, E]`.
+    pub fn variant_of(ty: &Type, variant_name: Symbol, payload: Option<Vec<Pattern>>) -> Pattern {
+        let (enum_name, type_args) = match ty {
+            Type::GenericInstance(base, args) => (base.to_string().into(), Some(args.clone())),
+            other => (other.to_string().into(), None),
+        };
+        Pattern::EnumVariant {
+            enum_name,
+            type_args,
+            variant_name,
+            payload,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -1570,6 +1687,26 @@ pub fn visit_exprs_pruned<'a>(stmts: &'a [Statement], f: &mut dyn FnMut(&'a Expr
     }
 }
 
+/// The value that each branch of an `if`, a `match` or an `unsafe` block ends with. `None` for
+/// each other kind of expression. A branch whose last statement gives no value adds nothing.
+pub fn branch_values(e: &Expr) -> Option<Vec<&Expr>> {
+    fn tail(stmts: &[Statement]) -> Option<&Expr> {
+        match stmts.last() {
+            Some(Statement::ExprStmt(e)) if !e.has_semi => Some(&e.expr),
+            _ => None,
+        }
+    }
+    Some(match e {
+        Expr::If(i) => tail(&i.then_block)
+            .into_iter()
+            .chain(i.else_block.as_deref().and_then(tail))
+            .collect(),
+        Expr::Match(m) => m.arms.iter().filter_map(|a| tail(&a.body)).collect(),
+        Expr::UnsafeBlock(u) => u.ret.as_deref().into_iter().collect(),
+        _ => return None,
+    })
+}
+
 /// [`visit_expr`], but it skips the expressions inside an expression for which `f` returns false.
 pub fn visit_expr_pruned<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr) -> bool) {
     if !f(e) {
@@ -1948,7 +2085,7 @@ impl Expr {
             Expr::MemberAccess(e) => Expr::MemberAccess(MemberAccessExpr {
                 base: Box::new(e.base.substitute(mapping)),
                 member: e.member.clone(),
-                struct_name: e.struct_name.clone(),
+                struct_ty: e.struct_ty.as_ref().map(|t| t.substitute(mapping)),
                 span: e.span,
             }),
             Expr::IndexAccess(e) => Expr::IndexAccess(IndexAccessExpr {
@@ -2016,23 +2153,18 @@ impl Expr {
                 closure_body: e.closure_body,
                 takes: e.takes.clone(),
             }),
-            Expr::StructInit(e) => {
-                let mut new_name = e.name.clone();
-                if new_name.contains('<') {
-                    new_name = crate::syntax::substitute_type_name(&new_name, mapping).into();
-                }
-                Expr::StructInit(StructInitExpr {
-                    name: new_name,
-                    fields: e
-                        .fields
-                        .iter()
-                        .map(|(n, ex)| (n.clone(), ex.substitute(mapping)))
-                        .collect(),
-                    type_id: e.type_id,
-                    made_by_the_compiler: e.made_by_the_compiler,
-                    span: e.span,
-                })
-            }
+            Expr::StructInit(e) => Expr::StructInit(StructInitExpr {
+                name: e.name.clone(),
+                type_args: e.type_args.iter().map(|t| t.substitute(mapping)).collect(),
+                fields: e
+                    .fields
+                    .iter()
+                    .map(|(n, ex)| (n.clone(), ex.substitute(mapping)))
+                    .collect(),
+                type_id: e.type_id,
+                made_by_the_compiler: e.made_by_the_compiler,
+                span: e.span,
+            }),
             Expr::AsCast(e) => Expr::AsCast(AsCastExpr {
                 expr: Box::new(e.expr.substitute(mapping)),
                 target_ty: e.target_ty.substitute(mapping),
@@ -2060,7 +2192,8 @@ impl Expr {
                     .arms
                     .iter()
                     .map(|arm| MatchArm {
-                        pattern: arm.pattern.clone(), // Patterns don't currently have types to substitute
+                        // The type arguments of a pattern stay as the program wrote them.
+                        pattern: arm.pattern.clone(),
                         body: arm.body.iter().map(|s| s.substitute(mapping)).collect(),
                         span: arm.span,
                     })
@@ -2094,6 +2227,7 @@ impl Expr {
                 span: e.span,
                 arrivals: e.arrivals.clone(),
                 max_registers: e.max_registers,
+                split: e.split.clone(),
             }),
             Expr::TaskBlock(e) => Expr::TaskBlock(TaskBlockExpr {
                 kind: e.kind,
@@ -2123,25 +2257,19 @@ impl Expr {
                 }
                 self.clone()
             }
-            Expr::EnumVariant(e) => {
-                let mut new_name = e.enum_name.clone();
-                if new_name.contains('<') {
-                    new_name = crate::syntax::substitute_type_name(&new_name, mapping).into();
-                }
-                Expr::EnumVariant(EnumVariantExpr {
-                    enum_name: new_name,
-                    type_args: e
-                        .type_args
-                        .as_ref()
-                        .map(|args| args.iter().map(|ty| ty.substitute(mapping)).collect()),
-                    variant_name: e.variant_name.clone(),
-                    payload: e
-                        .payload
-                        .as_ref()
-                        .map(|p| p.iter().map(|ex| ex.substitute(mapping)).collect()),
-                    span: e.span,
-                })
-            }
+            Expr::EnumVariant(e) => Expr::EnumVariant(EnumVariantExpr {
+                enum_name: e.enum_name.clone(),
+                type_args: e
+                    .type_args
+                    .as_ref()
+                    .map(|args| args.iter().map(|ty| ty.substitute(mapping)).collect()),
+                variant_name: e.variant_name.clone(),
+                payload: e
+                    .payload
+                    .as_ref()
+                    .map(|p| p.iter().map(|ex| ex.substitute(mapping)).collect()),
+                span: e.span,
+            }),
             Expr::VecMacro(e) => Expr::VecMacro(VecMacroExpr {
                 elements: e.elements.iter().map(|ex| ex.substitute(mapping)).collect(),
                 span: e.span,

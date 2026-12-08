@@ -28,6 +28,14 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+// The residency set and the safe math mode came in macOS 15.
+#if __MAC_OS_X_VERSION_MAX_ALLOWED < 150000
+#error "Vx needs the macOS 15 SDK or later: Xcode 16, or its Command Line Tools"
+#endif
+#if __MAC_OS_X_VERSION_MIN_REQUIRED < 150000
+#error "Vx runs on macOS 15 or later: compile with -mmacosx-version-min=15.0"
+#endif
+
 #include "../include/vx_hardware_runtime.h"
 #include "vx_dispatch_plan.h"
 #include "vx_kernel_launch.h"
@@ -122,10 +130,10 @@ bool enabled() {
 struct Gpu {
   id<MTLDevice> device;
   id<MTLCommandQueue> queue;
-  // The buffers of memory from vx_metal_alloc and vx_metal_map_copy, an
-  // MTLResidencySet on macOS 15 and later. Without it, each command buffer
-  // makes each of its buffers resident again, at a CPU cost for each page.
-  id resident;
+  // The buffers of memory from vx_metal_alloc and vx_metal_map_copy. Without
+  // the set, each command buffer makes each of its buffers resident again, at a
+  // CPU cost for each page.
+  id<MTLResidencySet> resident;
 };
 
 Gpu &gpu() {
@@ -133,14 +141,12 @@ Gpu &gpu() {
     Gpu made;
     made.device = MTLCreateSystemDefaultDevice();
     made.queue = [made.device newCommandQueue];
-    if (@available(macOS 15.0, *)) {
-      MTLResidencySetDescriptor *d = [MTLResidencySetDescriptor new];
-      id<MTLResidencySet> set = [made.device newResidencySetWithDescriptor:d
-                                                                     error:nil];
-      if (set) {
-        [made.queue addResidencySet:set];
-        made.resident = set;
-      }
+    MTLResidencySetDescriptor *d = [MTLResidencySetDescriptor new];
+    id<MTLResidencySet> set = [made.device newResidencySetWithDescriptor:d
+                                                                   error:nil];
+    if (set) {
+      [made.queue addResidencySet:set];
+      made.resident = set;
     }
     return made;
   }();
@@ -149,18 +155,16 @@ Gpu &gpu() {
 
 // Adds `buffer` to the buffers that stay resident, or removes it.
 void setResident(id<MTLBuffer> buffer, bool resident) {
-  if (@available(macOS 15.0, *)) {
-    id<MTLResidencySet> set = gpu().resident;
-    if (!set)
-      return;
-    if (resident)
-      [set addAllocation:buffer];
-    else
-      [set removeAllocation:buffer];
-    [set commit];
-    if (resident)
-      [set requestResidency];
-  }
+  id<MTLResidencySet> set = gpu().resident;
+  if (!set)
+    return;
+  if (resident)
+    [set addAllocation:buffer];
+  else
+    [set removeAllocation:buffer];
+  [set commit];
+  if (resident)
+    [set requestResidency];
 }
 
 // The bytes from `first` to before `last` that a launch reads, or writes when

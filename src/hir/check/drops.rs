@@ -54,7 +54,7 @@ const TASK_HOLDS_AN_END: &str = "vx_task_holds_an_end";
 
 /// A channel end in a value: the fields to it, each with the type of its struct, the type of the
 /// end, and whether it is a `Sender`.
-type ChannelEndPath = (Vec<(crate::symbol::Symbol, String)>, String, bool);
+type ChannelEndPath = (Vec<(crate::symbol::Symbol, Type)>, Type, bool);
 
 /// The default of `Drop::wait_limit` in `stdlib/core/ops.vx`, in seconds.
 pub(crate) const DEFAULT_WAIT_LIMIT_SECS: u64 = 10;
@@ -182,7 +182,7 @@ impl Owner {
 #[derive(Clone)]
 pub(crate) struct GluePart {
     /// Each field followed, with the type of the struct it is a field of.
-    path: Vec<(crate::symbol::Symbol, String)>,
+    path: Vec<(crate::symbol::Symbol, Type)>,
     call: Option<crate::symbol::Symbol>,
     /// With `call`: the mangled name of the type's `Drop::wait_limit_nanos`.
     limit: Option<crate::symbol::Symbol>,
@@ -195,8 +195,8 @@ pub(crate) struct GluePart {
 
 #[derive(Clone)]
 pub(crate) struct EnumGlue {
-    /// The enum's type as a pattern names it: `Opt<Noisy>`.
-    name: String,
+    /// The type of the enum: `Opt<Noisy>`.
+    ty: Type,
     /// The variants with something to drop: each payload element's glue, or `None`.
     arms: Vec<(crate::symbol::Symbol, Vec<Option<Vec<GluePart>>>)>,
 }
@@ -921,7 +921,10 @@ fn rename_free_in_expr(e: &mut Expr, from: &str, to: &str) {
 fn pattern_binds(p: &Pattern, name: &str) -> bool {
     match p {
         Pattern::Identifier(n) => n.as_ref() == name,
-        Pattern::EnumVariant(_, _, Some(parts)) => parts.iter().any(|p| pattern_binds(p, name)),
+        Pattern::EnumVariant {
+            payload: Some(parts),
+            ..
+        } => parts.iter().any(|p| pattern_binds(p, name)),
         _ => false,
     }
 }
@@ -1118,11 +1121,7 @@ fn payload_match(name: &str, place: Expr, payload: &EnumGlue) -> Expr {
             }
         }
         arms.push(MatchArm {
-            pattern: Pattern::EnumVariant(
-                payload.name.as_str().into(),
-                variant.clone(),
-                Some(patterns),
-            ),
+            pattern: Pattern::variant_of(&payload.ty, variant.clone(), Some(patterns)),
             body,
             span: Span::default(),
         });
@@ -1154,7 +1153,7 @@ fn glue_drops_at(
             for (field, struct_ty) in &part.path {
                 let mut access =
                     MemberAccessExpr::new(Box::new(place), field.clone(), Span::default());
-                access.struct_name = Some(struct_ty.as_str().into());
+                access.struct_ty = Some(struct_ty.clone());
                 place = Expr::MemberAccess(access);
             }
             if let Some(payload) = &part.payload {
@@ -1325,7 +1324,7 @@ impl<'a> TypeChecker<'a> {
                         placement: None,
                     });
                 }
-                let struct_ty = ty.to_string();
+                let struct_ty = ty.clone();
                 for (field, field_ty) in fields {
                     for mut part in self.drops_glue_at(&field_ty, depth + 1) {
                         part.path.insert(0, (field.clone(), struct_ty.clone()));
@@ -1364,11 +1363,11 @@ impl<'a> TypeChecker<'a> {
             let mut place = ident(name);
             for (field, struct_ty) in path {
                 let mut access = MemberAccessExpr::new(Box::new(place), field, Span::default());
-                access.struct_name = Some(struct_ty.as_str().into());
+                access.struct_ty = Some(struct_ty);
                 place = Expr::MemberAccess(access);
             }
             let mut words = MemberAccessExpr::new(Box::new(place), "words".into(), Span::default());
-            words.struct_name = Some(end_ty.as_str().into());
+            words.struct_ty = Some(end_ty);
             let kind = NumberExpr::new(
                 i32::from(sender).to_string(),
                 Some(ElementType::I32),
@@ -1393,7 +1392,7 @@ impl<'a> TypeChecker<'a> {
     fn drops_channel_end_paths(
         &mut self,
         ty: &Type,
-        path: &mut Vec<(crate::symbol::Symbol, String)>,
+        path: &mut Vec<(crate::symbol::Symbol, Type)>,
         found: &mut Vec<ChannelEndPath>,
         depth: usize,
     ) {
@@ -1409,12 +1408,12 @@ impl<'a> TypeChecker<'a> {
                 .iter()
                 .any(|ib| self.unify_types(&ib.target_type, ty, &mut HashMap::new()))
             {
-                found.push((path.clone(), ty.to_string(), sender));
+                found.push((path.clone(), ty.clone(), sender));
                 return;
             }
         }
         for (field, field_ty) in self.drops_struct_fields(ty).unwrap_or_default() {
-            path.push((field, ty.to_string()));
+            path.push((field, ty.clone()));
             self.drops_channel_end_paths(&field_ty, path, found, depth + 1);
             path.pop();
         }
@@ -1479,7 +1478,7 @@ impl<'a> TypeChecker<'a> {
                 call: None,
                 limit: None,
                 payload: Some(EnumGlue {
-                    name: ty.to_string(),
+                    ty: ty.clone(),
                     arms,
                 }),
                 placement: None,
@@ -3157,7 +3156,7 @@ impl<'a> TypeChecker<'a> {
             }
             Expr::StructInit(si) => {
                 self.drops_scan_operands(si.fields.iter_mut().map(|(_, f)| f).collect(), scan);
-                Some(Type::Struct(si.name.clone(), None))
+                Some(si.ty())
             }
             // The type of an enum value is not needed here: nothing after it moves out.
             Expr::EnumVariant(v) => {
@@ -3180,6 +3179,10 @@ impl<'a> TypeChecker<'a> {
                 return self.drops_scan_temps(&mut r.rhs, false, scan);
             }
             Expr::UnaryOp(u) => return self.drops_scan_temps(&mut u.expr, false, scan),
+            // An `as` conversion reads its operand, like a unary operator. Walk into it so a
+            // temporary there, as in `make(1).n as f32`, is dropped after the statement
+            // (`edits.after`), as the `println!` comment below it says.
+            Expr::AsCast(c) => return self.drops_scan_temps(&mut c.expr, false, scan),
             Expr::Identifier(_) | Expr::Number(_) | Expr::StringLiteral(_) => return,
             // `print!` and `println!` only read what they print. So a value that a call gives
             // them, as in `println!("{}", make())`, is dropped after the statement, as the value
@@ -3366,7 +3369,7 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn drops_frees_borrowed_temporary(&mut self, e: &Expr) -> bool {
         let ty = match e {
             Expr::FunctionCall(fc) => self.drops_return_type(&fc.name),
-            Expr::StructInit(si) => Some(Type::Struct(si.name.clone(), None)),
+            Expr::StructInit(si) => Some(si.ty()),
             _ => None,
         };
         ty.is_some_and(|t| !matches!(t, Type::Tensor(..)) && !self.drops_glue(&t).is_empty())

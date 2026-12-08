@@ -236,8 +236,8 @@ impl<'a> TypeChecker<'a> {
                         .get(&id.name)
                         .copied()
                         .unwrap_or_else(|| self.holder_scope_depth(id.name.as_ref()));
-                    self.borrow
-                        .copy_borrows(id.name.as_ref(), from_depth, name, current_depth);
+                    // A captured reference: the closure holds what it borrows.
+                    self.copy_borrows_tracked(id.name.as_ref(), from_depth, name, current_depth);
                     if !by_value {
                         continue;
                     }

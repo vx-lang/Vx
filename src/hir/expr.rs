@@ -343,6 +343,20 @@ impl<'a> TypeChecker<'a> {
         if is_enum_variant {
             if let Expr::FunctionCall(fc) = expr {
                 if let Some((enum_name, variant)) = fc.name.rsplit_once("::") {
+                    // The name of the call prints the type arguments, as in
+                    // `Option<i32>::Some`. They are in `owner_type_args` too, so the variant
+                    // takes them from there and keeps only the name of the enum.
+                    let enum_name = match enum_name.split_once('<') {
+                        Some((base, _)) => {
+                            assert!(
+                                fc.owner_type_args.is_some(),
+                                "the call `{}` has its type arguments only in its name",
+                                fc.name
+                            );
+                            base
+                        }
+                        None => enum_name,
+                    };
                     let mut payload = None;
                     if !fc.args.is_empty() {
                         let mut args = Vec::new();

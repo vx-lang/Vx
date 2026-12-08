@@ -976,7 +976,7 @@ impl<'a> TypeChecker<'a> {
             Expr::MemberAccess(MemberAccessExpr {
                 base: obj,
                 member,
-                struct_name: struct_name_field,
+                struct_ty: struct_ty_field,
                 span: ma_span,
             }) => {
                 let ma_span = *ma_span;
@@ -1119,7 +1119,7 @@ impl<'a> TypeChecker<'a> {
                                     }
                                 }
                             }
-                            *struct_name_field = Some(base_ty.to_string().into());
+                            *struct_ty_field = Some(base_ty.clone());
                             for (f_name, f_type) in &fields {
                                 if f_name == member {
                                     return f_type.substitute(&mapping);
@@ -1133,7 +1133,7 @@ impl<'a> TypeChecker<'a> {
                 }
 
                 if let Some(decl) = struct_decl_opt {
-                    *struct_name_field = Some(base_ty.to_string().into());
+                    *struct_ty_field = Some(base_ty.clone());
                     for (f_name, f_type) in &decl.fields {
                         if f_name == member {
                             return f_type.substitute(&mapping);

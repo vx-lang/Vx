@@ -813,8 +813,12 @@ impl<'a> TypeChecker<'a> {
             if summary.holds(slot) {
                 if let Some(target) = &target {
                     let base_depth = self.holder_scope_depth(&base);
-                    self.borrow
-                        .copy_borrows_through(&base, base_depth, &target.name, target.depth);
+                    self.copy_borrows_through_tracked(
+                        &base,
+                        base_depth,
+                        &target.name,
+                        target.depth,
+                    );
                 }
             }
         }
@@ -897,8 +901,7 @@ impl<'a> TypeChecker<'a> {
             if holds(*i) {
                 if let Some(target) = self.current_assignment_target.clone() {
                     let base_depth = self.holder_scope_depth(base);
-                    self.borrow
-                        .copy_borrows_through(base, base_depth, &target.name, target.depth);
+                    self.copy_borrows_through_tracked(base, base_depth, &target.name, target.depth);
                 }
             }
         }
@@ -913,8 +916,7 @@ impl<'a> TypeChecker<'a> {
             if holds(*i) {
                 if let Some(target) = self.current_assignment_target.clone() {
                     let base_depth = self.holder_scope_depth(base);
-                    self.borrow
-                        .copy_borrows_through(base, base_depth, &target.name, target.depth);
+                    self.copy_borrows_through_tracked(base, base_depth, &target.name, target.depth);
                 }
             }
         }
@@ -924,8 +926,7 @@ impl<'a> TypeChecker<'a> {
             if self.type_can_hold_reference(&arg_types[*i]) {
                 if let Some(target) = self.current_assignment_target.clone() {
                     let base_depth = self.holder_scope_depth(base);
-                    self.borrow
-                        .copy_borrows_through(base, base_depth, &target.name, target.depth);
+                    self.copy_borrows_through_tracked(base, base_depth, &target.name, target.depth);
                 }
             }
         }
@@ -934,8 +935,7 @@ impl<'a> TypeChecker<'a> {
             if holds(*i) {
                 if let Some(target) = self.current_assignment_target.clone() {
                     let var_depth = self.holder_scope_depth(var);
-                    self.borrow
-                        .copy_borrows_through(var, var_depth, &target.name, target.depth);
+                    self.copy_borrows_through_tracked(var, var_depth, &target.name, target.depth);
                 }
             }
         }
@@ -2094,6 +2094,7 @@ impl<'a> TypeChecker<'a> {
         };
         let location = Expr::StructInit(crate::syntax::StructInitExpr {
             name: "Location".into(),
+            type_args: Vec::new(),
             fields: vec![
                 (
                     "file".into(),
@@ -2108,6 +2109,7 @@ impl<'a> TypeChecker<'a> {
         });
         args.push(Expr::StructInit(crate::syntax::StructInitExpr {
             name: "Caller".into(),
+            type_args: Vec::new(),
             fields: vec![("location".into(), location)],
             type_id: None,
             made_by_the_compiler: true,
@@ -4532,6 +4534,9 @@ impl<'a> TypeChecker<'a> {
                     // argument keeps the one it inherits.
                     let splat_ty = (is_bare_splat(arg) && matches!(receiver, Type::Simd(..)))
                         .then(|| receiver.clone());
+                    let before_arg = (self.current_assignment_target.is_some()
+                        && !self.speculating)
+                        .then(|| (self.borrow.snapshot(), self.loop_log_mark()));
                     let ty = match reduce_init_ty.clone().filter(|_| i == 0).or(splat_ty) {
                         // A method of a struct is written in Vx, as a function is.
                         None if of_a_struct => {
@@ -4545,6 +4550,18 @@ impl<'a> TypeChecker<'a> {
                             ty
                         }
                     };
+                    if let (Some((before, mark)), Some(target)) =
+                        (&before_arg, self.current_assignment_target.clone())
+                    {
+                        if !self.type_can_hold_reference(&ty) {
+                            self.forget_new_borrows_of_tracked(
+                                &target.name,
+                                target.depth,
+                                before,
+                                mark,
+                            );
+                        }
+                    }
                     self.hold_the_value(&ty, arg_names.get(i), &mut held_names);
                     checked_arg_types.push(ty);
                 }
@@ -4908,7 +4925,7 @@ impl<'a> TypeChecker<'a> {
                             self.current_assignment_target.clone(),
                         ) {
                             let receiver_depth = self.holder_scope_depth(&receiver);
-                            self.borrow.copy_borrows_through(
+                            self.copy_borrows_through_tracked(
                                 &receiver,
                                 receiver_depth,
                                 &target.name,

@@ -1,0 +1,152 @@
+//===- a_borrow_that_an_inner_variable_holds_ends_with_its_block.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// In each function, a variable of the `if` block gets a reference to `x`. An outer variable has
+// the same name and is in use after the block. The borrow of `x` belongs to the inner variable,
+// so it ends with the block and `x` can change after it. The compiler used to keep the borrow
+// for the outer variable, and gave E4009 at `x = 7i64`.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}7 7 7 7 7 7 7{{$}}
+
+struct Holder {
+  r : &i64,
+}
+
+fn keep(h : &mut Holder, x : &i64) -> void {
+  h.r = x;
+}
+
+fn a_call_stores_in_the_inner_holder(c : bool) -> i64 {
+  let zero = 0i64;
+  let mut x = 1i64;
+  let h = Holder {
+    r : &zero
+  };
+  if c {
+    let mut h = Holder {
+      r : &zero
+    };
+    keep(&mut h, &x);
+  }
+  x = 7i64;
+  return *h.r + x;
+}
+
+fn the_inner_reference_gets_a_copy_of_a_reference(c : bool) -> i64 {
+  let zero = 0i64;
+  let mut x = 1i64;
+  let r = &zero;
+  if c {
+    let rx = &x;
+    let mut r = &zero;
+    r = rx;
+  }
+  x = 7i64;
+  return *r + x;
+}
+
+fn the_inner_reference_gets_a_field_of_a_holder(c : bool) -> i64 {
+  let zero = 0i64;
+  let mut x = 1i64;
+  let r = &zero;
+  if c {
+    let hx = Holder {
+      r : &x
+    };
+    let mut r = &zero;
+    r = hx.r;
+  }
+  x = 7i64;
+  return *r + x;
+}
+
+// `hx` holds a reference to `x`, and the inner `r` points at `hx`.
+fn the_inner_reference_points_at_a_holder(c : bool) -> i64 {
+  let zero = 0i64;
+  let mut x = 1i64;
+  let h0 = Holder {
+    r : &zero
+  };
+  let r = &h0;
+  if c {
+    let hx = Holder {
+      r : &x
+    };
+    let mut r = &h0;
+    r = &hx;
+  }
+  x = 7i64;
+  return *r.r + x;
+}
+
+// `*r = &x` stores the reference in `slot`, through the inner `r`.
+fn an_assignment_through_the_inner_reference(c : bool) -> i64 {
+  let zero = 0i64;
+  let mut x = 1i64;
+  let r = &zero;
+  if c {
+    let mut slot = &zero;
+    let r = &mut slot;
+    *r = &x;
+  }
+  x = 7i64;
+  return *r + x;
+}
+
+fn a_field_of_the_inner_holder_gets_a_reference(c : bool) -> i64 {
+  let zero = 0i64;
+  let mut x = 1i64;
+  let h = Holder {
+    r : &zero
+  };
+  if c {
+    let rx = &x;
+    let mut h = Holder {
+      r : &zero
+    };
+    h.r = rx;
+  }
+  x = 7i64;
+  return *h.r + x;
+}
+
+fn a_field_of_the_inner_holder_gets_a_field_of_a_holder(c : bool) -> i64 {
+  let zero = 0i64;
+  let mut x = 1i64;
+  let h = Holder {
+    r : &zero
+  };
+  if c {
+    let hx = Holder {
+      r : &x
+    };
+    let mut h = Holder {
+      r : &zero
+    };
+    h.r = hx.r;
+  }
+  x = 7i64;
+  return *h.r + x;
+}
+
+fn main() -> i32 {
+  print(a_call_stores_in_the_inner_holder(true));
+  print!(" ");
+  print(the_inner_reference_gets_a_copy_of_a_reference(true));
+  print!(" ");
+  print(the_inner_reference_gets_a_field_of_a_holder(true));
+  print!(" ");
+  print(the_inner_reference_points_at_a_holder(true));
+  print!(" ");
+  print(an_assignment_through_the_inner_reference(true));
+  print!(" ");
+  print(a_field_of_the_inner_holder_gets_a_reference(true));
+  print!(" ");
+  print(a_field_of_the_inner_holder_gets_a_field_of_a_holder(true));
+  return 0;
+}

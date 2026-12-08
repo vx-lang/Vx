@@ -9,11 +9,12 @@
 // prints its message and stops the program. It calls C's `abort` to stop it. This program
 // defines a function named `abort` of its own, so the check stops the program with a trap
 // instead, and the compiler does not fail on the two functions of one name.
+// The trap is signal 4 (SIGILL) on x86-64 and signal 5 (SIGTRAP) on arm64.
 //
 // RUN: not vxc -fbounds-checks %s -- x 2>&1 | FileCheck %s --implicit-check-not="t[k] ="
 // RUN: not vxc -fbounds-checks --legacy-codegen %s -- x 2>&1 | FileCheck %s --implicit-check-not="t[k] ="
 // CHECK: index out of bounds: an index is outside the shape of the tensor
-// CHECK: killed by signal 4
+// CHECK: killed by signal {{4|5}}
 
 import std::vec;
 

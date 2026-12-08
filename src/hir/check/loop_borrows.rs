@@ -1,0 +1,651 @@
+//===- loop_borrows.rs - Vx Compiler ---------------------------*- Rust -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+
+//! The borrows that one pass of a loop leaves for its next pass.
+//!
+//! One check of a loop body sees one pass. But `r = v.get_ref(0)` at the end of the body leaves
+//! a borrow of `v` in `r`, and the next pass starts with it. A `v.push(..)` at the start of the
+//! body is then an error that the one check does not see.
+//!
+//! So the checker checks the body again, with the same borrow rules:
+//!
+//! 1. Before the first check, `check_block_as` copies the body and the state of the checker.
+//! 2. The first check tells which borrows a variable from before the loop holds at the end of
+//!    the body and at each `continue`. The next pass starts with these borrows.
+//! 3. `check_the_later_passes` puts the copied state back, adds those borrows, and checks a
+//!    copy of the body again. It keeps the borrow errors of that check and nothing else.
+//! 4. It repeats step 3 while a check leaves a borrow that no check before it left.
+//!
+//! A copy in the body can move such a borrow one variable along in each pass
+//! (`c = b; b = a; a = &x;`). One more check for each step of the chain is too slow: a body
+//! with 800 such copies took 160 s to check that way, and 0.2 s with no loop. So the first
+//! check also writes a log (`LoopBorrowLog`) of each copy, each assignment that ends the borrows
+//! of a variable, each `continue`, and where each group of branches and each inner loop starts
+//! and ends. `borrows_that_copies_carry_on` walks that log to find where the copies
+//! can move a borrow. The walk applies no borrow rule and reports no error. It only tells
+//! which borrows the next check starts with.
+
+use super::super::*;
+use crate::hir::borrow_cx::BorrowKey;
+use crate::hir::env::BorrowRecord;
+use crate::symbol::Symbol;
+use std::collections::{HashMap, HashSet};
+
+/// A variable that holds borrows: its name and the depth of the scope that declares it. The
+/// depth tells an outer `h` from a `let h` inside the loop body.
+type HolderKey = (Symbol, usize);
+/// The carried borrows that each holder has at one point of the walk over the log. Each entry
+/// is the borrowed variable (name and scope depth) and the record of the borrow.
+type ActiveCarried = HashMap<HolderKey, Vec<(BorrowKey, BorrowRecord)>>;
+/// What makes two carried borrows the same one: the borrowed variable, the holder and its scope
+/// depth, whether the borrow is mutable, and the path inside the borrowed variable.
+type CarriedKey = (BorrowKey, Option<String>, usize, bool, Vec<String>);
+
+/// One entry of a [`LoopBorrowLog`], in the order in which the checker checked the body.
+#[derive(Clone)]
+pub(crate) enum LoopEvent {
+    /// An assignment gave the holder a new value, so the borrows it held end.
+    KillHolder(HolderKey),
+    /// `to` got a copy of the borrows of `from`, as in `b = a`.
+    Copy { from: HolderKey, to: HolderKey },
+    /// A group of branches starts: an `if`, a `match`, or an inner loop.
+    BranchStart,
+    /// The next branch of the group starts. `prev_ended_early` says that the branch before it
+    /// ended in `return`, `break` or `continue`, so it does not reach the code after the group.
+    BranchNext { prev_ended_early: bool },
+    /// The group ends. `last_ended_early` is as `prev_ended_early` above, for the last branch.
+    BranchEnd { last_ended_early: bool },
+    /// The body of a loop inside this one starts.
+    InnerLoopStart,
+    /// The body of that loop ends.
+    InnerLoopEnd,
+    /// A `continue`. Outside an inner loop it is of this loop: the next pass starts with what
+    /// is held here.
+    Continue,
+}
+
+/// The log of one loop body. A body inside another loop writes to the log of each loop around
+/// it too, because its events are part of their bodies. In the log of an outer loop, the events
+/// of an inner loop are between `InnerLoopStart` and `InnerLoopEnd`.
+#[derive(Clone)]
+pub(crate) struct LoopBorrowLog {
+    /// The count of scopes outside the loop. A holder declared at a larger depth is a variable
+    /// of the body.
+    pub(crate) outer_depth: usize,
+    pub(crate) events: Vec<LoopEvent>,
+    /// Whether `events` has a `Copy`. With none, a carried borrow stays with its holder.
+    pub(crate) has_copies: bool,
+}
+
+/// What the check of one pass of a loop body gives to the check of the next pass.
+pub(crate) struct LoopPassEnd {
+    /// The borrows that the pass leaves for the next pass.
+    pub(crate) left: Vec<(BorrowKey, BorrowRecord)>,
+    /// The body ends in `return`, `break` or `continue`, so no pass reaches its end.
+    pub(crate) terminated: bool,
+    pub(crate) log: LoopBorrowLog,
+}
+
+/// An open group of branches during a walk over the log.
+struct OpenBranches {
+    /// What was active before the group. Each branch starts from it.
+    before: ActiveCarried,
+    /// What is active at the end of each branch that reaches the code after the group.
+    reaching: Vec<ActiveCarried>,
+}
+
+fn carried_key(base: &BorrowKey, record: &BorrowRecord) -> CarriedKey {
+    (
+        base.clone(),
+        record.borrower_name.clone(),
+        record.scope_depth,
+        record.is_mut,
+        record.path.clone(),
+    )
+}
+
+/// Adds the borrow to `list` unless the list has the same one. Returns whether it was added.
+fn push_unique_carried(
+    list: &mut Vec<(BorrowKey, BorrowRecord)>,
+    base: BorrowKey,
+    record: BorrowRecord,
+) -> bool {
+    let exists = list.iter().any(|(b, r)| {
+        b == &base
+            && r.borrower_name == record.borrower_name
+            && r.scope_depth == record.scope_depth
+            && r.is_mut == record.is_mut
+            && r.path == record.path
+    });
+    if !exists {
+        list.push((base, record));
+    }
+    !exists
+}
+
+/// What is active after a group of branches: each borrow that is active at the end of one of
+/// them.
+fn merge_active_branches(branches: Vec<ActiveCarried>) -> ActiveCarried {
+    let mut merged: ActiveCarried = HashMap::new();
+    for branch in branches {
+        for (holder, items) in branch {
+            let entry = merged.entry(holder).or_default();
+            for (base, record) in items {
+                push_unique_carried(entry, base, record);
+            }
+        }
+    }
+    merged
+}
+
+/// Walks `events` in the order of the log, from the borrows in `active`. It applies each event
+/// that changes who holds what: an assignment ends the borrows of its holder, a copy gives
+/// them to another holder, and a group of branches joins what its branches leave.
+///
+/// The walk must not find a borrow that no pass can leave, because the next check starts with
+/// what it finds. It can miss one: a later check of the body then finds it. Inside an inner
+/// loop, the walk skips copies and branches, and still drops each holder that an assignment
+/// kills. Untouched holders keep their borrows across the inner loop.
+///
+/// `at_continue` gets what is active at each `continue` of the loop that owns the log. Returns
+/// what is active at the end of the body.
+fn walk_loop_events(
+    events: &[LoopEvent],
+    mut active: ActiveCarried,
+    mut at_continue: impl FnMut(&ActiveCarried),
+) -> ActiveCarried {
+    let mut stack: Vec<OpenBranches> = Vec::new();
+    let mut inner_loops = 0usize;
+    for event in events {
+        match event {
+            LoopEvent::InnerLoopStart => inner_loops += 1,
+            LoopEvent::InnerLoopEnd => {
+                assert!(
+                    inner_loops > 0,
+                    "the loop log ends an inner loop that is not open"
+                );
+                inner_loops -= 1;
+            }
+            LoopEvent::KillHolder(key) => {
+                active.remove(key);
+            }
+            _ if inner_loops > 0 => {}
+            LoopEvent::Copy { from, to } => {
+                if let Some(items) = active.get(from).cloned() {
+                    let entry = active.entry(to.clone()).or_default();
+                    for (base, mut record) in items {
+                        // A variable does not hold a borrow of itself.
+                        if base == *to {
+                            continue;
+                        }
+                        record.borrower_name = Some(to.0.to_string());
+                        record.scope_depth = to.1;
+                        push_unique_carried(entry, base, record);
+                    }
+                }
+            }
+            LoopEvent::BranchStart => stack.push(OpenBranches {
+                before: active.clone(),
+                reaching: Vec::new(),
+            }),
+            LoopEvent::BranchNext { prev_ended_early } => {
+                let group = stack
+                    .last_mut()
+                    .expect("the loop log has a branch with no open group of branches");
+                let ended = std::mem::replace(&mut active, group.before.clone());
+                if !prev_ended_early {
+                    group.reaching.push(ended);
+                }
+            }
+            LoopEvent::BranchEnd { last_ended_early } => {
+                let OpenBranches { mut reaching, .. } = stack
+                    .pop()
+                    .expect("the loop log ends a group of branches that is not open");
+                if !last_ended_early {
+                    reaching.push(std::mem::take(&mut active));
+                }
+                active = merge_active_branches(reaching);
+            }
+            LoopEvent::Continue => at_continue(&active),
+        }
+    }
+    assert!(
+        stack.is_empty() && inner_loops == 0,
+        "the loop log ends inside a branch or a loop"
+    );
+    active
+}
+
+impl<'a> TypeChecker<'a> {
+    /// The declared type of `name` in the lexical scope at 1-based `depth`.
+    fn type_at_depth(&self, name: &str, depth: usize) -> Option<&Type> {
+        self.scopes
+            .get(depth.checked_sub(1)?)
+            .and_then(|s| s.get(name))
+            .map(|(t, _)| t)
+    }
+
+    /// Adds to `out` each borrow in `active` that a variable from before the loop holds, and
+    /// whose type can hold a reference.
+    fn collect_outer_borrows(
+        &self,
+        active: &ActiveCarried,
+        outer_depth: usize,
+        out: &mut Vec<(BorrowKey, BorrowRecord)>,
+    ) {
+        for ((name, depth), items) in active {
+            if *depth <= outer_depth
+                && self
+                    .type_at_depth(name.as_ref(), *depth)
+                    .is_some_and(|t| self.type_can_hold_reference(t))
+            {
+                out.extend(items.iter().cloned());
+            }
+        }
+    }
+
+    /// The length of each open loop log now, for [`Self::forget_new_borrows_of_tracked`].
+    pub(crate) fn loop_log_mark(&self) -> Vec<usize> {
+        if self.speculating || self.borrow.loop_logs.is_empty() {
+            return Vec::new();
+        }
+        self.borrow
+            .loop_logs
+            .iter()
+            .map(|log| log.events.len())
+            .collect()
+    }
+
+    /// `BorrowCx::forget_new_borrows_of`, and removes copies to `holder` logged since `mark`.
+    pub(crate) fn forget_new_borrows_of_tracked(
+        &mut self,
+        holder: &str,
+        holder_depth: usize,
+        before: &HashMap<BorrowKey, Vec<BorrowRecord>>,
+        mark: &[usize],
+    ) {
+        self.borrow
+            .forget_new_borrows_of(holder, holder_depth, before);
+        if self.speculating || mark.is_empty() {
+            return;
+        }
+        let key: HolderKey = (holder.into(), holder_depth);
+        for (log, &start) in self.borrow.loop_logs.iter_mut().zip(mark.iter()) {
+            if start >= log.events.len() {
+                continue;
+            }
+            let before_len = log.events.len();
+            let mut idx = 0usize;
+            log.events.retain(|event| {
+                let keep =
+                    idx < start || !matches!(event, LoopEvent::Copy { to, .. } if to == &key);
+                idx += 1;
+                keep
+            });
+            if log.events.len() != before_len {
+                log.has_copies = log
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, LoopEvent::Copy { .. }));
+            }
+        }
+    }
+
+    /// Opens the log of the loop whose body the checker enters. Returns false when the checker
+    /// is not in a loop that it tracks, and then opens none.
+    pub(crate) fn start_loop_borrow_log(&mut self) -> bool {
+        let Some(outer_depth) = self.borrow.loop_exits.last().map(|l| l.outer_depth) else {
+            return false;
+        };
+        self.borrow.loop_logs.push(LoopBorrowLog {
+            outer_depth,
+            events: Vec::new(),
+            has_copies: false,
+        });
+        true
+    }
+
+    /// `BorrowCx::copy_borrows`, with a `Copy` event in the log of each open loop.
+    pub(crate) fn copy_borrows_tracked(
+        &mut self,
+        from: &str,
+        from_depth: usize,
+        to: &str,
+        to_depth: usize,
+    ) {
+        self.borrow.copy_borrows(from, from_depth, to, to_depth);
+        self.record_loop_copy(from, from_depth, to, to_depth);
+    }
+
+    /// `BorrowCx::copy_borrows_through`, with a `Copy` event for each variable it reached.
+    pub(crate) fn copy_borrows_through_tracked(
+        &mut self,
+        from: &str,
+        from_depth: usize,
+        to: &str,
+        to_depth: usize,
+    ) {
+        let reached = self
+            .borrow
+            .copy_borrows_through(from, from_depth, to, to_depth);
+        for (var, var_depth) in reached {
+            self.record_loop_copy(&var, var_depth, to, to_depth);
+        }
+    }
+
+    /// Logs that `to` (at `to_depth`) got the borrows of `from` (at `from_depth`).
+    fn record_loop_copy(&mut self, from: &str, from_depth: usize, to: &str, to_depth: usize) {
+        if self.speculating
+            || self.borrow.loop_logs.is_empty()
+            || (from == to && from_depth == to_depth)
+        {
+            return;
+        }
+        let is_pending = self
+            .current_assignment_target
+            .as_ref()
+            .is_some_and(|t| t.is_let && t.name == to && t.depth == to_depth);
+        if !is_pending
+            && self
+                .type_at_depth(to, to_depth)
+                .is_some_and(|t| !self.type_can_hold_reference(t))
+        {
+            return;
+        }
+        let from_key: HolderKey = (from.into(), from_depth);
+        let to_key: HolderKey = (to.into(), to_depth);
+        for log in &mut self.borrow.loop_logs {
+            log.has_copies = true;
+            log.events.push(LoopEvent::Copy {
+                from: from_key.clone(),
+                to: to_key.clone(),
+            });
+        }
+    }
+
+    /// Logs that an assignment ended the borrows that `holder` (at `holder_depth`) held.
+    pub(crate) fn record_loop_kill_holder(&mut self, holder: &str, holder_depth: usize) {
+        if self.speculating || self.borrow.loop_logs.is_empty() {
+            return;
+        }
+        let key: HolderKey = (holder.into(), holder_depth);
+        for log in &mut self.borrow.loop_logs {
+            log.events.push(LoopEvent::KillHolder(key.clone()));
+        }
+    }
+
+    /// Logs the start of a group of branches. See [`LoopEvent::BranchStart`].
+    pub(crate) fn record_loop_branch_start(&mut self) {
+        if self.speculating || self.borrow.loop_logs.is_empty() {
+            return;
+        }
+        for log in &mut self.borrow.loop_logs {
+            log.events.push(LoopEvent::BranchStart);
+        }
+    }
+
+    /// Logs the start of the next branch of a group. See [`LoopEvent::BranchNext`].
+    pub(crate) fn record_loop_branch_next(&mut self, prev_ended_early: bool) {
+        if self.speculating || self.borrow.loop_logs.is_empty() {
+            return;
+        }
+        for log in &mut self.borrow.loop_logs {
+            log.events.push(LoopEvent::BranchNext { prev_ended_early });
+        }
+    }
+
+    /// Logs the end of a group of branches. See [`LoopEvent::BranchEnd`].
+    pub(crate) fn record_loop_branch_end(&mut self, last_ended_early: bool) {
+        if self.speculating || self.borrow.loop_logs.is_empty() {
+            return;
+        }
+        for log in &mut self.borrow.loop_logs {
+            log.events.push(LoopEvent::BranchEnd { last_ended_early });
+        }
+    }
+
+    /// Logs, for each loop around it, that the body of an inner loop starts.
+    pub(crate) fn record_inner_loop_start(&mut self) {
+        if self.speculating {
+            return;
+        }
+        for log in &mut self.borrow.loop_logs {
+            log.events.push(LoopEvent::InnerLoopStart);
+        }
+    }
+
+    /// Logs, for each loop around it, that the body of an inner loop ends.
+    pub(crate) fn record_inner_loop_end(&mut self) {
+        if self.speculating {
+            return;
+        }
+        for log in &mut self.borrow.loop_logs {
+            log.events.push(LoopEvent::InnerLoopEnd);
+        }
+    }
+
+    /// A `break` ends the innermost loop. Each borrow that a variable from before the loop holds
+    /// here reaches the code after the loop. A variable of the body with the same name as the
+    /// holder or as the borrowed variable does not hide it.
+    pub(crate) fn note_borrows_at_break(&mut self) {
+        let Some(outer_depth) = self.borrow.loop_exits.last().map(|l| l.outer_depth) else {
+            return;
+        };
+        let held = self.borrow.outer_borrows_at_depth(outer_depth);
+        let exits = self.borrow.loop_exits.last_mut().expect("checked above");
+        exits.borrows_at_break.extend(held);
+    }
+
+    /// A `continue` starts the next pass of the innermost loop. Logs it, and keeps each borrow
+    /// that a variable from before the loop holds here: the next pass starts with it.
+    pub(crate) fn note_borrows_at_continue(&mut self) {
+        let Some(outer_depth) = self.borrow.loop_exits.last().map(|l| l.outer_depth) else {
+            return;
+        };
+        if !self.speculating {
+            for log in &mut self.borrow.loop_logs {
+                log.events.push(LoopEvent::Continue);
+            }
+        }
+        let held = self.outer_held_borrows(outer_depth);
+        let exits = self.borrow.loop_exits.last_mut().expect("checked above");
+        exits.borrows_at_continue.extend(held);
+    }
+
+    /// The borrows now, of a variable from before the loop, that a variable from before the
+    /// loop holds. A variable of the body with the same name does not hide them.
+    fn outer_held_borrows(&self, outer_depth: usize) -> Vec<(BorrowKey, BorrowRecord)> {
+        self.borrow
+            .outer_borrows_at_depth(outer_depth)
+            .into_iter()
+            .filter(|((base, base_depth), r)| {
+                let base_outer = self.type_at_depth(base.as_ref(), *base_depth).is_some();
+                let can_hold = r.borrower_name.as_deref().is_some_and(|n| {
+                    self.type_at_depth(n, r.scope_depth)
+                        .is_some_and(|t| self.type_can_hold_reference(t))
+                });
+                base_outer && can_hold
+            })
+            .collect()
+    }
+
+    /// The borrows of `carried_list` by holder, as a walk over the log starts with them.
+    fn seed_active_from_list(
+        &self,
+        carried_list: &[(BorrowKey, BorrowRecord)],
+        outer_depth: usize,
+    ) -> ActiveCarried {
+        let mut active: ActiveCarried = HashMap::new();
+        for (base, record) in carried_list {
+            let Some(holder) = record.borrower_name.as_deref() else {
+                continue;
+            };
+            if record.scope_depth == 0 || record.scope_depth > outer_depth {
+                continue;
+            }
+            let entry = active
+                .entry((holder.into(), record.scope_depth))
+                .or_default();
+            push_unique_carried(entry, base.clone(), record.clone());
+        }
+        active
+    }
+
+    /// The check of one pass of the innermost loop body ends. Closes its log, and takes the
+    /// borrows that the pass leaves for the next pass: the ones that a variable from before the
+    /// loop holds at the end of the body, unless the body `terminated`, and at each `continue`.
+    /// A borrow in `before`, the borrows at the start of the body, is not one of them.
+    pub(crate) fn end_loop_pass(
+        &mut self,
+        terminated: bool,
+        before: &HashMap<BorrowKey, Vec<BorrowRecord>>,
+    ) -> LoopPassEnd {
+        let log = self.borrow.loop_logs.pop().expect("opened for this body");
+        let mut left = Vec::new();
+        if !terminated {
+            left.extend(self.outer_held_borrows(log.outer_depth));
+        }
+        if let Some(exits) = self.borrow.loop_exits.last_mut() {
+            left.extend(std::mem::take(&mut exits.borrows_at_continue));
+        }
+        left.retain(|(base, record)| !before.get(base).is_some_and(|l| l.contains(record)));
+        LoopPassEnd {
+            left,
+            terminated,
+            log,
+        }
+    }
+
+    /// The first check of a loop body ended with `first`. While a check leaves a borrow for the
+    /// next pass that the checks before it did not, checks the body again, from `body_before`
+    /// and `state_before`, with all those borrows held from the start.
+    ///
+    /// These checks keep their borrow errors and nothing else. After them, the state of the
+    /// checker is the one after the first check, plus the borrows that leave the loop in a
+    /// later pass.
+    pub(crate) fn check_the_later_passes(
+        &mut self,
+        root: usize,
+        body_before: Vec<Statement>,
+        state_before: Box<crate::hir::checker_snapshot::CheckerSnapshot>,
+        first: LoopPassEnd,
+        return_type: &Type,
+        header: crate::hir::stmt::LoopHeader,
+    ) {
+        use crate::diagnostic::{Diagnostic, DiagnosticCode as Code};
+        let same = |a: &Diagnostic, b: &Diagnostic| {
+            a.code == b.code && a.source_span == b.source_span && a.message == b.message
+        };
+        let mut known: HashSet<CarriedKey> = HashSet::new();
+        let mut carried: Vec<(BorrowKey, BorrowRecord)> = Vec::new();
+        let mut errors: Vec<Diagnostic> = Vec::new();
+        let mut leaving: Vec<(BorrowKey, BorrowRecord)> = Vec::new();
+        // The state after the first check, and the variables through which a call in any pass
+        // stored a borrow in memory of the caller. The caller holds such a borrow in each later
+        // pass and after the loop.
+        let mut after_first = None;
+        let mut held_until_return = self.borrow.held_until_return.clone();
+        let mut pass = first;
+        loop {
+            let mut left = std::mem::take(&mut pass.left);
+            for (_, record) in &mut left {
+                record.carried_from = None;
+            }
+            left.retain(|(base, record)| known.insert(carried_key(base, record)));
+            if left.is_empty() {
+                break;
+            }
+            if pass.log.has_copies {
+                left = self.borrows_that_copies_carry_on(&pass, left, &mut known);
+            }
+            for (base, mut record) in left {
+                record.carried_from = Some(root);
+                carried.push((base, record));
+            }
+            after_first.get_or_insert_with(|| Box::new(self.snapshot_since(&state_before)));
+            self.restore((*state_before).clone());
+            self.borrow
+                .held_until_return
+                .extend(held_until_return.iter().cloned());
+            for ((base, base_depth), record) in &carried {
+                self.borrow
+                    .record_again(base.as_ref(), *base_depth, record.clone());
+            }
+            let checked = self.errors.inner.len();
+            let mut body = body_before.clone();
+            let Some(next) = self.check_block_once(&mut body, return_type, Some(header)) else {
+                break;
+            };
+            pass = next;
+            held_until_return.extend(self.borrow.held_until_return.iter().cloned());
+            for error in self.errors.inner.drain(checked..) {
+                let is_a_borrow_error = matches!(
+                    error.code,
+                    Some(Code::E4002 | Code::E4003 | Code::E4004 | Code::E4007 | Code::E4009)
+                );
+                if is_a_borrow_error && !errors.iter().any(|e| same(e, &error)) {
+                    errors.push(error);
+                }
+            }
+            if let Some(exits) = self.borrow.loop_exits.last() {
+                leaving.extend(exits.borrows_at_break.iter().cloned());
+            }
+        }
+        let Some(state_after_first) = after_first else {
+            return;
+        };
+        self.restore(*state_after_first);
+        self.borrow.held_until_return.extend(held_until_return);
+        for error in errors {
+            if !self.errors.inner.iter().any(|e| same(e, &error)) {
+                self.errors.inner.push(error);
+            }
+        }
+        // A `for` loop can end before a pass starts, with all that the pass before it left.
+        if header.evaluates.is_some() {
+            leaving.extend(carried);
+        }
+        for (_, record) in &mut leaving {
+            record.carried_from = None;
+        }
+        self.borrow.add_back(leaving);
+    }
+
+    /// A pass that starts with a carried borrow in `a` can copy it to `b` (`b = a`), and `b`
+    /// then carries it into the pass after that. Returns `left`, the borrows that a pass left,
+    /// with each such borrow that is not in `known`, and adds them to `known`.
+    ///
+    /// This walks the log of the pass, and does not check the body again for each step of a
+    /// copy: a chain of 200 copies would need 200 checks of the body. Each round walks from
+    /// only the borrows that the round before it added. This gives the same result as a walk
+    /// from all of them, because each event treats each borrow by itself.
+    fn borrows_that_copies_carry_on(
+        &self,
+        pass: &LoopPassEnd,
+        left: Vec<(BorrowKey, BorrowRecord)>,
+        known: &mut HashSet<CarriedKey>,
+    ) -> Vec<(BorrowKey, BorrowRecord)> {
+        let outer_depth = pass.log.outer_depth;
+        let mut all = left.clone();
+        let mut added = left;
+        while !added.is_empty() {
+            let seed = self.seed_active_from_list(&added, outer_depth);
+            let mut found: Vec<(BorrowKey, BorrowRecord)> = Vec::new();
+            let at_end = walk_loop_events(&pass.log.events, seed, |active| {
+                self.collect_outer_borrows(active, outer_depth, &mut found)
+            });
+            if !pass.terminated {
+                self.collect_outer_borrows(&at_end, outer_depth, &mut found);
+            }
+            found.retain(|(base, record)| known.insert(carried_key(base, record)));
+            all.extend(found.iter().cloned());
+            added = found;
+        }
+        all
+    }
+}

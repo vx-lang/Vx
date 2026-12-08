@@ -1,0 +1,5 @@
+Topology Host {
+  arch: x86_64,
+  memory: Memory::CPU_DRAM,
+  visible: [Memory::CPU_DRAM]
+}
