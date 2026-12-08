@@ -1,0 +1,71 @@
+// RUN: vxc --package vx_pqc=packages/vx_pqc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc -j 2 --package vx_pqc=packages/vx_pqc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// vxc proves each contract of `vx_pqc::field` for every input, and the three contracts below,
+// which use those contracts. A contract that it cannot prove is an error. Then the program prints
+// values at the edges of the inputs. Python computed each value from FIPS 203 and FIPS 204.
+
+import vx_pqc::field;
+
+// Decompress, then compress, gives back the value (FIPS 203).
+fn round_trip_1(y : u32) -> u32
+requires y < 2u32
+ensures return == y {
+  return compress_1(decompress_1(y));
+}
+
+fn round_trip_4(y : u32) -> u32
+requires y < 16u32
+ensures return == y {
+  return compress_4(decompress_4(y));
+}
+
+fn round_trip_10(y : u32) -> u32
+requires y < 1024u32
+ensures return == y {
+  return compress_10(decompress_10(y));
+}
+
+fn main() -> i32 {
+  // CHECK: round trip 1 9 1000
+  println!("round trip {} {} {}", round_trip_1(1u32), round_trip_4(9u32), round_trip_10(1000u32));
+  // CHECK-NEXT: barrett 0 3328 0 3328 522 2806
+  println!("barrett {} {} {} {} {} {}", barrett_reduce(0i16), barrett_reduce(-1i16),
+           barrett_reduce(3329i16), barrett_reduce(3328i16), barrett_reduce(-32768i16),
+           barrett_reduce(32767i16));
+  // 832 rounds to 0 and 833 to 1: 2 * 833 / 3329 is just above one half.
+  // CHECK-NEXT: compress_1 0 0 1 1 0
+  println!("compress_1 {} {} {} {} {}", compress_1(0u32), compress_1(832u32), compress_1(833u32),
+           compress_1(2496u32), compress_1(2497u32));
+  // CHECK-NEXT: compress_4 0 1 8 0
+  println!("compress_4 {} {} {} {}", compress_4(0u32), compress_4(105u32), compress_4(1665u32),
+           compress_4(3328u32));
+  // CHECK-NEXT: compress_10 0 512 1023 0
+  println!("compress_10 {} {} {} {}", compress_10(0u32), compress_10(1665u32),
+           compress_10(3326u32), compress_10(3328u32));
+  // CHECK-NEXT: decompress 1665 1665 1665 1665 1665
+  println!("decompress {} {} {} {} {}", decompress_1(1u32), decompress_4(8u32), decompress_5(16u32),
+           decompress_10(512u32), decompress_11(1024u32));
+  // CHECK-NEXT: power2round 0 0 1 12 12 511 1011 1023
+  println!("power2round {} {} {} {} {} {} {} {}", power2round_high(0), power2round_high(4096),
+           power2round_high(4097), power2round_high(95232), power2round_high(95233),
+           power2round_high(4190208), power2round_high(8285184), power2round_high(8380416));
+  // The last input is q - 1. Its high part is 0, and its low part is -1.
+  // CHECK-NEXT: high_bits_88 0 0 0 0 1 22 43 0
+  println!("high_bits_88 {} {} {} {} {} {} {} {}", high_bits_88(0), high_bits_88(4096),
+           high_bits_88(4097), high_bits_88(95232), high_bits_88(95233), high_bits_88(4190208),
+           high_bits_88(8285184), high_bits_88(8380416));
+  // CHECK-NEXT: low_bits_88 0 4096 4097 95232 -95231 0 95232 -1
+  println!("low_bits_88 {} {} {} {} {} {} {} {}", low_bits_88(0), low_bits_88(4096),
+           low_bits_88(4097), low_bits_88(95232), low_bits_88(95233), low_bits_88(4190208),
+           low_bits_88(8285184), low_bits_88(8380416));
+  // CHECK-NEXT: high_bits_32 0 0 0 0 0 8 0 0
+  println!("high_bits_32 {} {} {} {} {} {} {} {}", high_bits_32(0), high_bits_32(4096),
+           high_bits_32(4097), high_bits_32(95232), high_bits_32(95233), high_bits_32(4190208),
+           high_bits_32(8285184), high_bits_32(8380416));
+  // CHECK-NEXT: low_bits_32 0 4096 4097 95232 95233 0 -95233 -1
+  println!("low_bits_32 {} {} {} {} {} {} {} {}", low_bits_32(0), low_bits_32(4096),
+           low_bits_32(4097), low_bits_32(95232), low_bits_32(95233), low_bits_32(4190208),
+           low_bits_32(8285184), low_bits_32(8380416));
+  return 0;
+}
