@@ -11,6 +11,11 @@ This makes that class of error a build failure.
     python3 scripts/tools/check_doc_examples.py                 # check everything
     python3 scripts/tools/check_doc_examples.py --list          # show what would be checked
     python3 scripts/tools/check_doc_examples.py README.md       # check specific files
+    python3 scripts/tools/check_doc_examples.py --jobs 4        # run at most 4 vxc at once (or -j 4)
+    python3 scripts/tools/check_doc_examples.py -- --odd.md     # a file whose name starts with --
+
+The examples are checked in parallel, by default one vxc for each available CPU. The `run` blocks
+start first because they take most of the time.
 
 A block is checked when it is fenced ```vx or ```rust, contains a top-level declaration, and is
 not skipped by one of the rules below. To exempt a block deliberately, put
@@ -36,13 +41,21 @@ See LICENSE for license information.
 SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 """
 
+from __future__ import annotations
+
 import html
 import os
 import re
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
+
+USAGE = "usage: check_doc_examples.py [--list] [-j N | --jobs N] [-h | --help] [--] [FILE ...]"
+SHORT_JOBS = re.compile(r"-j([+-]?\d+)")
 
 FENCE = re.compile(
     r"(?:<!--\s*vx-doctest:\s*(skip|run).*?-->\s*\n)?```(vx|rust)\n(.*?)```", re.S
@@ -132,29 +145,104 @@ def run_and_compare(vxc, source, expected):
     return None
 
 
-def main():
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    list_only = "--list" in sys.argv
+def parse_only(vxc, source):
+    """Parse one program; the first error line, or None when it parses."""
+    proc = subprocess.run([vxc, "--parse-only", source], capture_output=True, text=True)
+    combined = proc.stdout + proc.stderr
+    if proc.returncode == 0 and not re.search(r"\berror\b", combined, re.I):
+        return None
+    return next(
+        (l.strip() for l in combined.splitlines() if re.search(r"\berror\b", l, re.I)),
+        combined.strip().splitlines()[0] if combined.strip() else "unknown",
+    )
 
-    vxc = os.environ.get("VXC", "target/release/vxc")
-    if not list_only and not Path(vxc).exists():
-        print(f"error: {vxc} not found. Build it first, or set VXC.", file=sys.stderr)
-        return 1
 
-    if args:
-        files = [Path(a) for a in args]
-    else:
-        out = subprocess.run(
-            ["git", "ls-files", "*.md", "www/*.html", "www/blog/*.html"],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout
-        files = [Path(p) for p in out.split() if p]
+@dataclass(frozen=True)
+class Options:
+    files: list[Path]
+    list_only: bool
+    jobs: int
 
-    checked = skipped = 0
-    failures = []
 
+@dataclass(frozen=True)
+class BlockTask:
+    # The position of the block in a serial check, which sets the order of the failure report.
+    order: int
+    path: Path
+    line: int
+    body: str
+    # What a `run` block must print. None for a block that is only parsed.
+    expected: str | None
+
+
+@dataclass(frozen=True)
+class Failure:
+    order: int
+    path: Path
+    line: int
+    message: str
+
+
+def default_jobs() -> int:
+    """The number of CPUs this process may use."""
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            return len(os.sched_getaffinity(0))
+        except OSError:
+            pass
+    return os.cpu_count() or 1
+
+
+def usage_error(message: str):
+    print(f"error: {message}\n{USAGE}", file=sys.stderr)
+    raise SystemExit(2)
+
+
+def parse_jobs(value: str | None) -> int:
+    if value is None:
+        usage_error("--jobs needs a number")
+    try:
+        jobs = int(value)
+    except ValueError:
+        usage_error(f"--jobs needs a whole number, not {value!r}")
+    if jobs < 1:
+        usage_error(f"--jobs needs a number of at least 1, not {jobs}")
+    return jobs
+
+
+def parse_args(argv: list[str]) -> Options:
+    # Not argparse: classify_ci_changes.py passes file names such as `-single.md` as they are,
+    # and argparse reads those as options. Only exact `-h`, `-j`, and `-j<digits>` act as short
+    # options, so single-dash doc file names stay file paths.
+    files = []
+    list_only = False
+    jobs = None
+    args = iter(argv)
+    for arg in args:
+        if arg == "--":
+            files.extend(Path(a) for a in args)
+        elif arg in ("-h", "--help"):
+            print(__doc__)
+            raise SystemExit(0)
+        elif arg in ("-j", "--jobs"):
+            jobs = parse_jobs(next(args, None))
+        elif m := SHORT_JOBS.fullmatch(arg):
+            jobs = parse_jobs(m.group(1))
+        elif not arg.startswith("--"):
+            files.append(Path(arg))
+        elif arg == "--list":
+            list_only = True
+        elif arg.startswith("--jobs="):
+            jobs = parse_jobs(arg.removeprefix("--jobs="))
+        else:
+            usage_error(f"unknown option {arg}")
+    return Options(files, list_only, jobs if jobs is not None else default_jobs())
+
+
+def collect_tasks(files: list[Path], list_only: bool) -> tuple[list[BlockTask], int]:
+    """The blocks to check, in serial order, and the number of skipped blocks."""
+    tasks = []
+    skipped = 0
     for path in sorted(files):
         if not path.exists():
             continue
@@ -165,45 +253,81 @@ def main():
                 if list_only:
                     print(f"  skip  {path}:{line}  ({reason})")
                 continue
-
-            checked += 1
             if list_only:
                 print(f"  CHECK {path}:{line}")
-                continue
+            tasks.append(BlockTask(len(tasks), path, line, body, expected))
+    return tasks, skipped
 
-            with tempfile.NamedTemporaryFile("w", suffix=".vx", delete=False) as fh:
-                fh.write(body)
-                tmp = fh.name
+
+def check_block(vxc: str, task: BlockTask) -> Failure | None:
+    # Each block gets its own file, so blocks checked at the same time do not share one.
+    with tempfile.NamedTemporaryFile("w", suffix=".vx", delete=False, encoding="utf-8") as fh:
+        fh.write(task.body)
+        tmp = fh.name
+    try:
+        if task.expected is not None:
+            err = run_and_compare(vxc, tmp, task.expected)
+        else:
+            err = parse_only(vxc, tmp)
+    finally:
+        os.unlink(tmp)
+    if err is None:
+        return None
+    return Failure(task.order, task.path, task.line, err.replace(tmp, f"{task.path}:{task.line}"))
+
+
+def check_blocks(vxc: str, tasks: list[BlockTask], jobs: int) -> list[Failure]:
+    """Check every block, at most `jobs` at a time. The failures come back in serial order."""
+    if not tasks:
+        return []
+    # The `run` blocks take most of the time, so start them first. A slow one that started last
+    # would leave the other workers idle at the end.
+    scheduled = sorted(tasks, key=lambda t: (t.expected is None, t.order))
+    check = partial(check_block, vxc)
+    workers = min(jobs, len(scheduled))
+    if workers == 1:
+        results = [check(task) for task in scheduled]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
             try:
-                if expected is not None:
-                    err = run_and_compare(vxc, tmp, expected)
-                    if err:
-                        failures.append((path, line, err.replace(tmp, f"{path}:{line}")))
-                    continue
-                proc = subprocess.run(
-                    [vxc, "--parse-only", tmp], capture_output=True, text=True
-                )
-                combined = proc.stdout + proc.stderr
-                if proc.returncode != 0 or re.search(r"\berror\b", combined, re.I):
-                    first = next(
-                        (
-                            l.strip()
-                            for l in combined.splitlines()
-                            if re.search(r"\berror\b", l, re.I)
-                        ),
-                        combined.strip().splitlines()[0] if combined.strip() else "unknown",
-                    )
-                    first = first.replace(tmp, f"{path}:{line}")
-                    failures.append((path, line, first))
-            finally:
-                os.unlink(tmp)
+                results = list(pool.map(check, scheduled))
+            except BaseException:
+                # On Ctrl-C, do not start the blocks that are still waiting.
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
+    # Sort by `order`, not by path and line: a file given twice is then reported twice in a row,
+    # as a serial check reports it.
+    return sorted((f for f in results if f is not None), key=lambda f: f.order)
 
-    if list_only:
+
+def main(argv: list[str] | None = None) -> int:
+    options = parse_args(sys.argv[1:] if argv is None else argv)
+
+    vxc = os.environ.get("VXC", "target/release/vxc")
+    if not options.list_only and not Path(vxc).exists():
+        print(f"error: {vxc} not found. Build it first, or set VXC.", file=sys.stderr)
+        return 1
+
+    files = options.files
+    if not files:
+        out = subprocess.run(
+            ["git", "ls-files", "*.md", "www/*.html", "www/blog/*.html"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        files = [Path(p) for p in out.split() if p]
+
+    tasks, skipped = collect_tasks(files, options.list_only)
+    checked = len(tasks)
+
+    if options.list_only:
         print(f"\n{checked} blocks would be checked, {skipped} skipped")
         return 0
 
-    for path, line, err in failures:
-        print(f"{path}:{line}: {err}")
+    failures = check_blocks(vxc, tasks, options.jobs)
+    for failure in failures:
+        print(f"{failure.path}:{failure.line}: {failure.message}")
 
     print(f"\n{checked} documentation examples compiled, {skipped} skipped, {len(failures)} failed")
 
