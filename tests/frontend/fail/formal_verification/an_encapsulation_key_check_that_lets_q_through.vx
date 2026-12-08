@@ -1,0 +1,22 @@
+// RUN: not vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// `coefficients_are_reduced` of `packages/vx_pqc/pack.vx` compares each coefficient with q, 3329.
+// With 3330, it lets the coefficient 3329 through, and the prover must find it.
+
+fn decode_12_first(b0 : u32, b1 : u32, b2 : u32) -> u32
+requires b0 < 256u32 && b1 < 256u32 && b2 < 256u32
+ensures return == (b0 | ((b1 & 15u32) << 8u32)) && return < 4096u32 {
+  return b0 | ((b1 & 15u32) << 8u32);
+}
+
+fn coefficient_is_reduced(b0 : u32, b1 : u32, b2 : u32) -> u32
+requires b0 < 256u32 && b1 < 256u32 && b2 < 256u32
+ensures (return == 1u32) == (decode_12_first(b0, b1, b2) < 3329u32) {
+  // CHECK: Error[E8001]
+  // CHECK-SAME: Function 'coefficient_is_reduced' cannot prove postcondition
+  return (decode_12_first(b0, b1, b2) - 3330u32) >> 31u32;
+}
+
+fn main() -> i32 {
+  return coefficient_is_reduced(1u32, 2u32, 3u32) as i32;
+}
