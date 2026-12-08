@@ -582,7 +582,8 @@ impl<'a> TypeChecker<'a> {
                 expr: Expr::Match(m),
                 ..
             }) => {
-                !m.arms.is_empty() && m.arms.iter().all(|a| self.no_path_reaches_the_end(&a.body))
+                !can_match_no_arm(&m.arms)
+                    && m.arms.iter().all(|a| self.no_path_reaches_the_end(&a.body))
             }
             Statement::ExprStmt(ExprStmtStmt {
                 expr: Expr::UnsafeBlock(u),
@@ -810,17 +811,24 @@ impl<'a> TypeChecker<'a> {
         self.pointer_branches.extend(then_name);
         self.record_loop_branch_start();
         self.push_releasing_scope();
+        // The block of `if false` and the `else` block of `if true` never run. So a `break` or
+        // a `continue` in them takes no borrow out of a pass of the loop.
+        let literal_cond = bool_literal(&if_expr.cond).map(|c| c.as_ref() == "true");
         let mut then_ty = Type::Struct("void".into(), None);
         if !self.speculating && !if_expr.then_block.is_empty() {
             self.value_unused = unused;
             let uncertain = (taken != Some(true)) as u32;
             self.consteval.uncertain_branch_depth += uncertain;
+            let exit_borrows = self.borrow.loop_exit_borrow_count();
             then_ty = self.check_expr_block(&mut if_expr.then_block, None, consume);
+            if literal_cond == Some(false) {
+                self.borrow.forget_loop_exit_borrows_since(exit_borrows);
+            }
             self.consteval.uncertain_branch_depth -= uncertain;
         }
         self.pop_branch_scope(&if_expr.then_block);
-        let then_ends_early_for_loop = self.branch_ends_early(&if_expr.then_block);
-        self.record_loop_branch_next(then_ends_early_for_loop);
+        let then_ends = self.no_path_reaches_the_end(&if_expr.then_block);
+        self.record_loop_branch_next(then_ends);
         if named {
             self.pointer_branches.pop();
         }
@@ -849,7 +857,11 @@ impl<'a> TypeChecker<'a> {
                     self.value_unused = unused;
                     let uncertain = (taken != Some(false)) as u32;
                     self.consteval.uncertain_branch_depth += uncertain;
+                    let exit_borrows = self.borrow.loop_exit_borrow_count();
                     else_ty = self.check_expr_block(else_b, None, consume);
+                    if literal_cond == Some(true) {
+                        self.borrow.forget_loop_exit_borrows_since(exit_borrows);
+                    }
                     self.consteval.uncertain_branch_depth -= uncertain;
                 }
                 self.pop_branch_scope(else_b);
@@ -934,11 +946,10 @@ impl<'a> TypeChecker<'a> {
         let pointers_else = std::mem::take(&mut self.pointer_facts);
         // When one branch ends early, the code after the `if` is reached only through the other,
         // so what that branch knew at its end still holds. When both end early, it is not reached.
-        let then_ends = self.branch_ends_early(&if_expr.then_block);
         let else_ends = if_expr
             .else_block
             .as_ref()
-            .is_some_and(|b| self.branch_ends_early(b));
+            .is_some_and(|b| self.no_path_reaches_the_end(b));
         let values_after_else = std::mem::take(&mut self.consteval.env);
         self.consteval.env = match (taken, then_ends, else_ends) {
             (Some(true), _, _) | (None, false, true) => values_after_then,
@@ -1493,6 +1504,8 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn bind_pattern_variables(&mut self, pattern: &Pattern, expr_ty: &Type) {
         match pattern {
             Pattern::Identifier(name) => {
+                // As for a `let`: the borrows of an older variable of this name wait.
+                self.shadow_borrows(name);
                 self.insert(name.to_string(), expr_ty.clone());
             }
             Pattern::EnumVariant {
@@ -1912,9 +1925,9 @@ impl<'a> TypeChecker<'a> {
                     }
                     self.pop_branch_scope(&arm.body);
                     self.pointer_branches.pop();
-                    prev_arm_ended_early = self.branch_ends_early(&arm.body);
+                    prev_arm_ended_early = self.no_path_reaches_the_end(&arm.body);
                     every_arm_ends &= prev_arm_ended_early;
-                    if !self.branch_ends_early(&arm.body) {
+                    if !prev_arm_ended_early {
                         values_after_arms.push(self.consteval.env.clone());
                         let mut before = std::mem::take(&mut self.consteval.constraints);
                         let learned = before.split_off(facts_before);
@@ -2847,6 +2860,14 @@ fn is_a_condition(e: &Expr) -> bool {
         Expr::UnaryOp(u) if matches!(u.op, UnaryOp::Not) => is_a_condition(&u.expr),
         _ => false,
     }
+}
+
+/// Whether a value can match no arm of `arms`, so that the code after the `match` runs with no
+/// arm before it. This is so when each arm is a number or a string. The checker refuses a `match`
+/// on a `bool` or an enum that does not cover each case (E3020).
+fn can_match_no_arm(arms: &[crate::syntax::MatchArm]) -> bool {
+    arms.iter()
+        .all(|arm| matches!(&arm.pattern, Pattern::Literal(lit) if bool_literal(lit).is_none()))
 }
 
 /// `true` or `false`, when the literal of a pattern is one of them.

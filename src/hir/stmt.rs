@@ -44,6 +44,7 @@ pub(crate) struct FlowState {
     moved: Vec<HashSet<String>>,
     borrows: HashMap<crate::symbol::Symbol, Vec<crate::hir::env::BorrowRecord>>,
     drops: crate::hir::check::drops::DropFrames,
+    loop_exit_borrows: crate::hir::borrow_cx::LoopExitBorrowCount,
 }
 use crate::hir::check_state::ComptimeEvalContext;
 use crate::hir::comptime_interpreter::{
@@ -400,12 +401,14 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// What the checks after a `return`, `break` or `continue` change, but code that runs
-    /// must not see: moves, borrows and drop points.
+    /// must not see: moves, borrows, drop points, and the borrows that a `break` or a `continue`
+    /// takes out of a pass of the loop.
     pub(crate) fn save_flow_state(&self) -> FlowState {
         FlowState {
             moved: self.moved_snapshot(),
             borrows: self.borrow.snapshot(),
             drops: self.drops_save(),
+            loop_exit_borrows: self.borrow.loop_exit_borrow_count(),
         }
     }
 
@@ -413,6 +416,8 @@ impl<'a> TypeChecker<'a> {
         self.restore_moved(state.moved);
         self.borrow.restore(state.borrows);
         self.drops_restore(state.drops);
+        self.borrow
+            .forget_loop_exit_borrows_since(state.loop_exit_borrows);
     }
 
     /// W1005: `stmt` is a `let` of a name its block already declared, so the earlier value can no
@@ -481,18 +486,61 @@ impl<'a> TypeChecker<'a> {
             .collect();
         let (mut reads, mut assigns): (Vec<_>, Vec<_>) =
             body.iter().map(Self::reads_and_assigns).unzip();
+        let one = std::slice::from_ref;
+        let mut breaks: Vec<bool> = body
+            .iter()
+            .map(|s| syntax::expr::breaks_out_of_loop(one(s)))
+            .collect();
+        let mut continues: Vec<bool> = body
+            .iter()
+            .map(|s| syntax::expr::continues_loop(one(s)))
+            .collect();
+        let mut bare_block: Vec<bool> = body.iter().map(Self::is_bare_block_stmt).collect();
         if let Some(tail) = tail {
             let mut names = HashSet::new();
             Self::extract_uses_expr(tail, &mut names);
             reads.push(names.into_iter().map(Into::into).collect());
             assigns.push(None);
+            breaks.push(syntax::expr::expr_breaks_out_of_loop(tail));
+            continues.push(syntax::expr::expr_continues_loop(tail));
+            bare_block.push(Self::is_bare_block_expr(tail));
         }
+        assert_eq!(assigns.len(), reads.len());
+        assert_eq!(breaks.len(), reads.len());
+        assert_eq!(continues.len(), reads.len());
+        assert_eq!(bare_block.len(), reads.len());
         BlockUses {
             last_use,
             declared,
             is_loop: false,
             reads,
             assigns,
+            breaks,
+            continues,
+            bare_block,
+        }
+    }
+
+    /// Whether `expr` is a bare block or branch with no sibling expression around it.
+    fn is_bare_block_expr(expr: &Expr) -> bool {
+        matches!(
+            expr,
+            Expr::If(_) | Expr::Match(_) | Expr::UnsafeBlock(_) | Expr::TaskBlock(_)
+        )
+    }
+
+    /// Whether `stmt` has no expression that runs after one of its child blocks ends. A jump in
+    /// another branch of such a statement cannot run after the branch being checked.
+    fn is_bare_block_stmt(stmt: &Statement) -> bool {
+        match stmt {
+            Statement::Loop(_) | Statement::ForLoop(_) => true,
+            Statement::ExprStmt(s) => Self::is_bare_block_expr(&s.expr),
+            Statement::LetDecl(l) => Self::is_bare_block_expr(&l.expr),
+            Statement::Assign(a) => {
+                matches!(a.lhs, Expr::Identifier(_)) && Self::is_bare_block_expr(&a.rhs)
+            }
+            Statement::Return(r) => r.expr.as_ref().is_some_and(Self::is_bare_block_expr),
+            _ => false,
         }
     }
 
@@ -2114,27 +2162,6 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// A `break` ends the innermost loop. Each borrow that a variable from before the loop holds
-    /// here reaches the code after the loop.
-    fn note_borrows_at_break(&mut self) {
-        let Some(outer_depth) = self.borrow.loop_exits.last().map(|l| l.outer_depth) else {
-            return;
-        };
-        let held: Vec<_> = self
-            .borrow
-            .added_since(&HashMap::new())
-            .into_iter()
-            .filter(|(_, r)| {
-                r.borrower_name.as_deref().is_some_and(|n| {
-                    Self::holder_depth(&self.scopes, &self.pending_lets, n)
-                        .is_some_and(|d| d <= outer_depth)
-                })
-            })
-            .collect();
-        let exits = self.borrow.loop_exits.last_mut().expect("checked above");
-        exits.borrows_at_break.extend(held);
-    }
-
     /// A `break` ends the innermost loop. A fact of the loop that may not hold here gives no fact
     /// after the loop. This is not an error, because no pass starts after the `break`.
     fn note_exit_facts_at_break(&mut self, at: Span) {
@@ -2713,12 +2740,25 @@ impl<'a> TypeChecker<'a> {
                 reads_target |= matches!(e, Expr::Identifier(i) if i.name == id.name);
             });
             let held_until_return = self.borrow.held_until_return.contains(id.name.as_ref());
+            // An outer variable that `r` hides keeps its borrows. The `let` of `r` moved
+            // them to the depth of that variable.
+            let hidden_depth = self
+                .scopes
+                .iter()
+                .enumerate()
+                .rev()
+                .filter(|(_, s)| s.contains_key(&id.name))
+                .nth(1)
+                .map(|(i, _)| i + 1);
             let held: Vec<_> = self
                 .borrow
                 .snapshot()
                 .into_iter()
                 .flat_map(|(base, records)| records.into_iter().map(move |r| (base.clone(), r)))
-                .filter(|(_, r)| r.borrower_name.as_deref() == Some(id.name.as_ref()))
+                .filter(|(_, r)| {
+                    r.borrower_name.as_deref() == Some(id.name.as_ref())
+                        && hidden_depth.is_none_or(|d| r.scope_depth > d)
+                })
                 .collect();
             if reads_target
                 && !held_until_return
