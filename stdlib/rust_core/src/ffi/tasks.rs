@@ -945,7 +945,7 @@ mod tests {
     struct StateEnv {
         cancels: u32,
         marked: bool,
-        thread: i32,
+        thread: usize,
     }
 
     /// Records the state of its thread, then asks 5 times whether its block was cancelled.
@@ -953,7 +953,7 @@ mod tests {
         let e = unsafe { &mut *(env as *mut StateEnv) };
         e.cancels = CANCELS.with(|n| n.get());
         e.marked = current_mark().is_some_and(|m| m.is_set());
-        e.thread = unsafe { libc::gettid() };
+        e.thread = unsafe { libc::pthread_self() } as usize;
         for _ in 0..5 {
             vx_cancelled();
         }
