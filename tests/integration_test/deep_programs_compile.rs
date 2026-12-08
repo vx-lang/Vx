@@ -5,9 +5,9 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// Programs with deep syntax trees compile, with and without `-j`. The compiler walks the tree
-// with functions that call themselves for each level. On the 8 MB main thread of macOS, a debug
-// vxc overflowed its stack at 29 nested parentheses, and a `-j` worker had only 2 MB.
+// Programs with deep syntax trees compile, with and without `-j 2`. Without `-j`, each program
+// overflows an 8 MB stack. With `-j 2`, it overflows the 2 MB stack of a default rayon worker.
+// With a stack of `COMPILER_STACK_SIZE`, each one compiles and uses less than 700 MB of memory.
 //===----------------------------------------------------------------------===//
 
 use std::process::Command;
@@ -40,30 +40,30 @@ fn main_with(body: &str) -> String {
     format!("fn main() -> i32 {{\n{body}\n    return 0;\n}}\n")
 }
 
-/// `let _x = 1 + (1 + (1 + ...));`, 300 levels deep.
-fn parentheses_300_deep() -> String {
+/// `let _x = 1 + (1 + (1 + ...));`, 1000 levels deep.
+fn parentheses_1000_deep() -> String {
     let mut expr = String::from("1");
-    for _ in 0..300 {
+    for _ in 0..1000 {
         expr = format!("1 + ({expr})");
     }
     main_with(&format!("    let _x = {expr};"))
 }
 
-/// `let _x: i64 = 1 + 1 + ... + 1;` with 350 terms. The parser makes a tree as deep as the sum
+/// `let _x: i64 = 1 + 1 + ... + 1;` with 1000 terms. The parser makes a tree as deep as the sum
 /// has terms.
-fn sum_of_350_terms() -> String {
+fn sum_of_1000_terms() -> String {
     main_with(&format!(
         "    let _x: i64 = {};",
-        vec!["1"; 350].join(" + ")
+        vec!["1"; 1000].join(" + ")
     ))
 }
 
-/// `if x == 0 { .. } else if x == 1 { .. } ...` with 240 links.
-fn else_if_chain_of_240_links() -> String {
+/// `if x == 0 { .. } else if x == 1 { .. } ...` with 500 links.
+fn else_if_chain_of_500_links() -> String {
     let mut chain = String::from(
         "    let x = 7;\n    let mut _y = 0;\n    if x == 0 {\n        _y = 0;\n    }",
     );
-    for i in 1..240 {
+    for i in 1..500 {
         chain.push_str(&format!(" else if x == {i} {{\n        _y = {i};\n    }}"));
     }
     chain.push_str(" else {\n        _y = -1;\n    }");
@@ -71,39 +71,39 @@ fn else_if_chain_of_240_links() -> String {
 }
 
 #[test]
-fn parentheses_nested_300_deep_compile() {
-    assert_compiles(&parentheses_300_deep(), false, "300 nested parentheses");
+fn parentheses_nested_1000_deep_compile() {
+    assert_compiles(&parentheses_1000_deep(), false, "1000 nested parentheses");
 }
 
 #[test]
-fn parentheses_nested_300_deep_compile_with_two_jobs() {
-    assert_compiles(&parentheses_300_deep(), true, "300 nested parentheses");
+fn parentheses_nested_1000_deep_compile_with_two_jobs() {
+    assert_compiles(&parentheses_1000_deep(), true, "1000 nested parentheses");
 }
 
 #[test]
-fn a_sum_of_350_terms_compiles() {
-    assert_compiles(&sum_of_350_terms(), false, "a sum of 350 terms");
+fn a_sum_of_1000_terms_compiles() {
+    assert_compiles(&sum_of_1000_terms(), false, "a sum of 1000 terms");
 }
 
 #[test]
-fn a_sum_of_350_terms_compiles_with_two_jobs() {
-    assert_compiles(&sum_of_350_terms(), true, "a sum of 350 terms");
+fn a_sum_of_1000_terms_compiles_with_two_jobs() {
+    assert_compiles(&sum_of_1000_terms(), true, "a sum of 1000 terms");
 }
 
 #[test]
-fn an_else_if_chain_of_240_links_compiles() {
+fn an_else_if_chain_of_500_links_compiles() {
     assert_compiles(
-        &else_if_chain_of_240_links(),
+        &else_if_chain_of_500_links(),
         false,
-        "an else-if chain of 240 links",
+        "an else-if chain of 500 links",
     );
 }
 
 #[test]
-fn an_else_if_chain_of_240_links_compiles_with_two_jobs() {
+fn an_else_if_chain_of_500_links_compiles_with_two_jobs() {
     assert_compiles(
-        &else_if_chain_of_240_links(),
+        &else_if_chain_of_500_links(),
         true,
-        "an else-if chain of 240 links",
+        "an else-if chain of 500 links",
     );
 }
