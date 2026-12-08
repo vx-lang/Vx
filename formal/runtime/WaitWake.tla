@@ -23,6 +23,9 @@
 (*   wakes the bucket. A waiter that stops takes its entry off the list.   *)
 (* - `Seed`: no workers. The main thread "t1" runs the ready tasks itself  *)
 (*   while it waits for them to end, and a push wakes each sleeping thread.*)
+(* - `Foreign`: threads that foreign code started. They wait as a thread   *)
+(*   does, but THREADS of the watcher does not count them, so their sleep  *)
+(*   must not count in WAITING either.                                     *)
 (*                                                                         *)
 (* `Bug` names one mistake to put into the protocol. run_tlc.py checks     *)
 (* that TLC finds each one. "none" is the protocol of the runtime.         *)
@@ -38,6 +41,7 @@ CONSTANTS
     OnIo,           \* the waiters that wait on word "s", which the io thread sets
     Timed,          \* the waiters whose wait has a time limit
     Seed,           \* TRUE: the main thread runs the tasks, as with VX_TASK_SEED
+    Foreign,        \* the threads in `Threads` that foreign code started
     SpuriousLimit,  \* the most spurious wakes of a condition variable
     Watch,          \* TRUE: the deadlock watcher runs. Without it, the model is smaller.
     SetWords,       \* TRUE: a waker sets word "a" and word "b" to 1
@@ -151,7 +155,9 @@ MustWait(w) ==
 
 \* The parts of a wake that run under the lock of the bucket: each thread comes off the list
 \* and off its count, and the wake is counted.
-Asleep(s) == IF Bug = "the_old_callback_wait" THEN s ELSE s \ OnWorker
+Asleep(s) ==
+    LET counted == IF Bug = "a_foreign_thread_counts_as_waiting" THEN s ELSE s \ Foreign
+    IN IF Bug = "the_old_callback_wait" THEN counted ELSE counted \ OnWorker
 Blocked(s) == IF Bug = "the_old_callback_wait" THEN {} ELSE s \cap OnWorker
 WakeTheSleepers ==
     /\ sleepers' = {}
@@ -285,8 +291,9 @@ HostDone(t) ==
                    spurious, progressed, watched>>
 
 \* A thread goes on the list and sleeps. The wait of the condition variable lets the lock go
-\* in the same step. A thread of the program counts in WAITING, and a task under a callback
-\* counts as blocked in its scheduler. A sleep with a time limit is on no list and no count.
+\* in the same step. A thread of the program counts in WAITING, a thread that foreign code
+\* started does not, and a task under a callback counts as blocked in its scheduler. A sleep
+\* with a time limit is on no list and no count.
 Sleep(t) ==
     /\ pc[t] = "test"
     /\ MustWait(t)
@@ -497,9 +504,10 @@ RunningCount ==
 AllParked == ready = <<>> /\ RunningCount = blocked
 
 \* THREADS: the threads of the program that did not end. The wakers are threads too, and a
-\* task under a callback is not.
+\* task under a callback or a thread that foreign code started is not.
 ThreadCount ==
-    Cardinality({t \in PlainThreads : pc[t] # "done"}) +
+    Cardinality({t \in PlainThreads \ (IF Bug = "a_foreign_thread_hides_a_deadlock" THEN {}
+                                      ELSE Foreign) : pc[t] # "done"}) +
     Cardinality({k \in Wakers : pc[k] # "done"})
 
 \* `timer::pending`: a deadline is still to come, or the timer took one and did not end its wake.
@@ -512,8 +520,9 @@ IoPending ==
     \/ listed # {}
     \/ Bug # "the_io_thread_looks_idle_before_its_wake" /\ \E k \in Io : pc[k] # "set"
 
-\* The program runs while a thread or a task of it did not end.
-ProgramRuns == \E x \in Waiters \cup Wakers : pc[x] # "done"
+\* The program runs while a thread or a task of it did not end. A thread that foreign code
+\* started does not keep it running: the process exits with its own threads.
+ProgramRuns == \E x \in (Waiters \ Foreign) \cup Wakers : pc[x] # "done"
 
 LookAtProgress ==
     /\ Watch

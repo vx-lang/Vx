@@ -48,6 +48,13 @@ WATCH_A_TIMED_TASK = {**WATCH_A_DEADLOCK, "Timed": '{"f2"}'}
 # must report a deadlock after the wait of f2 ended, and not before.
 WATCH_A_SOCKET = {**WATCH, "Fibers": '{"f2"}', "OnIo": '{"f2"}', "OnC": '{"t1"}',
                   "SetWords": "FALSE", "Cancel": "FALSE"}
+# Foreign code started thread t1. While t1 sleeps, waker "a" is a thread of the program that has
+# not run yet, as a busy main thread, so the watcher must not report.
+WATCH_A_FOREIGN_THREAD = {**WATCH, "Foreign": '{"t1"}', "Cancel": "FALSE"}
+# Thread t1 of the program and thread t2, which foreign code started, wait on word "c", which
+# no waker sets. The watcher must still report the deadlock.
+WATCH_A_DEADLOCK_WITH_A_FOREIGN_THREAD = {**WATCH, "Threads": '{"t1", "t2"}', "Foreign": '{"t2"}',
+                                          "OnC": '{"t1", "t2"}', "Cancel": "FALSE"}
 MODELS = [
     ("as in WaitWake.cfg", {}),
     ("with no cancel", NO_CANCEL),
@@ -66,6 +73,9 @@ MODELS = [
     ("with the watcher and a deadlock in a callback", WATCH_A_DEADLOCK_IN_A_CALLBACK),
     ("with the watcher and a task that waits with a time limit", WATCH_A_TIMED_TASK),
     ("with the watcher and a task that waits for a socket", WATCH_A_SOCKET),
+    ("with the watcher and a thread that foreign code started", WATCH_A_FOREIGN_THREAD),
+    ("with the watcher and a deadlock with a thread that foreign code started",
+     WATCH_A_DEADLOCK_WITH_A_FOREIGN_THREAD),
 ]
 
 # (a mistake, the constants of the check, the claim that TLC must report). The check of a
@@ -90,6 +100,9 @@ BUGS = [
     ("the_io_thread_looks_idle_before_its_wake", WATCH_A_SOCKET, "NoFalseDeadlock"),
     ("the_waiter_returns_before_it_unlists", A_SOCKET, "NoFailedCheck"),
     ("a_push_does_not_wake_the_main_thread", {**A_SEED, **NO_CANCEL}, "EachWaitEnds"),
+    ("a_foreign_thread_counts_as_waiting", WATCH_A_FOREIGN_THREAD, "NoFalseDeadlock"),
+    ("a_foreign_thread_hides_a_deadlock", WATCH_A_DEADLOCK_WITH_A_FOREIGN_THREAD,
+     "DeadlockIsReported"),
 ]
 
 # The checks of Rendezvous. With an old id file, rank 0 stops at its check. With faults, rank 0

@@ -1,0 +1,164 @@
+//===- a_loop_that_stores_a_reference_and_hides_an_outer_variable_keeps_the_vec_borrowed.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Each loop below stores a reference to an element of `v`, and its body declares a variable with
+// the name of another variable. The two variables are different, and the stored reference still
+// keeps `v` borrowed. So the `push` in the next pass is an error.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+import std::vec;
+
+struct Holder {
+  r : &i64,
+}
+
+struct Counter {
+  n : i64,
+}
+
+struct Pair {
+  first : Holder,
+}
+
+// Stores the reference `x` in the holder `h`.
+fn keep(h : &mut Holder, x : &i64) -> bool {
+  h.r = x;
+  return true;
+}
+
+impl Counter {
+  // Stores a number, not a reference.
+  fn take(self : &mut Counter, x : i64) -> bool {
+    self.n = x;
+    return true;
+  }
+}
+
+impl Pair {
+  fn first_mut(self : &mut Pair) -> &mut Holder {
+    return &mut self.first;
+  }
+}
+
+impl Holder {
+  // Stores the reference `x` in this holder.
+  fn take(self : &mut Holder, x : &i64) -> bool {
+    self.r = x;
+    return true;
+  }
+}
+
+fn one() -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(5i64);
+  return v;
+}
+
+// The `hr` of the loop body is a reference to `h`, not the `Counter` named `hr` before the loop.
+// `Counter::take` keeps no reference, but `Holder::take` does.
+fn a_local_reference_that_hides_a_struct_with_the_same_method(v : &mut Vec<i64>) -> i64 {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut hr = Counter {
+    n : 5i64
+  };
+  hr.take(1i64);
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      let hr = &mut h;
+      hr.take(v.get_ref(0));
+    }
+  }
+  return *h.r;
+}
+
+// The `hr` of the loop body is a reference to `h`, not the number named `hr` before the loop.
+fn a_local_reference_that_hides_a_number(v : &mut Vec<i64>) -> i64 {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let hr = 5i64;
+  println!("{}", hr);
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      let hr = &mut h;
+      hr.take(v.get_ref(0));
+    }
+  }
+  return *h.r;
+}
+
+// Two blocks of the loop body declare a variable `p`. The first `p` points at `pair`, and the
+// second `p` is a number. The second `p` does not hide the store through the first `p`.
+fn two_locals_with_one_name(v : &mut Vec<i64>) -> i64 {
+  let zero = 0i64;
+  let mut pair = Pair {
+    first : Holder {
+      r : &zero
+    }
+  };
+  let mut total = 0i64;
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      let p = &mut pair;
+      let hr = p.first_mut();
+      keep(hr, v.get_ref(0));
+    }
+    if i == 1 {
+      let p = 5i64;
+      total = total + p;
+    }
+  }
+  return *pair.first.r + total;
+}
+
+// A `let v` at the end of the body hides the `Vec`, but `r` still points into the outer `v`.
+fn a_shadowed_borrowed_vec_keeps_its_carried_borrow() -> i64 {
+  let zero = 0i64;
+  let mut v = one();
+  let mut r = &zero;
+  let mut sum = 0i64;
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    sum = sum + *r;
+    r = v.get_ref(0);
+    let v = 0i64;
+    sum = sum + v;
+  }
+  return sum;
+}
+
+// A `let r` at the end of the body hides `r`, but the outer `r` still points into `v`.
+fn a_shadowed_outer_holder_keeps_its_carried_borrow() -> i64 {
+  let zero = 0i64;
+  let mut v = one();
+  let mut r = &zero;
+  let mut sum = 0i64;
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    sum = sum + *r;
+    r = v.get_ref(0);
+    let r = 0i64;
+    sum = sum + r;
+  }
+  return sum;
+}
+
+fn main() -> i32 {
+  return 0;
+}

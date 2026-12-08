@@ -804,8 +804,7 @@ impl<'a> TypeChecker<'a> {
             }
             if summary.holds(slot) {
                 if let Some(target) = &target {
-                    self.borrow
-                        .copy_borrows_through(&base, target, self.scopes.len());
+                    self.copy_borrows_through_tracked(&base, target, self.scopes.len());
                 }
             }
         }
@@ -886,8 +885,7 @@ impl<'a> TypeChecker<'a> {
             // holds.
             if holds(*i) {
                 if let Some(target) = self.current_assignment_target.clone() {
-                    self.borrow
-                        .copy_borrows_through(base, &target, self.scopes.len());
+                    self.copy_borrows_through_tracked(base, &target, self.scopes.len());
                 }
             }
         }
@@ -901,8 +899,7 @@ impl<'a> TypeChecker<'a> {
             );
             if holds(*i) {
                 if let Some(target) = self.current_assignment_target.clone() {
-                    self.borrow
-                        .copy_borrows_through(base, &target, self.scopes.len());
+                    self.copy_borrows_through_tracked(base, &target, self.scopes.len());
                 }
             }
         }
@@ -920,8 +917,7 @@ impl<'a> TypeChecker<'a> {
         for (i, var) in &plan.held_args {
             if holds(*i) {
                 if let Some(target) = self.current_assignment_target.clone() {
-                    self.borrow
-                        .copy_borrows_through(var, &target, self.scopes.len());
+                    self.copy_borrows_through_tracked(var, &target, self.scopes.len());
                 }
             }
         }
@@ -1016,13 +1012,15 @@ impl<'a> TypeChecker<'a> {
             };
             names.insert(param.clone(), value);
         }
-        for req in requires
+        for (req, written) in requires
             .iter()
-            .filter(|e| crate::hir::check::atomic_contracts::is_prover_clause(e))
+            .zip(&callee_requires)
+            .filter(|(e, _)| crate::hir::check::atomic_contracts::is_prover_clause(e))
         {
             let at_call = crate::hir::prover::substitute_names(req, &names);
             if !self.prove_expr(&at_call) {
-                let condition = crate::hir::prover::to_source(req)
+                // As the program wrote it, with the name of each `const`.
+                let condition = crate::hir::prover::to_source(written)
                     .map(|c| format!(" `{c}`"))
                     .unwrap_or_default();
                 let note = self.note_of_a_lost_invariant(|c| c.prove_expr(&at_call));
@@ -2076,6 +2074,7 @@ impl<'a> TypeChecker<'a> {
         };
         let location = Expr::StructInit(crate::syntax::StructInitExpr {
             name: "Location".into(),
+            type_args: Vec::new(),
             fields: vec![
                 (
                     "file".into(),
@@ -2090,6 +2089,7 @@ impl<'a> TypeChecker<'a> {
         });
         args.push(Expr::StructInit(crate::syntax::StructInitExpr {
             name: "Caller".into(),
+            type_args: Vec::new(),
             fields: vec![("location".into(), location)],
             type_id: None,
             made_by_the_compiler: true,
@@ -2545,12 +2545,13 @@ impl<'a> TypeChecker<'a> {
             if let Type::Struct(name, None) = arg {
                 if !self.env.structs.contains_key(name) && !self.env.enums.contains_key(name) {
                     if let Some(v) = self.const_int(name) {
-                        *arg = Type::Const(Box::new(Expr::Number(NumberExpr {
-                            written: None,
-                            value: v.to_string().into(),
-                            ty: None,
-                            span: Span::default(),
-                        })));
+                        *arg =
+                            Type::Const(crate::syntax::ConstArg::new(Expr::Number(NumberExpr {
+                                written: None,
+                                value: v.to_string().into(),
+                                ty: None,
+                                span: Span::default(),
+                            })));
                     }
                 }
                 continue;
@@ -4513,6 +4514,9 @@ impl<'a> TypeChecker<'a> {
                     // argument keeps the one it inherits.
                     let splat_ty = (is_bare_splat(arg) && matches!(receiver, Type::Simd(..)))
                         .then(|| receiver.clone());
+                    let before_arg = (self.current_assignment_target.is_some()
+                        && !self.speculating)
+                        .then(|| (self.borrow.snapshot(), self.loop_log_mark()));
                     let ty = match reduce_init_ty.clone().filter(|_| i == 0).or(splat_ty) {
                         // A method of a struct is written in Vx, as a function is.
                         None if of_a_struct => {
@@ -4526,6 +4530,13 @@ impl<'a> TypeChecker<'a> {
                             ty
                         }
                     };
+                    if let (Some((before, mark)), Some(target)) =
+                        (&before_arg, self.current_assignment_target.clone())
+                    {
+                        if !self.type_can_hold_reference(&ty) {
+                            self.forget_new_borrows_of_tracked(&target, before, mark);
+                        }
+                    }
                     self.hold_the_value(&ty, arg_names.get(i), &mut held_names);
                     checked_arg_types.push(ty);
                 }
@@ -4886,8 +4897,11 @@ impl<'a> TypeChecker<'a> {
                             Self::arg_reborrow_base(obj),
                             self.current_assignment_target.clone(),
                         ) {
-                            self.borrow
-                                .copy_borrows_through(&receiver, &target, self.scopes.len());
+                            self.copy_borrows_through_tracked(
+                                &receiver,
+                                &target,
+                                self.scopes.len(),
+                            );
                         }
                     }
                     if returns_ref && !self.speculating {

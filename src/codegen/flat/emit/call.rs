@@ -18,6 +18,35 @@ impl FnEmit<'_> {
             || self.agg_of.get(r).copied().flatten().is_some())
     }
 
+    /// The MLIR type of the argument in register `a`. A scalar is its element type. A pointer (a
+    /// string value, an FFI pointer, or a struct slot passed by reference, `&v` or `self`) is
+    /// `!llvm.ptr`. A struct passed by value is its `!llvm.struct`, and a tensor is its memref.
+    fn arg_ty(&self, a: u32) -> Lowered<MlirTy> {
+        Ok(if let Some(e) = self.elem_at(a) {
+            MlirTy::Scalar(ScalarTy::of(&e).ok_or(crate::emitter_gap!())?)
+        } else if let Some(agg_gid) = self.agg_val_of.get(a as usize).copied().flatten() {
+            // `push(&outer, a)` passes `a : Vec<i32>` by value into a `Vec<Vec<T>>::push` (#242).
+            self.ctx
+                .aggs
+                .get(&agg_gid)
+                .ok_or(crate::emitter_gap!())?
+                .struct_ty
+                .clone()
+        } else if self.is_pointer_value(a as usize)? {
+            MlirTy::Ptr
+        } else if let Some(v) = self.vec_of.get(a as usize).cloned().flatten() {
+            MlirTy::from(&v)
+        } else {
+            let m = self
+                .mem_of
+                .get(a as usize)
+                .ok_or(crate::emitter_gap!())?
+                .clone()
+                .ok_or(crate::emitter_gap!())?;
+            MlirTy::Memref(m)
+        })
+    }
+
     // One argument of the following `Call`: record its value register (no op emitted).
     pub(crate) fn op_arg(&mut self, _idx: usize, ins: &HirInstruction) -> Lowered<()> {
         self.pending_args.push(ins.operand1.0);
@@ -37,22 +66,27 @@ impl FnEmit<'_> {
         // (#215), a pointer, or `()` for a void callee (a `&mut` mutator called in statement
         // position, #230).
         let rt = if let Some(e) = &callee.ret {
-            mlir_scalar(e).ok_or(crate::emitter_gap!())?.to_string()
+            Some(MlirTy::Scalar(
+                ScalarTy::of(e).ok_or(crate::emitter_gap!())?,
+            ))
         } else if let Some(agg_gid) = callee.ret_agg {
-            self.ctx
-                .aggs
-                .get(&agg_gid)
-                .ok_or(crate::emitter_gap!())?
-                .struct_ty
-                .clone()
+            Some(
+                self.ctx
+                    .aggs
+                    .get(&agg_gid)
+                    .ok_or(crate::emitter_gap!())?
+                    .struct_ty
+                    .clone(),
+            )
         } else if let Some(mt) = &callee.ret_tensor {
-            mt.clone() // a `?`-shaped tensor return: the result is a memref value the callee made
+            // A `?`-shaped tensor return: the result is a memref value the callee made.
+            Some(MlirTy::Memref(mt.clone()))
         } else if callee.ret_ptr {
-            "!llvm.ptr".to_string() // an FFI pointer-returning callee (#235)
+            Some(MlirTy::Ptr) // an FFI pointer-returning callee (#235)
         } else if let Some(v) = &callee.ret_vec {
-            v.to_string()
+            Some(MlirTy::from(v))
         } else if callee.ret_void {
-            "()".to_string()
+            None
         } else {
             return Err(Decline::TypeNotModelled {
                 what: "a callee whose return type has no MLIR spelling",
@@ -64,7 +98,7 @@ impl FnEmit<'_> {
         }
         let args = self.pending_args.split_off(self.pending_args.len() - n);
         let mut arg_names = Vec::with_capacity(n);
-        let mut arg_types: Vec<String> = Vec::with_capacity(n);
+        let mut arg_types = Vec::with_capacity(n);
         for a in &args {
             arg_names.push(
                 self.names
@@ -72,50 +106,23 @@ impl FnEmit<'_> {
                     .ok_or(crate::emitter_gap!())?
                     .clone(),
             );
-            // A scalar arg is its element type; a pointer arg (a string value / FFI pointer, or
-            // an aggregate *slot* passed by reference — `&v` / a `self` pointer, #242) is
-            // `!llvm.ptr`; a tensor arg is its memref type.
-            let at = if let Some(e) = self.elem_at(*a) {
-                mlir_scalar(&e).ok_or(crate::emitter_gap!())?.to_string()
-            } else if let Some(agg_gid) = self.agg_val_of.get(*a as usize).copied().flatten() {
-                // A by-value aggregate argument (`push(&outer, a)` passing `a : Vec<i32>` by
-                // value into a `Vec<Vec<T>>::push`) — an `!llvm.struct` value (#242).
-                self.ctx
-                    .aggs
-                    .get(&agg_gid)
-                    .ok_or(crate::emitter_gap!())?
-                    .struct_ty
-                    .clone()
-            } else if self.is_pointer_value(*a as usize)? {
-                "!llvm.ptr".to_string()
-            } else if let Some(v) = self.vec_of.get(*a as usize).cloned().flatten() {
-                v.to_string()
-            } else {
-                self.mem_of
-                    .get(*a as usize)
-                    .ok_or(crate::emitter_gap!())?
-                    .clone()
-                    .ok_or(crate::emitter_gap!())?
-            };
-            arg_types.push(at);
+            arg_types.push(self.arg_ty(*a)?);
         }
         // A row is a strided view, and the callee takes a plain memref: pass the same memory
         // under the callee's spelling.
         let param_tensors = callee.param_tensors.clone();
         for (k, declared) in param_tensors.iter().enumerate().take(n) {
-            if let Some(declared) = declared {
+            if let (Some(declared), MlirTy::Memref(actual)) = (declared, arg_types[k].clone()) {
                 // A tensor in shared memory: the callee's header has the same memory space.
-                let shared = declared
-                    .strip_suffix('>')
-                    .is_some_and(|d| arg_types[k] == format!("{d}, {}>", self.shared_addrspace()));
-                if arg_types[k].starts_with("memref<") && arg_types[k] != *declared && !shared {
+                let shared = actual == declared.clone().in_space(Some(self.shared_addrspace()));
+                if actual != *declared && !shared {
                     arg_names[k] = self.cast_memref_value(
                         &format!("pc{idx}_{k}"),
                         &arg_names[k],
-                        &arg_types[k],
+                        &actual,
                         declared,
                     )?;
-                    arg_types[k] = declared.clone();
+                    arg_types[k] = MlirTy::Memref(declared.clone());
                 }
             }
         }
@@ -126,11 +133,12 @@ impl FnEmit<'_> {
         let ret_slot_ty = callee
             .ret_tensor
             .as_ref()
-            .filter(|mt| !mt.contains(DYN_DIM) && !callee.ret_placed && !callee.ret_reference)
+            .filter(|mt| mt.has_static_shape() && !callee.ret_placed && !callee.ret_reference)
             .cloned();
         if let Some(slot_ty) = &ret_slot_ty {
             let slot = format!("%rs{idx}");
-            if crate::codegen::fits_on_the_stack(slot_ty) {
+            let elem_bytes = u64::from(slot_ty.elem().bits().div_ceil(8));
+            if crate::codegen::fits_on_the_stack(slot_ty.dims(), elem_bytes) {
                 self.emit_slot(&format!("  {slot} = memref.alloca() : {slot_ty}\n"));
             } else {
                 // A large result goes on the heap, as a large local does: 50 MB on the stack
@@ -139,35 +147,36 @@ impl FnEmit<'_> {
                 self.body += &format!("  {slot} = memref.alloc() : {slot_ty}\n");
             }
             arg_names.insert(0, slot.clone());
-            arg_types.insert(0, slot_ty.clone());
+            arg_types.insert(0, MlirTy::Memref(slot_ty.clone()));
             self.names[idx] = slot;
             self.mem_of[idx] = Some(slot_ty.clone()); // downstream ops index the buffer
         }
-        if callee.ret_void || ret_slot_ty.is_some() {
+        // A callee that writes its result into the slot returns nothing.
+        let sig = FunctionTy {
+            params: arg_types,
+            ret: rt.filter(|_| ret_slot_ty.is_none()),
+        };
+        if sig.ret.is_none() {
             // A void call binds no result register (MLIR forbids `%v = func.call ... -> ()`);
             // the call is a pure effect (mutation through a `&mut` arg). The private extern decl
-            // records an empty return (no `->`) so a void `extern` declares as `(args)`. (#230)
+            // records no return (no `->`) so a void `extern` declares as `(args)`. (#230)
             self.body += &format!(
-                "  func.call {}({}) : ({}) -> ()\n",
+                "  func.call {}({}) : {sig}\n",
                 sym_ref(&callee.name),
                 arg_names.join(", "),
-                arg_types.join(", "),
             );
-            self.calls
-                .push((callee.name.clone(), arg_types.clone(), String::new()));
+            self.calls.push((callee.name.clone(), sig));
         } else {
             let nm = format!("%v{idx}");
             self.body += &format!(
-                "  {nm} = func.call {}({}) : ({}) -> {rt}\n",
+                "  {nm} = func.call {}({}) : {sig}\n",
                 sym_ref(&callee.name),
                 arg_names.join(", "),
-                arg_types.join(", "),
             );
             // Record the callee's signature so the module emitter can declare it if it is a
             // called-but-undefined symbol (an `extern`): the private decl's signature is taken
             // from the emitted call, so they match by construction.
-            self.calls
-                .push((callee.name.clone(), arg_types.clone(), rt.clone()));
+            self.calls.push((callee.name.clone(), sig));
             self.names[idx] = nm;
             if let Some(e) = &callee.ret {
                 self.etypes[idx] = Some(e.clone());
@@ -259,34 +268,45 @@ impl FnEmit<'_> {
         for (k, (a, (_, declared))) in args.iter().zip(&blk.inputs).enumerate() {
             let r = *a as usize;
             let name = self.names.get(r).ok_or(crate::emitter_gap!())?.clone();
-            let actual = if let Some(e) = self.elem_at(*a) {
-                mlir_scalar(&e).ok_or(crate::emitter_gap!())?.to_string()
+            // Only a tensor is cast to the type that the block declares.
+            let tensor = if self.elem_at(*a).is_some() {
+                None
             } else if let Some(Some(m)) = self.mem_of.get(r) {
-                m.clone()
-            } else if let Some(Some(v)) = self.vec_of.get(r) {
-                v.to_string()
-            } else if self.is_pointer_value(r)? {
-                "!llvm.ptr".to_string()
+                Some(m.clone())
+            } else if matches!(self.vec_of.get(r), Some(Some(_))) || self.is_pointer_value(r)? {
+                None
             } else {
                 return Err(crate::emitter_gap!());
             };
-            let same = actual.replace(' ', "") == declared.replace(' ', "");
-            if !same && actual.starts_with("memref<") {
-                // The comments let `parse_emitted_module` name this input when the cast fails.
-                let input = &blk.inputs[k].0;
-                self.body += &format!(
-                    "{}{} {} input {input} | {actual} | {declared}\n",
-                    crate::codegen::flat::MLIR_BLOCK_START,
-                    blk.line,
-                    blk.column
-                );
-                let c =
-                    self.cast_memref_value(&format!("imc{idx}_{k}"), &name, &actual, declared)?;
-                self.body += &format!("{}\n", crate::codegen::flat::MLIR_BLOCK_END);
-                operands.push(c);
-            } else {
+            let Some(actual) = tensor else {
                 operands.push(name);
+                continue;
+            };
+            let written = MemrefTy::from_program_text(declared);
+            if written.as_ref() == Some(&actual) {
+                operands.push(name);
+                continue;
             }
+            // The comments let `parse_emitted_module` name this input when the cast fails.
+            let input = &blk.inputs[k].0;
+            self.body += &format!(
+                "{}{} {} input {input} | {actual} | {declared}\n",
+                crate::codegen::flat::MLIR_BLOCK_START,
+                blk.line,
+                blk.column
+            );
+            let tag = format!("imc{idx}_{k}");
+            let c = match written {
+                Some(written) => self.cast_memref_value(&tag, &name, &actual, &written)?,
+                // A type that `MemrefTy` cannot hold: MLIR checks the cast.
+                None => {
+                    let c = format!("%{tag}");
+                    self.body += &format!("  {c} = memref.cast {name} : {actual} to {declared}\n");
+                    c
+                }
+            };
+            self.body += &format!("{}\n", crate::codegen::flat::MLIR_BLOCK_END);
+            operands.push(c);
         }
         let prefix = &self.ctx.mlir_wrapper_prefix;
         assert!(
@@ -313,11 +333,12 @@ impl FnEmit<'_> {
                 Some(t)
             } else if let Some((e, shape)) = self.ctx.tensors.get(&gid) {
                 let t = tensor_memref_ty(e, shape).ok_or(crate::emitter_gap!())?;
-                self.mem_of[idx] = Some(t.clone());
-                Some(t)
+                let text = t.to_string();
+                self.mem_of[idx] = Some(t);
+                Some(text)
             } else if let Some(agg) = self.ctx.aggs.get(&gid) {
                 self.agg_val_of[idx] = Some(gid);
-                Some(agg.struct_ty.clone())
+                Some(agg.struct_ty.to_string())
             } else if gid == ptr_gid() {
                 self.ptr_of[idx] = true;
                 Some("!llvm.ptr".to_string())
@@ -380,8 +401,12 @@ impl FnEmit<'_> {
             .get(ins.type_idx.0 as usize)
             .ok_or(crate::emitter_gap!())?;
         let callee = self.ctx.callees.get(&gid).ok_or(crate::emitter_gap!())?;
-        let (params, ret) = self.ctx.func_sigs.get(&gid).ok_or(crate::emitter_gap!())?;
-        let fnty = format!("({}) -> {}", params.join(", "), ret);
+        let fnty = self
+            .ctx
+            .func_sigs
+            .get(&gid)
+            .ok_or(crate::emitter_gap!())?
+            .clone();
         let fc = format!("%fc{idx}");
         let nm = format!("%v{idx}");
         self.body += &format!(
@@ -391,12 +416,7 @@ impl FnEmit<'_> {
         self.body +=
             &format!("  {nm} = builtin.unrealized_conversion_cast {fc} : {fnty} to !llvm.ptr\n");
         // A C function has no body here, so the module declares it, as for a call.
-        let ret = if ret == "()" {
-            String::new()
-        } else {
-            ret.clone()
-        };
-        self.calls.push((callee.name.clone(), params.clone(), ret));
+        self.calls.push((callee.name.clone(), fnty));
         self.names[idx] = nm;
         self.ptr_of[idx] = true;
         Ok(())
@@ -412,11 +432,15 @@ impl FnEmit<'_> {
             .get(ins.type_idx.0 as usize)
             .ok_or(crate::emitter_gap!())?;
         let target = self.ctx.callees.get(&gid).ok_or(crate::emitter_gap!())?;
-        let (params, ret) = self.ctx.func_sigs.get(&gid).ok_or(crate::emitter_gap!())?;
+        let fnty = self
+            .ctx
+            .func_sigs
+            .get(&gid)
+            .ok_or(crate::emitter_gap!())?
+            .clone();
         let ret_elem = target.ret.clone().ok_or(Decline::TypeNotModelled {
             what: "an autodiff target whose return type has no MLIR spelling",
         })?;
-        let fnty = format!("({}) -> {}", params.join(", "), ret);
         let forward =
             (ins.imm >> crate::bytecode::AUTODIFF_MODE_SHIFT) == crate::bytecode::AUTODIFF_FORWARD;
         let n = (ins.imm & 0xffff_ffff) as usize;
@@ -426,7 +450,7 @@ impl FnEmit<'_> {
         let args = self.pending_args.split_off(self.pending_args.len() - n);
         // The function constant leads, so the wrapper's signature starts with the target's type.
         let mut arg_names = vec![format!("%fc{idx}")];
-        let mut arg_types = vec![fnty.clone()];
+        let mut arg_types = vec![MlirTy::Function(Box::new(fnty.clone()))];
         for a in &args {
             arg_names.push(
                 self.names
@@ -443,8 +467,14 @@ impl FnEmit<'_> {
             let e = self.elem_at(*a).ok_or(Decline::TypeNotModelled {
                 what: "an autodiff argument that is not a scalar",
             })?;
-            arg_types.push(mlir_scalar(&e).ok_or(crate::emitter_gap!())?.to_string());
+            arg_types.push(MlirTy::Scalar(
+                ScalarTy::of(&e).ok_or(crate::emitter_gap!())?,
+            ));
         }
+        let wrapper_sig = FunctionTy {
+            params: arg_types,
+            ret: fnty.ret.clone(),
+        };
         let wrapper = crate::codegen::enzyme_wrapper_name(forward, &target.name);
         let nm = format!("%v{idx}");
         self.body += &format!(
@@ -452,12 +482,11 @@ impl FnEmit<'_> {
             sym_ref(&target.name)
         );
         self.body += &format!(
-            "  {nm} = func.call {}({}) : ({}) -> {ret}\n",
+            "  {nm} = func.call {}({}) : {wrapper_sig}\n",
             sym_ref(&wrapper),
             arg_names.join(", "),
-            arg_types.join(", "),
         );
-        self.calls.push((wrapper, arg_types, ret.clone()));
+        self.calls.push((wrapper, wrapper_sig));
         self.names[idx] = nm;
         self.etypes[idx] = Some(ret_elem);
         Ok(())
@@ -483,16 +512,19 @@ impl FnEmit<'_> {
             self.ty_at(ins.type_idx.0)
         };
         let rt = match (&ret_elem, ret_agg) {
-            _ if void => "()".to_string(),
-            (Some(e), _) => mlir_scalar(e).ok_or(crate::emitter_gap!())?.to_string(),
-            (None, Some(gid)) => self
-                .ctx
-                .aggs
-                .get(&gid)
-                .ok_or(crate::emitter_gap!())?
-                .struct_ty
-                .clone(),
-            (None, None) if ret_ptr => "!llvm.ptr".to_string(),
+            _ if void => None,
+            (Some(e), _) => Some(MlirTy::Scalar(
+                ScalarTy::of(e).ok_or(crate::emitter_gap!())?,
+            )),
+            (None, Some(gid)) => Some(
+                self.ctx
+                    .aggs
+                    .get(&gid)
+                    .ok_or(crate::emitter_gap!())?
+                    .struct_ty
+                    .clone(),
+            ),
+            (None, None) if ret_ptr => Some(MlirTy::Ptr),
             (None, None) => return Err(crate::emitter_gap!()),
         };
         let n = (ins.imm & !crate::hir::flatten::CALL_INDIRECT_VOID) as usize;
@@ -501,7 +533,7 @@ impl FnEmit<'_> {
         }
         let args = self.pending_args.split_off(self.pending_args.len() - n);
         let mut arg_names = Vec::with_capacity(n);
-        let mut arg_types: Vec<String> = Vec::with_capacity(n);
+        let mut arg_types = Vec::with_capacity(n);
         for a in &args {
             arg_names.push(
                 self.names
@@ -509,29 +541,12 @@ impl FnEmit<'_> {
                     .ok_or(crate::emitter_gap!())?
                     .clone(),
             );
-            let at = if let Some(e) = self.elem_at(*a) {
-                mlir_scalar(&e).ok_or(crate::emitter_gap!())?.to_string()
-            } else if let Some(agg_gid) = self.agg_val_of.get(*a as usize).copied().flatten() {
-                self.ctx
-                    .aggs
-                    .get(&agg_gid)
-                    .ok_or(crate::emitter_gap!())?
-                    .struct_ty
-                    .clone()
-            } else if self.is_pointer_value(*a as usize)? {
-                "!llvm.ptr".to_string()
-            } else if let Some(v) = self.vec_of.get(*a as usize).cloned().flatten() {
-                v.to_string()
-            } else {
-                self.mem_of
-                    .get(*a as usize)
-                    .ok_or(crate::emitter_gap!())?
-                    .clone()
-                    .ok_or(crate::emitter_gap!())?
-            };
-            arg_types.push(at);
+            arg_types.push(self.arg_ty(*a)?);
         }
-        let fnty = format!("({}) -> {rt}", arg_types.join(", "));
+        let fnty = FunctionTy {
+            params: arg_types,
+            ret: rt,
+        };
         let fnptr = self
             .names
             .get(ins.operand1.0 as usize)
