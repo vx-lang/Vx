@@ -360,7 +360,8 @@ the list:
 - an operation with an `overflow` or a `fastmath` flag, because the flag can make the result
   poison
 - integer division, remainder and shifts, because a zero divisor or a large shift gives undefined
-  behavior
+  behavior. The Vx operators `<<` and `>>` take the shift amount modulo the bit width, but the
+  `arith` shifts do not.
 - each operation of another dialect, such as `llvm.load`
 
 Any other block must be in an `unsafe` block. If it is not, the error E8016 names the first

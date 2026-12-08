@@ -109,7 +109,10 @@ impl FnEmit<'_> {
             } else {
                 ""
             };
-            let (a, b) = (a.clone(), b.clone());
+            let (a, mut b) = (a.clone(), b.clone());
+            if matches!(ins.opcode, Opcode::Shl | Opcode::Shr) {
+                b = self.shift_amount_modulo_width(idx, &e, &b);
+            }
             if e == ElementType::USize && self.check_usize_operands(idx, ins.opcode, &a, &b) {
                 self.body += &format!("  {n} = {op} {a}, {b} overflow<nsw, nuw>{attr} : {mt}\n");
             } else {
@@ -205,6 +208,25 @@ impl FnEmit<'_> {
             self.vec_of[idx] = Some(vecty);
         }
         Ok(())
+    }
+
+    /// The amount `n` of a shift of an `e` value, modulo the width of `e`, as Rust's release
+    /// builds do. LLVM gives poison for an amount at or past the width. Each integer width is a
+    /// power of two, so an `and` with `width - 1` is the remainder, also for a negative amount.
+    fn shift_amount_modulo_width(&mut self, idx: usize, e: &ElementType, n: &str) -> String {
+        let width = int_bits(e).expect("a shift of an integer");
+        assert!(
+            width.is_power_of_two(),
+            "a shift of `{e}`: the amount needs `arith.remui` by {width}, not an `and`"
+        );
+        let mt = mlir_scalar(e).expect("an integer has an MLIR type");
+        let p = format!("%sh{idx}");
+        self.body += &format!(
+            "  {p}mask = arith.constant {} : {mt}\n  \
+             {p}amount = arith.andi {n}, {p}mask : {mt}\n",
+            width - 1
+        );
+        format!("{p}amount")
     }
 
     /// Before a `usize` `+`, `-`, `*` or `<<`, trap through `cf.assert` unless the result fits,
