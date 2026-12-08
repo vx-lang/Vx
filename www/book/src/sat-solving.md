@@ -205,8 +205,8 @@ makes one SAT variable for each bit of each number, and solves the clauses with 
 
 The SMT-LIB logic is `QF_BV`. Its numbers are bit-vectors: `(_ BitVec 32)` is a 32-bit number.
 The operators include `bvadd`, `bvsub`, `bvmul`, `bvand`, `bvor`, `bvxor`, `bvnot`, `bvneg`, the
-comparisons (`bvult`, `bvslt` and the others), `concat` and `extract`. Division, remainder and
-shifts are not there yet.
+shifts `bvshl`, `bvlshr` and `bvashr`, the comparisons (`bvult`, `bvslt` and the others), `concat`
+and `extract`. Division and remainder are not there yet.
 
 This program factors 143, and tests two claims about `+`, `|`, `&` and `^`
 (`book_smt_bit_vectors.vx`):
