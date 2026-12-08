@@ -19,8 +19,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-/// What a thread runs for one task. The job calls its argument before it says that it ended, so
-/// that the code that waits for the end finds the thread ready for the next task.
+/// What a thread runs for one task. The job calls its argument after the code of the task, and
+/// before it says that the task ended. So the code that waits for the end finds the thread ready
+/// for the next task. Under ThreadSanitizer, the call also ends the fiber of the task.
 pub(crate) type Job = Box<dyn FnOnce(&dyn Fn()) + Send>;
 
 /// The threads of the tasks of the default runtime.
@@ -178,23 +179,39 @@ impl ThreadCache {
             woken: Condvar::new(),
         });
         let mut job = first;
+        // Each task uses the stack below this frame. ThreadSanitizer keeps its record of memory in
+        // cells of 8 bytes.
+        let here = 0u8;
+        let stack_top = (std::hint::black_box(&here) as *const u8 as usize) & !7;
+        let stack_bottom = crate::ffi::tsan::stack_bottom().unwrap_or(stack_top);
         loop {
             let waits = std::cell::Cell::new(None);
+            // Each task runs in a ThreadSanitizer fiber of its own. So two tasks that ran one after
+            // the other on this thread are not ordered, as on two threads, and a race between them
+            // is still found. The handoff in `run` orders the `spawn` before the job. The thread
+            // takes its locks after the task in its own fiber, so that they do not order the task
+            // before a later `spawn`. The stack of the task is new, as on a new thread.
+            crate::ffi::tsan::start_a_new_stack(stack_bottom, stack_top);
+            let thread_fiber = crate::ffi::tsan::current_fiber();
+            let task_fiber = crate::ffi::tsan::create_fiber();
+            let in_task_fiber = std::cell::Cell::new(true);
+            let leave_task_fiber = || {
+                if in_task_fiber.replace(false) {
+                    crate::ffi::tsan::switch_to_fiber(thread_fiber);
+                }
+            };
             let ready = || {
+                leave_task_fiber();
                 if waits.get().is_none() {
                     waits.set(Some(self.offer(&me)));
                 }
             };
-            // Each job runs in a ThreadSanitizer fiber of its own. So two tasks that ran one after
-            // the other on this thread are not ordered, as on two threads, and a race between them
-            // is still found. The handoff in `run` orders the `spawn` before the job.
-            let thread_fiber = crate::ffi::tsan::current_fiber();
-            let task_fiber = crate::ffi::tsan::create_fiber();
             crate::ffi::tsan::switch_to_fiber(task_fiber);
             // A Vx panic stops the program (T6). A Rust panic in a task is a bug of the runtime.
             let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&ready)));
-            crate::ffi::tsan::switch_to_fiber(thread_fiber);
+            leave_task_fiber();
             crate::ffi::tsan::destroy_fiber(task_fiber);
+            crate::ffi::tsan::end_the_stack(stack_bottom, stack_top);
             if ran.is_err() {
                 eprintln!("vx: a task stopped with a panic of the runtime");
                 std::process::abort();
