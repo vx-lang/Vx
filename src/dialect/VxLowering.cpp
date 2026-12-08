@@ -15188,6 +15188,108 @@ struct CheckIntegerDivisionPass
   }
 };
 
+// A `linalg.matmul` takes the size of each of its loops from one matrix, and
+// uses it to index the others. So `a @ b` and `matmul_into` with sizes that do
+// not match read or wrote past the end of a matrix. The type checker and the
+// MLIR verifier compare the sizes that are numbers. This pass compares the
+// others, the `?` sizes, before the op, and a difference stops the program.
+//
+// The pass runs after a placed region became a `vx.kernel`, so the kernel keeps
+// its "matmul" label. The device libraries refuse a product with sizes that
+// differ, and the CPU copy of the kernel then runs the check. A kernel gets a
+// `cf.assert`, which a device can run, and its message does not give the sizes.
+struct CheckTensorSizesPass
+    : public PassWrapper<CheckTensorSizesPass, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(CheckTensorSizesPass)
+
+  llvm::StringRef getArgument() const override {
+    return "vx-check-tensor-sizes";
+  }
+
+  llvm::StringRef getDescription() const override {
+    return "Traps when the sizes of a matrix product do not match";
+  }
+
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<cf::ControlFlowDialect, arith::ArithDialect,
+                    memref::MemRefDialect, vx::VxDialect>();
+  }
+
+  // One dimension of one operand.
+  struct Size {
+    OpOperand *operand = nullptr;
+    int64_t dim = 0;
+
+    int64_t known() const {
+      return cast<MemRefType>(operand->get().getType()).getDimSize(dim);
+    }
+  };
+
+  // Whether both values read the same dimension of the same tensor. A result
+  // tensor gets its sizes from an operand, so it needs no check.
+  static bool sameValue(Value a, Value b) {
+    if (a == b)
+      return true;
+    auto x = a.getDefiningOp<memref::DimOp>();
+    auto y = b.getDefiningOp<memref::DimOp>();
+    return x && y && x.getSource() == y.getSource() && x.getConstantIndex() &&
+           x.getConstantIndex() == y.getConstantIndex();
+  }
+
+  static void check(linalg::LinalgOp op, Size first, Size second) {
+    if (!ShapedType::isDynamic(first.known()) &&
+        !ShapedType::isDynamic(second.known()))
+      return;
+    OpBuilder b(op);
+    Location loc = op.getLoc();
+    Value x =
+        b.createOrFold<memref::DimOp>(loc, first.operand->get(), first.dim);
+    Value y =
+        b.createOrFold<memref::DimOp>(loc, second.operand->get(), second.dim);
+    if (sameValue(x, y))
+      return;
+    const char *message =
+        op.isDpsInput(first.operand) && op.isDpsInput(second.operand)
+            ? "the inner sizes of a matrix product differ"
+            : "the sizes of two tensors differ";
+    if (op->getParentOfType<vx::KernelOp>()) {
+      Value ok = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, x, y);
+      b.create<cf::AssertOp>(loc, ok, message);
+      return;
+    }
+    b.create<vx::CheckSameSizeOp>(loc, x, y, message);
+  }
+
+  void runOnOperation() override {
+    SmallVector<linalg::LinalgOp> ops;
+    getOperation().walk([&](linalg::LinalgOp op) {
+      if (isa<linalg::MatmulOp>(op) && op.hasPureBufferSemantics() &&
+          op->getParentOfType<gpu::GPUModuleOp>() == nullptr)
+        ops.push_back(op);
+    });
+    for (linalg::LinalgOp op : ops) {
+      // The first operand dimension that each loop indexes.
+      SmallVector<Size> firstOfLoop(op.getNumLoops());
+      for (OpOperand &operand : op->getOpOperands()) {
+        if (!isa<MemRefType>(operand.get().getType()))
+          continue;
+        AffineMap map = op.getMatchingIndexingMap(&operand);
+        for (auto [dim, index] : llvm::enumerate(map.getResults())) {
+          auto loop = dyn_cast<AffineDimExpr>(index);
+          if (!loop)
+            continue;
+          Size size{&operand, static_cast<int64_t>(dim)};
+          Size &first = firstOfLoop[loop.getPosition()];
+          if (first.operand)
+            check(op, first, size);
+          else
+            first = size;
+        }
+      }
+    }
+  }
+};
+
 // With `-fbounds-checks`, an index outside the shape of a tensor stops the
 // program. Each index of a `memref.load` and `memref.store` must be less than
 // its dimension. A row `t[i]` or a range of rows `t[a..b]` is a
@@ -15958,6 +16060,10 @@ struct LibcExternsToLLVMPass
 // `cf.assert` in a `gpu.module` is left for `convert-gpu-to-nvvm`, which makes
 // it `__assertfail`. The message goes through libc's `write`, so an object that
 // `--action emit-obj` builds needs no Vx runtime library for it.
+//
+// A `vx.check_same_size` becomes a message with both sizes, through libc's
+// `dprintf`. In a program that has a `dprintf` of its own, it becomes a
+// `cf.assert`, and the message does not give the sizes.
 struct LowerHostAssertsPass
     : public PassWrapper<LowerHostAssertsPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(LowerHostAssertsPass)
@@ -15971,7 +16077,8 @@ struct LowerHostAssertsPass
   }
 
   void getDependentDialects(DialectRegistry &registry) const override {
-    registry.insert<LLVM::LLVMDialect, cf::ControlFlowDialect>();
+    registry.insert<LLVM::LLVMDialect, cf::ControlFlowDialect,
+                    arith::ArithDialect>();
   }
 
   void runOnOperation() override {
@@ -15981,7 +16088,9 @@ struct LowerHostAssertsPass
       if (!op->getParentOfType<gpu::GPUModuleOp>())
         asserts.push_back(op);
     });
-    if (asserts.empty()) {
+    SmallVector<vx::CheckSameSizeOp> sizeChecks;
+    module.walk([&](vx::CheckSameSizeOp op) { sizeChecks.push_back(op); });
+    if (asserts.empty() && sizeChecks.empty()) {
       markAllAnalysesPreserved();
       return;
     }
@@ -16005,7 +16114,50 @@ struct LowerHostAssertsPass
         !namedAbort || (declaredAbort && declaredAbort.isExternal() &&
                         declaredAbort.getFunctionType() ==
                             LLVM::LLVMFunctionType::get(none, {}));
+    auto stop = [&](OpBuilder &b, Location loc) {
+      if (libcAbort) {
+        auto abortFn = LLVM::lookupOrCreateFn(b, module, "abort", {}, none);
+        assert(succeeded(abortFn) && "C's abort has one declaration");
+        LLVM::CallOp::create(b, loc, *abortFn, ValueRange{});
+      } else {
+        LLVM::Trap::create(b, loc);
+      }
+      LLVM::UnreachableOp::create(b, loc);
+    };
     unsigned count = 0;
+    const bool ownDprintf = module.lookupSymbol("dprintf") != nullptr;
+    for (vx::CheckSameSizeOp op : sizeChecks) {
+      Location loc = op.getLoc();
+      OpBuilder b(op);
+      Value ok = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::eq,
+                                       op.getFirst(), op.getSecond());
+      if (ownDprintf) {
+        asserts.push_back(cf::AssertOp::create(b, loc, ok, op.getMessage()));
+        op.erase();
+        continue;
+      }
+      Block *before = op->getBlock();
+      Block *after = before->splitBlock(op->getNextNode());
+      Block *fail = b.createBlock(after);
+      std::string format = (op.getMessage() + ": %lld and %lld\n").str();
+      format.push_back('\0');
+      Value text = LLVM::createGlobalString(
+          loc, b, ("__vx_assert_msg_" + llvm::Twine(count++)).str(), format,
+          LLVM::Linkage::Internal);
+      auto print = LLVM::lookupOrCreateFn(b, module, "dprintf", {i32, ptr}, i32,
+                                          /*isVarArg=*/true);
+      assert(succeeded(print) && "dprintf has one declaration");
+      Value stderrFd =
+          LLVM::ConstantOp::create(b, loc, i32, b.getI32IntegerAttr(2));
+      Value first = arith::IndexCastOp::create(b, loc, i64, op.getFirst());
+      Value second = arith::IndexCastOp::create(b, loc, i64, op.getSecond());
+      LLVM::CallOp::create(b, loc, *print,
+                           ValueRange{stderrFd, text, first, second});
+      stop(b, loc);
+      b.setInsertionPointToEnd(before);
+      cf::CondBranchOp::create(b, loc, ok, after, fail);
+      op.erase();
+    }
     for (cf::AssertOp op : asserts) {
       Location loc = op.getLoc();
       Block *before = op->getBlock();
@@ -16036,14 +16188,7 @@ struct LowerHostAssertsPass
           LLVM::CallOp::create(b, loc, *write, ValueRange{text, size});
         }
       }
-      if (libcAbort) {
-        auto abortFn = LLVM::lookupOrCreateFn(b, module, "abort", {}, none);
-        assert(succeeded(abortFn) && "C's abort has one declaration");
-        LLVM::CallOp::create(b, loc, *abortFn, ValueRange{});
-      } else {
-        LLVM::Trap::create(b, loc);
-      }
-      LLVM::UnreachableOp::create(b, loc);
+      stop(b, loc);
       b.setInsertionPointToEnd(before);
       cf::CondBranchOp::create(b, loc, op.getArg(), after, fail);
       op.erase();
@@ -16561,6 +16706,9 @@ void registerVxPasses() {
   });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return std::make_unique<CheckIntegerDivisionPass>();
+  });
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+    return std::make_unique<CheckTensorSizesPass>();
   });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return std::make_unique<CheckTensorIndicesPass>();

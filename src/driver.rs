@@ -2561,6 +2561,8 @@ fn get_optimization_pipeline(
         passes.push("vx-remove-unseen-drop-scopes".to_string());
         // Before any optimization, so none can remove or move a division before it is checked.
         passes.push("vx-check-integer-division".to_string());
+        // While `a @ b` is still one `linalg` op, and after the kernels got their labels.
+        passes.push("vx-check-tensor-sizes".to_string());
         // Before inlining, while each row of a tensor is still its own view.
         if bounds_checks {
             passes.push("vx-check-tensor-indices".to_string());
