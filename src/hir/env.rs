@@ -1451,10 +1451,17 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             Expr::If(i) => {
-                Self::extract_uses_expr(&i.cond, uses);
-                Self::extract_uses_block(&i.then_block, None, uses);
-                if let Some(eb) = &i.else_block {
-                    Self::extract_uses_block(eb, None, uses);
+                let walk = |uses: &mut std::collections::HashSet<String>| {
+                    crate::hir::check::else_if_uses::count_a_walk();
+                    Self::extract_uses_expr(&i.cond, uses);
+                    Self::extract_uses_block(&i.then_block, None, uses);
+                    if let Some(eb) = &i.else_block {
+                        Self::extract_uses_block(eb, None, uses);
+                    }
+                };
+                // A later link of an `else if` chain that is checked now has its names kept.
+                if !crate::hir::check::else_if_uses::add_kept_names(i, uses, walk) {
+                    walk(uses);
                 }
             }
             Expr::UnsafeBlock(u) => {

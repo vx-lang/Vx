@@ -16,6 +16,7 @@
 use super::super::*;
 use super::old_values::{OldValues, Place};
 use super::raw::expr_mentions;
+use crate::hir::check::else_if_uses;
 use crate::hir::check_state::{
     ComptimeCheck, ComptimeCheckProblem, ComptimeCheckProblemKind, ComptimeEvalFlow, Fact,
 };
@@ -747,6 +748,21 @@ impl<'a> TypeChecker<'a> {
     }
 
     pub(crate) fn check_if_expr(&mut self, expr: &mut Expr, consume: bool) -> Type {
+        // A later link of an `else if` chain forgets its kept names before its check changes it.
+        // The first `if` of a chain keeps the names of the later links (see `else_if_uses`).
+        let Expr::If(i) = &*expr else {
+            panic!("Expected If, got {:?}", expr);
+        };
+        let chain = (!else_if_uses::forget_link(i))
+            .then(|| else_if_uses::keep_the_names_of_later_links(i, Self::extract_uses_expr));
+        let ty = self.check_one_if(expr, consume);
+        if let Some(chain) = chain {
+            else_if_uses::forget(&chain);
+        }
+        ty
+    }
+
+    fn check_one_if(&mut self, expr: &mut Expr, consume: bool) -> Type {
         let unused = std::mem::replace(&mut self.value_unused, false);
         let if_expr = match expr {
             Expr::If(e) => e,
@@ -779,6 +795,7 @@ impl<'a> TypeChecker<'a> {
             if let Some(Value::Bool(b)) = self.eval_expr(&if_expr.cond, &tmp_env) {
                 taken = Some(b);
                 if b {
+                    else_if_uses::forget_the_links_after(if_expr);
                     if_expr.else_block = None;
                 } else {
                     if_expr.then_block.clear();
