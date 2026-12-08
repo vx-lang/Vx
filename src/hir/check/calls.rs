@@ -2543,12 +2543,13 @@ impl<'a> TypeChecker<'a> {
             if let Type::Struct(name, None) = arg {
                 if !self.env.structs.contains_key(name) && !self.env.enums.contains_key(name) {
                     if let Some(v) = self.const_int(name) {
-                        *arg = Type::Const(Box::new(Expr::Number(NumberExpr {
-                            written: None,
-                            value: v.to_string().into(),
-                            ty: None,
-                            span: Span::default(),
-                        })));
+                        *arg =
+                            Type::Const(crate::syntax::ConstArg::new(Expr::Number(NumberExpr {
+                                written: None,
+                                value: v.to_string().into(),
+                                ty: None,
+                                span: Span::default(),
+                            })));
                     }
                 }
                 continue;

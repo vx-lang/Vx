@@ -54,6 +54,60 @@ pub enum UnaryOp {
     Try,
 }
 
+impl BinaryOp {
+    /// How the program writes the operator.
+    pub fn symbol(&self) -> &'static str {
+        match self {
+            BinaryOp::Add => "+",
+            BinaryOp::Sub => "-",
+            BinaryOp::Mul => "*",
+            BinaryOp::MatMul => "@",
+            BinaryOp::Div => "/",
+            BinaryOp::Rem => "%",
+            BinaryOp::BitAnd => "&",
+            BinaryOp::BitOr => "|",
+            BinaryOp::BitXor => "^",
+            BinaryOp::Shl => "<<",
+            BinaryOp::Shr => ">>",
+        }
+    }
+}
+
+impl RelationalOp {
+    /// How the program writes the operator.
+    pub fn symbol(&self) -> &'static str {
+        match self {
+            RelationalOp::Eq => "==",
+            RelationalOp::NotEq => "!=",
+            RelationalOp::Lt => "<",
+            RelationalOp::Gt => ">",
+            RelationalOp::Le => "<=",
+            RelationalOp::Ge => ">=",
+        }
+    }
+}
+
+impl LogicalOp {
+    /// How the program writes the operator.
+    pub fn symbol(&self) -> &'static str {
+        match self {
+            LogicalOp::And => "&&",
+            LogicalOp::Or => "||",
+        }
+    }
+}
+
+impl UnaryOp {
+    /// How the program writes the operator. `?` comes after its operand.
+    pub fn symbol(&self) -> &'static str {
+        match self {
+            UnaryOp::Not => "!",
+            UnaryOp::Neg => "-",
+            UnaryOp::Try => "?",
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Clone)]
 pub struct IdentifierExpr {
     pub name: Symbol,
@@ -2252,7 +2306,7 @@ impl Expr {
                             });
                         }
                     } else if let Type::Const(expr) = mapped_ty {
-                        return *expr.clone();
+                        return (**expr).clone();
                     }
                 }
                 self.clone()

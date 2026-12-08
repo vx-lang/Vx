@@ -772,6 +772,10 @@ fn nominal_gid(ty: &syntax::Type) -> Option<crate::gid::TypeId> {
 /// distinguish them precisely.
 fn const_identity_key(expr: &syntax::Expr) -> String {
     use syntax::Expr;
+    // `8 / 2` and `4` are one argument.
+    if let Some(value) = crate::syntax::types::const_value_text(expr) {
+        return value;
+    }
     match expr {
         Expr::Number(n) => n.value.to_string(),
         Expr::Identifier(i) => i.name.to_string(),
@@ -3084,10 +3088,12 @@ fn main() -> i32 { return 0; }
         let src = "struct Grid<T, const R : i32, const C : i32> { p: *mut T }\n\
                    fn f(a: Grid<i32, 2, 3>) -> i32 { return 0; }\n\
                    fn g(a: Grid<i32, 4, 5>) -> i32 { return 0; }\n\
-                   fn h(a: Grid<i32, 2, 3>) -> i32 { return 0; }\n";
+                   fn h(a: Grid<i32, 2, 3>) -> i32 { return 0; }\n\
+                   fn k(a: Grid<i32, 1 + 1, 3>) -> i32 { return 0; }\n";
         let f = instantiation_key(src, "f");
         let g = instantiation_key(src, "g");
         let h = instantiation_key(src, "h");
+        let k = instantiation_key(src, "k");
         assert_ne!(
             f, g,
             "Grid<i32,2,3> and Grid<i32,4,5> produced the same interner key"
@@ -3096,6 +3102,10 @@ fn main() -> i32 { return 0; }
             f, h,
             "the same instantiation written twice must produce the same key -- if this fails the \
              const rendering is not span-free"
+        );
+        assert_eq!(
+            f, k,
+            "Grid<i32, 1 + 1, 3> and Grid<i32, 2, 3> are one type, so they need one key"
         );
     }
 
