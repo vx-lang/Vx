@@ -14,7 +14,11 @@ struct Pair<A, B> {
 }
 
 fn main() -> i32 {
-  let p : Pair<i64, Grid<4>> = Pair<i64, Grid<4>> { a : 1i64, b : Grid<4> { n : 2 } };
+  let p : Pair<i64, Grid<4>> = Pair<i64, Grid<4>> {
+    a : 1i64, b : Grid<4> {
+      n : 2
+    }
+  };
   println!("{} {}", p.a, p.b.n);
   return 0;
 }
