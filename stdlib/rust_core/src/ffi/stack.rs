@@ -667,12 +667,11 @@ mod tests {
         task_result: u64,
     }
 
-    /// Keeps twelve integers and twelve floats live across each call of `between`. They need
-    /// more registers than a call may change, so a register that the switch does not keep
-    /// changes the result. riscv64 has twelve `s` and twelve `fs` registers, so a wrong save
-    /// or restore offset for any of them shows here. aarch64 has ten `x19`-`x28` and eight
-    /// `d8`-`d15`, so its extra values spill to the stack, which no switch loses -- the test
-    /// catches the register-resident ones.
+    /// Keeps twelve integers and twelve floats live across each call of `between`, so the
+    /// switch carries more values than a call may change. The compiler may put some of them on
+    /// the stack, which no switch loses, so this test catches the values that it keeps in a
+    /// register. On riscv64, `a_switch_keeps_every_callee_saved_register` checks each
+    /// callee-saved register by name.
     fn live_values(rounds: u64, mut between: impl FnMut()) -> u64 {
         let (mut a, mut b, mut c, mut d, mut e, mut f) = (1u64, 2u64, 3u64, 5u64, 7u64, 11u64);
         let (mut g, mut h, mut i, mut j, mut k, mut l) = (13u64, 17u64, 19u64, 23u64, 29u64, 31u64);
@@ -757,6 +756,273 @@ mod tests {
             live_values(rounds + 1, || ()),
             "the test lost a value"
         );
+        pool.give_back(stack);
+    }
+
+    // A call must keep s0 to s11 and fs0 to fs11. This function puts a known value from
+    // `table` in each register, switches to another stack and back through the C switch, and
+    // returns the number of the first register that came back with another value (0 when all
+    // match). It names the registers in asm, so the compiler cannot keep a value on the stack
+    // instead.
+    #[cfg(target_arch = "riscv64")]
+    #[unsafe(naked)]
+    unsafe extern "C" fn check_callee_saved_registers(
+        from: *mut *mut u8,
+        to: *mut u8,
+        switch: *const (),
+        table: *const u64,
+    ) -> i32 {
+        core::arch::naked_asm!(
+            "addi sp, sp, -256",
+            "sd ra, 0(sp)",
+            "sd s0, 8(sp)",
+            "sd s1, 16(sp)",
+            "sd s2, 24(sp)",
+            "sd s3, 32(sp)",
+            "sd s4, 40(sp)",
+            "sd s5, 48(sp)",
+            "sd s6, 56(sp)",
+            "sd s7, 64(sp)",
+            "sd s8, 72(sp)",
+            "sd s9, 80(sp)",
+            "sd s10, 88(sp)",
+            "sd s11, 96(sp)",
+            "fsd fs0, 104(sp)",
+            "fsd fs1, 112(sp)",
+            "fsd fs2, 120(sp)",
+            "fsd fs3, 128(sp)",
+            "fsd fs4, 136(sp)",
+            "fsd fs5, 144(sp)",
+            "fsd fs6, 152(sp)",
+            "fsd fs7, 160(sp)",
+            "fsd fs8, 168(sp)",
+            "fsd fs9, 176(sp)",
+            "fsd fs10, 184(sp)",
+            "fsd fs11, 192(sp)",
+            "sd a3, 224(sp)",
+            "ld t0, 0(a3)",
+            "mv s0, t0",
+            "ld t0, 8(a3)",
+            "mv s1, t0",
+            "ld t0, 16(a3)",
+            "mv s2, t0",
+            "ld t0, 24(a3)",
+            "mv s3, t0",
+            "ld t0, 32(a3)",
+            "mv s4, t0",
+            "ld t0, 40(a3)",
+            "mv s5, t0",
+            "ld t0, 48(a3)",
+            "mv s6, t0",
+            "ld t0, 56(a3)",
+            "mv s7, t0",
+            "ld t0, 64(a3)",
+            "mv s8, t0",
+            "ld t0, 72(a3)",
+            "mv s9, t0",
+            "ld t0, 80(a3)",
+            "mv s10, t0",
+            "ld t0, 88(a3)",
+            "mv s11, t0",
+            "ld t0, 96(a3)",
+            "fmv.d.x fs0, t0",
+            "ld t0, 104(a3)",
+            "fmv.d.x fs1, t0",
+            "ld t0, 112(a3)",
+            "fmv.d.x fs2, t0",
+            "ld t0, 120(a3)",
+            "fmv.d.x fs3, t0",
+            "ld t0, 128(a3)",
+            "fmv.d.x fs4, t0",
+            "ld t0, 136(a3)",
+            "fmv.d.x fs5, t0",
+            "ld t0, 144(a3)",
+            "fmv.d.x fs6, t0",
+            "ld t0, 152(a3)",
+            "fmv.d.x fs7, t0",
+            "ld t0, 160(a3)",
+            "fmv.d.x fs8, t0",
+            "ld t0, 168(a3)",
+            "fmv.d.x fs9, t0",
+            "ld t0, 176(a3)",
+            "fmv.d.x fs10, t0",
+            "ld t0, 184(a3)",
+            "fmv.d.x fs11, t0",
+            "jalr a2",
+            "ld a3, 224(sp)",
+            "li a0, 1",
+            "ld t0, 0(a3)",
+            "bne s0, t0, 9f",
+            "li a0, 2",
+            "ld t0, 8(a3)",
+            "bne s1, t0, 9f",
+            "li a0, 3",
+            "ld t0, 16(a3)",
+            "bne s2, t0, 9f",
+            "li a0, 4",
+            "ld t0, 24(a3)",
+            "bne s3, t0, 9f",
+            "li a0, 5",
+            "ld t0, 32(a3)",
+            "bne s4, t0, 9f",
+            "li a0, 6",
+            "ld t0, 40(a3)",
+            "bne s5, t0, 9f",
+            "li a0, 7",
+            "ld t0, 48(a3)",
+            "bne s6, t0, 9f",
+            "li a0, 8",
+            "ld t0, 56(a3)",
+            "bne s7, t0, 9f",
+            "li a0, 9",
+            "ld t0, 64(a3)",
+            "bne s8, t0, 9f",
+            "li a0, 10",
+            "ld t0, 72(a3)",
+            "bne s9, t0, 9f",
+            "li a0, 11",
+            "ld t0, 80(a3)",
+            "bne s10, t0, 9f",
+            "li a0, 12",
+            "ld t0, 88(a3)",
+            "bne s11, t0, 9f",
+            "li a0, 13",
+            "ld t0, 96(a3)",
+            "fmv.x.d t1, fs0",
+            "bne t1, t0, 9f",
+            "li a0, 14",
+            "ld t0, 104(a3)",
+            "fmv.x.d t1, fs1",
+            "bne t1, t0, 9f",
+            "li a0, 15",
+            "ld t0, 112(a3)",
+            "fmv.x.d t1, fs2",
+            "bne t1, t0, 9f",
+            "li a0, 16",
+            "ld t0, 120(a3)",
+            "fmv.x.d t1, fs3",
+            "bne t1, t0, 9f",
+            "li a0, 17",
+            "ld t0, 128(a3)",
+            "fmv.x.d t1, fs4",
+            "bne t1, t0, 9f",
+            "li a0, 18",
+            "ld t0, 136(a3)",
+            "fmv.x.d t1, fs5",
+            "bne t1, t0, 9f",
+            "li a0, 19",
+            "ld t0, 144(a3)",
+            "fmv.x.d t1, fs6",
+            "bne t1, t0, 9f",
+            "li a0, 20",
+            "ld t0, 152(a3)",
+            "fmv.x.d t1, fs7",
+            "bne t1, t0, 9f",
+            "li a0, 21",
+            "ld t0, 160(a3)",
+            "fmv.x.d t1, fs8",
+            "bne t1, t0, 9f",
+            "li a0, 22",
+            "ld t0, 168(a3)",
+            "fmv.x.d t1, fs9",
+            "bne t1, t0, 9f",
+            "li a0, 23",
+            "ld t0, 176(a3)",
+            "fmv.x.d t1, fs10",
+            "bne t1, t0, 9f",
+            "li a0, 24",
+            "ld t0, 184(a3)",
+            "fmv.x.d t1, fs11",
+            "bne t1, t0, 9f",
+            "li a0, 0",
+            "9:",
+            "ld ra, 0(sp)",
+            "ld s0, 8(sp)",
+            "ld s1, 16(sp)",
+            "ld s2, 24(sp)",
+            "ld s3, 32(sp)",
+            "ld s4, 40(sp)",
+            "ld s5, 48(sp)",
+            "ld s6, 56(sp)",
+            "ld s7, 64(sp)",
+            "ld s8, 72(sp)",
+            "ld s9, 80(sp)",
+            "ld s10, 88(sp)",
+            "ld s11, 96(sp)",
+            "fld fs0, 104(sp)",
+            "fld fs1, 112(sp)",
+            "fld fs2, 120(sp)",
+            "fld fs3, 128(sp)",
+            "fld fs4, 136(sp)",
+            "fld fs5, 144(sp)",
+            "fld fs6, 152(sp)",
+            "fld fs7, 160(sp)",
+            "fld fs8, 168(sp)",
+            "fld fs9, 176(sp)",
+            "fld fs10, 184(sp)",
+            "fld fs11, 192(sp)",
+            "addi sp, sp, 256",
+            "ret",
+        )
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    #[test]
+    fn a_switch_keeps_every_callee_saved_register() {
+        let table: [u64; 24] = [
+            0x0102030405060708,
+            0x1112131415161718,
+            0x2122232425262728,
+            0x3132333435363738,
+            0x4142434445464748,
+            0x5152535455565758,
+            0x6162636465666768,
+            0x7172737475767778,
+            0x8182838485868788,
+            0x9192939495969798,
+            0xa1a2a3a4a5a6a7a8,
+            0xb1b2b3b4b5b6b7b8,
+            0x3ff4000000000000,
+            0x4004000000000000,
+            0x400e000000000000,
+            0x4014000000000000,
+            0x4019000000000000,
+            0x401e000000000000,
+            0x4021800000000000,
+            0x4024000000000000,
+            0x4026800000000000,
+            0x4029000000000000,
+            0x402b800000000000,
+            0x402e000000000000,
+        ];
+        let pool = StackPool::new(STACK_BYTES);
+        let stack = pool.take().expect("a stack");
+
+        struct Bounce {
+            main: *mut u8,
+            task: *mut u8,
+        }
+        unsafe extern "C" fn bounce(arg: *mut u8) -> ! {
+            let b = arg as *mut Bounce;
+            switch(&raw mut (*b).task, (*b).main);
+            unreachable!("nothing continues a task that ended");
+        }
+
+        let mut b = Bounce {
+            main: std::ptr::null_mut(),
+            task: std::ptr::null_mut(),
+        };
+        let p = &raw mut b;
+        let bad = unsafe {
+            (*p).task = start_on(&stack, bounce, p as *mut u8);
+            check_callee_saved_registers(
+                &raw mut b.main,
+                b.task,
+                super::arch::vx_stack_switch as *const (),
+                table.as_ptr(),
+            )
+        };
+        assert_eq!(bad, 0, "the switch lost the value of register {bad}");
         pool.give_back(stack);
     }
 
