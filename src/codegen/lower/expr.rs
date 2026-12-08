@@ -6625,7 +6625,7 @@ pub(crate) fn tensor_into_field<'c>(
         val_ty = plain_ty;
     }
     if val_ty != field_ty {
-        let field_is_desc = field_ty.to_string().starts_with("!llvm.struct<");
+        let field_is_desc = field_ty.is_llvm_struct_type();
         val = if gen.is_memref(&val_ty) && gen.is_memref(&field_ty) {
             // `memref<?xf32>` into a `memref<4xf32>` field, or the reverse: a `memref.cast`.
             super::cast_memref(gen, block, val, val_ty, field_ty)?

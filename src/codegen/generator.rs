@@ -486,11 +486,19 @@ pub(crate) fn llvm_struct_name(ty: Type<'_>) -> Option<String> {
 /// The width in bits of an integer or a float type, so `i8` gives 8 and `bf16` gives 16. `None`
 /// for anything with no width of its own, such as `index`, a pointer or an aggregate.
 pub(crate) fn scalar_bits(ty: Type<'_>) -> Option<u32> {
-    if let Ok(int) = melior::ir::r#type::IntegerType::try_from(ty) {
-        return int.is_signless().then(|| int.width());
-    }
-    ty.is_float()
-        .then(|| unsafe { mlir_sys::mlirFloatTypeGetWidth(ty.to_raw()) })
+    signless_int_bits(ty).or_else(|| {
+        ty.is_float()
+            .then(|| unsafe { mlir_sys::mlirFloatTypeGetWidth(ty.to_raw()) })
+    })
+}
+
+/// The width in bits of a signless integer type, so `i8` gives 8. `None` for any other type,
+/// `index` among them.
+pub(crate) fn signless_int_bits(ty: Type<'_>) -> Option<u32> {
+    melior::ir::r#type::IntegerType::try_from(ty)
+        .ok()
+        .filter(|int| int.is_signless())
+        .map(|int| int.width())
 }
 
 /// The lowered payload type of each enum variant: by the enum's struct name, then by the
@@ -977,11 +985,11 @@ impl<'c> MeliorGenerator<'c> {
             return Ok(block.append_operation(cast_op).result(0)?.into());
         }
 
-        let from_str = from_ty.to_string();
-        let to_str = to_ty.to_string();
+        let from_bits = signless_int_bits(from_ty);
+        let to_bits = signless_int_bits(to_ty);
 
-        if (from_ty == self.index_ty && (to_str.starts_with("i") || to_str.starts_with("u")))
-            || ((from_str.starts_with("i") || from_str.starts_with("u")) && to_ty == self.index_ty)
+        if (from_ty == self.index_ty && to_bits.is_some())
+            || (from_bits.is_some() && to_ty == self.index_ty)
         {
             let cast_op =
                 melior::ir::operation::OperationBuilder::new("arith.index_cast", self.loc())
@@ -992,25 +1000,19 @@ impl<'c> MeliorGenerator<'c> {
             return Ok(block.append_operation(cast_op).result(0)?.into());
         }
 
-        let is_int = |s: &str| s.starts_with("i") || s.starts_with("u");
-        if is_int(&from_str) && is_int(&to_str) {
-            let from_width: u32 = from_str[1..].parse().unwrap_or(0);
-            let to_width: u32 = to_str[1..].parse().unwrap_or(0);
-            if from_width > 0 && to_width > 0 {
-                let op_name = if from_width > to_width {
-                    "arith.trunci"
-                } else if from_str.starts_with("u") {
-                    "arith.extui"
-                } else {
-                    "arith.extsi"
-                };
-                let cast_op = melior::ir::operation::OperationBuilder::new(op_name, self.loc())
-                    .add_operands(&[val])
-                    .add_results(&[to_ty])
-                    .build()
-                    .unwrap();
-                return Ok(block.append_operation(cast_op).result(0)?.into());
-            }
+        // The two types differ, so the two widths differ.
+        if let (Some(from_bits), Some(to_bits)) = (from_bits, to_bits) {
+            let op_name = if from_bits > to_bits {
+                "arith.trunci"
+            } else {
+                "arith.extsi"
+            };
+            let cast_op = melior::ir::operation::OperationBuilder::new(op_name, self.loc())
+                .add_operands(&[val])
+                .add_results(&[to_ty])
+                .build()
+                .unwrap();
+            return Ok(block.append_operation(cast_op).result(0)?.into());
         }
 
         if val.r#type() == to_ty {
@@ -1120,9 +1122,7 @@ impl<'c> MeliorGenerator<'c> {
 
         if cfg!(debug_assertions) {
             println!(
-                "Warning: Falling back to bitcast from {} to {}\nBacktrace:\n{:?}",
-                from_str,
-                to_str,
+                "Warning: Falling back to bitcast from {from_ty} to {to_ty}\nBacktrace:\n{:?}",
                 std::backtrace::Backtrace::force_capture()
             );
         }
