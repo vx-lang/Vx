@@ -1065,11 +1065,13 @@ fn const_extent(ty: &Type) -> Type {
         Type::Generic(name, None)
             if !name.is_empty() && name.chars().all(|c| c.is_ascii_digit()) =>
         {
-            Type::Const(Box::new(Expr::Number(crate::syntax::NumberExpr::new(
-                name.to_string(),
-                None,
-                crate::syntax::Span::default(),
-            ))))
+            Type::Const(crate::syntax::ConstArg::new(Expr::Number(
+                crate::syntax::NumberExpr::new(
+                    name.to_string(),
+                    None,
+                    crate::syntax::Span::default(),
+                ),
+            )))
         }
         other => other.clone(),
     }

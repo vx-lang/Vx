@@ -1777,7 +1777,7 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn extent_of(ty: &Type) -> Option<&str> {
         match ty {
             Type::Generic(name, _) => Some(name.as_ref()),
-            Type::Const(expr) => match expr.as_ref() {
+            Type::Const(expr) => match &**expr {
                 Expr::Number(n) => Some(n.value.as_ref()),
                 Expr::Identifier(id) => Some(id.name.as_ref()),
                 _ => None,
@@ -2785,7 +2785,7 @@ impl<'a> TypeChecker<'a> {
         let mut expr_parser = crate::parser::Parser::new(&tokens, s);
         if let Ok(expr) = expr_parser.parse_as_expr() {
             if expr_parser.check(&crate::lexer::TokenType::Eof) {
-                return Type::Const(Box::new(expr));
+                return Type::Const(crate::syntax::ConstArg::new(expr));
             }
         }
 

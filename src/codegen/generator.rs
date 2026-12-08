@@ -3213,6 +3213,15 @@ impl<'c> MeliorGenerator<'c> {
                 return Ok(n.value.to_string());
             } else if let syntax::Expr::StringLiteral(s) = &**expr {
                 return Ok(s.value.to_string());
+            } else if let Some(value) = crate::syntax::types::const_value_text(expr) {
+                // `8 / 2` and `4` are one type, so they get one name.
+                return Ok(value);
+            } else if let Some(key) = crate::syntax::identity::const_key(expr) {
+                // Without the places in the source, so `N + 1` written twice is one name.
+                return Ok(key
+                    .chars()
+                    .map(|c| if c.is_alphanumeric() { c } else { '_' })
+                    .collect());
             } else {
                 return Ok(format!("{:?}", expr)
                     .replace(" ", "_")
