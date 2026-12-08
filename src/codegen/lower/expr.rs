@@ -6248,6 +6248,19 @@ impl<'c> LowerToMelior<'c> for syntax::expr::AsCastExpr {
             // `coerce_type` cannot tell: it sees only the printed MLIR type, which has no
             // sign. The cast does know, because it kept the type it started from.
             if let Some(syntax::Type::Scalar(source_elem)) = self.source_ty.as_ref() {
+                if source_elem.is_float()
+                    && target_elem.int_bits().is_some()
+                    && *target_elem != syntax::ElementType::Bool
+                {
+                    let converted = super::cast_float_to_integer(
+                        gen,
+                        &block,
+                        source_val,
+                        target_elem,
+                        target_ty_mlir,
+                    )?;
+                    return Ok((converted, target_ty_mlir, block));
+                }
                 if *target_elem == syntax::ElementType::USize {
                     super::check_usize_cast(gen, &block, source_val, source_elem)?;
                 }
