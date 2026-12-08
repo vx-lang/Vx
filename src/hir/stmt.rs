@@ -1278,6 +1278,16 @@ impl<'a> TypeChecker<'a> {
     /// again with the new buffer. A postcondition is not kept when it names a variable that the
     /// call read before a call in an argument changed it.
     fn keep_call_result_ensures(&mut self, name: &crate::symbol::Symbol, value: &Expr) {
+        let place = Expr::Identifier(IdentifierExpr {
+            name: name.clone(),
+            span: Span::default(),
+        });
+        self.keep_call_result_ensures_at(&place, value);
+    }
+
+    /// `keep_call_result_ensures` for a result that goes to `place`, a variable or a field.
+    fn keep_call_result_ensures_at(&mut self, place: &Expr, value: &Expr) {
+        let name = hir::prover::to_source(place).expect("a variable or a field has a source text");
         let value = crate::syntax::bare_unsafe_value(value);
         let Expr::FunctionCall(call) = value else {
             return;
@@ -1307,13 +1317,7 @@ impl<'a> TypeChecker<'a> {
                     .map(|a| crate::hir::prover::without_borrow(a).clone()),
             ),
         );
-        names.insert(
-            "return".into(),
-            Expr::Identifier(IdentifierExpr {
-                name: name.clone(),
-                span: Span::default(),
-            }),
-        );
+        names.insert("return".into(), place.clone());
         let facts: Vec<_> = ensures
             .iter()
             .filter(|e| crate::hir::check::atomic_contracts::is_prover_clause(e))
@@ -2968,11 +2972,20 @@ impl<'a> TypeChecker<'a> {
             )),
             _ => None,
         };
-        // A write to an integer field keeps the facts about the other fields.
+        // A write to an integer field keeps the facts about the other fields. As for a variable,
+        // a call that can change an argument gives no equation, but its `ensures` stay. A value
+        // that names the variable of the field reads the old field, so then no `ensures` stays.
         let field_fact = match renamed {
             Some(_) => None,
-            None => self.name_the_old_value_of_a_field(lhs, &lhs_ty, &assigned),
+            None => self
+                .name_the_old_value_of_a_field(lhs, &lhs_ty, &assigned)
+                .map(|fact| fact.filter(|_| !changes_an_argument)),
         };
+        let names_the_field_variable = crate::hir::check::raw::field_path(lhs)
+            .is_some_and(|(root, _)| crate::hir::check::raw::expr_mentions(rhs, root.as_ref()));
+        if changes_an_argument && field_fact.is_some() && !names_the_field_variable {
+            self.keep_call_result_ensures_at(lhs, rhs);
+        }
 
         // A fact the prover holds about the assigned variable stops being true here. A write to
         // a field, an element or through a pointer drops every fact about the variable.
