@@ -123,8 +123,8 @@ fn malloc_run_state(dim: i32, hidden_dim: i32, n_layers: i32, n_heads: i32, n_kv
 // memory an allocation lands in, which the plugin decides when the call
 // happens. Only *placement* has to be constant.
 fn memory_map_weights(ptr : *mut f32, dim : i32, hidden_dim : i32,
-n_layers : i32, n_heads : i32, n_kv_heads : i32,
-seq_len : i32, vocab_size : i32, topology_id : i32) -> TransformerWeights {
+  n_layers : i32, n_heads : i32, n_kv_heads : i32,
+  seq_len : i32, vocab_size : i32, topology_id : i32) -> TransformerWeights {
   let head_size : i32 = dim / n_heads;
 
   let w = unsafe {
@@ -216,7 +216,7 @@ seq_len : i32, vocab_size : i32, topology_id : i32) -> TransformerWeights {
 // Closing that is kernel emission (#251) and strided views of a placed tensor
 // (#344).
 fn transformer<const D : i32>(token : i32, pos : i32, p : &Config, s : &mut RunState,
-w : &TransformerWeights) -> *mut f32 {
+  w : &TransformerWeights) -> *mut f32 {
   unsafe {
     let x : *mut f32 = s.x;
     let dim : i32 = p.dim;
@@ -429,7 +429,7 @@ w : &TransformerWeights) -> *mut f32 {
 // produce identical output with this function deleted, and would be theatre.
 // Deleting it now produces garbage, and that is the acceptance test.
 fn handoff_kv(src : &RunState, dst : &RunState, bytes : i64, src_topology : i32,
-dst_topology : i32) -> i32 {
+  dst_topology : i32) -> i32 {
   unsafe {
     let d_k_src : *mut f32 in Memory::GPU_HBM =
     vx_plugin_alloc_and_transfer(bytes, src.key_cache, src_topology, 0);
@@ -443,10 +443,10 @@ dst_topology : i32) -> i32 {
 
     let k_ok : i32 =
     vx_plugin_transfer_device_to_host(d_k_dst, dst.key_cache, bytes,
-    dst_topology);
+      dst_topology);
     let v_ok : i32 =
     vx_plugin_transfer_device_to_host(d_v_dst, dst.value_cache, bytes,
-    dst_topology);
+      dst_topology);
 
     // Both staging buffers were ours; the caches they fed are the RunStates'.
     vx_plugin_free(d_k_src, src_topology);
@@ -474,7 +474,7 @@ fn sample_argmax(probabilities : *mut f32, n : i32) -> i32 {
 }
 
 fn rmsnorm(o : *mut f32, x : *mut f32, weight : *mut f32, size : i32,
-size_f : f32) -> i32 {
+  size_f : f32) -> i32 {
   // The pointers are the caller's; indexing them is their claim to honour.
   unsafe {
     let mut ss : f32 = 0.0;
@@ -553,7 +553,7 @@ fn softmax(x : *mut f32, size : i32) -> i32 {
 // `topo=501`, and that difference is the whole of running the two phases on two
 // devices (#347). One program text, one placement discipline, one index.
 fn matmul<const D : i32>(xout : *mut f32, x : *mut f32, w : *mut f32 in Memory::GPU_HBM, n : i32,
-d : i32) -> i32 {
+  d : i32) -> i32 {
   let wt = unsafe { tensor_view_2d(w, d, n) };
   let xt = transfer(unsafe { tensor_view_2d(x, n, 1) }, Memory::GPU_HBM);
   let mut yt = unsafe { Tensor<f32, [?, ?], Memory::GPU_HBM>::uninit([d, 1]) };
@@ -619,26 +619,26 @@ fn main() -> i32 {
     // a decode step that reached for the prefill replica's `wq` would be
     // dereferencing an address that is valid on another device.
     let prefill_weights = memory_map_weights(
-    weights_ptr, config.dim, config.hidden_dim, config.n_layers,
-    config.n_heads, config.n_kv_heads, config.seq_len, config.vocab_size, 500);
+      weights_ptr, config.dim, config.hidden_dim, config.n_layers,
+      config.n_heads, config.n_kv_heads, config.seq_len, config.vocab_size, 500);
     let decode_weights = memory_map_weights(
-    weights_ptr, config.dim, config.hidden_dim, config.n_layers,
-    config.n_heads, config.n_kv_heads, config.seq_len, config.vocab_size,
-    decode_topology);
+      weights_ptr, config.dim, config.hidden_dim, config.n_layers,
+      config.n_heads, config.n_kv_heads, config.seq_len, config.vocab_size,
+      decode_topology);
 
     // Two RunStates, and specifically two KV caches. See `handoff_kv`: decode's
     // cache starts empty and is filled only by the transfer, which is what
     // makes the transfer provable rather than decorative.
     let mut prefill_state = malloc_run_state(
-    config.dim, config.hidden_dim, config.n_layers, config.n_heads,
-    config.n_kv_heads, config.seq_len, config.vocab_size);
+      config.dim, config.hidden_dim, config.n_layers, config.n_heads,
+      config.n_kv_heads, config.seq_len, config.vocab_size);
     let mut decode_state = malloc_run_state(
-    config.dim, config.hidden_dim, config.n_layers, config.n_heads,
-    config.n_kv_heads, config.seq_len, config.vocab_size);
+      config.dim, config.hidden_dim, config.n_layers, config.n_heads,
+      config.n_kv_heads, config.seq_len, config.vocab_size);
 
     let tokenizer_ptr
     : *mut i8 = vx_build_tokenizer("tests/backend/pass/tokenizer.bin",
-    config.vocab_size);
+      config.vocab_size);
 
     let prompt_str : *mut i8 =
     vx_read_prompt_file("tests/backend/pass/prompt.txt");

@@ -1,0 +1,54 @@
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// The prover proves contracts that use the integer `/`. Division rounds toward zero, as in Rust
+// and C, so -7 / 2 is -3. `contracts_with_a_division_that_do_not_hold.vx` has the contracts
+// that it must refuse.
+
+fn half(x : i32) -> i32
+requires x >= 0 && x < 100
+ensures return == x / 2 {
+  return x / 2;
+}
+
+fn _rounds_toward_zero(x : i32) -> i32
+requires x == -7
+ensures return == x / 2 {
+  return -3;
+}
+
+fn _negative_divisor(x : i32) -> i32
+requires x == 7
+ensures return == x / -2 {
+  return -3;
+}
+
+fn _both_negative(x : i32, d : i32) -> i32
+requires x == -7 && d == -2
+ensures return == x / d {
+  return 3;
+}
+
+fn _unsigned(x : u32) -> u32
+requires x == 4294967295u32
+ensures return == x / 16u32 {
+  return 268435455u32;
+}
+
+fn _quotient_and_remainder(x : i32) -> i32
+requires x > -100000 && x < 100000
+ensures return == x {
+  return (x / 3329) * 3329 + x % 3329;
+}
+
+fn _bound_of_a_quotient(x : i64) -> i64
+requires x >= 0i64 && x <= 3328i64
+ensures return >= 0i64 && return <= 3i64 {
+  return x / 1000i64;
+}
+
+fn main() -> i32 {
+  return half(8) - 4;
+}
+
+// CHECK: func.func @main()

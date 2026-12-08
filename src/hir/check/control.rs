@@ -39,7 +39,10 @@ enum ComptimeFold {
 pub(crate) fn pattern_names(pattern: &Pattern, out: &mut Vec<crate::symbol::Symbol>) {
     match pattern {
         Pattern::Identifier(n) => out.push(n.clone()),
-        Pattern::EnumVariant(_, _, Some(parts)) => {
+        Pattern::EnumVariant {
+            payload: Some(parts),
+            ..
+        } => {
             for part in parts {
                 pattern_names(part, out);
             }
@@ -579,7 +582,8 @@ impl<'a> TypeChecker<'a> {
                 expr: Expr::Match(m),
                 ..
             }) => {
-                !m.arms.is_empty() && m.arms.iter().all(|a| self.no_path_reaches_the_end(&a.body))
+                !can_match_no_arm(&m.arms)
+                    && m.arms.iter().all(|a| self.no_path_reaches_the_end(&a.body))
             }
             Statement::ExprStmt(ExprStmtStmt {
                 expr: Expr::UnsafeBlock(u),
@@ -669,7 +673,7 @@ impl<'a> TypeChecker<'a> {
             Expr::FunctionCall(_) | Expr::StructInit(_) => {
                 made.push(self.check_expr_type_probe(e));
             }
-            Expr::EnumVariant(v) => made.push(Type::Enum(v.enum_name.clone(), None)),
+            Expr::EnumVariant(v) => made.push(v.ty()),
             _ => {}
         });
         made.iter().any(|t| {
@@ -781,7 +785,11 @@ impl<'a> TypeChecker<'a> {
         let (then_name, else_name) = Self::pointer_branch_names(if_expr).unzip();
         let named = then_name.is_some();
         self.pointer_branches.extend(then_name);
+        self.record_loop_branch_start();
         self.push_releasing_scope();
+        // The block of `if false` and the `else` block of `if true` never run. So a `break` or
+        // a `continue` in them takes no borrow out of a pass of the loop.
+        let literal_cond = bool_literal(&if_expr.cond).map(|c| c.as_ref() == "true");
         let mut then_ty = Type::Struct("void".into(), None);
         if !self.speculating && !if_expr.then_block.is_empty() {
             if let Some(name) = overwritten
@@ -789,14 +797,21 @@ impl<'a> TypeChecker<'a> {
                 .filter(|n| !Self::branch_reads_or_exits(&if_expr.then_block, n))
             {
                 self.borrow.end_reassigned_borrows(name, false);
+                self.record_loop_kill_holder(name);
             }
             self.value_unused = unused;
             let uncertain = (taken != Some(true)) as u32;
             self.consteval.uncertain_branch_depth += uncertain;
+            let exit_borrows = self.borrow.loop_exit_borrow_count();
             then_ty = self.check_expr_block(&mut if_expr.then_block, None, consume);
+            if literal_cond == Some(false) {
+                self.borrow.forget_loop_exit_borrows_since(exit_borrows);
+            }
             self.consteval.uncertain_branch_depth -= uncertain;
         }
         self.pop_branch_scope(&if_expr.then_block);
+        let then_ends = self.no_path_reaches_the_end(&if_expr.then_block);
+        self.record_loop_branch_next(then_ends);
         if named {
             self.pointer_branches.pop();
         }
@@ -827,11 +842,16 @@ impl<'a> TypeChecker<'a> {
                         .filter(|n| !Self::branch_reads_or_exits(else_b, n))
                     {
                         self.borrow.end_reassigned_borrows(name, false);
+                        self.record_loop_kill_holder(name);
                     }
                     self.value_unused = unused;
                     let uncertain = (taken != Some(false)) as u32;
                     self.consteval.uncertain_branch_depth += uncertain;
+                    let exit_borrows = self.borrow.loop_exit_borrow_count();
                     else_ty = self.check_expr_block(else_b, None, consume);
+                    if literal_cond == Some(true) {
+                        self.borrow.forget_loop_exit_borrows_since(exit_borrows);
+                    }
                     self.consteval.uncertain_branch_depth -= uncertain;
                 }
                 self.pop_branch_scope(else_b);
@@ -916,11 +936,10 @@ impl<'a> TypeChecker<'a> {
         let pointers_else = std::mem::take(&mut self.pointer_facts);
         // When one branch ends early, the code after the `if` is reached only through the other,
         // so what that branch knew at its end still holds. When both end early, it is not reached.
-        let then_ends = self.branch_ends_early(&if_expr.then_block);
         let else_ends = if_expr
             .else_block
             .as_ref()
-            .is_some_and(|b| self.branch_ends_early(b));
+            .is_some_and(|b| self.no_path_reaches_the_end(b));
         let values_after_else = std::mem::take(&mut self.consteval.env);
         self.consteval.env = match (taken, then_ends, else_ends) {
             (Some(true), _, _) | (None, false, true) => values_after_then,
@@ -957,14 +976,18 @@ impl<'a> TypeChecker<'a> {
             (None, None) => marks_before,
         };
         self.restore_moved(joined);
-        // A `then` branch that returns leaves no borrow for the code after the `if`. One that
-        // ends in `break` or `continue` does: the loop's next pass, or the code after the loop.
-        let then_returns = if_expr
-            .then_block
-            .iter()
-            .any(|s| matches!(s, Statement::Return(_)));
-        if !then_returns {
-            self.borrow.add_back(then_borrows);
+        self.record_loop_branch_end(else_ends);
+        // A branch that ends in `return`, `break` or `continue` leaves no borrow for the code
+        // after the `if`. The loop keeps what a `break` or a `continue` holds.
+        match (then_ends, else_ends) {
+            (false, false) => self.borrow.add_back(then_borrows),
+            (false, true) => {
+                self.borrow.restore(HashMap::new());
+                self.borrow.add_back(then_borrows);
+            }
+            (true, false) => {}
+            // Neither branch reaches the code after the `if`, so neither adds a borrow after it.
+            (true, true) => self.borrow.restore(HashMap::new()),
         }
 
         // If it was comptime evaluated to false, the return type should just be the else block type
@@ -1186,7 +1209,12 @@ impl<'a> TypeChecker<'a> {
     fn pattern_moves(&mut self, pattern: &Pattern, ty: &Type) -> bool {
         match pattern {
             Pattern::Identifier(_) => ty.is_linear() && !self.is_copy(ty),
-            Pattern::EnumVariant(enum_name, variant, Some(parts)) => self
+            Pattern::EnumVariant {
+                enum_name,
+                variant_name: variant,
+                payload: Some(parts),
+                ..
+            } => self
                 .payload_types(enum_name, variant, ty)
                 .is_some_and(|types| {
                     parts
@@ -1255,7 +1283,12 @@ impl<'a> TypeChecker<'a> {
     /// E3050: a pattern inside a variant's payload other than a name or `_`. Neither code
     /// generator tests it, so `Val(3)` was taken for every `Val`.
     fn refuse_payload_subpattern(&mut self, pattern: &Pattern, span: &Span) {
-        let Pattern::EnumVariant(_, variant, Some(parts)) = pattern else {
+        let Pattern::EnumVariant {
+            variant_name: variant,
+            payload: Some(parts),
+            ..
+        } = pattern
+        else {
             return;
         };
         let refutable = parts
@@ -1277,9 +1310,19 @@ impl<'a> TypeChecker<'a> {
     /// A variant pattern must name the matched value's enum and one of its variants. An arm
     /// is chosen by its variant name alone, so `Other::Red` was taken for a `Color::Red`.
     fn check_variant_pattern(&mut self, pattern: &Pattern, expr_ty: &Type, span: &Span) {
-        let Pattern::EnumVariant(enum_name, variant, _) = pattern else {
+        let Pattern::EnumVariant {
+            enum_name,
+            type_args,
+            variant_name: variant,
+            ..
+        } = pattern
+        else {
             return;
         };
+        assert!(
+            !enum_name.contains('<'),
+            "the pattern `{enum_name}::{variant}` has its type arguments in its name"
+        );
         if self.speculating {
             return;
         }
@@ -1287,7 +1330,7 @@ impl<'a> TypeChecker<'a> {
         let base = |name: &str| -> crate::symbol::Symbol {
             name.find('<').map_or(name, |i| &name[..i]).into()
         };
-        let pattern_enum = base(enum_name);
+        let pattern_enum = enum_name.clone();
         let Some(decl) = self.env.enums.get(pattern_enum.as_ref()) else {
             let poisoned = self.worker.global.registry.poisoned_reason(&pattern_enum)
                 == Some(crate::registry::PoisonKind::EnumVariant);
@@ -1296,7 +1339,15 @@ impl<'a> TypeChecker<'a> {
                 if poisoned {
                     crate::registry::ambiguous_import_message("Enum", &pattern_enum)
                 } else {
-                    format!("Unknown enum {}", enum_name)
+                    let written = match type_args.as_deref() {
+                        Some(args) if !args.is_empty() => Type::GenericInstance(
+                            Box::new(Type::Struct(enum_name.clone(), None)),
+                            args.to_vec(),
+                        )
+                        .to_string(),
+                        _ => enum_name.to_string(),
+                    };
+                    format!("Unknown enum {written}")
                 },
                 at,
             );
@@ -1423,12 +1474,14 @@ impl<'a> TypeChecker<'a> {
         let root = Self::place_root_through(scrutinee).map(|(r, _)| r);
         for name in bound {
             if let Some(from) = &root {
-                self.borrow
-                    .copy_borrows_through(from.as_ref(), name.as_ref(), depth);
+                self.copy_borrows_through_tracked(from.as_ref(), name.as_ref(), depth);
                 self.reborrow_mut_variable(from.as_ref(), name.as_ref());
             }
             for (base, record) in scrutinee_borrows {
-                if base != &name {
+                // `&r.f` with `r` a reference points where `r` points, which the copy above gives.
+                let through_a_reference =
+                    !record.path.is_empty() && self.is_reference_variable(base);
+                if base != &name && !through_a_reference {
                     self.borrow.record(
                         base,
                         crate::hir::env::BorrowRecord {
@@ -1480,15 +1533,17 @@ impl<'a> TypeChecker<'a> {
             }
             for from in &sources {
                 if from != &name {
-                    self.borrow
-                        .copy_borrows_through(from.as_ref(), name.as_ref(), depth);
+                    self.copy_borrows_through_tracked(from.as_ref(), name.as_ref(), depth);
                     if matches!(ty, Type::Borrow { is_mut: true, .. }) {
                         self.reborrow_mut_variable(from.as_ref(), name.as_ref());
                     }
                 }
             }
             for (base, record) in scrutinee_borrows {
-                if base != &name {
+                // `&r.f` with `r` a reference points where `r` points, which the copy above gives.
+                let through_a_reference =
+                    !record.path.is_empty() && self.is_reference_variable(base);
+                if base != &name && !through_a_reference {
                     self.borrow.record(
                         base,
                         crate::hir::env::BorrowRecord {
@@ -1506,13 +1561,17 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn bind_pattern_variables(&mut self, pattern: &Pattern, expr_ty: &Type) {
         match pattern {
             Pattern::Identifier(name) => {
+                // As for a `let`: the borrows of an older variable of this name wait.
+                self.shadow_borrows(name);
                 self.insert(name.to_string(), expr_ty.clone());
             }
-            Pattern::EnumVariant(enum_name, variant_name, Some(payloads)) => {
-                let base = enum_name
-                    .find('<')
-                    .map_or(enum_name.as_ref(), |i| &enum_name[..i]);
-                if self.env.enums.contains_key(base) {
+            Pattern::EnumVariant {
+                enum_name,
+                variant_name,
+                payload: Some(payloads),
+                ..
+            } => {
+                if self.env.enums.contains_key(enum_name.as_ref()) {
                     // A pattern inside a payload is refused (E3050), but its names are still
                     // bound, so that error is the only one.
                     let Some(types) = self.payload_types(enum_name, variant_name, expr_ty) else {
@@ -1557,10 +1616,7 @@ impl<'a> TypeChecker<'a> {
         variant_name: &crate::symbol::Symbol,
         expr_ty: &Type,
     ) -> Option<Vec<Type>> {
-        let base = enum_name
-            .find('<')
-            .map_or(enum_name.as_ref(), |i| &enum_name[..i]);
-        let enum_decl = self.env.enums.get(base)?;
+        let enum_decl = self.env.enums.get(enum_name.as_ref())?;
         let variant = enum_decl.variants.iter().find(|v| v.0 == *variant_name)?;
         let mut mapping = std::collections::HashMap::new();
         let matched = match expr_ty {
@@ -1591,7 +1647,12 @@ impl<'a> TypeChecker<'a> {
                 self.insert(name.clone(), expr_ty.clone());
                 *pattern = Pattern::Identifier(name.into());
             }
-            Pattern::EnumVariant(enum_name, variant, payloads) => {
+            Pattern::EnumVariant {
+                enum_name,
+                variant_name: variant,
+                payload: payloads,
+                ..
+            } => {
                 let Some(types) = self.payload_types(enum_name, variant, expr_ty) else {
                     return;
                 };
@@ -1678,7 +1739,7 @@ impl<'a> TypeChecker<'a> {
                         span,
                     ))]
                 }
-                Pattern::EnumVariant(..) => unreachable!("only string, `_` and name arms"),
+                Pattern::EnumVariant { .. } => unreachable!("only string, `_` and name arms"),
             });
         }
         // The first arm is a string literal, so `rest` is one `if`.
@@ -1767,7 +1828,7 @@ impl<'a> TypeChecker<'a> {
                 // Only a pattern with payload names binds a part of the value.
                 *binds_references = matches!(expr_ty, Type::Borrow { .. })
                     && arms.iter().any(|arm| {
-                        matches!(&arm.pattern, Pattern::EnumVariant(_, _, Some(parts)) if !parts.is_empty())
+                        matches!(&arm.pattern, Pattern::EnumVariant { payload: Some(parts), .. } if !parts.is_empty())
                     });
                 // When only some arms move a part, the value may still be there after the
                 // `match`, as after an `if` that moves it in one branch.
@@ -1813,6 +1874,10 @@ impl<'a> TypeChecker<'a> {
                 // The arms that can end with no value and no `return`.
                 let mut arms_that_can_end: Vec<Span> = Vec::new();
                 let uncertain = (arms.len() > 1) as u32;
+                let mut prev_arm_ended_early = false;
+                if !arms.is_empty() {
+                    self.record_loop_branch_start();
+                }
                 for (i, arm) in arms.iter_mut().enumerate() {
                     let literal_arm = self.expected_type.is_none()
                         && unsuffixed_number_tail(&mut arm.body).is_some_and(|n| n.ty.is_none());
@@ -1823,18 +1888,25 @@ impl<'a> TypeChecker<'a> {
                     self.consteval.constraints = start.facts.clone();
                     self.restore_moved(marks_before.clone());
                     if i > 0 {
-                        arm_borrows.push(self.borrow.next_branch(&borrows_before));
+                        self.record_loop_branch_next(prev_arm_ended_early);
+                        let prev = self.borrow.next_branch(&borrows_before);
+                        if !prev_arm_ended_early {
+                            arm_borrows.push(prev);
+                        }
                     }
                     match &arm.pattern {
                         Pattern::Wildcard | Pattern::Identifier(_) => has_wildcard = true,
-                        Pattern::EnumVariant(_, variant, _) => covered.push(variant.clone()),
+                        Pattern::EnumVariant {
+                            variant_name: variant,
+                            ..
+                        } => covered.push(variant.clone()),
                         Pattern::Literal(lit) => covered.extend(bool_literal(lit)),
                     }
                     // `_ => {}` and an empty arm for an enum variant or a `bool` are there to make
                     // the match cover every case, so they stay quiet. Every arm the compiler
                     // writes is one of them.
                     if arm.body.is_empty()
-                        && !matches!(arm.pattern, Pattern::Wildcard | Pattern::EnumVariant(..))
+                        && !matches!(arm.pattern, Pattern::Wildcard | Pattern::EnumVariant { .. })
                         && !matches!(&arm.pattern, Pattern::Literal(l) if bool_literal(l).is_some())
                         && !self.speculating
                     {
@@ -1893,6 +1965,7 @@ impl<'a> TypeChecker<'a> {
                             .filter(|n| !Self::branch_reads_or_exits(&arm.body, n))
                         {
                             self.borrow.end_reassigned_borrows(name, false);
+                            self.record_loop_kill_holder(name);
                         }
                     }
                     if takes_value && !self.speculating {
@@ -1937,8 +2010,9 @@ impl<'a> TypeChecker<'a> {
                     }
                     self.pop_branch_scope(&arm.body);
                     self.pointer_branches.pop();
-                    every_arm_ends &= self.branch_ends_early(&arm.body);
-                    if !self.branch_ends_early(&arm.body) {
+                    prev_arm_ended_early = self.no_path_reaches_the_end(&arm.body);
+                    every_arm_ends &= prev_arm_ended_early;
+                    if !prev_arm_ended_early {
                         values_after_arms.push(self.consteval.env.clone());
                         let mut before = std::mem::take(&mut self.consteval.constraints);
                         let learned = before.split_off(facts_before);
@@ -1984,6 +2058,28 @@ impl<'a> TypeChecker<'a> {
                     None => match_ty = literal_ty,
                 }
                 self.restore_moved(joined.unwrap_or(marks_before));
+                // The values of an enum or a `bool`. No other type has a list of its values.
+                let cases = if expr_ty == Type::Scalar(ElementType::Bool) {
+                    Some(vec!["true".into(), "false".into()])
+                } else {
+                    self.enum_variants_of(&expr_ty)
+                };
+                if !arms.is_empty() {
+                    // One of the arms always runs: the borrows before the `match` reach the
+                    // code after it only through an arm.
+                    let an_arm_always_runs = has_wildcard
+                        || cases
+                            .as_ref()
+                            .is_some_and(|all| all.iter().all(|v| covered.contains(v)));
+                    self.record_loop_branch_end(prev_arm_ended_early);
+                    let last = self.borrow.next_branch(&borrows_before);
+                    if !prev_arm_ended_early {
+                        arm_borrows.push(last);
+                    }
+                    if an_arm_always_runs {
+                        self.borrow.restore(HashMap::new());
+                    }
+                }
                 for arm in arm_borrows {
                     self.borrow.add_back(arm);
                 }
@@ -2018,11 +2114,6 @@ impl<'a> TypeChecker<'a> {
                 // fall-through edge would otherwise have no value to carry.
                 if !has_wildcard && !self.speculating {
                     let at = Some(crate::diagnostic::SourceSpan::from_ast_span(match_span));
-                    let cases = if expr_ty == Type::Scalar(ElementType::Bool) {
-                        Some(vec!["true".into(), "false".into()])
-                    } else {
-                        self.enum_variants_of(&expr_ty)
-                    };
                     match cases {
                         Some(all) => {
                             let missing: Vec<String> = all
@@ -2200,6 +2291,7 @@ impl<'a> TypeChecker<'a> {
                     &mut self.borrow.loops_outside_the_closure,
                     self.borrow.loop_exits.len(),
                 );
+                let outer_loop_logs = std::mem::take(&mut self.borrow.loop_logs);
                 self.traffic.closure_depth += 1;
                 self.consteval.comptime_return_is_value = matches!(*b, Expr::ComptimeBlock(_));
                 // The body runs when a call runs it, so it starts with no fact of its parent.
@@ -2221,6 +2313,7 @@ impl<'a> TypeChecker<'a> {
                 self.consteval.comptime_return_is_value = false;
                 self.traffic.closure_depth -= 1;
                 self.borrow.loops_outside_the_closure = outer_loops;
+                self.borrow.loop_logs = outer_loop_logs;
                 self.drops_exit_function();
                 self.consteval.closure_body_depth -= 1;
                 self.consteval.comptime_depth = outer_comptime;
@@ -2428,7 +2521,7 @@ impl<'a> TypeChecker<'a> {
                             e.span,
                         ))),
                         member: cap_name.clone(),
-                        struct_name: Some(struct_name.clone().into()),
+                        struct_ty: Some(Type::Struct(struct_name.clone().into(), None)),
                         span: e.span,
                     });
                     // Only a moved capture that the body changes needs `mut`: a tensor. The
@@ -2523,6 +2616,7 @@ impl<'a> TypeChecker<'a> {
 
                 *expr = Expr::StructInit(StructInitExpr {
                     name: struct_name.clone().into(),
+                    type_args: Vec::new(),
                     fields,
                     type_id: None,
                     made_by_the_compiler: true,
@@ -2854,6 +2948,14 @@ fn is_a_condition(e: &Expr) -> bool {
         Expr::UnaryOp(u) if matches!(u.op, UnaryOp::Not) => is_a_condition(&u.expr),
         _ => false,
     }
+}
+
+/// Whether a value can match no arm of `arms`, so that the code after the `match` runs with no
+/// arm before it. This is so when each arm is a number or a string. The checker refuses a `match`
+/// on a `bool` or an enum that does not cover each case (E3020).
+fn can_match_no_arm(arms: &[crate::syntax::MatchArm]) -> bool {
+    arms.iter()
+        .all(|arm| matches!(&arm.pattern, Pattern::Literal(lit) if bool_literal(lit).is_none()))
 }
 
 /// `true` or `false`, when the literal of a pattern is one of them.

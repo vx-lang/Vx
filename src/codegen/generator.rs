@@ -13,6 +13,7 @@ use super::*;
 use melior::ir::r#type::{MemRefType, ShapedTypeLike, TypeLike};
 
 use crate::codegen::lower::{LowerError, LowerToMelior};
+use crate::mlir_ty::ScalarTy;
 use crate::syntax;
 
 type AstLocals = Vec<(crate::symbol::Symbol, Option<syntax::Type>)>;
@@ -20,14 +21,17 @@ type AstLocals = Vec<(crate::symbol::Symbol, Option<syntax::Type>)>;
 fn push_unknown_pattern_ast(pat: &syntax::Pattern, locals: &mut AstLocals) {
     match pat {
         syntax::Pattern::Identifier(n) => locals.push((n.clone(), None)),
-        syntax::Pattern::EnumVariant(_, _, Some(pats)) => {
+        syntax::Pattern::EnumVariant {
+            payload: Some(pats),
+            ..
+        } => {
             for p in pats {
                 push_unknown_pattern_ast(p, locals);
             }
         }
         syntax::Pattern::Wildcard
         | syntax::Pattern::Literal(_)
-        | syntax::Pattern::EnumVariant(_, _, None) => {}
+        | syntax::Pattern::EnumVariant { payload: None, .. } => {}
     }
 }
 
@@ -115,11 +119,11 @@ pub struct MeliorGenerator<'c> {
     /// The blocks and lanes of a GPU region whose `across` loops run in parallel.
     pub(crate) across_map: Option<crate::codegen::lower::across::AcrossMap<'c>>,
     pub in_spawn: bool,
-    /// The next `for` loop is the one loop of a `spawn` region that `parallel_outer_for` proved.
-    /// It gets marks so that a later pass can run its passes on threads or host workers.
+    /// The next `for` loop is the one loop of a `spawn` region that the checker's recorded split
+    /// named. It gets marks so that a later pass can run its passes on threads or host workers.
     pub(crate) mark_next_for: bool,
-    /// The block loop and the thread loops that `parallel_two_level` proved, while their
-    /// `spawn` region is lowered.
+    /// The block loop and the thread loops that the checker's recorded two-level split named,
+    /// while their `spawn` region is lowered.
     pub(crate) two_level_plan: Option<crate::hir::check::parallel::TwoLevelPlan>,
     /// The declared `arch:` of each open `spawn` region, innermost last. `None` for a topology
     /// that declares none, such as every built-in one.
@@ -353,6 +357,19 @@ pub(crate) fn cell_of(ty: Type<'_>) -> Type<'_> {
     MemRefType::new(ty, &[], None, None).into()
 }
 
+/// A memref of any rank, `memref<*xf32>` for the element `f32`.
+pub(crate) fn unranked_memref(element: Type<'_>) -> Type<'_> {
+    let no_space = mlir_sys::MlirAttribute {
+        ptr: std::ptr::null(),
+    };
+    unsafe {
+        Type::from_raw(mlir_sys::mlirUnrankedMemRefTypeGet(
+            element.to_raw(),
+            no_space,
+        ))
+    }
+}
+
 /// A memref of `rank` whose extents are known only when the program runs, `memref<?x?xf32>`.
 pub(crate) fn dynamic_memref(element: Type<'_>, rank: usize) -> Type<'_> {
     MemRefType::new(element, &vec![i64::MIN; rank], None, None).into()
@@ -469,27 +486,19 @@ pub(crate) fn llvm_struct_name(ty: Type<'_>) -> Option<String> {
 /// The width in bits of an integer or a float type, so `i8` gives 8 and `bf16` gives 16. `None`
 /// for anything with no width of its own, such as `index`, a pointer or an aggregate.
 pub(crate) fn scalar_bits(ty: Type<'_>) -> Option<u32> {
-    if let Ok(int) = melior::ir::r#type::IntegerType::try_from(ty) {
-        return int.is_signless().then(|| int.width());
-    }
-    ty.is_float()
-        .then(|| unsafe { mlir_sys::mlirFloatTypeGetWidth(ty.to_raw()) })
+    signless_int_bits(ty).or_else(|| {
+        ty.is_float()
+            .then(|| unsafe { mlir_sys::mlirFloatTypeGetWidth(ty.to_raw()) })
+    })
 }
 
-/// The width in bits of a scalar MLIR type, so `i8` gives 8. `None` for anything with no
-/// width of its own, such as a pointer or an aggregate.
-pub(crate) fn scalar_type_bits(ty_text: &str) -> Option<u32> {
-    if let Some(bits) = ty_text.strip_prefix('i').and_then(|r| r.parse().ok()) {
-        return Some(bits);
-    }
-    match ty_text {
-        "f4E2M1FN" => Some(4),
-        "f8E4M3FN" | "f8E5M2" | "f8E8M0FNU" => Some(8),
-        "f16" | "bf16" => Some(16),
-        "f32" => Some(32),
-        "f64" => Some(64),
-        _ => None,
-    }
+/// The width in bits of a signless integer type, so `i8` gives 8. `None` for any other type,
+/// `index` among them.
+pub(crate) fn signless_int_bits(ty: Type<'_>) -> Option<u32> {
+    melior::ir::r#type::IntegerType::try_from(ty)
+        .ok()
+        .filter(|int| int.is_signless())
+        .map(|int| int.width())
 }
 
 /// The lowered payload type of each enum variant: by the enum's struct name, then by the
@@ -976,11 +985,11 @@ impl<'c> MeliorGenerator<'c> {
             return Ok(block.append_operation(cast_op).result(0)?.into());
         }
 
-        let from_str = from_ty.to_string();
-        let to_str = to_ty.to_string();
+        let from_bits = signless_int_bits(from_ty);
+        let to_bits = signless_int_bits(to_ty);
 
-        if (from_ty == self.index_ty && (to_str.starts_with("i") || to_str.starts_with("u")))
-            || ((from_str.starts_with("i") || from_str.starts_with("u")) && to_ty == self.index_ty)
+        if (from_ty == self.index_ty && to_bits.is_some())
+            || (from_bits.is_some() && to_ty == self.index_ty)
         {
             let cast_op =
                 melior::ir::operation::OperationBuilder::new("arith.index_cast", self.loc())
@@ -991,25 +1000,19 @@ impl<'c> MeliorGenerator<'c> {
             return Ok(block.append_operation(cast_op).result(0)?.into());
         }
 
-        let is_int = |s: &str| s.starts_with("i") || s.starts_with("u");
-        if is_int(&from_str) && is_int(&to_str) {
-            let from_width: u32 = from_str[1..].parse().unwrap_or(0);
-            let to_width: u32 = to_str[1..].parse().unwrap_or(0);
-            if from_width > 0 && to_width > 0 {
-                let op_name = if from_width > to_width {
-                    "arith.trunci"
-                } else if from_str.starts_with("u") {
-                    "arith.extui"
-                } else {
-                    "arith.extsi"
-                };
-                let cast_op = melior::ir::operation::OperationBuilder::new(op_name, self.loc())
-                    .add_operands(&[val])
-                    .add_results(&[to_ty])
-                    .build()
-                    .unwrap();
-                return Ok(block.append_operation(cast_op).result(0)?.into());
-            }
+        // The two types differ, so the two widths differ.
+        if let (Some(from_bits), Some(to_bits)) = (from_bits, to_bits) {
+            let op_name = if from_bits > to_bits {
+                "arith.trunci"
+            } else {
+                "arith.extsi"
+            };
+            let cast_op = melior::ir::operation::OperationBuilder::new(op_name, self.loc())
+                .add_operands(&[val])
+                .add_results(&[to_ty])
+                .build()
+                .unwrap();
+            return Ok(block.append_operation(cast_op).result(0)?.into());
         }
 
         if val.r#type() == to_ty {
@@ -1119,9 +1122,7 @@ impl<'c> MeliorGenerator<'c> {
 
         if cfg!(debug_assertions) {
             println!(
-                "Warning: Falling back to bitcast from {} to {}\nBacktrace:\n{:?}",
-                from_str,
-                to_str,
+                "Warning: Falling back to bitcast from {from_ty} to {to_ty}\nBacktrace:\n{:?}",
                 std::backtrace::Backtrace::force_capture()
             );
         }
@@ -1307,8 +1308,7 @@ impl<'c> MeliorGenerator<'c> {
         let mut tables: Vec<_> = self.const_tables.values().collect();
         tables.sort_by(|a, b| a.name.cmp(&b.name));
         for table in tables {
-            let memty = Type::parse(self.context, &table.memref_type())
-                .expect("a table's memref type parses");
+            let memty = self.table_type(table)?;
             let elem = crate::mlir_ty::mlir_scalar(&table.elem)
                 .expect("a table's element has an MLIR type");
             let init = format!(
@@ -2527,19 +2527,8 @@ impl<'c> MeliorGenerator<'c> {
                     .collect();
                 self.fields_size_align(&fields, depth)
             }
-            // A generic instance stored by its name, such as `Holder<i64>`.
-            syntax::Type::Struct(name, _) if name.contains('<') => {
-                let mut lexer = crate::lexer::Lexer::new(name);
-                let tokens = lexer.tokenize();
-                let parsed = crate::parser::Parser::new(&tokens, name)
-                    .parse_type()
-                    .ok()?;
-                match parsed {
-                    syntax::Type::GenericInstance(..) => self.type_size_align(&parsed, depth),
-                    _ => None,
-                }
-            }
             syntax::Type::Struct(name, _) => {
+                syntax::types::assert_no_type_args_in_name(name);
                 let decl = self.structs.get(name)?;
                 let fields: Vec<_> = decl.fields.iter().map(|(_, t)| t.clone()).collect();
                 self.fields_size_align(&fields, depth)
@@ -2558,7 +2547,10 @@ impl<'c> MeliorGenerator<'c> {
                 syntax::Type::Struct(name, _) => name.to_string(),
                 _ => return None,
             },
-            syntax::Type::Struct(name, _) => name.split('<').next()?.to_string(),
+            syntax::Type::Struct(name, _) => {
+                syntax::types::assert_no_type_args_in_name(name);
+                name.to_string()
+            }
             _ => return None,
         };
         if !self.enums.contains_key(name.as_str()) {
@@ -2641,13 +2633,21 @@ impl<'c> MeliorGenerator<'c> {
                 };
                 let mut lowered = self.lower_type(&ty)?;
                 // A tensor is its descriptor, as in a struct field, so its shape travels with it.
-                if let (syntax::Type::Tensor(_, dims, _), true) = (&ty, lowered.is_mem_ref()) {
+                // A `&Tensor`/`&mut Tensor` is the descriptor of the tensor it borrows, also as
+                // in a struct field (`tensor_field_rank`): a bare pointer would carry no shape,
+                // and the match arm would read raw memory through it. The arm reads the
+                // descriptor back as the tensor itself, not as the cell a borrow of it is, so
+                // what the variant records is the tensor's own memref, dynamically shaped as
+                // every tensor this backend allocates is.
+                if let (Some(tensor_ty), true) = (tensor_payload_of(&ty), lowered.is_mem_ref()) {
+                    let rank = tensor_field_rank(&ty).expect("a tensor payload has a rank");
+                    let tensor_memref = memref_without_extents(self.lower_type(tensor_ty)?);
                     self.enum_tensor_payloads
                         .borrow_mut()
                         .entry(struct_name.to_string())
                         .or_default()
-                        .insert((v_name.to_string(), position), lowered);
-                    lowered = self.tensor_descriptor_ty(dims.len());
+                        .insert((v_name.to_string(), position), tensor_memref);
+                    lowered = self.tensor_descriptor_ty(rank);
                 } else if lowered.is_mem_ref() {
                     lowered = self.ptr_ty;
                 }
@@ -3062,11 +3062,10 @@ impl<'c> MeliorGenerator<'c> {
                 ))
             }
             syntax::Type::Struct(name, _) => {
+                syntax::types::assert_no_type_args_in_name(name);
                 if let Some(enum_def) = self.enums.get(name) {
-                    // Any instantiated generic enum, and whichever of its variants carries
-                    // the payload -- not a type called `Option` with a variant called `Some`.
-                    // A non-generic enum with a payload has the same `{tag, payload}` shape.
-                    if name.contains('<') || enum_has_payload(enum_def) {
+                    // An enum with a payload is a `{tag, payload}`. Any other enum is its tag.
+                    if enum_has_payload(enum_def) {
                         return self.generic_enum_type(name, enum_def);
                     }
                     return Ok(self.i32_ty);
@@ -3080,20 +3079,6 @@ impl<'c> MeliorGenerator<'c> {
                     self.named_struct(name, &fields)
                 } else if syntax::is_void_ty(ty) {
                     Ok(self.none_ty)
-                } else if name.contains('<') {
-                    // A generic instance that was flattened to a bracketed nominal
-                    // name during monomorphization (e.g. "Vec<i32>", "Option<i32>")
-                    // — such names arise when a monomorphized value type is
-                    // stringified and re-stored as a plain `Struct`. Re-parse it
-                    // into a proper `GenericInstance` and lower that, which resolves
-                    // to the concrete monomorphized struct body.
-                    let mut lexer = crate::lexer::Lexer::new(name);
-                    let tokens = lexer.tokenize();
-                    let mut parser = crate::parser::Parser::new(&tokens, name);
-                    match parser.parse_type() {
-                        Ok(parsed @ syntax::Type::GenericInstance(..)) => self.lower_type(&parsed),
-                        _ => Ok(self.struct_named(name)),
-                    }
                 } else {
                     Ok(self.struct_named(name))
                 }
@@ -3188,9 +3173,10 @@ impl<'c> MeliorGenerator<'c> {
                 })
             }
             syntax::Type::Enum(name, _) => {
+                syntax::types::assert_no_type_args_in_name(name);
                 if let Some(enum_def) = self.enums.get(name) {
                     // As for a struct-spelled enum above.
-                    if name.contains('<') || enum_has_payload(enum_def) {
+                    if enum_has_payload(enum_def) {
                         return self.generic_enum_type(name, enum_def);
                     }
                 }
@@ -3303,9 +3289,33 @@ impl<'c> MeliorGenerator<'c> {
 
     /// The MLIR type of a tensor's element or of a number, such as `f32` or `i1`.
     fn element_type(&self, el_ty: &ElementType) -> Result<Type<'c>, LowerError> {
-        let name = element_mlir(el_ty)?;
-        Type::parse(self.context, name)
-            .ok_or_else(|| LowerError::from(format!("failed to parse MLIR element type `{name}`")))
+        Ok(scalar_type(self.context, element_scalar(el_ty)?))
+    }
+
+    /// The MLIR type of a tensor element that a transfer or a `raw::` primitive can move: an
+    /// integer of 8 to 64 bits, `f16`, `bf16`, `f32` or `f64`. `None` for any other element.
+    pub(crate) fn movable_element_type(&self, el_ty: &ElementType) -> Option<Type<'c>> {
+        let int = |bits| Some(melior::ir::r#type::IntegerType::new(self.context, bits).into());
+        match el_ty {
+            ElementType::F16 => Some(self.f16_ty),
+            ElementType::F32 => Some(self.f32_ty),
+            ElementType::F64 => Some(self.f64_ty),
+            ElementType::BF16 => Some(self.bf16_ty),
+            ElementType::I8 | ElementType::U8 => int(8),
+            ElementType::I16 | ElementType::U16 => int(16),
+            ElementType::I32 | ElementType::U32 => Some(self.i32_ty),
+            ElementType::I64 | ElementType::U64 | ElementType::USize => Some(self.i64_ty),
+            _ => None,
+        }
+    }
+
+    /// The type of a `const` table, `memref<64xf64>`.
+    pub(crate) fn table_type(
+        &self,
+        table: &crate::registry::ConstTable,
+    ) -> Result<Type<'c>, LowerError> {
+        let element = self.element_type(&table.elem)?;
+        Ok(MemRefType::new(element, &[table.len as i64], None, None).into())
     }
 
     pub fn infer_ast_type(&self, expr: &Expr) -> Option<syntax::Type> {
@@ -3375,11 +3385,16 @@ impl<'c> MeliorGenerator<'c> {
         match pattern {
             syntax::Pattern::Wildcard
             | syntax::Pattern::Literal(_)
-            | syntax::Pattern::EnumVariant(_, _, None) => {}
+            | syntax::Pattern::EnumVariant { payload: None, .. } => {}
             syntax::Pattern::Identifier(n) => {
                 locals.push((n.clone(), scrutinee.cloned()));
             }
-            syntax::Pattern::EnumVariant(en, vn, Some(pats)) => {
+            syntax::Pattern::EnumVariant {
+                enum_name: en,
+                type_args,
+                variant_name: vn,
+                payload: Some(pats),
+            } => {
                 for (position, pat) in pats.iter().enumerate() {
                     let syntax::Pattern::Identifier(n) = pat else {
                         push_unknown_pattern_ast(pat, locals);
@@ -3396,6 +3411,7 @@ impl<'c> MeliorGenerator<'c> {
                             crate::codegen::lower::expr::variant_payload_type(
                                 self,
                                 en,
+                                type_args.as_deref(),
                                 vn,
                                 position,
                                 Some(inner),
@@ -3408,7 +3424,12 @@ impl<'c> MeliorGenerator<'c> {
                             })
                         }
                         _ => crate::codegen::lower::expr::variant_payload_type(
-                            self, en, vn, position, scrutinee,
+                            self,
+                            en,
+                            type_args.as_deref(),
+                            vn,
+                            position,
+                            scrutinee,
                         ),
                     };
                     locals.push((n.clone(), ty));
@@ -3522,8 +3543,9 @@ impl<'c> MeliorGenerator<'c> {
                 is_mut: b.is_mut,
                 region_id: syntax::REGION_UNSET as usize,
             }),
-            // A generic struct's literal does not spell its type arguments, so only a plain
-            // struct is known from the literal alone.
+            // Only a literal of a struct with no type parameters has a type here. With
+            // `s.ty()` for a generic one, a `let` of a tuple such as `(out, 1)` would keep
+            // its parts in memory.
             Expr::StructInit(s) => self
                 .structs
                 .get(&s.name)
@@ -3532,7 +3554,7 @@ impl<'c> MeliorGenerator<'c> {
             // A variant has the type the checker gives it. Without this, a `match &h` on an
             // unannotated `let h = Holder::Full(..)` could not find the enum behind `&h`.
             Expr::EnumVariant(e) => {
-                let base = e.enum_name.split('<').next()?;
+                let base = e.enum_name.as_ref();
                 if !self.enums.contains_key(base) {
                     return None;
                 }
@@ -3888,10 +3910,27 @@ pub(crate) fn tensor_field_rank(ty: &syntax::Type) -> Option<usize> {
     }
 }
 
-/// The MLIR name of an element type, with an error for the ones codegen cannot lower.
-fn element_mlir(el_ty: &ElementType) -> Result<&'static str, LowerError> {
-    if let Some(name) = crate::mlir_ty::mlir_scalar(el_ty) {
-        return Ok(name);
+/// The tensor a payload holds, through the wrappers a payload may name. A `&Tensor` is the
+/// descriptor of the tensor it borrows, as a struct field is, so a match arm reads its
+/// binding back as the tensor itself, not as the cell a borrow of it is.
+pub(crate) fn tensor_payload_of(ty: &syntax::Type) -> Option<&syntax::Type> {
+    match ty {
+        syntax::Type::Tensor(..) => Some(ty),
+        syntax::Type::Pinned(inner, _)
+        | syntax::Type::Verified(inner)
+        | syntax::Type::Distinct(inner)
+        | syntax::Type::DisjointRanges(inner) => tensor_payload_of(inner),
+        syntax::Type::Borrow { inner, .. } if matches!(**inner, syntax::Type::Tensor(..)) => {
+            tensor_payload_of(inner)
+        }
+        _ => None,
+    }
+}
+
+/// The MLIR scalar type of an element type, with an error for the ones codegen cannot lower.
+fn element_scalar(el_ty: &ElementType) -> Result<ScalarTy, LowerError> {
+    if let Some(scalar) = ScalarTy::of(el_ty) {
+        return Ok(scalar);
     }
     Err(LowerError::from(match el_ty {
         ElementType::Generic(_) => "internal: generic element type reached codegen \
@@ -3901,6 +3940,21 @@ fn element_mlir(el_ty: &ElementType) -> Result<&'static str, LowerError> {
               their codegen is not implemented"
             .to_string(),
     }))
+}
+
+/// The MLIR type of a scalar.
+fn scalar_type(context: &Context, scalar: ScalarTy) -> Type<'_> {
+    match scalar {
+        ScalarTy::Int(bits) => melior::ir::r#type::IntegerType::new(context, bits).into(),
+        ScalarTy::F16 => Type::float16(context),
+        ScalarTy::BF16 => Type::bfloat16(context),
+        ScalarTy::F32 => Type::float32(context),
+        ScalarTy::F64 => Type::float64(context),
+        ScalarTy::F8E4M3FN => Type::float8_e4m3fn(context),
+        ScalarTy::F8E5M2 => Type::float8_e5m2(context),
+        ScalarTy::F4E2M1FN => Type::float4_e2m1fn(context),
+        ScalarTy::F8E8M0FNU => Type::float8_e8m0fnu(context),
+    }
 }
 
 /// Whether some variant of the enum carries a payload, so its values need room for it.
@@ -3993,8 +4047,8 @@ pub(crate) fn on_chip(space: Option<crate::arch::AddressSpace>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        cell_of, has_default_layout, memref_without_extents, returns_through_slot, strided_layout,
-        MeliorGenerator,
+        cell_of, has_default_layout, memref_without_extents, returns_through_slot, scalar_type,
+        strided_layout, MeliorGenerator, ScalarTy,
     };
     use melior::dialect::llvm::r#type::r#struct;
     use melior::ir::attribute::IntegerAttribute;
@@ -4008,6 +4062,27 @@ mod tests {
         context.append_dialect_registry(&registry);
         context.load_all_available_dialects();
         context
+    }
+
+    /// Each scalar type that the generator builds is the type that MLIR reads from its spelling.
+    #[test]
+    fn a_built_scalar_type_is_the_type_its_spelling_names() {
+        let context = context();
+        let ints = [1, 4, 8, 16, 32, 64, 128, 256].map(ScalarTy::Int);
+        let floats = [
+            ScalarTy::F16,
+            ScalarTy::BF16,
+            ScalarTy::F32,
+            ScalarTy::F64,
+            ScalarTy::F8E4M3FN,
+            ScalarTy::F8E5M2,
+            ScalarTy::F4E2M1FN,
+            ScalarTy::F8E8M0FNU,
+        ];
+        for scalar in ints.into_iter().chain(floats) {
+            let parsed = Type::parse(&context, scalar.spelling()).unwrap();
+            assert_eq!(scalar_type(&context, scalar), parsed, "{scalar:?}");
+        }
     }
 
     /// `memref<4xf32>` has the default layout. `memref<4xf32, strided<[1]>>` has a layout of its

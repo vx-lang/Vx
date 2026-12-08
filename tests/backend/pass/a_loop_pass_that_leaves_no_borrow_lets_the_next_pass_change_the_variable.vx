@@ -1,0 +1,319 @@
+//===- a_loop_pass_that_leaves_no_borrow_lets_the_next_pass_change_the_variable.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Each loop below makes a call or an assignment that looks like it leaves a borrow for the next
+// pass. But no reference from one pass is in use when a later statement changes the borrowed
+// variable. So the program compiles and prints one result for each function.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}a number made from a reference: 21{{$}}
+// CHECK-NEXT: {{^}}a holder that gets a new value later in the pass: 0{{$}}
+// CHECK-NEXT: {{^}}a store only in the pass that leaves the loop: 1{{$}}
+// CHECK-NEXT: {{^}}a holder declared in the loop: 0{{$}}
+// CHECK-NEXT: {{^}}a variable declared in the loop: 12{{$}}
+// CHECK-NEXT: {{^}}a while loop that resets the holder: 2{{$}}
+// CHECK-NEXT: {{^}}a while loop that stores only before break: 1{{$}}
+// CHECK-NEXT: {{^}}a loop statement that resets the holder: 2{{$}}
+// CHECK-NEXT: {{^}}a loop statement that stores only before break: 1{{$}}
+// CHECK-NEXT: {{^}}a local copy used before the holder resets: 5{{$}}
+// CHECK-NEXT: {{^}}a copied reference overwritten before the pass ends: 1{{$}}
+// CHECK-NEXT: {{^}}a number from a call in a compound assignment keeps no borrow: 14{{$}}
+// CHECK-NEXT: {{^}}a number argument to a method keeps no borrow in a loop: 5{{$}}
+struct Holder {
+  r : &i64,
+}
+
+impl Holder {
+  fn mine(self : &Holder, _n : i64) -> &i64 {
+    return self.r;
+  }
+}
+
+fn pick(a : &i64) -> &i64 {
+  return a;
+}
+
+struct Plain {
+  n : i64,
+}
+
+// Stores the reference `x` in the holder `h`.
+fn keep(h : &mut Holder, x : &i64) -> bool {
+  h.r = x;
+  return true;
+}
+
+fn add(h : &mut Holder, n : i64) -> i64 {
+  return *h.r + n;
+}
+
+fn times_two(x : &i64) -> i64 {
+  return 2i64 * *x;
+}
+
+fn twice<T>(x : T) -> T {
+  return x + x;
+}
+
+// `times_two(&x)` returns a number, so the call to `add` gets no reference that it can store.
+fn a_number_made_from_a_reference() -> i64 {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut x = 0i64;
+  let mut sum = 0i64;
+  for i in 0..3 {
+    x = 3i64;
+    sum = sum + add(&mut h, times_two(&x) + 1i64);
+  }
+  return sum;
+}
+
+// `h` gets a new value at the end of each pass, so no reference to `x` reaches the next pass.
+fn a_holder_that_gets_a_new_value_later_in_the_pass() -> i64 {
+  let zero = 0i64;
+  let mut x = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    x = 7i64;
+    keep(&mut h, &x);
+    h = Holder {
+      r : &zero
+    };
+  }
+  return *h.r;
+}
+
+// The `break` comes right after the call, so no pass runs after the store.
+fn a_store_only_in_the_pass_that_leaves_the_loop() -> i64 {
+  let zero = 0i64;
+  let mut x = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    x = 1i64;
+    if i == 1 {
+      keep(&mut h, &x);
+      break;
+    }
+  }
+  return *h.r;
+}
+
+// The call stores `&x` in the `h` that the `if` block declares. That `h` ends with the block.
+fn a_holder_declared_in_the_loop() -> i64 {
+  let zero = 0i64;
+  let mut x = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    x = 7i64;
+    if i == 0 {
+      let mut h = Holder {
+        r : &zero
+      };
+      keep(&mut h, &x);
+    }
+  }
+  return *h.r;
+}
+
+// `twice(x)` takes the `x` of the loop, an `i64`, not the `Plain` from before the loop.
+fn a_variable_declared_in_the_loop() -> i64 {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let x = Plain {
+    n : 0i64
+  };
+  let mut sum = x.n;
+  for i in 0..3 {
+    let x = 2i64;
+    sum = sum + add(&mut h, twice(x));
+  }
+  return sum;
+}
+
+// Each pass of the `while` loop gives `h` a new value before it changes `x`.
+fn a_while_loop_that_resets_the_holder() -> i64 {
+  let zero = 0i64;
+  let mut x = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut n = 0i64;
+  while n < 3 {
+    h = Holder {
+      r : &zero
+    };
+    x = n;
+    keep(&mut h, &x);
+    n = n + 1;
+  }
+  return *h.r;
+}
+
+// The `break` comes right after the call, and the function does not change `x` after the loop.
+fn a_while_loop_that_stores_only_before_break() -> i64 {
+  let zero = 0i64;
+  let mut x = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut n = 0i64;
+  while n < 3 {
+    x = n;
+    if n == 1 {
+      keep(&mut h, &x);
+      break;
+    }
+    n = n + 1;
+  }
+  return *h.r;
+}
+
+// Each pass of the `loop` statement gives `h` a new value before it changes `x`.
+fn a_loop_statement_that_resets_the_holder() -> i64 {
+  let zero = 0i64;
+  let mut x = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut n = 0i64;
+  loop {
+    if n >= 3 {
+      break;
+    }
+    h = Holder {
+      r : &zero
+    };
+    x = n;
+    keep(&mut h, &x);
+    n = n + 1;
+  }
+  return *h.r;
+}
+
+// The second `break` comes right after the call, and the function does not change `x` later.
+fn a_loop_statement_that_stores_only_before_break() -> i64 {
+  let zero = 0i64;
+  let mut x = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut n = 0i64;
+  loop {
+    if n >= 3 {
+      break;
+    }
+    x = n;
+    if n == 1 {
+      keep(&mut h, &x);
+      break;
+    }
+    n = n + 1;
+  }
+  return *h.r;
+}
+
+// `t` copies `g.r`, but the pass reads `t` for the last time before `x` changes.
+fn a_local_copy_used_before_the_holder_resets() -> i64 {
+  let zero = 0i64;
+  let mut x = 5i64;
+  let mut g = Holder {
+    r : &zero
+  };
+  let mut sum = 0i64;
+  for i in 0..3 {
+    let t = g.r;
+    sum = sum + *t;
+    g = Holder {
+      r : &zero
+    };
+    x = 5i64;
+    if i == 0 {
+      keep(&mut g, &x);
+    }
+  }
+  return sum;
+}
+
+// `b = a` copies the reference, but `b = &zero` replaces it in the same pass, before `x` changes.
+fn a_copied_reference_overwritten_before_the_pass_ends() -> i64 {
+  let zero = 0i64;
+  let mut x = 5i64;
+  let mut a = &zero;
+  let mut b = &zero;
+  for i in 0..3 {
+    b = a;
+    b = &zero;
+    a = &x;
+  }
+  x = 1i64;
+  return *b + x;
+}
+
+// `n` is a number, so `n += *pick(a)` leaves no borrow of `x` in `n` for the next pass.
+fn a_number_from_a_call_in_a_compound_assignment_keeps_no_borrow() -> i64 {
+  let mut x = 1i64;
+  let zero = 0i64;
+  let mut a = &zero;
+  let mut n = 0i64;
+  for i in 0..4 {
+    n += *pick(a);
+    a = &zero;
+    x = x + 1i64;
+    a = &x;
+  }
+  return n + x;
+}
+
+// `*pick(a)` is a number argument to `h.mine`, so `k` gets no borrow of `x` from `a`.
+fn a_number_argument_to_a_method_keeps_no_borrow_in_a_loop() -> i64 {
+  let mut x = 1i64;
+  let zero = 0i64;
+  let h = Holder {
+    r : &zero
+  };
+  let mut a = &zero;
+  let mut k = &zero;
+  let mut total = 0i64;
+  for i in 0..4 {
+    if i == 1 {
+      k = h.mine(*pick(a));
+    }
+    a = &zero;
+    x = x + 1i64;
+    total = total + *k;
+    a = &x;
+  }
+  return total + x;
+}
+
+fn main() -> i32 {
+  println!("a number made from a reference: {}", a_number_made_from_a_reference());
+  println!("a holder that gets a new value later in the pass: {}", a_holder_that_gets_a_new_value_later_in_the_pass());
+  println!("a store only in the pass that leaves the loop: {}", a_store_only_in_the_pass_that_leaves_the_loop());
+  println!("a holder declared in the loop: {}", a_holder_declared_in_the_loop());
+  println!("a variable declared in the loop: {}", a_variable_declared_in_the_loop());
+  println!("a while loop that resets the holder: {}", a_while_loop_that_resets_the_holder());
+  println!("a while loop that stores only before break: {}", a_while_loop_that_stores_only_before_break());
+  println!("a loop statement that resets the holder: {}", a_loop_statement_that_resets_the_holder());
+  println!("a loop statement that stores only before break: {}", a_loop_statement_that_stores_only_before_break());
+  println!("a local copy used before the holder resets: {}", a_local_copy_used_before_the_holder_resets());
+  println!("a copied reference overwritten before the pass ends: {}", a_copied_reference_overwritten_before_the_pass_ends());
+  println!("a number from a call in a compound assignment keeps no borrow: {}", a_number_from_a_call_in_a_compound_assignment_keeps_no_borrow());
+  println!("a number argument to a method keeps no borrow in a loop: {}", a_number_argument_to_a_method_keeps_no_borrow_in_a_loop());
+  return 0;
+}

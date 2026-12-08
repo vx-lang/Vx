@@ -69,7 +69,7 @@ struct Ctx {
     strict_ifs: bool,
 }
 
-struct Walk<'g> {
+struct Walk<'g, 'p> {
     graph: &'g crate::arch::TransferCostGraph,
     errors: Vec<(String, Span)>,
     /// The level of each `across` loop, by the position of its clause, with the lanes of a
@@ -87,11 +87,12 @@ struct Walk<'g> {
     /// The tensors in `registers` that the code of a block makes, with the position of the `let`
     /// and the type of the tensor.
     register_tiles: Vec<(String, Span, crate::syntax::Type)>,
-    /// The parameters with an `atomic` clause, for each function that has one.
-    contracts: HashMap<String, Vec<usize>>,
-    effects: super::call_effects::CallEffects,
-    /// The names of the generic functions, to name an instance by its template in a message.
-    templates: HashSet<String>,
+    /// The functions of the program and the instances that the checker made, for `callees`.
+    env: &'g crate::hir::GlobalAstEnv<'g>,
+    instances: &'g [(crate::syntax::Function, u64)],
+    /// What the proof of an `across` loop reads about the functions that it calls. The walk
+    /// builds it at the first `across` loop, because that reads every function of the program.
+    callees: Option<Callees>,
     /// The size of the tensor of each lane reduction, from the type checker.
     lane_sizes: HashMap<Span, u64>,
     /// The shape of the tile of each `lanes::copy` out of shared memory, from the type checker.
@@ -105,6 +106,39 @@ struct Walk<'g> {
     /// The parameters that are `Distinct` tensors or `DisjointRanges` tables, with the type of
     /// their elements. A name that the body binds again is not here.
     claims: HashMap<String, (Claim, ElementType)>,
+    /// Whether a call to this function writes only the callee's own frame, which the checker
+    /// froze before it checked any body. A call to such a function writes nothing a pass of the
+    /// loop may race with.
+    pure: &'p dyn Fn(&str) -> bool,
+}
+
+/// What the proof of an `across` loop reads about the functions that the program can call.
+struct Callees {
+    /// The parameters with an `atomic` clause, for each function that has one.
+    contracts: HashMap<String, Vec<usize>>,
+    effects: super::call_effects::CallEffects,
+    /// The names of the generic functions, to name an instance by its template in a message.
+    templates: HashSet<String>,
+}
+
+impl Callees {
+    fn of(
+        env: &crate::hir::GlobalAstEnv<'_>,
+        instances: &[(crate::syntax::Function, u64)],
+    ) -> Self {
+        use super::atomic_contracts::{atomic_contracts_of, known_functions};
+        Callees {
+            contracts: atomic_contracts_of(known_functions(env, instances)),
+            effects: super::call_effects::CallEffects::from_functions(known_functions(
+                env, instances,
+            )),
+            templates: env
+                .generic_functions
+                .keys()
+                .map(|k| k.as_ref().to_string())
+                .collect(),
+        }
+    }
 }
 
 /// A lane reduction in the code of a level.
@@ -173,40 +207,41 @@ impl crate::hir::TypeChecker<'_> {
             .filter(|d| d.scope == Some(crate::syntax::Scope::Thread))
             .map(|d| d.name.as_ref().to_string())
             .collect();
-        let mut walk = Walk {
-            graph: self.transfer_cost_graph,
-            errors: Vec::new(),
-            found: HashMap::new(),
-            largest_ends: HashMap::new(),
-            auto_schedule: self.worker.global.auto_schedule_levels,
-            shared,
-            registers,
-            register_tiles: Vec::new(),
-            contracts: self.atomic_contracts(),
-            effects: self.call_effects(),
-            templates: self
-                .env
-                .generic_functions
-                .keys()
-                .map(|k| k.as_ref().to_string())
-                .collect(),
-            lane_sizes: self.lane_reductions.clone(),
-            lane_copies_out: self.lane_copies_out.clone(),
-            lane_calls: Vec::new(),
-            lane_matmuls: HashSet::new(),
-            read_only,
-            claims,
+        // The purity fact is read, not computed here, so the walk only borrows the checker. The
+        // tile field is written back after the borrow ends.
+        let (mut errors, register_tiles) = {
+            let pure = |name: &str| self.spawn_pure_before_checking(name);
+            let mut walk = Walk {
+                graph: self.transfer_cost_graph,
+                errors: Vec::new(),
+                found: HashMap::new(),
+                largest_ends: HashMap::new(),
+                auto_schedule: self.worker.global.auto_schedule_levels,
+                shared,
+                registers,
+                register_tiles: Vec::new(),
+                env: self.env,
+                instances: &self.mono.functions,
+                callees: None,
+                lane_sizes: self.lane_reductions.clone(),
+                lane_copies_out: self.lane_copies_out.clone(),
+                lane_calls: Vec::new(),
+                lane_matmuls: HashSet::new(),
+                read_only,
+                claims,
+                pure: &pure,
+            };
+            walk.stmts(body, &Ctx::default());
+            mark_stmts(body, &walk.found);
+            check_sizes_at_launch(body, &walk.largest_ends, !walk.errors.is_empty());
+            walk.lane_reductions(body);
+            (walk.errors, std::mem::take(&mut walk.register_tiles))
         };
-        walk.stmts(body, &Ctx::default());
-        mark_stmts(body, &walk.found);
-        check_sizes_at_launch(body, &walk.largest_ends, !walk.errors.is_empty());
-        walk.lane_reductions(body);
-        self.block_register_tiles = std::mem::take(&mut walk.register_tiles);
+        self.block_register_tiles = register_tiles;
         // The proof of an outer loop also walks the inner loops, so one place can come twice.
         let mut seen = HashSet::new();
-        walk.errors
-            .retain(|(_, at)| seen.insert((at.line, at.column)));
-        for (msg, at) in walk.errors {
+        errors.retain(|(_, at)| seen.insert((at.line, at.column)));
+        for (msg, at) in errors {
             self.errors.error_with_code(
                 crate::diagnostic::DiagnosticCode::E6032,
                 msg,
@@ -223,7 +258,9 @@ fn bound_names(stmts: &[Statement]) -> HashSet<String> {
             crate::syntax::expr::Pattern::Identifier(n) => {
                 out.insert(n.as_ref().to_string());
             }
-            crate::syntax::expr::Pattern::EnumVariant(_, _, Some(ps)) => {
+            crate::syntax::expr::Pattern::EnumVariant {
+                payload: Some(ps), ..
+            } => {
                 ps.iter().for_each(|p| pattern(p, out));
             }
             _ => {}
@@ -318,7 +355,7 @@ fn kind_word(kind: LevelKind) -> &'static str {
     }
 }
 
-impl Walk<'_> {
+impl<'g, 'p> Walk<'g, 'p> {
     fn error(&mut self, msg: String, at: Span) {
         self.errors.push((msg, at));
     }
@@ -1440,14 +1477,18 @@ impl Walk<'_> {
             }
         }
         // L4: no pass may touch a place that another pass writes.
+        let callees = self
+            .callees
+            .get_or_insert_with(|| Callees::of(self.env, self.instances));
         match crate::hir::check::across_proof::across_loop_race(
             f,
             kind_word(level.kind),
-            &self.contracts,
-            &self.effects,
-            &self.templates,
+            &callees.contracts,
+            &callees.effects,
+            &callees.templates,
             &self.lane_copies_out,
             &self.claims,
+            self.pure,
         ) {
             Err((why, at)) => self.error(why, at),
             Ok(ends) => {

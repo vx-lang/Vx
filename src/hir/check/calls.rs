@@ -827,8 +827,7 @@ impl<'a> TypeChecker<'a> {
         }
         let target = self.current_assignment_target.borrower();
         let depth = self.target_borrow_depth(target.as_deref());
-        self.borrow
-            .copy_borrows_through_to(from, target.as_deref(), depth);
+        self.copy_borrows_through_to_tracked(from, target.as_deref(), depth);
     }
 
     /// After the argument loop, decide which reference-argument reborrows persist past the call
@@ -2071,6 +2070,7 @@ impl<'a> TypeChecker<'a> {
         };
         let location = Expr::StructInit(crate::syntax::StructInitExpr {
             name: "Location".into(),
+            type_args: Vec::new(),
             fields: vec![
                 (
                     "file".into(),
@@ -2085,6 +2085,7 @@ impl<'a> TypeChecker<'a> {
         });
         args.push(Expr::StructInit(crate::syntax::StructInitExpr {
             name: "Caller".into(),
+            type_args: Vec::new(),
             fields: vec![("location".into(), location)],
             type_id: None,
             made_by_the_compiler: true,
@@ -4508,6 +4509,9 @@ impl<'a> TypeChecker<'a> {
                     // argument keeps the one it inherits.
                     let splat_ty = (is_bare_splat(arg) && matches!(receiver, Type::Simd(..)))
                         .then(|| receiver.clone());
+                    let before_arg = (self.current_assignment_target.borrower().is_some()
+                        && !self.speculating)
+                        .then(|| (self.borrow.snapshot(), self.loop_log_mark()));
                     let ty = match reduce_init_ty.clone().filter(|_| i == 0).or(splat_ty) {
                         // A method of a struct is written in Vx, as a function is.
                         None if of_a_struct => {
@@ -4521,6 +4525,13 @@ impl<'a> TypeChecker<'a> {
                             ty
                         }
                     };
+                    if let (Some((before, mark)), Some(target)) =
+                        (&before_arg, self.current_assignment_target.borrower())
+                    {
+                        if !self.type_can_hold_reference(&ty) {
+                            self.forget_new_borrows_of_tracked(&target, before, mark);
+                        }
+                    }
                     self.hold_the_value(&ty, arg_names.get(i), &mut held_names);
                     checked_arg_types.push(ty);
                 }

@@ -66,7 +66,7 @@ pub(crate) struct TaskLocals {
 
 impl TaskLocals {
     /// Swaps these values with the values of this thread.
-    fn swap_with_thread(&mut self) {
+    pub(crate) fn swap_with_thread(&mut self) {
         crate::ffi::tasks::swap_marks(&mut self.mark, &mut self.put_aside);
         lines::swap_with_thread(&mut self.line, &mut self.to_stderr);
         crate::ffi::tasks::swap_site(&mut self.site);
@@ -1031,7 +1031,10 @@ mod tests {
 
     // Under qemu-aarch64, QEMU itself sometimes aborts in this test, with an assert in its
     // plugin code. `cargo test -- --ignored` still runs it.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     #[test]
     #[cfg_attr(
         target_arch = "aarch64",

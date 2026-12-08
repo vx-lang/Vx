@@ -34,9 +34,9 @@ extern "C" {
   fn cublasCreate_v2(handle : *mut *mut i8) -> i32;
   fn cublasDestroy_v2(handle : *mut i8) -> i32;
   fn cublasSgemm_v2(handle : *mut i8, transa : i32, transb : i32, m : i32, n : i32, k : i32,
-  alpha : *const f32, a : *const f32 in Memory::GPU_HBM, lda : i32,
-  b : *const f32 in Memory::GPU_HBM, ldb : i32, beta : *const f32,
-  c : *mut f32 in Memory::GPU_HBM, ldc : i32) -> i32;
+    alpha : *const f32, a : *const f32 in Memory::GPU_HBM, lda : i32,
+    b : *const f32 in Memory::GPU_HBM, ldb : i32, beta : *const f32,
+    c : *mut f32 in Memory::GPU_HBM, ldc : i32) -> i32;
 }
 
 fn main() -> i32 {
@@ -61,7 +61,7 @@ fn main() -> i32 {
     cublasCreate_v2(&mut handle);
     // C(2x2) = A(2x3) x B(3x2), asked of cuBLAS as B x A in column-major terms.
     let st = cublasSgemm_v2(handle, 0, 0, 2, 2, 3, &alpha, b_gpu.as_ptr(), 2, a_gpu.as_ptr(), 3,
-    &beta, c_gpu.as_mut_ptr(), 2);
+      &beta, c_gpu.as_mut_ptr(), 2);
     cublasDestroy_v2(handle);
     st
   };
