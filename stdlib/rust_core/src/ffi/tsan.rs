@@ -105,3 +105,28 @@ pub(crate) fn switch_to_fiber(fiber: *mut c_void) {
         unsafe { (h.switch_to_fiber)(fiber, NO_SYNC) };
     }
 }
+
+/// A fiber for the code of one task on a task thread. Two tasks that run one after the other on
+/// the thread are then not ordered, as on two threads. The work of the runtime before and after
+/// the task stays in the fiber of the thread: ThreadSanitizer sees its locks, and in the fiber of
+/// the task they would order the task before a later `spawn`, and hide a race.
+pub(crate) struct TaskFiber {
+    thread: *mut c_void,
+    task: *mut c_void,
+}
+
+impl TaskFiber {
+    /// Switches to a new fiber. What the thread did before happens before the start of the fiber.
+    pub(crate) fn start() -> TaskFiber {
+        let thread = current_fiber();
+        let task = create_fiber();
+        switch_to_fiber(task);
+        TaskFiber { thread, task }
+    }
+
+    /// Switches back to the fiber of the thread, and destroys the fiber of the task.
+    pub(crate) fn end(self) {
+        switch_to_fiber(self.thread);
+        destroy_fiber(self.task);
+    }
+}
