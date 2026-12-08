@@ -56,6 +56,7 @@ mod integration_test {
     mod missing_solver_test;
     mod mlir_diagnostic_test;
     mod module_api_test;
+    mod narrow_numbers_pass_to_c_functions;
     // It builds the Mac dispatcher, which needs CoreML.
     #[cfg(target_os = "macos")]
     mod npu_affine_views_test;
