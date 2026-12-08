@@ -261,6 +261,32 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// The value of the module `const` `name`, an integer or a `bool`, as a literal of its type.
+    /// Unlike in `const_int`, a local variable with the name does not hide the `const`.
+    pub(crate) fn module_const_literal(&self, name: &crate::symbol::Symbol) -> Option<Expr> {
+        let decl = self.env.consts.get(name).copied()?;
+        let Type::Scalar(elem) = &decl.ty else {
+            return None;
+        };
+        if !matches!(crate::registry::ConstTable::from_decl(decl), Ok(None)) {
+            return None;
+        }
+        match self.const_value(&Self::typed_const_expr(decl), &mut vec![name.clone()])? {
+            Value::Int(i) if elem.int_bits().is_some() && *elem != ElementType::Bool => {
+                Some(Expr::Number(NumberExpr {
+                    value: i.to_string().into(),
+                    ty: Some(elem.clone()),
+                    span: Span::default(),
+                    written: None,
+                }))
+            }
+            Value::Bool(b) if *elem == ElementType::Bool => Some(Expr::Identifier(
+                IdentifierExpr::new(b.to_string().into(), Span::default()),
+            )),
+            _ => None,
+        }
+    }
+
     /// Add to `env` the module `const`s `expr` names that `env` does not already hold.
     pub(crate) fn add_const_ints(
         &self,

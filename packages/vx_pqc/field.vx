@@ -1,0 +1,238 @@
+//===- field.vx - Vx Compiler ----------------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The arithmetic of ML-KEM (FIPS 203) modulo 3329, and the rounding of ML-DSA (FIPS 204) modulo
+// 8380417. vxc proves the contract of each function for every input. Section 6.1 of
+// docs/discussions/post_quantum_cryptography_and_proofs.md gives the contracts.
+//
+// No function divides on its input: a division by q takes a time that depends on the input on
+// some processors (KyberSlash). A multiply by a number close to 2^k / q and a shift take its place.
+// Only UseHint branches on its input, because a verifier runs it on public values.
+//===----------------------------------------------------------------------===//
+
+import core::convert;
+
+/// `a mod q`, in [0, q). Barrett reduction: a multiply and a shift, with no division.
+pub fn barrett_reduce(a : i16) -> i16
+ensures 0i16 <= return && return < 3329i16
+ensures ((return as i32) - (a as i32)) % 3329i32 == 0i32
+ensures writes_only() {
+  // 20159 is round(2^26 / q), so t is a / q, rounded to the nearest integer.
+  let t = ((20159i32 * i32::from(a) + 33554432i32) >> 26) as i16;
+  let r = a - t * 3329i16;
+  // r is in [-1664, 1664]. `r >> 15` is -1 when r is below 0, and 0 otherwise.
+  return r - (r >> 15) * 3329i16;
+}
+
+// Compress_d(x) = round(2^d x / q) mod 2^d, and Decompress_d(y) = round(q y / 2^d). A value
+// exactly halfway rounds up. Each multiplier is close to 2^k / q.
+
+/// Compress_1 of FIPS 203, for x in [0, q).
+pub fn compress_1(x : u32) -> u32
+requires x < 3329u32
+ensures return == ((x * 4u32 + 3329u32) / 6658u32) & 1u32
+ensures writes_only() {
+  return ((((x << 1u32) + 1665u32) * 80635u32) >> 28u32) & 1u32;
+}
+
+/// Compress_4 of FIPS 203, for x in [0, q). The product needs 33 bits, so the 32-bit multiply
+/// wraps. A wrap changes only bit 32 and up, and the result keeps bits 28 to 31.
+pub fn compress_4(x : u32) -> u32
+requires x < 3329u32
+ensures return == ((x * 32u32 + 3329u32) / 6658u32) & 15u32
+ensures writes_only() {
+  return ((((x << 4u32) + 1665u32) * 80635u32) >> 28u32) & 15u32;
+}
+
+/// Compress_5 of FIPS 203, for x in [0, q). The 32-bit multiply wraps, as in `compress_4`.
+pub fn compress_5(x : u32) -> u32
+requires x < 3329u32
+ensures return == ((x * 64u32 + 3329u32) / 6658u32) & 31u32
+ensures writes_only() {
+  return ((((x << 5u32) + 1664u32) * 40318u32) >> 27u32) & 31u32;
+}
+
+/// Compress_10 of FIPS 203, for x in [0, q). The product needs 42 bits, so it is a u64.
+pub fn compress_10(x : u32) -> u32
+requires x < 3329u32
+ensures return == ((x * 2048u32 + 3329u32) / 6658u32) & 1023u32
+ensures writes_only() {
+  let p = ((u64::from(x) << 10u64) + 1665u64) * 1290167u64;
+  return ((p >> 32u64) & 1023u64) as u32;
+}
+
+/// Compress_11 of FIPS 203, for x in [0, q). The product needs 43 bits, so it is a u64.
+pub fn compress_11(x : u32) -> u32
+requires x < 3329u32
+ensures return == ((x * 4096u32 + 3329u32) / 6658u32) & 2047u32
+ensures writes_only() {
+  let p = ((u64::from(x) << 11u64) + 1664u64) * 645084u64;
+  return ((p >> 31u64) & 2047u64) as u32;
+}
+
+/// Decompress_d of FIPS 203, for y in [0, 2^d) and d in 1 to 11. The result is in [0, q).
+pub fn decompress_1(y : u32) -> u32
+requires y < 2u32
+ensures return < 3329u32 && return == (y * 6658u32 + 2u32) / 4u32
+ensures writes_only() {
+  return (y * 3329u32 + 1u32) >> 1u32;
+}
+
+pub fn decompress_4(y : u32) -> u32
+requires y < 16u32
+ensures return < 3329u32 && return == (y * 6658u32 + 16u32) / 32u32
+ensures writes_only() {
+  return (y * 3329u32 + 8u32) >> 4u32;
+}
+
+pub fn decompress_5(y : u32) -> u32
+requires y < 32u32
+ensures return < 3329u32 && return == (y * 6658u32 + 32u32) / 64u32
+ensures writes_only() {
+  return (y * 3329u32 + 16u32) >> 5u32;
+}
+
+pub fn decompress_10(y : u32) -> u32
+requires y < 1024u32
+ensures return < 3329u32 && return == (y * 6658u32 + 1024u32) / 2048u32
+ensures writes_only() {
+  return (y * 3329u32 + 512u32) >> 10u32;
+}
+
+pub fn decompress_11(y : u32) -> u32
+requires y < 2048u32
+ensures return < 3329u32 && return == (y * 6658u32 + 2048u32) / 4096u32
+ensures writes_only() {
+  return (y * 3329u32 + 1024u32) >> 11u32;
+}
+
+// ML-DSA (FIPS 204) works modulo q = 8380417. Each function below takes a in [0, q).
+
+/// The high part of Power2Round of FIPS 204: (a - a0) / 2^13, where a0 = a mod+- 2^13.
+pub fn power2round_high(a : i32) -> i32
+requires 0i32 <= a && a < 8380417i32
+ensures 0i32 <= return && return <= 1023i32
+ensures -4096i32 < a - return * 8192i32 && a - return * 8192i32 <= 4096i32
+ensures writes_only() {
+  return (a + 4095i32) >> 13;
+}
+
+/// HighBits of FIPS 204, with gamma2 = (q - 1) / 88 = 95232.
+pub fn high_bits_88(a : i32) -> i32
+requires 0i32 <= a && a < 8380417i32
+ensures 0i32 <= return && return <= 43i32
+ensures (-95232i32 < a - return * 190464i32 && a - return * 190464i32 <= 95232i32) || (return == 0i32 && -95232i32 <= a - 8380417i32)
+ensures writes_only() {
+  let c = ((((a + 127i32) >> 7) * 11275i32) + 8388608i32) >> 24;
+  // c is 44 for the top values of a. Decompose maps them to 0, with a low part of a - q.
+  return c + ((43i32 - c) >> 31) * 44i32;
+}
+
+/// LowBits of FIPS 204, with gamma2 = (q - 1) / 88.
+pub fn low_bits_88(a : i32) -> i32
+requires 0i32 <= a && a < 8380417i32
+ensures -95232i32 <= return && return <= 95232i32
+ensures return == a - high_bits_88(a) * 190464i32 || (high_bits_88(a) == 0i32 && return == a - 8380417i32)
+ensures writes_only() {
+  let a0 = a - high_bits_88(a) * 190464i32;
+  // `>> 31` is -1 when a0 is above (q - 1) / 2. Then a0 - q is the low part.
+  return a0 + ((4190208i32 - a0) >> 31) * 8380417i32;
+}
+
+/// HighBits of FIPS 204, with gamma2 = (q - 1) / 32 = 261888.
+pub fn high_bits_32(a : i32) -> i32
+requires 0i32 <= a && a < 8380417i32
+ensures 0i32 <= return && return <= 15i32
+ensures (-261888i32 < a - return * 523776i32 && a - return * 523776i32 <= 261888i32) || (return == 0i32 && -261888i32 <= a - 8380417i32)
+ensures writes_only() {
+  // `& 15` maps 16, the result for the top values of a, to 0.
+  return (((((a + 127i32) >> 7) * 1025i32) + 2097152i32) >> 22) & 15i32;
+}
+
+/// LowBits of FIPS 204, with gamma2 = (q - 1) / 32.
+pub fn low_bits_32(a : i32) -> i32
+requires 0i32 <= a && a < 8380417i32
+ensures -261888i32 <= return && return <= 261888i32
+ensures return == a - high_bits_32(a) * 523776i32 || (high_bits_32(a) == 0i32 && return == a - 8380417i32)
+ensures writes_only() {
+  let a0 = a - high_bits_32(a) * 523776i32;
+  return a0 + ((4190208i32 - a0) >> 31) * 8380417i32;
+}
+
+/// r + z modulo q, in [0, q), for r in [0, q) and z in (-q, q).
+pub fn add_mod_q(r : i32, z : i32) -> i32
+requires 0i32 <= r && r < 8380417i32 && -8380417i32 < z && z < 8380417i32
+ensures 0i32 <= return && return < 8380417i32
+ensures return == r + z || return == r + z - 8380417i32 || return == r + z + 8380417i32
+ensures writes_only() {
+  // `>> 31` is -1 for a negative value, so each step adds q to a negative value.
+  let s = r + z;
+  let t = s - (s >> 31) * 8380417i32 - 8380417i32;
+  return t - (t >> 31) * 8380417i32;
+}
+
+/// MakeHint of FIPS 204, with gamma2 = (q - 1) / 88: 1 when adding z to r changes the high part.
+pub fn make_hint_88(z : i32, r : i32) -> i32
+requires 0i32 <= r && r < 8380417i32 && -8380417i32 < z && z < 8380417i32
+ensures 0i32 <= return && return <= 1i32
+ensures (return == 1i32) == (high_bits_88(r) != high_bits_88(add_mod_q(r, z)))
+ensures writes_only() {
+  let d = high_bits_88(r) - high_bits_88(add_mod_q(r, z));
+  // `>> 31` is -1 for a negative value, so the sum is -1 when d is not 0, and 0 when it is.
+  return 0i32 - (d >> 31) - ((0i32 - d) >> 31);
+}
+
+/// UseHint of FIPS 204, with gamma2 = (q - 1) / 88: the high part of r, moved by one step when the
+/// hint is 1. A verifier runs it on public values, so it may branch.
+pub fn use_hint_88(h : i32, r : i32) -> i32
+requires 0i32 <= r && r < 8380417i32 && 0i32 <= h && h <= 1i32
+ensures h == 1i32 || return == high_bits_88(r)
+ensures h == 0i32 || low_bits_88(r) <= 0i32 || return == (high_bits_88(r) + 1i32) % 44i32
+ensures h == 0i32 || low_bits_88(r) > 0i32 || return == (high_bits_88(r) + 43i32) % 44i32
+ensures writes_only() {
+  let r1 = high_bits_88(r);
+  if h == 0i32 {
+    return r1;
+  }
+  if low_bits_88(r) > 0i32 {
+    if r1 == 43i32 {
+      return 0i32;
+    }
+    return r1 + 1i32;
+  }
+  if r1 == 0i32 {
+    return 43i32;
+  }
+  return r1 - 1i32;
+}
+
+/// MakeHint of FIPS 204, with gamma2 = (q - 1) / 32.
+pub fn make_hint_32(z : i32, r : i32) -> i32
+requires 0i32 <= r && r < 8380417i32 && -8380417i32 < z && z < 8380417i32
+ensures 0i32 <= return && return <= 1i32
+ensures (return == 1i32) == (high_bits_32(r) != high_bits_32(add_mod_q(r, z)))
+ensures writes_only() {
+  let d = high_bits_32(r) - high_bits_32(add_mod_q(r, z));
+  return 0i32 - (d >> 31) - ((0i32 - d) >> 31);
+}
+
+/// UseHint of FIPS 204, with gamma2 = (q - 1) / 32.
+pub fn use_hint_32(h : i32, r : i32) -> i32
+requires 0i32 <= r && r < 8380417i32 && 0i32 <= h && h <= 1i32
+ensures h == 1i32 || return == high_bits_32(r)
+ensures h == 0i32 || low_bits_32(r) <= 0i32 || return == (high_bits_32(r) + 1i32) % 16i32
+ensures h == 0i32 || low_bits_32(r) > 0i32 || return == (high_bits_32(r) + 15i32) % 16i32
+ensures writes_only() {
+  let r1 = high_bits_32(r);
+  if h == 0i32 {
+    return r1;
+  }
+  if low_bits_32(r) > 0i32 {
+    return (r1 + 1i32) & 15i32;
+  }
+  return (r1 - 1i32) & 15i32;
+}

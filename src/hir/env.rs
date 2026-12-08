@@ -1166,6 +1166,7 @@ impl<'a> TypeChecker<'a> {
                 self.forget_value_facts_about(name.as_ref());
             }
         }
+        self.show_hidden_parameters_again(depth);
         self.borrow.moved_vars.pop();
         self.borrow.mutable_vars.pop();
         self.borrow.bound_behind_ref.pop();
@@ -1315,6 +1316,7 @@ impl<'a> TypeChecker<'a> {
 
     pub fn insert(&mut self, name: String, ty: Type) {
         self.refuse_a_variable_with_an_extent_name(&name);
+        self.rename_a_hidden_parameter(&name);
         // A new variable of this name: a move of the old one, or of its fields, says nothing
         // about it.
         if let Some(moved) = self.borrow.moved_vars.last_mut() {
@@ -1848,7 +1850,7 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn extent_of(ty: &Type) -> Option<&str> {
         match ty {
             Type::Generic(name, _) => Some(name.as_ref()),
-            Type::Const(expr) => match expr.as_ref() {
+            Type::Const(expr) => match &**expr {
                 Expr::Number(n) => Some(n.value.as_ref()),
                 Expr::Identifier(id) => Some(id.name.as_ref()),
                 _ => None,
@@ -2471,6 +2473,7 @@ impl<'a> TypeChecker<'a> {
             .cloned()
             .collect();
         let prev_ensures = std::mem::replace(&mut self.consteval.current_ensures, proved);
+        let prev_hidden_parameters = std::mem::take(&mut self.consteval.hidden_parameters);
         let prev_ret_ty = self.current_return_type.clone();
         let prev_fn = std::mem::replace(&mut self.current_function, func.name.as_ref().to_string());
         let prev_package = std::mem::replace(&mut self.current_package, func.package.clone());
@@ -2612,6 +2615,7 @@ impl<'a> TypeChecker<'a> {
             self.consteval.constraints.push(req.clone());
         }
         self.start_pointer_facts(func);
+        self.give_consts_their_values_in_the_contracts(&func.params);
 
         // Pre-scan: gather the value contracts the consumer's asserts impose, so a
         // transfer seam (checked before the consumer's spawn body) can consult them.
@@ -2660,12 +2664,9 @@ impl<'a> TypeChecker<'a> {
         // without one is checked here, from what is known at the end.
         if !exits && !self.speculating {
             self.prove_pointer_ensures(None, func.span, "at the end of the body");
-            for ens in func
-                .ensures
-                .iter()
-                .filter(|e| crate::hir::check::atomic_contracts::is_prover_clause(e))
-            {
-                if !self.prove_expr(ens) {
+            // The `ensures` as each `return` reads them.
+            for ens in self.consteval.current_ensures.clone() {
+                if !self.prove_expr(&ens) {
                     self.errors.error_with_code(
                         crate::diagnostic::DiagnosticCode::E8001,
                         format!(
@@ -2678,6 +2679,8 @@ impl<'a> TypeChecker<'a> {
             }
         }
         self.consteval.current_ensures = prev_ensures;
+        // The end of the function's scope below must not put back its own `ensures`.
+        self.consteval.hidden_parameters.clear();
 
         // W1009: Unused function parameters. A parameter that only a contract names is used:
         // the contract is about it.
@@ -2778,6 +2781,7 @@ impl<'a> TypeChecker<'a> {
 
         self.pop_scope();
         assert_eq!(self.scopes.len(), 1, "a function body left a scope open");
+        self.consteval.hidden_parameters = prev_hidden_parameters;
         self.scopes.extend(outer_scopes);
         self.borrow.moved_vars.extend(outer_moved);
         self.borrow.mutable_vars.extend(outer_mutable);
@@ -2864,7 +2868,7 @@ impl<'a> TypeChecker<'a> {
         let mut expr_parser = crate::parser::Parser::new(&tokens, s);
         if let Ok(expr) = expr_parser.parse_as_expr() {
             if expr_parser.check(&crate::lexer::TokenType::Eof) {
-                return Type::Const(Box::new(expr));
+                return Type::Const(crate::syntax::ConstArg::new(expr));
             }
         }
 

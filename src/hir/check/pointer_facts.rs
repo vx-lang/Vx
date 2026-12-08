@@ -57,6 +57,10 @@ struct Range {
     /// touches it grows it in place. The other facts stay, so that the end of an `if` keeps them
     /// when the other branch has them.
     merged: bool,
+    /// Whether the program can write the memory. Only a `valid` clause about a `*mut` pointer
+    /// reads it. A string literal is in read-only memory. A clause about a `*const` pointer and a
+    /// pointer made from `&x` do not give the right to write.
+    writable: bool,
 }
 
 /// The `len` elements from `lo` at each of two bases share no byte.
@@ -119,6 +123,8 @@ pub(crate) struct PointerFunction {
     params_changed: std::collections::HashSet<String>,
     /// The local variables that can be owners (see `PointerFacts::owners`).
     owner_candidates: std::collections::HashSet<String>,
+    /// The type of each parameter, and of `return`, as a pointer clause names them.
+    types: Params,
 }
 
 /// A pointer value: a base, and an offset in elements that is the exact sum of its terms.
@@ -139,9 +145,9 @@ pub(crate) struct PointerFacts {
     ranges: Vec<Range>,
     aparts: Vec<Apart>,
     ended: Vec<Ended>,
-    /// The value of each call result that a pointer `ensures` is about, by the line and the
-    /// column of the call.
-    results: HashMap<(usize, usize), PointerValue>,
+    /// The value of each call result that a pointer `ensures` is about, with its element type, by
+    /// the line and the column of the call.
+    results: HashMap<(usize, usize), (PointerValue, Option<Type>)>,
     /// The tasks that a `spawn` started and that no `join()` or end of a `tasks` block ended
     /// yet, by an id and the name of the handle. While one runs, it can free memory, so no fact
     /// about other memory starts.
@@ -296,8 +302,34 @@ fn plain_name(name: &str) -> &str {
     name.rsplit("::").next().unwrap_or(name)
 }
 
+/// The element type of the pointer type `ty`.
+fn element_of(ty: &Type) -> Option<Type> {
+    match ty {
+        Type::Pointer(t, ..) => Some((**t).clone()),
+        _ => None,
+    }
+}
+
+/// The element type of the parameter type `ty`, when it is a pointer with no type parameter. A
+/// type parameter takes the element type of the argument, so the argument keeps its facts.
+fn concrete_element_of(ty: &Type) -> Option<Type> {
+    element_of(ty).filter(|t| !t.has_generic_params())
+}
+
 /// The parameters of a function, with their types.
 type Params = Vec<(crate::symbol::Symbol, Type)>;
+
+/// Whether a `valid` clause about a pointer of the type `ty` says that the program can write the
+/// memory: the pointer is a `*mut`.
+fn writes_through(ty: &Type) -> bool {
+    matches!(ty, Type::Pointer(_, _, true))
+}
+
+/// Whether the clause pointer `p`, a parameter or `return`, is a `*mut` in `params`.
+fn names_a_mut_pointer(params: &Params, p: &Expr) -> bool {
+    matches!(p, Expr::Identifier(id)
+        if params.iter().any(|(n, t)| *n == id.name && writes_through(t)))
+}
 
 /// A `let` of a loop body: its name, its written type and its value.
 type BodyLet = (String, Option<Type>, Expr);
@@ -564,7 +596,7 @@ impl<'a> TypeChecker<'a> {
         self.pointer_fact_ids
     }
 
-    fn add_range(&mut self, kind: Kind, base: usize, lo: Vec<Expr>, hi: Vec<Expr>) {
+    fn add_range(&mut self, kind: Kind, base: usize, lo: Vec<Expr>, hi: Vec<Expr>, writable: bool) {
         if kind == Kind::Init && self.merge_init(base, &lo, &hi) {
             return;
         }
@@ -577,6 +609,7 @@ impl<'a> TypeChecker<'a> {
             lo,
             hi,
             merged: false,
+            writable,
         });
     }
 
@@ -646,6 +679,12 @@ impl<'a> TypeChecker<'a> {
             scope: self.scopes.len() - 1,
             params_changed: crate::hir::check::raw::names_a_body_writes(&func.body),
             owner_candidates: owner_candidates(&func.body, &func.params),
+            types: func
+                .params
+                .iter()
+                .cloned()
+                .chain([("return".into(), func.return_type.clone())])
+                .collect(),
         };
         for (name, ty) in &func.params {
             if matches!(ty, Type::Pointer(..)) {
@@ -679,7 +718,8 @@ impl<'a> TypeChecker<'a> {
                     } else {
                         Kind::Init
                     };
-                    self.add_range(kind, bases[0], Vec::new(), vec![len.clone()]);
+                    let writable = names_a_mut_pointer(&func.params, pointers[0]);
+                    self.add_range(kind, bases[0], Vec::new(), vec![len.clone()], writable);
                     if kind == Kind::Valid && crate::hir::prover::is_modelled(len) {
                         self.consteval
                             .constraints
@@ -719,7 +759,9 @@ impl<'a> TypeChecker<'a> {
                     .results
                     .contains_key(&(fc.span.line, fc.span.column)) =>
             {
-                self.pointer_facts.results[&(fc.span.line, fc.span.column)].clone()
+                self.pointer_facts.results[&(fc.span.line, fc.span.column)]
+                    .0
+                    .clone()
             }
             Expr::Identifier(id) => {
                 if let Some(v) = self.pointer_facts.entries.get(id.name.as_ref()) {
@@ -755,9 +797,9 @@ impl<'a> TypeChecker<'a> {
                 });
                 v
             }
-            // A string literal of `n` bytes is `n` bytes and a NUL, in memory that lives as long
-            // as the program: `Valid` and `Init` for its `n` bytes. The NUL is left out, so a
-            // length that counts it is an error, and the NUL cannot reach a `String` by mistake.
+            // A string literal of `n` bytes is `n` bytes and a NUL, in read-only memory that lives
+            // as long as the program: `Valid` and `Init` for its `n` bytes. The NUL is left out, so
+            // a length that counts it is an error, and the NUL cannot reach a `String` by mistake.
             Expr::StringLiteral(l) => {
                 let base = self.new_base(Memory::Static);
                 let len = Expr::Number(NumberExpr::new(
@@ -765,8 +807,8 @@ impl<'a> TypeChecker<'a> {
                     None,
                     Span::default(),
                 ));
-                self.add_range(Kind::Valid, base, Vec::new(), vec![len.clone()]);
-                self.add_range(Kind::Init, base, Vec::new(), vec![len]);
+                self.add_range(Kind::Valid, base, Vec::new(), vec![len.clone()], false);
+                self.add_range(Kind::Init, base, Vec::new(), vec![len], false);
                 PointerValue {
                     base,
                     offset: Vec::new(),
@@ -776,25 +818,72 @@ impl<'a> TypeChecker<'a> {
             // pointers to integers of the same width: the count of elements stays the same.
             Expr::AsCast(c) => match (&c.source_ty, &c.target_ty) {
                 (Some(Type::Pointer(from, ..)), Type::Pointer(to, ..))
-                    if from == to
-                        || matches!(
-                            (from.as_ref(), to.as_ref()),
-                            (Type::Scalar(a), Type::Scalar(b)) if a.is_int_of_the_same_width(b)
-                        ) =>
+                    if self.same_elements(from, to) =>
                 {
                     self.pointer_value(&c.expr, pointee)
                 }
                 _ => fresh(self),
             },
-            Expr::Borrow(b) => self.pointer_to_a_local(&b.expr, pointee),
+            Expr::Borrow(b) => self.pointer_to_a_local(&b.expr, pointee, b.is_mut),
             _ => fresh(self),
         }
     }
 
-    /// A pointer made from `&place`. When `place` is a local variable or a field of one, the
-    /// pointer points at its storage, which holds one value of the type: `Valid(b, 0, 1)` and
-    /// `Init(b, 0, 1)`.
-    fn pointer_to_a_local(&mut self, place: &Expr, pointee: Option<&Type>) -> PointerValue {
+    /// Whether a pointer to `from` and a pointer to `to` count the same elements: the two types
+    /// are the same, or they are integers of the same width.
+    fn same_elements(&self, from: &Type, to: &Type) -> bool {
+        from == to
+            || (self.is_assignable(to, from) && self.is_assignable(from, to))
+            || matches!((from, to), (Type::Scalar(a), Type::Scalar(b)) if a.is_int_of_the_same_width(b))
+    }
+
+    /// The element type of the pointer `e`, for each value that `pointer_value` can keep.
+    fn element_type_of(&self, e: &Expr) -> Option<Type> {
+        match e {
+            Expr::FunctionCall(fc) => {
+                let at = (fc.span.line, fc.span.column);
+                match self.pointer_facts.results.get(&at) {
+                    Some((_, ty)) => ty.clone(),
+                    None if ADDRESS_FUNCTIONS.contains(&plain_name(fc.name.as_ref())) => {
+                        self.element_type_of(fc.args.first()?)
+                    }
+                    None => None,
+                }
+            }
+            Expr::Identifier(id) => element_of(&self.lookup(id.name.as_ref())?.0),
+            Expr::StringLiteral(_) => Some(Type::Scalar(ElementType::I8)),
+            Expr::AsCast(c) => element_of(&c.target_ty),
+            _ => None,
+        }
+    }
+
+    /// The value `v` of the pointer `e`, where the program uses `e` as a pointer to `to` with no
+    /// cast, as in `let f : *mut f32 = raw;`. When the element type changes, the facts would count
+    /// other elements. So the value gets a new base with no facts, in the same memory.
+    fn as_pointer_to(&mut self, e: &Expr, v: PointerValue, to: Option<&Type>) -> PointerValue {
+        let changes = match (self.element_type_of(e), to) {
+            (Some(from), Some(to)) => !self.same_elements(&from, to),
+            _ => false,
+        };
+        if !changes {
+            return v;
+        }
+        let memory = self.pointer_facts.memory.get(&v.base).cloned();
+        PointerValue {
+            base: self.new_base_in(memory.unwrap_or_else(|| vec![Memory::Other])),
+            offset: Vec::new(),
+        }
+    }
+
+    /// A pointer made from `&place`, or from `&mut place` for `is_mut`. When `place` is a local
+    /// variable or a field of one, the pointer points at its storage, which holds one value of the
+    /// type: `Valid(b, 0, 1)` and `Init(b, 0, 1)`. Only `&mut` gives the right to write it.
+    fn pointer_to_a_local(
+        &mut self,
+        place: &Expr,
+        pointee: Option<&Type>,
+        is_mut: bool,
+    ) -> PointerValue {
         fn root(e: &Expr) -> Option<&str> {
             match e {
                 Expr::Identifier(id) => Some(id.name.as_ref()),
@@ -822,8 +911,8 @@ impl<'a> TypeChecker<'a> {
             drops,
         };
         let base = self.new_base(memory);
-        self.add_range(Kind::Valid, base, Vec::new(), vec![one()]);
-        self.add_range(Kind::Init, base, Vec::new(), vec![one()]);
+        self.add_range(Kind::Valid, base, Vec::new(), vec![one()], is_mut);
+        self.add_range(Kind::Init, base, Vec::new(), vec![one()], is_mut);
         PointerValue {
             base,
             offset: Vec::new(),
@@ -897,7 +986,10 @@ impl<'a> TypeChecker<'a> {
     /// the facts about `name` are dropped, because `init` can use the old value.
     pub(crate) fn pointer_value_for(&mut self, name: &str, init: &Expr) -> Option<PointerValue> {
         match self.lookup(name).map(|(t, _)| t.clone()) {
-            Some(Type::Pointer(pointee, ..)) => Some(self.pointer_value(init, Some(&pointee))),
+            Some(Type::Pointer(pointee, ..)) => {
+                let v = self.pointer_value(init, Some(&pointee));
+                Some(self.as_pointer_to(init, v, Some(&pointee)))
+            }
             _ => None,
         }
     }
@@ -1037,7 +1129,11 @@ impl<'a> TypeChecker<'a> {
         }
         let returned = match value {
             Some(v) if matches!(self.check_expr_type_probe(v), Type::Pointer(..)) => {
-                Some(self.pointer_value(v, None))
+                let value = self.pointer_value(v, None);
+                let types = &self.pointer_function.types;
+                let to = types.iter().find(|(n, _)| n.as_ref() == "return");
+                let to = to.and_then(|(_, t)| element_of(t));
+                Some(self.as_pointer_to(v, value, to.as_ref()))
             }
             _ => None,
         };
@@ -1053,6 +1149,7 @@ impl<'a> TypeChecker<'a> {
         let PointerFunction {
             name: shown,
             ensures,
+            types,
             ..
         } = self.pointer_function.clone();
         for clause in &ensures {
@@ -1071,8 +1168,9 @@ impl<'a> TypeChecker<'a> {
             } else {
                 crate::hir::prover::substitute_names(len, &names)
             };
+            let writable = names_a_mut_pointer(&types, pointers[0]);
             let proved = values.as_ref().is_some_and(|v| {
-                let goal = self.pointer_goal(function, v, &m, None);
+                let goal = self.pointer_goal(function, v, &m, None, writable);
                 self.prove_exact(&goal)
             });
             if proved {
@@ -1080,7 +1178,10 @@ impl<'a> TypeChecker<'a> {
             }
             let ended = values
                 .as_ref()
-                .and_then(|v| self.ended_fact_that_proves(function, v, &m));
+                .and_then(|v| self.ended_fact_that_proves(function, v, &m, writable));
+            let read_only = values
+                .as_ref()
+                .and_then(|v| self.read_only_note(function, v, &m, writable));
             let error = self.errors.error_with_code(
                 crate::diagnostic::DiagnosticCode::E8012,
                 format!(
@@ -1095,6 +1196,7 @@ impl<'a> TypeChecker<'a> {
                     span: Some(crate::diagnostic::SourceSpan::from_ast_span(&at)),
                 });
             }
+            error.notes.extend(read_only);
         }
         self.pointer_facts = saved;
     }
@@ -1139,9 +1241,13 @@ impl<'a> TypeChecker<'a> {
             }
             return;
         };
-        for p in &pointers {
+        let mut writable = false;
+        for (i, p) in pointers.iter().enumerate() {
             let mut arg = (*p).clone();
             let ty = self.check_expr_type_flag(&mut arg, false);
+            if i == 0 {
+                writable = writes_through(&ty);
+            }
             if !matches!(ty, Type::Pointer(..) | Type::Unknown) {
                 self.errors.error_with_code(
                     crate::diagnostic::DiagnosticCode::E8011,
@@ -1163,7 +1269,7 @@ impl<'a> TypeChecker<'a> {
             .iter()
             .map(|p| self.pointer_value(p, None))
             .collect();
-        self.add_pointer_fact(function, &values, len.clone());
+        self.add_pointer_fact(function, &values, len.clone(), writable);
     }
 
     /// The `spawn` at `at` started a task. Its handle has no name yet.
@@ -1262,7 +1368,7 @@ impl<'a> TypeChecker<'a> {
         lo.extend(index.cloned());
         let mut hi = lo.clone();
         hi.push(one());
-        self.add_range(Kind::Init, value.base, lo, hi);
+        self.add_range(Kind::Init, value.base, lo, hi, false);
     }
 
     /// At the start of a loop: a fact holds in the body only when no pass ends it, so an event
@@ -1414,7 +1520,8 @@ impl<'a> TypeChecker<'a> {
                 .iter()
                 .map(|p| self.pointer_value(p, None))
                 .collect();
-            self.add_pointer_fact(function, &values, len.clone());
+            let writable = writes_through(&self.check_expr_type_probe(pointers[0]));
+            self.add_pointer_fact(function, &values, len.clone(), writable);
         }
         pass_bases
     }
@@ -1430,11 +1537,12 @@ impl<'a> TypeChecker<'a> {
             .iter()
             .map(|p| self.pointer_value(p, None))
             .collect();
-        let goal = self.pointer_goal(function, &values, len, None);
+        let writable = writes_through(&self.check_expr_type_probe(pointers[0]));
+        let goal = self.pointer_goal(function, &values, len, None, writable);
         if self.prove_exact(&goal) {
             return Ok(());
         }
-        Err(self.ended_fact_that_proves(function, &values, len))
+        Err(self.ended_fact_that_proves(function, &values, len, writable))
     }
 
     /// At the end of a pass or at a `continue`: whether the pointer clause `clause` holds for the
@@ -2083,7 +2191,7 @@ impl<'a> TypeChecker<'a> {
         let every: Vec<&Expr> = callee.into_iter().chain(args).collect();
         self.owners_at_a_call(&every, result);
         if !self.speculating && !local_call && matches!(expr, Expr::FunctionCall(_)) {
-            self.add_facts_of_ensures(name, args, at);
+            self.add_facts_of_ensures(name, args, at, result);
         }
     }
 
@@ -2123,8 +2231,8 @@ impl<'a> TypeChecker<'a> {
 
     /// After the events of the call at `at` to `name`: the facts of its pointer `ensures`. In
     /// each clause, each parameter stands for its argument, and `return` for the result. The
-    /// result gets a new base.
-    fn add_facts_of_ensures(&mut self, name: &str, args: &[Expr], at: Span) {
+    /// result, of the type `result`, gets a new base.
+    fn add_facts_of_ensures(&mut self, name: &str, args: &[Expr], at: Span, result: &Type) {
         let Some((params, clauses)) = self.pointer_ensures_of(name) else {
             return;
         };
@@ -2150,15 +2258,15 @@ impl<'a> TypeChecker<'a> {
         let about_the_result = clauses
             .iter()
             .any(|c| read_clause(c).is_some_and(|(_, pointers, _)| pointers.iter().any(is_return)));
-        let result = if about_the_result {
+        let value = if about_the_result {
             self.call_result_value(args)
         } else {
             None
         };
-        if let Some(v) = &result {
+        if let Some(v) = &value {
             self.pointer_facts
                 .results
-                .insert((at.line, at.column), v.clone());
+                .insert((at.line, at.column), (v.clone(), element_of(result)));
         }
         for clause in &clauses {
             let Some((function, pointers, len)) = read_clause(clause) else {
@@ -2167,11 +2275,13 @@ impl<'a> TypeChecker<'a> {
             let values: Option<Vec<PointerValue>> = pointers
                 .iter()
                 .map(|p| match p {
-                    Expr::Identifier(id) if id.name.as_ref() == "return" => result.clone(),
+                    Expr::Identifier(id) if id.name.as_ref() == "return" => value.clone(),
                     Expr::Identifier(id) => {
                         let i = params.iter().position(|(n, _)| n == &id.name)?;
                         let arg = args.get(i)?.clone();
-                        Some(self.pointer_value(&arg, None))
+                        let v = self.pointer_value(&arg, None);
+                        let to = concrete_element_of(&params[i].1);
+                        Some(self.as_pointer_to(&arg, v, to.as_ref()))
                     }
                     _ => None,
                 })
@@ -2180,12 +2290,23 @@ impl<'a> TypeChecker<'a> {
                 continue;
             };
             let n = crate::hir::prover::substitute_names(len, &names);
-            self.add_pointer_fact(function, &values, n);
+            let writable = match pointers[0] {
+                Expr::Identifier(id) if id.name.as_ref() == "return" => writes_through(result),
+                p => names_a_mut_pointer(&params, p),
+            };
+            self.add_pointer_fact(function, &values, n, writable);
         }
     }
 
     /// The fact `function(values, n)`, such as `valid(p, n)`, from an `ensures` or an `assume`.
-    fn add_pointer_fact(&mut self, function: &str, values: &[PointerValue], n: Expr) {
+    /// `writable` says whether the program can write the memory.
+    fn add_pointer_fact(
+        &mut self,
+        function: &str,
+        values: &[PointerValue],
+        n: Expr,
+        writable: bool,
+    ) {
         if function == "overlaps" {
             self.pointer_fact_ids += 1;
             let id = self.pointer_fact_ids;
@@ -2231,6 +2352,7 @@ impl<'a> TypeChecker<'a> {
                 lo,
                 hi,
                 merged: false,
+                writable,
             };
             let why = "the `spawn`, whose task can free memory until its `join()`".to_string();
             self.pointer_facts.ended.push(Ended {
@@ -2240,7 +2362,7 @@ impl<'a> TypeChecker<'a> {
             });
             return;
         }
-        self.add_range(kind, v.base, lo, hi);
+        self.add_range(kind, v.base, lo, hi, writable);
     }
 
     /// A new base for the result of a call with the arguments `args`. Its memory is other memory
@@ -2412,10 +2534,10 @@ impl<'a> TypeChecker<'a> {
             names.insert(param.clone(), value);
         }
         let arg_of = |p: &Expr| match p {
-            Expr::Identifier(id) => params
-                .iter()
-                .position(|(n, _)| n == &id.name)
-                .and_then(|i| args.get(i)),
+            Expr::Identifier(id) => {
+                let i = params.iter().position(|(n, _)| n == &id.name)?;
+                Some((args.get(i)?, &params[i].1))
+            }
             _ => None,
         };
         for clause in &clauses {
@@ -2424,13 +2546,18 @@ impl<'a> TypeChecker<'a> {
             };
             let Some(values): Option<Vec<PointerValue>> = pointers
                 .iter()
-                .map(|p| arg_of(p).map(|a| self.pointer_value(a, None)))
+                .map(|p| {
+                    let (a, param) = arg_of(p)?;
+                    let v = self.pointer_value(a, None);
+                    Some(self.as_pointer_to(a, v, concrete_element_of(param).as_ref()))
+                })
                 .collect()
             else {
                 continue;
             };
             let m = crate::hir::prover::substitute_names(len, &names);
-            let goal = self.pointer_goal(function, &values, &m, None);
+            let writable = names_a_mut_pointer(&params, pointers[0]);
+            let goal = self.pointer_goal(function, &values, &m, None, writable);
             if self.prove_exact(&goal) {
                 continue;
             }
@@ -2444,11 +2571,12 @@ impl<'a> TypeChecker<'a> {
                 any_trusted = true;
                 continue;
             }
-            let ended = self.ended_fact_that_proves(function, &values, &m);
+            let ended = self.ended_fact_that_proves(function, &values, &m, writable);
             let lost = match ended {
                 Some(_) => None,
                 None => self.note_of_a_lost_invariant(|c| c.prove_exact(&goal)),
             };
+            let read_only = self.read_only_note(function, &values, &m, writable);
             let error = self.errors.error_with_code(
                 crate::diagnostic::DiagnosticCode::E8006,
                 format!(
@@ -2466,6 +2594,7 @@ impl<'a> TypeChecker<'a> {
                 });
             }
             error.notes.extend(lost);
+            error.notes.extend(read_only);
         }
         any_trusted
     }
@@ -2476,6 +2605,7 @@ impl<'a> TypeChecker<'a> {
         function: &str,
         values: &[PointerValue],
         m: &Expr,
+        writable: bool,
     ) -> Option<(Span, String)> {
         let ended: Vec<Ended> = self
             .pointer_facts
@@ -2485,11 +2615,33 @@ impl<'a> TypeChecker<'a> {
             .cloned()
             .collect();
         ended.into_iter().rev().find_map(|e| {
-            let goal = self.pointer_goal(function, values, m, Some(&e.range));
+            let goal = self.pointer_goal(function, values, m, Some(&e.range), writable);
             // The fact held, so its range was not negative. A change at its event can hide that.
             let negative = le(sum(&e.range.hi, &[&one()]), sum(&e.range.lo, &[]));
             self.prove_exact(&Exact::Or(vec![negative, goal]))
                 .then_some((e.at, e.why))
+        })
+    }
+
+    /// For an error about `valid` of a `*mut` pointer (`writable`): a note when the facts prove
+    /// the clause only for a read.
+    fn read_only_note(
+        &mut self,
+        function: &str,
+        values: &[PointerValue],
+        m: &Expr,
+        writable: bool,
+    ) -> Option<crate::diagnostic::Note> {
+        if function != "valid" || !writable {
+            return None;
+        }
+        let goal = self.pointer_goal(function, values, m, None, false);
+        self.prove_exact(&goal).then(|| crate::diagnostic::Note {
+            message: "the compiler knows only that the program can read this memory, as for a \
+                      string literal or `&x`. `valid` for a `*mut` pointer needs memory that the \
+                      program can write"
+                .into(),
+            span: None,
         })
     }
 
@@ -2583,6 +2735,7 @@ impl<'a> TypeChecker<'a> {
                 lo: new_lo,
                 hi: new_hi,
                 merged: true,
+                writable: false,
             };
             let ranges = &mut self.pointer_facts.ranges;
             match ranges.iter_mut().find(|f| f.id == r.id && f.merged) {
@@ -2595,13 +2748,15 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// The goal that proves `valid`, `initialized` or `!overlaps` for the pointer values
-    /// `values` and the length `m`, from one fact or two. `extra` is one more range to use.
+    /// `values` and the length `m`, from one fact or two. `extra` is one more range to use. With
+    /// `writable`, `valid` uses only facts about memory that the program can write.
     fn pointer_goal(
         &self,
         function: &str,
         values: &[PointerValue],
         m: &Expr,
         extra: Option<&Range>,
+        writable: bool,
     ) -> Exact {
         let facts = &self.pointer_facts;
         let ranges = || facts.ranges.iter().chain(extra);
@@ -2621,6 +2776,7 @@ impl<'a> TypeChecker<'a> {
                 let v = &values[0];
                 let mine: Vec<&Range> = ranges()
                     .filter(|r| r.kind == kind && r.base == v.base)
+                    .filter(|r| kind == Kind::Init || !writable || r.writable)
                     .collect();
                 let mut goals: Vec<Exact> = mine.iter().map(|r| within(r, v)).collect();
                 // Two facts: the first holds the start, and the second the end. `Init` ranges

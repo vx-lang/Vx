@@ -745,7 +745,9 @@ mod tests {
             }
             "constant_source" | "tensor_source" | "device_source" => {
                 let ty = |column| match difference {
-                    "constant_source" => Type::Const(Box::new(source_number(column))),
+                    "constant_source" => {
+                        Type::Const(crate::syntax::ConstArg::new(source_number(column)))
+                    }
                     "tensor_source" => Type::Tensor(
                         ElementType::F32,
                         vec![Dim::Static(source_number(column))],
@@ -901,14 +903,14 @@ mod tests {
                 let ty = if difference == "unknown_type" {
                     Type::Unknown
                 } else {
-                    Type::Const(Box::new(crate::syntax::Expr::FunctionCall(
-                        crate::syntax::FunctionCallExpr::new(
+                    Type::Const(crate::syntax::ConstArg::new(
+                        crate::syntax::Expr::FunctionCall(crate::syntax::FunctionCallExpr::new(
                             "calculate".into(),
                             None,
                             vec![],
                             Default::default(),
-                        ),
-                    )))
+                        )),
+                    ))
                 };
                 first.variant_payloads[0][0].ty = ty.clone();
                 second.variant_payloads[0][0].ty = ty;

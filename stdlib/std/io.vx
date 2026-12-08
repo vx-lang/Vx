@@ -182,7 +182,7 @@ impl Stdin {
     let mut count : u64 = 0;
     let status = unsafe {
       vx_stdin_read_some(add_mut(buffer.as_mut_ptr(), len as usize), max as u64,
-      (&mut count) as *mut u64)
+        (&mut count) as *mut u64)
     };
     if status != 0 {
       return Result<u64, StdioError>::Err(stdio_error(status));
