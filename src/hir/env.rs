@@ -1126,9 +1126,10 @@ impl<'a> TypeChecker<'a> {
         let mut declared_here = std::collections::HashSet::new();
         if let Some(vars) = self.scopes.pop() {
             self.pointer_facts_end_scope(&vars);
-            // After the scope, the name is an outer variable, or no variable.
-            for name in vars.keys() {
-                self.forget_value_facts_about(name.as_ref());
+            // After the scope, the name is an outer variable, or no variable. One pass over the
+            // facts ends the facts about every variable of the scope.
+            if !vars.is_empty() {
+                self.forget_value_facts(|fact| fact.mentions_any(|n| vars.contains_key(n)));
             }
             declared_here = vars.into_keys().collect();
         }
@@ -2537,7 +2538,7 @@ impl<'a> TypeChecker<'a> {
             .iter()
             .filter(|e| crate::hir::check::atomic_contracts::is_prover_clause(e))
         {
-            self.consteval.constraints.push(req.clone());
+            self.consteval.add_fact(req.clone());
         }
         self.start_pointer_facts(func);
         self.give_consts_their_values_in_the_contracts(&func.params);
