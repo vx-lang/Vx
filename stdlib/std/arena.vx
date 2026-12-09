@@ -155,7 +155,7 @@ fn ref_arena_next_chunk<T>(s : *mut RefArenaState<T>) -> void {
   unsafe {
     let k = (*s).chunk + 1;
     if k == (*s).chunks.len() {
-      let fresh : *mut T = vec_alloc(sizeof<T>(), ref_arena_chunk_len(k));
+      let fresh : *mut T = vec_alloc(sizeof<T>(), ref_arena_chunk_len(k), heap_align<T>());
       (*s).chunks.push(fresh);
     }
     let c : *mut T = (*s).chunks.get(k);
@@ -217,7 +217,7 @@ impl<T> Drop for RefArena<T> {
       if sizeof<T>() > 0 {
         for k in 0..(*s).chunks.len() {
           let c : *mut i8 = (*s).chunks.get(k);
-          dealloc(c, vec_align());
+          dealloc(c, heap_align<T>());
         }
       }
       let state : RefArenaState<T> = read(s as *const RefArenaState<T>);

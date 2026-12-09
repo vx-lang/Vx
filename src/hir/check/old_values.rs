@@ -33,15 +33,60 @@ impl Place {
     }
 }
 
+#[derive(Clone)]
 struct OldValue {
     ty: ElementType,
     place: Expr,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct OldValues(Vec<OldValue>);
 
+/// The saved state of [`OldValues`]: a length `base`, and for a snapshot after the first check
+/// of a loop body, the entries that check added past `base`.
+#[derive(Clone)]
+pub(crate) struct OldValuesSnapshot {
+    base: usize,
+    added: Vec<OldValue>,
+}
+
 impl OldValues {
+    pub(crate) fn snapshot(&self, before: Option<&OldValuesSnapshot>) -> OldValuesSnapshot {
+        match before {
+            None => OldValuesSnapshot {
+                base: self.0.len(),
+                added: Vec::new(),
+            },
+            Some(before) => {
+                assert!(
+                    before.added.is_empty(),
+                    "a before-loop old-values snapshot must not hold added entries"
+                );
+                assert!(
+                    self.0.len() >= before.base,
+                    "old_values shrank from {} to {} during a loop check",
+                    before.base,
+                    self.0.len()
+                );
+                OldValuesSnapshot {
+                    base: before.base,
+                    added: self.0[before.base..].to_vec(),
+                }
+            }
+        }
+    }
+
+    pub(crate) fn restore(&mut self, snapshot: OldValuesSnapshot) {
+        assert!(
+            self.0.len() >= snapshot.base,
+            "old_values shrank from {} to {} before restore",
+            snapshot.base,
+            self.0.len()
+        );
+        self.0.truncate(snapshot.base);
+        self.0.extend(snapshot.added);
+    }
+
     pub(crate) fn new_name(&mut self, ty: &ElementType, place: &Expr) -> Expr {
         let old = Expr::Identifier(IdentifierExpr {
             name: format!("$old_{}", self.0.len()).into(),
@@ -86,5 +131,131 @@ impl OldValues {
 
     pub(crate) fn place_of(&self, name: &str) -> &Expr {
         &self.0[Self::index_of(name).expect("old value name")].place
+    }
+}
+
+/// A parameter that a new variable hides, and what the end of the scope of that variable puts
+/// back.
+#[derive(Clone)]
+pub(crate) struct HiddenParameter {
+    /// The scope depth of the new variable.
+    pub depth: usize,
+    /// The `ensures` before the new variable hid the parameter.
+    pub ensures: Vec<Expr>,
+    /// The new names that the facts give to places of the parameter, such as `x` or `c.n`.
+    pub new_names: Vec<(Place, Expr)>,
+}
+
+impl HiddenParameter {
+    /// `e` with the new name in place of each renamed place of the parameter. In `let x = x + 1`,
+    /// the `x` on the right is the parameter. The same holds in each field of a struct literal.
+    pub(crate) fn with_new_names(&self, e: &Expr) -> Expr {
+        if let Expr::StructInit(s) = e {
+            let mut s = s.clone();
+            for (_, value) in &mut s.fields {
+                *value = self.with_new_names(value);
+            }
+            return Expr::StructInit(s);
+        }
+        self.new_names
+            .iter()
+            .fold(e.clone(), |e, (place, new)| place.replace_in(&e, new))
+    }
+}
+
+impl crate::hir::TypeChecker<'_> {
+    /// Runs before a new variable hides the parameter `name`. An `ensures` that names the
+    /// parameter is still about the parameter, not about the new variable. So each integer place of the
+    /// parameter in it, such as `x` or `c.n`, gets a new name `$old_N`. A clause that names the
+    /// parameter in another way becomes `false`, which the prover cannot prove.
+    ///
+    /// A parameter without `mut` keeps its value while it is hidden. So its facts keep their
+    /// meaning under the new names, and the end of the scope of the new variable gives them the
+    /// old names again. The facts of a `mut` parameter end, as the facts of other variables do.
+    pub(crate) fn rename_a_hidden_parameter(&mut self, name: &str) {
+        let names_it = |e: &Expr| {
+            let mut found = false;
+            crate::syntax::visit_expr(e, &mut |e| {
+                found |= matches!(e, Expr::Identifier(id) if id.name.as_ref() == name);
+            });
+            found
+        };
+        if !self.borrow.current_params.contains_key(name)
+            || !self.consteval.current_ensures.iter().any(names_it)
+        {
+            return;
+        }
+        let before = self.consteval.current_ensures.clone();
+        let mut ensures = std::mem::take(&mut self.consteval.current_ensures);
+        let mut new_names: Vec<(Place, Expr)> = Vec::new();
+        for clause in &mut ensures {
+            let mut places = Vec::new();
+            crate::syntax::visit_expr(clause, &mut |e| {
+                if let Some(place) = Place::of(e).filter(|p| p.root.as_ref() == name) {
+                    places.push((place, e.clone()));
+                }
+            });
+            for (place, e) in places {
+                // The parameter is still visible here, so the probe gives its type.
+                let crate::syntax::Type::Scalar(int) = self.check_expr_type_probe(&e) else {
+                    continue;
+                };
+                if int.int_bits().is_none() || int == ElementType::Bool {
+                    continue;
+                }
+                let new = match new_names.iter().find(|(p, _)| *p == place) {
+                    Some((_, new)) => new.clone(),
+                    None => {
+                        let new = self.old_values.new_name(&int, &e);
+                        new_names.push((place.clone(), new.clone()));
+                        new
+                    }
+                };
+                *clause = place.replace_in(clause, &new);
+            }
+            if names_it(clause) {
+                *clause = Expr::Identifier(IdentifierExpr::new("false".into(), Span::default()));
+            }
+        }
+        self.consteval.current_ensures = ensures;
+        if self.is_mutable(name) {
+            new_names.clear();
+        }
+        let hidden = HiddenParameter {
+            depth: self.scopes.len(),
+            ensures: before,
+            new_names,
+        };
+        for fact in self.consteval.constraints.iter_mut() {
+            if super::raw::expr_mentions(fact, name) {
+                *fact = hidden.with_new_names(fact);
+            }
+        }
+        self.consteval.hidden_parameters.push(hidden);
+    }
+
+    /// At the end of a scope of depth `depth`: each parameter that a variable of the scope hid is
+    /// visible again, with its `ensures` and the old names in its facts.
+    pub(crate) fn show_hidden_parameters_again(&mut self, depth: usize) {
+        while let Some(hidden) = self
+            .consteval
+            .hidden_parameters
+            .pop_if(|h| h.depth >= depth)
+        {
+            self.consteval.current_ensures = hidden.ensures;
+            let mut old_names = HashMap::new();
+            for (_, new) in &hidden.new_names {
+                let Expr::Identifier(id) = new else {
+                    unreachable!("the new name of a place is a name");
+                };
+                let place = self.old_values.place_of(&id.name).clone();
+                old_names.insert(id.name.clone(), place);
+            }
+            for fact in self.consteval.constraints.iter_mut() {
+                if old_names.keys().any(|n| super::raw::expr_mentions(fact, n)) {
+                    *fact = substitute_names(fact, &old_names);
+                }
+            }
+        }
     }
 }

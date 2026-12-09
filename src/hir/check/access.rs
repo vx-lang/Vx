@@ -40,9 +40,11 @@ impl<'a> TypeChecker<'a> {
     /// no special case. Duplicating placed data is still an explicit `transfer`.
     pub(crate) fn is_copy(&mut self, ty: &Type) -> bool {
         // The built-in kinds that are `Copy` whatever impls exist, as in Rust: numbers and
-        // `bool`, shared references, raw pointers and functions.
+        // `bool`, vectors of them, shared references, raw pointers and functions.
         match ty {
-            Type::Scalar(e) if !matches!(e, ElementType::Generic(_)) => return true,
+            Type::Scalar(e) | Type::Simd(e, _) if !matches!(e, ElementType::Generic(_)) => {
+                return true
+            }
             Type::Borrow { is_mut: false, .. } | Type::Pointer(..) | Type::Function(..) => {
                 return true;
             }
@@ -133,23 +135,13 @@ impl<'a> TypeChecker<'a> {
                 return report(self, "has a value whose type differs from the declared one");
             }
             if !float_literal && !is_float {
-                if let Some((min, max)) =
-                    crate::hir::comptime_interpreter::ComptimeInterpreter::integer_range(&elem)
-                {
-                    match n.value.parse::<i128>() {
-                        Ok(v) => {
-                            let v = if negative { -v } else { v };
-                            if v < min || v > max {
-                                return report(
-                                    self,
-                                    "has a value that does not fit its declared type",
-                                );
-                            }
-                        }
-                        Err(_) => {
-                            return report(self, "has a value that does not fit its declared type");
-                        }
-                    }
+                let value = if negative {
+                    format!("-{}", n.value)
+                } else {
+                    n.value.to_string()
+                };
+                if elem.accepts_integer_literal(&value) == Some(false) {
+                    return report(self, "has a value that does not fit its declared type");
                 }
             }
             let value = if negative {
@@ -265,6 +257,32 @@ impl<'a> TypeChecker<'a> {
         }
         match self.const_value(&Self::typed_const_expr(decl), &mut vec![name.clone()])? {
             Value::Int(i) => Some(i),
+            _ => None,
+        }
+    }
+
+    /// The value of the module `const` `name`, an integer or a `bool`, as a literal of its type.
+    /// Unlike in `const_int`, a local variable with the name does not hide the `const`.
+    pub(crate) fn module_const_literal(&self, name: &crate::symbol::Symbol) -> Option<Expr> {
+        let decl = self.env.consts.get(name).copied()?;
+        let Type::Scalar(elem) = &decl.ty else {
+            return None;
+        };
+        if !matches!(crate::registry::ConstTable::from_decl(decl), Ok(None)) {
+            return None;
+        }
+        match self.const_value(&Self::typed_const_expr(decl), &mut vec![name.clone()])? {
+            Value::Int(i) if elem.int_bits().is_some() && *elem != ElementType::Bool => {
+                Some(Expr::Number(NumberExpr {
+                    value: i.to_string().into(),
+                    ty: Some(elem.clone()),
+                    span: Span::default(),
+                    written: None,
+                }))
+            }
+            Value::Bool(b) if *elem == ElementType::Bool => Some(Expr::Identifier(
+                IdentifierExpr::new(b.to_string().into(), Span::default()),
+            )),
             _ => None,
         }
     }
@@ -979,7 +997,7 @@ impl<'a> TypeChecker<'a> {
             Expr::MemberAccess(MemberAccessExpr {
                 base: obj,
                 member,
-                struct_name: struct_name_field,
+                struct_ty: struct_ty_field,
                 span: ma_span,
             }) => {
                 let ma_span = *ma_span;
@@ -1121,7 +1139,7 @@ impl<'a> TypeChecker<'a> {
                                     }
                                 }
                             }
-                            *struct_name_field = Some(base_ty.to_string().into());
+                            *struct_ty_field = Some(base_ty.clone());
                             for (f_name, f_type) in &fields {
                                 if f_name == member {
                                     return f_type.substitute(&mapping);
@@ -1135,7 +1153,7 @@ impl<'a> TypeChecker<'a> {
                 }
 
                 if let Some(decl) = struct_decl_opt {
-                    *struct_name_field = Some(base_ty.to_string().into());
+                    *struct_ty_field = Some(base_ty.clone());
                     for (f_name, f_type) in &decl.fields {
                         if f_name == member {
                             return f_type.substitute(&mapping);

@@ -6,7 +6,8 @@
 //
 //===----------------------------------------------------------------------===//
 // `index = f(..)` keeps the `ensures` bounds of `f`, as `let index = f(..)` does. The pointer
-// argument matters: the compiler cannot keep `index == f(p, k)` for a call that takes one.
+// argument matters: the compiler cannot keep `index == f(p, k)` for a call that takes one. A
+// field, as in `s.index = f(..)`, keeps the bounds too.
 //
 // RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error
 
@@ -52,11 +53,57 @@ requires k > 1 {
   return consume_index(k, index);
 }
 
+struct Slot {
+  index : i32,
+}
+
+fn a_field_keeps_the_bounds(p : *mut i32, k : i32) -> i32
+requires valid(p, 1)
+requires k > 0 {
+  let mut s = Slot {
+    index : 0
+  };
+  s.index = bounded_from_buffer(p as *const i32, k);
+  return consume_index(k, s.index);
+}
+
+fn the_bounds_of_a_field_survive_a_buffer_write(p : *mut i32, k : i32) -> i32
+requires valid(p, 1)
+requires k > 0 {
+  let mut s = Slot {
+    index : 0
+  };
+  s.index = bounded_from_buffer(p as *const i32, k);
+  write_buffer(p);
+  return consume_index(k, s.index);
+}
+
+fn change_other(limit : i32, other : &mut i32) -> i32
+requires limit > 0
+ensures return >= 0 && return < limit {
+  *other = 0;
+  return limit - 1;
+}
+
+// The call changes `other`, and the bound names only `limit`.
+fn a_field_and_a_call_that_changes_another_variable(k : i32) -> i32
+requires k > 1 {
+  let limit = k;
+  let mut other = 5;
+  let mut s = Slot {
+    index : 0
+  };
+  s.index = change_other(limit, &mut other);
+  return consume_index(limit, s.index);
+}
+
 fn main() -> i32 {
   let mut cell = 0;
   let p : *mut i32 = &mut cell;
   return assignment_keeps_the_bounds(p, 4) + bounds_survive_a_buffer_write(p, 4)
-  + argument_is_the_old_value(p, 4);
+  + argument_is_the_old_value(p, 4) + a_field_keeps_the_bounds(p, 4)
+  + the_bounds_of_a_field_survive_a_buffer_write(p, 4)
+  + a_field_and_a_call_that_changes_another_variable(4);
 }
 
 // CHECK: func.func @main

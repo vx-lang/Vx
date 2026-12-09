@@ -1,0 +1,189 @@
+//===- a_value_that_holds_no_reference_to_a_variable_lets_it_change.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Each function reads a number from a variable, and passes the number to a call or a `match`.
+// A number holds no reference. So the holder or the name that gets the value holds no borrow of
+// the variable, and the variable can change after that.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}5 6 3 0 0 0 5{{$}}
+import std::vec;
+
+struct Holder {
+  r : &i64,
+}
+
+struct Pair {
+  a : &i64,
+  n : i64,
+}
+
+struct Number {
+  n : i64,
+}
+
+enum Either {
+  Yes(&i64),
+  Num(i64)
+}
+
+impl Holder {
+  // Returns the reference that the holder has. It does not use `n`.
+  fn mine(self : &Holder, n : i64) -> &i64 {
+    return self.r;
+  }
+}
+
+fn keep(h : &mut Holder, x : &i64) -> void {
+  h.r = x;
+}
+
+fn keep_pair(h : &mut Holder, p : Pair) -> void {
+  h.r = p.a;
+}
+
+fn keep_either(h : &mut Holder, e : Either) -> void {
+  match e {
+    Either::Yes(x) => {
+      h.r = x;
+    }
+    Either::Num(n) => {}
+  }
+}
+
+fn first(a : &i64, n : i64) -> &i64 {
+  return a;
+}
+
+fn add_one(x : &mut Number) -> i64 {
+  x.n = x.n + 1i64;
+  return x.n;
+}
+
+fn either(c : bool, x : &i64) -> Either {
+  if c {
+    return Either::Yes(x);
+  }
+  return Either::Num(5i64);
+}
+
+fn one() -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(5i64);
+  return v;
+}
+
+// `x.n + 1i64` is a number, so the call stores no reference to `x.n`.
+fn a_number_computed_from_a_mut_parameter(x : &mut Number) -> i64 {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  keep(&mut h, first(&zero, x.n + 1i64));
+  x.n = 5i64;
+  return *h.r + x.n;
+}
+
+// `add_one(x)` returns a number, so the call stores no reference to `x.n`.
+fn a_number_that_a_function_returns(x : &mut Number) -> i64 {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  keep(&mut h, first(&zero, add_one(x)));
+  x.n = 6i64;
+  return *h.r + x.n;
+}
+
+// The argument `*v.get_ref(0)` is a number, so `k` holds no borrow of `v`.
+fn a_number_argument_of_a_method() -> i64 {
+  let mut v = one();
+  let three = 3i64;
+  let h = Holder {
+    r : &three
+  };
+  let k = h.mine(*v.get_ref(0));
+  v.push(6i64);
+  return *k;
+}
+
+// The field `n` gets the number `*r`. The field `a` does not point into `v`.
+fn a_number_in_a_struct_value() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let r = v.get_ref(0);
+  keep_pair(&mut h, Pair {
+    a : &zero,
+    n : *r
+  });
+  v.push(6i64);
+  return *h.r;
+}
+
+fn a_number_in_an_enum_value() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let r = v.get_ref(0);
+  keep_either(&mut h, Either::Num(*r));
+  v.push(6i64);
+  return *h.r;
+}
+
+fn a_number_argument_of_a_function() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let r = v.get_ref(0);
+  keep(&mut h, first(&zero, *r));
+  v.push(6i64);
+  return *h.r;
+}
+
+// `m` holds a borrow of `v`, but the name `n` is a number. So `v` can change in that arm.
+fn a_number_that_a_match_names() -> i64 {
+  let mut v = one();
+  let mut total = 0i64;
+  let m = either(false, v.get_ref(0));
+  match m {
+    Either::Num(n) => {
+      v.push(n);
+      total = total + n;
+    }
+    Either::Yes(r) => {
+      total = total + *r;
+    }
+  }
+  return total;
+}
+
+fn main() -> i32 {
+  let mut a = Number {
+    n : 1i64
+  };
+  print(a_number_computed_from_a_mut_parameter(&mut a));
+  print!(" ");
+  print(a_number_that_a_function_returns(&mut a));
+  print!(" ");
+  print(a_number_argument_of_a_method());
+  print!(" ");
+  print(a_number_in_a_struct_value());
+  print!(" ");
+  print(a_number_in_an_enum_value());
+  print!(" ");
+  print(a_number_argument_of_a_function());
+  print!(" ");
+  print(a_number_that_a_match_names());
+  return 0;
+}

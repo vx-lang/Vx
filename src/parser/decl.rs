@@ -354,6 +354,9 @@ impl<'a> Parser<'a> {
             }
         }
         let start = self.pos;
+        // The expansion id of `unsafe` or `fn`, so `--no-trusted-code` finds the file that
+        // wrote it.
+        let first = self.peek().expansion;
         let is_unsafe = self.match_token(&TokenType::Unsafe);
         self.consume(&TokenType::Fn, "Expected 'fn'")?;
 
@@ -362,7 +365,7 @@ impl<'a> Parser<'a> {
             line: name_token.line,
             column: name_token.column,
             length: name_token.length,
-            expansion: self.expansion(),
+            expansion: first,
         };
         let name = self.expect_identifier("Expected function name")?;
 
@@ -525,6 +528,8 @@ impl<'a> Parser<'a> {
         let mut offload = false;
         let mut levels: Option<Vec<crate::arch::Level>> = None;
         let mut count: Option<u64> = None;
+        let mut isa: Option<crate::symbol::Symbol> = None;
+        let mut features: Option<Vec<crate::symbol::Symbol>> = None;
 
         while !self.check(&TokenType::RightBrace) && !self.check(&TokenType::Eof) {
             // `transfer Memory::<From> -> Memory::<To> : <cost> [relaxed|sync]` -- a declared
@@ -694,6 +699,59 @@ impl<'a> Parser<'a> {
                         }
                     };
                 }
+                "isa" => {
+                    let mut name = match &self.advance().kind {
+                        TokenType::Identifier(s) => String::from(&**s),
+                        other => {
+                            return Err(self.error(&format!(
+                                "`isa:` expects a CPU name such as sifive-u74, got {:?}",
+                                other
+                            )))
+                        }
+                    };
+                    while self.match_token(&TokenType::Minus) {
+                        match &self.advance().kind {
+                            TokenType::Identifier(s) => {
+                                name.push('-');
+                                name.push_str(s);
+                            }
+                            other => {
+                                return Err(self.error(&format!(
+                                    "`isa:` expects a name after '-', got {:?}",
+                                    other
+                                )))
+                            }
+                        }
+                    }
+                    isa = Some(crate::symbol::Symbol::from(name.as_str()));
+                }
+
+                "features" => {
+                    self.consume(&TokenType::LeftBracket, "Expected '[' after 'features'")?;
+                    let mut listed: Vec<crate::symbol::Symbol> = Vec::new();
+                    while !self.check(&TokenType::RightBracket) && !self.check(&TokenType::Eof) {
+                        listed.push(match &self.advance().kind {
+                            TokenType::Identifier(s) => crate::symbol::Symbol::from(&**s),
+                            other => {
+                                return Err(self.error(&format!(
+                                "`features:` expects extension names such as v or zfh, got {:?}",
+                                other
+                            )))
+                            }
+                        });
+                        if !self.match_token(&TokenType::Comma) {
+                            break;
+                        }
+                    }
+                    self.consume(&TokenType::RightBracket, "Expected ']' after features list")?;
+                    if listed.is_empty() {
+                        return Err(self.error(
+                            "`features:` is empty, which says nothing; omit the field to leave it unstated",
+                        ));
+                    }
+                    features = Some(listed);
+                }
+
                 other => return Err(self.error(&format!("Unknown topology field '{}'", other))),
             }
             self.match_token(&TokenType::Comma);
@@ -738,6 +796,8 @@ impl<'a> Parser<'a> {
                 levels,
                 offload,
                 count,
+                isa,
+                features,
             },
         })
     }
@@ -1501,6 +1561,8 @@ impl<'a> Parser<'a> {
 
     pub(crate) fn parse_extern_block(&mut self) -> ParseResult<'a, Vec<ExternDecl>> {
         let block_start = self.pos;
+        // The expansion id of `extern`, so `--no-trusted-code` finds the file that wrote it.
+        let first = self.peek().expansion;
         self.consume(&TokenType::Extern, "Expected 'extern'")?;
 
         // Optional "C" ABI string literal (we ignore it for now but parse it if it exists)
@@ -1587,7 +1649,7 @@ impl<'a> Parser<'a> {
                     line: decl_line,
                     column: decl_column,
                     length: 0,
-                    expansion: self.expansion(),
+                    expansion: first,
                 },
                 file: None,
                 package: None,
@@ -1719,7 +1781,11 @@ impl<'a> Parser<'a> {
 
     pub(crate) fn parse_impl_block(&mut self) -> ParseResult<'a, ImplBlock> {
         let block_start = self.pos;
-        let place_span = self.next_span();
+        // The expansion id of `impl`, so `--no-trusted-code` finds the file that wrote it.
+        let place_span = Span {
+            expansion: self.peek().expansion,
+            ..self.next_span()
+        };
         self.consume(&TokenType::Impl, "Expected 'impl'")?;
 
         // `impl <4 x f64> { .. }`: a number after the `<` starts a vector type, not the list of
@@ -2294,6 +2360,7 @@ impl<'a> Parser<'a> {
             transfer_impls,
             macro_call_sites: Vec::new(),
             macro_homes: Vec::new(),
+            macro_written_at: Vec::new(),
             no_trusted_code: None,
         })
     }
@@ -2715,6 +2782,7 @@ fn distributed_matmul(a: Ref<Tensor<f32, [?, ?]>, Memory::CPU_DRAM>, b: Ref<Tens
                     span: _,
                     arrivals: _,
                     max_registers: _,
+                    split: _,
                 })),
             span: _,
         }) = &func.body[0]
@@ -3046,7 +3114,7 @@ fn distributed_matmul(a: Ref<Tensor<f32, [?, ?]>, Memory::CPU_DRAM>, b: Ref<Tens
                 if let Expr::MemberAccess(MemberAccessExpr {
                     base: inner_obj,
                     member,
-                    struct_name: _,
+                    struct_ty: _,
                     span: _,
                 }) = &**obj
                 {
@@ -3100,6 +3168,7 @@ fn distributed_matmul(a: Ref<Tensor<f32, [?, ?]>, Memory::CPU_DRAM>, b: Ref<Tens
                     span: _,
                     arrivals: _,
                     max_registers: _,
+                    split: _,
                 })),
             span: _,
         }) = &func.body[0]

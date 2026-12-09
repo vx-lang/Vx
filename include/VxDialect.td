@@ -247,6 +247,17 @@ def Vx_LookupOrZeroOp : Vx_Op<"lookup_or_zero", [Pure,
     let assemblyFormat = "$table `,` $idx attr-dict `:` type($result)";
 }
 
+// `rsqrt_estimate` of a vector of `f32` or `f64`: an estimate of `1 / sqrt` of
+// each lane. `vx-to-llvm` writes the estimate instruction of the target, or
+// `1 / sqrt(x)` on a target that has none.
+def Vx_RsqrtEstimateOp : Vx_Op<"rsqrt_estimate", [Pure,
+        AllTypesMatch<["x", "result"]>]> {
+    let summary = "An estimate of 1 / sqrt of each lane.";
+    let arguments = (ins VectorOfRankAndType<[1], [F32, F64]>:$x);
+    let results = (outs VectorOfRankAndType<[1], [F32, F64]>:$result);
+    let assemblyFormat = "$x attr-dict `:` type($result)";
+}
+
 // The op of a lane routine. Each one has two expansions, and each expansion
 // writes its code before the op. The caller then erases the op.
 def Vx_LaneOpInterface : OpInterface<"LaneOpInterface"> {
@@ -323,7 +334,7 @@ def Vx_LaneMatmulOp : Vx_Op<"lane_matmul", [MemoryEffects<[MemRead, MemWrite]>,
         DeclareOpInterfaceMethods<Vx_LaneOpInterface>]> {
     let summary = "A matmul of tiles with the lanes of a subgroup.";
     let arguments = (ins AnyMemRef:$acc, AnyMemRef:$lhs, AnyMemRef:$rhs,
-                     UnitAttr:$accumulate, UnitAttr:$subgroup,
+                     I64Attr:$lanes, UnitAttr:$accumulate, UnitAttr:$subgroup,
                      UnitAttr:$serial, UnitAttr:$subgroup_row);
 }
 

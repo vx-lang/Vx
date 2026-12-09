@@ -1,0 +1,52 @@
+//===- a_vector_is_changed_through_a_reference.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A function changes the vector of its caller through a `&mut <4 x f64>` parameter, as through
+// a `&mut f64`. A reference to a vector field and a local reference work the same way.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s
+// RUN: vxc --legacy-codegen %s 2>&1 | FileCheck %s
+// The flat code generator compiles it, with no fall back to the legacy one.
+// CHECK-NOT: declined
+// CHECK: parameter 3 3
+// CHECK-NEXT: field 3 1
+// CHECK-NEXT: local 2 2
+
+import core::simd;
+
+struct Body {
+  pos : <4 x f64>,
+  vel : <4 x f64>,
+}
+
+// Doubles the vector of the caller, and gives its first lane.
+fn double_it(v : &mut <4 x f64>) -> f64 {
+  *v = *v + *v;
+  return (*v)[0];
+}
+
+// Moves `pos` by `vel` times `dt`.
+fn step(pos : &mut <4 x f64>, vel : &<4 x f64>, dt : f64) -> void {
+  let d : <4 x f64> = splat(dt);
+  *pos = *pos + *vel * d;
+}
+
+fn main() -> i32 {
+  let mut v : <4 x f64> = splat(1.5f64);
+  let first = double_it(&mut v);
+  println!("parameter {} {}", first, v[3]);
+  let mut b = Body {
+    pos : splat(0.0f64), vel : splat(1.0f64)
+  };
+  step(&mut b.pos, &b.vel, 3.0);
+  println!("field {} {}", b.pos[1], b.vel[2]);
+  let mut w : <4 x f64> = splat(1.0f64);
+  let r = &mut w;
+  *r = *r + *r;
+  println!("local {} {}", w[0], w[3]);
+  return 0;
+}
