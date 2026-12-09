@@ -1,0 +1,337 @@
+//===- int.vx - Vx Lean frontend ----------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Lean's `Int`: an integer of any size.
+//
+// A value that fits in an `i64` is `Small`. A larger value is `Big`: a `std::bigint` number in a
+// `Shared`. A value that fits in an `i64` is never `Big`, so two equal values have the same form.
+//
+// Each function that Lean writes in C has the name of that function in `lean.h`. Lean has three
+// divisions, and each one gives 0 for a division by zero and `a` for a remainder by zero:
+//
+// - `lean_int_div` and `lean_int_mod` round the quotient toward zero (`Int.tdiv`, `Int.tmod`).
+//   So the remainder has the sign of `a`.
+// - `lean_int_ediv` and `lean_int_emod` are Lean's `/` and `%` (`Int.ediv`, `Int.emod`). The
+//   remainder is never negative.
+// - `Int.fdiv` and `Int.fmod` round down. Lean writes them in Lean, not in C, so vxlc translates
+//   them with the rest of the program.
+//===----------------------------------------------------------------------===//
+import core::clone;
+import core::cmp;
+import core::option;
+import lean_core::nat;
+import lean_trusted::shared;
+import std::bigint;
+import std::string;
+
+enum Int {
+  Small(i64),
+  // Below `-2^63` or above `2^63 - 1`.
+  Big(Shared<BigInt>),
+}
+
+impl Clone for Int {
+  /// Another `Int` with the same value. A `Big` shares its digits.
+  fn clone(self : &Int) -> Int {
+    match self {
+      Int::Small(v) => {
+        return Int::Small(*v);
+      },
+      Int::Big(b) => {
+        return Int::Big(b.clone_ref());
+      }
+    }
+  }
+}
+
+/// The `Int` of a `std::bigint` number. A number that fits in an `i64` becomes `Small`.
+fn int_of_bigint(b : BigInt) -> Int {
+  match b.to_i64() {
+    Option<i64>::Some(v) => {
+      return Int::Small(v);
+    },
+    Option<i64>::None() => {
+      return Int::Big(Shared<BigInt>::new(b));
+    }
+  }
+}
+
+/// The `Int` of an `i128`, such as the sum of two `Small` values.
+fn int_of_i128(v : i128) -> Int {
+  if v >= -9223372036854775808i128 && v <= 9223372036854775807i128 {
+    return Int::Small(v as i64);
+  }
+  if v < 0i128 {
+    // In two's complement, `0 - v` is the magnitude, also for the smallest `i128`.
+    return Int::Big(Shared<BigInt>::new(BigInt::from_u128(0u128 - (v as u128)).negate()));
+  }
+  return Int::Big(Shared<BigInt>::new(BigInt::from_u128(v as u128)));
+}
+
+/// The value of `n` as a `std::bigint` number. A `Big` copies its digits.
+fn int_to_bigint(n : &Int) -> BigInt {
+  match n {
+    Int::Small(v) => {
+      return BigInt::from_i64(*v);
+    },
+    Int::Big(b) => {
+      return b.get().clone();
+    }
+  }
+}
+
+fn int_is_small(n : &Int) -> bool {
+  match n {
+    Int::Small(_) => {
+      return true;
+    },
+    Int::Big(_) => {
+      return false;
+    }
+  }
+}
+
+/// The value of a `Small`. Stops the program for a `Big`.
+fn int_small_value(n : &Int) -> i64 {
+  match n {
+    Int::Small(v) => {
+      return *v;
+    },
+    Int::Big(_) => {
+      panic("Int: int_small_value got a Big. This is a bug in lean_core.");
+    }
+  }
+}
+
+fn int_is_zero(n : &Int) -> bool {
+  return int_is_small(n) && int_small_value(n) == 0i64;
+}
+
+/// The decimal text of `n`, such as `-42`.
+pub fn int_repr(n : &Int) -> String {
+  match n {
+    Int::Small(v) => {
+      return v.to_string();
+    },
+    Int::Big(b) => {
+      return b.get().to_string();
+    }
+  }
+}
+
+/// The `Int` of a `Nat`, as `Int.ofNat` gives it. A `Big` shares its digits.
+pub fn lean_nat_to_int(n : &Nat) -> Int {
+  match n {
+    Nat::Small(v) => {
+      return int_of_i128(*v as i128);
+    },
+    Nat::Big(b) => {
+      return Int::Big(b.clone_ref());
+    }
+  }
+}
+
+/// `-(n + 1)`, as `Int.negSucc n` gives it.
+pub fn lean_int_neg_succ_of_nat(n : &Nat) -> Int {
+  return lean_int_neg(&lean_nat_to_int(&lean_nat_succ(n)));
+}
+
+pub fn lean_int8_to_int(v : i8) -> Int {
+  return Int::Small(v as i64);
+}
+
+pub fn lean_int16_to_int(v : i16) -> Int {
+  return Int::Small(v as i64);
+}
+
+pub fn lean_int32_to_int(v : i32) -> Int {
+  return Int::Small(v as i64);
+}
+
+/// The `Int` of an `Int64`, as `Int64.toInt` gives it.
+pub fn lean_int64_to_int_sint(v : i64) -> Int {
+  return Int::Small(v);
+}
+
+pub fn lean_int_neg(a : &Int) -> Int {
+  if int_is_small(a) {
+    return int_of_i128(0i128 - (int_small_value(a) as i128));
+  }
+  return int_of_bigint(int_to_bigint(a).negate());
+}
+
+pub fn lean_int_add(a : &Int, b : &Int) -> Int {
+  if int_is_small(a) && int_is_small(b) {
+    return int_of_i128((int_small_value(a) as i128) + (int_small_value(b) as i128));
+  }
+  return int_of_bigint(int_to_bigint(a).add(&int_to_bigint(b)));
+}
+
+pub fn lean_int_sub(a : &Int, b : &Int) -> Int {
+  if int_is_small(a) && int_is_small(b) {
+    return int_of_i128((int_small_value(a) as i128) - (int_small_value(b) as i128));
+  }
+  return int_of_bigint(int_to_bigint(a).sub(&int_to_bigint(b)));
+}
+
+pub fn lean_int_mul(a : &Int, b : &Int) -> Int {
+  if int_is_small(a) && int_is_small(b) {
+    return int_of_i128((int_small_value(a) as i128) * (int_small_value(b) as i128));
+  }
+  return int_of_bigint(int_to_bigint(a).mul(&int_to_bigint(b)));
+}
+
+/// `a / b` rounded toward zero (`Int.tdiv`), or 0 when `b` is 0.
+pub fn lean_int_div(a : &Int, b : &Int) -> Int {
+  if int_is_zero(b) {
+    return Int::Small(0i64);
+  }
+  if int_is_small(a) && int_is_small(b) {
+    // In an `i128`, the smallest `i64` divided by -1 does not overflow.
+    return int_of_i128((int_small_value(a) as i128) / (int_small_value(b) as i128));
+  }
+  let (q, _r) = int_to_bigint(a).div_rem(&int_to_bigint(b));
+  return int_of_bigint(q);
+}
+
+/// `a / b` when Lean knows that `b` divides `a`. It gives what `lean_int_div` gives.
+pub fn lean_int_div_exact(a : &Int, b : &Int) -> Int {
+  return lean_int_div(a, b);
+}
+
+/// The remainder of `lean_int_div` (`Int.tmod`), with the sign of `a`. `a` when `b` is 0.
+pub fn lean_int_mod(a : &Int, b : &Int) -> Int {
+  if int_is_zero(b) {
+    return a.clone();
+  }
+  if int_is_small(a) && int_is_small(b) {
+    return int_of_i128((int_small_value(a) as i128) % (int_small_value(b) as i128));
+  }
+  let (_q, r) = int_to_bigint(a).div_rem(&int_to_bigint(b));
+  return int_of_bigint(r);
+}
+
+/// Lean's `a / b` (`Int.ediv`): the quotient for which the remainder is never negative. 0 when
+/// `b` is 0.
+pub fn lean_int_ediv(a : &Int, b : &Int) -> Int {
+  if int_is_zero(b) {
+    return Int::Small(0i64);
+  }
+  if int_is_small(a) && int_is_small(b) {
+    let x = int_small_value(a) as i128;
+    let y = int_small_value(b) as i128;
+    let mut q = x / y;
+    if x % y < 0i128 {
+      if y > 0i128 {
+        q = q - 1i128;
+      } else {
+        q = q + 1i128;
+      }
+    }
+    return int_of_i128(q);
+  }
+  return int_of_bigint(int_to_bigint(a).div_euclid(&int_to_bigint(b)));
+}
+
+/// Lean's `a % b` (`Int.emod`): a remainder that is never negative. `a` when `b` is 0.
+pub fn lean_int_emod(a : &Int, b : &Int) -> Int {
+  if int_is_zero(b) {
+    return a.clone();
+  }
+  if int_is_small(a) && int_is_small(b) {
+    let x = int_small_value(a) as i128;
+    let y = int_small_value(b) as i128;
+    let mut r = x % y;
+    if r < 0i128 {
+      if y > 0i128 {
+        r = r + y;
+      } else {
+        r = r - y;
+      }
+    }
+    return int_of_i128(r);
+  }
+  return int_of_bigint(int_to_bigint(a).rem_euclid(&int_to_bigint(b)));
+}
+
+pub fn lean_int_dec_eq(a : &Int, b : &Int) -> bool {
+  if int_is_small(a) && int_is_small(b) {
+    return int_small_value(a) == int_small_value(b);
+  }
+  return int_to_bigint(a).eq(&int_to_bigint(b));
+}
+
+pub fn lean_int_dec_lt(a : &Int, b : &Int) -> bool {
+  if int_is_small(a) && int_is_small(b) {
+    return int_small_value(a) < int_small_value(b);
+  }
+  return int_to_bigint(a).cmp(&int_to_bigint(b)) == Ordering::Less;
+}
+
+pub fn lean_int_dec_le(a : &Int, b : &Int) -> bool {
+  return !lean_int_dec_lt(b, a);
+}
+
+/// `a >= 0`.
+pub fn lean_int_dec_nonneg(a : &Int) -> bool {
+  match a {
+    Int::Small(v) => {
+      return *v >= 0i64;
+    },
+    Int::Big(b) => {
+      return !b.get().is_negative();
+    }
+  }
+}
+
+/// The value without its sign, as `Int.natAbs` gives it.
+pub fn lean_nat_abs(a : &Int) -> Nat {
+  match a {
+    Int::Small(v) => {
+      if *v < 0i64 {
+        // In two's complement, `0 - v` is the magnitude, also for the smallest `i64`.
+        return lean_uint64_to_nat(0u64 - (*v as u64));
+      }
+      return lean_uint64_to_nat(*v as u64);
+    },
+    Int::Big(b) => {
+      return nat_of_bigint(b.get().abs());
+    }
+  }
+}
+
+/// The low 64 bits of `a` in two's complement, as `Int64.ofInt` gives it.
+pub fn lean_int64_of_int(a : &Int) -> i64 {
+  match a {
+    Int::Small(v) => {
+      return *v;
+    },
+    Int::Big(b) => {
+      let low = lean_uint64_of_nat(&nat_of_bigint(b.get().abs()));
+      if b.get().is_negative() {
+        return (0u64 - low) as i64;
+      }
+      return low as i64;
+    }
+  }
+}
+
+pub fn lean_isize_of_int(a : &Int) -> i64 {
+  return lean_int64_of_int(a);
+}
+
+pub fn lean_int8_of_int(a : &Int) -> i8 {
+  return lean_int64_of_int(a) as i8;
+}
+
+pub fn lean_int16_of_int(a : &Int) -> i16 {
+  return lean_int64_of_int(a) as i16;
+}
+
+pub fn lean_int32_of_int(a : &Int) -> i32 {
+  return lean_int64_of_int(a) as i32;
+}
