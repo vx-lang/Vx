@@ -2499,13 +2499,6 @@ static Value clampOuterExtent(OpBuilder &b, Location loc,
       loc, guard, getValueOrCreateConstantIndexOp(b, loc, extents[0]), zero);
 }
 
-/// Dialects the NVPTX pipeline in this file can lower to a device.
-///
-/// An allow-list, not a list of known-bad ops, and deliberately so: a kernel
-/// body that grows something new should stop getting a device copy until
-/// someone has decided what that op means on a GPU. The other direction fails
-/// late and quietly -- an image that compiles but cannot load, blamed at the
-/// far end on whatever the worker says last.
 /// A `linalg.fill` of a buffer, as loops over its dimensions storing the value
 /// in each element, in the `scf` and `memref` a device kernel can hold. A fill
 /// of a buffer with no dimensions is one store.
@@ -7074,6 +7067,13 @@ expandLaneReductionsFromRegisters(gpu::GPUFuncOp f,
   return rest;
 }
 
+/// Dialects the NVPTX pipeline in this file can lower to a device.
+///
+/// An allow-list, not a list of known-bad ops, and deliberately so: a kernel
+/// body that grows something new should stop getting a device copy until
+/// someone has decided what that op means on a GPU. The other direction fails
+/// late and quietly -- an image that compiles but cannot load, blamed at the
+/// far end on whatever the worker says last.
 static bool isDeviceLowerableDialect(StringRef ns) {
   // `vector` entered the list with Vx#378 R1: the flat path's slice ops
   // (`o[i] = o[i] + v[j] * p`) emit vector.load / elementwise vector arith,
