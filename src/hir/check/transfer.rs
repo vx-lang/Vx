@@ -1069,7 +1069,13 @@ impl<'a> TypeChecker<'a> {
         let ended = self.ended_tasks().clone();
         // The calls of the other tasks that run at the same time as each call, by group of tasks.
         // In a group, the calls in one place of the nested `tasks` blocks run one after the other.
-        for (k, c) in calls.iter().enumerate() {
+        // `at_the_same_time` finds nothing for a call outside every `tasks` block, so only the
+        // calls inside one are compared. A long function with no `tasks` block compares none.
+        let in_tasks: Vec<usize> = (0..calls.len())
+            .filter(|&i| !calls[i].tasks.is_empty())
+            .collect();
+        for &k in &in_tasks {
+            let c = &calls[k];
             type Place = Vec<(usize, Option<usize>)>;
             type Group = (
                 crate::hir::check::capacity_fold::TaskGroup,
@@ -1077,7 +1083,8 @@ impl<'a> TypeChecker<'a> {
             );
             let mut groups: std::collections::BTreeMap<(usize, Option<usize>, bool), Group> =
                 Default::default();
-            for (j, other) in calls.iter().enumerate() {
+            for &j in &in_tasks {
+                let other = &calls[j];
                 for o in at_the_same_time(&c.tasks, c.order, &other.tasks, other.order, &ended) {
                     let place: Place = other.tasks[o.level + 1..]
                         .iter()
@@ -3275,6 +3282,8 @@ fn at_the_same_time(
     b_order: usize,
     ended: &std::collections::HashMap<usize, usize>,
 ) -> Vec<Overlap> {
+    #[cfg(test)]
+    COMPARED.with(|n| n.set(n.get() + 1));
     let started = |x: &TaskRun, order: usize| order.min(x.start);
     // Code at `order` runs while the task `x` runs: after the task starts, and before a join ends
     // it.
@@ -3352,5 +3361,65 @@ fn name_a_spawn_yields(stmt: &Statement) -> Option<&crate::symbol::Symbol> {
     match spawn.ret.as_deref() {
         Some(Expr::Identifier(id)) => Some(&id.name),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The number of pairs of calls that `at_the_same_time` compared, for the tests.
+    static COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hir::env::{GlobalAstEnv, TypeChecker};
+    use crate::lexer::Lexer;
+    use crate::parser::Parser;
+
+    /// Checks `src`, and gives the number of pairs of calls that the capacity check compared.
+    fn pairs_compared(src: &str) -> usize {
+        let tokens = Lexer::new(src).tokenize();
+        let mut program = Parser::new(&tokens, src)
+            .parse()
+            .expect("the program parses");
+        let program_arr = [program.clone()];
+        let env = GlobalAstEnv::build(&program_arr);
+        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
+            crate::session::GlobalSession::new(1),
+        ));
+        let mut checker = TypeChecker::new(&env, &mut worker);
+        COMPARED.with(|n| n.set(0));
+        for f in &mut program.functions {
+            checker.check_function(f);
+        }
+        assert_eq!(checker.errors.error_count(), 0, "the program type checks");
+        COMPARED.with(|n| n.get())
+    }
+
+    /// `main` calls `add` once for each of `n` lines, after `before`.
+    fn calls_add(before: &str, n: usize) -> String {
+        let calls: String = (0..n).map(|i| format!("  t = add(t, {i});\n")).collect();
+        format!(
+            "fn add(a : i64, b : i64) -> i64 {{\n  return a + b;\n}}\n\
+             fn main() -> i32 {{\n{before}  let mut t : i64 = 0;\n{calls}  return 0;\n}}\n"
+        )
+    }
+
+    /// No call runs at the same time as another, so the check compares no pair. Each pair cost
+    /// time, so a function with many calls took time that grows with the square of their count.
+    #[test]
+    fn a_function_with_no_tasks_block_compares_no_calls() {
+        assert_eq!(pairs_compared(&calls_add("", 50)), 0);
+    }
+
+    /// The three calls in the `tasks` block make 3 × 3 pairs. The 40 calls after it make none.
+    #[test]
+    fn only_the_calls_in_a_tasks_block_are_compared() {
+        let block = "  let mut x : i64 = 0;\n  let mut y : i64 = 0;\n  tasks {\n    \
+                     spawn {\n      x = add(1, 2);\n    };\n    \
+                     spawn {\n      y = add(3, 4);\n    };\n    \
+                     let _z = add(5, 6);\n  }\n";
+        assert_eq!(pairs_compared(&calls_add(block, 40)), 9);
     }
 }
