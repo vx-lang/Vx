@@ -80,7 +80,7 @@ esac
 # user's machine would then need too. SPIRV is its own target name in LLVM, and leaving it out
 # takes the SPIR-V device image with it: the compiler then builds, but every SPIR-V test reports
 # that the LLVM it links has no SPIR-V target.
-# X86, AArch64 and RISCV are on every machine: a program declares any of the three as its host
+# X86, AArch64, RISCV and WebAssembly are on every machine: a program declares its host
 # (#4305), so the backend must exist where vxc runs, not only where the program runs. An x86
 # runner builds the aarch64 leg of an object test, and a machine of any of the three builds for
 # a card that carries another.
@@ -104,7 +104,7 @@ cmake -S "$SRC/llvm-project/llvm" -B "$BUILD/llvm" -G Ninja \
     -DCOMPILER_RT_BUILD_ORC=OFF \
     -DCOMPILER_RT_BUILD_GWP_ASAN=OFF \
     -DCOMPILER_RT_INCLUDE_TESTS=OFF \
-    -DLLVM_TARGETS_TO_BUILD="X86;AArch64;RISCV;NVPTX;SPIRV" \
+    -DLLVM_TARGETS_TO_BUILD="X86;AArch64;RISCV;NVPTX;SPIRV;WebAssembly" \
     -DLLVM_INCLUDE_TESTS=OFF \
     -DLLVM_INCLUDE_EXAMPLES=OFF \
     -DLLVM_INCLUDE_BENCHMARKS=OFF \

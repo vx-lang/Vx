@@ -777,7 +777,6 @@ fn main() {
         .output()
         .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
         .unwrap_or_default();
-    let llvm_has_spirv_target = llvm_targets_built.split_whitespace().any(|t| t == "SPIRV");
 
     let mut lowering_cmd = Command::new(&cxx);
     lowering_cmd.args([
@@ -789,8 +788,10 @@ fn main() {
         &format!("-I{}", out_dir), // to find the generated .inc files
         "-Iinclude",               // to find VxDialect.h
     ]);
-    if llvm_has_spirv_target {
-        lowering_cmd.arg("-DVX_LLVM_HAS_SPIRV_TARGET");
+    for target in llvm_targets_built.split_whitespace() {
+        if matches!(target, "SPIRV" | "X86" | "AArch64" | "WebAssembly") {
+            lowering_cmd.arg(format!("-DVX_LLVM_HAS_{}_TARGET", target.to_uppercase()));
+        }
     }
     lowering_cmd.args(&llvm_cxxflags_vec);
     let status = lowering_cmd

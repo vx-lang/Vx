@@ -817,6 +817,12 @@ pub fn base_for_arch(
             &[],
             None,
         )),
+        "wasm32" => Some((
+            "wasm32-unknown-unknown",
+            "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20",
+            &[],
+            None,
+        )),
         "riscv64" => Some((
             "riscv64-unknown-linux-gnu",
             "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128",
@@ -870,6 +876,9 @@ impl TargetSpec {
         abi: Option<&'static str>,
     ) -> Result<Option<String>, String> {
         let mut combined: Vec<String> = base.iter().map(|s| (*s).to_string()).collect();
+        // A negative flag can disable features implied by an earlier positive flag.
+        // Keep later re-enabling flags so LLVM evaluates overrides in order.
+        let mut seen_negative = false;
         for feat in declared {
             // The base features are what the ABI presupposes: removing one changes the
             // machine the ABI was written for, and LLVM would then silently ignore the
@@ -892,9 +901,10 @@ impl TargetSpec {
             } else {
                 format!("+{feat}")
             };
-            if !combined.contains(&normalized) {
+            if seen_negative || !combined.contains(&normalized) {
                 combined.push(normalized);
             }
+            seen_negative |= feat.starts_with('-');
         }
         Ok((!combined.is_empty()).then(|| combined.join(",")))
     }
@@ -2171,11 +2181,18 @@ mod tests {
         assert_eq!(spec.features.as_deref(), Some("-avx512bf16"));
     }
 
+    #[test]
+    fn declared_feature_overrides_keep_their_order() {
+        let features = ["simd128", "-simd128", "simd128"].map(String::from);
+        let spec = TargetSpec::from_declared("wasm32", None, &features).unwrap();
+        assert_eq!(spec.features.as_deref(), Some("+simd128,-simd128,+simd128"));
+    }
+
     /// Declared x86_64 and aarch64 carry nothing extra: no CPU, no features, no ABI,
     /// which keeps `-mattr` out of the toolchain invocation entirely.
     #[test]
     fn from_declared_known_arches_carry_nothing_extra() {
-        for arch in ["x86_64", "aarch64"] {
+        for arch in ["x86_64", "aarch64", "wasm32"] {
             let spec = TargetSpec::from_declared(arch, None, &[]).expect("known arch");
             assert_eq!(spec.cpu, None);
             assert_eq!(spec.features, None);

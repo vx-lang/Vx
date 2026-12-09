@@ -1,0 +1,7 @@
+// Freestanding WebAssembly with the standard 128-bit SIMD extension.
+Topology Host {
+  arch: wasm32,
+  features: [simd128],
+  memory: Memory::CPU_DRAM,
+  visible: [Memory::CPU_DRAM]
+}

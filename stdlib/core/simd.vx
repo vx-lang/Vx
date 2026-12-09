@@ -264,38 +264,12 @@ impl <16 x u8> {
     };
   }
 
-  /// A lookup in a table of 16 bytes for each lane. Lane `k` of the result is lane
-  /// `idx[k] & 15` of `self`. On x86-64 with SSSE3 it is one `pshufb` after the `& 15`, and on
-  /// AArch64 one `tbl`.
+  /// Lane `k` reads `self[idx[k] & 15]` for every byte index.
   pub fn lookup(self : <16 x u8>, idx : <16 x u8>) -> <16 x u8> {
-    let i = idx & splat(15u8);
-    let mut r : <16 x u8> = splat(0u8);
-    r[0] = self.lane_at(i[0]);
-    r[1] = self.lane_at(i[1]);
-    r[2] = self.lane_at(i[2]);
-    r[3] = self.lane_at(i[3]);
-    r[4] = self.lane_at(i[4]);
-    r[5] = self.lane_at(i[5]);
-    r[6] = self.lane_at(i[6]);
-    r[7] = self.lane_at(i[7]);
-    r[8] = self.lane_at(i[8]);
-    r[9] = self.lane_at(i[9]);
-    r[10] = self.lane_at(i[10]);
-    r[11] = self.lane_at(i[11]);
-    r[12] = self.lane_at(i[12]);
-    r[13] = self.lane_at(i[13]);
-    r[14] = self.lane_at(i[14]);
-    r[15] = self.lane_at(i[15]);
-    return r;
-  }
-
-  // Lane `i` of `self`, for an `i` from 0 to 15 that is known only when the program runs.
-  fn lane_at(self : <16 x u8>, i : u8) -> u8 {
     return unsafe {
-      mlir!( inputs : (%a = self : vector<16 x i8>, %i = i : i8), returns : u8, dialects : ["arith", "vector"]) {
-        %k = arith.index_castui %i : i8 to index
-        %r = vector.extract %a[%k] : i8 from vector<16 x i8>
-        macro.yield %r : i8
+      mlir!( inputs : (%t = self : vector<16 x i8>, %i = idx : vector<16 x i8>), returns : <16 x u8>, dialects : ["vx"]) {
+        %r = vx.lookup_or_zero %t, %i {low_nibble} : vector<16 x i8>
+        macro.yield %r : vector<16 x i8>
       }
     };
   }

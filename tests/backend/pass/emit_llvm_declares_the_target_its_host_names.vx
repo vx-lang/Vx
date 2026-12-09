@@ -10,22 +10,25 @@
 // RUN: vxc %s --host tests/backend/pass/hosts/host_riscv64.vx --action emit-llvm 2>/dev/null | mlir-translate --mlir-to-llvmir | FileCheck %s --check-prefix=RISCV64-LL
 // RUN: vxc %s --host tests/backend/pass/hosts/host_x86_64.vx --action emit-llvm 2>&1 | FileCheck %s --check-prefix=X86
 // RUN: vxc %s --host tests/backend/pass/hosts/host_aarch64.vx --action emit-llvm 2>&1 | FileCheck %s --check-prefix=AARCH64
+// RUN: vxc %s --host fleet/host-wasm32-simd128.vx --action emit-llvm 2>&1 | FileCheck %s --check-prefix=WASM32
+// RUN: vxc %s --host fleet/host-wasm32-simd128.vx --action emit-llvm 2>/dev/null | mlir-translate --mlir-to-llvmir | FileCheck %s --check-prefix=WASM32-LL
 // The attributes print on one line, data layout before target triple, so the CHECK
 // lines follow the printer's order: FileCheck matches them left to right.
 // RISCV64: llvm.data_layout = "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128"
 // RISCV64: llvm.target_triple = "riscv64-unknown-linux-gnu"
-// The features ride on each function, as a passthrough pair. Functions that
-// already carry one, `main` with its stack probe, keep it and append this one.
-// RISCV64: "target-features", "+m,+a,+f,+d,+c"
-// The module text round-trips through mlir-translate, which refuses a
-// module-level target-features: a module attribute needs a dialect prefix, and
-// the features are a function attribute anyway.
+// The translated functions carry the same CPU and features as the lowering.
+// RISCV64: target_cpu = "sifive-u74", target_features = #llvm.target_features<["+m", "+a", "+f", "+d", "+c"]>
 // RISCV64-LL: target triple = "riscv64-unknown-linux-gnu"
-// RISCV64-LL: "target-features"="+m,+a,+f,+d,+c"
+// RISCV64-LL: "target-cpu"="sifive-u74" "target-features"="+m,+a,+f,+d,+c"
 // X86: llvm.data_layout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
 // X86: llvm.target_triple = "x86_64-unknown-linux-gnu"
 // AARCH64: llvm.data_layout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32"
 // AARCH64: llvm.target_triple = "aarch64-unknown-linux-gnu"
+// WASM32: llvm.data_layout = "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20"
+// WASM32: llvm.target_triple = "wasm32-unknown-unknown"
+// WASM32: target_features = #llvm.target_features<["+simd128"]>
+// WASM32-LL: target triple = "wasm32-unknown-unknown"
+// WASM32-LL: "target-features"="+simd128"
 
 fn main() -> i32 {
   print(6 * 7);
