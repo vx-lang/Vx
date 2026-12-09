@@ -65,16 +65,12 @@ impl<'a> TypeChecker<'a> {
         env
     }
 
-    /// The constant values that `expr` reads. An expression of names, numbers and operators reads
-    /// only the values of its names, so it gets only those, and the check of each statement does
-    /// not copy every value. Any other expression gets every value.
+    /// The constant values that `expr` reads: the values of the names in it. `eval_expr` runs
+    /// the body of a called function with only its parameters, so a call reads no other value.
     pub(crate) fn consteval_values_for(
         &self,
         expr: &Expr,
     ) -> HashMap<crate::symbol::Symbol, Value> {
-        if !calls_nothing(expr) {
-            return self.consteval_snapshot();
-        }
         let mut values = HashMap::new();
         visit_expr(expr, &mut |e| {
             if let Expr::Identifier(id) = e {
@@ -85,6 +81,23 @@ impl<'a> TypeChecker<'a> {
             }
         });
         values
+    }
+
+    /// [`Self::consteval_values_for`] for several expressions that are evaluated together.
+    pub(crate) fn consteval_values_for_all(
+        &self,
+        exprs: &[&Expr],
+    ) -> HashMap<crate::symbol::Symbol, Value> {
+        let mut values = HashMap::new();
+        for expr in exprs {
+            values.extend(self.consteval_values_for(expr));
+        }
+        values
+    }
+
+    /// Evaluate `expr` with the constant values that the checker knows now.
+    pub(crate) fn eval_with_known_values(&self, expr: &Expr) -> Option<Value> {
+        self.eval_expr(expr, &self.consteval_values_for(expr))
     }
 
     /// Run a `comptime` block and answer the constant it produced, if it has one.
@@ -791,8 +804,7 @@ impl<'a> TypeChecker<'a> {
 
         let mut taken = None;
         if if_expr.is_comptime {
-            let tmp_env = self.consteval_snapshot();
-            if let Some(Value::Bool(b)) = self.eval_expr(&if_expr.cond, &tmp_env) {
+            if let Some(Value::Bool(b)) = self.eval_with_known_values(&if_expr.cond) {
                 taken = Some(b);
                 if b {
                     else_if_uses::forget_the_links_after(if_expr);
