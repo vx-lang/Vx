@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 use super::raw::{field_path, substitute_field};
+use crate::hir::check_state::Fact;
 use crate::hir::prover::substitute_names;
 use crate::symbol::Symbol;
 use crate::syntax::{ElementType, Expr, IdentifierExpr, Span};
@@ -87,24 +88,36 @@ impl OldValues {
         self.0.extend(snapshot.added);
     }
 
+    /// A new name `$old_N` for the value of `place` before an assignment.
     pub(crate) fn new_name(&mut self, ty: &ElementType, place: &Expr) -> Expr {
-        let old = Expr::Identifier(IdentifierExpr {
-            name: format!("$old_{}", self.0.len()).into(),
+        self.push("$old_", ty, place)
+    }
+
+    /// A new name `$join_N` for the value of `place` after the branches that changed it. Unlike an
+    /// old value, the join of the branches around it does not give it another name.
+    pub(crate) fn new_join_name(&mut self, ty: &ElementType, place: &Expr) -> Expr {
+        self.push("$join_", ty, place)
+    }
+
+    fn push(&mut self, prefix: &str, ty: &ElementType, place: &Expr) -> Expr {
+        let name = Expr::Identifier(IdentifierExpr {
+            name: format!("{prefix}{}", self.0.len()).into(),
             span: Span::default(),
         });
         self.0.push(OldValue {
             ty: ty.clone(),
             place: place.clone(),
         });
-        old
+        name
     }
 
     fn index_of(name: &str) -> Option<usize> {
         name.strip_prefix("$old_")?.parse().ok()
     }
 
+    /// The type of an old value or of a value after a join.
     pub(crate) fn type_of(&self, name: &str) -> Option<&ElementType> {
-        let i = Self::index_of(name)?;
+        let i = Self::index_of(name).or_else(|| name.strip_prefix("$join_")?.parse().ok())?;
         Some(
             &self
                 .0
@@ -127,6 +140,12 @@ impl OldValues {
                 .expect("old value name has a recorded place")
                 .place
         })
+    }
+
+    /// Whether `name` is a `$join_N` that was made after the first `since` names.
+    pub(crate) fn is_new_join_name(&self, name: &str, since: usize) -> bool {
+        let i: Option<usize> = name.strip_prefix("$join_").and_then(|i| i.parse().ok());
+        i.is_some_and(|i| i >= since)
     }
 
     pub(crate) fn place_of(&self, name: &str) -> &Expr {
@@ -226,11 +245,9 @@ impl crate::hir::TypeChecker<'_> {
             ensures: before,
             new_names,
         };
-        for fact in self.consteval.constraints.iter_mut() {
-            if super::raw::expr_mentions(fact, name) {
-                *fact = hidden.with_new_names(fact);
-            }
-        }
+        self.consteval.constraints.rewrite_naming(name, |fact| {
+            super::raw::expr_mentions(fact, name).then(|| Fact::new(hidden.with_new_names(fact)))
+        });
         self.consteval.hidden_parameters.push(hidden);
     }
 
@@ -251,11 +268,13 @@ impl crate::hir::TypeChecker<'_> {
                 let place = self.old_values.place_of(&id.name).clone();
                 old_names.insert(id.name.clone(), place);
             }
-            for fact in self.consteval.constraints.iter_mut() {
-                if old_names.keys().any(|n| super::raw::expr_mentions(fact, n)) {
-                    *fact = substitute_names(fact, &old_names);
-                }
-            }
+            let is_old = |n: &str| old_names.contains_key(n);
+            self.consteval
+                .constraints
+                .rewrite_naming_any(is_old, |fact| {
+                    let mentions = old_names.keys().any(|n| super::raw::expr_mentions(fact, n));
+                    mentions.then(|| Fact::new(substitute_names(fact, &old_names)))
+                });
         }
     }
 }
