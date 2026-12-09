@@ -100,3 +100,7 @@ jobs:
 
       - name: Run the test runner
         run: python3 frontends/lean/tests/diff_runner.py
+
+      # Shared<T>, SliceBuf<T> and Lean's division and shifts, in the runtime packages.
+      - name: Run the tests of the runtime packages
+        run: python3 frontends/lean/tests/runtime_runner.py
