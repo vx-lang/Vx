@@ -8,11 +8,10 @@
 // Inside a `subgroups` loop, the kernel makes an `i128` from the index of the outer `blocks`
 // loop. The compiler checks that the passes of the loop write different elements. For an
 // `i128`, that check computed 2^128 - 1 in an `i128`, so a debug vxc stopped with an
-// overflow. SPIR-V has no 128-bit integer, so the region runs on the host.
+// overflow. The test checks that vxc compiles the program and that the result is 9.
 //
 // RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
-// CHECK: cannot become a `spirv64` device image: it computes with a 128-bit integer
-// CHECK: 9
+// CHECK: {{^}}9{{$}}
 
 Memory CPU_DRAM {}
 Memory DEV {

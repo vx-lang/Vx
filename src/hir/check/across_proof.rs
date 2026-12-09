@@ -1410,10 +1410,10 @@ impl Proof<'_> {
         }
     }
 
-    /// The least and the greatest value of `form`, when each of its variables is a loop index
-    /// with known bounds, or `fallback` gives them. With `passes_only`, a value from outside the
-    /// loop counts as zero. `None` also when a bound does not fit an `i128`, which an `i128`
-    /// index can cause.
+    /// The least and the greatest value of `form`. `fallback` gives the range of a variable
+    /// whose range the proof does not know. With `passes_only`, a value from outside the loop
+    /// counts as zero. The result is `None` when a variable has no known range and there is no
+    /// `fallback`, or when a bound does not fit an `i128`.
     fn bounds(
         &self,
         form: &Affine,
