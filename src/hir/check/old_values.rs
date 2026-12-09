@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 use super::raw::{field_path, substitute_field};
+use crate::hir::check_state::Fact;
 use crate::hir::prover::substitute_names;
 use crate::symbol::Symbol;
 use crate::syntax::{ElementType, Expr, IdentifierExpr, Span};
@@ -228,7 +229,7 @@ impl crate::hir::TypeChecker<'_> {
         };
         for fact in self.consteval.constraints.iter_mut() {
             if super::raw::expr_mentions(fact, name) {
-                *fact = hidden.with_new_names(fact);
+                *fact = Fact::new(hidden.with_new_names(fact));
             }
         }
         self.consteval.hidden_parameters.push(hidden);
@@ -253,7 +254,7 @@ impl crate::hir::TypeChecker<'_> {
             }
             for fact in self.consteval.constraints.iter_mut() {
                 if old_names.keys().any(|n| super::raw::expr_mentions(fact, n)) {
-                    *fact = substitute_names(fact, &old_names);
+                    *fact = Fact::new(substitute_names(fact, &old_names));
                 }
             }
         }
