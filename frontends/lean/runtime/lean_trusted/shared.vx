@@ -7,10 +7,15 @@
 //===----------------------------------------------------------------------===//
 // `Shared<T>` is a value on the heap with a count of its owners, as a Lean object is.
 //
-// - Every count is atomic, so a `Shared<T>` can go to another task when `T` can. Lean uses plain
-//   operations until a value goes to another task. The plan of vxlc (section 5.2) measures the
-//   cost of atomic counts before it tries anything else.
+// - Every count is atomic, so a `Shared<T>` can go to another task when `T` is `Send` and
+//   `Sync`. Lean uses plain operations until a value goes to another task. The plan of vxlc
+//   (section 5.2) measures the cost of atomic counts before it tries anything else.
 // - `count == 0`: the value is never freed. A clone and a drop do nothing.
+// - The drop of the last owner drops the value with a nested call. So a value that holds a
+//   `Shared`, which holds a `Shared`, and so on, uses one stack frame for each link when it is
+//   freed. A chain of a million links overflows a stack of 8 MB. Lean's runtime frees from a
+//   work list (`lean_del_core`) and has no such limit. Recursive types must not use `Shared`
+//   until it frees in the same way.
 //
 // The order of the atomic operations is the order of `std::sync::Arc`. A clone adds 1 with
 // `Relaxed`, because it comes from an owner that already holds the value. A drop takes 1 away
@@ -23,6 +28,7 @@
 //
 // The block on the heap holds the count in bytes 0 to 7, and the value from byte 16.
 //===----------------------------------------------------------------------===//
+import core::clone;
 import core::marker;
 import core::mem;
 import core::option;
@@ -188,6 +194,14 @@ Shared<T> {
     return Shared<T> {
       block : block, value : PhantomData<T> {}
     };
+  }
+}
+
+/// Another owner of the value, as `clone_ref` gives. So a `SliceBuf` of `Shared` values can copy
+/// its buffer.
+impl<T> Clone for Shared<T> {
+  fn clone(self : &Shared<T>) -> Shared<T> {
+    return self.clone_ref();
   }
 }
 

@@ -783,14 +783,9 @@ pub fn build_callee_map(
                 // about the value, not its spelling, the same as for a tensor return.
                 // A payload-free enum is its `i32` discriminant, as in a signature.
                 ret: scalar_of(peel_wrappers(&sig.ret_ty)).or_else(|| {
-                    match peel_wrappers(&sig.ret_ty) {
-                        Type::Enum(n, _) | Type::Struct(n, _)
-                            if registry.enum_variants.contains_key(n.as_ref()) =>
-                        {
-                            Some(ElementType::I32)
-                        }
-                        _ => None,
-                    }
+                    decl_name(peel_wrappers(&sig.ret_ty))
+                        .filter(|name| registry.enum_variants.contains_key(*name))
+                        .map(|_| ElementType::I32)
                 }),
                 ret_agg: resolve_agg_gid(
                     &sig.ret_ty,
@@ -1525,14 +1520,20 @@ impl EmitCtx {
     }
 }
 
+/// The name of the declaration of a struct or an enum type: `Marker` for `Marker` and for
+/// `Marker<i32>`. The resolver may spell an enum as `Type::Enum` or `Type::Struct`.
+fn decl_name(ty: &Type) -> Option<&str> {
+    match ty {
+        Type::Enum(name, _) | Type::Struct(name, _) => Some(name.as_ref()),
+        Type::GenericInstance(base, _) => decl_name(base),
+        _ => None,
+    }
+}
+
 /// The MLIR scalar type of a payload-free enum (a bare `i32` discriminant), if `ty` names one in
-/// `ctx.enums`. The resolver may spell an enum as `Type::Enum` or `Type::Struct`, so match on the
-/// name. `None` for anything else.
+/// `ctx.enums`, with or without type arguments. `None` for anything else.
 fn enum_scalar(ty: &Type, ctx: &EmitCtx) -> Option<ScalarTy> {
-    let name = match ty {
-        Type::Enum(name, _) | Type::Struct(name, _) => name.as_ref(),
-        _ => return None,
-    };
+    let name = decl_name(ty)?;
     if ctx.enums.contains(name) {
         Some(ScalarTy::Int(32))
     } else {

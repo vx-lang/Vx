@@ -16,14 +16,18 @@ checks its standard output in one of two ways:
   error and exit code.
 - Otherwise, each `// EXPECT: ` line of the test is one line of the output, in order. The exit
   code must be 0, or the number of a `// EXIT: ` line. A negative number is the signal that
-  stopped the program: a Vx `panic` gives -6 (SIGABRT).
+  stopped the program: a Vx `panic` gives -6 (SIGABRT). The standard error must contain the
+  text of each `// STDERR: ` line, such as the message of the panic.
+
+A test path is first tried as given, and then in `frontends/lean/runtime/tests/`. A test that
+the runner cannot find fails.
 
 A test with `// ERROR: ` lines must not compile. The output of vxc must contain the text of each
 `// ERROR: ` line.
 
 It also runs `vxc --audit` on each test that compiles. The audit must list trusted code in the
-frontend only in `lean_trusted`. When the test imports `lean_trusted`, directly or through a
-module of `lean_core`, the audit must list at least one line in `lean_trusted`.
+frontend only in `lean_trusted`. When the test imports `lean_trusted`, directly or through
+modules of `lean_core` at any depth, the audit must list at least one line in `lean_trusted`.
 
 The runner writes the programs to `frontends/lean/tests/out/runtime/`. It exits with 1 when a test
 fails.
@@ -55,6 +59,7 @@ RUN_SECONDS = 120
 EXPECT = re.compile(r"^// EXPECT: ?(.*)$")
 EXIT = re.compile(r"^// EXIT: (-?\d+)$")
 ERROR = re.compile(r"^// ERROR: (.*)$")
+STDERR = re.compile(r"^// STDERR: (.*)$")
 IMPORT = re.compile(r"^import (lean_core|lean_trusted)::(\w+);", re.MULTILINE)
 # A line of the audit: the file, the line and the column of one trusted fact.
 AUDIT_LINE = re.compile(r"^(\S+):\d+:\d+: ")
@@ -162,13 +167,18 @@ def check_errors(test, work, vxc, errors):
 
 
 def uses_trusted(test):
-    """Whether the test imports lean_trusted, directly or through a module of lean_core."""
-    for package, module in IMPORT.findall(test.read_text()):
-        if package == "lean_trusted":
-            return True
-        source = RUNTIME / "lean_core" / f"{module}.vx"
-        if source.exists() and "import lean_trusted::" in source.read_text():
-            return True
+    """Whether the test imports lean_trusted, directly or through modules of lean_core at any
+    depth."""
+    seen = set()
+    sources = [test]
+    while sources:
+        for package, module in IMPORT.findall(sources.pop().read_text()):
+            if package == "lean_trusted":
+                return True
+            source = RUNTIME / "lean_core" / f"{module}.vx"
+            if source not in seen and source.exists():
+                seen.add(source)
+                sources.append(source)
     return False
 
 
@@ -226,6 +236,8 @@ def differences(expected, actual):
 
 def run_test(test, vxc):
     """Run one test. Answers None when it passes, and the reason when it fails."""
+    if not test.is_file():
+        return f"{test} does not exist"
     work = OUT / test.stem
     work.mkdir(parents=True, exist_ok=True)
     try:
@@ -245,8 +257,12 @@ def run_test(test, vxc):
                 raise Failure("the test has no `// EXPECT:` line and no Lean file beside it")
             stdout = "".join(line + "\n" for line in lines).encode()
             exits = [int(m.group(1)) for m in map(EXIT.match, text) if m]
-            # The stderr of a test with EXPECT lines is not checked.
+            # The stderr of a test with EXPECT lines is checked only for its STDERR lines.
             expected = (stdout, actual[1], exits[0] if exits else 0)
+            stderr = actual[1].decode(errors="replace")
+            for want in (m.group(1) for m in map(STDERR.match, text) if m):
+                if want not in stderr:
+                    raise Failure(f"the standard error does not contain {want!r}. It is:\n{stderr}")
     except Failure as e:
         return str(e)
     diff = differences(expected, actual)
@@ -264,7 +280,7 @@ def main():
         sys.exit(f"{args.vxc} is missing. Build it with: cargo build --release --bin vxc")
 
     tests = sorted(
-        t if t.is_absolute() else RUNTIME_TESTS / t for t in args.tests
+        t.resolve() if t.exists() else RUNTIME_TESTS / t for t in args.tests
     ) or sorted(RUNTIME_TESTS.glob("*.vx"))
     if not tests:
         sys.exit("no tests found")
