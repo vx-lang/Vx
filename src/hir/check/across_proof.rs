@@ -1412,7 +1412,8 @@ impl Proof<'_> {
 
     /// The least and the greatest value of `form`, when each of its variables is a loop index
     /// with known bounds, or `fallback` gives them. With `passes_only`, a value from outside the
-    /// loop counts as zero.
+    /// loop counts as zero. `None` also when a bound does not fit an `i128`, which an `i128`
+    /// index can cause.
     fn bounds(
         &self,
         form: &Affine,
@@ -1425,9 +1426,9 @@ impl Proof<'_> {
                 continue;
             }
             let (a, b) = self.index_range(v).or(fallback)?;
-            let (x, y) = (c as i128 * a, c as i128 * b);
-            lo += x.min(y);
-            hi += x.max(y);
+            let (x, y) = ((c as i128).checked_mul(a)?, (c as i128).checked_mul(b)?);
+            lo = lo.checked_add(x.min(y))?;
+            hi = hi.checked_add(x.max(y))?;
         }
         Some((lo, hi))
     }
@@ -1449,7 +1450,8 @@ impl Proof<'_> {
             return false;
         };
         if form.terms.keys().any(|v| v.ends_with("#outside")) {
-            hi - lo <= max - min
+            // For an `i128`, `max - min` is 2^128 - 1, which only a `u128` holds.
+            hi.abs_diff(lo) <= max.abs_diff(min)
         } else {
             min <= lo && hi <= max
         }

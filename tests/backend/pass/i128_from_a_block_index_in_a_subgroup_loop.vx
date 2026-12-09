@@ -1,0 +1,48 @@
+//===- i128_from_a_block_index_in_a_subgroup_loop.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Inside a `subgroups` loop, the kernel makes an `i128` from the index of the outer `blocks`
+// loop. The compiler checks that the passes of the loop write different elements. For an
+// `i128`, that check computed 2^128 - 1 in an `i128`, so a debug vxc stopped with an
+// overflow. SPIR-V has no 128-bit integer, so the region runs on the host.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: cannot become a `spirv64` device image: it computes with a 128-bit integer
+// CHECK: 9
+
+Memory CPU_DRAM {}
+Memory DEV {
+  within: Memory::CPU_DRAM, capacity: 1 GiB, bandwidth: 100 GB/s, managed: cached, scope: device
+}
+Topology Device {
+  arch: spirv64,
+  levels: [blocks(max_lanes: 1024, memory: cta), subgroups(lanes: 32), lanes(memory: thread)],
+  memory: Memory::DEV,
+  visible: [Memory::DEV],
+  transfer Memory::CPU_DRAM -> Memory::DEV : 10 GB/s,
+  transfer Memory::DEV -> Memory::CPU_DRAM : 10 GB/s
+}
+
+fn scale(out : &mut Tensor<f32, [16], Memory::DEV>) -> void {
+  spawn on(Topology::Device) {
+    for b in 0..4 across blocks {
+      for s in 0..4 across subgroups {
+        let wide = (b as i128) * 3;
+        out[b * 4 + s] = wide as f32;
+      }
+    }
+  }
+  return;
+}
+
+fn main() -> i32 {
+  let mut out = transfer(Tensor<f32, [16]>::fill(0.0), Memory::DEV);
+  scale(&mut out);
+  let h = transfer(out, Memory::CPU_DRAM);
+  println!("{}", h[15]);
+  return 0;
+}
