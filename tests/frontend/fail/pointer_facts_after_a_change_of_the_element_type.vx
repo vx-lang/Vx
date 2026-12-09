@@ -1,0 +1,135 @@
+//===- pointer_facts_after_a_change_of_the_element_type.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+//
+// A pointer to `i8` converts to a pointer to any type with no cast. `valid(raw, n)` says that `raw`
+// points at `n` bytes, not at `n` values of `f32` or `i64`. So after such a conversion in a `let`,
+// an assignment, an argument or a `return`, the compiler knows nothing about the pointer. A change
+// between integers of the same width, such as `i8` and `u8`, keeps what the compiler knows.
+
+import core::ptr;
+import std::rand;
+
+fn sum(p : *const i64, n : i64) -> i64
+requires valid(p, n)
+requires initialized(p, n) {
+  let mut s = 0i64;
+  for i in 0i64..n {
+    s = s + unsafe { p[i] };
+  }
+  return s;
+}
+
+fn count_bytes(p : *const u8, n : i64) -> i64
+requires valid(p, n)
+requires initialized(p, n) {
+  return n;
+}
+
+// Without the error, `fill_f32` writes 4 * n bytes into the n bytes of `raw`.
+// CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+5]]:14: this call to 'Rng::fill_f32' may not meet its precondition `valid(out, count)`
+fn fill_as_f32(raw : *mut i8, n : i32) -> i32
+requires valid(raw, n) {
+  let f : *mut f32 = raw;
+  let mut rng = Rng::seeded(1u64);
+  return rng.fill_f32(f, n);
+}
+
+// CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+6]]:10: this call to 'sum' may not meet its precondition `valid(p, n)`
+// CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+5]]:10: this call to 'sum' may not meet its precondition `initialized(p, n)`
+fn let_as_i64(raw : *const i8, n : i64) -> i64
+requires valid(raw, n)
+requires initialized(raw, n) {
+  let p : *const i64 = raw;
+  return sum(p, n);
+}
+
+// CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+7]]:10: this call to 'sum' may not meet its precondition `valid(p, n)`
+// CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+6]]:10: this call to 'sum' may not meet its precondition `initialized(p, n)`
+fn assign_as_i64(raw : *const i8, other : *const i64, n : i64) -> i64
+requires valid(raw, n)
+requires initialized(raw, n) {
+  let mut p : *const i64 = other;
+  p = raw;
+  return sum(p, n);
+}
+
+// CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+5]]:10: this call to 'sum' may not meet its precondition `valid(p, n)`
+// CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+4]]:10: this call to 'sum' may not meet its precondition `initialized(p, n)`
+fn argument_as_i64(raw : *const i8, n : i64) -> i64
+requires valid(raw, n)
+requires initialized(raw, n) {
+  return sum(raw, n);
+}
+
+// The literal is 8 bytes, not 8 values of `i64`.
+// CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+4]]:10: this call to 'sum' may not meet its precondition `valid(p, n)`
+// CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+3]]:10: this call to 'sum' may not meet its precondition `initialized(p, n)`
+fn literal_as_i64() -> i64 {
+  let p : *const i64 = "abcdefgh";
+  return sum(p, 8i64);
+}
+
+// CHECK: Error[E8012] at {{.*}}.vx:[[@LINE+4]]:3: `return_as_i64` says `valid(return, n)`, but the compiler cannot prove it at this `return`
+fn return_as_i64(raw : *const i8, n : i64) -> *const i64
+requires valid(raw, n)
+ensures valid(return, n) {
+  return raw;
+}
+
+fn same_bytes(raw : *const i8, n : i64) -> *const i8
+requires valid(raw, n)
+requires initialized(raw, n)
+ensures valid(return, n)
+ensures initialized(return, n) {
+  return raw;
+}
+
+// The `ensures` of `same_bytes` counts bytes.
+// CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+6]]:10: this call to 'sum' may not meet its precondition `valid(p, n)`
+// CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+5]]:10: this call to 'sum' may not meet its precondition `initialized(p, n)`
+fn call_result_as_i64(raw : *const i8, n : i64) -> i64
+requires valid(raw, n)
+requires initialized(raw, n) {
+  let p : *const i64 = same_bytes(raw, n);
+  return sum(p, n);
+}
+
+// `offset` keeps the element type of its argument, `i8`.
+// CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+7]]:10: this call to 'sum' may not meet its precondition `valid(p, n)`
+// CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+6]]:10: this call to 'sum' may not meet its precondition `initialized(p, n)`
+fn offset_as_i64(raw : *const i8, n : i64) -> i64
+requires 0i64 <= n
+requires valid(raw, n + 1i64)
+requires initialized(raw, n + 1i64) {
+  let p : *const i64 = offset(raw, 1i64);
+  return sum(p, n);
+}
+
+// The same element type and an integer of the same width keep what the compiler knows. No error.
+fn same_width(raw : *const i8, n : i64) -> i64
+requires valid(raw, n)
+requires initialized(raw, n) {
+  let q : *const i8 = raw;
+  let u : *const u8 = q;
+  return count_bytes(u, n) + count_bytes(raw, n);
+}
+
+// CHECK: 14 error(s) emitted
+
+fn main() -> i32 {
+  let mut x : i8 = 2i8;
+  let p : *mut i8 = &mut x;
+  let r = fill_as_f32(p, 1);
+  let c : *const i8 = &x;
+  let none : *const i64 = unsafe { 0 as *const i64 };
+  let s = let_as_i64(c, 1i64) + assign_as_i64(c, none, 1i64) + argument_as_i64(c, 1i64);
+  let _w = return_as_i64(c, 1i64);
+  let t = call_result_as_i64(c, 1i64) + offset_as_i64(c, 0i64);
+  return r + (s + t + literal_as_i64() + same_width(c, 1i64)) as i32;
+}

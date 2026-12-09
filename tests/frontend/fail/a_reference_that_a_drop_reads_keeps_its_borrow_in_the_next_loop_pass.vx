@@ -1,0 +1,43 @@
+//===- a_reference_that_a_drop_reads_keeps_its_borrow_in_the_next_loop_pass.vx - Vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Each pass of the loop gives `p` a new `Printer` that holds a reference to `x`. The assignment
+// drops the `Printer` of the pass before, and that drop reads its reference. So the reference
+// from the pass before is still in use when `x` changes, and the change is an error.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+
+struct Printer {
+  r : &i64,
+}
+
+impl Drop for Printer {
+  fn drop(self : &mut Printer) -> void {
+    println!("{}", *self.r);
+  }
+}
+
+fn a_holder_whose_drop_reads_the_reference() -> i64 {
+  let zero = 0i64;
+  let mut x = 1i64;
+  let mut p = Printer {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:5: `x` is assigned while it is borrowed
+    x = 7i64;
+    p = Printer {
+      r : &x
+    };
+  }
+  return 0i64;
+}
+
+fn main() -> i32 {
+  println!("{}", a_holder_whose_drop_reads_the_reference());
+  return 0;
+}

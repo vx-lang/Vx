@@ -1,0 +1,87 @@
+//===- a_store_through_a_mut_field_of_a_struct_keeps_the_vec_borrowed.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The field `h` of a `Cursor` is a `&mut` reference to a `Holder`. A call that gets the cursor
+// can store a reference to an element of `v` in that holder. Then `v` must not change while the
+// code still reads the holder. The cursor is the receiver of a method, or a `&mut` argument.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+import std::vec;
+
+struct Holder {
+  r : &i64,
+}
+
+struct Cursor {
+  h : &mut Holder,
+}
+
+impl Cursor {
+  fn set(self : &mut Cursor, x : &i64) -> void {
+    self.h.r = x;
+  }
+}
+
+fn set_through(c : &mut Cursor, x : &i64) -> void {
+  c.h.r = x;
+}
+
+fn one() -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(5i64);
+  return v;
+}
+
+fn through_a_method() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut c = Cursor {
+    h : &mut h
+  };
+  c.set(v.get_ref(0));
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *h.r;
+}
+
+fn through_a_function() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut c = Cursor {
+    h : &mut h
+  };
+  set_through(&mut c, v.get_ref(0));
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *h.r;
+}
+
+// This function is valid: `v` changes after the last read of the holder.
+fn after_the_last_read_of_the_holder() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut c = Cursor {
+    h : &mut h
+  };
+  set_through(&mut c, v.get_ref(0));
+  let n = *h.r;
+  v.push(6i64);
+  return n;
+}
+
+fn main() -> i32 {
+  return 0;
+}

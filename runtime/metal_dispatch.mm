@@ -567,6 +567,16 @@ void pushWord(std::vector<uint32_t> &words, int64_t value, const char *label,
 
 extern "C" void vx_metal_set_enabled(int on) { enabledHere = on ? 1 : 0; }
 
+// Sets the switch of this thread to `value`, and returns the old value. -1
+// follows VX_METAL. The task runtime keeps the switch of each task with the
+// task, so a task that turns the GPU off does not turn it off for the next
+// task on the same thread.
+extern "C" int vx_metal_swap_enabled(int value) {
+  int old = enabledHere;
+  enabledHere = value;
+  return old;
+}
+
 namespace {
 
 // The bytes of each tensor among the arguments of a launch, each one written.

@@ -62,6 +62,7 @@ pub(crate) struct TaskLocals {
     pub(crate) site: Option<crate::ffi::tasks::Site>,
     pub(crate) cancels: u32,
     pub(crate) select_turn: i64,
+    pub(crate) gpu: GpuSwitch,
 }
 
 impl TaskLocals {
@@ -72,6 +73,32 @@ impl TaskLocals {
         crate::ffi::tasks::swap_site(&mut self.site);
         crate::ffi::tasks::swap_cancels(&mut self.cancels);
         crate::ffi::wait::swap_select_turn(&mut self.select_turn);
+        self.gpu.swap_with_thread();
+    }
+}
+
+/// Whether the task sends its kernels to the Apple GPU, as `vx_metal_set_enabled` set it. The
+/// Metal runtime keeps it per thread. A new task starts at -1, which follows `VX_METAL`.
+pub(crate) struct GpuSwitch(i32);
+
+impl Default for GpuSwitch {
+    fn default() -> Self {
+        GpuSwitch(-1)
+    }
+}
+
+impl GpuSwitch {
+    fn swap_with_thread(&mut self) {
+        type Swap = unsafe extern "C" fn(i32) -> i32;
+        // Null when the program has no Metal runtime: on Linux, or with no Apple GPU kernel.
+        static SWAP: OnceLock<Option<Swap>> = OnceLock::new();
+        let swap = SWAP.get_or_init(|| {
+            let f = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"vx_metal_swap_enabled".as_ptr()) };
+            (!f.is_null()).then(|| unsafe { std::mem::transmute::<*mut libc::c_void, Swap>(f) })
+        });
+        if let Some(swap) = swap {
+            self.0 = unsafe { swap(self.0) };
+        }
     }
 }
 
@@ -1031,7 +1058,10 @@ mod tests {
 
     // Under qemu-aarch64, QEMU itself sometimes aborts in this test, with an assert in its
     // plugin code. `cargo test -- --ignored` still runs it.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     #[test]
     #[cfg_attr(
         target_arch = "aarch64",

@@ -568,14 +568,17 @@ impl InferLocals {
 fn push_unknown_pattern_bindings(pat: &crate::syntax::Pattern, locals: &mut InferLocals) {
     match pat {
         crate::syntax::Pattern::Identifier(n) => locals.push(n.clone(), None, None),
-        crate::syntax::Pattern::EnumVariant(_, _, Some(pats)) => {
+        crate::syntax::Pattern::EnumVariant {
+            payload: Some(pats),
+            ..
+        } => {
             for p in pats {
                 push_unknown_pattern_bindings(p, locals);
             }
         }
         crate::syntax::Pattern::Wildcard
         | crate::syntax::Pattern::Literal(_)
-        | crate::syntax::Pattern::EnumVariant(_, _, None) => {}
+        | crate::syntax::Pattern::EnumVariant { payload: None, .. } => {}
     }
 }
 
@@ -2835,20 +2838,22 @@ impl<'r> Lowerer<'r> {
         match pattern {
             crate::syntax::Pattern::Wildcard
             | crate::syntax::Pattern::Literal(_)
-            | crate::syntax::Pattern::EnumVariant(_, _, None) => {}
+            | crate::syntax::Pattern::EnumVariant { payload: None, .. } => {}
             crate::syntax::Pattern::Identifier(n) => {
                 locals.push(n.clone(), subj_lty.cloned(), subj_ast.cloned());
             }
-            crate::syntax::Pattern::EnumVariant(pattern_en, variant, Some(pats)) => {
+            crate::syntax::Pattern::EnumVariant {
+                enum_name,
+                type_args,
+                variant_name: variant,
+                payload: Some(pats),
+            } => {
                 let enum_ty = subj_ast
                     .cloned()
-                    .unwrap_or_else(|| Type::Enum(pattern_en.to_string().into(), None));
+                    .unwrap_or_else(|| pattern_enum_type(enum_name, type_args));
                 let payload_types: Option<Vec<Type>> = (|| {
-                    let (name, mut args) = nominal_name_and_args(deref_to_pointee(&enum_ty))?;
-                    if args.is_empty() {
-                        args = parse_struct_instance(name.as_ref()).1;
-                    }
-                    let data = self.registry.enum_data.get(base_name(name.as_ref()))?;
+                    let (name, args) = nominal_name_and_args(deref_to_pointee(&enum_ty))?;
+                    let data = self.registry.enum_data.get(name.as_ref())?;
                     let (_, payload) = data
                         .variants
                         .iter()
@@ -3159,20 +3164,22 @@ impl<'r> Lowerer<'r> {
         match pattern {
             crate::syntax::Pattern::Wildcard
             | crate::syntax::Pattern::Literal(_)
-            | crate::syntax::Pattern::EnumVariant(_, _, None) => {}
+            | crate::syntax::Pattern::EnumVariant { payload: None, .. } => {}
             crate::syntax::Pattern::Identifier(n) => {
                 locals.push(n.clone(), None, subj_ast.cloned());
             }
-            crate::syntax::Pattern::EnumVariant(pattern_en, variant, Some(pats)) => {
+            crate::syntax::Pattern::EnumVariant {
+                enum_name,
+                type_args,
+                variant_name: variant,
+                payload: Some(pats),
+            } => {
                 let enum_ty = subj_ast
                     .cloned()
-                    .unwrap_or_else(|| Type::Enum(pattern_en.to_string().into(), None));
+                    .unwrap_or_else(|| pattern_enum_type(enum_name, type_args));
                 let payload_types: Option<Vec<Type>> = (|| {
-                    let (name, mut args) = nominal_name_and_args(deref_to_pointee(&enum_ty))?;
-                    if args.is_empty() {
-                        args = parse_struct_instance(name.as_ref()).1;
-                    }
-                    let data = self.registry.enum_data.get(base_name(name.as_ref()))?;
+                    let (name, args) = nominal_name_and_args(deref_to_pointee(&enum_ty))?;
+                    let data = self.registry.enum_data.get(name.as_ref())?;
                     let (_, payload) = data
                         .variants
                         .iter()
@@ -3516,29 +3523,24 @@ impl<'r> Lowerer<'r> {
         // A data-carrying enum match (`match o { Option<i32>::Some(v) => .. None => .. }`, #242): the
         // subject is a `{ tag, payload }` aggregate, dispatched on its tag field. Detected from the
         // first `EnumVariant` pattern naming an enum with a payload-carrying variant.
-        if let Some(pattern_en) = m.arms.iter().find_map(|a| match &a.pattern {
-            crate::syntax::Pattern::EnumVariant(en, _, _) => {
-                let base = base_name(en);
+        if let Some(pattern_ty) = m.arms.iter().find_map(|a| match &a.pattern {
+            crate::syntax::Pattern::EnumVariant {
+                enum_name,
+                type_args,
+                ..
+            } => {
                 let has_payload = self
                     .registry
                     .enum_data
-                    .get(base)
+                    .get(enum_name.as_ref())
                     .is_some_and(|d| d.variants.iter().any(|(_, p)| !p.is_empty()));
-                has_payload.then(|| en.to_string())
+                has_payload.then(|| pattern_enum_type(enum_name, type_args))
             }
             _ => None,
         }) {
             // The subject retains concrete type arguments even when patterns still name generic parameters.
-            // Else the pattern's own name, which can carry the arguments (`Option<i32>::None()`).
-            let enum_ty = self.infer_ast_type(&m.expr).unwrap_or_else(|| {
-                let (base, args) = parse_struct_instance(&pattern_en);
-                let nominal = Type::Enum(base.as_str().into(), None);
-                if args.is_empty() {
-                    nominal
-                } else {
-                    Type::GenericInstance(Box::new(nominal), args)
-                }
-            });
+            // Else the pattern's own type, which can carry the arguments (`Option<i32>::None()`).
+            let enum_ty = self.infer_ast_type(&m.expr).unwrap_or(pattern_ty);
             return self.lower_data_match(m, deref_to_pointee(&enum_ty), result);
         }
         let mut subj = self.lower_expr(&m.expr)?;
@@ -3589,7 +3591,12 @@ impl<'r> Lowerer<'r> {
             self.close_blocks_to(depth);
             self.open_block();
             match &arm.pattern {
-                crate::syntax::Pattern::EnumVariant(enum_name, variant, payload) => {
+                crate::syntax::Pattern::EnumVariant {
+                    enum_name,
+                    variant_name: variant,
+                    payload,
+                    ..
+                } => {
                     if payload.as_ref().is_some_and(|p| !p.is_empty()) {
                         return Err(Decline::Unsupported {
                             what: "a tagged-union payload binding",
@@ -3805,7 +3812,11 @@ impl<'r> Lowerer<'r> {
             self.close_blocks_to(depth);
             self.open_block();
             match &arm.pattern {
-                crate::syntax::Pattern::EnumVariant(_, variant, payload_pats) => {
+                crate::syntax::Pattern::EnumVariant {
+                    variant_name: variant,
+                    payload: payload_pats,
+                    ..
+                } => {
                     let ordinal = data
                         .variants
                         .iter()
@@ -5527,10 +5538,9 @@ impl<'r> Lowerer<'r> {
     }
 
     /// The declared type of field `member` of the struct `name`, as written in the declaration.
-    /// A generic instance's name (`Holder<i32>`) names the declaration by its base.
     fn declared_struct_field_ty(&self, name: &Symbol, member: &Symbol) -> Option<Type> {
-        let (base_name, _) = parse_struct_instance(name.as_ref());
-        let base = Type::Struct(base_name.into(), None);
+        crate::syntax::types::assert_no_type_args_in_name(name);
+        let base = Type::Struct(name.clone(), None);
         let (_, declaration) = self
             .registry
             .aggregate_identities()
@@ -6452,9 +6462,9 @@ impl<'r> Lowerer<'r> {
     }
 
     /// The layout GID of a struct by name — the fallback for a monomorphized generic construction
-    /// (`Vec<i32> { .. }`) whose `StructInit` carries no checker-attached `type_id`. Resolves to the
-    /// *base* nominal's modelled layout (the display name a monomorphized instance renders under);
-    /// declines if the name is ambiguous (two distinct GIDs) so a wrong layout is never chosen. (#242)
+    /// (`Vec<i32> { .. }`, whose name is `Vec`) whose `StructInit` carries no checker-attached
+    /// `type_id`. Declines if the name is ambiguous (two distinct GIDs) so a wrong layout is never
+    /// chosen.
     fn struct_gid_by_name(&self, name: &Symbol) -> Option<TypeId> {
         self.registry.layout_gid_by_base_name(name.as_ref())
     }
@@ -8871,6 +8881,9 @@ fn try_lower<'r>(
 /// (generic, tensor, pointer, closure) or an aggregate whose layout is the not-yet-computed 0/0 stub
 /// (`align_bytes == 0`) — the caller then aborts, keeping the lowering atomic.
 fn lowered_ty(ty: &Type, registry: &ImmutableGlobalRegistry) -> Option<LoweredTy> {
+    if let Type::Struct(name, _) | Type::Enum(name, _) = ty {
+        crate::syntax::types::assert_no_type_args_in_name(name);
+    }
     // A token of `transfer_async` is its tensor: the copy is done when it is made. A token of a
     // lane copy is a number.
     if let Some(inner) = crate::syntax::types::transfer_token_inner(ty) {
@@ -9169,9 +9182,10 @@ pub(crate) fn binds_name(stmts: &[Statement], name: &Symbol) -> bool {
     fn in_pattern(p: &crate::syntax::Pattern, name: &Symbol) -> bool {
         match p {
             crate::syntax::Pattern::Identifier(n) => n == name,
-            crate::syntax::Pattern::EnumVariant(_, _, Some(parts)) => {
-                parts.iter().any(|p| in_pattern(p, name))
-            }
+            crate::syntax::Pattern::EnumVariant {
+                payload: Some(parts),
+                ..
+            } => parts.iter().any(|p| in_pattern(p, name)),
             _ => false,
         }
     }
@@ -9634,99 +9648,13 @@ fn named_without_side_effects(e: &Expr) -> bool {
 /// Deliberately not a type parse. Most callers want the enum's own name to look up its registered
 /// data, and parsing the arguments to a `Type` only to drop them invites the mistake of believing
 /// the round-trip preserved something.
-fn base_name(name: &str) -> &str {
-    name.split('<').next().unwrap_or(name)
-}
-
-/// Recover the arguments of a struct construction that has no attached type ID.
-fn parse_struct_instance(name: &str) -> (String, Vec<Type>) {
-    let Some(lt) = name.find('<') else {
-        return (name.to_string(), Vec::new());
-    };
-    let base = name[..lt].to_string();
-    let inner = &name[lt + 1..name.rfind('>').unwrap_or(name.len())];
-    let args = crate::syntax::split_type_args(inner)
-        .into_iter()
-        .map(parse_scalar_type_arg)
-        .collect();
-    (base, args)
-}
-
-/// Parse a type-argument string to a `Type`: a scalar spelling to its `ElementType`, anything else to
-/// a nominal `Struct` (name resolution is unavailable here; substitution only needs the leaf identity).
-fn parse_scalar_type_arg(s: &str) -> Type {
-    use ElementType::*;
-    // A pointer argument (`Option<*mut i8>`): the pointee parsed the same way.
-    if let Some(inner) = s.strip_prefix("*mut ") {
-        return Type::Pointer(Box::new(parse_scalar_type_arg(inner.trim())), None, true);
+/// The enum type that a variant pattern names: `Option<i32>` for `Option<i32>::Some(x)`.
+fn pattern_enum_type(enum_name: &Symbol, type_args: &Option<Vec<Type>>) -> Type {
+    let nominal = Type::Enum(enum_name.clone(), None);
+    match type_args {
+        Some(args) if !args.is_empty() => Type::GenericInstance(Box::new(nominal), args.clone()),
+        _ => nominal,
     }
-    if let Some(inner) = s.strip_prefix("*const ") {
-        return Type::Pointer(Box::new(parse_scalar_type_arg(inner.trim())), None, false);
-    }
-    // A reference argument (`Closure1<&i64, bool>`, a `filter` predicate). A reference is a
-    // pointer in a layout, whatever it points to.
-    if let Some(rest) = s.strip_prefix('&') {
-        let (inner, is_mut) = match rest.trim_start().strip_prefix("mut ") {
-            Some(inner) => (inner, true),
-            None => (rest, false),
-        };
-        return Type::Borrow {
-            inner: Box::new(parse_scalar_type_arg(inner.trim())),
-            mem_space: None,
-            is_mut,
-            region_id: 0,
-        };
-    }
-    // A tensor argument (`Sender<Tensor<f32, [4], Memory::W>>`), with its shape and memory.
-    if s.starts_with("Tensor<") {
-        let tokens = crate::lexer::Lexer::new(s).tokenize();
-        let mut parser = crate::parser::Parser::new(&tokens, s);
-        if let Ok(ty @ Type::Tensor(..)) = parser.parse_type() {
-            return ty;
-        }
-    }
-    // A vector argument (`Box<<4 x f64>>`).
-    if s.starts_with('<') {
-        let tokens = crate::lexer::Lexer::new(s).tokenize();
-        let mut parser = crate::parser::Parser::new(&tokens, s);
-        if let Ok(ty @ Type::Simd(..)) = parser.parse_type() {
-            return ty;
-        }
-    }
-    // A `const` argument (`Array<f32, 10>`) is the literal it was written as.
-    if s.chars().all(|c| c.is_ascii_digit()) && !s.is_empty() {
-        return Type::Const(Box::new(Expr::Number(crate::syntax::NumberExpr::new(
-            s.to_string(),
-            None,
-            crate::syntax::Span::default(),
-        ))));
-    }
-    let e = match s {
-        "i8" => I8,
-        "u8" => U8,
-        "i16" => I16,
-        "u16" => U16,
-        "i32" => I32,
-        "u32" => U32,
-        "i64" => I64,
-        "u64" => U64,
-        "usize" => USize,
-        "f16" => F16,
-        "bf16" => BF16,
-        "f32" => F32,
-        "f64" => F64,
-        "bool" | "Bool" => Bool,
-        // A nested instance (`Pair<Pair<i32>>` names `Pair<i32>` as its argument). Parsed into a
-        // real `GenericInstance` rather than a struct whose NAME happens to contain the
-        // spelling: the layout synthesizer already lays out an instance-typed field, and has no
-        // way to resolve a nominal name carrying angle brackets.
-        other if other.contains('<') => {
-            let (base, args) = parse_struct_instance(other);
-            return Type::GenericInstance(Box::new(Type::Struct(base.into(), None)), args);
-        }
-        other => return Type::Struct(other.to_string().into(), None),
-    };
-    Type::Scalar(e)
 }
 
 /// The MLIR scalar type string for an element type (`i32`, `f32`, `i1` for bool, …) — the flat-lowerer
@@ -9758,7 +9686,10 @@ fn nominal_name_and_args(ty: &Type) -> Option<(Symbol, Vec<Type>)> {
             let (name, _) = nominal_name_and_args(base)?;
             Some((name, args.clone()))
         }
-        Type::Struct(name, _) | Type::Enum(name, _) => Some((name.clone(), Vec::new())),
+        Type::Struct(name, _) | Type::Enum(name, _) => {
+            crate::syntax::types::assert_no_type_args_in_name(name);
+            Some((name.clone(), Vec::new()))
+        }
         _ => None,
     }
 }

@@ -11,14 +11,14 @@
 //
 // RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 // RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
-// CHECK: {{^}}. . . . . . . Q{{$}}
-// CHECK-NEXT: {{^}}. Q . . . . . .{{$}}
+// CHECK: {{^}}Q . . . . . . .{{$}}
 // CHECK-NEXT: {{^}}. . . . Q . . .{{$}}
-// CHECK-NEXT: {{^}}. . Q . . . . .{{$}}
-// CHECK-NEXT: {{^}}Q . . . . . . .{{$}}
-// CHECK-NEXT: {{^}}. . . . . . Q .{{$}}
-// CHECK-NEXT: {{^}}. . . Q . . . .{{$}}
+// CHECK-NEXT: {{^}}. . . . . . . Q{{$}}
 // CHECK-NEXT: {{^}}. . . . . Q . .{{$}}
+// CHECK-NEXT: {{^}}. . Q . . . . .{{$}}
+// CHECK-NEXT: {{^}}. . . . . . Q .{{$}}
+// CHECK-NEXT: {{^}}. Q . . . . . .{{$}}
+// CHECK-NEXT: {{^}}. . . Q . . . .{{$}}
 // CHECK-NEXT: {{^}}92 solutions{{$}}
 
 // ANCHOR: program

@@ -17,8 +17,6 @@ extern "C" {
 // Dispatch the matmul to the AMX (Accelerate) or ANE (CoreML)
 int vx_dispatch_amx(float *xout, float *x, float *w, int n, int d);
 int vx_dispatch_ane(float *xout, float *x, float *w, int n, int d);
-int vx_dispatch_ane_affine(float *out, float *x, float alpha, float beta,
-                           int length);
 
 #ifdef __cplusplus
 }
