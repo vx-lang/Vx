@@ -37,10 +37,29 @@ def translateProgram : TransM Vxlc.IR.Module := do
   let imports ← if st.usesPrim then pure [[← ident "lean_core", ← ident "prim"]] else pure []
   return { imports, items := items.toList }
 
+/-- The directory of the Lean toolchain that vxlc was built with. `LEAN_SYSROOT` can name it.
+Otherwise elan picks the `lean` of the current directory, so vxlc asks elan for its own version.
+vxlc must not load the `.olean` files of another Lean version. -/
+def findOwnSysroot : IO System.FilePath := do
+  let sysroot ← match ← IO.getEnv "LEAN_SYSROOT" with
+    | some root => pure root
+    | none =>
+      let toolchain := s!"leanprover/lean4:v{Lean.versionString}"
+      let out ← IO.Process.run { cmd := "lean", args := #["--print-prefix"],
+                                 env := #[("ELAN_TOOLCHAIN", some toolchain)] }
+      pure out.trimAscii.copy
+  let lean := (System.FilePath.mk sysroot) / "bin" / "lean"
+  let hash := (← IO.Process.run { cmd := lean.toString, args := #["--githash"] }).trimAscii.copy
+  unless hash == Lean.githash do
+    throw <| IO.userError s!"vxlc: {lean} is Lean commit {hash}, but vxlc was built with Lean \
+      {Lean.versionString} (commit {Lean.githash}). Install that version with elan, or set \
+      LEAN_SYSROOT to its directory."
+  return sysroot
+
 /-- Run Lean's frontend on `file`, and translate the program in it. Lean's messages, such as
 errors in the file, go to standard output, as `lean` writes them. -/
 unsafe def translateFile (file : System.FilePath) : IO Vxlc.IR.Module := do
-  initSearchPath (← findSysroot)
+  initSearchPath (← findOwnSysroot)
   enableInitializersExecution
   let input ← IO.FS.readFile file
   let some env ← Elab.runFrontend input {} file.toString `Main
