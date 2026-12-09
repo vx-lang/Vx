@@ -294,7 +294,8 @@ where
     match IntLit.of? .i32 n with
     | some l => pure l
     | none => throwError "vxlc: an exit code does not fit in an i32. This is a bug in vxlc."
-  /-- `return call;`, or `call; return;` when the function returns no value. -/
+  /-- `return call;`, or `call;` when the function returns no value. The call is the last
+  statement of its branch, so the function returns after it. -/
   returnStmt (call : VxExpr) : FnM Stmt := do
     if (← get).ret.isSome || (← get).isMain then return .ret (some call)
     return .expr call
