@@ -106,6 +106,11 @@ impl Fact {
         std::sync::Arc::unwrap_or_clone(self.0).expr
     }
 
+    /// The variables that the fact names, or `None` when it counts as naming every variable.
+    pub fn names(&self) -> Option<&[Symbol]> {
+        self.0.names.as_deref()
+    }
+
     /// Whether the fact names the variable `name`. The answer is that of `expr_mentions`.
     pub fn mentions(&self, name: &str) -> bool {
         let mentions = self.mentions_any(|n| n == name);
@@ -148,10 +153,11 @@ impl PartialEq<Expr> for Fact {
 
 #[derive(Clone)]
 pub struct ConstEvalState {
-    /// Scoped constant bindings, innermost last.
-    pub env: Vec<HashMap<Symbol, Value>>,
+    /// Scoped constant bindings, innermost last. Each `if` and `match` copies the list, so the
+    /// values of a scope keep them in shared shards.
+    pub env: Vec<crate::hir::scope_values::ScopeValues>,
     /// Constraints collected while checking the current function.
-    pub constraints: Vec<Fact>,
+    pub constraints: crate::hir::fact_list::FactList,
     /// The current function's `ensures`, which each `return` must satisfy.
     pub current_ensures: Vec<Expr>,
     /// The parameters that variables in the open scopes hide, innermost last.
@@ -791,6 +797,16 @@ pub const MAX_LOOP_STEPS: u64 = 1_000_000;
 pub const MAX_COMPTIME_CALLS: u64 = 200_000;
 
 impl ConstEvalState {
+    /// The values of the scope `scope`, to change.
+    pub fn scope_values_mut(&mut self, scope: usize) -> &mut crate::hir::scope_values::ScopeValues {
+        &mut self.env[scope]
+    }
+
+    /// Removes the value of `name` in the scope `scope`.
+    pub fn forget_value(&mut self, scope: usize, name: &str) {
+        self.env[scope].remove(name);
+    }
+
     /// Adds one fact for the prover.
     pub fn add_fact(&mut self, fact: Expr) {
         self.constraints.push(Fact::new(fact));
@@ -807,8 +823,8 @@ impl Default for ConstEvalState {
         Self {
             // One scope open from the start, matching `TypeChecker::scopes`. Deriving `Default`
             // would start with none, and the first `let` would have nowhere to bind.
-            env: vec![HashMap::new()],
-            constraints: Vec::new(),
+            env: vec![Default::default()],
+            constraints: Default::default(),
             current_ensures: Vec::new(),
             hidden_parameters: Vec::new(),
             call_depth: std::cell::Cell::new(0),

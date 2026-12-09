@@ -1089,7 +1089,7 @@ impl<'a> TypeChecker<'a> {
         self.borrow
             .bound_behind_ref
             .push(std::collections::HashSet::new());
-        self.consteval.env.push(std::collections::HashMap::new());
+        self.consteval.env.push(Default::default());
     }
 
     /// A scope the lowering frees at the end of: an `if` arm, a loop body. A tile placed inside
@@ -1114,7 +1114,7 @@ impl<'a> TypeChecker<'a> {
         self.borrow
             .bound_behind_ref
             .push(std::collections::HashSet::new());
-        self.consteval.env.push(std::collections::HashMap::new());
+        self.consteval.env.push(Default::default());
     }
 
     pub fn pop_scope(&mut self) {
@@ -1129,7 +1129,7 @@ impl<'a> TypeChecker<'a> {
             // After the scope, the name is an outer variable, or no variable. One pass over the
             // facts ends the facts about every variable of the scope.
             if !vars.is_empty() {
-                self.forget_value_facts(|fact| fact.mentions_any(|n| vars.contains_key(n)));
+                self.forget_value_facts_naming_any(|n| vars.contains_key(n));
             }
             declared_here = vars.into_keys().collect();
         }
@@ -2468,10 +2468,9 @@ impl<'a> TypeChecker<'a> {
                     .insert(name.clone(), v.clone());
             }
             if let Some(v) = outer_consteval.iter().rev().find_map(|s| s.get(&name)) {
+                let innermost = self.consteval.env.len() - 1;
                 self.consteval
-                    .env
-                    .last_mut()
-                    .unwrap()
+                    .scope_values_mut(innermost)
                     .insert(name, v.clone());
             }
         }

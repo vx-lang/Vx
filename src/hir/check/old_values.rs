@@ -227,11 +227,9 @@ impl crate::hir::TypeChecker<'_> {
             ensures: before,
             new_names,
         };
-        for fact in self.consteval.constraints.iter_mut() {
-            if super::raw::expr_mentions(fact, name) {
-                *fact = Fact::new(hidden.with_new_names(fact));
-            }
-        }
+        self.consteval.constraints.rewrite_naming(name, |fact| {
+            super::raw::expr_mentions(fact, name).then(|| Fact::new(hidden.with_new_names(fact)))
+        });
         self.consteval.hidden_parameters.push(hidden);
     }
 
@@ -252,11 +250,13 @@ impl crate::hir::TypeChecker<'_> {
                 let place = self.old_values.place_of(&id.name).clone();
                 old_names.insert(id.name.clone(), place);
             }
-            for fact in self.consteval.constraints.iter_mut() {
-                if old_names.keys().any(|n| super::raw::expr_mentions(fact, n)) {
-                    *fact = Fact::new(substitute_names(fact, &old_names));
-                }
-            }
+            let is_old = |n: &str| old_names.contains_key(n);
+            self.consteval
+                .constraints
+                .rewrite_naming_any(is_old, |fact| {
+                    let mentions = old_names.keys().any(|n| super::raw::expr_mentions(fact, n));
+                    mentions.then(|| Fact::new(substitute_names(fact, &old_names)))
+                });
         }
     }
 }
