@@ -935,8 +935,7 @@ impl<'a> TypeChecker<'a> {
                         if let (Expr::Identifier(id), Some(holder)) =
                             (&*f_expr, self.current_assignment_target.clone())
                         {
-                            self.borrow
-                                .copy_borrows(id.name.as_ref(), &holder, self.scopes.len());
+                            self.copy_borrows_tracked(id.name.as_ref(), &holder, self.scopes.len());
                             self.reborrow_mut_variable(id.name.as_ref(), &holder);
                         }
                         if let Some(holder) = self.current_assignment_target.clone() {
@@ -1066,11 +1065,13 @@ fn const_extent(ty: &Type) -> Type {
         Type::Generic(name, None)
             if !name.is_empty() && name.chars().all(|c| c.is_ascii_digit()) =>
         {
-            Type::Const(Box::new(Expr::Number(crate::syntax::NumberExpr::new(
-                name.to_string(),
-                None,
-                crate::syntax::Span::default(),
-            ))))
+            Type::Const(crate::syntax::ConstArg::new(Expr::Number(
+                crate::syntax::NumberExpr::new(
+                    name.to_string(),
+                    None,
+                    crate::syntax::Span::default(),
+                ),
+            )))
         }
         other => other.clone(),
     }

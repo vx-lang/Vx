@@ -5113,26 +5113,23 @@ impl<'c> LowerToMelior<'c> for NumberExpr {
     }
 }
 
-/// The type of the payload at `position` of the variant `vn` of `en`, with the type arguments
-/// that `en` names, such as `T` of `Result<T, E>::Ok`.
+/// The type of the payload at `position` of the variant `vn` of the enum `en`. The type
+/// arguments are the ones that the pattern writes, such as `T` of `Result<T, E>::Ok`, or else the
+/// ones of the matched value.
 pub(crate) fn variant_payload_type(
     gen: &MeliorGenerator<'_>,
     en: &str,
+    type_args: Option<&[syntax::Type]>,
     vn: &str,
     position: usize,
     scrutinee_ty: Option<&syntax::Type>,
 ) -> Option<syntax::Type> {
-    let (base, args) = match crate::parser::types::parse_type_text(en)? {
-        syntax::Type::GenericInstance(base, args) => (base.to_string(), args),
-        other => {
-            let args = match scrutinee_ty {
-                Some(syntax::Type::GenericInstance(_, args)) => args.clone(),
-                _ => Vec::new(),
-            };
-            (other.to_string(), args)
-        }
+    let args = match (type_args, scrutinee_ty) {
+        (Some(args), _) if !args.is_empty() => args.to_vec(),
+        (_, Some(syntax::Type::GenericInstance(_, args))) => args.clone(),
+        _ => Vec::new(),
     };
-    let base = crate::symbol::Symbol::from(base.split('<').next()?);
+    let base = crate::symbol::Symbol::from(en);
     let declared = gen
         .enums
         .get(&base)?
@@ -6251,6 +6248,19 @@ impl<'c> LowerToMelior<'c> for syntax::expr::AsCastExpr {
             // `coerce_type` cannot tell: it sees only the printed MLIR type, which has no
             // sign. The cast does know, because it kept the type it started from.
             if let Some(syntax::Type::Scalar(source_elem)) = self.source_ty.as_ref() {
+                if source_elem.is_float()
+                    && target_elem.int_bits().is_some()
+                    && *target_elem != syntax::ElementType::Bool
+                {
+                    let converted = super::cast_float_to_integer(
+                        gen,
+                        &block,
+                        source_val,
+                        target_elem,
+                        target_ty_mlir,
+                    )?;
+                    return Ok((converted, target_ty_mlir, block));
+                }
                 if *target_elem == syntax::ElementType::USize {
                     super::check_usize_cast(gen, &block, source_val, source_elem)?;
                 }
@@ -6628,7 +6638,7 @@ pub(crate) fn tensor_into_field<'c>(
         val_ty = plain_ty;
     }
     if val_ty != field_ty {
-        let field_is_desc = field_ty.to_string().starts_with("!llvm.struct<");
+        let field_is_desc = field_ty.is_llvm_struct_type();
         val = if gen.is_memref(&val_ty) && gen.is_memref(&field_ty) {
             // `memref<?xf32>` into a `memref<4xf32>` field, or the reverse: a `memref.cast`.
             super::cast_memref(gen, block, val, val_ty, field_ty)?

@@ -897,12 +897,17 @@ impl<'a> ProvWalk<'a> {
     fn bind(&mut self, pattern: &Pattern, v: Prov) {
         match pattern {
             Pattern::Identifier(name) => self.assign(name.as_ref(), v, None),
-            Pattern::EnumVariant(_, _, Some(parts)) => {
+            Pattern::EnumVariant {
+                payload: Some(parts),
+                ..
+            } => {
                 for p in parts {
                     self.bind(p, v);
                 }
             }
-            Pattern::EnumVariant(_, _, None) | Pattern::Wildcard | Pattern::Literal(_) => {}
+            Pattern::EnumVariant { payload: None, .. }
+            | Pattern::Wildcard
+            | Pattern::Literal(_) => {}
         }
     }
 

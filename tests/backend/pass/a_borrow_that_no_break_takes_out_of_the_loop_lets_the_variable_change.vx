@@ -1,0 +1,290 @@
+//===- a_borrow_that_no_break_takes_out_of_the_loop_lets_the_variable_change.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// In each function, `r` holds a reference to `x` at some point of a loop, and a later statement
+// changes `x`. No path takes that reference from that point to a read of `r` after the change.
+// So each function compiles.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}7{{$}}
+// CHECK-NEXT: {{^}}6{{$}}
+// CHECK-NEXT: {{^}}5{{$}}
+// CHECK-NEXT: {{^}}7{{$}}
+// CHECK-NEXT: {{^}}7{{$}}
+// CHECK-NEXT: {{^}}7{{$}}
+// CHECK-NEXT: {{^}}7{{$}}
+// CHECK-NEXT: {{^}}4{{$}}
+// CHECK-NEXT: {{^}}4{{$}}
+// CHECK-NEXT: {{^}}4{{$}}
+// CHECK-NEXT: {{^}}4{{$}}
+// CHECK-NEXT: {{^}}11{{$}}
+// CHECK-NEXT: {{^}}11{{$}}
+
+// `r` gets a new value before each `break`. The `r` that the `if` block declares holds a
+// reference to `x`, but that variable ends with the block.
+fn a_new_value_before_each_break(early : bool) -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let z = 3;
+  let mut r = &x;
+  loop {
+    if early {
+      r = &y;
+      let r = &x;
+      let _ = *r;
+      break;
+    }
+    r = &z;
+    break;
+  }
+  x = 5;
+  return *r + x;
+}
+
+// `r` holds the reference to `x` at the first `break`. The last read of `r` is before the change
+// of `x`.
+fn a_last_read_before_the_change(early : bool) -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let mut r = &x;
+  loop {
+    if early {
+      break;
+    }
+    r = &y;
+    break;
+  }
+  let value = *r;
+  x = 5;
+  return value + x;
+}
+
+// `r` holds the reference to `x` at the `continue`. The next pass gives `r` a new value before
+// its `break`.
+fn a_new_value_at_the_start_of_the_pass_after_a_continue(repeat : bool) -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let mut again = repeat;
+  let mut r = &y;
+  loop {
+    r = &y;
+    if again {
+      r = &x;
+      again = false;
+      continue;
+    }
+    break;
+  }
+  x = 3;
+  return *r + x;
+}
+
+// The statements after the first `break` never run. So the second `break` never leaves the loop
+// with the reference to `x`.
+fn a_break_after_a_break() -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let mut r = &y;
+  loop {
+    break;
+    r = &x;
+    break;
+  }
+  x = 5;
+  return *r + x;
+}
+
+// A `while true` loop never ends at its condition. It ends only at the `break`, after `r` got
+// a new value.
+fn a_while_true_loop_that_gives_a_new_value() -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let mut r = &x;
+  while true {
+    r = &y;
+    break;
+  }
+  x = 5;
+  return *r + x;
+}
+
+// The block of `if false` never runs. So its `break` never leaves the loop with the reference
+// to `x`.
+fn a_break_in_an_if_false() -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let mut r = &x;
+  loop {
+    if false {
+      break;
+    }
+    r = &y;
+    break;
+  }
+  x = 5;
+  return *r + x;
+}
+
+// The `else` block of `if true` never runs. So its `break` never leaves the loop with the
+// reference to `x`.
+fn a_break_in_the_else_of_an_if_true() -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let mut r = &x;
+  loop {
+    if true {
+      r = &y;
+      break;
+    } else {
+      break;
+    }
+  }
+  x = 5;
+  return *r + x;
+}
+
+// The statements after the `break` never run. So the `continue` never starts a pass while `r`
+// holds the reference to `x`.
+fn a_continue_after_a_break() -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let mut r = &y;
+  loop {
+    x = x + 1;
+    let _ = *r;
+    break;
+    r = &x;
+    continue;
+  }
+  return *r + x;
+}
+
+// The block of `if false` never runs. So its `continue` never starts a pass while `r` holds the
+// reference to `x`.
+fn a_continue_in_an_if_false() -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let mut r = &y;
+  loop {
+    x = x + 1;
+    let _ = *r;
+    r = &x;
+    if false {
+      continue;
+    }
+    r = &y;
+    break;
+  }
+  return *r + x;
+}
+
+// A pass starts while `r` holds a reference to `x` from the pass before. The body changes `x`,
+// and then gives `r` a new value before it reads `r`. The `while` loop cannot end between these
+// two statements.
+fn a_while_loop_that_gives_a_new_value_after_the_change() -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let mut r = &y;
+  let mut k = 0;
+  while k < 3 {
+    x = x + 1;
+    r = &y;
+    let _ = *r;
+    r = &x;
+    k = k + 1;
+  }
+  return *r;
+}
+
+// The same loop, written with `loop`. The `break` is in the other branch of the `if` that
+// changes `x`, so it cannot run after the change.
+fn a_break_in_the_other_branch_of_the_if_that_changes_the_variable() -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let mut r = &y;
+  let mut k = 0;
+  loop {
+    if k < 3 {
+      x = x + 1;
+    } else {
+      break;
+    }
+    r = &y;
+    let _ = *r;
+    r = &x;
+    k = k + 1;
+  }
+  return *r;
+}
+
+// A `break` can run after the change of `x` and before `r` gets a new value. But no code after
+// the loop reads `r`.
+fn a_break_to_code_that_does_not_read_the_reference() -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let mut r = &y;
+  let mut total = 0;
+  let mut k = 0;
+  loop {
+    total = total + *r;
+    x = x + 1;
+    if k == 2 {
+      break;
+    }
+    k = k + 1;
+    r = &y;
+    r = &x;
+  }
+  return total + x;
+}
+
+// The `break` of the inner loop can run after the change of `x`. The statement after the inner
+// loop gives `r` a new value before any read of `r`.
+fn a_break_of_an_inner_loop_to_a_new_value(c : bool) -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let mut r = &y;
+  let mut total = 0;
+  let mut k = 0;
+  loop {
+    if k == 3 {
+      break;
+    }
+    k = k + 1;
+    loop {
+      total = total + *r;
+      x = x + 1;
+      if c {
+        break;
+      }
+      r = &y;
+      break;
+    }
+    r = &y;
+    let _ = *r;
+    r = &x;
+  }
+  return total + x;
+}
+
+fn main() -> i32 {
+  println!("{}", a_new_value_before_each_break(true));
+  println!("{}", a_last_read_before_the_change(true));
+  println!("{}", a_new_value_at_the_start_of_the_pass_after_a_continue(true));
+  println!("{}", a_break_after_a_break());
+  println!("{}", a_while_true_loop_that_gives_a_new_value());
+  println!("{}", a_break_in_an_if_false());
+  println!("{}", a_break_in_the_else_of_an_if_true());
+  println!("{}", a_continue_after_a_break());
+  println!("{}", a_continue_in_an_if_false());
+  println!("{}", a_while_loop_that_gives_a_new_value_after_the_change());
+  println!("{}", a_break_in_the_other_branch_of_the_if_that_changes_the_variable());
+  println!("{}", a_break_to_code_that_does_not_read_the_reference());
+  println!("{}", a_break_of_an_inner_loop_to_a_new_value(true));
+  return 0;
+}

@@ -40,7 +40,7 @@ and 3 when Carol comes (`book_sat_who_comes_to_the_party.vx`):
 It prints:
 
 ```text
-sat: alice=false bob=false carol=true
+sat: alice=true bob=true carol=false
 sat: alice=true bob=true carol=false
 unsat: no guest list keeps each rule
 ```
@@ -89,14 +89,14 @@ solution, then counts all of them (`book_sat_eight_queens.vx`):
 It prints:
 
 ```text
-. . . . . . . Q
-. Q . . . . . .
-. . . . Q . . .
-. . Q . . . . .
 Q . . . . . . .
-. . . . . . Q .
-. . . Q . . . .
+. . . . Q . . .
+. . . . . . . Q
 . . . . . Q . .
+. . Q . . . . .
+. . . . . . Q .
+. Q . . . . . .
+. . . Q . . . .
 92 solutions
 ```
 
@@ -119,15 +119,21 @@ It prints:
 
 ```text
 3 pigeons, 2 holes: unsat
-9 clauses, 7 proof steps
-10 -2 0 7 8 2 3 6 0
-11 1 0 10 1 0
-12 -3 0 11 4 0
-13 -5 0 11 5 0
-14 4 0 12 2 0
-15 6 0 13 3 0
-16 0 15 14 9 0
-10 pigeons, 9 holes: unknown after 6154 conflicts
+9 clauses, 13 proof steps
+10 2 -3 0 1 4 0
+11 2 -5 0 1 5 0
+12 -3 -4 0 10 7 0
+13 -3 -6 0 10 8 0
+14 -5 -4 0 11 7 0
+15 -5 -6 0 11 8 0
+16 4 -5 0 2 6 0
+17 4 -6 0 2 13 0
+18 -5 -6 0 16 9 0
+19 -5 0 16 14 0
+20 -6 0 17 9 0
+21 -6 -5 0 17 14 0
+22 0 19 20 3 0
+10 pigeons, 9 holes: unknown after 6742 conflicts
 ```
 
 ### A proof of `Unsat`
@@ -147,16 +153,19 @@ id  literals  0  hints  0
   clause, the formula has no solution.
 
 To check a step, assume that its clause is false. Then use each hint in order. Each hint must force
-one more value. The clause of the last hint must become false. Step 10 says `-2`: pigeon 0 is not in
-hole 1. Assume that pigeon 0 is in hole 1. Then variable 2 is true.
+one more value. The clause of the last hint must become false. Step 10 says `2 -3`: pigeon 0 is in
+hole 1, or pigeon 1 is not in hole 0. Assume that both are false. Then variable 2 is false, and
+variable 3 is true.
 
 | Hint | Clause | What it gives |
 |---|---|---|
-| 7 | `-2 -4` | pigeon 1 is not in hole 1 |
-| 8 | `-2 -6` | pigeon 2 is not in hole 1 |
-| 2 | `3 4` | pigeon 1 is in hole 0 |
-| 3 | `5 6` | pigeon 2 is in hole 0 |
-| 6 | `-3 -5` | false: pigeons 1 and 2 are both in hole 0 |
+| 1 | `1 2` | pigeon 0 is in hole 0 |
+| 4 | `-1 -3` | false: pigeons 0 and 1 are both in hole 0 |
+
+Here the simplification before the search finds the answer alone, so the search makes no step.
+Steps 10 to 21 are resolvents of the variables that it eliminates (see below). Steps 19 and 20 give
+`-5` and `-6`: pigeon 2 is in no hole. Then clause 3, `5 6`, is false, and step 22 is the empty
+clause.
 
 A checker needs only this one check, so it can be short and simple. `lrat-check`, in the
 [drat-trim](https://github.com/marijnheule/drat-trim) repository, reads a DIMACS file and an LRAT
@@ -169,8 +178,27 @@ Some formulas need a very long search. A CDCL search that answers `Unsat` builds
 exponentially long in the number of pigeons. `set_step_limit` sets the most steps that one `solve`
 may take. A step is a value that the search gives a variable, or a *conflict*: a clause with each
 literal false. The limit counts steps, not seconds, so the answer is
-the same on each machine. In this run, the limit of 100,000 steps stopped the search after 6154
+the same on each machine. In this run, the limit of 100,000 steps stopped the search after 6742
 conflicts.
+
+## Simplification before the search
+
+Before its first search, `solve` simplifies the clauses, as the SatELite preprocessor of MiniSat
+does:
+
+- *Subsumption* removes a clause that contains all the literals of another clause. When the
+  shorter clause holds, the longer one holds too.
+- *Strengthening* removes a literal from a clause. Take `a b c` and `-a b`. Their resolvent is
+  `b c`, which has the literals of `a b c` but `a`. So `b c` replaces `a b c`.
+- *Variable elimination* removes a variable `v`. Each clause with `v` joins each clause with `-v`
+  into a *resolvent*, a clause without `v`. The resolvents replace the clauses of `v` when they
+  are no more than those clauses.
+
+After `Sat`, `value` gives each eliminated variable a value that makes its removed clauses hold. A
+clause that `add_clause` adds later on an eliminated variable brings back the clauses of the
+variable. `num_eliminated`, `num_subsumed` and `num_strengthened` count the changes, and
+`set_simplify(false)` turns the simplification off. On large formulas, such as those of the SAT
+Competition, the simplification can remove many variables and clauses before the search starts.
 
 ## Reading DIMACS files
 
@@ -205,8 +233,8 @@ makes one SAT variable for each bit of each number, and solves the clauses with 
 
 The SMT-LIB logic is `QF_BV`. Its numbers are bit-vectors: `(_ BitVec 32)` is a 32-bit number.
 The operators include `bvadd`, `bvsub`, `bvmul`, `bvand`, `bvor`, `bvxor`, `bvnot`, `bvneg`, the
-comparisons (`bvult`, `bvslt` and the others), `concat` and `extract`. Division, remainder and
-shifts are not there yet.
+shifts `bvshl`, `bvlshr` and `bvashr`, the comparisons (`bvult`, `bvslt` and the others), `concat`
+and `extract`. Division and remainder are not there yet.
 
 This program factors 143, and tests two claims about `+`, `|`, `&` and `^`
 (`book_smt_bit_vectors.vx`):
@@ -223,8 +251,8 @@ sat
  (y #x000d))
 unsat
 sat
-((a #x40000000)
- (b #xfffffffe))
+((a #x7ffffffe)
+ (b #x7ffffffe))
 ```
 
 - `get-value` gives values in hexadecimal: `x` is 11 and `y` is 13, and 11 × 13 = 143.
@@ -233,8 +261,9 @@ sat
 - To prove a fact for every value, assert that the fact is false. If the answer is `unsat`, no
   value makes the fact false. So `a + b == (a | b) + (a & b)` holds for each of the 2^64 pairs of
   32-bit numbers.
-- `a + b == a ^ b` does not hold. For the values above, `a + b` is `#x3ffffffe` and `a ^ b` is
-  `#xbffffffe`. Bit 30 is 1 in both numbers, so its carry changes bit 31 of the sum.
+- `a + b == a ^ b` does not hold. For the values above, `a + b` is `#xfffffffc` and `a ^ b` is
+  `#x00000000`. Each bit that is 1 in both numbers gives a carry to the next bit of the sum, and
+  `^` has no carry.
 
 After `(set-option :produce-proofs true)`, `(get-proof)` gives the LRAT proof of an `unsat`
 answer.

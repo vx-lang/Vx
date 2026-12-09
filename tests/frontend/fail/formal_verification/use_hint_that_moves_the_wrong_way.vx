@@ -1,0 +1,78 @@
+// RUN: not vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: not vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// `use_hint_32` of `packages/vx_pqc/field.vx` moves the high part up when the low part is above 0.
+// The copy here moves it down, and its contract says so. Then UseHint does not recover the high
+// part of r + z, and the prover must refuse the lemma. The other functions are copies from
+// `field.vx`.
+
+/// HighBits of FIPS 204, with gamma2 = (q - 1) / 32 = 261888.
+fn high_bits_32(a : i32) -> i32
+requires 0i32 <= a && a < 8380417i32
+ensures 0i32 <= return && return <= 15i32
+ensures (-261888i32 < a - return * 523776i32 && a - return * 523776i32 <= 261888i32) || (return == 0i32 && -261888i32 <= a - 8380417i32)
+ensures writes_only() {
+  // `& 15` maps 16, the result for the top values of a, to 0.
+  return (((((a + 127i32) >> 7) * 1025i32) + 2097152i32) >> 22) & 15i32;
+}
+
+/// LowBits of FIPS 204, with gamma2 = (q - 1) / 32.
+fn low_bits_32(a : i32) -> i32
+requires 0i32 <= a && a < 8380417i32
+ensures -261888i32 <= return && return <= 261888i32
+ensures return == a - high_bits_32(a) * 523776i32 || (high_bits_32(a) == 0i32 && return == a - 8380417i32)
+ensures writes_only() {
+  let a0 = a - high_bits_32(a) * 523776i32;
+  return a0 + ((4190208i32 - a0) >> 31) * 8380417i32;
+}
+
+/// r + z modulo q, in [0, q), for r in [0, q) and z in (-q, q).
+fn add_mod_q(r : i32, z : i32) -> i32
+requires 0i32 <= r && r < 8380417i32 && -8380417i32 < z && z < 8380417i32
+ensures 0i32 <= return && return < 8380417i32
+ensures return == r + z || return == r + z - 8380417i32 || return == r + z + 8380417i32
+ensures writes_only() {
+  // `>> 31` is -1 for a negative value, so each step adds q to a negative value.
+  let s = r + z;
+  let t = s - (s >> 31) * 8380417i32 - 8380417i32;
+  return t - (t >> 31) * 8380417i32;
+}
+
+/// MakeHint of FIPS 204, with gamma2 = (q - 1) / 32.
+fn make_hint_32(z : i32, r : i32) -> i32
+requires 0i32 <= r && r < 8380417i32 && -8380417i32 < z && z < 8380417i32
+ensures 0i32 <= return && return <= 1i32
+ensures (return == 1i32) == (high_bits_32(r) != high_bits_32(add_mod_q(r, z)))
+ensures writes_only() {
+  let d = high_bits_32(r) - high_bits_32(add_mod_q(r, z));
+  return 0i32 - (d >> 31) - ((0i32 - d) >> 31);
+}
+
+/// UseHint with the two directions swapped.
+fn use_hint_32(h : i32, r : i32) -> i32
+requires 0i32 <= r && r < 8380417i32 && 0i32 <= h && h <= 1i32
+ensures h == 1i32 || return == high_bits_32(r)
+ensures h == 0i32 || low_bits_32(r) > 0i32 || return == (high_bits_32(r) + 1i32) % 16i32
+ensures h == 0i32 || low_bits_32(r) <= 0i32 || return == (high_bits_32(r) + 15i32) % 16i32
+ensures writes_only() {
+  let r1 = high_bits_32(r);
+  if h == 0i32 {
+    return r1;
+  }
+  if low_bits_32(r) > 0i32 {
+    return (r1 - 1i32) & 15i32;
+  }
+  return (r1 + 1i32) & 15i32;
+}
+
+fn use_hint_recovers_the_high_bits_32(z : i32, r : i32) -> i32
+requires 0i32 <= r && r < 8380417i32 && -261888i32 <= z && z <= 261888i32
+ensures return == high_bits_32(add_mod_q(r, z)) {
+  // CHECK: Error[E8001]
+  // CHECK-SAME: Function 'use_hint_recovers_the_high_bits_32' cannot prove postcondition
+  return use_hint_32(make_hint_32(z, r), r);
+}
+
+fn main() -> i32 {
+  return use_hint_recovers_the_high_bits_32(1i32, 261888i32);
+}

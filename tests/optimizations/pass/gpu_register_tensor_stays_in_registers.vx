@@ -77,7 +77,7 @@ fn block_id() on Topology::Device -> i32 {
     } };
 }
 pub fn tiles_in_an_if(out: &mut Tensor<f32, [?], Memory::HBM>, a: &Tensor<i32, [?], Memory::HBM>,
-b: &Tensor<i32, [?], Memory::HBM>, sizes: &Tensor<i32, [?], Memory::HBM>) -> void {
+  b: &Tensor<i32, [?], Memory::HBM>, sizes: &Tensor<i32, [?], Memory::HBM>) -> void {
   spawn on(Topology::Device) {
     let lane: i32 = thread_id();
     let tile: i32 = block_id();
