@@ -22,6 +22,8 @@
 //===----------------------------------------------------------------------===//
 
 use super::super::*;
+use crate::hir::borrow_cx::BorrowKey;
+use crate::hir::env::BorrowRecord;
 use crate::hir::env::RefProvenance;
 
 impl<'a> TypeChecker<'a> {
@@ -751,7 +753,7 @@ impl<'a> TypeChecker<'a> {
                 }
             }
         }
-        let mut holders: Vec<(usize, bool, crate::symbol::Symbol, bool)> = Vec::new();
+        let mut holders: Vec<(usize, bool, BorrowKey, bool)> = Vec::new();
         for dest in destinations {
             let (i, arg, target, is_direct) =
                 (dest.arg_index, dest.expr, dest.target, dest.is_direct);
@@ -768,6 +770,7 @@ impl<'a> TypeChecker<'a> {
             let reads_a_reference = !matches!(arg, Expr::Borrow(_))
                 && (matches!(arg_ty, Type::Borrow { .. } | Type::Pointer(..))
                     || self.type_can_write_reference(&arg_ty));
+            let root_key = self.base_key(root.as_ref());
             // A call that gets `&mut c` can store through a field `h : &mut Holder` of `c`. So
             // the store lands in `h` too, as for a reference read from `c`.
             let writes_through_a_field = self.type_can_write_reference(&target);
@@ -776,45 +779,45 @@ impl<'a> TypeChecker<'a> {
                 && !writes_through_a_field
                 && (borrows_the_variable || !self.is_reference_variable(&root))
             {
-                holders.push((i, is_direct, root, false));
+                holders.push((i, is_direct, root_key, false));
                 continue;
             }
             // Through a reference read from `r`, the store lands in each variable that `r` holds
             // a `&mut` borrow of, and in what their `&mut` fields point at. A later read through
             // `r` sees the store too, so `r` also holds it. A number cannot hold the reference.
-            let mut reached: Vec<String> = Vec::new();
-            let mut pending = vec![root.to_string()];
-            while let Some(name) = pending.pop() {
-                if !reached.contains(&name) {
-                    pending.extend(self.borrow.mut_borrowed_by(&name));
-                    reached.push(name);
+            let mut reached: Vec<BorrowKey> = Vec::new();
+            let mut pending = vec![root_key.clone()];
+            while let Some(key) = pending.pop() {
+                if !reached.contains(&key) {
+                    pending.extend(self.borrow.mut_borrowed_by(&key));
+                    reached.push(key);
                 }
             }
-            let can_hold = |name: &String| {
-                name == root.as_ref()
+            let can_hold = |key: &BorrowKey| {
+                *key == root_key
                     || self
-                        .lookup(name)
-                        .is_some_and(|(t, _)| self.type_can_hold_reference(t))
+                        .type_at_key(key)
+                        .is_some_and(|t| self.type_can_hold_reference(t))
             };
-            for name in reached.into_iter().filter(can_hold) {
-                let for_caller = self.declared_once(&name)
+            // The parameters are the first scope of the function or of the closure open now
+            // that declares a name. An inner `let` of the same name is a variable of its own.
+            let floor = self.mono.closure_depths.last().copied().unwrap_or(0);
+            for key in reached.into_iter().filter(can_hold) {
+                let name: &str = key.name.as_ref();
+                let is_param_binding = key.scope_depth > floor
+                    && self.scopes[floor..key.scope_depth - 1]
+                        .iter()
+                        .all(|s| !s.contains_key(name));
+                let for_caller = is_param_binding
                     && self
                         .borrow
                         .current_params
-                        .get(name.as_str())
+                        .get(name)
                         .is_some_and(|t| self.type_can_write_reference(t));
-                holders.push((i, is_direct, name.as_str().into(), for_caller));
+                holders.push((i, is_direct, key, for_caller));
             }
         }
         for (i, is_direct, holder, for_caller) in holders {
-            let depth = self.borrow_scope_depth(Some(holder.as_ref()));
-            let held = |is_mut: bool, path: Vec<String>| crate::hir::env::BorrowRecord {
-                is_mut,
-                scope_depth: depth,
-                borrower_name: Some(holder.to_string()),
-                path,
-                carried_from: None,
-            };
             for (j, other) in all.iter().enumerate() {
                 if (j == i && is_direct) || !kept(j) {
                     continue;
@@ -827,7 +830,10 @@ impl<'a> TypeChecker<'a> {
                 let mut made = Vec::new();
                 // A `&mut` variable that the argument reads, as in `v.get_ref(0)`: the call can
                 // store a reference to what `v` points at.
-                let mut read: Vec<String> = Vec::new();
+                let mut read: Vec<BorrowKey> = Vec::new();
+                // An `if`, a `match` or an `unsafe` block. Its blocks have ended, and kept what
+                // its value borrows. A name in them can mean a variable that has ended.
+                let mut branch_values = Vec::new();
                 crate::syntax::visit_expr_pruned(other, &mut |e| {
                     if self.gives_a_value_with_no_reference(e) {
                         return false;
@@ -839,10 +845,14 @@ impl<'a> TypeChecker<'a> {
                                 self.lookup(id.name.as_ref()).map(|(t, _)| t),
                                 Some(Type::Borrow { is_mut: true, .. })
                             );
-                            let name = id.name.to_string();
-                            if is_mut_ref && name != holder.as_ref() && !read.contains(&name) {
-                                read.push(name);
+                            let key = self.base_key(id.name.as_ref());
+                            if is_mut_ref && key != holder && !read.contains(&key) {
+                                read.push(key);
                             }
+                        }
+                        Expr::If(_) | Expr::Match(_) | Expr::UnsafeBlock(_) => {
+                            branch_values.push(e.span());
+                            return false;
                         }
                         _ => {}
                     }
@@ -852,9 +862,12 @@ impl<'a> TypeChecker<'a> {
                 self.collect_passed_on_vars(other, &mut passed_on);
                 let read_is_mut = matches!(other_ty, Type::Borrow { is_mut: true, .. })
                     || self.type_can_write_reference(&other_ty);
-                let mut records: Vec<(String, crate::hir::env::BorrowRecord)> = read
+                let mut records: Vec<(BorrowKey, crate::hir::env::BorrowRecord)> = read
                     .into_iter()
-                    .map(|var| (var, held(read_is_mut, Vec::new())))
+                    .map(|var| {
+                        let record = BorrowRecord::held_by(&holder, read_is_mut, Vec::new());
+                        (var, record)
+                    })
                     .collect();
                 for (place, is_mut) in made {
                     let Some((base, path)) = Self::extract_base_and_path(&place) else {
@@ -862,7 +875,8 @@ impl<'a> TypeChecker<'a> {
                         passed_on.extend(self.reborrow_base_and_path(&place).map(|(r, _)| r));
                         continue;
                     };
-                    if base == holder.as_ref() {
+                    let base_key = self.base_key(&base);
+                    if base_key == holder {
                         continue;
                     }
                     // `&r.f` with `r` a reference points where `r` points.
@@ -870,22 +884,29 @@ impl<'a> TypeChecker<'a> {
                         passed_on.push(base);
                         continue;
                     }
-                    records.push((base, held(is_mut, path)));
+                    records.push((base_key, BorrowRecord::held_by(&holder, is_mut, path)));
+                }
+                let mut gives_a_branch_borrow = false;
+                for span in branch_values {
+                    gives_a_branch_borrow |= self.apply_expr_borrows(span, &holder);
                 }
                 // `keep(h, r)` after `let r = v.get_ref(0)` gives `h` the borrows that `r` holds.
+                let passed_on: Vec<BorrowKey> = passed_on
+                    .iter()
+                    .map(|var| self.base_key(var))
+                    .filter(|var| *var != holder)
+                    .collect();
                 let passes_a_borrow = passed_on
                     .iter()
-                    .any(|var| var != holder.as_ref() && !self.borrow.borrowed_by(var).is_empty());
-                if for_caller && (!records.is_empty() || passes_a_borrow) {
-                    self.borrow.held_until_return.insert(holder.to_string());
+                    .any(|var| !self.borrow.borrowed_by(var).is_empty());
+                if for_caller && (!records.is_empty() || passes_a_borrow || gives_a_branch_borrow) {
+                    self.borrow.held_until_return.insert(holder.clone());
                 }
                 for (base, record) in records {
                     self.borrow.record(&base, record);
                 }
                 for var in passed_on {
-                    if var != holder.as_ref() {
-                        self.copy_borrows_tracked(&var, holder.as_ref(), depth);
-                    }
+                    self.copy_borrows_tracked(&var, &holder);
                 }
             }
         }
@@ -900,19 +921,13 @@ impl<'a> TypeChecker<'a> {
     /// - a dereference: `*r` gives `r`
     /// - a struct or enum literal: `Pair { a : r, n : 1 }` gives `r`, and not the parts that
     ///   hold no reference
-    /// - an `if`, a `match` or an `unsafe` block: the value of each branch, so
-    ///   `if c { r } else { s }` gives `r` and `s`
+    /// - an `if`, a `match` or an `unsafe` block: nothing. Its blocks have ended, and kept what
+    ///   its value borrows (see `apply_expr_borrows`)
     /// - a call of a function or a closure: each argument that can hold a reference, so
     ///   `pick(r, 1)` gives `r`
     /// - a borrow: `&s` gives `s`. The call of a method of a struct borrows its receiver, so
     ///   `s.get()` gives `s`
     pub(crate) fn collect_passed_on_vars(&self, expr: &Expr, out: &mut Vec<String>) {
-        if let Some(values) = crate::syntax::branch_values(expr) {
-            for value in values {
-                self.collect_passed_on_vars(value, out);
-            }
-            return;
-        }
         match expr {
             Expr::Identifier(id) => {
                 if self.type_can_hold_reference(&self.check_expr_type_probe(expr)) {
@@ -959,8 +974,10 @@ impl<'a> TypeChecker<'a> {
         matches!(
             e,
             Expr::BinaryOp(_) | Expr::UnaryOp(_) | Expr::RelationalOp(_) | Expr::LogicalOp(_)
-        ) || (matches!(e, Expr::FunctionCall(_) | Expr::MethodCall(_))
-            && !self.type_can_hold_reference(&self.check_expr_type_probe(e)))
+        ) || (matches!(
+            e,
+            Expr::FunctionCall(_) | Expr::MethodCall(_) | Expr::IndirectCall(_)
+        ) && !self.type_can_hold_reference(&self.check_expr_type_probe(e)))
     }
 
     pub(crate) fn wrapped_mutable_references<'e>(
@@ -1193,34 +1210,6 @@ impl<'a> TypeChecker<'a> {
             Expr::AsCast(c) => vec![&*c.expr],
             _ => Vec::new(),
         }
-    }
-
-    /// The variables whose value `expr` can be: `a` for `a`, and `a` and `b` for
-    /// `if c { a } else { b }` and for a `match` whose arms end in `a` and `b`.
-    pub(crate) fn value_variables(expr: &Expr) -> Vec<crate::symbol::Symbol> {
-        fn add(expr: &Expr, found: &mut Vec<crate::symbol::Symbol>) {
-            let mut add_block = |stmts: &[Statement]| {
-                if let Some(Statement::ExprStmt(e)) = stmts.last() {
-                    if !e.has_semi {
-                        add(&e.expr, found);
-                    }
-                }
-            };
-            match expr {
-                Expr::Identifier(id) => found.push(id.name.clone()),
-                // `f as || -> i64` is `f`, with the type written out.
-                Expr::AsCast(c) => add(&c.expr, found),
-                Expr::If(i) => {
-                    add_block(&i.then_block);
-                    add_block(i.else_block.as_deref().unwrap_or_default());
-                }
-                Expr::Match(m) => m.arms.iter().for_each(|a| add_block(&a.body)),
-                _ => {}
-            }
-        }
-        let mut found = Vec::new();
-        add(expr, &mut found);
-        found
     }
 
     /// The variable a place expression is rooted in, and whether the path goes through a

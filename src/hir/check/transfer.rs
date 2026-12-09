@@ -937,11 +937,11 @@ impl<'a> TypeChecker<'a> {
                 "@{}:{}:{}:{}",
                 span.line, span.column, span.length, span.expansion
             )
-        } else if let Some(name) = &self.current_assignment_target {
+        } else if let Some(name) = self.value_target() {
             // A synthesized placement carrying no position: fall back to the binding, which is
             // what this keyed on before and is stable across the second visit. Two shadowed
             // placements that *both* lack a position still collapse, exactly as they did before.
-            name.clone()
+            name.name.to_string()
         } else {
             self.traffic.placement_site += 1;
             format!("@site{}", self.traffic.placement_site)
@@ -953,8 +953,8 @@ impl<'a> TypeChecker<'a> {
         // anything placed after it. Giving it a scope of its own says exactly that: no later
         // placement has this chain as a prefix, so no later peak counts it.
         let never_read = !self.traffic.consumed_by_transfer
-            && match &self.current_assignment_target {
-                Some(name) => !self.borrow.is_variable_ever_read(name),
+            && match self.value_target() {
+                Some(name) => !self.borrow.is_variable_ever_read(&name.name),
                 None => false,
             };
         let mut scope = self.traffic.scope_chain.clone();
@@ -2406,9 +2406,8 @@ impl<'a> TypeChecker<'a> {
         // is the boundary contract's conclusion; fall back to the producer's
         // own statically-known constant, else the coarse visibility check.
         let asserted_val = self
-            .current_assignment_target
-            .as_ref()
-            .and_then(|tgt| self.seam.contracts.get(tgt).copied());
+            .value_target()
+            .and_then(|tgt| self.seam.contracts.get(tgt.name.as_ref()).copied());
         let known_val = asserted_val.or_else(|| self.const_value_of(&buffer));
         // A hop over a *declared* `relaxed` edge is relaxed too, not just the caller's
         // `*_relaxed` intrinsic escape hatch: route it through the same seam obligation so a

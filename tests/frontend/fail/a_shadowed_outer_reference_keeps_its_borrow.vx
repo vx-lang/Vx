@@ -1,0 +1,263 @@
+//===- a_shadowed_outer_reference_keeps_its_borrow.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// An inner block can declare a variable with the same name as an outer reference or tensor view.
+// The outer variable still holds its borrow while later code reads it. Each function here changes
+// a `Vec` or a tensor while an outer variable or a closure still borrows it. The last functions
+// check that an outer view of raw memory stays such a view, and that `let r = r[0]` in the same
+// block borrows what the old `r` borrowed.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+import std::vec;
+
+struct Holder {
+  r : &i64,
+}
+
+fn one() -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(5i64);
+  return v;
+}
+
+// The inner `r` in the loop has the same name as the outer `r`, which still points into `w`.
+fn outer_reference_in_a_loop_with_same_name_inner_r() -> i64 {
+  let v = one();
+  let mut w = one();
+  let mut sum = 0i64;
+  let r = w.get_ref(0);
+  loop {
+    let r = v.get_ref(0);
+    sum = sum + *r;
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'w' as mutable
+    w.push(6i64);
+    break;
+  }
+  return sum + *r;
+}
+
+// Reassigning an inner `let mut r` does not end the borrow that the outer `r` holds on `v`.
+fn inner_mut_r_reassigned_inside_an_if(c : bool) -> i64 {
+  let mut v = one();
+  let w = one();
+  let u = one();
+  let r = v.get_ref(0);
+  let mut sum = 0i64;
+  if c {
+    let mut r = w.get_ref(0);
+    r = u.get_ref(0);
+    sum = sum + *r;
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+  }
+  return sum + *r;
+}
+
+// Mutating `v` before `break` while an inner `r` hides the outer `r` still conflicts.
+fn mutate_before_break_while_outer_r_is_hidden(c : bool) -> i64 {
+  let mut v = one();
+  let w = one();
+  let mut sum = 0i64;
+  let r = v.get_ref(0);
+  loop {
+    let r = w.get_ref(0);
+    sum = sum + *r;
+    if c {
+      // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:9: Cannot borrow 'v' as mutable
+      v.push(6i64);
+      break;
+    }
+    break;
+  }
+  return sum + *r;
+}
+
+// The `while` body reads outer `r` before declaring an inner `r`, so the next pass reads outer `r`.
+fn read_outer_r_before_inner_r_in_a_while_loop() -> i64 {
+  let mut v = one();
+  let w = one();
+  let mut sum = 0i64;
+  let mut i = 0i64;
+  let r = v.get_ref(0);
+  while i < 2i64 {
+    sum = sum + *r;
+    let r = w.get_ref(0);
+    sum = sum + *r;
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    i = i + 1i64;
+  }
+  return sum;
+}
+
+// The closure `f` borrows `h`, and `h` holds a reference into `v`.
+fn closure_borrows_a_struct_holding_a_reference() -> i64 {
+  let mut v = one();
+  let h = Holder {
+    r : v.get_ref(0)
+  };
+  let f = || -> i64 {
+    *h.r
+  };
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return f();
+}
+
+// The `for` loop variable `r` hides the outer `r`, which still points into `v`.
+fn for_loop_variable_hides_outer_r() -> i64 {
+  let mut v = one();
+  let mut sum = 0i64;
+  let r = v.get_ref(0);
+  for r in 0i64..2i64 {
+    sum = sum + r;
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+  }
+  return sum + *r;
+}
+
+// An inner `let r = 1.0f32` does not erase the view record of the outer tensor view `r`.
+fn inner_scalar_does_not_erase_outer_tensor_view(c : bool) -> Tensor<f32, [2]> {
+  let a = Tensor<f32, [2, 2]>::fill(1.0f32);
+  let r = a[0];
+  let mut sum = 0.0f32;
+  if c {
+    let r = 1.0f32;
+    sum = sum + r;
+  }
+  let _keep = sum;
+  // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:3: this returns a view of `a`
+  return r;
+}
+
+// An inner tensor view `r` does not replace the outer view `r` of `a` with a view of `b`.
+fn inner_tensor_view_does_not_overwrite_outer_view(c : bool) -> f32 {
+  let mut a = Tensor<f32, [2, 2]>::fill(1.0f32);
+  let mut b = Tensor<f32, [2, 2]>::fill(2.0f32);
+  let r = a[0];
+  let mut sum = 0.0f32;
+  if c {
+    let r = b[0];
+    sum = sum + r[0];
+  }
+  let u = r.reshape([2]);
+  b[0][0] = 3.0f32;
+  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:7: `a[0][0]` is assigned while it is borrowed
+  a[0][0] = 4.0f32;
+  return sum + u[0];
+}
+
+// An inner tensor view `r` in a loop does not drop the outer view `r`'s borrow on `a`.
+fn inner_tensor_view_in_a_loop_keeps_outer_view_borrow() -> f32 {
+  let mut a = Tensor<f32, [2, 2]>::fill(1.0f32);
+  let b = Tensor<f32, [2, 2]>::fill(2.0f32);
+  let r = a[0];
+  let mut sum = 0.0f32;
+  loop {
+    let r = b[0];
+    sum = sum + r[0];
+    // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:9: `a[0][0]` is assigned while it is borrowed
+    a[0][0] = 3.0f32;
+    break;
+  }
+  return sum + r[0];
+}
+
+// The value of the inner `let s` assigns the outer `s`, so the outer `s` borrows `v`.
+fn outer_reference_assigned_in_the_value_of_an_inner_let(c : bool) -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut s = &zero;
+  let mut sum = 0i64;
+  if c {
+    let s = if c {
+      s = v.get_ref(0);
+      &zero
+    } else {
+      &zero
+    };
+    sum = sum + *s;
+  }
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *s + sum;
+}
+
+// The value of the inner `let h` assigns a field of the outer `h`.
+fn outer_field_assigned_in_the_value_of_an_inner_let(c : bool) -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut sum = 0i64;
+  if c {
+    let h = if c {
+      h.r = v.get_ref(0);
+      1i64
+    } else {
+      2i64
+    };
+    sum = sum + h;
+  }
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *h.r + sum;
+}
+
+// An inner `v` does not make the outer `v`, a view of a `*const` pointer, writable.
+fn inner_variable_keeps_the_outer_const_pointer_view(p : *const f32, c : bool) -> void {
+  let mut v = unsafe { tensor_view_2d(p, 2, 2) };
+  if c {
+    let v = 1.0f32;
+    let _x = v;
+  }
+  // CHECK: Error[E4006] at {{.*}}.vx:[[@LINE+1]]:7: this assigns to memory through `v`, a view
+  v[0][0] = 1.0f32;
+}
+
+// An inner `v` does not make the outer `v`, a view of raw memory, a tensor of its own.
+fn inner_variable_keeps_the_outer_raw_pointer_view(p : *mut f32, c : bool) -> Tensor<f32, [2, 2]> {
+  let v = unsafe { tensor_view_2d(p, 2, 2) };
+  if c {
+    let v = 1.0f32;
+    let _x = v;
+  }
+  // CHECK: Error[E4011] at {{.*}}.vx:[[@LINE+1]]:3: this returns a view of memory from a raw pointer
+  return v;
+}
+
+// `let r = r[0]` makes a view of the old `r`, so the new `r` is a view of `a`.
+fn view_of_a_view_with_the_same_name() -> f32 {
+  let mut a = Tensor<f32, [2, 2, 2]>::fill(1.0f32);
+  let r = a[0];
+  let r = r[0];
+  let u = r.reshape([2]);
+  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:10: `a[0][0][0]` is assigned while it is borrowed
+  a[0][0][0] = 9.0f32;
+  return u[0];
+}
+
+// Shadowing an immutable outer tensor does not bypass the E4010 check on a `mut` sub-view of it.
+fn shadowed_immutable_outer_tensor_rejects_mut_subview(c : bool) -> i64 {
+  let a = Tensor<i64, [2, 2, 2]>::new();
+  let v0 = a[0];
+  if c {
+    let a = 0i64;
+    // CHECK: Error[E4010] at {{.*}}.vx:[[@LINE+1]]:5: `a` is not declared `mut`, so a view of it cannot be declared `mut`
+    let mut v1 = v0[0];
+    v1[0] = 5i64;
+    let _x = a;
+  }
+  return a[0][0][0];
+}
+
+// CHECK: 15 error(s) emitted
+fn main() -> i32 {
+  return 0;
+}

@@ -1,0 +1,629 @@
+//===- a_branch_field_enum_or_unsafe_reference_keeps_its_borrow.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A reference into `v` can leave a branch through a struct field, a field assignment, an enum
+// payload, an `unsafe` block, a by-value `match` binding, or a branch that reuses the name `v`.
+// It can also leave through an `if` that a `match` reads, an `if` given to a call, or a raw
+// pointer branch or field read. In each function here, the borrowed owner must stay borrowed
+// while the resulting value is still read. The last functions do the same with tensor views,
+// generic calls, and raw pointers.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+import std::vec;
+
+struct Holder {
+  r : &i64,
+}
+
+enum Maybe {
+  Some(&i64),
+  None
+}
+
+fn keep(h : &mut Holder, x : &i64) -> void {
+  h.r = x;
+}
+
+fn first(a : &i64, _b : &i64) -> &i64 {
+  return a;
+}
+
+fn push_and_read(x : &i64, w : &mut Vec<i64>) -> i64 {
+  w.push(6i64);
+  return *x;
+}
+
+fn one() -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(5i64);
+  return v;
+}
+
+fn pass<T>(x : T) -> T {
+  return x;
+}
+
+struct FnBox {
+  f : fn(&i64) -> &i64,
+}
+
+struct GenericHolder<T> {
+  r : &i64,
+  v : T,
+}
+
+fn get_v<T>(h : GenericHolder<T>) -> T {
+  return h.v;
+}
+
+struct Box1<T> {
+  val : T,
+}
+
+fn unbox<T>(b : &Box1<T>) -> T {
+  return b.val;
+}
+
+struct PtrHolder {
+  p : *const i64,
+}
+
+impl PtrHolder {
+  fn wrap(self : &PtrHolder, r : &i64) -> PtrHolder {
+    return PtrHolder {
+      p : r as *const i64
+    };
+  }
+}
+
+fn make_ptr_holder(r : &i64) -> PtrHolder {
+  return PtrHolder {
+    p : r as *const i64
+  };
+}
+
+fn id_ref(x : &i64) -> &i64 {
+  return x;
+}
+
+fn struct_field_returned_from_an_if(c : bool) -> i64 {
+  let mut v = one();
+  let w = one();
+  let s = if c {
+    let h = Holder {
+      r : v.get_ref(0)
+    };
+    h.r
+  } else {
+    w.get_ref(0)
+  };
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *s;
+}
+
+fn struct_field_returned_from_a_match(n : i32) -> i64 {
+  let mut v = one();
+  let w = one();
+  let s = match n {
+    0 => {
+      let h = Holder {
+        r : v.get_ref(0)
+      };
+      h.r
+    }
+    _ => {
+      w.get_ref(0)
+    }
+  };
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *s;
+}
+
+fn field_assigned_from_struct_field_in_an_if(c : bool) -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  h.r = if c {
+    let h2 = Holder {
+      r : v.get_ref(0)
+    };
+    h2.r
+  } else {
+    &zero
+  };
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *h.r;
+}
+
+fn field_assigned_from_an_unsafe_block() -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  h.r = unsafe { let q = v.get_ref(0); q };
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *h.r;
+}
+
+fn enum_payload_holds_a_local_reference() -> i64 {
+  let mut v = one();
+  let q = v.get_ref(0);
+  let m = Maybe::Some(q);
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return match m {
+    Maybe::Some(r) => {
+      *r
+    }
+    Maybe::None => {
+      0i64
+    }
+  };
+}
+
+fn enum_payload_returned_from_an_if(c : bool) -> i64 {
+  let mut v = one();
+  let m = if c {
+    let q = v.get_ref(0);
+    Maybe::Some(q)
+  } else {
+    Maybe::None
+  };
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return match m {
+    Maybe::Some(r) => {
+      *r
+    }
+    Maybe::None => {
+      0i64
+    }
+  };
+}
+
+fn unsafe_block_returns_a_local_reference() -> i64 {
+  let mut v = one();
+  let s = unsafe { let q = v.get_ref(0); q };
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *s;
+}
+
+fn by_value_match_binding_from_an_enum_with_a_local_reference() -> i64 {
+  let mut v = one();
+  let q = v.get_ref(0);
+  let m = Maybe::Some(q);
+  let mut total = 0i64;
+  match m {
+    Maybe::Some(r) => {
+      // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:9: Cannot borrow 'v' as mutable
+      v.push(6i64);
+      total = *r;
+    }
+    Maybe::None => {}
+  }
+  return total;
+}
+
+fn call_stores_reference_from_a_branch_local(c : bool) -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  keep(&mut h, if c {
+    let q = v.get_ref(0);
+    q
+  } else {
+    &zero
+  });
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *h.r;
+}
+
+fn call_stores_struct_field_from_a_branch_local(c : bool) -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  keep(&mut h, if c {
+    let h2 = Holder {
+      r : v.get_ref(0)
+    };
+    h2.r
+  } else {
+    &zero
+  });
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *h.r;
+}
+
+// Reusing the name `v` inside the branch borrows the outer `v` and reports E4003, not E4005.
+fn branch_reuses_borrowed_vector_name(c : bool) -> i64 {
+  let mut v = one();
+  let w = one();
+  let s = if c {
+    let v = v.get_ref(0);
+    v
+  } else {
+    w.get_ref(0)
+  };
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *s;
+}
+
+// A `match` on an `if` binds `r` to the reference that the `if` copied into its enum value.
+fn match_on_if_returning_copied_enum(c : bool) -> i64 {
+  let mut v = one();
+  let outer_r = v.get_ref(0);
+  let mut total = 0i64;
+  match (if c {
+    let q = outer_r;
+    Maybe::Some(q)
+  } else {
+    Maybe::None
+  }) {
+    Maybe::Some(r) => {
+      // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:9: Cannot borrow 'v' as mutable
+      v.push(6i64);
+      total = *r;
+    }
+    Maybe::None => {}
+  }
+  return total;
+}
+
+// The same `match`, but a `let` takes its value. `r` still borrows `v`.
+fn let_takes_a_match_on_an_if(c : bool) -> i64 {
+  let mut v = one();
+  let outer_r = v.get_ref(0);
+  let mut out = 0i64;
+  let _unused = match (if c {
+    let q = outer_r;
+    Maybe::Some(q)
+  } else {
+    Maybe::None
+  }) {
+    Maybe::Some(r) => {
+      // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:9: Cannot borrow 'v' as mutable
+      v.push(6i64);
+      out = *r;
+      0i64
+    }
+    Maybe::None => {
+      0i64
+    }
+  };
+  return out;
+}
+
+// `first` returns its first argument, the value of the `if`, so `s` borrows `v`.
+fn call_returns_its_if_argument(c : bool) -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let s = first(if c {
+    let q = v.get_ref(0);
+    q
+  } else {
+    &zero
+  }, &zero);
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *s;
+}
+
+// The call gets a reference into `v` and `&mut v` at the same time. The error is at `&mut v`.
+fn if_argument_and_mut_argument_of_one_call(c : bool) -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+6]]:6: Cannot borrow 'v' as mutable
+  let n = push_and_read(if c {
+    let q = v.get_ref(0);
+    q
+  } else {
+    &zero
+  }, &mut v);
+  return n;
+}
+
+// `rr = &h.r` reaches `v` through `h`.
+fn reference_to_a_field_read_after_the_push() -> i64 {
+  let mut v = one();
+  let h = Holder {
+    r : v.get_ref(0)
+  };
+  let rr = &h.r;
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return **rr;
+}
+
+// `r` is a view of `a` that the branch variable `q` made.
+fn branch_view_is_reshaped(c : bool) -> f32 {
+  let mut a = Tensor<f32, [2, 2]>::fill(1.0f32);
+  let b = Tensor<f32, [2, 2]>::fill(2.0f32);
+  let r = if c {
+    let q = a[0];
+    q
+  } else {
+    b[0]
+  };
+  let u = r.reshape([2]);
+  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:7: `a[0][0]` is assigned while it is borrowed
+  a[0][0] = 9.0f32;
+  return u[0];
+}
+
+// `r` is a view of `a`, a tensor of this function.
+fn branch_view_of_a_local_is_returned(c : bool) -> Tensor<f32, [2]> {
+  let a = Tensor<f32, [2, 2]>::fill(1.0f32);
+  let r = if c {
+    let q = a[0];
+    q
+  } else {
+    Tensor<f32, [2]>::fill(0.0f32)
+  };
+  // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:3: this returns a view of `a`
+  return r;
+}
+
+// `r` is a view of the inner `a`, which ends with its branch.
+fn branch_view_of_an_inner_tensor_leaves_its_block(c : bool) -> f32 {
+  let a = Tensor<f32, [2, 2]>::fill(1.0f32);
+  let b = Tensor<f32, [2, 2]>::fill(2.0f32);
+  // CHECK: Error[E4005] at {{.*}}.vx:[[@LINE+1]]:3: `r` is given a value that points at a variable of an inner block
+  let r = if c {
+    let a = Tensor<f32, [2, 2]>::fill(3.0f32);
+    a[0]
+  } else {
+    b[0]
+  };
+  return r[0] + a[0][0];
+}
+
+// A generic call whose result has the argument's type keeps the borrow of a branch argument.
+fn generic_call_returns_a_branch_reference(c : bool) -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let s = pass(if c {
+    let q = v.get_ref(0);
+    q
+  } else {
+    &zero
+  });
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *s;
+}
+
+// A method call whose receiver is a branch value keeps that receiver's borrow.
+fn method_receiver_from_a_branch_keeps_its_borrow(c : bool) -> i64 {
+  let mut v = one();
+  let w = one();
+  let s = (if c {
+    &v
+  } else {
+    &w
+  }).get_ref(0);
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *s;
+}
+
+// A mutable branch receiver stays borrowed while the method's arguments are checked.
+fn method_receiver_from_a_branch_conflicts_with_an_argument(c : bool) -> i64 {
+  let mut v = one();
+  let mut w = one();
+  (if c {
+    &mut v
+  } else {
+    &mut w
+    // CHECK: Error[E4004] at {{.*}}.vx:[[@LINE+1]]:14: Cannot borrow 'v' because it is already borrowed as mutable
+  }).push(*v.get_ref(0));
+  return *v.get_ref(0);
+}
+
+// Reborrowing a branch value (`&*(if ..)`) keeps what the branch borrows.
+fn reborrow_of_a_branch_value_keeps_its_borrow(c : bool) -> i64 {
+  let mut v = one();
+  let zero = 0i64;
+  let s = &*(if c {
+    v.get_ref(0)
+  } else {
+    &zero
+  });
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  return *s;
+}
+
+// An indirect call through a struct field keeps the borrow of a branch argument.
+fn indirect_call_returns_a_branch_reference(c : bool) -> i64 {
+  let mut a = 1i64;
+  let b = 2i64;
+  let box_ = FnBox {
+    f : id_ref
+  };
+  let r = (box_.f)(if c {
+    &a
+  } else {
+    &b
+  });
+  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:3: `a` is assigned while it is borrowed
+  a = 10i64;
+  return *r + a;
+}
+
+// Dropping a branch-local reference owner promotes its underlying tensor into `view.owners`.
+fn branch_local_ref_view_rejects_two_mut_sub_views(c : bool) -> f64 {
+  let mut a = Tensor<f64, [2, 2, 2]>::new();
+  let mut b = Tensor<f64, [2, 2, 2]>::new();
+  let mut v1 = if c {
+    let r = &mut a;
+    r[0]
+  } else {
+    let r = &mut b;
+    r[0]
+  };
+  // CHECK: Error[E4004] at {{.*}}.vx:[[@LINE+2]]:3: Cannot borrow 'a' because it is already borrowed as mutable
+  // CHECK: Error[E4004] at {{.*}}.vx:[[@LINE+1]]:3: Cannot borrow 'b' because it is already borrowed as mutable
+  let mut w1 = v1[0];
+  // CHECK: Error[E4004] at {{.*}}.vx:[[@LINE+2]]:3: Cannot borrow 'a' because it is already borrowed as mutable
+  // CHECK: Error[E4004] at {{.*}}.vx:[[@LINE+1]]:3: Cannot borrow 'b' because it is already borrowed as mutable
+  let mut w2 = v1[0];
+  w1[0] = 1.0;
+  w2[0] = 2.0;
+  return w1[0] + w2[0];
+}
+
+// A generic struct parameter that also holds a concrete reference still keeps branch borrows.
+fn generic_holder_arg_keeps_branch_borrow(c : bool) -> i64 {
+  let mut a = 1i64;
+  let mut b = 2i64;
+  let z = 0i64;
+  let r = get_v(if c {
+    GenericHolder<&i64> {
+      r : &z,
+      v : &a
+    }
+  } else {
+    GenericHolder<&i64> {
+      r : &z,
+      v : &b
+    }
+  });
+  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:3: `a` is assigned while it is borrowed
+  a = 99i64;
+  return *r;
+}
+
+// A reference to a generic struct parameter still keeps branch borrows when `T` holds a reference.
+fn generic_ref_box_arg_keeps_branch_borrow(c : bool) -> i64 {
+  let mut a = 1i64;
+  let mut b = 2i64;
+  let r = unbox(if c {
+    &Box1<&i64> {
+      val : &a
+    }
+  } else {
+    &Box1<&i64> {
+      val : &b
+    }
+  });
+  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:3: `a` is assigned while it is borrowed
+  a = 99i64;
+  return *r;
+}
+
+// A raw pointer chosen by an `if` keeps the borrow of each branch target.
+fn raw_pointer_from_an_if_keeps_its_borrow(c : bool) -> i64 {
+  let mut a = 1i64;
+  let mut b = 2i64;
+  let p = if c {
+    (&a) as *const i64
+  } else {
+    (&b) as *const i64
+  };
+  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:3: `a` is assigned while it is borrowed
+  a = 99i64;
+  return unsafe { *p };
+}
+
+// A raw pointer copied out of a struct field keeps what the struct borrows.
+fn raw_pointer_struct_field_keeps_its_borrow() -> i64 {
+  let mut a = 1i64;
+  let h = PtrHolder {
+    p : (&a) as *const i64
+  };
+  let p = h.p;
+  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:3: `a` is assigned while it is borrowed
+  a = 99i64;
+  return unsafe { *p };
+}
+
+// A direct call, method call, or function-pointer call returning a raw-pointer struct keeps
+// the borrows of an `if` argument.
+fn call_returning_ptr_holder_keeps_branch_borrow(c : bool) -> i64 {
+  let mut a = 1i64;
+  let b = 2i64;
+  let s = make_ptr_holder(if c {
+    &a
+  } else {
+    &b
+  });
+  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:3: `a` is assigned while it is borrowed
+  a = 5i64;
+  return unsafe { *s.p };
+}
+
+fn method_returning_ptr_holder_keeps_branch_borrow(c : bool) -> i64 {
+  let mut a = 1i64;
+  let b = 2i64;
+  let z = 0i64;
+  let base = PtrHolder {
+    p : (&z) as *const i64
+  };
+  let s = base.wrap(if c {
+    &a
+  } else {
+    &b
+  });
+  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:3: `a` is assigned while it is borrowed
+  a = 5i64;
+  return unsafe { *s.p };
+}
+
+fn fn_var_returning_ptr_holder_keeps_branch_borrow(c : bool) -> i64 {
+  let mut a = 1i64;
+  let b = 2i64;
+  let f : fn(&i64) -> PtrHolder = make_ptr_holder;
+  let s = f(if c {
+    &a
+  } else {
+    &b
+  });
+  // CHECK: Error[E4009] at {{.*}}.vx:[[@LINE+1]]:3: `a` is assigned while it is borrowed
+  a = 5i64;
+  return unsafe { *s.p };
+}
+
+// A surviving reference to a disjoint sub-path (`t[0]`) does not cover a branch-local
+// reference's sub-path (`t[1]`), so `t[1][0]` promotes into `view.owners` and conflicts with `s`.
+fn disjoint_branch_ref_view_promotes_uncovered_subpath(c : bool, c2 : bool) -> i64 {
+  let mut t = Tensor<i64, [2, 2, 2]>::new();
+  let rq = &mut t[0];
+  let s = &t[1];
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:3: Cannot borrow 't' as mutable
+  let mut v = if c {
+    let local_r = &t[1];
+    if c2 {
+      rq[0]
+    } else {
+      local_r[0]
+    }
+  } else {
+    rq[0]
+  };
+  v[0] = 7i64;
+  return (*s)[0][0];
+}
+
+// CHECK: 36 error(s) emitted
+fn main() -> i32 {
+  return 0;
+}

@@ -504,45 +504,32 @@ impl<'a> TypeChecker<'a> {
         None
     }
 
-    /// Ends the scope of a branch whose value is the last expression of `block`. A variable of the
-    /// branch that the value names gives its borrows to the variable that takes the value, as in
-    /// `let s = if c { let q = v.get_ref(0); q } else { .. }`. So its borrows stay after the scope,
-    /// for the `let` to copy. They end when nothing uses the name.
-    pub(crate) fn pop_branch_scope(&mut self, block: &[Statement]) {
-        let names = match block.last() {
-            Some(Statement::ExprStmt(e)) if !e.has_semi => Self::value_variables(&e.expr),
-            _ => Vec::new(),
+    /// Ends the scope of a branch of an `if` or a `match` at `span`. The variable that takes the
+    /// value of the branch, its last expression, holds the borrows of that value, as in
+    /// `let s = if c { let q = v.get_ref(0); q } else { .. }`. The branch's own variables end.
+    pub(crate) fn pop_branch_scope(
+        &mut self,
+        block: &[Statement],
+        ty: &Type,
+        span: Span,
+        value_block: crate::hir::stmt::BlockValue,
+    ) {
+        let value = match block.last() {
+            Some(Statement::ExprStmt(e)) if !e.has_semi => Some(&e.expr),
+            _ => None,
         };
-        let kept = self.borrows_held_by(&names);
+        self.give_block_value_borrows(value, ty, span, value_block);
         self.pop_scope();
-        let depth = self.scopes.len();
-        let kept = kept
-            .into_iter()
-            .map(|(base, mut r)| {
-                r.scope_depth = r.scope_depth.min(depth);
-                (base, r)
-            })
-            .collect();
-        self.borrow.add_back(kept);
     }
 
-    /// Each borrow that one of `names` holds.
-    pub(crate) fn borrows_held_by(
-        &self,
-        names: &[crate::symbol::Symbol],
-    ) -> Vec<(crate::symbol::Symbol, crate::hir::env::BorrowRecord)> {
-        if names.is_empty() {
-            return Vec::new();
-        }
-        self.borrow
-            .added_since(&HashMap::new())
-            .into_iter()
-            .filter(|(_, r)| {
-                r.borrower_name
-                    .as_deref()
-                    .is_some_and(|b| names.iter().any(|n| n.as_ref() == b))
-            })
-            .collect()
+    /// The variable that `name` means outside the innermost scope: the scope of the `match`
+    /// arm being checked, whose names can hide the value the `match` tests.
+    fn var_key_outside_the_arm(&self, name: &str) -> Option<crate::hir::borrow_cx::BorrowKey> {
+        let outer = &self.scopes[..self.scopes.len().saturating_sub(1)];
+        outer
+            .iter()
+            .rposition(|s| s.contains_key(name))
+            .map(|i| crate::hir::borrow_cx::BorrowKey::new(name, i + 1))
     }
 
     /// Whether control never reaches the end of `stmts`: it returns, breaks, continues, panics,
@@ -658,10 +645,9 @@ impl<'a> TypeChecker<'a> {
         branch_uses: std::collections::HashSet<String>,
         check: impl FnOnce(&mut Self) -> Type,
     ) -> Type {
-        self.borrow.enter_block(crate::hir::borrow_cx::BlockUses {
-            last_use: branch_uses.into_iter().map(|n| (n.into(), 1)).collect(),
-            ..Default::default()
-        });
+        let keys = branch_uses.iter().filter_map(|n| self.var_key(n)).collect();
+        self.borrow
+            .enter_block(crate::hir::borrow_cx::BlockUses::branch_head(keys));
         let ty = check(self);
         self.borrow.exit_block();
         ty
@@ -690,7 +676,7 @@ impl<'a> TypeChecker<'a> {
         &mut self,
         tested: &Expr,
         ty: &Type,
-        before: &HashMap<crate::symbol::Symbol, Vec<crate::hir::env::BorrowRecord>>,
+        before: &crate::hir::borrow_cx::BorrowTable,
         log_mark: &[usize],
     ) {
         if !Self::is_concrete_scalar(ty) || self.has_borrowing_temporary_drop(tested) {
@@ -698,8 +684,8 @@ impl<'a> TypeChecker<'a> {
         }
         if let Some(target) = self.current_assignment_target.clone() {
             if !self
-                .lookup(&target)
-                .is_some_and(|(t, _)| self.type_can_hold_reference(t))
+                .type_at_key(&target)
+                .is_some_and(|t| self.type_can_hold_reference(t))
             {
                 self.forget_new_borrows_of_tracked(&target, before, log_mark);
             }
@@ -811,6 +797,7 @@ impl<'a> TypeChecker<'a> {
         self.pointer_branches.extend(then_name);
         self.record_loop_branch_start();
         self.push_releasing_scope();
+        let value_block = self.start_block_value();
         // The block of `if false` and the `else` block of `if true` never run. So a `break` or
         // a `continue` in them takes no borrow out of a pass of the loop.
         let literal_cond = bool_literal(&if_expr.cond).map(|c| c.as_ref() == "true");
@@ -826,7 +813,7 @@ impl<'a> TypeChecker<'a> {
             }
             self.consteval.uncertain_branch_depth -= uncertain;
         }
-        self.pop_branch_scope(&if_expr.then_block);
+        self.pop_branch_scope(&if_expr.then_block, &then_ty, if_expr.span, value_block);
         let then_ends = self.no_path_reaches_the_end(&if_expr.then_block);
         self.record_loop_branch_next(then_ends);
         if named {
@@ -853,6 +840,7 @@ impl<'a> TypeChecker<'a> {
             if !else_b.is_empty() {
                 self.pointer_branches.extend(else_name);
                 self.push_releasing_scope();
+                let value_block = self.start_block_value();
                 if !self.speculating {
                     self.value_unused = unused;
                     let uncertain = (taken != Some(false)) as u32;
@@ -864,7 +852,7 @@ impl<'a> TypeChecker<'a> {
                     }
                     self.consteval.uncertain_branch_depth -= uncertain;
                 }
-                self.pop_branch_scope(else_b);
+                self.pop_branch_scope(else_b, &else_ty, if_expr.span, value_block);
                 if named {
                     self.pointer_branches.pop();
                 }
@@ -1083,6 +1071,7 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
                 self.push_scope();
+                let value_block = self.start_block_value();
                 self.value_unused = unused;
                 // A `return` of the closure, or its written return type, gives the last value of
                 // its body its type, as the return type of a function does.
@@ -1092,6 +1081,12 @@ impl<'a> TypeChecker<'a> {
                     None => self.check_expr_block(stmts, None, consume),
                 };
                 self.closure_body_next = false;
+                let value = match (ret_expr.as_deref(), stmts.last()) {
+                    (Some(r), _) => Some(r),
+                    (None, Some(Statement::ExprStmt(e))) if !e.has_semi => Some(&e.expr),
+                    _ => None,
+                };
+                self.give_block_value_borrows(value, &ret_ty, block_span, value_block);
                 self.pop_scope();
                 if written {
                     // An error inside may hide the operation that needed `unsafe`, so only a
@@ -1449,21 +1444,36 @@ impl<'a> TypeChecker<'a> {
             {
                 continue;
             }
+            let holder = self.holder_key_here(name.as_ref());
             if let Expr::Identifier(from) = scrutinee {
-                self.copy_borrows_tracked(from.name.as_ref(), name.as_ref(), self.scopes.len());
-                self.reborrow_mut_variable(from.name.as_ref(), name.as_ref());
+                // The scrutinee was read before the arm's names hid it.
+                let from = self.var_key_outside_the_arm(from.name.as_ref());
+                if let Some(from) = from.filter(|f| *f != holder) {
+                    self.copy_borrows_tracked(&from, &holder);
+                    self.reborrow_mut_variable(&from, &holder);
+                }
             } else {
-                let depth = self.scopes.len();
                 let mut made = Vec::new();
+                // An `if`, a `match` or an `unsafe` block. Its blocks have ended, and kept what
+                // its value borrows. A name in them can mean a variable that has ended.
+                let mut branch_values = Vec::new();
                 crate::syntax::visit_expr_pruned(scrutinee, &mut |e| {
                     if self.gives_a_value_with_no_reference(e) {
                         return false;
                     }
-                    if let Expr::Borrow(b) = e {
-                        made.push(((*b.expr).clone(), b.is_mut));
+                    match e {
+                        Expr::Borrow(b) => made.push(((*b.expr).clone(), b.is_mut)),
+                        Expr::If(_) | Expr::Match(_) | Expr::UnsafeBlock(_) => {
+                            branch_values.push(e.span());
+                            return false;
+                        }
+                        _ => {}
                     }
                     true
                 });
+                for span in branch_values {
+                    self.apply_expr_borrows(span, &holder);
+                }
                 let mut vars = Vec::new();
                 self.collect_passed_on_vars(scrutinee, &mut vars);
                 for (place, is_mut) in made {
@@ -1473,20 +1483,18 @@ impl<'a> TypeChecker<'a> {
                     if self.is_reference_variable(&base.as_str().into()) {
                         continue;
                     }
+                    let base = self
+                        .var_key_outside_the_arm(&base)
+                        .unwrap_or_else(|| self.base_key(&base));
                     self.borrow.record(
                         &base,
-                        crate::hir::env::BorrowRecord {
-                            carried_from: None,
-                            is_mut,
-                            scope_depth: depth,
-                            borrower_name: Some(name.to_string()),
-                            path,
-                        },
+                        crate::hir::env::BorrowRecord::held_by(&holder, is_mut, path),
                     );
                 }
                 for var in vars {
-                    if var != name.as_ref() {
-                        self.copy_borrows_tracked(&var, name.as_ref(), depth);
+                    if let Some(from) = self.var_key_outside_the_arm(&var).filter(|f| *f != holder)
+                    {
+                        self.copy_borrows_tracked(&from, &holder);
                     }
                 }
             }
@@ -1504,8 +1512,6 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn bind_pattern_variables(&mut self, pattern: &Pattern, expr_ty: &Type) {
         match pattern {
             Pattern::Identifier(name) => {
-                // As for a `let`: the borrows of an older variable of this name wait.
-                self.shadow_borrows(name);
                 self.insert(name.to_string(), expr_ty.clone());
             }
             Pattern::EnumVariant {
@@ -1906,10 +1912,13 @@ impl<'a> TypeChecker<'a> {
                     // so this looks at the arm before the check too.
                     let ends_before_check = self.no_path_reaches_the_end(&arm.body);
                     let errors_before_arm = self.errors.error_count();
+                    let value_block = self.start_block_value();
                     let (arm_ty, never_statement) = if !self.speculating {
                         self.value_unused = unused;
                         self.consteval.uncertain_branch_depth += uncertain;
-                        let ty = self.check_expr_block(&mut arm.body, None, consume);
+                        let mut names = Vec::new();
+                        pattern_names(&arm.pattern, &mut names);
+                        let ty = self.check_arm_block(&mut arm.body, &names, consume);
                         self.consteval.uncertain_branch_depth -= uncertain;
                         (ty, self.last_block_has_a_never_statement)
                     } else {
@@ -1923,7 +1932,7 @@ impl<'a> TypeChecker<'a> {
                     {
                         arms_that_can_end.push(arm.span);
                     }
-                    self.pop_branch_scope(&arm.body);
+                    self.pop_branch_scope(&arm.body, &arm_ty, *match_span, value_block);
                     self.pointer_branches.pop();
                     prev_arm_ended_early = self.no_path_reaches_the_end(&arm.body);
                     every_arm_ends &= prev_arm_ended_early;
@@ -2492,16 +2501,22 @@ impl<'a> TypeChecker<'a> {
                             span: e.span,
                         });
                         if !self.speculating {
-                            self.borrow.record(
-                                cap_name.as_ref(),
-                                crate::hir::env::BorrowRecord {
+                            let base = self.base_key(cap_name.as_ref());
+                            let record = match &holder {
+                                Some(holder) => crate::hir::env::BorrowRecord::held_by(
+                                    holder,
+                                    is_mut,
+                                    Vec::new(),
+                                ),
+                                None => crate::hir::env::BorrowRecord {
                                     carried_from: None,
                                     is_mut,
                                     scope_depth: self.scopes.len(),
-                                    borrower_name: holder.clone(),
+                                    borrower_name: None,
                                     path: Vec::new(),
                                 },
-                            );
+                            };
+                            self.borrow.record(&base, record);
                             if is_mut {
                                 self.consteval_forget(cap_name.as_ref());
                             }

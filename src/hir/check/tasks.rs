@@ -77,7 +77,10 @@ enum Frame {
         passed_up: Vec<(Type, Span)>,
         /// The borrows that a variable from before the block holds at each `?`, or at each join
         /// of a task that failed. They reach the code after the block.
-        borrows_at_exit: Vec<(crate::symbol::Symbol, crate::hir::env::BorrowRecord)>,
+        borrows_at_exit: Vec<(
+            crate::hir::borrow_cx::BorrowKey,
+            crate::hir::env::BorrowRecord,
+        )>,
     },
     Spawn {
         run: TaskRun,
@@ -962,17 +965,19 @@ impl TypeChecker<'_> {
             }
             if take == Take::Copies {
                 // A copied reference keeps what it points at borrowed until the task ends.
-                for (base, _) in self.borrow.borrowed_by(name) {
-                    let base_depth = self.lookup_with_depth(&base).map(|(_, _, d)| d);
-                    if base_depth.is_some_and(|d| d + 1 > tasks_scope_len) && !ended_by_join {
-                        self.report_ends_before_task(name, Some(&base), &span);
+                let key = crate::hir::borrow_cx::BorrowKey::new(name.clone(), var_depth + 1);
+                for (base, _) in self.borrow.borrowed_by(&key) {
+                    // A base at depth 0 is not a variable of this function.
+                    if base.scope_depth > tasks_scope_len && !ended_by_join {
+                        self.report_ends_before_task(name, Some(&base.name), &span);
                     }
                 }
-                self.borrow.copy_borrows(name, &id, tasks_scope_len);
+                let task = crate::hir::borrow_cx::BorrowKey::new(id.as_str(), tasks_scope_len);
+                self.borrow.copy_borrows(&key, &task);
                 // The code around the task must not write the variable until the task ends, so
                 // the copy is always the current value. The variable may end first.
                 self.borrow.record(
-                    name,
+                    &key,
                     crate::hir::env::BorrowRecord {
                         carried_from: None,
                         is_mut: false,
@@ -991,7 +996,7 @@ impl TypeChecker<'_> {
                 continue;
             }
             self.borrow.record(
-                name,
+                &crate::hir::borrow_cx::BorrowKey::new(name.clone(), var_depth + 1),
                 crate::hir::env::BorrowRecord {
                     carried_from: None,
                     is_mut: writes,
