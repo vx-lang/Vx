@@ -386,7 +386,8 @@ CUDA backend (`runtime/cuda_dispatch.cpp`). These rules hold for such a call:
   on its stream. A function whose tensors are all in device memory and whose results stay there
   records cleanly. While the stream records, Vx stops the program with a message at anything a
   graph cannot hold: a wait, a copy from or to host memory, a free of memory that needs a wait,
-  `VX_CUDA_SYNC=1` and `VX_TIME_KERNEL`. The first call of a function loads its kernel image, and
+  `VX_CUDA_SYNC=1` and `VX_TIME_KERNEL`. Vx reads `VX_CUDA_SYNC` and `VX_TIME_KERNEL` once, at
+  the first launch, so a later change to them has no effect. The first call of a function loads its kernel image, and
   the first GEMM on a GPU creates a cuBLAS handle with a workspace of its own. Vx stops when
   either happens in a recording, so call the function once before the recording.
 - **Counts of the passes that ended.** A region with code after its nest of blocks needs a

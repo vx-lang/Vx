@@ -110,6 +110,8 @@ using namespace mlir::vx;
 // The Metal Shading Language of a `gpu.module`'s kernels, for the Apple GPU
 // (src/dialect/MetalImage.cpp). Empty with `error` set on failure.
 std::string mslImageOf(gpu::GPUModuleOp gpuModule, std::string &error);
+llvm::StringMap<std::string> mslImagesOf(gpu::GPUModuleOp gpuModule,
+                                         std::string &error);
 
 namespace mlir::vx {
 // `x`, a float scalar, as an f32 (src/dialect/NarrowFloats.cpp).
@@ -11928,15 +11930,13 @@ static void moveDisjointConstantsOut(llvm::Module &module) {
   }
 }
 
-static DeviceImage deviceImageOf(gpu::GPUModuleOp gpuModule,
-                                 std::string &error) {
+/// Lowers a copy of `gpuModule` to the NVVM dialect, up to the step before
+/// `gpu-module-to-binary`. `waiting` gets the kernels that wait for the kernels
+/// before them. Returns null on failure, with `error` naming the stage.
+static OwningOpRef<ModuleOp> lowerGpuModuleToNvvm(gpu::GPUModuleOp gpuModule,
+                                                  llvm::StringSet<> &waiting,
+                                                  std::string &error) {
   MLIRContext *context = gpuModule.getContext();
-
-  uint64_t dynamicAlign = 16;
-  gpuModule.walk([&](gpu::GPUFuncOp f) {
-    if (auto a = f->getAttrOfType<IntegerAttr>("vx.dynamic_shared_align"))
-      dynamicAlign = std::max<uint64_t>(dynamicAlign, a.getInt());
-  });
   OwningOpRef<ModuleOp> device = deviceModuleCopy(gpuModule);
 
   // A PTX name holds only letters, digits and `_`. A callee such as
@@ -11974,7 +11974,6 @@ static DeviceImage deviceImageOf(gpu::GPUModuleOp gpuModule,
 
   GpuNVVMAttachTargetOptions attach;
   attach.chip = deviceChip(gpuModule);
-  llvm::StringSet<> waiting;
   if (gridDependenciesRequested() && chipNumber(attach.chip) >= 90)
     waiting = waitForEarlierKernels(*device);
   attach.features = ptxFeatureFor(attach.chip);
@@ -12060,19 +12059,37 @@ static DeviceImage deviceImageOf(gpu::GPUModuleOp gpuModule,
   }
   // Dynamic shared memory must be `.extern .shared .b8 name[]` in the PTX. The
   // NVVM conversion makes its global internal, and LLVM then turns it into a
-  // one-byte `.shared` variable of the kernel.
-  // Its alignment is the largest of the tensors in it, so that each one's
-  // offset keeps its own.
+  // one-byte `.shared` variable of the kernel. The caller sets its alignment
+  // (`alignDynamicShared`).
   device->walk([&](LLVM::GlobalOp g) {
-    if (!g.getSymName().starts_with("__dynamic_shmem__"))
-      return;
-    g.setLinkage(LLVM::Linkage::External);
-    if (dynamicAlign > 16)
-      g.setAlignment(dynamicAlign);
+    if (g.getSymName().starts_with("__dynamic_shmem__"))
+      g.setLinkage(LLVM::Linkage::External);
   });
   if (!weakRelaxedAtomics(gpuModule))
     orderRelaxedReads(*device);
   fenceOrderedReadModifyWrites(*device);
+  return device;
+}
+
+/// The alignment of dynamic shared memory for the kernels in `kernels`: the
+/// largest of the tensors in it, so that each one's offset keeps its own.
+static void alignDynamicShared(ModuleOp device,
+                               ArrayRef<gpu::GPUFuncOp> kernels) {
+  uint64_t align = 16;
+  for (gpu::GPUFuncOp f : kernels)
+    if (auto a = f->getAttrOfType<IntegerAttr>("vx.dynamic_shared_align"))
+      align = std::max<uint64_t>(align, a.getInt());
+  if (align <= 16)
+    return;
+  device.walk([&](LLVM::GlobalOp g) {
+    if (g.getSymName().starts_with("__dynamic_shmem__"))
+      g.setAlignment(align);
+  });
+}
+
+/// The PTX of the one `gpu.module` in `device`, which `lowerGpuModuleToNvvm`
+/// made. Returns the empty string on failure, with `error` naming the stage.
+static std::string serializeNvptxModule(ModuleOp device, std::string &error) {
   // What `gpu-module-to-binary` does, with a step of our own on the optimized
   // LLVM IR. "Assembly" stops at PTX text. A cubin or a fatbin would need
   // `ptxas`, which is a toolkit the compile host is not required to have.
@@ -12082,11 +12099,11 @@ static DeviceImage deviceImageOf(gpu::GPUModuleOp gpuModule,
       /*elfSection=*/{}, gpu::CompilationTarget::Assembly,
       [&]() -> SymbolTable * {
         if (!symbols)
-          symbols.emplace(*device);
+          symbols.emplace(device);
         return &*symbols;
       },
       /*initialLlvmIRCallback=*/{}, unrollShortLoops, moveDisjointConstantsOut);
-  if (failed(gpu::transformGpuModulesToBinaries(*device, nullptr, binary))) {
+  if (failed(gpu::transformGpuModulesToBinaries(device, nullptr, binary))) {
     error = "the NVPTX pipeline failed";
     return {};
   }
@@ -12097,7 +12114,7 @@ static DeviceImage deviceImageOf(gpu::GPUModuleOp gpuModule,
   // one-image-per-module assumption needs revisiting rather than papering over.
   std::string image;
   unsigned objects = 0;
-  device->walk([&](gpu::BinaryOp bin) {
+  device.walk([&](gpu::BinaryOp bin) {
     for (Attribute attr : bin.getObjects()) {
       auto object = dyn_cast<gpu::ObjectAttr>(attr);
       if (!object)
@@ -12124,7 +12141,148 @@ static DeviceImage deviceImageOf(gpu::GPUModuleOp gpuModule,
     error = "the device image is not text (it contains a NUL)";
     return {};
   }
+  return image;
+}
+
+static SmallVector<gpu::GPUFuncOp> kernelsOf(gpu::GPUModuleOp gpuModule) {
+  return llvm::to_vector(gpuModule.getOps<gpu::GPUFuncOp>());
+}
+
+/// One PTX image that holds every kernel of `gpuModule`, for `--emit-ptx`.
+static DeviceImage deviceImageOf(gpu::GPUModuleOp gpuModule,
+                                 std::string &error) {
+  llvm::StringSet<> waiting;
+  OwningOpRef<ModuleOp> device =
+      lowerGpuModuleToNvvm(gpuModule, waiting, error);
+  if (!device)
+    return {};
+  alignDynamicShared(*device, kernelsOf(gpuModule));
+  std::string image = serializeNvptxModule(*device, error);
+  if (image.empty())
+    return {};
   return DeviceImage{"ptx", std::move(image), {}, std::move(waiting)};
+}
+
+/// A PTX image for each kernel of `gpuModule`, by kernel name. Each image holds
+/// one kernel and only the functions and globals that it uses. A program with
+/// N kernels then carries N small images, not N copies of one large image.
+/// Returns an empty map on failure, with `error` naming the stage.
+static llvm::StringMap<DeviceImage> nvptxImagesOf(gpu::GPUModuleOp gpuModule,
+                                                  std::string &error) {
+  SmallVector<gpu::GPUFuncOp> kernels = kernelsOf(gpuModule);
+  llvm::StringSet<> waiting;
+  OwningOpRef<ModuleOp> device =
+      lowerGpuModuleToNvvm(gpuModule, waiting, error);
+  if (!device)
+    return {};
+  llvm::StringMap<DeviceImage> images;
+  auto ownWaits = [&](StringRef kernel) {
+    llvm::StringSet<> waits;
+    if (waiting.contains(kernel))
+      waits.insert(kernel);
+    return waits;
+  };
+  // One kernel: the whole module is already its own image.
+  if (kernels.size() <= 1) {
+    alignDynamicShared(*device, kernels);
+    std::string image = serializeNvptxModule(*device, error);
+    if (image.empty())
+      return {};
+    for (gpu::GPUFuncOp k : kernels)
+      images[k.getName()] =
+          DeviceImage{"ptx", image, {}, ownWaits(k.getName())};
+    return images;
+  }
+
+  auto lowered = cast<gpu::GPUModuleOp>(device->getBody()->front());
+  SymbolTable symbols(lowered);
+  // libdevice's functions arrive as declarations, and the serializer links
+  // libdevice only to define them. A kernel that calls none of them skips
+  // that link.
+  auto needsLink = [](Operation *op) {
+    auto f = dyn_cast<LLVM::LLVMFuncOp>(op);
+    return f && f.isExternal() && !f.getSymName().starts_with("llvm.") &&
+           f.getSymName() != "vprintf";
+  };
+  // Walk every kernel before serializing any image, so that a refusal
+  // costs no serializer work.
+  SmallVector<llvm::SmallPtrSet<Operation *, 16>> keptOf;
+  // A mutable global outside shared memory lives once per device image. Two
+  // kernels in two images would each write their own copy, so they cannot
+  // share one.
+  llvm::DenseMap<Operation *, StringRef> mutableGlobalUser;
+  for (gpu::GPUFuncOp kernel : kernels) {
+    Operation *root = symbols.lookup(kernel.getName());
+    if (!root) {
+      error = "the NVPTX pipeline lost the kernel " + kernel.getName().str();
+      return {};
+    }
+    // The kernel and every symbol that it uses, directly or through another.
+    llvm::SmallPtrSet<Operation *, 16> &kept = keptOf.emplace_back();
+    kept.insert(root);
+    SmallVector<Operation *> work{root};
+    while (!work.empty()) {
+      Operation *op = work.pop_back_val();
+      std::optional<SymbolTable::UseRange> uses =
+          SymbolTable::getSymbolUses(op);
+      if (!uses) {
+        error = "cannot split device images: cannot walk symbol uses of " +
+                op->getName().getStringRef().str();
+        return {};
+      }
+      for (const SymbolTable::SymbolUse &use : *uses) {
+        Operation *used =
+            symbols.lookup(use.getSymbolRef().getRootReference().getValue());
+        if (used && kept.insert(used).second)
+          work.push_back(used);
+      }
+    }
+    for (auto g : lowered.getOps<LLVM::GlobalOp>()) {
+      if (g.getConstant() || g.getAddrSpace() == 3 || !kept.contains(g))
+        continue;
+      auto [it, first] = mutableGlobalUser.try_emplace(g, kernel.getName());
+      if (!first) {
+        error = "cannot split device images: the kernels " + it->second.str() +
+                " and " + kernel.getName().str() +
+                " share the mutable global " + g.getSymName().str();
+        return {};
+      }
+    }
+  }
+
+  for (auto [kernel, kept] : llvm::zip_equal(kernels, keptOf)) {
+    OwningOpRef<ModuleOp> own = ModuleOp::create(lowered.getLoc());
+    auto ownModule = cast<gpu::GPUModuleOp>(lowered->cloneWithoutRegions());
+    own->getBody()->push_back(ownModule);
+    ownModule.getBodyRegion().emplaceBlock();
+    ArrayAttr linked = ownModule.getTargetsAttr();
+    if (linked && llvm::none_of(kept, needsLink)) {
+      SmallVector<Attribute> targets;
+      for (Attribute a : linked) {
+        auto t = dyn_cast<NVVM::NVVMTargetAttr>(a);
+        targets.push_back(t ? NVVM::NVVMTargetAttr::get(
+                                  t.getContext(), t.getO(), t.getTriple(),
+                                  t.getChip(), t.getFeatures(), t.getFlags(),
+                                  nullptr, t.getVerifyTarget())
+                            : a);
+      }
+      ownModule.setTargetsAttr(ArrayAttr::get(ownModule.getContext(), targets));
+    }
+    // In the order of the lowered module, so that each compile gives the same
+    // bytes.
+    OpBuilder b = OpBuilder::atBlockEnd(ownModule.getBody());
+    for (Operation &op : lowered.getBody()->getOperations())
+      if (kept.contains(&op) || !isa<SymbolOpInterface>(op))
+        b.clone(op);
+    alignDynamicShared(*own, {kernel});
+
+    std::string image = serializeNvptxModule(*own, error);
+    if (image.empty())
+      return {};
+    images[kernel.getName()] =
+        DeviceImage{"ptx", std::move(image), {}, ownWaits(kernel.getName())};
+  }
+  return images;
 }
 
 /// The SPIR-V target, registered once per process.
@@ -14008,29 +14166,40 @@ struct ConvertVxToLLVMPass
         }
         exported = std::move(*kernels);
       }
+      // `--emit-ptx` and `--emit-msl` write one image with every kernel in
+      // it. Otherwise each kernel gets an image of its own, with only the code
+      // that it uses: each payload carries its image, and one shared image
+      // would make a program of N kernels carry N copies of all N.
       std::string error;
       SmallVector<SpirvKernelRefusal> refused;
       DeviceImage image;
-      llvm::StringMap<DeviceImage> spirvImages;
+      llvm::StringMap<DeviceImage> ownImages;
       switch (*pipeline) {
       case DevicePipeline::Nvptx:
-        image = deviceImageOf(m, error);
+        if (exportingText)
+          image = deviceImageOf(m, error);
+        else
+          ownImages = nvptxImagesOf(m, error);
         break;
       case DevicePipeline::Metal:
         expandBf16Conversions(m);
-        image = DeviceImage{"msl", mslImageOf(m, error)};
+        if (exportingText)
+          image = DeviceImage{"msl", mslImageOf(m, error)};
+        else
+          for (auto &msl : mslImagesOf(m, error))
+            ownImages[msl.getKey()] =
+                DeviceImage{"msl", std::move(msl.getValue())};
         break;
       case DevicePipeline::Spirv:
         expandBf16Conversions(m);
-        spirvImages = spirvImagesOf(m, refused);
-        // Each kernel has an image of its own. This one says that there is an
-        // image at all.
-        if (!spirvImages.empty())
-          image = spirvImages.begin()->second;
+        ownImages = spirvImagesOf(m, refused);
         break;
       case DevicePipeline::None:
         llvm_unreachable("the pipeline was checked to be present above");
       }
+      // This one says that there is an image at all.
+      if (!ownImages.empty())
+        image = ownImages.begin()->second;
       // An NVPTX or Apple GPU refusal is fatal, and so is one that
       // `--emit-ptx` or `--emit-msl` asked for. The program placed a kernel
       // on that device, and carrying on produces a program that compiles,
@@ -14101,9 +14270,8 @@ struct ConvertVxToLLVMPass
         signalPassFailure();
         return;
       }
-      // Each kernel in the image maps to the same image, and the kernel name
-      // -- already the payload blob's first field -- is what selects the
-      // entry. A SPIR-V kernel has an image of its own.
+      // The kernel name -- already the payload blob's first field -- is what
+      // selects the entry in the image.
       m.walk([&](gpu::GPUFuncOp f) {
         if (!inImage(f)) {
           if (vx::KernelOp kernel = kernelsByName.lookup(f.getName()))
@@ -14111,9 +14279,8 @@ struct ConvertVxToLLVMPass
                                  << ". It will run on the host instead.";
           return;
         }
-        deviceImages[f.getName()] = *pipeline == DevicePipeline::Spirv
-                                        ? spirvImages.lookup(f.getName())
-                                        : image;
+        deviceImages[f.getName()] =
+            exportingText ? image : ownImages.lookup(f.getName());
         if (auto bytes = f->getAttrOfType<IntegerAttr>("vx.dynamic_shared"))
           dynamicShared[f.getName()] = bytes.getInt();
       });
