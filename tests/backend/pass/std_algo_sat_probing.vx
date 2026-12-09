@@ -1,0 +1,587 @@
+//===- std_algo_sat_probing.vx - Vx Compiler -----------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The SAT solver of `std::algo::sat` probes literals. A probe gives one literal the value true,
+// propagates, and learns from the values that follow. `probe_all` probes each variable once. The
+// first four formulas show what a probe learns:
+//
+// - failed_literal: the probe of x1 ends in a conflict, so x1 is false.
+// - hyper_binary: x1 forces x4 through a clause of three literals, so the solver adds (-x1 x4).
+// - both_ways: x1 forces x3, and -x1 also forces x3, so x3 is true.
+// - contradiction: the probes alone show that the formula has no solution.
+//
+// Then 300 random formulas with clauses of two and three literals get `probe_all` and a search.
+// The test compares each answer with a check of all 1024 assignments. Each value that the probes
+// fixed must hold in each solution. A checker in this file checks each step of the LRAT proof,
+// also for a formula with a solution. Then the search also probes between restarts, and
+// `set_probe(false)` turns that off. The search probes only literals that no binary clause can
+// force, so it never probes both values of a variable. Last, the solver deletes a clause of
+// hyper-binary resolution that no conflict used, when it deletes learned clauses. So a later
+// probe adds it again.
+//
+// EXPECT: failed_literal: x1=-1 failed=1 forced=0 proof=true;
+// EXPECT: hyper_binary: added=1 clause=true fixed=0 proof=true;
+// EXPECT: both_ways: x3=1 forced=1 failed=0 proof=true;
+// EXPECT: contradiction: unsat decisions=0 proof=true;
+// EXPECT: random: formulas=300 sat=135 agree=300 bad_models=0 wrong_fixed=0 bad_proofs=0;
+// EXPECT: random_probes: fixed_with_a_solution=true failed=true hyper_binary=true both_ways=true;
+// EXPECT: in_search: unsat probes=true x57=-1 failed=true hyper_binary=true x67=1 both_ways=0 proof=true; off: unsat probes=0 x57=0 x67=0;
+// EXPECT: deleted: sat reductions=true hyper_binary=1 then=2 proof=true;
+import std::algo::sat;
+import std::vec;
+
+fn clause1(a : i32) -> Vec<i32> {
+  let mut c = Vec<i32>::new();
+  c.push(a);
+  return c;
+}
+
+fn clause2(a : i32, b : i32) -> Vec<i32> {
+  let mut c = clause1(a);
+  c.push(b);
+  return c;
+}
+
+fn clause3(a : i32, b : i32, c : i32) -> Vec<i32> {
+  let mut d = clause2(a, b);
+  d.push(c);
+  return d;
+}
+
+fn copy_clause(c : &Vec<i32>) -> Vec<i32> {
+  let mut out = Vec<i32>::new();
+  for i in 0..c.len() {
+    out.push(c.get(i));
+  }
+  return out;
+}
+
+// A formula: its clauses, kept so that the test can check a model and a proof.
+struct Formula {
+  clauses : Vec<Vec<i32>>,
+}
+
+impl Formula {
+  fn new() -> Formula {
+    return Formula {
+      clauses : Vec<Vec<i32>>::new()
+    };
+  }
+
+  fn add(self : &mut Formula, c : Vec<i32>) -> void {
+    self.clauses.push(c);
+  }
+
+  // A solver of the clauses that records a proof.
+  fn solver(self : &Formula) -> Solver {
+    let mut s = Solver::new();
+    s.enable_proof();
+    for i in 0..self.clauses.len() {
+      s.add_clause(&self.clauses[i]);
+    }
+    return s;
+  }
+
+  // Whether each clause has a literal that the model of `s` makes true.
+  fn holds(self : &Formula, s : &Solver) -> bool {
+    for i in 0..self.clauses.len() {
+      let mut any = false;
+      for k in 0..self.clauses[i].len() {
+        let x = self.clauses[i].get(k);
+        if x > 0 && s.value(x) {
+          any = true;
+        }
+        if x < 0 && !s.value(-x) {
+          any = true;
+        }
+      }
+      if !any {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Whether some assignment of variables 1 to `n` makes each clause and literal `x` true, by
+  // trying all of them. With `x` 0, only the clauses count.
+  fn has_solution_with(self : &Formula, n : i32, x : i32) -> bool {
+    for mask in 0..(1 << n) {
+      let mut all = x == 0 || ((x > 0) == (((mask >> (abs(x) - 1)) & 1) == 1));
+      let mut i = 0;
+      while all && i < self.clauses.len() {
+        let mut any = false;
+        for k in 0..self.clauses[i].len() {
+          let y = self.clauses[i].get(k);
+          if (y > 0) == (((mask >> (abs(y) - 1)) & 1) == 1) {
+            any = true;
+          }
+        }
+        all = any;
+        i += 1;
+      }
+      if all {
+        return true;
+      }
+    }
+    return false;
+  }
+}
+
+fn abs(x : i32) -> i32 {
+  if x < 0 {
+    return -x;
+  }
+  return x;
+}
+
+// Whether `value` makes literal `x` true (1), false (-1) or neither (0). `value` has one entry
+// for each variable, from 1.
+fn literal_value(value : &Vec<i8>, x : i32) -> i8 {
+  if x > 0 {
+    return value.get(x);
+  }
+  return -value.get(-x);
+}
+
+// Makes literal `x` true, and remembers its variable in `touched`.
+fn assign(value : &mut Vec<i8>, x : i32, touched : &mut Vec<i32>) -> void {
+  if x > 0 {
+    value.set(x, 1i8);
+    touched.push(x);
+  } else {
+    value.set(-x, -1i8);
+    touched.push(-x);
+  }
+}
+
+// Whether a proof step with the literals `lits` and the id `id` follows from the clauses `known`
+// by unit propagation. The check makes each literal of the step false. Then each hint must force
+// one literal, until a hint has only false literals. Each hint must be older than the step.
+fn step_holds(known : &Vec<Vec<i32>>, lits : &Vec<i32>, hints : &Vec<i32>, value : &mut Vec<i8>, id : i32) -> bool {
+  let mut touched = Vec<i32>::new();
+  let mut holds = false;
+  for i in 0..lits.len() {
+    let x = lits.get(i);
+    if literal_value(value, x) == 1i8 {
+      // The step has a literal and its negation, so it always holds.
+      holds = true;
+    } else {
+      assign(value, -x, &mut touched);
+    }
+  }
+  let mut i = 0;
+  while !holds && i < hints.len() {
+    let h = hints.get(i);
+    i += 1;
+    if h < 1 || h >= id {
+      break;
+    }
+    let mut open = 0;
+    let mut unit = 0;
+    let mut satisfied = false;
+    for k in 0..known[h - 1].len() {
+      let x = known[h - 1].get(k);
+      let v = literal_value(value, x);
+      if v == 1i8 {
+        satisfied = true;
+      }
+      if v == 0i8 && x != unit {
+        open += 1;
+        unit = x;
+      }
+    }
+    if satisfied || open > 1 {
+      break;
+    }
+    if open == 0 {
+      holds = true;
+    } else {
+      assign(value, unit, &mut touched);
+    }
+  }
+  for k in 0..touched.len() {
+    value.set(touched.get(k), 0i8);
+  }
+  return holds;
+}
+
+// Whether each step of the proof of `s` follows from the clauses of `f` and the steps before it.
+// When `s` answered `unsat`, the last step must also be the empty clause. This checker shares no
+// code with the solver.
+fn proof_holds(f : &Formula, s : &Solver, unsat : bool) -> bool {
+  let m = s.num_input_clauses();
+  let steps = s.proof_len();
+  if m != f.clauses.len() {
+    return false;
+  }
+  if unsat && (steps == 0 || s.proof_clause(steps - 1).len() != 0) {
+    return false;
+  }
+  let mut known = Vec<Vec<i32>>::new();
+  for i in 0..m {
+    known.push(copy_clause(&f.clauses[i]));
+  }
+  let mut value = Vec<i8>::new();
+  for _v in 0..(s.num_vars() + 1) {
+    value.push(0i8);
+  }
+  for k in 0..steps {
+    let lits = s.proof_clause(k);
+    let hints = s.proof_hints(k);
+    if !step_holds(&known, &lits, &hints, &mut value, m + k + 1) {
+      return false;
+    }
+    known.push(lits);
+  }
+  return true;
+}
+
+// Whether a step of the proof of `s` has exactly the literals `a` and `b`.
+fn proof_has_clause(s : &Solver, a : i32, b : i32) -> bool {
+  for k in 0..s.proof_len() {
+    let lits = s.proof_clause(k);
+    if lits.len() == 2 && ((lits.get(0) == a && lits.get(1) == b) || (lits.get(0) == b && lits.get(1) == a)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// The number of variables of `s` that have a value now.
+fn num_fixed(s : &Solver) -> i32 {
+  let mut count = 0;
+  for v in 1..(s.num_vars() + 1) {
+    if s.current(v) != 0 {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+fn show(a : Answer) -> void {
+  match a {
+    Answer::Sat => {
+      print!("sat");
+    },
+    Answer::Unsat => {
+      print!("unsat");
+    },
+    Answer::Unknown => {
+      print!("unknown");
+    }
+  }
+}
+
+fn is_sat(a : Answer) -> bool {
+  match a {
+    Answer::Sat => {
+      return true;
+    },
+    _ => {
+      return false;
+    }
+  }
+}
+
+fn is_unsat(a : Answer) -> bool {
+  match a {
+    Answer::Unsat => {
+      return true;
+    },
+    _ => {
+      return false;
+    }
+  }
+}
+
+// The next number of a linear congruential generator.
+fn next_random(state : &mut u64) -> u64 {
+  *state = *state * 6364136223846793005u64 + 1442695040888963407u64;
+  return *state;
+}
+
+// A random literal of variables 1 to `n`.
+fn random_literal(state : &mut u64, n : i32) -> i32 {
+  let r = next_random(state);
+  let v = ((r >> 33u64) % (n as u64)) as i32 + 1;
+  if ((r >> 32u64) & 1u64) == 1u64 {
+    return -v;
+  }
+  return v;
+}
+
+// A formula of `m2` random clauses of two literals and `m3` of three, of variables 1 to `n`.
+fn random_formula(state : &mut u64, n : i32, m2 : i32, m3 : i32) -> Formula {
+  let mut f = Formula::new();
+  for _i in 0..m2 {
+    let a = random_literal(state, n);
+    let b = random_literal(state, n);
+    f.add(clause2(a, b));
+  }
+  for _i in 0..m3 {
+    let a = random_literal(state, n);
+    let b = random_literal(state, n);
+    let c = random_literal(state, n);
+    f.add(clause3(a, b, c));
+  }
+  return f;
+}
+
+// n + 1 pigeons in n holes, with at most one pigeon in each hole. It has no solution.
+// Variable i * n + j + 1 says that pigeon i is in hole j.
+fn pigeons(n : i32) -> Formula {
+  let mut f = Formula::new();
+  for i in 0..(n + 1) {
+    let mut c = Vec<i32>::new();
+    for j in 0..n {
+      c.push(i * n + j + 1);
+    }
+    f.add(c);
+  }
+  for j in 0..n {
+    for i in 0..(n + 1) {
+      for k in (i + 1)..(n + 1) {
+        f.add(clause2(-(i * n + j + 1), -(k * n + j + 1)));
+      }
+    }
+  }
+  return f;
+}
+
+// The probe of x1 ends in a conflict, so x1 is false.
+fn failed_literal_formula() -> Formula {
+  let mut f = Formula::new();
+  f.add(clause2(-1, 2));
+  f.add(clause2(-1, 3));
+  f.add(clause2(-2, -3));
+  return f;
+}
+
+// x1 forces x2 and x3, and they force x4 through a clause of three literals.
+fn hyper_binary_formula() -> Formula {
+  let mut f = Formula::new();
+  f.add(clause2(-1, 2));
+  f.add(clause2(-1, 3));
+  f.add(clause3(-2, -3, 4));
+  return f;
+}
+
+// x1 forces x3 through x2, and -x1 forces x3 through x4.
+fn both_ways_formula() -> Formula {
+  let mut f = Formula::new();
+  f.add(clause2(-1, 2));
+  f.add(clause2(-2, 3));
+  f.add(clause2(1, 4));
+  f.add(clause2(-4, 3));
+  return f;
+}
+
+// Adds the clauses of `g` to `f`, with `by` added to each variable.
+fn add_moved(f : &mut Formula, g : &Formula, by : i32) -> void {
+  for i in 0..g.clauses.len() {
+    let mut c = Vec<i32>::new();
+    for k in 0..g.clauses[i].len() {
+      let x = g.clauses[i].get(k);
+      c.push(if x > 0 {
+        x + by
+      } else {
+        x - by
+      });
+    }
+    f.add(c);
+  }
+}
+
+fn main() -> i32 {
+  let failed = failed_literal_formula();
+  let mut fs = failed.solver();
+  fs.probe_all();
+  print!("failed_literal: x1=");
+  print(fs.current(1));
+  print!(" failed=");
+  print(fs.num_failed_probes());
+  print!(" forced=");
+  print(fs.num_forced_both_ways());
+  print!(" proof=");
+  print(proof_holds(&failed, &fs, false));
+  print!(";\n");
+
+  let hyper = hyper_binary_formula();
+  let mut hs = hyper.solver();
+  hs.probe_all();
+  print!("hyper_binary: added=");
+  print(hs.num_hyper_binary());
+  print!(" clause=");
+  print(proof_has_clause(&hs, -1, 4));
+  print!(" fixed=");
+  print(num_fixed(&hs));
+  print!(" proof=");
+  print(proof_holds(&hyper, &hs, false));
+  print!(";\n");
+
+  let both = both_ways_formula();
+  let mut bs = both.solver();
+  bs.probe_all();
+  print!("both_ways: x3=");
+  print(bs.current(3));
+  print!(" forced=");
+  print(bs.num_forced_both_ways());
+  print!(" failed=");
+  print(bs.num_failed_probes());
+  print!(" proof=");
+  print(proof_holds(&both, &bs, false));
+  print!(";\n");
+
+  let mut contra = Formula::new();
+  contra.add(clause2(-1, 2));
+  contra.add(clause2(-1, -2));
+  contra.add(clause2(1, 3));
+  contra.add(clause2(1, -3));
+  let mut cs = contra.solver();
+  // Without the simplification, only the probes can answer before the first decision.
+  cs.set_simplify(false);
+  cs.probe_all();
+  let ca = cs.solve();
+  print!("contradiction: ");
+  show(ca);
+  print!(" decisions=");
+  print(cs.num_decisions());
+  print!(" proof=");
+  print(proof_holds(&contra, &cs, true));
+  print!(";\n");
+
+  let mut state : u64 = 4727u64;
+  let mut sat_count = 0;
+  let mut agree = 0;
+  let mut bad_models = 0;
+  let mut wrong_fixed = 0;
+  let mut fixed_by_probes = 0;
+  let mut bad_proofs = 0;
+  let mut num_failed = 0i64;
+  let mut num_hyper = 0i64;
+  let mut num_both = 0i64;
+  for _i in 0..300 {
+    let rf = random_formula(&mut state, 10, 8, 30);
+    let mut rs = rf.solver();
+    let before = num_fixed(&rs);
+    rs.probe_all();
+    num_failed += rs.num_failed_probes();
+    num_hyper += rs.num_hyper_binary();
+    num_both += rs.num_forced_both_ways();
+    let expected = rf.has_solution_with(10, 0);
+    // A value fixed now must hold in each solution.
+    if expected {
+      fixed_by_probes += num_fixed(&rs) - before;
+      for v in 1..11 {
+        let x = rs.current(v);
+        if x != 0 && rf.has_solution_with(10, -x * v) {
+          wrong_fixed += 1;
+        }
+      }
+    }
+    let ra = rs.solve();
+    if expected {
+      sat_count += 1;
+    }
+    if is_sat(ra) == expected {
+      agree += 1;
+    }
+    if is_sat(ra) && !rf.holds(&rs) {
+      bad_models += 1;
+    }
+    if !proof_holds(&rf, &rs, is_unsat(ra)) {
+      bad_proofs += 1;
+    }
+  }
+  print!("random: formulas=300 sat=");
+  print(sat_count);
+  print!(" agree=");
+  print(agree);
+  print!(" bad_models=");
+  print(bad_models);
+  print!(" wrong_fixed=");
+  print(wrong_fixed);
+  print!(" bad_proofs=");
+  print(bad_proofs);
+  print!(";\n");
+  print!("random_probes: fixed_with_a_solution=");
+  print(fixed_by_probes > 0);
+  print!(" failed=");
+  print(num_failed > 0i64);
+  print!(" hyper_binary=");
+  print(num_hyper > 0i64);
+  print!(" both_ways=");
+  print(num_both > 0i64);
+  print!(";\n");
+
+  // 8 pigeons in 7 holes take thousands of conflicts, so the search probes between restarts. The
+  // first three formulas use variables 57 to 68. The search does not need them, so only the
+  // probes learn from them. The simplification is off, so that these clauses keep their form.
+  // The probe of -x67 fails, so x67 is true.
+  let mut p = pigeons(7);
+  add_moved(&mut p, &failed, 56);
+  add_moved(&mut p, &hyper, 60);
+  add_moved(&mut p, &both, 64);
+  let mut ps = p.solver();
+  ps.set_simplify(false);
+  let pa = ps.solve();
+  print!("in_search: ");
+  show(pa);
+  print!(" probes=");
+  print(ps.num_probes() > 0i64);
+  print!(" x57=");
+  print(ps.current(57));
+  print!(" failed=");
+  print(ps.num_failed_probes() > 0i64);
+  print!(" hyper_binary=");
+  print(proof_has_clause(&ps, -61, 64));
+  print!(" x67=");
+  print(ps.current(67));
+  print!(" both_ways=");
+  print(ps.num_forced_both_ways());
+  print!(" proof=");
+  print(proof_holds(&p, &ps, true));
+  let mut off = p.solver();
+  off.set_simplify(false);
+  off.set_probe(false);
+  let oa = off.solve();
+  print!("; off: ");
+  show(oa);
+  print!(" probes=");
+  print(off.num_probes());
+  print!(" x57=");
+  print(off.current(57));
+  print!(" x67=");
+  print(off.current(67));
+  print!(";\n");
+
+  // A random formula with a solution, long enough that the search deletes learned clauses. The
+  // search does not probe, and the hyper_binary formula on variables 201 to 204 has no part in a
+  // conflict.
+  let mut long_state : u64 = 1u64;
+  let mut long = random_formula(&mut long_state, 200, 0, 820);
+  add_moved(&mut long, &hyper, 200);
+  let mut ls = long.solver();
+  ls.set_simplify(false);
+  ls.set_probe(false);
+  ls.probe_all();
+  let added = ls.num_hyper_binary();
+  let la = ls.solve();
+  print!("deleted: ");
+  show(la);
+  print!(" reductions=");
+  print(ls.num_reductions() > 0i64);
+  print!(" hyper_binary=");
+  print(added);
+  ls.probe_all();
+  print!(" then=");
+  print(ls.num_hyper_binary());
+  print!(" proof=");
+  print(proof_holds(&long, &ls, false));
+  print!(";\n");
+  return 0;
+}
