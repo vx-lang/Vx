@@ -683,6 +683,53 @@ fn runtime_library_path_for_link(sysroot: Option<&Path>) -> Result<String, Strin
     Ok(path.to_string_lossy().into_owned())
 }
 
+/// The MLIR libraries for a foreign Linux executable come from the target toolchain,
+/// not the compiler host. The Vx shim and MLIR shared libraries must use the same ABI.
+fn foreign_mlir_link_inputs() -> Result<(Vec<String>, String), String> {
+    let dir = std::env::var_os("VX_MLIR_RUNNER_LIB_DIR")
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| {
+            "cross-linking needs VX_MLIR_RUNNER_LIB_DIR with target MLIR libraries and libvx_mlir_shims.so".to_string()
+        })?;
+    if !dir.is_dir() {
+        return Err(format!(
+            "target MLIR runner library directory is missing: {}",
+            dir.display()
+        ));
+    }
+
+    let mut runner_paths = Vec::with_capacity(2);
+    for name in ["libmlir_c_runner_utils.so", "libmlir_runner_utils.so"] {
+        let path = dir.join(name);
+        if !path.is_file() {
+            return Err(format!(
+                "target MLIR library is missing: {} (check VX_MLIR_RUNNER_LIB_DIR)",
+                path.display()
+            ));
+        }
+        runner_paths.push(path.to_string_lossy().into_owned());
+    }
+
+    // libmlir_runner_utils loads this library at runtime.
+    let float16 = dir.join("libmlir_float16_utils.so");
+    if !float16.is_file() {
+        return Err(format!(
+            "target MLIR library is missing: {} (check VX_MLIR_RUNNER_LIB_DIR)",
+            float16.display()
+        ));
+    }
+
+    let shims = dir.join("libvx_mlir_shims.so");
+    if !shims.is_file() {
+        return Err(format!(
+            "target Vx MLIR shim is missing: {} (check VX_MLIR_RUNNER_LIB_DIR)",
+            shims.display()
+        ));
+    }
+
+    Ok((runner_paths, shims.to_string_lossy().into_owned()))
+}
+
 fn run_cmd(mut cmd: Command, desc: &str) -> Result<std::process::Output, String> {
     let output = cmd
         .output()
@@ -1206,12 +1253,12 @@ fn link_program(
     target: Option<&TargetSpec>,
     sysroot: Option<&Path>,
 ) -> Result<String, String> {
-    // A sysroot is only supplied for a foreign target. Host LLVM runner libraries,
-    // compiler-built shims, and dispatch plugins cannot be linked into that target.
+    // A sysroot is only supplied for a foreign target. Use target-built MLIR libraries
+    // and shims for that link. Host dispatch plugins cannot be linked into the target.
     let cross_link = sysroot.is_some();
     let lib_npu = dispatch_library_path();
     if progress {
-        println!("[JIT] Linking native executable...");
+        println!("[JIT] Linking executable...");
     }
 
     // Resolve through PATH by default (config.local puts the intended LLVM
@@ -1246,16 +1293,29 @@ fn link_program(
         gcc_toolchain.as_deref(),
     ));
 
-    // Each of our own libraries names itself `@rpath/<file>`, so that a program built by an
-    // installed toolchain does not carry this machine's paths. The cost is that every directory
-    // we link out of has to be named here: an unlisted one is a program that builds and then
-    // cannot start. They do not share a directory -- in a checkout the runtime sits in
-    // `target/<profile>` and the shims in the build script's OUT_DIR.
+    // Native links use relocatable runpaths instead of storing build-machine paths in the
+    // executable. In a checkout, the runtime and shim live in separate directories.
     let runtime_lib = runtime_library_path_for_link(sysroot)?;
-    let shims = if cross_link {
-        String::new()
+    let (mlir_runner_libs, shims) = if cross_link {
+        let (runner_libs, shims) = foreign_mlir_link_inputs()?;
+        (runner_libs, Some(shims))
     } else {
-        mlir_shims_path()
+        let shims = mlir_shims_path();
+        (
+            vec![
+                format!(
+                    "{}/libmlir_c_runner_utils{}",
+                    llvm_libdir,
+                    std::env::consts::DLL_SUFFIX
+                ),
+                format!(
+                    "{}/libmlir_runner_utils{}",
+                    llvm_libdir,
+                    std::env::consts::DLL_SUFFIX
+                ),
+            ],
+            (!shims.is_empty()).then_some(shims),
+        )
     };
     let parent_of = |p: &str| {
         std::path::Path::new(p)
@@ -1270,8 +1330,8 @@ fn link_program(
             &format!("-Wl,-rpath,{}", llvm_libdir),
             &format!("-Wl,-rpath,{}", parent_of(&runtime_lib)),
         ]);
-        if !shims.is_empty() {
-            clang_cmd.arg(format!("-Wl,-rpath,{}", parent_of(&shims)));
+        if let Some(shims) = &shims {
+            clang_cmd.arg(format!("-Wl,-rpath,{}", parent_of(shims)));
         }
     }
 
@@ -1279,24 +1339,10 @@ fn link_program(
     clang_cmd.args([obj, "-o", exe]);
 
     // Libraries
-    if !cross_link {
-        clang_cmd.args([
-            &format!(
-                "{}/libmlir_c_runner_utils{}",
-                llvm_libdir,
-                std::env::consts::DLL_SUFFIX
-            ),
-            &format!(
-                "{}/libmlir_runner_utils{}",
-                llvm_libdir,
-                std::env::consts::DLL_SUFFIX
-            ),
-        ]);
-    }
+    clang_cmd.args(&mlir_runner_libs);
     clang_cmd.arg(&runtime_lib);
-    // libmlir_c_runner_utils needs libMLIR and libLLVM, and GNU ld reads all of their symbols to
-    // check the library, which took most of the time of a link. The loader still checks each
-    // symbol when the program starts, and the symbols of the program are still checked here.
+    // Some MLIR runner builds leave references for the loader to resolve at program start.
+    // GNU ld checks object symbols here, but it can skip unresolved shared-library symbols.
     let target_is_linux = target
         .map(|spec| triple_arch_and_os(spec.triple).1 == "linux")
         .unwrap_or(cfg!(target_os = "linux"));
@@ -1304,11 +1350,9 @@ fn link_program(
         clang_cmd.arg("-Wl,--allow-shlib-undefined");
     }
 
-    // The plain half-precision printers MLIR exports only packed. Linked here as well as handed to
-    // the execution engine, because this path builds a native executable with clang rather than
-    // loading shared libraries into a JIT. Its rpath went in with the others above.
-    if !shims.is_empty() {
-        clang_cmd.arg(&shims);
+    // The shim provides the plain half-precision printer names used by generated code.
+    if let Some(shims) = &shims {
+        clang_cmd.arg(shims);
     }
 
     // The dispatch runtime provides vx_plugin_dispatch_async, which any program

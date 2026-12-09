@@ -129,13 +129,16 @@ variables do not select a target. `emit-exe` also needs `VX_SYSROOT`, `VX_GCC_TO
 for the target. Build that runtime from this tree so it carries the `libvx_std_core.so` SONAME.
 Without the SONAME, the executable may record the runtime's build path in `DT_NEEDED`.
 
-The target's loader must find the runtime when the executable starts. `VX_RUNTIME_LIB_DIR` only
-sets the link-time path; it does not add a runtime path to the executable. A Debian cross-GCC may
-report `/` from `-print-sysroot` while its target libraries live under `/usr/<triple>`. The sysroot
-and a QEMU `-L` loader prefix are separate settings. Cross-linking uses `-fuse-ld=lld`, so `ld.lld`
-must be on `PATH`. It ignores `VX_DISPATCH_LIB` and omits dispatch libraries. It also omits MLIR
-runner libraries and the shim. Programs that use dispatch or tensor printing need target-built
-libraries before they can link. `--run` remains native-only.
+Foreign `emit-exe` also needs `VX_MLIR_RUNNER_LIB_DIR`. This directory must contain target-built
+`libmlir_c_runner_utils.so`, `libmlir_runner_utils.so`, `libmlir_float16_utils.so`, and
+`libvx_mlir_shims.so`. The target loader must find these libraries when the executable starts. Set
+`LD_LIBRARY_PATH` or install the libraries in a target library directory. `VX_RUNTIME_LIB_DIR` and
+`VX_MLIR_RUNNER_LIB_DIR` only set link-time paths; they do not add runtime paths to the executable.
+
+A Debian cross-GCC may report `/` from `-print-sysroot` while its target libraries live under
+`/usr/<triple>`. The sysroot and a QEMU `-L` loader prefix are separate settings. Cross-linking uses
+`-fuse-ld=lld`, so `ld.lld` must be on `PATH`. It ignores `VX_DISPATCH_LIB` and omits dispatch
+libraries. Programs that use dispatch need target-built versions. `--run` remains native-only.
 
 ## What `vxc` can be asked to do
 
