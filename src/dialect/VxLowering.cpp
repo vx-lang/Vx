@@ -14173,6 +14173,27 @@ struct ConvertVxToLLVMPass
       // too, so that an unused helper neither keeps its GPU ops nor makes a
       // helper that it calls look like host code. `main` and a `pub fn` do
       // not count: code outside the module can call them on the CPU.
+      //
+      // The users of each function come from one walk of the module body.
+      // `getSymbolUses(f, module)` walks that same region for one function,
+      // so a call for each function in each round takes quadratic time.
+      // `getSymbolUses(module)` finds nothing: it does not walk into the
+      // module, because a module is a symbol table. When `uses` is missing,
+      // an op that may be an unknown symbol table can hide uses, so no
+      // function counts.
+      std::optional<SymbolTable::UseRange> uses =
+          SymbolTable::getSymbolUses(&module.getBodyRegion());
+      llvm::DenseMap<StringAttr, SmallVector<Operation *, 4>> usersByName;
+      if (uses)
+        for (const SymbolTable::SymbolUse &use : *uses)
+          usersByName[use.getSymbolRef().getRootReference()].push_back(
+              use.getUser());
+      auto usersOf = [&](Operation *f) -> ArrayRef<Operation *> {
+        auto it = usersByName.find(SymbolTable::getSymbolName(f));
+        if (it == usersByName.end())
+          return {};
+        return it->second;
+      };
       llvm::SmallPtrSet<Operation *, 8> kernelOnly;
       for (func::FuncOp f : module.getOps<func::FuncOp>())
         if (!f.isExternal() && f.getSymName() != "main" &&
@@ -14182,17 +14203,14 @@ struct ConvertVxToLLVMPass
         changed = false;
         for (Operation *f :
              SmallVector<Operation *>(kernelOnly.begin(), kernelOnly.end())) {
-          auto uses = SymbolTable::getSymbolUses(f, module);
           bool onlyKernels = uses.has_value();
-          if (uses)
-            for (const SymbolTable::SymbolUse &use : *uses) {
-              Operation *user = use.getUser();
-              if (user->getParentOfType<vx::KernelOp>())
-                continue;
-              auto caller = user->getParentOfType<func::FuncOp>();
-              if (!caller || !kernelOnly.contains(caller))
-                onlyKernels = false;
-            }
+          for (Operation *user : usersOf(f)) {
+            if (user->getParentOfType<vx::KernelOp>())
+              continue;
+            auto caller = user->getParentOfType<func::FuncOp>();
+            if (!caller || !kernelOnly.contains(caller))
+              onlyKernels = false;
+          }
           if (!onlyKernels) {
             kernelOnly.erase(f);
             changed = true;
@@ -14212,13 +14230,12 @@ struct ConvertVxToLLVMPass
         changed = false;
         for (Operation *f :
              SmallVector<Operation *>(gpuOnly.begin(), gpuOnly.end()))
-          if (auto uses = SymbolTable::getSymbolUses(f, module))
-            for (const SymbolTable::SymbolUse &use : *uses) {
-              auto caller = use.getUser()->getParentOfType<func::FuncOp>();
-              if (caller && kernelOnly.contains(caller) &&
-                  gpuOnly.insert(caller).second)
-                changed = true;
-            }
+          for (Operation *user : usersOf(f)) {
+            auto caller = user->getParentOfType<func::FuncOp>();
+            if (caller && kernelOnly.contains(caller) &&
+                gpuOnly.insert(caller).second)
+              changed = true;
+          }
       }
       MLIRContext *ctx = &getContext();
       auto ptrTy = LLVM::LLVMPointerType::get(ctx);
