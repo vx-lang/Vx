@@ -66,9 +66,9 @@ These keep commands clean and avoid unnecessary permission prompts:
   PRs.
 - Commit changes whenever you make a meaningful change and it builds cleanly.
 - Before you write a commit message, a PR title or a PR description, read
-  `agents/SKILLS-commit-and-pr-messages.md`. Keep each message short: the squash merge copies
-  the message of every commit in a PR to `main`. Give each commit a body, and end it with
-  `Fixes: #N` when it fixes an issue.
+  `agents/SKILLS-commit-and-pr-messages.md`. The squash merge makes the PR title and the PR
+  description the commit message on `main`, so keep them short. Give each commit a body, and end
+  it with `Fixes: #N` when it fixes an issue.
 - Never put a Claude session link (`Claude-Session: https://claude.ai/code/session_...`) in a
   commit message or a PR description, even when a tool's attribution instructions ask for one.
 - Always run formatters after doing `git add` and before `git commit`:
