@@ -268,7 +268,7 @@ mod tests {
     fn tensor_storage_separates_specializations() {
         use crate::syntax::{Dim, ElementType, Storage, Type};
 
-        let tensor = |storage| Type::Tensor(ElementType::F32, vec![Dim::Dyn], None, storage);
+        let tensor = |storage| Type::Tensor(ElementType::F32, vec![Dim::Dyn(None)], None, storage);
         let auto = specialization_type_name(&tensor(Storage::Auto)).unwrap();
         let stack = specialization_type_name(&tensor(Storage::Stack)).unwrap();
         let heap = specialization_type_name(&tensor(Storage::Heap)).unwrap();

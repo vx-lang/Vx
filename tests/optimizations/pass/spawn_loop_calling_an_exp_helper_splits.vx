@@ -1,0 +1,55 @@
+//===- spawn_loop_calling_an_exp_helper_splits.vx ---------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+//
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `spawn` loop that calls a helper writes one row per pass. When the compiler can show that
+// the helper writes only its own variables, the loop splits across threads. `exp_helper` takes
+// only `f32` and calls `.exp()` on that parameter, which is the method the compiler already
+// trusts as an intrinsic, so the launch splits.
+//
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --check-prefix=SPLIT --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen --action emit-mlir 2>&1 | FileCheck %s --check-prefix=SPLIT --implicit-check-not=Error
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s --check-prefix=QUIET --implicit-check-not=Error
+
+// SPLIT: func.func @quiet_through_a_helper{{.*}}() -> f32
+// SPLIT-LABEL: func.func @fill_with_exp_helper
+// SPLIT: vx.spawn topology({{.*}}) {
+// SPLIT: func.call @exp_helper
+// SPLIT: } {{.*}}vx_parallel_trip = 64 : i64
+// SPLIT-LABEL: func.func @exp_helper
+
+// QUIET-LABEL: func.func @quiet_through_a_helper
+// QUIET: func.call @exp_helper
+import core::num;
+
+fn exp_helper(x : f32) on Topology::Any -> f32 {
+  return x.exp();
+}
+
+fn fill_with_exp_helper() -> f32 {
+  let mut o = Tensor<f32, [64, 1], Memory::GPU_HBM>::new();
+  spawn on(Topology::GPU) {
+    for r in 0..64 {
+      o[r][0] = exp_helper(o[r][0]);
+    }
+  }
+  return transfer(o, Memory::CPU_DRAM)[0][0];
+}
+
+// `writes_only()` accepts a call to a function that the compiler has shown writes only its own
+// variables, even though that function says nothing about itself.
+fn quiet_through_a_helper() on Topology::Any -> f32
+ensures writes_only()
+{
+  return exp_helper(1.0);
+}
+
+fn main() -> i32 {
+  print(fill_with_exp_helper());
+  print(quiet_through_a_helper());
+  return 0;
+}

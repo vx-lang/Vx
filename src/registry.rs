@@ -131,6 +131,8 @@ pub struct FnBody {
     pub name: crate::symbol::Symbol,
     pub params: Vec<crate::syntax::Type>,
     pub ret_ty: crate::syntax::Type,
+    /// An `extern fn`: C calls it by its name, so a copy in another compile follows the C ABI too.
+    pub exported: bool,
     pub hir: Vec<crate::bytecode::HirInstruction>,
     /// The body's type stream (global GIDs), indexed by each instruction's `type_idx`.
     pub types: Vec<TypeId>,
@@ -358,10 +360,11 @@ impl ConstTable {
     }
 
     /// The MLIR type of the table, `memref<64xf64>`.
-    pub fn memref_type(&self) -> String {
+    pub fn memref_type(&self) -> crate::mlir_ty::MemrefTy {
         let elem =
-            crate::mlir_ty::mlir_scalar(&self.elem).expect("a table's element has an MLIR type");
-        format!("memref<{}x{}>", self.len, elem)
+            crate::mlir_ty::ScalarTy::of(&self.elem).expect("a table's element has an MLIR type");
+        let len = i64::try_from(self.len).expect("a table's length fits in an i64");
+        crate::mlir_ty::MemrefTy::new(vec![Some(len)], elem)
     }
 
     /// The table's read-only global, one line of MLIR.
@@ -576,9 +579,10 @@ impl ImmutableGlobalRegistry {
         Some((at, &self.const_tables[at]))
     }
 
-    /// The unique modelled layout of a struct or enum, by base name (`Vec<i32>` asks for `Vec`): the
-    /// fallback for a monomorphized cross-module instance whose base GID name resolution left
-    /// unattached. Resolve the unique declaration first, then require a complete layout.
+    /// The unique modelled layout of a struct or enum, by the name of its declaration (`Vec` for a
+    /// `Vec<i32>`): the fallback for a monomorphized cross-module instance whose base GID name
+    /// resolution left unattached. Resolve the unique declaration first, then require a complete
+    /// layout.
     /// Incomplete declarations also count when checking name ambiguity.
     ///
     /// One hash probe. This used to walk every layout comparing names, once per nominal-typed
@@ -586,7 +590,7 @@ impl ImmutableGlobalRegistry {
     /// The index is checked on every call, because `layouts` is a public field: a table grown
     /// behind the index would otherwise answer from a table that no longer exists.
     pub fn layout_gid_by_base_name(&self, name: &str) -> Option<TypeId> {
-        let base = name.split('<').next().unwrap_or(name);
+        crate::syntax::types::assert_no_type_args_in_name(name);
         assert_eq!(
             self.layout_by_base_name.built_from,
             self.layouts.len(),
@@ -594,7 +598,7 @@ impl ImmutableGlobalRegistry {
         );
         self.layout_by_base_name
             .by_base_name
-            .get(base)
+            .get(name)
             .copied()
             .flatten()
     }
@@ -877,7 +881,7 @@ mod tests {
     }
 
     /// An incomplete declaration still makes a shared name ambiguous.
-    /// A generic instance asks for its base declaration.
+    /// A name answers only when one declaration has it.
     #[test]
     fn layout_gid_by_base_name_requires_a_unique_declaration() {
         let mut stub = make_def("Vec", 1, 100, vec![]);
@@ -888,7 +892,8 @@ mod tests {
         let reg = ImmutableGlobalRegistry::build_and_validate(vec![stub, vec_b, point_a, point_b])
             .unwrap();
 
-        assert_eq!(reg.layout_gid_by_base_name("Vec<i32>"), None);
+        // An incomplete declaration counts too: a stub and a layout share the name.
+        assert_eq!(reg.layout_gid_by_base_name("Vec"), None);
         // Two distinct non-stub layouts share the name: ambiguous, so no answer.
         assert_eq!(reg.layout_gid_by_base_name("Point"), None);
         // No such layout at all.

@@ -12,45 +12,33 @@
 // fidelity.
 //
 //===----------------------------------------------------------------------===//
+use crate::bit_vec::BitVec;
 use crate::syntax::*;
 use std::io::Write;
 
 pub struct AstPrinter;
 
-#[derive(Clone, Copy)]
+/// The line prefix of a tree level. Bit `i` of `is_last` is true when the node at level `i` is
+/// the last child of its parent, so that level needs no `│` line below it.
+#[derive(Clone, Default)]
 pub struct Indent {
-    depth: usize,
-    last_mask: u64,
-}
-
-impl Default for Indent {
-    fn default() -> Self {
-        Self::new()
-    }
+    is_last: BitVec,
 }
 
 impl Indent {
     pub fn new() -> Self {
-        Self {
-            depth: 0,
-            last_mask: 0,
-        }
+        Self::default()
     }
 
     pub fn child(&self, is_last: bool) -> Self {
-        let mut mask = self.last_mask;
-        if is_last {
-            mask |= 1 << self.depth;
-        }
-        Self {
-            depth: self.depth + 1,
-            last_mask: mask,
-        }
+        let mut child = self.clone();
+        child.is_last.push(is_last);
+        child
     }
 
     pub fn print(&self, w: &mut impl Write) -> std::io::Result<()> {
-        for i in 0..self.depth {
-            if (self.last_mask & (1 << i)) != 0 {
+        for is_last in &self.is_last {
+            if is_last {
                 write!(w, "   ")?;
             } else {
                 write!(w, "│  ")?;
@@ -288,15 +276,9 @@ impl AstPrinter {
                     Self::print_expr(w, item, &new_indent, i == items.len() - 1)?;
                 }
             }
-            Expr::EnumVariant(EnumVariantExpr {
-                enum_name,
-                variant_name: variant,
-                payload: _,
-                span: _,
-                type_args: _,
-            }) => {
+            Expr::EnumVariant(ev) => {
                 indent.print(w)?;
-                writeln!(w, "{}Enum({}::{})", prefix, enum_name, variant)?;
+                writeln!(w, "{}Enum({}::{})", prefix, ev.ty(), ev.variant_name)?;
             }
 
             Expr::ComptimeBlock(ComptimeBlockExpr {
@@ -318,5 +300,25 @@ impl AstPrinter {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The printer once kept one bit for each level in a u64, so a tree more than 64 levels deep
+    /// made a debug vxc panic and a release vxc print wrong lines. Levels 0 to 63 here are last
+    /// children and print blanks. Levels 64 to 69 are not, and print a `│`.
+    #[test]
+    fn indent_prints_a_tree_more_than_64_levels_deep() {
+        let mut indent = Indent::new();
+        for level in 0..70 {
+            indent = indent.child(level < 64);
+        }
+        let mut printed = Vec::new();
+        indent.print(&mut printed).unwrap();
+        let expected = format!("{}{}", "   ".repeat(64), "│  ".repeat(6));
+        assert_eq!(String::from_utf8(printed).unwrap(), expected);
     }
 }

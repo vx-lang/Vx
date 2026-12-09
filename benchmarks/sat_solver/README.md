@@ -16,6 +16,11 @@ VX_SAT_CNF=f.cnf VX_SAT_LRAT=f.lrat ./target/release/vxc -O2 benchmarks/sat_solv
 
 The results of 2026-11-29 on an Apple M4 are in
 [results/2026-11-29-m4](results/2026-11-29-m4/README.md).
+[results/2026-12-06-m4-prefetch](results/2026-12-06-m4-prefetch/README.md) times the prefetches
+in `Solver::propagate`. [results/2026-12-06-m4-lanes](results/2026-12-06-m4-lanes/README.md) tests
+the propagation of several queued literals at once.
+[results/2026-12-07-m4-simplify](results/2026-12-07-m4-simplify/README.md) times the
+simplification of the clauses before the search.
 
 ## Run it
 
@@ -39,6 +44,42 @@ solvers in another order. Before each run, it waits until the 1-minute load aver
   different answers.
 
 `caffeinate -dims` keeps a Mac awake during the runs. On Linux, leave it out.
+
+## Compare two builds of the solver
+
+A change such as a prefetch must leave the search the same, and only change its speed.
+`compare_builds.py` times such a change. It times the search only (`solve_s`), without the
+reading of the file. It also checks that each build made the same number of conflicts, decisions
+and propagations on each file.
+
+vxc reads the stdlib in `<folder of vxc>/../stdlib` when that folder exists. So a build is a
+folder with a copy of `vxc` and `libvx_std_core` in `bin/`, and a copy of the stdlib in
+`stdlib/`:
+
+```bash
+for b in main change; do
+  mkdir -p /tmp/$b/bin && cp target/release/vxc target/release/libvx_std_core.* /tmp/$b/bin/
+done
+git archive origin/main stdlib | tar -x -C /tmp/main
+cp -R stdlib /tmp/change/stdlib
+python3 benchmarks/sat_solver/compare_builds.py build /tmp/main/bin/vxc /tmp/main/solve
+python3 benchmarks/sat_solver/compare_builds.py build /tmp/change/bin/vxc /tmp/change/solve
+caffeinate -dims python3 benchmarks/sat_solver/compare_builds.py time /tmp/runs.csv 5 <file list> \
+  <input folder> main=/tmp/main/solve change=/tmp/change/solve
+python3 benchmarks/sat_solver/compare_builds.py summary /tmp/runs.csv main
+```
+
+Each line of the file list is a path under the input folder and a number of steps. A step is a
+propagated literal or a conflict. After that many steps, the search stops with `unknown`
+(`VX_SAT_STEPS`), and 0 means no limit. With a limit, a large file takes a few seconds and still
+gives the same work to each build. Each round takes the builds in another order. Before each run,
+the script waits until the 1-minute load average is below `LOAD_MAX` (default 2).
+
+A change of the search, such as a new step of the solver, can solve a file in one build and not
+in the other. For such a change, set `TIME_LIMIT` to the limit of each run in seconds (default
+600). A run that takes longer gets the answer `timeout`. Then `summary <csv> main seconds`
+compares the wall time of each run. For each set of files, it also gives the files that each
+build solved in each run, and the PAR-2 score.
 
 ## The other solvers
 

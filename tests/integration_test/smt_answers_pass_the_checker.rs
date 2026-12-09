@@ -7,7 +7,7 @@
 //===----------------------------------------------------------------------===//
 //
 // The bit-vector solver of std::algo::smt answers a list of queries, each in its own scope. The
-// checker of vxc (src/hir/bv_check.rs) accepts each answer: the values of each `sat`, and the
+// checker of vxc (src/hir/smt_check.rs) accepts each answer: the values of each `sat`, and the
 // LRAT proof of each `unsat` against the checker's own clauses. A model with one bit changed, and
 // a proof with one hint taken out, are not accepted.
 //
@@ -16,7 +16,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use vxc::hir::bv_check::{check_sat, check_unsat, Query, Rejected};
+use vxc::hir::smt_check::{check_sat, check_unsat, Query, Rejected};
 
 /// The commands before the queries, as src/hir/seam.rs sends them.
 const PREAMBLE: &str = "(set-option :produce-models true)\n\

@@ -1,0 +1,52 @@
+//===- thread_sanitizer_reports_a_race_between_tasks_on_one_thread.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Two tasks add 1 to the same `i64` through a raw pointer, with no lock. The first task ends
+// before the second `spawn`, and its thread waits for the next task. So the second task runs on
+// the same OS thread. Nothing orders the two tasks: the sleep is not a join. With
+// `--sanitize=thread`, the program must still report the race, and fail.
+//
+// REQUIRES: thread-sanitizer
+// RUN: not vxc --sanitize=thread %s 2>&1 | FileCheck %s
+// CHECK: WARNING: ThreadSanitizer: data race
+// CHECK: {{#0 bump}}
+
+import core::marker;
+import core::time;
+import std::time;
+
+struct Shared {
+  p : *mut i64,
+}
+
+unsafe impl Send for Shared {}
+unsafe impl Sync for Shared {}
+
+fn bump(s: &Shared) -> void {
+  let p = s.p;
+  for i in 0..1000 {
+    unsafe { *p = *p + 1; }
+  }
+}
+
+fn main() -> i32 {
+  let mut n : i64 = 0;
+  let s = Shared {
+    p : (&mut n) as *mut i64
+  };
+  tasks {
+    spawn {
+      bump(&s);
+    };
+    sleep(Duration::from_millis(100));
+    spawn {
+      bump(&s);
+    };
+  };
+  println!("done");
+  return 0;
+}

@@ -154,10 +154,7 @@ fn run_frontend_on(
     })?;
     // Trusted code in a package that `--no-trusted-code` names. After expansion, so the code
     // that a macro writes counts too.
-    let refused: Vec<_> = modules
-        .iter()
-        .flat_map(crate::hir::check::audit::refused_trusted_code)
-        .collect();
+    let refused = crate::hir::check::audit::refused_trusted_code(&modules);
     if !refused.is_empty() {
         for d in &refused {
             eprintln!("{d}");
@@ -775,6 +772,10 @@ fn nominal_gid(ty: &syntax::Type) -> Option<crate::gid::TypeId> {
 /// distinguish them precisely.
 fn const_identity_key(expr: &syntax::Expr) -> String {
     use syntax::Expr;
+    // `8 / 2` and `4` are one argument.
+    if let Some(value) = crate::syntax::types::const_value_text(expr) {
+        return value;
+    }
     match expr {
         Expr::Number(n) => n.value.to_string(),
         Expr::Identifier(i) => i.name.to_string(),
@@ -1289,6 +1290,7 @@ fn harvest_bodies(
                     name: func.name.clone(),
                     params: func.params.iter().map(|(_, t)| t.clone()).collect(),
                     ret_ty: func.return_type.clone(),
+                    exported: func.exported,
                     hir: worker.local_hir_stream,
                     types: worker.local_type_stream,
                 },
@@ -2988,10 +2990,7 @@ fn main() -> i32 { return 0; }
         }
 
         let run = |threads: usize| -> Vec<[u64; 4]> {
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .build()
-                .unwrap();
+            let pool = crate::config::compiler_thread_pool(threads).unwrap();
             pool.install(|| {
                 compile_pipeline_type_stream(&paths)
                     .expect("pipeline")
@@ -3089,10 +3088,12 @@ fn main() -> i32 { return 0; }
         let src = "struct Grid<T, const R : i32, const C : i32> { p: *mut T }\n\
                    fn f(a: Grid<i32, 2, 3>) -> i32 { return 0; }\n\
                    fn g(a: Grid<i32, 4, 5>) -> i32 { return 0; }\n\
-                   fn h(a: Grid<i32, 2, 3>) -> i32 { return 0; }\n";
+                   fn h(a: Grid<i32, 2, 3>) -> i32 { return 0; }\n\
+                   fn k(a: Grid<i32, 1 + 1, 3>) -> i32 { return 0; }\n";
         let f = instantiation_key(src, "f");
         let g = instantiation_key(src, "g");
         let h = instantiation_key(src, "h");
+        let k = instantiation_key(src, "k");
         assert_ne!(
             f, g,
             "Grid<i32,2,3> and Grid<i32,4,5> produced the same interner key"
@@ -3101,6 +3102,10 @@ fn main() -> i32 { return 0; }
             f, h,
             "the same instantiation written twice must produce the same key -- if this fails the \
              const rendering is not span-free"
+        );
+        assert_eq!(
+            f, k,
+            "Grid<i32, 1 + 1, 3> and Grid<i32, 2, 3> are one type, so they need one key"
         );
     }
 
@@ -3250,10 +3255,7 @@ fn main() -> i32 { return 0; }
         }
 
         let run = |threads: usize| -> String {
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .build()
-                .unwrap();
+            let pool = crate::config::compiler_thread_pool(threads).unwrap();
             pool.install(|| {
                 compile_pipeline_mlir(&paths)
                     .expect("pipeline")
@@ -3376,10 +3378,7 @@ fn main() -> i32 { return 0; }
         }
 
         let run = |threads: usize| -> Vec<[u64; 4]> {
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .build()
-                .unwrap();
+            let pool = crate::config::compiler_thread_pool(threads).unwrap();
             pool.install(|| {
                 compile_pipeline_type_stream(&paths)
                     .expect("pipeline")
@@ -3538,10 +3537,7 @@ fn main() -> i32 { return 0; }
             ]
             };
         let run = |threads: usize| -> Vec<(Opcode, u32, u32, u64)> {
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .build()
-                .unwrap();
+            let pool = crate::config::compiler_thread_pool(threads).unwrap();
             pool.install(|| {
                 let mut modules = build();
                 name_resolution_phase(&mut modules, Schedule::Parallel);

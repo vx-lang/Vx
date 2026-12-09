@@ -1,0 +1,542 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Why we want post-quantum cryptography in Vx</title>
+<meta name="author" content="Aditya Kumar">
+<meta name="description" content="A large quantum computer will break RSA and elliptic curves, and traffic recorded today is already at risk. Why Vx plans ML-KEM, ML-DSA and SLH-DSA written in Vx, with proofs that the compiler checks, secret types that stop timing leaks, and batch signature checks on NVIDIA, Apple and Intel GPUs from one source.">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+
+<meta property="og:title" content="Why we want post-quantum cryptography in Vx">
+<meta property="og:description" content="What a quantum computer breaks, what it only speeds up, how it relates to SAT solvers, and what Vx can add to post-quantum cryptography: proofs for every input, secrets in the type, and one library for the CPU and the GPU.">
+<meta property="og:type" content="article">
+<meta property="article:published_time" content="2026-12-05T18:00:00Z">
+<meta property="og:url" content="https://vxlang.org/blog/why-we-want-post-quantum-cryptography-in-vx.html">
+<meta property="og:image" content="https://vxlang.org/cards/blog-why-we-want-post-quantum-cryptography-in-vx.png">
+<meta property="og:image:alt" content="Why we want post-quantum cryptography in Vx: proofs for every input, secrets in the type, and batch signature checks on any GPU.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://vxlang.org/cards/blog-why-we-want-post-quantum-cryptography-in-vx.png">
+
+<link rel="alternate" type="application/atom+xml" title="Vx" href="/blog/feed.xml">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+<header class="nav">
+  <a class="brand" href="/">
+    <span class="mark">Vx</span>
+  </a>
+  <nav>
+    <a href="/docs/getting-started.html">Install</a>
+    <a href="/docs/tour.html">Language tour</a>
+    <a href="/docs/">Docs</a>
+    <a href="/blog/">Blog</a>
+    <a href="https://github.com/vx-lang/Vx">GitHub</a>
+  </nav>
+</header>
+
+<main>
+
+<article class="post">
+
+<h1>Why we want post-quantum cryptography in Vx</h1>
+<p class="post-meta">Aditya Kumar &middot; 5 December 2026</p>
+
+<blockquote class="tldr"><strong>TL;DR</strong> &mdash; A large quantum computer will break RSA
+and elliptic-curve cryptography. An attacker can record encrypted traffic today and decrypt it
+once that computer exists. NIST published replacement standards in 2024. OpenSSH uses the new
+key exchange by default, and so does most browser traffic reaching Cloudflare. On 2 December
+2026, the NSA advised US national security systems to move to these standards immediately. We
+plan to implement <code>ML-KEM</code>, <code>ML-DSA</code> and <code>SLH-DSA</code> directly in
+Vx with no C library. Vx's own SMT solver will prove the arithmetic correct for every input, and
+the compiler will check each proof. With a new <code>Secret&lt;T&gt;</code> type, any branch,
+division or memory index that depends on a secret will cause a compile error. Vx compiles one
+program for both the CPU and the GPU. From that same source, a server will also be able to check
+signatures in batches on NVIDIA, Apple or Intel GPUs. The solver and the GPU backends exist
+today. The library does not exist yet, and this post explains why we want it. You can read the
+design in <a href="https://github.com/vx-lang/Vx/pull/4701">#4701</a>, and
+<a href="https://github.com/vx-lang/Vx/issues/4700">#4700</a> tracks the work.</blockquote>
+
+<p class="lede">Every language that talks to a network needs cryptography, and in 2026 that means
+post-quantum cryptography. This post covers what quantum computers change and how quantum
+algorithms relate to the SAT solver inside Vx. It then examines where post-quantum code tends to
+break, and what a proving compiler for both CPUs and GPUs can add.</p>
+
+<h2 id="why-now"><a href="#why-now">Why now</a></h2>
+
+<p>RSA, Diffie-Hellman, ECDH, ECDSA and Ed25519 all rest on two problems: factoring large numbers
+and computing discrete logarithms. In 1994, Peter Shor showed that a quantum computer solves both
+in polynomial time. No quantum computer of that size exists yet, though estimates of the required
+size keep falling. In 2019, Craig Gidney and Martin Eker&aring; estimated about 20 million noisy
+qubits and eight hours to factor a 2048-bit RSA number. In May 2025, Gidney lowered that estimate
+to <a href="https://arxiv.org/abs/2505.15917">fewer than one million noisy qubits for less than a
+week</a>.</p>
+
+<p>The risk starts before anyone builds that machine. An attacker can record a TLS or SSH session
+today and decrypt it later in a <em>harvest now, decrypt later</em> attack. Medical records,
+source code and private messages often must stay secret for ten years or more. The key exchange
+protecting that data must therefore resist a quantum computer now. Signatures are less urgent
+because a forger needs the quantum computer at the moment of forgery. Still, keys that live for
+decades, such as firmware signing keys and root certificates, need to migrate early.</p>
+
+<p>The replacement standards and transition dates are now in place.</p>
+
+<ul>
+<li><strong>August 2024.</strong> NIST published
+<a href="https://doi.org/10.6028/NIST.FIPS.203">FIPS 203</a> for <code>ML-KEM</code> key exchange
+and <a href="https://doi.org/10.6028/NIST.FIPS.204">FIPS 204</a> for <code>ML-DSA</code>
+signatures. It also published <a href="https://doi.org/10.6028/NIST.FIPS.205">FIPS 205</a> for
+<code>SLH-DSA</code>, a signature scheme that relies only on a hash function.</li>
+<li><strong>March 2025.</strong> NIST chose <code>HQC</code>, a code-based key exchange, as a
+backup to <code>ML-KEM</code> (<a href="https://doi.org/10.6028/NIST.IR.8545">NIST IR 8545</a>).
+Its standard is not out yet, and <code>FN-DSA</code> (Falcon) remains a draft standard too.</li>
+<li><strong>22 June 2026.</strong> A US
+<a href="https://www.whitehouse.gov/fact-sheets/2026/06/fact-sheet-president-donald-j-trump-secures-the-nation-against-advanced-cryptographic-attacks/">executive
+order</a> told federal agencies to move their high-value systems to post-quantum cryptography by
+2030 or 2031, depending on the use.</li>
+<li><strong>27 October 2026.</strong> NIST finalized its transition plan in
+<a href="https://csrc.nist.gov/pubs/ir/8547/final">IR 8547</a>. The plan deprecates RSA and
+elliptic-curve cryptography after 2030 and disallows both after 2035.</li>
+<li><strong>2 December 2026.</strong> The NSA advised an
+<a href="https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/">immediate
+transition</a> to post-quantum cryptography for US national security systems. From 1 January
+2027, new purchases for those systems must use quantum-resistant algorithms.</li>
+</ul>
+
+<p>Deployment moved faster than those deadlines. OpenSSH 10.0 (April 2025) uses the hybrid
+<code>mlkem768x25519-sha256</code> key exchange
+<a href="https://www.openssh.com/pq.html">by default</a>. Cloudflare reported that by late October
+2025, <a href="https://blog.cloudflare.com/pq-2025/">most human-initiated HTTPS traffic</a> to
+its network used post-quantum key agreement.</p>
+
+<p>On 4 December 2026, the Rust Foundation published its guide
+<a href="https://rustfoundation.org/media/rust-post-quantum-cryptography-and-you/">Rust,
+Post-Quantum Cryptography, and You</a>. The guide shows what this switch costs a large ecosystem.
+In May 2025, the <code>rustls</code> crate enabled post-quantum key exchange by default through a
+Cargo feature. Many crates disabled its default features and lost post-quantum key exchange
+without knowing it. The <code>ring</code> crate has no post-quantum support, and the guide asks
+its users to migrate. A new language that wants to serve web traffic, sign software or talk SSH
+needs post-quantum algorithms from the start. It also needs to enable post-quantum key exchange
+by default.</p>
+
+<h2 id="what-breaks"><a href="#what-breaks">What a quantum computer breaks, and what it only speeds up</a></h2>
+
+<p>Quantum algorithms speed up cryptanalysis in two very different ways.</p>
+
+<ul>
+<li><strong>Shor's algorithm gives an exponential speedup.</strong> Factoring and discrete
+logarithms hide a repeating pattern, or period, that a quantum Fourier transform finds quickly.
+As a result, RSA and every elliptic-curve scheme fall completely.</li>
+<li><strong>Grover's algorithm gives a square-root speedup for search.</strong> Searching
+<code>N</code> keys takes about <code>&radic;N</code> quantum steps, or about <code>2^64</code>
+steps instead of <code>2^128</code> for AES-128. Those steps must run in sequence, and
+<code>p</code> parallel quantum machines gain only a factor of <code>&radic;p</code>. NIST
+therefore still counts AES-128 at its lowest post-quantum security level. NIST defines three of
+its five security levels by AES key search. <code>ML-KEM-512</code>, <code>-768</code> and
+<code>-1024</code> aim at the strength of AES-128, AES-192 and AES-256.</li>
+<li><strong>Lattice sieving gets a small gain.</strong> The best known attacks against
+<code>ML-KEM</code> and <code>ML-DSA</code> use lattice sieving. The best classical sieve takes
+about <code>2^(0.292 n)</code> steps on a lattice of dimension <code>n</code>. The best quantum
+sieve, by Chailloux and Loyer (2021), lowers that cost to about <code>2^(0.257 n)</code>. The
+standardized parameter sets already account for this gain.</li>
+<li><strong>Hash functions lose some margin.</strong> <code>SLH-DSA</code> relies only on a
+secure hash function. Grover-style attacks reduce its security margin, and its parameter sets
+account for that reduction too.</li>
+</ul>
+
+<p>A new result shows why a library must be ready to change algorithms. On 30 November 2026,
+Anthropic published
+<a href="https://github.com/anthropics/formal-math/tree/main/lattices">quantum algorithms for
+structured lattices</a>. One of these algorithms runs in quasi-polynomial time on some versions
+of Ring-LWE and Module-LWE. Those are the problems behind <code>ML-KEM</code> and
+<code>ML-DSA</code>. Both standards compute with polynomials of degree 256. The new algorithm
+beats earlier attacks only when the degree is much larger. The papers come with proofs of their
+main theorems in the Lean 4 proof assistant. Lean checks these proofs, and so does a second,
+independent proof checker. The
+<a href="https://cirg.org/statements/1/">Cryptography Incident Review Group</a> called the scale
+of the attack "galactic". By the group's estimate, the attack's cost for <code>ML-KEM-512</code>
+and <code>ML-DSA-44</code>, the smallest parameter sets, is far above <code>2^1000</code>
+quantum operations. Anthropic reported no faster classical attack on any mainstream lattice
+scheme.</p>
+
+<p>The group expects the attack to improve. It recommends continuing the move to post-quantum
+cryptography at the highest security level each application can support. It also recommends
+hybrids that combine different kinds of math, and systems that can replace one scheme quickly.
+Our plan includes all three security levels of <code>ML-KEM</code> and <code>ML-DSA</code>, up
+to <code>ML-KEM-1024</code> and <code>ML-DSA-87</code>. It also includes the
+<code>X25519MLKEM768</code> hybrid, which pairs <code>ML-KEM</code> with the X25519
+elliptic-curve key exchange. Finally, the plan includes two schemes that do not use lattices.
+<code>SLH-DSA</code> builds on a hash function, and <code>HQC</code> builds on error-correcting
+codes.</p>
+
+<h2 id="sat"><a href="#sat">Quantum computers and SAT solvers</a></h2>
+
+<p>Vx includes its own SAT and SMT solver written in Vx, which the compiler uses to prove
+contracts. That raises a natural question: does a quantum computer make SAT easy?
+As far as anyone knows, it does not.</p>
+
+<ul>
+<li><strong>SAT is NP-complete.</strong> Most researchers believe quantum computers cannot solve
+NP-complete problems in polynomial time, though nobody has proved this yet.</li>
+<li><strong>Grover gives a square root, and no more.</strong> Grover's algorithm checks all
+<code>2^n</code> assignments of <code>n</code> variables in about <code>2^(n/2)</code> steps.
+With 100 variables, that takes <code>2^50</code> steps instead of <code>2^100</code>, which
+remains exponential. In 1997, Bennett, Bernstein, Brassard and Vazirani proved that no quantum
+algorithm can search an unstructured space
+in fewer than about <code>2^(n/2)</code> steps.</li>
+<li><strong>Some classical SAT algorithms speed up too.</strong> Sch&ouml;ning's random walk for
+3-SAT takes about <code>(4/3)^n &asymp; 1.333^n</code> steps. Combining it with Grover's idea
+lowers the runtime to about <code>1.155^n</code>. Montanaro (2015) also showed that backtracking
+over <code>T</code> nodes takes only about <code>&radic;T</code> quantum steps, times a small
+polynomial factor.</li>
+<li><strong>Modern solvers are harder to speed up.</strong> A CDCL solver learns new clauses
+during search, reshaping its search tree as it runs. No known quantum version preserves clause
+learning while keeping the square-root gain.</li>
+<li><strong>Quantum annealing and QAOA</strong> encode a SAT or MaxSAT problem as an energy
+function and search for its minimum. Neither method has a proof of speedup, and in tests so far,
+neither beat good classical solvers.</li>
+<li><strong>Structure is what Shor needs.</strong> Shor wins because factoring hides a periodic
+pattern to find. A general SAT formula has no such structure.</li>
+</ul>
+
+<p>For Vx, the question that matters most is about <em>unsatisfiable</em> formulas. To prove a
+contract, Vx asks the solver for a counterexample, so a proof requires an <code>unsat</code>
+answer. Vx's solver pairs each <code>unsat</code> answer with a certificate: LRAT for the Boolean
+part and Farkas certificates for linear arithmetic. A small checker inside <code>vxc</code> then
+checks that certificate (see
+<a href="/blog/what-compiling-against-z3-taught-us-about-trusting-provers.html">what compiling
+against z3 taught us</a>). A quantum search that finds nothing only says "probably unsat" and
+produces no certificate. Proof length also depends only on the formula and the proof system. Since
+Haken (1985), we know formulas whose resolution proofs are all exponentially long, whatever
+machine searches for them. Proofs in a Vx crypto library therefore keep their value in a world
+with quantum computers. They state facts about the code that a small checker can check again at
+any time.</p>
+
+<p>The two fields meet in several other places too.</p>
+
+<ul>
+<li><strong>The same circuit.</strong> Running a Grover attack on AES requires a reversible
+circuit that tests one candidate key. Classical SAT attacks on ciphers encode that same key test
+as a CNF formula. Those attacks already break ciphers and hashes with fewer rounds than the full
+designs.</li>
+<li><strong>SAT helps quantum computing.</strong> Quantum hardware compilers use SAT and SMT
+solvers to place qubits on a chip and insert swap gates. SAT solvers also find the smallest
+circuits for some small Clifford operations. In addition, weighted model counting
+(<code>#SAT</code>) can simulate quantum circuits because each output amplitude equals a weighted
+count.</li>
+<li><strong>A quantum version of SAT.</strong> Bravyi (2006) defined quantum <code>k</code>-SAT,
+where each constraint acts on <code>k</code> qubits and asks whether one quantum state satisfies
+them all. Polynomial-time algorithms solve quantum 2-SAT. Quantum 3-SAT and larger <code>k</code>
+are complete for QMA<sub>1</sub>, a quantum version of NP. Kitaev proved a quantum
+Cook&ndash;Levin theorem in which the "local Hamiltonian" problem plays the role of SAT for
+NP.</li>
+</ul>
+
+<h2 id="bugs"><a href="#bugs">Where post-quantum code goes wrong</a></h2>
+
+<p>Researchers studied the public math of <code>ML-KEM</code> closely, yet bugs still show
+up in the code that implements it.</p>
+
+<ul>
+<li><strong>KyberSlash (2023&ndash;2024).</strong> The reference Kyber code divided a
+secret-dependent value by <code>q = 3329</code>. Because division time depends on operand values
+on many CPUs, timing measurements <a href="https://kyberslash.cr.yp.to/">recovered secret
+keys</a>. The fix replaces that division with a multiply and a shift.</li>
+<li><strong>Clangover (June 2024).</strong> The authors wrote the reference
+<code>poly_frommsg</code> function to run in constant time. Under some optimization settings,
+Clang 15 to 18 compiled it into a branch on a secret bit. A
+<a href="https://github.com/antoonpurnal/clangover">proof of concept</a> recovered an
+<code>ML-KEM-512</code> secret key in about ten minutes from decapsulation timing. The source
+code was right, yet the compiler introduced the leak.</li>
+<li><strong>Unreduced keys.</strong> FIPS 203 requires checking that every 12-bit coefficient of
+an encapsulation key is less than 3329. The <a href="https://github.com/C2SP/CCTV">C2SP CCTV</a>
+test vectors include unreduced keys, so any library that skips this check fails them.</li>
+<li><strong>Off-by-one bounds.</strong> We caught two such bugs while reviewing our own
+design. Our first Montgomery reduction contract was false because Vx's <code>%</code> operator
+keeps the left operand's sign, matching C and Rust. That makes <code>x % q == y % q</code> false
+when two congruent numbers have different signs. At exactly <code>a = 2^15 * q</code>, the
+reference reduction also returns 3329, one above the bound in our contract. A brute-force run
+across all 218,169,343 inputs in the corrected range confirmed the fixed contract. The
+<code>Compress</code> function held a similar trap. For <code>d = 4</code> and <code>d = 5</code>,
+its 32-bit multiply wraps around while still producing the right answer. For <code>d = 10</code>
+and <code>d = 11</code>, it needs a 64-bit multiply. Code review can miss details like these,
+while a proof over every input catches them.</li>
+</ul>
+
+<h2 id="what-vx-brings"><a href="#what-vx-brings">What Vx brings to the library</a></h2>
+
+<p>We plan to build a library called <code>vx_pqc</code> entirely in Vx, with no C code. Shared
+constant-time building blocks will live in <code>core</code> and <code>std</code> so every
+package can use them. The cryptographic schemes themselves will ship in a first-party Vx package.
+Below is what Vx will check across the library.</p>
+
+<h3 id="proofs"><a href="#proofs">Proofs for every input, checked by the compiler</a></h3>
+
+<p>Each scalar function in <code>ML-KEM</code> and <code>ML-DSA</code> takes a 16-bit or 32-bit
+input. A solver can therefore prove a property across every possible input without sampling. In
+Vx, <code>std::algo::smt</code> runs inside the program itself with no external Z3 process. The
+Vx program below runs today. It asks whether the division-free <code>compress_1</code> formula of
+<code>ML-KEM</code> differs from FIPS 203 for any of the 3,329 field elements.</p>
+
+<pre><code><span class="k">import</span> std::algo::smt;
+<span class="k">import</span> std::string;
+<span class="k">import</span> std::vec;
+
+<span class="k">fn</span> <span class="f">bytes_of</span>(s : *<span class="k">const</span> <span class="t">i8</span>) -&gt; <span class="t">Vec</span>&lt;<span class="t">u8</span>&gt; {
+  <span class="k">let mut</span> out = <span class="t">Vec</span>&lt;<span class="t">u8</span>&gt;::<span class="f">new</span>();
+  <span class="k">let mut</span> i = <span class="n">0</span>;
+  <span class="k">loop</span> {
+    <span class="k">let</span> b = <span class="k">unsafe</span> { s[i] };
+    <span class="k">if</span> b == <span class="n">0i8</span> {
+      <span class="k">break</span>;
+    }
+    out.<span class="f">push</span>(b <span class="k">as</span> <span class="t">u8</span>);
+    i += <span class="n">1</span>;
+  }
+  <span class="k">return</span> out;
+}
+
+<span class="k">fn</span> <span class="f">main</span>() -&gt; <span class="t">i32</span> {
+  <span class="k">let mut</span> s = <span class="t">Session</span>::<span class="f">new</span>();
+  <span class="k">let mut</span> out = <span class="t">String</span>::<span class="f">new</span>();
+  s.<span class="f">run</span>(&amp;<span class="f">bytes_of</span>(<span class="n">"(set-option :produce-proofs true)
+(set-logic QF_LIA)
+(declare-const x Int)
+(assert (and (&lt;= 0 x) (&lt; x 3329)))
+(define-fun spec () Int (ite (and (&lt;= 833 x) (&lt;= x 2496)) 1 0))
+(define-fun fast () Int (mod (div (+ (* 161270 x) 134257275) 268435456) 2))
+(assert (not (= spec fast)))
+(check-sat)
+"</span>), &amp;<span class="k">mut</span> out);
+  <span class="f">print!</span>(<span class="n">"{}"</span>, &amp;out);
+  <span class="k">return</span> <span class="n">0</span>;
+}</code></pre>
+
+<p>Here, <code>spec</code> encodes the FIPS 203 rule, rounding <code>x</code> to 1 when it lies
+in <code>[833, 2496]</code>. Meanwhile, <code>fast</code> computes
+<code>((2x + 1665) * 80635) &gt;&gt; 28</code> with the constants multiplied out, keeping only
+the lowest bit. Running the program prints <code>unsat</code>, meaning no input makes the two
+formulas differ. If you change the multiplier 80635 to 80636, the solver answers <code>sat</code>.
+Adding <code>(get-value (x))</code> after <code>(check-sat)</code> then identifies
+<code>x = 832</code> as an input where they differ.</p>
+
+<p>In the library, the same facts will sit directly in contracts on the functions themselves.
+Below is the corrected Montgomery contract from the previous section.</p>
+
+<!-- vx-doctest: skip (proposed library code) -->
+<pre><code><span class="c">/// Returns a value congruent to a * 2^-16 modulo 3329.</span>
+<span class="k">pub fn</span> <span class="f">montgomery_reduce_kem</span>(a : <span class="t">i32</span>) -&gt; <span class="t">i16</span>
+<span class="k">requires</span> -<span class="n">109084672</span> &lt; a &amp;&amp; a &lt; <span class="n">109084672</span>
+<span class="k">ensures</span> -<span class="n">3328i16</span> &lt;= <span class="k">return</span> &amp;&amp; <span class="k">return</span> &lt;= <span class="n">3328i16</span>
+<span class="k">ensures</span> ((<span class="k">return</span> <span class="k">as</span> <span class="t">i64</span>) * <span class="n">65536i64</span> - (a <span class="k">as</span> <span class="t">i64</span>)) % <span class="n">3329i64</span> == <span class="n">0i64</span>
+{ ... }</code></pre>
+
+<p>The solver will prove similar contracts for Barrett reduction, compression and decompression,
+and key bit packing. It will also prove the rounding and hint functions of <code>ML-DSA</code>.
+The NTT, the fast polynomial multiply at the heart of both schemes, needs two proofs. From a
+bound in each coefficient's type, the solver will prove that no addition overflows. Lean 4 will
+prove the ring identities. CI already checks Lean 4 proofs of the Vx memory model, and the NTT
+proofs will use the same setup.</p>
+
+<h3 id="secrets"><a href="#secrets">Secrets in the type</a></h3>
+
+<p>KyberSlash and Clangover are timing leaks where execution time depends on a secret. We plan to
+add two types to <code>core::ct</code>: <code>Secret&lt;T&gt;</code> for a secret integer or
+vector, and <code>Choice</code> for a secret Boolean. <code>Secret&lt;T&gt;</code> will provide
+wrapping arithmetic and bit operations while omitting <code>==</code>, <code>&lt;</code>,
+<code>/</code> and <code>%</code>. A new constant-time check will trigger a compile error in four
+cases.</p>
+
+<ul>
+<li>The compiler will reject a secret in the condition of an <code>if</code>, <code>while</code>
+or <code>match</code>.</li>
+<li>The compiler will reject a secret on either side of <code>/</code> or <code>%</code>, which
+rules out KyberSlash.</li>
+<li>The compiler will reject a secret shift amount. Only a compile-time constant can be a shift
+amount.</li>
+<li>The compiler will reject a secret index into a tensor, slice or pointer.</li>
+</ul>
+
+<p>Callers will get a raw value back only through <code>declassify</code>, and
+<code>vxc --audit</code> will list each call. Below is <code>compress_1</code> with these
+types.</p>
+
+<!-- vx-doctest: skip (proposed API) -->
+<pre><code><span class="c">/// Constant-time 1-bit compression of x in [0, 3329), with no division instruction.</span>
+<span class="k">pub fn</span> <span class="f">compress_1</span>(x : <span class="t">Secret</span>&lt;<span class="t">u16</span>&gt;) -&gt; <span class="t">Secret</span>&lt;<span class="t">u16</span>&gt; {
+  <span class="k">let</span> shifted : <span class="t">Secret</span>&lt;<span class="t">u32</span>&gt; = ((x.<span class="f">widen_u32</span>() &lt;&lt; <span class="n">1u32</span>) + <span class="f">splat_secret_u32</span>(<span class="n">1665u32</span>)) * <span class="f">splat_secret_u32</span>(<span class="n">80635u32</span>);
+  <span class="k">return</span> ((shifted &gt;&gt; <span class="n">28u32</span>) &amp; <span class="f">splat_secret_u32</span>(<span class="n">1u32</span>)).<span class="f">narrow_u16</span>();
+}</code></pre>
+
+<p>A source check cannot see what the optimizer does later, and Clangover came from the
+optimizer. Vx uses LLVM 22, which has no constant-time select of its own. So the compiler will
+lower each constant-time select to inline assembly: a <code>cmov</code> on x86-64 and a
+<code>csel</code> on AArch64. A value barrier, as in BoringSSL, hides the mask from the
+optimizer. CI will then check the compiled machine code. Valgrind reports each branch and
+memory access that depends on a marked secret (the
+<a href="https://github.com/agl/ctgrind">ctgrind</a> method), and
+<a href="https://github.com/oreparaz/dudect">dudect</a> measures timing.</p>
+
+<h3 id="keys"><a href="#keys">Keys that cannot be copied or forged</a></h3>
+
+<p>Vx already enforces most of the checks that protect keys, and the library will add the
+rest.</p>
+
+<ul>
+<li><strong>A key moves.</strong> Every secret key type will implement <code>Drop</code>, and in
+Vx no type with <code>Drop</code> can be <code>Copy</code> (<code>E3031</code>). Assigning a key
+therefore moves it, and using it after the move triggers error <code>E4001</code>. We plan to add
+a volatile wipe to that <code>Drop</code> so the optimizer cannot remove it. Even so, a wipe
+cannot reach every copy. Moves leave old bytes on the stack, registers can still hold secrets, and
+an abort skips <code>Drop</code>. Rust's <code>zeroize</code> crate has the same limits.</li>
+<li><strong>Only the key's module makes a key.</strong> When a type carries an invariant, only
+its own module can build or change it (<code>E8014</code>). Other code cannot forge an unreduced
+key with a struct literal.</li>
+<li><strong>Randomness is a capability.</strong> In Vx, only <code>main</code> receives
+<code>Root</code> (<a href="/blog/how-main-got-its-parameters.html">How main got its
+parameters</a>). That value holds the rights to files, the network, the environment and other OS
+services. We plan to add <code>Entropy</code> to <code>Root</code>, so key generation,
+encapsulation and signing will take <code>&amp;Entropy</code>. Tests will call the deterministic
+internal functions from FIPS 203 and FIPS 204 with fixed seeds.</li>
+<li><strong>One audit covers the whole stack.</strong> Today, a Vx program that wants
+<code>ML-KEM</code> must call a C library via <code>extern</code>, where Vx's checks stop. With
+the library in Vx, <code>vxc --audit</code> will list every trusted line from the program down to
+the arithmetic. See <a href="/blog/supply-chain-safety-in-the-compiler.html">supply-chain safety
+in the compiler</a> for details. We aim for zero <code>unsafe</code>, <code>mlir!</code>,
+<code>assume</code> or <code>extern</code> in the scheme files. The SIMD fast paths will
+use a few audited intrinsics, and <code>--audit</code> will list each one.</li>
+</ul>
+
+<h2 id="heterogeneous"><a href="#heterogeneous">One library for the CPU and the GPU</a></h2>
+
+<p>Vx targets heterogeneous machines. A machine file describes the cores, memories and GPU, so
+one program runs on each machine using its machine file. A crypto library can use this model in
+three places.</p>
+
+<p><strong>SIMD on the CPU.</strong> Vx has portable vector types such as
+<code>&lt;16 x i16&gt;</code> that lower to AVX2, AVX-512 and NEON. The <code>ML-KEM</code> NTT
+will process 16 coefficients at a time. Four SHAKE hashes will run side by side in
+<code>&lt;4 x u64&gt;</code>, filling one AVX2 register or two NEON registers. Some AArch64
+chips, such as Apple M1 to M4 and AWS Graviton3, have SHA-3 instructions. An optional fast path
+will use them, and we plan to prove one Keccak round of that path equal to the portable round.
+The NTT's constant tables will come from <code>comptime</code>, so the compiler computes them
+once at build time.</p>
+
+<p><strong>Batch signature checks on the GPU.</strong> TLS terminators, certificate transparency
+logs, software update servers and rollup sequencers often check many signatures at once.
+Post-quantum signatures are larger than the ones they replace. An <code>ML-DSA-65</code> public
+key has 1,952 bytes and its signature has 3,309 bytes. An Ed25519 key has 32 bytes and its
+signature has 64. Each check runs NTTs, or many hash calls in <code>SLH-DSA</code>. NVIDIA's
+<a href="https://docs.nvidia.com/cuda/cupqc/">cuPQC</a> runs batches like these on NVIDIA GPUs in
+CUDA C++, with no proofs. In Vx, one kernel inside a <code>spawn on</code> region lowers to PTX
+for NVIDIA, Metal for Apple and SPIR-V for Intel. See
+<a href="/blog/a-spirv-backend-for-intel-gpus.html">a SPIR-V backend for Intel GPUs</a> for how
+that backend works. In our plan, one block or one 32-lane subgroup will handle one polynomial.
+All seven NTT layers will stay in fast shared memory (<code>Memory::SMEM</code>) without touching
+GPU main memory. At compile time, Vx checks that each tile fits in shared memory
+(<code>E6009</code>). It also checks that the host reads only visible memory
+(<code>E6003</code>) and that no two lanes race.</p>
+
+<p><strong>Secrets stay on the CPU.</strong> In the first version, GPU code will accept only
+public inputs and run only signature checks. Even <code>ML-KEM</code> encapsulation handles
+secrets, namely the random message and the shared key. Three reasons keep secrets off the GPU for
+now.</p>
+
+<ul>
+<li>The constant-time select has no GPU lowering yet.</li>
+<li>Valgrind and dudect do not check GPU code.</li>
+<li>A GPU that several users share can leak timing and cache state from one user to another.</li>
+</ul>
+
+<p>A later version may run key exchange on a GPU that only one user can reach, behind a
+capability that says so. Proving that the SIMD and GPU NTTs match the plain reference NTT will
+need <code>vx.eq</code>, a separate kernel equivalence proposal.</p>
+
+<h2 id="what-you-can-do"><a href="#what-you-can-do">What a Vx program can do with it</a></h2>
+
+<p>Once the library exists:</p>
+
+<ul>
+<li>A Vx server or command-line tool will get the hybrid <code>X25519MLKEM768</code> key agreement
+that browsers and SSH use, without a C library.</li>
+<li>A signing service will sign releases with <code>ML-DSA</code> or <code>SLH-DSA</code>.
+Assignment cannot copy its keys, and other modules cannot build them.</li>
+<li>A log or registry will check large signature batches on whatever GPU is available. The same
+source will run on a Mac, an NVIDIA server or an Intel Arc card.</li>
+<li>An auditor will run <code>vxc --audit</code> and read every trusted line. Each release will
+state what the compiler proves, what CI tests on machine code, and what stays trusted.</li>
+<li>A researcher will be able to change a reduction constant and see the proof fail at compile
+time.</li>
+</ul>
+
+<h2 id="status"><a href="#status">What exists, and what does not yet</a></h2>
+
+<p>The library itself does not exist yet, though the compiler features it builds on do. Today, Vx
+includes the solver and certificate checker, contracts, loop invariants, type invariants,
+move-only types, capabilities and <code>--audit</code>. It also has portable SIMD types along with
+the PTX, Metal and SPIR-V backends.</p>
+
+<p>The compiler still needs five features.</p>
+
+<ul>
+<li>Contracts cannot use <code>/</code> or bit operations today, so the prover needs integer
+division and bit-vector shifts.</li>
+<li>We need to add <code>Secret&lt;T&gt;</code>, <code>Choice</code> and the constant-time
+check.</li>
+<li>Vx needs private fields (<a href="https://github.com/vx-lang/Vx/issues/3938">#3938</a>) so
+that only <code>core::ct</code> can read the value inside a <code>Secret&lt;T&gt;</code>.</li>
+<li>The prover needs access to type invariants as facts
+(<a href="https://github.com/vx-lang/Vx/issues/3818">#3818</a>).</li>
+<li>We need <code>vx.eq</code> for the NTT equivalence proofs.</li>
+</ul>
+
+<p>The planned work splits into five parts, with a gate at the end of each one.</p>
+
+<ol>
+<li><strong>Compiler foundations.</strong> This stage will add division and bit
+vectors to the prover. It will also add the secret types, the constant-time check and its
+lowering, the volatile wipe, and <code>Entropy</code>.</li>
+<li><strong>Hashes and field arithmetic.</strong> Next, we will implement SHA-3, SHAKE, the
+reductions, compression and bit packing, along with each proof.</li>
+<li><strong>The lattice standards.</strong> The third stage will build <code>ML-KEM</code> and
+<code>ML-DSA</code> with the NIST ACVP and C2SP CCTV test vectors. It will also wire Valgrind and
+dudect into CI.</li>
+<li><strong>The other schemes.</strong> We will then implement <code>SLH-DSA</code>, X25519, the
+<code>X25519MLKEM768</code> hybrid, <code>HQC</code>, and the <code>FN-DSA</code> signature
+check.</li>
+<li><strong>Lean proofs and the GPU.</strong> The final stage will complete the Lean NTT ring
+proofs and the GPU batch signature checks.</li>
+</ol>
+
+<p>The first version will not include TLS or X.509 parsing, or <code>FN-DSA</code> signing, which
+needs floating point. It will also omit a machine-checked <code>ML-KEM</code> security reduction
+proof, stateful <code>XMSS</code> and <code>LMS</code> signatures, and secrets on GPUs.</p>
+
+<p>Some parts stay trusted. A bug in the certificate checkers, the translation of contracts into
+solver queries, or the constant-time check can break a guarantee. Bugs in Lean, LLVM, the Rust
+compiler that builds <code>vxc</code>, the OS random number source, or the hardware can do the
+same. Each release will list them.</p>
+
+<p>This post has no speed numbers because no code exists to measure yet. Once it does, we will
+compare our CPU code against <code>libcrux</code> and <code>mlkem-native</code>, and our GPU code
+against cuPQC. We will also publish how we measured.</p>
+
+<p>You can read the design document in
+<a href="https://github.com/vx-lang/Vx/pull/4701">#4701</a>, while
+<a href="https://github.com/vx-lang/Vx/issues/4700">#4700</a> tracks 18 smaller issues. SHA-3,
+<code>SLH-DSA</code> and X25519 need little compiler knowledge, so they make good places to
+start. We welcome questions and discussion on
+<a href="https://www.reddit.com/r/vxlang">r/vxlang</a>.</p>
+
+</article>
+
+</main>
+
+<footer>
+  <p>Vx is Apache 2.0 with the LLVM exception. <a href="https://github.com/vx-lang/Vx">Source</a>. Questions and discussion: <a href="https://www.reddit.com/r/vxlang">r/vxlang</a>.</p>
+</footer>
+
+<script src="/blog/copy-code.js" defer></script>
+</body>
+</html>

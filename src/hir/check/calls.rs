@@ -19,6 +19,9 @@ use crate::hir::check_state::ComptimeCheckProblemKind;
 use crate::hir::expr::{expected_numeric_elem, int_dim_expr};
 use std::collections::HashMap;
 
+/// The function of `std::string` that copies a string literal into a `String`.
+const STRING_FROM_LITERAL: &str = "String::from_literal";
+
 /// Everything `check_functioncall_expr` computes *before* the argument loop so it can decide,
 /// *after* it, which reference-argument reborrows persist past the call (#243). Built by
 /// `prepare_reference_arg_reborrows`, consumed by `commit_reference_arg_reborrows`.
@@ -51,6 +54,10 @@ struct ReborrowPlan {
     /// (arg index, base) for each raw pointer passed by value. It borrows nothing; the result
     /// holds what it holds.
     ptr_args: Vec<(usize, String)>,
+    /// (arg index, base) for each argument whose parameter type names a type parameter that the
+    /// result type names too: `t` of `fn vid<T>(t : T) -> T`. When the argument can hold a
+    /// reference, the result can be it.
+    generic_args: Vec<(usize, String)>,
     /// The callee is an `extern`, whose body the checker cannot see.
     is_extern: bool,
 }
@@ -535,6 +542,11 @@ impl<'a> TypeChecker<'a> {
         let mut borrowed_before = std::collections::HashSet::new();
         let mut held_args = Vec::new();
         let mut ptr_args = Vec::new();
+        let mut generic_args = Vec::new();
+        let ret_params = callee_sig
+            .as_ref()
+            .map(|(_, ret)| ret.generic_params())
+            .unwrap_or_default();
         let is_extern = self
             .env
             .externs
@@ -586,6 +598,11 @@ impl<'a> TypeChecker<'a> {
                             held_args.push((i, id.name.to_string()));
                         }
                     }
+                    Some(pty) if pty.generic_params().iter().any(|p| ret_params.contains(p)) => {
+                        if let Some((base, _)) = Self::arg_reborrow_base(arg) {
+                            generic_args.push((i, base));
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -603,6 +620,7 @@ impl<'a> TypeChecker<'a> {
             borrowed_before,
             held_args,
             ptr_args,
+            generic_args,
             is_extern,
         }
     }
@@ -786,8 +804,7 @@ impl<'a> TypeChecker<'a> {
             }
             if summary.holds(slot) {
                 if let Some(target) = &target {
-                    self.borrow
-                        .copy_borrows_through(&base, target, self.scopes.len());
+                    self.copy_borrows_through_tracked(&base, target, self.scopes.len());
                 }
             }
         }
@@ -868,8 +885,7 @@ impl<'a> TypeChecker<'a> {
             // holds.
             if holds(*i) {
                 if let Some(target) = self.current_assignment_target.clone() {
-                    self.borrow
-                        .copy_borrows_through(base, &target, self.scopes.len());
+                    self.copy_borrows_through_tracked(base, &target, self.scopes.len());
                 }
             }
         }
@@ -883,6 +899,15 @@ impl<'a> TypeChecker<'a> {
             );
             if holds(*i) {
                 if let Some(target) = self.current_assignment_target.clone() {
+                    self.copy_borrows_through_tracked(base, &target, self.scopes.len());
+                }
+            }
+        }
+        // `let g = vid(f)` with `fn vid<T>(t : T) -> T`: when `f` is a reference or a closure
+        // that holds one, `g` can be `f`, so it holds what `f` holds.
+        for (i, base) in &plan.generic_args {
+            if self.type_can_hold_reference(&arg_types[*i]) {
+                if let Some(target) = self.current_assignment_target.clone() {
                     self.borrow
                         .copy_borrows_through(base, &target, self.scopes.len());
                 }
@@ -892,8 +917,7 @@ impl<'a> TypeChecker<'a> {
         for (i, var) in &plan.held_args {
             if holds(*i) {
                 if let Some(target) = self.current_assignment_target.clone() {
-                    self.borrow
-                        .copy_borrows_through(var, &target, self.scopes.len());
+                    self.copy_borrows_through_tracked(var, &target, self.scopes.len());
                 }
             }
         }
@@ -988,13 +1012,15 @@ impl<'a> TypeChecker<'a> {
             };
             names.insert(param.clone(), value);
         }
-        for req in requires
+        for (req, written) in requires
             .iter()
-            .filter(|e| crate::hir::check::atomic_contracts::is_prover_clause(e))
+            .zip(&callee_requires)
+            .filter(|(e, _)| crate::hir::check::atomic_contracts::is_prover_clause(e))
         {
             let at_call = crate::hir::prover::substitute_names(req, &names);
             if !self.prove_expr(&at_call) {
-                let condition = crate::hir::prover::to_source(req)
+                // As the program wrote it, with the name of each `const`.
+                let condition = crate::hir::prover::to_source(written)
                     .map(|c| format!(" `{c}`"))
                     .unwrap_or_default();
                 let note = self.note_of_a_lost_invariant(|c| c.prove_expr(&at_call));
@@ -1243,7 +1269,31 @@ impl<'a> TypeChecker<'a> {
                         base_name.as_ref(),
                         "Distinct" | "DisjointRanges" | "Verified"
                     );
+                let before_operands = if args.len() > 1 {
+                    self.borrows_before_the_operands()
+                } else {
+                    None
+                };
+                let held = args.len() > 1
+                    && self.hold_for_the_arguments(None, false, before_operands.as_ref());
+                // The call uses the function, which can be a closure, and the values of its
+                // arguments after its arguments run.
+                let arg_names = if args.is_empty() || self.speculating {
+                    Vec::new()
+                } else {
+                    self.holders_in_each(args)
+                };
+                let mut held_names = std::iter::once(resolved_name.to_string()).collect();
+                let operands = !arg_names.is_empty()
+                    && self.start_the_operands(std::collections::HashSet::new());
                 for (i, arg) in args.iter_mut().enumerate() {
+                    if i > 0 {
+                        self.hold_the_borrows_of_the_operands(held, before_operands.as_ref());
+                    }
+                    self.next_operand(
+                        operands,
+                        Self::used_after_operand(&held_names, &arg_names, i),
+                    );
                     // A `splat(x)` takes the vector type of its parameter.
                     let splat_ty = reborrow_plan
                         .callee_sig
@@ -1258,8 +1308,11 @@ impl<'a> TypeChecker<'a> {
                     } else {
                         self.check_expr_type_flag(arg, arg_consume)
                     };
+                    self.hold_the_value(&ty, arg_names.get(i), &mut held_names);
                     arg_types.push(ty);
                 }
+                self.release_the_arguments(held);
+                self.end_the_operands(operands);
                 if resolved_name == "Tensor".into() {
                     self.fold_shape_args(args);
                 }
@@ -1925,6 +1978,37 @@ impl<'a> TypeChecker<'a> {
         first
     }
 
+    /// E3074 for a call of `String::from_literal` whose argument is not a string literal or a
+    /// name for one. The function reads its argument as a C string, and its call needs no
+    /// `unsafe`, so no other pointer may reach it.
+    ///
+    /// `call` is the call after its check, and `ty` is the type that the check gave it. A call
+    /// that found no function has the type `Unknown`, and an error of its own.
+    pub(crate) fn check_from_literal_arg(&mut self, call: &Expr, ty: &Type) {
+        let Expr::FunctionCall(fc) = call else {
+            return;
+        };
+        if fc.name.as_ref() != STRING_FROM_LITERAL || *ty == Type::Unknown || self.speculating {
+            return;
+        }
+        // A call with another number of arguments gets the error for the count.
+        let [arg] = fc.args.as_slice() else {
+            return;
+        };
+        if self.text_len(arg).is_some() {
+            return;
+        }
+        let span = fc.span;
+        self.errors.error_with_code(
+            crate::diagnostic::DiagnosticCode::E3074,
+            "the argument of `String::from_literal` must be a string literal, or a `let` \
+             without `mut` whose value is a string literal. For another C string, call \
+             `String::from_c_str` in `unsafe` code"
+                .to_string(),
+            Some(crate::diagnostic::SourceSpan::from_ast_span(&span)),
+        );
+    }
+
     pub(crate) fn file_name(&self) -> String {
         self.errors
             .file
@@ -1990,6 +2074,7 @@ impl<'a> TypeChecker<'a> {
         };
         let location = Expr::StructInit(crate::syntax::StructInitExpr {
             name: "Location".into(),
+            type_args: Vec::new(),
             fields: vec![
                 (
                     "file".into(),
@@ -2004,6 +2089,7 @@ impl<'a> TypeChecker<'a> {
         });
         args.push(Expr::StructInit(crate::syntax::StructInitExpr {
             name: "Caller".into(),
+            type_args: Vec::new(),
             fields: vec![("location".into(), location)],
             type_id: None,
             made_by_the_compiler: true,
@@ -2350,10 +2436,15 @@ impl<'a> TypeChecker<'a> {
                 self.report_comptime_loop_limit(&loop_span);
                 return;
             }
+            if observed.call_limit_reached {
+                self.report_comptime_call_limit(span);
+                return;
+            }
         }
         let folded = (observed.escaping_write.is_none()
             && observed.check_problems.is_empty()
             && !observed.call_depth_exceeded
+            && !observed.call_limit_reached
             && !outcome.requires_refusal
             && outcome.support.is_supported())
         .then_some(outcome.value.concrete.as_ref())
@@ -2454,12 +2545,13 @@ impl<'a> TypeChecker<'a> {
             if let Type::Struct(name, None) = arg {
                 if !self.env.structs.contains_key(name) && !self.env.enums.contains_key(name) {
                     if let Some(v) = self.const_int(name) {
-                        *arg = Type::Const(Box::new(Expr::Number(NumberExpr {
-                            written: None,
-                            value: v.to_string().into(),
-                            ty: None,
-                            span: Span::default(),
-                        })));
+                        *arg =
+                            Type::Const(crate::syntax::ConstArg::new(Expr::Number(NumberExpr {
+                                written: None,
+                                value: v.to_string().into(),
+                                ty: None,
+                                span: Span::default(),
+                            })));
                     }
                 }
                 continue;
@@ -3218,6 +3310,7 @@ impl<'a> TypeChecker<'a> {
                     | ElementType::U32
                     | ElementType::U64
                     | ElementType::U128
+                    | ElementType::U256
             ),
             Type::Tensor(e, _, _, _) => matches!(
                 e,
@@ -4087,6 +4180,14 @@ impl<'a> TypeChecker<'a> {
         method_func.name = mangled_name.clone().into();
 
         let mangled_sym = crate::symbol::Symbol::from(mangled_name.as_str());
+        let mut receiver = base_ty;
+        while let Type::Borrow { inner, .. } | Type::Ref(inner, _) = receiver {
+            receiver = inner;
+        }
+        self.mono.method_display_names.insert(
+            mangled_sym.clone(),
+            format!("{receiver}::{}", generic_method.name),
+        );
         if !self.env.functions.contains_key(&*mangled_name)
             && !self
                 .mono
@@ -4322,6 +4423,27 @@ impl<'a> TypeChecker<'a> {
                 // A call that gives the receiver runs as in a `let`, so it moves what it takes:
                 // `r.unwrap().len()` moves `r`.
                 let receiver_is_a_call = matches!(&**obj, Expr::MethodCall(_));
+                // Found before the check too: the place that the call uses after its arguments.
+                let receiver_place = Self::place_used_after_arguments(obj);
+                let before_operands = if args.is_empty() {
+                    None
+                } else {
+                    self.borrows_before_the_operands()
+                };
+                // The arguments run after the receiver, and the call uses the receiver and the
+                // values of its arguments after its arguments run.
+                let arg_names = if args.is_empty() || self.speculating {
+                    Vec::new()
+                } else {
+                    self.holders_in_each(args)
+                };
+                let mut held_names = self
+                    .holders_in_each(std::slice::from_ref(&**obj))
+                    .pop()
+                    .filter(|_| !arg_names.is_empty())
+                    .unwrap_or_default();
+                let operands = !arg_names.is_empty()
+                    && self.start_the_operands(arg_names.iter().flatten().cloned().collect());
                 let mut base_ty = self.check_expr_type_flag(obj, receiver_is_a_call);
                 self.allow_cross_topology = prev_allow;
                 self.warn_wait_in_drop(&base_ty, _method, &method_span);
@@ -4366,33 +4488,66 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
                 let errors_before_args = self.errors.inner.len();
+                let moved_before_args = self.moved_marks_before_arguments(receiver_place.as_ref());
                 let receiver = match &base_ty {
                     Type::Borrow { inner, .. } => &**inner,
                     ty => ty,
                 };
                 let of_a_struct = matches!(receiver, Type::Struct(..) | Type::GenericInstance(..));
                 let mut checked_arg_types: Vec<Type> = Vec::with_capacity(args.len());
+                let held = !args.is_empty()
+                    && self.hold_for_the_arguments(
+                        receiver_place.as_ref(),
+                        false,
+                        before_operands.as_ref(),
+                    );
                 for (i, arg) in args.iter_mut().enumerate() {
+                    if i > 0 {
+                        self.hold_the_borrows_of_the_operands(held, before_operands.as_ref());
+                    }
+                    self.next_operand(
+                        operands,
+                        Self::used_after_operand(&held_names, &arg_names, i),
+                    );
                     // `reduce`'s start value gets an expected type here, and so does a
                     // `splat(x)` given to a method of a vector: the vector's type. Every other
                     // argument keeps the one it inherits.
                     let splat_ty = (is_bare_splat(arg) && matches!(receiver, Type::Simd(..)))
                         .then(|| receiver.clone());
-                    let Some(init_ty) = reduce_init_ty.clone().filter(|_| i == 0).or(splat_ty)
-                    else {
+                    let before_arg = (self.current_assignment_target.is_some()
+                        && !self.speculating)
+                        .then(|| (self.borrow.snapshot(), self.loop_log_mark()));
+                    let ty = match reduce_init_ty.clone().filter(|_| i == 0).or(splat_ty) {
                         // A method of a struct is written in Vx, as a function is.
-                        let ty = if of_a_struct {
+                        None if of_a_struct => {
                             self.check_whole_value(arg, |c, e| c.check_expr_type(e))
-                        } else {
-                            self.check_expr_type(arg)
-                        };
-                        checked_arg_types.push(ty);
-                        continue;
+                        }
+                        None => self.check_expr_type(arg),
+                        Some(init_ty) => {
+                            let prev = self.expected_type.replace(init_ty);
+                            let ty = self.check_expr_type(arg);
+                            self.expected_type = prev;
+                            ty
+                        }
                     };
-                    let prev = self.expected_type.replace(init_ty);
-                    checked_arg_types.push(self.check_expr_type(arg));
-                    self.expected_type = prev;
+                    if let (Some((before, mark)), Some(target)) =
+                        (&before_arg, self.current_assignment_target.clone())
+                    {
+                        if !self.type_can_hold_reference(&ty) {
+                            self.forget_new_borrows_of_tracked(&target, before, mark);
+                        }
+                    }
+                    self.hold_the_value(&ty, arg_names.get(i), &mut held_names);
+                    checked_arg_types.push(ty);
                 }
+                self.release_the_arguments(held);
+                self.end_the_operands(operands);
+                self.refuse_a_move_of_the_receiver(
+                    receiver_place.as_ref(),
+                    moved_before_args,
+                    errors_before_args,
+                    false,
+                );
 
                 if let Type::Module(ref path, ref exports) = base_ty {
                     if let Some(exported_ty) = exports.get(_method) {
@@ -4742,8 +4897,11 @@ impl<'a> TypeChecker<'a> {
                             Self::arg_reborrow_base(obj),
                             self.current_assignment_target.clone(),
                         ) {
-                            self.borrow
-                                .copy_borrows_through(&receiver, &target, self.scopes.len());
+                            self.copy_borrows_through_tracked(
+                                &receiver,
+                                &target,
+                                self.scopes.len(),
+                            );
                         }
                     }
                     if returns_ref && !self.speculating {

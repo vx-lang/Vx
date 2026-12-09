@@ -500,6 +500,11 @@ refused, because `x == y` satisfies the precondition and yields `0`:
 Error[E8001]: Function 'difference' cannot prove postcondition (ensures)
 ```
 
+The prover knows the value of a call only from the `ensures` of the callee, and it reads a call in
+those clauses too. Two calls with the same arguments give one value when the callee writes only
+its own variables and takes only values. So `f(x) - f(x) == 0` is provable for such an `f`. A
+function of another package counts only when it says `ensures writes_only()`.
+
 Two limits worth knowing. The prover reasons over linear integer arithmetic, so contracts involving
 integer division are typically not provable even when they are true. And `--verify-seams`, which
 discharges asynchronous-transfer obligations, is a separate opt-in flag that shells out to `z3`.

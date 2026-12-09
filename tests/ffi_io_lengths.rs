@@ -19,11 +19,27 @@ fn call_once<T>(
     call()
 }
 
-fn connect_and_block(addr: &str) -> std::io::Result<std::net::TcpStream> {
+fn connect_and_block(
+    addr: &str,
+    _failed_from: &mut Option<std::net::SocketAddr>,
+) -> std::io::Result<std::net::TcpStream> {
     std::net::TcpStream::connect(addr)
 }
 
-fn connect_from_and_block(addr: &str, _local: &str) -> std::io::Result<std::net::TcpStream> {
+fn connect_from_and_block(
+    addr: &str,
+    _local: &str,
+    _failed_from: &mut Option<std::net::SocketAddr>,
+) -> std::io::Result<std::net::TcpStream> {
+    std::net::TcpStream::connect(addr)
+}
+
+fn connect_on_and_block(
+    addr: &str,
+    _device: &std::ffi::CStr,
+    _local: Option<&str>,
+    _failed_from: &mut Option<std::net::SocketAddr>,
+) -> std::io::Result<std::net::TcpStream> {
     std::net::TcpStream::connect(addr)
 }
 
@@ -83,6 +99,7 @@ mod tcp {
         super::call_once,
         super::connect_and_block,
         super::connect_from_and_block,
+        super::connect_on_and_block,
         super::no_bind_error,
         super::status
     );

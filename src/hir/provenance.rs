@@ -238,6 +238,31 @@ impl<'d> Decls<'d> {
         }
     }
 
+    /// Whether a value of type `ty` reaches memory. A tensor, a reference or a pointer always
+    /// does; a struct does when a field of it does. A type the walk cannot look into, such as a
+    /// type parameter or an unknown name, counts as one that reaches memory.
+    pub(crate) fn reaches_memory(&self, ty: &Type, depth: usize) -> bool {
+        if depth > 8 {
+            return true;
+        }
+        match ty {
+            Type::Tensor(..)
+            | Type::Borrow { .. }
+            | Type::Pointer(..)
+            | Type::Ref(..)
+            | Type::Pinned(..)
+            | Type::Function(..)
+            | Type::Closure(..) => true,
+            Type::Scalar(e) => matches!(e, ElementType::Generic(_)),
+            Type::Verified(inner) => self.reaches_memory(inner, depth + 1),
+            Type::Struct(name, _) if name.as_ref() == "void" => false,
+            Type::Struct(..) | Type::Enum(..) | Type::GenericInstance(..) => self
+                .parts(ty)
+                .is_none_or(|parts| parts.iter().any(|t| self.reaches_memory(t, depth + 1))),
+            _ => true,
+        }
+    }
+
     /// Whether a value of type `ty` can free memory when the program gives it to a call: it
     /// holds a raw pointer or a type with a drop, at any depth, through fields, references and
     /// pointers.
@@ -258,6 +283,38 @@ impl<'d> Decls<'d> {
                     })
             }
             _ => self.has_drop(ty, depth),
+        }
+    }
+
+    /// Whether a value of type `ty` can hold a reference, at any depth of its fields, enum
+    /// payloads and raw pointers. A type that the walk cannot look into, such as a type
+    /// parameter, counts as one that can. An unknown type comes from an earlier error, and
+    /// counts as one that cannot. `seen` holds the types that the walk is in, so a recursive
+    /// type ends.
+    pub(crate) fn can_hold_a_borrow(&self, ty: &Type, seen: &mut Vec<Type>) -> bool {
+        if holds_nothing(ty) || seen.contains(ty) {
+            return false;
+        }
+        if seen.len() > 8 {
+            return true;
+        }
+        match ty {
+            Type::Pointer(inner, ..)
+            | Type::Verified(inner)
+            | Type::Distinct(inner)
+            | Type::DisjointRanges(inner)
+            | Type::Pinned(inner, _) => self.can_hold_a_borrow(inner, seen),
+            Type::Struct(name, _) if name.as_ref() == "void" => false,
+            Type::Struct(..) | Type::Enum(..) | Type::GenericInstance(..) => {
+                seen.push(ty.clone());
+                let can = self
+                    .parts(ty)
+                    .is_none_or(|parts| parts.iter().any(|t| self.can_hold_a_borrow(t, seen)));
+                seen.pop();
+                can
+            }
+            Type::Module(..) | Type::Const(_) | Type::Unknown => false,
+            _ => true,
         }
     }
 
@@ -729,7 +786,7 @@ impl<'a> ProvWalk<'a> {
             }
             Expr::StructInit(s) => {
                 let v = self.join_all(s.fields.iter().map(|(_, f)| f));
-                (v, Some(Type::Struct(s.name.clone(), None)))
+                (v, Some(s.ty()))
             }
             Expr::EnumVariant(v) => (self.join_all(v.payload.iter().flatten()), None),
             Expr::Array(a) => (self.join_all(&a.elements), None),
@@ -840,12 +897,17 @@ impl<'a> ProvWalk<'a> {
     fn bind(&mut self, pattern: &Pattern, v: Prov) {
         match pattern {
             Pattern::Identifier(name) => self.assign(name.as_ref(), v, None),
-            Pattern::EnumVariant(_, _, Some(parts)) => {
+            Pattern::EnumVariant {
+                payload: Some(parts),
+                ..
+            } => {
                 for p in parts {
                     self.bind(p, v);
                 }
             }
-            Pattern::EnumVariant(_, _, None) | Pattern::Wildcard | Pattern::Literal(_) => {}
+            Pattern::EnumVariant { payload: None, .. }
+            | Pattern::Wildcard
+            | Pattern::Literal(_) => {}
         }
     }
 

@@ -480,7 +480,7 @@ impl<'a> Parser<'a> {
 
             if is_expr {
                 let expr = self.parse_const_arg_expr()?;
-                type_args.push(Type::Const(Box::new(expr)));
+                type_args.push(Type::Const(crate::syntax::ConstArg::new(expr)));
             } else {
                 // A name parses as a type, so `N - 1` reads as the type `N` and leaves the
                 // rest behind. What tells them apart is what follows: a type argument ends
@@ -495,7 +495,9 @@ impl<'a> Parser<'a> {
                     None => {
                         self.pos = saved_pos;
                         match self.parse_const_arg_expr() {
-                            Ok(expr) => type_args.push(Type::Const(Box::new(expr))),
+                            Ok(expr) => {
+                                type_args.push(Type::Const(crate::syntax::ConstArg::new(expr)))
+                            }
                             Err(_) => {
                                 return Err(self.error(
                                     "Expected type or constant expression in generic arguments",

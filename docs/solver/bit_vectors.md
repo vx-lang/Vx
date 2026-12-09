@@ -7,7 +7,8 @@ with [`std::algo::sat`](sat.md). The source is `stdlib/std/algo/smt.vx`.
 
 ## What it reads
 
-The SMT-LIB logic is `QF_BV`: bit-vectors, with no quantifiers.
+The SMT-LIB logic is `QF_BV`: bit-vectors, with no quantifiers. The same session also reads
+integer queries, `QF_LIA`, which [integers.md](integers.md) describes.
 
 - **Commands:** `declare-const`, `declare-fun` and `define-fun` with no parameters, `assert`,
   `push`, `pop`, `check-sat`, `get-value` of names, `get-proof`, `set-logic`, `set-option`,
@@ -15,11 +16,12 @@ The SMT-LIB logic is `QF_BV`: bit-vectors, with no quantifiers.
 - **Sorts:** `Bool` and `(_ BitVec n)`.
 - **Bool operators:** `not`, `and`, `or`, `xor`, `=>`, `=`, `distinct` and `ite`.
 - **Bit-vector operators:** `bvnot`, `bvand`, `bvor`, `bvxor`, `bvnand`, `bvnor`, `bvxnor`,
-  `bvneg`, `bvadd`, `bvsub`, `bvmul`, the comparisons `bvult` to `bvsge`, `concat`, `extract`,
-  `zero_extend`, `sign_extend`, `repeat`, `rotate_left`, `rotate_right` and `bvcomp`.
+  `bvneg`, `bvadd`, `bvsub`, `bvmul`, the shifts `bvshl`, `bvlshr` and `bvashr`, the comparisons
+  `bvult` to `bvsge`, `concat`, `extract`, `zero_extend`, `sign_extend`, `repeat`, `rotate_left`,
+  `rotate_right` and `bvcomp`.
 - **Constants:** `#b0101`, `#x2a` and `(_ bv42 8)`.
 
-It does not read division, remainder or shifts, because vxc does not send them today.
+It does not read division or remainder, because vxc does not send them today.
 
 ## Use it
 
@@ -127,6 +129,7 @@ This is how each operator gets its bits:
 | `bvadd` | A ripple-carry adder. For bit `i`: `t = x_i xor y_i`, the sum is `t xor carry`, and the next carry is `(x_i and y_i) or (t and carry)`. |
 | `bvsub`, `bvneg` | `x - y` is `x + (not y) + 1`, and `-x` is `0 + (not x) + 1`. |
 | `bvmul` | Shift and add: for each bit `i` of `y`, add `x` shifted left by `i`, each bit ANDed with `y_i`. |
+| `bvshl`, `bvlshr`, `bvashr` | A barrel shifter. Stage `j` shifts by `2^j` when bit `j` of the count is set, with one `ite` gate for each bit. Then one more `ite` gate for each bit gives the fill when a higher bit of the count is set: zeros, or copies of the top bit for `bvashr`. |
 | `=` of bit-vectors | The AND over the bits of `not (x_i xor y_i)`. |
 | `bvult` | From the lowest bit up: `less = ((not x_i) and y_i) or ((not (x_i xor y_i)) and less)`. |
 | `bvslt` | As `bvult`, with the top bits negated first. |
@@ -311,7 +314,7 @@ clauses. The SAT solver gives each free bit the value false, so `val_data` is 0.
 
 ## How vxc checks an answer
 
-`src/hir/bv_check.rs` reads the same commands that vxc sends, with their `push` and `pop`. It keeps
+`src/hir/smt_check.rs` reads the same commands that vxc sends, with their `push` and `pop`. It keeps
 the assertions in scope at the `check-sat`.
 
 - **`sat`:** it reads the values of `get-value`. Then it computes each assertion with those values,

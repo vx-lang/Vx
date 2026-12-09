@@ -2772,6 +2772,7 @@ impl<'a> TypeChecker<'a> {
                 span,
                 arrivals,
                 max_registers,
+                split: _,
             }) => {
                 let spawn_span = *span;
                 let mut actual_top = top.clone();

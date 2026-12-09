@@ -1,0 +1,45 @@
+//===- vectors_of_integers_and_bools_take_bitwise_operators.vx - Vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `&`, `|` and `^` work lane by lane on two vectors of integers, and on two vectors of bools,
+// such as the results of comparisons. `&=` does too. Both code generators compile the program,
+// and the flat one does not fall back to the legacy one.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s
+// RUN: vxc --legacy-codegen %s 2>&1 | FileCheck %s
+// CHECK-NOT: declined
+// CHECK: bytes 21 8 85 84 4
+// CHECK-NEXT: i64 8 14 6
+// CHECK-NEXT: masks 8 40 32
+
+import core::simd;
+
+fn main() -> i32 {
+  let mut a : <16 x u8> = splat(0u8);
+  a[3] = 21u8;
+  a[5] = 200u8;
+  let b = a & splat(31u8);
+  let c = b | splat(64u8);
+  let d = c ^ splat(1u8);
+  let mut e = d;
+  e &= splat(7u8);
+  println!("bytes {} {} {} {} {}", b[3], b[5], c[3], d[3], e[3]);
+  let x : <4 x i64> = splat(12i64);
+  let y : <4 x i64> = splat(10i64);
+  let both = x & y;
+  let either = x | y;
+  let one = x ^ y;
+  println!("i64 {} {} {}", both[0], either[1], one[2]);
+  // Lane 3 is 21 in `b` and in `a`, and lane 5 is 8 in `b` and 200 in `a`.
+  let m = b > splat(15u8);
+  let n = a > splat(20u8);
+  let and = m & n;
+  let or = m | n;
+  let xor = m ^ n;
+  println!("masks {} {} {}", and.to_bitmask(), or.to_bitmask(), xor.to_bitmask());
+  return 0;
+}

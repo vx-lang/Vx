@@ -227,7 +227,16 @@ impl<'a> TypeChecker<'a> {
                     }
                     ret_ty = ty;
                 }
+                // The value of the block can be a variable of an inner branch that is out of
+                // scope now, as `q` in `if d { let q = &v; q } else { .. }`. Its borrows stay
+                // for the variable that takes the value.
+                let given = if !*has_semi && i == last && tail.is_none() {
+                    self.borrows_held_by(&Self::value_variables(expr))
+                } else {
+                    Vec::new()
+                };
                 self.restore_borrows_keeping_held(saved_borrows);
+                self.borrow.add_back(given);
                 self.settle_mut_borrow_call(expr, &before, &scopes);
                 // `check_statement` asks this of every other statement.
                 self.check_frame_escape(s);
@@ -318,6 +327,20 @@ impl<'a> TypeChecker<'a> {
         if is_enum_variant {
             if let Expr::FunctionCall(fc) = expr {
                 if let Some((enum_name, variant)) = fc.name.rsplit_once("::") {
+                    // The name of the call prints the type arguments, as in
+                    // `Option<i32>::Some`. They are in `owner_type_args` too, so the variant
+                    // takes them from there and keeps only the name of the enum.
+                    let enum_name = match enum_name.split_once('<') {
+                        Some((base, _)) => {
+                            assert!(
+                                fc.owner_type_args.is_some(),
+                                "the call `{}` has its type arguments only in its name",
+                                fc.name
+                            );
+                            base
+                        }
+                        None => enum_name,
+                    };
                     let mut payload = None;
                     if !fc.args.is_empty() {
                         let mut args = Vec::new();
@@ -389,6 +412,7 @@ impl<'a> TypeChecker<'a> {
                 let span = expr.span();
                 let ty = self
                     .check_a_call_that_can_change_facts(expr, |c, e| c.check_functioncall_expr(e));
+                self.check_from_literal_arg(expr, &ty);
                 // A comptime lambda runs while compiling, so its calls fold here. With every
                 // call folded the lambda is unused, and the `let` that bound it is dropped.
                 self.fold_comptime_lambda_call(expr, &span, &ty);

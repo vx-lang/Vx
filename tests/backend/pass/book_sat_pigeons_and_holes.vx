@@ -12,15 +12,21 @@
 // RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 // RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
 // CHECK: {{^}}3 pigeons, 2 holes: unsat{{$}}
-// CHECK-NEXT: {{^}}9 clauses, 7 proof steps{{$}}
-// CHECK-NEXT: {{^}}10 -2 0 7 8 2 3 6 0{{$}}
-// CHECK-NEXT: {{^}}11 1 0 10 1 0{{$}}
-// CHECK-NEXT: {{^}}12 -3 0 11 4 0{{$}}
-// CHECK-NEXT: {{^}}13 -5 0 11 5 0{{$}}
-// CHECK-NEXT: {{^}}14 4 0 12 2 0{{$}}
-// CHECK-NEXT: {{^}}15 6 0 13 3 0{{$}}
-// CHECK-NEXT: {{^}}16 0 15 14 9 0{{$}}
-// CHECK-NEXT: {{^}}10 pigeons, 9 holes: unknown after 6154 conflicts{{$}}
+// CHECK-NEXT: {{^}}9 clauses, 13 proof steps{{$}}
+// CHECK-NEXT: {{^}}10 2 -3 0 1 4 0{{$}}
+// CHECK-NEXT: {{^}}11 2 -5 0 1 5 0{{$}}
+// CHECK-NEXT: {{^}}12 -3 -4 0 10 7 0{{$}}
+// CHECK-NEXT: {{^}}13 -3 -6 0 10 8 0{{$}}
+// CHECK-NEXT: {{^}}14 -5 -4 0 11 7 0{{$}}
+// CHECK-NEXT: {{^}}15 -5 -6 0 11 8 0{{$}}
+// CHECK-NEXT: {{^}}16 4 -5 0 2 6 0{{$}}
+// CHECK-NEXT: {{^}}17 4 -6 0 2 13 0{{$}}
+// CHECK-NEXT: {{^}}18 -5 -6 0 16 9 0{{$}}
+// CHECK-NEXT: {{^}}19 -5 0 16 14 0{{$}}
+// CHECK-NEXT: {{^}}20 -6 0 17 9 0{{$}}
+// CHECK-NEXT: {{^}}21 -6 -5 0 17 14 0{{$}}
+// CHECK-NEXT: {{^}}22 0 19 20 3 0{{$}}
+// CHECK-NEXT: {{^}}10 pigeons, 9 holes: unknown after 6742 conflicts{{$}}
 
 // ANCHOR: program
 import std::algo::sat;
@@ -56,13 +62,13 @@ fn add_pigeons(s : &mut Solver, pigeons : i32, holes : i32) -> void {
 fn name(a : Answer) -> String {
   match a {
     Answer::Sat => {
-      return unsafe { String::from_c_str("sat") };
+      return String::from_literal("sat");
     },
     Answer::Unsat => {
-      return unsafe { String::from_c_str("unsat") };
+      return String::from_literal("unsat");
     },
     Answer::Unknown => {
-      return unsafe { String::from_c_str("unknown") };
+      return String::from_literal("unknown");
     }
   }
 }

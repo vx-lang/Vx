@@ -17,19 +17,7 @@ use super::super::*;
 
 /// How an operator is written, for a diagnostic that has to name it.
 pub(crate) fn binary_op_symbol(op: &BinaryOp) -> &'static str {
-    match op {
-        BinaryOp::Add => "+",
-        BinaryOp::Sub => "-",
-        BinaryOp::Mul => "*",
-        BinaryOp::MatMul => "@",
-        BinaryOp::Div => "/",
-        BinaryOp::Rem => "%",
-        BinaryOp::BitAnd => "&",
-        BinaryOp::BitOr => "|",
-        BinaryOp::BitXor => "^",
-        BinaryOp::Shl => "<<",
-        BinaryOp::Shr => ">>",
-    }
+    op.symbol()
 }
 
 /// Whether `e` is arithmetic on fp8 or fp4 values that the checker moved to f32: a narrow value
@@ -1027,15 +1015,20 @@ impl<'a> TypeChecker<'a> {
             op,
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div
         ) {
-            let is_bool = |t: &Type| Self::scalar_elem(t) == Some(ElementType::Bool);
+            // A vector of bools, such as the result of `a < b` on vectors, is refused too.
+            let is_bool = |t: &Type| {
+                Self::scalar_elem(t) == Some(ElementType::Bool)
+                    || matches!(t, Type::Simd(ElementType::Bool, _))
+            };
             // One `bool` and one number is a type mismatch, which the caller reports.
             if !(is_bool(lhs_ty) && is_bool(rhs_ty)) {
                 return true;
             }
-            // A shaped tensor has no `&`, `|` or `^` either, so the hint is for single values.
-            let hint = if Self::single_value_elem(lhs_ty).is_some()
-                && Self::single_value_elem(rhs_ty).is_some()
-            {
+            // A shaped tensor has no `&`, `|` or `^` either, so the hint is for single values
+            // and vectors.
+            let has_bitwise =
+                |t: &Type| Self::single_value_elem(t).is_some() || matches!(t, Type::Simd(..));
+            let hint = if has_bitwise(lhs_ty) && has_bitwise(rhs_ty) {
                 ". For bools, use `&` (and), `|` (or) or `^` (xor)"
             } else {
                 ""
@@ -1056,10 +1049,13 @@ impl<'a> TypeChecker<'a> {
         if *op != BinaryOp::Rem && !bitwise && !shift {
             return true;
         }
-        let admissible = |t: &Type| match Self::single_value_elem(t) {
-            None => false,
-            Some(ElementType::Bool) => bitwise,
-            Some(e) => !((bitwise || shift) && e.is_float()),
+        // A vector takes `&`, `|` and `^` lane by lane, on lanes of integers or bools. It has
+        // no `%` and no shifts yet.
+        let admissible = |t: &Type| match (t, Self::single_value_elem(t)) {
+            (Type::Simd(e, _), _) => bitwise && !e.is_float(),
+            (_, None) => false,
+            (_, Some(ElementType::Bool)) => bitwise,
+            (_, Some(e)) => !((bitwise || shift) && e.is_float()),
         };
         if admissible(lhs_ty) && admissible(rhs_ty) {
             return true;
@@ -1071,15 +1067,26 @@ impl<'a> TypeChecker<'a> {
         } else {
             "two numbers"
         };
-        self.errors.error_with_code(
-            crate::diagnostic::DiagnosticCode::E3030,
+        let is_vector = |t: &Type| matches!(t, Type::Simd(..));
+        let message = if !bitwise && (is_vector(lhs_ty) || is_vector(rhs_ty)) {
+            format!(
+                "`{}` does not take vectors yet, got {} and {}",
+                binary_op_symbol(op),
+                lhs_ty,
+                rhs_ty
+            )
+        } else {
             format!(
                 "`{}` takes {}, got {} and {}",
                 binary_op_symbol(op),
                 wanted,
                 lhs_ty,
                 rhs_ty
-            ),
+            )
+        };
+        self.errors.error_with_code(
+            crate::diagnostic::DiagnosticCode::E3030,
+            message,
             Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
         );
         false
@@ -1102,7 +1109,7 @@ impl<'a> TypeChecker<'a> {
 
     /// The length of the text that `e` names: a string literal, or a `let` without `mut` whose
     /// value is one.
-    fn text_len(&self, e: &Expr) -> Option<usize> {
+    pub(crate) fn text_len(&self, e: &Expr) -> Option<usize> {
         match e {
             Expr::StringLiteral(l) => Some(l.value.as_ref().len()),
             Expr::Identifier(id) => {

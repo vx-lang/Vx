@@ -1,0 +1,66 @@
+// Each method has a declared effect before either kernel body is checked.
+// RUN: vxc %s --host default --machine fleet/h100-sxm.vx --emit-ptx -o %t.ptx
+// RUN: FileCheck %s --input-file=%t.ptx
+// RUN: vxc %s -j 2 --host default --machine fleet/h100-sxm.vx --emit-ptx -o %t.parallel.ptx
+// RUN: FileCheck %s --input-file=%t.parallel.ptx
+// CHECK-DAG: .entry classify32(
+// CHECK-DAG: .entry classify64(
+import core::num;
+
+pub fn classify32(out: &mut Tensor<i32, [?], Memory::HBM>, input: &Tensor<f32, [?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for b in 0..1 across blocks {
+      for l in 0..6 across lanes {
+        let value = input[l];
+        let finite = if value.is_finite() {
+          1
+        } else {
+          0
+        };
+        let nan = if value.is_nan() {
+          2
+        } else {
+          0
+        };
+        let infinite = if value.is_infinite() {
+          4
+        } else {
+          0
+        };
+        out[l] = finite + nan + infinite;
+      }
+    }
+  }
+  return;
+}
+
+pub fn classify64(out: &mut Tensor<i32, [?], Memory::HBM>, input: &Tensor<f64, [?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for b in 0..1 across blocks {
+      for l in 0..6 across lanes {
+        let value = input[l];
+        let finite = if value.is_finite() {
+          1
+        } else {
+          0
+        };
+        let nan = if value.is_nan() {
+          2
+        } else {
+          0
+        };
+        let infinite = if value.is_infinite() {
+          4
+        } else {
+          0
+        };
+        out[l] = finite + nan + infinite;
+      }
+    }
+  }
+  return;
+}
+
+fn main() -> i32 {
+  return 0;
+}

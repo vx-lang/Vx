@@ -101,6 +101,7 @@ impl GlobalSession {
 }
 
 /// Represents the mutable present of a single worker thread during Phase 1.
+#[derive(Clone)]
 pub struct LocalWorkerState {
     pub global: Arc<GlobalSession>,
 

@@ -23,13 +23,21 @@ mod integration_test {
     mod codegen_determinism;
     mod collective_test;
     mod compile_test;
+    mod compile_time_of_copies_in_a_loop;
+    mod compile_time_of_ifs_in_a_row;
+    mod compile_time_of_loops_with_generics;
+    mod compile_time_of_nested_ifs;
+    mod compile_time_of_string_literals;
     mod compile_time_of_vec_calls;
     mod comptime_twins;
     mod cross_call_capacity_test;
+    mod cuda_dispatch_cache_test;
+    mod deep_programs_compile;
     mod device_image_test;
     mod device_pool_test;
     mod differential_pairs_hold;
     mod editor_modes_have_lexer_keywords;
+    mod emit_exe_writes_a_program;
     mod emit_obj_produces_objects;
     mod entry_block_allocas_test;
     mod flat_codegen_differential;
@@ -49,6 +57,7 @@ mod integration_test {
     mod missing_solver_test;
     mod mlir_diagnostic_test;
     mod module_api_test;
+    mod narrow_numbers_pass_to_c_functions;
     // It builds the Mac dispatcher, which needs CoreML.
     #[cfg(target_os = "macos")]
     mod npu_affine_views_test;
@@ -58,6 +67,7 @@ mod integration_test {
     mod parallel;
     mod payload_test;
     mod pipeline_scale_test;
+    mod prover_uses_the_vx_solver;
     mod registry_test;
     mod remote_client_test;
     mod remote_kernel_output_test;
@@ -68,8 +78,11 @@ mod integration_test {
     mod seam_uses_the_vx_solver;
     mod shipped_programs_compile;
     mod smt_answers_pass_the_checker;
+    mod smt_integer_queries_agree_with_z3;
+    mod solver_answers_are_cached;
     mod solver_policy_test;
     mod solver_questions_of_raw_pointer_writes;
+    mod solvers_agree_on_random_queries;
     // It patches ELF libraries with patchelf, and pocl runs on Linux.
     #[cfg(target_os = "linux")]
     mod spirv_images_on_pocl;

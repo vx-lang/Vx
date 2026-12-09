@@ -1,8 +1,10 @@
 // Solves the DIMACS CNF file whose path is in the environment variable VX_SAT_CNF, with the solver
 // of std::algo::sat. It prints one line with the answer, the time to read the file, the time to
-// solve it and the counts of the search. After `sat`, it checks the values against each clause
-// of the file. After `unsat`, it writes an LRAT proof to the file named in VX_SAT_LRAT, when that
-// variable is set. The exit code is 10 for sat and 20 for unsat, as in the SAT Competition.
+// solve it, the part of that time that simplified the clauses (`Solver::simplify`), and the
+// counts. After `sat`, it checks the values against each clause of the file. After `unsat`, it
+// writes an LRAT proof to the file named in VX_SAT_LRAT, when that variable is set. The exit code
+// is 10 for sat and 20 for unsat, as in the SAT Competition.
+// When VX_SAT_STEPS holds a number, the search stops after that many steps, with `unknown`.
 
 import core::convert;
 import core::result;
@@ -115,8 +117,8 @@ fn write_proof(files : &Files, path : &String, s : &Solver) -> bool {
 }
 
 fn main(root : Root) -> i32 {
-  let name = unsafe { String::from_c_str("VX_SAT_CNF") };
-  let proof_name = unsafe { String::from_c_str("VX_SAT_LRAT") };
+  let name = String::from_literal("VX_SAT_CNF");
+  let proof_name = String::from_literal("VX_SAT_LRAT");
   // The file for the proof, or an empty name for no proof.
   let mut proof_path = String::new();
   match root.env.var(&proof_name) {
@@ -125,12 +127,26 @@ fn main(root : Root) -> i32 {
     },
     Result<String, EnvError>::Err(_e) => {}
   }
+  // The most steps of the search, or 0 for no limit.
+  let mut steps = 0i64;
+  match root.env.var(&String::from_literal("VX_SAT_STEPS")) {
+    Result<String, EnvError>::Ok(t) => {
+      for k in 0..t.len() {
+        if !is_digit(t.byte(k)) {
+          eprint!("VX_SAT_STEPS must be a number\n");
+          return 1;
+        }
+        steps = steps * 10i64 + i64::from(t.byte(k) - 48u8);
+      }
+    },
+    Result<String, EnvError>::Err(_e) => {}
+  }
   let mut code = 1;
   match root.env.var(&name) {
     Result<String, EnvError>::Ok(path) => {
       match map_file(&root.files, &path) {
         Option<Mapping>::Some(m) => {
-          code = run(&m, &root.files, &proof_path);
+          code = run(&m, &root.files, &proof_path, steps);
         },
         Option<Mapping>::None() => {
           eprint!("cannot read the file in VX_SAT_CNF\n");
@@ -145,14 +161,18 @@ fn main(root : Root) -> i32 {
 }
 
 // Solves the formula in `m`, prints the result line, and returns the exit code. After `unsat`,
-// it writes the proof to `proof_path` when that name is not empty.
-fn run(m : &Mapping, files : &Files, proof_path : &String) -> i32 {
+// it writes the proof to `proof_path` when that name is not empty. A `steps` above 0 limits the
+// search.
+fn run(m : &Mapping, files : &Files, proof_path : &String, steps : i64) -> i32 {
   let text = m.as_ptr();
   let len = m.len();
   let start = Instant::now();
   let mut s = Solver::new();
   if proof_path.len() > 0 {
     s.enable_proof();
+  }
+  if steps > 0i64 {
+    s.set_step_limit(steps);
   }
   match unsafe { s.add_dimacs_bytes(text, len) } {
     Result<i32, i64>::Ok(_clauses) => {},
@@ -162,6 +182,8 @@ fn run(m : &Mapping, files : &Files, proof_path : &String) -> i32 {
     }
   }
   let read = Instant::now();
+  s.simplify();
+  let simplified = Instant::now();
   let answer = s.solve();
   let solved = Instant::now();
 
@@ -182,6 +204,8 @@ fn run(m : &Mapping, files : &Files, proof_path : &String) -> i32 {
   }
   print!(" read_s=");
   print(read.duration_since(&start).as_secs_f64());
+  print!(" simplify_s=");
+  print(simplified.duration_since(&read).as_secs_f64());
   print!(" solve_s=");
   print(solved.duration_since(&read).as_secs_f64());
   print!(" vars=");
@@ -192,6 +216,12 @@ fn run(m : &Mapping, files : &Files, proof_path : &String) -> i32 {
   print(s.num_decisions());
   print!(" propagations=");
   print(s.num_propagations());
+  print!(" eliminated=");
+  print(s.num_eliminated());
+  print!(" subsumed=");
+  print(s.num_subsumed());
+  print!(" strengthened=");
+  print(s.num_strengthened());
   if code == 10 {
     print!(" model=");
     if holds(&s, text, len) {

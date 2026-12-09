@@ -1,0 +1,24 @@
+// A `writes_only()` function may call only a function that says so too, or one the compiler has
+// shown writes only its own variables. A method name alone gives no effects.
+// RUN: not vxc %s --emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc %s -j 2 --emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK-DAG: Error[E8007]{{.*}}`pushes` says `writes_only()`{{.*}}`Vec<i32>::push` is neither
+// CHECK-DAG: Error[E8007]{{.*}}`pushes` says `writes_only()`{{.*}}`new_values` is neither
+
+import std::vec;
+
+fn pushes() -> i32
+ensures writes_only()
+{
+  let mut values = new_values();
+  values.push(1);
+  return 0;
+}
+
+fn new_values() -> Vec<i32> {
+  return Vec<i32>::new();
+}
+
+fn main() -> i32 {
+  return 0;
+}

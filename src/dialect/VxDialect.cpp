@@ -3,6 +3,7 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/DialectImplementation.h"
 #include "mlir/IR/Remarks.h"
+#include "mlir/Transforms/InliningUtils.h"
 
 using namespace mlir;
 using namespace mlir::vx;
@@ -17,7 +18,19 @@ using namespace mlir::vx;
 
 #define DEBUG_TYPE "vx-dialect"
 
+// A function with a size check can be inlined. A function with any other `vx`
+// op cannot.
+struct VxInlinerInterface : public DialectInlinerInterface {
+  using DialectInlinerInterface::DialectInlinerInterface;
+
+  bool isLegalToInline(Operation *op, Region *, bool,
+                       IRMapping &) const override {
+    return isa<CheckSameSizeOp>(op);
+  }
+};
+
 void VxDialect::initialize() {
+  addInterfaces<VxInlinerInterface>();
   addOperations<
 #define GET_OP_LIST
 #include "VxOps.cpp.inc"
