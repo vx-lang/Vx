@@ -1292,7 +1292,7 @@ impl<'c> MeliorGenerator<'c> {
         Ok(s)
     }
 
-    /// A read-only global for each `const` table in `programs`, in name order.
+    /// A read-only global for each `const` table and each `static` in `programs`, in name order.
     fn add_const_tables<'p>(
         &mut self,
         programs: impl Iterator<Item = &'p Program>,
@@ -1309,14 +1309,7 @@ impl<'c> MeliorGenerator<'c> {
         tables.sort_by(|a, b| a.name.cmp(&b.name));
         for table in tables {
             let memty = self.table_type(table)?;
-            let elem = crate::mlir_ty::mlir_scalar(&table.elem)
-                .expect("a table's element has an MLIR type");
-            let init = format!(
-                "dense<[{}]> : tensor<{}x{}>",
-                table.values.join(", "),
-                table.len,
-                elem
-            );
+            let init = format!("{} : {}", table.initial_value(), table.tensor_type());
             let attr =
                 |name: &str, value: Attribute<'c>| (Identifier::new(self.context, name), value);
             let global = OperationBuilder::new("memref.global", self.loc())
@@ -3359,7 +3352,9 @@ impl<'c> MeliorGenerator<'c> {
         table: &crate::registry::ConstTable,
     ) -> Result<Type<'c>, LowerError> {
         let element = self.element_type(&table.elem)?;
-        Ok(MemRefType::new(element, &[table.len as i64], None, None).into())
+        // A table has one dimension. A `static` that holds one value has none.
+        let dims: Vec<i64> = table.len.map(|l| l as i64).into_iter().collect();
+        Ok(MemRefType::new(element, &dims, None, None).into())
     }
 
     pub fn infer_ast_type(&self, expr: &Expr) -> Option<syntax::Type> {
