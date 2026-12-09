@@ -691,6 +691,12 @@ fn foreign_mlir_link_inputs() -> Result<(Vec<String>, String), String> {
         .ok_or_else(|| {
             "cross-linking needs VX_MLIR_RUNNER_LIB_DIR with target MLIR libraries and libvx_mlir_shims.so".to_string()
         })?;
+    foreign_mlir_link_inputs_from_dir(&dir)
+}
+
+fn foreign_mlir_link_inputs_from_dir(
+    dir: &std::path::Path,
+) -> Result<(Vec<String>, String), String> {
     if !dir.is_dir() {
         return Err(format!(
             "target MLIR runner library directory is missing: {}",
@@ -1714,6 +1720,48 @@ fn killed_by_signal(status: &std::process::ExitStatus) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn foreign_mlir_link_inputs_select_target_libraries_and_shim() {
+        let dir = tempfile::tempdir().expect("temporary target library directory");
+        for name in [
+            "libmlir_c_runner_utils.so",
+            "libmlir_runner_utils.so",
+            "libmlir_float16_utils.so",
+            "libvx_mlir_shims.so",
+        ] {
+            std::fs::write(dir.path().join(name), b"").expect("create test library");
+        }
+
+        let (runners, shims) = foreign_mlir_link_inputs_from_dir(dir.path())
+            .expect("all target link inputs are present");
+        assert_eq!(
+            runners,
+            [
+                dir.path()
+                    .join("libmlir_c_runner_utils.so")
+                    .to_string_lossy(),
+                dir.path().join("libmlir_runner_utils.so").to_string_lossy(),
+            ]
+        );
+        assert_eq!(
+            shims,
+            dir.path().join("libvx_mlir_shims.so").to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn foreign_mlir_link_inputs_report_a_missing_target_dependency() {
+        let dir = tempfile::tempdir().expect("temporary target library directory");
+        for name in ["libmlir_c_runner_utils.so", "libmlir_runner_utils.so"] {
+            std::fs::write(dir.path().join(name), b"").expect("create test library");
+        }
+
+        let err = foreign_mlir_link_inputs_from_dir(dir.path())
+            .expect_err("the float16 dependency and shim are required");
+        assert!(err.contains("libmlir_float16_utils.so"), "{err}");
+        assert!(err.contains("VX_MLIR_RUNNER_LIB_DIR"), "{err}");
+    }
 
     /// The wrapper command splits into words, and a blank value runs nothing extra.
     #[test]
