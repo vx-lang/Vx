@@ -1265,57 +1265,65 @@ pub fn substitute_names(
     names: &std::collections::HashMap<crate::symbol::Symbol, Expr>,
 ) -> Expr {
     let sub = |x: &Expr| Box::new(substitute_names(x, names));
+    // Each expression is built from its new parts. A clone of the expression first would copy
+    // its whole subtree at every level.
     match e {
         Expr::Identifier(id) => names.get(&id.name).cloned().unwrap_or_else(|| e.clone()),
-        Expr::BinaryOp(b) => {
-            let mut b = b.clone();
-            b.lhs = sub(&b.lhs);
-            b.rhs = sub(&b.rhs);
-            Expr::BinaryOp(b)
-        }
-        Expr::RelationalOp(r) => {
-            let mut r = r.clone();
-            r.lhs = sub(&r.lhs);
-            r.rhs = sub(&r.rhs);
-            Expr::RelationalOp(r)
-        }
-        Expr::LogicalOp(l) => {
-            let mut l = l.clone();
-            l.lhs = sub(&l.lhs);
-            l.rhs = sub(&l.rhs);
-            Expr::LogicalOp(l)
-        }
-        Expr::UnaryOp(u) => {
-            let mut u = u.clone();
-            u.expr = sub(&u.expr);
-            Expr::UnaryOp(u)
-        }
-        Expr::MemberAccess(m) => {
-            let mut m = m.clone();
-            m.base = sub(&m.base);
-            Expr::MemberAccess(m)
-        }
-        Expr::IndexAccess(i) => {
-            let mut i = i.clone();
-            i.base = sub(&i.base);
-            i.index = sub(&i.index);
-            Expr::IndexAccess(i)
-        }
-        Expr::AsCast(c) => {
-            let mut c = c.clone();
-            c.expr = sub(&c.expr);
-            Expr::AsCast(c)
-        }
-        Expr::FunctionCall(c) => {
-            let mut c = c.clone();
-            c.args = c.args.iter().map(|a| *sub(a)).collect();
-            Expr::FunctionCall(c)
-        }
-        Expr::Borrow(b) => {
-            let mut b = b.clone();
-            b.expr = sub(&b.expr);
-            Expr::Borrow(b)
-        }
+        Expr::BinaryOp(b) => Expr::BinaryOp(BinaryOpExpr {
+            lhs: sub(&b.lhs),
+            op: b.op.clone(),
+            rhs: sub(&b.rhs),
+            span: b.span,
+            operand_ty: b.operand_ty.clone(),
+        }),
+        Expr::RelationalOp(r) => Expr::RelationalOp(RelationalOpExpr {
+            lhs: sub(&r.lhs),
+            op: r.op.clone(),
+            rhs: sub(&r.rhs),
+            span: r.span,
+            operand_ty: r.operand_ty.clone(),
+        }),
+        Expr::LogicalOp(l) => Expr::LogicalOp(LogicalOpExpr {
+            lhs: sub(&l.lhs),
+            op: l.op.clone(),
+            rhs: sub(&l.rhs),
+            span: l.span,
+        }),
+        Expr::UnaryOp(u) => Expr::UnaryOp(UnaryOpExpr {
+            op: u.op.clone(),
+            expr: sub(&u.expr),
+            span: u.span,
+        }),
+        Expr::MemberAccess(m) => Expr::MemberAccess(MemberAccessExpr {
+            base: sub(&m.base),
+            member: m.member.clone(),
+            struct_ty: m.struct_ty.clone(),
+            span: m.span,
+        }),
+        Expr::IndexAccess(i) => Expr::IndexAccess(IndexAccessExpr {
+            base: sub(&i.base),
+            index: sub(&i.index),
+            span: i.span,
+        }),
+        Expr::AsCast(c) => Expr::AsCast(AsCastExpr {
+            expr: sub(&c.expr),
+            target_ty: c.target_ty.clone(),
+            source_ty: c.source_ty.clone(),
+            span: c.span,
+        }),
+        Expr::FunctionCall(c) => Expr::FunctionCall(FunctionCallExpr {
+            owner_type_args: c.owner_type_args.clone(),
+            name: c.name.clone(),
+            type_args: c.type_args.clone(),
+            args: c.args.iter().map(|a| *sub(a)).collect(),
+            span: c.span,
+            by_the_compiler: c.by_the_compiler,
+        }),
+        Expr::Borrow(b) => Expr::Borrow(BorrowExpr {
+            expr: sub(&b.expr),
+            is_mut: b.is_mut,
+            span: b.span,
+        }),
         _ => e.clone(),
     }
 }

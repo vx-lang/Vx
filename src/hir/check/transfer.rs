@@ -2653,8 +2653,9 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn hoist_spawn_allocations(&self, stmts: &mut Vec<Statement>) {
         let mut i = 0;
         while i < stmts.len() {
-            let declared_before = stmts[..i].iter().any(|s| {
-                matches!(s, Statement::LetDecl(l) if self.spawn_yields_name(&stmts[i], l.name.as_ref()))
+            // Only a region that hands out a name needs the walk over the statements before it.
+            let declared_before = name_a_spawn_yields(&stmts[i]).is_some_and(|name| {
+                (stmts[..i].iter()).any(|s| matches!(s, Statement::LetDecl(l) if l.name == *name))
             });
             if !declared_before {
                 if let Some(made) = self.spawn_allocation(&mut stmts[i]) {
@@ -2664,11 +2665,6 @@ impl<'a> TypeChecker<'a> {
             }
             i += 1;
         }
-    }
-
-    fn spawn_yields_name(&self, stmt: &Statement, name: &str) -> bool {
-        matches!(stmt, Statement::LetDecl(l) if matches!(&l.expr, Expr::SpawnOn(s)
-            if matches!(s.ret.as_deref(), Some(Expr::Identifier(id)) if id.name.as_ref() == name)))
     }
 
     /// Takes the tensor out of the region `stmt` binds, as a `let` placing it in the
@@ -3343,4 +3339,18 @@ struct Overlap {
     /// How many of the group run at once. `None` when it is not known at compile time.
     copies: Option<u64>,
     spawn: Option<crate::syntax::Span>,
+}
+
+/// The name that `stmt` hands out of a `spawn` region, as `x` in `let t = spawn on(..) { ..; x };`.
+fn name_a_spawn_yields(stmt: &Statement) -> Option<&crate::symbol::Symbol> {
+    let Statement::LetDecl(l) = stmt else {
+        return None;
+    };
+    let Expr::SpawnOn(spawn) = &l.expr else {
+        return None;
+    };
+    match spawn.ret.as_deref() {
+        Some(Expr::Identifier(id)) => Some(&id.name),
+        _ => None,
+    }
 }
