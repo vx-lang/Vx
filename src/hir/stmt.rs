@@ -17,10 +17,16 @@ use super::*;
 use crate::hir;
 use crate::hir::borrow_cx::BlockUses;
 
+/// The constant values and the scope of each, read before a statement that is a call.
+pub(crate) struct ValuesBeforeACall {
+    values: HashMap<crate::symbol::Symbol, Value>,
+    scopes: HashMap<crate::symbol::Symbol, usize>,
+}
+
 /// Facts lowered for the current function. Goals only modify a copy of the prover.
 #[derive(Clone)]
 pub(crate) struct ProofCache {
-    facts: Vec<Expr>,
+    facts: crate::hir::fact_list::FactList,
     types: Vec<(Expr, Option<(ElementType, bool)>)>,
     prover: hir::prover::SmtProver,
     calls: CallNames,
@@ -30,7 +36,7 @@ pub(crate) struct ProofCache {
 impl Default for ProofCache {
     fn default() -> Self {
         Self {
-            facts: Vec::new(),
+            facts: Default::default(),
             types: Vec::new(),
             prover: hir::prover::SmtProver::new(),
             calls: CallNames::default(),
@@ -61,7 +67,7 @@ pub(crate) struct FlowState {
     drops: crate::hir::check::drops::DropFrames,
     loop_exit_borrows: crate::hir::borrow_cx::LoopExitBorrowCount,
 }
-use crate::hir::check_state::ComptimeEvalContext;
+use crate::hir::check_state::{ComptimeEvalContext, Fact};
 use crate::hir::comptime_interpreter::{
     ComptimeFunctionBodies, ComptimeInterpreter, ComptimeObservation,
 };
@@ -751,8 +757,7 @@ impl<'a> TypeChecker<'a> {
                 // Taken before the arguments are checked: checking `&mut a` is what drops
                 // `a`'s compile-time value, so afterwards there is nothing left to run the
                 // call against.
-                let before = self.consteval_snapshot();
-                let scopes = self.consteval_scopes();
+                let before = self.values_before_a_call(expr);
                 let saved_borrows = self.borrows_before_statement();
                 self.value_unused = true;
                 // `v;` reads `v`: it does not move it.
@@ -760,7 +765,7 @@ impl<'a> TypeChecker<'a> {
                 self.allow_spawn_statement(expr);
                 self.check_expr_type_flag(expr, consume);
                 self.restore_borrows_keeping_held(saved_borrows);
-                self.settle_mut_borrow_call(expr, &before, &scopes);
+                self.settle_mut_borrow_call(expr, before);
             }
             Statement::Assert(assert) => self.check_assert_stmt(assert, consume, return_type),
             Statement::MacroCall(_) => {
@@ -843,17 +848,10 @@ impl<'a> TypeChecker<'a> {
         self.current_assignment_target = None;
         self.pending_lets.pop();
 
-        let mut tmp_env = HashMap::new();
-        for env in &self.consteval.env {
-            for (k, v) in env {
-                tmp_env.insert(k.clone(), v.clone());
-            }
-        }
-        if let Some(val) = self.eval_expr(expr, &tmp_env) {
+        if let Some(val) = self.eval_expr(expr, &self.consteval_values_for(expr)) {
+            let innermost = self.consteval.env.len() - 1;
             self.consteval
-                .env
-                .last_mut()
-                .unwrap()
+                .scope_values_mut(innermost)
                 .insert(name.to_string().into(), val);
         }
 
@@ -1089,7 +1087,7 @@ impl<'a> TypeChecker<'a> {
             });
             let ty = self.lookup(name.as_ref()).map(|(t, _)| t.clone());
             let facts = ty.map(|ty| self.facts_of_a_struct_literal(&place, &ty, &value, name));
-            self.consteval.constraints.extend(facts.unwrap_or_default());
+            self.consteval.add_facts(facts.unwrap_or_default());
         } else if !crate::hir::check::raw::expr_mentions(&value, name.as_ref()) {
             // A call can change its arguments. Re-evaluating it in a later proof would use
             // their new values, not the values from when the result was returned.
@@ -1110,7 +1108,7 @@ impl<'a> TypeChecker<'a> {
                     span: Span::default(),
                     operand_ty: None,
                 });
-                self.consteval.constraints.push(eq_expr);
+                self.consteval.add_fact(eq_expr);
             }
             self.keep_call_result_ensures(name, expr);
         }
@@ -1339,7 +1337,7 @@ impl<'a> TypeChecker<'a> {
                     .any(|root| crate::hir::check::raw::expr_mentions(e, root))
             })
             .collect();
-        self.consteval.constraints.extend(facts);
+        self.consteval.add_facts(facts);
     }
 
     /// Check a `for` loop: type the iterable, bind the induction variable's element type, prove
@@ -1755,8 +1753,7 @@ impl<'a> TypeChecker<'a> {
             if !crate::hir::check::raw::body_reassigns(body, iter) {
                 if usable(&lo) {
                     self.consteval
-                        .constraints
-                        .push(Expr::RelationalOp(RelationalOpExpr {
+                        .add_fact(Expr::RelationalOp(RelationalOpExpr {
                             lhs: Box::new(iter_expr.clone()),
                             op: RelationalOp::Ge,
                             rhs: Box::new(lo),
@@ -1766,8 +1763,7 @@ impl<'a> TypeChecker<'a> {
                 }
                 if usable(&hi) {
                     self.consteval
-                        .constraints
-                        .push(Expr::RelationalOp(RelationalOpExpr {
+                        .add_fact(Expr::RelationalOp(RelationalOpExpr {
                             lhs: Box::new(iter_expr),
                             op: RelationalOp::Lt,
                             rhs: Box::new(hi),
@@ -1987,7 +1983,7 @@ impl<'a> TypeChecker<'a> {
     /// before it. The raw-pointer facts prove a pointer clause, as at a call.
     fn prove_invariants_at_the_start(&mut self, invariants: &[Expr], first: Vec<Expr>) {
         let facts_before = self.consteval.constraints.len();
-        self.consteval.constraints.extend(first);
+        self.consteval.add_facts(first);
         for inv in invariants {
             if is_pointer_clause(inv) {
                 if let Err(ended) = self.prove_pointer_clause_here(inv) {
@@ -1998,7 +1994,7 @@ impl<'a> TypeChecker<'a> {
             if !self.prove_expr(inv) {
                 self.report_unproven_invariant(inv, InvariantProof::Start, None);
             }
-            self.consteval.constraints.push(inv.clone());
+            self.consteval.add_fact(inv.clone());
         }
         self.consteval.constraints.truncate(facts_before);
     }
@@ -2048,20 +2044,20 @@ impl<'a> TypeChecker<'a> {
         };
         let var = lp.next.as_ref().map(|(var, _)| var.to_string());
         let facts = self.consteval.constraints.clone();
-        let mentions_renamed = |c: &Expr| {
-            renamed
-                .keys()
-                .any(|n| crate::hir::check::raw::expr_mentions(c, n.as_ref()))
-        };
-        for c in self.consteval.constraints.iter_mut() {
-            if mentions_renamed(c) {
-                *c = crate::hir::prover::substitute_names(c, &renamed);
-                if mentions_renamed(c) {
-                    *c = crate::hir::check::raw::no_fact();
+        let is_renamed = |n: &str| renamed.contains_key(n);
+        self.consteval
+            .constraints
+            .rewrite_naming_any(is_renamed, |c| {
+                if !c.mentions_any(is_renamed) {
+                    return None;
                 }
-            }
-        }
-        self.consteval.constraints.extend(next_fact);
+                let new = Fact::new(crate::hir::prover::substitute_names(c, &renamed));
+                Some(match new.mentions_any(is_renamed) {
+                    true => Fact::new(crate::hir::check::raw::no_fact()),
+                    false => new,
+                })
+            });
+        self.consteval.add_facts(next_fact);
         for inv in &invariants {
             let holds = match is_pointer_clause(inv) {
                 true => self.pointer_clause_holds_in_the_next_pass(inv, &renamed, &pass_bases),
@@ -2108,7 +2104,7 @@ impl<'a> TypeChecker<'a> {
             |this| this.neutralize_facts_a_loop_writes(body),
         );
         let without_clauses = self.pointer_facts.clone();
-        self.consteval.constraints.extend(others);
+        self.consteval.add_facts(others);
         let pass_bases = self.pointer_facts_assume_invariants(&clauses, &pointers);
         (pass_bases, without_clauses)
     }
@@ -2227,11 +2223,11 @@ impl<'a> TypeChecker<'a> {
         for (fact, lost) in lp.exit_facts.iter().zip(&lp.lost_at) {
             let after = crate::hir::prover::substitute_names(fact, names);
             match lost {
-                None => self.consteval.constraints.push(after),
+                None => self.consteval.add_fact(after),
                 // The `!c` of a `while c` loop is no invariant, so its note would mislead.
                 Some(at) if lp.invariants.contains(fact) => {
                     let marker = lost_invariant_marker(after, fact, *at);
-                    self.consteval.constraints.push(marker);
+                    self.consteval.add_fact(marker);
                 }
                 Some(_) => {}
             }
@@ -2262,11 +2258,11 @@ impl<'a> TypeChecker<'a> {
                 operand_ty: None,
             })
         };
-        let constraints = &mut self.consteval.constraints;
-        constraints.push(relation(&lo, RelationalOp::Le, &exit));
-        constraints.push(relation(&exit, RelationalOp::Le, &hi));
+        let facts = &mut self.consteval;
+        facts.add_fact(relation(&lo, RelationalOp::Le, &exit));
+        facts.add_fact(relation(&exit, RelationalOp::Le, &hi));
         if !lp.breaks {
-            constraints.push(relation(&exit, RelationalOp::Eq, &hi));
+            facts.add_fact(relation(&exit, RelationalOp::Eq, &hi));
         }
     }
 
@@ -2296,8 +2292,7 @@ impl<'a> TypeChecker<'a> {
             && !changes_an_argument
         {
             self.consteval
-                .constraints
-                .push(Expr::RelationalOp(RelationalOpExpr {
+                .add_fact(Expr::RelationalOp(RelationalOpExpr {
                     lhs: Box::new(named.clone()),
                     op: RelationalOp::Eq,
                     rhs: Box::new(end),
@@ -2332,11 +2327,11 @@ impl<'a> TypeChecker<'a> {
             .consteval
             .constraints
             .iter()
-            .filter_map(read_lost_invariant)
+            .filter_map(|fact| read_lost_invariant(fact))
             .map(|(fact, line, at)| (fact.clone(), line, at))
             .collect();
         for (fact, line, at_break) in lost.into_iter().rev() {
-            self.consteval.constraints.push(fact);
+            self.consteval.add_fact(fact);
             let proven = proves(self);
             self.consteval.constraints.pop();
             if proven {
@@ -3020,8 +3015,8 @@ impl<'a> TypeChecker<'a> {
                 self.note_a_change_to_variable(root.to_string());
             }
         }
-        self.consteval.constraints.extend(new_fact);
-        self.consteval.constraints.extend(field_fact.flatten());
+        self.consteval.add_facts(new_fact);
+        self.consteval.add_facts(field_fact.flatten());
         if let Some((name, value)) = call_result {
             self.keep_call_result_ensures(&name, &value);
         }
@@ -3040,14 +3035,15 @@ impl<'a> TypeChecker<'a> {
         // leaving the previous value behind, which later reads would report as a certainty.
         match lhs {
             Expr::Identifier(IdentifierExpr { name, span: _ }) => {
-                let tmp_env = self.consteval_snapshot();
-                let new_val = self.eval_expr(&assigned, &tmp_env);
+                let new_val = self.eval_expr(&assigned, &self.consteval_values_for(&assigned));
                 if let Some(scope) = self.consteval_scope_of(name.as_ref()) {
-                    let env = &mut self.consteval.env[scope];
                     match new_val {
-                        Some(val) => env.insert(name.to_string().into(), val),
-                        None => env.remove(name.as_ref()),
-                    };
+                        Some(val) => {
+                            let values = self.consteval.scope_values_mut(scope);
+                            values.insert(name.to_string().into(), val);
+                        }
+                        None => self.consteval.forget_value(scope, name.as_ref()),
+                    }
                 }
             }
             // `a[i] = v`: replace that one element. Anything unknown -- the index, the new
@@ -3064,19 +3060,18 @@ impl<'a> TypeChecker<'a> {
                     // literal is refused by code generation; it guards the evaluator from
                     // reporting a stale element if that ever changes.
                     let direct = matches!(&**base, Expr::Identifier(_));
-                    let tmp_env = self.consteval_snapshot();
                     let index_val = if direct {
-                        self.eval_expr(index, &tmp_env)
+                        self.eval_expr(index, &self.consteval_values_for(index))
                     } else {
                         None
                     };
                     let new_val = if direct {
-                        self.eval_expr(&assigned, &tmp_env)
+                        self.eval_expr(&assigned, &self.consteval_values_for(&assigned))
                     } else {
                         None
                     };
                     if let Some(scope) = self.consteval_scope_of(root.as_ref()) {
-                        let env = &mut self.consteval.env[scope];
+                        let env = self.consteval.scope_values_mut(scope);
                         let stored = match (index_val, new_val) {
                             (Some(index_val), Some(val)) => match env.get_mut(root.as_ref()) {
                                 Some(Value::Array(items)) => {
@@ -3125,8 +3120,8 @@ impl<'a> TypeChecker<'a> {
         for name in crate::hir::check::raw::names_a_body_writes(body) {
             // Every scope: the value of an outer variable of the same name must not show in
             // place of the dropped one.
-            for scope in &mut self.consteval.env {
-                scope.remove(name.as_str());
+            for scope in 0..self.consteval.env.len() {
+                self.consteval.forget_value(scope, name.as_str());
             }
         }
     }
@@ -3169,9 +3164,12 @@ impl<'a> TypeChecker<'a> {
                 continue;
             };
             match after.get(name.as_ref()).filter(|_| ran) {
-                Some(value) => self.consteval.env[scope].insert(name.clone(), value.clone()),
-                None => self.consteval.env[scope].remove(name.as_ref()),
-            };
+                Some(value) => {
+                    let values = self.consteval.scope_values_mut(scope);
+                    values.insert(name.clone(), value.clone());
+                }
+                None => self.consteval.forget_value(scope, name.as_ref()),
+            }
         }
     }
 
@@ -3201,6 +3199,18 @@ impl<'a> TypeChecker<'a> {
         ran
     }
 
+    /// The constant values and their scopes before the statement `expr`, for
+    /// `settle_mut_borrow_call` after it. Only a call in compile-time code needs them, so any other
+    /// statement copies no value.
+    pub(crate) fn values_before_a_call(&self, expr: &Expr) -> Option<ValuesBeforeACall> {
+        (self.consteval.comptime_depth > 0 && matches!(expr, Expr::FunctionCall(_))).then(|| {
+            ValuesBeforeACall {
+                values: self.consteval_snapshot(),
+                scopes: self.consteval_scopes(),
+            }
+        })
+    }
+
     /// Follow what a call written as a statement wrote through its mutable borrows.
     ///
     /// Taking `&mut a` drops `a`'s compile-time value, because whoever holds the borrow can
@@ -3211,23 +3221,19 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn settle_mut_borrow_call(
         &mut self,
         expr: &Expr,
-        before: &HashMap<crate::symbol::Symbol, Value>,
-        scopes: &HashMap<crate::symbol::Symbol, usize>,
+        before: Option<ValuesBeforeACall>,
     ) {
-        if self.consteval.comptime_depth == 0 {
-            return;
-        }
-        let Expr::FunctionCall(call) = expr else {
+        let (Some(before), Expr::FunctionCall(call)) = (before, expr) else {
             return;
         };
-        let Some(written) = self.eval_call_effects(call, before) else {
+        let Some(written) = self.eval_call_effects(call, &before.values) else {
             return;
         };
         for (place, value) in written {
             // The name was dropped when the borrow was taken, so its scope has to come
             // from the reading made before that happened.
-            if let Some(&scope) = scopes.get(place.as_ref()) {
-                self.consteval.env[scope].insert(place, value);
+            if let Some(&scope) = before.scopes.get(place.as_ref()) {
+                self.consteval.scope_values_mut(scope).insert(place, value);
             }
         }
     }
@@ -3265,7 +3271,7 @@ impl<'a> TypeChecker<'a> {
     /// evaluator cannot follow, so that it stops claiming to know what the variable holds.
     pub(crate) fn consteval_forget(&mut self, name: &str) {
         if let Some(scope) = self.consteval_scope_of(name) {
-            self.consteval.env[scope].remove(name);
+            self.consteval.forget_value(scope, name);
         }
     }
 
@@ -3410,7 +3416,7 @@ impl<'a> TypeChecker<'a> {
                         operand_ty: None,
                     })],
                 };
-                self.consteval.constraints.extend(return_facts);
+                self.consteval.add_facts(return_facts);
             }
             for ens in &ensures {
                 if !self.prove_expr(ens) {
@@ -3453,7 +3459,7 @@ impl<'a> TypeChecker<'a> {
         }
         let mut tmp_env = HashMap::new();
         for env in &self.consteval.env {
-            for (k, v) in env {
+            for (k, v) in env.iter() {
                 tmp_env.insert(k.clone(), v.clone());
             }
         }
@@ -3492,7 +3498,7 @@ impl<'a> TypeChecker<'a> {
         } else {
             // It's a standard dynamic assert, add it to our mathematical constraints
             // so we can prove future Verified<T> return conditions!
-            self.consteval.constraints.push(*expr.clone());
+            self.consteval.add_fact(*expr.clone());
         }
     }
 
@@ -3755,7 +3761,7 @@ impl<'a> TypeChecker<'a> {
         let requires = std::mem::take(&mut self.consteval.constraints);
         self.consteval.constraints = requires
             .iter()
-            .map(|e| self.with_const_values(e, params))
+            .map(|e| Fact::new(self.with_const_values(e, params)))
             .collect();
         let ensures = std::mem::take(&mut self.consteval.current_ensures);
         self.consteval.current_ensures = ensures
@@ -3820,12 +3826,7 @@ impl<'a> TypeChecker<'a> {
     /// Reuse the lowered prefix only while its expressions and type dependencies still agree.
     fn cached_proof_facts(&mut self, warn: bool) -> (hir::prover::SmtProver, CallNames) {
         let mut cache = self.proof_cache.take().unwrap_or_default();
-        let valid = cache.facts.len() <= self.consteval.constraints.len()
-            && cache
-                .facts
-                .iter()
-                .zip(&self.consteval.constraints)
-                .all(|(a, b)| a == b)
+        let valid = self.consteval.constraints.starts_with(&cache.facts)
             && cache
                 .types
                 .iter()
@@ -3833,7 +3834,7 @@ impl<'a> TypeChecker<'a> {
         if !valid {
             cache = ProofCache::default();
         }
-        for constraint in &self.consteval.constraints[cache.facts.len()..] {
+        for constraint in self.consteval.constraints.iter_from(cache.facts.len()) {
             cache.facts.push(constraint.clone());
             if read_lost_invariant(constraint).is_some() {
                 continue;
@@ -5161,7 +5162,7 @@ mod proof_cache_tests {
     #[test]
     fn a_failed_goal_does_not_become_a_fact_of_the_next_proof() {
         with_checker(|checker| {
-            checker.consteval.constraints.push(condition("a"));
+            checker.consteval.add_fact(condition("a"));
             assert!(!checker.prove_quietly(&condition("b")));
             let not_b = hir::prover::negate(&condition("b"));
             assert!(
@@ -5174,7 +5175,7 @@ mod proof_cache_tests {
     #[test]
     fn a_quiet_proof_of_the_newest_fact_needs_no_function_cache() {
         with_checker(|checker| {
-            checker.consteval.constraints.push(condition("a"));
+            checker.consteval.add_fact(condition("a"));
             assert!(checker.prove_quietly(&condition("a")));
             assert!(
                 checker.proof_cache.is_none(),
@@ -5186,7 +5187,7 @@ mod proof_cache_tests {
     #[test]
     fn proof_cache_reuses_appended_facts_and_discards_rewritten_facts() {
         with_checker(|checker| {
-            checker.consteval.constraints.push(condition("a"));
+            checker.consteval.add_fact(condition("a"));
             checker.cached_proof_facts(false);
             // A marker survives only when the existing cache is reused.
             checker
@@ -5195,12 +5196,15 @@ mod proof_cache_tests {
                 .unwrap()
                 .warnings
                 .push("marker".into());
-            checker.consteval.constraints.push(condition("b"));
+            checker.consteval.add_fact(condition("b"));
             let (mut prover, _) = checker.cached_proof_facts(false);
             assert_eq!(checker.proof_cache.as_ref().unwrap().warnings, ["marker"]);
             let b = prover.lower_term(&condition("b"), &|_| None).unwrap();
             assert!(prover.has_fact(&b), "the new fact must be lowered");
-            checker.consteval.constraints[0] = condition("c");
+            checker
+                .consteval
+                .constraints
+                .set(0, Fact::new(condition("c")));
             let (mut prover, _) = checker.cached_proof_facts(false);
             let a = prover.lower_term(&condition("a"), &|_| None).unwrap();
             assert!(!prover.has_fact(&a), "a rewritten fact must be removed");
@@ -5210,7 +5214,7 @@ mod proof_cache_tests {
     #[test]
     fn proof_cache_discards_facts_after_truncation() {
         with_checker(|checker| {
-            checker.consteval.constraints.push(condition("a"));
+            checker.consteval.add_fact(condition("a"));
             checker.cached_proof_facts(false);
             checker.consteval.constraints.clear();
             let (mut prover, _) = checker.cached_proof_facts(false);
@@ -5238,7 +5242,7 @@ mod proof_cache_tests {
                 ))),
                 Span::default(),
             ));
-            checker.consteval.constraints.push(fact);
+            checker.consteval.add_fact(fact);
             checker.cached_proof_facts(false);
             checker
                 .proof_cache

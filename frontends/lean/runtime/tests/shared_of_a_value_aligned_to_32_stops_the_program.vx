@@ -1,0 +1,23 @@
+//===- shared_of_a_value_aligned_to_32_stops_the_program.vx - Vx Lean frontend -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `Shared` puts its value at byte 16 of a block aligned to 16. A `<4 x f64>` needs an address
+// that is a multiple of 32, so `Shared::new` stops the program before it puts the value there.
+import core::simd;
+import lean_trusted::shared;
+
+fn main() -> i32 {
+  println!("before new");
+  let v : <4 x f64> = splat(2.0f64);
+  let s = Shared<<4 x f64>>::new(v);
+  println!("after new, count {}", s.count());
+  return 0;
+}
+
+// EXPECT: before new
+// EXIT: -6
+// STDERR: Shared: the value needs an alignment of more than 16 bytes

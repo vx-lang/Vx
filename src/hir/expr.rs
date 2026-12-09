@@ -206,8 +206,7 @@ impl<'a> TypeChecker<'a> {
             {
                 // See the same call in `check_statement`: the values a mutable borrow is
                 // about to drop have to be read before the arguments are checked.
-                let before = self.consteval_snapshot();
-                let scopes = self.consteval_scopes();
+                let before = self.values_before_a_call(expr);
                 let saved_borrows = self.borrows_before_statement();
                 // With a `tail`, the last statement is not the block's value either.
                 self.value_unused = *has_semi || i != last || tail.is_some() || block_unused;
@@ -237,7 +236,7 @@ impl<'a> TypeChecker<'a> {
                 };
                 self.restore_borrows_keeping_held(saved_borrows);
                 self.borrow.add_back(given);
-                self.settle_mut_borrow_call(expr, &before, &scopes);
+                self.settle_mut_borrow_call(expr, before);
                 // `check_statement` asks this of every other statement.
                 self.check_frame_escape(s);
             } else {

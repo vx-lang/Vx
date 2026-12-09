@@ -1,0 +1,61 @@
+// Demo 1A: One subgroup tile matmul, three GPU targets.
+//
+// 1. Run live on Apple M4 GPU:
+//    source config.local && VX_DISPATCH_VERBOSE=1 ./target/debug/vxc docs/presentations/llvm-social-bangalore-demos/demo1_tile_matmul.vx --host default --machine fleet/m4-uma.vx
+//
+// 2. Inspect Apple Metal Shading Language (simdgroup_float8x8 hardware MMA):
+//    source config.local && ./target/debug/vxc docs/presentations/llvm-social-bangalore-demos/demo1_tile_matmul.vx --host default --machine fleet/m4-uma.vx --emit-msl -o /tmp/demo1.metal
+//
+// 3. Swap --machine to emit NVIDIA Tensor Core PTX (mma.sync.aligned.m16n8k16):
+//    source config.local && ./target/debug/vxc docs/presentations/llvm-social-bangalore-demos/demo1_tile_matmul.vx --host default --machine fleet/a100-80.vx --emit-ptx -o /tmp/demo1.ptx
+
+pub fn tile_gemm(
+out : &mut Tensor<f32, [64, 8], Memory::HBM>,
+a : &Tensor<f16, [64, 16], Memory::HBM>,
+b : &Tensor<f16, [16, 8], Memory::HBM>
+) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      let mut sa = unsafe { Tensor<f16, [4, 16, 16], Memory::SMEM>::uninit() };
+      let mut sb = unsafe { Tensor<f16, [4, 16, 8], Memory::SMEM>::uninit() };
+      let mut acc = unsafe { Tensor<f32, [4, 16, 8], Memory::SMEM>::uninit() };
+
+      for w in 0..4 across subgroups {
+        lanes::fill(&mut acc[w], 0.0);
+        for lane in 0..32 across lanes(32) {
+          if lane < 16 {
+            for k in 0..16 {
+              sa[w][lane][k] = a[w * 16 + lane][k];
+            }
+            for j in 0..8 {
+              sb[w][lane][j] = b[lane][j];
+            }
+          }
+        }
+        acc[w] = acc[w] + (sa[w] as f32) @ (sb[w] as f32);
+        lanes::copy(out, &acc[w], [w * 16, 0]);
+      }
+    }
+  }
+  return;
+}
+
+fn launch_gemm(ha : &Tensor<f16, [64, 16]>, hb : &Tensor<f16, [16, 8]>) -> f32 {
+  // On fleet/m4-uma.vx (`shared` edge), these two transfers borrow host DRAM in place with zero copy.
+  let a_dev = transfer(ha, Memory::HBM);
+  let b_dev = transfer(hb, Memory::HBM);
+  let mut out_dev = transfer(Tensor<f32, [64, 8]>::fill(0.0), Memory::HBM);
+
+  tile_gemm(&mut out_dev, &a_dev, &b_dev);
+
+  let out_host = transfer(out_dev, Memory::CPU_DRAM);
+  return out_host[0][0];
+}
+
+fn main() -> i32 {
+  let ha = Tensor<f16, [64, 16]>::fill(2.0 as f16);
+  let hb = Tensor<f16, [16, 8]>::fill(1.5 as f16);
+  let got = launch_gemm(&ha, &hb);
+  println!("out[0][0] = {} (expected 48)", got);
+  return 0;
+}

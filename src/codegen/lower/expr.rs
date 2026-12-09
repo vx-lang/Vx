@@ -5532,9 +5532,10 @@ impl<'c> LowerToMelior<'c> for EnumVariantExpr {
                     break;
                 }
             }
-            // An instance of a generic enum, such as `Option<i32>`, lowers to a
+            // An instance of a generic enum with a payload, such as `Option<i32>`, lowers to a
             // `{tag, payload}` struct.
-            if type_args.as_ref().is_some_and(|args| !args.is_empty()) {
+            let generic = type_args.as_ref().is_some_and(|args| !args.is_empty());
+            if generic && crate::codegen::generator::enum_has_payload(enum_def) {
                 enum_ty = gen.lower_type(&self.ty())?;
                 has_payload = true;
             } else if let Some(ty) = gen.enum_payload_type(enum_name) {

@@ -1,0 +1,86 @@
+//===- slice_buf.vx - Vx Lean frontend ----------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `SliceBuf<T>` is the buffer of a Lean array: a `Vec<T>` in a `Shared`, so that several arrays
+// can share one buffer.
+//
+// - `get` checks the bound of every index, also one that Lean proved in range. A Lean proof can
+//   come from `sorry` or a false axiom, so it does not make an unchecked read safe.
+// - `into_mut` gives the buffer to change. It copies the buffer first when other arrays share
+//   it, and copies nothing when the array is its only owner.
+//===----------------------------------------------------------------------===//
+import core::clone;
+import core::option;
+import core::result;
+import lean_trusted::shared;
+import std::vec;
+
+struct SliceBuf<T> {
+  buf : Shared<Vec<T>>,
+}
+
+impl<T>
+SliceBuf<T> {
+  pub fn from_vec(v : Vec<T>) -> SliceBuf<T> {
+    return SliceBuf<T> {
+      buf : Shared<Vec<T>>::new(v)
+    };
+  }
+
+  /// Share a buffer that `into_mut` gave.
+  pub fn from_unique(u : Unique<Vec<T>>) -> SliceBuf<T> {
+    return SliceBuf<T> {
+      buf : Shared<Vec<T>>::from_unique(u)
+    };
+  }
+
+  pub fn len(self : &SliceBuf<T>) -> u64 {
+    return self.buf.get().len() as u64;
+  }
+
+  /// The count of the buffer, as `Shared::count` gives it.
+  pub fn count(self : &SliceBuf<T>) -> i64 {
+    return self.buf.count();
+  }
+
+  /// Another array that shares the buffer.
+  pub fn clone_ref(self : &SliceBuf<T>) -> SliceBuf<T> {
+    return SliceBuf<T> {
+      buf : self.buf.clone_ref()
+    };
+  }
+
+  /// The element at `idx`. An index out of range stops the program. A `Vec` index is an `i32`,
+  /// and the check makes the conversion exact.
+  pub fn get(self : &SliceBuf<T>, idx : u64) -> &T {
+    let v : &Vec<T> = self.buf.get();
+    if idx >= v.len() as u64 {
+      panic("SliceBuf: index out of range");
+    }
+    return v.get_ref(idx as i32);
+  }
+}
+
+impl<T : Clone>
+SliceBuf<T> {
+  /// The buffer, to change. When other arrays share it, this is a copy of it.
+  pub fn into_mut(self : SliceBuf<T>) -> Unique<Vec<T>> {
+    match self.buf.try_unique() {
+      Result<Unique<Vec<T>>, Shared<Vec<T>>>::Ok(u) => {
+        return u;
+      }
+      Result<Unique<Vec<T>>, Shared<Vec<T>>>::Err(shared) => {
+        let old : &Vec<T> = shared.get();
+        let mut copy = Vec<T>::with_capacity(old.len());
+        for i in 0..old.len() {
+          copy.push(old.get_ref(i).clone());
+        }
+        return Unique<Vec<T>>::new(copy);
+      }
+    }
+  }
+}

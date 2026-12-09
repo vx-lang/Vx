@@ -31,6 +31,7 @@ mod integration_test {
     mod compile_time_of_vec_calls;
     mod comptime_twins;
     mod cross_call_capacity_test;
+    mod cuda_dispatch_cache_test;
     mod deep_programs_compile;
     mod device_image_test;
     mod device_pool_test;
