@@ -1,0 +1,459 @@
+//===- nat.vx - Vx Lean frontend ----------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Lean's `Nat`: a natural number of any size.
+//
+// A value that fits in a `u64` is `Small`. A larger value is `Big`: a `std::bigint` number in a
+// `Shared`, so that a copy of a `Nat` does not copy its digits. A value that fits in a `u64` is
+// never `Big`. So two equal values have the same form, and a `Big` is larger than every `Small`.
+//
+// Each function that Lean writes in C has the name of that function in `lean.h`, such as
+// `lean_nat_add`. vxlc calls it where Lean calls that function. Lean's rules:
+//
+// - `a - b == 0` when `b > a`, and `pred 0 == 0`.
+// - `a / 0 == 0` and `a % 0 == a`.
+// - `0 ^ 0 == 1`. A power with a base above 1 and an exponent above `2^32 - 1` stops the
+//   program, and so does a left shift of a value above 0 by more than `2^32 - 1`. Lean prints the
+//   same message, but exits with code 1, and a Vx `panic` stops the program with SIGABRT.
+// - A conversion to a fixed-width integer keeps the low bits of the value.
+//===----------------------------------------------------------------------===//
+import core::clone;
+import core::cmp;
+import core::option;
+import lean_trusted::shared;
+import std::bigint;
+import std::string;
+import std::vec;
+
+enum Nat {
+  Small(u64),
+  // Above `2^64 - 1`. The number is never negative.
+  Big(Shared<BigInt>),
+}
+
+impl Clone for Nat {
+  /// Another `Nat` with the same value. A `Big` shares its digits.
+  fn clone(self : &Nat) -> Nat {
+    match self {
+      Nat::Small(v) => {
+        return Nat::Small(*v);
+      },
+      Nat::Big(b) => {
+        return Nat::Big(b.clone_ref());
+      }
+    }
+  }
+}
+
+/// The largest exponent of `lean_nat_pow` and the largest amount of `lean_nat_shiftl`.
+const NAT_MAX_EXPONENT : u64 = 4294967295u64;
+
+/// The `Nat` of a number that is not negative. A number that fits in a `u64` becomes `Small`.
+pkg fn nat_of_bigint(b : BigInt) -> Nat {
+  match b.to_u64() {
+    Option<u64>::Some(v) => {
+      return Nat::Small(v);
+    },
+    Option<u64>::None() => {
+      return Nat::Big(Shared<BigInt>::new(b));
+    }
+  }
+}
+
+/// The value of `n` as a `std::bigint` number. A `Big` copies its digits.
+pkg fn nat_to_bigint(n : &Nat) -> BigInt {
+  match n {
+    Nat::Small(v) => {
+      return BigInt::from_u64(*v);
+    },
+    Nat::Big(b) => {
+      return b.get().clone();
+    }
+  }
+}
+
+fn nat_is_small(n : &Nat) -> bool {
+  match n {
+    Nat::Small(_) => {
+      return true;
+    },
+    Nat::Big(_) => {
+      return false;
+    }
+  }
+}
+
+/// The value of a `Small`. Stops the program for a `Big`.
+fn nat_small_value(n : &Nat) -> u64 {
+  match n {
+    Nat::Small(v) => {
+      return *v;
+    },
+    Nat::Big(_) => {
+      panic("Nat: nat_small_value got a Big. This is a bug in lean_core.");
+    }
+  }
+}
+
+fn nat_is_zero(n : &Nat) -> bool {
+  return nat_is_small(n) && nat_small_value(n) == 0u64;
+}
+
+/// The value as a `u64`, when it fits in 32 bits. Otherwise `None`.
+fn nat_exponent(n : &Nat) -> Option<u64> {
+  if nat_is_small(n) && nat_small_value(n) <= NAT_MAX_EXPONENT {
+    return Option<u64>::Some(nat_small_value(n));
+  }
+  return Option<u64>::None();
+}
+
+/// The `Nat` of `v`.
+pub fn lean_uint64_to_nat(v : u64) -> Nat {
+  return Nat::Small(v);
+}
+
+/// The `Nat` of a `USize`. vxlc gives a Lean `USize` the type `u64`.
+pub fn lean_usize_to_nat(v : u64) -> Nat {
+  return Nat::Small(v);
+}
+
+/// The `Nat` of a decimal number, such as a literal that does not fit in a `u64`. Stops the
+/// program when `text` is empty or has a byte that is not a digit.
+pub fn nat_of_decimal(text : &String) -> Nat {
+  if text.len() == 0 {
+    panic("Nat: nat_of_decimal got an empty text");
+  }
+  let ten = BigInt::from_u64(10u64);
+  let mut n = BigInt::zero();
+  for i in 0..text.len() {
+    let c = text.byte(i);
+    if c < 48u8 || c > 57u8 {
+      panic("Nat: nat_of_decimal got a byte that is not a digit");
+    }
+    n = n.mul(&ten).add(&BigInt::from_u64((c - 48u8) as u64));
+  }
+  return nat_of_bigint(n);
+}
+
+/// The decimal text of `n`, as `Nat.repr` gives it.
+pub fn nat_repr(n : &Nat) -> String {
+  match n {
+    Nat::Small(v) => {
+      return v.to_string();
+    },
+    Nat::Big(b) => {
+      return b.get().to_string();
+    }
+  }
+}
+
+pub fn lean_nat_add(a : &Nat, b : &Nat) -> Nat {
+  if nat_is_small(a) && nat_is_small(b) {
+    let (sum, carry) = nat_small_value(a).overflowing_add(nat_small_value(b));
+    if !carry {
+      return Nat::Small(sum);
+    }
+  }
+  return nat_of_bigint(nat_to_bigint(a).add(&nat_to_bigint(b)));
+}
+
+pub fn lean_nat_succ(a : &Nat) -> Nat {
+  return lean_nat_add(a, &Nat::Small(1u64));
+}
+
+/// `a - b`, or 0 when `b > a`.
+pub fn lean_nat_sub(a : &Nat, b : &Nat) -> Nat {
+  if lean_nat_dec_le(a, b) {
+    return Nat::Small(0u64);
+  }
+  if nat_is_small(a) {
+    // `b < a`, so `b` is small too.
+    return Nat::Small(nat_small_value(a) - nat_small_value(b));
+  }
+  return nat_of_bigint(nat_to_bigint(a).sub(&nat_to_bigint(b)));
+}
+
+/// `a - 1`, or 0 when `a` is 0.
+pub fn lean_nat_pred(a : &Nat) -> Nat {
+  return lean_nat_sub(a, &Nat::Small(1u64));
+}
+
+pub fn lean_nat_mul(a : &Nat, b : &Nat) -> Nat {
+  if nat_is_small(a) && nat_is_small(b) {
+    let product = (nat_small_value(a) as u128) * (nat_small_value(b) as u128);
+    if product <= 18446744073709551615u128 {
+      return Nat::Small(product as u64);
+    }
+    return Nat::Big(Shared<BigInt>::new(BigInt::from_u128(product)));
+  }
+  return nat_of_bigint(nat_to_bigint(a).mul(&nat_to_bigint(b)));
+}
+
+/// `a / b` rounded down, or 0 when `b` is 0.
+pub fn lean_nat_div(a : &Nat, b : &Nat) -> Nat {
+  if nat_is_zero(b) {
+    return Nat::Small(0u64);
+  }
+  if nat_is_small(a) && nat_is_small(b) {
+    return Nat::Small(nat_small_value(a) / nat_small_value(b));
+  }
+  let (q, _r) = nat_to_bigint(a).div_rem(&nat_to_bigint(b));
+  return nat_of_bigint(q);
+}
+
+/// `a / b` when Lean knows that `b` divides `a`. It gives what `lean_nat_div` gives.
+pub fn lean_nat_div_exact(a : &Nat, b : &Nat) -> Nat {
+  return lean_nat_div(a, b);
+}
+
+/// `a % b`, or `a` when `b` is 0.
+pub fn lean_nat_mod(a : &Nat, b : &Nat) -> Nat {
+  if nat_is_zero(b) {
+    return a.clone();
+  }
+  if nat_is_small(a) && nat_is_small(b) {
+    return Nat::Small(nat_small_value(a) % nat_small_value(b));
+  }
+  let (_q, r) = nat_to_bigint(a).div_rem(&nat_to_bigint(b));
+  return nat_of_bigint(r);
+}
+
+pub fn lean_nat_dec_eq(a : &Nat, b : &Nat) -> bool {
+  match a {
+    Nat::Small(x) => {
+      return nat_is_small(b) && *x == nat_small_value(b);
+    },
+    Nat::Big(x) => {
+      match b {
+        Nat::Small(_) => {
+          return false;
+        },
+        Nat::Big(y) => {
+          return x.get().eq(y.get());
+        }
+      }
+    }
+  }
+}
+
+/// `a < b`. A `Big` is larger than every `Small`.
+pub fn lean_nat_dec_lt(a : &Nat, b : &Nat) -> bool {
+  match a {
+    Nat::Small(x) => {
+      return !nat_is_small(b) || *x < nat_small_value(b);
+    },
+    Nat::Big(x) => {
+      match b {
+        Nat::Small(_) => {
+          return false;
+        },
+        Nat::Big(y) => {
+          return x.get().cmp(y.get()) == Ordering::Less;
+        }
+      }
+    }
+  }
+}
+
+pub fn lean_nat_dec_le(a : &Nat, b : &Nat) -> bool {
+  return !lean_nat_dec_lt(b, a);
+}
+
+pub fn lean_nat_land(a : &Nat, b : &Nat) -> Nat {
+  if nat_is_small(a) && nat_is_small(b) {
+    return Nat::Small(nat_small_value(a) & nat_small_value(b));
+  }
+  return nat_of_bigint(nat_to_bigint(a).bit_and(&nat_to_bigint(b)));
+}
+
+pub fn lean_nat_lor(a : &Nat, b : &Nat) -> Nat {
+  if nat_is_small(a) && nat_is_small(b) {
+    return Nat::Small(nat_small_value(a) | nat_small_value(b));
+  }
+  return nat_of_bigint(nat_to_bigint(a).bit_or(&nat_to_bigint(b)));
+}
+
+pub fn lean_nat_lxor(a : &Nat, b : &Nat) -> Nat {
+  if nat_is_small(a) && nat_is_small(b) {
+    return Nat::Small(nat_small_value(a) ^ nat_small_value(b));
+  }
+  return nat_of_bigint(nat_to_bigint(a).bit_xor(&nat_to_bigint(b)));
+}
+
+/// `a * 2^b`. Stops the program when `a` is not 0 and `b` is above `2^32 - 1`, as Lean does.
+pub fn lean_nat_shiftl(a : &Nat, b : &Nat) -> Nat {
+  if nat_is_zero(a) {
+    return Nat::Small(0u64);
+  }
+  match nat_exponent(b) {
+    Option<u64>::Some(s) => {
+      if nat_is_small(a) && s < 64u64 && (nat_small_value(a).leading_zeros() as u64) >= s {
+        return Nat::Small(nat_small_value(a) << s);
+      }
+      return nat_of_bigint(nat_to_bigint(a).shift_left(s));
+    },
+    Option<u64>::None() => {
+      panic("INTERNAL PANIC: Nat.shiftl exponent is too big");
+    }
+  }
+}
+
+/// `a / 2^b` rounded down.
+pub fn lean_nat_shiftr(a : &Nat, b : &Nat) -> Nat {
+  if !nat_is_small(b) {
+    return Nat::Small(0u64);
+  }
+  let s = nat_small_value(b);
+  if nat_is_small(a) {
+    if s >= 64u64 {
+      return Nat::Small(0u64);
+    }
+    return Nat::Small(nat_small_value(a) >> s);
+  }
+  return nat_of_bigint(nat_to_bigint(a).shift_right(s));
+}
+
+/// `a ^ b`, with `0 ^ 0 == 1`. Stops the program when `a` is above 1 and `b` is above
+/// `2^32 - 1`, as Lean does.
+pub fn lean_nat_pow(a : &Nat, b : &Nat) -> Nat {
+  if nat_is_zero(b) {
+    return Nat::Small(1u64);
+  }
+  if nat_is_small(a) && nat_small_value(a) <= 1u64 {
+    return a.clone();
+  }
+  match nat_exponent(b) {
+    Option<u64>::Some(e) => {
+      // Square and multiply, from the lowest bit of the exponent.
+      let mut result = Nat::Small(1u64);
+      let mut square = a.clone();
+      let mut rest = e;
+      loop {
+        if (rest & 1u64) == 1u64 {
+          result = lean_nat_mul(&result, &square);
+        }
+        rest = rest >> 1u64;
+        if rest == 0u64 {
+          break;
+        }
+        square = lean_nat_mul(&square, &square);
+      }
+      return result;
+    },
+    Option<u64>::None() => {
+      panic("INTERNAL PANIC: Nat.pow exponent is too big");
+    }
+  }
+}
+
+/// `b ^ e % m`, as `Nat.powMod` gives it. `m == 0` gives `b ^ e`, because `x % 0 == x`.
+pub fn lean_nat_powmod(b : &Nat, e : &Nat, m : &Nat) -> Nat {
+  if nat_is_zero(m) {
+    return lean_nat_pow(b, e);
+  }
+  // Square and multiply, from the lowest bit of the exponent. Every value stays below `m`.
+  let one = Nat::Small(1u64);
+  let mut result = lean_nat_mod(&one, m);
+  let mut square = lean_nat_mod(b, m);
+  let mut rest = e.clone();
+  while !nat_is_zero(&rest) {
+    if !nat_is_zero(&lean_nat_land(&rest, &one)) {
+      result = lean_nat_mod(&lean_nat_mul(&result, &square), m);
+    }
+    square = lean_nat_mod(&lean_nat_mul(&square, &square), m);
+    rest = lean_nat_shiftr(&rest, &one);
+  }
+  return result;
+}
+
+/// The greatest common divisor. The divisor of 0 and 0 is 0.
+pub fn lean_nat_gcd(a : &Nat, b : &Nat) -> Nat {
+  if nat_is_small(a) && nat_is_small(b) {
+    let mut x = nat_small_value(a);
+    let mut y = nat_small_value(b);
+    while y != 0u64 {
+      let r = x % y;
+      x = y;
+      y = r;
+    }
+    return Nat::Small(x);
+  }
+  return nat_of_bigint(nat_to_bigint(a).gcd(&nat_to_bigint(b)));
+}
+
+/// The position of the highest bit that is 1, and 0 for 0. So `log2 8 == 3`.
+pub fn lean_nat_log2(a : &Nat) -> Nat {
+  match a {
+    Nat::Small(v) => {
+      if *v == 0u64 {
+        return Nat::Small(0u64);
+      }
+      return Nat::Small(63u64 - (v.leading_zeros() as u64));
+    },
+    Nat::Big(b) => {
+      return Nat::Small(b.get().bit_len() - 1u64);
+    }
+  }
+}
+
+/// The low 64 bits of `a`.
+pub fn lean_uint64_of_nat(a : &Nat) -> u64 {
+  match a {
+    Nat::Small(v) => {
+      return *v;
+    },
+    Nat::Big(b) => {
+      let low = b.get().bit_and(&BigInt::from_u64(18446744073709551615u64));
+      match low.to_u64() {
+        Option<u64>::Some(v) => {
+          return v;
+        },
+        Option<u64>::None() => {
+          panic("Nat: the low 64 bits did not fit in a u64. This is a bug in lean_core.");
+        }
+      }
+    }
+  }
+}
+
+/// The low 64 bits of `a`, as a Lean `USize`.
+pub fn lean_usize_of_nat(a : &Nat) -> u64 {
+  return lean_uint64_of_nat(a);
+}
+
+pub fn lean_uint8_of_nat(a : &Nat) -> u8 {
+  return lean_uint64_of_nat(a) as u8;
+}
+
+pub fn lean_uint16_of_nat(a : &Nat) -> u16 {
+  return lean_uint64_of_nat(a) as u16;
+}
+
+pub fn lean_uint32_of_nat(a : &Nat) -> u32 {
+  return lean_uint64_of_nat(a) as u32;
+}
+
+/// The low 64 bits of `a`, in two's complement.
+pub fn lean_int64_of_nat(a : &Nat) -> i64 {
+  return lean_uint64_of_nat(a) as i64;
+}
+
+pub fn lean_isize_of_nat(a : &Nat) -> i64 {
+  return lean_uint64_of_nat(a) as i64;
+}
+
+pub fn lean_int8_of_nat(a : &Nat) -> i8 {
+  return lean_uint64_of_nat(a) as i8;
+}
+
+pub fn lean_int16_of_nat(a : &Nat) -> i16 {
+  return lean_uint64_of_nat(a) as i16;
+}
+
+pub fn lean_int32_of_nat(a : &Nat) -> i32 {
+  return lean_uint64_of_nat(a) as i32;
+}

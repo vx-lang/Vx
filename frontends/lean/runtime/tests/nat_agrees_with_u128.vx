@@ -1,0 +1,115 @@
+//===- nat_agrees_with_u128.vx - Vx Lean frontend -----------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Each operation of lean_core/nat.vx on random `u64` values gives what the same operation gives
+// on `u64` and `u128`, with Lean's rules for subtraction and division. A sum, a product or a left
+// shift can pass 2^64, so it checks the move from `Small` to `Big`. A rule that fails
+// prints a line with its name, so the output differs from the EXPECT line.
+//
+// EXPECT: pairs=2000 checked
+import lean_core::nat;
+import std::vec;
+
+// The next number of a linear congruential generator.
+fn next_random(state : &mut u64) -> u64 {
+  *state = *state * 6364136223846793005u64 + 1442695040888963407u64;
+  return *state;
+}
+
+// A random `u64`. Some are 0, 1, small, or all ones, because those are the edge cases.
+fn random_u64(state : &mut u64) -> u64 {
+  let r = next_random(state);
+  let kind = r >> 61u64;
+  if kind == 0u64 {
+    return 0u64;
+  }
+  if kind == 1u64 {
+    return 18446744073709551615u64;
+  }
+  if kind == 2u64 {
+    return (next_random(state) >> 60u64);
+  }
+  return next_random(state) ^ (r >> 7u64);
+}
+
+// The value of `x` as a `u128`. Stops the program when it does not fit.
+fn to_u128(x : &Nat) -> u128 {
+  let shift = lean_uint64_to_nat(64u64);
+  let high = lean_nat_shiftr(x, &shift);
+  if !lean_nat_dec_eq(&lean_nat_shiftr(&high, &shift), &lean_uint64_to_nat(0u64)) {
+    panic("to_u128: the value does not fit in a u128");
+  }
+  return ((lean_uint64_of_nat(&high) as u128) << 64u128) | (lean_uint64_of_nat(x) as u128);
+}
+
+// Prints the name of a rule that failed, and its two numbers.
+macro_rules check {
+  ($name : expr , $ok : expr , $a : expr , $b : expr) => {
+    if !($ok) {
+      println!("wrong {} for {} {}", $name, $a, $b);
+    }
+  };
+}
+
+fn gcd(a : u64, b : u64) -> u64 {
+  let mut x = a;
+  let mut y = b;
+  while y != 0u64 {
+    let r = x % y;
+    x = y;
+    y = r;
+  }
+  return x;
+}
+
+fn main() -> i32 {
+  let mut state : u64 = 4514u64;
+  let pairs = 2000;
+  for _i in 0..pairs {
+    let a = random_u64(&mut state);
+    let b = random_u64(&mut state);
+    let x = lean_uint64_to_nat(a);
+    let y = lean_uint64_to_nat(b);
+    let wide_a = a as u128;
+    let wide_b = b as u128;
+    check!("add", to_u128(&lean_nat_add(&x, &y)) == wide_a + wide_b, a, b);
+    let mut difference : u128 = 0u128;
+    if a > b {
+      difference = wide_a - wide_b;
+    }
+    check!("sub", to_u128(&lean_nat_sub(&x, &y)) == difference, a, b);
+    check!("mul", to_u128(&lean_nat_mul(&x, &y)) == wide_a * wide_b, a, b);
+    let mut quotient : u64 = 0u64;
+    let mut remainder : u64 = a;
+    if b != 0u64 {
+      quotient = a / b;
+      remainder = a % b;
+    }
+    check!("div", lean_uint64_of_nat(&lean_nat_div(&x, &y)) == quotient, a, b);
+    check!("mod", lean_uint64_of_nat(&lean_nat_mod(&x, &y)) == remainder, a, b);
+    check!("lt", lean_nat_dec_lt(&x, &y) == (a < b), a, b);
+    check!("le", lean_nat_dec_le(&x, &y) == (a <= b), a, b);
+    check!("eq", lean_nat_dec_eq(&x, &y) == (a == b), a, b);
+    check!("land", lean_uint64_of_nat(&lean_nat_land(&x, &y)) == (a & b), a, b);
+    check!("lor", lean_uint64_of_nat(&lean_nat_lor(&x, &y)) == (a | b), a, b);
+    check!("lxor", lean_uint64_of_nat(&lean_nat_lxor(&x, &y)) == (a ^ b), a, b);
+    check!("gcd", lean_uint64_of_nat(&lean_nat_gcd(&x, &y)) == gcd(a, b), a, b);
+    // A shift amount below 64, so that the `u128` shift is exact.
+    let s = b % 64u64;
+    let amount = lean_uint64_to_nat(s);
+    check!("shiftl", to_u128(&lean_nat_shiftl(&x, &amount)) == wide_a << (s as u128), a, s);
+    check!("shiftr", lean_uint64_of_nat(&lean_nat_shiftr(&x, &amount)) == a >> s, a, s);
+    // A sum or product above 2^64 goes back to the `u64` value by a subtraction or a division.
+    let sum = lean_nat_add(&x, &y);
+    check!("add then sub", lean_nat_dec_eq(&lean_nat_sub(&sum, &y), &x), a, b);
+    if b != 0u64 {
+      check!("mul then div", lean_nat_dec_eq(&lean_nat_div(&lean_nat_mul(&x, &y), &y), &x), a, b);
+    }
+  }
+  println!("pairs={} checked", pairs);
+  return 0;
+}
