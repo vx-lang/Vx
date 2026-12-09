@@ -25,7 +25,7 @@ use crate::syntax::{Span, TaskBlockExpr, TaskBlockKind};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// What the checker knows about the `tasks` blocks and tasks around the code it checks.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct TaskCx {
     /// The open `tasks` blocks and task bodies, innermost last.
     frames: Vec<Frame>,
@@ -55,11 +55,13 @@ pub(crate) struct TaskCx {
     ended: HashMap<usize, usize>,
 }
 
+#[derive(Clone)]
 struct TaskSite {
     spawn: Span,
     used_at: BTreeMap<crate::symbol::Symbol, Span>,
 }
 
+#[derive(Clone)]
 enum Frame {
     Tasks {
         block: usize,
@@ -73,6 +75,9 @@ enum Frame {
         failures: Vec<Failure>,
         /// The error type and the place of each `?` that passes an error up to the block.
         passed_up: Vec<(Type, Span)>,
+        /// The borrows that a variable from before the block holds at each `?`, or at each join
+        /// of a task that failed. They reach the code after the block.
+        borrows_at_exit: Vec<(crate::symbol::Symbol, crate::hir::env::BorrowRecord)>,
     },
     Spawn {
         run: TaskRun,
@@ -119,6 +124,7 @@ impl TaskCx {
     }
 }
 
+#[derive(Clone)]
 struct Handle {
     name: crate::symbol::Symbol,
     /// The scope of the `let`, so that a later variable of the same name is not the handle.
@@ -130,6 +136,7 @@ struct Handle {
 }
 
 /// A task that can fail, in its `tasks` block.
+#[derive(Clone)]
 struct Failure {
     handle: crate::symbol::Symbol,
     err: Type,
@@ -188,6 +195,7 @@ pub(crate) struct TaskRun {
     pub(crate) spawn: Span,
 }
 
+#[derive(Clone)]
 struct LoopTask {
     task: String,
     /// The loops around the `spawn`, counted as `loop_exits.len()`.
@@ -298,12 +306,14 @@ impl TypeChecker<'_> {
             return task;
         };
         match self.lookup(holder) {
-            Some((Type::Struct(name, _), _)) if name.starts_with("Closure_") => format!(
-                " The closure '{holder}' {} it, so it holds it until the last use of '{holder}'.",
-                if b.is_mut { "changes" } else { "reads" }
-            ),
-            _ => String::new(),
+            Some((Type::Struct(name, _), _)) if name.starts_with("Closure_") => {}
+            Some((Type::Closure(..), _)) => {}
+            _ => return String::new(),
         }
+        format!(
+            " The closure '{holder}' {} it, so it holds it until the last use of '{holder}'.",
+            if b.is_mut { "changes" } else { "reads" }
+        )
     }
 
     fn task_ends_here(&mut self, task: &str) {
@@ -503,6 +513,7 @@ impl TypeChecker<'_> {
                 tasks: Vec::new(),
                 failures: Vec::new(),
                 passed_up: Vec::new(),
+                borrows_at_exit: Vec::new(),
             });
         });
         if let Some(join_at) = self.drops_exit_tasks() {
@@ -514,6 +525,7 @@ impl TypeChecker<'_> {
             tasks,
             failures,
             passed_up,
+            borrows_at_exit,
             ..
         }) = self.tasks.frames.pop()
         else {
@@ -525,6 +537,7 @@ impl TypeChecker<'_> {
         self.tasks.loop_tasks.retain(|t| !tasks.contains(&t.task));
         self.tasks.handles.retain(|h| h.depth < scope_len - 1);
         self.pop_scope();
+        self.borrow.add_back(borrows_at_exit);
         let fails_as = self.check_block_failures(&failures, &passed_up, &ty, &expr.span());
         if unused && fails_as.is_some() && !self.speculating {
             self.errors.warn(
@@ -705,8 +718,8 @@ impl TypeChecker<'_> {
             })
         };
         let arm = |variant: &str, bind: &crate::symbol::Symbol, body: Statement| MatchArm {
-            pattern: Pattern::EnumVariant(
-                inner_ty.to_string().into(),
+            pattern: Pattern::variant_of(
+                &inner_ty,
                 variant.into(),
                 Some(vec![Pattern::Identifier(bind.clone())]),
             ),
@@ -1386,8 +1399,8 @@ impl TypeChecker<'_> {
             Expr::Identifier(IdentifierExpr::new(name.clone(), span))
         };
         let arm = |variant: &str, bind: &crate::symbol::Symbol, body: Statement| MatchArm {
-            pattern: Pattern::EnumVariant(
-                result.to_string().into(),
+            pattern: Pattern::variant_of(
+                result,
                 variant.into(),
                 Some(vec![Pattern::Identifier(bind.clone())]),
             ),
@@ -1437,6 +1450,31 @@ impl TypeChecker<'_> {
         });
         if let Some(f) = failures.and_then(|fs| fs.iter_mut().find(|f| f.handle == *handle)) {
             f.joined = true;
+        }
+    }
+
+    /// A `?`, or the join of a task that failed, ends the `tasks` block here. The rest of the
+    /// block does not run. So each borrow that a variable from before the block holds here
+    /// reaches the code after the block.
+    pub(crate) fn note_borrows_at_tasks_exit(&mut self) {
+        if self.speculating {
+            return;
+        }
+        let closures = self.mono.closure_depths.len();
+        let outer_depth = match self.tasks.frames.last() {
+            Some(Frame::Tasks {
+                scope_len,
+                closures: c,
+                ..
+            }) if *c == closures => scope_len - 1,
+            _ => return,
+        };
+        let held = self.borrows_of_outer_holders(outer_depth);
+        if let Some(Frame::Tasks {
+            borrows_at_exit, ..
+        }) = self.tasks.frames.last_mut()
+        {
+            borrows_at_exit.extend(held);
         }
     }
 
@@ -1693,7 +1731,9 @@ fn pattern_binds(p: &crate::syntax::Pattern, name: &str) -> bool {
     use crate::syntax::Pattern;
     match p {
         Pattern::Identifier(n) => n.as_ref() == name,
-        Pattern::EnumVariant(_, _, Some(ps)) => ps.iter().any(|p| pattern_binds(p, name)),
+        Pattern::EnumVariant {
+            payload: Some(ps), ..
+        } => ps.iter().any(|p| pattern_binds(p, name)),
         _ => false,
     }
 }

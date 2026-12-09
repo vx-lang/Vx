@@ -77,7 +77,7 @@ fn main() -> i32 {
   for i in 0..128 {
     for j in 0..128 {
       assert(out_unfused[i][j] == out_fused[i][j],
-      "Mismatch between fused and unfused CPU results");
+        "Mismatch between fused and unfused CPU results");
     }
   }
 

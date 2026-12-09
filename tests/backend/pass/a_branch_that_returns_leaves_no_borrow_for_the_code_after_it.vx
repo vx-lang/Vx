@@ -1,0 +1,74 @@
+//===- a_branch_that_returns_leaves_no_borrow_for_the_code_after_it.vx - Vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// One branch of an `if` or a `match` stores a reference to `x` in `r`, and then returns. The code
+// after the `if` or the `match` runs only when another branch ran, so `r` holds no reference to
+// `x` there. That code can change `x`. No function has a loop.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}an else branch that returns: 3 1{{$}}
+// CHECK-NEXT: {{^}}a first match arm that returns: 1 3{{$}}
+// CHECK-NEXT: {{^}}a last match arm that returns: 3 1{{$}}
+
+// The `else` branch stores a reference to `x` in `r` and returns.
+fn an_else_branch_that_returns(c : bool) -> i64 {
+  let zero = 0i64;
+  let mut x = 1i64;
+  let mut r = &zero;
+  if c {
+    x = 2i64;
+  } else {
+    r = &x;
+    return *r;
+  }
+  x = 3i64;
+  return *r + x;
+}
+
+// The first arm stores a reference to `x` in `r` and returns.
+fn a_first_match_arm_that_returns(n : i64) -> i64 {
+  let zero = 0i64;
+  let mut x = 1i64;
+  let mut r = &zero;
+  match n {
+    0 => {
+      r = &x;
+      return *r;
+    }
+    _ => {
+      x = 2i64;
+    }
+  }
+  x = 3i64;
+  return *r + x;
+}
+
+// The last arm stores a reference to `x` in `r` and returns.
+fn a_last_match_arm_that_returns(n : i64) -> i64 {
+  let zero = 0i64;
+  let mut x = 1i64;
+  let mut r = &zero;
+  match n {
+    0 => {
+      x = 2i64;
+    }
+    _ => {
+      r = &x;
+      return *r;
+    }
+  }
+  x = 3i64;
+  return *r + x;
+}
+
+fn main() -> i32 {
+  println!("an else branch that returns: {} {}", an_else_branch_that_returns(true), an_else_branch_that_returns(false));
+  println!("a first match arm that returns: {} {}", a_first_match_arm_that_returns(0), a_first_match_arm_that_returns(1));
+  println!("a last match arm that returns: {} {}", a_last_match_arm_that_returns(0), a_last_match_arm_that_returns(1));
+  return 0;
+}

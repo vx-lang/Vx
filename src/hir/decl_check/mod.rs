@@ -117,7 +117,7 @@ impl TypeChecker<'_> {
         }
     }
 
-    /// Refuse a tensor anywhere in an `extern` signature.
+    /// Refuse a tensor anywhere in an `extern` signature, and a 256-bit integer.
     ///
     /// Lowering expands a memref into its seven descriptor scalars, so such a declaration names a
     /// C symbol with a signature no C source could have written, and the mismatch shows up as
@@ -148,6 +148,30 @@ impl TypeChecker<'_> {
                          -- return a raw pointer and build the tensor in Vx",
                         ext.name,
                         Self::short_type_name(found)
+                    ),
+                    Some(span.clone()),
+                );
+            }
+            // C passes a 256-bit `_BitInt` in memory, and LLVM passes an `i256` in registers.
+            let wide = |ty: &crate::syntax::Type| matches!(ty, crate::syntax::Type::Scalar(e) if e.int_bits() == Some(256));
+            for (name, ty) in ext.params.iter().filter(|(_, ty)| wide(ty)) {
+                self.errors.error_with_code(
+                    crate::diagnostic::DiagnosticCode::E3075,
+                    format!(
+                        "parameter `{name}` of the C function `{}` is `{ty}`, and this compiler \
+                         cannot pass a 256-bit integer to C. Pass a pointer to it",
+                        ext.name
+                    ),
+                    Some(span.clone()),
+                );
+            }
+            if wide(&ext.return_type) {
+                self.errors.error_with_code(
+                    crate::diagnostic::DiagnosticCode::E3075,
+                    format!(
+                        "the C function `{}` returns `{}`, and this compiler cannot get a 256-bit \
+                         integer from C. Return it through a pointer",
+                        ext.name, ext.return_type
                     ),
                     Some(span.clone()),
                 );

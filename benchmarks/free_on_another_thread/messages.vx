@@ -1,0 +1,201 @@
+//===- messages.vx - Vx Compiler -----------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Builds messages on the heap, reads them and drops them. A message is a `Vec` of NODES vectors
+// of 16 `i64`s: NODES blocks of 128 bytes and one block for the outer `Vec`. Each block comes
+// from `malloc`, and its drop calls `free`.
+//
+// With MODE=same, each of TASKS tasks builds, reads and drops its own messages. So the thread
+// that allocates a block also frees it. With MODE=cross, TASKS / 2 tasks build messages and
+// send each one on a channel, and TASKS / 2 other tasks read and drop them. So another thread
+// frees each block. Run both modes with each allocator to see the cost of a free on another
+// thread.
+//
+// It reads MODE (same or cross), TASKS, MESSAGES and NODES from the environment, and prints the
+// messages per second.
+import core::convert;
+import core::result;
+import core::sync::atomic;
+import core::time;
+import std::env;
+import std::root;
+import std::string;
+import std::sync::channel;
+import std::time;
+import std::vec;
+
+/// The numbers in one node. 16 `i64`s are 128 bytes.
+const NODE_LEN : i32 = 16;
+
+/// The messages that a channel holds before `send` waits.
+const CHANNEL_ROOM : i64 = 64;
+
+/// The integer in the environment variable `name`, or `default` when it is not set.
+fn number_from_env(env : &Environment, name : String, default : i64) -> i64 {
+  match env.var(&name) {
+    Result<String, EnvError>::Ok(text) => {
+      let bytes = text.to_bytes();
+      match i64::parse(&bytes, 0, bytes.len()) {
+        Result<i64, ParseNumberError>::Ok(v) => {
+          return v;
+        }
+        Result<i64, ParseNumberError>::Err(_e) => {
+          panic("TASKS, MESSAGES and NODES must be integers");
+        }
+      }
+    }
+    Result<String, EnvError>::Err(_e) => {
+      return default;
+    }
+  }
+}
+
+/// True for MODE=cross or no MODE, false for MODE=same.
+fn cross_mode(env : &Environment) -> bool {
+  match env.var(&String::from_literal("MODE")) {
+    Result<String, EnvError>::Ok(text) => {
+      if text == String::from_literal("same") {
+        return false;
+      }
+      if text == String::from_literal("cross") {
+        return true;
+      }
+      panic("MODE must be same or cross");
+    }
+    Result<String, EnvError>::Err(_e) => {
+      return true;
+    }
+  }
+}
+
+/// Message number `id`: `nodes` vectors, and number `k` of vector `n` is `id + n + k`.
+fn build(id : i64, nodes : i32) -> Vec<Vec<i64>> {
+  let mut message = Vec<Vec<i64>>::with_capacity(nodes);
+  for n in 0..nodes {
+    let mut node = Vec<i64>::with_capacity(NODE_LEN);
+    for k in 0..NODE_LEN {
+      node.push(id + i64::from(n) + i64::from(k));
+    }
+    message.push(node);
+  }
+  return message;
+}
+
+/// The sum of the numbers of a message.
+fn read(message : &Vec<Vec<i64>>) -> i64 {
+  let mut sum : i64 = 0i64;
+  for node in message.iter() {
+    for x in node.iter() {
+      sum += *x;
+    }
+  }
+  return sum;
+}
+
+/// MODE=same: build messages `first` to `first + count - 1`, read each one and drop it.
+fn build_read_and_drop(first : i64, count : i64, nodes : i32) -> i64 {
+  let mut sum : i64 = 0i64;
+  let mut i : i64 = 0i64;
+  while i < count {
+    let message = build(first + i, nodes);
+    sum += read(&message);
+    i += 1i64;
+  }
+  return sum;
+}
+
+/// MODE=cross: build messages `first` to `first + count - 1` and send each one on `tx`.
+fn build_and_send(first : i64, count : i64, nodes : i32, tx : Sender<Vec<Vec<i64>>>) -> void {
+  let mut i : i64 = 0i64;
+  while i < count {
+    if tx.send(build(first + i, nodes)).is_err() {
+      panic("the task that reads the messages ended early");
+    }
+    i += 1i64;
+  }
+}
+
+/// MODE=cross: read and drop each message that arrives on `rx`, until each `Sender` is dropped.
+fn receive_read_and_drop(rx : Receiver<Vec<Vec<i64>>>) -> i64 {
+  let mut sum : i64 = 0i64;
+  loop {
+    match rx.recv() {
+      Result<Vec<Vec<i64>>, RecvError>::Ok(message) => {
+        sum += read(&message);
+      }
+      Result<Vec<Vec<i64>>, RecvError>::Err(_e) => {
+        return sum;
+      }
+    }
+  }
+}
+
+/// The sum of the numbers of messages 0 to `messages - 1`, worked out without building them.
+fn expected_sum(messages : i64, nodes : i64) -> i64 {
+  let len = i64::from(NODE_LEN);
+  let ids = messages * (messages - 1i64) / 2i64;
+  let ns = nodes * (nodes - 1i64) / 2i64;
+  let ks = len * (len - 1i64) / 2i64;
+  return len * nodes * ids + len * messages * ns + nodes * messages * ks;
+}
+
+fn main(root : Root) -> i32 {
+  let cross = cross_mode(&root.env);
+  let task_count = number_from_env(&root.env, String::from_literal("TASKS"), 16i64);
+  let messages = number_from_env(&root.env, String::from_literal("MESSAGES"), 960000i64);
+  let nodes = number_from_env(&root.env, String::from_literal("NODES"), 64i64);
+  if task_count < 2i64 || task_count % 2i64 != 0i64 {
+    panic("TASKS must be an even number, 2 or more");
+  }
+  if messages % task_count != 0i64 || nodes < 1i64 {
+    panic("MESSAGES must be a multiple of TASKS, and NODES must be 1 or more");
+  }
+  let total = AtomicI64::new(0i64);
+  let start = Instant::now();
+  if cross {
+    let pairs = task_count / 2i64;
+    let each = messages / pairs;
+    tasks {
+      let mut p : i64 = 0i64;
+      while p < pairs {
+        let (tx, rx) = channel<Vec<Vec<i64>>>(CHANNEL_ROOM);
+        let first = p * each;
+        spawn {
+          build_and_send(first, each, nodes as i32, tx);
+        };
+        spawn {
+          total.fetch_add(receive_read_and_drop(rx), AtomicOrdering::Relaxed);
+        };
+        p += 1i64;
+      }
+    };
+  } else {
+    let each = messages / task_count;
+    tasks {
+      let mut t : i64 = 0i64;
+      while t < task_count {
+        let first = t * each;
+        spawn {
+          total.fetch_add(build_read_and_drop(first, each, nodes as i32), AtomicOrdering::Relaxed);
+        };
+        t += 1i64;
+      }
+    };
+  }
+  let seconds = start.elapsed().as_secs_f64();
+  let sum = total.load(AtomicOrdering::SeqCst);
+  if sum != expected_sum(messages, nodes) {
+    panic("the sum of the messages is wrong");
+  }
+  let mode = if cross {
+    "cross"
+  } else {
+    "same"
+  };
+  println!("mode={} tasks={} messages={} nodes={} seconds={} messages_per_second={}", mode, task_count, messages, nodes, seconds, (messages as f64) / seconds);
+  return 0;
+}

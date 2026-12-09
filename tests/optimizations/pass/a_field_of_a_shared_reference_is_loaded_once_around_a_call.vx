@@ -1,0 +1,50 @@
+//===- a_field_of_a_shared_reference_is_loaded_once_around_a_call.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// While a function runs, nothing writes the value of a `&` parameter, so the compiler tells LLVM
+// that the parameter is `noalias` and `readonly`. `step_twice` reads `c.step`, calls `print`, and
+// reads `c.step` again. LLVM cannot see into `print`, but it knows that `print` does not change
+// `c.step`, so it loads the field only once. `pass_on` gives its `&` to a function that takes a raw
+// pointer, which can write through it, so the compiler drops both marks of `pass_on`.
+//
+// RUN: vxc %s -O3 --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | opt -passes='default<O3>' -S | FileCheck %s
+// CHECK-LABEL: define {{.*}} @step_twice(ptr noalias {{.*}}readonly
+// CHECK: load i64
+// CHECK: call
+// CHECK-NOT: load i64
+// CHECK: {{^}}}
+// RUN: vxc %s --emit-mlir -X mlir=--pass-pipeline="builtin.module(convert-vx-to-standard)" 2>&1 | FileCheck %s --check-prefix=MARKS
+// MARKS-DAG: func.func @step_twice(%arg0: !llvm.ptr {llvm.noalias, llvm.readonly}) -> i64
+// MARKS-DAG: func.func @pass_on(%arg0: !llvm.ptr) -> i64
+// EXPECT: 7 14 7
+import std::string;
+
+struct Counter {
+  step : i64,
+}
+
+fn step_twice(c : &Counter) -> i64 {
+  let first = c.step;
+  print(first);
+  return first + c.step;
+}
+
+fn read_raw(p : *const Counter) -> i64 {
+  return unsafe { (*p).step };
+}
+
+fn pass_on(c : &Counter) -> i64 {
+  return read_raw(c as *const Counter);
+}
+
+fn main() -> i32 {
+  let c = Counter {
+    step : 7
+  };
+  println!(" {} {}", step_twice(&c), pass_on(&c));
+  return 0;
+}

@@ -324,15 +324,10 @@ fn main() {
                 // Compile the .mlpackage into .mlmodelc
                 // The fp16 512x512 is the one the Neural Engine will actually take:
                 // CoreML prefers the CPU or the GPU for every fp32 matmul, never
-                // the Neural Engine, and the CPU for fp16 below 512. The 4x4 pair
-                // stays because the dispatcher's fp32 matmul and affine routes are
-                // written against it; no test covers the affine route.
-                for model_name in &[
-                    "matmul_4x4",
-                    "affine_4",
-                    "matmul_512x512_fp16",
-                    "matmul_1024x1024_fp16",
-                ] {
+                // the Neural Engine, and the CPU for fp16 below 512. The 4x4 matmul
+                // stays because the dispatcher's fp32 matmul route is written
+                // against it.
+                for model_name in &["matmul_4x4", "matmul_512x512_fp16", "matmul_1024x1024_fp16"] {
                     let pkg_path =
                         PathBuf::from(&out_dir).join(format!("{}.mlpackage", model_name));
                     let modelc_path =
@@ -413,7 +408,10 @@ fn main() {
         let cxx = env::var("CXX").unwrap_or_else(|_| "clang++".to_string());
         let cxxflags_env =
             env::var("CXXFLAGS").unwrap_or_else(|_| "-O3 -Wno-deprecated-declarations".to_string());
-        let cxxflags: Vec<&str> = cxxflags_env.split_whitespace().collect();
+        // The Metal runtime uses macOS 15 APIs. Without this flag, clang can pick a
+        // newer macOS, and then the library does not load on macOS 15.
+        let mut cxxflags = vec!["-mmacosx-version-min=15.0"];
+        cxxflags.extend(cxxflags_env.split_whitespace());
 
         // Compile the Objective-C++ runtime file for AOT (Static Archive)
         let mut clang_cmd = Command::new(&cxx);
@@ -740,6 +738,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/dialect/NarrowFloats.cpp");
     println!("cargo:rerun-if-changed=src/dialect/MetalImage.cpp");
     println!("cargo:rerun-if-changed=src/dialect/CAbi.cpp");
+    println!("cargo:rerun-if-changed=src/dialect/DropScopes.cpp");
 
     // Compile the dialect
     let dialect_obj_path = PathBuf::from(&out_dir).join("VxDialect.o");
@@ -749,6 +748,7 @@ fn main() {
     let narrow_floats_obj_path = PathBuf::from(&out_dir).join("NarrowFloats.o");
     let metal_image_obj_path = PathBuf::from(&out_dir).join("MetalImage.o");
     let c_abi_obj_path = PathBuf::from(&out_dir).join("CAbi.o");
+    let drop_scopes_obj_path = PathBuf::from(&out_dir).join("DropScopes.o");
     let dialect_lib_path = PathBuf::from(&out_dir).join("libvx_dialect.a");
 
     let mut dialect_cmd = Command::new(&cxx);
@@ -866,6 +866,23 @@ fn main() {
     let status = c_abi_cmd.status().expect("Failed to execute cxx for CAbi");
     assert!(status.success(), "clang++ compilation failed for CAbi");
 
+    let mut drop_scopes_cmd = Command::new(&cxx);
+    drop_scopes_cmd.args([
+        "-c",
+        "src/dialect/DropScopes.cpp",
+        "-o",
+        drop_scopes_obj_path.to_str().unwrap(),
+        "-std=c++17",
+    ]);
+    drop_scopes_cmd.args(&llvm_cxxflags_vec);
+    let status = drop_scopes_cmd
+        .status()
+        .expect("Failed to execute cxx for DropScopes");
+    assert!(
+        status.success(),
+        "clang++ compilation failed for DropScopes"
+    );
+
     let mut metal_image_cmd = Command::new(&cxx);
     metal_image_cmd.args([
         "-c",
@@ -894,6 +911,7 @@ fn main() {
         narrow_floats_obj_path.to_str().unwrap(),
         metal_image_obj_path.to_str().unwrap(),
         c_abi_obj_path.to_str().unwrap(),
+        drop_scopes_obj_path.to_str().unwrap(),
     ]);
     let status = ar_cmd.status().expect("Failed to archive libvx_dialect.a");
     assert!(status.success(), "ar failed for libvx_dialect");

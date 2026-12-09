@@ -1,0 +1,161 @@
+//===- a_loop_that_stores_through_a_returned_or_chosen_reference_keeps_the_vec_borrowed.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// In one pass of a loop, a call stores a reference to an element of `v` through `hr`, a `&mut`
+// reference to a holder. Here a function, a method or an `if` expression gives `hr` its value. The
+// holder that `hr` points at still has the stored reference in the next pass, so the `push` there
+// is an error.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+import std::vec;
+
+struct Holder {
+  r : &i64,
+}
+
+struct Pair {
+  first : Holder,
+}
+
+// Stores the reference `x` in the holder `h`.
+fn keep(h : &mut Holder, x : &i64) -> bool {
+  h.r = x;
+  return true;
+}
+
+fn pick(h : &mut Holder) -> &mut Holder {
+  return h;
+}
+
+fn id<T>(x : T) -> T {
+  return x;
+}
+
+impl Pair {
+  fn first_mut(self : &mut Pair) -> &mut Holder {
+    return &mut self.first;
+  }
+}
+
+// `pick(&mut h)` returns its argument, so `hr` points at `h`.
+fn a_local_reference_that_a_function_returns(v : &mut Vec<i64>) -> i64 {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      let hr = pick(&mut h);
+      keep(hr, v.get_ref(0));
+    }
+  }
+  return *h.r;
+}
+
+// `&mut *pick(&mut h)` points at `h`, as `pick(&mut h)` does.
+fn a_local_reference_through_a_dereferenced_call(v : &mut Vec<i64>) -> i64 {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      let hr = &mut *pick(&mut h);
+      keep(hr, v.get_ref(0));
+    }
+  }
+  return *h.r;
+}
+
+// The generic function `id` returns its argument, so `hr` points at `h`.
+fn a_local_reference_that_a_generic_function_returns(v : &mut Vec<i64>) -> i64 {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      let hr = id(&mut h);
+      keep(hr, v.get_ref(0));
+    }
+  }
+  return *h.r;
+}
+
+// `pair.first_mut()` returns a reference to a field of `pair`. `pair` is a struct, not a reference.
+fn a_local_reference_into_a_struct_that_a_method_returns(v : &mut Vec<i64>) -> i64 {
+  let zero = 0i64;
+  let mut pair = Pair {
+    first : Holder {
+      r : &zero
+    }
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      let hr = pair.first_mut();
+      keep(hr, v.get_ref(0));
+    }
+  }
+  return *pair.first.r;
+}
+
+// `q` points at `pair` through `p`, so `q.first_mut()` returns a reference to a field of `pair`.
+fn a_method_call_on_a_reborrowed_local_reference(v : &mut Vec<i64>) -> i64 {
+  let zero = 0i64;
+  let mut pair = Pair {
+    first : Holder {
+      r : &zero
+    }
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      let p = &mut pair;
+      let q = &mut *p;
+      let hr = q.first_mut();
+      keep(hr, v.get_ref(0));
+    }
+  }
+  return *pair.first.r;
+}
+
+// An `if` expression gives `hr` a reference to `h` or to `h2`.
+fn a_local_reference_that_an_if_chooses(v : &mut Vec<i64>) -> i64 {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let mut h2 = Holder {
+    r : &zero
+  };
+  for i in 0..3 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    if i == 0 {
+      let hr = if i < 5 {
+        &mut h
+      } else {
+        &mut h2
+      };
+      keep(hr, v.get_ref(0));
+    }
+  }
+  return *h.r + *h2.r;
+}
+
+fn main() -> i32 {
+  return 0;
+}

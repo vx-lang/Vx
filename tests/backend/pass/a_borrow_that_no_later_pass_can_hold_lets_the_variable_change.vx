@@ -1,0 +1,178 @@
+//===- a_borrow_that_no_later_pass_can_hold_lets_the_variable_change.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Each function has a borrow of `x` that looks as if it can reach the statement that changes
+// `x`. It cannot, so each function compiles. The comment on each function says why.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}7{{$}}
+// CHECK-NEXT: {{^}}7{{$}}
+// CHECK-NEXT: {{^}}7{{$}}
+// CHECK-NEXT: {{^}}9{{$}}
+// CHECK-NEXT: {{^}}19{{$}}
+// CHECK-NEXT: {{^}}7{{$}}
+// CHECK-NEXT: {{^}}7{{$}}
+
+// `r` holds a reference to `x` at the `continue`. But the only way out of the loop is the
+// `break`, and `r` gets a reference to `y` before it. So the code after the loop can change `x`.
+fn a_continue_and_then_a_new_value_before_the_break(c : bool) -> i32 {
+  let mut x = 1;
+  let y = 2;
+  let mut r = &y;
+  loop {
+    r = &x;
+    if c {
+      continue;
+    }
+    r = &y;
+    break;
+  }
+  x = 5;
+  return *r + x;
+}
+
+// The inner loop always runs its body one time. So `d` gets what `b` held before the inner loop,
+// and never the reference to `x` that `b` gets from `a` in the same pass.
+fn an_inner_loop_that_always_breaks() -> i64 {
+  let mut x = 1i64;
+  let zero = 0i64;
+  let mut a = &zero;
+  let mut b = &zero;
+  let mut d = &zero;
+  let mut total = 0i64;
+  for i in 0..3 {
+    loop {
+      d = b;
+      b = a;
+      break;
+    }
+    b = &zero;
+    x = 7i64;
+    total = total + *d;
+    d = &zero;
+    a = &x;
+  }
+  return total + *a + *b + *d;
+}
+
+// In the last pass, `b` copies the reference to `x` out of `a`, and the `break` leaves the loop.
+// So no pass that changes `x` starts with that reference in `b`.
+fn a_copy_in_a_branch_that_leaves_the_loop() -> i64 {
+  let zero = 0i64;
+  let mut x = 5i64;
+  let mut a = &zero;
+  let mut b = &zero;
+  let mut sum = 0i64;
+  for i in 0..3 {
+    if i == 2 {
+      b = a;
+      break;
+    }
+    a = &zero;
+    x = 7i64;
+    sum = sum + *b;
+    a = &x;
+  }
+  return sum + *b;
+}
+
+// The same loop, with the copy and the `break` in the `else` branch.
+fn a_copy_in_an_else_branch_that_leaves_the_loop() -> i64 {
+  let zero = 0i64;
+  let mut x = 5i64;
+  let mut a = &zero;
+  let mut b = &zero;
+  let mut sum = 0i64;
+  for i in 0..3 {
+    if i < 2 {
+      sum = sum + 1i64;
+    } else {
+      b = a;
+      break;
+    }
+    a = &zero;
+    x = 7i64;
+    sum = sum + *b;
+    a = &x;
+  }
+  return sum + *b;
+}
+
+// The `continue` is of the inner loop. `b` holds a reference to `x` there, but `b` gets a new
+// value before the pass of the outer loop ends. So `b` holds no reference to `x` after the loop.
+fn a_copy_before_the_continue_of_an_inner_loop() -> i64 {
+  let zero = 0i64;
+  let mut x = 5i64;
+  let mut a = &zero;
+  let mut b = &zero;
+  let mut sum = 0i64;
+  for i in 0..3 {
+    for j in 0..2 {
+      b = a;
+      continue;
+    }
+    sum = sum + *b;
+    b = &zero;
+    a = &x;
+  }
+  x = 9i64;
+  return sum + *b + x;
+}
+
+// The inner loop always runs, and gives `a` a new value. So the copy after it gives `b` no
+// reference to `x`.
+fn a_copy_after_an_inner_loop_that_ends_the_borrow() -> i64 {
+  let zero = 0i64;
+  let mut x = 5i64;
+  let mut a = &zero;
+  let mut b = &zero;
+  let mut sum = 0i64;
+  for i in 0..3 {
+    loop {
+      a = &zero;
+      break;
+    }
+    x = 7i64;
+    sum = sum + *b;
+    b = a;
+    a = &x;
+  }
+  return sum + *b + x;
+}
+
+// Each branch of the `if` leaves the loop, so neither branch leaves its borrow of `x` for a
+// later pass.
+fn each_branch_of_an_if_leaves_the_loop(c : bool) -> i64 {
+  let zero = 0i64;
+  let mut x = 1i64;
+  let mut r = &zero;
+  let mut sum = 0i64;
+  loop {
+    x = 7i64;
+    sum = sum + *r;
+    if c {
+      r = &x;
+      break;
+    } else {
+      r = &x;
+      break;
+    }
+  }
+  return sum + *r;
+}
+
+fn main() -> i32 {
+  println!("{}", a_continue_and_then_a_new_value_before_the_break(false));
+  println!("{}", an_inner_loop_that_always_breaks());
+  println!("{}", a_copy_in_a_branch_that_leaves_the_loop());
+  println!("{}", a_copy_in_an_else_branch_that_leaves_the_loop());
+  println!("{}", a_copy_before_the_continue_of_an_inner_loop());
+  println!("{}", a_copy_after_an_inner_loop_that_ends_the_borrow());
+  println!("{}", each_branch_of_an_if_leaves_the_loop(true));
+  return 0;
+}

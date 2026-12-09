@@ -19,7 +19,7 @@ the test suite has one, a program that triggers it.
 - [Warnings](#warnings) — `W1001`–`W1039` (30 codes)
 - [Parser Errors](#parser-errors) — `E1001`–`E1014` (14 codes)
 - [Name Resolution Errors](#name-resolution-errors) — `E2001`–`E2007` (7 codes)
-- [Type Errors](#type-errors) — `E3001`–`E3074` (72 codes)
+- [Type Errors](#type-errors) — `E3001`–`E3075` (73 codes)
 - [Borrow/Ownership Errors](#borrowownership-errors) — `E4001`–`E4017` (17 codes)
 - [Safety Errors](#safety-errors) — `E5001`–`E5005` (5 codes)
 - [Topology/Hardware Errors](#topologyhardware-errors) — `E6001`–`E6044` (44 codes)
@@ -147,7 +147,7 @@ Raised by the type checker. Vx performs no implicit numeric conversion, so many 
 | [`E3042`](/errors/E3042/) | A bound on a type parameter, `T : Name`, where no trait called `Name` is declared or imported. Usually a misspelling or a missing `import`. |
 | [`E3043`](/errors/E3043/) | A `for` loop over a reference to a type with no method to iterate it by. The loop calls `iter()` for `for x in &c` and `iter_mut()` for `for x in &mut c`, as Rust's collections do, so the type needs the one the loop asks for. |
 | [`E3044`](/errors/E3044/) | A top-level `const` whose value is not known while compiling, or does not fit its declared type. A `const` holds a number or a `bool`: a literal, or arithmetic on literals and other `const`s. A `const` table holds a list of number literals, and is read one number at a time, as `TABLE[i]`. |
-| [`E3045`](/errors/E3045/) | An integer literal that does not fit its type, such as `300` for a `u8`. A `usize` holds 0 up to the largest `i64`. A literal with no suffix is at most an `i64`, unless the code around it gives it a type: write `0x8000_0000_0000_0000u64` for a `u64`. A literal that needs more than 64 bits is not supported yet, unless its type is `i128` or `u128`. |
+| [`E3045`](/errors/E3045/) | An integer literal that does not fit its type, such as `300` for a `u8`. A `usize` holds 0 up to the largest `i64`. A literal with no suffix is at most an `i64`, unless the code around it gives it a type: write `0x8000_0000_0000_0000u64` for a `u64`. A literal that needs more than 64 bits needs a type that holds it, such as `u128` or `u256`. |
 | [`E3046`](/errors/E3046/) | A `for` loop over a tensor that is not a variable or a flat array literal, such as one a function call returns, or a nested array literal. The loop reads the tensor by index, so it needs a name: bind the tensor with `let` first. Also a loop over `&mut t`: the loop gives copies of the elements, so it cannot change them. |
 | [`E3047`](/errors/E3047/) | A `reshape` call the compiler cannot check: the new shape has a different number of elements than the tensor (without `PadMode::Pad` or `PadMode::Trim`), a size is not known while compiling, or the arguments are not a shape such as `[4, 4]` and an optional `PadMode`. |
 | [`E3048`](/errors/E3048/) | An `if` with no `else` whose value is used, as in `let u = if c { .. };`. When the condition is false there is no branch to give a value. Add an `else`, or use the `if` as a statement. |
@@ -176,6 +176,7 @@ Raised by the type checker. Vx performs no implicit numeric conversion, so many 
 | [`E3072`](/errors/E3072/) | Two `extern` declarations of one C function with different types. Both name one C symbol, so only one of the types can be right. Declare the function once, or give each declaration the same type. A raw pointer or a reference can point at any type. |
 | [`E3073`](/errors/E3073/) | A C function with a struct parameter or result, used as a value, as in `let f = c_function;`. C passes a struct in other registers than Vx does, and the type of the value does not say which of the two the function is. So a call through the value would pass the struct the wrong way. Call the C function by its name. |
 | [`E3074`](/errors/E3074/) | A call of `String::from_literal` whose argument is not a string literal. The argument can also be a `let` without `mut` whose value is a string literal. The call needs no `unsafe` because the compiler makes each literal, so it knows that the bytes are a C string. It does not know that for another pointer. For such a pointer, call `String::from_c_str` in `unsafe` code. |
+| [`E3075`](/errors/E3075/) | A C function, declared in an `extern` block, that takes or returns an `i256` or a `u256`. C passes a 256-bit `_BitInt` in memory, but this compiler passes a 256-bit integer in registers, so C would read a wrong value. Pass a pointer to the value. |
 
 ## Borrow/Ownership Errors
 
@@ -301,4 +302,4 @@ Raised when a `requires`, `ensures` or `invariant` clause cannot be discharged, 
 
 ______________________________________________________________________
 
-210 diagnostics.
+211 diagnostics.

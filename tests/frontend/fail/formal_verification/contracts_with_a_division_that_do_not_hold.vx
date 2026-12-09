@@ -1,0 +1,38 @@
+// RUN: not vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: not vxc %s --action emit-mlir --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: not vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// Each contract here is false, so the prover must refuse each one. The prover reads `/` in each
+// of them, so vxc prints no warning that it skipped a condition.
+
+// Division rounds toward zero, so -7 / 2 is -3. Rounding down would give -4.
+fn rounding_down(x : i32) -> i32
+requires x == -7
+ensures return == x / 2 {
+  // CHECK: Error[E8001]
+  // CHECK-SAME: Function 'rounding_down' cannot prove postcondition
+  return -4;
+}
+
+// A division by zero stops the program, so the quotient has no value. It is not 0.
+fn by_zero(x : i32, d : i32) -> i32
+requires d == 0
+ensures return == x / d {
+  // CHECK: Error[E8001]
+  // CHECK-SAME: Function 'by_zero' cannot prove postcondition
+  return 0;
+}
+
+// The minimum i32 divided by -1 also stops the program, so this quotient has no value either. With
+// a value, it would be 2147483648, and the prover would prove that it is above 0.
+fn minimum_by_minus_one(x : i32, d : i32) -> i32
+requires x == -2147483648 && d == -1
+ensures return > 0 {
+  // CHECK: Error[E8001]
+  // CHECK-SAME: Function 'minimum_by_minus_one' cannot prove postcondition
+  return x / d;
+}
+
+fn main() -> i32 {
+  return 0;
+}

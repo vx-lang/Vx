@@ -68,12 +68,12 @@ fn main() -> i32 {
   clause(&mut s, -2, -3, 0);
   let a = s.solve();
   show(&s, a);
-  // And x3 is false.
-  clause(&mut s, -3, 0, 0);
+  // And x1 is false.
+  clause(&mut s, -1, 0, 0);
   let b = s.solve();
   show(&s, b);
-  // And x2 is false.
-  clause(&mut s, -2, 0, 0);
+  // And x3 is false.
+  clause(&mut s, -3, 0, 0);
   let c = s.solve();
   show(&s, c);
   return 0;
@@ -83,9 +83,9 @@ fn main() -> i32 {
 It prints:
 
 ```text
+sat: x1=true x2=false x3=false
 sat: x1=false x2=false x3=true
 sat: x1=false x2=true x3=false
-sat: x1=true x2=false x3=false
 ```
 
 Other functions:
@@ -140,10 +140,17 @@ The solver does these steps:
 | 8 | Conflict in clause 4, `-1 -3`, at level 0. | x1 and x3 are true. The answer is `Unsat`. |
 
 That is 1 decision and 2 conflicts. The program in [proofs](#proofs-lrat) runs this example and
-prints these counts.
+prints these counts. The table shows the search without the
+[simplification](#what-makes-it-fast). With the simplification, the solver finds `Unsat` before
+the search, with no decision and no conflict.
 
 ### What makes it fast
 
+- **Simplification.** Before the first search, the solver simplifies the clauses, as SatELite does.
+  It removes each clause that another clause subsumes. It removes a literal from a clause when one
+  resolution step allows it. It eliminates a variable by resolution when that adds no clauses. A
+  model gives each eliminated variable a value that makes its removed clauses hold.
+  `set_simplify(false)` stops the simplification.
 - **Two watched literals.** Each clause watches two of its literals. The solver visits a clause
   only when one of those two becomes false. Each watch also keeps one other literal of the clause,
   the *blocking literal*. When that literal is true, the clause holds, and the visit stops early.
@@ -182,7 +189,8 @@ id  literals  0  hints  0
 - The last step adds the empty clause, which has no literals. A formula that implies the empty
   clause has no solution.
 
-This program solves the example above and prints its proof:
+This program solves the example above and prints its proof. It calls `set_simplify(false)`, so the
+search does the steps of the table:
 
 <!-- vx-doctest: run -->
 
@@ -202,6 +210,7 @@ fn clause(s : &mut Solver, a : i32, b : i32) -> void {
 fn main() -> i32 {
   let mut s = Solver::new();
   s.enable_proof();
+  s.set_simplify(false);
   clause(&mut s, 1, 2);
   clause(&mut s, 1, -2);
   clause(&mut s, -1, 3);

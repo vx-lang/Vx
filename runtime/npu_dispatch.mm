@@ -512,87 +512,6 @@ extern "C" int vx_dispatch_ane(float *xout, float *x, float *w, int n, int d) {
   }
 }
 
-extern "C" int vx_dispatch_ane_affine(float *out, float *x, float alpha,
-                                      float beta, int length) {
-  @autoreleasepool {
-    // The fp32 matmul banner was corrected and this one was left claiming the
-    // Neural Engine for work MLComputePlan puts entirely on the CPU -- every
-    // operation in affine_4, not merely most of them.
-    VX_NPU_LOG("--- DISPATCHING VIA COREML (compute unit chosen by CoreML) ---\n");
-    static MLModel *affineModel = nil;
-    NSError *error = nil;
-    if (!affineModel) {
-      NSURL *modelURL = vx_find_ane_model(@"affine_4.mlmodelc");
-      if (!modelURL) {
-        return 0;
-      }
-      MLModelConfiguration *config = [[MLModelConfiguration alloc] init];
-      config.computeUnits = MLComputeUnitsAll;
-      affineModel = [MLModel modelWithContentsOfURL:modelURL
-                                      configuration:config
-                                              error:&error];
-      if (!affineModel) {
-        vx_ane_gave_up(std::string("CoreML could not load ") +
-                           [[modelURL path] UTF8String],
-                       error);
-        return 0;
-      }
-      vx_log_planned_device(modelURL, config, "affine_4.mlmodelc");
-    }
-
-    MLMultiArray *arrayX =
-        [[MLMultiArray alloc] initWithShape:@[ @(length) ]
-                                   dataType:MLMultiArrayDataTypeFloat32
-                                      error:&error];
-    if (arrayX)
-      memcpy(arrayX.dataPointer, x, length * sizeof(float));
-
-    MLMultiArray *arrayAlpha =
-        [[MLMultiArray alloc] initWithShape:@[ @(1) ]
-                                   dataType:MLMultiArrayDataTypeFloat32
-                                      error:&error];
-    if (arrayAlpha)
-      ((float *)arrayAlpha.dataPointer)[0] = alpha;
-
-    MLMultiArray *arrayBeta =
-        [[MLMultiArray alloc] initWithShape:@[ @(1) ]
-                                   dataType:MLMultiArrayDataTypeFloat32
-                                      error:&error];
-    if (arrayBeta)
-      ((float *)arrayBeta.dataPointer)[0] = beta;
-
-    id<MLFeatureProvider> inputFeatures =
-        [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{
-          @"a" : arrayX,
-          @"alpha" : arrayAlpha,
-          @"beta" : arrayBeta
-        }
-                                                          error:&error];
-
-    id<MLFeatureProvider> outputFeatures =
-        [affineModel predictionFromFeatures:inputFeatures error:&error];
-    if (error) {
-      std::cerr << "[Vx Dispatcher] CoreML prediction failed! Error: " <<
-          [[error localizedDescription] UTF8String] << std::endl;
-      abort();
-    }
-
-    NSString *outputName = [outputFeatures.featureNames anyObject];
-    MLMultiArray *arrayOut =
-        [outputFeatures featureValueForName:outputName].multiArrayValue;
-    if (arrayOut) {
-      if (arrayOut.dataPointer) {
-        memcpy(out, arrayOut.dataPointer, length * sizeof(float));
-      } else {
-        for (int i = 0; i < length; i++) {
-          out[i] = [[arrayOut objectAtIndexedSubscript:i] floatValue];
-        }
-      }
-    }
-    return 1;
-  }
-}
-
 #include "../include/vx_hardware_runtime.h"
 #include "vx_arrival_counts.h"
 #include "vx_dispatch_plan.h"
@@ -721,6 +640,15 @@ void *vx_plugin_alloc_and_transfer(size_t bytes, void *host_ptr,
   void *remote = nullptr;
   if (vx_routing_try_alloc(bytes, host_ptr, topology_id, &remote)) {
     return remote;
+  }
+  // The program frees a tensor in CPU memory with `free`, so CPU memory comes
+  // from `malloc` and never from a Metal buffer.
+  if (topology_id == VX_TOPO_CPU) {
+    void *ptr = malloc(bytes);
+    if (ptr && host_ptr) {
+      memcpy(ptr, host_ptr, bytes);
+    }
+    return ptr;
   }
   // A read-only mapping of a file, such as the weights of a model, needs no
   // copy.
@@ -864,58 +792,8 @@ extern "C" uint64_t vx_plugin_dispatch_async(const void *binary_payload,
     }
   }
 
-  // The affine pattern (`c[i] = a[i] * alpha + beta`) is not classified, so it
-  // is still recognised by shape. What has changed is how each argument is
-  // read: an operand may arrive as a buffer or as the slot a local tensor lives
-  // in, and vx_operand_desc resolves either to the descriptor itself. The code
-  // here previously assumed every argument was a slot and dereferenced
-  // unconditionally, which was right only while every tensor involved was a
-  // local.
-  std::vector<const void *> memrefs;
-  std::vector<int32_t> memref_elems;
-  std::vector<int32_t> memref_ranks;
-  VX_NPU_LOG("[Vx Dispatcher] Scanning %lld args:\n", (long long)num_args);
-  for (int64_t i = 0; i < num_args; i++) {
-    VX_NPU_LOG("  Arg %lld: tag=%d\n", (long long)i, arg_tags[i]);
-    if (VX_ABI_KIND(arg_tags[i]) != VX_ABI_KIND_MEMREF) {
-      continue;
-    }
-    const void *desc = vx_operand_desc(device_args, arg_tags, (int)i);
-    if (!desc) {
-      continue;
-    }
-    memrefs.push_back(desc);
-    memref_elems.push_back(VX_ABI_ELEM(arg_tags[i]));
-    memref_ranks.push_back(VX_ABI_RANK(arg_tags[i]));
-  }
-  VX_NPU_LOG("[Vx Dispatcher] Found %zu MemRefs\n", memrefs.size());
-
-  if (memrefs.size() == 2 && memref_elems[0] == VX_DTYPE_F32 &&
-      memref_elems[1] == VX_DTYPE_F32) {
-    // Affine scalar math pattern: c[i] = a[i] * alpha + beta
-    std::vector<float> scalars;
-    for (int64_t i = 0; i < num_args; i++) {
-      if (VX_ABI_KIND(arg_tags[i]) == VX_ABI_KIND_F32) {
-        scalars.push_back(*(float *)device_args[i]);
-      }
-    }
-
-    // The model copies 4 adjacent floats in and 4 out, so it can take only a
-    // rank-1 view of 4 elements with stride 1. The CPU runs any other view.
-    auto is_vector_of_4 = [&](size_t m) {
-      return memref_ranks[m] == 1 && vx_memref_sizes(memrefs[m])[0] == 4 &&
-             vx_memref_strides(memrefs[m], memref_ranks[m])[0] == 1;
-    };
-
-    if (scalars.size() >= 2 && is_vector_of_4(0) && is_vector_of_4(1) &&
-        vx_dispatch_ane_affine(
-            (float *)vx_memref_data(memrefs[0], VX_DTYPE_F32),
-            (float *)vx_memref_data(memrefs[1], VX_DTYPE_F32), scalars[0],
-            scalars[1], 4)) {
-      return 1;
-    }
-  }
-
+  // A CoreML model runs in place of a kernel only when the compiler says what
+  // the kernel computes, as for a matmul. The shapes of its buffers do not say.
   vx_note_cpu_fallback(binary_payload, payload_size, kernel_name);
   int workers = vx_host_worker_count_for(binary_payload, payload_size,
                                          device_args, arg_tags, num_args);
