@@ -1,0 +1,31 @@
+// Demo 2B: A caller with pitch 6 (`6 % 4 != 0`) fails at compile time.
+//
+// Run:
+//   source config.local && ./target/debug/vxc docs/presentations/llvm-social-bangalore-demos/demo2_pitch_bad_caller.vx --host default --machine fleet/h100-sxm.vx
+//
+// Expected compile-time error:
+//   Error[E8006]: this call to 'write_rows_aligned' may not meet its precondition `n % 4 == 0`
+
+pub fn write_rows_aligned(
+out : &mut Tensor<bf16, [?, ?n], Memory::HBM>,
+blocks : i32
+) -> void
+requires n % 4 == 0
+{
+  spawn on(Topology::Device) {
+    for b in 0..blocks across blocks {
+      for r in 0..4 across lanes(32) {
+        let row = b * 4 + r;
+        out[row][0] = 1.0 as bf16;
+      }
+    }
+  }
+  return;
+}
+
+fn main() -> i32 {
+  // Bug: pitch is 6, so `n % 4 == 0` is false.
+  let mut bad_out = transfer(Tensor<bf16, [8, 6]>::fill(0.0 as bf16), Memory::HBM);
+  write_rows_aligned(&mut bad_out, 2);
+  return 0;
+}

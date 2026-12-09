@@ -31,6 +31,8 @@ mod integration_test {
     mod compile_time_of_vec_calls;
     mod comptime_twins;
     mod cross_call_capacity_test;
+    mod cuda_dispatch_cache_test;
+    mod deep_programs_compile;
     mod device_image_test;
     mod device_pool_test;
     mod differential_pairs_hold;
@@ -55,6 +57,7 @@ mod integration_test {
     mod missing_solver_test;
     mod mlir_diagnostic_test;
     mod module_api_test;
+    mod narrow_numbers_pass_to_c_functions;
     // It builds the Mac dispatcher, which needs CoreML.
     #[cfg(target_os = "macos")]
     mod npu_affine_views_test;
