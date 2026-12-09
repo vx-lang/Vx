@@ -110,6 +110,8 @@ using namespace mlir::vx;
 // The Metal Shading Language of a `gpu.module`'s kernels, for the Apple GPU
 // (src/dialect/MetalImage.cpp). Empty with `error` set on failure.
 std::string mslImageOf(gpu::GPUModuleOp gpuModule, std::string &error);
+llvm::StringMap<std::string> mslImagesOf(gpu::GPUModuleOp gpuModule,
+                                         std::string &error);
 
 namespace mlir::vx {
 // `x`, a float scalar, as an f32 (src/dialect/NarrowFloats.cpp).
@@ -619,33 +621,33 @@ static StringRef libmSymbolBehind(StringRef callee, ModuleOp module) {
 // means the generated wrapper can be called whatever it likes.
 //
 // Bounded, so a recursive wrapper cannot spin here.
-static StringRef mathOpBehind(StringRef callee, ModuleOp module) {
+static Operation *mathOpBehind(StringRef callee, ModuleOp module) {
   StringRef name = callee;
   for (int depth = 0; depth < 4; ++depth) {
     auto fn = module.lookupSymbol<func::FuncOp>(name);
     if (!fn || fn.isExternal())
-      return StringRef();
+      return nullptr;
     Region &body = fn.getBody();
     if (!body.hasOneBlock())
-      return StringRef();
+      return nullptr;
     Block &blk = body.front();
     auto ops = blk.without_terminator();
     if (!llvm::hasSingleElement(ops))
-      return StringRef();
+      return nullptr;
     Operation *inner = &*ops.begin();
     auto ret = dyn_cast<func::ReturnOp>(blk.getTerminator());
     if (!ret || ret->getOperands() != inner->getResults())
-      return StringRef();
+      return nullptr;
     if (inner->getOperands() != ValueRange(blk.getArguments()))
-      return StringRef();
+      return nullptr;
     if (auto innerCall = dyn_cast<func::CallOp>(inner)) {
       name = innerCall.getCallee();
       continue;
     }
-    StringRef opName = inner->getName().getStringRef();
-    return opName.starts_with("math.") ? opName : StringRef();
+    return inner->getName().getStringRef().starts_with("math.") ? inner
+                                                                : nullptr;
   }
-  return StringRef();
+  return nullptr;
 }
 
 // Rewrite host libm calls in an outlined kernel to `math` ops.
@@ -656,8 +658,14 @@ static void useDeviceMathIn(Region &kernel, ModuleOp module,
   for (func::CallOp call : calls) {
     StringRef libm = libmSymbolBehind(call.getCallee(), module);
     StringRef mathName = libm.empty() ? StringRef() : mathOpForLibm(libm);
-    if (mathName.empty())
-      mathName = mathOpBehind(call.getCallee(), module);
+    // The op behind a wrapper keeps its attributes, such as the `afn` flag of
+    // `fast_tanh`.
+    Operation *behind = nullptr;
+    if (mathName.empty()) {
+      behind = mathOpBehind(call.getCallee(), module);
+      if (behind)
+        mathName = behind->getName().getStringRef();
+    }
     if (mathName.empty())
       continue;
     OpBuilder::InsertionGuard guard(rewriter);
@@ -665,6 +673,8 @@ static void useDeviceMathIn(Region &kernel, ModuleOp module,
     OperationState state(call.getLoc(), mathName);
     state.addOperands(call.getOperands());
     state.addTypes(call.getResultTypes());
+    if (behind)
+      state.addAttributes(behind->getAttrs());
     Operation *mathOp = rewriter.create(state);
     rewriter.replaceOp(call, mathOp->getResults());
   }
@@ -11072,6 +11082,104 @@ struct LookupOrZeroOpLowering : public OpRewritePattern<vx::LookupOrZeroOp> {
   }
 };
 
+/// `vx.rsqrt_estimate` as the estimate instruction of the target:
+///
+/// - x86-64 with AVX-512: `vrsqrt14ps` or `vrsqrt14pd`, with a relative error
+///   below 2^-14. A vector of 128 or 256 bits also needs AVX512VL.
+/// - other x86-64: `rsqrtps` for 4 `f32` lanes, and for 8 with AVX, with a
+///   relative error below 1.5 * 2^-12.
+/// - AArch64: `frsqrte` and one step of `frsqrts` for a vector of 128 bits.
+///   `frsqrts(a, b)` is `(3 - a * b) / 2`, so `y * frsqrts(x * y, y)` is one
+///   step of Newton's method, and the relative error is below 2^-12.
+///
+/// Any other target or vector gets `1 / sqrt(x)`, which has no error.
+///
+/// The module attribute `vx.cpu_features`, a list of feature names, gives the
+/// features of an x86-64 target. Without it, they are the features of the
+/// machine that runs the compiler, because `llc` gets `-mcpu=native`.
+struct RsqrtEstimateOpLowering : public OpRewritePattern<vx::RsqrtEstimateOp> {
+  using OpRewritePattern<vx::RsqrtEstimateOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(vx::RsqrtEstimateOp op,
+                                PatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    Value x = op.getX();
+    auto type = cast<VectorType>(op.getType());
+    Type element = type.getElementType();
+    bool f32 = element.isF32();
+    int64_t lanes = type.getNumElements();
+    int64_t bits = lanes * (f32 ? 32 : 64);
+    auto module = op->getParentOfType<ModuleOp>();
+    auto call = [&](const Twine &name, ValueRange args) -> Value {
+      return LLVM::CallIntrinsicOp::create(rewriter, loc, type,
+                                           rewriter.getStringAttr(name), args)
+          .getResult(0);
+    };
+
+    llvm::Triple target = targetOf(module);
+    if (target.getArch() == llvm::Triple::x86_64) {
+      auto has = [&](StringRef feature) { return cpuHas(module, feature); };
+      if ((bits == 512 && has("avx512f")) ||
+          ((bits == 128 || bits == 256) && has("avx512f") && has("avx512vl"))) {
+        // The other two operands are the lanes to keep and a mask: all ones
+        // keeps none of them.
+        Type maskType = rewriter.getIntegerType(lanes > 8 ? 16 : 8);
+        Value all = LLVM::ConstantOp::create(
+            rewriter, loc, maskType, rewriter.getIntegerAttr(maskType, -1));
+        rewriter.replaceOp(op, call(Twine("llvm.x86.avx512.rsqrt14.") +
+                                        (f32 ? "ps." : "pd.") + Twine(bits),
+                                    {x, x, all}));
+        return success();
+      }
+      if (f32 && bits == 128) {
+        rewriter.replaceOp(op, call("llvm.x86.sse.rsqrt.ps", {x}));
+        return success();
+      }
+      if (f32 && bits == 256 && has("avx")) {
+        rewriter.replaceOp(op, call("llvm.x86.avx.rsqrt.ps.256", {x}));
+        return success();
+      }
+    }
+    if (target.getArch() == llvm::Triple::aarch64 && bits == 128) {
+      StringRef suffix = f32 ? "v4f32" : "v2f64";
+      Value y = call(Twine("llvm.aarch64.neon.frsqrte.") + suffix, {x});
+      Value xy = LLVM::FMulOp::create(rewriter, loc, x, y);
+      Value step = call(Twine("llvm.aarch64.neon.frsqrts.") + suffix, {xy, y});
+      rewriter.replaceOpWithNewOp<LLVM::FMulOp>(op, y, step);
+      return success();
+    }
+    Value one = LLVM::ConstantOp::create(
+        rewriter, loc, type,
+        DenseElementsAttr::get(type, rewriter.getFloatAttr(element, 1.0)));
+    Value root = LLVM::SqrtOp::create(rewriter, loc, x);
+    rewriter.replaceOpWithNewOp<LLVM::FDivOp>(op, one, root);
+    return success();
+  }
+
+  /// The triple of the module, or else the machine that runs the compiler.
+  static llvm::Triple targetOf(ModuleOp module) {
+    if (auto name = module ? module->getAttrOfType<StringAttr>(
+                                 LLVM::LLVMDialect::getTargetTripleAttrName())
+                           : nullptr)
+      return llvm::Triple(name.getValue());
+    return llvm::Triple(llvm::sys::getProcessTriple());
+  }
+
+  static bool cpuHas(ModuleOp module, StringRef feature) {
+    if (auto list = module ? module->getAttrOfType<ArrayAttr>("vx.cpu_features")
+                           : nullptr)
+      return llvm::any_of(list, [&](Attribute a) {
+        auto name = dyn_cast<StringAttr>(a);
+        return name && name.getValue() == feature;
+      });
+    if (llvm::Triple(llvm::sys::getProcessTriple()).getArch() !=
+        llvm::Triple::x86_64)
+      return false;
+    static const llvm::StringMap<bool> host = llvm::sys::getHostCPUFeatures();
+    return host.lookup(feature);
+  }
+};
+
 //===----------------------------------------------------------------------===//
 // The two expansions of each lane op (`LaneOpInterface`)
 //===----------------------------------------------------------------------===//
@@ -11830,15 +11938,13 @@ static void moveDisjointConstantsOut(llvm::Module &module) {
   }
 }
 
-static DeviceImage deviceImageOf(gpu::GPUModuleOp gpuModule,
-                                 std::string &error) {
+/// Lowers a copy of `gpuModule` to the NVVM dialect, up to the step before
+/// `gpu-module-to-binary`. `waiting` gets the kernels that wait for the kernels
+/// before them. Returns null on failure, with `error` naming the stage.
+static OwningOpRef<ModuleOp> lowerGpuModuleToNvvm(gpu::GPUModuleOp gpuModule,
+                                                  llvm::StringSet<> &waiting,
+                                                  std::string &error) {
   MLIRContext *context = gpuModule.getContext();
-
-  uint64_t dynamicAlign = 16;
-  gpuModule.walk([&](gpu::GPUFuncOp f) {
-    if (auto a = f->getAttrOfType<IntegerAttr>("vx.dynamic_shared_align"))
-      dynamicAlign = std::max<uint64_t>(dynamicAlign, a.getInt());
-  });
   OwningOpRef<ModuleOp> device = deviceModuleCopy(gpuModule);
 
   // A PTX name holds only letters, digits and `_`. A callee such as
@@ -11876,7 +11982,6 @@ static DeviceImage deviceImageOf(gpu::GPUModuleOp gpuModule,
 
   GpuNVVMAttachTargetOptions attach;
   attach.chip = deviceChip(gpuModule);
-  llvm::StringSet<> waiting;
   if (gridDependenciesRequested() && chipNumber(attach.chip) >= 90)
     waiting = waitForEarlierKernels(*device);
   attach.features = ptxFeatureFor(attach.chip);
@@ -11942,6 +12047,31 @@ static DeviceImage deviceImageOf(gpu::GPUModuleOp gpuModule,
     }
   }
 
+  // `fast_tanh` is a `math.tanh` with the fast-math flag `afn`, which allows an
+  // approximate result. A `math.tanh` without `afn`, such as one a program
+  // writes in an `mlir!` block, stays exact. On `sm_75` and newer, an `f32`
+  // one with `afn` becomes the single instruction `tanh.approx.f32`, which
+  // NVPTX selects for `llvm.tanh` with `afn`. An older chip has no such
+  // instruction, so it keeps libdevice's `__nv_tanhf`. NVPTX cannot select
+  // `llvm.tanh` without `afn` or for a type other than `f32`.
+  if (chipNumber(attach.chip) >= 75) {
+    SmallVector<math::TanhOp> tanhs;
+    device->walk([&](math::TanhOp op) {
+      if (op.getOperand().getType().isF32() &&
+          arith::bitEnumContainsAll(op.getFastmath(),
+                                    arith::FastMathFlags::afn))
+        tanhs.push_back(op);
+    });
+    for (math::TanhOp op : tanhs) {
+      OpBuilder b(op);
+      Value approx = b.create<LLVM::TanhOp>(
+          op.getLoc(), op.getOperand(),
+          LLVM::FastmathFlagsAttr::get(context, LLVM::FastmathFlags::afn));
+      op.getResult().replaceAllUsesWith(approx);
+      op.erase();
+    }
+  }
+
   if (failed(pm.run(*device))) {
     error = "the NVPTX pipeline failed";
     return {};
@@ -11962,19 +12092,37 @@ static DeviceImage deviceImageOf(gpu::GPUModuleOp gpuModule,
   }
   // Dynamic shared memory must be `.extern .shared .b8 name[]` in the PTX. The
   // NVVM conversion makes its global internal, and LLVM then turns it into a
-  // one-byte `.shared` variable of the kernel.
-  // Its alignment is the largest of the tensors in it, so that each one's
-  // offset keeps its own.
+  // one-byte `.shared` variable of the kernel. The caller sets its alignment
+  // (`alignDynamicShared`).
   device->walk([&](LLVM::GlobalOp g) {
-    if (!g.getSymName().starts_with("__dynamic_shmem__"))
-      return;
-    g.setLinkage(LLVM::Linkage::External);
-    if (dynamicAlign > 16)
-      g.setAlignment(dynamicAlign);
+    if (g.getSymName().starts_with("__dynamic_shmem__"))
+      g.setLinkage(LLVM::Linkage::External);
   });
   if (!weakRelaxedAtomics(gpuModule))
     orderRelaxedReads(*device);
   fenceOrderedReadModifyWrites(*device);
+  return device;
+}
+
+/// The alignment of dynamic shared memory for the kernels in `kernels`: the
+/// largest of the tensors in it, so that each one's offset keeps its own.
+static void alignDynamicShared(ModuleOp device,
+                               ArrayRef<gpu::GPUFuncOp> kernels) {
+  uint64_t align = 16;
+  for (gpu::GPUFuncOp f : kernels)
+    if (auto a = f->getAttrOfType<IntegerAttr>("vx.dynamic_shared_align"))
+      align = std::max<uint64_t>(align, a.getInt());
+  if (align <= 16)
+    return;
+  device.walk([&](LLVM::GlobalOp g) {
+    if (g.getSymName().starts_with("__dynamic_shmem__"))
+      g.setAlignment(align);
+  });
+}
+
+/// The PTX of the one `gpu.module` in `device`, which `lowerGpuModuleToNvvm`
+/// made. Returns the empty string on failure, with `error` naming the stage.
+static std::string serializeNvptxModule(ModuleOp device, std::string &error) {
   // What `gpu-module-to-binary` does, with a step of our own on the optimized
   // LLVM IR. "Assembly" stops at PTX text. A cubin or a fatbin would need
   // `ptxas`, which is a toolkit the compile host is not required to have.
@@ -11984,11 +12132,11 @@ static DeviceImage deviceImageOf(gpu::GPUModuleOp gpuModule,
       /*elfSection=*/{}, gpu::CompilationTarget::Assembly,
       [&]() -> SymbolTable * {
         if (!symbols)
-          symbols.emplace(*device);
+          symbols.emplace(device);
         return &*symbols;
       },
       /*initialLlvmIRCallback=*/{}, unrollShortLoops, moveDisjointConstantsOut);
-  if (failed(gpu::transformGpuModulesToBinaries(*device, nullptr, binary))) {
+  if (failed(gpu::transformGpuModulesToBinaries(device, nullptr, binary))) {
     error = "the NVPTX pipeline failed";
     return {};
   }
@@ -11999,7 +12147,7 @@ static DeviceImage deviceImageOf(gpu::GPUModuleOp gpuModule,
   // one-image-per-module assumption needs revisiting rather than papering over.
   std::string image;
   unsigned objects = 0;
-  device->walk([&](gpu::BinaryOp bin) {
+  device.walk([&](gpu::BinaryOp bin) {
     for (Attribute attr : bin.getObjects()) {
       auto object = dyn_cast<gpu::ObjectAttr>(attr);
       if (!object)
@@ -12026,7 +12174,148 @@ static DeviceImage deviceImageOf(gpu::GPUModuleOp gpuModule,
     error = "the device image is not text (it contains a NUL)";
     return {};
   }
+  return image;
+}
+
+static SmallVector<gpu::GPUFuncOp> kernelsOf(gpu::GPUModuleOp gpuModule) {
+  return llvm::to_vector(gpuModule.getOps<gpu::GPUFuncOp>());
+}
+
+/// One PTX image that holds every kernel of `gpuModule`, for `--emit-ptx`.
+static DeviceImage deviceImageOf(gpu::GPUModuleOp gpuModule,
+                                 std::string &error) {
+  llvm::StringSet<> waiting;
+  OwningOpRef<ModuleOp> device =
+      lowerGpuModuleToNvvm(gpuModule, waiting, error);
+  if (!device)
+    return {};
+  alignDynamicShared(*device, kernelsOf(gpuModule));
+  std::string image = serializeNvptxModule(*device, error);
+  if (image.empty())
+    return {};
   return DeviceImage{"ptx", std::move(image), {}, std::move(waiting)};
+}
+
+/// A PTX image for each kernel of `gpuModule`, by kernel name. Each image holds
+/// one kernel and only the functions and globals that it uses. A program with
+/// N kernels then carries N small images, not N copies of one large image.
+/// Returns an empty map on failure, with `error` naming the stage.
+static llvm::StringMap<DeviceImage> nvptxImagesOf(gpu::GPUModuleOp gpuModule,
+                                                  std::string &error) {
+  SmallVector<gpu::GPUFuncOp> kernels = kernelsOf(gpuModule);
+  llvm::StringSet<> waiting;
+  OwningOpRef<ModuleOp> device =
+      lowerGpuModuleToNvvm(gpuModule, waiting, error);
+  if (!device)
+    return {};
+  llvm::StringMap<DeviceImage> images;
+  auto ownWaits = [&](StringRef kernel) {
+    llvm::StringSet<> waits;
+    if (waiting.contains(kernel))
+      waits.insert(kernel);
+    return waits;
+  };
+  // One kernel: the whole module is already its own image.
+  if (kernels.size() <= 1) {
+    alignDynamicShared(*device, kernels);
+    std::string image = serializeNvptxModule(*device, error);
+    if (image.empty())
+      return {};
+    for (gpu::GPUFuncOp k : kernels)
+      images[k.getName()] =
+          DeviceImage{"ptx", image, {}, ownWaits(k.getName())};
+    return images;
+  }
+
+  auto lowered = cast<gpu::GPUModuleOp>(device->getBody()->front());
+  SymbolTable symbols(lowered);
+  // libdevice's functions arrive as declarations, and the serializer links
+  // libdevice only to define them. A kernel that calls none of them skips
+  // that link.
+  auto needsLink = [](Operation *op) {
+    auto f = dyn_cast<LLVM::LLVMFuncOp>(op);
+    return f && f.isExternal() && !f.getSymName().starts_with("llvm.") &&
+           f.getSymName() != "vprintf";
+  };
+  // Walk every kernel before serializing any image, so that a refusal
+  // costs no serializer work.
+  SmallVector<llvm::SmallPtrSet<Operation *, 16>> keptOf;
+  // A mutable global outside shared memory lives once per device image. Two
+  // kernels in two images would each write their own copy, so they cannot
+  // share one.
+  llvm::DenseMap<Operation *, StringRef> mutableGlobalUser;
+  for (gpu::GPUFuncOp kernel : kernels) {
+    Operation *root = symbols.lookup(kernel.getName());
+    if (!root) {
+      error = "the NVPTX pipeline lost the kernel " + kernel.getName().str();
+      return {};
+    }
+    // The kernel and every symbol that it uses, directly or through another.
+    llvm::SmallPtrSet<Operation *, 16> &kept = keptOf.emplace_back();
+    kept.insert(root);
+    SmallVector<Operation *> work{root};
+    while (!work.empty()) {
+      Operation *op = work.pop_back_val();
+      std::optional<SymbolTable::UseRange> uses =
+          SymbolTable::getSymbolUses(op);
+      if (!uses) {
+        error = "cannot split device images: cannot walk symbol uses of " +
+                op->getName().getStringRef().str();
+        return {};
+      }
+      for (const SymbolTable::SymbolUse &use : *uses) {
+        Operation *used =
+            symbols.lookup(use.getSymbolRef().getRootReference().getValue());
+        if (used && kept.insert(used).second)
+          work.push_back(used);
+      }
+    }
+    for (auto g : lowered.getOps<LLVM::GlobalOp>()) {
+      if (g.getConstant() || g.getAddrSpace() == 3 || !kept.contains(g))
+        continue;
+      auto [it, first] = mutableGlobalUser.try_emplace(g, kernel.getName());
+      if (!first) {
+        error = "cannot split device images: the kernels " + it->second.str() +
+                " and " + kernel.getName().str() +
+                " share the mutable global " + g.getSymName().str();
+        return {};
+      }
+    }
+  }
+
+  for (auto [kernel, kept] : llvm::zip_equal(kernels, keptOf)) {
+    OwningOpRef<ModuleOp> own = ModuleOp::create(lowered.getLoc());
+    auto ownModule = cast<gpu::GPUModuleOp>(lowered->cloneWithoutRegions());
+    own->getBody()->push_back(ownModule);
+    ownModule.getBodyRegion().emplaceBlock();
+    ArrayAttr linked = ownModule.getTargetsAttr();
+    if (linked && llvm::none_of(kept, needsLink)) {
+      SmallVector<Attribute> targets;
+      for (Attribute a : linked) {
+        auto t = dyn_cast<NVVM::NVVMTargetAttr>(a);
+        targets.push_back(t ? NVVM::NVVMTargetAttr::get(
+                                  t.getContext(), t.getO(), t.getTriple(),
+                                  t.getChip(), t.getFeatures(), t.getFlags(),
+                                  nullptr, t.getVerifyTarget())
+                            : a);
+      }
+      ownModule.setTargetsAttr(ArrayAttr::get(ownModule.getContext(), targets));
+    }
+    // In the order of the lowered module, so that each compile gives the same
+    // bytes.
+    OpBuilder b = OpBuilder::atBlockEnd(ownModule.getBody());
+    for (Operation &op : lowered.getBody()->getOperations())
+      if (kept.contains(&op) || !isa<SymbolOpInterface>(op))
+        b.clone(op);
+    alignDynamicShared(*own, {kernel});
+
+    std::string image = serializeNvptxModule(*own, error);
+    if (image.empty())
+      return {};
+    images[kernel.getName()] =
+        DeviceImage{"ptx", std::move(image), {}, ownWaits(kernel.getName())};
+  }
+  return images;
 }
 
 /// The SPIR-V target, registered once per process.
@@ -13910,29 +14199,40 @@ struct ConvertVxToLLVMPass
         }
         exported = std::move(*kernels);
       }
+      // `--emit-ptx` and `--emit-msl` write one image with every kernel in
+      // it. Otherwise each kernel gets an image of its own, with only the code
+      // that it uses: each payload carries its image, and one shared image
+      // would make a program of N kernels carry N copies of all N.
       std::string error;
       SmallVector<SpirvKernelRefusal> refused;
       DeviceImage image;
-      llvm::StringMap<DeviceImage> spirvImages;
+      llvm::StringMap<DeviceImage> ownImages;
       switch (*pipeline) {
       case DevicePipeline::Nvptx:
-        image = deviceImageOf(m, error);
+        if (exportingText)
+          image = deviceImageOf(m, error);
+        else
+          ownImages = nvptxImagesOf(m, error);
         break;
       case DevicePipeline::Metal:
         expandBf16Conversions(m);
-        image = DeviceImage{"msl", mslImageOf(m, error)};
+        if (exportingText)
+          image = DeviceImage{"msl", mslImageOf(m, error)};
+        else
+          for (auto &msl : mslImagesOf(m, error))
+            ownImages[msl.getKey()] =
+                DeviceImage{"msl", std::move(msl.getValue())};
         break;
       case DevicePipeline::Spirv:
         expandBf16Conversions(m);
-        spirvImages = spirvImagesOf(m, refused);
-        // Each kernel has an image of its own. This one says that there is an
-        // image at all.
-        if (!spirvImages.empty())
-          image = spirvImages.begin()->second;
+        ownImages = spirvImagesOf(m, refused);
         break;
       case DevicePipeline::None:
         llvm_unreachable("the pipeline was checked to be present above");
       }
+      // This one says that there is an image at all.
+      if (!ownImages.empty())
+        image = ownImages.begin()->second;
       // An NVPTX or Apple GPU refusal is fatal, and so is one that
       // `--emit-ptx` or `--emit-msl` asked for. The program placed a kernel
       // on that device, and carrying on produces a program that compiles,
@@ -14003,9 +14303,8 @@ struct ConvertVxToLLVMPass
         signalPassFailure();
         return;
       }
-      // Each kernel in the image maps to the same image, and the kernel name
-      // -- already the payload blob's first field -- is what selects the
-      // entry. A SPIR-V kernel has an image of its own.
+      // The kernel name -- already the payload blob's first field -- is what
+      // selects the entry in the image.
       m.walk([&](gpu::GPUFuncOp f) {
         if (!inImage(f)) {
           if (vx::KernelOp kernel = kernelsByName.lookup(f.getName()))
@@ -14013,9 +14312,8 @@ struct ConvertVxToLLVMPass
                                  << ". It will run on the host instead.";
           return;
         }
-        deviceImages[f.getName()] = *pipeline == DevicePipeline::Spirv
-                                        ? spirvImages.lookup(f.getName())
-                                        : image;
+        deviceImages[f.getName()] =
+            exportingText ? image : ownImages.lookup(f.getName());
         if (auto bytes = f->getAttrOfType<IntegerAttr>("vx.dynamic_shared"))
           dynamicShared[f.getName()] = bytes.getInt();
       });
@@ -14075,6 +14373,27 @@ struct ConvertVxToLLVMPass
       // too, so that an unused helper neither keeps its GPU ops nor makes a
       // helper that it calls look like host code. `main` and a `pub fn` do
       // not count: code outside the module can call them on the CPU.
+      //
+      // The users of each function come from one walk of the module body.
+      // `getSymbolUses(f, module)` walks that same region for one function,
+      // so a call for each function in each round takes quadratic time.
+      // `getSymbolUses(module)` finds nothing: it does not walk into the
+      // module, because a module is a symbol table. When `uses` is missing,
+      // an op that may be an unknown symbol table can hide uses, so no
+      // function counts.
+      std::optional<SymbolTable::UseRange> uses =
+          SymbolTable::getSymbolUses(&module.getBodyRegion());
+      llvm::DenseMap<StringAttr, SmallVector<Operation *, 4>> usersByName;
+      if (uses)
+        for (const SymbolTable::SymbolUse &use : *uses)
+          usersByName[use.getSymbolRef().getRootReference()].push_back(
+              use.getUser());
+      auto usersOf = [&](Operation *f) -> ArrayRef<Operation *> {
+        auto it = usersByName.find(SymbolTable::getSymbolName(f));
+        if (it == usersByName.end())
+          return {};
+        return it->second;
+      };
       llvm::SmallPtrSet<Operation *, 8> kernelOnly;
       for (func::FuncOp f : module.getOps<func::FuncOp>())
         if (!f.isExternal() && f.getSymName() != "main" &&
@@ -14084,17 +14403,14 @@ struct ConvertVxToLLVMPass
         changed = false;
         for (Operation *f :
              SmallVector<Operation *>(kernelOnly.begin(), kernelOnly.end())) {
-          auto uses = SymbolTable::getSymbolUses(f, module);
           bool onlyKernels = uses.has_value();
-          if (uses)
-            for (const SymbolTable::SymbolUse &use : *uses) {
-              Operation *user = use.getUser();
-              if (user->getParentOfType<vx::KernelOp>())
-                continue;
-              auto caller = user->getParentOfType<func::FuncOp>();
-              if (!caller || !kernelOnly.contains(caller))
-                onlyKernels = false;
-            }
+          for (Operation *user : usersOf(f)) {
+            if (user->getParentOfType<vx::KernelOp>())
+              continue;
+            auto caller = user->getParentOfType<func::FuncOp>();
+            if (!caller || !kernelOnly.contains(caller))
+              onlyKernels = false;
+          }
           if (!onlyKernels) {
             kernelOnly.erase(f);
             changed = true;
@@ -14114,13 +14430,12 @@ struct ConvertVxToLLVMPass
         changed = false;
         for (Operation *f :
              SmallVector<Operation *>(gpuOnly.begin(), gpuOnly.end()))
-          if (auto uses = SymbolTable::getSymbolUses(f, module))
-            for (const SymbolTable::SymbolUse &use : *uses) {
-              auto caller = use.getUser()->getParentOfType<func::FuncOp>();
-              if (caller && kernelOnly.contains(caller) &&
-                  gpuOnly.insert(caller).second)
-                changed = true;
-            }
+          for (Operation *user : usersOf(f)) {
+            auto caller = user->getParentOfType<func::FuncOp>();
+            if (caller && kernelOnly.contains(caller) &&
+                gpuOnly.insert(caller).second)
+              changed = true;
+          }
       }
       MLIRContext *ctx = &getContext();
       auto ptrTy = LLVM::LLVMPointerType::get(ctx);
@@ -14304,6 +14619,7 @@ struct ConvertVxToLLVMPass
     target.addIllegalOp<vx::BarrierOp>();
     target.addIllegalOp<vx::SubgroupScheduleBarrierOp>();
     target.addIllegalOp<vx::LookupOrZeroOp>();
+    target.addIllegalOp<vx::RsqrtEstimateOp>();
 
     LLVMTypeConverter typeConverter(&getContext());
     RewritePatternSet patterns(&getContext());
@@ -14317,6 +14633,7 @@ struct ConvertVxToLLVMPass
     patterns.add<BarrierOpLowering>(&getContext());
     patterns.add<SubgroupScheduleBarrierOpLowering>(&getContext());
     patterns.add<LookupOrZeroOpLowering>(&getContext());
+    patterns.add<RsqrtEstimateOpLowering>(&getContext());
     patterns.add<LaneOpLowering>(&getContext());
 
     adoptDeclaredRuntimeFns(getOperation());
@@ -15083,6 +15400,108 @@ struct CheckIntegerDivisionPass
             loc, ok,
             isRem ? "attempt to calculate the remainder with overflow"
                   : "attempt to divide with overflow");
+      }
+    }
+  }
+};
+
+// A `linalg.matmul` takes the size of each of its loops from one matrix, and
+// uses it to index the others. So `a @ b` and `matmul_into` with sizes that do
+// not match read or wrote past the end of a matrix. The type checker and the
+// MLIR verifier compare the sizes that are numbers. This pass compares the
+// others, the `?` sizes, before the op, and a difference stops the program.
+//
+// The pass runs after a placed region became a `vx.kernel`, so the kernel keeps
+// its "matmul" label. The device libraries refuse a product with sizes that
+// differ, and the CPU copy of the kernel then runs the check. A kernel gets a
+// `cf.assert`, which a device can run, and its message does not give the sizes.
+struct CheckTensorSizesPass
+    : public PassWrapper<CheckTensorSizesPass, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(CheckTensorSizesPass)
+
+  llvm::StringRef getArgument() const override {
+    return "vx-check-tensor-sizes";
+  }
+
+  llvm::StringRef getDescription() const override {
+    return "Traps when the sizes of a matrix product do not match";
+  }
+
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<cf::ControlFlowDialect, arith::ArithDialect,
+                    memref::MemRefDialect, vx::VxDialect>();
+  }
+
+  // One dimension of one operand.
+  struct Size {
+    OpOperand *operand = nullptr;
+    int64_t dim = 0;
+
+    int64_t known() const {
+      return cast<MemRefType>(operand->get().getType()).getDimSize(dim);
+    }
+  };
+
+  // Whether both values read the same dimension of the same tensor. A result
+  // tensor gets its sizes from an operand, so it needs no check.
+  static bool sameValue(Value a, Value b) {
+    if (a == b)
+      return true;
+    auto x = a.getDefiningOp<memref::DimOp>();
+    auto y = b.getDefiningOp<memref::DimOp>();
+    return x && y && x.getSource() == y.getSource() && x.getConstantIndex() &&
+           x.getConstantIndex() == y.getConstantIndex();
+  }
+
+  static void check(linalg::LinalgOp op, Size first, Size second) {
+    if (!ShapedType::isDynamic(first.known()) &&
+        !ShapedType::isDynamic(second.known()))
+      return;
+    OpBuilder b(op);
+    Location loc = op.getLoc();
+    Value x =
+        b.createOrFold<memref::DimOp>(loc, first.operand->get(), first.dim);
+    Value y =
+        b.createOrFold<memref::DimOp>(loc, second.operand->get(), second.dim);
+    if (sameValue(x, y))
+      return;
+    const char *message =
+        op.isDpsInput(first.operand) && op.isDpsInput(second.operand)
+            ? "the inner sizes of a matrix product differ"
+            : "the sizes of two tensors differ";
+    if (op->getParentOfType<vx::KernelOp>()) {
+      Value ok = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, x, y);
+      b.create<cf::AssertOp>(loc, ok, message);
+      return;
+    }
+    b.create<vx::CheckSameSizeOp>(loc, x, y, message);
+  }
+
+  void runOnOperation() override {
+    SmallVector<linalg::LinalgOp> ops;
+    getOperation().walk([&](linalg::LinalgOp op) {
+      if (isa<linalg::MatmulOp>(op) && op.hasPureBufferSemantics() &&
+          op->getParentOfType<gpu::GPUModuleOp>() == nullptr)
+        ops.push_back(op);
+    });
+    for (linalg::LinalgOp op : ops) {
+      // The first operand dimension that each loop indexes.
+      SmallVector<Size> firstOfLoop(op.getNumLoops());
+      for (OpOperand &operand : op->getOpOperands()) {
+        if (!isa<MemRefType>(operand.get().getType()))
+          continue;
+        AffineMap map = op.getMatchingIndexingMap(&operand);
+        for (auto [dim, index] : llvm::enumerate(map.getResults())) {
+          auto loop = dyn_cast<AffineDimExpr>(index);
+          if (!loop)
+            continue;
+          Size size{&operand, static_cast<int64_t>(dim)};
+          Size &first = firstOfLoop[loop.getPosition()];
+          if (first.operand)
+            check(op, first, size);
+          else
+            first = size;
+        }
       }
     }
   }
@@ -15858,6 +16277,10 @@ struct LibcExternsToLLVMPass
 // `cf.assert` in a `gpu.module` is left for `convert-gpu-to-nvvm`, which makes
 // it `__assertfail`. The message goes through libc's `write`, so an object that
 // `--action emit-obj` builds needs no Vx runtime library for it.
+//
+// A `vx.check_same_size` becomes a message with both sizes, through libc's
+// `dprintf`. In a program that has a `dprintf` of its own, it becomes a
+// `cf.assert`, and the message does not give the sizes.
 struct LowerHostAssertsPass
     : public PassWrapper<LowerHostAssertsPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(LowerHostAssertsPass)
@@ -15871,7 +16294,8 @@ struct LowerHostAssertsPass
   }
 
   void getDependentDialects(DialectRegistry &registry) const override {
-    registry.insert<LLVM::LLVMDialect, cf::ControlFlowDialect>();
+    registry.insert<LLVM::LLVMDialect, cf::ControlFlowDialect,
+                    arith::ArithDialect>();
   }
 
   void runOnOperation() override {
@@ -15881,7 +16305,9 @@ struct LowerHostAssertsPass
       if (!op->getParentOfType<gpu::GPUModuleOp>())
         asserts.push_back(op);
     });
-    if (asserts.empty()) {
+    SmallVector<vx::CheckSameSizeOp> sizeChecks;
+    module.walk([&](vx::CheckSameSizeOp op) { sizeChecks.push_back(op); });
+    if (asserts.empty() && sizeChecks.empty()) {
       markAllAnalysesPreserved();
       return;
     }
@@ -15905,7 +16331,50 @@ struct LowerHostAssertsPass
         !namedAbort || (declaredAbort && declaredAbort.isExternal() &&
                         declaredAbort.getFunctionType() ==
                             LLVM::LLVMFunctionType::get(none, {}));
+    auto stop = [&](OpBuilder &b, Location loc) {
+      if (libcAbort) {
+        auto abortFn = LLVM::lookupOrCreateFn(b, module, "abort", {}, none);
+        assert(succeeded(abortFn) && "C's abort has one declaration");
+        LLVM::CallOp::create(b, loc, *abortFn, ValueRange{});
+      } else {
+        LLVM::Trap::create(b, loc);
+      }
+      LLVM::UnreachableOp::create(b, loc);
+    };
     unsigned count = 0;
+    const bool ownDprintf = module.lookupSymbol("dprintf") != nullptr;
+    for (vx::CheckSameSizeOp op : sizeChecks) {
+      Location loc = op.getLoc();
+      OpBuilder b(op);
+      Value ok = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::eq,
+                                       op.getFirst(), op.getSecond());
+      if (ownDprintf) {
+        asserts.push_back(cf::AssertOp::create(b, loc, ok, op.getMessage()));
+        op.erase();
+        continue;
+      }
+      Block *before = op->getBlock();
+      Block *after = before->splitBlock(op->getNextNode());
+      Block *fail = b.createBlock(after);
+      std::string format = (op.getMessage() + ": %lld and %lld\n").str();
+      format.push_back('\0');
+      Value text = LLVM::createGlobalString(
+          loc, b, ("__vx_assert_msg_" + llvm::Twine(count++)).str(), format,
+          LLVM::Linkage::Internal);
+      auto print = LLVM::lookupOrCreateFn(b, module, "dprintf", {i32, ptr}, i32,
+                                          /*isVarArg=*/true);
+      assert(succeeded(print) && "dprintf has one declaration");
+      Value stderrFd =
+          LLVM::ConstantOp::create(b, loc, i32, b.getI32IntegerAttr(2));
+      Value first = arith::IndexCastOp::create(b, loc, i64, op.getFirst());
+      Value second = arith::IndexCastOp::create(b, loc, i64, op.getSecond());
+      LLVM::CallOp::create(b, loc, *print,
+                           ValueRange{stderrFd, text, first, second});
+      stop(b, loc);
+      b.setInsertionPointToEnd(before);
+      cf::CondBranchOp::create(b, loc, ok, after, fail);
+      op.erase();
+    }
     for (cf::AssertOp op : asserts) {
       Location loc = op.getLoc();
       Block *before = op->getBlock();
@@ -15936,14 +16405,7 @@ struct LowerHostAssertsPass
           LLVM::CallOp::create(b, loc, *write, ValueRange{text, size});
         }
       }
-      if (libcAbort) {
-        auto abortFn = LLVM::lookupOrCreateFn(b, module, "abort", {}, none);
-        assert(succeeded(abortFn) && "C's abort has one declaration");
-        LLVM::CallOp::create(b, loc, *abortFn, ValueRange{});
-      } else {
-        LLVM::Trap::create(b, loc);
-      }
-      LLVM::UnreachableOp::create(b, loc);
+      stop(b, loc);
       b.setInsertionPointToEnd(before);
       cf::CondBranchOp::create(b, loc, op.getArg(), after, fail);
       op.erase();
@@ -16265,6 +16727,155 @@ struct RecursionInlinerPass
   }
 };
 
+// A loop that computes a variable from its own value, as `s = (s * A + B) % C`,
+// waits for each remainder before it starts the next one. LLVM computes a
+// remainder by a constant as `x - (x * magic >> k) * C`, three multiplications
+// in a row. When `s * A + B` stays below 2^32, the same remainder is the high
+// half of `(s * (A * M) + B * M) * C`, with `M = 2^64 / C + 1` and the first
+// products taken modulo 2^64 (Lemire, Kaser and Kurz, "Faster Remainder by
+// Direct Computation", 2019). That is two multiplications in a row.
+//
+// The pass rewrites an `i32` `arith.remui` by a constant that is not a power
+// of two, when the remainder goes back to a local variable and its dividend is
+// `s * A + B` for a load `s` of the same variable. Each value stored to the
+// variable must be a constant or a remainder by a constant, and the largest
+// one must keep `s * A + B` below 2^32. Only such a chain changes: no
+// vectorizer can vectorize it, and LLVM's own form vectorizes better.
+struct RemainderByMultiplyPass
+    : public PassWrapper<RemainderByMultiplyPass, OperationPass<func::FuncOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(RemainderByMultiplyPass)
+
+  llvm::StringRef getArgument() const override {
+    return "vx-remainder-by-multiply";
+  }
+
+  llvm::StringRef getDescription() const override {
+    return "Computes a remainder by a constant that a loop feeds back to its "
+           "own variable as the high half of a product";
+  }
+
+  // `rem` becomes the high half of `(s * a * m + b * m) * c`.
+  struct Rewrite {
+    arith::RemUIOp rem;
+    Value s;
+    uint64_t a;
+    uint64_t b;
+    uint64_t c;
+  };
+
+  static std::optional<uint64_t> constantOf(Value v) {
+    APInt value;
+    if (!matchPattern(v, m_ConstantInt(&value)) || value.getActiveBits() > 64)
+      return std::nullopt;
+    return value.getZExtValue();
+  }
+
+  // The largest value of `variable`, when only loads and stores use it and
+  // each stored value is a constant or a remainder by a constant.
+  static std::optional<uint64_t> largestValue(memref::AllocaOp variable) {
+    uint64_t largest = 0;
+    for (Operation *user : variable->getUsers()) {
+      if (isa<memref::LoadOp>(user))
+        continue;
+      auto store = dyn_cast<memref::StoreOp>(user);
+      if (!store || store.getMemRef() != variable.getResult())
+        return std::nullopt;
+      Value stored = store.getValueToStore();
+      std::optional<uint64_t> bound;
+      if (auto rem = stored.getDefiningOp<arith::RemUIOp>()) {
+        if (std::optional<uint64_t> c = constantOf(rem.getRhs()); c && *c > 0)
+          bound = *c - 1;
+      } else {
+        bound = constantOf(stored);
+      }
+      if (!bound)
+        return std::nullopt;
+      largest = std::max(largest, *bound);
+    }
+    return largest;
+  }
+
+  // `x` as `s * a + b` for a load `s`, with `a` and `b` constants. The
+  // canonicalizer puts the constant on the right of `+` and `*`.
+  static std::optional<std::tuple<memref::LoadOp, uint64_t, uint64_t>>
+  loadTimesPlus(Value x) {
+    uint64_t a = 1;
+    uint64_t b = 0;
+    if (auto add = x.getDefiningOp<arith::AddIOp>()) {
+      std::optional<uint64_t> k = constantOf(add.getRhs());
+      if (!k)
+        return std::nullopt;
+      b = *k;
+      x = add.getLhs();
+    }
+    if (auto mul = x.getDefiningOp<arith::MulIOp>()) {
+      std::optional<uint64_t> k = constantOf(mul.getRhs());
+      if (!k)
+        return std::nullopt;
+      a = *k;
+      x = mul.getLhs();
+    }
+    auto load = x.getDefiningOp<memref::LoadOp>();
+    if (!load || a == 0)
+      return std::nullopt;
+    return std::make_tuple(load, a, b);
+  }
+
+  void runOnOperation() override {
+    SmallVector<Rewrite> rewrites;
+    getOperation().walk([&](arith::RemUIOp rem) {
+      if (!rem.getType().isInteger(32))
+        return;
+      std::optional<uint64_t> c = constantOf(rem.getRhs());
+      if (!c || *c < 2 || llvm::isPowerOf2_64(*c))
+        return;
+      auto parts = loadTimesPlus(rem.getLhs());
+      if (!parts)
+        return;
+      auto [load, a, b] = *parts;
+      auto variable = load.getMemRef().getDefiningOp<memref::AllocaOp>();
+      if (!variable || variable.getType().getRank() != 0)
+        return;
+      bool storedBack = llvm::any_of(rem->getUsers(), [&](Operation *user) {
+        auto store = dyn_cast<memref::StoreOp>(user);
+        return store && store.getMemRef() == variable.getResult() &&
+               store.getValueToStore() == rem.getResult();
+      });
+      if (!storedBack)
+        return;
+      std::optional<uint64_t> largest = largestValue(variable);
+      if (!largest || b > UINT32_MAX || *largest > (UINT32_MAX - b) / a)
+        return;
+      rewrites.push_back({rem, load.getResult(), a, b, *c});
+    });
+
+    for (Rewrite &r : rewrites) {
+      OpBuilder b(r.rem);
+      Location loc = r.rem.getLoc();
+      Type i64 = b.getI64Type();
+      Type i128 = b.getIntegerType(128);
+      uint64_t m = UINT64_MAX / r.c + 1;
+      Value t =
+          b.create<arith::MulIOp>(loc, b.create<arith::ExtUIOp>(loc, i64, r.s),
+                                  b.create<arith::ConstantIntOp>(
+                                      loc, i64, static_cast<int64_t>(r.a * m)));
+      if (r.b != 0)
+        t = b.create<arith::AddIOp>(
+            loc, t,
+            b.create<arith::ConstantIntOp>(loc, i64,
+                                           static_cast<int64_t>(r.b * m)));
+      Value product = b.create<arith::MulIOp>(
+          loc, b.create<arith::ExtUIOp>(loc, i128, t),
+          b.create<arith::ConstantIntOp>(loc, i128, static_cast<int64_t>(r.c)));
+      Value high = b.create<arith::ShRUIOp>(
+          loc, product, b.create<arith::ConstantIntOp>(loc, i128, 64));
+      Value remainder = b.create<arith::TruncIOp>(loc, r.rem.getType(), high);
+      r.rem.replaceAllUsesWith(remainder);
+      r.rem.erase();
+    }
+  }
+};
+
 } // namespace
 
 namespace mlir {
@@ -16314,6 +16925,9 @@ void registerVxPasses() {
     return std::make_unique<CheckIntegerDivisionPass>();
   });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+    return std::make_unique<CheckTensorSizesPass>();
+  });
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return std::make_unique<CheckTensorIndicesPass>();
   });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
@@ -16346,6 +16960,9 @@ void registerVxPasses() {
   });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return std::make_unique<RecursionInlinerPass>();
+  });
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+    return std::make_unique<RemainderByMultiplyPass>();
   });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return createFlattenSpirvKernelArgsPass();

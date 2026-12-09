@@ -246,6 +246,7 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "optimizations/pass/splits_read_from_gpu_memory.vx",           // needs --machine
         "optimizations/pass/a_kernel_tells_ptxas_its_block_size.vx",   // needs --machine
         "optimizations/pass/book_gpu_exact_and_fast_tanh.vx",          // needs --machine
+        "optimizations/pass/fast_tanh_is_one_instruction_on_sm_75_and_newer.vx", // needs --machine
         "optimizations/pass/a_lane_loop_as_wide_as_its_block_runs_once.vx", // needs --machine
         "optimizations/pass/atomic_orders_and_fence_scopes_in_ptx.vx", // needs --machine
         "optimizations/pass/a_tensor_that_atomics_change_is_not_readonly.vx", // needs --machine
@@ -277,6 +278,8 @@ fn flat_path_coverage_of_the_backend_corpus_holds() {
         "optimizations/pass/a_transfer_async_to_a_gpu_copies_in_the_background.vx",
         "optimizations/pass/across_loops_with_auto_schedule_levels_carry_their_level.vx", // needs -f
         "frontend/pass/packages/import_from_a_package.vx", // needs --package
+        "frontend/pass/packages/vx_pqc_field.vx",          // needs --package
+        "frontend/pass/packages/vx_pqc_pack.vx",           // needs --package
         // needs --package traits=..
         "frontend/pass/packages/a_package_that_gets_a_default_method_with_unsafe_has_no_trusted_code.vx",
         "frontend/pass/jobs_keeps_an_imported_library_flaw_quiet.vx", // needs --std-path

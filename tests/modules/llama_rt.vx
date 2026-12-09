@@ -45,7 +45,7 @@ extern {
   // memory the host cannot read. These calls are hand-written FFI with no
   // declared space behind them, so they pass 0 -- "unknown", checked nowhere.
   pub fn vx_plugin_alloc_and_transfer(bytes : i64, host_ptr : *mut f32,
-  topology_id : i32, space_access : i32) -> *mut f32 in Memory::GPU_HBM;
+    topology_id : i32, space_access : i32) -> *mut f32 in Memory::GPU_HBM;
 
   // The three calls a disaggregated run is made of (#347).
   //
@@ -64,9 +64,9 @@ extern {
   // `free` returns the allocation to the topology that made it, which is why it
   // takes one: freeing on the wrong device is not a leak but an error.
   pub fn vx_plugin_transfer_peer(src_device_ptr : *mut f32 in Memory::GPU_HBM, src_topology_id : i32,
-  dst_topology_id : i32, bytes : i64) -> *mut f32 in Memory::GPU_HBM;
+    dst_topology_id : i32, bytes : i64) -> *mut f32 in Memory::GPU_HBM;
   pub fn vx_plugin_transfer_device_to_host(device_ptr : *mut f32 in Memory::GPU_HBM,
-  host_ptr : *mut f32, bytes : i64, topology_id : i32) -> i32;
+    host_ptr : *mut f32, bytes : i64, topology_id : i32) -> i32;
   pub fn vx_plugin_free(device_ptr : *mut f32 in Memory::GPU_HBM, topology_id : i32) -> void;
   pub fn vx_build_tokenizer(filepath : *const i8, vocab_size : i32) -> *mut i8;
   pub fn vx_decode_token(tokenizer_ptr : *mut i8, prev_token : i32, token : i32)

@@ -879,6 +879,17 @@ pub enum DiagnosticCode {
     E6043,
     /// A register budget (`max_registers`) that is 0 or greater than 255.
     E6044,
+    /// A `where Reachable<A, B>` clause that the compiler cannot check. A side is a bare name that
+    /// is not a topology parameter of the function, a `Topology::X` that is not a parameter and
+    /// not a declared or built-in topology, or `Topology::Current`. Or the clause is on a method,
+    /// and a call of a method does not check it. Write a parameter (`<D : Topology>`) or a
+    /// topology such as `Topology::CPU`, on a function that is not a method.
+    E6045,
+    /// An unsatisfied `where Reachable<A, B>` clause whose two sides are fixed topologies: the
+    /// cost graph has no transfer path from A's default memory to B's. The compiler checks such
+    /// a clause at the declaration, because no call can change its sides. Add a `transfer` edge
+    /// to the topology, or remove the clause.
+    E6046,
 
     // --- Tensor/Math Errors (E7xxx) ---
     /// Matmul dimension mismatch

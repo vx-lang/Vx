@@ -17,7 +17,10 @@ VX_SAT_CNF=f.cnf VX_SAT_LRAT=f.lrat ./target/release/vxc -O2 benchmarks/sat_solv
 The results of 2026-11-29 on an Apple M4 are in
 [results/2026-11-29-m4](results/2026-11-29-m4/README.md).
 [results/2026-12-06-m4-prefetch](results/2026-12-06-m4-prefetch/README.md) times the prefetches
-in `Solver::propagate`.
+in `Solver::propagate`. [results/2026-12-06-m4-lanes](results/2026-12-06-m4-lanes/README.md) tests
+the propagation of several queued literals at once.
+[results/2026-12-07-m4-simplify](results/2026-12-07-m4-simplify/README.md) times the
+simplification of the clauses before the search.
 
 ## Run it
 
@@ -71,6 +74,12 @@ propagated literal or a conflict. After that many steps, the search stops with `
 (`VX_SAT_STEPS`), and 0 means no limit. With a limit, a large file takes a few seconds and still
 gives the same work to each build. Each round takes the builds in another order. Before each run,
 the script waits until the 1-minute load average is below `LOAD_MAX` (default 2).
+
+A change of the search, such as a new step of the solver, can solve a file in one build and not
+in the other. For such a change, set `TIME_LIMIT` to the limit of each run in seconds (default
+600). A run that takes longer gets the answer `timeout`. Then `summary <csv> main seconds`
+compares the wall time of each run. For each set of files, it also gives the files that each
+build solved in each run, and the PAR-2 score.
 
 ## The other solvers
 

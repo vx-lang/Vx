@@ -15,6 +15,7 @@ Run these from the root of the repository:
 source config.local && cargo build --release               # vxc, vx-format and libvx_std_core
 venv/bin/python3 frontends/lean/tests/syntax_check.py       # the printed Vx parses
 venv/bin/python3 frontends/lean/tests/diff_runner.py        # the test runner
+venv/bin/python3 frontends/lean/tests/runtime_runner.py     # the runtime packages
 ```
 
 - Run `lake` in `frontends/lean`. There, elan uses the version that `lean-toolchain` pins. From

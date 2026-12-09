@@ -783,14 +783,9 @@ pub fn build_callee_map(
                 // about the value, not its spelling, the same as for a tensor return.
                 // A payload-free enum is its `i32` discriminant, as in a signature.
                 ret: scalar_of(peel_wrappers(&sig.ret_ty)).or_else(|| {
-                    match peel_wrappers(&sig.ret_ty) {
-                        Type::Enum(n, _) | Type::Struct(n, _)
-                            if registry.enum_variants.contains_key(n.as_ref()) =>
-                        {
-                            Some(ElementType::I32)
-                        }
-                        _ => None,
-                    }
+                    decl_name(peel_wrappers(&sig.ret_ty))
+                        .filter(|name| registry.enum_variants.contains_key(*name))
+                        .map(|_| ElementType::I32)
                 }),
                 ret_agg: resolve_agg_gid(
                     &sig.ret_ty,
@@ -1525,14 +1520,20 @@ impl EmitCtx {
     }
 }
 
+/// The name of the declaration of a struct or an enum type: `Marker` for `Marker` and for
+/// `Marker<i32>`. The resolver may spell an enum as `Type::Enum` or `Type::Struct`.
+fn decl_name(ty: &Type) -> Option<&str> {
+    match ty {
+        Type::Enum(name, _) | Type::Struct(name, _) => Some(name.as_ref()),
+        Type::GenericInstance(base, _) => decl_name(base),
+        _ => None,
+    }
+}
+
 /// The MLIR scalar type of a payload-free enum (a bare `i32` discriminant), if `ty` names one in
-/// `ctx.enums`. The resolver may spell an enum as `Type::Enum` or `Type::Struct`, so match on the
-/// name. `None` for anything else.
+/// `ctx.enums`, with or without type arguments. `None` for anything else.
 fn enum_scalar(ty: &Type, ctx: &EmitCtx) -> Option<ScalarTy> {
-    let name = match ty {
-        Type::Enum(name, _) | Type::Struct(name, _) => name.as_ref(),
-        _ => return None,
-    };
+    let name = decl_name(ty)?;
     if ctx.enums.contains(name) {
         Some(ScalarTy::Int(32))
     } else {
@@ -2054,12 +2055,26 @@ pub fn emit_module_mlir(
         if defined.contains(name.as_str()) || !declared.insert(name.as_str()) {
             continue;
         }
-        let ret_sig = match &call_sig.ret {
-            Some(ret) => format!(" -> {ret}"),
-            None => String::new(),
+        let sig = registry.fn_sigs.get(name.as_str());
+        // A narrow number goes to and from C widened, as `c_widening` says.
+        let c_sig = sig.filter(|sig| sig.is_extern(name));
+        assert!(
+            c_sig.is_none_or(|s| s.params.len() == call_sig.params.len()),
+            "each parameter of extern '{name}' is one MLIR parameter"
+        );
+        let widen = |t: Option<&Type>| t.and_then(crate::codegen::generator::c_widening);
+        let params: Vec<String> = (call_sig.params.iter().enumerate())
+            .map(|(i, p)| match widen(c_sig.and_then(|s| s.params.get(i))) {
+                Some(mark) => format!("{p} {{{mark}}}"),
+                None => p.to_string(),
+            })
+            .collect();
+        let ret_sig = match (&call_sig.ret, widen(c_sig.map(|s| &s.ret_ty))) {
+            (Some(ret), Some(mark)) => format!(" -> ({ret} {{{mark}}})"),
+            (Some(ret), None) => format!(" -> {ret}"),
+            (None, _) => String::new(),
         };
         // `vx.c_abi`: `vx-c-abi` passes the struct arguments and results of an `extern` as C does.
-        let sig = registry.fn_sigs.get(name.as_str());
         let device = sig.is_some_and(|sig| {
             crate::codegen::generator::gets_device_pointer(sig.params.iter().map(peel_wrappers))
         });
@@ -2073,7 +2088,7 @@ pub fn emit_module_mlir(
         decls += &format!(
             "  func.func private {}({}){ret_sig}{mark}\n",
             sym_ref(name),
-            call_sig.params_text()
+            params.join(", ")
         );
     }
     // One buffer, one copy of each body, exact capacity, wrapper included.
@@ -2892,11 +2907,16 @@ pub fn emit_function_mlir(
         // fn-pointer), tensor memref, or by-value aggregate `!llvm.struct`; else the function declines.
         let pty = ty_mlir(ty, ctx)?;
         let n = i as u32 + arg_offset;
-        let attrs = if valid.iter().any(|(p, _)| *p == i) {
+        let mut attrs = if valid.iter().any(|(p, _)| *p == i) {
             valid_pointer_attrs(ty)
         } else {
             param_alias_attrs(ty, ctx)
         };
+        // C passes a narrow number to an `extern fn` widened.
+        if let Some(mark) = crate::codegen::generator::c_widening(ty).filter(|_| func.exported) {
+            assert!(attrs.is_empty(), "a number has no other mark: {attrs}");
+            attrs = format!(" {{{mark}}}");
+        }
         params.push(format!("%arg{n}: {pty}{attrs}"));
         param_tys.push(pty);
     }
@@ -3059,7 +3079,11 @@ pub fn emit_function_mlir(
         }
         // A returned reference names a tensor that the caller does not own, so it is not freed.
         _ if borrowed_tensor_memref(&func.return_type).is_some() => " {vx.reference}".to_string(),
-        _ => String::new(),
+        // An `extern fn` gives a narrow result back to C widened.
+        _ => match crate::codegen::generator::c_widening(&func.return_type) {
+            Some(mark) if func.exported => format!(" {{{mark}}}"),
+            _ => String::new(),
+        },
     };
     let mut ret_sig = match &ret_mlir {
         Some(t) if !ret_attr.is_empty() => format!(" -> ({t}{ret_attr})"),

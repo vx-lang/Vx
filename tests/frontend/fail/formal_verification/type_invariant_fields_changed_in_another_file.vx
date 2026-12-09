@@ -38,7 +38,7 @@ fn main() -> i32 {
   };
   // CHECK: Error[E8014] at {{.*}}.vx:[[@LINE+1]]:7: this assignment changes the field `len` of `Vec`.
   w.v.len = 3;
-  // CHECK: Error[E8014] at {{.*}}.vx:[[@LINE+1]]:11: this struct literal builds a `Vec`. `Vec` has an invariant, so only code in `vec.vx` can build it from its fields{{$}}
+  // CHECK: Error[E8014] at {{.*}}.vx:[[@LINE+1]]:11: this struct literal builds a value of the type `Vec`. `Vec` has an invariant, so only code in `vec.vx` can build it from its fields{{$}}
   let u = Vec<i64> {
     data : v.data, len : 0, capacity : 0
   };

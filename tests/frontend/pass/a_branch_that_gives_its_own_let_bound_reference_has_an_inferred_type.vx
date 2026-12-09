@@ -1,0 +1,156 @@
+//===- a_branch_that_gives_its_own_let_bound_reference_has_an_inferred_type.vx - Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A branch can bind a reference to its own variable and give it as its value. The flat path
+// must infer that type for the let that takes the branch, so a later read through the
+// reference does not decline. A name a let in the branch binds again must not take the type
+// of an outer variable of the same name. The same rule covers a name the pattern of a match
+// arm binds, including a match through a reference. On main, a branch that gives the call
+// itself also declined on the flat path; this file covers that shape too.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=declined
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}5{{$}}
+// CHECK-NEXT: {{^}}5{{$}}
+// CHECK-NEXT: {{^}}2.5{{$}}
+// CHECK-NEXT: {{^}}2.5{{$}}
+// CHECK-NEXT: {{^}}2.5{{$}}
+// CHECK-NEXT: {{^}}2.5{{$}}
+
+import std::vec;
+
+fn one() -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(5i64);
+  return v;
+}
+
+fn ints() -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(7i64);
+  return v;
+}
+
+fn floats() -> Vec<f64> {
+  let mut v = Vec<f64>::new();
+  v.push(2.5);
+  return v;
+}
+
+fn branch_binds_then_gives(c: bool) -> i64 {
+  let v = one();
+  let w = one();
+  let s = if c {
+    let q = v.get_ref(0);
+    q
+  } else {
+    w.get_ref(0)
+  };
+  return *s;
+}
+
+fn branch_gives_the_call(c: bool) -> i64 {
+  let v = one();
+  let w = one();
+  let s = if c {
+    v.get_ref(0)
+  } else {
+    w.get_ref(0)
+  };
+  return *s;
+}
+
+fn shadowed_init(c: bool) -> f64 {
+  let v = ints();
+  let w = floats();
+  let p = v.get_ref(0);
+  let s = if c {
+    let p = w.get_ref(0);
+    let q = p;
+    q
+  } else {
+    w.get_ref(0)
+  };
+  return *s;
+}
+
+fn shadowed_match(c: bool) -> f64 {
+  let v = ints();
+  let w = floats();
+  let p = v.get_ref(0);
+  let s = match c {
+    true => {
+      let p = w.get_ref(0);
+      let q = p;
+      q
+    }
+    false => {
+      w.get_ref(0)
+    }
+  };
+  return *s;
+}
+
+fn shadowed_deref(c: bool) -> f64 {
+  let v = ints();
+  let w = floats();
+  let p = v.get_ref(0);
+  let s = if c {
+    let p = w.get_ref(0);
+    let q = p;
+    &*q
+  } else {
+    w.get_ref(0)
+  };
+  return *s;
+}
+
+struct Small {
+  z : i64,
+  y : i64,
+}
+
+struct Big {
+  y : f64,
+}
+
+enum Pick {
+  One(Big),
+  Nothing,
+}
+
+fn shadowed_match_pattern(k : &Pick, fallback : &Big) -> f64 {
+  let small = Small {
+    z: 1i64, y: 2i64
+  };
+  let p = &small;
+  let s = match k {
+    Pick::One(p) => {
+      p
+    }
+    Pick::Nothing => {
+      fallback
+    }
+  };
+  return s.y;
+}
+
+fn main() -> i32 {
+  println!("{}", branch_binds_then_gives(true));
+  println!("{}", branch_gives_the_call(true));
+  println!("{}", shadowed_init(true));
+  println!("{}", shadowed_match(true));
+  println!("{}", shadowed_deref(true));
+  let k = Pick::One(Big {
+    y: 2.5
+  });
+  let f = Big {
+    y: 0.5
+  };
+  println!("{}", shadowed_match_pattern(&k, &f));
+  return 0;
+}

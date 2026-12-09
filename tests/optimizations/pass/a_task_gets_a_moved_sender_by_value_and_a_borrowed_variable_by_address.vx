@@ -1,0 +1,85 @@
+//===- a_task_gets_a_moved_sender_by_value_and_a_borrowed_variable_by_address.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The environment of a task is the memory that the `spawn` fills with what the task takes.
+// - `moved_sender`: a task moves a struct that holds a `Sender`. The `spawn` loads the whole
+//   struct and stores the value in the environment.
+// - `borrowed_counter`: a task writes a variable, and the code joins the task in the same pass.
+//   The `spawn` stores the address of the variable in the environment.
+//
+// The CHECK lines are written by hand. Do not run `utils/update_mlir_test_checks.rs` on this
+// file. It would write the whole module, about 1,600 lines, and it cannot run a RUN line that
+// pipes into `vx-opt`.
+//
+// REQUIRES: flat-codegen
+// RUN: vxc %s --emit-mlir --disable-mlir-optimizations | vx-opt --pass-pipeline="builtin.module(convert-vx-to-standard)" | FileCheck %s
+// CHECK-LABEL: func.func @moved_sender
+// CHECK:       %[[W:[0-9]+]] = llvm.alloca %{{.*}} x !llvm.struct<(i64, struct<(ptr, ptr, i64, struct<(ptr, i32, i32)>)>)>
+// CHECK:       %[[VALUE:[0-9]+]] = llvm.load %[[W]] : !llvm.ptr -> !llvm.struct<(i64, struct<(ptr, ptr, i64, struct<(ptr, i32, i32)>)>)>
+// CHECK-NEXT:  %[[FIELD:[0-9]+]] = llvm.getelementptr %[[ENV:[0-9]+]][0, 2]
+// CHECK-NEXT:  llvm.store %[[VALUE]], %[[FIELD]] : !llvm.struct<(i64, struct<(ptr, ptr, i64, struct<(ptr, i32, i32)>)>)>, !llvm.ptr
+// CHECK:       llvm.call @vx_task_start_at(%{{.*}}, %{{.*}}, %[[ENV]],
+// CHECK-LABEL: func.func @borrowed_counter
+// CHECK:       %[[C:[0-9]+]] = llvm.alloca %{{.*}} x !llvm.struct<(i64)>
+// CHECK:       %[[FIELD2:[0-9]+]] = llvm.getelementptr %[[ENV2:[0-9]+]][0, 2] : (!llvm.ptr) -> !llvm.ptr, !llvm.struct<(ptr, i64, ptr, i1)>
+// CHECK-NEXT:  llvm.store %[[C]], %[[FIELD2]] : !llvm.ptr, !llvm.ptr
+// CHECK:       llvm.call @vx_task_start_at(%{{.*}}, %{{.*}}, %[[ENV2]],
+// CHECK:       llvm.call @vx_task_join
+
+import std::sync::channel;
+
+struct WithSender {
+  id : i64,
+  tx : Sender<i64>,
+}
+
+struct Counter {
+  n : i64,
+}
+
+fn send_id(w : WithSender) -> void {
+  match w.tx.send(w.id) {
+    Result<void, SendError<i64>>::Ok() => {}
+    Result<void, SendError<i64>>::Err(_e) => {}
+  }
+}
+
+fn moved_sender(tx : &Sender<i64>) -> void {
+  tasks {
+    for i in 0i64..3i64 {
+      let w = WithSender {
+        id: i, tx: tx.clone()
+      };
+      spawn {
+        send_id(w);
+      };
+    }
+  };
+}
+
+fn borrowed_counter() -> i64 {
+  let mut total : i64 = 0;
+  tasks {
+    for i in 0i64..3i64 {
+      let mut c = Counter {
+        n: i
+      };
+      let h = spawn {
+        c.n = c.n + 100i64;
+      };
+      h.join();
+      total = total + c.n;
+    }
+  };
+  return total;
+}
+
+fn main() -> i32 {
+  let (tx, _rx) = channel<i64>(8);
+  moved_sender(&tx);
+  return borrowed_counter() as i32;
+}

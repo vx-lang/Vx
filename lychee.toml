@@ -13,6 +13,8 @@ exclude = [
   '^https://wg21\.link/',
   '^https://(www\.)?open-std\.org/',
   '^https://www\.cs\.umd\.edu/',
+  # Answers 403 to clients that are not browsers.
+  '^https://www\.nsa\.gov/',
 ]
 
 max_concurrency = 14

@@ -7,7 +7,8 @@ model at a small size, and CI runs it (`.github/workflows/formal.yml`).
   (`wait.rs`, and the park of a fiber in `sched.rs`). It also models the deadlock watcher. It
   checks that the watcher reports a deadlock only when there is one, and that it reports each
   deadlock that stays. Other models turn on a task under a callback, waits with a time limit, the
-  main thread that runs the tasks with a seed, and waits for a socket or a helper call (`io.rs`). The watcher makes a model about ten times
+  main thread that runs the tasks with a seed, waits for a socket or a helper call (`io.rs`), and
+  waits of a thread that foreign code started, which the watcher must not count. The watcher makes a model about ten times
   larger, so only the models with one fiber and one thread turn it on.
 - `Rendezvous.tla`: the ranks of a job join for the collectives (`runtime/vx_collective.h`). Rank
   0 writes the NCCL id file, and the other ranks wait for it. It checks that no rank reads half an
