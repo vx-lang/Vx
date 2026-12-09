@@ -149,9 +149,6 @@ fn clang_target_link_args(
     let mut args = Vec::new();
     if let Some(target) = target {
         args.push(format!("--target={}", target.triple).into());
-        if let Some(cpu) = target.cpu.as_deref() {
-            args.push(format!("-mcpu={cpu}").into());
-        }
         if let Some(abi) = target.abi {
             args.push(format!("-mabi={abi}").into());
         }
@@ -177,7 +174,7 @@ fn clang_target_link_args(
 /// Silicon Mac and a declared aarch64 Linux host share an arch under two spellings,
 /// but they name an OS the Mac does not run. `None` is the native path, which has
 /// nothing to refuse.
-fn refuse_foreign_execution(target: Option<&crate::arch::TargetSpec>) -> Result<(), String> {
+fn refuse_foreign_execution(target: Option<&TargetSpec>) -> Result<(), String> {
     let Some(spec) = target else {
         return Ok(());
     };
@@ -189,9 +186,9 @@ fn refuse_foreign_execution(target: Option<&crate::arch::TargetSpec>) -> Result<
     }
     Err(format!(
         "the host file declares a machine for '{}', but vxc runs on '{}'. Vx cannot \
-         run a program for another machine yet because --run does not launch an emulator. \
-         Use --action emit-exe to cross-link when the target toolchain and runtime are \
-         configured. Name a host file that describes this machine, or omit --host.",
+         run a program for another machine yet: --run links an executable for the machine vxc \
+         runs on. Use --action emit-exe to cross-link, then run the executable with the \
+         target's loader or emulator. Name a host file that describes this machine, or omit --host.",
         spec.triple, native
     ))
 }
@@ -662,7 +659,7 @@ pub fn compile_mlir_to_object(
     opt_level: u8,
     disable_llvm_optimizations: bool,
     thread_sanitizer: bool,
-    target: Option<&crate::arch::TargetSpec>,
+    target: Option<&TargetSpec>,
 ) -> Result<String, String> {
     compile_mlir_to_object_with_codegen_level(
         mlir_src,
@@ -693,7 +690,7 @@ pub fn compile_mlir_to_object_with_codegen_level(
     disable_llvm_optimizations: bool,
     thread_sanitizer: bool,
     progress: bool,
-    target: Option<&crate::arch::TargetSpec>,
+    target: Option<&TargetSpec>,
 ) -> Result<String, String> {
     let temp_mlir = temp_dir.join("input.mlir").to_string_lossy().into_owned();
     let temp_ll = temp_dir.join("input.ll").to_string_lossy().into_owned();
@@ -1060,11 +1057,8 @@ fn link_program(
 
 /// Compile and run a program. The program reads its standard input from `stdin`.
 ///
-/// As in `compile_mlir_to_object`, `target` is the machine a host file declares, `None`
-/// the machine running vxc. A declared target this machine cannot run is a refusal
-/// rather than a wrong answer: linking a program for another machine needs a
-/// cross-built runtime and sysroot, and running one needs an emulator. Neither is
-/// part of this change.
+/// `target` is the machine a host file declares. This function refuses foreign targets
+/// because `--run` links for the machine running vxc. `VX_RUN_WITH` wraps that native program.
 pub fn execute_mlir_streams(
     mlir_src: &str,
     program_args: Vec<std::ffi::OsString>,
@@ -1077,7 +1071,6 @@ pub fn execute_mlir_streams(
     let temp_dir = tempfile::tempdir().map_err(|e| e.to_string())?;
 
     refuse_foreign_execution(target)?;
-    let sysroot = sysroot_for_target(target)?;
 
     let temp_obj = compile_mlir_to_object(
         mlir_src,
@@ -1099,8 +1092,8 @@ pub fn execute_mlir_streams(
         temp_dir.path(),
         thread_sanitizer,
         true,
-        target,
-        sysroot.as_deref(),
+        None,
+        None,
     )?;
 
     let with = run_with_command()?;
@@ -1355,7 +1348,7 @@ mod tests {
     }
 
     #[test]
-    fn clang_link_args_pass_a_declared_cpu_without_debug_formatting() {
+    fn clang_link_args_do_not_pass_the_codegen_cpu_to_the_linker() {
         let target = TargetSpec::from_declared("riscv64", Some("sifive-u74"), &[])
             .expect("sifive-u74 is a declared CPU");
         let args = clang_target_link_args(Some(&target), None, None);
@@ -1364,14 +1357,7 @@ mod tests {
             .map(|arg| arg.into_string().expect("test arguments are UTF-8"))
             .collect();
 
-        assert_eq!(
-            args,
-            [
-                "--target=riscv64-unknown-linux-gnu",
-                "-mcpu=sifive-u74",
-                "-mabi=lp64d",
-            ]
-        );
+        assert_eq!(args, ["--target=riscv64-unknown-linux-gnu", "-mabi=lp64d",]);
     }
 
     /// `llc` knows CPUs by name, and a profile such as `rva23u64` is not one. The

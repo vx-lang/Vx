@@ -96,10 +96,8 @@ fn a_failing_wrapper_fails_the_run() -> Result<(), String> {
     }
 }
 
-/// A program for a declared host the machine cannot link for is refused before the
-/// wrapper is read (#4309): the wrapper runs a program, and the link is still a
-/// native one. The test guards against a future change that would run an unlinked
-/// cross-target binary through a wrapper instead.
+/// A program for a machine other than the one running vxc is refused before the wrapper runs.
+/// `--run` links for the machine running vxc, so a wrapper cannot make a foreign executable run.
 #[test]
 fn a_cross_target_refuses_even_with_a_wrapper() -> Result<(), String> {
     let vxc = Path::new(env!("CARGO_BIN_EXE_vxc"));
@@ -132,7 +130,7 @@ fn a_cross_target_refuses_even_with_a_wrapper() -> Result<(), String> {
         Err(text) => text,
         Ok(failure) => return Err(failure),
     };
-    if !err.contains("does not launch an emulator") {
+    if !err.contains("--run links an executable for the machine vxc runs on") {
         return Err(format!("the refusal does not say what is missing:\n{err}"));
     }
     Ok(())

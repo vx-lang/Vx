@@ -123,14 +123,19 @@ whatever is on `PATH`.
 `--action emit-exe` runs the same chain and keeps the executable (`build_program` in
 `src/jit.rs`). `--action emit-obj` runs the chain up to `llc`, and runs `llc` at `-O2` or higher.
 
-For a foreign Linux target, `emit-exe` needs `VX_SYSROOT`, `VX_GCC_TOOLCHAIN`, and
-`VX_RUNTIME_LIB_DIR`. The latter must name a directory containing `libvx_std_core.so` built for
-the target. That runtime must also be installed in the target's loader search path to run the
-executable; `VX_RUNTIME_LIB_DIR` is used at link time and is not embedded as a runtime path. A
-Debian cross-GCC may report `/` from `-print-sysroot` while its target libraries live under
-`/usr/<triple>`; the sysroot and a QEMU `-L` loader prefix are separate settings. Foreign
-`emit-exe` currently omits MLIR runner, shim, and dispatch libraries, so programs using tensor
-printing or dispatch need target-built versions before they can link. `--run` remains native-only.
+For a foreign Linux target, pass a `--host` file that declares the target machine. Environment
+variables do not select a target. `emit-exe` also needs `VX_SYSROOT`, `VX_GCC_TOOLCHAIN`, and
+`VX_RUNTIME_LIB_DIR`. `VX_RUNTIME_LIB_DIR` must name the directory with `libvx_std_core.so` built
+for the target. Build that runtime from this tree so it carries the `libvx_std_core.so` SONAME.
+Without the SONAME, the executable may record the runtime's build path in `DT_NEEDED`.
+
+The target's loader must find the runtime when the executable starts. `VX_RUNTIME_LIB_DIR` only
+sets the link-time path; it does not add a runtime path to the executable. A Debian cross-GCC may
+report `/` from `-print-sysroot` while its target libraries live under `/usr/<triple>`. The sysroot
+and a QEMU `-L` loader prefix are separate settings. Cross-linking uses `-fuse-ld=lld`, so `ld.lld`
+must be on `PATH`. It ignores `VX_DISPATCH_LIB` and omits dispatch libraries. It also omits MLIR
+runner libraries and the shim. Programs that use dispatch or tensor printing need target-built
+libraries before they can link. `--run` remains native-only.
 
 ## What `vxc` can be asked to do
 

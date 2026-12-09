@@ -123,6 +123,66 @@ fn a_foreign_host_requires_cross_link_configuration() {
     );
 }
 
+/// A host file for this Linux machine keeps `emit-exe` on the native link path.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_host_file_for_this_machine_links_and_runs() {
+    let dir = empty_dir("emit_exe_native_host_file");
+    std::fs::write(dir.join("hello.vx"), PROGRAM).unwrap();
+    std::fs::write(
+        dir.join("host.vx"),
+        format!(
+            "Topology Host {{\n  arch: {},\n  memory: Memory::CPU_DRAM,\n  visible: [Memory::CPU_DRAM]\n}}\n",
+            std::env::consts::ARCH
+        ),
+    )
+    .unwrap();
+
+    let built = emit_exe(&dir, &["hello.vx"], &["--host", "host.vx", "-o", "hello"]);
+    assert!(
+        built.status.success(),
+        "vxc failed: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+
+    let ran = Command::new(dir.join("hello"))
+        .output()
+        .expect("the program did not start");
+    assert_eq!(ran.status.code(), Some(3));
+}
+
+/// Linux executables record the runtime SONAME, not its build path, in `DT_NEEDED`.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_program_needs_the_runtime_by_its_soname() {
+    let dir = empty_dir("emit_exe_runtime_soname");
+    std::fs::write(dir.join("hello.vx"), PROGRAM).unwrap();
+    let built = emit_exe(&dir, &["hello.vx"], &["-o", "hello"]);
+    assert!(
+        built.status.success(),
+        "vxc failed: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+
+    let readelf = Command::new("readelf")
+        .args(["-d", "hello"])
+        .current_dir(&dir)
+        .output()
+        .expect("readelf must be installed on Linux");
+    assert!(
+        readelf.status.success(),
+        "readelf failed: {}",
+        String::from_utf8_lossy(&readelf.stderr)
+    );
+    let dynamic = String::from_utf8_lossy(&readelf.stdout);
+    assert!(
+        dynamic
+            .lines()
+            .any(|line| line.contains("(NEEDED)") && line.contains("[libvx_std_core.so]")),
+        "DT_NEEDED does not name the runtime SONAME:\n{dynamic}"
+    );
+}
+
 /// Without `-o`, the program gets the name of its source without the extension.
 #[test]
 fn without_minus_o_the_program_is_named_after_its_source() {
