@@ -3449,7 +3449,7 @@ impl<'a> TypeChecker<'a> {
         }
         let mut env = HashMap::new();
         for scope in &self.consteval.env {
-            for (k, v) in scope {
+            for (k, v) in scope.iter() {
                 env.insert(k.clone(), v.clone());
             }
         }
@@ -3568,7 +3568,7 @@ impl<'a> TypeChecker<'a> {
             if let (false, Type::Tensor(_, dims, _)) = (dynamic, ty) {
                 let mut env = HashMap::new();
                 for scope in &self.consteval.env {
-                    for (k, v) in scope {
+                    for (k, v) in scope.iter() {
                         env.insert(k.clone(), v.clone());
                     }
                 }
@@ -3696,7 +3696,7 @@ impl<'a> TypeChecker<'a> {
             // evaluate, so `Tensor<f32, [N, N]>` stays statically shaped. (Vx#399)
             let mut env = HashMap::new();
             for scope in &self.consteval.env {
-                for (k, v) in scope {
+                for (k, v) in scope.iter() {
                     env.insert(k.clone(), v.clone());
                 }
             }
@@ -3913,7 +3913,7 @@ impl<'a> TypeChecker<'a> {
                 Some(e) => {
                     let mut env = HashMap::new();
                     for scope in &self.consteval.env {
-                        for (k, v) in scope {
+                        for (k, v) in scope.iter() {
                             env.insert(k.clone(), v.clone());
                         }
                     }
