@@ -1032,13 +1032,15 @@ impl<'a> TypeChecker<'a> {
             };
             names.insert(param.clone(), value);
         }
-        for req in requires
+        for (req, written) in requires
             .iter()
-            .filter(|e| crate::hir::check::atomic_contracts::is_prover_clause(e))
+            .zip(&callee_requires)
+            .filter(|(e, _)| crate::hir::check::atomic_contracts::is_prover_clause(e))
         {
             let at_call = crate::hir::prover::substitute_names(req, &names);
             if !self.prove_expr(&at_call) {
-                let condition = crate::hir::prover::to_source(req)
+                // As the program wrote it, with the name of each `const`.
+                let condition = crate::hir::prover::to_source(written)
                     .map(|c| format!(" `{c}`"))
                     .unwrap_or_default();
                 let note = self.note_of_a_lost_invariant(|c| c.prove_expr(&at_call));
