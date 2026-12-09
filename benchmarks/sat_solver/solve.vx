@@ -222,6 +222,14 @@ fn run(m : &Mapping, files : &Files, proof_path : &String, steps : i64) -> i32 {
   print(s.num_subsumed());
   print!(" strengthened=");
   print(s.num_strengthened());
+  print!(" probes=");
+  print(s.num_probes());
+  print!(" failed_probes=");
+  print(s.num_failed_probes());
+  print!(" hyper_binary=");
+  print(s.num_hyper_binary());
+  print!(" forced_both_ways=");
+  print(s.num_forced_both_ways());
   if code == 10 {
     print!(" model=");
     if holds(&s, text, len) {
