@@ -206,8 +206,7 @@ impl<T : Float> Tensor<T, [?, ?]> {
 
   /// Overwrite this tensor's elements with `src`'s.
   ///
-  /// Both must have the same shape; nothing here checks, and a mismatch reads or writes past
-  /// an end.
+  /// Both must have the same shape. A different shape stops the program.
   pub fn copy(self : &mut Tensor<T, [?, ?]>, src : &Tensor<T, [?, ?]>) -> void {
     if comptime
     Topology::Current == Topology::CPU_AVX512 {
@@ -279,8 +278,16 @@ impl<T : Float> Tensor<T, [?, ?]> {
   /// Are the two tensors equal element by element?
   ///
   /// Exact equality, reduced over every element, so two tensors a rounding step apart answer
-  /// false. A NaN anywhere makes the answer false, including against itself.
+  /// false. A NaN anywhere makes the answer false, including against itself. Two tensors of
+  /// different shapes are not equal.
   pub fn compare(self : &Tensor<T, [?, ?]>, other : &Tensor<T, [?, ?]>) -> bool {
+    // Two `if`s, because the optimizer cannot remove one with `||` when it knows the sizes.
+    if self.extent(0) != other.extent(0) {
+      return false;
+    }
+    if self.extent(1) != other.extent(1) {
+      return false;
+    }
     if comptime
     Topology::Current == Topology::CPU_AVX512 {
       unsafe { mlir!(

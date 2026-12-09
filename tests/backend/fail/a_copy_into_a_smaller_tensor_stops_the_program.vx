@@ -1,0 +1,43 @@
+//===- a_copy_into_a_smaller_tensor_stops_the_program.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `t.copy(&src)` needs two tensors of the same sizes. The second copy puts 8 rows into a tensor
+// with 2 rows. The program must stop there, and not write past the end of the smaller tensor.
+// The size that changes comes from a loop, so that the optimizer does not know it.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+// RUN: not vxc --legacy-codegen %s 2>&1 | FileCheck %s
+// RUN: not vxc -O2 %s 2>&1 | FileCheck %s
+// CHECK: {{^}}into 8 rows: 1{{$}}
+// CHECK-NEXT: {{^}}the sizes of two tensors differ: 8 and 2{{$}}
+// CHECK-NOT: into 2 rows
+
+import std::tensor;
+
+fn make(rows : i64, columns : i64) -> Tensor<f32, [?, ?]> {
+  let mut t : Tensor<f32, [?, ?]> = unsafe {
+    Tensor<f32, [?, ?]>::uninit([rows, columns])
+  };
+  for i in 0..rows {
+    for j in 0..columns {
+      t[i][j] = 1.0;
+    }
+  }
+  return t;
+}
+
+fn main() -> i32 {
+  let src = make(8, 4);
+  let mut rows : i64 = 8;
+  while rows > 0 {
+    let mut t = make(rows, 4);
+    t.copy(&src);
+    println!("into {} rows: {}", rows, t[1][3]);
+    rows = rows / 4;
+  }
+  return 0;
+}

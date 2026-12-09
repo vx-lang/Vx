@@ -15372,11 +15372,11 @@ struct CheckIntegerDivisionPass
   }
 };
 
-// A `linalg.matmul` takes the size of each of its loops from one matrix, and
-// uses it to index the others. So `a @ b` and `matmul_into` with sizes that do
-// not match read or wrote past the end of a matrix. The type checker and the
-// MLIR verifier compare the sizes that are numbers. This pass compares the
-// others, the `?` sizes, before the op, and a difference stops the program.
+// A `linalg` op takes the size of each of its loops from one operand, and uses
+// it to index the others. So two tensors with different sizes made safe code
+// such as `a @ b` read or write past the end of one of them. The type checker
+// and the MLIR verifier compare the sizes that are numbers. This pass compares
+// the others, the `?` sizes, before the op, and a difference stops the program.
 //
 // The pass runs after a placed region became a `vx.kernel`, so the kernel keeps
 // its "matmul" label. The device libraries refuse a product with sizes that
@@ -15391,7 +15391,7 @@ struct CheckTensorSizesPass
   }
 
   llvm::StringRef getDescription() const override {
-    return "Traps when the sizes of a matrix product do not match";
+    return "Traps when the tensors of a linalg op have different sizes";
   }
 
   void getDependentDialects(DialectRegistry &registry) const override {
@@ -15432,10 +15432,11 @@ struct CheckTensorSizesPass
         b.createOrFold<memref::DimOp>(loc, second.operand->get(), second.dim);
     if (sameValue(x, y))
       return;
-    const char *message =
-        op.isDpsInput(first.operand) && op.isDpsInput(second.operand)
-            ? "the inner sizes of a matrix product differ"
-            : "the sizes of two tensors differ";
+    const char *message = isa<linalg::MatmulOp>(op) &&
+                                  op.isDpsInput(first.operand) &&
+                                  op.isDpsInput(second.operand)
+                              ? "the inner sizes of a matrix product differ"
+                              : "the sizes of two tensors differ";
     if (op->getParentOfType<vx::KernelOp>()) {
       Value ok = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, x, y);
       b.create<cf::AssertOp>(loc, ok, message);
@@ -15447,7 +15448,7 @@ struct CheckTensorSizesPass
   void runOnOperation() override {
     SmallVector<linalg::LinalgOp> ops;
     getOperation().walk([&](linalg::LinalgOp op) {
-      if (isa<linalg::MatmulOp>(op) && op.hasPureBufferSemantics() &&
+      if (op.hasPureBufferSemantics() &&
           op->getParentOfType<gpu::GPUModuleOp>() == nullptr)
         ops.push_back(op);
     });
@@ -16273,7 +16274,12 @@ struct LowerHostAssertsPass
         asserts.push_back(op);
     });
     SmallVector<vx::CheckSameSizeOp> sizeChecks;
-    module.walk([&](vx::CheckSameSizeOp op) { sizeChecks.push_back(op); });
+    module.walk([&](vx::CheckSameSizeOp op) {
+      // This pass lowers a size check only on the host.
+      assert(!op->getParentOfType<gpu::GPUModuleOp>() &&
+             "a size check is in a gpu.module");
+      sizeChecks.push_back(op);
+    });
     if (asserts.empty() && sizeChecks.empty()) {
       markAllAnalysesPreserved();
       return;
