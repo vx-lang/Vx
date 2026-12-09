@@ -1,0 +1,35 @@
+//===- a_generic_enum_payload_does_not_name_storage_stack.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+//
+// A variant of a generic enum gets its payload type when its type arguments are written,
+// so a `Storage::Stack` tensor that rides in as one shows up there: the enum value can
+// outlive the frame that made the tensor.
+
+// CHECK: E4005
+// CHECK: the type arguments of 'E' make the variant 'A' hold a `Storage::Stack` tensor
+enum E<T> {
+  A(T),
+  B(),
+}
+
+fn main() -> i32 {
+  let c = true;
+  let a : Tensor<f32, [4], Storage::Stack> = Tensor<f32, [4], Storage::Stack>::new();
+  let b : Tensor<f32, [4], Storage::Stack> = Tensor<f32, [4], Storage::Stack>::new();
+  let e = E<Tensor<f32, [4], Storage::Stack>>::A(if c { a } else { b });
+  match e {
+    E<Tensor<f32, [4], Storage::Stack>>::A(t) => {
+      print(t[0]);
+    },
+    E<Tensor<f32, [4], Storage::Stack>>::B() => {
+      print(0.0);
+    }
+  }
+  return 0;
+}

@@ -102,6 +102,27 @@ impl<'a> TypeChecker<'a> {
                                         // An untyped literal takes the payload's type:
                                         // `Pair<i32, f64>::Of(1, 2.5)` holds an `f64`.
                                         let expected_ty = exp_types[i].substitute(&mapping);
+                                        // A type argument is concrete here, so a
+                                        // `Storage::Stack` tensor that rode in as one shows up
+                                        // now: the enum value can outlive the frame that made the
+                                        // tensor, and the payload would carry its buffer.
+                                        if !self.speculating && expected_ty.holds_a_stack_tensor() {
+                                            self.errors.error_with_code(
+                                                crate::diagnostic::DiagnosticCode::E4005,
+                                                format!(
+                                                    "the type arguments of '{actual_enum_name}' \
+                                                     make the variant '{variant}' hold a \
+                                                     `Storage::Stack` tensor. An enum value can \
+                                                     outlive the function that made it, and a \
+                                                     tensor with `Storage::Stack` is the memory \
+                                                     of the frame of the function that made it: \
+                                                     use `Storage::Heap` or `Storage::Auto`"
+                                                ),
+                                                Some(crate::diagnostic::SourceSpan::from_ast_span(
+                                                    span,
+                                                )),
+                                            );
+                                        }
                                         let generic = matches!(
                                             expected_ty,
                                             Type::Generic(..)
