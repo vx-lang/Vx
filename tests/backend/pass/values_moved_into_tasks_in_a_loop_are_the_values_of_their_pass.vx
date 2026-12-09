@@ -14,6 +14,8 @@
 // - `struct_with_a_sender`: each task moves a struct that holds a `Sender` and an `id`.
 // - `sender_two_fields_deep`: the `Sender` is in a struct in a struct.
 // - `one_field_moved`: each task moves one field of a struct and reads another.
+// - `field_read_before_the_whole_value`: each task reads the `id` of a struct, and then moves the
+//   whole struct. Both the read and the move must get the struct of the task's own pass.
 // - `copy_struct_read_by_field`: each task reads one field of a `Copy` struct.
 // - `borrow_joined_in_the_same_pass`: each task writes a field of a struct of its pass, and the
 //   pass joins the task. The task must write the struct itself, not a copy, so the main code
@@ -37,6 +39,9 @@
 // CHECK-NEXT: {{^}}one_field_moved: pass 0 got 200{{$}}
 // CHECK-NEXT: {{^}}one_field_moved: pass 1 got 201{{$}}
 // CHECK-NEXT: {{^}}one_field_moved: pass 2 got 202{{$}}
+// CHECK-NEXT: {{^}}field_read_before_the_whole_value: pass 0 got 0{{$}}
+// CHECK-NEXT: {{^}}field_read_before_the_whole_value: pass 1 got 11{{$}}
+// CHECK-NEXT: {{^}}field_read_before_the_whole_value: pass 2 got 22{{$}}
 // CHECK-NEXT: {{^}}copy_struct_read_by_field: pass 0 got 0{{$}}
 // CHECK-NEXT: {{^}}copy_struct_read_by_field: pass 1 got 1{{$}}
 // CHECK-NEXT: {{^}}copy_struct_read_by_field: pass 2 got 2{{$}}
@@ -181,6 +186,35 @@ fn one_field_moved() -> void {
   print_by_pass("one_field_moved", &results);
 }
 
+// Not `Copy`, so a task that uses it moves it.
+struct Pair {
+  id : i64,
+  other : i64,
+}
+
+// Sends `1000 * pass + 10 * first + p.id + p.other`. `first` is the `id` that the task read
+// before the call.
+fn send_first_and_pair(pass : i64, first : i64, p : Pair, out : Sender<i64>) -> void {
+  send(&out, 1000i64 * pass + 10i64 * first + p.id + p.other);
+}
+
+fn field_read_before_the_whole_value() -> void {
+  let (out, results) = channel<i64>(8);
+  tasks {
+    for i in 0i64..PASSES {
+      let p = Pair {
+        id: i, other: 0i64
+      };
+      let out_of_pass = out.clone();
+      spawn {
+        let first = p.id;
+        send_first_and_pair(i, first, p, out_of_pass);
+      };
+    }
+  };
+  print_by_pass("field_read_before_the_whole_value", &results);
+}
+
 struct Point {
   id : i64,
   y : i64,
@@ -228,6 +262,7 @@ fn main() -> i32 {
   struct_with_a_sender();
   sender_two_fields_deep();
   one_field_moved();
+  field_read_before_the_whole_value();
   copy_struct_read_by_field();
   borrow_joined_in_the_same_pass();
   return 0;

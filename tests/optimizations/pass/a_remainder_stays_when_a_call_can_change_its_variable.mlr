@@ -1,0 +1,59 @@
+// RUN: vx-opt %s --pass-pipeline="builtin.module(func.func(vx-remainder-by-multiply))" | FileCheck %s
+
+// Both loops compute `s = (s * 3877 + 29573) % 139968` in a local variable, and each value that
+// they store there is below 139968. `kept` also passes the variable to a call, which can store
+// any value there, so `s * 3877 + 29573` can pass 2^32 and the remainder stays. `rewritten` has
+// no call, so its remainder becomes a 128-bit multiplication.
+
+module {
+  func.func private @touch(memref<i32>)
+
+  // CHECK-LABEL: func.func @kept(
+  // CHECK-NOT: i128
+  // CHECK: arith.remui
+  // CHECK-NOT: i128
+  // CHECK-LABEL: func.func @rewritten(
+  // CHECK-NOT: arith.remui
+  // CHECK: arith.muli {{.*}} : i128
+  // CHECK-NOT: arith.remui
+  func.func @kept(%n: index) -> i32 {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c42 = arith.constant 42 : i32
+    %a = arith.constant 3877 : i32
+    %b = arith.constant 29573 : i32
+    %c = arith.constant 139968 : i32
+    %s = memref.alloca() : memref<i32>
+    memref.store %c42, %s[] : memref<i32>
+    func.call @touch(%s) : (memref<i32>) -> ()
+    scf.for %i = %c0 to %n step %c1 {
+      %v = memref.load %s[] : memref<i32>
+      %m = arith.muli %v, %a : i32
+      %x = arith.addi %m, %b : i32
+      %r = arith.remui %x, %c : i32
+      memref.store %r, %s[] : memref<i32>
+    }
+    %out = memref.load %s[] : memref<i32>
+    return %out : i32
+  }
+
+  func.func @rewritten(%n: index) -> i32 {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c42 = arith.constant 42 : i32
+    %a = arith.constant 3877 : i32
+    %b = arith.constant 29573 : i32
+    %c = arith.constant 139968 : i32
+    %s = memref.alloca() : memref<i32>
+    memref.store %c42, %s[] : memref<i32>
+    scf.for %i = %c0 to %n step %c1 {
+      %v = memref.load %s[] : memref<i32>
+      %m = arith.muli %v, %a : i32
+      %x = arith.addi %m, %b : i32
+      %r = arith.remui %x, %c : i32
+      memref.store %r, %s[] : memref<i32>
+    }
+    %out = memref.load %s[] : memref<i32>
+    return %out : i32
+  }
+}

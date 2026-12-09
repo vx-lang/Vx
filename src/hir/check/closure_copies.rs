@@ -16,6 +16,7 @@
 use super::super::*;
 
 /// A variable that the closure in a `let` copied.
+#[derive(Clone)]
 pub(crate) struct ClosureCopy {
     /// The variable that holds the closure.
     closure: String,

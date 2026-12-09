@@ -10,6 +10,8 @@
 //
 //===----------------------------------------------------------------------===//
 
+mod bits;
+
 use crate::hir::vx_solver::{fnv1a, QUERIES_FOLDER};
 use crate::syntax::*;
 use std::io::Write;
@@ -35,8 +37,17 @@ pub struct SmtProver {
     same_sort: Vec<(String, String)>,
     /// The name of the unknown value of each operation that has no value for some operands, by
     /// the kind and the text of the operation: a `usize` operation that overflows, a cast to
-    /// `usize` that does not fit, and a remainder by 0.
+    /// `usize` that does not fit, and a division or a remainder by 0.
     undefined_names: std::collections::HashMap<String, String>,
+    /// The bit-vector form of each fact that has one.
+    bits: bits::BitFacts,
+    /// The goal has only a bit-vector form, so the query has the logic QF_BV.
+    bit_goal: bool,
+    /// A fact has only a bit-vector form. A goal that the integer query does not prove is then
+    /// asked again with the logic QF_BV.
+    bit_facts: bool,
+    /// The goal has a bit-vector form.
+    goal_has_bits: bool,
 }
 
 /// The SMT sort of a term. A name that no fact uses as a condition is an `Int`.
@@ -73,6 +84,10 @@ impl SmtProver {
             sorts: std::collections::HashMap::new(),
             same_sort: Vec::new(),
             undefined_names: std::collections::HashMap::new(),
+            bits: bits::BitFacts::default(),
+            bit_goal: false,
+            bit_facts: false,
+            goal_has_bits: false,
         }
     }
 
@@ -123,7 +138,18 @@ impl SmtProver {
 
     pub fn prove(&self) -> Result<bool, String> {
         let folder = std::env::var_os(QUERIES_FOLDER);
-        self.prove_and_save(folder.as_deref().map(std::path::Path::new))
+        let folder = folder.as_deref().map(std::path::Path::new);
+        if self.bit_goal {
+            return self.prove_and_save(folder, true);
+        }
+        let answer = self.prove_and_save(folder, false);
+        // The integer query left out each fact that has only a bit-vector form.
+        if self.bit_facts && self.goal_has_bits && answer != Ok(false) {
+            if let Ok(false) = self.prove_and_save(folder, true) {
+                return Ok(false);
+            }
+        }
+        answer
     }
 
     /// The declarations and the assertions of the query. Each numbered name gets the number of
@@ -155,11 +181,19 @@ impl SmtProver {
     }
 
     /// `prove`, which also writes the query to `folder` when there is one.
-    fn prove_and_save(&self, folder: Option<&std::path::Path>) -> Result<bool, String> {
-        let body = self.script_body()?;
+    fn prove_and_save(&self, folder: Option<&std::path::Path>, bits: bool) -> Result<bool, String> {
+        let body = if bits {
+            self.bits.body()
+        } else {
+            self.script_body()?
+        };
 
         use crate::hir::vx_solver::{Answer, Choice};
-        let logic = if self.nonlinear { "QF_NIA" } else { "QF_LIA" };
+        let logic = match (bits, self.nonlinear) {
+            (true, _) => "QF_BV",
+            (false, true) => "QF_NIA",
+            (false, false) => "QF_LIA",
+        };
         let z3_script = format!(
             "(set-option :rlimit {Z3_STEP_LIMIT})\n(set-logic {logic})\n{body}(check-sat)\n"
         );
@@ -205,9 +239,37 @@ impl SmtProver {
     /// Add `expr` as a fact. `type_of` gives an expression's integer type, so that the prover knows
     /// the width of an operation on it, and its range.
     pub fn add_constraint(&mut self, expr: &Expr, type_of: IntTypeOf) -> Result<(), String> {
-        let smt_expr = self.lower_expr(expr, type_of, None, Some(Sort::Bool))?;
-        self.assertions.push(smt_expr);
-        Ok(())
+        // A fact with no bit-vector form only stays out of the queries that have that logic.
+        let has_bits = self.bits.add(expr, type_of).is_ok();
+        match self.lower_expr(expr, type_of, None, Some(Sort::Bool)) {
+            Ok(smt_expr) => {
+                self.assertions.push(smt_expr);
+                Ok(())
+            }
+            Err(_) if has_bits => {
+                self.bit_facts = true;
+                Ok(())
+            }
+            Err(why) => Err(why),
+        }
+    }
+
+    /// Adds the condition `expr`, the negation of the goal of the proof. When it has no integer
+    /// form, but has a bit-vector form, the query has the logic QF_BV and the bit-vector form of
+    /// each fact. A goal with both forms gets the integer query first.
+    pub fn add_goal(&mut self, expr: &Expr, type_of: IntTypeOf) -> Result<(), String> {
+        self.goal_has_bits = self.bits.add(expr, type_of).is_ok();
+        match self.lower_expr(expr, type_of, None, Some(Sort::Bool)) {
+            Ok(smt_expr) => {
+                self.assertions.push(smt_expr);
+                Ok(())
+            }
+            Err(_) if self.goal_has_bits => {
+                self.bit_goal = true;
+                Ok(())
+            }
+            Err(why) => Err(why),
+        }
     }
 
     /// The SMT term of the value `expr`, for a goal that the caller builds.
@@ -237,9 +299,119 @@ impl SmtProver {
         Ok(format!("(ite (<= {lo} {exact} {hi}) {exact} {undefined})"))
     }
 
+    /// `lhs / rhs` or `lhs % rhs` of integers of type `ty`. Both round toward zero, as in Rust and
+    /// C. A division by 0, or of the minimum value by -1, stops the program. Then the result has
+    /// no value, and it becomes a name with no facts.
+    fn division(
+        &mut self,
+        op: &BinaryOp,
+        lhs: &str,
+        rhs: &str,
+        ty: Option<ElementType>,
+    ) -> Result<String, String> {
+        let (kind, what) = match op {
+            BinaryOp::Div => ("quotient", "a quotient"),
+            _ => ("remainder", "a remainder"),
+        };
+        let ty = ty
+            .filter(|t| t.int_bits().is_some() && *t != ElementType::Bool)
+            .ok_or(format!("{what} whose integer type is not known"))?;
+        // Leave undefined operations unconstrained instead of assuming they cannot occur.
+        let undefined = self.undefined_value(kind, &format!("{lhs} {rhs} {ty:?}"))?;
+        // A division by a constant stays linear, so that z3 can use its fast logic.
+        let divisor = match smt_constant_magnitude(rhs) {
+            Some("0") => return Ok(undefined),
+            Some(digits) => digits.to_string(),
+            None => {
+                self.nonlinear = true;
+                format!("(ite (< {rhs} 0) (- {rhs}) {rhs})")
+            }
+        };
+        let lhs_magnitude = format!("(ite (< {lhs} 0) (- {lhs}) {lhs})");
+        let value = match (op, ty.is_signed_int()) {
+            (BinaryOp::Div, true) => {
+                let magnitude = format!("(div {lhs_magnitude} {divisor})");
+                // The quotient is below 0 when exactly one operand is.
+                let negative = match smt_constant_magnitude(rhs) {
+                    Some(_) if rhs.starts_with('(') => format!("(>= {lhs} 0)"),
+                    Some(_) => format!("(< {lhs} 0)"),
+                    None => format!("(distinct (< {lhs} 0) (< {rhs} 0))"),
+                };
+                format!("(ite {negative} (- {magnitude}) {magnitude})")
+            }
+            (BinaryOp::Div, false) => format!("(div {lhs} {rhs})"),
+            (_, true) => {
+                let magnitude = format!("(mod {lhs_magnitude} {divisor})");
+                format!("(ite (< {lhs} 0) (- {magnitude}) {magnitude})")
+            }
+            (_, false) => format!("(mod {lhs} {rhs})"),
+        };
+        let invalid = if ty.is_signed_int() {
+            let (min, _) = int_range(&ty).expect("the range of an integer type");
+            format!("(or (= {rhs} 0) (and (= {lhs} {min}) (= {rhs} (- 1))))")
+        } else {
+            format!("(= {rhs} 0)")
+        };
+        Ok(format!("(ite {invalid} {undefined} {value})"))
+    }
+
+    /// `lhs << rhs` or `lhs >> rhs` of integers of type `ty`, for a constant `rhs`. `>>` is
+    /// arithmetic on a signed type and logical on an unsigned one, so it rounds down, as SMT `div`
+    /// by a positive number does. A shift by a negative count or by the width of the type or more
+    /// has no value.
+    fn shift(
+        &mut self,
+        op: &BinaryOp,
+        lhs: &str,
+        rhs: &str,
+        ty: Option<ElementType>,
+    ) -> Result<String, String> {
+        let ty = ty
+            .filter(|t| t.int_bits().is_some() && *t != ElementType::Bool)
+            .ok_or("a shift whose integer type is not known")?;
+        let Some(digits) = smt_constant_magnitude(rhs) else {
+            return Err("a shift by a value that is not a constant".to_string());
+        };
+        let bits = ty.int_bits().expect("the width of an integer type");
+        let count = digits.parse::<u32>().ok().filter(|_| !rhs.starts_with('('));
+        let Some(count) = count.filter(|c| *c < bits) else {
+            return self.undefined_value("shift", &format!("{lhs} {rhs} {ty:?}"));
+        };
+        let factor = pow2(count);
+        match op {
+            BinaryOp::Shl => self.machine_result(format!("(* {lhs} {factor})"), Some(ty)),
+            _ => Ok(format!("(div {lhs} {factor})")),
+        }
+    }
+
+    /// `lhs & rhs` of integers of type `ty`, when one side is a constant that keeps the low `k`
+    /// bits: `2^k - 1`, or `-1` for each bit. Then the result is the other side modulo `2^k`. SMT
+    /// `mod` gives the value of two's complement for a negative number too.
+    fn low_bits(&self, lhs: &str, rhs: &str, ty: Option<ElementType>) -> Result<String, String> {
+        let ty = ty
+            .filter(|t| t.int_bits().is_some() && *t != ElementType::Bool)
+            .ok_or("a `&` whose integer type is not known")?;
+        let (value, kept) = match (low_bit_mask(rhs), low_bit_mask(lhs)) {
+            (Some(k), _) => (lhs, k),
+            (None, Some(k)) => (rhs, k),
+            (None, None) => {
+                return Err(
+                    "a `&` with no constant of the form 2^k - 1, which keeps the low bits"
+                        .to_string(),
+                )
+            }
+        };
+        match kept {
+            Some(k) if k < ty.int_bits().expect("the width of an integer type") => {
+                Ok(format!("(mod {value} {})", pow2(k)))
+            }
+            _ => Ok(value.to_string()),
+        }
+    }
+
     /// The name of the unknown value of the operation `text` of the kind `kind`: `overflow`,
-    /// `cast` or `remainder`. One operation on the same operands has one name, so that it has one
-    /// value in a query: the fact `a + b < n` proves the goal `a + b < n`.
+    /// `cast`, `quotient`, `remainder` or `shift`. One operation on the same operands has one name, so
+    /// that it has one value in a query: the fact `a + b < n` proves the goal `a + b < n`.
     fn undefined_value(&mut self, kind: &str, text: &str) -> Result<String, String> {
         // The name is short. A name that held the text of the operation made the text three
         // times as long at each step of a chain such as `a + b + c`.
@@ -299,8 +471,8 @@ impl SmtProver {
                 Ok(name)
             }
             Expr::BinaryOp(b) => {
-                let ty = if b.op == BinaryOp::Rem {
-                    // A comparison's result type cannot determine a remainder's signedness.
+                let ty = if is_division(&b.op) {
+                    // A comparison's result type cannot determine the signedness of a division.
                     int_type(expr, type_of)
                 } else {
                     b.operand_ty
@@ -311,35 +483,13 @@ impl SmtProver {
                 expect(want, Sort::Int)?;
                 let lhs = self.lower_expr(&b.lhs, type_of, ty.clone(), Some(Sort::Int))?;
                 let rhs = self.lower_expr(&b.rhs, type_of, ty.clone(), Some(Sort::Int))?;
-                if b.op == BinaryOp::Rem {
-                    let ty = ty
-                        .filter(|t| t.int_bits().is_some() && *t != ElementType::Bool)
-                        .ok_or("a remainder whose integer type is not known")?;
-                    // Leave undefined operations unconstrained instead of assuming they cannot occur.
-                    let undefined =
-                        self.undefined_value("remainder", &format!("{lhs} {rhs} {ty:?}"))?;
-                    // A remainder by a constant stays linear, so that z3 can use its fast logic.
-                    let divisor = match smt_constant_magnitude(&rhs) {
-                        Some("0") => return Ok(undefined),
-                        Some(digits) => digits.to_string(),
-                        None => {
-                            self.nonlinear = true;
-                            format!("(ite (< {rhs} 0) (- {rhs}) {rhs})")
-                        }
-                    };
-                    let magnitude = format!("(mod (ite (< {lhs} 0) (- {lhs}) {lhs}) {divisor})");
-                    let value = if ty.is_signed_int() {
-                        format!("(ite (< {lhs} 0) (- {magnitude}) {magnitude})")
-                    } else {
-                        format!("(mod {lhs} {rhs})")
-                    };
-                    let invalid = if ty.is_signed_int() {
-                        let (min, _) = int_range(&ty).expect("an integer remainder");
-                        format!("(or (= {rhs} 0) (and (= {lhs} {min}) (= {rhs} (- 1))))")
-                    } else {
-                        format!("(= {rhs} 0)")
-                    };
-                    return Ok(format!("(ite {invalid} {undefined} {value})"));
+                if is_division(&b.op) {
+                    return self.division(&b.op, &lhs, &rhs, ty);
+                }
+                match b.op {
+                    BinaryOp::Shl | BinaryOp::Shr => return self.shift(&b.op, &lhs, &rhs, ty),
+                    BinaryOp::BitAnd => return self.low_bits(&lhs, &rhs, ty),
+                    _ => {}
                 }
                 let op = match b.op {
                     BinaryOp::Add => "+",
@@ -488,10 +638,7 @@ impl SmtProver {
             }
             Expr::EnumVariant(e) => {
                 expect(want, Sort::Int)?;
-                self.name(
-                    &format!("{}_{}", e.enum_name, e.variant_name),
-                    Some(Sort::Int),
-                )
+                self.name(&format!("{}_{}", e.ty(), e.variant_name), Some(Sort::Int))
             }
             Expr::AsCast(c) => {
                 let (from, to) = cast_int_types(c, type_of)
@@ -527,8 +674,11 @@ const NUMBERED_NAMES: &[&str] = &[
     "$old_",
     "discarded.",
     "overflow.undefined.",
+    "quotient.undefined.",
     "remainder.undefined.",
+    "shift.undefined.",
     "cast.undefined.",
+    "bits.undefined.",
 ];
 
 /// The prefix of `name`, a symbol such as `|$end_3|`, when it is a prefix of `NUMBERED_NAMES`
@@ -676,12 +826,14 @@ fn prove_with_z3(script: &str) -> Asked {
 /// conflict or a propagation of the SAT solver, a pivot, a branch or a cut of simplex, or a
 /// lemma of a product. It counts steps, not seconds, so the answer is the same on every machine.
 /// In a run of the test suite, each linear query (QF_LIA) needed at most 923 steps, and each
-/// nonlinear one (QF_NIA) that the solver answered at most 9834.
+/// nonlinear one (QF_NIA) that the solver answered at most 9834. A bit-vector query (QF_BV) counts
+/// each propagation on the bits of each value. A shift of a 32-bit value by a variable needed more
+/// than 100,000 steps, and took 0.12 s with 1,000,000.
 fn vx_step_limit(logic: &str) -> u64 {
-    if logic == "QF_NIA" {
-        20_000
-    } else {
-        10_000
+    match logic {
+        "QF_NIA" => 20_000,
+        "QF_BV" => 1_000_000,
+        _ => 10_000,
     }
 }
 
@@ -797,6 +949,36 @@ fn smt_constant_magnitude(smt: &str) -> Option<&str> {
     (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then_some(digits)
 }
 
+/// When `smt` is a constant that keeps the low bits of the other side of a `&`, how many bits it
+/// keeps: `Some(k)` for `2^k - 1`, and `None` for `-1`, which keeps each bit.
+fn low_bit_mask(smt: &str) -> Option<Option<u32>> {
+    if smt == "(- 1)" {
+        return Some(None);
+    }
+    if !is_decimal_digits(smt) {
+        return None;
+    }
+    let next = num_bigint::BigUint::parse_bytes(smt.as_bytes(), 10)? + 1u32;
+    let k = next.trailing_zeros().expect("a number above 0");
+    (next.count_ones() == 1).then_some(Some(k as u32))
+}
+
+/// The SMT text of `e` when it is an integer literal, as `lower_expr` writes it: `5` or `(- 5)`.
+fn integer_literal(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Number(n) => match n.value.strip_prefix('-') {
+            Some(d) if is_decimal_digits(d) => Some(format!("(- {d})")),
+            None if is_decimal_digits(&n.value) => Some(n.value.to_string()),
+            _ => None,
+        },
+        Expr::UnaryOp(u) if u.op == UnaryOp::Neg => match &*u.expr {
+            Expr::Number(n) if is_decimal_digits(&n.value) => Some(format!("(- {})", n.value)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Recover an expression's own type without borrowing a comparison's operand type.
 pub(crate) fn int_type(e: &Expr, type_of: IntTypeOf) -> Option<ElementType> {
     if let Some((ty, _)) = type_of(e) {
@@ -888,7 +1070,7 @@ pub(crate) fn with_integer_context(
                 });
                 b.operand_ty = ty.clone();
                 let child_context =
-                    ty.or_else(|| (b.op != BinaryOp::Rem).then_some(expected).flatten());
+                    ty.or_else(|| (!is_division(&b.op)).then_some(expected).flatten());
                 *b.lhs = typed(&b.lhs, child_context.clone(), type_of);
                 *b.rhs = typed(&b.rhs, child_context, type_of);
             }
@@ -929,10 +1111,16 @@ pub(crate) fn with_integer_context(
     typed(e, expected, type_of)
 }
 
+/// Whether `op` is `/` or `%`. The signedness of each depends on its own operand type, and each
+/// has no value for a divisor of 0.
+fn is_division(op: &BinaryOp) -> bool {
+    matches!(op, BinaryOp::Div | BinaryOp::Rem)
+}
+
 /// Preserve context for older arithmetic facts whose local variables left scope.
 fn arithmetic_context_type(e: &Expr, type_of: IntTypeOf) -> Option<ElementType> {
     match e {
-        Expr::BinaryOp(b) if b.op != BinaryOp::Rem => b
+        Expr::BinaryOp(b) if !is_division(&b.op) => b
             .operand_ty
             .clone()
             .or_else(|| arithmetic_context_type(&b.lhs, type_of))
@@ -1039,20 +1227,26 @@ fn wrap(exact: String, ty: Option<ElementType>) -> Result<String, String> {
     }
 }
 
-/// Whether the prover can model `e`: names, numbers, `+`, `-`, `*`, `%`, comparisons, `&&`, `||`, `!`,
-/// negation, field and element reads of those, integer casts, and calls with such
-/// arguments, or references to them, whose results are known through the callee's `ensures`.
+/// Whether the prover can model `e`: names, numbers, `+`, `-`, `*`, `/`, `%`, a shift by a literal,
+/// a `&` with a literal `2^k - 1` or `-1`, comparisons, `&&`, `||`, `!`, negation, field and
+/// element reads of those, integer casts, and calls with such arguments, or references to them,
+/// whose results are known through the callee's `ensures`.
 pub fn is_modelled(e: &Expr) -> bool {
     match e {
         Expr::Number(_) | Expr::Identifier(_) => true,
         Expr::FunctionCall(c) => c.args.iter().all(|a| is_modelled(without_borrow(a))),
         Expr::AsCast(c) => can_model_integer_cast(c) && is_modelled(&c.expr),
         Expr::BinaryOp(b) => {
-            matches!(
-                b.op,
-                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Rem
-            ) && is_modelled(&b.lhs)
-                && is_modelled(&b.rhs)
+            let mask = |e: &Expr| integer_literal(e).is_some_and(|c| low_bit_mask(&c).is_some());
+            let modelled = match b.op {
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
+                    true
+                }
+                BinaryOp::Shl | BinaryOp::Shr => integer_literal(&b.rhs).is_some(),
+                BinaryOp::BitAnd => mask(&b.lhs) || mask(&b.rhs),
+                _ => false,
+            };
+            modelled && is_modelled(&b.lhs) && is_modelled(&b.rhs)
         }
         Expr::RelationalOp(r) => is_modelled(&r.lhs) && is_modelled(&r.rhs),
         Expr::LogicalOp(l) => is_modelled(&l.lhs) && is_modelled(&l.rhs),
@@ -1071,59 +1265,99 @@ pub fn substitute_names(
     names: &std::collections::HashMap<crate::symbol::Symbol, Expr>,
 ) -> Expr {
     let sub = |x: &Expr| Box::new(substitute_names(x, names));
+    // Each expression is built from its new parts. A clone of the expression first would copy
+    // its whole subtree at every level.
     match e {
         Expr::Identifier(id) => names.get(&id.name).cloned().unwrap_or_else(|| e.clone()),
-        Expr::BinaryOp(b) => {
-            let mut b = b.clone();
-            b.lhs = sub(&b.lhs);
-            b.rhs = sub(&b.rhs);
-            Expr::BinaryOp(b)
-        }
-        Expr::RelationalOp(r) => {
-            let mut r = r.clone();
-            r.lhs = sub(&r.lhs);
-            r.rhs = sub(&r.rhs);
-            Expr::RelationalOp(r)
-        }
-        Expr::LogicalOp(l) => {
-            let mut l = l.clone();
-            l.lhs = sub(&l.lhs);
-            l.rhs = sub(&l.rhs);
-            Expr::LogicalOp(l)
-        }
-        Expr::UnaryOp(u) => {
-            let mut u = u.clone();
-            u.expr = sub(&u.expr);
-            Expr::UnaryOp(u)
-        }
-        Expr::MemberAccess(m) => {
-            let mut m = m.clone();
-            m.base = sub(&m.base);
-            Expr::MemberAccess(m)
-        }
-        Expr::IndexAccess(i) => {
-            let mut i = i.clone();
-            i.base = sub(&i.base);
-            i.index = sub(&i.index);
-            Expr::IndexAccess(i)
-        }
-        Expr::AsCast(c) => {
-            let mut c = c.clone();
-            c.expr = sub(&c.expr);
-            Expr::AsCast(c)
-        }
-        Expr::FunctionCall(c) => {
-            let mut c = c.clone();
-            c.args = c.args.iter().map(|a| *sub(a)).collect();
-            Expr::FunctionCall(c)
-        }
-        Expr::Borrow(b) => {
-            let mut b = b.clone();
-            b.expr = sub(&b.expr);
-            Expr::Borrow(b)
-        }
+        Expr::BinaryOp(b) => Expr::BinaryOp(BinaryOpExpr {
+            lhs: sub(&b.lhs),
+            op: b.op.clone(),
+            rhs: sub(&b.rhs),
+            span: b.span,
+            operand_ty: b.operand_ty.clone(),
+        }),
+        Expr::RelationalOp(r) => Expr::RelationalOp(RelationalOpExpr {
+            lhs: sub(&r.lhs),
+            op: r.op.clone(),
+            rhs: sub(&r.rhs),
+            span: r.span,
+            operand_ty: r.operand_ty.clone(),
+        }),
+        Expr::LogicalOp(l) => Expr::LogicalOp(LogicalOpExpr {
+            lhs: sub(&l.lhs),
+            op: l.op.clone(),
+            rhs: sub(&l.rhs),
+            span: l.span,
+        }),
+        Expr::UnaryOp(u) => Expr::UnaryOp(UnaryOpExpr {
+            op: u.op.clone(),
+            expr: sub(&u.expr),
+            span: u.span,
+        }),
+        Expr::MemberAccess(m) => Expr::MemberAccess(MemberAccessExpr {
+            base: sub(&m.base),
+            member: m.member.clone(),
+            struct_ty: m.struct_ty.clone(),
+            span: m.span,
+        }),
+        Expr::IndexAccess(i) => Expr::IndexAccess(IndexAccessExpr {
+            base: sub(&i.base),
+            index: sub(&i.index),
+            span: i.span,
+        }),
+        Expr::AsCast(c) => Expr::AsCast(AsCastExpr {
+            expr: sub(&c.expr),
+            target_ty: c.target_ty.clone(),
+            source_ty: c.source_ty.clone(),
+            span: c.span,
+        }),
+        Expr::FunctionCall(c) => Expr::FunctionCall(FunctionCallExpr {
+            owner_type_args: c.owner_type_args.clone(),
+            name: c.name.clone(),
+            type_args: c.type_args.clone(),
+            args: c.args.iter().map(|a| *sub(a)).collect(),
+            span: c.span,
+            by_the_compiler: c.by_the_compiler,
+        }),
+        Expr::Borrow(b) => Expr::Borrow(BorrowExpr {
+            expr: sub(&b.expr),
+            is_mut: b.is_mut,
+            span: b.span,
+        }),
         _ => e.clone(),
     }
+}
+
+/// `e` without its place in the source, with the type of each literal, operator and cast. Two
+/// expressions with one key have one value. `None` for a kind of expression this does not write.
+pub(crate) fn value_key(e: &Expr) -> Option<String> {
+    Some(match e {
+        Expr::Number(n) => format!("{}:{:?}", n.value, n.ty),
+        Expr::Identifier(id) => id.name.to_string(),
+        Expr::BinaryOp(b) => format!(
+            "({:?} {:?} {} {})",
+            b.op,
+            b.operand_ty,
+            value_key(&b.lhs)?,
+            value_key(&b.rhs)?
+        ),
+        Expr::RelationalOp(r) => format!(
+            "({:?} {:?} {} {})",
+            r.op,
+            r.operand_ty,
+            value_key(&r.lhs)?,
+            value_key(&r.rhs)?
+        ),
+        Expr::LogicalOp(l) => format!("({:?} {} {})", l.op, value_key(&l.lhs)?, value_key(&l.rhs)?),
+        Expr::UnaryOp(u) => format!("({:?} {})", u.op, value_key(&u.expr)?),
+        Expr::AsCast(c) => format!(
+            "(as {:?} {:?} {})",
+            c.target_ty,
+            c.source_ty,
+            value_key(&c.expr)?
+        ),
+        _ => return None,
+    })
 }
 
 /// `e` as Vx source, for the kinds of expression `is_modelled` accepts, or `None` for any other.
@@ -1136,6 +1370,7 @@ pub fn to_source(e: &Expr) -> Option<String> {
                 BinaryOp::Add => "+",
                 BinaryOp::Sub => "-",
                 BinaryOp::Mul => "*",
+                BinaryOp::Div => "/",
                 BinaryOp::Rem => "%",
                 _ => return None,
             };
@@ -1209,7 +1444,7 @@ fn binding_level(e: &Expr) -> u8 {
         Expr::LogicalOp(_) => LOGICAL,
         Expr::RelationalOp(_) => COMPARISON,
         Expr::BinaryOp(b) => match b.op {
-            BinaryOp::Mul | BinaryOp::Rem => PRODUCT,
+            BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => PRODUCT,
             _ => SUM,
         },
         Expr::AsCast(_) => CAST,
@@ -1282,31 +1517,36 @@ mod tests {
     }
 
     #[test]
-    fn a_remainder_needs_its_own_operand_type() {
+    fn a_quotient_and_a_remainder_need_their_own_operand_type() {
         let unknown = Expr::Identifier(IdentifierExpr::new("unknown".into(), Span::default()));
-        for divisor_type in [None, Some(ElementType::U32)] {
-            let remainder = Expr::BinaryOp(BinaryOpExpr::new(
-                Box::new(unknown.clone()),
-                BinaryOp::Rem,
-                Box::new(Expr::Number(NumberExpr::new(
-                    "10".into(),
-                    divisor_type.clone(),
+        for (op, error) in [
+            (BinaryOp::Rem, "a remainder whose integer type is not known"),
+            (BinaryOp::Div, "a quotient whose integer type is not known"),
+        ] {
+            for divisor_type in [None, Some(ElementType::U32)] {
+                let division = Expr::BinaryOp(BinaryOpExpr::new(
+                    Box::new(unknown.clone()),
+                    op.clone(),
+                    Box::new(Expr::Number(NumberExpr::new(
+                        "10".into(),
+                        divisor_type.clone(),
+                        Span::default(),
+                    ))),
                     Span::default(),
-                ))),
-                Span::default(),
-            ));
-            let mut prover = SmtProver::new();
-            let remainder = with_integer_context(&remainder, Some(ElementType::U32), &|_| None);
-            assert_eq!(
-                prover.lower_expr(&remainder, &|_| None, Some(ElementType::U32), None),
-                Err("a remainder whose integer type is not known".to_string()),
-                "unknown operand with divisor type {divisor_type:?}"
-            );
+                ));
+                let mut prover = SmtProver::new();
+                let division = with_integer_context(&division, Some(ElementType::U32), &|_| None);
+                assert_eq!(
+                    prover.lower_expr(&division, &|_| None, Some(ElementType::U32), None),
+                    Err(error.to_string()),
+                    "{op:?} of an unknown operand, with the divisor type {divisor_type:?}"
+                );
+            }
         }
     }
 
-    /// Lower `lhs op rhs` as a fact on i64 values and say whether z3 needs nonlinear arithmetic.
-    fn needs_nonlinear(lhs: &str, op: BinaryOp, rhs: &str) -> bool {
+    /// The fact `lhs op rhs == 0` on i64 values.
+    fn i64_fact(lhs: &str, op: BinaryOp, rhs: &str) -> Expr {
         let operand = |text: &str| match text.parse::<i64>() {
             Ok(_) => Expr::Number(NumberExpr::new(
                 text.into(),
@@ -1315,7 +1555,7 @@ mod tests {
             )),
             Err(_) => Expr::Identifier(IdentifierExpr::new(text.into(), Span::default())),
         };
-        let fact = Expr::RelationalOp(RelationalOpExpr::new(
+        Expr::RelationalOp(RelationalOpExpr::new(
             Box::new(Expr::BinaryOp(BinaryOpExpr::new(
                 Box::new(operand(lhs)),
                 op,
@@ -1325,25 +1565,119 @@ mod tests {
             RelationalOp::Eq,
             Box::new(operand("0")),
             Span::default(),
-        ));
-        let i64_names = |e: &Expr| match e {
+        ))
+    }
+
+    /// Each name of a test is an i64 whose range is a fact.
+    fn i64_names(e: &Expr) -> Option<(ElementType, bool)> {
+        match e {
             Expr::Identifier(_) => Some((ElementType::I64, true)),
             _ => None,
-        };
-        let mut prover = SmtProver::new();
+        }
+    }
+
+    /// Lowers the fact `lhs op rhs == 0` on i64 values to its integer form.
+    fn add_i64_fact(
+        prover: &mut SmtProver,
+        lhs: &str,
+        op: BinaryOp,
+        rhs: &str,
+    ) -> Result<(), String> {
+        let fact = i64_fact(lhs, op, rhs);
         prover
-            .add_constraint(&fact, &i64_names)
-            .expect("a fact the prover can model");
+            .lower_expr(&fact, &i64_names, None, Some(Sort::Bool))
+            .map(|_| ())
+    }
+
+    /// A fact with no integer form, but with a bit-vector form, is kept for a bit-vector query.
+    #[test]
+    fn a_fact_with_only_a_bit_vector_form_is_kept() {
+        let mut prover = SmtProver::new();
+        let fact = i64_fact("x", BinaryOp::BitXor, "y");
+        assert_eq!(prover.add_constraint(&fact, &i64_names), Ok(()));
+        assert!(
+            prover.bit_facts,
+            "the fact did not mark the facts for a bit-vector query"
+        );
+        assert!(prover.assertions.is_empty(), "the fact got an integer form");
+        // `/` has no bit-vector form, and `^` has no integer form.
+        let both = Expr::LogicalOp(LogicalOpExpr::new(
+            Box::new(i64_fact("x", BinaryOp::Div, "y")),
+            LogicalOp::And,
+            Box::new(i64_fact("x", BinaryOp::BitXor, "y")),
+            Span::default(),
+        ));
+        let mut prover = SmtProver::new();
+        assert!(prover.add_constraint(&both, &i64_names).is_err());
+    }
+
+    /// Lower `lhs op rhs` as a fact on i64 values and say whether z3 needs nonlinear arithmetic.
+    fn needs_nonlinear(lhs: &str, op: BinaryOp, rhs: &str) -> bool {
+        let mut prover = SmtProver::new();
+        add_i64_fact(&mut prover, lhs, op, rhs).expect("a fact the prover can model");
         prover.nonlinear
     }
 
     #[test]
-    fn only_a_product_or_remainder_of_two_unknowns_is_nonlinear() {
+    fn a_shift_by_a_constant_and_a_mask_of_low_bits_are_linear() {
+        assert!(!needs_nonlinear("x", BinaryOp::Shl, "3"));
+        assert!(!needs_nonlinear("x", BinaryOp::Shr, "3"));
+        assert!(!needs_nonlinear("x", BinaryOp::BitAnd, "255"));
+        assert!(!needs_nonlinear("255", BinaryOp::BitAnd, "x"));
+    }
+
+    #[test]
+    fn the_prover_says_which_shift_or_mask_it_cannot_read() {
+        let not_constant = "a shift by a value that is not a constant";
+        let not_low_bits = "a `&` with no constant of the form 2^k - 1, which keeps the low bits";
+        for (lhs, op, rhs, error) in [
+            ("x", BinaryOp::Shl, "y", not_constant),
+            ("x", BinaryOp::Shr, "y", not_constant),
+            ("x", BinaryOp::BitAnd, "254", not_low_bits),
+            ("x", BinaryOp::BitAnd, "y", not_low_bits),
+            ("x", BinaryOp::BitOr, "1", "the `BitOr` operator"),
+            ("x", BinaryOp::BitXor, "1", "the `BitXor` operator"),
+        ] {
+            let mut prover = SmtProver::new();
+            assert_eq!(
+                add_i64_fact(&mut prover, lhs, op.clone(), rhs),
+                Err(error.to_string()),
+                "{lhs} {op:?} {rhs}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_mask_keeps_the_low_bits_only_when_it_is_two_to_the_k_minus_one() {
+        assert_eq!(low_bit_mask("0"), Some(Some(0)));
+        assert_eq!(low_bit_mask("1"), Some(Some(1)));
+        assert_eq!(low_bit_mask("255"), Some(Some(8)));
+        assert_eq!(low_bit_mask("18446744073709551615"), Some(Some(64)));
+        assert_eq!(low_bit_mask("(- 1)"), Some(None));
+        assert_eq!(low_bit_mask("254"), None);
+        assert_eq!(low_bit_mask("256"), None);
+        assert_eq!(low_bit_mask("(- 2)"), None);
+    }
+
+    /// One question asked in two places has one text only when each name of an unknown value
+    /// gets a new number.
+    #[test]
+    fn the_unknown_values_of_a_quotient_and_a_shift_get_new_numbers() {
+        for prefix in ["quotient.undefined.", "shift.undefined."] {
+            assert_eq!(numbered_prefix(&format!("|{prefix}7|")), Some(prefix));
+        }
+    }
+
+    #[test]
+    fn only_a_product_quotient_or_remainder_of_two_unknowns_is_nonlinear() {
         assert!(!needs_nonlinear("x", BinaryOp::Mul, "3"));
         assert!(!needs_nonlinear("3", BinaryOp::Mul, "x"));
+        assert!(!needs_nonlinear("x", BinaryOp::Div, "10"));
+        assert!(!needs_nonlinear("x", BinaryOp::Div, "-10"));
         assert!(!needs_nonlinear("x", BinaryOp::Rem, "10"));
         assert!(!needs_nonlinear("x", BinaryOp::Add, "y"));
         assert!(needs_nonlinear("x", BinaryOp::Mul, "y"));
+        assert!(needs_nonlinear("x", BinaryOp::Div, "y"));
         assert!(needs_nonlinear("x", BinaryOp::Rem, "y"));
     }
 
@@ -1515,7 +1849,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
         let mut prover = SmtProver::new();
         prover.add_smt("(< 2 1)".to_string());
-        assert_eq!(prover.prove_and_save(Some(&folder)), Ok(false));
+        assert_eq!(prover.prove_and_save(Some(&folder), false), Ok(false));
         let calls = std::fs::read_to_string(folder.join("calls.txt")).unwrap();
         let hash = calls.split(' ').next().unwrap();
         let query = std::fs::read_to_string(folder.join(format!("{hash}.smt2"))).unwrap();

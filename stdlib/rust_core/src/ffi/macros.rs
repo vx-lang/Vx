@@ -15,7 +15,7 @@
 #[macro_export]
 macro_rules! instantiate_option_ffi {
     ($type_name:ident, $type:ty) => {
-        paste::paste! {
+        pastey::paste! {
             #[no_mangle]
             pub extern "C" fn [<vx_option_new_some_ $type_name>](val: $type) -> *mut std::ffi::c_void {
                 let opt: Box<Option<$type>> = Box::new(Some(val));
@@ -62,7 +62,7 @@ macro_rules! instantiate_option_ffi {
 #[macro_export]
 macro_rules! instantiate_hash_map_ffi {
     ($name:ident, $k:ty, $v:ty) => {
-        paste::paste! {
+        pastey::paste! {
             #[no_mangle]
             pub extern "C" fn [<vx_hash_map_new_ $name>]() -> *mut std::ffi::c_void {
                 let map: Box<std::collections::HashMap<$k, $v>> = Box::new(std::collections::HashMap::new());
@@ -113,7 +113,7 @@ macro_rules! instantiate_hash_map_ffi {
 #[macro_export]
 macro_rules! instantiate_hash_set_ffi {
     ($name:ident, $t:ty) => {
-        paste::paste! {
+        pastey::paste! {
             #[no_mangle]
             pub extern "C" fn [<vx_hash_set_new_ $name>]() -> *mut std::ffi::c_void {
                 let set: Box<std::collections::HashSet<$t>> = Box::new(std::collections::HashSet::new());
@@ -359,12 +359,8 @@ macro_rules! instantiate_string_ffi {
             if ptr.is_null() {
                 return std::ptr::null();
             }
-            // Note: This forces an allocation of a CString, which we must leak or store.
-            // For simplicity and safety in a quick binding, we could return a leaked ptr,
-            // but that's a memory leak.
-            // A better approach is to modify the string in place to append a null byte if it doesn't have one,
-            // or just use `as_ptr()` if we know it won't be used past its lifetime, but it needs a null terminator.
-            // For now, let's leak a CString.
+            // The copy belongs to the caller, who releases it with `vx_string_free_c_str`. A
+            // pointer into the string itself would dangle once the string drops or grows.
             let s = unsafe { &*(ptr as *mut String) };
             let c_string = std::ffi::CString::new(s.clone()).unwrap();
             c_string.into_raw()
@@ -387,10 +383,11 @@ macro_rules! instantiate_string_ffi {
         }
 
         #[no_mangle]
-        pub extern "C" fn vx_string_free_c_str(c_str: *mut std::ffi::c_char) {
+        pub extern "C" fn vx_string_free_c_str(c_str: *mut std::ffi::c_char) -> i32 {
             if !c_str.is_null() {
                 let _ = unsafe { std::ffi::CString::from_raw(c_str) };
             }
+            0
         }
 
         #[no_mangle]

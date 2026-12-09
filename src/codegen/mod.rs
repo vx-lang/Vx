@@ -199,7 +199,7 @@ pub fn lower_to_llvm<'c>(context: &'c Context, module: &mut Module<'c>) -> Resul
     // the note on the copy of this pipeline in src/driver.rs. `vx-expand-narrow-floats` also runs
     // first, before a pass folds a conversion of a constant with MLIR's own rounding.
     let mut pipeline =
-        "builtin.module(vx-expand-narrow-floats,vx-count-callbacks,vx-libc-externs-to-llvm,vx-check-tensor-allocs,convert-vx-to-standard,vx-remove-unseen-drop-scopes,vx-check-integer-division,vx-reorderable-reductions,vx-expand-narrow-floats,arith-expand{include-f8e8m0=true},vx-to-llvm,arith-expand{include-bf16=true},".to_string();
+        "builtin.module(vx-expand-narrow-floats,vx-count-callbacks,vx-libc-externs-to-llvm,vx-check-tensor-allocs,convert-vx-to-standard,vx-remove-unseen-drop-scopes,vx-check-integer-division,vx-check-tensor-sizes,vx-reorderable-reductions,vx-expand-narrow-floats,arith-expand{include-f8e8m0=true},vx-to-llvm,arith-expand{include-bf16=true},".to_string();
     // `vx-libc-externs-to-llvm` makes a program's `malloc` and `free` the `llvm.func` that
     // the task lowering and finalize-memref-to-llvm reuse, so neither declares a second one.
     // symbol-dce drops the declarations that nothing calls.

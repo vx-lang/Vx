@@ -206,8 +206,7 @@ impl<'a> TypeChecker<'a> {
             {
                 // See the same call in `check_statement`: the values a mutable borrow is
                 // about to drop have to be read before the arguments are checked.
-                let before = self.consteval_snapshot();
-                let scopes = self.consteval_scopes();
+                let before = self.values_before_a_call(expr);
                 let saved_borrows = self.borrows_before_statement();
                 // With a `tail`, the last statement is not the block's value either.
                 self.value_unused = *has_semi || i != last || tail.is_some() || block_unused;
@@ -237,7 +236,7 @@ impl<'a> TypeChecker<'a> {
                 };
                 self.restore_borrows_keeping_held(saved_borrows);
                 self.borrow.add_back(given);
-                self.settle_mut_borrow_call(expr, &before, &scopes);
+                self.settle_mut_borrow_call(expr, before);
                 // `check_statement` asks this of every other statement.
                 self.check_frame_escape(s);
             } else {
@@ -326,6 +325,20 @@ impl<'a> TypeChecker<'a> {
         if is_enum_variant {
             if let Expr::FunctionCall(fc) = expr {
                 if let Some((enum_name, variant)) = fc.name.rsplit_once("::") {
+                    // The name of the call prints the type arguments, as in
+                    // `Option<i32>::Some`. They are in `owner_type_args` too, so the variant
+                    // takes them from there and keeps only the name of the enum.
+                    let enum_name = match enum_name.split_once('<') {
+                        Some((base, _)) => {
+                            assert!(
+                                fc.owner_type_args.is_some(),
+                                "the call `{}` has its type arguments only in its name",
+                                fc.name
+                            );
+                            base
+                        }
+                        None => enum_name,
+                    };
                     let mut payload = None;
                     if !fc.args.is_empty() {
                         let mut args = Vec::new();

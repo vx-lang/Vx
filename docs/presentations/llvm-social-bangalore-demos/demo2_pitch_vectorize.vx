@@ -1,0 +1,53 @@
+// Demo 2A: A proved `requires n % 4 == 0` contract turns 4 narrow stores
+//          (`st.global.b16`) into 1 wide store (`st.global.v2.b32`) in PTX.
+//
+// Emit PTX and compare the two entry points:
+//   source config.local && env -u VX_GPU_CHIP ./target/debug/vxc docs/presentations/llvm-social-bangalore-demos/demo2_pitch_vectorize.vx --host default --machine fleet/h100-sxm.vx --emit-ptx -o /tmp/pitch.ptx
+
+pub fn write_rows_unaligned(
+out : &mut Tensor<bf16, [?, ?], Memory::HBM>,
+blocks : i32
+) -> void {
+  spawn on(Topology::Device) {
+    for b in 0..blocks across blocks {
+      for r in 0..4 across lanes(32) {
+        let row = b * 4 + r;
+        let v = (10 * b + r) as f32;
+        out[row][0] = v as bf16;
+        out[row][1] = (v + 1.0) as bf16;
+        out[row][2] = (v + 2.0) as bf16;
+        out[row][3] = (v + 3.0) as bf16;
+      }
+    }
+  }
+  return;
+}
+
+pub fn write_rows_aligned(
+out : &mut Tensor<bf16, [?, ?n], Memory::HBM>,
+blocks : i32
+) -> void
+requires n % 4 == 0
+{
+  spawn on(Topology::Device) {
+    for b in 0..blocks across blocks {
+      for r in 0..4 across lanes(32) {
+        let row = b * 4 + r;
+        let v = (10 * b + r) as f32;
+        out[row][0] = v as bf16;
+        out[row][1] = (v + 1.0) as bf16;
+        out[row][2] = (v + 2.0) as bf16;
+        out[row][3] = (v + 3.0) as bf16;
+      }
+    }
+  }
+  return;
+}
+
+fn main() -> i32 {
+  // Pitch is 8: the SMT solver proves 8 % 4 == 0 at compile time.
+  let mut out = transfer(Tensor<bf16, [8, 8]>::fill(0.0 as bf16), Memory::HBM);
+  write_rows_unaligned(&mut out, 2);
+  write_rows_aligned(&mut out, 2);
+  return 0;
+}

@@ -304,6 +304,13 @@ impl<'a> Parser<'a> {
             || (self.check(&TokenType::Unsafe) && matches!(self.peek_n(1).kind, TokenType::Fn))
     }
 
+    /// One side of a `where Reachable<A, B>` clause: a bare name or a `Topology::X` reference.
+    fn parse_reachable_side(&mut self) -> ParseResult<'a, crate::syntax::ReachableSide> {
+        let bare = !self.check(&TokenType::Topology);
+        let topology = self.parse_topology_operand()?;
+        Ok(crate::syntax::ReachableSide { topology, bare })
+    }
+
     /// The type after a function's `->`.
     fn parse_recorded_return_type(&mut self) -> ParseResult<'a, Type> {
         let start = self.pos;
@@ -423,7 +430,8 @@ impl<'a> Parser<'a> {
         // topologies, not memory spaces. It was called `Transfer<A, B>` until Vx#353, which is
         // the name the edge lowering now uses (`impl Transfer<Memory::A, Memory::B> for
         // Topology::X`) with a different kind of argument -- so the two had to part.
-        let mut where_transfers: Vec<(crate::symbol::Symbol, crate::symbol::Symbol)> = Vec::new();
+        let mut where_transfers: Vec<(crate::syntax::ReachableSide, crate::syntax::ReachableSide)> =
+            Vec::new();
         let where_start = self.pos;
         if self.match_token(&TokenType::Where) {
             loop {
@@ -445,11 +453,11 @@ impl<'a> Parser<'a> {
                     )));
                 }
                 self.consume(&TokenType::LeftAngle, "Expected '<' after Reachable")?;
-                let a = self.expect_identifier("Expected a topology name in Reachable<A, B>")?;
+                let a = self.parse_reachable_side()?;
                 self.consume(&TokenType::Comma, "Expected ',' in Reachable<A, B>")?;
-                let b = self.expect_identifier("Expected a topology name in Reachable<A, B>")?;
+                let b = self.parse_reachable_side()?;
                 self.consume(&TokenType::RightAngle, "Expected '>' after Reachable<A, B>")?;
-                where_transfers.push((a.into(), b.into()));
+                where_transfers.push((a, b));
                 if !self.match_token(&TokenType::Comma) {
                     break;
                 }
@@ -528,6 +536,8 @@ impl<'a> Parser<'a> {
         let mut offload = false;
         let mut levels: Option<Vec<crate::arch::Level>> = None;
         let mut count: Option<u64> = None;
+        let mut isa: Option<crate::symbol::Symbol> = None;
+        let mut features: Option<Vec<crate::symbol::Symbol>> = None;
 
         while !self.check(&TokenType::RightBrace) && !self.check(&TokenType::Eof) {
             // `transfer Memory::<From> -> Memory::<To> : <cost> [relaxed|sync]` -- a declared
@@ -697,6 +707,59 @@ impl<'a> Parser<'a> {
                         }
                     };
                 }
+                "isa" => {
+                    let mut name = match &self.advance().kind {
+                        TokenType::Identifier(s) => String::from(&**s),
+                        other => {
+                            return Err(self.error(&format!(
+                                "`isa:` expects a CPU name such as sifive-u74, got {:?}",
+                                other
+                            )))
+                        }
+                    };
+                    while self.match_token(&TokenType::Minus) {
+                        match &self.advance().kind {
+                            TokenType::Identifier(s) => {
+                                name.push('-');
+                                name.push_str(s);
+                            }
+                            other => {
+                                return Err(self.error(&format!(
+                                    "`isa:` expects a name after '-', got {:?}",
+                                    other
+                                )))
+                            }
+                        }
+                    }
+                    isa = Some(crate::symbol::Symbol::from(name.as_str()));
+                }
+
+                "features" => {
+                    self.consume(&TokenType::LeftBracket, "Expected '[' after 'features'")?;
+                    let mut listed: Vec<crate::symbol::Symbol> = Vec::new();
+                    while !self.check(&TokenType::RightBracket) && !self.check(&TokenType::Eof) {
+                        listed.push(match &self.advance().kind {
+                            TokenType::Identifier(s) => crate::symbol::Symbol::from(&**s),
+                            other => {
+                                return Err(self.error(&format!(
+                                "`features:` expects extension names such as v or zfh, got {:?}",
+                                other
+                            )))
+                            }
+                        });
+                        if !self.match_token(&TokenType::Comma) {
+                            break;
+                        }
+                    }
+                    self.consume(&TokenType::RightBracket, "Expected ']' after features list")?;
+                    if listed.is_empty() {
+                        return Err(self.error(
+                            "`features:` is empty, which says nothing; omit the field to leave it unstated",
+                        ));
+                    }
+                    features = Some(listed);
+                }
+
                 other => return Err(self.error(&format!("Unknown topology field '{}'", other))),
             }
             self.match_token(&TokenType::Comma);
@@ -741,6 +804,8 @@ impl<'a> Parser<'a> {
                 levels,
                 offload,
                 count,
+                isa,
+                features,
             },
         })
     }
@@ -2725,6 +2790,7 @@ fn distributed_matmul(a: Ref<Tensor<f32, [?, ?]>, Memory::CPU_DRAM>, b: Ref<Tens
                     span: _,
                     arrivals: _,
                     max_registers: _,
+                    split: _,
                 })),
             span: _,
         }) = &func.body[0]
@@ -3056,7 +3122,7 @@ fn distributed_matmul(a: Ref<Tensor<f32, [?, ?]>, Memory::CPU_DRAM>, b: Ref<Tens
                 if let Expr::MemberAccess(MemberAccessExpr {
                     base: inner_obj,
                     member,
-                    struct_name: _,
+                    struct_ty: _,
                     span: _,
                 }) = &**obj
                 {
@@ -3110,6 +3176,7 @@ fn distributed_matmul(a: Ref<Tensor<f32, [?, ?]>, Memory::CPU_DRAM>, b: Ref<Tens
                     span: _,
                     arrivals: _,
                     max_registers: _,
+                    split: _,
                 })),
             span: _,
         }) = &func.body[0]
