@@ -1,0 +1,28 @@
+//===- jobs_with_legacy_codegen_keeps_the_instances_of_an_unused_library_function.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `--std-path .` makes the repository a root of the standard library. The imported library has a
+// function that nothing calls. That function makes an instance of the generic `pick` for floats,
+// and then has a type error. A normal `--legacy-codegen` compile does not report the error, and
+// it keeps the instance. `-j 2 --legacy-codegen` must give the same bytes, so it keeps it too.
+//
+// RUN: vxc --std-path . --legacy-codegen --emit-mlir %s > %t.seq
+// RUN: vxc --std-path . -j 2 --legacy-codegen --emit-mlir %s > %t.j2 2> %t.err
+// RUN: FileCheck --check-prefix=MLIR %s < %t.seq
+// RUN: FileCheck --check-prefix=PATH %s < %t.err
+// RUN: (cmp %t.seq %t.j2 && echo "same bytes at -j 2") | FileCheck --check-prefix=J2 %s
+
+import tests::modules::jobs_library_with_a_flaw_that_makes_an_instance;
+
+fn main() -> i32 {
+  return add_one(41);
+}
+
+// The instance is in the normal compile, so the comparison below covers it.
+// MLIR: func.func @pick$
+// PATH: [parallel-frontend] emitted module with -j 2
+// J2: same bytes at -j 2
