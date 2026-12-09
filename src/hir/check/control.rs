@@ -21,7 +21,7 @@ use crate::hir::check_state::{
 };
 use crate::hir::prover::substitute_names;
 use crate::symbol::Symbol;
-use crate::syntax::expr::visit_expr;
+use crate::syntax::expr::{bool_literal, can_match_no_arm, visit_expr};
 use std::collections::HashMap;
 
 /// What running a `comptime` block produced.
@@ -2019,6 +2019,10 @@ impl<'a> TypeChecker<'a> {
                 self.consteval.constraints =
                     facts_after_branches(start, ends_after, &self.old_values);
 
+                // With only number or string arms, a value can match no arm and end the `match`.
+                let ends_with_no_arm =
+                    expr_ty != Type::Unknown && cases.is_none() && can_match_no_arm(arms);
+
                 // Coverage. An enum or a `bool` can be enumerated, so a missing case is a fact
                 // about the match wherever it sits: the uncovered value falls through, and if
                 // every written arm returns, the function falls off its end carrying whatever
@@ -2075,6 +2079,15 @@ impl<'a> TypeChecker<'a> {
                         && (!crate::syntax::is_void_ty(ty) || crate::syntax::is_never_ty(ty))
                 });
                 if match_ty.is_none() && read && !self.speculating {
+                    if ends_with_no_arm {
+                        self.errors.error_with_code(
+                            crate::diagnostic::DiagnosticCode::E3028,
+                            "this `match` has no `_` arm, so an unmatched input ends it with no \
+                             value and no `return`. Add a `_` arm."
+                                .to_string(),
+                            Some(crate::diagnostic::SourceSpan::from_ast_span(match_span)),
+                        );
+                    }
                     for arm in arms_that_can_end {
                         // An arm that the compiler wrote has no place in the source.
                         let at = if arm == Span::default() {
@@ -2859,24 +2872,6 @@ fn is_a_condition(e: &Expr) -> bool {
         Expr::LogicalOp(l) => is_a_condition(&l.lhs) && is_a_condition(&l.rhs),
         Expr::UnaryOp(u) if matches!(u.op, UnaryOp::Not) => is_a_condition(&u.expr),
         _ => false,
-    }
-}
-
-/// Whether a value can match no arm of `arms`, so that the code after the `match` runs with no
-/// arm before it. This is so when each arm is a number or a string. The checker refuses a `match`
-/// on a `bool` or an enum that does not cover each case (E3020).
-fn can_match_no_arm(arms: &[crate::syntax::MatchArm]) -> bool {
-    arms.iter()
-        .all(|arm| matches!(&arm.pattern, Pattern::Literal(lit) if bool_literal(lit).is_none()))
-}
-
-/// `true` or `false`, when the literal of a pattern is one of them.
-fn bool_literal(lit: &Expr) -> Option<crate::symbol::Symbol> {
-    match lit {
-        Expr::Identifier(id) if matches!(id.name.as_ref(), "true" | "false") => {
-            Some(id.name.clone())
-        }
-        _ => None,
     }
 }
 

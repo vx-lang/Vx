@@ -908,7 +908,7 @@ pub fn statement_always_exits(stmt: &Statement, never: &dyn Fn(&str) -> bool) ->
                 ..
             }) => block_always_exits(then_block, never) && block_always_exits(else_block, never),
             Expr::Match(MatchExpr { arms, .. }) => {
-                !arms.is_empty() && arms.iter().all(|a| block_always_exits(&a.body, never))
+                !can_match_no_arm(arms) && arms.iter().all(|a| block_always_exits(&a.body, never))
             }
             Expr::FunctionCall(c) => is_abort_or_panic(c) || never(c.name.as_ref()),
             Expr::UnsafeBlock(UnsafeBlockExpr { stmts, .. }) => block_always_exits(stmts, never),
@@ -922,6 +922,24 @@ pub fn statement_always_exits(stmt: &Statement, never: &dyn Fn(&str) -> bool) ->
         // A `loop` that no `break` leaves ends only through a `return` or the end of the program.
         Statement::Loop(l) => !breaks_out_of_loop(&l.body),
         _ => false,
+    }
+}
+
+/// Whether a value can match no arm of `arms`, so that the code after the `match` runs with no
+/// arm before it. This is so when each arm is a number or a string, and when there is no arm.
+/// The checker refuses a `match` on a `bool` or an enum that does not cover each case (E3020).
+pub fn can_match_no_arm(arms: &[MatchArm]) -> bool {
+    arms.iter()
+        .all(|arm| matches!(&arm.pattern, Pattern::Literal(lit) if bool_literal(lit).is_none()))
+}
+
+/// `true` or `false`, when the literal of a pattern is one of them.
+pub fn bool_literal(lit: &Expr) -> Option<Symbol> {
+    match lit {
+        Expr::Identifier(id) if matches!(id.name.as_ref(), "true" | "false") => {
+            Some(id.name.clone())
+        }
+        _ => None,
     }
 }
 
