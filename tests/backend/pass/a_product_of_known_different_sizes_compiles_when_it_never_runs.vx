@@ -1,0 +1,48 @@
+//===- a_product_of_known_different_sizes_compiles_when_it_never_runs.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// At `-O1` and higher, the compiler copies `ones` into `main` and learns the sizes of the
+// matrices. `a @ b` then has a 2 x 3 and a 4 x 2 matrix, but `n` is never 5, so the program never
+// computes it. The program must compile at every level and print both lines. `a @ d` has sizes
+// that match, and its result must stay correct.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s
+// RUN: vxc -O1 %s 2>&1 | FileCheck %s
+// RUN: vxc -O2 %s 2>&1 | FileCheck %s
+// RUN: vxc -O3 %s 2>&1 | FileCheck %s
+// CHECK: {{^}}3{{$}}
+// CHECK-NEXT: {{^}}end{{$}}
+
+fn ones(rows : i64, columns : i64) -> Tensor<f32, [?, ?]> {
+  let mut t : Tensor<f32, [?, ?]> = unsafe {
+    Tensor<f32, [?, ?]>::uninit([rows, columns])
+  };
+  for i in 0..rows {
+    for j in 0..columns {
+      t[i][j] = 1.0;
+    }
+  }
+  return t;
+}
+
+fn main() -> i32 {
+  let a = ones(2, 3);
+  let b = ones(4, 2);
+  let d = ones(3, 2);
+  let good = &a @ &d;
+  println!("{}", good[0][0]);
+  let mut n : i32 = 3;
+  while n > 0 {
+    if n == 5 {
+      let c = &a @ &b;
+      println!("{}", c[0][0]);
+    }
+    n = n - 1;
+  }
+  println!("end");
+  return 0;
+}

@@ -266,6 +266,7 @@ def Vx_CheckSameSizeOp : Vx_Op<"check_same_size", [MemoryEffects<[MemWrite]>]> {
     let summary = "Stops the program when two sizes differ.";
     let arguments = (ins Index:$first, Index:$second, StrAttr:$message);
     let assemblyFormat = "$first `,` $second `,` $message attr-dict";
+    let hasCanonicalizeMethod = 1;
 }
 
 // The op of a lane routine. Each one has two expansions, and each expansion

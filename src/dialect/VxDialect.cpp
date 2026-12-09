@@ -1,7 +1,10 @@
 #include "VxDialect.h"
 #include "mlir/CAPI/IR.h"
+#include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/DialectImplementation.h"
+#include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/Remarks.h"
 #include "mlir/Transforms/InliningUtils.h"
 
@@ -17,6 +20,30 @@ using namespace mlir::vx;
 #include "VxOps.cpp.inc"
 
 #define DEBUG_TYPE "vx-dialect"
+
+// A check of two known sizes that differ always stops the program, so the
+// linalg ops after it in its block never run. The check stays, and the pattern
+// erases those ops. Their folds can give them operands with known sizes that
+// do not match, and MLIR rejects such an op.
+LogicalResult CheckSameSizeOp::canonicalize(CheckSameSizeOp op,
+                                            PatternRewriter &rewriter) {
+  std::optional<int64_t> first = getConstantIntValue(op.getFirst());
+  std::optional<int64_t> second = getConstantIntValue(op.getSecond());
+  if (!first || !second || *first == *second)
+    return failure();
+  SmallVector<Operation *> unreached;
+  for (Operation *next = op->getNextNode(); next; next = next->getNextNode()) {
+    auto linalgOp = dyn_cast<linalg::LinalgOp>(next);
+    // An op on tensors has results that other ops use.
+    if (linalgOp && linalgOp.hasPureBufferSemantics())
+      unreached.push_back(next);
+  }
+  if (unreached.empty())
+    return failure();
+  for (Operation *unreachedOp : unreached)
+    rewriter.eraseOp(unreachedOp);
+  return success();
+}
 
 // A function with a size check can be inlined. A function with any other `vx`
 // op cannot.
