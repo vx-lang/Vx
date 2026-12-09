@@ -245,6 +245,83 @@ impl BigInt {
     return unsafe { String::from_raw(ptr) };
   }
 
+  /// The number `v`.
+  pub fn from_u128(v : u128) -> BigInt {
+    let mut limbs = Vec<u32>::with_capacity(4);
+    for i in 0..4 {
+      limbs.push((v >> (32u128 * (i as u128))) as u32);
+    }
+    return BigInt::make(false, limbs);
+  }
+
+  /// The number as a `u64`, or `None` when it is negative or does not fit.
+  pub fn to_u64(self : &BigInt) -> Option<u64> {
+    if self.negative || self.limbs.len() > 2 {
+      return Option<u64>::None();
+    }
+    return Option<u64>::Some(limbs_u64(&self.limbs));
+  }
+
+  /// The number of bits of the magnitude without zeros in front: 0 for 0, 1 for 1, 3 for 5.
+  pub fn bit_len(self : &BigInt) -> u64 {
+    let n = self.limbs.len();
+    if n == 0 {
+      return 0u64;
+    }
+    let top = self.limbs.get(n - 1);
+    return LIMB_BITS * ((n - 1) as u64) + (LIMB_BITS - u64::from(top.leading_zeros()));
+  }
+
+  /// The magnitude times `2^bits`, with the sign of `self`. Stops the program when the result
+  /// needs more limbs than a `Vec` can hold.
+  pub fn shift_left(self : &BigInt, bits : u64) -> BigInt {
+    if self.is_zero() {
+      return BigInt::zero();
+    }
+    let limb_shift = bits / LIMB_BITS;
+    if limb_shift + (self.limbs.len() as u64) >= 2147483647u64 {
+      panic("BigInt::shift_left: the result is too large");
+    }
+    let mut limbs = zero_limbs(limb_shift as i32);
+    let moved = shift_left_limbs(&self.limbs, bits % LIMB_BITS);
+    for i in 0..moved.len() {
+      limbs.push(moved.get(i));
+    }
+    return BigInt::make(self.negative, limbs);
+  }
+
+  /// The magnitude divided by `2^bits` and rounded down, with the sign of `self`. So a negative
+  /// number rounds toward zero.
+  pub fn shift_right(self : &BigInt, bits : u64) -> BigInt {
+    let limb_shift = bits / LIMB_BITS;
+    if limb_shift >= (self.limbs.len() as u64) {
+      return BigInt::zero();
+    }
+    let mut kept = Vec<u32>::with_capacity(self.limbs.len() - (limb_shift as i32));
+    for i in (limb_shift as i32)..self.limbs.len() {
+      kept.push(self.limbs.get(i));
+    }
+    return BigInt::make(self.negative, shift_right_limbs(&kept, bits % LIMB_BITS));
+  }
+
+  /// The bitwise AND of two numbers that are not negative. Stops the program for a negative
+  /// number.
+  pub fn bit_and(self : &BigInt, other : &BigInt) -> BigInt {
+    return bitwise(self, other, BigIntBitOp::And);
+  }
+
+  /// The bitwise OR of two numbers that are not negative. Stops the program for a negative
+  /// number.
+  pub fn bit_or(self : &BigInt, other : &BigInt) -> BigInt {
+    return bitwise(self, other, BigIntBitOp::Or);
+  }
+
+  /// The bitwise XOR of two numbers that are not negative. Stops the program for a negative
+  /// number.
+  pub fn bit_xor(self : &BigInt, other : &BigInt) -> BigInt {
+    return bitwise(self, other, BigIntBitOp::Xor);
+  }
+
   // A number with the two rules of the type: no zero limb at the top, and no negative zero.
   fn make(negative : bool, limbs : Vec<u32>) -> BigInt {
     let mut l = limbs;
@@ -493,6 +570,48 @@ impl Ord for Rational {
 // Whether `n` is 1.
 fn is_one(n : &BigInt) -> bool {
   return !n.negative && n.limbs.len() == 1 && n.limbs.get(0) == 1u32;
+}
+
+// A bitwise operation of `bit_and`, `bit_or` and `bit_xor`.
+enum BigIntBitOp {
+  And,
+  Or,
+  Xor,
+}
+
+// `op` on two numbers that are not negative, limb by limb. A missing limb is 0.
+fn bitwise(a : &BigInt, b : &BigInt, op : BigIntBitOp) -> BigInt {
+  if a.negative || b.negative {
+    panic("BigInt: a bitwise operation got a negative number");
+  }
+  let n = if a.limbs.len() > b.limbs.len() {
+    a.limbs.len()
+  } else {
+    b.limbs.len()
+  };
+  let mut out = Vec<u32>::with_capacity(n);
+  for i in 0..n {
+    let mut x : u32 = 0u32;
+    if i < a.limbs.len() {
+      x = a.limbs.get(i);
+    }
+    let mut y : u32 = 0u32;
+    if i < b.limbs.len() {
+      y = b.limbs.get(i);
+    }
+    match op {
+      BigIntBitOp::And => {
+        out.push(x & y);
+      },
+      BigIntBitOp::Or => {
+        out.push(x | y);
+      },
+      BigIntBitOp::Xor => {
+        out.push(x ^ y);
+      }
+    }
+  }
+  return BigInt::make(false, out);
 }
 
 // A magnitude of at most two limbs as a `u64`.

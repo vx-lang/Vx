@@ -1,0 +1,120 @@
+//===- std_bigint_shifts_and_bitwise_operations.vx - Vx Compiler --*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Shifts, bit lengths, AND, OR and XOR of `std::bigint`, and its conversions from `u128` and to
+// `u64`, against numbers that Python computed. The last line checks rules such as
+// `(a << k) >> k == a` on random numbers.
+//
+// EXPECT: shift_left=1267650600228229401496703205376 5 0 39614081257132168794624491520 -25769803776;
+// EXPECT: shift_right=9223372036854775808 1 0 4294967296 -3 0;
+// EXPECT: bit_len=0 1 3 65 101;
+// EXPECT: and=17361641477096141040 or=79229300327885548072144535551 xor=79229300310523906595048394511;
+// EXPECT: u128=340282366920938463463374607431768211455;
+// EXPECT: to_u64=18446744073709551615 none none;
+// EXPECT: random: numbers=300 wrong=0;
+import core::option;
+import std::bigint;
+import std::vec;
+
+fn u64_text(v : Option<u64>) -> String {
+  match v {
+    Option<u64>::Some(x) => {
+      return x.to_string();
+    },
+    Option<u64>::None() => {
+      return String::from_literal("none");
+    }
+  }
+}
+
+// The next number of a linear congruential generator.
+fn next_random(state : &mut u64) -> u64 {
+  *state = *state * 6364136223846793005u64 + 1442695040888963407u64;
+  return *state;
+}
+
+// A number of zero to seven limbs that is not negative. Some limbs are all zeros or all ones.
+fn random_natural(state : &mut u64) -> BigInt {
+  let limbs = next_random(state) >> 61u64;
+  let mut n = BigInt::zero();
+  for _i in 0..(limbs as i32) {
+    let r = next_random(state);
+    let mut limb : u64 = r >> 32u64;
+    if (r >> 61u64) == 0u64 {
+      limb = 0u64;
+    }
+    if (r >> 61u64) == 1u64 {
+      limb = 4294967295u64;
+    }
+    n = n.shift_left(32u64).add(&BigInt::from_u64(limb));
+  }
+  return n;
+}
+
+// The number of rules that fail on `count` random numbers.
+fn check_random(count : i32) -> i32 {
+  let mut state : u64 = 4514u64;
+  let mut wrong = 0;
+  let two = BigInt::from_u64(2u64);
+  for _i in 0..count {
+    let a = random_natural(&mut state);
+    let b = random_natural(&mut state);
+    let k = next_random(&mut state) >> 57u64;
+    let mut power = BigInt::from_u64(1u64);
+    for _j in 0..(k as i32) {
+      power = power.mul(&two);
+    }
+    // A shift is a product or a quotient by a power of two.
+    if !a.shift_left(k).eq(&a.mul(&power)) {
+      wrong += 1;
+    }
+    let (q, _r) = a.div_rem(&power);
+    if !a.shift_right(k).eq(&q) {
+      wrong += 1;
+    }
+    if !a.shift_left(k).shift_right(k).eq(&a) {
+      wrong += 1;
+    }
+    // `a & b` and `a | b` add up to `a + b`, and XOR with `b` twice gives `a` back.
+    if !a.bit_and(&b).add(&a.bit_or(&b)).eq(&a.add(&b)) {
+      wrong += 1;
+    }
+    if !a.bit_xor(&b).bit_xor(&b).eq(&a) {
+      wrong += 1;
+    }
+    // A number of `n` bits is below `2^n`, and at least `2^(n - 1)`.
+    let n = a.bit_len();
+    if !a.shift_right(n).is_zero() {
+      wrong += 1;
+    }
+    if n > 0u64 && a.shift_right(n - 1u64).is_zero() {
+      wrong += 1;
+    }
+  }
+  return wrong;
+}
+
+fn main() -> i32 {
+  let one = BigInt::from_u64(1u64);
+  let max = BigInt::from_u64(18446744073709551615u64);
+  println!("shift_left={} {} {} {} {};", one.shift_left(100u64).to_string(), BigInt::from_u64(5u64).shift_left(0u64).to_string(), BigInt::zero().shift_left(1000u64).to_string(), max.shift_left(31u64).to_string(), BigInt::from_i64(-3i64).shift_left(33u64).to_string());
+
+  let p100 = one.shift_left(100u64);
+  println!("shift_right={} {} {} {} {} {};", p100.shift_right(37u64).to_string(), p100.shift_right(100u64).to_string(), p100.shift_right(101u64).to_string(), BigInt::from_u128(18446744073709551621u128).shift_right(32u64).to_string(), BigInt::from_i64(-7i64).shift_right(1u64).to_string(), p100.shift_right(1000000000000u64).to_string());
+
+  println!("bit_len={} {} {} {} {};", BigInt::zero().bit_len(), one.bit_len(), BigInt::from_u64(5u64).bit_len(), one.shift_left(64u64).bit_len(), p100.bit_len());
+
+  let x = BigInt::from_u128(79228162532711081662958600191u128);
+  let y = BigInt::from_u128(1137812536107886282076400u128);
+  println!("and={} or={} xor={};", x.bit_and(&y).to_string(), x.bit_or(&y).to_string(), x.bit_xor(&y).to_string());
+
+  println!("u128={};", BigInt::from_u128(340282366920938463463374607431768211455u128).to_string());
+  println!("to_u64={} {} {};", u64_text(max.to_u64()), u64_text(one.shift_left(64u64).to_u64()), u64_text(BigInt::from_i64(-1i64).to_u64()));
+
+  println!("random: numbers=300 wrong={};", check_random(300));
+  return 0;
+}
