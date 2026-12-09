@@ -289,12 +289,7 @@ def check_blocks(vxc: str, tasks: list[BlockTask], jobs: int) -> list[Failure]:
         results = [check(task) for task in scheduled]
     else:
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            try:
-                results = list(pool.map(check, scheduled))
-            except BaseException:
-                # On Ctrl-C, do not start the blocks that are still waiting.
-                pool.shutdown(wait=False, cancel_futures=True)
-                raise
+            results = list(pool.map(check, scheduled))
     # Sort by `order`, not by path and line: a file given twice is then reported twice in a row,
     # as a serial check reports it.
     return sorted((f for f in results if f is not None), key=lambda f: f.order)

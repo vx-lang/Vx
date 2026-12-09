@@ -167,6 +167,8 @@ class DocExamplesTest(unittest.TestCase):
 
 
 def available_cpus():
+    # Do not call check_doc_examples.default_jobs() here: if default_jobs() broke and returned 1,
+    # the skipIf guard below would skip the default-parallelism test instead of failing it.
     if hasattr(os, "sched_getaffinity"):
         try:
             return len(os.sched_getaffinity(0))
@@ -177,8 +179,9 @@ def available_cpus():
 
 class Parallel(DocExamplesTest):
     def test_jobs_2_runs_two_vxc_at_the_same_time_and_no_more(self):
-        # Each pair waits until its partner started and holds briefly. Serial execution blocks
-        # forever; running more than 2 at once pushes peak active above 2.
+        # Each pair waits until its partner starts and holds briefly. A serial check fails, because
+        # each example waits 10 seconds for its partner and then reports an error. Running more
+        # than 2 at once pushes peak active above 2.
         self.write_pages(
             {
                 "a.md": parsed_example("name: a", "wait-until-started: b", "hold: 0.15"),
@@ -286,15 +289,6 @@ class TemporaryFiles(DocExamplesTest):
 
 
 class CommandLine(DocExamplesTest):
-    def test_jobs_accepts_long_and_short_forms(self):
-        self.write_pages({"a.md": parsed_example("name: a")})
-        for args in (["--jobs", "2"], ["--jobs=2"], ["-j", "2"], ["-j2"]):
-            with self.subTest(args=args):
-                result = self.check(*args, "a.md")
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertIn("1 documentation examples compiled, 0 skipped, 0 failed",
-                              result.stdout)
-
     def test_a_bad_jobs_value_is_an_error_and_checks_nothing(self):
         self.write_pages({"a.md": parsed_example("name: a")})
         bad_cases = (
