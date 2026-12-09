@@ -1725,6 +1725,14 @@ pub(crate) fn substitute_field(
     path: &[crate::symbol::Symbol],
     with: &Expr,
 ) -> Expr {
+    // An argument of a call reads the field too, as in `c.n = inc(c.n)`.
+    if let Expr::FunctionCall(call) = e {
+        let mut call = call.clone();
+        for arg in &mut call.args {
+            *arg = substitute_field(arg, root, path, with);
+        }
+        return Expr::FunctionCall(call);
+    }
     if let Expr::MemberAccess(_) = e {
         if field_path(e).is_some_and(|(r, p)| r == *root && p == path) {
             return with.clone();

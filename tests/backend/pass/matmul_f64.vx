@@ -24,7 +24,7 @@
 // EXPECT:  [24,   24,   24,   24]]
 
 fn custom_matmul(a : Pinned<Tensor<f64, [ 4, 4 ]>, Topology::NPU[0]>,
-b : Pinned<Tensor<f64, [ 4, 4 ]>, Topology::NPU[0]>)
+  b : Pinned<Tensor<f64, [ 4, 4 ]>, Topology::NPU[0]>)
 -> Verified<Tensor<f64, [ 4, 4 ], Memory::NPU_HBM>> {
   let mut result = unsafe { Tensor<f64, [4, 4], Memory::NPU_HBM>::uninit() };
   spawn on(Topology::NPU[0]) {

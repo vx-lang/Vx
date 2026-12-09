@@ -1,0 +1,43 @@
+//===- matmul_into_a_tensor_that_is_too_small_stops_the_program.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `matmul_into(&mut c, &a, &b)` writes the product into `c`. The product of a 2 x 3 and a 3 x 8
+// matrix is 2 x 8. The first `c` has that size. The second one is 2 x 4, so the program must
+// stop, and not write past the end of it.
+// The size that changes comes from a loop, so that the optimizer does not know it.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+// RUN: not vxc --legacy-codegen %s 2>&1 | FileCheck %s
+// RUN: not vxc -O2 %s 2>&1 | FileCheck %s
+// CHECK: {{^}}into 2 x 8: 3{{$}}
+// CHECK-NEXT: {{^}}the sizes of two tensors differ: 8 and 4{{$}}
+// CHECK-NOT: into 2 x 4
+
+fn make(rows : i64, columns : i64) -> Tensor<f32, [?, ?]> {
+  let mut t : Tensor<f32, [?, ?]> = unsafe {
+    Tensor<f32, [?, ?]>::uninit([rows, columns])
+  };
+  for i in 0..rows {
+    for j in 0..columns {
+      t[i][j] = 1.0;
+    }
+  }
+  return t;
+}
+
+fn main() -> i32 {
+  let a = make(2, 3);
+  let b = make(3, 8);
+  let mut columns : i64 = 8;
+  while columns > 2 {
+    let mut c = make(2, columns);
+    matmul_into(&mut c, &a, &b);
+    println!("into 2 x {}: {}", columns, c[1][0]);
+    columns = columns / 2;
+  }
+  return 0;
+}

@@ -133,6 +133,9 @@ public:
 
   // Prints the whole module. Returns false with `error` set on failure.
   bool print(std::string &out, std::string &error);
+  // Prints each kernel on its own, with the tables of constants that it uses,
+  // by kernel name. Returns false with `error` set on failure.
+  bool printEach(llvm::StringMap<std::string> &out, std::string &error);
 
 private:
   gpu::GPUModuleOp module;
@@ -191,6 +194,8 @@ private:
 
   bool type(Type t, std::string &out, Operation *op);
   bool unsignedType(Type t, std::string &out, Operation *op);
+  void header();
+  bool topLevel(Operation &o);
   bool kernel(gpu::GPUFuncOp f);
   bool constantTable(memref::GlobalOp g);
   bool block(Block &b);
@@ -352,37 +357,74 @@ bool Printer::assignResults(ValueRange results, ValueRange values) {
   return true;
 }
 
-bool Printer::print(std::string &out, std::string &error) {
+void Printer::header() {
   os << "// Written by vxc for the Apple GPU.\n";
   os << "#include <metal_stdlib>\n";
   os << "using namespace metal;\n";
-  bool ok = true;
-  for (Operation &o : module.getBody()->getOperations()) {
-    if (o.hasTrait<OpTrait::IsTerminator>())
-      continue;
-    if (auto g = dyn_cast<memref::GlobalOp>(o)) {
-      ok = ok && constantTable(g);
-    } else if (auto f = dyn_cast<gpu::GPUFuncOp>(o)) {
-      if (!f.isKernel()) {
-        ok = fail(f, "a device function that is not a kernel");
-        break;
-      }
-      ok = ok && kernel(f);
-    } else if (auto f = dyn_cast<func::FuncOp>(o)) {
-      ok = fail(f, "a function that a kernel calls and that could not be "
+}
+
+// Prints one op at the top of the device module: a table of constants or a
+// kernel.
+bool Printer::topLevel(Operation &o) {
+  if (o.hasTrait<OpTrait::IsTerminator>())
+    return true;
+  if (auto g = dyn_cast<memref::GlobalOp>(o))
+    return constantTable(g);
+  if (auto f = dyn_cast<gpu::GPUFuncOp>(o)) {
+    if (!f.isKernel())
+      return fail(f, "a device function that is not a kernel");
+    return kernel(f);
+  }
+  if (auto f = dyn_cast<func::FuncOp>(o))
+    return fail(f, "a function that a kernel calls and that could not be "
                    "inlined: " +
                        f.getSymName());
-    } else {
-      ok = fail(&o, "this op at the top of the device module");
-    }
-    if (!ok)
+  return fail(&o, "this op at the top of the device module");
+}
+
+bool Printer::print(std::string &out, std::string &error) {
+  header();
+  bool ok = true;
+  for (Operation &o : module.getBody()->getOperations())
+    if (!(ok = topLevel(o)))
       break;
-  }
   if (!ok || !failure.empty()) {
     error = failure;
     return false;
   }
   out = text;
+  return true;
+}
+
+bool Printer::printEach(llvm::StringMap<std::string> &out, std::string &error) {
+  auto tables = llvm::to_vector(module.getOps<memref::GlobalOp>());
+  bool ok = true;
+  for (Operation &o : module.getBody()->getOperations()) {
+    // A table is checked here, and printed only with the kernels that use it.
+    auto f = dyn_cast<gpu::GPUFuncOp>(o);
+    if (!f || !f.isKernel()) {
+      if (!(ok = topLevel(o)))
+        break;
+      text.clear();
+      continue;
+    }
+    llvm::StringSet<> used;
+    if (auto uses = SymbolTable::getSymbolUses(f))
+      for (const SymbolTable::SymbolUse &use : *uses)
+        used.insert(use.getSymbolRef().getRootReference().getValue());
+    header();
+    for (memref::GlobalOp g : tables)
+      if (used.contains(g.getSymName()) && !(ok = constantTable(g)))
+        break;
+    if (!(ok = ok && kernel(f)))
+      break;
+    out[f.getName()] = std::move(text);
+    text.clear();
+  }
+  if (!ok || !failure.empty()) {
+    error = failure;
+    return false;
+  }
   return true;
 }
 
@@ -755,6 +797,15 @@ bool Printer::op(Operation *o) {
 // value, and each 8 columns of the left tile add one product to it. The GPU
 // adds in an order of its own, so the last bits can differ from the CPU copy.
 bool Printer::laneMatmul(Operation *o) {
+  // A matmul in the code of a subgroup loop runs on the lanes of one
+  // SIMD-group. In the code of a loop of blocks, each SIMD-group of the block
+  // would compute the whole tile, and with `accumulate` two of them would read
+  // and write the same accumulator: a race. Apple GPU lowering does not split
+  // block-level tile matmuls across SIMD-groups, so `laneMatmul` fails the
+  // kernel here.
+  if (!o->hasAttr("subgroup"))
+    return fail(o, "a tile matmul in the code of a loop of blocks, which the "
+                   "SIMD-groups of an Apple GPU cannot split");
   View tiles[3];
   std::string matrix[3], stride[3];
   for (unsigned k = 0; k < 3; ++k) {
@@ -2453,9 +2504,10 @@ LogicalResult structure(gpu::GPUModuleOp m, std::string &error) {
 
 } // namespace
 
-/// The MSL of the kernels in `gpuModule`, or the empty string with `error`
-/// set. Works on a copy, so `gpuModule` does not change.
-std::string mslImageOf(gpu::GPUModuleOp gpuModule, std::string &error) {
+/// A copy of `gpuModule` in the shape that the printer takes, or null with
+/// `error` set. `gpuModule` does not change.
+static OwningOpRef<ModuleOp> structuredCopy(gpu::GPUModuleOp gpuModule,
+                                            std::string &error) {
   MLIRContext *context = gpuModule.getContext();
   DialectRegistry registry;
   func::registerInlinerExtension(registry);
@@ -2466,15 +2518,50 @@ std::string mslImageOf(gpu::GPUModuleOp gpuModule, std::string &error) {
 
   OwningOpRef<ModuleOp> holder = ModuleOp::create(gpuModule.getLoc());
   holder->getBody()->push_back(gpuModule->clone());
-  auto copy = cast<gpu::GPUModuleOp>(holder->getBody()->front());
-  if (failed(structure(copy, error)))
+  if (failed(
+          structure(cast<gpu::GPUModuleOp>(holder->getBody()->front()), error)))
     return {};
-  // `-fweak-relaxed-atomics` marks the module that holds the device module.
+  return holder;
+}
+
+// `-fweak-relaxed-atomics` marks the module that holds the device module.
+static bool weakRelaxedAtomics(gpu::GPUModuleOp gpuModule) {
   auto parent = gpuModule->getParentOfType<ModuleOp>();
-  bool weakRelaxed = parent && parent->hasAttr("vx.weak_relaxed_atomics");
+  return parent && parent->hasAttr("vx.weak_relaxed_atomics");
+}
+
+/// The MSL of the kernels in `gpuModule`, or the empty string with `error`
+/// set. Works on a copy, so `gpuModule` does not change.
+std::string mslImageOf(gpu::GPUModuleOp gpuModule, std::string &error) {
+  OwningOpRef<ModuleOp> holder = structuredCopy(gpuModule, error);
+  if (!holder)
+    return {};
   std::string image;
-  Printer printer(copy, weakRelaxed);
+  Printer printer(cast<gpu::GPUModuleOp>(holder->getBody()->front()),
+                  weakRelaxedAtomics(gpuModule));
   if (!printer.print(image, error))
     return {};
   return image;
+}
+
+/// The MSL of each kernel in `gpuModule` on its own, by kernel name, or an
+/// empty map with `error` set. Each image holds one kernel and the tables of
+/// constants that it uses. Works on a copy, so `gpuModule` does not change.
+llvm::StringMap<std::string> mslImagesOf(gpu::GPUModuleOp gpuModule,
+                                         std::string &error) {
+  OwningOpRef<ModuleOp> holder = structuredCopy(gpuModule, error);
+  if (!holder)
+    return {};
+  llvm::StringMap<std::string> images;
+  Printer printer(cast<gpu::GPUModuleOp>(holder->getBody()->front()),
+                  weakRelaxedAtomics(gpuModule));
+  if (!printer.printEach(images, error))
+    return {};
+  for (auto f : gpuModule.getOps<gpu::GPUFuncOp>()) {
+    if (!images.contains(f.getName())) {
+      error = "the Apple GPU printer lost the kernel " + f.getName().str();
+      return {};
+    }
+  }
+  return images;
 }

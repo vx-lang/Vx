@@ -475,8 +475,8 @@ fn main() -> i32 {
 
 Vx provides a comprehensive set of primitive types:
 
-- **Signed Integers**: `i4`, `i8`, `i16`, `i32`, `i64`, `i128`
-- **Unsigned Integers**: `u4`, `u8`, `u16`, `u32`, `u64`, `u128`
+- **Signed Integers**: `i4`, `i8`, `i16`, `i32`, `i64`, `i128`, `i256`
+- **Unsigned Integers**: `u4`, `u8`, `u16`, `u32`, `u64`, `u128`, `u256`
 - **Size**: `usize`, which holds 0 up to `i64::MAX`
 - **Floating Point**: `f16`, `bf16`, `f32`, `f64`
 - **Boolean**: `bool`
@@ -494,6 +494,15 @@ no run-time check.
 In a contract, the prover reads a cast to `usize` as its value only for a value in range. So
 `requires (x as usize) < 10` holds only when `x` is in 0..10.
 
+### Float to integer casts
+
+`x as T` converts the float `x` to the integer type `T`, rounded toward zero: `3.9 as u64` is 3,
+and `-3.9 as i8` is -3. A value outside `T` gives the nearest end of `T`: `300.0 as u8` is 255,
+and `-1.5 as u64` is 0. NaN gives 0. Rust gives the same values.
+
+A cast to `usize` does not saturate. NaN, or a value outside 0 to `i64::MAX`, stops the program
+with "cast to usize is out of range", as a cast of an integer does.
+
 ### Arrays and Tensors
 
 - **Arrays**: A fixed-size array is a tensor of rank 1. Vx has no `[T; N]` type: write `Tensor<T, [N]>`. An array literal such as `[1, 2, 3]` is a `Tensor<i32, [3]>`.
@@ -509,6 +518,10 @@ Vx uses a **linear type discipline** for resource-owning types. A linear value m
 A tensor's shape is part of its type and is never optional: `Tensor<f32, []>` is a scalar,
 `Tensor<f32, [2, 3]>` a fixed shape, `Tensor<f32, [?, ?]>` one whose extents are run-time values.
 Writing `Tensor<f32>` is a parse error.
+
+`a @ b` needs as many columns in `a` as rows in `b`. The compiler compares the extents that are
+numbers. The program compares a `?` extent when it runs. If the two differ, it stops with a message
+such as `the inner sizes of a matrix product differ: 64 and 2`.
 
 `t.extent(i)` reads the run-time extent of axis `i` as an `i32`, for a literal `i` below the
 rank. `t.len()` is `t.extent(0)`: the extent of the outermost axis, so `for i in 0..t.len()`
@@ -538,8 +551,8 @@ let c = a;  // Error[E4001]: Use of moved or consumed linear variable: a
 
 | Type | Example |
 |------|---------|
-| `i4`, `i8`, `i16`, `i32`, `i64`, `i128` | `let x = 42;` |
-| `u4`, `u8`, `u16`, `u32`, `u64`, `u128` | `let y : u32 = 10;` |
+| `i4`, `i8`, `i16`, `i32`, `i64`, `i128`, `i256` | `let x = 42;` |
+| `u4`, `u8`, `u16`, `u32`, `u64`, `u128`, `u256` | `let y : u32 = 10;` |
 | `f16`, `bf16`, `f32`, `f64` | `let pi = 3.14;` |
 | `bool` | `let flag = true;` |
 

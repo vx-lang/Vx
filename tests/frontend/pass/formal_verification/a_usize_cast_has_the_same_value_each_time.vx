@@ -1,0 +1,39 @@
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s
+//
+// A cast to usize has no value when the value does not fit, and a remainder by 0 has no value.
+// But one cast of the same value has the same value each time, fits or not, and so does one
+// remainder of the same operands. So a fact about `x as usize` proves a goal about `x as usize`.
+//
+// CHECK-NOT: Error
+// CHECK: func.func @main
+
+fn the_result_is_the_cast(x : i64) -> usize
+ensures return == x as usize {
+  return x as usize;
+}
+
+fn cast_is_below(x : i64, n : usize) -> usize
+requires x as usize < n {
+  return n;
+}
+
+fn passes_its_precondition_on(x : i64, n : usize) -> usize
+requires x as usize < n {
+  return cast_is_below(x, n);
+}
+
+fn tests_the_cast_then_calls(x : i64, n : usize) -> usize {
+  if x as usize < n {
+    return cast_is_below(x, n);
+  }
+  return 0usize;
+}
+
+fn the_result_is_the_remainder(a : i64, b : i64) -> i64
+ensures return == a % b {
+  return a % b;
+}
+
+fn main() -> i32 {
+  return 0;
+}
