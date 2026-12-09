@@ -22,7 +22,7 @@ def reservedWords : List String :=
   ["fn", "let", "mut", "for", "in", "if", "else", "loop", "while", "break", "continue", "return",
    "spawn", "tasks", "on", "where", "transfer", "transfer_async", "unroll", "across", "match",
    "Topology", "Memory", "Ref", "Verified", "Distinct", "DisjointRanges", "Pinned",
-   "HardwareState", "struct", "unsafe", "safe", "extern", "pub", "trait", "type", "impl",
+   "Storage", "HardwareState", "struct", "unsafe", "safe", "extern", "pub", "trait", "type", "impl",
    "comptime", "import", "assert", "enum", "as", "grad", "vjp", "jvp", "requires", "ensures",
    "invariant", "macro_rules", "true", "false", "self", "Self", "void", "bool", "i4", "i8", "i16",
    "i32", "i64", "u4", "u8", "u16", "u32", "u64", "usize", "f16", "bf16", "f32", "f64", "_"]
