@@ -5,44 +5,494 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// ByteEncode_12 and ByteDecode_12 of FIPS 203 for one group of two coefficients, and the check
-// that an encapsulation key holds no coefficient of q or more. vxc proves each contract with
-// bit-vector queries. A program proves the round trip from these contracts:
-// tests/frontend/pass/packages/vx_pqc_pack.vx.
+// ByteEncode_d and ByteDecode_d of FIPS 203 for one group of coefficients, for each width d that
+// ML-KEM uses, and the check that an encapsulation key holds no coefficient of q or more. vxc
+// proves each contract with bit-vector queries. A program proves the round trips from these
+// contracts: tests/frontend/pass/packages/vx_pqc_pack.vx.
+//
+// A group is the fewest coefficients of d bits that fill whole bytes. Bit i of a group is bit
+// i % d of coefficient i / d, and bit i % 8 of byte i / 8. `encode_d_byte_j` gives byte j of a
+// group, and `decode_d_coefficient_k` gives coefficient k.
 //===----------------------------------------------------------------------===//
 
-// Two coefficients of 12 bits fill 3 bytes, lowest bit first. Byte 1 holds the top 4 bits of `c0`
-// and the low 4 bits of `c1`.
+// d = 1: eight coefficients of 1 bit fill 1 byte. ML-KEM encodes the message this way.
+
+pub fn encode_1_byte_0(c0 : u32, c1 : u32, c2 : u32, c3 : u32, c4 : u32, c5 : u32, c6 : u32, c7 : u32) -> u32
+requires c0 < 2u32 && c1 < 2u32 && c2 < 2u32 && c3 < 2u32 && c4 < 2u32 && c5 < 2u32 && c6 < 2u32 && c7 < 2u32
+ensures return == (c0 | (c1 << 1u32) | (c2 << 2u32) | (c3 << 3u32) | (c4 << 4u32) | (c5 << 5u32) | (c6 << 6u32) | (c7 << 7u32))
+ensures return < 256u32
+ensures writes_only() {
+  return c0 | (c1 << 1u32) | (c2 << 2u32) | (c3 << 3u32) | (c4 << 4u32) | (c5 << 5u32) | (c6 << 6u32) | (c7 << 7u32);
+}
+
+pub fn decode_1_coefficient_0(b0 : u32) -> u32
+requires b0 < 256u32
+ensures return == (b0 & 1u32)
+ensures return < 2u32
+ensures writes_only() {
+  return b0 & 1u32;
+}
+
+pub fn decode_1_coefficient_1(b0 : u32) -> u32
+requires b0 < 256u32
+ensures return == ((b0 >> 1u32) & 1u32)
+ensures return < 2u32
+ensures writes_only() {
+  return (b0 >> 1u32) & 1u32;
+}
+
+pub fn decode_1_coefficient_2(b0 : u32) -> u32
+requires b0 < 256u32
+ensures return == ((b0 >> 2u32) & 1u32)
+ensures return < 2u32
+ensures writes_only() {
+  return (b0 >> 2u32) & 1u32;
+}
+
+pub fn decode_1_coefficient_3(b0 : u32) -> u32
+requires b0 < 256u32
+ensures return == ((b0 >> 3u32) & 1u32)
+ensures return < 2u32
+ensures writes_only() {
+  return (b0 >> 3u32) & 1u32;
+}
+
+pub fn decode_1_coefficient_4(b0 : u32) -> u32
+requires b0 < 256u32
+ensures return == ((b0 >> 4u32) & 1u32)
+ensures return < 2u32
+ensures writes_only() {
+  return (b0 >> 4u32) & 1u32;
+}
+
+pub fn decode_1_coefficient_5(b0 : u32) -> u32
+requires b0 < 256u32
+ensures return == ((b0 >> 5u32) & 1u32)
+ensures return < 2u32
+ensures writes_only() {
+  return (b0 >> 5u32) & 1u32;
+}
+
+pub fn decode_1_coefficient_6(b0 : u32) -> u32
+requires b0 < 256u32
+ensures return == ((b0 >> 6u32) & 1u32)
+ensures return < 2u32
+ensures writes_only() {
+  return (b0 >> 6u32) & 1u32;
+}
+
+pub fn decode_1_coefficient_7(b0 : u32) -> u32
+requires b0 < 256u32
+ensures return == (b0 >> 7u32)
+ensures return < 2u32
+ensures writes_only() {
+  return b0 >> 7u32;
+}
+
+// d = 4: two coefficients of 4 bits fill 1 byte. ML-KEM-512 and ML-KEM-768 encode the
+// compressed v this way.
+
+pub fn encode_4_byte_0(c0 : u32, c1 : u32) -> u32
+requires c0 < 16u32 && c1 < 16u32
+ensures return == (c0 | (c1 << 4u32))
+ensures return < 256u32
+ensures writes_only() {
+  return c0 | (c1 << 4u32);
+}
+
+pub fn decode_4_coefficient_0(b0 : u32) -> u32
+requires b0 < 256u32
+ensures return == (b0 & 15u32)
+ensures return < 16u32
+ensures writes_only() {
+  return b0 & 15u32;
+}
+
+pub fn decode_4_coefficient_1(b0 : u32) -> u32
+requires b0 < 256u32
+ensures return == (b0 >> 4u32)
+ensures return < 16u32
+ensures writes_only() {
+  return b0 >> 4u32;
+}
+
+// d = 5: eight coefficients of 5 bits fill 5 bytes. ML-KEM-1024 encodes the compressed v this way.
+
+pub fn encode_5_byte_0(c0 : u32, c1 : u32, c2 : u32, c3 : u32, c4 : u32, c5 : u32, c6 : u32, c7 : u32) -> u32
+requires c0 < 32u32 && c1 < 32u32 && c2 < 32u32 && c3 < 32u32 && c4 < 32u32 && c5 < 32u32 && c6 < 32u32 && c7 < 32u32
+ensures return == (c0 | ((c1 & 7u32) << 5u32))
+ensures return < 256u32
+ensures writes_only() {
+  return c0 | ((c1 & 7u32) << 5u32);
+}
+
+pub fn encode_5_byte_1(c0 : u32, c1 : u32, c2 : u32, c3 : u32, c4 : u32, c5 : u32, c6 : u32, c7 : u32) -> u32
+requires c0 < 32u32 && c1 < 32u32 && c2 < 32u32 && c3 < 32u32 && c4 < 32u32 && c5 < 32u32 && c6 < 32u32 && c7 < 32u32
+ensures return == ((c1 >> 3u32) | (c2 << 2u32) | ((c3 & 1u32) << 7u32))
+ensures return < 256u32
+ensures writes_only() {
+  return (c1 >> 3u32) | (c2 << 2u32) | ((c3 & 1u32) << 7u32);
+}
+
+pub fn encode_5_byte_2(c0 : u32, c1 : u32, c2 : u32, c3 : u32, c4 : u32, c5 : u32, c6 : u32, c7 : u32) -> u32
+requires c0 < 32u32 && c1 < 32u32 && c2 < 32u32 && c3 < 32u32 && c4 < 32u32 && c5 < 32u32 && c6 < 32u32 && c7 < 32u32
+ensures return == ((c3 >> 1u32) | ((c4 & 15u32) << 4u32))
+ensures return < 256u32
+ensures writes_only() {
+  return (c3 >> 1u32) | ((c4 & 15u32) << 4u32);
+}
+
+pub fn encode_5_byte_3(c0 : u32, c1 : u32, c2 : u32, c3 : u32, c4 : u32, c5 : u32, c6 : u32, c7 : u32) -> u32
+requires c0 < 32u32 && c1 < 32u32 && c2 < 32u32 && c3 < 32u32 && c4 < 32u32 && c5 < 32u32 && c6 < 32u32 && c7 < 32u32
+ensures return == ((c4 >> 4u32) | (c5 << 1u32) | ((c6 & 3u32) << 6u32))
+ensures return < 256u32
+ensures writes_only() {
+  return (c4 >> 4u32) | (c5 << 1u32) | ((c6 & 3u32) << 6u32);
+}
+
+pub fn encode_5_byte_4(c0 : u32, c1 : u32, c2 : u32, c3 : u32, c4 : u32, c5 : u32, c6 : u32, c7 : u32) -> u32
+requires c0 < 32u32 && c1 < 32u32 && c2 < 32u32 && c3 < 32u32 && c4 < 32u32 && c5 < 32u32 && c6 < 32u32 && c7 < 32u32
+ensures return == ((c6 >> 2u32) | (c7 << 3u32))
+ensures return < 256u32
+ensures writes_only() {
+  return (c6 >> 2u32) | (c7 << 3u32);
+}
+
+pub fn decode_5_coefficient_0(b0 : u32, b1 : u32, b2 : u32, b3 : u32, b4 : u32) -> u32
+requires b0 < 256u32 && b1 < 256u32 && b2 < 256u32 && b3 < 256u32 && b4 < 256u32
+ensures return == (b0 & 31u32)
+ensures return < 32u32
+ensures writes_only() {
+  return b0 & 31u32;
+}
+
+pub fn decode_5_coefficient_1(b0 : u32, b1 : u32, b2 : u32, b3 : u32, b4 : u32) -> u32
+requires b0 < 256u32 && b1 < 256u32 && b2 < 256u32 && b3 < 256u32 && b4 < 256u32
+ensures return == ((b0 >> 5u32) | ((b1 & 3u32) << 3u32))
+ensures return < 32u32
+ensures writes_only() {
+  return (b0 >> 5u32) | ((b1 & 3u32) << 3u32);
+}
+
+pub fn decode_5_coefficient_2(b0 : u32, b1 : u32, b2 : u32, b3 : u32, b4 : u32) -> u32
+requires b0 < 256u32 && b1 < 256u32 && b2 < 256u32 && b3 < 256u32 && b4 < 256u32
+ensures return == ((b1 >> 2u32) & 31u32)
+ensures return < 32u32
+ensures writes_only() {
+  return (b1 >> 2u32) & 31u32;
+}
+
+pub fn decode_5_coefficient_3(b0 : u32, b1 : u32, b2 : u32, b3 : u32, b4 : u32) -> u32
+requires b0 < 256u32 && b1 < 256u32 && b2 < 256u32 && b3 < 256u32 && b4 < 256u32
+ensures return == ((b1 >> 7u32) | ((b2 & 15u32) << 1u32))
+ensures return < 32u32
+ensures writes_only() {
+  return (b1 >> 7u32) | ((b2 & 15u32) << 1u32);
+}
+
+pub fn decode_5_coefficient_4(b0 : u32, b1 : u32, b2 : u32, b3 : u32, b4 : u32) -> u32
+requires b0 < 256u32 && b1 < 256u32 && b2 < 256u32 && b3 < 256u32 && b4 < 256u32
+ensures return == ((b2 >> 4u32) | ((b3 & 1u32) << 4u32))
+ensures return < 32u32
+ensures writes_only() {
+  return (b2 >> 4u32) | ((b3 & 1u32) << 4u32);
+}
+
+pub fn decode_5_coefficient_5(b0 : u32, b1 : u32, b2 : u32, b3 : u32, b4 : u32) -> u32
+requires b0 < 256u32 && b1 < 256u32 && b2 < 256u32 && b3 < 256u32 && b4 < 256u32
+ensures return == ((b3 >> 1u32) & 31u32)
+ensures return < 32u32
+ensures writes_only() {
+  return (b3 >> 1u32) & 31u32;
+}
+
+pub fn decode_5_coefficient_6(b0 : u32, b1 : u32, b2 : u32, b3 : u32, b4 : u32) -> u32
+requires b0 < 256u32 && b1 < 256u32 && b2 < 256u32 && b3 < 256u32 && b4 < 256u32
+ensures return == ((b3 >> 6u32) | ((b4 & 7u32) << 2u32))
+ensures return < 32u32
+ensures writes_only() {
+  return (b3 >> 6u32) | ((b4 & 7u32) << 2u32);
+}
+
+pub fn decode_5_coefficient_7(b0 : u32, b1 : u32, b2 : u32, b3 : u32, b4 : u32) -> u32
+requires b0 < 256u32 && b1 < 256u32 && b2 < 256u32 && b3 < 256u32 && b4 < 256u32
+ensures return == (b4 >> 3u32)
+ensures return < 32u32
+ensures writes_only() {
+  return b4 >> 3u32;
+}
+
+// d = 10: four coefficients of 10 bits fill 5 bytes. ML-KEM-512 and ML-KEM-768 encode the
+// compressed u this way.
+
+pub fn encode_10_byte_0(c0 : u32, c1 : u32, c2 : u32, c3 : u32) -> u32
+requires c0 < 1024u32 && c1 < 1024u32 && c2 < 1024u32 && c3 < 1024u32
+ensures return == (c0 & 255u32)
+ensures return < 256u32
+ensures writes_only() {
+  return c0 & 255u32;
+}
+
+pub fn encode_10_byte_1(c0 : u32, c1 : u32, c2 : u32, c3 : u32) -> u32
+requires c0 < 1024u32 && c1 < 1024u32 && c2 < 1024u32 && c3 < 1024u32
+ensures return == ((c0 >> 8u32) | ((c1 & 63u32) << 2u32))
+ensures return < 256u32
+ensures writes_only() {
+  return (c0 >> 8u32) | ((c1 & 63u32) << 2u32);
+}
+
+pub fn encode_10_byte_2(c0 : u32, c1 : u32, c2 : u32, c3 : u32) -> u32
+requires c0 < 1024u32 && c1 < 1024u32 && c2 < 1024u32 && c3 < 1024u32
+ensures return == ((c1 >> 6u32) | ((c2 & 15u32) << 4u32))
+ensures return < 256u32
+ensures writes_only() {
+  return (c1 >> 6u32) | ((c2 & 15u32) << 4u32);
+}
+
+pub fn encode_10_byte_3(c0 : u32, c1 : u32, c2 : u32, c3 : u32) -> u32
+requires c0 < 1024u32 && c1 < 1024u32 && c2 < 1024u32 && c3 < 1024u32
+ensures return == ((c2 >> 4u32) | ((c3 & 3u32) << 6u32))
+ensures return < 256u32
+ensures writes_only() {
+  return (c2 >> 4u32) | ((c3 & 3u32) << 6u32);
+}
+
+pub fn encode_10_byte_4(c0 : u32, c1 : u32, c2 : u32, c3 : u32) -> u32
+requires c0 < 1024u32 && c1 < 1024u32 && c2 < 1024u32 && c3 < 1024u32
+ensures return == (c3 >> 2u32)
+ensures return < 256u32
+ensures writes_only() {
+  return c3 >> 2u32;
+}
+
+pub fn decode_10_coefficient_0(b0 : u32, b1 : u32, b2 : u32, b3 : u32, b4 : u32) -> u32
+requires b0 < 256u32 && b1 < 256u32 && b2 < 256u32 && b3 < 256u32 && b4 < 256u32
+ensures return == (b0 | ((b1 & 3u32) << 8u32))
+ensures return < 1024u32
+ensures writes_only() {
+  return b0 | ((b1 & 3u32) << 8u32);
+}
+
+pub fn decode_10_coefficient_1(b0 : u32, b1 : u32, b2 : u32, b3 : u32, b4 : u32) -> u32
+requires b0 < 256u32 && b1 < 256u32 && b2 < 256u32 && b3 < 256u32 && b4 < 256u32
+ensures return == ((b1 >> 2u32) | ((b2 & 15u32) << 6u32))
+ensures return < 1024u32
+ensures writes_only() {
+  return (b1 >> 2u32) | ((b2 & 15u32) << 6u32);
+}
+
+pub fn decode_10_coefficient_2(b0 : u32, b1 : u32, b2 : u32, b3 : u32, b4 : u32) -> u32
+requires b0 < 256u32 && b1 < 256u32 && b2 < 256u32 && b3 < 256u32 && b4 < 256u32
+ensures return == ((b2 >> 4u32) | ((b3 & 63u32) << 4u32))
+ensures return < 1024u32
+ensures writes_only() {
+  return (b2 >> 4u32) | ((b3 & 63u32) << 4u32);
+}
+
+pub fn decode_10_coefficient_3(b0 : u32, b1 : u32, b2 : u32, b3 : u32, b4 : u32) -> u32
+requires b0 < 256u32 && b1 < 256u32 && b2 < 256u32 && b3 < 256u32 && b4 < 256u32
+ensures return == ((b3 >> 6u32) | (b4 << 2u32))
+ensures return < 1024u32
+ensures writes_only() {
+  return (b3 >> 6u32) | (b4 << 2u32);
+}
+
+// d = 11: eight coefficients of 11 bits fill 11 bytes. ML-KEM-1024 encodes the compressed u this
+// way.
+
+pub fn encode_11_byte_0(c0 : u32, c1 : u32, c2 : u32, c3 : u32, c4 : u32, c5 : u32, c6 : u32, c7 : u32) -> u32
+requires c0 < 2048u32 && c1 < 2048u32 && c2 < 2048u32 && c3 < 2048u32 && c4 < 2048u32 && c5 < 2048u32 && c6 < 2048u32 && c7 < 2048u32
+ensures return == (c0 & 255u32)
+ensures return < 256u32
+ensures writes_only() {
+  return c0 & 255u32;
+}
+
+pub fn encode_11_byte_1(c0 : u32, c1 : u32, c2 : u32, c3 : u32, c4 : u32, c5 : u32, c6 : u32, c7 : u32) -> u32
+requires c0 < 2048u32 && c1 < 2048u32 && c2 < 2048u32 && c3 < 2048u32 && c4 < 2048u32 && c5 < 2048u32 && c6 < 2048u32 && c7 < 2048u32
+ensures return == ((c0 >> 8u32) | ((c1 & 31u32) << 3u32))
+ensures return < 256u32
+ensures writes_only() {
+  return (c0 >> 8u32) | ((c1 & 31u32) << 3u32);
+}
+
+pub fn encode_11_byte_2(c0 : u32, c1 : u32, c2 : u32, c3 : u32, c4 : u32, c5 : u32, c6 : u32, c7 : u32) -> u32
+requires c0 < 2048u32 && c1 < 2048u32 && c2 < 2048u32 && c3 < 2048u32 && c4 < 2048u32 && c5 < 2048u32 && c6 < 2048u32 && c7 < 2048u32
+ensures return == ((c1 >> 5u32) | ((c2 & 3u32) << 6u32))
+ensures return < 256u32
+ensures writes_only() {
+  return (c1 >> 5u32) | ((c2 & 3u32) << 6u32);
+}
+
+pub fn encode_11_byte_3(c0 : u32, c1 : u32, c2 : u32, c3 : u32, c4 : u32, c5 : u32, c6 : u32, c7 : u32) -> u32
+requires c0 < 2048u32 && c1 < 2048u32 && c2 < 2048u32 && c3 < 2048u32 && c4 < 2048u32 && c5 < 2048u32 && c6 < 2048u32 && c7 < 2048u32
+ensures return == ((c2 >> 2u32) & 255u32)
+ensures return < 256u32
+ensures writes_only() {
+  return (c2 >> 2u32) & 255u32;
+}
+
+pub fn encode_11_byte_4(c0 : u32, c1 : u32, c2 : u32, c3 : u32, c4 : u32, c5 : u32, c6 : u32, c7 : u32) -> u32
+requires c0 < 2048u32 && c1 < 2048u32 && c2 < 2048u32 && c3 < 2048u32 && c4 < 2048u32 && c5 < 2048u32 && c6 < 2048u32 && c7 < 2048u32
+ensures return == ((c2 >> 10u32) | ((c3 & 127u32) << 1u32))
+ensures return < 256u32
+ensures writes_only() {
+  return (c2 >> 10u32) | ((c3 & 127u32) << 1u32);
+}
+
+pub fn encode_11_byte_5(c0 : u32, c1 : u32, c2 : u32, c3 : u32, c4 : u32, c5 : u32, c6 : u32, c7 : u32) -> u32
+requires c0 < 2048u32 && c1 < 2048u32 && c2 < 2048u32 && c3 < 2048u32 && c4 < 2048u32 && c5 < 2048u32 && c6 < 2048u32 && c7 < 2048u32
+ensures return == ((c3 >> 7u32) | ((c4 & 15u32) << 4u32))
+ensures return < 256u32
+ensures writes_only() {
+  return (c3 >> 7u32) | ((c4 & 15u32) << 4u32);
+}
+
+pub fn encode_11_byte_6(c0 : u32, c1 : u32, c2 : u32, c3 : u32, c4 : u32, c5 : u32, c6 : u32, c7 : u32) -> u32
+requires c0 < 2048u32 && c1 < 2048u32 && c2 < 2048u32 && c3 < 2048u32 && c4 < 2048u32 && c5 < 2048u32 && c6 < 2048u32 && c7 < 2048u32
+ensures return == ((c4 >> 4u32) | ((c5 & 1u32) << 7u32))
+ensures return < 256u32
+ensures writes_only() {
+  return (c4 >> 4u32) | ((c5 & 1u32) << 7u32);
+}
+
+pub fn encode_11_byte_7(c0 : u32, c1 : u32, c2 : u32, c3 : u32, c4 : u32, c5 : u32, c6 : u32, c7 : u32) -> u32
+requires c0 < 2048u32 && c1 < 2048u32 && c2 < 2048u32 && c3 < 2048u32 && c4 < 2048u32 && c5 < 2048u32 && c6 < 2048u32 && c7 < 2048u32
+ensures return == ((c5 >> 1u32) & 255u32)
+ensures return < 256u32
+ensures writes_only() {
+  return (c5 >> 1u32) & 255u32;
+}
+
+pub fn encode_11_byte_8(c0 : u32, c1 : u32, c2 : u32, c3 : u32, c4 : u32, c5 : u32, c6 : u32, c7 : u32) -> u32
+requires c0 < 2048u32 && c1 < 2048u32 && c2 < 2048u32 && c3 < 2048u32 && c4 < 2048u32 && c5 < 2048u32 && c6 < 2048u32 && c7 < 2048u32
+ensures return == ((c5 >> 9u32) | ((c6 & 63u32) << 2u32))
+ensures return < 256u32
+ensures writes_only() {
+  return (c5 >> 9u32) | ((c6 & 63u32) << 2u32);
+}
+
+pub fn encode_11_byte_9(c0 : u32, c1 : u32, c2 : u32, c3 : u32, c4 : u32, c5 : u32, c6 : u32, c7 : u32) -> u32
+requires c0 < 2048u32 && c1 < 2048u32 && c2 < 2048u32 && c3 < 2048u32 && c4 < 2048u32 && c5 < 2048u32 && c6 < 2048u32 && c7 < 2048u32
+ensures return == ((c6 >> 6u32) | ((c7 & 7u32) << 5u32))
+ensures return < 256u32
+ensures writes_only() {
+  return (c6 >> 6u32) | ((c7 & 7u32) << 5u32);
+}
+
+pub fn encode_11_byte_10(c0 : u32, c1 : u32, c2 : u32, c3 : u32, c4 : u32, c5 : u32, c6 : u32, c7 : u32) -> u32
+requires c0 < 2048u32 && c1 < 2048u32 && c2 < 2048u32 && c3 < 2048u32 && c4 < 2048u32 && c5 < 2048u32 && c6 < 2048u32 && c7 < 2048u32
+ensures return == (c7 >> 3u32)
+ensures return < 256u32
+ensures writes_only() {
+  return c7 >> 3u32;
+}
+
+pub fn decode_11_coefficient_0(b0 : u32, b1 : u32, b2 : u32, b3 : u32, b4 : u32, b5 : u32, b6 : u32, b7 : u32, b8 : u32, b9 : u32, b10 : u32) -> u32
+requires b0 < 256u32 && b1 < 256u32 && b2 < 256u32 && b3 < 256u32 && b4 < 256u32 && b5 < 256u32 && b6 < 256u32 && b7 < 256u32 && b8 < 256u32 && b9 < 256u32 && b10 < 256u32
+ensures return == (b0 | ((b1 & 7u32) << 8u32))
+ensures return < 2048u32
+ensures writes_only() {
+  return b0 | ((b1 & 7u32) << 8u32);
+}
+
+pub fn decode_11_coefficient_1(b0 : u32, b1 : u32, b2 : u32, b3 : u32, b4 : u32, b5 : u32, b6 : u32, b7 : u32, b8 : u32, b9 : u32, b10 : u32) -> u32
+requires b0 < 256u32 && b1 < 256u32 && b2 < 256u32 && b3 < 256u32 && b4 < 256u32 && b5 < 256u32 && b6 < 256u32 && b7 < 256u32 && b8 < 256u32 && b9 < 256u32 && b10 < 256u32
+ensures return == ((b1 >> 3u32) | ((b2 & 63u32) << 5u32))
+ensures return < 2048u32
+ensures writes_only() {
+  return (b1 >> 3u32) | ((b2 & 63u32) << 5u32);
+}
+
+pub fn decode_11_coefficient_2(b0 : u32, b1 : u32, b2 : u32, b3 : u32, b4 : u32, b5 : u32, b6 : u32, b7 : u32, b8 : u32, b9 : u32, b10 : u32) -> u32
+requires b0 < 256u32 && b1 < 256u32 && b2 < 256u32 && b3 < 256u32 && b4 < 256u32 && b5 < 256u32 && b6 < 256u32 && b7 < 256u32 && b8 < 256u32 && b9 < 256u32 && b10 < 256u32
+ensures return == ((b2 >> 6u32) | (b3 << 2u32) | ((b4 & 1u32) << 10u32))
+ensures return < 2048u32
+ensures writes_only() {
+  return (b2 >> 6u32) | (b3 << 2u32) | ((b4 & 1u32) << 10u32);
+}
+
+pub fn decode_11_coefficient_3(b0 : u32, b1 : u32, b2 : u32, b3 : u32, b4 : u32, b5 : u32, b6 : u32, b7 : u32, b8 : u32, b9 : u32, b10 : u32) -> u32
+requires b0 < 256u32 && b1 < 256u32 && b2 < 256u32 && b3 < 256u32 && b4 < 256u32 && b5 < 256u32 && b6 < 256u32 && b7 < 256u32 && b8 < 256u32 && b9 < 256u32 && b10 < 256u32
+ensures return == ((b4 >> 1u32) | ((b5 & 15u32) << 7u32))
+ensures return < 2048u32
+ensures writes_only() {
+  return (b4 >> 1u32) | ((b5 & 15u32) << 7u32);
+}
+
+pub fn decode_11_coefficient_4(b0 : u32, b1 : u32, b2 : u32, b3 : u32, b4 : u32, b5 : u32, b6 : u32, b7 : u32, b8 : u32, b9 : u32, b10 : u32) -> u32
+requires b0 < 256u32 && b1 < 256u32 && b2 < 256u32 && b3 < 256u32 && b4 < 256u32 && b5 < 256u32 && b6 < 256u32 && b7 < 256u32 && b8 < 256u32 && b9 < 256u32 && b10 < 256u32
+ensures return == ((b5 >> 4u32) | ((b6 & 127u32) << 4u32))
+ensures return < 2048u32
+ensures writes_only() {
+  return (b5 >> 4u32) | ((b6 & 127u32) << 4u32);
+}
+
+pub fn decode_11_coefficient_5(b0 : u32, b1 : u32, b2 : u32, b3 : u32, b4 : u32, b5 : u32, b6 : u32, b7 : u32, b8 : u32, b9 : u32, b10 : u32) -> u32
+requires b0 < 256u32 && b1 < 256u32 && b2 < 256u32 && b3 < 256u32 && b4 < 256u32 && b5 < 256u32 && b6 < 256u32 && b7 < 256u32 && b8 < 256u32 && b9 < 256u32 && b10 < 256u32
+ensures return == ((b6 >> 7u32) | (b7 << 1u32) | ((b8 & 3u32) << 9u32))
+ensures return < 2048u32
+ensures writes_only() {
+  return (b6 >> 7u32) | (b7 << 1u32) | ((b8 & 3u32) << 9u32);
+}
+
+pub fn decode_11_coefficient_6(b0 : u32, b1 : u32, b2 : u32, b3 : u32, b4 : u32, b5 : u32, b6 : u32, b7 : u32, b8 : u32, b9 : u32, b10 : u32) -> u32
+requires b0 < 256u32 && b1 < 256u32 && b2 < 256u32 && b3 < 256u32 && b4 < 256u32 && b5 < 256u32 && b6 < 256u32 && b7 < 256u32 && b8 < 256u32 && b9 < 256u32 && b10 < 256u32
+ensures return == ((b8 >> 2u32) | ((b9 & 31u32) << 6u32))
+ensures return < 2048u32
+ensures writes_only() {
+  return (b8 >> 2u32) | ((b9 & 31u32) << 6u32);
+}
+
+pub fn decode_11_coefficient_7(b0 : u32, b1 : u32, b2 : u32, b3 : u32, b4 : u32, b5 : u32, b6 : u32, b7 : u32, b8 : u32, b9 : u32, b10 : u32) -> u32
+requires b0 < 256u32 && b1 < 256u32 && b2 < 256u32 && b3 < 256u32 && b4 < 256u32 && b5 < 256u32 && b6 < 256u32 && b7 < 256u32 && b8 < 256u32 && b9 < 256u32 && b10 < 256u32
+ensures return == ((b9 >> 5u32) | (b10 << 3u32))
+ensures return < 2048u32
+ensures writes_only() {
+  return (b9 >> 5u32) | (b10 << 3u32);
+}
+
+// d = 12: two coefficients of 12 bits fill 3 bytes. ML-KEM encodes its keys this way. ByteDecode_12
+// also reduces each coefficient modulo q. `decode_12_coefficient_k` does not, so that
+// `coefficients_are_reduced` can find a coefficient of q or more.
 
 pub fn encode_12_byte_0(c0 : u32, c1 : u32) -> u32
 requires c0 < 4096u32 && c1 < 4096u32
-ensures return == (c0 & 255u32) {
+ensures return == (c0 & 255u32)
+ensures return < 256u32
+ensures writes_only() {
   return c0 & 255u32;
 }
 
 pub fn encode_12_byte_1(c0 : u32, c1 : u32) -> u32
 requires c0 < 4096u32 && c1 < 4096u32
-ensures return == ((c0 >> 8u32) | ((c1 & 15u32) << 4u32)) && return < 256u32 {
+ensures return == ((c0 >> 8u32) | ((c1 & 15u32) << 4u32))
+ensures return < 256u32
+ensures writes_only() {
   return (c0 >> 8u32) | ((c1 & 15u32) << 4u32);
 }
 
 pub fn encode_12_byte_2(c0 : u32, c1 : u32) -> u32
 requires c0 < 4096u32 && c1 < 4096u32
-ensures return == (c1 >> 4u32) && return < 256u32 {
+ensures return == (c1 >> 4u32)
+ensures return < 256u32
+ensures writes_only() {
   return c1 >> 4u32;
 }
 
-/// The first coefficient of the 3 bytes `b0`, `b1` and `b2`, before the reduction modulo q.
-pub fn decode_12_first(b0 : u32, b1 : u32, b2 : u32) -> u32
+pub fn decode_12_coefficient_0(b0 : u32, b1 : u32, b2 : u32) -> u32
 requires b0 < 256u32 && b1 < 256u32 && b2 < 256u32
-ensures return == (b0 | ((b1 & 15u32) << 8u32)) && return < 4096u32 {
+ensures return == (b0 | ((b1 & 15u32) << 8u32))
+ensures return < 4096u32
+ensures writes_only() {
   return b0 | ((b1 & 15u32) << 8u32);
 }
 
-/// The second coefficient of the 3 bytes, before the reduction modulo q.
-pub fn decode_12_second(b0 : u32, b1 : u32, b2 : u32) -> u32
+pub fn decode_12_coefficient_1(b0 : u32, b1 : u32, b2 : u32) -> u32
 requires b0 < 256u32 && b1 < 256u32 && b2 < 256u32
-ensures return == ((b1 >> 4u32) | (b2 << 4u32)) && return < 4096u32 {
+ensures return == ((b1 >> 4u32) | (b2 << 4u32))
+ensures return < 4096u32
+ensures writes_only() {
   return (b1 >> 4u32) | (b2 << 4u32);
 }
 
@@ -50,10 +500,11 @@ ensures return == ((b1 >> 4u32) | (b2 << 4u32)) && return < 4096u32 {
 /// encapsulation key in Section 7.2 of FIPS 203, for one group. It does not branch.
 pub fn coefficients_are_reduced(b0 : u32, b1 : u32, b2 : u32) -> u32
 requires b0 < 256u32 && b1 < 256u32 && b2 < 256u32
-ensures (return == 1u32) == (decode_12_first(b0, b1, b2) < 3329u32 && decode_12_second(b0, b1, b2) < 3329u32)
-ensures return <= 1u32 {
+ensures (return == 1u32) == (decode_12_coefficient_0(b0, b1, b2) < 3329u32 && decode_12_coefficient_1(b0, b1, b2) < 3329u32)
+ensures return <= 1u32
+ensures writes_only() {
   // (c - q) >> 31 is 1 when c is below q, as a u32 difference that wraps.
-  let first = (decode_12_first(b0, b1, b2) - 3329u32) >> 31u32;
-  let second = (decode_12_second(b0, b1, b2) - 3329u32) >> 31u32;
+  let first = (decode_12_coefficient_0(b0, b1, b2) - 3329u32) >> 31u32;
+  let second = (decode_12_coefficient_1(b0, b1, b2) - 3329u32) >> 31u32;
   return first & second;
 }
