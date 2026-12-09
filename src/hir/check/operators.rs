@@ -17,19 +17,7 @@ use super::super::*;
 
 /// How an operator is written, for a diagnostic that has to name it.
 pub(crate) fn binary_op_symbol(op: &BinaryOp) -> &'static str {
-    match op {
-        BinaryOp::Add => "+",
-        BinaryOp::Sub => "-",
-        BinaryOp::Mul => "*",
-        BinaryOp::MatMul => "@",
-        BinaryOp::Div => "/",
-        BinaryOp::Rem => "%",
-        BinaryOp::BitAnd => "&",
-        BinaryOp::BitOr => "|",
-        BinaryOp::BitXor => "^",
-        BinaryOp::Shl => "<<",
-        BinaryOp::Shr => ">>",
-    }
+    op.symbol()
 }
 
 /// Whether `e` is arithmetic on fp8 or fp4 values that the checker moved to f32: a narrow value

@@ -569,7 +569,11 @@ pub unsafe extern "C" fn vx_task_start_at(
                 ..TaskLocals::default()
             };
             locals.swap_with_thread();
+            let fiber = crate::ffi::tsan::TaskFiber::start();
             run(task_env.0);
+            // The end of the task happens before its join.
+            crate::ffi::tsan::release(&*done);
+            fiber.end();
             lines::task_ended();
             crate::ffi::wait::task_ended();
             locals.swap_with_thread();
@@ -577,7 +581,6 @@ pub unsafe extern "C" fn vx_task_start_at(
             // The thread is ready for the next task before the join sees the end, so a `spawn`
             // right after the join finds it.
             ready();
-            crate::ffi::tsan::release(&*done);
             // The wake comes before the count of threads goes down. So the joining thread
             // never counts as waiting for a thread that the count no longer has.
             done.store(1, Ordering::SeqCst);
@@ -945,7 +948,7 @@ mod tests {
     struct StateEnv {
         cancels: u32,
         marked: bool,
-        thread: i32,
+        thread: usize,
     }
 
     /// Records the state of its thread, then asks 5 times whether its block was cancelled.
@@ -953,7 +956,7 @@ mod tests {
         let e = unsafe { &mut *(env as *mut StateEnv) };
         e.cancels = CANCELS.with(|n| n.get());
         e.marked = current_mark().is_some_and(|m| m.is_set());
-        e.thread = unsafe { libc::gettid() };
+        e.thread = unsafe { libc::pthread_self() } as usize;
         for _ in 0..5 {
             vx_cancelled();
         }

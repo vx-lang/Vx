@@ -418,6 +418,45 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// A `break` ends the innermost loop. Each borrow that a variable from before the loop holds
+    /// here reaches the code after the loop. A variable of the body with the same name as the
+    /// holder or as the borrowed variable does not hide it.
+    pub(crate) fn note_borrows_at_break(&mut self) {
+        let Some(outer_depth) = self.borrow.loop_exits.last().map(|l| l.outer_depth) else {
+            return;
+        };
+        let held = self.borrows_of_outer_holders(outer_depth);
+        let exits = self.borrow.loop_exits.last_mut().expect("checked above");
+        exits.borrows_at_break.extend(held);
+    }
+
+    /// The borrows now that a variable of the first `outer_depth` scopes holds, such as a
+    /// variable from before a loop or a `tasks` block.
+    pub(crate) fn borrows_of_outer_holders(
+        &self,
+        outer_depth: usize,
+    ) -> Vec<(Symbol, BorrowRecord)> {
+        self.borrow
+            .outer_borrows_for_depth(|name| self.inner_shadow_depth(name, outer_depth))
+            .into_iter()
+            .filter(|(_, r)| self.holder_is_outer(r, outer_depth))
+            .collect()
+    }
+
+    /// Whether a variable from before the loop holds the borrow `record`. When a variable of
+    /// the body has the name of the holder, the depth of the borrow tells which of the two
+    /// holds it.
+    fn holder_is_outer(&self, record: &BorrowRecord, outer_depth: usize) -> bool {
+        let Some(holder) = record.borrower_name.as_deref() else {
+            return false;
+        };
+        match Self::holder_depth(&self.scopes, &self.pending_lets, holder) {
+            Some(d) if d <= outer_depth => true,
+            Some(_) => record.scope_depth <= outer_depth,
+            None => false,
+        }
+    }
+
     /// A `continue` starts the next pass of the innermost loop. Logs it, and keeps each borrow
     /// that a variable from before the loop holds here: the next pass starts with it.
     pub(crate) fn note_borrows_at_continue(&mut self) {
@@ -470,20 +509,11 @@ impl<'a> TypeChecker<'a> {
             .into_iter()
             .filter(|(base, r)| {
                 let base_outer = self.outer_type_of(base.as_ref(), outer_depth).is_some();
-                let holder_outer = r.borrower_name.as_deref().is_some_and(|n| {
-                    let can_hold = self
-                        .outer_type_of(n, outer_depth)
-                        .is_some_and(|t| self.type_can_hold_reference(t));
-                    if !can_hold {
-                        return false;
-                    }
-                    match Self::holder_depth(&self.scopes, &self.pending_lets, n) {
-                        Some(d) if d <= outer_depth => true,
-                        Some(_) => r.scope_depth <= outer_depth,
-                        None => false,
-                    }
+                let can_hold = r.borrower_name.as_deref().is_some_and(|n| {
+                    self.outer_type_of(n, outer_depth)
+                        .is_some_and(|t| self.type_can_hold_reference(t))
                 });
-                base_outer && holder_outer
+                base_outer && can_hold && self.holder_is_outer(r, outer_depth)
             })
             .collect()
     }
