@@ -285,7 +285,9 @@ partial def lowerCode (scope : Array FVarId) (c : Code .pure) : FnM (List Stmt) 
     | .val v => return [.ret (some (← rtExpr v))]
   | .unreach _ =>
     modifyThe State fun s => { s with usesPrim := true }
-    return [.expr (.call (← ident "lean_internal_panic_unreachable") [])]
+    -- vxc refuses a bare call to a `-> !` function at the end of an `if` branch in a function
+    -- that returns a value. `return` around the call works.
+    return [← returnStmt (.call (← ident "lean_internal_panic_unreachable") [])]
   | .fun .. => fnFail "it has a local function. Closures come later."
 where
   exitCode (n : Int) : FnM IntLit :=
@@ -409,8 +411,11 @@ def lowerFn (decl : Decl .pure) : TransM Unit := do
   let isMain := decl.name == `main
   let .code body := decl.value
     | fail decl.name "Lean implements it in C. vxlc cannot translate it yet."
-  if isMain && decl.params.size != 1 then
-    fail decl.name "main takes arguments or returns an exit code. Only `main : IO Unit` works yet."
+  if isMain then
+    -- `main : IO UInt32` also has one parameter (the IO world), so check the type that Lean shows.
+    let ty := (← getConstInfo decl.name).type
+    unless ty.isAppOfArity ``IO 1 && (ty.appArg!.isConstOf ``Unit || ty.appArg!.isConstOf ``PUnit) do
+      fail decl.name s!"main has the type {ty}. Only `main : IO Unit` works yet."
   let ret ← if isMain then pure none
     else lowerType decl.name (resultTypeOf decl.type decl.params.size)
   let act : FnM FnDecl := do

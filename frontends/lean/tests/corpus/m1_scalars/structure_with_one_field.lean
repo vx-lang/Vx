@@ -6,7 +6,7 @@
 --
 --===----------------------------------------------------------------------===--
 -- Lean stores a structure with one field as the field itself. So `Meters` is a UInt64 in Lean's
--- compiled code, and vxlc declares no struct for it.
+-- compiled code. The test checks that the sum of two `Meters` wraps as a UInt64 does.
 
 structure Meters where
   val : UInt64
