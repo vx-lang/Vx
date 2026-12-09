@@ -20,7 +20,11 @@ fn main() -> i32 {
   let a : Tensor<f32, [4], Storage::Stack> = Tensor<f32, [4], Storage::Stack>::new();
   let b : Tensor<f32, [4], Storage::Stack> = Tensor<f32, [4], Storage::Stack>::new();
   let h = H<Tensor<f32, [4], Storage::Stack>> {
-    t: if c { a } else { b }
+    t: if c {
+      a
+    } else {
+      b
+    }
   };
   return 0;
 }

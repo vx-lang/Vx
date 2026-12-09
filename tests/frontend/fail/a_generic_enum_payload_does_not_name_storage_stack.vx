@@ -22,7 +22,11 @@ fn main() -> i32 {
   let c = true;
   let a : Tensor<f32, [4], Storage::Stack> = Tensor<f32, [4], Storage::Stack>::new();
   let b : Tensor<f32, [4], Storage::Stack> = Tensor<f32, [4], Storage::Stack>::new();
-  let e = E<Tensor<f32, [4], Storage::Stack>>::A(if c { a } else { b });
+  let e = E<Tensor<f32, [4], Storage::Stack>>::A(if c {
+    a
+  } else {
+    b
+  });
   match e {
     E<Tensor<f32, [4], Storage::Stack>>::A(t) => {
       print(t[0]);
