@@ -980,6 +980,11 @@ pub enum DiagnosticCode {
     /// than 200,000 calls in all, on every path that it tries. A function that calls itself two or
     /// more times at each level is the usual cause.
     E8017,
+    /// An `mlir!` block that uses a type name that starts with `!vx_fields`. The compiler gives
+    /// these names to struct types in the MLIR that it generates. The names can change from one
+    /// program to the next, so the block writes the struct type in full, such as
+    /// `!llvm.struct<(i64, i64)>`.
+    E8018,
 }
 
 impl std::fmt::Display for DiagnosticCode {
