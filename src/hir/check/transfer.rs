@@ -20,6 +20,7 @@
 use super::super::*;
 use crate::hir::check::tasks::{TaskLevel, TaskRun};
 use crate::hir::check_state::MemoryCopy;
+use crate::hir::decl_check::DeviceEnd;
 use crate::syntax::types::transfer_token_inner as token_inner;
 
 /// What resolving a transfer's edge produced: where the value is, where it is going, the route
@@ -29,6 +30,9 @@ pub(crate) struct ResolvedEdge {
     pub inner_ty: Type,
     pub source_mem: MemorySpace,
     pub target_mem: MemorySpace,
+    /// The device holding the source or target value, when it belongs to a topology with `count:`.
+    pub source_device: DeviceEnd,
+    pub target_device: DeviceEnd,
     /// Every space the value passes through, source first. More than two means the transfer is
     /// staged, and gets rewritten into a chain of single hops.
     pub path: Vec<MemorySpace>,
@@ -1685,12 +1689,97 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// The device that holds the operand of a transfer, when it is one device of a topology with
+    /// more than one device.
+    fn source_device_of(&self, expr: &Expr, inner_ty: &Type) -> DeviceEnd {
+        if let Expr::Transfer(inner_t) = expr {
+            inner_t
+                .device
+                .as_ref()
+                .map_or(DeviceEnd::None, |d| self.device_end(d))
+        } else if let Some(p) = inner_ty.placement() {
+            self.device_end(&p.topology)
+        } else if let Type::Pinned(_, top) = inner_ty {
+            self.device_end(top)
+        } else {
+            DeviceEnd::None
+        }
+    }
+
+    fn format_memory_place(space: &MemorySpace, device: &DeviceEnd) -> String {
+        match device {
+            DeviceEnd::Fixed(device) => format!("{} of {device}", space.name()),
+            DeviceEnd::Runtime(top) => format!("{} of a '{top}' device", space.name()),
+            DeviceEnd::None => space.name(),
+        }
+    }
+
+    fn is_same_place(
+        source_mem: &MemorySpace,
+        source_device: &DeviceEnd,
+        target_mem: &MemorySpace,
+        target_device: &DeviceEnd,
+    ) -> bool {
+        source_mem == target_mem
+            && match (source_device, target_device) {
+                (DeviceEnd::None, DeviceEnd::None) => true,
+                (DeviceEnd::Fixed(a), DeviceEnd::Fixed(b)) => a == b,
+                _ => false,
+            }
+    }
+
+    fn is_integer_index_type(ty: &Type) -> bool {
+        match ty {
+            Type::Scalar(e) => e.int_bits().is_some() && *e != ElementType::Bool,
+            Type::Verified(inner) => Self::is_integer_index_type(inner),
+            _ => false,
+        }
+    }
+
+    /// Type-check the device index expression of a transfer target (`Topology::Gpu[i]`).
+    /// Returns `false` when the index is undefined or not an integer.
+    fn check_transfer_device_index(&mut self, device: &mut Topology, span: &Span) -> bool {
+        let label = device.display_name();
+        let mut ok = true;
+        let mut check_one = |checker: &mut Self, expr: &mut Expr| {
+            let ty = checker.check_expr_type_flag(expr, false);
+            if ty == Type::Unknown {
+                ok = false;
+            } else if !Self::is_integer_index_type(&ty) {
+                let message = format!(
+                    "`transfer(.., {label})` has a non-integer device index of type `{ty}`"
+                );
+                checker.report_once(crate::diagnostic::DiagnosticCode::E6025, message, span);
+                ok = false;
+            }
+        };
+        match device {
+            Topology::NPU(expr)
+            | Topology::AccCore(expr)
+            | Topology::GPU(expr)
+            | Topology::Custom(_, Some(expr)) => check_one(self, expr),
+            Topology::Slice(_, start, end) => {
+                check_one(self, start);
+                check_one(self, end);
+            }
+            Topology::CPU
+            | Topology::AMX
+            | Topology::ANE
+            | Topology::CpuAvx512
+            | Topology::CpuNeon
+            | Topology::Custom(_, None)
+            | Topology::Current => {}
+        }
+        ok
+    }
+
     /// Resolve where this transfer starts, where it ends, and how the hardware gets from one to
     /// the other. Reports the edge's own diagnostics on the way: capacity, and a host memory
     /// nothing declared. `None` when no route exists at all.
     fn resolve_transfer_edge(&mut self, t: &mut TransferExpr) -> Option<ResolvedEdge> {
         // `transfer(x, Topology::X[i])` moves the value into the memory of that device. A memory
         // that several devices have does not say which device gets the value.
+        let mut index_ok = true;
         if let Some(device) = &mut t.device {
             if *device == Topology::Current {
                 *device = self.active_topology.clone();
@@ -1699,6 +1788,7 @@ impl<'a> TypeChecker<'a> {
                 let message = format!("`transfer(.., {device})` names no device: {why}");
                 self.report_once(crate::diagnostic::DiagnosticCode::E6025, message, &t.span);
             }
+            index_ok = self.check_transfer_device_index(device, &t.span);
             t.space = self.transfer_cost_graph.default_memory_for(device);
         } else if let Some(why) = self.memory_of_several_devices(&t.space) {
             let message = format!(
@@ -1716,6 +1806,9 @@ impl<'a> TypeChecker<'a> {
         let inner_ty = self.check_expr_type_flag(&mut t.expr, false);
         self.traffic.consumed_by_transfer = prev_consumed;
         self.allow_cross_topology = prev;
+        if !index_ok {
+            return None;
+        }
         // A transfer of a borrowed tensor copies the tensor it points to, and the owner keeps it.
         let shared_borrow = matches!(&inner_ty, Type::Borrow { inner, is_mut: false, .. }
             if matches!(**inner, Type::Tensor(..)));
@@ -1755,8 +1848,19 @@ impl<'a> TypeChecker<'a> {
                 _ => MemorySpace::CPUDRAM,
             }
         };
+        let source_device = self.source_device_of(&t.expr, &inner_ty);
         let target_mem = t.space.clone();
-        t.shared = shared_borrow
+        let target_device = t
+            .device
+            .as_ref()
+            .map_or(DeviceEnd::None, |d| self.device_end(d));
+        let same_place =
+            Self::is_same_place(&source_mem, &source_device, &target_mem, &target_device);
+        // Any same-space transfer not provably on one device (different fixed devices, a runtime
+        // index, or one unnamed end) must route through another space instead of costing 0.
+        let cross_device = source_mem == target_mem && !same_place;
+        t.shared = !cross_device
+            && shared_borrow
             && self
                 .transfer_cost_graph
                 .is_shared_edge(&source_mem, &target_mem);
@@ -1805,12 +1909,17 @@ impl<'a> TypeChecker<'a> {
         let moved_bytes: Option<u64> = Self::tensor_of(&inner_ty)
             .and_then(|(e, d)| crate::hir::memory::static_tensor_bytes(e, d));
 
-        // Which cost source applied. They are mutually exclusive by construction (E6013), so this
-        // names the one that fired rather than a precedence winner.
-        let link_bw = self.transfer_cost_graph.link_rate(&source_mem, &target_mem);
-        let shared = self
-            .transfer_cost_graph
-            .is_shared_edge(&source_mem, &target_mem);
+        // Same-space transfers do not read a self-edge link rate: a same-device copy is local,
+        // and a cross-device transfer stages through another space until peer links exist.
+        let link_bw = if source_mem == target_mem {
+            None
+        } else {
+            self.transfer_cost_graph.link_rate(&source_mem, &target_mem)
+        };
+        let shared = source_mem != target_mem
+            && self
+                .transfer_cost_graph
+                .is_shared_edge(&source_mem, &target_mem);
         let derived: Option<crate::hir::memory::DerivedCost> = moved_bytes.and_then(|bytes| {
             if shared {
                 return Some(crate::hir::memory::DerivedCost {
@@ -1840,16 +1949,20 @@ impl<'a> TypeChecker<'a> {
             }
         });
 
-        let mut path_result = self
-            .transfer_cost_graph
-            .transfer_path(&source_mem, &target_mem);
+        let mut path_result = if cross_device {
+            self.transfer_cost_graph
+                .transfer_path_via_other_space(&source_mem)
+        } else {
+            self.transfer_cost_graph
+                .transfer_path(&source_mem, &target_mem)
+        };
 
         // Sub-spaces have no transfer edges of their own (SMEM/TMEM); a transfer into or
         // between them is reachable via their enclosing device spaces. If there is no direct
         // path, resolve each endpoint to itself-or-a-`within:`-ancestor and take the first
         // reachable pairing -- a sibling->sibling move meets at their common parent. See
         // subspace_scheduling.md §2.3.
-        if path_result.is_none() {
+        if path_result.is_none() && !cross_device {
             let hierarchy =
                 crate::hir::memory::MemoryHierarchy::build(self.env.memories.values().copied());
             let sources: Vec<MemorySpace> = std::iter::once(source_mem.clone())
@@ -1875,15 +1988,25 @@ impl<'a> TypeChecker<'a> {
                 // produce it while the behaviour it names was already refused here.
                 // Spaces print by name rather than by `{:?}`, which rendered a
                 // declared one as `Custom("Island")`.
-                self.errors.error_with_code(
+                let err = self.errors.error_with_code(
                     crate::diagnostic::DiagnosticCode::E6002,
                     format!(
                         "Cannot transfer from {} to {}: no hardware path exists",
-                        source_mem.name(),
-                        target_mem.name()
+                        Self::format_memory_place(&source_mem, &source_device),
+                        Self::format_memory_place(&target_mem, &target_device)
                     ),
                     Some(crate::diagnostic::SourceSpan::from_ast_span(&t.span)),
                 );
+                if cross_device && self.transfer_cost_graph.has_self_edge(&source_mem) {
+                    err.notes.push(crate::diagnostic::Note {
+                        message: format!(
+                            "a self-edge on '{}' does not declare a peer link between devices yet",
+                            source_mem.name()
+                        )
+                        .into(),
+                        span: None,
+                    });
+                }
             }
             return None;
         }
@@ -1936,6 +2059,8 @@ impl<'a> TypeChecker<'a> {
             inner_ty,
             source_mem,
             target_mem,
+            source_device,
+            target_device,
             path,
             graph_cost,
             moved_bytes,
@@ -2367,6 +2492,8 @@ impl<'a> TypeChecker<'a> {
             .staging_routes
             .push(crate::report::StagingRoute {
                 path: edge.path.clone(),
+                source_device: edge.source_device.fixed_name().map(str::to_string),
+                target_device: edge.target_device.fixed_name().map(str::to_string),
                 traffic,
                 traffic_absent_reason,
                 edge_costs: vec![declared_cost],
@@ -2504,12 +2631,18 @@ impl<'a> TypeChecker<'a> {
             return Type::Unknown;
         };
 
-        if edge.source_mem == edge.target_mem && !self.speculating {
+        let same_place = Self::is_same_place(
+            &edge.source_mem,
+            &edge.source_device,
+            &edge.target_mem,
+            &edge.target_device,
+        );
+        if same_place && !self.speculating {
             self.errors.warn(
                 crate::diagnostic::DiagnosticCode::W1022,
                 format!(
                     "the value is already in {}; this transfer only makes a copy",
-                    edge.target_mem.name()
+                    Self::format_memory_place(&edge.target_mem, &edge.target_device)
                 ),
                 Some(crate::diagnostic::SourceSpan::from_ast_span(&t.span)),
             );

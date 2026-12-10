@@ -20,6 +20,7 @@ mod copy_impls;
 mod impl_files;
 mod memory;
 mod placement;
+pub(crate) use placement::DeviceEnd;
 mod safe_externs;
 mod thread_safety_impls;
 mod topology;
