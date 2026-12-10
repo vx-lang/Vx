@@ -232,7 +232,9 @@ fn sum_two<M: Memory, D: Topology>(t: &Tensor<i32, [?], Memory::M>) on Topology:
 topology variables it must state that a transfer between them is possible. The
 `where Reachable<S, D>` clause is discharged at each call site against the transfer cost graph
 — instantiating `S`/`D` with a pair that has no path is a compile error. Multiple constraints
-are comma-separated.
+are comma-separated. A side can also be a fixed topology, such as `Reachable<D, Topology::CPU>`.
+A bare name that is not a topology parameter of the function is error E6045. A method of an
+`impl` block cannot have the clause yet, because a call of a method does not check it (E6045).
 
 ```rust
 fn move_between<S: Topology, D: Topology>(
@@ -504,6 +506,11 @@ refused, because `x == y` satisfies the precondition and yields `0`:
 ```
 Error[E8001]: Function 'difference' cannot prove postcondition (ensures)
 ```
+
+The prover knows the value of a call only from the `ensures` of the callee, and it reads a call in
+those clauses too. Two calls with the same arguments give one value when the callee writes only
+its own variables and takes only values. So `f(x) - f(x) == 0` is provable for such an `f`. A
+function of another package counts only when it says `ensures writes_only()`.
 
 Two limits worth knowing. The prover reasons over linear integer arithmetic, so contracts involving
 integer division are typically not provable even when they are true. And `--verify-seams`, which

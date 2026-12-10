@@ -1,0 +1,58 @@
+//===- pointer_facts_from_a_shared_borrow.vx - Vx Compiler -------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+//
+// A pointer made from `&x` points at the value of `x`, but `&x` does not give the right to write
+// `x`. `valid(p, n)` for a `*mut` pointer says that the program can write the memory. So such a
+// pointer does not prove it, also after a cast to `*mut`, and also when `x` is `mut`. A pointer
+// made from `&mut x` does.
+
+// A safe function that writes through `p`. Its `unsafe` block relies on the `requires`.
+fn poke(p : *mut u8, n : i64) -> i32
+requires valid(p, n) {
+  unsafe { p[0] = 88u8; }
+  return 0;
+}
+
+// Without the error, the call changes `x`, which is not `mut`.
+// CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+6]]:11: this call to 'poke' may not meet its precondition `valid(p, n)`
+// CHECK-NEXT: note: the compiler knows only that the program can read this memory, as for a string literal or `&x`. `valid` for a `*mut` pointer needs memory that the program can write
+fn shared_borrow() -> i32 {
+  let x : u8 = 1u8;
+  let q : *const u8 = &x;
+  let w = q as *mut u8;
+  let r = poke(w, 1i64);
+  println!("{} {}", r, x);
+  return r;
+}
+
+// CHECK: Error[E8006] at {{.*}}.vx:[[@LINE+5]]:11: this call to 'poke' may not meet its precondition `valid(p, n)`
+// CHECK-NEXT: note: the compiler knows only that the program can read this memory
+fn shared_borrow_of_a_mut_local() -> i32 {
+  let mut y : u8 = 1u8;
+  let q : *const u8 = &y;
+  let r = poke(q as *mut u8, 1i64);
+  y = y + 1u8;
+  println!("{} {}", r, y);
+  return r;
+}
+
+// No error.
+fn mutable_borrow() -> i32 {
+  let mut z : u8 = 1u8;
+  let p : *mut u8 = &mut z;
+  let r = poke(p, 1i64);
+  println!("{} {}", r, z);
+  return r;
+}
+
+// CHECK: 2 error(s) emitted
+
+fn main() -> i32 {
+  return shared_borrow() + shared_borrow_of_a_mut_local() + mutable_borrow();
+}

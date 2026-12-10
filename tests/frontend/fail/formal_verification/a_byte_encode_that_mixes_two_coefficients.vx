@@ -1,0 +1,40 @@
+// RUN: not vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: not vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// `encode_4_byte_0` of `packages/vx_pqc/pack.vx` puts the second coefficient at bit 4. The copy
+// here puts it at bit 3, and its contract says so. Then bit 3 of the byte mixes the two
+// coefficients, decode does not give them back, and the prover must refuse the round trip.
+
+fn encode_4_byte_0(c0 : u32, c1 : u32) -> u32
+requires c0 < 16u32 && c1 < 16u32
+ensures return == (c0 | (c1 << 3u32))
+ensures return < 256u32 {
+  return c0 | (c1 << 3u32);
+}
+
+fn decode_4_coefficient_0(b0 : u32) -> u32
+requires b0 < 256u32
+ensures return == (b0 & 15u32)
+ensures return < 16u32 {
+  return b0 & 15u32;
+}
+
+fn decode_4_coefficient_1(b0 : u32) -> u32
+requires b0 < 256u32
+ensures return == (b0 >> 4u32)
+ensures return < 16u32 {
+  return b0 >> 4u32;
+}
+
+fn round_trip_4(c0 : u32, c1 : u32) -> u32
+requires c0 < 16u32 && c1 < 16u32
+ensures return == 0u32 {
+  // CHECK: Error[E8001]
+  // CHECK-SAME: Function 'round_trip_4' cannot prove postcondition
+  let b0 = encode_4_byte_0(c0, c1);
+  return (decode_4_coefficient_0(b0) ^ c0) | (decode_4_coefficient_1(b0) ^ c1);
+}
+
+fn main() -> i32 {
+  return round_trip_4(1u32, 2u32) as i32;
+}

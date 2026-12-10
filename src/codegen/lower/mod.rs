@@ -13,7 +13,7 @@
 use super::*;
 use melior::ir::{
     attribute::{
-        ArrayAttribute, Attribute, DenseI32ArrayAttribute, FlatSymbolRefAttribute,
+        ArrayAttribute, Attribute, DenseI32ArrayAttribute, FlatSymbolRefAttribute, FloatAttribute,
         IntegerAttribute, StringAttribute, TypeAttribute,
     },
     operation::OperationBuilder,
@@ -683,6 +683,112 @@ pub(crate) fn check_usize_cast<'c>(
         );
     }
     Ok(())
+}
+
+/// `x as T` from a float to an integer type, as `cast_float_to_integer` of the flat generator
+/// does: a cast to `usize` stops the program for NaN and for a value outside 0 to `i64::MAX`, and
+/// any other cast saturates, with NaN giving 0. `arith.fptosi` alone gives poison there.
+pub(crate) fn cast_float_to_integer<'c>(
+    gen: &MeliorGenerator<'c>,
+    block: &melior::ir::BlockRef<'c, 'c>,
+    value: melior::ir::Value<'c, 'c>,
+    to: &ElementType,
+    to_ty: melior::ir::Type<'c>,
+) -> Result<melior::ir::Value<'c, 'c>, LowerError> {
+    type Value<'c> = melior::ir::Value<'c, 'c>;
+    // The predicates of `arith.cmpf`.
+    const OGE: i64 = 3;
+    const OLT: i64 = 4;
+    const UNO: i64 = 14;
+    let (ctx, loc, i1_ty, i64_ty) = (gen.context, gen.loc(), gen.i1_ty, gen.i64_ty);
+    let (f32_ty, f64_ty) = (gen.f32_ty, gen.f64_ty);
+    let append = |op: melior::ir::Operation<'c>| -> Result<Value<'c>, LowerError> {
+        Ok(block.append_operation(op).result(0)?.into())
+    };
+    let op = |name: &str, operands: &[Value<'c>], ty| -> Result<Value<'c>, LowerError> {
+        append(
+            OperationBuilder::new(name, loc)
+                .add_operands(operands)
+                .add_results(&[ty])
+                .build()?,
+        )
+    };
+    let constant = |ty, value: Attribute<'c>| -> Result<Value<'c>, LowerError> {
+        append(
+            OperationBuilder::new("arith.constant", loc)
+                .add_results(&[ty])
+                .add_attributes(&[(Identifier::new(ctx, "value"), value)])
+                .build()?,
+        )
+    };
+    let compare = |predicate: i64, a: Value<'c>, b: Value<'c>| -> Result<Value<'c>, LowerError> {
+        append(
+            OperationBuilder::new("arith.cmpf", loc)
+                .add_operands(&[a, b])
+                .add_results(&[i1_ty])
+                .add_attributes(&[(
+                    Identifier::new(ctx, "predicate"),
+                    IntegerAttribute::new(i64_ty, predicate).into(),
+                )])
+                .build()?,
+        )
+    };
+    // The compares are in f32, which holds each value of the narrower floats and each bound below
+    // up to 2^64. An f64 source, or a target wider than 64 bits, needs f64. A GPU such as Apple's
+    // has no f64.
+    let bits = to.int_bits().expect("a cast to an integer type") as i32;
+    let w = if value.r#type() == f64_ty || bits > 64 {
+        f64_ty
+    } else {
+        f32_ty
+    };
+    let mut x = value;
+    if x.r#type() != f32_ty && x.r#type() != f64_ty {
+        x = op("arith.extf", &[x], f32_ty)?;
+    }
+    if x.r#type() != w {
+        x = op("arith.extf", &[x], w)?;
+    }
+    // Each bound is a power of two, so f32 holds it exactly too.
+    let float = |v: f64| constant(w, FloatAttribute::new(ctx, w, v).into());
+    if *to == ElementType::USize {
+        let nonnegative = compare(OGE, x, float(0.0)?)?;
+        let below = compare(OLT, x, float(2f64.powi(63))?)?;
+        let fits = op("arith.andi", &[nonnegative, below], i1_ty)?;
+        block.append_operation(
+            OperationBuilder::new("cf.assert", loc)
+                .add_operands(&[fits])
+                .add_attributes(&[(
+                    Identifier::new(ctx, "msg"),
+                    StringAttribute::new(ctx, "cast to usize is out of range").into(),
+                )])
+                .build()?,
+        );
+        return op("arith.fptoui", &[x], to_ty);
+    }
+    let signed = to.is_signed_int();
+    let (low, high, convert) = if signed {
+        let end = 2f64.powi(bits - 1);
+        (-end, end, "arith.fptosi")
+    } else {
+        (0.0, 2f64.powi(bits), "arith.fptoui")
+    };
+    let nan = compare(UNO, x, x)?;
+    let under = compare(OLT, x, float(low)?)?;
+    let over = compare(OGE, x, float(high)?)?;
+    let inside = op(convert, &[x], to_ty)?;
+    let int = |v: i64| constant(to_ty, IntegerAttribute::new(to_ty, v).into());
+    let (zero, ones) = (int(0)?, int(-1)?);
+    // The ends of `T`: all ones, and for a signed type all ones shifted right by one.
+    let (min, max) = if signed {
+        let max = op("arith.shrui", &[ones, int(1)?], to_ty)?;
+        (op("arith.xori", &[max, ones], to_ty)?, max)
+    } else {
+        (zero, ones)
+    };
+    let top = op("arith.select", &[over, max, inside], to_ty)?;
+    let ends = op("arith.select", &[under, min, top], to_ty)?;
+    op("arith.select", &[nan, zero, ends], to_ty)
 }
 
 /// The amount `n` of a shift of an `elem` value, modulo the width of `elem`, as Rust's release

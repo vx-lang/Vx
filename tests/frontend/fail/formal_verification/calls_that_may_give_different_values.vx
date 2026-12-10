@@ -1,0 +1,89 @@
+// RUN: not vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: not vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// Each contract here needs two calls to give one value, and they may not. The prover must refuse
+// each one. `two_calls_with_the_same_arguments_give_one_value.vx` has the contracts it proves.
+
+extern "C" {
+  safe fn next_number() -> i32
+  ensures return >= 0;
+}
+
+fn f(x : i32) -> i32
+requires x >= 0
+ensures return >= 0 {
+  return x;
+}
+
+// The inner `let x` hides the outer one, so the calls take different values.
+fn hidden_name() -> i32
+ensures return == 0 {
+  let x = 1;
+  let a = f(x);
+  if a >= 0 {
+    let x = 2;
+    let b = f(x);
+    // CHECK: Error[E8001]
+    // CHECK-SAME: Function 'hidden_name' cannot prove postcondition
+    return a - b;
+  }
+  return 0;
+}
+
+fn changed_name() -> i32
+ensures return == 0 {
+  let mut x = 1;
+  let a = f(x);
+  x = 2;
+  let b = f(x);
+  // CHECK: Error[E8001]
+  // CHECK-SAME: Function 'changed_name' cannot prove postcondition
+  return a - b;
+}
+
+// `roll` calls an `extern` function, so the compiler cannot show that it writes only its own
+// variables.
+fn roll() -> i32
+ensures return >= 0 {
+  return next_number();
+}
+
+fn by_reference(_x : &i32) -> i32
+ensures return >= 0 {
+  return 1;
+}
+
+fn two_rolls() -> i32
+ensures return == 0 {
+  // CHECK: Error[E8001]
+  // CHECK-SAME: Function 'two_rolls' cannot prove postcondition
+  return roll() - roll();
+}
+
+fn two_extern_calls() -> i32
+ensures return == 0 {
+  // CHECK: Error[E8001]
+  // CHECK-SAME: Function 'two_extern_calls' cannot prove postcondition
+  return next_number() - next_number();
+}
+
+// A function that takes a reference can read memory that changes between the calls.
+fn two_reads(x : i32) -> i32
+ensures return == 0 {
+  // CHECK: Error[E8001]
+  // CHECK-SAME: Function 'two_reads' cannot prove postcondition
+  return by_reference(&x) - by_reference(&x);
+}
+
+fn other_arguments(x : i32) -> i32
+requires x >= 0 && x < 1000
+ensures return == 0 {
+  // CHECK: Error[E8001]
+  // CHECK-SAME: Function 'other_arguments' cannot prove postcondition
+  return f(x) - f(x + 1);
+}
+
+fn main() -> i32 {
+  return two_rolls() + two_extern_calls() + two_reads(1) + other_arguments(1) + hidden_name()
+  + changed_name();
+}

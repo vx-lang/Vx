@@ -1012,13 +1012,15 @@ impl<'a> TypeChecker<'a> {
             };
             names.insert(param.clone(), value);
         }
-        for req in requires
+        for (req, written) in requires
             .iter()
-            .filter(|e| crate::hir::check::atomic_contracts::is_prover_clause(e))
+            .zip(&callee_requires)
+            .filter(|(e, _)| crate::hir::check::atomic_contracts::is_prover_clause(e))
         {
             let at_call = crate::hir::prover::substitute_names(req, &names);
             if !self.prove_expr(&at_call) {
-                let condition = crate::hir::prover::to_source(req)
+                // As the program wrote it, with the name of each `const`.
+                let condition = crate::hir::prover::to_source(written)
                     .map(|c| format!(" `{c}`"))
                     .unwrap_or_default();
                 let note = self.note_of_a_lost_invariant(|c| c.prove_expr(&at_call));
@@ -2543,12 +2545,13 @@ impl<'a> TypeChecker<'a> {
             if let Type::Struct(name, None) = arg {
                 if !self.env.structs.contains_key(name) && !self.env.enums.contains_key(name) {
                     if let Some(v) = self.const_int(name) {
-                        *arg = Type::Const(Box::new(Expr::Number(NumberExpr {
-                            written: None,
-                            value: v.to_string().into(),
-                            ty: None,
-                            span: Span::default(),
-                        })));
+                        *arg =
+                            Type::Const(crate::syntax::ConstArg::new(Expr::Number(NumberExpr {
+                                written: None,
+                                value: v.to_string().into(),
+                                ty: None,
+                                span: Span::default(),
+                            })));
                     }
                 }
                 continue;
@@ -3188,20 +3191,38 @@ impl<'a> TypeChecker<'a> {
 
             // Discharge `where Reachable<A, B>` now that the topology variables are bound:
             // a transfer path from A's memory to B's must exist in the cost graph.
+            let is_param = |t: &Topology| matches!(t, Topology::Custom(n, None) if generic_func.is_topology_param(n));
             for (a, b) in &generic_func.where_transfers {
-                if let (Some(ta), Some(tb)) = (topo_mapping.get(a), topo_mapping.get(b)) {
-                    let ma = self.transfer_cost_graph.default_memory_for(ta);
-                    let mb = self.transfer_cost_graph.default_memory_for(tb);
-                    if self.transfer_cost_graph.transfer_path(&ma, &mb).is_none() {
-                        if !self.speculating {
-                            self.errors.push(format!(
-                                "unsatisfied `where Reachable<{}, {}>` in call to '{}': no transfer \
-                                 path from {:?} to {:?}",
-                                a, b, name, ta, tb
-                            ));
-                        }
-                        return None;
+                // A clause with no parameter was checked at the declaration, and so was a
+                // clause that names no topology.
+                if !is_param(&a.topology) && !is_param(&b.topology)
+                    || [a, b]
+                        .iter()
+                        .any(|t| self.where_reachable_problem(generic_func, t).is_some())
+                {
+                    continue;
+                }
+                let ta = Self::substitute_topology(a.topology.clone(), &topo_mapping);
+                let tb = Self::substitute_topology(b.topology.clone(), &topo_mapping);
+                // A parameter that the call does not bind cannot be checked.
+                if is_param(&ta) || is_param(&tb) {
+                    continue;
+                }
+                let ma = self.transfer_cost_graph.default_memory_for(&ta);
+                let mb = self.transfer_cost_graph.default_memory_for(&tb);
+                if self.transfer_cost_graph.transfer_path(&ma, &mb).is_none() {
+                    if !self.speculating {
+                        self.errors.push(format!(
+                            "unsatisfied `where Reachable<{}, {}>` in call to '{}': no transfer \
+                             path from {} to {}",
+                            a,
+                            b,
+                            name,
+                            ta.display_name(),
+                            tb.display_name()
+                        ));
                     }
+                    return None;
                 }
             }
 
@@ -3428,7 +3449,7 @@ impl<'a> TypeChecker<'a> {
         }
         let mut env = HashMap::new();
         for scope in &self.consteval.env {
-            for (k, v) in scope {
+            for (k, v) in scope.iter() {
                 env.insert(k.clone(), v.clone());
             }
         }
@@ -3547,7 +3568,7 @@ impl<'a> TypeChecker<'a> {
             if let (false, Type::Tensor(_, dims, _)) = (dynamic, ty) {
                 let mut env = HashMap::new();
                 for scope in &self.consteval.env {
-                    for (k, v) in scope {
+                    for (k, v) in scope.iter() {
                         env.insert(k.clone(), v.clone());
                     }
                 }
@@ -3675,7 +3696,7 @@ impl<'a> TypeChecker<'a> {
             // evaluate, so `Tensor<f32, [N, N]>` stays statically shaped. (Vx#399)
             let mut env = HashMap::new();
             for scope in &self.consteval.env {
-                for (k, v) in scope {
+                for (k, v) in scope.iter() {
                     env.insert(k.clone(), v.clone());
                 }
             }
@@ -3892,7 +3913,7 @@ impl<'a> TypeChecker<'a> {
                 Some(e) => {
                     let mut env = HashMap::new();
                     for scope in &self.consteval.env {
-                        for (k, v) in scope {
+                        for (k, v) in scope.iter() {
                             env.insert(k.clone(), v.clone());
                         }
                     }

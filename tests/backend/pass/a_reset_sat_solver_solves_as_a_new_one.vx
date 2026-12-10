@@ -9,7 +9,7 @@
 // solver does: the same answer, the same number of conflicts, the same LRAT proof and the same
 // values. The problems put pigeons in holes, one clause for each pigeon and one for each pair of
 // pigeons in a hole. 8 pigeons in 7 holes take thousands of conflicts, so the search removes
-// learned clauses and compacts its clauses, after the reset as before it.
+// learned clauses, compacts its clauses and probes literals, after the reset as before it.
 //
 // The first and the fourth problem simplify the clauses before the search, as a new solver does.
 // So the second problem also checks that a reset forgets the variables that the simplification
@@ -19,7 +19,7 @@
 // the clause store, so a new solver never compacts it. A reset that kept the count of removed
 // words from the problem before would compact it.
 //
-// EXPECT: first unsat | unsat 1 1 1 1 1 1 | unsat 1 1 1 0 | sat 1 1 1
+// EXPECT: first unsat | unsat 1 1 1 1 1 1 1 | unsat 1 1 1 0 | sat 1 1 1
 import std::algo::sat;
 import std::vec;
 
@@ -129,6 +129,8 @@ fn main() -> i32 {
   print(one(used.num_collections() == fresh.num_collections() && fresh.num_collections() > 0i64));
   print!(" ");
   print(one(used.num_eliminated() == fresh.num_eliminated()));
+  print!(" ");
+  print(one(used.num_probes() == fresh.num_probes() && fresh.num_probes() > 0i64));
 
   // A third problem with a large input: the same search, and no compaction.
   used.reset();

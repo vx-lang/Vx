@@ -258,6 +258,16 @@ def Vx_RsqrtEstimateOp : Vx_Op<"rsqrt_estimate", [Pure,
     let assemblyFormat = "$x attr-dict `:` type($result)";
 }
 
+// Stops the program when two sizes differ. It writes `message` and both sizes
+// to standard error. `cf.assert` cannot do this, because its message is fixed.
+// The op has no region and is no call, so it does not stop loop fusion or
+// inlining. `vx-lower-host-asserts` lowers it.
+def Vx_CheckSameSizeOp : Vx_Op<"check_same_size", [MemoryEffects<[MemWrite]>]> {
+    let summary = "Stops the program when two sizes differ.";
+    let arguments = (ins Index:$first, Index:$second, StrAttr:$message);
+    let assemblyFormat = "$first `,` $second `,` $message attr-dict";
+}
+
 // The op of a lane routine. Each one has two expansions, and each expansion
 // writes its code before the op. The caller then erases the op.
 def Vx_LaneOpInterface : OpInterface<"LaneOpInterface"> {
