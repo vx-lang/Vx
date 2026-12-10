@@ -1074,6 +1074,29 @@ bool Printer::arith(Operation *o) {
     return true;
   }
 
+  // The low half and the high half of an unsigned product.
+  if (auto mul = dyn_cast<arith::MulUIExtendedOp>(o)) {
+    Type t = mul.getLow().getType();
+    std::string ty, uty;
+    if (!type(t, ty, o) || !unsignedType(t, uty, o))
+      return false;
+    if (isa<VectorType>(t) && getElementTypeOrSelf(t).isInteger(1))
+      return fail(o, "this op on vectors, which Metal does not apply to each "
+                     "element");
+    if (t.isInteger(1))
+      return fail(o, "this op on i1");
+    std::string x = name(mul.getLhs()), y = name(mul.getRhs());
+    // MSL promotes `ushort * ushort` to a signed `int`, which can overflow.
+    std::string low =
+        t.isInteger(16)
+            ? "(short)((uint)(ushort)" + x + " * (uint)(ushort)" + y + ")"
+            : "(" + ty + ")((" + uty + ")" + x + " * (" + uty + ")" + y + ")";
+    line() << ty << " " << define(mul.getLow()) << " = " << low << ";\n";
+    line() << ty << " " << define(mul.getHigh()) << " = (" << ty << ")mulhi(("
+           << uty << ")" << x << ", (" << uty << ")" << y << ");\n";
+    return true;
+  }
+
   if (o->getNumResults() != 1)
     return fail(o, "the Metal code generator cannot print this op");
   Value r = o->getResult(0);
