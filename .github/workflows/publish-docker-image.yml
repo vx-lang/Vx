@@ -4,11 +4,13 @@ name: Publish Docker images
 #   vx-build  LLVM 22, MLIR, Rust and z3, for building Vx from source.
 #   vx        the Vx toolchain, for running vxc in another project's CI.
 #
-# A `v*` tag pushes both images to GHCR. A pull request that changes the images only builds them,
-# so a broken Dockerfile fails before a release.
+# A person publishes each GitHub release by hand, after release.yml creates it as a draft. This
+# workflow pushes both images to GHCR only then, so the images and the tarballs come out together.
+# A pull request that changes the images only builds them, so a broken Dockerfile fails before a
+# release.
 on:
-  push:
-    tags: ['v*']
+  release:
+    types: [published]
   pull_request:
     paths:
       - 'docker/Dockerfile.build'
@@ -27,8 +29,8 @@ jobs:
     env:
       BUILD_IMAGE: ghcr.io/vx-lang/vx-build
       RUNTIME_IMAGE: ghcr.io/vx-lang/vx
-      PUSH: ${{ github.event_name == 'push' }}
-      VX_VERSION: ${{ github.event_name == 'push' && github.ref_name || 'dev' }}
+      PUSH: ${{ github.event_name == 'release' }}
+      VX_VERSION: ${{ github.event_name == 'release' && github.event.release.tag_name || 'dev' }}
 
     steps:
       - name: Checkout
