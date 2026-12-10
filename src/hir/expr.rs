@@ -273,6 +273,7 @@ impl<'a> TypeChecker<'a> {
             }
             let ty = self.check_expr_type_flag(value, consume);
             self.expected_type = outer;
+            self.check_frame_escape_of_a_block_value(value);
             value_expr = Some((value, ty.clone()));
             ty
         });
