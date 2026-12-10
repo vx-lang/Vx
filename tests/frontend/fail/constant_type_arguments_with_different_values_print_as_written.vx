@@ -1,0 +1,24 @@
+//===- constant_type_arguments_with_different_values_print_as_written.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `8 / 2` is 4 and `(5 >> 1) + 1` is 3, so `Grid<8 / 2>` and `Grid<(5 >> 1) + 1>` are two
+// types. The error names each argument as the program writes it.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+// CHECK: Error[E3001] at {{.*}}:19:3: 'g' is declared Grid<8 / 2> but its initializer is Grid<(5 >> 1) + 1>
+
+struct Grid<const S : i32> {
+  n : i32,
+}
+
+fn main() -> i32 {
+  let g : Grid<8 / 2> = Grid<(5 >> 1) + 1> {
+    n : 2
+  };
+  println!("{}", g.n);
+  return 0;
+}

@@ -1,0 +1,94 @@
+//===- prim_matches_lean.vx - Vx Lean frontend --------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Division, remainder and shifts through lean_core/prim.vx. prim_matches_lean.lean prints the
+// same lines with Lean's own operators, and the runner compares the two outputs. The cases are a
+// divisor of zero, the minimum value divided by -1, negative operands, and shift amounts of the
+// width, more than the width, and below zero.
+import lean_core::prim;
+
+fn check_u8(a : u8, b : u8) -> void {
+  println!("u8 {} {}: {} {} {} {}", a, b, lean_uint8_div(a, b), lean_uint8_mod(a, b), lean_uint8_shift_left(a, b), lean_uint8_shift_right(a, b));
+}
+
+fn check_u16(a : u16, b : u16) -> void {
+  println!("u16 {} {}: {} {} {} {}", a, b, lean_uint16_div(a, b), lean_uint16_mod(a, b), lean_uint16_shift_left(a, b), lean_uint16_shift_right(a, b));
+}
+
+fn check_u32(a : u32, b : u32) -> void {
+  println!("u32 {} {}: {} {} {} {}", a, b, lean_uint32_div(a, b), lean_uint32_mod(a, b), lean_uint32_shift_left(a, b), lean_uint32_shift_right(a, b));
+}
+
+fn check_u64(a : u64, b : u64) -> void {
+  println!("u64 {} {}: {} {} {} {}", a, b, lean_uint64_div(a, b), lean_uint64_mod(a, b), lean_uint64_shift_left(a, b), lean_uint64_shift_right(a, b));
+}
+
+fn check_i8(a : i8, b : i8) -> void {
+  println!("i8 {} {}: {} {} {} {}", a, b, lean_int8_div(a, b), lean_int8_mod(a, b), lean_int8_shift_left(a, b), lean_int8_shift_right(a, b));
+}
+
+fn check_i16(a : i16, b : i16) -> void {
+  println!("i16 {} {}: {} {} {} {}", a, b, lean_int16_div(a, b), lean_int16_mod(a, b), lean_int16_shift_left(a, b), lean_int16_shift_right(a, b));
+}
+
+fn check_i32(a : i32, b : i32) -> void {
+  println!("i32 {} {}: {} {} {} {}", a, b, lean_int32_div(a, b), lean_int32_mod(a, b), lean_int32_shift_left(a, b), lean_int32_shift_right(a, b));
+}
+
+fn check_i64(a : i64, b : i64) -> void {
+  println!("i64 {} {}: {} {} {} {}", a, b, lean_int64_div(a, b), lean_int64_mod(a, b), lean_int64_shift_left(a, b), lean_int64_shift_right(a, b));
+}
+
+fn main() -> i32 {
+  check_u8(7u8, 0u8);
+  check_u8(0u8, 0u8);
+  check_u8(7u8, 2u8);
+  check_u8(255u8, 16u8);
+  check_u8(1u8, 8u8);
+  check_u8(1u8, 9u8);
+  check_u8(200u8, 255u8);
+  check_u16(65535u16, 0u16);
+  check_u16(1u16, 16u16);
+  check_u16(3u16, 17u16);
+  check_u32(4294967295u32, 0u32);
+  check_u32(1u32, 32u32);
+  check_u32(1u32, 33u32);
+  check_u64(7u64, 0u64);
+  check_u64(18446744073709551615u64, 10u64);
+  check_u64(1u64, 64u64);
+  check_u64(1u64, 65u64);
+  check_u64(3u64, 127u64);
+  check_u64(5u64, 18446744073709551615u64);
+  check_i8(-128i8, -1i8);
+  check_i8(-128i8, 0i8);
+  check_i8(-7i8, 2i8);
+  check_i8(7i8, -2i8);
+  check_i8(-7i8, -2i8);
+  check_i8(1i8, 7i8);
+  check_i8(1i8, 8i8);
+  check_i8(1i8, -1i8);
+  check_i8(-128i8, 1i8);
+  check_i8(-1i8, 9i8);
+  check_i8(100i8, -3i8);
+  check_i16(-32768i16, -1i16);
+  check_i16(-32768i16, 0i16);
+  check_i16(1i16, 17i16);
+  check_i16(-2i16, -15i16);
+  check_i32(-2147483648i32, -1i32);
+  check_i32(-2147483648i32, 0i32);
+  check_i32(1i32, -33i32);
+  check_i64(-9223372036854775808i64, -1i64);
+  check_i64(-9223372036854775808i64, 0i64);
+  check_i64(-7i64, 2i64);
+  check_i64(7i64, -2i64);
+  check_i64(1i64, 63i64);
+  check_i64(1i64, 64i64);
+  check_i64(1i64, -1i64);
+  check_i64(-9223372036854775808i64, 63i64);
+  check_i64(-1i64, 65i64);
+  return 0;
+}

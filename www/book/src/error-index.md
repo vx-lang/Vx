@@ -22,7 +22,7 @@ the test suite has one, a program that triggers it.
 - [Type Errors](#type-errors) — `E3001`–`E3075` (73 codes)
 - [Borrow/Ownership Errors](#borrowownership-errors) — `E4001`–`E4017` (17 codes)
 - [Safety Errors](#safety-errors) — `E5001`–`E5005` (5 codes)
-- [Topology/Hardware Errors](#topologyhardware-errors) — `E6001`–`E6044` (44 codes)
+- [Topology/Hardware Errors](#topologyhardware-errors) — `E6001`–`E6046` (46 codes)
 - [Tensor/Math Errors](#tensormath-errors) — `E7001`–`E7004` (4 codes)
 - [Contract/Verification Errors](#contractverification-errors) — `E8001`–`E8017` (17 codes)
 
@@ -264,6 +264,8 @@ Raised by the placement and capacity rules — the checks that make Vx different
 | [`E6042`](/errors/E6042/) | Code on device 1 or a later device of a declared GPU (`arch: nvptx64` with `count:`). The CUDA runtime gets only device 0 of a declared GPU, and the memory of every device is on the GPU of device 0. So the code has no GPU to run on yet. Run it on device 0. |
 | [`E6043`](/errors/E6043/) | A register budget (`max_registers`) on a target that is not an NVIDIA GPU (`arch: nvptx64`). |
 | [`E6044`](/errors/E6044/) | A register budget (`max_registers`) that is 0 or greater than 255. |
+| [`E6045`](/errors/E6045/) | A `where Reachable<A, B>` clause that the compiler cannot check. A side is a bare name that is not a topology parameter of the function, a `Topology::X` that is not a parameter and not a declared or built-in topology, or `Topology::Current`. Or the clause is on a method, and a call of a method does not check it. Write a parameter (`<D : Topology>`) or a topology such as `Topology::CPU`, on a function that is not a method. |
+| [`E6046`](/errors/E6046/) | An unsatisfied `where Reachable<A, B>` clause whose two sides are fixed topologies: the cost graph has no transfer path from A's default memory to B's. The compiler checks such a clause at the declaration, because no call can change its sides. Add a `transfer` edge to the topology, or remove the clause. |
 
 ## Tensor/Math Errors
 
@@ -302,4 +304,4 @@ Raised when a `requires`, `ensures` or `invariant` clause cannot be discharged, 
 
 ______________________________________________________________________
 
-211 diagnostics.
+213 diagnostics.

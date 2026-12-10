@@ -1,0 +1,22 @@
+// A cast of a float to `usize` stops the program when the float is NaN, or outside 0 to
+// `i64::MAX`, as a cast of an integer does. Here the float is -1.0.
+//
+// RUN: not env VX_NO_AST_FALLBACK=1 vxc %s --run 2>&1 | FileCheck %s
+// RUN: not vxc %s --run --legacy-codegen 2>&1 | FileCheck %s
+// CHECK: cast to usize is out of range
+// CHECK-NOT: cast returned
+
+fn convert(value : f64) -> usize {
+  return value as usize;
+}
+
+fn same(x : f64) -> f64 {
+  return x;
+}
+
+fn main() -> i32 {
+  let zero = same(0.0);
+  let count = convert(-1.0);
+  println!("cast returned {} {}", count, zero);
+  return 0;
+}

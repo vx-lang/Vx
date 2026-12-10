@@ -16,7 +16,7 @@ extern {
   pub fn vx_simd_div_f32x4(a : *const f32, b : *const f32, out : *mut f32) -> i32;
   /// The Rust core behind `simd_fma_f32x4`.
   pub fn vx_simd_fma_f32x4(a : *const f32, b : *const f32, c : *const f32,
-  out : *mut f32) -> i32;
+    out : *mut f32) -> i32;
 }
 
 /// The elementwise sum of two four-lane `f32` vectors, written to `out`.
@@ -56,6 +56,6 @@ pub unsafe fn simd_div_f32x4(a : *const f32, b : *const f32, out : *mut f32) -> 
 /// Fused, so the product is not rounded before the addition: the answer can differ from a
 /// separate multiply and add in the last bit, and is the more accurate of the two.
 pub unsafe fn simd_fma_f32x4(a : *const f32, b : *const f32, c : *const f32,
-out : *mut f32) -> i32 {
+  out : *mut f32) -> i32 {
   return unsafe { vx_simd_fma_f32x4(a, b, c, out) };
 }

@@ -1,19 +1,21 @@
 // A `break` in a `while` loop makes the checker prove whether the loop condition still fails
 // after the loop. The program did not ask for that proof, so it gives no warning about the fact
-// `bit`, which the prover cannot express. The call to `get` needs a proof, and that proof still
-// warns about the same kind of fact.
-// WARN: .vx:29:5: the prover ignores a condition here: it cannot reason about the `Shr` operator
-// NO-WARN: .vx:18:
+// `bit`, which the prover cannot express: a shift by a variable needs a bit-vector query, and a
+// bit-vector query has no `%`. The call to `get` needs a proof, and that proof still warns about
+// the same kind of fact.
+// WARN: .vx:31:5: the prover ignores a condition here: it cannot reason about a shift by a value that is not a constant
+// NO-WARN: .vx:20:
 
 fn get(i : i32) -> i32 requires i >= 0 {
   return i;
 }
 
-// The position of the lowest set bit of `v`, or 10 when the low 10 bits are zero.
+// The position of the lowest set bit of `v`, for `v` not below 0, or 10 when the low 10 bits are
+// zero.
 fn lowest_bit(v : i32) -> i32 {
   let mut i = 0;
   while i < 10 {
-    let bit = (v >> i) & 1;
+    let bit = (v >> i) % 2;
     if bit == 1 {
       break;
     }
@@ -22,9 +24,9 @@ fn lowest_bit(v : i32) -> i32 {
   return i;
 }
 
-// Bit `i` of `v`, plus `i`. Gives 0 for a negative `i`.
+// Bit `i` of `v`, plus `i`, for `v` not below 0. Gives 0 for a negative `i`.
 fn bit_plus_place(v : i32, i : i32) -> i32 {
-  let bit = (v >> i) & 1;
+  let bit = (v >> i) % 2;
   if i >= 0 {
     return bit + get(i);
   }

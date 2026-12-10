@@ -1,0 +1,69 @@
+//===- constant_type_arguments_with_one_value_are_one_type.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `Grid<8 / 2>`, `Grid<(8 >> 1)>`, `Grid<2 * 2>` and `Grid<4>` are one type, because their
+// constant arguments have one value. So a value of one of them goes where another is declared.
+// In a generic function, `Grid<N + 1>` written in three places is one type too, and so is
+// `Flag<true>` written in two places.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// CHECK: {{^}}same expression 2{{$}}
+// CHECK-NEXT: {{^}}shift into a number 3{{$}}
+// CHECK-NEXT: {{^}}product into a shift 5{{$}}
+// CHECK-NEXT: {{^}}number into a quotient 7{{$}}
+// CHECK-NEXT: {{^}}generic 6{{$}}
+// CHECK-NEXT: {{^}}bool 8{{$}}
+
+struct Grid<const S : i32> {
+  n : i32,
+}
+
+struct Flag<const B : bool> {
+  n : i32,
+}
+
+fn take_flag(f : Flag<true>) -> i32 {
+  return f.n;
+}
+
+fn take(g : Grid<8 / 2>) -> i32 {
+  return g.n;
+}
+
+fn grow<const N : i32>(g : Grid<N + 1>) -> Grid<N + 1> {
+  let h : Grid<N + 1> = Grid<N + 1> {
+    n : g.n + N
+  };
+  return h;
+}
+
+fn main() -> i32 {
+  let g : Grid<8 / 2> = Grid<8 / 2> {
+    n : 2
+  };
+  println!("same expression {}", g.n);
+  let h : Grid<4> = Grid<(8 >> 1)> {
+    n : 3
+  };
+  println!("shift into a number {}", take(h));
+  let k : Grid<(8 >> 1)> = Grid<2 * 2> {
+    n : 5
+  };
+  println!("product into a shift {}", take(k));
+  println!("number into a quotient {}", take(Grid<4> {
+    n : 7
+  }));
+  println!("generic {}", grow<3>(Grid<4> {
+    n : 3
+  }).n);
+  let f : Flag<true> = Flag<true> {
+    n : 8
+  };
+  println!("bool {}", take_flag(f));
+  return 0;
+}

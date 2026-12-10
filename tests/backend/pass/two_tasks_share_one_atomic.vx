@@ -9,6 +9,9 @@
 // Each task adds 1 to the counter 100000 times, so the counter ends at 200000. If the adds were
 // not atomic, the two threads could lose adds, and the counter could end lower.
 //
+// A thread whose task ended can run the next task. So each task waits until both tasks started,
+// and the two tasks run at the same time, on two threads.
+//
 // RUN: env VX_TASK_RUNTIME=threads vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 // CHECK: two tasks run on two threads
 // CHECK-NEXT: {{^}}count 200000{{$}}
@@ -23,7 +26,13 @@ fn thread() -> u64 {
   return unsafe { pthread_self() };
 }
 
-fn add_ones(counter : &AtomicI32, n : i32) -> u64 {
+fn add_ones(counter : &AtomicI32, started : &AtomicI32, n : i32) -> u64 {
+  started.fetch_add(1, AtomicOrdering::SeqCst);
+  // The wait has a limit, so a runtime with one thread fails the check instead of hanging.
+  let mut spins = 0;
+  while started.load(AtomicOrdering::SeqCst) < 2 && spins < 100000000 {
+    spins += 1;
+  }
   for _i in 0..n {
     counter.fetch_add(1, AtomicOrdering::Relaxed);
   }
@@ -32,12 +41,13 @@ fn add_ones(counter : &AtomicI32, n : i32) -> u64 {
 
 fn main() -> i32 {
   let counter = AtomicI32::new(0);
+  let started = AtomicI32::new(0);
   let different = tasks {
     let x = spawn {
-      add_ones(&counter, 100000)
+      add_ones(&counter, &started, 100000)
     };
     let y = spawn {
-      add_ones(&counter, 100000)
+      add_ones(&counter, &started, 100000)
     };
     x.join() != y.join()
   };
