@@ -293,10 +293,14 @@ fn dispatch<D: Topology>(x: Pinned<i32, Topology::D>) -> i32 {
     `i64` the count -1 is 63. A `comptime` block takes the count modulo the width too.
   - A `usize` `<<` stops the program when the result does not fit. The check uses the count
     modulo 64, so `1usize << 64` is 1, and `2usize << 126` stops the program.
+  - Two vectors of integers shift lane by lane, and each lane takes its count modulo the lane
+    width. `<<` refuses lanes of `usize`, because it does not check them.
   - An integer `/` or `%` stops the program when it divides by zero, or when it divides the
     minimum value of its type by -1.
 - Relational Operators: `==`, `!=`, `<`, `>`, `<=`, `>=` (Returns a Boolean evaluation)
 - Logical Operators: `&&`, `||`, `!` (Requires Boolean operands)
+  - `!` is also the bitwise complement of an integer, as in Rust. On a vector of integers or
+    bools it works lane by lane.
 - Range: `..` (e.g. `0..4`, and inside a topology index such as `NPU[0..4]`)
 
 ## 5. Semantics of Data Movement: `transfer`

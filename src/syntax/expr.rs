@@ -524,9 +524,9 @@ pub struct BinaryOpExpr {
     pub op: BinaryOp,
     pub rhs: Box<Expr>,
     pub span: Span,
-    /// The operands' element type, filled in by the checker. An MLIR integer carries no
-    /// sign, so `/`, `%` and `>>` cannot be lowered without it. `None` until the checker
-    /// has run, and for an operand that is not a number.
+    /// The operands' element type, filled in by the checker: for two vectors, their lane
+    /// type. An MLIR integer carries no sign, so `/`, `%` and `>>` cannot be lowered without
+    /// it. `None` until the checker has run, and for an operand that is not a number.
     pub operand_ty: Option<ElementType>,
 }
 impl BinaryOpExpr {

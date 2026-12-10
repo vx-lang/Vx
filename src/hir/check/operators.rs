@@ -643,8 +643,8 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
                 // Recorded for code generation: `/`, `%` and `>>` need the sign, and an
-                // MLIR integer does not carry one.
-                if let Type::Scalar(e) = &lhs_ty {
+                // MLIR integer does not carry one. For two vectors it is the lane type.
+                if let Type::Scalar(e) | Type::Simd(e, _) = &lhs_ty {
                     *operand_ty = Some(e.clone());
                 }
                 let narrow_scalar = [&lhs_ty, &rhs_ty]
@@ -1043,10 +1043,15 @@ impl<'a> TypeChecker<'a> {
         if *op != BinaryOp::Rem && !bitwise && !shift {
             return true;
         }
-        // A vector takes `&`, `|` and `^` lane by lane, on lanes of integers or bools. It has
-        // no `%` and no shifts yet.
+        // A vector takes `&`, `|` and `^` lane by lane, on lanes of integers or bools, and the
+        // shifts on lanes of integers. It has no `%` yet. `<<` on a `usize` lane could set the
+        // top bit, and only a scalar `<<` checks for that.
+        let shifts_lanes = |e: &ElementType| {
+            e.is_signed_int()
+                || (e.is_unsigned_int() && !(*op == BinaryOp::Shl && *e == ElementType::USize))
+        };
         let admissible = |t: &Type| match (t, Self::single_value_elem(t)) {
-            (Type::Simd(e, _), _) => bitwise && !e.is_float(),
+            (Type::Simd(e, _), _) => (bitwise && !e.is_float()) || (shift && shifts_lanes(e)),
             (_, None) => false,
             (_, Some(ElementType::Bool)) => bitwise,
             (_, Some(e)) => !((bitwise || shift) && e.is_float()),
@@ -1062,7 +1067,14 @@ impl<'a> TypeChecker<'a> {
             "two numbers"
         };
         let is_vector = |t: &Type| matches!(t, Type::Simd(..));
-        let message = if !bitwise && (is_vector(lhs_ty) || is_vector(rhs_ty)) {
+        let message = if *op == BinaryOp::Shl && matches!(lhs_ty, Type::Simd(ElementType::USize, _))
+        {
+            format!(
+                "`<<` does not take vectors of `usize`: a lane could get its top bit set, which a \
+                 `usize` never has. Use lanes of `u64`, got {} and {}",
+                lhs_ty, rhs_ty
+            )
+        } else if *op == BinaryOp::Rem && (is_vector(lhs_ty) || is_vector(rhs_ty)) {
             format!(
                 "`{}` does not take vectors yet, got {} and {}",
                 binary_op_symbol(op),
@@ -1478,7 +1490,7 @@ impl<'a> TypeChecker<'a> {
         // Both would leave `usize`'s range: `-x` is below zero for any `x` but 0, and
         // `!x` sets the top bit. A tensor of `usize` too, elementwise.
         let usize_operand = match &inner_ty {
-            Type::Scalar(e) | Type::Tensor(e, ..) => *e == ElementType::USize,
+            Type::Scalar(e) | Type::Tensor(e, ..) | Type::Simd(e, _) => *e == ElementType::USize,
             _ => false,
         };
         if usize_operand {
@@ -1546,6 +1558,8 @@ impl<'a> TypeChecker<'a> {
             // code generator then lowered an integer operand its own way.
             UnaryOp::Not => match &inner_ty {
                 Type::Unknown | Type::Generic(..) => inner_ty,
+                // Lane by lane, on lanes of integers or bools.
+                Type::Simd(e, _) if !e.is_float() => inner_ty,
                 _ => match Self::single_value_elem(&inner_ty) {
                     Some(e) if !e.is_float() => Type::Scalar(e),
                     _ => {

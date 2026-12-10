@@ -1625,7 +1625,8 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
                 .expect("the checker records the type of a shift");
             rhs_val = crate::codegen::lower::shift_amount_modulo_width(gen, &block, elem, rhs_val)?;
         }
-        if *operand_ty == Some(syntax::ElementType::USize) {
+        // Lanes of `usize` have no range check yet, as in the flat code generator.
+        if *operand_ty == Some(syntax::ElementType::USize) && !final_ty.is_vector() {
             if let Some(v) =
                 crate::codegen::lower::lower_usize_checked(gen, &block, op, lhs_val, rhs_val)?
             {
@@ -1814,19 +1815,11 @@ impl<'c> LowerToMelior<'c> for syntax::UnaryOpExpr {
         match op {
             syntax::UnaryOp::Try => unreachable!("the checker turns `?` into a match"),
             syntax::UnaryOp::Not => {
-                let true_val_op = OperationBuilder::new("arith.constant", gen.loc())
-                    .add_results(&[ty])
-                    .add_attributes(&[(
-                        Identifier::new(gen.context, "value"),
-                        // All ones at the operand's width: `true` for a `bool`, the bitwise
-                        // complement for an integer. `1` is all ones only at one bit.
-                        IntegerAttribute::new(ty, -1).into(),
-                    )])
-                    .build()?;
-                let true_val_ref = block.append_operation(true_val_op);
-
+                // All ones at the operand's width: `true` for a `bool`, the bitwise
+                // complement for an integer. `1` is all ones only at one bit.
+                let ones = crate::codegen::lower::int_constant(gen, &block, ty, -1)?;
                 let not_op = OperationBuilder::new("arith.xori", gen.loc())
-                    .add_operands(&[val, true_val_ref.result(0)?.into()])
+                    .add_operands(&[val, ones])
                     .add_results(&[ty])
                     .build()?;
 
@@ -1844,17 +1837,9 @@ impl<'c> LowerToMelior<'c> for syntax::UnaryOpExpr {
                     let neg_ref = block.append_operation(neg_op);
                     Ok((neg_ref.result(0)?.into(), ty, block))
                 } else {
-                    let zero_op = OperationBuilder::new("arith.constant", gen.loc())
-                        .add_results(&[ty])
-                        .add_attributes(&[(
-                            Identifier::new(gen.context, "value"),
-                            IntegerAttribute::new(ty, 0).into(),
-                        )])
-                        .build()?;
-                    let zero_ref = block.append_operation(zero_op);
-
+                    let zero = crate::codegen::lower::int_constant(gen, &block, ty, 0)?;
                     let neg_op = OperationBuilder::new("arith.subi", gen.loc())
-                        .add_operands(&[zero_ref.result(0)?.into(), val])
+                        .add_operands(&[zero, val])
                         .add_results(&[ty])
                         .build()?;
                     let neg_ref = block.append_operation(neg_op);
@@ -3146,7 +3131,7 @@ fn is_half(ty: Type<'_>) -> bool {
 /// A vector type. Melior has no wrapper for it, and this one gives it the methods of a shaped
 /// type: its rank, its dimensions and its element type.
 #[derive(Clone, Copy)]
-struct VectorType<'c>(Type<'c>);
+pub(super) struct VectorType<'c>(pub(super) Type<'c>);
 
 impl<'c> TypeLike<'c> for VectorType<'c> {
     fn to_raw(&self) -> mlir_sys::MlirType {

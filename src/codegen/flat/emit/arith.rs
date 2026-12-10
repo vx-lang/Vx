@@ -111,7 +111,7 @@ impl FnEmit<'_> {
             };
             let (a, mut b) = (a.clone(), b.clone());
             if matches!(ins.opcode, Opcode::Shl | Opcode::Shr) {
-                b = self.shift_amount_modulo_width(idx, &e, &b);
+                b = self.shift_amount_modulo_width(idx, &e, &b, None);
             }
             if e == ElementType::USize && self.check_usize_operands(idx, ins.opcode, &a, &b) {
                 self.body += &format!("  {n} = {op} {a}, {b} overflow<nsw, nuw>{attr} : {mt}\n");
@@ -141,10 +141,18 @@ impl FnEmit<'_> {
                 (Opcode::BitAnd, false) => "arith.andi",
                 (Opcode::BitOr, false) => "arith.ori",
                 (Opcode::BitXor, false) => "arith.xori",
+                // And the shifts on lanes of integers only.
+                (Opcode::Shl, false) => "arith.shli",
+                (Opcode::Shr, false) if vecty.elem().is_signed_int() => "arith.shrsi",
+                (Opcode::Shr, false) => "arith.shrui",
                 _ => return Err(crate::emitter_gap!()),
             };
-            let a = &self.names[ins.operand1.0 as usize];
-            let b = &self.names[ins.operand2.0 as usize];
+            let a = self.names[ins.operand1.0 as usize].clone();
+            let mut b = self.names[ins.operand2.0 as usize].clone();
+            if matches!(ins.opcode, Opcode::Shl | Opcode::Shr) {
+                let e = vecty.elem().clone();
+                b = self.shift_amount_modulo_width(idx, &e, &b, Some(&vecty));
+            }
             let n = format!("%v{idx}");
             self.body += &format!("  {n} = {op} {a}, {b} : {vecty}\n");
             self.names[idx] = n;
@@ -213,20 +221,74 @@ impl FnEmit<'_> {
     /// The amount `n` of a shift of an `e` value, modulo the width of `e`, as Rust's release
     /// builds do. LLVM gives poison for an amount at or past the width. Each integer width is a
     /// power of two, so an `and` with `width - 1` is the remainder, also for a negative amount.
-    fn shift_amount_modulo_width(&mut self, idx: usize, e: &ElementType, n: &str) -> String {
+    /// `lanes` is the vector type when `n` is a vector of amounts, one for each lane.
+    fn shift_amount_modulo_width(
+        &mut self,
+        idx: usize,
+        e: &ElementType,
+        n: &str,
+        lanes: Option<&VectorTy>,
+    ) -> String {
         let width = int_bits(e).expect("a shift of an integer");
         assert!(
             width.is_power_of_two(),
             "a shift of `{e}`: the amount needs `arith.remui` by {width}, not an `and`"
         );
-        let mt = mlir_scalar(e).expect("an integer has an MLIR type");
         let p = format!("%sh{idx}");
-        self.body += &format!(
-            "  {p}mask = arith.constant {} : {mt}\n  \
-             {p}amount = arith.andi {n}, {p}mask : {mt}\n",
-            width - 1
-        );
+        let (mask, ty) =
+            self.constant_like(&format!("{p}mask"), e, &(width - 1).to_string(), lanes);
+        self.body += &format!("  {p}amount = arith.andi {n}, {mask} : {ty}\n");
         format!("{p}amount")
+    }
+
+    /// The constant `value` of type `e` named `name`, in every lane when `lanes` is a vector
+    /// type. Returns the name of the value and its MLIR type.
+    fn constant_like(
+        &mut self,
+        name: &str,
+        e: &ElementType,
+        value: &str,
+        lanes: Option<&VectorTy>,
+    ) -> (String, String) {
+        let mt = mlir_scalar(e).expect("a constant of a type with an MLIR form");
+        self.body += &format!("  {name} = arith.constant {value} : {mt}\n");
+        match lanes {
+            None => (name.to_string(), mt.to_string()),
+            Some(v) => {
+                self.body += &format!("  {name}s = vector.broadcast {name} : {mt} to {v}\n");
+                (format!("{name}s"), v.to_string())
+            }
+        }
+    }
+
+    /// `-v` or `!v` on a vector, lane by lane: `arith.negf` on lanes of floats, `0 - v` on
+    /// lanes of integers, and `v ^ all-ones` for `!`.
+    fn op_vector_unary(
+        &mut self,
+        idx: usize,
+        ins: &HirInstruction,
+        vecty: &VectorTy,
+    ) -> Lowered<()> {
+        let a = self
+            .names
+            .get(ins.operand1.0 as usize)
+            .ok_or(crate::emitter_gap!())?
+            .clone();
+        let e = vecty.elem().clone();
+        let n = format!("%v{idx}");
+        if ins.opcode == Opcode::Neg && e.is_float() {
+            self.body += &format!("  {n} = arith.negf {a} : {vecty}\n");
+        } else if ins.opcode == Opcode::Neg {
+            let (zero, _) = self.constant_like(&format!("%z{idx}"), &e, "0", Some(vecty));
+            self.body += &format!("  {n} = arith.subi {zero}, {a} : {vecty}\n");
+        } else {
+            let ones = if e == ElementType::Bool { "1" } else { "-1" };
+            let (ones, _) = self.constant_like(&format!("%ones{idx}"), &e, ones, Some(vecty));
+            self.body += &format!("  {n} = arith.xori {a}, {ones} : {vecty}\n");
+        }
+        self.names[idx] = n;
+        self.vec_of[idx] = Some(vecty.clone());
+        Ok(())
     }
 
     /// Before a `usize` `+`, `-`, `*` or `<<`, trap through `cf.assert` unless the result fits,
@@ -556,6 +618,9 @@ impl FnEmit<'_> {
         if let Some(Some(ma)) = self.mem_of.get(ins.operand1.0 as usize).cloned() {
             return self.op_neg_tensor(idx, ins, &ma);
         }
+        if let Some(Some(vecty)) = self.vec_of.get(ins.operand1.0 as usize).cloned() {
+            return self.op_vector_unary(idx, ins, &vecty);
+        }
         let e = elem_of_gid(
             *self
                 .types
@@ -584,6 +649,9 @@ impl FnEmit<'_> {
 
     // Logical / bitwise not `!x` (#214): `x ^ all-ones` (`1` for a bool `i1`, `-1` for ints).
     pub(crate) fn op_not(&mut self, idx: usize, ins: &HirInstruction) -> Lowered<()> {
+        if let Some(Some(vecty)) = self.vec_of.get(ins.operand1.0 as usize).cloned() {
+            return self.op_vector_unary(idx, ins, &vecty);
+        }
         let e = elem_of_gid(
             *self
                 .types
