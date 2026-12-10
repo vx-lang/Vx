@@ -185,6 +185,51 @@ fn params_sum(base : &Vec<i32>, param : &Vec<Vec<BigInt>>, t : &Vec<BigInt>) -> 
   return (vars, cs);
 }
 
+// The sparse sum `a_vars, a_cs` plus `f` times the sparse sum `b_vars, b_cs`, without variable
+// `skip` and without the terms that become 0. The variables of each sum are in order, and so are
+// those of the result.
+fn merge_scaled(a_vars : &Vec<i32>, a_cs : &Vec<Rational>, f : &Rational, b_vars : &Vec<i32>, b_cs : &Vec<Rational>, skip : i32) -> (Vec<i32>, Vec<Rational>) {
+  let mut vars = Vec<i32>::with_capacity(a_vars.len() + b_vars.len());
+  let mut cs = Vec<Rational>::with_capacity(a_vars.len() + b_vars.len());
+  let mut i = 0;
+  let mut k = 0;
+  while i < a_vars.len() || k < b_vars.len() {
+    let a = if i < a_vars.len() {
+      a_vars.get(i)
+    } else {
+      2147483647
+    };
+    let b = if k < b_vars.len() {
+      b_vars.get(k)
+    } else {
+      2147483647
+    };
+    if a < b {
+      if a != skip {
+        vars.push(a);
+        cs.push(a_cs.get_ref(i).clone());
+      }
+      i += 1;
+    } else if b < a {
+      let c = f.mul(b_cs.get_ref(k));
+      if b != skip && !c.is_zero() {
+        vars.push(b);
+        cs.push(c);
+      }
+      k += 1;
+    } else {
+      let c = a_cs.get_ref(i).add(&f.mul(b_cs.get_ref(k)));
+      if a != skip && !c.is_zero() {
+        vars.push(a);
+        cs.push(c);
+      }
+      i += 1;
+      k += 1;
+    }
+  }
+  return (vars, cs);
+}
+
 fn copy_rationals(from : &Vec<Rational>) -> Vec<Rational> {
   let mut out = Vec<Rational>::new();
   for i in 0..from.len() {
@@ -228,10 +273,12 @@ struct Simplex {
   upper_reason : Vec<i32>,
   // For each variable: its row when it is basic, else -1.
   row_of : Vec<i32>,
-  // For each row: its basic variable, and one coefficient for each variable. Row `r` says that
-  // `basic[r]` is the sum of `rows[r][j] * x_j`. The coefficient of each basic variable is 0.
+  // For each row: its basic variable, and the variables with a coefficient that is not 0, in
+  // order, with those coefficients. Row `r` says that `basic[r]` is the sum of
+  // `row_coeffs[r][t] * x_v` for `v = row_vars[r][t]`. A row has no basic variable.
   basic : Vec<i32>,
-  rows : Vec<Vec<Rational>>,
+  row_vars : Vec<Vec<i32>>,
+  row_coeffs : Vec<Vec<Rational>>,
   // The bounds that each assertion replaced, newest last: the variable, the side, whether a bound
   // was there, the bound and its reason.
   trail_var : Vec<i32>,
@@ -322,7 +369,8 @@ impl Simplex {
       upper_reason : Vec<i32>::new(),
       row_of : Vec<i32>::new(),
       basic : Vec<i32>::new(),
-      rows : Vec<Vec<Rational>>::new(),
+      row_vars : Vec<Vec<i32>>::new(),
+      row_coeffs : Vec<Vec<Rational>>::new(),
       trail_var : Vec<i32>::new(),
       trail_upper : Vec<bool>::new(),
       trail_had : Vec<bool>::new(),
@@ -390,9 +438,6 @@ impl Simplex {
     self.step.push(Rational::zero());
     self.def_vars.push(Vec<i32>::new());
     self.def_coeffs.push(Vec<Rational>::new());
-    for r in 0..self.rows.len() {
-      self.rows[r].push(Rational::zero());
-    }
     return self.value.len() - 1;
   }
 
@@ -422,10 +467,8 @@ impl Simplex {
       panic("Simplex::add_row: vars and coeffs have different lengths");
     }
     let s = self.new_var();
-    let mut row = Vec<Rational>::new();
-    for _j in 0..self.num_vars() {
-      row.push(Rational::zero());
-    }
+    let mut row_v = Vec<i32>::new();
+    let mut row_c = Vec<Rational>::new();
     let mut integer = true;
     let mut step = Rational::zero();
     let mut def_vars = Vec<i32>::new();
@@ -444,27 +487,24 @@ impl Simplex {
         step = gcd_of(&step, &a.mul(self.step.get_ref(x)));
       }
       let r = self.row_of.get(x);
-      if r < 0 {
-        let sum = row.get_ref(x).add(a);
-        row.set(x, sum);
+      // A variable that is not basic adds itself, and a basic one adds its row in its place.
+      let (merged_v, merged_c) = if r < 0 {
+        self.plus_term(&row_v, &row_c, x, a)
       } else {
-        // `x` is basic, so put its row in its place.
-        for k in 0..s {
-          let sum = row.get_ref(k).add(&a.mul(self.rows.get_ref(r).get_ref(k)));
-          row.set(k, sum);
-        }
-      }
+        self.plus_row(&row_v, &row_c, a, r, -1)
+      };
+      row_v = merged_v;
+      row_c = merged_c;
     }
     let mut v = Delta::zero();
-    for k in 0..s {
-      if !row.get_ref(k).is_zero() {
-        v = v.add(&self.value.get_ref(k).scale(row.get_ref(k)));
-      }
+    for t in 0..row_v.len() {
+      v = v.add(&self.value.get_ref(row_v.get(t)).scale(row_c.get_ref(t)));
     }
     self.value.set(s, v);
-    self.row_of.set(s, self.rows.len());
+    self.row_of.set(s, self.row_vars.len());
     self.basic.push(s);
-    self.rows.push(row);
+    self.row_vars.push(row_v);
+    self.row_coeffs.push(row_c);
     if !integer {
       step = Rational::zero();
     } else if step.is_zero() {
@@ -1004,7 +1044,8 @@ impl Simplex {
     let mut z_bound = Rational::from_bigint(&b0.floor());
     z_vars.push(x);
     z_coeffs.push(one.clone());
-    for j in 0..self.num_vars() {
+    for t in 0..self.row_vars.get_ref(r).len() {
+      let j = self.row_vars.get_ref(r).get(t);
       let a = self.coeff(r, j);
       if !a.is_zero() {
         let v = self.value.get_ref(j).clone();
@@ -1070,7 +1111,8 @@ impl Simplex {
   // that variable has no bound yet. Returns false when no row gives one.
   //
   // A row `s = sum a_j * x_j` is the equation `sum c_v * v = 0` with `c_s = -1`. Each variable `t`
-  // of it is `sum (-c_v / c_t) * v` over the other variables, so their bounds bound `t`. For an
+  // of it is `sum (-c_v / c_t) * v` over the other variables, so their bounds bound `t`. The
+  // lowest and the highest sum of the row, less the term of `t`, give both bounds at once. For an
   // upper bound `u` below the value of `t`, the split on `t` at `u` keeps the search in its child
   // below. Its child above has no values over the rationals, so the search makes it a leaf. A
   // lower bound `l` gives the split at `l - 1`, with the leaf below.
@@ -1087,29 +1129,65 @@ impl Simplex {
           vars.push(self.def_vars.get_ref(s).get(i));
           cs.push(self.def_coeffs.get_ref(s).get_ref(i).clone());
         }
+        // The lowest and the highest value of the sum of the row, and how many of its terms have
+        // no bound on that side. A bound with a `d` in it counts as no bound.
+        let (low, low_missing, high, high_missing) = self.row_range(&vars, &cs);
         for ti in 0..vars.len() {
           let t = vars.get(ti);
           if self.int_var.get(t) && !cs.get_ref(ti).is_zero() {
             let value = self.model_value(t);
-            match self.bound_from_row(&vars, &cs, ti, true) {
-              Option<Rational>::Some(most) => {
-                let u = Rational::from_bigint(&most.floor());
-                if value.cmp(&u) == Ordering::Greater || !self.has_upper.get(t) {
-                  self.make_split(n, t, &u, true);
-                  return true;
-                }
-              },
-              Option<Rational>::None() => {}
+            // The sum of the other terms lies in `[low - own low, high - own high]`, and `t` is that
+            // sum times `-1 / c_t`.
+            let ct = cs.get_ref(ti).clone();
+            let (own_low, has_own_low) = self.term_bound(t, &ct, false);
+            let (own_high, has_own_high) = self.term_bound(t, &ct, true);
+            let others_low = low_missing - (if has_own_low {
+              0
+            } else {
+              1
+            }) == 0;
+            let others_high = high_missing - (if has_own_high {
+              0
+            } else {
+              1
+            }) == 0;
+            let rest_low = low.sub(&own_low);
+            let rest_high = high.sub(&own_high);
+            let up = ct.signum() > 0;
+            // With `c_t` above 0, the lowest sum of the others gives the highest `t`.
+            let has_most = if up {
+              others_low
+            } else {
+              others_high
+            };
+            if has_most {
+              let most = if up {
+                rest_low.negate().div(&ct)
+              } else {
+                rest_high.negate().div(&ct)
+              };
+              let u = Rational::from_bigint(&most.floor());
+              if value.cmp(&u) == Ordering::Greater || !self.has_upper.get(t) {
+                self.make_split(n, t, &u, true);
+                return true;
+              }
             }
-            match self.bound_from_row(&vars, &cs, ti, false) {
-              Option<Rational>::Some(least) => {
-                let l = Rational::from_bigint(&least.ceil());
-                if value.cmp(&l) == Ordering::Less || !self.has_lower.get(t) {
-                  self.make_split(n, t, &l.sub(&one), true);
-                  return true;
-                }
-              },
-              Option<Rational>::None() => {}
+            let has_least = if up {
+              others_high
+            } else {
+              others_low
+            };
+            if has_least {
+              let least = if up {
+                rest_high.negate().div(&ct)
+              } else {
+                rest_low.negate().div(&ct)
+              };
+              let l = Rational::from_bigint(&least.ceil());
+              if value.cmp(&l) == Ordering::Less || !self.has_lower.get(t) {
+                self.make_split(n, t, &l.sub(&one), true);
+                return true;
+              }
             }
           }
         }
@@ -1118,39 +1196,56 @@ impl Simplex {
     return false;
   }
 
-  // The upper bound (when `upper`) or the lower bound of variable `vars[ti]` that follows from the
-  // equation `sum cs[i] * vars[i] = 0` and the bounds of the other variables. None when one of
-  // those bounds is missing, or has a `d` in it.
-  fn bound_from_row(self : &Simplex, vars : &Vec<i32>, cs : &Vec<Rational>, ti : i32, upper : bool) -> Option<Rational> {
-    let ct = cs.get_ref(ti).clone();
-    let mut sum = Rational::zero();
+  // The lowest and the highest value of the sum `cs[i] * vars[i]` that the bounds of its variables
+  // allow, over the terms that have a bound on that side, and how many terms have none.
+  fn row_range(self : &Simplex, vars : &Vec<i32>, cs : &Vec<Rational>) -> (Rational, i32, Rational, i32) {
+    let mut low = Rational::zero();
+    let mut low_missing = 0;
+    let mut high = Rational::zero();
+    let mut high_missing = 0;
     for i in 0..vars.len() {
-      if i != ti {
-        let f = cs.get_ref(i).negate().div(&ct);
-        if !f.is_zero() {
-          let o = vars.get(i);
-          let use_upper = (f.signum() > 0) == upper;
-          if use_upper {
-            if !self.has_upper.get(o) || !self.upper.get_ref(o).k.is_zero() {
-              return Option<Rational>::None();
-            }
-            sum = sum.add(&f.mul(&self.upper.get_ref(o).c));
-          } else {
-            if !self.has_lower.get(o) || !self.lower.get_ref(o).k.is_zero() {
-              return Option<Rational>::None();
-            }
-            sum = sum.add(&f.mul(&self.lower.get_ref(o).c));
-          }
+      let c = cs.get_ref(i);
+      if !c.is_zero() {
+        let (term_low, has_low) = self.term_bound(vars.get(i), c, false);
+        if has_low {
+          low = low.add(&term_low);
+        } else {
+          low_missing += 1;
+        }
+        let (term_high, has_high) = self.term_bound(vars.get(i), c, true);
+        if has_high {
+          high = high.add(&term_high);
+        } else {
+          high_missing += 1;
         }
       }
     }
-    return Option<Rational>::Some(sum);
+    return (low, low_missing, high, high_missing);
+  }
+
+  // The highest (when `high`) or the lowest value of `c * v` that the bounds of `v` allow, and
+  // whether `v` has that bound with no `d` in it. 0 for a `c` of 0.
+  fn term_bound(self : &Simplex, v : i32, c : &Rational, high : bool) -> (Rational, bool) {
+    if c.is_zero() {
+      return (Rational::zero(), true);
+    }
+    // `c * v` is highest at the upper bound of `v` when `c` is above 0.
+    if (c.signum() > 0) == high {
+      if !self.has_upper.get(v) || !self.upper.get_ref(v).k.is_zero() {
+        return (Rational::zero(), false);
+      }
+      return (c.mul(&self.upper.get_ref(v).c), true);
+    }
+    if !self.has_lower.get(v) || !self.lower.get_ref(v).k.is_zero() {
+      return (Rational::zero(), false);
+    }
+    return (c.mul(&self.lower.get_ref(v).c), true);
   }
 
   // Makes node `n` a split on a sum that takes only multiples of some `g`, when a row shows that
   // the sum lies in a range with no multiple of `g`. Returns false when no row shows one.
   fn make_gcd_split(self : &mut Simplex, n : i32) -> bool {
-    for r in 0..self.rows.len() {
+    for r in 0..self.row_vars.len() {
       // `gcd_split_of` takes only integer variables of the caller, so a row with another one
       // needs no vectors.
       if !self.row_has_only_caller_integers(r) {
@@ -1160,11 +1255,9 @@ impl Simplex {
       let mut cs = Vec<Rational>::new();
       vars.push(self.basic.get(r));
       cs.push(Rational::from_i64(-1i64));
-      for j in 0..self.num_vars() {
-        if !self.rows.get_ref(r).get_ref(j).is_zero() {
-          vars.push(j);
-          cs.push(self.coeff(r, j));
-        }
+      for t in 0..self.row_vars.get_ref(r).len() {
+        vars.push(self.row_vars.get_ref(r).get(t));
+        cs.push(self.row_coeffs.get_ref(r).get_ref(t).clone());
       }
       if self.gcd_split_of(n, &vars, &cs) {
         return true;
@@ -1179,8 +1272,9 @@ impl Simplex {
     if b >= self.caller_vars || !self.is_integer(b) {
       return false;
     }
-    for j in 0..self.num_vars() {
-      if !self.rows.get_ref(r).get_ref(j).is_zero() && (j >= self.caller_vars || !self.is_integer(j)) {
+    for t in 0..self.row_vars.get_ref(r).len() {
+      let j = self.row_vars.get_ref(r).get(t);
+      if j >= self.caller_vars || !self.is_integer(j) {
         return false;
       }
     }
@@ -1686,9 +1780,48 @@ impl Simplex {
     return self.model.get_ref(v).clone();
   }
 
-  // The coefficient of variable `j` in row `r`.
+  // The coefficient of variable `j` in row `r`: 0 when the row does not have `j`.
   fn coeff(self : &Simplex, r : i32, j : i32) -> Rational {
-    return self.rows.get_ref(r).get_ref(j).clone();
+    let t = self.find(r, j);
+    if t < 0 {
+      return Rational::zero();
+    }
+    return self.row_coeffs.get_ref(r).get_ref(t).clone();
+  }
+
+  // The place of variable `j` in row `r`, or -1 when the row does not have it. The variables of a
+  // row are in order, so a binary search finds it.
+  fn find(self : &Simplex, r : i32, j : i32) -> i32 {
+    let vars = self.row_vars.get_ref(r);
+    let mut lo = 0;
+    let mut hi = vars.len();
+    while lo < hi {
+      let mid = (lo + hi) / 2;
+      let v = vars.get(mid);
+      if v == j {
+        return mid;
+      }
+      if v < j {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    return -1;
+  }
+
+  // The sparse sum `vars, cs` plus `a * x`, in order.
+  fn plus_term(self : &Simplex, vars : &Vec<i32>, cs : &Vec<Rational>, x : i32, a : &Rational) -> (Vec<i32>, Vec<Rational>) {
+    let mut one_v = Vec<i32>::new();
+    let mut one_c = Vec<Rational>::new();
+    one_v.push(x);
+    one_c.push(a.clone());
+    return merge_scaled(vars, cs, &Rational::from_i64(1i64), &one_v, &one_c, -1);
+  }
+
+  // The sparse sum `vars, cs` plus `f` times row `r`, in order, without variable `skip`.
+  fn plus_row(self : &Simplex, vars : &Vec<i32>, cs : &Vec<Rational>, f : &Rational, r : i32, skip : i32) -> (Vec<i32>, Vec<Rational>) {
+    return merge_scaled(vars, cs, f, self.row_vars.get_ref(r), self.row_coeffs.get_ref(r), skip);
   }
 
   // Adds a row for a split of the search, and keeps its sum over the variables of the caller.
@@ -1722,8 +1855,8 @@ impl Simplex {
       let v = self.num_vars() - 1;
       if self.row_of.get(v) < 0 {
         let mut r = -1;
-        for r2 in 0..self.rows.len() {
-          if r < 0 && !self.rows.get_ref(r2).get_ref(v).is_zero() {
+        for r2 in 0..self.row_vars.len() {
+          if r < 0 && self.find(r2, v) >= 0 {
             r = r2;
           }
         }
@@ -1744,8 +1877,16 @@ impl Simplex {
       }
       let r = self.row_of.get(v);
       if r >= 0 {
-        let last = self.rows.len() - 1;
-        let moved = match self.rows.pop() {
+        let last = self.row_vars.len() - 1;
+        let moved_v = match self.row_vars.pop() {
+          Option<Vec<i32>>::Some(row) => {
+            row
+          },
+          Option<Vec<i32>>::None() => {
+            panic("Simplex: no row to remove")
+          }
+        };
+        let moved_c = match self.row_coeffs.pop() {
           Option<Vec<Rational>>::Some(row) => {
             row
           },
@@ -1756,7 +1897,8 @@ impl Simplex {
         let moved_basic = self.basic.get(last);
         self.basic.truncate(last);
         if r != last {
-          self.rows.set(r, moved);
+          self.row_vars.set(r, moved_v);
+          self.row_coeffs.set(r, moved_c);
           self.basic.set(r, moved_basic);
           self.row_of.set(moved_basic, r);
         }
@@ -1773,9 +1915,6 @@ impl Simplex {
       self.step.truncate(v);
       self.def_vars.truncate(v);
       self.def_coeffs.truncate(v);
-      for r2 in 0..self.rows.len() {
-        self.rows[r2].truncate(v);
-      }
       self.added_sum.truncate(v - self.caller_vars);
     }
     if self.model.len() > self.caller_vars {
@@ -1815,9 +1954,10 @@ impl Simplex {
       // A variable of the row that can move `out` toward its bound. It goes up when its
       // coefficient has the sign of the move.
       let mut enter = -1;
-      for j in 0..self.num_vars() {
-        if enter < 0 && self.row_of.get(j) < 0 {
-          let sign = self.rows.get_ref(r).get_ref(j).signum();
+      for t in 0..self.row_vars.get_ref(r).len() {
+        let j = self.row_vars.get_ref(r).get(t);
+        if enter < 0 {
+          let sign = self.row_coeffs.get_ref(r).get_ref(t).signum();
           if sign != 0 {
             if (sign > 0) == below {
               if self.can_increase(j) {
@@ -1951,7 +2091,7 @@ impl Simplex {
   // `x`.
   fn moves_with(self : &Simplex, v : i32, x : i32) -> bool {
     let r = self.row_of.get(v);
-    return v == x || (r >= 0 && !self.rows.get_ref(r).get_ref(x).is_zero());
+    return v == x || (r >= 0 && self.find(r, x) >= 0);
   }
 
   // The value of `v` after `x` moves by `by`, for a `v` that `moves_with` `x`.
@@ -1960,14 +2100,14 @@ impl Simplex {
       return self.value.get_ref(v).add(by);
     }
     let r = self.row_of.get(v);
-    return self.value.get_ref(v).add(&by.scale(self.rows.get_ref(r).get_ref(x)));
+    return self.value.get_ref(v).add(&by.scale(&self.coeff(r, x)));
   }
 
   // Moves the basic variable of row `r` to `target` by moving variable `j`, then makes `j` basic
   // in its place.
   fn pivot_and_update(self : &mut Simplex, r : i32, j : i32, target : &Delta) -> void {
     let i = self.basic.get(r);
-    let a = self.rows.get_ref(r).get_ref(j).clone();
+    let a = self.coeff(r, j);
     let theta = target.sub(self.value.get_ref(i)).scale(&Rational::from_i64(1i64).div(&a));
     self.move_values(j, &theta, i, target);
     self.pivot(r, j);
@@ -1977,38 +2117,54 @@ impl Simplex {
   fn pivot(self : &mut Simplex, r : i32, j : i32) -> void {
     self.pivots += 1i64;
     let i = self.basic.get(r);
-    let n = self.num_vars();
     // Row `r` says i = a * j + (the rest), so j = i / a - (the rest) / a.
-    let inv = Rational::from_i64(1i64).div(self.rows.get_ref(r).get_ref(j));
-    let mut new_row = Vec<Rational>::with_capacity(n);
-    for k in 0..n {
-      if k == i {
-        new_row.push(inv.clone());
-      } else if k == j || self.rows.get_ref(r).get_ref(k).is_zero() {
-        new_row.push(Rational::zero());
-      } else {
-        new_row.push(self.rows.get_ref(r).get_ref(k).negate().mul(&inv));
+    let inv = Rational::from_i64(1i64).div(&self.coeff(r, j));
+    let (new_v, new_c) = self.solved_row(r, j, i, &inv);
+    for r2 in 0..self.row_vars.len() {
+      if r2 != r && self.find(r2, j) >= 0 {
+        // Put the new row of `j` in place of `j`.
+        let b = self.coeff(r2, j);
+        let (merged_v, merged_c) = self.with_row_of(r2, &b, &new_v, &new_c, j);
+        self.row_vars.set(r2, merged_v);
+        self.row_coeffs.set(r2, merged_c);
       }
     }
-    for r2 in 0..self.rows.len() {
-      if r2 != r {
-        let b = self.rows.get_ref(r2).get_ref(j).clone();
-        if !b.is_zero() {
-          for k in 0..n {
-            if k == j {
-              self.rows[r2].set(k, Rational::zero());
-            } else if !new_row.get_ref(k).is_zero() {
-              let sum = self.rows.get_ref(r2).get_ref(k).add(&b.mul(new_row.get_ref(k)));
-              self.rows[r2].set(k, sum);
-            }
-          }
-        }
-      }
-    }
-    self.rows.set(r, new_row);
+    self.row_vars.set(r, new_v);
+    self.row_coeffs.set(r, new_c);
     self.basic.set(r, j);
     self.row_of.set(j, r);
     self.row_of.set(i, -1);
+  }
+
+  // Row `r`, of the basic variable `i`, solved for `j`: `inv * i - inv * (the rest)`, with
+  // `inv = 1 / a` for the coefficient `a` of `j`.
+  fn solved_row(self : &Simplex, r : i32, j : i32, i : i32, inv : &Rational) -> (Vec<i32>, Vec<Rational>) {
+    let n = self.row_vars.get_ref(r).len();
+    let mut vars = Vec<i32>::with_capacity(n);
+    let mut cs = Vec<Rational>::with_capacity(n);
+    let mut placed = false;
+    for t in 0..n {
+      let k = self.row_vars.get_ref(r).get(t);
+      if !placed && i < k {
+        vars.push(i);
+        cs.push(inv.clone());
+        placed = true;
+      }
+      if k != j {
+        vars.push(k);
+        cs.push(self.row_coeffs.get_ref(r).get_ref(t).negate().mul(inv));
+      }
+    }
+    if !placed {
+      vars.push(i);
+      cs.push(inv.clone());
+    }
+    return (vars, cs);
+  }
+
+  // Row `r2` without variable `j`, plus `b` times the sparse sum `vars, cs`.
+  fn with_row_of(self : &Simplex, r2 : i32, b : &Rational, vars : &Vec<i32>, cs : &Vec<Rational>, j : i32) -> (Vec<i32>, Vec<Rational>) {
+    return merge_scaled(self.row_vars.get_ref(r2), self.row_coeffs.get_ref(r2), b, vars, cs, j);
   }
 
   // Row `r` cannot move its basic variable up (when `below`) or down to its bound, because each
@@ -2024,8 +2180,9 @@ impl Simplex {
     }
     self.conflict_upper.push(!below);
     self.conflict_weight.push(Rational::from_i64(1i64));
-    for j in 0..self.num_vars() {
-      let a = self.rows.get_ref(r).get_ref(j).clone();
+    for t in 0..self.row_vars.get_ref(r).len() {
+      let j = self.row_vars.get_ref(r).get(t);
+      let a = self.row_coeffs.get_ref(r).get_ref(t).clone();
       if !a.is_zero() {
         // The bound that keeps `j` from moving `i` toward its bound.
         let up = (a.signum() > 0) == below;

@@ -467,6 +467,11 @@ Each variable is *basic* or *not basic*. Each basic variable has a *row*: an equ
 it as a sum of the variables that are not basic. At first, the basic variables are the sums of
 `add_row`. The rows together are the *tableau*.
 
+A row keeps only the variables with a coefficient that is not 0, in order, with their
+coefficients. Most rows have a few such variables, also after the search adds hundreds of
+rows. So a pivot changes only the rows that have the variable that enters, and for each one, it
+merges two short sorted lists.
+
 Each variable has a value. The values always keep each row. The value of a variable that is not
 basic is always inside its bounds. A basic variable can be outside its bounds. `check` moves values
 until each basic variable is inside its bounds too.
