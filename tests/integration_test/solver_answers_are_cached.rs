@@ -51,8 +51,8 @@ long long vx_solver_run(void *p, const char *text, long long len) {
   struct session *s = p;
   char *copy = strndup(text, (size_t)len);
   if (strstr(copy, "(check-sat)")) {
-    s->out = checks++ == 0 ? "sat\n((x FIRST))\n(error \"no proof\")\n"
-                           : "sat\n((x LATER))\n(error \"no proof\")\n";
+    s->out = checks++ == 0 ? "sat\n(:steps 1)\n((x FIRST))\n(error \"no proof\")\n"
+                           : "sat\n(:steps 1)\n((x LATER))\n(error \"no proof\")\n";
   } else {
     s->out = "";
   }

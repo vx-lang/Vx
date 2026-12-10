@@ -31,6 +31,9 @@ mod integration_test {
     mod compile_time_of_vec_calls;
     mod comptime_twins;
     mod cross_call_capacity_test;
+    mod cuda_dispatch_cache_test;
+    #[cfg(target_os = "linux")]
+    mod cuda_plugin_runs_with_cuda_12_or_13;
     mod deep_programs_compile;
     mod device_image_test;
     mod device_pool_test;

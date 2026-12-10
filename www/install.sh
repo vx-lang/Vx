@@ -26,9 +26,9 @@ set -eu
 
 REPO="vx-lang/Vx"
 LLVM_MAJOR="22"
-# The CUDA toolchain links the CUDA runtime and cuBLAS of this major version. It must match the
-# toolkit that .github/workflows/release.yml installs for the CUDA job.
-CUDA_MAJOR="12"
+# The CUDA toolchain opens the CUDA runtime and cuBLAS of the first of these major versions that
+# the machine has (runtime/cuda_dispatch.cpp).
+CUDA_MAJORS="13 12"
 VX_HOME="${VX_HOME:-$HOME/.vx}"
 # The links in VX_HOME name their targets by this path, so a relative path would break them.
 case "$VX_HOME" in
@@ -74,11 +74,19 @@ has_nvidia_driver() {
     return 1
 }
 
-# Whether a program can load the CUDA runtime and cuBLAS that the CUDA toolchain links. The
-# places are the ones the loader searches for that toolchain: the ldconfig cache,
-# LD_LIBRARY_PATH, and /usr/local/cuda/lib64, which the toolchain names as its RUNPATH.
+# Whether a program can load the CUDA runtime and cuBLAS of one of CUDA_MAJORS, which the CUDA
+# toolchain opens. The places are the ones the loader searches for that toolchain: the ldconfig
+# cache, LD_LIBRARY_PATH, and /usr/local/cuda/lib64, which the toolchain names as its RUNPATH.
 has_cuda_runtime() {
-    for lib in "libcudart.so.${CUDA_MAJOR}" "libcublas.so.${CUDA_MAJOR}"; do
+    for major in $CUDA_MAJORS; do
+        has_cuda_libraries "$major" && return 0
+    done
+    return 1
+}
+
+# Whether the CUDA runtime and cuBLAS of the major version $1 are both there.
+has_cuda_libraries() {
+    for lib in "libcudart.so.$1" "libcublas.so.$1"; do
         found=""
         if command -v ldconfig >/dev/null 2>&1 && ldconfig -p 2>/dev/null | grep -q "$lib"; then
             found=1
@@ -111,8 +119,8 @@ detect_platform() {
             # driver package; nvidia-smi is a weaker signal, since a GPU-image host without a
             # device attached still has the binary. VX_NO_CUDA takes the portable build anyway.
             #
-            # A driver without the CUDA runtime of the right version also gets the portable build.
-            # The CUDA build would not link even a program with no GPU code.
+            # A driver without the CUDA runtime also gets the portable build. The CUDA build would
+            # run each kernel on the CPU without it.
             if [ -z "${VX_NO_CUDA:-}" ] && has_nvidia_driver; then
                 if has_cuda_runtime; then
                     TARGET="x86_64-unknown-linux-gnu-cuda"
@@ -240,9 +248,9 @@ check_prereqs() {
     fi
 
     if [ -n "${NO_CUDA_RUNTIME:-}" ]; then
-        say "    ${YLW}--${R}  NVIDIA driver found, but no CUDA ${CUDA_MAJOR} runtime (libcudart.so.${CUDA_MAJOR} and libcublas.so.${CUDA_MAJOR})"
-        say "        The CUDA build of Vx needs CUDA ${CUDA_MAJOR}, so this installs the build without CUDA."
-        say "        To use the GPU, install CUDA ${CUDA_MAJOR} and run this script again."
+        say "    ${YLW}--${R}  NVIDIA driver found, but no CUDA runtime (libcudart.so and libcublas.so of CUDA 13 or 12)"
+        say "        The CUDA build of Vx needs CUDA 13 or CUDA 12, so this installs the build without CUDA."
+        say "        To use the GPU, install CUDA 13 or CUDA 12 and run this script again."
     fi
 
     [ "$missing" -eq 0 ] || die "install the missing prerequisites above, then run this script again"

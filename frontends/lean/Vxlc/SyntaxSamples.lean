@@ -81,6 +81,8 @@ def module : Except String Module := do
     .unary .neg (.var x), .unary .not (.lit (.bool true)),
     .cast (.var x) (.float .f32),
     .call v [lit one, .var x],
+    .methodCall (.var x) (← ident "to_bits") [],
+    .methodCall (.tupleField (.var t) 0) v [lit one],
     .field (.var p) x,
     .tupleField (.var t) 0,
     .tupleField (.tupleField (.var t) 0) 1,
@@ -139,7 +141,8 @@ def module : Except String Module := do
       .fn { name := ← ident "every_expression", params := [], ret := .value (.int .i32),
             body := letAll ++ [.ret (some (lit i32Zero))] },
       .fn { name := ← ident "every_statement", params := [], ret := .void, body := stmts },
-      .fn { name := ← ident "never_returns", params := [], ret := .never, body := [.loop []] }]
+      .fn { name := ← ident "never_returns", params := [], ret := .never, body := [.loop []] },
+      .implCopy point]
   }
 
 /-! Which constructors the module uses. Each walk lists every constructor without `_`, so a new
@@ -181,6 +184,7 @@ private partial def walkExpr (e : Expr) : Walk Unit := do
   | .binary op a b => do note "BinOp" op.ctorIdx; walkExpr a; walkExpr b
   | .cast a ty => do walkExpr a; walkTy ty
   | .call _ args => args.forM walkExpr
+  | .methodCall r _ args => do walkExpr r; args.forM walkExpr
   | .field a _ => walkExpr a
   | .tupleField a _ => walkExpr a
   | .tuple es => walkTuple es walkExpr
@@ -245,6 +249,7 @@ private def walkItem (item : Item) : Walk Unit := do
     match c.value with
     | .int l => note "IntTy" l.ty.ctorIdx
     | .bool _ => pure ()
+  | .implCopy _ => pure ()
 
 /-- The types of the tree, with their constructors. -/
 private def treeTypes : List (String × List Lean.Name) := [

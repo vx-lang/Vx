@@ -1,0 +1,38 @@
+//===- a_matrix_product_in_a_placed_region_checks_its_sizes.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A region on the Neural Engine computes a matrix product with different inner sizes. The
+// device library refuses the product, so the CPU runs the region. The program must stop there.
+// The message of a check in a placed region does not give the sizes.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+// RUN: not vxc --legacy-codegen %s 2>&1 | FileCheck %s
+// CHECK: {{^}}the inner sizes of a matrix product differ{{$}}
+// CHECK-NOT: after the region
+
+fn make(rows : i64, columns : i64) -> Tensor<f32, [?, ?]> {
+  let mut t : Tensor<f32, [?, ?]> = unsafe {
+    Tensor<f32, [?, ?]>::uninit([rows, columns])
+  };
+  for i in 0..rows {
+    for j in 0..columns {
+      t[i][j] = 1.0;
+    }
+  }
+  return t;
+}
+
+fn main() -> i32 {
+  let a = make(2, 64);
+  let b = make(2, 2);
+  let mut c = make(2, 2);
+  spawn on(Topology::ANE) {
+    matmul_into(&mut c, &a, &b);
+  }
+  println!("after the region: {}", c[0][0]);
+  return 0;
+}

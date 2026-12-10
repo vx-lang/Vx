@@ -1,4 +1,4 @@
-//===- usize_left_shift_by_64_traps.vx - Vx Compiler -----------*- Vx -*-===//
+//===- usize_left_shift_by_126_traps.vx - Vx Compiler ----------*- Vx -*-===//
 //
 // Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
 // See LICENSE for license information.
@@ -8,9 +8,8 @@
 // RUN: not vxc %s 2>&1 | FileCheck %s
 // RUN: not vxc %s --legacy-codegen 2>&1 | FileCheck %s
 //
-// A `<<` on `usize` whose result leaves the range stops the program, on both code
-// generators.
-// Shifting by 64 or more is refused even for 0: LLVM gives no defined result for it.
+// A `<<` takes its amount modulo the bit width, so on a `usize` 126 is 62. `2 << 62` is one past
+// the largest `usize`, so the program stops, on both code generators.
 
 // CHECK: usize left shift overflowed
 // CHECK-NOT: wrong answer
@@ -19,7 +18,7 @@ fn apply(a : usize, b : usize) -> usize {
 }
 
 fn main() -> i32 {
-  print(apply(0, 64));
+  print(apply(2, 126));
   print!(" wrong answer");
   return 0;
 }

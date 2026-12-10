@@ -246,6 +246,36 @@ docker run --rm -v "$(pwd)":/workspace -w /workspace vx-build:llvm22 \
 Note: this image has been verified on `linux/amd64`. Building on `linux/arm64` requires passing `--platform linux/amd64`
 to `docker build`.
 
+### Using vxc in another project's CI
+
+Each release publishes `ghcr.io/vx-lang/vx:<version>`, an image with the Vx toolchain and LLVM 22
+installed. `ghcr.io/vx-lang/vx:latest` is the newest release. Use a fixed version so that a new
+release does not change your build. In GitHub Actions, run the job inside the image:
+
+```yaml
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: ghcr.io/vx-lang/vx:v0.0.6
+    steps:
+      - uses: actions/checkout@v4
+      - run: vxc --run main.vx
+```
+
+Outside GitHub Actions, the image runs `vxc` by default:
+
+```bash
+docker run --rm -v "$(pwd)":/workspace ghcr.io/vx-lang/vx:v0.0.6 --run main.vx
+```
+
+The image is for `linux/amd64` only. It does not include Enzyme, so `grad`, `vjp` and `jvp` do
+not work in it. When you need them, install the release toolchain on the runner instead:
+
+```bash
+curl -fsSL https://vxlang.org/install.sh | VX_VERSION=v0.0.6 VX_NO_MODIFY_PATH=1 sh
+echo "$HOME/.vx/bin" >> "$GITHUB_PATH"
+```
+
 ______________________________________________________________________
 
 ## Troubleshooting

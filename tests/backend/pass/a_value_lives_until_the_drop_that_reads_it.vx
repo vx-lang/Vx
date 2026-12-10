@@ -33,7 +33,7 @@
 //   dropped;
 // - `plain`: `Plain` has no `drop`, so nothing reads `b` after it is dropped;
 // - `refs`: a `Vec` of references does not read them when it is dropped;
-// - `read`: `total` takes `&mut p` but stores nothing in it.
+// - `read`: `total` takes `&mut p`, and its signature says that it does not keep `b`.
 //
 // EXPECT: last 1 7 | later 1 70 | param 1 70 | returned 70 | early 1 7 | early 5 7 | field 1 7 | variable 1 7 | through 1 7 | value 5 70 | struct 19 7 | late struct 19 70 | by hand 77 end | given 77 end | plain 77 | refs 1 | read 78 1 | done
 
@@ -112,7 +112,7 @@ fn point_at(p : &mut Peek, t : &Tensor<i64, [4]>) -> i32 {
   return 0;
 }
 
-fn total(p : &mut PeekVec, b : &Vec<i64>) -> i64 {
+fn total(p : &mut PeekVec, b : &Vec<i64>) -> i64 ensures !keeps(b) {
   return *p.r.get_ref(0) + *b.get_ref(0);
 }
 

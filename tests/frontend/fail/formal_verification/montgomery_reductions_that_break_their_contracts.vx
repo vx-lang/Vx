@@ -1,0 +1,36 @@
+// RUN: not vxc %s --action emit-mlir 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: not vxc %s --action emit-mlir -j 2 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// Two copies of `montgomery_reduce` of `packages/vx_pqc/field.vx`, each with one change:
+//
+// - `with_the_edge` accepts a = 2^15 * q, where the result is q. So the result can be 3329, and
+//   the prover must refuse the first contract.
+// - `with_the_wrong_inverse` multiplies by -3328, which is not the inverse of q modulo 2^16. So
+//   `return * 2^16 - a` is not a multiple of q for some a, and the prover must refuse that
+//   contract. This copy leaves out the bound of the result, which still holds but takes the
+//   solver too long.
+
+import core::convert;
+
+fn with_the_edge(a : i32) -> i16
+requires -109084672i32 < a && a <= 109084672i32
+ensures -3328i16 <= return && return <= 3328i16
+ensures ((return as i64) * 65536i64 - (a as i64)) % 3329i64 == 0i64 {
+  // CHECK: Error[E8001]
+  // CHECK-SAME: Function 'with_the_edge' cannot prove postcondition
+  let t = (a as i16) * -3327i16;
+  return ((a - i32::from(t) * 3329i32) >> 16) as i16;
+}
+
+fn with_the_wrong_inverse(a : i32) -> i16
+requires -109084672i32 < a && a < 109084672i32
+ensures ((return as i64) * 65536i64 - (a as i64)) % 3329i64 == 0i64 {
+  // CHECK: Error[E8001]
+  // CHECK-SAME: Function 'with_the_wrong_inverse' cannot prove postcondition
+  let t = (a as i16) * -3328i16;
+  return ((a - i32::from(t) * 3329i32) >> 16) as i16;
+}
+
+fn main() -> i32 {
+  return i32::from(with_the_edge(1i32)) + i32::from(with_the_wrong_inverse(1i32));
+}

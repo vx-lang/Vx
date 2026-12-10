@@ -3144,6 +3144,10 @@ impl<'c> MeliorGenerator<'c> {
                     let args_str = self.type_args_name(args)?;
                     self.named_struct(&format!("{name}_{args_str}"), &fields)
                 } else if let Some(enum_def) = self.enums.get(name).cloned() {
+                    // As for an enum that is not generic: with no payload, it is its tag.
+                    if !enum_has_payload(&enum_def) {
+                        return Ok(self.i32_ty);
+                    }
                     let ty_arg = args.first().ok_or_else(|| {
                         LowerError::from(format!(
                             "generic enum `{}` used with no type argument",

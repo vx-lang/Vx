@@ -149,19 +149,26 @@ VX_SOLVER=both VX_SOLVER_QUERIES=/tmp/queries cargo test
 cat /tmp/queries/disagreements.txt
 ```
 
-With `VX_SOLVER_QUERIES`, each line of `calls.txt` also has the answer of the solver written in Vx
-and its time. `tests/integration_test/solvers_agree_on_random_queries.rs` sends small random
+With `VX_SOLVER_QUERIES`, each line of `calls.txt` also has the answer of the solver written in Vx,
+its time and its steps. `tests/integration_test/solvers_agree_on_random_queries.rs` sends small random
 queries to both solvers in the same way, as a fuzzer.
 
 ## The queries of prover.rs
 
 `VX_SOLVER_QUERIES=<folder>` makes vxc write each query that `prover.rs` sends to that folder, with
-the answer of the solver. `tests/solver/queries/` keeps a sample of the `QF_LIA` queries from one
+the answer of the solver. Each line of `calls.txt` in that folder has the hash of a query, the
+answer, the microseconds, and the steps of the solver written in Vx. The steps are the ones that
+the step limit counts, and the solver gives them for `(get-info :steps)`. A query that a worker
+answered before takes 0 steps. `tests/solver/queries/` keeps a sample of the `QF_LIA` queries from one
 run of the test suite, and its folder `nonlinear/` a sample of the `QF_NIA` queries. The
 [integer solver](integers.md#tests) must give the answer of z3 on each. Its
 [README](../../tests/solver/queries/README.md) says how to make a new sample.
 
 ## Speed
+
+The steps of a query are the same on each machine, so a test can give its proofs a budget of
+steps. `scripts/tools/solver_steps_at_most.sh` adds up the steps that `VX_SOLVER_QUERIES` wrote,
+and fails above the budget. The package tests of `vx_pqc` give their proofs such a budget.
 
 `benchmarks/smt_solver/` times the solver against z3 on the 7 obligations. Its
 [results](../../benchmarks/smt_solver/README.md) are in `benchmarks/smt_solver/results/`.

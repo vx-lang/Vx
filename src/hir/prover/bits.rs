@@ -152,8 +152,8 @@ impl Lower<'_> {
         }
     }
 
-    /// A new name for the value of an operation that stops the program, such as a shift by the
-    /// width or more. It has no facts.
+    /// A new name for a value that this prover does not model. The value comes from an operation
+    /// that stops the program, or from a shift by the width or more. It has no facts.
     fn undefined(&mut self, ty: &ElementType) -> Result<String, String> {
         let name = format!("|bits.undefined.{}|", self.undefined);
         self.undefined += 1;
@@ -241,8 +241,9 @@ impl Lower<'_> {
                     BinaryOp::BitAnd => format!("(bvand {lhs} {rhs})"),
                     BinaryOp::BitOr => format!("(bvor {lhs} {rhs})"),
                     BinaryOp::BitXor => format!("(bvxor {lhs} {rhs})"),
-                    // A shift by the width or more has no value. A negative count is a large
-                    // unsigned number, so the same test covers it.
+                    // The program takes the count modulo the width. Here a count of the width
+                    // or more gives an unknown value. A negative count is a large unsigned
+                    // number, so the same test covers it.
                     BinaryOp::Shl | BinaryOp::Shr if !(usize && b.op == BinaryOp::Shl) => {
                         let op = match (&b.op, ty.is_signed_int()) {
                             (BinaryOp::Shl, _) => "bvshl",
