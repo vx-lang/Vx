@@ -11,7 +11,8 @@
 // formulas of 10 variables, it compares the answer with a check of all 1024 assignments. Python
 // counted the satisfiable ones with the same generator. For each `unsat` answer, a checker in this
 // file checks the LRAT proof of the solver. A search in parts adds clauses while `search` is
-// stopped, as a theory solver adds its facts. The solver simplifies the clauses before its first
+// stopped, as a theory solver adds its facts. A search that stops at each 1000 steps makes the same
+// search as one `solve`. The solver simplifies the clauses before its first
 // search. The test checks that this did work on the random formulas, that `set_simplify(false)`
 // turns it off, that a clause on an eliminated variable brings back the clauses of the variable,
 // and that a variable of `watch_value` is not eliminated.
@@ -28,6 +29,7 @@
 // EXPECT: long_search: unsat reduced=true compacted=true;
 // EXPECT: long_sat: sat holds=true reduced=true compacted=true;
 // EXPECT: limit: unknown, then unsat;
+// EXPECT: slices: sat holds=true many=true same=true;
 // EXPECT: models: 7;
 // EXPECT: in_parts: unsat units=true; sat ones=1 holds=true units=true; unsat units=true;
 // EXPECT: in_parts_lazy: unsat;
@@ -696,6 +698,40 @@ fn main() -> i32 {
   let then = limited.solve();
   show(then);
   proofs.check(then, &lim, &limited);
+  print!(";\n");
+
+  // `search` keeps the values at its step limit, so the next call goes on with the same search.
+  let mut sliced = lf.solver();
+  sliced.set_step_limit(1000i64);
+  sliced.start_search();
+  let mut slices = 0;
+  let mut sliced_answer = Answer::Unknown;
+  let mut searching = true;
+  while searching && slices < 1000000 {
+    match sliced.search() {
+      Stop::Full => {
+        sliced_answer = Answer::Sat;
+        searching = false;
+      },
+      Stop::Partial => {},
+      Stop::Unsat => {
+        sliced_answer = Answer::Unsat;
+        searching = false;
+      },
+      Stop::Unknown => {
+        slices += 1;
+      }
+    }
+  }
+  print!("slices: ");
+  show(sliced_answer);
+  print!(" holds=");
+  print(is_sat(sliced_answer) && lf.holds(&sliced));
+  sliced.finish();
+  print!(" many=");
+  print(slices > 10);
+  print!(" same=");
+  print(sliced.num_conflicts() == ls.num_conflicts() && sliced.num_decisions() == ls.num_decisions() && sliced.num_propagations() == ls.num_propagations());
   print!(";\n");
 
   // Count the models of one clause of three variables: add a clause that rules out each model
