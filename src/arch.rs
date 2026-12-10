@@ -876,8 +876,7 @@ impl TargetSpec {
         abi: Option<&'static str>,
     ) -> Result<Option<String>, String> {
         let mut combined: Vec<String> = base.iter().map(|s| (*s).to_string()).collect();
-        // A negative flag can disable features implied by an earlier positive flag.
-        // Keep later re-enabling flags so LLVM evaluates overrides in order.
+        // After a `-` flag, keep every later flag, so LLVM applies them in order.
         let mut seen_negative = false;
         for feat in declared {
             // The base features are what the ABI presupposes: removing one changes the

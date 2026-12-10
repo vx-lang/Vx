@@ -789,7 +789,7 @@ fn main() {
         "-Iinclude",               // to find VxDialect.h
     ]);
     for target in llvm_targets_built.split_whitespace() {
-        if matches!(target, "SPIRV" | "X86" | "AArch64" | "WebAssembly") {
+        if ["SPIRV", "X86", "AArch64", "RISCV", "WebAssembly"].contains(&target) {
             lowering_cmd.arg(format!("-DVX_LLVM_HAS_{}_TARGET", target.to_uppercase()));
         }
     }

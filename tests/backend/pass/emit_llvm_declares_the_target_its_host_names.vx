@@ -27,8 +27,19 @@
 // WASM32: llvm.data_layout = "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20"
 // WASM32: llvm.target_triple = "wasm32-unknown-unknown"
 // WASM32: target_features = #llvm.target_features<["+simd128"]>
+// With `simd128`, both lookups of `core::simd` are an `and` and one `swizzle`.
+// WASM32-DAG: llvm.mlir.constant(dense<15> : vector<16xi8>)
+// WASM32-DAG: llvm.mlir.constant(dense<-113> : vector<16xi8>)
+// WASM32-DAG: llvm.call_intrinsic "llvm.wasm.swizzle"
+// WASM32-DAG: llvm.call_intrinsic "llvm.wasm.swizzle"
 // WASM32-LL: target triple = "wasm32-unknown-unknown"
 // WASM32-LL: "target-features"="+simd128"
+
+import core::simd;
+
+pub fn look(t : <16 x u8>, i : <16 x u8>) -> <16 x u8> {
+  return t.lookup(t.lookup_or_zero(i));
+}
 
 fn main() -> i32 {
   print(6 * 7);

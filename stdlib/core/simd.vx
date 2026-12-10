@@ -253,8 +253,9 @@ macro_rules stamp_mask {
 
 impl <16 x u8> {
   /// A lookup in a table of 16 bytes for each lane, as `lookup` does, but lane `k` of the
-  /// result is 0 when `idx[k]` is 128 or more. On x86-64 with SSSE3 it is one `pshufb`, and on
-  /// AArch64 one `tbl` after an `&`. So it is faster than `lookup` on x86-64.
+  /// result is 0 when `idx[k]` is 128 or more. On x86-64 with SSSE3 it is one `pshufb`, on
+  /// AArch64 one `tbl` after an `&`, and on wasm32 with `simd128` one `i8x16.swizzle` after an
+  /// `&`. So it is faster than `lookup` on x86-64.
   pub fn lookup_or_zero(self : <16 x u8>, idx : <16 x u8>) -> <16 x u8> {
     return unsafe {
       mlir!( inputs : (%t = self : vector<16 x i8>, %i = idx : vector<16 x i8>), returns : <16 x u8>, dialects : ["vx"]) {
@@ -264,11 +265,13 @@ impl <16 x u8> {
     };
   }
 
-  /// Lane `k` reads `self[idx[k] & 15]` for every byte index.
+  /// A lookup in a table of 16 bytes for each lane. Lane `k` of the result is lane
+  /// `idx[k] & 15` of `self`. On x86-64 with SSSE3 it is one `pshufb` after the `& 15`, on
+  /// AArch64 one `tbl`, and on wasm32 with `simd128` one `i8x16.swizzle`.
   pub fn lookup(self : <16 x u8>, idx : <16 x u8>) -> <16 x u8> {
     return unsafe {
       mlir!( inputs : (%t = self : vector<16 x i8>, %i = idx : vector<16 x i8>), returns : <16 x u8>, dialects : ["vx"]) {
-        %r = vx.lookup_or_zero %t, %i {low_nibble} : vector<16 x i8>
+        %r = vx.lookup %t, %i : vector<16 x i8>
         macro.yield %r : vector<16 x i8>
       }
     };

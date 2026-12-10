@@ -7024,34 +7024,40 @@ static bool isDeviceLowerableDialect(StringRef ns) {
          ns == "vector";
 }
 
-// Keep wrapping lookups in the vector dialect until the consumer's extracts
-// are folded. A kernel using just one output lane needs one dynamic read.
-static Value expandWrappingLookup(OpBuilder &b, vx::LookupOrZeroOp op) {
-  Location loc = op.getLoc();
-  auto type = cast<VectorType>(op.getType());
-  Value mask = arith::ConstantOp::create(
-      b, loc, type, DenseElementsAttr::get(type, APInt(8, 15)));
-  Value low = arith::AndIOp::create(b, loc, op.getIdx(), mask);
-  Value lanes = op.getTable();
+/// `vx.lookup`, or `vx.lookup_or_zero` with `zeroHigh`, as one read for each
+/// lane. It stays in the `vector` dialect, so a consumer of one lane folds it.
+static Value expandLookup(OpBuilder &b, Location loc, Value table, Value idx,
+                          bool zeroHigh) {
+  auto type = cast<VectorType>(table.getType());
+  auto splat = [&](uint8_t v) -> Value {
+    return arith::ConstantOp::create(b, loc, type,
+                                     DenseElementsAttr::get(type, APInt(8, v)));
+  };
+  Value low = arith::AndIOp::create(b, loc, idx, splat(15));
+  Value lanes = table;
   for (int64_t k = 0; k < type.getNumElements(); ++k) {
     Value i = vector::ExtractOp::create(b, loc, low, k);
     Value at = arith::IndexCastUIOp::create(b, loc, b.getIndexType(), i);
-    Value byte =
-        vector::ExtractOp::create(b, loc, op.getTable(), OpFoldResult(at));
+    Value byte = vector::ExtractOp::create(b, loc, table, OpFoldResult(at));
     lanes = vector::InsertOp::create(b, loc, byte, lanes, k);
   }
-  return lanes;
+  if (!zeroHigh)
+    return lanes;
+  // An index of 128 or more is below 0 as `i8`.
+  Value zero = splat(0);
+  Value high =
+      arith::CmpIOp::create(b, loc, arith::CmpIPredicate::slt, idx, zero);
+  return arith::SelectOp::create(b, loc, high, zero, lanes);
 }
 
-/// Whether the device pipeline can take `op` in its device copy. `nvvm` ops are PTX
+/// Whether the device pipeline can take `op` as it is. `nvvm` ops are PTX
 /// already. An `llvm` op, such as the `getelementptr` and `load` of a raw
 /// pointer, lowers on the device too, except one that names a symbol: the
 /// symbol is a host function or a host global.
 static bool deviceAcceptsOp(Operation *op) {
-  // core::simd's wrapping lookup expands to portable lane operations in the
-  // device copy. The host copy can still select its native byte shuffle.
-  if (auto lookup = dyn_cast<vx::LookupOrZeroOp>(op))
-    return lookup.getLowNibble();
+  // The device module expands both lookups with `expandLookup`.
+  if (isa<vx::LookupOp, vx::LookupOrZeroOp>(op))
+    return true;
   Dialect *dialect = op->getDialect();
   if (!dialect)
     return false;
@@ -9832,13 +9838,17 @@ struct ConvertVxToStandardPass
         }
       }
     }
-    // Includes transitive callees cloned into the device module.
-    gpuModule.walk([](vx::LookupOrZeroOp lookup) {
-      if (!lookup.getLowNibble())
+    // Expand each lookup in the device module. The walk also finds the lookups
+    // in the functions that the kernels call, because those were copied into
+    // the device module.
+    gpuModule.walk([](Operation *op) {
+      if (!isa<vx::LookupOp, vx::LookupOrZeroOp>(op))
         return;
-      OpBuilder b(lookup);
-      lookup.getResult().replaceAllUsesWith(expandWrappingLookup(b, lookup));
-      lookup.erase();
+      OpBuilder b(op);
+      op->getResult(0).replaceAllUsesWith(
+          expandLookup(b, op->getLoc(), op->getOperand(0), op->getOperand(1),
+                       isa<vx::LookupOrZeroOp>(op)));
+      op->erase();
     });
   }
 
@@ -11045,56 +11055,59 @@ struct SubgroupScheduleBarrierOpLowering
   }
 };
 
-/// Register just the MC tables that describe the host SIMD instructions.
+/// Register the LLVM target descriptions that `SimdTarget` reads to find the
+/// features of a CPU.
 static void registerSimdTargets() {
-  static const bool registered = [] {
 #ifdef VX_LLVM_HAS_X86_TARGET
-    LLVMInitializeX86TargetInfo();
-    LLVMInitializeX86TargetMC();
+  LLVMInitializeX86TargetInfo();
+  LLVMInitializeX86TargetMC();
 #endif
 #ifdef VX_LLVM_HAS_AARCH64_TARGET
-    LLVMInitializeAArch64TargetInfo();
-    LLVMInitializeAArch64TargetMC();
+  LLVMInitializeAArch64TargetInfo();
+  LLVMInitializeAArch64TargetMC();
+#endif
+#ifdef VX_LLVM_HAS_RISCV_TARGET
+  LLVMInitializeRISCVTargetInfo();
+  LLVMInitializeRISCVTargetMC();
 #endif
 #ifdef VX_LLVM_HAS_WEBASSEMBLY_TARGET
-    LLVMInitializeWebAssemblyTargetInfo();
-    LLVMInitializeWebAssemblyTargetMC();
+  LLVMInitializeWebAssemblyTargetInfo();
+  LLVMInitializeWebAssemblyTargetMC();
 #endif
-    return true;
-  }();
-  (void)registered;
 }
 
-/// llc resolves the CPU defaults and ordered feature overrides with the same
-/// MC tables. Only an undeclared host inherits the build machine's features.
+/// The features of the module's CPU, as `llc` finds them. A module with no
+/// target, or with `vx.cpu = "native"`, uses the features of this machine.
 struct SimdTarget {
   llvm::Triple triple;
   bool native;
   std::unique_ptr<llvm::MCSubtargetInfo> info;
 
-  explicit SimdTarget(ModuleOp module) {
+  explicit SimdTarget(Operation *op) {
+    auto module = op->getParentOfType<ModuleOp>();
+    assert(module && "a SIMD op is inside a module, which names its target");
     auto name = module->getAttrOfType<StringAttr>(
         LLVM::LLVMDialect::getTargetTripleAttrName());
     auto cpu = module->getAttrOfType<StringAttr>("vx.cpu");
     auto flags = module->getAttrOfType<ArrayAttr>("vx.cpu_features");
-    native = !name && !cpu && !flags;
+    native = (!name && !cpu && !flags) || (cpu && cpu.getValue() == "native");
     triple = llvm::Triple(name ? name.str() : llvm::sys::getProcessTriple());
     if (native)
       return;
     std::string error;
-    if (const auto *target = llvm::TargetRegistry::lookupTarget(triple, error)) {
-      SmallVector<std::string> features;
-      if (flags)
-        for (Attribute a : flags)
-          if (auto f = dyn_cast<StringAttr>(a)) {
-            StringRef flag = f.getValue();
-            if (!flag.empty())
-              features.push_back(flag.starts_with("+") || flag.starts_with("-")
-                                     ? flag.str() : ("+" + flag).str());
-          }
-      info.reset(target->createMCSubtargetInfo(
-          triple, cpu ? cpu.getValue() : StringRef(), llvm::join(features, ",")));
+    const auto *target = llvm::TargetRegistry::lookupTarget(triple, error);
+    if (!target)
+      llvm::report_fatal_error("no LLVM target for " +
+                               llvm::Twine(triple.str()) + ": " + error);
+    std::string features;
+    for (Attribute a : flags ? flags.getValue() : ArrayRef<Attribute>()) {
+      StringRef f = cast<StringAttr>(a).getValue();
+      bool sign = f.starts_with("+") || f.starts_with("-");
+      features += (features.empty() ? "" : ",") + std::string(sign ? "" : "+") +
+                  f.str();
     }
+    info.reset(target->createMCSubtargetInfo(
+        triple, cpu ? cpu.getValue() : StringRef(), features));
   }
 
   bool has(StringRef feature) const {
@@ -11102,76 +11115,49 @@ struct SimdTarget {
       static const auto features = llvm::sys::getHostCPUFeatures();
       return features.lookup(feature);
     }
-    return info && info->checkFeatures(("+" + feature).str());
+    return info->checkFeatures(("+" + feature).str());
   }
 };
 
-// Resolve each module's subtarget once per pass, on its first SIMD operation.
-using SimdTargets = llvm::DenseMap<Operation *, SimdTarget>;
-template <class Op> struct SimdLowering : OpRewritePattern<Op> {
-  SimdLowering(MLIRContext *ctx, SimdTargets &targets)
-      : OpRewritePattern<Op>(ctx), targets(targets) {}
-  const SimdTarget &targetOf(Op op) const {
-    auto module = op->template getParentOfType<ModuleOp>();
-    return targets.try_emplace(module.getOperation(), module).first->second;
-  }
+/// `vx.lookup` and `vx.lookup_or_zero` as one instruction where the target has
+/// one: `pshufb` on x86-64 with SSSE3, `tbl` on AArch64, and `swizzle` on
+/// wasm32 with `simd128`. For `vx.lookup_or_zero`, an `and` with 0x8F makes an
+/// index below 128 one below 16, and the others stay at 128 or more. Any
+/// other target gets `expandLookup`.
+///
+/// The target is the triple of the module, or else the machine that runs the
+/// compiler. `llc` gets `-mcpu=native`, so SSSE3 is a feature of this machine.
+template <class Op> struct LookupLowering : public OpRewritePattern<Op> {
+  using OpRewritePattern<Op>::OpRewritePattern;
+  static constexpr bool zeroHigh = std::is_same_v<Op, vx::LookupOrZeroOp>;
 
-private:
-  SimdTargets &targets;
-};
-
-static Value byteSplat(OpBuilder &b, Location loc, VectorType type, uint8_t v) {
-  return LLVM::ConstantOp::create(
-      b, loc, type, DenseElementsAttr::get(type, APInt(8, v)));
-}
-
-/// Portable high-bit-zeroing lookup on targets without a byte shuffle.
-static Value expandZeroingLookup(OpBuilder &b, vx::LookupOrZeroOp op) {
-  Location loc = op.getLoc();
-  auto type = cast<VectorType>(op.getType());
-  Value idx = op.getIdx();
-  Value low = LLVM::AndOp::create(b, loc, idx, byteSplat(b, loc, type, 15));
-  Value lanes = LLVM::PoisonOp::create(b, loc, type);
-  for (int64_t k = 0; k < 16; ++k) {
-    Value at = LLVM::ConstantOp::create(b, loc, b.getI64Type(),
-                                        b.getI64IntegerAttr(k));
-    Value i = LLVM::ExtractElementOp::create(b, loc, low, at);
-    Value wide = LLVM::ZExtOp::create(b, loc, b.getI64Type(), i);
-    Value v = LLVM::ExtractElementOp::create(b, loc, op.getTable(), wide);
-    lanes = LLVM::InsertElementOp::create(b, loc, lanes, v, at);
-  }
-  Value zero = byteSplat(b, loc, type, 0);
-  Value high = LLVM::ICmpOp::create(b, loc, LLVM::ICmpPredicate::slt, idx, zero);
-  return LLVM::SelectOp::create(b, loc, high, zero, lanes);
-}
-
-struct LookupOrZeroOpLowering : public SimdLowering<vx::LookupOrZeroOp> {
-  using SimdLowering::SimdLowering;
-
-  LogicalResult matchAndRewrite(vx::LookupOrZeroOp op,
+  LogicalResult matchAndRewrite(Op op,
                                 PatternRewriter &rewriter) const override {
-    const SimdTarget &target = targetOf(op);
+    SimdTarget target(op);
     auto arch = target.triple.getArch();
+    Location loc = op.getLoc();
     auto type = cast<VectorType>(op.getType());
-    Value index = op.getIdx();
-    bool wrap = op.getLowNibble();
     StringRef intrinsic;
     if (arch == llvm::Triple::wasm32 && target.has("simd128"))
       intrinsic = "llvm.wasm.swizzle";
-    else if (!wrap && arch == llvm::Triple::aarch64 && target.has("neon"))
+    else if (arch == llvm::Triple::aarch64) // Every AArch64 target has NEON.
       intrinsic = "llvm.aarch64.neon.tbl1";
-    else if (!wrap && arch == llvm::Triple::x86_64 && target.has("ssse3"))
+    else if (arch == llvm::Triple::x86_64 && target.has("ssse3"))
       intrinsic = "llvm.x86.ssse3.pshuf.b.128";
     else {
-      rewriter.replaceOp(op, wrap ? expandWrappingLookup(rewriter, op)
-                                  : expandZeroingLookup(rewriter, op));
+      rewriter.replaceOp(op, expandLookup(rewriter, loc, op.getTable(),
+                                          op.getIdx(), zeroHigh));
       return success();
     }
-    // Strict swizzle and TBL zero indices >= 16. PSHUFB already ignores
-    // bits 4-6 and only zeroes indices whose high bit is set.
-    if (arch != llvm::Triple::x86_64) {
-      Value mask = byteSplat(rewriter, op.getLoc(), type, wrap ? 0x0F : 0x8F);
-      index = LLVM::AndOp::create(rewriter, op.getLoc(), index, mask);
+    // `swizzle` and `tbl` give 0 for an index of 16 or more, so an `and` keeps
+    // the index in range first. `pshufb` reads only the low 4 bits and gives 0
+    // when bit 7 is set, so `vx.lookup_or_zero` needs no `and` there.
+    Value index = op.getIdx();
+    if (!zeroHigh || arch != llvm::Triple::x86_64) {
+      Value mask = LLVM::ConstantOp::create(
+          rewriter, loc, type,
+          DenseElementsAttr::get(type, APInt(8, zeroHigh ? 0x8F : 0x0F)));
+      index = LLVM::AndOp::create(rewriter, loc, index, mask);
     }
     rewriter.replaceOpWithNewOp<LLVM::CallIntrinsicOp>(
         op, type, rewriter.getStringAttr(intrinsic),
@@ -11190,9 +11176,9 @@ struct LookupOrZeroOpLowering : public SimdLowering<vx::LookupOrZeroOp> {
 ///   `frsqrts(a, b)` is `(3 - a * b) / 2`, so `y * frsqrts(x * y, y)` is one
 ///   step of Newton's method, and the relative error is below 2^-12.
 ///
-/// Other targets and vector widths use `1 / sqrt(x)`.
-struct RsqrtEstimateOpLowering : public SimdLowering<vx::RsqrtEstimateOp> {
-  using SimdLowering::SimdLowering;
+/// Any other target or vector gets `1 / sqrt(x)`, which has no error.
+struct RsqrtEstimateOpLowering : public OpRewritePattern<vx::RsqrtEstimateOp> {
+  using OpRewritePattern<vx::RsqrtEstimateOp>::OpRewritePattern;
 
   LogicalResult matchAndRewrite(vx::RsqrtEstimateOp op,
                                 PatternRewriter &rewriter) const override {
@@ -11202,20 +11188,20 @@ struct RsqrtEstimateOpLowering : public SimdLowering<vx::RsqrtEstimateOp> {
     Type element = type.getElementType();
     bool f32 = element.isF32();
     int64_t lanes = type.getNumElements();
-    // A scalable vector's lane count is a minimum. Only fixed shapes have an
-    // intrinsic of the widths below; sqrt and fdiv also accept scalable vectors.
-    int64_t bits = type.isScalable() ? 0 : lanes * element.getIntOrFloatBitWidth();
+    // Only a fixed-size vector has an intrinsic below.
+    int64_t bits =
+        type.isScalable() ? 0 : lanes * element.getIntOrFloatBitWidth();
     auto call = [&](const Twine &name, ValueRange args) -> Value {
       return LLVM::CallIntrinsicOp::create(rewriter, loc, type,
                                            rewriter.getStringAttr(name), args)
           .getResult(0);
     };
 
-    const SimdTarget &target = targetOf(op);
+    SimdTarget target(op);
     if (target.triple.getArch() == llvm::Triple::x86_64) {
       if (target.has("avx512f") &&
-          (bits == 512 || ((bits == 128 || bits == 256) &&
-                               target.has("avx512vl")))) {
+          (bits == 512 ||
+           ((bits == 128 || bits == 256) && target.has("avx512vl")))) {
         // The other two operands are the lanes to keep and a mask: all ones
         // keeps none of them.
         Type maskType = rewriter.getIntegerType(lanes > 8 ? 16 : 8);
@@ -11235,8 +11221,7 @@ struct RsqrtEstimateOpLowering : public SimdLowering<vx::RsqrtEstimateOp> {
         return success();
       }
     }
-    if (target.triple.getArch() == llvm::Triple::aarch64 && bits == 128 &&
-        target.has("neon")) {
+    if (target.triple.getArch() == llvm::Triple::aarch64 && bits == 128) {
       StringRef suffix = f32 ? "v4f32" : "v2f64";
       Value y = call(Twine("llvm.aarch64.neon.frsqrte.") + suffix, {x});
       Value xy = LLVM::FMulOp::create(rewriter, loc, x, y);
@@ -14151,7 +14136,8 @@ struct ConvertVxToLLVMPass
   }
 
   void getDependentDialects(DialectRegistry &registry) const override {
-    registry.insert<LLVM::LLVMDialect, arith::ArithDialect, vector::VectorDialect>();
+    registry.insert<LLVM::LLVMDialect, arith::ArithDialect,
+                    vector::VectorDialect>();
   }
 
   void runOnOperation() override {
@@ -14670,7 +14656,7 @@ struct ConvertVxToLLVMPass
     target.addDynamicallyLegalDialect<vx::VxDialect>(
         [](Operation *op) { return !isa<vx::LaneOpInterface>(op); });
     target.addLegalDialect<arith::ArithDialect>();
-    // The portable wrapping lookup leaves these for convert-vector-to-llvm.
+    // `expandLookup` leaves these for convert-vector-to-llvm.
     target.addLegalOp<vector::ExtractOp, vector::InsertOp>();
     target.addLegalDialect<func::FuncDialect>();
     target.addLegalDialect<memref::MemRefDialect>();
@@ -14693,7 +14679,7 @@ struct ConvertVxToLLVMPass
     // not know the vx dialect (Vx#379).
     target.addIllegalOp<vx::BarrierOp>();
     target.addIllegalOp<vx::SubgroupScheduleBarrierOp>();
-    target.addIllegalOp<vx::LookupOrZeroOp>();
+    target.addIllegalOp<vx::LookupOp, vx::LookupOrZeroOp>();
     target.addIllegalOp<vx::RsqrtEstimateOp>();
 
     LLVMTypeConverter typeConverter(&getContext());
@@ -14707,9 +14693,10 @@ struct ConvertVxToLLVMPass
     patterns.add<ReturnOpLowering>(&getContext());
     patterns.add<BarrierOpLowering>(&getContext());
     patterns.add<SubgroupScheduleBarrierOpLowering>(&getContext());
-    SimdTargets simdTargets;
-    patterns.add<LookupOrZeroOpLowering, RsqrtEstimateOpLowering>(
-        &getContext(), simdTargets);
+    patterns
+        .add<LookupLowering<vx::LookupOp>, LookupLowering<vx::LookupOrZeroOp>>(
+            &getContext());
+    patterns.add<RsqrtEstimateOpLowering>(&getContext());
     patterns.add<LaneOpLowering>(&getContext());
 
     adoptDeclaredRuntimeFns(getOperation());

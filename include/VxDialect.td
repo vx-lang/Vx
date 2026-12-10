@@ -235,16 +235,27 @@ def Vx_SubgroupScheduleBarrierOp : Vx_Op<"subgroup_schedule_barrier",
     let assemblyFormat = "attr-dict";
 }
 
-// Check the vector type before inspecting the shape of an arbitrary mlir! operand.
+// A table is a fixed-size `vector<16xi8>`. A scalable vector is not accepted.
 def Vx_ByteTable : AllOfType<[FixedVectorOfRankAndType<[1], [I8]>, VectorOfLength<[16]>],
                              "vector<16xi8>", "::mlir::VectorType">;
 
+// `<16 x u8>.lookup`: lane `k` of the result is lane `idx[k] & 15` of `table`.
+// `vx-to-llvm` writes the byte shuffle of the target where it has one.
+def Vx_LookupOp : Vx_Op<"lookup", [Pure,
+        AllTypesMatch<["table", "idx", "result"]>]> {
+    let summary = "A lookup in a table of 16 bytes for each lane.";
+    let arguments = (ins Vx_ByteTable:$table, Vx_ByteTable:$idx);
+    let results = (outs Vx_ByteTable:$result);
+    let assemblyFormat = "$table `,` $idx attr-dict `:` type($result)";
+}
+
 // `<16 x u8>.lookup_or_zero`: lane `k` of the result is lane `idx[k] & 15` of
-// `table`. An index >= 128 gives zero unless low_nibble requests wrapping.
+// `table`, or 0 when `idx[k]` is 128 or more. `vx-to-llvm` writes the
+// instruction of the target that does exactly this.
 def Vx_LookupOrZeroOp : Vx_Op<"lookup_or_zero", [Pure,
         AllTypesMatch<["table", "idx", "result"]>]> {
-    let summary = "A dynamic byte lookup in a 16-byte table.";
-    let arguments = (ins Vx_ByteTable:$table, Vx_ByteTable:$idx, UnitAttr:$low_nibble);
+    let summary = "A lookup in a table of 16 bytes for each lane, or 0.";
+    let arguments = (ins Vx_ByteTable:$table, Vx_ByteTable:$idx);
     let results = (outs Vx_ByteTable:$result);
     let assemblyFormat = "$table `,` $idx attr-dict `:` type($result)";
 }

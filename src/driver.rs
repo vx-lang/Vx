@@ -15,7 +15,7 @@ use crate::parser::MacroExpander;
 use crate::syntax_printer::AstPrinter;
 use clap::{Parser, ValueEnum};
 use codegen::MeliorGenerator;
-use melior::ir::attribute::{ArrayAttribute, StringAttribute};
+use melior::ir::attribute::StringAttribute;
 use melior::ir::operation::OperationLike;
 use melior::ir::operation::OperationMutLike;
 use melior::ir::BlockLike;
@@ -302,6 +302,38 @@ struct HostDecl {
     arch: String,
     isa: Option<String>,
     features: Vec<String>,
+    /// The host is the one `--host default` synthesises: the machine that runs vxc.
+    native: bool,
+}
+
+/// The feature flags of `spec` as MLIR text, in their declared order: `["+a", "-b"]`.
+fn feature_text(spec: &crate::arch::TargetSpec) -> Option<String> {
+    let flags = spec.features.as_ref()?.split(',').map(|f| format!("{f:?}"));
+    Some(format!("[{}]", flags.collect::<Vec<_>>().join(", ")))
+}
+
+/// Set the target attributes that dialect lowering reads. `native` is `--host default`.
+fn set_lowering_target<'c>(
+    context: &'c melior::Context,
+    module: &mut melior::ir::Module<'c>,
+    spec: &crate::arch::TargetSpec,
+    native: bool,
+) {
+    let cpu = native.then_some("native").or(spec.cpu.as_deref());
+    let mut op = module.as_operation_mut();
+    for (name, value) in [
+        ("llvm.target_triple", Some(spec.triple)),
+        ("llvm.data_layout", Some(spec.data_layout)),
+        ("vx.cpu", cpu),
+    ] {
+        if let Some(value) = value {
+            op.set_attribute(name, StringAttribute::new(context, value).into());
+        }
+    }
+    if let Some(flags) = feature_text(spec) {
+        let flags = melior::ir::Attribute::parse(context, &flags).expect("feature flags parse");
+        op.set_attribute("vx.cpu_features", flags);
+    }
 }
 
 impl DriverOptions {
@@ -1623,17 +1655,36 @@ impl CompilerDriver {
         Ok(spawn_pure)
     }
 
-    /// Resolve the host before dialect lowering selects target instructions. EmitLlvm
-    /// also accepts a host declared in the source. Machine-code actions use a
-    /// declared target only when the caller requested one through a host file.
-    fn lowering_target(
+    /// The architecture the module's code is for, taken from the host's declaration.
+    ///
+    /// Identified by what it *is* rather than by which file it came from: the host is the
+    /// topology whose memory is host memory. That holds for a `--host` file and for the
+    /// `--host default` declaration synthesised from the compiling machine, so there is
+    /// one rule and no special case.
+    ///
+    /// More than one module can declare such a topology -- `--machine fleet/h100.vx --host
+    /// default` gives two -- so the candidates are put in a defined order before one is picked,
+    /// and the order is a property of the modules rather than of how the caller collected them.
+    /// One caller walks a `HashMap` and the other a `Vec`, and reading the first match out of
+    /// either used to stamp a different target triple on the same program from one run to the
+    /// next, and a different one again under `-j`.
+    /// The target the lowering, run and object paths build for: what a `--host` file declares.
+    ///
+    /// `host_decl` can also name a topology the *program* declares -- `host_decl_of`
+    /// prefers a declared host over the synthesised native one, and a program that
+    /// declares a `spirv64` device answers it. That derivation exists for the triple
+    /// `emit-llvm` stamps, not for machine code: without a `--host` file naming
+    /// one, there is no declaration to build for, so run and object build for the
+    /// machine vxc runs on, as they always have. `--host default` is not a declaration
+    /// either: the native path in jit.rs keeps today's behavior for it.
+    fn declared_build_target(
         &self,
         host_decl: Option<&HostDecl>,
     ) -> Result<Option<crate::arch::TargetSpec>, String> {
-        let named_host = self.options.host.as_deref().is_some_and(|h| h != "default");
+        let named = self.options.host.as_deref().is_some_and(|h| h != "default");
         match self.options.action {
             Action::EmitLlvm => (),
-            Action::RunJit | Action::EmitObj | Action::EmitExe if named_host => (),
+            Action::RunJit | Action::EmitObj | Action::EmitExe if named => (),
             _ => return Ok(None),
         }
         host_decl
@@ -1673,8 +1724,9 @@ impl CompilerDriver {
         // says only "this machine", which is the answer when nothing else was stated. Among
         // declared hosts the module name decides, so the answer never depends on iteration order.
         hosts.sort_by_key(|(module, _)| (*module == NATIVE_HOST_MODULE, *module));
-        hosts.first().and_then(|(_, t)| {
+        hosts.first().and_then(|(module, t)| {
             t.descriptor.arch.as_ref().map(|a| HostDecl {
+                native: *module == NATIVE_HOST_MODULE,
                 arch: a.to_string(),
                 isa: t.descriptor.isa.as_ref().map(|s| s.to_string()),
                 features: t
@@ -1908,33 +1960,10 @@ impl CompilerDriver {
                 | Action::EmitPtx
                 | Action::EmitMsl
         );
-        let target = self.lowering_target(host_decl)?;
-        let feature_flags = target
-            .as_ref()
-            .and_then(|spec| spec.features.as_ref())
-            .map(|flags| {
-                let attrs = flags
-                    .split(',')
-                    .map(|f| StringAttribute::new(context, f).into())
-                    .collect::<Vec<_>>();
-                ArrayAttribute::new(context, &attrs)
-            });
+        let target = self.declared_build_target(host_decl)?;
         if let Some(spec) = &target {
-            let mut op = module.as_operation_mut();
-            op.set_attribute(
-                "llvm.target_triple",
-                StringAttribute::new(context, spec.triple).into(),
-            );
-            op.set_attribute(
-                "llvm.data_layout",
-                StringAttribute::new(context, spec.data_layout).into(),
-            );
-            if let Some(cpu) = &spec.cpu {
-                op.set_attribute("vx.cpu", StringAttribute::new(context, cpu).into());
-            }
-            if let Some(flags) = feature_flags {
-                op.set_attribute("vx.cpu_features", flags.into());
-            }
+            let native = host_decl.is_some_and(|d| d.native);
+            set_lowering_target(context, &mut module, spec, native);
         }
         let pipeline_str = get_optimization_pipeline(
             self.options.opt_level,
@@ -1993,34 +2022,43 @@ impl CompilerDriver {
 
         match self.options.action {
             Action::EmitMlir | Action::EmitLlvm => {
-                // External llc gets its CPU and features from the exported functions.
-                // An intrinsic selected from the CPU alone still requires that CPU
-                // when the module is translated and compiled without extra flags.
+                // `--emit-llvm` alone prints the portable, target-independent LLVM-dialect
+                // MLIR. Asking for a concrete backend (`--target`) means you want real IR for
+                // it: set that target's triple / data layout as real module attributes (which
+                // `mlir-translate` propagates to the `.ll`) and translate to actual `.ll`.
+                // The module's triple and data layout come from the *host*: `main`, the
+                // dispatch calls and the outlined kernels' C interfaces are all code for the
+                // machine the program runs on. A device's `arch:` describes an offload
+                // target and belongs on a `gpu.module`, not here (#251).
+                //
+                // There is no `--target` to disagree with this. The one there used to be
+                // tagged the whole module with whatever it was given -- `--target nvptx64`
+                // stamped `nvptx64-nvidia-cuda` onto a module containing `main`, which NVPTX
+                // has no notion of.
+                // Write the CPU and features on each `llvm.func`, so `llc` builds for them
+                // without extra flags. An intrinsic that the lowering picked for this CPU
+                // needs them.
                 if let Some(spec) = target {
                     let cpu = spec
                         .cpu
                         .as_deref()
-                        .map(|name| StringAttribute::new(context, name));
-                    let features = feature_flags
-                        .map(|flags| {
-                            let attr = format!("#llvm.target_features<{flags}>");
-                            melior::ir::Attribute::parse(context, &attr).ok_or_else(|| {
-                                format!("invalid LLVM target features for {}: {attr}", spec.triple)
-                            })
-                        })
-                        .transpose()?;
-                    if cpu.is_some() || features.is_some() {
-                        let mut next = module.body().first_operation_mut();
-                        while let Some(mut op) = next {
-                            next = op.next_in_block_mut();
-                            if op.name().as_string_ref().as_str() == Ok("llvm.func") {
-                                if let Some(cpu) = cpu {
-                                    op.set_attribute("target_cpu", cpu.into());
-                                }
-                                if let Some(features) = features {
-                                    op.set_attribute("target_features", features);
-                                }
-                            }
+                        .map(|cpu| StringAttribute::new(context, cpu));
+                    // melior cannot build this attribute, so it goes through its text.
+                    let features = feature_text(&spec).map(|flags| {
+                        let attr = format!("#llvm.target_features<{flags}>");
+                        melior::ir::Attribute::parse(context, &attr).expect("feature flags parse")
+                    });
+                    let mut next = module.body().first_operation_mut();
+                    while let Some(mut op) = next {
+                        next = op.next_in_block_mut();
+                        if op.name().as_string_ref().as_str() != Ok("llvm.func") {
+                            continue;
+                        }
+                        if let Some(cpu) = cpu {
+                            op.set_attribute("target_cpu", cpu.into());
+                        }
+                        if let Some(features) = features {
+                            op.set_attribute("target_features", features);
                         }
                     }
                 }

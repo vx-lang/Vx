@@ -6,13 +6,16 @@
 //
 //===----------------------------------------------------------------------===//
 // `vx.lookup_or_zero` gives lane `idx[k] & 15` of a table of 16 bytes, or 0 when `idx[k]` is
-// 128 or more. `vx-to-llvm` writes it for the target that the module names:
+// 128 or more. `vx.lookup` gives the same lane, with no 0. `vx-to-llvm` writes each one for the
+// target that the module names:
 //
 // - AArch64: an `and` of the indices with 0x8F (-113 as `i8`), then one `tbl`, which gives 0
-//   for an index of 16 or more.
-// - Wasm32 with `simd128`: `and` with 0x8F (or 0x0F with `{low_nibble}`) then `llvm.wasm.swizzle`.
-// - A target with no such instruction, here riscv64 or baseline wasm32: the indices `& 15`,
-//   16 lane reads, and a `select` that gives 0 where an index is below 0 as `i8`, so 128 or more.
+//   for an index of 16 or more. `vx.lookup` uses 15 in place of 0x8F.
+// - Wasm32 with `simd128`: the same, with one `llvm.wasm.swizzle`.
+// - x86-64 with SSSE3: one `pshufb`. Only `vx.lookup` does `& 15` first.
+// - A target with no such instruction, here riscv64 and wasm32 without `simd128`: the indices
+//   `& 15`, 16 lane reads, and for `vx.lookup_or_zero` a `select` that gives 0 where an index
+//   is below 0 as `i8`, so 128 or more.
 //
 // vector_lookup_reverse_and_select_take_few_instructions_on_x86_64.vx checks the `pshufb` of
 // x86-64.
@@ -25,9 +28,36 @@
 // CHECK-NEXT: %[[LOW:.*]] = llvm.and %[[I]], %[[MASK]]
 // CHECK-NEXT: %[[R:.*]] = llvm.call_intrinsic "llvm.aarch64.neon.tbl1"(%[[T]], %[[LOW]])
 // CHECK-NEXT: return %[[R]]
+// CHECK-LABEL: func.func @wrap_on_aarch64
+// CHECK: %[[WMASK:.*]] = llvm.mlir.constant(dense<15> : vector<16xi8>)
+// CHECK-NEXT: %[[WLOW:.*]] = llvm.and %{{.*}}, %[[WMASK]]
+// CHECK-NEXT: llvm.call_intrinsic "llvm.aarch64.neon.tbl1"(%{{.*}}, %[[WLOW]])
 module attributes {llvm.target_triple = "aarch64-unknown-linux-gnu"} {
   func.func @look_on_aarch64(%t: vector<16xi8>, %i: vector<16xi8>) -> vector<16xi8> {
     %r = vx.lookup_or_zero %t, %i : vector<16xi8>
+    return %r : vector<16xi8>
+  }
+  func.func @wrap_on_aarch64(%t: vector<16xi8>, %i: vector<16xi8>) -> vector<16xi8> {
+    %r = vx.lookup %t, %i : vector<16xi8>
+    return %r : vector<16xi8>
+  }
+}
+
+// -----
+
+// CHECK-LABEL: func.func @look_on_x86_64_ssse3
+// CHECK-NEXT: llvm.call_intrinsic "llvm.x86.ssse3.pshuf.b.128"
+// CHECK-LABEL: func.func @wrap_on_x86_64_ssse3
+// CHECK: %[[WMASK:.*]] = llvm.mlir.constant(dense<15> : vector<16xi8>)
+// CHECK-NEXT: %[[WLOW:.*]] = llvm.and %{{.*}}, %[[WMASK]]
+// CHECK-NEXT: llvm.call_intrinsic "llvm.x86.ssse3.pshuf.b.128"(%{{.*}}, %[[WLOW]])
+module attributes {llvm.target_triple = "x86_64-unknown-linux-gnu", vx.cpu_features = ["+ssse3"]} {
+  func.func @look_on_x86_64_ssse3(%t: vector<16xi8>, %i: vector<16xi8>) -> vector<16xi8> {
+    %r = vx.lookup_or_zero %t, %i : vector<16xi8>
+    return %r : vector<16xi8>
+  }
+  func.func @wrap_on_x86_64_ssse3(%t: vector<16xi8>, %i: vector<16xi8>) -> vector<16xi8> {
+    %r = vx.lookup %t, %i : vector<16xi8>
     return %r : vector<16xi8>
   }
 }
@@ -36,17 +66,25 @@ module attributes {llvm.target_triple = "aarch64-unknown-linux-gnu"} {
 
 // CHECK-LABEL: func.func @look_on_riscv64
 // CHECK-SAME: (%[[T:.*]]: vector<16xi8>, %[[I:.*]]: vector<16xi8>)
-// CHECK: %[[FIFTEEN:.*]] = llvm.mlir.constant(dense<15> : vector<16xi8>)
-// CHECK-NEXT: %[[LOW:.*]] = llvm.and %[[I]], %[[FIFTEEN]]
-// CHECK-COUNT-16: llvm.extractelement %[[T]][
-// CHECK: %[[LANES:.*]] = llvm.insertelement
-// CHECK-NEXT: %[[ZERO:.*]] = llvm.mlir.constant(dense<0> : vector<16xi8>)
-// CHECK-NEXT: %[[HIGH:.*]] = llvm.icmp "slt" %[[I]], %[[ZERO]]
-// CHECK-NEXT: %[[R:.*]] = llvm.select %[[HIGH]], %[[ZERO]], %[[LANES]]
+// CHECK: %[[FIFTEEN:.*]] = arith.constant dense<15> : vector<16xi8>
+// CHECK-NEXT: %[[LOW:.*]] = arith.andi %[[I]], %[[FIFTEEN]]
+// CHECK-COUNT-16: vector.extract %[[T]][
+// CHECK: %[[LANES:.*]] = vector.insert
+// CHECK-NEXT: %[[ZERO:.*]] = arith.constant dense<0> : vector<16xi8>
+// CHECK-NEXT: %[[HIGH:.*]] = arith.cmpi slt, %[[I]], %[[ZERO]]
+// CHECK-NEXT: %[[R:.*]] = arith.select %[[HIGH]], %[[ZERO]], %[[LANES]]
 // CHECK-NEXT: return %[[R]]
+// CHECK-LABEL: func.func @wrap_on_riscv64
+// CHECK-COUNT-16: vector.extract {{.*}}[%
+// CHECK: %[[WLANES:.*]] = vector.insert
+// CHECK-NEXT: return %[[WLANES]]
 module attributes {llvm.target_triple = "riscv64-unknown-linux-gnu"} {
   func.func @look_on_riscv64(%t: vector<16xi8>, %i: vector<16xi8>) -> vector<16xi8> {
     %r = vx.lookup_or_zero %t, %i : vector<16xi8>
+    return %r : vector<16xi8>
+  }
+  func.func @wrap_on_riscv64(%t: vector<16xi8>, %i: vector<16xi8>) -> vector<16xi8> {
+    %r = vx.lookup %t, %i : vector<16xi8>
     return %r : vector<16xi8>
   }
 }
@@ -54,24 +92,12 @@ module attributes {llvm.target_triple = "riscv64-unknown-linux-gnu"} {
 // -----
 
 // CHECK-LABEL: func.func @look_on_wasm_simd128
-// CHECK-SAME: (%[[T:.*]]: vector<16xi8>, %[[I:.*]]: vector<16xi8>)
 // CHECK: %[[MASK:.*]] = llvm.mlir.constant(dense<-113> : vector<16xi8>)
-// CHECK-NEXT: %[[LOW:.*]] = llvm.and %[[I]], %[[MASK]]
-// CHECK-NEXT: %[[R:.*]] = llvm.call_intrinsic "llvm.wasm.swizzle"(%[[T]], %[[LOW]])
-// CHECK-NEXT: return %[[R]]
-// CHECK-LABEL: func.func @wrap_on_wasm_simd128
-// CHECK-SAME: (%[[WT:.*]]: vector<16xi8>, %[[WI:.*]]: vector<16xi8>)
-// CHECK: %[[WMASK:.*]] = llvm.mlir.constant(dense<15> : vector<16xi8>)
-// CHECK-NEXT: %[[WLOW:.*]] = llvm.and %[[WI]], %[[WMASK]]
-// CHECK-NEXT: %[[WR:.*]] = llvm.call_intrinsic "llvm.wasm.swizzle"(%[[WT]], %[[WLOW]])
-// CHECK-NEXT: return %[[WR]]
+// CHECK-NEXT: %[[LOW:.*]] = llvm.and %{{.*}}, %[[MASK]]
+// CHECK-NEXT: llvm.call_intrinsic "llvm.wasm.swizzle"(%{{.*}}, %[[LOW]])
 module attributes {llvm.target_triple = "wasm32-unknown-unknown", vx.cpu_features = ["+simd128"]} {
   func.func @look_on_wasm_simd128(%t: vector<16xi8>, %i: vector<16xi8>) -> vector<16xi8> {
     %r = vx.lookup_or_zero %t, %i : vector<16xi8>
-    return %r : vector<16xi8>
-  }
-  func.func @wrap_on_wasm_simd128(%t: vector<16xi8>, %i: vector<16xi8>) -> vector<16xi8> {
-    %r = vx.lookup_or_zero %t, %i {low_nibble} : vector<16xi8>
     return %r : vector<16xi8>
   }
 }
@@ -80,8 +106,9 @@ module attributes {llvm.target_triple = "wasm32-unknown-unknown", vx.cpu_feature
 
 // CHECK-LABEL: func.func @look_on_wasm_baseline
 // CHECK-NOT: llvm.wasm.swizzle
-// CHECK: llvm.extractelement
-// CHECK: llvm.select
+// CHECK: %[[HIGH:.*]] = arith.cmpi slt
+// CHECK-NEXT: %[[R:.*]] = arith.select %[[HIGH]]
+// CHECK-NEXT: return %[[R]]
 module attributes {llvm.target_triple = "wasm32-unknown-unknown"} {
   func.func @look_on_wasm_baseline(%t: vector<16xi8>, %i: vector<16xi8>) -> vector<16xi8> {
     %r = vx.lookup_or_zero %t, %i : vector<16xi8>

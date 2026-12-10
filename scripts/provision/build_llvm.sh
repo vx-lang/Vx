@@ -82,7 +82,7 @@ esac
 # that the LLVM it links has no SPIR-V target.
 # X86, AArch64, RISCV and WebAssembly are on every machine: a program declares its host
 # (#4305), so the backend must exist where vxc runs, not only where the program runs. An x86
-# runner builds the aarch64 leg of an object test, and a machine of any of the three builds for
+# runner builds the aarch64 leg of an object test, and a machine of any of these builds for
 # a card that carries another.
 # Of compiler-rt, only the ThreadSanitizer runtime is built.
 echo "Building LLVM, MLIR and clang with $JOBS jobs (log: $BUILD/llvm.log)..."

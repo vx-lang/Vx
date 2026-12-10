@@ -1,4 +1,11 @@
-// Freestanding WebAssembly with the standard 128-bit SIMD extension.
+//===- host-wasm32-simd128.vx - WebAssembly host with SIMD128 ----*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Freestanding WebAssembly with SIMD128, for `vxc --host fleet/host-wasm32-simd128.vx prog.vx`.
 Topology Host {
   arch: wasm32,
   features: [simd128],
