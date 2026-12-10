@@ -27,6 +27,72 @@ fn every_arm(x : i32) -> i32 {
   }
 }
 
+// A name arm matches every value, the same as `_`. The semicolon keeps the `match` as a statement.
+fn name_arm(x : i32) -> i32 {
+  match x {
+    0 => {
+      return 7;
+    }
+    other => {
+      return other;
+    }
+  };
+}
+
+fn wildcard_in_an_if(x : i32, c : bool) -> i32 {
+  if c {
+    match x {
+      0 => {
+        return 7;
+      }
+      _ => {
+        return 9;
+      }
+    }
+  } else {
+    return 5;
+  };
+}
+
+fn bool_in_an_if(b : bool, c : bool) -> i32 {
+  if c {
+    match b {
+      true => {
+        return 7;
+      }
+      false => {
+        return 9;
+      }
+    }
+  } else {
+    return 5;
+  };
+}
+
+// A `void` function needs no `return`, so a value that matches no arm is fine.
+fn no_wildcard_in_a_void_function(x : i32) -> void {
+  match x {
+    0 => {
+      return;
+    }
+    1 => {
+      return;
+    }
+  }
+}
+
+fn no_wildcard_then_a_return(x : i32) -> i32 {
+  match x {
+    0 => {
+      return 7;
+    }
+    1 => {
+      return 9;
+    }
+  }
+  return 0;
+}
+
 fn tail_expression(x : i32) -> i32 {
   x + 1
 }

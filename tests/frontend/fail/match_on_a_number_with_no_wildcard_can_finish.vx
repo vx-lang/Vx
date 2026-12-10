@@ -1,0 +1,165 @@
+//===- match_on_a_number_with_no_wildcard_can_finish.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Each arm of a `match` on a number or a string returns, but there is no `_` arm. A value that
+// matches no arm runs past the `match`, so the function can end with no `return`.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+
+fn pick(k : i32) -> i32 {
+  // CHECK: Error[E3028] at {{.*}}.vx:[[@LINE+1]]:3: this `match` has no `_` arm, so an unmatched input ends it with no value and no `return`. Add a `_` arm.
+  match k {
+    1 => {
+      return 10;
+    }
+    2 => {
+      return 20;
+    }
+  }
+}
+
+fn in_an_if(k : i32, c : bool) -> i32 {
+  if c {
+    // CHECK: Error[E3028] at {{.*}}.vx:[[@LINE+1]]:5: this `match` has no `_` arm
+    match k {
+      1 => {
+        return 10;
+      }
+      2 => {
+        return 20;
+      }
+    }
+  } else {
+    return 5;
+  }
+}
+
+fn pick_with_semicolon(k : i32) -> i32 {
+  // CHECK: Error[E3028] at {{.*}}.vx:[[@LINE+1]]:3: 'pick_with_semicolon' returns i32 but its body can finish without returning a value
+  match k {
+    1 => {
+      return 10;
+    }
+    2 => {
+      return 20;
+    }
+  };
+}
+
+fn statement_after_match(k : i32) -> i32 {
+  match k {
+    1 => {
+      return 10;
+    }
+    2 => {
+      return 20;
+    }
+  }
+  // CHECK: Error[E3028] at {{.*}}.vx:[[@LINE+1]]:3: 'statement_after_match' returns i32 but its body can finish without returning a value
+  let _y = 1;
+}
+
+fn in_a_let(k : i32) -> i32 {
+  // CHECK: Error[E3028] at {{.*}}.vx:[[@LINE+1]]:17: this `match` has no `_` arm
+  let r : i32 = match k {
+    1 => {
+      return 10;
+    }
+    2 => {
+      return 20;
+    }
+  };
+  return r;
+}
+
+fn written_return(k : i32) -> i32 {
+  // CHECK: Error[E3028] at {{.*}}.vx:[[@LINE+1]]:10: this `match` has no `_` arm
+  return match k {
+    1 => {
+      return 10;
+    }
+    2 => {
+      return 20;
+    }
+  };
+}
+
+fn negative_literals(k : i32) -> i32 {
+  // CHECK: Error[E3028] at {{.*}}.vx:[[@LINE+1]]:3: this `match` has no `_` arm
+  match k {
+    -1 => {
+      return 10;
+    }
+    0 => {
+      return 20;
+    }
+  }
+}
+
+fn pick_str(s : *const i8) -> i32 {
+  // CHECK: Error[E3028] at {{.*}}.vx:[[@LINE+1]]:3: 'pick_str' returns i32 but its body can finish without returning a value
+  match s {
+    "a" => {
+      return 10;
+    }
+    "b" => {
+      return 20;
+    }
+  };
+}
+
+// The first branch can reach `let _x = 1;`, so it gives no value, and the `else` branch gives 5.
+fn in_an_if_before_a_statement(k : i32, c : bool) -> i32 {
+  // CHECK: Error[E3007] at {{.*}}.vx:[[@LINE+1]]:12: If expression branches have incompatible types: void and i32
+  let _v = if c {
+    match k {
+      1 => {
+        return 10;
+      }
+      2 => {
+        return 20;
+      }
+    }
+    let _x = 1;
+  } else {
+    5
+  };
+  return 0;
+}
+
+fn never_finishes(k : i32) -> ! {
+  // CHECK: Error[E3028] at {{.*}}.vx:[[@LINE+1]]:3: 'never_finishes' is declared `-> !`, so it must never return, but its body can finish
+  match k {
+    1 => {
+      abort();
+    }
+    2 => {
+      abort();
+    }
+  };
+}
+
+fn in_a_closure(k : i32) -> i32 {
+  let f = |x : i32| -> i32 {
+    // CHECK: Error[E3028] at {{.*}}.vx:[[@LINE+1]]:5: this `match` has no `_` arm
+    match x {
+      1 => {
+        return 10;
+      }
+      2 => {
+        return 20;
+      }
+    }
+  };
+  return f(k);
+}
+
+fn main() -> i32 {
+  return 0;
+}
+
+// CHECK: 11 error(s) emitted
