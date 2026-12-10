@@ -286,8 +286,13 @@ fn dispatch<D: Topology>(x: Pinned<i32, Topology::D>) -> i32 {
     error, not a shift. This is what lets `>>` keep its other meaning: closing two
     generics at once, as in `Pair<Pair<i32>>`.
   - Both operands have the same type, as for every other binary operator, so the shift
-    count is not a separate width. Shifting by at least the operand's width is undefined
-    and nothing checks it.
+    count is not a separate width.
+  - A shift takes its count modulo the operand's bit width, as Rust's release builds, Java
+    and C# do. So `1u64 << 65` is 2, `1u8 << 9` is 2, `u64::MAX >> 64` is `u64::MAX`,
+    and `-8i64 >> 64` is -8. A negative count of a signed type uses its low bits, so for an
+    `i64` the count -1 is 63. A `comptime` block takes the count modulo the width too.
+  - A `usize` `<<` stops the program when the result does not fit. The check uses the count
+    modulo 64, so `1usize << 64` is 1, and `2usize << 126` stops the program.
   - An integer `/` or `%` stops the program when it divides by zero, or when it divides the
     minimum value of its type by -1.
 - Relational Operators: `==`, `!=`, `<`, `>`, `<=`, `>=` (Returns a Boolean evaluation)

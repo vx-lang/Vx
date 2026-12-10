@@ -7,8 +7,8 @@
 //   Error[E8006]: this call to 'write_rows_aligned' may not meet its precondition `n % 4 == 0`
 
 pub fn write_rows_aligned(
-out : &mut Tensor<bf16, [?, ?n], Memory::HBM>,
-blocks : i32
+  out : &mut Tensor<bf16, [?, ?n], Memory::HBM>,
+  blocks : i32
 ) -> void
 requires n % 4 == 0
 {

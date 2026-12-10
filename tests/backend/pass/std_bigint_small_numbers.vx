@@ -5,10 +5,11 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// `std::bigint` computes numbers of one or two limbs in a `u64`, and whole fractions with no
-// GCD. This test runs each operation on each pair of 17 numbers at the edges of a limb and of a
-// `u64`, with both signs. It computes each answer a second time with a number of four limbs on
-// the way, which takes the code for large numbers, and counts the pairs whose answers differ.
+// `std::bigint` keeps a number that fits in an `i64` in that `i64`, computes with two such numbers
+// in an `i128`, and adds whole fractions with no GCD. This test runs each operation on each pair
+// of 17 numbers at the edges of a limb, of an `i64` and of a `u64`, with both signs. It computes
+// each answer a second time with a number of four limbs on the way, which takes the code for
+// large numbers, and counts the pairs whose answers differ.
 // A division must give `q * b + r == a`, `|r| < |b|`, and `r` with the sign of `a`.
 //
 // EXPECT: pairs=289 add=0 sub=0 mul=0 gcd=0 div_rem=0;

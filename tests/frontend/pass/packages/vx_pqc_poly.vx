@@ -1,5 +1,9 @@
-// RUN: vxc --package vx_pqc=packages/vx_pqc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: rm -rf %t && VX_SOLVER_QUERIES=%t vxc --package vx_pqc=packages/vx_pqc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: bash scripts/tools/solver_steps_at_most.sh %t 73000
 // RUN: vxc -j 2 --package vx_pqc=packages/vx_pqc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// The second RUN line gives these proofs a budget of 73,000 solver steps. They took 58,075 steps
+// on 2026-12-10. The steps are the same on each machine.
 //
 // vxc proves the `requires` of each call in the loops of `vx_pqc::poly`. Then the program runs each
 // function on a random polynomial, and prints the first bytes and a sum of each result: the sum of

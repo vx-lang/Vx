@@ -579,8 +579,8 @@ impl<'a> TypeChecker<'a> {
                             base_snapshots
                                 .entry(base.clone())
                                 .or_insert_with(|| self.borrow.snapshot_base(base.as_str()));
-                            if let Some(target) = &self.current_assignment_target {
-                                if self.borrow.has_borrowed(&base, target) {
+                            if let Some(target) = self.current_assignment_target.borrower() {
+                                if self.borrow.has_borrowed(&base, &target) {
                                     borrowed_before.insert(base.clone());
                                 }
                             }
@@ -771,7 +771,7 @@ impl<'a> TypeChecker<'a> {
         span: &Span,
     ) {
         let (result_is_mut, result_holds_ref) = result;
-        let target = self.current_assignment_target.clone();
+        let target = self.current_assignment_target.borrower();
         let mut deriving: std::collections::HashSet<String> = std::collections::HashSet::new();
         if summary.includes(0) {
             if let Some((base, _)) = Self::arg_reborrow_base(receiver) {
@@ -803,9 +803,7 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             if summary.holds(slot) {
-                if let Some(target) = &target {
-                    self.copy_borrows_through_tracked(&base, target, self.scopes.len());
-                }
+                self.copy_borrows_to_call_result(&base);
             }
         }
         for arg in args {
@@ -821,6 +819,15 @@ impl<'a> TypeChecker<'a> {
                     .retain_present(base.as_str(), prev, target.as_deref());
             }
         }
+    }
+
+    fn copy_borrows_to_call_result(&mut self, from: &str) {
+        if !self.current_assignment_target.collects_borrows() {
+            return;
+        }
+        let target = self.current_assignment_target.borrower();
+        let depth = self.target_borrow_depth(target.as_deref());
+        self.copy_borrows_through_to_tracked(from, target.as_deref(), depth);
     }
 
     /// After the argument loop, decide which reference-argument reborrows persist past the call
@@ -884,9 +891,7 @@ impl<'a> TypeChecker<'a> {
             // `m` holds, as it would after `let r = m`. After `keep(&x)`, it holds what `x`
             // holds.
             if holds(*i) {
-                if let Some(target) = self.current_assignment_target.clone() {
-                    self.copy_borrows_through_tracked(base, &target, self.scopes.len());
-                }
+                self.copy_borrows_to_call_result(base);
             }
         }
         // A raw pointer argument borrows nothing, but the result holds what the pointer holds.
@@ -898,27 +903,20 @@ impl<'a> TypeChecker<'a> {
                 "an extern's result must hold what each of its pointer arguments holds"
             );
             if holds(*i) {
-                if let Some(target) = self.current_assignment_target.clone() {
-                    self.copy_borrows_through_tracked(base, &target, self.scopes.len());
-                }
+                self.copy_borrows_to_call_result(base);
             }
         }
         // `let g = vid(f)` with `fn vid<T>(t : T) -> T`: when `f` is a reference or a closure
         // that holds one, `g` can be `f`, so it holds what `f` holds.
         for (i, base) in &plan.generic_args {
             if self.type_can_hold_reference(&arg_types[*i]) {
-                if let Some(target) = self.current_assignment_target.clone() {
-                    self.borrow
-                        .copy_borrows_through(base, &target, self.scopes.len());
-                }
+                self.copy_borrows_to_call_result(base);
             }
         }
         // `let w = wrap(s)` with `s` a `View { r : &x }`: `w` holds what `s` holds.
         for (i, var) in &plan.held_args {
             if holds(*i) {
-                if let Some(target) = self.current_assignment_target.clone() {
-                    self.copy_borrows_through_tracked(var, &target, self.scopes.len());
-                }
+                self.copy_borrows_to_call_result(var);
             }
         }
         // (b) Selective revert: a base keeps its borrow past the call iff at least one
@@ -943,12 +941,12 @@ impl<'a> TypeChecker<'a> {
             self.borrow.retain_present(
                 base.as_str(),
                 prev,
-                self.current_assignment_target.as_deref(),
+                self.current_assignment_target.borrower().as_deref(),
             );
             // A result that cannot hold a reference does not keep `base` alive.
             if !plan.ret_is_ref && !plan.borrowed_before.contains(base) {
-                if let Some(target) = &self.current_assignment_target {
-                    self.borrow.forget_borrower(base, target);
+                if let Some(target) = self.current_assignment_target.borrower() {
+                    self.borrow.forget_borrower(base, &target);
                 }
             }
         }
@@ -1345,7 +1343,7 @@ impl<'a> TypeChecker<'a> {
                     self.borrow.retain_present(
                         base,
                         snap.as_deref().unwrap_or(&[]),
-                        self.current_assignment_target.as_deref(),
+                        self.current_assignment_target.borrower().as_deref(),
                     );
                 }
                 if resolved_name == "print".into() && args.len() == 1 {
@@ -4218,7 +4216,7 @@ impl<'a> TypeChecker<'a> {
             let mut func_to_check = method_func.clone();
             let saved_edge = self.seam.lowering_edge.take();
             // The body's own `let`s overwrite it, and the caller's `let` still needs it.
-            let saved_target = self.current_assignment_target.take();
+            let saved_target = std::mem::take(&mut self.current_assignment_target);
             self.check_instance(generic_method, &mut func_to_check);
             self.current_assignment_target = saved_target;
             self.seam.lowering_edge = saved_edge;
@@ -4532,7 +4530,7 @@ impl<'a> TypeChecker<'a> {
                     // argument keeps the one it inherits.
                     let splat_ty = (is_bare_splat(arg) && matches!(receiver, Type::Simd(..)))
                         .then(|| receiver.clone());
-                    let before_arg = (self.current_assignment_target.is_some()
+                    let before_arg = (self.current_assignment_target.borrower().is_some()
                         && !self.speculating)
                         .then(|| (self.borrow.snapshot(), self.loop_log_mark()));
                     let ty = match reduce_init_ty.clone().filter(|_| i == 0).or(splat_ty) {
@@ -4549,7 +4547,7 @@ impl<'a> TypeChecker<'a> {
                         }
                     };
                     if let (Some((before, mark)), Some(target)) =
-                        (&before_arg, self.current_assignment_target.clone())
+                        (&before_arg, self.current_assignment_target.borrower())
                     {
                         if !self.type_can_hold_reference(&ty) {
                             self.forget_new_borrows_of_tracked(&target, before, mark);
@@ -4872,7 +4870,7 @@ impl<'a> TypeChecker<'a> {
                             self.borrow.retain_present(
                                 base.as_str(),
                                 prev,
-                                self.current_assignment_target.as_deref(),
+                                self.current_assignment_target.borrower().as_deref(),
                             );
                         }
                     }
@@ -4911,15 +4909,8 @@ impl<'a> TypeChecker<'a> {
                     // holds. After `let r = m.get_mut()` with `m : &mut S`, `r` holds every
                     // borrow `m` holds.
                     if returns_ref && summary.holds(0) && !self.speculating {
-                        if let (Some((receiver, _)), Some(target)) = (
-                            Self::arg_reborrow_base(obj),
-                            self.current_assignment_target.clone(),
-                        ) {
-                            self.copy_borrows_through_tracked(
-                                &receiver,
-                                &target,
-                                self.scopes.len(),
-                            );
+                        if let Some((receiver, _)) = Self::arg_reborrow_base(obj) {
+                            self.copy_borrows_to_call_result(&receiver);
                         }
                     }
                     if returns_ref && !self.speculating {

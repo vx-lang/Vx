@@ -17,7 +17,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential ninja-build cmake pkg-config git curl ca-certificates gnupg \
         libffi-dev zlib1g-dev libzstd-dev libedit-dev libxml2-dev \
-        lsb-release software-properties-common wget \
+        lsb-release software-properties-common wget patchelf \
     && rm -rf /var/lib/apt/lists/*
 
 # LLVM/MLIR ${LLVM_VERSION} from apt.llvm.org — Ubuntu's own repos lag the

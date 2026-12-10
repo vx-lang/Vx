@@ -1,7 +1,6 @@
----
-name: commit-and-pr-messages
-description: Write a commit message, a PR title or a PR description for Vx. Use before every commit, and before you open or edit a pull request.
----
+______________________________________________________________________
+
+## name: commit-and-pr-messages description: Write a commit message, a PR title or a PR description for Vx. Use before every commit, and before you open or edit a pull request.
 
 # Commit messages, PR titles and PR descriptions
 
