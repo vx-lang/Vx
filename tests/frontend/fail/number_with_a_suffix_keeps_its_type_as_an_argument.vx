@@ -10,11 +10,12 @@
 // variable gets. A number with no suffix still takes the type of the parameter.
 //
 // RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
-// CHECK: Error[E3003] at {{.*}}.vx:38:3: Type mismatch in argument 1 for function 'show'. Expected i8, got u64
-// CHECK-NEXT: Error[E3003] at {{.*}}.vx:39:3: Type mismatch in argument 1 for function 'show'. Expected i8, got u64
-// CHECK-NEXT: Error[E3003] at {{.*}}.vx:40:3: Type mismatch in argument 1 for function 'show'. Expected i8, got i64
-// CHECK-NEXT: Error[E3003] at {{.*}}.vx:41:5: Type mismatch in argument 1 for function 'Counter::add'. Expected i8, got u64
-// CHECK-NEXT: Semantic check failed on {{.*}}: 4 error(s) emitted
+// CHECK: Error[E3003] at {{.*}}.vx:39:3: Type mismatch in argument 1 for function 'show'. Expected i8, got u64
+// CHECK-NEXT: Error[E3003] at {{.*}}.vx:40:3: Type mismatch in argument 1 for function 'show'. Expected i8, got u64
+// CHECK-NEXT: Error[E3003] at {{.*}}.vx:41:3: Type mismatch in argument 1 for function 'show'. Expected i8, got i64
+// CHECK-NEXT: Error[E3003] at {{.*}}.vx:42:5: Type mismatch in argument 1 for function 'Counter::add'. Expected i8, got u64
+// CHECK-NEXT: Error[E3003] at {{.*}}.vx:44:3: Type mismatch in argument 1 for function 'show'. Expected i8, got u64
+// CHECK-NEXT: Semantic check failed on {{.*}}: 5 error(s) emitted
 
 fn show(x : i8) -> i32 {
   println!("{}", x);
@@ -39,6 +40,8 @@ fn main() -> i32 {
   show(300u64);
   show(-5i64);
   c.add(5u64);
+  let v : u64 = 5;
+  show(v);
   show(5);
   show(5i8);
   show(-5i8);
