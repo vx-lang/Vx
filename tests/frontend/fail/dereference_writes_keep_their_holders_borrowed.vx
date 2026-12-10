@@ -1,0 +1,154 @@
+//===- dereference_writes_keep_their_holders_borrowed.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc --emit-mlir %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// Writing a reference or ref-holding struct through `*dest`, `*out`, `*fr`, or `*(pair.other)`
+// must keep the borrowed vector alive for every underlying holder.
+
+import std::vec;
+
+struct Holder {
+  r : &i64,
+}
+
+struct Pair {
+  other : &mut Holder,
+}
+
+// Writing `*dest = Holder { r : v.get_ref(0) }` when `dest` may point to `first` or `second`
+// keeps `v` borrowed while `*first.r` is read.
+fn _deref_write_reaches_both_branch_holders(v : &mut Vec<i64>, fallback : &i64, switch : bool) -> void {
+  let mut first = Holder {
+    r : fallback
+  };
+  let mut second = Holder {
+    r : fallback
+  };
+  let mut dest = &mut first;
+  if switch {
+    dest = &mut second;
+  }
+  *dest = Holder {
+    r : v.get_ref(0)
+  };
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  let _saved = *first.r;
+}
+
+// Storing an existing `Holder` variable through `*dest = src` transfers `src`'s borrow of `v`
+// onto `h`.
+fn _deref_write_of_named_holder_keeps_borrow(v : &mut Vec<i64>, fallback : &i64) -> void {
+  let mut h = Holder {
+    r : fallback
+  };
+  let dest = &mut h;
+  let src = Holder {
+    r : v.get_ref(0)
+  };
+  *dest = src;
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  let _saved = *h.r;
+}
+
+// Writing a ref-holding struct into caller parameter `*out` inside a branch keeps `v` borrowed
+// after the branch ends.
+fn _deref_write_to_caller_param_in_branch(v : &mut Vec<i64>, out : &mut Holder, enter : bool) -> void {
+  if enter {
+    *out = Holder {
+      r : v.get_ref(0)
+    };
+  }
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+}
+
+// Storing a named `Holder` variable into caller parameter `*out` keeps `v` borrowed until
+// return.
+fn _deref_write_of_named_holder_to_caller_param(v : &mut Vec<i64>, out : &mut Holder) -> void {
+  let src = Holder {
+    r : v.get_ref(0)
+  };
+  *out = src;
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+}
+
+// Writing `v.get_ref(0)` through a field reference `fr = &mut h.r` inside a branch keeps `v`
+// borrowed for `h`.
+fn _deref_write_to_field_reference_in_branch(v : &mut Vec<i64>, fallback : &i64, enter : bool) -> void {
+  let mut h = Holder {
+    r : fallback
+  };
+  let fr = &mut h.r;
+  if enter {
+    *fr = v.get_ref(0);
+  }
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  let _saved = *h.r;
+}
+
+// Writing a named reference `r` through field reference `fr = &mut h.r` keeps `v` borrowed for
+// `h`.
+fn _deref_write_of_named_reference_to_field_reference(v : &mut Vec<i64>, fallback : &i64) -> void {
+  let mut h = Holder {
+    r : fallback
+  };
+  let fr = &mut h.r;
+  let r = v.get_ref(0);
+  *fr = r;
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  let _saved = *h.r;
+}
+
+// Writing through a mutable reference stored in a struct field `*(pair.other)` keeps `v`
+// borrowed for `second`.
+fn _deref_write_through_reference_field_in_branch(v : &mut Vec<i64>, fallback : &i64, enter : bool) -> void {
+  let mut second = Holder {
+    r : fallback
+  };
+  let pair = Pair {
+    other : &mut second
+  };
+  if enter {
+    *(pair.other) = Holder {
+      r : v.get_ref(0)
+    };
+  }
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  let _saved = *second.r;
+}
+
+// Writing `*dest` while an inner scalar shadows `h` keeps `v` borrowed for the outer `h` both
+// inside the block and until `*h.r` is read.
+fn _deref_write_reaches_shadowed_holder(v : &mut Vec<i64>, fallback : &i64, enter : bool) -> void {
+  let mut h = Holder {
+    r : fallback
+  };
+  let dest = &mut h;
+  if enter {
+    let mut h = 0i64;
+    *dest = Holder {
+      r : v.get_ref(0)
+    };
+    h = 1i64;
+    let _inner = h;
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+  }
+  let _outer = *h.r;
+}
+
+// CHECK: 8 error(s) emitted
+fn main() -> i32 {
+  return 0;
+}

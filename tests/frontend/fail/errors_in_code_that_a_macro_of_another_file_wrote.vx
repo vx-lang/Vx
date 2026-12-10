@@ -35,8 +35,8 @@ fn main() -> i32 {
   return 0;
 }
 
-// CHECK: Error[E8014] at {{.*}}errors_in_code_that_a_macro_of_another_file_wrote.vx:32:12: this struct literal builds a `Token`.
-// CHECK: Error[E8014] at {{.*}}errors_in_code_that_a_macro_of_another_file_wrote.vx:33:12: this struct literal builds a `Token`.
-// CHECK: Error[E8014] at {{.*}}errors_in_code_that_a_macro_of_another_file_wrote.vx:34:3: this struct literal builds a `Token`.
+// CHECK: Error[E8014] at {{.*}}errors_in_code_that_a_macro_of_another_file_wrote.vx:32:12: this struct literal builds a value of the type `Token`.
+// CHECK: Error[E8014] at {{.*}}errors_in_code_that_a_macro_of_another_file_wrote.vx:33:12: this struct literal builds a value of the type `Token`.
+// CHECK: Error[E8014] at {{.*}}errors_in_code_that_a_macro_of_another_file_wrote.vx:34:3: this struct literal builds a value of the type `Token`.
 // CHECK: Error[E3002] at {{.*}}errors_in_code_that_a_macro_of_another_file_wrote.vx:28:1: Type mismatch on return. Expected i32, got bool
 // CHECK: Error[E3002] at {{.*}}errors_in_code_that_a_macro_of_another_file_wrote.vx:22:9: Type mismatch on return. Expected i32, got bool

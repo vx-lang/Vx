@@ -261,6 +261,32 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// The value of the module `const` `name`, an integer or a `bool`, as a literal of its type.
+    /// Unlike in `const_int`, a local variable with the name does not hide the `const`.
+    pub(crate) fn module_const_literal(&self, name: &crate::symbol::Symbol) -> Option<Expr> {
+        let decl = self.env.consts.get(name).copied()?;
+        let Type::Scalar(elem) = &decl.ty else {
+            return None;
+        };
+        if !matches!(crate::registry::ConstTable::from_decl(decl), Ok(None)) {
+            return None;
+        }
+        match self.const_value(&Self::typed_const_expr(decl), &mut vec![name.clone()])? {
+            Value::Int(i) if elem.int_bits().is_some() && *elem != ElementType::Bool => {
+                Some(Expr::Number(NumberExpr {
+                    value: i.to_string().into(),
+                    ty: Some(elem.clone()),
+                    span: Span::default(),
+                    written: None,
+                }))
+            }
+            Value::Bool(b) if *elem == ElementType::Bool => Some(Expr::Identifier(
+                IdentifierExpr::new(b.to_string().into(), Span::default()),
+            )),
+            _ => None,
+        }
+    }
+
     /// Add to `env` the module `const`s `expr` names that `env` does not already hold.
     pub(crate) fn add_const_ints(
         &self,
@@ -971,7 +997,7 @@ impl<'a> TypeChecker<'a> {
             Expr::MemberAccess(MemberAccessExpr {
                 base: obj,
                 member,
-                struct_name: struct_name_field,
+                struct_ty: struct_ty_field,
                 span: ma_span,
             }) => {
                 let ma_span = *ma_span;
@@ -1113,7 +1139,7 @@ impl<'a> TypeChecker<'a> {
                                     }
                                 }
                             }
-                            *struct_name_field = Some(base_ty.to_string().into());
+                            *struct_ty_field = Some(base_ty.clone());
                             for (f_name, f_type) in &fields {
                                 if f_name == member {
                                     return f_type.substitute(&mapping);
@@ -1127,7 +1153,7 @@ impl<'a> TypeChecker<'a> {
                 }
 
                 if let Some(decl) = struct_decl_opt {
-                    *struct_name_field = Some(base_ty.to_string().into());
+                    *struct_ty_field = Some(base_ty.clone());
                     for (f_name, f_type) in &decl.fields {
                         if f_name == member {
                             return f_type.substitute(&mapping);
@@ -1574,7 +1600,9 @@ impl<'a> TypeChecker<'a> {
         };
         let (mut lo, mut hi) = (None::<i64>, None::<i64>);
         for c in &self.consteval.constraints {
-            let Expr::RelationalOp(r) = c else { continue };
+            let Expr::RelationalOp(r) = &**c else {
+                continue;
+            };
             let Expr::Identifier(l) = &*r.lhs else {
                 continue;
             };
@@ -1847,11 +1875,12 @@ impl<'a> TypeChecker<'a> {
                 );
                 self.checking_assign_lhs = lhs;
 
-                // `p[i]` on a `&mut f32` reads the buffer that `p` points into, as a pointer does.
-                // A `Ref` or a `Pinned` number has no index: the code generators cannot read one.
-                let number_by_reference = match &obj_ty {
-                    Type::Borrow { inner, .. } => matches!(**inner, Type::Scalar(_)),
-                    _ => false,
+                // A reference to a number points to one number, so `r[1]` for `r : &f32` gets E3004.
+                let reference_to_a_number = match &obj_ty {
+                    Type::Borrow { inner, .. } if matches!(**inner, Type::Scalar(_)) => {
+                        Some(obj_ty.clone())
+                    }
+                    _ => None,
                 };
                 // Look through a Pinned/Ref device wrapper to the underlying tensor so that
                 // indexing a transferred tensor follows the same rule as a local one.
@@ -2020,10 +2049,6 @@ impl<'a> TypeChecker<'a> {
                         return t;
                     }
                     elem
-                } else if let (Type::Scalar(el_ty), true) = (&base, number_by_reference) {
-                    // Only a reference to a number has an index. Any other number, such as
-                    // `x[0]` for an `f32 x` or `q[0][0][0]` for a 2-D `q`, gets E3004 below.
-                    Type::Scalar(el_ty.clone())
                 } else if base == Type::Unknown {
                     // Already-reported failure upstream; stay quiet (#294).
                     Type::Unknown
@@ -2035,9 +2060,17 @@ impl<'a> TypeChecker<'a> {
                     // worse than an error, because it is discovered by the numbers being
                     // wrong somewhere else entirely.
                     if !self.speculating {
+                        let message = match reference_to_a_number {
+                            Some(r) => format!(
+                                "Cannot index a value of type {r}: a reference to a number points \
+                                 to one number only. To read a buffer, use a Vec, a tensor or a \
+                                 raw pointer in unsafe code"
+                            ),
+                            None => format!("Cannot index a value of type {}", base),
+                        };
                         self.errors.error_with_code(
                             crate::diagnostic::DiagnosticCode::E3004,
-                            format!("Cannot index a value of type {}", base),
+                            message,
                             Some(crate::diagnostic::SourceSpan::from_ast_span(&ix_span)),
                         );
                     }
@@ -2051,8 +2084,12 @@ impl<'a> TypeChecker<'a> {
     /// `holder` gets a copy of the `&mut` in `from`, as in `let b = a` or `H { r : a }`. That
     /// reborrows `*from`, so `from` cannot be used while `holder` is.
     pub(crate) fn reborrow_mut_variable(&mut self, from: &str, holder: &str) {
+        self.reborrow_mut_variable_to(from, Some(holder));
+    }
+
+    pub(crate) fn reborrow_mut_variable_to(&mut self, from: &str, holder: Option<&str>) {
         if self.speculating
-            || from == holder
+            || holder == Some(from)
             || !matches!(
                 self.lookup(from),
                 Some((Type::Borrow { is_mut: true, .. }, _))
@@ -2065,9 +2102,24 @@ impl<'a> TypeChecker<'a> {
             BorrowRecord {
                 carried_from: None,
                 is_mut: true,
-                scope_depth: self.scopes.len(),
-                borrower_name: Some(holder.to_string()),
+                scope_depth: self.target_borrow_depth(holder),
+                borrower_name: holder.map(str::to_string),
                 path: Vec::new(),
+            },
+        );
+    }
+
+    fn record_result_borrow(&mut self, base: &str, path: Vec<String>, is_mut: bool) {
+        let borrower = self.current_assignment_target.borrower();
+        let depth = self.target_borrow_depth(borrower.as_deref());
+        self.borrow.record(
+            base,
+            BorrowRecord {
+                carried_from: None,
+                is_mut,
+                scope_depth: depth,
+                borrower_name: borrower.map(|name| name.to_string()),
+                path,
             },
         );
     }
@@ -2085,6 +2137,11 @@ impl<'a> TypeChecker<'a> {
                     && self.check_expr_type_probe(inner).placement().is_some();
                 if *is_mut && !self.speculating {
                     self.index_through_index_mut(inner);
+                    if let Expr::Identifier(v) = &**inner {
+                        if let Some(target) = self.borrow.store_target_vars.get_mut(&v.name) {
+                            target.field_holders = None;
+                        }
+                    }
                 }
                 if *is_mut {
                     self.record_change(inner);
@@ -2165,28 +2222,10 @@ impl<'a> TypeChecker<'a> {
                             for (owner, owner_path, owner_mut) in
                                 self.borrow.borrowed_by_with_mutability(&name)
                             {
-                                self.borrow.record(
-                                    &owner,
-                                    BorrowRecord {
-                                        carried_from: None,
-                                        is_mut: *is_mut && owner_mut,
-                                        scope_depth: self.scopes.len(),
-                                        borrower_name: self.current_assignment_target.clone(),
-                                        path: owner_path,
-                                    },
-                                );
+                                self.record_result_borrow(&owner, owner_path, *is_mut && owner_mut);
                             }
                         }
-                        self.borrow.record(
-                            &name,
-                            BorrowRecord {
-                                carried_from: None,
-                                is_mut: *is_mut,
-                                scope_depth: self.scopes.len(),
-                                borrower_name: self.current_assignment_target.clone(),
-                                path,
-                            },
-                        );
+                        self.record_result_borrow(&name, path, *is_mut);
                         // Whoever holds a mutable borrow can write through it, and the
                         // evaluator does not follow that. The variable stops having a
                         // compile-time value rather than keeping the one it had.
@@ -2347,17 +2386,12 @@ impl<'a> TypeChecker<'a> {
     /// pointer has no borrows to track.
     pub(crate) fn reborrow_base_and_path(&self, e: &Expr) -> Option<(String, Vec<String>)> {
         match e {
-            Expr::Dereference(d) => match &*d.expr {
-                Expr::Identifier(id)
-                    if matches!(
-                        self.lookup(id.name.as_ref()).map(|(t, _)| t),
-                        Some(Type::Borrow { .. })
-                    ) =>
-                {
-                    Some((id.name.to_string(), Vec::new()))
-                }
-                _ => None,
-            },
+            Expr::Dereference(d)
+                if matches!(self.check_expr_type_probe(&d.expr), Type::Borrow { .. }) =>
+            {
+                Self::extract_base_and_path(&d.expr)
+                    .or_else(|| self.reborrow_base_and_path(&d.expr))
+            }
             Expr::MemberAccess(m) => {
                 let (root, mut path) = self.reborrow_base_and_path(&m.base)?;
                 path.push(m.member.to_string());
@@ -3256,16 +3290,7 @@ impl<'a> TypeChecker<'a> {
             self.drop_access_error_for(base, span);
         }
         if persist {
-            self.borrow.record(
-                base,
-                BorrowRecord {
-                    carried_from: None,
-                    is_mut: record_is_mut,
-                    scope_depth: self.scopes.len(),
-                    borrower_name: self.current_assignment_target.clone(),
-                    path,
-                },
-            );
+            self.record_result_borrow(base, path, record_is_mut);
         }
     }
 

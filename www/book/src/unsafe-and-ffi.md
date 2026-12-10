@@ -100,6 +100,12 @@ fn main() -> i32 {
 - `initialized(p, n)`: each of the first `n` elements at `p` holds a value.
 - `!overlaps(p, q, n)`: the first `n` elements at `p` and at `q` share no byte.
 
+For a `*mut` pointer, `valid(p, n)` also says that the program can write the memory. A string
+literal is in read-only memory, so it does not prove this clause, also after a cast to `*mut`. A
+`valid` clause about a `*const` pointer does not say that the memory is writable, because a string
+literal can be its argument. A pointer made from `&x` does not prove it either: only `&mut x` gives
+the right to write `x`.
+
 At a call in safe code, the compiler proves each clause from what it knows there: the clauses
 of the caller, a pointer made from `&x` for a local variable `x`, and the pointer functions
 `offset`, `add` and `sub`. A write `p[k] = x` or `*p = x` in `unsafe` code gives that one element
@@ -112,6 +118,12 @@ the body ends the facts at the start of the body, because an earlier pass can ru
 `unsafe` code needs no proof: its author keeps the promise. A safe function with a pointer
 clause cannot be a function value yet, because a call through the value would not prove the
 clause.
+
+A pointer to `i8` converts to a pointer to any type with no cast. But `n` bytes are not `n`
+values of a wider type. So after `let f : *mut f32 = raw;` for `raw : *mut i8`, the compiler
+knows nothing about `f`. The same is true for an assignment, an argument or a `return` that
+changes the element type. A change between integers of the same width, such as `i8` and `u8`,
+keeps what the compiler knows.
 
 `ensures !frees(p)` says that a call frees no memory that it reaches through `p`. Then a call
 keeps the facts about the memory of its argument, and the compiler checks the body against the
@@ -360,7 +372,8 @@ the list:
 - an operation with an `overflow` or a `fastmath` flag, because the flag can make the result
   poison
 - integer division, remainder and shifts, because a zero divisor or a large shift gives undefined
-  behavior
+  behavior. The Vx operators `<<` and `>>` take the shift amount modulo the bit width, but the
+  `arith` shifts do not.
 - each operation of another dialect, such as `llvm.load`
 
 Any other block must be in an `unsafe` block. If it is not, the error E8016 names the first

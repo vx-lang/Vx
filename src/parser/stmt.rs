@@ -600,7 +600,7 @@ impl<'a> Parser<'a> {
                             span,
                         })),
                         member: format!("_{i}").into(),
-                        struct_name: None,
+                        struct_ty: None,
                         span,
                     });
                     self.lower_tuple_pattern(elem, None, element, span, start, out)?;
@@ -662,7 +662,7 @@ impl<'a> Parser<'a> {
                     span,
                 })),
                 member: format!("_{i}").into(),
-                struct_name: None,
+                struct_ty: None,
                 span,
             });
             if Self::is_tuple_literal(&place) {

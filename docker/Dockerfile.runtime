@@ -1,29 +1,26 @@
-# docker/Dockerfile.runtime — vx: vx-build with the compiler baked in.
+# docker/Dockerfile.runtime — vx: an image with the Vx toolchain installed.
 #
-# Multi-stage. Stage 1 reuses vx-build:llvm22, copies source in, builds vxc,
-# and proves it can run a real .vx program before the image is considered
-# valid.
-# Stage 2 is the runtime layer: vxc shells out to `clang`,
-# `mlir-translate` and `z3` at run time, so this can't be a scratch/
-# distroless single-binary copy — LLVM 22 has to be present.
+# Stage 1 builds the toolchain with scripts/release/package.sh, the script that makes the release
+# tarballs. Stage 2 copies only that toolchain, not the source tree or target/.
+# vxc runs clang, mlir-translate and opt at run time, so stage 2 also needs LLVM 22.
 #
 # Build vx-build:llvm22 first:
 #   docker build -f docker/Dockerfile.build --build-arg LLVM_VERSION=22 -t vx-build:llvm22 .
 # Then:
-#   docker build -f docker/Dockerfile.runtime -t vx:llvm22 .
+#   docker build -f docker/Dockerfile.runtime --build-arg VX_VERSION=v0.0.6 -t vx:v0.0.6 .
 
 # ---- Stage 1: build ----
 FROM vx-build:llvm22 AS builder
+
+ARG VX_VERSION=dev
 
 COPY . /workspace
 WORKDIR /workspace
 
 RUN --mount=type=cache,target=/opt/cargo/registry \
-    ./setup.sh && . ./config.local \
-    && cargo build --release \
-    && cargo build --release -p vx_std_core \
-    && . ./config.local \
-    && ./target/release/vxc examples/docker_smoke.vx | grep -qx 24
+    ./setup.sh \
+    && ./scripts/release/package.sh "${VX_VERSION}" \
+    && mv dist/vx-"${VX_VERSION}"-x86_64-unknown-linux-gnu /opt/vx
 
 # ---- Stage 2: runtime ----
 FROM ubuntu:24.04 AS runtime
@@ -32,7 +29,7 @@ ARG LLVM_VERSION=22
 ARG Z3_VERSION=4.8.12-3.1build1
 
 ENV DEBIAN_FRONTEND=noninteractive \
-    PATH=/usr/lib/llvm-${LLVM_VERSION}/bin:$PATH
+    PATH=/opt/vx/bin:/usr/lib/llvm-${LLVM_VERSION}/bin:$PATH
 
 # vxc's runtime dependencies: clang; LLVM's opt, llc and llvm-config;
 # MLIR's mlir-translate and runner-utils; and z3.
@@ -47,10 +44,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/* /tmp/llvm.sh \
     && z3 --version
 
+COPY --from=builder /opt/vx /opt/vx
+
+# The toolchain has no LLVM of its own. This file tells its wrapper scripts where LLVM is,
+# as the installer does on a user's machine.
+RUN printf 'VX_LLVM_BIN="/usr/lib/llvm-%s/bin"\n' "${LLVM_VERSION}" > /opt/vx/etc/llvm-env.sh
+
+# Run a program from outside the toolchain folder. A file missing from the toolchain fails here,
+# so the workflow does not publish a broken image.
+WORKDIR /tmp/smoke
+RUN vxc --run /opt/vx/examples/docker_smoke.vx | grep -qx 24 \
+    && printf 'import std::vec;\n\nfn main() -> i32 {\n    return 0;\n}\n' > uses_std.vx \
+    && vxc --parse-only uses_std.vx > /dev/null \
+    && rm -rf /tmp/smoke
+
 WORKDIR /workspace
-
-COPY --from=builder /workspace /workspace
-
-ENV PATH=/workspace/target/release:$PATH
 
 ENTRYPOINT ["vxc"]

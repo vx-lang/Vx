@@ -36,3 +36,18 @@ impl Schedule {
         self == Schedule::Sequential
     }
 }
+
+/// The stack size of each thread that runs a compile: the thread that `vxc` starts in `main`, each
+/// worker of `-j`, and each worker of rayon's global pool in `vxc`. The compiler walks the syntax
+/// tree with functions that call themselves for each level, so a deep program needs a deep stack.
+pub const COMPILER_STACK_SIZE: usize = 256 * 1024 * 1024;
+
+/// A rayon pool of `threads` workers, each with a stack of [`COMPILER_STACK_SIZE`].
+pub fn compiler_thread_pool(
+    threads: usize,
+) -> Result<rayon::ThreadPool, rayon::ThreadPoolBuildError> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .stack_size(COMPILER_STACK_SIZE)
+        .build()
+}
