@@ -82,6 +82,10 @@ impl Clone for Delta {
   }
 }
 
+// The most cuts that one check makes. Each cut adds two rows that stay until the check ends, and
+// each pivot after it can change them, so many cuts make each step slow. A branch adds no row.
+const MAX_CUTS : i64 = 4i64;
+
 // What `explore` found at a node of the search.
 const FOUND_SAT : i32 = 0;
 const FOUND_LEAF : i32 = 1;
@@ -347,6 +351,8 @@ struct Simplex {
   pivots : i64,
   branches : i64,
   cuts : i64,
+  // The number of cuts before the current check.
+  cuts_before : i64,
   use_cuts : bool,
   use_row_splits : bool,
   // Whether `check` searches for integer values. Without it, values over the rationals answer
@@ -412,6 +418,7 @@ impl Simplex {
       pivots : 0i64,
       branches : 0i64,
       cuts : 0i64,
+      cuts_before : 0i64,
       use_cuts : true,
       use_row_splits : true,
       use_integers : true,
@@ -683,6 +690,7 @@ impl Simplex {
     self.leaf_upper.clear();
     self.leaf_weight.clear();
     self.caller_vars = self.num_vars();
+    self.cuts_before = self.cuts;
     self.eq_valid = false;
     let answer = self.search();
     self.remove_added_rows();
@@ -1000,7 +1008,7 @@ impl Simplex {
       self.branches += 1i64;
       return FOUND_SPLIT;
     }
-    if may_cut && self.use_cuts && self.make_cut(n, x) {
+    if may_cut && self.use_cuts && self.cuts - self.cuts_before < MAX_CUTS && self.make_cut(n, x) {
       self.cuts += 1i64;
       return FOUND_SPLIT;
     }

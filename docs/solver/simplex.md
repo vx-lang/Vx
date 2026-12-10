@@ -396,6 +396,11 @@ itself. So a wrong cut costs steps, but it cannot give a wrong answer.
 After a cut, the next split on the same path is a branch, so cuts alone cannot go on forever. A
 cut needs a row for its bound. `check` adds these rows, and removes them before it returns.
 
+A check makes at most 4 cuts, and then it only branches. Each cut adds two rows, which stay until
+the check ends, and each pivot can change them. On the query of `compress_11` of `vx_pqc`, a search
+with no limit made 645 cuts and took 8 times as long. A search with no cuts stopped at its step
+limit before it found the counterexample of a Montgomery reduction test.
+
 ### Splits from rows
 
 Before a cut or a branch, the search looks at what the rows show. It finds three kinds of split,
