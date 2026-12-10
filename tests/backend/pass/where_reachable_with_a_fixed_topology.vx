@@ -1,0 +1,51 @@
+//===- where_reachable_with_a_fixed_topology.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `where Reachable<A, B>` clause can name a fixed topology on either side, and it can write
+// a topology parameter bare (`D`) or with the prefix (`Topology::D`). Every call here has a
+// transfer path, so the program compiles and runs. The second RUN line checks the clauses in
+// a parallel compile (`-j 2`), which builds the cost graph before it checks the declarations.
+//
+// RUN: env CUDA_VISIBLE_DEVICES= vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: env CUDA_VISIBLE_DEVICES= vxc %s -j 2 2>&1 | FileCheck %s --implicit-check-not=Error
+//===----------------------------------------------------------------------===//
+
+Topology Acme {
+  memory: Memory::AcmeSRAM,
+  visible: [Memory::AcmeSRAM, Memory::CPU_DRAM],
+  transfer Memory::CPU_DRAM -> Memory::AcmeSRAM : 40 sync,
+}
+
+fn to_host<D : Topology>() on Topology::D -> i32 where Reachable<D, Topology::CPU> {
+  return 1;
+}
+
+fn from_host<D : Topology>() on Topology::D -> i32 where Reachable<Topology::CPU, D> {
+  return 2;
+}
+
+fn host_to_acme() -> i32 where Reachable<Topology::CPU, Topology::Acme> {
+  return 3;
+}
+
+// The parameter is written with the prefix: `Topology::D` means the parameter `D`.
+fn to_host_with_prefix<D : Topology>() on Topology::D -> i32 where Reachable<Topology::D, Topology::CPU> {
+  return 4;
+}
+
+fn main() -> i32 {
+  let a = to_host();
+  let b = spawn on(Topology::GPU) {
+    to_host()
+  };
+  let c = spawn on(Topology::Acme) {
+    from_host()
+  };
+  // CHECK: {{^}}results 1 1 2 3 4{{$}}
+  println!("results {} {} {} {} {}", a, b, c, host_to_acme(), to_host_with_prefix());
+  return 0;
+}
