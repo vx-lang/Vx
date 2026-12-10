@@ -1053,6 +1053,11 @@ impl Solver {
     return self.propagations;
   }
 
+  /// The number of learned clauses that the solver keeps now.
+  pub fn num_learned(self : &Solver) -> i32 {
+    return self.learnts.len();
+  }
+
   /// How many times the solver removed learned clauses.
   pub fn num_reductions(self : &Solver) -> i64 {
     return self.reductions;
@@ -2417,19 +2422,31 @@ impl Solver {
         candidates += 1;
       }
     }
-    // The lowest LBD to delete, so that at most half of the candidates go.
+    // The clauses of the highest LBDs go, while they make at most half of the candidates. When
+    // the clauses of one LBD make more than half, so that none would go, the oldest of them go,
+    // half of the candidates.
     let mut threshold = MAX_LBD + 1;
     let mut deleting = 0;
     while threshold - 1 > KEEP_LBD && deleting + counts.get(threshold - 1) <= candidates / 2 {
       threshold -= 1;
       deleting += counts.get(threshold);
     }
+    let mut more = 0;
+    if deleting == 0 && threshold - 1 > KEEP_LBD {
+      more = candidates / 2;
+    }
     let mut kept = Vec<i32>::new();
     for i in 0..self.learnts.len() {
       let c = self.learnts.get(i);
       let flags = self.arena.get(c + 1);
       let unused = (flags & (HYPER | USED)) == HYPER;
-      if (unused || self.capped_lbd(c) >= threshold) && !self.locked(c) {
+      let lbd = self.capped_lbd(c);
+      let mut delete = unused || lbd >= threshold;
+      if !delete && more > 0 && lbd == threshold - 1 && !self.locked(c) {
+        delete = true;
+        more -= 1;
+      }
+      if delete && !self.locked(c) {
         self.arena.set(c + 1, flags | DELETED);
         self.wasted += HEADER + self.arena.get(c);
       } else {
