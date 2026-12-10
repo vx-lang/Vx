@@ -233,17 +233,19 @@ list of literals from the root to a leaf, so each assignment makes the literals 
 true. A node takes the variable whose two values force the most literals, as a *lookahead* solver
 measures it. Then each task takes a cube, and solves the problem with the literals of the cube as
 clauses of one literal. The problem has a solution when one cube has one, and no solution when no
-cube has one (`book_sat_solve_in_cubes.vx`):
+cube has one. One more task solves the whole problem, so a problem that one solver solves fast
+stays fast (`book_sat_solve_in_cubes.vx`):
 
 ```rust
 {{#include ../../../tests/backend/pass/book_sat_solve_in_cubes.vx:program}}
 ```
 
-It prints `unsat: 8 cubes, 8 with no solution`.
+It prints `unsat: 8 cubes`.
 
 The tasks read the clauses that `add_clause` kept, so call `keep_input_clauses` before the first
-`add_clause`. When a cube has a solution, the other tasks stop. So the solution can depend on the
-order in which the tasks run, but the answer does not. `CubeSolver` writes no proof.
+`add_clause`. When a cube has a solution, when each cube has none, or when the task of the whole
+problem has the answer, the other tasks stop. So the solution can depend on the order in which the
+tasks run, but the answer does not. `CubeSolver` writes no proof.
 
 ## Reading DIMACS files
 

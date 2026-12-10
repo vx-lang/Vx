@@ -16,10 +16,16 @@
 // - cover: for 100 random formulas, each of the 1024 assignments makes the literals of exactly
 //   one cube true, and a tree of 3 levels gives at most 8 cubes.
 // - random: for 200 random formulas, `CubeSolver::solve` on 1 or 4 tasks gives the answer of a
-//   check of all 1024 assignments. Each model makes each clause true. On 1 task, the jobs run in
-//   order, and the search of each small cube ends in its first slice of steps. So the count of
-//   cubes with no solution must match the check of all assignments.
-// - pigeons: 5 pigeons in 4 holes, with at most one pigeon in each hole, have no solution.
+//   check of all 1024 assignments. Each model makes each clause true.
+// - one_task: on 1 task, the jobs run in order. The whole problem is the first job, and its
+//   answer stops each cube before its solver starts.
+// - four_tasks: on 4 tasks, the solver of each cube found a solution, found none, or stopped. The
+//   check of all assignments agrees with the counts of the cubes with a solution and without.
+// - pigeons: 5 pigeons in 4 holes, with at most one pigeon in each hole, have no solution. Each
+//   of the 8 cubes has no solution or stopped.
+// - long_pigeons: 9 pigeons in 8 holes. The solvers make more than 20000 conflicts in all, so
+//   they search for more than one slice of steps. Between the slices, each solver reads whether
+//   another one had the answer.
 // - contradiction: x1 and not x1. Unit propagation finds a false clause before any split, so the
 //   only cube is the empty one. The solver keeps the clause after the contradiction too.
 // - reset: a solver gets the clauses that another one kept after its `reset`, and no earlier ones.
@@ -27,8 +33,10 @@
 // EXPECT: star: cubes=2 first=1 last=-1;
 // EXPECT: cover: formulas=100 covered_once=100 at_most_8=100;
 // EXPECT: random: formulas=200 sat=114 agree=200 bad_models=0;
-// EXPECT: one_task: formulas=100 unsat_cubes_agree=100;
-// EXPECT: pigeons: unsat cubes=8 unsat_cubes=8;
+// EXPECT: one_task: formulas=100 only_whole=100;
+// EXPECT: four_tasks: formulas=100 counts_agree=100;
+// EXPECT: pigeons: unsat cubes=8 unsat_or_stopped=8;
+// EXPECT: long_pigeons: unsat cubes=4 unsat_or_stopped=4 many_steps=true;
 // EXPECT: contradiction: unsat cubes=1 kept=3;
 // EXPECT: reset: sat clauses=1;
 import std::algo::sat;
@@ -232,7 +240,8 @@ fn main() -> i32 {
   let mut sat = 0;
   let mut agree = 0;
   let mut bad_models = 0;
-  let mut unsat_cubes_agree = 0;
+  let mut only_whole = 0;
+  let mut counts_agree = 0;
   for k in 0..200 {
     let f = random_formula(&mut state, 35 + k % 20);
     let mut expected = false;
@@ -270,7 +279,14 @@ fn main() -> i32 {
       },
       Answer::Unknown => {}
     }
+    let sat_cubes = cs.num_sat_cubes();
+    let unsat_cubes = cs.num_unsat_cubes();
+    let counted = sat_cubes + unsat_cubes + cs.num_stopped_cubes();
     if task_count == 1i64 {
+      if cs.num_stopped_cubes() == cs.num_cubes() {
+        only_whole += 1;
+      }
+    } else {
       let mut u = f.solver();
       let cubes = u.split_cubes(2);
       let mut without = 0;
@@ -285,13 +301,14 @@ fn main() -> i32 {
           without += 1;
         }
       }
-      if without == cs.num_unsat_cubes() {
-        unsat_cubes_agree += 1;
+      if counted == cs.num_cubes() && unsat_cubes <= without && sat_cubes <= cubes.len() - without {
+        counts_agree += 1;
       }
     }
   }
   println!("random: formulas=200 sat={} agree={} bad_models={};", sat, agree, bad_models);
-  println!("one_task: formulas=100 unsat_cubes_agree={};", unsat_cubes_agree);
+  println!("one_task: formulas=100 only_whole={};", only_whole);
+  println!("four_tasks: formulas=100 counts_agree={};", counts_agree);
 
   let mut p = pigeons(4).solver();
   let mut cs = CubeSolver::new();
@@ -304,7 +321,19 @@ fn main() -> i32 {
       print!("pigeons: not unsat");
     }
   }
-  println!(" cubes={} unsat_cubes={};", cs.num_cubes(), cs.num_unsat_cubes());
+  println!(" cubes={} unsat_or_stopped={};", cs.num_cubes(), cs.num_unsat_cubes() + cs.num_stopped_cubes());
+
+  let mut lp = pigeons(8).solver();
+  let mut cl = CubeSolver::new();
+  match cl.solve(&mut lp, 2, 4i64) {
+    Answer::Unsat => {
+      print!("long_pigeons: unsat");
+    },
+    _ => {
+      print!("long_pigeons: not unsat");
+    }
+  }
+  println!(" cubes={} unsat_or_stopped={} many_steps={};", cl.num_cubes(), cl.num_unsat_cubes() + cl.num_stopped_cubes(), cl.num_conflicts() > 20000i64);
 
   let mut r = Solver::new();
   r.keep_input_clauses();

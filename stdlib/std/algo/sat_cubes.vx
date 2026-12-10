@@ -22,7 +22,7 @@ import std::vec;
 
 /// The number of steps that a task searches before it checks whether another task found a
 /// solution.
-const SLICE_STEPS : i64 = 1000000i64;
+const SLICE_STEPS : i64 = 100000i64;
 
 // What the solver of one cube found.
 const CUBE_SAT : i32 = 10;
@@ -38,7 +38,9 @@ struct CubeSolver {
   // After `Sat`, the value of each variable: variable `v` is at `v - 1`.
   values : Vec<bool>,
   cubes : i32,
+  sat_cubes : i32,
   unsat_cubes : i32,
+  stopped_cubes : i32,
   conflicts : i64,
 }
 
@@ -53,16 +55,16 @@ struct CubeOutcome {
 impl CubeSolver {
   pub fn new() -> CubeSolver {
     return CubeSolver {
-      values: Vec<bool>::new(), cubes: 0, unsat_cubes: 0, conflicts: 0i64
+      values: Vec<bool>::new(), cubes: 0, sat_cubes: 0, unsat_cubes: 0, stopped_cubes: 0, conflicts: 0i64
     };
   }
 
   /// Solves the clauses of `problem` with the cubes of `problem.split_cubes(depth)`, on at most
   /// `task_count` tasks. The first task solves the whole problem. `problem` must keep its clauses
-  /// (`Solver::keep_input_clauses`). When a cube has a solution, or the whole problem has an
-  /// answer, the other solvers stop. So the solution can depend on the order in which the tasks
-  /// run, but the answer does not. The answer is `Unknown` only when the `tasks` block around the
-  /// call is cancelled.
+  /// (`Solver::keep_input_clauses`). When a cube has a solution, when each cube has none, or when
+  /// the whole problem has an answer, the other solvers stop. So the solution can depend on the
+  /// order in which the tasks run, but the answer does not. The answer is `Unknown` only when the
+  /// `tasks` block around the call is cancelled.
   pub fn solve(self : &mut CubeSolver, problem : &mut Solver, depth : i32, task_count : i64) -> Answer {
     let cubes = problem.split_cubes(depth);
     // Job 0 has no literals: it is the whole problem.
@@ -77,12 +79,15 @@ impl CubeSolver {
     }
     let shared : &Solver = problem;
     let done = AtomicBool::new(false);
+    let unsat_left = AtomicI64::new(i64::from(cubes.len()));
     let result : Result<Vec<CubeOutcome>, RunJobsError> = run_jobs(&jobs, task_count, | job : &Vec<i32> | -> CubeOutcome {
-      solve_cube(shared, job, &done)
+      solve_cube(shared, job, &done, &unsat_left)
     });
     self.values.clear();
     self.cubes = cubes.len();
+    self.sat_cubes = 0;
     self.unsat_cubes = 0;
+    self.stopped_cubes = 0;
     self.conflicts = 0i64;
     let mut sat = NO_CUBE;
     let mut whole_unsat = false;
@@ -94,8 +99,14 @@ impl CubeSolver {
           if o.code == CUBE_UNSAT && i == 0 {
             whole_unsat = true;
           }
+          if o.code == CUBE_SAT && i > 0 {
+            self.sat_cubes += 1;
+          }
           if o.code == CUBE_UNSAT && i > 0 {
             self.unsat_cubes += 1;
+          }
+          if o.code == CUBE_STOPPED && i > 0 {
+            self.stopped_cubes += 1;
           }
           if o.code == CUBE_SAT && sat == NO_CUBE {
             sat = i;
@@ -131,10 +142,21 @@ impl CubeSolver {
     return self.cubes;
   }
 
+  /// The number of cubes of the last `solve` whose solvers found a solution.
+  pub fn num_sat_cubes(self : &CubeSolver) -> i32 {
+    return self.sat_cubes;
+  }
+
   /// The number of cubes of the last `solve` that have no solution. It does not count the cubes
   /// whose solvers stopped.
   pub fn num_unsat_cubes(self : &CubeSolver) -> i32 {
     return self.unsat_cubes;
+  }
+
+  /// The number of cubes of the last `solve` whose solvers stopped, or did not start, because
+  /// another solver had the answer first.
+  pub fn num_stopped_cubes(self : &CubeSolver) -> i32 {
+    return self.stopped_cubes;
   }
 
   /// The conflicts of the solvers of all cubes of the last `solve`.
@@ -144,8 +166,15 @@ impl CubeSolver {
 }
 
 // Solves `problem` with the literals of `cube` as unit clauses. Stops early when `done` is set.
-// Sets `done` when it finds a solution, or when `cube` is empty and the problem has none.
-fn solve_cube(problem : &Solver, cube : &Vec<i32>, done : &AtomicBool) -> CubeOutcome {
+// Sets `done` when it finds a solution, when `cube` is empty and the problem has none, or when it
+// finds that the last of the `unsat_left` cubes has none.
+fn solve_cube(problem : &Solver, cube : &Vec<i32>, done : &AtomicBool, unsat_left : &AtomicI64) -> CubeOutcome {
+  let mut values = Vec<bool>::new();
+  if done.load(AtomicOrdering::Relaxed) {
+    return CubeOutcome {
+      code: CUBE_STOPPED, values: values, conflicts: 0i64
+    };
+  }
   let mut s = Solver::new();
   while s.num_vars() < problem.num_vars() {
     let _v = s.new_var();
@@ -158,7 +187,6 @@ fn solve_cube(problem : &Solver, cube : &Vec<i32>, done : &AtomicBool) -> CubeOu
   }
   s.set_step_limit(SLICE_STEPS);
   s.start_search();
-  let mut values = Vec<bool>::new();
   loop {
     match s.search() {
       Stop::Full => {
@@ -173,7 +201,7 @@ fn solve_cube(problem : &Solver, cube : &Vec<i32>, done : &AtomicBool) -> CubeOu
       },
       Stop::Partial => {},
       Stop::Unsat => {
-        if cube.len() == 0 {
+        if cube.len() == 0 || unsat_left.fetch_sub(1i64, AtomicOrdering::Relaxed) == 1i64 {
           done.store(true, AtomicOrdering::Relaxed);
         }
         return CubeOutcome {

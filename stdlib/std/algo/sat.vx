@@ -41,7 +41,8 @@ enum Stop {
   Partial,
   // No values make each clause hold.
   Unsat,
-  // The search reached its step limit.
+  // The search reached its step limit. The values stay, and the next `Solver::search` goes on
+  // from them.
   Unknown,
 }
 
@@ -707,7 +708,8 @@ impl Solver {
     self.num_forced_both_ways = 0i64;
   }
 
-  /// The most steps that one `solve` may take before it answers `Unknown`, or -1 for no limit.
+  /// The most steps that one `solve` or `search` may take before it answers `Unknown`, or -1 for
+  /// no limit.
   /// A step is a propagated literal or a conflict, so the answer does not depend on the machine.
   pub fn set_step_limit(self : &mut Solver, limit : i64) -> void {
     self.step_limit = limit;
@@ -886,7 +888,8 @@ impl Solver {
 
   /// Goes on with the search of `start_search`, as `solve` searches. It stops when a variable of
   /// `watch_value` got a value and no clause is false, when each variable has a value, or with an
-  /// answer. The step limit counts from this call.
+  /// answer. The step limit counts from this call. At the limit, it keeps the values, so the next
+  /// call goes on with the same search.
   pub fn search(self : &mut Solver) -> Stop {
     return self.run(true);
   }
@@ -925,7 +928,9 @@ impl Solver {
       }
       let taken = self.conflicts + self.propagations - first_step;
       if self.step_limit >= 0i64 && taken > self.step_limit {
-        self.cancel_until(0);
+        if !stop_partial {
+          self.cancel_until(0);
+        }
         return Stop::Unknown;
       }
       if stop_partial && self.theory_values != self.stopped_at {

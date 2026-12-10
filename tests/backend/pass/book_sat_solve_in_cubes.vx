@@ -6,12 +6,12 @@
 //
 //===----------------------------------------------------------------------===//
 // A program of the book chapter on SAT (www/book/src/sat-solving.md): `CubeSolver` splits the
-// problem of 6 pigeons in 5 holes into 8 cubes, and solves them on 4 tasks. No cube has a
-// solution, so the problem has none.
+// problem of 6 pigeons in 5 holes into 8 cubes. On 4 tasks, it solves the cubes and the whole
+// problem. The problem has no solution.
 //
 // RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
 // RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
-// CHECK: {{^}}unsat: 8 cubes, 8 with no solution{{$}}
+// CHECK: {{^}}unsat: 8 cubes{{$}}
 
 // ANCHOR: program
 import std::algo::sat;
@@ -49,7 +49,7 @@ fn main() -> i32 {
       println!("sat");
     },
     Answer::Unsat => {
-      println!("unsat: {} cubes, {} with no solution", cs.num_cubes(), cs.num_unsat_cubes());
+      println!("unsat: {} cubes", cs.num_cubes());
     },
     Answer::Unknown => {
       println!("unknown");
