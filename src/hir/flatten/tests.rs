@@ -1371,19 +1371,21 @@ fn aggregate_identity_ignores_named_expression_source_locations() {
                 vec![Dim::Static(name(text, column))],
                 None,
             ),
-            Type::Const(Box::new(Expr::BinaryOp(crate::syntax::BinaryOpExpr::new(
-                Box::new(name(text, column)),
-                BinaryOp::Mul,
-                Box::new(Expr::Number(NumberExpr::new(
-                    "4".into(),
-                    None,
-                    Span::default(),
-                ))),
-                Span {
-                    column,
-                    ..Span::default()
-                },
-            )))),
+            Type::Const(crate::syntax::ConstArg::new(Expr::BinaryOp(
+                crate::syntax::BinaryOpExpr::new(
+                    Box::new(name(text, column)),
+                    BinaryOp::Mul,
+                    Box::new(Expr::Number(NumberExpr::new(
+                        "4".into(),
+                        None,
+                        Span::default(),
+                    ))),
+                    Span {
+                        column,
+                        ..Span::default()
+                    },
+                ),
+            ))),
             Type::Pointer(
                 Box::new(Type::Scalar(ElementType::I32)),
                 Some(Placement::on(Topology::GPU(Box::new(name(text, column))))),
@@ -1436,7 +1438,7 @@ fn aggregate_identity_ignores_named_expression_source_locations() {
 
 #[test]
 fn aggregate_identity_declines_unsupported_constant_expressions() {
-    let argument = Type::Const(Box::new(Expr::FunctionCall(
+    let argument = Type::Const(crate::syntax::ConstArg::new(Expr::FunctionCall(
         crate::syntax::FunctionCallExpr::new(
             "calculate".into(),
             None,
@@ -1522,7 +1524,7 @@ fn aggregate_identity_preserves_tensor_placement() {
 #[test]
 fn aggregate_identity_uses_constant_values() {
     let constant = |text: &str| {
-        Type::Const(Box::new(Expr::Number(NumberExpr::new(
+        Type::Const(crate::syntax::ConstArg::new(Expr::Number(NumberExpr::new(
             text.into(),
             None,
             crate::syntax::Span::default(),
@@ -1624,7 +1626,7 @@ fn enum_layouts_ignore_constant_argument_source_locations() {
         Type::Pointer(
             Box::new(Type::GenericInstance(
                 Box::new(Type::Struct("Grid".into(), None)),
-                vec![Type::Const(Box::new(Expr::Number(
+                vec![Type::Const(crate::syntax::ConstArg::new(Expr::Number(
                     crate::syntax::NumberExpr::new(
                         value.into(),
                         annotation,
@@ -4160,10 +4162,22 @@ fn reads_of_the_own_row_and_of_unwritten_tensors_still_stride() {
     );
 }
 
+/// A body lowered straight from the parser has not been through the checker, so its `spawn`
+/// carries `SpawnSplit::NotRecorded`, and the code generator asserts that a lowered body has a
+/// recorded decision. These tests are about the lowering, not the decision, so they say so.
+fn mark_splits_recorded(f: &mut crate::syntax::Function) {
+    crate::syntax::visit_exprs_mut(&mut f.body, &mut |e| {
+        if let crate::syntax::Expr::SpawnOn(sp) = e {
+            sp.split = crate::syntax::SpawnSplit::NotOffered;
+        }
+    });
+}
+
 #[test]
 fn spawn_wraps_body_in_region_markers() {
-    let f =
+    let mut f =
         parse_fn("fn k(a: i32) -> i32 { spawn on (Topology::GPU) { let x = a + 1; } return a; }");
+    mark_splits_recorded(&mut f);
     let mut w = worker();
     lower_function_to_hir(&f, &mut w).expect("lowers");
     assert_eq!(count(&w, Opcode::Spawn), 1);
@@ -4191,7 +4205,8 @@ fn value_producing_spawn_yields_through_its_end() {
     // A spawn that yields a value (no trailing `;`): the region's tail is lowered inside
     // it, the `SpawnEnd` carries the value as `operand1` and is typed with it, and that
     // instruction's register is what the function returns.
-    let f = parse_fn("fn k(a: i32) -> i32 { spawn on (Topology::GPU) { a + 1 } }");
+    let mut f = parse_fn("fn k(a: i32) -> i32 { spawn on (Topology::GPU) { a + 1 } }");
+    mark_splits_recorded(&mut f);
     let mut w = worker();
     lower_function_to_hir(&f, &mut w).expect("a value-producing spawn lowers");
     let end = w

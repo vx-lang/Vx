@@ -28,19 +28,21 @@ import core::num;
 import std::time;
 import core::ptr;
 
+// The buffers of the run state are raw pointers, read and written in `unsafe` code: a
+// reference to an `f32` points to one number and has no index.
 struct RunState {
-  x : &mut f32,
-  xb : &mut f32,
-  xb2 : &mut f32,
-  hb : &mut f32,
-  hb2 : &mut f32,
-  q : &mut f32,
-  k : &mut f32,
-  v : &mut f32,
-  att : &mut f32,
-  logits : &mut f32,
-  key_cache : &mut f32,
-  value_cache : &mut f32
+  x : *mut f32,
+  xb : *mut f32,
+  xb2 : *mut f32,
+  hb : *mut f32,
+  hb2 : *mut f32,
+  q : *mut f32,
+  k : *mut f32,
+  v : *mut f32,
+  att : *mut f32,
+  logits : *mut f32,
+  key_cache : *mut f32,
+  value_cache : *mut f32
 }
 
 fn malloc_run_state(dim: i32, hidden_dim: i32, n_layers: i32, n_heads: i32, n_kv_heads: i32, seq_len: i32, vocab_size: i32) -> RunState {
@@ -64,42 +66,21 @@ fn malloc_run_state(dim: i32, hidden_dim: i32, n_layers: i32, n_heads: i32, n_kv
   return state;
 }
 
-fn ptr_to_tensor_1d(ptr : &mut f32, d1 : i32) -> Tensor<f32, [?, ?]> {
+fn ptr_to_tensor_1d(ptr : *mut f32, d1 : i32) -> Tensor<f32, [?, ?]> {
   let mut t : Tensor<f32, [?, ?]> = unsafe {
     Tensor<f32, [?, ?]>::uninit([1, d1])
   };
-  for i in 0..d1 {
-    t[0][i] = ptr[i];
-  }
+  unsafe { for i in 0..d1 { t[0][i] = ptr[i]; } }
   return t;
 }
 
-fn tensor_to_ptr_1d(t : Tensor<f32, [?, ?]>, ptr : &mut f32, d1 : i32) -> i32 {
-  for i in 0..d1 {
-    ptr[i] = t[0][i];
-  }
+fn tensor_to_ptr_1d(t : Tensor<f32, [?, ?]>, ptr : *mut f32, d1 : i32) -> i32 {
+  unsafe { for i in 0..d1 { ptr[i] = t[0][i]; } }
   return 0;
 }
 fn safe_get_rope_freq(pos : i32, i : i32, head_size : i32) -> f32 {
   let base : f32 = 10000.0;
   return (pos as f32) * base.powf(-(i as f32) / (head_size as f32));
-}
-
-fn rmsnorm(o : &mut f32, x : &mut f32, weight : &Tensor<f32, [?, ?]>, l: i32, size : i32) -> i32 {
-  let mut ss : f32 = 0.0;
-  for j in 0..size {
-    let val : f32 = x[j];
-    ss = ss + (val * val);
-  }
-  let div : f32 = ss / (size as f32);
-  let add : f32 = div + 0.00001;
-  ss = 1.0 / add.sqrt();
-  for j in 0..size {
-    let weight_val : f32 = weight[l][j];
-    let x_val : f32 = x[j];
-    o[j] = weight_val * (ss * x_val);
-  }
-  return 0;
 }
 
 // Raw pointers, because the last call normalizes `x` in place: `rmsnorm_1d(x, x, ..)`.
@@ -122,15 +103,13 @@ fn rmsnorm_1d(o : *mut f32, x : *mut f32, weight : &Tensor<f32, [?, ?]>, size : 
   return 0;
 }
 
-fn advance_f32_ptr(ptr: &mut f32, offset: i32) -> &mut f32 {
-  let p : *mut f32 = ptr;
-  let q = add_mut(p, offset as usize);
-  return unsafe { &mut *q };
+fn advance_f32_ptr(ptr : *mut f32, offset : i32) -> *mut f32 {
+  return add_mut(ptr, offset as usize);
 }
 
 fn transformer(token : i32, pos : i32, p : &LlamaConfig, s : &mut RunState,
-w : &TransformerWeightOffsets, all_weights: &Tensor<f32, [?, ?]>) -> &mut f32 {
-  let x : &mut f32 = s.x;
+  w : &TransformerWeightOffsets, all_weights: &Tensor<f32, [?, ?]>) -> *mut f32 {
+  let x : *mut f32 = s.x;
   let dim : i32 = p.dim;
   let kv_mul_div : i32 = p.dim * p.n_kv_heads;
   let kv_dim : i32 = kv_mul_div / p.n_heads;
@@ -139,9 +118,7 @@ w : &TransformerWeightOffsets, all_weights: &Tensor<f32, [?, ?]>) -> &mut f32 {
   let head_size : i32 = dim / p.n_heads;
 
   let emb_off = w.token_embedding_table + token * dim;
-  for i in 0..dim {
-    x[i] = all_weights[0][emb_off + i];
-  }
+  unsafe { for i in 0..dim { x[i] = all_weights[0][emb_off + i]; } }
 
   for l in 0..p.n_layers {
     let mut rms_att_w = unsafe { Tensor<f32, [?, ?]>::uninit([1, dim]) };
@@ -183,100 +160,106 @@ w : &TransformerWeightOffsets, all_weights: &Tensor<f32, [?, ?]>) -> &mut f32 {
     tensor_to_ptr_1d(t_k, s.k, kv_dim);
     tensor_to_ptr_1d(t_v, s.v, kv_dim);
 
-    for i in 0..dim {
-      let div : i32 = i / 2;
-      let mul : i32 = div * 2;
-      let rem : i32 = i - mul;
-      if rem == 0 {
-        let head_dim_div : i32 = i / head_size;
-        let head_dim_mul : i32 = head_dim_div * head_size;
-        let head_dim : i32 = i - head_dim_mul;
-        let freq : f32 = safe_get_rope_freq(pos, head_dim, head_size);
-        let fcr : f32 = freq.cos();
-        let fci : f32 = freq.sin();
+    unsafe {
+      for i in 0..dim {
+        let div : i32 = i / 2;
+        let mul : i32 = div * 2;
+        let rem : i32 = i - mul;
+        if rem == 0 {
+          let head_dim_div : i32 = i / head_size;
+          let head_dim_mul : i32 = head_dim_div * head_size;
+          let head_dim : i32 = i - head_dim_mul;
+          let freq : f32 = safe_get_rope_freq(pos, head_dim, head_size);
+          let fcr : f32 = freq.cos();
+          let fci : f32 = freq.sin();
 
-        let rotn_q_r : i32 = i;
-        let rotn_q_i : i32 = i + 1;
-        let q0 : f32 = s.q[rotn_q_r];
-        let q1 : f32 = s.q[rotn_q_i];
-        s.q[rotn_q_r] = q0 * fcr - q1 * fci;
-        s.q[rotn_q_i] = q0 * fci + q1 * fcr;
+          let rotn_q_r : i32 = i;
+          let rotn_q_i : i32 = i + 1;
+          let q0 : f32 = s.q[rotn_q_r];
+          let q1 : f32 = s.q[rotn_q_i];
+          s.q[rotn_q_r] = q0 * fcr - q1 * fci;
+          s.q[rotn_q_i] = q0 * fci + q1 * fcr;
 
-        if i < kv_dim {
-          let rotn_k_r : i32 = i;
-          let rotn_k_i : i32 = i + 1;
-          let k0 : f32 = s.k[rotn_k_r];
-          let k1 : f32 = s.k[rotn_k_i];
-          s.k[rotn_k_r] = k0 * fcr - k1 * fci;
-          s.k[rotn_k_i] = k0 * fci + k1 * fcr;
+          if i < kv_dim {
+            let rotn_k_r : i32 = i;
+            let rotn_k_i : i32 = i + 1;
+            let k0 : f32 = s.k[rotn_k_r];
+            let k1 : f32 = s.k[rotn_k_i];
+            s.k[rotn_k_r] = k0 * fcr - k1 * fci;
+            s.k[rotn_k_i] = k0 * fci + k1 * fcr;
+          }
         }
       }
     }
 
     let loff : i32 = l * p.seq_len * kv_dim;
-    let key_cache_row : &mut f32 = advance_f32_ptr(s.key_cache, loff + pos * kv_dim);
-    let value_cache_row : &mut f32 = advance_f32_ptr(s.value_cache, loff + pos * kv_dim);
-    for i in 0..kv_dim {
-      key_cache_row[i] = s.k[i];
-      value_cache_row[i] = s.v[i];
+    let key_cache_row : *mut f32 = advance_f32_ptr(s.key_cache, loff + pos * kv_dim);
+    let value_cache_row : *mut f32 = advance_f32_ptr(s.value_cache, loff + pos * kv_dim);
+    unsafe {
+      for i in 0..kv_dim {
+        key_cache_row[i] = s.k[i];
+        value_cache_row[i] = s.v[i];
+      }
     }
 
-    for h in 0..p.n_heads {
-      let q_offset : i32 = h * head_size;
-      let q_head : &mut f32 = advance_f32_ptr(s.q, q_offset);
-      let att_offset : i32 = h * p.seq_len;
-      let att_head : &mut f32 = advance_f32_ptr(s.att, att_offset);
+    unsafe {
+      for h in 0..p.n_heads {
+        let q_offset : i32 = h * head_size;
+        let q_head : *mut f32 = advance_f32_ptr(s.q, q_offset);
+        let att_offset : i32 = h * p.seq_len;
+        let att_head : *mut f32 = advance_f32_ptr(s.att, att_offset);
 
-      for t in 0..(pos + 1) {
-        let koff : i32 = loff + t * kv_dim + (h / kv_mul) * head_size;
-        let k_head : &mut f32 = advance_f32_ptr(s.key_cache, koff);
-        let mut score : f32 = 0.0;
-        for i in 0..head_size {
-          let q_val : f32 = q_head[i];
-          let k_val : f32 = k_head[i];
-          score = score + q_val * k_val;
+        for t in 0..(pos + 1) {
+          let koff : i32 = loff + t * kv_dim + (h / kv_mul) * head_size;
+          let k_head : *mut f32 = advance_f32_ptr(s.key_cache, koff);
+          let mut score : f32 = 0.0;
+          for i in 0..head_size {
+            let q_val : f32 = q_head[i];
+            let k_val : f32 = k_head[i];
+            score = score + q_val * k_val;
+          }
+          let hf : f32 = head_size as f32;
+          score = score / hf.sqrt();
+          att_head[t] = score;
         }
-        let hf : f32 = head_size as f32;
-        score = score / hf.sqrt();
-        att_head[t] = score;
-      }
 
-      let mut max_val : f32 = att_head[0];
-      for t in 1..(pos + 1) {
-        let a_val : f32 = att_head[t];
-        if a_val > max_val {
-          max_val = a_val;
+        let mut max_val : f32 = att_head[0];
+        for t in 1..(pos + 1) {
+          let a_val : f32 = att_head[t];
+          if a_val > max_val {
+            max_val = a_val;
+          }
         }
-      }
 
-      let mut sum_exp : f32 = 0.0;
-      for t in 0..(pos + 1) {
-        let a_val : f32 = att_head[t];
-        let e : f32 = a_val - max_val;
-        let exp_e : f32 = e.exp();
-        att_head[t] = exp_e;
-        sum_exp = sum_exp + exp_e;
-      }
+        let mut sum_exp : f32 = 0.0;
+        for t in 0..(pos + 1) {
+          let a_val : f32 = att_head[t];
+          let e : f32 = a_val - max_val;
+          let exp_e : f32 = e.exp();
+          att_head[t] = exp_e;
+          sum_exp = sum_exp + exp_e;
+        }
 
-      for t in 0..(pos + 1) {
-        let a_val : f32 = att_head[t];
-        att_head[t] = a_val / sum_exp;
-      }
+        for t in 0..(pos + 1) {
+          let a_val : f32 = att_head[t];
+          att_head[t] = a_val / sum_exp;
+        }
 
-      let xb_offset : i32 = h * head_size;
-      let xb_head : &mut f32 = advance_f32_ptr(s.xb, xb_offset);
-      for i in 0..head_size {
-        xb_head[i] = 0.0;
-      }
-
-      for t in 0..(pos + 1) {
-        let voff : i32 = loff + t * kv_dim + (h / kv_mul) * head_size;
-        let v_head : &mut f32 = advance_f32_ptr(s.value_cache, voff);
-        let a : f32 = att_head[t];
+        let xb_offset : i32 = h * head_size;
+        let xb_head : *mut f32 = advance_f32_ptr(s.xb, xb_offset);
         for i in 0..head_size {
-          let v_val : f32 = v_head[i];
-          let xb_val : f32 = xb_head[i];
-          xb_head[i] = xb_val + a * v_val;
+          xb_head[i] = 0.0;
+        }
+
+        for t in 0..(pos + 1) {
+          let voff : i32 = loff + t * kv_dim + (h / kv_mul) * head_size;
+          let v_head : *mut f32 = advance_f32_ptr(s.value_cache, voff);
+          let a : f32 = att_head[t];
+          for i in 0..head_size {
+            let v_val : f32 = v_head[i];
+            let xb_val : f32 = xb_head[i];
+            xb_head[i] = xb_val + a * v_val;
+          }
         }
       }
     }
@@ -292,10 +275,12 @@ w : &TransformerWeightOffsets, all_weights: &Tensor<f32, [?, ?]>) -> &mut f32 {
     let t_xb2 = t_xb_v2 @ t_wo;
     tensor_to_ptr_1d(t_xb2, s.xb2, dim);
 
-    for i in 0..dim {
-      let x_val : f32 = x[i];
-      let xb2_val : f32 = s.xb2[i];
-      x[i] = x_val + xb2_val;
+    unsafe {
+      for i in 0..dim {
+        let x_val : f32 = x[i];
+        let xb2_val : f32 = s.xb2[i];
+        x[i] = x_val + xb2_val;
+      }
     }
 
     let mut rms_ffn_w = unsafe { Tensor<f32, [?, ?]>::uninit([1, dim]) };
@@ -326,13 +311,15 @@ w : &TransformerWeightOffsets, all_weights: &Tensor<f32, [?, ?]>) -> &mut f32 {
     tensor_to_ptr_1d(t_hb, s.hb, hidden_dim);
     tensor_to_ptr_1d(t_hb2, s.hb2, hidden_dim);
 
-    for i in 0..hidden_dim {
-      let mut val : f32 = s.hb[i];
-      let exp_val : f32 = val.exp();
-      val = val * (1.0 / (1.0 + 0.0 - exp_val));
-      let hb2_val : f32 = s.hb2[i];
-      val = val * hb2_val;
-      s.hb[i] = val;
+    unsafe {
+      for i in 0..hidden_dim {
+        let mut val : f32 = s.hb[i];
+        let exp_val : f32 = val.exp();
+        val = val * (1.0 / (1.0 + 0.0 - exp_val));
+        let hb2_val : f32 = s.hb2[i];
+        val = val * hb2_val;
+        s.hb[i] = val;
+      }
     }
 
     let t_hb_v = ptr_to_tensor_1d(s.hb, hidden_dim);
@@ -346,10 +333,12 @@ w : &TransformerWeightOffsets, all_weights: &Tensor<f32, [?, ?]>) -> &mut f32 {
     let t_xb_out = t_hb_v @ t_w2;
     tensor_to_ptr_1d(t_xb_out, s.xb, dim);
 
-    for i in 0..dim {
-      let x_val : f32 = x[i];
-      let xb_val : f32 = s.xb[i];
-      x[i] = x_val + xb_val;
+    unsafe {
+      for i in 0..dim {
+        let x_val : f32 = x[i];
+        let xb_val : f32 = s.xb[i];
+        x[i] = x_val + xb_val;
+      }
     }
   }
 
@@ -373,14 +362,16 @@ w : &TransformerWeightOffsets, all_weights: &Tensor<f32, [?, ?]>) -> &mut f32 {
   return s.logits;
 }
 
-fn argmax(probabilities : &mut f32, n : i32) -> i32 {
+fn argmax(probabilities : *mut f32, n : i32) -> i32 {
   let mut max_i : i32 = 0;
   let mut max_p : f32 = 0.0;
-  for i in 0..n {
-    let p_val : f32 = probabilities[i];
-    if p_val > max_p {
-      max_i = i;
-      max_p = p_val;
+  unsafe {
+    for i in 0..n {
+      let p_val : f32 = probabilities[i];
+      if p_val > max_p {
+        max_i = i;
+        max_p = p_val;
+      }
     }
   }
   return max_i;
@@ -403,8 +394,8 @@ fn main(root : Root) -> i32 {
   };
 
   let mut state = malloc_run_state(config.dim, config.hidden_dim, config.n_layers,
-  config.n_heads, config.n_kv_heads,
-  config.seq_len, config.vocab_size);
+    config.n_heads, config.n_kv_heads,
+    config.seq_len, config.vocab_size);
 
   let tokenizer = unsafe {
     Tokenizer::load(&root.files, tokenizer_path, config.vocab_size)
@@ -416,7 +407,7 @@ fn main(root : Root) -> i32 {
   print!("
 [Assistant]: ");
   for pos in 0..steps {
-    let logits : &mut f32 =
+    let logits : *mut f32 =
     transformer(token, pos, &config, &mut state, &weights, &all_weights);
     next = argmax(logits, config.vocab_size);
     let piece : String = tokenizer.decode(token, next);

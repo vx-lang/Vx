@@ -97,7 +97,7 @@ fn main() -> i32 {
   for i in 0..128 {
     for j in 0..128 {
       assert(out_unfused_res[i][j] == out_fused_res[i][j],
-      "Mismatch between fused and unfused NPU results");
+        "Mismatch between fused and unfused NPU results");
     }
   }
 

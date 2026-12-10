@@ -1,0 +1,100 @@
+//===- an_if_that_can_keep_a_reference_keeps_its_borrows.vx - Vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `dest = if c { out } else { dest };` runs when `dest` can point at `out`. One branch keeps `dest`,
+// so `out` stays borrowed in the condition, in that branch, and after the `if`. The other branch
+// gives `dest` a new value, so it can name `out`. The first two functions are valid. The code
+// generator cannot compile an `if` that gives a reference to a struct yet, so they are in this file.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+
+struct Counter {
+  n : i64,
+}
+
+fn the_other_branch_names_the_borrowed_variable_in_a_loop(out : &mut Counter) -> void {
+  let mut first = Counter {
+    n : 0i64
+  };
+  let mut dest = &mut first;
+  for i in 0..3 {
+    dest.n = dest.n + 1i64;
+    dest = if i == 0 {
+      out
+    } else {
+      dest
+    };
+  }
+}
+
+fn the_other_branch_names_the_borrowed_variable_with_no_loop(out : &mut Counter, c : bool) -> void {
+  let mut first = Counter {
+    n : 0i64
+  };
+  let mut dest = &mut first;
+  dest = out;
+  dest = if c {
+    out
+  } else {
+    dest
+  };
+  dest.n = 1i64;
+}
+
+fn the_condition_reads_the_borrowed_variable(out : &mut Counter) -> void {
+  let mut first = Counter {
+    n : 0i64
+  };
+  let mut dest = &mut first;
+  dest = out;
+  // CHECK: Error[E4002] at {{.*}}.vx:[[@LINE+1]]:17: Cannot access 'out' because it is mutably borrowed
+  dest = if out.n == 0i64 {
+    // CHECK: Error[E4002] at {{.*}}.vx:[[@LINE+1]]:5: Cannot access 'out' because it is mutably borrowed
+    out
+  } else {
+    dest
+  };
+  dest.n = 1i64;
+}
+
+fn the_branch_that_keeps_the_reference_changes_the_borrowed_variable(out : &mut Counter, c : bool) -> void {
+  let mut first = Counter {
+    n : 0i64
+  };
+  let mut dest = &mut first;
+  dest = out;
+  dest = if c {
+    // CHECK: Error[E4002] at {{.*}}.vx:[[@LINE+1]]:5: Cannot access 'out' because it is mutably borrowed
+    out
+  } else {
+    // CHECK: Error[E4002] at {{.*}}.vx:[[@LINE+1]]:9: Cannot access 'out' because it is mutably borrowed
+    out.n = 2i64;
+    dest
+  };
+  dest.n = 1i64;
+}
+
+fn the_reference_keeps_both_borrows_after_the_if(out : &mut Counter, c : bool) -> void {
+  let mut first = Counter {
+    n : 0i64
+  };
+  let mut dest = &mut first;
+  dest = if c {
+    out
+  } else {
+    dest
+  };
+  // CHECK: Error[E4002] at {{.*}}.vx:[[@LINE+1]]:9: Cannot access 'first' because it is mutably borrowed
+  first.n = 3i64;
+  // CHECK: Error[E4002] at {{.*}}.vx:[[@LINE+1]]:7: Cannot access 'out' because it is mutably borrowed
+  out.n = 4i64;
+  dest.n = 1i64;
+}
+
+fn main() -> i32 {
+  return 0;
+}

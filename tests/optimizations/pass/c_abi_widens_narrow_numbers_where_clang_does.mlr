@@ -1,0 +1,20 @@
+// RUN: sed 's/TARGET/x86_64-unknown-linux-gnu/' %s | vx-opt --pass-pipeline="builtin.module(vx-c-abi)" | FileCheck %s --check-prefix=WIDENED
+// RUN: sed 's/TARGET/arm64-apple-macosx14.0.0/' %s | vx-opt --pass-pipeline="builtin.module(vx-c-abi)" | FileCheck %s --check-prefix=WIDENED
+// RUN: sed 's/TARGET/aarch64-unknown-linux-gnu/' %s | vx-opt --pass-pipeline="builtin.module(vx-c-abi)" | FileCheck %s --check-prefix=NOT-WIDENED
+
+// The code generators mark a narrow number that goes to or from C with `llvm.zeroext` or
+// `llvm.signext`, as clang does on x86-64. On AArch64, only Apple's C ABI widens such a number.
+// On other AArch64 systems, clang leaves the marks off, and `vx-c-abi` removes them. There, a C
+// function that calls `vx_takes` does not widen `n`, and a mark would let `vx_takes` read bits
+// that its caller did not set.
+
+module attributes {llvm.target_triple = "TARGET"} {
+  // WIDENED: llvm.func @c_takes(i8 {llvm.zeroext}, i16 {llvm.signext}) -> (i8 {llvm.zeroext})
+  // WIDENED: llvm.func @vx_takes(%arg0: i8 {llvm.zeroext}) -> (i8 {llvm.signext})
+  // NOT-WIDENED: llvm.func @c_takes(i8, i16) -> i8
+  // NOT-WIDENED: llvm.func @vx_takes(%arg0: i8) -> i8
+  llvm.func @c_takes(i8 {llvm.zeroext}, i16 {llvm.signext}) -> (i8 {llvm.zeroext})
+  llvm.func @vx_takes(%n: i8 {llvm.zeroext}) -> (i8 {llvm.signext}) {
+    llvm.return %n : i8
+  }
+}

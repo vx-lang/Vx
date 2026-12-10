@@ -84,6 +84,62 @@ fn the_program_keeps_its_output_and_its_exit_code() {
     assert_eq!(ran.status.code(), Some(3));
 }
 
+/// A host file that names another machine is refused, as `--run` and `emit-obj`
+/// refuse it. Without the refusal, `emit-exe` writes a program for the machine
+/// running vxc and exits 0, which is the wrong answer.
+#[test]
+fn a_host_that_names_another_machine_is_refused() {
+    let dir = empty_dir("emit_exe_foreign_host");
+    std::fs::write(dir.join("hello.vx"), PROGRAM).unwrap();
+    std::fs::write(
+        dir.join("host_riscv64.vx"),
+        "Topology Host {\n  arch: riscv64,\n  memory: Memory::CPU_DRAM,\n  visible: [Memory::CPU_DRAM]\n}\n",
+    )
+    .unwrap();
+    let built = emit_exe(
+        &dir,
+        &["hello.vx"],
+        &["--host", "host_riscv64.vx", "-o", "hello"],
+    );
+    assert!(
+        !built.status.success(),
+        "emit-exe built for another machine"
+    );
+    let stderr = String::from_utf8_lossy(&built.stderr);
+    assert!(
+        stderr.contains("cannot build a program for another machine"),
+        "the refusal does not say what is missing: {stderr}"
+    );
+    assert!(
+        !dir.join("hello").exists(),
+        "emit-exe left a program behind"
+    );
+}
+
+/// A host file for this machine with a CPU that `llc` does not know is refused. The refusal
+/// shows that `emit-exe` builds for the machine the host file declares.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_host_for_this_machine_with_an_unknown_cpu_is_refused() {
+    let dir = empty_dir("emit_exe_unknown_cpu");
+    std::fs::write(dir.join("hello.vx"), PROGRAM).unwrap();
+    std::fs::write(
+        dir.join("host.vx"),
+        format!(
+            "Topology Host {{\n  arch: {},\n  isa: not-a-cpu,\n  memory: Memory::CPU_DRAM,\n  visible: [Memory::CPU_DRAM]\n}}\n",
+            std::env::consts::ARCH
+        ),
+    )
+    .unwrap();
+    let built = emit_exe(&dir, &["hello.vx"], &["--host", "host.vx", "-o", "hello"]);
+    assert!(!built.status.success(), "emit-exe ignored the declared CPU");
+    let stderr = String::from_utf8_lossy(&built.stderr);
+    assert!(
+        stderr.contains("the host file names the CPU 'not-a-cpu'"),
+        "the refusal does not name the CPU: {stderr}"
+    );
+}
+
 /// Without `-o`, the program gets the name of its source without the extension.
 #[test]
 fn without_minus_o_the_program_is_named_after_its_source() {

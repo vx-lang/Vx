@@ -38,6 +38,13 @@
 //   bit-blaster first meets it.
 // - Each gate is an AND or an XOR, made by `and_gate` or `xor_gate`. Two gates with the same
 //   inputs are one gate, so the clauses do not depend on how often a term occurs.
+// - `bvshl`, `bvlshr` and `bvashr` of `x` by the count `s`, in `w` bits, are barrel shifters. The
+//   *fill* is false, or the top bit of `x` for `bvashr`. Stage `j`, for each `j` with `2^j < w`
+//   from 0 up, shifts by `2^j` when bit `j` of `s` is set. Its bit `i`, from the lowest up, is the
+//   `ite` gate of `s_j`, of the bit `2^j` places away in the stage before, and of bit `i` of the
+//   stage before. A bit from outside the `w` bits is the fill. Then `big` is the OR gate of the
+//   bits `s_j` with `2^j >= w`, from false and the lowest bit up. Bit `i` of the result, from the
+//   lowest up, is the `ite` gate of `big`, the fill and bit `i` of the last stage.
 //
 // Integer terms follow these rules too:
 //
@@ -156,6 +163,12 @@ const T_LE : i32 = 34;
 const T_LT : i32 = 35;
 // `a * b` of two Ints. Neither is a constant.
 const T_PROD : i32 = 36;
+// A shift of the first argument by the second, an unsigned count: to the left, to the right with
+// zeros, and to the right with copies of the top bit. A count of the width or more gives only
+// zeros, or only copies of the top bit for `bvashr`.
+const T_BVSHL : i32 = 37;
+const T_BVLSHR : i32 = 38;
+const T_BVASHR : i32 = 39;
 // Operators that the reader writes with the core ones.
 const O_DISTINCT : i32 = 100;
 const O_BVNAND : i32 = 101;
@@ -190,8 +203,9 @@ const SCOPE : i32 = 6;
 /// Reads SMT-LIB commands and answers them, as `z3 -in` does. It knows the commands
 /// `declare-const`, `declare-fun` with no parameters, `define-fun` with no parameters,
 /// `assert`, `push`, `pop`, `check-sat`, `get-value` of names, `get-proof`, `set-logic`,
-/// `set-option`, `set-info`, `echo` and `exit`. The terms are those of QF_BV, without division,
-/// remainder and shifts.
+/// `set-option`, `set-info`, `echo` and `exit`. `(get-info :steps)` gives the steps of the last
+/// `check-sat` as `(:steps n)`: the steps that the step limit `:rlimit` counts. The terms are those of QF_BV, without division
+/// and remainder.
 struct Session {
   // The text of the commands, the next byte to read, and its line.
   text : Vec<u8>,
@@ -227,6 +241,10 @@ struct Session {
   scopes : Vec<i32>,
   produce_proofs : bool,
   step_limit : i64,
+  // The steps of the last `check-sat`, as the step limit counts them: the conflicts and the
+  // propagations of the SAT solver, the pivots, branches and cuts of the simplex, and the product
+  // lemmas.
+  last_steps : i64,
   exited : bool,
   // The clauses of the last `check-sat`: the SAT solver, the AND and XOR gates by their inputs,
   // and the bits of each term that the bit-blaster met. `memo` gives where the bits of a term
@@ -529,6 +547,7 @@ impl Session {
       scopes : Vec<i32>::new(),
       produce_proofs : false,
       step_limit : -1i64,
+      last_steps : 0i64,
       exited : false,
       sat : Solver::new(),
       ands : GateTable::new(),
@@ -1327,6 +1346,15 @@ impl Session {
     if self.is("bvmul") {
       return T_BVMUL;
     }
+    if self.is("bvshl") {
+      return T_BVSHL;
+    }
+    if self.is("bvlshr") {
+      return T_BVLSHR;
+    }
+    if self.is("bvashr") {
+      return T_BVASHR;
+    }
     if self.is("bvult") {
       return T_BVULT;
     }
@@ -1795,6 +1823,13 @@ impl Session {
       }
       return self.node2(T_BVCOMP, 1, self.argstack.get(base), self.argstack.get(base + 1));
     }
+    if op == T_BVSHL || op == T_BVLSHR || op == T_BVASHR {
+      if !self.count_is(n, 2) || !self.bit_vectors(base, n, 2) {
+        return -1;
+      }
+      let x = self.argstack.get(base);
+      return self.node2(op, self.width(x), x, self.argstack.get(base + 1));
+    }
     if op == T_BVULT || op == T_BVSLT || (op >= O_BVULE && op <= O_BVSGE) {
       if !self.count_is(n, 2) || !self.bit_vectors(base, n, 2) {
         return -1;
@@ -2024,6 +2059,20 @@ impl Session {
         }
       }
       self.write_values(&terms, out);
+    } else if self.is("get-info") {
+      if !self.atom() {
+        return;
+      }
+      if !self.is(":steps") {
+        self.fail_at_atom("get-info supports :steps only, not");
+        return;
+      }
+      if !self.close() {
+        return;
+      }
+      put(out, "(:steps ");
+      put_string(out, &BigInt::from_i64(self.last_steps).to_string());
+      put(out, ")\n");
     } else if self.is("get-proof") {
       if !self.close() {
         return;
@@ -2224,20 +2273,22 @@ impl Session {
   // when the simplex finds values that give each product its value, when the SAT solver answers
   // `Unsat`, or when the two together reach the step limit.
   fn solve_clauses(self : &mut Session) -> Answer {
+    self.last_steps = 0i64;
     if self.atom_var.len() == 0 {
-      return self.sat.solve();
+      let answer = self.sat.solve();
+      self.last_steps = self.sat.num_conflicts() + self.sat.num_propagations();
+      return answer;
     }
-    let mut used : i64 = 0i64;
     self.sat.start_search();
     loop {
-      let sat_steps = self.steps_left(used);
+      let sat_steps = self.steps_left(self.last_steps);
       if sat_steps == 0i64 {
         return Answer::Unknown;
       }
       self.sat.set_step_limit(sat_steps);
       let before = self.sat.num_conflicts() + self.sat.num_propagations();
       let stop = self.sat.search();
-      used += self.sat.num_conflicts() + self.sat.num_propagations() - before;
+      self.last_steps += self.sat.num_conflicts() + self.sat.num_propagations() - before;
       let full = match stop {
         Stop::Full => {
           true
@@ -2252,7 +2303,7 @@ impl Session {
           return Answer::Unknown;
         }
       };
-      let lia_steps = self.steps_left(used);
+      let lia_steps = self.steps_left(self.last_steps);
       if lia_steps == 0i64 {
         return Answer::Unknown;
       }
@@ -2262,7 +2313,7 @@ impl Session {
       self.lia.set_step_limit(lia_steps);
       let lia_before = self.lia_steps();
       let found = self.lia.check();
-      used += self.lia_steps() - lia_before;
+      self.last_steps += self.lia_steps() - lia_before;
       match found {
         Answer::Sat => {
           if full {
@@ -2272,7 +2323,7 @@ impl Session {
               self.lia_model_ok = true;
               return Answer::Sat;
             }
-            used += i64::from(added);
+            self.last_steps += i64::from(added);
           } else {
             self.add_implied_atoms();
           }
@@ -3967,6 +4018,54 @@ impl Session {
     return r;
   }
 
+  // Pushes the `w` bits at `xa`, shifted by the count at `sa`, onto `bits`, and returns where
+  // they start. `k` is T_BVSHL, T_BVLSHR or T_BVASHR. The gates follow the rule for shifts at the
+  // top of this file: one stage for each `j` with `2^j < w`, then the `ite` gates of `big`.
+  fn shift_bits(self : &mut Session, xa : i32, sa : i32, w : i32, k : i32) -> i32 {
+    let fill = if k == T_BVASHR {
+      self.bits.get(xa + w - 1)
+    } else {
+      FALSE_LIT
+    };
+    let mut stage = xa;
+    let mut j = 0;
+    let mut d = 1;
+    while d < w {
+      let c = self.bits.get(sa + j);
+      let next = self.bits.len();
+      for i in 0..w {
+        let from = if k == T_BVSHL {
+          i - d
+        } else {
+          i + d
+        };
+        let moved = if from < 0 || from >= w {
+          fill
+        } else {
+          self.bits.get(stage + from)
+        };
+        let kept = self.bits.get(stage + i);
+        let r = self.ite_gate(c, moved, kept);
+        self.bits.push(r);
+      }
+      stage = next;
+      j += 1;
+      d = d * 2;
+    }
+    let mut big = FALSE_LIT;
+    for b in j..w {
+      let bit = self.bits.get(sa + b);
+      big = self.or_gate(big, bit);
+    }
+    let start = self.bits.len();
+    for i in 0..w {
+      let kept = self.bits.get(stage + i);
+      let r = self.ite_gate(big, fill, kept);
+      self.bits.push(r);
+    }
+    return start;
+  }
+
   // Pushes the `n` bits at `at` onto `bits` again.
   fn copy_bits(self : &mut Session, at : i32, n : i32) -> void {
     for i in 0..n {
@@ -4143,6 +4242,8 @@ impl Session {
         acc = self.add_bits(acc, false, row, false, FALSE_LIT, w);
       }
       start = acc;
+    } else if k == T_BVSHL || k == T_BVLSHR || k == T_BVASHR {
+      start = self.shift_bits(sa, sb, w, k);
     } else if k == T_BVULT || k == T_BVSLT {
       let r = self.less_bits(sa, sb, wa, k == T_BVSLT);
       self.bits.push(r);
