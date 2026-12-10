@@ -1455,6 +1455,20 @@ mod tests {
     }
 
     #[test]
+    fn library_with_enum_typed_field_reads_is_rejected() {
+        let registry = ImmutableGlobalRegistry::build_and_validate(vec![]).unwrap();
+        let mut bytes = serialize_registry_interface(&registry);
+        bytes[4..12].copy_from_slice(
+            &crate::hash::compute_module_hash("vxlib-interface-v23").to_le_bytes(),
+        );
+        assert_eq!(
+            deserialize_registry_interface(&bytes).err(),
+            Some("vxlib: format version mismatch (stale or incompatible artifact)".into()),
+            "a v22 library reads an enum field with the enum type, not i32, and must be rebuilt"
+        );
+    }
+
+    #[test]
     fn previous_enum_storage_format_is_rejected() {
         let registry = ImmutableGlobalRegistry::build_and_validate(vec![]).unwrap();
         let mut bytes = serialize_registry_interface(&registry);
