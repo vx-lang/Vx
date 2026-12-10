@@ -224,6 +224,27 @@ search made since the last round. `probe_all` probes each variable once at the t
 `num_hyper_binary` and `num_forced_both_ways` count the probes and what they found, and
 `set_probe(false)` turns probing off. The proof has a step for each clause that a probe adds.
 
+## Solving on several tasks
+
+`CubeSolver` from `std::algo::sat_cubes` solves one problem on several tasks, as
+*cube-and-conquer* solvers do. First, `split_cubes` splits the problem into *cubes*. It builds a
+tree, and each node makes one variable true in one child and false in the other. A cube is the
+list of literals from the root to a leaf, so each assignment makes the literals of exactly one cube
+true. A node takes the variable whose two values force the most literals, as a *lookahead* solver
+measures it. Then each task takes a cube, and solves the problem with the literals of the cube as
+clauses of one literal. The problem has a solution when one cube has one, and no solution when no
+cube has one (`book_sat_solve_in_cubes.vx`):
+
+```rust
+{{#include ../../../tests/backend/pass/book_sat_solve_in_cubes.vx:program}}
+```
+
+It prints `unsat: 8 cubes, 8 with no solution`.
+
+The tasks read the clauses that `add_clause` kept, so call `keep_input_clauses` before the first
+`add_clause`. When a cube has a solution, the other tasks stop. So the solution can depend on the
+order in which the tasks run, but the answer does not. `CubeSolver` writes no proof.
+
 ## Reading DIMACS files
 
 DIMACS is the text format of the SAT Competition. A line `p cnf <variables> <clauses>` comes first,

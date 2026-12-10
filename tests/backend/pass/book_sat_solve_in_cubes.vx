@@ -1,0 +1,60 @@
+//===- book_sat_solve_in_cubes.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A program of the book chapter on SAT (www/book/src/sat-solving.md): `CubeSolver` splits the
+// problem of 6 pigeons in 5 holes into 8 cubes, and solves them on 4 tasks. No cube has a
+// solution, so the problem has none.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}unsat: 8 cubes, 8 with no solution{{$}}
+
+// ANCHOR: program
+import std::algo::sat;
+import std::algo::sat_cubes;
+import std::vec;
+
+fn main() -> i32 {
+  let pigeons = 6;
+  let holes = 5;
+  let mut s = Solver::new();
+  // The tasks read the clauses that `add_clause` kept.
+  s.keep_input_clauses();
+  // Variable p * holes + h + 1 says that pigeon p is in hole h.
+  for p in 0..pigeons {
+    let mut somewhere = Vec<i32>::new();
+    for h in 0..holes {
+      somewhere.push(p * holes + h + 1);
+    }
+    s.add_clause(&somewhere);
+  }
+  for h in 0..holes {
+    for p in 0..pigeons {
+      for q in (p + 1)..pigeons {
+        let mut not_both = Vec<i32>::new();
+        not_both.push(-(p * holes + h + 1));
+        not_both.push(-(q * holes + h + 1));
+        s.add_clause(&not_both);
+      }
+    }
+  }
+  let mut cs = CubeSolver::new();
+  // A tree of at most 3 levels, so at most 8 cubes, on at most 4 tasks.
+  match cs.solve(&mut s, 3, 4i64) {
+    Answer::Sat => {
+      println!("sat");
+    },
+    Answer::Unsat => {
+      println!("unsat: {} cubes, {} with no solution", cs.num_cubes(), cs.num_unsat_cubes());
+    },
+    Answer::Unknown => {
+      println!("unknown");
+    }
+  }
+  return 0;
+}
+// ANCHOR_END: program

@@ -5,14 +5,19 @@
 // writes an LRAT proof to the file named in VX_SAT_LRAT, when that variable is set. The exit code
 // is 10 for sat and 20 for unsat, as in the SAT Competition.
 // When VX_SAT_STEPS holds a number, the search stops after that many steps, with `unknown`.
+// When VX_SAT_CUBES holds a number d above 0, `CubeSolver` of std::algo::sat_cubes splits the
+// formula into at most 2^d cubes and solves them on VX_SAT_TASKS tasks (default: one for each
+// CPU). It writes no proof then, and VX_SAT_STEPS has no effect.
 
 import core::convert;
 import core::result;
 import std::algo::sat;
+import std::algo::sat_cubes;
 import std::env;
 import std::fs;
 import std::root;
 import std::string;
+import std::sync::jobs;
 import std::time;
 import std::vec;
 
@@ -20,9 +25,9 @@ fn is_digit(b : u8) -> bool {
   return b >= 48u8 && b <= 57u8;
 }
 
-// Whether the values of `s` make each clause of the DIMACS text at `bytes` true. The text is
-// already known to fit the format, because `add_dimacs_bytes` read it.
-fn holds(s : &Solver, bytes : *const u8, len : i64) -> bool {
+// Whether `values` make each clause of the DIMACS text at `bytes` true. Variable `v` has the value
+// at `v - 1`. The text is already known to fit the format, because `add_dimacs_bytes` read it.
+fn holds(values : &Vec<bool>, bytes : *const u8, len : i64) -> bool {
   let mut i : i64 = 0i64;
   let mut clause_true = false;
   while i < len {
@@ -54,7 +59,7 @@ fn holds(s : &Solver, bytes : *const u8, len : i64) -> bool {
         return false;
       }
       clause_true = false;
-    } else if s.value(v) != negative {
+    } else if values.get(v - 1) != negative {
       clause_true = true;
     }
   }
@@ -116,6 +121,89 @@ fn write_proof(files : &Files, path : &String, s : &Solver) -> bool {
   }
 }
 
+// Solves the formula at `text` in at most 2^`depth` cubes on `task_count` tasks, prints the result
+// line, and returns the exit code.
+fn run_cubes(text : *const u8, len : i64, depth : i32, task_count : i64) -> i32 {
+  let start = Instant::now();
+  let mut s = Solver::new();
+  s.keep_input_clauses();
+  match unsafe { s.add_dimacs_bytes(text, len) } {
+    Result<i32, i64>::Ok(_clauses) => {},
+    Result<i32, i64>::Err(at) => {
+      eprintln!("the file does not fit the DIMACS format at byte {}", at);
+      return 1;
+    }
+  }
+  let read = Instant::now();
+  let mut cs = CubeSolver::new();
+  let answer = cs.solve(&mut s, depth, task_count);
+  let solved = Instant::now();
+  let mut code = 0;
+  print!("answer=");
+  match answer {
+    Answer::Sat => {
+      print!("sat");
+      code = 10;
+    },
+    Answer::Unsat => {
+      print!("unsat");
+      code = 20;
+    },
+    Answer::Unknown => {
+      print!("unknown");
+    }
+  }
+  print!(" read_s=");
+  print(read.duration_since(&start).as_secs_f64());
+  print!(" solve_s=");
+  print(solved.duration_since(&read).as_secs_f64());
+  print!(" vars=");
+  print(s.num_vars());
+  print!(" tasks=");
+  print(task_count);
+  print!(" cubes=");
+  print(cs.num_cubes());
+  print!(" unsat_cubes=");
+  print(cs.num_unsat_cubes());
+  print!(" conflicts=");
+  print(cs.num_conflicts());
+  if code == 10 {
+    let mut values = Vec<bool>::new();
+    for v in 1..(s.num_vars() + 1) {
+      values.push(cs.value(v));
+    }
+    print!(" model=");
+    if holds(&values, text, len) {
+      print!("ok");
+    } else {
+      print!("wrong");
+      code = 1;
+    }
+  }
+  print!("\n");
+  return code;
+}
+
+// The number in the environment variable `name`: `fallback` when the variable is not set, and -1
+// when it holds a character that is not a digit.
+fn env_number(root : &Root, name : &String, fallback : i64) -> i64 {
+  match root.env.var(name) {
+    Result<String, EnvError>::Ok(t) => {
+      let mut n = 0i64;
+      for k in 0..t.len() {
+        if !is_digit(t.byte(k)) {
+          return -1i64;
+        }
+        n = n * 10i64 + i64::from(t.byte(k) - 48u8);
+      }
+      return n;
+    },
+    Result<String, EnvError>::Err(_e) => {
+      return fallback;
+    }
+  }
+}
+
 fn main(root : Root) -> i32 {
   let name = String::from_literal("VX_SAT_CNF");
   let proof_name = String::from_literal("VX_SAT_LRAT");
@@ -128,25 +216,23 @@ fn main(root : Root) -> i32 {
     Result<String, EnvError>::Err(_e) => {}
   }
   // The most steps of the search, or 0 for no limit.
-  let mut steps = 0i64;
-  match root.env.var(&String::from_literal("VX_SAT_STEPS")) {
-    Result<String, EnvError>::Ok(t) => {
-      for k in 0..t.len() {
-        if !is_digit(t.byte(k)) {
-          eprint!("VX_SAT_STEPS must be a number\n");
-          return 1;
-        }
-        steps = steps * 10i64 + i64::from(t.byte(k) - 48u8);
-      }
-    },
-    Result<String, EnvError>::Err(_e) => {}
+  let steps_name = String::from_literal("VX_SAT_STEPS");
+  let steps = env_number(&root, &steps_name, 0i64);
+  // The depth of the tree of cubes, or 0 for no cubes, and the number of tasks for the cubes.
+  let cubes_name = String::from_literal("VX_SAT_CUBES");
+  let depth = env_number(&root, &cubes_name, 0i64);
+  let tasks_name = String::from_literal("VX_SAT_TASKS");
+  let task_count = env_number(&root, &tasks_name, available_parallelism());
+  if steps < 0i64 || depth < 0i64 || task_count < 1i64 {
+    eprint!("VX_SAT_STEPS, VX_SAT_CUBES and VX_SAT_TASKS must be numbers, and VX_SAT_TASKS above 0\n");
+    return 1;
   }
   let mut code = 1;
   match root.env.var(&name) {
     Result<String, EnvError>::Ok(path) => {
       match map_file(&root.files, &path) {
         Option<Mapping>::Some(m) => {
-          code = run(&m, &root.files, &proof_path, steps);
+          code = run(&m, &root.files, &proof_path, steps, depth, task_count);
         },
         Option<Mapping>::None() => {
           eprint!("cannot read the file in VX_SAT_CNF\n");
@@ -162,10 +248,13 @@ fn main(root : Root) -> i32 {
 
 // Solves the formula in `m`, prints the result line, and returns the exit code. After `unsat`,
 // it writes the proof to `proof_path` when that name is not empty. A `steps` above 0 limits the
-// search.
-fn run(m : &Mapping, files : &Files, proof_path : &String, steps : i64) -> i32 {
+// search. A `depth` above 0 solves the formula in cubes, on `task_count` tasks.
+fn run(m : &Mapping, files : &Files, proof_path : &String, steps : i64, depth : i64, task_count : i64) -> i32 {
   let text = m.as_ptr();
   let len = m.len();
+  if depth > 0i64 {
+    return run_cubes(text, len, depth as i32, task_count);
+  }
   let start = Instant::now();
   let mut s = Solver::new();
   if proof_path.len() > 0 {
@@ -231,8 +320,12 @@ fn run(m : &Mapping, files : &Files, proof_path : &String, steps : i64) -> i32 {
   print!(" forced_both_ways=");
   print(s.num_forced_both_ways());
   if code == 10 {
+    let mut values = Vec<bool>::new();
+    for v in 1..(s.num_vars() + 1) {
+      values.push(s.value(v));
+    }
     print!(" model=");
-    if holds(&s, text, len) {
+    if holds(&values, text, len) {
       print!("ok");
     } else {
       print!("wrong");

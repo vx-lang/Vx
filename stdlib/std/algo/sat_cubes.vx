@@ -1,0 +1,195 @@
+//===- sat_cubes.vx - Vx Standard Library --------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Solves a SAT problem on several tasks, as cube-and-conquer solvers do. `Solver::split_cubes`
+// splits the problem into cubes. Each task takes a cube, and solves the problem with the literals
+// of the cube as unit clauses. The problem has a solution when a cube has one, and no solution
+// when no cube has one. One more task solves the whole problem, with no cube, so a problem that
+// one solver solves fast stays fast.
+//===----------------------------------------------------------------------===//
+
+import core::option;
+import core::panic;
+import core::result;
+import core::sync::atomic;
+import std::algo::sat;
+import std::sync::jobs;
+import std::vec;
+
+/// The number of steps that a task searches before it checks whether another task found a
+/// solution.
+const SLICE_STEPS : i64 = 1000000i64;
+
+// What the solver of one cube found.
+const CUBE_SAT : i32 = 10;
+const CUBE_UNSAT : i32 = 20;
+const CUBE_STOPPED : i32 = 0;
+
+// No cube has a solution yet.
+const NO_CUBE : i32 = -1;
+
+/// Solves a SAT problem in cubes, on several tasks. After `solve`, `value` reads the solution,
+/// and the counts tell what the solvers of the cubes did.
+struct CubeSolver {
+  // After `Sat`, the value of each variable: variable `v` is at `v - 1`.
+  values : Vec<bool>,
+  cubes : i32,
+  unsat_cubes : i32,
+  conflicts : i64,
+}
+
+// What the solver of one cube found: CUBE_SAT with the values, CUBE_UNSAT, or CUBE_STOPPED when
+// another cube had a solution first.
+struct CubeOutcome {
+  code : i32,
+  values : Vec<bool>,
+  conflicts : i64,
+}
+
+impl CubeSolver {
+  pub fn new() -> CubeSolver {
+    return CubeSolver {
+      values: Vec<bool>::new(), cubes: 0, unsat_cubes: 0, conflicts: 0i64
+    };
+  }
+
+  /// Solves the clauses of `problem` with the cubes of `problem.split_cubes(depth)`, on at most
+  /// `task_count` tasks. The first task solves the whole problem. `problem` must keep its clauses
+  /// (`Solver::keep_input_clauses`). When a cube has a solution, or the whole problem has an
+  /// answer, the other solvers stop. So the solution can depend on the order in which the tasks
+  /// run, but the answer does not. The answer is `Unknown` only when the `tasks` block around the
+  /// call is cancelled.
+  pub fn solve(self : &mut CubeSolver, problem : &mut Solver, depth : i32, task_count : i64) -> Answer {
+    let cubes = problem.split_cubes(depth);
+    // Job 0 has no literals: it is the whole problem.
+    let mut jobs = Vec<Vec<i32>>::new();
+    jobs.push(Vec<i32>::new());
+    for c in 0..cubes.len() {
+      let mut cube = Vec<i32>::new();
+      for i in 0..cubes[c].len() {
+        cube.push(cubes[c].get(i));
+      }
+      jobs.push(cube);
+    }
+    let shared : &Solver = problem;
+    let done = AtomicBool::new(false);
+    let result : Result<Vec<CubeOutcome>, RunJobsError> = run_jobs(&jobs, task_count, | job : &Vec<i32> | -> CubeOutcome {
+      solve_cube(shared, job, &done)
+    });
+    self.values.clear();
+    self.cubes = cubes.len();
+    self.unsat_cubes = 0;
+    self.conflicts = 0i64;
+    let mut sat = NO_CUBE;
+    let mut whole_unsat = false;
+    match result {
+      Result<Vec<CubeOutcome>, RunJobsError>::Ok(outcomes) => {
+        for i in 0..outcomes.len() {
+          let o = outcomes.get_ref(i);
+          self.conflicts += o.conflicts;
+          if o.code == CUBE_UNSAT && i == 0 {
+            whole_unsat = true;
+          }
+          if o.code == CUBE_UNSAT && i > 0 {
+            self.unsat_cubes += 1;
+          }
+          if o.code == CUBE_SAT && sat == NO_CUBE {
+            sat = i;
+            for v in 0..o.values.len() {
+              self.values.push(o.values.get(v));
+            }
+          }
+        }
+      },
+      Result<Vec<CubeOutcome>, RunJobsError>::Err(_e) => {
+        return Answer::Unknown;
+      }
+    }
+    if sat != NO_CUBE {
+      return Answer::Sat;
+    }
+    if !whole_unsat && self.unsat_cubes != self.cubes {
+      panic("CubeSolver::solve: a cube has no answer, and no cube has a solution. This is a bug in std::algo::sat_cubes.");
+    }
+    return Answer::Unsat;
+  }
+
+  /// The value of variable `v` in the solution of the last `Sat` answer.
+  pub fn value(self : &CubeSolver, v : i32) -> bool {
+    if v < 1 || v > self.values.len() {
+      panic("CubeSolver::value: no such variable, or no solution");
+    }
+    return self.values.get(v - 1);
+  }
+
+  /// The number of cubes of the last `solve`.
+  pub fn num_cubes(self : &CubeSolver) -> i32 {
+    return self.cubes;
+  }
+
+  /// The number of cubes of the last `solve` that have no solution. It does not count the cubes
+  /// whose solvers stopped.
+  pub fn num_unsat_cubes(self : &CubeSolver) -> i32 {
+    return self.unsat_cubes;
+  }
+
+  /// The conflicts of the solvers of all cubes of the last `solve`.
+  pub fn num_conflicts(self : &CubeSolver) -> i64 {
+    return self.conflicts;
+  }
+}
+
+// Solves `problem` with the literals of `cube` as unit clauses. Stops early when `done` is set.
+// Sets `done` when it finds a solution, or when `cube` is empty and the problem has none.
+fn solve_cube(problem : &Solver, cube : &Vec<i32>, done : &AtomicBool) -> CubeOutcome {
+  let mut s = Solver::new();
+  while s.num_vars() < problem.num_vars() {
+    let _v = s.new_var();
+  }
+  s.add_input_clauses_of(problem);
+  for i in 0..cube.len() {
+    let mut unit = Vec<i32>::new();
+    unit.push(cube.get(i));
+    s.add_clause(&unit);
+  }
+  s.set_step_limit(SLICE_STEPS);
+  s.start_search();
+  let mut values = Vec<bool>::new();
+  loop {
+    match s.search() {
+      Stop::Full => {
+        for v in 1..(s.num_vars() + 1) {
+          values.push(s.value(v));
+        }
+        s.finish();
+        done.store(true, AtomicOrdering::Relaxed);
+        return CubeOutcome {
+          code: CUBE_SAT, values: values, conflicts: s.num_conflicts()
+        };
+      },
+      Stop::Partial => {},
+      Stop::Unsat => {
+        if cube.len() == 0 {
+          done.store(true, AtomicOrdering::Relaxed);
+        }
+        return CubeOutcome {
+          code: CUBE_UNSAT, values: values, conflicts: s.num_conflicts()
+        };
+      },
+      Stop::Unknown => {
+        if done.load(AtomicOrdering::Relaxed) {
+          return CubeOutcome {
+            code: CUBE_STOPPED, values: values, conflicts: s.num_conflicts()
+          };
+        }
+      }
+    }
+  }
+  return CubeOutcome {
+    code: CUBE_STOPPED, values: values, conflicts: s.num_conflicts()
+  };
+}

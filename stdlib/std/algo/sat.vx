@@ -74,6 +74,8 @@ const ELIM_CLAUSE_LIMIT : i32 = 20;
 const PROBE_FIRST : i64 = 2000i64;
 const PROBE_INTERVAL : i64 = 5000i64;
 const PROBE_PERCENT : i64 = 10i64;
+// The number of variables that `split_cubes` measures at each node of its tree.
+const SPLIT_CANDIDATES : i32 = 100;
 
 // Appends the decimal digits of `v` to `out`, after a `-` when `v` is negative.
 fn push_decimal(out : &mut Vec<u8>, v : i64) -> void {
@@ -153,6 +155,9 @@ struct Solver {
   proof : Vec<i32>,
   // Where each step starts in `proof`.
   proof_starts : Vec<i32>,
+  // Whether `add_clause` keeps a copy of each clause in `inputs`: its literals and then 0.
+  keep_inputs : bool,
+  inputs : Vec<i32>,
   // For each variable with a value at level 0: the id of a unit clause that gives the value.
   unit_id : Vec<i32>,
   // For each variable: its place on the trail, so that hints can go in the order of the trail.
@@ -256,6 +261,8 @@ impl Solver {
       proof_on : false,
       proof : Vec<i32>::new(),
       proof_starts : Vec<i32>::new(),
+      keep_inputs : false,
+      inputs : Vec<i32>::new(),
       unit_id : Vec<i32>::new(),
       trail_pos : Vec<i32>::new(),
       var_stamp : Vec<i64>::new(),
@@ -344,6 +351,12 @@ impl Solver {
     }
     let id = self.next_id;
     self.next_id += 1;
+    if self.keep_inputs {
+      for i in 0..lits.len() {
+        self.inputs.push(lits.get(i));
+      }
+      self.inputs.push(0);
+    }
     if !self.ok {
       return;
     }
@@ -528,6 +541,34 @@ impl Solver {
     return self.next_id - 1;
   }
 
+  /// Makes `add_clause` keep a copy of each clause, for `add_input_clauses_of`. Call it before the
+  /// first `add_clause`.
+  pub fn keep_input_clauses(self : &mut Solver) -> void {
+    if self.next_id != 1 {
+      panic("Solver::keep_input_clauses: called after add_clause");
+    }
+    self.keep_inputs = true;
+  }
+
+  /// Adds the clauses that `other` got from `add_clause`, in the same order. So clause `i` of
+  /// `other` gets the LRAT id `i` here too, when this solver has no clauses yet. `other` must keep
+  /// them (`keep_input_clauses`).
+  pub fn add_input_clauses_of(self : &mut Solver, other : &Solver) -> void {
+    if !other.keep_inputs {
+      panic("Solver::add_input_clauses_of: the other solver does not keep its clauses. Call keep_input_clauses on it first.");
+    }
+    let mut clause = Vec<i32>::new();
+    for i in 0..other.inputs.len() {
+      let x = other.inputs.get(i);
+      if x == 0 {
+        self.add_clause(&clause);
+        clause.clear();
+      } else {
+        clause.push(x);
+      }
+    }
+  }
+
   /// The number of steps of the proof. Step `k`, from 0, has the LRAT id
   /// `num_input_clauses() + k + 1`. After `Unsat`, the last step is the empty clause.
   pub fn proof_len(self : &Solver) -> i32 {
@@ -630,6 +671,8 @@ impl Solver {
     self.proof_on = false;
     self.proof.clear();
     self.proof_starts.clear();
+    self.keep_inputs = false;
+    self.inputs.clear();
     self.unit_id.clear();
     self.trail_pos.clear();
     self.var_stamp.clear();
@@ -796,6 +839,34 @@ impl Solver {
     }
     self.probe_next = 0;
     self.probe_round(-1i64, false);
+  }
+
+  /// Splits the problem into cubes, for solvers that run at the same time. A cube is a list of
+  /// DIMACS literals. The cubes are the leaves of a tree with at most `depth` levels. Each node
+  /// makes one variable true in one child and false in the other, so each assignment makes the
+  /// literals of exactly one cube true. A node takes the variable whose two values force the most
+  /// literals: the product of the two counts, as a lookahead solver measures it. A node where unit
+  /// propagation finds a false clause is a leaf. Call it before a search.
+  pub fn split_cubes(self : &mut Solver, depth : i32) -> Vec<Vec<i32>> {
+    if self.trail_lim.len() != 0 {
+      panic("Solver::split_cubes: called during a search. Call it before a search, or after `finish`.");
+    }
+    let mut cubes = Vec<Vec<i32>>::new();
+    let mut cube = Vec<i32>::new();
+    if self.ok {
+      let conflict = self.propagate();
+      if conflict != NONE {
+        self.derive_empty(conflict);
+        self.ok = false;
+      }
+    }
+    if !self.ok {
+      cubes.push(cube);
+      return cubes;
+    }
+    let candidates = self.split_candidates();
+    self.split_node(depth, &candidates, &mut cube, &mut cubes);
+    return cubes;
   }
 
   /// Starts a search that `search` makes in parts. Between the parts, the caller can read the
@@ -2367,6 +2438,109 @@ impl Solver {
   fn undo_probe(self : &mut Solver) -> void {
     self.uncount_theory(self.trail_lim.get(0));
     self.unassign_to(0, false);
+  }
+
+  // The variables that `split_cubes` may split on: the SPLIT_CANDIDATES variables in the most
+  // clauses, from 0.
+  fn split_candidates(self : &Solver) -> Vec<i32> {
+    let n = self.num_vars();
+    let mut count = Vec<i64>::new();
+    for _v in 0..n {
+      count.push(0i64);
+    }
+    let mut c = 0;
+    while c < self.arena.len() {
+      let size = self.arena.get(c);
+      if (self.arena.get(c + 1) & DELETED) == 0 {
+        for i in 0..size {
+          let v = var_of(self.arena.get(c + HEADER + i));
+          count.set(v, count.get(v) + 1i64);
+        }
+      }
+      c += HEADER + size;
+    }
+    let mut out = Vec<i32>::new();
+    while out.len() < SPLIT_CANDIDATES {
+      let mut best = NONE;
+      for v in 0..n {
+        if count.get(v) > 0i64 && (best == NONE || count.get(v) > count.get(best)) {
+          best = v;
+        }
+      }
+      if best == NONE {
+        break;
+      }
+      out.push(best);
+      count.set(best, 0i64);
+    }
+    return out;
+  }
+
+  // Adds to `cubes` the leaves under the node of the decisions in `cube`, with at most `depth`
+  // more levels.
+  fn split_node(self : &mut Solver, depth : i32, candidates : &Vec<i32>, cube : &mut Vec<i32>, cubes : &mut Vec<Vec<i32>>) -> void {
+    let mut x = NONE;
+    if depth > 0 {
+      x = self.best_split(candidates);
+    }
+    if x == NONE {
+      let mut leaf = Vec<i32>::new();
+      for i in 0..cube.len() {
+        leaf.push(cube.get(i));
+      }
+      cubes.push(leaf);
+      return;
+    }
+    let level = self.trail_lim.len();
+    for side in 0..2 {
+      let l = x ^ side;
+      cube.push(to_dimacs(l));
+      self.trail_lim.push(self.trail.len());
+      self.enqueue(l, NONE, 0);
+      if self.propagate() != NONE {
+        self.split_node(0, candidates, cube, cubes);
+      } else {
+        self.split_node(depth - 1, candidates, cube, cubes);
+      }
+      self.uncount_theory(self.trail_lim.get(level));
+      self.unassign_to(level, false);
+      let _gone = cube.pop();
+    }
+  }
+
+  // The positive literal of the candidate without a value whose two values force the most
+  // literals, or NONE when each candidate has a value.
+  fn best_split(self : &mut Solver, candidates : &Vec<i32>) -> i32 {
+    let mut best = NONE;
+    let mut best_score = -1i64;
+    for i in 0..candidates.len() {
+      let v = candidates.get(i);
+      if self.values.get(2 * v) == UNSET {
+        let score = (self.forced_by(2 * v) + 1i64) * (self.forced_by(2 * v + 1) + 1i64);
+        if score > best_score {
+          best_score = score;
+          best = 2 * v;
+        }
+      }
+    }
+    return best;
+  }
+
+  // The number of literals that literal `l` forces at the current level, or 0 when it makes a
+  // clause false. It leaves the values as they were.
+  fn forced_by(self : &mut Solver, l : i32) -> i64 {
+    let level = self.trail_lim.len();
+    let start = self.trail.len();
+    self.trail_lim.push(start);
+    self.enqueue(l, NONE, 0);
+    let conflict = self.propagate();
+    let forced = i64::from(self.trail.len() - start - 1);
+    self.uncount_theory(start);
+    self.unassign_to(level, false);
+    if conflict != NONE {
+      return 0i64;
+    }
+    return forced;
   }
 
   // Takes the variables of `watch_value` on the trail from place `start` off the count.
