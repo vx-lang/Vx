@@ -2516,10 +2516,11 @@ impl CompilerDriver {
     }
 }
 
-/// Upstream's `convert-linalg-to-loops` and `convert-vector-to-llvm` merge blocks, so they run
-/// only on the functions that have a linalg or a vector op. Shared with src/codegen/mod.rs.
+/// `vx-linalg-to-loops` and `convert-vector-to-llvm` run only on the functions that have a
+/// linalg or a vector op. `convert-vector-to-llvm` merges blocks, and the other functions keep
+/// their blocks. Shared with src/codegen/mod.rs.
 pub(crate) const LINALG_TO_LOOPS: &str =
-    "vx-on-functions-using{dialect=linalg pipeline=convert-linalg-to-loops}";
+    "vx-on-functions-using{dialect=linalg pipeline=vx-linalg-to-loops}";
 pub(crate) const VECTOR_TO_LLVM: &str =
     "vx-on-functions-using{dialect=vector pipeline=convert-vector-to-llvm}";
 
@@ -2597,8 +2598,8 @@ fn get_optimization_pipeline(
         // `vx-to-llvm` expands a lane matmul on the CPU, which converts fp8 tiles to f32.
         passes.push("vx-expand-narrow-floats".to_string());
         passes.push("arith-expand{include-bf16=true}".to_string());
-        // No pass from here on merges blocks, except in a function with a linalg or a vector
-        // op. See `ExpandStridedMetadataPass` in src/dialect/VxLowering.cpp.
+        // No pass from here on merges blocks, except in a function with a vector op. See
+        // `ExpandStridedMetadataPass` in src/dialect/VxLowering.cpp.
         passes.push(LINALG_TO_LOOPS.to_string());
         passes.push("func.func(lower-affine)".to_string());
         passes.push("convert-scf-to-cf".to_string());

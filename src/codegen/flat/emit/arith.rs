@@ -285,7 +285,7 @@ impl FnEmit<'_> {
 
     /// Elementwise arithmetic over a whole tensor, into a fresh buffer of the result shape:
     /// `linalg.{add,sub,mul,div}` over two operand memrefs of the result's element type, which
-    /// is what the oracle emits and what `convert-linalg-to-loops` (or the vectorize pipeline's
+    /// is what the oracle emits and what `vx-linalg-to-loops` (or the vectorize pipeline's
     /// affine route) already lowers. A scalar operand (`t * 2.0` on a rank-1 tensor) or a half
     /// operand that widens to f32 needs a `linalg.generic`. A `?` in the result shape is read
     /// off the first tensor operand.
