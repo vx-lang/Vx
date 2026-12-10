@@ -1,0 +1,24 @@
+//===- clone_of_a_vec_element_does_not_keep_the_vec_borrowed.vx - Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// `clone` returns a `BigInt` that owns its limbs, so the copy holds no borrow of the vector.
+// The vector is free to change while the copy is in use (#4931).
+//
+// CHECK: {{^}}6{{$}}
+import std::bigint;
+import std::vec;
+
+fn main() -> i32 {
+  let mut c = Vec<BigInt>::new();
+  c.push(BigInt::from_i64(6i64));
+  let ck = c.get_ref(0).clone();
+  c.set(0, BigInt::from_i64(1i64));
+  println!("{}", ck.to_string());
+  return 0;
+}

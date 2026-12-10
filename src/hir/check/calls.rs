@@ -4441,7 +4441,7 @@ impl<'a> TypeChecker<'a> {
                 let receiver_is_a_call = matches!(&**obj, Expr::MethodCall(_));
                 // Found before the check too: the place that the call uses after its arguments.
                 let receiver_place = Self::place_used_after_arguments(obj);
-                let before_operands = if args.is_empty() {
+                let before_operands = if args.is_empty() && !receiver_is_a_call {
                     None
                 } else {
                     self.borrows_before_the_operands()
@@ -4865,13 +4865,19 @@ impl<'a> TypeChecker<'a> {
                         !matches!(&ret_ty, Type::Scalar(ElementType::Generic(_)))
                             && !self.type_can_hold_reference(&ret_ty);
                     if holds_no_reference && !self.speculating {
-                        for (base, snap) in &borrowed_snapshots {
-                            let prev: &[BorrowRecord] = snap.as_deref().unwrap_or(&[]);
-                            self.borrow.retain_present(
-                                base.as_str(),
-                                prev,
-                                self.current_assignment_target.borrower().as_deref(),
-                            );
+                        if let Some(before) = &before_operands {
+                            let bases: Vec<crate::symbol::Symbol> =
+                                self.borrow.snapshot().into_keys().collect();
+                            for base in bases {
+                                let prev: &[BorrowRecord] =
+                                    before.get(&base).map(Vec::as_slice).unwrap_or(&[]);
+                                self.borrow.retain_present(
+                                    base.as_ref(),
+                                    prev,
+                                    self.current_assignment_target.borrower().as_deref(),
+                                );
+                            }
+                        }
                         }
                     }
                     // A returned reference keeps the receiver borrowed while it is used.
