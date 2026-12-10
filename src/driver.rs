@@ -1960,6 +1960,11 @@ impl CompilerDriver {
                 | Action::EmitPtx
                 | Action::EmitMsl
         );
+        // The target of the module is what the host model answers: the `--host`
+        // file, or a host the program itself declares. An arch no target has
+        // (`applegpu`, `spirv64`) is refused rather than defaulted to the
+        // native one, with the same message every action that builds for a
+        // declared host gives.
         let target = self.declared_build_target(host_decl)?;
         if let Some(spec) = &target {
             let native = host_decl.is_some_and(|d| d.native);

@@ -11119,11 +11119,13 @@ struct SimdTarget {
   }
 };
 
-/// `vx.lookup` and `vx.lookup_or_zero` as one instruction where the target has
-/// one: `pshufb` on x86-64 with SSSE3, `tbl` on AArch64, and `swizzle` on
-/// wasm32 with `simd128`. For `vx.lookup_or_zero`, an `and` with 0x8F makes an
-/// index below 128 one below 16, and the others stay at 128 or more. Any
-/// other target gets `expandLookup`.
+/// `vx.lookup_or_zero` as one instruction where the target has one with the
+/// same rule: `pshufb` on x86-64 with SSSE3, `tbl` on AArch64, and `swizzle` on
+/// wasm32 with `simd128`. `tbl` and `swizzle` give
+/// 0 for an index of 16 or more, so an `and` with 0x8F comes first: an index
+/// below 128 becomes one below 16, and the others stay at 128 or more. Any
+/// other target gets one lane at a time and a `select`.
+/// `vx.lookup` uses the same instructions after an `and` with 15.
 ///
 /// The target is the triple of the module, or else the machine that runs the
 /// compiler. `llc` gets `-mcpu=native`, so SSSE3 is a feature of this machine.
@@ -11149,9 +11151,8 @@ template <class Op> struct LookupLowering : public OpRewritePattern<Op> {
                                           op.getIdx(), zeroHigh));
       return success();
     }
-    // `swizzle` and `tbl` give 0 for an index of 16 or more, so an `and` keeps
-    // the index in range first. `pshufb` reads only the low 4 bits and gives 0
-    // when bit 7 is set, so `vx.lookup_or_zero` needs no `and` there.
+    // `pshufb` reads only the low 4 bits and gives 0 when bit 7 is set, so
+    // `vx.lookup_or_zero` needs no `and` there.
     Value index = op.getIdx();
     if (!zeroHigh || arch != llvm::Triple::x86_64) {
       Value mask = LLVM::ConstantOp::create(
@@ -11177,6 +11178,10 @@ template <class Op> struct LookupLowering : public OpRewritePattern<Op> {
 ///   step of Newton's method, and the relative error is below 2^-12.
 ///
 /// Any other target or vector gets `1 / sqrt(x)`, which has no error.
+///
+/// The module attribute `vx.cpu_features`, a list of feature names, gives the
+/// features of the target. `SimdTarget` says when they are the features of the
+/// machine that runs the compiler, because `llc` gets `-mcpu=native`.
 struct RsqrtEstimateOpLowering : public OpRewritePattern<vx::RsqrtEstimateOp> {
   using OpRewritePattern<vx::RsqrtEstimateOp>::OpRewritePattern;
 

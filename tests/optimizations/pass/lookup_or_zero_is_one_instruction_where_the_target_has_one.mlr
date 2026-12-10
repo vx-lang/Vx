@@ -6,16 +6,15 @@
 //
 //===----------------------------------------------------------------------===//
 // `vx.lookup_or_zero` gives lane `idx[k] & 15` of a table of 16 bytes, or 0 when `idx[k]` is
-// 128 or more. `vx.lookup` gives the same lane, with no 0. `vx-to-llvm` writes each one for the
-// target that the module names:
+// 128 or more. `vx-to-llvm` writes it for the target that the module names:
 //
 // - AArch64: an `and` of the indices with 0x8F (-113 as `i8`), then one `tbl`, which gives 0
-//   for an index of 16 or more. `vx.lookup` uses 15 in place of 0x8F.
-// - Wasm32 with `simd128`: the same, with one `llvm.wasm.swizzle`.
-// - x86-64 with SSSE3: one `pshufb`. Only `vx.lookup` does `& 15` first.
-// - A target with no such instruction, here riscv64 and wasm32 without `simd128`: the indices
-//   `& 15`, 16 lane reads, and for `vx.lookup_or_zero` a `select` that gives 0 where an index
-//   is below 0 as `i8`, so 128 or more.
+//   for an index of 16 or more.
+// - A target with no such instruction, here riscv64: the indices `& 15`, 16 lane reads, and a
+//   `select` that gives 0 where an index is below 0 as `i8`, so 128 or more.
+// - Wasm32 with `simd128`: as AArch64, with one `swizzle`. Without `simd128`, as riscv64.
+// - x86-64 with SSSE3: one `pshufb`.
+// `vx.lookup` is the same with 15 in place of 0x8F, an `and` before `pshufb`, and no `select`.
 //
 // vector_lookup_reverse_and_select_take_few_instructions_on_x86_64.vx checks the `pshufb` of
 // x86-64.
