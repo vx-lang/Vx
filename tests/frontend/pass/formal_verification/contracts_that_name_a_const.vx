@@ -1,0 +1,90 @@
+//===- contracts_that_name_a_const.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: 1 1 1 1 1 50 0 3
+//
+// A `requires` or an `ensures` can name a module `const`. The prover uses the value of the
+// `const`, also where a local variable has its name. The compiler proves each contract below.
+
+const LIMIT : i32 = 2;
+const ON : bool = true;
+
+fn below(x : i32) -> i32
+requires x < LIMIT
+ensures return < LIMIT {
+  return x;
+}
+
+fn call_below() -> i32 {
+  return below(1);
+}
+
+fn call_below_with_a_local() -> i32 {
+  let LIMIT = 100;
+  print(LIMIT);
+  return below(1);
+}
+
+// The `ensures` of `below` gives the bound 2.
+fn bound_from_the_callee() -> i32
+ensures return < 2 {
+  let LIMIT = 100;
+  print(LIMIT);
+  return below(1);
+}
+
+// The `requires` of the function proves the `requires` of `below`.
+fn pass_on(n : i32) -> i32
+requires n < LIMIT {
+  return below(n);
+}
+
+// The `ensures` of `below` proves the `ensures` of the function.
+fn same_bound() -> i32
+ensures return < LIMIT {
+  return below(1);
+}
+
+// A function with no `return` proves its `ensures` at its end.
+fn no_return(x : i32) -> void
+requires x < LIMIT
+ensures x < LIMIT {
+  print(x);
+}
+
+// A parameter with the name of the `const` hides it.
+fn below_a_parameter(x : i32, LIMIT : i32) -> i32
+requires x < LIMIT {
+  return x;
+}
+
+// An extent name with the name of the `const` hides it too.
+fn below_the_extent(t : &Tensor<f32, [?LIMIT]>, i : usize) -> f32
+requires i < LIMIT {
+  return t[i];
+}
+
+fn needs_on(x : i32) -> i32
+requires ON || x > 0 {
+  return x;
+}
+
+fn main() -> i32 {
+  let a = call_below();
+  let b = call_below_with_a_local();
+  let c = bound_from_the_callee();
+  let d = pass_on(1);
+  let e = same_bound();
+  let f = below_a_parameter(50, 100);
+  let g = needs_on(0);
+  no_return(1);
+  let t = Tensor<f32, [5]>::fill(3.0);
+  let h = below_the_extent(&t, 4) as i32;
+  println!("{} {} {} {} {} {} {} {}", a, b, c, d, e, f, g, h);
+  return 0;
+}

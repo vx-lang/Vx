@@ -1,0 +1,91 @@
+//===- a_reference_copied_in_an_inner_loop_holds_in_the_outer_loop.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The outer loop leaves a reference to `v` in `a` for its next pass. In that pass an inner loop
+// copies `a` to another variable and then ends. The copy still holds the reference in the rest of
+// the outer pass, so `v` cannot change there.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+import std::vec;
+
+fn one(x : i64) -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(x);
+  return v;
+}
+
+// The `break` ends only the inner loop. The outer pass goes on with the copy in `b`.
+fn a_copy_before_a_break_of_the_inner_loop(c : bool) -> i64 {
+  let mut v = one(5i64);
+  let w = one(7i64);
+  let mut a = w.get_ref(0);
+  let mut b = w.get_ref(0);
+  for i in 0..3 {
+    loop {
+      if c {
+        b = a;
+        break;
+      }
+      break;
+    }
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    println!("{}", *b);
+    a = v.get_ref(0);
+  }
+  return *b;
+}
+
+// The `continue` starts the next pass of the inner loop only.
+fn a_copy_before_a_continue_of_the_inner_loop(c : bool) -> i64 {
+  let mut v = one(5i64);
+  let w = one(7i64);
+  let mut a = w.get_ref(0);
+  let mut b = w.get_ref(0);
+  for i in 0..3 {
+    for j in 0..2 {
+      if c {
+        b = a;
+        continue;
+      }
+    }
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    println!("{}", *b);
+    a = v.get_ref(0);
+  }
+  return *b;
+}
+
+// The first inner pass copies `a` to `b`. The second inner pass copies `b` to `d`.
+fn a_copy_that_takes_two_passes_of_the_inner_loop() -> i64 {
+  let mut v = one(5i64);
+  let w = one(7i64);
+  let mut a = w.get_ref(0);
+  let mut b = w.get_ref(0);
+  let mut d = w.get_ref(0);
+  for i in 0..3 {
+    for j in 0..2 {
+      d = b;
+      b = a;
+    }
+    b = w.get_ref(0);
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    println!("{}", *d);
+    d = w.get_ref(0);
+    a = v.get_ref(0);
+  }
+  return *a;
+}
+
+fn main() -> i32 {
+  println!("{}", a_copy_before_a_break_of_the_inner_loop(true));
+  println!("{}", a_copy_before_a_continue_of_the_inner_loop(true));
+  println!("{}", a_copy_that_takes_two_passes_of_the_inner_loop());
+  return 0;
+}

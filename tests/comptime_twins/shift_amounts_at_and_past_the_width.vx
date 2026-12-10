@@ -1,0 +1,50 @@
+//===- shift_amounts_at_and_past_the_width.vx - Vx Compiler -------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `comptime` block takes the amount of `<<` and `>>` modulo the bit width, as the program does
+// when it runs. So `1u8 << 9u8` is 2. A negative amount of a signed type uses its low bits, so
+// for an `i64` the amount -63 is 1.
+
+fn shift_left(a : u8, n : u8) -> u8 {
+  return a << n;
+}
+
+fn main() -> i32 {
+  let u8_left : u8 = comptime {
+    shift_left(1u8, 9u8)
+  };
+  println!("{}", u8_left);
+  let u8_right : u8 = comptime {
+    255u8 >> 9u8
+  };
+  println!("{}", u8_right);
+  let u4_left : u4 = comptime {
+    1u4 << 5u4
+  };
+  println!("{}", u4_left as i32);
+  let i32_right : i32 = comptime {
+    (0i32 - 8i32) >> 33i32
+  };
+  println!("{}", i32_right);
+  let u64_left : u64 = comptime {
+    1u64 << 64u64
+  };
+  println!("{}", u64_left);
+  let i64_negative : i64 = comptime {
+    1i64 << (0i64 - 63i64)
+  };
+  println!("{}", i64_negative);
+  let usize_left : usize = comptime {
+    1usize << 65usize
+  };
+  println!("{}", usize_left);
+  let u256_left : u256 = comptime {
+    3u256 << 257u256
+  };
+  println!("{}", u256_left);
+  return 0;
+}

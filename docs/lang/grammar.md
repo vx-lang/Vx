@@ -54,7 +54,9 @@ function_decl ::= "fn" identifier generic_params? "(" param_list? ")" ( "on" top
 // spelled `Transfer<A, B>` until Vx#353; the old name now names an edge lowering instead
 // (see `transfer_impl_decl`), so the two questions no longer share a word.
 where_clause ::= "where" reachable_constraint ( "," reachable_constraint )*
-reachable_constraint ::= "Reachable" "<" identifier "," identifier ">"
+reachable_constraint ::= "Reachable" "<" reachable_operand "," reachable_operand ">"
+// An identifier must name a topology parameter of the function (`<D : Topology>`).
+reachable_operand ::= identifier | topology
 
 generic_params ::= "<" ( generic_param ","? )* ">"
 generic_param ::= "const" identifier ":" type | identifier ( ":" bound ( "+" bound )* )?
@@ -239,8 +241,8 @@ placement ::= memory_space | topology
 // then resolved; a name that resolves to nothing is E3029 rather than being silently accepted.
 
 element_type ::=
-    | "i4" | "i8" | "i16" | "i32" | "i64" | "i128"
-    | "u4" | "u8" | "u16" | "u32" | "u64" | "u128"
+    | "i4" | "i8" | "i16" | "i32" | "i64" | "i128" | "i256"
+    | "u4" | "u8" | "u16" | "u32" | "u64" | "u128" | "u256"
     | "f16" | "bf16" | "f32" | "f64"
     | "bool"
 

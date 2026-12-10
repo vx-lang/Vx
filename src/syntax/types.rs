@@ -702,6 +702,9 @@ pub enum ElementType {
     U64,
     I128,
     U128,
+    /// The 256-bit integers. Every word of the EVM is 256 bits.
+    I256,
+    U256,
     /// The size type: 64 bits, from 0 to `i64::MAX`, so its top bit is always clear. See
     /// `docs/discussions/size_type.md`.
     USize,
@@ -927,9 +930,50 @@ pub enum Type {
     /// type, so binding it to a name does not discard it. A safe function is usable where an
     /// unsafe one is expected; the reverse is refused.
     Function(Vec<Type>, Box<Type>, bool),
-    Closure(Vec<Type>, Box<Type>),  // Fat pointer closure type
-    Const(Box<syntax::expr::Expr>), // E.g., generic const argument like `10`
+    Closure(Vec<Type>, Box<Type>), // Fat pointer closure type
+    Const(ConstArg),               // E.g., generic const argument like `10`
     Unknown,
+}
+
+/// A constant argument of a generic type, such as the `8 / 2` in `Grid<8 / 2>`. Two arguments
+/// are equal when they have the same value, so `Grid<8 / 2>` and `Grid<4>` are one type. An
+/// argument with no value, such as `N + 1`, equals the same expression in any other place.
+#[derive(Clone)]
+pub struct ConstArg(Box<syntax::expr::Expr>);
+
+impl ConstArg {
+    pub fn new(expr: syntax::expr::Expr) -> Self {
+        ConstArg(Box::new(expr))
+    }
+}
+
+impl std::ops::Deref for ConstArg {
+    type Target = syntax::expr::Expr;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ConstArg {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl std::fmt::Debug for ConstArg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl PartialEq for ConstArg {
+    fn eq(&self, other: &Self) -> bool {
+        use crate::syntax::identity::const_key;
+        match (const_key(&self.0), const_key(&other.0)) {
+            (Some(a), Some(b)) => a == b,
+            _ => self.0 == other.0,
+        }
+    }
 }
 
 pub trait Mangle {
@@ -997,6 +1041,19 @@ pub fn mangle_method(
 }
 
 impl Type {
+    /// The name of the struct or enum that this type names, and its type arguments: `Vec` and
+    /// `[i32]` for `Vec<i32>`. `None` for any other type.
+    pub fn nominal_with_args(&self) -> Option<(&Symbol, &[Type])> {
+        match self {
+            Type::Struct(name, _) | Type::Enum(name, _) => Some((name, &[])),
+            Type::GenericInstance(base, args) => match &**base {
+                Type::Struct(name, _) | Type::Enum(name, _) => Some((name, args)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// Each name that `?n` gives an extent anywhere in this type, also in a type inside it.
     pub fn all_extent_names(&self, out: &mut Vec<Symbol>) {
         match self {
@@ -1067,7 +1124,7 @@ impl Type {
                     self.clone()
                 }
             }
-            Type::Const(expr) => Type::Const(Box::new(expr.substitute(mapping))),
+            Type::Const(expr) => Type::Const(ConstArg::new(expr.substitute(mapping))),
             Type::GenericInstance(base, args) => {
                 let new_base = base.substitute(mapping);
                 let new_args = args.iter().map(|a| a.substitute(mapping)).collect();
@@ -1178,6 +1235,38 @@ impl Type {
                 params.iter().any(Type::has_generic_params) || ret.has_generic_params()
             }
             _ => false,
+        }
+    }
+
+    /// The type parameters still in the type: `T` for `Vec<T>` or `&T`.
+    pub fn generic_params(&self) -> Vec<Symbol> {
+        let mut names = Vec::new();
+        self.add_generic_params(&mut names);
+        names
+    }
+
+    fn add_generic_params(&self, names: &mut Vec<Symbol>) {
+        match self {
+            Type::Generic(name, _)
+            | Type::Scalar(ElementType::Generic(name))
+            | Type::Tensor(ElementType::Generic(name), ..)
+            | Type::Simd(ElementType::Generic(name), _) => names.push(name.clone()),
+            Type::GenericInstance(base, args) => {
+                base.add_generic_params(names);
+                args.iter().for_each(|a| a.add_generic_params(names));
+            }
+            Type::Borrow { inner, .. }
+            | Type::Ref(inner, _)
+            | Type::Pointer(inner, ..)
+            | Type::Verified(inner)
+            | Type::Distinct(inner)
+            | Type::DisjointRanges(inner)
+            | Type::Pinned(inner, _) => inner.add_generic_params(names),
+            Type::Function(params, ret, _) | Type::Closure(params, ret) => {
+                params.iter().for_each(|p| p.add_generic_params(names));
+                ret.add_generic_params(names);
+            }
+            _ => {}
         }
     }
 
@@ -1293,6 +1382,37 @@ impl Type {
 
 /// The value of a const generic argument written with numbers and `+ - * /`, as text: `3.14`,
 /// `-2`, or `3` for `1 + 2`. `None` for anything else.
+/// A constant argument as the program writes it: `8 / 2`, `N + 1`, `twice(2)`. An operand that
+/// is itself an operation gets parentheses, so `(1 + 2) * 3` keeps its order.
+fn const_arg_text(e: &crate::syntax::Expr) -> String {
+    use crate::syntax::expr::UnaryOp;
+    use crate::syntax::Expr;
+    let operand = |e: &Expr| match e {
+        Expr::BinaryOp(_) | Expr::RelationalOp(_) | Expr::LogicalOp(_) => {
+            format!("({})", const_arg_text(e))
+        }
+        _ => const_arg_text(e),
+    };
+    match e {
+        Expr::Number(n) => n.value.to_string(),
+        Expr::StringLiteral(s) => format!("\"{}\"", s.value),
+        Expr::Identifier(i) => i.name.to_string(),
+        Expr::BinaryOp(b) => format!("{} {} {}", operand(&b.lhs), b.op.symbol(), operand(&b.rhs)),
+        Expr::RelationalOp(b) => {
+            format!("{} {} {}", operand(&b.lhs), b.op.symbol(), operand(&b.rhs))
+        }
+        Expr::LogicalOp(b) => format!("{} {} {}", operand(&b.lhs), b.op.symbol(), operand(&b.rhs)),
+        Expr::UnaryOp(u) if u.op == UnaryOp::Try => format!("{}?", operand(&u.expr)),
+        Expr::UnaryOp(u) => format!("{}{}", u.op.symbol(), operand(&u.expr)),
+        Expr::MemberAccess(m) => format!("{}.{}", operand(&m.base), m.member),
+        Expr::FunctionCall(c) => {
+            let args: Vec<String> = c.args.iter().map(const_arg_text).collect();
+            format!("{}({})", c.name, args.join(", "))
+        }
+        other => format!("{{{other:?}}}"),
+    }
+}
+
 pub(crate) fn const_value_text(e: &crate::syntax::Expr) -> Option<String> {
     use crate::syntax::expr::{BinaryOp, UnaryOp};
     use crate::syntax::Expr;
@@ -1321,6 +1441,18 @@ pub(crate) fn const_value_text(e: &crate::syntax::Expr) -> Option<String> {
                     BinaryOp::Sub => l.checked_sub(r),
                     BinaryOp::Mul => l.checked_mul(r),
                     BinaryOp::Div if r != 0 => l.checked_div(r),
+                    BinaryOp::Rem if r != 0 => l.checked_rem(r),
+                    BinaryOp::BitAnd => Some(l & r),
+                    BinaryOp::BitOr => Some(l | r),
+                    BinaryOp::BitXor => Some(l ^ r),
+                    // The program takes the amount modulo the operand's width. This fold does
+                    // not know that width, so it leaves a negative or large amount unknown. It
+                    // also leaves a left shift that pushes out a bit unknown.
+                    BinaryOp::Shl => u32::try_from(r)
+                        .ok()
+                        .and_then(|r| l.checked_shl(r))
+                        .filter(|v| v >> (r as u32) == l),
+                    BinaryOp::Shr => u32::try_from(r).ok().and_then(|r| l.checked_shr(r)),
                     _ => None,
                 }
                 .map(Num::Int),
@@ -1349,6 +1481,15 @@ pub(crate) fn const_value_text(e: &crate::syntax::Expr) -> Option<String> {
     })
 }
 
+/// Panics when the name of a struct or an enum holds type arguments, such as `Vec<i32>`. A
+/// generic instance keeps its arguments as types, in a `GenericInstance`.
+pub fn assert_no_type_args_in_name(name: &str) {
+    assert!(
+        !name.contains('<'),
+        "the type name `{name}` holds its type arguments as text"
+    );
+}
+
 impl ElementType {
     /// The width in bits of an integer element type. `None` for a float or anything that
     /// is not an integer.
@@ -1362,6 +1503,7 @@ impl ElementType {
             I32 | U32 => 32,
             I64 | U64 | USize => 64,
             I128 | U128 => 128,
+            I256 | U256 => 256,
             _ => return None,
         })
     }
@@ -1370,13 +1512,13 @@ impl ElementType {
     /// `is_float` about the floating-point ones.
     pub fn is_signed_int(&self) -> bool {
         use ElementType::*;
-        matches!(self, I4 | I8 | I16 | I32 | I64 | I128)
+        matches!(self, I4 | I8 | I16 | I32 | I64 | I128 | I256)
     }
 
     /// Whether this is an unsigned integer, `usize` included. `bool` is not.
     pub fn is_unsigned_int(&self) -> bool {
         use ElementType::*;
-        matches!(self, U4 | U8 | U16 | U32 | U64 | U128 | USize)
+        matches!(self, U4 | U8 | U16 | U32 | U64 | U128 | U256 | USize)
     }
 
     /// Whether this and `other` are integers with the same number of bits, as `i8` and `u8`.
@@ -1471,6 +1613,7 @@ impl ElementType {
             ElementType::F32 | ElementType::I32 | ElementType::U32 => 32,
             ElementType::F64 | ElementType::I64 | ElementType::U64 | ElementType::USize => 64,
             ElementType::I128 | ElementType::U128 => 128,
+            ElementType::I256 | ElementType::U256 => 256,
             ElementType::Generic(_) => return None,
         })
     }
@@ -1488,34 +1631,22 @@ impl ElementType {
             return Some(text.parse::<u64>().is_ok_and(|v| v <= i64::MAX as u64));
         }
         let bits = self.bits()?;
-        let signed = match self {
-            ElementType::I4
-            | ElementType::I8
-            | ElementType::I16
-            | ElementType::I32
-            | ElementType::I64
-            | ElementType::I128 => true,
-            ElementType::U4
-            | ElementType::U8
-            | ElementType::U16
-            | ElementType::U32
-            | ElementType::U64
-            | ElementType::U128 => false,
-            _ => return None,
-        };
-        Some(if signed {
-            match text.parse::<i128>() {
-                // 128 bits is the widest we can hold, so a successful parse is in range.
-                Ok(_) if bits >= 128 => true,
-                Ok(v) => v >= -(1i128 << (bits - 1)) && v < (1i128 << (bits - 1)),
-                Err(_) => false,
-            }
+        if !self.is_signed_int() && !self.is_unsigned_int() {
+            return None;
+        }
+        // The text is plain decimal, with a `-` for a negative number: the parser has
+        // already turned hex, octal and binary into decimal and taken out each `_`.
+        let digits = text.strip_prefix('-').unwrap_or(text);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(false);
+        }
+        let value: num_bigint::BigInt = text.parse().expect("decimal digits");
+        let one = num_bigint::BigInt::from(1);
+        Some(if self.is_signed_int() {
+            let half = &one << (bits - 1);
+            -&half <= value && value < half
         } else {
-            match text.parse::<u128>() {
-                Ok(_) if bits >= 128 => true,
-                Ok(v) => v < (1u128 << bits),
-                Err(_) => false,
-            }
+            num_bigint::BigInt::from(0) <= value && value < (one << bits)
         })
     }
 }
@@ -1564,6 +1695,8 @@ impl std::fmt::Display for ElementType {
             ElementType::U64 => write!(f, "u64"),
             ElementType::I128 => write!(f, "i128"),
             ElementType::U128 => write!(f, "u128"),
+            ElementType::I256 => write!(f, "i256"),
+            ElementType::U256 => write!(f, "u256"),
             ElementType::USize => write!(f, "usize"),
             // The surface spelling, which is what `from_str` reads and what a machine
             // file or a type annotation writes. Debug still renders the variant.
@@ -1604,6 +1737,8 @@ impl std::str::FromStr for ElementType {
             "u64" => Ok(ElementType::U64),
             "i128" => Ok(ElementType::I128),
             "u128" => Ok(ElementType::U128),
+            "i256" => Ok(ElementType::I256),
+            "u256" => Ok(ElementType::U256),
             "usize" => Ok(ElementType::USize),
             "bool" | "Bool" => Ok(ElementType::Bool),
             _ => Err(format!("Unknown element type '{}'", s)),
@@ -1642,15 +1777,7 @@ impl std::fmt::Display for Type {
                 write!(f, ">")
             }
             Type::Generic(name, _) => write!(f, "{}", name),
-            Type::Const(expr) => {
-                if let syntax::expr::Expr::Number(n) = &**expr {
-                    write!(f, "{}", n.value)
-                } else if let syntax::expr::Expr::StringLiteral(s) = &**expr {
-                    write!(f, "\"{}\"", s.value)
-                } else {
-                    write!(f, "{{{:?}}}", expr)
-                }
-            }
+            Type::Const(expr) => write!(f, "{}", const_arg_text(expr)),
             // Without this a tensor reached the `{:?}` fallback, so a type error naming one
             // printed the whole dims AST -- `NumberExpr { value: "4", span: .. }` per extent.
             // An empty shape is rank 0 and prints as `[]`: `Tensor<f32>` does not parse.
@@ -1809,8 +1936,11 @@ impl Mangle for Type {
             }
             Type::Const(expr) => {
                 // Named by its value, so `3.14` and `3.140`, or `3` and `1 + 2`, are one
-                // function. An argument that does not fold keeps its syntax as the name.
-                let text = const_value_text(expr).unwrap_or_else(|| format!("{:?}", expr));
+                // function. An argument that does not fold is named by its syntax, without the
+                // places in the source, so `N + 1` written twice is one name.
+                let text = const_value_text(expr)
+                    .or_else(|| crate::syntax::identity::const_key(expr))
+                    .unwrap_or_else(|| format!("{:?}", expr));
                 let sanitized: String = text
                     .chars()
                     .map(|c| if c.is_alphanumeric() { c } else { '_' })
@@ -1855,6 +1985,93 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
+    fn parse(text: &str) -> Type {
+        crate::parser::types::parse_type_text(text).unwrap_or_else(|| panic!("{text} parses"))
+    }
+
+    /// Two constant arguments with one value are one type, wherever the program writes them.
+    /// Two with different values are two types.
+    #[test]
+    fn constant_arguments_with_one_value_are_one_type() {
+        assert_eq!(parse("Grid<8 / 2>"), parse("Grid<4>"));
+        assert_eq!(parse("Grid<(8 >> 1)>"), parse("Grid<4>"));
+        assert_eq!(parse("Grid<2 * 2>"), parse("Grid<   8 / 2>"));
+        // `N + 1` has no value yet. The same expression in another column is the same type.
+        assert_eq!(parse("Grid<N + 1>"), parse("Grid<   N  +  1>"));
+        assert_ne!(parse("Grid<N + 1>"), parse("Grid<N + 2>"));
+        assert_ne!(parse("Grid<8 / 2>"), parse("Grid<5>"));
+    }
+
+    /// An error names a constant argument as the program writes it.
+    #[test]
+    fn a_constant_argument_prints_as_the_program_writes_it() {
+        assert_eq!(parse("Grid<8 / 2>").to_string(), "Grid<8 / 2>");
+        assert_eq!(parse("Grid<(1 + 2) * N>").to_string(), "Grid<(1 + 2) * N>");
+        assert_eq!(parse("Grid<-N>").to_string(), "Grid<-N>");
+    }
+
+    /// `%`, the shifts and the bit operators fold. An operation with no value in `i128` does
+    /// not.
+    #[test]
+    fn integer_operators_fold_in_a_constant_argument() {
+        let value = |arg: &str| match parse(&format!("Grid<{arg}>")) {
+            Type::GenericInstance(_, args) => match &args[0] {
+                Type::Const(expr) => const_value_text(expr),
+                other => panic!("{arg} is not a constant argument: {other:?}"),
+            },
+            other => panic!("Grid<{arg}> is not a generic instance: {other:?}"),
+        };
+        assert_eq!(value("(7 % 3)").as_deref(), Some("1"));
+        assert_eq!(value("(1 << 3)").as_deref(), Some("8"));
+        assert_eq!(value("(-8 >> 1)").as_deref(), Some("-4"));
+        assert_eq!(value("(6 & 3)").as_deref(), Some("2"));
+        assert_eq!(value("(6 | 1)").as_deref(), Some("7"));
+        assert_eq!(value("(6 ^ 3)").as_deref(), Some("5"));
+        assert_eq!(value("(7 % 0)"), None);
+        assert_eq!(value("(1 << 128)"), None);
+        assert_eq!(value("(1 >> -1)"), None);
+        // The 1 moves into the sign bit, so the value is lost.
+        assert_eq!(value("(1 << 127)"), None);
+    }
+
+    /// A struct or an enum gives its name and no type arguments. An instance of a generic one
+    /// gives the name of the generic and its type arguments. Any other type gives nothing.
+    #[test]
+    fn a_struct_type_gives_its_name_and_its_type_arguments() {
+        let i32_ty = Type::Scalar(ElementType::I32);
+        let point = Type::Struct("Point".into(), None);
+        let vec_i32 = Type::GenericInstance(
+            Box::new(Type::Struct("Vec".into(), None)),
+            vec![i32_ty.clone()],
+        );
+        let option_i32 = Type::GenericInstance(
+            Box::new(Type::Enum("Option".into(), None)),
+            vec![i32_ty.clone()],
+        );
+        let name_and_args = |ty: &Type| {
+            ty.nominal_with_args()
+                .map(|(name, args)| (name.to_string(), args.to_vec()))
+        };
+        assert_eq!(name_and_args(&point), Some(("Point".into(), vec![])));
+        assert_eq!(
+            name_and_args(&Type::Enum("Color".into(), None)),
+            Some(("Color".into(), vec![]))
+        );
+        assert_eq!(
+            name_and_args(&vec_i32),
+            Some(("Vec".into(), vec![i32_ty.clone()]))
+        );
+        assert_eq!(
+            name_and_args(&option_i32),
+            Some(("Option".into(), vec![i32_ty.clone()]))
+        );
+        assert_eq!(name_and_args(&i32_ty), None);
+        assert_eq!(
+            name_and_args(&Type::Pointer(Box::new(point), None, false)),
+            None
+        );
+    }
+
     /// `usize` is 64 bits and unsigned, reads and prints as `usize`, and holds a literal up to
     /// the largest `i64` and no further.
     #[test]
@@ -1871,6 +2088,48 @@ mod tests {
             Some(false)
         );
         assert_eq!(u.accepts_integer_literal("-1"), Some(false));
+    }
+
+    /// `u256` holds 0 up to 2^256 - 1 and `i256` holds -2^255 up to 2^255 - 1, past what a
+    /// `u128` holds.
+    #[test]
+    fn the_256_bit_integers_hold_literals_up_to_their_largest_value() {
+        let (u, i): (ElementType, ElementType) = ("u256".parse().unwrap(), "i256".parse().unwrap());
+        assert_eq!(
+            (u.to_string(), i.to_string()),
+            ("u256".into(), "i256".into())
+        );
+        assert_eq!((u.int_bits(), i.int_bits()), (Some(256), Some(256)));
+        assert!(u.is_unsigned_int() && i.is_signed_int());
+        let two_to_256 =
+            "115792089237316195423570985008687907853269984665640564039457584007913129639936";
+        let largest_u256 =
+            "115792089237316195423570985008687907853269984665640564039457584007913129639935";
+        let two_to_255 =
+            "57896044618658097711785492504343953926634992332820282019728792003956564819968";
+        let largest_i256 =
+            "57896044618658097711785492504343953926634992332820282019728792003956564819967";
+        assert_eq!(u.accepts_integer_literal(largest_u256), Some(true));
+        assert_eq!(u.accepts_integer_literal(two_to_256), Some(false));
+        assert_eq!(u.accepts_integer_literal("-1"), Some(false));
+        assert_eq!(i.accepts_integer_literal(largest_i256), Some(true));
+        assert_eq!(i.accepts_integer_literal(two_to_255), Some(false));
+        assert_eq!(
+            i.accepts_integer_literal(&format!("-{two_to_255}")),
+            Some(true)
+        );
+        assert_eq!(
+            i.accepts_integer_literal(&format!("-{largest_u256}")),
+            Some(false)
+        );
+        // The narrower types keep their ranges.
+        let i8: ElementType = "i8".parse().unwrap();
+        assert_eq!(i8.accepts_integer_literal("-128"), Some(true));
+        assert_eq!(i8.accepts_integer_literal("128"), Some(false));
+        assert_eq!(
+            ElementType::U128.accepts_integer_literal(largest_u256),
+            Some(false)
+        );
     }
 
     /// `mentions_tensor` is the gate in front of the placement checks, so it has to be true

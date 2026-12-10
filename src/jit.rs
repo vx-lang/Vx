@@ -17,6 +17,52 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+/// The arch and the OS of a triple, as the comparison of a declared target with the
+/// machine running vxc sees them.
+///
+/// `arm64` and `aarch64` name one machine, and an OS is what its spelling begins
+/// with: `darwin` covers `darwin27` and `macosx`, `linux` covers `linux-gnu`.
+fn triple_arch_and_os(triple: &str) -> (&str, &str) {
+    let mut parts = triple.split('-');
+    let arch = parts.next().unwrap_or("");
+    let arch = if arch == "arm64" { "aarch64" } else { arch };
+    // The OS is the third component, after the arch and the vendor.
+    let os = parts.nth(1).unwrap_or("");
+    let os = if os.starts_with("darwin") || os.starts_with("macosx") {
+        "darwin"
+    } else if os.starts_with("linux") {
+        "linux"
+    } else {
+        os
+    };
+    (arch, os)
+}
+
+/// The command `VX_RUN_WITH` names, as words: its program, then its arguments.
+///
+/// `VX_RUN_WITH="qemu-riscv64 -L /usr/riscv64-linux-gnu"` runs a program through
+/// QEMU's RISC-V user mode with the glibc sysroot of the cross toolchain. The
+/// command runs the compiled program as its argument, so wrappers such as
+/// `valgrind`, `env`, or a logger work the same way.
+///
+/// Split on whitespace, with no quoting and no shell words: a path with a space
+/// names itself through a wrapper script. `None` when the variable is unset or
+/// blank, which runs the program directly, as before.
+fn parse_run_with(value: &str) -> Option<Vec<String>> {
+    let words: Vec<String> = value.split_whitespace().map(str::to_string).collect();
+    (!words.is_empty()).then_some(words)
+}
+
+fn run_with_command() -> Result<Option<Vec<String>>, String> {
+    let Some(value) = std::env::var_os("VX_RUN_WITH") else {
+        return Ok(None);
+    };
+    let value = value
+        .into_string()
+        .map_err(|value| format!("VX_RUN_WITH is not valid UTF-8: {value:?}"))?;
+    Ok(parse_run_with(&value))
+}
+
 /// The target triple of the machine running the compiler, from `llvm-config --host-target`.
 fn host_target_triple() -> Result<String, String> {
     let llvm_config_path =
@@ -30,6 +76,198 @@ fn host_target_triple() -> Result<String, String> {
         return Err(format!("{llvm_config_path} --host-target gave no triple"));
     }
     Ok(triple)
+}
+
+/// The data layout that LLVM gives `triple`. `opt` prints it at the top of an empty module.
+fn target_data_layout(opt_path: &str, triple: &str) -> Result<String, String> {
+    let out = Command::new(opt_path)
+        .arg(format!("-mtriple={triple}"))
+        .args(["-passes=no-op-module", "-S"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("could not run '{opt_path}': {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "'{opt_path} -mtriple={triple}' failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("target datalayout = \"")?
+                .strip_suffix('"')
+        })
+        .filter(|layout| !layout.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| format!("'{opt_path} -mtriple={triple}' gave no data layout"))
+}
+
+/// The MLIR a compile starts from: text, or a module that the driver built already.
+enum MlirInput<'a, 'c> {
+    Text(&'a str),
+    Module(&'c melior::Context, &'a mut melior::ir::Module<'c>),
+}
+
+/// The text of `input` with `llvm.target_triple` and `llvm.data_layout` set on its module.
+/// A module is changed in place and printed once. Only text is parsed.
+fn stamp_mlir_input(
+    input: MlirInput<'_, '_>,
+    triple: &str,
+    data_layout: &str,
+) -> Result<String, String> {
+    match input {
+        MlirInput::Text(mlir_src) => stamp_mlir_target(mlir_src, triple, data_layout),
+        MlirInput::Module(context, module) => {
+            set_module_target(context, module, triple, data_layout);
+            module_text_with_locations(module)
+        }
+    }
+}
+
+/// `mlir_src` with `llvm.target_triple` and `llvm.data_layout` set on its module.
+///
+/// `mlir-translate` computes the size of a type from the module's data layout. Without one,
+/// LLVM aligns an `i64` to 4 bytes, and `malloc` gets a size too small for x86-64.
+fn stamp_mlir_target(mlir_src: &str, triple: &str, data_layout: &str) -> Result<String, String> {
+    let registry = melior::dialect::DialectRegistry::new();
+    melior::utility::register_all_dialects(&registry);
+    let context = melior::Context::new();
+    context.append_dialect_registry(&registry);
+    context.load_all_available_dialects();
+    crate::codegen::register_vx_dialect(&context);
+
+    let errors = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = errors.clone();
+    let handler = context.attach_diagnostic_handler(move |d| {
+        seen.borrow_mut().push(format!("{}: {d}", d.location()));
+        true
+    });
+    let parsed = melior::ir::Module::parse(&context, mlir_src);
+    context.detach_diagnostic_handler(handler);
+    let mut module = parsed.ok_or_else(|| {
+        format!(
+            "could not parse the MLIR module to set its target: {}",
+            errors.borrow().join("\n")
+        )
+    })?;
+
+    set_module_target(&context, &mut module, triple, data_layout);
+    module_text_with_locations(&module)
+}
+
+/// Set `llvm.target_triple` and `llvm.data_layout` on `module`, in place of any it has.
+fn set_module_target<'c>(
+    context: &'c melior::Context,
+    module: &mut melior::ir::Module<'c>,
+    triple: &str,
+    data_layout: &str,
+) {
+    use melior::ir::attribute::StringAttribute;
+    use melior::ir::operation::OperationMutLike;
+
+    let mut module_op = module.as_operation_mut();
+    module_op.set_attribute(
+        "llvm.target_triple",
+        StringAttribute::new(context, triple).into(),
+    );
+    module_op.set_attribute(
+        "llvm.data_layout",
+        StringAttribute::new(context, data_layout).into(),
+    );
+}
+
+/// The module as text with its source locations, so that `mlir-translate` can make DWARF.
+fn module_text_with_locations(module: &melior::ir::Module) -> Result<String, String> {
+    use melior::ir::operation::{OperationLike, OperationPrintingFlags};
+    module
+        .as_operation()
+        .to_string_with_flags(OperationPrintingFlags::new().enable_debug_info(true, false))
+        .map_err(|e| format!("could not print the MLIR module: {e}"))
+}
+
+/// Refuse a declared target whose machine this one cannot build for.
+///
+/// The arch and the OS both decide, as `triple_arch_and_os` reads them: an Apple
+/// Silicon Mac and a declared aarch64 Linux host share an arch under two spellings,
+/// but they name an OS the Mac does not run. `None` is the native path, which has
+/// nothing to refuse.
+fn refuse_foreign_target(target: Option<&crate::arch::TargetSpec>) -> Result<(), String> {
+    let Some(spec) = target else {
+        return Ok(());
+    };
+    let native = host_target_triple()?;
+    let (declared_arch, declared_os) = triple_arch_and_os(spec.triple);
+    let (native_arch, native_os) = triple_arch_and_os(&native);
+    if declared_arch == native_arch && declared_os == native_os {
+        return Ok(());
+    }
+    Err(format!(
+        "the host file declares a machine for '{}', but vxc runs on '{}'. Vx cannot \
+         build a program for another machine yet: it cannot link one for a different \
+         system, or run one under an emulator. Name a host file that describes this \
+         machine, or omit --host.",
+        spec.triple, native
+    ))
+}
+
+/// Ask `llc` which CPUs it knows for `triple`, and refuse `cpu` if it is not one.
+///
+/// `llc` takes a CPU name as `-mcpu`, but a profile such as `rva23u64` is not a CPU.
+/// Checking the list before the compile gives a clear error instead of `llc`'s
+/// "not a recognized processor" warning and a later failure.
+fn ensure_llc_knows_cpu(llc_path: &str, triple: &str, cpu: &str) -> Result<(), String> {
+    let out = Command::new(llc_path)
+        .arg(format!("-mtriple={triple}"))
+        .arg("-mcpu=help")
+        .output()
+        .map_err(|e| format!("could not ask '{llc_path}' which CPUs it knows: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "'{llc_path} -mtriple={triple} -mcpu=help' failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut known: Vec<&str> = Vec::new();
+    let mut in_cpu_section = false;
+    for line in text.lines() {
+        if line.starts_with("Available CPUs for this target:") {
+            in_cpu_section = true;
+            continue;
+        }
+        if line.starts_with("Available features for this target:") {
+            break;
+        }
+        if !in_cpu_section {
+            continue;
+        }
+        if let Some(name) = line.split_whitespace().next() {
+            known.push(name);
+        }
+    }
+    if known.contains(&cpu) {
+        return Ok(());
+    }
+    let examples: Vec<String> = known
+        .iter()
+        .filter(|name| name.contains('-'))
+        .take(3)
+        .map(|name| format!("'{name}'"))
+        .collect();
+    let examples = if examples.is_empty() {
+        String::new()
+    } else {
+        format!(" The CPUs it knows include {}.", examples.join(", "))
+    };
+    Err(format!(
+        "the host file names the CPU '{cpu}', but llc does not know it for '{triple}'.{examples} \
+         If '{cpu}' is a profile, write its extensions in `features:` instead."
+    ))
 }
 
 /// The oldest macOS that an object needs, as `LC_BUILD_VERSION` writes it: the major version in
@@ -377,6 +615,7 @@ pub fn execute_mlir(
         disable_llvm_optimizations,
         false,
         Stdio::null(),
+        None,
     )?;
     Ok(format!("{}{}", out.stdout, out.stderr))
 }
@@ -413,6 +652,7 @@ pub fn compile_mlir_to_object(
     opt_level: u8,
     disable_llvm_optimizations: bool,
     thread_sanitizer: bool,
+    target: Option<&crate::arch::TargetSpec>,
 ) -> Result<String, String> {
     compile_mlir_to_object_with_codegen_level(
         mlir_src,
@@ -422,11 +662,19 @@ pub fn compile_mlir_to_object(
         disable_llvm_optimizations,
         thread_sanitizer,
         true,
+        target,
     )
 }
 
 /// As `compile_mlir_to_object`, with `llc` at `codegen_level` when it is given, and at
 /// `opt_level` when it is not. With `progress`, it prints a `[JIT]` line before each step.
+///
+/// `target` is the machine a host file declares. `None` is `--host default`: the
+/// object is built for the machine running vxc, the way it always was, from
+/// `llvm-config --host-target` and `-mcpu=native`. A declared target replaces both:
+/// the triple, the CPU, the features and the ABI all come from the declaration, and
+/// the machine running vxc is not consulted.
+#[allow(clippy::too_many_arguments)]
 pub fn compile_mlir_to_object_with_codegen_level(
     mlir_src: &str,
     temp_dir: &std::path::Path,
@@ -435,14 +683,107 @@ pub fn compile_mlir_to_object_with_codegen_level(
     disable_llvm_optimizations: bool,
     thread_sanitizer: bool,
     progress: bool,
+    target: Option<&crate::arch::TargetSpec>,
+) -> Result<String, String> {
+    compile_to_object(
+        MlirInput::Text(mlir_src),
+        temp_dir,
+        opt_level,
+        codegen_level,
+        disable_llvm_optimizations,
+        thread_sanitizer,
+        progress,
+        target,
+    )
+}
+
+/// As `compile_mlir_to_object_with_codegen_level`, from a module that the driver built.
+/// The target is set on `module` in place, so it is not printed and parsed again.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_mlir_module_to_object_with_codegen_level<'c>(
+    context: &'c melior::Context,
+    module: &mut melior::ir::Module<'c>,
+    temp_dir: &std::path::Path,
+    opt_level: u8,
+    codegen_level: Option<u8>,
+    disable_llvm_optimizations: bool,
+    thread_sanitizer: bool,
+    progress: bool,
+    target: Option<&crate::arch::TargetSpec>,
+) -> Result<String, String> {
+    compile_to_object(
+        MlirInput::Module(context, module),
+        temp_dir,
+        opt_level,
+        codegen_level,
+        disable_llvm_optimizations,
+        thread_sanitizer,
+        progress,
+        target,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_to_object(
+    input: MlirInput<'_, '_>,
+    temp_dir: &std::path::Path,
+    opt_level: u8,
+    codegen_level: Option<u8>,
+    disable_llvm_optimizations: bool,
+    thread_sanitizer: bool,
+    progress: bool,
+    target: Option<&crate::arch::TargetSpec>,
 ) -> Result<String, String> {
     let temp_mlir = temp_dir.join("input.mlir").to_string_lossy().into_owned();
     let temp_ll = temp_dir.join("input.ll").to_string_lossy().into_owned();
 
+    // The target comes first, because `mlir-translate` needs its data layout to compute sizes.
+    // Without a target, `opt` also has no target machine, so its vectorizer sees no vector
+    // registers and leaves every loop scalar.
+    //
+    // A declared target names the triple, and the CPU, features and ABI come from it;
+    // `-mcpu=native` belongs to the native path alone. The bf16 rules ride along either
+    // way: they are properties of the triple, not of who declared it.
+    let llc_path = std::env::var("LLC_PATH").unwrap_or_else(|_| "llc".to_string());
+    let opt_path = std::env::var("OPT_PATH").unwrap_or_else(|_| "opt".to_string());
+    let (triple, data_layout, mcpu, mattr) = match target {
+        Some(spec) => {
+            if let Some(cpu) = spec.cpu.as_deref() {
+                ensure_llc_knows_cpu(&llc_path, spec.triple, cpu)?;
+            }
+            let mut parts: Vec<String> = spec
+                .features
+                .iter()
+                .flat_map(|f| f.split(',').map(str::to_string))
+                .collect();
+            if let Some(negative) = no_bf16_convert(spec.triple) {
+                parts.extend(
+                    negative
+                        .trim_start_matches("-mattr=")
+                        .split(',')
+                        .map(str::to_string),
+                );
+            }
+            (
+                spec.triple.to_string(),
+                spec.data_layout.to_string(),
+                spec.cpu.as_ref().map(|c| format!("-mcpu={c}")),
+                (!parts.is_empty()).then(|| format!("-mattr={}", parts.join(","))),
+            )
+        }
+        None => {
+            let triple = host_target_triple()?;
+            let data_layout = target_data_layout(&opt_path, &triple)?;
+            let mattr = no_bf16_convert(&triple);
+            (triple, data_layout, Some("-mcpu=native".to_string()), mattr)
+        }
+    };
+
     // 1. Write MLIR to temp file
+    let stamped = stamp_mlir_input(input, &triple, &data_layout)?;
     let mut mlir_file = File::create(&temp_mlir).map_err(|e| e.to_string())?;
     mlir_file
-        .write_all(mlir_src.as_bytes())
+        .write_all(stamped.as_bytes())
         .map_err(|e| e.to_string())?;
 
     // Runtime functions are now loaded via libvx_std_core.dylib
@@ -471,13 +812,13 @@ pub fn compile_mlir_to_object_with_codegen_level(
         opt_level
     };
 
-    // The translated module names no target. Without one, `opt` has no target machine, so its
-    // vectorizer sees no vector registers and leaves every loop scalar.
-    let triple = host_target_triple()?;
     opt_args.push(format!("-mtriple={triple}"));
-    opt_args.push("-mcpu=native".to_string());
-    let mattr = no_bf16_convert(&triple);
+    opt_args.extend(mcpu.clone());
     opt_args.extend(mattr.clone());
+    // LLVM 22's IndVarSimplify can move the exit test of an outer loop past an inner loop that
+    // never ends, and the program then returns a value instead of hanging. The rewrite of
+    // read-only loops that does it stays off until Vx moves to an LLVM release with the fix.
+    opt_args.push("--indvars-predicate-loops=false".to_string());
 
     let mut passes = format!("default<O{}>", actual_opt_level);
 
@@ -495,7 +836,6 @@ pub fn compile_mlir_to_object_with_codegen_level(
     opt_args.push("-o".to_string());
     opt_args.push(temp_opt_ll.clone());
 
-    let opt_path = std::env::var("OPT_PATH").unwrap_or_else(|_| "opt".to_string());
     if progress {
         println!("[JIT] Optimizing LLVM IR (-O{})...", actual_opt_level);
     }
@@ -503,7 +843,6 @@ pub fn compile_mlir_to_object_with_codegen_level(
     opt_cmd.args(&opt_args);
     run_cmd(opt_cmd, "opt")?;
 
-    let llc_path = std::env::var("LLC_PATH").unwrap_or_else(|_| "llc".to_string());
     let llc_level = match codegen_level {
         Some(level) if !disable_llvm_optimizations => level,
         _ => actual_opt_level,
@@ -513,38 +852,94 @@ pub fn compile_mlir_to_object_with_codegen_level(
     }
     let temp_obj = temp_dir.join("opt.o").to_string_lossy().into_owned();
     let mut llc_cmd = Command::new(&llc_path);
-    llc_cmd.args([
-        &format!("-O={}", llc_level),
-        &format!("-mtriple={triple}"),
-        "-mcpu=native",
-        "-filetype=obj",
-        "-relocation-model=pic",
-        &temp_opt_ll,
-        "-o",
-        &temp_obj,
-    ]);
-    llc_cmd.args(&mattr);
+    llc_cmd.arg(format!("-O={}", llc_level));
+    llc_cmd.arg(format!("-mtriple={triple}"));
+    llc_cmd.args(mcpu);
+    // The ABI is a property of the declared target's code generation: without
+    // `-target-abi=lp64d`, a riscv64 object's calling convention can disagree with the
+    // C library it links against. The native path names no ABI, as clang's default for
+    // the running machine has always been the right one there.
+    if let Some(spec) = target {
+        if let Some(abi) = spec.abi {
+            llc_cmd.arg(format!("-target-abi={abi}"));
+        }
+    }
+    // AArch64 has no library call for a conversion between a float and an `i256`, and llc
+    // stopped with "unsupported library call operation". This writes such a conversion as
+    // integer operations, as x86-64 does already.
+    llc_cmd.arg("-expand-fp-convert-bits=128");
+    // On x86-64, a small loop that crosses a 64-byte line can take more cycles than the same loop
+    // inside one line. The flip loop of fannkuch-redux took 7% more. So each loop starts a line,
+    // and its speed does not depend on where the linker puts it.
+    if triple.starts_with("x86_64") {
+        llc_cmd.arg("-align-loops=64");
+    }
+    llc_cmd.args(["-filetype=obj", "-relocation-model=pic"]);
+    llc_cmd.arg(&temp_opt_ll);
+    llc_cmd.arg("-o");
+    llc_cmd.arg(&temp_obj);
+    llc_cmd.args(mattr);
     run_cmd(llc_cmd, "llc")?;
     Ok(temp_obj)
 }
 
 /// Compile MLIR text and write the program to `exe`. It is the program that `run-jit` builds
 /// and runs. It prints no `[JIT]` lines, because it runs nothing.
+///
+/// `target` is the machine a host file declares. A declared target this machine
+/// cannot link for is a refusal, as it is for `run-jit`; `None` is the native path.
 pub fn build_program(
     mlir_src: &str,
     exe: &std::path::Path,
     opt_level: u8,
     disable_llvm_optimizations: bool,
+    target: Option<&crate::arch::TargetSpec>,
 ) -> Result<(), String> {
+    build_program_from(
+        MlirInput::Text(mlir_src),
+        exe,
+        opt_level,
+        disable_llvm_optimizations,
+        target,
+    )
+}
+
+/// As `build_program`, from a module that the driver built. The target is set on `module`.
+pub(crate) fn build_program_from_module<'c>(
+    context: &'c melior::Context,
+    module: &mut melior::ir::Module<'c>,
+    exe: &std::path::Path,
+    opt_level: u8,
+    disable_llvm_optimizations: bool,
+    target: Option<&crate::arch::TargetSpec>,
+) -> Result<(), String> {
+    build_program_from(
+        MlirInput::Module(context, module),
+        exe,
+        opt_level,
+        disable_llvm_optimizations,
+        target,
+    )
+}
+
+fn build_program_from(
+    input: MlirInput<'_, '_>,
+    exe: &std::path::Path,
+    opt_level: u8,
+    disable_llvm_optimizations: bool,
+    target: Option<&crate::arch::TargetSpec>,
+) -> Result<(), String> {
+    refuse_foreign_target(target)?;
     let temp_dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let obj = compile_mlir_to_object_with_codegen_level(
-        mlir_src,
+    let obj = compile_to_object(
+        input,
         temp_dir.path(),
         opt_level,
         None,
         disable_llvm_optimizations,
         false,
         false,
+        target,
     )?;
     let exe = exe
         .to_str()
@@ -691,14 +1086,20 @@ fn link_program(
         )?);
 
         // With the CUDA plugin, a program's own `extern` block may call cuBLAS or the CUDA
-        // runtime directly, passing device pointers it took with `as_ptr()`. The plugin links
-        // those libraries for itself, but the linker does not let an executable resolve its
-        // symbols through a library's dependencies, so they are named here as well.
+        // runtime directly, passing device pointers it took with `as_ptr()`. So the link names
+        // those libraries. `--as-needed` keeps them only for a program that calls them: the
+        // plugin itself opens the CUDA runtime of CUDA 13 or 12 with dlopen, so any other
+        // program runs on a machine with either version.
         if let Some(cuda_libdir) = option_env!("VX_CUDA_LIBDIR") {
             if lib_npu.contains("vx_cuda_dispatch") && !cuda_libdir.is_empty() {
                 clang_cmd.arg(format!("-L{cuda_libdir}"));
                 clang_cmd.arg(format!("-Wl,-rpath,{cuda_libdir}"));
-                clang_cmd.args(["-lcublas", "-lcudart"]);
+                clang_cmd.args([
+                    "-Wl,--as-needed",
+                    "-lcublas",
+                    "-lcudart",
+                    "-Wl,--no-as-needed",
+                ]);
             }
         }
     }
@@ -714,6 +1115,12 @@ fn link_program(
 }
 
 /// Compile and run a program. The program reads its standard input from `stdin`.
+///
+/// As in `compile_mlir_to_object`, `target` is the machine a host file declares, `None`
+/// the machine running vxc. A declared target this machine cannot run is a refusal
+/// rather than a wrong answer: linking a program for another machine needs a
+/// cross-built runtime and sysroot, and running one needs an emulator. Neither is
+/// part of this change.
 pub fn execute_mlir_streams(
     mlir_src: &str,
     program_args: Vec<std::ffi::OsString>,
@@ -721,15 +1128,64 @@ pub fn execute_mlir_streams(
     disable_llvm_optimizations: bool,
     thread_sanitizer: bool,
     stdin: Stdio,
+    target: Option<&crate::arch::TargetSpec>,
 ) -> Result<ProgramOutput, String> {
-    let temp_dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-
-    let temp_obj = compile_mlir_to_object(
-        mlir_src,
-        temp_dir.path(),
+    execute_streams(
+        MlirInput::Text(mlir_src),
+        program_args,
         opt_level,
         disable_llvm_optimizations,
         thread_sanitizer,
+        stdin,
+        target,
+    )
+}
+
+/// As `execute_mlir_streams`, from a module that the driver built. The target is set on `module`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_mlir_module_streams<'c>(
+    context: &'c melior::Context,
+    module: &mut melior::ir::Module<'c>,
+    program_args: Vec<std::ffi::OsString>,
+    opt_level: u8,
+    disable_llvm_optimizations: bool,
+    thread_sanitizer: bool,
+    stdin: Stdio,
+    target: Option<&crate::arch::TargetSpec>,
+) -> Result<ProgramOutput, String> {
+    execute_streams(
+        MlirInput::Module(context, module),
+        program_args,
+        opt_level,
+        disable_llvm_optimizations,
+        thread_sanitizer,
+        stdin,
+        target,
+    )
+}
+
+fn execute_streams(
+    input: MlirInput<'_, '_>,
+    program_args: Vec<std::ffi::OsString>,
+    opt_level: u8,
+    disable_llvm_optimizations: bool,
+    thread_sanitizer: bool,
+    stdin: Stdio,
+    target: Option<&crate::arch::TargetSpec>,
+) -> Result<ProgramOutput, String> {
+    let temp_dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+
+    refuse_foreign_target(target)?;
+
+    let temp_obj = compile_to_object(
+        input,
+        temp_dir.path(),
+        opt_level,
+        None,
+        disable_llvm_optimizations,
+        thread_sanitizer,
+        true,
+        target,
     )?;
 
     let temp_exe = temp_dir
@@ -745,8 +1201,24 @@ pub fn execute_mlir_streams(
         true,
     )?;
 
-    println!("[JIT] Executing native binary...");
-    let mut exe_cmd = Command::new(&temp_exe);
+    let with = run_with_command()?;
+    match &with {
+        Some(with) => println!(
+            "[JIT] Executing native binary through '{}'...",
+            with.join(" ")
+        ),
+        None => println!("[JIT] Executing native binary..."),
+    }
+    let mut exe_cmd = match &with {
+        Some(with) => {
+            let (program, args) = with.split_first().expect("run_with_command gives a word");
+            let mut cmd = Command::new(program);
+            cmd.args(args);
+            cmd.arg(&temp_exe);
+            cmd
+        }
+        None => Command::new(&temp_exe),
+    };
     exe_cmd.args(program_args);
     if std::env::var("RUST_BACKTRACE").is_err() {
         exe_cmd.env("RUST_BACKTRACE", "1");
@@ -769,7 +1241,13 @@ pub fn execute_mlir_streams(
 
     // Without this, `output()` gives the program `/dev/null` as its standard input.
     exe_cmd.stdin(stdin);
-    let exe_out = exe_cmd.output().map_err(|e| e.to_string())?;
+    let exe_out = exe_cmd.output().map_err(|e| match &with {
+        Some(with) => format!(
+            "Failed to start wrapper command '{}' from VX_RUN_WITH: {e}",
+            with[0]
+        ),
+        None => format!("Failed to start native program: {e}"),
+    })?;
 
     if !exe_out.status.success() {
         let err_str = String::from_utf8_lossy(&exe_out.stderr);
@@ -913,6 +1391,52 @@ fn killed_by_signal(status: &std::process::ExitStatus) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// The wrapper command splits into words, and a blank value runs nothing extra.
+    #[test]
+    fn vx_run_with_splits_into_a_command() {
+        let with = parse_run_with("qemu-riscv64 -L /usr/riscv64-linux-gnu")
+            .expect("the command is not blank");
+        assert_eq!(
+            with,
+            ["qemu-riscv64", "-L", "/usr/riscv64-linux-gnu"],
+            "the command splits on whitespace, in order"
+        );
+        assert!(parse_run_with("   ").is_none(), "blank is unset");
+    }
+
+    /// The cross-run check compares what a triple *names*, not how it spells it: an
+    /// Apple Silicon Mac and a declared aarch64 Linux host share an arch under two
+    /// spellings, and `darwin27` and `darwin` share an OS.
+    #[test]
+    fn triple_arch_and_os_names_the_machine_a_triple_names() {
+        let (arch, os) = triple_arch_and_os("arm64-apple-darwin27.4.0");
+        assert_eq!(arch, "aarch64");
+        assert_eq!(os, "darwin");
+        let (arch, os) = triple_arch_and_os("aarch64-unknown-linux-gnu");
+        assert_eq!(arch, "aarch64");
+        assert_eq!(os, "linux");
+        let (arch, os) = triple_arch_and_os("x86_64-unknown-linux-gnu");
+        assert_eq!(arch, "x86_64");
+        assert_eq!(os, "linux");
+        let (arch, os) = triple_arch_and_os("x86_64-apple-macosx15.0");
+        assert_eq!(arch, "x86_64");
+        assert_eq!(os, "darwin");
+    }
+
+    /// `llc` knows CPUs by name, and a profile such as `rva23u64` is not one. The
+    /// check refuses a name `llc` would only warn about, and accepts a CPU name with
+    /// a hyphen, which the host file writes as `isa:`.
+    #[test]
+    fn llc_refuses_a_name_that_is_not_a_cpu() {
+        let llc = std::env::var("LLC_PATH").unwrap_or_else(|_| "llc".to_string());
+        ensure_llc_knows_cpu(&llc, "riscv64-unknown-linux-gnu", "sifive-u74")
+            .expect("sifive-u74 is a CPU");
+        let err = ensure_llc_knows_cpu(&llc, "riscv64-unknown-linux-gnu", "rva23u64")
+            .expect_err("a profile is not a CPU");
+        assert!(err.contains("rva23u64"), "{err}");
+        assert!(err.contains("features:"), "{err}");
+    }
+
     /// Without the shared library every test that runs a program fails, and each one reports
     /// only a clang error naming a file it has never heard of. This one names the cause.
     /// A toolchain unpacked anywhere, `bin/vxc` and `lib/<dispatch library>`, finds its own
@@ -1054,6 +1578,28 @@ mod tests {
         assert!(checked > 0, "no shipped library was checked");
     }
 
+    /// The Mac dispatch library uses Metal APIs from macOS 15. If the build machine runs a
+    /// newer macOS, clang can build the library for that macOS, and macOS 15 cannot load it.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_mac_dispatch_library_is_built_for_macos_15() {
+        let lib = std::env!("NPU_SHARED_LIB_PATH");
+        let out = Command::new("otool")
+            .args(["-l", lib])
+            .output()
+            .expect("otool should be present on macOS");
+        let text = String::from_utf8_lossy(&out.stdout);
+        let minos: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("minos "))
+            .collect();
+        assert_eq!(
+            minos,
+            ["15.0"],
+            "{lib} needs macOS {minos:?}, not 15.0. So macOS 15 cannot load it."
+        );
+    }
+
     const ENZYME: &str = "/toolchain/lib/enzyme/LLVMEnzyme-22.dylib";
     const USES_GRAD: &[u8] = b"declare double @__enzyme_autodiff_grad_square(ptr, double)\n";
 
@@ -1081,5 +1627,191 @@ mod tests {
             err.contains("grad, vjp or jvp") && err.contains("ENZYME_LIB"),
             "{err}"
         );
+    }
+
+    const X86_TRIPLE: &str = "x86_64-unknown-linux-gnu";
+
+    fn x86_layout() -> &'static str {
+        crate::arch::base_for_arch("x86_64").unwrap().1
+    }
+
+    /// A task's block: a `getelementptr` one past a null pointer gives the size of its struct.
+    /// On x86-64 the struct is 80 bytes. LLVM's default layout aligns an `i64` to 4 and gives 72.
+    const TASK_BLOCK_SIZE: &str = r#"module {
+  llvm.func @size() -> i64 {
+    %0 = llvm.mlir.zero : !llvm.ptr
+    %1 = llvm.getelementptr %0[1] : (!llvm.ptr) -> !llvm.ptr, !llvm.struct<(ptr, i64, struct<(ptr, ptr, i64, struct<(ptr, i32, i32)>)>, struct<(i1, i64, i32)>)>
+    %2 = llvm.ptrtoint %1 : !llvm.ptr to i64
+    llvm.return %2 : i64
+  }
+}
+"#;
+
+    fn opt_path() -> String {
+        std::env::var("OPT_PATH").unwrap_or_else(|_| "opt".to_string())
+    }
+
+    fn mlir_translate_path() -> String {
+        std::env::var("MLIR_TRANSLATE_PATH").unwrap_or_else(|_| "mlir-translate".to_string())
+    }
+
+    /// The LLVM IR that `mlir-translate` makes from `mlir`.
+    fn translate(mlir: &str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("input.mlir");
+        std::fs::write(&path, mlir).unwrap();
+        let out = Command::new(mlir_translate_path())
+            .arg("--mlir-to-llvmir")
+            .arg(&path)
+            .output()
+            .expect("mlir-translate did not start");
+        assert!(
+            out.status.success(),
+            "mlir-translate failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// The data layouts that `arch::base_for_arch` pins are the ones that LLVM gives each triple.
+    #[test]
+    fn target_data_layout_is_the_layout_llvm_gives_the_triple() {
+        let opt = opt_path();
+        for arch in ["x86_64", "aarch64", "riscv64"] {
+            let (triple, layout, _, _) = crate::arch::base_for_arch(arch).unwrap();
+            assert_eq!(
+                target_data_layout(&opt, triple).as_deref(),
+                Ok(layout),
+                "{triple}"
+            );
+        }
+    }
+
+    /// The machine that runs the tests gets a data layout. On Linux, it is the one Vx pins.
+    #[test]
+    fn target_data_layout_answers_the_host_triple() {
+        let triple = host_target_triple().unwrap();
+        let layout = target_data_layout(&opt_path(), &triple).unwrap();
+        if cfg!(target_os = "linux") {
+            let pinned = crate::arch::base_for_arch(std::env::consts::ARCH)
+                .unwrap()
+                .1;
+            assert_eq!(layout, pinned, "{triple}");
+        }
+    }
+
+    #[test]
+    fn target_data_layout_refuses_a_triple_llvm_does_not_know() {
+        let err = target_data_layout(&opt_path(), "nonsense-unknown-linux-gnu").unwrap_err();
+        assert!(err.contains("nonsense-unknown-linux-gnu"), "{err}");
+    }
+
+    /// This is the size that `malloc` gets for a task that takes `{ bool, i64, i32 }`.
+    #[test]
+    fn with_the_target_a_struct_with_padding_gets_its_x86_64_size() {
+        assert!(
+            translate(TASK_BLOCK_SIZE).contains("ret i64 72"),
+            "without a data layout, LLVM no longer gives the size that caused the bug"
+        );
+        let stamped = stamp_mlir_target(TASK_BLOCK_SIZE, X86_TRIPLE, x86_layout()).unwrap();
+        let ir = translate(&stamped);
+        assert!(ir.contains("ret i64 80"), "{ir}");
+        assert!(
+            ir.contains(&format!("target datalayout = \"{}\"", x86_layout())),
+            "{ir}"
+        );
+        assert!(
+            ir.contains(&format!("target triple = \"{X86_TRIPLE}\"")),
+            "{ir}"
+        );
+    }
+
+    /// The module attributes of Vx stay, and a target that the module names already is replaced.
+    #[test]
+    fn stamp_mlir_target_keeps_other_attributes_and_replaces_an_old_target() {
+        let src = r#"module attributes {llvm.data_layout = "e", llvm.target_triple = "riscv64-unknown-linux-gnu", vx.drops, vx.source = "main.vx"} {
+}
+"#;
+        let out = stamp_mlir_target(src, X86_TRIPLE, x86_layout()).unwrap();
+        assert!(out.contains("vx.drops"), "{out}");
+        assert!(out.contains("vx.source = \"main.vx\""), "{out}");
+        assert_eq!(out.matches("llvm.target_triple").count(), 1, "{out}");
+        assert_eq!(out.matches("llvm.data_layout").count(), 1, "{out}");
+        assert!(
+            out.contains(&format!("llvm.target_triple = \"{X86_TRIPLE}\"")),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!("llvm.data_layout = \"{}\"", x86_layout())),
+            "{out}"
+        );
+    }
+
+    /// `mlir-translate` makes DWARF from the source locations, so they must stay in the text.
+    #[test]
+    fn stamp_mlir_target_keeps_source_locations() {
+        let src = r#"module {
+  llvm.func @zero() -> i64 {
+    %0 = llvm.mlir.constant(0 : i64) : i64 loc("prog.vx":3:5)
+    llvm.return %0 : i64
+  }
+}
+"#;
+        let out = stamp_mlir_target(src, X86_TRIPLE, x86_layout()).unwrap();
+        assert!(out.contains("\"prog.vx\":3:5"), "{out}");
+    }
+
+    /// The driver passes the module it built. The target is set on that module, with no parse.
+    #[test]
+    fn a_module_from_the_driver_gets_the_target_in_place() {
+        use melior::ir::operation::OperationLike;
+
+        let context = melior::Context::new();
+        let registry = melior::dialect::DialectRegistry::new();
+        melior::utility::register_all_dialects(&registry);
+        context.append_dialect_registry(&registry);
+        context.load_all_available_dialects();
+        let src = TASK_BLOCK_SIZE.replacen(
+            "module {",
+            r#"module attributes {llvm.data_layout = "e", llvm.target_triple = "riscv64-unknown-linux-gnu", vx.source = "main.vx"} {"#,
+            1,
+        );
+        let src = src.replacen(
+            "llvm.return %2 : i64",
+            r#"llvm.return %2 : i64 loc("prog.vx":3:5)"#,
+            1,
+        );
+        let mut module = melior::ir::Module::parse(&context, &src).unwrap();
+
+        let out = stamp_mlir_input(
+            MlirInput::Module(&context, &mut module),
+            X86_TRIPLE,
+            x86_layout(),
+        )
+        .unwrap();
+
+        let triple = module
+            .as_operation()
+            .attribute("llvm.target_triple")
+            .unwrap();
+        assert_eq!(triple.to_string(), format!("\"{X86_TRIPLE}\""));
+        assert!(out.contains("vx.source = \"main.vx\""), "{out}");
+        assert!(out.contains("\"prog.vx\":3:5"), "{out}");
+        assert_eq!(out.matches("llvm.target_triple").count(), 1, "{out}");
+        assert_eq!(out.matches("llvm.data_layout").count(), 1, "{out}");
+        let ir = translate(&out);
+        assert!(ir.contains("ret i64 80"), "{ir}");
+        assert!(
+            ir.contains(&format!("target triple = \"{X86_TRIPLE}\"")),
+            "{ir}"
+        );
+    }
+
+    #[test]
+    fn stamp_mlir_target_reports_text_that_is_not_mlir() {
+        let bad = "module {\n  llvm.func @bad() -> i32 {\n    %0 = llvm.mlir.constant(1 : i32) : i32\n    %1 = llvm.add %0, %missing : i32\n    llvm.return %1 : i32\n  }\n}\n";
+        let err = stamp_mlir_target(bad, X86_TRIPLE, x86_layout()).unwrap_err();
+        assert!(err.contains("could not parse the MLIR module"), "{err}");
+        assert!(err.contains(":4:23"), "{err}");
     }
 }

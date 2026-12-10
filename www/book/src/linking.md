@@ -1,8 +1,8 @@
 # Linking an object file into an executable
 
 `vxc -c hello.vx -o hello.o` writes an **object file**, not an executable. To get a program that
-you can run, link the object file with the libraries that it calls. `vxc --run` does this link
-step for you. This page shows how to do it yourself.
+you can run, link the object file with the libraries that it calls. `vxc --action emit-exe` does
+this link step for you. This page shows how to do it yourself.
 
 ## What `-c` gives you
 
@@ -58,7 +58,7 @@ Two errors show that the line is not complete:
    of that library.
 
 A program that does not print a tensor does not call the MLIR runner libraries. For such a program,
-the shorter line in [Your first program](first-program.md) is enough.
+you can leave out the `LLVM_LIB` flags and the two MLIR libraries.
 
 ## A program with `spawn on`
 
@@ -96,13 +96,13 @@ library, and `cc -shared -o libadd_one.so add_one.o` is enough.
 
 ## Let the compiler do it
 
-`vxc --run hello.vx` compiles your program, links it in a temporary folder, and runs it. It uses
-the same steps:
+`vxc --run hello.vx` compiles your program, links it in a temporary folder, and runs it.
+`vxc --action emit-exe hello.vx -o hello` does the same steps, and it keeps the executable:
 
 ```
 MLIR --mlir-translate--> LLVM IR --opt--> LLVM IR --llc--> object file --clang--> executable
 ```
 
-`--run` continues to the executable and runs it. `-c` stops at the object file. The benchmark
+`--run` and `emit-exe` continue to the executable. `-c` stops at the object file. The benchmark
 harness in `benchmarks/stdlib` links an object file with the same libraries as `--run`. See
 `build_vx` in `src/bin/cargo-vx-bench.rs`.

@@ -194,7 +194,7 @@ impl<'a> TypeChecker<'a> {
                 && i == last
                 && tail.is_none()
                 && !block_unused;
-            let target = self.current_assignment_target.take();
+            let target = std::mem::take(&mut self.current_assignment_target);
             if is_value {
                 self.current_assignment_target = target.clone();
             }
@@ -206,8 +206,7 @@ impl<'a> TypeChecker<'a> {
             {
                 // See the same call in `check_statement`: the values a mutable borrow is
                 // about to drop have to be read before the arguments are checked.
-                let before = self.consteval_snapshot();
-                let scopes = self.consteval_scopes();
+                let before = self.values_before_a_call(expr);
                 let saved_borrows = self.borrows_before_statement();
                 // With a `tail`, the last statement is not the block's value either.
                 self.value_unused = *has_semi || i != last || tail.is_some() || block_unused;
@@ -217,6 +216,9 @@ impl<'a> TypeChecker<'a> {
                 self.allow_spawn_statement(expr);
                 let prev_statement_span = self.errors.enter_statement(*stmt_span);
                 let ty = self.check_expr_type_flag(expr, consume);
+                if is_value && target.collects_borrows() {
+                    self.hold_borrows_of_stored_value_to(target.borrower().as_deref(), expr, &ty);
+                }
                 self.errors.at = prev_statement_span;
                 never_statement |= crate::syntax::is_never_ty(&ty);
                 if !*has_semi {
@@ -237,7 +239,7 @@ impl<'a> TypeChecker<'a> {
                 };
                 self.restore_borrows_keeping_held(saved_borrows);
                 self.borrow.add_back(given);
-                self.settle_mut_borrow_call(expr, &before, &scopes);
+                self.settle_mut_borrow_call(expr, before);
                 // `check_statement` asks this of every other statement.
                 self.check_frame_escape(s);
             } else {
@@ -273,7 +275,12 @@ impl<'a> TypeChecker<'a> {
                 self.expected_type = Some(t);
             }
             let ty = self.check_expr_type_flag(value, consume);
+            if !unused && self.current_assignment_target.collects_borrows() {
+                let holder = self.current_assignment_target.borrower();
+                self.hold_borrows_of_stored_value_to(holder.as_deref(), value, &ty);
+            }
             self.expected_type = outer;
+            self.check_frame_escape_of_a_block_value(value);
             value_expr = Some((value, ty.clone()));
             ty
         });
@@ -326,6 +333,20 @@ impl<'a> TypeChecker<'a> {
         if is_enum_variant {
             if let Expr::FunctionCall(fc) = expr {
                 if let Some((enum_name, variant)) = fc.name.rsplit_once("::") {
+                    // The name of the call prints the type arguments, as in
+                    // `Option<i32>::Some`. They are in `owner_type_args` too, so the variant
+                    // takes them from there and keeps only the name of the enum.
+                    let enum_name = match enum_name.split_once('<') {
+                        Some((base, _)) => {
+                            assert!(
+                                fc.owner_type_args.is_some(),
+                                "the call `{}` has its type arguments only in its name",
+                                fc.name
+                            );
+                            base
+                        }
+                        None => enum_name,
+                    };
                     let mut payload = None;
                     if !fc.args.is_empty() {
                         let mut args = Vec::new();

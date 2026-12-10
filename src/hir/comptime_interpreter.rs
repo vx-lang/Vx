@@ -25,12 +25,21 @@ use crate::syntax::*;
 // in both profiles rather than making a valid program overflow only for a debug compiler.
 const COMPTIME_RECURSION_STACK_SIZE: usize = 64 * 1024 * 1024;
 
+thread_local! {
+    /// The calls that the block on this worker made so far, on every path that it tried. Both
+    /// paths of an `if` start from a copy of the interpreter. A count in the interpreter would
+    /// give each path the whole limit again.
+    static CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// The result of interpreting one `comptime` block.
 #[derive(Clone, PartialEq)]
 pub(crate) struct ComptimeObservation {
     pub outcome: ComptimeEvalOutcome,
     pub escaping_write: Option<Symbol>,
     pub call_depth_exceeded: bool,
+    /// Whether the block made more calls than `MAX_COMPTIME_CALLS`.
+    pub call_limit_reached: bool,
     pub check_problems: Vec<ComptimeCheckProblem>,
     /// The loop that was running when the block used its whole loop budget.
     pub loop_limit_reached_at: Option<Span>,
@@ -203,6 +212,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
                     outcome: ComptimeEvalOutcome::refusal(),
                     escaping_write: None,
                     call_depth_exceeded: false,
+                    call_limit_reached: false,
                     check_problems: Vec::new(),
                     loop_limit_reached_at: None,
                 },
@@ -215,6 +225,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
         stmts: &[Statement],
         tail: Option<&Expr>,
     ) -> ComptimeObservation {
+        CALLS.set(0);
         let mut outcome = self.block_with_tail(stmts, tail);
         // A pointer cannot outlive the block, but the text it points at can, as a constant.
         // A pointer whose bytes have no NUL stays a pointer, which has no constant form.
@@ -227,6 +238,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
             outcome,
             escaping_write: self.context.escaping_write().cloned(),
             call_depth_exceeded: self.context.call_depth_exceeded(),
+            call_limit_reached: CALLS.get() > crate::hir::check_state::MAX_COMPTIME_CALLS,
             check_problems: self.context.check_problems().to_vec(),
             loop_limit_reached_at: self.context.loop_limit_reached_at(),
         }
@@ -1171,7 +1183,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
             .or_else(|| lhs.value.ty.clone())
             .or_else(|| rhs.value.ty.clone());
         let operand_ty = ty.as_ref();
-        let range = operand_ty.and_then(Self::integer_range);
+        let range = operand_ty.and_then(Self::arithmetic_range);
         if matches!(op, BinaryOp::Div | BinaryOp::Rem)
             && !operand_ty.is_some_and(|ty| ty.is_float())
         {
@@ -1189,7 +1201,15 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
         }
         let concrete = match (&lhs.value.concrete, &rhs.value.concrete) {
             (Some(Value::Int(a)), Some(Value::Int(b))) => {
-                Self::integer_op(*a, *b, op, range.unwrap_or(I64_RANGE)).map(Value::Int)
+                // A shift takes its amount modulo the width of the type, as the program does.
+                let b = match op {
+                    BinaryOp::Shl | BinaryOp::Shr => {
+                        let width = operand_ty.and_then(ElementType::int_bits).unwrap_or(64);
+                        b & i64::from(width - 1)
+                    }
+                    _ => *b,
+                };
+                Self::integer_op(*a, b, op, range.unwrap_or(I64_RANGE)).map(Value::Int)
             }
             (Some(left), Some(right)) => match (left.as_f64(), right.as_f64(), op) {
                 (Some(a), Some(b), BinaryOp::Add) => Self::round_float(a + b, operand_ty),
@@ -1233,7 +1253,8 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
         }
     }
 
-    /// The values an integer type holds, or `None` for a type that is not an integer.
+    /// The values an integer type holds, or `None` for a type that is not an integer. A 256-bit
+    /// type has `None` too, because an `i128` cannot hold its range.
     pub(crate) fn integer_range(ty: &ElementType) -> Option<(i128, i128)> {
         use ElementType::*;
         let bits = match ty {
@@ -1252,6 +1273,18 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
         } else {
             (0, (1i128 << bits) - 1)
         })
+    }
+
+    /// The range that [`Self::integer_op`] works in for the type `ty`. It is the range of the type,
+    /// and for a 256-bit type the part of it that an `i128` holds. A value here is an `i64`, so
+    /// the result of one operation fits an `i128`, and a result in this part is exact in 256 bits
+    /// too. A result outside it has no value.
+    pub(crate) fn arithmetic_range(ty: &ElementType) -> Option<(i128, i128)> {
+        match ty {
+            ElementType::I256 => Some((i128::MIN, i128::MAX)),
+            ElementType::U256 => Some((0, i128::MAX)),
+            _ => Self::integer_range(ty),
+        }
     }
 
     /// `a op b` for integers of the type whose values are `min..=max`. A result outside the
@@ -1274,9 +1307,10 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
             BinaryOp::BitAnd => a & b,
             BinaryOp::BitOr => a | b,
             BinaryOp::BitXor => a ^ b,
-            // A shift by the type's width or more has no value in the program. `a` fits in an
-            // `i64`, so a shift below 64 cannot overflow the `i128`. `>>` keeps a negative
-            // value's sign, as the program does for a signed type.
+            // The caller takes a shift's amount modulo the type's width. An amount that is not
+            // below the bit count of `min..=max` has no value here, such as 63 for a `usize`.
+            // `a` fits in an `i64`, so a shift below 64 cannot overflow the `i128`. `>>` keeps
+            // a negative value's sign, as the program does for a signed type.
             BinaryOp::Shl if (0..bits.min(64)).contains(&b) => a << b,
             BinaryOp::Shr if (0..bits).contains(&b) => a >> b,
             _ => return None,
@@ -1507,6 +1541,10 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
             || (!writebacks.is_empty() && writebacks.len() != args.len())
             || mutable_reference_params.len() != function.params.len()
         {
+            return self.unsupported_after(args);
+        }
+        CALLS.set(CALLS.get() + 1);
+        if CALLS.get() > crate::hir::check_state::MAX_COMPTIME_CALLS {
             return self.unsupported_after(args);
         }
         if !self.context.push_call() {
@@ -1999,7 +2037,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
         match pattern {
             Pattern::Wildcard | Pattern::Identifier(_) => Some(true),
             Pattern::Literal(lit) => Self::literal_matches(lit, value),
-            Pattern::EnumVariant(..) => Some(false),
+            Pattern::EnumVariant { .. } => Some(false),
         }
     }
 
@@ -2042,7 +2080,10 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
     fn bind_pattern_facts(&mut self, pattern: &Pattern, facts: &ComptimeValueFacts) {
         match pattern {
             Pattern::Identifier(name) => self.context.declare(name.clone(), facts.clone()),
-            Pattern::EnumVariant(_, _, Some(payloads)) => {
+            Pattern::EnumVariant {
+                payload: Some(payloads),
+                ..
+            } => {
                 for payload in payloads {
                     // Aggregate field precision is an owner of its own. Until it is modelled,
                     // every payload binding receives the scrutinee's may-facts rather than
@@ -2050,19 +2091,26 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
                     self.bind_pattern_facts(payload, facts);
                 }
             }
-            Pattern::Wildcard | Pattern::Literal(_) | Pattern::EnumVariant(_, _, None) => {}
+            Pattern::Wildcard
+            | Pattern::Literal(_)
+            | Pattern::EnumVariant { payload: None, .. } => {}
         }
     }
 
     fn pattern_binding_names(pattern: &Pattern, names: &mut Vec<Symbol>) {
         match pattern {
             Pattern::Identifier(name) => names.push(name.clone()),
-            Pattern::EnumVariant(_, _, Some(payloads)) => {
+            Pattern::EnumVariant {
+                payload: Some(payloads),
+                ..
+            } => {
                 for payload in payloads {
                     Self::pattern_binding_names(payload, names);
                 }
             }
-            Pattern::Wildcard | Pattern::Literal(_) | Pattern::EnumVariant(_, _, None) => {}
+            Pattern::Wildcard
+            | Pattern::Literal(_)
+            | Pattern::EnumVariant { payload: None, .. } => {}
         }
     }
 
@@ -2547,7 +2595,7 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
                 outcome.value.concrete = match (&inner.value.concrete, &op.op) {
                     (Some(Value::Bool(value)), UnaryOp::Not) => Some(Value::Bool(!value)),
                     (Some(Value::Int(value)), UnaryOp::Neg) => {
-                        let range = inner.value.ty.as_ref().and_then(Self::integer_range);
+                        let range = inner.value.ty.as_ref().and_then(Self::arithmetic_range);
                         Self::integer_op(0, *value, &BinaryOp::Sub, range.unwrap_or(I64_RANGE))
                             .map(Value::Int)
                     }
@@ -3071,7 +3119,8 @@ mod tests {
         assert_eq!(interpreter.context.escaping_write(), Some(&outside));
     }
 
-    /// A shift that the program cannot do, or that loses bits, has no value at compile time.
+    /// A shift that loses bits has no value at compile time. `integer_op` gets the amount after
+    /// its caller takes it modulo the width, so an amount outside the width has no value too.
     #[test]
     fn a_shift_out_of_the_type_has_no_value() {
         let range = |ty| ComptimeInterpreter::integer_range(&ty).unwrap();
@@ -3082,8 +3131,8 @@ mod tests {
             Some(1 << 31)
         );
         assert_eq!(op(1, 31, &BinaryOp::Shl, range(ElementType::I32)), None);
-        // A shift by the width or more, or by a negative amount. A shift by one less is a
-        // value, and the sign bit counts in the width.
+        // An amount that the caller does not pass: the width or more, or a negative amount. A
+        // shift by one less is a value, and the sign bit counts in the width.
         assert_eq!(op(1, 32, &BinaryOp::Shl, range(ElementType::U32)), None);
         assert_eq!(op(0, 32, &BinaryOp::Shl, range(ElementType::U32)), None);
         assert_eq!(

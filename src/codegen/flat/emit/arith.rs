@@ -109,7 +109,10 @@ impl FnEmit<'_> {
             } else {
                 ""
             };
-            let (a, b) = (a.clone(), b.clone());
+            let (a, mut b) = (a.clone(), b.clone());
+            if matches!(ins.opcode, Opcode::Shl | Opcode::Shr) {
+                b = self.shift_amount_modulo_width(idx, &e, &b);
+            }
             if e == ElementType::USize && self.check_usize_operands(idx, ins.opcode, &a, &b) {
                 self.body += &format!("  {n} = {op} {a}, {b} overflow<nsw, nuw>{attr} : {mt}\n");
             } else {
@@ -162,7 +165,7 @@ impl FnEmit<'_> {
             // its elements: one vector of a whole large tensor makes llc crash.
             let row = |r: u32| {
                 matches!(self.vec_of.get(r as usize), Some(Some(_)))
-                    || matches!(self.mem_of.get(r as usize), Some(Some(m)) if m.contains("strided<"))
+                    || matches!(self.mem_of.get(r as usize), Some(Some(m)) if m.layout().is_some())
             };
             if shape.len() != 1 || !(row(ins.operand1.0) || row(ins.operand2.0)) {
                 let (elem, shape) = (elem.clone(), shape.clone());
@@ -205,6 +208,25 @@ impl FnEmit<'_> {
             self.vec_of[idx] = Some(vecty);
         }
         Ok(())
+    }
+
+    /// The amount `n` of a shift of an `e` value, modulo the width of `e`, as Rust's release
+    /// builds do. LLVM gives poison for an amount at or past the width. Each integer width is a
+    /// power of two, so an `and` with `width - 1` is the remainder, also for a negative amount.
+    fn shift_amount_modulo_width(&mut self, idx: usize, e: &ElementType, n: &str) -> String {
+        let width = int_bits(e).expect("a shift of an integer");
+        assert!(
+            width.is_power_of_two(),
+            "a shift of `{e}`: the amount needs `arith.remui` by {width}, not an `and`"
+        );
+        let mt = mlir_scalar(e).expect("an integer has an MLIR type");
+        let p = format!("%sh{idx}");
+        self.body += &format!(
+            "  {p}mask = arith.constant {} : {mt}\n  \
+             {p}amount = arith.andi {n}, {p}mask : {mt}\n",
+            width - 1
+        );
+        format!("{p}amount")
     }
 
     /// Before a `usize` `+`, `-`, `*` or `<<`, trap through `cf.assert` unless the result fits,
@@ -284,8 +306,7 @@ impl FnEmit<'_> {
                     .ok_or(crate::emitter_gap!())?
                     .clone();
                 if let Some(m) = self.mem_of.get(r as usize).cloned().flatten() {
-                    let e = memref_elem_type(&m).ok_or(crate::emitter_gap!())?;
-                    return Ok((name, m, e, true));
+                    return Ok((name, m.to_string(), m.elem().element(), true));
                 }
                 let e = self.etypes.get(r as usize).cloned().flatten().ok_or(
                     Decline::TypeNotModelled {
@@ -391,7 +412,7 @@ impl FnEmit<'_> {
             Some(Opcode::Div) => "linalg.div",
             _ => return Err(crate::emitter_gap!()),
         };
-        let operand = |r: usize| -> Lowered<(String, String)> {
+        let operand = |r: usize| -> Lowered<(String, MemrefTy)> {
             let name = self.names.get(r).ok_or(crate::emitter_gap!())?.clone();
             let ty = self
                 .mem_of
@@ -410,7 +431,7 @@ impl FnEmit<'_> {
 
     // `-t` on a tensor: a new tensor of each element negated. A float uses `arith.negf`, which
     // keeps the sign of zero right (`0 - x` would not); an integer is `0 - x`.
-    fn op_neg_tensor(&mut self, idx: usize, ins: &HirInstruction, ma: &str) -> Lowered<()> {
+    fn op_neg_tensor(&mut self, idx: usize, ins: &HirInstruction, ma: &MemrefTy) -> Lowered<()> {
         let gid = *self
             .types
             .get(ins.type_idx.0 as usize)
@@ -723,6 +744,9 @@ impl FnEmit<'_> {
                 );
             }
         }
+        if src.is_float() && tgt.int_bits().is_some() && tgt != ElementType::Bool {
+            return self.cast_float_to_integer(idx, &a, &src, &tgt);
+        }
         let op = cast_op(&src, &tgt).ok_or(crate::emitter_gap!())?;
         // Two different float types of one width (`f8e4m3` and `f8e5m2`, `f16` and `bf16`):
         // neither `extf` nor `truncf` converts between them. f32 holds every value of both, so
@@ -756,6 +780,101 @@ impl FnEmit<'_> {
         Ok(())
     }
 
+    /// `x as T` from a float to an integer type, as `docs/lang/types.md` says. A cast to `usize`
+    /// stops the program for NaN and for a value outside 0 to `i64::MAX`. Any other cast saturates:
+    /// NaN gives 0, and a value outside `T` gives the nearest end of `T`. `arith.fptosi` alone gives
+    /// poison there, which was a different garbage value in each run at -O2.
+    fn cast_float_to_integer(
+        &mut self,
+        idx: usize,
+        a: &str,
+        src: &ElementType,
+        tgt: &ElementType,
+    ) -> Lowered<()> {
+        let s = mlir_scalar(src).ok_or(crate::emitter_gap!())?;
+        let t = mlir_scalar(tgt).ok_or(crate::emitter_gap!())?;
+        let bits = tgt.int_bits().ok_or(crate::emitter_gap!())?;
+        let p = format!("%cast{idx}");
+        // The compares are in f32, which holds each value of the narrower floats and each bound
+        // below up to 2^64. An f64 source, or a target wider than 64 bits, needs f64. A GPU such
+        // as Apple's has no f64.
+        let w = if s == "f64" || bits > 64 {
+            "f64"
+        } else {
+            "f32"
+        };
+        let mut x = a.to_string();
+        if s != "f32" && s != "f64" {
+            self.body += &format!("  {p}f32 = arith.extf {x} : {s} to f32\n");
+            x = format!("{p}f32");
+        }
+        if w == "f64" && s != "f64" {
+            self.body += &format!("  {p}f64 = arith.extf {x} : f32 to f64\n");
+            x = format!("{p}f64");
+        }
+        // The bit pattern of a bound, which MLIR reads back without rounding. Each bound is a power
+        // of two, so f32 holds it exactly too.
+        let float = |v: f64| match w {
+            "f64" => format!("0x{:016X}", v.to_bits()),
+            _ => format!("0x{:08X}", (v as f32).to_bits()),
+        };
+        let n = format!("%v{idx}");
+        if *tgt == ElementType::USize {
+            self.body += &format!(
+                "  {p}zero = arith.constant {} : {w}\n  \
+                 {p}end = arith.constant {} : {w}\n  \
+                 {p}nonnegative = arith.cmpf oge, {x}, {p}zero : {w}\n  \
+                 {p}below = arith.cmpf olt, {x}, {p}end : {w}\n  \
+                 {p}fits = arith.andi {p}nonnegative, {p}below : i1\n  \
+                 cf.assert {p}fits, \"cast to usize is out of range\"\n  \
+                 {n} = arith.fptoui {x} : {w} to {t}\n",
+                float(0.0),
+                float(2f64.powi(63)),
+            );
+        } else {
+            let signed = tgt.is_signed_int();
+            let (low, high, op) = if signed {
+                let end = 2f64.powi(bits as i32 - 1);
+                (-end, end, "arith.fptosi")
+            } else {
+                (0.0, 2f64.powi(bits as i32), "arith.fptoui")
+            };
+            // The ends of `T`: all ones, and for a signed type all ones shifted right by one.
+            let (min, max) = if signed {
+                (format!("{p}min"), format!("{p}max"))
+            } else {
+                (format!("{p}zero"), format!("{p}ones"))
+            };
+            self.body += &format!(
+                "  {p}low = arith.constant {} : {w}\n  \
+                 {p}high = arith.constant {} : {w}\n  \
+                 {p}nan = arith.cmpf uno, {x}, {x} : {w}\n  \
+                 {p}under = arith.cmpf olt, {x}, {p}low : {w}\n  \
+                 {p}over = arith.cmpf oge, {x}, {p}high : {w}\n  \
+                 {p}in = {op} {x} : {w} to {t}\n  \
+                 {p}zero = arith.constant 0 : {t}\n  \
+                 {p}ones = arith.constant -1 : {t}\n",
+                float(low),
+                float(high),
+            );
+            if signed {
+                self.body += &format!(
+                    "  {p}one = arith.constant 1 : {t}\n  \
+                     {p}max = arith.shrui {p}ones, {p}one : {t}\n  \
+                     {p}min = arith.xori {p}max, {p}ones : {t}\n"
+                );
+            }
+            self.body += &format!(
+                "  {p}top = arith.select {p}over, {max}, {p}in : {t}\n  \
+                 {p}ends = arith.select {p}under, {min}, {p}top : {t}\n  \
+                 {n} = arith.select {p}nan, {p}zero, {p}ends : {t}\n"
+            );
+        }
+        self.names[idx] = n;
+        self.etypes[idx] = Some(tgt.clone());
+        Ok(())
+    }
+
     /// Forget a tensor's extents: `memref.cast %a : memref<2x3xf32> to memref<?x?xf32>`. Emitted
     /// where a shaped value reaches a position with `?` extents, which in MLIR is a different type
     /// rather than a subtype. Identical types alias instead of emitting a no-op cast.
@@ -779,8 +898,8 @@ impl FnEmit<'_> {
             .ok_or(crate::emitter_gap!())?;
         // The tensor stays where it is: only its extents change.
         let dst_ty = tensor_memref_ty(elem, shape)
-            .and_then(|ty| crate::codegen::lower::memref_in_space_of(&ty, &src_ty))
-            .ok_or(crate::emitter_gap!())?;
+            .ok_or(crate::emitter_gap!())?
+            .in_space(src_ty.space());
         self.names[idx] = self.cast_memref_value(&format!("v{idx}"), &a, &src_ty, &dst_ty)?;
         self.mem_of[idx] = Some(dst_ty);
         Ok(())
