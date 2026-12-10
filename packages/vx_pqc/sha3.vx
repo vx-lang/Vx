@@ -1,0 +1,260 @@
+//===- sha3.vx - Vx Compiler -----------------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// SHA3-256, SHA3-512, SHAKE128 and SHAKE256 of FIPS 202. ML-KEM, ML-DSA and SLH-DSA hash with
+// these. Each one is a sponge over the permutation Keccak-f[1600]: it XORs the input into the
+// first `rate` bytes of a state of 200 bytes, and permutes the state after each block.
+//
+// FIPS 202 numbers the bits of a byte from the lowest: bit i of byte j is bit 8j + i of a
+// message. A message whose length is not a whole number of bytes ends with `finish_bits`.
+//===----------------------------------------------------------------------===//
+import core::convert;
+import core::slice;
+import std::vec;
+
+// The constant of each round of Keccak-f[1600], for the step iota.
+const ROUND_CONSTANTS : Tensor<u64, [24]> = [
+  0x0000000000000001u64, 0x0000000000008082u64, 0x800000000000808Au64, 0x8000000080008000u64,
+  0x000000000000808Bu64, 0x0000000080000001u64, 0x8000000080008081u64, 0x8000000000008009u64,
+  0x000000000000008Au64, 0x0000000000000088u64, 0x0000000080008009u64, 0x000000008000000Au64,
+  0x000000008000808Bu64, 0x800000000000008Bu64, 0x8000000000008089u64, 0x8000000000008003u64,
+  0x8000000000008002u64, 0x8000000000000080u64, 0x000000000000800Au64, 0x800000008000000Au64,
+  0x8000000080008081u64, 0x8000000000008080u64, 0x0000000080000001u64, 0x8000000080008008u64
+];
+
+// The bits after a message: the domain bits and the first bit of the padding pad10*1. SHA-3
+// adds the bits 0 and 1, and SHAKE adds 1, 1, 1 and 1. The highest bit that is set here is the
+// first bit of the padding.
+const SHA3_DOMAIN : u32 = 0x06u32;
+const SHAKE_DOMAIN : u32 = 0x1Fu32;
+
+// Rotates `x` left by `n` bits, for `n` from 1 to 63.
+fn rol(x : u64, n : u64) -> u64 {
+  return (x << n) | (x >> (64u64 - n));
+}
+
+/// Keccak-f[1600] of FIPS 202: 24 rounds over 25 lanes of 64 bits. Lane x + 5y is the lane at
+/// column x and row y.
+pub fn keccak_f1600(a : &mut Tensor<u64, [25]>) -> void {
+  let mut b : Tensor<u64, [25]> = Tensor<u64, [25]>::new();
+  let mut c : Tensor<u64, [5]> = Tensor<u64, [5]>::new();
+  for round in 0..24 {
+    // Theta: XOR each lane with the parity of the two columns next to it.
+    for x in 0..5 {
+      c[x] = a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20];
+    }
+    for x in 0..5 {
+      let d = c[(x + 4) % 5] ^ rol(c[(x + 1) % 5], 1u64);
+      for y in 0..5 {
+        a[x + 5 * y] = a[x + 5 * y] ^ d;
+      }
+    }
+    // Rho and pi: rotate each lane, and move lane (x, y) to (y, 2x + 3y).
+    b[0] = a[0];
+    b[1] = rol(a[6], 44u64);
+    b[2] = rol(a[12], 43u64);
+    b[3] = rol(a[18], 21u64);
+    b[4] = rol(a[24], 14u64);
+    b[5] = rol(a[3], 28u64);
+    b[6] = rol(a[9], 20u64);
+    b[7] = rol(a[10], 3u64);
+    b[8] = rol(a[16], 45u64);
+    b[9] = rol(a[22], 61u64);
+    b[10] = rol(a[1], 1u64);
+    b[11] = rol(a[7], 6u64);
+    b[12] = rol(a[13], 25u64);
+    b[13] = rol(a[19], 8u64);
+    b[14] = rol(a[20], 18u64);
+    b[15] = rol(a[4], 27u64);
+    b[16] = rol(a[5], 36u64);
+    b[17] = rol(a[11], 10u64);
+    b[18] = rol(a[17], 15u64);
+    b[19] = rol(a[23], 56u64);
+    b[20] = rol(a[2], 62u64);
+    b[21] = rol(a[8], 55u64);
+    b[22] = rol(a[14], 39u64);
+    b[23] = rol(a[15], 41u64);
+    b[24] = rol(a[21], 2u64);
+    // Chi: each bit changes when the next bit in its row is 0 and the one after it is 1.
+    for y in 0..5 {
+      for x in 0..5 {
+        a[x + 5 * y] = b[x + 5 * y] ^ (!b[(x + 1) % 5 + 5 * y] & b[(x + 2) % 5 + 5 * y]);
+      }
+    }
+    // Iota.
+    a[0] = a[0] ^ ROUND_CONSTANTS[round];
+  }
+}
+
+/// A sponge of FIPS 202 over Keccak-f[1600]. Make one with `sha3_256`, `sha3_512`, `shake128`
+/// or `shake256`. Give it the message with `absorb`, and then read the output with `squeeze`.
+struct Keccak {
+  lanes : Tensor<u64, [25]>,
+  // The bytes that the sponge takes or gives between two permutations.
+  rate : i32,
+  // The next byte of the current block.
+  pos : i32,
+  domain : u32,
+  // Whether the message has ended, so that the sponge gives output.
+  squeezing : bool,
+}
+
+impl Keccak {
+  fn with_rate(rate : i32, domain : u32) -> Keccak {
+    return Keccak {
+      lanes : Tensor<u64, [25]>::new(), rate : rate, pos : 0, domain : domain, squeezing : false
+    };
+  }
+
+  /// SHA3-256: 136 bytes a block, and a hash of 32 bytes.
+  pub fn sha3_256() -> Keccak {
+    return Keccak::with_rate(136, SHA3_DOMAIN);
+  }
+
+  /// SHA3-512: 72 bytes a block, and a hash of 64 bytes.
+  pub fn sha3_512() -> Keccak {
+    return Keccak::with_rate(72, SHA3_DOMAIN);
+  }
+
+  /// SHAKE128: 168 bytes a block, and output of any length.
+  pub fn shake128() -> Keccak {
+    return Keccak::with_rate(168, SHAKE_DOMAIN);
+  }
+
+  /// SHAKE256: 136 bytes a block, and output of any length.
+  pub fn shake256() -> Keccak {
+    return Keccak::with_rate(136, SHAKE_DOMAIN);
+  }
+
+  fn xor_byte(self : &mut Keccak, at : i32, byte : u32) -> void {
+    let shift = (8 * (at % 8)) as u64;
+    self.lanes[at / 8] = self.lanes[at / 8] ^ (u64::from(byte) << shift);
+  }
+
+  fn byte_at(self : &Keccak, at : i32) -> u8 {
+    let shift = (8 * (at % 8)) as u64;
+    return ((self.lanes[at / 8] >> shift) & 255u64) as u8;
+  }
+
+  fn next_block(self : &mut Keccak) -> void {
+    keccak_f1600(&mut self.lanes);
+    self.pos = 0;
+  }
+
+  /// Adds the bytes of `data` to the message. A message can come in several parts.
+  pub fn absorb(self : &mut Keccak, data : &Slice<u8>) -> void {
+    if self.squeezing {
+      panic("Keccak: absorb after the output started");
+    }
+    let n = data.len();
+    let mut i = 0;
+    while i < n {
+      // Each rate is a whole number of lanes, so 8 bytes at a lane boundary stay in the block.
+      if self.pos % 8 == 0 && n - i >= 8 {
+        let mut lane = 0u64;
+        for k in 0..8 {
+          lane = lane | (u64::from(data[i + k]) << ((8 * k) as u64));
+        }
+        self.lanes[self.pos / 8] = self.lanes[self.pos / 8] ^ lane;
+        self.pos = self.pos + 8;
+        i = i + 8;
+      } else {
+        self.xor_byte(self.pos, u32::from(data[i]));
+        self.pos = self.pos + 1;
+        i = i + 1;
+      }
+      if self.pos == self.rate {
+        self.next_block();
+      }
+    }
+  }
+
+  /// Ends a message whose length is a whole number of bytes.
+  pub fn finish(self : &mut Keccak) -> void {
+    self.finish_bits(0u8, 0);
+  }
+
+  /// Ends a message with `bits` more bits, from 0 to 7. They are the low bits of `last`, and
+  /// bit 0 comes first.
+  pub fn finish_bits(self : &mut Keccak, last : u8, bits : i32) -> void {
+    if self.squeezing {
+      panic("Keccak: the message ended before");
+    }
+    if bits < 0 || bits > 7 {
+      panic("Keccak: finish_bits takes 0 to 7 bits");
+    }
+    let mask = (1u32 << (bits as u32)) - 1u32;
+    let tail = (u32::from(last) & mask) | (self.domain << (bits as u32));
+    self.xor_byte(self.pos, tail & 255u32);
+    if tail > 255u32 {
+      // The domain bits go past this byte, into the next one.
+      self.pos = self.pos + 1;
+      if self.pos == self.rate {
+        self.next_block();
+      }
+      self.xor_byte(self.pos, tail >> 8u32);
+    } else if self.pos == self.rate - 1 && tail >= 128u32 {
+      // The first bit of the padding is the last bit of the block, so its last bit goes in the
+      // next block.
+      self.next_block();
+    }
+    self.xor_byte(self.rate - 1, 128u32);
+    self.next_block();
+    self.squeezing = true;
+  }
+
+  /// Adds the next `n` bytes of output to `out`. The first call ends the message, if `finish`
+  /// or `finish_bits` did not.
+  pub fn squeeze(self : &mut Keccak, out : &mut Vec<u8>, n : i32) -> void {
+    if !self.squeezing {
+      self.finish();
+    }
+    for _k in 0..n {
+      if self.pos == self.rate {
+        self.next_block();
+      }
+      out.push(self.byte_at(self.pos));
+      self.pos = self.pos + 1;
+    }
+  }
+}
+
+/// The SHA3-256 hash of `data`: 32 bytes.
+pub fn sha3_256(data : &Slice<u8>) -> Vec<u8> {
+  let mut k = Keccak::sha3_256();
+  k.absorb(data);
+  let mut out = Vec<u8>::with_capacity(32);
+  k.squeeze(&mut out, 32);
+  return out;
+}
+
+/// The SHA3-512 hash of `data`: 64 bytes.
+pub fn sha3_512(data : &Slice<u8>) -> Vec<u8> {
+  let mut k = Keccak::sha3_512();
+  k.absorb(data);
+  let mut out = Vec<u8>::with_capacity(64);
+  k.squeeze(&mut out, 64);
+  return out;
+}
+
+/// The first `n` bytes of SHAKE128 of `data`.
+pub fn shake128(data : &Slice<u8>, n : i32) -> Vec<u8> {
+  let mut k = Keccak::shake128();
+  k.absorb(data);
+  let mut out = Vec<u8>::with_capacity(n);
+  k.squeeze(&mut out, n);
+  return out;
+}
+
+/// The first `n` bytes of SHAKE256 of `data`.
+pub fn shake256(data : &Slice<u8>, n : i32) -> Vec<u8> {
+  let mut k = Keccak::shake256();
+  k.absorb(data);
+  let mut out = Vec<u8>::with_capacity(n);
+  k.squeeze(&mut out, n);
+  return out;
+}
