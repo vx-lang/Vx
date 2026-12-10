@@ -26,7 +26,7 @@
 // CHECK-NEXT: {{^}}20 -6 0 17 9 0{{$}}
 // CHECK-NEXT: {{^}}21 -6 -5 0 17 14 0{{$}}
 // CHECK-NEXT: {{^}}22 0 19 20 3 0{{$}}
-// CHECK-NEXT: {{^}}10 pigeons, 9 holes: unknown after 6742 conflicts{{$}}
+// CHECK-NEXT: {{^}}10 pigeons, 9 holes: unknown after 6314 conflicts{{$}}
 
 // ANCHOR: program
 import std::algo::sat;

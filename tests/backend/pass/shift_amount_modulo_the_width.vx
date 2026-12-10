@@ -1,0 +1,215 @@
+//===- shift_amount_modulo_the_width.vx - Vx Compiler -------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `a << n` and `a >> n` take the amount `n` modulo the bit width of `a`, as Rust's
+// `wrapping_shl` and `wrapping_shr` do. So `1u8 << 9` is `1u8 << 1`, which is 2.
+//
+// The test shifts each integer type by its width - 1, its width and its width + 1. Each line
+// prints `1 << n`, and then `>> n` of an unsigned value with all bits set or of the signed value
+// -8. `>>` is logical on an unsigned type and arithmetic on a signed type. The amount is a
+// function parameter, so the compiler does not work out the result before code generation.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run 2>&1 | FileCheck %s
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s --run -O2 2>&1 | FileCheck %s
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s
+// RUN: vxc %s --run --legacy-codegen -O2 2>&1 | FileCheck %s
+
+fn u4_shifts(n : u4) -> void {
+  let one : u4 = 1;
+  let all_ones : u4 = 15;
+  println!("u4 by {}: {} {}", n as i32, (one << n) as i32, (all_ones >> n) as i32);
+}
+
+fn i4_shifts(n : i4) -> void {
+  let one : i4 = 1;
+  let minus_eight : i4 = -8;
+  println!("i4 by {}: {} {}", n as i32, (one << n) as i32, (minus_eight >> n) as i32);
+}
+
+fn u8_shifts(n : u8) -> void {
+  let one : u8 = 1;
+  let all_ones : u8 = 255;
+  println!("u8 by {}: {} {}", n, one << n, all_ones >> n);
+}
+
+fn i8_shifts(n : i8) -> void {
+  let one : i8 = 1;
+  let minus_eight : i8 = -8;
+  println!("i8 by {}: {} {}", n, one << n, minus_eight >> n);
+}
+
+fn u16_shifts(n : u16) -> void {
+  let one : u16 = 1;
+  let all_ones : u16 = 65535;
+  println!("u16 by {}: {} {}", n, one << n, all_ones >> n);
+}
+
+fn i16_shifts(n : i16) -> void {
+  let one : i16 = 1;
+  let minus_eight : i16 = -8;
+  println!("i16 by {}: {} {}", n, one << n, minus_eight >> n);
+}
+
+fn u32_shifts(n : u32) -> void {
+  let one : u32 = 1;
+  let all_ones : u32 = 4294967295;
+  println!("u32 by {}: {} {}", n, one << n, all_ones >> n);
+}
+
+fn i32_shifts(n : i32) -> void {
+  let one : i32 = 1;
+  let minus_eight : i32 = -8;
+  println!("i32 by {}: {} {}", n, one << n, minus_eight >> n);
+}
+
+fn u64_shifts(n : u64) -> void {
+  let one : u64 = 1;
+  let all_ones : u64 = 18446744073709551615;
+  println!("u64 by {}: {} {}", n, one << n, all_ones >> n);
+}
+
+fn i64_shifts(n : i64) -> void {
+  let one : i64 = 1;
+  let minus_eight : i64 = -8;
+  println!("i64 by {}: {} {}", n, one << n, minus_eight >> n);
+}
+
+fn u128_shifts(n : u128) -> void {
+  let one : u128 = 1;
+  let all_ones : u128 = 0 - one;
+  println!("u128 by {}: {} {}", n, one << n, all_ones >> n);
+}
+
+fn i128_shifts(n : i128) -> void {
+  let one : i128 = 1;
+  let minus_eight : i128 = -8;
+  println!("i128 by {}: {} {}", n, one << n, minus_eight >> n);
+}
+
+fn u256_shifts(n : u256) -> void {
+  let one : u256 = 1;
+  let all_ones : u256 = 0 - one;
+  println!("u256 by {}: {} {}", n, one << n, all_ones >> n);
+}
+
+fn i256_shifts(n : i256) -> void {
+  let one : i256 = 1;
+  let minus_eight : i256 = -8;
+  println!("i256 by {}: {} {}", n, one << n, minus_eight >> n);
+}
+
+// A `usize` holds 0 to 2^63 - 1, so `1 << 63` stops the program. That is why this function
+// does not print `1 << n`.
+fn usize_shift_right(n : usize) -> void {
+  let largest : usize = 9223372036854775807;
+  println!("usize by {}: {}", n, largest >> n);
+}
+
+fn usize_shift_left(n : usize) -> void {
+  let one : usize = 1;
+  println!("usize << {}: {}", n, one << n);
+}
+
+fn main() -> i32 {
+  // CHECK: u4 by 3: 8 1{{$}}
+  // CHECK-NEXT: u4 by 4: 1 15{{$}}
+  // CHECK-NEXT: u4 by 5: 2 7{{$}}
+  for n in 3..6 {
+    u4_shifts(n as u4);
+  }
+  // CHECK-NEXT: i4 by 3: -8 -1{{$}}
+  // CHECK-NEXT: i4 by 4: 1 -8{{$}}
+  // CHECK-NEXT: i4 by 5: 2 -4{{$}}
+  for n in 3..6 {
+    i4_shifts(n as i4);
+  }
+  // CHECK-NEXT: u8 by 7: 128 1{{$}}
+  // CHECK-NEXT: u8 by 8: 1 255{{$}}
+  // CHECK-NEXT: u8 by 9: 2 127{{$}}
+  for n in 7..10 {
+    u8_shifts(n as u8);
+  }
+  // CHECK-NEXT: i8 by 7: -128 -1{{$}}
+  // CHECK-NEXT: i8 by 8: 1 -8{{$}}
+  // CHECK-NEXT: i8 by 9: 2 -4{{$}}
+  for n in 7..10 {
+    i8_shifts(n as i8);
+  }
+  // CHECK-NEXT: u16 by 15: 32768 1{{$}}
+  // CHECK-NEXT: u16 by 16: 1 65535{{$}}
+  // CHECK-NEXT: u16 by 17: 2 32767{{$}}
+  for n in 15..18 {
+    u16_shifts(n as u16);
+  }
+  // CHECK-NEXT: i16 by 15: -32768 -1{{$}}
+  // CHECK-NEXT: i16 by 16: 1 -8{{$}}
+  // CHECK-NEXT: i16 by 17: 2 -4{{$}}
+  for n in 15..18 {
+    i16_shifts(n as i16);
+  }
+  // CHECK-NEXT: u32 by 31: 2147483648 1{{$}}
+  // CHECK-NEXT: u32 by 32: 1 4294967295{{$}}
+  // CHECK-NEXT: u32 by 33: 2 2147483647{{$}}
+  for n in 31..34 {
+    u32_shifts(n as u32);
+  }
+  // CHECK-NEXT: i32 by 31: -2147483648 -1{{$}}
+  // CHECK-NEXT: i32 by 32: 1 -8{{$}}
+  // CHECK-NEXT: i32 by 33: 2 -4{{$}}
+  for n in 31..34 {
+    i32_shifts(n);
+  }
+  // CHECK-NEXT: u64 by 63: 9223372036854775808 1{{$}}
+  // CHECK-NEXT: u64 by 64: 1 18446744073709551615{{$}}
+  // CHECK-NEXT: u64 by 65: 2 9223372036854775807{{$}}
+  for n in 63..66 {
+    u64_shifts(n as u64);
+  }
+  // CHECK-NEXT: i64 by 63: -9223372036854775808 -1{{$}}
+  // CHECK-NEXT: i64 by 64: 1 -8{{$}}
+  // CHECK-NEXT: i64 by 65: 2 -4{{$}}
+  for n in 63i64..66i64 {
+    i64_shifts(n);
+  }
+  // CHECK-NEXT: u128 by 127: 170141183460469231731687303715884105728 1{{$}}
+  // CHECK-NEXT: u128 by 128: 1 340282366920938463463374607431768211455{{$}}
+  // CHECK-NEXT: u128 by 129: 2 170141183460469231731687303715884105727{{$}}
+  for n in 127..130 {
+    u128_shifts(n as u128);
+  }
+  // CHECK-NEXT: i128 by 127: -170141183460469231731687303715884105728 -1{{$}}
+  // CHECK-NEXT: i128 by 128: 1 -8{{$}}
+  // CHECK-NEXT: i128 by 129: 2 -4{{$}}
+  for n in 127..130 {
+    i128_shifts(n as i128);
+  }
+  // CHECK-NEXT: u256 by 255: 57896044618658097711785492504343953926634992332820282019728792003956564819968 1{{$}}
+  // CHECK-NEXT: u256 by 256: 1 115792089237316195423570985008687907853269984665640564039457584007913129639935{{$}}
+  // CHECK-NEXT: u256 by 257: 2 57896044618658097711785492504343953926634992332820282019728792003956564819967{{$}}
+  for n in 255..258 {
+    u256_shifts(n as u256);
+  }
+  // CHECK-NEXT: i256 by 255: -57896044618658097711785492504343953926634992332820282019728792003956564819968 -1{{$}}
+  // CHECK-NEXT: i256 by 256: 1 -8{{$}}
+  // CHECK-NEXT: i256 by 257: 2 -4{{$}}
+  for n in 255..258 {
+    i256_shifts(n as i256);
+  }
+  // CHECK-NEXT: usize by 63: 0{{$}}
+  // CHECK-NEXT: usize by 64: 9223372036854775807{{$}}
+  // CHECK-NEXT: usize by 65: 4611686018427387903{{$}}
+  for n in 63..66 {
+    usize_shift_right(n as usize);
+  }
+  // CHECK-NEXT: usize << 62: 4611686018427387904{{$}}
+  // CHECK-NEXT: usize << 64: 1{{$}}
+  // CHECK-NEXT: usize << 65: 2{{$}}
+  usize_shift_left(62);
+  usize_shift_left(64);
+  usize_shift_left(65);
+  return 0;
+}

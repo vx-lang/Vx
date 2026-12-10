@@ -98,6 +98,14 @@ ensures return == high_bits_32(r) {
   return high_bits_32(add_mod_q(r, s));
 }
 
+// Montgomery reduction of b * 2^16 gives back b modulo q. The contract of `montgomery_reduce`
+// gives `2^16 * (return - b) == 3329 * k` for some k, and 2^16 and 3329 have no common factor.
+fn _reduce_of_a_multiple_of_2_16(b : i32) -> i16
+requires -1664i32 <= b && b <= 1664i32
+ensures ((return as i32) - b) % 3329i32 == 0i32 {
+  return montgomery_reduce(b * 65536i32);
+}
+
 fn main() -> i32 {
   // CHECK: round trip 1 9 1000
   println!("round trip {} {} {}", round_trip_1(1u32), round_trip_4(9u32), round_trip_10(1000u32));
@@ -105,6 +113,13 @@ fn main() -> i32 {
   println!("barrett {} {} {} {} {} {}", barrett_reduce(0i16), barrett_reduce(-1i16),
            barrett_reduce(3329i16), barrett_reduce(3328i16), barrett_reduce(-32768i16),
            barrett_reduce(32767i16));
+  // 1 / 2^16 mod q is 169. 109084671 is the largest input, 2^15 * q - 1.
+  // CHECK-NEXT: montgomery 0 169 -169 1 0 3160 -3160 169 -169 1664
+  println!("montgomery {} {} {} {} {} {} {} {} {} {}", montgomery_reduce(0i32), montgomery_reduce(1i32),
+           montgomery_reduce(-1i32), montgomery_reduce(65536i32), montgomery_reduce(3329i32),
+           montgomery_reduce(109084671i32), montgomery_reduce(-109084671i32),
+           montgomery_reduce(11075584i32), montgomery_reduce(-11075584i32),
+           montgomery_reduce(109051904i32));
   // 832 rounds to 0 and 833 to 1: 2 * 833 / 3329 is just above one half.
   // CHECK-NEXT: compress_1 0 0 1 1 0
   println!("compress_1 {} {} {} {} {}", compress_1(0u32), compress_1(832u32), compress_1(833u32),

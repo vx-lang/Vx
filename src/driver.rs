@@ -2085,10 +2085,10 @@ impl CompilerDriver {
                 crate::intern_mode::timed("mlir_print", || println!("{}", module.as_operation()));
             }
             Action::RunJit => {
-                let mlir_str = module_text_with_locations(&module)?;
                 let target = self.declared_build_target(host_decl)?;
-                let out = crate::jit::execute_mlir_streams(
-                    &mlir_str,
+                let out = crate::jit::execute_mlir_module_streams(
+                    context,
+                    &mut module,
                     self.options.program_args.clone(),
                     self.options.opt_level,
                     self.options.disable_llvm_optimizations,
@@ -2141,11 +2141,11 @@ impl CompilerDriver {
                 // each function an exported wrapper `_mlir_<name>`, after the program's symbols
                 // were hidden. The engine's machine code shared stack slots also at `-O0`, as
                 // `llc` does only from `-O1` up, so `llc` runs at `-O2` or higher.
-                let mlir_str = module_text_with_locations(&module)?;
                 let target = self.declared_build_target(host_decl)?;
                 let temp_dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-                let obj = crate::jit::compile_mlir_to_object_with_codegen_level(
-                    &mlir_str,
+                let obj = crate::jit::compile_mlir_module_to_object_with_codegen_level(
+                    context,
+                    &mut module,
                     temp_dir.path(),
                     self.options.opt_level,
                     Some(self.options.opt_level.max(2)),
@@ -2159,10 +2159,10 @@ impl CompilerDriver {
                 crate::jit::set_macos_minimum_version(output_path.to_str().unwrap())?;
             }
             Action::EmitExe => {
-                let mlir_str = module_text_with_locations(&module)?;
                 let target = self.declared_build_target(host_decl)?;
-                crate::jit::build_program(
-                    &mlir_str,
+                crate::jit::build_program_from_module(
+                    context,
+                    &mut module,
                     &self.program_path(main_file),
                     self.options.opt_level,
                     self.options.disable_llvm_optimizations,
@@ -2516,15 +2516,6 @@ impl CompilerDriver {
     }
 }
 
-/// The module as text with its source locations, so that `mlir-translate` can make DWARF.
-fn module_text_with_locations(module: &melior::ir::Module) -> Result<String, String> {
-    use melior::ir::operation::{OperationLike, OperationPrintingFlags};
-    module
-        .as_operation()
-        .to_string_with_flags(OperationPrintingFlags::new().enable_debug_info(true, false))
-        .map_err(|e| format!("could not print the MLIR module: {e}"))
-}
-
 /// Upstream's `convert-linalg-to-loops` and `convert-vector-to-llvm` merge blocks, so they run
 /// only on the functions that have a linalg or a vector op. Shared with src/codegen/mod.rs.
 pub(crate) const LINALG_TO_LOOPS: &str =
@@ -2559,6 +2550,8 @@ fn get_optimization_pipeline(
         passes.push("vx-remove-unseen-drop-scopes".to_string());
         // Before any optimization, so none can remove or move a division before it is checked.
         passes.push("vx-check-integer-division".to_string());
+        // While `a @ b` is still one `linalg` op, and after the kernels got their labels.
+        passes.push("vx-check-tensor-sizes".to_string());
         // Before inlining, while each row of a tensor is still its own view.
         if bounds_checks {
             passes.push("vx-check-tensor-indices".to_string());

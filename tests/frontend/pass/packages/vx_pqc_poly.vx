@@ -1,0 +1,124 @@
+// RUN: vxc --package vx_pqc=packages/vx_pqc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: vxc -j 2 --package vx_pqc=packages/vx_pqc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// vxc proves the `requires` of each call in the loops of `vx_pqc::poly`. Then the program runs each
+// function on a random polynomial, and prints the first bytes and a sum of each result: the sum of
+// (i + 1) * value over the positions i. Python computed each line from FIPS 203. Each round trip
+// prints the number of coefficients or bytes that do not come back.
+
+import core::convert;
+import vx_pqc::poly;
+
+// The next state of a linear congruential generator, as in Numerical Recipes.
+fn next(s : u32) -> u32 {
+  return s * 1664525u32 + 1013904223u32;
+}
+
+// 256 coefficients over the whole range of i16: the top 16 bits of each state.
+fn random_poly(seed : u32, a : &mut Tensor<i16, [256]>) -> void {
+  let mut s = seed;
+  for i in 0..256 {
+    s = next(s);
+    a[i] = (s >> 16u32) as i16;
+  }
+  return;
+}
+
+fn bytes_sum(r : &Tensor<u8, [?]>, n : i32) -> u32 {
+  let mut sum = 0u32;
+  for i in 0..n {
+    sum = sum + u32::from(r[i]) * ((i + 1) as u32);
+  }
+  return sum;
+}
+
+fn poly_sum(a : &Tensor<i16, [256]>) -> u32 {
+  let mut sum = 0u32;
+  for i in 0..256 {
+    sum = sum + (a[i] as u32) * ((i + 1) as u32);
+  }
+  return sum;
+}
+
+fn main() -> i32 {
+  let mut a : Tensor<i16, [256]> = Tensor<i16, [256]>::new();
+  random_poly(1u32, &mut a);
+
+  // CHECK: bytes 12: 132 24 56 32 sum 9119683
+  let mut b12 : Tensor<u8, [384]> = Tensor<u8, [384]>::new();
+  poly_to_bytes(&a, &mut b12);
+  println!("bytes 12: {} {} {} {} sum {}", b12[0], b12[1], b12[2], b12[3], bytes_sum(&b12, 384));
+  // CHECK-NEXT: from bytes: sum 56887741, not a mod q 0
+  let mut back : Tensor<i16, [256]> = Tensor<i16, [256]>::new();
+  poly_from_bytes(&b12, &mut back);
+  let mut wrong = 0;
+  for i in 0..256 {
+    let r = i32::from(a[i]) % 3329;
+    let m = if r < 0 {
+      r + 3329
+    } else {
+      r
+    };
+    if i32::from(back[i]) != m {
+      wrong = wrong + 1;
+    }
+  }
+  println!("from bytes: sum {}, not a mod q {}", poly_sum(&back), wrong);
+
+  // The key check: each coefficient of `b12` is below q. Coefficient 255 is the top 12 bits of the
+  // last 3 bytes, so the last bytes 0 and 208 make it 3328, and 16 and 208 make it 3329.
+  // CHECK-NEXT: key check: 1 1 0
+  let reduced = poly_is_reduced(&b12);
+  b12[381] = 0u8;
+  b12[382] = 0u8;
+  b12[383] = 208u8;
+  let at_q_minus_1 = poly_is_reduced(&b12);
+  b12[382] = 16u8;
+  println!("key check: {} {} {}", reduced, at_q_minus_1, poly_is_reduced(&b12));
+
+  // CHECK-NEXT: compress 4: 74 52 64 73 sum 1117814, decompress sum 53098958
+  let mut c4 : Tensor<u8, [128]> = Tensor<u8, [128]>::new();
+  poly_compress_4(&a, &mut c4);
+  let mut d4 : Tensor<i16, [256]> = Tensor<i16, [256]>::new();
+  poly_decompress_4(&c4, &mut d4);
+  println!("compress 4: {} {} {} {} sum {}, decompress sum {}", c4[0], c4[1], c4[2], c4[3], bytes_sum(&c4, 128), poly_sum(&d4));
+  // CHECK-NEXT: compress 5: 53 33 3 146 sum 1769846, decompress sum 55533289
+  let mut c5 : Tensor<u8, [160]> = Tensor<u8, [160]>::new();
+  poly_compress_5(&a, &mut c5);
+  let mut d5 : Tensor<i16, [256]> = Tensor<i16, [256]>::new();
+  poly_decompress_5(&c5, &mut d5);
+  println!("compress 5: {} {} {} {} sum {}, decompress sum {}", c5[0], c5[1], c5[2], c5[3], bytes_sum(&c5, 160), poly_sum(&d5));
+  // CHECK-NEXT: compress 10: 159 82 100 207 sum 6572714, decompress sum 56889361
+  let mut c10 : Tensor<u8, [320]> = Tensor<u8, [320]>::new();
+  poly_compress_10(&a, &mut c10);
+  let mut d10 : Tensor<i16, [256]> = Tensor<i16, [256]>::new();
+  poly_decompress_10(&c10, &mut d10);
+  println!("compress 10: {} {} {} {} sum {}, decompress sum {}", c10[0], c10[1], c10[2], c10[3], bytes_sum(&c10, 320), poly_sum(&d10));
+  // CHECK-NEXT: compress 11: 61 69 17 123 sum 7653194, decompress sum 56888341
+  let mut c11 : Tensor<u8, [352]> = Tensor<u8, [352]>::new();
+  poly_compress_11(&a, &mut c11);
+  let mut d11 : Tensor<i16, [256]> = Tensor<i16, [256]>::new();
+  poly_decompress_11(&c11, &mut d11);
+  println!("compress 11: {} {} {} {} sum {}, decompress sum {}", c11[0], c11[1], c11[2], c11[3], bytes_sum(&c11, 352), poly_sum(&d11));
+
+  // A message of 32 random bytes: the top 8 bits of each state.
+  // CHECK-NEXT: message: 60 117 48 189, poly sum 27512460, bytes that do not come back 0
+  let mut msg : Tensor<u8, [32]> = Tensor<u8, [32]>::new();
+  let mut s = 2u32;
+  for i in 0..32 {
+    s = next(s);
+    msg[i] = (s >> 24u32) as u8;
+  }
+  let mut m : Tensor<i16, [256]> = Tensor<i16, [256]>::new();
+  poly_from_msg(&msg, &mut m);
+  let mut again : Tensor<u8, [32]> = Tensor<u8, [32]>::new();
+  poly_to_msg(&m, &mut again);
+  let mut lost = 0;
+  for i in 0..32 {
+    if again[i] != msg[i] {
+      lost = lost + 1;
+    }
+  }
+  println!("message: {} {} {} {}, poly sum {}, bytes that do not come back {}", msg[0], msg[1], msg[2], msg[3], poly_sum(&m), lost);
+  return 0;
+}

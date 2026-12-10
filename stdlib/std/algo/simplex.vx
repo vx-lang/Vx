@@ -145,6 +145,71 @@ fn found_answer(found : i32) -> Answer {
   return Answer::Unknown;
 }
 
+// `n` zeros.
+fn zero_ints(n : i32) -> Vec<BigInt> {
+  let mut out = Vec<BigInt>::new();
+  for _i in 0..n {
+    out.push(BigInt::zero());
+  }
+  return out;
+}
+
+fn zero_rationals(n : i32) -> Vec<Rational> {
+  let mut out = Vec<Rational>::new();
+  for _i in 0..n {
+    out.push(Rational::zero());
+  }
+  return out;
+}
+
+// The sum `sum t[j] * p_j` over the base variables `base`, where `param[j]` is the sum of `p_j`
+// over them: the variables with a coefficient that is not zero, and those coefficients.
+fn params_sum(base : &Vec<i32>, param : &Vec<Vec<BigInt>>, t : &Vec<BigInt>) -> (Vec<i32>, Vec<Rational>) {
+  let mut sum = zero_ints(base.len());
+  for j in 0..t.len() {
+    if !t.get_ref(j).is_zero() {
+      for x in 0..base.len() {
+        let next = sum.get_ref(x).add(&t.get_ref(j).mul(param.get_ref(j).get_ref(x)));
+        sum.set(x, next);
+      }
+    }
+  }
+  let mut vars = Vec<i32>::new();
+  let mut cs = Vec<Rational>::new();
+  for x in 0..base.len() {
+    if !sum.get_ref(x).is_zero() {
+      vars.push(base.get(x));
+      cs.push(Rational::from_bigint(sum.get_ref(x)));
+    }
+  }
+  return (vars, cs);
+}
+
+fn copy_rationals(from : &Vec<Rational>) -> Vec<Rational> {
+  let mut out = Vec<Rational>::new();
+  for i in 0..from.len() {
+    out.push(from.get_ref(i).clone());
+  }
+  return out;
+}
+
+// The equation `sum form[i] * x_i == value` with integer coefficients: each side times the least
+// common multiple of the denominators.
+fn integer_equation(form : &Vec<Rational>, value : &Rational) -> (Vec<BigInt>, BigInt) {
+  let mut m = value.denominator();
+  for i in 0..form.len() {
+    let d = form.get_ref(i).denominator();
+    let (lcm, _r) = m.mul(&d).div_rem(&m.gcd(&d));
+    m = lcm;
+  }
+  let scale = Rational::from_bigint(&m);
+  let mut coeffs = Vec<BigInt>::new();
+  for i in 0..form.len() {
+    coeffs.push(form.get_ref(i).mul(&scale).numerator());
+  }
+  return (coeffs, value.mul(&scale).numerator());
+}
+
 /// A set of linear bounds over the rationals, with some variables that can be integers.
 ///
 /// A variable is a number from 0. Each variable is *basic* or not. A basic variable has a row,
@@ -221,6 +286,17 @@ struct Simplex {
   def_coeffs : Vec<Vec<Rational>>,
   // The values of the last `Sat`, with a number in place of `d`.
   model : Vec<Rational>,
+  // What `solve_equalities` found for the variables `eq_vars` with equal bounds at the numbers
+  // `eq_values`, until the end of the check. Variable `eq_var[i]` is `eq_e[i] + eq_g[i] * t`, where
+  // `t` is row `eq_row[i]` of the search. `eq_valid` is false when `eq_vars` holds nothing yet in
+  // this check.
+  eq_valid : bool,
+  eq_vars : Vec<i32>,
+  eq_values : Vec<Rational>,
+  eq_row : Vec<i32>,
+  eq_var : Vec<i32>,
+  eq_e : Vec<Rational>,
+  eq_g : Vec<Rational>,
   pivots : i64,
   branches : i64,
   cuts : i64,
@@ -278,6 +354,13 @@ impl Simplex {
       def_vars : Vec<Vec<i32>>::new(),
       def_coeffs : Vec<Vec<Rational>>::new(),
       model : Vec<Rational>::new(),
+      eq_valid : false,
+      eq_vars : Vec<i32>::new(),
+      eq_values : Vec<Rational>::new(),
+      eq_row : Vec<i32>::new(),
+      eq_var : Vec<i32>::new(),
+      eq_e : Vec<Rational>::new(),
+      eq_g : Vec<Rational>::new(),
       pivots : 0i64,
       branches : 0i64,
       cuts : 0i64,
@@ -498,12 +581,16 @@ impl Simplex {
   }
 
   /// Whether `check` may split on what a row shows, before a cut or a branch. It may unless this
-  /// turns it off. A split from a row comes in two kinds:
+  /// turns it off. A split from a row comes in three kinds:
   ///
   /// - A bound of an integer variable that follows from the bounds of the other variables of a
   ///   row. `x - 4q - r == 0` with `x <= 2` and `r >= 0` gives `q <= 0`.
   /// - A sum that takes only multiples of some `g`, in a range with no multiple of `g`. The rows
   ///   `x + y == 0` and `x - y - 2z == 1` give the even sum `2x - 2z == 1`.
+  /// - A bounded variable that the equalities, solved together over the integers, make
+  ///   `e + g * t` for an integer sum `t`, with no integer `t` or one inside its bounds. The rows
+  ///   `x - 4q - r == 0` and `x - 8y == 0` give `r == 4 * (2y - q)`, so `0 <= r <= 3` gives
+  ///   `2y - q == 0`.
   ///
   /// Each child of such a split that breaks it has no values over the rationals, so it is a leaf.
   pub fn set_row_splits(self : &mut Simplex, allowed : bool) -> void {
@@ -556,6 +643,7 @@ impl Simplex {
     self.leaf_upper.clear();
     self.leaf_weight.clear();
     self.caller_vars = self.num_vars();
+    self.eq_valid = false;
     let answer = self.search();
     self.remove_added_rows();
     return answer;
@@ -868,7 +956,7 @@ impl Simplex {
       self.make_split(n, then_var, then_bound, true);
       return FOUND_SPLIT;
     }
-    if self.use_row_splits && (self.make_bound_split(n) || self.make_gcd_split(n)) {
+    if self.use_row_splits && (self.make_bound_split(n) || self.make_gcd_split(n) || self.make_equality_split(n)) {
       self.branches += 1i64;
       return FOUND_SPLIT;
     }
@@ -1173,6 +1261,385 @@ impl Simplex {
       }
     }
     return false;
+  }
+
+  // Makes node `n` a split from the integer solutions of the equalities. An equality is a variable
+  // with equal bounds: an integer variable of the caller, a row over such variables, or a row of an
+  // earlier split. Returns false when the equalities give no split.
+  //
+  // `solve_equalities` writes each bounded variable `v` as `e + g * t`, for a number `e`, a number
+  // `g` and an integer sum `t`. So the bounds of `v` bound `t` to integers. When no integer is
+  // inside them, the split on `t` has a leaf in each child. When one integer is inside them, two
+  // splits on `t` make `t` an equality. Each such leaf has no values over the rationals.
+  //
+  // A bound of `t` that leaves out some of many integers splits only as a cut does, so the search
+  // leaves such bounds to the cuts and the branches.
+  fn make_equality_split(self : &mut Simplex, n : i32) -> bool {
+    if !self.equalities_unchanged() {
+      self.solve_equalities();
+    }
+    let one = Rational::from_i64(1i64);
+    for i in 0..self.eq_var.len() {
+      let row = self.eq_row.get(i);
+      let v = self.eq_var.get(i);
+      let (least, most) = self.kept_range(i);
+      let bounded = self.has_lower.get(v) && self.lower.get_ref(v).k.is_zero() && self.has_upper.get(v) && self.upper.get_ref(v).k.is_zero();
+      if bounded && least.cmp(&most) == Ordering::Greater {
+        // No integer value of `t` keeps the bounds, so each child of the split is a leaf.
+        self.make_split(n, row, &most, true);
+        return true;
+      }
+      // When the bounds leave one value of `t`, two splits make `t` an equality, so that the next
+      // search can use it. The child of each split that leaves out the value is a leaf.
+      if bounded && least.cmp(&most) == Ordering::Equal && !self.is_fixed(v) {
+        let at_least = self.has_lower.get(row) && self.lower_number(row).cmp(&least) != Ordering::Less;
+        let at_most = self.has_upper.get(row) && self.upper_number(row).cmp(&most) != Ordering::Greater;
+        if !at_least {
+          self.make_split(n, row, &least.sub(&one), true);
+          return true;
+        }
+        if !at_most {
+          self.make_split(n, row, &most, true);
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  // The least and the most integer value of the sum `t` of entry `i` of the `eq_` lists that the
+  // bounds of its variable allow, or zero for a side with no bound.
+  fn kept_range(self : &Simplex, i : i32) -> (Rational, Rational) {
+    let v = self.eq_var.get(i);
+    let e = self.eq_e.get_ref(i);
+    let g = self.eq_g.get_ref(i);
+    let least = if self.has_lower.get(v) {
+      Rational::from_bigint(&self.lower.get_ref(v).c.sub(e).div(g).ceil())
+    } else {
+      Rational::zero()
+    };
+    let most = if self.has_upper.get(v) {
+      Rational::from_bigint(&self.upper.get_ref(v).c.sub(e).div(g).floor())
+    } else {
+      Rational::zero()
+    };
+    return (least, most);
+  }
+
+  // Whether the equalities are the ones of the last `solve_equalities` in this check: the same
+  // variables with equal bounds, at the same numbers.
+  fn equalities_unchanged(self : &Simplex) -> bool {
+    if !self.eq_valid {
+      return false;
+    }
+    let mut k = 0;
+    for v in 0..self.num_vars() {
+      if self.is_fixed(v) {
+        if k >= self.eq_vars.len() || self.eq_vars.get(k) != v || self.lower_number(v).cmp(self.eq_values.get_ref(k)) != Ordering::Equal {
+          return false;
+        }
+        k += 1;
+      }
+    }
+    return k == self.eq_vars.len();
+  }
+
+  // Finds the integer solutions of the equalities, as the Omega test of Pugh does, and keeps what
+  // `make_equality_split` needs in the `eq_` lists.
+  //
+  // Each *parameter* is an integer sum of the integer variables, and each variable is a number plus
+  // a sum over the parameters. At the start, parameter `j` is variable `j`. An equality over the
+  // parameters with a coefficient of 1 or -1 gives that parameter as a sum of the others, so it
+  // removes the parameter. Else the parameter `p_k` with the smallest coefficient `c_k` becomes
+  // `p_k + sum q_j * p_j`, with `q_j` the quotient of `c_j / c_k`. That leaves each other
+  // coefficient below `|c_k|`, as in Euclid's algorithm, until a coefficient is 1 or -1.
+  //
+  // A bounded variable is then a number `e` plus a sum over the parameters. With `g` the GCD of
+  // its coefficients, it is `e + g * t` for an integer sum `t`.
+  fn solve_equalities(self : &mut Simplex) -> void {
+    self.eq_valid = true;
+    self.eq_vars.clear();
+    self.eq_values.clear();
+    self.eq_row.clear();
+    self.eq_var.clear();
+    self.eq_e.clear();
+    self.eq_g.clear();
+    for v in 0..self.num_vars() {
+      if self.is_fixed(v) {
+        self.eq_vars.push(v);
+        self.eq_values.push(self.lower_number(v));
+      }
+    }
+    // The integer variables that are not rows, and the place of each variable among them, or -1.
+    let mut base = Vec<i32>::new();
+    let mut base_of = Vec<i32>::new();
+    for v in 0..self.caller_vars {
+      if self.def_vars.get_ref(v).len() == 0 && self.int_var.get(v) {
+        base_of.push(base.len());
+        base.push(v);
+      } else {
+        base_of.push(-1);
+      }
+    }
+    let nb = base.len();
+    if nb == 0 {
+      return;
+    }
+    // The sum of each variable of the caller over `base`, or no terms when it has none.
+    let mut forms = Vec<Vec<Rational>>::new();
+    for v in 0..self.caller_vars {
+      let form = self.form_over_base(&forms, &base_of, nb, v);
+      forms.push(form);
+    }
+    let mut eq_coeffs = Vec<Vec<BigInt>>::new();
+    let mut eq_numbers = Vec<BigInt>::new();
+    for v in 0..self.num_vars() {
+      if self.is_fixed(v) {
+        let form = if v < self.caller_vars {
+          copy_rationals(forms.get_ref(v))
+        } else {
+          self.added_form(&forms, nb, v - self.caller_vars)
+        };
+        if form.len() > 0 {
+          let (cs, b) = integer_equation(&form, &self.lower_number(v));
+          eq_coeffs.push(cs);
+          eq_numbers.push(b);
+        }
+      }
+    }
+    if eq_coeffs.len() == 0 {
+      return;
+    }
+    // `param[j]` is the sum of parameter `j` over `base`. Variable `base[i]` is `at_number[i]`
+    // plus `sum at[i][j] * p_j`.
+    let mut param = Vec<Vec<BigInt>>::new();
+    let mut at = Vec<Vec<BigInt>>::new();
+    let mut at_number = Vec<BigInt>::new();
+    for i in 0..nb {
+      let mut p_unit = zero_ints(nb);
+      p_unit.set(i, BigInt::from_i64(1i64));
+      param.push(p_unit);
+      let mut v_unit = zero_ints(nb);
+      v_unit.set(i, BigInt::from_i64(1i64));
+      at.push(v_unit);
+      at_number.push(BigInt::zero());
+    }
+    for e in 0..eq_coeffs.len() {
+      // The equality `sum c_j * p_j == b` over the parameters.
+      let mut c = zero_ints(nb);
+      let mut b = eq_numbers.get_ref(e).clone();
+      for i in 0..nb {
+        let a = eq_coeffs.get_ref(e).get_ref(i).clone();
+        if !a.is_zero() {
+          b = b.sub(&a.mul(at_number.get_ref(i)));
+          for j in 0..nb {
+            if !at.get_ref(i).get_ref(j).is_zero() {
+              let next = c.get_ref(j).add(&a.mul(at.get_ref(i).get_ref(j)));
+              c.set(j, next);
+            }
+          }
+        }
+      }
+      loop {
+        let mut g = BigInt::zero();
+        for j in 0..nb {
+          let cj = c.get_ref(j).clone();
+          g = g.gcd(&cj);
+        }
+        if g.is_zero() {
+          // No parameters are left: the simplex checks the number itself.
+          break;
+        }
+        if !b.rem_euclid(&g).is_zero() {
+          // The equalities have no integer solution. The GCD test of `make_gcd_split` and the cuts
+          // find that, so the solve stops here.
+          return;
+        }
+        for j in 0..nb {
+          let cj = c.get_ref(j).clone();
+          let (q, _r) = cj.div_rem(&g);
+          c.set(j, q);
+        }
+        let (b_over_g, _b_r) = b.div_rem(&g);
+        b = b_over_g;
+        let mut unit = -1;
+        let mut least = -1;
+        for j in 0..nb {
+          if !c.get_ref(j).is_zero() {
+            if unit < 0 && c.get_ref(j).abs().cmp(&BigInt::from_i64(1i64)) == Ordering::Equal {
+              unit = j;
+            }
+            if least < 0 || c.get_ref(j).abs().cmp(&c.get_ref(least).abs()) == Ordering::Less {
+              least = j;
+            }
+          }
+        }
+        if unit >= 0 {
+          // `p_unit = s * (b - sum c_j * p_j)` over the other parameters, for `s = c_unit`.
+          let s = c.get_ref(unit).clone();
+          for i in 0..nb {
+            let f = at.get_ref(i).get_ref(unit).mul(&s);
+            if !f.is_zero() {
+              at[i].set(unit, BigInt::zero());
+              let moved = at_number.get_ref(i).add(&f.mul(&b));
+              at_number.set(i, moved);
+              for j in 0..nb {
+                if j != unit && !c.get_ref(j).is_zero() {
+                  let left = at.get_ref(i).get_ref(j).sub(&f.mul(c.get_ref(j)));
+                  at[i].set(j, left);
+                }
+              }
+            }
+          }
+          break;
+        }
+        // A step of Euclid's algorithm on the parameter with the smallest coefficient.
+        let k = least;
+        for j in 0..nb {
+          if j != k && !c.get_ref(j).is_zero() {
+            // `c_k` does not change in this loop. A copy of an element counts as a borrow of `c`, so
+            // each copy here ends before `c.set`.
+            let ck = c.get_ref(k).clone();
+            let cj = c.get_ref(j).clone();
+            let (q, rem) = cj.div_rem(&ck);
+            if !q.is_zero() {
+              for x in 0..nb {
+                let grown = param.get_ref(k).get_ref(x).add(&q.mul(param.get_ref(j).get_ref(x)));
+                param[k].set(x, grown);
+              }
+              for i in 0..nb {
+                let shifted = at.get_ref(i).get_ref(j).sub(&q.mul(at.get_ref(i).get_ref(k)));
+                at[i].set(j, shifted);
+              }
+              c.set(j, rem);
+            }
+          }
+        }
+      }
+    }
+    // Each bounded variable of the caller that is `e + g * t` with a `t` that the bounds round: one
+    // with a `g` above 1, or an `e` that is not an integer.
+    let one = Rational::from_i64(1i64);
+    for v in 0..self.caller_vars {
+      let bounded = (self.has_lower.get(v) && self.lower.get_ref(v).k.is_zero()) || (self.has_upper.get(v) && self.upper.get_ref(v).k.is_zero());
+      if forms.get_ref(v).len() > 0 && bounded && !self.is_fixed(v) {
+        let mut e = Rational::zero();
+        let mut d = zero_rationals(nb);
+        for i in 0..nb {
+          let a = forms.get_ref(v).get_ref(i).clone();
+          if !a.is_zero() {
+            e = e.add(&a.mul(&Rational::from_bigint(at_number.get_ref(i))));
+            for j in 0..nb {
+              if !at.get_ref(i).get_ref(j).is_zero() {
+                let next = d.get_ref(j).add(&a.mul(&Rational::from_bigint(at.get_ref(i).get_ref(j))));
+                d.set(j, next);
+              }
+            }
+          }
+        }
+        let mut g = Rational::zero();
+        for j in 0..nb {
+          g = gcd_of(&g, d.get_ref(j));
+        }
+        if !g.is_zero() && (g.cmp(&one) == Ordering::Greater || !e.div(&g).is_integer()) {
+          let mut t = Vec<BigInt>::new();
+          for j in 0..nb {
+            t.push(d.get_ref(j).div(&g).numerator());
+          }
+          let (vars, cs) = params_sum(&base, &param, &t);
+          self.keep_sum(v, &e, &g, &vars, &cs);
+        }
+      }
+    }
+  }
+
+  // Adds an entry to the `eq_` lists: variable `v` is `e + g * t` for the sum `t` of `cs[i] *
+  // vars[i]`. The row of `t` is the row of an earlier split with the same sum, else a new row, so
+  // two splits on one sum bound one variable. When their bounds meet, it is an equality.
+  fn keep_sum(self : &mut Simplex, v : i32, e : &Rational, g : &Rational, vars : &Vec<i32>, cs : &Vec<Rational>) -> void {
+    if vars.len() == 0 {
+      return;
+    }
+    let mut row = self.row_with_sum(vars, cs);
+    if row < 0 {
+      row = self.add_search_row(vars, cs);
+    }
+    self.eq_row.push(row);
+    self.eq_var.push(v);
+    self.eq_e.push(e.clone());
+    self.eq_g.push(g.clone());
+  }
+
+  // The sum of variable `v` of the caller over the base variables, with `base_of` as in
+  // `solve_equalities` and `forms` for each variable before `v`. No terms when `v` is not an
+  // integer variable or a row over such variables.
+  fn form_over_base(self : &Simplex, forms : &Vec<Vec<Rational>>, base_of : &Vec<i32>, nb : i32, v : i32) -> Vec<Rational> {
+    if base_of.get(v) >= 0 {
+      let mut unit = zero_rationals(nb);
+      unit.set(base_of.get(v), Rational::from_i64(1i64));
+      return unit;
+    }
+    let m = self.def_vars.get_ref(v).len();
+    if m == 0 || self.step.get_ref(v).is_zero() {
+      return Vec<Rational>::new();
+    }
+    let mut sum = zero_rationals(nb);
+    for t in 0..m {
+      let x = self.def_vars.get_ref(v).get(t);
+      if forms.get_ref(x).len() == 0 {
+        return Vec<Rational>::new();
+      }
+      let a = self.def_coeffs.get_ref(v).get_ref(t).clone();
+      for i in 0..nb {
+        if !forms.get_ref(x).get_ref(i).is_zero() {
+          let next = sum.get_ref(i).add(&a.mul(forms.get_ref(x).get_ref(i)));
+          sum.set(i, next);
+        }
+      }
+    }
+    return sum;
+  }
+
+  // The sum of row `k` of the search over the base variables, or no terms.
+  fn added_form(self : &Simplex, forms : &Vec<Vec<Rational>>, nb : i32, k : i32) -> Vec<Rational> {
+    let mut sum = zero_rationals(nb);
+    for v in 0..self.caller_vars {
+      let a = self.added_sum.get_ref(k).get_ref(v).clone();
+      if !a.is_zero() {
+        if forms.get_ref(v).len() == 0 {
+          return Vec<Rational>::new();
+        }
+        for i in 0..nb {
+          if !forms.get_ref(v).get_ref(i).is_zero() {
+            let next = sum.get_ref(i).add(&a.mul(forms.get_ref(v).get_ref(i)));
+            sum.set(i, next);
+          }
+        }
+      }
+    }
+    return sum;
+  }
+
+  // The row of an earlier split with the sum `coeffs[t] * vars[t]` over variables of the caller,
+  // or -1.
+  fn row_with_sum(self : &Simplex, vars : &Vec<i32>, coeffs : &Vec<Rational>) -> i32 {
+    let mut sum = zero_rationals(self.caller_vars);
+    for t in 0..vars.len() {
+      let next = sum.get_ref(vars.get(t)).add(coeffs.get_ref(t));
+      sum.set(vars.get(t), next);
+    }
+    for k in 0..self.added_sum.len() {
+      let mut same = true;
+      for v in 0..self.caller_vars {
+        if same && sum.get_ref(v).cmp(self.added_sum.get_ref(k).get_ref(v)) != Ordering::Equal {
+          same = false;
+        }
+      }
+      if same {
+        return self.caller_vars + k;
+      }
+    }
+    return -1;
   }
 
   // The numbers of the bounds of `v`, without their `d`. These are methods because the borrow

@@ -1,46 +1,194 @@
 // RUN: vxc --package vx_pqc=packages/vx_pqc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
 // RUN: vxc -j 2 --package vx_pqc=packages/vx_pqc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
 //
-// vxc proves each contract of `vx_pqc::pack`, and the two round trips below, which use those
-// contracts. Then the program prints the bytes of a few groups, their coefficients and the key
-// check. Python computed each value from FIPS 203.
+// vxc proves each contract of `vx_pqc::pack`, and the round trips below, which use those
+// contracts. Then the program prints the bytes of a few groups for each width d, and the key
+// check for d = 12. Python computed each byte from FIPS 203.
 
 import vx_pqc::pack;
 
-// Decode after encode gives back each coefficient (FIPS 203).
-fn round_trip_first(c0 : u32, c1 : u32) -> u32
-requires c0 < 4096u32 && c1 < 4096u32
-ensures return == c0 {
-  return decode_12_first(encode_12_byte_0(c0, c1), encode_12_byte_1(c0, c1), encode_12_byte_2(c0, c1));
+// Decode after encode gives back each coefficient of a group (FIPS 203). `x ^ y` is 0 only when
+// x equals y, so each round trip gives 0 only when every coefficient comes back.
+fn round_trip_1(c0 : u32, c1 : u32, c2 : u32, c3 : u32, c4 : u32, c5 : u32, c6 : u32, c7 : u32) -> u32
+requires c0 < 2u32 && c1 < 2u32 && c2 < 2u32 && c3 < 2u32 && c4 < 2u32 && c5 < 2u32 && c6 < 2u32 && c7 < 2u32
+ensures return == 0u32 {
+  let b0 = encode_1_byte_0(c0, c1, c2, c3, c4, c5, c6, c7);
+  return (decode_1_coefficient_0(b0) ^ c0)
+  | (decode_1_coefficient_1(b0) ^ c1)
+  | (decode_1_coefficient_2(b0) ^ c2)
+  | (decode_1_coefficient_3(b0) ^ c3)
+  | (decode_1_coefficient_4(b0) ^ c4)
+  | (decode_1_coefficient_5(b0) ^ c5)
+  | (decode_1_coefficient_6(b0) ^ c6)
+  | (decode_1_coefficient_7(b0) ^ c7);
 }
 
-fn round_trip_second(c0 : u32, c1 : u32) -> u32
-requires c0 < 4096u32 && c1 < 4096u32
-ensures return == c1 {
-  return decode_12_second(encode_12_byte_0(c0, c1), encode_12_byte_1(c0, c1), encode_12_byte_2(c0, c1));
+fn round_trip_4(c0 : u32, c1 : u32) -> u32
+requires c0 < 16u32 && c1 < 16u32
+ensures return == 0u32 {
+  let b0 = encode_4_byte_0(c0, c1);
+  return (decode_4_coefficient_0(b0) ^ c0)
+  | (decode_4_coefficient_1(b0) ^ c1);
 }
 
-fn show(c0 : u32, c1 : u32) -> void
+fn round_trip_5(c0 : u32, c1 : u32, c2 : u32, c3 : u32, c4 : u32, c5 : u32, c6 : u32, c7 : u32) -> u32
+requires c0 < 32u32 && c1 < 32u32 && c2 < 32u32 && c3 < 32u32 && c4 < 32u32 && c5 < 32u32 && c6 < 32u32 && c7 < 32u32
+ensures return == 0u32 {
+  let b0 = encode_5_byte_0(c0, c1, c2, c3, c4, c5, c6, c7);
+  let b1 = encode_5_byte_1(c0, c1, c2, c3, c4, c5, c6, c7);
+  let b2 = encode_5_byte_2(c0, c1, c2, c3, c4, c5, c6, c7);
+  let b3 = encode_5_byte_3(c0, c1, c2, c3, c4, c5, c6, c7);
+  let b4 = encode_5_byte_4(c0, c1, c2, c3, c4, c5, c6, c7);
+  return (decode_5_coefficient_0(b0, b1, b2, b3, b4) ^ c0)
+  | (decode_5_coefficient_1(b0, b1, b2, b3, b4) ^ c1)
+  | (decode_5_coefficient_2(b0, b1, b2, b3, b4) ^ c2)
+  | (decode_5_coefficient_3(b0, b1, b2, b3, b4) ^ c3)
+  | (decode_5_coefficient_4(b0, b1, b2, b3, b4) ^ c4)
+  | (decode_5_coefficient_5(b0, b1, b2, b3, b4) ^ c5)
+  | (decode_5_coefficient_6(b0, b1, b2, b3, b4) ^ c6)
+  | (decode_5_coefficient_7(b0, b1, b2, b3, b4) ^ c7);
+}
+
+fn round_trip_10(c0 : u32, c1 : u32, c2 : u32, c3 : u32) -> u32
+requires c0 < 1024u32 && c1 < 1024u32 && c2 < 1024u32 && c3 < 1024u32
+ensures return == 0u32 {
+  let b0 = encode_10_byte_0(c0, c1, c2, c3);
+  let b1 = encode_10_byte_1(c0, c1, c2, c3);
+  let b2 = encode_10_byte_2(c0, c1, c2, c3);
+  let b3 = encode_10_byte_3(c0, c1, c2, c3);
+  let b4 = encode_10_byte_4(c0, c1, c2, c3);
+  return (decode_10_coefficient_0(b0, b1, b2, b3, b4) ^ c0)
+  | (decode_10_coefficient_1(b0, b1, b2, b3, b4) ^ c1)
+  | (decode_10_coefficient_2(b0, b1, b2, b3, b4) ^ c2)
+  | (decode_10_coefficient_3(b0, b1, b2, b3, b4) ^ c3);
+}
+
+fn round_trip_11(c0 : u32, c1 : u32, c2 : u32, c3 : u32, c4 : u32, c5 : u32, c6 : u32, c7 : u32) -> u32
+requires c0 < 2048u32 && c1 < 2048u32 && c2 < 2048u32 && c3 < 2048u32 && c4 < 2048u32 && c5 < 2048u32 && c6 < 2048u32 && c7 < 2048u32
+ensures return == 0u32 {
+  let b0 = encode_11_byte_0(c0, c1, c2, c3, c4, c5, c6, c7);
+  let b1 = encode_11_byte_1(c0, c1, c2, c3, c4, c5, c6, c7);
+  let b2 = encode_11_byte_2(c0, c1, c2, c3, c4, c5, c6, c7);
+  let b3 = encode_11_byte_3(c0, c1, c2, c3, c4, c5, c6, c7);
+  let b4 = encode_11_byte_4(c0, c1, c2, c3, c4, c5, c6, c7);
+  let b5 = encode_11_byte_5(c0, c1, c2, c3, c4, c5, c6, c7);
+  let b6 = encode_11_byte_6(c0, c1, c2, c3, c4, c5, c6, c7);
+  let b7 = encode_11_byte_7(c0, c1, c2, c3, c4, c5, c6, c7);
+  let b8 = encode_11_byte_8(c0, c1, c2, c3, c4, c5, c6, c7);
+  let b9 = encode_11_byte_9(c0, c1, c2, c3, c4, c5, c6, c7);
+  let b10 = encode_11_byte_10(c0, c1, c2, c3, c4, c5, c6, c7);
+  return (decode_11_coefficient_0(b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10) ^ c0)
+  | (decode_11_coefficient_1(b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10) ^ c1)
+  | (decode_11_coefficient_2(b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10) ^ c2)
+  | (decode_11_coefficient_3(b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10) ^ c3)
+  | (decode_11_coefficient_4(b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10) ^ c4)
+  | (decode_11_coefficient_5(b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10) ^ c5)
+  | (decode_11_coefficient_6(b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10) ^ c6)
+  | (decode_11_coefficient_7(b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10) ^ c7);
+}
+
+fn round_trip_12(c0 : u32, c1 : u32) -> u32
+requires c0 < 4096u32 && c1 < 4096u32
+ensures return == 0u32 {
+  let b0 = encode_12_byte_0(c0, c1);
+  let b1 = encode_12_byte_1(c0, c1);
+  let b2 = encode_12_byte_2(c0, c1);
+  return (decode_12_coefficient_0(b0, b1, b2) ^ c0)
+  | (decode_12_coefficient_1(b0, b1, b2) ^ c1);
+}
+
+fn show_1(c0 : u32, c1 : u32, c2 : u32, c3 : u32, c4 : u32, c5 : u32, c6 : u32, c7 : u32) -> void
+requires c0 < 2u32 && c1 < 2u32 && c2 < 2u32 && c3 < 2u32 && c4 < 2u32 && c5 < 2u32 && c6 < 2u32 && c7 < 2u32 {
+  let b0 = encode_1_byte_0(c0, c1, c2, c3, c4, c5, c6, c7);
+  println!("1: {}, round trip {}", b0, round_trip_1(c0, c1, c2, c3, c4, c5, c6, c7));
+  return;
+}
+
+fn show_4(c0 : u32, c1 : u32) -> void
+requires c0 < 16u32 && c1 < 16u32 {
+  let b0 = encode_4_byte_0(c0, c1);
+  println!("4: {}, round trip {}", b0, round_trip_4(c0, c1));
+  return;
+}
+
+fn show_5(c0 : u32, c1 : u32, c2 : u32, c3 : u32, c4 : u32, c5 : u32, c6 : u32, c7 : u32) -> void
+requires c0 < 32u32 && c1 < 32u32 && c2 < 32u32 && c3 < 32u32 && c4 < 32u32 && c5 < 32u32 && c6 < 32u32 && c7 < 32u32 {
+  let b0 = encode_5_byte_0(c0, c1, c2, c3, c4, c5, c6, c7);
+  let b1 = encode_5_byte_1(c0, c1, c2, c3, c4, c5, c6, c7);
+  let b2 = encode_5_byte_2(c0, c1, c2, c3, c4, c5, c6, c7);
+  let b3 = encode_5_byte_3(c0, c1, c2, c3, c4, c5, c6, c7);
+  let b4 = encode_5_byte_4(c0, c1, c2, c3, c4, c5, c6, c7);
+  println!("5: {} {} {} {} {}, round trip {}", b0, b1, b2, b3, b4, round_trip_5(c0, c1, c2, c3, c4, c5, c6, c7));
+  return;
+}
+
+fn show_10(c0 : u32, c1 : u32, c2 : u32, c3 : u32) -> void
+requires c0 < 1024u32 && c1 < 1024u32 && c2 < 1024u32 && c3 < 1024u32 {
+  let b0 = encode_10_byte_0(c0, c1, c2, c3);
+  let b1 = encode_10_byte_1(c0, c1, c2, c3);
+  let b2 = encode_10_byte_2(c0, c1, c2, c3);
+  let b3 = encode_10_byte_3(c0, c1, c2, c3);
+  let b4 = encode_10_byte_4(c0, c1, c2, c3);
+  println!("10: {} {} {} {} {}, round trip {}", b0, b1, b2, b3, b4, round_trip_10(c0, c1, c2, c3));
+  return;
+}
+
+fn show_11(c0 : u32, c1 : u32, c2 : u32, c3 : u32, c4 : u32, c5 : u32, c6 : u32, c7 : u32) -> void
+requires c0 < 2048u32 && c1 < 2048u32 && c2 < 2048u32 && c3 < 2048u32 && c4 < 2048u32 && c5 < 2048u32 && c6 < 2048u32 && c7 < 2048u32 {
+  let b0 = encode_11_byte_0(c0, c1, c2, c3, c4, c5, c6, c7);
+  let b1 = encode_11_byte_1(c0, c1, c2, c3, c4, c5, c6, c7);
+  let b2 = encode_11_byte_2(c0, c1, c2, c3, c4, c5, c6, c7);
+  let b3 = encode_11_byte_3(c0, c1, c2, c3, c4, c5, c6, c7);
+  let b4 = encode_11_byte_4(c0, c1, c2, c3, c4, c5, c6, c7);
+  let b5 = encode_11_byte_5(c0, c1, c2, c3, c4, c5, c6, c7);
+  let b6 = encode_11_byte_6(c0, c1, c2, c3, c4, c5, c6, c7);
+  let b7 = encode_11_byte_7(c0, c1, c2, c3, c4, c5, c6, c7);
+  let b8 = encode_11_byte_8(c0, c1, c2, c3, c4, c5, c6, c7);
+  let b9 = encode_11_byte_9(c0, c1, c2, c3, c4, c5, c6, c7);
+  let b10 = encode_11_byte_10(c0, c1, c2, c3, c4, c5, c6, c7);
+  println!("11: {} {} {} {} {} {} {} {} {} {} {}, round trip {}", b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, round_trip_11(c0, c1, c2, c3, c4, c5, c6, c7));
+  return;
+}
+
+fn show_12(c0 : u32, c1 : u32) -> void
 requires c0 < 4096u32 && c1 < 4096u32 {
   let b0 = encode_12_byte_0(c0, c1);
   let b1 = encode_12_byte_1(c0, c1);
   let b2 = encode_12_byte_2(c0, c1);
-  println!("{} {} -> {} {} {} -> {} {}, reduced {}", c0, c1, b0, b1, b2, decode_12_first(b0, b1, b2),
-           decode_12_second(b0, b1, b2), coefficients_are_reduced(b0, b1, b2));
+  println!("12: {} {} {}, round trip {}, reduced {}", b0, b1, b2, round_trip_12(c0, c1),
+           coefficients_are_reduced(b0, b1, b2));
   return;
 }
 
 fn main() -> i32 {
-  // CHECK: 0 0 -> 0 0 0 -> 0 0, reduced 1
-  show(0u32, 0u32);
-  // CHECK-NEXT: 4095 1 -> 255 31 0 -> 4095 1, reduced 0
-  show(4095u32, 1u32);
+  // CHECK: 1: 255, round trip 0
+  show_1(1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32);
+  // CHECK-NEXT: 1: 77, round trip 0
+  show_1(1u32, 0u32, 1u32, 1u32, 0u32, 0u32, 1u32, 0u32);
+  // CHECK-NEXT: 4: 255, round trip 0
+  show_4(15u32, 15u32);
+  // CHECK-NEXT: 4: 105, round trip 0
+  show_4(9u32, 6u32);
+  // CHECK-NEXT: 5: 255 255 255 255 255, round trip 0
+  show_5(31u32, 31u32, 31u32, 31u32, 31u32, 31u32, 31u32, 31u32);
+  // CHECK-NEXT: 5: 65 16 4 171 218, round trip 0
+  show_5(1u32, 2u32, 4u32, 8u32, 16u32, 21u32, 10u32, 27u32);
+  // CHECK-NEXT: 10: 255 255 255 255 255, round trip 0
+  show_10(1023u32, 1023u32, 1023u32, 1023u32);
+  // CHECK-NEXT: 10: 1 0 88 149 170, round trip 0
+  show_10(1u32, 512u32, 341u32, 682u32);
+  // CHECK-NEXT: 11: 255 255 255 255 255 255 255 255 255 255 255, round trip 0
+  show_11(2047u32, 2047u32, 2047u32, 2047u32, 2047u32, 2047u32, 2047u32, 2047u32);
+  // CHECK-NEXT: 11: 1 0 96 85 85 53 0 232 3 224 138, round trip 0
+  show_11(1u32, 1024u32, 1365u32, 682u32, 3u32, 2000u32, 0u32, 1111u32);
+  // CHECK-NEXT: 12: 0 0 0, round trip 0, reduced 1
+  show_12(0u32, 0u32);
+  // CHECK-NEXT: 12: 255 31 0, round trip 0, reduced 0
+  show_12(4095u32, 1u32);
   // 3328 is q - 1, and 3329 is q.
-  // CHECK-NEXT: 3328 3329 -> 0 29 208 -> 3328 3329, reduced 0
-  show(3328u32, 3329u32);
-  // CHECK-NEXT: 2748 291 -> 188 58 18 -> 2748 291, reduced 1
-  show(2748u32, 291u32);
-  // CHECK-NEXT: round trip 4095 3328
-  println!("round trip {} {}", round_trip_first(4095u32, 1u32), round_trip_second(7u32, 3328u32));
+  // CHECK-NEXT: 12: 0 29 208, round trip 0, reduced 0
+  show_12(3328u32, 3329u32);
+  // CHECK-NEXT: 12: 188 58 18, round trip 0, reduced 1
+  show_12(2748u32, 291u32);
   return 0;
 }

@@ -23,6 +23,11 @@ runs:
     - name: Install z3 and lld
       shell: bash
       run: |
+        # A runner image can come without apt's package lists, and then the install finds no
+        # package. The image also lists Microsoft's apt repository, which no step here uses. A
+        # failure of that server makes `apt-get update` fail, so the step removes it first.
+        sudo rm -f $(grep -l packages.microsoft.com /etc/apt/sources.list.d/*)
+        sudo apt-get update
         sudo apt-get install -y z3 lld
         z3 --version
 
