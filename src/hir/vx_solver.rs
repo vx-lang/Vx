@@ -343,6 +343,9 @@ pub struct Session {
     free: FreeFn,
     /// The version of the library, a part of each key of the cache.
     version: String,
+    /// The steps that the solver took for the last `check`: 0 when the answer came from the
+    /// cache.
+    steps: u64,
 }
 
 // The session belongs to one `Session` value, and the library keeps no state between sessions. So
@@ -403,6 +406,7 @@ impl Session {
             output: unsafe { std::mem::transmute::<*mut c_void, OutputFn>(output) },
             free: unsafe { std::mem::transmute::<*mut c_void, FreeFn>(free) },
             version,
+            steps: 0,
         })
     }
 
@@ -433,6 +437,7 @@ impl Session {
     /// to that folder too, and vxc checks an answer from there again before it uses it.
     pub fn check(&mut self, earlier: &str, commands: &str) -> Result<Answer, String> {
         let key = format!("{}\n{earlier}(push 1)\n{commands}", self.version);
+        self.steps = 0;
         if let Some(answer) = recall(&key, earlier, commands) {
             return Ok(answer);
         }
@@ -442,7 +447,14 @@ impl Session {
         Ok(answer)
     }
 
-    /// `check` with no cache: the answer that passed the check, with its certificate.
+    /// The steps that the solver took for the last `check`, as its step limit counts them: 0 when
+    /// the answer came from the cache.
+    pub fn steps(&self) -> u64 {
+        self.steps
+    }
+
+    /// `check` with no cache: the answer that passed the check, with its certificate. It keeps
+    /// the steps of the search in `steps`.
     fn check_now(&mut self, earlier: &str, commands: &str) -> Result<Kept, String> {
         let kept = |answer: &str, certificate: &str| Kept {
             answer: answer.to_string(),
@@ -458,18 +470,23 @@ impl Session {
             format!("(get-value ({}))\n", names.join(" "))
         };
         let reply = self.run(&format!(
-            "(push 1)\n{commands}(check-sat)\n{get_value}(get-proof)\n(pop 1)\n"
+            "(push 1)\n{commands}(check-sat)\n(get-info :steps)\n{get_value}(get-proof)\n(pop 1)\n"
         ));
         let blocks = reply_blocks(&reply);
-        let (answer, values, proof) = match (names.is_empty(), blocks.as_slice()) {
-            (false, [answer, values, proof]) => (*answer, *values, *proof),
-            (true, [answer, proof]) => (*answer, "", *proof),
+        let (answer, steps, values, proof) = match (names.is_empty(), blocks.as_slice()) {
+            (false, [answer, steps, values, proof]) => (*answer, *steps, *values, *proof),
+            (true, [answer, steps, proof]) => (*answer, *steps, "", *proof),
             _ => {
                 return Err(format!(
                     "the solver written in Vx gave an unexpected reply: {reply}"
                 ))
             }
         };
+        self.steps = steps
+            .strip_prefix("(:steps ")
+            .and_then(|s| s.strip_suffix(")\n"))
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| format!("the solver written in Vx gave no steps: {steps}"))?;
         match answer {
             "sat\n" => query
                 .check_values(values)

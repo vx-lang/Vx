@@ -40,4 +40,25 @@ fn main() -> i32 {
   return (*w.r) as i32;
 }
 
-// CHECK: 1 error(s) emitted
+fn _save(w : &mut W, r : &i64) -> void {
+  w.r = r;
+}
+
+// Writing the scalar field `w.n` evaluates a call that stores a borrow of `a` into `w.r`, so
+// `w` keeps borrowing `a` after the scalar assignment finishes.
+fn _a_call_in_the_number_field_writes_the_reference_field(a : &mut Vec<i64>, initial : &i64, save : bool) -> void {
+  let mut w = W {
+    n : 0, r : initial
+  };
+  w.n = if save {
+    _save(&mut w, a.get_ref(0));
+    1
+  } else {
+    0
+  };
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'a' as mutable
+  a.push(5i64);
+  let _saved = w.r;
+}
+
+// CHECK: 2 error(s) emitted
