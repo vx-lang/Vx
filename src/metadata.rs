@@ -1459,7 +1459,7 @@ mod tests {
         let registry = ImmutableGlobalRegistry::build_and_validate(vec![]).unwrap();
         let mut bytes = serialize_registry_interface(&registry);
         bytes[4..12].copy_from_slice(
-            &crate::hash::compute_module_hash("vxlib-interface-v23").to_le_bytes(),
+            &crate::hash::compute_module_hash("vxlib-interface-v22").to_le_bytes(),
         );
         assert_eq!(
             deserialize_registry_interface(&bytes).err(),
