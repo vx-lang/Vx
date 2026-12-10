@@ -396,6 +396,11 @@ itself. So a wrong cut costs steps, but it cannot give a wrong answer.
 After a cut, the next split on the same path is a branch, so cuts alone cannot go on forever. A
 cut needs a row for its bound. `check` adds these rows, and removes them before it returns.
 
+A check makes at most 4 cuts, and then it only branches. Each cut adds two rows, which stay until
+the check ends, and each pivot can change them. On the query of `compress_11` of `vx_pqc`, a search
+with no limit made 645 cuts and took 8 times as long. A search with no cuts stopped at its step
+limit before it found the counterexample of a Montgomery reduction test.
+
 ### Splits from rows
 
 Before a cut or a branch, the search looks at what the rows show. It finds three kinds of split,
@@ -466,6 +471,11 @@ integers, and the tree. It checks each leaf with the rules above, plus these:
 Each variable is *basic* or *not basic*. Each basic variable has a *row*: an equation that gives
 it as a sum of the variables that are not basic. At first, the basic variables are the sums of
 `add_row`. The rows together are the *tableau*.
+
+A row keeps only the variables with a coefficient that is not 0, in order, with their
+coefficients. Most rows have a few such variables, also after the search adds hundreds of
+rows. So a pivot changes only the rows that have the variable that enters, and for each one, it
+merges two short sorted lists.
 
 Each variable has a value. The values always keep each row. The value of a variable that is not
 basic is always inside its bounds. A basic variable can be outside its bounds. `check` moves values
