@@ -7,6 +7,8 @@
 // - `maximumf_on_vectors`: `arith.maximumf` becomes a comparison that tests for NaN, which Metal
 //   does not apply to each element of a vector.
 // - `matrix_of_16`: a simdgroup matrix of the Apple GPU is 8 x 8.
+// - `mului_extended_on_i1` and `mului_extended_on_i1_vector`: Metal has no multiplication of
+//   `bool` values.
 //
 // RUN: split-file %s %t
 // RUN: not vxc %t/vector_of_8.vx --host default --machine fleet/m4-uma.vx --emit-msl -o /dev/null 2>&1 | FileCheck %s --check-prefix=EIGHT
@@ -14,12 +16,16 @@
 // RUN: not vxc %t/unaligned_bf16_vector.vx --host default --machine fleet/m4-uma.vx --emit-msl -o /dev/null 2>&1 | FileCheck %s --check-prefix=BF16
 // RUN: not vxc %t/maximumf_on_vectors.vx --host default --machine fleet/m4-uma.vx --emit-msl -o /dev/null 2>&1 | FileCheck %s --check-prefix=NAN
 // RUN: not vxc %t/matrix_of_16.vx --host default --machine fleet/m4-uma.vx --emit-msl -o /dev/null 2>&1 | FileCheck %s --check-prefix=SIXTEEN
+// RUN: not vxc %t/mului_extended_on_i1.vx --host default --machine fleet/m4-uma.vx --emit-msl -o /dev/null 2>&1 | FileCheck %s --check-prefix=BOOL
+// RUN: not vxc %t/mului_extended_on_i1_vector.vx --host default --machine fleet/m4-uma.vx --emit-msl -o /dev/null 2>&1 | FileCheck %s --check-prefix=BOOLS
 //
 // EIGHT: cannot compile kernel `k`: 'vector.load': a vector of other than 2, 3 or 4 elements, which Metal has no type for
 // LEAD: cannot compile kernel `k`: 'gpu.subgroup_mma_load_matrix': `leadDimension = 0` in a memref that does not have 2 dimensions
 // BF16: cannot compile kernel `k`: 'vector.load': a vector load or store of bf16, i1 or i64 with no alignment attribute of the size of the vector
 // NAN: cannot compile kernel `k`: 'arith.cmpf': a comparison of vectors that tests for NaN. Metal compares vectors only with ==, !=, <, <=, > and >=
 // SIXTEEN: cannot compile kernel `k`: 'gpu.subgroup_mma_load_matrix': a simdgroup matrix that is not 8 x 8
+// BOOL: cannot compile kernel `k`: 'arith.mului_extended': this op on i1
+// BOOLS: cannot compile kernel `k`: 'arith.mului_extended': this op on vectors, which Metal does not apply to each element
 
 //--- vector_of_8.vx
 pub fn k(out : &mut Tensor<f32, [?], Memory::HBM>, a : &Tensor<f16, [?], Memory::HBM>) -> void {
@@ -151,6 +157,58 @@ pub fn k(out : &mut Tensor<f32, [?], Memory::HBM>, a : &Tensor<f16, [?], Memory:
             %r = arith.constant 0.0 : f32
             memref.store %r, %o[%k] : memref<?xf32>
             macro.yield %r : f32
+          } };
+      }
+    }
+  }
+  return;
+}
+
+fn main() -> i32 {
+  return 0;
+}
+
+//--- mului_extended_on_i1.vx
+pub fn k(out : &mut Tensor<i32, [?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for b in 0..1 across blocks {
+      for l in 0..32 across lanes(32) {
+        let _v = unsafe { mlir!( inputs : (%o = out : memref<?xi32>, %l = l : i32), returns : i32, dialects : ["arith", "memref"], ensures : [writes_only(out[l])]) {
+            %k = arith.index_cast %l : i32 to index
+            %c16 = arith.constant 16 : i32
+            %t = arith.cmpi slt, %l, %c16 : i32
+            %lo, %hi = arith.mului_extended %t, %t : i1
+            %e = arith.xori %lo, %hi : i1
+            %r = arith.extui %e : i1 to i32
+            memref.store %r, %o[%k] : memref<?xi32>
+            macro.yield %r : i32
+          } };
+      }
+    }
+  }
+  return;
+}
+
+fn main() -> i32 {
+  return 0;
+}
+
+//--- mului_extended_on_i1_vector.vx
+pub fn k(out : &mut Tensor<i32, [?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for b in 0..1 across blocks {
+      for l in 0..32 across lanes(32) {
+        let _v = unsafe { mlir!( inputs : (%o = out : memref<?xi32>, %l = l : i32), returns : i32, dialects : ["arith", "vector", "memref"], ensures : [writes_only(out[l])]) {
+            %k = arith.index_cast %l : i32 to index
+            %c16 = arith.constant 16 : i32
+            %b = arith.cmpi slt, %l, %c16 : i32
+            %t = vector.broadcast %b : i1 to vector<4xi1>
+            %lo, %hi = arith.mului_extended %t, %t : vector<4xi1>
+            %x = arith.xori %lo, %hi : vector<4xi1>
+            %e = vector.extract %x[0] : i1 from vector<4xi1>
+            %r = arith.extui %e : i1 to i32
+            memref.store %r, %o[%k] : memref<?xi32>
+            macro.yield %r : i32
           } };
       }
     }

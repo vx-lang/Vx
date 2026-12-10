@@ -1,0 +1,117 @@
+// `usize * usize` in a kernel on the Apple GPU gives the right product, and stops the program when
+// the product is more than 2^63 - 1. The factors are function parameters, so vxc cannot calculate
+// the product when it compiles. A GPU tensor cannot hold `usize` values, so the kernel stores the
+// product as an `i64`. VX_METAL=0 runs the CPU copy, which gives the same results.
+// - `products_that_fit.vx`: each product fits, up to 3037000499 * 3037000499.
+// - `high_half_is_not_zero.vx`: 2^32 * 2^32 is 2^64. The high half of the product is 1, and the
+//   low half is 0.
+// - `low_half_is_negative.vx`: 2^32 * 2^31 is 2^63. The high half is 0, and the low half is
+//   negative as an i64.
+//
+// REQUIRES: macos
+// RUN: split-file %s %t
+// RUN: env VX_DISPATCH_VERBOSE=1 vxc %t/products_that_fit.vx --host default --machine fleet/m4-uma.vx 2>%t.gpu | FileCheck %s --check-prefix=FIT
+// RUN: FileCheck %s --check-prefix=GPU --input-file=%t.gpu
+// RUN: env VX_METAL=0 vxc %t/products_that_fit.vx --host default --machine fleet/m4-uma.vx | FileCheck %s --check-prefix=FIT
+// RUN: not vxc %t/high_half_is_not_zero.vx --host default --machine fleet/m4-uma.vx 2>&1 | FileCheck %s --check-prefix=GPU-STOP --implicit-check-not="not printed"
+// RUN: env VX_METAL=0 not vxc %t/high_half_is_not_zero.vx --host default --machine fleet/m4-uma.vx 2>&1 | FileCheck %s --check-prefix=CPU-STOP --implicit-check-not="not printed"
+// RUN: not vxc %t/low_half_is_negative.vx --host default --machine fleet/m4-uma.vx 2>&1 | FileCheck %s --check-prefix=GPU-STOP --implicit-check-not="not printed"
+// RUN: env VX_METAL=0 not vxc %t/low_half_is_negative.vx --host default --machine fleet/m4-uma.vx 2>&1 | FileCheck %s --check-prefix=CPU-STOP --implicit-check-not="not printed"
+// RUN: vxc %t/products_that_fit.vx --host default --machine fleet/m4-uma.vx --emit-msl -o %t.metal
+// RUN: FileCheck %s --check-prefix=MSL --input-file=%t.metal
+//
+// GPU: [Vx Metal] {{vx_npu_kernel_[0-9]+}}: grid
+// FIT: {{^}}12{{$}}
+// FIT-NEXT: {{^}}0{{$}}
+// FIT-NEXT: {{^}}9223372036854775807{{$}}
+// FIT-NEXT: {{^}}9223372030926249001{{$}}
+// GPU-STOP: [Vx Metal] FATAL: kernel {{vx_npu_kernel_[0-9]+}} (from mul_on_gpu at {{.*}}): usize multiplication overflowed
+// CPU-STOP: {{^}}usize multiplication overflowed
+// MSL: (long)mulhi((ulong){{[pv][0-9]+}}, (ulong){{[pv][0-9]+}});
+
+//--- products_that_fit.vx
+import core::convert;
+
+pub fn mul_on_gpu(out : &mut Tensor<i64, [?], Memory::HBM>, a : usize, b : usize) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      for l in 0..32 across lanes(32) {
+        if l == 0 {
+          out[0] = i64::from(a * b);
+        }
+      }
+    }
+  }
+  return;
+}
+
+fn product_on_gpu(a : usize, b : usize) -> i64 {
+  let mut out = transfer(Tensor<i64, [32]>::fill(0), Memory::HBM);
+  mul_on_gpu(&mut out, a, b);
+  let h = transfer(out, Memory::CPU_DRAM);
+  return h[0];
+}
+
+fn main() -> i32 {
+  println!("{}", product_on_gpu(3, 4));
+  println!("{}", product_on_gpu(0, 9223372036854775807));
+  println!("{}", product_on_gpu(1, 9223372036854775807));
+  println!("{}", product_on_gpu(3037000499, 3037000499));
+  return 0;
+}
+
+//--- high_half_is_not_zero.vx
+import core::convert;
+
+pub fn mul_on_gpu(out : &mut Tensor<i64, [?], Memory::HBM>, a : usize, b : usize) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      for l in 0..32 across lanes(32) {
+        if l == 0 {
+          out[0] = i64::from(a * b);
+        }
+      }
+    }
+  }
+  return;
+}
+
+fn product_on_gpu(a : usize, b : usize) -> i64 {
+  let mut out = transfer(Tensor<i64, [32]>::fill(0), Memory::HBM);
+  mul_on_gpu(&mut out, a, b);
+  let h = transfer(out, Memory::CPU_DRAM);
+  return h[0];
+}
+
+fn main() -> i32 {
+  println!("not printed {}", product_on_gpu(4294967296, 4294967296));
+  return 0;
+}
+
+//--- low_half_is_negative.vx
+import core::convert;
+
+pub fn mul_on_gpu(out : &mut Tensor<i64, [?], Memory::HBM>, a : usize, b : usize) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      for l in 0..32 across lanes(32) {
+        if l == 0 {
+          out[0] = i64::from(a * b);
+        }
+      }
+    }
+  }
+  return;
+}
+
+fn product_on_gpu(a : usize, b : usize) -> i64 {
+  let mut out = transfer(Tensor<i64, [32]>::fill(0), Memory::HBM);
+  mul_on_gpu(&mut out, a, b);
+  let h = transfer(out, Memory::CPU_DRAM);
+  return h[0];
+}
+
+fn main() -> i32 {
+  println!("not printed {}", product_on_gpu(4294967296, 2147483648));
+  return 0;
+}
