@@ -1619,6 +1619,12 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
         // The checker recorded the operands' element type. An MLIR integer has no
         // sign, so this is the only thing that tells `/`, `%` and `>>` which form to use.
         let is_unsigned = matches!(operand_ty, Some(e) if !e.is_float() && !e.is_signed_int());
+        if matches!(op, BinaryOp::Shl | BinaryOp::Shr) {
+            let elem = operand_ty
+                .as_ref()
+                .expect("the checker records the type of a shift");
+            rhs_val = crate::codegen::lower::shift_amount_modulo_width(gen, &block, elem, rhs_val)?;
+        }
         if *operand_ty == Some(syntax::ElementType::USize) {
             if let Some(v) =
                 crate::codegen::lower::lower_usize_checked(gen, &block, op, lhs_val, rhs_val)?
@@ -5532,9 +5538,10 @@ impl<'c> LowerToMelior<'c> for EnumVariantExpr {
                     break;
                 }
             }
-            // An instance of a generic enum, such as `Option<i32>`, lowers to a
+            // An instance of a generic enum with a payload, such as `Option<i32>`, lowers to a
             // `{tag, payload}` struct.
-            if type_args.as_ref().is_some_and(|args| !args.is_empty()) {
+            let generic = type_args.as_ref().is_some_and(|args| !args.is_empty());
+            if generic && crate::codegen::generator::enum_has_payload(enum_def) {
                 enum_ty = gen.lower_type(&self.ty())?;
                 has_payload = true;
             } else if let Some(ty) = gen.enum_payload_type(enum_name) {
@@ -6248,6 +6255,19 @@ impl<'c> LowerToMelior<'c> for syntax::expr::AsCastExpr {
             // `coerce_type` cannot tell: it sees only the printed MLIR type, which has no
             // sign. The cast does know, because it kept the type it started from.
             if let Some(syntax::Type::Scalar(source_elem)) = self.source_ty.as_ref() {
+                if source_elem.is_float()
+                    && target_elem.int_bits().is_some()
+                    && *target_elem != syntax::ElementType::Bool
+                {
+                    let converted = super::cast_float_to_integer(
+                        gen,
+                        &block,
+                        source_val,
+                        target_elem,
+                        target_ty_mlir,
+                    )?;
+                    return Ok((converted, target_ty_mlir, block));
+                }
                 if *target_elem == syntax::ElementType::USize {
                     super::check_usize_cast(gen, &block, source_val, source_elem)?;
                 }

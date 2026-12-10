@@ -42,30 +42,6 @@ def build_matmul(output_dir, dim, precision="fp32"):
     mlmodel.save(out_path)
     print(f"Saved matmul to {out_path}")
 
-def build_affine(output_dir, dim):
-    # c[i] = a[i] * alpha + beta
-    @mb.program(
-        input_specs=[
-            mb.TensorSpec(shape=(dim,)), # a
-            mb.TensorSpec(shape=(1,)), # alpha
-            mb.TensorSpec(shape=(1,))  # beta
-        ]
-    )
-    def affine_prog(a, alpha, beta):
-        mul_res = mb.mul(x=a, y=alpha)
-        res = mb.add(x=mul_res, y=beta)
-        return res
-
-    mlmodel = ct.convert(
-        affine_prog,
-        source="milinternal",
-        convert_to="mlprogram",
-        compute_units=ct.ComputeUnit.ALL
-    )
-    out_path = os.path.join(output_dir, f"affine_{dim}.mlpackage")
-    mlmodel.save(out_path)
-    print(f"Saved affine to {out_path}")
-
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--out-dir", default=".", help="Output directory")
@@ -82,9 +58,8 @@ if __name__ == "__main__":
 
     print(f"Generating ANE primitive models (dim={args.dim}) in {args.out_dir}...")
     build_matmul(args.out_dir, args.dim)
-    build_affine(args.out_dir, args.dim)
-    # The ones the Neural Engine will actually take. The 4x4 fp32 pair above is
-    # kept because the dispatcher's fp32 matmul and affine routes load it.
+    # The ones the Neural Engine will actually take. The 4x4 fp32 matmul above is
+    # kept because the dispatcher's fp32 matmul route loads it.
     for d in [int(x) for x in args.ane_dims.split(",") if x.strip()]:
         build_matmul(args.out_dir, d, precision="fp16")
     print("Done!")

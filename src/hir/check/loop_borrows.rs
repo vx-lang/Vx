@@ -257,11 +257,13 @@ impl<'a> TypeChecker<'a> {
         before: &HashMap<Symbol, Vec<BorrowRecord>>,
         mark: &[usize],
     ) {
-        self.borrow.forget_new_borrows_of(holder, before);
+        let holder_depth = Self::holder_depth(&self.scopes, &self.pending_lets, holder);
+        self.borrow
+            .forget_new_borrows_of(holder, holder_depth.unwrap_or(0), before);
         if self.speculating || mark.is_empty() {
             return;
         }
-        let Some(depth) = Self::holder_depth(&self.scopes, &self.pending_lets, holder) else {
+        let Some(depth) = holder_depth else {
             return;
         };
         let key: HolderKey = (holder.into(), depth);
@@ -316,6 +318,22 @@ impl<'a> TypeChecker<'a> {
         let reached = self.borrow.copy_borrows_through(from, to, scope_depth);
         for var in reached {
             self.record_loop_copy(&var, to);
+        }
+    }
+
+    /// `BorrowCx::copy_borrows_through_to`, with a `Copy` event for each variable it reached
+    /// when a variable holds the copy.
+    pub(crate) fn copy_borrows_through_to_tracked(
+        &mut self,
+        from: &str,
+        to: Option<&str>,
+        scope_depth: usize,
+    ) {
+        let reached = self.borrow.copy_borrows_through_to(from, to, scope_depth);
+        if let Some(to) = to {
+            for var in reached {
+                self.record_loop_copy(&var, to);
+            }
         }
     }
 
@@ -425,14 +443,22 @@ impl<'a> TypeChecker<'a> {
         let Some(outer_depth) = self.borrow.loop_exits.last().map(|l| l.outer_depth) else {
             return;
         };
-        let held: Vec<_> = self
-            .borrow
+        let held = self.borrows_of_outer_holders(outer_depth);
+        let exits = self.borrow.loop_exits.last_mut().expect("checked above");
+        exits.borrows_at_break.extend(held);
+    }
+
+    /// The borrows now that a variable of the first `outer_depth` scopes holds, such as a
+    /// variable from before a loop or a `tasks` block.
+    pub(crate) fn borrows_of_outer_holders(
+        &self,
+        outer_depth: usize,
+    ) -> Vec<(Symbol, BorrowRecord)> {
+        self.borrow
             .outer_borrows_for_depth(|name| self.inner_shadow_depth(name, outer_depth))
             .into_iter()
             .filter(|(_, r)| self.holder_is_outer(r, outer_depth))
-            .collect();
-        let exits = self.borrow.loop_exits.last_mut().expect("checked above");
-        exits.borrows_at_break.extend(held);
+            .collect()
     }
 
     /// Whether a variable from before the loop holds the borrow `record`. When a variable of

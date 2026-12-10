@@ -41,6 +41,15 @@
 // - A row with a fraction over an integer variable takes multiples of that fraction. `w/2 >= 1/4`
 //   is `w/2 >= 1/2`, so w = 1, and `w/2 <= 1/3` is `w/2 <= 0`, which contradicts it. A row over a
 //   variable that is not an integer is not rounded: `1/2 <= 2r <= 3/4` gives r = 1/4.
+// - Montgomery reduction modulo q = 3329, with 2^16, as ML-KEM does it. The rows say that
+//   r1 = (a + 2^15) mod 2^16, r2 = (-3327 * (r1 - 2^15) + 2^15) mod 2^16 and
+//   r3 = (a - 3329 * (r2 - 2^15)) mod 2^16, each with its quotient q1, q2 or q3. -3327 is the
+//   inverse of q modulo 2^16, so r3 is a multiple of 2^16, and `1 <= r3 <= 65535` has no integer
+//   solution. First come the splits on q1, q2 and q3 from the bounds of the rows. Then the
+//   equalities together give r3 = 2^16 * (q1 + 169 r1 + 3329 q2 - q3 - 5537792), and no integer
+//   value of that sum keeps the bounds of r3. So the split on the sum at 5537792 has a leaf in each
+//   child. No single row shows the multiple of 2^16, and without the splits from rows, the search
+//   stops at the step limit.
 //
 // A leaf prints each bound as reason:side:weight. The bound of a split prints as splitN.
 //
@@ -94,6 +103,23 @@
 // EXPECT:   node 6: split0:lower:1 58:upper:1/2 59:upper:1/2
 // EXPECT: fractions=sat; w=1; r=1/4; integer_rows=false false;
 // EXPECT: assert=false
+// EXPECT: montgomery=unsat branches=7; cuts=0; vars=10;
+// EXPECT:   node 0 splits 1*x1 at 1664: below 1, above 14
+// EXPECT:   node 1 splits 1*x1 at -1665: below 2, above 3
+// EXPECT:   node 2: 60:lower:1 split1:upper:65536 61:upper:1 64:upper:1
+// EXPECT:   node 3 splits 1*x3 at 1664: below 4, above 13
+// EXPECT:   node 4 splits 1*x3 at -1664: below 5, above 6
+// EXPECT:   node 5: 62:upper:1 61:upper:3327 split4:upper:65536 65:upper:1
+// EXPECT:   node 6 splits 1*x5 at 3328: below 7, above 12
+// EXPECT:   node 7 splits 1*x5 at -3330: below 8, above 9
+// EXPECT:   node 8: 63:upper:1 60:lower:1 62:upper:3329 split7:upper:65536 66:upper:1
+// EXPECT:   node 9 splits 1*x1 169*x2 3329*x3 -1*x5 at 5537792: below 10, above 11
+// EXPECT:   node 10: 63:lower:1 64:upper:1 65:upper:3329 66:lower:1 split9:upper:65536
+// EXPECT:   node 11: 63:upper:1 64:lower:1 65:lower:3329 66:upper:1 split9:lower:65536
+// EXPECT:   node 12: 63:lower:1 60:upper:1 62:lower:3329 split6:lower:65536 66:lower:1
+// EXPECT:   node 13: 61:lower:1 split3:lower:65536/3327 62:lower:1/3327 65:lower:1/3327
+// EXPECT:   node 14: 60:upper:1 split0:lower:65536 61:lower:1 64:lower:1
+// EXPECT: montgomery_without_splits=unknown; branches=50; cuts=49; vars=10;
 import std::algo::sat;
 import std::algo::simplex;
 import std::bigint;
@@ -337,6 +363,70 @@ fn first_bounds() -> void {
   show_tree(&s);
 }
 
+// Adds the row `a * x - k * y - r` to `s`, and holds it at `c` for the reason `reason`.
+fn wrap_row(s : &mut Simplex, x : i32, a : i64, k : i64, y : i32, r : i32, c : i64, reason : i32) -> void {
+  let mut vars = Vec<i32>::new();
+  let mut coeffs = Vec<Rational>::new();
+  vars.push(x);
+  coeffs.push(q(a));
+  vars.push(y);
+  coeffs.push(q(-k));
+  vars.push(r);
+  coeffs.push(q(-1i64));
+  let row = s.add_row(&vars, &coeffs);
+  let _a = s.assert_lower(row, &q(c), false, reason);
+  let _b = s.assert_upper(row, &q(c), false, reason);
+}
+
+// Montgomery reduction of a, with -109084671 <= a <= 109084671 and 1 <= r3 <= 65535. Each row
+// below is a wrap: `a + 32768 == 65536 q1 + r1` is the row `a - 65536 q1 - r1 == -32768`.
+fn montgomery(row_splits : bool) -> void {
+  let mut s = Simplex::new();
+  let a = s.new_int_var();
+  let q1 = s.new_int_var();
+  let r1 = s.new_int_var();
+  let q2 = s.new_int_var();
+  let r2 = s.new_int_var();
+  let q3 = s.new_int_var();
+  let r3 = s.new_int_var();
+  let _a0 = s.assert_lower(a, &q(-109084671i64), false, 60);
+  let _a1 = s.assert_upper(a, &q(109084671i64), false, 60);
+  let _b0 = s.assert_lower(r1, &q(0i64), false, 61);
+  let _b1 = s.assert_upper(r1, &q(65535i64), false, 61);
+  let _c0 = s.assert_lower(r2, &q(0i64), false, 62);
+  let _c1 = s.assert_upper(r2, &q(65535i64), false, 62);
+  let _d0 = s.assert_lower(r3, &q(1i64), false, 63);
+  let _d1 = s.assert_upper(r3, &q(65535i64), false, 63);
+  wrap_row(&mut s, a, 1i64, 65536i64, q1, r1, -32768i64, 64);
+  // -3327 * (r1 - 32768) + 32768 == 65536 q2 + r2.
+  wrap_row(&mut s, r1, -3327i64, 65536i64, q2, r2, -109051904i64, 65);
+  // a - 3329 * (r2 - 32768) == 65536 q3 + r3.
+  let mut vars = Vec<i32>::new();
+  let mut coeffs = Vec<Rational>::new();
+  vars.push(a);
+  coeffs.push(q(1i64));
+  vars.push(r2);
+  coeffs.push(q(-3329i64));
+  vars.push(q3);
+  coeffs.push(q(-65536i64));
+  vars.push(r3);
+  coeffs.push(q(-1i64));
+  let row = s.add_row(&vars, &coeffs);
+  let _e = s.assert_lower(row, &q(-109084672i64), false, 66);
+  let _f = s.assert_upper(row, &q(-109084672i64), false, 66);
+  s.set_row_splits(row_splits);
+  s.set_step_limit(200i64);
+  let answer = s.check();
+  if row_splits {
+    show("montgomery", answer);
+    println!(" branches={}; cuts={}; vars={};", s.num_branches(), s.num_cuts(), s.num_vars());
+    show_tree(&s);
+  } else {
+    show("montgomery_without_splits", answer);
+    println!(" branches={}; cuts={}; vars={};", s.num_branches(), s.num_cuts(), s.num_vars());
+  }
+}
+
 fn main() -> i32 {
   halves(false);
   halves(true);
@@ -423,5 +513,8 @@ fn main() -> i32 {
   let below_third = m.assert_upper(half_w, &third, false, 16);
   println!("assert={}", below_third);
   m.pop();
+
+  montgomery(true);
+  montgomery(false);
   return 0;
 }

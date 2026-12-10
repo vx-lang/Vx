@@ -1,0 +1,35 @@
+// Demo 1D: Block matmul lowers to Ampere mma.sync on A100, and Hopper
+//          warpgroup wgmma.mma_async on H100.
+//
+// Ampere (sm_80 -> mma.sync.aligned.m16n8k16):
+//   ./target/debug/vxc docs/presentations/llvm-social-bangalore-demos/demo1_hopper_wgmma.vx --host default --machine fleet/a100-80.vx --action emit-llvm
+//
+// Hopper (sm_90a -> wgmma.mma_async.sync.aligned.m64n8k16):
+//   VX_WGMMA=1 ./target/debug/vxc docs/presentations/llvm-social-bangalore-demos/demo1_hopper_wgmma.vx --host default --machine fleet/h100-sxm.vx --action emit-llvm
+
+pub fn block_gemm(
+  out : &mut Tensor<f32, [2, 128, 8], Memory::HBM>,
+  weights : &Tensor<bf16, [16, 8], Memory::HBM>
+) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..2 across blocks {
+      let mut sa = unsafe { Tensor<bf16, [128, 16], Memory::SMEM>::uninit() };
+      for i in 0..128 across lanes {
+        for k in 0..16 {
+          sa[i][k] = 1.0;
+        }
+      }
+      out[blk] = (sa as f32) @ (weights as f32);
+    }
+  }
+  return;
+}
+
+fn main() -> i32 {
+  let h_out = unsafe { Tensor<f32, [2, 128, 8], Memory::CPU_DRAM>::uninit() };
+  let mut d_out = transfer(h_out, Memory::HBM);
+  let weights = Tensor<bf16, [16, 8]>::fill(1.0);
+  let d_weights = transfer(weights, Memory::HBM);
+  block_gemm(&mut d_out, &d_weights);
+  return 0;
+}

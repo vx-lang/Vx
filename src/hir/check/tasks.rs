@@ -75,6 +75,9 @@ enum Frame {
         failures: Vec<Failure>,
         /// The error type and the place of each `?` that passes an error up to the block.
         passed_up: Vec<(Type, Span)>,
+        /// The borrows that a variable from before the block holds at each `?`, or at each join
+        /// of a task that failed. They reach the code after the block.
+        borrows_at_exit: Vec<(crate::symbol::Symbol, crate::hir::env::BorrowRecord)>,
     },
     Spawn {
         run: TaskRun,
@@ -510,6 +513,7 @@ impl TypeChecker<'_> {
                 tasks: Vec::new(),
                 failures: Vec::new(),
                 passed_up: Vec::new(),
+                borrows_at_exit: Vec::new(),
             });
         });
         if let Some(join_at) = self.drops_exit_tasks() {
@@ -521,6 +525,7 @@ impl TypeChecker<'_> {
             tasks,
             failures,
             passed_up,
+            borrows_at_exit,
             ..
         }) = self.tasks.frames.pop()
         else {
@@ -532,6 +537,7 @@ impl TypeChecker<'_> {
         self.tasks.loop_tasks.retain(|t| !tasks.contains(&t.task));
         self.tasks.handles.retain(|h| h.depth < scope_len - 1);
         self.pop_scope();
+        self.borrow.add_back(borrows_at_exit);
         let fails_as = self.check_block_failures(&failures, &passed_up, &ty, &expr.span());
         if unused && fails_as.is_some() && !self.speculating {
             self.errors.warn(
@@ -1447,6 +1453,31 @@ impl TypeChecker<'_> {
         }
     }
 
+    /// A `?`, or the join of a task that failed, ends the `tasks` block here. The rest of the
+    /// block does not run. So each borrow that a variable from before the block holds here
+    /// reaches the code after the block.
+    pub(crate) fn note_borrows_at_tasks_exit(&mut self) {
+        if self.speculating {
+            return;
+        }
+        let closures = self.mono.closure_depths.len();
+        let outer_depth = match self.tasks.frames.last() {
+            Some(Frame::Tasks {
+                scope_len,
+                closures: c,
+                ..
+            }) if *c == closures => scope_len - 1,
+            _ => return,
+        };
+        let held = self.borrows_of_outer_holders(outer_depth);
+        if let Some(Frame::Tasks {
+            borrows_at_exit, ..
+        }) = self.tasks.frames.last_mut()
+        {
+            borrows_at_exit.extend(held);
+        }
+    }
+
     /// A `break` or `continue` that leaves a task body (E3058). A `return` leaves the task.
     pub(crate) fn check_task_exit(&mut self, stmt: &Statement) {
         let closures = self.mono.closure_depths.len();
@@ -1704,5 +1735,146 @@ fn pattern_binds(p: &crate::syntax::Pattern, name: &str) -> bool {
             payload: Some(ps), ..
         } => ps.iter().any(|p| pattern_binds(p, name)),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::syntax::{visit_exprs, Expr, TaskBlockKind};
+
+    /// Checks the function `main` of `src`, and gives the names that its tasks take at their
+    /// `spawn`: the names that the task moves or copies. Fails when `main` has no task, so an
+    /// empty list always comes from a task that takes nothing.
+    fn names_taken_at_spawn(src: &str) -> Vec<String> {
+        let mut lexer = crate::lexer::Lexer::new(src);
+        let tokens = lexer.tokenize();
+        let mut parser = crate::parser::Parser::new(&tokens, src);
+        let mut program = parser.parse().expect("the program parses");
+        program.module_path = "crate::t".into();
+        let mut modules = vec![program];
+        let symbol_map = crate::resolver::build_symbol_map(&modules);
+        modules[0].resolve_names(&symbol_map, &[]);
+        let env_modules = modules.clone();
+        let env = crate::hir::GlobalAstEnv::build(&env_modules);
+        let mut worker = crate::session::LocalWorkerState::new(std::sync::Arc::new(
+            crate::session::GlobalSession::new(1),
+        ));
+        let mut checker = crate::hir::TypeChecker::new(&env, &mut worker);
+        let main = modules[0]
+            .functions
+            .iter_mut()
+            .find(|f| f.name.as_ref() == "main")
+            .expect("the program has a `main`");
+        checker.check_function(main);
+        assert_eq!(
+            checker.errors.error_count(),
+            0,
+            "the program has errors: {:?}",
+            checker.errors
+        );
+        let mut names = Vec::new();
+        let mut tasks = 0;
+        visit_exprs(&main.body, &mut |e| {
+            if let Expr::UnsafeBlock(block) = e {
+                if matches!(block.task, Some(TaskBlockKind::Spawn)) {
+                    tasks += 1;
+                }
+                names.extend(block.takes.iter().map(|n| n.to_string()));
+            }
+        });
+        assert!(tasks > 0, "the checker made no task from a `spawn`");
+        names.sort();
+        names
+    }
+
+    const TYPES: &str = "
+        struct Holder { id : i64 }
+        struct Point { x : i64 }
+        impl Copy for Point {}
+        fn take(h : Holder) -> void {}
+        fn show(n : i64) -> void {}
+    ";
+
+    #[test]
+    fn a_task_takes_a_variable_that_it_moves() {
+        let src = format!(
+            "{TYPES}
+            fn main() -> i32 {{
+              let h = Holder {{ id: 1 }};
+              tasks {{
+                spawn {{ take(h); }};
+              }};
+              return 0;
+            }}"
+        );
+        assert_eq!(names_taken_at_spawn(&src), ["h"]);
+    }
+
+    #[test]
+    fn a_task_takes_a_copy_value_that_it_only_reads() {
+        let src = format!(
+            "{TYPES}
+            fn main() -> i32 {{
+              let p = Point {{ x: 1 }};
+              let n : i64 = 2;
+              tasks {{
+                spawn {{ show(p.x + n); }};
+              }};
+              return 0;
+            }}"
+        );
+        assert_eq!(names_taken_at_spawn(&src), ["n", "p"]);
+    }
+
+    #[test]
+    fn a_task_does_not_take_a_variable_that_it_writes() {
+        let src = format!(
+            "{TYPES}
+            fn main() -> i32 {{
+              let mut h = Holder {{ id: 1 }};
+              tasks {{
+                let t = spawn {{ h.id = h.id + 1; }};
+                t.join();
+              }};
+              show(h.id);
+              return 0;
+            }}"
+        );
+        assert_eq!(names_taken_at_spawn(&src), Vec::<String>::new());
+    }
+
+    // A `Copy` variable that the task writes. The task must write the variable outside, so the
+    // rule for a written variable wins over the rule for a `Copy` value.
+    #[test]
+    fn a_task_does_not_take_a_copy_variable_that_it_writes() {
+        let src = format!(
+            "{TYPES}
+            fn main() -> i32 {{
+              let mut n : i64 = 1;
+              tasks {{
+                let t = spawn {{ n = n + 1; }};
+                t.join();
+              }};
+              show(n);
+              return 0;
+            }}"
+        );
+        assert_eq!(names_taken_at_spawn(&src), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_task_does_not_take_a_reference_that_it_copies() {
+        let src = format!(
+            "{TYPES}
+            fn main() -> i32 {{
+              let h = Holder {{ id: 1 }};
+              let r = &h;
+              tasks {{
+                spawn {{ show(r.id); }};
+              }};
+              return 0;
+            }}"
+        );
+        assert_eq!(names_taken_at_spawn(&src), Vec::<String>::new());
     }
 }

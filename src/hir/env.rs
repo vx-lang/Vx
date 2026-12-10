@@ -710,6 +710,60 @@ pub struct BorrowRecord {
     pub carried_from: Option<usize>,
 }
 
+/// Where the expression currently being checked will store its value, so borrows attach to the
+/// right holder and scope depth.
+#[derive(Clone, Default)]
+pub(crate) enum AssignmentTarget {
+    /// Not stored into a binding or match scrutinee (for example, a standalone expression).
+    #[default]
+    None,
+    /// A binding or place root that can hold a reference, with the scope depth of that holder.
+    BorrowHolder {
+        name: crate::symbol::Symbol,
+        depth: usize,
+    },
+    /// A binding or place root whose type cannot hold a reference (such as a scalar), keeping its
+    /// name for placement tracking without attaching borrows to it.
+    ValueOnly(crate::symbol::Symbol),
+    /// A `match` scrutinee expression, keeping unheld borrows alive at its scope depth until the
+    /// match arms copy them onto pattern bindings.
+    Scrutinee(usize),
+}
+
+impl AssignmentTarget {
+    pub(crate) fn name(&self) -> Option<&str> {
+        match self {
+            Self::BorrowHolder { name, .. } | Self::ValueOnly(name) => Some(name),
+            Self::None | Self::Scrutinee(_) => None,
+        }
+    }
+
+    pub(crate) fn borrower(&self) -> Option<crate::symbol::Symbol> {
+        match self {
+            Self::BorrowHolder { name, .. } => Some(name.clone()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn collects_borrows(&self) -> bool {
+        matches!(self, Self::BorrowHolder { .. } | Self::Scrutinee(_))
+    }
+
+    pub(crate) fn borrow_depth(&self) -> Option<usize> {
+        match self {
+            Self::BorrowHolder { depth, .. } | Self::Scrutinee(depth) => Some(*depth),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn depth_for(&self, holder: &str) -> Option<usize> {
+        match self {
+            Self::BorrowHolder { name, depth } if name.as_ref() == holder => Some(*depth),
+            _ => None,
+        }
+    }
+}
+
 /// Where a reference value ultimately points, for return-escape analysis (#243).
 /// A reference may be returned iff its provenance is `External`; returning a `Local`
 /// reference would leave it dangling once the function's stack frame is gone.
@@ -869,7 +923,7 @@ pub struct TypeChecker<'a> {
     /// a call site may trust one only inside the same package. Saved and restored with
     /// `current_function`.
     pub(crate) current_package: Option<crate::symbol::Symbol>,
-    pub(crate) current_assignment_target: Option<String>,
+    pub(crate) current_assignment_target: AssignmentTarget,
     /// Each `let` whose value is being checked, with the depth its variable will be held at. A
     /// borrow made in a block inside the value, `if c { &mut x } else { .. }`, outlives that block.
     pub(crate) pending_lets: Vec<(String, usize)>,
@@ -1034,7 +1088,7 @@ impl<'a> TypeChecker<'a> {
             current_return_type: None,
             current_function: String::new(),
             current_package: None,
-            current_assignment_target: None,
+            current_assignment_target: AssignmentTarget::None,
             pending_lets: Vec::new(),
             used_vars: std::collections::HashSet::new(),
             declared_vars: Vec::new(),
@@ -1089,7 +1143,7 @@ impl<'a> TypeChecker<'a> {
         self.borrow
             .bound_behind_ref
             .push(std::collections::HashSet::new());
-        self.consteval.env.push(std::collections::HashMap::new());
+        self.consteval.env.push(Default::default());
     }
 
     /// A scope the lowering frees at the end of: an `if` arm, a loop body. A tile placed inside
@@ -1114,7 +1168,7 @@ impl<'a> TypeChecker<'a> {
         self.borrow
             .bound_behind_ref
             .push(std::collections::HashSet::new());
-        self.consteval.env.push(std::collections::HashMap::new());
+        self.consteval.env.push(Default::default());
     }
 
     pub fn pop_scope(&mut self) {
@@ -1126,12 +1180,14 @@ impl<'a> TypeChecker<'a> {
         let mut declared_here = std::collections::HashSet::new();
         if let Some(vars) = self.scopes.pop() {
             self.pointer_facts_end_scope(&vars);
-            // After the scope, the name is an outer variable, or no variable.
-            for name in vars.keys() {
-                self.forget_value_facts_about(name.as_ref());
+            // After the scope, the name is an outer variable, or no variable. One pass over the
+            // facts ends the facts about every variable of the scope.
+            if !vars.is_empty() {
+                self.forget_value_facts_naming_any(|n| vars.contains_key(n));
             }
             declared_here = vars.into_keys().collect();
         }
+        self.show_hidden_parameters_again(depth);
         self.borrow.moved_vars.pop();
         self.borrow.mutable_vars.pop();
         self.borrow.bound_behind_ref.pop();
@@ -1172,11 +1228,27 @@ impl<'a> TypeChecker<'a> {
         declared.max(pending)
     }
 
-    /// The depth to record for a borrow that `holder` holds: the depth of `holder`, or the
-    /// depth of the code being checked when no variable in scope has that name.
-    pub(crate) fn borrow_scope_depth(&self, holder: Option<&str>) -> usize {
-        holder
-            .and_then(|n| Self::holder_depth(&self.scopes, &self.pending_lets, n))
+    pub(crate) fn declared_holder_depth(&self, name: &str) -> Option<usize> {
+        self.scopes
+            .iter()
+            .rposition(|s| s.contains_key(name))
+            .map(|i| i + 1)
+    }
+
+    pub(crate) fn borrow_holder_depth(&self, name: &str) -> usize {
+        if let Some(depth) = self.current_assignment_target.depth_for(name) {
+            return depth;
+        }
+        self.declared_holder_depth(name)
+            .unwrap_or(self.scopes.len())
+    }
+
+    pub(crate) fn target_borrow_depth(&self, holder: Option<&str>) -> usize {
+        if let Some(name) = holder {
+            return self.borrow_holder_depth(name);
+        }
+        self.current_assignment_target
+            .borrow_depth()
             .unwrap_or(self.scopes.len())
     }
 
@@ -1204,7 +1276,7 @@ impl<'a> TypeChecker<'a> {
             .before_statements
             .pop()
             .expect("a table per statement");
-        let added = self.borrow.added_since(&saved);
+        let added = self.borrow.added_copies_since(&saved);
         let saved = self.borrow.without_ended_by_assignment(saved);
         self.borrow.restore(saved);
         for (base, mut record) in added {
@@ -1213,6 +1285,16 @@ impl<'a> TypeChecker<'a> {
                 .borrower_name
                 .as_deref()
                 .is_some_and(|n| self.borrow.is_running_task(n))
+            {
+                self.borrow.record_again(&base, record);
+                continue;
+            }
+            if record.borrower_name.is_none()
+                && matches!(
+                    self.current_assignment_target,
+                    AssignmentTarget::Scrutinee(scrutinee_depth)
+                        if record.scope_depth <= scrutinee_depth
+                )
             {
                 self.borrow.record_again(&base, record);
                 continue;
@@ -1250,12 +1332,14 @@ impl<'a> TypeChecker<'a> {
 
     /// A `let` declares a new variable `name`. The borrows of an older variable of that name are
     /// not borrows of the new one, so they wait until the scope of the new variable ends.
-    pub(crate) fn shadow_borrows(&mut self, name: &str) {
-        self.borrow.shadow(name, self.scopes.len());
+    pub(crate) fn shadow_borrows(&mut self, name: &crate::symbol::Symbol) {
+        let previous = self.lookup(name).map(|_| self.store_holder(name));
+        self.borrow.shadow(name, self.scopes.len(), previous);
     }
 
     pub fn insert(&mut self, name: String, ty: Type) {
         self.refuse_a_variable_with_an_extent_name(&name);
+        self.rename_a_hidden_parameter(&name);
         // A new variable of this name: a move of the old one, or of its fields, says nothing
         // about it.
         if let Some(moved) = self.borrow.moved_vars.last_mut() {
@@ -1448,10 +1532,17 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             Expr::If(i) => {
-                Self::extract_uses_expr(&i.cond, uses);
-                Self::extract_uses_block(&i.then_block, None, uses);
-                if let Some(eb) = &i.else_block {
-                    Self::extract_uses_block(eb, None, uses);
+                let walk = |uses: &mut std::collections::HashSet<String>| {
+                    crate::hir::check::else_if_uses::count_a_walk();
+                    Self::extract_uses_expr(&i.cond, uses);
+                    Self::extract_uses_block(&i.then_block, None, uses);
+                    if let Some(eb) = &i.else_block {
+                        Self::extract_uses_block(eb, None, uses);
+                    }
+                };
+                // A later link of an `else if` chain that is checked now has its names kept.
+                if !crate::hir::check::else_if_uses::add_kept_names(i, uses, walk) {
+                    walk(uses);
                 }
             }
             Expr::UnsafeBlock(u) => {
@@ -1777,7 +1868,7 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn extent_of(ty: &Type) -> Option<&str> {
         match ty {
             Type::Generic(name, _) => Some(name.as_ref()),
-            Type::Const(expr) => match expr.as_ref() {
+            Type::Const(expr) => match &**expr {
                 Expr::Number(n) => Some(n.value.as_ref()),
                 Expr::Identifier(id) => Some(id.name.as_ref()),
                 _ => None,
@@ -1971,7 +2062,7 @@ impl<'a> TypeChecker<'a> {
 
     /// Replace a topology variable (`Custom(name)` with `name` in `topo_mapping`) by its
     /// bound concrete topology; leave everything else unchanged.
-    fn substitute_topology(
+    pub(crate) fn substitute_topology(
         top: Topology,
         topo_mapping: &std::collections::HashMap<crate::symbol::Symbol, Topology>,
     ) -> Topology {
@@ -2400,6 +2491,7 @@ impl<'a> TypeChecker<'a> {
             .cloned()
             .collect();
         let prev_ensures = std::mem::replace(&mut self.consteval.current_ensures, proved);
+        let prev_hidden_parameters = std::mem::take(&mut self.consteval.hidden_parameters);
         let prev_ret_ty = self.current_return_type.clone();
         let prev_fn = std::mem::replace(&mut self.current_function, func.name.as_ref().to_string());
         let prev_package = std::mem::replace(&mut self.current_package, func.package.clone());
@@ -2464,10 +2556,9 @@ impl<'a> TypeChecker<'a> {
                     .insert(name.clone(), v.clone());
             }
             if let Some(v) = outer_consteval.iter().rev().find_map(|s| s.get(&name)) {
+                let innermost = self.consteval.env.len() - 1;
                 self.consteval
-                    .env
-                    .last_mut()
-                    .unwrap()
+                    .scope_values_mut(innermost)
                     .insert(name, v.clone());
             }
         }
@@ -2484,6 +2575,7 @@ impl<'a> TypeChecker<'a> {
         let prev_held_until_return = std::mem::take(&mut self.borrow.held_until_return);
         let prev_ended_by_assignment = std::mem::take(&mut self.borrow.ended_by_assignment);
         let prev_store_target_vars = std::mem::take(&mut self.borrow.store_target_vars);
+        let prev_field_values = std::mem::take(&mut self.borrow.field_values);
         let prev_views = std::mem::take(&mut self.borrow.views);
         let prev_foreign_views = std::mem::take(&mut self.borrow.foreign_views);
         let prev_const_views = std::mem::take(&mut self.borrow.const_views);
@@ -2534,9 +2626,10 @@ impl<'a> TypeChecker<'a> {
             .iter()
             .filter(|e| crate::hir::check::atomic_contracts::is_prover_clause(e))
         {
-            self.consteval.constraints.push(req.clone());
+            self.consteval.add_fact(req.clone());
         }
         self.start_pointer_facts(func);
+        self.give_consts_their_values_in_the_contracts(&func.params);
 
         // Pre-scan: gather the value contracts the consumer's asserts impose, so a
         // transfer seam (checked before the consumer's spawn body) can consult them.
@@ -2585,12 +2678,9 @@ impl<'a> TypeChecker<'a> {
         // without one is checked here, from what is known at the end.
         if !exits && !self.speculating {
             self.prove_pointer_ensures(None, func.span, "at the end of the body");
-            for ens in func
-                .ensures
-                .iter()
-                .filter(|e| crate::hir::check::atomic_contracts::is_prover_clause(e))
-            {
-                if !self.prove_expr(ens) {
+            // The `ensures` as each `return` reads them.
+            for ens in self.consteval.current_ensures.clone() {
+                if !self.prove_expr(&ens) {
                     self.errors.error_with_code(
                         crate::diagnostic::DiagnosticCode::E8001,
                         format!(
@@ -2603,6 +2693,8 @@ impl<'a> TypeChecker<'a> {
             }
         }
         self.consteval.current_ensures = prev_ensures;
+        // The end of the function's scope below must not put back its own `ensures`.
+        self.consteval.hidden_parameters.clear();
 
         // W1009: Unused function parameters. A parameter that only a contract names is used:
         // the contract is about it.
@@ -2703,6 +2795,7 @@ impl<'a> TypeChecker<'a> {
 
         self.pop_scope();
         assert_eq!(self.scopes.len(), 1, "a function body left a scope open");
+        self.consteval.hidden_parameters = prev_hidden_parameters;
         self.scopes.extend(outer_scopes);
         self.borrow.moved_vars.extend(outer_moved);
         self.borrow.mutable_vars.extend(outer_mutable);
@@ -2738,6 +2831,7 @@ impl<'a> TypeChecker<'a> {
         self.borrow.held_until_return = prev_held_until_return;
         self.borrow.ended_by_assignment = prev_ended_by_assignment;
         self.borrow.store_target_vars = prev_store_target_vars;
+        self.borrow.field_values = prev_field_values;
         self.borrow.views = prev_views;
         self.borrow.foreign_views = prev_foreign_views;
         self.borrow.const_views = prev_const_views;
@@ -2785,7 +2879,7 @@ impl<'a> TypeChecker<'a> {
         let mut expr_parser = crate::parser::Parser::new(&tokens, s);
         if let Ok(expr) = expr_parser.parse_as_expr() {
             if expr_parser.check(&crate::lexer::TokenType::Eof) {
-                return Type::Const(Box::new(expr));
+                return Type::Const(crate::syntax::ConstArg::new(expr));
             }
         }
 

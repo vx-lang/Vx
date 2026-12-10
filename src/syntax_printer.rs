@@ -12,16 +12,17 @@
 // fidelity.
 //
 //===----------------------------------------------------------------------===//
+use crate::bit_vec::BitVec;
 use crate::syntax::*;
 use std::io::Write;
 
 pub struct AstPrinter;
 
-/// The line prefix of a tree level. `is_last[i]` is true when the node at level `i` is the last
-/// child of its parent, so that level needs no `│` line below it.
+/// The line prefix of a tree level. Bit `i` of `is_last` is true when the node at level `i` is
+/// the last child of its parent, so that level needs no `│` line below it.
 #[derive(Clone, Default)]
 pub struct Indent {
-    is_last: Vec<bool>,
+    is_last: BitVec,
 }
 
 impl Indent {
@@ -36,7 +37,7 @@ impl Indent {
     }
 
     pub fn print(&self, w: &mut impl Write) -> std::io::Result<()> {
-        for &is_last in &self.is_last {
+        for is_last in &self.is_last {
             if is_last {
                 write!(w, "   ")?;
             } else {

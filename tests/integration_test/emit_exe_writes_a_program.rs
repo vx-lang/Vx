@@ -151,6 +151,30 @@ fn a_host_file_for_this_machine_links_and_runs() {
     assert_eq!(ran.status.code(), Some(3));
 }
 
+/// A host file for this machine with a CPU that `llc` does not know is refused. The refusal
+/// shows that `emit-exe` builds for the machine the host file declares.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_host_for_this_machine_with_an_unknown_cpu_is_refused() {
+    let dir = empty_dir("emit_exe_unknown_cpu");
+    std::fs::write(dir.join("hello.vx"), PROGRAM).unwrap();
+    std::fs::write(
+        dir.join("host.vx"),
+        format!(
+            "Topology Host {{\n  arch: {},\n  isa: not-a-cpu,\n  memory: Memory::CPU_DRAM,\n  visible: [Memory::CPU_DRAM]\n}}\n",
+            std::env::consts::ARCH
+        ),
+    )
+    .unwrap();
+    let built = emit_exe(&dir, &["hello.vx"], &["--host", "host.vx", "-o", "hello"]);
+    assert!(!built.status.success(), "emit-exe ignored the declared CPU");
+    let stderr = String::from_utf8_lossy(&built.stderr);
+    assert!(
+        stderr.contains("the host file names the CPU 'not-a-cpu'"),
+        "the refusal does not name the CPU: {stderr}"
+    );
+}
+
 /// Linux executables record the runtime SONAME, not its build path, in `DT_NEEDED`.
 #[cfg(target_os = "linux")]
 #[test]

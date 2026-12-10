@@ -1635,6 +1635,13 @@ impl<'c> LowerToMelior<'c> for CompoundAssignStmt {
 
         let is_float = super::expr::is_float_arith(ty);
         let is_unsigned = matches!(operand_ty, Some(e) if !e.is_float() && !e.is_signed_int());
+        if matches!(op, BinaryOp::Shl | BinaryOp::Shr) {
+            let elem = operand_ty
+                .as_ref()
+                .expect("the checker records the type of a shift");
+            actual_rhs =
+                crate::codegen::lower::shift_amount_modulo_width(gen, &block, elem, actual_rhs)?;
+        }
         let checked = if *operand_ty == Some(syntax::ElementType::USize) {
             crate::codegen::lower::lower_usize_checked(gen, &block, op, lhs_val, actual_rhs)?
         } else {
