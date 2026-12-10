@@ -1365,12 +1365,20 @@ impl<'a> TypeChecker<'a> {
         if self.speculating || !self.mono.closure_captures_stack.is_empty() {
             return false;
         }
-        let env = self.consteval_snapshot();
-        let Some(Value::Int(extent)) = dims
-            .first()
-            .and_then(|d| d.as_static())
-            .and_then(|e| self.eval_expr(e, &env))
-        else {
+        let extent_expr = dims.first().and_then(|d| d.as_static());
+        // `largest_index_value` also reads the right side of each fact `idx < bound`.
+        let mut read: Vec<&Expr> = extent_expr.into_iter().chain([idx]).collect();
+        if let Expr::Identifier(id) = idx {
+            for c in &self.consteval.constraints {
+                if let Expr::RelationalOp(r) = &**c {
+                    if matches!(&*r.lhs, Expr::Identifier(l) if l.name == id.name) {
+                        read.push(&r.rhs);
+                    }
+                }
+            }
+        }
+        let env = self.consteval_values_for_all(&read);
+        let Some(Value::Int(extent)) = extent_expr.and_then(|e| self.eval_expr(e, &env)) else {
             return false;
         };
         let Some(largest) = self.largest_index_value(idx, &env) else {
