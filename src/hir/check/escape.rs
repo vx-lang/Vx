@@ -82,6 +82,14 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// The calls in the value of a block, `keep(..)` in `unsafe { keep(..) }`. The value is not
+    /// a statement of the block, so `check_frame_escape` does not see it.
+    pub(crate) fn check_frame_escape_of_a_block_value(&mut self, value: &Expr) {
+        if !self.speculating {
+            self.check_escape_in_calls(value);
+        }
+    }
+
     /// The escape checks for `lhs = rhs`. Returns the local that now holds a value pointing
     /// into a block, if there is one.
     fn check_store_escape(
@@ -291,8 +299,16 @@ impl<'a> TypeChecker<'a> {
                 for sub in Self::value_parts(expr) {
                     self.check_escape_in_calls(sub);
                 }
-                if let Expr::IndexAccess(ix) = expr {
-                    self.check_escape_in_calls(&ix.index);
+                // These run with the statement, but are not parts of its value.
+                let operands: Vec<&Expr> = match expr {
+                    Expr::IndexAccess(ix) => vec![&*ix.index],
+                    Expr::Range(r) => vec![&*r.start, &*r.end],
+                    Expr::Print(p) => p.args.iter().collect(),
+                    Expr::Println(p) => p.args.iter().collect(),
+                    _ => Vec::new(),
+                };
+                for sub in operands {
+                    self.check_escape_in_calls(sub);
                 }
                 if matches!(expr, Expr::StructInit(_) | Expr::EnumVariant(_))
                     && self.type_can_hold_reference(&self.check_expr_type_probe(expr))
@@ -1186,6 +1202,8 @@ impl<'a> TypeChecker<'a> {
             Expr::UnaryOp(o) => vec![&*o.expr],
             Expr::StructInit(s) => s.fields.iter().map(|(_, e)| e).collect(),
             Expr::EnumVariant(v) => v.payload.iter().flatten().collect(),
+            Expr::Array(a) => a.elements.iter().collect(),
+            Expr::Transfer(t) => vec![&*t.expr],
             Expr::MemberAccess(m) => vec![&*m.base],
             Expr::IndexAccess(i) => vec![&*i.base],
             Expr::Borrow(b) => vec![&*b.expr],
