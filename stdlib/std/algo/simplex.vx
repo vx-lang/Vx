@@ -1151,6 +1151,11 @@ impl Simplex {
   // the sum lies in a range with no multiple of `g`. Returns false when no row shows one.
   fn make_gcd_split(self : &mut Simplex, n : i32) -> bool {
     for r in 0..self.rows.len() {
+      // `gcd_split_of` takes only integer variables of the caller, so a row with another one
+      // needs no vectors.
+      if !self.row_has_only_caller_integers(r) {
+        continue;
+      }
       let mut vars = Vec<i32>::new();
       let mut cs = Vec<Rational>::new();
       vars.push(self.basic.get(r));
@@ -1166,6 +1171,20 @@ impl Simplex {
       }
     }
     return false;
+  }
+
+  // Whether row `r` and its basic variable have only integer variables of the caller.
+  fn row_has_only_caller_integers(self : &Simplex, r : i32) -> bool {
+    let b = self.basic.get(r);
+    if b >= self.caller_vars || !self.is_integer(b) {
+      return false;
+    }
+    for j in 0..self.num_vars() {
+      if !self.rows.get_ref(r).get_ref(j).is_zero() && (j >= self.caller_vars || !self.is_integer(j)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   // The split of `make_gcd_split` for the row `sum cs[i] * vars[i] = 0`, as the extended GCD test
@@ -1911,27 +1930,37 @@ impl Simplex {
   // Gives `x`, which is not basic, the value `to`, and changes each basic variable with it.
   fn update(self : &mut Simplex, x : i32, to : &Delta) -> void {
     let diff = to.sub(self.value.get_ref(x));
-    let next = self.moved_values(x, &diff, -1, to);
-    self.value = next;
+    self.move_values(x, &diff, -1, to);
   }
 
-  // The values after variable `x`, which is not basic, moves by `by`: each basic variable moves
-  // by its coefficient of `x` times `by`. Variable `fixed`, when it is not -1, gets `to`.
-  fn moved_values(self : &Simplex, x : i32, by : &Delta, fixed : i32, to : &Delta) -> Vec<Delta> {
-    let mut next = Vec<Delta>::new();
+  // Moves variable `x`, which is not basic, by `by`: each basic variable moves by its coefficient
+  // of `x` times `by`. Variable `fixed`, when it is not -1, gets `to`. Only the values that move
+  // change.
+  fn move_values(self : &mut Simplex, x : i32, by : &Delta, fixed : i32, to : &Delta) -> void {
     for v in 0..self.num_vars() {
-      let r = self.row_of.get(v);
       if v == fixed || (fixed < 0 && v == x) {
-        next.push(to.clone());
-      } else if v == x {
-        next.push(self.value.get_ref(v).add(by));
-      } else if r >= 0 && !self.rows.get_ref(r).get_ref(x).is_zero() {
-        next.push(self.value.get_ref(v).add(&by.scale(self.rows.get_ref(r).get_ref(x))));
-      } else {
-        next.push(self.value.get_ref(v).clone());
+        self.value.set(v, to.clone());
+      } else if self.moves_with(v, x) {
+        let moved = self.moved_value(v, x, by);
+        self.value.set(v, moved);
       }
     }
-    return next;
+  }
+
+  // Whether the value of `v` moves when `x` moves: `v` is `x`, or a basic variable whose row has
+  // `x`.
+  fn moves_with(self : &Simplex, v : i32, x : i32) -> bool {
+    let r = self.row_of.get(v);
+    return v == x || (r >= 0 && !self.rows.get_ref(r).get_ref(x).is_zero());
+  }
+
+  // The value of `v` after `x` moves by `by`, for a `v` that `moves_with` `x`.
+  fn moved_value(self : &Simplex, v : i32, x : i32, by : &Delta) -> Delta {
+    if v == x {
+      return self.value.get_ref(v).add(by);
+    }
+    let r = self.row_of.get(v);
+    return self.value.get_ref(v).add(&by.scale(self.rows.get_ref(r).get_ref(x)));
   }
 
   // Moves the basic variable of row `r` to `target` by moving variable `j`, then makes `j` basic
@@ -1940,8 +1969,7 @@ impl Simplex {
     let i = self.basic.get(r);
     let a = self.rows.get_ref(r).get_ref(j).clone();
     let theta = target.sub(self.value.get_ref(i)).scale(&Rational::from_i64(1i64).div(&a));
-    let next = self.moved_values(j, &theta, i, target);
-    self.value = next;
+    self.move_values(j, &theta, i, target);
     self.pivot(r, j);
   }
 
@@ -1952,12 +1980,12 @@ impl Simplex {
     let n = self.num_vars();
     // Row `r` says i = a * j + (the rest), so j = i / a - (the rest) / a.
     let inv = Rational::from_i64(1i64).div(self.rows.get_ref(r).get_ref(j));
-    let mut new_row = Vec<Rational>::new();
+    let mut new_row = Vec<Rational>::with_capacity(n);
     for k in 0..n {
-      if k == j {
-        new_row.push(Rational::zero());
-      } else if k == i {
+      if k == i {
         new_row.push(inv.clone());
+      } else if k == j || self.rows.get_ref(r).get_ref(k).is_zero() {
+        new_row.push(Rational::zero());
       } else {
         new_row.push(self.rows.get_ref(r).get_ref(k).negate().mul(&inv));
       }
