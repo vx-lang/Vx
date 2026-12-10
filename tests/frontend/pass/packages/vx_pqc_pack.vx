@@ -1,5 +1,9 @@
-// RUN: vxc --package vx_pqc=packages/vx_pqc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: rm -rf %t && VX_SOLVER_QUERIES=%t vxc --package vx_pqc=packages/vx_pqc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+// RUN: bash scripts/tools/solver_steps_at_most.sh %t 58000
 // RUN: vxc -j 2 --package vx_pqc=packages/vx_pqc %s --run 2>&1 | FileCheck %s --implicit-check-not=Error --implicit-check-not=Warning
+//
+// The second RUN line gives these proofs a budget of 58,000 solver steps. They took 45,906 steps
+// on 2026-12-10. The steps are the same on each machine.
 //
 // vxc proves each contract of `vx_pqc::pack`, and the round trips below, which use those
 // contracts. Then the program prints the bytes of a few groups for each width d, and the key
