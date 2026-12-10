@@ -14,6 +14,9 @@ VX_SAT_CNF=f.cnf VX_SAT_LRAT=f.lrat ./target/release/vxc -O2 benchmarks/sat_solv
 ./target/release/vx-lrat-check f.cnf f.lrat
 ```
 
+`vx-lrat-check` parses and checks the proof with one thread for each CPU core. `-j <threads>` sets
+the number of threads.
+
 The results of 2026-11-29 on an Apple M4 are in
 [results/2026-11-29-m4](results/2026-11-29-m4/README.md).
 [results/2026-12-06-m4-prefetch](results/2026-12-06-m4-prefetch/README.md) times the prefetches
