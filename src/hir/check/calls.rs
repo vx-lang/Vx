@@ -4878,7 +4878,6 @@ impl<'a> TypeChecker<'a> {
                                 );
                             }
                         }
-                        }
                     }
                     // A returned reference keeps the receiver borrowed while it is used.
                     let holds_ref =
