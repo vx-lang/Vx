@@ -14,7 +14,6 @@
 //===----------------------------------------------------------------------===//
 
 use rustc_hash::FxHashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// One step of an LRAT proof.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -169,18 +168,18 @@ impl<'a> Plan<'a> {
         (k < self.formula_len + at && at < self.gone_from[k]).then(|| self.clauses[k])
     }
 
-    /// The error of the first step of `checks` that does not hold. `threads` threads take the
-    /// steps in chunks of `chunk` steps, in order.
+    /// The error of the first step of `checks` that does not hold. The steps go in chunks of
+    /// `chunk` steps, and thread `t` of `threads` threads checks chunks `t`, `t + threads`,
+    /// `t + 2 * threads` and so on. Each thread stops at its first failed step, so the first of
+    /// these failures is the first failed step of the proof.
     fn first_failure(&self, threads: usize, chunk: usize) -> Option<CheckError> {
-        let next_chunk = AtomicUsize::new(0);
-        // The position in `checks` of the first step that failed so far.
-        let first = AtomicUsize::new(usize::MAX);
-        let run = || self.check_chunks(chunk, &next_chunk, &first);
         let failures: Vec<Option<(usize, CheckError)>> = if threads == 1 {
-            vec![run()]
+            vec![self.check_chunks(0, 1, chunk)]
         } else {
             std::thread::scope(|s| {
-                let handles: Vec<_> = (0..threads).map(|_| s.spawn(run)).collect();
+                let handles: Vec<_> = (0..threads)
+                    .map(|t| s.spawn(move || self.check_chunks(t, threads, chunk)))
+                    .collect();
                 handles
                     .into_iter()
                     .map(|h| h.join().expect("a thread of the LRAT check panicked"))
@@ -194,27 +193,26 @@ impl<'a> Plan<'a> {
             .map(|(_, error)| error)
     }
 
-    /// Checks chunks of steps until none is left. Gives the first step of these chunks that
-    /// fails, with its position in `checks`. A chunk after a failed step is not checked.
+    /// Checks the chunks of `chunk` steps number `first`, `first + every`, `first + 2 * every`
+    /// and so on, in order. Gives the first step of them that fails, with its position in
+    /// `checks`.
     fn check_chunks(
         &self,
+        first: usize,
+        every: usize,
         chunk: usize,
-        next_chunk: &AtomicUsize,
-        first: &AtomicUsize,
     ) -> Option<(usize, CheckError)> {
         let mut values = Values::default();
-        loop {
-            let start = next_chunk.fetch_add(1, Ordering::Relaxed) * chunk;
-            if start >= self.checks.len() || start > first.load(Ordering::Relaxed) {
-                return None;
-            }
+        let mut start = first * chunk;
+        while start < self.checks.len() {
             for at in start..(start + chunk).min(self.checks.len()) {
                 if let Err(error) = self.check_step(at, &mut values) {
-                    first.fetch_min(at, Ordering::Relaxed);
                     return Some((at, error));
                 }
             }
+            start += every * chunk;
         }
+        None
     }
 
     /// Checks one step by unit propagation: each literal of its clause is false, each hint but
