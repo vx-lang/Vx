@@ -3034,12 +3034,12 @@ impl<'a> TypeChecker<'a> {
             }
             // Where the last temporary that can move out is, counted in calls.
             let mut probe = TempScan::new(None, marked(i));
-            let mut copy = stmt.clone();
+            let mut copy = copy_for_the_probe(stmt);
             self.drops_scan_stmt(&mut copy, taken, &mut probe);
             let Some(last_temp) = probe.last_temp else {
                 // Only the right side of a `&&` or `||` made a temporary, and its `if` drops it.
                 if probe.short_circuit_rewritten {
-                    *stmt = copy;
+                    take_the_probe(stmt, copy);
                 }
                 continue;
             };
@@ -3626,6 +3626,45 @@ impl<'a> TypeChecker<'a> {
         if let Some(FrameKind::Block { stmt, edits, .. }) = self.borrow.drops.frames.last_mut() {
             edits.before.entry(*stmt).or_default().extend(dropped);
         }
+    }
+}
+
+/// A copy of `stmt` for the probe of `drops_hoist_temporaries`. The probe of an `if` reads and
+/// changes only its condition, so the copy of an `if` statement has no branches. Otherwise each
+/// link of an `else if` chain would copy the rest of the chain.
+fn copy_for_the_probe(stmt: &Statement) -> Statement {
+    match stmt {
+        Statement::ExprStmt(s) => match &s.expr {
+            Expr::If(i) if !i.is_comptime => Statement::ExprStmt(ExprStmtStmt {
+                expr: Expr::If(IfExpr::new(
+                    false,
+                    i.cond.clone(),
+                    Vec::new(),
+                    i.else_block.as_ref().map(|_| Vec::new()),
+                    i.span,
+                )),
+                has_semi: s.has_semi,
+                span: s.span,
+            }),
+            _ => stmt.clone(),
+        },
+        _ => stmt.clone(),
+    }
+}
+
+/// Puts the probe's changes of `copy` into `stmt`: the condition of an `if` statement, or else
+/// the whole statement.
+fn take_the_probe(stmt: &mut Statement, copy: Statement) {
+    match (stmt, copy) {
+        (
+            Statement::ExprStmt(ExprStmtStmt {
+                expr: Expr::If(i), ..
+            }),
+            Statement::ExprStmt(ExprStmtStmt {
+                expr: Expr::If(c), ..
+            }),
+        ) if !i.is_comptime => i.cond = c.cond,
+        (stmt, copy) => *stmt = copy,
     }
 }
 

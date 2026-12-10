@@ -1,0 +1,26 @@
+//===- push_on_a_vec_of_the_largest_length_stops_the_program.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `Vec` counts its elements in an i32, so it holds at most 2147483647 of them. A `push` on a
+// full `Vec` of that length stops the program with a message. A test cannot fill such a `Vec`, so
+// this one calls `vec_push_capacity`, which gives `push` its new capacity.
+//
+// RUN: not vxc %s 2>&1 >/dev/null | FileCheck %s --check-prefix=ERR
+// RUN: not vxc %s 2>/dev/null | FileCheck %s --check-prefix=OUT
+// ERR: panic: Vec: push on a Vec of 2147483647 elements, the largest length that an i32 holds
+// ERR-NOT: after the failure
+// OUT: 2147483647
+// OUT-NOT: after the failure
+import std::vec;
+
+fn main() -> i32 {
+  print(vec_push_capacity(2147483646));
+  println!("");
+  print(vec_push_capacity(2147483647));
+  println!("after the failure");
+  return 0;
+}

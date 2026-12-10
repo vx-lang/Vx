@@ -423,8 +423,8 @@ pub fn const_topology_index(expr: &crate::syntax::Expr) -> Option<i32> {
                 crate::syntax::BinaryOp::BitAnd => Some(l & r),
                 crate::syntax::BinaryOp::BitOr => Some(l | r),
                 crate::syntax::BinaryOp::BitXor => Some(l ^ r),
-                // A count that is negative or at least the operand's width is undefined,
-                // so it is left unfolded rather than folded to something invented.
+                // The program takes a count modulo the operand's width. This fold does not
+                // know that width, so it leaves a negative or large count unknown.
                 crate::syntax::BinaryOp::Shl => {
                     u32::try_from(r).ok().and_then(|s| l.checked_shl(s))
                 }

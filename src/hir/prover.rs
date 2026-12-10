@@ -204,16 +204,19 @@ impl SmtProver {
         };
         let start = std::time::Instant::now();
         let choice = crate::hir::vx_solver::choice();
-        let (script, answer) = match choice {
+        let (script, answer, steps) = match choice {
             Choice::Vx => prove_with_vx(logic, &body)?,
-            Choice::Z3 | Choice::Both => prove_with_z3(&z3_script)?,
+            Choice::Z3 | Choice::Both => {
+                let (script, answer) = prove_with_z3(&z3_script)?;
+                (script, answer, None)
+            }
         };
         let time = start.elapsed();
         // With both solvers, the solver written in Vx answers too, and the answer of z3 stands.
         let mut vx_call = None;
         if choice == Choice::Both {
             let start = std::time::Instant::now();
-            let (vx_script, vx) = ask_vx(logic, &body)?;
+            let (vx_script, vx, vx_steps) = ask_vx(logic, &body)?;
             let vx_time = start.elapsed();
             if let Some(report) = crate::hir::vx_solver::disagreement(
                 "the prover",
@@ -228,10 +231,10 @@ impl SmtProver {
                 Ok(Answer::Unknown) => "unknown",
                 Err(_) => "rejected",
             };
-            vx_call = Some((vx_status, vx_time));
+            vx_call = Some((vx_status, vx_time, vx_steps));
         }
         if let Some(folder) = folder {
-            save_query(folder, &script, status(&answer), time, vx_call);
+            save_query(folder, &script, status(&answer), time, steps, vx_call);
         }
         answer
     }
@@ -357,8 +360,9 @@ impl SmtProver {
 
     /// `lhs << rhs` or `lhs >> rhs` of integers of type `ty`, for a constant `rhs`. `>>` is
     /// arithmetic on a signed type and logical on an unsigned one, so it rounds down, as SMT `div`
-    /// by a positive number does. A shift by a negative count or by the width of the type or more
-    /// has no value.
+    /// by a positive number does. The program takes the count modulo the width of the type. This
+    /// function does not model that: a negative count, or a count of the width or more, gives an
+    /// unknown value.
     fn shift(
         &mut self,
         op: &BinaryOp,
@@ -847,12 +851,12 @@ fn vx_preamble(logic: &str) -> String {
 }
 
 /// Sends the declarations and assertions of `body` to a new session of the solver written in
-/// Vx, and checks its answer (`vx_solver::Session::check`). Returns the query and the answer
-/// after the check, or why the check did not pass.
+/// Vx, and checks its answer (`vx_solver::Session::check`). Returns the query, the answer after
+/// the check or why the check did not pass, and the steps of the search.
 fn ask_vx(
     logic: &str,
     body: &str,
-) -> Result<(String, Result<crate::hir::vx_solver::Answer, String>), String> {
+) -> Result<(String, Result<crate::hir::vx_solver::Answer, String>, u64), String> {
     use crate::hir::vx_solver::Session;
     let mut session =
         Session::open().map_err(|e| crate::hir::solver::prover_vx_missing_message(&e))?;
@@ -864,13 +868,18 @@ fn ask_vx(
         ));
     }
     let script = format!("{preamble}{body}(check-sat)\n");
-    Ok((script, session.check(&preamble, body)))
+    let answer = session.check(&preamble, body);
+    Ok((script, answer, session.steps()))
 }
 
+/// The query that a solver answered, its answer as [`Asked`] has it, and the steps of the solver
+/// written in Vx: `None` for z3.
+type AskedWithSteps = Result<(String, Result<bool, String>, Option<u64>), String>;
+
 /// `ask_vx`, with an answer of `unknown` as an error.
-fn prove_with_vx(logic: &str, body: &str) -> Asked {
+fn prove_with_vx(logic: &str, body: &str) -> AskedWithSteps {
     use crate::hir::vx_solver::Answer;
-    let (script, answer) = ask_vx(logic, body)?;
+    let (script, answer, steps) = ask_vx(logic, body)?;
     let answer = match answer {
         Ok(Answer::Sat(_)) => Ok(true),
         Ok(Answer::Unsat) => Ok(false),
@@ -881,20 +890,23 @@ fn prove_with_vx(logic: &str, body: &str) -> Asked {
         )),
         Err(e) => Err(e),
     };
-    Ok((script, answer))
+    Ok((script, answer, Some(steps)))
 }
 
 /// With `VX_SOLVER_QUERIES=<folder>`, `prove` writes each query to `<folder>/<hash>.smt2`, with
 /// the answer of the solver. It also adds a line to `<folder>/calls.txt` for each call: the hash,
-/// the answer and the microseconds that the solver took. With `VX_SOLVER=both`, the line has the
-/// answer of z3 and its microseconds, and then those of the solver written in Vx. The answer of the
-/// solver written in Vx is `rejected` when it did not pass the check of vxc.
+/// the answer and the microseconds that the solver took, and for the solver written in Vx its
+/// steps. A query that a worker answered before takes 0 steps. With `VX_SOLVER=both`, the line has
+/// the answer of z3 and its microseconds, and then the answer, the microseconds and the steps of
+/// the solver written in Vx. The answer of the solver written in Vx is `rejected` when it did not
+/// pass the check of vxc.
 fn save_query(
     folder: &std::path::Path,
     script: &str,
     status: &str,
     time: std::time::Duration,
-    vx_call: Option<(&str, std::time::Duration)>,
+    steps: Option<u64>,
+    vx_call: Option<(&str, std::time::Duration, u64)>,
 ) {
     let fail = |e: std::io::Error| -> ! {
         panic!(
@@ -913,11 +925,14 @@ fn save_query(
         .unwrap_or_else(|e| fail(e));
     std::fs::rename(&part, folder.join(format!("{hash}.smt2"))).unwrap_or_else(|e| fail(e));
     // One write of one short line to a file opened to append: lines of two workers do not mix.
+    let steps = steps.map(|n| format!(" {n}")).unwrap_or_default();
     let vx = match vx_call {
-        Some((vx_status, vx_time)) => format!(" {vx_status} {}", vx_time.as_micros()),
+        Some((vx_status, vx_time, vx_steps)) => {
+            format!(" {vx_status} {} {vx_steps}", vx_time.as_micros())
+        }
         None => String::new(),
     };
-    let line = format!("{hash} {status} {}{vx}\n", time.as_micros());
+    let line = format!("{hash} {status} {}{steps}{vx}\n", time.as_micros());
     std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -1265,57 +1280,65 @@ pub fn substitute_names(
     names: &std::collections::HashMap<crate::symbol::Symbol, Expr>,
 ) -> Expr {
     let sub = |x: &Expr| Box::new(substitute_names(x, names));
+    // Each expression is built from its new parts. A clone of the expression first would copy
+    // its whole subtree at every level.
     match e {
         Expr::Identifier(id) => names.get(&id.name).cloned().unwrap_or_else(|| e.clone()),
-        Expr::BinaryOp(b) => {
-            let mut b = b.clone();
-            b.lhs = sub(&b.lhs);
-            b.rhs = sub(&b.rhs);
-            Expr::BinaryOp(b)
-        }
-        Expr::RelationalOp(r) => {
-            let mut r = r.clone();
-            r.lhs = sub(&r.lhs);
-            r.rhs = sub(&r.rhs);
-            Expr::RelationalOp(r)
-        }
-        Expr::LogicalOp(l) => {
-            let mut l = l.clone();
-            l.lhs = sub(&l.lhs);
-            l.rhs = sub(&l.rhs);
-            Expr::LogicalOp(l)
-        }
-        Expr::UnaryOp(u) => {
-            let mut u = u.clone();
-            u.expr = sub(&u.expr);
-            Expr::UnaryOp(u)
-        }
-        Expr::MemberAccess(m) => {
-            let mut m = m.clone();
-            m.base = sub(&m.base);
-            Expr::MemberAccess(m)
-        }
-        Expr::IndexAccess(i) => {
-            let mut i = i.clone();
-            i.base = sub(&i.base);
-            i.index = sub(&i.index);
-            Expr::IndexAccess(i)
-        }
-        Expr::AsCast(c) => {
-            let mut c = c.clone();
-            c.expr = sub(&c.expr);
-            Expr::AsCast(c)
-        }
-        Expr::FunctionCall(c) => {
-            let mut c = c.clone();
-            c.args = c.args.iter().map(|a| *sub(a)).collect();
-            Expr::FunctionCall(c)
-        }
-        Expr::Borrow(b) => {
-            let mut b = b.clone();
-            b.expr = sub(&b.expr);
-            Expr::Borrow(b)
-        }
+        Expr::BinaryOp(b) => Expr::BinaryOp(BinaryOpExpr {
+            lhs: sub(&b.lhs),
+            op: b.op.clone(),
+            rhs: sub(&b.rhs),
+            span: b.span,
+            operand_ty: b.operand_ty.clone(),
+        }),
+        Expr::RelationalOp(r) => Expr::RelationalOp(RelationalOpExpr {
+            lhs: sub(&r.lhs),
+            op: r.op.clone(),
+            rhs: sub(&r.rhs),
+            span: r.span,
+            operand_ty: r.operand_ty.clone(),
+        }),
+        Expr::LogicalOp(l) => Expr::LogicalOp(LogicalOpExpr {
+            lhs: sub(&l.lhs),
+            op: l.op.clone(),
+            rhs: sub(&l.rhs),
+            span: l.span,
+        }),
+        Expr::UnaryOp(u) => Expr::UnaryOp(UnaryOpExpr {
+            op: u.op.clone(),
+            expr: sub(&u.expr),
+            span: u.span,
+        }),
+        Expr::MemberAccess(m) => Expr::MemberAccess(MemberAccessExpr {
+            base: sub(&m.base),
+            member: m.member.clone(),
+            struct_ty: m.struct_ty.clone(),
+            span: m.span,
+        }),
+        Expr::IndexAccess(i) => Expr::IndexAccess(IndexAccessExpr {
+            base: sub(&i.base),
+            index: sub(&i.index),
+            span: i.span,
+        }),
+        Expr::AsCast(c) => Expr::AsCast(AsCastExpr {
+            expr: sub(&c.expr),
+            target_ty: c.target_ty.clone(),
+            source_ty: c.source_ty.clone(),
+            span: c.span,
+        }),
+        Expr::FunctionCall(c) => Expr::FunctionCall(FunctionCallExpr {
+            owner_type_args: c.owner_type_args.clone(),
+            name: c.name.clone(),
+            type_args: c.type_args.clone(),
+            args: c.args.iter().map(|a| *sub(a)).collect(),
+            span: c.span,
+            by_the_compiler: c.by_the_compiler,
+        }),
+        Expr::Borrow(b) => Expr::Borrow(BorrowExpr {
+            expr: sub(&b.expr),
+            is_mut: b.is_mut,
+            span: b.span,
+        }),
         _ => e.clone(),
     }
 }
@@ -1807,9 +1830,24 @@ mod tests {
         let query = "(set-logic QF_LIA)\n(declare-const |x| Int)\n(check-sat)\n";
         let other = "(set-logic QF_LIA)\n(check-sat)\n";
         let us = std::time::Duration::from_micros;
-        save_query(&folder, query, "sat", us(7), None);
-        save_query(&folder, query, "sat", us(9), Some(("sat", us(40))));
-        save_query(&folder, other, "unsat", us(5), Some(("rejected", us(3))));
+        save_query(&folder, query, "sat", us(7), None, None);
+        save_query(&folder, query, "sat", us(8), Some(120), None);
+        save_query(
+            &folder,
+            query,
+            "sat",
+            us(9),
+            None,
+            Some(("sat", us(40), 130)),
+        );
+        save_query(
+            &folder,
+            other,
+            "unsat",
+            us(5),
+            None,
+            Some(("rejected", us(3), 0)),
+        );
         let mut names: Vec<String> = std::fs::read_dir(&folder)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -1830,7 +1868,10 @@ mod tests {
         );
         assert_eq!(
             std::fs::read_to_string(folder.join("calls.txt")).unwrap(),
-            format!("{hash} sat 7\n{hash} sat 9 sat 40\n{other_hash} unsat 5 rejected 3\n")
+            format!(
+                "{hash} sat 7\n{hash} sat 8 120\n{hash} sat 9 sat 40 130\n\
+                 {other_hash} unsat 5 rejected 3 0\n"
+            )
         );
         std::fs::remove_dir_all(&folder).unwrap();
     }

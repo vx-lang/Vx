@@ -1,0 +1,66 @@
+// The pass compares the sizes of two tensors only when a size is known only at run time.
+// RUN: vxc %s -x mlir --action emit-mlir -X mlir=--pass-pipeline="builtin.module(vx-check-tensor-sizes)" 2>&1 | FileCheck %s
+//
+// A function with a size check can still be inlined.
+// RUN: vxc %s -x mlir --action emit-mlir -X mlir=--pass-pipeline="builtin.module(vx-check-tensor-sizes,vx-inline)" 2>&1 | FileCheck %s --check-prefix=INLINE
+
+// CHECK-LABEL: func.func @product_into
+// CHECK: vx.check_same_size {{.*}}, "the inner sizes of a matrix product differ"
+// CHECK: vx.check_same_size {{.*}}, "the sizes of two tensors differ"
+// CHECK: vx.check_same_size {{.*}}, "the sizes of two tensors differ"
+// CHECK-NOT: vx.check_same_size
+// CHECK: linalg.matmul
+//
+// The result gets its sizes from the operands, so only the inner sizes need a check.
+// CHECK-LABEL: func.func @product_into_a_new_tensor
+// CHECK: vx.check_same_size {{.*}}, "the inner sizes of a matrix product differ"
+// CHECK-NOT: vx.check_same_size
+// CHECK: linalg.matmul
+//
+// CHECK-LABEL: func.func @sizes_that_are_numbers
+// CHECK-NOT: vx.check_same_size
+// CHECK: linalg.matmul
+//
+// CHECK-LABEL: func.func @caller
+//
+// CHECK-LABEL: vx.kernel @kernel
+// CHECK-NOT: vx.check_same_size
+// CHECK: cf.assert {{.*}}, "the inner sizes of a matrix product differ"
+// CHECK: linalg.matmul
+
+// INLINE-LABEL: func.func @caller
+// INLINE-NOT: call @product_into
+// INLINE: linalg.matmul
+
+module {
+  func.func @product_into(%a: memref<?x?xf32>, %b: memref<?x?xf32>, %c: memref<?x?xf32>) {
+    linalg.matmul ins(%a, %b : memref<?x?xf32>, memref<?x?xf32>) outs(%c : memref<?x?xf32>)
+    return
+  }
+
+  func.func @product_into_a_new_tensor(%a: memref<?x?xf32>, %b: memref<?x?xf32>) -> memref<?x?xf32> {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %m = memref.dim %a, %c0 : memref<?x?xf32>
+    %n = memref.dim %b, %c1 : memref<?x?xf32>
+    %c = memref.alloc(%m, %n) : memref<?x?xf32>
+    linalg.matmul ins(%a, %b : memref<?x?xf32>, memref<?x?xf32>) outs(%c : memref<?x?xf32>)
+    return %c : memref<?x?xf32>
+  }
+
+  func.func @sizes_that_are_numbers(%a: memref<2x3xf32>, %b: memref<3x4xf32>, %c: memref<2x4xf32>) {
+    linalg.matmul ins(%a, %b : memref<2x3xf32>, memref<3x4xf32>) outs(%c : memref<2x4xf32>)
+    return
+  }
+
+  func.func @caller(%a: memref<?x?xf32>, %b: memref<?x?xf32>, %c: memref<?x?xf32>) {
+    call @product_into(%a, %b, %c) : (memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>) -> ()
+    return
+  }
+
+  vx.kernel @kernel(100) : (memref<?x?xf32>, memref<?x?xf32>, memref<?x?xf32>) -> () {
+  ^bb0(%a: memref<?x?xf32>, %b: memref<?x?xf32>, %c: memref<?x?xf32>):
+    linalg.matmul ins(%a, %b : memref<?x?xf32>, memref<?x?xf32>) outs(%c : memref<?x?xf32>)
+    vx.return
+  }
+}

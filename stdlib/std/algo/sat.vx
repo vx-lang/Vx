@@ -52,6 +52,9 @@ impl Copy for Stop {}
 const HEADER : i32 = 4;
 const LEARNT : i32 = 1;
 const DELETED : i32 = 2;
+// A clause of hyper-binary resolution, and whether a conflict used it since the last reduction.
+const HYPER : i32 = 4;
+const USED : i32 = 8;
 // The value of a literal.
 const TRUE : i8 = 1i8;
 const FALSE : i8 = -1i8;
@@ -66,6 +69,11 @@ const MAX_LBD : i32 = 64;
 const SUBSUME_SIZE_LIMIT : i32 = 100;
 const ELIM_OCC_LIMIT : i32 = 100;
 const ELIM_CLAUSE_LIMIT : i32 = 20;
+// The probes: the conflicts before the first round and between two rounds, and the share of the
+// propagations of the search that a round may take, in percent.
+const PROBE_FIRST : i64 = 2000i64;
+const PROBE_INTERVAL : i64 = 5000i64;
+const PROBE_PERCENT : i64 = 10i64;
 
 // Appends the decimal digits of `v` to `out`, after a `-` when `v` is negative.
 fn push_decimal(out : &mut Vec<u8>, v : i64) -> void {
@@ -194,6 +202,20 @@ struct Solver {
   simp_head : i32,
   simp_budget : i64,
   res_lits : Vec<i32>,
+  // Whether the search probes literals between restarts, the conflicts at the next round, the
+  // propagations at the end of the last round, the next variable to probe, for each variable the
+  // number of level-0 values at its last probe in the search, the watches that the checks for
+  // binary clauses read, and the counts.
+  probe_on : bool,
+  next_probe : i64,
+  probed_at : i64,
+  probe_next : i32,
+  probe_fixed : Vec<i32>,
+  probe_reads : i64,
+  num_probes : i64,
+  num_failed_probes : i64,
+  num_hyper_binary : i64,
+  num_forced_both_ways : i64,
 }
 
 impl Solver {
@@ -262,7 +284,17 @@ impl Solver {
       touched_vars : Vec<i32>::new(),
       simp_head : 0,
       simp_budget : 0i64,
-      res_lits : Vec<i32>::new()
+      res_lits : Vec<i32>::new(),
+      probe_on : true,
+      next_probe : 0i64,
+      probed_at : 0i64,
+      probe_next : 0,
+      probe_fixed : Vec<i32>::new(),
+      probe_reads : 0i64,
+      num_probes : 0i64,
+      num_failed_probes : 0i64,
+      num_hyper_binary : 0i64,
+      num_forced_both_ways : 0i64
     };
   }
 
@@ -286,6 +318,7 @@ impl Solver {
     self.eliminated.push(false);
     self.elim_begin.push(0);
     self.elim_end.push(0);
+    self.probe_fixed.push(-1);
     // A list that `reset` emptied stays, with its memory.
     let l = self.values.len() - 2;
     if self.watches.len() <= l {
@@ -619,6 +652,16 @@ impl Solver {
     self.num_elim = 0i64;
     self.num_subsumed = 0i64;
     self.num_strengthened = 0i64;
+    self.probe_on = true;
+    self.next_probe = 0i64;
+    self.probed_at = 0i64;
+    self.probe_next = 0;
+    self.probe_fixed.clear();
+    self.probe_reads = 0i64;
+    self.num_probes = 0i64;
+    self.num_failed_probes = 0i64;
+    self.num_hyper_binary = 0i64;
+    self.num_forced_both_ways = 0i64;
   }
 
   /// The most steps that one `solve` may take before it answers `Unknown`, or -1 for no limit.
@@ -705,6 +748,56 @@ impl Solver {
     return self.num_strengthened;
   }
 
+  /// Whether the search probes literals between restarts. On by default. A probe gives one
+  /// literal the value true and propagates. A conflict gives a unit clause. A literal that a
+  /// longer clause forces gets a binary clause with the probed literal (hyper-binary resolution).
+  /// The search probes only a literal that no binary clause can force. It probes a variable again
+  /// only when the values at level 0 changed since its last probe.
+  pub fn set_probe(self : &mut Solver, enabled : bool) -> void {
+    self.probe_on = enabled;
+  }
+
+  /// The number of literals that the search probed.
+  pub fn num_probes(self : &Solver) -> i64 {
+    return self.num_probes;
+  }
+
+  /// The number of probes that ended in a conflict.
+  pub fn num_failed_probes(self : &Solver) -> i64 {
+    return self.num_failed_probes;
+  }
+
+  /// The number of binary clauses that the probes added by hyper-binary resolution.
+  pub fn num_hyper_binary(self : &Solver) -> i64 {
+    return self.num_hyper_binary;
+  }
+
+  /// The number of literals that both values of a variable forced in the probes.
+  pub fn num_forced_both_ways(self : &Solver) -> i64 {
+    return self.num_forced_both_ways;
+  }
+
+  /// Probes each variable once now, with no limit on the propagations. It probes both values of a
+  /// variable when each forces a literal through a binary clause. A literal that both values
+  /// force gets a unit clause. Call it before a search or between two. `current` gives the values
+  /// that the probes found.
+  pub fn probe_all(self : &mut Solver) -> void {
+    if self.trail_lim.len() != 0 {
+      panic("Solver::probe_all: called during a search. Call it before a search, or after `finish`.");
+    }
+    if !self.ok {
+      return;
+    }
+    let conflict = self.propagate();
+    if conflict != NONE {
+      self.derive_empty(conflict);
+      self.ok = false;
+      return;
+    }
+    self.probe_next = 0;
+    self.probe_round(-1i64, false);
+  }
+
   /// Starts a search that `search` makes in parts. Between the parts, the caller can read the
   /// values with `current` and add clauses with `add_clause_now`.
   pub fn start_search(self : &mut Solver) -> void {
@@ -714,6 +807,8 @@ impl Solver {
     self.restarts = 0;
     self.until_restart = 100i64 * luby(0);
     self.next_reduce = self.conflicts + 2000i64;
+    self.next_probe = self.conflicts + PROBE_FIRST;
+    self.probed_at = self.propagations;
     self.stopped_at = -1i64;
     self.pending = NONE;
   }
@@ -770,6 +865,15 @@ impl Solver {
         self.restarts += 1;
         self.until_restart = 100i64 * luby(self.restarts);
         self.cancel_until(0);
+        if self.probe_on && self.conflicts >= self.next_probe {
+          let budget = (self.propagations - self.probed_at) * PROBE_PERCENT / 100i64;
+          self.probe_round(budget, true);
+          self.probed_at = self.propagations;
+          self.next_probe = self.conflicts + PROBE_INTERVAL;
+          if !self.ok {
+            return Stop::Unsat;
+          }
+        }
         continue;
       }
       let next = self.pick_branch();
@@ -1261,6 +1365,10 @@ impl Solver {
         self.chain.push(c);
       }
       let size = self.arena.get(c);
+      let flags = self.arena.get(c + 1);
+      if (flags & HYPER) != 0 {
+        self.arena.set(c + 1, flags | USED);
+      }
       // The first literal of a reason is the literal that it forced, which is `p`.
       let mut k = 0;
       if p != NONE {
@@ -1358,6 +1466,11 @@ impl Solver {
 
   // Removes the values of each level above `target`.
   fn cancel_until(self : &mut Solver, target : i32) -> void {
+    self.unassign_to(target, true);
+  }
+
+  // As `cancel_until`. With `save_phase` false, each variable keeps its saved value.
+  fn unassign_to(self : &mut Solver, target : i32, save_phase : bool) -> void {
     if self.trail_lim.len() <= target {
       return;
     }
@@ -1370,10 +1483,12 @@ impl Solver {
       self.values.set(negate(l), UNSET);
       self.reason.set(v, NONE);
       // Remember the value, so that the next decision on `v` picks it again.
-      if (l & 1) == 1 {
-        self.phase.set(v, FALSE);
-      } else {
-        self.phase.set(v, TRUE);
+      if save_phase {
+        if (l & 1) == 1 {
+          self.phase.set(v, FALSE);
+        } else {
+          self.phase.set(v, TRUE);
+        }
       }
       if self.heap_index.get(v) < 0 {
         self.heap_insert(v);
@@ -2022,6 +2137,247 @@ impl Solver {
     }
   }
 
+  // Probes literals at level 0, one variable after another from where the last round stopped,
+  // until the round took `budget` steps or each variable had its turn. A step is a propagation or
+  // a watch that the check for binary clauses reads. A budget of -1 has no limit. In the search,
+  // a variable is skipped when the level-0 values did not change since its last probe. On a
+  // contradiction, `ok` becomes false.
+  fn probe_round(self : &mut Solver, budget : i64, in_search : bool) -> void {
+    let stop_at = self.propagations + self.probe_reads + budget;
+    let n = self.num_vars();
+    let mut tried = 0;
+    while tried < n && self.ok && (budget < 0i64 || self.propagations + self.probe_reads < stop_at) {
+      if self.probe_next >= n {
+        self.probe_next = 0;
+      }
+      let v = self.probe_next;
+      self.probe_next += 1;
+      tried += 1;
+      if self.values.get(2 * v) != UNSET || self.eliminated.get(v) {
+        continue;
+      }
+      if in_search {
+        if self.probe_fixed.get(v) == self.trail.len() {
+          continue;
+        }
+        self.probe_fixed.set(v, self.trail.len());
+      }
+      self.probe_var(v, in_search);
+    }
+  }
+
+  // Whether literal `l` is in a binary clause that is not deleted. Each binary clause watches
+  // both of its literals.
+  fn in_binary(self : &mut Solver, l : i32) -> bool {
+    let n = self.watches[l].len();
+    for i in 0..n {
+      self.probe_reads += 1i64;
+      let c = watch_clause(self.watches[l].get(i));
+      if self.arena.get(c) == 2 && !self.is_deleted(c) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Probes each value of variable `v` that forces another literal through a binary clause. A
+  // literal that both values force gets a unit clause. In the search, a value that a binary
+  // clause can force is not probed, because the probe of the literal that forces it finds more.
+  fn probe_var(self : &mut Solver, v : i32, in_search : bool) -> void {
+    let pos = 2 * v;
+    let neg = 2 * v + 1;
+    let probe_pos = self.in_binary(neg);
+    let probe_neg = self.in_binary(pos);
+    if in_search && probe_pos && probe_neg {
+      return;
+    }
+    if !probe_pos {
+      if probe_neg && !self.probe(neg) {
+        self.undo_probe();
+      }
+      return;
+    }
+    if self.probe(pos) {
+      return;
+    }
+    self.stamp += 1i64;
+    let mark = self.stamp;
+    let start = self.trail_lim.get(0);
+    for k in (start + 1)..self.trail.len() {
+      self.lit_stamp.set(self.trail.get(k), mark);
+    }
+    self.undo_probe();
+    if !probe_neg || self.values.get(neg) != UNSET || self.probe(neg) {
+      return;
+    }
+    let mut both = Vec<i32>::new();
+    for k in (start + 1)..self.trail.len() {
+      let d = self.trail.get(k);
+      if self.lit_stamp.get(d) == mark {
+        both.push(d);
+      }
+    }
+    let mut neg_steps = Vec<i32>::new();
+    if self.proof_on {
+      neg_steps = self.probe_steps(neg, &both);
+    }
+    self.undo_probe();
+    if both.len() == 0 {
+      return;
+    }
+    let mut pos_steps = Vec<i32>::new();
+    if self.proof_on {
+      // The probe of `pos` again, for the steps of the proof. The clauses that the probe of `neg`
+      // added hold when `pos` is true, so the probe forces the same literals.
+      self.num_probes += 1i64;
+      self.trail_lim.push(self.trail.len());
+      self.enqueue(pos, NONE, 0);
+      if self.propagate() != NONE {
+        panic("Solver: a second probe of a literal found a conflict. This is a bug in std::algo::sat.");
+      }
+      pos_steps = self.probe_steps(pos, &both);
+      self.undo_probe();
+    }
+    for i in 0..both.len() {
+      let d = both.get(i);
+      if self.values.get(d) == UNSET {
+        let mut id = 0;
+        if self.proof_on {
+          let mut unit = Vec<i32>::new();
+          unit.push(d);
+          let mut hints = Vec<i32>::new();
+          hints.push(pos_steps.get(i));
+          hints.push(neg_steps.get(i));
+          id = self.add_step(&unit, &hints);
+        }
+        self.enqueue(d, NONE, id);
+        self.num_forced_both_ways += 1i64;
+      }
+    }
+    let conflict = self.propagate();
+    if conflict != NONE {
+      self.derive_empty(conflict);
+      self.ok = false;
+    }
+  }
+
+  // Gives literal `a` the value true at level 1, and propagates. On a conflict, it learns a unit
+  // clause, goes back to level 0, propagates the unit, and returns true. Otherwise it stays at
+  // level 1, and each literal that a clause of more than two literals forced gets a binary clause
+  // with the negation of `a`.
+  fn probe(self : &mut Solver, a : i32) -> bool {
+    self.num_probes += 1i64;
+    let start = self.trail.len();
+    self.trail_lim.push(start);
+    self.enqueue(a, NONE, 0);
+    let conflict = self.propagate();
+    if conflict != NONE {
+      self.num_failed_probes += 1i64;
+      self.uncount_theory(start);
+      self.learn(conflict);
+      let again = self.propagate();
+      if again != NONE {
+        self.derive_empty(again);
+        self.ok = false;
+      }
+      return true;
+    }
+    let end = self.trail.len();
+    for k in (start + 1)..end {
+      let d = self.trail.get(k);
+      if self.arena.get(self.reason.get(var_of(d))) > 2 {
+        self.add_hyper_binary(a, d);
+      }
+    }
+    return false;
+  }
+
+  // Adds the binary clause of `d` and the negation of `a`, where the probe of `a` forced `d`.
+  fn add_hyper_binary(self : &mut Solver, a : i32, d : i32) -> void {
+    let mut lits = Vec<i32>::new();
+    lits.push(d);
+    lits.push(negate(a));
+    let mut id = 0;
+    if self.proof_on {
+      let hints = self.probe_hints(d);
+      id = self.add_step(&lits, &hints);
+    }
+    let c = self.alloc(&lits, true, 2, id);
+    self.arena.set(c + 1, LEARNT | HYPER);
+    self.attach(c);
+    self.num_hyper_binary += 1i64;
+  }
+
+  // During the probe of `a`: a proof step for the clause of `d` and the negation of `a`, for each
+  // literal `d` of `lits`. Returns their ids.
+  fn probe_steps(self : &mut Solver, a : i32, lits : &Vec<i32>) -> Vec<i32> {
+    let mut ids = Vec<i32>::new();
+    for i in 0..lits.len() {
+      let d = lits.get(i);
+      let mut clause = Vec<i32>::new();
+      clause.push(d);
+      clause.push(negate(a));
+      let hints = self.probe_hints(d);
+      ids.push(self.add_step(&clause, &hints));
+    }
+    return ids;
+  }
+
+  // During a probe: the hints of the clause of `d` and the negation of the probed literal. They
+  // are the unit clauses of the level-0 literals, then the reasons that lead from the probed
+  // literal to `d`, in the order of the trail.
+  fn probe_hints(self : &mut Solver, d : i32) -> Vec<i32> {
+    let start = self.trail_lim.get(0);
+    let mut cone = Vec<i32>::new();
+    self.seen.set(var_of(d), true);
+    let mut k = self.trail_pos.get(var_of(d));
+    while k > start {
+      let v = var_of(self.trail.get(k));
+      if self.seen.get(v) {
+        self.seen.set(v, false);
+        let r = self.reason.get(v);
+        cone.push(r);
+        let size = self.arena.get(r);
+        for j in 0..size {
+          let w = var_of(self.arena.get(r + HEADER + j));
+          if w != v && self.level.get(w) > 0 {
+            self.seen.set(w, true);
+          }
+        }
+      }
+      k -= 1;
+    }
+    self.seen.set(var_of(self.trail.get(start)), false);
+    let mut hints = Vec<i32>::new();
+    self.stamp += 1i64;
+    let mark = self.stamp;
+    for i in 0..cone.len() {
+      self.add_unit_hints(cone.get(i), &mut hints, mark);
+    }
+    let mut i = cone.len() - 1;
+    while i >= 0 {
+      hints.push(self.arena.get(cone.get(i) + 3));
+      i -= 1;
+    }
+    return hints;
+  }
+
+  // Goes back to level 0 after a probe. The variables keep their saved values, and the values of
+  // the probe do not count for `watch_value`.
+  fn undo_probe(self : &mut Solver) -> void {
+    self.uncount_theory(self.trail_lim.get(0));
+    self.unassign_to(0, false);
+  }
+
+  // Takes the variables of `watch_value` on the trail from place `start` off the count.
+  fn uncount_theory(self : &mut Solver, start : i32) -> void {
+    for k in start..self.trail.len() {
+      if self.theory.get(var_of(self.trail.get(k))) {
+        self.theory_values -= 1i64;
+      }
+    }
+  }
+
   // Whether clause `c` is deleted.
   fn is_deleted(self : &Solver, c : i32) -> bool {
     return (self.arena.get(c + 1) & DELETED) != 0;
@@ -2043,7 +2399,8 @@ impl Solver {
   }
 
   // Deletes about half of the learned clauses: those with the highest LBD. A clause with an LBD
-  // of KEEP_LBD or less stays, and so does each reason.
+  // of KEEP_LBD or less stays, and so does each reason. A clause of hyper-binary resolution stays
+  // only when a conflict used it since the last reduction.
   fn reduce_db(self : &mut Solver) -> void {
     self.reductions += 1i64;
     let mut counts = Vec<i32>::new();
@@ -2070,11 +2427,15 @@ impl Solver {
     let mut kept = Vec<i32>::new();
     for i in 0..self.learnts.len() {
       let c = self.learnts.get(i);
-      if self.capped_lbd(c) >= threshold && !self.locked(c) {
-        let flags = self.arena.get(c + 1) | DELETED;
-        self.arena.set(c + 1, flags);
+      let flags = self.arena.get(c + 1);
+      let unused = (flags & (HYPER | USED)) == HYPER;
+      if (unused || self.capped_lbd(c) >= threshold) && !self.locked(c) {
+        self.arena.set(c + 1, flags | DELETED);
         self.wasted += HEADER + self.arena.get(c);
       } else {
+        if (flags & USED) != 0 {
+          self.arena.set(c + 1, flags - USED);
+        }
         kept.push(c);
       }
     }

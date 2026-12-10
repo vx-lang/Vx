@@ -1,0 +1,163 @@
+//===- a_field_write_through_a_reference_keeps_the_vec_borrowed.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc --emit-mlir %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// Writing a vector reference into a struct field through a `&mut` reference must keep the
+// vector borrowed until the underlying holder stops being read.
+
+import std::vec;
+
+struct Holder {
+  r : &i64,
+}
+
+// Writing `hr.r = v.get_ref(0)` borrows `v` for `h`, so `v.push` inside the loop is refused
+// while `h.r` is read after the loop.
+fn _write_through_a_local(v : &mut Vec<i64>) -> void {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let hr = &mut h;
+  hr.r = v.get_ref(0);
+  for k in 0..100 {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+  }
+  let _saved = h.r;
+}
+
+// When `dest` can point to `left` or `right`, writing `dest.r` keeps `v` borrowed on both
+// paths because each branch reads its holder after `v.push`.
+fn _write_to_either_holder(v : &mut Vec<i64>, choose_left : bool) -> void {
+  let zero = 0i64;
+  let mut left = Holder {
+    r : &zero
+  };
+  let mut right = Holder {
+    r : &zero
+  };
+  let mut dest = &mut left;
+  if !choose_left {
+    dest = &mut right;
+  }
+  let saved = v.get_ref(0);
+  dest.r = saved;
+  if choose_left {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    let _saved = left.r;
+  } else {
+    // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:7: Cannot borrow 'v' as mutable
+    v.push(6i64);
+    let _saved = right.r;
+  }
+}
+
+// Copying `source.r` into `(*dest).r` through a reborrow `&mut *hr` keeps `v` borrowed for `h`.
+fn _copy_a_field_through_a_reborrow(v : &mut Vec<i64>) -> void {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let source = Holder {
+    r : v.get_ref(0)
+  };
+  let hr = &mut h;
+  let dest = &mut *hr;
+  (*dest).r = source.r;
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  let _saved = h.r;
+}
+
+// Writing `dest.r` through a reborrow of caller parameter `h` keeps `v` borrowed for the rest
+// of the function.
+fn _write_to_the_callers_holder(h : &mut Holder, v : &mut Vec<i64>) -> void {
+  let dest = &mut *h;
+  dest.r = v.get_ref(0);
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+}
+
+// Storing a reference returned by an `if` branch into `dest.r` keeps `v` borrowed for `h`.
+fn _write_a_reference_chosen_in_a_branch(v : &mut Vec<i64>, fallback : &i64, choose_first : bool) -> void {
+  let zero = 0i64;
+  let mut h = Holder {
+    r : &zero
+  };
+  let dest = &mut h;
+  dest.r = if choose_first {
+    let first = v.get_ref(0);
+    first
+  } else {
+    fallback
+  };
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  let _saved = h.r;
+}
+
+struct Entry {
+  r : &i64,
+  len : i32,
+}
+
+struct Table {
+  entry : Entry,
+}
+
+// Storing a nested struct literal containing `v.get_ref(0)` into `dest.entry` keeps `v`
+// borrowed while `table.entry.r` is read.
+fn _write_an_entry(v : &mut Vec<i64>) -> void {
+  let zero = 0i64;
+  let mut table = Table {
+    entry : Entry {
+      r : &zero, len : 0
+    }
+  };
+  let dest = &mut table;
+  dest.entry = Entry {
+    r : v.get_ref(0), len : v.len()
+  };
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  let _saved = table.entry.r;
+}
+
+fn _same_reference(value : &i64) -> &i64 {
+  return value;
+}
+
+// Passing `source.r` through a reference-returning helper into `dest.r` must record the borrow
+// on `second` even when `first` already holds a borrow of `v`.
+fn _both_holders_can_borrow_the_same_vec(v : &mut Vec<i64>, choose_second : bool) -> void {
+  let zero = 0i64;
+  let mut first = Holder {
+    r : v.get_ref(0)
+  };
+  let mut second = Holder {
+    r : &zero
+  };
+  let mut dest = &mut first;
+  if choose_second {
+    dest = &mut second;
+  }
+  let source = Holder {
+    r : v.get_ref(0)
+  };
+  dest.r = _same_reference(source.r);
+  // CHECK: Error[E4003] at {{.*}}.vx:[[@LINE+1]]:5: Cannot borrow 'v' as mutable
+  v.push(6i64);
+  let _saved = second.r;
+}
+
+// CHECK: 8 error(s) emitted
+fn main() -> i32 {
+  return 0;
+}

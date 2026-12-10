@@ -260,6 +260,8 @@ code, which is what used to happen:
 - An integer result outside its type has no compile-time value, so a block whose value depends
   on it is an error (E3033). At run time the program wraps the result and does not stop, so a
   block whose value does not depend on it still folds.
+- A shift takes its count modulo the bit width, as the program does at run time. So
+  `1u8 << 9u8` folds to 2.
 - The evaluator runs at most 1,000,000 loop iterations in a block, in all, and at most 256
   nested calls. More is an error (E8005, E8004).
 

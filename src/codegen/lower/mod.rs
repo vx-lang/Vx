@@ -791,6 +791,39 @@ pub(crate) fn cast_float_to_integer<'c>(
     op("arith.select", &[nan, zero, ends], to_ty)
 }
 
+/// The amount `n` of a shift of an `elem` value, modulo the width of `elem`, as Rust's release
+/// builds do. LLVM gives poison for an amount at or past the width. Each integer width is a
+/// power of two, so an `and` with `width - 1` is the remainder, also for a negative amount.
+pub(crate) fn shift_amount_modulo_width<'c>(
+    gen: &MeliorGenerator<'c>,
+    block: &melior::ir::BlockRef<'c, 'c>,
+    elem: &syntax::ElementType,
+    n: melior::ir::Value<'c, 'c>,
+) -> Result<melior::ir::Value<'c, 'c>, LowerError> {
+    let width = elem.int_bits().expect("a shift of an integer");
+    assert!(
+        width.is_power_of_two(),
+        "a shift of `{elem}`: the amount needs `arith.remui` by {width}, not an `and`"
+    );
+    let ty = n.r#type();
+    let mask = block.append_operation(
+        OperationBuilder::new("arith.constant", gen.loc())
+            .add_results(&[ty])
+            .add_attributes(&[(
+                Identifier::new(gen.context, "value"),
+                IntegerAttribute::new(ty, i64::from(width - 1)).into(),
+            )])
+            .build()?,
+    );
+    let amount = block.append_operation(
+        OperationBuilder::new("arith.andi", gen.loc())
+            .add_operands(&[n, mask.result(0)?.into()])
+            .add_results(&[ty])
+            .build()?,
+    );
+    Ok(amount.result(0)?.into())
+}
+
 /// `a op b` on `usize`, for the operators that can leave its range: `+`, `-`, `*` and `<<`.
 /// The operands are checked first and a failed check traps through `cf.assert`; the operation
 /// itself then never wraps and carries `overflow<nsw, nuw>`. Checking the result instead would

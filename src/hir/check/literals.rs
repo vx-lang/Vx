@@ -121,6 +121,14 @@ impl<'a> TypeChecker<'a> {
                                         let expr_ty = self
                                             .closure_literal_as_value(expr, &expected_ty)
                                             .unwrap_or(expr_ty);
+                                        if self.current_assignment_target.collects_borrows() {
+                                            let holder = self.current_assignment_target.borrower();
+                                            self.hold_borrows_of_stored_value_to(
+                                                holder.as_deref(),
+                                                expr,
+                                                &expr_ty,
+                                            );
+                                        }
                                         if Self::is_located_tensor_payload(&expected_ty) {
                                             if !self.speculating {
                                                 self.errors.error_with_code(
@@ -932,14 +940,18 @@ impl<'a> TypeChecker<'a> {
                             .closure_literal_as_value(f_expr, expected_type)
                             .unwrap_or(f_type);
                         self.check_view_stored(&format!("the field `{f_name}`"), f_expr, &f_type);
-                        if let (Expr::Identifier(id), Some(holder)) =
-                            (&*f_expr, self.current_assignment_target.clone())
-                        {
-                            self.copy_borrows_tracked(id.name.as_ref(), &holder, self.scopes.len());
-                            self.reborrow_mut_variable(id.name.as_ref(), &holder);
-                        }
-                        if let Some(holder) = self.current_assignment_target.clone() {
-                            self.hold_borrows_of_a_field_read(&holder, f_expr, expected_type);
+                        if self.current_assignment_target.collects_borrows() {
+                            let holder = self.current_assignment_target.borrower();
+                            let stored_ty = if f_type == Type::Unknown {
+                                expected_type
+                            } else {
+                                &f_type
+                            };
+                            self.hold_borrows_of_stored_value_to(
+                                holder.as_deref(),
+                                f_expr,
+                                stored_ty,
+                            );
                         }
                         if f_type != Type::Unknown
                             && !self.is_assignable(expected_type, &f_type)

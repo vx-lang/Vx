@@ -16,9 +16,11 @@
 use super::super::*;
 use super::old_values::{OldValues, Place};
 use super::raw::expr_mentions;
+use crate::hir::check::else_if_uses;
 use crate::hir::check_state::{
-    ComptimeCheck, ComptimeCheckProblem, ComptimeCheckProblemKind, ComptimeEvalFlow,
+    ComptimeCheck, ComptimeCheckProblem, ComptimeCheckProblemKind, ComptimeEvalFlow, Fact,
 };
+use crate::hir::fact_list::FactList;
 use crate::hir::prover::substitute_names;
 use crate::symbol::Symbol;
 use crate::syntax::expr::visit_expr;
@@ -56,11 +58,33 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn consteval_snapshot(&self) -> HashMap<crate::symbol::Symbol, Value> {
         let mut env = HashMap::new();
         for scope in &self.consteval.env {
-            for (k, v) in scope {
+            for (k, v) in scope.iter() {
                 env.insert(k.clone(), v.clone());
             }
         }
         env
+    }
+
+    /// The constant values that `expr` reads. An expression of names, numbers and operators reads
+    /// only the values of its names, so it gets only those, and the check of each statement does
+    /// not copy every value. Any other expression gets every value.
+    pub(crate) fn consteval_values_for(
+        &self,
+        expr: &Expr,
+    ) -> HashMap<crate::symbol::Symbol, Value> {
+        if !calls_nothing(expr) {
+            return self.consteval_snapshot();
+        }
+        let mut values = HashMap::new();
+        visit_expr(expr, &mut |e| {
+            if let Expr::Identifier(id) = e {
+                let innermost = self.consteval.env.iter().rev();
+                if let Some(value) = innermost.filter_map(|scope| scope.get(&id.name)).next() {
+                    values.insert(id.name.clone(), value.clone());
+                }
+            }
+        });
+        values
     }
 
     /// Run a `comptime` block and answer the constant it produced, if it has one.
@@ -504,6 +528,61 @@ impl<'a> TypeChecker<'a> {
         None
     }
 
+    /// Reports a `match` that can end, when its value is used and no arm gives a value: the code
+    /// that uses the `match` would read a value that nothing wrote. Such a `match` ends when no
+    /// arm takes the value (E3020). An arm also ends when a `match` in it has no arm for the value
+    /// (E3028), and `arm_that_can_end` is the first such arm.
+    fn refuse_a_used_match_that_can_end(
+        &mut self,
+        arms: &[crate::syntax::MatchArm],
+        matched: &Type,
+        span: &Span,
+        arm_that_can_end: Option<Span>,
+    ) {
+        // The `match` takes the type that a `return` gives. In a `void` function, and in a closure
+        // before its first `return`, that is no value, so nothing reads one. A `let` in a function
+        // that never returns does read one, and `is_void_ty` is true for `!` too.
+        let read = self.current_return_type.as_ref().is_some_and(|ty| {
+            *ty != Type::Unknown
+                && (!crate::syntax::is_void_ty(ty) || crate::syntax::is_never_ty(ty))
+        });
+        if self.speculating || !read {
+            return;
+        }
+        if !crate::syntax::arms_cover_every_value(arms) {
+            self.errors.error_with_code(
+                crate::diagnostic::DiagnosticCode::E3020,
+                format!(
+                    "this `match` has no arm for some values of type `{matched}`, so it can \
+                     end with no value. Add a `_` arm."
+                ),
+                Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
+            );
+        }
+        if let Some(arm) = arm_that_can_end {
+            // An arm that the compiler wrote has no place in the source.
+            let at = if arm == Span::default() { *span } else { arm };
+            self.errors.error_with_code(
+                crate::diagnostic::DiagnosticCode::E3028,
+                "the last `match` in this arm has no `_` arm, so the arm can end with no value \
+                 and no `return`. The `match` that this arm belongs to must give a value. Add the `_` \
+                 arm, or a `return` at the end of this arm."
+                    .to_string(),
+                Some(crate::diagnostic::SourceSpan::from_ast_span(&at)),
+            );
+        }
+    }
+
+    /// Whether `stmts`, the body of a `match` arm, can end only because a `match` in its last
+    /// statement has no arm for some values. Any other arm that can end is not reported: it can
+    /// end in a way that this check does not see, such as a call to a method that never returns.
+    fn ends_only_past_a_match_with_no_default_arm(&self, stmts: &[Statement]) -> bool {
+        stmts.last().is_some_and(|last| {
+            self.no_path_reaches_the_end(std::slice::from_ref(last), true)
+                && !self.no_path_reaches_the_end(stmts, false)
+        })
+    }
+
     /// Ends the scope of a branch whose value is the last expression of `block`. A variable of the
     /// branch that the value names gives its borrows to the variable that takes the value, as in
     /// `let s = if c { let q = v.get_ref(0); q } else { .. }`. So its borrows stay after the scope,
@@ -564,8 +643,11 @@ impl<'a> TypeChecker<'a> {
 
     /// Whether no path reaches the end of `stmts`. This is `branch_ends_early`, but it also looks
     /// for a `break` or a `continue` in each `if`, `match` and `unsafe` block, and it knows
-    /// `while true`.
-    fn no_path_reaches_the_end(&self, stmts: &[Statement]) -> bool {
+    /// `while true`. With `every_value_has_an_arm`, each `match` counts as if one of its arms ran
+    /// for every value.
+    fn no_path_reaches_the_end(&self, stmts: &[Statement], every_value_has_an_arm: bool) -> bool {
+        let ends =
+            |block: &[Statement]| self.no_path_reaches_the_end(block, every_value_has_an_arm);
         stmts.iter().any(|s| match s {
             Statement::ExprStmt(ExprStmtStmt {
                 expr:
@@ -575,20 +657,22 @@ impl<'a> TypeChecker<'a> {
                         ..
                     }),
                 ..
-            }) => {
-                self.no_path_reaches_the_end(then_block) && self.no_path_reaches_the_end(else_block)
-            }
+            }) => ends(then_block) && ends(else_block),
             Statement::ExprStmt(ExprStmtStmt {
                 expr: Expr::Match(m),
                 ..
             }) => {
-                !can_match_no_arm(&m.arms)
-                    && m.arms.iter().all(|a| self.no_path_reaches_the_end(&a.body))
+                let covered = if every_value_has_an_arm {
+                    !m.arms.is_empty()
+                } else {
+                    crate::syntax::arms_cover_every_value(&m.arms)
+                };
+                covered && m.arms.iter().all(|arm| ends(&arm.body))
             }
             Statement::ExprStmt(ExprStmtStmt {
                 expr: Expr::UnsafeBlock(u),
                 ..
-            }) => self.no_path_reaches_the_end(&u.stmts),
+            }) => ends(&u.stmts),
             // The parser writes `while true { .. }` as `loop { if true { .. } else { break } }`.
             Statement::Loop(l) => match l.body.as_slice() {
                 [Statement::ExprStmt(ExprStmtStmt {
@@ -612,8 +696,8 @@ impl<'a> TypeChecker<'a> {
     /// The values known after paths join: a value stays known only when every path leaves it
     /// the same. Each path is the checker's scopes of known values at the join.
     fn join_known_values(
-        paths: Vec<Vec<HashMap<crate::symbol::Symbol, Value>>>,
-    ) -> Vec<HashMap<crate::symbol::Symbol, Value>> {
+        paths: Vec<Vec<crate::hir::scope_values::ScopeValues>>,
+    ) -> Vec<crate::hir::scope_values::ScopeValues> {
         let mut paths = paths.into_iter();
         let mut joined = paths.next().unwrap_or_default();
         for path in paths {
@@ -623,7 +707,7 @@ impl<'a> TypeChecker<'a> {
                 "paths join at the same scope depth"
             );
             for (scope, other) in joined.iter_mut().zip(&path) {
-                scope.retain(|name, value| other.get(name) == Some(value));
+                scope.keep_the_values_of_both(other);
             }
         }
         joined
@@ -632,20 +716,10 @@ impl<'a> TypeChecker<'a> {
     /// The value of an `if` condition when the checker knows it. A condition that calls a
     /// function is not evaluated: the call could run a whole function body while checking.
     fn known_condition(&self, cond: &Expr) -> Option<bool> {
-        fn calls_nothing(expr: &Expr) -> bool {
-            match expr {
-                Expr::Identifier(_) | Expr::Number(_) => true,
-                Expr::BinaryOp(op) => calls_nothing(&op.lhs) && calls_nothing(&op.rhs),
-                Expr::RelationalOp(op) => calls_nothing(&op.lhs) && calls_nothing(&op.rhs),
-                Expr::LogicalOp(op) => calls_nothing(&op.lhs) && calls_nothing(&op.rhs),
-                Expr::UnaryOp(op) => calls_nothing(&op.expr),
-                _ => false,
-            }
-        }
         if !calls_nothing(cond) {
             return None;
         }
-        match self.eval_expr(cond, &self.consteval_snapshot()) {
+        match self.eval_expr(cond, &self.consteval_values_for(cond)) {
             Some(Value::Bool(b)) => Some(b),
             _ => None,
         }
@@ -667,10 +741,6 @@ impl<'a> TypeChecker<'a> {
         ty
     }
 
-    fn is_concrete_scalar(ty: &Type) -> bool {
-        matches!(ty, Type::Scalar(e) if !matches!(e, ElementType::Generic(_)))
-    }
-
     fn has_borrowing_temporary_drop(&mut self, expr: &Expr) -> bool {
         let mut made = Vec::new();
         crate::syntax::visit_expr(expr, &mut |e| match e {
@@ -684,27 +754,6 @@ impl<'a> TypeChecker<'a> {
             self.drop_reads_a_reference(t)
                 || self.holds_a_tensor(t, &mut std::collections::HashSet::new(), 0)
         })
-    }
-
-    fn end_borrows_of_a_tested_value(
-        &mut self,
-        tested: &Expr,
-        ty: &Type,
-        before: &HashMap<crate::symbol::Symbol, Vec<crate::hir::env::BorrowRecord>>,
-        log_mark: &[usize],
-    ) {
-        if !Self::is_concrete_scalar(ty) || self.has_borrowing_temporary_drop(tested) {
-            return;
-        }
-        if let Some(target) = self.current_assignment_target.clone() {
-            if !self
-                .lookup(&target)
-                .is_some_and(|(t, _)| self.type_can_hold_reference(t))
-            {
-                self.forget_new_borrows_of_tracked(&target, before, log_mark);
-            }
-        }
-        self.end_unheld_borrows_since(before);
     }
 
     fn holds_a_tensor(
@@ -734,7 +783,23 @@ impl<'a> TypeChecker<'a> {
     }
 
     pub(crate) fn check_if_expr(&mut self, expr: &mut Expr, consume: bool) -> Type {
+        // A later link of an `else if` chain forgets its kept names before its check changes it.
+        // The first `if` of a chain keeps the names of the later links (see `else_if_uses`).
+        let Expr::If(i) = &*expr else {
+            panic!("Expected If, got {:?}", expr);
+        };
+        let chain = (!else_if_uses::forget_link(i))
+            .then(|| else_if_uses::keep_the_names_of_later_links(i, Self::extract_uses_expr));
+        let ty = self.check_one_if(expr, consume);
+        if let Some(chain) = chain {
+            else_if_uses::forget(&chain);
+        }
+        ty
+    }
+
+    fn check_one_if(&mut self, expr: &mut Expr, consume: bool) -> Type {
         let unused = std::mem::replace(&mut self.value_unused, false);
+        let overwritten = self.borrow.overwritten_on_branch.take();
         let if_expr = match expr {
             Expr::If(e) => e,
             _ => panic!("Expected IndexAccess, got {:?}", expr),
@@ -748,7 +813,7 @@ impl<'a> TypeChecker<'a> {
         }
         // The condition is a `bool`: its borrows end before a branch runs, and the variable of
         // `let x = if ...` does not hold them.
-        let target = self.current_assignment_target.take();
+        let target = std::mem::take(&mut self.current_assignment_target);
         let borrows_before_cond = self.borrow.snapshot();
         let cond_ty =
             self.check_head_of_branches(branch_uses, |c| c.check_expr_type(&mut if_expr.cond));
@@ -766,6 +831,7 @@ impl<'a> TypeChecker<'a> {
             if let Some(Value::Bool(b)) = self.eval_expr(&if_expr.cond, &tmp_env) {
                 taken = Some(b);
                 if b {
+                    else_if_uses::forget_the_links_after(if_expr);
                     if_expr.else_block = None;
                 } else {
                     if_expr.then_block.clear();
@@ -794,7 +860,7 @@ impl<'a> TypeChecker<'a> {
         let cond_fact = (!if_expr.is_comptime && crate::hir::prover::is_modelled(&if_expr.cond))
             .then(|| (*if_expr.cond).clone());
         if let Some(c) = &cond_fact {
-            self.consteval.constraints.push(c.clone());
+            self.consteval.add_fact(c.clone());
         }
         // Each branch starts from the values known before the `if`, and the paths join after it.
         let taken = taken.or_else(|| self.known_condition(&if_expr.cond));
@@ -816,6 +882,13 @@ impl<'a> TypeChecker<'a> {
         let literal_cond = bool_literal(&if_expr.cond).map(|c| c.as_ref() == "true");
         let mut then_ty = Type::Struct("void".into(), None);
         if !self.speculating && !if_expr.then_block.is_empty() {
+            if let Some(name) = overwritten
+                .as_ref()
+                .filter(|n| !Self::branch_reads_or_exits(&if_expr.then_block, n))
+            {
+                self.borrow.end_reassigned_borrows(name, false);
+                self.record_loop_kill_holder(name);
+            }
             self.value_unused = unused;
             let uncertain = (taken != Some(true)) as u32;
             self.consteval.uncertain_branch_depth += uncertain;
@@ -827,7 +900,7 @@ impl<'a> TypeChecker<'a> {
             self.consteval.uncertain_branch_depth -= uncertain;
         }
         self.pop_branch_scope(&if_expr.then_block);
-        let then_ends = self.no_path_reaches_the_end(&if_expr.then_block);
+        let then_ends = self.no_path_reaches_the_end(&if_expr.then_block, false);
         self.record_loop_branch_next(then_ends);
         if named {
             self.pointer_branches.pop();
@@ -838,9 +911,7 @@ impl<'a> TypeChecker<'a> {
         let then_prefix = std::mem::replace(&mut self.consteval.constraints, start.facts.clone());
         let pointers_then = std::mem::replace(&mut self.pointer_facts, pointers_before);
         if let Some(c) = &cond_fact {
-            self.consteval
-                .constraints
-                .push(crate::hir::prover::negate(c));
+            self.consteval.add_fact(crate::hir::prover::negate(c));
         }
         let marks_after_then = self.branch_end(&if_expr.then_block);
         let values_after_then = std::mem::replace(&mut self.consteval.env, values_before);
@@ -854,6 +925,13 @@ impl<'a> TypeChecker<'a> {
                 self.pointer_branches.extend(else_name);
                 self.push_releasing_scope();
                 if !self.speculating {
+                    if let Some(name) = overwritten
+                        .as_ref()
+                        .filter(|n| !Self::branch_reads_or_exits(else_b, n))
+                    {
+                        self.borrow.end_reassigned_borrows(name, false);
+                        self.record_loop_kill_holder(name);
+                    }
                     self.value_unused = unused;
                     let uncertain = (taken != Some(false)) as u32;
                     self.consteval.uncertain_branch_depth += uncertain;
@@ -949,7 +1027,7 @@ impl<'a> TypeChecker<'a> {
         let else_ends = if_expr
             .else_block
             .as_ref()
-            .is_some_and(|b| self.no_path_reaches_the_end(b));
+            .is_some_and(|b| self.no_path_reaches_the_end(b, false));
         let values_after_else = std::mem::take(&mut self.consteval.env);
         self.consteval.env = match (taken, then_ends, else_ends) {
             (Some(true), _, _) | (None, false, true) => values_after_then,
@@ -979,7 +1057,7 @@ impl<'a> TypeChecker<'a> {
             .filter(|(_, ends_early)| !ends_early)
             .map(|(end, _)| end)
             .collect();
-        self.consteval.constraints = facts_after_branches(start, reaching, &self.old_values);
+        self.consteval.constraints = facts_after_branches(start, reaching, &mut self.old_values);
         let joined = match (marks_after_then, marks_after_else) {
             (Some(a), Some(b)) => Self::union_moved(a, b),
             (Some(a), None) | (None, Some(a)) => a,
@@ -990,10 +1068,10 @@ impl<'a> TypeChecker<'a> {
         // A branch that ends in `return`, `break` or `continue` leaves no borrow for the code
         // after the `if`. The loop keeps what a `break` or a `continue` holds.
         match (then_ends, else_ends) {
-            (false, false) => self.borrow.add_back(then_borrows),
+            (false, false) => self.borrow.add_back_branch(then_borrows),
             (false, true) => {
                 self.borrow.restore(HashMap::new());
-                self.borrow.add_back(then_borrows);
+                self.borrow.add_back_branch(then_borrows);
             }
             (true, false) => {}
             // Neither branch reaches the code after the `if`, so neither adds a borrow after it.
@@ -1375,6 +1453,18 @@ impl<'a> TypeChecker<'a> {
         while let Type::Borrow { inner, .. } = matched {
             matched = inner;
         }
+        // A number has no variants. So this arm is not a case that the coverage check counts.
+        if let Type::Scalar(_) = matched {
+            self.errors.error_with_code(
+                crate::diagnostic::DiagnosticCode::E3051,
+                format!(
+                    "this pattern is a variant of `{pattern_enum}`, but the value matched has \
+                     the type `{expr_ty}`"
+                ),
+                at,
+            );
+            return;
+        }
         let matched_enum = match matched {
             Type::Enum(n, _) | Type::Struct(n, _) => base(n),
             Type::GenericInstance(inner, _) => match &**inner {
@@ -1432,62 +1522,75 @@ impl<'a> TypeChecker<'a> {
         );
     }
 
-    /// A name of `pattern`, in a `match` on `scrutinee`, can be a reference that `scrutinee`
-    /// holds or makes. So each such name holds those borrows, as after `let x = scrutinee`.
-    fn hold_what_the_matched_reference_holds(&mut self, pattern: &Pattern, scrutinee: &Expr) {
+    fn branch_reads_or_exits(stmts: &[Statement], var: &str) -> bool {
+        let mut uses = std::collections::HashSet::new();
+        Self::extract_uses_block(stmts, None, &mut uses);
+        if uses.contains(var) {
+            return true;
+        }
+        fn has_loop_exit(stmts: &[Statement]) -> bool {
+            for stmt in stmts {
+                match stmt {
+                    Statement::Break(_) | Statement::Continue(_) => return true,
+                    Statement::ForLoop(l) if has_loop_exit(&l.body) => return true,
+                    Statement::Loop(l) if has_loop_exit(&l.body) => return true,
+                    _ => {}
+                }
+            }
+            let mut found = false;
+            crate::syntax::visit_exprs(stmts, &mut |e| match e {
+                Expr::If(i) => {
+                    found |= has_loop_exit(&i.then_block)
+                        || i.else_block.as_deref().is_some_and(has_loop_exit);
+                }
+                Expr::Match(m) => {
+                    found |= m.arms.iter().any(|a| has_loop_exit(&a.body));
+                }
+                Expr::UnsafeBlock(u) => found |= has_loop_exit(&u.stmts),
+                Expr::TaskBlock(t) => found |= has_loop_exit(&t.stmts),
+                _ => {}
+            });
+            found
+        }
+        has_loop_exit(stmts)
+    }
+
+    /// The names of `pattern`, in a `match` on the reference `scrutinee`, are references into
+    /// the same value. So each one holds what `scrutinee` holds, as after `let x = scrutinee`.
+    fn hold_what_the_matched_reference_holds(
+        &mut self,
+        pattern: &Pattern,
+        scrutinee: &Expr,
+        scrutinee_borrows: &[(crate::symbol::Symbol, crate::hir::env::BorrowRecord)],
+    ) {
         if self.speculating {
             return;
         }
         let mut bound = Vec::new();
         pattern_names(pattern, &mut bound);
+        let depth = self.scopes.len();
         let provenance = self.ref_provenance_of(scrutinee);
         let store_target = self.store_target_of(scrutinee);
+        let root = Self::place_root_through(scrutinee).map(|(r, _)| r);
         for name in bound {
-            if !self
-                .lookup(name.as_ref())
-                .is_some_and(|(t, _)| self.type_can_hold_reference(t))
-            {
-                continue;
+            if let Some(from) = &root {
+                self.copy_borrows_through_tracked(from.as_ref(), name.as_ref(), depth);
+                self.reborrow_mut_variable(from.as_ref(), name.as_ref());
             }
-            if let Expr::Identifier(from) = scrutinee {
-                self.copy_borrows_tracked(from.name.as_ref(), name.as_ref(), self.scopes.len());
-                self.reborrow_mut_variable(from.name.as_ref(), name.as_ref());
-            } else {
-                let depth = self.scopes.len();
-                let mut made = Vec::new();
-                crate::syntax::visit_expr_pruned(scrutinee, &mut |e| {
-                    if self.gives_a_value_with_no_reference(e) {
-                        return false;
-                    }
-                    if let Expr::Borrow(b) = e {
-                        made.push(((*b.expr).clone(), b.is_mut));
-                    }
-                    true
-                });
-                let mut vars = Vec::new();
-                self.collect_passed_on_vars(scrutinee, &mut vars);
-                for (place, is_mut) in made {
-                    let Some((base, path)) = Self::extract_base_and_path(&place) else {
-                        continue;
-                    };
-                    if self.is_reference_variable(&base.as_str().into()) {
-                        continue;
-                    }
+            for (base, record) in scrutinee_borrows {
+                // `&r.f` with `r` a reference points where `r` points, which the copy above gives.
+                let through_a_reference =
+                    !record.path.is_empty() && self.is_reference_variable(base);
+                if base != &name && !through_a_reference {
                     self.borrow.record(
-                        &base,
+                        base,
                         crate::hir::env::BorrowRecord {
-                            carried_from: None,
-                            is_mut,
-                            scope_depth: depth,
                             borrower_name: Some(name.to_string()),
-                            path,
+                            scope_depth: depth,
+                            carried_from: None,
+                            ..record.clone()
                         },
                     );
-                }
-                for var in vars {
-                    if var != name.as_ref() {
-                        self.copy_borrows_tracked(&var, name.as_ref(), depth);
-                    }
                 }
             }
             match provenance {
@@ -1498,6 +1601,60 @@ impl<'a> TypeChecker<'a> {
                 Some(t) => self.borrow.store_targets.insert(name.clone(), t),
                 None => self.borrow.store_targets.remove(name.as_ref()),
             };
+        }
+    }
+
+    fn hold_what_the_matched_value_holds(
+        &mut self,
+        pattern: &Pattern,
+        scrutinee: &Expr,
+        scrutinee_borrows: &[(crate::symbol::Symbol, crate::hir::env::BorrowRecord)],
+    ) {
+        if self.speculating {
+            return;
+        }
+        let mut bound = Vec::new();
+        pattern_names(pattern, &mut bound);
+        let depth = self.scopes.len();
+        let mut sources = Self::value_variables(scrutinee);
+        if let Some((root, _)) = Self::place_root_through(scrutinee) {
+            if !sources.contains(&root) {
+                sources.push(root);
+            }
+        }
+        for name in bound {
+            let Some(ty) = self.lookup(name.as_ref()).map(|(t, _)| t.clone()) else {
+                continue;
+            };
+            if !self.type_can_hold_reference(&ty)
+                && !self.holds_a_tensor(&ty, &mut std::collections::HashSet::new(), 0)
+            {
+                continue;
+            }
+            for from in &sources {
+                if from != &name {
+                    self.copy_borrows_through_tracked(from.as_ref(), name.as_ref(), depth);
+                    if matches!(ty, Type::Borrow { is_mut: true, .. }) {
+                        self.reborrow_mut_variable(from.as_ref(), name.as_ref());
+                    }
+                }
+            }
+            for (base, record) in scrutinee_borrows {
+                // `&r.f` with `r` a reference points where `r` points, which the copy above gives.
+                let through_a_reference =
+                    !record.path.is_empty() && self.is_reference_variable(base);
+                if base != &name && !through_a_reference {
+                    self.borrow.record(
+                        base,
+                        crate::hir::env::BorrowRecord {
+                            borrower_name: Some(name.to_string()),
+                            scope_depth: depth,
+                            carried_from: None,
+                            ..record.clone()
+                        },
+                    );
+                }
+            }
         }
     }
 
@@ -1723,6 +1880,7 @@ impl<'a> TypeChecker<'a> {
                 // Matching a variable, or what a reference points at, reads it: only an arm
                 // that binds a value which has to move moves it (below). Any other scrutinee
                 // is a value the match takes.
+                let overwritten = self.borrow.overwritten_on_branch.take();
                 let place = matches!(**match_expr, Expr::Identifier(_) | Expr::Dereference(_));
                 let mut arm_uses = std::collections::HashSet::new();
                 for arm in arms.iter() {
@@ -1735,8 +1893,11 @@ impl<'a> TypeChecker<'a> {
                     }
                     arm_uses.extend(uses);
                 }
-                let borrows_before_head = self.borrow.snapshot();
-                let log_mark = self.loop_log_mark();
+                let target = std::mem::replace(
+                    &mut self.current_assignment_target,
+                    crate::hir::env::AssignmentTarget::Scrutinee(self.scopes.len()),
+                );
+                let borrows_before_scrutinee = self.borrow.snapshot();
                 let expr_ty = self.check_head_of_branches(arm_uses, |c| {
                     if place {
                         c.check_expr_type_flag(match_expr, false)
@@ -1745,12 +1906,19 @@ impl<'a> TypeChecker<'a> {
                     }
                 });
                 self.check_frame_escape_of_branch_head(match_expr);
-                self.end_borrows_of_a_tested_value(
-                    match_expr,
-                    &expr_ty,
-                    &borrows_before_head,
-                    &log_mark,
-                );
+                let scrutinee_borrows: Vec<_> = if self.speculating {
+                    Vec::new()
+                } else {
+                    self.borrow
+                        .added_copies_since(&borrows_before_scrutinee)
+                        .into_iter()
+                        .filter(|(_, r)| r.borrower_name.is_none())
+                        .collect()
+                };
+                if !self.speculating && !self.has_borrowing_temporary_drop(match_expr) {
+                    self.end_unheld_borrows_since(&borrows_before_scrutinee);
+                }
+                self.current_assignment_target = target;
                 // A `match` on a reference moves nothing. Its names are parts of a value that
                 // someone else owns, and so are the names of a `match` on one of them.
                 self.warn_wait_again_after_cancel(&expr_ty, arms);
@@ -1803,6 +1971,8 @@ impl<'a> TypeChecker<'a> {
                 let matched_number = (integer && crate::hir::prover::is_modelled(match_expr))
                     .then(|| (**match_expr).clone());
                 let mut literals_above: Vec<Expr> = Vec::new();
+                // The first arm that can end because a `match` in it has no arm for some values.
+                let mut arm_that_can_end: Option<Span> = None;
                 // The arms that can end with no value and no `return`.
                 let mut arms_that_can_end: Vec<Span> = Vec::new();
                 let uncertain = (arms.len() > 1) as u32;
@@ -1823,7 +1993,7 @@ impl<'a> TypeChecker<'a> {
                         self.record_loop_branch_next(prev_arm_ended_early);
                         let prev = self.borrow.next_branch(&borrows_before);
                         if !prev_arm_ended_early {
-                            arm_borrows.extend(prev);
+                            arm_borrows.push(prev);
                         }
                     }
                     match &arm.pattern {
@@ -1858,7 +2028,11 @@ impl<'a> TypeChecker<'a> {
                     self.bind_pattern_variables(&arm.pattern, &expr_ty);
                     let mut takes_value = !place;
                     if *binds_references {
-                        self.hold_what_the_matched_reference_holds(&arm.pattern, match_expr);
+                        self.hold_what_the_matched_reference_holds(
+                            &arm.pattern,
+                            match_expr,
+                            &scrutinee_borrows,
+                        );
                         takes_value = false;
                     } else if behind_ref {
                         self.mark_bound_behind_ref(&arm.pattern);
@@ -1880,8 +2054,21 @@ impl<'a> TypeChecker<'a> {
                         // (E4008), and through a raw pointer the value stays with its owner.
                         takes_value = matches!(**match_expr, Expr::Identifier(_));
                     }
-                    if !*binds_references && self.type_can_hold_reference(&expr_ty) {
-                        self.hold_what_the_matched_reference_holds(&arm.pattern, match_expr);
+                    if !*binds_references {
+                        self.hold_what_the_matched_value_holds(
+                            &arm.pattern,
+                            match_expr,
+                            &scrutinee_borrows,
+                        );
+                    }
+                    if !self.speculating {
+                        if let Some(name) = overwritten
+                            .as_ref()
+                            .filter(|n| !Self::branch_reads_or_exits(&arm.body, n))
+                        {
+                            self.borrow.end_reassigned_borrows(name, false);
+                            self.record_loop_kill_holder(name);
+                        }
                     }
                     if takes_value && !self.speculating {
                         if self.drops_rewriting() {
@@ -1896,7 +2083,7 @@ impl<'a> TypeChecker<'a> {
                     }
                     if let Some(value) = &matched_number {
                         let facts = facts_of_a_pattern(value, &literals_above, &arm.pattern);
-                        self.consteval.constraints.extend(facts);
+                        self.consteval.add_facts(facts);
                     }
                     if let Pattern::Literal(lit) = &arm.pattern {
                         literals_above.push((**lit).clone());
@@ -1904,7 +2091,7 @@ impl<'a> TypeChecker<'a> {
 
                     // The check keeps one branch of an `if comptime` and empties the other one,
                     // so this looks at the arm before the check too.
-                    let ends_before_check = self.no_path_reaches_the_end(&arm.body);
+                    let ends_before_check = self.no_path_reaches_the_end(&arm.body, true);
                     let errors_before_arm = self.errors.error_count();
                     let (arm_ty, never_statement) = if !self.speculating {
                         self.value_unused = unused;
@@ -1915,17 +2102,23 @@ impl<'a> TypeChecker<'a> {
                     } else {
                         (Type::Struct("void".into(), None), false)
                     };
-                    // An arm with an error of its own gets no second error for its end.
+                    // An arm that has an error of its own gets no second error for its end.
+                    if arm_that_can_end.is_none()
+                        && self.errors.error_count() == errors_before_arm
+                        && self.ends_only_past_a_match_with_no_default_arm(&arm.body)
+                    {
+                        arm_that_can_end = Some(arm.span);
+                    }
                     if !ends_before_check
                         && !never_statement
                         && self.errors.error_count() == errors_before_arm
-                        && !self.no_path_reaches_the_end(&arm.body)
+                        && !self.no_path_reaches_the_end(&arm.body, true)
                     {
                         arms_that_can_end.push(arm.span);
                     }
                     self.pop_branch_scope(&arm.body);
                     self.pointer_branches.pop();
-                    prev_arm_ended_early = self.no_path_reaches_the_end(&arm.body);
+                    prev_arm_ended_early = self.no_path_reaches_the_end(&arm.body, false);
                     every_arm_ends &= prev_arm_ended_early;
                     if !prev_arm_ended_early {
                         values_after_arms.push(self.consteval.env.clone());
@@ -1989,13 +2182,15 @@ impl<'a> TypeChecker<'a> {
                     self.record_loop_branch_end(prev_arm_ended_early);
                     let last = self.borrow.next_branch(&borrows_before);
                     if !prev_arm_ended_early {
-                        arm_borrows.extend(last);
+                        arm_borrows.push(last);
                     }
                     if an_arm_always_runs {
                         self.borrow.restore(HashMap::new());
                     }
                 }
-                self.borrow.add_back(arm_borrows);
+                for arm in arm_borrows {
+                    self.borrow.add_back_branch(arm);
+                }
                 // With no `_` arm, the value may match no arm at all.
                 if !has_wildcard || values_after_arms.is_empty() {
                     values_after_arms.push(values_before);
@@ -2010,14 +2205,15 @@ impl<'a> TypeChecker<'a> {
                 if !has_wildcard {
                     ends_after.push(BranchEnd {
                         before: start.facts.clone(),
-                        learned: Vec::new(),
+                        learned: FactList::default(),
                     });
                 }
-                if every_arm_ends {
+                // A value that matches no arm reaches the code after the `match`.
+                if every_arm_ends && crate::syntax::arms_cover_every_value(arms) {
                     ends_after.clear();
                 }
                 self.consteval.constraints =
-                    facts_after_branches(start, ends_after, &self.old_values);
+                    facts_after_branches(start, ends_after, &mut self.old_values);
 
                 // Coverage. An enum or a `bool` can be enumerated, so a missing case is a fact
                 // about the match wherever it sits: the uncovered value falls through, and if
@@ -2058,6 +2254,17 @@ impl<'a> TypeChecker<'a> {
                             }
                         }
                     }
+                }
+                // No arm gives a value, but the value of the `match` is used, as in
+                // `return match ..`. The parser also writes that for a `match` at the end of
+                // a function.
+                if !unused && match_ty.is_none() {
+                    self.refuse_a_used_match_that_can_end(
+                        arms,
+                        &expr_ty,
+                        match_span,
+                        arm_that_can_end,
+                    );
                 }
 
                 // When no arm yields a value the match sits in diverging/statement
@@ -2159,10 +2366,11 @@ impl<'a> TypeChecker<'a> {
                 // A `let` with a type makes the closure a value of that type, which copies.
                 let typed = self.expected_type.is_some();
                 // The `let` whose value this closure is. A `let` in the body changes the field.
-                let in_let = self
-                    .let_closure
-                    .take()
-                    .zip(self.current_assignment_target.clone());
+                let in_let = self.let_closure.take().zip(
+                    self.current_assignment_target
+                        .borrower()
+                        .map(|n| n.to_string()),
+                );
                 // The variable that holds the closure. A closure in another place, such as a
                 // call argument, holds its borrows until the end of its statement.
                 let holder = in_let.as_ref().map(|(_, closure)| closure.clone());
@@ -2552,16 +2760,16 @@ impl<'a> TypeChecker<'a> {
 }
 
 struct BranchStart {
-    facts: Vec<Expr>,
+    facts: FactList,
     old_value_count: usize,
 }
 
 /// What the prover knows where a branch reaches the code after the branches.
 struct BranchEnd {
     /// The facts from before the branches, as the branch changed them.
-    before: Vec<Expr>,
+    before: FactList,
     /// The facts that the branch learned, such as its condition.
-    learned: Vec<Expr>,
+    learned: FactList,
 }
 
 struct BranchOldValues<'a> {
@@ -2579,12 +2787,12 @@ struct UnifiedFact {
 fn facts_after_branches(
     start: BranchStart,
     mut reaching: Vec<BranchEnd>,
-    old_values: &OldValues,
-) -> Vec<Expr> {
+    old_values: &mut OldValues,
+) -> FactList {
     match reaching.len() {
         0 => {
             let mut facts = start.facts;
-            facts.push(crate::hir::prover::unreachable_fact());
+            facts.push(Fact::new(crate::hir::prover::unreachable_fact()));
             facts
         }
         1 => {
@@ -2616,25 +2824,26 @@ fn unify_branch_old_values<'a>(
     ends: &mut [BranchEnd],
     old_values: &'a OldValues,
 ) -> BranchOldValues<'a> {
+    let changed: Vec<Vec<usize>> = (ends.iter())
+        .map(|end| end.before.changed_from(&start.facts))
+        .collect();
     let mut firsts = Vec::with_capacity(ends.len());
-    for end in ends.iter() {
+    for (end, changed) in ends.iter().zip(&changed) {
         let mut first = HashMap::new();
-        for (fact, before) in end.before.iter().zip(&start.facts) {
-            if fact != before {
-                visit_new_old_values(fact, start, old_values, |place, name| {
-                    if let Some(previous) = first.insert(place, name.clone()) {
-                        assert_eq!(
-                            previous, *name,
-                            "a branch gives the old value of a place one name"
-                        );
-                    }
-                });
-            }
+        for &k in changed {
+            visit_new_old_values(&end.before[k], start, old_values, |place, name| {
+                if let Some(previous) = first.insert(place, name.clone()) {
+                    assert_eq!(
+                        previous, *name,
+                        "a branch gives the old value of a place one name"
+                    );
+                }
+            });
         }
         firsts.push(first);
     }
     let names = prefer_last_branch_name(&firsts);
-    for (end, first) in ends.iter_mut().zip(&firsts) {
+    for ((end, first), changed) in ends.iter_mut().zip(&firsts).zip(&changed) {
         let mut renames = HashMap::new();
         for (place, old_name) in first {
             let name = &names[place];
@@ -2651,14 +2860,16 @@ fn unify_branch_old_values<'a>(
             continue;
         }
         let mentions_renamed = |fact: &Expr| renames.keys().any(|name| expr_mentions(fact, name));
-        for (fact, before) in end.before.iter_mut().zip(&start.facts) {
-            if fact != before && mentions_renamed(fact) {
-                *fact = substitute_names(fact, &renames);
+        for &k in changed {
+            if mentions_renamed(&end.before[k]) {
+                let renamed = Fact::new(substitute_names(&end.before[k], &renames));
+                end.before.set(k, renamed);
             }
         }
-        for fact in &mut end.learned {
-            if mentions_renamed(fact) {
-                *fact = substitute_names(fact, &renames);
+        for k in 0..end.learned.len() {
+            if mentions_renamed(&end.learned[k]) {
+                let renamed = Fact::new(substitute_names(&end.learned[k], &renames));
+                end.learned.set(k, renamed);
             }
         }
     }
@@ -2677,7 +2888,7 @@ impl BranchOldValues<'_> {
         ends: &[BranchEnd],
         no_fact: &Expr,
     ) -> Option<UnifiedFact> {
-        if ends.iter().any(|end| end.before[slot] == *no_fact) {
+        if ends.iter().any(|end| *end.before[slot] == *no_fact) {
             return None;
         }
         let mut places = Vec::new();
@@ -2740,35 +2951,46 @@ impl BranchOldValues<'_> {
 ///   that version at the top level and the original in other branches. A fact changed in several
 ///   branches moves into each branch's disjunct.
 /// - Facts learned inside each branch combine into one `or` fact ("one branch or another").
+/// - In that fact, a place that a branch gave a new value has a new name `$join_N`, and one more
+///   fact says `place == $join_N`. A later assignment to the place renames only this short fact.
+///   Without it, the assignment renamed the whole "one branch or another" fact, which is as long as
+///   an `else if` chain, and each branch of a later chain kept a renamed copy.
 fn join_facts_of_branches(
     start: &BranchStart,
     mut ends: Vec<BranchEnd>,
-    old_values: &OldValues,
-) -> Vec<Expr> {
+    old_values: &mut OldValues,
+) -> FactList {
     assert!(
         ends.iter().all(|e| e.before.len() == start.facts.len()),
         "a branch keeps the facts before it"
     );
-    let unified = unify_branch_old_values(start, &mut ends, old_values);
+    let unified = unify_branch_old_values(start, &mut ends, &*old_values);
 
     let no_fact = crate::hir::check::raw::no_fact();
-    let moved = ident(&Symbol::from(""));
-    let mut joined = Vec::with_capacity(start.facts.len());
-    let mut either: Vec<Vec<Expr>> = vec![Vec::new(); ends.len()];
+    let ended = Fact::new(no_fact.clone());
+    // A fact that no branch changed stays as it was, so the join visits only the changed facts.
+    let mut changed: Vec<usize> = (ends.iter())
+        .flat_map(|end| end.before.changed_from(&start.facts))
+        .collect();
+    changed.sort_unstable();
+    changed.dedup();
+    let mut joined = start.facts.clone();
+    let mut either: Vec<Vec<Fact>> = vec![Vec::new(); ends.len()];
     let mut kept: Vec<Vec<Place>> = vec![Vec::new(); ends.len()];
     let is_worth_keeping = |fact: &Expr| *fact != no_fact && is_a_condition(fact);
-    let keep = |facts: &mut Vec<Expr>, fact: &Expr| {
+    let keep = |facts: &mut Vec<Fact>, fact: &Fact| {
         if is_worth_keeping(fact) {
             facts.push(fact.clone());
         }
     };
-    for (k, fact) in start.facts.iter().enumerate() {
+    for k in changed {
+        let fact = &start.facts[k];
         if ends[1..].iter().all(|e| e.before[k] == ends[0].before[k]) {
-            joined.push(std::mem::replace(&mut ends[0].before[k], moved.clone()));
+            joined.set(k, ends[0].before[k].clone());
             continue;
         }
         if let Some(u) = unified.unify_prior_fact(k, &ends, &no_fact) {
-            joined.push(u.fact);
+            joined.set(k, Fact::new(u.fact));
             for (branch_kept, places) in kept.iter_mut().zip(u.kept_by_branch) {
                 for p in places {
                     if !branch_kept.contains(&p) {
@@ -2778,12 +3000,12 @@ fn join_facts_of_branches(
             }
             continue;
         }
-        let changed: Vec<usize> = (0..ends.len())
+        let changed_by: Vec<usize> = (0..ends.len())
             .filter(|&j| ends[j].before[k] != *fact)
             .collect();
-        match changed[..] {
+        match changed_by[..] {
             [one] => {
-                joined.push(ends[one].before[k].clone());
+                joined.set(k, ends[one].before[k].clone());
                 for (j, facts) in either.iter_mut().enumerate() {
                     if j != one {
                         keep(facts, fact);
@@ -2791,7 +3013,7 @@ fn join_facts_of_branches(
                 }
             }
             _ => {
-                joined.push(no_fact.clone());
+                joined.set(k, ended.clone());
                 for (j, facts) in either.iter_mut().enumerate() {
                     keep(facts, &ends[j].before[k]);
                 }
@@ -2811,24 +3033,103 @@ fn join_facts_of_branches(
     for (facts, places) in either.iter_mut().zip(kept) {
         for p in places {
             let name = &unified.names[&p];
-            facts.push(Expr::RelationalOp(RelationalOpExpr {
-                lhs: Box::new(old_values.place_of(name).clone()),
-                op: RelationalOp::Eq,
-                rhs: Box::new(ident(name)),
-                span: Span::default(),
-                operand_ty: None,
-            }));
+            let place = old_values.place_of(name).clone();
+            facts.push(Fact::new(equal(place, ident(name))));
         }
     }
+    // The places that a branch gave a new value, by the name of their value before the branches.
+    let mut changed_places: Vec<(Place, Symbol)> = unified.names.into_iter().collect();
+    changed_places.sort_by(|(_, a), (_, b)| a.cmp(b));
     // A branch that knows nothing new makes "one branch or another" say nothing.
     if either.iter().all(|facts| !facts.is_empty()) {
-        let all = |facts: Vec<Expr>| join_with(facts, LogicalOp::And);
-        joined.push(join_with(
+        let mut links = Vec::new();
+        for (place, before) in changed_places {
+            let root = place.root.as_ref();
+            if !either.iter().flatten().any(|fact| fact.mentions(root)) {
+                continue;
+            }
+            let place_expr = old_values.place_of(&before).clone();
+            // A branch that ends with an inner join of the place, as the `else` of an `else if`
+            // does, has the fact `place == $join_N`. The other branches do not name `$join_N`, so
+            // it can name the value after these branches too. Then a whole chain has one name.
+            let inner = (either.iter().enumerate().rev()).find_map(|(j, facts)| {
+                let at = facts.iter().position(|fact| {
+                    is_a_link(fact, &place, |name| {
+                        old_values.is_new_join_name(name, start.old_value_count)
+                    })
+                })?;
+                Some((j, at))
+            });
+            let after = match inner {
+                Some((j, at)) => {
+                    let Expr::RelationalOp(link) = &*either[j][at] else {
+                        unreachable!("a link is `place == $join_N`")
+                    };
+                    let after = (*link.rhs).clone();
+                    if either[j].len() > 1 {
+                        either[j].remove(at);
+                    }
+                    after
+                }
+                None => {
+                    let ty = old_values
+                        .type_of(&before)
+                        .expect("an old value has a type")
+                        .clone();
+                    old_values.new_join_name(&ty, &place_expr)
+                }
+            };
+            for fact in either.iter_mut().flatten() {
+                if fact.mentions(root) {
+                    *fact = Fact::new(place.replace_in(fact, &after));
+                }
+            }
+            links.push(Fact::new(equal(place_expr, after)));
+        }
+        let all = |facts: Vec<Fact>| {
+            join_with(
+                facts.into_iter().map(Fact::into_expr).collect(),
+                LogicalOp::And,
+            )
+        };
+        joined.push(Fact::new(join_with(
             either.into_iter().map(all).collect(),
             LogicalOp::Or,
-        ));
+        )));
+        joined.extend(links);
     }
     joined
+}
+
+/// Whether `fact` is `place == name` for a name for which `is_join` is true.
+fn is_a_link(fact: &Expr, place: &Place, is_join: impl Fn(&str) -> bool) -> bool {
+    matches!(fact, Expr::RelationalOp(r) if r.op == RelationalOp::Eq
+        && Place::of(&r.lhs).as_ref() == Some(place)
+        && matches!(&*r.rhs, Expr::Identifier(id) if is_join(id.name.as_ref())))
+}
+
+/// `lhs == rhs`.
+fn equal(lhs: Expr, rhs: Expr) -> Expr {
+    Expr::RelationalOp(RelationalOpExpr {
+        lhs: Box::new(lhs),
+        op: RelationalOp::Eq,
+        rhs: Box::new(rhs),
+        span: Span::default(),
+        operand_ty: None,
+    })
+}
+
+/// Whether `expr` is only names, numbers and operators. It calls no function, and its value
+/// depends only on the values of its names.
+fn calls_nothing(expr: &Expr) -> bool {
+    match expr {
+        Expr::Identifier(_) | Expr::Number(_) => true,
+        Expr::BinaryOp(op) => calls_nothing(&op.lhs) && calls_nothing(&op.rhs),
+        Expr::RelationalOp(op) => calls_nothing(&op.lhs) && calls_nothing(&op.rhs),
+        Expr::LogicalOp(op) => calls_nothing(&op.lhs) && calls_nothing(&op.rhs),
+        Expr::UnaryOp(op) => calls_nothing(&op.expr),
+        _ => false,
+    }
 }
 
 fn ident(name: &Symbol) -> Expr {
@@ -2860,14 +3161,6 @@ fn is_a_condition(e: &Expr) -> bool {
         Expr::UnaryOp(u) if matches!(u.op, UnaryOp::Not) => is_a_condition(&u.expr),
         _ => false,
     }
-}
-
-/// Whether a value can match no arm of `arms`, so that the code after the `match` runs with no
-/// arm before it. This is so when each arm is a number or a string. The checker refuses a `match`
-/// on a `bool` or an enum that does not cover each case (E3020).
-fn can_match_no_arm(arms: &[crate::syntax::MatchArm]) -> bool {
-    arms.iter()
-        .all(|arm| matches!(&arm.pattern, Pattern::Literal(lit) if bool_literal(lit).is_none()))
 }
 
 /// `true` or `false`, when the literal of a pattern is one of them.
@@ -3033,6 +3326,14 @@ fn is_struct_like(ty: &Type) -> bool {
 mod tests {
     use super::*;
 
+    fn fact_list<const N: usize>(facts: [Expr; N]) -> FactList {
+        facts.into_iter().map(Fact::new).collect()
+    }
+
+    fn exprs(facts: &FactList) -> Vec<Expr> {
+        facts.iter().map(|fact| (**fact).clone()).collect()
+    }
+
     fn less_than(value: Expr, k: &str) -> Expr {
         let k = NumberExpr::new(k.into(), None, Span::default());
         Expr::RelationalOp(RelationalOpExpr::new(
@@ -3062,25 +3363,29 @@ mod tests {
         let else_number: *const Expr = right_side(&else_fact);
         let branches = vec![
             BranchEnd {
-                before: Vec::new(),
-                learned: vec![then_fact],
+                before: FactList::default(),
+                learned: fact_list([then_fact]),
             },
             BranchEnd {
-                before: Vec::new(),
-                learned: vec![else_fact],
+                before: FactList::default(),
+                learned: fact_list([else_fact]),
             },
         ];
         let start = BranchStart {
-            facts: Vec::new(),
+            facts: FactList::default(),
             old_value_count: 0,
         };
-        let joined = join_facts_of_branches(&start, branches, &OldValues::default());
+        let joined = join_facts_of_branches(&start, branches, &mut OldValues::default());
         let expected = join_with(
             vec![less_than(t.clone(), "1"), less_than(t, "2")],
             LogicalOp::Or,
         );
-        assert_eq!(joined, [expected], "the join gives `t < 1 || t < 2`");
-        let Expr::LogicalOp(or) = &joined[0] else {
+        assert_eq!(
+            exprs(&joined),
+            [expected],
+            "the join gives `t < 1 || t < 2`"
+        );
+        let Expr::LogicalOp(or) = &*joined[0] else {
             unreachable!("the joined fact is `t < 1 || t < 2`")
         };
         assert!(
@@ -3090,24 +3395,51 @@ mod tests {
         );
     }
 
+    /// Each branch starts from a copy of the facts before the `if`. The copy shares each fact, and
+    /// the join keeps a fact that no branch changed without a copy of it. A deep copy at each `if`
+    /// made the check of a long function slow.
+    #[test]
+    fn join_shares_the_facts_that_no_branch_changed() {
+        let t = ident(&"t".into());
+        let start = BranchStart {
+            facts: fact_list([less_than(t.clone(), "20"), less_than(t.clone(), "30")]),
+            old_value_count: 0,
+        };
+        let branches = ["1", "2"].map(|bound| BranchEnd {
+            before: start.facts.clone(),
+            learned: fact_list([less_than(t.clone(), bound)]),
+        });
+
+        let joined = join_facts_of_branches(&start, Vec::from(branches), &mut OldValues::default());
+
+        assert_eq!(joined.len(), 3, "the two facts and `t < 1 || t < 2`");
+        for (after, before) in joined.iter().zip(&start.facts) {
+            assert!(
+                std::ptr::eq::<Expr>(&**after, &**before),
+                "the join copied the fact {:?}",
+                **before
+            );
+        }
+    }
+
     #[test]
     fn join_gives_one_name_to_an_old_value_that_both_branches_name() {
         let t = ident(&"t".into());
         let start = BranchStart {
-            facts: vec![less_than(t.clone(), "20")],
+            facts: fact_list([less_than(t.clone(), "20")]),
             old_value_count: 0,
         };
         let mut old_values = OldValues::default();
         let first = old_values.new_name(&ElementType::I32, &t);
         let last = old_values.new_name(&ElementType::I32, &t);
         let branches = [first, last.clone()].map(|name| BranchEnd {
-            before: vec![less_than(name, "20")],
-            learned: Vec::new(),
+            before: fact_list([less_than(name, "20")]),
+            learned: FactList::default(),
         });
 
-        let joined = join_facts_of_branches(&start, Vec::from(branches), &old_values);
+        let joined = join_facts_of_branches(&start, Vec::from(branches), &mut old_values);
 
-        assert_eq!(joined, [less_than(last, "20")]);
+        assert_eq!(exprs(&joined), [less_than(last, "20")]);
     }
 
     #[test]
@@ -3118,10 +3450,10 @@ mod tests {
             Span::default(),
         ));
         let start = BranchStart {
-            facts: vec![
+            facts: fact_list([
                 less_than(field.clone(), "20"),
                 less_than(field.clone(), "10"),
-            ],
+            ]),
             old_value_count: 0,
         };
         let mut old_values = OldValues::default();
@@ -3129,29 +3461,29 @@ mod tests {
         let learned = less_than(field.clone(), "2");
         let branches = vec![
             BranchEnd {
-                before: vec![less_than(old.clone(), "20"), less_than(old.clone(), "10")],
-                learned: vec![learned.clone()],
+                before: fact_list([less_than(old.clone(), "20"), less_than(old.clone(), "10")]),
+                learned: fact_list([learned.clone()]),
             },
             BranchEnd {
                 before: start.facts.clone(),
-                learned: Vec::new(),
+                learned: FactList::default(),
             },
         ];
-        let kept = Expr::RelationalOp(RelationalOpExpr::new(
-            Box::new(field),
-            RelationalOp::Eq,
-            Box::new(old.clone()),
-            Span::default(),
-        ));
 
-        let joined = join_facts_of_branches(&start, branches, &old_values);
+        let joined = join_facts_of_branches(&start, branches, &mut old_values);
 
+        // "One branch or another" names the value of the field after the branches `$join_1`, and
+        // the last fact says that the field has this value.
+        let after = ident(&"$join_1".into());
+        let learned = less_than(after.clone(), "2");
+        let kept = equal(after.clone(), old.clone());
         assert_eq!(
-            joined,
+            exprs(&joined),
             [
                 less_than(old.clone(), "20"),
                 less_than(old, "10"),
                 join_with(vec![learned, kept], LogicalOp::Or),
+                equal(field, after),
             ]
         );
     }
@@ -3159,38 +3491,42 @@ mod tests {
     #[test]
     fn join_keeps_a_fact_that_one_branch_ended_only_in_the_other_branches() {
         let t = ident(&"t".into());
-        let original = less_than(t.clone(), "20");
         let start = BranchStart {
-            facts: vec![original.clone()],
+            facts: fact_list([less_than(t.clone(), "20")]),
             old_value_count: 0,
         };
         let mut old_values = OldValues::default();
         let old = old_values.new_name(&ElementType::I32, &t);
         let renamed = less_than(old, "20");
-        let learned = less_than(t, "1");
+        let learned = less_than(t.clone(), "1");
         let no_fact = crate::hir::check::raw::no_fact();
         let branches = vec![
             BranchEnd {
-                before: vec![no_fact.clone()],
-                learned: vec![learned.clone()],
+                before: fact_list([no_fact.clone()]),
+                learned: fact_list([learned.clone()]),
             },
             BranchEnd {
-                before: vec![renamed.clone()],
-                learned: Vec::new(),
+                before: fact_list([renamed.clone()]),
+                learned: FactList::default(),
             },
             BranchEnd {
                 before: start.facts.clone(),
-                learned: Vec::new(),
+                learned: FactList::default(),
             },
         ];
 
-        let joined = join_facts_of_branches(&start, branches, &old_values);
+        let joined = join_facts_of_branches(&start, branches, &mut old_values);
 
+        // The facts about `t` in "one branch or another" name its value after the branches.
+        let after = ident(&"$join_1".into());
+        let learned = less_than(after.clone(), "1");
+        let original = less_than(after.clone(), "20");
         assert_eq!(
-            joined,
+            exprs(&joined),
             [
                 no_fact,
                 join_with(vec![learned, renamed, original], LogicalOp::Or),
+                equal(t, after),
             ]
         );
     }
@@ -3199,7 +3535,7 @@ mod tests {
     fn join_moves_the_facts_of_the_last_branch_when_it_renames_the_first() {
         let t = ident(&"t".into());
         let start = BranchStart {
-            facts: vec![less_than(t.clone(), "20")],
+            facts: fact_list([less_than(t.clone(), "20")]),
             old_value_count: 0,
         };
         let mut old_values = OldValues::default();
@@ -3209,23 +3545,23 @@ mod tests {
         let last_number: *const Expr = right_side(&last_learned);
         let branches = vec![
             BranchEnd {
-                before: vec![less_than(first.clone(), "20")],
-                learned: vec![less_than(first, "1")],
+                before: fact_list([less_than(first.clone(), "20")]),
+                learned: fact_list([less_than(first, "1")]),
             },
             BranchEnd {
-                before: vec![less_than(last.clone(), "20")],
-                learned: vec![last_learned],
+                before: fact_list([less_than(last.clone(), "20")]),
+                learned: fact_list([last_learned]),
             },
         ];
 
-        let joined = join_facts_of_branches(&start, branches, &old_values);
+        let joined = join_facts_of_branches(&start, branches, &mut old_values);
 
         let expected = join_with(
             vec![less_than(last.clone(), "1"), less_than(last.clone(), "2")],
             LogicalOp::Or,
         );
-        assert_eq!(joined, [less_than(last, "20"), expected]);
-        let Expr::LogicalOp(or) = &joined[1] else {
+        assert_eq!(exprs(&joined), [less_than(last, "20"), expected]);
+        let Expr::LogicalOp(or) = &*joined[1] else {
             unreachable!("the joined fact holds the facts learned in both branches")
         };
         assert!(
@@ -3234,10 +3570,80 @@ mod tests {
         );
     }
 
+    /// After a join, the only fact that names `t` is `t == $join_N`. So a later assignment to `t`
+    /// renames this one short fact, and not "one branch or another".
+    #[test]
+    fn join_leaves_one_short_fact_about_a_changed_variable() {
+        let t = ident(&"t".into());
+        let start = BranchStart {
+            facts: fact_list([less_than(t.clone(), "20")]),
+            old_value_count: 0,
+        };
+        let mut old_values = OldValues::default();
+        let old = old_values.new_name(&ElementType::I32, &t);
+        let branches = vec![
+            BranchEnd {
+                before: fact_list([less_than(old.clone(), "20")]),
+                learned: fact_list([less_than(t.clone(), "1")]),
+            },
+            BranchEnd {
+                before: start.facts.clone(),
+                learned: fact_list([less_than(t.clone(), "5")]),
+            },
+        ];
+
+        let joined = join_facts_of_branches(&start, branches, &mut old_values);
+
+        let naming_t: Vec<Expr> = exprs(&joined)
+            .into_iter()
+            .filter(|fact| expr_mentions(fact, "t"))
+            .collect();
+        assert_eq!(naming_t, [equal(t, ident(&"$join_1".into()))]);
+    }
+
+    /// The `else` branch of an `else if` ends with the join of the next link, and its fact
+    /// `t == $join_5`. The join of this link names the value of `t` `$join_5` too, so a chain of
+    /// links has one name for it, and "one branch or another" names only it.
+    #[test]
+    fn join_of_an_else_if_keeps_the_name_of_the_inner_join() {
+        let t = ident(&"t".into());
+        let start = BranchStart {
+            facts: fact_list([less_than(t.clone(), "20")]),
+            old_value_count: 0,
+        };
+        let mut old_values = OldValues::default();
+        let old = old_values.new_name(&ElementType::I32, &t);
+        let inner = old_values.new_join_name(&ElementType::I32, &t);
+        let inner_or = join_with(
+            vec![less_than(inner.clone(), "2"), less_than(inner.clone(), "3")],
+            LogicalOp::Or,
+        );
+        let branches = vec![
+            BranchEnd {
+                before: fact_list([less_than(old.clone(), "20")]),
+                learned: fact_list([less_than(t.clone(), "1")]),
+            },
+            BranchEnd {
+                before: fact_list([less_than(old.clone(), "20")]),
+                learned: fact_list([inner_or.clone(), equal(t.clone(), inner.clone())]),
+            },
+        ];
+        let names_before = old_values.len();
+
+        let joined = join_facts_of_branches(&start, branches, &mut old_values);
+
+        assert_eq!(old_values.len(), names_before, "no new name");
+        let expected = join_with(vec![less_than(inner.clone(), "1"), inner_or], LogicalOp::Or);
+        assert_eq!(
+            exprs(&joined),
+            [less_than(old, "20"), expected, equal(t, inner)]
+        );
+    }
+
     #[test]
     fn join_keeps_facts_linear_over_sequential_branches() {
         let t = ident(&"t".into());
-        let mut facts = vec![less_than(t.clone(), "20")];
+        let mut facts = fact_list([less_than(t.clone(), "20")]);
         let mut old_values = OldValues::default();
         for i in 0..32 {
             let start = BranchStart {
@@ -3251,18 +3657,19 @@ mod tests {
                     before: start
                         .facts
                         .iter()
-                        .map(|fact| substitute_names(fact, &names))
+                        .map(|fact| Fact::new(substitute_names(fact, &names)))
                         .collect(),
-                    learned: vec![less_than(t.clone(), bound)],
+                    learned: fact_list([less_than(t.clone(), bound)]),
                 }
             });
-            facts = join_facts_of_branches(&start, Vec::from(branches), &old_values);
-            assert_eq!(facts.len(), i + 2);
+            facts = join_facts_of_branches(&start, Vec::from(branches), &mut old_values);
+            // Each join adds "one branch or another" and the fact `t == $join_N`.
+            assert_eq!(facts.len(), 1 + 2 * (i + 1));
             let mut nodes = 0;
             for fact in &facts {
                 visit_expr(fact, &mut |_| nodes += 1);
             }
-            assert!(nodes <= 3 + 7 * (i + 1), "too many fact nodes: {nodes}");
+            assert!(nodes <= 3 + 10 * (i + 1), "too many fact nodes: {nodes}");
         }
     }
 }
