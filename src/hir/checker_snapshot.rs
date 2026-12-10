@@ -92,7 +92,7 @@ struct MonoSnapshot {
     closure_depths: Vec<usize>,
     closure_captures_stack: Vec<HashMap<Symbol, Type>>,
     closure_capture_uses: Vec<Vec<(Symbol, Span)>>,
-    closure_literal_borrows: HashMap<Symbol, Vec<(Symbol, bool)>>,
+    closure_literal_borrows: HashMap<Symbol, Vec<(Symbol, usize, bool)>>,
     instantiation_depth: u32,
     being_checked: HashSet<Symbol>,
     static_method_instances: TrackedSetSnapshot<Symbol>,
@@ -357,8 +357,7 @@ pub(crate) struct CheckerSnapshot {
     current_return_type: Option<Type>,
     current_function: String,
     current_package: Option<crate::symbol::Symbol>,
-    current_assignment_target: Option<String>,
-    pending_lets: Vec<(String, usize)>,
+    current_assignment_target: Option<crate::hir::borrow_cx::BorrowTarget>,
     used_vars: std::collections::HashSet<crate::symbol::Symbol>,
     declared_vars: Vec<(crate::symbol::Symbol, crate::syntax::Span)>,
     declared_names: std::collections::HashSet<crate::symbol::Symbol>,
@@ -452,7 +451,6 @@ impl<'a> TypeChecker<'a> {
             current_function,
             current_package,
             current_assignment_target,
-            pending_lets,
             used_vars,
             declared_vars,
             declared_names,
@@ -526,7 +524,6 @@ impl<'a> TypeChecker<'a> {
             current_function: current_function.clone(),
             current_package: current_package.clone(),
             current_assignment_target: current_assignment_target.clone(),
-            pending_lets: pending_lets.clone(),
             used_vars: used_vars.clone(),
             declared_vars: declared_vars.clone(),
             declared_names: declared_names.clone(),
@@ -604,7 +601,6 @@ impl<'a> TypeChecker<'a> {
             current_function,
             current_package,
             current_assignment_target,
-            pending_lets,
             used_vars,
             declared_vars,
             declared_names,
@@ -678,7 +674,6 @@ impl<'a> TypeChecker<'a> {
         self.current_function = current_function;
         self.current_package = current_package;
         self.current_assignment_target = current_assignment_target;
-        self.pending_lets = pending_lets;
         self.used_vars = used_vars;
         self.declared_vars = declared_vars;
         self.declared_names = declared_names;

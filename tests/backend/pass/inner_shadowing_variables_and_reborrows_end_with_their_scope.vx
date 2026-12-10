@@ -1,0 +1,213 @@
+//===- inner_shadowing_variables_and_reborrows_end_with_their_scope.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// EXPECT: 16
+// EXPECT: 47
+// EXPECT: 47
+// EXPECT: 48
+// EXPECT: 5
+// EXPECT: 10
+// EXPECT: 5
+// EXPECT: 10
+// EXPECT: 5
+// EXPECT: 10
+import std::vec;
+
+enum Two {
+  A(i64),
+  B(i64),
+}
+
+fn one() -> Vec<i64> {
+  let mut v = Vec<i64>::new();
+  v.push(5i64);
+  return v;
+}
+
+fn branch_mut_ref_does_not_block_outer_same_name(c : bool) -> i64 {
+  let mut x = 5i64;
+  let mut y = 7i64;
+  let q = 10i64;
+  let s : &mut i64 = if c {
+    let q = &mut x;
+    q
+  } else {
+    let r = &mut y;
+    r
+  };
+  let mut total = q;
+  for q in 0i64..2i64 {
+    let k = q;
+    total = total + k;
+  }
+  return total + *s;
+}
+
+fn nested_branch_mut_ref_does_not_block_outer_same_name(c : bool, d : bool) -> i64 {
+  let mut x = 5i64;
+  let mut y = 7i64;
+  let q = 42i64;
+  let s : &mut i64 = if c {
+    let q = &mut x;
+    if d {
+      q
+    } else {
+      q
+    }
+  } else {
+    let r = &mut y;
+    r
+  };
+  let out = q;
+  return out + *s;
+}
+
+fn mut_ref_copied_to_second_variable(c : bool) -> i64 {
+  let mut x = 5i64;
+  let mut y = 7i64;
+  let q = 42i64;
+  let s : &mut i64 = if c {
+    let q = &mut x;
+    let t = q;
+    t
+  } else {
+    let r = &mut y;
+    r
+  };
+  let out = q;
+  return out + *s;
+}
+
+fn shared_ref_reborrowed_to_second_variable(c : bool) -> i64 {
+  let v = one();
+  let w = one();
+  let mut q = 42i64;
+  let s : &i64 = if c {
+    let q = v.get_ref(0);
+    let t = &*q;
+    t
+  } else {
+    w.get_ref(0)
+  };
+  q = 43i64;
+  return q + *s;
+}
+
+fn reassign_in_all_match_arms_hiding_vec(c : bool) -> i64 {
+  let mut v = one();
+  let w = one();
+  let mut r = v.get_ref(0);
+  let m = if c {
+    Two::A(1i64)
+  } else {
+    Two::B(2i64)
+  };
+  match m {
+    Two::A(v) => {
+      r = w.get_ref(0);
+    }
+    Two::B(v) => {
+      r = w.get_ref(0);
+    }
+  }
+  v.push(6i64);
+  return *r;
+}
+
+fn shadow_in_a_match_arm(n : i32) -> i64 {
+  let mut v = one();
+  let w = one();
+  let r = w.get_ref(0);
+  let mut sum = 0i64;
+  match n {
+    0 => {
+      let r = v.get_ref(0);
+      sum = sum + *r;
+    }
+    _ => {}
+  }
+  v.push(6i64);
+  return sum + *r;
+}
+
+fn shadow_returned_does_not_copy_outer(c : bool) -> i64 {
+  let v = one();
+  let mut w = one();
+  let r = w.get_ref(0);
+  let s : &i64 = if c {
+    let r = v.get_ref(0);
+    r
+  } else {
+    v.get_ref(0)
+  };
+  w.push(6i64);
+  return *s;
+}
+
+fn loop_assigns_its_own_variable(c : bool) -> i64 {
+  let mut v = one();
+  let w = one();
+  let r = w.get_ref(0);
+  let mut n = 0i64;
+  loop {
+    v.push(1i64);
+    let mut r = w.get_ref(0);
+    r = v.get_ref(0);
+    n = n + *r;
+    if c {
+      break;
+    }
+  }
+  return n + *r;
+}
+
+fn two_level_nested_shadow(c1 : bool, c2 : bool) -> i64 {
+  let mut v = one();
+  let w = one();
+  let r = v.get_ref(0);
+  let mut out = 0i64;
+  if c1 {
+    let r = w.get_ref(0);
+    if c2 {
+      v.push(6i64);
+      out = *r;
+    }
+  }
+  return out;
+}
+
+fn loop_assigns_outer_then_shadows(d : bool) -> i64 {
+  let mut v = one();
+  let w = one();
+  let mut r = w.get_ref(0);
+  let mut n = 0i64;
+  loop {
+    n = n + *r;
+    v.push(1i64);
+    r = v.get_ref(0);
+    let r = 5i64;
+    n = n + r;
+    if d {
+      break;
+    }
+  }
+  return n;
+}
+
+fn main() -> i32 {
+  println!("{}", branch_mut_ref_does_not_block_outer_same_name(true));
+  println!("{}", nested_branch_mut_ref_does_not_block_outer_same_name(true, true));
+  println!("{}", mut_ref_copied_to_second_variable(true));
+  println!("{}", shared_ref_reborrowed_to_second_variable(true));
+  println!("{}", reassign_in_all_match_arms_hiding_vec(true));
+  println!("{}", shadow_in_a_match_arm(0));
+  println!("{}", shadow_returned_does_not_copy_outer(true));
+  println!("{}", loop_assigns_its_own_variable(true));
+  println!("{}", two_level_nested_shadow(true, true));
+  println!("{}", loop_assigns_outer_then_shadows(true));
+  return 0;
+}

@@ -1802,7 +1802,11 @@ impl<'a> TypeChecker<'a> {
         // `let (a, b) = e` holds `e` in a `$tuple` local and moves each part out of it, so the
         // parts are dropped as `a` and `b`, and the local owns nothing.
         // The same for the `$value` an `unsafe` block's value is moved into.
-        if self.borrow.views.contains_key(name)
+        let current_depth = self.scopes.len();
+        if self
+            .borrow
+            .views
+            .contains_key(&(name.into(), current_depth))
             || name.starts_with("$tuple")
             || name.starts_with("$value")
         {
@@ -1884,24 +1888,33 @@ impl<'a> TypeChecker<'a> {
         made.dedup();
         for (base, borrower) in made {
             // A borrow that ended with its call is not held.
-            if !self.borrow.holds_borrow(&base, &borrower) {
+            let base_depth = self.holder_scope_depth(&base);
+            let borrower_depth = self.holder_scope_depth(&borrower);
+            if !self
+                .borrow
+                .holds_borrow(&base, base_depth, &borrower, borrower_depth)
+            {
                 continue;
             }
             let Some((k, h)) = self.drops_owner_position(&borrower) else {
                 continue;
             };
             // The holder reaches `base`, and what `base` borrows, and so on.
-            let mut reached = vec![base];
+            let mut reached = vec![(base, base_depth)];
             let mut next = 0;
             while next < reached.len() {
-                for (behind, _) in self.borrow.borrowed_by(&reached[next]) {
-                    if !reached.contains(&behind) {
-                        reached.push(behind);
+                let (next_name, next_depth) = reached[next].clone();
+                for (behind, behind_depth, _) in self.borrow.borrowed_by(&next_name, next_depth) {
+                    if !reached
+                        .iter()
+                        .any(|(n, d)| *n == behind && *d == behind_depth)
+                    {
+                        reached.push((behind, behind_depth));
                     }
                 }
                 next += 1;
             }
-            for name in reached {
+            for (name, _) in reached {
                 let Some((frame, j)) = self.drops_owner_position(&name) else {
                     continue;
                 };
@@ -2281,15 +2294,21 @@ impl<'a> TypeChecker<'a> {
             return;
         };
         let mut names = vec![root.clone()];
-        if let Some(view) = self.borrow.views.get(root.as_str()) {
+        let root_depth = self.holder_scope_depth(&root);
+        if let Some(view) = self.borrow.views.get(&(root.as_str().into(), root_depth)) {
             names.extend(
                 view.owners
                     .iter()
                     .chain(&view.behind)
-                    .map(|(o, _)| o.clone()),
+                    .map(|(o, _, _)| o.clone()),
             );
         }
-        names.extend(self.borrow.borrowed_by(&root).into_iter().map(|(o, _)| o));
+        names.extend(
+            self.borrow
+                .borrowed_by(&root, root_depth)
+                .into_iter()
+                .map(|(o, _, _)| o),
+        );
         for f in self.borrow.drops.frames.iter_mut().rev() {
             match f {
                 FrameKind::Function { .. } => return,

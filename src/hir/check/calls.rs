@@ -391,13 +391,13 @@ impl<'a> TypeChecker<'a> {
         let closure_ty = self.closure_literal_as_value(arg, param_ty)?;
         // Every argument of the call is checked by now, and the callee cannot keep a closure.
         // So the literal's borrows end with the call.
-        for (base, is_mut) in self
+        for (base, base_depth, is_mut) in self
             .mono
             .closure_literal_borrows
             .remove(&name)
             .unwrap_or_default()
         {
-            self.borrow.forget_unheld_borrow(&base, is_mut);
+            self.borrow.forget_unheld_borrow(&base, base_depth, is_mut);
         }
         Some(closure_ty)
     }
@@ -576,11 +576,12 @@ impl<'a> TypeChecker<'a> {
                             continue;
                         }
                         if let Some((base, path)) = Self::arg_reborrow_base(arg) {
-                            base_snapshots
-                                .entry(base.clone())
-                                .or_insert_with(|| self.borrow.snapshot_base(base.as_str()));
+                            let base_depth = self.holder_scope_depth(base.as_str());
+                            base_snapshots.entry(base.clone()).or_insert_with(|| {
+                                self.borrow.snapshot_base(base.as_str(), base_depth)
+                            });
                             if let Some(target) = &self.current_assignment_target {
-                                if self.borrow.has_borrowed(&base, target) {
+                                if self.borrow.has_borrowed(&base, &target.name) {
                                     borrowed_before.insert(base.clone());
                                 }
                             }
@@ -644,7 +645,7 @@ impl<'a> TypeChecker<'a> {
             .map(|(_, base, path, is_mut, _)| (base.clone(), path.clone(), *is_mut))
             .collect::<Vec<_>>();
         let held: Vec<String> = plan.held_args.iter().map(|(_, v)| v.clone()).collect();
-        Self::add_held_borrows(&mut borrows, &held, &plan.base_snapshots);
+        self.add_held_borrows(&mut borrows, &held, &plan.base_snapshots);
         self.check_overlapping_borrows(&borrows, &plan.base_snapshots, errors_before_args, span);
     }
 
@@ -653,13 +654,17 @@ impl<'a> TypeChecker<'a> {
     /// The other argument's snapshot of `x`, taken before the arguments were checked, still has
     /// `s`'s borrow, which may have ended at this call since.
     fn add_held_borrows(
+        &self,
         borrows: &mut Vec<(String, Vec<String>, bool)>,
         held: &[String],
         snapshots: &HashMap<String, Option<Vec<BorrowRecord>>>,
     ) {
         for var in held {
+            let var_depth = self.holder_scope_depth(var);
             let is_mut = snapshots.values().flatten().flatten().any(|record| {
-                record.borrower_name.as_deref() == Some(var.as_str()) && record.is_mut
+                record.borrower_name.as_deref() == Some(var.as_str())
+                    && record.scope_depth == var_depth
+                    && record.is_mut
             });
             borrows.push((var.clone(), Vec::new(), is_mut));
         }
@@ -685,10 +690,13 @@ impl<'a> TypeChecker<'a> {
                 // reaches `x`: the call's other arguments must not borrow `x` either. It
                 // reaches `x` mutably only if it is mutable and borrows `x` mutably: `&mut s`,
                 // where `s` holds `&x`, cannot change `x`.
+                let base_depth = self.holder_scope_depth(base);
                 let mut places = vec![(base.clone(), path.clone(), *is_mut)];
                 for (borrowed, records) in snapshots {
                     for record in records.iter().flatten() {
-                        if record.borrower_name.as_deref() == Some(base.as_str()) {
+                        if record.borrower_name.as_deref() == Some(base.as_str())
+                            && record.scope_depth == base_depth
+                        {
                             let mut through = record.path.clone();
                             through.extend(path.iter().cloned());
                             places.push((borrowed.clone(), through, *is_mut && record.is_mut));
@@ -804,7 +812,13 @@ impl<'a> TypeChecker<'a> {
             }
             if summary.holds(slot) {
                 if let Some(target) = &target {
-                    self.copy_borrows_through_tracked(&base, target, self.scopes.len());
+                    let base_depth = self.holder_scope_depth(&base);
+                    self.copy_borrows_through_tracked(
+                        &base,
+                        base_depth,
+                        &target.name,
+                        target.depth,
+                    );
                 }
             }
         }
@@ -817,8 +831,9 @@ impl<'a> TypeChecker<'a> {
             }
             if let Some(snap) = snapshots.get(&base) {
                 let prev: &[BorrowRecord] = snap.as_deref().unwrap_or(&[]);
+                let base_depth = self.holder_scope_depth(base.as_str());
                 self.borrow
-                    .retain_present(base.as_str(), prev, target.as_deref());
+                    .retain_present(base.as_str(), base_depth, prev, target.as_ref());
             }
         }
     }
@@ -885,7 +900,8 @@ impl<'a> TypeChecker<'a> {
             // holds.
             if holds(*i) {
                 if let Some(target) = self.current_assignment_target.clone() {
-                    self.copy_borrows_through_tracked(base, &target, self.scopes.len());
+                    let base_depth = self.holder_scope_depth(base);
+                    self.copy_borrows_through_tracked(base, base_depth, &target.name, target.depth);
                 }
             }
         }
@@ -899,7 +915,8 @@ impl<'a> TypeChecker<'a> {
             );
             if holds(*i) {
                 if let Some(target) = self.current_assignment_target.clone() {
-                    self.copy_borrows_through_tracked(base, &target, self.scopes.len());
+                    let base_depth = self.holder_scope_depth(base);
+                    self.copy_borrows_through_tracked(base, base_depth, &target.name, target.depth);
                 }
             }
         }
@@ -908,8 +925,8 @@ impl<'a> TypeChecker<'a> {
         for (i, base) in &plan.generic_args {
             if self.type_can_hold_reference(&arg_types[*i]) {
                 if let Some(target) = self.current_assignment_target.clone() {
-                    self.borrow
-                        .copy_borrows_through(base, &target, self.scopes.len());
+                    let base_depth = self.holder_scope_depth(base);
+                    self.copy_borrows_through_tracked(base, base_depth, &target.name, target.depth);
                 }
             }
         }
@@ -917,7 +934,8 @@ impl<'a> TypeChecker<'a> {
         for (i, var) in &plan.held_args {
             if holds(*i) {
                 if let Some(target) = self.current_assignment_target.clone() {
-                    self.copy_borrows_through_tracked(var, &target, self.scopes.len());
+                    let var_depth = self.holder_scope_depth(var);
+                    self.copy_borrows_through_tracked(var, var_depth, &target.name, target.depth);
                 }
             }
         }
@@ -940,15 +958,17 @@ impl<'a> TypeChecker<'a> {
             // would resurrect borrows the arg loop legitimately NLL-released, firing
             // spurious conflicts later.
             let prev: &[BorrowRecord] = snap.as_deref().unwrap_or(&[]);
+            let base_depth = self.holder_scope_depth(base.as_str());
             self.borrow.retain_present(
                 base.as_str(),
+                base_depth,
                 prev,
-                self.current_assignment_target.as_deref(),
+                self.current_assignment_target.as_ref(),
             );
             // A result that cannot hold a reference does not keep `base` alive.
             if !plan.ret_is_ref && !plan.borrowed_before.contains(base) {
                 if let Some(target) = &self.current_assignment_target {
-                    self.borrow.forget_borrower(base, target);
+                    self.borrow.forget_borrower(base, &target.name);
                 }
             }
         }
@@ -1228,7 +1248,7 @@ impl<'a> TypeChecker<'a> {
                 // A lane reduction gives a number, so the borrows of its tensors end with the
                 // call. It has no signature for the plan to read. The token of a lane copy keeps
                 // its borrows until its wait.
-                let lane_bases: Vec<(String, Option<Vec<BorrowRecord>>)> =
+                let lane_bases: Vec<(String, usize, Option<Vec<BorrowRecord>>)> =
                     if resolved_name.as_ref().starts_with("lanes::")
                         && resolved_name.as_ref() != "lanes::copy_async"
                         && resolved_name.as_ref() != crate::hir::check::lanes::COPY_ROWS_ASYNC
@@ -1237,8 +1257,9 @@ impl<'a> TypeChecker<'a> {
                         args.iter()
                             .filter_map(Self::arg_reborrow_base)
                             .map(|(base, _)| {
-                                let snap = self.borrow.snapshot_base(&base);
-                                (base, snap)
+                                let base_depth = self.holder_scope_depth(&base);
+                                let snap = self.borrow.snapshot_base(&base, base_depth);
+                                (base, base_depth, snap)
                             })
                             .collect()
                     } else {
@@ -1341,11 +1362,12 @@ impl<'a> TypeChecker<'a> {
                     self.check_views_passed_by_value(resolved_name.as_ref(), &params, args);
                 }
                 self.commit_reference_arg_reborrows(&reborrow_plan, &arg_types, span);
-                for (base, snap) in &lane_bases {
+                for (base, base_depth, snap) in &lane_bases {
                     self.borrow.retain_present(
                         base,
+                        *base_depth,
                         snap.as_deref().unwrap_or(&[]),
-                        self.current_assignment_target.as_deref(),
+                        self.current_assignment_target.as_ref(),
                     );
                 }
                 if resolved_name == "print".into() && args.len() == 1 {
@@ -4500,9 +4522,10 @@ impl<'a> TypeChecker<'a> {
                 let mut borrowed_snapshots = HashMap::new();
                 for operand in std::iter::once(&**obj).chain(args.iter()) {
                     if let Some((base, _)) = Self::arg_reborrow_base(operand) {
-                        borrowed_snapshots
-                            .entry(base.clone())
-                            .or_insert_with(|| self.borrow.snapshot_base(base.as_str()));
+                        let base_depth = self.holder_scope_depth(base.as_str());
+                        borrowed_snapshots.entry(base.clone()).or_insert_with(|| {
+                            self.borrow.snapshot_base(base.as_str(), base_depth)
+                        });
                     }
                 }
                 let errors_before_args = self.errors.inner.len();
@@ -4552,7 +4575,12 @@ impl<'a> TypeChecker<'a> {
                         (&before_arg, self.current_assignment_target.clone())
                     {
                         if !self.type_can_hold_reference(&ty) {
-                            self.forget_new_borrows_of_tracked(&target, before, mark);
+                            self.forget_new_borrows_of_tracked(
+                                &target.name,
+                                target.depth,
+                                before,
+                                mark,
+                            );
                         }
                     }
                     self.hold_the_value(&ty, arg_names.get(i), &mut held_names);
@@ -4765,7 +4793,7 @@ impl<'a> TypeChecker<'a> {
                             _ => None,
                         })
                         .collect::<Vec<_>>();
-                    Self::add_held_borrows(&mut borrows, &held, &borrowed_snapshots);
+                    self.add_held_borrows(&mut borrows, &held, &borrowed_snapshots);
                     self.check_overlapping_borrows(
                         &borrows,
                         &borrowed_snapshots,
@@ -4869,10 +4897,12 @@ impl<'a> TypeChecker<'a> {
                     if holds_no_reference && !self.speculating {
                         for (base, snap) in &borrowed_snapshots {
                             let prev: &[BorrowRecord] = snap.as_deref().unwrap_or(&[]);
+                            let base_depth = self.holder_scope_depth(base.as_str());
                             self.borrow.retain_present(
                                 base.as_str(),
+                                base_depth,
                                 prev,
-                                self.current_assignment_target.as_deref(),
+                                self.current_assignment_target.as_ref(),
                             );
                         }
                     }
@@ -4915,10 +4945,12 @@ impl<'a> TypeChecker<'a> {
                             Self::arg_reborrow_base(obj),
                             self.current_assignment_target.clone(),
                         ) {
+                            let receiver_depth = self.holder_scope_depth(&receiver);
                             self.copy_borrows_through_tracked(
                                 &receiver,
-                                &target,
-                                self.scopes.len(),
+                                receiver_depth,
+                                &target.name,
+                                target.depth,
                             );
                         }
                     }

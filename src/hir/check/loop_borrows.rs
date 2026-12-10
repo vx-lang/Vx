@@ -31,6 +31,7 @@
 //! which borrows the next check starts with.
 
 use super::super::*;
+use crate::hir::borrow_cx::BorrowKey;
 use crate::hir::env::BorrowRecord;
 use crate::symbol::Symbol;
 use std::collections::{HashMap, HashSet};
@@ -39,11 +40,11 @@ use std::collections::{HashMap, HashSet};
 /// depth tells an outer `h` from a `let h` inside the loop body.
 type HolderKey = (Symbol, usize);
 /// The carried borrows that each holder has at one point of the walk over the log. Each entry
-/// is the borrowed variable and the record of the borrow.
-type ActiveCarried = HashMap<HolderKey, Vec<(Symbol, BorrowRecord)>>;
-/// What makes two carried borrows the same one: the borrowed variable, the holder, whether the
-/// borrow is mutable, and the path inside the borrowed variable.
-type CarriedKey = (Symbol, Option<String>, bool, Vec<String>);
+/// is the borrowed variable (name and scope depth) and the record of the borrow.
+type ActiveCarried = HashMap<HolderKey, Vec<(BorrowKey, BorrowRecord)>>;
+/// What makes two carried borrows the same one: the borrowed variable, the holder and its scope
+/// depth, whether the borrow is mutable, and the path inside the borrowed variable.
+type CarriedKey = (BorrowKey, Option<String>, usize, bool, Vec<String>);
 
 /// One entry of a [`LoopBorrowLog`], in the order in which the checker checked the body.
 #[derive(Clone)]
@@ -84,7 +85,7 @@ pub(crate) struct LoopBorrowLog {
 /// What the check of one pass of a loop body gives to the check of the next pass.
 pub(crate) struct LoopPassEnd {
     /// The borrows that the pass leaves for the next pass.
-    pub(crate) left: Vec<(Symbol, BorrowRecord)>,
+    pub(crate) left: Vec<(BorrowKey, BorrowRecord)>,
     /// The body ends in `return`, `break` or `continue`, so no pass reaches its end.
     pub(crate) terminated: bool,
     pub(crate) log: LoopBorrowLog,
@@ -98,10 +99,11 @@ struct OpenBranches {
     reaching: Vec<ActiveCarried>,
 }
 
-fn carried_key(base: &Symbol, record: &BorrowRecord) -> CarriedKey {
+fn carried_key(base: &BorrowKey, record: &BorrowRecord) -> CarriedKey {
     (
         base.clone(),
         record.borrower_name.clone(),
+        record.scope_depth,
         record.is_mut,
         record.path.clone(),
     )
@@ -109,13 +111,14 @@ fn carried_key(base: &Symbol, record: &BorrowRecord) -> CarriedKey {
 
 /// Adds the borrow to `list` unless the list has the same one. Returns whether it was added.
 fn push_unique_carried(
-    list: &mut Vec<(Symbol, BorrowRecord)>,
-    base: Symbol,
+    list: &mut Vec<(BorrowKey, BorrowRecord)>,
+    base: BorrowKey,
     record: BorrowRecord,
 ) -> bool {
     let exists = list.iter().any(|(b, r)| {
         b == &base
             && r.borrower_name == record.borrower_name
+            && r.scope_depth == record.scope_depth
             && r.is_mut == record.is_mut
             && r.path == record.path
     });
@@ -177,7 +180,7 @@ fn walk_loop_events(
                     let entry = active.entry(to.clone()).or_default();
                     for (base, mut record) in items {
                         // A variable does not hold a borrow of itself.
-                        if base == to.0 {
+                        if base == *to {
                             continue;
                         }
                         record.borrower_name = Some(to.0.to_string());
@@ -219,18 +222,26 @@ fn walk_loop_events(
 }
 
 impl<'a> TypeChecker<'a> {
+    /// The declared type of `name` in the lexical scope at 1-based `depth`.
+    fn type_at_depth(&self, name: &str, depth: usize) -> Option<&Type> {
+        self.scopes
+            .get(depth.checked_sub(1)?)
+            .and_then(|s| s.get(name))
+            .map(|(t, _)| t)
+    }
+
     /// Adds to `out` each borrow in `active` that a variable from before the loop holds, and
     /// whose type can hold a reference.
     fn collect_outer_borrows(
         &self,
         active: &ActiveCarried,
         outer_depth: usize,
-        out: &mut Vec<(Symbol, BorrowRecord)>,
+        out: &mut Vec<(BorrowKey, BorrowRecord)>,
     ) {
         for ((name, depth), items) in active {
             if *depth <= outer_depth
                 && self
-                    .outer_type_of(name.as_ref(), outer_depth)
+                    .type_at_depth(name.as_ref(), *depth)
                     .is_some_and(|t| self.type_can_hold_reference(t))
             {
                 out.extend(items.iter().cloned());
@@ -254,17 +265,16 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn forget_new_borrows_of_tracked(
         &mut self,
         holder: &str,
-        before: &HashMap<Symbol, Vec<BorrowRecord>>,
+        holder_depth: usize,
+        before: &HashMap<BorrowKey, Vec<BorrowRecord>>,
         mark: &[usize],
     ) {
-        self.borrow.forget_new_borrows_of(holder, before);
+        self.borrow
+            .forget_new_borrows_of(holder, holder_depth, before);
         if self.speculating || mark.is_empty() {
             return;
         }
-        let Some(depth) = Self::holder_depth(&self.scopes, &self.pending_lets, holder) else {
-            return;
-        };
-        let key: HolderKey = (holder.into(), depth);
+        let key: HolderKey = (holder.into(), holder_depth);
         for (log, &start) in self.borrow.loop_logs.iter_mut().zip(mark.iter()) {
             if start >= log.events.len() {
                 continue;
@@ -301,45 +311,49 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// `BorrowCx::copy_borrows`, with a `Copy` event in the log of each open loop.
-    pub(crate) fn copy_borrows_tracked(&mut self, from: &str, to: &str, scope_depth: usize) {
-        self.borrow.copy_borrows(from, to, scope_depth);
-        self.record_loop_copy(from, to);
+    pub(crate) fn copy_borrows_tracked(
+        &mut self,
+        from: &str,
+        from_depth: usize,
+        to: &str,
+        to_depth: usize,
+    ) {
+        self.borrow.copy_borrows(from, from_depth, to, to_depth);
+        self.record_loop_copy(from, from_depth, to, to_depth);
     }
 
     /// `BorrowCx::copy_borrows_through`, with a `Copy` event for each variable it reached.
     pub(crate) fn copy_borrows_through_tracked(
         &mut self,
         from: &str,
+        from_depth: usize,
         to: &str,
-        scope_depth: usize,
+        to_depth: usize,
     ) {
-        let reached = self.borrow.copy_borrows_through(from, to, scope_depth);
-        for var in reached {
-            self.record_loop_copy(&var, to);
+        let reached = self
+            .borrow
+            .copy_borrows_through(from, from_depth, to, to_depth);
+        for (var, var_depth) in reached {
+            self.record_loop_copy(&var, var_depth, to, to_depth);
         }
     }
 
-    /// Logs that `to` got the borrows of `from`.
-    fn record_loop_copy(&mut self, from: &str, to: &str) {
-        if self.speculating || self.borrow.loop_logs.is_empty() || from == to {
+    /// Logs that `to` (at `to_depth`) got the borrows of `from` (at `from_depth`).
+    fn record_loop_copy(&mut self, from: &str, from_depth: usize, to: &str, to_depth: usize) {
+        if self.speculating
+            || self.borrow.loop_logs.is_empty()
+            || (from == to && from_depth == to_depth)
+        {
             return;
         }
-        let Some(from_depth) = Self::holder_depth(&self.scopes, &self.pending_lets, from) else {
-            return;
-        };
-        let to_depth =
-            Self::holder_depth(&self.scopes, &self.pending_lets, to).unwrap_or(self.scopes.len());
         let is_pending = self
-            .pending_lets
-            .iter()
-            .any(|(n, d)| n == to && *d == to_depth);
+            .current_assignment_target
+            .as_ref()
+            .is_some_and(|t| t.is_let && t.name == to && t.depth == to_depth);
         if !is_pending
-            && to_depth > 0
             && self
-                .scopes
-                .get(to_depth - 1)
-                .and_then(|s| s.get(to))
-                .is_some_and(|(t, _)| !self.type_can_hold_reference(t))
+                .type_at_depth(to, to_depth)
+                .is_some_and(|t| !self.type_can_hold_reference(t))
         {
             return;
         }
@@ -354,15 +368,12 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Logs that an assignment ended the borrows that `holder` held.
-    pub(crate) fn record_loop_kill_holder(&mut self, holder: &str) {
+    /// Logs that an assignment ended the borrows that `holder` (at `holder_depth`) held.
+    pub(crate) fn record_loop_kill_holder(&mut self, holder: &str, holder_depth: usize) {
         if self.speculating || self.borrow.loop_logs.is_empty() {
             return;
         }
-        let Some(depth) = Self::holder_depth(&self.scopes, &self.pending_lets, holder) else {
-            return;
-        };
-        let key: HolderKey = (holder.into(), depth);
+        let key: HolderKey = (holder.into(), holder_depth);
         for log in &mut self.borrow.loop_logs {
             log.events.push(LoopEvent::KillHolder(key.clone()));
         }
@@ -435,26 +446,8 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn borrows_of_outer_holders(
         &self,
         outer_depth: usize,
-    ) -> Vec<(Symbol, BorrowRecord)> {
-        self.borrow
-            .outer_borrows_for_depth(|name| self.inner_shadow_depth(name, outer_depth))
-            .into_iter()
-            .filter(|(_, r)| self.holder_is_outer(r, outer_depth))
-            .collect()
-    }
-
-    /// Whether a variable from before the loop holds the borrow `record`. When a variable of
-    /// the body has the name of the holder, the depth of the borrow tells which of the two
-    /// holds it.
-    fn holder_is_outer(&self, record: &BorrowRecord, outer_depth: usize) -> bool {
-        let Some(holder) = record.borrower_name.as_deref() else {
-            return false;
-        };
-        match Self::holder_depth(&self.scopes, &self.pending_lets, holder) {
-            Some(d) if d <= outer_depth => true,
-            Some(_) => record.scope_depth <= outer_depth,
-            None => false,
-        }
+    ) -> Vec<(BorrowKey, BorrowRecord)> {
+        self.borrow.outer_borrows_at_depth(outer_depth)
     }
 
     /// A `continue` starts the next pass of the innermost loop. Logs it, and keeps each borrow
@@ -473,47 +466,19 @@ impl<'a> TypeChecker<'a> {
         exits.borrows_at_continue.extend(held);
     }
 
-    /// The type of the variable `name` that is declared before the loop.
-    fn outer_type_of(&self, name: &str, outer_depth: usize) -> Option<&Type> {
-        self.scopes
-            .iter()
-            .take(outer_depth)
-            .rev()
-            .find_map(|s| s.get(name).map(|(t, _)| t))
-    }
-
-    /// The scope depth of the variable `name` that is declared before the loop.
-    fn outer_decl_depth(&self, name: &str, outer_depth: usize) -> Option<usize> {
-        self.scopes
-            .iter()
-            .take(outer_depth)
-            .rposition(|s| s.contains_key(name))
-            .map(|i| i + 1)
-    }
-
-    /// The scope depth of a variable `name` that the loop body declares, when it has one. It
-    /// hides the variable of that name from before the loop.
-    fn inner_shadow_depth(&self, name: &str, outer_depth: usize) -> Option<usize> {
-        self.scopes
-            .get(outer_depth..)?
-            .iter()
-            .position(|s| s.contains_key(name))
-            .map(|i| outer_depth + i + 1)
-    }
-
     /// The borrows now, of a variable from before the loop, that a variable from before the
     /// loop holds. A variable of the body with the same name does not hide them.
-    fn outer_held_borrows(&self, outer_depth: usize) -> Vec<(Symbol, BorrowRecord)> {
+    fn outer_held_borrows(&self, outer_depth: usize) -> Vec<(BorrowKey, BorrowRecord)> {
         self.borrow
-            .outer_borrows_for_depth(|name| self.inner_shadow_depth(name, outer_depth))
+            .outer_borrows_at_depth(outer_depth)
             .into_iter()
-            .filter(|(base, r)| {
-                let base_outer = self.outer_type_of(base.as_ref(), outer_depth).is_some();
+            .filter(|((base, base_depth), r)| {
+                let base_outer = self.type_at_depth(base.as_ref(), *base_depth).is_some();
                 let can_hold = r.borrower_name.as_deref().is_some_and(|n| {
-                    self.outer_type_of(n, outer_depth)
+                    self.type_at_depth(n, r.scope_depth)
                         .is_some_and(|t| self.type_can_hold_reference(t))
                 });
-                base_outer && can_hold && self.holder_is_outer(r, outer_depth)
+                base_outer && can_hold
             })
             .collect()
     }
@@ -521,7 +486,7 @@ impl<'a> TypeChecker<'a> {
     /// The borrows of `carried_list` by holder, as a walk over the log starts with them.
     fn seed_active_from_list(
         &self,
-        carried_list: &[(Symbol, BorrowRecord)],
+        carried_list: &[(BorrowKey, BorrowRecord)],
         outer_depth: usize,
     ) -> ActiveCarried {
         let mut active: ActiveCarried = HashMap::new();
@@ -529,10 +494,12 @@ impl<'a> TypeChecker<'a> {
             let Some(holder) = record.borrower_name.as_deref() else {
                 continue;
             };
-            let Some(depth) = self.outer_decl_depth(holder, outer_depth) else {
+            if record.scope_depth == 0 || record.scope_depth > outer_depth {
                 continue;
-            };
-            let entry = active.entry((holder.into(), depth)).or_default();
+            }
+            let entry = active
+                .entry((holder.into(), record.scope_depth))
+                .or_default();
             push_unique_carried(entry, base.clone(), record.clone());
         }
         active
@@ -545,7 +512,7 @@ impl<'a> TypeChecker<'a> {
     pub(crate) fn end_loop_pass(
         &mut self,
         terminated: bool,
-        before: &HashMap<Symbol, Vec<BorrowRecord>>,
+        before: &HashMap<BorrowKey, Vec<BorrowRecord>>,
     ) -> LoopPassEnd {
         let log = self.borrow.loop_logs.pop().expect("opened for this body");
         let mut left = Vec::new();
@@ -584,9 +551,9 @@ impl<'a> TypeChecker<'a> {
             a.code == b.code && a.source_span == b.source_span && a.message == b.message
         };
         let mut known: HashSet<CarriedKey> = HashSet::new();
-        let mut carried: Vec<(Symbol, BorrowRecord)> = Vec::new();
+        let mut carried: Vec<(BorrowKey, BorrowRecord)> = Vec::new();
         let mut errors: Vec<Diagnostic> = Vec::new();
-        let mut leaving: Vec<(Symbol, BorrowRecord)> = Vec::new();
+        let mut leaving: Vec<(BorrowKey, BorrowRecord)> = Vec::new();
         // The state after the first check, and the variables through which a call in any pass
         // stored a borrow in memory of the caller. The caller holds such a borrow in each later
         // pass and after the loop.
@@ -614,8 +581,9 @@ impl<'a> TypeChecker<'a> {
             self.borrow
                 .held_until_return
                 .extend(held_until_return.iter().cloned());
-            for (base, record) in &carried {
-                self.borrow.record_again(base.as_ref(), record.clone());
+            for ((base, base_depth), record) in &carried {
+                self.borrow
+                    .record_again(base.as_ref(), *base_depth, record.clone());
             }
             let checked = self.errors.inner.len();
             let mut body = body_before.clone();
@@ -668,15 +636,15 @@ impl<'a> TypeChecker<'a> {
     fn borrows_that_copies_carry_on(
         &self,
         pass: &LoopPassEnd,
-        left: Vec<(Symbol, BorrowRecord)>,
+        left: Vec<(BorrowKey, BorrowRecord)>,
         known: &mut HashSet<CarriedKey>,
-    ) -> Vec<(Symbol, BorrowRecord)> {
+    ) -> Vec<(BorrowKey, BorrowRecord)> {
         let outer_depth = pass.log.outer_depth;
         let mut all = left.clone();
         let mut added = left;
         while !added.is_empty() {
             let seed = self.seed_active_from_list(&added, outer_depth);
-            let mut found: Vec<(Symbol, BorrowRecord)> = Vec::new();
+            let mut found: Vec<(BorrowKey, BorrowRecord)> = Vec::new();
             let at_end = walk_loop_events(&pass.log.events, seed, |active| {
                 self.collect_outer_borrows(active, outer_depth, &mut found)
             });
