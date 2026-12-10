@@ -5,8 +5,8 @@
 //   source config.local && env -u VX_GPU_CHIP ./target/debug/vxc docs/presentations/llvm-social-bangalore-demos/demo2_pitch_vectorize.vx --host default --machine fleet/h100-sxm.vx --emit-ptx -o /tmp/pitch.ptx
 
 pub fn write_rows_unaligned(
-out : &mut Tensor<bf16, [?, ?], Memory::HBM>,
-blocks : i32
+  out : &mut Tensor<bf16, [?, ?], Memory::HBM>,
+  blocks : i32
 ) -> void {
   spawn on(Topology::Device) {
     for b in 0..blocks across blocks {
@@ -24,8 +24,8 @@ blocks : i32
 }
 
 pub fn write_rows_aligned(
-out : &mut Tensor<bf16, [?, ?n], Memory::HBM>,
-blocks : i32
+  out : &mut Tensor<bf16, [?, ?n], Memory::HBM>,
+  blocks : i32
 ) -> void
 requires n % 4 == 0
 {

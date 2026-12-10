@@ -398,8 +398,8 @@ cut needs a row for its bound. `check` adds these rows, and removes them before 
 
 ### Splits from rows
 
-Before a cut or a branch, the search looks at what the rows show. It finds two kinds of split, and
-in each, the child that breaks the split has no rational values. So that child is a leaf, and the
+Before a cut or a branch, the search looks at what the rows show. It finds three kinds of split,
+and in each, the child that breaks the split has no rational values. So that child is a leaf, and the
 search goes on only in the other child.
 
 - **A bound from the bounds of a row.** A row `x - 4q - r == 0` with `x <= 2` and `r >= 0` gives
@@ -414,6 +414,16 @@ search goes on only in the other child.
   tableau, after the other variables at fixed values add their numbers. A variable with both
   bounds can stay out of the sum, and then the range of the sum follows from those bounds. This is
   the extended GCD test of z3.
+- **A sum that the equalities make of a variable.** The rows with equal bounds are equalities, and
+  together they can say more than any one row of the tableau. The search solves them over the
+  integers, as the Omega test of Pugh does: a coefficient of 1 or -1 removes a variable, and the
+  steps of Euclid's algorithm make such a coefficient. Then a bounded variable `v` is `e + g * t`,
+  for a number `e`, a number `g` and an integer sum `t`. When no integer `t` keeps the bounds of
+  `v`, the split on `t` has a leaf in each child. When one integer does, two splits on `t` make `t`
+  an equality, and the next solve uses it. In Montgomery reduction, three wraps give
+  `r3 == 65536 * (q1 + 169 r1 + 3329 q2 - q3 - 5537792)`, so `1 <= r3 <= 65535` leaves no
+  integer value for the sum. A bound of `t` that leaves out only some of many integers is no
+  stronger than a cut, so the search does not split on it.
 
 These splits end the searches of the wrapping arithmetic of the prover, where `t - 2^64 q - r == 0`
 and the bounds of `t` and `r` leave one or two values for `q`.

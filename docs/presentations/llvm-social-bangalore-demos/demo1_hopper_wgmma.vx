@@ -8,8 +8,8 @@
 //   VX_WGMMA=1 ./target/debug/vxc docs/presentations/llvm-social-bangalore-demos/demo1_hopper_wgmma.vx --host default --machine fleet/h100-sxm.vx --action emit-llvm
 
 pub fn block_gemm(
-out : &mut Tensor<f32, [2, 128, 8], Memory::HBM>,
-weights : &Tensor<bf16, [16, 8], Memory::HBM>
+  out : &mut Tensor<f32, [2, 128, 8], Memory::HBM>,
+  weights : &Tensor<bf16, [16, 8], Memory::HBM>
 ) -> void {
   spawn on(Topology::Device) {
     for blk in 0..2 across blocks {
