@@ -357,8 +357,9 @@ impl SmtProver {
 
     /// `lhs << rhs` or `lhs >> rhs` of integers of type `ty`, for a constant `rhs`. `>>` is
     /// arithmetic on a signed type and logical on an unsigned one, so it rounds down, as SMT `div`
-    /// by a positive number does. A shift by a negative count or by the width of the type or more
-    /// has no value.
+    /// by a positive number does. The program takes the count modulo the width of the type. This
+    /// function does not model that: a negative count, or a count of the width or more, gives an
+    /// unknown value.
     fn shift(
         &mut self,
         op: &BinaryOp,

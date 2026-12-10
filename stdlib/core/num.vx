@@ -601,8 +601,7 @@ macro_rules stamp_signed_int {
         return (0 as $t) - self;
       }
 
-      /// Shifted left by `rhs & (bits - 1)`, which is the amount modulo the width. The amount
-      /// is masked first, because LLVM gives poison for a shift by the width or more.
+      /// Shifted left by `rhs & (bits - 1)`, which is the amount modulo the width, as `<<` does.
       pub fn wrapping_shl(self : $t, rhs : $t) -> $t {
         return self << (rhs & (self.bits() - (1 as $t)));
       }
@@ -1186,8 +1185,7 @@ macro_rules stamp_unsigned_int {
         return 0 - self;
       }
 
-      /// Shifted left by `rhs & (bits - 1)`, which is the amount modulo the width. The amount
-      /// is masked first, because LLVM gives poison for a shift by the width or more.
+      /// Shifted left by `rhs & (bits - 1)`, which is the amount modulo the width, as `<<` does.
       pub fn wrapping_shl(self : $t, rhs : $t) -> $t {
         return self << (rhs & (self.bits() - (1 as $t)));
       }

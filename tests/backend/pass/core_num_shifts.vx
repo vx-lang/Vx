@@ -21,6 +21,7 @@
 //
 // The last check is the mask. x86 masks a shift amount itself, so an unmasked shift by 32
 // on an `i32` prints the same value, and only the generated code shows the mask is there.
+// `<<` and `>>` mask the amount too, so a second `and` comes before the shift.
 //
 // RUN: vxc %s --action emit-llvm > %t 2>&1
 // RUN: FileCheck %s --check-prefix=SHL32 < %t
@@ -334,29 +335,37 @@ fn main() -> i32 {
 
 // Each `wrapping_*` method masks the amount to the width minus one before it shifts.
 // SHL32-LABEL: llvm.func hidden @i32$wrapping_shl(
-// SHL32: [[ONE:%[0-9]+]] = llvm.mlir.constant(1 : i32)
+// SHL32-NEXT: [[WIDTH:%[0-9]+]] = llvm.mlir.constant(31 : i32)
+// SHL32-NEXT: [[ONE:%[0-9]+]] = llvm.mlir.constant(1 : i32)
 // SHL32-NEXT: [[BITS:%[0-9]+]] = llvm.call @i32$bits(%arg0)
 // SHL32-NEXT: [[MASK:%[0-9]+]] = llvm.sub [[BITS]], [[ONE]] : i32
 // SHL32-NEXT: [[K:%[0-9]+]] = llvm.and %arg1, [[MASK]] : i32
-// SHL32-NEXT: llvm.shl %arg0, [[K]] : i32
+// SHL32-NEXT: [[K2:%[0-9]+]] = llvm.and [[K]], [[WIDTH]] : i32
+// SHL32-NEXT: llvm.shl %arg0, [[K2]] : i32
 // SHR32-LABEL: llvm.func hidden @i32$wrapping_shr(
-// SHR32: [[ONE:%[0-9]+]] = llvm.mlir.constant(1 : i32)
+// SHR32-NEXT: [[WIDTH:%[0-9]+]] = llvm.mlir.constant(31 : i32)
+// SHR32-NEXT: [[ONE:%[0-9]+]] = llvm.mlir.constant(1 : i32)
 // SHR32-NEXT: [[BITS:%[0-9]+]] = llvm.call @i32$bits(%arg0)
 // SHR32-NEXT: [[MASK:%[0-9]+]] = llvm.sub [[BITS]], [[ONE]] : i32
 // SHR32-NEXT: [[K:%[0-9]+]] = llvm.and %arg1, [[MASK]] : i32
-// SHR32-NEXT: llvm.ashr %arg0, [[K]] : i32
+// SHR32-NEXT: [[K2:%[0-9]+]] = llvm.and [[K]], [[WIDTH]] : i32
+// SHR32-NEXT: llvm.ashr %arg0, [[K2]] : i32
 // SHL64-LABEL: llvm.func hidden @i64$wrapping_shl(
-// SHL64: [[ONE:%[0-9]+]] = llvm.mlir.constant(1 : i64)
+// SHL64-NEXT: [[ONE:%[0-9]+]] = llvm.mlir.constant(1 : i64)
+// SHL64-NEXT: [[WIDTH:%[0-9]+]] = llvm.mlir.constant(63 : i64)
 // SHL64-NEXT: [[BITS:%[0-9]+]] = llvm.call @i64$bits(%arg0)
 // SHL64-NEXT: [[MASK:%[0-9]+]] = llvm.sub [[BITS]], [[ONE]] : i64
 // SHL64-NEXT: [[K:%[0-9]+]] = llvm.and %arg1, [[MASK]] : i64
-// SHL64-NEXT: llvm.shl %arg0, [[K]] : i64
+// SHL64-NEXT: [[K2:%[0-9]+]] = llvm.and [[K]], [[WIDTH]] : i64
+// SHL64-NEXT: llvm.shl %arg0, [[K2]] : i64
 // SHR64-LABEL: llvm.func hidden @i64$wrapping_shr(
-// SHR64: [[ONE:%[0-9]+]] = llvm.mlir.constant(1 : i64)
+// SHR64-NEXT: [[ONE:%[0-9]+]] = llvm.mlir.constant(1 : i64)
+// SHR64-NEXT: [[WIDTH:%[0-9]+]] = llvm.mlir.constant(63 : i64)
 // SHR64-NEXT: [[BITS:%[0-9]+]] = llvm.call @i64$bits(%arg0)
 // SHR64-NEXT: [[MASK:%[0-9]+]] = llvm.sub [[BITS]], [[ONE]] : i64
 // SHR64-NEXT: [[K:%[0-9]+]] = llvm.and %arg1, [[MASK]] : i64
-// SHR64-NEXT: llvm.ashr %arg0, [[K]] : i64
+// SHR64-NEXT: [[K2:%[0-9]+]] = llvm.and [[K]], [[WIDTH]] : i64
+// SHR64-NEXT: llvm.ashr %arg0, [[K2]] : i64
 // SHLUSIZE-LABEL: llvm.func hidden @usize$wrapping_shl(
 // SHLUSIZE: [[MASK:%[0-9]+]] = llvm.mlir.constant(63 : i64)
 // SHLUSIZE: [[K:%[0-9]+]] = llvm.and %arg1, [[MASK]] : i64
