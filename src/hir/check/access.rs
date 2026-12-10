@@ -1875,11 +1875,12 @@ impl<'a> TypeChecker<'a> {
                 );
                 self.checking_assign_lhs = lhs;
 
-                // `p[i]` on a `&mut f32` reads the buffer that `p` points into, as a pointer does.
-                // A `Ref` or a `Pinned` number has no index: the code generators cannot read one.
-                let number_by_reference = match &obj_ty {
-                    Type::Borrow { inner, .. } => matches!(**inner, Type::Scalar(_)),
-                    _ => false,
+                // A reference to a number points to one number, so `r[1]` for `r : &f32` gets E3004.
+                let reference_to_a_number = match &obj_ty {
+                    Type::Borrow { inner, .. } if matches!(**inner, Type::Scalar(_)) => {
+                        Some(obj_ty.clone())
+                    }
+                    _ => None,
                 };
                 // Look through a Pinned/Ref device wrapper to the underlying tensor so that
                 // indexing a transferred tensor follows the same rule as a local one.
@@ -2048,10 +2049,6 @@ impl<'a> TypeChecker<'a> {
                         return t;
                     }
                     elem
-                } else if let (Type::Scalar(el_ty), true) = (&base, number_by_reference) {
-                    // Only a reference to a number has an index. Any other number, such as
-                    // `x[0]` for an `f32 x` or `q[0][0][0]` for a 2-D `q`, gets E3004 below.
-                    Type::Scalar(el_ty.clone())
                 } else if base == Type::Unknown {
                     // Already-reported failure upstream; stay quiet (#294).
                     Type::Unknown
@@ -2063,9 +2060,17 @@ impl<'a> TypeChecker<'a> {
                     // worse than an error, because it is discovered by the numbers being
                     // wrong somewhere else entirely.
                     if !self.speculating {
+                        let message = match reference_to_a_number {
+                            Some(r) => format!(
+                                "Cannot index a value of type {r}: a reference to a number points \
+                                 to one number only. To read a buffer, use a Vec, a tensor or a \
+                                 raw pointer in unsafe code"
+                            ),
+                            None => format!("Cannot index a value of type {}", base),
+                        };
                         self.errors.error_with_code(
                             crate::diagnostic::DiagnosticCode::E3004,
-                            format!("Cannot index a value of type {}", base),
+                            message,
                             Some(crate::diagnostic::SourceSpan::from_ast_span(&ix_span)),
                         );
                     }
