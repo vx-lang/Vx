@@ -914,10 +914,10 @@ impl<'a> TypeChecker<'a> {
             return;
         }
         match expr {
-            Expr::Identifier(id) => {
-                if self.type_can_hold_reference(&self.check_expr_type_probe(expr)) {
-                    out.push(id.name.to_string());
-                }
+            Expr::Identifier(id)
+                if self.type_can_hold_reference(&self.check_expr_type_probe(expr)) =>
+            {
+                out.push(id.name.to_string());
             }
             Expr::MemberAccess(m) => {
                 if let Some((base, _)) = Self::extract_base_and_path(expr) {
