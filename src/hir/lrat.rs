@@ -13,7 +13,8 @@
 //
 //===----------------------------------------------------------------------===//
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// One step of an LRAT proof.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,33 +50,217 @@ pub enum CheckError {
 /// Checks that `steps` prove that the clauses of `formula` have no solution. Clause `i` of the
 /// formula, from 0, has the id `i + 1`.
 pub fn check(formula: &[Vec<i32>], steps: &[Step]) -> Result<(), CheckError> {
-    let mut clauses: HashMap<u64, Vec<i32>> = HashMap::new();
-    for (i, c) in formula.iter().enumerate() {
-        clauses.insert(i as u64 + 1, c.clone());
+    check_on_threads(formula, steps, 1)
+}
+
+/// Gives the same answer as `check`, with the unit propagation of the steps on `threads` threads.
+///
+/// The check of a step needs only its clause and the clauses that its hints name. So a first
+/// pass, in order, finds the steps that add and delete each clause. Then the threads check the
+/// steps by unit propagation, and the first step that fails gives the answer.
+pub fn check_on_threads(
+    formula: &[Vec<i32>],
+    steps: &[Step],
+    threads: usize,
+) -> Result<(), CheckError> {
+    check_in_chunks(formula, steps, threads, CHUNK)
+}
+
+/// The number of steps that a thread takes at a time.
+const CHUNK: usize = 1024;
+
+fn check_in_chunks(
+    formula: &[Vec<i32>],
+    steps: &[Step],
+    threads: usize,
+    chunk: usize,
+) -> Result<(), CheckError> {
+    let plan = Plan::new(formula, steps);
+    match plan.first_failure(threads.max(1), chunk) {
+        Some(error) => Err(error),
+        None => plan.end,
     }
-    let mut last_id = formula.len() as u64;
-    let mut values = Values::default();
-    for step in steps {
-        match step {
-            Step::Delete { ids } => {
-                for id in ids {
-                    clauses.remove(id);
+}
+
+/// A step that adds a clause.
+struct StepCheck<'a> {
+    id: u64,
+    clause: &'a [i32],
+    hints: &'a [i64],
+}
+
+/// What the first pass of a check finds.
+struct Plan<'a> {
+    /// The clauses that a hint can name: the clauses of the formula, then the clause of each step
+    /// of `checks`. So `checks[i]` adds `clauses[formula_len + i]`.
+    clauses: Vec<&'a [i32]>,
+    formula_len: usize,
+    /// The index in `clauses` of each added clause, by its id.
+    added: FxHashMap<u64, u32>,
+    /// For each clause, the position in `checks` of the first step after its deletion.
+    gone_from: Vec<usize>,
+    /// The steps to check by unit propagation, in the order of the proof.
+    checks: Vec<StepCheck<'a>>,
+    /// The answer when each step of `checks` holds.
+    end: Result<(), CheckError>,
+}
+
+impl<'a> Plan<'a> {
+    fn new(formula: &'a [Vec<i32>], steps: &'a [Step]) -> Self {
+        let mut plan = Plan {
+            clauses: formula.iter().map(Vec::as_slice).collect(),
+            formula_len: formula.len(),
+            added: FxHashMap::default(),
+            gone_from: vec![usize::MAX; formula.len()],
+            checks: Vec::new(),
+            end: Err(CheckError::NoEmptyClause),
+        };
+        let mut last_id = formula.len() as u64;
+        for step in steps {
+            match step {
+                Step::Delete { ids } => {
+                    for &id in ids {
+                        if let Some(k) = plan.index_of(id) {
+                            plan.gone_from[k] = plan.gone_from[k].min(plan.checks.len());
+                        }
+                    }
+                }
+                Step::Add { id, clause, hints } => {
+                    if *id <= last_id {
+                        plan.end = Err(CheckError::IdNotIncreasing { id: *id });
+                        break;
+                    }
+                    last_id = *id;
+                    plan.checks.push(StepCheck {
+                        id: *id,
+                        clause,
+                        hints,
+                    });
+                    if clause.is_empty() {
+                        plan.end = Ok(());
+                        break;
+                    }
+                    assert!(
+                        plan.clauses.len() < u32::MAX as usize,
+                        "an LRAT proof has more than 2^32 - 1 clauses"
+                    );
+                    plan.added.insert(*id, plan.clauses.len() as u32);
+                    plan.clauses.push(clause);
+                    plan.gone_from.push(usize::MAX);
                 }
             }
-            Step::Add { id, clause, hints } => {
-                if *id <= last_id {
-                    return Err(CheckError::IdNotIncreasing { id: *id });
+        }
+        plan
+    }
+
+    /// The index in `clauses` of the clause with the id `id`, if the formula has it or a step
+    /// added it.
+    fn index_of(&self, id: u64) -> Option<usize> {
+        if id >= 1 && id <= self.formula_len as u64 {
+            return Some(id as usize - 1);
+        }
+        self.added.get(&id).map(|&k| k as usize)
+    }
+
+    /// The clause that `hint` names, for the step at position `at` in `checks`: a clause of the
+    /// formula or of an earlier step, that no step before `at` deleted.
+    fn clause_of_hint(&self, hint: i64, at: usize) -> Option<&'a [i32]> {
+        let k = self.index_of(u64::try_from(hint).ok()?)?;
+        (k < self.formula_len + at && at < self.gone_from[k]).then(|| self.clauses[k])
+    }
+
+    /// The error of the first step of `checks` that does not hold. `threads` threads take the
+    /// steps in chunks of `chunk` steps, in order.
+    fn first_failure(&self, threads: usize, chunk: usize) -> Option<CheckError> {
+        let next_chunk = AtomicUsize::new(0);
+        // The position in `checks` of the first step that failed so far.
+        let first = AtomicUsize::new(usize::MAX);
+        let run = || self.check_chunks(chunk, &next_chunk, &first);
+        let failures: Vec<Option<(usize, CheckError)>> = if threads == 1 {
+            vec![run()]
+        } else {
+            std::thread::scope(|s| {
+                let handles: Vec<_> = (0..threads).map(|_| s.spawn(run)).collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("a thread of the LRAT check panicked"))
+                    .collect()
+            })
+        };
+        failures
+            .into_iter()
+            .flatten()
+            .min_by_key(|(at, _)| *at)
+            .map(|(_, error)| error)
+    }
+
+    /// Checks chunks of steps until none is left. Gives the first step of these chunks that
+    /// fails, with its position in `checks`. A chunk after a failed step is not checked.
+    fn check_chunks(
+        &self,
+        chunk: usize,
+        next_chunk: &AtomicUsize,
+        first: &AtomicUsize,
+    ) -> Option<(usize, CheckError)> {
+        let mut values = Values::default();
+        loop {
+            let start = next_chunk.fetch_add(1, Ordering::Relaxed) * chunk;
+            if start >= self.checks.len() || start > first.load(Ordering::Relaxed) {
+                return None;
+            }
+            for at in start..(start + chunk).min(self.checks.len()) {
+                if let Err(error) = self.check_step(at, &mut values) {
+                    first.fetch_min(at, Ordering::Relaxed);
+                    return Some((at, error));
                 }
-                last_id = *id;
-                check_step(*id, clause, hints, &clauses, &mut values)?;
-                if clause.is_empty() {
-                    return Ok(());
-                }
-                clauses.insert(*id, clause.clone());
             }
         }
     }
-    Err(CheckError::NoEmptyClause)
+
+    /// Checks one step by unit propagation: each literal of its clause is false, each hint but
+    /// the last forces one literal, and then a hint has only false literals.
+    fn check_step(&self, at: usize, values: &mut Values) -> Result<(), CheckError> {
+        let result = self.propagate_hints(at, values);
+        values.clear();
+        result
+    }
+
+    fn propagate_hints(&self, at: usize, values: &mut Values) -> Result<(), CheckError> {
+        let step = &self.checks[at];
+        let id = step.id;
+        for &lit in step.clause {
+            assert!(lit != 0, "a literal of an LRAT step is 0");
+            if values.of_literal(lit) == 1 {
+                // The clause has a literal and its negation, so it always holds.
+                return Ok(());
+            }
+            values.make_true(-lit);
+        }
+        for &hint in step.hints {
+            if hint < 0 {
+                return Err(CheckError::RatStep { id });
+            }
+            let Some(hinted) = self.clause_of_hint(hint, at) else {
+                return Err(CheckError::UnknownHint { id, hint });
+            };
+            let mut open = None;
+            for &lit in hinted {
+                match values.of_literal(lit) {
+                    1 => return Err(CheckError::BadHint { id, hint }),
+                    0 if open.is_some_and(|o| o != lit) => {
+                        return Err(CheckError::BadHint { id, hint })
+                    }
+                    0 => open = Some(lit),
+                    _ => {}
+                }
+            }
+            match open {
+                None => return Ok(()),
+                Some(lit) => values.make_true(lit),
+            }
+        }
+        Err(CheckError::NotImplied { id })
+    }
 }
 
 /// The values of the variables during the check of one step: 1 for true, -1 for false.
@@ -115,61 +300,6 @@ impl Values {
         }
         self.touched.clear();
     }
-}
-
-/// Checks one step by unit propagation: each literal of `clause` is false, each hint but the last
-/// forces one literal, and then a hint has only false literals.
-fn check_step(
-    id: u64,
-    clause: &[i32],
-    hints: &[i64],
-    clauses: &HashMap<u64, Vec<i32>>,
-    values: &mut Values,
-) -> Result<(), CheckError> {
-    let result = propagate_hints(id, clause, hints, clauses, values);
-    values.clear();
-    result
-}
-
-fn propagate_hints(
-    id: u64,
-    clause: &[i32],
-    hints: &[i64],
-    clauses: &HashMap<u64, Vec<i32>>,
-    values: &mut Values,
-) -> Result<(), CheckError> {
-    for &lit in clause {
-        assert!(lit != 0, "a literal of an LRAT step is 0");
-        if values.of_literal(lit) == 1 {
-            // The clause has a literal and its negation, so it always holds.
-            return Ok(());
-        }
-        values.make_true(-lit);
-    }
-    for &hint in hints {
-        if hint < 0 {
-            return Err(CheckError::RatStep { id });
-        }
-        let Some(hinted) = clauses.get(&(hint as u64)) else {
-            return Err(CheckError::UnknownHint { id, hint });
-        };
-        let mut open = None;
-        for &lit in hinted {
-            match values.of_literal(lit) {
-                1 => return Err(CheckError::BadHint { id, hint }),
-                0 if open.is_some_and(|o| o != lit) => {
-                    return Err(CheckError::BadHint { id, hint })
-                }
-                0 => open = Some(lit),
-                _ => {}
-            }
-        }
-        match open {
-            None => return Ok(()),
-            Some(lit) => values.make_true(lit),
-        }
-    }
-    Err(CheckError::NotImplied { id })
 }
 
 /// Why a text is not a formula in the DIMACS CNF format or an LRAT proof.
@@ -233,6 +363,67 @@ pub fn parse_lrat(text: &str) -> Result<Vec<Step>, FormatError> {
     Ok(steps)
 }
 
+/// Gives the same steps as `parse_lrat`, with parts of `text` parsed on `threads` threads.
+pub fn parse_lrat_on_threads(text: &str, threads: usize) -> Result<Vec<Step>, FormatError> {
+    if threads <= 1 {
+        return parse_lrat(text);
+    }
+    let parts = split_at_line_ends(text, threads);
+    let parsed: Vec<Result<Vec<Step>, FormatError>> = std::thread::scope(|s| {
+        let handles: Vec<_> = parts
+            .iter()
+            .map(|&part| s.spawn(move || parse_lrat(part)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .expect("a thread that parses an LRAT proof panicked")
+            })
+            .collect()
+    });
+    let mut steps = Vec::with_capacity(parsed.iter().map(|p| p.as_ref().map_or(0, Vec::len)).sum());
+    let mut part_start = 0;
+    for (part, result) in parts.iter().zip(parsed) {
+        match result {
+            Ok(part_steps) => steps.extend(part_steps),
+            Err(e) => {
+                // Each part before this one ends with a line end.
+                let lines_before = text.as_bytes()[..part_start]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count();
+                return Err(FormatError {
+                    line: lines_before + e.line,
+                    reason: e.reason,
+                });
+            }
+        }
+        part_start += part.len();
+    }
+    Ok(steps)
+}
+
+/// Splits `text` into at most `parts` parts of about the same size. Each part but the last ends
+/// with a line end.
+fn split_at_line_ends(text: &str, parts: usize) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    for k in 1..parts {
+        let target = (text.len() * k / parts).max(start);
+        let end = match text.as_bytes()[target..].iter().position(|&b| b == b'\n') {
+            Some(i) => target + i + 1,
+            None => text.len(),
+        };
+        if end > start {
+            out.push(&text[start..end]);
+            start = end;
+        }
+    }
+    out.push(&text[start..]);
+    out
+}
+
 /// The numbers of `words` up to the first 0, and the number of words that they and the 0 take.
 fn numbers_to_zero<T: std::str::FromStr + PartialEq + Default>(
     words: &[&str],
@@ -281,15 +472,97 @@ mod tests {
         vec![vec![1, 2], vec![-1], vec![-2]]
     }
 
+    /// The answer of `check`. Each number of threads, with chunks of 1, 2 or 5 steps, must give
+    /// the same answer.
+    fn check_each_way(formula: &[Vec<i32>], steps: &[Step]) -> Result<(), CheckError> {
+        let answer = check(formula, steps);
+        for threads in [2, 3, 8] {
+            for chunk in [1, 2, 5] {
+                assert_eq!(
+                    check_in_chunks(formula, steps, threads, chunk),
+                    answer,
+                    "{threads} threads, chunks of {chunk} steps"
+                );
+            }
+        }
+        answer
+    }
+
+    #[test]
+    fn the_first_step_that_fails_gives_the_answer() {
+        // About 1 step in 130 fails. Many threads check the steps in small chunks, so a thread
+        // can find a later failed step before another thread finds an earlier one.
+        let mut seed = 1u64;
+        let mut proofs_with_a_failure = 0;
+        for _ in 0..100 {
+            let mut steps = Vec::new();
+            let mut first = None;
+            for id in 3..203 {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                // A step with the clause `x1` assumes that x1 is false. Then clause 1, `x1`, is
+                // false, and clause 2, `not x1`, is true.
+                let (step, error) = match (seed >> 33) % 400 {
+                    0 => (add(id, &[1], &[2]), CheckError::BadHint { id, hint: 2 }),
+                    1 => (add(id, &[2], &[]), CheckError::NotImplied { id }),
+                    2 => (
+                        add(id, &[1], &[1000]),
+                        CheckError::UnknownHint { id, hint: 1000 },
+                    ),
+                    _ => {
+                        steps.push(add(id, &[1], &[1]));
+                        continue;
+                    }
+                };
+                steps.push(step);
+                first.get_or_insert(error);
+            }
+            steps.push(add(203, &[], &[1, 2]));
+            proofs_with_a_failure += usize::from(first.is_some());
+            let expected = first.map_or(Ok(()), Err);
+            assert_eq!(check_each_way(&contradiction(), &steps), expected);
+        }
+        // Both kinds of proof occur.
+        assert!(proofs_with_a_failure > 0 && proofs_with_a_failure < 100);
+    }
+
+    #[test]
+    fn the_check_reads_no_hint_after_the_one_that_ends_it() {
+        // Clauses 1 and 2 give a conflict, so the check stops before hint 99.
+        assert_eq!(
+            check_each_way(&contradiction(), &[add(3, &[], &[1, 2, 99])]),
+            Ok(())
+        );
+        // Clause 1 has two literals with no value, and the check stops there.
+        assert_eq!(
+            check_each_way(&two_units(), &[add(4, &[], &[1, 99])]),
+            Err(CheckError::BadHint { id: 4, hint: 1 })
+        );
+    }
+
+    #[test]
+    fn a_step_that_fails_comes_before_a_later_id_that_does_not_increase() {
+        // Step 4 cites `not x1`, which is true, so it fails before the id 4 repeats.
+        let steps = [add(4, &[1], &[2]), add(4, &[], &[2, 3, 1])];
+        assert_eq!(
+            check_each_way(&two_units(), &steps),
+            Err(CheckError::BadHint { id: 4, hint: 2 })
+        );
+    }
+
     #[test]
     fn a_proof_of_the_empty_clause_is_valid() {
-        assert_eq!(check(&contradiction(), &[add(3, &[], &[1, 2])]), Ok(()));
+        assert_eq!(
+            check_each_way(&contradiction(), &[add(3, &[], &[1, 2])]),
+            Ok(())
+        );
     }
 
     #[test]
     fn a_step_whose_hints_force_no_conflict_is_not_valid() {
         assert_eq!(
-            check(&contradiction(), &[add(3, &[], &[1])]),
+            check_each_way(&contradiction(), &[add(3, &[], &[1])]),
             Err(CheckError::NotImplied { id: 3 })
         );
     }
@@ -298,17 +571,20 @@ mod tests {
     fn a_hint_must_force_a_literal_when_the_check_reaches_it() {
         // In this order, clause 1 has two literals with no value when the check reaches it.
         assert_eq!(
-            check(&two_units(), &[add(4, &[], &[1, 2, 3])]),
+            check_each_way(&two_units(), &[add(4, &[], &[1, 2, 3])]),
             Err(CheckError::BadHint { id: 4, hint: 1 })
         );
-        assert_eq!(check(&two_units(), &[add(4, &[], &[2, 3, 1])]), Ok(()));
+        assert_eq!(
+            check_each_way(&two_units(), &[add(4, &[], &[2, 3, 1])]),
+            Ok(())
+        );
     }
 
     #[test]
     fn a_hint_that_is_true_is_not_valid() {
         // The step assumes that x1 is false, so `not x1` is true.
         assert_eq!(
-            check(&two_units(), &[add(4, &[1], &[2])]),
+            check_each_way(&two_units(), &[add(4, &[1], &[2])]),
             Err(CheckError::BadHint { id: 4, hint: 2 })
         );
     }
@@ -317,18 +593,34 @@ mod tests {
     fn a_learned_clause_can_be_a_hint_of_a_later_step() {
         // x1 follows from clauses 1 and 3. Then x1 and clause 2 give the empty clause.
         let steps = [add(4, &[1], &[3, 1]), add(5, &[], &[4, 2])];
-        assert_eq!(check(&two_units(), &steps), Ok(()));
+        assert_eq!(check_each_way(&two_units(), &steps), Ok(()));
     }
 
     #[test]
     fn a_hint_must_name_an_older_clause_that_exists() {
         assert_eq!(
-            check(&contradiction(), &[add(3, &[], &[1, 9])]),
+            check_each_way(&contradiction(), &[add(3, &[], &[1, 9])]),
             Err(CheckError::UnknownHint { id: 3, hint: 9 })
         );
         assert_eq!(
-            check(&contradiction(), &[add(3, &[], &[1, 3])]),
+            check_each_way(&contradiction(), &[add(3, &[], &[1, 3])]),
             Err(CheckError::UnknownHint { id: 3, hint: 3 })
+        );
+        // Step 4 cites its own clause, `x1`, which the step assumes false.
+        let steps = [add(4, &[1], &[4]), add(5, &[], &[4, 2])];
+        assert_eq!(
+            check_each_way(&two_units(), &steps),
+            Err(CheckError::UnknownHint { id: 4, hint: 4 })
+        );
+        // Step 4 cites the clause of step 5.
+        let steps = [
+            add(4, &[1], &[5]),
+            add(5, &[1], &[3, 1]),
+            add(6, &[], &[5, 2]),
+        ];
+        assert_eq!(
+            check_each_way(&two_units(), &steps),
+            Err(CheckError::UnknownHint { id: 4, hint: 5 })
         );
     }
 
@@ -336,7 +628,7 @@ mod tests {
     fn a_deleted_clause_is_not_a_hint() {
         let steps = [Step::Delete { ids: vec![2] }, add(3, &[], &[1, 2])];
         assert_eq!(
-            check(&contradiction(), &steps),
+            check_each_way(&contradiction(), &steps),
             Err(CheckError::UnknownHint { id: 3, hint: 2 })
         );
     }
@@ -344,12 +636,12 @@ mod tests {
     #[test]
     fn ids_must_increase() {
         assert_eq!(
-            check(&contradiction(), &[add(2, &[], &[1])]),
+            check_each_way(&contradiction(), &[add(2, &[], &[1])]),
             Err(CheckError::IdNotIncreasing { id: 2 })
         );
         let steps = [add(4, &[1], &[3, 1]), add(4, &[], &[4, 2])];
         assert_eq!(
-            check(&two_units(), &steps),
+            check_each_way(&two_units(), &steps),
             Err(CheckError::IdNotIncreasing { id: 4 })
         );
     }
@@ -360,7 +652,7 @@ mod tests {
         // false, and step 5 would look valid.
         let steps = [add(4, &[1], &[3, 1]), add(5, &[], &[4])];
         assert_eq!(
-            check(&two_units(), &steps),
+            check_each_way(&two_units(), &steps),
             Err(CheckError::NotImplied { id: 5 })
         );
     }
@@ -368,15 +660,22 @@ mod tests {
     #[test]
     fn a_proof_must_reach_the_empty_clause() {
         assert_eq!(
-            check(&two_units(), &[add(4, &[1], &[3, 1])]),
+            check_each_way(&two_units(), &[add(4, &[1], &[3, 1])]),
             Err(CheckError::NoEmptyClause)
         );
     }
 
     #[test]
+    fn the_steps_after_the_empty_clause_are_not_checked() {
+        // Step 4 has no hints, so it would fail.
+        let steps = [add(3, &[], &[1, 2]), add(4, &[1], &[])];
+        assert_eq!(check_each_way(&contradiction(), &steps), Ok(()));
+    }
+
+    #[test]
     fn a_rat_step_is_reported() {
         assert_eq!(
-            check(&contradiction(), &[add(3, &[], &[-1])]),
+            check_each_way(&contradiction(), &[add(3, &[], &[-1])]),
             Err(CheckError::RatStep { id: 3 })
         );
     }
@@ -385,13 +684,34 @@ mod tests {
     fn a_repeated_literal_counts_once() {
         // Clause 1 forces x1, although x1 is in it twice.
         let formula = vec![vec![1, 1], vec![-1]];
-        assert_eq!(check(&formula, &[add(3, &[], &[1, 2])]), Ok(()));
+        assert_eq!(check_each_way(&formula, &[add(3, &[], &[1, 2])]), Ok(()));
     }
 
     #[test]
     fn a_step_with_a_literal_and_its_negation_always_holds() {
         let steps = [add(4, &[1, -1], &[]), add(5, &[], &[2, 3, 1])];
-        assert_eq!(check(&two_units(), &steps), Ok(()));
+        assert_eq!(check_each_way(&two_units(), &steps), Ok(()));
+    }
+
+    #[test]
+    fn a_proof_parses_the_same_on_each_number_of_threads() {
+        let text = "c a comment\n4 1 0 3 1 0\n\n4 d 3 0\r\n5 0 4 2 0\n6 2 0 1 0\n7 -2 0 3 0\n";
+        let steps = parse_lrat(text).unwrap();
+        assert_eq!(steps.len(), 5);
+        for threads in 1..=8 {
+            assert_eq!(parse_lrat_on_threads(text, threads), Ok(steps.clone()));
+        }
+        // The line of an error counts the lines of the parts before its part.
+        let bad = "4 1 0 3 1 0\n5 0 4 2 0\n6 2 0 1 0\n7 x 0 3 0\n";
+        for threads in 1..=8 {
+            assert_eq!(
+                parse_lrat_on_threads(bad, threads),
+                Err(FormatError {
+                    line: 4,
+                    reason: "`x` is not a number".to_string()
+                })
+            );
+        }
     }
 
     #[test]
@@ -409,7 +729,7 @@ mod tests {
                 add(5, &[], &[4, 2])
             ]
         );
-        assert_eq!(check(&formula, &steps), Ok(()));
+        assert_eq!(check_each_way(&formula, &steps), Ok(()));
         assert_eq!(
             parse_lrat("4 1 x 0\n"),
             Err(FormatError {
