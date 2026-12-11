@@ -1532,6 +1532,7 @@ impl<'a> Parser<'a> {
                                     length: token.length,
                                     expansion: self.expansion(),
                                 },
+                                has_suffix: el_ty.is_some(),
                             }),
                             ty: el_ty,
                             span: crate::syntax::Span {

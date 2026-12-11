@@ -165,9 +165,8 @@ pub struct NumberExpr {
     pub value: Symbol,
     pub ty: Option<ElementType>,
     pub span: Span,
-    /// How and where the program wrote the number, for an error message. `None` for a literal
-    /// the compiler made. Left out of `==`: a parsed `0xA` and a synthesised `10` are the same
-    /// dimension.
+    /// How and where the program wrote the number. `None` for a literal the compiler made.
+    /// Left out of `==`: a parsed `0xA` and a synthesised `10` are the same dimension.
     pub written: Option<WrittenNumber>,
 }
 
@@ -178,6 +177,9 @@ pub struct WrittenNumber {
     pub text: Symbol,
     /// Where the literal is.
     pub span: Span,
+    /// Whether the literal has a type suffix, as `5u64` has. The suffix fixes the type, so an
+    /// argument does not take the type of its parameter.
+    pub has_suffix: bool,
 }
 
 impl PartialEq for NumberExpr {
@@ -194,6 +196,11 @@ impl NumberExpr {
             ty,
             span,
         }
+    }
+
+    /// Whether the program wrote a type suffix on this literal, as in `5u64`.
+    pub fn has_suffix(&self) -> bool {
+        self.written.as_ref().is_some_and(|w| w.has_suffix)
     }
 }
 
