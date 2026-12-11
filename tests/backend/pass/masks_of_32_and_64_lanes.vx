@@ -1,0 +1,57 @@
+//===- masks_of_32_and_64_lanes.vx - Vx Compiler -------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `to_bitmask`, `any` and `all` work on masks of 32 and 64 lanes, with both code generators.
+// The last lane sets the top bit, and a 16-lane mask still works. After `opt -O3`, the mask of
+// 64 lanes is one bitcast to `i64`, with no `i128` left from the widening in `to_bitmask`.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s
+// RUN: vxc --legacy-codegen %s 2>&1 | FileCheck %s
+// RUN: vxc %s -O3 --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | opt -passes='default<O3>' -S | FileCheck %s --check-prefix=IR
+// CHECK-NOT: declined
+// CHECK: 64 lanes 9223372045444710401 true false{{$}}
+// CHECK-NEXT: 64 lanes true 18446744073709551615 true true{{$}}
+// CHECK-NEXT: 32 lanes 2147483649 true false{{$}}
+// CHECK-NEXT: 32 lanes none 0 false false{{$}}
+// CHECK-NEXT: 16 lanes 32768{{$}}
+// IR-LABEL: define i64 @bytes_equal_to(
+// IR-NOT: i128
+// IR: bitcast <64 x i1> %{{.*}} to i64
+// IR-NOT: i128
+// IR: ret i64
+
+import core::simd;
+
+pub extern fn bytes_equal_to(v : <64 x u8>, b : u8) -> u64 {
+  return (v == splat(b)).to_bitmask();
+}
+
+fn main() -> i32 {
+  // Lanes 0, 33 and 63: bits 0, 33 and 63.
+  let mut v : <64 x u8> = splat(0u8);
+  v[0] = 7u8;
+  v[33] = 7u8;
+  v[63] = 7u8;
+  let m = v == splat(7u8);
+  println!("64 lanes {} {} {}", m.to_bitmask(), m.any(), m.all());
+  let every = v == v;
+  println!("64 lanes true {} {} {}", every.to_bitmask(), every.any(), every.all());
+
+  // Lanes 0 and 31: bits 0 and 31.
+  let mut w : <32 x i8> = splat(0i8);
+  w[0] = 1i8;
+  w[31] = 1i8;
+  let n = w == splat(1i8);
+  println!("32 lanes {} {} {}", n.to_bitmask(), n.any(), n.all());
+  let none = w == splat(5i8);
+  println!("32 lanes none {} {} {}", none.to_bitmask(), none.any(), none.all());
+
+  let mut x : <16 x u8> = splat(0u8);
+  x[15] = 1u8;
+  println!("16 lanes {}", (x == splat(1u8)).to_bitmask());
+  return 0;
+}

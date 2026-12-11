@@ -233,10 +233,13 @@ macro_rules stamp_mask {
       /// The lanes as the bits of a number: bit `k` is 1 when lane `k` is true. The other bits
       /// are 0.
       pub fn to_bitmask(self : <$n x bool>) -> u64 {
+        // `zext` needs a wider type, and the bits of 64 lanes are already an `i64`. So the bits
+        // go through `i128`. LLVM folds the `zext` and the `trunc` away.
         return unsafe {
           mlir!( inputs : (%a = self : vector<$n x i1>), returns : u64, dialects : ["llvm"]) {
             %b = llvm.bitcast %a : vector<$n x i1> to $bits
-            %r = llvm.zext %b : $bits to i64
+            %w = llvm.zext %b : $bits to i128
+            %r = llvm.trunc %w : i128 to i64
             macro.yield %r : i64
           }
         };
@@ -341,3 +344,5 @@ stamp_mask!(2, i2);
 stamp_mask!(4, i4);
 stamp_mask!(8, i8);
 stamp_mask!(16, i16);
+stamp_mask!(32, i32);
+stamp_mask!(64, i64);
