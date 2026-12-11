@@ -214,7 +214,9 @@ fn run_frontend_on(
     // their return provenance (#243). Refill from the full modules (bodies intact) before the
     // parallel check reads it. The map is frozen after this point — the per-function checkers only
     // read it, preserving the lock-free `type_check_phase`.
-    timed("return_prov", || env.annotate_return_provenances(&modules));
+    timed("return_prov", || {
+        env.annotate_return_provenances_with_parallelism(&modules, !sched.is_seq())
+    });
     // The bodies compile-time evaluation runs, for the same reason: `clone_signature` above
     // strips them, so an `assert` calling a function in the same module had nothing to walk.
     // Only what a `comptime` block or an `assert` can reach is copied.
