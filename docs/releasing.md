@@ -3,8 +3,8 @@
 These are the steps of a release, for example v0.0.7.
 
 1. Open a PR that changes the version in `Cargo.toml`, `Cargo.lock`, `README.md`,
-   `scripts/release/package.sh`, `www/install.sh`, `www/book/src/building.md` and
-   `www/book/src/getting-started.md`.
+   `scripts/release/package.sh`, `www/install.sh`, `www/book/src/building.md`,
+   `www/book/src/getting-started.md`, `docs/INSTALL.md` and `docker/Dockerfile.runtime`.
 1. After the PR merges, tag its commit on `main` and push the tag:
    `git tag v0.0.7 <commit> && git push origin v0.0.7`. The tag starts
    `.github/workflows/release.yml`. It builds the toolchains for macOS, Linux and Linux with CUDA,
