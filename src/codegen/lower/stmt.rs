@@ -1642,7 +1642,8 @@ impl<'c> LowerToMelior<'c> for CompoundAssignStmt {
             actual_rhs =
                 crate::codegen::lower::shift_amount_modulo_width(gen, &block, elem, actual_rhs)?;
         }
-        let checked = if *operand_ty == Some(syntax::ElementType::USize) {
+        // Lanes of `usize` have no range check yet, as in the flat code generator.
+        let checked = if *operand_ty == Some(syntax::ElementType::USize) && !ty.is_vector() {
             crate::codegen::lower::lower_usize_checked(gen, &block, op, lhs_val, actual_rhs)?
         } else {
             None

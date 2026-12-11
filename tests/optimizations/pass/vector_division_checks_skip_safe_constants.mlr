@@ -1,0 +1,89 @@
+// RUN: vx-opt %s --pass-pipeline="builtin.module(vx-check-integer-division)" | FileCheck %s
+// RUN: vx-opt %s --pass-pipeline="builtin.module(vx-check-integer-division,convert-vx-to-standard)" | FileCheck %s --check-prefix=STD
+
+// Vector integer division checks skip constant divisors that cannot divide by zero or overflow.
+// A constant divisor with a zero lane keeps only the zero check, and one with a -1 lane keeps
+// only the overflow check. A constant `MIN % -1` keeps its check after `convert-vx-to-standard`,
+// and `materializeGpuKernels` drops division checks from the GPU module while keeping user asserts.
+
+module {
+  // CHECK-LABEL: func.func @safe_broadcast(
+  // CHECK-NOT: cf.assert
+  // CHECK: arith.divsi
+  func.func @safe_broadcast(%a: vector<4xi32>) -> vector<4xi32> {
+    %c3 = arith.constant 3 : i32
+    %b = vector.broadcast %c3 : i32 to vector<4xi32>
+    %q = arith.divsi %a, %b : vector<4xi32>
+    return %q : vector<4xi32>
+  }
+
+  // CHECK-LABEL: func.func @safe_dense(
+  // CHECK-NOT: cf.assert
+  // CHECK: arith.divsi
+  func.func @safe_dense(%a: vector<4xi32>) -> vector<4xi32> {
+    %b = arith.constant dense<[1, 2, 3, 4]> : vector<4xi32>
+    %q = arith.divsi %a, %b : vector<4xi32>
+    return %q : vector<4xi32>
+  }
+
+  // CHECK-LABEL: func.func @zero_dense(
+  // CHECK: cf.assert {{.*}}, "attempt to divide by zero"
+  // CHECK-NOT: attempt to divide with overflow
+  // CHECK: arith.divsi
+  func.func @zero_dense(%a: vector<4xi32>) -> vector<4xi32> {
+    %b = arith.constant dense<[1, 0, 2, 3]> : vector<4xi32>
+    %q = arith.divsi %a, %b : vector<4xi32>
+    return %q : vector<4xi32>
+  }
+
+  // CHECK-LABEL: func.func @neg1_dense(
+  // CHECK-NOT: attempt to divide by zero
+  // CHECK: cf.assert {{.*}}, "attempt to divide with overflow"
+  // CHECK: arith.divsi
+  func.func @neg1_dense(%a: vector<4xi32>) -> vector<4xi32> {
+    %b = arith.constant dense<[1, -1, 2, 3]> : vector<4xi32>
+    %q = arith.divsi %a, %b : vector<4xi32>
+    return %q : vector<4xi32>
+  }
+
+  // STD-LABEL: func.func @const_rem_overflow(
+  // STD: cf.assert {{.*}}, "attempt to calculate the remainder with overflow"
+  func.func @const_rem_overflow() -> vector<4xi32> {
+    %a = arith.constant dense<-2147483648> : vector<4xi32>
+    %b = arith.constant dense<-1> : vector<4xi32>
+    %r = arith.remsi %a, %b : vector<4xi32>
+    return %r : vector<4xi32>
+  }
+
+  // Host @gpu_helper keeps both division checks, while its clone inside gpu.module has none
+  // and the kernel keeps its user cf.assert.
+  // STD-LABEL: func.func @gpu_helper(
+  // STD: cf.assert {{.*}}, "attempt to divide by zero"
+  // STD: cf.assert {{.*}}, "attempt to divide with overflow"
+  // STD: arith.divsi
+  func.func @gpu_helper(%a: vector<4xi32>, %b: vector<4xi32>) -> vector<4xi32> {
+    %q = arith.divsi %a, %b : vector<4xi32>
+    return %q : vector<4xi32>
+  }
+
+  func.func @gpu_caller(%a: vector<4xi32>, %b: vector<4xi32>, %cond: i1, %out: memref<4xi32>) {
+    %c0 = arith.constant 0 : index
+    vx.spawn topology(979280916) {
+      cf.assert %cond, "user assert stays"
+      %q = func.call @gpu_helper(%a, %b) : (vector<4xi32>, vector<4xi32>) -> vector<4xi32>
+      %e = vector.extract %q[0] : i32 from vector<4xi32>
+      memref.store %e, %out[%c0] : memref<4xi32>
+      vx.yield
+    } {arch = "spirv64", topo_name = "Dev"}
+    return
+  }
+
+  // STD: gpu.module @vx_kernels
+  // STD-LABEL: func.func private @gpu_helper(
+  // STD-NOT: vector.reduction
+  // STD-NOT: cf.assert
+  // STD: arith.divsi
+  // STD-LABEL: gpu.func @vx_npu_kernel_0(
+  // STD: cf.assert {{.*}}, "user assert stays"
+  // STD-NOT: attempt to divide
+}

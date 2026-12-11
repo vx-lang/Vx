@@ -1,0 +1,66 @@
+//===- vector_division_by_zero_lane_traps.vx - Vx Compiler -------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Dividing or taking a remainder of a vector of integers stops the program when any lane of the
+// divisor is zero, on both code generators and at -O2. A constant `splat(0)` stops it too.
+//
+// RUN: split-file %s %t
+// RUN: env VX_NO_AST_FALLBACK=1 not vxc %t/div_i32.vx 2>&1 | FileCheck %s --check-prefix=DIV
+// RUN: not vxc %t/div_i32.vx --legacy-codegen 2>&1 | FileCheck %s --check-prefix=DIV
+// RUN: env VX_NO_AST_FALLBACK=1 not vxc %t/div_i32.vx -O2 2>&1 | FileCheck %s --check-prefix=DIV
+// RUN: env VX_NO_AST_FALLBACK=1 not vxc %t/div_u32.vx 2>&1 | FileCheck %s --check-prefix=DIV
+// RUN: not vxc %t/div_u32.vx --legacy-codegen 2>&1 | FileCheck %s --check-prefix=DIV
+// RUN: env VX_NO_AST_FALLBACK=1 not vxc %t/rem_i32.vx 2>&1 | FileCheck %s --check-prefix=REM
+// RUN: not vxc %t/rem_i32.vx --legacy-codegen 2>&1 | FileCheck %s --check-prefix=REM
+// RUN: env VX_NO_AST_FALLBACK=1 not vxc %t/div_splat_zero.vx 2>&1 | FileCheck %s --check-prefix=DIV
+// RUN: not vxc %t/div_splat_zero.vx --legacy-codegen 2>&1 | FileCheck %s --check-prefix=DIV
+//
+// DIV: attempt to divide by zero
+// DIV-NOT: wrong answer
+// REM: attempt to calculate the remainder with a divisor of zero
+// REM-NOT: wrong answer
+
+//--- div_i32.vx
+fn main() -> i32 {
+  let a : <4 x i32> = splat(7i32);
+  let mut b : <4 x i32> = splat(1i32);
+  b[2] = 0i32;
+  let q = a / b;
+  println!("wrong answer {}", q[2]);
+  return 0;
+}
+
+//--- div_u32.vx
+fn main() -> i32 {
+  let a : <4 x u32> = splat(7u32);
+  let mut b : <4 x u32> = splat(1u32);
+  b[3] = 0u32;
+  let q = a / b;
+  println!("wrong answer {}", q[3]);
+  return 0;
+}
+
+//--- rem_i32.vx
+fn main() -> i32 {
+  let a : <4 x i32> = splat(7i32);
+  let mut b : <4 x i32> = splat(2i32);
+  b[1] = 0i32;
+  let r = a % b;
+  println!("wrong answer {}", r[1]);
+  return 0;
+}
+
+//--- div_splat_zero.vx
+fn divide(a : <4 x i32>) -> <4 x i32> {
+  return a / splat(0i32);
+}
+
+fn main() -> i32 {
+  let q = divide(splat(7i32));
+  println!("wrong answer {}", q[0]);
+  return 0;
+}

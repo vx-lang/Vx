@@ -129,18 +129,14 @@ impl FnEmit<'_> {
             (Some(Some(va)), Some(Some(vb))) if va == vb => Some(va.clone()),
             _ => None,
         } {
-            let op = match (ins.opcode, vecty.elem().is_float()) {
-                (Opcode::Add, true) => "arith.addf",
-                (Opcode::Sub, true) => "arith.subf",
-                (Opcode::Mul, true) => "arith.mulf",
-                (Opcode::Div, true) => "arith.divf",
-                (Opcode::Add, false) => "arith.addi",
-                (Opcode::Sub, false) => "arith.subi",
-                (Opcode::Mul, false) => "arith.muli",
+            let op = match ins.opcode {
+                Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Div | Opcode::Rem => {
+                    arith_op(ins.opcode, vecty.elem()).ok_or(crate::emitter_gap!())?
+                }
                 // The checker allows these on lanes of integers or bools only.
-                (Opcode::BitAnd, false) => "arith.andi",
-                (Opcode::BitOr, false) => "arith.ori",
-                (Opcode::BitXor, false) => "arith.xori",
+                Opcode::BitAnd | Opcode::BitOr | Opcode::BitXor if !vecty.elem().is_float() => {
+                    arith_op(ins.opcode, vecty.elem()).ok_or(crate::emitter_gap!())?
+                }
                 _ => return Err(crate::emitter_gap!()),
             };
             let a = &self.names[ins.operand1.0 as usize];

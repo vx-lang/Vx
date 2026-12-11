@@ -2732,9 +2732,14 @@ impl<'r> Lowerer<'r> {
                 // else the left operand's type. A match arm's `r * 3` reads a binding whose type
                 // may not be known here, so the checker's operand type gives the answer there.
                 let Some(l) = self.infer_expr_ty_in(&b.lhs, locals) else {
+                    if let Some(r @ (LoweredTy::Tensor { .. } | LoweredTy::Vector { .. })) =
+                        self.infer_expr_ty_in(&b.rhs, locals)
+                    {
+                        return Some(r);
+                    }
                     return b.operand_ty.clone().map(LoweredTy::Scalar);
                 };
-                if matches!(l, LoweredTy::Tensor { .. }) {
+                if matches!(l, LoweredTy::Tensor { .. } | LoweredTy::Vector { .. }) {
                     return Some(l);
                 }
                 let r = self.infer_expr_ty_in(&b.rhs, locals)?;
@@ -2752,8 +2757,18 @@ impl<'r> Lowerer<'r> {
             Expr::FunctionCall(fc) => match crate::syntax::task_join_handle(e) {
                 Some(h) => self.infer_expr_ty_in(h, locals),
                 None => {
-                    let ret_ty = self.registry.fn_sigs.get(&fc.name)?.ret_ty.clone();
-                    self.lower_ty_synth(&ret_ty)
+                    if let Some(sig) = self.registry.fn_sigs.get(&fc.name) {
+                        let ret_ty = sig.ret_ty.clone();
+                        return self.lower_ty_synth(&ret_ty);
+                    }
+                    if fc.name.as_ref() == "splat" {
+                        return fc
+                            .type_args
+                            .as_deref()
+                            .and_then(|a| a.first())
+                            .and_then(|ty| self.lower_ty_synth(ty));
+                    }
+                    None
                 }
             },
             Expr::Match(m) => {

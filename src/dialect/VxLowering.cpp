@@ -34,6 +34,7 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/UB/IR/UBOps.h"
 #include "mlir/Dialect/Utils/IndexingUtils.h"
+#include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinDialect.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -45,6 +46,7 @@
 #include "mlir/Interfaces/CallInterfaces.h"
 #include "mlir/Interfaces/DataLayoutInterfaces.h"
 #include "mlir/Interfaces/FunctionInterfaces.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Pass/PassRegistry.h"
@@ -8975,6 +8977,8 @@ static LogicalResult lowerTasks(ModuleOp module) {
   return failure(stray.wasInterrupted());
 }
 
+constexpr StringLiteral divisionCheckAttr = "vx.division_check";
+
 struct ConvertVxToStandardPass
     : public PassWrapper<ConvertVxToStandardPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ConvertVxToStandardPass)
@@ -9880,6 +9884,33 @@ struct ConvertVxToStandardPass
           end.create<gpu::ReturnOp>(kernel.getLoc());
         }
       }
+    }
+    stripDivisionChecks(gpuModule);
+  }
+
+  // `vx-check-integer-division` runs before `convert-vx-to-standard` so pattern
+  // folding cannot turn `MIN % -1` into 0 before it is checked. GPU kernels and
+  // their device callees do not keep those checks, so drop the checks cloned
+  // into `gpuModule` along with the dead values that fed only them.
+  static void stripDivisionChecks(gpu::GPUModuleOp gpuModule) {
+    SmallVector<Operation *> worklist;
+    llvm::SmallPtrSet<Operation *, 16> queued;
+    gpuModule.walk([&](cf::AssertOp op) {
+      if (op->hasAttr(divisionCheckAttr) && queued.insert(op).second)
+        worklist.push_back(op);
+    });
+    while (!worklist.empty()) {
+      Operation *op = worklist.pop_back_val();
+      SmallVector<Operation *, 4> defs;
+      for (Value operand : op->getOperands())
+        if (Operation *def = operand.getDefiningOp())
+          defs.push_back(def);
+      op->erase();
+      for (Operation *def : defs)
+        if (def->use_empty() && isOpTriviallyDead(def) &&
+            def->getParentOfType<gpu::GPUModuleOp>() == gpuModule &&
+            queued.insert(def).second)
+          worklist.push_back(def);
     }
   }
 
@@ -15552,11 +15583,14 @@ struct ReorderableReductionsPass
 };
 
 // Integer division and remainder stop the program, as Rust does, when the
-// divisor is 0 or a signed `MIN / -1` overflows. LLVM leaves both undefined:
-// x86 raises SIGFPE with no message, and arm64 answers 0 or `MIN` and the
-// program goes on with a wrong value. A divisor that is a constant which
-// cannot fail is not checked, and neither is an operation inside a `linalg`
-// region or a GPU kernel, where `cf.assert` does not lower.
+// divisor is 0 or a signed `MIN / -1` overflows, on scalars and on 1-D fixed
+// vectors. LLVM leaves both undefined: x86 raises SIGFPE with no message, and
+// arm64 answers 0 or `MIN` and the program goes on with a wrong value. A
+// constant divisor that cannot fail is not checked, and neither is an operation
+// inside a `linalg` region or a GPU kernel. The pass runs before
+// `convert-vx-to-standard` so pattern folding cannot turn `MIN % -1` into 0
+// first, and marks each `cf.assert` with `vx.division_check` so
+// `materializeGpuKernels` drops those checks from the device copy.
 struct CheckIntegerDivisionPass
     : public PassWrapper<CheckIntegerDivisionPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(CheckIntegerDivisionPass)
@@ -15570,7 +15604,73 @@ struct CheckIntegerDivisionPass
   }
 
   void getDependentDialects(DialectRegistry &registry) const override {
-    registry.insert<cf::ControlFlowDialect, arith::ArithDialect>();
+    registry.insert<cf::ControlFlowDialect, arith::ArithDialect,
+                    vector::VectorDialect>();
+  }
+
+  struct DivisorFlags {
+    bool mayBeZero = true;
+    bool mayBeMinusOne = true;
+  };
+
+  static IntegerType checkedIntegerElement(Type ty) {
+    if (auto intTy = dyn_cast<IntegerType>(ty))
+      return intTy;
+    auto vecTy = dyn_cast<VectorType>(ty);
+    if (vecTy && !vecTy.isScalable() && vecTy.getRank() == 1)
+      return dyn_cast<IntegerType>(vecTy.getElementType());
+    return nullptr;
+  }
+
+  static DivisorFlags classifyDivisor(Value rhs) {
+    APInt divisor;
+    if (matchPattern(rhs, m_ConstantInt(&divisor)))
+      return {divisor.isZero(), divisor.isAllOnes()};
+    Attribute attr;
+    if (matchPattern(rhs, m_Constant(&attr))) {
+      if (auto dense = dyn_cast<DenseIntElementsAttr>(attr)) {
+        if (dense.isSplat()) {
+          APInt v = dense.getSplatValue<APInt>();
+          return {v.isZero(), v.isAllOnes()};
+        }
+        DivisorFlags flags{false, false};
+        for (const APInt &v : dense.getValues<APInt>()) {
+          if (v.isZero())
+            flags.mayBeZero = true;
+          if (v.isAllOnes())
+            flags.mayBeMinusOne = true;
+        }
+        return flags;
+      }
+    }
+    if (auto bcast = rhs.getDefiningOp<vector::BroadcastOp>())
+      return classifyDivisor(bcast.getSource());
+    return {true, true};
+  }
+
+  static Value makeConstant(OpBuilder &b, Location loc, Type ty,
+                            const APInt &val) {
+    if (auto vecTy = dyn_cast<VectorType>(ty)) {
+      return b.create<arith::ConstantOp>(
+          loc, DenseElementsAttr::get(vecTy, ArrayRef<APInt>{val}));
+    }
+    return b.create<arith::ConstantOp>(loc, b.getIntegerAttr(ty, val));
+  }
+
+  static Value allTrue(OpBuilder &b, Location loc, Value cond) {
+    if (isa<VectorType>(cond.getType())) {
+      return b.create<vector::ReductionOp>(loc, vector::CombiningKind::AND,
+                                           cond);
+    }
+    return cond;
+  }
+
+  static Value noneTrue(OpBuilder &b, Location loc, Value bad) {
+    if (isa<VectorType>(bad.getType())) {
+      bad = b.create<vector::ReductionOp>(loc, vector::CombiningKind::OR, bad);
+    }
+    Value one = b.create<arith::ConstantIntOp>(loc, b.getI1Type(), 1);
+    return b.create<arith::XOrIOp>(loc, bad, one);
   }
 
   void runOnOperation() override {
@@ -15579,48 +15679,49 @@ struct CheckIntegerDivisionPass
       if (isa<arith::DivSIOp, arith::RemSIOp, arith::DivUIOp, arith::RemUIOp,
               arith::CeilDivSIOp, arith::CeilDivUIOp, arith::FloorDivSIOp>(
               op) &&
-          isa<IntegerType>(op->getResult(0).getType()) &&
+          checkedIntegerElement(op->getResult(0).getType()) != nullptr &&
           op->getParentOfType<gpu::GPUModuleOp>() == nullptr &&
           op->getParentOp()->getDialect()->getNamespace() != "linalg")
         ops.push_back(op);
     });
     for (Operation *op : ops) {
       Value lhs = op->getOperand(0), rhs = op->getOperand(1);
-      auto ty = cast<IntegerType>(rhs.getType());
+      Type ty = rhs.getType();
+      IntegerType elemTy = checkedIntegerElement(ty);
+      unsigned width = elemTy.getWidth();
       bool isSigned = isa<arith::DivSIOp, arith::RemSIOp, arith::CeilDivSIOp,
                           arith::FloorDivSIOp>(op);
       bool isRem = isa<arith::RemSIOp, arith::RemUIOp>(op);
-      APInt divisor;
-      bool constant = matchPattern(rhs, m_ConstantInt(&divisor));
+      DivisorFlags flags = classifyDivisor(rhs);
       OpBuilder b(op);
       Location loc = op->getLoc();
-      if (!constant || divisor.isZero()) {
-        Value zero = b.create<arith::ConstantIntOp>(loc, ty, 0);
-        Value ok =
+      if (flags.mayBeZero) {
+        Value zero = makeConstant(b, loc, ty, APInt::getZero(width));
+        Value ne =
             b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, rhs, zero);
-        b.create<cf::AssertOp>(
+        Value ok = allTrue(b, loc, ne);
+        auto check = b.create<cf::AssertOp>(
             loc, ok,
             isRem ? "attempt to calculate the remainder with a divisor of zero"
                   : "attempt to divide by zero");
+        check->setAttr(divisionCheckAttr, b.getUnitAttr());
       }
-      if (isSigned && ty.getWidth() > 1 && (!constant || divisor.isAllOnes())) {
-        Value min = b.create<arith::ConstantOp>(
-            loc, b.getIntegerAttr(ty, APInt::getSignedMinValue(ty.getWidth())));
-        // A -1 from ConstantIntOp has only 64 one bits. An i128 needs 128, or
-        // MIN / -1 misses the check.
-        Value minusOne = b.create<arith::ConstantOp>(
-            loc, b.getIntegerAttr(ty, APInt::getAllOnes(ty.getWidth())));
+      if (isSigned && width > 1 && flags.mayBeMinusOne) {
+        // Build full-width APInts directly: ConstantIntOp truncates at 64 bits,
+        // so i128 and i256 MIN / -1 would miss the check.
+        Value min = makeConstant(b, loc, ty, APInt::getSignedMinValue(width));
+        Value minusOne = makeConstant(b, loc, ty, APInt::getAllOnes(width));
         Value isMin =
             b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::eq, lhs, min);
         Value isMinusOne = b.create<arith::CmpIOp>(
             loc, arith::CmpIPredicate::eq, rhs, minusOne);
         Value both = b.create<arith::AndIOp>(loc, isMin, isMinusOne);
-        Value one = b.create<arith::ConstantIntOp>(loc, b.getI1Type(), 1);
-        Value ok = b.create<arith::XOrIOp>(loc, both, one);
-        b.create<cf::AssertOp>(
+        Value ok = noneTrue(b, loc, both);
+        auto check = b.create<cf::AssertOp>(
             loc, ok,
             isRem ? "attempt to calculate the remainder with overflow"
                   : "attempt to divide with overflow");
+        check->setAttr(divisionCheckAttr, b.getUnitAttr());
       }
     }
   }

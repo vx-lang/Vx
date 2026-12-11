@@ -271,9 +271,9 @@ fn dispatch<D: Topology>(x: Pinned<i32, Topology::D>) -> i32 {
   operator's rule about operand types -- `t %= u` on two tensors is refused exactly as
   `t % u` is.
 - Arithmetic: `+`, `-`, `*`, `/`, `%`, and `@` (matrix multiply)
-  - `%` is the remainder, on one number at a time: a shaped tensor or a `bool` operand is
-    refused (E3030). For signed integers the sign follows the dividend, as in Rust and C.
-    It binds like `*` and `/`.
+  - `%` is the remainder, on a scalar number or lane by lane on two vectors of numbers. A
+    shaped tensor or a `bool` operand is refused (E3030). For signed integers the sign follows
+    the dividend, as in Rust and C. It binds like `*` and `/`.
 - Bitwise: `&`, `|`, `^`, on integers and on `bool`. A float or a shaped tensor operand is
   refused (E3030) -- the mirror image of `%`, which takes any number and refuses `bool`.
   Precedence follows Rust: `&` binds tightest, then `^`, then `|`, and all three sit
@@ -294,7 +294,8 @@ fn dispatch<D: Topology>(x: Pinned<i32, Topology::D>) -> i32 {
   - A `usize` `<<` stops the program when the result does not fit. The check uses the count
     modulo 64, so `1usize << 64` is 1, and `2usize << 126` stops the program.
   - An integer `/` or `%` stops the program when it divides by zero, or when it divides the
-    minimum value of its type by -1.
+    minimum value of its type by -1. On vectors of integers, the same checks apply to every
+    lane.
 - Relational Operators: `==`, `!=`, `<`, `>`, `<=`, `>=` (Returns a Boolean evaluation)
 - Logical Operators: `&&`, `||`, `!` (Requires Boolean operands)
 - Range: `..` (e.g. `0..4`, and inside a topology index such as `NPU[0..4]`)
