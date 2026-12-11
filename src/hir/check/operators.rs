@@ -773,6 +773,20 @@ impl<'a> TypeChecker<'a> {
                         }
                     }
                 }
+                // `@` takes only tensors. An `Unknown` side already has its error.
+                if *op == BinaryOp::MatMul {
+                    if lhs_ty != Type::Unknown && rhs_ty != Type::Unknown {
+                        self.errors.error_with_code(
+                            crate::diagnostic::DiagnosticCode::E7001,
+                            format!(
+                                "`@` multiplies two tensors of rank 2, got {lhs_ty} and {rhs_ty}. \
+                                 Use `*` to multiply numbers, or vectors lane by lane"
+                            ),
+                            Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
+                        );
+                    }
+                    return Type::Unknown;
+                }
 
                 // Slice elementwise (S3): arithmetic where at least one operand is a rank-1
                 // float slice. `slice OP slice`, `slice OP scalar`, `scalar OP slice` -> the
