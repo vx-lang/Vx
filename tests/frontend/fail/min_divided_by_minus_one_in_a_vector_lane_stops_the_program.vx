@@ -1,0 +1,25 @@
+//===- min_divided_by_minus_one_in_a_vector_lane_stops_the_program.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+// RUN: not vxc %s --legacy-codegen 2>&1 | FileCheck %s
+// RUN: not vxc %s -O2 2>&1 | FileCheck %s
+//
+// The smallest `i32` divided by -1 is one more than the largest `i32`. In one lane of a vector, it
+// stops the program, as it does for two scalars. Only lane 3 overflows.
+
+// CHECK: attempt to divide with overflow
+// CHECK-NOT: wrong answer
+fn main() -> i32 {
+  let mut a : <4 x i32> = splat(7i32);
+  a[3] = -2147483647i32 - 1i32;
+  let mut b : <4 x i32> = splat(1i32);
+  b[3] = -1i32;
+  let q = a / b;
+  println!("{} wrong answer", q[3]);
+  return 0;
+}
