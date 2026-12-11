@@ -6,8 +6,8 @@
 //
 //===----------------------------------------------------------------------===//
 // An `if` with no `else` has no value when its condition is false, so its value cannot be
-// used: not bound by `let`, returned, or given as the value of an enclosing `if` or
-// `spawn`. As a statement, including the last one in a `void` function or in a `spawn`
+// used: not bound by `let`, returned, or given as the value of an enclosing `if`, `spawn` or
+// `match` arm. As a statement, including the last one in a `void` function or in a `spawn`
 // used as a statement, it is fine.
 //
 // RUN: not vxc %s 2>&1 | FileCheck %s
@@ -54,6 +54,22 @@ fn spawned(c: bool) -> i32 {
   return 0;
 }
 
+// The last `match` of a function that returns `i32` gives the function's value, so each arm
+// needs a value.
+fn arm_value(a : i32) -> i32 {
+  match a {
+    1 => {
+      // CHECK: Error[E3048] at {{.*}}if_without_else_used_as_a_value.vx:[[@LINE+1]]:7:
+      if a > 0 {
+        print("positive");
+      }
+    },
+    _ => {
+      0
+    }
+  }
+}
+
 fn main() -> i32 {
   let x : i32 = 3;
   // CHECK: Error[E3048] at {{.*}}if_without_else_used_as_a_value.vx:[[@LINE+1]]:11:
@@ -61,7 +77,7 @@ fn main() -> i32 {
     print("big");
   };
   report(true);
-  return pick(true) + nested(true, false) + spawned(true);
+  return pick(true) + nested(true, false) + spawned(true) + arm_value(1);
 }
 
-// CHECK: 4 error(s) emitted
+// CHECK: 5 error(s) emitted
