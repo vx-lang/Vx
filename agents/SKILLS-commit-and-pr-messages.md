@@ -111,8 +111,11 @@ Put the trailers at the end of the description, after an empty line:
 
 - `Fixes: #N` when the PR fixes the issue. GitHub closes the issue when the PR merges.
 - `Issue: #N` when the PR is a part of the issue, or relates to it.
-- `Co-Authored-By: <tool> <address>` when an AI tool helped. The author of the commit is always
-  the person. Put this line in the description too, so that the commit on `main` has it.
+- `Co-Authored-By: <tool> <address>` when an AI tool helped, in each commit of your branch. The
+  author of the commit is always the person. Do not put this line in the description. GitHub adds
+  a `Co-authored-by:` line to the commit on `main` for each co-author of the commits of the
+  branch, so a line in the description names the co-author twice. `gh pr create --fill` copies
+  the line from the commit, so delete it there.
 - Do not add a link to an AI session, such as `Claude-Session: https://claude.ai/...`.
 
 ## Commit messages on your branch
