@@ -14,6 +14,9 @@ VX_SAT_CNF=f.cnf VX_SAT_LRAT=f.lrat ./target/release/vxc -O2 benchmarks/sat_solv
 ./target/release/vx-lrat-check f.cnf f.lrat
 ```
 
+`vx-lrat-check` parses and checks the proof with one thread for each CPU core. `-j <threads>` sets
+the number of threads.
+
 The results of 2026-11-29 on an Apple M4 are in
 [results/2026-11-29-m4](results/2026-11-29-m4/README.md).
 [results/2026-12-06-m4-prefetch](results/2026-12-06-m4-prefetch/README.md) times the prefetches
@@ -21,6 +24,11 @@ in `Solver::propagate`. [results/2026-12-06-m4-lanes](results/2026-12-06-m4-lane
 the propagation of several queued literals at once.
 [results/2026-12-07-m4-simplify](results/2026-12-07-m4-simplify/README.md) times the
 simplification of the clauses before the search.
+
+When `VX_SAT_CUBES` holds a number d above 0, `solve.vx` splits the formula into at most 2^d cubes
+and solves them on `VX_SAT_TASKS` tasks, one for each CPU by default. It uses `CubeSolver` of
+`std::algo::sat_cubes`, and writes no proof then.
+[results/2026-12-10-m4-cubes](results/2026-12-10-m4-cubes/README.md) times it against one solver.
 
 ## Run it
 

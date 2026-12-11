@@ -133,7 +133,7 @@ It prints:
 20 -6 0 17 9 0
 21 -6 -5 0 17 14 0
 22 0 19 20 3 0
-10 pigeons, 9 holes: unknown after 6742 conflicts
+10 pigeons, 9 holes: unknown after 6314 conflicts
 ```
 
 ### A proof of `Unsat`
@@ -178,7 +178,7 @@ Some formulas need a very long search. A CDCL search that answers `Unsat` builds
 exponentially long in the number of pigeons. `set_step_limit` sets the most steps that one `solve`
 may take. A step is a value that the search gives a variable, or a *conflict*: a clause with each
 literal false. The limit counts steps, not seconds, so the answer is
-the same on each machine. In this run, the limit of 100,000 steps stopped the search after 6742
+the same on each machine. In this run, the limit of 100,000 steps stopped the search after 6314
 conflicts.
 
 ## Simplification before the search
@@ -199,6 +199,53 @@ clause that `add_clause` adds later on an eliminated variable brings back the cl
 variable. `num_eliminated`, `num_subsumed` and `num_strengthened` count the changes, and
 `set_simplify(false)` turns the simplification off. On large formulas, such as those of the SAT
 Competition, the simplification can remove many variables and clauses before the search starts.
+
+## Probing
+
+After 2000 conflicts, and then after each 5000 more, the search *probes* literals. A probe gives one
+literal the value true, with no other decision, and finds the values that follow. A probe can learn
+three things:
+
+- The probe ends in a conflict. Then the literal is false in each solution, and the solver adds
+  that as a clause of one literal. Such a literal is a *failed literal*.
+- The probe of `a` gives `d` its value through a clause of three literals or more. Then `-a d`
+  holds, and the solver adds that clause. This is *hyper-binary resolution*. When the solver
+  deletes learned clauses, it also deletes each such clause that no conflict used since the last
+  deletion.
+- The probe of `a` and the probe of `-a` both give `d` the value true. Then `d` is true in each
+  solution. Only `probe_all` finds this, because a round of the search probes at most one value
+  of a variable.
+
+The solver probes a literal only when a clause of two literals gives another value after it. The
+search also skips `a` when a clause `x a` exists, because the probe of `-x` gives `a` the value
+true and finds more. It probes a variable again only when the values that hold with no decision
+changed since its last probe. A round of probes stops after a tenth of the propagations that the
+search made since the last round. `probe_all` probes each variable once at the time of the call. `num_probes`, `num_failed_probes`,
+`num_hyper_binary` and `num_forced_both_ways` count the probes and what they found, and
+`set_probe(false)` turns probing off. The proof has a step for each clause that a probe adds.
+
+## Solving on several tasks
+
+`CubeSolver` from `std::algo::sat_cubes` solves one problem on several tasks, as
+*cube-and-conquer* solvers do. First, `split_cubes` splits the problem into *cubes*. It builds a
+tree, and each node makes one variable true in one child and false in the other. A cube is the
+list of literals from the root to a leaf, so each assignment makes the literals of exactly one cube
+true. A node takes the variable whose two values force the most literals, as a *lookahead* solver
+measures it. Then each task takes a cube, and solves the problem with the literals of the cube as
+clauses of one literal. The problem has a solution when one cube has one, and no solution when no
+cube has one. One more task solves the whole problem, so a problem that one solver solves fast
+stays fast (`book_sat_solve_in_cubes.vx`):
+
+```rust
+{{#include ../../../tests/backend/pass/book_sat_solve_in_cubes.vx:program}}
+```
+
+It prints `unsat: 8 cubes`.
+
+The tasks read the clauses that `add_clause` kept, so call `keep_input_clauses` before the first
+`add_clause`. When a cube has a solution, when each cube has none, or when the task of the whole
+problem has the answer, the other tasks stop. So the solution can depend on the order in which the
+tasks run, but the answer does not. `CubeSolver` writes no proof.
 
 ## Reading DIMACS files
 

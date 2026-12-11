@@ -1,0 +1,51 @@
+//===- tensors_of_unsigned_integers_divide_without_a_sign.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `/` on two tensors of unsigned integers divides each element as an unsigned number, as `/` on
+// two scalars does. The first element of each unsigned tensor has its top bit on, so a signed
+// division gives another answer. Tensors of signed integers still divide with the sign. The
+// `usize` line checks that `+`, `-`, `*` and `/` on two `usize` tensors give each element.
+//
+// RUN: vxc %s --run 2>&1 | FileCheck %s
+// RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s
+//
+// CHECK: u32: 1333333333 4
+// CHECK-NEXT: borrowed u64: 6000000000000000000 3
+// CHECK-NEXT: u8: 66 3
+// CHECK-NEXT: i32: -3 -3
+// CHECK-NEXT: usize: 10 6 21 2
+
+fn main() -> i32 {
+  let a : Tensor<u32, [2]> = [4000000000u32, 9u32];
+  let b : Tensor<u32, [2]> = [3u32, 2u32];
+  let c = a / b;
+  println!("u32: {} {}", c[0], c[1]);
+
+  let h : Tensor<u64, [2]> = [18000000000000000000u64, 10u64];
+  let k : Tensor<u64, [2]> = [3u64, 3u64];
+  let m = &h / &k;
+  println!("borrowed u64: {} {}", m[0], m[1]);
+
+  let n : Tensor<u8, [2]> = [200u8, 7u8];
+  let p : Tensor<u8, [2]> = [3u8, 2u8];
+  let q = n / p;
+  println!("u8: {} {}", q[0], q[1]);
+
+  let r : Tensor<i32, [2]> = [-7i32, 7i32];
+  let s : Tensor<i32, [2]> = [2i32, -2i32];
+  let t = r / s;
+  println!("i32: {} {}", t[0], t[1]);
+
+  let x : Tensor<usize, [3]> = [9usize, 8usize, 7usize];
+  let y : Tensor<usize, [3]> = [1usize, 2usize, 3usize];
+  let sum = &x + &y;
+  let difference = &x - &y;
+  let product = &x * &y;
+  let quotient = &x / &y;
+  println!("usize: {} {} {} {}", sum[0], difference[1], product[2], quotient[2]);
+  return 0;
+}

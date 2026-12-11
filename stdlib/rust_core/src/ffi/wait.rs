@@ -11,10 +11,10 @@
 // (docs/discussions/waiting_tasks_channels_and_task_errors.md, W2 and M7).
 //
 // The words live in Vx memory. The runtime keeps a fixed table of buckets, each a lock and a
-// condition variable, and a word uses the bucket of its address. A waiter takes the lock, reads
-// the word, and sleeps only if the word still holds the value that it saw. A waker changes the
-// word before it calls `vx_wake_all`, which takes the same lock. So a wake can never come
-// between the read and the sleep, and no wake is lost.
+// condition variable, and a hash of the address of a word chooses its bucket. A waiter takes the
+// lock, reads the word, and sleeps only if the word still holds the value that it saw. A waker
+// changes the word before it calls `vx_wake_all`, which takes the same lock. So a wake can never
+// come between the read and the sleep, and no wake is lost.
 //
 // A task of the shared runtime (sched.rs) does not sleep: it parks. Under the lock it goes on
 // the list of fibers of the bucket, with the address of its word. A wake of a word puts each
@@ -31,7 +31,17 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
-const BUCKETS: usize = 64;
+/// The table has 2 to this power buckets.
+const BUCKET_BITS: u32 = 10;
+const BUCKETS: usize = 1 << BUCKET_BITS;
+
+/// The bucket of the word at `address`. glibc gives each thread a malloc arena aligned to 64 MB,
+/// so the words that tasks make at the same point of their work differ only in high bits. A
+/// multiply by an odd number moves each bit of the address into the high bits, which choose the
+/// bucket. A word is 8-byte aligned, so the three low bits of its address are always 0.
+fn bucket_index(address: usize) -> usize {
+    ((address as u64 >> 3).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - BUCKET_BITS)) as usize
+}
 
 struct Bucket {
     lock: Mutex<Waiters>,
@@ -48,6 +58,9 @@ struct Waiters {
     blocked: Vec<&'static sched::Scheduler>,
     /// Goes up at each wake of the bucket.
     wakes: u64,
+    /// The threads that wait on the condition variable now, with or without a time limit. A wake
+    /// with none makes no system call.
+    on_cond: usize,
     /// What each thread and fiber above waits for, for the deadlock report. A timed sleep of a
     /// thread has no note: it cannot be part of a deadlock.
     notes: Vec<Note>,
@@ -365,6 +378,7 @@ static TABLE: [Bucket; BUCKETS] = [const {
             sleepers: Vec::new(),
             blocked: Vec::new(),
             wakes: 0,
+            on_cond: 0,
             notes: Vec::new(),
         }),
         cond: Condvar::new(),
@@ -391,7 +405,8 @@ impl<'a> Held<'a> {
 
     /// `Condvar::wait`, with no time limit or with the limit `left`.
     fn wait(mut self, left: Option<Duration>) -> Held<'a> {
-        let guard = self.guard.take().expect("a held lock");
+        let mut guard = self.guard.take().expect("a held lock");
+        guard.on_cond += 1;
         tsan::release(self.b);
         let guard = match left {
             Some(left) => {
@@ -403,6 +418,8 @@ impl<'a> Held<'a> {
             }
             None => self.b.cond.wait(guard).unwrap_or_else(|e| e.into_inner()),
         };
+        let mut guard = guard;
+        guard.on_cond -= 1;
         tsan::acquire(self.b);
         Held {
             guard: Some(guard),
@@ -433,8 +450,7 @@ impl std::ops::DerefMut for Held<'_> {
 }
 
 fn bucket(word: *const i64) -> &'static Bucket {
-    // A word is 8-byte aligned, so the three low bits of its address are always 0.
-    &TABLE[(word as usize >> 3) % BUCKETS]
+    &TABLE[bucket_index(word as usize)]
 }
 
 /// Sleep while the atomic word at `word` holds `value`. A task of the shared runtime parks in
@@ -816,9 +832,14 @@ fn keep_the_notes_of_parked_fibers(waiters: &mut Waiters) {
 fn wake(b: &Bucket, which: Fibers) {
     deadlock::progress();
     let mut waiters = Held::new(b);
+    // A thread counts itself in `on_cond` under the lock before it waits. So with a count of 0,
+    // no thread waits, and a thread that waits later reads the changed word first.
+    let threads = waiters.on_cond > 0;
     let fibers = wake_under_the_lock(&mut waiters, which);
     drop(waiters);
-    b.cond.notify_all();
+    if threads {
+        b.cond.notify_all();
+    }
     for fiber in fibers {
         sched::wake(fiber);
     }
@@ -1517,7 +1538,7 @@ const SOURCE_SEMAPHORE: i32 = 2;
 static WATCH_ORDER: AtomicU64 = AtomicU64::new(0);
 
 fn watches(key: *const i64) -> std::sync::MutexGuard<'static, Vec<Watch>> {
-    WATCHES[(key as usize >> 3) % BUCKETS]
+    WATCHES[bucket_index(key as usize)]
         .lock()
         .unwrap_or_else(|e| e.into_inner())
 }
@@ -1975,6 +1996,7 @@ mod tests {
             blocked: Vec::new(),
             notes: Vec::new(),
             wakes: 0,
+            on_cond: 0,
         };
         assert_eq!(
             take_fibers(&mut waiters, Fibers::None).len(),
@@ -2081,6 +2103,7 @@ mod tests {
             // A thread that sleeps on word 100 has the owner 24.
             notes: vec![note(8, 100), note(16, 200), note(24, 100)],
             wakes: 0,
+            on_cond: 0,
         };
         take_fibers(&mut waiters, Fibers::Of(100));
         keep_the_notes_of_parked_fibers(&mut waiters);
@@ -2265,5 +2288,68 @@ mod tests {
                 before - coarse
             );
         }
+    }
+
+    /// glibc aligns the malloc arena of each thread to 64 MB. So the channels that tasks make at
+    /// the same point of their work sit at the same offset of their arenas. With only the low bits
+    /// of the address, all of them took one bucket, and each wake woke every task.
+    #[test]
+    fn words_at_one_offset_of_many_arenas_take_many_buckets() {
+        let mut buckets: Vec<usize> = (0..48usize)
+            .map(|arena| bucket_index(0x7f00_0000_0000 + arena * (64 << 20) + 0x1230))
+            .collect();
+        buckets.sort_unstable();
+        buckets.dedup();
+        assert!(
+            buckets.len() >= 44,
+            "48 words at one offset of 48 arenas took only {} buckets",
+            buckets.len()
+        );
+    }
+
+    /// A wake makes no system call when `on_cond` is 0. So a thread must count itself there for
+    /// the whole wait, and stop counting when the wait ends. The test uses a bucket of its own,
+    /// because other tests sleep in the buckets of the table.
+    #[test]
+    fn a_thread_counts_in_on_cond_while_it_waits_on_the_condition_variable() {
+        let b: &'static Bucket = Box::leak(Box::new(Bucket {
+            lock: Mutex::new(Waiters {
+                fibers: Vec::new(),
+                sleepers: Vec::new(),
+                blocked: Vec::new(),
+                wakes: 0,
+                on_cond: 0,
+                notes: Vec::new(),
+            }),
+            cond: Condvar::new(),
+        }));
+        let go: &'static AtomicI64 = Box::leak(Box::new(AtomicI64::new(0)));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut waiters = Held::new(b);
+            while go.load(Ordering::SeqCst) == 0 {
+                waiters = waiters.wait(None);
+            }
+            drop(waiters);
+            done_tx.send(()).unwrap();
+        });
+        let limit = std::time::Instant::now() + Duration::from_secs(10);
+        while b.lock.lock().unwrap().on_cond != 1 {
+            assert!(
+                std::time::Instant::now() < limit,
+                "a waiting thread is not in on_cond"
+            );
+            std::thread::yield_now();
+        }
+        go.store(1, Ordering::SeqCst);
+        wake(b, Fibers::None);
+        done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the wake did not reach the waiting thread");
+        assert_eq!(
+            b.lock.lock().unwrap().on_cond,
+            0,
+            "a thread that stopped waiting is still in on_cond"
+        );
     }
 }

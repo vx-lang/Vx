@@ -614,6 +614,12 @@ impl<'c> LowerToMelior<'c> for BorrowExpr {
                 .build()?,
         );
         let ptr = alloca_op.result(0)?.into();
+        // In a statement of a drop, the slot lives only for the statement.
+        if !gen.statement_slots.is_empty() {
+            gen.emit_lifetime_marker("llvm.intr.lifetime.start", ptr, block)?;
+            let slots = gen.statement_slots.last_mut().expect("checked above");
+            slots.push(ptr);
+        }
 
         block.append_operation(
             OperationBuilder::new("llvm.store", gen.loc())
@@ -1541,7 +1547,10 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
             };
 
             let is_float = is_float_arith(el_ty);
-            let arith_op_name = op.get_op_name(is_float, false);
+            // The checker recorded the element type, because an MLIR integer has no sign.
+            let unsigned_elements =
+                matches!(operand_ty, Some(e) if !e.is_float() && !e.is_signed_int());
+            let arith_op_name = op.get_op_name(is_float, unsigned_elements);
 
             let region = Region::new();
             let block_inner = melior::ir::Block::new(&[
@@ -1619,6 +1628,12 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
         // The checker recorded the operands' element type. An MLIR integer has no
         // sign, so this is the only thing that tells `/`, `%` and `>>` which form to use.
         let is_unsigned = matches!(operand_ty, Some(e) if !e.is_float() && !e.is_signed_int());
+        if matches!(op, BinaryOp::Shl | BinaryOp::Shr) {
+            let elem = operand_ty
+                .as_ref()
+                .expect("the checker records the type of a shift");
+            rhs_val = crate::codegen::lower::shift_amount_modulo_width(gen, &block, elem, rhs_val)?;
+        }
         if *operand_ty == Some(syntax::ElementType::USize) {
             if let Some(v) =
                 crate::codegen::lower::lower_usize_checked(gen, &block, op, lhs_val, rhs_val)?

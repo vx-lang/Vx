@@ -722,8 +722,7 @@ impl<'a> TypeChecker<'a> {
                     self.add_range(kind, bases[0], Vec::new(), vec![len.clone()], writable);
                     if kind == Kind::Valid && crate::hir::prover::is_modelled(len) {
                         self.consteval
-                            .constraints
-                            .push(Expr::RelationalOp(RelationalOpExpr {
+                            .add_fact(Expr::RelationalOp(RelationalOpExpr {
                                 lhs: Box::new(len.clone()),
                                 op: RelationalOp::Ge,
                                 rhs: Box::new(zero()),
@@ -1237,7 +1236,7 @@ impl<'a> TypeChecker<'a> {
                     Some(crate::diagnostic::SourceSpan::from_ast_span(&at)),
                 );
             } else if !self.speculating {
-                self.consteval.constraints.push(fact);
+                self.consteval.add_fact(fact);
             }
             return;
         };
@@ -2326,8 +2325,7 @@ impl<'a> TypeChecker<'a> {
         };
         if kind == Kind::Valid && crate::hir::prover::is_modelled(&n) {
             self.consteval
-                .constraints
-                .push(Expr::RelationalOp(RelationalOpExpr {
+                .add_fact(Expr::RelationalOp(RelationalOpExpr {
                     lhs: Box::new(n.clone()),
                     op: RelationalOp::Ge,
                     rhs: Box::new(zero()),

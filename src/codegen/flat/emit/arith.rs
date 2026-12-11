@@ -109,7 +109,10 @@ impl FnEmit<'_> {
             } else {
                 ""
             };
-            let (a, b) = (a.clone(), b.clone());
+            let (a, mut b) = (a.clone(), b.clone());
+            if matches!(ins.opcode, Opcode::Shl | Opcode::Shr) {
+                b = self.shift_amount_modulo_width(idx, &e, &b);
+            }
             if e == ElementType::USize && self.check_usize_operands(idx, ins.opcode, &a, &b) {
                 self.body += &format!("  {n} = {op} {a}, {b} overflow<nsw, nuw>{attr} : {mt}\n");
             } else {
@@ -152,10 +155,13 @@ impl FnEmit<'_> {
                 .tensors
                 .get(&result_gid)
                 .ok_or(crate::emitter_gap!())?;
-            if !elem.is_float() {
-                return Err(Decline::TypeNotModelled {
-                    what: "an elementwise op on non-float elements",
-                });
+            let not_modelled = Decline::TypeNotModelled {
+                what: "an elementwise op on non-float elements",
+            };
+            // Integer elements take only the named linalg op of two whole tensors.
+            let integer = elem.is_signed_int() || elem.is_unsigned_int();
+            if !elem.is_float() && !integer {
+                return Err(not_modelled);
             }
             // A row of a larger tensor (a strided view) or a vector operand takes the vector
             // path below, as in the AST generator. A whole tensor is a linalg op, a loop over
@@ -167,6 +173,9 @@ impl FnEmit<'_> {
             if shape.len() != 1 || !(row(ins.operand1.0) || row(ins.operand2.0)) {
                 let (elem, shape) = (elem.clone(), shape.clone());
                 return self.elementwise_linalg(idx, ins, &elem, &shape);
+            }
+            if integer {
+                return Err(not_modelled);
             }
             let d = shape[0]
                 .parse::<usize>()
@@ -205,6 +214,25 @@ impl FnEmit<'_> {
             self.vec_of[idx] = Some(vecty);
         }
         Ok(())
+    }
+
+    /// The amount `n` of a shift of an `e` value, modulo the width of `e`, as Rust's release
+    /// builds do. LLVM gives poison for an amount at or past the width. Each integer width is a
+    /// power of two, so an `and` with `width - 1` is the remainder, also for a negative amount.
+    fn shift_amount_modulo_width(&mut self, idx: usize, e: &ElementType, n: &str) -> String {
+        let width = int_bits(e).expect("a shift of an integer");
+        assert!(
+            width.is_power_of_two(),
+            "a shift of `{e}`: the amount needs `arith.remui` by {width}, not an `and`"
+        );
+        let mt = mlir_scalar(e).expect("an integer has an MLIR type");
+        let p = format!("%sh{idx}");
+        self.body += &format!(
+            "  {p}mask = arith.constant {} : {mt}\n  \
+             {p}amount = arith.andi {n}, {p}mask : {mt}\n",
+            width - 1
+        );
+        format!("{p}amount")
     }
 
     /// Before a `usize` `+`, `-`, `*` or `<<`, trap through `cf.assert` unless the result fits,
@@ -263,7 +291,7 @@ impl FnEmit<'_> {
 
     /// Elementwise arithmetic over a whole tensor, into a fresh buffer of the result shape:
     /// `linalg.{add,sub,mul,div}` over two operand memrefs of the result's element type, which
-    /// is what the oracle emits and what `convert-linalg-to-loops` (or the vectorize pipeline's
+    /// is what the oracle emits and what `vx-linalg-to-loops` (or the vectorize pipeline's
     /// affine route) already lowers. A scalar operand (`t * 2.0` on a rank-1 tensor) or a half
     /// operand that widens to f32 needs a `linalg.generic`. A `?` in the result shape is read
     /// off the first tensor operand.
@@ -296,6 +324,16 @@ impl FnEmit<'_> {
             };
         let (a, ma, ea, ta) = operand(ins.operand1.0)?;
         let (b, mb, eb, tb) = operand(ins.operand2.0)?;
+        // An operand's memref keeps no sign, so a `u32` operand reads back as `i32`. The sign
+        // comes from `elem`, the type of the result.
+        let same =
+            |e: &ElementType| mlir_scalar(e).is_some() && mlir_scalar(e) == mlir_scalar(elem);
+        let named = ta && tb && same(&ea) && same(&eb);
+        if !named && !elem.is_float() {
+            return Err(Decline::TypeNotModelled {
+                what: "an elementwise op on non-float elements",
+            });
+        }
         let (sized, sized_ty) = if ta { (&a, &ma) } else { (&b, &mb) };
         let mut sizes: Vec<String> = Vec::new();
         for (k, d) in shape.iter().enumerate() {
@@ -318,11 +356,13 @@ impl FnEmit<'_> {
                 n
             }
         };
-        if ta && tb && ea == *elem && eb == *elem {
+        if named {
             let op = match ins.opcode {
                 Opcode::Add => "linalg.add",
                 Opcode::Sub => "linalg.sub",
                 Opcode::Mul => "linalg.mul",
+                // `linalg.div` divides integers with their sign.
+                Opcode::Div if elem.is_unsigned_int() => "linalg.div_unsigned",
                 Opcode::Div => "linalg.div",
                 _ => return Err(crate::emitter_gap!()),
             };

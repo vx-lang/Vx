@@ -1201,7 +1201,15 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
         }
         let concrete = match (&lhs.value.concrete, &rhs.value.concrete) {
             (Some(Value::Int(a)), Some(Value::Int(b))) => {
-                Self::integer_op(*a, *b, op, range.unwrap_or(I64_RANGE)).map(Value::Int)
+                // A shift takes its amount modulo the width of the type, as the program does.
+                let b = match op {
+                    BinaryOp::Shl | BinaryOp::Shr => {
+                        let width = operand_ty.and_then(ElementType::int_bits).unwrap_or(64);
+                        b & i64::from(width - 1)
+                    }
+                    _ => *b,
+                };
+                Self::integer_op(*a, b, op, range.unwrap_or(I64_RANGE)).map(Value::Int)
             }
             (Some(left), Some(right)) => match (left.as_f64(), right.as_f64(), op) {
                 (Some(a), Some(b), BinaryOp::Add) => Self::round_float(a + b, operand_ty),
@@ -1299,9 +1307,10 @@ impl<'graph, 'bodies> ComptimeInterpreter<'graph, 'bodies> {
             BinaryOp::BitAnd => a & b,
             BinaryOp::BitOr => a | b,
             BinaryOp::BitXor => a ^ b,
-            // A shift by the type's width or more has no value in the program. `a` fits in an
-            // `i64`, so a shift below 64 cannot overflow the `i128`. `>>` keeps a negative
-            // value's sign, as the program does for a signed type.
+            // The caller takes a shift's amount modulo the type's width. An amount that is not
+            // below the bit count of `min..=max` has no value here, such as 63 for a `usize`.
+            // `a` fits in an `i64`, so a shift below 64 cannot overflow the `i128`. `>>` keeps
+            // a negative value's sign, as the program does for a signed type.
             BinaryOp::Shl if (0..bits.min(64)).contains(&b) => a << b,
             BinaryOp::Shr if (0..bits).contains(&b) => a >> b,
             _ => return None,
@@ -3110,7 +3119,8 @@ mod tests {
         assert_eq!(interpreter.context.escaping_write(), Some(&outside));
     }
 
-    /// A shift that the program cannot do, or that loses bits, has no value at compile time.
+    /// A shift that loses bits has no value at compile time. `integer_op` gets the amount after
+    /// its caller takes it modulo the width, so an amount outside the width has no value too.
     #[test]
     fn a_shift_out_of_the_type_has_no_value() {
         let range = |ty| ComptimeInterpreter::integer_range(&ty).unwrap();
@@ -3121,8 +3131,8 @@ mod tests {
             Some(1 << 31)
         );
         assert_eq!(op(1, 31, &BinaryOp::Shl, range(ElementType::I32)), None);
-        // A shift by the width or more, or by a negative amount. A shift by one less is a
-        // value, and the sign bit counts in the width.
+        // An amount that the caller does not pass: the width or more, or a negative amount. A
+        // shift by one less is a value, and the sign bit counts in the width.
         assert_eq!(op(1, 32, &BinaryOp::Shl, range(ElementType::U32)), None);
         assert_eq!(op(0, 32, &BinaryOp::Shl, range(ElementType::U32)), None);
         assert_eq!(

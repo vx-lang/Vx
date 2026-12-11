@@ -1,0 +1,370 @@
+//===- std_algo_sat_cubes.vx - Vx Compiler -------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `Solver::split_cubes` splits a SAT problem into cubes: lists of literals from a tree, where each
+// node makes one variable true in one child and false in the other. `CubeSolver` of
+// `std::algo::sat_cubes` solves the problem with the literals of each cube as unit clauses, on
+// several tasks.
+//
+// - star: x1 true forces x2 to x9, and x1 false forces x10 to x17. No other variable forces as
+//   much both ways, so the tree splits on x1 first, true first. x18 is in more clauses than x1,
+//   but it forces nothing. The formula has 138 variables, more than the 100 that a node measures.
+// - cover: for 100 random formulas, each of the 1024 assignments makes the literals of exactly
+//   one cube true, and a tree of 3 levels gives at most 8 cubes.
+// - random: for 200 random formulas, `CubeSolver::solve` on 1 or 4 tasks gives the answer of a
+//   check of all 1024 assignments. Each model makes each clause true.
+// - one_task: on 1 task, the jobs run in order. The whole problem is the first job, and its
+//   answer stops each cube before its solver starts.
+// - four_tasks: on 4 tasks, the solver of each cube found a solution, found none, or stopped. The
+//   check of all assignments agrees with the counts of the cubes with a solution and without.
+// - pigeons: 5 pigeons in 4 holes, with at most one pigeon in each hole, have no solution. Each
+//   of the 8 cubes has no solution or stopped.
+// - long_pigeons: 9 pigeons in 8 holes. The solvers make more than 20000 conflicts in all, so
+//   they search for more than one slice of steps. Between the slices, each solver reads whether
+//   another one had the answer.
+// - contradiction: x1 and not x1. Unit propagation finds a false clause before any split, so the
+//   only cube is the empty one. The solver keeps the clause after the contradiction too.
+// - reset: a solver gets the clauses that another one kept after its `reset`, and no earlier ones.
+//
+// EXPECT: star: cubes=2 first=1 last=-1;
+// EXPECT: cover: formulas=100 covered_once=100 at_most_8=100;
+// EXPECT: random: formulas=200 sat=114 agree=200 bad_models=0;
+// EXPECT: one_task: formulas=100 only_whole=100;
+// EXPECT: four_tasks: formulas=100 counts_agree=100;
+// EXPECT: pigeons: unsat cubes=8 unsat_or_stopped=8;
+// EXPECT: long_pigeons: unsat cubes=4 unsat_or_stopped=4 many_steps=true;
+// EXPECT: contradiction: unsat cubes=1 kept=3;
+// EXPECT: reset: sat clauses=1;
+import std::algo::sat;
+import std::algo::sat_cubes;
+import std::vec;
+
+fn clause1(a : i32) -> Vec<i32> {
+  let mut c = Vec<i32>::new();
+  c.push(a);
+  return c;
+}
+
+fn clause2(a : i32, b : i32) -> Vec<i32> {
+  let mut c = clause1(a);
+  c.push(b);
+  return c;
+}
+
+fn clause3(a : i32, b : i32, c : i32) -> Vec<i32> {
+  let mut d = clause2(a, b);
+  d.push(c);
+  return d;
+}
+
+struct Formula {
+  clauses : Vec<Vec<i32>>,
+}
+
+impl Formula {
+  fn new() -> Formula {
+    return Formula {
+      clauses : Vec<Vec<i32>>::new()
+    };
+  }
+
+  fn add(self : &mut Formula, c : Vec<i32>) -> void {
+    self.clauses.push(c);
+  }
+
+  // A solver of the clauses that keeps them, as `CubeSolver::solve` needs.
+  fn solver(self : &Formula) -> Solver {
+    let mut s = Solver::new();
+    s.keep_input_clauses();
+    for i in 0..self.clauses.len() {
+      s.add_clause(&self.clauses[i]);
+    }
+    return s;
+  }
+
+  // Whether the assignment `mask` makes each clause true. Bit `v - 1` is the value of variable `v`.
+  fn holds_for(self : &Formula, mask : i32) -> bool {
+    for i in 0..self.clauses.len() {
+      if !literals_hold(&self.clauses[i], mask, false) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Whether the values of a model make each clause true.
+  fn holds_in(self : &Formula, values : &Vec<bool>) -> bool {
+    for i in 0..self.clauses.len() {
+      let mut any = false;
+      for k in 0..self.clauses[i].len() {
+        let x = self.clauses[i].get(k);
+        if x > 0 && values.get(x - 1) {
+          any = true;
+        }
+        if x < 0 && !values.get(-x - 1) {
+          any = true;
+        }
+      }
+      if !any {
+        return false;
+      }
+    }
+    return true;
+  }
+}
+
+// With `all` false: whether one literal of `lits` holds for the assignment `mask`. With `all`
+// true: whether each literal holds.
+fn literals_hold(lits : &Vec<i32>, mask : i32, all : bool) -> bool {
+  for k in 0..lits.len() {
+    let x = lits.get(k);
+    let v = if x > 0 {
+      x
+    } else {
+      -x
+    };
+    let value = ((mask >> (v - 1)) & 1) == 1;
+    let holds = value == (x > 0);
+    if holds && !all {
+      return true;
+    }
+    if !holds && all {
+      return false;
+    }
+  }
+  return all;
+}
+
+// The next number of a linear congruential generator.
+fn next_random(state : &mut u64) -> u64 {
+  *state = *state * 6364136223846793005u64 + 1442695040888963407u64;
+  return *state;
+}
+
+// A random literal of variables 1 to `n`.
+fn random_literal(state : &mut u64, n : i32) -> i32 {
+  let r = next_random(state);
+  let v = ((r >> 33u64) % (n as u64)) as i32 + 1;
+  if ((r >> 32u64) & 1u64) == 1u64 {
+    return -v;
+  }
+  return v;
+}
+
+// `m` random clauses of three literals, of variables 1 to 10.
+fn random_formula(state : &mut u64, m : i32) -> Formula {
+  let mut f = Formula::new();
+  for _i in 0..m {
+    let a = random_literal(state, 10);
+    let b = random_literal(state, 10);
+    let c = random_literal(state, 10);
+    f.add(clause3(a, b, c));
+  }
+  return f;
+}
+
+// x1 true forces x2 to x9, and x1 false forces x10 to x17. x18 is in 60 clauses of three
+// literals with x20 to x139, so a value of x18 forces nothing. The formula has 138 variables, and
+// `split_cubes` measures only the 100 in the most clauses, so it must count the clauses.
+fn star() -> Formula {
+  let mut f = Formula::new();
+  for k in 2..10 {
+    f.add(clause2(-1, k));
+    f.add(clause2(1, k + 8));
+  }
+  for i in 0..60 {
+    f.add(clause3(18, 20 + 2 * i, 21 + 2 * i));
+  }
+  return f;
+}
+
+// n + 1 pigeons in n holes, with at most one pigeon in each hole. It has no solution.
+// Variable i * n + j + 1 says that pigeon i is in hole j.
+fn pigeons(n : i32) -> Formula {
+  let mut f = Formula::new();
+  for i in 0..(n + 1) {
+    let mut c = Vec<i32>::new();
+    for j in 0..n {
+      c.push(i * n + j + 1);
+    }
+    f.add(c);
+  }
+  for j in 0..n {
+    for i in 0..(n + 1) {
+      for k in (i + 1)..(n + 1) {
+        f.add(clause2(-(i * n + j + 1), -(k * n + j + 1)));
+      }
+    }
+  }
+  return f;
+}
+
+fn main() -> i32 {
+  let mut s = star().solver();
+  let cubes = s.split_cubes(1);
+  let last = cubes.len() - 1;
+  println!("star: cubes={} first={} last={};", cubes.len(), cubes[0].get(0), cubes[last].get(0));
+
+  let mut state = 7u64;
+  let mut covered_once = 0;
+  let mut at_most_8 = 0;
+  for k in 0..100 {
+    let f = random_formula(&mut state, 30 + k % 20);
+    let mut t = f.solver();
+    let parts = t.split_cubes(3);
+    if parts.len() <= 8 {
+      at_most_8 += 1;
+    }
+    let mut once = true;
+    for mask in 0..1024 {
+      let mut count = 0;
+      for c in 0..parts.len() {
+        if literals_hold(&parts[c], mask, true) {
+          count += 1;
+        }
+      }
+      if count != 1 {
+        once = false;
+      }
+    }
+    if once {
+      covered_once += 1;
+    }
+  }
+  println!("cover: formulas=100 covered_once={} at_most_8={};", covered_once, at_most_8);
+
+  let mut sat = 0;
+  let mut agree = 0;
+  let mut bad_models = 0;
+  let mut only_whole = 0;
+  let mut counts_agree = 0;
+  for k in 0..200 {
+    let f = random_formula(&mut state, 35 + k % 20);
+    let mut expected = false;
+    for mask in 0..1024 {
+      if f.holds_for(mask) {
+        expected = true;
+      }
+    }
+    let mut t = f.solver();
+    let task_count = if k % 2 == 0 {
+      1i64
+    } else {
+      4i64
+    };
+    let mut cs = CubeSolver::new();
+    let answer = cs.solve(&mut t, 2, task_count);
+    match answer {
+      Answer::Sat => {
+        sat += 1;
+        if expected {
+          agree += 1;
+        }
+        let mut values = Vec<bool>::new();
+        for v in 1..(t.num_vars() + 1) {
+          values.push(cs.value(v));
+        }
+        if !f.holds_in(&values) {
+          bad_models += 1;
+        }
+      },
+      Answer::Unsat => {
+        if !expected {
+          agree += 1;
+        }
+      },
+      Answer::Unknown => {}
+    }
+    let sat_cubes = cs.num_sat_cubes();
+    let unsat_cubes = cs.num_unsat_cubes();
+    let counted = sat_cubes + unsat_cubes + cs.num_stopped_cubes();
+    if task_count == 1i64 {
+      if cs.num_stopped_cubes() == cs.num_cubes() {
+        only_whole += 1;
+      }
+    } else {
+      let mut u = f.solver();
+      let cubes = u.split_cubes(2);
+      let mut without = 0;
+      for c in 0..cubes.len() {
+        let mut any = false;
+        for mask in 0..1024 {
+          if f.holds_for(mask) && literals_hold(&cubes[c], mask, true) {
+            any = true;
+          }
+        }
+        if !any {
+          without += 1;
+        }
+      }
+      if counted == cs.num_cubes() && unsat_cubes <= without && sat_cubes <= cubes.len() - without {
+        counts_agree += 1;
+      }
+    }
+  }
+  println!("random: formulas=200 sat={} agree={} bad_models={};", sat, agree, bad_models);
+  println!("one_task: formulas=100 only_whole={};", only_whole);
+  println!("four_tasks: formulas=100 counts_agree={};", counts_agree);
+
+  let mut p = pigeons(4).solver();
+  let mut cs = CubeSolver::new();
+  let answer = cs.solve(&mut p, 3, 4i64);
+  match answer {
+    Answer::Unsat => {
+      print!("pigeons: unsat");
+    },
+    _ => {
+      print!("pigeons: not unsat");
+    }
+  }
+  println!(" cubes={} unsat_or_stopped={};", cs.num_cubes(), cs.num_unsat_cubes() + cs.num_stopped_cubes());
+
+  let mut lp = pigeons(8).solver();
+  let mut cl = CubeSolver::new();
+  match cl.solve(&mut lp, 2, 4i64) {
+    Answer::Unsat => {
+      print!("long_pigeons: unsat");
+    },
+    _ => {
+      print!("long_pigeons: not unsat");
+    }
+  }
+  println!(" cubes={} unsat_or_stopped={} many_steps={};", cl.num_cubes(), cl.num_unsat_cubes() + cl.num_stopped_cubes(), cl.num_conflicts() > 20000i64);
+
+  let mut r = Solver::new();
+  r.keep_input_clauses();
+  r.add_clause(&clause1(1));
+  r.add_clause(&clause1(-1));
+  r.add_clause(&clause2(1, 2));
+  let mut kept = Solver::new();
+  kept.add_input_clauses_of(&r);
+  let mut cr = CubeSolver::new();
+  match cr.solve(&mut r, 3, 2i64) {
+    Answer::Unsat => {
+      print!("contradiction: unsat");
+    },
+    _ => {
+      print!("contradiction: not unsat");
+    }
+  }
+  println!(" cubes={} kept={};", cr.num_cubes(), kept.num_input_clauses());
+  r.reset();
+  r.keep_input_clauses();
+  r.add_clause(&clause2(1, 2));
+  let mut copy = Solver::new();
+  copy.add_input_clauses_of(&r);
+  match copy.solve() {
+    Answer::Sat => {
+      print!("reset: sat");
+    },
+    _ => {
+      print!("reset: not sat");
+    }
+  }
+  println!(" clauses={};", copy.num_input_clauses());
+  return 0;
+}

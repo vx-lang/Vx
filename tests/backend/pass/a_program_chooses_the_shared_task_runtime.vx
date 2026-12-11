@@ -1,0 +1,91 @@
+//===- a_program_chooses_the_shared_task_runtime.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `use_shared_runtime` at the start of `main` runs the tasks on the shared runtime. A worker
+// thread of the shared runtime has the name `vx-worker-<n>`, so the task reads the name of its
+// thread. A call with 0 workers changes nothing, and a call after the first `tasks` block is too
+// late.
+//
+// The third run limits the workers to 2. The program asks for 2, so it runs. A runtime that
+// started one worker for each CPU in place of 2 would stop with an error on a machine with more
+// than 2 CPUs. `VX_TASK_RUNTIME=threads` wins over the call: the task then runs on a thread of
+// its own.
+//
+// NO-SEED-SWEEP: a seed runs the task on the thread of `main`, so the name differs.
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: env VX_TASK_MAX_WORKERS=2 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: env VX_TASK_RUNTIME=threads vxc %s 2>&1 | FileCheck %s --check-prefix=THREADS --implicit-check-not=Error
+// CHECK: 0 workers: no workers
+// CHECK-NEXT: 2 workers: chosen
+// CHECK-NEXT: the task runs on a worker of the shared runtime
+// CHECK-NEXT: a call after the tasks: already chosen
+// THREADS: 0 workers: no workers
+// THREADS-NEXT: 2 workers: chosen
+// THREADS-NEXT: the task runs on a thread of its own
+// THREADS-NEXT: a call after the tasks: already chosen
+
+import core::ptr;
+import core::result;
+import std::alloc;
+import std::string;
+import std::task_runtime;
+
+extern "C" {
+  fn pthread_self() -> u64;
+  fn pthread_getname_np(thread : u64, name : *mut u8, length : u64) -> i32;
+}
+
+// Whether the name of this thread starts with `vx-worker-`.
+fn on_a_worker() -> bool {
+  let name = alloc(16, 1) as *mut u8;
+  let worker = [118u8, 120u8, 45u8, 119u8, 111u8, 114u8, 107u8, 101u8, 114u8, 45u8];
+  let mut same = unsafe { pthread_getname_np(pthread_self(), name, 16u64) } == 0;
+  for i in 0..10 {
+    if unsafe { read(add(name as *const u8, i as usize)) } != worker[i] {
+      same = false;
+    }
+  }
+  unsafe { dealloc(name as *mut i8, 1); }
+  return same;
+}
+
+fn say(label : String, r : Result<void, TaskRuntimeError>) -> void {
+  match r {
+    Result<void, TaskRuntimeError>::Ok() => {
+      println!("{}: chosen", label);
+    }
+    Result<void, TaskRuntimeError>::Err(e) => {
+      match e {
+        TaskRuntimeError::AlreadyChosen() => {
+          println!("{}: already chosen", label);
+        }
+        TaskRuntimeError::NoWorkers() => {
+          println!("{}: no workers", label);
+        }
+      }
+    }
+  }
+}
+
+fn main() -> i32 {
+  say(String::from_literal("0 workers"), use_shared_runtime(0));
+  say(String::from_literal("2 workers"), use_shared_runtime(2));
+  let worker = tasks {
+    let h = spawn {
+      on_a_worker()
+    };
+    h.join()
+  };
+  if worker {
+    println!("the task runs on a worker of the shared runtime");
+  } else {
+    println!("the task runs on a thread of its own");
+  }
+  say(String::from_literal("a call after the tasks"), use_shared_runtime(2));
+  return 0;
+}

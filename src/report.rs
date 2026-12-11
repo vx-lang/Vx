@@ -43,6 +43,12 @@ pub struct ResidentSet {
 pub struct StagingRoute {
     /// The spaces traversed, source first: `[CPU_DRAM, HBM3e, SMEM]`.
     pub path: Vec<crate::syntax::MemorySpace>,
+    /// The device that holds the source value (`Gpu[0]`), when it is one device of a topology
+    /// with more than one device.
+    pub source_device: Option<String>,
+    /// The device that receives the value (`Gpu[1]`), when it is one device of a topology with
+    /// more than one device.
+    pub target_device: Option<String>,
     /// Per-edge declared cost, one shorter than `path`; `None` for an edge with no declared cost.
     pub edge_costs: Vec<Option<u32>>,
     /// The cost graph's total for the whole route.

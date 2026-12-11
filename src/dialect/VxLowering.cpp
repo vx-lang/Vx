@@ -621,33 +621,33 @@ static StringRef libmSymbolBehind(StringRef callee, ModuleOp module) {
 // means the generated wrapper can be called whatever it likes.
 //
 // Bounded, so a recursive wrapper cannot spin here.
-static StringRef mathOpBehind(StringRef callee, ModuleOp module) {
+static Operation *mathOpBehind(StringRef callee, ModuleOp module) {
   StringRef name = callee;
   for (int depth = 0; depth < 4; ++depth) {
     auto fn = module.lookupSymbol<func::FuncOp>(name);
     if (!fn || fn.isExternal())
-      return StringRef();
+      return nullptr;
     Region &body = fn.getBody();
     if (!body.hasOneBlock())
-      return StringRef();
+      return nullptr;
     Block &blk = body.front();
     auto ops = blk.without_terminator();
     if (!llvm::hasSingleElement(ops))
-      return StringRef();
+      return nullptr;
     Operation *inner = &*ops.begin();
     auto ret = dyn_cast<func::ReturnOp>(blk.getTerminator());
     if (!ret || ret->getOperands() != inner->getResults())
-      return StringRef();
+      return nullptr;
     if (inner->getOperands() != ValueRange(blk.getArguments()))
-      return StringRef();
+      return nullptr;
     if (auto innerCall = dyn_cast<func::CallOp>(inner)) {
       name = innerCall.getCallee();
       continue;
     }
-    StringRef opName = inner->getName().getStringRef();
-    return opName.starts_with("math.") ? opName : StringRef();
+    return inner->getName().getStringRef().starts_with("math.") ? inner
+                                                                : nullptr;
   }
-  return StringRef();
+  return nullptr;
 }
 
 // Rewrite host libm calls in an outlined kernel to `math` ops.
@@ -658,8 +658,14 @@ static void useDeviceMathIn(Region &kernel, ModuleOp module,
   for (func::CallOp call : calls) {
     StringRef libm = libmSymbolBehind(call.getCallee(), module);
     StringRef mathName = libm.empty() ? StringRef() : mathOpForLibm(libm);
-    if (mathName.empty())
-      mathName = mathOpBehind(call.getCallee(), module);
+    // The op behind a wrapper keeps its attributes, such as the `afn` flag of
+    // `fast_tanh`.
+    Operation *behind = nullptr;
+    if (mathName.empty()) {
+      behind = mathOpBehind(call.getCallee(), module);
+      if (behind)
+        mathName = behind->getName().getStringRef();
+    }
     if (mathName.empty())
       continue;
     OpBuilder::InsertionGuard guard(rewriter);
@@ -667,6 +673,8 @@ static void useDeviceMathIn(Region &kernel, ModuleOp module,
     OperationState state(call.getLoc(), mathName);
     state.addOperands(call.getOperands());
     state.addTypes(call.getResultTypes());
+    if (behind)
+      state.addAttributes(behind->getAttrs());
     Operation *mathOp = rewriter.create(state);
     rewriter.replaceOp(call, mathOp->getResults());
   }
@@ -2440,13 +2448,67 @@ static LogicalResult diagnoseUnrunnableSpawns(Operation *root) {
   return success(!failed);
 }
 
-/// Dialects the NVPTX pipeline in this file can lower to a device.
-///
-/// An allow-list, not a list of known-bad ops, and deliberately so: a kernel
-/// body that grows something new should stop getting a device copy until
-/// someone has decided what that op means on a GPU. The other direction fails
-/// late and quietly -- an image that compiles but cannot load, blamed at the
-/// far end on whatever the worker says last.
+// True if a shape or loop-range list has a static extent of zero or less.
+static bool hasNonPositiveStaticExtent(ArrayRef<int64_t> extents) {
+  return llvm::any_of(extents, [](int64_t size) {
+    return !ShapedType::isDynamic(size) && size <= 0;
+  });
+}
+
+// True if a loop nest with these extents runs no iteration because one
+// extent is a constant zero or less.
+static bool hasNonPositiveConstantExtent(ArrayRef<OpFoldResult> extents) {
+  return llvm::any_of(extents, [](OpFoldResult extent) {
+    std::optional<int64_t> c = getConstantIntValue(extent);
+    return c && *c <= 0;
+  });
+}
+
+// A loop nest runs its outer loop to the end even when an inner loop has no
+// iteration. For a tensor of shape [2^62, 0], that outer loop does not end in
+// practice. This returns the outer extent, or zero when an inner extent is
+// zero, as a bound for the outer loop. It returns a null value when no inner
+// extent can be zero, or when the loops outside it run at most 64 times. The
+// caller already removed a nest with a constant extent of zero or less.
+static Value clampOuterExtent(OpBuilder &b, Location loc,
+                              ArrayRef<OpFoldResult> extents) {
+  auto isPositiveConstant = [](OpFoldResult extent) {
+    std::optional<int64_t> c = getConstantIntValue(extent);
+    return c && *c > 0;
+  };
+  // The last extent after the first that can be zero.
+  int64_t last = static_cast<int64_t>(extents.size()) - 1;
+  while (last > 0 && isPositiveConstant(extents[last]))
+    --last;
+  if (last <= 0)
+    return Value();
+  constexpr int64_t kMaxUnguardedOuterTrips = 64;
+  int64_t outerTrips = 1;
+  bool outerLoopsAreShort =
+      llvm::all_of(extents.take_front(last), [&](OpFoldResult extent) {
+        std::optional<int64_t> c = getConstantIntValue(extent);
+        if (!c || *c > kMaxUnguardedOuterTrips / outerTrips)
+          return false;
+        assert(*c > 0 && "the caller removed a nest with an empty extent");
+        outerTrips *= *c;
+        return true;
+      });
+  if (outerLoopsAreShort)
+    return Value();
+  Value zero = b.create<arith::ConstantIndexOp>(loc, 0);
+  Value guard;
+  for (OpFoldResult extent : extents.slice(1, last)) {
+    if (isPositiveConstant(extent))
+      continue;
+    Value positive = b.create<arith::CmpIOp>(
+        loc, arith::CmpIPredicate::sgt,
+        getValueOrCreateConstantIndexOp(b, loc, extent), zero);
+    guard = guard ? b.create<arith::AndIOp>(loc, guard, positive) : positive;
+  }
+  return b.create<arith::SelectOp>(
+      loc, guard, getValueOrCreateConstantIndexOp(b, loc, extents[0]), zero);
+}
+
 /// A `linalg.fill` of a buffer, as loops over its dimensions storing the value
 /// in each element, in the `scf` and `memref` a device kernel can hold. A fill
 /// of a buffer with no dimensions is one store.
@@ -2492,16 +2554,28 @@ static void fillToDeviceLoops(linalg::FillOp fill) {
     fill.erase();
     return;
   }
+  if (hasNonPositiveStaticExtent(type.getShape())) {
+    if (sync)
+      b.create<vx::BarrierOp>(loc);
+    fill.erase();
+    return;
+  }
   SmallVector<Value> lower, upper, step;
+  SmallVector<OpFoldResult> extents;
   for (int64_t d = 0; d < type.getRank(); ++d) {
     lower.push_back(b.create<arith::ConstantIndexOp>(loc, 0));
     upper.push_back(b.createOrFold<memref::DimOp>(loc, buffer, d));
     step.push_back(b.create<arith::ConstantIndexOp>(loc, 1));
+    extents.push_back(upper.back());
   }
-  scf::buildLoopNest(b, loc, lower, upper, step,
-                     [&](OpBuilder &nested, Location at, ValueRange ivs) {
-                       nested.create<memref::StoreOp>(at, value, buffer, ivs);
-                     });
+  if (!hasNonPositiveConstantExtent(extents)) {
+    if (Value clamped = clampOuterExtent(b, loc, extents))
+      upper[0] = clamped;
+    scf::buildLoopNest(b, loc, lower, upper, step,
+                       [&](OpBuilder &nested, Location at, ValueRange ivs) {
+                         nested.create<memref::StoreOp>(at, value, buffer, ivs);
+                       });
+  }
   if (sync)
     b.create<vx::BarrierOp>(loc);
   fill.erase();
@@ -7003,6 +7077,13 @@ expandLaneReductionsFromRegisters(gpu::GPUFuncOp f,
   return rest;
 }
 
+/// Dialects the NVPTX pipeline in this file can lower to a device.
+///
+/// An allow-list, not a list of known-bad ops, and deliberately so: a kernel
+/// body that grows something new should stop getting a device copy until
+/// someone has decided what that op means on a GPU. The other direction fails
+/// late and quietly -- an image that compiles but cannot load, blamed at the
+/// far end on whatever the worker says last.
 static bool isDeviceLowerableDialect(StringRef ns) {
   // `vector` entered the list with Vx#378 R1: the flat path's slice ops
   // (`o[i] = o[i] + v[j] * p`) emit vector.load / elementwise vector arith,
@@ -12039,6 +12120,31 @@ static OwningOpRef<ModuleOp> lowerGpuModuleToNvvm(gpu::GPUModuleOp gpuModule,
     }
   }
 
+  // `fast_tanh` is a `math.tanh` with the fast-math flag `afn`, which allows an
+  // approximate result. A `math.tanh` without `afn`, such as one a program
+  // writes in an `mlir!` block, stays exact. On `sm_75` and newer, an `f32`
+  // one with `afn` becomes the single instruction `tanh.approx.f32`, which
+  // NVPTX selects for `llvm.tanh` with `afn`. An older chip has no such
+  // instruction, so it keeps libdevice's `__nv_tanhf`. NVPTX cannot select
+  // `llvm.tanh` without `afn` or for a type other than `f32`.
+  if (chipNumber(attach.chip) >= 75) {
+    SmallVector<math::TanhOp> tanhs;
+    device->walk([&](math::TanhOp op) {
+      if (op.getOperand().getType().isF32() &&
+          arith::bitEnumContainsAll(op.getFastmath(),
+                                    arith::FastMathFlags::afn))
+        tanhs.push_back(op);
+    });
+    for (math::TanhOp op : tanhs) {
+      OpBuilder b(op);
+      Value approx = b.create<LLVM::TanhOp>(
+          op.getLoc(), op.getOperand(),
+          LLVM::FastmathFlagsAttr::get(context, LLVM::FastmathFlags::afn));
+      op.getResult().replaceAllUsesWith(approx);
+      op.erase();
+    }
+  }
+
   if (failed(pm.run(*device))) {
     error = "the NVPTX pipeline failed";
     return {};
@@ -15005,9 +15111,9 @@ struct ExpandStridedMetadataPass
 };
 
 // Runs `pipeline` on each function that has an op of `dialect`, and leaves
-// the other functions as they are. It is for an upstream pass that merges
-// blocks (see `ExpandStridedMetadataPass`) and has work to do in few
-// functions: `convert-vector-to-llvm` and `convert-linalg-to-loops`.
+// the other functions as they are. It is for a pass that has work to do in few
+// functions: `vx-linalg-to-loops`, and `convert-vector-to-llvm`, which also
+// merges blocks (see `ExpandStridedMetadataPass`).
 struct OnFunctionsUsingPass
     : public PassWrapper<OnFunctionsUsingPass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(OnFunctionsUsingPass)
@@ -15078,10 +15184,10 @@ struct OnFunctionsUsingPass
         return signalPassFailure();
     // The upstream pass would also fold and remove dead ops in the other
     // functions, as its greedy driver does with no pattern to apply. Do the
-    // same, without the block merging. `convert-linalg-to-loops` also applies
-    // the canonicalization patterns of `memref.dim`, `tensor.dim` and
-    // `affine.apply` to every function. Those do not run here. This is
-    // probably harmless: `lower-affine` runs next, and the tests pass.
+    // same, without the block merging. `vx-linalg-to-loops` also applies the
+    // canonicalization patterns of `memref.dim` and `affine.apply`. Those do
+    // not run here. This is probably harmless: `lower-affine` runs next, and
+    // the tests pass.
     GreedyRewriteConfig config;
     config.setRegionSimplificationLevel(GreedySimplifyRegionLevel::Normal);
     FrozenRewritePatternSet noPatterns{RewritePatternSet(&getContext())};
@@ -15097,11 +15203,170 @@ struct OnFunctionsUsingPass
   OpPassManager nested{OpPassManager::Nesting::Implicit};
 };
 
+// Lowers a linalg op on buffers to a loop nest, and removes the op. With
+// `preferAffine`, the loops are `affine.for` where every bound is an affine
+// symbol or dimension, and `scf.for` otherwise. An op with a zero extent
+// becomes no loops. Where an inner extent can be zero at run time, the outer
+// loop runs to zero instead of to its extent. See `clampOuterExtent`.
+static LogicalResult lowerLinalgOpToLoops(PatternRewriter &rewriter,
+                                          linalg::LinalgOp op,
+                                          bool preferAffine) {
+  if (!op.hasPureBufferSemantics())
+    return failure();
+  if (hasNonPositiveStaticExtent(op.getStaticLoopRanges())) {
+    rewriter.eraseOp(op);
+    return success();
+  }
+  // The bound of an `affine.for` must be an affine symbol. A value made in a
+  // loop is not one, so make the extents before the outermost loop around
+  // the op when its buffers exist there. A buffer made in the loop can have
+  // sizes that exist before it. It can also have sizes that are a
+  // `memref.dim` of a buffer that exists before it, with a constant index
+  // that is in range. Then only the clamped bound moves there.
+  OpBuilder::InsertionGuard insertion(rewriter);
+  Operation *anchor = nullptr;
+  std::optional<DominanceInfo> dominance;
+  bool hoisted = false;
+  if (preferAffine) {
+    if (Operation *scope = op->getParentWithTrait<OpTrait::AffineScope>()) {
+      Operation *outermost = op;
+      while (outermost->getParentOp() != scope)
+        outermost = outermost->getParentOp();
+      if (outermost != op) {
+        anchor = outermost;
+        dominance.emplace(scope);
+        hoisted = llvm::all_of(op->getOperands(), [&](Value operand) {
+          return !isa<ShapedType>(operand.getType()) ||
+                 dominance->properlyDominates(operand, anchor);
+        });
+        if (hoisted)
+          rewriter.setInsertionPoint(anchor);
+      }
+    }
+  }
+  Location loc = op.getLoc();
+  SmallVector<OpFoldResult> extents;
+  bool affine = preferAffine;
+  for (Range range : op.createLoopRanges(rewriter, loc)) {
+    assert(isZeroInteger(range.offset) && isOneInteger(range.stride) &&
+           "a linalg loop starts at 0 and steps by 1");
+    extents.push_back(range.size);
+    if (Value size = dyn_cast<Value>(range.size))
+      affine = affine && affine::isValidDim(size);
+  }
+  if (hasNonPositiveConstantExtent(extents)) {
+    rewriter.eraseOp(op);
+    return success();
+  }
+  auto existsBeforeAnchor = [&](OpFoldResult extent) {
+    Value size = dyn_cast<Value>(extent);
+    return !size || dominance->properlyDominates(size, anchor);
+  };
+  auto canHoistExtent = [&](OpFoldResult extent) {
+    if (existsBeforeAnchor(extent))
+      return true;
+    auto dim = cast<Value>(extent).getDefiningOp<memref::DimOp>();
+    if (!dim || !existsBeforeAnchor(dim.getSource()))
+      return false;
+    auto type = dyn_cast<MemRefType>(dim.getSource().getType());
+    std::optional<int64_t> index = getConstantIntValue(dim.getIndex());
+    return type && index && *index >= 0 && *index < type.getRank();
+  };
+  if (anchor && !hoisted && llvm::all_of(extents, canHoistExtent)) {
+    rewriter.setInsertionPoint(anchor);
+    for (OpFoldResult &extent : extents) {
+      if (existsBeforeAnchor(extent))
+        continue;
+      auto dim = cast<Value>(extent).getDefiningOp<memref::DimOp>();
+      int64_t index = *getConstantIntValue(dim.getIndex());
+      extent =
+          rewriter.createOrFold<memref::DimOp>(loc, dim.getSource(), index);
+    }
+    if (hasNonPositiveConstantExtent(extents)) {
+      rewriter.eraseOp(op);
+      return success();
+    }
+  }
+  Value clamped = clampOuterExtent(rewriter, loc, extents);
+  affine = affine && (!clamped || affine::isValidSymbol(clamped));
+  // The IR changed above, so the op must become loops from here on.
+  rewriter.setInsertionPoint(op);
+  FailureOr<linalg::LinalgLoops> loops =
+      affine ? linalg::linalgOpToAffineLoops(rewriter, op)
+             : linalg::linalgOpToLoops(rewriter, op);
+  if (affine && failed(loops))
+    loops = linalg::linalgOpToLoops(rewriter, op);
+  if (failed(loops))
+    llvm::report_fatal_error("could not lower a linalg op on buffers to loops");
+  if (clamped) {
+    assert(!loops->empty() && "a nest with a clamped extent has loops");
+    Operation *outer = (*loops)[0];
+    assert(outer->getNumResults() == 0 && "a loop on buffers has no result");
+    assert(llvm::all_of(llvm::drop_begin(*loops),
+                        [&](Operation *loop) {
+                          return outer->isProperAncestor(loop);
+                        }) &&
+           "the first loop holds the others");
+    rewriter.modifyOpInPlace(outer, [&]() {
+      if (auto scfFor = dyn_cast<scf::ForOp>(outer)) {
+        scfFor.setUpperBound(clamped);
+        return;
+      }
+      cast<affine::AffineForOp>(outer).setUpperBound(
+          clamped, AffineMap::get(0, 1, rewriter.getAffineSymbolExpr(0)));
+    });
+  }
+  rewriter.eraseOp(op);
+  return success();
+}
+
+// Upstream's `convert-linalg-to-loops`, but an empty inner loop does not make
+// the outer loop run. See `lowerLinalgOpToLoops`.
+struct LinalgToLoopsPass
+    : public PassWrapper<LinalgToLoopsPass, OperationPass<>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(LinalgToLoopsPass)
+
+  llvm::StringRef getArgument() const override { return "vx-linalg-to-loops"; }
+
+  llvm::StringRef getDescription() const override {
+    return "Lowers linalg ops to scf loops, and skips the loops when an inner "
+           "extent is zero";
+  }
+
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<affine::AffineDialect, arith::ArithDialect,
+                    memref::MemRefDialect, scf::SCFDialect>();
+  }
+
+  struct Lower : public OpInterfaceRewritePattern<linalg::LinalgOp> {
+    using OpInterfaceRewritePattern::OpInterfaceRewritePattern;
+
+    LogicalResult matchAndRewrite(linalg::LinalgOp op,
+                                  PatternRewriter &rewriter) const override {
+      return lowerLinalgOpToLoops(rewriter, op, /*preferAffine=*/false);
+    }
+  };
+
+  void runOnOperation() override {
+    MLIRContext *context = &getContext();
+    RewritePatternSet patterns(context);
+    patterns.add<Lower>(context);
+    memref::DimOp::getCanonicalizationPatterns(patterns, context);
+    affine::AffineApplyOp::getCanonicalizationPatterns(patterns, context);
+    // `Normal`, not the default `Aggressive`, which merges blocks. See
+    // `ExpandStridedMetadataPass`.
+    GreedyRewriteConfig config;
+    config.setRegionSimplificationLevel(GreedySimplifyRegionLevel::Normal);
+    (void)applyPatternsGreedily(getOperation(), std::move(patterns), config);
+  }
+};
+
 // Upstream's `convert-linalg-to-affine-loops` makes an `affine.for` for each
 // loop of a linalg op, with a size of an operand as its bound. A size that a
 // loop computes, such as that of a tensor made in the loop, is not an affine
 // dimension there, and the `affine.for` does not verify. This pass lowers such
-// an op to `scf.for` loops instead, and every other op as upstream does.
+// an op to `scf.for` loops instead, and every other op as upstream does. See
+// `lowerLinalgOpToLoops` for an extent that is zero.
 struct LinalgToAffineLoopsPass
     : public PassWrapper<LinalgToAffineLoopsPass, OperationPass<func::FuncOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(LinalgToAffineLoopsPass)
@@ -15116,8 +15381,8 @@ struct LinalgToAffineLoopsPass
   }
 
   void getDependentDialects(DialectRegistry &registry) const override {
-    registry.insert<affine::AffineDialect, memref::MemRefDialect,
-                    scf::SCFDialect>();
+    registry.insert<affine::AffineDialect, arith::ArithDialect,
+                    memref::MemRefDialect, scf::SCFDialect>();
   }
 
   struct Lower : public OpInterfaceRewritePattern<linalg::LinalgOp> {
@@ -15125,18 +15390,7 @@ struct LinalgToAffineLoopsPass
 
     LogicalResult matchAndRewrite(linalg::LinalgOp op,
                                   PatternRewriter &rewriter) const override {
-      if (!op.hasPureBufferSemantics())
-        return failure();
-      bool affine = true;
-      for (Range range : op.createLoopRanges(rewriter, op.getLoc()))
-        for (OpFoldResult bound : {range.offset, range.size, range.stride})
-          if (Value value = llvm::dyn_cast_if_present<Value>(bound))
-            affine = affine && affine::isValidDim(value);
-      if (failed(affine ? linalg::linalgOpToAffineLoops(rewriter, op)
-                        : linalg::linalgOpToLoops(rewriter, op)))
-        return failure();
-      rewriter.eraseOp(op);
-      return success();
+      return lowerLinalgOpToLoops(rewriter, op, /*preferAffine=*/true);
     }
   };
 
@@ -16890,6 +17144,9 @@ void registerVxPasses() {
   });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return std::make_unique<LinalgToAffineLoopsPass>();
+  });
+  mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+    return std::make_unique<LinalgToLoopsPass>();
   });
   mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
     return std::make_unique<ReorderableReductionsPass>();

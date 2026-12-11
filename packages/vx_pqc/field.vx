@@ -28,6 +28,18 @@ ensures writes_only() {
   return r - (r >> 15) * 3329i16;
 }
 
+/// `a / 2^16 mod q`, in [-(q - 1), q - 1]. Montgomery reduction: two multiplies and a shift, with
+/// no division. `a` must be less than `2^15 * q` in size: at `2^15 * q` the result is q.
+pub fn montgomery_reduce(a : i32) -> i16
+requires -109084672i32 < a && a < 109084672i32
+ensures -3328i16 <= return && return <= 3328i16
+ensures ((return as i64) * 65536i64 - (a as i64)) % 3329i64 == 0i64
+ensures writes_only() {
+  // -3327 is the inverse of q modulo 2^16, so `a - t * q` is a multiple of 2^16.
+  let t = (a as i16) * -3327i16;
+  return ((a - i32::from(t) * 3329i32) >> 16) as i16;
+}
+
 // Compress_d(x) = round(2^d x / q) mod 2^d, and Decompress_d(y) = round(q y / 2^d). A value
 // exactly halfway rounds up. Each multiplier is close to 2^k / q.
 
