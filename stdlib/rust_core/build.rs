@@ -15,8 +15,17 @@ fn main() {
     // `@rpath` defers the decision to whoever links against the library: they pass `-rpath`
     // naming the directory the library actually sits in. `rustc-cdylib-link-arg` applies to
     // the cdylib alone, so the staticlib and the test binaries are untouched.
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-        println!("cargo:rustc-cdylib-link-arg=-Wl,-install_name,@rpath/libvx_std_core.dylib");
+    match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
+        Ok("macos") => {
+            println!("cargo:rustc-cdylib-link-arg=-Wl,-install_name,@rpath/libvx_std_core.dylib");
+        }
+        // Without an ELF SONAME, linking the runtime by its absolute build path makes
+        // that path the executable's DT_NEEDED entry. Give the shared library its
+        // installed name so consumers record `libvx_std_core.so` instead.
+        Ok("linux") => {
+            println!("cargo:rustc-cdylib-link-arg=-Wl,-soname,libvx_std_core.so");
+        }
+        _ => {}
     }
     println!("cargo:rerun-if-changed=build.rs");
 }

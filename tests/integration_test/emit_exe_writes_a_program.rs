@@ -84,11 +84,9 @@ fn the_program_keeps_its_output_and_its_exit_code() {
     assert_eq!(ran.status.code(), Some(3));
 }
 
-/// A host file that names another machine is refused, as `--run` and `emit-obj`
-/// refuse it. Without the refusal, `emit-exe` writes a program for the machine
-/// running vxc and exits 0, which is the wrong answer.
+/// Cross-linking must name a sysroot instead of falling back to host link inputs.
 #[test]
-fn a_host_that_names_another_machine_is_refused() {
+fn a_foreign_host_requires_cross_link_configuration() {
     let dir = empty_dir("emit_exe_foreign_host");
     std::fs::write(dir.join("hello.vx"), PROGRAM).unwrap();
     std::fs::write(
@@ -96,24 +94,61 @@ fn a_host_that_names_another_machine_is_refused() {
         "Topology Host {\n  arch: riscv64,\n  memory: Memory::CPU_DRAM,\n  visible: [Memory::CPU_DRAM]\n}\n",
     )
     .unwrap();
-    let built = emit_exe(
-        &dir,
-        &["hello.vx"],
-        &["--host", "host_riscv64.vx", "-o", "hello"],
-    );
+    let built = Command::new(env!("CARGO_BIN_EXE_vxc"))
+        .current_dir(&dir)
+        .args([
+            "--action",
+            "emit-exe",
+            "hello.vx",
+            "--host",
+            "host_riscv64.vx",
+            "-o",
+            "hello",
+        ])
+        .env_remove("VX_SYSROOT")
+        .output()
+        .expect("failed to run vxc");
     assert!(
         !built.status.success(),
-        "emit-exe built for another machine"
+        "emit-exe cross-linked without a sysroot"
     );
     let stderr = String::from_utf8_lossy(&built.stderr);
     assert!(
-        stderr.contains("cannot build a program for another machine"),
-        "the refusal does not say what is missing: {stderr}"
+        stderr.contains("VX_SYSROOT is not set"),
+        "the cross-link error does not explain what's missing: {stderr}"
     );
     assert!(
         !dir.join("hello").exists(),
         "emit-exe left a program behind"
     );
+}
+
+/// A host file for this Linux machine keeps `emit-exe` on the native link path.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_host_file_for_this_machine_links_and_runs() {
+    let dir = empty_dir("emit_exe_native_host_file");
+    std::fs::write(dir.join("hello.vx"), PROGRAM).unwrap();
+    std::fs::write(
+        dir.join("host.vx"),
+        format!(
+            "Topology Host {{\n  arch: {},\n  memory: Memory::CPU_DRAM,\n  visible: [Memory::CPU_DRAM]\n}}\n",
+            std::env::consts::ARCH
+        ),
+    )
+    .unwrap();
+
+    let built = emit_exe(&dir, &["hello.vx"], &["--host", "host.vx", "-o", "hello"]);
+    assert!(
+        built.status.success(),
+        "vxc failed: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+
+    let ran = Command::new(dir.join("hello"))
+        .output()
+        .expect("the program did not start");
+    assert_eq!(ran.status.code(), Some(3));
 }
 
 /// A host file for this machine with a CPU that `llc` does not know is refused. The refusal
@@ -137,6 +172,38 @@ fn a_host_for_this_machine_with_an_unknown_cpu_is_refused() {
     assert!(
         stderr.contains("the host file names the CPU 'not-a-cpu'"),
         "the refusal does not name the CPU: {stderr}"
+    );
+}
+
+/// Linux executables record the runtime SONAME, not its build path, in `DT_NEEDED`.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_program_needs_the_runtime_by_its_soname() {
+    let dir = empty_dir("emit_exe_runtime_soname");
+    std::fs::write(dir.join("hello.vx"), PROGRAM).unwrap();
+    let built = emit_exe(&dir, &["hello.vx"], &["-o", "hello"]);
+    assert!(
+        built.status.success(),
+        "vxc failed: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+
+    let readelf = Command::new("readelf")
+        .args(["-d", "hello"])
+        .current_dir(&dir)
+        .output()
+        .expect("readelf must be installed on Linux");
+    assert!(
+        readelf.status.success(),
+        "readelf failed: {}",
+        String::from_utf8_lossy(&readelf.stderr)
+    );
+    let dynamic = String::from_utf8_lossy(&readelf.stdout);
+    assert!(
+        dynamic
+            .lines()
+            .any(|line| line.contains("(NEEDED)") && line.contains("[libvx_std_core.so]")),
+        "DT_NEEDED does not name the runtime SONAME:\n{dynamic}"
     );
 }
 
