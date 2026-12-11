@@ -1214,7 +1214,7 @@ pub struct SubspaceInfo {
 /// `func.func private` declaration prepended. Order is load-bearing — the emit records which of
 /// these a function called as a bitmask over this array's indices, so inserting in the middle
 /// renumbers existing entries.
-const RUNTIME_HELPERS: [(&str, &str); 31] = [
+const RUNTIME_HELPERS: [(&str, &str); 32] = [
     ("printMemrefF32", "(memref<*xf32>)"),
     ("printMemrefF64", "(memref<*xf64>)"),
     ("printMemrefI32", "(memref<*xi32>)"),
@@ -1246,6 +1246,10 @@ const RUNTIME_HELPERS: [(&str, &str); 31] = [
     ("vx_print_f64_fixed", "(f64, i32) -> i32"),
     ("vx_print_i256", "(i64, i64, i64, i64) -> i32"),
     ("vx_print_u256", "(i64, i64, i64, i64) -> i32"),
+    (
+        "vx_panic_at",
+        "(!llvm.ptr, !llvm.ptr, i32) attributes {passthrough = [\"noreturn\", \"cold\"]}",
+    ),
 ];
 
 // The helper mask is a `u64`, so the table must not grow past 64 entries.
@@ -2897,6 +2901,7 @@ impl<'a> FnEmit<'a> {
             Opcode::LifetimeStart => self.op_lifetime(ins, "start"),
             Opcode::LifetimeEnd => self.op_lifetime(ins, "end"),
             Opcode::Abort => self.op_abort(idx, ins),
+            Opcode::Panic => self.op_panic(ins),
             Opcode::PrintStr => self.op_print_str(idx, ins),
             Opcode::PrintStream => self.op_print_stream(idx, ins),
             // A string literal in value position (#231): take the address of the module-level global

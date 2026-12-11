@@ -8647,9 +8647,9 @@ impl<'r> Lowerer<'r> {
                 // `__assertfail`. Safe to call; ending a process violates no memory-safety
                 // property.
                 //
-                // `panic(msg)` prints `panic: <msg>`, and `  at <file>:<line>` on the next line, to
-                // standard error first. The checker added the file and the line. Then it aborts
-                // with an empty message, as the AST code generator does.
+                // `panic(msg)` on the CPU is one call to the runtime's `vx_panic_at`, which prints
+                // `panic: <msg>` and `  at <file>:<line>` and stops the program. The checker added
+                // the file and the line. An `Abort` with an empty message follows, to end the block.
                 expr if crate::syntax::is_tasks_wait(expr) => {
                     assert!(
                         self.leaving_tasks(false),
@@ -8667,8 +8667,13 @@ impl<'r> Lowerer<'r> {
                     if fc.name.as_ref() == "panic" {
                         abort_msg = "panic";
                         if self.device_depth == 0 {
-                            let print = crate::syntax::panic_message(fc);
-                            self.lower_print(&print, &[], true, true)?;
+                            let [msg, file, line] = &fc.args[..] else {
+                                panic!("the checker gives each panic its file and line");
+                            };
+                            let msg = self.lower_expr(msg)?.reg;
+                            let file = self.lower_expr(file)?.reg;
+                            let line = self.lower_expr(line)?.reg;
+                            self.emit_effect(Opcode::Panic, msg, file, line.0 as u64);
                             abort_msg = "";
                         }
                     }

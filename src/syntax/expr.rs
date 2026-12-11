@@ -1046,25 +1046,6 @@ pub fn is_abort_or_panic(c: &FunctionCallExpr) -> bool {
     }
 }
 
-/// What a checked `panic(msg, file, line)` prints, as the arguments of an `eprintln!`:
-/// `panic: <msg>`, and `  at <file>:<line>` on the next line.
-pub fn panic_message(c: &FunctionCallExpr) -> Vec<Expr> {
-    assert_eq!(
-        c.args.len(),
-        3,
-        "the checker gives each panic its file and line"
-    );
-    let text = |s: &str| Expr::StringLiteral(StringLiteralExpr::new(s.to_string(), c.span));
-    vec![
-        text("panic: "),
-        c.args[0].clone(),
-        text("\n  at "),
-        c.args[1].clone(),
-        text(":"),
-        c.args[2].clone(),
-    ]
-}
-
 /// The callee of the statement the checker puts before the drops of an exit from a `tasks`
 /// block. No program can name it. It waits for the tasks of the innermost `tasks` block.
 pub const TASKS_WAIT: &str = "$tasks_wait";

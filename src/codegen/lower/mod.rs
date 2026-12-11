@@ -1965,31 +1965,8 @@ pub(crate) fn call_runtime_void_with<'c>(
     fn_name: &str,
     args: &[(Value<'c, 'c>, Type<'c>)],
 ) -> Result<(), LowerError> {
-    if !gen.functions.contains_key(fn_name) {
-        let arg_tys: Vec<Type<'c>> = args.iter().map(|(_, ty)| *ty).collect();
-        let func_ty: Type =
-            melior::ir::r#type::FunctionType::new(gen.context, &arg_tys, &[]).into();
-        let func_decl = OperationBuilder::new("func.func", gen.loc())
-            .add_attributes(&[
-                (
-                    Identifier::new(gen.context, "sym_name"),
-                    StringAttribute::new(gen.context, fn_name).into(),
-                ),
-                (
-                    Identifier::new(gen.context, "function_type"),
-                    TypeAttribute::new(func_ty).into(),
-                ),
-                (
-                    Identifier::new(gen.context, "sym_visibility"),
-                    StringAttribute::new(gen.context, "private").into(),
-                ),
-            ])
-            .add_regions([melior::ir::Region::new()])
-            .build()?;
-        gen.module.body().append_operation(func_decl);
-        gen.functions
-            .insert(fn_name.to_string().into(), (gen.none_ty, Vec::new()));
-    }
+    let arg_tys: Vec<Type<'c>> = args.iter().map(|(_, ty)| *ty).collect();
+    declare_runtime_void(gen, fn_name, &arg_tys, &[])?;
     let operands: Vec<Value> = args.iter().map(|(v, _)| *v).collect();
     block.append_operation(
         OperationBuilder::new("func.call", gen.loc())
@@ -2000,6 +1977,43 @@ pub(crate) fn call_runtime_void_with<'c>(
             .add_operands(&operands)
             .build()?,
     );
+    Ok(())
+}
+
+/// Declares the runtime function `fn_name`, which returns nothing, unless the module has it
+/// already. `extra` holds more attributes for the declaration, such as `passthrough`.
+pub(crate) fn declare_runtime_void<'c>(
+    gen: &mut MeliorGenerator<'c>,
+    fn_name: &str,
+    arg_tys: &[Type<'c>],
+    extra: &[(Identifier<'c>, melior::ir::Attribute<'c>)],
+) -> Result<(), LowerError> {
+    if gen.functions.contains_key(fn_name) {
+        return Ok(());
+    }
+    let func_ty: Type = melior::ir::r#type::FunctionType::new(gen.context, arg_tys, &[]).into();
+    let mut attrs = vec![
+        (
+            Identifier::new(gen.context, "sym_name"),
+            StringAttribute::new(gen.context, fn_name).into(),
+        ),
+        (
+            Identifier::new(gen.context, "function_type"),
+            TypeAttribute::new(func_ty).into(),
+        ),
+        (
+            Identifier::new(gen.context, "sym_visibility"),
+            StringAttribute::new(gen.context, "private").into(),
+        ),
+    ];
+    attrs.extend_from_slice(extra);
+    let func_decl = OperationBuilder::new("func.func", gen.loc())
+        .add_attributes(&attrs)
+        .add_regions([melior::ir::Region::new()])
+        .build()?;
+    gen.module.body().append_operation(func_decl);
+    gen.functions
+        .insert(fn_name.to_string().into(), (gen.none_ty, Vec::new()));
     Ok(())
 }
 
