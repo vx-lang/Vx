@@ -851,7 +851,7 @@ impl<'a> TypeChecker<'a> {
                 }
 
                 // An `Unknown` side already has its error, a use of a moved value say.
-                if !self.is_assignable(&lhs_ty, &rhs_ty)
+                if !self.binary_operands_agree(&lhs_ty, &rhs_ty)
                     && lhs_ty != Type::Unknown
                     && rhs_ty != Type::Unknown
                 {
@@ -877,6 +877,39 @@ impl<'a> TypeChecker<'a> {
             }
             _ => panic!("Expected IndexAccess, got {:?}", expr),
         }
+    }
+
+    /// Whether the two operands of an arithmetic binary operator have types that fit each other.
+    ///
+    /// `is_assignable` is the rule for an assignment, so for two borrows it also asks that the
+    /// right borrow lives at least as long as the left one. An operator such as `+` reads both
+    /// operands and makes a new value. It keeps no borrow, so the lifetimes do not matter: `&a +
+    /// &b` is fine when `b` is a variable of an inner block. Two borrowed tensors are
+    /// compared by the tensors behind the borrows, and must agree on being shared or `mut`.
+    /// Anything else keeps the assignment rule.
+    fn binary_operands_agree(&self, lhs_ty: &Type, rhs_ty: &Type) -> bool {
+        if let (
+            Type::Borrow {
+                inner: lhs_inner,
+                is_mut: lhs_mut,
+                ..
+            },
+            Type::Borrow {
+                inner: rhs_inner,
+                is_mut: rhs_mut,
+                ..
+            },
+        ) = (lhs_ty, rhs_ty)
+        {
+            if lhs_mut == rhs_mut
+                && Self::as_tensor_operand(lhs_inner).is_some()
+                && Self::as_tensor_operand(rhs_inner).is_some()
+            {
+                return self.is_assignable(lhs_inner, rhs_inner)
+                    && self.is_assignable(rhs_inner, lhs_inner);
+            }
+        }
+        self.is_assignable(lhs_ty, rhs_ty)
     }
 
     /// The type of the result of an elementwise operation whose operand has type `operand`. The
