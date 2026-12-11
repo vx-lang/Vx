@@ -206,9 +206,9 @@ macro_rules stamp_lanes {
   };
 }
 
-// `$bits` is the MLIR integer type with one bit for each lane.
-macro_rules stamp_mask {
-  ($n : expr , $bits : ident) => {
+// Methods that do not depend on how `to_bitmask` widens the bits.
+macro_rules stamp_mask_common {
+  ($n : expr) => {
     impl <$n x bool> {
       /// Whether at least one lane is true.
       pub fn any(self : <$n x bool>) -> bool {
@@ -230,25 +230,47 @@ macro_rules stamp_mask {
         };
       }
 
-      /// The lanes as the bits of a number: bit `k` is 1 when lane `k` is true. The other bits
-      /// are 0.
-      pub fn to_bitmask(self : <$n x bool>) -> u64 {
-        // `zext` needs a wider type, and the bits of 64 lanes are already an `i64`. So the bits
-        // go through `i128`. LLVM folds the `zext` and the `trunc` away.
-        return unsafe {
-          mlir!( inputs : (%a = self : vector<$n x i1>), returns : u64, dialects : ["llvm"]) {
-            %b = llvm.bitcast %a : vector<$n x i1> to $bits
-            %w = llvm.zext %b : $bits to i128
-            %r = llvm.trunc %w : i128 to i64
-            macro.yield %r : i64
-          }
-        };
-      }
-
       /// Lane `k` of `a` where lane `k` of the mask is true, and lane `k` of `b` where it is
       /// false.
       pub fn select<V : Choose<<$n x bool>>>(self : <$n x bool>, a : V, b : V) -> V {
         return a.choose(self, b);
+      }
+    }
+  };
+}
+
+// `$bits` is the MLIR integer type with one bit for each lane.
+// 64 lanes fill `i64`, so `to_bitmask` casts them directly with no `llvm.zext`.
+macro_rules stamp_mask {
+  (64 , i64) => {
+    stamp_mask_common!(64);
+
+    impl <64 x bool> {
+      /// The lanes as the bits of a number: bit `k` is 1 when lane `k` is true.
+      pub fn to_bitmask(self : <64 x bool>) -> u64 {
+        return unsafe {
+          mlir!( inputs : (%a = self : vector<64 x i1>), returns : u64, dialects : ["llvm"]) {
+            %r = llvm.bitcast %a : vector<64 x i1> to i64
+            macro.yield %r : i64
+          }
+        };
+      }
+    }
+  };
+  ($n : expr , $bits : ident) => {
+    stamp_mask_common!($n);
+
+    impl <$n x bool> {
+      /// The lanes as the bits of a number: bit `k` is 1 when lane `k` is true. The other bits
+      /// are 0.
+      pub fn to_bitmask(self : <$n x bool>) -> u64 {
+        return unsafe {
+          mlir!( inputs : (%a = self : vector<$n x i1>), returns : u64, dialects : ["llvm"]) {
+            %b = llvm.bitcast %a : vector<$n x i1> to $bits
+            %r = llvm.zext %b : $bits to i64
+            macro.yield %r : i64
+          }
+        };
       }
     }
   };
@@ -339,6 +361,8 @@ stamp_lanes!(4, i32, i32);
 stamp_lanes!(8, i32, i32);
 stamp_lanes!(16, i32, i32);
 stamp_lanes!(16, u8, i8);
+stamp_lanes!(32, u8, i8);
+stamp_lanes!(64, u8, i8);
 
 stamp_mask!(2, i2);
 stamp_mask!(4, i4);
