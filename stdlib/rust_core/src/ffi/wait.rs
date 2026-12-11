@@ -11,10 +11,10 @@
 // (docs/discussions/waiting_tasks_channels_and_task_errors.md, W2 and M7).
 //
 // The words live in Vx memory. The runtime keeps a fixed table of buckets, each a lock and a
-// condition variable, and a word uses the bucket of its address. A waiter takes the lock, reads
-// the word, and sleeps only if the word still holds the value that it saw. A waker changes the
-// word before it calls `vx_wake_all`, which takes the same lock. So a wake can never come
-// between the read and the sleep, and no wake is lost.
+// condition variable, and a hash of the address of a word chooses its bucket. A waiter takes the
+// lock, reads the word, and sleeps only if the word still holds the value that it saw. A waker
+// changes the word before it calls `vx_wake_all`, which takes the same lock. So a wake can never
+// come between the read and the sleep, and no wake is lost.
 //
 // A task of the shared runtime (sched.rs) does not sleep: it parks. Under the lock it goes on
 // the list of fibers of the bucket, with the address of its word. A wake of a word puts each
@@ -31,7 +31,17 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
-const BUCKETS: usize = 64;
+/// The table has 2 to this power buckets.
+const BUCKET_BITS: u32 = 10;
+const BUCKETS: usize = 1 << BUCKET_BITS;
+
+/// The bucket of the word at `address`. glibc gives each thread a malloc arena aligned to 64 MB,
+/// so the words that tasks make at the same point of their work differ only in high bits. A
+/// multiply by an odd number moves each bit of the address into the high bits, which choose the
+/// bucket. A word is 8-byte aligned, so the three low bits of its address are always 0.
+fn bucket_index(address: usize) -> usize {
+    ((address as u64 >> 3).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - BUCKET_BITS)) as usize
+}
 
 struct Bucket {
     lock: Mutex<Waiters>,
@@ -440,8 +450,7 @@ impl std::ops::DerefMut for Held<'_> {
 }
 
 fn bucket(word: *const i64) -> &'static Bucket {
-    // A word is 8-byte aligned, so the three low bits of its address are always 0.
-    &TABLE[(word as usize >> 3) % BUCKETS]
+    &TABLE[bucket_index(word as usize)]
 }
 
 /// Sleep while the atomic word at `word` holds `value`. A task of the shared runtime parks in
@@ -1529,7 +1538,7 @@ const SOURCE_SEMAPHORE: i32 = 2;
 static WATCH_ORDER: AtomicU64 = AtomicU64::new(0);
 
 fn watches(key: *const i64) -> std::sync::MutexGuard<'static, Vec<Watch>> {
-    WATCHES[(key as usize >> 3) % BUCKETS]
+    WATCHES[bucket_index(key as usize)]
         .lock()
         .unwrap_or_else(|e| e.into_inner())
 }
@@ -2279,6 +2288,23 @@ mod tests {
                 before - coarse
             );
         }
+    }
+
+    /// glibc aligns the malloc arena of each thread to 64 MB. So the channels that tasks make at
+    /// the same point of their work sit at the same offset of their arenas. With only the low bits
+    /// of the address, all of them took one bucket, and each wake woke every task.
+    #[test]
+    fn words_at_one_offset_of_many_arenas_take_many_buckets() {
+        let mut buckets: Vec<usize> = (0..48usize)
+            .map(|arena| bucket_index(0x7f00_0000_0000 + arena * (64 << 20) + 0x1230))
+            .collect();
+        buckets.sort_unstable();
+        buckets.dedup();
+        assert!(
+            buckets.len() >= 44,
+            "48 words at one offset of 48 arenas took only {} buckets",
+            buckets.len()
+        );
     }
 
     /// A wake makes no system call when `on_cond` is 0. So a thread must count itself there for
