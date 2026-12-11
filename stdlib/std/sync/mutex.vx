@@ -12,11 +12,17 @@
 // holds that ticket. The drop of the guard adds 1 to `serving`. So the tasks get the lock in the
 // order of their `lock` calls, and none waits forever while others keep taking it.
 //
-// A wait blocks the OS thread of the task (`std::sync::wait`) on the word `serving`. A ticket is
-// `Relaxed`: a read-modify-write gives each `lock` its own ticket with any order. A `lock` reads
-// `serving` with `Acquire`, so an unlock happens before the next lock (M4). The other accesses are
-// `SeqCst`. With release and acquire, an unlock could miss a sleeper while the sleeper misses the
-// new `serving`, and the wake would be lost. formal/memory_model/lean has the proofs
+// A wait blocks the OS thread of the task (`std::sync::wait`). A waiter sleeps on one of 8 turn
+// words, chosen by its ticket. An unlock changes and wakes only the turn words of the next two
+// tickets, and not each waiter. The second of them then reads `serving` for a short time before
+// it sleeps again. So when the lock is free, the next ticket is often awake and takes it at once.
+//
+// A ticket is `Relaxed`: a read-modify-write gives each `lock` its own ticket with any order. A
+// `lock` reads `serving` with `Acquire` or `SeqCst`, so an unlock happens before the next lock
+// (M4). The other accesses are `SeqCst`. A waiter adds 1 to `sleepers` and then reads `serving`.
+// An unlock writes `serving` and then reads `sleepers`. So the waiter sees the new `serving`, or
+// the unlock sees the waiter and wakes its turn word. With release and acquire, both could miss,
+// and the wake would be lost. formal/memory_model/lean has the proofs of the order of the lock
 // (`MutexOrders.lean`).
 //===----------------------------------------------------------------------===//
 import core::cell;
@@ -31,7 +37,9 @@ struct Mutex<T> {
   next : AtomicI64,
   // The ticket that has the lock.
   serving : AtomicI64,
-  // The threads that sleep on `serving`, so that an unlock with no sleeper costs no call.
+  // The words that the waiters sleep on.
+  turns : MutexTurns,
+  // The waiters that sleep or will sleep, so that an unlock with no waiter costs no call.
   sleepers : AtomicI64,
   value : SharedCell<T>,
   // The line that made the `Mutex`, and who holds its lock, for the deadlock report.
@@ -48,9 +56,64 @@ unsafe impl<T : Send> Sync for Mutex<T> {}
 impl<T> HostOnly for Mutex<T> {}
 impl<T> HostOnly for MutexGuard<T> {}
 
+/// The 8 turn words of a `Mutex`. A waiter with the ticket `t` sleeps on the word `t % 8`.
+struct MutexTurns {
+  w0 : AtomicI64,
+  w1 : AtomicI64,
+  w2 : AtomicI64,
+  w3 : AtomicI64,
+  w4 : AtomicI64,
+  w5 : AtomicI64,
+  w6 : AtomicI64,
+  w7 : AtomicI64,
+}
+
+impl MutexTurns {
+  fn new() -> MutexTurns {
+    return MutexTurns {
+      w0 : AtomicI64::new(0),
+      w1 : AtomicI64::new(0),
+      w2 : AtomicI64::new(0),
+      w3 : AtomicI64::new(0),
+      w4 : AtomicI64::new(0),
+      w5 : AtomicI64::new(0),
+      w6 : AtomicI64::new(0),
+      w7 : AtomicI64::new(0),
+    };
+  }
+
+  /// The turn word of the ticket `ticket`.
+  fn of(self : &MutexTurns, ticket : i64) -> &AtomicI64 {
+    let i = ticket & 7;
+    if i == 0 {
+      return &self.w0;
+    }
+    if i == 1 {
+      return &self.w1;
+    }
+    if i == 2 {
+      return &self.w2;
+    }
+    if i == 3 {
+      return &self.w3;
+    }
+    if i == 4 {
+      return &self.w4;
+    }
+    if i == 5 {
+      return &self.w5;
+    }
+    if i == 6 {
+      return &self.w6;
+    }
+    return &self.w7;
+  }
+}
+
 /// The lock on a `Mutex`. Its drop unlocks the `Mutex`.
 struct MutexGuard<T> {
   serving : &AtomicI64,
+  turns : &MutexTurns,
   sleepers : &AtomicI64,
   holder : &AtomicI64,
   value : *mut T,
@@ -65,6 +128,7 @@ Mutex<T> {
     return Mutex<T> {
       next : AtomicI64::new(0),
       serving : AtomicI64::new(0),
+      turns : MutexTurns::new(),
       sleepers : AtomicI64::new(0),
       value : SharedCell<T>::new(v),
       made : at.location,
@@ -75,17 +139,38 @@ Mutex<T> {
   /// Wait until no other task holds the lock, and take it.
   pub fn lock(self : &Mutex<T>, at : Caller) -> MutexGuard<T> {
     let ticket = self.next.fetch_add(1, AtomicOrdering::Relaxed);
-    let mut now = self.serving.load(AtomicOrdering::Acquire);
-    while now != ticket {
-      self.sleepers.fetch_add(1, AtomicOrdering::SeqCst);
-      waiting_for_lock(at, self.made, &self.holder);
-      wait_while(&self.serving, now);
-      self.sleepers.fetch_sub(1, AtomicOrdering::SeqCst);
-      now = self.serving.load(AtomicOrdering::Acquire);
+    if self.serving.load(AtomicOrdering::Acquire) != ticket {
+      let turn = self.turns.of(ticket);
+      loop {
+        // The ticket after the holder reads `serving` for about 3 microseconds on x86_64. A sleep
+        // and a wake take longer than that.
+        let mut spins = 0;
+        let mut now = self.serving.load(AtomicOrdering::Acquire);
+        while now + 1 == ticket && spins < 10000 {
+          spins = spins + 1;
+          now = self.serving.load(AtomicOrdering::Acquire);
+        }
+        if now == ticket {
+          break;
+        }
+        let seen = turn.load(AtomicOrdering::SeqCst);
+        self.sleepers.fetch_add(1, AtomicOrdering::SeqCst);
+        if self.serving.load(AtomicOrdering::SeqCst) == ticket {
+          self.sleepers.fetch_sub(1, AtomicOrdering::SeqCst);
+          break;
+        }
+        waiting_for_lock(at, self.made, &self.holder);
+        wait_while(turn, seen);
+        self.sleepers.fetch_sub(1, AtomicOrdering::SeqCst);
+      }
     }
     lock_taken(&self.holder);
     return MutexGuard<T> {
-      serving : &self.serving, sleepers : &self.sleepers, holder : &self.holder, value : self.value.get()
+      serving : &self.serving,
+      turns : &self.turns,
+      sleepers : &self.sleepers,
+      holder : &self.holder,
+      value : self.value.get(),
     };
   }
 
@@ -107,9 +192,14 @@ MutexGuard<T> {
 impl<T> Drop for MutexGuard<T> {
   fn drop(self : &mut MutexGuard<T>) -> void {
     lock_released(self.holder);
-    self.serving.fetch_add(1, AtomicOrdering::SeqCst);
+    let next = self.serving.fetch_add(1, AtomicOrdering::SeqCst) + 1;
     if self.sleepers.load(AtomicOrdering::SeqCst) > 0 {
-      wake_all(self.serving);
+      let turn = self.turns.of(next);
+      turn.fetch_add(1, AtomicOrdering::SeqCst);
+      wake_all(turn);
+      let after = self.turns.of(next + 1);
+      after.fetch_add(1, AtomicOrdering::SeqCst);
+      wake_all(after);
     }
   }
 }

@@ -1057,14 +1057,16 @@ fn report() -> String {
                 number(&mut channels, *word),
                 only(i, "send on")
             ),
-            What::Lock(_) => {
+            What::Lock(holder) => {
                 let held = waits_for[i]
                     .and_then(|h| waits[h].0.as_ref())
                     .map(|who| format!(", held by {}", who.text()))
                     .unwrap_or_default();
+                // The waiters of one lock sleep on different words, so its holder word names it.
+                let lock = if *holder != 0 { *holder } else { *word };
                 format!(
                     "waits in `lock`{at} on lock {}{made}{held}",
-                    number(&mut locks, *word)
+                    number(&mut locks, lock)
                 )
             }
             What::Select => {
