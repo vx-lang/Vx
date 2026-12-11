@@ -806,22 +806,48 @@ pub(crate) fn shift_amount_modulo_width<'c>(
         "a shift of `{elem}`: the amount needs `arith.remui` by {width}, not an `and`"
     );
     let ty = n.r#type();
-    let mask = block.append_operation(
-        OperationBuilder::new("arith.constant", gen.loc())
-            .add_results(&[ty])
-            .add_attributes(&[(
-                Identifier::new(gen.context, "value"),
-                IntegerAttribute::new(ty, i64::from(width - 1)).into(),
-            )])
-            .build()?,
-    );
+    let mask = int_constant(gen, block, ty, i64::from(width - 1))?;
     let amount = block.append_operation(
         OperationBuilder::new("arith.andi", gen.loc())
-            .add_operands(&[n, mask.result(0)?.into()])
+            .add_operands(&[n, mask])
             .add_results(&[ty])
             .build()?,
     );
     Ok(amount.result(0)?.into())
+}
+
+/// The integer `value` as a constant of type `ty`. A vector type gets it in every lane.
+pub(crate) fn int_constant<'c>(
+    gen: &MeliorGenerator<'c>,
+    block: &melior::ir::BlockRef<'c, 'c>,
+    ty: Type<'c>,
+    value: i64,
+) -> Result<melior::ir::Value<'c, 'c>, LowerError> {
+    let elem = if ty.is_vector() {
+        expr::VectorType(ty).element()
+    } else {
+        ty
+    };
+    let scalar: melior::ir::Value = block
+        .append_operation(
+            OperationBuilder::new("arith.constant", gen.loc())
+                .add_results(&[elem])
+                .add_attributes(&[(
+                    Identifier::new(gen.context, "value"),
+                    IntegerAttribute::new(elem, value).into(),
+                )])
+                .build()?,
+        )
+        .result(0)?
+        .into();
+    if !ty.is_vector() {
+        return Ok(scalar);
+    }
+    let lanes = OperationBuilder::new("vector.broadcast", gen.loc())
+        .add_operands(&[scalar])
+        .add_results(&[ty])
+        .build()?;
+    Ok(block.append_operation(lanes).result(0)?.into())
 }
 
 /// `a op b` on `usize`, for the operators that can leave its range: `+`, `-`, `*` and `<<`.
