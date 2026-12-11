@@ -493,42 +493,50 @@ Everything here is under {LICENSE_NAME} ({LICENSE_URL}).
 
 # The newest release, and what in it changes code written for an older Vx, which an agent may
 # know from its training data. docs/releasing.md says to update this with every release.
-RELEASE = "v0.0.6"
+RELEASE = "v0.0.7"
 RELEASE_CHANGES = [
     (
-        "Private functions and `pkg`",
-        "docs/for-rust-programmers.html#modules-and-items",
-        "a function with no `pub` is private to its file, and a `pkg fn` is visible to each"
-        " file of its package. A call of a private function from another file is error E5005.",
+        "Float to integer casts saturate",
+        "docs/quick-reference.html#types",
+        "`x as i32` on a float out of range gives the nearest `i32`, and NaN gives 0, as in"
+        " Rust. `x as usize` stops the program for NaN and for a value out of range.",
     ),
     (
-        "Rights from `main`",
-        "docs/files-input-time.html",
-        "a program gets the rights to files, the network, environment variables, other programs"
-        " and standard input and output from `fn main(root : Root, args : Vec<String>)`."
-        " `File::open` and `TcpStream::connect` take one of these rights.",
+        "Shifts take the amount modulo the width",
+        "docs/quick-reference.html#statements-and-expressions",
+        "`x << n` and `x >> n` shift by `n` modulo the bit width of `x`, as Rust release"
+        " builds do. Before, an amount at or above the width gave no defined value.",
     ),
     (
-        "`extern fn` exports a function to C",
-        "docs/unsafe-and-ffi.html#calling-vx-from-c",
-        "C can call an `extern fn` by its own name. A `pub fn` is not exported.",
+        "A `match` on a number needs a `_` arm",
+        "docs/control-flow.html#match",
+        "a `match` on a number with no `_` arm cannot end a function or give a value"
+        " (E3020, E3028). Add a `_` arm.",
     ),
     (
-        "Where an impl goes",
-        "docs/generics.html#where-an-impl-goes",
-        "only the file that declares a type writes a plain `impl` of it. Another file writes"
-        " `extern impl`.",
+        "A suffix keeps its type",
+        "docs/quick-reference.html#types",
+        "a number literal with a suffix keeps its type as an argument. `5u64` for an `i8`"
+        " parameter is error E3003. Write `5i8` or `5`.",
     ),
     (
-        "Type invariants",
-        "docs/contracts.html#type-invariants",
-        "the invariants of a struct go inside its braces, after the last field.",
+        "More borrow errors",
+        "docs/ownership.html#owning-and-borrowing",
+        "an argument that moves the receiver of its call is E4007. An argument that assigns or"
+        " changes what its call still uses is E4009, E4003 or E4004. So are two `&mut v[i]` of"
+        " one `Vec` at once.",
     ),
     (
-        "Trusted code",
-        "docs/tooling.html#packages",
-        "`vxc --audit` lists each use of `unsafe`, `mlir!`, `extern` and `extern impl` in a"
-        " program. `--no-trusted-code NAME` makes each use in the package NAME an error.",
+        "New error variants",
+        "docs/files-input-time.html#files",
+        "`FileError::AlreadyExists`, `NetError::CannotBind` and `NetError::CannotBindDevice`"
+        " are new. A `match` that names each variant of these enums needs a new arm.",
+    ),
+    (
+        "Build each `.vxlib` again",
+        "docs/tooling.html#separate-compilation",
+        "the format of `.vxlib` interface files changed. Build each library again with the new"
+        " vxc.",
     ),
 ]
 
