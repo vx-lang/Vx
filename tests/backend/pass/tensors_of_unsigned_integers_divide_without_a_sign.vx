@@ -7,7 +7,8 @@
 //===----------------------------------------------------------------------===//
 // `/` on two tensors of unsigned integers divides each element as an unsigned number, as `/` on
 // two scalars does. The first element of each unsigned tensor has its top bit on, so a signed
-// division gives another answer. Tensors of signed integers still divide with the sign.
+// division gives another answer. Tensors of signed integers still divide with the sign. The
+// `usize` line checks that `+`, `-`, `*` and `/` on two `usize` tensors give each element.
 //
 // RUN: vxc %s --run 2>&1 | FileCheck %s
 // RUN: vxc %s --run --legacy-codegen 2>&1 | FileCheck %s
@@ -16,6 +17,7 @@
 // CHECK-NEXT: borrowed u64: 6000000000000000000 3
 // CHECK-NEXT: u8: 66 3
 // CHECK-NEXT: i32: -3 -3
+// CHECK-NEXT: usize: 10 6 21 2
 
 fn main() -> i32 {
   let a : Tensor<u32, [2]> = [4000000000u32, 9u32];
@@ -37,5 +39,13 @@ fn main() -> i32 {
   let s : Tensor<i32, [2]> = [2i32, -2i32];
   let t = r / s;
   println!("i32: {} {}", t[0], t[1]);
+
+  let x : Tensor<usize, [3]> = [9usize, 8usize, 7usize];
+  let y : Tensor<usize, [3]> = [1usize, 2usize, 3usize];
+  let sum = &x + &y;
+  let difference = &x - &y;
+  let product = &x * &y;
+  let quotient = &x / &y;
+  println!("usize: {} {} {} {}", sum[0], difference[1], product[2], quotient[2]);
   return 0;
 }

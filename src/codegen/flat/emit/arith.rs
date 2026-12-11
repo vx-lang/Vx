@@ -155,10 +155,13 @@ impl FnEmit<'_> {
                 .tensors
                 .get(&result_gid)
                 .ok_or(crate::emitter_gap!())?;
-            if !elem.is_float() {
-                return Err(Decline::TypeNotModelled {
-                    what: "an elementwise op on non-float elements",
-                });
+            let not_modelled = Decline::TypeNotModelled {
+                what: "an elementwise op on non-float elements",
+            };
+            // Integer elements take only the named linalg op of two whole tensors.
+            let integer = elem.is_signed_int() || elem.is_unsigned_int();
+            if !elem.is_float() && !integer {
+                return Err(not_modelled);
             }
             // A row of a larger tensor (a strided view) or a vector operand takes the vector
             // path below, as in the AST generator. A whole tensor is a linalg op, a loop over
@@ -170,6 +173,9 @@ impl FnEmit<'_> {
             if shape.len() != 1 || !(row(ins.operand1.0) || row(ins.operand2.0)) {
                 let (elem, shape) = (elem.clone(), shape.clone());
                 return self.elementwise_linalg(idx, ins, &elem, &shape);
+            }
+            if integer {
+                return Err(not_modelled);
             }
             let d = shape[0]
                 .parse::<usize>()
@@ -318,6 +324,16 @@ impl FnEmit<'_> {
             };
         let (a, ma, ea, ta) = operand(ins.operand1.0)?;
         let (b, mb, eb, tb) = operand(ins.operand2.0)?;
+        // An operand's memref keeps no sign, so a `u32` operand reads back as `i32`. The sign
+        // comes from `elem`, the type of the result.
+        let same =
+            |e: &ElementType| mlir_scalar(e).is_some() && mlir_scalar(e) == mlir_scalar(elem);
+        let named = ta && tb && same(&ea) && same(&eb);
+        if !named && !elem.is_float() {
+            return Err(Decline::TypeNotModelled {
+                what: "an elementwise op on non-float elements",
+            });
+        }
         let (sized, sized_ty) = if ta { (&a, &ma) } else { (&b, &mb) };
         let mut sizes: Vec<String> = Vec::new();
         for (k, d) in shape.iter().enumerate() {
@@ -340,11 +356,13 @@ impl FnEmit<'_> {
                 n
             }
         };
-        if ta && tb && ea == *elem && eb == *elem {
+        if named {
             let op = match ins.opcode {
                 Opcode::Add => "linalg.add",
                 Opcode::Sub => "linalg.sub",
                 Opcode::Mul => "linalg.mul",
+                // `linalg.div` divides integers with their sign.
+                Opcode::Div if elem.is_unsigned_int() => "linalg.div_unsigned",
                 Opcode::Div => "linalg.div",
                 _ => return Err(crate::emitter_gap!()),
             };
