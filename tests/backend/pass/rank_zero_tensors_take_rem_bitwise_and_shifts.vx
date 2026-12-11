@@ -1,0 +1,59 @@
+//===- rank_zero_tensors_take_rem_bitwise_and_shifts.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A rank-0 tensor holds one value, and `%`, `&`, `|`, `^`, `<<` and `>>` give the answer for
+// that value, in a new rank-0 tensor. Each line compares the answers with the right values. For
+// `u32` values, `%` and `>>` have no sign: 4000000000 % 3 is 1, and 4000000000 >> 3 is 500000000.
+// Both code generators compile the program, and the flat one does not fall back to the legacy one.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s
+// RUN: vxc --legacy-codegen %s 2>&1 | FileCheck %s
+// CHECK-NOT: declined
+// CHECK: i32 true true true true true true{{$}}
+// CHECK-NEXT: u32 true true{{$}}
+
+fn seven() -> Tensor<i32, []> {
+  let t : Tensor<i32, []> = 7;
+  return t;
+}
+
+fn three() -> Tensor<i32, []> {
+  let t : Tensor<i32, []> = 3;
+  return t;
+}
+
+fn large() -> Tensor<u32, []> {
+  let t : Tensor<u32, []> = 4000000000u32;
+  return t;
+}
+
+fn three_unsigned() -> Tensor<u32, []> {
+  let t : Tensor<u32, []> = 3u32;
+  return t;
+}
+
+fn main() -> i32 {
+  let rem = seven() % three();
+  let and = seven() & three();
+  let or = seven() | three();
+  let xor = seven() ^ three();
+  let left = seven() << three();
+  let right = seven() >> three();
+  println!(
+    "i32 {} {} {} {} {} {}",
+    rem == 1,
+    and == 3,
+    or == 7,
+    xor == 4,
+    left == 56,
+    right == 0
+  );
+  let unsigned_rem = large() % three_unsigned();
+  let unsigned_right = large() >> three_unsigned();
+  println!("u32 {} {}", unsigned_rem == 1u32, unsigned_right == 500000000u32);
+  return 0;
+}
