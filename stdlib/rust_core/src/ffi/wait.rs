@@ -261,6 +261,13 @@ pub unsafe extern "C" fn vx_lock_taken(holder: *mut i64) {
     unsafe { &*(holder as *const AtomicI64) }.store(held, Ordering::SeqCst);
 }
 
+/// How many times a `lock` reads `serving` before its thread sleeps, when it has the ticket after
+/// the holder: about 3 microseconds on x86_64. A sleep and a wake take longer than that.
+#[no_mangle]
+pub extern "C" fn vx_lock_spins() -> i64 {
+    10_000
+}
+
 /// The drop of a guard unlocks the `Mutex` with the holder word `holder`. A guard is not `Send`,
 /// so the task that took the lock unlocks it.
 ///

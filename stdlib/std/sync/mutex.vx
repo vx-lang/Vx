@@ -141,12 +141,13 @@ Mutex<T> {
     let ticket = self.next.fetch_add(1, AtomicOrdering::Relaxed);
     if self.serving.load(AtomicOrdering::Acquire) != ticket {
       let turn = self.turns.of(ticket);
+      // The ticket after the holder reads `serving` a few times before it sleeps. A sleep and a
+      // wake take longer than a short lock.
+      let limit = lock_spins();
       loop {
-        // The ticket after the holder reads `serving` for about 3 microseconds on x86_64. A sleep
-        // and a wake take longer than that.
-        let mut spins = 0;
+        let mut spins : i64 = 0;
         let mut now = self.serving.load(AtomicOrdering::Acquire);
-        while now + 1 == ticket && spins < 10000 {
+        while now + 1 == ticket && spins < limit {
           spins = spins + 1;
           now = self.serving.load(AtomicOrdering::Acquire);
         }
