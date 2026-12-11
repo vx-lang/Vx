@@ -12,13 +12,15 @@
 // never `Big`. So two equal values have the same form, and a `Big` is larger than every `Small`.
 //
 // Each function that Lean writes in C has the name of that function in `lean.h`, such as
-// `lean_nat_add`. vxlc calls it where Lean calls that function. Lean's rules:
+// `lean_nat_add`. vxlc calls it where Lean calls that function. `nat_repr` and `nat_of_decimal`
+// are not in `lean.h`: they are the Vx side of `Nat.repr` and of a large literal. Lean's rules:
 //
 // - `a - b == 0` when `b > a`, and `pred 0 == 0`.
 // - `a / 0 == 0` and `a % 0 == a`.
 // - `0 ^ 0 == 1`. A power with a base above 1 and an exponent above `2^32 - 1` stops the
-//   program, and so does a left shift of a value above 0 by more than `2^32 - 1`. Lean prints the
-//   same message, but exits with code 1, and a Vx `panic` stops the program with SIGABRT.
+//   program, and so does a left shift of a value above 0 by more than `2^32 - 1`. A right shift
+//   by more than `2^32 - 1` stops the program when the result is not 0. Lean prints the same
+//   message, but exits with code 1, and a Vx `panic` stops the program with SIGABRT.
 // - A conversion to a fixed-width integer keeps the low bits of the value.
 //===----------------------------------------------------------------------===//
 import core::clone;
@@ -302,7 +304,8 @@ pub fn lean_nat_shiftl(a : &Nat, b : &Nat) -> Nat {
   }
 }
 
-/// `a / 2^b` rounded down.
+/// `a / 2^b` rounded down. Stops the program when `b` is above `2^32 - 1` and the result is not
+/// 0, as Lean does.
 pub fn lean_nat_shiftr(a : &Nat, b : &Nat) -> Nat {
   if !nat_is_small(b) {
     return Nat::Small(0u64);
@@ -314,7 +317,11 @@ pub fn lean_nat_shiftr(a : &Nat, b : &Nat) -> Nat {
     }
     return Nat::Small(nat_small_value(a) >> s);
   }
-  return nat_of_bigint(nat_to_bigint(a).shift_right(s));
+  let big = nat_to_bigint(a);
+  if s > NAT_MAX_EXPONENT && big.bit_len() > s {
+    panic("INTERNAL PANIC: Nat.shiftr exponent is too big");
+  }
+  return nat_of_bigint(big.shift_right(s));
 }
 
 /// `a ^ b`, with `0 ^ 0 == 1`. Stops the program when `a` is above 1 and `b` is above

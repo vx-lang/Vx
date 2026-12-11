@@ -22,6 +22,9 @@ import std::vec;
 const LIMB_BITS : u64 = 32u64;
 const LIMB_MASK : u64 = 4294967295u64;
 const LIMB_BASE : u64 = 4294967296u64;
+// The largest length of a `Vec`, whose length is an `i32`. This is a count of limbs, not bytes.
+const VEC_MAX_LEN : u64 = 2147483647u64;
+
 // The largest power of ten that fits in one limb.
 const DECIMAL_GROUP : u32 = 1000000000u32;
 
@@ -288,24 +291,22 @@ impl BigInt {
 
   /// The number as a `u64`, or `None` when it is negative or does not fit.
   pub fn to_u64(self : &BigInt) -> Option<u64> {
-    if self.is_negative() {
+    if self.is_negative() || self.limbs.len() > 2 {
       return Option<u64>::None();
     }
-    let m = self.magnitude();
-    if m.len() > 2 {
-      return Option<u64>::None();
+    if self.limbs.len() > 0 {
+      return Option<u64>::Some(limbs_u64(&self.limbs));
     }
-    return Option<u64>::Some(limbs_u64(&m));
+    return Option<u64>::Some(self.small as u64);
   }
 
   /// The number of bits of the magnitude without zeros in front: 0 for 0, 1 for 1, 3 for 5.
   pub fn bit_len(self : &BigInt) -> u64 {
-    let m = self.magnitude();
-    let n = m.len();
+    let n = self.limbs.len();
     if n == 0 {
-      return 0u64;
+      return 64u64 - (small_magnitude(self.small).leading_zeros() as u64);
     }
-    let top = m.get(n - 1);
+    let top = self.limbs.get(n - 1);
     return LIMB_BITS * ((n - 1) as u64) + (LIMB_BITS - u64::from(top.leading_zeros()));
   }
 
@@ -317,7 +318,7 @@ impl BigInt {
     }
     let m = self.magnitude();
     let limb_shift = bits / LIMB_BITS;
-    if limb_shift + (m.len() as u64) >= 2147483647u64 {
+    if limb_shift + (m.len() as u64) >= VEC_MAX_LEN {
       panic("BigInt::shift_left: the result is too large");
     }
     let mut limbs = zero_limbs(limb_shift as i32);
@@ -328,8 +329,7 @@ impl BigInt {
     return BigInt::make(self.is_negative(), limbs);
   }
 
-  /// The magnitude divided by `2^bits` and rounded down, with the sign of `self`. So a negative
-  /// number rounds toward zero.
+  /// The magnitude divided by `2^bits` and rounded down, then the sign of `self`.
   pub fn shift_right(self : &BigInt, bits : u64) -> BigInt {
     let m = self.magnitude();
     let limb_shift = bits / LIMB_BITS;

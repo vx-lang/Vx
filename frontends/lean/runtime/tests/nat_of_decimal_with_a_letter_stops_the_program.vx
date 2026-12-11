@@ -1,0 +1,22 @@
+//===- nat_of_decimal_with_a_letter_stops_the_program.vx - Vx Lean frontend -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `nat_of_decimal` makes a `Nat` from the text of a literal. A text with a byte that is not a
+// digit is not a number, so it stops the program. The first line checks that a correct text
+// still works.
+import lean_core::nat;
+import std::string;
+
+fn main() -> i32 {
+  println!("42 = {}", nat_repr(&nat_of_decimal(&String::from_literal("42"))));
+  println!("12a4 = {}", nat_repr(&nat_of_decimal(&String::from_literal("12a4"))));
+  return 0;
+}
+
+// EXPECT: 42 = 42
+// EXIT: -6
+// STDERR: Nat: nat_of_decimal got a byte that is not a digit

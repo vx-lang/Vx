@@ -10,7 +10,8 @@
 // A value that fits in an `i64` is `Small`. A larger value is `Big`: a `std::bigint` number in a
 // `Shared`. A value that fits in an `i64` is never `Big`, so two equal values have the same form.
 //
-// Each function that Lean writes in C has the name of that function in `lean.h`. Lean has three
+// Each function that Lean writes in C has the name of that function in `lean.h`. Lean writes
+// `Int.repr` in Lean, and `int_repr` is the Vx function that vxlc calls for it. Lean has three
 // divisions, and each one gives 0 for a division by zero and `a` for a remainder by zero:
 //
 // - `lean_int_div` and `lean_int_mod` round the quotient toward zero (`Int.tdiv`, `Int.tmod`).
