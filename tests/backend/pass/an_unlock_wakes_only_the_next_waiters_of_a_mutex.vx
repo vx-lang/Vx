@@ -1,0 +1,87 @@
+//===- an_unlock_wakes_only_the_next_waiters_of_a_mutex.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// 16 tasks wait for a lock that `main` holds, each on a thread of its own. Then they take it one
+// after the other. Each task counts the times that its thread slept in its `lock` call. An unlock
+// wakes only the waiters of the next two tickets, and the wait that slept most slept 3 to 5 times.
+// A lock that woke each waiter at each unlock made it sleep 12 to 14 times.
+//
+// REQUIRES: linux
+// RUN: env VX_TASK_RUNTIME=threads vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: 16 tasks took the lock
+// CHECK-NEXT: each wait slept fewer than 8 times
+
+import core::mem;
+import std::sync::mutex;
+import std::time;
+
+extern "C" {
+  fn getrusage(who : i32, usage : *mut Usage) -> i32;
+}
+
+// A `struct rusage` of Linux. `nvcsw` counts the voluntary context switches: the times that the
+// thread slept.
+struct Usage {
+  user_s : i64, user_us : i64, system_s : i64, system_us : i64,
+  maxrss : i64, ixrss : i64, idrss : i64, isrss : i64, minflt : i64, majflt : i64, nswap : i64,
+  inblock : i64, oublock : i64, msgsnd : i64, msgrcv : i64, nsignals : i64,
+  nvcsw : i64, nivcsw : i64,
+}
+
+// The times that this thread slept so far. `RUSAGE_THREAD` is 1.
+fn sleeps_so_far() -> i64 {
+  let mut u = Usage {
+    user_s : 0, user_us : 0, system_s : 0, system_us : 0,
+    maxrss : 0, ixrss : 0, idrss : 0, isrss : 0, minflt : 0, majflt : 0, nswap : 0,
+    inblock : 0, oublock : 0, msgsnd : 0, msgrcv : 0, nsignals : 0, nvcsw : 0, nivcsw : 0,
+  };
+  unsafe { getrusage(1, &mut u as *mut Usage); }
+  return u.nvcsw;
+}
+
+struct Seen {
+  takers : i64,
+  most_sleeps : i64,
+}
+
+fn take(m : &Mutex<Seen>) -> void {
+  let before = sleeps_so_far();
+  let mut g = m.lock();
+  let slept = sleeps_so_far() - before;
+  let seen = g.get();
+  seen.takers = seen.takers + 1;
+  if slept > seen.most_sleeps {
+    seen.most_sleeps = slept;
+  }
+}
+
+fn main() -> i32 {
+  let m = Mutex<Seen>::new(Seen {
+    takers : 0, most_sleeps : 0
+  });
+  tasks {
+    let held = m.lock();
+    let mut t = 0;
+    while t < 16 {
+      spawn {
+        take(&m)
+      };
+      t = t + 1;
+    }
+    // The tasks take their tickets and sleep in this time.
+    sleep(Duration::from_millis(300));
+    drop(held);
+  };
+  let seen = m.into_inner();
+  println!("{} tasks took the lock", seen.takers);
+  if seen.most_sleeps < 8 {
+    println!("each wait slept fewer than 8 times");
+  } else {
+    println!("a wait slept {} times", seen.most_sleeps);
+  }
+  return 0;
+}

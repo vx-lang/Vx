@@ -1,0 +1,37 @@
+//===- a_deadlock_report_gives_two_waits_on_one_lock_one_number.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// The main code holds a lock, and at the end of the `tasks` block it waits for the end of the
+// tasks. Two tasks wait for the lock. Their tickets differ, so they sleep on different words of
+// the lock. The report gives both waits the number of the one lock.
+//
+// RUN: not vxc %s --run 2>&1 | FileCheck %s
+// RUN: not vxc %s --run --legacy-codegen 2>&1 | FileCheck %s
+// RUN: env VX_TASK_RUNTIME=shared not vxc %s --run 2>&1 | FileCheck %s
+// CHECK: vx: deadlock: each task of the program waits, and nothing can wake one. The program stops.
+// CHECK-NEXT: {{^}}  the main code waits for the end of the task from the `spawn` at {{.*}}.vx:29{{$}}
+// CHECK-NEXT: {{^}}  a task waits in `lock` at {{.*}}.vx:30 on lock 1, made at {{.*}}.vx:26, held by the main code{{$}}
+// CHECK-NEXT: {{^}}    in the task from the `spawn` at {{.*}}.vx:29{{$}}
+// CHECK-NEXT: {{^}}  a task waits in `lock` at {{.*}}.vx:33 on lock 1, made at {{.*}}.vx:26, held by the main code{{$}}
+// CHECK-NEXT: {{^}}    in the task from the `spawn` at {{.*}}.vx:32{{$}}
+// CHECK-NEXT: {{^}}  the waits form a cycle:{{$}}
+
+import std::sync::mutex;
+
+fn main() -> i32 {
+  let m = Mutex<i64>::new(0);
+  let _g = m.lock();
+  tasks {
+    spawn {
+      let _g2 = m.lock();
+    };
+    spawn {
+      let _g3 = m.lock();
+    };
+  };
+  return 0;
+}

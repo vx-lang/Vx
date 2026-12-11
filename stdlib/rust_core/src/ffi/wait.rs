@@ -274,6 +274,13 @@ pub unsafe extern "C" fn vx_lock_taken(holder: *mut i64) {
     unsafe { &*(holder as *const AtomicI64) }.store(held, Ordering::SeqCst);
 }
 
+/// How many times a `lock` reads `serving` before its thread sleeps, when it has the ticket after
+/// the holder: about 3 microseconds on x86_64. A sleep and a wake take longer than that.
+#[no_mangle]
+pub extern "C" fn vx_lock_spins() -> i64 {
+    10_000
+}
+
 /// The drop of a guard unlocks the `Mutex` with the holder word `holder`. A guard is not `Send`,
 /// so the task that took the lock unlocks it.
 ///
@@ -1078,14 +1085,16 @@ fn report() -> String {
                 number(&mut channels, *word),
                 only(i, "send on")
             ),
-            What::Lock(_) => {
+            What::Lock(holder) => {
                 let held = waits_for[i]
                     .and_then(|h| waits[h].0.as_ref())
                     .map(|who| format!(", held by {}", who.text()))
                     .unwrap_or_default();
+                // The waiters of one lock sleep on different words, so its holder word names it.
+                let lock = if *holder != 0 { *holder } else { *word };
                 format!(
                     "waits in `lock`{at} on lock {}{made}{held}",
-                    number(&mut locks, *word)
+                    number(&mut locks, lock)
                 )
             }
             What::Select => {

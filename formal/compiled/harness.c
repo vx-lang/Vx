@@ -108,15 +108,30 @@ void vx_lock_released(long *holder) {}
 // Which task holds which channel end is only for the deadlock report too.
 void vx_task_holds_an_end(long *words, int sender) {}
 
-// The wait and the wake, as the Rust runtime does them: a lock and a condition
-// variable. Here the condition variable is a count of wakes. A wait reads the
-// word and the count under the lock. Then it sleeps until the count changes,
-// and takes the lock again. A wake adds 1 to the count under the lock. GenMC
-// turns the sleep loop into a blocked thread. With
-// `--check-liveness`, it reports a thread that sleeps forever, so it also finds
-// a lost wake.
+// The wait and the wake, as the Rust runtime does them for one word: a lock, and
+// a count of the wakes of the word. A wait reads the word and its count under
+// the lock. Then it sleeps until the count changes, and takes the lock again. A
+// wake adds 1 to the count of its word under the lock. So a wake of one word
+// does not end a wait on another word, as for a task of the shared runtime.
+// GenMC turns the sleep loop into a blocked thread. With `--check-liveness`, it
+// reports a thread that sleeps forever, so it also finds a lost wake, and a wake
+// of the wrong word.
+#define WORDS 16
 static pthread_mutex_t bucket = PTHREAD_MUTEX_INITIALIZER;
-static atomic_long wakes;
+// The words that a wait or a wake named, and the count of the wakes of each.
+static atomic_long *words[WORDS];
+static atomic_long wakes[WORDS];
+
+// The place of `word` in `words`. A new word takes the next free place. The
+// caller holds the lock.
+static int place_of(atomic_long *word) {
+  int i = 0;
+  while (i < WORDS && words[i] != 0 && words[i] != word)
+    i++;
+  assert(i < WORDS && "a client waits on more words than the harness keeps");
+  words[i] = word;
+  return i;
+}
 
 void vx_wait_while(atomic_long *word, long value) {
   pthread_mutex_lock(&bucket);
@@ -124,9 +139,10 @@ void vx_wait_while(atomic_long *word, long value) {
     pthread_mutex_unlock(&bucket);
     return;
   }
-  long seen = atomic_load_explicit(&wakes, memory_order_relaxed);
+  int i = place_of(word);
+  long seen = atomic_load_explicit(&wakes[i], memory_order_relaxed);
   pthread_mutex_unlock(&bucket);
-  while (atomic_load_explicit(&wakes, memory_order_relaxed) == seen)
+  while (atomic_load_explicit(&wakes[i], memory_order_relaxed) == seen)
     ;
   pthread_mutex_lock(&bucket);
   pthread_mutex_unlock(&bucket);
@@ -143,9 +159,14 @@ void vx_wait_while_until(atomic_long *word, long value, long deadline,
 
 void vx_wake_all(atomic_long *word) {
   pthread_mutex_lock(&bucket);
-  atomic_fetch_add_explicit(&wakes, 1, memory_order_relaxed);
+  atomic_fetch_add_explicit(&wakes[place_of(word)], 1, memory_order_relaxed);
   pthread_mutex_unlock(&bucket);
 }
+
+// A `lock` reads `serving` at most this many times before it sleeps. The
+// runtime gives 10000. Each read only looks at `serving`, so one read checks
+// the same orders as many, and GenMC explores far fewer executions.
+long vx_lock_spins(void) { return 1; }
 
 // The watch list of `select`. The clients do not use `select`, so no channel
 // has a watcher, and `notify` never calls these.
