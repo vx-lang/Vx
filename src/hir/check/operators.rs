@@ -869,6 +869,10 @@ impl<'a> TypeChecker<'a> {
                         Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
                     );
                 }
+                // Recorded for a tensor too: `/` on its elements needs their sign.
+                if let Some((e, _, _)) = Self::as_tensor_operand(&lhs_ty) {
+                    *operand_ty = Some(e.clone());
+                }
                 Self::owned_tensor_result(&lhs_ty)
             }
             _ => panic!("Expected IndexAccess, got {:?}", expr),
