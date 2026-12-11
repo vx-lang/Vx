@@ -271,6 +271,21 @@ is a complete program that reads a DIMACS file and solves it. The reports in
 [`benchmarks/sat_solver`](https://github.com/vx-lang/Vx/tree/main/benchmarks/sat_solver) compare
 the solver with CaDiCaL and Kissat.
 
+## Clauses on the GPU
+
+A kernel can read the clauses of a `Solver` where they are. `clause_words` gives a pointer to the
+clause store, and `num_clause_words` gives its length. Each clause is `CLAUSE_HEADER` words and
+then its literals. The first word is the number of literals. A literal of variable `v` is
+`2 * (v - 1)`, and its negation is `2 * (v - 1) + 1`. `clause_starts` gives where each clause
+starts. A clause of one literal is not in the store, because the values at level 0 hold it. The
+store stays where it is until the next call that changes the solver.
+
+`count_false_clauses` of `std::algo::sat_gpu` is such a kernel. It counts the clauses that an
+assignment makes false, with one lane for each clause. On a Mac, the CPU and the GPU share one
+memory, so a view of the store reaches the kernel with no copy.
+`tests/optimizations/pass/a_gpu_kernel_counts_the_false_clauses_of_a_sat_solver.vx` is a complete
+program.
+
 ## Integers of fixed width
 
 Many questions about code are questions about integers of a fixed width: does this bit trick give
