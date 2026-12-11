@@ -519,9 +519,9 @@ A tensor's shape is part of its type and is never optional: `Tensor<f32, []>` is
 `Tensor<f32, [2, 3]>` a fixed shape, `Tensor<f32, [?, ?]>` one whose extents are run-time values.
 Writing `Tensor<f32>` is a parse error.
 
-`a @ b` needs as many columns in `a` as rows in `b`. The compiler compares the extents that are
-numbers. The program compares a `?` extent when it runs. If the two differ, it stops with a message
-such as `the inner sizes of a matrix product differ: 64 and 2`.
+The compiler compares the extents that are numbers. The program compares the `?` extents when it
+runs. For example, `a @ b` needs as many columns in `a` as rows in `b`. If they differ, the program
+stops with `the inner sizes of a matrix product differ: 64 and 2`.
 
 `t.extent(i)` reads the run-time extent of axis `i` as an `i32`, for a literal `i` below the
 rank. `t.len()` is `t.extent(0)`: the extent of the outermost axis, so `for i in 0..t.len()`

@@ -1,0 +1,42 @@
+//===- a_sum_of_two_tensors_with_different_sizes_stops_the_program.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `a + b` adds each element of `a` to the element of `b` at the same place, so both tensors need
+// the same sizes. The second sum adds a 4 x 2 tensor to a 4 x 64 tensor. The program must stop
+// there, and not read past the end of the smaller tensor.
+// The size that changes comes from a loop, so that the optimizer does not know it.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+// RUN: not vxc --legacy-codegen %s 2>&1 | FileCheck %s
+// RUN: not vxc -O2 %s 2>&1 | FileCheck %s
+// CHECK: {{^}}4 x 64 plus 4 x 64: 2{{$}}
+// CHECK-NEXT: {{^}}the sizes of two tensors differ: 64 and 2{{$}}
+// CHECK-NOT: 4 x 64 plus 4 x 2
+
+fn make(rows : i64, columns : i64) -> Tensor<f32, [?, ?]> {
+  let mut t : Tensor<f32, [?, ?]> = unsafe {
+    Tensor<f32, [?, ?]>::uninit([rows, columns])
+  };
+  for i in 0..rows {
+    for j in 0..columns {
+      t[i][j] = 1.0;
+    }
+  }
+  return t;
+}
+
+fn main() -> i32 {
+  let mut columns : i64 = 64;
+  while columns > 0 {
+    let a = make(4, 64);
+    let b = make(4, columns);
+    let c = &a + &b;
+    println!("4 x 64 plus 4 x {}: {}", columns, c[3][63]);
+    columns = columns / 32;
+  }
+  return 0;
+}

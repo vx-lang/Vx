@@ -1,0 +1,31 @@
+//===- sum_of_tensors_of_two_lengths.vx - Vx Compiler ---------------------------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `a + b` on tensors adds each element of `a` to the element of `b` at the same place, so the
+// two tensors must have one length. Here the lengths are known only when the program runs, and
+// they are 64 and 2. The program stops before the sum. Before, the sum read past the end of `b`.
+//
+// RUN: not env VX_NO_AST_FALLBACK=1 vxc %s --run 2>&1 | FileCheck %s
+// RUN: not vxc %s --run --legacy-codegen 2>&1 | FileCheck %s
+// CHECK-NOT: sum of
+// CHECK: the sizes of two tensors differ: 64 and 2
+
+fn make(n : i64) -> Tensor<f32, [?]> {
+  let mut t : Tensor<f32, [?]> = unsafe { Tensor<f32, [?]>::uninit([n]) };
+  for i in 0..n {
+    t[i] = 1.0;
+  }
+  return t;
+}
+
+fn main() -> i32 {
+  let a = make(64);
+  let b = make(2);
+  let c = &a + &b;
+  println!("sum of {} elements: {}", c.extent(0), c[63]);
+  return 0;
+}
