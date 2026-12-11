@@ -837,15 +837,8 @@ impl<'a> TypeChecker<'a> {
                     return Type::Unknown;
                 }
 
-                // `%` and the bitwise operators take one value at a time, and not every
-                // element type. A shaped tensor is refused for all of them: there is no
-                // named `linalg` form to lower to, so the flat emitter would decline and
-                // fall back to a path that cannot lower it either. Beyond that they differ.
-                // `%` is arithmetic, so it takes any number and refuses `bool` -- which
-                // would otherwise reach `arith.remsi` on an `i1`, an operation that
-                // verifies and answers nothing. The bitwise operators are the other way
-                // round: they are defined on bit patterns, so `bool` is fine and a float
-                // is not.
+                // `%`, the bitwise operators and the shifts do not take every element type, and a
+                // vector or a tensor takes the rule of its element type.
                 if !self.check_restricted_operands(op, &lhs_ty, &rhs_ty, span) {
                     return lhs_ty;
                 }
@@ -980,9 +973,8 @@ impl<'a> TypeChecker<'a> {
         true
     }
 
-    /// The operand rule for `%`, the bitwise operators and the shifts: the three that have
-    /// no elementwise lowering and are not defined on every element type. `+`, `-`, `*`
-    /// and `/` only refuse two bools. Returns false, having reported E3030, when the operands
+    /// The operand rule for `%`, the bitwise operators and the shifts: the three that are not
+    /// defined on every element type. `+`, `-`, `*` and `/` only refuse two bools. Returns false, having reported E3030, when the operands
     /// are outside what the operator accepts.
     ///
     /// Shared by `a % b` and `a %= b` so the two cannot drift apart. Before this was
@@ -990,9 +982,8 @@ impl<'a> TypeChecker<'a> {
     /// look at the operator at all -- so `t %= u` on two tensors type-checked and then
     /// reached codegen, where nothing can lower it.
     ///
-    /// A shaped tensor is refused for all three: there is no named `linalg` form, so the
-    /// flat emitter would decline and fall back to a path that cannot lower it either.
-    /// Beyond that the three differ. `%` is arithmetic, so it takes any number and refuses
+    /// A vector or a shaped tensor takes the rule of its element type, on each element.
+    /// The three differ. `%` is arithmetic, so it takes any number and refuses
     /// `bool`, which would otherwise reach `arith.remsi` on an `i1` -- an operation that
     /// verifies and answers nothing. The bitwise operators are the other way round: they
     /// are defined on bit patterns, so `bool` is fine and a float is not. A shift refuses
@@ -1022,15 +1013,8 @@ impl<'a> TypeChecker<'a> {
             if !(is_bool(lhs_ty) && is_bool(rhs_ty)) {
                 return true;
             }
-            // A shaped tensor has no `&`, `|` or `^` either, so the hint is for single values
-            // and vectors.
-            let has_bitwise =
-                |t: &Type| Self::single_value_elem(t).is_some() || matches!(t, Type::Simd(..));
-            let hint = if has_bitwise(lhs_ty) && has_bitwise(rhs_ty) {
-                ". For bools, use `&` (and), `|` (or) or `^` (xor)"
-            } else {
-                ""
-            };
+            // Bools of every kind take `&`, `|` and `^`.
+            let hint = ". For bools, use `&` (and), `|` (or) or `^` (xor)";
             self.errors.error_with_code(
                 crate::diagnostic::DiagnosticCode::E3030,
                 format!(
@@ -1054,9 +1038,19 @@ impl<'a> TypeChecker<'a> {
             e.is_signed_int()
                 || (e.is_unsigned_int() && !(*op == BinaryOp::Shl && *e == ElementType::USize))
         };
+        // A shaped tensor takes them on each element, with the rule for one element.
+        let elements = |t: &Type| match Self::as_tensor_operand(t) {
+            Some((e, dims, _)) if !dims.is_empty() => Some(e.clone()),
+            _ => None,
+        };
         let admissible = |t: &Type| match (t, Self::single_value_elem(t)) {
             (Type::Simd(e, _), _) => (bitwise && !e.is_float()) || (shift && shifts_lanes(e)),
-            (_, None) => false,
+            (_, None) => match elements(t) {
+                Some(ElementType::Bool) => bitwise,
+                Some(e) if shift => shifts_lanes(&e),
+                Some(e) => !(bitwise && e.is_float()),
+                None => false,
+            },
             (_, Some(ElementType::Bool)) => bitwise,
             (_, Some(e)) => !((bitwise || shift) && e.is_float()),
         };
@@ -1076,6 +1070,12 @@ impl<'a> TypeChecker<'a> {
             format!(
                 "`<<` does not take vectors of `usize`: a lane could get its top bit set, which a \
                  `usize` never has. Use lanes of `u64`, got {} and {}",
+                lhs_ty, rhs_ty
+            )
+        } else if *op == BinaryOp::Shl && elements(lhs_ty) == Some(ElementType::USize) {
+            format!(
+                "`<<` does not take tensors of `usize`: an element could get its top bit set, \
+                 which a `usize` never has. Use elements of `u64`, got {} and {}",
                 lhs_ty, rhs_ty
             )
         } else if *op == BinaryOp::Rem && (is_vector(lhs_ty) || is_vector(rhs_ty)) {
@@ -1562,8 +1562,9 @@ impl<'a> TypeChecker<'a> {
             // code generator then lowered an integer operand its own way.
             UnaryOp::Not => match &inner_ty {
                 Type::Unknown | Type::Generic(..) => inner_ty,
-                // Lane by lane, on lanes of integers or bools.
+                // Lane by lane, on lanes of integers or bools, and on each element of a tensor.
                 Type::Simd(e, _) if !e.is_float() => inner_ty,
+                Type::Tensor(e, dims, _) if !dims.is_empty() && !e.is_float() => inner_ty,
                 _ => match Self::single_value_elem(&inner_ty) {
                     Some(e) if !e.is_float() => Type::Scalar(e),
                     _ => {

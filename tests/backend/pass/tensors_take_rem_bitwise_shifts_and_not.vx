@@ -1,0 +1,76 @@
+//===- tensors_take_rem_bitwise_shifts_and_not.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `%`, `&`, `|`, `^`, `<<`, `>>` and `!` work on each element of a tensor, with the rule for
+// two numbers. A shift takes each count modulo the element width, so `1 << 33` on `i32` is 2.
+// `>>` copies the sign bit of a signed element only. `%` on `u32` has no sign, and `%` takes
+// floats too. `&`, `|`, `^` and `!` take tensors of bools. `%=` and `+=` work on tensors. Both code
+// generators compile the program, and the flat one does not fall back to the legacy one. The
+// runs at -O2 matter: there LLVM folds a shift count of 32 or more on `i32` to any value.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s
+// RUN: vxc --legacy-codegen %s 2>&1 | FileCheck %s
+// RUN: vxc -O2 %s 2>&1 | FileCheck %s
+// RUN: vxc -O2 --legacy-codegen %s 2>&1 | FileCheck %s
+// CHECK-NOT: declined
+// CHECK: rem 1 -1 2{{$}}
+// CHECK-NEXT: bits 2 7 5 -7{{$}}
+// CHECK-NEXT: shifts 8 2 -4 1073741822{{$}}
+// CHECK-NEXT: matrix 1 0 3 4{{$}}
+// CHECK-NEXT: unsigned 1 0{{$}}
+// CHECK-NEXT: float 1.5{{$}}
+// CHECK-NEXT: bools false true true false{{$}}
+// CHECK-NEXT: assign 5 6{{$}}
+
+fn main() -> i32 {
+  let a : Tensor<i32, [3]> = [7, -7, 8];
+  let b : Tensor<i32, [3]> = [3, 3, 3];
+  let rem = &a % &b;
+  println!("rem {} {} {}", rem[0], rem[1], rem[2]);
+  let x : Tensor<i32, [3]> = [6, 6, 6];
+  let y : Tensor<i32, [3]> = [3, 3, 3];
+  let and = &x & &y;
+  let or = &x | &y;
+  let xor = &x ^ &y;
+  let z : Tensor<i32, [3]> = [6, 6, 6];
+  let not = !z;
+  println!("bits {} {} {} {}", and[0], or[1], xor[2], not[0]);
+  let v : Tensor<i32, [4]> = [1, 1, -8, -8];
+  let n : Tensor<i32, [4]> = [3, 33, 1, 1];
+  let left = &v << &n;
+  let w : Tensor<u32, [4]> = [8u32, 8u32, 4294967288u32, 4294967288u32];
+  let m : Tensor<u32, [4]> = [1u32, 1u32, 1u32, 2u32];
+  let right = &v >> &n;
+  let logical = &w >> &m;
+  println!("shifts {} {} {} {}", left[0], left[1], right[2], logical[3]);
+  let p : Tensor<i32, [2, 2]> = [[7, 8], [9, 4]];
+  let q : Tensor<i32, [2, 2]> = [[3, 4], [6, 5]];
+  let pq = &p % &q;
+  println!("matrix {} {} {} {}", pq[0][0], pq[0][1], pq[1][0], pq[1][1]);
+  let big : Tensor<u32, [2]> = [4000000000u32, 6u32];
+  let three : Tensor<u32, [2]> = [3u32, 3u32];
+  let urem = &big % &three;
+  println!("unsigned {} {}", urem[0], urem[1]);
+  let f : Tensor<f32, [2]> = [7.5, 1.0];
+  let g : Tensor<f32, [2]> = [2.0, 2.0];
+  let frem = &f % &g;
+  println!("float {}", frem[0]);
+  let s : Tensor<bool, [4]> = [true, true, false, false];
+  let t : Tensor<bool, [4]> = [true, false, true, false];
+  let both = &s & &t;
+  let either = &s | &t;
+  let one = &s ^ &t;
+  let neither = !(&s | &t);
+  println!("bools {} {} {} {}", both[1], either[2], one[1], neither[0]);
+  let mut r : Tensor<i32, [2]> = [9, 10];
+  let three_twice : Tensor<i32, [2]> = [3, 3];
+  r %= three_twice;
+  let five : Tensor<i32, [2]> = [5, 5];
+  r += five;
+  println!("assign {} {}", r[0], r[1]);
+  return 0;
+}
