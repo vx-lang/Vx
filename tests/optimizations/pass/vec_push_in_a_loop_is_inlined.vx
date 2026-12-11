@@ -1,0 +1,40 @@
+//===- vec_push_in_a_loop_is_inlined.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// At -O2, `Vec::push` is inlined into a loop that calls it. The stop for a `Vec` of the largest
+// length stays a call to `vec_full`. When that stop was inside `push`, `push` was too large for
+// LLVM to inline.
+//
+// RUN: vxc %s -O2 --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | opt -passes='default<O2>' -S | FileCheck %s
+// RUN: vxc %s -O2 --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | opt -passes='default<O2>' -S | FileCheck %s --check-prefix=FULL
+// RUN: vxc %s -O2 2>&1 | FileCheck %s --check-prefix=OUT
+// CHECK-LABEL: define {{.*}} @fill(
+// CHECK-NOT: call {{.*}}Vec$i32$push
+// CHECK: {{^}}}
+// FULL-LABEL: define {{.*}} @fill(
+// FULL: call void @vec_full(
+// FULL: {{^}}}
+// OUT: {{^}}4950{{$}}
+import std::vec;
+
+fn fill(v : &mut Vec<i32>, n : i32) -> i32 {
+  for i in 0..n {
+    v.push(i);
+  }
+  return v.len();
+}
+
+fn main() -> i32 {
+  let mut v = Vec<i32>::new();
+  fill(&mut v, 100);
+  let mut sum = 0;
+  for i in 0..100 {
+    sum = sum + v.get(i);
+  }
+  print(sum);
+  return 0;
+}
