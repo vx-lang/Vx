@@ -415,6 +415,31 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// A number beside a vector applies to each lane: `v * 2.0` is `v * splat(2.0)`. When
+    /// `operand` has the lane type of `other_ty`, rewrite it to that `splat` and return the
+    /// vector type. Both code generators already compile a `splat`.
+    pub(crate) fn splat_beside_vector(
+        operand: &mut Expr,
+        operand_ty: &Type,
+        other_ty: &Type,
+    ) -> Option<Type> {
+        let Type::Simd(lane, _) = other_ty else {
+            return None;
+        };
+        if *operand_ty != Type::Scalar(lane.clone()) {
+            return None;
+        }
+        let span = operand.span();
+        let mut call = crate::syntax::FunctionCallExpr::by_the_compiler(
+            "splat".into(),
+            vec![operand.clone()],
+            span,
+        );
+        call.type_args = Some(vec![other_ty.clone()]);
+        *operand = Expr::FunctionCall(call);
+        Some(other_ty.clone())
+    }
+
     /// When `expr` is a reference to a number, rewrite it to `*expr` and return the number's
     /// type. Both code generators already read through a `*`.
     pub(crate) fn deref_number_operand(expr: &mut Expr, ty: &Type) -> Option<Type> {
@@ -641,6 +666,11 @@ impl<'a> TypeChecker<'a> {
                         crate::hir::expr::clear_literal_type(lhs);
                         lhs_ty = self.check_expr_expecting(lhs, Some(rhs_ty.clone()), consume);
                     }
+                }
+                if let Some(t) = Self::splat_beside_vector(rhs, &rhs_ty, &lhs_ty) {
+                    rhs_ty = t;
+                } else if let Some(t) = Self::splat_beside_vector(lhs, &lhs_ty, &rhs_ty) {
+                    lhs_ty = t;
                 }
                 // Recorded for code generation: `/`, `%` and `>>` need the sign, and an
                 // MLIR integer does not carry one. For two vectors it is the lane type.
@@ -1287,7 +1317,13 @@ impl<'a> TypeChecker<'a> {
                 span,
                 operand_ty,
             }) => {
-                let (lhs_ty, rhs_ty) = self.check_operand_pair(lhs, rhs, false);
+                let (mut lhs_ty, mut rhs_ty) = self.check_operand_pair(lhs, rhs, false);
+                // `v < 0.5` compares each lane with the number.
+                if let Some(t) = Self::splat_beside_vector(rhs, &rhs_ty, &lhs_ty) {
+                    rhs_ty = t;
+                } else if let Some(t) = Self::splat_beside_vector(lhs, &lhs_ty, &rhs_ty) {
+                    lhs_ty = t;
+                }
                 let symbol = match op {
                     RelationalOp::Eq => "==",
                     RelationalOp::NotEq => "!=",

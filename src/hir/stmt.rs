@@ -2954,6 +2954,12 @@ impl<'a> TypeChecker<'a> {
                 rhs_ty = t;
             }
         }
+        // `v *= 2.0` multiplies each lane of the vector `v`, as `v * 2.0` does.
+        if op.is_some() {
+            if let Some(t) = Self::splat_beside_vector(rhs, &rhs_ty, &lhs_ty) {
+                rhs_ty = t;
+            }
+        }
 
         // Again, because the right-hand side may have moved the very variable being
         // assigned: in `w = transform(w)` the call consumes `w` and the result is then put
