@@ -778,6 +778,11 @@ fn main() {
         .output()
         .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
         .unwrap_or_default();
+    // The driver refuses a host whose arch has no backend in this LLVM.
+    println!(
+        "cargo:rustc-env=VX_LLVM_TARGETS_BUILT={}",
+        llvm_targets_built.trim()
+    );
 
     let mut lowering_cmd = Command::new(&cxx);
     lowering_cmd.args([

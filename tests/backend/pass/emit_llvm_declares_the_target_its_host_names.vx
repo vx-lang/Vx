@@ -6,6 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+// REQUIRES: llvm-webassembly
 // RUN: vxc %s --host tests/backend/pass/hosts/host_riscv64.vx --action emit-llvm 2>&1 | FileCheck %s --check-prefix=RISCV64
 // RUN: vxc %s --host tests/backend/pass/hosts/host_riscv64.vx --action emit-llvm 2>/dev/null | mlir-translate --mlir-to-llvmir | FileCheck %s --check-prefix=RISCV64-LL
 // RUN: vxc %s --host tests/backend/pass/hosts/host_x86_64.vx --action emit-llvm 2>&1 | FileCheck %s --check-prefix=X86
@@ -13,6 +14,8 @@
 // RUN: vxc %s --host fleet/host-wasm32-simd128.vx --action emit-llvm 2>&1 | FileCheck %s --check-prefix=WASM32
 // RUN: vxc %s --host fleet/host-wasm32-simd128.vx --action emit-llvm 2>/dev/null | mlir-translate --mlir-to-llvmir | FileCheck %s --check-prefix=WASM32-LL
 // RUN: vxc %s --host default --action emit-llvm 2>&1 | FileCheck %s --check-prefix=DEFAULT
+// RUN: vxc %s --host tests/backend/pass/hosts/host_aarch64.vx --action emit-llvm 2>/dev/null | mlir-translate --mlir-to-llvmir | opt -passes='default<O2>' -S | FileCheck %s --check-prefix=FOLD
+// RUN: vxc %s --host fleet/host-wasm32-simd128.vx --action emit-llvm 2>/dev/null | mlir-translate --mlir-to-llvmir | opt -passes='default<O2>' -S | FileCheck %s --check-prefix=FOLD
 // The attributes print on one line, data layout before target triple, so the CHECK
 // lines follow the printer's order: FileCheck matches them left to right.
 // RISCV64: llvm.data_layout = "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128"
@@ -44,11 +47,19 @@
 // DEFAULT: vx.cpu = "native"
 // DEFAULT-DAG: llvm.call_intrinsic "llvm.{{(x86\.ssse3\.pshuf\.b\.128|aarch64\.neon\.tbl1)}}"
 // DEFAULT-DAG: llvm.call_intrinsic "llvm.{{(x86\.ssse3\.pshuf\.b\.128|aarch64\.neon\.tbl1)}}"
+// On aarch64 and wasm32, LLVM turns a lookup with constant indices into one `shufflevector`.
+// FOLD-LABEL: define {{.*}} @broadcast(
+// FOLD-NEXT: shufflevector <16 x i8> %0, <16 x i8> poison, <16 x i32> <i32 3, i32 3, i32 3, i32 3, i32 3, i32 3, i32 3, i32 3, i32 3, i32 3, i32 3, i32 3, i32 3, i32 3, i32 3, i32 3>
+// FOLD-NEXT: ret <16 x i8>
 
 import core::simd;
 
 pub fn look(t : <16 x u8>, i : <16 x u8>) -> <16 x u8> {
   return t.lookup(t.lookup_or_zero(i));
+}
+
+pub fn broadcast(t : <16 x u8>) -> <16 x u8> {
+  return t.lookup(splat(3u8));
 }
 
 fn main() -> i32 {

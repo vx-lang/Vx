@@ -833,6 +833,17 @@ pub fn base_for_arch(
     }
 }
 
+/// The LLVM backend that builds code for `arch`, named as `llvm-config --targets-built` names it.
+pub fn llvm_backend_for_arch(arch: &str) -> Option<&'static str> {
+    match arch {
+        "x86_64" | "x86-64" | "x86" => Some("X86"),
+        "aarch64" | "arm64" => Some("AArch64"),
+        "wasm32" => Some("WebAssembly"),
+        "riscv64" => Some("RISCV"),
+        _ => None,
+    }
+}
+
 /// The codegen facts of the machine a program is built for, derived from what the
 /// `--host` file declares — not from the machine running vxc.
 ///
@@ -876,8 +887,7 @@ impl TargetSpec {
         abi: Option<&'static str>,
     ) -> Result<Option<String>, String> {
         let mut combined: Vec<String> = base.iter().map(|s| (*s).to_string()).collect();
-        // After a `-` flag, keep every later flag, so LLVM applies them in order.
-        let mut seen_negative = false;
+        // Keep every declared flag. LLVM applies them in order, so the last one wins.
         for feat in declared {
             // The base features are what the ABI presupposes: removing one changes the
             // machine the ABI was written for, and LLVM would then silently ignore the
@@ -895,15 +905,11 @@ impl TargetSpec {
                     ));
                 }
             }
-            let normalized = if feat.starts_with('+') || feat.starts_with('-') {
+            combined.push(if feat.starts_with('+') || feat.starts_with('-') {
                 feat.clone()
             } else {
                 format!("+{feat}")
-            };
-            if seen_negative || !combined.contains(&normalized) {
-                combined.push(normalized);
-            }
-            seen_negative |= feat.starts_with('-');
+            });
         }
         Ok((!combined.is_empty()).then(|| combined.join(",")))
     }
@@ -2113,9 +2119,23 @@ mod tests {
         assert_eq!(base_for_arch("applegpu"), None);
     }
 
+    /// The driver asks LLVM for the backend of each arch that has a triple.
+    #[test]
+    fn each_arch_with_a_triple_has_an_llvm_backend() {
+        for arch in [
+            "x86_64", "x86-64", "x86", "aarch64", "arm64", "wasm32", "riscv64", "applegpu",
+        ] {
+            assert_eq!(
+                base_for_arch(arch).is_some(),
+                llvm_backend_for_arch(arch).is_some(),
+                "{arch}"
+            );
+        }
+    }
+
     /// riscv64 always carries the base `+m,+a,+f,+d,+c`: a weak feature set gives
     /// soft-float code that does not link with glibc. The declared features
-    /// ride along, deduplicated, and the ABI is `lp64d` without anyone asking.
+    /// ride along, and the ABI is `lp64d` without anyone asking.
     #[test]
     fn base_for_arch_answers_riscv64() {
         let (triple, layout, features, abi) = base_for_arch("riscv64").expect("riscv64 arm");
@@ -2138,7 +2158,7 @@ mod tests {
     }
 
     /// `isa:` names the CPU (`sifive-u74` is a CPU name with a hyphen), and declared
-    /// features merge onto the base ones.
+    /// features follow the base ones. A repeated `+a` changes nothing in LLVM.
     #[test]
     fn from_declared_riscv64_with_isa_and_features() {
         let spec = TargetSpec::from_declared(
@@ -2148,7 +2168,7 @@ mod tests {
         )
         .expect("riscv64 is declared");
         assert_eq!(spec.cpu.as_deref(), Some("sifive-u74"));
-        assert_eq!(spec.features.as_deref(), Some("+m,+a,+f,+d,+c,+v,+zfh"));
+        assert_eq!(spec.features.as_deref(), Some("+m,+a,+f,+d,+c,+v,+zfh,+a"));
     }
 
     /// A negative of a base feature is a different machine, not a tweak: LLVM would

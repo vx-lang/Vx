@@ -1687,9 +1687,24 @@ impl CompilerDriver {
             Action::RunJit | Action::EmitObj | Action::EmitExe if named => (),
             _ => return Ok(None),
         }
-        host_decl
-            .map(|d| crate::arch::TargetSpec::from_declared(&d.arch, d.isa.as_deref(), &d.features))
-            .transpose()
+        let Some(d) = host_decl else {
+            return Ok(None);
+        };
+        let spec = crate::arch::TargetSpec::from_declared(&d.arch, d.isa.as_deref(), &d.features)?;
+        let backend = crate::arch::llvm_backend_for_arch(&d.arch)
+            .expect("an arch that has a triple has an LLVM backend");
+        if !env!("VX_LLVM_TARGETS_BUILT")
+            .split_whitespace()
+            .any(|t| t == backend)
+        {
+            return Err(format!(
+                "the LLVM that vxc uses has no {backend} backend, so vxc cannot build for \
+                 architecture '{}', declared by the host model. Build LLVM again with \
+                 scripts/provision/build_llvm.sh.",
+                d.arch
+            ));
+        }
+        Ok(Some(spec))
     }
 
     /// The architecture the module's code is for, taken from the host's declaration.
@@ -2042,7 +2057,8 @@ impl CompilerDriver {
                 // has no notion of.
                 // Write the CPU and features on each `llvm.func`, so `llc` builds for them
                 // without extra flags. An intrinsic that the lowering picked for this CPU
-                // needs them.
+                // needs them. With `--host default`, the lowering uses the features of this
+                // machine and no function gets them, so `llc` needs `-mcpu=native`.
                 if let Some(spec) = target {
                     let cpu = spec
                         .cpu

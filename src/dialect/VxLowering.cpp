@@ -7098,7 +7098,8 @@ static bool isDeviceLowerableDialect(StringRef ns) {
 }
 
 /// `vx.lookup`, or `vx.lookup_or_zero` with `zeroHigh`, as one read for each
-/// lane. It stays in the `vector` dialect, so a consumer of one lane folds it.
+/// lane. It stays in the `vector` dialect. In a GPU kernel at `-O1` and up,
+/// `canonicalize` runs after this, so a consumer of one lane folds it.
 static Value expandLookup(OpBuilder &b, Location loc, Value table, Value idx,
                           bool zeroHigh) {
   auto type = cast<VectorType>(table.getType());
@@ -11183,6 +11184,8 @@ struct SimdTarget {
         triple, cpu ? cpu.getValue() : StringRef(), features));
   }
 
+  /// `checkFeatures` stops the compiler on a feature name that the target does
+  /// not know. So check the arch of `triple` before each call.
   bool has(StringRef feature) const {
     if (native) {
       static const auto features = llvm::sys::getHostCPUFeatures();
