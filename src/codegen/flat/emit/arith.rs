@@ -5,6 +5,68 @@
 
 use super::super::*;
 
+/// The ops that tell whether `a op b` on `usize` fits in the range of `usize`, for `+`, `-`, `*`
+/// and `<<`, with the message of a failure. The last op names its result `{p}ok`: an `i1`, or
+/// one bit for each lane when `lanes` is a vector. `None` for any other operator.
+fn usize_fits(
+    p: &str,
+    op: Opcode,
+    a: &str,
+    b: &str,
+    lanes: Option<&VectorTy>,
+) -> Option<(String, &'static str)> {
+    let (ty, bit) = match lanes {
+        Some(v) => (v.to_string(), format!("vector<{}xi1>", v.lanes())),
+        None => ("i64".to_string(), "i1".to_string()),
+    };
+    let constant = |name: &str, v: i64| match lanes {
+        Some(_) => format!("  {p}{name} = arith.constant dense<{v}> : {ty}\n"),
+        None => format!("  {p}{name} = arith.constant {v} : {ty}\n"),
+    };
+    Some(match op {
+        // a + b fits when a <= MAX - b.
+        Opcode::Add => (
+            format!(
+                "{}  {p}room = arith.subi {p}max, {b} : {ty}\n  \
+                 {p}ok = arith.cmpi ule, {a}, {p}room : {ty}\n",
+                constant("max", i64::MAX)
+            ),
+            "usize addition overflowed",
+        ),
+        Opcode::Sub => (
+            format!("  {p}ok = arith.cmpi uge, {a}, {b} : {ty}\n"),
+            "usize subtraction went below zero",
+        ),
+        // The full product has no high word, and its low word has the top bit clear.
+        Opcode::Mul => (
+            format!(
+                "  {p}lo, {p}hi = arith.mului_extended {a}, {b} : {ty}\n{}  \
+                 {p}nohi = arith.cmpi eq, {p}hi, {p}zero : {ty}\n  \
+                 {p}lofits = arith.cmpi sge, {p}lo, {p}zero : {ty}\n  \
+                 {p}ok = arith.andi {p}nohi, {p}lofits : {bit}\n",
+                constant("zero", 0)
+            ),
+            "usize multiplication overflowed",
+        ),
+        // a << b fits when b < 63 and a >> (63 - b) is 0. The shift used for the check is
+        // clamped to 63, so the check itself never shifts by the width or more.
+        Opcode::Shl => (
+            format!(
+                "{}{}  {p}shiftfits = arith.cmpi ult, {b}, {p}width : {ty}\n  \
+                 {p}clamped = arith.minui {b}, {p}width : {ty}\n  \
+                 {p}back = arith.subi {p}width, {p}clamped : {ty}\n  \
+                 {p}lost = arith.shrui {a}, {p}back : {ty}\n  \
+                 {p}nolost = arith.cmpi eq, {p}lost, {p}zero : {ty}\n  \
+                 {p}ok = arith.andi {p}shiftfits, {p}nolost : {bit}\n",
+                constant("width", 63),
+                constant("zero", 0)
+            ),
+            "usize left shift overflowed",
+        ),
+        _ => return None,
+    })
+}
+
 impl FnEmit<'_> {
     /// `v[i] = x` on a vector: a `vector.insert` of the scalar `operand2` at lane `imm`.
     pub(crate) fn op_vector_insert(&mut self, idx: usize, ins: &HirInstruction) -> Lowered<()> {
@@ -113,7 +175,7 @@ impl FnEmit<'_> {
             if matches!(ins.opcode, Opcode::Shl | Opcode::Shr) {
                 b = self.shift_amount_modulo_width(idx, &e, &b, None);
             }
-            if e == ElementType::USize && self.check_usize_operands(idx, ins.opcode, &a, &b) {
+            if e == ElementType::USize && self.check_usize_operands(idx, ins.opcode, &a, &b, None) {
                 self.body += &format!("  {n} = {op} {a}, {b} overflow<nsw, nuw>{attr} : {mt}\n");
             } else {
                 self.body += &format!("  {n} = {op} {a}, {b}{attr} : {mt}\n");
@@ -154,7 +216,13 @@ impl FnEmit<'_> {
                 b = self.shift_amount_modulo_width(idx, &e, &b, Some(&vecty));
             }
             let n = format!("%v{idx}");
-            self.body += &format!("  {n} = {op} {a}, {b} : {vecty}\n");
+            if *vecty.elem() == ElementType::USize
+                && self.check_usize_operands(idx, ins.opcode, &a, &b, Some(&vecty))
+            {
+                self.body += &format!("  {n} = {op} {a}, {b} overflow<nsw, nuw> : {vecty}\n");
+            } else {
+                self.body += &format!("  {n} = {op} {a}, {b} : {vecty}\n");
+            }
             self.names[idx] = n;
             self.vec_of[idx] = Some(vecty);
         } else {
@@ -300,55 +368,70 @@ impl FnEmit<'_> {
     /// Before a `usize` `+`, `-`, `*` or `<<`, trap through `cf.assert` unless the result fits,
     /// so the operation that follows never wraps and can carry `overflow<nsw, nuw>`. The check
     /// reads the operands: an overflowing flagged operation gives poison, and LLVM may delete
-    /// a branch on it. False for any other operator, which cannot leave the range.
-    fn check_usize_operands(&mut self, idx: usize, op: Opcode, a: &str, b: &str) -> bool {
+    /// a branch on it. On a vector, each lane is checked, and one `cf.assert` stops the program
+    /// when any lane does not fit. False for any other operator, which cannot leave the range.
+    fn check_usize_operands(
+        &mut self,
+        idx: usize,
+        op: Opcode,
+        a: &str,
+        b: &str,
+        lanes: Option<&VectorTy>,
+    ) -> bool {
         let p = format!("%u{idx}");
-        let (check, failure) = match op {
-            // a + b fits when a <= MAX - b.
-            Opcode::Add => (
-                format!(
-                    "  {p}max = arith.constant {} : i64\n  \
-                     {p}room = arith.subi {p}max, {b} : i64\n  \
-                     {p}ok = arith.cmpi ule, {a}, {p}room : i64\n",
-                    i64::MAX
-                ),
-                "usize addition overflowed",
-            ),
-            Opcode::Sub => (
-                format!("  {p}ok = arith.cmpi uge, {a}, {b} : i64\n"),
-                "usize subtraction went below zero",
-            ),
-            // The full product has no high word, and its low word has the top bit clear.
-            Opcode::Mul => (
-                format!(
-                    "  {p}lo, {p}hi = arith.mului_extended {a}, {b} : i64\n  \
-                     {p}zero = arith.constant 0 : i64\n  \
-                     {p}nohi = arith.cmpi eq, {p}hi, {p}zero : i64\n  \
-                     {p}lofits = arith.cmpi sge, {p}lo, {p}zero : i64\n  \
-                     {p}ok = arith.andi {p}nohi, {p}lofits : i1\n"
-                ),
-                "usize multiplication overflowed",
-            ),
-            // a << b fits when b < 63 and a >> (63 - b) is 0. The shift used for the check is
-            // clamped to 63, so the check itself never shifts by the width or more.
-            Opcode::Shl => (
-                format!(
-                    "  {p}width = arith.constant 63 : i64\n  \
-                     {p}zero = arith.constant 0 : i64\n  \
-                     {p}shiftfits = arith.cmpi ult, {b}, {p}width : i64\n  \
-                     {p}clamped = arith.minui {b}, {p}width : i64\n  \
-                     {p}back = arith.subi {p}width, {p}clamped : i64\n  \
-                     {p}lost = arith.shrui {a}, {p}back : i64\n  \
-                     {p}nolost = arith.cmpi eq, {p}lost, {p}zero : i64\n  \
-                     {p}ok = arith.andi {p}shiftfits, {p}nolost : i1\n"
-                ),
-                "usize left shift overflowed",
-            ),
-            _ => return false,
+        let Some((check, failure)) = usize_fits(&p, op, a, b, lanes) else {
+            return false;
         };
         self.body += &check;
-        self.body += &format!("  cf.assert {p}ok, \"{failure}\"\n");
+        let ok = match lanes {
+            Some(v) => {
+                self.body += &format!(
+                    "  {p}all = vector.reduction <and>, {p}ok : vector<{}xi1> into i1\n",
+                    v.lanes()
+                );
+                format!("{p}all")
+            }
+            None => format!("{p}ok"),
+        };
+        self.body += &format!("  cf.assert {ok}, \"{failure}\"\n");
         true
+    }
+
+    /// Before `a + b`, `a - b` or `a * b` on two tensors of `usize`, trap through `cf.assert`
+    /// unless every element of the result fits. A loop of its own reduces the check of each
+    /// element to one bit, so the loop of the operation keeps a body with no side effects.
+    fn check_usize_elements(
+        &mut self,
+        idx: usize,
+        op: Opcode,
+        (a, ma): (&str, &str),
+        (b, mb): (&str, &str),
+        rank: usize,
+    ) {
+        let p = format!("%u{idx}");
+        let (x, y) = (format!("{p}x"), format!("{p}y"));
+        let Some((check, failure)) = usize_fits(&format!("{p}e"), op, &x, &y, None) else {
+            return;
+        };
+        let dims: Vec<String> = (0..rank).map(|i| format!("d{i}")).collect();
+        let whole = format!("affine_map<({0}) -> ({0})>", dims.join(", "));
+        let one = format!("affine_map<({}) -> ()>", dims.join(", "));
+        let iters = vec!["\"reduction\""; rank].join(", ");
+        self.body += &format!(
+            "  {p}acc = memref.alloc() : memref<i1>\n  \
+             {p}true = arith.constant true\n  \
+             memref.store {p}true, {p}acc[] : memref<i1>\n  \
+             linalg.generic {{indexing_maps = [{whole}, {whole}, {one}], iterator_types = [{iters}]}} \
+             ins({a}, {b} : {ma}, {mb}) outs({p}acc : memref<i1>) {{\n  \
+             ^bb0({x}: i64, {y}: i64, {p}in: i1):\n\
+             {check}  \
+             {p}and = arith.andi {p}in, {p}eok : i1\n  \
+             linalg.yield {p}and : i1\n  \
+             }}\n  \
+             {p}all = memref.load {p}acc[] : memref<i1>\n  \
+             memref.dealloc {p}acc : memref<i1>\n  \
+             cf.assert {p}all, \"{failure}\"\n"
+        );
     }
 
     /// Elementwise arithmetic over a whole tensor, into a fresh buffer of the result shape:
@@ -428,6 +511,9 @@ impl FnEmit<'_> {
                 Opcode::Div => "linalg.div",
                 _ => return Err(crate::emitter_gap!()),
             };
+            if *elem == ElementType::USize {
+                self.check_usize_elements(idx, ins.opcode, (&a, &ma), (&b, &mb), shape.len());
+            }
             self.body += &format!("  {op} ins({a}, {b} : {ma}, {mb}) outs({n} : {memty})\n");
         } else {
             let op = match ins.opcode {

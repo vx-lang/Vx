@@ -1,0 +1,28 @@
+//===- usize_element_out_of_range_traps.vx - Vx Compiler -------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not env VX_NO_AST_FALLBACK=1 vxc %s 2>&1 | FileCheck %s
+// RUN: not vxc %s --legacy-codegen 2>&1 | FileCheck %s
+//
+// A `*` on tensors of `usize` stops the program when one element of the result leaves the
+// range, on both code generators. Only the last element does here: 2^62 * 2 is one past the
+// largest `usize`.
+
+// CHECK: usize multiplication overflowed
+// CHECK-NOT: wrong answer
+fn apply(a : &Tensor<usize, [2, 3]>, b : &Tensor<usize, [2, 3]>) -> Tensor<usize, [2, 3]> {
+  return a * b;
+}
+
+fn main() -> i32 {
+  let mut a = Tensor<usize, [2, 3]>::fill(3usize);
+  a[1][2] = 4611686018427387904usize;
+  let b = Tensor<usize, [2, 3]>::fill(2usize);
+  print(apply(&a, &b)[1][2]);
+  print!(" wrong answer");
+  return 0;
+}

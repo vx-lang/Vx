@@ -850,48 +850,61 @@ pub(crate) fn int_constant<'c>(
     Ok(block.append_operation(lanes).result(0)?.into())
 }
 
-/// `a op b` on `usize`, for the operators that can leave its range: `+`, `-`, `*` and `<<`.
-/// The operands are checked first and a failed check traps through `cf.assert`; the operation
-/// itself then never wraps and carries `overflow<nsw, nuw>`. Checking the result instead would
-/// not work: an overflowing flagged operation gives poison, and LLVM may delete a branch on it.
-/// `None` for any other operator, which cannot leave the range.
-pub(crate) fn lower_usize_checked<'c>(
-    gen: &mut MeliorGenerator<'c>,
-    block: &melior::ir::BlockRef<'c, 'c>,
+/// The ops that tell whether `a op b` on `usize` fits in the range of `usize`, for `+`, `-`, `*`
+/// and `<<`, added to `block`. Gives the bit, or one bit for each lane of a vector, and the
+/// message of a failure. `None` for any other operator.
+pub(crate) fn usize_fits<'c: 'a, 'a>(
+    gen: &MeliorGenerator<'c>,
+    block: &impl melior::ir::BlockLike<'c, 'a>,
     op: &BinaryOp,
-    a: melior::ir::Value<'c, 'c>,
-    b: melior::ir::Value<'c, 'c>,
-) -> Result<Option<melior::ir::Value<'c, 'c>>, LowerError> {
-    let (name, failure) = match op {
-        BinaryOp::Add => ("arith.addi", "usize addition overflowed"),
-        BinaryOp::Sub => ("arith.subi", "usize subtraction went below zero"),
-        BinaryOp::Mul => ("arith.muli", "usize multiplication overflowed"),
-        BinaryOp::Shl => ("arith.shli", "usize left shift overflowed"),
+    a: melior::ir::Value<'c, 'a>,
+    b: melior::ir::Value<'c, 'a>,
+) -> Result<Option<(melior::ir::Value<'c, 'a>, &'static str)>, LowerError> {
+    let failure = match op {
+        BinaryOp::Add => "usize addition overflowed",
+        BinaryOp::Sub => "usize subtraction went below zero",
+        BinaryOp::Mul => "usize multiplication overflowed",
+        BinaryOp::Shl => "usize left shift overflowed",
         _ => return Ok(None),
     };
+    let ty = a.r#type();
     let i64_ty = gen.i64_ty;
-    let i1_ty = gen.i1_ty;
+    let bit_ty = if ty.is_vector() {
+        let v = expr::VectorType(ty);
+        let lanes: Vec<u64> = (0..v.rank())
+            .map(|d| match v.dim_size(d) {
+                Ok(DimSize::Static(n)) => Ok(n),
+                _ => Err(LowerError::from(format!("a vector of unknown size: {ty}"))),
+            })
+            .collect::<Result<_, _>>()?;
+        Type::vector(&lanes, gen.i1_ty)
+    } else {
+        gen.i1_ty
+    };
     let ctx = gen.context;
     let loc = gen.loc();
-    let append = |op: melior::ir::Operation<'c>| -> Result<melior::ir::Value<'c, 'c>, LowerError> {
+    let append = |op: melior::ir::Operation<'c>| -> Result<melior::ir::Value<'c, 'a>, LowerError> {
         Ok(block.append_operation(op).result(0)?.into())
     };
-    let constant = |v: i64| -> Result<melior::ir::Value<'c, 'c>, LowerError> {
+    let constant = |v: i64| -> Result<melior::ir::Value<'c, 'a>, LowerError> {
+        let value = if ty.is_vector() {
+            Attribute::parse(ctx, &format!("dense<{v}> : {ty}"))
+                .ok_or_else(|| LowerError::from(format!("a constant of {ty} did not parse")))?
+        } else {
+            IntegerAttribute::new(i64_ty, v).into()
+        };
         append(
             OperationBuilder::new("arith.constant", loc)
-                .add_results(&[i64_ty])
-                .add_attributes(&[(
-                    Identifier::new(ctx, "value"),
-                    IntegerAttribute::new(i64_ty, v).into(),
-                )])
+                .add_results(&[ty])
+                .add_attributes(&[(Identifier::new(ctx, "value"), value)])
                 .build()?,
         )
     };
     let binary = |name: &str,
-                  x: melior::ir::Value<'c, 'c>,
-                  y: melior::ir::Value<'c, 'c>,
+                  x: melior::ir::Value<'c, 'a>,
+                  y: melior::ir::Value<'c, 'a>,
                   ty: melior::ir::Type<'c>|
-     -> Result<melior::ir::Value<'c, 'c>, LowerError> {
+     -> Result<melior::ir::Value<'c, 'a>, LowerError> {
         append(
             OperationBuilder::new(name, loc)
                 .add_operands(&[x, y])
@@ -901,13 +914,13 @@ pub(crate) fn lower_usize_checked<'c>(
     };
     // `arith.cmpi` predicates: eq = 0, sge = 5, ult = 6, ule = 7, uge = 9.
     let compare = |pred: i64,
-                   x: melior::ir::Value<'c, 'c>,
-                   y: melior::ir::Value<'c, 'c>|
-     -> Result<melior::ir::Value<'c, 'c>, LowerError> {
+                   x: melior::ir::Value<'c, 'a>,
+                   y: melior::ir::Value<'c, 'a>|
+     -> Result<melior::ir::Value<'c, 'a>, LowerError> {
         append(
             OperationBuilder::new("arith.cmpi", loc)
                 .add_operands(&[x, y])
-                .add_results(&[i1_ty])
+                .add_results(&[bit_ty])
                 .add_attributes(&[(
                     Identifier::new(ctx, "predicate"),
                     IntegerAttribute::new(i64_ty, pred).into(),
@@ -918,7 +931,7 @@ pub(crate) fn lower_usize_checked<'c>(
     let fits = match op {
         // a + b fits when a <= MAX - b.
         BinaryOp::Add => {
-            let room = binary("arith.subi", constant(i64::MAX)?, b, i64_ty)?;
+            let room = binary("arith.subi", constant(i64::MAX)?, b, ty)?;
             compare(7, a, room)?
         }
         BinaryOp::Sub => compare(9, a, b)?,
@@ -927,46 +940,211 @@ pub(crate) fn lower_usize_checked<'c>(
             let product = block.append_operation(
                 OperationBuilder::new("arith.mului_extended", loc)
                     .add_operands(&[a, b])
-                    .add_results(&[i64_ty, i64_ty])
+                    .add_results(&[ty, ty])
                     .build()?,
             );
             let (low, high) = (product.result(0)?.into(), product.result(1)?.into());
             let zero = constant(0)?;
             let no_high = compare(0, high, zero)?;
             let low_fits = compare(5, low, zero)?;
-            binary("arith.andi", no_high, low_fits, i1_ty)?
+            binary("arith.andi", no_high, low_fits, bit_ty)?
         }
         // a << b fits when b < 63 and a >> (63 - b) is 0. The shift used for the check is
         // clamped to 63, so the check itself never shifts by the width or more.
         _ => {
             let width = constant(63)?;
             let shift_fits = compare(6, b, width)?;
-            let clamped = binary("arith.minui", b, width, i64_ty)?;
-            let back = binary("arith.subi", width, clamped, i64_ty)?;
-            let lost = binary("arith.shrui", a, back, i64_ty)?;
+            let clamped = binary("arith.minui", b, width, ty)?;
+            let back = binary("arith.subi", width, clamped, ty)?;
+            let lost = binary("arith.shrui", a, back, ty)?;
             let nothing_lost = compare(0, lost, constant(0)?)?;
-            binary("arith.andi", shift_fits, nothing_lost, i1_ty)?
+            binary("arith.andi", shift_fits, nothing_lost, bit_ty)?
         }
     };
+    Ok(Some((fits, failure)))
+}
+
+/// `cf.assert` on `ok`, with `message`.
+fn assert_with<'c>(
+    gen: &MeliorGenerator<'c>,
+    block: &melior::ir::BlockRef<'c, 'c>,
+    ok: melior::ir::Value<'c, 'c>,
+    message: &str,
+) -> Result<(), LowerError> {
     block.append_operation(
-        OperationBuilder::new("cf.assert", loc)
-            .add_operands(&[fits])
+        OperationBuilder::new("cf.assert", gen.loc())
+            .add_operands(&[ok])
             .add_attributes(&[(
-                Identifier::new(ctx, "msg"),
-                StringAttribute::new(ctx, failure).into(),
+                Identifier::new(gen.context, "msg"),
+                StringAttribute::new(gen.context, message).into(),
             )])
             .build()?,
     );
+    Ok(())
+}
+
+/// `a op b` on `usize`, for the operators that can leave its range: `+`, `-`, `*` and `<<`.
+/// The operands are checked first and a failed check traps through `cf.assert`; the operation
+/// itself then never wraps and carries `overflow<nsw, nuw>`. Checking the result instead would
+/// not work: an overflowing flagged operation gives poison, and LLVM may delete a branch on it.
+/// On a vector, each lane is checked, and one `cf.assert` stops the program when any lane does
+/// not fit. `None` for any other operator, which cannot leave the range.
+pub(crate) fn lower_usize_checked<'c>(
+    gen: &mut MeliorGenerator<'c>,
+    block: &melior::ir::BlockRef<'c, 'c>,
+    op: &BinaryOp,
+    a: melior::ir::Value<'c, 'c>,
+    b: melior::ir::Value<'c, 'c>,
+) -> Result<Option<melior::ir::Value<'c, 'c>>, LowerError> {
+    let name = match op {
+        BinaryOp::Add => "arith.addi",
+        BinaryOp::Sub => "arith.subi",
+        BinaryOp::Mul => "arith.muli",
+        BinaryOp::Shl => "arith.shli",
+        _ => return Ok(None),
+    };
+    let Some((fits, failure)) = usize_fits(gen, block, op, a, b)? else {
+        return Ok(None);
+    };
+    let ctx = gen.context;
+    let loc = gen.loc();
+    let ty = a.r#type();
+    let fits = if ty.is_vector() {
+        let kind = Attribute::parse(ctx, "#vector.kind<and>")
+            .ok_or_else(|| LowerError::from("the reduction kind did not parse".to_string()))?;
+        let all = OperationBuilder::new("vector.reduction", loc)
+            .add_operands(&[fits])
+            .add_results(&[gen.i1_ty])
+            .add_attributes(&[(Identifier::new(ctx, "kind"), kind)])
+            .build()?;
+        block.append_operation(all).result(0)?.into()
+    } else {
+        fits
+    };
+    assert_with(gen, block, fits, failure)?;
     let flags = Attribute::parse(ctx, "#arith.overflow<nsw, nuw>")
         .ok_or_else(|| LowerError::from("the overflow flags did not parse".to_string()))?;
-    let result = append(
+    let result = block.append_operation(
         OperationBuilder::new(name, loc)
             .add_operands(&[a, b])
-            .add_results(&[i64_ty])
+            .add_results(&[ty])
             .add_attributes(&[(Identifier::new(ctx, "overflowFlags"), flags)])
             .build()?,
-    )?;
-    Ok(Some(result))
+    );
+    Ok(Some(result.result(0)?.into()))
+}
+
+/// Before `a + b`, `a - b` or `a * b` on two tensors of `usize` of rank `rank`, trap through
+/// `cf.assert` unless every element of the result fits. A `linalg.generic` of its own reduces
+/// the check of each element to one bit, so the loop of the operation keeps a body with no side
+/// effects.
+pub(crate) fn check_usize_elements<'c>(
+    gen: &MeliorGenerator<'c>,
+    block: &melior::ir::BlockRef<'c, 'c>,
+    op: &BinaryOp,
+    a: melior::ir::Value<'c, 'c>,
+    b: melior::ir::Value<'c, 'c>,
+    rank: usize,
+) -> Result<(), LowerError> {
+    let ctx = gen.context;
+    let loc = gen.loc();
+    let (i1_ty, i64_ty) = (gen.i1_ty, gen.i64_ty);
+    let each = melior::ir::Block::new(&[(i64_ty, loc), (i64_ty, loc), (i1_ty, loc)]);
+    let (x, y, so_far) = (each.argument(0)?, each.argument(1)?, each.argument(2)?);
+    let Some((fits, failure)) = usize_fits(gen, &each, op, x.into(), y.into())? else {
+        return Ok(());
+    };
+    let and = each.append_operation(
+        OperationBuilder::new("arith.andi", loc)
+            .add_operands(&[so_far.into(), fits])
+            .add_results(&[i1_ty])
+            .build()?,
+    );
+    let all_so_far = and.result(0)?.into();
+    each.append_operation(
+        OperationBuilder::new("linalg.yield", loc)
+            .add_operands(&[all_so_far])
+            .build()?,
+    );
+    let region = melior::ir::Region::new();
+    region.append_block(each);
+
+    let acc_ty: Type = MemRefType::new(i1_ty, &[], None, None).into();
+    let acc: melior::ir::Value = block
+        .append_operation(
+            OperationBuilder::new("memref.alloc", loc)
+                .add_attributes(&[(
+                    Identifier::new(ctx, "operandSegmentSizes"),
+                    DenseI32ArrayAttribute::new(ctx, &[0, 0]).into(),
+                )])
+                .add_results(&[acc_ty])
+                .build()?,
+        )
+        .result(0)?
+        .into();
+    let yes: melior::ir::Value = block
+        .append_operation(
+            OperationBuilder::new("arith.constant", loc)
+                .add_results(&[i1_ty])
+                .add_attributes(&[(
+                    Identifier::new(ctx, "value"),
+                    IntegerAttribute::new(i1_ty, 1).into(),
+                )])
+                .build()?,
+        )
+        .result(0)?
+        .into();
+    block.append_operation(
+        OperationBuilder::new("memref.store", loc)
+            .add_operands(&[yes, acc])
+            .build()?,
+    );
+    let dims = (0..rank)
+        .map(|d| format!("d{d}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let map = |results: &str| -> Result<Attribute<'c>, LowerError> {
+        Attribute::parse(ctx, &format!("affine_map<({dims}) -> ({results})>"))
+            .ok_or_else(|| LowerError::from(format!("an affine map of rank {rank} did not parse")))
+    };
+    let (whole, one) = (map(&dims)?, map("")?);
+    let reduction = Attribute::parse(ctx, "#linalg.iterator_type<reduction>")
+        .ok_or_else(|| LowerError::from("the iterator type did not parse".to_string()))?;
+    block.append_operation(
+        OperationBuilder::new("linalg.generic", loc)
+            .add_operands(&[a, b, acc])
+            .add_attributes(&[
+                (
+                    Identifier::new(ctx, "operandSegmentSizes"),
+                    DenseI32ArrayAttribute::new(ctx, &[2, 1]).into(),
+                ),
+                (
+                    Identifier::new(ctx, "indexing_maps"),
+                    ArrayAttribute::new(ctx, &[whole, whole, one]).into(),
+                ),
+                (
+                    Identifier::new(ctx, "iterator_types"),
+                    ArrayAttribute::new(ctx, &vec![reduction; rank]).into(),
+                ),
+            ])
+            .add_regions([region])
+            .build()?,
+    );
+    let all = block
+        .append_operation(
+            OperationBuilder::new("memref.load", loc)
+                .add_operands(&[acc])
+                .add_results(&[i1_ty])
+                .build()?,
+        )
+        .result(0)?
+        .into();
+    block.append_operation(
+        OperationBuilder::new("memref.dealloc", loc)
+            .add_operands(&[acc])
+            .build()?,
+    );
+    assert_with(gen, block, all, failure)
 }
 
 /// The value of an integer constant of type `ty`, from its decimal text. MLIR reads the text at
