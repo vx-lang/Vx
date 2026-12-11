@@ -59,7 +59,7 @@ The lookahead split solved 7 files, with a PAR-2 score of 87.3 s. The split by c
 - Most of the 20 files end in neither program within 60 s. On them, these runs show nothing.
 - The lookahead split was chosen on these 20 files, and not on other files.
 - These runs do not time CaDiCaL, Kissat, or a cube and conquer solver of another project. On 2026-11-29, [2026-11-29-m4](../2026-11-29-m4/README.md) timed CaDiCaL and Kissat on one core on these files, with an older Vx build. CaDiCaL solved 12 files and Kissat 11.
-- The cube solver writes no proof.
+- The runs wrote no proof. The cube solver of these runs could not write one.
 
 ## Files
 

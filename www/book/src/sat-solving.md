@@ -245,7 +245,14 @@ It prints `unsat: 8 cubes`.
 The tasks read the clauses that `add_clause` kept, so call `keep_input_clauses` before the first
 `add_clause`. When a cube has a solution, when each cube has none, or when the task of the whole
 problem has the answer, the other tasks stop. So the solution can depend on the order in which the
-tasks run, but the answer does not. `CubeSolver` writes no proof.
+tasks run, but the answer does not.
+
+After `enable_proof`, an `Unsat` answer of `CubeSolver` has an LRAT proof. Read it with
+`proof_len`, `proof_clause`, `proof_hints` and `write_lrat_step`, as for a `Solver`. The proof of
+each cube becomes a proof of the clause that negates the cube. Then one step for each node of the
+tree joins the clauses of its two children, up to the empty clause at the root. When the task of
+the whole problem has the answer, the proof is the proof of that task.
+`set_whole_problem_task(false)` turns that task off.
 
 ## Reading DIMACS files
 

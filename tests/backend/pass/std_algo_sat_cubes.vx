@@ -29,6 +29,11 @@
 // - contradiction: x1 and not x1. Unit propagation finds a false clause before any split, so the
 //   only cube is the empty one. The solver keeps the clause after the contradiction too.
 // - reset: a solver gets the clauses that another one kept after its `reset`, and no earlier ones.
+// - proofs: with `enable_proof`, each `Unsat` answer has an LRAT proof that the checker of this
+//   file accepts. The checker shares no code with the solver. Of 200 random formulas, 155 have no
+//   solution. On 77 of them, the task of the whole problem is off, so each proof joins the proofs
+//   of the cubes, on 4 tasks. On the other 78, the proof is the proof of the task of the whole
+//   problem, on 1 task. 5 pigeons in 4 holes, and x1 and not x1, get joined proofs too.
 //
 // EXPECT: star: cubes=2 first=1 last=-1;
 // EXPECT: cover: formulas=100 covered_once=100 at_most_8=100;
@@ -39,6 +44,7 @@
 // EXPECT: long_pigeons: unsat cubes=4 unsat_or_stopped=4 many_steps=true;
 // EXPECT: contradiction: unsat cubes=1 kept=3;
 // EXPECT: reset: sat clauses=1;
+// EXPECT: proofs: joined=77 joined_valid=77 whole=78 whole_valid=78 pigeons=true contradiction=true;
 import std::algo::sat;
 import std::algo::sat_cubes;
 import std::vec;
@@ -201,6 +207,128 @@ fn pigeons(n : i32) -> Formula {
     }
   }
   return f;
+}
+
+// Whether `value` makes literal `x` true (1), false (-1) or neither (0). `value` has one entry
+// for each variable, from 1.
+fn literal_value(value : &Vec<i8>, x : i32) -> i8 {
+  if x > 0 {
+    return value.get(x);
+  }
+  return -value.get(-x);
+}
+
+// Makes literal `x` true, and remembers its variable in `touched`.
+fn assign(value : &mut Vec<i8>, x : i32, touched : &mut Vec<i32>) -> void {
+  if x > 0 {
+    value.set(x, 1i8);
+    touched.push(x);
+  } else {
+    value.set(-x, -1i8);
+    touched.push(-x);
+  }
+}
+
+// Whether a proof step with the literals `lits` and the id `id` follows from the clauses `known`
+// by unit propagation. The check makes each literal of the step false. Then each hint must force
+// one literal, until a hint has only false literals. Each hint must be older than the step.
+fn step_holds(known : &Vec<Vec<i32>>, lits : &Vec<i32>, hints : &Vec<i32>, value : &mut Vec<i8>, id : i32) -> bool {
+  let mut touched = Vec<i32>::new();
+  let mut holds = false;
+  for i in 0..lits.len() {
+    let x = lits.get(i);
+    if literal_value(value, x) == 1i8 {
+      // The step has a literal and its negation, so it always holds.
+      holds = true;
+    } else {
+      assign(value, -x, &mut touched);
+    }
+  }
+  let mut i = 0;
+  while !holds && i < hints.len() {
+    let h = hints.get(i);
+    i += 1;
+    if h < 1 || h >= id {
+      break;
+    }
+    let mut open = 0;
+    let mut unit = 0;
+    let mut satisfied = false;
+    for k in 0..known[h - 1].len() {
+      let x = known[h - 1].get(k);
+      let v = literal_value(value, x);
+      if v == 1i8 {
+        satisfied = true;
+      }
+      if v == 0i8 && x != unit {
+        open += 1;
+        unit = x;
+      }
+    }
+    if satisfied || open > 1 {
+      break;
+    }
+    if open == 0 {
+      holds = true;
+    } else {
+      assign(value, unit, &mut touched);
+    }
+  }
+  for k in 0..touched.len() {
+    value.set(touched.get(k), 0i8);
+  }
+  return holds;
+}
+
+// Whether the proof of `cs` shows that the clauses of `f`, of variables 1 to `n`, have no
+// solution: each step follows from older clauses, and the last step is the empty clause.
+fn proof_is_valid(f : &Formula, n : i32, cs : &CubeSolver) -> bool {
+  let m = cs.num_input_clauses();
+  let steps = cs.proof_len();
+  if m != f.clauses.len() || steps == 0 {
+    return false;
+  }
+  if cs.proof_clause(steps - 1).len() != 0 {
+    return false;
+  }
+  let mut known = Vec<Vec<i32>>::new();
+  for i in 0..m {
+    let mut c = Vec<i32>::new();
+    for k in 0..f.clauses[i].len() {
+      c.push(f.clauses[i].get(k));
+    }
+    known.push(c);
+  }
+  let mut value = Vec<i8>::new();
+  for _v in 0..(n + 1) {
+    value.push(0i8);
+  }
+  for k in 0..steps {
+    let lits = cs.proof_clause(k);
+    let hints = cs.proof_hints(k);
+    if !step_holds(&known, &lits, &hints, &mut value, m + k + 1) {
+      return false;
+    }
+    known.push(lits);
+  }
+  return true;
+}
+
+// Solves `f`, of variables 1 to `n`, with a proof, and gives whether the answer is `Unsat` with
+// a valid proof.
+fn unsat_with_valid_proof(f : &Formula, n : i32, depth : i32, task_count : i64, whole : bool) -> bool {
+  let mut t = f.solver();
+  let mut cs = CubeSolver::new();
+  cs.enable_proof();
+  cs.set_whole_problem_task(whole);
+  match cs.solve(&mut t, depth, task_count) {
+    Answer::Unsat => {
+      return proof_is_valid(f, n, &cs);
+    },
+    _ => {
+      return false;
+    }
+  }
 }
 
 fn main() -> i32 {
@@ -366,5 +494,37 @@ fn main() -> i32 {
     }
   }
   println!(" clauses={};", copy.num_input_clauses());
+
+  let mut joined = 0;
+  let mut joined_valid = 0;
+  let mut whole = 0;
+  let mut whole_valid = 0;
+  for k in 0..200 {
+    let f = random_formula(&mut state, 50 + k % 20);
+    let mut expected = false;
+    for mask in 0..1024 {
+      if f.holds_for(mask) {
+        expected = true;
+      }
+    }
+    if !expected {
+      if k % 2 == 0 {
+        joined += 1;
+        if unsat_with_valid_proof(&f, 10, 3, 4i64, false) {
+          joined_valid += 1;
+        }
+      } else {
+        whole += 1;
+        if unsat_with_valid_proof(&f, 10, 3, 1i64, true) {
+          whole_valid += 1;
+        }
+      }
+    }
+  }
+  let mut contradiction = Formula::new();
+  contradiction.add(clause1(1));
+  contradiction.add(clause1(-1));
+  contradiction.add(clause2(1, 2));
+  println!("proofs: joined={} joined_valid={} whole={} whole_valid={} pigeons={} contradiction={};", joined, joined_valid, whole, whole_valid, unsat_with_valid_proof(&pigeons(4), 20, 3, 4i64, false), unsat_with_valid_proof(&contradiction, 2, 3, 2i64, false));
   return 0;
 }

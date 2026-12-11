@@ -27,7 +27,8 @@ simplification of the clauses before the search.
 
 When `VX_SAT_CUBES` holds a number d above 0, `solve.vx` splits the formula into at most 2^d cubes
 and solves them on `VX_SAT_TASKS` tasks, one for each CPU by default. It uses `CubeSolver` of
-`std::algo::sat_cubes`, and writes no proof then.
+`std::algo::sat_cubes`. After `unsat`, it writes the proof that `CubeSolver` gives. When
+`VX_SAT_WHOLE` is 0, no task solves the whole problem, so the proof joins the proofs of the cubes.
 [results/2026-12-10-m4-cubes](results/2026-12-10-m4-cubes/README.md) times it against one solver.
 
 ## Run it
