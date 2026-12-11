@@ -901,6 +901,34 @@ impl<'a> TypeChecker<'a> {
                     return lhs_ty;
                 }
 
+                // A number of the element type, on either side of an operator on a tensor of any
+                // rank, applies to each element: `m * 2`. A number with no written type takes the
+                // element type: `m * 0.5` on a tensor of `f64`.
+                if *op != BinaryOp::MatMul {
+                    if let Some(e) = Self::shaped_element(&lhs_ty).filter(|_| rhs_untyped_lit) {
+                        crate::hir::expr::clear_literal_type(rhs);
+                        rhs_ty = self.check_expr_expecting(rhs, Some(Type::Scalar(e)), consume);
+                    } else if let Some(e) =
+                        Self::shaped_element(&rhs_ty).filter(|_| lhs_untyped_lit)
+                    {
+                        crate::hir::expr::clear_literal_type(lhs);
+                        lhs_ty = self.check_expr_expecting(lhs, Some(Type::Scalar(e)), consume);
+                    }
+                    let tensor = if Self::number_beside_tensor(&lhs_ty, &rhs_ty) {
+                        Some(&lhs_ty)
+                    } else if Self::number_beside_tensor(&rhs_ty, &lhs_ty) {
+                        Some(&rhs_ty)
+                    } else {
+                        None
+                    };
+                    if let Some(tensor) = tensor {
+                        if let Some((e, _, _)) = Self::as_tensor_operand(tensor) {
+                            *operand_ty = Some(e.clone());
+                        }
+                        return Self::owned_tensor_result(tensor);
+                    }
+                }
+
                 // An `Unknown` side already has its error, a use of a moved value say.
                 if !self.is_assignable(&lhs_ty, &rhs_ty)
                     && lhs_ty != Type::Unknown
@@ -928,6 +956,23 @@ impl<'a> TypeChecker<'a> {
             }
             _ => panic!("Expected IndexAccess, got {:?}", expr),
         }
+    }
+
+    /// The element type of a shaped tensor, which may be borrowed. `None` for any other type.
+    pub(crate) fn shaped_element(ty: &Type) -> Option<ElementType> {
+        match Self::as_tensor_operand(ty) {
+            Some((e, dims, _)) if !dims.is_empty() => Some(e.clone()),
+            _ => None,
+        }
+    }
+
+    /// Whether `tensor` is a shaped tensor, which may be borrowed, and `number` is one number of its
+    /// element type.
+    pub(crate) fn number_beside_tensor(tensor: &Type, number: &Type) -> bool {
+        matches!(
+            (Self::as_tensor_operand(tensor), number),
+            (Some((e, dims, _)), Type::Scalar(n)) if !dims.is_empty() && e == n
+        )
     }
 
     /// The type of the result of an elementwise operation whose operand has type `operand`. The
