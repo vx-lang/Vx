@@ -19,7 +19,7 @@ the test suite has one, a program that triggers it.
 - [Warnings](#warnings) — `W1001`–`W1039` (30 codes)
 - [Parser Errors](#parser-errors) — `E1001`–`E1014` (14 codes)
 - [Name Resolution Errors](#name-resolution-errors) — `E2001`–`E2007` (7 codes)
-- [Type Errors](#type-errors) — `E3001`–`E3075` (73 codes)
+- [Type Errors](#type-errors) — `E3001`–`E3076` (74 codes)
 - [Borrow/Ownership Errors](#borrowownership-errors) — `E4001`–`E4017` (17 codes)
 - [Safety Errors](#safety-errors) — `E5001`–`E5005` (5 codes)
 - [Topology/Hardware Errors](#topologyhardware-errors) — `E6001`–`E6046` (46 codes)
@@ -177,6 +177,7 @@ Raised by the type checker. Vx performs no implicit numeric conversion, so many 
 | [`E3073`](/errors/E3073/) | A C function with a struct parameter or result, used as a value, as in `let f = c_function;`. C passes a struct in other registers than Vx does, and the type of the value does not say which of the two the function is. So a call through the value would pass the struct the wrong way. Call the C function by its name. |
 | [`E3074`](/errors/E3074/) | A call of `String::from_literal` whose argument is not a string literal. The argument can also be a `let` without `mut` whose value is a string literal. The call needs no `unsafe` because the compiler makes each literal, so it knows that the bytes are a C string. It does not know that for another pointer. For such a pointer, call `String::from_c_str` in `unsafe` code. |
 | [`E3075`](/errors/E3075/) | A C function, declared in an `extern` block, that takes or returns an `i256` or a `u256`. C passes a 256-bit `_BitInt` in memory, but this compiler passes a 256-bit integer in registers, so C would read a wrong value. Pass a pointer to the value. |
+| [`E3076`](/errors/E3076/) | A struct or an enum that holds itself by value, such as `struct Node { next: Node }` or `struct Node { next: Option<Node> }`. A value of it would hold another value of it, without end, so its size is infinite. The chain can go through other structs, enum variants and generic types. Hold the value through a pointer, for example `Box<Node>`. |
 
 ## Borrow/Ownership Errors
 
@@ -304,4 +305,4 @@ Raised when a `requires`, `ensures` or `invariant` clause cannot be discharged, 
 
 ______________________________________________________________________
 
-213 diagnostics.
+212 diagnostics.

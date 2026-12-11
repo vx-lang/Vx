@@ -1,0 +1,24 @@
+//===- a_plain_struct_that_holds_itself_fails_both_compiles.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A struct that holds itself in a plain field has no finite size. A normal compile refuses it
+// in the declaration check. A parallel compile (`-j`) refuses it when it builds the type
+// layouts, which runs first there. Both say the same words.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s --check-prefix=ONE
+// RUN: not vxc -j 2 %s 2>&1 | FileCheck %s --check-prefix=PAR
+// ONE: Error[E3076] at {{.*}}a_plain_struct_that_holds_itself_fails_both_compiles.vx:{{[0-9]+}}:8: `Node` holds itself by value, so its size is infinite: field `next` of `Node` holds `Node`. Hold the value through a pointer, for example `Box<Node>`
+// PAR: `Node` holds itself by value, so its size is infinite. Hold the value through a pointer, for example `Box<Node>`
+
+struct Node {
+  value: i32,
+  next: Node
+}
+
+fn main() -> i32 {
+  return 0;
+}

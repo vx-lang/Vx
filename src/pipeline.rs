@@ -2293,7 +2293,7 @@ mod gid_stream_tests {
         let m = parse_and_resolve("crate::m", "struct List { next: List }");
         match build_frozen_registry(std::slice::from_ref(&m)) {
             Err(PipelineError::Semantic(msg)) => {
-                assert!(msg.contains("Infinite-sized recursive layout"), "{msg}")
+                assert!(msg.contains("holds itself by value"), "{msg}")
             }
             other => panic!("expected a Semantic cycle error, got {other:?}"),
         }
@@ -2806,7 +2806,7 @@ mod gid_stream_tests {
         name_resolution_phase(&mut modules, Schedule::Parallel);
         match build_frozen_registry(&modules) {
             Err(PipelineError::Semantic(msg)) => {
-                assert!(msg.contains("Infinite-sized recursive layout"), "{msg}")
+                assert!(msg.contains("holds itself by value"), "{msg}")
             }
             other => panic!("expected a cross-module cycle error, got {other:?}"),
         }
@@ -2931,7 +2931,7 @@ fn main() -> i32 { return 0; }
         name_resolution_phase(&mut modules, Schedule::Parallel);
         match build_frozen_registry(&modules) {
             Err(PipelineError::Semantic(msg)) => {
-                assert!(msg.contains("Infinite-sized recursive layout"), "{msg}")
+                assert!(msg.contains("holds itself by value"), "{msg}")
             }
             other => panic!("expected an enum cycle error, got {other:?}"),
         }
