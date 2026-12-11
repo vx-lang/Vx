@@ -84,15 +84,27 @@ So the language documentation describes each operator once, for scalars, and add
 | Two tensors, static extents | The same element type and the same extents. A difference is a compile error. |
 | Two tensors, `?` extents | The program checks the extents when it runs, and stops when they differ (#4893). |
 | A tensor and a scalar | The scalar applies to each element, on either side. Any rank and any element type. |
-| A vector and a scalar | Refused. Write `splat(x)`. See open question 1. |
+| A vector and a scalar | The scalar applies to each lane, on either side. |
 | A tensor and a vector | Refused. |
-| Two tensors of different shapes | Refused. Write an explicit broadcast. See open question 2. |
+| Two tensors of different shapes | Refused. Broadcast one of them explicitly. |
 
 The element types of the two operands must be the same. A number literal takes its type from
 the other operand, as it does today. `as` converts an element type, and it works on each element.
 
 `t op= x` means `t = t op x`, and it writes the result into `t`. So `t += 2.0` is valid when
 `t + 2.0` is.
+
+To combine tensors of different shapes, a program broadcasts one of them explicitly.
+`b.broadcast::<[3, 4]>()` gives a view of `b` with the extents `[3, 4]`. The rules follow NumPy:
+
+- the extents line up from the right, and a missing leading extent counts as 1.
+- each extent of `b` is 1 or the same as the target extent.
+- an extent of 1 repeats with a stride of 0, so the view copies nothing.
+
+The checker checks static extents. The program checks `?` extents when it runs. Then
+`a + b.broadcast::<[3, 4]>()` adds two operands of the same shape. Vx never broadcasts
+implicitly: an implicit broadcast hides a shape error, and it can make a large result from small
+operands.
 
 A comparison of two tensors gives a tensor of `bool` with the same extents, as a comparison of
 two vectors gives a vector of `bool`. `(a == b).all()` tells whether two tensors are equal. An
@@ -131,7 +143,7 @@ impl f32 {
 The attribute allows the call `v.exp()` on a `<N x f32>` and `t.exp()` on a `Tensor<f32, S>`. The
 result has the shape of the receiver and the element type of the method's result. Other
 parameters follow the operand rules of section 2: `t.max(u)` takes a tensor of the same shape or
-a scalar, and `v.max(w)` takes a vector.
+a scalar, and `v.max(w)` takes a vector of the same type or a scalar.
 
 The checker accepts `#[elementwise]` on a method when:
 
@@ -191,34 +203,45 @@ the rules that keep the checker parallel. The proposal keeps them:
   `t.exp()` exists does not depend on the body of `exp`. The checker checks that body against
   the attribute, as it checks any body against its signature.
 - **No implicit conversions.** Element types must match, and `as` converts them. A scalar
-  operand of a tensor operator is an operand rule. The scalar does not become a tensor value.
+  operand of a vector or tensor operator is an operand rule. The scalar does not become a vector
+  or tensor value. `docs/lang/types.md` says that vectors have no such operand, and it changes
+  with the implementation.
+
+## Decisions
+
+These were open questions in the first draft. The maintainer decided them on 2026-12-10.
+
+1. **A vector takes a scalar operand**, as a tensor does: `v * 2.0` is valid. One rule for both
+   kinds is simpler to teach. Rust's portable SIMD needs `splat`, and Vx does not follow it here
+   (#5033).
+1. **Broadcasting is explicit.** Section 2 gives the rules (#5034). #992 proposed an implicit
+   broadcast, as NumPy has.
 
 ## Open questions
 
-1. **A scalar operand for a vector.** Tensors accept `t * 2.0`, and vectors need
-   `v * splat(2.0)`. Rust's portable SIMD also needs the splat, and `docs/lang/types.md` states
-   the rule. One rule for both kinds is simpler to teach. The proposal keeps the splat for now.
-1. **Broadcasting two tensors of different shapes.** NumPy broadcasts `[3, 1] + [1, 4]`
-   to `[3, 4]`. #992 proposes it as a `linalg.generic`. An implicit broadcast hides a shape
-   error and a large result. The proposal asks for an explicit view instead, for example
-   `b.broadcast::<[3, 4]>()`, with no copy.
 1. **Mixed float types.** A rank 1 tensor of `f16` times an `f32` scalar gives `f32` today.
-   This is an implicit conversion. The proposal keeps it until the f16 kernels (#327) no longer
-   need it. After that, it requires `as`.
+   This is an implicit conversion. In the Vx repository, only the tests of this rule use it.
+   The library, the benchmarks and qwen-vx do not. The recommendation is to remove it and write
+   `as`. Then the code generators must put an `as` operand inside the loop of the operation, so
+   that the conversion makes no copy of the tensor.
 1. **fp8 and fp4 tensors.** A scalar of these types needs a written result type, and the
-   arithmetic happens in f32. The same rule can apply to each element. The checker refuses a
-   tensor of these types today.
+   arithmetic happens in f32. The same rule could apply to each element of a tensor. Nothing
+   uses such arithmetic today: qwen-vx keeps fp8 weights as raw words, and its GPU kernels decode
+   them. The recommendation is to keep the refusal. `as` converts these tensors to `f32` or
+   `bf16` (#4982), and `@` with a written result type is #1876.
 
 ## Plan
 
 Issue #4992 lists the issue of each step.
 
-1. Fix the bugs that the survey for this note found: tensor comparisons, `@` on scalars, `%` on rank-0
-   tensors, NaN in vector `min` and `max`, and integer division on tensors.
+1. Fix the bugs that the survey for this note found: tensor comparisons, `@` on scalars, `%` on
+   rank-0 tensors, NaN in vector `min` and `max`, and integer division on tensors.
 1. One table of operations for both code generators.
-1. Complete the operators on vectors: `/` and `%` with their checks, `as`, and `usize` lanes.
+1. Complete the operators on vectors: `/` and `%` with their checks, `as`, `usize` lanes, and
+   scalar operands.
 1. Complete the operators on tensors: integer elements in the flat code generator, `%`, the
-   bitwise operators, the shifts, `!`, comparisons, `as`, and scalar operands of any rank.
+   bitwise operators, the shifts, `!`, comparisons, `as`, scalar operands of any rank, and the
+   explicit broadcast.
 1. `#[elementwise]`: the checker, the code generation, and the methods of `core::num`.
 1. Reductions of every rank (#924, #949), and the run-time check of `?` extents (#4893).
 1. A chapter on vectors and tensor arithmetic in the book (#481).
