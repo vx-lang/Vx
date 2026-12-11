@@ -1,0 +1,50 @@
+//===- i128_loop_index_times_a_number_in_a_subgroup_loop.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Inside a `subgroups` loop, the kernel multiplies the index `k` of an inner loop by 3. That
+// loop ends at an `i128` parameter. The compiler checks that the passes of the `subgroups`
+// loop write different elements. In that check, the bounds of `k * 3` did not fit an `i128`,
+// so a debug vxc stopped with an overflow. The test checks that vxc compiles the program and
+// that the result is 3.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}3{{$}}
+
+Memory CPU_DRAM {}
+Memory DEV {
+  within: Memory::CPU_DRAM, capacity: 1 GiB, bandwidth: 100 GB/s, managed: cached, scope: device
+}
+Topology Device {
+  arch: spirv64,
+  levels: [blocks(max_lanes: 1024, memory: cta), subgroups(lanes: 32), lanes(memory: thread)],
+  memory: Memory::DEV,
+  visible: [Memory::DEV],
+  transfer Memory::CPU_DRAM -> Memory::DEV : 10 GB/s,
+  transfer Memory::DEV -> Memory::CPU_DRAM : 10 GB/s
+}
+
+fn scale(out : &mut Tensor<f32, [16], Memory::DEV>, m : i128) -> void {
+  spawn on(Topology::Device) {
+    for b in 0..4 across blocks {
+      for s in 0..4 across subgroups {
+        for k in 0..m {
+          let wide = k * 3;
+          out[b * 4 + s] = wide as f32;
+        }
+      }
+    }
+  }
+  return;
+}
+
+fn main() -> i32 {
+  let mut out = transfer(Tensor<f32, [16]>::fill(0.0), Memory::DEV);
+  scale(&mut out, 2);
+  let h = transfer(out, Memory::CPU_DRAM);
+  println!("{}", h[15]);
+  return 0;
+}
