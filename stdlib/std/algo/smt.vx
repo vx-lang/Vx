@@ -203,7 +203,8 @@ const SCOPE : i32 = 6;
 /// Reads SMT-LIB commands and answers them, as `z3 -in` does. It knows the commands
 /// `declare-const`, `declare-fun` with no parameters, `define-fun` with no parameters,
 /// `assert`, `push`, `pop`, `check-sat`, `get-value` of names, `get-proof`, `set-logic`,
-/// `set-option`, `set-info`, `echo` and `exit`. The terms are those of QF_BV, without division
+/// `set-option`, `set-info`, `echo` and `exit`. `(get-info :steps)` gives the steps of the last
+/// `check-sat` as `(:steps n)`: the steps that the step limit `:rlimit` counts. The terms are those of QF_BV, without division
 /// and remainder.
 struct Session {
   // The text of the commands, the next byte to read, and its line.
@@ -240,6 +241,10 @@ struct Session {
   scopes : Vec<i32>,
   produce_proofs : bool,
   step_limit : i64,
+  // The steps of the last `check-sat`, as the step limit counts them: the conflicts and the
+  // propagations of the SAT solver, the pivots, branches and cuts of the simplex, and the product
+  // lemmas.
+  last_steps : i64,
   exited : bool,
   // The clauses of the last `check-sat`: the SAT solver, the AND and XOR gates by their inputs,
   // and the bits of each term that the bit-blaster met. `memo` gives where the bits of a term
@@ -542,6 +547,7 @@ impl Session {
       scopes : Vec<i32>::new(),
       produce_proofs : false,
       step_limit : -1i64,
+      last_steps : 0i64,
       exited : false,
       sat : Solver::new(),
       ands : GateTable::new(),
@@ -2053,6 +2059,20 @@ impl Session {
         }
       }
       self.write_values(&terms, out);
+    } else if self.is("get-info") {
+      if !self.atom() {
+        return;
+      }
+      if !self.is(":steps") {
+        self.fail_at_atom("get-info supports :steps only, not");
+        return;
+      }
+      if !self.close() {
+        return;
+      }
+      put(out, "(:steps ");
+      put_string(out, &BigInt::from_i64(self.last_steps).to_string());
+      put(out, ")\n");
     } else if self.is("get-proof") {
       if !self.close() {
         return;
@@ -2253,20 +2273,22 @@ impl Session {
   // when the simplex finds values that give each product its value, when the SAT solver answers
   // `Unsat`, or when the two together reach the step limit.
   fn solve_clauses(self : &mut Session) -> Answer {
+    self.last_steps = 0i64;
     if self.atom_var.len() == 0 {
-      return self.sat.solve();
+      let answer = self.sat.solve();
+      self.last_steps = self.sat.num_conflicts() + self.sat.num_propagations();
+      return answer;
     }
-    let mut used : i64 = 0i64;
     self.sat.start_search();
     loop {
-      let sat_steps = self.steps_left(used);
+      let sat_steps = self.steps_left(self.last_steps);
       if sat_steps == 0i64 {
         return Answer::Unknown;
       }
       self.sat.set_step_limit(sat_steps);
       let before = self.sat.num_conflicts() + self.sat.num_propagations();
       let stop = self.sat.search();
-      used += self.sat.num_conflicts() + self.sat.num_propagations() - before;
+      self.last_steps += self.sat.num_conflicts() + self.sat.num_propagations() - before;
       let full = match stop {
         Stop::Full => {
           true
@@ -2281,7 +2303,7 @@ impl Session {
           return Answer::Unknown;
         }
       };
-      let lia_steps = self.steps_left(used);
+      let lia_steps = self.steps_left(self.last_steps);
       if lia_steps == 0i64 {
         return Answer::Unknown;
       }
@@ -2291,7 +2313,7 @@ impl Session {
       self.lia.set_step_limit(lia_steps);
       let lia_before = self.lia_steps();
       let found = self.lia.check();
-      used += self.lia_steps() - lia_before;
+      self.last_steps += self.lia_steps() - lia_before;
       match found {
         Answer::Sat => {
           if full {
@@ -2301,7 +2323,7 @@ impl Session {
               self.lia_model_ok = true;
               return Answer::Sat;
             }
-            used += i64::from(added);
+            self.last_steps += i64::from(added);
           } else {
             self.add_implied_atoms();
           }

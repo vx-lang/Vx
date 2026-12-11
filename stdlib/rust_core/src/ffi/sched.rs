@@ -266,10 +266,19 @@ impl Scheduler {
     fn push(&self, fiber: FiberRef) {
         let was_queued = unsafe { (*fiber.0).queued.swap(true, Ordering::SeqCst) };
         assert!(!was_queued, "a fiber went on the ready queue a second time");
-        self.ready.lock().unwrap().push_back(fiber);
-        self.has_ready.notify_one();
-        // The thread that runs the tasks of a seed can wait on any word.
-        if self.random.is_some() {
+        let mut ready = self.ready.lock().unwrap();
+        ready.push_back(fiber);
+        // A worker counts itself in `idle` under this lock before it waits. So with a count of
+        // 0, no worker waits, and the next worker that looks finds the fiber.
+        let idle = self.idle.load(Ordering::SeqCst) > 0;
+        drop(ready);
+        if idle {
+            self.has_ready.notify_one();
+        }
+        // The thread that runs the tasks of a seed can wait on any word, so a push from another
+        // thread wakes each bucket. A push from that thread itself finds it awake.
+        let from_home = HERE.with(|h| h.get().is_some_and(|s| std::ptr::eq(s, self)));
+        if self.random.is_some() && !from_home {
             crate::ffi::wait::wake_every_sleeper();
         }
     }

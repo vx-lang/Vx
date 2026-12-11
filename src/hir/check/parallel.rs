@@ -1242,8 +1242,8 @@ fn fold_in_type(e: &Expr, ty: &ElementType) -> Option<i128> {
                 BinaryOp::BitAnd => l & r,
                 BinaryOp::BitOr => l | r,
                 BinaryOp::BitXor => l ^ r,
-                // A shift counted in the operand's width or more is undefined, so it is left
-                // unfolded rather than folded to something invented.
+                // The program takes an amount modulo the width. This fold leaves an amount
+                // outside the width unknown, which is safe for a bound.
                 BinaryOp::Shl => {
                     let s = u32::try_from(r).ok()?;
                     if s >= ty.int_bits()? {

@@ -48,6 +48,8 @@ use crate::report::{ResidentSet, SpawnRegionTraffic, StagingRoute};
 ///   "routes": [                         // the accept side: what an admitted program costs
 ///     {
 ///       "path": ["CPU_DRAM", "HBM3e"],
+///       "source_device": "Gpu[0]",      // only when the source is one device of a `count:` topology
+///       "target_device": "Gpu[1]",      // only when the target is one device of a `count:` topology
 ///       "edges": [{"from": "CPU_DRAM", "to": "HBM3e", "cost": 300}],
 ///       "total_cost": 300,              // ROUTE-SELECTION weight, not a prediction: it is
 ///                                       // unitless, size-independent, and 1 for an edge that
@@ -269,12 +271,22 @@ fn route_json(r: &StagingRoute) -> String {
         Some(why) => format!("\"{}\"", esc(why)),
         None => "null".to_string(),
     };
+    let source_device = match &r.source_device {
+        Some(d) => format!(", \"source_device\": \"{}\"", esc(d)),
+        None => String::new(),
+    };
+    let target_device = match &r.target_device {
+        Some(d) => format!(", \"target_device\": \"{}\"", esc(d)),
+        None => String::new(),
+    };
     format!(
-        "{{\"path\": [{}], \"edges\": [{}], \"total_cost\": {}, \"bytes\": {}, \
+        "{{\"path\": [{}]{}{}, \"edges\": [{}], \"total_cost\": {}, \"bytes\": {}, \
          \"derived_cost\": {}, \"derived_unit\": {}, \"cost_source\": {}, \
          \"composition\": {}, \"traffic\": {}, \"traffic_source\": {}, \
          \"traffic_exact\": {}, \"traffic_absent_reason\": {}}}",
         path,
+        source_device,
+        target_device,
         edges,
         r.total_cost,
         opt_num(r.bytes),
@@ -526,6 +538,8 @@ mod tests {
                 MemorySpace::Custom("HBM3e".into()),
                 MemorySpace::Custom("SMEM".into()),
             ],
+            source_device: None,
+            target_device: None,
             edge_costs: vec![Some(300), Some(40)],
             total_cost: 340,
             bytes: Some(16384),
@@ -602,5 +616,59 @@ mod tests {
         assert!(out.contains("\"diagnostics\": []"), "{out}");
         assert!(out.contains("\"routes\": []"), "{out}");
         assert!(out.contains("\"verdict\": \"admitted\""), "{out}");
+    }
+
+    /// A route names a device only when that end is a device of a `count:` topology.
+    #[test]
+    fn route_json_names_source_and_target_devices_when_present() {
+        use crate::syntax::MemorySpace;
+        let plain = StagingRoute {
+            path: vec![MemorySpace::CPUDRAM, MemorySpace::GpuHbm],
+            source_device: None,
+            target_device: None,
+            edge_costs: vec![None],
+            total_cost: 1,
+            bytes: Some(1024),
+            cost_source: None,
+            derived_cost: None,
+            derived_unit: None,
+            composition: None,
+            traffic: None,
+            traffic_absent_reason: None,
+        };
+        let out_plain = render(&DiagnosticsVec::default(), &[plain], &[], &[], "p.vx", None);
+        assert!(!out_plain.contains("source_device"), "{out_plain}");
+        assert!(!out_plain.contains("target_device"), "{out_plain}");
+
+        let with_devices = StagingRoute {
+            path: vec![MemorySpace::GpuHbm, MemorySpace::CPUDRAM],
+            source_device: Some("Gpu[0]".to_string()),
+            target_device: Some("Gpu[1]".to_string()),
+            edge_costs: vec![None],
+            total_cost: 1,
+            bytes: Some(1024),
+            cost_source: None,
+            derived_cost: None,
+            derived_unit: None,
+            composition: None,
+            traffic: None,
+            traffic_absent_reason: None,
+        };
+        let out_dev = render(
+            &DiagnosticsVec::default(),
+            &[with_devices],
+            &[],
+            &[],
+            "p.vx",
+            None,
+        );
+        assert!(
+            out_dev.contains("\"source_device\": \"Gpu[0]\""),
+            "{out_dev}"
+        );
+        assert!(
+            out_dev.contains("\"target_device\": \"Gpu[1]\""),
+            "{out_dev}"
+        );
     }
 }
