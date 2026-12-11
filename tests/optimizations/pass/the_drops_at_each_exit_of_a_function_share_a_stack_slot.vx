@@ -13,12 +13,15 @@
 //
 // The IR checks: at each exit, the lifetime of the slot starts before the `Conn` goes into it,
 // and ends after the call of `drop`. The ASM checks: the drops of each function get the same
-// address. The OUT checks: each drop runs once, with each code generator.
+// address. The LEGACY checks: the AST code generator gives each borrow of the `Conn` a slot of its
+// own, for `wait_limit_nanos` and for `drop`, and each slot lives for its statement. The OUT
+// checks: each drop runs once, with each code generator.
 //
 // REQUIRES: x86_64
 // Only because the ASM checks name the registers of x86_64.
 //
 // RUN: vxc %s --action emit-llvm 2>&1 | FileCheck %s --check-prefix=IR # flat-codegen
+// RUN: vxc %s --legacy-codegen --action emit-llvm 2>&1 | FileCheck %s --check-prefix=LEGACY
 // RUN: vxc %s --action emit-obj -o %t.o
 // macOS adds `_` to each symbol name.
 // RUN: llvm-objdump -d --no-show-raw-insn --disassemble-symbols=exits,_exits %t.o | FileCheck %s --check-prefix=ASM
@@ -44,6 +47,17 @@
 // IR: llvm.call @Conn$drop(%[[C]])
 // IR: llvm.intr.lifetime.end %[[C]] : !llvm.ptr
 // IR: {{^  \}$}}
+//
+// LEGACY-LABEL: llvm.func hidden @exits(
+// LEGACY: llvm.intr.lifetime.start %[[W:[0-9]+]] : !llvm.ptr
+// LEGACY-NEXT: llvm.store %{{[0-9]+}}, %[[W]]
+// LEGACY-NEXT: llvm.call @Conn$wait_limit_nanos(%[[W]])
+// LEGACY-NEXT: llvm.call @vx_cancel_off(
+// LEGACY-NEXT: llvm.intr.lifetime.end %[[W]] : !llvm.ptr
+// LEGACY-NEXT: llvm.intr.lifetime.start %[[D:[0-9]+]] : !llvm.ptr
+// LEGACY-NEXT: llvm.store %{{[0-9]+}}, %[[D]]
+// LEGACY-NEXT: llvm.call @Conn$drop(%[[D]])
+// LEGACY-NEXT: llvm.intr.lifetime.end %[[D]] : !llvm.ptr
 //
 // The first address is for the `Option` that `open` returns. Then each exit takes the address
 // of its slot, for `wait_limit_nanos` and `drop`. It is the same address at each exit.
