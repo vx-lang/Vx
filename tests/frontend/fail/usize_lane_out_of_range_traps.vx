@@ -1,0 +1,27 @@
+//===- usize_lane_out_of_range_traps.vx - Vx Compiler ----------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not env VX_NO_AST_FALLBACK=1 vxc %s 2>&1 | FileCheck %s
+// RUN: not vxc %s --legacy-codegen 2>&1 | FileCheck %s
+//
+// A `-` on vectors of `usize` stops the program when one lane goes below zero, on both code
+// generators. Only lane 2 does here: 1 - 2.
+
+// CHECK: usize subtraction went below zero
+// CHECK-NOT: wrong answer
+fn apply(a : <4 x usize>, b : <4 x usize>) -> <4 x usize> {
+  return a - b;
+}
+
+fn main() -> i32 {
+  let mut a : <4 x usize> = splat(5usize);
+  a[2] = 1usize;
+  let b : <4 x usize> = splat(2usize);
+  print(apply(a, b)[2]);
+  print!(" wrong answer");
+  return 0;
+}

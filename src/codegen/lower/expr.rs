@@ -1592,6 +1592,16 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
             block_inner.append_operation(yield_op);
             region.append_block(block_inner);
 
+            if *operand_ty == Some(syntax::ElementType::USize) {
+                crate::codegen::lower::check_usize_elements(
+                    gen,
+                    &block,
+                    op,
+                    lhs_val,
+                    rhs_val,
+                    lhs_dims.len(),
+                )?;
+            }
             let linalg_op = OperationBuilder::new(op_name, gen.loc())
                 .add_operands(&[lhs_val, rhs_val, out_val])
                 .add_attributes(&[(
@@ -1634,8 +1644,7 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
                 .expect("the checker records the type of a shift");
             rhs_val = crate::codegen::lower::shift_amount_modulo_width(gen, &block, elem, rhs_val)?;
         }
-        // Lanes of `usize` have no range check yet, as in the flat code generator.
-        if *operand_ty == Some(syntax::ElementType::USize) && !final_ty.is_vector() {
+        if *operand_ty == Some(syntax::ElementType::USize) {
             if let Some(v) =
                 crate::codegen::lower::lower_usize_checked(gen, &block, op, lhs_val, rhs_val)?
             {
