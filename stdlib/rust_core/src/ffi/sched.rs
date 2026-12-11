@@ -20,8 +20,9 @@
 // Under ThreadSanitizer, each task is a fiber of ThreadSanitizer too, and tsan.rs tells it of
 // each switch.
 //
-// The runtime is used only when VX_TASK_RUNTIME=shared, with VX_TASK_WORKERS worker threads or
-// one for each CPU.
+// The runtime is used only when VX_TASK_RUNTIME=shared, or when the program calls
+// `use_shared_runtime` of `std::task_runtime` before the runtime is chosen. It starts with
+// VX_TASK_WORKERS worker threads, else the number that the program gives, else one for each CPU.
 //
 // A task that blocks in a foreign call, or runs a long loop with no wait, holds its worker
 // (W8). So a monitor thread looks at the scheduler on each tick. When tasks are ready, no worker
@@ -472,56 +473,83 @@ fn count_setting(name: &str, default: usize) -> usize {
 /// The most workers that the monitor starts when no VX_TASK_MAX_WORKERS is set.
 const MAX_WORKERS: usize = 256;
 
-/// The scheduler of the program, when VX_TASK_RUNTIME=shared. It starts with VX_TASK_WORKERS
-/// worker threads, or one for each CPU. The monitor adds workers up to VX_TASK_MAX_WORKERS.
+/// The scheduler of the program, or `None` for the runtime with a thread for each task. The first
+/// call of this function or of `vx_use_shared_runtime` chooses it.
+static SCHED: OnceLock<Option<&'static Scheduler>> = OnceLock::new();
+
+/// The scheduler of the program, when VX_TASK_RUNTIME=shared or when the program asked for it
+/// with `vx_use_shared_runtime`. The monitor adds workers up to VX_TASK_MAX_WORKERS.
 ///
 /// With VX_TASK_SEED, the tasks run on the first thread that starts a `tasks` block, in an order
 /// that the seed gives. The deadlock watcher can make the scheduler first, so this is not the
 /// thread that makes it.
 pub(crate) fn program_scheduler() -> Option<&'static Scheduler> {
-    static SCHED: OnceLock<Option<&'static Scheduler>> = OnceLock::new();
-    *SCHED.get_or_init(|| {
-        let shared = match std::env::var("VX_TASK_RUNTIME") {
-            Ok(v) if v == "shared" => true,
-            Ok(v) if v == "threads" => false,
-            Ok(v) => {
-                eprintln!("vx: VX_TASK_RUNTIME must be shared or threads, not '{v}'");
-                std::process::abort();
-            }
-            Err(_) => false,
-        };
-        if let Ok(seed) = std::env::var("VX_TASK_SEED") {
-            let Ok(seed) = seed.parse::<u64>() else {
-                eprintln!("vx: VX_TASK_SEED must be a number, not '{seed}'");
-                std::process::abort();
-            };
-            if std::env::var("VX_TASK_RUNTIME").is_ok() && !shared {
-                eprintln!("vx: VX_TASK_SEED needs VX_TASK_RUNTIME=shared, or no VX_TASK_RUNTIME");
-                std::process::abort();
-            }
-            for other in ["VX_TASK_WORKERS", "VX_TASK_MAX_WORKERS"] {
-                if std::env::var(other).is_ok() {
-                    eprintln!(
-                        "vx: VX_TASK_SEED runs the tasks on one thread, so {other} must not be set"
-                    );
-                    std::process::abort();
-                }
-            }
-            return Some(Scheduler::start_with_seed(seed));
+    *SCHED.get_or_init(|| choose_scheduler(None))
+}
+
+/// The program asks for the shared runtime with `workers` worker threads. Returns 0 when this
+/// call chose the runtime, 1 when the runtime was chosen before, and 2 when `workers` is less
+/// than 1. The environment variables still win over the request.
+#[no_mangle]
+pub extern "C" fn vx_use_shared_runtime(workers: i64) -> i32 {
+    if workers < 1 {
+        return 2;
+    }
+    let mut chosen_here = false;
+    SCHED.get_or_init(|| {
+        chosen_here = true;
+        choose_scheduler(Some(workers as usize))
+    });
+    if chosen_here {
+        0
+    } else {
+        1
+    }
+}
+
+/// The scheduler that the environment variables choose. Without VX_TASK_RUNTIME, `program` is
+/// the number of workers of the shared runtime that the program asked for, if it asked.
+fn choose_scheduler(program: Option<usize>) -> Option<&'static Scheduler> {
+    let shared = match std::env::var("VX_TASK_RUNTIME") {
+        Ok(v) if v == "shared" => true,
+        Ok(v) if v == "threads" => false,
+        Ok(v) => {
+            eprintln!("vx: VX_TASK_RUNTIME must be shared or threads, not '{v}'");
+            std::process::abort();
         }
-        shared.then(|| {
-            let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
-            let workers = count_setting("VX_TASK_WORKERS", cpus);
-            let max_workers = count_setting("VX_TASK_MAX_WORKERS", MAX_WORKERS.max(workers));
-            if max_workers < workers {
+        Err(_) => program.is_some(),
+    };
+    if let Ok(seed) = std::env::var("VX_TASK_SEED") {
+        let Ok(seed) = seed.parse::<u64>() else {
+            eprintln!("vx: VX_TASK_SEED must be a number, not '{seed}'");
+            std::process::abort();
+        };
+        if std::env::var("VX_TASK_RUNTIME").is_ok() && !shared {
+            eprintln!("vx: VX_TASK_SEED needs VX_TASK_RUNTIME=shared, or no VX_TASK_RUNTIME");
+            std::process::abort();
+        }
+        for other in ["VX_TASK_WORKERS", "VX_TASK_MAX_WORKERS"] {
+            if std::env::var(other).is_ok() {
                 eprintln!(
-                    "vx: VX_TASK_MAX_WORKERS ({max_workers}) is less than VX_TASK_WORKERS \
-                     ({workers})"
+                    "vx: VX_TASK_SEED runs the tasks on one thread, so {other} must not be set"
                 );
                 std::process::abort();
             }
-            Scheduler::start(workers, max_workers)
-        })
+        }
+        return Some(Scheduler::start_with_seed(seed));
+    }
+    shared.then(|| {
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let workers = count_setting("VX_TASK_WORKERS", program.unwrap_or(cpus));
+        let max_workers = count_setting("VX_TASK_MAX_WORKERS", MAX_WORKERS.max(workers));
+        if max_workers < workers {
+            eprintln!(
+                "vx: VX_TASK_MAX_WORKERS ({max_workers}) is less than VX_TASK_WORKERS \
+                 ({workers})"
+            );
+            std::process::abort();
+        }
+        Scheduler::start(workers, max_workers)
     })
 }
 

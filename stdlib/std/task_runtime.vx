@@ -1,0 +1,47 @@
+//===- task_runtime.vx - Vx Standard Library ----------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// How the program runs its tasks. By default, each task runs on an OS thread of its own. The
+// shared runtime runs many tasks on a few OS threads (the book, "How tasks run"). A program can
+// choose the shared runtime at the start of `main`. The environment variables `VX_TASK_RUNTIME`,
+// `VX_TASK_WORKERS` and `VX_TASK_SEED` still win, so the user who runs the program can change the
+// choice for one run.
+//===----------------------------------------------------------------------===//
+
+import core::result;
+
+extern {
+  /// The Rust core behind `use_shared_runtime`: 0 when the call chose the runtime, 1 when the
+  /// runtime was chosen before the call, 2 when `workers` is less than 1.
+  fn vx_use_shared_runtime(workers : i64) -> i32;
+}
+
+/// Why `use_shared_runtime` did not choose the runtime.
+enum TaskRuntimeError {
+  // The runtime was chosen before the call. The first `tasks` block chooses it, and so can a
+  // wait with no time limit that blocks.
+  AlreadyChosen,
+  // The number of workers is less than 1.
+  NoWorkers,
+}
+
+/// Runs the tasks of the program on the shared runtime, with `workers` worker threads. Call it
+/// before the first `tasks` block. A wait with no time limit that blocks, such as a `recv` on an
+/// empty channel, can also choose the runtime before the call. When a task holds its
+/// worker thread for long, the runtime adds more workers, up to 256 or `workers` when that is
+/// more (`VX_TASK_MAX_WORKERS` sets this limit). The result is `Ok` also when an environment
+/// variable chooses another runtime, because the user who runs the program decides.
+pub fn use_shared_runtime(workers : i64) -> Result<void, TaskRuntimeError> {
+  let status = unsafe { vx_use_shared_runtime(workers) };
+  if status == 1 {
+    return Result<void, TaskRuntimeError>::Err(TaskRuntimeError::AlreadyChosen);
+  }
+  if status == 2 {
+    return Result<void, TaskRuntimeError>::Err(TaskRuntimeError::NoWorkers);
+  }
+  return Result<void, TaskRuntimeError>::Ok();
+}
