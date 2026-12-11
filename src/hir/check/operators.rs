@@ -254,21 +254,44 @@ impl<'a> TypeChecker<'a> {
                     return Type::Unknown;
                 }
             }
-            // `t as f32`: a cast of each element of a float tensor, to a tensor of the same
-            // shape. On a slice, it narrows a widened slice back into half storage, which the
-            // assignment rules require rather than performing silently.
-            (Type::Tensor(src_el, dims, top), Type::Scalar(dst_el))
-                if src_el.is_float() && dst_el.is_float() =>
-            {
-                return Type::Tensor(dst_el.clone(), dims.clone(), top.clone());
-            }
-            // A borrowed tensor, such as a parameter `a : &Tensor<bf16, ..>`.
-            (Type::Borrow { inner, .. }, Type::Scalar(dst_el)) if dst_el.is_float() => {
-                if let Type::Tensor(src_el, dims, top) = &**inner {
-                    if src_el.is_float() {
-                        return Type::Tensor(dst_el.clone(), dims.clone(), top.clone());
-                    }
+            // `t as f32` and `v as f32`: a cast of each element of a tensor, or of each lane of a
+            // vector, with the rule for one number. The shape stays. On a slice, it narrows a
+            // widened slice back into half storage, which the assignment rules require.
+            (src, Type::Scalar(dst_el)) if Self::shaped_elements(src).is_some() => {
+                let src_el = Self::shaped_elements(src).expect("a vector or a tensor");
+                if let Some(why) = Self::element_cast_refused(&src_el, dst_el) {
+                    self.errors.error_with_code(
+                        crate::diagnostic::DiagnosticCode::E3011,
+                        why,
+                        Some(crate::diagnostic::SourceSpan::from_ast_span(&expr.span)),
+                    );
+                    return Type::Unknown;
                 }
+                return match src {
+                    Type::Simd(_, n) => Type::Simd(dst_el.clone(), *n),
+                    Type::Tensor(_, dims, top) => {
+                        Type::Tensor(dst_el.clone(), dims.clone(), top.clone())
+                    }
+                    Type::Borrow { inner, .. } => match &**inner {
+                        Type::Tensor(_, dims, top) => {
+                            Type::Tensor(dst_el.clone(), dims.clone(), top.clone())
+                        }
+                        _ => unreachable!("shaped_elements accepts a borrow of a tensor only"),
+                    },
+                    _ => unreachable!("shaped_elements accepts a vector or a tensor only"),
+                };
+            }
+            // A cast names the new element type, not the vector type: `v as f32`.
+            (Type::Simd(_, n), Type::Simd(dst_el, m)) if n == m => {
+                self.errors.error_with_code(
+                    crate::diagnostic::DiagnosticCode::E3011,
+                    format!(
+                        "a cast of a vector names the type of its lanes: write `as {dst_el}`, \
+                         not `as {target_ty}`"
+                    ),
+                    Some(crate::diagnostic::SourceSpan::from_ast_span(&expr.span)),
+                );
+                return Type::Unknown;
             }
             (Type::Scalar(src), Type::Scalar(dst)) => {
                 // Rust's rule: only a `bool` casts to a `bool`. From an integer the cast kept
@@ -377,10 +400,45 @@ impl<'a> TypeChecker<'a> {
             _ => {}
         }
 
-        self.errors.push(format!(
-            "Unsupported cast: cannot cast from `{source_ty}` to `{target_ty}`"
-        ));
+        self.errors.error_with_code(
+            crate::diagnostic::DiagnosticCode::E3011,
+            format!("Unsupported cast: cannot cast from `{source_ty}` to `{target_ty}`"),
+            Some(crate::diagnostic::SourceSpan::from_ast_span(&expr.span)),
+        );
         Type::Unknown
+    }
+
+    /// The element type of a vector, or of a tensor that may be borrowed. `None` for any other
+    /// type.
+    fn shaped_elements(ty: &Type) -> Option<ElementType> {
+        match ty {
+            Type::Simd(e, _) | Type::Tensor(e, ..) => Some(e.clone()),
+            Type::Borrow { inner, .. } => match &**inner {
+                Type::Tensor(e, ..) => Some(e.clone()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Why a cast of each element from `src` to `dst` is refused, or `None` when it is allowed.
+    /// Each element takes the rule for one number, except that a cast to `usize` has no check
+    /// that each value fits yet.
+    fn element_cast_refused(src: &ElementType, dst: &ElementType) -> Option<String> {
+        if *dst == ElementType::Bool && *src != ElementType::Bool {
+            let zero = if src.is_float() { "0.0" } else { "0" };
+            return Some(format!(
+                "cannot cast `{src}` to `bool`: compare each element with zero instead, as in \
+                 `x != {zero}`"
+            ));
+        }
+        if *dst == ElementType::USize && *src != ElementType::USize {
+            return Some(format!(
+                "a cast of each element to `usize` has no check that each value fits yet: cast \
+                 `{src}` to `u64` or `i64` instead"
+            ));
+        }
+        None
     }
 
     /// Type-check the two operands of a binary / relational / logical op, letting an untyped

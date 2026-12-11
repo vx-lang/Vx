@@ -1,0 +1,18 @@
+// RUN: not vxc %s 2>&1 | FileCheck %s
+//
+// A cast of a vector or a tensor converts each element as `as` converts one number, so it refuses
+// what that refuses: a number to `bool`. A cast to `usize` is refused too, because nothing checks
+// yet that each element fits. A cast of a vector names the type of its lanes.
+
+fn main() -> i32 {
+  let t : Tensor<i32, [2]> = [1, 2];
+  // CHECK: Error[E3011] at {{.*}}.vx:[[@LINE+1]]:15: cannot cast `i32` to `bool`: compare each element with zero instead, as in `x != 0`
+  let _b = &t as bool;
+  // CHECK: Error[E3011] at {{.*}}.vx:[[@LINE+1]]:15: a cast of each element to `usize` has no check that each value fits yet: cast `i32` to `u64` or `i64` instead
+  let _u = &t as usize;
+  let v : <4 x f32> = splat(1.5f32);
+  // CHECK: Error[E3011] at {{.*}}.vx:[[@LINE+1]]:14: a cast of a vector names the type of its lanes: write `as i32`, not `as <4 x i32>`
+  let _w = v as <4 x i32>;
+  return 0;
+}
+// CHECK: 3 error(s) emitted
