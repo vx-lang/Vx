@@ -159,6 +159,13 @@ pub struct MeliorGenerator<'c> {
     /// The struct slots whose lifetime a `let` started, by their `llvm.alloca` value. Only
     /// these get an end.
     pub(crate) started_slots: std::collections::HashSet<usize>,
+    /// How many drops lower their statements now (`WaitingDrop::Call`).
+    pub(crate) in_drop: u32,
+    /// In a drop, one list for each statement that is being lowered: the slots that a borrow of a
+    /// value made in the statement. The call of the statement takes the address and does not keep
+    /// it, so the slot ends with the statement. LLVM can then give the slots of the drops at each
+    /// exit of a function one place.
+    pub(crate) statement_slots: Vec<Vec<melior::ir::Value<'c, 'c>>>,
     /// The names that a `match` arm binds to a tensor payload. The enum owned the tensor, as a
     /// struct owns a tensor field, so the drop of such a name frees it as a field.
     pub(crate) payload_tensors: std::collections::HashSet<crate::symbol::Symbol>,
@@ -1204,6 +1211,8 @@ impl<'c> MeliorGenerator<'c> {
             continue_blocks: Vec::new(),
             allocs: std::collections::HashSet::new(),
             started_slots: std::collections::HashSet::new(),
+            in_drop: 0,
+            statement_slots: Vec::new(),
             payload_tensors: std::collections::HashSet::new(),
             blocks: Vec::new(),
             is_lvalue_context: false,
@@ -2154,19 +2163,31 @@ impl<'c> MeliorGenerator<'c> {
                 Ok(block)
             }
             WaitingDrop::Call(stmts) => {
-                let mut block = block;
-                for stmt in &stmts {
-                    block = self
-                        .generate_statement_inner(stmt, block)?
-                        .ok_or_else(|| LowerError::from("a drop ended its block".to_string()))?;
-                }
-                Ok(block)
+                self.in_drop += 1;
+                let lowered = self.generate_drop_statements(&stmts, block);
+                self.in_drop -= 1;
+                lowered
             }
             WaitingDrop::LifetimeEnd(slot) => {
                 self.emit_lifetime_marker("llvm.intr.lifetime.end", slot, block)?;
                 Ok(block)
             }
         }
+    }
+
+    /// The statements of a drop, one after the other.
+    fn generate_drop_statements(
+        &mut self,
+        stmts: &[Statement],
+        block: melior::ir::BlockRef<'c, 'c>,
+    ) -> Result<melior::ir::BlockRef<'c, 'c>, LowerError> {
+        let mut block = block;
+        for stmt in stmts {
+            block = self
+                .generate_statement_inner(stmt, block)?
+                .ok_or_else(|| LowerError::from("a drop ended its block".to_string()))?;
+        }
+        Ok(block)
     }
 
     /// The key of a struct's `llvm.alloca` in `started_slots`.
@@ -2249,6 +2270,29 @@ impl<'c> MeliorGenerator<'c> {
     }
 
     fn generate_statement_inner(
+        &mut self,
+        stmt: &Statement,
+        block: melior::ir::BlockRef<'c, 'c>,
+    ) -> Result<Option<melior::ir::BlockRef<'c, 'c>>, LowerError> {
+        if self.in_drop == 0 {
+            return self.generate_one_statement(stmt, block);
+        }
+        self.statement_slots.push(Vec::new());
+        let lowered = self.generate_one_statement(stmt, block);
+        let slots = self
+            .statement_slots
+            .pop()
+            .expect("each statement of a drop has a list");
+        let end = lowered?;
+        if let Some(end) = end {
+            for slot in slots {
+                self.emit_lifetime_marker("llvm.intr.lifetime.end", slot, end)?;
+            }
+        }
+        Ok(end)
+    }
+
+    fn generate_one_statement(
         &mut self,
         stmt: &Statement,
         block: melior::ir::BlockRef<'c, 'c>,

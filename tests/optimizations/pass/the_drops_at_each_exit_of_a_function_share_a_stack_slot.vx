@@ -1,0 +1,139 @@
+//===- the_drops_at_each_exit_of_a_function_share_a_stack_slot.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `exits` holds an `Option<Conn>`, and each of its three `return`s drops it. The drop takes the
+// `Conn` out of the `Option` into a stack slot, and passes the address of the slot to `drop`.
+// Each slot lives only for its drop. So the drops at the three exits can share one place in the
+// stack frame. In `one_after_the_other`, two drops run on one path, and the slot of the first ends
+// before the second starts. So they can share one place too.
+//
+// The IR checks: at each exit, the lifetime of the slot starts before the `Conn` goes into it,
+// and ends after the call of `drop`. The ASM checks: the drops of each function get the same
+// address. The LEGACY checks: the AST code generator gives each borrow of the `Conn` a slot of its
+// own, for `wait_limit_nanos` and for `drop`, and each slot lives for its statement. The OUT
+// checks: each drop runs once, with each code generator.
+//
+// REQUIRES: x86_64
+// Only because the ASM checks name the registers of x86_64.
+//
+// RUN: vxc %s --action emit-llvm 2>&1 | FileCheck %s --check-prefix=IR # flat-codegen
+// RUN: vxc %s --legacy-codegen --action emit-llvm 2>&1 | FileCheck %s --check-prefix=LEGACY
+// RUN: vxc %s --action emit-obj -o %t.o
+// macOS adds `_` to each symbol name.
+// RUN: llvm-objdump -d --no-show-raw-insn --disassemble-symbols=exits,_exits %t.o | FileCheck %s --check-prefix=ASM
+// RUN: llvm-objdump -d --no-show-raw-insn --disassemble-symbols=one_after_the_other,_one_after_the_other %t.o | FileCheck %s --check-prefix=ASM-TWO
+// RUN: vxc %s 2>&1 | FileCheck %s --check-prefix=OUT
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --check-prefix=OUT
+//
+// IR-LABEL: llvm.func hidden @exits(
+// The slot of `c`:
+// IR: llvm.call @open(
+// IR-NEXT: llvm.intr.lifetime.start
+// IR-NEXT: llvm.store
+// IR: llvm.intr.lifetime.start %[[A:[0-9]+]] : !llvm.ptr
+// IR-NEXT: llvm.store %{{[0-9]+}}, %[[A]]
+// IR: llvm.call @Conn$drop(%[[A]])
+// IR: llvm.intr.lifetime.end %[[A]] : !llvm.ptr
+// IR: llvm.intr.lifetime.start %[[B:[0-9]+]] : !llvm.ptr
+// IR-NEXT: llvm.store %{{[0-9]+}}, %[[B]]
+// IR: llvm.call @Conn$drop(%[[B]])
+// IR: llvm.intr.lifetime.end %[[B]] : !llvm.ptr
+// IR: llvm.intr.lifetime.start %[[C:[0-9]+]] : !llvm.ptr
+// IR-NEXT: llvm.store %{{[0-9]+}}, %[[C]]
+// IR: llvm.call @Conn$drop(%[[C]])
+// IR: llvm.intr.lifetime.end %[[C]] : !llvm.ptr
+// IR: {{^  \}$}}
+//
+// LEGACY-LABEL: llvm.func hidden @exits(
+// LEGACY: llvm.intr.lifetime.start %[[W:[0-9]+]] : !llvm.ptr
+// LEGACY-NEXT: llvm.store %{{[0-9]+}}, %[[W]]
+// LEGACY-NEXT: llvm.call @Conn$wait_limit_nanos(%[[W]])
+// LEGACY-NEXT: llvm.call @vx_cancel_off(
+// LEGACY-NEXT: llvm.intr.lifetime.end %[[W]] : !llvm.ptr
+// LEGACY-NEXT: llvm.intr.lifetime.start %[[D:[0-9]+]] : !llvm.ptr
+// LEGACY-NEXT: llvm.store %{{[0-9]+}}, %[[D]]
+// LEGACY-NEXT: llvm.call @Conn$drop(%[[D]])
+// LEGACY-NEXT: llvm.intr.lifetime.end %[[D]] : !llvm.ptr
+//
+// The first address is for the `Option` that `open` returns. Then each exit takes the address
+// of its slot, for `wait_limit_nanos` and `drop`. It is the same address at each exit.
+// ASM-LABEL: <{{_?}}exits>:
+// ASM: leaq {{.*}}(%rsp), %rdi
+// ASM: leaq [[SLOT:0x[0-9a-f]+]](%rsp), %r
+// ASM: leaq [[SLOT]](%rsp), %r
+// ASM: leaq [[SLOT]](%rsp), %r
+//
+// The address of the `Option` of `open`, then of the slot of the drop, for each block.
+// ASM-TWO-LABEL: <{{_?}}one_after_the_other>:
+// ASM-TWO: leaq {{.*}}(%rsp), %rdi
+// ASM-TWO: leaq [[SLOT:0x[0-9a-f]+]](%rsp), %r
+// ASM-TWO: leaq {{.*}}(%rsp), %rdi
+// ASM-TWO: leaq [[SLOT]](%rsp), %r
+//
+// OUT: {{^}}drop 1{{$}}
+// OUT-NEXT: {{^}}drop 2{{$}}
+// OUT-NEXT: {{^}}drop 3{{$}}
+// OUT-NEXT: {{^}}60{{$}}
+// OUT-NEXT: {{^}}drop 4{{$}}
+// OUT-NEXT: {{^}}drop 14{{$}}
+// OUT-NEXT: {{^}}4{{$}}
+
+import core::option;
+
+struct Conn {
+  id : i64,
+  f1 : i64,
+  f2 : i64,
+  f3 : i64,
+  f4 : i64,
+  f5 : i64,
+  f6 : i64,
+  f7 : i64,
+}
+
+impl Drop for Conn {
+  fn drop(self : &mut Conn) -> void {
+    println!("drop {}", self.id);
+  }
+}
+
+fn open(n : i64) -> Option<Conn> {
+  if n > 100 {
+    return Option<Conn>::None;
+  }
+  return Option<Conn>::Some(Conn {
+    id : n, f1 : 0, f2 : 0, f3 : 0, f4 : 0, f5 : 0, f6 : 0, f7 : 0
+  });
+}
+
+fn exits(n : i64) -> i64 {
+  let _c = open(n);
+  if n == 1 {
+    return 10;
+  }
+  if n == 2 {
+    return 20;
+  }
+  return 30;
+}
+
+// The drop at the end of the first block comes before the second value on the same path.
+fn one_after_the_other(n : i64) -> i64 {
+  if n > 0 {
+    let _a = open(n);
+  }
+  if n > 0 {
+    let _b = open(n + 10);
+  }
+  return n;
+}
+
+fn main() -> i32 {
+  println!("{}", exits(1) + exits(2) + exits(3));
+  println!("{}", one_after_the_other(4));
+  return 0;
+}

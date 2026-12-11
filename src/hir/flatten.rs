@@ -639,6 +639,13 @@ struct Lowerer<'r> {
     /// The slots whose lifetime `start_lifetime` started. Only these get an end: a task writes
     /// into the slot of its `let` while the code goes on, so that slot gets neither.
     started_slots: std::collections::HashSet<u32>,
+    /// How many drops lower their statements now (`PendingDrop::Call`).
+    in_drop: u32,
+    /// In a drop, one list for each statement that is being lowered: the slots of the structs and
+    /// enums that the statement binds, such as the payload of an enum. Only the statement uses
+    /// them, so they end with the `match` arm that binds them, or else with the statement. LLVM
+    /// can then give the slots of the drops at each exit of a function one place.
+    statement_slots: Vec<Vec<Register>>,
     /// The tensors that a `match` moved out of an enum's payload. Like a struct field, a payload
     /// holds only heap buffers, so the drop of such a tensor frees it.
     payload_tensors: std::collections::HashSet<u32>,
@@ -786,6 +793,8 @@ impl<'r> Lowerer<'r> {
             transfer_lowerings: std::sync::Arc::default(),
             block_frames: Vec::new(),
             started_slots: std::collections::HashSet::new(),
+            in_drop: 0,
+            statement_slots: Vec::new(),
             payload_tensors: std::collections::HashSet::new(),
             agg_layouts: Vec::new(),
             agg_layout_indices: HashMap::new(),
@@ -1393,10 +1402,12 @@ impl<'r> Lowerer<'r> {
                 return Ok(());
             }
             PendingDrop::Call { stmts, .. } => {
-                for stmt in &stmts {
-                    self.lower_stmt_inner(stmt)?;
-                }
-                return Ok(());
+                self.in_drop += 1;
+                let lowered = stmts
+                    .iter()
+                    .try_for_each(|stmt| self.lower_stmt_inner(stmt));
+                self.in_drop -= 1;
+                return lowered;
             }
         };
         let field_bit = match (field, placed) {
@@ -1567,6 +1578,10 @@ impl<'r> Lowerer<'r> {
             };
             if starts_lifetime {
                 self.start_lifetime(&slot);
+            } else if matches!(v.ty, LoweredTy::Aggregate(_)) && !self.statement_slots.is_empty() {
+                self.emit_effect(Opcode::LifetimeStart, slot.reg, Register(0), 0);
+                let slots = self.statement_slots.last_mut().expect("checked above");
+                slots.push(slot.reg);
             }
             self.emit_effect(Opcode::Store, slot.reg, v.reg, 0);
             // A value that code of lane 0 alone made may not reach the code after it, so the slot
@@ -3499,10 +3514,23 @@ impl<'r> Lowerer<'r> {
     }
 
     fn lower_match_arm(&mut self, body: &[Statement], result: Option<Register>) -> Lowered<()> {
+        // In a drop, the slots that the pattern of this arm bound end with the arm. In the body
+        // of a `spawn`, a slot is made where it is bound, so the end after the `match` would not
+        // be in a block under it.
+        let bound = match self.statement_slots.last_mut() {
+            Some(slots) => std::mem::take(slots),
+            None => Vec::new(),
+        };
         match result {
-            Some(slot) => self.lower_statements_into_slot(body, slot),
-            None => self.lower_block(body),
+            Some(slot) => self.lower_statements_into_slot(body, slot)?,
+            None => self.lower_block(body)?,
         }
+        if !self.block_terminated() {
+            for slot in bound {
+                self.emit_effect(Opcode::LifetimeEnd, slot, Register(0), 0);
+            }
+        }
+        Ok(())
     }
 
     /// Lower a *statement-form* `match <subject> { <arms> }` over a payload-free enum (#227). The
@@ -8121,6 +8149,25 @@ impl<'r> Lowerer<'r> {
     }
 
     fn lower_stmt_inner(&mut self, s: &Statement) -> Lowered<()> {
+        if self.in_drop == 0 {
+            return self.lower_one_stmt(s);
+        }
+        self.statement_slots.push(Vec::new());
+        let lowered = self.lower_one_stmt(s);
+        let slots = self
+            .statement_slots
+            .pop()
+            .expect("each statement of a drop has a list");
+        lowered?;
+        if !self.block_terminated() {
+            for slot in slots {
+                self.emit_effect(Opcode::LifetimeEnd, slot, Register(0), 0);
+            }
+        }
+        Ok(())
+    }
+
+    fn lower_one_stmt(&mut self, s: &Statement) -> Lowered<()> {
         // A statement after a terminator in the same block is unreachable -- `return x;` followed
         // by more code, common in a synthesized closure body whose value-position block carries
         // its own `return`. Lowering it appended a second `func.return` to a block that already

@@ -614,6 +614,12 @@ impl<'c> LowerToMelior<'c> for BorrowExpr {
                 .build()?,
         );
         let ptr = alloca_op.result(0)?.into();
+        // In a statement of a drop, the slot lives only for the statement.
+        if !gen.statement_slots.is_empty() {
+            gen.emit_lifetime_marker("llvm.intr.lifetime.start", ptr, block)?;
+            let slots = gen.statement_slots.last_mut().expect("checked above");
+            slots.push(ptr);
+        }
 
         block.append_operation(
             OperationBuilder::new("llvm.store", gen.loc())
