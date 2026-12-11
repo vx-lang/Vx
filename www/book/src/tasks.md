@@ -421,6 +421,12 @@ Set these variables when the program starts:
   `VX_TASK_MAX_WORKERS`. Only a wait, such as `recv`, `lock` or `sleep`, lets another task run.
   So with a seed, a task that loops with no wait until another task acts never ends.
 
+A program can also choose the shared runtime itself: `use_shared_runtime(n)` of `std::task_runtime`
+runs its tasks on `n` worker threads. Call it before the first `tasks` block. A wait with no time
+limit that blocks, such as a `recv` on an empty channel, also chooses the runtime. A call after that
+returns the error `AlreadyChosen`. The variables above still win, so the user who runs the program
+can change the choice for one run.
+
 ## Finding a data race at run time
 
 The compiler cannot see a race through a raw pointer in `unsafe` code. To find one, run the program
