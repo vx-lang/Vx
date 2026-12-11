@@ -2545,12 +2545,13 @@ fn get_optimization_pipeline(
         // Before `convert-vx-to-standard`, so pattern folding does not truncate a wide
         // `index_cast` into a constant before the pass checks it.
         passes.push("vx-check-tensor-allocs".to_string());
+        // Before `convert-vx-to-standard`, so pattern folding does not fold `MIN % -1`
+        // to 0 or drop an unused division before the pass checks it.
+        passes.push("vx-check-integer-division".to_string());
         passes.push("convert-vx-to-standard".to_string());
         // After the heap ops become calls of `malloc` and `free`, and before inlining, while each
         // `drop` is still a call between `vx_cancel_off` and `vx_cancel_on`. See the pass.
         passes.push("vx-remove-unseen-drop-scopes".to_string());
-        // Before any optimization, so none can remove or move a division before it is checked.
-        passes.push("vx-check-integer-division".to_string());
         // While `a @ b` is still one `linalg` op, and after the kernels got their labels.
         passes.push("vx-check-tensor-sizes".to_string());
         // Before inlining, while each row of a tensor is still its own view.

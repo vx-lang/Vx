@@ -1625,7 +1625,8 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
                 .expect("the checker records the type of a shift");
             rhs_val = crate::codegen::lower::shift_amount_modulo_width(gen, &block, elem, rhs_val)?;
         }
-        if *operand_ty == Some(syntax::ElementType::USize) {
+        // Lanes of `usize` have no range check yet, as in the flat code generator.
+        if *operand_ty == Some(syntax::ElementType::USize) && !final_ty.is_vector() {
             if let Some(v) =
                 crate::codegen::lower::lower_usize_checked(gen, &block, op, lhs_val, rhs_val)?
             {

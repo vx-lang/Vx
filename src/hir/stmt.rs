@@ -2791,7 +2791,7 @@ impl<'a> TypeChecker<'a> {
 
         // Recorded for code generation, as for a plain binary operator: `/=`, `%=` and
         // `>>=` need the sign that an MLIR integer does not carry.
-        if let (Some(slot), Type::Scalar(e)) = (operand_ty, &lhs_ty) {
+        if let (Some(slot), Type::Scalar(e) | Type::Simd(e, _)) = (operand_ty, &lhs_ty) {
             *slot = Some(e.clone());
         }
 

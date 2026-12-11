@@ -643,8 +643,8 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
                 // Recorded for code generation: `/`, `%` and `>>` need the sign, and an
-                // MLIR integer does not carry one.
-                if let Type::Scalar(e) = &lhs_ty {
+                // MLIR integer does not carry one. For two vectors it is the lane type.
+                if let Type::Scalar(e) | Type::Simd(e, _) = &lhs_ty {
                     *operand_ty = Some(e.clone());
                 }
                 let narrow_scalar = [&lhs_ty, &rhs_ty]
@@ -1043,10 +1043,12 @@ impl<'a> TypeChecker<'a> {
         if *op != BinaryOp::Rem && !bitwise && !shift {
             return true;
         }
-        // A vector takes `&`, `|` and `^` lane by lane, on lanes of integers or bools. It has
-        // no `%` and no shifts yet.
+        // A vector takes `%` lane by lane on any number, and `&`, `|` and `^` on lanes of
+        // integers or bools. It has no shifts yet.
         let admissible = |t: &Type| match (t, Self::single_value_elem(t)) {
-            (Type::Simd(e, _), _) => bitwise && !e.is_float(),
+            (Type::Simd(e, _), _) => {
+                (bitwise && !e.is_float()) || (*op == BinaryOp::Rem && *e != ElementType::Bool)
+            }
             (_, None) => false,
             (_, Some(ElementType::Bool)) => bitwise,
             (_, Some(e)) => !((bitwise || shift) && e.is_float()),
@@ -1062,7 +1064,7 @@ impl<'a> TypeChecker<'a> {
             "two numbers"
         };
         let is_vector = |t: &Type| matches!(t, Type::Simd(..));
-        let message = if !bitwise && (is_vector(lhs_ty) || is_vector(rhs_ty)) {
+        let message = if shift && (is_vector(lhs_ty) || is_vector(rhs_ty)) {
             format!(
                 "`{}` does not take vectors yet, got {} and {}",
                 binary_op_symbol(op),

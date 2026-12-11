@@ -3561,9 +3561,14 @@ impl<'c> MeliorGenerator<'c> {
             }
             Expr::BinaryOp(b) => {
                 let Some(l) = self.infer_ast_type_in(&b.lhs, locals) else {
+                    if let Some(r @ (syntax::Type::Tensor(..) | syntax::Type::Simd(..))) =
+                        self.infer_ast_type_in(&b.rhs, locals)
+                    {
+                        return Some(r);
+                    }
                     return b.operand_ty.clone().map(syntax::Type::Scalar);
                 };
-                if matches!(l, syntax::Type::Tensor(..)) {
+                if matches!(l, syntax::Type::Tensor(..) | syntax::Type::Simd(..)) {
                     return Some(l);
                 }
                 if let Some(r @ syntax::Type::Tensor(..)) = self.infer_ast_type_in(&b.rhs, locals) {
@@ -3748,6 +3753,11 @@ impl<'c> MeliorGenerator<'c> {
                     .or_else(|| match self.extern_types.get(&fc.name) {
                         Some(syntax::Type::Function(_, ret, _)) => Some(ret.as_ref().clone()),
                         _ => None,
+                    })
+                    .or_else(|| {
+                        (name == "splat")
+                            .then(|| fc.type_args.as_ref().and_then(|a| a.first()).cloned())
+                            .flatten()
                     })
             }
             // `transfer(x, space)` relocates x but preserves its shape, so a slice of a
