@@ -1,0 +1,96 @@
+//===- a_value_taken_out_of_a_collection_does_not_borrow_the_collection.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `Vec::pop`, `next` and `next_back` of `Vec::into_iter`, and `HashMap::remove` give back an
+// element by value. Here each element holds a reference to `x`, not into the collection. So the
+// program can use the collection again while it keeps the element.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}moved=2; left=0;{{$}}
+// CHECK-NEXT: {{^}}first=7; last=7; middle=7;{{$}}
+// CHECK-NEXT: {{^}}removed=14; size=1;{{$}}
+
+import core::option;
+import std::hash_map;
+import std::vec;
+
+struct Holder {
+  r : &i64,
+}
+
+fn value_of(h : Option<Holder>) -> i64 {
+  match h {
+    Option<Holder>::Some(k) => {
+      return *k.r;
+    }
+    Option<Holder>::None => {
+      return 0i64;
+    }
+  }
+}
+
+fn move_between_vecs(x : &i64) -> void {
+  let mut a : Vec<Holder> = Vec::new();
+  let mut b : Vec<Holder> = Vec::new();
+  a.push(Holder {
+    r: x
+  });
+  a.push(Holder {
+    r: x
+  });
+  while a.len() > 0 {
+    match a.pop() {
+      Option<Holder>::Some(h) => {
+        b.push(h);
+      }
+      Option<Holder>::None => {}
+    }
+  }
+  println!("moved={}; left={};", b.len(), a.len());
+}
+
+fn take_from_both_ends(x : &i64) -> void {
+  let mut a : Vec<Holder> = Vec::new();
+  a.push(Holder {
+    r: x
+  });
+  a.push(Holder {
+    r: x
+  });
+  a.push(Holder {
+    r: x
+  });
+  let mut it = a.into_iter();
+  let first = it.next();
+  let last = it.next_back();
+  let middle = it.next();
+  println!("first={}; last={}; middle={};", value_of(first), value_of(last), value_of(middle));
+}
+
+fn remove_from_a_map(x : &i64) -> void {
+  let mut m : HashMap<i64, Holder> = HashMap::new();
+  m.insert(1i64, Holder {
+    r: x
+  });
+  m.insert(2i64, Holder {
+    r: x
+  });
+  let first = m.remove(&1i64);
+  let second = m.remove(&2i64);
+  m.insert(3i64, Holder {
+    r: x
+  });
+  println!("removed={}; size={};", value_of(first) + value_of(second), m.len());
+}
+
+fn main() -> i32 {
+  let x = 7i64;
+  move_between_vecs(&x);
+  take_from_both_ends(&x);
+  remove_from_a_map(&x);
+  return 0;
+}

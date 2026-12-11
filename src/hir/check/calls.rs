@@ -4097,7 +4097,13 @@ impl<'a> TypeChecker<'a> {
             let instances = &self.mono.return_provenances;
             let functions = &self.env.return_provenances;
             let callee = |name: &str| instances.get(name).or_else(|| functions.get(name)).copied();
-            crate::hir::provenance::compute_return_provenance_with(inst, &self.env.decls, &callee)
+            let not_kept = |name: &str| self.not_kept_by(name);
+            crate::hir::provenance::compute_return_provenance_with(
+                inst,
+                &self.env.decls,
+                &callee,
+                &not_kept,
+            )
         };
         self.mono.return_provenances.insert(inst.name.clone(), prov);
         // The walk of the checked body follows each call, so it proves more `!keeps` bits than
