@@ -1547,7 +1547,10 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
             };
 
             let is_float = is_float_arith(el_ty);
-            let arith_op_name = op.get_op_name(is_float, false);
+            // The checker recorded the element type, because an MLIR integer has no sign.
+            let unsigned_elements =
+                matches!(operand_ty, Some(e) if !e.is_float() && !e.is_signed_int());
+            let arith_op_name = op.get_op_name(is_float, unsigned_elements);
 
             let region = Region::new();
             let block_inner = melior::ir::Block::new(&[
