@@ -5,15 +5,16 @@ name: Lean frontend
 # the two programs.
 # vxlc calls vxc to build a program, so a change anywhere in vxc or in the standard library can
 # break it: the parser can refuse the Vx that vxlc prints, and the checker or the code generator
-# can reject it or compile it wrongly. The run on main fills the cache of Lean for the pull
-# requests, and the weekly run catches a break that no path filter saw.
+# can reject it or compile it wrongly.
+# While vxlc is not complete, a pull request runs this job only when it changes vxlc. A change to
+# vxc or to the standard library is checked after it merges, by the run on main. The run on main
+# also fills the cache of Lean for the pull requests. The weekly run catches a break that no path
+# filter saw.
 on:
   pull_request:
     branches: [ main ]
     paths:
       - 'frontends/lean/**'
-      - 'src/**'
-      - 'stdlib/**'
       - '.github/workflows/vxlc.yml'
   push:
     branches: [ main ]
