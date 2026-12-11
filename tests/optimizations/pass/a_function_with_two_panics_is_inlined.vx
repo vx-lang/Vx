@@ -6,7 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 // At -O3, `add_one` is inlined into the loop of `sum`, and each `panic` stays one call to
-// `vx_panic_at`. Before, each `panic` was nine calls that print the message, and LLVM found
+// `vx$panic_at`. Before, each `panic` was nine calls that print the message, and LLVM found
 // `add_one` too large to inline.
 //
 // RUN: vxc %s -O3 --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | opt -passes='default<O3>' -S | FileCheck %s
@@ -15,7 +15,7 @@
 // CHECK-LABEL: define {{.*}} @sum(
 // CHECK-NOT: call {{.*}}@add_one
 // CHECK-NOT: {{^}}}
-// CHECK: call void @vx_panic_at(
+// CHECK: call void @"vx$panic_at"(
 // CHECK-NOT: call {{.*}}@add_one
 // CHECK: {{^}}}
 

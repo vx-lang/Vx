@@ -376,7 +376,7 @@ pub enum Opcode {
     /// because it moves or copies the variable. The task then works on a slot of its own. It
     /// never reads the slot outside, which the code around the task can use for a new value.
     TaskTakes = 90,
-    /// `panic(msg)` in CPU code: one call to the runtime's `vx_panic_at`, which prints the message
+    /// `panic(msg)` in CPU code: one call to the runtime's `vx$panic_at`, which prints the message
     /// and stops the program. `operand1` = the message, `operand2` = the file. As for
     /// `MatmulInto`, `imm` holds a register: the line. An `Abort` follows, to end the block.
     Panic = 91,

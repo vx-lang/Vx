@@ -1246,8 +1246,9 @@ const RUNTIME_HELPERS: [(&str, &str); 32] = [
     ("vx_print_f64_fixed", "(f64, i32) -> i32"),
     ("vx_print_i256", "(i64, i64, i64, i64) -> i32"),
     ("vx_print_u256", "(i64, i64, i64, i64) -> i32"),
+    // `syntax::PANIC_AT`, quoted because it holds a `$`.
     (
-        "vx_panic_at",
+        "\"vx$panic_at\"",
         "(!llvm.ptr, !llvm.ptr, i32) attributes {passthrough = [\"noreturn\", \"cold\"]}",
     ),
 ];

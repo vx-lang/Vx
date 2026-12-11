@@ -1046,6 +1046,10 @@ pub fn is_abort_or_panic(c: &FunctionCallExpr) -> bool {
     }
 }
 
+/// The runtime function that a `panic` in CPU code calls. A name cannot hold `$`, so a function
+/// of the program cannot have this name too.
+pub const PANIC_AT: &str = "vx$panic_at";
+
 /// The callee of the statement the checker puts before the drops of an exit from a `tasks`
 /// block. No program can name it. It waits for the tasks of the innermost `tasks` block.
 pub const TASKS_WAIT: &str = "$tasks_wait";

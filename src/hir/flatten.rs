@@ -8647,7 +8647,7 @@ impl<'r> Lowerer<'r> {
                 // `__assertfail`. Safe to call; ending a process violates no memory-safety
                 // property.
                 //
-                // `panic(msg)` on the CPU is one call to the runtime's `vx_panic_at`, which prints
+                // `panic(msg)` on the CPU is one call to the runtime's `vx$panic_at`, which prints
                 // `panic: <msg>` and `  at <file>:<line>` and stops the program. The checker added
                 // the file and the line. An `Abort` with an empty message follows, to end the block.
                 expr if crate::syntax::is_tasks_wait(expr) => {

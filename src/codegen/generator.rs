@@ -2355,7 +2355,7 @@ impl<'c> MeliorGenerator<'c> {
             // has no Vx-level definition to resolve -- it is a primitive, like `print`. Safe to
             // call; ending a process breaks no memory-safety property.
             //
-            // `panic(msg)` calls the runtime's `vx_panic_at`, which prints `panic: <msg>` and
+            // `panic(msg)` calls the runtime's `vx$panic_at`, which prints `panic: <msg>` and
             // `  at <file>:<line>` to standard error and stops the program. One call keeps the
             // caller small enough to inline. The abort after it prints nothing. A kernel cannot
             // print, so there it only aborts.
@@ -2380,14 +2380,14 @@ impl<'c> MeliorGenerator<'c> {
                         let passthrough = melior::ir::Identifier::new(self.context, "passthrough");
                         crate::codegen::lower::declare_runtime_void(
                             self,
-                            "vx_panic_at",
+                            syntax::PANIC_AT,
                             &[msg_ty, file_ty, line_ty],
                             &[(passthrough, cold)],
                         )?;
                         crate::codegen::lower::call_runtime_void_with(
                             self,
                             block,
-                            "vx_panic_at",
+                            syntax::PANIC_AT,
                             &[(msg, msg_ty), (file, file_ty), (line, line_ty)],
                         )?;
                         abort_msg = "";

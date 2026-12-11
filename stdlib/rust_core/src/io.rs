@@ -268,8 +268,8 @@ pub extern "C" fn vx_print_to_stderr(on: i32) -> i32 {
 
 /// A `panic(msg)` in CPU code. It prints `panic: <msg>` and `  at <file>:<line>` to standard error,
 /// as an `eprintln!` does. Then it stops the program. One call keeps the caller small enough to
-/// inline.
-#[no_mangle]
+/// inline. Its symbol holds a `$`, so that no function of a Vx program has the same name.
+#[export_name = "vx$panic_at"]
 #[cold]
 pub extern "C" fn vx_panic_at(msg: *const libc::c_char, file: *const libc::c_char, line: i32) -> ! {
     vx_print_to_stderr(1);
