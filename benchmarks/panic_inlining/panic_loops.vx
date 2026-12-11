@@ -1,0 +1,123 @@
+// Times loops that call a small function with a `panic` in it, over 50 million values. No value
+// makes a function panic. `no_check` has the same arithmetic with no panic, and is the control.
+// Each line of output is `<loop> <microseconds> <result>`.
+import core::convert;
+import core::option;
+import core::time;
+import std::time;
+import std::vec;
+
+// The values are in memory, so the compiler cannot know that each one is from 0 to 999.
+fn fill(a : &mut Vec<i64>, n : i32) -> i32 {
+  let q : *mut i64 = a.as_mut_ptr();
+  for i in 0..n {
+    unsafe { q[i] = i64::from(i % 1000); }
+  }
+  return 0;
+}
+
+fn no_check(x : i64) -> i64 {
+  return x * 3 + 1;
+}
+
+fn one_check(x : i64) -> i64 {
+  if x < 0 {
+    panic("x is negative");
+  }
+  return x * 3 + 1;
+}
+
+fn two_checks(x : i64) -> i64 {
+  if x < 0 {
+    panic("x is negative");
+  }
+  if x > 1000000 {
+    panic("x is too large");
+  }
+  return x * 3 + 1;
+}
+
+// `Some(x)` for a value that is not negative.
+fn not_negative(x : i64) -> Option<i64> {
+  if x < 0 {
+    return Option<i64>::None();
+  }
+  return Option<i64>::Some(x);
+}
+
+fn sum_no_check(a : &Vec<i64>, n : i32) -> i64 {
+  let q : *mut i64 = a.as_mut_ptr();
+  let mut s : i64 = 0;
+  for i in 0..n {
+    s = s + no_check(unsafe { q[i] });
+  }
+  return s;
+}
+
+fn sum_one_check(a : &Vec<i64>, n : i32) -> i64 {
+  let q : *mut i64 = a.as_mut_ptr();
+  let mut s : i64 = 0;
+  for i in 0..n {
+    s = s + one_check(unsafe { q[i] });
+  }
+  return s;
+}
+
+fn sum_two_checks(a : &Vec<i64>, n : i32) -> i64 {
+  let q : *mut i64 = a.as_mut_ptr();
+  let mut s : i64 = 0;
+  for i in 0..n {
+    s = s + two_checks(unsafe { q[i] });
+  }
+  return s;
+}
+
+fn sum_unwrap(a : &Vec<i64>, n : i32) -> i64 {
+  let q : *mut i64 = a.as_mut_ptr();
+  let mut s : i64 = 0;
+  for i in 0..n {
+    s = s + not_negative(unsafe { q[i] }).unwrap() * 3 + 1;
+  }
+  return s;
+}
+
+fn sum_expect(a : &Vec<i64>, n : i32) -> i64 {
+  let q : *mut i64 = a.as_mut_ptr();
+  let mut s : i64 = 0;
+  for i in 0..n {
+    s = s + not_negative(unsafe { q[i] }).expect("a value is negative") * 3 + 1;
+  }
+  return s;
+}
+
+fn main() -> i32 {
+  let n : i32 = 50000000;
+  let mut a = Vec<i64>::with_capacity(n);
+  for i in 0..n {
+    a.push(0);
+  }
+  // On macOS, the first loop that writes a large fresh allocation is slower (#3898). This pass
+  // takes that cost, so that no timed loop does.
+  fill(&mut a, n);
+
+  let t0 = Instant::now();
+  let s0 = sum_no_check(&a, n);
+  println!("no_check {} {}", t0.elapsed().as_micros(), s0);
+
+  let t1 = Instant::now();
+  let s1 = sum_one_check(&a, n);
+  println!("one_check {} {}", t1.elapsed().as_micros(), s1);
+
+  let t2 = Instant::now();
+  let s2 = sum_two_checks(&a, n);
+  println!("two_checks {} {}", t2.elapsed().as_micros(), s2);
+
+  let t3 = Instant::now();
+  let s3 = sum_unwrap(&a, n);
+  println!("unwrap {} {}", t3.elapsed().as_micros(), s3);
+
+  let t4 = Instant::now();
+  let s4 = sum_expect(&a, n);
+  println!("expect {} {}", t4.elapsed().as_micros(), s4);
+  return 0;
+}

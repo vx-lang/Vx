@@ -1,0 +1,24 @@
+//===- a_function_named_like_the_panic_runtime_function.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A `panic` calls a function of the runtime. A program can have its own function `vx_panic_at`,
+// with other parameters, and still use `panic`: the program calls its own function, and the
+// `panic` prints its message and stops the program.
+//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+// RUN: not vxc %s --legacy-codegen 2>&1 | FileCheck %s
+// CHECK: 7
+// CHECK-NEXT: panic: stop here
+
+fn vx_panic_at(a : i32) -> i32 {
+  return a + 6;
+}
+
+fn main() -> i32 {
+  println!("{}", vx_panic_at(1));
+  panic("stop here");
+}

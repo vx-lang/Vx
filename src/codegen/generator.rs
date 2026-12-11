@@ -2399,22 +2399,41 @@ impl<'c> MeliorGenerator<'c> {
             // has no Vx-level definition to resolve -- it is a primitive, like `print`. Safe to
             // call; ending a process breaks no memory-safety property.
             //
-            // `panic(msg)` prints `panic: <msg>`, and `  at <file>:<line>` on the next line, to
-            // standard error first, as `eprintln!`. Then it aborts with an empty message, which
-            // prints nothing. A kernel cannot print, so there it only aborts.
+            // `panic(msg)` calls the runtime's `vx$panic_at`, which prints `panic: <msg>` and
+            // `  at <file>:<line>` to standard error and stops the program. One call keeps the
+            // caller small enough to inline. The abort after it prints nothing. A kernel cannot
+            // print, so there it only aborts.
             Expr::FunctionCall(e) if syntax::is_abort_or_panic(e) => {
                 let mut block = block;
                 let mut abort_msg = "abort() called";
                 if e.name.as_ref() == "panic" {
                     abort_msg = "panic";
                     if !self.in_spawn {
-                        let print = Expr::Println(syntax::PrintlnExpr {
-                            args: syntax::panic_message(e),
-                            span: e.span,
-                            to_stderr: true,
-                            precisions: Vec::new(),
-                        });
-                        block = self.generate_expr(&print, block)?.2;
+                        let [msg, file, line] = &e.args[..] else {
+                            panic!("the checker gives each panic its file and line");
+                        };
+                        let (msg, msg_ty, b) = self.generate_expr(msg, block)?;
+                        let (file, file_ty, b) = self.generate_expr(file, b)?;
+                        let (line, line_ty, b) = self.generate_expr(line, b)?;
+                        block = b;
+                        let cold =
+                            melior::ir::Attribute::parse(self.context, "[\"noreturn\", \"cold\"]")
+                                .ok_or_else(|| {
+                                    LowerError::from("bad noreturn attribute".to_string())
+                                })?;
+                        let passthrough = melior::ir::Identifier::new(self.context, "passthrough");
+                        crate::codegen::lower::declare_runtime_void(
+                            self,
+                            syntax::PANIC_AT,
+                            &[msg_ty, file_ty, line_ty],
+                            &[(passthrough, cold)],
+                        )?;
+                        crate::codegen::lower::call_runtime_void_with(
+                            self,
+                            block,
+                            syntax::PANIC_AT,
+                            &[(msg, msg_ty), (file, file_ty), (line, line_ty)],
+                        )?;
                         abort_msg = "";
                     }
                 }

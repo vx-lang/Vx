@@ -266,6 +266,24 @@ pub extern "C" fn vx_print_to_stderr(on: i32) -> i32 {
     0
 }
 
+/// A `panic(msg)` in CPU code. It prints `panic: <msg>` and `  at <file>:<line>` to standard error,
+/// as an `eprintln!` does. Then it stops the program. One call keeps the caller small enough to
+/// inline. Its symbol holds a `$`, so that no function of a Vx program has the same name.
+#[export_name = "vx$panic_at"]
+#[cold]
+pub extern "C" fn vx_panic_at(msg: *const libc::c_char, file: *const libc::c_char, line: i32) -> ! {
+    vx_print_to_stderr(1);
+    vx_print_str(c"panic: ".as_ptr());
+    vx_print_str(msg);
+    vx_print_str(c"\n  at ".as_ptr());
+    vx_print_str(file);
+    vx_print_str(c":".as_ptr());
+    vx_print_i32(line);
+    vx_print_str(c"\n".as_ptr());
+    vx_print_to_stderr(0);
+    std::process::abort()
+}
+
 #[cfg(test)]
 mod decimal_tests {
     use super::{i256_to_decimal, u256_to_decimal};

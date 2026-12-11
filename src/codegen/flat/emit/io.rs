@@ -184,6 +184,19 @@ impl FnEmit<'_> {
         Ok(())
     }
 
+    /// `vx$panic_at(msg, file, line)`. The checker gave the arguments the types C strings and `i32`.
+    pub(crate) fn op_panic(&mut self, ins: &HirInstruction) -> Lowered<()> {
+        let name = |r: usize| self.names.get(r).cloned().ok_or(crate::emitter_gap!());
+        let msg = name(ins.operand1.0 as usize)?;
+        let file = name(ins.operand2.0 as usize)?;
+        let line = name(ins.imm as usize)?;
+        let callee = crate::syntax::PANIC_AT;
+        self.body += &format!(
+            "  func.call @\"{callee}\"({msg}, {file}, {line}) : (!llvm.ptr, !llvm.ptr, i32) -> ()\n"
+        );
+        Ok(())
+    }
+
     /// The prints that follow go to standard error (`imm` 1) or back to standard output (0).
     pub(crate) fn op_print_stream(&mut self, idx: usize, ins: &HirInstruction) -> Lowered<()> {
         let on = format!("%pstreamc{idx}");

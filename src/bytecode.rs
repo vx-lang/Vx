@@ -376,6 +376,10 @@ pub enum Opcode {
     /// because it moves or copies the variable. The task then works on a slot of its own. It
     /// never reads the slot outside, which the code around the task can use for a new value.
     TaskTakes = 90,
+    /// `panic(msg)` in CPU code: one call to the runtime's `vx$panic_at`, which prints the message
+    /// and stops the program. `operand1` = the message, `operand2` = the file. As for
+    /// `MatmulInto`, `imm` holds a register: the line. An `Abort` follows, to end the block.
+    Panic = 91,
 }
 
 /// The `imm` of an `ElementwiseInto` that writes `op` of its operands into `dst`.
@@ -626,6 +630,7 @@ impl Opcode {
             88 => VectorSplat,
             89 => VectorInsert,
             90 => TaskTakes,
+            91 => Panic,
             8 => Call,
             9 => Ret,
             10 => Matmul,
