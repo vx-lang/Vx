@@ -1705,6 +1705,19 @@ impl<'c> LowerToMelior<'c> for RelationalOpExpr {
         let (rhs_val, rhs_ty, block) = gen.generate_expr(rhs, block)?;
         let (mut rhs_val, rhs_ty) = load_rank_zero(gen, &block, rhs_val, rhs_ty)?;
         gen.expected_type = prev_expected;
+        // Two tensors compare element by element, and give a tensor of `bool`. A borrowed
+        // tensor arrives as the slot that holds it.
+        let (mut l, mut r) = (lhs_ty, rhs_ty);
+        let (a, b) = (
+            load_tensor_slot(gen, &block, lhs_val, &mut l)?,
+            load_tensor_slot(gen, &block, rhs_val, &mut r)?,
+        );
+        if tensor_elem(l).is_some() && tensor_elem(r).is_some() {
+            let elem = operand_ty
+                .as_ref()
+                .expect("the checker records the element type of a tensor comparison");
+            return lower_tensor_compare(gen, block, op, elem, (a, l), b);
+        }
 
         let mut final_ty = lhs_ty;
 
@@ -7085,6 +7098,42 @@ fn lower_tensor_negate<'c>(
             .build()?,
     );
     each_element(gen, block, &[src], out, rank, body)?;
+    Ok((out, out_ty, block))
+}
+
+/// `a < b` on two tensors of `elem`: a new tensor of `bool`, one for each pair of elements.
+fn lower_tensor_compare<'c>(
+    gen: &mut MeliorGenerator<'c>,
+    block: melior::ir::BlockRef<'c, 'c>,
+    op: &RelationalOp,
+    elem: &syntax::ElementType,
+    (lhs, lhs_ty): (Value<'c, 'c>, Type<'c>),
+    rhs: Value<'c, 'c>,
+) -> Result<(Value<'c, 'c>, Type<'c>, melior::ir::BlockRef<'c, 'c>), LowerError> {
+    let i1_ty = gen.i1_ty;
+    let (out, out_ty, rank, el_ty) = alloc_like(gen, block, lhs, lhs_ty, Some(i1_ty))?;
+    let body =
+        melior::ir::Block::new(&[(el_ty, gen.loc()), (el_ty, gen.loc()), (i1_ty, gen.loc())]);
+    let (x, y): (Value, Value) = (body.argument(0)?.into(), body.argument(1)?.into());
+    let unsigned = !elem.is_float() && !elem.is_signed_int();
+    let predicate = op
+        .get_predicate(elem.is_float(), unsigned)
+        .expect("every relational operator has a predicate");
+    let cmp = OperationBuilder::new(op.get_op_name(elem.is_float(), unsigned), gen.loc())
+        .add_operands(&[x, y])
+        .add_results(&[i1_ty])
+        .add_attributes(&[(
+            Identifier::new(gen.context, "predicate"),
+            IntegerAttribute::new(gen.i64_ty, predicate).into(),
+        )])
+        .build()?;
+    let result: Value = body.append_operation(cmp).result(0)?.into();
+    body.append_operation(
+        OperationBuilder::new("linalg.yield", gen.loc())
+            .add_operands(&[result])
+            .build()?,
+    );
+    each_element(gen, block, &[lhs, rhs], out, rank, body)?;
     Ok((out, out_ty, block))
 }
 

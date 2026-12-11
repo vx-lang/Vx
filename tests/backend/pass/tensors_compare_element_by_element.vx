@@ -1,0 +1,51 @@
+//===- tensors_compare_element_by_element.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `==`, `!=`, `<`, `<=`, `>` and `>=` on two tensors of one type compare each pair of elements,
+// and give a tensor of `bool` of the same shape, as a comparison of two vectors gives a vector of
+// `bool`. `u32` elements compare without a sign. A NaN is equal to nothing, so `!=` is true for
+// it. `reduce` asks whether each element is true. Both code generators compile the program, and
+// the flat one does not fall back to the legacy one.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s
+// RUN: vxc --legacy-codegen %s 2>&1 | FileCheck %s
+// CHECK-NOT: declined
+// CHECK: i32 true false true true{{$}}
+// CHECK-NEXT: u32 true false{{$}}
+// CHECK-NEXT: f32 false true true false{{$}}
+// CHECK-NEXT: f64 true false true true{{$}}
+// CHECK-NEXT: all false true{{$}}
+
+fn main() -> i32 {
+  let a : Tensor<i32, [4]> = [1, 5, 3, -2];
+  let b : Tensor<i32, [4]> = [1, 2, 7, -2];
+  let equal = &a == &b;
+  let less = &a < &b;
+  let at_least = &a >= &b;
+  println!("i32 {} {} {} {}", equal[0], equal[1], less[2], at_least[3]);
+  let u : Tensor<u32, [2]> = [4000000000u32, 1u32];
+  let v : Tensor<u32, [2]> = [1u32, 4000000000u32];
+  let greater = &u > &v;
+  println!("u32 {} {}", greater[0], greater[1]);
+  let nan = 0.0f32 / 0.0f32;
+  let mut f : Tensor<f32, [2]> = [1.5, 2.0];
+  f[1] = nan;
+  let g : Tensor<f32, [2]> = [1.5, 2.0];
+  let differ = &f != &g;
+  let same = &f == &g;
+  println!("f32 {} {} {} {}", differ[0], differ[1], same[0], same[1]);
+  let m : Tensor<f64, [2, 2]> = [[1.0, 2.0], [3.0, 4.0]];
+  let n : Tensor<f64, [2, 2]> = [[1.0, 0.0], [5.0, 4.0]];
+  let at_most = &m <= &n;
+  println!("f64 {} {} {} {}", at_most[0][0], at_most[0][1], at_most[1][0], at_most[1][1]);
+  let every = equal.reduce(true, |all, x| all && x);
+  let c : Tensor<i32, [2]> = [4, 4];
+  let d : Tensor<i32, [2]> = [4, 4];
+  let both = (&c == &d).reduce(true, |all, x| all && x);
+  println!("all {} {}", every, both);
+  return 0;
+}

@@ -1360,6 +1360,23 @@ impl<'a> TypeChecker<'a> {
                         return Type::Simd(ElementType::Bool, *n);
                     }
                 }
+                // Two tensors of one type compare element by element, and give a tensor of
+                // `bool` of the same shape.
+                let shaped = |t: &Type| match Self::as_tensor_operand(t) {
+                    Some((e, dims, top)) if !dims.is_empty() => {
+                        Some(Type::Tensor(e.clone(), dims.clone(), top.clone()))
+                    }
+                    _ => None,
+                };
+                if let (Some(Type::Tensor(e, dims, top)), Some(rt)) =
+                    (shaped(&lhs_ty), shaped(&rhs_ty))
+                {
+                    let lt = Type::Tensor(e.clone(), dims.clone(), top.clone());
+                    if self.is_assignable(&lt, &rt) || self.is_assignable(&rt, &lt) {
+                        *operand_ty = Some(e);
+                        return Type::Tensor(ElementType::Bool, dims, top);
+                    }
+                }
                 // A relational compares element *values*, so wrapper differences
                 // (Pinned/Ref/Tensor vs a bare Scalar) are fine as long as the element
                 // types agree -- e.g. comparing a device-resident scalar to a constant.
