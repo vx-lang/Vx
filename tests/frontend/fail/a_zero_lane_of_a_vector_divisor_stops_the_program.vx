@@ -1,0 +1,24 @@
+//===- a_zero_lane_of_a_vector_divisor_stops_the_program.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+// RUN: not vxc %s --legacy-codegen 2>&1 | FileCheck %s
+// RUN: not vxc %s -O2 2>&1 | FileCheck %s
+//
+// `/` on two vectors of integers stops the program when one lane of the divisor is 0, as `/` on
+// two scalars does. Only lane 2 is 0, so a check of lane 0 alone does not find it.
+
+// CHECK: attempt to divide by zero
+// CHECK-NOT: wrong answer
+fn main() -> i32 {
+  let a : <4 x u32> = splat(7u32);
+  let mut b : <4 x u32> = splat(1u32);
+  b[2] = 0u32;
+  let q = a / b;
+  println!("{} wrong answer", q[2]);
+  return 0;
+}

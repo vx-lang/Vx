@@ -199,6 +199,8 @@ impl FnEmit<'_> {
                 (Opcode::Add, false) => "arith.addi",
                 (Opcode::Sub, false) => "arith.subi",
                 (Opcode::Mul, false) => "arith.muli",
+                (Opcode::Div, false) if vecty.elem().is_signed_int() => "arith.divsi",
+                (Opcode::Div, false) if vecty.elem().is_unsigned_int() => "arith.divui",
                 // The checker allows these on lanes of integers or bools only.
                 (Opcode::BitAnd, false) => "arith.andi",
                 (Opcode::BitOr, false) => "arith.ori",
