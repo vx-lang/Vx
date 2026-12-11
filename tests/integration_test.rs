@@ -82,6 +82,9 @@ mod integration_test {
     mod smt_answers_pass_the_checker;
     mod smt_integer_queries_agree_with_z3;
     mod solver_answers_are_cached;
+    // Linux only: it reads the dynamic section of an ELF library.
+    #[cfg(target_os = "linux")]
+    mod solver_library_needs_libvx_std_core_by_name;
     mod solver_policy_test;
     mod solver_questions_of_raw_pointer_writes;
     mod solvers_agree_on_random_queries;

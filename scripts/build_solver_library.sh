@@ -41,8 +41,15 @@ if ! (cd "$root" && "$vxc" "$level" runtime/vx_solver.vx --action emit-obj -o "$
     exit 1
 fi
 # The library needs only libvx_std_core and libc. It finds libvx_std_core in its own folder, as in
-# an installed toolchain, or in the folder of the vxc that built it.
+# an installed toolchain, or in the folder of the vxc that built it. On Linux, libvx_std_core has no
+# SONAME, so a link by its path records that path, and the loader does not search the rpath for a
+# path. A link with -l records the file name.
+if [ "$suffix" = so ]; then
+    std_core=(-L"$dir" -lvx_std_core)
+else
+    std_core=("$runtime")
+fi
 clang -shared -fPIC "$name" "$work/vx_solver.o" -o "$work/libvx_solver.$suffix" \
-    -Wl,-rpath,"$here" -Wl,-rpath,"$dir" "$runtime"
+    -Wl,-rpath,"$here" -Wl,-rpath,"$dir" "${std_core[@]}"
 mv "$work/libvx_solver.$suffix" "$dir/libvx_solver.$suffix"
 echo "built $dir/libvx_solver.$suffix ($level)"
