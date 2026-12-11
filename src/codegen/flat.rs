@@ -2520,6 +2520,9 @@ pub(crate) struct FnEmit<'a> {
     /// Scalar-only today (`ElementType`); widening it to tensor/aggregate types is future work
     /// (#200).
     pub(crate) etypes: Vec<Option<ElementType>>,
+    /// The type of the value in each register: the type of the instruction that made it. A
+    /// tensor's memref keeps no sign, so a comparison of two tensors reads the sign here.
+    pub(crate) reg_type: Vec<Option<TypeId>>,
     /// The aggregate GID for each register that is a struct-slot pointer (from an aggregate
     /// `Alloca`), so a `FieldLoad`/`FieldStore` on that slot recovers the struct's `!llvm.struct`
     /// type and field indices. The aggregate analogue of `etypes` (kept separate: struct slots are
@@ -3086,6 +3089,10 @@ pub fn emit_function_mlir(
         used_struct_aliases,
         names: vec![String::new(); hir.len()],
         etypes: vec![None; hir.len()],
+        reg_type: hir
+            .iter()
+            .map(|ins| types.get(ins.type_idx.0 as usize).copied())
+            .collect(),
         agg_of: vec![None; hir.len()],
         agg_val_of: vec![None; hir.len()],
         mem_of: vec![None; hir.len()],

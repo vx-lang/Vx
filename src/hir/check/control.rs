@@ -820,7 +820,25 @@ impl<'a> TypeChecker<'a> {
         self.check_frame_escape_of_branch_head(&if_expr.cond);
         self.end_unheld_borrows_since(&borrows_before_cond);
         self.current_assignment_target = target;
-        if cond_ty != Type::Scalar(ElementType::Bool) {
+        // A comparison of two vectors or two tensors gives a `bool` for each element.
+        let each = match &cond_ty {
+            Type::Simd(ElementType::Bool, _) => {
+                Some("Write `.all()` to ask whether each lane is true, or `.any()` for any lane")
+            }
+            Type::Tensor(ElementType::Bool, dims, _) if !dims.is_empty() => {
+                Some("Write `.reduce(true, |all, x| all && x)` to ask whether each element is true")
+            }
+            _ => None,
+        };
+        if let Some(hint) = each {
+            self.errors.error_with_code(
+                crate::diagnostic::DiagnosticCode::E3004,
+                format!("an `if` takes one `bool`, and this condition is a {cond_ty}. {hint}"),
+                Some(crate::diagnostic::SourceSpan::from_ast_span(
+                    &if_expr.cond.span(),
+                )),
+            );
+        } else if cond_ty != Type::Scalar(ElementType::Bool) {
             self.errors
                 .push("Condition in if expression must be of type bool (i1)".to_string());
         }
