@@ -286,6 +286,27 @@ memory, so a view of the store reaches the kernel with no copy.
 `tests/optimizations/pass/a_gpu_kernel_counts_the_false_clauses_of_a_sat_solver.vx` is a complete
 program.
 
+### Local search on the GPU
+
+`WalkSolver` of `std::algo::sat_gpu` solves a `Solver` with local search beside the search.
+`WalkSolver::new(walkers, flips)` sets the number of walkers of each walk and the most flips of
+each walker. A walker starts from the phases of the solver. It takes a random false clause, and
+flips one of its variables, as ProbSAT does. A flip that makes fewer clauses false is more likely.
+Each walker runs on a lane of the GPU, so a walk uses no core of the CPU.
+
+`ws.solve(&mut s)` starts the first walk after 1000 conflicts, and the search goes on meanwhile. At
+the next restart point, the walk stops. Each variable then gets its value at the best point of all
+walkers as its phase: the point with the fewest false clauses. The next walk starts from there. The
+gap between two walks grows by 1000 conflicts each time. `ws.walk(&mut s)` runs one walk to its
+end, and sets the phases.
+
+Local search cannot show that a formula has no solution. So a walk changes only the order of the
+search, and the LRAT proof of `Unsat` does not change. The walkers use integers only, so the GPU
+and the CPU copy of the kernels (`VX_METAL=0`) give the same walk.
+`tests/optimizations/pass/local_search_on_the_gpu_gives_a_sat_solver_its_phases.vx` is a complete
+program. The walkers run only with a machine file that has GPU memory, such as
+`fleet/m4-uma.vx`. With no such file, a walk makes no flip.
+
 ## Integers of fixed width
 
 Many questions about code are questions about integers of a fixed width: does this bit trick give

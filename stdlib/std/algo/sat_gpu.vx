@@ -5,14 +5,19 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
-// Kernels that read the clauses of a `Solver` of `std::algo::sat` where they are.
-// `Solver::clause_words` gives the clause store, and `Solver::clause_starts` gives where each
-// clause starts. On a Mac, the CPU and the GPU share one memory. So a kernel can read a view of the
-// store with no copy: the runtime makes a buffer over the pages of the store.
+// Kernels that read the clauses of a `Solver` of `std::algo::sat`, and a solver that runs local
+// search on the GPU. `Solver::clause_words` gives the clause store, and `Solver::clause_starts`
+// gives where each clause starts. On a Mac, the CPU and the GPU share one memory. So a kernel can
+// read a view of the store with no copy: the runtime makes a buffer over the pages of the store.
 //===----------------------------------------------------------------------===//
 
+import core::convert;
+import core::option;
+import core::panic;
 import core::sync::atomic;
 import std::algo::sat;
+import std::time;
+import std::vec;
 
 /// Adds to `count[0]` the number of clauses that `values` makes false, with one lane for each
 /// clause. `words` is a view of `Solver::clause_words`, and `starts` holds `Solver::clause_starts`.
@@ -44,4 +49,587 @@ pub fn count_false_clauses<M : Memory>(words : &Tensor<i32, [?], Memory::M>, sta
     }
   }
   return;
+}
+
+/// The search steps of `WalkSolver::solve` between two looks at the number of conflicts.
+const WALK_SLICE_STEPS : i64 = 100000i64;
+
+/// The conflicts before the first walk of `WalkSolver::solve`. Walk `k` starts `k + 1` times this
+/// many conflicts after walk `k - 1`, so the walks get rarer.
+const WALK_INTERVAL : i64 = 1000i64;
+
+/// The most flips of one walker in one launch of a kernel. A walk can stop between two launches.
+const WALK_FLIPS_PER_LAUNCH : i32 = 100;
+
+/// The flips that a walker remembers since its best point. When it finds a better point, it
+/// flips them in its copy of the best point. After more flips than this, it copies all values.
+const WALK_LOG : i32 = 1024;
+
+/// The number of weights. A flip that makes more clauses false gets the last weight.
+const WALK_WEIGHTS : i32 = 32;
+
+/// The words of `info` for each walker: the random state, the number of false clauses now, the
+/// fewest so far, the length of the log, 1 when the log overflowed, and 1 when the walker stopped.
+const WALK_INFO : i32 = 8;
+
+/// The most bytes that the walkers of one walk use. A larger formula gets fewer walkers.
+const WALK_MEMORY : i64 = 2147483648i64;
+
+// What `search_until` found.
+const WALK_GO_ON : i32 = 0;
+const WALK_SAT : i32 = 10;
+const WALK_UNSAT : i32 = 20;
+
+/// Solves a `Solver` as `Solver::solve` does, and runs local search on the GPU while it searches.
+/// Each walker of a walk starts from the phases of the solver, and flips one variable at a time, as
+/// ProbSAT does. It takes a random false clause and flips one of its variables. A flip that makes
+/// fewer clauses false is more likely. At the end of a walk, each variable gets as its phase its
+/// value at the best point of all walkers: the point with the fewest false clauses. Kissat does the
+/// same with one walker on the CPU. Local search cannot show that a formula has no solution, so a
+/// walk changes only the order of the search. The LRAT proof does not change.
+struct WalkSolver {
+  walkers : i32,
+  flips : i32,
+  walks : i32,
+  used_walkers : i32,
+  start_false : i32,
+  fewest_false : i32,
+  prepare_seconds : f64,
+  wait_seconds : f64,
+}
+
+// The clauses of a walk: those that the solver did not learn and that are not true at level 0,
+// without the literals that are false at level 0. Clause `c` has the literals `lits[cstart[c]]` up
+// to `lits[cstart[c + 1] - 1]`, as literals of `Solver::clause_words`. The clauses with literal `l`
+// are `occ[ostart[l]]` up to `occ[ostart[l + 1] - 1]`.
+struct WalkFormula {
+  n : i32,
+  lits : Vec<i32>,
+  cstart : Vec<i32>,
+  occ : Vec<i32>,
+  ostart : Vec<i32>,
+  // For each variable: true when it has no value at level 0.
+  free : Vec<bool>,
+  // The start of each walker: the value of each variable (1 or 0), the state of each clause (see
+  // `walk_start`) and the false clauses.
+  start_vals : Vec<i32>,
+  start_state : Vec<i32>,
+  start_false : Vec<i32>,
+  // The weight of a flip by the number of clauses that it makes false.
+  weights : Vec<i32>,
+}
+
+// A walk: the number of false clauses at its start and at its best point, the value of each
+// variable at the best point (1 or 0), and the number of walkers.
+struct WalkResult {
+  start : i32,
+  fewest : i32,
+  values : Vec<i32>,
+  walkers : i32,
+}
+
+impl WalkSolver {
+  /// A solver that runs `walkers` walkers in each walk, each for `flips` flips. A large formula
+  /// can get fewer walkers: the walkers of one walk use at most 2 GiB.
+  pub fn new(walkers : i32, flips : i32) -> WalkSolver {
+    if walkers < 1 || flips < 0 {
+      panic("WalkSolver::new: give at least 1 walker and at least 0 flips");
+    }
+    return WalkSolver {
+      walkers: walkers, flips: flips, walks: 0, used_walkers: 0, start_false: 0, fewest_false: 0, prepare_seconds: 0.0, wait_seconds: 0.0
+    };
+  }
+
+  /// Solves the clauses of `s`. After 1000 conflicts, a walk starts on the GPU, from the phases
+  /// of `s`, and the search goes on meanwhile. 2000 conflicts later, the walk stops, even before
+  /// its last flip. The search gives its best values to `s` as phases, and starts the next walk.
+  /// The gaps grow by 1000 conflicts each time. So a walk takes no time from the search, but how
+  /// far it gets depends on the speed of the GPU. The step limit of `s` sets the parts of the search between two
+  /// looks at the conflicts, so a limit that the caller set has no effect.
+  pub fn solve(self : &mut WalkSolver, s : &mut Solver) -> Answer {
+    s.start_search();
+    s.set_step_limit(WALK_SLICE_STEPS);
+    let first = s.num_conflicts() + WALK_INTERVAL;
+    let mut found = search_until(s, first);
+    while found == WALK_GO_ON {
+      let prepare = Instant::now();
+      s.restart();
+      let f = walk_formula(s);
+      self.prepare_seconds = self.prepare_seconds + prepare.elapsed().as_secs_f64();
+      let target = s.num_conflicts() + WALK_INTERVAL * i64::from(self.walks + 2);
+      let stop = AtomicBool::new(false);
+      let walkers = self.walkers;
+      let flips = self.flips;
+      let seed = self.walks + 1;
+      let mut waited : f64 = 0.0;
+      let r = tasks {
+        let h = spawn {
+          run_walk(&f, walkers, flips, seed, &stop)
+        };
+        found = search_until(s, target);
+        stop.store(true, AtomicOrdering::Relaxed);
+        let before = Instant::now();
+        let done = h.join();
+        waited = before.elapsed().as_secs_f64();
+        done
+      };
+      self.wait_seconds = self.wait_seconds + waited;
+      self.note(&r);
+      if found == WALK_GO_ON {
+        apply_walk(s, &f, &r);
+      }
+    }
+    if found == WALK_SAT {
+      return Answer::Sat;
+    }
+    return Answer::Unsat;
+  }
+
+  /// Takes back the decisions of `s`, runs one walk from its phases, and gives each variable that
+  /// has no value at level 0 its value at the best point as its phase. Returns the number of false
+  /// clauses at the best point, of the clauses that `s` did not learn.
+  pub fn walk(self : &mut WalkSolver, s : &mut Solver) -> i32 {
+    s.restart();
+    let f = walk_formula(s);
+    let stop = AtomicBool::new(false);
+    let r = run_walk(&f, self.walkers, self.flips, self.walks + 1, &stop);
+    self.note(&r);
+    apply_walk(s, &f, &r);
+    return r.fewest;
+  }
+
+  /// The number of walks so far.
+  pub fn num_walks(self : &WalkSolver) -> i32 {
+    return self.walks;
+  }
+
+  /// The number of walkers of the last walk. It is below the number of `new` when the formula
+  /// is large, and 0 when the start of the walk made no clause false.
+  pub fn num_walkers(self : &WalkSolver) -> i32 {
+    return self.used_walkers;
+  }
+
+  /// The number of clauses that the phases made false at the start of the last walk.
+  pub fn start_false_count(self : &WalkSolver) -> i32 {
+    return self.start_false;
+  }
+
+  /// The number of false clauses at the best point of the last walk.
+  pub fn fewest_false_count(self : &WalkSolver) -> i32 {
+    return self.fewest_false;
+  }
+
+  /// The time in seconds that `solve` spent to make the clauses and the start of each walk on the
+  /// CPU. The search does not go on meanwhile.
+  pub fn prepare_seconds(self : &WalkSolver) -> f64 {
+    return self.prepare_seconds;
+  }
+
+  /// The time in seconds that `solve` waited for the end of a walk.
+  pub fn wait_seconds(self : &WalkSolver) -> f64 {
+    return self.wait_seconds;
+  }
+
+  // Counts the walk `r`.
+  fn note(self : &mut WalkSolver, r : &WalkResult) -> void {
+    self.walks += 1;
+    self.used_walkers = r.walkers;
+    self.start_false = r.start;
+    self.fewest_false = r.fewest;
+  }
+}
+
+// Searches until the search has an answer or `target` conflicts. Gives WALK_SAT, WALK_UNSAT or
+// WALK_GO_ON.
+fn search_until(s : &mut Solver, target : i64) -> i32 {
+  loop {
+    match s.search() {
+      Stop::Full => {
+        s.finish();
+        return WALK_SAT;
+      },
+      Stop::Unsat => {
+        return WALK_UNSAT;
+      },
+      _ => {
+        if s.num_conflicts() >= target {
+          return WALK_GO_ON;
+        }
+      }
+    }
+  }
+  return WALK_GO_ON;
+}
+
+// The clauses of a walk from the clauses of `s` at level 0, and the start from its phases.
+fn walk_formula(s : &Solver) -> WalkFormula {
+  let n = s.num_vars();
+  let mut f = WalkFormula {
+    n: n, lits: Vec<i32>::new(), cstart: Vec<i32>::new(), occ: Vec<i32>::new(), ostart: Vec<i32>::new(), free: Vec<bool>::new(), start_vals: Vec<i32>::new(), start_state: Vec<i32>::new(), start_false: Vec<i32>::new(), weights: Vec<i32>::new()
+  };
+  for v in 1..(n + 1) {
+    f.free.push(s.current(v) == 0);
+    f.start_vals.push(if s.phase(v) {
+      1
+    } else {
+      0
+    });
+  }
+  let starts = s.clause_starts();
+  let words = s.clause_words();
+  for i in 0..starts.len() {
+    let c = starts.get(i);
+    // Bit 1 of the flags says that the solver learned the clause.
+    if (unsafe { words[c + 1] } & 1) == 0 {
+      let first = f.lits.len();
+      let mut holds = false;
+      for k in 0..unsafe { words[c] } {
+        let lit = unsafe { words[c + CLAUSE_HEADER + k] };
+        let x = s.current((lit >> 1) + 1);
+        if x == 0 {
+          f.lits.push(lit);
+        } else if (x == 1) == ((lit & 1) == 0) {
+          holds = true;
+        }
+      }
+      if holds || f.lits.len() == first {
+        f.lits.truncate(first);
+      } else {
+        f.cstart.push(first);
+      }
+    }
+  }
+  let m = f.cstart.len();
+  f.cstart.push(f.lits.len());
+  // The clauses of each literal, sorted by literal.
+  for _l in 0..(2 * n + 1) {
+    f.ostart.push(0);
+  }
+  for k in 0..f.lits.len() {
+    let l = f.lits.get(k);
+    f.ostart.set(l + 1, f.ostart.get(l + 1) + 1);
+  }
+  for l in 0..(2 * n) {
+    f.ostart.set(l + 1, f.ostart.get(l + 1) + f.ostart.get(l));
+  }
+  let mut fill = Vec<i32>::new();
+  for l in 0..(2 * n) {
+    fill.push(f.ostart.get(l));
+  }
+  for _k in 0..f.lits.len() {
+    f.occ.push(0);
+  }
+  for c in 0..m {
+    for k in f.cstart.get(c)..f.cstart.get(c + 1) {
+      let l = f.lits.get(k);
+      f.occ.set(fill.get(l), c);
+      fill.set(l, fill.get(l) + 1);
+    }
+  }
+  // The state of each clause at the start: its number of true literals, or -(p + 1) when it is
+  // false and at place `p` of the false clauses.
+  for c in 0..m {
+    let mut t = 0;
+    for k in f.cstart.get(c)..f.cstart.get(c + 1) {
+      let l = f.lits.get(k);
+      if (f.start_vals.get(l >> 1) ^ (l & 1)) == 1 {
+        t += 1;
+      }
+    }
+    if t == 0 {
+      f.start_state.push(-f.start_false.len() - 1);
+      f.start_false.push(c);
+    } else {
+      f.start_state.push(t);
+    }
+  }
+  // ProbSAT weighs a flip that makes `b` clauses false by cb^-b. Balint and Schoening found cb =
+  // 2.5 best for clauses of 3 literals, 3.7 for 5 and 5.4 for 7. Between these sizes, cb follows a
+  // line through them. The weights are integers, so that the GPU and the CPU give the same walks.
+  let mut size : f64 = 3.0;
+  if m > 0 {
+    size = f64::from(f.lits.len()) / f64::from(m);
+  }
+  let mut cb : f64 = 2.5;
+  if size >= 7.0 {
+    cb = 5.4;
+  } else if size >= 5.0 {
+    cb = 3.7 + (size - 5.0) * 0.85;
+  } else if size > 3.0 {
+    cb = 2.5 + (size - 3.0) * 0.6;
+  }
+  for b in 0..WALK_WEIGHTS {
+    let w = (65536.0 * cb.powf(-f64::from(b))) as i32;
+    f.weights.push(if w < 1 {
+      1
+    } else {
+      w
+    });
+  }
+  return f;
+}
+
+// Runs `walkers` walkers from the start of `f`, each for `flips` flips, on the GPU. Stops early
+// when the caller sets `stop`, or when a walker makes each clause true. On a machine with no GPU
+// memory, the walk makes no flip.
+fn run_walk(f : &WalkFormula, walkers : i32, flips : i32, seed : i32, stop : &AtomicBool) -> WalkResult {
+  let n = f.n;
+  let m = f.cstart.len() - 1;
+  let false_count = f.start_false.len();
+  let mut r = WalkResult {
+    start: false_count, fewest: false_count, values: Vec<i32>::new(), walkers: 0
+  };
+  for v in 0..n {
+    r.values.push(f.start_vals.get(v));
+  }
+  if false_count == 0 || flips == 0 {
+    return r;
+  }
+  // The false clauses that a walker can hold. A walker that needs more stops.
+  let mut capacity = 2 * false_count;
+  if capacity < 4096 {
+    capacity = 4096;
+  }
+  if capacity > m {
+    capacity = m;
+  }
+  let each = 2i64 * i64::from(n) + 4i64 * i64::from(m) + 4i64 * i64::from(capacity) + 4i64 * i64::from(WALK_LOG + WALK_INFO);
+  let mut count = walkers;
+  if i64::from(count) * each > WALK_MEMORY {
+    count = (WALK_MEMORY / each) as i32;
+    if count < 1 {
+      count = 1;
+    }
+  }
+  // A machine with no GPU memory makes no walk.
+  if comptime Reachable<Topology::CPU, Topology::Device> {
+    let lits = transfer(&unsafe {
+      tensor_view_1d(f.lits.as_mut_ptr() as *const i32, f.lits.len())
+    }, Memory::HBM);
+    let cstart = transfer(&unsafe {
+      tensor_view_1d(f.cstart.as_mut_ptr() as *const i32, f.cstart.len())
+    }, Memory::HBM);
+    let occ = transfer(&unsafe {
+      tensor_view_1d(f.occ.as_mut_ptr() as *const i32, f.occ.len())
+    }, Memory::HBM);
+    let ostart = transfer(&unsafe {
+      tensor_view_1d(f.ostart.as_mut_ptr() as *const i32, f.ostart.len())
+    }, Memory::HBM);
+    let weights = transfer(&unsafe {
+      tensor_view_1d(f.weights.as_mut_ptr() as *const i32, f.weights.len())
+    }, Memory::HBM);
+    let start_vals = transfer(&unsafe {
+      tensor_view_1d(f.start_vals.as_mut_ptr() as *const i32, f.start_vals.len())
+    }, Memory::HBM);
+    let start_state = transfer(&unsafe {
+      tensor_view_1d(f.start_state.as_mut_ptr() as *const i32, f.start_state.len())
+    }, Memory::HBM);
+    let start_false = transfer(&unsafe {
+      tensor_view_1d(f.start_false.as_mut_ptr() as *const i32, f.start_false.len())
+    }, Memory::HBM);
+    let mut vals = transfer(Tensor<i8, [?, ?]>::new([count, n]), Memory::HBM);
+    let mut best = transfer(Tensor<i8, [?, ?]>::new([count, n]), Memory::HBM);
+    let mut state = transfer(Tensor<i32, [?, ?]>::new([count, m]), Memory::HBM);
+    let mut false_list = transfer(Tensor<i32, [?, ?]>::new([count, capacity]), Memory::HBM);
+    let mut flog = transfer(Tensor<i32, [?, ?]>::new([count, WALK_LOG]), Memory::HBM);
+    let mut info = transfer(Tensor<i32, [?, ?]>::new([count, WALK_INFO]), Memory::HBM);
+    walk_start(&start_vals, &start_state, &start_false, &mut vals, &mut best, &mut state, &mut false_list, &mut info, count, n, m, false_count, seed);
+    let mut done = 0;
+    let mut best_walker = 0;
+    let mut fewest = false_count;
+    while done < flips && fewest > 0 && !stop.load(AtomicOrdering::Relaxed) {
+      let step = if flips - done < WALK_FLIPS_PER_LAUNCH {
+        flips - done
+      } else {
+        WALK_FLIPS_PER_LAUNCH
+      };
+      walk_flips(&lits, &cstart, &occ, &ostart, &weights, &mut vals, &mut best, &mut state, &mut false_list, &mut flog, &mut info, count, n, capacity, step);
+      done += step;
+      // Wait for the launch, so that a stop takes effect within one launch.
+      let host = transfer(info, Memory::CPU_DRAM);
+      for w in 0..count {
+        if host[w][2] < fewest {
+          fewest = host[w][2];
+          best_walker = w;
+        }
+      }
+      info = transfer(host, Memory::HBM);
+    }
+    r.walkers = count;
+    if fewest < false_count {
+      let host = transfer(best, Memory::CPU_DRAM);
+      for v in 0..n {
+        r.values.set(v, host[best_walker][v] as i32);
+      }
+      r.fewest = fewest;
+    }
+  }
+  return r;
+}
+
+// Gives each variable of `s` that has no value at level 0 its value in `r` as its phase.
+fn apply_walk(s : &mut Solver, f : &WalkFormula, r : &WalkResult) -> void {
+  for v in 1..(f.n + 1) {
+    if f.free.get(v - 1) {
+      s.set_phase(v, r.values.get(v - 1) == 1);
+    }
+  }
+}
+
+// Gives each walker the start of the walk: the values `start_vals`, the clause states
+// `start_state` and the false clauses `start_false`, as in `walk_formula`. One block copies the
+// rows of one walker.
+fn walk_start<M : Memory>(start_vals : &Tensor<i32, [?], Memory::M>, start_state : &Tensor<i32, [?], Memory::M>, start_false : &Tensor<i32, [?], Memory::M>, vals : &mut Tensor<i8, [?, ?], Memory::M>, best : &mut Tensor<i8, [?, ?], Memory::M>, state : &mut Tensor<i32, [?, ?], Memory::M>, false_list : &mut Tensor<i32, [?, ?], Memory::M>, info : &mut Tensor<i32, [?, ?], Memory::M>, walkers : i32, n : i32, m : i32, false_count : i32, seed : i32) -> void {
+  spawn on(Topology::Device) {
+    for w in 0..walkers across blocks {
+      for l in 0..256 across lanes {
+        for i in 0..(n + 255) / 256 {
+          let v = i * 256 + l;
+          if v < n {
+            vals[w][v] = start_vals[v] as i8;
+            best[w][v] = start_vals[v] as i8;
+          }
+        }
+        for i in 0..(m + 255) / 256 {
+          let c = i * 256 + l;
+          if c < m {
+            state[w][c] = start_state[c];
+          }
+        }
+        for i in 0..(false_count + 255) / 256 {
+          let k = i * 256 + l;
+          if k < false_count {
+            false_list[w][k] = start_false[k];
+          }
+        }
+        if l < WALK_INFO {
+          // The random state is odd, so it is never 0.
+          info[w][l] = if l == 0 {
+            (seed * 31 + w * 7919) | 1
+          } else if l == 1 || l == 2 {
+            false_count
+          } else {
+            0
+          };
+        }
+      }
+    }
+  }
+}
+
+// Makes `flips` flips in each walker, with one lane for each walker. The state of clause `c` in
+// walker `w` is its number of true literals, or -(p + 1) when it is false and at place `p` of
+// `false_list[w]`.
+fn walk_flips<M : Memory>(lits : &Tensor<i32, [?], Memory::M>, cstart : &Tensor<i32, [?], Memory::M>, occ : &Tensor<i32, [?], Memory::M>, ostart : &Tensor<i32, [?], Memory::M>, weights : &Tensor<i32, [?], Memory::M>, vals : &mut Tensor<i8, [?, ?], Memory::M>, best : &mut Tensor<i8, [?, ?], Memory::M>, state : &mut Tensor<i32, [?, ?], Memory::M>, false_list : &mut Tensor<i32, [?, ?], Memory::M>, flog : &mut Tensor<i32, [?, ?], Memory::M>, info : &mut Tensor<i32, [?, ?], Memory::M>, walkers : i32, n : i32, capacity : i32, flips : i32) -> void {
+  spawn on(Topology::Device) {
+    for b in 0..(walkers + 63) / 64 across blocks {
+      for l in 0..64 across lanes {
+        let w = b * 64 + l;
+        if w < walkers {
+          let mut rng = info[w][0] as u32;
+          let mut false_now = info[w][1];
+          let mut fewest = info[w][2];
+          let mut logged = info[w][3];
+          let mut overflow = info[w][4];
+          let mut stopped = info[w][5];
+          for _f in 0..flips {
+            if false_now > 0 && stopped == 0 {
+              rng = rng ^ (rng << 13u32);
+              rng = rng ^ (rng >> 17u32);
+              rng = rng ^ (rng << 5u32);
+              let c = false_list[w][((rng >> 1u32) % (false_now as u32)) as i32];
+              // Picks a literal of `c` with a chance in proportion to its weight: the k-th
+              // literal replaces the pick so far with a chance of its weight over the sum so far.
+              let mut chosen = -1;
+              let mut sum = 0u64;
+              for k in cstart[c]..cstart[c + 1] {
+                let lit = lits[k];
+                let other = lit ^ 1;
+                let mut breaks = 0;
+                for j in ostart[other]..ostart[other + 1] {
+                  if state[w][occ[j]] == 1 {
+                    breaks += 1;
+                  }
+                }
+                let weight = weights[if breaks < WALK_WEIGHTS {
+                  breaks
+                } else {
+                  WALK_WEIGHTS - 1
+                }];
+                sum = sum + (weight as u64);
+                rng = rng ^ (rng << 13u32);
+                rng = rng ^ (rng >> 17u32);
+                rng = rng ^ (rng << 5u32);
+                if (((rng as u64) * sum) >> 32u64) < (weight as u64) {
+                  chosen = lit;
+                }
+              }
+              if chosen >= 0 {
+                let v = chosen >> 1;
+                vals[w][v] = 1i8 - vals[w][v];
+                for j in ostart[chosen]..ostart[chosen + 1] {
+                  let d = occ[j];
+                  let before = state[w][d];
+                  if before < 0 {
+                    // `d` was false: the last false clause takes its place.
+                    let place = -before - 1;
+                    false_now -= 1;
+                    let last = false_list[w][false_now];
+                    false_list[w][place] = last;
+                    state[w][last] = -place - 1;
+                    state[w][d] = 1;
+                  } else {
+                    state[w][d] = before + 1;
+                  }
+                }
+                let lost = chosen ^ 1;
+                for j in ostart[lost]..ostart[lost + 1] {
+                  let d = occ[j];
+                  let before = state[w][d];
+                  if before == 1 {
+                    if false_now < capacity {
+                      false_list[w][false_now] = d;
+                      state[w][d] = -false_now - 1;
+                      false_now += 1;
+                    } else {
+                      stopped = 1;
+                    }
+                  } else {
+                    state[w][d] = before - 1;
+                  }
+                }
+                if logged < WALK_LOG {
+                  flog[w][logged] = v;
+                  logged += 1;
+                } else {
+                  overflow = 1;
+                }
+                if stopped == 0 && false_now < fewest {
+                  fewest = false_now;
+                  if overflow == 1 {
+                    for u in 0..n {
+                      best[w][u] = vals[w][u];
+                    }
+                  } else {
+                    for i in 0..logged {
+                      let u = flog[w][i];
+                      best[w][u] = 1i8 - best[w][u];
+                    }
+                  }
+                  overflow = 0;
+                  logged = 0;
+                }
+              }
+            }
+          }
+          info[w][0] = rng as i32;
+          info[w][1] = false_now;
+          info[w][2] = fewest;
+          info[w][3] = logged;
+          info[w][4] = overflow;
+          info[w][5] = stopped;
+        }
+      }
+    }
+  }
 }

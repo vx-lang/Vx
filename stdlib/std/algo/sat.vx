@@ -774,6 +774,12 @@ impl Solver {
     });
   }
 
+  /// The value that the next decision on variable `v` gives it: its last value, or the value of
+  /// `set_phase`.
+  pub fn phase(self : &Solver, v : i32) -> bool {
+    return self.phase.get(v - 1) == TRUE;
+  }
+
   /// Makes `search` stop when variable `v` gets a value. Without such variables, it stops only
   /// when each variable has a value.
   pub fn watch_value(self : &mut Solver, v : i32) -> void {
@@ -999,6 +1005,13 @@ impl Solver {
 
   /// Ends a search after `search` stopped with `Full`. `value` reads the values of that stop.
   pub fn finish(self : &mut Solver) -> void {
+    self.cancel_until(0);
+  }
+
+  /// Takes back each decision of a search that `search` stopped, as a restart does. The values
+  /// at level 0 stay, and each variable keeps its last value as its phase. The next `search` goes
+  /// on from there.
+  pub fn restart(self : &mut Solver) -> void {
     self.cancel_until(0);
   }
 

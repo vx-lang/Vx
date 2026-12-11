@@ -89,6 +89,22 @@ in the other. For such a change, set `TIME_LIMIT` to the limit of each run in se
 compares the wall time of each run. For each set of files, it also gives the files that each
 build solved in each run, and the PAR-2 score.
 
+## Local search on the GPU
+
+`walk.vx` solves the file in `VX_SAT_CNF` with `WalkSolver` of `std::algo::sat_gpu`: local search
+on the GPU beside the search. `VX_SAT_WALKERS` sets the walkers of each walk (default 1024), and
+`VX_SAT_FLIPS` the most flips of each walker (default 10000). With `VX_SAT_WALKERS=0`, it solves
+with `Solver::solve` and runs no walk. With `VX_SAT_FLIPS=0`, the walks make no flip: the search
+restarts on the schedule of the walks, but the phases do not change. `VX_METAL=0` runs the walkers
+on one CPU core instead of the GPU. The walks need GPU memory, so compile it on a Mac with a
+machine file:
+
+```sh
+./target/release/vxc -O2 benchmarks/sat_solver/walk.vx --machine fleet/m4-uma.vx --host default \
+  --action emit-exe -o walk
+VX_SAT_CNF=f.cnf ./walk
+```
+
 ## The other solvers
 
 Build each from the source of its release, with its default settings:
