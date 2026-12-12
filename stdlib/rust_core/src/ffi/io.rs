@@ -27,10 +27,17 @@
 // buffer of the caller at that point, so the cancel needs no more (F5).
 //
 // A file is not a socket: poll(2) says that a regular file is always ready, and then a read
-// still waits for the disk. So a fiber runs a file call on a helper thread, and parks until the
-// call ends. A cancel does not stop that wait, because the call still uses the buffer of the
-// caller (F5). The lookup of a host name also waits, for a DNS server, so it runs on a helper
-// thread too.
+// still waits for the disk. So a fiber runs a file call that can wait on a helper thread, and
+// parks until the call ends. A cancel does not stop that wait, because the call still uses the
+// buffer of the caller (F5). The lookup of a host name also waits, for a DNS server, so it runs
+// on a helper thread too.
+//
+// Most calls on a regular file do not wait for the disk, and a helper costs two thread wakes.
+// So a fiber writes and seeks a regular file on its worker: a write goes to the page cache. A
+// read first takes only the bytes that the page cache holds (Linux), and uses a helper only when
+// the cache does not hold them. If the kernel holds a write back, the monitor starts another
+// worker for the ready tasks (W8). An open, and a call on a pipe, a terminal or a device, uses a
+// helper.
 //
 // poll(2) works the same on Linux and on macOS. epoll and kqueue can replace it when a program
 // waits on many sockets.
@@ -964,6 +971,81 @@ pub fn off_the_worker<T>(call: impl FnOnce() -> T) -> T {
     out.expect("the helper ran the call")
 }
 
+/// Runs `call`, a write or a seek of `file`. A fiber runs it on its worker when `file` is a
+/// regular file, and else on a helper thread, as `off_the_worker` does.
+pub fn on_the_worker_if_regular<T>(
+    file: &mut std::fs::File,
+    call: impl FnOnce(&mut std::fs::File) -> T,
+) -> T {
+    if sched::fiber_that_can_park().is_null() || is_regular(file) {
+        return call(file);
+    }
+    off_the_worker(|| call(file))
+}
+
+/// Runs `read`, a read of `file` into the `len` bytes at `buffer`. On Linux, a fiber first takes
+/// the bytes that the page cache holds, on its worker. Else it runs `read` on a helper thread, as
+/// `off_the_worker` does.
+///
+/// # Safety
+/// `buffer` must be valid for writes of `len` bytes.
+pub unsafe fn read_file(
+    file: &mut std::fs::File,
+    buffer: *mut u8,
+    len: usize,
+    read: impl FnOnce(&mut std::fs::File) -> std::io::Result<usize>,
+) -> std::io::Result<usize> {
+    if sched::fiber_that_can_park().is_null() {
+        return read(file);
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if is_regular(file) {
+        if let Some(cached) = unsafe { read_from_the_cache(file, buffer, len) } {
+            return cached;
+        }
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    let _ = (buffer, len);
+    off_the_worker(|| read(file))
+}
+
+/// Whether `file` is a regular file, and not a pipe, a terminal or a device.
+fn is_regular(file: &std::fs::File) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut status: libc::stat = unsafe { std::mem::zeroed() };
+    (unsafe { libc::fstat(file.as_raw_fd(), &mut status) }) == 0
+        && status.st_mode & libc::S_IFMT == libc::S_IFREG
+}
+
+/// The read of `file` into `buffer`, when the page cache holds at least one byte at the position
+/// of the file. `None` when the read would wait for the disk, or when the file system cannot read
+/// with no wait.
+///
+/// # Safety
+/// `buffer` must be valid for writes of `len` bytes.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+unsafe fn read_from_the_cache(
+    file: &std::fs::File,
+    buffer: *mut u8,
+    len: usize,
+) -> Option<std::io::Result<usize>> {
+    use std::os::fd::AsRawFd;
+    let part = libc::iovec {
+        iov_base: buffer.cast(),
+        iov_len: len,
+    };
+    // The offset -1 reads at the position of the file and moves it, as read(2) does.
+    let count = unsafe { libc::preadv2(file.as_raw_fd(), &part, 1, -1, libc::RWF_NOWAIT) };
+    if count >= 0 {
+        return Some(Ok(count as usize));
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::EAGAIN | libc::EOPNOTSUPP | libc::EINVAL | libc::ENOSYS) => None,
+        _ => Some(Err(error)),
+    }
+}
+
 /// The calls that helper threads run now.
 static BUSY: AtomicUsize = AtomicUsize::new(0);
 
@@ -1673,6 +1755,202 @@ mod tests {
             f.got.load(Ordering::SeqCst),
             b'V' as i64,
             "the reader did not get the byte"
+        );
+    }
+
+    /// The FIFO of `fill_the_fifo` and `drain_the_fifo`, and the bytes that went through.
+    struct FullPipe {
+        path: CString,
+        wrote: AtomicI64,
+        got: AtomicI64,
+    }
+
+    /// More bytes than a pipe holds, so that one write waits for the reader.
+    const PIPE_FILL: usize = 1 << 18;
+
+    extern "C" fn fill_the_fifo(env: *mut u8) {
+        let f = unsafe { &**(env as *const *const FullPipe) };
+        let file = crate::io::vx_file_open(f.path.as_ptr(), 1);
+        let bytes = vec![7u8; PIPE_FILL];
+        let (mut count, mut code, mut has_code) = (0u64, 0i32, false);
+        let status = unsafe {
+            crate::io::_vx_file_try_write(
+                file,
+                bytes.as_ptr(),
+                PIPE_FILL as u64,
+                &mut count,
+                &mut code,
+                &mut has_code,
+            )
+        };
+        f.wrote.store(
+            if status == 0 { count as i64 } else { -1 },
+            Ordering::SeqCst,
+        );
+        crate::io::vx_file_drop(file);
+    }
+
+    extern "C" fn drain_the_fifo(env: *mut u8) {
+        let f = unsafe { &**(env as *const *const FullPipe) };
+        let file = crate::io::vx_file_open(f.path.as_ptr(), 0);
+        let mut part = vec![0u8; 1 << 16];
+        let (mut count, mut code, mut has_code) = (0u64, 0i32, false);
+        loop {
+            let status = unsafe {
+                crate::io::_vx_file_try_read(
+                    file,
+                    part.as_mut_ptr(),
+                    part.len() as u64,
+                    &mut count,
+                    &mut code,
+                    &mut has_code,
+                )
+            };
+            if status != 0 || count == 0 {
+                break;
+            }
+            f.got.fetch_add(count as i64, Ordering::SeqCst);
+        }
+        crate::io::vx_file_drop(file);
+    }
+
+    /// On one worker, a task writes more to a FIFO than a pipe holds, before the reader of the
+    /// FIFO runs. A write to a pipe is not a write to a regular file, so it must not block the
+    /// worker: else the reader never runs.
+    #[test]
+    fn a_task_that_fills_a_pipe_lets_the_reader_run_on_its_worker() {
+        let _watchdog = Watchdog::new("a_task_that_fills_a_pipe_lets_the_reader_run_on_its_worker");
+        let path = std::env::temp_dir().join(format!("vx-io-test-full-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let path = CString::new(path.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let f = FullPipe {
+            path,
+            wrote: AtomicI64::new(0),
+            got: AtomicI64::new(0),
+        };
+        let group = tasks_begin(Some(Scheduler::start(1, 1)));
+        unsafe {
+            vx_task_start(group, fill_the_fifo, env_with(&f as *const FullPipe));
+            vx_task_start(group, drain_the_fifo, env_with(&f as *const FullPipe));
+            vx_tasks_end(group);
+        }
+        unsafe { libc::unlink(f.path.as_ptr()) };
+        assert_eq!(
+            f.wrote.load(Ordering::SeqCst),
+            PIPE_FILL as i64,
+            "the write failed"
+        );
+        assert_eq!(
+            f.got.load(Ordering::SeqCst),
+            PIPE_FILL as i64,
+            "the reader lost bytes"
+        );
+    }
+
+    /// A regular file that a task writes, seeks and reads, and what the task saw.
+    #[cfg(target_os = "linux")]
+    struct Regular {
+        path: CString,
+        /// The times that the worker slept during the writes, and during the reads.
+        slept_writing: AtomicI64,
+        slept_reading: AtomicI64,
+        /// 1 when each read gave the bytes that the write at that place wrote.
+        same: AtomicI64,
+    }
+
+    #[cfg(target_os = "linux")]
+    const BLOCK: usize = 4096;
+
+    #[cfg(target_os = "linux")]
+    extern "C" fn write_seek_and_read(env: *mut u8) {
+        let r = unsafe { &**(env as *const *const Regular) };
+        let file = crate::io::vx_file_open(r.path.as_ptr(), 2);
+        assert!(!file.is_null(), "the file did not open");
+        let (mut count, mut code, mut has_code) = (0u64, 0i32, false);
+        let before = switches_of_this_thread();
+        for k in 0..64u8 {
+            let block = [k; BLOCK];
+            let status = unsafe {
+                crate::io::_vx_file_try_write(
+                    file,
+                    block.as_ptr(),
+                    BLOCK as u64,
+                    &mut count,
+                    &mut code,
+                    &mut has_code,
+                )
+            };
+            assert_eq!((status, count), (0, BLOCK as u64), "a write failed");
+        }
+        r.slept_writing
+            .store(switches_of_this_thread() - before, Ordering::SeqCst);
+        let mut position = 0u64;
+        let status = unsafe {
+            crate::io::_vx_file_try_seek(file, 0, 0, &mut position, &mut code, &mut has_code)
+        };
+        assert_eq!((status, position), (0, 0), "the seek failed");
+        let before = switches_of_this_thread();
+        let mut same = true;
+        for k in 0..64u8 {
+            let mut block = [0u8; BLOCK];
+            let status = unsafe {
+                crate::io::_vx_file_try_read(
+                    file,
+                    block.as_mut_ptr(),
+                    BLOCK as u64,
+                    &mut count,
+                    &mut code,
+                    &mut has_code,
+                )
+            };
+            same &= status == 0 && count == BLOCK as u64 && block.iter().all(|&b| b == k);
+        }
+        r.slept_reading
+            .store(switches_of_this_thread() - before, Ordering::SeqCst);
+        r.same.store(same as i64, Ordering::SeqCst);
+        crate::io::vx_file_drop(file);
+    }
+
+    /// On one worker, a task writes 64 blocks to a regular file, seeks to its start, and reads
+    /// the blocks back. The page cache holds them, so each call runs on the worker, which does
+    /// not sleep. A call on a helper thread makes the worker sleep until the call ends. The file
+    /// is beside the test program and not in the temp folder: on tmpfs, a read cannot take only
+    /// the bytes that the page cache holds.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_task_writes_and_reads_a_regular_file_on_its_worker() {
+        let _watchdog = Watchdog::new("a_task_writes_and_reads_a_regular_file_on_its_worker");
+        let beside = std::env::current_exe()
+            .unwrap()
+            .with_file_name(format!("vx-io-test-regular-{}", std::process::id()));
+        let _ = std::fs::remove_file(&beside);
+        let r = Regular {
+            path: CString::new(beside.to_str().unwrap()).unwrap(),
+            slept_writing: AtomicI64::new(-1),
+            slept_reading: AtomicI64::new(-1),
+            same: AtomicI64::new(0),
+        };
+        let group = tasks_begin(Some(Scheduler::start(1, 1)));
+        unsafe {
+            vx_task_start(group, write_seek_and_read, env_with(&r as *const Regular));
+            vx_tasks_end(group);
+        }
+        let _ = std::fs::remove_file(&beside);
+        assert_eq!(
+            r.same.load(Ordering::SeqCst),
+            1,
+            "a read did not give the bytes that the write wrote there"
+        );
+        let slept = r.slept_writing.load(Ordering::SeqCst);
+        assert!(
+            (0..8).contains(&slept),
+            "the worker slept {slept} times in 64 writes"
+        );
+        let slept = r.slept_reading.load(Ordering::SeqCst);
+        assert!(
+            (0..8).contains(&slept),
+            "the worker slept {slept} times in 64 reads"
         );
     }
 
