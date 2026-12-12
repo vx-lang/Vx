@@ -16109,13 +16109,6 @@ struct CheckTensorAllocsPass
     b.create<cf::AssertOp>(loc, f, message);
   }
 
-  static bool isInsideMetalSpawn(Operation *op) {
-    for (Operation *p = op->getParentOp(); p; p = p->getParentOp())
-      if (isa<vx::SpawnOp>(p) && pipelineOfKernel(p) == DevicePipeline::Metal)
-        return true;
-    return false;
-  }
-
   static std::optional<Dim> checkDynamicExtent(OpBuilder &b, Location loc,
                                                Value d, Value &zero64Val) {
     Type i64Ty = b.getI64Type();
@@ -16139,6 +16132,7 @@ struct CheckTensorAllocsPass
       return checkUnsignedConstant(c);
     };
 
+    Value v64;
     if (auto castUI = d.getDefiningOp<arith::IndexCastUIOp>()) {
       Value in = castUI.getIn();
       APInt c;
@@ -16152,32 +16146,42 @@ struct CheckTensorAllocsPass
                                              maxVal);
           b.create<cf::AssertOp>(loc, ok, kOverflowMessage);
         }
-        return Dim{std::nullopt, b.create<arith::IndexCastOp>(loc, i64Ty, d)};
+        v64 = in;
+        if (inTy.getWidth() < 64)
+          v64 = b.create<arith::ExtUIOp>(loc, i64Ty, in);
+        else if (inTy.getWidth() > 64)
+          v64 = b.create<arith::TruncIOp>(loc, i64Ty, in);
+        return Dim{std::nullopt, v64};
       }
     } else if (auto castSI = d.getDefiningOp<arith::IndexCastOp>()) {
       Value in = castSI.getIn();
       APInt c;
       if (matchPattern(in, m_ConstantInt(&c)))
         return checkSignedConstant(c);
-      if (auto inTy = dyn_cast<IntegerType>(in.getType());
-          inTy && inTy.getWidth() > 64) {
-        Value zero = b.create<arith::ConstantOp>(
-            loc, b.getIntegerAttr(inTy, APInt(inTy.getWidth(), 0)));
-        Value nonNeg =
-            b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sge, in, zero);
-        b.create<cf::AssertOp>(loc, nonNeg, kNegativeMessage);
-        Value maxVal = b.create<arith::ConstantOp>(
-            loc, b.getIntegerAttr(inTy, APInt(inTy.getWidth(), kMaxBytes)));
-        Value fits =
-            b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sle, in, maxVal);
-        b.create<cf::AssertOp>(loc, fits, kOverflowMessage);
-        return Dim{std::nullopt, b.create<arith::IndexCastOp>(loc, i64Ty, d)};
+      if (auto inTy = dyn_cast<IntegerType>(in.getType())) {
+        if (inTy.getWidth() > 64) {
+          Value zero = b.create<arith::ConstantOp>(
+              loc, b.getIntegerAttr(inTy, APInt(inTy.getWidth(), 0)));
+          Value nonNeg =
+              b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sge, in, zero);
+          b.create<cf::AssertOp>(loc, nonNeg, kNegativeMessage);
+          Value maxVal = b.create<arith::ConstantOp>(
+              loc, b.getIntegerAttr(inTy, APInt(inTy.getWidth(), kMaxBytes)));
+          Value fits = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sle,
+                                               in, maxVal);
+          b.create<cf::AssertOp>(loc, fits, kOverflowMessage);
+          return Dim{std::nullopt, b.create<arith::TruncIOp>(loc, i64Ty, in)};
+        }
+        v64 = inTy.getWidth() < 64
+                  ? b.create<arith::ExtSIOp>(loc, i64Ty, in).getResult()
+                  : in;
       }
     } else if (std::optional<int64_t> c = getConstantIntValue(d)) {
       return checkSignedConstant(APInt(64, static_cast<uint64_t>(*c)));
     }
 
-    Value v64 = b.create<arith::IndexCastOp>(loc, i64Ty, d);
+    if (!v64)
+      v64 = b.create<arith::IndexCastOp>(loc, i64Ty, d);
     Value nonNeg =
         b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sge, v64, zero64());
     b.create<cf::AssertOp>(loc, nonNeg, kNegativeMessage);
@@ -16322,8 +16326,7 @@ struct CheckTensorAllocsPass
     SmallVector<Operation *> ops;
     getOperation().walk([&](Operation *op) {
       if (isa<memref::AllocOp, vx::AllocOp>(op) &&
-          op->getParentOp()->getDialect()->getNamespace() != "linalg" &&
-          !isInsideMetalSpawn(op))
+          op->getParentOp()->getDialect()->getNamespace() != "linalg")
         ops.push_back(op);
     });
     for (Operation *op : ops)
