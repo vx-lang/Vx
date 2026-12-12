@@ -12,8 +12,9 @@
 // arguments, not its body. A function counts only when
 //
 //   - no parameter can reach memory at all,
-//   - the body writes only plain names in its own frame, and
-//   - every call in it is to another function that counts.
+//   - the body writes only plain names in its own frame, or fields of its own `let`s, and
+//   - every call in it is to another function that counts. A method call on a name of a number
+//     type is a call of that type's method: `x.exp()` on an `f64` is `f64$exp`.
 //
 // So `fn exp_helper(x : f32) -> f32` that wraps `math.exp` in an `mlir!` block counts, and one
 // that takes `&mut Tensor` does not.
@@ -94,114 +95,46 @@ pub fn writes_only_its_frame(
     if f.body.is_empty() || !signature_is_pure(f, decls) {
         return false;
     }
-    // A method call on a parameter of scalar type, such as `x.exp()`, is a call that the
-    // compiler already trusts. A `let` of the same name anywhere in the body may hide the
-    // parameter, so the whole body is scanned first: `let_names`.
-    let mut scalar_params: HashMap<&str, &str> = HashMap::new();
-    for (name, ty) in &f.params {
-        let Type::Scalar(element) = ty else {
-            continue;
-        };
-        let ty_name = match element {
-            ElementType::F32 => "f32",
-            ElementType::F64 => "f64",
-            ElementType::F16 => "f16",
-            ElementType::BF16 => "bf16",
-            _ => continue,
-        };
-        scalar_params.insert(name.as_ref(), ty_name);
-    }
-    let mut let_names = HashSet::new();
-    collect_let_names(&f.body, &mut let_names);
+    // A method call on a parameter of a number type, such as `x.exp()`, is a call of the method
+    // of that type, which the walk can follow by its name.
+    let numbers: HashMap<String, String> = f
+        .params
+        .iter()
+        .filter_map(|(name, ty)| Some((name.to_string(), number_type_name(ty)?)))
+        .collect();
     let walk = Walk {
         decls,
         callee_pure,
         inside_unsafe: false,
-        scalar_params: &scalar_params,
-        let_names: &let_names,
+        numbers: &numbers,
+        lets: &HashSet::new(),
     };
     walk.stmts(&f.body)
 }
 
-/// The names that `stmts` declares with `let`, at any depth. A `let` inside a loop body or a
-/// block inside an expression hides a parameter of the same name, and then `x.exp()` may be a
-/// call to a user method.
-///
-/// Every block is walked exactly once. The first version let the expression visitor descend into
-/// the blocks of an `if` and then descended into them again itself, which doubled the work at
-/// every link of a chain of `else if`: forty links is a million visits, and a program with forty
-/// links is a fixture (`a_long_else_if_chain_compiles_quickly.vx`).
-fn collect_let_names(stmts: &[Statement], names: &mut HashSet<String>) {
-    let mut work: Vec<&[Statement]> = vec![stmts];
-    while let Some(block) = work.pop() {
-        for s in block {
-            match s {
-                Statement::LetDecl(l) => {
-                    names.insert(l.name.to_string());
-                }
-                // A loop's body is one of the blocks `work` walks, so only what surrounds it is
-                // visited here: the expression visitor would otherwise descend into the body too.
-                Statement::ForLoop(f) => {
-                    crate::syntax::visit_expr_pruned(&f.iterable, &mut |e| {
-                        cut_blocks(e, &mut work)
-                    });
-                    for e in &f.invariants {
-                        crate::syntax::visit_expr_pruned(e, &mut |e| cut_blocks(e, &mut work));
-                    }
-                    work.push(&f.body);
-                    continue;
-                }
-                Statement::Loop(l) => {
-                    for e in &l.invariants {
-                        crate::syntax::visit_expr_pruned(e, &mut |e| cut_blocks(e, &mut work));
-                    }
-                    work.push(&l.body);
-                    continue;
-                }
-                _ => {}
-            }
-            crate::syntax::visit_exprs_pruned(std::slice::from_ref(s), &mut |e| {
-                cut_blocks(e, &mut work)
-            });
-        }
+/// The name of the type `ty` in a mangled method name, such as `f64` in `f64$exp`, when `ty` is
+/// a number or a `bool`. `None` for any other type.
+fn number_type_name(ty: &Type) -> Option<String> {
+    use crate::syntax::types::Mangle;
+    match ty {
+        Type::Scalar(ElementType::Generic(_)) => None,
+        Type::Scalar(_) => Some(ty.mangle()),
+        _ => None,
     }
 }
 
-/// The blocks held by an expression: the two arms of an `if`, a `match` arm, and the blocks of
-/// `unsafe`, `comptime`, `spawn on`, and a task. Each is pushed for the caller to walk once, and
-/// the visitor is told not to descend into it.
-fn cut_blocks<'a>(e: &'a Expr, work: &mut Vec<&'a [Statement]>) -> bool {
-    match e {
-        Expr::If(i) => {
-            work.push(&i.then_block);
-            if let Some(b) = &i.else_block {
-                work.push(b);
+/// The names that a `match` pattern binds.
+fn pattern_names(p: &crate::syntax::Pattern, names: &mut Vec<String>) {
+    match p {
+        crate::syntax::Pattern::Identifier(name) => names.push(name.to_string()),
+        crate::syntax::Pattern::EnumVariant {
+            payload: Some(ps), ..
+        } => {
+            for p in ps {
+                pattern_names(p, names);
             }
-            false
         }
-        Expr::Match(m) => {
-            for arm in &m.arms {
-                work.push(&arm.body);
-            }
-            false
-        }
-        Expr::UnsafeBlock(b) => {
-            work.push(&b.stmts);
-            false
-        }
-        Expr::ComptimeBlock(b) => {
-            work.push(&b.stmts);
-            false
-        }
-        Expr::SpawnOn(b) => {
-            work.push(&b.stmts);
-            false
-        }
-        Expr::TaskBlock(b) => {
-            work.push(&b.stmts);
-            false
-        }
-        _ => true,
+        _ => {}
     }
 }
 
@@ -275,17 +208,55 @@ struct Walk<'a> {
     callee_pure: &'a dyn Fn(&str) -> bool,
     /// Inside an `unsafe { }` block, where an `mlir!` block may do anything the program says.
     inside_unsafe: bool,
-    /// The parameters of the walked function whose declared type is `f32`, `f64`, `f16` or
-    /// `bf16`, by name, with the type written as the compiler names it in an intrinsic.
-    scalar_params: &'a HashMap<&'a str, &'a str>,
-    /// Every name that the walked function's body declares with `let`, at any depth. One of
-    /// these hides a parameter of the same name.
-    let_names: &'a HashSet<String>,
+    /// The names in scope whose type is a number or a `bool`: a parameter, or a `let` that
+    /// writes the type. Each maps to the type's name in a mangled method name, such as `f64`.
+    numbers: &'a HashMap<String, String>,
+    /// The names in scope that a `let` of the walked body bound. A field of one is in the
+    /// function's own frame.
+    lets: &'a HashSet<String>,
 }
 
 impl Walk<'_> {
+    /// A block is a scope: a `let` changes what a name means for the statements after it.
     fn stmts(&self, stmts: &[Statement]) -> bool {
-        stmts.iter().all(|s| self.stmt(s))
+        let mut numbers = self.numbers.clone();
+        let mut lets = self.lets.clone();
+        for s in stmts {
+            let walk = Walk {
+                numbers: &numbers,
+                lets: &lets,
+                ..*self
+            };
+            if !walk.stmt(s) {
+                return false;
+            }
+            if let Statement::LetDecl(l) = s {
+                let name = l.name.to_string();
+                match l.ty_ann.as_ref().and_then(number_type_name) {
+                    Some(ty) => numbers.insert(name.clone(), ty),
+                    None => numbers.remove(&name),
+                };
+                lets.insert(name);
+            }
+        }
+        true
+    }
+
+    /// Walk `stmts` with `names` bound to values the walk knows nothing about: a loop variable
+    /// or the bindings of a `match` arm.
+    fn stmts_hiding(&self, names: &[String], stmts: &[Statement]) -> bool {
+        let mut numbers = self.numbers.clone();
+        let mut lets = self.lets.clone();
+        for name in names {
+            numbers.remove(name);
+            lets.remove(name);
+        }
+        Walk {
+            numbers: &numbers,
+            lets: &lets,
+            ..*self
+        }
+        .stmts(stmts)
     }
 
     fn stmt(&self, s: &Statement) -> bool {
@@ -293,15 +264,19 @@ impl Walk<'_> {
             Statement::LetDecl(l) => !self.binds_a_dropped_value(l) && self.expr(&l.expr),
             Statement::Return(r) => r.expr.as_ref().is_none_or(|e| self.expr(e)),
             Statement::ExprStmt(e) => self.expr(&e.expr),
-            Statement::ForLoop(f) => self.expr(&f.iterable) && self.stmts(&f.body),
+            Statement::ForLoop(f) => {
+                self.expr(&f.iterable) && self.stmts_hiding(std::slice::from_ref(&f.iter), &f.body)
+            }
             Statement::Assign(a) => self.plain_target(&a.lhs) && self.expr(&a.rhs),
             Statement::CompoundAssign(a) => self.plain_target(&a.lhs) && self.expr(&a.rhs),
             Statement::Assert(a) => self.expr(&a.expr),
             Statement::Loop(l) => self.stmts(&l.body),
             Statement::Break(_) | Statement::Continue(_) => true,
-            // A macro has not expanded here, so its body is unknown. A drop frees memory that
-            // the function owns, which is a write the caller can see.
-            Statement::MacroCall(_) | Statement::Drop(_) | Statement::Error(_) => false,
+            // The end of a stack slot's lifetime frees nothing.
+            Statement::Drop(d) => d.ends_lifetime && d.call.is_none() && d.expr.is_none(),
+            // A macro has not expanded here, so its body is unknown. Any other drop frees memory
+            // that the function owns, which is a write the caller can see.
+            Statement::MacroCall(_) | Statement::Error(_) => false,
         }
     }
 
@@ -320,32 +295,43 @@ impl Walk<'_> {
         builds_a_dropped_value(e, self.decls)
     }
 
-    /// Whether an assignment writes a name of the function's own frame. An element, a field or
-    /// a place behind a pointer is memory that another pass may reach.
+    /// Whether an assignment writes a name or a field of a `let` of the function's own frame. An
+    /// element, a field of anything else, or a place behind a pointer is memory that another pass
+    /// may reach. A `let` holds no pointer, because the walk refuses every expression that makes
+    /// one: `&x`, a cast to a pointer, and a call or `mlir!` block whose result reaches memory.
     fn plain_target(&self, lhs: &Expr) -> bool {
-        matches!(lhs, Expr::Identifier(_))
+        match lhs {
+            Expr::Identifier(_) => true,
+            Expr::MemberAccess(m) => self.field_of_a_let(&m.base),
+            _ => false,
+        }
+    }
+
+    fn field_of_a_let(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Identifier(id) => self.lets.contains(id.name.as_ref()),
+            Expr::MemberAccess(m) => self.field_of_a_let(&m.base),
+            _ => false,
+        }
     }
 
     fn exprs(&self, es: &[Expr]) -> bool {
         es.iter().all(|e| self.expr(e))
     }
 
-    /// Whether `m` is a call to a scalar method that the compiler already trusts, such as
-    /// `x.exp()`. The receiver must be a scalar parameter of the walked function, and no `let`
-    /// of the body may declare that name: a `let x = ..` makes `x` a different value, whose
-    /// `exp` may be a method the program wrote.
+    /// Whether `m` calls a method of a number that writes only its own frame, such as `x.exp()`
+    /// or `self.bits()`. The receiver must be a name in scope whose type the walk knows: a
+    /// parameter or a `let` of a number type. The method is then the one of that type, by its
+    /// mangled name, as a checked call names it: `f64$exp`.
     fn method_call_is_pure(&self, m: &crate::syntax::MethodCallExpr) -> bool {
         let Expr::Identifier(id) = &*m.base else {
             return false;
         };
-        let Some(ty) = self.scalar_params.get(id.name.as_ref()) else {
+        let Some(ty) = self.numbers.get(id.name.as_ref()) else {
             return false;
         };
-        if self.let_names.contains(id.name.as_ref()) {
-            return false;
-        }
-        crate::hir::check::parallel::parallel_pure_call(&format!("{ty}${}", m.method_name))
-            && self.expr(&m.base)
+        let callee = format!("{ty}${}", m.method_name);
+        (crate::hir::check::parallel::parallel_pure_call(&callee) || (self.callee_pure)(&callee))
             && self.exprs(&m.args)
     }
 
@@ -370,14 +356,22 @@ impl Walk<'_> {
             Expr::RelationalOp(r) => self.expr(&r.lhs) && self.expr(&r.rhs),
             Expr::LogicalOp(l) => self.expr(&l.lhs) && self.expr(&l.rhs),
             Expr::UnaryOp(u) => self.expr(&u.expr),
-            Expr::AsCast(c) => self.expr(&c.expr),
+            // A cast to a pointer would let a `let` hold one, and a field write through it.
+            Expr::AsCast(c) => !self.decls.reaches_memory(&c.target_ty, 0) && self.expr(&c.expr),
             Expr::Range(r) => self.expr(&r.start) && self.expr(&r.end),
             Expr::If(i) => {
                 self.expr(&i.cond)
                     && self.stmts(&i.then_block)
                     && i.else_block.as_ref().is_none_or(|b| self.stmts(b))
             }
-            Expr::Match(m) => self.expr(&m.expr) && m.arms.iter().all(|arm| self.stmts(&arm.body)),
+            Expr::Match(m) => {
+                self.expr(&m.expr)
+                    && m.arms.iter().all(|arm| {
+                        let mut names = Vec::new();
+                        pattern_names(&arm.pattern, &mut names);
+                        self.stmts_hiding(&names, &arm.body)
+                    })
+            }
             // A block is no more than its statements, and inside `unsafe { }` the walk knows that
             // an `mlir!` block there is not one the compiler verified (see `InlineMlir`).
             // The value a block yields can be a temporary too, so its last expression is part of
@@ -406,10 +400,7 @@ impl Walk<'_> {
                     && m.inputs.iter().all(|(_, e, _)| self.expr(e))
                     && !mlir_returns_a_dropped_value(m, self.decls)
             }
-            // A method call has not been rewritten into a call by name at the freeze point. When
-            // the receiver is a parameter of scalar type and no `let` of the body hides that
-            // name, the method is one the compiler already trusts (`x.exp()` is `f32$exp`), and
-            // its arguments are pure, the call is pure. Anything else is left to a later pass.
+            // A method call has not been rewritten into a call by name at the freeze point.
             Expr::MethodCall(m) => self.method_call_is_pure(m),
             Expr::Borrow(_)
             | Expr::Dereference(_)
@@ -593,6 +584,138 @@ mod tests {
              fn shadowing(x : f32) -> f32 { let x = Other { n : x }; return x.exp(); }",
         );
         assert!(!pure.contains("shadowing"));
+    }
+
+    /// The functions that write only their frame, with each method of an impl under its mangled
+    /// name, as the compiler keys them.
+    fn pure_keys(src: &str) -> HashSet<Symbol> {
+        let program = parse(src);
+        let decls = Decls::new(&program.structs, &program.enums);
+        let mut funcs: Vec<(Symbol, &Function)> = program
+            .functions
+            .iter()
+            .map(|f| (f.name.clone(), f))
+            .collect();
+        for ib in &program.impls {
+            for m in &ib.methods {
+                let key = crate::hir::provenance::method_key(ib, m.name.as_ref());
+                funcs.push((key.into(), m));
+            }
+        }
+        functions_writing_only_their_frame(funcs.into_iter(), &decls, &|_| false, &HashSet::new())
+            .into_keys()
+            .collect()
+    }
+
+    #[test]
+    fn a_method_call_on_a_number_follows_the_method() {
+        let pure = pure_keys(
+            "impl f32 { fn twice(self : f32) -> f32 { return self + self; } }
+             impl f32 { fn loud(self : f32) -> f32 { println!(\"{}\", self); return self; } }
+             impl i32 { fn width(self : i32) -> i32 { return 32; } }
+             fn quiet_caller(x : f32) -> f32 { return x.twice(); }
+             fn loud_caller(x : f32) -> f32 { return x.loud(); }
+             fn integer_caller(n : i32) -> i32 { return n.width(); }",
+        );
+        assert!(pure.contains("quiet_caller"));
+        assert!(pure.contains("integer_caller"));
+        // `loud` prints, so a call of it does not count.
+        assert!(!pure.contains("loud_caller"));
+    }
+
+    #[test]
+    fn a_let_with_a_number_type_gives_its_type_to_a_method_call() {
+        let pure = pure_keys(
+            "impl f64 { fn twice(self : f64) -> f64 { return self + self; } }
+             fn typed(x : f64) -> f64 { let one : f64 = 1.0; return one.twice(); }
+             fn untyped(x : f64) -> f64 { let one = 1.0; return one.twice(); }",
+        );
+        assert!(pure.contains("typed"));
+        // The walk does not infer the type of `one`, so it cannot name the method.
+        assert!(!pure.contains("untyped"));
+    }
+
+    #[test]
+    fn a_loop_variable_or_a_match_binding_hides_a_parameter() {
+        // Inside the loop and the arm, `x` is not the `f32` parameter, so `x.exp()` is not
+        // `f32$exp`. After the loop, `x` is the parameter again.
+        let pure = pure_names(
+            "enum Wrap { A(i32) }
+             fn looped(x : f32) -> f32 {
+                 let mut s : f32 = 0.0;
+                 for x in 0..3 { s = x.exp(); }
+                 return s;
+             }
+             fn matched(x : f32, w : Wrap) -> f32 {
+                 match w { Wrap::A(x) => { return x.exp(); } }
+                 return x;
+             }
+             fn after_the_loop(x : f32) -> f32 {
+                 for x in 0..3 { }
+                 return x.exp();
+             }",
+        );
+        assert!(!pure.contains("looped"));
+        assert!(!pure.contains("matched"));
+        assert!(pure.contains("after_the_loop"));
+    }
+
+    #[test]
+    fn a_write_to_a_field_of_a_let_counts() {
+        let pure = pure_names(
+            "struct Pair { a : f32, b : f32 }
+             fn local_field(x : f32) -> f32 {
+                 let mut p = Pair { a : x, b : x };
+                 p.a = p.a + 1.0;
+                 return p.a;
+             }
+             fn parameter_field(p : Pair) -> f32 { p.a = 1.0; return p.a; }",
+        );
+        assert!(pure.contains("local_field"));
+        // Only a `let` is known to be a value of this frame.
+        assert!(!pure.contains("parameter_field"));
+    }
+
+    #[test]
+    fn a_cast_to_a_pointer_stops_a_function() {
+        // The field write through `p` would write memory that another pass may read.
+        let pure = pure_names(
+            "struct Pair { a : f32, b : f32 }
+             fn through_a_cast(address : i64) -> f32 {
+                 let p = address as *mut Pair;
+                 p.a = 1.0;
+                 return 0.0;
+             }
+             fn number_cast(x : i64) -> f32 { let y = x as f32; return y; }",
+        );
+        assert!(!pure.contains("through_a_cast"));
+        assert!(pure.contains("number_cast"));
+    }
+
+    #[test]
+    fn the_end_of_a_lifetime_frees_nothing() {
+        let program = parse("fn f(x : f32) -> f32 { let y = x; return y; }");
+        let decls = Decls::new(&program.structs, &program.enums);
+        let with_drop = |ends_lifetime: bool| {
+            let mut f = program.functions[0].clone();
+            let drop = Statement::Drop(crate::syntax::DropStmt {
+                name: "y".into(),
+                path: Vec::new(),
+                call: None,
+                limit: None,
+                expr: None,
+                flag: None,
+                after_value: true,
+                ends_lifetime,
+                span: crate::syntax::Span::default(),
+                placement: None,
+            });
+            f.body.insert(1, drop);
+            writes_only_its_frame(&f, &decls, &|_| false)
+        };
+        assert!(with_drop(true));
+        // Any other drop frees memory.
+        assert!(!with_drop(false));
     }
 
     #[test]

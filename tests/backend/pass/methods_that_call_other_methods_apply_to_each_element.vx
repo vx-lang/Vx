@@ -1,0 +1,70 @@
+//===- methods_that_call_other_methods_apply_to_each_element.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A method of `core::num` that calls another method, or a helper that writes a field of a local
+// struct, is an `elementwise fn` too. `f64::max` calls `is_nan`, `f64::exp` calls helpers that
+// write fields of a local, and `i32::rotate_left` calls `bits`. The last line applies two of them
+// to vectors. Both code generators compile the program, and the flat one does not fall back to
+// the legacy one.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s
+// RUN: vxc --legacy-codegen %s 2>&1 | FileCheck %s
+// CHECK-NOT: declined
+// CHECK: exp 1 2.718281828459045 0.1353352832366127{{$}}
+// CHECK-NEXT: sin 0 0.8414709848078965 -0.9092974268256817{{$}}
+// CHECK-NEXT: tanh 0 0.7615941559557649 -0.9640275800758169{{$}}
+// CHECK-NEXT: max 0.5 1 0.5 min 0 0.5 -2{{$}}
+// CHECK-NEXT: rotate_left 2 -15 -2{{$}}
+// CHECK-NEXT: saturating_add 2 -7 2147483647{{$}}
+// CHECK-NEXT: wrapping_shl 2 -16 -2{{$}}
+// CHECK-NEXT: count_zeros 31 3 1{{$}}
+// CHECK-NEXT: abs 1 8 2147483647{{$}}
+// CHECK-NEXT: reverse_bits 2147483648 1610612736 isqrt 1 2{{$}}
+// CHECK-NEXT: vector 2.718281828459045 -15{{$}}
+
+import core::num;
+
+fn main() -> i32 {
+  let t : Tensor<f64, [3]> = [0.0, 1.0, -2.0];
+  let e = t.exp();
+  let s = t.sin();
+  let h = t.tanh();
+  println!("exp {} {} {}", e[0], e[1], e[2]);
+  println!("sin {} {} {}", s[0], s[1], s[2]);
+  println!("tanh {} {} {}", h[0], h[1], h[2]);
+  // Each call takes its own tensor of halves: a call moves its argument.
+  let halves : Tensor<f64, [3]> = [0.5, 0.5, 0.5];
+  let more_halves : Tensor<f64, [3]> = [0.5, 0.5, 0.5];
+  let high = t.max(halves);
+  let low = t.min(more_halves);
+  println!("max {} {} {} min {} {} {}", high[0], high[1], high[2], low[0], low[1], low[2]);
+
+  let n : Tensor<i32, [3]> = [1, -8, 2147483647];
+  let r = n.rotate_left(1);
+  let a = n.saturating_add(1);
+  // The count is taken modulo 32, so 33 shifts by 1.
+  let w = n.wrapping_shl(33);
+  let z = n.count_zeros();
+  let m = n.abs();
+  println!("rotate_left {} {} {}", r[0], r[1], r[2]);
+  println!("saturating_add {} {} {}", a[0], a[1], a[2]);
+  println!("wrapping_shl {} {} {}", w[0], w[1], w[2]);
+  println!("count_zeros {} {} {}", z[0], z[1], z[2]);
+  println!("abs {} {} {}", m[0], m[1], m[2]);
+
+  let b : Tensor<u32, [2]> = [1, 6];
+  let rb = b.reverse_bits();
+  let q = b.isqrt();
+  println!("reverse_bits {} {} isqrt {} {}", rb[0], rb[1], q[0], q[1]);
+
+  let v : <2 x f64> = splat(1.0f64);
+  let ev = v.exp();
+  let lanes : <4 x i32> = splat(-8);
+  let rotated = lanes.rotate_left(1);
+  println!("vector {} {}", ev[0], rotated[3]);
+  return 0;
+}
