@@ -497,20 +497,19 @@ pub(crate) struct Poller {
     /// The length of `waiting`, to read with no lock.
     entries: AtomicUsize,
     /// A thread polls the list now. A new entry then writes to the pipe, so that the poll reads
-    /// the list again. A worker sets and clears it under the lock of the ready queue.
+    /// the list again. A worker sets it under the lock of the ready queue.
     polling: AtomicBool,
     wake_read: RawFd,
     /// A byte on this pipe makes the poller read the list again.
     wake_write: RawFd,
-    /// The scheduler whose workers poll this list, or `None` for the list of the vx-io thread.
-    sched: Option<&'static sched::Scheduler>,
 }
 
 static POLLER: OnceLock<&'static Poller> = OnceLock::new();
 
 impl Poller {
-    /// A poller that lives until the program ends.
-    pub(crate) fn new(sched: Option<&'static sched::Scheduler>) -> &'static Poller {
+    /// A poller that lives until the program ends. With `own_thread`, a thread of its own polls
+    /// the list all the time, as the vx-io thread does.
+    pub(crate) fn new(own_thread: bool) -> &'static Poller {
         let mut pipe = [0; 2];
         assert_eq!(
             unsafe { libc::pipe(pipe.as_mut_ptr()) },
@@ -523,11 +522,9 @@ impl Poller {
         Box::leak(Box::new(Poller {
             waiting: Mutex::new(Vec::new()),
             entries: AtomicUsize::new(0),
-            // The vx-io thread polls all the time.
-            polling: AtomicBool::new(sched.is_none()),
+            polling: AtomicBool::new(own_thread),
             wake_read: pipe[0],
             wake_write: pipe[1],
-            sched,
         }))
     }
 
@@ -557,8 +554,6 @@ impl Poller {
         // entry is on the list. So the poll sees the entry, or this sees the poll.
         if self.is_polling() {
             self.interrupt();
-        } else if let Some(s) = self.sched {
-            s.call_a_poller();
         }
     }
 
@@ -1047,7 +1042,7 @@ pub(crate) fn pending() -> bool {
 /// The poller of the vx-io thread. The first call starts the thread.
 fn poller() -> &'static Poller {
     POLLER.get_or_init(|| {
-        let p = Poller::new(None);
+        let p = Poller::new(true);
         std::thread::Builder::new()
             .name("vx-io".into())
             .spawn(move || {

@@ -352,8 +352,11 @@ impl Scheduler {
                 unsafe { (*fiber.0).queued.store(false, Ordering::SeqCst) };
                 self.switches.fetch_add(1, Ordering::SeqCst);
                 self.running.fetch_add(1, Ordering::SeqCst);
-                // This worker leaves the sockets to an idle worker.
-                self.call_a_poller_locked(&ready);
+                // This worker leaves the sockets to an idle worker, when no other worker runs a
+                // task that will come back for the next one.
+                if self.running.load(Ordering::SeqCst) == 1 {
+                    self.call_a_poller_locked(&ready);
+                }
                 return fiber;
             }
             self.idle.fetch_add(1, Ordering::SeqCst);
@@ -376,22 +379,15 @@ impl Scheduler {
         self.poller_called.store(false, Ordering::SeqCst);
         drop(ready);
         let woken = p.poll_once(if block { -1 } else { 0 });
-        let ready = self.ready.lock().unwrap();
         p.set_polling(false);
-        drop(ready);
         TAKES_ONE.with(|t| t.set(block));
         io::wake_words(woken);
         TAKES_ONE.with(|t| t.set(false));
         self.ready.lock().unwrap()
     }
 
-    /// Tasks wait for sockets, and no worker polls them. Wakes an idle worker, which polls.
-    pub(crate) fn call_a_poller(&self) {
-        let ready = self.ready.lock().unwrap();
-        self.call_a_poller_locked(&ready);
-    }
-
-    /// `call_a_poller` for a caller that holds the lock of the queue.
+    /// Tasks wait for sockets, and no worker polls them. Wakes an idle worker, which polls. The
+    /// caller holds the lock of the queue.
     fn call_a_poller_locked(&self, _ready: &MutexGuard<'_, VecDeque<FiberRef>>) {
         let unpolled = self
             .poller_if_made()
@@ -406,11 +402,11 @@ impl Scheduler {
 
     /// The poller of the sockets that the tasks wait for. A scheduler with a seed has no
     /// workers to poll, so it has none.
-    pub(crate) fn poller(&'static self) -> Option<&'static Poller> {
+    pub(crate) fn poller(&self) -> Option<&'static Poller> {
         if self.random.is_some() {
             return None;
         }
-        Some(self.poller.get_or_init(|| Poller::new(Some(self))))
+        Some(self.poller.get_or_init(|| Poller::new(false)))
     }
 
     /// The poller, if a task waited for a socket before.
