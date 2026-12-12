@@ -587,8 +587,13 @@ impl SmtProver {
             // in SMT, so it cannot be the name of a variable: `p_x` was both.
             Expr::MemberAccess(m) => {
                 let base = self.lower_expr(&m.base, type_of, None, None)?;
-                let want = want.or(type_of(expr).map(|_| Sort::Int));
-                self.name(&format!("{}.{}", base.replace('|', ""), m.member), want)
+                let int = type_of(expr);
+                let want = want.or(int.as_ref().map(|_| Sort::Int));
+                let name = self.name(&format!("{}.{}", base.replace('|', ""), m.member), want)?;
+                if let Some((ty, true)) = int {
+                    self.ranges.insert(name.clone(), ty);
+                }
+                Ok(name)
             }
             Expr::IndexAccess(i) => {
                 let base = self.lower_expr(&i.base, type_of, None, None)?;
@@ -676,6 +681,7 @@ const NUMBERED_NAMES: &[&str] = &[
     "$body_",
     "$call_",
     "$old_",
+    "$gone_",
     "discarded.",
     "overflow.undefined.",
     "quotient.undefined.",
