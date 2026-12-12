@@ -578,9 +578,8 @@ For the second runtime, all together:
 
 After that:
 
-- An I/O event loop on epoll or kqueue, with a thread pool or io_uring for files. `std/net.vx`
-  then calls it, not the blocking `extern` calls that it uses today. Until then, network I/O blocks
-  its OS thread.
+- An I/O event loop on epoll or kqueue, with a thread pool or io_uring for files. Now a task that
+  waits for a socket parks, and a worker with no ready task polls the sockets with `poll(2)`.
 
 ## 7. Security
 
