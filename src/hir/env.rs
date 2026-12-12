@@ -22,6 +22,7 @@
 // parameter that threaded through ~36 checker signatures (#279 R3).
 //
 //===----------------------------------------------------------------------===//
+use crate::hir::call_graph::{run_level, CallGraph};
 use crate::syntax::*;
 use std::collections::{HashMap, HashSet};
 
@@ -442,7 +443,7 @@ impl<'a> GlobalAstEnv<'a> {
             .chain(env.generic_functions.values().map(|(f, _)| *f))
             .collect();
         let mut functions = crate::hir::provenance::provenance_map(funcs.iter().copied(), decls);
-        crate::hir::provenance::refine_through_calls(&funcs, decls, &mut functions);
+        crate::hir::provenance::refine_through_calls(&funcs, decls, &mut functions, false);
         let methods = crate::hir::provenance::method_provenance_map(
             env.impls.values().flatten().copied(),
             decls,
@@ -482,6 +483,7 @@ impl<'a> GlobalAstEnv<'a> {
             &env.decls,
             &env.return_provenances,
             written,
+            false,
         );
         // A `frees` clause is in the signature too. The compiler trusts one on an `extern`
         // function, because it cannot read the body.
@@ -499,7 +501,7 @@ impl<'a> GlobalAstEnv<'a> {
             )
             .filter(|(_, bits)| *bits != 0)
             .collect();
-        env.not_freed = env.infer_not_freed(&plain, written);
+        env.not_freed = env.infer_not_freed(&plain, written, false);
         // Build the transfer-cost graph once, now that `topologies` is populated. It used to be
         // built inside `TypeChecker::new` -- that is, once per *function* -- where it ran the
         // all-pairs shortest-path precompute twice (once in `default()`, once in
@@ -536,6 +538,15 @@ impl<'a> GlobalAstEnv<'a> {
     /// precision. Idempotent — overwrites any existing entry. A function whose summary cannot be
     /// computed (no body) is left absent, i.e. conservative `AnyParam` at lookup.
     pub fn annotate_return_provenances(&mut self, modules: &[Program]) {
+        self.annotate_return_provenances_with_parallelism(modules, false);
+    }
+
+    /// As above, with optional parallel processing of independent call-graph components.
+    pub fn annotate_return_provenances_with_parallelism(
+        &mut self,
+        modules: &[Program],
+        parallel: bool,
+    ) {
         let funcs: Vec<&Function> = modules.iter().flat_map(|m| m.functions.iter()).collect();
         self.return_provenances
             .extend(crate::hir::provenance::provenance_map(
@@ -546,6 +557,7 @@ impl<'a> GlobalAstEnv<'a> {
             &funcs,
             &self.decls,
             &mut self.return_provenances,
+            parallel,
         );
         // A method that calls a free function reads the summaries just made.
         self.method_provenances = crate::hir::provenance::method_provenance_map(
@@ -581,20 +593,32 @@ impl<'a> GlobalAstEnv<'a> {
             &self.decls,
             &self.return_provenances,
             std::mem::take(&mut self.not_kept),
+            parallel,
         );
         let written = std::mem::take(&mut self.not_freed);
-        self.not_freed = self.infer_not_freed(&plain, written);
+        self.not_freed = self.infer_not_freed(&plain, written, parallel);
     }
 
     /// The `!frees` bits of each function: the written ones, `written`, and those that the walk
-    /// proves for each function in `funcs`. A bit that the walk proves lets the walk of a caller
-    /// prove more, so the walk runs again until nothing changes. Each pass reads only bits proved
-    /// before it, so each bit stays sound.
+    /// proves for each function in `funcs`. A function reads its callees' bits, so the calls are
+    /// grouped into strongly connected components and scheduled in dependency levels: every
+    /// callee's component comes before the components that call it. Within a level the components
+    /// are independent, so they run on the thread pool, each reading an immutable snapshot of the
+    /// bits proved for earlier levels. A component that is a cycle repeats until its own bits stop
+    /// changing. A bit that the walk proves lets the walk of a caller prove more, so this reaches
+    /// the least fixed point; each level reads only bits proved before it, so each bit is sound.
     fn infer_not_freed(
         &self,
         funcs: &[&Function],
         mut bits: HashMap<crate::symbol::Symbol, u32>,
+        parallel: bool,
     ) -> HashMap<crate::symbol::Symbol, u32> {
+        // `build` is handed signature-only modules in the pipeline, and the IDE path can be too.
+        // An empty body proves no bit, so a call graph over them would only allocate.
+        if funcs.iter().all(|f| f.body.is_empty()) {
+            return bits;
+        }
+
         let returns = |name: &str| {
             self.functions.get(name).map(|f| f.0.clone()).or_else(|| {
                 self.generic_functions
@@ -602,35 +626,95 @@ impl<'a> GlobalAstEnv<'a> {
                     .map(|(f, _)| f.return_type.clone())
             })
         };
-        for _ in 0..16 {
-            let mut changed = false;
-            for f in funcs {
-                let inferred = {
-                    let callee = |name: &str| {
-                        Some(crate::hir::frees::Callee {
-                            not_freed: bits.get(name).copied().unwrap_or(0),
-                            returns: returns(name)?,
-                            shown: name.to_string(),
-                        })
-                    };
-                    crate::hir::frees::inferred_not_freed(f, &self.decls, &callee)
-                        & !crate::hir::check::pointer_clauses::frees_clause_params(
-                            &f.params, &f.ensures,
-                        )
-                };
-                let old = bits.get(&f.name).copied().unwrap_or(0);
-                if old | inferred != old {
-                    bits.insert(f.name.clone(), old | inferred);
-                    changed = true;
+
+        let graph = CallGraph::new(funcs);
+        let components = graph.strongly_connected_components();
+        let levels = graph.dependency_levels(&components);
+
+        let functions_by_name: HashMap<_, _> = funcs.iter().map(|f| (f.name.clone(), *f)).collect();
+
+        for level in &levels {
+            let component_results = {
+                let snapshot = &bits;
+
+                run_level(level, parallel, |component_idx: usize| {
+                    let component = &components[component_idx];
+
+                    let mut local_bits: HashMap<_, _> = component
+                        .iter()
+                        .map(|name| (name.clone(), snapshot.get(name).copied().unwrap_or(0)))
+                        .collect();
+
+                    let recursive = component.len() > 1
+                        || component.first().is_some_and(|name| {
+                            graph
+                                .callees
+                                .get(name)
+                                .is_some_and(|callees| callees.contains(name))
+                        });
+
+                    loop {
+                        let mut changed = false;
+
+                        for name in component {
+                            let f = functions_by_name
+                                .get(name)
+                                .copied()
+                                .expect("SCC function must exist");
+
+                            let inferred = {
+                                let callee = |callee_name: &str| {
+                                    let not_freed = local_bits
+                                        .get(callee_name)
+                                        .or_else(|| snapshot.get(callee_name))
+                                        .copied()
+                                        .unwrap_or(0);
+
+                                    Some(crate::hir::frees::Callee {
+                                        not_freed,
+                                        returns: returns(callee_name)?,
+                                        shown: callee_name.to_string(),
+                                    })
+                                };
+
+                                crate::hir::frees::inferred_not_freed(f, &self.decls, &callee)
+                                    & !crate::hir::check::pointer_clauses::frees_clause_params(
+                                        &f.params, &f.ensures,
+                                    )
+                            };
+
+                            let old = local_bits.get(&f.name).copied().unwrap_or(0);
+
+                            let new = old | inferred;
+
+                            if new != old {
+                                local_bits.insert(f.name.clone(), new);
+                                changed = true;
+                            }
+                        }
+
+                        if !recursive || !changed {
+                            break;
+                        }
+                    }
+
+                    component
+                        .iter()
+                        .map(|name| (name.clone(), local_bits.get(name).copied().unwrap_or(0)))
+                        .collect::<Vec<_>>()
+                })
+            };
+
+            for component_result in component_results {
+                for (name, inferred) in component_result {
+                    let old = bits.get(&name).copied().unwrap_or(0);
+                    bits.insert(name, old | inferred);
                 }
             }
-            if !changed {
-                break;
-            }
         }
+
         bits
     }
-
     /// Fill [`GlobalAstEnv::comptime_bodies`] from modules that still carry bodies.
     ///
     /// Only what compile-time evaluation could reach is copied: the names mentioned in an
@@ -3408,5 +3492,599 @@ mod spawn_pure_freeze_tests {
             env.spawn_pure.contains_key("call_it"),
             "the refill must add the entry module's bodies"
         );
+    }
+}
+
+#[cfg(test)]
+mod call_graph_tests {
+    use super::*;
+    use crate::symbol::Symbol;
+
+    fn parse(source: &str) -> crate::syntax::Program {
+        let mut lexer = crate::lexer::Lexer::new(source);
+        let tokens = lexer.tokenize();
+        let mut parser = crate::parser::Parser::new(&tokens, source);
+
+        parser.parse().expect("test source should parse")
+    }
+
+    fn build_graph(source: &str) -> CallGraph {
+        let program = parse(source);
+
+        let functions: Vec<&Function> = program.functions.iter().collect();
+
+        CallGraph::new(&functions)
+    }
+
+    fn assert_edges(graph: &HashMap<Symbol, HashSet<Symbol>>, function: &str, expected: &[&str]) {
+        let actual = graph
+            .get(function)
+            .unwrap_or_else(|| panic!("missing graph node: {function}"));
+
+        let expected: HashSet<Symbol> = expected.iter().map(|name| (*name).into()).collect();
+
+        assert_eq!(
+            actual, &expected,
+            "unexpected adjacency for function {function}"
+        );
+    }
+
+    fn assert_components(components: &[Vec<Symbol>], expected: &[&[&str]]) {
+        let actual: Vec<HashSet<Symbol>> = components
+            .iter()
+            .map(|component| component.iter().cloned().collect())
+            .collect();
+
+        assert_eq!(actual.len(), expected.len());
+
+        for expected_component in expected {
+            let expected_set: HashSet<Symbol> = expected_component
+                .iter()
+                .map(|name| (*name).into())
+                .collect();
+
+            assert!(
+                actual.contains(&expected_set),
+                "missing SCC: {:?}",
+                expected_component
+            );
+        }
+    }
+
+    fn component_index(components: &[Vec<Symbol>], name: &str) -> usize {
+        let symbol: Symbol = name.into();
+
+        components
+            .iter()
+            .position(|component| component.contains(&symbol))
+            .unwrap_or_else(|| panic!("function {name} not found in any SCC"))
+    }
+
+    fn infer_source(source: &str, parallel: bool) -> HashMap<Symbol, u32> {
+        let modules = [parse(source)];
+
+        let env = GlobalAstEnv::build(&modules);
+
+        let funcs: Vec<&Function> = modules
+            .iter()
+            .flat_map(|module| module.functions.iter())
+            .collect();
+
+        env.infer_not_freed(&funcs, HashMap::new(), parallel)
+    }
+
+    fn infer_not_kept_source(source: &str, parallel: bool) -> HashMap<Symbol, u32> {
+        let modules = [parse(source)];
+
+        let env = GlobalAstEnv::build(&modules);
+
+        let funcs: Vec<&Function> = modules
+            .iter()
+            .flat_map(|module| module.functions.iter())
+            .collect();
+
+        crate::hir::check::borrow_clauses::infer_not_kept_all(
+            &funcs,
+            &env.decls,
+            &env.return_provenances,
+            HashMap::new(),
+            parallel,
+        )
+    }
+
+    #[test]
+    fn builds_forward_and_reverse_adjacency() {
+        let graph = build_graph(
+            r#"
+            fn a() -> i32 {
+                b();
+                c();
+                return 0;
+            }
+
+            fn b() -> i32 {
+                d();
+                return 0;
+            }
+
+            fn c() -> i32 {
+                d();
+                return 0;
+            }
+
+            fn d() -> i32 {
+                return 0;
+            }
+            "#,
+        );
+
+        assert_edges(&graph.callees, "a", &["b", "c"]);
+        assert_edges(&graph.callees, "b", &["d"]);
+        assert_edges(&graph.callees, "c", &["d"]);
+        assert_edges(&graph.callees, "d", &[]);
+
+        assert_edges(&graph.callers, "a", &[]);
+        assert_edges(&graph.callers, "b", &["a"]);
+        assert_edges(&graph.callers, "c", &["a"]);
+        assert_edges(&graph.callers, "d", &["b", "c"]);
+    }
+
+    #[test]
+    fn handles_recursive_dependencies() {
+        let graph = build_graph(
+            r#"
+            fn a() -> i32 {
+                a();
+                b();
+                return 0;
+            }
+
+            fn b() -> i32 {
+                a();
+                return 0;
+            }
+            "#,
+        );
+
+        assert_edges(&graph.callees, "a", &["a", "b"]);
+        assert_edges(&graph.callees, "b", &["a"]);
+
+        assert_edges(&graph.callers, "a", &["a", "b"]);
+        assert_edges(&graph.callers, "b", &["a"]);
+    }
+
+    #[test]
+    fn finds_calls_inside_nested_expressions() {
+        let graph = build_graph(
+            r#"
+            fn a() -> i32 {
+                if true {
+                    b();
+                }
+
+                return outer(inner());
+            }
+
+            fn b() -> i32 {
+                return 0;
+            }
+
+            fn outer(x: i32) -> i32 {
+                return x;
+            }
+
+            fn inner() -> i32 {
+                return 0;
+            }
+            "#,
+        );
+
+        assert_edges(&graph.callees, "a", &["b", "outer", "inner"]);
+    }
+
+    #[test]
+    fn does_not_collect_calls_inside_closures() {
+        let graph = build_graph(
+            r#"
+            fn a() -> i32 {
+                let callback = || {
+                    b();
+                };
+
+                return 0;
+            }
+
+            fn b() -> i32 {
+                return 0;
+            }
+            "#,
+        );
+
+        assert_edges(&graph.callees, "a", &[]);
+        assert_edges(&graph.callers, "b", &[]);
+    }
+
+    #[test]
+    fn ignores_callees_outside_the_graph() {
+        let graph = build_graph(
+            r#"
+            fn a() -> i32 {
+                external_function();
+                return 0;
+            }
+            "#,
+        );
+
+        assert_edges(&graph.callees, "a", &[]);
+
+        assert!(
+            !graph.callers.contains_key("external_function"),
+            "external functions must not become graph nodes"
+        );
+    }
+
+    #[test]
+    fn scc_linear_call_chain() {
+        let graph = build_graph(
+            r#"
+            fn a() -> i32 {
+                b();
+                return 0;
+            }
+
+            fn b() -> i32 {
+                c();
+                return 0;
+            }
+
+            fn c() -> i32 {
+                return 0;
+            }
+            "#,
+        );
+
+        let components = graph.strongly_connected_components();
+
+        assert_components(&components, &[&["a"], &["b"], &["c"]]);
+    }
+
+    #[test]
+    fn scc_mutually_recursive_functions() {
+        let graph = build_graph(
+            r#"
+            fn a() -> i32 {
+                b();
+                return 0;
+            }
+
+            fn b() -> i32 {
+                a();
+                return 0;
+            }
+            "#,
+        );
+
+        let components = graph.strongly_connected_components();
+
+        assert_components(&components, &[&["a", "b"]]);
+
+        assert_eq!(components.len(), 1);
+    }
+
+    #[test]
+    fn scc_independent_recursive_components() {
+        let graph = build_graph(
+            r#"
+            fn a() -> i32 {
+                b();
+                return 0;
+            }
+
+            fn b() -> i32 {
+                a();
+                return 0;
+            }
+
+            fn c() -> i32 {
+                d();
+                return 0;
+            }
+
+            fn d() -> i32 {
+                c();
+                return 0;
+            }
+            "#,
+        );
+
+        let components = graph.strongly_connected_components();
+
+        assert_components(&components, &[&["a", "b"], &["c", "d"]]);
+
+        assert_eq!(components.len(), 2);
+    }
+
+    #[test]
+    fn scc_recursive_component_with_outgoing_dependency() {
+        let graph = build_graph(
+            r#"
+            fn a() -> i32 {
+                b();
+                return 0;
+            }
+
+            fn b() -> i32 {
+                a();
+                c();
+                return 0;
+            }
+
+            fn c() -> i32 {
+                d();
+                return 0;
+            }
+
+            fn d() -> i32 {
+                return 0;
+            }
+            "#,
+        );
+
+        let components = graph.strongly_connected_components();
+
+        assert_components(&components, &[&["a", "b"], &["c"], &["d"]]);
+
+        let ab = component_index(&components, "a");
+        let b = component_index(&components, "b");
+        let c = component_index(&components, "c");
+        let d = component_index(&components, "d");
+
+        assert_eq!(ab, b);
+
+        assert!(d < c);
+        assert!(c < ab);
+    }
+
+    #[test]
+    fn dependency_levels_process_callees_before_callers() {
+        let graph = build_graph(
+            r#"
+            fn a() -> i32 {
+                c();
+                return 0;
+            }
+
+            fn b() -> i32 {
+                c();
+                return 0;
+            }
+
+            fn c() -> i32 {
+                return 0;
+            }
+
+            fn d() -> i32 {
+                return 0;
+            }
+            "#,
+        );
+
+        let components = graph.strongly_connected_components();
+        let levels = graph.dependency_levels(&components);
+
+        assert_eq!(levels.len(), 2);
+
+        let names_at_level = |level: &[usize]| -> HashSet<Symbol> {
+            level
+                .iter()
+                .flat_map(|&index| components[index].iter().cloned())
+                .collect()
+        };
+
+        let first = names_at_level(&levels[0]);
+        let second = names_at_level(&levels[1]);
+
+        let expected_first: HashSet<Symbol> = ["c", "d"].iter().map(|s| (*s).into()).collect();
+
+        let expected_second: HashSet<Symbol> = ["a", "b"].iter().map(|s| (*s).into()).collect();
+
+        assert_eq!(first, expected_first);
+        assert_eq!(second, expected_second);
+    }
+
+    #[test]
+    fn infer_not_freed_long_chain_propagates_past_16() {
+        const N: usize = 40;
+
+        let mut source = String::new();
+
+        for i in 0..N - 1 {
+            source.push_str(&format!(
+                "fn chain_{i}(p: *mut i32) -> i32 {{
+                    chain_{}(p);
+                    return 0;
+                }}\n",
+                i + 1
+            ));
+        }
+
+        source.push_str(&format!(
+            "fn chain_{}(p: *mut i32) -> i32 {{
+                return 0;
+            }}\n",
+            N - 1
+        ));
+
+        let sequential = infer_source(&source, false);
+        let parallel = infer_source(&source, true);
+
+        assert_eq!(sequential, parallel);
+
+        for i in 0..N {
+            let name = format!("chain_{i}");
+
+            assert_eq!(
+                sequential.get(name.as_str()).copied().unwrap_or(0),
+                1,
+                "{name} should infer !frees for parameter 0"
+            );
+        }
+    }
+
+    #[test]
+    fn infer_not_kept_long_chain_propagates_past_16() {
+        const N: usize = 40;
+
+        let mut source = String::new();
+
+        for i in 0..N - 1 {
+            source.push_str(&format!(
+                "fn chain_{i}(p: *mut *mut i32) -> i32 {{
+                    chain_{}(p);
+                    return 0;
+                }}\n",
+                i + 1
+            ));
+        }
+
+        source.push_str(&format!(
+            "fn chain_{}(p: *mut *mut i32) -> i32 {{
+                return 0;
+            }}\n",
+            N - 1
+        ));
+
+        let sequential = infer_not_kept_source(&source, false);
+        let parallel = infer_not_kept_source(&source, true);
+
+        assert_eq!(sequential, parallel);
+
+        for i in 0..N {
+            let name = format!("chain_{i}");
+
+            assert_eq!(
+                sequential.get(name.as_str()).copied().unwrap_or(0),
+                1,
+                "{name} should infer !keeps for parameter 0"
+            );
+        }
+    }
+
+    #[test]
+    fn infer_not_kept_parallel_matches_sequential_on_dag() {
+        let source = r#"
+            fn leaf(p: *mut *mut i32) -> i32 {
+                return 0;
+            }
+
+            fn left(p: *mut *mut i32) -> i32 {
+                leaf(p);
+                return 0;
+            }
+
+            fn right(p: *mut *mut i32) -> i32 {
+                leaf(p);
+                return 0;
+            }
+
+            fn top(p: *mut *mut i32) -> i32 {
+                right(p);
+                return 0;
+            }
+
+            fn again(p: *mut *mut i32) -> i32 {
+                again(p);
+                return 0;
+            }
+        "#;
+
+        let sequential = infer_not_kept_source(source, false);
+        let parallel = infer_not_kept_source(source, true);
+
+        assert_eq!(sequential, parallel);
+
+        for name in ["leaf", "left", "right", "top"] {
+            assert_eq!(
+                sequential.get(name).copied().unwrap_or(0),
+                1,
+                "{name} should infer !keeps for parameter 0"
+            );
+        }
+
+        assert_eq!(
+            sequential.get("again").copied().unwrap_or(0),
+            0,
+            "a self-call keeps its parameter until the fixed point settles"
+        );
+    }
+
+    #[test]
+    fn infer_not_freed_recursive_scc_reaches_fixed_point() {
+        let source = r#"
+            fn alpha(
+                p: *mut i32,
+                seed: *mut i32
+            ) -> i32 {
+                beta(p);
+                return 0;
+            }
+
+            fn beta(p: *mut i32) -> i32 {
+                alpha(0 as *mut i32, p);
+                return 0;
+            }
+        "#;
+
+        let sequential = infer_source(source, false);
+        let parallel = infer_source(source, true);
+
+        assert_eq!(sequential, parallel);
+        assert_eq!(sequential.get("alpha").copied().unwrap_or(0), 0b11);
+
+        assert_eq!(sequential.get("beta").copied().unwrap_or(0), 0b1);
+    }
+
+    #[test]
+    fn infer_not_freed_parallel_matches_sequential_on_dag() {
+        let source = r#"
+            fn root_a(p: *mut i32) -> i32 {
+                shared(p);
+                return 0;
+            }
+
+            fn root_b(p: *mut i32) -> i32 {
+                shared(p);
+                return 0;
+            }
+
+            fn root_c(p: *mut i32) -> i32 {
+                independent(p);
+                return 0;
+            }
+
+            fn shared(p: *mut i32) -> i32 {
+                return 0;
+            }
+
+            fn independent(p: *mut i32) -> i32 {
+                return 0;
+            }
+        "#;
+
+        let sequential = infer_source(source, false);
+        let parallel = infer_source(source, true);
+
+        assert_eq!(
+            sequential, parallel,
+            "parallel inference must match sequential inference"
+        );
+
+        for name in ["root_a", "root_b", "root_c", "shared", "independent"] {
+            assert_eq!(
+                sequential.get(name).copied().unwrap_or(0),
+                1,
+                "{name} should infer !frees"
+            );
+        }
     }
 }

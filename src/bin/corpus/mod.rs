@@ -160,7 +160,7 @@ const CARRIERS_PER_MODULE: usize = 2;
 /// hypothetical: the first version of this generator named its parameters `p0..p3`, which tripped
 /// W1009 and printed a warning line per parameter from inside the timed region; renaming them to
 /// `_p0..` changed no parameter, so the fix appeared to do nothing until this constant existed.
-const GENERATOR_VERSION: u32 = 5;
+const GENERATOR_VERSION: u32 = 6;
 
 fn splitmix64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -373,7 +373,7 @@ fn module_source(p: &CorpusParams, m: usize) -> (String, Vec<Vec<String>>) {
     // The call target dependents reach for: a fixed name and a fixed scalar signature, so a
     // dependency is one call rather than a reconstruction of the callee's struct parameters.
     s.push_str(&format!(
-        "fn m{m}_leaf(v: i32) -> i32 {{\n  return v + {m};\n}}\n\n"
+        "pub fn m{m}_leaf(v: i32) -> i32 {{\n  return v + {m};\n}}\n\n"
     ));
 
     // The module-local nominal vocabulary. These serve as both the plain-slot type and the local
