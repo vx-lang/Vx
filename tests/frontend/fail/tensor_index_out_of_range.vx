@@ -6,7 +6,8 @@
 //
 //===----------------------------------------------------------------------===//
 // A tensor index past the end is an error when the compiler knows the size and the largest
-// value of the index: a constant, or the variable of a `for` loop over a constant range.
+// value of the index: a constant, the variable of a `for` loop over a constant range, or a
+// variable that an `if` keeps below a variable with a known value.
 // A row is its own size: `t[0][j]` cannot reach into the next row.
 //
 // RUN: not vxc %s 2>&1 | FileCheck %s
@@ -26,6 +27,13 @@ fn too_far() -> i32 {
     // CHECK: E8003] at {{.*}}tensor_index_out_of_range.vx:[[@LINE+1]]:{{.*}}index `i` can be 4, which is out of range: this dimension has 4 elements
     v[i] = 1.0;
   }
+  let k = 5;
+  for j in 0..9 {
+    if j < k {
+      // CHECK: E8003] at {{.*}}tensor_index_out_of_range.vx:[[@LINE+1]]:{{.*}}index `j` can be 4, which is out of range: this dimension has 3 elements
+      t[0][j] = 1.0;
+    }
+  }
   return 0;
 }
 
@@ -40,6 +48,12 @@ fn in_range(n : i32) -> f32 {
   for j in 0..12 {
     let j = j / 4;
     t[1][j] = 2.0;
+  }
+  let k = 3;
+  for j in 0..9 {
+    if j < k {
+      t[1][j] = 3.0;
+    }
   }
   return t[1][2] + t[0][n];
 }
