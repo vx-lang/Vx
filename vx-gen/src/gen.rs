@@ -752,8 +752,8 @@ impl Generator<'_> {
                 // Favour a struct with a field of the wanted type, so the arm can read it from
                 // the bound value.
                 let mut inners = self.option_inners();
-                for s in 0..self.prog.structs.len() {
-                    if self.prog.structs[s].fields.contains(&want) {
+                for (s, def) in self.prog.structs.iter().enumerate() {
+                    if def.fields.contains(&want) {
                         inners.extend([Ty::Struct(s), Ty::Struct(s), Ty::Struct(s)]);
                     }
                 }
