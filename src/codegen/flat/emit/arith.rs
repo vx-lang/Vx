@@ -483,7 +483,10 @@ impl FnEmit<'_> {
                 ins.opcode,
                 Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Div
             );
-        if !whole && !elem.is_float() {
+        // Integer and bool elements take two operands of one type: two tensors, or a tensor and
+        // a number.
+        let one_type = same(&ea) && same(&eb);
+        if !elem.is_float() && !one_type {
             return Err(Decline::TypeNotModelled {
                 what: "an elementwise op on non-float elements",
             });

@@ -2932,8 +2932,15 @@ impl<'a> TypeChecker<'a> {
                     .expect("a field with a holder has a root"),
             );
         }
+        // `t += 10` on a tensor: a number with no written type takes the element type.
+        let expected = match Self::shaped_element(&lhs_ty) {
+            Some(e) if op.is_some() && crate::hir::expr::is_untyped_numeric_literal(rhs) => {
+                Type::Scalar(e)
+            }
+            _ => lhs_ty.clone(),
+        };
         let mut rhs_ty = self.check_whole_value(rhs, |c, e| {
-            c.check_expr_expecting(e, Some(lhs_ty.clone()), consume && !copies_into_tensor)
+            c.check_expr_expecting(e, Some(expected.clone()), consume && !copies_into_tensor)
         });
         self.borrow.overwritten_on_branch = prev_overwritten;
         if op.is_none() && projected {
@@ -3026,10 +3033,14 @@ impl<'a> TypeChecker<'a> {
                 return false;
             }
         }
+        // `t += 2` on a tensor applies the number to each element, as `t + 2` does.
+        let number_beside_tensor = op.is_some_and(|o| *o != BinaryOp::MatMul)
+            && Self::number_beside_tensor(&lhs_ty, &rhs_ty);
         // A moved variable reads as `Unknown`, and E4001 already reported it. A place of type
         // `Unknown`, such as a lane with an index out of range, has its error too.
         if rhs_ty != Type::Unknown
             && lhs_ty != Type::Unknown
+            && !number_beside_tensor
             && !self.is_assignable(&lhs_ty, &rhs_ty)
         {
             // Named types and a location, like every other type error: this fires on a
