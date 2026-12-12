@@ -1,0 +1,58 @@
+// In Metal, `ushort * ushort` gives a signed `int`, and that `int` can overflow.
+// Only scalar i16 and u16 products cast to `uint`. The test needs no GPU.
+//
+// RUN: vxc %s --host default --machine fleet/m4-uma.vx --emit-msl -o %t.metal
+// RUN: FileCheck %s --input-file=%t.metal
+// RUN: vxc %s --legacy-codegen --host default --machine fleet/m4-uma.vx --emit-msl -o %t.ast.metal
+// RUN: FileCheck %s --input-file=%t.ast.metal
+
+// CHECK-LABEL: // vx.kernel mul_on_gpu
+// CHECK-DAG: short {{v[0-9]+}} = (short)((uint)(ushort)p2 * (uint)(ushort)p3);
+// CHECK-DAG: short {{v[0-9]+}} = (short)((uint)(ushort)p4 * (uint)(ushort)p5);
+pub fn mul_on_gpu(signed : &mut Tensor<i16, [?], Memory::HBM>, unsigned : &mut Tensor<u16, [?], Memory::HBM>, a : i16, b : i16, c : u16, d : u16) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      for l in 0..32 across lanes(32) {
+        signed[l] = a * b;
+        unsigned[l] = c * d;
+      }
+    }
+  }
+  return;
+}
+
+// CHECK-LABEL: // vx.kernel mul_in_mlir
+// CHECK: short4 {{v[0-9]+}} = (short4)((ushort4)[[V:v[0-9]+]] * (ushort4)[[V]]);
+// CHECK: short [[Y:v[0-9]+]] = (short)((uint)(ushort)[[X:v[0-9]+]] * (uint)(ushort)[[X]]);
+// CHECK: short {{v[0-9]+}} = (short)((ushort)[[X]] + (ushort)[[Y]]);
+// CHECK: char {{v[0-9]+}} = (char)((uchar)[[A8:v[0-9]+]] * (uchar)[[A8]]);
+// CHECK: int {{v[0-9]+}} = (int)((uint)[[A32:v[0-9]+]] * (uint)[[A32]]);
+// CHECK: long {{v[0-9]+}} = (long)((ulong)[[A64:v[0-9]+]] * (ulong)[[A64]]);
+pub fn mul_in_mlir(out : &mut Tensor<i64, [?], Memory::HBM>, a : &Tensor<i16, [?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for blk in 0..1 across blocks {
+      for l in 0..32 across lanes(32) {
+        out[l] = unsafe { mlir!( inputs : (%a = a : memref<?xi16>, %l = l : i32), returns : i64, dialects : ["arith", "vector", "memref"], ensures : [reads_only(a)]) {
+            %k = arith.index_cast %l : i32 to index
+            %v = vector.load %a[%k] : memref<?xi16>, vector<4xi16>
+            %squares = arith.muli %v, %v : vector<4xi16>
+            %x = vector.extract %squares[0] : i16 from vector<4xi16>
+            %y = arith.muli %x, %x : i16
+            %sum = arith.addi %x, %y : i16
+            %a8 = arith.trunci %sum : i16 to i8
+            %p8 = arith.muli %a8, %a8 : i8
+            %a32 = arith.extsi %p8 : i8 to i32
+            %p32 = arith.muli %a32, %a32 : i32
+            %a64 = arith.extsi %p32 : i32 to i64
+            %p64 = arith.muli %a64, %a64 : i64
+            macro.yield %p64 : i64
+          } };
+      }
+    }
+  }
+  return;
+}
+
+fn main() -> i32 {
+  return 0;
+}
