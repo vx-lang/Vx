@@ -1,0 +1,110 @@
+//===- masks_of_32_and_64_lanes.vx - Vx Compiler -------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `to_bitmask`, `any`, `all` and `select` work on masks of 32 and 64 lanes, with both code
+// generators. `to_bitmask` keeps high bits 0 for masks of 2 to 32 lanes, and sets bit 63 for
+// lane 63. After `opt -O3`, a 64-lane mask casts directly to `i64`, and a 32-lane mask
+// zero-extends `i32` to `i64`.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s
+// RUN: vxc --legacy-codegen %s 2>&1 | FileCheck %s
+// RUN: vxc %s -O3 --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | opt -passes='default<O3>' -S -o %t.ll
+// RUN: FileCheck %s --check-prefix=IR64 --input-file=%t.ll
+// RUN: FileCheck %s --check-prefix=IR32 --input-file=%t.ll
+// RUN: vxc --legacy-codegen %s -O3 --emit-llvm 2>&1 | mlir-translate --mlir-to-llvmir | opt -passes='default<O3>' -S -o %t.legacy.ll
+// RUN: FileCheck %s --check-prefix=IR64 --input-file=%t.legacy.ll
+// RUN: FileCheck %s --check-prefix=IR32 --input-file=%t.legacy.ll
+// CHECK-NOT: declined
+// CHECK: 64 lanes 9223372045444710401 true false{{$}}
+// CHECK-NEXT: 64 lanes one 9223372036854775808 true false{{$}}
+// CHECK-NEXT: 64 lanes true 18446744073709551615 true true{{$}}
+// CHECK-NEXT: 64 lanes none 0 false false{{$}}
+// CHECK-NEXT: 64 select 11 22 33 44{{$}}
+// CHECK-NEXT: 32 lanes 2147483649 true false{{$}}
+// CHECK-NEXT: 32 lanes one 2147483648 true false{{$}}
+// CHECK-NEXT: 32 lanes true 4294967295 true true{{$}}
+// CHECK-NEXT: 32 lanes none 0 false false{{$}}
+// CHECK-NEXT: 32 select 11 22 33 44{{$}}
+// CHECK-NEXT: narrow 3 15 255 32768{{$}}
+// IR64-LABEL: define {{.*}} @bytes_equal_to_64(
+// IR64: bitcast <64 x i1> %{{.*}} to i64
+// IR64-NEXT: ret i64
+// IR32-LABEL: define {{.*}} @bytes_equal_to_32(
+// IR32: bitcast <32 x i1> %{{.*}} to i32
+// IR32-NEXT: zext i32 %{{.*}} to i64
+// IR32-NEXT: ret i64
+
+import core::simd;
+
+pub extern fn bytes_equal_to_64(v : <64 x u8>, b : u8) -> u64 {
+  return (v == splat(b)).to_bitmask();
+}
+
+pub extern fn bytes_equal_to_32(v : <32 x u8>, b : u8) -> u64 {
+  return (v == splat(b)).to_bitmask();
+}
+
+fn main() -> i32 {
+  // Lanes 0, 33 and 63: bits 0, 33 and 63.
+  let mut v : <64 x u8> = splat(0u8);
+  v[0] = 7u8;
+  v[33] = 7u8;
+  v[63] = 7u8;
+  let m = v == splat(7u8);
+  println!("64 lanes {} {} {}", m.to_bitmask(), m.any(), m.all());
+  let mut v_one : <64 x u8> = splat(0u8);
+  v_one[63] = 7u8;
+  let m_one = v_one == splat(7u8);
+  println!("64 lanes one {} {} {}", m_one.to_bitmask(), m_one.any(), m_one.all());
+  let every64 = v == v;
+  println!("64 lanes true {} {} {}", every64.to_bitmask(), every64.any(), every64.all());
+  let none64 = v == splat(9u8);
+  println!("64 lanes none {} {} {}", none64.to_bitmask(), none64.any(), none64.all());
+
+  let mut a64 : <64 x u8> = splat(11u8);
+  a64[63] = 44u8;
+  let mut b64 : <64 x u8> = splat(22u8);
+  b64[62] = 33u8;
+  let s64 = m.select(a64, b64);
+  println!("64 select {} {} {} {}", s64[0], s64[1], s64[62], s64[63]);
+
+  // Lanes 0 and 31: bits 0 and 31.
+  let mut w : <32 x i8> = splat(0i8);
+  w[0] = 1i8;
+  w[31] = 1i8;
+  let n = w == splat(1i8);
+  println!("32 lanes {} {} {}", n.to_bitmask(), n.any(), n.all());
+  let mut w_one : <32 x i8> = splat(0i8);
+  w_one[31] = 1i8;
+  let n_one = w_one == splat(1i8);
+  println!("32 lanes one {} {} {}", n_one.to_bitmask(), n_one.any(), n_one.all());
+  let every32 = w == w;
+  println!("32 lanes true {} {} {}", every32.to_bitmask(), every32.any(), every32.all());
+  let none32 = w == splat(5i8);
+  println!("32 lanes none {} {} {}", none32.to_bitmask(), none32.any(), none32.all());
+
+  let mut a32 : <32 x u8> = splat(11u8);
+  a32[31] = 44u8;
+  let mut b32 : <32 x u8> = splat(22u8);
+  b32[30] = 33u8;
+  let s32 = n.select(a32, b32);
+  println!("32 select {} {} {} {}", s32[0], s32[1], s32[30], s32[31]);
+
+  let v2 : <2 x i64> = splat(1i64);
+  let v4 : <4 x i32> = splat(1);
+  let v8 : <8 x i32> = splat(1);
+  let mut v16 : <16 x u8> = splat(0u8);
+  v16[15] = 1u8;
+  println!(
+    "narrow {} {} {} {}",
+    (v2 == v2).to_bitmask(),
+    (v4 == v4).to_bitmask(),
+    (v8 == v8).to_bitmask(),
+    (v16 == splat(1u8)).to_bitmask()
+  );
+  return 0;
+}
