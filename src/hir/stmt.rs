@@ -851,7 +851,15 @@ impl<'a> TypeChecker<'a> {
             _ => None,
         };
         let prev_expected = self.expected_type.take();
-        self.expected_type = ty_ann.clone();
+        // `let t : Tensor<f64, []> = 2.5`: a number with no written type takes the element type.
+        self.expected_type = match ty_ann.as_ref() {
+            Some(Type::Tensor(e, dims, _))
+                if dims.is_empty() && crate::hir::expr::is_untyped_numeric_literal(expr) =>
+            {
+                Some(Type::Scalar(e.clone()))
+            }
+            ann => ann.cloned(),
+        };
         self.let_closure = matches!(&*expr, Expr::Closure(_)).then_some(*span);
         let prev_holder = self.traffic.tile_holder.take();
         if matches!(&*expr, Expr::Transfer(_)) {

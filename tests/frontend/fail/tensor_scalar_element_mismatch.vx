@@ -9,12 +9,16 @@
 // (Vx#396). The old rule admitted any non-bool scalar into any non-bool
 // tensor, so this f32 literal sat under an i32-tensor name with no
 // conversion anywhere. Under the Rust numeric model (#240) the programmer
-// writes the element they mean.
+// writes the element they mean. A number with no written type takes the
+// element type, so only a number that cannot be one, or a suffix, is refused.
 //
 // RUN: not vxc %s 2>&1 | FileCheck %s
 
 fn main() -> i32 {
   // CHECK: E3001{{.*}}'t' is declared Tensor<i32, []> but its initializer is f32
   let t : Tensor<i32, []> = 1.5;
+  // A number with a type suffix keeps its type.
+  // CHECK: E3001{{.*}}'w' is declared Tensor<f64, []> but its initializer is f32
+  let w : Tensor<f64, []> = 2.5f32;
   return 0;
 }

@@ -1,0 +1,26 @@
+//===- a_number_takes_the_element_type_of_a_rank_zero_tensor.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A number with no written type in `let t : Tensor<T, []> = ..` takes the element type `T`, as
+// it takes the type of a `let` of a number. Each comparison is true only for the exact value:
+// `0.1` is the `f64` nearest to 0.1, not a widened `f32`, and 5000000000 fits only in an `i64`.
+// Both code generators run the program, and the default one does not fall back to the legacy
+// one.
+//
+// RUN: env VX_NO_AST_FALLBACK=1 vxc %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: vxc %s --legacy-codegen 2>&1 | FileCheck %s --implicit-check-not=Error
+// CHECK: {{^}}true true true true true{{$}}
+
+fn main() -> i32 {
+  let i : Tensor<i64, []> = 5000000000;
+  let f : Tensor<f64, []> = 0.1;
+  let h : Tensor<f16, []> = 1.5;
+  let u : Tensor<u8, []> = 200;
+  let n : Tensor<i64, []> = -3;
+  println!("{} {} {} {} {}", i == 5000000000i64, f == 0.1f64, h == 1.5f16, u == 200u8, n == -3i64);
+  return 0;
+}
