@@ -5,19 +5,19 @@
 // which looks at the two sides and not at the operator between them -- so `a %= b` on
 // two tensors type-checked, and then reached codegen, where nothing can lower it.
 //
-// One case per restriction, since the three are different: `%` refuses a shaped tensor,
+// One case per restriction, since the three are different: `%` refuses a tensor of bools,
 // the bitwise operators refuse a float, and a shift refuses a `bool`.
 //
 // These carry a real line and column, unlike the same diagnostics reported from `a % b`
 // -- an assignment statement records a span and a binary expression does not yet.
 
 fn tensors() -> i32 {
-  let mut a = unsafe { Tensor<f32, [4]>::uninit() };
-  let b = unsafe { Tensor<f32, [4]>::uninit() };
+  let mut a = Tensor<bool>([4]);
+  let b = Tensor<bool>([4]);
   a %= b;
   return 0;
 }
-// CHECK: Error[E3030] at {{.*}}compound_assignment_checks_its_operator.vx:17:3: `%` takes two numbers, got Tensor<f32, [4]> and Tensor<f32, [4]>
+// CHECK: Error[E3030] at {{.*}}compound_assignment_checks_its_operator.vx:17:3: `%` takes two numbers, got Tensor<bool, [4]> and Tensor<bool, [4]>
 
 fn floats() -> i32 {
   let mut x : f32 = 1.5;
