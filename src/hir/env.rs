@@ -963,6 +963,8 @@ pub struct TypeChecker<'a> {
     pub(crate) old_values: crate::hir::check::old_values::OldValues,
     /// The values that the function must give back with their invariant, at each `return`.
     pub(crate) invariant_goals: Vec<crate::hir::check::invariant_proofs::InvariantGoal>,
+    /// The function that the checker checks has `without invariant`.
+    pub(crate) without_invariant: bool,
     /// Whether the solver can run, found at the first proof of an invariant.
     pub(crate) solver_found: Option<bool>,
     /// The types whose invariants the compiler did not prove, because no solver can run.
@@ -1120,6 +1122,7 @@ impl<'a> TypeChecker<'a> {
             fact_change_frames: Vec::new(),
             old_values: crate::hir::check::old_values::OldValues::default(),
             invariant_goals: Vec::new(),
+            without_invariant: false,
             solver_found: None,
             invariants_not_proved: std::collections::BTreeSet::new(),
             invariants_a_loop_keeps: Vec::new(),
@@ -2320,6 +2323,7 @@ impl<'a> TypeChecker<'a> {
             is_unsafe: generic_func.is_unsafe,
             visibility: generic_func.visibility,
             exported: generic_func.exported,
+            without_invariant: generic_func.without_invariant,
             name: mangled_name.into(),
             generics: Vec::new(),
             params: new_params,

@@ -2669,6 +2669,7 @@ impl<'a> TypeChecker<'a> {
                     is_unsafe: false,
                     visibility: crate::gid::Visibility::Private,
                     exported: false,
+                    without_invariant: false,
                     name: func_name.clone().into(),
                     generics: vec![],
                     params: env_params,

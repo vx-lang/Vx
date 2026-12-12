@@ -356,6 +356,7 @@ pub(crate) struct CheckerSnapshot {
     next_id: u32,
     current_return_type: Option<Type>,
     current_function: String,
+    without_invariant: bool,
     current_package: Option<crate::symbol::Symbol>,
     current_assignment_target: crate::hir::env::AssignmentTarget,
     pending_lets: Vec<(String, usize)>,
@@ -452,6 +453,7 @@ impl<'a> TypeChecker<'a> {
             next_id,
             current_return_type,
             current_function,
+            without_invariant,
             current_package,
             current_assignment_target,
             pending_lets,
@@ -533,6 +535,7 @@ impl<'a> TypeChecker<'a> {
             next_id: *next_id,
             current_return_type: current_return_type.clone(),
             current_function: current_function.clone(),
+            without_invariant: *without_invariant,
             current_package: current_package.clone(),
             current_assignment_target: current_assignment_target.clone(),
             pending_lets: pending_lets.clone(),
@@ -613,6 +616,7 @@ impl<'a> TypeChecker<'a> {
             next_id,
             current_return_type,
             current_function,
+            without_invariant,
             current_package,
             current_assignment_target,
             pending_lets,
@@ -689,6 +693,7 @@ impl<'a> TypeChecker<'a> {
         self.next_id = next_id;
         self.current_return_type = current_return_type;
         self.current_function = current_function;
+        self.without_invariant = without_invariant;
         self.current_package = current_package;
         self.current_assignment_target = current_assignment_target;
         self.pending_lets = pending_lets;

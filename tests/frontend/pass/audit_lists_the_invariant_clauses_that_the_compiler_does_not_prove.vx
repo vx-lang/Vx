@@ -1,0 +1,34 @@
+//===- audit_lists_the_invariant_clauses_that_the_compiler_does_not_prove.vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: vxc %s --audit 2>&1 | FileCheck %s --implicit-check-not='len <= cap' --implicit-check-not='invariant `true`'
+//
+// The compiler proves the invariant clauses that its prover can reason about, such as
+// `len <= cap`. It does not prove a pointer clause, such as `valid(data, cap as i64)`, so
+// `vxc --audit` lists that clause. `invariant true`, as a capability type such as `Token` has,
+// holds with no proof, so the audit does not list it.
+
+struct Buffer {
+  data : *mut i32,
+  len : i32,
+  cap : i32,
+
+  invariant 0i32 <= len && len <= cap,
+  invariant valid(data, cap as i64),
+}
+
+struct Token {
+  uses : i32,
+
+  invariant true,
+}
+
+fn main() -> i32 {
+  return 0;
+}
+
+// CHECK: audit_lists_the_invariant_clauses_that_the_compiler_does_not_prove.vx:21:13: the invariant `valid(data, cap as i64)` of `Buffer`, which the compiler does not prove

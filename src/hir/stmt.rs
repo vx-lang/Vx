@@ -1084,15 +1084,43 @@ impl<'a> TypeChecker<'a> {
         // must be one that the prover can model, so that no new program warns. The `ensures`
         // facts of a call are always ones that it can model.
         let recorded = !*_is_mut || crate::hir::prover::is_modelled(&value);
-        let a_call = matches!(value, Expr::FunctionCall(_) | Expr::MethodCall(_));
+        let a_call = matches!(value, Expr::FunctionCall(_) | Expr::MethodCall(_))
+            && !self.calls_a_function_without_invariant(&value);
+        // `let x = y` of a struct copies the facts of `y`. A number has the fact `x == y`.
+        let struct_copy = match &value {
+            Expr::Identifier(from) if from.name != *name && self.is_a_struct_variable(name) => {
+                Some(from.name.clone())
+            }
+            _ => None,
+        };
         if matches!(value, Expr::StructInit(_)) {
             let place = Expr::Identifier(IdentifierExpr {
                 name: name.clone(),
                 span: Span::default(),
             });
             let ty = self.lookup(name.as_ref()).map(|(t, _)| t.clone());
-            let facts = ty.map(|ty| self.facts_of_a_struct_literal(&place, &ty, &value, name));
-            self.consteval.add_facts(facts.unwrap_or_default());
+            if let Some(ty) = ty {
+                let facts = self.facts_of_a_struct_literal(&place, &ty, &value, name);
+                self.consteval.add_facts(facts);
+                self.assume_invariants_of_calls_in_a_literal(&place, &ty, &value);
+            }
+        } else if let Some(from) = struct_copy {
+            // `x` has each fact of `y`, as `x.n == y.n` says.
+            let names = HashMap::from([(
+                from.clone(),
+                Expr::Identifier(IdentifierExpr {
+                    name: name.clone(),
+                    span: Span::default(),
+                }),
+            )]);
+            let copies: Vec<Expr> = self
+                .consteval
+                .constraints
+                .iter()
+                .filter(|c| c.mentions(from.as_ref()) && crate::hir::prover::is_modelled(c))
+                .map(|c| crate::hir::prover::substitute_names(c, &names))
+                .collect();
+            self.consteval.add_facts(copies);
         } else if !crate::hir::check::raw::expr_mentions(&value, name.as_ref()) {
             // A call can change its arguments. Re-evaluating it in a later proof would use
             // their new values, not the values from when the result was returned.
@@ -1180,6 +1208,17 @@ impl<'a> TypeChecker<'a> {
             }
         }
         facts
+    }
+
+    /// Whether the variable `name` holds a struct, also through a reference.
+    fn is_a_struct_variable(&self, name: &str) -> bool {
+        let ty = match self.lookup(name) {
+            Some((Type::Borrow { inner, .. }, _)) => (**inner).clone(),
+            Some((ty, _)) => ty.clone(),
+            None => return false,
+        };
+        matches!(ty, Type::Struct(..))
+            || matches!(&ty, Type::GenericInstance(base, _) if matches!(**base, Type::Struct(..)))
     }
 
     /// Whether a call can change the value behind the argument `arg`: a `&mut` or a pointer.

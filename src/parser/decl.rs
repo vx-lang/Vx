@@ -423,6 +423,14 @@ impl<'a> Parser<'a> {
         let ensures =
             self.parse_contract_clauses(&TokenType::Ensures, ClauseKind::Ensures, true)?;
 
+        // `without invariant`: `without` is a name everywhere else.
+        let without_invariant = self.check(&TokenType::Identifier("without"))
+            && matches!(self.peek_n(1).kind, TokenType::Invariant);
+        if without_invariant {
+            self.advance();
+            self.advance();
+        }
+
         // `where Reachable<A, B> [, Reachable<C, D>]*` -- topology transfer constraints.
         //
         // The name says what the constraint actually tests: a transfer PATH exists from A to
@@ -484,6 +492,7 @@ impl<'a> Parser<'a> {
             is_unsafe,
             visibility: crate::gid::Visibility::Private,
             exported: false,
+            without_invariant,
             name: name.into(),
             generics,
             params,

@@ -192,15 +192,43 @@ In the module of the type, the prover checks the invariant (`E8018`):
   that the call can change.
 - At each `return`, the invariant must hold for the value that the function returns, and for each
   value behind a `&mut` parameter.
+- Before each call, the invariant must hold for each value of the type that the call gets.
 - Each struct literal of the type must make a value for which the invariant holds.
+
+A helper of the module can get a value whose invariant does not hold. It states `without invariant`
+after its other clauses:
+
+```rust
+struct Interval {
+    lo : i64,
+    hi : i64,
+
+    invariant lo <= hi,
+}
+
+fn set_lo(r : &mut Interval, lo : i64) -> void
+without invariant {
+    r.lo = lo;
+}
+
+fn main() -> i32 {
+    let mut r = Interval { lo : 0, hi : 1 };
+    set_lo(&mut r, 5);
+    r.hi = 9;
+    return 0;
+}
+```
+
+Such a function does not assume the invariant, and does not give it back. Its caller proves nothing
+before the call, and gets no invariant after it. Only code in the module can call it (`E8019`).
 
 So `widen` needs its `if`. Without it, `r.hi + 1` wraps to a negative number when `r.hi` is the
 largest `i64`, and the prover reports `E8018` at the `return` of `widen`.
 
 The prover checks the clauses that it can reason about, such as `lo <= hi`. It does not check a
-pointer clause, such as `valid(data, capacity)`. When no solver can start, the compiler does not
-check invariants. It gives one warning for the compile, which names each type whose invariant it
-did not check.
+pointer clause, such as `valid(data, capacity)`, and `vxc --audit` lists each such clause. When no
+solver can start, the compiler does not check invariants. It gives one warning for the compile,
+which names each type whose invariant it did not check.
 
 The compiler checks the invariants of the types of `core` and `std`, such as the invariant of
 `Vec`, only with `vxc --prove-library-invariants`. The library has its own tests for them, so a

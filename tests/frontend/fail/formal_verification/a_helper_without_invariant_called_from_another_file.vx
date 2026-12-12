@@ -1,0 +1,21 @@
+//===- a_helper_without_invariant_called_from_another_file.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc --package tests=tests %s 2>&1 | FileCheck %s --implicit-check-not=Error
+// RUN: not vxc -j 4 --package tests=tests %s 2>&1 | FileCheck %s --implicit-check-not=Error
+//
+// `set_count` has `without invariant`, so only `a_counter_with_a_helper.vx` can call it. The call
+// from this file gets E8019. The call of `new_counter`, which has no such clause, is no error.
+import tests::modules::a_counter_with_a_helper;
+
+fn main() -> i32 {
+  let mut c = new_counter();
+  set_count(&mut c, 9i32);
+  return c.n;
+}
+
+// CHECK: Error[E8019] at {{.*}}a_helper_without_invariant_called_from_another_file.vx:17:3: `set_count` has `without invariant`, so only code in `a_counter_with_a_helper.vx` can call `set_count`

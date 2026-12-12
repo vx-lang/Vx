@@ -1602,10 +1602,18 @@ impl CompilerDriver {
             let mut library = std::collections::BTreeMap::new();
             let programs = || std::iter::once(&*ast).chain(other_asts.values());
             let modules = audit::modules(programs());
+            let mut clauses = Vec::new();
             for p in programs() {
                 trusted.extend(audit::trusted_declarations(p, &modules));
+                clauses.extend(audit::trusted_invariant_clauses(p).into_iter().map(|item| {
+                    (
+                        audit::is_library(p),
+                        audit::TrustedCode::InvariantClause,
+                        item,
+                    )
+                }));
             }
-            for (in_library, kind, item) in trusted_code {
+            for (in_library, kind, item) in trusted_code.into_iter().chain(clauses) {
                 if in_library && !self.options.audit_library {
                     *library.entry(kind).or_insert(0) += 1;
                 } else {
@@ -2410,6 +2418,7 @@ impl CompilerDriver {
                 is_unsafe: false,
                 visibility: crate::gid::Visibility::Private,
                 exported: body.exported,
+                without_invariant: false,
                 name: body.name.clone(),
                 generics: vec![],
                 params: body

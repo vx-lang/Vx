@@ -164,9 +164,10 @@ Code in the module can break the invariant for a short time, for example to chan
 
 **Which clauses, and without a solver.** The prover proves the clauses that it models, such as
 `0 <= len && len <= capacity`. A pointer clause, such as `valid(data, capacity)`, stays trusted
-until step 3 of section 9 gives the prover facts about the pointer in a field. The proofs need a
-solver. When no solver can start, the compiler does not prove invariants, and it gives one warning
-for each compile. The warning names each type whose invariant it did not prove.
+until step 3 of section 9 gives the prover facts about the pointer in a field. `vxc --audit` lists
+each trusted clause, and counts the ones of `core` and `std`, as it does for their trusted code. The
+proofs need a solver. When no solver can start, the compiler does not prove invariants, and it gives
+one warning for each compile. The warning names each type whose invariant it did not prove.
 
 **The invariants of `core` and `std`.** The compiler proves them only with
 `vxc --prove-library-invariants`. A program checks each function of the library that it calls, so
@@ -188,8 +189,11 @@ again at the `return`.
   change. The caller must still give the invariant back at its own `return`.
 
 Only code in the module can call such a function, so code outside the module never sees a broken
-value. Vx has no functions private to a module yet, because `pub fn` only exports a symbol. So
-the clause itself makes this rule: a call from another module gets an error.
+value. A call from another module gets an error (`E8019`), also when the function is `pub` or
+`pkg`.
+
+A caller learns the invariant again from the `ensures` of the helper, once the prover gives a
+caller the `ensures` about a `&mut` argument (#3829).
 
 ## 5. Facts from an invariant
 
