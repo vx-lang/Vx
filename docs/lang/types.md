@@ -166,6 +166,27 @@ fn shapes(t : Tensor<f32, [2, 2]>) -> f32 {
 }
 ```
 
+### Broadcasting a tensor
+
+`t.broadcast(shape)` is a view of `t` with a larger shape, as in NumPy:
+
+- the extents line up from the right, and a missing leading extent counts as 1.
+- each extent of `t` is 1, which repeats, or the extent of the new shape.
+- a repeated axis has a stride of 0, so the view copies nothing. Like a reshape, it borrows `t`.
+
+The sizes of the new shape must be known while compiling. The checker checks each extent of `t`
+that it knows (E3047). The program checks an extent that it knows only when it runs, and stops
+if the extent does not fit.
+
+Vx does not broadcast on its own: an operator on two tensors of different shapes is an error.
+The program writes the broadcast:
+
+```rust
+fn add_to_each_row(m : Tensor<f32, [3, 4]>, row : Tensor<f32, [4]>) -> Tensor<f32, [3, 4]> {
+  return m + row.broadcast([3, 4]);
+}
+```
+
 ## 3. Hardware-Aware Typestates
 
 Vx models the non-deterministic nature of distributed, heterogeneous execution using typestates. Computations and tasks are typed based on their topological binding and availability.

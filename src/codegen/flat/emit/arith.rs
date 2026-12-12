@@ -248,7 +248,18 @@ impl FnEmit<'_> {
                 matches!(self.vec_of.get(r as usize), Some(Some(_)))
                     || matches!(self.mem_of.get(r as usize), Some(Some(m)) if m.layout().is_some())
             };
-            if shape.len() != 1 || !(row(ins.operand1.0) || row(ins.operand2.0)) {
+            // A view whose last axis does not have a stride of 1, such as a broadcast, has no
+            // vector load, so it takes the loop.
+            let unit_stride = |r: u32| match self.mem_of.get(r as usize) {
+                Some(Some(m)) => m
+                    .layout()
+                    .is_none_or(|l| l.strides.last() == Some(&Some(1))),
+                _ => true,
+            };
+            if shape.len() != 1
+                || !(row(ins.operand1.0) || row(ins.operand2.0))
+                || !(unit_stride(ins.operand1.0) && unit_stride(ins.operand2.0))
+            {
                 let (elem, shape) = (elem.clone(), shape.clone());
                 return self.elementwise_linalg(idx, ins, &elem, &shape);
             }

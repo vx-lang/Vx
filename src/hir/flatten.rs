@@ -2658,7 +2658,12 @@ impl<'r> Lowerer<'r> {
                 self.lower_print(&p.args, &p.precisions, true, p.to_stderr)?;
                 Ok(self.emit_value(Opcode::Const, Register(0), Register(0), ElementType::I32, 0))
             }
-            Expr::MethodCall(mc) if matches!(mc.method_name.as_ref(), "reshape" | "transpose") => {
+            Expr::MethodCall(mc)
+                if matches!(
+                    mc.method_name.as_ref(),
+                    "reshape" | "transpose" | "broadcast"
+                ) =>
+            {
                 self.lower_tensor_reshape(mc)
             }
             Expr::MethodCall(mc)
@@ -6707,7 +6712,8 @@ impl<'r> Lowerer<'r> {
     /// with the new sizes over the same buffer, or the axes permuted, which the emitter copies
     /// into a fresh contiguous buffer, as the oracle does. The extents and the permutation are
     /// literals. `PadMode::Trim` is a view like any reshape; `PadMode::Pad` and `t.pad([dims..])`
-    /// make a new tensor.
+    /// make a new tensor. `t.broadcast([dims..])` is a view too, and `t` may have a run-time
+    /// extent, which the emitter checks.
     fn lower_tensor_reshape(&mut self, mc: &crate::syntax::MethodCallExpr) -> Lowered<Val> {
         let src = self.lower_expr(&mc.base)?;
         let LoweredTy::Tensor { elem, shape } = &src.ty else {
@@ -6715,7 +6721,8 @@ impl<'r> Lowerer<'r> {
                 what: "a reshape of something that is not a tensor",
             });
         };
-        if shape.iter().any(|d| d == DYN_DIM) {
+        let broadcast = mc.method_name.as_ref() == "broadcast";
+        if !broadcast && shape.iter().any(|d| d == DYN_DIM) {
             return Err(Decline::TypeNotModelled {
                 what: "a reshape of a tensor with a run-time extent",
             });
@@ -6742,6 +6749,17 @@ impl<'r> Lowerer<'r> {
             );
         }
         let (elem, shape) = (elem.clone(), shape.clone());
+        if broadcast {
+            let shape = vals.iter().map(|v| v.to_string()).collect();
+            let ty = LoweredTy::Tensor { elem, shape };
+            return Ok(self.emit_typed(
+                Opcode::TensorReshape,
+                src.reg,
+                Register(0),
+                ty,
+                crate::bytecode::TENSOR_RESHAPE_BROADCAST,
+            ));
+        }
         if mc.method_name.as_ref() == "pad" {
             if vals.len() != shape.len() {
                 return Err(Decline::TypeNotModelled {

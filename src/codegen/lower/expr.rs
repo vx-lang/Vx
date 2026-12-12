@@ -1248,7 +1248,14 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
             op,
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div
         ) {
-            let is_slice = is_slice_operand(lhs_ty) || is_slice_operand(rhs_ty);
+            // A vector load needs a stride of 1 in the last axis, which a broadcast view may not
+            // have. Such a view takes the loop below.
+            let loads = |t: Type<'c>| {
+                !is_any_memref(t) || crate::codegen::generator::last_stride(t) == Some(1)
+            };
+            let is_slice = (is_slice_operand(lhs_ty) || is_slice_operand(rhs_ty))
+                && loads(lhs_ty)
+                && loads(rhs_ty);
             if let Some(d) = is_slice
                 .then(|| slice_vec_len(lhs_ty).or_else(|| slice_vec_len(rhs_ty)))
                 .flatten()
@@ -4205,6 +4212,10 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
             return Ok((alloc_val, tensor_ty, block));
         }
 
+        if tensor_method && name.as_ref() == "broadcast" && args.len() == 2 {
+            return lower_broadcast(gen, block, &args[0], &args[1]);
+        }
+
         if tensor_method
             && (name.as_ref() == "reshape"
                 || **name == *"transpose"
@@ -6402,6 +6413,149 @@ impl<'c> LowerToMelior<'c> for syntax::expr::AsCastExpr {
 enum Size<'c> {
     Known(i64),
     AtRunTime(Value<'c, 'c>),
+}
+
+/// `t.broadcast(shape)`: a view of `t` with the new sizes, as the flat code generator builds it.
+/// The source's own strides come from its descriptor, so a row works too. An axis that repeats
+/// gets a stride of 0, so the view copies nothing. The extents line up from the right. A
+/// run-time extent of the source must be 1 or the new extent, or the program stops.
+fn lower_broadcast<'c>(
+    gen: &mut MeliorGenerator<'c>,
+    block: melior::ir::BlockRef<'c, 'c>,
+    src: &Expr,
+    shape: &Expr,
+) -> Result<(Value<'c, 'c>, Type<'c>, melior::ir::BlockRef<'c, 'c>), LowerError> {
+    const EQ: i64 = 0;
+    const DYNAMIC: i64 = i64::MIN;
+    let (val, mut ty, block) = gen.generate_expr(src, block)?;
+    let val = load_tensor_slot(gen, &block, val, &mut ty)?;
+    let memref = MemRefType::try_from(ty)
+        .map_err(|_| LowerError::from(format!("a broadcast of {ty}, which is not a tensor")))?;
+    let new_sizes: Vec<i64> = match shape {
+        Expr::Array(arr) => arr
+            .elements
+            .iter()
+            .map(|e| match e {
+                Expr::Number(n) => n.value.parse::<i64>().ok(),
+                _ => None,
+            })
+            .collect::<Option<Vec<i64>>>(),
+        _ => None,
+    }
+    .ok_or_else(|| {
+        LowerError::from("a broadcast shape that is not a list of numbers".to_string())
+    })?;
+    let src_dims = crate::codegen::generator::memref_dims(ty);
+    let rank = src_dims.len();
+    let skipped = new_sizes
+        .len()
+        .checked_sub(rank)
+        .ok_or_else(|| LowerError::from("a broadcast that removes an axis".to_string()))?;
+    let index = Type::index(gen.context);
+    let base_ty: Type = MemRefType::new(memref.element(), &[], None, memref.memory_space()).into();
+    let mut result_types = vec![base_ty, index];
+    result_types.extend(std::iter::repeat_n(index, 2 * rank));
+    let meta = block.append_operation(
+        OperationBuilder::new("memref.extract_strided_metadata", gen.loc())
+            .add_operands(&[val])
+            .add_results(&result_types)
+            .build()?,
+    );
+    let base: Value = meta.result(0)?.into();
+    let offset: Value = meta.result(1)?.into();
+    let zero = index_const(gen, &block, 0)?;
+    let mut strides = Vec::new();
+    for (j, &new) in new_sizes.iter().enumerate() {
+        let Some(k) = j.checked_sub(skipped) else {
+            strides.push(zero);
+            continue;
+        };
+        let stride: Value = meta.result(2 + rank + k)?.into();
+        match src_dims[k] {
+            Some(1) if new != 1 => strides.push(zero),
+            Some(_) => strides.push(stride),
+            None => {
+                let size: Value = meta.result(2 + k)?.into();
+                let compare = |to: Value<'c, 'c>| -> Result<Value<'c, 'c>, LowerError> {
+                    let op = OperationBuilder::new("arith.cmpi", gen.loc())
+                        .add_operands(&[size, to])
+                        .add_results(&[gen.i1_ty])
+                        .add_attributes(&[(
+                            Identifier::new(gen.context, "predicate"),
+                            IntegerAttribute::new(gen.i64_ty, EQ).into(),
+                        )])
+                        .build()?;
+                    Ok(block.append_operation(op).result(0)?.into())
+                };
+                let one = compare(index_const(gen, &block, 1)?)?;
+                let fits = compare(index_const(gen, &block, new)?)?;
+                let ok = block.append_operation(
+                    OperationBuilder::new("arith.ori", gen.loc())
+                        .add_operands(&[one, fits])
+                        .add_results(&[gen.i1_ty])
+                        .build()?,
+                );
+                block.append_operation(
+                    OperationBuilder::new("cf.assert", gen.loc())
+                        .add_operands(&[ok.result(0)?.into()])
+                        .add_attributes(&[(
+                            Identifier::new(gen.context, "msg"),
+                            StringAttribute::new(
+                                gen.context,
+                                "broadcast: an extent of the tensor is neither 1 nor the extent \
+                                 of the new shape",
+                            )
+                            .into(),
+                        )])
+                        .build()?,
+                );
+                let select = block.append_operation(
+                    OperationBuilder::new("arith.select", gen.loc())
+                        .add_operands(&[one, zero, stride])
+                        .add_results(&[index])
+                        .build()?,
+                );
+                strides.push(select.result(0)?.into());
+            }
+        }
+    }
+    let dynamic_strides = vec![DYNAMIC; new_sizes.len()];
+    let layout = crate::codegen::generator::strided_layout(gen.context, DYNAMIC, &dynamic_strides);
+    let view_ty: Type = MemRefType::new(
+        memref.element(),
+        &new_sizes,
+        Some(layout),
+        memref.memory_space(),
+    )
+    .into();
+    let mut operands = vec![base, offset];
+    operands.extend(strides.iter().copied());
+    let view = block.append_operation(
+        OperationBuilder::new("memref.reinterpret_cast", gen.loc())
+            .add_operands(&operands)
+            .add_attributes(&[
+                (
+                    Identifier::new(gen.context, "operandSegmentSizes"),
+                    DenseI32ArrayAttribute::new(gen.context, &[1, 1, 0, strides.len() as i32])
+                        .into(),
+                ),
+                (
+                    Identifier::new(gen.context, "static_offsets"),
+                    DenseI64ArrayAttribute::new(gen.context, &[DYNAMIC]).into(),
+                ),
+                (
+                    Identifier::new(gen.context, "static_sizes"),
+                    DenseI64ArrayAttribute::new(gen.context, &new_sizes).into(),
+                ),
+                (
+                    Identifier::new(gen.context, "static_strides"),
+                    DenseI64ArrayAttribute::new(gen.context, &dynamic_strides).into(),
+                ),
+            ])
+            .add_results(&[view_ty])
+            .build()?,
+    );
+    Ok((view.result(0)?.into(), view_ty, block))
 }
 
 fn index_const<'c>(

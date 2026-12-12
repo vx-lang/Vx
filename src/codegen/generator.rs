@@ -409,6 +409,23 @@ pub(crate) fn memref_dims(ty: Type<'_>) -> Vec<Option<i64>> {
         .collect()
 }
 
+/// The stride of the last axis of a memref type. `None` for a memref of rank 0, and for a stride
+/// known only when the program runs, such as that of a broadcast view.
+pub(crate) fn last_stride(ty: Type<'_>) -> Option<i64> {
+    let rank = MemRefType::try_from(ty).ok()?.rank();
+    if rank == 0 {
+        return None;
+    }
+    let mut strides = vec![0i64; rank];
+    let mut offset = 0i64;
+    let result = unsafe {
+        mlir_sys::mlirMemRefTypeGetStridesAndOffset(ty.to_raw(), strides.as_mut_ptr(), &mut offset)
+    };
+    (result.value != 0)
+        .then_some(strides[rank - 1])
+        .filter(|s| *s != i64::MIN)
+}
+
 /// The extents of a memref type, with `ShapedType::kDynamic` for one only known when the
 /// program runs, as `MemRefType::new` takes them.
 pub(crate) fn memref_shape(ty: Type<'_>) -> Vec<i64> {

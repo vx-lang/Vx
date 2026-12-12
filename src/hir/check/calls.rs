@@ -5472,6 +5472,89 @@ impl<'a> TypeChecker<'a> {
         target
     }
 
+    /// `t.broadcast([d0, d1, ..])`: a view of `t` with the new shape, as in NumPy. The extents
+    /// line up from the right, and a missing leading extent counts as 1. Each extent of `t` is 1,
+    /// which repeats, or the new extent. A `?` extent of `t` is checked when the program runs.
+    /// Every error here is E3047, like `reshape`'s.
+    fn check_broadcast(
+        &mut self,
+        base_ty: &Type,
+        args: &[Expr],
+        span: &crate::syntax::Span,
+    ) -> Type {
+        let Type::Tensor(el_ty, dims, top) = base_ty else {
+            unreachable!("broadcast is only checked on a tensor");
+        };
+        let error = |s: &mut Self, msg: String| {
+            s.errors.error_with_code(
+                crate::diagnostic::DiagnosticCode::E3047,
+                msg,
+                Some(crate::diagnostic::SourceSpan::from_ast_span(span)),
+            );
+        };
+        let [Expr::Array(ArrayExpr {
+            elements: new_dims, ..
+        })] = args
+        else {
+            error(
+                self,
+                "broadcast takes the new shape as an array of sizes, such as [3, 4]".to_string(),
+            );
+            return Type::Unknown;
+        };
+        let target = Type::Tensor(
+            el_ty.clone(),
+            new_dims.iter().cloned().map(Dim::Static).collect(),
+            top.clone(),
+        );
+        if new_dims.len() < dims.len() {
+            error(
+                self,
+                format!(
+                    "broadcast cannot remove an axis: {base_ty} has {}, the new shape has {}",
+                    dims.len(),
+                    new_dims.len()
+                ),
+            );
+            return target;
+        }
+        let empty_env = HashMap::new();
+        let mut new_extents = Vec::new();
+        for new in new_dims {
+            match self.eval_expr(new, &empty_env).and_then(|v| v.as_f64()) {
+                Some(n) if n >= 1.0 => new_extents.push(n),
+                _ => {
+                    error(
+                        self,
+                        "broadcast needs a new shape of sizes of at least 1, known while \
+                         compiling"
+                            .to_string(),
+                    );
+                    return target;
+                }
+            }
+        }
+        // Line up from the right: the last axis of `t` with the last axis of the new shape.
+        let skipped = new_dims.len() - dims.len();
+        for (axis, old) in dims.iter().enumerate() {
+            let new = new_extents[skipped + axis];
+            let old = old
+                .as_static()
+                .and_then(|e| self.eval_expr(e, &empty_env))
+                .and_then(|v| v.as_f64());
+            if let Some(old) = old.filter(|old| *old != 1.0 && *old != new) {
+                error(
+                    self,
+                    format!(
+                        "broadcast repeats only an extent of 1: axis {axis} of {base_ty} has \
+                         {old}, and the new shape has {new} there"
+                    ),
+                );
+            }
+        }
+        target
+    }
+
     pub(crate) fn resolve_intrinsic_method(
         &mut self,
         base_ty: &Type,
@@ -5480,9 +5563,11 @@ impl<'a> TypeChecker<'a> {
         span: &crate::syntax::Span,
     ) -> Option<(Type, bool)> {
         // `a.reduce(..)` with `a : &Tensor<..>` reads the tensor it points to, and
-        // `a.reshape(..)` is a view of it.
+        // `a.reshape(..)` and `a.broadcast(..)` are views of it.
         if let Type::Borrow { inner, .. } = base_ty {
-            let through = (_method == "reduce" && args.len() == 2) || _method == "reshape";
+            let through = (_method == "reduce" && args.len() == 2)
+                || _method == "reshape"
+                || _method == "broadcast";
             if through && matches!(**inner, Type::Tensor(..)) {
                 return self.resolve_intrinsic_method(inner, _method, args, span);
             }
@@ -5516,6 +5601,8 @@ impl<'a> TypeChecker<'a> {
                 return Some((self.check_reshape(base_ty, args, span), false));
             } else if _method == "pad" {
                 return Some((self.check_pad(base_ty, args, span), false));
+            } else if _method == "broadcast" {
+                return Some((self.check_broadcast(base_ty, args, span), false));
             } else if _method == "iter" {
                 if !args.is_empty() {
                     self.errors.push("iter requires 0 arguments".to_string());
