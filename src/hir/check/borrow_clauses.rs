@@ -19,6 +19,7 @@
 //===----------------------------------------------------------------------===//
 
 use super::super::*;
+use crate::hir::call_graph::{run_level, CallGraph};
 use crate::hir::provenance::ReturnProvenance;
 
 /// The functions that a borrow clause uses.
@@ -286,32 +287,96 @@ pub(crate) fn inferred_not_kept(
 }
 
 /// The `!keeps` bits of each function in `funcs`: its written ones, `written`, and those that the
-/// walk proves. A bit that the walk proves lets a caller's walk prove more, so the walk runs again
-/// until nothing changes. Each pass reads only bits proved before it, so each bit stays sound.
+/// walk proves. A bit that the walk proves lets a caller's walk prove more, so the walk runs in
+/// dependency order: every callee's bits are final before a caller reads them, and the functions
+/// of one strongly connected component settle in place. Each bit stays sound.
 pub(crate) fn infer_not_kept_all(
     funcs: &[&Function],
     decls: &crate::hir::provenance::Decls,
     summaries: &std::collections::HashMap<crate::symbol::Symbol, ReturnProvenance>,
     mut bits: std::collections::HashMap<crate::symbol::Symbol, u32>,
+    parallel: bool,
 ) -> std::collections::HashMap<crate::symbol::Symbol, u32> {
-    for _ in 0..16 {
-        let mut changed = false;
-        for f in funcs {
-            let inferred = {
-                let callee = |name: &str| summaries.get(name).copied();
-                let not_kept = |name: &str| bits.get(name).copied().unwrap_or(0);
-                inferred_not_kept(f, decls, &callee, &not_kept)
-            };
-            let old = bits.get(&f.name).copied().unwrap_or(0);
-            if old | inferred != old {
-                bits.insert(f.name.clone(), old | inferred);
-                changed = true;
+    if funcs.iter().all(|f| f.body.is_empty()) {
+        return bits;
+    }
+
+    let graph = CallGraph::new(funcs);
+    let components = graph.strongly_connected_components();
+    let levels = graph.dependency_levels(&components);
+    let functions_by_name: std::collections::HashMap<_, _> =
+        funcs.iter().map(|f| (f.name.clone(), *f)).collect();
+
+    for level in &levels {
+        let component_results = {
+            let snapshot = &bits;
+
+            run_level(level, parallel, |component_idx: usize| {
+                let component = &components[component_idx];
+
+                let mut local: std::collections::HashMap<_, _> = component
+                    .iter()
+                    .map(|name| (name.clone(), snapshot.get(name).copied().unwrap_or(0)))
+                    .collect();
+
+                let recursive = component.len() > 1
+                    || component.first().is_some_and(|name| {
+                        graph
+                            .callees
+                            .get(name)
+                            .is_some_and(|callees| callees.contains(name))
+                    });
+
+                loop {
+                    let mut changed = false;
+
+                    for name in component {
+                        let f = functions_by_name
+                            .get(name)
+                            .copied()
+                            .expect("SCC function must exist");
+
+                        let inferred = {
+                            let callee = |callee_name: &str| summaries.get(callee_name).copied();
+                            let not_kept = |callee_name: &str| {
+                                local
+                                    .get(callee_name)
+                                    .or_else(|| snapshot.get(callee_name))
+                                    .copied()
+                                    .unwrap_or(0)
+                            };
+                            inferred_not_kept(f, decls, &callee, &not_kept)
+                        };
+
+                        let old = local.get(name).copied().unwrap_or(0);
+                        let new = old | inferred;
+
+                        if new != old {
+                            local.insert(name.clone(), new);
+                            changed = true;
+                        }
+                    }
+
+                    if !recursive || !changed {
+                        break;
+                    }
+                }
+
+                component
+                    .iter()
+                    .map(|name| (name.clone(), local.get(name).copied().unwrap_or(0)))
+                    .collect::<Vec<_>>()
+            })
+        };
+
+        for component_result in component_results {
+            for (name, inferred) in component_result {
+                let old = bits.get(&name).copied().unwrap_or(0);
+                bits.insert(name, old | inferred);
             }
         }
-        if !changed {
-            break;
-        }
     }
+
     bits
 }
 

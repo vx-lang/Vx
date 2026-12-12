@@ -22,9 +22,8 @@
 // parameter that threaded through ~36 checker signatures (#279 R3).
 //
 //===----------------------------------------------------------------------===//
-use crate::symbol::Symbol;
+use crate::hir::call_graph::{run_level, CallGraph};
 use crate::syntax::*;
-use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -219,173 +218,6 @@ fn purity_facts_of<'a>(
         &declared,
     );
     (pure, declared)
-}
-
-struct CallGraph {
-    callees: HashMap<Symbol, HashSet<Symbol>>,
-    callers: HashMap<Symbol, HashSet<Symbol>>,
-}
-
-impl CallGraph {
-    fn new(functions: &[&Function]) -> Self {
-        let function_names: HashSet<Symbol> = functions.iter().map(|f| f.name.clone()).collect();
-
-        let mut callees = HashMap::new();
-        let mut callers = HashMap::new();
-
-        for name in &function_names {
-            callees.insert(name.clone(), HashSet::new());
-            callers.insert(name.clone(), HashSet::new());
-        }
-
-        for func in functions {
-            let fn_callees = Self::collect_callees(func);
-
-            let fn_callees: HashSet<Symbol> = fn_callees
-                .into_iter()
-                .filter(|name| function_names.contains(name))
-                .collect();
-
-            for callee in &fn_callees {
-                callers
-                    .get_mut(callee)
-                    .expect("callee must be a graph node")
-                    .insert(func.name.clone());
-            }
-
-            callees.insert(func.name.clone(), fn_callees);
-        }
-
-        Self { callees, callers }
-    }
-
-    fn collect_callees(f: &Function) -> HashSet<Symbol> {
-        let mut found = HashSet::new();
-
-        crate::syntax::visit_exprs_pruned(&f.body, &mut |expr| match expr {
-            Expr::Closure(_) => false,
-            Expr::FunctionCall(call) => {
-                found.insert(call.name.clone());
-                true
-            }
-            _ => true,
-        });
-
-        found
-    }
-
-    fn strongly_connected_components(&self) -> Vec<Vec<Symbol>> {
-        // Number the functions so the shared, iterative Tarjan walk can read the
-        // graph as an adjacency list, then put the names back.
-        let names: Vec<Symbol> = self.callees.keys().cloned().collect();
-        let index: HashMap<Symbol, usize> = names
-            .iter()
-            .cloned()
-            .enumerate()
-            .map(|(i, name)| (name, i))
-            .collect();
-        let succ: Vec<Vec<usize>> = names
-            .iter()
-            .map(|name| {
-                self.callees[name]
-                    .iter()
-                    .filter_map(|callee| index.get(callee).copied())
-                    .collect()
-            })
-            .collect();
-
-        crate::hir::check::capacity_fold::tarjan_sccs(&succ)
-            .into_iter()
-            .map(|component| component.into_iter().map(|i| names[i].clone()).collect())
-            .collect()
-    }
-
-    /// Group the components into dependency levels for the inference pass. A level is a set of
-    /// components that depend only on components in earlier levels, so every component in one
-    /// level can be analysed at the same time; that is what makes the parallel run safe.
-    fn dependency_levels(&self, components: &[Vec<Symbol>]) -> Vec<Vec<usize>> {
-        // Map every function to its SCC index.
-        let mut component_of = HashMap::new();
-
-        for (index, component) in components.iter().enumerate() {
-            for name in component {
-                component_of.insert(name.clone(), index);
-            }
-        }
-
-        // Component -> Dependencies
-        let mut dependencies: Vec<HashSet<usize>> = vec![HashSet::new(); components.len()];
-
-        // Dependency -> Dependent components
-        let mut component_callers: Vec<HashSet<usize>> = vec![HashSet::new(); components.len()];
-
-        for (caller, callees) in &self.callees {
-            let caller_idx = component_of[caller];
-
-            for callee in callees {
-                let callee_idx = component_of[callee];
-
-                // Ignore dependencies within the same SCC.
-                if caller_idx != callee_idx {
-                    dependencies[caller_idx].insert(callee_idx);
-                }
-            }
-        }
-
-        for (callee, callers) in &self.callers {
-            let callee_idx = component_of[callee];
-
-            for caller in callers {
-                let caller_idx = component_of[caller];
-
-                // Ignore callers within the same SCC.
-                if caller_idx != callee_idx {
-                    component_callers[callee_idx].insert(caller_idx);
-                }
-            }
-        }
-
-        // Number of unresolved dependencies per component.
-        let mut remaining: Vec<usize> = dependencies.iter().map(|deps| deps.len()).collect();
-
-        // Initially ready: components with no dependencies.
-        let mut ready: Vec<usize> = remaining
-            .iter()
-            .enumerate()
-            .filter_map(|(index, &count)| (count == 0).then_some(index))
-            .collect();
-
-        let mut levels = Vec::new();
-        let mut processed = 0;
-
-        while !ready.is_empty() {
-            levels.push(ready.clone());
-
-            let mut next = Vec::new();
-
-            for completed in ready {
-                processed += 1;
-
-                for caller in &component_callers[completed] {
-                    remaining[*caller] -= 1;
-
-                    if remaining[*caller] == 0 {
-                        next.push(*caller);
-                    }
-                }
-            }
-
-            ready = next;
-        }
-
-        assert_eq!(
-            processed,
-            components.len(),
-            "SCC condensation graph must be acyclic"
-        );
-
-        levels
-    }
 }
 
 impl<'a> GlobalAstEnv<'a> {
@@ -611,7 +443,7 @@ impl<'a> GlobalAstEnv<'a> {
             .chain(env.generic_functions.values().map(|(f, _)| *f))
             .collect();
         let mut functions = crate::hir::provenance::provenance_map(funcs.iter().copied(), decls);
-        crate::hir::provenance::refine_through_calls(&funcs, decls, &mut functions);
+        crate::hir::provenance::refine_through_calls(&funcs, decls, &mut functions, false);
         let methods = crate::hir::provenance::method_provenance_map(
             env.impls.values().flatten().copied(),
             decls,
@@ -651,6 +483,7 @@ impl<'a> GlobalAstEnv<'a> {
             &env.decls,
             &env.return_provenances,
             written,
+            false,
         );
         // A `frees` clause is in the signature too. The compiler trusts one on an `extern`
         // function, because it cannot read the body.
@@ -724,6 +557,7 @@ impl<'a> GlobalAstEnv<'a> {
             &funcs,
             &self.decls,
             &mut self.return_provenances,
+            parallel,
         );
         // A method that calls a free function reads the summaries just made.
         self.method_provenances = crate::hir::provenance::method_provenance_map(
@@ -759,6 +593,7 @@ impl<'a> GlobalAstEnv<'a> {
             &self.decls,
             &self.return_provenances,
             std::mem::take(&mut self.not_kept),
+            parallel,
         );
         let written = std::mem::take(&mut self.not_freed);
         self.not_freed = self.infer_not_freed(&plain, written, parallel);
@@ -802,7 +637,7 @@ impl<'a> GlobalAstEnv<'a> {
             let component_results = {
                 let snapshot = &bits;
 
-                let process_component = |component_idx: usize| {
+                run_level(level, parallel, |component_idx: usize| {
                     let component = &components[component_idx];
 
                     let mut local_bits: HashMap<_, _> = component
@@ -867,19 +702,7 @@ impl<'a> GlobalAstEnv<'a> {
                         .iter()
                         .map(|name| (name.clone(), local_bits.get(name).copied().unwrap_or(0)))
                         .collect::<Vec<_>>()
-                };
-
-                if parallel {
-                    level
-                        .par_iter()
-                        .map(|&idx| process_component(idx))
-                        .collect::<Vec<_>>()
-                } else {
-                    level
-                        .iter()
-                        .map(|&idx| process_component(idx))
-                        .collect::<Vec<_>>()
-                }
+                })
             };
 
             for component_result in component_results {
@@ -3675,6 +3498,7 @@ mod spawn_pure_freeze_tests {
 #[cfg(test)]
 mod call_graph_tests {
     use super::*;
+    use crate::symbol::Symbol;
 
     fn parse(source: &str) -> crate::syntax::Program {
         let mut lexer = crate::lexer::Lexer::new(source);
@@ -3747,6 +3571,25 @@ mod call_graph_tests {
             .collect();
 
         env.infer_not_freed(&funcs, HashMap::new(), parallel)
+    }
+
+    fn infer_not_kept_source(source: &str, parallel: bool) -> HashMap<Symbol, u32> {
+        let modules = [parse(source)];
+
+        let env = GlobalAstEnv::build(&modules);
+
+        let funcs: Vec<&Function> = modules
+            .iter()
+            .flat_map(|module| module.functions.iter())
+            .collect();
+
+        crate::hir::check::borrow_clauses::infer_not_kept_all(
+            &funcs,
+            &env.decls,
+            &env.return_provenances,
+            HashMap::new(),
+            parallel,
+        )
     }
 
     #[test]
@@ -4086,6 +3929,93 @@ mod call_graph_tests {
                 "{name} should infer !frees for parameter 0"
             );
         }
+    }
+
+    #[test]
+    fn infer_not_kept_long_chain_propagates_past_16() {
+        const N: usize = 40;
+
+        let mut source = String::new();
+
+        for i in 0..N - 1 {
+            source.push_str(&format!(
+                "fn chain_{i}(p: *mut *mut i32) -> i32 {{
+                    chain_{}(p);
+                    return 0;
+                }}\n",
+                i + 1
+            ));
+        }
+
+        source.push_str(&format!(
+            "fn chain_{}(p: *mut *mut i32) -> i32 {{
+                return 0;
+            }}\n",
+            N - 1
+        ));
+
+        let sequential = infer_not_kept_source(&source, false);
+        let parallel = infer_not_kept_source(&source, true);
+
+        assert_eq!(sequential, parallel);
+
+        for i in 0..N {
+            let name = format!("chain_{i}");
+
+            assert_eq!(
+                sequential.get(name.as_str()).copied().unwrap_or(0),
+                1,
+                "{name} should infer !keeps for parameter 0"
+            );
+        }
+    }
+
+    #[test]
+    fn infer_not_kept_parallel_matches_sequential_on_dag() {
+        let source = r#"
+            fn leaf(p: *mut *mut i32) -> i32 {
+                return 0;
+            }
+
+            fn left(p: *mut *mut i32) -> i32 {
+                leaf(p);
+                return 0;
+            }
+
+            fn right(p: *mut *mut i32) -> i32 {
+                leaf(p);
+                return 0;
+            }
+
+            fn top(p: *mut *mut i32) -> i32 {
+                right(p);
+                return 0;
+            }
+
+            fn again(p: *mut *mut i32) -> i32 {
+                again(p);
+                return 0;
+            }
+        "#;
+
+        let sequential = infer_not_kept_source(source, false);
+        let parallel = infer_not_kept_source(source, true);
+
+        assert_eq!(sequential, parallel);
+
+        for name in ["leaf", "left", "right", "top"] {
+            assert_eq!(
+                sequential.get(name).copied().unwrap_or(0),
+                1,
+                "{name} should infer !keeps for parameter 0"
+            );
+        }
+
+        assert_eq!(
+            sequential.get("again").copied().unwrap_or(0),
+            0,
+            "a self-call keeps its parameter until the fixed point settles"
+        );
     }
 
     #[test]

@@ -20,6 +20,7 @@
 // - through a raw pointer field, the result points into the struct that holds the field.
 //
 //===----------------------------------------------------------------------===//
+use crate::hir::call_graph::{run_level, CallGraph};
 use crate::symbol::Symbol;
 use crate::syntax::{
     ElementType, EnumDecl, Expr, Function, FunctionCallExpr, GenericParam, ImplBlock, Pattern,
@@ -1173,31 +1174,111 @@ pub fn provenance_map<'a>(
 
 /// Recompute the summaries in `map` with each call read through its callee's summary, until none
 /// changes. Every summary starts sound and each round only narrows it, so the result is sound
-/// after any number of rounds; recursion keeps `AnyParam`.
+/// after any number of rounds; recursion keeps `AnyParam`. The calls are grouped into strongly
+/// connected components and scheduled in dependency levels, so a callee's summary is final before
+/// a caller reads it and independent components can run at the same time.
 pub fn refine_through_calls(
     funcs: &[&Function],
     decls: &Decls,
     map: &mut HashMap<Symbol, ReturnProvenance>,
+    parallel: bool,
 ) {
     let funcs: Vec<&Function> = funcs
         .iter()
         .copied()
         .filter(|f| map.contains_key(&f.name) && can_hold_reference(&f.return_type))
         .collect();
-    // Each round settles at least one more level of the call graph; deeper chains stay
-    // conservative.
-    for _ in 0..16 {
-        let mut changed = false;
-        for f in &funcs {
-            let prov =
-                compute_return_provenance_with(f, decls, &|name| map.get(name).copied(), &|_| 0);
-            if map.get(&f.name) != Some(&prov) {
-                map.insert(f.name.clone(), prov);
-                changed = true;
+    if funcs.is_empty() {
+        return;
+    }
+
+    let graph = CallGraph::new(&funcs);
+    let components = graph.strongly_connected_components();
+    let levels = graph.dependency_levels(&components);
+    let functions_by_name: HashMap<Symbol, &Function> =
+        funcs.iter().map(|f| (f.name.clone(), *f)).collect();
+
+    for level in &levels {
+        let component_results = {
+            let snapshot = &*map;
+
+            run_level(level, parallel, |component_idx: usize| {
+                let component = &components[component_idx];
+
+                let mut local: HashMap<Symbol, ReturnProvenance> = component
+                    .iter()
+                    .map(|name| {
+                        (
+                            name.clone(),
+                            snapshot
+                                .get(name)
+                                .copied()
+                                .unwrap_or(ReturnProvenance::AnyParam),
+                        )
+                    })
+                    .collect();
+
+                let recursive = component.len() > 1
+                    || component.first().is_some_and(|name| {
+                        graph
+                            .callees
+                            .get(name)
+                            .is_some_and(|callees| callees.contains(name))
+                    });
+
+                loop {
+                    let mut changed = false;
+
+                    for name in component {
+                        let f = functions_by_name
+                            .get(name)
+                            .copied()
+                            .expect("SCC function must exist");
+
+                        let prov = compute_return_provenance_with(
+                            f,
+                            decls,
+                            &|callee_name| {
+                                local
+                                    .get(callee_name)
+                                    .or_else(|| snapshot.get(callee_name))
+                                    .copied()
+                            },
+                            &|_| 0,
+                        );
+
+                        let old = local.get(name).copied();
+
+                        if old != Some(prov) {
+                            local.insert(name.clone(), prov);
+                            changed = true;
+                        }
+                    }
+
+                    if !recursive || !changed {
+                        break;
+                    }
+                }
+
+                component
+                    .iter()
+                    .map(|name| {
+                        (
+                            name.clone(),
+                            local
+                                .get(name)
+                                .copied()
+                                .unwrap_or(ReturnProvenance::AnyParam),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+
+        for component_result in component_results {
+            for (name, prov) in component_result {
+                map.insert(name, prov);
             }
-        }
-        if !changed {
-            break;
         }
     }
 }
@@ -1522,11 +1603,18 @@ mod tests {
 
     /// Every function in `src`, summarized with calls read through their callees.
     fn summarize_all(src: &str) -> HashMap<Symbol, ReturnProvenance> {
+        summarize_all_with_parallelism(src, false)
+    }
+
+    fn summarize_all_with_parallelism(
+        src: &str,
+        parallel: bool,
+    ) -> HashMap<Symbol, ReturnProvenance> {
         let program = parse(src);
         let decls = Decls::new(&program.structs, &program.enums);
         let funcs: Vec<&Function> = program.functions.iter().collect();
         let mut map = provenance_map(funcs.iter().copied(), &decls);
-        refine_through_calls(&funcs, &decls, &mut map);
+        refine_through_calls(&funcs, &decls, &mut map, parallel);
         map
     }
 
@@ -1551,6 +1639,46 @@ mod tests {
              fn one(m : &i32) -> &i32 { return m; }",
         );
         assert_eq!(map[&Symbol::from("three")], from(0b10, 0));
+    }
+
+    #[test]
+    fn a_long_chain_of_calls_is_followed_past_16() {
+        const N: usize = 40;
+        let mut src = String::new();
+        for i in 0..N - 1 {
+            src.push_str(&format!(
+                "fn chain_{i}(a : &i32, b : &i32) -> &i32 {{ return chain_{}(a, b); }} ",
+                i + 1
+            ));
+        }
+        src.push_str(&format!(
+            "fn chain_{}(a : &i32, b : &i32) -> &i32 {{ return b; }}",
+            N - 1
+        ));
+        // The last function returns `b`, and every caller passes `b` through unchanged.
+        let sequential = summarize_all_with_parallelism(&src, false);
+        let parallel = summarize_all_with_parallelism(&src, true);
+        assert_eq!(sequential, parallel);
+        assert_eq!(sequential[&Symbol::from("chain_0")], from(0b10, 0));
+    }
+
+    #[test]
+    fn parallel_and_sequential_agree_on_a_branching_graph_with_recursion() {
+        let src = "fn leaf(m : &i32) -> &i32 { return m; } \
+                   fn left(a : &i32) -> &i32 { return leaf(a); } \
+                   fn right(a : &i32) -> &i32 { return leaf(a); } \
+                   fn top(a : &i32) -> &i32 { return right(a); } \
+                   fn again(a : &i32) -> &i32 { return again(a); }";
+        let sequential = summarize_all_with_parallelism(src, false);
+        let parallel = summarize_all_with_parallelism(src, true);
+        assert_eq!(sequential, parallel);
+        assert_eq!(sequential[&Symbol::from("left")], from(0b1, 0));
+        assert_eq!(sequential[&Symbol::from("right")], from(0b1, 0));
+        assert_eq!(sequential[&Symbol::from("top")], from(0b1, 0));
+        assert_eq!(
+            sequential[&Symbol::from("again")],
+            ReturnProvenance::AnyParam
+        );
     }
 
     #[test]
