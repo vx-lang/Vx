@@ -1619,6 +1619,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "vx-gen"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "serde_json",
+]
+
+[[package]]
 name = "vx_std_core"
 version = "0.1.0"
 dependencies = [
