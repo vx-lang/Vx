@@ -48,9 +48,11 @@ enum Stop {
 
 impl Copy for Stop {}
 
-// The words before the literals of a clause in the arena: its size, its flags, its LBD (the
-// number of decision levels in it) and its id.
-const HEADER : i32 = 4;
+/// The words before the literals of each clause in `Solver::clause_words`: the number of
+/// literals, the flags, the LBD (the number of decision levels in the clause) and the LRAT id. Bit
+/// 1 of the flags says that the solver learned the clause.
+const CLAUSE_HEADER : i32 = 4;
+const HEADER : i32 = CLAUSE_HEADER;
 const LEARNT : i32 = 1;
 const DELETED : i32 = 2;
 // A clause of hyper-binary resolution, and whether a conflict used it since the last reduction.
@@ -549,6 +551,33 @@ impl Solver {
       panic("Solver::keep_input_clauses: called after add_clause");
     }
     self.keep_inputs = true;
+  }
+
+  /// The clause store, for code that reads the clauses where they are, such as a GPU kernel.
+  /// Each clause is `CLAUSE_HEADER` words and then its literals. A literal of variable `v` is
+  /// `2 * (v - 1)`, and its negation is `2 * (v - 1) + 1`. A clause of one literal, and a clause
+  /// that is true at level 0, are not in the store, because the values at level 0 hold them. The
+  /// store stays where it is until the next call that changes the solver.
+  pub fn clause_words(self : &Solver) -> *const i32 {
+    return self.arena.as_mut_ptr() as *const i32;
+  }
+
+  /// The number of words of `clause_words`.
+  pub fn num_clause_words(self : &Solver) -> i32 {
+    return self.arena.len();
+  }
+
+  /// Where each clause starts in `clause_words`, for each clause that the solver did not delete.
+  pub fn clause_starts(self : &Solver) -> Vec<i32> {
+    let mut starts = Vec<i32>::new();
+    let mut c = 0;
+    while c < self.arena.len() {
+      if !self.is_deleted(c) {
+        starts.push(c);
+      }
+      c += HEADER + self.arena.get(c);
+    }
+    return starts;
   }
 
   /// Adds the clauses that `other` got from `add_clause`, in the same order. So clause `i` of

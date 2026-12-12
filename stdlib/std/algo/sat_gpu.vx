@@ -1,0 +1,47 @@
+//===- sat_gpu.vx - Vx Standard Library ----------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Kernels that read the clauses of a `Solver` of `std::algo::sat` where they are.
+// `Solver::clause_words` gives the clause store, and `Solver::clause_starts` gives where each
+// clause starts. On a Mac, the CPU and the GPU share one memory. So a kernel can read a view of the
+// store with no copy: the runtime makes a buffer over the pages of the store.
+//===----------------------------------------------------------------------===//
+
+import core::sync::atomic;
+import std::algo::sat;
+
+/// Adds to `count[0]` the number of clauses that `values` makes false, with one lane for each
+/// clause. `words` is a view of `Solver::clause_words`, and `starts` holds `Solver::clause_starts`.
+/// `values[v - 1]` is 1 when variable `v` is true, and 0 when it is false.
+pub fn count_false_clauses<M : Memory>(words : &Tensor<i32, [?], Memory::M>, starts : &Tensor<i32, [?], Memory::M>, values : &Tensor<i32, [?], Memory::M>, count : &Tensor<i32, [?], Memory::M>) -> void {
+  let n = starts.len();
+  if n == 0 {
+    return;
+  }
+  spawn on(Topology::Device) {
+    for b in 0..(n + 255) / 256 across blocks {
+      for l in 0..256 across lanes {
+        let i = b * 256 + l;
+        if i < n {
+          let c = starts[i];
+          let mut any_true = 0;
+          for k in 0..words[c] {
+            let lit = words[c + CLAUSE_HEADER + k];
+            // The last bit of a literal says whether it negates its variable.
+            if (values[lit >> 1] ^ (lit & 1)) == 1 {
+              any_true = 1;
+            }
+          }
+          if any_true == 0 {
+            let _before = atomic_fetch_add_i32(count, 0, 1, AtomicOrdering::Relaxed);
+          }
+        }
+      }
+    }
+  }
+  return;
+}
