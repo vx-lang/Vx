@@ -403,11 +403,11 @@ macro_rules! instantiate_string_ffi {
 ///
 /// A file call runs where a wait for the disk does not block other tasks (`ffi/io.rs`). An open
 /// runs through `$off_the_worker(call)`. A write or a seek runs through
-/// `$on_the_worker_if_regular(file, call)`, and a read through
+/// `$on_the_worker_unless_it_can_wait(file, call)`, and a read through
 /// `$read_file(file, buffer, len, read)`.
 #[macro_export]
 macro_rules! instantiate_file_ffi {
-    ($off_the_worker:path, $on_the_worker_if_regular:path, $read_file:path) => {
+    ($off_the_worker:path, $on_the_worker_unless_it_can_wait:path, $read_file:path) => {
         use std::io::{Read, Seek, SeekFrom, Write};
 
         // Private to the bridge, but part of its i32 ABI. Keep these values in sync with
@@ -867,7 +867,8 @@ macro_rules! instantiate_file_ffi {
             }
             let file = unsafe { &mut *(ptr as *mut std::fs::File) };
             let buf_slice = unsafe { std::slice::from_raw_parts(buffer, len as usize) };
-            $on_the_worker_if_regular(file, |file| file.write(buf_slice)).unwrap_or(0) as u64
+            $on_the_worker_unless_it_can_wait(file, |file| file.write(buf_slice)).unwrap_or(0)
+                as u64
         }
 
         /// Zero is success, -1 is invalid arguments, and 1..=12 is a portable
@@ -972,7 +973,7 @@ macro_rules! instantiate_file_ffi {
                     has_native_code,
                     |file| {
                         let bytes = std::slice::from_raw_parts(buffer, len as usize);
-                        $on_the_worker_if_regular(file, |file| file.write(bytes))
+                        $on_the_worker_unless_it_can_wait(file, |file| file.write(bytes))
                     },
                 )
             }
@@ -1008,7 +1009,7 @@ macro_rules! instantiate_file_ffi {
                 _ => return VX_FILE_STATUS_INVALID_ARGUMENT,
             };
             let file = unsafe { &mut *ptr.cast::<std::fs::File>() };
-            $on_the_worker_if_regular(file, |file| match file.seek(from) {
+            $on_the_worker_unless_it_can_wait(file, |file| match file.seek(from) {
                 Ok(value) => {
                     unsafe {
                         *position = value;

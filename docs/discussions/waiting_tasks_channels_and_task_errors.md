@@ -581,7 +581,8 @@ After that:
 - An I/O event loop on epoll or kqueue, with a thread pool or io_uring for files. Now a task that
   waits for a socket parks, and a worker with no ready task polls the sockets with `poll(2)`. A
   task writes and seeks a regular file on its worker, and reads there the bytes that the page
-  cache holds. Its other file calls run on a helper thread.
+  cache holds. Calls on `/dev/null`, `/dev/zero`, `/dev/full` and `/dev/urandom` also run on the
+  worker. Its other file calls run on a helper thread.
 
 ## 7. Security
 
