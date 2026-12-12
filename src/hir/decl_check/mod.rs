@@ -17,6 +17,7 @@ mod assoc_types;
 mod bounds;
 mod conflicts;
 mod copy_impls;
+mod elementwise;
 mod impl_files;
 mod memory;
 mod placement;
@@ -48,6 +49,8 @@ impl TypeChecker<'_> {
         self.check_extern_clauses();
         // `impl Copy for X` where one of X's fields moves rather than copies.
         self.check_copy_impls();
+        // `elementwise fn` on a function that cannot apply to each element.
+        self.check_elementwise_methods();
         // `impl Send for X` with no `unsafe`, and `unsafe impl` of another trait.
         self.check_thread_safety_impls();
         // A plain `impl` outside the file of its type, or an `extern impl` in it.

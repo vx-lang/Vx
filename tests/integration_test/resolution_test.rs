@@ -405,6 +405,7 @@ fn test_local_name_resolution() -> Result<(), String> {
         macros: vec![],
         functions: vec![Function {
             is_unsafe: false,
+            elementwise: false,
             visibility: vxc::gid::Visibility::Private,
             exported: false,
             name: "get_vector".into(),
@@ -481,6 +482,7 @@ fn test_unresolved_symbol_remains_none() -> Result<(), String> {
         macros: vec![],
         functions: vec![Function {
             is_unsafe: false,
+            elementwise: false,
             visibility: vxc::gid::Visibility::Private,
             exported: false,
             name: "get_vector".into(),
@@ -549,6 +551,7 @@ fn test_nested_type_resolution() -> Result<(), String> {
         macros: vec![],
         functions: vec![Function {
             is_unsafe: false,
+            elementwise: false,
             visibility: vxc::gid::Visibility::Private,
             exported: false,
             name: "compute".into(),
@@ -630,6 +633,7 @@ fn test_expr_and_stmt_resolution() -> Result<(), String> {
         macros: vec![],
         functions: vec![Function {
             is_unsafe: false,
+            elementwise: false,
             visibility: vxc::gid::Visibility::Private,
             exported: false,
             name: "setup".into(),

@@ -1,0 +1,26 @@
+// RUN: vxc %s 2>&1 | FileCheck %s
+// CHECK: 7 4 3
+//
+// `elementwise fn` marks a method of a number that also applies to each element of a vector or
+// a tensor. On one number it is an ordinary method. `elementwise` is a keyword only before `fn`,
+// so a variable can still have the name.
+
+extern impl i32 {
+  pub elementwise fn add_three(self : i32) -> i32 {
+    return self + 3;
+  }
+
+  pkg elementwise fn larger(self : i32, other : i32) -> i32 {
+    if self > other {
+      return self;
+    }
+    return other;
+  }
+}
+
+fn main() -> i32 {
+  let elementwise = 4;
+  let one = 1;
+  println!("{} {} {}", elementwise.add_three(), elementwise.larger(2), one.larger(3));
+  return 0;
+}

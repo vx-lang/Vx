@@ -539,6 +539,11 @@ pub enum DiagnosticCode {
     /// C passes a 256-bit `_BitInt` in memory, but this compiler passes a 256-bit integer in
     /// registers, so C would read a wrong value. Pass a pointer to the value.
     E3075,
+    /// `elementwise fn` on a function that cannot apply to each element of a vector or a tensor.
+    /// The keyword goes on a method of a number that takes `self` as that number, takes and
+    /// returns numbers only, and writes nothing but its own local variables. Each element runs the
+    /// method on its own, so the method must change nothing else.
+    E3076,
 
     // --- Borrow/Ownership Errors (E4xxx) ---
     /// Use of moved or consumed linear variable

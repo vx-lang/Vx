@@ -2390,6 +2390,7 @@ impl CompilerDriver {
             }
             let synth = crate::syntax::Function {
                 is_unsafe: false,
+                elementwise: false,
                 visibility: crate::gid::Visibility::Private,
                 exported: body.exported,
                 name: body.name.clone(),

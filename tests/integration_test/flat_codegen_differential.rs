@@ -2784,6 +2784,7 @@ fn program_links_a_function_body_from_a_vxlib_artifact() {
         .clone();
     let synth = Function {
         is_unsafe: false,
+        elementwise: false,
         visibility: vxc::gid::Visibility::Private,
         exported: false,
         name: body.name.clone(),
