@@ -503,6 +503,13 @@ and `-1.5 as u64` is 0. NaN gives 0. Rust gives the same values.
 A cast to `usize` does not saturate. NaN, or a value outside 0 to `i64::MAX`, stops the program
 with "cast to usize is out of range", as a cast of an integer does.
 
+### Casts of vectors and tensors
+
+`v as T` on a vector and `t as T` on a tensor convert each element as `as` converts one number, and
+keep the shape: `t as f32` on a `Tensor<i32, [4]>` is a `Tensor<f32, [4]>`. The cast names the new
+element type, not the vector or tensor type. A cast of each element to `usize` is refused (E3011),
+because nothing checks yet that each value fits. Cast to `u64` or `i64` instead.
+
 ### Arrays and Tensors
 
 - **Arrays**: A fixed-size array is a tensor of rank 1. Vx has no `[T; N]` type: write `Tensor<T, [N]>`. An array literal such as `[1, 2, 3]` is a `Tensor<i32, [3]>`.
