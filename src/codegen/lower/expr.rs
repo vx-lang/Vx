@@ -448,6 +448,11 @@ impl<'c> LowerToMelior<'c> for BorrowExpr {
                     }
                 }
             } else if let Some((val, val_ty)) = gen.env.get(&*id.name).map(|(v, t)| (*v, *t)) {
+                // A rank-0 tensor is its `memref<T>`, as any tensor is. It is not a reference to a
+                // number, so `&a` is the tensor itself.
+                if is_rank_zero_tensor(gen, &id.name) {
+                    return Ok((val, val_ty, block));
+                }
                 // `&r` where `r` is a non-`mut` reference *local* (not in `allocs`): it was bound to a
                 // reference value with no backing storage of its own, so there is no address to hand
                 // back. Materialize a slot holding a bare pointer to what `r` refers to, and return the
@@ -5872,16 +5877,38 @@ impl<'c> LowerToMelior<'c> for syntax::expr::PrintExpr {
         // argument that prints cannot split the line.
         let mut values = Vec::with_capacity(self.args.len());
         for arg in &self.args {
+            // `t as Tensor<u32, []>` only marks a rank-0 tensor of an unsigned type for print:
+            // the tensor itself is read, and its one value is printed below.
+            let value = match arg {
+                Expr::AsCast(c) if matches!(&c.target_ty, syntax::Type::Tensor(_, dims, _) if dims.is_empty()) => {
+                    &*c.expr
+                }
+                other => other,
+            };
             // A `println!(..);` statement expects no value, but each argument gives one. Without
             // this reset, an `if` or a `match` argument takes the `none` type of the statement.
             let prev_expected = gen.expected_type.take();
-            let lowered = gen.generate_expr(arg, block);
+            let lowered = gen.generate_expr(value, block);
             gen.expected_type = prev_expected;
             let (arg_val, arg_ty, next) = lowered?;
             block = next;
             values.push((arg, arg_val, arg_ty));
         }
         for (i, (arg, arg_val, arg_ty)) in values.into_iter().enumerate() {
+            // A rank-0 tensor prints its one value. The result of an operator on borrowed
+            // tensors has the type of a borrow here.
+            let rank_zero = match gen.infer_ast_type(arg) {
+                Some(syntax::Type::Tensor(_, dims, _)) => dims.is_empty(),
+                Some(syntax::Type::Borrow { inner, .. }) => {
+                    matches!(&*inner, syntax::Type::Tensor(_, dims, _) if dims.is_empty())
+                }
+                _ => false,
+            };
+            let (arg_val, arg_ty) = if rank_zero {
+                load_rank_zero(gen, &block, arg_val, arg_ty)?
+            } else {
+                (arg_val, arg_ty)
+            };
             if let Some(decimals) = self.precision(i) {
                 // `{:.N}`: the runtime prints the float with `N` decimals. An `f32` widens to
                 // `f64` with no change of value, so one helper prints both.
