@@ -29,8 +29,19 @@
 // is idle, and no worker switched to a task since the last tick, it starts one more worker. The
 // workers stay until the program ends. VX_TASK_MAX_WORKERS limits their count.
 //
+// A task that waits for a socket puts it on the list of the scheduler's poller (io.rs). A worker
+// with no ready task polls that list in place of a sleep, so a ready socket needs no other
+// thread. One worker polls at a time, and the other idle workers sleep. A push of a task, or a
+// new socket on the list, interrupts the poll. A worker with ready tasks also polls once in
+// `POLL_EVERY` switches, with no wait, and so does the monitor on each tick.
+//
+// Only one thread polls the list at a time. A poll holds each socket of its list open until it
+// returns. So if a second poll took the entry of a socket, a close of that socket would not reach
+// the peer while the first poll waits.
+//
 //===----------------------------------------------------------------------===//
 
+use crate::ffi::io::{self, Poller};
 use crate::ffi::stack::{self, Stack, StackPool};
 use crate::ffi::tasks::{CancelMark, VxTaskFn, TASK_STACK_BYTES};
 use crate::ffi::tsan;
@@ -38,11 +49,14 @@ use crate::io::lines;
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 /// How often the monitor looks at the workers.
 const TICK: Duration = Duration::from_millis(10);
+
+/// A worker with ready tasks polls the sockets once in this many switches.
+const POLL_EVERY: u64 = 61;
 
 // The states of a fiber.
 const RUNNING: u8 = 0;
@@ -150,6 +164,9 @@ thread_local! {
     static HERE: Cell<Option<&'static Scheduler>> = const { Cell::new(None) };
     /// The Vx functions that foreign code called on this thread and that did not return yet.
     static CALLBACKS: Cell<u32> = const { Cell::new(0) };
+    /// This worker polled with no ready task, and it takes a task next. So the first task that
+    /// its wakes push needs no idle worker.
+    static TAKES_ONE: Cell<bool> = const { Cell::new(false) };
 }
 
 /// The ready queue and its workers.
@@ -176,6 +193,10 @@ pub(crate) struct Scheduler {
     random: Option<AtomicU64>,
     /// A thread took the scheduler with a seed as its own.
     has_home: AtomicBool,
+    /// The sockets that the tasks wait for. Made at the first wait.
+    poller: OnceLock<&'static Poller>,
+    /// A worker was woken to poll, and it did not look at the queue yet.
+    poller_called: AtomicBool,
 }
 
 impl Scheduler {
@@ -207,6 +228,8 @@ impl Scheduler {
             told_limit: AtomicBool::new(false),
             random: seed.map(AtomicU64::new),
             has_home: AtomicBool::new(false),
+            poller: OnceLock::new(),
+            poller_called: AtomicBool::new(false),
         }))
     }
 
@@ -244,6 +267,16 @@ impl Scheduler {
         let mut last = self.switches.load(Ordering::SeqCst);
         loop {
             std::thread::sleep(TICK);
+            // When each worker runs a task, no worker polls. A task whose socket is ready then
+            // goes on the queue, and the check below can start a worker for it.
+            if let Some(p) = self.poller_if_made() {
+                let ready = self.ready.lock().unwrap();
+                if p.has_entries() && !p.is_polling() {
+                    // A socket that a task added during the poll waits for a worker to poll.
+                    let ready = self.poll(ready, p, false);
+                    self.call_a_poller_locked(&ready);
+                }
+            }
             let now = self.switches.load(Ordering::SeqCst);
             let stuck = now == last
                 && self.idle.load(Ordering::SeqCst) == 0
@@ -270,11 +303,20 @@ impl Scheduler {
         let mut ready = self.ready.lock().unwrap();
         ready.push_back(fiber);
         // A worker counts itself in `idle` under this lock before it waits. So with a count of
-        // 0, no worker waits, and the next worker that looks finds the fiber.
+        // 0, no worker waits, and the next worker that looks finds the fiber. A worker that
+        // polls looks after its poll.
         let idle = self.idle.load(Ordering::SeqCst) > 0;
+        let poller = if idle {
+            None
+        } else {
+            self.poller_if_made().filter(|p| p.is_polling())
+        };
         drop(ready);
-        if idle {
+        if idle && !TAKES_ONE.with(|t| t.replace(false)) {
             self.has_ready.notify_one();
+        }
+        if let Some(p) = poller {
+            p.interrupt();
         }
         // The thread that runs the tasks of a seed can wait on any word, so a push from another
         // thread wakes each bucket. A push from that thread itself finds it awake.
@@ -286,7 +328,20 @@ impl Scheduler {
 
     fn pop(&self) -> FiberRef {
         let mut ready = self.ready.lock().unwrap();
+        let mut polled = false;
         loop {
+            if let Some(p) = self
+                .poller_if_made()
+                .filter(|p| p.has_entries() && !p.is_polling())
+            {
+                let block = ready.is_empty();
+                let switches = self.switches.load(Ordering::SeqCst);
+                if block || (!polled && switches.is_multiple_of(POLL_EVERY)) {
+                    ready = self.poll(ready, p, block);
+                    polled = true;
+                    continue;
+                }
+            }
             let next = match &self.random {
                 Some(random) if !ready.is_empty() => {
                     (Scheduler::next_random(random) % ready.len() as u64) as usize
@@ -297,12 +352,70 @@ impl Scheduler {
                 unsafe { (*fiber.0).queued.store(false, Ordering::SeqCst) };
                 self.switches.fetch_add(1, Ordering::SeqCst);
                 self.running.fetch_add(1, Ordering::SeqCst);
+                // This worker leaves the sockets to an idle worker.
+                self.call_a_poller_locked(&ready);
                 return fiber;
             }
             self.idle.fetch_add(1, Ordering::SeqCst);
             ready = self.has_ready.wait(ready).unwrap();
             self.idle.fetch_sub(1, Ordering::SeqCst);
+            self.poller_called.store(false, Ordering::SeqCst);
         }
+    }
+
+    /// Polls the sockets of `p` without the lock of the queue, and wakes the tasks whose socket
+    /// is ready. With `block`, the poll waits until a socket is ready or a push interrupts it.
+    /// Gives the lock back.
+    fn poll<'a>(
+        &'a self,
+        ready: MutexGuard<'a, VecDeque<FiberRef>>,
+        p: &'static Poller,
+        block: bool,
+    ) -> MutexGuard<'a, VecDeque<FiberRef>> {
+        p.set_polling(true);
+        self.poller_called.store(false, Ordering::SeqCst);
+        drop(ready);
+        let woken = p.poll_once(if block { -1 } else { 0 });
+        let ready = self.ready.lock().unwrap();
+        p.set_polling(false);
+        drop(ready);
+        TAKES_ONE.with(|t| t.set(block));
+        io::wake_words(woken);
+        TAKES_ONE.with(|t| t.set(false));
+        self.ready.lock().unwrap()
+    }
+
+    /// Tasks wait for sockets, and no worker polls them. Wakes an idle worker, which polls.
+    pub(crate) fn call_a_poller(&self) {
+        let ready = self.ready.lock().unwrap();
+        self.call_a_poller_locked(&ready);
+    }
+
+    /// `call_a_poller` for a caller that holds the lock of the queue.
+    fn call_a_poller_locked(&self, _ready: &MutexGuard<'_, VecDeque<FiberRef>>) {
+        let unpolled = self
+            .poller_if_made()
+            .is_some_and(|p| p.has_entries() && !p.is_polling());
+        if unpolled
+            && self.idle.load(Ordering::SeqCst) > 0
+            && !self.poller_called.swap(true, Ordering::SeqCst)
+        {
+            self.has_ready.notify_one();
+        }
+    }
+
+    /// The poller of the sockets that the tasks wait for. A scheduler with a seed has no
+    /// workers to poll, so it has none.
+    pub(crate) fn poller(&'static self) -> Option<&'static Poller> {
+        if self.random.is_some() {
+            return None;
+        }
+        Some(self.poller.get_or_init(|| Poller::new(Some(self))))
+    }
+
+    /// The poller, if a task waited for a socket before.
+    pub(crate) fn poller_if_made(&self) -> Option<&'static Poller> {
+        self.poller.get().copied()
     }
 
     /// The loop of a worker thread.

@@ -18,7 +18,7 @@
 (*   The scheduler counts them as blocked, not the watcher.                *)
 (* - `Timed`: waits with a time limit. The timer wakes a fiber at its      *)
 (*   deadline. A thread sleeps with a time limit.                          *)
-(* - `OnIo`: waiters on a socket or a helper call (io.rs). The io thread *)
+(* - `OnIo`: waiters on a socket or a helper call (io.rs). The poller     *)
 (*   sets word "s" while the entry of the waiter is on its list, and then  *)
 (*   wakes the bucket. A waiter that stops takes its entry off the list.   *)
 (* - `Seed`: no workers. The main thread "t1" runs the ready tasks itself  *)
@@ -54,7 +54,8 @@ WordOf(w) == IF w \in OnIo THEN "s" ELSE IF w \in OnC THEN "c" ELSE IF w \in OnB
 Wakers == (IF SetWords THEN {"a", "b"} ELSE {}) \cup (IF Cancel THEN {"cancel"} ELSE {})
 \* The timer thread of wait.rs. It is not a thread of the program.
 Timer == IF Timed \cap Fibers # {} THEN {"timer"} ELSE {}
-\* The poller thread or a helper thread of io.rs. It is not a thread of the program.
+\* The vx-io thread, a worker that polls, or a helper thread of io.rs. It is not a thread of
+\* the program.
 Io == IF OnIo # {} THEN {"io"} ELSE {}
 \* The thread that runs the tasks with a seed. It waits for the end of each task.
 Main == "t1"
