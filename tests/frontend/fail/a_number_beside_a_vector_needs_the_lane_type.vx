@@ -1,0 +1,15 @@
+// RUN: not vxc %s 2>&1 | FileCheck %s
+//
+// A number beside a vector applies to each lane only when it has the lane type. A number of
+// another type is a type mismatch, as it is for two numbers: write `as` to convert it.
+
+fn main() -> i32 {
+  let v : <4 x f32> = splat(1.5f32);
+  // CHECK: Error[E3004] at {{.*}}.vx:[[@LINE+1]]:14: Type mismatch in binary operation: <4 x f32> vs i32
+  let _a = v * 2i32;
+  let x = 2.0f64;
+  // CHECK: Error[E3004] at {{.*}}.vx:[[@LINE+1]]:14: Type mismatch in binary operation: f64 vs <4 x f32>
+  let _b = x + v;
+  return 0;
+}
+// CHECK: 2 error(s) emitted
