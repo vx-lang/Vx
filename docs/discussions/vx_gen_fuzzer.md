@@ -252,8 +252,8 @@ The rest of the proposal reaches vx-gen the same way:
 
 ## References
 
-1. X. Yang, Y. Chen, E. Eide, J. Regehr. *Finding and Understanding Bugs in C Compilers.* PLDI
-   2011. Csmith.
+1. X. Yang, Y. Chen, E. Eide, J. Regehr. *Finding and Understanding Bugs in C Compilers.*
+   PLDI 2011. Csmith.
 1. V. Livinskii, D. Babokin, J. Regehr. *Random Testing for C and C++ Compilers with YARPGen.*
    OOPSLA 2020.
 1. A. Groce, C. Zhang, E. Eide, Y. Chen, J. Regehr. *Swarm Testing.* ISSTA 2012.
