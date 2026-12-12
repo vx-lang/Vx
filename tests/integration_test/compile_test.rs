@@ -31,6 +31,22 @@ fn has_nvidia_gpu() -> bool {
     Path::new("/dev/nvidia0").exists()
 }
 
+/// Whether the LLVM on PATH has the WebAssembly backend. A test that builds for a wasm32 host
+/// says `// REQUIRES: llvm-webassembly`.
+fn llvm_has_webassembly() -> bool {
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| {
+        std::process::Command::new("llvm-config")
+            .arg("--targets-built")
+            .output()
+            .is_ok_and(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .split_whitespace()
+                    .any(|t| t == "WebAssembly")
+            })
+    })
+}
+
 fn has_thread_sanitizer() -> bool {
     static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *HAS.get_or_init(|| {
@@ -987,6 +1003,9 @@ fn run_lit_test_with_env(path: &Path, env: &[(&str, String)]) -> Result<(), Stri
         return Ok(());
     }
     if source.contains("// REQUIRES: nvidia-gpu") && !has_nvidia_gpu() {
+        return Ok(());
+    }
+    if source.contains("// REQUIRES: llvm-webassembly") && !llvm_has_webassembly() {
         return Ok(());
     }
     if source.contains("// REQUIRES: thread-sanitizer") && !has_thread_sanitizer() {

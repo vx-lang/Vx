@@ -817,12 +817,29 @@ pub fn base_for_arch(
             &[],
             None,
         )),
+        "wasm32" => Some((
+            "wasm32-unknown-unknown",
+            "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20",
+            &[],
+            None,
+        )),
         "riscv64" => Some((
             "riscv64-unknown-linux-gnu",
             "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128",
             &["+m", "+a", "+f", "+d", "+c"],
             Some("lp64d"),
         )),
+        _ => None,
+    }
+}
+
+/// The LLVM backend that builds code for `arch`, named as `llvm-config --targets-built` names it.
+pub fn llvm_backend_for_arch(arch: &str) -> Option<&'static str> {
+    match arch {
+        "x86_64" | "x86-64" | "x86" => Some("X86"),
+        "aarch64" | "arm64" => Some("AArch64"),
+        "wasm32" => Some("WebAssembly"),
+        "riscv64" => Some("RISCV"),
         _ => None,
     }
 }
@@ -870,6 +887,7 @@ impl TargetSpec {
         abi: Option<&'static str>,
     ) -> Result<Option<String>, String> {
         let mut combined: Vec<String> = base.iter().map(|s| (*s).to_string()).collect();
+        // Keep every declared flag. LLVM applies them in order, so the last one wins.
         for feat in declared {
             // The base features are what the ABI presupposes: removing one changes the
             // machine the ABI was written for, and LLVM would then silently ignore the
@@ -887,14 +905,11 @@ impl TargetSpec {
                     ));
                 }
             }
-            let normalized = if feat.starts_with('+') || feat.starts_with('-') {
+            combined.push(if feat.starts_with('+') || feat.starts_with('-') {
                 feat.clone()
             } else {
                 format!("+{feat}")
-            };
-            if !combined.contains(&normalized) {
-                combined.push(normalized);
-            }
+            });
         }
         Ok((!combined.is_empty()).then(|| combined.join(",")))
     }
@@ -2234,9 +2249,23 @@ mod tests {
         assert_eq!(base_for_arch("applegpu"), None);
     }
 
+    /// The driver asks LLVM for the backend of each arch that has a triple.
+    #[test]
+    fn each_arch_with_a_triple_has_an_llvm_backend() {
+        for arch in [
+            "x86_64", "x86-64", "x86", "aarch64", "arm64", "wasm32", "riscv64", "applegpu",
+        ] {
+            assert_eq!(
+                base_for_arch(arch).is_some(),
+                llvm_backend_for_arch(arch).is_some(),
+                "{arch}"
+            );
+        }
+    }
+
     /// riscv64 always carries the base `+m,+a,+f,+d,+c`: a weak feature set gives
     /// soft-float code that does not link with glibc. The declared features
-    /// ride along, deduplicated, and the ABI is `lp64d` without anyone asking.
+    /// ride along, and the ABI is `lp64d` without anyone asking.
     #[test]
     fn base_for_arch_answers_riscv64() {
         let (triple, layout, features, abi) = base_for_arch("riscv64").expect("riscv64 arm");
@@ -2259,7 +2288,7 @@ mod tests {
     }
 
     /// `isa:` names the CPU (`sifive-u74` is a CPU name with a hyphen), and declared
-    /// features merge onto the base ones.
+    /// features follow the base ones. A repeated `+a` changes nothing in LLVM.
     #[test]
     fn from_declared_riscv64_with_isa_and_features() {
         let spec = TargetSpec::from_declared(
@@ -2269,7 +2298,7 @@ mod tests {
         )
         .expect("riscv64 is declared");
         assert_eq!(spec.cpu.as_deref(), Some("sifive-u74"));
-        assert_eq!(spec.features.as_deref(), Some("+m,+a,+f,+d,+c,+v,+zfh"));
+        assert_eq!(spec.features.as_deref(), Some("+m,+a,+f,+d,+c,+v,+zfh,+a"));
     }
 
     /// A negative of a base feature is a different machine, not a tweak: LLVM would
@@ -2301,11 +2330,18 @@ mod tests {
         assert_eq!(spec.features.as_deref(), Some("-avx512bf16"));
     }
 
+    #[test]
+    fn declared_feature_overrides_keep_their_order() {
+        let features = ["simd128", "-simd128", "simd128"].map(String::from);
+        let spec = TargetSpec::from_declared("wasm32", None, &features).unwrap();
+        assert_eq!(spec.features.as_deref(), Some("+simd128,-simd128,+simd128"));
+    }
+
     /// Declared x86_64 and aarch64 carry nothing extra: no CPU, no features, no ABI,
     /// which keeps `-mattr` out of the toolchain invocation entirely.
     #[test]
     fn from_declared_known_arches_carry_nothing_extra() {
-        for arch in ["x86_64", "aarch64"] {
+        for arch in ["x86_64", "aarch64", "wasm32"] {
             let spec = TargetSpec::from_declared(arch, None, &[]).expect("known arch");
             assert_eq!(spec.cpu, None);
             assert_eq!(spec.features, None);

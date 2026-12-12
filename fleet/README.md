@@ -9,8 +9,9 @@ claim the MLSys fleet-admission paper rests on.
 
 The files here are **machine** models: accelerators, passed with `--machine`. A **host** — the
 machine an accelerator hangs off — is a different thing, passed with `--host`, and declares
-`Memory::CPU_DRAM` and nothing else (`host-x86-e5-2666v3.vx`). Neither is assumed, and a program
-staging through host memory against a machine model must name a host or be refused (`E6014`).
+`Memory::CPU_DRAM` and nothing else (`host-x86-e5-2666v3.vx`, `host-wasm32-simd128.vx`). Neither
+is assumed, and a program staging through host memory against a machine model must name a host
+or be refused (`E6014`).
 
 A host declares no capacity: host memory is virtual, so a hard limit would reject programs that
 page rather than fail. See [`docs/lang/hosts_and_machines.md`](../docs/lang/hosts_and_machines.md).
