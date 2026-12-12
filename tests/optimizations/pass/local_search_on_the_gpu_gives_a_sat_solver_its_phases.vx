@@ -1,0 +1,160 @@
+//===- local_search_on_the_gpu_gives_a_sat_solver_its_phases.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `WalkSolver` of `std::algo::sat_gpu` runs local search on the GPU, with one lane for each
+// walker, and gives a SAT solver the best values that the walkers found as its phases. The program
+// runs on the Apple GPU, and again with VX_METAL=0, which runs the CPU copy of the kernels. The
+// walkers use integers only, so both runs must print the same lines.
+//
+// - short: 256 walkers make 300 flips each on 8400 clauses with a solution. The last 200 are unit
+//   clauses, so the walk leaves out the clauses that they make true, and the literals that they
+//   make false. The walk makes fewer clauses false than the phases at its start. Then the new
+//   phases, with the values of the unit clauses, make as many clauses false as the walk says.
+// - long: with 20000 flips, a walker finds a solution, so the phases make each clause true.
+// - pigeons: 9 pigeons in 8 holes have no place each. `solve` runs walks beside the search,
+//   and still answers `unsat`.
+//
+// REQUIRES: macos
+// RUN: env VX_DISPATCH_VERBOSE=1 vxc %s --host default --machine fleet/m4-uma.vx 2>%t.gpu | FileCheck %s
+// RUN: FileCheck %s --check-prefix=GPU --input-file=%t.gpu
+// RUN: env VX_METAL=0 vxc %s --host default --machine fleet/m4-uma.vx 2>/dev/null | FileCheck %s
+//
+// CHECK: {{^}}short: walkers=256 start=930 fewest=488 fewer=true phases_false=488{{$}}
+// CHECK-NEXT: {{^}}long: fewest=0 phases_false=0{{$}}
+// CHECK-NEXT: {{^}}pigeons: unsat walked=true{{$}}
+//
+// The first kernel copies the start to each walker, with one block of 256 lanes for each walker.
+// The second makes the flips, with one lane for each walker: 4 blocks of 64 lanes.
+// GPU: [Vx Metal] {{vx_npu_kernel_[0-9]+}}: grid 256 x 1 x 1, block 256
+// GPU: [Vx Metal] {{vx_npu_kernel_[0-9]+}}: grid 4 x 1 x 1, block 64
+import std::algo::sat;
+import std::algo::sat_gpu;
+import std::vec;
+
+// The next number of a linear congruential generator.
+fn next_random(state : &mut u64) -> u64 {
+  *state = *state * 6364136223846793005u64 + 1442695040888963407u64;
+  return *state;
+}
+
+// The number of clauses of `clauses` that are false when each variable of `s` with a value at
+// level 0 has that value, and each other variable has its phase.
+fn false_by_phases(s : &Solver, clauses : &Vec<Vec<i32>>) -> i32 {
+  let mut count = 0;
+  for i in 0..clauses.len() {
+    let mut any = false;
+    for k in 0..clauses[i].len() {
+      let x = clauses[i].get(k);
+      let v = if x > 0 {
+        x
+      } else {
+        -x
+      };
+      let value = if s.current(v) != 0 {
+        s.current(v) == 1
+      } else {
+        s.phase(v)
+      };
+      if value == (x > 0) {
+        any = true;
+      }
+    }
+    if !any {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+// 8400 clauses of 2000 variables that a hidden assignment makes true: 8200 clauses of 3 random
+// literals, and then 200 unit clauses.
+fn planted(s : &mut Solver) -> Vec<Vec<i32>> {
+  let mut state = 5u64;
+  let n = 2000;
+  let mut hidden = Vec<bool>::new();
+  for _v in 0..n {
+    hidden.push(((next_random(&mut state) >> 40u64) & 1u64) == 1u64);
+  }
+  let mut clauses = Vec<Vec<i32>>::new();
+  while clauses.len() < 8200 {
+    let mut c = Vec<i32>::new();
+    let mut any = false;
+    for _k in 0..3 {
+      let r = next_random(&mut state);
+      let v = ((r >> 33u64) % (n as u64)) as i32 + 1;
+      let negative = ((r >> 20u64) & 1u64) == 1u64;
+      if hidden.get(v - 1) != negative {
+        any = true;
+      }
+      c.push(if negative {
+        -v
+      } else {
+        v
+      });
+    }
+    if any {
+      s.add_clause(&c);
+      clauses.push(c);
+    }
+  }
+  // The unit clauses come last, so the clauses before them keep the literals that they make false.
+  for v in 1..201 {
+    let mut c = Vec<i32>::new();
+    c.push(if hidden.get(v - 1) {
+      v
+    } else {
+      -v
+    });
+    s.add_clause(&c);
+    clauses.push(c);
+  }
+  return clauses;
+}
+
+fn main() -> i32 {
+  let mut s = Solver::new();
+  let clauses = planted(&mut s);
+  let mut short = WalkSolver::new(256, 300);
+  let fewest = short.walk(&mut s);
+  println!("short: walkers={} start={} fewest={} fewer={} phases_false={}", short.num_walkers(), short.start_false_count(), fewest, fewest < short.start_false_count(), false_by_phases(&s, &clauses));
+
+  let mut t = Solver::new();
+  let more = planted(&mut t);
+  let mut long = WalkSolver::new(256, 20000);
+  let none = long.walk(&mut t);
+  println!("long: fewest={} phases_false={}", none, false_by_phases(&t, &more));
+
+  let mut p = Solver::new();
+  for i in 0..9 {
+    let mut c = Vec<i32>::new();
+    for h in 0..8 {
+      c.push(i * 8 + h + 1);
+    }
+    p.add_clause(&c);
+  }
+  for h in 0..8 {
+    for i in 0..9 {
+      for j in (i + 1)..9 {
+        let mut c = Vec<i32>::new();
+        c.push(-(i * 8 + h + 1));
+        c.push(-(j * 8 + h + 1));
+        p.add_clause(&c);
+      }
+    }
+  }
+  let mut wp = WalkSolver::new(128, 2000);
+  match wp.solve(&mut p) {
+    Answer::Unsat => {
+      print!("pigeons: unsat");
+    },
+    _ => {
+      print!("pigeons: not unsat");
+    }
+  }
+  println!(" walked={}", wp.num_walks() > 0);
+  return 0;
+}
