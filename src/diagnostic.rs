@@ -542,7 +542,8 @@ pub enum DiagnosticCode {
     /// `elementwise fn` on a function that cannot apply to each element of a vector or a tensor.
     /// The keyword goes on a method of a number that takes `self` as that number, takes and
     /// returns numbers only, and writes nothing but its own local variables. Each element runs the
-    /// method on its own, so the method must change nothing else.
+    /// method on its own, so the method must change nothing else. A call on a vector or a tensor
+    /// of a method of the number that has no `elementwise` is refused with this code too.
     E3076,
 
     // --- Borrow/Ownership Errors (E4xxx) ---
