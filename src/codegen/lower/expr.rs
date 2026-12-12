@@ -3856,6 +3856,10 @@ impl<'c> LowerToMelior<'c> for FunctionCallExpr {
         gen: &mut MeliorGenerator<'c>,
         block: melior::ir::BlockRef<'c, 'c>,
     ) -> Self::Output {
+        // `t.exp()` on a tensor or a vector: the method on each element.
+        if let Some(result) = crate::hir::check::elementwise_calls::elementwise_result(self) {
+            return super::elementwise::lower_elementwise_call(gen, block, self, result);
+        }
         let FunctionCallExpr {
             owner_type_args: _,
             name,
@@ -6871,7 +6875,7 @@ fn memref_has_unknown_size(ty: Type<'_>) -> bool {
 /// A new tensor of the shape of `src`, with elements of type `out_elem`, or of the element type
 /// of `src` when that is `None`. Returns the tensor, its type, the rank and the element type of
 /// `src`.
-fn alloc_like<'c>(
+pub(super) fn alloc_like<'c>(
     gen: &mut MeliorGenerator<'c>,
     block: melior::ir::BlockRef<'c, 'c>,
     src: Value<'c, 'c>,

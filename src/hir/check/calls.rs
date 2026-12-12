@@ -4518,6 +4518,12 @@ impl<'a> TypeChecker<'a> {
                 };
                 let of_a_struct = matches!(receiver, Type::Struct(..) | Type::GenericInstance(..));
                 let mut checked_arg_types: Vec<Type> = Vec::with_capacity(args.len());
+                // Found before the check gives each number a type: a call on each element types a
+                // number with no written type again, as its parameter.
+                let untyped_args: Vec<bool> = args
+                    .iter()
+                    .map(crate::hir::expr::is_untyped_numeric_literal)
+                    .collect();
                 let held = !args.is_empty()
                     && self.hold_for_the_arguments(
                         receiver_place.as_ref(),
@@ -5076,6 +5082,16 @@ impl<'a> TypeChecker<'a> {
                             self.errors.push(format!("Cannot call len on {}", base_ty));
                         }
                     }
+                } else if let Some((ty, call)) = self.elementwise_call(
+                    &base_ty,
+                    obj,
+                    _method,
+                    (args, &checked_arg_types, &untyped_args),
+                    method_span,
+                ) {
+                    // `t.exp()` on a tensor or a vector of `f32`: `f32::exp` on each element.
+                    *expr = call;
+                    return ty;
                 } else {
                     // A method that is not found might have changed its receiver; assume so,
                     // so the error does not also bring a warning that its `mut` is not needed.
