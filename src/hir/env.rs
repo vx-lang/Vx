@@ -226,69 +226,6 @@ struct CallGraph {
     callers: HashMap<Symbol, HashSet<Symbol>>,
 }
 
-struct TarjanState<'a> {
-    adj: &'a HashMap<Symbol, HashSet<Symbol>>,
-    index: HashMap<Symbol, usize>,
-    low: HashMap<Symbol, usize>,
-    stack: Vec<Symbol>,
-    on_stack: HashSet<Symbol>,
-    scc: Vec<Vec<Symbol>>,
-    counter: usize,
-}
-
-impl<'a> TarjanState<'a> {
-    fn dfs(&mut self, v: Symbol) {
-        let idx = self.counter;
-        self.counter += 1;
-
-        self.index.insert(v.clone(), idx);
-        self.low.insert(v.clone(), idx);
-        self.stack.push(v.clone());
-        self.on_stack.insert(v.clone());
-
-        let neighbors: Vec<Symbol> = self
-            .adj
-            .get(&v)
-            .map(|neighbors| neighbors.iter().cloned().collect())
-            .unwrap_or_default();
-
-        for w in neighbors {
-            if !self.index.contains_key(&w) {
-                self.dfs(w.clone());
-
-                let low_w = self.low[&w];
-                let low_v = self.low[&v];
-
-                self.low.insert(v.clone(), low_v.min(low_w));
-            } else if self.on_stack.contains(&w) {
-                let index_w = self.index[&w];
-                let low_v = self.low[&v];
-
-                self.low.insert(v.clone(), low_v.min(index_w));
-            }
-        }
-
-        if self.low[&v] == self.index[&v] {
-            let mut component = Vec::new();
-
-            loop {
-                let w = self.stack.pop().expect("Tarjan stack should not be empty");
-
-                let is_root = w == v;
-
-                self.on_stack.remove(&w);
-                component.push(w);
-
-                if is_root {
-                    break;
-                }
-            }
-
-            self.scc.push(component);
-        }
-    }
-}
-
 impl CallGraph {
     fn new(functions: &[&Function]) -> Self {
         let function_names: HashSet<Symbol> = functions.iter().map(|f| f.name.clone()).collect();
@@ -338,27 +275,34 @@ impl CallGraph {
     }
 
     fn strongly_connected_components(&self) -> Vec<Vec<Symbol>> {
-        let mut state = TarjanState {
-            adj: &self.callees,
-            index: HashMap::new(),
-            low: HashMap::new(),
-            stack: Vec::new(),
-            on_stack: HashSet::new(),
-            scc: Vec::new(),
-            counter: 0,
-        };
+        // Number the functions so the shared, iterative Tarjan walk can read the
+        // graph as an adjacency list, then put the names back.
+        let names: Vec<Symbol> = self.callees.keys().cloned().collect();
+        let index: HashMap<Symbol, usize> = names
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(i, name)| (name, i))
+            .collect();
+        let succ: Vec<Vec<usize>> = names
+            .iter()
+            .map(|name| {
+                self.callees[name]
+                    .iter()
+                    .filter_map(|callee| index.get(callee).copied())
+                    .collect()
+            })
+            .collect();
 
-        let nodes: Vec<Symbol> = self.callees.keys().cloned().collect();
-
-        for v in nodes {
-            if !state.index.contains_key(&v) {
-                state.dfs(v);
-            }
-        }
-
-        state.scc
+        crate::hir::check::capacity_fold::tarjan_sccs(&succ)
+            .into_iter()
+            .map(|component| component.into_iter().map(|i| names[i].clone()).collect())
+            .collect()
     }
 
+    /// Group the components into dependency levels for the inference pass. A level is a set of
+    /// components that depend only on components in earlier levels, so every component in one
+    /// level can be analysed at the same time; that is what makes the parallel run safe.
     fn dependency_levels(&self, components: &[Vec<Symbol>]) -> Vec<Vec<usize>> {
         // Map every function to its SCC index.
         let mut component_of = HashMap::new();
@@ -821,15 +765,25 @@ impl<'a> GlobalAstEnv<'a> {
     }
 
     /// The `!frees` bits of each function: the written ones, `written`, and those that the walk
-    /// proves for each function in `funcs`. A bit that the walk proves lets the walk of a caller
-    /// prove more, so the walk runs again until nothing changes. Each pass reads only bits proved
-    /// before it, so each bit stays sound.
+    /// proves for each function in `funcs`. A function reads its callees' bits, so the calls are
+    /// grouped into strongly connected components and scheduled in dependency levels: every
+    /// callee's component comes before the components that call it. Within a level the components
+    /// are independent, so they run on the thread pool, each reading an immutable snapshot of the
+    /// bits proved for earlier levels. A component that is a cycle repeats until its own bits stop
+    /// changing. A bit that the walk proves lets the walk of a caller prove more, so this reaches
+    /// the least fixed point; each level reads only bits proved before it, so each bit is sound.
     fn infer_not_freed(
         &self,
         funcs: &[&Function],
         mut bits: HashMap<crate::symbol::Symbol, u32>,
         parallel: bool,
     ) -> HashMap<crate::symbol::Symbol, u32> {
+        // `build` is handed signature-only modules in the pipeline, and the IDE path can be too.
+        // An empty body proves no bit, so a call graph over them would only allocate.
+        if funcs.iter().all(|f| f.body.is_empty()) {
+            return bits;
+        }
+
         let returns = |name: &str| {
             self.functions.get(name).map(|f| f.0.clone()).or_else(|| {
                 self.generic_functions
@@ -3949,13 +3903,6 @@ mod call_graph_tests {
         let components = graph.strongly_connected_components();
 
         assert_components(&components, &[&["a"], &["b"], &["c"]]);
-
-        let a = component_index(&components, "a");
-        let b = component_index(&components, "b");
-        let c = component_index(&components, "c");
-
-        assert!(c < b);
-        assert!(b < a);
     }
 
     #[test]

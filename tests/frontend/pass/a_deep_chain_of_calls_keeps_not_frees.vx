@@ -1,0 +1,87 @@
+//===- a_deep_chain_of_calls_keeps_not_frees.vx - Vx Compiler ---*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// `top` says `ensures !frees(p)` and gives `p` only to `step_1`, which gives it to `step_2`, and
+// so on for twenty calls. The compiler proves `!frees` for each step from the body, so it proves
+// `top`'s clause. Before the call-graph inference this chain was deeper than the sixteen passes
+// of the old loop, so `step_1` was left without `!frees` and `top` failed with E8012, "gives `p`
+// to 'step_1', which has no `!frees` for that parameter".
+//
+// RUN: vxc %s --action emit-mlir 2>&1 | FileCheck %s
+// CHECK-NOT: E8012
+// CHECK: func.func @main
+
+fn top(p : *const i64) -> i64
+ensures !frees(p) {
+  return step_1(p);
+}
+
+fn step_1(p : *const i64) -> i64 {
+  return step_2(p);
+}
+fn step_2(p : *const i64) -> i64 {
+  return step_3(p);
+}
+fn step_3(p : *const i64) -> i64 {
+  return step_4(p);
+}
+fn step_4(p : *const i64) -> i64 {
+  return step_5(p);
+}
+fn step_5(p : *const i64) -> i64 {
+  return step_6(p);
+}
+fn step_6(p : *const i64) -> i64 {
+  return step_7(p);
+}
+fn step_7(p : *const i64) -> i64 {
+  return step_8(p);
+}
+fn step_8(p : *const i64) -> i64 {
+  return step_9(p);
+}
+fn step_9(p : *const i64) -> i64 {
+  return step_10(p);
+}
+fn step_10(p : *const i64) -> i64 {
+  return step_11(p);
+}
+fn step_11(p : *const i64) -> i64 {
+  return step_12(p);
+}
+fn step_12(p : *const i64) -> i64 {
+  return step_13(p);
+}
+fn step_13(p : *const i64) -> i64 {
+  return step_14(p);
+}
+fn step_14(p : *const i64) -> i64 {
+  return step_15(p);
+}
+fn step_15(p : *const i64) -> i64 {
+  return step_16(p);
+}
+fn step_16(p : *const i64) -> i64 {
+  return step_17(p);
+}
+fn step_17(p : *const i64) -> i64 {
+  return step_18(p);
+}
+fn step_18(p : *const i64) -> i64 {
+  return step_19(p);
+}
+
+// The end of the chain never touches `p`, so it frees nothing through it.
+fn step_19(_p : *const i64) -> i64 {
+  return 0i64;
+}
+
+fn main() -> i32 {
+  let x = 5i64;
+  let p : *const i64 = &x;
+  return top(p) as i32;
+}
