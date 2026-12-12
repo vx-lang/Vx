@@ -203,7 +203,7 @@ impl FnEmit<'_> {
             .get(ins.type_idx.0 as usize)
             .and_then(|g| self.ctx.tensors.get(g))
         {
-            Some((_, shape)) if payload.is_some() => MlirTy::Descriptor(shape.len()),
+            Some((_, shape, _)) if payload.is_some() => MlirTy::Descriptor(shape.len()),
             _ => fty,
         };
         let vector = match payload.map(|p| crate::layout::structural_field_info(&p.ty)) {
@@ -252,7 +252,7 @@ impl FnEmit<'_> {
         self.names[idx] = n;
         // A tensor field comes out as its descriptor, cast back to the memref the result names.
         let gid_res = self.types.get(ins.type_idx.0 as usize).copied();
-        if let Some((elem, shape)) = gid_res.and_then(|g| self.ctx.tensors.get(&g).cloned()) {
+        if let Some((elem, shape, _)) = gid_res.and_then(|g| self.ctx.tensors.get(&g).cloned()) {
             let memty = tensor_memref_ty(&elem, &shape).ok_or(crate::emitter_gap!())?;
             let d = self.names[idx].clone();
             let m = format!("%fm{idx}");
@@ -351,7 +351,7 @@ impl FnEmit<'_> {
         let elem_is_ptr = gid == ptr_gid();
         // A tensor element (`*mut Tensor<f32, [4]>`, a channel's buffer) is its descriptor.
         let tensor_memty = match self.ctx.tensors.get(&gid) {
-            Some((elem, shape)) => {
+            Some((elem, shape, _)) => {
                 Some(tensor_memref_ty(elem, shape).ok_or(crate::emitter_gap!())?)
             }
             None => None,
@@ -359,7 +359,7 @@ impl FnEmit<'_> {
         let mut vector_e = None;
         let (et, scalar_e, agg_gid) = if elem_is_ptr {
             (MlirTy::Ptr, None, None)
-        } else if let Some((_, shape)) = self.ctx.tensors.get(&gid) {
+        } else if let Some((_, shape, _)) = self.ctx.tensors.get(&gid) {
             (MlirTy::Descriptor(shape.len()), None, None)
         } else if let Some(e) = elem_of_gid(gid) {
             (

@@ -1,0 +1,16 @@
+//===- a_stack_tensor_does_not_sit_in_the_memory_of_a_device.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// RUN: not vxc %s 2>&1 | FileCheck %s
+//
+// A stack buffer is the memory of the function's frame, which no device's memory is.
+
+// CHECK: names both `Storage::Stack` and `Memory::HBM`
+fn main() -> i32 {
+  let t : Tensor<f32, [4], Memory::HBM, Storage::Stack> = Tensor<f32, [4], Memory::HBM, Storage::Stack>::new();
+  return 0;
+}

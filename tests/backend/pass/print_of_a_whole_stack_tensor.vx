@@ -1,0 +1,23 @@
+//===- print_of_a_whole_stack_tensor.vx - Vx Compiler -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// `print` reads its operand where the program is running, so a whole stack tensor reaches
+// it in place and is printed.
+//
+// REQUIRES: flat-codegen
+// RUN: vxc %s --run 2>&1 | FileCheck %s
+//
+// CHECK: Unranked Memref base@ = {{0x[0-9a-f]+}} rank = 1 offset = 0 sizes = [4] strides = [1] data =
+// CHECK-NEXT: [7,  0,  0,  0]
+
+fn main() -> i32 {
+  let mut s : Tensor<f32, [4], Storage::Stack> = Tensor<f32, [4], Storage::Stack>::new();
+  s[0] = 7.0;
+  print(s);
+  return 0;
+}
