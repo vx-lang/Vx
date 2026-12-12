@@ -59,6 +59,29 @@ fn load_rank_zero<'c>(
     Ok((block.append_operation(load).result(0)?.into(), elem))
 }
 
+/// `value` in a new rank-0 tensor: the buffer of one value that `let t : Tensor<T, []> = value`
+/// makes.
+fn in_rank_zero_tensor<'c>(
+    gen: &MeliorGenerator<'c>,
+    block: &melior::ir::BlockRef<'c, 'c>,
+    value: Value<'c, 'c>,
+) -> Result<(Value<'c, 'c>, Type<'c>), LowerError> {
+    let buffer_ty = crate::codegen::generator::cell_of(value.r#type());
+    let alloc = OperationBuilder::new("memref.alloc", gen.loc())
+        .add_attributes(&[(
+            Identifier::new(gen.context, "operandSegmentSizes"),
+            DenseI32ArrayAttribute::new(gen.context, &[0, 0]).into(),
+        )])
+        .add_results(&[buffer_ty])
+        .build()?;
+    let buffer: Value = block.append_operation(alloc).result(0)?.into();
+    let store = OperationBuilder::new("memref.store", gen.loc())
+        .add_operands(&[value, buffer])
+        .build()?;
+    block.append_operation(store);
+    Ok((buffer, buffer_ty))
+}
+
 /// A `Tensor<T, []>` local: its `memref<T>` is the tensor, not a cell holding a scalar.
 fn is_rank_zero_tensor(gen: &MeliorGenerator<'_>, name: &crate::symbol::Symbol) -> bool {
     matches!(gen.ast_env.get(name), Some(syntax::Type::Tensor(_, dims, _)) if dims.is_empty())
@@ -1202,6 +1225,21 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
         // load the descriptor out of the slot.
         lhs_val = load_tensor_slot(gen, &block, lhs_val, &mut lhs_ty)?;
         rhs_val = load_tensor_slot(gen, &block, rhs_val, &mut rhs_ty)?;
+        // `%`, the bitwise operators and the shifts have no `linalg` form. A rank-0 tensor takes
+        // them as the one value it holds, and the result goes in a new rank-0 tensor.
+        let rank_zero_result = matches!(
+            op,
+            BinaryOp::Rem
+                | BinaryOp::BitAnd
+                | BinaryOp::BitOr
+                | BinaryOp::BitXor
+                | BinaryOp::Shl
+                | BinaryOp::Shr
+        ) && one_value_memref_element(lhs_ty).is_some();
+        if rank_zero_result {
+            (lhs_val, lhs_ty) = load_rank_zero(gen, &block, lhs_val, lhs_ty)?;
+            (rhs_val, rhs_ty) = load_rank_zero(gen, &block, rhs_val, rhs_ty)?;
+        }
 
         // Slice elementwise (S3): if either operand is a rank-1 f32 slice/vector, lower to
         // `vector.load`/`vector.broadcast` + `arith.{mulf,addf,subf,divf}` -> `vector<Dxf32>`
@@ -1648,6 +1686,10 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
             if let Some(v) =
                 crate::codegen::lower::lower_usize_checked(gen, &block, op, lhs_val, rhs_val)?
             {
+                if rank_zero_result {
+                    let (tensor, tensor_ty) = in_rank_zero_tensor(gen, &block, v)?;
+                    return Ok((tensor, tensor_ty, block));
+                }
                 return Ok((v, final_ty, block));
             }
         }
@@ -1668,8 +1710,12 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
         };
 
         let bin_op = builder.build()?;
-        let bin_ref = block.append_operation(bin_op);
-        Ok((bin_ref.result(0)?.into(), ret_ty, block))
+        let result = block.append_operation(bin_op).result(0)?.into();
+        if rank_zero_result {
+            let (tensor, tensor_ty) = in_rank_zero_tensor(gen, &block, result)?;
+            return Ok((tensor, tensor_ty, block));
+        }
+        Ok((result, ret_ty, block))
     }
 }
 

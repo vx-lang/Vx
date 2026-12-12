@@ -1367,6 +1367,16 @@ impl<'r> Lowerer<'r> {
                     let v = self.emit_typed(Opcode::SlotLoad, reg, Register(0), ty, 0);
                     (v.reg, from_payload)
                 }
+                // A rank-0 tensor that an operator gave is its one value, a number. It holds no
+                // memory to free.
+                Some(Binding::Reg(Val {
+                    ty: LoweredTy::Scalar(_),
+                    ..
+                }))
+                | Some(Binding::Slot {
+                    ty: LoweredTy::Scalar(_),
+                    ..
+                }) => return Ok(()),
                 _ => {
                     return Err(Decline::Unsupported {
                         what: "a drop of a tensor not held in a register",
