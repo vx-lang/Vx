@@ -75,6 +75,7 @@ the proposal, and what was considered and rejected. Like the plans, they describ
 | --- | --- |
 | [`discussions/size_type.md`](discussions/size_type.md) | A size type whose overflow is a bug rather than a value |
 | [`discussions/view_type.md`](discussions/view_type.md) | A view of a tensor is a `&Tensor` reference: spelling, strides, placement and borrow rules |
+| [`discussions/vx_gen_fuzzer.md`](discussions/vx_gen_fuzzer.md) | vx-gen, a fuzzer that makes valid Vx programs: how it works, and how to add a language feature to it |
 
 ## A note on accuracy
 
