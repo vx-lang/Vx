@@ -1093,7 +1093,7 @@ impl<'r> Lowerer<'r> {
             _ => arg,
         };
         match value {
-            Expr::AsCast(c) if matches!(c.target_ty, Type::Tensor(..)) => &c.expr,
+            Expr::AsCast(c) if c.target_ty.peel_tensor_element().is_some() => &c.expr,
             _ => arg,
         }
     }

@@ -3320,7 +3320,7 @@ impl<'a> TypeChecker<'a> {
         };
         let elem = match ty {
             Type::Scalar(e) => Some(e),
-            Type::Tensor(e, _, _) if mark_tensors => Some(e),
+            _ if mark_tensors => ty.peel_tensor_element(),
             _ => None,
         };
         let unsigned = matches!(

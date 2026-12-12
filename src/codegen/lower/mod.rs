@@ -1862,42 +1862,21 @@ pub(crate) fn lower_print_call<'c>(
     if let Expr::Borrow(borrow) = print_arg {
         print_arg = &borrow.expr;
     }
-    let is_unsigned_elem = |e: &syntax::types::ElementType| {
-        matches!(
-            e,
-            syntax::types::ElementType::U8
-                | syntax::types::ElementType::U16
-                | syntax::types::ElementType::U32
-                | syntax::types::ElementType::U64
-                | syntax::types::ElementType::U128
-                | syntax::types::ElementType::U256
-        )
-    };
     // The checker marks a tensor of an unsigned type with a cast to its own type: MLIR
     // integers carry no sign, and its runtime printer reads them signed.
     let mut unsigned_tensor = false;
     if let Expr::AsCast(cast) = print_arg {
-        if let syntax::Type::Tensor(e, _, _) = &cast.target_ty {
-            unsigned_tensor = is_unsigned_elem(e);
+        if let Some(e) = cast.target_ty.peel_tensor_element() {
+            unsigned_tensor = matches!(
+                e,
+                syntax::types::ElementType::U8
+                    | syntax::types::ElementType::U16
+                    | syntax::types::ElementType::U32
+                    | syntax::types::ElementType::U64
+                    | syntax::types::ElementType::U128
+                    | syntax::types::ElementType::U256
+            );
             print_arg = &cast.expr;
-        }
-    }
-    if !unsigned_tensor {
-        if let Some(mut ty) = gen.infer_ast_type(print_arg) {
-            let ty = loop {
-                ty = match ty {
-                    syntax::Type::Borrow { inner, .. }
-                    | syntax::Type::Ref(inner, _)
-                    | syntax::Type::Pinned(inner, _)
-                    | syntax::Type::Verified(inner)
-                    | syntax::Type::Distinct(inner)
-                    | syntax::Type::DisjointRanges(inner) => *inner,
-                    other => break other,
-                };
-            };
-            if let syntax::Type::Tensor(e, _, _) = ty {
-                unsigned_tensor = is_unsigned_elem(&e);
-            }
         }
     }
 
