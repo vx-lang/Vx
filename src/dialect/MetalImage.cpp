@@ -991,6 +991,11 @@ bool Printer::laneScaleRows(Operation *o) {
   return true;
 }
 
+// MSL promotes `ushort * ushort` to a signed `int`, which can overflow.
+static std::string i16Product(const std::string &x, const std::string &y) {
+  return "(short)((uint)(ushort)" + x + " * (uint)(ushort)" + y + ")";
+}
+
 bool Printer::arith(Operation *o) {
   if (isa<arith::IndexCastOp, arith::IndexCastUIOp>(o)) {
     auto it = addresses.find(o->getOperand(0));
@@ -1073,11 +1078,6 @@ bool Printer::arith(Operation *o) {
     line() << ty << " " << define(c.getResult()) << " = " << value << ";\n";
     return true;
   }
-
-  // MSL promotes `ushort * ushort` to a signed `int`, which can overflow.
-  auto i16Product = [](const std::string &x, const std::string &y) {
-    return "(short)((uint)(ushort)" + x + " * (uint)(ushort)" + y + ")";
-  };
 
   // The low half and the high half of an unsigned product.
   if (auto mul = dyn_cast<arith::MulUIExtendedOp>(o)) {
@@ -1864,9 +1864,11 @@ bool Printer::vectorOp(Operation *o) {
                        : "(" + ty + ")((" + uty + ")" + l + " + (" + uty + ")" +
                              e + ")";
       case K::MUL:
-        return isFloat ? "(" + l + " * " + e + ")"
-                       : "(" + ty + ")((" + uty + ")" + l + " * (" + uty + ")" +
-                             e + ")";
+        if (isFloat)
+          return "(" + l + " * " + e + ")";
+        if (r.getType().isInteger(16))
+          return i16Product(l, e);
+        return "(" + ty + ")((" + uty + ")" + l + " * (" + uty + ")" + e + ")";
       case K::MAXNUMF:
         return "fmax(" + l + ", " + e + ")";
       case K::MINNUMF:
