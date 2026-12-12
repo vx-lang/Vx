@@ -25,5 +25,8 @@ fn main() -> i32 {
   let _unknown = splat(1.0f32);
   // CHECK: Error[E3004] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: Type mismatch in splat: <4 x f32> has lanes of f32, and the value is i32
   let _wrong : <4 x f32> = splat(1);
+  // A number with a type suffix keeps its type.
+  // CHECK: Error[E3004] at {{.*}}.vx:[[@LINE+1]]:{{[0-9]+}}: Type mismatch in splat: <2 x f64> has lanes of f64, and the value is f32
+  let _suffix : <2 x f64> = splat(1.0f32);
   return 0;
 }
