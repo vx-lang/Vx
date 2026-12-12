@@ -129,23 +129,23 @@ the lane or element.
 
 ### 4. Math functions: lifting a scalar method
 
-A method of a scalar type can say that it applies to each element:
+A method of a scalar type can say that it applies to each element, with the keyword
+`elementwise` before `fn`:
 
-<!-- vx-doctest: skip: the attribute does not exist yet -->
+<!-- vx-doctest: skip: the keyword does not exist yet -->
 
 ```rust
 impl f32 {
-  #[elementwise]
-  pub fn exp(self) -> f32 { ... }
+  pub elementwise fn exp(self : f32) -> f32 { ... }
 }
 ```
 
-The attribute allows the call `v.exp()` on a `<N x f32>` and `t.exp()` on a `Tensor<f32, S>`. The
+The keyword allows the call `v.exp()` on a `<N x f32>` and `t.exp()` on a `Tensor<f32, S>`. The
 result has the shape of the receiver and the element type of the method's result. Other
 parameters follow the operand rules of section 2: `t.max(u)` takes a tensor of the same shape or
 a scalar, and `v.max(w)` takes a vector of the same type or a scalar.
 
-The checker accepts `#[elementwise]` on a method when:
+The checker accepts `elementwise` on a method when:
 
 - the receiver and every other parameter are scalars, taken by value.
 - the result is a scalar, so `checked_add`, which returns an `Option`, does not qualify.
@@ -199,9 +199,9 @@ the rules that keep the checker parallel. The proposal keeps them:
 
 - **One name, one function.** `t.exp()` resolves to the one function `f32::exp`. The lifting
   decides how the call runs, and it declares no new function.
-- **A signature is the whole contract.** `#[elementwise]` is part of the signature. Whether
+- **A signature is the whole contract.** `elementwise` is part of the signature. Whether
   `t.exp()` exists does not depend on the body of `exp`. The checker checks that body against
-  the attribute, as it checks any body against its signature.
+  the keyword, as it checks any body against its signature.
 - **No implicit conversions.** Element types must match, and `as` converts them. A scalar
   operand of a vector or tensor operator is an operand rule. The scalar does not become a vector
   or tensor value. `docs/lang/types.md` says that vectors have no such operand, and it changes
@@ -209,26 +209,23 @@ the rules that keep the checker parallel. The proposal keeps them:
 
 ## Decisions
 
-These were open questions in the first draft. The maintainer decided them on 2026-12-10.
+These were open questions in the first draft. The maintainer decided the first two on 2026-12-10,
+and the others on 2026-12-11.
 
 1. **A vector takes a scalar operand**, as a tensor does: `v * 2.0` is valid. One rule for both
    kinds is simpler to teach. Rust's portable SIMD needs `splat`, and Vx does not follow it here
    (#5033).
 1. **Broadcasting is explicit.** Section 2 gives the rules (#5034). #992 proposed an implicit
    broadcast, as NumPy has.
-
-## Open questions
-
-1. **Mixed float types.** A rank 1 tensor of `f16` times an `f32` scalar gives `f32` today.
-   This is an implicit conversion. In the Vx repository, only the tests of this rule use it.
-   The library, the benchmarks and qwen-vx do not. The recommendation is to remove it and write
-   `as`. Then the code generators must put an `as` operand inside the loop of the operation, so
-   that the conversion makes no copy of the tensor.
-1. **fp8 and fp4 tensors.** A scalar of these types needs a written result type, and the
-   arithmetic happens in f32. The same rule could apply to each element of a tensor. Nothing
-   uses such arithmetic today: qwen-vx keeps fp8 weights as raw words, and its GPU kernels decode
-   them. The recommendation is to keep the refusal. `as` converts these tensors to `f32` or
-   `bf16` (#4982), and `@` with a written result type is #1876.
+1. **The marker of a lifted method is the keyword `elementwise fn`**, like `unsafe fn` and
+   `extern fn`. Vx has no attribute syntax, and a keyword needs none.
+1. **No mixed float types.** A rank 1 tensor of `f16` times an `f32` scalar gives `f32` today,
+   which is an implicit conversion. Only the tests of this rule use it. The checker will refuse
+   it, and a program writes `as`. The code generators put an `as` operand inside the loop of the
+   operation, so that the conversion makes no copy of the tensor (#5058).
+1. **No arithmetic on fp8 and fp4 tensors.** Nothing uses it: qwen-vx keeps fp8 weights as raw
+   words, and its GPU kernels decode them. `as` converts these tensors to `f32` or `bf16`
+   (#4982), and `@` with a written result type is #1876.
 
 ## Plan
 
@@ -242,6 +239,6 @@ Issue #4992 lists the issue of each step.
 1. Complete the operators on tensors: integer elements in the flat code generator, `%`, the
    bitwise operators, the shifts, `!`, comparisons, `as`, scalar operands of any rank, and the
    explicit broadcast.
-1. `#[elementwise]`: the checker, the code generation, and the methods of `core::num`.
+1. `elementwise fn`: the checker, the code generation, and the methods of `core::num`.
 1. Reductions of every rank (#924, #949), and the run-time check of `?` extents (#4893).
 1. A chapter on vectors and tensor arithmetic in the book (#481).
