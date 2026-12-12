@@ -37,9 +37,24 @@ impl TypeChecker<'_> {
             }
             ib.methods
                 .iter()
-                .find(|m| m.name == *method && m.elementwise)
+                .find(|m| m.name == *method)
                 .map(|m| ((*ib).clone(), m.clone()))
         })?;
+        // A method of the number that does not say `elementwise` gets a message that says so,
+        // rather than "not found".
+        if !method_fn.elementwise {
+            if !self.speculating {
+                self.errors.error_with_code(
+                    crate::diagnostic::DiagnosticCode::E3076,
+                    format!(
+                        "`{elem}::{method}` is not an `elementwise fn`, so it does not apply to each \
+                         element of {receiver_ty}"
+                    ),
+                    Some(crate::diagnostic::SourceSpan::from_ast_span(&span)),
+                );
+            }
+            return Some((Type::Unknown, receiver.clone()));
+        }
         let params = &method_fn.params[1..];
         if params.len() != args.len() {
             if !self.speculating {

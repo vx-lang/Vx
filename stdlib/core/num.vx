@@ -74,7 +74,7 @@ macro_rules stamp_signed_int {
 
       /// How many bits are set. The hardware instruction, so a negative operand is
       /// counted right; a loop shifting right would copy the sign bit forever.
-      pub fn count_ones(self : $t) -> $t {
+      pub elementwise fn count_ones(self : $t) -> $t {
         return mlir!( inputs : (%a = self : $t), returns : $t, dialects : ["math"]) {
           %r = math.ctpop %a : $t
           macro.yield %r : $t
@@ -87,7 +87,7 @@ macro_rules stamp_signed_int {
       }
 
       /// Zero bits above the highest set bit. All of them, for zero.
-      pub fn leading_zeros(self : $t) -> $t {
+      pub elementwise fn leading_zeros(self : $t) -> $t {
         return mlir!( inputs : (%a = self : $t), returns : $t, dialects : ["math"]) {
           %r = math.ctlz %a : $t
           macro.yield %r : $t
@@ -95,7 +95,7 @@ macro_rules stamp_signed_int {
       }
 
       /// Zero bits below the lowest set bit. All of them, for zero.
-      pub fn trailing_zeros(self : $t) -> $t {
+      pub elementwise fn trailing_zeros(self : $t) -> $t {
         return mlir!( inputs : (%a = self : $t), returns : $t, dialects : ["math"]) {
           %r = math.cttz %a : $t
           macro.yield %r : $t
@@ -103,7 +103,7 @@ macro_rules stamp_signed_int {
       }
 
       /// Zero and the negatives are not.
-      pub fn is_power_of_two(self : $t) -> bool {
+      pub elementwise fn is_power_of_two(self : $t) -> bool {
         return self > (0 as $t) && (self & (self - 1)) == (0 as $t);
       }
 
@@ -127,7 +127,7 @@ macro_rules stamp_signed_int {
       }
 
       /// -1, 0 or 1, by sign.
-      pub fn signum(self : $t) -> $t {
+      pub elementwise fn signum(self : $t) -> $t {
         if self < (0 as $t) {
           return -1;
         }
@@ -138,7 +138,7 @@ macro_rules stamp_signed_int {
       }
 
       /// The distance between two values.
-      pub fn abs_diff(self : $t, other : $t) -> $t {
+      pub elementwise fn abs_diff(self : $t, other : $t) -> $t {
         if self < other {
           return other - self;
         }
@@ -146,7 +146,7 @@ macro_rules stamp_signed_int {
       }
 
       /// By squaring. Overflow wraps, as every arithmetic operator here does.
-      pub fn pow(self : $t, exp : $t) -> $t {
+      pub elementwise fn pow(self : $t, exp : $t) -> $t {
         assert(exp >= (0 as $t), "pow takes a non-negative exponent");
         let mut result : $t = 1;
         let mut base : $t = self;
@@ -581,23 +581,23 @@ macro_rules stamp_signed_int {
       /// The sum, wrapping round at the width. Vx's `+` already wraps, so the body is the
       /// operator; the name is what a reader who wants that on purpose looks for, and what
       /// a hash function is written in.
-      pub fn wrapping_add(self : $t, rhs : $t) -> $t {
+      pub elementwise fn wrapping_add(self : $t, rhs : $t) -> $t {
         return self + rhs;
       }
 
       /// The difference, wrapping round at the width.
-      pub fn wrapping_sub(self : $t, rhs : $t) -> $t {
+      pub elementwise fn wrapping_sub(self : $t, rhs : $t) -> $t {
         return self - rhs;
       }
 
       /// The product, keeping the low bits and discarding the rest.
-      pub fn wrapping_mul(self : $t, rhs : $t) -> $t {
+      pub elementwise fn wrapping_mul(self : $t, rhs : $t) -> $t {
         return self * rhs;
       }
 
       /// Zero minus this, wrapping. The smallest value negates to itself, because its
       /// positive is one past the largest.
-      pub fn wrapping_neg(self : $t) -> $t {
+      pub elementwise fn wrapping_neg(self : $t) -> $t {
         return (0 as $t) - self;
       }
 
@@ -773,7 +773,7 @@ macro_rules stamp_unsigned_int {
       }
 
       /// How many bits are set.
-      pub fn count_ones(self : $t) -> $t {
+      pub elementwise fn count_ones(self : $t) -> $t {
         return mlir!( inputs : (%a = self : $mlir), returns : $t, dialects : ["math"]) {
           %r = math.ctpop %a : $mlir
           macro.yield %r : $mlir
@@ -786,7 +786,7 @@ macro_rules stamp_unsigned_int {
       }
 
       /// Zero bits above the highest set bit. All of them, for zero.
-      pub fn leading_zeros(self : $t) -> $t {
+      pub elementwise fn leading_zeros(self : $t) -> $t {
         return mlir!( inputs : (%a = self : $mlir), returns : $t, dialects : ["math"]) {
           %r = math.ctlz %a : $mlir
           macro.yield %r : $mlir
@@ -794,7 +794,7 @@ macro_rules stamp_unsigned_int {
       }
 
       /// Zero bits below the lowest set bit. All of them, for zero.
-      pub fn trailing_zeros(self : $t) -> $t {
+      pub elementwise fn trailing_zeros(self : $t) -> $t {
         return mlir!( inputs : (%a = self : $mlir), returns : $t, dialects : ["math"]) {
           %r = math.cttz %a : $mlir
           macro.yield %r : $mlir
@@ -802,12 +802,12 @@ macro_rules stamp_unsigned_int {
       }
 
       /// Zero is not a power of two.
-      pub fn is_power_of_two(self : $t) -> bool {
+      pub elementwise fn is_power_of_two(self : $t) -> bool {
         return self > (0 as $t) && (self & (self - 1)) == (0 as $t);
       }
 
       /// The distance between two values, which is never negative and so always fits.
-      pub fn abs_diff(self : $t, other : $t) -> $t {
+      pub elementwise fn abs_diff(self : $t, other : $t) -> $t {
         if self < other {
           return other - self;
         }
@@ -815,7 +815,7 @@ macro_rules stamp_unsigned_int {
       }
 
       /// By squaring. Overflow wraps, as every arithmetic operator here does.
-      pub fn pow(self : $t, exp : $t) -> $t {
+      pub elementwise fn pow(self : $t, exp : $t) -> $t {
         let mut result : $t = 1;
         let mut base : $t = self;
         let mut e : $t = exp;
@@ -1157,7 +1157,7 @@ macro_rules stamp_unsigned_int {
       }
 
       /// Held at zero instead of wrapping below it.
-      pub fn saturating_sub(self : $t, rhs : $t) -> $t {
+      pub elementwise fn saturating_sub(self : $t, rhs : $t) -> $t {
         if self < rhs {
           return 0;
         }
@@ -1165,23 +1165,23 @@ macro_rules stamp_unsigned_int {
       }
 
       /// The sum, wrapping round at the width. Vx's `+` already wraps.
-      pub fn wrapping_add(self : $t, rhs : $t) -> $t {
+      pub elementwise fn wrapping_add(self : $t, rhs : $t) -> $t {
         return self + rhs;
       }
 
       /// The difference, wrapping round at the width, so subtracting past zero lands near
       /// the top.
-      pub fn wrapping_sub(self : $t, rhs : $t) -> $t {
+      pub elementwise fn wrapping_sub(self : $t, rhs : $t) -> $t {
         return self - rhs;
       }
 
       /// The product, keeping the low bits and discarding the rest.
-      pub fn wrapping_mul(self : $t, rhs : $t) -> $t {
+      pub elementwise fn wrapping_mul(self : $t, rhs : $t) -> $t {
         return self * rhs;
       }
 
       /// Zero minus this, wrapping.
-      pub fn wrapping_neg(self : $t) -> $t {
+      pub elementwise fn wrapping_neg(self : $t) -> $t {
         return 0 - self;
       }
 
@@ -1657,7 +1657,7 @@ impl usize {
   }
 
   /// How many bits are set.
-  pub fn count_ones(self : usize) -> usize {
+  pub elementwise fn count_ones(self : usize) -> usize {
     return mlir!( inputs : (%a = self : i64), returns : usize, dialects : ["math"]) {
       %r = math.ctpop %a : i64
       macro.yield %r : i64
@@ -1670,7 +1670,7 @@ impl usize {
   }
 
   /// Zero bits above the highest set bit. At least one, and all 64 for zero.
-  pub fn leading_zeros(self : usize) -> usize {
+  pub elementwise fn leading_zeros(self : usize) -> usize {
     return mlir!( inputs : (%a = self : i64), returns : usize, dialects : ["math"]) {
       %r = math.ctlz %a : i64
       macro.yield %r : i64
@@ -1678,7 +1678,7 @@ impl usize {
   }
 
   /// Zero bits below the lowest set bit. All 64, for zero.
-  pub fn trailing_zeros(self : usize) -> usize {
+  pub elementwise fn trailing_zeros(self : usize) -> usize {
     return mlir!( inputs : (%a = self : i64), returns : usize, dialects : ["math"]) {
       %r = math.cttz %a : i64
       macro.yield %r : i64
@@ -1697,7 +1697,7 @@ impl usize {
   }
 
   /// Zero is not a power of two.
-  pub fn is_power_of_two(self : usize) -> bool {
+  pub elementwise fn is_power_of_two(self : usize) -> bool {
     if self == 0 {
       return false;
     }
@@ -1705,7 +1705,7 @@ impl usize {
   }
 
   /// The distance between two values, which always fits.
-  pub fn abs_diff(self : usize, other : usize) -> usize {
+  pub elementwise fn abs_diff(self : usize, other : usize) -> usize {
     if self < other {
       return other - self;
     }
@@ -1908,7 +1908,7 @@ impl usize {
   }
 
   /// The square root, rounded down, digit by digit in base four.
-  pub fn isqrt(self : usize) -> usize {
+  pub elementwise fn isqrt(self : usize) -> usize {
     let mut rest : usize = self;
     let mut root : usize = 0;
     let mut bit : usize = 1usize << 62;
@@ -1998,7 +1998,7 @@ impl usize {
   }
 
   /// Held at zero instead of trapping.
-  pub fn saturating_sub(self : usize, rhs : usize) -> usize {
+  pub elementwise fn saturating_sub(self : usize, rhs : usize) -> usize {
     if self < rhs {
       return 0;
     }
@@ -2011,7 +2011,7 @@ impl usize {
   }
 
   /// The sum modulo 2^63: past the largest `usize` it starts again from zero.
-  pub fn wrapping_add(self : usize, rhs : usize) -> usize {
+  pub elementwise fn wrapping_add(self : usize, rhs : usize) -> usize {
     return mlir!( inputs : (%a = self : i64, %b = rhs : i64), returns : usize, dialects : ["arith"]) {
       %s = arith.addi %a, %b : i64
       %m = arith.constant 9223372036854775807 : i64
@@ -2021,7 +2021,7 @@ impl usize {
   }
 
   /// The difference modulo 2^63: below zero it starts again from the largest `usize`.
-  pub fn wrapping_sub(self : usize, rhs : usize) -> usize {
+  pub elementwise fn wrapping_sub(self : usize, rhs : usize) -> usize {
     return mlir!( inputs : (%a = self : i64, %b = rhs : i64), returns : usize, dialects : ["arith"]) {
       %s = arith.subi %a, %b : i64
       %m = arith.constant 9223372036854775807 : i64
@@ -2031,7 +2031,7 @@ impl usize {
   }
 
   /// The product modulo 2^63.
-  pub fn wrapping_mul(self : usize, rhs : usize) -> usize {
+  pub elementwise fn wrapping_mul(self : usize, rhs : usize) -> usize {
     return mlir!( inputs : (%a = self : i64, %b = rhs : i64), returns : usize, dialects : ["arith"]) {
       %s = arith.muli %a, %b : i64
       %m = arith.constant 9223372036854775807 : i64
@@ -2057,7 +2057,7 @@ impl usize {
   }
 
   /// Shifted right by `rhs & 63`. Zeros are shifted in.
-  pub fn wrapping_shr(self : usize, rhs : usize) -> usize {
+  pub elementwise fn wrapping_shr(self : usize, rhs : usize) -> usize {
     return self >> (rhs & 63);
   }
 
@@ -2403,7 +2403,7 @@ macro_rules stamp_float {
       }
 
       /// The positive square root.
-      pub fn sqrt(self : $t) -> $t {
+      pub elementwise fn sqrt(self : $t) -> $t {
         return mlir!( inputs : (%a = self : $t), returns : $t, dialects : ["math"]) {
           %r = math.sqrt %a : $t
           macro.yield %r : $t
@@ -2411,7 +2411,7 @@ macro_rules stamp_float {
       }
 
       /// The distance from zero, so the sign is dropped.
-      pub fn abs(self : $t) -> $t {
+      pub elementwise fn abs(self : $t) -> $t {
         return mlir!( inputs : (%a = self : $t), returns : $t, dialects : ["math"]) {
           %r = math.absf %a : $t
           macro.yield %r : $t
@@ -2450,7 +2450,7 @@ macro_rules stamp_float {
 
 
       /// The largest whole number no greater than this.
-      pub fn floor(self : $t) -> $t {
+      pub elementwise fn floor(self : $t) -> $t {
         return mlir!( inputs : (%a = self : $t), returns : $t, dialects : ["math"]) {
           %r = math.floor %a : $t
           macro.yield %r : $t
@@ -2458,7 +2458,7 @@ macro_rules stamp_float {
       }
 
       /// The smallest whole number no less than this.
-      pub fn ceil(self : $t) -> $t {
+      pub elementwise fn ceil(self : $t) -> $t {
         return mlir!( inputs : (%a = self : $t), returns : $t, dialects : ["math"]) {
           %r = math.ceil %a : $t
           macro.yield %r : $t
@@ -2466,7 +2466,7 @@ macro_rules stamp_float {
       }
 
       /// The nearest whole number, halves going away from zero.
-      pub fn round(self : $t) -> $t {
+      pub elementwise fn round(self : $t) -> $t {
         return mlir!( inputs : (%a = self : $t), returns : $t, dialects : ["math"]) {
           %r = math.round %a : $t
           macro.yield %r : $t
@@ -2474,7 +2474,7 @@ macro_rules stamp_float {
       }
 
       /// The whole part, so the fraction is dropped and the sign is kept.
-      pub fn trunc(self : $t) -> $t {
+      pub elementwise fn trunc(self : $t) -> $t {
         return mlir!( inputs : (%a = self : $t), returns : $t, dialects : ["math"]) {
           %r = math.trunc %a : $t
           macro.yield %r : $t
@@ -2482,14 +2482,14 @@ macro_rules stamp_float {
       }
 
       /// The fractional part, which carries this value's sign.
-      pub fn fract(self : $t) -> $t {
+      pub elementwise fn fract(self : $t) -> $t {
         return self - self.trunc();
       }
 
 
 
       /// This value's magnitude with `sign`'s sign.
-      pub fn copysign(self : $t, sign : $t) -> $t {
+      pub elementwise fn copysign(self : $t, sign : $t) -> $t {
         return mlir!( inputs : (%a = self : $t, %b = sign : $t), returns : $t, dialects : ["math"]) {
           %r = math.copysign %a, %b : $t
           macro.yield %r : $t
@@ -2497,7 +2497,7 @@ macro_rules stamp_float {
       }
 
       /// `self * a + b` with one rounding instead of two.
-      pub fn mul_add(self : $t, a : $t, b : $t) -> $t {
+      pub elementwise fn mul_add(self : $t, a : $t, b : $t) -> $t {
         return mlir!( inputs : (%x = self : $t, %y = a : $t, %z = b : $t), returns : $t, dialects : ["math"]) {
           %r = math.fma %x, %y, %z : $t
           macro.yield %r : $t
@@ -2527,7 +2527,7 @@ macro_rules stamp_float {
       }
 
       /// This raised to a whole power, by squaring. A negative power gives the reciprocal.
-      pub fn powi(self : $t, n : i32) -> $t {
+      pub elementwise fn powi(self : $t, n : i32) -> $t {
         // In `i64`, so the smallest `i32` can be negated.
         let mut e : i64 = n as i64;
         if e < 0 {
@@ -2570,7 +2570,7 @@ macro_rules stamp_float {
 
       /// Held between `lo` and `hi`. A NaN stays a NaN. Refused when `lo` is above `hi`
       /// or either bound is a NaN.
-      pub fn clamp(self : $t, lo : $t, hi : $t) -> $t {
+      pub elementwise fn clamp(self : $t, lo : $t, hi : $t) -> $t {
         assert(lo <= hi, "clamp needs lo at or below hi, and neither a NaN");
         let mut x = self;
         if x < lo {
@@ -2583,22 +2583,22 @@ macro_rules stamp_float {
       }
 
       /// One divided by this.
-      pub fn recip(self : $t) -> $t {
+      pub elementwise fn recip(self : $t) -> $t {
         return $one / self;
       }
 
       /// This many radians in degrees.
-      pub fn to_degrees(self : $t) -> $t {
+      pub elementwise fn to_degrees(self : $t) -> $t {
         return self * ($half_circle / 3.14159265358979323846);
       }
 
       /// This many degrees in radians.
-      pub fn to_radians(self : $t) -> $t {
+      pub elementwise fn to_radians(self : $t) -> $t {
         return self * (3.14159265358979323846 / $half_circle);
       }
 
       /// Is this the value that is equal to nothing, itself included?
-      pub fn is_nan(self : $t) -> bool
+      pub elementwise fn is_nan(self : $t) -> bool
       ensures writes_only()
       {
         return self != self;
@@ -2644,7 +2644,7 @@ macro_rules stamp_float {
       }
 
       /// The nearest whole number, halves going to the even neighbour: 2.5 gives 2.0.
-      pub fn round_ties_even(self : $t) -> $t {
+      pub elementwise fn round_ties_even(self : $t) -> $t {
         return mlir!( inputs : (%a = self : $t), returns : $t, dialects : ["math"]) {
           %r = math.roundeven %a : $t
           macro.yield %r : $t
@@ -2725,7 +2725,7 @@ stamp_float!(bf16 , 1.0 , 0.0 , 180.0);
 impl f64 {
   /// One over the square root, correctly rounded, from a double-double square root (LLVM libc
   /// has no double-precision `rsqrt`). Infinite at zero and NaN below it.
-  pub fn rsqrt(self : f64) -> f64
+  pub elementwise fn rsqrt(self : f64) -> f64
   ensures writes_only()
   {
     return libm_rsqrt(self);
@@ -2734,13 +2734,13 @@ impl f64 {
 
 impl f32 {
   /// The error function, correctly rounded (LLVM libc's `erff`).
-  pub fn erf(self : f32) -> f32 {
+  pub elementwise fn erf(self : f32) -> f32 {
     return libm_erff(self);
   }
 
   /// One over the square root (LLVM libc's `rsqrtf`, the double result rounded to f32).
   /// Infinite at zero and NaN below it.
-  pub fn rsqrt(self : f32) -> f32
+  pub elementwise fn rsqrt(self : f32) -> f32
   ensures writes_only()
   {
     return libm_rsqrtf(self);
@@ -2749,13 +2749,13 @@ impl f32 {
 
 impl f16 {
   /// The error function, correctly rounded (LLVM libc's `erff16`).
-  pub fn erf(self : f16) -> f16 {
+  pub elementwise fn erf(self : f16) -> f16 {
     return libm_erff16(self);
   }
 
   /// One over the square root, correctly rounded (LLVM libc's `rsqrtf16`). Infinite at zero and
   /// NaN below it.
-  pub fn rsqrt(self : f16) -> f16
+  pub elementwise fn rsqrt(self : f16) -> f16
   ensures writes_only()
   {
     return libm_rsqrtf16(self);
@@ -2765,13 +2765,13 @@ impl f16 {
 impl bf16 {
   /// The error function: `erff`'s double result rounded once to bf16 (LLVM libc has no bf16
   /// `erf`).
-  pub fn erf(self : bf16) -> bf16 {
+  pub elementwise fn erf(self : bf16) -> bf16 {
     return libm_erf_bf16(self);
   }
 
   /// One over the square root: the double result rounded once to bf16. Infinite at zero and NaN
   /// below it.
-  pub fn rsqrt(self : bf16) -> bf16
+  pub elementwise fn rsqrt(self : bf16) -> bf16
   ensures writes_only()
   {
     return libm_rsqrt_bf16(self);
@@ -2787,14 +2787,14 @@ impl f64 {
 
 impl f32 {
   /// The cube root, correctly rounded (LLVM libc's `cbrtf`). Defined for negative numbers too.
-  pub fn cbrt(self : f32) -> f32 {
+  pub elementwise fn cbrt(self : f32) -> f32 {
     return libm_cbrtf(self);
   }
 }
 
 impl f16 {
   /// The cube root, correctly rounded (LLVM libc's `cbrtf16`). Defined for negative numbers too.
-  pub fn cbrt(self : f16) -> f16 {
+  pub elementwise fn cbrt(self : f16) -> f16 {
     return libm_cbrtf16(self);
   }
 }
@@ -2802,7 +2802,7 @@ impl f16 {
 impl bf16 {
   /// The cube root: LLVM libc's `cbrtbf16`, the f32 cube root rounded to bf16. Defined for
   /// negative numbers too.
-  pub fn cbrt(self : bf16) -> bf16 {
+  pub elementwise fn cbrt(self : bf16) -> bf16 {
     return libm_cbrt_bf16(self);
   }
 }
@@ -2836,7 +2836,7 @@ impl f16 {
   }
 
   /// The inverse hyperbolic tangent; infinite at 1 and NaN past it, correctly rounded (LLVM libc's `atanhf16`).
-  pub fn atanh(self : f16) -> f16 {
+  pub elementwise fn atanh(self : f16) -> f16 {
     return libm_atanhf16(self);
   }
 }
@@ -2860,23 +2860,23 @@ impl bf16 {
 
 impl f64 {
   /// The natural logarithm, correctly rounded (LLVM libc's `log`).
-  pub fn ln(self : f64) -> f64 {
+  pub elementwise fn ln(self : f64) -> f64 {
     return libm_log(self);
   }
 
   /// The logarithm to base two, correctly rounded (LLVM libc's `log2`).
-  pub fn log2(self : f64) -> f64 {
+  pub elementwise fn log2(self : f64) -> f64 {
     return libm_log2(self);
   }
 
   /// The logarithm to base ten, correctly rounded (LLVM libc's `log10`).
-  pub fn log10(self : f64) -> f64 {
+  pub elementwise fn log10(self : f64) -> f64 {
     return libm_log10(self);
   }
 
   /// `ln` of one plus this, correctly rounded and accurate for a small argument (LLVM libc's
   /// `log1p`).
-  pub fn ln_1p(self : f64) -> f64 {
+  pub elementwise fn ln_1p(self : f64) -> f64 {
     return libm_log1p(self);
   }
 
@@ -2925,7 +2925,7 @@ impl f64 {
 
   /// The angle in radians whose tangent is this. `atan2` is the form that keeps the quadrant.
   /// LLVM libc's `atan`, which can be off in the last bit.
-  pub fn atan(self : f64) -> f64 {
+  pub elementwise fn atan(self : f64) -> f64 {
     return libm_atan(self);
   }
 
@@ -2983,17 +2983,17 @@ impl f32 {
   }
 
   /// The natural logarithm, correctly rounded (LLVM libc's `logf`).
-  pub fn ln(self : f32) -> f32 {
+  pub elementwise fn ln(self : f32) -> f32 {
     return libm_logf(self);
   }
 
   /// The logarithm to base two, correctly rounded (LLVM libc's `log2f`).
-  pub fn log2(self : f32) -> f32 {
+  pub elementwise fn log2(self : f32) -> f32 {
     return libm_log2f(self);
   }
 
   /// The logarithm to base ten, correctly rounded (LLVM libc's `log10f`).
-  pub fn log10(self : f32) -> f32 {
+  pub elementwise fn log10(self : f32) -> f32 {
     return libm_log10f(self);
   }
 
@@ -3003,96 +3003,96 @@ impl f32 {
   }
 
   /// e raised to this, correctly rounded (LLVM libc's `expf`).
-  pub fn exp(self : f32) -> f32 {
+  pub elementwise fn exp(self : f32) -> f32 {
     return libm_expf(self);
   }
 
   /// Two raised to this, correctly rounded (LLVM libc's `exp2f`).
-  pub fn exp2(self : f32) -> f32 {
+  pub elementwise fn exp2(self : f32) -> f32 {
     return libm_exp2f(self);
   }
 
   /// `exp` minus one, correctly rounded, so a small argument keeps its digits (LLVM libc's `expm1f`).
-  pub fn exp_m1(self : f32) -> f32 {
+  pub elementwise fn exp_m1(self : f32) -> f32 {
     return libm_expm1f(self);
   }
 
   /// The hyperbolic sine, correctly rounded (LLVM libc's `sinhf`).
-  pub fn sinh(self : f32) -> f32 {
+  pub elementwise fn sinh(self : f32) -> f32 {
     return libm_sinhf(self);
   }
 
   /// The hyperbolic cosine, correctly rounded (LLVM libc's `coshf`).
-  pub fn cosh(self : f32) -> f32 {
+  pub elementwise fn cosh(self : f32) -> f32 {
     return libm_coshf(self);
   }
 
   /// The hyperbolic tangent, correctly rounded (LLVM libc's `tanhf`).
-  pub fn tanh(self : f32) -> f32 {
+  pub elementwise fn tanh(self : f32) -> f32 {
     return libm_tanhf(self);
   }
 
   /// The sine of this many radians, correctly rounded (LLVM libc's `sinf`).
-  pub fn sin(self : f32) -> f32 {
+  pub elementwise fn sin(self : f32) -> f32 {
     return libm_sinf(self);
   }
 
   /// The cosine of this many radians, correctly rounded (LLVM libc's `cosf`).
-  pub fn cos(self : f32) -> f32 {
+  pub elementwise fn cos(self : f32) -> f32 {
     return libm_cosf(self);
   }
 
   /// The tangent of this many radians, correctly rounded (LLVM libc's `tanf`).
-  pub fn tan(self : f32) -> f32 {
+  pub elementwise fn tan(self : f32) -> f32 {
     return libm_tanf(self);
   }
 
   /// The arcsine, between -pi/2 and pi/2, correctly rounded (LLVM libc's `asinf`).
-  pub fn asin(self : f32) -> f32 {
+  pub elementwise fn asin(self : f32) -> f32 {
     return libm_asinf(self);
   }
 
   /// The arccosine, between 0 and pi, correctly rounded (LLVM libc's `acosf`).
-  pub fn acos(self : f32) -> f32 {
+  pub elementwise fn acos(self : f32) -> f32 {
     return libm_acosf(self);
   }
 
   /// The arctangent, between -pi/2 and pi/2, correctly rounded (LLVM libc's `atanf`).
-  pub fn atan(self : f32) -> f32 {
+  pub elementwise fn atan(self : f32) -> f32 {
     return libm_atanf(self);
   }
 
   /// The angle to the point (`x`, this), which is `atan` with the quadrant kept; correctly
   /// rounded (LLVM libc's `atan2f`).
-  pub fn atan2(self : f32, x : f32) -> f32 {
+  pub elementwise fn atan2(self : f32, x : f32) -> f32 {
     return libm_atan2f(self, x);
   }
 
   /// The length of the hypotenuse, the square root of `self * self + other * other`, without
   /// overflow or underflow in between; correctly rounded (LLVM libc's `hypotf`).
-  pub fn hypot(self : f32, other : f32) -> f32 {
+  pub elementwise fn hypot(self : f32, other : f32) -> f32 {
     return libm_hypotf(self, other);
   }
 
   /// This raised to `n`, correctly rounded (LLVM libc's `powf`).
-  pub fn powf(self : f32, n : f32) -> f32 {
+  pub elementwise fn powf(self : f32, n : f32) -> f32 {
     return libm_powf(self, n);
   }
 }
 
 impl f16 {
   /// The natural logarithm, correctly rounded (LLVM libc's `logf16`).
-  pub fn ln(self : f16) -> f16 {
+  pub elementwise fn ln(self : f16) -> f16 {
     return libm_logf16(self);
   }
 
   /// The logarithm to base two, correctly rounded (LLVM libc's `log2f16`).
-  pub fn log2(self : f16) -> f16 {
+  pub elementwise fn log2(self : f16) -> f16 {
     return libm_log2f16(self);
   }
 
   /// The logarithm to base ten, correctly rounded (LLVM libc's `log10f16`).
-  pub fn log10(self : f16) -> f16 {
+  pub elementwise fn log10(self : f16) -> f16 {
     return libm_log10f16(self);
   }
 
@@ -3102,96 +3102,96 @@ impl f16 {
   }
 
   /// e raised to this, correctly rounded (through LLVM libc's `expf`).
-  pub fn exp(self : f16) -> f16 {
+  pub elementwise fn exp(self : f16) -> f16 {
     return libm_expf16(self);
   }
 
   /// Two raised to this, correctly rounded (through LLVM libc's `exp2f`).
-  pub fn exp2(self : f16) -> f16 {
+  pub elementwise fn exp2(self : f16) -> f16 {
     return libm_exp2f16(self);
   }
 
   /// `exp` minus one, correctly rounded, so a small argument keeps its digits (through LLVM libc's `expm1f`).
-  pub fn exp_m1(self : f16) -> f16 {
+  pub elementwise fn exp_m1(self : f16) -> f16 {
     return libm_expm1f16(self);
   }
 
   /// The hyperbolic sine, correctly rounded (through LLVM libc's `sinhf`).
-  pub fn sinh(self : f16) -> f16 {
+  pub elementwise fn sinh(self : f16) -> f16 {
     return libm_sinhf16(self);
   }
 
   /// The hyperbolic cosine, correctly rounded (through LLVM libc's `coshf`).
-  pub fn cosh(self : f16) -> f16 {
+  pub elementwise fn cosh(self : f16) -> f16 {
     return libm_coshf16(self);
   }
 
   /// The hyperbolic tangent, correctly rounded (through LLVM libc's `tanhf`).
-  pub fn tanh(self : f16) -> f16 {
+  pub elementwise fn tanh(self : f16) -> f16 {
     return libm_tanhf16(self);
   }
 
   /// The sine of this many radians, correctly rounded (through LLVM libc's `sinf`).
-  pub fn sin(self : f16) -> f16 {
+  pub elementwise fn sin(self : f16) -> f16 {
     return libm_sinf16(self);
   }
 
   /// The cosine of this many radians, correctly rounded (through LLVM libc's `cosf`).
-  pub fn cos(self : f16) -> f16 {
+  pub elementwise fn cos(self : f16) -> f16 {
     return libm_cosf16(self);
   }
 
   /// The tangent of this many radians, correctly rounded (through LLVM libc's `tanf`).
-  pub fn tan(self : f16) -> f16 {
+  pub elementwise fn tan(self : f16) -> f16 {
     return libm_tanf16(self);
   }
 
   /// The arcsine, between -pi/2 and pi/2, correctly rounded (through LLVM libc's `asinf`).
-  pub fn asin(self : f16) -> f16 {
+  pub elementwise fn asin(self : f16) -> f16 {
     return libm_asinf16(self);
   }
 
   /// The arccosine, between 0 and pi, correctly rounded (through LLVM libc's `acosf`).
-  pub fn acos(self : f16) -> f16 {
+  pub elementwise fn acos(self : f16) -> f16 {
     return libm_acosf16(self);
   }
 
   /// The arctangent, between -pi/2 and pi/2, correctly rounded (through LLVM libc's `atanf`).
-  pub fn atan(self : f16) -> f16 {
+  pub elementwise fn atan(self : f16) -> f16 {
     return libm_atanf16(self);
   }
 
   /// The angle to the point (`x`, this), which is `atan` with the quadrant kept; correctly
   /// rounded (through LLVM libc's `atan2f`).
-  pub fn atan2(self : f16, x : f16) -> f16 {
+  pub elementwise fn atan2(self : f16, x : f16) -> f16 {
     return libm_atan2f16(self, x);
   }
 
   /// The length of the hypotenuse, the square root of `self * self + other * other`, without
   /// overflow or underflow in between; correctly rounded (in double, rounded once).
-  pub fn hypot(self : f16, other : f16) -> f16 {
+  pub elementwise fn hypot(self : f16, other : f16) -> f16 {
     return libm_hypotf16(self, other);
   }
 
   /// This raised to `n`, correctly rounded.
-  pub fn powf(self : f16, n : f16) -> f16 {
+  pub elementwise fn powf(self : f16, n : f16) -> f16 {
     return libm_powf16(self, n);
   }
 }
 
 impl bf16 {
   /// The natural logarithm, correctly rounded (LLVM libc's `log_bf16`).
-  pub fn ln(self : bf16) -> bf16 {
+  pub elementwise fn ln(self : bf16) -> bf16 {
     return libm_log_bf16(self);
   }
 
   /// The logarithm to base two, correctly rounded (through LLVM libc's `log2f`).
-  pub fn log2(self : bf16) -> bf16 {
+  pub elementwise fn log2(self : bf16) -> bf16 {
     return libm_log2_bf16(self);
   }
 
   /// The logarithm to base ten, correctly rounded (through LLVM libc's `log10f`).
-  pub fn log10(self : bf16) -> bf16 {
+  pub elementwise fn log10(self : bf16) -> bf16 {
     return libm_log10_bf16(self);
   }
 
@@ -3201,79 +3201,79 @@ impl bf16 {
   }
 
   /// e raised to this, correctly rounded (through LLVM libc's `expf`).
-  pub fn exp(self : bf16) -> bf16 {
+  pub elementwise fn exp(self : bf16) -> bf16 {
     return libm_exp_bf16(self);
   }
 
   /// Two raised to this, correctly rounded (through LLVM libc's `exp2f`).
-  pub fn exp2(self : bf16) -> bf16 {
+  pub elementwise fn exp2(self : bf16) -> bf16 {
     return libm_exp2_bf16(self);
   }
 
   /// `exp` minus one, correctly rounded, so a small argument keeps its digits (through LLVM libc's `expm1f`).
-  pub fn exp_m1(self : bf16) -> bf16 {
+  pub elementwise fn exp_m1(self : bf16) -> bf16 {
     return libm_expm1_bf16(self);
   }
 
   /// The hyperbolic sine, correctly rounded (through LLVM libc's `sinhf`).
-  pub fn sinh(self : bf16) -> bf16 {
+  pub elementwise fn sinh(self : bf16) -> bf16 {
     return libm_sinh_bf16(self);
   }
 
   /// The hyperbolic cosine, correctly rounded (through LLVM libc's `coshf`).
-  pub fn cosh(self : bf16) -> bf16 {
+  pub elementwise fn cosh(self : bf16) -> bf16 {
     return libm_cosh_bf16(self);
   }
 
   /// The hyperbolic tangent, correctly rounded (through LLVM libc's `tanhf`).
-  pub fn tanh(self : bf16) -> bf16 {
+  pub elementwise fn tanh(self : bf16) -> bf16 {
     return libm_tanh_bf16(self);
   }
 
   /// The sine of this many radians, correctly rounded (through LLVM libc's `sinf`).
-  pub fn sin(self : bf16) -> bf16 {
+  pub elementwise fn sin(self : bf16) -> bf16 {
     return libm_sin_bf16(self);
   }
 
   /// The cosine of this many radians, correctly rounded (through LLVM libc's `cosf`).
-  pub fn cos(self : bf16) -> bf16 {
+  pub elementwise fn cos(self : bf16) -> bf16 {
     return libm_cos_bf16(self);
   }
 
   /// The tangent of this many radians, correctly rounded (through LLVM libc's `tanf`).
-  pub fn tan(self : bf16) -> bf16 {
+  pub elementwise fn tan(self : bf16) -> bf16 {
     return libm_tan_bf16(self);
   }
 
   /// The arcsine, between -pi/2 and pi/2, correctly rounded (through LLVM libc's `asinf`).
-  pub fn asin(self : bf16) -> bf16 {
+  pub elementwise fn asin(self : bf16) -> bf16 {
     return libm_asin_bf16(self);
   }
 
   /// The arccosine, between 0 and pi, correctly rounded (through LLVM libc's `acosf`).
-  pub fn acos(self : bf16) -> bf16 {
+  pub elementwise fn acos(self : bf16) -> bf16 {
     return libm_acos_bf16(self);
   }
 
   /// The arctangent, between -pi/2 and pi/2, correctly rounded (through LLVM libc's `atanf`).
-  pub fn atan(self : bf16) -> bf16 {
+  pub elementwise fn atan(self : bf16) -> bf16 {
     return libm_atan_bf16(self);
   }
 
   /// The angle to the point (`x`, this), which is `atan` with the quadrant kept; correctly
   /// rounded (through LLVM libc's `atan2f`).
-  pub fn atan2(self : bf16, x : bf16) -> bf16 {
+  pub elementwise fn atan2(self : bf16, x : bf16) -> bf16 {
     return libm_atan2_bf16(self, x);
   }
 
   /// The length of the hypotenuse, the square root of `self * self + other * other`, without
   /// overflow or underflow in between; correctly rounded (in double, rounded once).
-  pub fn hypot(self : bf16, other : bf16) -> bf16 {
+  pub elementwise fn hypot(self : bf16, other : bf16) -> bf16 {
     return libm_hypot_bf16(self, other);
   }
 
   /// This raised to `n`, correctly rounded.
-  pub fn powf(self : bf16, n : bf16) -> bf16 {
+  pub elementwise fn powf(self : bf16, n : bf16) -> bf16 {
     return libm_pow_bf16(self, n);
   }
 }

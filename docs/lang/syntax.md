@@ -278,6 +278,10 @@ method that each element can run on its own (E3076):
 - the method has no type parameters and is not `unsafe`.
 - the body writes nothing but its own local variables, and calls only functions that do the same.
 
+`core::num` marks the math methods that pass these checks, such as `sqrt`, `exp`, `floor`,
+`powi` and `count_ones`, so `t.exp()` works on a tensor of `f32`. A call of a method that has no
+`elementwise` on a vector or a tensor is refused (E3076).
+
 `elementwise` is a keyword only before `fn`, so a variable can still have the name. The design is
 in
 [`docs/discussions/tensor_arithmetic.md`](../discussions/tensor_arithmetic.md), section 4.
