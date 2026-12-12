@@ -2751,6 +2751,11 @@ impl<'r> Lowerer<'r> {
             Expr::AsCast(c) => Some(LoweredTy::Scalar(scalar_of(&c.target_ty)?)),
             Expr::FunctionCall(fc) => match crate::syntax::task_join_handle(e) {
                 Some(h) => self.infer_expr_ty_in(h, locals),
+                // A call on each element gives a vector or a tensor.
+                None if crate::hir::check::elementwise_calls::elementwise_result(fc).is_some() => {
+                    let result = crate::hir::check::elementwise_calls::elementwise_result(fc)?;
+                    self.lower_ty_synth(result)
+                }
                 None => {
                     let ret_ty = self.registry.fn_sigs.get(&fc.name)?.ret_ty.clone();
                     self.lower_ty_synth(&ret_ty)
@@ -7494,6 +7499,10 @@ impl<'r> Lowerer<'r> {
     }
 
     fn lower_call(&mut self, fc: &crate::syntax::FunctionCallExpr) -> Lowered<Val> {
+        // `t.exp()` on a tensor or a vector: the method on each element.
+        if let Some(result) = crate::hir::check::elementwise_calls::elementwise_result(fc) {
+            return self.lower_elementwise_call(fc, result);
+        }
         // `Verified(x)` is the checker-level wrapper in value position -- the identity at
         // runtime, exactly as the AST path erases it. Lower the wrapped value directly.
         if matches!(fc.name.as_ref(), "Verified" | "Distinct" | "DisjointRanges")
@@ -7578,6 +7587,96 @@ impl<'r> Lowerer<'r> {
             self.note_temp(reg);
         }
         Ok(Val { reg, ty: ret_ty })
+    }
+
+    /// `t.exp()` on a tensor or a vector, which the checker made a call of the method with the
+    /// tensor or the vector as its receiver. A vector calls the method once for each lane. A
+    /// tensor is one `TensorEach`.
+    fn lower_elementwise_call(
+        &mut self,
+        fc: &crate::syntax::FunctionCallExpr,
+        result: &Type,
+    ) -> Lowered<Val> {
+        let sig = self
+            .registry
+            .fn_sigs
+            .get(fc.name.as_ref())
+            .cloned()
+            .ok_or_else(|| Decline::UnresolvedCallee(fc.name.as_ref().to_string()))?;
+        let mut operands = Vec::with_capacity(fc.args.len());
+        for arg in &fc.args {
+            operands.push(self.lower_expr(arg)?);
+        }
+        let Some(receiver) = operands.first().cloned() else {
+            return Err(crate::emitter_gap!());
+        };
+        if let Type::Simd(ret, lanes) = result {
+            let mut vector: Option<Val> = None;
+            for k in 0..*lanes {
+                let mut regs = Vec::with_capacity(operands.len());
+                for v in &operands {
+                    let LoweredTy::Vector { elem, .. } = &v.ty else {
+                        regs.push(v.reg);
+                        continue;
+                    };
+                    let lane = self.emit_value(
+                        Opcode::Const,
+                        Register(0),
+                        Register(0),
+                        ElementType::I32,
+                        k as u64,
+                    );
+                    let x = self.emit_typed(
+                        Opcode::TensorIndex,
+                        v.reg,
+                        lane.reg,
+                        LoweredTy::Scalar(elem.clone()),
+                        0,
+                    );
+                    regs.push(x.reg);
+                }
+                for reg in &regs {
+                    self.emit_effect(Opcode::Arg, *reg, Register(0), 0);
+                }
+                let type_idx = TypeIdx(self.types.len() as u32);
+                self.types.push(sig.gid);
+                let call = Register(self.code.len() as u32);
+                self.code.push(HirInstruction::new(
+                    Opcode::Call,
+                    Register(0),
+                    Register(0),
+                    type_idx,
+                    regs.len() as u64,
+                ));
+                let ty = LoweredTy::Vector {
+                    elem: ret.clone(),
+                    lanes: *lanes,
+                };
+                vector = Some(match vector {
+                    None => {
+                        self.emit_typed(Opcode::VectorSplat, call, Register(0), ty, *lanes as u64)
+                    }
+                    Some(v) => self.emit_typed(Opcode::VectorInsert, v.reg, call, ty, k as u64),
+                });
+            }
+            return vector.ok_or(crate::emitter_gap!());
+        }
+        let (Type::Tensor(ret, ..), LoweredTy::Tensor { shape, .. }) = (result, &receiver.ty)
+        else {
+            return Err(Decline::TypeNotModelled {
+                what: "a call on each element of something that is not a tensor",
+            });
+        };
+        let ty = LoweredTy::Tensor {
+            elem: ret.clone(),
+            shape: shape.clone(),
+        };
+        for v in &operands[1..] {
+            self.emit_effect(Opcode::Arg, v.reg, Register(0), 0);
+        }
+        let imm = self.types.len() as u64;
+        self.types.push(sig.gid);
+        Ok(self.emit_typed(Opcode::TensorEach, receiver.reg, Register(0), ty, imm))
     }
 
     /// Lower an assignable tensor place `base[index]` (an lvalue for a following `TensorStore`). The
@@ -8133,6 +8232,7 @@ impl<'r> Lowerer<'r> {
                 | Opcode::TensorTranspose
                 | Opcode::TensorPad
                 | Opcode::TensorMap
+                | Opcode::TensorEach
                 | Opcode::TensorCast
                 | Opcode::TensorReduce
                 | Opcode::TensorDim
@@ -10059,6 +10159,7 @@ fn makes_a_fresh_tensor(opcode: Opcode) -> bool {
             | Opcode::TensorTranspose
             | Opcode::TensorPad
             | Opcode::TensorMap
+            | Opcode::TensorEach
             | Opcode::TensorCast
     )
 }

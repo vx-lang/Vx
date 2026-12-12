@@ -1,0 +1,92 @@
+//===- an_elementwise_fn_applies_to_each_element_of_a_vector_or_tensor.vx - Vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// A method marked `elementwise fn` on a number type also applies to each element of a vector or
+// a tensor of that number, and gives a vector or a tensor of the same shape. Each other argument
+// is a number, or a vector or a tensor of the same shape. A number with no written type takes
+// the type of the parameter: `0.5` is an `f64` for `plus`. The result can have another element
+// type: `is_big` gives a `bool` for each element. A tensor of a size known only when the program
+// runs works too. Both code generators compile the program, and the flat one does not fall back
+// to the legacy one.
+//
+// RUN: vxc %s 2>&1 | FileCheck %s
+// RUN: vxc --legacy-codegen %s 2>&1 | FileCheck %s
+// CHECK-NOT: declined
+// CHECK: rank 1: 2 4 60{{$}}
+// CHECK-NEXT: rank 2: 3 12{{$}}
+// CHECK-NEXT: number 6, tensor 7.5, bool true false{{$}}
+// CHECK-NEXT: chained 8, run-time size 10{{$}}
+// CHECK-NEXT: vector 3 -1 4.5{{$}}
+// CHECK-NEXT: i32 9 16{{$}}
+// CHECK-NEXT: f64 2.5 2{{$}}
+
+extern impl f32 {
+  pub elementwise fn twice(self : f32) -> f32 {
+    return self * 2.0;
+  }
+
+  pub elementwise fn scaled(self : f32, k : f32) -> f32 {
+    return self * k;
+  }
+
+  pub elementwise fn is_big(self : f32) -> bool {
+    return self > 10.0;
+  }
+}
+
+extern impl f64 {
+  pub elementwise fn plus(self : f64, k : f64) -> f64 {
+    return self + k;
+  }
+}
+
+extern impl i32 {
+  pub elementwise fn squared(self : i32) -> i32 {
+    return self * self;
+  }
+}
+
+fn last_twice(t : &Tensor<f32, [?]>) -> f32 {
+  let d = t.twice();
+  return d[d.len() - 1];
+}
+
+fn main() -> i32 {
+  let t : Tensor<f32, [3]> = [1.0, 2.0, 30.0];
+  let d = t.twice();
+  println!("rank 1: {} {} {}", d[0], d[1], d[2]);
+  let m : Tensor<f32, [2, 2]> = [[1.5, 2.0], [3.0, 6.0]];
+  let dm = m.twice();
+  println!("rank 2: {} {}", dm[0][0], dm[1][1]);
+  let s = t.scaled(3.0);
+  let k : Tensor<f32, [3]> = [1.0, 0.5, 0.25];
+  let e = t.scaled(k);
+  let b = t.is_big();
+  println!("number {}, tensor {}, bool {} {}", s[1], e[2], b[2], b[0]);
+  let c = t.twice().twice();
+  let r : Tensor<f32, [3]> = [3.0, 4.0, 5.0];
+  println!("chained {}, run-time size {}", c[1], last_twice(&r));
+  let mut v : <4 x f32> = splat(1.5f32);
+  v[1] = -0.5f32;
+  let w = v.twice();
+  let x : <4 x f32> = splat(3.0f32);
+  let y = v.scaled(x);
+  println!("vector {} {} {}", w[0], w[1], y[2]);
+  let n : Tensor<i32, [2]> = [3, 4];
+  let q = n.squared();
+  println!("i32 {} {}", q[0], q[1]);
+  let g : Tensor<f64, [2]> = [1.0, 2.0];
+  let h = g.plus(0.5);
+  let big = g[1] > 1.5;
+  let z = if big {
+    g.plus(1.0)
+  } else {
+    g.plus(2.0)
+  };
+  println!("f64 {} {}", h[1], z[0]);
+  return 0;
+}

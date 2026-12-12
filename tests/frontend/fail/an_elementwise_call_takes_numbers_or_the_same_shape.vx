@@ -1,0 +1,25 @@
+// RUN: not vxc %s 2>&1 | FileCheck %s
+//
+// A call of an `elementwise fn` on a tensor runs the method on each element. Each other argument
+// is a number of the parameter's type, or a tensor of that number with the shape of the receiver,
+// and the call takes as many arguments as the method.
+
+extern impl f32 {
+  pub elementwise fn scaled(self : f32, k : f32) -> f32 {
+    return self * k;
+  }
+}
+
+fn main() -> i32 {
+  let t : Tensor<f32, [3]> = [1.0, 2.0, 3.0];
+  let i = 2i32;
+  // CHECK: Error[E3004] at {{.*}}.vx:[[@LINE+1]]:21: argument `k` of `scaled` is i32. On each element of Tensor<f32, [3]>, it takes a f32, or a vector or a tensor of f32 of the same shape
+  let _a = t.scaled(i);
+  let u : Tensor<f32, [2]> = [1.0, 2.0];
+  // CHECK: Error[E3004] at {{.*}}.vx:[[@LINE+1]]:21: argument `k` of `scaled` is Tensor<f32, [2]>. On each element of Tensor<f32, [3]>, it takes a f32, or a vector or a tensor of f32 of the same shape
+  let _b = t.scaled(u);
+  // CHECK: Error[E3010] at {{.*}}.vx:[[@LINE+1]]:14: `scaled` takes 1 argument(s) besides its receiver, got 0
+  let _c = t.scaled();
+  return 0;
+}
+// CHECK: 3 error(s) emitted

@@ -554,6 +554,116 @@ impl FnEmit<'_> {
     // `TensorMap`: a fresh buffer of the source's shape, each element the closure adapter
     // applied to the source's, as a `linalg.generic` over the two, the way the oracle lowers
     // `map`. A `?` extent is read off the source.
+    /// `TensorEach`: a fresh tensor of the result type, each element the callee on the elements at
+    /// that place of the tensor operands. A number operand is used as it is. The operands after
+    /// the receiver are the `Arg`s just before this instruction.
+    pub(crate) fn op_tensor_each(&mut self, idx: usize, ins: &HirInstruction) -> Lowered<()> {
+        let gid = *self
+            .types
+            .get(ins.type_idx.0 as usize)
+            .ok_or(crate::emitter_gap!())?;
+        let (elem, shape) = self
+            .ctx
+            .tensors
+            .get(&gid)
+            .ok_or(crate::emitter_gap!())?
+            .clone();
+        let memty = tensor_memref_ty(&elem, &shape).ok_or(crate::emitter_gap!())?;
+        let out_el = mlir_scalar(&elem).ok_or(crate::emitter_gap!())?;
+        let callee_gid = *self
+            .types
+            .get(ins.imm as usize)
+            .ok_or(crate::emitter_gap!())?;
+        let name = self
+            .ctx
+            .callees
+            .get(&callee_gid)
+            .ok_or(crate::emitter_gap!())?
+            .name
+            .clone();
+        let sig = self
+            .ctx
+            .func_sigs
+            .get(&callee_gid)
+            .ok_or(crate::emitter_gap!())?
+            .clone();
+        let extra = sig
+            .params
+            .len()
+            .checked_sub(1)
+            .ok_or(crate::emitter_gap!())?;
+        let start = self
+            .pending_args
+            .len()
+            .checked_sub(extra)
+            .ok_or(crate::emitter_gap!())?;
+        let mut regs = vec![ins.operand1.0];
+        regs.extend(self.pending_args.split_off(start));
+        // Each tensor operand is an input of the loop, and each number is used as it is.
+        let mut inputs: Vec<(String, MemrefTy)> = Vec::new();
+        let mut block_args: Vec<String> = Vec::new();
+        let mut call_args: Vec<String> = Vec::new();
+        for (k, r) in regs.iter().enumerate() {
+            let name = self
+                .names
+                .get(*r as usize)
+                .ok_or(crate::emitter_gap!())?
+                .clone();
+            match self.mem_of.get(*r as usize).cloned().flatten() {
+                Some(m) => {
+                    let el = m.elem().to_string();
+                    let x = format!("%tei{idx}_{k}");
+                    block_args.push(format!("{x}: {el}"));
+                    call_args.push(x);
+                    inputs.push((name, m));
+                }
+                None => call_args.push(name),
+            }
+        }
+        let (receiver, receiver_ty) = inputs.first().cloned().ok_or(crate::emitter_gap!())?;
+        let mut sizes: Vec<String> = Vec::new();
+        for (k, d) in shape.iter().enumerate() {
+            if d == DYN_DIM {
+                let c = format!("%tec{idx}_{k}");
+                let sz = format!("%tes{idx}_{k}");
+                self.body += &format!("  {c} = arith.constant {k} : index\n");
+                self.body += &format!("  {sz} = memref.dim {receiver}, {c} : {receiver_ty}\n");
+                sizes.push(sz);
+            }
+        }
+        let n = match self.nrvo_slot(idx, &memty) {
+            Some(slot) => slot,
+            None => {
+                let n = format!("%v{idx}");
+                self.body += &format!("  {n} = memref.alloc({}) : {memty}\n", sizes.join(", "));
+                n
+            }
+        };
+        let dims: Vec<String> = (0..shape.len()).map(|i| format!("d{i}")).collect();
+        let map = format!("affine_map<({0}) -> ({0})>", dims.join(", "));
+        let maps = vec![map.as_str(); inputs.len() + 1].join(", ");
+        let iters = vec!["\"parallel\""; shape.len()].join(", ");
+        let ins_names: Vec<&str> = inputs.iter().map(|(n, _)| n.as_str()).collect();
+        let ins_types: Vec<String> = inputs.iter().map(|(_, m)| m.to_string()).collect();
+        self.body += &format!(
+            "  linalg.generic {{indexing_maps = [{maps}], iterator_types = [{iters}]}} \
+             ins({} : {}) outs({n} : {memty}) {{\n",
+            ins_names.join(", "),
+            ins_types.join(", ")
+        );
+        block_args.push(format!("%teo{idx}: {out_el}"));
+        self.body += &format!("  ^bb0({}):\n", block_args.join(", "));
+        self.body += &format!(
+            "    %ter{idx} = func.call {}({}) : {sig}\n",
+            sym_ref(&name),
+            call_args.join(", ")
+        );
+        self.body += &format!("    linalg.yield %ter{idx} : {out_el}\n  }}\n");
+        self.names[idx] = n;
+        self.mem_of[idx] = Some(memty);
+        Ok(())
+    }
+
     pub(crate) fn op_tensor_map(&mut self, idx: usize, ins: &HirInstruction) -> Lowered<()> {
         let gid = *self
             .types

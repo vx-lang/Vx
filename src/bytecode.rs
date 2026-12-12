@@ -376,6 +376,11 @@ pub enum Opcode {
     /// because it moves or copies the variable. The task then works on a slot of its own. It
     /// never reads the slot outside, which the code around the task can use for a new value.
     TaskTakes = 90,
+    /// `t.exp()` on a tensor, with `exp` an `elementwise fn` of the element type: a fresh tensor
+    /// of the result type, each element the callee on the elements at that place of the tensor
+    /// operands. `operand1` is the receiver, and the other operands come as `Arg`s just before
+    /// the instruction. `imm` indexes the type table at the callee's GID.
+    TensorEach = 91,
 }
 
 /// The `imm` of an `ElementwiseInto` that writes `op` of its operands into `dst`.
@@ -668,6 +673,7 @@ impl Opcode {
             49 => TensorReshape,
             50 => TensorTranspose,
             51 => TensorMap,
+            91 => TensorEach,
             81 => TensorElementAddress,
             _ => return None,
         })
