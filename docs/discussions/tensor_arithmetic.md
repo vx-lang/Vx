@@ -1,0 +1,244 @@
+# Tensor arithmetic: one rule for each math operation
+
+> **Status: proposed.** Tracked in #4992. Written for contributors who work on the checker,
+> the two code generators or `core::num`.
+
+## The problem
+
+Vx has three kinds of numeric values:
+
+- a **scalar**, such as `i64` or `f32`.
+- a **vector**, `<N x T>`, which is N lanes of a scalar type in one register.
+- a **tensor**, `Tensor<T, [dims]>`, with static extents or `?` extents.
+
+Each operator and each math function works on a different subset of these kinds. The checker
+decides one subset, the flat code generator another, and the legacy code generator a third. When
+the flat code generator cannot lower an operation, the whole program goes to the legacy one. So a
+single integer tensor `+` changes how every other function of the program compiles.
+
+The aim of this note is one rule for each math operation. The language states the rule for one
+element once, and vectors and tensors apply it to each element.
+
+## What Vx does today
+
+The table shows which kinds each operation takes. "Legacy" means that the flat code generator
+gives up and the legacy one compiles the program.
+
+| Operation | Scalar | Vector | Tensor |
+| --- | --- | --- | --- |
+| `+ - *` | yes | yes | float elements: yes. Integer elements: legacy |
+| `/` | yes, traps on zero | float lanes: yes. Integer lanes: legacy, no trap (#4976) | float: yes. Integer: legacy, signed, no trap (#4979) |
+| `%` | yes, traps on zero | refused | refused |
+| `& \| ^` | yes | yes | refused (#3599) |
+| `<< >>` | yes, count modulo the width | added by #4971 | refused |
+| unary `-` | yes | float lanes: yes. Integer lanes: a crash, fixed by #4975 | yes |
+| `!` | yes | added by #4971 | refused |
+| `== < ...` | yes | gives `<N x bool>` | accepted as one `bool`, then MLIR refuses it (#4977) |
+| `as` | yes | refused, with no error code (#4982) | float to float only |
+| `@` | quietly multiplies (#4978) | quietly multiplies each lane | rank 2 only |
+| scalar operand | | refused: write `splat(x)` | rank 1, f32, f16 and bf16 only |
+| `sqrt`, `abs`, `floor` ... | yes, one MLIR op each | f32 and f64 lanes: `sqrt`, `abs`, `min`, `max`, `mul_add` | no |
+| `exp`, `sin`, `tanh` ... | yes, Vx ports of LLVM libc | no | no |
+
+Other differences between the kinds:
+
+- A scalar `max` ignores a NaN operand, and a vector `max` returns the NaN (#4981).
+- `%` on two rank-0 tensors stops the compiler with a panic (#4980).
+- A `usize` scalar traps when a result leaves its range. A lane or element of `usize` wraps (#4984).
+- Integer division by zero traps through the MLIR pass `vx-check-integer-division`. The pass
+  looks only at scalar operations outside `linalg` regions.
+- `std::tensor` has hand-written methods for rank 1 and 2: `sum`, `max`, `sqrt_inplace` and
+  others. Each one exists for each float type that someone needed.
+
+## Goals
+
+1. Every operator and every pure scalar math function works on vectors and tensors of the same
+   element type, with the same result for each element.
+1. A check that stops the program for a scalar also stops it for a lane or an element.
+1. The two code generators read one table of operations, so they cannot disagree.
+1. A contributor writes a new math function once, for the scalar type.
+
+Out of scope: matrix operations other than `@`, autodiff, and GPU kernels. These use the same
+element rules, but they have their own designs.
+
+## The proposal
+
+### 1. The scalar rule is the definition
+
+The meaning of `a op b` on vectors or tensors is `a[i] op b[i]` at each position `i`. The scalar
+rule decides everything:
+
+- which element types the operator takes, and the error when it refuses one.
+- the result element type.
+- the shift count modulo the width, the sign of `>>`, `/` and `%`, and NaN behavior.
+- the checks that stop the program: a zero divisor, `MIN / -1`, a `usize` result out of range.
+
+So the language documentation describes each operator once, for scalars, and adds one sentence:
+"On vectors and tensors, it applies to each element."
+
+### 2. Operand kinds and shapes
+
+| Operands | Rule |
+| --- | --- |
+| Two vectors | The same lane type and lane count. |
+| Two tensors, static extents | The same element type and the same extents. A difference is a compile error. |
+| Two tensors, `?` extents | The program checks the extents when it runs, and stops when they differ (#4893). |
+| A tensor and a scalar | The scalar applies to each element, on either side. Any rank and any element type. |
+| A vector and a scalar | The scalar applies to each lane, on either side. |
+| A tensor and a vector | Refused. |
+| Two tensors of different shapes | Refused. Broadcast one of them explicitly. |
+
+The element types of the two operands must be the same. A number literal takes its type from
+the other operand, as it does today. `as` converts an element type, and it works on each element.
+
+`t op= x` means `t = t op x`, and it writes the result into `t`. So `t += 2.0` is valid when
+`t + 2.0` is.
+
+To combine tensors of different shapes, a program broadcasts one of them explicitly.
+`b.broadcast::<[3, 4]>()` gives a view of `b` with the extents `[3, 4]`. The rules follow NumPy:
+
+- the extents line up from the right, and a missing leading extent counts as 1.
+- each extent of `b` is 1 or the same as the target extent.
+- an extent of 1 repeats with a stride of 0, so the view copies nothing.
+
+The checker checks static extents. The program checks `?` extents when it runs. Then
+`a + b.broadcast::<[3, 4]>()` adds two operands of the same shape. Vx never broadcasts
+implicitly: an implicit broadcast hides a shape error, and it can make a large result from small
+operands.
+
+A comparison of two tensors gives a tensor of `bool` with the same extents, as a comparison of
+two vectors gives a vector of `bool`. `(a == b).all()` tells whether two tensors are equal. An
+`if` on a tensor of `bool` is a type error, and its message suggests `.all()` or `.any()`.
+
+`@` stays an operation on tensors of rank 2. On scalars and vectors it is an error.
+
+### 3. Checks that stop the program
+
+A scalar check comes before the operation: `cf.assert` on the operands, and then the operation.
+For vectors and tensors the check stays out of the loop body. MLIR fuses, tiles and vectorizes a
+`linalg.generic` freely only when its body has no side effects.
+
+- **Vector:** compute the failing condition for each lane, as a vector of `i1`. Reduce it with
+  `vector.reduction <or>`, then `cf.assert` once, before the operation.
+- **Tensor:** compute the failing condition for each element in a loop of its own, and reduce
+  it to one bit. Then `cf.assert` once, before the operation. A check that reads only the
+  divisor, such as "a zero divisor", reads one operand. A `usize` check reads both.
+
+The error message is the scalar message, such as "attempt to divide by zero". It does not name
+the lane or element.
+
+### 4. Math functions: lifting a scalar method
+
+A method of a scalar type can say that it applies to each element, with the keyword
+`elementwise` before `fn`:
+
+<!-- vx-doctest: skip: the keyword does not exist yet -->
+
+```rust
+impl f32 {
+  pub elementwise fn exp(self : f32) -> f32 { ... }
+}
+```
+
+The keyword allows the call `v.exp()` on a `<N x f32>` and `t.exp()` on a `Tensor<f32, S>`. The
+result has the shape of the receiver and the element type of the method's result. Other
+parameters follow the operand rules of section 2: `t.max(u)` takes a tensor of the same shape or
+a scalar, and `v.max(w)` takes a vector of the same type or a scalar.
+
+The checker accepts `elementwise` on a method when:
+
+- the receiver and every other parameter are scalars, taken by value.
+- the result is a scalar, so `checked_add`, which returns an `Option`, does not qualify.
+- the body writes only its own local variables. `src/hir/purity.rs` computes this property
+  already, as `writes_only()`.
+
+Code generation:
+
+- If the scalar body is one MLIR operation that takes vectors, such as `math.sqrt` or
+  `math.fma`, a vector call uses that operation on the vector type. A tensor call puts it in
+  the body of a `linalg.generic`.
+- Otherwise a vector call calls the scalar function for each lane, and a tensor call calls it
+  from the body of a `linalg.generic`. The libm ports in `core::libm` take this path.
+
+`t.map(f)` stays for closures. A lifted method is a named, checked form of the same loop.
+
+### 5. Reductions
+
+`sum`, `product`, `min`, `max`, `any` and `all` reduce a vector or a tensor to one value.
+`std::tensor` has them for rank 1 and rank 2 floats. Vectors have `sum`, `any` and `all`. The
+plan in #924 and #949 extends them to every rank and every element type that the scalar
+operation takes. Each reduction follows the scalar rule of its operator. For example, `max`
+ignores a NaN, as the scalar `max` does.
+
+### 6. One table of operations
+
+Five places choose an MLIR operation for an operator today:
+
+- the scalar table in `src/codegen/flat.rs`.
+- the vector table in `op_binary` of `src/codegen/flat/emit/arith.rs`.
+- the `linalg` forms in the same file.
+- `get_op_name` in `src/codegen/lower/mod.rs`.
+- the `linalg` region of the legacy generator in `src/codegen/lower/expr.rs`.
+
+The legacy generator chose signed division for unsigned vector lanes because one of these
+places did not get the sign. The proposal is one function that both generators call:
+
+<!-- vx-doctest: skip: Rust code of the compiler -->
+
+```rust
+fn element_op(op: BinaryOp, elem: &ElementType) -> ElementOp
+```
+
+`ElementOp` gives the MLIR operation and the checks of section 3. The same function answers for
+a scalar, a vector lane and a tensor element.
+
+### 7. The rules for a parallel compiler
+
+[`language_rules_for_a_parallel_compiler.md`](../language_rules_for_a_parallel_compiler.md) lists
+the rules that keep the checker parallel. The proposal keeps them:
+
+- **One name, one function.** `t.exp()` resolves to the one function `f32::exp`. The lifting
+  decides how the call runs, and it declares no new function.
+- **A signature is the whole contract.** `elementwise` is part of the signature. Whether
+  `t.exp()` exists does not depend on the body of `exp`. The checker checks that body against
+  the keyword, as it checks any body against its signature.
+- **No implicit conversions.** Element types must match, and `as` converts them. A scalar
+  operand of a vector or tensor operator is an operand rule. The scalar does not become a vector
+  or tensor value. `docs/lang/types.md` says that vectors have no such operand, and it changes
+  with the implementation.
+
+## Decisions
+
+These were open questions in the first draft. The maintainer decided the first two on 2026-12-10,
+and the others on 2026-12-11.
+
+1. **A vector takes a scalar operand**, as a tensor does: `v * 2.0` is valid. One rule for both
+   kinds is simpler to teach. Rust's portable SIMD needs `splat`, and Vx does not follow it here
+   (#5033).
+1. **Broadcasting is explicit.** Section 2 gives the rules (#5034). #992 proposed an implicit
+   broadcast, as NumPy has.
+1. **The marker of a lifted method is the keyword `elementwise fn`**, like `unsafe fn` and
+   `extern fn`. Vx has no attribute syntax, and a keyword needs none.
+1. **No mixed float types.** A rank 1 tensor of `f16` times an `f32` scalar gives `f32` today,
+   which is an implicit conversion. Only the tests of this rule use it. The checker will refuse
+   it, and a program writes `as`. The code generators put an `as` operand inside the loop of the
+   operation, so that the conversion makes no copy of the tensor (#5058).
+1. **No arithmetic on fp8 and fp4 tensors.** Nothing uses it: qwen-vx keeps fp8 weights as raw
+   words, and its GPU kernels decode them. `as` converts these tensors to `f32` or `bf16`
+   (#4982), and `@` with a written result type is #1876.
+
+## Plan
+
+Issue #4992 lists the issue of each step.
+
+1. Fix the bugs that the survey for this note found: tensor comparisons, `@` on scalars, `%` on
+   rank-0 tensors, NaN in vector `min` and `max`, and integer division on tensors.
+1. One table of operations for both code generators.
+1. Complete the operators on vectors: `/` and `%` with their checks, `as`, `usize` lanes, and
+   scalar operands.
+1. Complete the operators on tensors: integer elements in the flat code generator, `%`, the
+   bitwise operators, the shifts, `!`, comparisons, `as`, scalar operands of any rank, and the
+   explicit broadcast.
+1. `elementwise fn`: the checker, the code generation, and the methods of `core::num`.
+1. Reductions of every rank (#924, #949), and the run-time check of `?` extents (#4893).
+1. A chapter on vectors and tensor arithmetic in the book (#481).

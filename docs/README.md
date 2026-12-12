@@ -75,6 +75,7 @@ the proposal, and what was considered and rejected. Like the plans, they describ
 | --- | --- |
 | [`discussions/size_type.md`](discussions/size_type.md) | A size type whose overflow is a bug rather than a value |
 | [`discussions/view_type.md`](discussions/view_type.md) | A view of a tensor is a `&Tensor` reference: spelling, strides, placement and borrow rules |
+| [`discussions/tensor_arithmetic.md`](discussions/tensor_arithmetic.md) | One rule for each math operation on scalars, vectors and tensors |
 
 ## A note on accuracy
 
