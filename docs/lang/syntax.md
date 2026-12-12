@@ -300,6 +300,9 @@ fn dispatch<D: Topology>(x: Pinned<i32, Topology::D>) -> i32 {
   same type, with the rule for two numbers. `<<` refuses elements of `usize`, as it refuses
   lanes.
 - Relational Operators: `==`, `!=`, `<`, `>`, `<=`, `>=` (Returns a Boolean evaluation)
+  - On two vectors or two tensors of one type, a comparison gives a `bool` for each element: a
+    vector or a tensor of `bool` of the same shape. An `if` takes one `bool`, so ask with
+    `.all()` on a vector, or with `.reduce(true, |all, x| all && x)` on a tensor.
 - Logical Operators: `&&`, `||`, `!` (Requires Boolean operands)
   - `!` is also the bitwise complement of an integer, as in Rust. On a vector of integers or
     bools it works lane by lane.
