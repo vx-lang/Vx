@@ -382,6 +382,8 @@ pub(crate) fn extract_mlir_element_type(ty: Type<'_>) -> Result<&'static str, St
             (true, 16) => Ok("i16"),
             (true, 32) => Ok("i32"),
             (true, 64) => Ok("i64"),
+            (true, 128) => Ok("i128"),
+            (true, 256) => Ok("i256"),
             _ => Err(unsupported()),
         };
     }
@@ -1871,6 +1873,8 @@ pub(crate) fn lower_print_call<'c>(
                     | syntax::types::ElementType::U16
                     | syntax::types::ElementType::U32
                     | syntax::types::ElementType::U64
+                    | syntax::types::ElementType::U128
+                    | syntax::types::ElementType::U256
             );
             print_arg = &cast.expr;
         }
@@ -1905,8 +1909,12 @@ pub(crate) fn lower_print_call<'c>(
         ("f64", _) => "printMemrefF64",
         ("i32", true) => "printMemrefU32",
         ("i64", true) => "printMemrefU64",
+        ("i128", true) => "printMemrefU128",
+        ("i256", true) => "printMemrefU256",
         ("i32", false) => "printMemrefI32",
         ("i64", false) => "printMemrefI64",
+        ("i128", false) => "printMemrefI128",
+        ("i256", false) => "printMemrefI256",
         ("bf16", _) => "printMemrefBF16",
         ("i8", true) => "printMemrefU8",
         ("i16", true) => "printMemrefU16",

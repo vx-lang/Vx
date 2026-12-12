@@ -1214,7 +1214,7 @@ pub struct SubspaceInfo {
 /// `func.func private` declaration prepended. Order is load-bearing — the emit records which of
 /// these a function called as a bitmask over this array's indices, so inserting in the middle
 /// renumbers existing entries.
-const RUNTIME_HELPERS: [(&str, &str); 31] = [
+const RUNTIME_HELPERS: [(&str, &str); 35] = [
     ("printMemrefF32", "(memref<*xf32>)"),
     ("printMemrefF64", "(memref<*xf64>)"),
     ("printMemrefI32", "(memref<*xi32>)"),
@@ -1246,6 +1246,10 @@ const RUNTIME_HELPERS: [(&str, &str); 31] = [
     ("vx_print_f64_fixed", "(f64, i32) -> i32"),
     ("vx_print_i256", "(i64, i64, i64, i64) -> i32"),
     ("vx_print_u256", "(i64, i64, i64, i64) -> i32"),
+    ("printMemrefI128", "(memref<*xi128>)"),
+    ("printMemrefU128", "(memref<*xi128>)"),
+    ("printMemrefI256", "(memref<*xi256>)"),
+    ("printMemrefU256", "(memref<*xi256>)"),
 ];
 
 // The helper mask is a `u64`, so the table must not grow past 64 entries.

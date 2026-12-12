@@ -3317,10 +3317,8 @@ impl<'a> TypeChecker<'a> {
             (Expr::Borrow(b), Type::Borrow { inner, .. }) => (&mut *b.expr, &**inner),
             (arg, ty) => (arg, ty),
         };
-        // A tensor of an unsigned element type is marked the same way, for its runtime
-        // printer.
         let unsigned = match ty {
-            Type::Scalar(e) => matches!(
+            Type::Scalar(e) | Type::Tensor(e, _, _) => matches!(
                 e,
                 ElementType::U8
                     | ElementType::U16
@@ -3328,10 +3326,6 @@ impl<'a> TypeChecker<'a> {
                     | ElementType::U64
                     | ElementType::U128
                     | ElementType::U256
-            ),
-            Type::Tensor(e, _, _) => matches!(
-                e,
-                ElementType::U8 | ElementType::U16 | ElementType::U32 | ElementType::U64
             ),
             _ => false,
         };
