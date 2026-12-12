@@ -27,10 +27,18 @@
 // buffer of the caller at that point, so the cancel needs no more (F5).
 //
 // A file is not a socket: poll(2) says that a regular file is always ready, and then a read
-// still waits for the disk. So a fiber runs a file call on a helper thread, and parks until the
-// call ends. A cancel does not stop that wait, because the call still uses the buffer of the
-// caller (F5). The lookup of a host name also waits, for a DNS server, so it runs on a helper
-// thread too.
+// still waits for the disk. So a fiber runs a file call that can wait on a helper thread, and
+// parks until the call ends. A cancel does not stop that wait, because the call still uses the
+// buffer of the caller (F5). The lookup of a host name also waits, for a DNS server, so it runs
+// on a helper thread too.
+//
+// Most calls on a regular file do not wait for the disk, and a helper costs two thread wakes.
+// So a fiber writes and seeks a regular file on its worker: a write goes to the page cache. A
+// read first takes only the bytes that the page cache holds (Linux), and uses a helper only when
+// the cache does not hold them. If the kernel holds a write back, the monitor starts another
+// worker for the ready tasks (W8). Each call on `/dev/null`, `/dev/zero`, `/dev/full` or
+// `/dev/urandom` also runs on the worker, because these devices never wait. An open, and a call
+// on a pipe, a terminal or another device, uses a helper.
 //
 // poll(2) works the same on Linux and on macOS. epoll and kqueue can replace it when a program
 // waits on many sockets.
@@ -934,6 +942,8 @@ pub fn off_the_worker<T>(call: impl FnOnce() -> T) -> T {
     if sched::fiber_that_can_park().is_null() {
         return call();
     }
+    #[cfg(test)]
+    HANDED_OFF.with(|n| n.set(n.get() + 1));
     let mut out = None;
     let done = AtomicI64::new(0);
     let job: Box<dyn FnOnce() + '_> = Box::new(|| out = Some(call()));
@@ -964,8 +974,127 @@ pub fn off_the_worker<T>(call: impl FnOnce() -> T) -> T {
     out.expect("the helper ran the call")
 }
 
+/// Runs `call`, a write or a seek of `file`. A fiber runs it on its worker when `file` is a
+/// regular file or a device that never waits, and else on a helper thread, as `off_the_worker`
+/// does.
+pub fn on_the_worker_unless_it_can_wait<T>(
+    file: &mut std::fs::File,
+    call: impl FnOnce(&mut std::fs::File) -> T,
+) -> T {
+    if sched::fiber_that_can_park().is_null() || kind_of(file) != FileKind::Other {
+        return call(file);
+    }
+    off_the_worker(|| call(file))
+}
+
+/// Runs `read`, a read of `file` into the `len` bytes at `buffer`. A fiber reads a device that
+/// never waits on its worker. On Linux, it first takes the bytes of a regular file that the page
+/// cache holds, on its worker. Else it runs `read` on a helper thread, as `off_the_worker` does.
+///
+/// # Safety
+/// `buffer` must be valid for writes of `len` bytes.
+pub unsafe fn read_file(
+    file: &mut std::fs::File,
+    buffer: *mut u8,
+    len: usize,
+    read: impl FnOnce(&mut std::fs::File) -> std::io::Result<usize>,
+) -> std::io::Result<usize> {
+    if sched::fiber_that_can_park().is_null() {
+        return read(file);
+    }
+    match kind_of(file) {
+        FileKind::NoWaitDevice => return read(file),
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        FileKind::Regular => {
+            if let Some(cached) = unsafe { read_from_the_cache(file, buffer, len) } {
+                return cached;
+            }
+        }
+        _ => {}
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    let _ = (buffer, len);
+    off_the_worker(|| read(file))
+}
+
+/// What a call on a file can wait for.
+#[derive(PartialEq)]
+enum FileKind {
+    /// A regular file. A write goes to the page cache, but a read can wait for the disk.
+    Regular,
+    /// `/dev/null`, `/dev/zero`, `/dev/full` or `/dev/urandom`, which answer each call at once.
+    NoWaitDevice,
+    /// A pipe, a terminal, a socket or another device. A call on it can wait with no end.
+    Other,
+}
+
+fn kind_of(file: &std::fs::File) -> FileKind {
+    use std::os::fd::AsRawFd;
+    let mut status: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(file.as_raw_fd(), &mut status) } != 0 {
+        return FileKind::Other;
+    }
+    match status.st_mode & libc::S_IFMT {
+        libc::S_IFREG => FileKind::Regular,
+        libc::S_IFCHR if no_wait_devices().contains(&status.st_rdev) => FileKind::NoWaitDevice,
+        _ => FileKind::Other,
+    }
+}
+
+/// The device numbers of `/dev/null`, `/dev/zero`, `/dev/full` and `/dev/urandom`, where the
+/// system has them. `/dev/random` is not one of them, because a read of it can wait at boot.
+fn no_wait_devices() -> &'static [libc::dev_t] {
+    static DEVICES: OnceLock<Vec<libc::dev_t>> = OnceLock::new();
+    DEVICES.get_or_init(|| {
+        [c"/dev/null", c"/dev/zero", c"/dev/full", c"/dev/urandom"]
+            .iter()
+            .filter_map(|path| {
+                let mut status: libc::stat = unsafe { std::mem::zeroed() };
+                let found = unsafe { libc::stat(path.as_ptr(), &mut status) } == 0
+                    && status.st_mode & libc::S_IFMT == libc::S_IFCHR;
+                found.then_some(status.st_rdev)
+            })
+            .collect()
+    })
+}
+
+/// The read of `file` into `buffer`, when the page cache holds at least one byte at the position
+/// of the file. `None` when the read would wait for the disk, or when the file system cannot read
+/// with no wait.
+///
+/// # Safety
+/// `buffer` must be valid for writes of `len` bytes.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+unsafe fn read_from_the_cache(
+    file: &std::fs::File,
+    buffer: *mut u8,
+    len: usize,
+) -> Option<std::io::Result<usize>> {
+    use std::os::fd::AsRawFd;
+    let part = libc::iovec {
+        iov_base: buffer.cast(),
+        iov_len: len,
+    };
+    // The offset -1 reads at the position of the file and moves it, as read(2) does.
+    let count = unsafe { libc::preadv2(file.as_raw_fd(), &part, 1, -1, libc::RWF_NOWAIT) };
+    if count >= 0 {
+        return Some(Ok(count as usize));
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::EAGAIN | libc::EOPNOTSUPP | libc::EINVAL | libc::ENOSYS) => None,
+        _ => Some(Err(error)),
+    }
+}
+
 /// The calls that helper threads run now.
 static BUSY: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// The calls that the fibers on this thread gave to a helper thread.
+    static HANDED_OFF: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
 
 /// The entries that the poller took off its list and did not wake yet.
 static WAKING: AtomicUsize = AtomicUsize::new(0);
@@ -1671,6 +1800,381 @@ mod tests {
         unsafe { libc::unlink(f.path.as_ptr()) };
         assert_eq!(
             f.got.load(Ordering::SeqCst),
+            b'V' as i64,
+            "the reader did not get the byte"
+        );
+    }
+
+    /// The FIFO of `fill_the_fifo` and `drain_the_fifo`, and the bytes that went through.
+    struct FullPipe {
+        path: CString,
+        wrote: AtomicI64,
+        got: AtomicI64,
+    }
+
+    /// More bytes than a pipe holds, so that one write waits for the reader.
+    const PIPE_FILL: usize = 1 << 18;
+
+    extern "C" fn fill_the_fifo(env: *mut u8) {
+        let f = unsafe { &**(env as *const *const FullPipe) };
+        let file = crate::io::vx_file_open(f.path.as_ptr(), 1);
+        let bytes = vec![7u8; PIPE_FILL];
+        let (mut count, mut code, mut has_code) = (0u64, 0i32, false);
+        let status = unsafe {
+            crate::io::_vx_file_try_write(
+                file,
+                bytes.as_ptr(),
+                PIPE_FILL as u64,
+                &mut count,
+                &mut code,
+                &mut has_code,
+            )
+        };
+        f.wrote.store(
+            if status == 0 { count as i64 } else { -1 },
+            Ordering::SeqCst,
+        );
+        crate::io::vx_file_drop(file);
+    }
+
+    extern "C" fn drain_the_fifo(env: *mut u8) {
+        let f = unsafe { &**(env as *const *const FullPipe) };
+        let file = crate::io::vx_file_open(f.path.as_ptr(), 0);
+        let mut part = vec![0u8; 1 << 16];
+        let (mut count, mut code, mut has_code) = (0u64, 0i32, false);
+        loop {
+            let status = unsafe {
+                crate::io::_vx_file_try_read(
+                    file,
+                    part.as_mut_ptr(),
+                    part.len() as u64,
+                    &mut count,
+                    &mut code,
+                    &mut has_code,
+                )
+            };
+            if status != 0 || count == 0 {
+                break;
+            }
+            f.got.fetch_add(count as i64, Ordering::SeqCst);
+        }
+        crate::io::vx_file_drop(file);
+    }
+
+    /// On one worker, a task writes more to a FIFO than a pipe holds, before the reader of the
+    /// FIFO runs. A write to a pipe is not a write to a regular file, so it must not block the
+    /// worker: else the reader never runs.
+    #[test]
+    fn a_task_that_fills_a_pipe_lets_the_reader_run_on_its_worker() {
+        let _watchdog = Watchdog::new("a_task_that_fills_a_pipe_lets_the_reader_run_on_its_worker");
+        let path = std::env::temp_dir().join(format!("vx-io-test-full-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let path = CString::new(path.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let f = FullPipe {
+            path,
+            wrote: AtomicI64::new(0),
+            got: AtomicI64::new(0),
+        };
+        let group = tasks_begin(Some(Scheduler::start(1, 1)));
+        unsafe {
+            vx_task_start(group, fill_the_fifo, env_with(&f as *const FullPipe));
+            vx_task_start(group, drain_the_fifo, env_with(&f as *const FullPipe));
+            vx_tasks_end(group);
+        }
+        unsafe { libc::unlink(f.path.as_ptr()) };
+        assert_eq!(
+            f.wrote.load(Ordering::SeqCst),
+            PIPE_FILL as i64,
+            "the write failed"
+        );
+        assert_eq!(
+            f.got.load(Ordering::SeqCst),
+            PIPE_FILL as i64,
+            "the reader lost bytes"
+        );
+    }
+
+    /// The calls that the fibers on this thread gave to a helper thread so far.
+    fn handed_off() -> i64 {
+        super::HANDED_OFF.with(|n| n.get())
+    }
+
+    /// A regular file that a task writes, seeks and reads, and what the task saw.
+    struct Regular {
+        path: CString,
+        /// The calls that the task gave to a helper thread during the writes and the seek, and
+        /// during the reads.
+        handed_writing: AtomicI64,
+        handed_reading: AtomicI64,
+        /// 1 when each read gave the bytes that the write at that place wrote.
+        same: AtomicI64,
+    }
+
+    const BLOCK: usize = 4096;
+
+    extern "C" fn write_seek_and_read(env: *mut u8) {
+        let r = unsafe { &**(env as *const *const Regular) };
+        let file = crate::io::vx_file_open(r.path.as_ptr(), 2);
+        assert!(!file.is_null(), "the file did not open");
+        let (mut count, mut code, mut has_code) = (0u64, 0i32, false);
+        let before = handed_off();
+        for k in 0..64u8 {
+            let block = [k; BLOCK];
+            let status = unsafe {
+                crate::io::_vx_file_try_write(
+                    file,
+                    block.as_ptr(),
+                    BLOCK as u64,
+                    &mut count,
+                    &mut code,
+                    &mut has_code,
+                )
+            };
+            assert_eq!((status, count), (0, BLOCK as u64), "a write failed");
+        }
+        let mut position = 0u64;
+        let status = unsafe {
+            crate::io::_vx_file_try_seek(file, 0, 0, &mut position, &mut code, &mut has_code)
+        };
+        assert_eq!((status, position), (0, 0), "the seek failed");
+        r.handed_writing
+            .store(handed_off() - before, Ordering::SeqCst);
+        let before = handed_off();
+        let mut same = true;
+        for k in 0..64u8 {
+            let mut block = [0u8; BLOCK];
+            let status = unsafe {
+                crate::io::_vx_file_try_read(
+                    file,
+                    block.as_mut_ptr(),
+                    BLOCK as u64,
+                    &mut count,
+                    &mut code,
+                    &mut has_code,
+                )
+            };
+            same &= status == 0 && count == BLOCK as u64 && block.iter().all(|&b| b == k);
+        }
+        r.handed_reading
+            .store(handed_off() - before, Ordering::SeqCst);
+        r.same.store(same as i64, Ordering::SeqCst);
+        crate::io::vx_file_drop(file);
+    }
+
+    /// Whether this system can read a regular file at `path` with no wait for the disk. Linux
+    /// can, but not on tmpfs, and not under QEMU's user mode.
+    fn reads_with_no_wait(path: &std::path::Path) -> bool {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            use std::os::fd::AsRawFd;
+            std::fs::write(path, [1u8]).unwrap();
+            let file = std::fs::File::open(path).unwrap();
+            let mut byte = 0u8;
+            let part = libc::iovec {
+                iov_base: (&mut byte as *mut u8).cast(),
+                iov_len: 1,
+            };
+            let count = unsafe { libc::preadv2(file.as_raw_fd(), &part, 1, 0, libc::RWF_NOWAIT) };
+            let _ = std::fs::remove_file(path);
+            count == 1
+        }
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        {
+            let _ = path;
+            false
+        }
+    }
+
+    /// On one worker, a task writes 64 blocks to a regular file, seeks to its start, and reads
+    /// the blocks back. The writes and the seek run on the worker. The page cache holds the
+    /// blocks, so the reads run on the worker too where the system can read with no wait. Else
+    /// each read goes to a helper thread. The file is beside the test program and not in the
+    /// temp folder, which can be on tmpfs.
+    #[test]
+    fn a_task_writes_and_reads_a_regular_file_on_its_worker() {
+        let _watchdog = Watchdog::new("a_task_writes_and_reads_a_regular_file_on_its_worker");
+        let beside = std::env::current_exe()
+            .unwrap()
+            .with_file_name(format!("vx-io-test-regular-{}", std::process::id()));
+        let _ = std::fs::remove_file(&beside);
+        let read_handoffs = if reads_with_no_wait(&beside) { 0 } else { 64 };
+        let r = Regular {
+            path: CString::new(beside.to_str().unwrap()).unwrap(),
+            handed_writing: AtomicI64::new(-1),
+            handed_reading: AtomicI64::new(-1),
+            same: AtomicI64::new(0),
+        };
+        let group = tasks_begin(Some(Scheduler::start(1, 1)));
+        unsafe {
+            vx_task_start(group, write_seek_and_read, env_with(&r as *const Regular));
+            vx_tasks_end(group);
+        }
+        let _ = std::fs::remove_file(&beside);
+        assert_eq!(
+            r.same.load(Ordering::SeqCst),
+            1,
+            "a read did not give the bytes that the write wrote there"
+        );
+        let handed = r.handed_writing.load(Ordering::SeqCst);
+        assert_eq!(
+            handed, 0,
+            "the task gave {handed} of 64 writes and a seek to a helper"
+        );
+        let handed = r.handed_reading.load(Ordering::SeqCst);
+        assert_eq!(
+            handed, read_handoffs,
+            "the task gave {handed} of 64 reads to a helper"
+        );
+    }
+
+    /// What a task saw when it wrote to /dev/null and read /dev/zero.
+    struct Devices {
+        /// The calls that the task gave to a helper thread.
+        handed: AtomicI64,
+        /// 1 when each read of /dev/zero gave a whole block of zeros.
+        zeros: AtomicI64,
+    }
+
+    extern "C" fn write_null_and_read_zero(env: *mut u8) {
+        let d = unsafe { &**(env as *const *const Devices) };
+        let null = crate::io::vx_file_open(c"/dev/null".as_ptr(), 1);
+        let zero = crate::io::vx_file_open(c"/dev/zero".as_ptr(), 0);
+        assert!(!null.is_null() && !zero.is_null(), "a device did not open");
+        let (mut count, mut code, mut has_code) = (0u64, 0i32, false);
+        let before = handed_off();
+        let mut zeros = true;
+        for _ in 0..64 {
+            let mut block = [1u8; BLOCK];
+            let status = unsafe {
+                crate::io::_vx_file_try_write(
+                    null,
+                    block.as_ptr(),
+                    BLOCK as u64,
+                    &mut count,
+                    &mut code,
+                    &mut has_code,
+                )
+            };
+            assert_eq!(
+                (status, count),
+                (0, BLOCK as u64),
+                "a write to /dev/null failed"
+            );
+            let status = unsafe {
+                crate::io::_vx_file_try_read(
+                    zero,
+                    block.as_mut_ptr(),
+                    BLOCK as u64,
+                    &mut count,
+                    &mut code,
+                    &mut has_code,
+                )
+            };
+            zeros &= status == 0 && count == BLOCK as u64 && block.iter().all(|&b| b == 0);
+        }
+        d.handed.store(handed_off() - before, Ordering::SeqCst);
+        d.zeros.store(zeros as i64, Ordering::SeqCst);
+        crate::io::vx_file_drop(null);
+        crate::io::vx_file_drop(zero);
+    }
+
+    /// On one worker, a task writes 64 blocks to /dev/null and reads 64 blocks from /dev/zero.
+    /// Neither device waits, so each call runs on the worker.
+    #[test]
+    fn a_task_writes_dev_null_and_reads_dev_zero_on_its_worker() {
+        let _watchdog = Watchdog::new("a_task_writes_dev_null_and_reads_dev_zero_on_its_worker");
+        let d = Devices {
+            handed: AtomicI64::new(-1),
+            zeros: AtomicI64::new(0),
+        };
+        let group = tasks_begin(Some(Scheduler::start(1, 1)));
+        unsafe {
+            vx_task_start(
+                group,
+                write_null_and_read_zero,
+                env_with(&d as *const Devices),
+            );
+            vx_tasks_end(group);
+        }
+        assert_eq!(
+            d.zeros.load(Ordering::SeqCst),
+            1,
+            "a read of /dev/zero did not give a block of zeros"
+        );
+        let handed = d.handed.load(Ordering::SeqCst);
+        assert_eq!(handed, 0, "the task gave {handed} of 128 calls to a helper");
+    }
+
+    /// A pseudo-terminal: the path of the side that a task reads, and the other side.
+    #[cfg(target_os = "linux")]
+    struct Terminal {
+        path: CString,
+        other_side: i32,
+        /// 1 after the reader opened the terminal.
+        opened: AtomicI64,
+        got: AtomicI64,
+    }
+
+    #[cfg(target_os = "linux")]
+    extern "C" fn read_the_terminal(env: *mut u8) {
+        let t = unsafe { &**(env as *const *const Terminal) };
+        let file = crate::io::vx_file_open(t.path.as_ptr(), 0);
+        assert!(!file.is_null(), "the terminal did not open");
+        t.opened.store(1, Ordering::SeqCst);
+        unsafe { vx_wake_all(t.opened.as_ptr()) };
+        let mut line = [0u8; 8];
+        if crate::io::vx_file_read(file, line.as_mut_ptr(), line.len() as u64) >= 1 {
+            t.got.store(line[0] as i64, Ordering::SeqCst);
+        }
+        crate::io::vx_file_drop(file);
+    }
+
+    #[cfg(target_os = "linux")]
+    extern "C" fn write_the_terminal(env: *mut u8) {
+        let t = unsafe { &**(env as *const *const Terminal) };
+        // The write comes after the reader opened, so the read of the reader waits.
+        while t.opened.load(Ordering::SeqCst) == 0 {
+            unsafe { vx_wait_while(t.opened.as_ptr(), 0) };
+        }
+        assert_eq!(
+            unsafe { libc::write(t.other_side, b"V\n".as_ptr().cast(), 2) },
+            2
+        );
+    }
+
+    /// On one worker, a task reads a terminal before the other task writes to it. A terminal is
+    /// a device that can wait, so the read must not block the worker: else the writer never
+    /// runs.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_task_that_waits_for_a_terminal_lets_another_task_run_on_its_worker() {
+        let _watchdog =
+            Watchdog::new("a_task_that_waits_for_a_terminal_lets_another_task_run_on_its_worker");
+        let other_side = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+        assert!(other_side >= 0, "no pseudo-terminal");
+        assert_eq!(unsafe { libc::grantpt(other_side) }, 0);
+        assert_eq!(unsafe { libc::unlockpt(other_side) }, 0);
+        let mut name = [0 as libc::c_char; 128];
+        assert_eq!(
+            unsafe { libc::ptsname_r(other_side, name.as_mut_ptr(), name.len()) },
+            0
+        );
+        let t = Terminal {
+            path: unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) }.to_owned(),
+            other_side,
+            opened: AtomicI64::new(0),
+            got: AtomicI64::new(0),
+        };
+        let group = tasks_begin(Some(Scheduler::start(1, 1)));
+        unsafe {
+            vx_task_start(group, read_the_terminal, env_with(&t as *const Terminal));
+            vx_task_start(group, write_the_terminal, env_with(&t as *const Terminal));
+            vx_tasks_end(group);
+        }
+        unsafe { libc::close(other_side) };
+        assert_eq!(
+            t.got.load(Ordering::SeqCst),
             b'V' as i64,
             "the reader did not get the byte"
         );
