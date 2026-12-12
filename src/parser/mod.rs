@@ -127,6 +127,15 @@ pub struct Parser<'a> {
     /// The variables and parameters that the parser has read: the name, the token where its
     /// scope starts, and the depth of that scope. `a < b` after such a name is a comparison.
     locals: Vec<(String, usize, u32)>,
+    /// Set while a constant generic argument is parsed outside parentheses. Two adjacent `>`
+    /// then close the brackets of nested generics, as in `Pair<i64, Grid<4>>`, instead of
+    /// forming a shift. Inside parentheses a shift is still a shift: `Grid<(N >> 1)>`.
+    closing_angles_end_const_arg: bool,
+    /// For each token, how many `(`, `[` and `{` are open in front of it.
+    bracket_depth: Vec<u32>,
+    /// The bracket depth where the constant generic argument being parsed started. Inside
+    /// brackets opened after that, such as the arguments of a call, `>>` is a shift.
+    const_arg_bracket_depth: u32,
 }
 
 impl<'a> Parser<'a> {
@@ -160,6 +169,9 @@ impl<'a> Parser<'a> {
             extent_names_allowed: false,
             brace_depth: brace_depths(tokens),
             locals: Vec::new(),
+            closing_angles_end_const_arg: false,
+            bracket_depth: bracket_depths(tokens),
+            const_arg_bracket_depth: 0,
         }
     }
 
@@ -397,6 +409,29 @@ impl<'a> Parser<'a> {
             }
         }
     }
+}
+
+/// Part of the parse error for `Grid<8 >> 1>`, so a caller that tries the generic arguments and
+/// backtracks on failure can still report it.
+pub(crate) const SHIFT_IN_CONST_ARG: &str = "a shift in a constant argument needs parentheses";
+
+/// How many `(`, `[` and `{` are open in front of each token.
+fn bracket_depths(tokens: &[Token]) -> Vec<u32> {
+    let mut depth = 0u32;
+    tokens
+        .iter()
+        .map(|t| match t.kind {
+            TokenType::RightParen | TokenType::RightBracket | TokenType::RightBrace => {
+                depth = depth.saturating_sub(1);
+                depth
+            }
+            TokenType::LeftParen | TokenType::LeftBracket | TokenType::LeftBrace => {
+                depth += 1;
+                depth - 1
+            }
+            _ => depth,
+        })
+        .collect()
 }
 
 /// For each token, the number of `{` around it. A `}` has the depth after it, so it is outside
