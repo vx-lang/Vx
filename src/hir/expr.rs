@@ -524,7 +524,7 @@ impl<'a> TypeChecker<'a> {
                     if precisions.get(i).copied().flatten().is_some() {
                         self.check_print_precision_operand(arg, &ty);
                     }
-                    Self::prepare_print_operand(arg, &ty);
+                    Self::prepare_print_operand(arg, &ty, false);
                 }
                 Type::Scalar(ElementType::I32) // Assuming print returns 0 as i32 for C compatibility
             }
@@ -542,7 +542,7 @@ impl<'a> TypeChecker<'a> {
                     if precisions.get(i).copied().flatten().is_some() {
                         self.check_print_precision_operand(arg, &ty);
                     }
-                    Self::prepare_print_operand(arg, &ty);
+                    Self::prepare_print_operand(arg, &ty, false);
                 }
                 Type::Scalar(ElementType::I32)
             }

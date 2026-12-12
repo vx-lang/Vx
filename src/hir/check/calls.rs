@@ -1348,7 +1348,7 @@ impl<'a> TypeChecker<'a> {
                     );
                 }
                 if resolved_name == "print".into() && args.len() == 1 {
-                    Self::prepare_print_operand(&mut args[0], &arg_types[0]);
+                    Self::prepare_print_operand(&mut args[0], &arg_types[0], true);
                 }
                 // `channel<T>(n)` of `std::sync::channel`, which returns its two ends.
                 let makes_a_channel = base_name.as_ref() == "channel"
@@ -3304,7 +3304,8 @@ impl<'a> TypeChecker<'a> {
     /// MLIR integers carry no sign, so the AST code generator cannot tell a `u64` from an
     /// `i64` when it picks the runtime print function. An unsigned operand is wrapped in a
     /// cast to its own type (`x as u64`), which changes no value and tells it which to pick.
-    pub(crate) fn prepare_print_operand(arg: &mut Expr, ty: &Type) {
+    /// `mark_tensors` is false for `print!`/`println!`, whose AST path does not print tensors.
+    pub(crate) fn prepare_print_operand(arg: &mut Expr, ty: &Type, mark_tensors: bool) {
         let read_through;
         let ty = match Self::deref_number_operand_unless_borrow(arg, ty) {
             Some(t) => {
@@ -3317,18 +3318,22 @@ impl<'a> TypeChecker<'a> {
             (Expr::Borrow(b), Type::Borrow { inner, .. }) => (&mut *b.expr, &**inner),
             (arg, ty) => (arg, ty),
         };
-        let unsigned = match ty {
-            Type::Scalar(e) | Type::Tensor(e, _, _) => matches!(
-                e,
+        let elem = match ty {
+            Type::Scalar(e) => Some(e),
+            Type::Tensor(e, _, _) if mark_tensors => Some(e),
+            _ => None,
+        };
+        let unsigned = matches!(
+            elem,
+            Some(
                 ElementType::U8
                     | ElementType::U16
                     | ElementType::U32
                     | ElementType::U64
                     | ElementType::U128
                     | ElementType::U256
-            ),
-            _ => false,
-        };
+            )
+        );
         if !unsigned {
             return;
         }
