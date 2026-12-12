@@ -2667,6 +2667,7 @@ impl<'a> TypeChecker<'a> {
 
                 let call_func = decl::Function {
                     is_unsafe: false,
+                    elementwise: false,
                     visibility: crate::gid::Visibility::Private,
                     exported: false,
                     name: func_name.clone().into(),

@@ -2292,6 +2292,7 @@ impl<'a> TypeChecker<'a> {
 
         Some(Function {
             is_unsafe: generic_func.is_unsafe,
+            elementwise: generic_func.elementwise,
             visibility: generic_func.visibility,
             exported: generic_func.exported,
             name: mangled_name.into(),

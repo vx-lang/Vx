@@ -294,14 +294,26 @@ impl<'a> Parser<'a> {
         self.peek().kind == TokenType::Identifier(word)
             && matches!(
                 self.peek_n(1).kind,
-                TokenType::Fn | TokenType::Unsafe | TokenType::Extern | TokenType::Safe
+                TokenType::Fn
+                    | TokenType::Unsafe
+                    | TokenType::Extern
+                    | TokenType::Safe
+                    | TokenType::Identifier("elementwise")
             )
     }
 
-    /// Whether a function declaration starts here: `fn`, or `unsafe fn`.
+    /// Whether a function declaration starts here: `fn`, `unsafe fn` or `elementwise fn`.
     pub(crate) fn at_fn_start(&self) -> bool {
         self.check(&TokenType::Fn)
             || (self.check(&TokenType::Unsafe) && matches!(self.peek_n(1).kind, TokenType::Fn))
+            || self.at_elementwise_fn()
+    }
+
+    /// Whether `elementwise fn` starts here. `elementwise` is a word only before `fn`, so a
+    /// variable can still have the name.
+    pub(crate) fn at_elementwise_fn(&self) -> bool {
+        self.peek().kind == TokenType::Identifier("elementwise")
+            && matches!(self.peek_n(1).kind, TokenType::Fn)
     }
 
     /// One side of a `where Reachable<A, B>` clause: a bare name or a `Topology::X` reference.
@@ -365,6 +377,10 @@ impl<'a> Parser<'a> {
         // wrote it.
         let first = self.peek().expansion;
         let is_unsafe = self.match_token(&TokenType::Unsafe);
+        let elementwise = self.at_elementwise_fn();
+        if elementwise {
+            self.advance();
+        }
         self.consume(&TokenType::Fn, "Expected 'fn'")?;
 
         let name_token = self.peek();
@@ -482,6 +498,7 @@ impl<'a> Parser<'a> {
 
         Ok(Function {
             is_unsafe,
+            elementwise,
             visibility: crate::gid::Visibility::Private,
             exported: false,
             name: name.into(),

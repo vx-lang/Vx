@@ -1,0 +1,52 @@
+// RUN: not vxc %s 2>&1 | FileCheck %s
+//
+// `elementwise fn` says that a method of a number also applies to each element of a vector or a
+// tensor. Each element runs the method on its own. So the checker accepts the keyword only on a
+// method of a number that takes `self` as that number, takes and returns numbers only, needs no
+// `unsafe`, and writes nothing but its own local variables.
+
+struct Point {
+  x : f32,
+}
+
+impl Point {
+  // CHECK-DAG: Error[E3076] at {{.*}}.vx:[[@LINE+1]]:22: `scaled` is a method of Point, which is not a number. Only a method of a number can apply to each element
+  pub elementwise fn scaled(self : Point) -> f32 {
+    return self.x;
+  }
+}
+
+extern impl f32 {
+  // CHECK-DAG: Error[E3076] at {{.*}}.vx:[[@LINE+1]]:22: `by_reference` does not take `self : f32` first. An `elementwise fn` takes the number itself, not a reference to it
+  pub elementwise fn by_reference(self : &f32) -> f32 {
+    return *self;
+  }
+  // CHECK-DAG: Error[E3076] at {{.*}}.vx:[[@LINE+1]]:22: parameter `t` of `with_a_tensor` is Tensor<f32, [2]>. Each parameter of an `elementwise fn` is a number
+  pub elementwise fn with_a_tensor(self : f32, t : Tensor<f32, [2]>) -> f32 {
+    return self + t[0];
+  }
+  // CHECK-DAG: Error[E3076] at {{.*}}.vx:[[@LINE+1]]:22: `gives_a_pair` returns Tensor<f32, [2]>. An `elementwise fn` returns one number
+  pub elementwise fn gives_a_pair(self : f32) -> Tensor<f32, [2]> {
+    let t : Tensor<f32, [2]> = [self, self];
+    return t;
+  }
+  // CHECK-DAG: Error[E3076] at {{.*}}.vx:[[@LINE+1]]:29: `needs_a_contract` is `unsafe`. An `elementwise fn` needs no contract from its caller
+  pub unsafe elementwise fn needs_a_contract(self : f32) -> f32 {
+    return self;
+  }
+  // CHECK-DAG: Error[E3076] at {{.*}}.vx:[[@LINE+1]]:22: `prints` writes more than its own local variables, or calls a function that does. Each element runs the method on its own, so the method must change nothing else
+  pub elementwise fn prints(self : f32) -> f32 {
+    println!("{}", self);
+    return self;
+  }
+}
+
+// CHECK-DAG: Error[E3076] at {{.*}}.vx:[[@LINE+1]]:16: a function that is not a method of a number has no elements to apply to. Remove `elementwise`
+elementwise fn free(x : f32) -> f32 {
+  return x;
+}
+
+fn main() -> i32 {
+  return 0;
+}
+// CHECK: 7 error(s) emitted

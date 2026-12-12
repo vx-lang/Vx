@@ -347,6 +347,7 @@ pub fn fill_trait_defaults_in(program: &mut crate::syntax::Program, defaults: &T
                 ensures: signature.ensures.clone(),
                 where_transfers: Vec::new(),
                 is_unsafe: false,
+                elementwise: false,
                 visibility: crate::gid::Visibility::Private,
                 exported: false,
                 body,

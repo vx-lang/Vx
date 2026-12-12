@@ -114,6 +114,9 @@ pub struct Function {
     /// unsafe context. The body is not itself one (Rust 2024): an unsafe operation inside still
     /// needs its own `unsafe` block.
     pub is_unsafe: bool,
+    /// `elementwise fn`: a method of a number that also applies to each element of a vector or a
+    /// tensor of that number (docs/discussions/tensor_arithmetic.md, section 4).
+    pub elementwise: bool,
     /// `pub fn` (any file can call the function), `pkg fn` (any file of its package) or
     /// neither (only its own file). docs/discussions/private_functions.md has the rules.
     pub visibility: crate::gid::Visibility,
@@ -157,6 +160,7 @@ impl Function {
             ensures: self.ensures.clone(),
             where_transfers: self.where_transfers.clone(),
             is_unsafe: self.is_unsafe,
+            elementwise: self.elementwise,
             visibility: self.visibility,
             exported: self.exported,
             body: if preserve_body || !self.generics.is_empty() {

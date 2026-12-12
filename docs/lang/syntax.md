@@ -264,6 +264,31 @@ fn dispatch<D: Topology>(x: Pinned<i32, Topology::D>) -> i32 {
 }
 ```
 
+### 3.3 Methods That Apply to Each Element: `elementwise fn`
+
+The keyword `elementwise` before `fn` marks a method of a number that also applies to each element
+of a vector or a tensor of that number. On one number it is an ordinary method. The checker
+accepts the keyword only on a method that each element can run on its own (E3076):
+
+- the method belongs to a number type, and takes `self` as that number, not a reference to it.
+- each other parameter and the result are numbers.
+- the method has no type parameters and is not `unsafe`.
+- the body writes nothing but its own local variables, and calls only functions that do the same.
+
+`elementwise` is a keyword only before `fn`, so a variable can still have the name. Calls on
+vectors and tensors come with #4989. The design is in
+[`docs/discussions/tensor_arithmetic.md`](../discussions/tensor_arithmetic.md), section 4.
+
+<!-- vx-doctest: skip: user code can add a method to a number only in an `extern impl` -->
+
+```rust
+extern impl f32 {
+  pub elementwise fn twice(self : f32) -> f32 {
+    return self * 2.0;
+  }
+}
+```
+
 ## 4. Logical and Relational Operators
 
 - Compound assignment: `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`. Each
