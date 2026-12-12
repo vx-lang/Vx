@@ -4046,9 +4046,19 @@ impl<'a> TypeChecker<'a> {
             Ok(is_sat) => !is_sat, // If unsat, then the expression is proven (valid)
             Err(e) => {
                 if warn {
-                    self.errors.push_warning(format!("SMT solver error: {}", e));
+                    self.warn_about_the_solver(&e);
                 }
                 false
+            }
+        }
+    }
+
+    /// Warns that the solver gave no answer, for a proof that the program needs.
+    pub(crate) fn warn_about_the_solver(&mut self, e: &hir::prover::ProveError) {
+        match e {
+            hir::prover::ProveError::NoSolver(why) => self.errors.warn_no_solver(why.clone()),
+            hir::prover::ProveError::NoAnswer(why) => {
+                self.errors.push_warning(format!("SMT solver error: {why}"))
             }
         }
     }
@@ -4056,6 +4066,14 @@ impl<'a> TypeChecker<'a> {
     /// Whether the facts prove `goal`, whose sums and comparisons are of exact integers. A
     /// fact that the prover cannot express is left out, and `prove_expr` warns about it.
     pub(crate) fn prove_exact(&mut self, goal: &crate::hir::check::pointer_facts::Exact) -> bool {
+        self.try_prove_exact(goal) == Ok(true)
+    }
+
+    /// `prove_exact`, with the error of the solver when it gave no answer.
+    pub(crate) fn try_prove_exact(
+        &mut self,
+        goal: &crate::hir::check::pointer_facts::Exact,
+    ) -> Result<bool, hir::prover::ProveError> {
         let (mut prover, mut calls) = self.cached_proof_facts(false);
         let mut facts = Vec::new();
         let smt = self.lower_exact(goal, &mut prover, &mut calls, &mut facts);
@@ -4063,13 +4081,13 @@ impl<'a> TypeChecker<'a> {
             let _ = prover.add_constraint(fact, &|n| self.prover_int_type(n));
         }
         let Some(smt) = smt else {
-            return false;
+            return Ok(false);
         };
         if self.holds_by_form(goal, &mut prover, &mut calls, &mut facts) {
-            return true;
+            return Ok(true);
         }
         prover.add_smt(format!("(not {smt})"));
-        matches!(prover.prove(), Ok(false))
+        prover.prove().map(|sat| !sat)
     }
 
     /// Whether `goal` holds by its form, with no solver: each part of an `and`, or one part of an

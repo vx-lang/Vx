@@ -1,0 +1,18 @@
+//===- needs_the_solver.vx - Vx Compiler -------------------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Fixture for missing_solver_test.rs. imports_a_function_that_needs_the_solver.vx imports this
+// module. The call in `halves` needs the solver to prove the `requires` of `half`.
+
+fn half(x : i32, y : i32) -> i32
+requires y > x {
+  return y - x;
+}
+
+pub fn halves(a : i32) -> i32 {
+  return half(a, a + 4i32);
+}
