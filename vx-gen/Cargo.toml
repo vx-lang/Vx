@@ -1,0 +1,13 @@
+[package]
+name = "vx-gen"
+version = "0.1.0"
+edition = "2021"
+description = "Generates random valid Vx programs and checks vxc on them"
+license = "Apache-2.0 WITH LLVM-exception"
+publish = false
+
+# The generator runs vxc as a separate process and does not link the compiler. So a panic in vxc
+# is a finding, and this crate builds in seconds.
+[dependencies]
+clap = { version = "4.4", features = ["derive"] }
+serde_json = "1.0"

@@ -61,7 +61,8 @@ rstest = "0.19"
 members = ["stdlib/rust_core"
 , "vx-analyzer"
 , "vx-build-commit"
-, "vx-config"]
+, "vx-config"
+, "vx-gen"]
 
 # A bare `cargo build` has to cover stdlib/rust_core as well. Depending on it only asks for an
 # rlib to link against; the cdylib the JIT loads at run time is built when the package is
