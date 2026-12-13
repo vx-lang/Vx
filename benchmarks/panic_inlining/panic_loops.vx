@@ -96,7 +96,7 @@ fn main() -> i32 {
   for i in 0..n {
     a.push(0);
   }
-  // On macOS, the first loop that writes a large fresh allocation is slower (#3898). This pass
+  // On macOS, the first loop that writes a large fresh allocation is slower. This pass
   // takes that cost, so that no timed loop does.
   fill(&mut a, n);
 

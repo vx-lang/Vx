@@ -184,7 +184,7 @@ impl FnEmit<'_> {
         Ok(())
     }
 
-    /// `vx$panic_at(msg, file, line)`. The checker gave the arguments the types C strings and `i32`.
+    /// `$vx_panic_at(msg, file, line)`. The checker gave the arguments the types C strings and `i32`.
     pub(crate) fn op_panic(&mut self, ins: &HirInstruction) -> Lowered<()> {
         let name = |r: usize| self.names.get(r).cloned().ok_or(crate::emitter_gap!());
         let msg = name(ins.operand1.0 as usize)?;

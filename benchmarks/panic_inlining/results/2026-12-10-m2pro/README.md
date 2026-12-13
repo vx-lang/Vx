@@ -1,7 +1,7 @@
 # Loops that call a function with a `panic`, before and after #3842
 
 Before #3842, each `panic` was nine runtime calls in its function, and LLVM counted them when it
-chose whether to inline the function. After it, a `panic` is one call to `vx_panic_at`. This
+chose whether to inline the function. After it, a `panic` is one call to `$vx_panic_at`. This
 measures five loops over a `Vec<i64>` of 50 million values, compiled by `main` and by the PR, at
 `-O2` and `-O3`.
 
