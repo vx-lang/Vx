@@ -418,7 +418,9 @@ pub enum DiagnosticCode {
     /// A `reshape` call the compiler cannot check: the new shape has a different number of
     /// elements than the tensor (without `PadMode::Pad` or `PadMode::Trim`), a size is not known
     /// while compiling, or the arguments are not a shape such as `[4, 4]` and an optional
-    /// `PadMode`.
+    /// `PadMode`. Also a `broadcast` whose new shape does not fit the tensor: an extent of the
+    /// tensor is neither 1 nor the extent of the new shape, lined up from the right, or the new
+    /// shape has fewer axes.
     E3047,
     /// An `if` with no `else` whose value is used, as in `let u = if c { .. };`. When the
     /// condition is false there is no branch to give a value. Add an `else`, or use the `if`

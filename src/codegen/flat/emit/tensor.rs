@@ -414,6 +414,9 @@ impl FnEmit<'_> {
     // `TensorReshape`: the source buffer reinterpreted with the result's sizes and contiguous
     // strides, the way the oracle lowers `reshape`.
     pub(crate) fn op_tensor_reshape(&mut self, idx: usize, ins: &HirInstruction) -> Lowered<()> {
+        if ins.imm == crate::bytecode::TENSOR_RESHAPE_BROADCAST {
+            return self.op_tensor_broadcast(idx, ins);
+        }
         let ViewSource {
             elem,
             shape,
@@ -431,6 +434,98 @@ impl FnEmit<'_> {
             "  {n} = memref.reinterpret_cast {src} to offset: [0], sizes: [{}], strides: [{}] : {src_mem} to {memty}\n",
             i64_list(&sizes),
             i64_list(&contiguous_strides(&sizes))
+        );
+        self.names[idx] = n;
+        self.mem_of[idx] = Some(memty);
+        Ok(())
+    }
+
+    /// `t.broadcast(shape)`: a view of the source with the result's sizes. The source's own
+    /// strides come from its descriptor, so a row works too. An axis that repeats gets a stride
+    /// of 0, so the view copies nothing. The extents line up from the right. A run-time extent of
+    /// the source must be 1 or the new extent, or the program stops.
+    fn op_tensor_broadcast(&mut self, idx: usize, ins: &HirInstruction) -> Lowered<()> {
+        let gid = *self
+            .types
+            .get(ins.type_idx.0 as usize)
+            .ok_or(crate::emitter_gap!())?;
+        let (elem, shape) = self
+            .ctx
+            .tensors
+            .get(&gid)
+            .ok_or(crate::emitter_gap!())?
+            .clone();
+        let s = ins.operand1.0 as usize;
+        let src = self.names.get(s).ok_or(crate::emitter_gap!())?.clone();
+        let src_mem = self
+            .mem_of
+            .get(s)
+            .cloned()
+            .flatten()
+            .ok_or(crate::emitter_gap!())?;
+        let new_sizes: Vec<i64> = shape
+            .iter()
+            .map(|d| d.parse().map_err(|_| crate::emitter_gap!()))
+            .collect::<Lowered<_>>()?;
+        let rank = src_mem.rank();
+        let skipped = new_sizes
+            .len()
+            .checked_sub(rank)
+            .ok_or(crate::emitter_gap!())?;
+        let el = ScalarTy::of(&elem).ok_or(crate::emitter_gap!())?;
+        let base_ty = MemrefTy::new(Vec::new(), el).in_space(src_mem.space());
+        let p = format!("%bc{idx}");
+        let sizes: Vec<String> = (0..rank).map(|k| format!("{p}size{k}")).collect();
+        let strides: Vec<String> = (0..rank).map(|k| format!("{p}stride{k}")).collect();
+        let mut results = vec![format!("{p}base"), format!("{p}offset")];
+        results.extend(sizes.iter().cloned());
+        results.extend(strides.iter().cloned());
+        let types = vec!["index"; 1 + 2 * rank].join(", ");
+        self.body += &format!(
+            "  {} = memref.extract_strided_metadata {src} : {src_mem} -> {base_ty}, {types}\n",
+            results.join(", ")
+        );
+        self.body += &format!("  {p}zero = arith.constant 0 : index\n");
+        let mut new_strides = Vec::new();
+        for (j, &new) in new_sizes.iter().enumerate() {
+            let Some(k) = j.checked_sub(skipped) else {
+                new_strides.push(format!("{p}zero"));
+                continue;
+            };
+            match src_mem.dims()[k] {
+                Some(1) if new != 1 => new_strides.push(format!("{p}zero")),
+                Some(_) => new_strides.push(strides[k].clone()),
+                None => {
+                    let (one, fits, ok, stride) = (
+                        format!("{p}one{k}"),
+                        format!("{p}fits{k}"),
+                        format!("{p}ok{k}"),
+                        format!("{p}repeat{k}"),
+                    );
+                    self.body += &format!(
+                        "  {p}c1_{k} = arith.constant 1 : index\n  \
+                         {p}new{k} = arith.constant {new} : index\n  \
+                         {one} = arith.cmpi eq, {}, {p}c1_{k} : index\n  \
+                         {fits} = arith.cmpi eq, {}, {p}new{k} : index\n  \
+                         {ok} = arith.ori {one}, {fits} : i1\n  \
+                         cf.assert {ok}, \"broadcast: an extent of the tensor is neither 1 nor \
+                         the extent of the new shape\"\n  \
+                         {stride} = arith.select {one}, {p}zero, {} : index\n",
+                        sizes[k], sizes[k], strides[k]
+                    );
+                    new_strides.push(stride);
+                }
+            }
+        }
+        let memty = MemrefTy::new(new_sizes.iter().copied().map(Some).collect(), el)
+            .strided(vec![None; new_sizes.len()], None)
+            .in_space(src_mem.space());
+        let n = format!("%v{idx}");
+        self.body += &format!(
+            "  {n} = memref.reinterpret_cast {p}base to offset: [{p}offset], sizes: [{}], \
+             strides: [{}] : {base_ty} to {memty}\n",
+            i64_list(&new_sizes),
+            new_strides.join(", ")
         );
         self.names[idx] = n;
         self.mem_of[idx] = Some(memty);
