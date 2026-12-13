@@ -2590,21 +2590,30 @@ impl<'a> TypeChecker<'a> {
             Expr::Dereference(d) if matches!(*d.expr, Expr::FunctionCall(_)) => Some(&*d.expr),
             _ => None,
         };
+        // `*w.a = v`, where the field `w.a` is a `&mut`: the old value is behind that reference.
+        let field = match root {
+            Expr::Dereference(d) if matches!(*d.expr, Expr::MemberAccess(_)) => Some(&*d.expr),
+            _ => None,
+        };
         let (name, through_reference) = match root {
             Expr::Identifier(id) => (id.name.to_string(), false),
             Expr::Dereference(d) => match &*d.expr {
                 Expr::Identifier(id) => (id.name.to_string(), true),
                 Expr::FunctionCall(f) => (format!("{}(..)", f.name), true),
+                Expr::MemberAccess(_) => match crate::hir::places::base_and_path(&d.expr) {
+                    Some((base, path)) => (crate::hir::places::display_place(&base, &path), true),
+                    None => return,
+                },
                 _ => return,
             },
             _ => return,
         };
-        let root_ty = match call {
-            Some(call) => Some(self.check_expr_type_probe(call)),
+        let root_ty = match call.or(field) {
+            Some(reference) => Some(self.check_expr_type_probe(reference)),
             None => self.lookup(&name).map(|(t, _)| t.clone()),
         };
         let is_mut_borrow = matches!(root_ty, Some(Type::Borrow { is_mut: true, .. }));
-        if call.is_some() && !is_mut_borrow {
+        if (call.is_some() || field.is_some()) && !is_mut_borrow {
             return;
         }
         // The old value lives in a variable this function owns, or behind a `&mut`, which
