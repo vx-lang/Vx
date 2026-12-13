@@ -27,9 +27,12 @@ pub(crate) fn int_dim_expr(n: usize) -> Expr {
 /// an integer literal takes an integer expected type, a float literal a float expected type. A
 /// `bool`, generic, or non-scalar expected type — or a literal/expected-kind mismatch such as
 /// `let x: f64 = 5` — yields `None`, leaving the literal to its spelling default (#240).
+/// A rank-0 tensor holds one value, so a literal for it takes its element type.
 pub(crate) fn expected_numeric_elem(expected: &Type, value: &str) -> Option<ElementType> {
-    let Type::Scalar(el) = expected else {
-        return None;
+    let el = match expected {
+        Type::Scalar(el) => el,
+        Type::Tensor(el, dims, _) if dims.is_empty() => el,
+        _ => return None,
     };
     if matches!(el, ElementType::Bool | ElementType::Generic(_)) {
         return None;
