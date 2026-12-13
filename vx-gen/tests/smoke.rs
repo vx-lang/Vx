@@ -210,14 +210,12 @@ fn field_of_call_programs_contain_a_field_of_a_call() {
 }
 
 /// Runs the oracles on a few programs. vxc has open bugs that vx-gen finds, so this checks only
-/// that nothing crashes and that vx-gen made no program that breaks its own rules. Set
-/// VX_GEN_VXC to the path of a vxc to run it.
+/// that nothing crashes and that vx-gen made no program that breaks its own rules.
 #[test]
+#[ignore = "runs vxc: set VX_GEN_VXC to the path of a vxc, and pass --ignored"]
 fn a_few_programs_pass_the_oracles() {
-    let Some(vxc) = std::env::var_os("VX_GEN_VXC") else {
-        eprintln!("VX_GEN_VXC is not set, so this test did not run vxc.");
-        return;
-    };
+    let vxc = std::env::var_os("VX_GEN_VXC")
+        .expect("this test runs vxc: set VX_GEN_VXC to the path of a vxc");
     let oracles = Oracles {
         vxc: PathBuf::from(vxc),
         codegen: true,

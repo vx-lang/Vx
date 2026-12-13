@@ -1,5 +1,5 @@
-//! Changes to a program that keep its meaning. `vxc` must accept each variant of a valid program,
-//! and the variant must print the same output.
+//! Changes to a program that keep its meaning. `vxc` must accept each variant of a valid program.
+//! The oracles check only that `vxc` accepts a variant. They do not compare its output.
 //!
 //! The generator knows the type of every expression, so each change is valid by construction.
 //! A text-based change cannot know that.

@@ -212,7 +212,7 @@ mod tests {
             None,
             vec![],
         );
-        // fn3 returns a field of the method's result, #5054.
+        // fn3 returns a field of the method's result.
         let field_of_method = func(
             Expr::Field(b(Expr::Call(0, vec![Expr::Var(0), Expr::Var(0)])), 0),
             None,

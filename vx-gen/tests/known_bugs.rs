@@ -2,9 +2,10 @@
 //!
 //! - `makes_*`: the generator writes the bug's shape in target mode. This needs no vxc.
 //! - `reports_*`: a program of that shape, built in the generator's model, passes the
-//!   generator's own checker, and the oracles report the bug. Set VX_GEN_VXC to a vxc to run
-//!   these. While the bug is open in vxc, the test passes. When the bug is fixed, the test fails
-//!   and says so: then remove it, or make it check that the program passes.
+//!   generator's own checker, and the oracles report the bug. These run vxc, so they are
+//!   ignored by default. Set VX_GEN_VXC to a vxc and pass `--ignored` to run them. While the bug
+//!   is open in vxc, the test passes. When the bug is fixed, the test fails and says so: then
+//!   remove it, or make it check that the program passes.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -146,7 +147,7 @@ fn has_clause_over_a_field_of_a_literal(p: &Program) -> bool {
     })
 }
 
-/// #5054: a function with a borrow clause returns a field of a method's result, as in
+/// A function with a borrow clause returns a field of a method's result, as in
 /// `return l.make().proof;`.
 fn has_clause_over_a_field_of_a_method_result(p: &Program) -> bool {
     p.funcs.iter().any(|d| {
@@ -156,8 +157,8 @@ fn has_clause_over_a_field_of_a_method_result(p: &Program) -> bool {
     })
 }
 
-/// The `match` case of #5054: a function with a borrow clause returns a field of the value that
-/// a `match` arm binds.
+/// The `match` case of the shape above: a function with a borrow clause returns a field of the
+/// value that a `match` arm binds.
 fn has_clause_over_a_field_of_a_match_binding(p: &Program) -> bool {
     p.funcs.iter().any(|d| {
         let Expr::Match { bind, some, .. } = &d.ret_value else {
@@ -343,16 +344,14 @@ fn makes_splats_in_an_argument() {
 // ---------------------------------------------------------------------------------------------
 // The oracles report each bug.
 
-fn oracles() -> Option<Oracles> {
-    let Some(vxc) = std::env::var_os("VX_GEN_VXC") else {
-        eprintln!("VX_GEN_VXC is not set, so this test did not run vxc.");
-        return None;
-    };
-    Some(Oracles {
+fn oracles() -> Oracles {
+    let vxc = std::env::var_os("VX_GEN_VXC")
+        .expect("this test runs vxc: set VX_GEN_VXC to the path of a vxc");
+    Oracles {
         vxc: PathBuf::from(vxc),
         codegen: true,
         timeout: Duration::from_secs(60),
-    })
+    }
 }
 
 /// Checks that `p` is valid by the generator's rules, and that the oracles report `expected`.
@@ -360,9 +359,7 @@ fn assert_reported(name: &str, p: &Program, expected: &str) {
     if let Err(e) = validate(p) {
         panic!("the program of {name} is not valid: {e}\n{}", print(p));
     }
-    let Some(oracles) = oracles() else {
-        return;
-    };
+    let oracles = oracles();
     let work = std::env::temp_dir().join(format!("vx-gen-known-{name}-{}", std::process::id()));
     let finding = evaluate(&oracles, p, &work, None).finding;
     let _ = std::fs::remove_dir_all(&work);
@@ -410,6 +407,7 @@ fn b(e: Expr) -> Box<Expr> {
 
 /// The AST code generator prints `false` for `(if true { 952 } else { 0 }) > 0`.
 #[test]
+#[ignore = "runs vxc: set VX_GEN_VXC to the path of a vxc, and pass --ignored"]
 fn reports_an_if_left_of_a_comparison() {
     let left = Expr::If(b(Expr::Bool(true)), b(Expr::Int(952)), b(Expr::Int(0)));
     let p = Program {
@@ -426,6 +424,7 @@ fn reports_an_if_left_of_a_comparison() {
 /// E3007 "&S0 and &S0" for `if c { &v0 } else { v1 }` after an untyped `let v1 = &v0;`, inside
 /// an `if` statement.
 #[test]
+#[ignore = "runs vxc: set VX_GEN_VXC to the path of a vxc, and pass --ignored"]
 fn reports_an_untyped_borrow_then_an_if_in_a_block() {
     let s0 = StructDef {
         fields: vec![Ty::I64],
@@ -463,6 +462,7 @@ fn s0_and_s1() -> Vec<StructDef> {
 /// E4016 when a function with `ensures !reaches(return, *v0)` returns `fn1(v1)`, and `fn1`
 /// returns the result of a method call.
 #[test]
+#[ignore = "runs vxc: set VX_GEN_VXC to the path of a vxc, and pass --ignored"]
 fn reports_a_clause_over_a_method_result() {
     let method = FnDef {
         method_of: Some(0),
@@ -499,6 +499,7 @@ fn reports_a_clause_over_a_method_result() {
 
 /// E4016 when a function with `ensures !reaches(return, *v0)` reads a field of a struct literal.
 #[test]
+#[ignore = "runs vxc: set VX_GEN_VXC to the path of a vxc, and pass --ignored"]
 fn reports_a_clause_over_a_field_of_a_literal() {
     let s2 = StructDef {
         fields: vec![Ty::Ref(0), Ty::Bool],
@@ -524,9 +525,10 @@ fn reports_a_clause_over_a_field_of_a_literal() {
     assert_reported("clause_over_field_of_literal", &p, "valid E4016");
 }
 
-/// #5054: E4016 when a function with `ensures !reaches(return, *v1)` returns
+/// E4016 when a function with `ensures !reaches(return, *v1)` returns
 /// `v0.fn0().x1`, a field of a method's result.
 #[test]
+#[ignore = "runs vxc: set VX_GEN_VXC to the path of a vxc, and pass --ignored"]
 fn reports_a_clause_over_a_field_of_a_method_result() {
     // S0 { x0: bool }, S1 { x0: &S0 }, S2 { x0: i64, x1: S1 }.
     let mut structs = s0_and_s1();
@@ -564,9 +566,10 @@ fn reports_a_clause_over_a_field_of_a_method_result() {
     assert_reported("clause_over_field_of_method_result", &p, "valid E4016");
 }
 
-/// The `match` case of #5054: E4016 when a function with `ensures !reaches(return, *v1)`
+/// The `match` case of the test above: E4016 when a function with `ensures !reaches(return, *v1)`
 /// returns `v2.x0`, where a `match` arm binds `v2`.
 #[test]
+#[ignore = "runs vxc: set VX_GEN_VXC to the path of a vxc, and pass --ignored"]
 fn reports_a_clause_over_a_field_of_a_match_binding() {
     let some = FnDef {
         ret_from: vec![0],
@@ -605,6 +608,7 @@ fn reports_a_clause_over_a_field_of_a_match_binding() {
 /// `match Option<S1>::Some(v1) { .. }`. The same `match` as an argument of a free function
 /// passes.
 #[test]
+#[ignore = "runs vxc: set VX_GEN_VXC to the path of a vxc, and pass --ignored"]
 fn reports_a_match_on_some_of_a_var_as_method_argument() {
     // S0 { x0: bool } with the method fn0(self: &S0, v1: i64) -> i64 { return v1; }, and
     // fn1(v0: S0, v1: S0) -> i64 { return v0.fn0(match Some(v1) { Some(v2) => 1, None => 0 }); }
@@ -637,10 +641,11 @@ fn reports_a_match_on_some_of_a_var_as_method_argument() {
     assert_reported("match_on_some_as_method_argument", &p, "valid E4001");
 }
 
-/// #5021: a method that takes `self` by value does not move its receiver. vx-gen puts a move
+/// A method that takes `self` by value does not move its receiver. vx-gen puts a move
 /// of a borrowed variable after its borrow, once by a free function and once by such a method.
 /// vxc refuses the first (E4007) and accepts the second.
 #[test]
+#[ignore = "runs vxc: set VX_GEN_VXC to the path of a vxc, and pass --ignored"]
 fn reports_a_move_while_borrowed_by_a_method() {
     use vx_gen::mistakes::Mistake;
     // main: let v0 = S0 { x0: true }; let v1 = &v0;
@@ -665,10 +670,9 @@ fn reports_a_move_while_borrowed_by_a_method() {
     let by_call = Mistake::MoveWhileBorrowedByCall.apply(&p).unwrap();
     let by_method = Mistake::MoveWhileBorrowedByMethod.apply(&p).unwrap();
     assert!(validate(&by_call).is_err() && validate(&by_method).is_err());
-    let Some(oracles) = oracles() else {
-        return;
-    };
-    let work = std::env::temp_dir().join(format!("vx-gen-known-5021-{}", std::process::id()));
+    let oracles = oracles();
+    let work =
+        std::env::temp_dir().join(format!("vx-gen-move-while-borrowed-{}", std::process::id()));
     let check = Oracles {
         codegen: false,
         ..oracles
@@ -684,7 +688,7 @@ fn reports_a_move_while_borrowed_by_a_method() {
     );
     assert!(
         !method_refused,
-        "vxc refuses the method form now. If #5021 is fixed, remove this test.\n{}",
+        "vxc refuses the method form now. If vxc moves the receiver now, remove this test.\n{}",
         print(&by_method)
     );
     let key = finding.map(|f| f.key);
@@ -694,7 +698,7 @@ fn reports_a_move_while_borrowed_by_a_method() {
     );
 }
 
-/// How often the #5021 mistake has a place, in target mode `refs,methods`.
+/// How often the mistake of the test above has a place, in target mode `refs,methods`.
 #[test]
 fn makes_a_place_for_a_move_while_borrowed() {
     use vx_gen::mistakes::Mistake;
@@ -711,9 +715,7 @@ fn assert_mistake_accepted(name: &str, p: &Program, expected: &str) {
     if let Err(e) = validate(p) {
         panic!("the program of {name} is not valid: {e}\n{}", print(p));
     }
-    let Some(oracles) = oracles() else {
-        return;
-    };
+    let oracles = oracles();
     let check = Oracles {
         codegen: false,
         ..oracles
@@ -749,6 +751,7 @@ fn s0_literal() -> Expr {
 /// The receiver of a method is `if true { v0 } else { .. }`, which moves `v0`. A later use of
 /// `v0` is accepted. `v0.fn0(3)` itself is refused correctly.
 #[test]
+#[ignore = "runs vxc: set VX_GEN_VXC to the path of a vxc, and pass --ignored"]
 fn reports_a_move_inside_a_method_receiver() {
     let (structs, method) = s0_with_a_consuming_method();
     let receiver = Expr::If(b(Expr::Bool(true)), b(Expr::Var(0)), b(s0_literal()));
@@ -777,6 +780,7 @@ fn reports_a_move_inside_a_method_receiver() {
 /// of `v0` loses the borrow, so a move of `v0` while `v1` is still used is accepted. Without
 /// the field read, vxc refuses it.
 #[test]
+#[ignore = "runs vxc: set VX_GEN_VXC to the path of a vxc, and pass --ignored"]
 fn reports_a_borrow_lost_by_a_field_read_in_the_same_literal() {
     let (mut structs, _) = s0_with_a_consuming_method();
     structs.push(StructDef {
@@ -802,6 +806,7 @@ fn reports_a_borrow_lost_by_a_field_read_in_the_same_literal() {
 /// E3004 for `id(if true { splat(1) } else { splat(2) })`, where `id` takes `<4 x i64>`. The same
 /// `if` compiles in a typed `let`, in a `return` and in a struct field.
 #[test]
+#[ignore = "runs vxc: set VX_GEN_VXC to the path of a vxc, and pass --ignored"]
 fn reports_splats_in_an_if_as_an_argument() {
     let id = function(
         vec![Ty::Vector(4)],
@@ -833,6 +838,7 @@ fn mix(value: Expr) -> Stmt {
 /// E3003 for `let v0: <4 x i64> = fn0((splat(335) / splat(5)));`, where `fn0` takes
 /// `<2 x i64>`. The splats take the type of the `let`, not of the parameter.
 #[test]
+#[ignore = "runs vxc: set VX_GEN_VXC to the path of a vxc, and pass --ignored"]
 fn reports_an_argument_typed_by_the_outer_let() {
     let f = function(
         vec![Ty::Vector(2)],
@@ -856,6 +862,7 @@ fn reports_an_argument_typed_by_the_outer_let() {
 /// A `match` whose value is a tensor: the flat code generator declines it, and the AST code
 /// generator fails, so the program does not compile.
 #[test]
+#[ignore = "runs vxc: set VX_GEN_VXC to the path of a vxc, and pass --ignored"]
 fn reports_a_match_that_gives_a_tensor() {
     let m = Expr::Match {
         scrutinee: b(Expr::None(Ty::Bool)),
@@ -878,6 +885,7 @@ fn reports_a_match_that_gives_a_tensor() {
 /// `v0[0] = if false { v1 } else { v1 };` on a vector: the AST code generator fails MLIR
 /// verification, and the flat one prints the right value.
 #[test]
+#[ignore = "runs vxc: set VX_GEN_VXC to the path of a vxc, and pass --ignored"]
 fn reports_a_lane_write_of_an_if() {
     let pick = Expr::If(b(Expr::Bool(false)), b(Expr::Var(1)), b(Expr::Var(1)));
     let p = Program {
@@ -906,6 +914,7 @@ fn reports_a_lane_write_of_an_if() {
 /// `Tensor<i64, [4]>::fill(if false { 0 } else { 5 })`: the AST code generator fails MLIR
 /// verification, and the flat one prints the right value.
 #[test]
+#[ignore = "runs vxc: set VX_GEN_VXC to the path of a vxc, and pass --ignored"]
 fn reports_a_fill_of_an_if() {
     let value = Expr::If(b(Expr::Bool(false)), b(Expr::Int(0)), b(Expr::Int(5)));
     let p = Program {
