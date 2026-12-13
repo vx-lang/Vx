@@ -236,8 +236,10 @@ impl FnEmit<'_> {
             let not_modelled = Decline::TypeNotModelled {
                 what: "an elementwise op on non-float elements",
             };
-            // Integer elements take only the named linalg op of two whole tensors.
-            let integer = elem.is_signed_int() || elem.is_unsigned_int();
+            // Integer and bool elements take only a loop over two whole tensors. The checker
+            // lets bool elements reach only `&`, `|` and `^`.
+            let integer =
+                elem.is_signed_int() || elem.is_unsigned_int() || *elem == ElementType::Bool;
             if !elem.is_float() && !integer {
                 return Err(not_modelled);
             }
@@ -475,8 +477,13 @@ impl FnEmit<'_> {
         // comes from `elem`, the type of the result.
         let same =
             |e: &ElementType| mlir_scalar(e).is_some() && mlir_scalar(e) == mlir_scalar(elem);
-        let named = ta && tb && same(&ea) && same(&eb);
-        if !named && !elem.is_float() {
+        let whole = ta && tb && same(&ea) && same(&eb);
+        let named = whole
+            && matches!(
+                ins.opcode,
+                Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::Div
+            );
+        if !whole && !elem.is_float() {
             return Err(Decline::TypeNotModelled {
                 what: "an elementwise op on non-float elements",
             });
@@ -518,13 +525,9 @@ impl FnEmit<'_> {
             }
             self.body += &format!("  {op} ins({a}, {b} : {ma}, {mb}) outs({n} : {memty})\n");
         } else {
-            let op = match ins.opcode {
-                Opcode::Add => "arith.addf",
-                Opcode::Sub => "arith.subf",
-                Opcode::Mul => "arith.mulf",
-                Opcode::Div => "arith.divf",
-                _ => return Err(crate::emitter_gap!()),
-            };
+            // The operation on one element, as on two numbers: `%`, the bitwise operators and
+            // the shifts have no named `linalg` op.
+            let op = arith_op(ins.opcode, elem).ok_or(crate::emitter_gap!())?;
             let et = mlir_scalar(elem).ok_or(crate::emitter_gap!())?;
             let dims: Vec<String> = (0..shape.len()).map(|i| format!("d{i}")).collect();
             let whole = format!("affine_map<({0}) -> ({0})>", dims.join(", "));
@@ -546,7 +549,7 @@ impl FnEmit<'_> {
             self.body += &format!("  ^bb0({xa}: {sa}, {xb}: {sb}, %ewo{idx}: {et}):\n");
             // A half operand widens to the f32 the op computes in, as on the vector path.
             let mut widen = |x: String, e: &ElementType, s: &str| -> Lowered<String> {
-                if e == elem {
+                if same(e) {
                     Ok(x)
                 } else if e.is_half() && *elem == ElementType::F32 {
                     let w = format!("{x}w");
@@ -559,7 +562,18 @@ impl FnEmit<'_> {
                 }
             };
             let xa = widen(xa, &ea, sa)?;
-            let xb = widen(xb, &eb, sb)?;
+            let mut xb = widen(xb, &eb, sb)?;
+            // A shift takes each count modulo the element width, as for one number.
+            if matches!(ins.opcode, Opcode::Shl | Opcode::Shr) {
+                let width = int_bits(elem).expect("a shift of integers");
+                let (mask, count) = (format!("%ewm{idx}"), format!("%ewk{idx}"));
+                self.body += &format!(
+                    "    {mask} = arith.constant {} : {et}\n    \
+                     {count} = arith.andi {xb}, {mask} : {et}\n",
+                    width - 1
+                );
+                xb = count;
+            }
             let r = format!("%ewr{idx}");
             self.body += &format!("    {r} = {op} {xa}, {xb} : {et}\n");
             self.body += &format!("    linalg.yield {r} : {et}\n  }}\n");
@@ -599,7 +613,8 @@ impl FnEmit<'_> {
 
     // `-t` on a tensor: a new tensor of each element negated. A float uses `arith.negf`, which
     // keeps the sign of zero right (`0 - x` would not); an integer is `0 - x`.
-    fn op_neg_tensor(&mut self, idx: usize, ins: &HirInstruction, ma: &MemrefTy) -> Lowered<()> {
+    /// `-t` or `!t` on a tensor: a new tensor of each element negated, or flipped.
+    fn op_unary_tensor(&mut self, idx: usize, ins: &HirInstruction, ma: &MemrefTy) -> Lowered<()> {
         let gid = *self
             .types
             .get(ins.type_idx.0 as usize)
@@ -638,7 +653,10 @@ impl FnEmit<'_> {
         let dims: Vec<String> = (0..shape.len()).map(|k| format!("d{k}")).collect();
         let map = format!("affine_map<({0}) -> ({0})>", dims.join(", "));
         let iters = vec!["\"parallel\""; shape.len()].join(", ");
-        let body = if elem.is_float() {
+        let body = if ins.opcode == Opcode::Not {
+            let ones = if elem == ElementType::Bool { "1" } else { "-1" };
+            format!("    %z = arith.constant {ones} : {et}\n    %r = arith.xori %x, %z : {et}\n")
+        } else if elem.is_float() {
             format!("    %r = arith.negf %x : {et}\n")
         } else {
             format!("    %z = arith.constant 0 : {et}\n    %r = arith.subi %z, %x : {et}\n")
@@ -722,7 +740,7 @@ impl FnEmit<'_> {
     // → `arith.negf`; integers have no `negi`, so `0 - x` via `arith.subi`.
     pub(crate) fn op_neg(&mut self, idx: usize, ins: &HirInstruction) -> Lowered<()> {
         if let Some(Some(ma)) = self.mem_of.get(ins.operand1.0 as usize).cloned() {
-            return self.op_neg_tensor(idx, ins, &ma);
+            return self.op_unary_tensor(idx, ins, &ma);
         }
         if let Some(Some(vecty)) = self.vec_of.get(ins.operand1.0 as usize).cloned() {
             return self.op_vector_unary(idx, ins, &vecty);
@@ -755,6 +773,9 @@ impl FnEmit<'_> {
 
     // Logical / bitwise not `!x` (#214): `x ^ all-ones` (`1` for a bool `i1`, `-1` for ints).
     pub(crate) fn op_not(&mut self, idx: usize, ins: &HirInstruction) -> Lowered<()> {
+        if let Some(Some(ma)) = self.mem_of.get(ins.operand1.0 as usize).cloned() {
+            return self.op_unary_tensor(idx, ins, &ma);
+        }
         if let Some(Some(vecty)) = self.vec_of.get(ins.operand1.0 as usize).cloned() {
             return self.op_vector_unary(idx, ins, &vecty);
         }

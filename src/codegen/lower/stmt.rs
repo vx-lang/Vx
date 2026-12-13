@@ -1569,8 +1569,13 @@ impl<'c> LowerToMelior<'c> for CompoundAssignStmt {
             }
             _ => false,
         };
+        // `t += u` on a whole tensor is `t = t + u`: the operator makes a loop over the elements.
+        let whole_tensor = matches!(lhs, Expr::Identifier(_))
+            && matches!(gen.infer_ast_type(lhs), Some(syntax::Type::Tensor(_, dims, _)) if !dims.is_empty());
         if field_place.is_none()
-            && (matches!(lhs, Expr::Dereference(_) | Expr::MemberAccess(_)) || through_raw_pointer)
+            && (matches!(lhs, Expr::Dereference(_) | Expr::MemberAccess(_))
+                || through_raw_pointer
+                || whole_tensor)
         {
             let assign = AssignStmt {
                 lhs: lhs.clone(),

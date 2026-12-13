@@ -1572,15 +1572,26 @@ impl<'c> LowerToMelior<'c> for BinaryOpExpr {
                 BinaryOp::Mul => "linalg.mul",
                 BinaryOp::MatMul => panic!("MatMul must have been handled by is_matmul branch"),
                 BinaryOp::Div => "linalg.div",
-                // The checker refuses a tensor operand to `%` (E3030): there is no named
-                // `linalg` remainder to lower it to.
+                // No named `linalg` op: a loop that does the operation on each element.
                 BinaryOp::Rem
                 | BinaryOp::BitAnd
                 | BinaryOp::BitOr
                 | BinaryOp::BitXor
                 | BinaryOp::Shl
                 | BinaryOp::Shr => {
-                    panic!("this operator on tensors must have been refused by the checker")
+                    let elem = operand_ty
+                        .as_ref()
+                        .expect("the checker records the element type of a tensor operand");
+                    let body = element_operation(gen, op, elem, el_ty)?;
+                    each_element(
+                        gen,
+                        block,
+                        &[lhs_val, rhs_val],
+                        out_val,
+                        lhs_dims.len(),
+                        body,
+                    )?;
+                    return Ok((out_val, out_ty, block));
                 }
             };
 
@@ -1878,6 +1889,7 @@ impl<'c> LowerToMelior<'c> for syntax::UnaryOpExpr {
         let (val, ty, block) = gen.generate_expr(expr, block)?;
         match op {
             syntax::UnaryOp::Try => unreachable!("the checker turns `?` into a match"),
+            syntax::UnaryOp::Not if gen.is_memref(&ty) => lower_tensor_not(gen, block, val, ty),
             syntax::UnaryOp::Not => {
                 // All ones at the operand's width: `true` for a `bool`, the bitwise
                 // complement for an integer. `1` is all ones only at one bit.
@@ -6913,12 +6925,13 @@ fn alloc_like<'c>(
     Ok((out, out_ty, dims.len(), elem))
 }
 
-/// A `linalg.generic` that writes each element of `out` from the same element of `src`. `body`
-/// takes the two elements and ends with a `linalg.yield`.
+/// A `linalg.generic` that writes each element of `out` from the same element of each tensor
+/// in `srcs`. `body` takes those elements and the element of `out`, and ends with a
+/// `linalg.yield`.
 fn each_element<'c>(
     gen: &mut MeliorGenerator<'c>,
     block: melior::ir::BlockRef<'c, 'c>,
-    src: Value<'c, 'c>,
+    srcs: &[Value<'c, 'c>],
     out: Value<'c, 'c>,
     rank: usize,
     body: melior::ir::Block<'c>,
@@ -6933,16 +6946,18 @@ fn each_element<'c>(
     .ok_or_else(|| "an affine map that does not parse".to_string())?;
     let parallel = Attribute::parse(gen.context, "#linalg.iterator_type<parallel>")
         .ok_or_else(|| "an iterator type that does not parse".to_string())?;
+    let mut operands = srcs.to_vec();
+    operands.push(out);
     let generic = OperationBuilder::new("linalg.generic", gen.loc())
-        .add_operands(&[src, out])
+        .add_operands(&operands)
         .add_attributes(&[
             (
                 Identifier::new(gen.context, "operandSegmentSizes"),
-                DenseI32ArrayAttribute::new(gen.context, &[1, 1]).into(),
+                DenseI32ArrayAttribute::new(gen.context, &[srcs.len() as i32, 1]).into(),
             ),
             (
                 Identifier::new(gen.context, "indexing_maps"),
-                ArrayAttribute::new(gen.context, &[map, map]).into(),
+                ArrayAttribute::new(gen.context, &vec![map; operands.len()]).into(),
             ),
             (
                 Identifier::new(gen.context, "iterator_types"),
@@ -7115,8 +7130,83 @@ fn lower_tensor_negate<'c>(
             .add_operands(&[negated])
             .build()?,
     );
-    each_element(gen, block, src, out, rank, body)?;
+    each_element(gen, block, &[src], out, rank, body)?;
     Ok((out, out_ty, block))
+}
+
+/// `!t` on a tensor of integers or bools: a new tensor of each element flipped.
+fn lower_tensor_not<'c>(
+    gen: &mut MeliorGenerator<'c>,
+    block: melior::ir::BlockRef<'c, 'c>,
+    src: Value<'c, 'c>,
+    src_ty: Type<'c>,
+) -> Result<(Value<'c, 'c>, Type<'c>, melior::ir::BlockRef<'c, 'c>), LowerError> {
+    let (out, out_ty, rank, el_ty) = alloc_like(gen, block, src, src_ty, None)?;
+    let body = melior::ir::Block::new(&[(el_ty, gen.loc()), (el_ty, gen.loc())]);
+    let x: Value = body.argument(0)?.into();
+    let ones = OperationBuilder::new("arith.constant", gen.loc())
+        .add_results(&[el_ty])
+        .add_attributes(&[(
+            Identifier::new(gen.context, "value"),
+            IntegerAttribute::new(el_ty, -1).into(),
+        )])
+        .build()?;
+    let ones: Value = body.append_operation(ones).result(0)?.into();
+    let op = OperationBuilder::new("arith.xori", gen.loc())
+        .add_operands(&[x, ones])
+        .add_results(&[el_ty])
+        .build()?;
+    let flipped: Value = body.append_operation(op).result(0)?.into();
+    body.append_operation(
+        OperationBuilder::new("linalg.yield", gen.loc())
+            .add_operands(&[flipped])
+            .build()?,
+    );
+    each_element(gen, block, &[src], out, rank, body)?;
+    Ok((out, out_ty, block))
+}
+
+/// The body of a loop that does `op` on one element of each of two tensors of `elem`, as for
+/// two numbers. A shift takes its count modulo the element width.
+fn element_operation<'c>(
+    gen: &MeliorGenerator<'c>,
+    op: &BinaryOp,
+    elem: &syntax::ElementType,
+    el_ty: Type<'c>,
+) -> Result<melior::ir::Block<'c>, LowerError> {
+    let body =
+        melior::ir::Block::new(&[(el_ty, gen.loc()), (el_ty, gen.loc()), (el_ty, gen.loc())]);
+    let a: Value = body.argument(0)?.into();
+    let mut b: Value = body.argument(1)?.into();
+    if matches!(op, BinaryOp::Shl | BinaryOp::Shr) {
+        let width = elem.int_bits().expect("a shift of integers");
+        let mask = OperationBuilder::new("arith.constant", gen.loc())
+            .add_results(&[el_ty])
+            .add_attributes(&[(
+                Identifier::new(gen.context, "value"),
+                IntegerAttribute::new(el_ty, i64::from(width - 1)).into(),
+            )])
+            .build()?;
+        let mask: Value = body.append_operation(mask).result(0)?.into();
+        let count = OperationBuilder::new("arith.andi", gen.loc())
+            .add_operands(&[b, mask])
+            .add_results(&[el_ty])
+            .build()?;
+        b = body.append_operation(count).result(0)?.into();
+    }
+    let unsigned = !elem.is_float() && !elem.is_signed_int();
+    let name = op.get_op_name(elem.is_float(), unsigned);
+    let result = OperationBuilder::new(name, gen.loc())
+        .add_operands(&[a, b])
+        .add_results(&[el_ty])
+        .build()?;
+    let result: Value = body.append_operation(result).result(0)?.into();
+    body.append_operation(
+        OperationBuilder::new("linalg.yield", gen.loc())
+            .add_operands(&[result])
+            .build()?,
+    );
+    Ok(body)
 }
 
 /// `t as f32` on a float tensor: a new tensor of each element cast, by a `linalg.generic`. Two
@@ -7158,7 +7248,7 @@ fn lower_tensor_cast<'c>(
             .add_operands(&[x])
             .build()?,
     );
-    each_element(gen, block, src, out, rank, body)?;
+    each_element(gen, block, &[src], out, rank, body)?;
     Ok((out, out_ty, block))
 }
 
