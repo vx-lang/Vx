@@ -169,6 +169,10 @@ pub enum DiagnosticCode {
     /// `?n` gives an extent the name of a constant or a const parameter. In the function, `n`
     /// is the extent, so the function cannot use the constant.
     W1039,
+    /// The SMT solver could not start, so the compiler could not prove a condition that needs it.
+    /// The warning gives the reason once for the compile, and each failed proof gives its own
+    /// error. `VX_SOLVER=z3` uses z3 in place of the solver written in Vx.
+    W1040,
 
     // --- Parser Errors (E1xxx) ---
     /// Unexpected token
@@ -1349,6 +1353,22 @@ impl DiagnosticsVec {
         self.report(DiagnosticLevel::Warning, message);
     }
 
+    /// Adds W1040, a solver that could not start. It is about the whole compile, so it has no
+    /// place and no file, and `drop_repeats` keeps one copy.
+    pub fn warn_no_solver(&mut self, message: String) {
+        self.inner.push(Diagnostic {
+            level: DiagnosticLevel::Warning,
+            code: Some(DiagnosticCode::W1040),
+            message: message.into(),
+            span: None,
+            source_span: None,
+            file: None,
+            notes: Vec::new(),
+            fix_its: Vec::new(),
+            facts: None,
+        });
+    }
+
     pub fn is_empty(&self) -> bool {
         self.inner.is_empty()
     }
@@ -1418,16 +1438,27 @@ pub type RepeatKey = (
 
 impl Diagnostic {
     /// `None` for a diagnostic with no position: two of them with one message can be about two
-    /// places, such as two casts that each need `unsafe`.
+    /// places, such as two casts that each need `unsafe`. A diagnostic about the whole compile
+    /// has one key for the compile.
     pub fn repeat_key(&self) -> Option<RepeatKey> {
-        let at = self.source_span.as_ref().filter(|s| s.line > 0)?;
+        let at = match &self.source_span {
+            _ if self.is_about_the_compile() => (0, 0, 0),
+            Some(s) if s.line > 0 => (s.line, s.column, s.length),
+            _ => return None,
+        };
         Some((
             self.level == DiagnosticLevel::Error,
             self.code,
             self.file.clone(),
-            (at.line, at.column, at.length),
+            at,
             self.message.to_string(),
         ))
+    }
+
+    /// Whether the diagnostic is about the whole compile, not one place: W1040, a solver that
+    /// could not start.
+    pub fn is_about_the_compile(&self) -> bool {
+        self.code == Some(DiagnosticCode::W1040)
     }
 }
 

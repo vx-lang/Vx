@@ -16,7 +16,7 @@ the test suite has one, a program that triggers it.
 
 ## Contents
 
-- [Warnings](#warnings) — `W1001`–`W1039` (30 codes)
+- [Warnings](#warnings) — `W1001`–`W1040` (31 codes)
 - [Parser Errors](#parser-errors) — `E1001`–`E1014` (14 codes)
 - [Name Resolution Errors](#name-resolution-errors) — `E2001`–`E2007` (7 codes)
 - [Type Errors](#type-errors) — `E3001`–`E3075` (73 codes)
@@ -62,6 +62,7 @@ Reported without stopping the compile. A warning means the program is accepted b
 | [`W1037`](/errors/W1037/) | The tile of the sums of a lane matmul in a GPU kernel stays in shared memory, which makes the kernel slower. On a GPU with tensor cores, the compiler keeps the tile in registers when each use of the tile takes the row of its subgroup. The warning names the use or the matmul that keeps the tile in memory. With the tile in `Memory::REG`, the compiler keeps the tile in registers or reports an error (E6033). |
 | [`W1038`](/errors/W1038/) | A `tasks` block that can fail, whose value nothing uses. When the block fails, the code after it goes on, and nothing sees the error. |
 | [`W1039`](/errors/W1039/) | `?n` gives an extent the name of a constant or a const parameter. In the function, `n` is the extent, so the function cannot use the constant. |
+| [`W1040`](/errors/W1040/) | The SMT solver could not start, so the compiler could not prove a condition that needs it. The warning gives the reason once for the compile, and each failed proof gives its own error. `VX_SOLVER=z3` uses z3 in place of the solver written in Vx. |
 
 ## Parser Errors
 
@@ -304,4 +305,4 @@ Raised when a `requires`, `ensures` or `invariant` clause cannot be discharged, 
 
 ______________________________________________________________________
 
-213 diagnostics.
+214 diagnostics.

@@ -1640,6 +1640,16 @@ fn type_check_phase(
         .filter(|d| d.level == DiagnosticLevel::Warning)
         .map(|d| (*d).clone())
         .collect();
+    // A failed check prints no held warning, except one about the whole compile, such as a
+    // solver that could not start. It can be the reason for the errors.
+    if reported.iter().any(|d| d.level == DiagnosticLevel::Error) {
+        let about_the_compile: Vec<_> = warnings
+            .iter()
+            .filter(|d| d.is_about_the_compile())
+            .cloned()
+            .collect();
+        report_warnings(&about_the_compile);
+    }
     let mut total_errors = report_errors(&reported);
 
     // The cross-call capacity fold: the one whole-program step, after the parallel phase and
